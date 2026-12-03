@@ -377,6 +377,7 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 					if err == nil && inserted {
 						s.todos.writing.Unlock()
 						if item.source == "assistant_start" {
+							s.confirmPendingPlacement(ctx, item.todoID, item.machineID, item.sessionID)
 							s.retractStartUnknown(ctx, item.todoID)
 						}
 						continue
@@ -400,6 +401,7 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 			defer cancel()
 			for _, item := range pending {
 				if item.source == "assistant_start" {
+					s.confirmPendingPlacement(ctx, item.todoID, item.machineID, item.sessionID)
 					s.retractStartUnknown(ctx, item.todoID)
 				}
 			}
@@ -748,10 +750,32 @@ func (s *Service) todoReport(ctx context.Context) *TodoReport {
 	now := time.Now()
 	s.todos.mu.RLock()
 	defer s.todos.mu.RUnlock()
+	supervisedTask := func(t *Todo) bool {
+		return t != nil && t.Origin != "" && t.Supervision != nil && t.Supervision.Supervisor != ""
+	}
+	linkedAtOf := func(t *Todo, mid, sid string) time.Time {
+		var latest time.Time
+		for _, a := range t.Agents {
+			if a.MachineID == mid && a.SessionID == sid && a.DismissedAt == nil {
+				if at := a.LinkedAt.UTC().Round(0); at.After(latest) {
+					latest = at
+				}
+			}
+		}
+		if latest.IsZero() && !t.CreatedAt.IsZero() {
+			latest = t.CreatedAt.UTC().Round(0)
+		}
+		return latest
+	}
 	r := &TodoReport{Links: []TodoLink{}}
 	for key, id := range s.todos.activeBySession {
 		if t := s.todos.todos[id]; t != nil && t.DoneAt == nil {
-			r.Links = append(r.Links, TodoLink{MachineID: key[0], SessionID: key[1], TodoID: t.ID, Title: t.Title, Task: t.Origin != ""})
+			link := TodoLink{MachineID: key[0], SessionID: key[1], TodoID: t.ID, Title: t.Title, Task: t.Origin != ""}
+			if supervisedTask(t) {
+				link.Supervised = true
+				link.LinkedAt = linkedAtOf(t, key[0], key[1])
+			}
+			r.Links = append(r.Links, link)
 		}
 	}
 	completed := map[[2]string]*Todo{}
@@ -772,7 +796,12 @@ func (s *Service) todoReport(ctx context.Context) *TodoReport {
 		}
 	}
 	for key, t := range completed {
-		r.Completed = append(r.Completed, TodoLink{MachineID: key[0], SessionID: key[1], TodoID: t.ID, Title: t.Title, Cancelled: t.Cancelled()})
+		link := TodoLink{MachineID: key[0], SessionID: key[1], TodoID: t.ID, Title: t.Title, Cancelled: t.Cancelled()}
+		if supervisedTask(t) && t.DoneAt != nil && now.Sub(*t.DoneAt) <= quietKeep {
+			link.Supervised = true
+			link.LinkedAt = linkedAtOf(t, key[0], key[1])
+		}
+		r.Completed = append(r.Completed, link)
 	}
 	for key := range s.quietSessionsLocked(now) {
 		r.Quiet = append(r.Quiet, SessionRef{MachineID: key[0], SessionID: key[1]})

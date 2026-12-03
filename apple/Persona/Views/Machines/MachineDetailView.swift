@@ -123,6 +123,8 @@ struct MachineDetailView: View {
                         .id(Self.monitorAnchor)
                         // The node's self-check by feature (#3018); two rows when everything works.
                         NodeHealthSection(ref: ref, machine: machine)
+                        // A Linux computer's own desktop over VNC (#18142); the hub sends it only while screen sharing is on.
+                        if let desktop = machine.desktop { DesktopSection(ref: ref, desktop: desktop, online: online) }
                         if let computer = machine.computer { ComputerSection(ref: ref, computer: computer, online: online) }
                         if let browser = machine.browser { BrowserSection(ref: ref, browser: browser, online: online) }
                         if machine.browser?.setUp == true { BrowserLoginsSection(ref: ref, online: online, logins: browserLogins, listOpen: $browserLoginsOpen).id(Self.browserLoginsAnchor) }

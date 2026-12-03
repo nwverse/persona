@@ -27,7 +27,7 @@ export interface VoiceUnavailableNote {
 export function unavailableNote(a: VoiceAvailability, https: string | null): VoiceUnavailableNote | null {
   switch (a.kind) {
     case "needsSetup": {
-      const why = a.reasons.filter(Boolean).join("\n");
+      const why = a.reasons.map((r) => r.trim()).filter(Boolean).join("\n");
       return { title: t("voice.unavailable_setup_title"), message: why || t("voice.unavailable_setup"), settings: extensionSettings(a.extensionID) };
     }
     case "outdated":
@@ -102,6 +102,8 @@ export function endNote(end: VoiceEnd, extensionID: string): VoiceEndNote | null
           return note(t("voice.end_model"), "retry", { settings: modelSettings(extensionID), details: end.message });
         case "machine_offline":
           return note(t("voice.end_machine_offline"), "retry", { details: end.message });
+        case "ended_elsewhere": // another of the owner's devices ended it (#21320): nothing to retry or fix here
+          return note(t("voice.end_elsewhere"), null);
         default:
           return note(t("voice.end_failed"), "retry", { details: end.message });
       }

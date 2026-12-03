@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -407,4 +408,234 @@ func TestCLIProviderErrorReturnsExitFailed(t *testing.T) {
 	if code != exitFailed || !strings.Contains(stderr.String(), "boom") {
 		t.Fatalf("expected exit 1 with boom, got code=%d stderr=%q", code, stderr.String())
 	}
+}
+
+type reusedIDProvider struct {
+	*fakeProvider
+	firstStarted    chan struct{}
+	firstCancelled  chan struct{}
+	releaseFirst    chan struct{}
+	secondStarted   chan struct{}
+	secondCancelled chan struct{}
+	releaseSecond   chan struct{}
+}
+
+func (p *reusedIDProvider) Storage(ctx context.Context) (proto.MachineStorageReport, error) {
+	close(p.firstStarted)
+	<-ctx.Done()
+	close(p.firstCancelled)
+	<-p.releaseFirst
+	return proto.MachineStorageReport{}, ctx.Err()
+}
+
+func (p *reusedIDProvider) Network(ctx context.Context) (proto.MachineNetworkReport, error) {
+	close(p.secondStarted)
+	select {
+	case <-ctx.Done():
+		close(p.secondCancelled)
+		return proto.MachineNetworkReport{}, ctx.Err()
+	case <-p.releaseSecond:
+		return proto.MachineNetworkReport{CheckedAt: 1700000002}, nil
+	}
+}
+
+func TestMCPCancellationPreservesReusedRequestID(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &reusedIDProvider{
+			fakeProvider:    &fakeProvider{},
+			firstStarted:    make(chan struct{}),
+			firstCancelled:  make(chan struct{}),
+			releaseFirst:    make(chan struct{}),
+			secondStarted:   make(chan struct{}),
+			secondCancelled: make(chan struct{}),
+			releaseSecond:   make(chan struct{}),
+		}
+		var releaseFirstOnce, releaseSecondOnce sync.Once
+		unblockFirst := func() { releaseFirstOnce.Do(func() { close(p.releaseFirst) }) }
+		unblockSecond := func() { releaseSecondOnce.Do(func() { close(p.releaseSecond) }) }
+
+		pr, pw := io.Pipe()
+		var out bytes.Buffer
+		done := make(chan error, 1)
+		go func() {
+			done <- ServeMCP(context.Background(), "dev", p, pr, &out)
+		}()
+		var (
+			waitOnce sync.Once
+			serveErr error
+		)
+		waitServe := func() error {
+			waitOnce.Do(func() { serveErr = <-done })
+			return serveErr
+		}
+		t.Cleanup(func() {
+			unblockFirst()
+			unblockSecond()
+			_ = pw.Close()
+			_ = waitServe()
+		})
+
+		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"machine_ops_storage","arguments":{}}}`+"\n")
+		<-p.firstStarted
+		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`+"\n")
+		<-p.firstCancelled
+
+		// Reuse request ID 1 while the cancelled first call is still unwinding.
+		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"machine_ops_network","arguments":{}}}`+"\n")
+		<-p.secondStarted
+
+		// Let the first call finish its inflight cleanup deterministically, then cancel the second call.
+		unblockFirst()
+		synctest.Wait()
+
+		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`+"\n")
+		synctest.Wait()
+		select {
+		case <-p.secondCancelled:
+		default:
+			unblockSecond()
+			t.Fatal("second request with reused id 1 was not cancelled after older cancelled call unwound")
+		}
+
+		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":2,"method":"ping"}`+"\n")
+		_ = pw.Close()
+		if err := waitServe(); err != nil {
+			t.Fatalf("ServeMCP: %v", err)
+		}
+		text := out.String()
+		if strings.Contains(text, `"id":1`) {
+			t.Fatalf("cancelled request 1 produced a response: %s", text)
+		}
+		if !strings.Contains(text, `"id":2`) {
+			t.Fatalf("ping 2 missing from output: %s", text)
+		}
+	})
+}
+
+func TestMCPEnvelopeContextAndBoundsHardening(t *testing.T) {
+	t.Run("envelope_and_id_validation", func(t *testing.T) {
+		fp := &fakeProvider{
+			storageEntered: make(chan struct{}),
+			storageBlock:   make(chan struct{}),
+		}
+		pr, pw := io.Pipe()
+		var out bytes.Buffer
+		done := make(chan error, 1)
+		go func() {
+			done <- ServeMCP(context.Background(), "1.0.0", fp, pr, &out)
+		}()
+
+		_, _ = io.WriteString(pw, `{"jsonrpc":"2.0","id":77,"method":"tools/call","params":{"name":"machine_ops_storage","arguments":{}}}`+"\n")
+		<-fp.storageEntered
+		// Non-2.0 cancellation notification must not cancel valid 2.0 request 77.
+		_, _ = io.WriteString(pw, `{"jsonrpc":"1.0","method":"notifications/cancelled","params":{"requestId":77}}`+"\n")
+		close(fp.storageBlock)
+
+		for _, bad := range []string{
+			`{"id":1,"method":"ping"}`,
+			`{"jsonrpc":"1.0","id":"old","method":"tools/list"}`,
+			`{"jsonrpc":"2.0","id":null,"method":"ping"}`,
+			`{"jsonrpc":"2.0","id":{},"method":"tools/list"}`,
+			`{"jsonrpc":"2.0","id":[],"method":"ping"}`,
+			`{"jsonrpc":"2.0","id":true,"method":"ping"}`,
+		} {
+			_, _ = io.WriteString(pw, bad+"\n")
+		}
+		_ = pw.Close()
+
+		if err := <-done; err != nil {
+			t.Fatalf("ServeMCP: %v", err)
+		}
+
+		var nullErrs int
+		byID := map[string]mcpResponse{}
+		sc := bufio.NewScanner(bytes.NewReader(out.Bytes()))
+		for sc.Scan() {
+			var resp mcpResponse
+			if err := json.Unmarshal(sc.Bytes(), &resp); err != nil {
+				t.Fatalf("invalid response JSON %q: %v", sc.Text(), err)
+			}
+			if string(resp.ID) == "null" {
+				if resp.Error == nil || resp.Error.Code != -32600 {
+					t.Fatalf("expected -32600 for null-id invalid request, got %+v", resp)
+				}
+				nullErrs++
+				continue
+			}
+			byID[mcpIDKey(resp.ID)] = resp
+		}
+		if byID["77"].Error != nil || byID["77"].Result == nil {
+			t.Fatalf("request 77 should have completed despite 1.0 cancel notification, got %+v", byID["77"])
+		}
+		for _, id := range []string{"1", `"old"`} {
+			if byID[id].Error == nil || byID[id].Error.Code != -32600 {
+				t.Fatalf("id=%s expected -32600 Invalid Request, got %+v", id, byID[id])
+			}
+		}
+		if nullErrs != 4 {
+			t.Fatalf("null-id -32600 count = %d, want 4 (raw=%s)", nullErrs, out.String())
+		}
+	})
+
+	t.Run("pre_canceled_context", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		fp := &fakeProvider{}
+		var out bytes.Buffer
+		in := `{"jsonrpc":"2.0","id":1,"method":"ping"}` + "\n" + `{bad json` + "\n"
+		err := ServeMCP(ctx, "1.0.0", fp, strings.NewReader(in), &out)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("ServeMCP(canceled) = %v, want context.Canceled", err)
+		}
+		if out.Len() != 0 {
+			t.Fatalf("ServeMCP(canceled) wrote output: %q", out.String())
+		}
+	})
+
+	t.Run("zero_omitted_and_max_bounds", func(t *testing.T) {
+		fp := &fakeProvider{}
+		in := strings.Join([]string{
+			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"machine_ops_service_logs","arguments":{"kind":"docker","id":"web-1"}}}`,
+			`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"machine_ops_service_logs","arguments":{"kind":"docker","id":"web-1","lines":0}}}`,
+			`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"machine_ops_processes","arguments":{"limit":0}}}`,
+			`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"machine_ops_processes","arguments":{"limit":999}}}`,
+		}, "\n") + "\n"
+		var out bytes.Buffer
+		if err := ServeMCP(context.Background(), "1.0.0", fp, strings.NewReader(in), &out); err != nil {
+			t.Fatalf("ServeMCP: %v", err)
+		}
+		byID := map[string]mcpResponse{}
+		sc := bufio.NewScanner(bytes.NewReader(out.Bytes()))
+		for sc.Scan() {
+			var resp mcpResponse
+			if err := json.Unmarshal(sc.Bytes(), &resp); err != nil {
+				t.Fatalf("decode %q: %v", sc.Text(), err)
+			}
+			byID[mcpIDKey(resp.ID)] = resp
+		}
+		res1, _ := byID["1"].Result.(map[string]any)
+		if res1["isError"] != false || fp.logsParams.Lines != proto.ServiceLogsDefaultLines {
+			t.Fatalf("omitted service_logs lines did not default to 100: res=%#v params=%+v", res1, fp.logsParams)
+		}
+		for _, id := range []string{"2", "3"} {
+			res, _ := byID[id].Result.(map[string]any)
+			if res["isError"] != true {
+				t.Fatalf("id=%s explicit zero bound accepted: %#v", id, res)
+			}
+		}
+		res4, _ := byID["4"].Result.(map[string]any)
+		if res4["isError"] != false || fp.processesParams.Limit != 300 {
+			t.Fatalf("processes limit=999 not clamped to 300: res=%#v params=%+v", res4, fp.processesParams)
+		}
+
+		var stdout, stderr bytes.Buffer
+		if code := MainWithProvider(context.Background(), "dev", fp, []string{"processes", "--limit", "0"}, strings.NewReader(""), &stdout, &stderr); code != exitUsage {
+			t.Fatalf("CLI processes --limit 0 exit=%d, want %d", code, exitUsage)
+		}
+		stdout.Reset()
+		stderr.Reset()
+		if code := MainWithProvider(context.Background(), "dev", fp, []string{"processes", "--limit", "999"}, strings.NewReader(""), &stdout, &stderr); code != exitOK || fp.processesParams.Limit != 300 {
+			t.Fatalf("CLI processes --limit 999 code=%d limit=%d, want 0 and 300", code, fp.processesParams.Limit)
+		}
+	})
 }

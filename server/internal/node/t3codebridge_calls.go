@@ -24,10 +24,17 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 		Cwd       string        `json:"cwd"`
 		Prompt    string        `json:"prompt"`
 		Resume    string        `json:"resume"`
+		Launcher  string        `json:"launcher"`
+		AgentType string        `json:"agent_type"`
+		Model     string        `json:"model"`
 	}
 	_ = json.Unmarshal(params, &p)
+	var pics []t3codePicture // checked before anything is sent: a picture T3 Code would not take refuses the message
 	if (method == "session.send" || method == "session.start") && len(p.Images) > 0 {
-		return nil, &rpc.Error{Code: "image_input_unsupported", Message: "T3 Code does not take pictures from Persona"}
+		var err error
+		if pics, err = t3codePicturesOf(p.Images); err != nil {
+			return nil, err
+		}
 	}
 	ok := map[string]any{"ok": true}
 
@@ -37,14 +44,16 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 	case "session.start":
 		if p.Resume != "" {
 			if sid, threadID := b.known(p.Resume); threadID != "" {
-				return b.resumed(ctx, sid, threadID, p.Prompt)
+				return b.resumed(ctx, sid, threadID, p.Prompt, pics)
 			}
 			return nil, &rpc.Error{Code: "unsupported", Message: "unsupported: 只能接着 T3 Code 里还在的线程"}
 		}
-		if strings.TrimSpace(p.Prompt) == "" {
-			return b.openWaiting(p.Cwd) // T3 Code starts a thread only with its first message: it waits for one
+		asked := t3codeAsked{launcher: strings.TrimSpace(p.Launcher), kind: strings.TrimSpace(p.AgentType),
+			model: strings.TrimSpace(p.Model)}
+		if strings.TrimSpace(p.Prompt) == "" && len(pics) == 0 {
+			return b.openWaiting(ctx, p.Cwd, asked) // T3 Code starts a thread only with its first message: it waits for one
 		}
-		return b.startThread(ctx, p.Cwd, p.Prompt)
+		return b.startThread(ctx, p.Cwd, p.Prompt, pics, asked)
 	}
 
 	b.mu.Lock()
@@ -52,7 +61,7 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 	_, waits := b.waiting[p.SessionID]
 	b.mu.Unlock()
 	if threadID == "" && waits {
-		return b.waitingRequest(ctx, method, p.SessionID, p.Text)
+		return b.waitingRequest(ctx, method, p.SessionID, p.Text, pics)
 	}
 	if threadID == "" {
 		return nil, &rpc.Error{Code: "session_gone", Message: "这个会话已经不在 T3 Code 里了"}
@@ -62,13 +71,12 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 	case "session.items":
 		return b.sessionItems(ctx, threadID, p.Limit, p.BeforeSeq, p.AfterSeq)
 	case "session.send":
-		if strings.TrimSpace(p.Text) == "" {
+		if strings.TrimSpace(p.Text) == "" && len(pics) == 0 {
 			return ok, nil
 		}
-		if _, err := t3codeRun(ctx, p.Text, "thread", "send", "--json", threadID, "-"); err != nil {
+		if err := b.send(ctx, threadID, p.Text, pics); err != nil {
 			return nil, err
 		}
-		b.wakeSoon()
 		return ok, nil
 	case "session.interrupt":
 		var res struct {
@@ -95,6 +103,22 @@ func (b *t3codeBridge) request(ctx context.Context, method string, params json.R
 	}
 }
 
+// send sends a message to the thread threadID: `t3 thread send`, or with its pictures through T3 Code's MCP tools
+// (t3codebridge_pictures.go).
+func (b *t3codeBridge) send(ctx context.Context, threadID, text string, pics []t3codePicture) error {
+	var err error
+	if len(pics) > 0 {
+		err = b.sendPictures(ctx, threadID, text, pics)
+	} else {
+		_, err = t3codeRun(ctx, text, "thread", "send", "--json", threadID, "-")
+	}
+	if err != nil {
+		return err
+	}
+	b.wakeSoon()
+	return nil
+}
+
 // known is the Persona session id and T3 thread id of id, a Persona session id or a T3 thread id.
 func (b *t3codeBridge) known(id string) (string, string) {
 	b.mu.Lock()
@@ -108,10 +132,10 @@ func (b *t3codeBridge) known(id string) (string, string) {
 	return "", ""
 }
 
-// resumed answers a start that resumes a thread T3 Code still has: its prompt, if any, is sent to it.
-func (b *t3codeBridge) resumed(ctx context.Context, sid, threadID, prompt string) (any, error) {
-	if strings.TrimSpace(prompt) != "" {
-		if _, err := t3codeRun(ctx, prompt, "thread", "send", "--json", threadID, "-"); err != nil {
+// resumed answers a start that resumes a thread T3 Code still has: its prompt and pictures, if any, are sent to it.
+func (b *t3codeBridge) resumed(ctx context.Context, sid, threadID, prompt string, pics []t3codePicture) (any, error) {
+	if strings.TrimSpace(prompt) != "" || len(pics) > 0 {
+		if err := b.send(ctx, threadID, prompt, pics); err != nil {
 			return nil, err
 		}
 	}
@@ -154,12 +178,12 @@ func (b *t3codeBridge) projectFor(cwd string) (t3codeProject, bool) {
 }
 
 // startThread starts a thread in the T3 project that holds cwd, with its first message (launch).
-func (b *t3codeBridge) startThread(ctx context.Context, cwd, prompt string) (any, error) {
+func (b *t3codeBridge) startThread(ctx context.Context, cwd, prompt string, pics []t3codePicture, asked t3codeAsked) (any, error) {
 	p, found := b.projectFor(cwd)
 	if !found {
 		return nil, errT3CodeOutsideProjects()
 	}
-	th, err := b.launch(ctx, p, prompt)
+	th, err := b.launch(ctx, p, prompt, pics, asked)
 	if err != nil {
 		return nil, err
 	}
@@ -179,20 +203,32 @@ func errT3CodeOutsideProjects() error {
 	return &rpc.Error{Code: "unsupported", Message: "unsupported: 这个文件夹不在 T3 Code 的项目里，先在 T3 Code 里把它加成项目"}
 }
 
-// launch starts a thread in project p with its first message, with T3 Code's defaults for that project (its default
-// model and mode, the project's root as its workspace), and answers the thread as the bridge knows it until T3 Code
-// lists it.
-func (b *t3codeBridge) launch(ctx context.Context, p t3codeProject, prompt string) (t3codeThreadListed, error) {
-	out, err := t3codeRun(ctx, prompt, "thread", "start", "--json", p.ID, "-")
+// launch starts a thread in project p with its first message (`t3 thread start`, or through T3 Code's MCP tools when it
+// carries pictures), with the provider and model picked for what its start asked (modelFor), T3 Code's default mode
+// for that project and the project's root as its workspace, and answers the thread as the bridge knows it until T3
+// Code lists it.
+func (b *t3codeBridge) launch(ctx context.Context, p t3codeProject, prompt string, pics []t3codePicture, asked t3codeAsked) (t3codeThreadListed, error) {
+	sel, err := b.modelFor(ctx, p, asked)
 	if err != nil {
 		return t3codeThreadListed{}, err
 	}
-	var launched struct {
-		ThreadID  string  `json:"threadId"`
-		ProjectID string  `json:"projectId"`
-		RunID     *string `json:"runId"`
+	var launched t3codeLaunched
+	if len(pics) > 0 {
+		if launched, err = b.launchPictures(ctx, p, prompt, pics, sel); err != nil {
+			return t3codeThreadListed{}, err
+		}
+	} else {
+		args := []string{"thread", "start", "--json"}
+		if sel != nil {
+			args = append(args, "--provider", sel.InstanceID, "--model", sel.Model)
+		}
+		out, err := t3codeRun(ctx, prompt, append(args, p.ID, "-")...)
+		if err != nil {
+			return t3codeThreadListed{}, err
+		}
+		_ = json.Unmarshal(out, &launched)
 	}
-	if json.Unmarshal(out, &launched) != nil || launched.ThreadID == "" {
+	if launched.ThreadID == "" {
 		return t3codeThreadListed{}, errors.New("t3 thread start 没有给出线程")
 	}
 	if t3codeSessionID(launched.ThreadID) == "" {
@@ -202,8 +238,12 @@ func (b *t3codeBridge) launch(ctx context.Context, p t3codeProject, prompt strin
 	if launched.RunID != nil {
 		status = "starting"
 	}
-	return t3codeThreadListed{ThreadID: launched.ThreadID, ProjectID: p.ID, Title: t3codeTitleOf(prompt), Status: status,
-		UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano)}, nil
+	th := t3codeThreadListed{ThreadID: launched.ThreadID, ProjectID: p.ID, Title: t3codeLaunchTitle(prompt), Status: status,
+		UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
+	if sel != nil {
+		th.ProviderInstanceID, th.Model = sel.InstanceID, sel.Model
+	}
+	return th, nil
 }
 
 // t3codeTitleOf is the title T3 Code gives a thread started without one: its message's first line.

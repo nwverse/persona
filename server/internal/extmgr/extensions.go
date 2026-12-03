@@ -239,6 +239,10 @@ type extensions struct {
 	// skillsSent remembers which skill digests each machine was sent (machine id → *sync.Map of name → digest), so
 	// the files go once (again after the hub restarts).
 	skillsSent sync.Map
+	// programSkills caches the digests of skills with programs per build (extension_skill_programs.go).
+	programSkills programSkills
+	// agentSkillsState is what each computer took of the skills for its Agents (agent_skills.go).
+	agentSkillsState agentSkillsState
 	// dataMu guards dataState, what the assistant reads now of the extensions' data instructions
 	// (extension_assistant_data.go); nil until first read from the store.
 	dataMu    sync.Mutex
@@ -275,6 +279,9 @@ type extensions struct {
 	nodes extensionNodes
 	// sandboxes are the owner's sandbox choices and the egress proxy (extension_sandbox.go).
 	sandboxes extensionSandboxes
+	// eventGrants are the implied event grants of the extensions installed before their topics needed a scope
+	// (event_scope_grants.go).
+	eventGrants extensionEventGrants
 	// sentLimit is the rate limit of the extensions' sent.record calls (sent_ledger.go).
 	sentLimit sentLimiter
 	// eventLimit is the rate limit of the extensions' assistant.event calls (extension_assistant_event.go).
@@ -615,23 +622,30 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	for _, m := range modapi.ExtensionModules() {
 		reg.HoldModule(string(m.ID), !h.modules().On(string(m.ID)))
 	}
-	if err := reg.Load(ctx); err != nil {
-		h.logf("plugins: %v", err)
+	loadErr := reg.Load(ctx)
+	if loadErr != nil {
+		h.logf("plugins: %v", loadErr)
+		// Without every extension read, the computers' Agents would lose the skills of those that were not: none are
+		// sent until the manager starts again (agent_skills.go).
+		ps.agentSkillsState.hold()
 	}
 	h.fixMachineSettings(ctx, reg) // machine names typed into settings become ids (extension_machines.go)
 	reg.OnChange = ps.changed
 	ps.mu.Lock()
 	ps.reg = reg
 	ps.mu.Unlock()
-	go ps.refreshLeaseReadiness(ctx) // the plugins' lease round answers from memory from the start (#18578)
-	ps.loadSandboxes(ctx)            // before any of them starts (extension_sandbox.go)
+	go ps.refreshLeaseReadiness(ctx)        // the plugins' lease round answers from memory from the start (#18578)
+	ps.loadSandboxes(ctx)                   // before any of them starts (extension_sandbox.go)
+	ps.loadEventGrants(ctx, loadErr == nil) // the same: what an older install keeps hearing (event_scope_grants.go)
 	for _, p := range reg.DependencyOrder() {
 		if len(p.Manifest.Items("connectors")) > 0 {
 			ps.apply(ctx, p.Record.ID)
 		}
 	}
-	// A node that connected while the extensions were loading was told of none (agent_filters.go).
+	// A node that connected while the extensions were loading was told of none (agent_filters.go), and was sent no
+	// skills for its Agents (agent_skills.go).
 	h.agentFiltersChanged(ctx)
+	h.syncAgentSkillsEverywhere(ctx)
 }
 
 // dataDirOrTemp is where plugins keep their packages and sockets.
@@ -678,6 +692,7 @@ func (ps *extensions) changed(c extension.Change) {
 	if c.Kind == "config" {
 		ps.settingsMoved(c.ID) // before the restart: the old address is refused from now on
 	}
+	ps.eventGrantsChanged(ctx, c) // a revision of its own is never granted events by implication (event_scope_grants.go)
 	if c.Old != nil && c.Old.Record.ID != c.ID {
 		// Retire the old public identity synchronously before opening the same data slot.
 		// This is not an uninstall: connector data and upgrade preferences survive.
@@ -750,10 +765,14 @@ func (ps *extensions) changed(c extension.Change) {
 		ps.h.syncExtensionNodesEverywhere(ctx) // its program on computers starts, changes or stops there (extension_nodes.go)
 	}
 	if ps.h != nil {
-		ps.h.agentFiltersChanged(ctx) // only when they changed (agent_filters.go)
+		ps.h.agentFiltersChanged(ctx)       // only when they changed (agent_filters.go)
+		ps.h.syncAgentSkillsEverywhere(ctx) // only to computers whose set changed (agent_skills.go)
 	}
 	if ps.h != nil && textLookupTouched(c.Old, c.ID, ps.reg) {
 		ps.h.textLookupChanged() // the apps ask GET /api/v1/text-lookup again
+	}
+	if ps.h != nil && codeIntelTouched(c.Old, c.ID, ps.reg) {
+		ps.h.codeIntelChanged() // the file viewer asks GET /api/v1/machines/{mid}/code-intel/status again
 	}
 	if ps.h != nil {
 		ps.h.sendReport() // its looks came or went: the hub serves them from the report (hub/looks.go)
@@ -1401,8 +1420,11 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			return ps.kbProviderCall(ctx, p, hp, settingsEpoch, method, params)
 		case "kb.list", "kb.get", "kb.day", "kb.search", "kb.update", "kb.owner", "kb.recent", "kb.put_recording", "kb.put_doc":
 			return ps.extensionKBCall(ctx, id, method, params)
-		case "assistant.conversations", "assistant.messages", "assistant.memory", assistantwire.MethodAssistantEntriesList: // assistant.read, assistant.memory.read (extension_assistant_read.go)
+		case "assistant.conversations", "assistant.messages", "assistant.memory", assistantwire.MethodAssistantEntriesList,
+			assistantwire.MethodAssistantRulebooksList: // assistant.read, assistant.memory.read, assistant.entries.read (extension_assistant_read.go)
 			return ps.extensionAssistantCall(ctx, id, method, params)
+		case assistantwire.MethodAssistantEntriesWrite, assistantwire.MethodAssistantEntriesWithdraw: // assistant.entries.write (rulebook_tokens.go)
+			return ps.extensionRulebookCall(ctx, id, method, params)
 		case "machines.pair_link", "machines.status": // machines.pair / machines.read (extension_machines.go)
 			return ps.extensionMachinesCall(ctx, id, method, params)
 		case "browser.machines", "browser.run": // browser.run (extension_browser.go)
@@ -1593,7 +1615,7 @@ func extensionSource(connectorID string) string {
 // connectorManifest is a contribution to connectors as the connector registry declares it.
 func connectorManifest(c extension.ConnectorItem) connector.Manifest {
 	m := serve.Manifest{ID: c.ID, Name: c.Name, Capabilities: slices.Clone(c.Capabilities), Hosts: c.Hosts, AgentTools: c.AgentTools,
-		Unlisted: c.Unlisted, ConfirmAlways: c.ConfirmAlways, PollSeconds: c.PollSeconds, Kinds: c.Kinds, ArchiveSources: c.ArchiveSources,
+		Unlisted: c.Unlisted, ConfirmAlways: c.ConfirmAlways, WritePolicies: c.WritePolicies, PollSeconds: c.PollSeconds, Kinds: c.Kinds, ArchiveSources: c.ArchiveSources,
 		MetaDescription: c.MetaDescription, CLI: c.CLI}.Of()
 	slices.Sort(m.Capabilities)
 	return m

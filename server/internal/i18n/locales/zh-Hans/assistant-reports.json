@@ -151,6 +151,7 @@
   "verdict_taken_supervisor": "按推荐来，已交给这个任务的督办，没有直接发给 Agent",
   "decision_chosen_supervisor": "已选：{option}。已记入待办的决定并交给它的督办",
   "finding_drop_for_supervisor": "已记下并交给这个任务的督办，没有发给 worker",
+  "finding_drop_owner_required": "当前渠道无法验证你的选择。请在 Persona 中打开这项决策并选择。卡片仍可作答。",
   "finding_drop_to_supervisor": "用户已回答调查发现 {finding} 的丢弃决定 {decision}：{option}。已记下供你处理，没有发给 worker；请用 task_review 的 verdict=findings 记录处置。",
   "delivery_verification_unavailable": "任务 {task} 暂不能验收：交付状态暂时无法验证，{pr}（{reason}）。这不代表任务没有完成。请保持当前状态，待验证服务恢复后再次检查；不要仅因无法验证就要求重新合并、部署、搁置或取消。",
   "delivery_host_not_connected": " {pr} 的交付没有核对：Persona 还读不了 {host} 上的合并请求，以你的督办证据为准。",
@@ -205,5 +206,8 @@
   "batch_item_redacted_title": "私密任务",
   "batch_reload_failed_note": "暂时无法刷新剩余待拍板列表，请稍后发 /decisions 查看是否还有未处理项。",
   "batch_remaining_heading": "**剩余待拍板**（{count} 项）",
-  "batch_all_clear": "当前没有更多待拍板事项。"
+  "batch_all_clear": "当前没有更多待拍板事项。",
+  "accept_delivery_changed": "交付记录在评审后发生了变化，请让主管复核最新交付后再通过。",
+  "accept_round_changed": "验收轮次已变化，请刷新待办后使用最新的通过按钮。",
+  "accept_store_unavailable": "暂时无法保存验收结果，请稍后重试；若持续失败，请将此待办提供给服务管理员排查。"
 }

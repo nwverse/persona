@@ -953,6 +953,19 @@ describe("messages kept across a reload", () => {
     expect(store.size).toBe(1); // only the other conversation
   });
 
+  it("restores the Inbox item identity until the handoff reaches the transcript", () => {
+    const text = "Summarize the update.";
+    const inboxItemId = "lark:example:42";
+    noteSent("m", "s", { text, inboxItemId });
+
+    reload();
+    restoreOutbox("m", "s");
+    expect(outbox()["m/s"]).toMatchObject([{ state: "sent", text, inboxItemId }]);
+    settleOutbox("m", "s", [{ id: "handoff-copy", client_msg_id: "hub-generated", text, images: [] }]);
+    expect(outbox()["m/s"]).toBeUndefined();
+    expect(store.size).toBe(0);
+  });
+
   it("a restored uncertain send keeps its reason and Check, never a new id", () => {
     keepFailed("m", "s", { id: "a6", text: "到了吗", images: [], at: 1000 }, new ApiError(502, "x", { delivered: "unknown" }));
     const reason = outbox()["m/s"][0].error;

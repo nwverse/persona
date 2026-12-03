@@ -475,8 +475,8 @@ required evidence still opens the tab and leaves it open. Git worktrees, branche
 
 ## Tern
 
-[Tern](https://stencil.so) is Stencil's multiplexing terminal. The node drives it through its `tern` command line (`server/internal/terncli`,
-`node/hosttern.go`, #2154): nothing else to install, and `tern` is found on PATH, in `~/.local/bin` or in the app bundle
+[Tern](https://stencil.so) is Stencil's multiplexing terminal. The node drives it through its `tern` command line (`server/internal/modules/engines-extra/terncli`,
+`server/internal/modules/engines-extra/ternhost`, wired through `server/internal/node/engineport`, #2154): nothing else to install, and `tern` is found on PATH, in `~/.local/bin` or in the app bundle
 (`/Applications/Tern.app/Contents/MacOS/tern`), so a node with only the system's PATH (launchd, systemd) finds it too.
 
 - **Spaces, slots, panes**: Tern's sessions are spaces and their tabs slots; every terminal block is a pane, `tern:<block id>` (the number Tern
@@ -498,13 +498,13 @@ required evidence still opens the tab and leaves it open. Git worktrees, branche
   directory, then the launcher is typed with `tern run`. `tern rename` names sessions and tabs. Closing a pane closes its block; a session left with
   no blocks that no window shows (one Persona opened) is ended, since Tern keeps an empty session otherwise.
 - **Not yet**: live terminal and phone takeover (no stream), new worktrees, events from windows other than the first.
-- **Live test**: `go test -tags ternlive -run TernLive ./internal/node/ -v` opens a hidden session of its own, drives it and closes it again;
+- **Live test**: `go test -tags ternlive -run TernLive ./internal/modules/engines-extra/ternhost -v` opens a hidden session of its own, drives it and closes it again;
   the user's own sessions are only counted. Pitfalls: `docs/lessons/tern.md`.
 
 ## Rex
 
-Rex is a multiplexing terminal driven through its `rex` CLI and server control API (`server/internal/rexcli`,
-`server/internal/node/hostrex.go`, #12334). `rex` is located on PATH, in `~/.local/bin/rex`, or on macOS inside
+Rex is a multiplexing terminal driven through its `rex` CLI and server control API (`server/internal/modules/engines-extra/rexcli`,
+`server/internal/modules/engines-extra/rexhost`, wired through `server/internal/node/engineport`, #12334). `rex` is located on PATH, in `~/.local/bin/rex`, or on macOS inside
 `~/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex` and
 the Rex app bundles. Every command passes `--autostart=false` so probing and snapshotting never launch a Rex server
 unexpectedly.
@@ -542,7 +542,9 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
   (`t3 auth session issue --subject mcp-client`, labelled Persona, so it shows in T3 Code's settings), keeps the token in memory only and revokes
   the session when the bridge stops. A session T3 Code no longer takes ends the bridge, which issues a new one.
 - **Reading**: projects, threads and timelines through the server's `/mcp` endpoint (`t3_project_list`, `t3_thread_list`, `t3_thread_read`),
-  every 2 seconds. A thread is session `t3code-<thread id>`; its project's folder is its space. Messages, reasoning and tool calls are shown;
+  every 2 seconds. A thread is session `t3code-<thread id>`; its project's folder is its space. A thread T3 Code launched for an MCP caller,
+  every `t3 thread start` among them, has the id `mcp:<uuid>`: a character a session id does not take becomes `_`, and the first 8 hex
+  digits of the id's SHA-256 follow (`t3code-mcp_<uuid>-<hash>`), so two thread ids never share a session id. Messages, reasoning and tool calls are shown;
   checkpoints and other bookkeeping items are not. A call T3 Code records as a dynamic tool shows under its own tool's name with its input (an
   AskUserQuestion as the questions it asked), and a question as its text, options and, once answered, its answer, not as raw JSON.
 - **Waiting on the user**: a run that asks a question or wants an approval keeps running in T3 Code, and its thread's status says only
@@ -555,10 +557,26 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
   them, a multi-select as a list, typed text where the question takes it). A question answered in T3 Code takes its card back; a card handed
   back to the computer leaves the question to T3 Code. In a thread above the ceiling, full access among them, the question is shown in the
   chat and answered in T3 Code.
-- **Writing**: a message is `t3 thread send` and a new thread `t3 thread start` (the message on standard input), which run with the machine
+- **Writing**: a message is `t3 thread send` and a new thread `t3 thread start` (the message on standard input; pictures below), which run with the machine
   owner's authority as T3 Code's own clients do. A session the bridge issues has T3 Code's narrowest mode ceiling (approval-required), which
   would refuse sending to threads in T3 Code's default full-access mode. A new thread goes to the T3 project whose folder is the deepest one holding
-  the chosen directory, with that project's default model and mode; a directory outside every T3 project is refused.
+  the chosen directory, in that project's default mode; a directory outside every T3 project is refused.
+- **Provider and model of a new thread** (`node/t3codebridge_models.go`): T3 Code starts a thread with the model its caller passes, else
+  its project's default model, and refuses a start in a project that has none ("Pass modelSelection: the project has no default model").
+  A project made with `t3 project`, the MCP tools or a folder opened in the desktop app has none until the user sets one, so the bridge
+  passes the provider and model itself (`t3 thread start --provider --model`, `t3_thread_launch`'s `modelSelection`), from the launcher,
+  its kind of agent (the node passes `agent_type` to T3 Code's bridge) and the model the start asked for, and from what
+  `orchestrator_capabilities` lists:
+  - the provider is T3 Code's provider instance named as the launcher; else, among the usable ones (enabled, installed, signed in: no
+    constraint listed) of the launcher's kind (Claude Code `claudeAgent`, Codex `codex`, Antigravity `antigravity`, Cursor `cursor`, Pi `pi`,
+    OpenCode `opencode`), the project's default model's instance, else the one named after the driver, else the first listed;
+  - the model is the one picked when that provider offers it (a model it does not offer is logged and left out); else the project's default
+    model when it is that provider's; else the first model T3 Code lists for it, the top of its model picker in the user's order;
+  - a start that names neither a launcher nor a model in a project with a default model leaves both to T3 Code.
+
+  A launcher of a kind T3 Code has no usable provider of (Antigravity turned off, TRAE CLI) is refused with `launcher_kind_missing` (409),
+  naming the providers it can use: at the start, and again at a waiting session's first message, as T3 Code's providers may change
+  between them. Nothing is sent. The thinking effort and the permission mode picked in New Agent are not passed on.
 - **Starting without a first message**: T3 Code starts a thread only with its first message, while the apps' New Agent starts a
   Claude Code session with none and sends what was typed as an ordinary message once the session is there. Such a start opens a
   waiting session of the bridge's own (`t3code-new-<uuid>`, idle and empty, in the project that holds the directory;
@@ -566,11 +584,24 @@ all talk to that server. With T3 Code enabled, the node runs an in-process runti
   session's id, so the page that opened it, the messages after it and the list keep one session. A message sent while the
   first one is starting the thread waits for it, then goes to that thread. Closing a waiting session forgets it. The link
   lives in the bridge's memory: after the node or the bridge restarts, the thread is listed under its own `t3code-<thread id>`.
+- **Pictures**: `t3 thread send` and `t3 thread start` take text only, so a message with pictures goes through T3 Code's MCP tools for
+  outside clients (`node/t3codebridge_pictures.go`): each picture is announced with `t3_attachment_prepare_upload`, its bytes are POSTed to
+  the upload address on the server's own origin, and `t3_thread_send_attachments` sends the message with them to its thread, or
+  `t3_thread_launch` starts a thread with them as `t3 thread start` does (a start, or a waiting session's first message). Those tools refuse a
+  thread above the caller's mode ceiling, so each such message is sent with a session of its own at full access, as the t3 command line signs
+  in for each of its commands: the bridge registers an MCP client named `Persona pictures <id>` with T3 Code's sign-in for MCP clients
+  (`/oauth/mcp/register`), approves it at full access with a one-time pairing code from `t3 auth pairing create` (two minutes, the scopes a
+  full-access session holds), exchanges the approval's code for the token (`/oauth/mcp/token`, PKCE), and revokes the session once the
+  message is sent (`t3 auth session revoke`, found by its name in `t3 auth session list`). Uploads a refused send leaves are discarded. T3
+  Code takes PNG, JPEG, GIF and WebP pictures, at most 10 MB each and 8 in a message; a message with any other is refused whole
+  (`image_input_unsupported`), never sent without them. A start through the node still carries its pictures as saved files named in its
+  prompt, as for every runtime but Antigravity's. T3 Code's MCP timeline leaves a message's attachments out, so the session's history in
+  Persona shows the message's text and T3 Code shows its pictures.
 - **Interrupting and closing**: Stop is `t3_thread_interrupt`, which the session's ceiling allows only for threads at approval-required; a
   thread above it is refused with a line saying to stop it in T3 Code. Closing archives the thread.
 - **Not supported**: answering approvals (T3 Code's MCP tools cannot) and questions in threads above approval-required (both show as Needs
-  you and are answered in T3 Code), pictures (refused, never dropped), changing modes, choosing the model, worktrees, rewinding. Not yet
-  tested against a live T3 Code install; the tests run a synthetic MCP server and command line.
+  you and are answered in T3 Code), changing modes, changing a thread's model after it started, worktrees, rewinding. The tests run a synthetic MCP server and
+  command line; starts and pictures were also checked against a throwaway T3 Code 0.1.11 server.
 
 ## tmux (approvals only)
 
@@ -718,8 +749,9 @@ After reboot, launchd / systemd starts node, but no terminal has started classic
   Only with herdr or herdr + Herdr App, only classic herdr; herdr-core has its own lifecycle and is untouched. Not from polling,
   only those two occasions.
 - **How**: `herdr server` (v0.9.5 headless foreground server), in a separate session (`setsid`) so node restarts do not kill it.
-  On Linux with a systemd user manager, when a persistent `persona-herdr.service` user unit is installed and enabled (or already active/activating) for the default server, the node delegates to `systemctl --user start persona-herdr.service` (or waits when it is already active/activating) instead of launching a competing transient unit; otherwise Linux systemd-user nodes use `systemd-run --user --unit=persona-herdr-server` (stopping the node unit kills its whole cgroup).
+  On Linux with a systemd user manager, when a persistent `persona-herdr.service` user unit is installed and enabled (or already active/activating) for the default server, the node delegates to `systemctl --user start persona-herdr.service` (or waits when it is already active/activating) instead of launching a competing transient unit; otherwise Linux systemd-user nodes use `systemd-run --user --unit=persona-herdr-server` (stopping the node unit kills its whole cgroup). With systemd 243 or later that transient unit gets `-p OOMPolicy=continue`, so a kernel OOM kill of one pane's process does not make systemd stop the server and every pane in it (#18675).
   Wait for connectable socket (at most 20 seconds) before create / continue.
+- **Each Agent in its own scope (Linux, #18675)**: a start that runs from a start file (herdr, herdr-core, Orca; a POSIX pane shell, not fish or PowerShell) first moves the pane's shell into a transient `persona-agent-<session>-<hash>.scope` of the user's systemd manager (`busctl --user call … StartTransientUnit` with the shell's PID, `CollectMode=inactive-or-failed`, and `OOMPolicy=continue` on systemd 253 or later), and waits up to about a second until `/proc/$$/cgroup` shows it. The Agent and everything it runs are then accounted and OOM-killed apart from herdr, the node and the other Agents. Any failure is ignored and the Agent starts where it would have before. The node uses it when it finds a reachable systemd user manager and `busctl`; `PERSONA_AGENT_SCOPE=off` in the node's environment turns it off (`server/internal/node/agentscope.go`).
 - **Clean environment**: herdr server passes its environment to every pane and claude. Node uses `env -i` with only `HOME`, `USER`, `LOGNAME`, `TMPDIR`, language,
   `XDG_*`, `HERDR_SOCKET_PATH`, `HERDR_SESSION`, `HERDR_CONFIG_PATH` (the server reads the config file the node reads for the worktrees directory), `PERSONA_HOME` (panes find the node socket in that directory), then user's login shell (`$SHELL -l -c 'exec herdr server'`; if launchd has no `SHELL`, read account login shell).
   PATH comes from that shell, which starts from the system directories with the tool directories after them: hub.json `machines[].extra_path` and the mise / asdf shims

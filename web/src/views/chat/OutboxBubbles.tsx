@@ -3,13 +3,30 @@
 // computer's input box holds text it can clear), uncertain ones with their reason (waiting for approval on the computer, when
 // the computer said so) and a read-only "Check" if automatic reconciliation is inconclusive.
 import { useRef, useState } from "react";
+import { findContextBlocks } from "../../lib/compatibility";
+import { contextBody } from "../../lib/context-body";
 import { checkOutbox, discardOutbox, entryReason, heldOnComputer, outboxMessage, retryOutbox, type OutboxEntry } from "../../lib/outbox";
 import { navigate } from "../../lib/router";
+import { tagAttrs } from "../../lib/turns";
 import { toast } from "../../ui/atoms";
 import { UserBubble } from "./SegmentView";
 import { useChatActions } from "./chat-actions";
 import { matchesQueuedEntry } from "./queue-entries";
 import { t } from "../../i18n";
+
+function matchesInboxHandoff(raw: string, entry: OutboxEntry): boolean {
+  if (!entry.inboxItemId) return false;
+  const payload = entry.text.trim();
+  const queued = raw.trim();
+  if (!payload || !queued.endsWith(payload)) return false;
+
+  // inbox/handoff.md prepends one context with the same write-back item argument in every language.
+  // Compare the entire submitted payload so two instructions with different source contexts stay distinct.
+  const prefix = queued.slice(0, queued.length - payload.length).trimEnd();
+  const [wrapper] = findContextBlocks(prefix);
+  return wrapper?.start === 0 && wrapper.end === prefix.length && tagAttrs(wrapper.attrs).kind === "context" && wrapper.body.includes("inbox_suggest")
+    && wrapper.body.includes(`item: "${contextBody(entry.inboxItemId)}"`);
+}
 
 /** Drops non-failed outbox entries already represented in Session.queued (1-to-1) so a queued follow-up never shows as
  *  both a QueuePanel row and a duplicate faded bubble in the chat stream (#14871). Failed entries always stay visible. */
@@ -18,7 +35,7 @@ export function dedupeQueuedOutbox(entries: OutboxEntry[], queued?: string[]): O
   const remaining = queued.slice();
   return entries.filter((entry) => {
     if (entry.state === "failed") return true;
-    const i = remaining.findIndex((raw) => matchesQueuedEntry(raw, { raw: entry.text, images: entry.images }));
+    const i = remaining.findIndex((raw) => matchesInboxHandoff(raw, entry) || matchesQueuedEntry(raw, { raw: entry.text, images: entry.images }));
     if (i === -1) return true;
     remaining.splice(i, 1);
     return false;

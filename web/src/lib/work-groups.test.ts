@@ -1,7 +1,7 @@
 // Ported from cindy's workGroupDeliveryProse / workGroupDurationAnchor / workGroupRunningSubagent / workGroupHistoryGap
 // tests (apps/desktop/src/renderer/__tests__), on transcript items instead of cindy's chat messages.
 import { describe, expect, it } from "vitest";
-import { exchangeSteps, segments } from "./turns";
+import { chatLines, exchangeSteps, segments } from "./turns";
 import type { Item } from "./types";
 import {
   nestedLineDefault,
@@ -12,6 +12,7 @@ import {
   explorationSummary,
   groupOpens,
   groupTitle,
+  isThinkingOnlyGroup,
   isRowStep,
   isWorkflowStep,
   planCardStep,
@@ -312,6 +313,36 @@ describe("the timeline inside a summary", () => {
     expect(inner(b).map((g) => g.live)).toEqual([false, false, true]);
   });
 
+  it.each([true, false])("places interleaved narration once inside open work (live: %s)", (live) => {
+    const s = segments(turn())[0];
+    const draw = (open: boolean, streaming = false) =>
+      workBlocks(exchangeSteps(s), { live, interrupted: !live, streaming, turnStart: s.user?.ts, isOpen: () => open });
+    const collapsed = draw(false);
+    expect(topSteps(collapsed)).toEqual(["n1"]);
+    expect(folded(collapsed, "n1")).toBe(false);
+    const expanded = draw(true);
+    expect(topSteps(expanded)).toEqual([]);
+    expect(groups(expanded)[0].children.map(shape)).toEqual([["th1", "t1"], "n1", ["t2", "th2", "t3"]]);
+    expect(draw(true, true)).toEqual(expanded);
+    expect(workBlocks(exchangeSteps(s), { live: false, isOpen: () => true })).toEqual(
+      workBlocks(exchangeSteps(s), { live: false }),
+    );
+  });
+
+  it.each([true, false])("uses the interrupted turn's own boundary when a result arrives late (next turn: %s)", (nextTurn) => {
+    const items = [
+      user("u1", 0), ...tool("t1", "Read", 1000), say("n1", "Found it.", 2000),
+      mk("assistant", "tool_use", 3000, { id: "check", tool_name: "Bash", tool_use_id: "check" }),
+      mk("assistant", "notice", 4000, { text: "Interrupted" }),
+      ...(nextTurn ? [user("u2", 5000, "Next question.")] : []),
+      mk("user", "tool_result", 6000, { tool_use_id: "check", text: "Stopped." }),
+    ];
+    const s = chatLines(items).find((line) => line.kind === "segment")!.seg;
+    const nodes = workBlocks(exchangeSteps(s), { live: false, interrupted: s.cut, isOpen: () => true });
+    expect(topSteps(nodes)).toEqual(nextTurn ? [] : ["n1"]);
+    expect(folded(nodes, "n1")).toBe(nextTurn);
+  });
+
   it("without intermediate narration the summary keeps its steps directly (cindy's single level)", () => {
     const b = blocks([user("u1", 0), think("th1", 1000), ...tool("t1", "Bash", 2000), ...tool("t2", "Read", 3000), say("final", "Done.", 4000)]);
     expect(groups(b)[0].children.map(shape)).toEqual(["th1", "t1", "t2"]);
@@ -556,6 +587,30 @@ describe("titles and plans", () => {
 
   it("a group without its times is Work details", () => {
     expect(groupTitle({ kind: "group", id: "g", children: [], live: false })).toBe("工作过程");
+  });
+
+  it("identifies a nested run that contains only thinking steps (#20097)", () => {
+    const thinkingOnly: WorkGroupNode = {
+      kind: "group", id: "think-run", live: false, clock: "run", durationMs: 1000,
+      children: [{ kind: "step", step: { kind: "thinking", id: "th#0", item: think("th") } }],
+    };
+    const withTool: WorkGroupNode = {
+      kind: "group", id: "tool-run", live: false, clock: "run", durationMs: 1000,
+      children: [
+        { kind: "step", step: { kind: "thinking", id: "th#0", item: think("th") } },
+        { kind: "step", step: { kind: "tool", id: "t1", use: { id: "t1", seq: 1, role: "assistant", kind: "tool_use", tool_name: "Bash", tool_use_id: "t1", tool_input: {} }, images: [] } },
+      ],
+    };
+    const withText: WorkGroupNode = {
+      kind: "group", id: "text-run", live: false, clock: "run", durationMs: 1000,
+      children: [{ kind: "step", step: { kind: "text", id: "tx#0", item: say("tx", "narration") } }],
+    };
+    const liveThinking: WorkGroupNode = { ...thinkingOnly, live: true };
+    expect(isThinkingOnlyGroup(thinkingOnly)).toBe(true);
+    expect(isThinkingOnlyGroup(withTool)).toBe(false);
+    expect(isThinkingOnlyGroup(withText)).toBe(false);
+    // A live thinking run keeps the live "Working…" capsule label, not the static thinking title.
+    expect(isThinkingOnlyGroup(liveThinking)).toBe(false);
   });
 
   it("keeps every plan update in the manual trace, while planCardStep picks the latest list of two or more for the card", () => {

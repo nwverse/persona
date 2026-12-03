@@ -290,6 +290,19 @@ session-list metadata updates should not prefetch every recent chat's message bo
 observers and reuse immutable transcript projections across metadata-only events; background allocation can make the UI
 thread wait for garbage collection even when parsing itself runs on an IO dispatcher.
 
+## A read per watched row on every hint multiplies with the hub's activity (#19735)
+
+Bound-agent metadata answered each `sessions_list` hint by re-reading every watched agent's complete row, one request each, and
+the Inbox answered each `inbox` push with the whole list. Neither depended on what the person did: any agent running on the hub
+sent hints every few seconds, and the chat page stayed composed (still watching) while the process lived on in the background.
+A phone ended up making about seven `GET /api/v1/sessions` per hint and ~2.5 MB Inbox reads per push, reclaiming 100+ MB every
+few seconds, and ran out of its 256 MiB heap wherever the next large decode happened to be; the crash stacks named unrelated code.
+Follow a hint with one changes-only read since a revision you hold and re-read only the rows it names; follow a list with its
+delta protocol where the hub has one (`since` for sessions and the Inbox). Count requests per hint in a test (a fake that counts
+reads, many hints, a few watched rows): that is what regressed, not any single response. `largeHeap` would only have moved the limit.
+When adding a defaulted method to a transport interface, look for `object : X by delegate` fakes that override the old method: the
+new default runs on the delegate and bypasses the override.
+
 ## Installed extension details need their own dependency metadata (#1315)
 
 Decoding dependency and pack fields in an installation preview does not retain them in the installed detail's separate
@@ -1069,6 +1082,21 @@ An HTTP success may still carry per-machine discovery errors alongside useful ca
 status through service wrappers: merge returned rows into the prior list by machine/source/source ID, keeping missing
 prior rows until a complete refresh. Translate the identities in partial results just as in successful ones. A malformed
 or missing workspace list is a failure, not evidence that every workspace disappeared.
+
+## Never copy the whole chat per item of a batch, and bound chats nobody watches (#21189)
+
+A phone ran out of its 256 MiB heap in `ContinuityReducer.merge`, which copied the whole chat once per changed fold and once
+per work item of every batch (`for (old in byId.values.toList())` inside both loops), besides a copy of the map, of every
+item for the promotion evidence and of every promoted item on every merge. A running agent's pushes made it thousands of
+items, and up to 64 chats stayed in memory, the closed ones still subscribed or awaiting a transcript. Rewrite such loops as one
+pass with an iterator's `remove`, skip work that has no evidence, and keep the old implementation in the tests as a reference
+(`LegacyContinuityReducer`, `ContinuityMergeEquivalenceTest`) with an allocation budget (`ContinuityMergeBudgetTest`, thread
+allocated bytes). Bound what no page shows: an unobserved chat keeps its newest items with `hasMore` true, never cut inside a
+seq or a fold, never while an older page or range is on its way (it would land below the window and leave a hole).
+
+The same phone still read the 2.37 MB Inbox about 1.5 times a minute after #19756: the held cursor was dropped on every
+`managers` push, and the hub sends one whenever a "Needs you" count moves. A push that can mean "nothing you hold changed"
+needs a cheap check (whom the merged list asks) before throwing away a delta cursor. `largeHeap` would only have moved the limit.
 
 ## The NDK prebuilt host directory follows the OS (#9327)
 

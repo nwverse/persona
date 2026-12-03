@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -32,6 +33,9 @@ type Registry struct {
 	// from the ledger (SetUserRules), which can change while it runs and come after them.
 	rules []Rule
 	user  []Rule
+	uses  map[string]*userRuleUse
+	// ruleUsed is notified when a bounded user rule consumes a turn.
+	ruleUsed func(ctx context.Context, id string, used int)
 	// autoConfirm are the hub-side guarded conditional auto-confirm policies (manager.json connector_auto_confirm).
 	autoConfirm []AutoConfirmPolicy
 	off         map[string]bool // switched off by the user (SetEnabled)
@@ -45,6 +49,10 @@ type Registry struct {
 	workers   sync.WaitGroup
 	// sent is told of every gated write that went out (SetSent).
 	sent func(ctx context.Context, s Sent)
+	// ledgerGuard authorizes writes of declared ledger policies (SetLedgerGuard); batches are the write batches the
+	// user allowed with one card (write_policy_gate.go).
+	ledgerGuard LedgerGuard
+	batches     batchGrants
 }
 
 type starter struct {
@@ -66,11 +74,39 @@ func NewRegistry(rules []Rule) *Registry {
 // allow (UserRule.Validate) is left out and named in the error, the rest are set all the same: a rule left out can only
 // make the gate ask more. nil or empty leaves the gate as the hand-written rules alone make it.
 func (r *Registry) SetUserRules(list []UserRule) error {
-	rules, err := userRuleSet(list)
 	r.mu.Lock()
+	rules, uses, err := userRuleSetWithUses(list, r.uses)
 	r.user = rules
+	r.uses = uses
 	r.mu.Unlock()
 	return err
+}
+
+// SetUserRuleUsed registers a callback invoked whenever a user rule with a turn limit or TTL consumes a turn.
+func (r *Registry) SetUserRuleUsed(f func(ctx context.Context, id string, used int)) {
+	r.mu.Lock()
+	r.ruleUsed = f
+	r.mu.Unlock()
+}
+
+func (r *Registry) userRuleUsed() func(ctx context.Context, id string, used int) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.ruleUsed
+}
+
+// UserRuleUsedCount returns the current atomic used count for the user rule with id (0 if none is tracked).
+func (r *Registry) UserRuleUsedCount(id string) int {
+	if r == nil {
+		return 0
+	}
+	r.mu.RLock()
+	use := r.uses[id]
+	r.mu.RUnlock()
+	if use == nil {
+		return 0
+	}
+	return int(use.used.Load())
 }
 
 // UserRules are the rules SetUserRules set, as the gate runs them (do not change them): what the node's Lark gate is
@@ -470,7 +506,7 @@ func (r *Registry) call(ctx context.Context, name string, args json.RawMessage, 
 	var through LetThrough
 	var approval *AutoConfirmApproval
 	if gated {
-		res, how, appr := gate(ctx, r.gateRules(), r.autoConfirmPolicies(), c, a, name, args, ask)
+		res, how, appr := gate(ctx, r.gateRules(), r.autoConfirmPolicies(), gatePolicy{ledger: r.ledger(), batches: &r.batches}, c, a, name, args, ask, r.userRuleUsed())
 		if res != nil {
 			return *res
 		}
@@ -555,7 +591,8 @@ type Info struct {
 	// ConfigSource reports where this connector is configured ("hub_config" or "extension"). Omitted by older hubs.
 	ConfigSource string `json:"config_source,omitempty"`
 	// AuthMode reports whether this connector uses account sign-in ("account") or runs accountless ("none"). Omitted by older hubs.
-	AuthMode string `json:"auth_mode,omitempty"`
+	AuthMode   string                     `json:"auth_mode,omitempty"`
+	SyncHealth []connectorwire.SyncHealth `json:"sync_health,omitempty"`
 }
 
 // MachineOnline tells every connector that depends on a computer that machine id just connected.
@@ -575,7 +612,7 @@ func (r *Registry) Infos(ctx context.Context) []Info {
 		configSource, authMode := connectorMetadata(c, st)
 		info := Info{ID: c.ID(), Name: DisplayName(ctx, c), Status: st.State, Account: st.Account, Via: st.Via, Error: st.Error, Guide: st.Guide, GuideURL: st.GuideURL, MissingScopes: st.MissingScopes,
 			LastSync: when(st.LastSync), LastEvent: when(st.LastEvent), Capabilities: Capabilities(c), Enabled: r.Enabled(c.ID()),
-			ConfigSource: configSource, AuthMode: authMode}
+			ConfigSource: configSource, AuthMode: authMode, SyncHealth: st.SyncHealth}
 		if hosts := c.Manifest().Hosts; len(hosts) > 0 {
 			info.Hosts = hosts
 		}

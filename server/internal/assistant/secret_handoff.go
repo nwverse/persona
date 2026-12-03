@@ -28,8 +28,9 @@ import (
 //
 //   - Before anything is asked (handoffPrepare): the names and references are checked, the hub must say it holds every
 //     answer to the card (Hello.SecretHandoffGate), the computer must be one this manager connects whose node announced
-//     secret_env, the launcher must be Claude Code's (a Claude-type managed launcher or plain claude), and each
-//     reference's provider must be installed and on. Any of these failing is the tool's error: no card, no start.
+//     secret_env, the launcher must be Claude Code's (a Claude-type managed launcher, plain claude, or a launcher
+//     script or shell function or alias the computer lists: handoffLauncher), and each reference's provider must be
+//     installed and on. Any of these failing is the tool's error: no card, no start.
 //   - The card (handoffApprove): a permission card under the reserved tool name proto.SecretHandoffTool, naming each
 //     item as its provider describes it, the variable, the Agent and the computer, never a reference or a value. Only
 //     an approval the hub relayed with the device it vouched for counts (resolveApproved); a channel, the assistant, a
@@ -46,6 +47,7 @@ type handoffSecrets interface {
 	DescribeSecret(ctx context.Context, reference string) (extmgr.SecretDescription, error)
 	ResolveSecret(ctx context.Context, reference string, purpose wire.SecretPurpose, approvedBy string) (string, error)
 	HandoffRuleCovers(ctx context.Context, reference, launcher, machine string) bool
+	FillRuleCovers(ctx context.Context, item, site, machine string) bool // secret_fill.go
 	AddHandoffRules(ctx context.Context, rules []extmgr.HandoffRule) error
 }
 
@@ -81,7 +83,10 @@ type handoffVar struct {
 type secretHandoff struct {
 	machine, machineName string
 	launcher             string
-	vars                 []handoffVar
+	// launcherKind and launcherShown are what the card names the start by (handoffLauncher).
+	launcherKind  proto.HandoffLauncherKind
+	launcherShown string
+	vars          []handoffVar
 }
 
 // handoffResult is one variable's outcome, for the model: never a value or a reference.
@@ -139,10 +144,11 @@ func (s *Service) handoffPrepare(ctx context.Context, machine, machineName strin
 	}
 	launcher, _ := params["launcher"].(string)
 	launcher = s.startLauncher(ctx, launcher)
-	if l, managed := s.managedNamed(ctx, launcher); managed && l.AgentType() != "claude" || !managed && launcher != "claude" {
-		return nil, fmt.Errorf("secrets can be handed only to Claude Code with a provider Persona manages or plain claude, not %q", launcher)
+	kind, shown, err := s.handoffLauncher(ctx, machine, machineName, launcher, nodes)
+	if err != nil {
+		return nil, err
 	}
-	h.launcher = launcher
+	h.launcher, h.launcherKind, h.launcherShown = launcher, kind, shown
 	hs := s.handoffSecrets()
 	if hs == nil {
 		return nil, errors.New("this manager has no secret providers")
@@ -164,6 +170,72 @@ func (s *Service) handoffPrepare(ctx context.Context, machine, machineName strin
 		}
 	}
 	return h, nil
+}
+
+// handoffLauncher is what a hand-off's Agent starts through on machine, as its card names it: a Claude provider Persona
+// manages, plain claude, or a Claude Code launcher the computer lists as a script on its PATH or a function or alias
+// of its login shell (owner decision 2026-12-02, #20563: any launcher script, and shell functions and aliases; the
+// card shows which, as information, not a restriction). The last three only to a node that takes them
+// (nodeproto.SecretEnvLaunchers); another agent's launcher, a runtime's or one the computer does not list, never.
+func (s *Service) handoffLauncher(ctx context.Context, machine, machineName, launcher string, nodes nodeAnnouncer) (proto.HandoffLauncherKind, string, error) {
+	refuse := fmt.Errorf("secrets can be handed only to Claude Code started by a provider Persona manages, plain claude, "+
+		"a launcher script or a function or alias of the computer's shell, not %q", launcher)
+	if l, managed := s.managedNamed(ctx, launcher); managed {
+		if l.AgentType() != "claude" {
+			return "", "", refuse
+		}
+		return proto.HandoffLauncherProvider, launcher, nil
+	}
+	if launcher == "claude" {
+		return proto.HandoffLauncherClaude, launcher, nil
+	}
+	list, err := s.machineLaunchers(ctx, machine)
+	if err != nil {
+		return "", "", fmt.Errorf("%v (the launchers of %s could not be read: %v)", refuse, machineName, err)
+	}
+	i := slices.IndexFunc(list, func(l proto.Launcher) bool { return l.Name == launcher })
+	if i < 0 || list[i].Agent != "" || list[i].External != nil {
+		return "", "", refuse
+	}
+	l := list[i]
+	var kind proto.HandoffLauncherKind
+	shown := l.Name
+	switch {
+	case l.Source == "path":
+		kind = proto.HandoffLauncherScript
+		if l.Path != "" {
+			shown = l.Path
+		}
+	case l.Source != "" && l.Source != "zshrc":
+		return "", "", refuse
+	case l.ShellKind == proto.LauncherShellFunction:
+		kind = proto.HandoffLauncherFunction
+	case l.ShellKind == proto.LauncherShellAlias:
+		kind = proto.HandoffLauncherAlias
+	default:
+		kind = proto.HandoffLauncherShell
+	}
+	if !nodes.NodeAnnounced(machine, nodeproto.SecretEnvLaunchers) {
+		return "", "", fmt.Errorf("%s's Persona Link is older than secrets for launcher scripts and shell launchers: update it there, "+
+			"or start with a provider Persona manages or plain claude", machineName)
+	}
+	return kind, shown, nil
+}
+
+// handoffStarts is the card's sentence on what starts, for a launcher of the computer's own ("" for a provider Persona
+// manages or plain claude): it goes in the summary, which every app shows (the push, "Needs you").
+func handoffStarts(l i18n.Lang, h *secretHandoff) string {
+	switch h.launcherKind {
+	case proto.HandoffLauncherScript:
+		return i18n.T(l, "assistant-secret_handoff.starts_script", i18n.Args{"path": h.launcherShown})
+	case proto.HandoffLauncherFunction:
+		return i18n.T(l, "assistant-secret_handoff.starts_function", i18n.Args{"name": h.launcherShown})
+	case proto.HandoffLauncherAlias:
+		return i18n.T(l, "assistant-secret_handoff.starts_alias", i18n.Args{"name": h.launcherShown})
+	case proto.HandoffLauncherShell:
+		return i18n.T(l, "assistant-secret_handoff.starts_shell", i18n.Args{"name": h.launcherShown})
+	}
+	return ""
 }
 
 // handoffApprove has the hand-off approved: by Always rules that cover every variable, else on its card. approvedBy is
@@ -193,12 +265,21 @@ func (s *Service) handoffApprove(ctx context.Context, convMachine, self string, 
 	}
 	// Where it runs and what it is asked, for the card itself: never in the summary, which is also the push's text.
 	input.Agent, input.MachineName, input.Cwd, input.Prompt = agent, h.machineName, cwd, clip(oneLine(prompt), 200)
+	input.Launcher, input.LauncherKind = h.launcherShown, h.launcherKind
+	summary := handoffSummary(l, len(names), agent, h.machineName)
+	if starts := handoffStarts(l, h); starts != "" {
+		sep := ""
+		if l == i18n.En {
+			sep = " "
+		}
+		summary += sep + starts
+	}
 	raw, _ := json.Marshal(input)
 	now := time.Now().UTC()
 	expires := now.Add(ownerCardMaxWait)
 	ix := proto.Interaction{ID: "ix_" + randomHex(6), MachineID: convMachine, SessionID: self, SessionTitle: "Persona",
 		Kind: proto.IxPermission, ToolName: proto.SecretHandoffTool, ToolInput: raw, ToolTitle: i18n.T(l, "assistant-secret_handoff.title"),
-		Summary:     handoffSummary(l, len(names), agent, h.machineName),
+		Summary:     summary,
 		AlwaysLabel: i18n.T(l, "assistant-secret_handoff.always", i18n.Args{"launcher": h.launcher, "machine": h.machineName}),
 		CreatedAt:   now, ExpiresAt: expires, SeenTTLSeconds: secondsCeil(handoffCardWait)}
 	r, err := s.ask(withCard(ctx, cardSecretForm), ix)

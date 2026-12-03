@@ -2,9 +2,12 @@ package kbhistory
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // The paces kb.history's profiles and overrides in manager.json give (the assistant's TestHistoryConfigFromManagerJSON
@@ -33,5 +36,34 @@ func TestPaceFromManagerJSON(t *testing.T) {
 	}
 	if Indexed(nil) { // not open: nothing says it has one (was in the assistant's TestHistoryWaitsForTheSearchIndexTheLaneBuilds)
 		t.Fatal("no knowledge base, yet indexed")
+	}
+}
+
+func TestNullStatusJSONAndReasonTextPreservation(t *testing.T) {
+	data := t.TempDir()
+	statusPath := historyStatusPath(data)
+	if err := os.MkdirAll(filepath.Dir(statusPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statusPath, []byte("null\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ReadStatus(data); got == nil {
+		t.Fatal("ReadStatus returned nil map for null status.json")
+	}
+	UpdateStatus(data, "lark", func(st *SourceStatus) {
+		st.State = "running"
+	})
+	if got := ReadStatus(data)["lark"].State; got != "running" {
+		t.Fatalf("UpdateStatus after null status.json: got %q, want running", got)
+	}
+
+	r := historyReason{
+		Code: "source_stop",
+		Args: map[string]string{"text": "clobbered"},
+		Text: "rate limited",
+	}
+	if got := historyReasonText(i18n.En, r); got != "the source asked to stop: rate limited" {
+		t.Fatalf("historyReasonText = %q, want %q", got, "the source asked to stop: rate limited")
 	}
 }

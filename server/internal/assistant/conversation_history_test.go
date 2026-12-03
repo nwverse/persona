@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -49,15 +50,21 @@ func (rt *historyRuntime) page(_ string, raw json.RawMessage) (any, error) {
 		from = *p.After
 		rt.after = append(rt.after, from)
 	}
+	if p.Through != nil {
+		from = max(0, intValue(p.From)-1)
+	}
 	for _, it := range rt.items {
 		end = max(end, it.Seq)
 	}
-	if !rt.sdkEnd {
+	if !rt.sdkEnd && p.Through == nil {
 		end = max(end, from)
+	}
+	if p.Through != nil {
+		end = min(end, *p.Through)
 	}
 	items := []proto.Item{}
 	for _, it := range rt.items {
-		if it.Seq <= from || (p.Before != nil && *p.Before > 0 && it.Seq >= *p.Before) {
+		if it.Seq <= from || (p.Before != nil && *p.Before > 0 && it.Seq >= *p.Before) || (p.Through != nil && it.Seq > *p.Through) {
 			continue
 		}
 		items = append(items, it)
@@ -71,7 +78,7 @@ func (rt *historyRuntime) page(_ string, raw json.RawMessage) (any, error) {
 	}
 	more, hasMore := false, false
 	if len(items) > limit {
-		if p.After != nil {
+		if p.After != nil || p.Through != nil {
 			items = items[:limit]
 			end = items[len(items)-1].Seq
 			more = true
@@ -84,8 +91,12 @@ func (rt *historyRuntime) page(_ string, raw json.RawMessage) (any, error) {
 	if p.Before != nil && *p.Before > 0 {
 		end = *p.Before - 1
 	}
+	moreAfter := more
+	if p.Through != nil {
+		moreAfter = false
+	}
 	return map[string]any{"items": items, "history": rt.history, "from_seq": from, "to_seq": end,
-		"has_more": hasMore, "more_after": more}, nil
+		"has_more": hasMore, "more_after": moreAfter, "more": p.Through != nil && more}, nil
 }
 
 func historyFixture(t *testing.T, logs ...func(string, ...any)) (*Service, *fakeHub, *db.DB, *historyRuntime) {
@@ -818,6 +829,42 @@ func (m *memHistoryStore) ConversationItems(_ context.Context, machine, sid, his
 		} else {
 			out = out[:limit]
 		}
+	}
+	return out, nil
+}
+
+func (m *memHistoryStore) ConversationItemsContaining(_ context.Context, machine, sid, history string, after, through int, needle []byte, limit int) ([]conversationlog.Item, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	k := searchKey{machine, sid}
+	h := m.history[k]
+	if h == nil || h.History != history {
+		return nil, db.ErrConversationHistoryChanged
+	}
+	if len(needle) == 0 || through <= after || limit <= 0 {
+		return nil, nil
+	}
+	var out []conversationlog.Item
+	for _, row := range m.items[k] {
+		if row.Item.Seq <= after || row.Item.Seq > through {
+			continue
+		}
+		raw, err := json.Marshal(row.Item)
+		if err != nil {
+			return nil, err
+		}
+		if bytes.Contains(raw, needle) {
+			out = append(out, row)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Item.Seq != out[j].Item.Seq {
+			return out[i].Item.Seq > out[j].Item.Seq
+		}
+		return out[i].Item.ID > out[j].Item.ID
+	})
+	if len(out) > limit {
+		out = out[:limit]
 	}
 	return out, nil
 }

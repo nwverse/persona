@@ -78,7 +78,7 @@ func confirmActiveTaskClose(t *testing.T, s *Service, todo Todo, method, path, p
 	return res
 }
 
-func TestTaskCloseWorkRefusesToolsAndDefersJudge(t *testing.T) {
+func TestTaskCloseWorkRefusesCloseAndAllowsReporting(t *testing.T) {
 	for _, kind := range []string{"cron", "wakeup"} {
 		t.Run(kind, func(t *testing.T) {
 			ft, todo, row := closeTestTodo(t)
@@ -115,12 +115,13 @@ func TestTaskCloseWorkRefusesToolsAndDefersJudge(t *testing.T) {
 			if close, err := s.autoDoneTodo(ctx, todo.ID, "Done", time.Now()); close || err == nil || !strings.Contains(err.Error(), "loop ("+kind+")") || strings.Contains(err.Error(), quote) {
 				t.Fatalf("automatic close was not held without disclosing the excerpt in logs: %v %v", close, err)
 			}
+			clock := &fakeClock{now: time.Now().Add(taskUserIdle + time.Second)}
+			s.taskActivity.now = clock.Now
 			s.applyTaskDone(ctx, todo, time.Time{}, false, taskDoneCheck{Verdict: verdictDone}, nil)
 			after := todoNow(s, todo.ID)
-			if after.DoneAt != nil || after.Supervision.state(after) != todo.Supervision.state(todo) || len(s.pendingQuestions()) != 0 {
-				t.Fatalf("guard closed the task, recorded a review, or asked the owner: %+v", after)
+			if after.DoneAt != nil || after.Supervision.state(after) != reviewPending || len(s.pendingQuestions()) != 0 {
+				t.Fatalf("the result did not enter review with follow-up work still protected: %+v", after)
 			}
-			t.Logf("judge deferred: done=false, review=%q, confirmation cards=0", after.Supervision.state(after))
 		})
 	}
 }
@@ -234,16 +235,15 @@ func TestTaskCloseWorkRefusesWithdrawal(t *testing.T) {
 }
 
 func TestTaskCloseWorkRefusesLeaderAndRehome(t *testing.T) {
-	s, f := newQuietService(t)
+	d := newFleetDevs()
+	d.add("box", "Box")
+	s, f := newQuietServiceWithOpts(t, nil, shortSuperviseTimings, Options{Devices: d})
 	ctx := t.Context()
 	lead := startTaskLeader(t, s, f)
 	worker := planWorker(t, s, f, nil)
-	d := newFleetDevs()
-	d.add("box", "Box")
 	row := proto.Session{MachineID: "box", SessionID: worker.Agents[0].SessionID, Status: proto.StatusIdle,
 		Loop: closeTestLoop(t, time.Now(), "cron")}
 	d.setSessions("box", []proto.Session{row})
-	s.devs = d
 	for _, verdict := range []string{reviewAccepted, reviewCancelled} {
 		raw, _ := json.Marshal(map[string]any{"todo_id": worker.ID, "verdict": verdict})
 		if _, err := s.leaderReview(ctx, lead.Agents[0], raw); err == nil || !strings.Contains(err.Error(), "loop (cron)") ||

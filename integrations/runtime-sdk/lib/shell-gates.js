@@ -117,6 +117,63 @@ function readCommandSub(command, start) {
   return { body: command.slice(start, i), end: i }
 }
 
+function readBacktick(command, start, inDoubleQuotes) {
+  const n = command.length
+  let i = start
+  let body = ''
+  while (i < n && command[i] !== '`') {
+    if (command[i] === '\\' && i + 1 < n) {
+      const next = command[i + 1]
+      if (next === '\n') {
+        i += 2
+        continue
+      }
+      body += (next === '$' || next === '`' || next === '\\' || (inDoubleQuotes && next === '"')) ? next : `\\${next}`
+      i += 2
+      continue
+    }
+    body += command[i++]
+  }
+  if (i < n) i++
+  return { body, end: i }
+}
+
+function readDoubleQuoted(command, start, embedded) {
+  const n = command.length
+  let i = start
+  let text = ''
+  while (i < n && command[i] !== '"') {
+    if (command[i] === '\\' && i + 1 < n) {
+      const next = command[i + 1]
+      if (next === '\n') {
+        i += 2
+        continue
+      }
+      text += (next === '"' || next === '\\' || next === '$' || next === '`') ? next : `\\${next}`
+      i += 2
+      continue
+    }
+    if (command[i] === '$') {
+      const next = skipLineCont(command, i + 1)
+      if (command[next] === '(') {
+        const sub = readCommandSub(command, next + 1)
+        embedded.push(sub.body)
+        i = sub.end
+        continue
+      }
+    }
+    if (command[i] === '`') {
+      const sub = readBacktick(command, i + 1, true)
+      embedded.push(sub.body)
+      i = sub.end
+      continue
+    }
+    text += command[i++]
+  }
+  if (i < n) i++
+  return { text, end: i }
+}
+
 // Parse shell words/operators and retain nested command substitutions.
 function tokenizeShell(command) {
   const tokens = []
@@ -141,14 +198,9 @@ function tokenizeShell(command) {
       continue
     }
     if (ch === '`') {
-      i++
-      const start = i
-      while (i < n && command[i] !== '`') {
-        if (command[i] === '\\' && i + 1 < n) i += 2
-        else i++
-      }
-      embedded.push(command.slice(start, i))
-      if (i < n) i++
+      const sub = readBacktick(command, i + 1, false)
+      embedded.push(sub.body)
+      i = sub.end
       continue
     }
     if (ch === '$') {
@@ -166,6 +218,13 @@ function tokenizeShell(command) {
         i = ansi.end
         continue
       }
+      if (command[next] === '"') {
+        hasToken = true
+        const dq = readDoubleQuoted(command, next + 1, embedded)
+        cur += dq.text
+        i = dq.end
+        continue
+      }
     }
     if (ch === "'") {
       hasToken = true
@@ -178,41 +237,9 @@ function tokenizeShell(command) {
     }
     if (ch === '"') {
       hasToken = true
-      i++
-      while (i < n && command[i] !== '"') {
-        if (command[i] === '\\' && i + 1 < n) {
-          const next = command[i + 1]
-          if (next === '\n') {
-            i += 2
-            continue
-          }
-          cur += (next === '"' || next === '\\' || next === '$' || next === '`') ? next : `\\${next}`
-          i += 2
-          continue
-        }
-        if (command[i] === '$') {
-          const next = skipLineCont(command, i + 1)
-          if (command[next] === '(') {
-            const sub = readCommandSub(command, next + 1)
-            embedded.push(sub.body)
-            i = sub.end
-            continue
-          }
-        }
-        if (command[i] === '`') {
-          i++
-          const start = i
-          while (i < n && command[i] !== '`') {
-            if (command[i] === '\\' && i + 1 < n) i += 2
-            else i++
-          }
-          embedded.push(command.slice(start, i))
-          if (i < n) i++
-          continue
-        }
-        cur += command[i++]
-      }
-      if (i < n) i++
+      const dq = readDoubleQuoted(command, i + 1, embedded)
+      cur += dq.text
+      i = dq.end
       continue
     }
     if (ch === '\\' && i + 1 < n) {

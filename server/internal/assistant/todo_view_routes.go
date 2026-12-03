@@ -51,6 +51,10 @@ func (s *Service) listedTodosOf(ctx context.Context, briefs bool, ids map[string
 }
 
 func (s *Service) collectTodoRows(ctx context.Context, briefs bool, ids map[string]bool, loc *time.Location) ([]listedTodo, error) {
+	return s.collectTodoReadRows(ctx, briefs, true, ids, loc)
+}
+
+func (s *Service) collectTodoReadRows(ctx context.Context, briefs, resultReports bool, ids map[string]bool, loc *time.Location) ([]listedTodo, error) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return nil, err
 	}
@@ -81,6 +85,9 @@ func (s *Service) collectTodoRows(ctx context.Context, briefs bool, ids map[stri
 	plans := make(map[string]*TaskPlan)
 	for i := range list {
 		piece := &list[i]
+		if resultReports {
+			piece.ResultReport = s.taskResultReport(ctx, piece.Todo)
+		}
 		if piece.PartOf != "" {
 			if root, ok := s.todoNow(piece.PartOf); ok && root.RequireAcceptedAfter {
 				task := PlanTask{TodoID: piece.ID, RequestGate: root.ID}
@@ -146,6 +153,7 @@ func applyTodoProjection(list []listedTodo, p todoProjection) {
 		list[i].Wait = p.waits[i]
 		list[i].stateSection = p.sections[i]
 		list[i].PrimaryWait = p.primaryWaits[i]
+		list[i].taskGateWait = p.taskGateWaits[list[i].ID]
 	}
 }
 
@@ -278,6 +286,7 @@ func (s *Service) todoDetailNeighborhood(id string, directions bool) (map[string
 }
 
 func (s *Service) todoViewRoutes() {
+	s.todoDeliverableRoutes()
 	// GET /api/v1/todos/{id}: one to-do as GET /api/v1/todos lists it, its view included, and what the paper shows of
 	// its history (todoItemDetail; an extension's token as todoTimelineOf reads it) → {"todo": row, "rounds",
 	// "rounds_total", "recap"?, "results"?}; an unknown id 404 todo_not_found, as is one an extension is not shown
@@ -306,6 +315,9 @@ func (s *Service) todoViewRoutes() {
 		case !found: // deleted meanwhile
 			apierr.WriteCode(w, http.StatusNotFound, "todo_not_found", i18n.Err("assistant-todos.not_found"))
 		default:
+			if fullRole(r) {
+				s.decorateTodoCategory(r.Context(), &t.Todo)
+			}
 			raw, err := json.Marshal(t)
 			if err != nil {
 				apierr.Write(w, http.StatusInternalServerError, err)

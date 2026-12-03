@@ -126,17 +126,17 @@ def request(method: str, path: str, body=None, params=None):
     if params:
         url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params, safe=",[]")
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(url, data=data, method=method, headers={
-        "Authorization": f"Bearer {token()}", "Content-Type": "application/json"})
     last = None
     for attempt in range(1, TRIES + 1):
+        req = urllib.request.Request(url, data=data, method=method, headers={
+            "Authorization": f"Bearer {token()}", "Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(req, timeout=120) as resp:
                 raw = resp.read()
                 return json.loads(raw) if raw else None
         except urllib.error.HTTPError as e:  # an answer (HTTPError is also a URLError, so it comes first)
             if e.code != 429 and e.code < 500:
-                raise APIError(e.code, e.read().decode()) from None
+                raise APIError(e.code, e.read().decode(errors="replace")) from None
             last = APIError(e.code, e.read().decode(errors="replace"))
         except TRANSIENT as e:
             if not _transient(e):

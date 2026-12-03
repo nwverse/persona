@@ -19,6 +19,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/secretkey"
 )
 
 // DevelopmentConfig is trusted installation configuration, never supplied by an
@@ -200,13 +201,21 @@ func BeginDevelopmentAdoption(dir string, p Pending) error {
 // preimage before making the complete recovery record durable. Callers must use
 // InstallPrepared afterward: Swap would overwrite the saved preimages.
 func PrepareDevelopmentAdoption(dir string, p *Pending) error {
+	if err := PrepareProgramRecovery(p); err != nil {
+		return err
+	}
+	return Save(DevelopmentAdoptionPath(dir), p)
+}
+
+// PrepareProgramRecovery saves the preimages before an installer journals a replacement.
+func PrepareProgramRecovery(p *Pending) error {
 	p.Prev = p.Target + ".prev"
 	if err := copyFile(p.Target, p.Prev); err != nil {
 		return err
 	}
 	for i := range p.Programs {
 		s := &p.Programs[i]
-		if _, err := os.Lstat(s.Target); errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Stat(s.Target); errors.Is(err, os.ErrNotExist) {
 			continue
 		} else if err != nil {
 			return err
@@ -217,7 +226,7 @@ func PrepareDevelopmentAdoption(dir string, p *Pending) error {
 		}
 	}
 	p.RecoveryReady = true
-	return Save(DevelopmentAdoptionPath(dir), p)
+	return nil
 }
 
 // InstallPrepared atomically replaces a program whose preimage is already in
@@ -239,6 +248,11 @@ func DetachDevelopmentWeb(dir, web string, p *Pending) error {
 	if err := Save(DevelopmentAdoptionPath(dir), p); err != nil {
 		return err
 	}
+	if p.ControlledAttempt != "" {
+		if err := Save(PendingPath(dir), p); err != nil {
+			return err
+		}
+	}
 	if err := os.Rename(web, previous); err != nil {
 		return err
 	}
@@ -247,13 +261,24 @@ func DetachDevelopmentWeb(dir, web string, p *Pending) error {
 	return nil
 }
 
+// ClaimDevelopmentConfirmation atomically retires pending and records confirmation in the existing
+// adoption journal. A watchdog that already claimed pending keeps the right to restore the old programs.
+func ClaimDevelopmentConfirmation(dir string) error {
+	adoption := DevelopmentAdoptionPath(dir)
+	if err := os.Rename(PendingPath(dir), adoption); err != nil {
+		return err
+	}
+	return errors.Join(secretkey.SyncDir(filepath.Dir(adoption)), secretkey.SyncDir(dir))
+}
+
 func ClearDevelopmentAdoption(dir string, p Pending) {
 	if p.Development == nil {
 		return
 	}
 	var fence Pending
 	path := DevelopmentAdoptionPath(dir)
-	if ok, err := Load(path, &fence); err == nil && ok && fence.Development != nil && fence.ToBuild == p.ToBuild && fence.Development.Commit == p.Development.Commit {
+	if ok, err := Load(path, &fence); err == nil && ok && fence.Development != nil && fence.ToBuild == p.ToBuild &&
+		fence.Development.Commit == p.Development.Commit && (fence.ControlledAttempt == "" || fence.ControlledAttempt == p.ControlledAttempt) {
 		_ = os.Remove(path)
 		syncDir(filepath.Dir(path))
 	}

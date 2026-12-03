@@ -1,4 +1,4 @@
-import { nativeEnvironment } from '../platform/NativeEnvironment';
+import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { Tokens } from '../design/Tokens';
 import { AgentLaunchChoices, LaunchChoice, typedAgentDirectory } from '../models/AgentLaunchChoices';
 import { modelIDProblem } from '../models/ModelID';
@@ -19,6 +19,9 @@ export struct AgentStartPicker {
   @Local address:string = '';
   @Local typingModel:boolean = false;
   @Local typedModel:string = '';
+  @Local private env: NativeEnvironment = nativeEnvironment;
+  @Local private paneWidth: number = 0;
+  @Computed get isCompact(): boolean { return this.env.isCompactSlab || Tokens.isCompactWidth(this.paneWidth); }
   private confirmedModel:string = '';
   private searchField:SearchController = new SearchController();
   private folderField:TextInputController = new TextInputController();
@@ -59,10 +62,12 @@ export struct AgentStartPicker {
     Column({space:16}) {
       Row() {
         Button(tr('cancel'),{buttonStyle:ButtonStyleMode.TEXTUAL}).fontColor(Colors.link)
+          .fontSize(Tokens.typeSize('buttonSecondary', this.isCompact)).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary')).constraintSize({minHeight:Tokens.controlBar})
           .onClick(() => { this.typingModel = false; }).id('agent.typed_model.cancel')
         Text(tr('flow_typed_model_title')).layoutWeight(1).textAlign(TextAlign.Center)
-          .fontColor(Colors.ink).fontSize(17).maxFontScale(Tokens.chromeFontMaxScale).fontWeight(600)
+          .fontColor(Colors.ink).fontSize(Tokens.typeSize('navTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('navTitle')).maxFontScale(Tokens.typeMaxScale('navTitle')).fontWeight(600)
         Button(tr('flow_typed_model_use'),{buttonStyle:ButtonStyleMode.TEXTUAL}).fontColor(Colors.link)
+          .fontSize(Tokens.typeSize('buttonSecondary', this.isCompact)).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary')).constraintSize({minHeight:Tokens.controlBar})
           .fontWeight(600).enabled(this.canTypeModel() && !modelIDProblem(this.typedModel.trim(),tr))
           .onClick(() => this.confirmTypedModel()).id('agent.typed_model.use')
       }.width('100%')
@@ -70,16 +75,17 @@ export struct AgentStartPicker {
         Column({space:8}) {
           TextInput({text:this.typedModel,placeholder:'vendor/model-name'})
             .fontFamily('monospace').fontSize(Tokens.interfaceFontVp(17,nativeEnvironment.fontScale))
-            .height(PhoneStyle.groupedRowHeight(nativeEnvironment.fontScale)).padding({left:20,right:20})
+            .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+            .constraintSize({minHeight:PhoneStyle.groupedRowHeight(nativeEnvironment.fontScale)}).padding({left:20,right:20})
             .fontColor(Colors.ink).backgroundColor(Colors.sheetCard).borderRadius(PhoneStyle.cardRadius)
             .accessibilityText(tr('model_id')).enterKeyType(EnterKeyType.Done).defaultFocus(true)
             .onChange((value:string) => { this.typedModel = value; }).onSubmit(() => this.confirmTypedModel()).id('agent.typed_model.field')
           if (this.typedModel.trim() && modelIDProblem(this.typedModel.trim(),tr)) {
             Text(modelIDProblem(this.typedModel.trim(),tr)).fontColor($r('app.color.persona_dock_warning')).id('agent.typed_model.problem')
-              .fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).padding({left:20,right:20})
+              .fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).padding({left:20,right:20})
           } else {
             Text(tr('flow_model_id_rule')+'\n'+tr('flow_model_id_note')).fontColor(Colors.secondary)
-              .fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).padding({left:20,right:20})
+              .fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).padding({left:20,right:20})
           }
         }.alignItems(HorizontalAlign.Start).width('100%')
       }.width('100%').layoutWeight(1).align(Alignment.TopStart)
@@ -103,10 +109,10 @@ export struct AgentStartPicker {
       if (this.kind !== 'model') SymbolGlyph(folder || this.kind === 'workspace' ? Symbols.folder : this.kind === 'launcher' ? Symbols.agent : Symbols.apps)
         .fontSize('18vp').fontColor([folder && o.detail !== 'Git' ? Colors.secondary : Colors.link])
       Column({space:this.kind === 'model' ? 2 : 3}) {
-        Text(o.title).fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17)).fontWeight(folder ? FontWeight.Normal : FontWeight.Medium).fontColor(folder ? Colors.link : Colors.ink).maxLines(2)
+        Text(o.title).fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17)).minFontScale(Tokens.typeMinScale('cardTitle')).fontWeight(folder ? FontWeight.Normal : FontWeight.Medium).fontColor(folder ? Colors.link : Colors.ink).maxLines(2)
         if (o.detail || this.kind === 'model' && !o.id && this.choices.defaultModelName()) Text(o.detail || this.choices.defaultModelName()).fontFamily(this.kind === 'model' ? 'monospace' : 'sans-serif')
-          .fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.secondary).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
-        if (!folder && o.description) Text(o.description).fontSize(12).maxFontScale(Tokens.interfaceScaleFor(12)).fontColor(Colors.secondary).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
+          .fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.secondary).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
+        if (!folder && o.description) Text(o.description).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontColor(Colors.secondary).maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis})
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       if (!folder && o.id === this.selected) SymbolGlyph(Symbols.check).fontSize('18vp').fontColor([Colors.link])
     }.width('100%').constraintSize({minHeight:this.optionHeight(o,folder)}).padding({left:20,right:20,top:this.kind === 'model' ? 12 : 8,bottom:this.kind === 'model' ? 12 : 8})
@@ -118,26 +124,28 @@ export struct AgentStartPicker {
     Search({value:this.query,placeholder:this.kind === 'model' && this.manual ? tr('flow_model_id_search') :
       tr(this.kind === 'workspace' ? 'flow_workspace_search' : 'search'),controller:this.searchField}).searchIcon({size:Tokens.interfaceFontVp(17,nativeEnvironment.fontScale)})
       .textFont({size:Tokens.interfaceFontVp(17,nativeEnvironment.fontScale)}).placeholderFont({size:Tokens.interfaceFontVp(17,nativeEnvironment.fontScale)})
-      .height(this.kind === 'model' ? 48 : PhoneStyle.formSize(44,58,nativeEnvironment.fontScale))
+      .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+      .constraintSize({minHeight:this.kind === 'model' ? 48 : PhoneStyle.formSize(44,58,nativeEnvironment.fontScale)})
       .onChange((v:string) => this.query = v).margin({left:this.kind === 'model' ? 28 : 14,right:this.kind === 'model' ? 28 : 14,bottom:this.kind === 'model' && !nativeEnvironment.keyboardHeightPx ? 28 : 8}).id('agent.picker.search')
   }
   @Builder chooseFolder() {
     Column() {
       Row({space:6}) {
         TextInput({text:this.address,placeholder:tr('flow_folder_search'),controller:this.folderField}).layoutWeight(1).height(PhoneStyle.groupedRowHeight(nativeEnvironment.fontScale)).fontSize(Tokens.interfaceFontVp(13,nativeEnvironment.fontScale))
+          .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
           .placeholderFont({size:Tokens.interfaceFontVp(13,nativeEnvironment.fontScale)})
           .fontFamily('monospace').backgroundColor(Color.Transparent).padding(0)
           .enterKeyType(EnterKeyType.Go).onChange((v:string) => this.address = v)
           .onSubmit(() => this.goToTypedFolder()).id('agent.folder.address')
         if (this.address.trim() && typedAgentDirectory(this.address,this.choices.path) !== this.choices.path) Button(tr('open'),{buttonStyle:ButtonStyleMode.TEXTUAL})
-          .fontSize(15).maxFontScale(Tokens.navigationTextMaxScale).onClick(() => this.goToTypedFolder()).id('agent.folder.go')
+          .fontSize(Tokens.typeSize('buttonSecondary', this.isCompact)).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary')).constraintSize({minHeight:Tokens.controlBar}).onClick(() => this.goToTypedFolder()).id('agent.folder.go')
       }.width('100%').padding({left:20,right:20})
       this.divider(20)
       Button({type:ButtonType.Normal}) {
         Row({space:8}) {
           Stack() { SymbolGlyph(Symbols.check).fontSize('13vp').fontColor([Colors.onAction]) }.width(21).height(21).borderRadius(11).backgroundColor(Colors.action)
           Text(this.folderName() ? tr('flow_use_named_folder').replace('{name}',this.folderName()) : tr('flow_use_folder'))
-            .fontSize(16).maxFontScale(Tokens.interfaceScaleFor(16)).fontWeight(FontWeight.Medium).fontColor(Colors.link).layoutWeight(1).textAlign(TextAlign.Start)
+            .fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).fontWeight(FontWeight.Medium).fontColor(Colors.link).layoutWeight(1).textAlign(TextAlign.Start)
         }.width('100%').constraintSize({minHeight:PhoneStyle.groupedRowHeight(nativeEnvironment.fontScale)}).padding({top:7,bottom:7})
       }.width('100%').padding({left:14,right:14}).backgroundColor(Color.Transparent)
         .enabled(!this.choices.loading && !!this.choices.path)
@@ -157,7 +165,7 @@ export struct AgentStartPicker {
       if (folder && this.choices.parent && this.choices.parent !== this.choices.path) {
         Row({space:11}) {
           SymbolGlyph(Symbols.up).fontSize('17vp').fontColor([Colors.link])
-          Text(tr('flow_folder_up')).fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17)).fontColor(Colors.link)
+          Text(tr('flow_folder_up')).fontSize(Tokens.typeSize('cardTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontColor(Colors.link)
         }.width('100%').constraintSize({minHeight:PhoneStyle.groupedRowHeight(nativeEnvironment.fontScale)}).padding({left:20,right:20}).accessibilityGroup(true)
           .onClick(() => this.browse(this.choices.parent)).id('agent.folder.up')
         if (this.choices.directories.length) this.divider(41)
@@ -165,7 +173,7 @@ export struct AgentStartPicker {
       ForEach(this.groupItems(group),(o:LaunchChoice,i:number) => {
         if (i) this.divider(folder ? 41 : 14)
         this.item(o,folder)
-      },(o:LaunchChoice,i:number) => JSON.stringify([i,o.id,o.title,o.detail,o.description,o.disabled]))
+      },(o:LaunchChoice,i:number) => String(i) + ':' + o.id + ':' + o.title + ':' + o.detail + ':' + o.description + ':' + String(o.disabled))
     }.width('100%').backgroundColor(Colors.sheetCard).borderRadius(PhoneStyle.cardRadius).clip(true)
   }
   build() {
@@ -175,7 +183,7 @@ export struct AgentStartPicker {
           .width(PhoneStyle.bar).height(PhoneStyle.bar).padding(0).backgroundColor(Colors.sheetCard)
           .accessibilityText(tr('back')).onClick(() => this.back()).id('agent.picker.back')
         Text(this.kind === 'folder' && this.folderName() ? this.folderName() : this.heading).layoutWeight(1).textAlign(TextAlign.Center)
-          .fontSize(18).maxFontScale(Tokens.navigationTextMaxScale).fontWeight(FontWeight.Bold).fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+          .fontSize(Tokens.typeSize('navTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('navTitle')).maxFontScale(Tokens.typeMaxScale('navTitle')).fontWeight(FontWeight.Bold).fontColor(Colors.ink).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
         Blank().width(PhoneStyle.bar)
       }.width('100%').padding({left:PhoneStyle.page,right:PhoneStyle.page,top:16,bottom:10})
       if (this.kind !== 'folder' && this.kind !== 'model' && (this.kind === 'workspace' || this.options.length > 5 || this.manual)) this.pickerSearch()
@@ -183,27 +191,27 @@ export struct AgentStartPicker {
         if (this.kind === 'folder' && this.choices.path) ListItem() {
           Column({space:7}) {
             this.chooseFolder()
-            Text(tr('flow_directory_address_hint')).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary).padding({left:16,right:16})
+            Text(tr('flow_directory_address_hint')).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.secondary).padding({left:16,right:16})
           }.alignItems(HorizontalAlign.Start).width('100%')
         }
         if (this.choices.loading && (this.kind === 'folder' || this.kind === 'model'))
           ListItem() { LoadingProgress().width(25).height(25).margin(12) }
         if (this.choices.error && (this.kind === 'folder' || this.kind === 'model')) ListItem() {
-          Text(trError(this.choices.error)).fontSize(14).maxFontScale(Tokens.interfaceScaleFor(14)).fontColor(Colors.secondary).padding(12).id('agent.picker.error')
+          Text(trError(this.choices.error)).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).padding(12).id('agent.picker.error')
         }
         if (this.kind === 'folder') {
           if (this.choices.parent || this.choices.directories.length) ListItem() { this.optionGroup('folder',true) }
           if (this.choices.error && !this.choices.loading && !this.choices.path) ListItem() {
-            Button(tr('retry'),{buttonStyle:ButtonStyleMode.TEXTUAL}).onClick(() => this.browse(this.choices.attemptedFolder)).id('agent.folder.retry')
+            Button(tr('retry'),{buttonStyle:ButtonStyleMode.TEXTUAL}).fontSize(Tokens.typeSize('buttonSecondary', this.isCompact)).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary')).constraintSize({minHeight:Tokens.controlBar}).onClick(() => this.browse(this.choices.attemptedFolder)).id('agent.folder.retry')
           }
-          if (this.choices.path && !this.choices.directories.length) ListItem() { Text(tr('flow_folder_empty')).fontSize(14).maxFontScale(Tokens.interfaceScaleFor(14)).fontColor(Colors.secondary).padding(14) }
+          if (this.choices.path && !this.choices.directories.length) ListItem() { Text(tr('flow_folder_empty')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).padding(14) }
         } else {
-          if (this.choices.locked && this.kind === 'model') ListItem() { Text(this.choices.locked).fontSize(14).maxFontScale(Tokens.interfaceScaleFor(14)).fontColor(Colors.secondary).padding(12) }
+          if (this.choices.locked && this.kind === 'model') ListItem() { Text(this.choices.locked).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).padding(12) }
           if (this.kind === 'model') {
             if (this.filtered.some((o:LaunchChoice) => !o.id)) ListItem() {
               Column({space:7}) {
                 this.optionGroup('default',false)
-                Text(tr('flow_model_default_hint')).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary).padding({left:16,right:16})
+                Text(tr('flow_model_default_hint')).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.secondary).padding({left:16,right:16})
               }.width('100%').alignItems(HorizontalAlign.Start)
             }
             if (this.filtered.some((o:LaunchChoice) => !!o.id)) ListItem() {
@@ -212,17 +220,17 @@ export struct AgentStartPicker {
                 this.optionGroup('models',false)
               }.width('100%')
             }
-          } else ForEach(this.filtered,(o:LaunchChoice) => { ListItem() { this.item(o,false) } },(o:LaunchChoice) => JSON.stringify([o.id,o.title,o.detail,o.disabled]))
+          } else ForEach(this.filtered,(o:LaunchChoice) => { ListItem() { this.item(o,false) } },(o:LaunchChoice) => o.id + ':' + o.title + ':' + o.detail + ':' + String(o.disabled))
           if (this.kind === 'model' && this.manual && !this.query.trim() && !this.choices.locked) ListItem() {
             Column({space:7}) {
               Row({space:10}) {
                 SymbolGlyph($r('sys.symbol.keyboard')).fontSize('18vp').fontColor([Colors.link])
                 Text(tr(this.choices.hasCatalogModel() ? 'flow_other_model' : 'flow_enter_model_id'))
-                  .fontSize(17).maxFontScale(Tokens.interfaceScaleFor(17)).fontColor(Colors.link)
+                  .fontSize(Tokens.typeSize('cardTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontColor(Colors.link)
               }.width('100%').constraintSize({minHeight:PhoneStyle.formSize(52.33,59.33,nativeEnvironment.fontScale)})
                 .padding({left:20,right:20}).backgroundColor(Colors.sheetCard).borderRadius(PhoneStyle.cardRadius)
                 .accessibilityGroup(true).onClick(() => this.openTypedModel()).id('agent.model.other')
-              Text(tr('flow_model_manual_hint')).fontSize(13).maxFontScale(Tokens.interfaceScaleFor(13)).fontColor(Colors.secondary).padding({left:16,right:16})
+              Text(tr('flow_model_manual_hint')).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.secondary).padding({left:16,right:16})
             }.width('100%').alignItems(HorizontalAlign.Start).margin({top:26})
           }
           if (this.manual && this.query.trim() && !this.options.some((o:LaunchChoice) => o.id === this.query.trim()) && !this.choices.locked) {
@@ -234,16 +242,20 @@ export struct AgentStartPicker {
               }
             } else if (!this.filtered.length && modelIDProblem(this.query.trim(),tr)) {
               ListItem() {
-                Text(modelIDProblem(this.query.trim(),tr)).fontSize(14).maxFontScale(Tokens.interfaceScaleFor(14))
+                Text(modelIDProblem(this.query.trim(),tr)).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
                   .fontColor($r('app.color.persona_dock_warning')).padding(12).id('agent.model.problem')
               }
             }
           }
-          if (!this.filtered.length && !this.manual && !this.choices.loading) ListItem() { Text(tr('no_results')).fontSize(14).maxFontScale(Tokens.interfaceScaleFor(14)).fontColor(Colors.secondary).padding(12) }
+          if (!this.filtered.length && !this.manual && !this.choices.loading) ListItem() { Text(tr('no_results')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).padding(12) }
         }
       }.width('100%').layoutWeight(1).padding({left:16,right:16,top:this.kind === 'model' || this.kind === 'folder' ? 35 : 7,bottom:10})
       if (this.kind === 'model' && (this.options.length > 5 || this.manual)) this.pickerSearch()
     }.width('100%').height('100%').backgroundColor(Colors.sheetBackground).id('agent.picker')
+      .onAreaChange((_old: Area, area: Area) => {
+        const w = Number(area.width);
+        if (Number.isFinite(w) && w > 0 && Math.abs(w - this.paneWidth) > 0.5) this.paneWidth = w;
+      })
       .bindSheet($$this.typingModel,this.typedModelSheet(),{height:SheetSize.MEDIUM,detents:[SheetSize.MEDIUM,SheetSize.LARGE],
         showClose:false,backgroundColor:Colors.sheetBackground,onDisappear:() => this.finishTypedModel()})
   }

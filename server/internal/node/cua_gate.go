@@ -75,59 +75,147 @@ type cuaCall struct {
 // cuaFlagsWithValue: `cua-driver call` options that take the next word.
 var cuaFlagsWithValue = map[string]bool{"--screenshot-out-file": true, "--socket": true}
 
-// cuaWrappers run the program named after them (with options of their own first, which are skipped).
-var cuaWrappers = map[string]bool{"env": true, "sudo": true, "exec": true, "nohup": true, "time": true, "command": true, "nice": true}
-
 // cuaCallText looks like a cua-driver call somewhere in a command: what cannot be followed is refused only then.
 var cuaCallText = lazyre.New(`cua-driver\S*\s+call\b`)
 
+var cuaQuoteStripper = strings.NewReplacer("\\\n", "", "'", "", "\"", "", "\\", "")
+
+func cuaLooksLikeCall(cmd string) bool {
+	return cuaCallText.MatchString(cmd) || cuaCallText.MatchString(cuaQuoteStripper.Replace(cmd))
+}
+
+// cuaShellCommandArg returns the command string passed via -c (including short-flag clusters such as -cu,
+// separate flags after -c, and `--` before the command string) to sh / bash / zsh.
+func cuaShellCommandArg(args []string) (string, bool) {
+	sawC := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" || a == "-" {
+			if sawC && i+1 < len(args) {
+				return args[i+1], true
+			}
+			return "", false
+		}
+		if a == "-o" || a == "+o" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") {
+			if strings.ContainsRune(a[1:], 'c') {
+				sawC = true
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "--") || strings.HasPrefix(a, "+") {
+			continue
+		}
+		if sawC {
+			return a, true
+		}
+		return "", false
+	}
+	return "", false
+}
+
 // cuaCalls is the `cua-driver call`s a Bash command runs: cua-driver as the program of a simple command (after
-// variable assignments and wrappers such as env or sudo), or inside sh / bash / zsh -c. A mention of cua-driver as
-// an argument (grep, a commit message) is none. ok is false when a command that looks like a cua-driver call cannot be
-// followed (a heredoc, a subshell, unbalanced quotes): the gate then refuses rather than guess. This is a best effort:
-// a shell can drive the screen in other ways (docs/extensions/computer-use.md).
+// variable assignments, shell control keywords, and wrappers such as env, sudo, or timeout), inside sh / bash / zsh -c,
+// or in a command substitution. A mention of cua-driver as an argument (grep, a commit message) is none. ok is false
+// when a command that looks like a cua-driver call cannot be followed (a heredoc, a subshell, unbalanced quotes): the
+// gate then refuses rather than guess. This is a best effort: a shell can drive the screen in other ways
+// (docs/extensions/computer-use.md).
 func cuaCalls(cmd string) (calls []cuaCall, ok bool) {
 	return cuaCallsDepth(cmd, 0)
 }
 
 func cuaCallsDepth(cmd string, depth int) (calls []cuaCall, ok bool) {
-	if !strings.Contains(cmd, "cua-driver") {
+	if !strings.Contains(cmd, "cua-driver") && !strings.Contains(cuaQuoteStripper.Replace(cmd), "cua-driver") {
 		return nil, true
 	}
 	segs, ok := shellcmd.Split(cmd)
 	if !ok {
-		return nil, !cuaCallText.MatchString(cmd)
+		return nil, !cuaLooksLikeCall(cmd)
+	}
+	recurse := func(sub string) bool {
+		if depth > 2 {
+			return !cuaLooksLikeCall(sub)
+		}
+		inner, ok := cuaCallsDepth(sub, depth+1)
+		if !ok {
+			return false
+		}
+		calls = append(calls, inner...)
+		return true
 	}
 	for _, s := range segs {
+		for _, nested := range s.Nested {
+			if !recurse(nested) {
+				return nil, false
+			}
+		}
 		words := s.Words
+		for len(words) > 0 && opShellControls[words[0]] {
+			words = words[1:]
+		}
+		commandLookup := false
 		for {
 			for len(words) > 0 && isAssignment(words[0]) {
 				words = words[1:]
 			}
-			if len(words) == 0 || !cuaWrappers[filepath.Base(words[0])] {
+			if len(words) == 0 || !opWrappers[filepath.Base(words[0])] {
 				break
 			}
+			name := filepath.Base(words[0])
 			words = words[1:]
+			if name == "command" && len(words) > 0 && (words[0] == "-v" || words[0] == "-V") {
+				commandLookup = true
+			}
 			for len(words) > 0 && strings.HasPrefix(words[0], "-") {
+				w := words[0]
 				words = words[1:]
+				if w == "--" {
+					break
+				}
+				if name == "env" && (w == "--split-string" || w == "-S") {
+					if len(words) == 0 {
+						break
+					}
+					if !recurse(words[0]) {
+						return nil, false
+					}
+					words = words[1:]
+					continue
+				}
+				if name == "env" && strings.HasPrefix(w, "--split-string=") {
+					if !recurse(strings.TrimPrefix(w, "--split-string=")) {
+						return nil, false
+					}
+					continue
+				}
+				if name == "env" && strings.HasPrefix(w, "-S") && len(w) > 2 {
+					if !recurse(w[2:]) {
+						return nil, false
+					}
+					continue
+				}
+				if strings.Contains(w, "=") {
+					continue // --option=value
+				}
+				if opWrapperValues[name][w] && len(words) > 0 {
+					words = words[1:]
+				}
+			}
+			if name == "timeout" && len(words) > 0 {
+				words = words[1:] // the duration before the program
 			}
 		}
-		if len(words) == 0 {
+		if len(words) == 0 || commandLookup {
 			continue
 		}
 		switch filepath.Base(words[0]) {
 		case "sh", "bash", "zsh":
-			for i := 1; i+1 < len(words); i++ {
-				if words[i] == "-c" || (strings.HasPrefix(words[i], "-") && strings.HasSuffix(words[i], "c") && !strings.HasPrefix(words[i], "--")) {
-					if depth > 2 {
-						return nil, !cuaCallText.MatchString(words[i+1])
-					}
-					inner, ok := cuaCallsDepth(words[i+1], depth+1)
-					if !ok {
-						return nil, false
-					}
-					calls = append(calls, inner...)
-					break
+			if script, found := cuaShellCommandArg(words[1:]); found {
+				if !recurse(script) {
+					return nil, false
 				}
 			}
 			continue

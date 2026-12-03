@@ -4,33 +4,28 @@ import { openTask } from "../../lib/handoff";
 import { useState } from "react";
 import { clock } from "../../lib/format";
 import { splitQuotes } from "../../lib/drafts";
-import { taskOfInjected } from "../../lib/injected";
+import { isApprovalResult, parseInjected, taskOfInjected } from "../../lib/injected";
 import { getSession, useStore } from "../../lib/store";
-import type { Injected } from "../../lib/types";
+import type { Injected, Item } from "../../lib/types";
 import type { UserMessage } from "../../lib/turns";
 import { cx } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { AttachedPhotos } from "./AttachedPhotos";
+import { MessagePictures } from "./Steps";
 import { LazyFileCards } from "./LazyFileCards";
 import { MessageActions } from "./MessageActions";
 import { QuoteStack } from "./Quote";
 import { Markdown } from "../../ui/Markdown";
 import { PathText } from "../../ui/PathLinks";
-import { Thumb } from "./Steps";
 import { FoldedReport, isHandbackText } from "./FoldedReport";
+import { useFullText } from "./FullText";
 import { t } from "../../i18n";
 
 export function MergedBubble({ msg, mid, sid }: { msg: UserMessage; mid: string; sid: string }) {
   const parts = msg.parts ?? [msg.text];
   return (
     <div className="flex flex-col items-end gap-1.5 pl-[12%]" data-items={msg.id} data-source-fingerprint={msg.rawInput?.[0]?.source_fingerprint}>
-      {msg.images.length > 0 && (
-        <div className="flex flex-wrap justify-end gap-1.5">
-          {msg.images.map((im) => (
-            <Thumb key={im.id} item={im} mid={mid} sid={sid} size={96} />
-          ))}
-        </div>
-      )}
+      <MessagePictures items={msg.images} mid={mid} sid={sid} />
       {msg.photos && <AttachedPhotos paths={msg.photos} mid={mid} sid={sid} />}
       {msg.files && <LazyFileCards files={msg.files} mid={mid} />}
       <MessageActions text={parts.join("\n\n")} isUser ts={msg.ts} side starSource={{ mid, sid, item: msg.id, fingerprint: msg.rawInput?.[0]?.source_fingerprint, userInputs: msg.rawInput, merged: true }} className="max-w-full">
@@ -106,6 +101,15 @@ export function LoopTick({ msg }: { msg: UserMessage }) {
 }
 
 function injectedIcon(n: Injected): { name: IconName; tone: string } {
+  switch (n.state) {
+    case "approval_approved":
+    case "approval_applied":
+    case "approval_covered":
+      return { name: "check", tone: "text-green" };
+    case "approval_denied":
+    case "approval_failed":
+      return { name: "warning", tone: "text-red" };
+  }
   if (n.kind === "task_notice") {
     if (n.state === "needs") return { name: "hand", tone: "text-accent" };
     if (n.state === "interrupted" || n.state === "failed") return { name: "warning", tone: "text-red" };
@@ -122,8 +126,9 @@ function injectedIcon(n: Injected): { name: IconName; tone: string } {
 
 /** A message Persona typed in for the model (a task's notice, a scheduled run…): one centered line, never its words.
  *  A task's opens the task; a scheduled run's shows what the task asks. docs/protocol/protocol.md "Messages injected by Persona". */
-export function InjectedHint({ msg, sid }: { msg: UserMessage; sid: string }) {
+export function InjectedHint({ msg, mid, sid }: { msg: UserMessage; mid: string; sid: string }) {
   const n = msg.injected!;
+  const approval = isApprovalResult(n);
   const todos = useStore((s) => s.todos);
   const [open, setOpen] = useState(false);
   const todo = n.kind === "task_notice" ? taskOfInjected(n, todos, sid) : undefined;
@@ -138,13 +143,13 @@ export function InjectedHint({ msg, sid }: { msg: UserMessage; sid: string }) {
   );
   const pill = "flex max-w-full min-w-0 items-center gap-1.5 rounded-full bg-inset px-3 py-1 text-[12px] text-ink-2 shadow-hairline";
   return (
-    <div className="flex flex-col items-center gap-2" data-injected={n.kind}>
+    <div className="flex min-w-0 flex-col items-center gap-2" data-injected={n.kind} data-approval-result={approval ? n.state : undefined}>
       {todo ? (
         <button type="button" className={cx(pill, "hover:bg-hover")} onClick={() => openTask(todo)} aria-label={t("chat-messages.open_task", { line: n.line })}>
           {body}
         </button>
       ) : n.detail ? (
-        <button type="button" className={cx(pill, "hover:bg-hover")} onClick={() => setOpen((o) => !o)} aria-expanded={open}>
+        <button type="button" className={cx(pill, "hover:bg-hover", approval && "touch-hit")} onClick={() => setOpen((o) => !o)} aria-expanded={open}>
           {body}
         </button>
       ) : (
@@ -152,9 +157,18 @@ export function InjectedHint({ msg, sid }: { msg: UserMessage; sid: string }) {
       )}
       {open && n.detail && (
         <div className="w-full max-w-[560px] rounded-card bg-inset px-3 py-2 text-[12.5px] leading-relaxed text-ink-2 shadow-hairline">
-          <Markdown text={keepLineBreaks(n.detail)} small />
+          {approval ? <ApprovalResultDetail detail={n.detail} item={msg.rawInput?.[0]} mid={mid} sid={sid} /> : <Markdown text={keepLineBreaks(n.detail)} small />}
         </div>
       )}
     </div>
   );
+}
+
+function ApprovalResultDetail({ detail, item, mid, sid }: { detail: string; item?: Item; mid: string; sid: string }) {
+  const full = useFullText(item?.full_size ? item : undefined, mid, sid);
+  const text = full.text ? parseInjected(full.text)?.detail ?? detail : detail;
+  return <>
+    <pre className="font-mono whitespace-pre-wrap [overflow-wrap:anywhere]">{text}</pre>
+    {full.more}
+  </>;
 }

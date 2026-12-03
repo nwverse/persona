@@ -135,3 +135,14 @@ repository facts, then use serving-build containment. A helper that has already 
 an unreachable, working or interactive helper is never assumed finished.
 
 Do not authorize a wait subscription from the closeout display projection: its waiting text is clipped. Use the bounded scheduling parser, retain negative conditions and competing commit references, and send an actionable reminder when the declaration exceeds its bound. A recovered wait belongs to the exact native stop, not a matching display summary.
+
+## Owner approval failure diagnostics
+
+Owner approval persists its ask before committing the reviewed task. The closure can refuse a changed delivery or
+verification round as well as fail on storage. Log the original closure error before restoring the ask; classify known
+guard failures before the storage wrapper at the HTTP boundary. Keep a failed approval retryable (422 for a guard,
+503 for unavailable storage), and test the database-backed route and restored ask rather than only a fake Agent reply.
+
+A deferred owner Pass may outlive the supervisor's delivery snapshot. Keep the delivery guard: a changed link set
+requires a fresh supervisor review, even if all new PRs are merged. Compare saved round times as instants with
+nanosecond precision; UTC string equality rejects equivalent offsets and fractional representations.

@@ -32,6 +32,9 @@ type Profile struct {
 	// Attention is the attention mode the user set (attention.go, #13503), which the hub's push filter reads; nil (an
 	// older manager, or never set) is normal. The hub reads its end itself (Attention.Effective).
 	Attention *Attention `json:"attention,omitempty"`
+	// SupervisedTasksQuietUnread opts supervised task Agent sessions (agent_start / task_plan) out of Unread and
+	// agent_done notifications unless escalated (needs_you) or personally replied to by the owner. Default false.
+	SupervisedTasksQuietUnread bool `json:"supervised_tasks_quiet_unread,omitempty"`
 }
 
 // LabsEventType is the client event discriminator for Labs receipts.
@@ -136,7 +139,7 @@ const (
 	DeviceAssistantWarm = "assistant.warm"
 	// DeviceAssistantMemory: {op, cwd, name?, content?} → the memory files (op list) or {}.
 	DeviceAssistantMemory = "assistant.memory"
-	// DeviceAssistantCompact: {session_id, only_running?} → {}; only_running refuses not_running instead of starting a
+	// DeviceAssistantCompact: {session_id, only_running?, lang?} → {}; only_running refuses not_running instead of starting a
 	// process that is not running (an older node ignores it and starts one).
 	DeviceAssistantCompact = "assistant.compact"
 	// DeviceAssistantHandoff: {session_id} → {summary, recent}: what a main conversation leaves for the next one.

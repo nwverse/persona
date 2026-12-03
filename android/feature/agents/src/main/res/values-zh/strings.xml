@@ -582,6 +582,7 @@
     <string name="agents_menu_sort">排序：%1$s</string>
     <string name="agents_sort_state">状态优先</string>
     <string name="agents_sort_updated">最近更新</string>
+    <string name="agents_sort_structural">固定顺序</string>
     <string name="agents_empty_search_title">没有找到「%1$s」</string>
     <string name="agents_empty_search_hint">空间、标签、会话的标题和内容都能搜，换个词试试。</string>
     <string name="agents_empty_first_title">开始第一个开发会话</string>
@@ -817,4 +818,17 @@
     <string name="agents_orch_custom_placeholder">模型 ID（留空跟随默认）</string>
     <string name="agents_orch_err_recursive">Planner 与 Executor 不能再选择 Orchestrator 模型。</string>
     <string name="agents_orch_err_model_id">Orchestrator 角色模型 ID 格式无效。</string>
+    <plurals name="agents_agent_introduced_unread_hidden">
+        <item quantity="other">已隐藏 %d 个 Agent 引入会话</item>
+    </plurals>
+    <plurals name="agents_agent_introduced_unread_shown">
+        <item quantity="other">已显示 %d 个 Agent 引入会话</item>
+    </plurals>
+    <plurals name="agents_agent_introduced_unread_hint">
+        <item quantity="other">有 %d 个完成未看会话由 Agent 自行引入。</item>
+    </plurals>
+    <string name="agents_agent_introduced_unread_show">显示</string>
+    <string name="agents_agent_introduced_unread_hide">隐藏</string>
+    <string name="agents_agent_introduced_unread_enable">开启降噪</string>
+    <string name="agents_agent_introduced_unread_dismiss">关闭提示</string>
 </resources>
