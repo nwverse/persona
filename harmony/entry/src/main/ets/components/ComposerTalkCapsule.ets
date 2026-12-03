@@ -471,7 +471,7 @@ export struct ComposerTalkCapsuleButton {
   private capsuleFill(): ResourceColor {
     if (this.zone === 'slide-up-cancel' && this.machine.isActive()) return Colors.dangerWash;
     if (this.zone === 'slide-up-right-edit' && this.machine.isActive()) return Colors.aiWash;
-    if (this.machine.isActive()) return Colors.selection;
+    if (this.machine.isActive()) return this.queued ? Colors.control : Colors.selection;
     return Colors.control;
   }
 
@@ -513,7 +513,9 @@ export struct ComposerTalkCapsuleButton {
     .borderRadius(Tokens.radiusCapsule)
     .border({
       width: this.machine.isActive() ? PhoneStyle.surfaceEdgeWidth(1) : 0,
-      color: this.machine.isActive() ? this.capsuleInk() : Color.Transparent,
+      color: this.machine.isActive()
+        ? (this.queued && this.zone === 'release-send' ? Colors.secondary : this.capsuleInk())
+        : Color.Transparent,
       radius: Tokens.radiusCapsule
     })
     .accessibilityText(this.capsuleTitle())

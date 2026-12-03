@@ -1,7 +1,5 @@
 {
   "title": "任务工作台",
-  "subtitle_counts": "{open} 进行中 · {needs_you} 需要你 · {done} 已完成",
-  "view_basic": "列表",
   "refresh": "刷新",
   "new_task": "新建任务",
   "search_placeholder": "搜索任务…",
@@ -46,7 +44,6 @@
   "detail_project": "项目",
   "detail_repositories": "关联仓库",
   "detail_parent": "父任务",
-  "detail_delivery_branch": "交付链接",
   "cancel": "取消",
   "dismiss": "关闭",
   "remove": "移除",
@@ -232,7 +229,7 @@
   "filters_label": "工作台筛选",
   "back_to_board": "任务",
   "metric_needs_you": "需要你",
-  "metric_active": "进行中",
+  "metric_active": "活跃",
   "metric_done": "已完成",
   "metric_conflicts": "写冲突",
   "overview_decisions_heading": "待你决策（{count}）",
@@ -267,7 +264,6 @@
   "overview_mode_board": "方向看板",
   "kanban_label": "按方向多列看板",
   "kanban_column_empty": "暂无活跃任务",
-  "kanban_add_task": "新建任务",
   "kanban_add_placeholder": "输入任务标题，回车创建…",
   "kanban_move_to": "移动到方向",
   "kanban_move_to_label": "将「{title}」移动到其他方向",
@@ -284,5 +280,13 @@
   "subtask_quick_add_placeholder": "输入子任务标题，回车连续添加…",
   "subtask_quick_created": "已添加子任务",
   "subtask_quick_create_failed": "添加子任务失败：{error}",
-  "subtask_quick_link_failed": "任务已创建，但挂载子任务失败：{error}"
+  "subtask_quick_link_failed": "任务已创建，但挂载子任务失败：{error}",
+  "collapse_sidebar": "折叠左侧栏",
+  "expand_sidebar": "展开左侧栏",
+  "kanban_add_to_direction": "添加到此方向",
+  "kanban_quick_add": "快速添加",
+  "kanban_show_empty_directions": "显示空方向 ({count})",
+  "kanban_hide_empty_directions": "隐藏空方向 ({count})",
+  "kanban_subtasks_more": "+{count} 项更多",
+  "kanban_subtasks_less": "收起"
 }

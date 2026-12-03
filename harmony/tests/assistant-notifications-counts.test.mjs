@@ -23,7 +23,7 @@ registerHooks({
         './SessionArchive', './SessionRelations', '../core/WorkPresentation', '../core/HubModules',
         '../core/XiaoYiActions', '../core/NextSuggestions', '../core/RewindEdit',
         '../core/PhoneInterfaceStyle', '../core/ChatForwardWire', '../core/Markdown',
-        '../core/SessionSnapshot', '../core/CountsView', '../core/NotificationSettings'
+        '../core/SessionSnapshot', '../core/HubCompat', '../core/CountsView', '../core/NotificationSettings'
       ].includes(specifier)) {
         const base = new URL(specifier, context.parentURL);
         return { url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true };
@@ -93,7 +93,8 @@ registerHooks({
           export const socket = {};
           export const cryptoFramework = {};
           export const rcp = {};
-          export const bundleManager = { BundleFlag: { GET_BUNDLE_INFO_DEFAULT: 0 }, getBundleInfoForSelfSync: () => ({ name: 'com.nwverse.persona' }) };
+          export const bundleManager = { BundleFlag: { GET_BUNDLE_INFO_DEFAULT: 0 }, getBundleInfoForSelfSync: () => ({ name: 'com.nwverse.persona', versionCode: 1000000 }) };
+          export const preferences = { async getPreferences() { return { getSync: () => '', putSync() {}, async flush() {} }; } };
           export const wantAgent = { OperationType: { START_ABILITY: 0 }, WantAgentFlags: { UPDATE_PRESENT_FLAG: 0 }, async getWantAgent() { return {}; } };
           export const notificationManager = { async isNotificationEnabled() { return false; }, async cancelAll() {} };
           export const i18n = { getSystemLanguage: () => 'en-US', System: { setAppPreferredLanguage() {} } };
@@ -188,6 +189,8 @@ registerHooks({
           export function scheduleWidgetSnapshotSync() {}
           export const conversationTopicsStore = { forgetHub() {}, invalidate() {}, reconnect() {} };
           export function parseReplyTokenUsage() { return undefined; }
+          export const replyTranslationStore = { resetAll() {}, bindOwner() {} };
+          export class ReplyTranslationOwner {}
         `
       };
     }

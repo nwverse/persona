@@ -609,6 +609,7 @@ def machine_metrics(mid, span, step):
 # (the Machines page's share bar with minimum-width parts). The studio's node is an older one (its usage
 # names no launcher), the NAS is offline (its monitoring stops 3 hours ago, and so does its usage).
 MOCK_TOKENS = os.environ.get("MOCK_TOKENS", "")
+MOCK_BUSY_TODAY = os.environ.get("MOCK_BUSY_TODAY") == "1"
 USAGE_MIX = {  # machine: [(model, launcher, share)]
     "server": [("claude-opus-5-5", "claude", 0.62), ("gpt-5.5", "codex", 0.3), ("claude-haiku-5-5", "claude", 0.08)],
     "macbook": [("claude-opus-5-5", "claude", 0.7), ("claude-sonnet-5-5", "sonnetcc", 0.3)],
@@ -700,6 +701,8 @@ def usage_history_day(day, part=1.0):
     days off, busier lately, cache reads most of it; part: how much of the day has passed (today)."""
     import datetime
     h = int(hashlib.md5(f"day{day.isoformat()}".encode()).hexdigest()[:6], 16) / 0xFFFFFF
+    if MOCK_BUSY_TODAY and day == datetime.date.fromtimestamp(time.time()):
+        h = 0.62  # MOCK_BUSY_TODAY=1: today is a working day, whatever its date draws (shots of today's pace)
     if MOCK_TOKENS == "empty" or h < 0.08:
         return {"in": 0, "cache_write": 0, "cache_read": 0, "out": 0, "req": 0}
     ago = (datetime.date.fromtimestamp(T0) - day).days
@@ -734,11 +737,7 @@ def usage_history_hours(n):
     while t <= now:
         l = time.localtime(t)
         day = datetime.date(l.tm_year, l.tm_mon, l.tm_mday)
-        whole = usage_history_day(day)
-        shape = max(0.0, math.sin(math.pi * (l.tm_hour - 8) / 16)) if 8 <= l.tm_hour <= 24 else 0.03
-        h = int(hashlib.md5(f"hr{t}".encode()).hexdigest()[:6], 16) / 0xFFFFFF
-        f = shape * (0.6 + 0.8 * h) / 11
-        row = {k: int(v * f) for k, v in whole.items()}
+        row = usage_history_hour(t)
         hours.append({"t": t, "date": day.isoformat(), "hour": l.tm_hour, **row})
         for k in total:
             total[k] += row[k]
@@ -754,7 +753,43 @@ def usage_history_hours(n):
     agents = [{"agent": a, **{k: int(v * f) for k, v in total.items()}}
               for a, f in (("claude", 0.62), ("codex", 0.21), ("opencode", 0.08), ("pi", 0.05), ("", 0.04))]
     return {"zone": time.strftime("%Z") or "UTC", "hours": hours, "machines": machines, "agents": agents, "total": total,
-            "stored": True}
+            "stored": True, **({"pace": pace} if (pace := usage_pace(now)) else {})}
+
+
+def usage_history_hour(t):
+    """One hour's made-up tokens (the hour starting at t): its day's, shaped by the hour on the clock."""
+    import datetime
+    import math
+    l = time.localtime(t)
+    whole = usage_history_day(datetime.date(l.tm_year, l.tm_mon, l.tm_mday))
+    shape = max(0.0, math.sin(math.pi * (l.tm_hour - 8) / 16)) if 8 <= l.tm_hour <= 24 else 0.03
+    h = int(hashlib.md5(f"hr{t}".encode()).hexdigest()[:6], 16) / 0xFFFFFF
+    f = shape * (0.6 + 0.8 * h) / 11
+    return {k: int(v * f) for k, v in whole.items()}
+
+
+def usage_pace(now):
+    """The hours' pace (#21788): today so far against the 7 days before it, up to this time of day and whole, by the
+    hour on the clock (the hour under way counts in part); None with nothing used in those days."""
+    lt = time.localtime(now)
+    midnight = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+    into = now - midnight
+    tot = lambda r: r["in"] + r["cache_write"] + r["cache_read"] + r["out"]
+    before = after = 0
+    usual = [0] * 24
+    for d in range(1, 8):
+        start = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday - d, 0, 0, 0, 0, 0, -1))
+        for hr in range(24):
+            v = tot(usage_history_hour(int(start) + hr * 3600))
+            usual[hr] += v
+            part = min(1.0, max(0.0, (into - hr * 3600) / 3600))
+            before += v * part
+            after += v * (1 - part)
+    if before + after == 0:
+        return None
+    today = sum(tot(usage_history_hour(int(midnight) + hr * 3600)) * min(1.0, max(0.0, (into - hr * 3600) / 3600)) for hr in range(24))
+    return {"today": int(today), "usual_by_now": int(before / 7), "usual_day": int((before + after) / 7),
+            "projected": int(today + after / 7), "days": 7, "usual_hours": [int(v / 7) for v in usual]}
 
 
 # Token usage by project (#16530): the calendar's days (usage_history_day) split into made-up projects, each range's
@@ -26551,6 +26586,7 @@ VOICE_VOICES = {
 # What --help lists after the options.
 MOCK_HELP = [
     "MOCK_TURN_USAGE=1|multi|unpriced  What a finished exchange cost, after the reply's time: \"菜谱搜索按用时排序\" on Opus 5.5 (1), with a Sonnet 5.5 subagent (multi), or on Haiku 5.5 without a price (unpriced: its tokens); the main conversation's last exchange the same (#5426)",
+    "MOCK_BUSY_TODAY=1  Today a working day in the token history whatever its date draws, so usage/hours' pace (#21788) and the Resources page's first card have a today to show",
     "MOCK_CF_ACCESS=<client id>:<client secret>  The hub behind Cloudflare Access: /api/ requests without those two CF-Access-Client-* headers get a 302 to an Access login (no token) or Access's 403 page (wrong token) (#3502)",
     "MOCK_TODO_PROJECTS=1  To-dos filed under the example knowledge-base projects (#7077: the detail's Project, Group By › Project)",
     "MOCK_TODO_SEEN_OPEN=1  (with MOCK_TODO_LIST) One more to-do: its Agent finished a turn the owner has seen, and nobody closed it (Check and close, #19378)",

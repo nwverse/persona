@@ -22,6 +22,7 @@ const (
 	SelfCheckRecModelFallback      SelfCheckRecCode = "model_purpose_fallback"
 	SelfCheckRecCardLedgerBugs     SelfCheckRecCode = "card_ledger_non_decision"
 	SelfCheckRecStalledBacklog     SelfCheckRecCode = "stalled_task_backlog"
+	SelfCheckRecAutoReviewBlocked  SelfCheckRecCode = "auto_review_permission_blocked"
 	SelfCheckRecKeepManualBoundary SelfCheckRecCode = "keep_manual_boundary"
 	SelfCheckRecHealthyDay         SelfCheckRecCode = "healthy_day"
 )
@@ -30,7 +31,7 @@ const (
 func (c SelfCheckRecCode) Valid() bool {
 	switch c {
 	case SelfCheckRecStandingAuthBot, SelfCheckRecModelFallback, SelfCheckRecCardLedgerBugs,
-		SelfCheckRecStalledBacklog, SelfCheckRecKeepManualBoundary, SelfCheckRecHealthyDay:
+		SelfCheckRecStalledBacklog, SelfCheckRecAutoReviewBlocked, SelfCheckRecKeepManualBoundary, SelfCheckRecHealthyDay:
 		return true
 	default:
 		return false
@@ -152,11 +153,19 @@ type SelfCheckReport struct {
 	Lines           []string                  `json:"lines"`
 }
 
-// Actionable reports whether the self-check observed interventions, failing background purposes, stalled tasks, or
-// non-decision card defects worth surfacing in quiet daily digests.
+// Actionable reports whether the self-check observed interventions, failing background purposes, stalled tasks,
+// non-decision card defects, or blocked hidden independent reviews worth surfacing in quiet daily digests.
 func (r SelfCheckReport) Actionable() bool {
-	return r.Interventions.Manual > 0 ||
+	if r.Interventions.Manual > 0 ||
 		r.Interventions.CardBugs > 0 ||
 		len(r.Hotspots.FailingPurposes) > 0 ||
-		r.Hotspots.StalledTasks.Total > 0
+		r.Hotspots.StalledTasks.Total > 0 {
+		return true
+	}
+	for _, rec := range r.Recommendations {
+		if rec.Code == SelfCheckRecAutoReviewBlocked {
+			return true
+		}
+	}
+	return false
 }

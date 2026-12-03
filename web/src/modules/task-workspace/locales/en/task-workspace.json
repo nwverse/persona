@@ -1,7 +1,5 @@
 {
   "title": "Task Workspace",
-  "subtitle_counts": "{open} active · {needs_you} needs you · {done} done",
-  "view_basic": "List",
   "refresh": "Refresh",
   "new_task": "New task",
   "search_placeholder": "Search tasks…",
@@ -46,7 +44,6 @@
   "detail_project": "Project",
   "detail_repositories": "Repositories",
   "detail_parent": "Parent task",
-  "detail_delivery_branch": "Delivery",
   "cancel": "Cancel",
   "dismiss": "Dismiss",
   "remove": "Remove",
@@ -267,7 +264,6 @@
   "overview_mode_board": "Direction board",
   "kanban_label": "Direction board",
   "kanban_column_empty": "No active tasks",
-  "kanban_add_task": "New task",
   "kanban_add_placeholder": "Task title, press Enter…",
   "kanban_move_to": "Move to direction",
   "kanban_move_to_label": "Move \"{title}\" to another direction",
@@ -284,5 +280,13 @@
   "subtask_quick_add_placeholder": "Subtask title, Enter to add…",
   "subtask_quick_created": "Subtask added",
   "subtask_quick_create_failed": "Couldn't add subtask: {error}",
-  "subtask_quick_link_failed": "Task created, but couldn't attach as subtask: {error}"
+  "subtask_quick_link_failed": "Task created, but couldn't attach as subtask: {error}",
+  "collapse_sidebar": "Collapse sidebar",
+  "expand_sidebar": "Expand sidebar",
+  "kanban_add_to_direction": "Add to this direction",
+  "kanban_quick_add": "Quick add",
+  "kanban_show_empty_directions": "Show empty directions ({count})",
+  "kanban_hide_empty_directions": "Hide empty directions ({count})",
+  "kanban_subtasks_more": "+{count} more",
+  "kanban_subtasks_less": "Show fewer"
 }

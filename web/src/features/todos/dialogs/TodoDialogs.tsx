@@ -18,7 +18,7 @@ import type { useTodoDialogs } from "./useTodoDialogs";
 import { applyDetailReorganize } from "./useTodoReorganize";
 
 export function TodoDialogs({
-  dialogs, owner, repositoryManager, todosV2, todos, machines, projection, seen, openFromList, toggleDone, onCreated,
+  dialogs, owner, repositoryManager, todosV2, todos, machines, projection, seen, openFromList, toggleDone, onCreated, selectRow,
 }: {
   dialogs: ReturnType<typeof useTodoDialogs>;
   owner: string;
@@ -31,6 +31,8 @@ export function TodoDialogs({
   openFromList: (id: string) => void;
   toggleDone: (todo: Todo, open?: boolean) => void;
   onCreated: (id: string) => void;
+  /** A row menu's "Select": selecting starts with that to-do picked (the list's selection; none: no such item). */
+  selectRow?: (id: string) => void;
 }) {
   const {
     newOpen, setNewOpen, newSlot, setNewSlot, openHandover, handoverTodo, handoverOpen, setHandoverOpen,
@@ -79,6 +81,7 @@ export function TodoDialogs({
               ? { changeParent: () => setRowParentFor(menuTodo.id) }
               : {}),
             remove: () => askDelete(menuTodo.id),
+            ...(selectRow ? { select: () => selectRow(menuTodo.id) } : {}),
           })}
         />
       )}

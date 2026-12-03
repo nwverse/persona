@@ -4,6 +4,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearTaskCache, taskID, taskManagerID, type TaskDetailsResponse, type TaskSummary } from "../../features/tasks";
+import { t } from "../../i18n";
 import { MANAGER_HEADER } from "../../lib/manager-choice";
 import { reset } from "../../lib/store";
 import { clearWorkspaceCache, fetchWorkspaceBoard } from "./api";
@@ -397,9 +398,9 @@ describe("TaskWorkspaceBoard", () => {
     expect(host.querySelector('[data-testid="tw-all-decisions-badge"]')).toBeNull();
     expect(host.querySelector('[data-testid="tw-all-conflicts-badge"]')).toBeNull();
 
-    // 2. Uncategorized direction is ALWAYS placed at the bottom (after named directions)
+    // 2. Uncategorized direction is ALWAYS placed first (before named directions) to match Direction Kanban
     const dirSections = [...host.querySelectorAll('[data-testid="tw-direction-section"]')];
-    expect(dirSections.map((el) => el.getAttribute("data-uncategorized"))).toEqual(["false", "true"]);
+    expect(dirSections.map((el) => el.getAttribute("data-uncategorized"))).toEqual(["true", "false"]);
 
     // 3. Cancelled fold sits at the bottom and starts collapsed; expanding reveals cancelled task
     expect(host.querySelector('[data-tw-task="t_cancel"]')).toBeNull();
@@ -627,7 +628,8 @@ describe("TaskWorkspaceDetailContext", () => {
     expect(card.getAttribute("data-workspace-detail-anchor")).toBe("p4-7");
     expect(host.querySelector('[data-testid="tw-detail-direction"]')?.textContent).toContain("Release");
     expect(host.querySelector('[data-testid="tw-detail-repos"]')?.textContent).toContain("example/api");
-    expect(host.querySelector('[data-testid="tw-detail-delivery"]')?.textContent).toContain("PR #42");
+    // Delivery links are owned exclusively by Core TaskDetailView's Links section (no duplicate row here).
+    expect(host.querySelector('[data-testid="tw-detail-delivery"]')).toBeNull();
 
     // Clicking parent and child navigates via Core onOpenTask
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-detail-parent"] button')!.click());
@@ -752,13 +754,7 @@ describe("TaskWorkspaceDetailContext", () => {
     expect([...reposEl.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual([
       "https://github.com/example/safe",
     ]);
-
-    const deliveryEl = host.querySelector('[data-testid="tw-detail-delivery"]')!;
-    expect(deliveryEl.textContent).toContain("Bad JS PR");
-    expect(deliveryEl.textContent).toContain("Single Slash PR");
-    expect([...deliveryEl.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual([
-      "https://github.com/example/safe/pull/42",
-    ]);
+    expect(host.querySelector('[data-testid="tw-detail-delivery"]')).toBeNull();
   });
 
   it("renders dual-mode right workspace canvas, moves 5 governance tabs out of left rail, and filters all tabs by direction scope (P4-14b)", async () => {
@@ -1282,16 +1278,16 @@ describe("TaskWorkspaceDetailContext", () => {
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-overview-mode-board"]')!.click());
     await flush();
 
-    // 2. Renders columns strictly by Direction + final Uncategorized column
+    // 2. Renders Uncategorized pinned first, followed by named Direction columns
     const cols = [...host.querySelectorAll<HTMLElement>('[data-testid="tw-kanban-column"]')];
-    expect(cols.map((c) => c.getAttribute("data-direction-id"))).toEqual(["dir_release", "dir_ui", ""]);
-    expect(cols[0]?.querySelector('[data-testid="tw-kanban-col-done-count"]')?.textContent).toContain("3");
-    expect(cols[0]?.querySelector('[data-testid="tw-kanban-card"][data-task-id="todo_a1"]')).not.toBeNull();
-    expect(cols[2]?.querySelector('[data-testid="tw-kanban-card"][data-task-id="todo_u1"]')).not.toBeNull();
+    expect(cols.map((c) => c.getAttribute("data-direction-id"))).toEqual(["", "dir_release", "dir_ui"]);
+    expect(cols[0]?.querySelector('[data-testid="tw-kanban-card"][data-task-id="todo_u1"]')).not.toBeNull();
+    expect(cols[1]?.querySelector('[data-testid="tw-kanban-col-done-count"]')?.textContent).toContain("3");
+    expect(cols[1]?.querySelector('[data-testid="tw-kanban-card"][data-task-id="todo_a1"]')).not.toBeNull();
 
     // 3. Cross-column drag into Uncategorized calls reorganizeWorkspaceTasks with direction_id: ""
-    const cardA1 = cols[0]!.querySelector<HTMLElement>('[data-testid="tw-kanban-card"][data-task-id="todo_a1"]')!;
-    const uncatCol = cols[2]!;
+    const cardA1 = cols[1]!.querySelector<HTMLElement>('[data-testid="tw-kanban-card"][data-task-id="todo_a1"]')!;
+    const uncatCol = cols[0]!;
     const dtData: Record<string, string> = {};
     const dt = {
       setData: (type: string, val: string) => { dtData[type] = val; },
@@ -1510,5 +1506,422 @@ describe("TaskWorkspaceDetailContext", () => {
     await flush();
     expect(host.querySelector('[data-testid="tw-subtask-quick-add-input"]')).toBeNull();
     expect(host.querySelector('[data-testid="tw-subtask-quick-add-trigger"]')).not.toBeNull();
+  });
+
+  it("converges parent/child cards in Kanban, hides empty directions behind a toggle while keeping move menus complete, collapses left rail, deduplicates desktop header actions, and reconciles can_wait attention counts (P4-16b)", async () => {
+    const reorganizeCalls: { ids: string[]; direction_id?: string; include_children?: boolean }[] = [];
+
+    const P4_16B_TASKS: TaskSummary[] = [
+      { id: taskID("p_1"), manager: taskManagerID("team-mgr"), title: "Epic layout polish" as never, phase: "working", updated_at: "2026-12-01T10:00:00Z" },
+      { id: taskID("c_1"), manager: taskManagerID("team-mgr"), title: "Align 56px headers" as never, phase: "needs_you", updated_at: "2026-12-01T10:01:00Z" },
+      { id: taskID("c_2"), manager: taskManagerID("team-mgr"), title: "Compact kanban width" as never, phase: "working", updated_at: "2026-12-01T10:02:00Z" },
+      { id: taskID("c_3"), manager: taskManagerID("team-mgr"), title: "Edge scroll fades" as never, phase: "idle", updated_at: "2026-12-01T10:03:00Z" },
+      { id: taskID("c_4"), manager: taskManagerID("team-mgr"), title: "Remove duplicate links" as never, phase: "idle", updated_at: "2026-12-01T10:04:00Z" },
+      { id: taskID("u_1"), manager: taskManagerID("team-mgr"), title: "Inbound triage item" as never, phase: "idle", updated_at: "2026-12-01T09:00:00Z" },
+    ];
+
+    const P4_16B_BOARD = {
+      status_groups: [
+        {
+          key: "in_progress",
+          total_count: 2,
+          visible_count: 2,
+          entries: [
+            { todo_id: "p_1", child_summary: { total: 5, open: 4, needs_you: 1, working: 1, done: 1 } },
+            { todo_id: "c_2", part_of: "p_1", parent_title: "Epic layout polish" },
+          ],
+        },
+        {
+          key: "can_wait",
+          total_count: 1,
+          visible_count: 1,
+          entries: [{ todo_id: "c_1", part_of: "p_1", parent_title: "Epic layout polish" }],
+        },
+        {
+          key: "todo",
+          total_count: 3,
+          visible_count: 3,
+          entries: [
+            { todo_id: "c_3", part_of: "p_1", parent_title: "Epic layout polish" },
+            { todo_id: "c_4", part_of: "p_1", parent_title: "Epic layout polish" },
+            { todo_id: "u_1" },
+          ],
+        },
+      ],
+      direction_groups: [
+        {
+          direction_id: "dir_polish",
+          label: "Polish",
+          counts: { needs_you: 0, in_progress: 2, pending_review: 0, waiting: 0, done: 1, total: 6 },
+          todo_ids: ["p_1", "c_1", "c_2", "c_3", "c_4"],
+        },
+        {
+          direction_id: "dir_empty_a",
+          label: "Backlog A",
+          counts: { needs_you: 0, in_progress: 0, pending_review: 0, waiting: 0, done: 2, total: 2 },
+          todo_ids: [],
+        },
+        {
+          direction_id: "dir_empty_b",
+          label: "Backlog B",
+          counts: { needs_you: 0, in_progress: 0, pending_review: 0, waiting: 0, done: 0, total: 0 },
+          todo_ids: [],
+        },
+        {
+          direction_id: "",
+          label: "",
+          counts: { needs_you: 0, in_progress: 0, pending_review: 0, waiting: 0, done: 0, total: 1 },
+          todo_ids: ["u_1"],
+        },
+      ],
+      project_groups: [],
+      pending_decisions: [
+        { todo_id: "c_1", ask_id: "ask_cw", asked_at: "2026-12-01T10:01:00Z", ask: { verdict: "Confirm padding?", asked_at: "2026-12-01T10:01:00Z" } },
+      ],
+      sidebar_tree: [],
+      counts: {
+        needs_you: 0,
+        can_wait: 1,
+        in_progress: 2,
+        pending_review: 0,
+        waiting: 0,
+        todo: 3,
+        someday: 0,
+        done: 3,
+        cancelled: 0,
+        open_total: 6,
+      },
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = new URL(input, "http://hub.example.com");
+        const method = init?.method ?? "GET";
+        if (url.pathname === "/api/v1/modules/task-workspace/board") return json(P4_16B_BOARD);
+        if (url.pathname === "/api/v1/modules/task-workspace/directions") {
+          return json({
+            directions: [
+              { id: "dir_polish", name: "Polish" },
+              { id: "dir_empty_a", name: "Backlog A" },
+              { id: "dir_empty_b", name: "Backlog B" },
+            ],
+          });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/repositories") return json({ repositories: [] });
+        if (url.pathname === "/api/v1/modules/task-workspace/write-conflicts") return json({ conflicts: [] });
+        if (url.pathname === "/api/v1/modules/task-workspace/reorganize" && method === "POST") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { ids: string[]; direction_id?: string; include_children?: boolean };
+          reorganizeCalls.push(body);
+          return json({ updated: body.ids.map((id) => ({ id, title: id, part_of: "", direction_id: body.direction_id ?? "" })) });
+        }
+        if (url.pathname === "/api/v1/tasks/c_1") {
+          return json({
+            task: {
+              id: "c_1",
+              manager: "team-mgr",
+              title: "Align 56px headers",
+              notes: "",
+              phase: "needs_you",
+              created_at: "2026-12-01T08:00:00Z",
+              updated_at: "2026-12-01T10:01:00Z",
+              done_at: null,
+              quiet: false,
+              agents: [],
+            },
+            criteria: [],
+            rounds: [],
+            decisions: [],
+            links: [],
+          });
+        }
+        if (url.pathname === "/api/v1/tasks/c_1/timeline") return json({ id: "c_1", manager: "team-mgr", events: [] });
+        if (url.pathname.startsWith("/api/v1/modules/task-workspace/hierarchy/")) {
+          return json({ task_id: "c_1", part_of: "p_1", children: [], child_items: [] });
+        }
+        return json({});
+      }),
+    );
+
+    const onNewTask = vi.fn();
+    act(() =>
+      root.render(
+        <TaskWorkspaceBoard
+          manager="team-mgr"
+          detailManager="team-mgr"
+          tasks={P4_16B_TASKS}
+          canWrite
+          narrow={false}
+          refreshTick={0}
+          onSelectTask={vi.fn()}
+          onSwitchToBasic={vi.fn()}
+          onRefresh={vi.fn()}
+          onNewTask={onNewTask}
+          detailPane={<div data-testid="detail-slot" />}
+        />,
+      ),
+    );
+    await flush();
+
+    // 1. Left header has NO truncated two-line subtitle, and desktop right canvas has NO duplicate Refresh / + New task buttons
+    expect(host.querySelector('[data-testid="tw-counts-summary"]')).toBeNull();
+    expect(host.querySelector('[data-testid="tw-workspace-canvas"] [data-testid="tw-canvas-narrow-actions"]')).toBeNull();
+    expect(host.querySelectorAll('header.tw-header [data-testid="tasks-view-switcher"]').length).toBe(1);
+
+    // 2. Overview metric reconciles can_wait + pending_decisions (shows 1 instead of contradicting with 0)
+    expect(host.querySelector('[data-testid="tw-metric-needs-you"]')?.textContent).toContain("1");
+
+    // 3. Switch to Direction Kanban
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-overview-mode-board"]')!.click());
+    await flush();
+
+    // Empty directions (Backlog A & Backlog B) are hidden by default; only Uncategorized + Polish are shown
+    let cols = [...host.querySelectorAll<HTMLElement>('[data-testid="tw-kanban-column"]')];
+    expect(cols.map((c) => c.getAttribute("data-direction-id"))).toEqual(["", "dir_polish"]);
+
+    // Column footer copy distinguishes Uncategorized vs named direction
+    expect(cols[0]!.querySelector('[data-testid="tw-kanban-add-btn-__uncategorized__"]')?.textContent).toContain(
+      t("task-workspace.kanban_quick_add"),
+    );
+    expect(cols[1]!.querySelector('[data-testid="tw-kanban-add-btn-dir_polish"]')?.textContent).toContain(
+      t("task-workspace.kanban_add_to_direction"),
+    );
+
+    // 4. Parent/child convergence: Polish renders 1 top-level parent card (not 5 flat cards), active count = 5,
+    //    3 inline active subtasks shown + "+1 more" button, clicking a subtask opens the Quick-Peek Drawer directly.
+    const polishCol = cols[1]!;
+    expect(polishCol.querySelector('[data-testid="tw-kanban-col-active-count"]')?.textContent).toBe("5");
+    expect(polishCol.querySelectorAll('[data-testid="tw-kanban-card"]').length).toBe(1);
+    expect(polishCol.querySelector('[data-testid="tw-kanban-card"]')?.getAttribute("data-task-id")).toBe("p_1");
+    expect(polishCol.querySelector('[data-testid="tw-kanban-child-progress"]')?.textContent).toBe("1/5");
+    expect(polishCol.querySelectorAll('[data-testid="tw-kanban-subtask-row"]').length).toBe(3);
+
+    const moreBtn = polishCol.querySelector<HTMLButtonElement>('[data-testid="tw-kanban-subtask-more"]')!;
+    expect(moreBtn).not.toBeNull();
+    act(() => moreBtn.click());
+    await flush();
+    expect(polishCol.querySelectorAll('[data-testid="tw-kanban-subtask-row"]').length).toBe(4);
+
+    // Clicking an inline subtask row opens the right-hand Quick-Peek Drawer directly to that subtask
+    const subRow = polishCol.querySelector<HTMLButtonElement>('[data-testid="tw-kanban-subtask-row"][data-task-id="c_1"]')!;
+    expect(subRow.getAttribute("draggable")).toBe("false");
+    act(() => subRow.click());
+    await flush();
+    expect(host.querySelector('[data-testid="tw-kanban-drawer"]')?.getAttribute("data-task-id")).toBe("c_1");
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-kanban-drawer-close"]')!.click());
+    await flush();
+
+    // 5. Card move menu STILL lists all directions (including hidden empty Backlog A & Backlog B)
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-kanban-move-btn-p_1"]')!.click());
+    await flush();
+    const menuItems = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')];
+    expect(menuItems.map((el) => el.textContent?.trim())).toEqual([
+      t("task-workspace.uncategorized_direction"),
+      "Polish",
+      "Backlog A",
+      "Backlog B",
+    ]);
+    // Moving a parent card with converged children sends include_children: true
+    const backlogItem = menuItems.find((el) => el.textContent?.includes("Backlog A"))!;
+    act(() => backlogItem.click());
+    await flush();
+    expect(reorganizeCalls[0]).toEqual({ ids: ["p_1"], direction_id: "dir_empty_a", include_children: true });
+
+    // 6. Toggle empty directions visible -> reveals all columns
+    const emptyToggle = host.querySelector<HTMLButtonElement>('[data-testid="tw-kanban-toggle-empty"]')!;
+    expect(emptyToggle).not.toBeNull();
+    expect(emptyToggle.getAttribute("aria-pressed")).toBe("false");
+    act(() => emptyToggle.click());
+    await flush();
+    expect(emptyToggle.getAttribute("aria-pressed")).toBe("true");
+    cols = [...host.querySelectorAll<HTMLElement>('[data-testid="tw-kanban-column"]')];
+    expect(cols.map((c) => c.getAttribute("data-direction-id"))).toEqual(["", "dir_polish", "dir_empty_a", "dir_empty_b"]);
+
+    // 7. Collapse and expand left rail for full-width Kanban view
+    const railToggle = host.querySelector<HTMLButtonElement>('[data-testid="tw-toggle-rail"]')!;
+    expect(railToggle).not.toBeNull();
+    const boardPane = host.querySelector<HTMLElement>(".tw-board-pane")!;
+    expect(boardPane.getAttribute("data-collapsed")).toBe("false");
+    expect(boardPane.hasAttribute("inert")).toBe(false);
+    expect(boardPane.getAttribute("aria-hidden")).toBeNull();
+    act(() => railToggle.click());
+    await flush();
+    expect(boardPane.getAttribute("data-collapsed")).toBe("true");
+    expect(boardPane.hasAttribute("inert")).toBe(true);
+    expect(boardPane.getAttribute("aria-hidden")).toBe("true");
+    expect(host.querySelector('[data-testid="tw-workspace-canvas"]')?.getAttribute("data-rail-collapsed")).toBe("true");
+    act(() => railToggle.click());
+    await flush();
+    expect(boardPane.getAttribute("data-collapsed")).toBe("false");
+    expect(boardPane.hasAttribute("inert")).toBe(false);
+    expect(boardPane.getAttribute("aria-hidden")).toBeNull();
+  });
+
+  it("moves cross-column descendants optimistically on include_children reorganize and rolls back on failure", async () => {
+    const reorganizeCalls: Array<{ ids: string[]; direction_id?: string; include_children?: boolean }> = [];
+    let failNextReorganize = false;
+    let boardCalls = 0;
+
+    const CROSS_COL_TASKS: TaskSummary[] = [
+      { id: taskID("p_1"), manager: taskManagerID("team-mgr"), title: "Parent epic" as never, phase: "working", updated_at: "2026-12-01T10:00:00Z" },
+      { id: taskID("c_same"), manager: taskManagerID("team-mgr"), title: "Same-column child" as never, phase: "working", updated_at: "2026-12-01T10:01:00Z" },
+      { id: taskID("c_cross"), manager: taskManagerID("team-mgr"), title: "Cross-column child" as never, phase: "working", updated_at: "2026-12-01T10:02:00Z" },
+      { id: taskID("g_cross"), manager: taskManagerID("team-mgr"), title: "Grandchild in other column" as never, phase: "working", updated_at: "2026-12-01T10:03:00Z" },
+    ];
+
+    const CROSS_COL_BOARD = {
+      status_groups: [
+        {
+          key: "in_progress",
+          total_count: 4,
+          visible_count: 4,
+          entries: [
+            { todo_id: "p_1", child_summary: { total: 3, open: 3, needs_you: 0, working: 3, done: 0 } },
+            { todo_id: "c_same", part_of: "p_1", parent_title: "Parent epic" },
+            { todo_id: "c_cross", part_of: "p_1", parent_title: "Parent epic" },
+            { todo_id: "g_cross", part_of: "c_cross", parent_title: "Cross-column child" },
+          ],
+        },
+      ],
+      direction_groups: [
+        {
+          direction_id: "dir_source",
+          label: "Source",
+          counts: { needs_you: 0, in_progress: 2, pending_review: 0, waiting: 0, done: 0, total: 2 },
+          todo_ids: ["p_1", "c_same"],
+        },
+        {
+          direction_id: "dir_other",
+          label: "Other",
+          counts: { needs_you: 0, in_progress: 2, pending_review: 0, waiting: 0, done: 0, total: 2 },
+          todo_ids: ["c_cross", "g_cross"],
+        },
+        {
+          direction_id: "dir_target",
+          label: "Target",
+          counts: { needs_you: 0, in_progress: 0, pending_review: 0, waiting: 0, done: 0, total: 0 },
+          todo_ids: [],
+        },
+      ],
+      project_groups: [],
+      pending_decisions: [],
+      sidebar_tree: [],
+      counts: {
+        needs_you: 0,
+        can_wait: 0,
+        in_progress: 4,
+        pending_review: 0,
+        waiting: 0,
+        todo: 0,
+        someday: 0,
+        done: 0,
+        cancelled: 0,
+        open_total: 4,
+      },
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = new URL(input, "http://hub.example.com");
+        const method = init?.method ?? "GET";
+        if (url.pathname === "/api/v1/modules/task-workspace/board") {
+          boardCalls += 1;
+          // Simulate a refresh failure after the initial board load so optimistic state must remain consistent.
+          if (boardCalls > 1) {
+            return Promise.resolve(new Response(JSON.stringify({ error: "refresh unavailable" }), { status: 503 }));
+          }
+          return json(CROSS_COL_BOARD);
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/directions") {
+          return json({
+            directions: [
+              { id: "dir_source", name: "Source" },
+              { id: "dir_other", name: "Other" },
+              { id: "dir_target", name: "Target" },
+            ],
+          });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/repositories") return json({ repositories: [] });
+        if (url.pathname === "/api/v1/modules/task-workspace/write-conflicts") return json({ conflicts: [] });
+        if (url.pathname === "/api/v1/modules/task-workspace/reorganize" && method === "POST") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { ids: string[]; direction_id?: string; include_children?: boolean };
+          reorganizeCalls.push(body);
+          if (failNextReorganize) {
+            return Promise.resolve(new Response(JSON.stringify({ error: "move failed" }), { status: 500 }));
+          }
+          return json({
+            updated: ["p_1", "c_same", "c_cross", "g_cross"].map((id) => ({
+              id,
+              title: id,
+              part_of: "",
+              direction_id: body.direction_id ?? "",
+            })),
+          });
+        }
+        return json({});
+      }),
+    );
+
+    act(() =>
+      root.render(
+        <TaskWorkspaceBoard
+          manager="team-mgr"
+          detailManager="team-mgr"
+          tasks={CROSS_COL_TASKS}
+          canWrite
+          narrow={false}
+          refreshTick={0}
+          onSelectTask={vi.fn()}
+          onSwitchToBasic={vi.fn()}
+          onRefresh={vi.fn()}
+          detailPane={<div data-testid="detail-slot" />}
+        />,
+      ),
+    );
+    await flush();
+
+    // Open Direction Kanban tab
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-overview-mode-board"]')!.click());
+    await flush();
+
+    // Initially Source (p_1 + c_same) and Other (c_cross + g_cross) are both visible.
+    let cols = [...host.querySelectorAll<HTMLElement>('[data-testid="tw-kanban-column"]')];
+    expect(cols.map((c) => c.getAttribute("data-direction-id"))).toEqual(["dir_source", "dir_other"]);
+
+    // Move p_1 to Target: sends include_children: true and optimistically moves cross-column c_cross & g_cross too.
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-kanban-move-btn-p_1"]')!.click());
+    await flush();
+    const targetItem = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')].find((el) =>
+      el.textContent?.includes("Target"),
+    )!;
+    act(() => targetItem.click());
+    await flush();
+
+    expect(reorganizeCalls[0]).toEqual({ ids: ["p_1"], direction_id: "dir_target", include_children: true });
+    // Even though the post-move board refresh failed (503), Source and Other are empty/hidden and Target holds all 4 tasks.
+    cols = [...host.querySelectorAll<HTMLElement>('[data-testid="tw-kanban-column"]')];
+    expect(cols.map((c) => c.getAttribute("data-direction-id"))).toEqual(["dir_target"]);
+    const targetCol = cols[0]!;
+    expect(targetCol.querySelector('[data-testid="tw-kanban-col-active-count"]')?.textContent).toBe("4");
+    expect(
+      [...targetCol.querySelectorAll<HTMLElement>('[data-testid="tw-kanban-subtask-row"]')].map((el) =>
+        el.getAttribute("data-task-id"),
+      ),
+    ).toEqual(["c_same", "c_cross", "g_cross"]);
+
+    // Failing move back to Source rolls back all 4 tasks cleanly to Target.
+    failNextReorganize = true;
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-kanban-move-btn-p_1"]')!.click());
+    await flush();
+    const sourceItem = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')].find((el) =>
+      el.textContent?.includes("Source"),
+    )!;
+    act(() => sourceItem.click());
+    await flush();
+
+    cols = [...host.querySelectorAll<HTMLElement>('[data-testid="tw-kanban-column"]')];
+    expect(cols.map((c) => c.getAttribute("data-direction-id"))).toEqual(["dir_target"]);
+    expect(cols[0]!.querySelector('[data-testid="tw-kanban-col-active-count"]')?.textContent).toBe("4");
   });
 });

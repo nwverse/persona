@@ -1,5 +1,5 @@
-import { type CSSProperties, Fragment, lazy, memo, type ReactNode, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { flushSync } from "react-dom";
+import { type CSSProperties, Fragment, lazy, memo, type ReactNode, type RefObject, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal, flushSync } from "react-dom";
 import { clock } from "../../lib/format";
 import type { stripCloseout as stripCloseoutText } from "../../lib/closeout-text";
 import { useCloseoutReader } from "./closeout-chunks";
@@ -51,6 +51,7 @@ import { useFreshWords } from "./fresh-words";
 import { Icon } from "../../ui/icons";
 import { WorkGroup, WorkNodes, type WorkProps } from "./WorkGroup";
 import { turnChanges, turnChangesHeight } from "../../lib/turn-changes";
+import { useTurnChangesShown } from "../../lib/turn-changes-shown";
 import type { Step } from "../../lib/turns";
 import { useCallSeeker } from "./jump";
 import { t } from "../../i18n";
@@ -427,6 +428,23 @@ const LatestAnswer = memo(function LatestAnswer({ item, streaming, mid, sid, noC
   return <div data-latest-text><Answer item={item} streaming={streaming} mid={mid} sid={sid} fade={persisted ? fresh : undefined} stripCloseout={stripCloseout} bar={bar || undefined} cut={cut} usage={bar ? usage : undefined} usageMs={bar ? usageMs : undefined} ttftMs={bar ? ttftMs : undefined} /></div>;
 });
 
+/** Move a running reply between its two positions without restarting streaming or discarding loaded full text. */
+function LiveAnswerPosition({ target, children }: { target: RefObject<HTMLDivElement | null>; children: ReactNode }) {
+  const [host] = useState(() => {
+    const el = document.createElement("div");
+    el.className = "contents";
+    return el;
+  });
+  const [ready, setReady] = useState(false);
+  useLayoutEffect(() => {
+    const anchor = target.current!;
+    if (host.parentNode !== anchor) anchor.append(host);
+    if (!ready) setReady(true);
+  });
+  useLayoutEffect(() => () => host.remove(), [host]);
+  return ready ? createPortal(children, host) : null;
+}
+
 export const SegmentView = memo(function SegmentView({
   seg,
   live,
@@ -448,8 +466,7 @@ export const SegmentView = memo(function SegmentView({
   sid: string;
   streaming?: string;
   /** The live words are an agent's as Claude shows them (docs/integrations/claude-integration.md "Live replies"): a batch
-   *  of lines at a time, and still while a tool runs. The live work row stays above this text slot; the headless assistant's
-   *  words stream as they are written and stand for it. */
+   *  of lines at a time, and still while a tool runs. The headless assistant's words stream as they are written. */
   batchedWords?: boolean;
   expandFold: (f: Item) => Promise<boolean | void>;
   /** Drawn between the work and the agent's last words (the wakes chip, #3783); above the work while it is live. */
@@ -498,6 +515,10 @@ export const SegmentView = memo(function SegmentView({
   }, [mid, sid, scope, expandFold, subagents, tasks, live, seg.id, workflowCalls, trace, lineStyle, plan, dockTurnClock, liveLabel]);
   const identity = segmentIdentity(seg);
   const workOpen = useWorkGroupExpansion(live || seg.cut ? `${scope}${turnWorkId(identity)}` : undefined, live);
+  const wasLive = useRef(live);
+  if (live) wasLive.current = true;
+  const workAnswer = useRef<HTMLDivElement>(null);
+  const replyAnswer = useRef<HTMLDivElement>(null);
   const last = steps.at(-1);
   const newWords = streaming !== undefined && (last?.kind !== "text" || last.item.text?.trimEnd() !== streaming.trimEnd());
   const nodes = useMemo(
@@ -507,7 +528,7 @@ export const SegmentView = memo(function SegmentView({
   useCallSeeker(scope, nodes);
   // the pictures the agent looked at this turn, between its work and its last words
   const images = useMemo(() => turnImages(seg, getState().machines.find((m) => m.id === mid)?.name), [seg, mid]);
-  // The text slot holds the collapsed preview, streamed words, and the final reply.
+  // The same text slot serves the preview, trailing live narration, and final reply.
   let cut = nodes.length;
   const tail = nodes[cut - 1];
   if (tail?.kind === "step" && tail.step.kind === "text") cut--;
@@ -582,7 +603,9 @@ export const SegmentView = memo(function SegmentView({
   // the files this finished Agent exchange changed (cindy's TurnChangesCard): its own edits, never a Persona
   // conversation's (super rules 0 and 4), never while it runs, never in a supervision trace, and never when the page
   // starts inside it (no message of the user's): edits before the page would be missing from its counts
-  const counted = !live && !trace && lineStyle === "agents" && Boolean(seg.user);
+  // (and only while Settings › Agents › "Changed files after each reply" is on: off by default, lib/turn-changes-shown.ts)
+  const cardOn = useTurnChangesShown();
+  const counted = cardOn && !live && !trace && lineStyle === "agents" && Boolean(seg.user);
   // the session's folder from the store, so the card follows it when it comes in after the transcript
   const cwd = useStore(() => (counted ? getSession(mid, sid)?.cwd : undefined));
   const changes = useMemo(() => (counted ? turnChanges(own, cwd) : null), [counted, own, cwd]);
@@ -593,6 +616,10 @@ export const SegmentView = memo(function SegmentView({
   const groups = usage ? nodes.filter((n) => n.kind === "group") : [];
   const usageMs = groups.length === 1 ? groups[0].durationMs : undefined;
   const toolViewCount = useMemo(() => trace ? 0 : estimateTurnToolViews(own), [trace, own]);
+  const [toolViewsPresent, setToolViewsPresent] = useState(false);
+  // Standalone response fragments, pictures and tool views stay before the words that describe them.
+  const lastWork = nodes[cut - 1];
+  const narrationInWork = workOpen && lastWork?.kind === "group" && lastWork.live && !images.length && !toolViewsPresent;
   const switched = Boolean(seg.engineSwitch);
   const approvalResult = isApprovalResult(seg.user?.injected);
   const guess = useMemo(() => (offscreen ? ({ "--seg-est": `${segmentHeight(seg.user, nodes, divided, switched, toolViewCount) + (changes ? 12 + turnChangesHeight(changes) : 0) + (sourced ? 14 + SOURCES_HEIGHT : 0)}px` } as CSSProperties) : undefined), [offscreen, seg.user, nodes, divided, switched, toolViewCount, changes, sourced]);
@@ -605,6 +632,14 @@ export const SegmentView = memo(function SegmentView({
     const user = trace && seg.user?.rawInput && !approvalResult ? seg.user.rawInput.map((i) => i.text) : seg.user?.promotedRelay ? [] : [seg.user?.text, ...(seg.user?.contexts.map((c) => c.text) ?? [])];
     return [...user, ...own.flatMap((s) => s.kind === "tool" ? [toolChip(s.use), s.result?.text] : [s.item.text])].filter(Boolean).join("\n");
   }, [approvalResult, mounted, own, seg.user, trace]);
+  const latestAnswer = (latestItem || streaming !== undefined) && (
+    <Suspense key="latest-text" fallback={null}>
+      <LatestAnswer item={streaming === undefined ? latestItem : undefined} streaming={streaming} mid={mid} sid={sid}
+        noCloseout={noCloseout || undefined} done={(!live && !busy) || undefined} cut={(!live && seg.cut) || undefined}
+        usage={usage} usageMs={usageMs} ttftMs={!live && !trace ? seg.ttftMs : undefined} />
+    </Suspense>
+  );
+  const moveAnswer = latestAnswer && wasLive.current && typeof document !== "undefined";
   return (
     <section ref={box} className={offscreen ? "seg-cv flex flex-col gap-3.5" : "flex flex-col gap-3.5"} style={guess} data-segment data-comment-turn={seg.user?.id}>
       {mounted ? <Fragment>
@@ -623,14 +658,18 @@ export const SegmentView = memo(function SegmentView({
           : <UserBubble msg={seg.user} mid={mid} sid={sid} />)}
       {/* the reply below came from another model than the one before it (cindy: after the message that started it) */}
       {seg.modelChange && <ModelChangeDivider from={seg.modelChange.from} to={seg.modelChange.to} />}
-      {/* Work stays collapsed above the single latest-text slot. */}
       {live && <Fragment key="before-words">{beforeWords}</Fragment>}
-      <WorkNodes nodes={nodes.slice(0, cut)} p={p} live={live} fade />
+      <WorkNodes nodes={nodes.slice(0, cut)} p={p} live={live} fade liveAnswerTarget={moveAnswer && narrationInWork ? workAnswer : undefined} />
       {liveRow}
       {imageStrip}
-      {toolViewCount > 0 && <Suspense key="tool-views" fallback={null}><ToolViews steps={own} mid={mid} sid={sid} /></Suspense>}
+      {toolViewCount > 0 && <Suspense key="tool-views" fallback={null}><ToolViews steps={own} mid={mid} sid={sid} onContentChange={live ? setToolViewsPresent : undefined} /></Suspense>}
       {!live && <Fragment key="before-words">{beforeWords}</Fragment>}
-      {(latestItem || streaming !== undefined) && <Suspense key="latest-text" fallback={null}><LatestAnswer item={streaming === undefined ? latestItem : undefined} streaming={streaming} mid={mid} sid={sid} noCloseout={noCloseout || undefined} done={(!live && !busy) || undefined} cut={(!live && seg.cut) || undefined} usage={usage} usageMs={usageMs} ttftMs={!live && !trace ? seg.ttftMs : undefined} /></Suspense>}
+      {moveAnswer ? (
+        <>
+          <div ref={replyAnswer} className="contents" />
+          <LiveAnswerPosition target={narrationInWork ? workAnswer : replyAnswer}>{latestAnswer}</LiveAnswerPosition>
+        </>
+      ) : latestAnswer}
       {own.some(botmuxStep) && <Suspense key="botmux-replies" fallback={null}><BotmuxPart steps={own} mid={mid} /></Suspense>}
       {sourced && <Suspense key="turn-sources" fallback={null}><TurnSources steps={own} /></Suspense>}
       {changes && <LazyTurnChanges key="turn-changes" changes={changes} mid={mid} sid={sid} cwd={cwd} />}

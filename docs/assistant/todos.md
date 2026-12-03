@@ -1880,6 +1880,12 @@ them.
 - Once a source is classified as health, every retry keeps the same generic title and body; an unknown source is conservatively hidden too. A known ordinary source keeps normal reminder content. After any bot-card attempt, even one with an unknown receipt, recovery stays on that bot route rather than switching to a newly polling notifications companion. A companion matched before any bot attempt still takes the initial notice as before. Partial reminder failures do not emit an unbound missing-pieces message.
 - Each reminder card has a stable key derived from the to-do ID, original `remind_at` and card index. Replaying all cards after a failed continuation reuses those keys, including cards accepted before their receipts were lost; different occurrences and cards remain independent. The provider documents UUID-based at-most-once delivery for one hour; it does not promise that a repeated call returns the original message ID. Missing receipts remain unknown, not confirmed delivery, and use the same finite retry budget without marking the copy delivered. An attempt delayed beyond the one-hour retention period is not replayed. Retries are process-local. A process exit loses pending retries, and the durable reminder claim still prevents replay after restart. This is bounded runtime recovery, not a durable delivery queue or an unlimited exactly-once guarantee.
 
+**Selecting several (web, 2026-12-01)**: Select above the list turns the rows' rings into check boxes; a click, Space or a
+Shift+click range picks rows, and the bar at the foot completes them, sets their due date or deletes them (asking first).
+A row's right-click menu ends with **Select**, which starts selecting with that row picked; while selecting, a right click on
+a row picks it and opens the bar's actions there for all that is picked (the owner, 2026-12-03; `views/todo-row-menu.ts`,
+`features/todos/list/TodoBulkBar.tsx`).
+
 ## Restores and Someday
 
 #10226 (`assistant/todo_marks.go`), from stage 1 of the To-dos redesign (`docs/design/proposals/todos-redesign.md`,
