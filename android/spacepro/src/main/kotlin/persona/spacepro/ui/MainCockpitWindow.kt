@@ -157,6 +157,10 @@ private fun CockpitContent(
                     onCloseSettings = controller::closeSettings,
                     onCloseWebDestination = { controller.openHubWebDestination(null) },
                     onExitDemo = controller::exitDemo,
+                    onOverview = {
+                        if (state.overviewWindowOpen) PicoOsHooks.recallOverviewWindow(context)
+                        else PicoOsHooks.openOverviewWindow(context)
+                    },
                 )
 
                 // Hub notices first; a photo problem (#21529) shows in the same strip when nothing else is up.
@@ -685,6 +689,7 @@ private fun CockpitTitleBar(
     onCloseSettings: () -> Unit,
     onCloseWebDestination: () -> Unit,
     onExitDemo: () -> Unit,
+    onOverview: () -> Unit,
 ) {
     val titleText = when (activeSlot) {
         MainContentSlot.Settings -> stringResource(R.string.spacepro_nav_settings)
@@ -737,9 +742,13 @@ private fun CockpitTitleBar(
             }
             else -> null
         },
-        trailingActions = when {
-            state.workspaceMode == WorkspaceMode.Demo -> {
-                {
+        trailingActions = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
+            ) {
+                OverviewWindowButton(open = state.overviewWindowOpen, onClick = onOverview)
+                if (state.workspaceMode == WorkspaceMode.Demo) {
                     Button(
                         onClick = onExitDemo,
                         size = ButtonDefaults.Regular,
@@ -749,9 +758,28 @@ private fun CockpitTitleBar(
                     }
                 }
             }
-            else -> null
         },
     )
+}
+
+/**
+ * Opens the Overview glance window, or, while it is open, brings it back in front of the user (#21529): PICO OS 6 has
+ * no head-locked window, so a recall reopens it where the user is looking.
+ */
+@Composable
+private fun OverviewWindowButton(open: Boolean, onClick: () -> Unit) {
+    Button(
+        onClick = onClick,
+        size = ButtonDefaults.Regular,
+        modifier = Modifier.spatialHitTarget(),
+        leadingIcon = { SpatialLeadingIcon(R.drawable.ic_spacepro_usage) },
+    ) {
+        Text(
+            text = stringResource(if (open) R.string.spacepro_overview_recall else R.string.spacepro_overview_open),
+            style = spatialBodyStyle(),
+            maxLines = 1,
+        )
+    }
 }
 
 @Composable
