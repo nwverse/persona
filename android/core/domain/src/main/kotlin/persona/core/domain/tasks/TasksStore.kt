@@ -36,9 +36,13 @@ import persona.core.contracts.RuleSuggestionMade
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.TaskPlanEvent
 import persona.core.contracts.Todo
+import persona.core.contracts.TodoDecisionBatchItem
+import persona.core.contracts.TodoDecisionBatchResponse
+import persona.core.contracts.TodoDecisionBatchResult
 import persona.core.contracts.TodoDue
 import persona.core.contracts.TodoAsk
 import persona.core.contracts.TodoSpace
+import persona.core.contracts.generated.TodoDecisionGroupsResponse
 import persona.core.contracts.TodosEvent
 import persona.core.contracts.draftPlaceholder
 import persona.core.contracts.api.AssistantManagerChoice
@@ -520,6 +524,37 @@ class TasksStore(
         }
     }
 
+    /** Clears a to-do's due date (`PATCH /api/v1/todos/{id}` `{due_at: null}`) with optimistic update and rollback. */
+    suspend fun clearTodoDue(id: String): Todo {
+        val before = _todos.value.firstOrNull { it.id == id } ?: error("no to-do $id")
+        val cleared = before.withoutDue()
+        _todos.update { list -> list.map { if (it.id == id) cleared else it } }
+        return try {
+            val updated = api.clearTodoDue(id)
+            _todos.update { list -> list.map { if (it.id == updated.id) updated else it } }
+            updated
+        } catch (t: Throwable) {
+            _todos.update { list -> list.map { if (it.id == id && it == cleared) before else it } }
+            throw t
+        }
+    }
+
+    /** Updates a to-do's priority (`"high"`, `""` normal, or `"low"`) with optimistic update and rollback. */
+    suspend fun setTodoPriority(id: String, priority: String): Todo {
+        val before = _todos.value.firstOrNull { it.id == id } ?: error("no to-do $id")
+        val normalized = priority.trim()
+        val moved = before.copy(priority = normalized.ifEmpty { null })
+        _todos.update { list -> list.map { if (it.id == id) moved else it } }
+        return try {
+            val updated = api.setTodoPriority(id, normalized)
+            _todos.update { list -> list.map { if (it.id == updated.id) updated else it } }
+            updated
+        } catch (t: Throwable) {
+            _todos.update { list -> list.map { if (it.id == id && it == moved) before else it } }
+            throw t
+        }
+    }
+
     /** The detail page's due date, reminder and priority (#4636); the list follows the hub's answer. */
     suspend fun setTodoPlan(id: String, plan: persona.core.contracts.TodoPlan): Todo {
         val updated = api.setTodoPlan(id, plan)
@@ -556,6 +591,45 @@ class TasksStore(
 
     override suspend fun addDecision(todoId: String, question: String, choice: String, reason: String, supersedesId: String) =
         api.addTodoDecision(todoId, question, choice, reason, supersedesId)
+
+    override suspend fun submitDecisionBatch(items: List<TodoDecisionBatchItem>): TodoDecisionBatchResponse {
+        if (items.isEmpty()) return TodoDecisionBatchResponse()
+        val managerById = _todos.value.associate { it.id to it.manager }
+        val grouped = LinkedHashMap<String?, MutableList<TodoDecisionBatchItem>>()
+        for (item in items) {
+            grouped.getOrPut(managerById[item.todoId]) { mutableListOf() }.add(item)
+        }
+        val byTodoId = HashMap<String, TodoDecisionBatchResult>(items.size)
+        var totalSucceeded = 0
+        var totalFailed = 0
+        for ((manager, groupItems) in grouped) {
+            val response = withManager(manager) { api.submitTodoDecisionsBatch(groupItems) }
+            for (result in response.results) {
+                byTodoId[result.todoId] = result
+            }
+            totalSucceeded += response.succeeded
+            totalFailed += response.failed
+        }
+        val orderedResults = items.mapNotNull { byTodoId[it.todoId] }
+        if (totalSucceeded > 0) reloadTodos()
+        return TodoDecisionBatchResponse(
+            results = orderedResults,
+            succeeded = totalSucceeded,
+            failed = totalFailed,
+        )
+    }
+
+    override suspend fun decisionGroups(): TodoDecisionGroupsResponse? = try {
+        api.todoDecisionGroups()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        if (isLegacySpacesRoute(e)) null else throw e
+    }
+
+    override fun refreshTodos() {
+        reloadTodos()
+    }
 
     suspend fun linkTodoAgent(todoId: String, machineId: String, sessionId: String) {
         api.linkTodoAgent(todoId, machineId, sessionId)

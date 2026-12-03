@@ -33,6 +33,7 @@
 | [rust-core-continuity](#rust-core-continuity) | `P2` | `arch-migration` | `n/a` | `n/a` | `gap` | `gap` | `gap` |
 | [extension-compose-handoff](#extension-compose-handoff) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 | [new-agent-pin-default-model](#new-agent-pin-default-model) | `P2` | `sync-fix` | `shipped` | `shipped` | `gap` | `gap` | `gap` |
+| [reply-language-translate-button](#reply-language-translate-button) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
 
 ## Item profiles
 
@@ -47,7 +48,7 @@
 2. **Impact**: Without cross-client adoption, users enabling the Task Kernel experiment on Web cannot inspect or act on Core Tasks and split Personal To-dos consistently from mobile clients, stalling migration off the monolithic to-dos surface.
 3. **Rollout**: Assistant-scoped Labs switch `tasks_kernel` (default off) with optimistic locking; older hubs omitting `tasks_kernel` remain on the standard `/todos` flow with lossless rollback.
 4. **Client status**:
-   - **Server** (`experiment`): Core Tasks contracts, Personal To-dos, and modular task workspace routes are gated behind assistant-scoped `tasks_kernel` (default off) and roster capability flags.
+   - **Server** (`experiment`): Core Tasks contracts, Personal To-dos, and modular task workspace routes are gated behind assistant-scoped `tasks_kernel` (default off) and roster capability flags. Task Workspace returns Core summaries for immediate relatives and offers an opt-in board read for the direction tree.
    - **Web** (`experiment`): Labs toggle `tasks_kernel` (default off) activates `/tasks` (`TasksBasicPage`) and split Personal To-dos views via `tasks_contracts_v1` capability discovery.
    - **iOS** (`gap`): No Core Tasks `/tasks` view or `tasks_kernel` Labs capability handling; remains on the existing To-dos surface.
    - **Android** (`gap`): No Core Tasks `/tasks` view or `tasks_kernel` capability routing; remains on the existing To-dos surface.
@@ -320,3 +321,24 @@
 6. **Evidence**:
    - Issues: [#18912](https://github.com/nwverse/persona/issues/18912)
    - Paths: `web/src/lib/launcher-models.ts`, `web/src/views/NewAgent.tsx`, `apple/Persona/Views/NewChat/LauncherModelPicker.swift`, `android/feature/agents/src/main/kotlin/persona/feature/agents/NewAgentViewModel.kt`, `harmony/entry/src/main/ets/models/AgentLaunchChoices.ets`
+
+### reply-language-translate-button
+
+**Title:** No Translate button under a reply already in the interface language · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Read the optional `text_lang` the hub sets on assistant text items ("zh", "ja" or "en"; absent when it cannot tell and from older hubs).
+   - Hide the reply's Translate button when `text_lang` is in the interface language's family (zh-Hans and zh-Hant are both zh); offer Translate in the reply's long-press / overflow menu instead, and bring the button back while a translation runs or shows.
+   - Replay `spec/fixtures/reply-language/cases.json` for the button decision in every interface language.
+2. **Impact**: Without it, a client keeps a Translate button under replies already in the reader's language, which only answers "already in your language".
+3. **Rollout**: Additive optional item field; an older hub or a client that ignores it keeps today's button under every finished reply.
+4. **Client status**:
+   - **Server** (`shipped`): `server/internal/textlang` reads a reply's language off its words; the hub sets `text_lang` on assistant text items on every path to the apps (`hub/text_lang.go`).
+   - **Web** (`shipped`): `offersTranslation` in `lib/reply-translation.ts`; Translate moves into the reply's ⋯ / context menu (`views/chat/MessageActions.tsx`).
+   - **iOS** (`shipped`): `ReplyLanguage.offersTranslation` and `ReplyTranslations.menuAction` in `Views/Chat/ReplyUsage.swift`; Translate in the long-press bar.
+   - **Android** (`gap`): Shows Translate under every finished reply; follow-up #21713.
+   - **Harmony** (`gap`): Does not read `text_lang`.
+5. **Exit bar**: Android and Harmony hide the button for a reply in the interface language, keep Translate in the reply's menu, and pass the shared fixture.
+6. **Evidence**:
+   - Issues: [#21695](https://github.com/nwverse/persona/issues/21695), [#21713](https://github.com/nwverse/persona/issues/21713)
+   - Paths: `server/internal/textlang/textlang.go`, `server/internal/hub/text_lang.go`, `web/src/lib/reply-translation.ts`, `apple/Persona/Views/Chat/ReplyUsage.swift`, `spec/fixtures/reply-language/cases.json`

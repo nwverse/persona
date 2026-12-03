@@ -1848,7 +1848,24 @@ export class DemoRepository extends HubRepository {
       if (parts.length === 3 && parts[2] === 'metrics') return demoRecord(['metrics'], [this.demoMachineMetrics(query['range'] || '1h')]);
       if (parts.length === 3 && parts[2] === 'fs') return this.demoDirectory(query['path'] || '/demo/ReleaseDesk');
       if (parts.length === 4 && parts[2] === 'fs' && parts[3] === 'find') {
-        return demoRecord(['files', 'truncated'], [['README.md', 'CHANGELOG.md', 'package.json', 'src/release.ts', 'tests/release.test.ts'], false]);
+        return demoRecord(
+          ['files', 'truncated'],
+          [[
+            'README.md',
+            'CHANGELOG.md',
+            'package.json',
+            'metrics.csv',
+            'benchmarks.tsv',
+            'release-analysis.ipynb',
+            'release-report.html',
+            'report.css',
+            'diagram.svg',
+            'release-chime.wav',
+            'preview-card.png',
+            'src/release.ts',
+            'tests/release.test.ts'
+          ], false]
+        );
       }
       if (parts.length === 3 && parts[2] === 'file') return this.demoFileRead(query['path'] || '');
       if (parts.length === 3 && parts[2] === 'stat') return this.demoFileStat(query['path'] || '');

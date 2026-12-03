@@ -516,8 +516,9 @@ func (s *Service) isOwnTool(ctx context.Context, name string) bool {
 }
 
 // assistantLark is what the assistant's machine gets for its skills' commands (proto.AssistantLark): lark-cli's
-// settings and rules, and the plugins' command gates (the hub's, app.call hub). The credentials go to the assistant's
-// machine only (its process runs them): another machine gets otherMachineLark.
+// settings and rules, and the plugins' command gates (the hub's, app.call hub). The default assistant machine gets the
+// full configuration; another machine gets otherMachineLark, which withholds credential-bearing configuration and
+// keeps only credential-free relay metadata.
 func (s *Service) assistantLark(ctx context.Context, machine string) (proto.AssistantLark, error) {
 	if s.ext == nil {
 		return proto.AssistantLark{}, nil
@@ -531,11 +532,19 @@ func (s *Service) assistantLark(ctx context.Context, machine string) (proto.Assi
 
 // otherMachineLark is what another personal machine's gate gets for the assistant conversations the manager starts
 // there (a Lark /agent placed on it, #5479): the rules and lark-cli's name, so its lark-cli calls go by lark-cli's own
-// risk levels instead of all being confirmed. Not the command gates (their credentials) nor the extensions' MCP
-// servers, and not the profile, which names one in the manager computer's lark-cli: that machine uses its lark-cli's
-// default profile, and an absolute bin is looked up there by its base name.
+// risk levels instead of all being confirmed. It also gets relayed command gates without their Env or Auth: the local
+// node generates their wrappers and proxy, and the manager retrieves the credentials when it answers gate.relay. Direct
+// command gates, the extensions' MCP servers and the manager computer's profile stay here; that machine uses its
+// lark-cli's default profile, and an absolute bin is looked up there by its base name.
 func otherMachineLark(cfg proto.AssistantLark) proto.AssistantLark {
 	out := proto.AssistantLark{Rules: cfg.Rules}
+	for _, g := range cfg.Gates {
+		if !g.Relay || g.BaseEnv == "" || g.SocketEnv == "" {
+			continue
+		}
+		g.Env, g.Auth = nil, nil
+		out.Gates = append(out.Gates, g)
+	}
 	if cfg.CLI != nil {
 		out.CLI = &proto.LarkCLI{Bin: cfg.CLI.Bin}
 		if out.CLI.Bin != "" {
