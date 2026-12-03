@@ -747,16 +747,23 @@ export struct ImageAnnotationEditor {
 
   private async doneAction(): Promise<void> {
     if (!this.pixels || this.exporting) return;
+    const uiContext = this.getUIContext();
+    const outName = this.outputFileName();
     this.exporting = true;
+    let pngBytes: ArrayBuffer | undefined = undefined;
     try {
-      const pngBytes = await this.renderExportPng();
+      pngBytes = await this.renderExportPng();
       Haptics.success();
-      this.onDone(pngBytes, 'image/png', this.outputFileName());
     } catch (_) {
       toastCenter.error(tr('image_editor_export_failed'));
     } finally {
       if (this.mounted) this.exporting = false;
     }
+    if (!pngBytes || !this.mounted) return;
+    const exportedBytes = pngBytes;
+    uiContext.runScopedTask(() => {
+      this.onDone(exportedBytes, 'image/png', outName);
+    });
   }
 
   private shapeLabel(shape: CropAspectRatio): string {

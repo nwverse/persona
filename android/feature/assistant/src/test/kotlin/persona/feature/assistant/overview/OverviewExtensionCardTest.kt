@@ -1,5 +1,6 @@
 package persona.feature.assistant.overview
 
+import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.createComposeRule
@@ -35,15 +36,18 @@ class OverviewExtensionCardTest {
     @get:Rule val rule = createComposeRule()
 
     private class FakeExtensionUi(
-        var onRender: () -> ExtensionView,
+        var onRender: () -> ExtensionView = { ExtensionView() },
+        var onRenderUi: ((String, String) -> ExtensionView)? = null,
         var onAction: (String, Map<String, String>?) -> ExtensionUiResult = { _, _ -> ExtensionUiResult() },
     ) : ExtensionUi {
         var renderCalls = 0
+        val renderCallsByUi = mutableMapOf<String, Int>()
         val actionCalls = mutableListOf<Pair<String, Map<String, String>?>>()
         override suspend fun uiPlaces(placement: String, launcher: String?, machine: String?): List<ExtensionUiPlace> = emptyList()
         override suspend fun renderUi(extension: String, ui: String, context: ExtensionUiContext?, state: String?): ExtensionView {
             renderCalls++
-            return onRender()
+            renderCallsByUi[ui] = (renderCallsByUi[ui] ?: 0) + 1
+            return onRenderUi?.invoke(extension, ui) ?: onRender()
         }
         override suspend fun uiAction(
             extension: String,
@@ -189,5 +193,79 @@ class OverviewExtensionCardTest {
         rule.onNodeWithText("Retry").performClick()
         rule.waitForIdle()
         rule.onNodeWithText("Recovered").assertExists()
+    }
+
+    @Test fun multiCardSameExtensionRefreshesOnlyMatchingCardOnTargetedEventAndAllOnBroadcast() {
+        val invalidations = MutableSharedFlow<ExtensionUiEvent>(extraBufferCapacity = 8)
+        val api = FakeExtensionUi(
+            onRenderUi = { _, ui ->
+                ExtensionView(
+                    title = "Card $ui",
+                    sections = listOf(ExtensionViewSection(items = listOf(ExtensionViewItem(type = "text", text = "Body $ui")))),
+                )
+            },
+        )
+        val placeA = ExtensionUiPlace(
+            extension = "multi-ext",
+            id = "card-a",
+            title = "Card A",
+            extensionName = "Multi Ext",
+            placement = "overview_card",
+        )
+        val placeB = ExtensionUiPlace(
+            extension = "multi-ext",
+            id = "card-b",
+            title = "Card B",
+            extensionName = "Multi Ext",
+            placement = "overview_card",
+        )
+
+        rule.setContent {
+            PersonaTheme(reduceMotion = true) {
+                Column {
+                    OverviewExtensionCard(api = api, place = placeA, onOpenRoute = {}, invalidations = invalidations)
+                    OverviewExtensionCard(api = api, place = placeB, onOpenRoute = {}, invalidations = invalidations)
+                }
+            }
+        }
+        rule.waitForIdle()
+        assertEquals(1, api.renderCallsByUi["card-a"])
+        assertEquals(1, api.renderCallsByUi["card-b"])
+
+        // Targeted invalidation for card-a reloads only card-a.
+        invalidations.tryEmit(ExtensionUiEvent(extension = "multi-ext", id = "card-a", invalidate = true))
+        rule.waitForIdle()
+        assertEquals(2, api.renderCallsByUi["card-a"])
+        assertEquals(1, api.renderCallsByUi["card-b"])
+
+        // Targeted invalidation for another UI (e.g., nav_page) of the same extension reloads neither card.
+        invalidations.tryEmit(ExtensionUiEvent(extension = "multi-ext", id = "nav-page", invalidate = true))
+        rule.waitForIdle()
+        assertEquals(2, api.renderCallsByUi["card-a"])
+        assertEquals(1, api.renderCallsByUi["card-b"])
+
+        // Non-invalidation event reloads neither card.
+        invalidations.tryEmit(ExtensionUiEvent(extension = "multi-ext", id = "card-a", invalidate = false))
+        rule.waitForIdle()
+        assertEquals(2, api.renderCallsByUi["card-a"])
+        assertEquals(1, api.renderCallsByUi["card-b"])
+
+        // Extension-wide broadcast with null id reloads both cards.
+        invalidations.tryEmit(ExtensionUiEvent(extension = "multi-ext", id = null, invalidate = true))
+        rule.waitForIdle()
+        assertEquals(3, api.renderCallsByUi["card-a"])
+        assertEquals(2, api.renderCallsByUi["card-b"])
+
+        // Extension-wide broadcast with empty id also reloads both cards.
+        invalidations.tryEmit(ExtensionUiEvent(extension = "multi-ext", id = "", invalidate = true))
+        rule.waitForIdle()
+        assertEquals(4, api.renderCallsByUi["card-a"])
+        assertEquals(3, api.renderCallsByUi["card-b"])
+
+        // Broadcast from a different extension reloads neither card.
+        invalidations.tryEmit(ExtensionUiEvent(extension = "other-ext", id = null, invalidate = true))
+        rule.waitForIdle()
+        assertEquals(4, api.renderCallsByUi["card-a"])
+        assertEquals(3, api.renderCallsByUi["card-b"])
     }
 }

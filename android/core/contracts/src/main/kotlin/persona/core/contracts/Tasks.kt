@@ -281,6 +281,8 @@ data class Todo(
     @WireTime @SerialName("someday_until") val somedayUntil: String? = null,
     /** Server-computed view summary (`view` on GET /api/v1/todos); null from older hubs or without `todo_view`. */
     val view: TodoSummary? = null,
+    /** Private images attached when this to-do was created (`images` on GET /api/v1/todos, #11084); metadata only. */
+    val images: List<TodoImage> = emptyList(),
 ) {
     val isDone: Boolean get() = doneAt != null
     /** Closed by cancellation, including the legacy supervision-only representation; never counted as completed (#5732). */
