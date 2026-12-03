@@ -31,28 +31,28 @@ import (
 // verdict that left it open is not asked again for the same Position (settleSeen). A connector that reports no
 // evidence, and items in other tiers, keep the old behavior.
 
-// deferOwnerReply says whether a "replied" thing for open should wait for the settle pass instead of filing open now,
-// and keeps its evidence on the item when so. Under b.mu.
-func (b *inboxBook) deferOwnerReply(open *InboxItem, t connector.InboxThing) bool {
+// deferOwnerReply says whether a "replied" thing for open should wait for the settle pass instead of filing open now
+// (deferred), and keeps its evidence on the item when so; changed is true only when that evidence is new, since the
+// connector reports the same reply on every collect. Under b.mu.
+func (b *inboxBook) deferOwnerReply(open *InboxItem, t connector.InboxThing) (deferred, changed bool) {
 	r := t.OwnerResponse
 	if t.Done != connector.DoneReplied || r == nil || r.Kind != connectorwire.OwnerResponseReply || r.Position == "" ||
 		!open.open() {
-		return false
+		return false, false
 	}
 	if held := open.OwnerResponse; held != nil && held.Position == r.Position && open.Tier == TierAction &&
 		!conversationHandles(open) {
-		// The connector reports the same reply on every collect. Once it is held, the settle pass owns it: a
-		// committed verdict leaves a to-do suggestion on the item, and the repeat must not file it past that.
-		return true
+		// Once it is held, the settle pass owns it: a committed verdict leaves a to-do suggestion on the item, and
+		// the repeat must not file it past that.
+		return true, false
 	}
 	if !ownerResponseJudged(open) {
-		return false
+		return false, false
 	}
 	if r.Position == open.SettledOf {
-		return true // filed on this reply once and reopened by hand: the same reply never files it again
+		return true, false // filed on this reply once and reopened by hand: the same reply never files it again
 	}
-	b.keepOwnerResponse(open, r)
-	return true
+	return true, b.keepOwnerResponse(open, r)
 }
 
 // takeOwnerResponse records the evidence an ordinary (not done) move of open carries: a reaction is kept for the
@@ -112,11 +112,18 @@ func ownerResponseCandidate(it *InboxItem) bool {
 func (s *Service) judgeOwnerResponse(ctx context.Context, it *InboxItem) *inboxWrite {
 	ctx, cancel := context.WithTimeout(ctx, settleTimeout)
 	defer cancel()
+	b := &s.inbox
 	allowed, visibilityErr := s.inboxVisibilityModelAllowed(ctx, it)
-	if visibilityErr != nil || !allowed {
+	if visibilityErr != nil {
+		s.logf("inbox: judging the owner's response on %s: %v; again on the next pass", it.ID, visibilityErr)
+		b.mu.Lock()
+		b.settleAgain(it)
+		b.mu.Unlock()
 		return nil
 	}
-	b := &s.inbox
+	if !allowed {
+		return nil
+	}
 	b.mu.Lock()
 	if !ownerResponseCandidate(it) || b.settleSeen[it.ID] == it.OwnerResponse.Position {
 		b.mu.Unlock()
@@ -135,12 +142,16 @@ func (s *Service) judgeOwnerResponse(ctx context.Context, it *InboxItem) *inboxW
 	}
 	verdict, ok := s.askSettledVerdict(ctx, title, summary, context, []prompts.InboxSettledLine{line})
 	if !ok {
-		return nil // a failed call is asked again on a later pass
+		return nil // a failed call is asked again once settleEvery has passed
 	}
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !ownerResponseCandidate(it) || *it.OwnerResponse != r { // moved meanwhile: the next pass looks again
+	if !ownerResponseCandidate(it) || *it.OwnerResponse != r {
+		// Moved while the model was asked: the answer is for what it held then. The next pass looks again rather
+		// than settleEvery later, which would leave a new reply unjudged for that long.
+		s.logf("inbox: %s moved while its owner's response was judged; again on the next pass", it.ID)
+		b.settleAgain(it)
 		return nil
 	}
 	now := time.Now()
@@ -161,6 +172,11 @@ func (s *Service) judgeOwnerResponse(ctx context.Context, it *InboxItem) *inboxW
 	}
 	b.settle(w)
 	return w
+}
+
+// settleAgain lets the next settle pass take it again instead of after settleEvery. Under b.mu.
+func (b *inboxBook) settleAgain(it *InboxItem) {
+	delete(b.settleAsked, it.ID)
 }
 
 // settleOwnerResponse files it on the user's own reply or reaction. Under b.mu.

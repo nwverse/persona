@@ -21,6 +21,7 @@ type ownerModel struct {
 	mu     sync.Mutex
 	answer string
 	inputs []string
+	during func() // runs once while the settle prompt is being answered
 }
 
 func (m *ownerModel) set(answer string) {
@@ -54,7 +55,12 @@ func newOwnerModel(t *testing.T, answer string) (*ownerModel, *ai.Client) {
 			if len(in.Messages) > 0 {
 				m.inputs = append(m.inputs, in.Messages[len(in.Messages)-1].Content)
 			}
+			during := m.during
+			m.during = nil
 			m.mu.Unlock()
+			if during != nil {
+				during()
+			}
 		case strings.Contains(in.System, "替用户分拣"):
 			text = `{"tier":"action","summary":"Alice 问初稿","reason":"私聊"}`
 		}
@@ -172,6 +178,56 @@ func TestOwnerReplyPromisingWorkKeepsTheItemOpen(t *testing.T) {
 	if !open || g == nil || g.Kind != SuggestTodo || len(m.asked()) != 1 {
 		t.Fatalf("the same reply again filed or re-asked a committed item: open %v, suggestion %+v, asks %d", open, g,
 			len(m.asked()))
+	}
+}
+
+// The connector reports a held reply again on every collect: only new evidence changes the item, so an unchanged one
+// is not written or announced again.
+func TestOwnerReplyReportedAgainChangesNothing(t *testing.T) {
+	h, lark, _, it, at := ownerHub(t, `{"state":"open","reason":"示例"}`)
+	again := replied(at, "明天发你", "2")
+	lark.things = []connector.InboxThing{again}
+	collectAndAdmit(h)
+	h.inbox.mu.Lock()
+	defer h.inbox.mu.Unlock()
+	if it.OwnerResponse == nil {
+		t.Fatal("the reply was not held")
+	}
+	if changed := h.inbox.applyConnector("example", "", []connector.InboxThing{again}, time.Now()); len(changed) != 0 {
+		t.Fatalf("the same reply changed %d items", len(changed))
+	}
+	if !it.open() {
+		t.Fatal("the same reply filed the item")
+	}
+}
+
+// An item that moved while the model judged its owner's response is judged again on the next pass, not settleEvery
+// later.
+func TestOwnerResponseMovedWhileJudgedIsAskedAgainNextPass(t *testing.T) {
+	h, lark, m, it, at := ownerHub(t, `{"state":"committed","reason":"答应明天","todo":"明天把初稿发给 Alice"}`)
+	lark.things = []connector.InboxThing{replied(at, "明天发你", "2")}
+	collectAndAdmit(h)
+	m.mu.Lock()
+	m.during = func() {
+		h.inbox.mu.Lock()
+		it.OwnerResponse = &connectorwire.OwnerResponse{Kind: connectorwire.OwnerResponseReply, Text: "明天发你，最晚后天",
+			Position: "3"}
+		h.inbox.mu.Unlock()
+	}
+	m.mu.Unlock()
+	h.settleAndWait()
+	h.inbox.mu.Lock()
+	g := currentSuggestion(it)
+	h.inbox.mu.Unlock()
+	if g != nil || len(m.asked()) != 1 {
+		t.Fatalf("an answer for evidence that moved was used: suggestion %+v, asks %d", g, len(m.asked()))
+	}
+	h.settleAndWait()
+	h.inbox.mu.Lock()
+	g, open := currentSuggestion(it), it.open()
+	h.inbox.mu.Unlock()
+	if in := m.asked(); len(in) != 2 || !strings.Contains(in[1], "最晚后天") || !open || g == nil || g.Kind != SuggestTodo {
+		t.Fatalf("not judged again on the next pass: asks %q, open %v, suggestion %+v", in, open, g)
 	}
 }
 

@@ -185,12 +185,14 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 			open = recovered
 		}
 		if t.Done != "" {
-			if open != nil && b.deferOwnerReply(open, t) {
+			if open != nil {
 				// The user's reply is evidence for the settle pass, not a filing (inbox_owner_response.go).
-				if !containsItem(changed, open) {
-					changed = append(changed, open)
+				if deferred, moved := b.deferOwnerReply(open, t); deferred {
+					if moved && !containsItem(changed, open) {
+						changed = append(changed, open)
+					}
+					continue
 				}
-				continue
 			}
 			if open != nil && b.settleThing(open, t, now) {
 				index.note(open)

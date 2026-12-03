@@ -1075,8 +1075,11 @@ Code: `assistant/inbox_settle.go`.
   with a `self_replied` entry ("You replied", or for a reaction "You acknowledged it in Lark with a reaction"); a reaction
   settles a request only when it asks for nothing more than acknowledgment. `over` files it `done_by=manager`; `committed`
   offers a to-do as above; `open` leaves it. `settled_of` records the position, so a hand reopen is not undone by the same
-  reply or reaction. A reaction taken off, or new messages after it, clear the evidence. Items in other tiers, migrated things,
-  and connectors that send no evidence keep filing on `replied` as before. Code: `assistant/inbox_owner_response.go`.
+  reply or reaction. A reaction taken off, or new messages after it, clear the evidence. The connector reports a held reply
+  again on every collect; only new evidence changes, saves and announces the item. An item that moved while the model was
+  asked drops that answer and is asked again on the next pass, not 20 minutes later; so is one whose visibility could not be
+  read. Items in other tiers, migrated things, and connectors that send no evidence keep filing on `replied` as before. Code:
+  `assistant/inbox_owner_response.go`.
 
 ## Mark All as Done (2026-11-04, #1105)
 
