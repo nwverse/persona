@@ -314,7 +314,9 @@ func TestARetryThatFailsWithoutATabFailsForGood(t *testing.T) {
 	if _, err := s.runTool(ctx, "server", "conv1", "task_retry", raw); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "the failure", func() bool { return todoNow(s, todo.ID).DoneAt != nil })
+	waitFor(t, "the failure", func() bool {
+		return !s.taskStartOnWay(todo.ID) && todoNow(s, todo.ID).DoneAt != nil
+	})
 	if r := remedyState(t, s, p.ID); r == nil || r.State != remedyFailed || r.Attempt != 1 {
 		t.Errorf("start %+v", r)
 	}
