@@ -21295,6 +21295,29 @@ def search_card_text(text):
     return _SEARCH_CARD.sub(one, text)
 
 
+_SEARCH_LEADING_CONTEXT = re.compile(r"\s*<persona-context\b([^>]*)>(.*?)</persona-context>", re.S)
+
+
+def search_delivered(text):
+    """A message Persona delivered for someone else (#22046), as prompts.DeliveredSource reads it: a leading
+    message-source block that is not the owner's mark, or another conversation's relay envelope."""
+    at = 0
+    while True:
+        m = _SEARCH_LEADING_CONTEXT.match(text, at)
+        if not m:
+            return False
+        attrs, body = m.group(1), m.group(2).strip()
+        if 'kind="message-source"' in attrs:
+            try:
+                meta = json.loads(body)
+            except ValueError:
+                return False
+            return isinstance(meta, dict) and meta.get("author") != "user" and bool(meta.get("kind"))
+        if 'kind="context"' in attrs and 'title="来自对话「' in attrs and body.startswith("这条消息不是用户本人发的"):  # i18n-ignore: the relay envelope's exact words
+            return True
+        at = m.end()
+
+
 def search_index_text(item):
     """What the manager's index keeps of an item (spec/fixtures/chat-search "index"); None for nothing."""
     if item.get("kind") != "text":
@@ -21303,7 +21326,7 @@ def search_index_text(item):
     if item.get("role") == "assistant":
         text = search_plain(search_card_text(text))
     elif item.get("role") == "user":
-        if item.get("from") or item.get("injected"):
+        if item.get("from") or item.get("injected") or item.get("source") or search_delivered(text):
             return None
         for r in _SEARCH_DROP:
             text = r.sub("", text)
