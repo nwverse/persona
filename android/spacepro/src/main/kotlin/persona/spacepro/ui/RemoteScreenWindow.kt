@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -26,6 +27,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
@@ -38,6 +40,7 @@ import com.pico.spatial.ui.design.TitleBar
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import persona.spacepro.R
+import persona.spacepro.i18n.SpatialLocale
 import persona.spacepro.remote.RfbProtocol
 import persona.spacepro.state.RemoteScreenTarget
 import persona.spacepro.state.SpatialAppController
@@ -51,7 +54,7 @@ private enum class PinPreflightState {
 /**
  * Independent floating spatial Remote Screen / VNC WindowContainer (`persona_remote_screen_window`).
  * Renders live hub-relayed `/screen/<machine>` streams (with SPKI pin verification before loading `#token=`)
- * or a clearly scoped offline Demo spatial display preview.
+ * or a clearly scoped offline Demo spatial display preview, wrapped with SpacePro localization.
  */
 @Composable
 fun RemoteScreenWindow(
@@ -60,175 +63,182 @@ fun RemoteScreenWindow(
     modifier: Modifier = Modifier,
 ) {
     val state by controller.state.collectAsState()
-    // Keep boundMachineId strict so switching hubs never retargets machine A's window to machine B.
-    val target = if (boundMachineId != null) {
-        state.remoteScreenTargets[boundMachineId]
-    } else {
-        state.remoteScreenTarget
+    val baseContext = LocalContext.current
+    val localizedContext = remember(baseContext, state.selectedLanguageTag) {
+        SpatialLocale.wrapContext(baseContext, state.selectedLanguageTag)
     }
-    var reloadNonce by remember { mutableIntStateOf(0) }
 
-    Column(
-        modifier = modifier.fillMaxSize(),
-        verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
-    ) {
-        TitleBar(
-            title = {
-                Text(
-                    text = if (target != null) {
-                        stringResource(R.string.spacepro_remote_screen_title, target.machineName)
-                    } else {
-                        stringResource(R.string.spacepro_open_remote_screen)
-                    },
-                    style = spatialTitleStyle(),
-                    maxLines = 1,
-                )
-            },
-            trailingActions = {
-                if (target != null) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
-                        Button(
-                            onClick = { controller.toggleRemoteScreenViewOnly(target.machineId) },
-                            size = ButtonDefaults.Regular,
-                            modifier = Modifier.spatialHitTarget(),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (target.viewOnly) PicoTheme.colorScheme.fillSecondary else PicoTheme.colorScheme.fillPrimary,
-                                contentColor = if (target.viewOnly) PicoTheme.colorScheme.labelPrimary else PicoTheme.colorScheme.labelPrimaryLight,
-                            ),
-                        ) {
-                            Text(
-                                text = stringResource(
-                                    if (target.viewOnly) R.string.spacepro_remote_screen_view_only
-                                    else R.string.spacepro_remote_screen_control,
-                                ),
-                                style = spatialBodyStyle(),
-                                maxLines = 1,
-                            )
-                        }
-                        if (!target.demoMode) {
+    CompositionLocalProvider(LocalContext provides localizedContext) {
+        // Keep boundMachineId strict so switching hubs never retargets machine A's window to machine B.
+        val target = if (boundMachineId != null) {
+            state.remoteScreenTargets[boundMachineId]
+        } else {
+            state.remoteScreenTarget
+        }
+        var reloadNonce by remember { mutableIntStateOf(0) }
+
+        Column(
+            modifier = modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
+        ) {
+            TitleBar(
+                title = {
+                    Text(
+                        text = if (target != null) {
+                            stringResource(R.string.spacepro_remote_screen_title, target.machineName)
+                        } else {
+                            stringResource(R.string.spacepro_open_remote_screen)
+                        },
+                        style = spatialTitleStyle(),
+                        maxLines = 1,
+                    )
+                },
+                trailingActions = {
+                    if (target != null) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
                             Button(
-                                onClick = { reloadNonce++ },
+                                onClick = { controller.toggleRemoteScreenViewOnly(target.machineId) },
                                 size = ButtonDefaults.Regular,
                                 modifier = Modifier.spatialHitTarget(),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (target.viewOnly) PicoTheme.colorScheme.fillSecondary else PicoTheme.colorScheme.fillPrimary,
+                                    contentColor = if (target.viewOnly) PicoTheme.colorScheme.labelPrimary else PicoTheme.colorScheme.labelPrimaryLight,
+                                ),
                             ) {
-                                Text(text = stringResource(R.string.spacepro_remote_screen_reconnect), style = spatialBodyStyle(), maxLines = 1)
+                                Text(
+                                    text = stringResource(
+                                        if (target.viewOnly) R.string.spacepro_remote_screen_view_only
+                                        else R.string.spacepro_remote_screen_control,
+                                    ),
+                                    style = spatialBodyStyle(),
+                                    maxLines = 1,
+                                )
+                            }
+                            if (!target.demoMode) {
+                                Button(
+                                    onClick = { reloadNonce++ },
+                                    size = ButtonDefaults.Regular,
+                                    modifier = Modifier.spatialHitTarget(),
+                                    leadingIcon = { SpatialLeadingIcon(R.drawable.ic_spacepro_refresh) },
+                                ) {
+                                    Text(text = stringResource(R.string.spacepro_remote_screen_reconnect), style = spatialBodyStyle(), maxLines = 1)
+                                }
                             }
                         }
                     }
-                }
-            },
-        )
+                },
+            )
 
-        if (target == null) {
-            Box(modifier = Modifier.weight(1f).fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
-                Text(
-                    text = stringResource(R.string.spacepro_remote_screen_empty),
-                    style = spatialBodyStyle(),
-                    color = PicoTheme.colorScheme.labelSecondary,
-                )
-            }
-            return
-        }
-
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .padding(start = 24.dp, end = 24.dp, bottom = 24.dp),
-        ) {
-            val hubUrl = target.hubUrl
-            val bearer = target.bearerToken
-            if (!target.demoMode && !hubUrl.isNullOrBlank() && !bearer.isNullOrBlank()) {
-                val allowedUrl = RfbProtocol.isAllowedHubScreenUrl(hubUrl)
-                val expectedPin = target.hubFingerprint?.takeIf(String::isNotBlank)
-                val pinForPreflight = if (
-                    allowedUrl &&
-                    !target.systemTrusted &&
-                    hubUrl.startsWith("https://", ignoreCase = true)
-                ) {
-                    expectedPin
-                } else {
-                    null
-                }
-
-                var pinState by remember(hubUrl, pinForPreflight, allowedUrl, reloadNonce) {
-                    mutableStateOf(
-                        when {
-                            !allowedUrl -> PinPreflightState.Failed
-                            pinForPreflight != null -> PinPreflightState.Checking
-                            else -> PinPreflightState.Verified
-                        },
+            if (target == null) {
+                Box(modifier = Modifier.weight(1f).fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
+                    Text(
+                        text = stringResource(R.string.spacepro_remote_screen_empty),
+                        style = spatialBodyStyle(),
+                        color = PicoTheme.colorScheme.labelSecondary,
                     )
                 }
+                return@CompositionLocalProvider
+            }
 
-                LaunchedEffect(hubUrl, pinForPreflight, allowedUrl, reloadNonce) {
-                    if (!allowedUrl) {
-                        pinState = PinPreflightState.Failed
-                        return@LaunchedEffect
-                    }
-                    if (pinForPreflight == null) {
-                        pinState = PinPreflightState.Verified
-                        return@LaunchedEffect
-                    }
-                    pinState = PinPreflightState.Checking
-                    val ok = withContext(Dispatchers.IO) {
-                        RfbProtocol.verifyPinnedHubTls(hubUrl, pinForPreflight)
-                    }
-                    pinState = if (ok) PinPreflightState.Verified else PinPreflightState.Failed
-                }
-
-                when (pinState) {
-                    PinPreflightState.Checking -> Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clip(RoundedCornerShape(SpatialTokens.CardRadius))
-                            .background(SpatialAccents.NeutralSurface)
-                            .padding(24.dp),
-                        contentAlignment = Alignment.Center,
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(start = 24.dp, end = 24.dp, bottom = 24.dp),
+            ) {
+                val hubUrl = target.hubUrl
+                val bearer = target.bearerToken
+                if (!target.demoMode && !hubUrl.isNullOrBlank() && !bearer.isNullOrBlank()) {
+                    val allowedUrl = RfbProtocol.isAllowedHubScreenUrl(hubUrl)
+                    val expectedPin = target.hubFingerprint?.takeIf(String::isNotBlank)
+                    val pinForPreflight = if (
+                        allowedUrl &&
+                        !target.systemTrusted &&
+                        hubUrl.startsWith("https://", ignoreCase = true)
                     ) {
-                        Text(
-                            text = stringResource(R.string.spacepro_connecting_badge),
-                            style = spatialBodyStyle(),
-                            color = PicoTheme.colorScheme.labelSecondary,
+                        expectedPin
+                    } else {
+                        null
+                    }
+
+                    var pinState by remember(hubUrl, pinForPreflight, allowedUrl, reloadNonce) {
+                        mutableStateOf(
+                            when {
+                                !allowedUrl -> PinPreflightState.Failed
+                                pinForPreflight != null -> PinPreflightState.Checking
+                                else -> PinPreflightState.Verified
+                            },
                         )
                     }
 
-                    PinPreflightState.Failed -> Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clip(RoundedCornerShape(SpatialTokens.CardRadius))
-                            .background(SpatialAccents.DangerContainer)
-                            .padding(24.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = stringResource(R.string.spacepro_remote_screen_pin_failed),
-                            style = spatialBodyStyle(),
-                            color = SpatialAccents.DangerRed,
-                        )
+                    LaunchedEffect(hubUrl, pinForPreflight, allowedUrl, reloadNonce) {
+                        if (!allowedUrl) {
+                            pinState = PinPreflightState.Failed
+                            return@LaunchedEffect
+                        }
+                        if (pinForPreflight == null) {
+                            pinState = PinPreflightState.Verified
+                            return@LaunchedEffect
+                        }
+                        pinState = PinPreflightState.Checking
+                        val ok = withContext(Dispatchers.IO) {
+                            RfbProtocol.verifyPinnedHubTls(hubUrl, pinForPreflight)
+                        }
+                        pinState = if (ok) PinPreflightState.Verified else PinPreflightState.Failed
                     }
 
-                    PinPreflightState.Verified -> {
-                        val streamUrl = remember(hubUrl, target.machineId, target.machineName, bearer) {
-                            RfbProtocol.buildHubScreenUrl(
-                                hubBaseUrl = hubUrl,
-                                machineId = target.machineId,
-                                machineName = target.machineName,
-                                token = bearer,
+                    when (pinState) {
+                        PinPreflightState.Checking -> Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .glassCardSurface(radius = SpatialTokens.CardRadius)
+                                .padding(24.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.spacepro_connecting_badge),
+                                style = spatialBodyStyle(),
+                                color = PicoTheme.colorScheme.labelSecondary,
                             )
                         }
-                        HubRemoteScreenWebView(
-                            allowedHubUrl = hubUrl,
-                            streamUrl = streamUrl,
-                            viewOnly = target.viewOnly,
-                            hubFingerprint = expectedPin,
-                            reloadNonce = reloadNonce,
-                            modifier = Modifier.fillMaxSize(),
-                        )
+
+                        PinPreflightState.Failed -> Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clip(RoundedCornerShape(SpatialTokens.CardRadius))
+                                .background(SpatialAccents.DangerContainer)
+                                .padding(24.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.spacepro_remote_screen_pin_failed),
+                                style = spatialBodyStyle(),
+                                color = SpatialAccents.DangerRed,
+                            )
+                        }
+
+                        PinPreflightState.Verified -> {
+                            val streamUrl = remember(hubUrl, target.machineId, target.machineName, bearer) {
+                                RfbProtocol.buildHubScreenUrl(
+                                    hubBaseUrl = hubUrl,
+                                    machineId = target.machineId,
+                                    machineName = target.machineName,
+                                    token = bearer,
+                                )
+                            }
+                            HubRemoteScreenWebView(
+                                allowedHubUrl = hubUrl,
+                                streamUrl = streamUrl,
+                                viewOnly = target.viewOnly,
+                                hubFingerprint = expectedPin,
+                                reloadNonce = reloadNonce,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
                     }
+                } else {
+                    DemoRemoteScreenCanvas(target = target)
                 }
-            } else {
-                DemoRemoteScreenCanvas(target = target)
             }
         }
     }
@@ -322,8 +332,11 @@ private fun DemoRemoteScreenCanvas(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .clip(RoundedCornerShape(SpatialTokens.WindowRadius))
-            .background(SpatialAccents.TerminalSurface)
+            .glassCardSurface(
+                fill = SpatialAccents.TerminalSurface,
+                border = SpatialAccents.GlassBorderSubtle,
+                radius = SpatialTokens.WindowRadius,
+            )
             .padding(SpatialTokens.CardInset),
         verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
@@ -332,8 +345,7 @@ private fun DemoRemoteScreenCanvas(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(SpatialTokens.CardRadius))
-                .background(SpatialAccents.NeutralSurface)
+                .glassCardSurface(radius = SpatialTokens.CardRadius)
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
         ) {

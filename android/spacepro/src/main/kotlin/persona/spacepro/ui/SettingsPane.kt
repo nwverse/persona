@@ -1,7 +1,9 @@
 package persona.spacepro.ui
 
-import androidx.compose.foundation.background
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -13,10 +15,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -29,6 +30,8 @@ import persona.spacepro.BuildConfig
 import persona.spacepro.R
 import persona.spacepro.hooks.PicoOsHooks
 import persona.spacepro.i18n.SpatialLocale
+import persona.spacepro.pairing.SpaceProPasswordLogin
+import persona.spacepro.state.HubWebDestination
 import persona.spacepro.state.PairingStatus
 import persona.spacepro.state.SettingsSection
 import persona.spacepro.state.SpatialUiState
@@ -41,6 +44,9 @@ fun SettingsPane(
     onUpdateLink: (String) -> Unit,
     onUpdateToken: (String) -> Unit,
     onConnectHub: () -> Unit,
+    onConnectDetectedLocalHub: () -> Unit,
+    onRetryLocalProbe: () -> Unit,
+    onStartPasswordLogin: (String) -> Unit,
     onDisconnectHub: () -> Unit,
     onConfirmPendingPairLink: () -> Unit,
     onDismissPendingPairLink: () -> Unit,
@@ -64,14 +70,14 @@ fun SettingsPane(
                 onClick = { onSelectSection(SettingsSection.Connection) },
             )
             SettingsTabButton(
+                label = stringResource(R.string.spacepro_settings_hub_full),
+                selected = state.settingsSection == SettingsSection.SpatialHooks,
+                onClick = { onSelectSection(SettingsSection.SpatialHooks) },
+            )
+            SettingsTabButton(
                 label = stringResource(R.string.spacepro_settings_language),
                 selected = state.settingsSection == SettingsSection.Language,
                 onClick = { onSelectSection(SettingsSection.Language) },
-            )
-            SettingsTabButton(
-                label = stringResource(R.string.spacepro_settings_spatial_hooks),
-                selected = state.settingsSection == SettingsSection.SpatialHooks,
-                onClick = { onSelectSection(SettingsSection.SpatialHooks) },
             )
             SettingsTabButton(
                 label = stringResource(R.string.spacepro_settings_about),
@@ -80,28 +86,43 @@ fun SettingsPane(
             )
         }
 
-        when (state.settingsSection) {
-            SettingsSection.Connection -> ConnectionSettingsCard(
-                state = state,
-                onUpdateLink = onUpdateLink,
-                onUpdateToken = onUpdateToken,
-                onConnectHub = onConnectHub,
-                onDisconnectHub = onDisconnectHub,
-                onConfirmPendingPairLink = onConfirmPendingPairLink,
-                onDismissPendingPairLink = onDismissPendingPairLink,
-                onScanQr = onScanQr,
-                onEnterDemo = onEnterDemo,
-                onExitDemo = onExitDemo,
-            )
-            SettingsSection.Language -> LanguageSettingsCard(
-                selectedTag = state.selectedLanguageTag,
-                onSelectLanguage = onSelectLanguage,
-            )
-            SettingsSection.SpatialHooks -> SpatialHooksSettingsCard(
-                onLaunchSystemQr = onLaunchSystemQr,
-                onOpenVoiceOrb = onOpenVoiceOrb,
-            )
-            SettingsSection.About -> AboutSettingsCard()
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            Crossfade(
+                targetState = state.settingsSection,
+                animationSpec = tween(durationMillis = 180),
+                label = "settings_section_crossfade",
+            ) { section ->
+                when (section) {
+                    SettingsSection.Connection -> ConnectionSettingsCard(
+                        state = state,
+                        onUpdateLink = onUpdateLink,
+                        onUpdateToken = onUpdateToken,
+                        onConnectHub = onConnectHub,
+                        onConnectDetectedLocalHub = onConnectDetectedLocalHub,
+                        onRetryLocalProbe = onRetryLocalProbe,
+                        onStartPasswordLogin = onStartPasswordLogin,
+                        onDisconnectHub = onDisconnectHub,
+                        onConfirmPendingPairLink = onConfirmPendingPairLink,
+                        onDismissPendingPairLink = onDismissPendingPairLink,
+                        onScanQr = onScanQr,
+                        onEnterDemo = onEnterDemo,
+                        onExitDemo = onExitDemo,
+                    )
+                    SettingsSection.SpatialHooks -> HubParityWebPane(
+                        destination = HubWebDestination.Settings,
+                        state = state,
+                        onOpenConnectionSettings = { onSelectSection(SettingsSection.Connection) },
+                    )
+                    SettingsSection.Language -> LanguageSettingsCard(
+                        selectedTag = state.selectedLanguageTag,
+                        onSelectLanguage = onSelectLanguage,
+                    )
+                    SettingsSection.About -> AboutAndSpatialCard(
+                        onLaunchSystemQr = onLaunchSystemQr,
+                        onOpenVoiceOrb = onOpenVoiceOrb,
+                    )
+                }
+            }
         }
     }
 }
@@ -127,6 +148,9 @@ private fun ConnectionSettingsCard(
     onUpdateLink: (String) -> Unit,
     onUpdateToken: (String) -> Unit,
     onConnectHub: () -> Unit,
+    onConnectDetectedLocalHub: () -> Unit,
+    onRetryLocalProbe: () -> Unit,
+    onStartPasswordLogin: (String) -> Unit,
     onDisconnectHub: () -> Unit,
     onConfirmPendingPairLink: () -> Unit,
     onDismissPendingPairLink: () -> Unit,
@@ -134,42 +158,140 @@ private fun ConnectionSettingsCard(
     onEnterDemo: () -> Unit,
     onExitDemo: () -> Unit,
 ) {
-    Column(
+    LazyColumn(
         modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(SpatialTokens.CardRadius))
-            .background(SpatialAccents.NeutralSurface)
-            .padding(20.dp),
+            .fillMaxSize()
+            .glassCardSurface(radius = SpatialTokens.CardRadius)
+            .padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
         if (state.pendingPairLinkConfirmation != null) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(SpatialTokens.ControlRadius))
-                    .background(SpatialAccents.AttentionAmberContainer)
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
+            item(key = "replace-hub") {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .glassCardSurface(
+                            fill = SpatialAccents.AttentionAmberContainer,
+                            border = SpatialAccents.AttentionAmberBorder,
+                            radius = SpatialTokens.ControlRadius,
+                        )
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
+                ) {
+                    Text(
+                        text = stringResource(R.string.spacepro_settings_replace_hub_title),
+                        style = spatialBodyStyle(),
+                        color = PicoTheme.colorScheme.labelPrimary,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(SpatialTokens.DestructiveGap),
+                    ) {
+                        Button(
+                            onClick = onDismissPendingPairLink,
+                            size = ButtonDefaults.Regular,
+                            modifier = Modifier.spatialHitTarget(),
+                        ) {
+                            Text(text = stringResource(R.string.spacepro_settings_replace_hub_cancel), style = spatialBodyStyle(), maxLines = 1)
+                        }
+                        Spacer(modifier = Modifier.weight(1f))
+                        Button(
+                            onClick = onConfirmPendingPairLink,
+                            size = ButtonDefaults.Regular,
+                            modifier = Modifier.spatialHitTarget(),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = SpatialAccents.DangerContainer,
+                                contentColor = SpatialAccents.DangerRed,
+                            ),
+                        ) {
+                            Text(text = stringResource(R.string.spacepro_settings_replace_hub_confirm), style = spatialBodyStyle(), maxLines = 1)
+                        }
+                    }
+                }
+            }
+        }
+
+        item(key = "status-row") {
+            val statusText = when (val mode = state.workspaceMode) {
+                WorkspaceMode.Unpaired -> if (state.localHubProbe.detected) {
+                    stringResource(R.string.spacepro_local_hub_detected_title)
+                } else {
+                    stringResource(R.string.spacepro_settings_not_connected)
+                }
+                WorkspaceMode.Demo -> stringResource(R.string.spacepro_demo_banner)
+                is WorkspaceMode.Live -> stringResource(R.string.spacepro_settings_connected_to, mode.hubAddress)
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                PulsingStatusDot(
+                    color = when {
+                        state.workspaceMode is WorkspaceMode.Live -> SpatialAccents.WorkingGreen
+                        state.localHubProbe.detected -> SpatialAccents.WorkingGreen
+                        else -> PicoTheme.colorScheme.labelTertiary
+                    },
+                    pulsing = state.autoPairingInProgress || state.localHubProbe.probing,
+                    size = 9.dp,
+                )
                 Text(
-                    text = stringResource(R.string.spacepro_settings_replace_hub_title),
+                    text = statusText,
                     style = spatialBodyStyle(),
                     color = PicoTheme.colorScheme.labelPrimary,
                 )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(SpatialTokens.DestructiveGap),
-                ) {
+            }
+        }
+
+        item(key = "quick-actions") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
+            ) {
+                if (state.localHubProbe.detected && state.workspaceMode !is WorkspaceMode.Live) {
                     Button(
-                        onClick = onDismissPendingPairLink,
+                        onClick = onConnectDetectedLocalHub,
                         size = ButtonDefaults.Regular,
                         modifier = Modifier.spatialHitTarget(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = SpatialAccents.WorkingGreenContainer,
+                            contentColor = SpatialAccents.WorkingGreen,
+                        ),
                     ) {
-                        Text(text = stringResource(R.string.spacepro_settings_replace_hub_cancel), style = spatialBodyStyle(), maxLines = 1)
+                        Text(text = stringResource(R.string.spacepro_connect_mac_hub), style = spatialBodyStyle(), maxLines = 1)
                     }
+                } else if (state.workspaceMode !is WorkspaceMode.Live) {
+                    Button(
+                        onClick = onRetryLocalProbe,
+                        size = ButtonDefaults.Regular,
+                        modifier = Modifier.spatialHitTarget(),
+                        leadingIcon = { SpatialLeadingIcon(R.drawable.ic_spacepro_refresh) },
+                    ) {
+                        Text(text = stringResource(R.string.spacepro_retry_discovery), style = spatialBodyStyle(), maxLines = 1)
+                    }
+                }
+                Button(
+                    onClick = onScanQr,
+                    size = ButtonDefaults.Regular,
+                    modifier = Modifier.spatialHitTarget(),
+                    leadingIcon = { SpatialLeadingIcon(R.drawable.ic_spacepro_qr) },
+                ) {
+                    Text(text = stringResource(R.string.spacepro_scan_qr_button), style = spatialBodyStyle(), maxLines = 1)
+                }
+                if (state.workspaceMode == WorkspaceMode.Demo) {
+                    Button(onClick = onExitDemo, size = ButtonDefaults.Regular, modifier = Modifier.spatialHitTarget()) {
+                        Text(text = stringResource(R.string.spacepro_exit_demo), style = spatialBodyStyle(), maxLines = 1)
+                    }
+                } else if (state.workspaceMode == WorkspaceMode.Unpaired) {
+                    Button(onClick = onEnterDemo, size = ButtonDefaults.Regular, modifier = Modifier.spatialHitTarget()) {
+                        Text(text = stringResource(R.string.spacepro_try_demo), style = spatialBodyStyle(), maxLines = 1)
+                    }
+                }
+                if (state.workspaceMode is WorkspaceMode.Live) {
+                    // Separate destructive Disconnect by >= 24 dp from safe pairing actions.
+                    Spacer(modifier = Modifier.width(SpatialTokens.DestructiveGap))
                     Spacer(modifier = Modifier.weight(1f))
                     Button(
-                        onClick = onConfirmPendingPairLink,
+                        onClick = onDisconnectHub,
                         size = ButtonDefaults.Regular,
                         modifier = Modifier.spatialHitTarget(),
                         colors = ButtonDefaults.buttonColors(
@@ -177,111 +299,81 @@ private fun ConnectionSettingsCard(
                             contentColor = SpatialAccents.DangerRed,
                         ),
                     ) {
-                        Text(text = stringResource(R.string.spacepro_settings_replace_hub_confirm), style = spatialBodyStyle(), maxLines = 1)
+                        Text(text = stringResource(R.string.spacepro_settings_disconnect), style = spatialBodyStyle(), maxLines = 1)
                     }
                 }
             }
         }
-        val statusText = when (val mode = state.workspaceMode) {
-            WorkspaceMode.Unpaired -> stringResource(R.string.spacepro_settings_not_connected)
-            WorkspaceMode.Demo -> stringResource(R.string.spacepro_demo_banner)
-            is WorkspaceMode.Live -> stringResource(R.string.spacepro_settings_connected_to, mode.hubAddress)
-        }
-        Text(
-            text = statusText,
-            style = spatialBodyStyle(),
-            color = PicoTheme.colorScheme.labelPrimary,
-        )
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
-        ) {
-            Button(onClick = onScanQr, size = ButtonDefaults.Regular, modifier = Modifier.spatialHitTarget()) {
-                Text(text = stringResource(R.string.spacepro_scan_qr_button), style = spatialBodyStyle(), maxLines = 1)
-            }
-            if (state.workspaceMode == WorkspaceMode.Demo) {
-                Button(onClick = onExitDemo, size = ButtonDefaults.Regular, modifier = Modifier.spatialHitTarget()) {
-                    Text(text = stringResource(R.string.spacepro_exit_demo), style = spatialBodyStyle(), maxLines = 1)
+        item(key = "manual-form") {
+            Column(verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = stringResource(R.string.spacepro_settings_pair_link_label),
+                    style = spatialMetaStyle(),
+                    color = PicoTheme.colorScheme.labelSecondary,
+                )
+                TextField(
+                    value = state.pairingLinkInput,
+                    onValueChange = onUpdateLink,
+                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = SpatialTokens.HitMin),
+                    placeholder = { Text(text = stringResource(R.string.spacepro_settings_pair_link_placeholder), style = spatialMetaStyle()) },
+                    singleLine = true,
+                )
+                Text(
+                    text = stringResource(R.string.spacepro_settings_pair_token_label),
+                    style = spatialMetaStyle(),
+                    color = PicoTheme.colorScheme.labelSecondary,
+                )
+                TextField(
+                    value = state.pairingTokenInput,
+                    onValueChange = onUpdateToken,
+                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = SpatialTokens.HitMin),
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true,
+                )
+
+                when (val status = state.pairingStatus) {
+                    PairingStatus.Idle -> Unit
+                    is PairingStatus.Connecting -> Text(
+                        text = stringResource(R.string.spacepro_connecting_badge),
+                        style = spatialMetaStyle(),
+                        color = SpatialAccents.UnreadBlue,
+                    )
+                    is PairingStatus.Failed -> Text(
+                        text = localizedPairingError(status.message),
+                        style = spatialMetaStyle(),
+                        color = SpatialAccents.DangerRed,
+                    )
                 }
-            } else {
-                Button(onClick = onEnterDemo, size = ButtonDefaults.Regular, modifier = Modifier.spatialHitTarget()) {
-                    Text(text = stringResource(R.string.spacepro_try_demo), style = spatialBodyStyle(), maxLines = 1)
+
+                Row(horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
+                    // Single primary filled CTA for Connection settings (CE-010/CE-014)
+                    Button(
+                        onClick = onConnectHub,
+                        size = ButtonDefaults.Regular,
+                        modifier = Modifier.spatialHitTarget(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = PicoTheme.colorScheme.fillPrimary,
+                            contentColor = PicoTheme.colorScheme.labelPrimaryLight,
+                        ),
+                    ) {
+                        Text(text = stringResource(R.string.spacepro_settings_pair_connect), style = spatialBodyStyle(), maxLines = 1)
+                    }
+                    val httpsTarget = state.pairingLinkInput.trim().takeIf {
+                        SpaceProPasswordLogin.normalizeHttpsHubAddress(it) != null
+                    }
+                    if (httpsTarget != null) {
+                        Button(
+                            onClick = { onStartPasswordLogin(httpsTarget) },
+                            size = ButtonDefaults.Regular,
+                            modifier = Modifier.spatialHitTarget(),
+                        ) {
+                            Text(text = stringResource(R.string.spacepro_password_login_button), style = spatialBodyStyle(), maxLines = 1)
+                        }
+                    }
                 }
             }
-            if (state.workspaceMode is WorkspaceMode.Live) {
-                // Separate destructive Disconnect by >= 24 dp from safe pairing actions.
-                Spacer(modifier = Modifier.width(SpatialTokens.DestructiveGap))
-                Spacer(modifier = Modifier.weight(1f))
-                Button(
-                    onClick = onDisconnectHub,
-                    size = ButtonDefaults.Regular,
-                    modifier = Modifier.spatialHitTarget(),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = SpatialAccents.DangerContainer,
-                        contentColor = SpatialAccents.DangerRed,
-                    ),
-                ) {
-                    Text(text = stringResource(R.string.spacepro_settings_disconnect), style = spatialBodyStyle(), maxLines = 1)
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(4.dp))
-        Text(
-            text = stringResource(R.string.spacepro_settings_pair_link_label),
-            style = spatialMetaStyle(),
-            color = PicoTheme.colorScheme.labelSecondary,
-        )
-        TextField(
-            value = state.pairingLinkInput,
-            onValueChange = onUpdateLink,
-            modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = SpatialTokens.HitMin),
-            placeholder = { Text(text = stringResource(R.string.spacepro_settings_pair_link_placeholder), style = spatialMetaStyle()) },
-            singleLine = true,
-        )
-        Text(
-            text = stringResource(R.string.spacepro_settings_pair_token_label),
-            style = spatialMetaStyle(),
-            color = PicoTheme.colorScheme.labelSecondary,
-        )
-        TextField(
-            value = state.pairingTokenInput,
-            onValueChange = onUpdateToken,
-            modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = SpatialTokens.HitMin),
-            visualTransformation = PasswordVisualTransformation(),
-            singleLine = true,
-        )
-
-        when (val status = state.pairingStatus) {
-            PairingStatus.Idle -> Unit
-            is PairingStatus.Connecting -> Text(
-                text = stringResource(R.string.spacepro_connecting_badge),
-                style = spatialMetaStyle(),
-                color = SpatialAccents.UnreadBlue,
-            )
-            is PairingStatus.Failed -> Text(
-                text = if (status.message == "invalid_input") {
-                    stringResource(R.string.spacepro_settings_pair_invalid)
-                } else {
-                    stringResource(R.string.spacepro_settings_pair_failed, status.message)
-                },
-                style = spatialMetaStyle(),
-                color = SpatialAccents.DangerRed,
-            )
-        }
-
-        // Single primary filled CTA for Connection settings (CE-010/CE-014)
-        Button(
-            onClick = onConnectHub,
-            size = ButtonDefaults.Regular,
-            modifier = Modifier.spatialHitTarget(),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = PicoTheme.colorScheme.fillPrimary,
-                contentColor = PicoTheme.colorScheme.labelPrimaryLight,
-            ),
-        ) {
-            Text(text = stringResource(R.string.spacepro_settings_pair_connect), style = spatialBodyStyle(), maxLines = 1)
         }
     }
 }
@@ -300,9 +392,8 @@ private fun LanguageSettingsCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(SpatialTokens.CardRadius))
-            .background(SpatialAccents.NeutralSurface)
-            .padding(20.dp),
+            .glassCardSurface(radius = SpatialTokens.CardRadius)
+            .padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
@@ -325,26 +416,37 @@ private fun LanguageSettingsCard(
 }
 
 @Composable
-private fun SpatialHooksSettingsCard(
+private fun AboutAndSpatialCard(
     onLaunchSystemQr: () -> Unit,
     onOpenVoiceOrb: () -> Unit,
 ) {
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .clip(RoundedCornerShape(SpatialTokens.CardRadius))
-            .background(SpatialAccents.NeutralSurface)
-            .padding(20.dp),
+            .glassCardSurface(radius = SpatialTokens.CardRadius)
+            .padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
-        item {
-            Text(
-                text = stringResource(R.string.spacepro_settings_hooks_desc),
-                style = spatialBodyStyle(),
-                color = PicoTheme.colorScheme.labelSecondary,
-            )
+        item(key = "about-header") {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = stringResource(R.string.spacepro_app_name),
+                    style = spatialTitleStyle(),
+                    color = PicoTheme.colorScheme.labelPrimary,
+                )
+                Text(
+                    text = stringResource(R.string.spacepro_settings_about_version, BuildConfig.VERSION_NAME),
+                    style = spatialMetaStyle(),
+                    color = PicoTheme.colorScheme.labelSecondary,
+                )
+                Text(
+                    text = stringResource(R.string.spacepro_settings_about_desc),
+                    style = spatialBodyStyle(),
+                    color = PicoTheme.colorScheme.labelSecondary,
+                )
+            }
         }
-        item {
+        item(key = "spatial-actions") {
             Row(horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
                 Button(
                     onClick = onOpenVoiceOrb,
@@ -354,6 +456,7 @@ private fun SpatialHooksSettingsCard(
                         containerColor = PicoTheme.colorScheme.fillPrimary,
                         contentColor = PicoTheme.colorScheme.labelPrimaryLight,
                     ),
+                    leadingIcon = { SpatialLeadingIcon(R.drawable.ic_spacepro_voice) },
                 ) {
                     Text(text = stringResource(R.string.spacepro_settings_hooks_voice_orb), style = spatialBodyStyle(), maxLines = 1)
                 }
@@ -361,10 +464,18 @@ private fun SpatialHooksSettingsCard(
                     onClick = onLaunchSystemQr,
                     size = ButtonDefaults.Regular,
                     modifier = Modifier.spatialHitTarget(),
+                    leadingIcon = { SpatialLeadingIcon(R.drawable.ic_spacepro_qr) },
                 ) {
                     Text(text = stringResource(R.string.spacepro_settings_hooks_launch_qr), style = spatialBodyStyle(), maxLines = 1)
                 }
             }
+        }
+        item(key = "hooks-title") {
+            Text(
+                text = stringResource(R.string.spacepro_settings_hooks_contract_title),
+                style = spatialSubtitleStyle(),
+                color = PicoTheme.colorScheme.labelPrimary,
+            )
         }
         items(PicoOsHooks.declaredFunctions, key = { it.id }) { spec ->
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -380,33 +491,5 @@ private fun SpatialHooksSettingsCard(
                 )
             }
         }
-    }
-}
-
-@Composable
-private fun AboutSettingsCard() {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(SpatialTokens.CardRadius))
-            .background(SpatialAccents.NeutralSurface)
-            .padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Text(
-            text = stringResource(R.string.spacepro_app_name),
-            style = spatialTitleStyle(),
-            color = PicoTheme.colorScheme.labelPrimary,
-        )
-        Text(
-            text = stringResource(R.string.spacepro_settings_about_version, BuildConfig.VERSION_NAME),
-            style = spatialMetaStyle(),
-            color = PicoTheme.colorScheme.labelSecondary,
-        )
-        Text(
-            text = stringResource(R.string.spacepro_settings_about_desc),
-            style = spatialBodyStyle(),
-            color = PicoTheme.colorScheme.labelSecondary,
-        )
     }
 }

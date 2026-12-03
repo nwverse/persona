@@ -1,5 +1,7 @@
 package persona.spacepro.ui
 
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -41,6 +43,7 @@ import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.design.TextField
 import com.pico.spatial.ui.design.TitleBar
+import persona.core.contracts.AgentState
 import persona.core.contracts.Interaction
 import persona.core.contracts.SessionKey
 import persona.core.domain.answer.AnswerAction
@@ -54,7 +57,8 @@ import persona.spacepro.state.SubwindowTab
 /**
  * Attached right-hand companion `Subwindow` content (360dp wide, matching owner height,
  * native `Material.Regular` glass — do not double-wrap glass per PICO Subwindow guide / CE-001).
- * Enforces >=60dp hit targets, >=16dp gaps, and >=24dp separation between Approve and Deny.
+ * Enforces >=60dp hit targets, >=16dp gaps, >=24dp separation between Approve and Deny,
+ * and crisp 6DoF tactile confirmation on explicit approval/answer submission.
  */
 @Composable
 fun CompanionSubwindowContent(
@@ -63,6 +67,7 @@ fun CompanionSubwindowContent(
     onClose: () -> Unit,
     onSwitchTab: (SubwindowTab) -> Unit,
     onPopOutAgent: (SessionKey) -> Unit,
+    onInterruptSession: (SessionKey) -> Unit,
     onSendTerminalKeys: (SessionKey, List<String>, String) -> Unit,
     onUpdateDraft: (SessionKey, String) -> Unit,
     onSendMessage: (SessionKey, String) -> Unit,
@@ -77,11 +82,13 @@ fun CompanionSubwindowContent(
         verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
         if (mode == SubwindowMode.None) return
+        val inspectedSession = (mode as? SubwindowMode.AgentInspector)?.let { inspector ->
+            state.sessions.firstOrNull { it.key == inspector.sessionKey }
+        }
         val headerTitle = when (mode) {
             SubwindowMode.None -> ""
             is SubwindowMode.AgentInspector -> {
-                state.sessions.firstOrNull { it.key == mode.sessionKey }?.displayTitle
-                    ?: mode.sessionKey.sessionId.take(8)
+                inspectedSession?.displayTitle ?: mode.sessionKey.sessionId.take(8)
             }
             is SubwindowMode.NeedsYouReviewer -> stringResource(R.string.spacepro_pending_requests_title)
             SubwindowMode.PicoHooks -> stringResource(R.string.spacepro_settings_spatial_hooks)
@@ -99,12 +106,27 @@ fun CompanionSubwindowContent(
             },
             trailingActions = if (mode is SubwindowMode.AgentInspector) {
                 {
-                    IconButton(onClick = { onPopOutAgent(mode.sessionKey) }, modifier = Modifier.spatialIconTarget()) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_spacepro_popout),
-                            contentDescription = stringResource(R.string.spacepro_popout_window),
-                            modifier = Modifier.size(22.dp),
-                        )
+                    Row(horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
+                        if (inspectedSession?.foldedState == AgentState.Working) {
+                            IconButton(
+                                onClick = { onInterruptSession(mode.sessionKey) },
+                                modifier = Modifier.spatialIconTarget(),
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_spacepro_stop),
+                                    contentDescription = stringResource(R.string.spacepro_interrupt),
+                                    tint = SpatialAccents.DangerRed,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                        }
+                        IconButton(onClick = { onPopOutAgent(mode.sessionKey) }, modifier = Modifier.spatialIconTarget()) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_spacepro_popout),
+                                contentDescription = stringResource(R.string.spacepro_popout_window),
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
                     }
                 }
             } else null,
@@ -153,7 +175,7 @@ private fun ColumnScope.AgentInspectorSubwindow(
 
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
-        horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
+        horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
     ) {
         SubwindowTabChip(
             label = stringResource(R.string.spacepro_subwindow_terminal_tab),
@@ -172,33 +194,39 @@ private fun ColumnScope.AgentInspectorSubwindow(
         )
     }
 
-    Spacer(modifier = Modifier.height(SpatialTokens.GapMin))
+    Spacer(modifier = Modifier.height(4.dp))
     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-        when (mode.tab) {
-            SubwindowTab.Terminal -> LiveTerminalPanel(
-                sessionKey = mode.sessionKey,
-                state = state,
-                onSendTerminalKeys = onSendTerminalKeys,
-            )
-            SubwindowTab.Chat -> if (session != null) {
-                ConversationPane(
-                    session = session,
+        Crossfade(
+            targetState = mode.tab,
+            animationSpec = tween(durationMillis = 180),
+            label = "subwindow_tab_crossfade",
+        ) { activeTab ->
+            when (activeTab) {
+                SubwindowTab.Terminal -> LiveTerminalPanel(
+                    sessionKey = mode.sessionKey,
                     state = state,
-                    composerPlaceholder = stringResource(R.string.spacepro_agent_composer_placeholder),
-                    onUpdateDraft = onUpdateDraft,
-                    onSendMessage = onSendMessage,
-                    onToggleToolGroup = onToggleToolGroup,
+                    onSendTerminalKeys = onSendTerminalKeys,
                 )
-            }
-            SubwindowTab.Approvals -> {
-                val sessionCards = state.actionableInteractions.filter { it.sessionKey == mode.sessionKey }
-                PendingApprovalList(
-                    interactions = sessionCards,
-                    reviewedPlanIds = state.reviewedPlanIds,
-                    onMarkPlanRead = onMarkPlanRead,
-                    onResolve = onResolveInteraction,
-                    onQuickReply = onSendMessage,
-                )
+                SubwindowTab.Chat -> if (session != null) {
+                    ConversationPane(
+                        session = session,
+                        state = state,
+                        composerPlaceholder = stringResource(R.string.spacepro_agent_composer_placeholder),
+                        onUpdateDraft = onUpdateDraft,
+                        onSendMessage = onSendMessage,
+                        onToggleToolGroup = onToggleToolGroup,
+                    )
+                }
+                SubwindowTab.Approvals -> {
+                    val sessionCards = state.actionableInteractions.filter { it.sessionKey == mode.sessionKey }
+                    PendingApprovalList(
+                        interactions = sessionCards,
+                        reviewedPlanIds = state.reviewedPlanIds,
+                        onMarkPlanRead = onMarkPlanRead,
+                        onResolve = onResolveInteraction,
+                        onQuickReply = onSendMessage,
+                    )
+                }
             }
         }
     }
@@ -238,20 +266,33 @@ fun LiveTerminalPanel(
             .padding(start = 20.dp, end = 20.dp, bottom = 20.dp),
         verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
-        Text(
-            text = stringResource(
-                if (snapshot?.isLive == true) R.string.spacepro_terminal_live else R.string.spacepro_terminal_demo,
-            ),
-            style = spatialMetaStyle(),
-            color = if (snapshot?.isLive == true) SpatialAccents.WorkingGreen else SpatialAccents.UnreadBlue,
-        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            PulsingStatusDot(
+                color = if (snapshot?.isLive == true) SpatialAccents.WorkingGreen else SpatialAccents.UnreadBlue,
+                pulsing = snapshot?.isLive == true,
+                size = 8.dp,
+            )
+            Text(
+                text = stringResource(
+                    if (snapshot?.isLive == true) R.string.spacepro_terminal_live else R.string.spacepro_terminal_demo,
+                ),
+                style = spatialMetaStyle(),
+                color = if (snapshot?.isLive == true) SpatialAccents.WorkingGreen else SpatialAccents.UnreadBlue,
+            )
+        }
 
         LazyColumn(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(SpatialTokens.CardRadius))
-                .background(SpatialAccents.TerminalSurface)
+                .glassCardSurface(
+                    fill = SpatialAccents.TerminalSurface,
+                    border = SpatialAccents.GlassBorderSubtle,
+                    radius = SpatialTokens.CardRadius,
+                )
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -270,29 +311,29 @@ fun LiveTerminalPanel(
             Button(
                 onClick = { onSendTerminalKeys(sessionKey, listOf("enter"), "") },
                 size = ButtonDefaults.Regular,
-                modifier = Modifier.spatialHitTarget(),
+                modifier = Modifier.spatialCompactHitTarget(),
             ) { Text(text = stringResource(R.string.spacepro_key_enter), style = spatialMetaStyle(), maxLines = 1) }
             Button(
                 onClick = { onSendTerminalKeys(sessionKey, listOf("tab"), "") },
                 size = ButtonDefaults.Regular,
-                modifier = Modifier.spatialHitTarget(),
+                modifier = Modifier.spatialCompactHitTarget(),
             ) { Text(text = stringResource(R.string.spacepro_key_tab), style = spatialMetaStyle(), maxLines = 1) }
             Button(
                 onClick = { onSendTerminalKeys(sessionKey, listOf("esc"), "") },
                 size = ButtonDefaults.Regular,
-                modifier = Modifier.spatialHitTarget(),
+                modifier = Modifier.spatialCompactHitTarget(),
             ) { Text(text = stringResource(R.string.spacepro_key_esc), style = spatialMetaStyle(), maxLines = 1) }
             Button(
                 onClick = { onSendTerminalKeys(sessionKey, listOf("ctrl+c"), "") },
                 size = ButtonDefaults.Regular,
-                modifier = Modifier.spatialHitTarget(),
+                modifier = Modifier.spatialCompactHitTarget(),
             ) { Text(text = stringResource(R.string.spacepro_key_ctrl_c), style = spatialMetaStyle(), maxLines = 1) }
         }
 
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
+            horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
         ) {
             TextField(
                 value = cmdInput,
@@ -351,6 +392,7 @@ fun PendingApprovalList(
     onResolve: (Interaction, AnswerAction, AnswerDraft) -> Unit,
     onQuickReply: ((SessionKey, String) -> Unit)? = null,
 ) {
+    val confirmHaptic = rememberSpatialConfirmHaptic()
     if (interactions.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
             Text(
@@ -371,7 +413,12 @@ fun PendingApprovalList(
                 planReviewed = interaction.id in reviewedPlanIds,
                 isPrimaryCard = index == 0,
                 onMarkPlanRead = { onMarkPlanRead(interaction.id) },
-                onResolve = { action, draft -> onResolve(interaction, action, draft) },
+                onResolve = { action, draft ->
+                    if (action != AnswerAction.Deny && action != AnswerAction.Reject) {
+                        confirmHaptic()
+                    }
+                    onResolve(interaction, action, draft)
+                },
                 onQuickReply = onQuickReply?.let { reply -> { text -> reply(interaction.sessionKey, text) } },
             )
         }
@@ -393,8 +440,11 @@ private fun ApprovalCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(SpatialTokens.CardRadius))
-            .background(SpatialAccents.NeutralSurface)
+            .glassCardSurface(
+                fill = SpatialAccents.NeutralSurface,
+                border = if (isPrimaryCard) SpatialAccents.AttentionAmberBorder else SpatialAccents.GlassBorderSubtle,
+                radius = SpatialTokens.CardRadius,
+            )
             .padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
@@ -655,8 +705,7 @@ private fun PicoHooksSubwindow(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(SpatialTokens.CardRadius))
-                    .background(SpatialAccents.NeutralSurface)
+                    .glassCardSurface(radius = SpatialTokens.CardRadius)
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {

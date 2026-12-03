@@ -4,8 +4,11 @@ import persona.core.contracts.api.PairingRequest
 import persona.core.domain.Pairing
 import persona.core.hub.HubPairingClient
 import java.net.URI
+import java.net.URLDecoder
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 
-/** Parsed pairing input accepted from headset QR scanning, deep links, or manual entry. */
+/** Parsed pairing input accepted from headset QR scanning, deep links, auto-pair provisioning, or manual entry. */
 data class ParsedPairingInput(
     val url: String,
     val token: String,
@@ -14,9 +17,17 @@ data class ParsedPairingInput(
     val tlsPort: Int? = null,
     val alternates: List<String> = emptyList(),
     val systemOrigins: Set<String> = emptySet(),
-)
+    val deviceId: String? = null,
+) {
+    override fun toString(): String =
+        "ParsedPairingInput(url=$url, hubId=$hubId, tlsPort=$tlsPort, alternates=${alternates.size}, token=<redacted>)"
+}
 
 object PairingInputParser {
+    const val DEFAULT_LOCAL_HTTP_PORT = 18660
+    const val DEFAULT_LOCAL_TLS_PORT = 18662
+    val AUTO_PAIR_LOOPBACK_PORTS: Set<Int> = setOf(DEFAULT_LOCAL_HTTP_PORT, DEFAULT_LOCAL_TLS_PORT)
+
     fun parse(rawInput: String, manualToken: String = ""): ParsedPairingInput? {
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) return null
@@ -55,6 +66,116 @@ object PairingInputParser {
             token = token,
         )
     }
+
+    /**
+     * Returns true when a parsed pairing link targets local loopback (`127.0.0.1`, `localhost`, or `[::1]`)
+     * on the local Persona Hub ports (`18660` / `18662`), enabling zero-friction silent auto-pair over adb reverse.
+     */
+    fun isLoopbackPairing(parsed: ParsedPairingInput): Boolean {
+        val uri = runCatching { URI(parsed.url) }.getOrNull() ?: return false
+        val host = uri.host?.takeIf(String::isNotBlank) ?: return false
+        if (!isLoopbackHost(host)) return false
+        val port = uri.port
+        return port in AUTO_PAIR_LOOPBACK_PORTS
+    }
+
+    /** True when [rawUrl] is an HTTP(S) URL targeting strict local loopback (`127.0.0.1`, `localhost`, `[::1]`). */
+    fun isLoopbackUrl(rawUrl: String): Boolean {
+        val normalized = normalizeUrl(rawUrl) ?: return false
+        val uri = runCatching { URI(normalized) }.getOrNull() ?: return false
+        val host = uri.host?.takeIf(String::isNotBlank) ?: return false
+        return isLoopbackHost(host)
+    }
+
+    /**
+     * Authoritative guard for silent auto-pairing without user confirmation:
+     * only strict local loopback targets may ever bypass replacement confirmation (ports 18660/18662 by default,
+     * or any loopback port when an explicit ADB provisioning extra is present). Remote URLs always require confirmation.
+     */
+    fun isSilentAutoPairAllowed(parsed: ParsedPairingInput, explicitAutoPair: Boolean): Boolean =
+        isLoopbackPairing(parsed) || (explicitAutoPair && isLoopbackUrl(parsed.url))
+
+    /** Strict loopback check (`127.0.0.1`, `localhost`, `::1`, or `::ffff:127.0.0.1`), rejecting octal/spoofed hosts. */
+    internal fun isLoopbackHost(host: String): Boolean {
+        val lower = host.trim().lowercase().trim('[', ']')
+        if (lower.isEmpty()) return false
+        if (lower == "localhost") return true
+        parseIpv4Bytes(lower)?.let { bytes ->
+            return (bytes[0].toInt() and 0xFF) == 127 &&
+                (bytes[1].toInt() and 0xFF) == 0 &&
+                (bytes[2].toInt() and 0xFF) == 0 &&
+                (bytes[3].toInt() and 0xFF) == 1
+        }
+        parseIpv6Bytes(lower)?.let { bytes ->
+            val isV6Loopback = (0 until 15).all { bytes[it] == 0.toByte() } && bytes[15] == 1.toByte()
+            if (isV6Loopback) return true
+            val isV4Mapped = (0 until 10).all { bytes[it] == 0.toByte() } &&
+                bytes[10] == 0xFF.toByte() &&
+                bytes[11] == 0xFF.toByte()
+            if (isV4Mapped) {
+                return (bytes[12].toInt() and 0xFF) == 127 &&
+                    (bytes[13].toInt() and 0xFF) == 0 &&
+                    (bytes[14].toInt() and 0xFF) == 0 &&
+                    (bytes[15].toInt() and 0xFF) == 1
+            }
+        }
+        return false
+    }
+
+    /**
+     * Rewrites a `persona://pair?...` URI produced by `persona-hub pair` so its primary `url` points to
+     * `http://127.0.0.1:<httpPort>` (with `tls=<tlsPort>` when pinned) while retaining safe non-loopback `alt`s.
+     */
+    fun rewriteToLoopback(
+        rawPairUri: String,
+        httpPort: Int = DEFAULT_LOCAL_HTTP_PORT,
+        tlsPort: Int = DEFAULT_LOCAL_TLS_PORT,
+    ): String? {
+        if (httpPort !in 1..65535 || tlsPort !in 1..65535) return null
+        val trimmed = rawPairUri.trim()
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+        if (!uri.scheme.equals("persona", ignoreCase = true) || !uri.host.equals("pair", ignoreCase = true)) {
+            return null
+        }
+        val query = uri.rawQuery?.takeIf(String::isNotBlank) ?: return null
+        val params = mutableListOf<Pair<String, String>>()
+        for (pair in query.split('&')) {
+            if (pair.isEmpty()) continue
+            val eq = pair.indexOf('=')
+            val key = decodeQuery(if (eq >= 0) pair.substring(0, eq) else pair)
+            val value = if (eq >= 0) decodeQuery(pair.substring(eq + 1)) else ""
+            params += key to value
+        }
+        val token = params.firstOrNull { it.first == "token" }?.second?.takeIf(String::isNotBlank) ?: return null
+        val originalUrl = params.firstOrNull { it.first == "url" }?.second?.let(::normalizeUrl)
+        val hub = params.firstOrNull { it.first == "hub" }?.second?.takeIf(String::isNotBlank)
+        val fp = params.firstOrNull { it.first == "fp" }?.second?.takeIf(String::isNotBlank)
+        val origAlts = params.filter { it.first == "alt" }.mapNotNull { normalizeUrl(it.second) }
+
+        val loopbackHttp = "http://127.0.0.1:$httpPort"
+        val outParams = mutableListOf<Pair<String, String>>()
+        outParams += "url" to loopbackHttp
+        outParams += "token" to token
+        hub?.let { outParams += "hub" to it }
+        fp?.let {
+            outParams += "fp" to it
+            outParams += "tls" to tlsPort.toString()
+        }
+        val preservedAlts = buildList {
+            if (originalUrl != null && !isLoopbackUrl(originalUrl)) add(originalUrl)
+            origAlts.filterNot(::isLoopbackUrl).forEach(::add)
+        }.distinct()
+        preservedAlts.forEach { outParams += "alt" to it }
+
+        val encodedQuery = outParams.joinToString("&") { (k, v) -> "${encodeQuery(k)}=${encodeQuery(v)}" }
+        return "persona://pair?$encodedQuery"
+    }
+
+    private fun decodeQuery(raw: String): String =
+        URLDecoder.decode(raw, StandardCharsets.UTF_8.name())
+
+    private fun encodeQuery(raw: String): String =
+        URLEncoder.encode(raw, StandardCharsets.UTF_8.name())
 
     fun normalizeUrl(raw: String): String? {
         val candidate = raw.trim().trimEnd('/')

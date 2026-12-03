@@ -83,7 +83,7 @@ fun personaSpatialApp(scope: SpatialAppScope) = with(scope) {
     WindowContainer(
         id = VOICE_ORB_WINDOW_ID,
         resizeType = ContainerResizeType.ContentSize,
-        defaultSize = WindowContainerSize(width = 520.dp, height = 420.dp, depth = 360.dp),
+        defaultSize = WindowContainerSize(width = 540.dp, height = 520.dp, depth = 360.dp),
         form = Form.Volumetric,
         worldScale = WorldScale.Fixed,
         enableMaterialBackground = false,
@@ -91,7 +91,7 @@ fun personaSpatialApp(scope: SpatialAppScope) = with(scope) {
         PicoTheme {
             VoiceOrbVolumeWindow(
                 controller = controller,
-                modifier = Modifier.windowConstraints(width = 520.dp, height = 420.dp, depth = 360.dp),
+                modifier = Modifier.windowConstraints(width = 540.dp, height = 520.dp, depth = 360.dp),
             )
         }
     }
