@@ -59,43 +59,43 @@ func (r *Registry) hasYielded(id string) bool {
 	return r.yielded[id] != nil
 }
 
-// RollbackTarget is what a successful Rollback restores for an installation.
-type RollbackTarget struct {
-	// Version is the restored version: the previous package version, or the compiled-in
-	// built-in predecessor's version for the hand-off rollback paths.
-	Version string
-	// Builtin is true when the rollback restores the build's compiled-in extension that
-	// yielded its slot to the installed package (the anchored and anchor-less cases, #16263).
-	Builtin bool
-}
-
 // RollbackTargetFor is the server-computed rollback affordance for a detail response: it reports
-// whether Rollback would accept the request for the snapshot p and which version it restores.
-// Clients gate their Roll back control on this instead of inferring it from PreviousVersion, which
-// is empty in the anchor-less built-in predecessor state even though Rollback succeeds (#21926).
-// The predicates must stay in sync with Rollback's decision and rollbackBuiltin's acceptance;
-// like the action itself, the answer is advisory and re-checked under the operation lock.
-func (r *Registry) RollbackTargetFor(p *Extension) (RollbackTarget, bool) {
+// whether Rollback would accept the request for the snapshot p and which version it restores. It
+// returns the restored version, builtin=true when that target is the build's compiled-in built-in
+// predecessor (the anchored and anchor-less hand-off paths, #16263) and builtin=false for the
+// previous package, and ok=false when Rollback would refuse. Clients gate their Roll back control
+// on this instead of inferring it from PreviousVersion, which is empty in the anchor-less state
+// even though Rollback succeeds (#21926).
+//
+// The branch decision is a line-for-line mirror of Registry.Rollback's routing and
+// rollbackBuiltin's acceptance. An anchored built-in-predecessor row (PreviousOrigin names the
+// compiled-in built-in) routes exclusively to rollbackBuiltin even though PreviousVersion holds
+// that built-in's version; when this build does not yield the built-in, or the predecessor is not
+// verified, Rollback returns ErrIdentity and the affordance must say unavailable instead of
+// falling through to the PreviousVersion proxy (#21937). Like the action itself, the answer is
+// advisory and re-checked under the operation lock.
+func (r *Registry) RollbackTargetFor(p *Extension) (version string, builtin bool, ok bool) {
 	if p == nil || p.Record.Source != SourceInstalled || errors.Is(p.problemErr, ErrIdentity) || p.Record.AttachedPackage() {
-		return RollbackTarget{}, false
+		return "", false, false
 	}
 	id := p.Record.ID
-	if p.Record.BuiltinPredecessor && p.Record.VerifiedBuiltinPredecessor() {
-		anchored := p.Record.PreviousOrigin == builtinOrigin(id)
-		anchorless := p.Record.PreviousVersion == ""
-		// Rollback routes the same two anchors to rollbackBuiltin; that path also requires the
-		// built-in to be yielded by this build (a build without the module refuses with ErrIdentity).
-		if (anchored || anchorless) && r.hasYielded(id) {
+	anchored := p.Record.PreviousOrigin == builtinOrigin(id)
+	anchorlessWithYield := p.Record.PreviousVersion == "" && r.hasYielded(id)
+	if p.Record.BuiltinPredecessor && (anchored || anchorlessWithYield) {
+		// Exactly Registry.Rollback's built-in branch: rollbackBuiltin accepts only a verified
+		// predecessor with a yielded snapshot of this build; otherwise it returns ErrIdentity.
+		if p.Record.VerifiedBuiltinPredecessor() {
 			if back := r.yieldedSnapshot(id); back != nil {
-				return RollbackTarget{Version: back.Record.Version, Builtin: true}, true
+				return back.Record.Version, true, true
 			}
 		}
+		return "", false, false
 	}
 	prev := p.Record.PreviousVersion
 	if prev == "" || p.Record.Remote != nil {
-		return RollbackTarget{}, false
+		return "", false, false
 	}
-	return RollbackTarget{Version: prev}, true
+	return prev, false, true
 }
 
 // yieldedSnapshot returns a stable copy of the built-in put aside for id, or nil.

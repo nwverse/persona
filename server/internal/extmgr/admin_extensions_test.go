@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/extwire"
 )
 
 func adminExtensionHub(t *testing.T) (*Manager, *extensionStore, *b1Admin) {
@@ -35,13 +37,13 @@ func extensionIn(list map[string]any, id string) map[string]any {
 }
 
 // rollbackAffordance reads the detail's server-computed `rollback` object (ExtensionDetail.Rollback).
-func rollbackAffordance(t *testing.T, out map[string]any) RollbackView {
+func rollbackAffordance(t *testing.T, out map[string]any) extwire.RollbackView {
 	t.Helper()
 	raw, ok := out["rollback"].(map[string]any)
 	if !ok {
 		t.Fatalf("detail has no rollback object: %v", out)
 	}
-	rb := RollbackView{}
+	rb := extwire.RollbackView{}
 	rb.Available, _ = raw["available"].(bool)
 	rb.Version, _ = raw["version"].(string)
 	rb.Target, _ = raw["target"].(string)

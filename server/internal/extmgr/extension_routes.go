@@ -11,25 +11,12 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // The plugin API (docs/extensions/extensions.md "The hub's API"). /api/v1/plugins/<id>/… is relayed to the plugin, so the hub's own
 // routes live under the reserved "-" segment: /api/v1/plugins/-/… and /api/v1/plugins/<id>/-/….
-
-// RollbackView is the owner-facing rollback affordance on an extension detail. The server computes
-// it from the registry's rollback decision so every client offers Roll back exactly when the rollback
-// endpoint accepts it, including the anchor-less rollback to a yielded built-in predecessor (#21926).
-type RollbackView struct {
-	// Available says POST …/rollback would accept the request for this snapshot.
-	Available bool `json:"available"`
-	// Version is the version the rollback restores when Available: the previous package version,
-	// or the compiled-in built-in predecessor's version when Target is "builtin".
-	Version string `json:"version,omitempty"`
-	// Target is "previous" (the package version before the last upgrade) or "builtin" (the
-	// build's compiled-in extension that handed the slot to the installed package).
-	Target string `json:"target,omitempty"`
-}
 
 // ExtensionDetail is one plugin with its form, settings and permissions (GET /api/v1/plugins/{id}/-/).
 type ExtensionDetail struct {
@@ -43,7 +30,7 @@ type ExtensionDetail struct {
 	// Available false means no rollback is accepted right now. Version names what rollback restores
 	// (the previous package version, or the yielded compiled-in built-in's version with Target
 	// "builtin"). Additive: older clients ignore the object and keep using previous_version.
-	Rollback    RollbackView               `json:"rollback"`
+	Rollback    extwire.RollbackView       `json:"rollback"`
 	ReadOnly    bool                       `json:"read_only,omitempty"` // hub.json's: changed there only
 	Form        *extension.Schema          `json:"form,omitempty"`
 	Config      json.RawMessage            `json:"config,omitempty"`
@@ -155,9 +142,9 @@ func (ps *extensions) detail(ctx context.Context, p *extension.Extension) Extens
 	d := ExtensionDetail{ExtensionView: ps.view(ctx, p), Publisher: m.Publisher, Homepage: m.Homepage, Origin: p.Record.Origin,
 		PreviousVersion: p.Record.PreviousVersion, ReadOnly: p.ReadOnly(), Form: form, Permissions: extension.ExplainWith(l, m, ps.reg.Config(p)),
 		Contributions: ps.contributionViews(p), Depends: ps.reg.DependenciesContext(ctx, m), ExtensionPack: m.ExtensionPack}
-	if target, ok := ps.reg.RollbackTargetFor(p); ok {
-		d.Rollback = RollbackView{Available: true, Version: target.Version}
-		if target.Builtin {
+	if version, builtin, ok := ps.reg.RollbackTargetFor(p); ok {
+		d.Rollback = extwire.RollbackView{Available: true, Version: version}
+		if builtin {
 			d.Rollback.Target = "builtin"
 		} else {
 			d.Rollback.Target = "previous"
