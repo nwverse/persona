@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
@@ -382,6 +384,8 @@ type Service struct {
 	// briefsOptional: task_plan takes a task without done_when / expect_minutes (briefRequired). Only the tests of
 	// what a plan does once it exists set it; the hub never does.
 	briefsOptional bool
+	// asideAnnounced replaces the nodes' assistant_aside_v1 announcement in tests (aside.go); nil asks the devices.
+	asideAnnounced func(machine string) bool
 	// mainPlansWait: a plan from the main conversation waits on its card as an ordinary conversation's does, as before
 	// decision rights (task_plan). Only the tests written before then, which start the main conversation's plans from
 	// their cards, set it; the hub never does.
@@ -443,6 +447,7 @@ type Service struct {
 	live               contextState                 // context.go
 	views              rulebookViews                // rulebook_materialize.go: the managed rulebooks' copies on computers
 	todos              todoBook                     // todos.go
+	personalHandoffs   singleflight.Group           // concurrent retries of the same personal to-do hand-off
 	work               workBook                     // agents_work.go: the Agents business
 	reply              replyBook                    // agents_reply.go: the reminders of questions left unanswered
 	chans              channelsBook                 // channels.go
@@ -634,6 +639,7 @@ func New(o Options) *Service {
 	s.directionNameRoutes()
 	s.directionNotesRoutes()
 	s.originRoutes()
+	s.asideRoutes()
 	s.profileRoutes()
 	s.entriesRoutes()
 	s.skillImportRoutes()

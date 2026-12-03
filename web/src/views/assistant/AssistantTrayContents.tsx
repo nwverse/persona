@@ -198,7 +198,7 @@ function NeedsYouRow({ item, conversation, group, open, onToggle, onOpenChat, ve
       className={cx("flex w-full min-w-0 items-center gap-2 rounded-control px-3 py-2 text-left text-sm hover:bg-hover", open ? "" : "bg-field")}
     >
       {label}
-      {!open && <span className={cx("max-w-[40%] shrink-0 truncate text-right text-xs", verify ? "text-ink-2" : "text-attention")}>{folded.kicker}</span>}
+      {!open && <span className={cx("max-w-[40%] shrink-0 truncate text-right text-xs", verify ? "text-ink-2" : "text-status-needs-ink")}>{folded.kicker}</span>}
       {chevron}
     </button>
   );

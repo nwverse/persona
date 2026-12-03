@@ -506,7 +506,7 @@ func (s *Service) parkCloseout(ctx context.Context, t Todo, c proto.Session, now
 		}
 		v.State, v.Waits = reviewParked, nil
 		v.Reviews = append(v.Reviews, TaskReview{At: now.UTC(), Verdict: reviewParked, By: "closeout",
-			Reason: p.Reason, Until: p.Until, WaitingOn: p.WaitingOn, Parks: a.Count, Evidence: p.Evidence, Automatic: &a})
+			Reason: p.Reason, Until: p.Until, WaitingOn: p.WaitingOn, Parks: a.Count, Evidence: p.Evidence, Automatic: &a, WaitReading: v.captureParkReading(p, nil)})
 		if len(v.Reviews) > 20 {
 			v.Reviews = v.Reviews[len(v.Reviews)-20:]
 		}

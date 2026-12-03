@@ -19,7 +19,7 @@ import { deviceLookQuoteInk, DeviceLookColorSet } from '../core/DeviceLook';
 import { ConversationMarkdownCache, parseMarkdown, markdownInlineText, structuredBubble } from '../core/Markdown';
 import { ToolGlyph } from '../design/ToolGlyph';
 import { IconActions } from '../design/IconActions';
-import { Theme, UIObserver, SymbolGlyphModifier, FoldSplitContainer, HoverModeStatus, FrameCallback, LengthMetrics, window, promptAction } from '@kit.ArkUI';
+import { Theme, UIContext, UIObserver, SymbolGlyphModifier, FoldSplitContainer, HoverModeStatus, FrameCallback, LengthMetrics, window, promptAction } from '@kit.ArkUI';
 import { ComposerOverlayWorkspace, ComposerOverlaySession } from '../models/ComposerOverlayWorkspace';
 import { composerPopupLayout, ComposerPopupLayout } from '../core/ComposerPopupLayout';
 import { util } from '@kit.ArkTS';
@@ -123,6 +123,8 @@ import { nativeReadAloud, NativeReadAloudController } from '../platform/NativeRe
 import { buildTextSharedData, nativeHarmonyShare } from '../platform/NativeHarmonyShare';
 import { buildConversationSharePayload } from '../core/HarmonySharePayload';
 import { NativeVisionTools } from '../platform/NativeVisionTools';
+
+const EMPTY_AGENT_EVENT: AgentEventDisplay = { label: '', title: '', body: '', meta: '', tone: 'normal' };
 
 class ConversationFrame extends FrameCallback {
   private action: () => void;
@@ -391,6 +393,8 @@ export struct Conversation {
   @Local lines: ConversationLine[] = [];
   private photoDialog: promptAction.DialogController | undefined;
   private annotationDialog: promptAction.DialogController | undefined;
+  private annotationDialogId: number = -1;
+  private annotationUiContext: UIContext | undefined = undefined;
   @Local photoOpen: boolean = false;
   @Local imageGallery: MessageImageGalleryEntry[] = [];
   private imageIndices: Map<string, number> = new Map();
@@ -3086,10 +3090,13 @@ export struct Conversation {
     const target = this.model.target();
     const scope = this.model.scope();
     const hub = this.model.profile.hubId || this.model.profile.id;
+    const uiContext: UIContext = this.getUIContext();
     const dialog = new promptAction.DialogController();
     this.annotationDialog = dialog;
-    this.getUIContext().getPromptAction().presentCustomDialog(
-      () => this.annotationContent(bytes, mime, name, replaceId, target, scope, hub, dialog),
+    this.annotationDialogId = -1;
+    this.annotationUiContext = uiContext;
+    uiContext.getPromptAction().presentCustomDialog(
+      () => this.annotationContent(bytes, mime, name, replaceId, target, scope, hub, dialog, uiContext),
       dialog,
       {
         width: '100%',
@@ -3102,25 +3109,43 @@ export struct Conversation {
         transition: this.environment.reduceMotion ? TransitionEffect.IDENTITY : TransitionEffect.OPACITY.animation({ duration: 160 }),
         onDidDisappear: () => this.finishAnnotation(dialog)
       }
-    ).then(() => {
-      if (this.annotationDialog !== dialog) dialog.close();
+    ).then((dialogId: number) => {
+      if (this.annotationDialog !== dialog) {
+        try { uiContext.getPromptAction().closeCustomDialog(dialogId); } catch (_) {}
+        return;
+      }
+      this.annotationDialogId = dialogId;
     }).catch(() => {
       if (this.annotationDialog !== dialog) return;
       this.finishAnnotation(dialog);
       if (this.mounted && this.active) {
-        this.getUIContext().getPromptAction().showToast({ message: tr('preview_unavailable') });
+        uiContext.getPromptAction().showToast({ message: tr('preview_unavailable') });
       }
     });
   }
   private finishAnnotation(dialog: promptAction.DialogController): void {
     if (this.annotationDialog !== dialog) return;
     this.annotationDialog = undefined;
+    this.annotationDialogId = -1;
+    this.annotationUiContext = undefined;
+  }
+  private closeAnnotationDialog(dialog: promptAction.DialogController, uiContext: UIContext): void {
+    const activeDialogId = this.annotationDialog === dialog ? this.annotationDialogId : -1;
+    if (this.annotationDialog === dialog) {
+      this.finishAnnotation(dialog);
+    }
+    uiContext.runScopedTask(() => {
+      if (activeDialogId >= 0) {
+        try { uiContext.getPromptAction().closeCustomDialog(activeDialogId); } catch (_) {}
+      }
+      try { dialog.close(); } catch (_) {}
+    });
   }
   private retireAnnotation(): void {
     const dialog = this.annotationDialog;
     if (!dialog) return;
-    this.finishAnnotation(dialog);
-    dialog.close();
+    const uiContext = this.annotationUiContext || this.getUIContext();
+    this.closeAnnotationDialog(dialog, uiContext);
   }
   @Builder annotationContent(
     bytes: ArrayBuffer,
@@ -3130,15 +3155,16 @@ export struct Conversation {
     expectedTarget: string,
     expectedScope: string,
     expectedHub: string,
-    dialog: promptAction.DialogController
+    dialog: promptAction.DialogController,
+    uiContext: UIContext
   ) {
     ImageAnnotationEditor({
       sourceBytes: bytes,
       sourceMime: mime,
       sourceName: name,
-      onCancel: () => dialog.close(),
+      onCancel: () => this.closeAnnotationDialog(dialog, uiContext),
       onDone: (pngBytes: ArrayBuffer, outMime: string, outName: string) => {
-        dialog.close();
+        this.closeAnnotationDialog(dialog, uiContext);
         if (!this.active || !this.mounted || this.model.target() !== expectedTarget ||
           this.model.scope() !== expectedScope || (this.model.profile.hubId || this.model.profile.id) !== expectedHub) {
           return;
@@ -3349,7 +3375,7 @@ export struct Conversation {
           }).key((line: ConversationLine) => line.id).virtualScroll({ totalCount: this.lines.length, reusable: true })
       if (!this.viewingHistory && this.tailDisclosure !== null && this.tailDisclosure.count > 0) ListItem() {
         RewoundTailRow({
-          count: this.tailDisclosure!.count,
+          count: this.tailDisclosure?.count ?? 0,
           enabledState: !this.revisions.branchLoading && this.revisions.editState === 'idle',
           rowId: 'chat.branch.tail_disclosure',
           onOpen: () => {
@@ -3357,7 +3383,8 @@ export struct Conversation {
               this.branchPickerGroup = undefined;
               this.branchPickerOpen = true;
             } else {
-              void this.revisions.openTailBranch(this.tailDisclosure!.branch_ids[0]);
+              const firstBranchId = this.tailDisclosure?.branch_ids?.[0];
+              if (firstBranchId) void this.revisions.openTailBranch(firstBranchId);
             }
           }
         })
@@ -3367,7 +3394,7 @@ export struct Conversation {
         else ChatSendStatus({phase:this.model.sendFeedbackPhase(),reduced:this.environment.reduceMotion})
       }
           if (!this.viewingHistory && this.sessionIssue && !this.issueEchoId) ListItem() {
-            AgentEventLine({ event: this.sessionIssue!, identity: this.model.target() + this.sessionIssue!.label })
+            AgentEventLine({ event: this.sessionIssue ?? EMPTY_AGENT_EVENT, identity: this.model.target() + (this.sessionIssue?.label ?? '') })
           }.padding({ left: Tokens.page, right: Tokens.page }).id('chat.turn.issue')
         }.cachedCount(6).contentEndOffset(this.transcriptEndInset()).width('100%').height('100%').id('chat.transcript')
           .onAreaChange((_old: Area, area: Area) => this.transcriptViewportChanged(Number(area.height)))
@@ -3504,7 +3531,7 @@ export struct Conversation {
         }
       }
       if (entry.item.message!.id === this.issueEchoId && this.sessionIssue) {
-        AgentEventLine({ event:this.sessionIssue!, identity:this.model.target() + ':' + entry.item.message!.id })
+        AgentEventLine({ event: this.sessionIssue ?? EMPTY_AGENT_EVENT, identity: this.model.target() + ':' + entry.item.message!.id })
       } else if (entry.item.message!.event) {
         if (entry.item.message!.event!.kind === 'model_change') {
           Row({space:8}) {
@@ -3821,16 +3848,16 @@ export struct Conversation {
     if (this.sessionDiagnostics !== null || this.userTurnCount >= 2) {
       Row({ space: Tokens.spaceS }) {
         if (this.sessionDiagnostics !== null) {
-          Text(this.sessionDiagnostics!.compactLabel)
+          Text(this.sessionDiagnostics?.compactLabel ?? '')
             .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('label'))
             .maxFontScale(Tokens.typeMaxScale('label'))
             .fontFeature(Tokens.tabularNumerals)
             .fontWeight(FontWeight.Medium)
             .fontColor(
-              this.sessionDiagnostics!.tier === 'danger'
+              this.sessionDiagnostics?.tier === 'danger'
                 ? Colors.danger
-                : this.sessionDiagnostics!.tier === 'warn'
+                : this.sessionDiagnostics?.tier === 'warn'
                   ? Colors.working
                   : Colors.secondary
             )
