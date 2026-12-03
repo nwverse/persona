@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -83,6 +84,9 @@ func (s *Service) logicalHistoryCall(ctx context.Context, st logicalConversation
 	}
 	if method == DeviceAssistantHandoff {
 		p.Turns, p.LazyImages = 6, true
+		if p.SkipBackground {
+			p.Turns = 10 // the page's most: the background rounds left out make room for the owner's
+		}
 		page, err := s.logicalHistoryPage(ctx, st, c, p)
 		if err != nil {
 			return nil, err
@@ -102,12 +106,17 @@ func (s *Service) logicalHistoryCall(ctx context.Context, st logicalConversation
 				}
 			}
 		}
+		var rounds prompts.BackgroundRounds
 		for _, it := range page.Items {
+			background := rounds.In(it)
 			if it.Kind != proto.KindText || (it.Role != "user" && it.Role != "assistant") {
 				continue
 			}
 			if it.Stored != nil && !it.Stored.Complete {
 				h.Partial = true
+				continue
+			}
+			if p.SkipBackground && background {
 				continue
 			}
 			text := strings.TrimSpace(transcript.StripInjected(it.Text))
@@ -308,7 +317,8 @@ func (s *Service) logicalHistoryPage(ctx context.Context, st logicalConversation
 		segMeta := &historyPageMeta{}
 		segCtx := withHistoryPageMeta(ctx, segMeta)
 		if seg.FrozenEnd != nil {
-			segCtx = withoutLiveHistoryRead(segCtx) // retired frozen segments cannot receive new sends; durable history stays authoritative
+			// Retired frozen segments cannot receive new sends or late native exports; keep durable history authoritative.
+			segCtx = context.WithValue(withoutLiveHistoryRead(segCtx), inlineViewSourceKey{}, nil)
 			if seg.State == "retired" && seg.SourceHistory != "" {
 				segCtx = withFrozenSegmentRead(segCtx, seg.SourceHistory, *seg.FrozenEnd)
 			}

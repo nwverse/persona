@@ -28,6 +28,8 @@
   "agy_upgrading": "这台电脑上的 Antigravity 正在完成更新并重启，这次没有启动。请稍等片刻再试。",
   "agy_cold_start_timeout": "这台电脑上的 Antigravity 启动前等待其他任务空闲超时，这次没有启动。请稍后再试。",
   "agy_incompatible": "这台电脑上安装的 Antigravity CLI 版本未通过 Persona 兼容校验，这次没有启动。请更新 Persona，或切回兼容版本的 Antigravity。",
+  "workspace_start_in_flight": "这个工作区里已有另一个任务会话正在启动，这次没有重复启动。请等待当前启动完成。",
+  "workspace_session_active": "这个工作区里已有正在运行的会话，Persona 不会在同一工作区再起第二个。请先继续或停止现有会话。",
   "node_outdated": "这台电脑上的 Persona 服务版本太旧，请先更新。",
   "in_doubt": "无法确认是否送达，请检查结果后再发送。",
   "guide_retry_refused": "电脑上的 Claude Code 在收这条消息时弹出了引导对话框（「{dialog}」），已按 Esc 关掉，但还不能确认首次发送是否已经送达；重试被终端拒绝（{retry_code}）。请先在对话或终端里确认消息是否已送达，再决定要不要重发。",
@@ -209,5 +211,6 @@
   "orca_unsupported": "这个 Orca 对话做不了这件事，什么都没有改。",
   "launcher_incompatible": "该启动器不支持运行此类对话。请在设置 › 模型配置中选择兼容的启动器。",
   "inbox_launcher_unsupported": "收件箱 AI 分身需要兼容的内置启动器（Claude Code、Codex、TRAE CLI 或已验证的内置伴生运行时）。请在设置 › 模型配置 › AI 分身执行中选择。",
+  "traex_assistant_origin": "TRAE CLI 需要确认对话来自助手、定时任务或收件箱。",
   "traex_inbox_only": "TRAE CLI 的后台执行仅支持收件箱 AI 分身。请为这个对话选择其他启动器。"
 }
