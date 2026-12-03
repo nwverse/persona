@@ -5404,6 +5404,7 @@ export interface ConnectorInboxThing {
   meta?: unknown;
   parent?: ConnectorThingParent;
   owner_promise?: ConnectorOwnerPromise;
+  owner_response?: ConnectorOwnerResponse;
 }
 
 /**
@@ -5426,6 +5427,30 @@ export interface ConnectorOwnerPromise {
    * thing's context), whether it is one.
    */
   model?: boolean;
+}
+
+/**
+ * What the owner did in the source after the thread's newest incoming messages, as evidence (docs/assistant/inbox.md
+ * "Handled elsewhere"): a reply (with done replied) or a reaction (on an ordinary thing, no done). The hub asks the
+ * Inbox triage model what it means for an open Needs you item instead of filing it on the report; a hub that does not
+ * know the field ignores it.
+ */
+export interface ConnectorOwnerResponse {
+  /** reply or reaction. */
+  kind: string;
+  /** The owner's reply text, for a reply; the hub keeps the first 1000 characters. */
+  text?: string;
+  /** The reaction type, for a reaction (for example OK). */
+  reaction?: string;
+  /** The message the reply answers or the reaction is on, when known. */
+  on?: string;
+  /** When the owner responded, when known. */
+  at?: string;
+  /**
+   * A stable mark of this response: the hub records it once it files the item, so moving the item back is never
+   * undone by the same response.
+   */
+  position: string;
 }
 
 /**

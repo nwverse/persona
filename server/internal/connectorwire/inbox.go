@@ -92,6 +92,29 @@ type InboxThing struct {
 	// OwnerPromise is an observation from the built-in Lark CLI pilot. The
 	// assistant consumes it before admitting an ordinary Inbox item.
 	OwnerPromise *OwnerPromise `json:"owner_promise,omitempty"`
+	// OwnerResponse is what the user did in the source after the thread's newest incoming messages, reported as
+	// evidence: the hub decides whether it settles the item (docs/assistant/inbox.md "Handled elsewhere"). Optional;
+	// a hub that does not know it behaves as before.
+	OwnerResponse *OwnerResponse `json:"owner_response,omitempty"`
+}
+
+// Kinds of an OwnerResponse.
+const (
+	OwnerResponseReply    = "reply"    // the user wrote the thread's newest messages (with Done: DoneReplied)
+	OwnerResponseReaction = "reaction" // the user has a reaction on one of the unanswered incoming messages (no Done)
+)
+
+// OwnerResponse is the user's own response in the source, as a connector saw it. Kind is OwnerResponseReply or
+// OwnerResponseReaction. Text is a reply's words (the connector may cut them), Reaction the source's key of a reaction
+// ("OK", "THUMBSUP"). On is the message replied or reacted to, when known. Position is the evidence's stable key in the
+// connector's own words (a message position, "reaction:<message>:<key>"): the same response always has the same one.
+type OwnerResponse struct {
+	Kind     string    `json:"kind"`
+	Text     string    `json:"text,omitempty"`
+	Reaction string    `json:"reaction,omitempty"`
+	On       string    `json:"on,omitempty"`
+	At       time.Time `json:"at,omitzero"`
+	Position string    `json:"position"`
 }
 
 // OwnerPromise carries the exact source of a hand-typed follow-up. Request

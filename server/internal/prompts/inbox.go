@@ -85,10 +85,11 @@ type InboxSettledInput struct {
 }
 
 // InboxSettledLine is one message after the event: At as "01-02 15:04" ("" unknown), Mine the owner's own; ReplyTo the
-// message it quotes and Thread the topic it is in (ids as the event's context names its messages), "" none.
+// message it quotes and Thread the topic it is in (ids as the event's context names its messages), "" none. Reaction
+// is the source's key of a reaction the owner put on ReplyTo instead of writing ("OK"); Text is then "".
 type InboxSettledLine struct {
-	At, Sender, Text, ReplyTo, Thread string
-	Mine                              bool
+	At, Sender, Text, ReplyTo, Thread, Reaction string
+	Mine                                        bool
 }
 
 func RenderInboxSettledInput(in InboxSettledInput) string { return render("inbox/settled_input", in) }

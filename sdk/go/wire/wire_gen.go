@@ -5023,9 +5023,10 @@ type ConnectorInboxThing struct {
 	Group *ConnectorThingGroup `json:"group,omitempty"`
 	ID    string               `json:"id,omitempty"`
 	// An event's own state, kept and handed back by the hub as it is.
-	Meta         json.RawMessage        `json:"meta,omitempty"`
-	Parent       *ConnectorThingParent  `json:"parent,omitempty"`
-	OwnerPromise *ConnectorOwnerPromise `json:"owner_promise,omitempty"`
+	Meta          json.RawMessage         `json:"meta,omitempty"`
+	Parent        *ConnectorThingParent   `json:"parent,omitempty"`
+	OwnerPromise  *ConnectorOwnerPromise  `json:"owner_promise,omitempty"`
+	OwnerResponse *ConnectorOwnerResponse `json:"owner_response,omitempty"`
 }
 
 // ConnectorOwnerPromise: A follow-up the owner promised in a reply in a selected Lark group's topic, on a thing of
@@ -5043,6 +5044,26 @@ type ConnectorOwnerPromise struct {
 	// The reply is not an explicit promise: the Inbox triage model decides, from the request (needs request_id and the
 	// thing's context), whether it is one.
 	Model bool `json:"model,omitempty"`
+}
+
+// ConnectorOwnerResponse: what the owner did in the source after the thread's newest incoming messages, as evidence
+// (docs/assistant/inbox.md "Handled elsewhere"): a reply (with done replied) or a reaction (on an ordinary thing, no
+// done). The hub asks the Inbox triage model what it means for an open Needs you item instead of filing it on the
+// report; a hub that does not know the field ignores it.
+type ConnectorOwnerResponse struct {
+	// reply or reaction.
+	Kind string `json:"kind"`
+	// The owner's reply text, for a reply; the hub keeps the first 1000 characters.
+	Text string `json:"text,omitempty"`
+	// The reaction type, for a reaction (for example OK).
+	Reaction string `json:"reaction,omitempty"`
+	// The message the reply answers or the reaction is on, when known.
+	On string `json:"on,omitempty"`
+	// When the owner responded, when known.
+	At time.Time `json:"at,omitzero"`
+	// A stable mark of this response: the hub records it once it files the item, so moving the item back is never undone
+	// by the same response.
+	Position string `json:"position"`
 }
 
 // ConnectorLarkChatID: A Lark group chat's ID.
@@ -10690,6 +10711,7 @@ var newDef = map[string]func() any{
 	"ConnectorCollectResult":         func() any { return new(ConnectorCollectResult) },
 	"ConnectorInboxThing":            func() any { return new(ConnectorInboxThing) },
 	"ConnectorOwnerPromise":          func() any { return new(ConnectorOwnerPromise) },
+	"ConnectorOwnerResponse":         func() any { return new(ConnectorOwnerResponse) },
 	"ConnectorTag":                   func() any { return new(ConnectorTag) },
 	"ConnectorThingExtra":            func() any { return new(ConnectorThingExtra) },
 	"ConnectorThingGroup":            func() any { return new(ConnectorThingGroup) },
