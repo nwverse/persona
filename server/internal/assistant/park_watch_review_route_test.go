@@ -311,7 +311,7 @@ func TestParkWatchReviewableIsOnlyAPlainQuery(t *testing.T) {
 		"curl -XPOST https://hooks.example.com/deploy status", "curl -dstate=closed https://api.example.com/issues/1 list",
 		"wget status", "tar -xf a.tar status", "unlink status", "pkill status", "kubectl get pods -oREADME.md",
 		"kubectl delete pods app", "gh pr merge 42", "gh pr checks 42 --watch", "git log -5", "docker logs -f app",
-		"systemctl restart app", "env git status"} {
+		"systemctl restart app", "env git status", "systemctl show app -p Environment", "docker inspect db"} {
 		if parkWatchReviewable(command) {
 			t.Errorf("%q must stay the owner's", command)
 		}

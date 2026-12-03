@@ -74,9 +74,10 @@ var parkWatchQueries = map[string]parkWatchQuery{
 		options: []string{"--oneline", "-n", "--max-count", "--porcelain", "--short", "--stat", "--name-only",
 			"--name-status", "--no-patch", "--no-decorate", "--exit-code", "--quiet", "--heads", "--tags", "--refs",
 			"--abbrev-ref", "--verify", "--always"}},
-	"systemctl": {subcommands: [][]string{{"status"}, {"is-active"}, {"is-failed"}, {"show"}},
-		options: []string{"--user", "--no-pager", "--property", "-p"}},
-	"docker": {subcommands: [][]string{{"ps"}, {"inspect"}, {"logs"}, {"images"}},
+	// No `systemctl show` or `docker inspect`: they print environments, which watches never read (/proc/*/environ).
+	"systemctl": {subcommands: [][]string{{"status"}, {"is-active"}, {"is-failed"}},
+		options: []string{"--user", "--no-pager"}},
+	"docker": {subcommands: [][]string{{"ps"}, {"logs"}, {"images"}},
 		options: []string{"-a", "--all", "--filter", "--tail", "-n", "--since", "-q", "--quiet", "--no-trunc"}},
 }
 
