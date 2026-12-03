@@ -9,6 +9,8 @@
   "persona_settings": "Persona settings change",
   "external_sources_write": "Inbox routing change",
   "subscription_save": "Subscription change",
+  "schedule_routine": "Scheduled task",
+  "schedule_followup": "Scheduled follow-up",
   "agent_send": "Message to an agent",
   "agent_start": "New agent",
   "task_plan": "Task plan",

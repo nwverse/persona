@@ -153,7 +153,8 @@ func TestHealthSpaceTasksAndRefusals(t *testing.T) {
 	if out, isErr := spaceTool(t, s, "sleep-000-0000", "schedule_followup", `{"at":"1h","prompt":"看看昨晚睡得怎么样","new_conversation":true}`); isErr {
 		t.Fatalf("schedule_followup: %s", out)
 	}
-	if out, isErr := spaceTool(t, s, "sleep-000-0000", "schedule_routine", `{"title":"睡眠周报","prompt":"总结这周睡眠","time":"09:00"}`); isErr {
+	attestScheduleOwner(t, s, "server", "sleep-000-0000")
+	if out, isErr := spaceTool(t, s, "sleep-000-0000", "schedule_routine", `{"title":"睡眠周报","prompt":"总结这周睡眠","time":"09:00","user_requested":true}`); isErr {
 		t.Fatalf("schedule_routine: %s", out)
 	}
 	if out, isErr := spaceTool(t, s, "work-0000-0000", "schedule_followup", `{"at":"1h","prompt":"看看 CI","new_conversation":true}`); isErr {
@@ -256,10 +257,12 @@ func TestHealthSpaceOutbound(t *testing.T) {
 		t.Fatalf("declined agent_start: %s, starts %v", out, f.starts)
 	}
 
-	if _, isErr := spaceTool(t, s, "sleep-000-0000", "schedule_routine", `{"title":"睡眠周报","prompt":"总结这周睡眠","time":"09:00"}`); isErr {
+	attestScheduleOwner(t, s, "server", "sleep-000-0000")
+	if _, isErr := spaceTool(t, s, "sleep-000-0000", "schedule_routine", `{"title":"睡眠周报","prompt":"总结这周睡眠","time":"09:00","user_requested":true}`); isErr {
 		t.Fatal("health routine")
 	}
-	if _, isErr := spaceTool(t, s, "work-0000-0000", "schedule_routine", `{"title":"CI 日报","prompt":"总结 CI","time":"10:00"}`); isErr {
+	attestScheduleOwner(t, s, "server", "work-0000-0000")
+	if _, isErr := spaceTool(t, s, "work-0000-0000", "schedule_routine", `{"title":"CI 日报","prompt":"总结 CI","time":"10:00","user_requested":true}`); isErr {
 		t.Fatal("assistant routine")
 	}
 	var healthID, ownID string
