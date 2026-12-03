@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { readdirSync, readFileSync } from 'node:fs';
 import { testFixture } from './support/test-resources.mjs';
+import { phoneSettingsSearchCatalog } from '../entry/src/main/ets/core/PhoneSettingsNavigation.ts';
 import {
   buildMemoryCardPatch,
   buildMemoryDreamingPayload,
@@ -343,4 +344,46 @@ test('MemoryDreamingCard, AdminWorkspacePage, KnowledgeWorkspacePage, and Index 
 
   assert.match(index, /onOpenMemory:/);
   assert.match(index, /onOpenPage:/);
+});
+
+test('SettingsDirectory search returns memory and urgent_calls without duplicate entries', () => {
+  const directory = readFileSync(new URL('../entry/src/main/ets/components/SettingsDirectory.ets', import.meta.url), 'utf8');
+  const catalog = directory.slice(directory.indexOf('const AGENT_OPTIONS:'), directory.indexOf('function languageName('));
+  const labels = directory.slice(directory.indexOf('function settingLabel('), directory.indexOf('@ComponentV2'));
+  const appear = directory.slice(directory.indexOf('  aboutToAppear():'), directory.indexOf('  aboutToDisappear():'));
+  const lookup = directory.slice(directory.indexOf('  @Computed get results()'), directory.indexOf('  @Builder managerMenu('))
+    .replace('@Computed ', '');
+
+  const loadStrings = (file) => JSON.parse(readFileSync(new URL(`../entry/src/main/resources/zh_CN/element/${file}`, import.meta.url), 'utf8')).string;
+  const strings = new Map([
+    ...loadStrings('string.json').map(e => [e.name, e.value]),
+    ...loadStrings('memory_dreaming.json').map(e => [e.name, e.value]),
+    ...loadStrings('urgent_triage.json').map(e => [e.name, e.value])
+  ]);
+
+  const Search = new Function(
+    'tr', 'phoneSettingsSearchCatalog', 'canIUse',
+    stripTypeScriptTypes(catalog + labels + ' class Search {' + appear + lookup + '}') + ';return Search'
+  )(key => strings.get(key) || key, phoneSettingsSearchCatalog, () => true);
+
+  const page = new Search();
+  Object.assign(page, {
+    initialQuery: '',
+    label: id => (id === 'memory' ? 'admin_memory' : id),
+    subtitle: () => '',
+    meeting: { open() {} },
+    readHubStatus() {},
+    field: { stopEditing() {} },
+    onOpen: () => {}
+  });
+  page.aboutToAppear();
+
+  for (const q of ['memory', '记忆', '记忆 偏好']) {
+    page.query = q;
+    const hits = page.results.filter(id => id === 'memory');
+    assert.equal(hits.length, 1, `expected single memory hit for query "${q}", got ${JSON.stringify(page.results)}`);
+  }
+
+  page.query = '加急来电';
+  assert.deepEqual(page.results.filter(id => id === 'urgent_calls'), ['urgent_calls']);
 });

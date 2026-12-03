@@ -1,13 +1,13 @@
 import {
   addUrgentRule,
   clockToMinutes,
+  collapsedRuleLength,
   minutesToClock,
   missingBuiltinRuleIds,
   normalizeRuleText,
   parseUrgentCallSettingsAnswer,
   removeUrgentRule,
   restoreBuiltinRules,
-  runeLength,
   serializeUrgentCallSettings,
   updateUrgentRule,
   URGENT_CAP_MAX,
@@ -350,12 +350,12 @@ export struct UrgentCallSettingsPage {
             .minFontScale(Tokens.typeMinScale('caption'))
             .maxFontScale(Tokens.typeMaxScale('caption'))
             .fontColor(Colors.secondary)
-          Text(String(runeLength(normalizeRuleText(this.ruleDraft))) + ' / ' + String(URGENT_RULE_TEXT_MAX))
+          Text(String(collapsedRuleLength(this.ruleDraft)) + ' / ' + String(URGENT_RULE_TEXT_MAX))
             .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('label'))
             .maxFontScale(Tokens.typeMaxScale('label'))
             .fontFeature(Tokens.tabularNumerals)
-            .fontColor(runeLength(normalizeRuleText(this.ruleDraft)) > URGENT_RULE_TEXT_MAX ? Colors.danger : Colors.secondary)
+            .fontColor(collapsedRuleLength(this.ruleDraft) > URGENT_RULE_TEXT_MAX ? Colors.danger : Colors.secondary)
         }.width('100%').alignItems(VerticalAlign.Top)
       }.padding({ left: Tokens.page, right: Tokens.page, bottom: Tokens.page })
     }

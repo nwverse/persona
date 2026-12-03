@@ -556,7 +556,7 @@ export class ManagementModel {
 
   async setTriage(model: ClientModel, switches: Record<string, Object>): Promise<boolean> {
     if (!this.active(model, this.generation, this.scope)) return false;
-    if (this.saving || this.page !== 'triage' || this.triageUnsupported) return false;
+    if (this.saving || this.page !== 'triage' || this.triageUnsupported || Object.keys(this.data).length === 0) return false;
     const generation = this.generation, scope = this.scope;
     const before = this.data;
     this.data = switches;

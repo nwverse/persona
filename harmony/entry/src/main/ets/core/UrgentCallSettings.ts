@@ -82,6 +82,15 @@ export function runeLength(value: string): number {
 }
 
 /**
+ * Returns the whitespace-collapsed Unicode scalar length before 200-char clipping,
+ * so editors can highlight over-limit drafts accurately.
+ */
+export function collapsedRuleLength(text: string): number {
+  const collapsed = text.trim().replace(/\s+/g, ' ');
+  return runeLength(collapsed);
+}
+
+/**
  * Normalizes an urgent-call rule text: collapses whitespace runs into single spaces, trims,
  * and caps to `URGENT_RULE_TEXT_MAX` Unicode code points.
  */

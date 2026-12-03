@@ -20,7 +20,7 @@ import { toastCenter } from '../models/ToastCenter';
 import { SavedPromptsSheet } from './SavedPromptsSheet';
 
 const AGENT_OPTIONS:string[] = ['phone_agent_folders','phone_claude_config','phone_codex_config','phone_agy_config','triage'];
-const LOCAL_SEARCH_ROUTES:string[] = ['phone_agent_folders','launchers','engine','schedules','privacy','memory','ssh','node_update','ledger','diagnostics'];
+const LOCAL_SEARCH_ROUTES:string[] = ['phone_agent_folders','launchers','engine','schedules','privacy','ssh','node_update','ledger','diagnostics'];
 const LANGUAGES:string[] = ['default','zh-CN','en-US','ja-JP'];
 
 function languageName(tag:string):string {
@@ -275,7 +275,7 @@ export struct SettingsDirectory {
       const terms = [settingLabel(id,this.label),aliases].join(' ').toLocaleLowerCase();
       return words.every((word:string) => terms.includes(word));
     });
-    return listed.concat(LOCAL_SEARCH_ROUTES.filter((id:string)=>settingLabel(id,this.label).toLocaleLowerCase()===query));
+    return listed.concat(LOCAL_SEARCH_ROUTES.filter((id:string)=>!listed.includes(id) && settingLabel(id,this.label).toLocaleLowerCase()===query));
   }
   private rows(group:string):string[] {
     const screens=this.model.machines.some((machine:ResourceRow):boolean=>{

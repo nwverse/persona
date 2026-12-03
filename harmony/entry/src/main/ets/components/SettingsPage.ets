@@ -474,6 +474,7 @@ export struct SettingsPage {
     return this.canPairComputer() && this.pairingOwnerScope === this.machineOwner?.scope() && this.management.canRenewPairing();
   }
   private async saveTriage(key: TriageSwitchKey, value: boolean): Promise<void> {
+    if (Object.keys(this.management.data).length === 0 || this.management.triageUnsupported) return;
     const sw = parseTriageSwitches(this.management.data);
     if (!canToggleTriageSwitch(sw, key, this.management.saving) || sw[key] === value) return;
     await this.management.setTriage(this.model, serializeTriageSwitches(applyTriageSwitch(sw, key, value)));
@@ -1417,7 +1418,7 @@ export struct SettingsPage {
             .shadow(PhoneStyle.cardElevation(this.env.dark))
             .id('triage.unsupported')
         }
-      } else if (Object.keys(this.management.data).length > 0 || !this.management.loading) {
+      } else if (Object.keys(this.management.data).length > 0) {
         // Section 1: Session Triage + Triage Model
         ListItem() {
           Column({ space: Tokens.gap }) {
@@ -1568,11 +1569,26 @@ export struct SettingsPage {
       }
 
       if (this.management.error) ListItem() {
-        Text(trError(this.management.error))
-          .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('secondary'))
-          .maxFontScale(Tokens.typeMaxScale('secondary'))
-          .fontColor($r('app.color.persona_danger')).padding(Tokens.inset)
+        Column({ space: Tokens.gap }) {
+          Text(trError(this.management.error))
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor($r('app.color.persona_danger'))
+            .width('100%')
+          if (Object.keys(this.management.data).length === 0) {
+            Button(tr('retry'), { buttonStyle: ButtonStyleMode.TEXTUAL })
+              .constraintSize({ minHeight: Tokens.controlBar })
+              .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+              .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+              .onClick(() => { Haptics.tap(); this.loadSettingsPage(); })
+              .id('triage.retry')
+          }
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+        .padding(Tokens.inset)
       }
     }.width('100%').height('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.inset, bottom: 24 }).backgroundColor(Colors.grouped)
   }

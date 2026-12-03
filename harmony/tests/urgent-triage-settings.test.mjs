@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import {
   addUrgentRule,
   BUILTIN_URGENT_RULE_IDS,
+  collapsedRuleLength,
   isValidClockHHMM,
   isValidQuietHours,
   missingBuiltinRuleIds,
@@ -160,6 +161,7 @@ test('UrgentCallSettings constants, parsing, serialization, rule ops, and valida
   assert.equal(isValidQuietHours({ start: '23:00', end: '23:00' }), false);
 
   // Text normalization & validation
+  assert.equal(collapsedRuleLength('  ' + 'a'.repeat(205) + '  '), 205);
   assert.equal(Array.from(normalizeRuleText('a'.repeat(250))).length, 200);
   assert.equal(validateUrgentCallSettings(removed).valid, true);
   assert.equal(validateUrgentCallSettings({ ...removed, daily_cap: 11 }).valid, false);
@@ -264,6 +266,21 @@ test('ManagementModel handles 404 triageUnsupported and optimistic setTriage rol
   assert.equal(await liveHub.setTriage(client, { enabled: true, decide: false, auto_continue: false, wake: false, reply_reminder: false }), true);
   assert.equal(liveHub.data.enabled, true);
   assert.equal(liveHub.data.reply_reminder, false);
+
+  // Failed GET leaves data empty and refuses PUT so hub settings are never clobbered
+  const failedGet = new ManagementModel();
+  let putCalled = false;
+  const failedClient = makeModel(async (path, method = 'GET') => {
+    if (path === '/api/v1/agents/triage' && method === 'GET') throw new HttpFailure(503, 'offline');
+    if (method === 'PUT') putCalled = true;
+    return {};
+  });
+  await failedGet.load('triage', failedClient);
+  assert.equal(failedGet.triageUnsupported, false);
+  assert.equal(failedGet.error, 'failed');
+  assert.deepEqual(Object.keys(failedGet.data), []);
+  assert.equal(await failedGet.setTriage(failedClient, { enabled: true }), false);
+  assert.equal(putCalled, false);
 });
 
 test('DemoRepository supports /api/v1/assistant/urgent-call*, /test, and /api/v1/agents/triage', async () => {
@@ -330,16 +347,19 @@ test('UrgentCallSettingsPage, TriageExampleCard, SettingsPage, SettingsDirectory
   }
   assert.match(urgentPage, /showTimePickerDialog/);
   assert.match(urgentPage, /Tokens\.tabularNumerals/);
+  assert.match(urgentPage, /collapsedRuleLength\(this\.ruleDraft\) > URGENT_RULE_TEXT_MAX/);
 
   assert.match(exampleCard, /id\('triage\.example\.' \+ this\.kind\)/);
   for (const id of [
     'settings.notifications.urgent_calls', 'triage.enabled', 'triage.model',
     'triage.decide', 'triage.auto_continue', 'triage.wake',
     'triage.closeout', 'triage.closeout_ask', 'triage.reply_reminder',
-    'triage.unsupported'
+    'triage.unsupported', 'triage.retry'
   ]) {
     assert.ok(settingsPage.includes(`'${id}'`) || settingsPage.includes("id('triage.' + key)"), `missing triage/notification selector ${id}`);
   }
+  assert.match(settingsPage, /if \(Object\.keys\(this\.management\.data\)\.length === 0 \|\| this\.management\.triageUnsupported\) return;/);
+  assert.match(settingsPage, /else if \(Object\.keys\(this\.management\.data\)\.length > 0\)/);
   assert.match(settingsPage, /else if \(this\.page === 'urgent_calls'\) UrgentCallSettingsPage/);
   assert.match(index, /urgent_calls/);
 });
