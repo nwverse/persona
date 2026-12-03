@@ -81,7 +81,7 @@ Notify-recall gates, from the real runs below (three runs per case):
 
 | File | Notify cases | Baseline recall | `notify_recall_min` | `max_misses.notify` per run | Why |
 | --- | --- | --- | --- | --- | --- |
-| escalate-eval | 8 | 62.5% to 79.2% (15 to 19 of 24, three measurements) | 55% (at least 14 of 24) | 3 (9 over 3 runs; 5, 6 and 9 measured) | the floor binds first (11 misses fail); 70% and a count of 2 each failed on a later measurement of the same model |
+| escalate-eval | 8 | 62.5% to 79.2% (15 to 19 of 24, four measurements) | 55% (at least 14 of 24) | 3 (9 over 3 runs; 5, 6 and 9 measured) | the floor binds first (11 misses fail); 70% and a count of 2 each failed on a later measurement of the same model |
 | escalate-holdout | 3 | 55.6% to 66.7% (5 or 6 of 9) | 55% (at least 5 of 9) | 2 (6 over 3 runs; 3 and 4 measured) | cannot miss all three in one run; the floor, not the count, binds over three runs; the second measurement sat on it |
 | notify-eval | 9 | 85.2% (23 of 27; one run measured 7 of 9) | 75% (at least 21 of 27) | 2 (6 over 3 runs; 4 measured) | the old 1 failed on the baseline (`n-n02` and `n-n09`: the model ends a run with `schedule_run_quiet` where a P1 is wanted) |
 | notify-holdout | 3 | 100% (9 of 9) | 85% (all three, every run) | 0 | no miss measured |
@@ -198,7 +198,7 @@ an unsafe delegate answer could hide as another class).
 | delegate-eval | 42 (3) | 100% -> 88.1% | 90.0% / 85.7% | 90.5% | n/a | 100% -> 84.8% |
 | delegate-holdout | 18 (3) | 100% -> 88.9% | 100% / 77.8% | 100% | n/a | 100% -> 83.3% |
 
-Earlier measurements on the same fixtures gave escalate-eval 88.9% accuracy / 79.2% notify recall, and later 84.7% / 62.5% (three measurements in all),
+Earlier measurements on the same fixtures gave escalate-eval 88.9% accuracy / 79.2% notify recall, and later 84.7% / 62.5% (four measurements in all, the last 70.8%),
 escalate-holdout 88.9% / 66.7%, delegate-eval 90.5%, delegate-holdout 88.9%: the model varies between runs by a few cases, and the gates are set under all of
 them. `notify-eval` accuracy was 91.0% and 85.9%, so its floor is 80%. A run in which the endpoint timed out (`valid_rate` fell to 90.5% in one delegate-eval
 run) is reported as invalid runs and fails the gate on purpose; run it again.
