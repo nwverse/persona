@@ -321,6 +321,7 @@ func (v *Supervision) clone() *Supervision {
 	}
 	if v.AutoReview != nil {
 		a := *v.AutoReview
+		a.OtherRepos = slices.Clone(v.AutoReview.OtherRepos)
 		out.AutoReview = &a
 	}
 	if v.Waits != nil {
