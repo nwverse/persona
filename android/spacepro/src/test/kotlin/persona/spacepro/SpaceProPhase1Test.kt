@@ -9,7 +9,11 @@ import org.junit.Test
 import persona.core.contracts.Machine
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.TerminalSize
+import persona.spacepro.state.DemoTerminalInput
 import persona.spacepro.state.DetachedWindowBinding
+import persona.spacepro.state.SpatialAppController
+import persona.spacepro.state.TerminalPanelRole
+import persona.spacepro.state.TerminalViewportArbiter
 import persona.spacepro.state.RemoteScreenCredentials
 import persona.spacepro.state.RemoteScreenTarget
 import persona.spacepro.state.RemoteScreenTargets
@@ -229,6 +233,159 @@ class SpaceProPhase1Test {
         assertNull(TerminalKeyMapper.map(TerminalKeyMapper.KEYCODE_CTRL_LEFT, 0, true, false, false))
         assertNull(TerminalKeyMapper.map(999, 0, false, false, false))
         assertNull(TerminalKeyMapper.map(999, 0x07, false, false, false))
+    }
+
+    // endregion
+
+    // region Two panels of one session (review P2)
+
+    private val sessionKey = SessionKey("mac-a", "s-1")
+    private val inspectorSize = TerminalSize(40, 20)
+    private val detachedSize = TerminalSize(100, 30)
+
+    @Test
+    fun popOutWindowDrivesTheSizeAndTheInspectorFollows() {
+        val arbiter = TerminalViewportArbiter()
+        val first = arbiter.report(sessionKey, TerminalPanelRole.Inspector, inspectorSize)
+        assertTrue(first.isDriver)
+        assertEquals(inspectorSize, first.effective)
+
+        val popped = arbiter.report(sessionKey, TerminalPanelRole.Detached, detachedSize)
+        assertTrue(popped.isDriver)
+        assertTrue(popped.changed)
+        assertEquals(detachedSize, popped.effective)
+
+        // The inspector re-measuring (or redrawing after a frame) never takes the size back.
+        repeat(5) {
+            val again = arbiter.report(sessionKey, TerminalPanelRole.Inspector, TerminalSize(40 + it, 20))
+            assertFalse(again.isDriver)
+            assertFalse(again.changed)
+            assertEquals(detachedSize, again.effective)
+        }
+        assertEquals(TerminalPanelRole.Detached, arbiter.driver(sessionKey))
+    }
+
+    @Test
+    fun closingThePopOutHandsTheSizeBack() {
+        val arbiter = TerminalViewportArbiter()
+        arbiter.report(sessionKey, TerminalPanelRole.Inspector, inspectorSize)
+        arbiter.report(sessionKey, TerminalPanelRole.Detached, detachedSize)
+        val released = arbiter.release(sessionKey, TerminalPanelRole.Detached)
+        assertTrue(released.changed)
+        assertEquals(inspectorSize, released.effective)
+
+        val gone = arbiter.release(sessionKey, TerminalPanelRole.Inspector)
+        assertFalse(gone.changed)
+        assertNull(gone.effective)
+        assertNull(arbiter.driver(sessionKey))
+    }
+
+    @Test
+    fun releasingANonDrivingPanelChangesNothing() {
+        val arbiter = TerminalViewportArbiter()
+        arbiter.report(sessionKey, TerminalPanelRole.Inspector, inspectorSize)
+        arbiter.report(sessionKey, TerminalPanelRole.Detached, detachedSize)
+        val released = arbiter.release(sessionKey, TerminalPanelRole.Inspector)
+        assertFalse(released.changed)
+        assertEquals(detachedSize, released.effective)
+    }
+
+    @Test
+    fun sessionsAreArbitratedIndependently() {
+        val arbiter = TerminalViewportArbiter()
+        val other = SessionKey("mac-a", "s-2")
+        arbiter.report(sessionKey, TerminalPanelRole.Detached, detachedSize)
+        val inspectorOther = arbiter.report(other, TerminalPanelRole.Inspector, inspectorSize)
+        assertTrue(inspectorOther.isDriver)
+        assertEquals(inspectorSize, arbiter.effective(other))
+        assertEquals(detachedSize, arbiter.effective(sessionKey))
+    }
+
+    @Test
+    fun twoVisiblePanelsDoNotResizeBackAndForth() {
+        val controller = SpatialAppController()
+        // Demo terminal (no hub): a typed key draws the session's grid at its current size.
+        controller.sendTerminalKeys(sessionKey, listOf("enter"))
+        fun cols() = controller.state.value.terminalSnapshots.getValue(sessionKey).cols
+
+        controller.setTerminalViewport(sessionKey, TerminalPanelRole.Inspector, inspectorSize)
+        assertEquals(40, cols())
+        controller.setTerminalViewport(sessionKey, TerminalPanelRole.Detached, detachedSize)
+        assertEquals(100, cols())
+
+        // Both panels keep reporting their own size, as their LaunchedEffects do after every redraw.
+        val seen = mutableListOf<Int>()
+        repeat(6) {
+            controller.setTerminalViewport(sessionKey, TerminalPanelRole.Inspector, inspectorSize)
+            seen += cols()
+            controller.setTerminalViewport(sessionKey, TerminalPanelRole.Detached, detachedSize)
+            seen += cols()
+        }
+        assertEquals(List(12) { 100 }, seen)
+
+        controller.releaseTerminalViewport(sessionKey, TerminalPanelRole.Detached)
+        assertEquals(40, cols())
+    }
+
+    // endregion
+
+    // region Demo terminal typing (review P3)
+
+    @Test
+    fun demoTextJoinsThePromptLineUntilEnter() {
+        var line = ""
+        val bytes = StringBuilder()
+        for (ch in "ls -la") {
+            val r = DemoTerminalInput.apply(line, emptyList(), ch.toString())
+            bytes.append(r.bytes)
+            line = r.line
+        }
+        assertEquals("ls -la", bytes.toString())
+        assertEquals("ls -la", line)
+        val submitted = DemoTerminalInput.apply(line, listOf("enter"), "")
+        assertEquals("\r\n${DemoTerminalInput.QUEUED}\r\n${DemoTerminalInput.PROMPT}", submitted.bytes)
+        assertEquals("", submitted.line)
+    }
+
+    @Test
+    fun demoEnterOnAnEmptyLineOnlyStartsANewPrompt() {
+        assertEquals(DemoTerminalInput.Result("\r\n$ ", ""), DemoTerminalInput.apply("", listOf("enter"), ""))
+    }
+
+    @Test
+    fun demoTextWithEnterSubmitsInOneRequest() {
+        // The command field sends its text and Enter together.
+        val r = DemoTerminalInput.apply("", listOf("enter"), "git status")
+        assertEquals("git status\r\n${DemoTerminalInput.QUEUED}\r\n$ ", r.bytes)
+        assertEquals("", r.line)
+        val newline = DemoTerminalInput.apply("", emptyList(), "pwd\nls")
+        assertEquals("pwd\r\n${DemoTerminalInput.QUEUED}\r\n$ ls", newline.bytes)
+        assertEquals("ls", newline.line)
+    }
+
+    @Test
+    fun demoBackspaceAndCtrlCEditTheLine() {
+        val back = DemoTerminalInput.apply("lsx", listOf("backspace"), "")
+        assertEquals("\b \b", back.bytes)
+        assertEquals("ls", back.line)
+        assertEquals(DemoTerminalInput.Result("", ""), DemoTerminalInput.apply("", listOf("backspace"), ""))
+        assertEquals(DemoTerminalInput.Result("^C\r\n$ ", ""), DemoTerminalInput.apply("rm", listOf("ctrl+c"), ""))
+        assertEquals(DemoTerminalInput.Result("", "rm"), DemoTerminalInput.apply("rm", listOf("f5"), ""))
+    }
+
+    @Test
+    fun demoKeyboardTypingStaysOnOnePromptLine() {
+        val controller = SpatialAppController()
+        for (ch in "ls") controller.sendTerminalKeys(sessionKey, emptyList(), ch.toString())
+        val typed = controller.state.value.terminalSnapshots.getValue(sessionKey).lines.map(String::trimEnd)
+        assertTrue(typed.toString(), typed.contains("$ ls"))
+        assertFalse(typed.toString(), typed.any { it == "$ l" || it == "$ s" })
+        assertEquals(1, typed.count { it.startsWith("$ ") && it != "$ " && it.contains("ls") })
+
+        controller.sendTerminalKeys(sessionKey, listOf("enter"))
+        val submitted = controller.state.value.terminalSnapshots.getValue(sessionKey).lines.map(String::trimEnd)
+        assertTrue(submitted.toString(), submitted.contains(DemoTerminalInput.QUEUED))
+        assertEquals("$", submitted.last { it.isNotBlank() })
     }
 
     // endregion

@@ -211,6 +211,7 @@ private fun CockpitContent(
                     onPopOutAgent = { key -> controller.popOutAgentWindow(context, key) },
                     onSendTerminalKeys = controller::sendTerminalKeys,
                     onTerminalViewport = controller::setTerminalViewport,
+                    onTerminalPanelGone = controller::releaseTerminalViewport,
                     onUpdateDraft = controller::updateDraft,
                     onSendMessage = controller::sendMessage,
                     onToggleToolGroup = controller::toggleToolGroupExpanded,

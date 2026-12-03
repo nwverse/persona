@@ -24,6 +24,7 @@ import persona.core.contracts.SessionKey
 import persona.spacepro.R
 import persona.spacepro.state.DetachedWindowBinding
 import persona.spacepro.state.SpatialAppController
+import persona.spacepro.state.TerminalPanelRole
 
 /**
  * Independent pop-out spatial WindowContainer (`persona_agent_window`) for a single live Agent:
@@ -123,9 +124,11 @@ fun DetachedAgentWindow(
             Box(modifier = Modifier.weight(0.95f).fillMaxHeight()) {
                 LiveTerminalPanel(
                     sessionKey = session.key,
+                    role = TerminalPanelRole.Detached,
                     state = state,
                     onSendTerminalKeys = controller::sendTerminalKeys,
                     onTerminalViewport = controller::setTerminalViewport,
+                    onTerminalPanelGone = controller::releaseTerminalViewport,
                 )
             }
         }

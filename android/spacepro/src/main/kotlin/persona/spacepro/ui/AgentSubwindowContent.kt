@@ -3,6 +3,7 @@ package persona.spacepro.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -14,6 +15,7 @@ import androidx.compose.ui.platform.LocalDensity
 import kotlinx.coroutines.delay
 import persona.core.contracts.api.TerminalSize
 import persona.spacepro.state.TerminalGeometry
+import persona.spacepro.state.TerminalPanelRole
 import persona.spacepro.state.TerminalKeyMapper
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -78,7 +80,8 @@ fun CompanionSubwindowContent(
     onSwitchTab: (SubwindowTab) -> Unit,
     onPopOutAgent: (SessionKey) -> Unit,
     onSendTerminalKeys: (SessionKey, List<String>, String) -> Unit,
-    onTerminalViewport: (SessionKey, TerminalSize) -> Unit = { _, _ -> },
+    onTerminalViewport: (SessionKey, TerminalPanelRole, TerminalSize) -> Unit = { _, _, _ -> },
+    onTerminalPanelGone: (SessionKey, TerminalPanelRole) -> Unit = { _, _ -> },
     onUpdateDraft: (SessionKey, String) -> Unit,
     onSendMessage: (SessionKey, String) -> Unit,
     onToggleToolGroup: (String) -> Unit,
@@ -132,6 +135,7 @@ fun CompanionSubwindowContent(
                 onSwitchTab = onSwitchTab,
                 onSendTerminalKeys = onSendTerminalKeys,
                 onTerminalViewport = onTerminalViewport,
+                onTerminalPanelGone = onTerminalPanelGone,
                 onUpdateDraft = onUpdateDraft,
                 onSendMessage = onSendMessage,
                 onToggleToolGroup = onToggleToolGroup,
@@ -159,7 +163,8 @@ private fun ColumnScope.AgentInspectorSubwindow(
     mode: SubwindowMode.AgentInspector,
     onSwitchTab: (SubwindowTab) -> Unit,
     onSendTerminalKeys: (SessionKey, List<String>, String) -> Unit,
-    onTerminalViewport: (SessionKey, TerminalSize) -> Unit = { _, _ -> },
+    onTerminalViewport: (SessionKey, TerminalPanelRole, TerminalSize) -> Unit = { _, _, _ -> },
+    onTerminalPanelGone: (SessionKey, TerminalPanelRole) -> Unit = { _, _ -> },
     onUpdateDraft: (SessionKey, String) -> Unit,
     onSendMessage: (SessionKey, String) -> Unit,
     onToggleToolGroup: (String) -> Unit,
@@ -194,9 +199,11 @@ private fun ColumnScope.AgentInspectorSubwindow(
         when (mode.tab) {
             SubwindowTab.Terminal -> LiveTerminalPanel(
                 sessionKey = mode.sessionKey,
+                role = TerminalPanelRole.Inspector,
                 state = state,
                 onSendTerminalKeys = onSendTerminalKeys,
                 onTerminalViewport = onTerminalViewport,
+                onTerminalPanelGone = onTerminalPanelGone,
             )
             SubwindowTab.Chat -> if (session != null) {
                 ConversationPane(
@@ -248,9 +255,11 @@ private const val TerminalResizeDebounceMs = 150L
 @Composable
 fun LiveTerminalPanel(
     sessionKey: SessionKey,
+    role: TerminalPanelRole,
     state: SpatialUiState,
     onSendTerminalKeys: (SessionKey, List<String>, String) -> Unit,
-    onTerminalViewport: (SessionKey, TerminalSize) -> Unit = { _, _ -> },
+    onTerminalViewport: (SessionKey, TerminalPanelRole, TerminalSize) -> Unit = { _, _, _ -> },
+    onTerminalPanelGone: (SessionKey, TerminalPanelRole) -> Unit = { _, _ -> },
 ) {
     val snapshot = state.terminalSnapshots[sessionKey]
     var cmdInput by remember(sessionKey) { mutableStateOf("") }
@@ -262,7 +271,11 @@ fun LiveTerminalPanel(
         val size = fitted ?: return@LaunchedEffect
         // Debounce: a window being dragged to a new size settles before the hub resizes the terminal.
         delay(TerminalResizeDebounceMs)
-        onTerminalViewport(sessionKey, size)
+        onTerminalViewport(sessionKey, role, size)
+    }
+    // Leaving the screen hands the terminal size to the session's other panel, if one is still shown.
+    DisposableEffect(sessionKey, role) {
+        onDispose { onTerminalPanelGone(sessionKey, role) }
     }
 
     Column(

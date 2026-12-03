@@ -101,6 +101,10 @@ class SpatialAppController(
     private val detachedAgentWindows = mutableSetOf<SessionKey>()
     /** Grid each terminal panel measured itself at (guarded by [terminalGridsLock]); 88×26 until measured. */
     private val terminalViewports = mutableMapOf<SessionKey, TerminalSize>()
+    /** Which visible panel of a session sets its terminal size (guarded by [terminalGridsLock]). */
+    private val terminalViewportArbiter = TerminalViewportArbiter()
+    /** The command typed so far on each Demo terminal's prompt line (guarded by [terminalGridsLock]). */
+    private val demoTerminalLines = mutableMapOf<SessionKey, String>()
     private var voiceRecognizer: VoiceRecognizer? = null
 
     /** One terminal key request, queued so keystrokes reach the hub in the order they were typed. */
@@ -777,21 +781,17 @@ class SpatialAppController(
             terminalKeyQueue.trySend(TerminalKeySend(liveTerminal, activeHubScope, sessionKey, keys, text))
             return
         }
-        // Interactive local VT grid update in Demo Mode using herdr/orca canonical lowercase key names.
-        val rendered = buildString {
-            if (text.isNotEmpty()) append("\r\n$ ").append(text)
-            if ("enter" in keys || text.endsWith("\n")) append("\r\n[demo] command queued on workstation\r\n$ ")
-            if ("ctrl+c" in keys) append("^C\r\n$ ")
+        // Demo Mode: typed text joins the current prompt line and Enter submits it (herdr/orca key names).
+        val snapshot = synchronized(terminalGridsLock) {
+            val input = DemoTerminalInput.apply(demoTerminalLines[sessionKey].orEmpty(), keys, text)
+            demoTerminalLines[sessionKey] = input.line
+            if (input.bytes.isEmpty()) return
+            val grid = terminalGrids.getOrPut(sessionKey) { createDemoTerminalGrid(sessionKey) }
+            val size = terminalSizeForLocked(sessionKey)
+            grid.apply(full = false, cols = size.cols, rows = size.rows, bytes = input.bytes.toByteArray(), keep = true)
+            buildTerminalSnapshotLocked(grid, isLive = false)
         }
-        if (rendered.isNotEmpty()) {
-            val snapshot = synchronized(terminalGridsLock) {
-                val grid = terminalGrids.getOrPut(sessionKey) { createDemoTerminalGrid(sessionKey) }
-                val size = terminalSizeForLocked(sessionKey)
-                grid.apply(full = false, cols = size.cols, rows = size.rows, bytes = rendered.toByteArray(), keep = true)
-                buildTerminalSnapshotLocked(grid, isLive = false)
-            }
-            publishTerminalSnapshot(sessionKey, snapshot)
-        }
+        publishTerminalSnapshot(sessionKey, snapshot)
     }
 
     /**
@@ -799,10 +799,25 @@ class SpatialAppController(
      * grid the panel was drawn at, ask the hub to resize the terminal (`terminal_input` with `control`, #21529).
      * Demo terminals redraw their sample at the new width.
      */
-    fun setTerminalViewport(sessionKey: SessionKey, size: TerminalSize) {
+    fun setTerminalViewport(sessionKey: SessionKey, role: TerminalPanelRole, size: TerminalSize) {
+        val outcome = synchronized(terminalGridsLock) {
+            terminalViewportArbiter.report(sessionKey, role, size)
+        }
+        // Only the driving panel sizes the terminal: a second panel of another size would fight it (#21529 review).
+        if (!outcome.isDriver) return
+        applyTerminalViewport(sessionKey, outcome.effective ?: return, outcome.changed)
+    }
+
+    /** A terminal panel left the screen; the session's next panel, if any, takes over the size. */
+    fun releaseTerminalViewport(sessionKey: SessionKey, role: TerminalPanelRole) {
+        val outcome = synchronized(terminalGridsLock) { terminalViewportArbiter.release(sessionKey, role) }
+        if (outcome.changed) applyTerminalViewport(sessionKey, outcome.effective ?: return, arbiterChanged = true)
+    }
+
+    private fun applyTerminalViewport(sessionKey: SessionKey, size: TerminalSize, arbiterChanged: Boolean) {
         val changed = synchronized(terminalGridsLock) {
             val previous = terminalViewports.put(sessionKey, size)
-            previous != size
+            arbiterChanged || previous != size
         }
         val current = _state.value.terminalSnapshots[sessionKey]
         if (!changed && !TerminalGeometry.shouldResize(current, size)) return
@@ -818,6 +833,7 @@ class SpatialAppController(
         val snapshot = synchronized(terminalGridsLock) {
             val grid = createDemoTerminalGrid(sessionKey, size)
             terminalGrids[sessionKey] = grid
+            demoTerminalLines.remove(sessionKey)
             buildTerminalSnapshotLocked(grid, isLive = false)
         }
         publishTerminalSnapshot(sessionKey, snapshot)
@@ -1273,6 +1289,7 @@ class SpatialAppController(
         activeSystemOrigins = emptySet()
         synchronized(terminalGridsLock) {
             terminalGrids.clear()
+            demoTerminalLines.clear()
             subscribedSessions.clear()
             activeTerminalSessions.clear()
             retryOpIds.clear()
