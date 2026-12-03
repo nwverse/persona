@@ -1,0 +1,7 @@
+{
+  "source_mail": "メール",
+  "source_lark": "Lark",
+  "source_github": "GitHub",
+  "source_subscription": "購読",
+  "from": "送信元: {sender}"
+}

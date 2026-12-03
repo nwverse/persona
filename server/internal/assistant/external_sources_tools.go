@@ -296,6 +296,20 @@ func (s *Service) prepareExternalSourceChange(ctx context.Context, store externa
 }
 
 func (s *Service) checkExternalTarget(ctx context.Context, kind w.ExternalTargetKind, id w.ExternalTargetID) error {
+	if kind == w.ExternalTargetWatch {
+		ws, ok := s.store().(externalWatchStore)
+		if !ok {
+			return errors.New("external watches are unavailable")
+		}
+		_, found, err := ws.ExternalWatch(ctx, w.ExternalWatchID(id))
+		if err != nil {
+			return err
+		}
+		if !found {
+			return externalsourcestore.ErrWatchNotFound
+		}
+		return nil
+	}
 	if kind == w.ExternalTargetDirection {
 		exists, err := s.externalDirectionExists(ctx, id)
 		if err != nil {
@@ -334,7 +348,13 @@ func externalSourceLabel(ref w.ExternalRef) string {
 
 func (s *Service) externalBindingLabel(ctx context.Context, binding w.ExternalBindingInput) string {
 	label := string(binding.TargetID)
-	if binding.TargetKind == w.ExternalTargetTodo {
+	if binding.TargetKind == w.ExternalTargetWatch {
+		if ws, ok := s.store().(externalWatchStore); ok {
+			if rule, found, err := ws.ExternalWatch(ctx, w.ExternalWatchID(label)); err == nil && found && rule.Title != "" {
+				label = rule.Title
+			}
+		}
+	} else if binding.TargetKind == w.ExternalTargetTodo {
 		if t, ok := s.todoNow(label); ok && t.Title != "" {
 			label = t.Title
 		}

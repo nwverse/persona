@@ -94,6 +94,9 @@ receipts that prove a previously saved link was removed. Compare the saved set b
 set when pruning stage history; otherwise the import itself makes every old stage PR look like an explicit demotion.
 Keep valid default-role delivery bindings and unrelated legacy stage PRs untouched.
 
+Core task link reads use the saved repository set directly (#19908). The legacy repository view can import stage
+history while reading, which changes the set's revision and is unsuitable for projecting links in a read-only view.
+
 A satisfied dependency is another delivery projection, not an immutable fact. If removing the merged-delivery evidence
 leaves the prerequisite open, revalidate it at the readiness boundary and reopen only eligible unfinished, unstarted
 dependents into a new epoch. Completed prerequisites and started or completed dependents keep their old round.

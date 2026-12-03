@@ -1516,6 +1516,59 @@ func TestDurableHistorySlowDatabaseReadFallsBackToSourceInTime(t *testing.T) {
 	}
 }
 
+func TestStaleExternalTruncatedToolResultBypassesCompleteCacheAndExposesFullSize(t *testing.T) {
+	s, f, database, rt := historyFixture(t)
+	ctx := t.Context()
+	notice := "The tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/brain/.system_generated/steps/5/output.txt.\n\nPreview..."
+	fullOut := "FULL_HYDRATED_TOOL_OUTPUT_" + strings.Repeat("A", 12000)
+
+	rt.mu.Lock()
+	rt.items = []proto.Item{
+		{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "run"},
+		{ID: "t1", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash", ToolUseID: "c1", ToolInput: json.RawMessage(`{"command":"ls"}`)},
+		{ID: "tr1", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "c1", Text: notice},
+	}
+	rt.mu.Unlock()
+	f.answerNode("session.item", func(_ string, raw json.RawMessage) (any, error) {
+		var p historyParams
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, err
+		}
+		if p.ItemID == "tr1" {
+			return proto.Item{ID: "tr1", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "c1", Text: fullOut}, nil
+		}
+		return nil, errors.New("not found")
+	})
+
+	// Seed a poisoned complete=true durable row from an older unpatched runtime.
+	if err := database.PutConversationPage(ctx, db.ConversationPage{
+		MachineID: "server", SessionID: "main-chat", History: "h1", Revision: 100,
+		FromSeq: 0, ThroughSeq: 3, Tail: true, Items: rt.items,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	page := readHistory(t, s, "main-chat", map[string]any{"limit": 10, "lazy_images": true})
+	var tr proto.Item
+	for _, it := range page.Items {
+		if it.ID == "tr1" {
+			tr = it
+			break
+		}
+	}
+	if tr.FullSize == 0 || tr.Stored == nil || tr.Stored.Complete {
+		t.Fatalf("stale external truncation row must expose full_size and stored.complete=false, got %+v", tr)
+	}
+
+	var got proto.Item
+	if err := s.call(ctx, "server", "session.item", map[string]any{"session_id": "main-chat", "item_id": "tr1"}, &got); err != nil {
+		t.Fatalf("session.item failed: %v", err)
+	}
+	if got.Text != fullOut || got.FullSize != 0 {
+		t.Fatalf("session.item served stale notice instead of node output: len=%d full_size=%d", len(got.Text), got.FullSize)
+	}
+}
+
 func TestHistoryGenerationProbeDoesNotReturnAnIncrementalPage(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.setSessions("server", proto.Session{SessionID: agyHistoryTestSession, Assistant: true, Rev: 100})

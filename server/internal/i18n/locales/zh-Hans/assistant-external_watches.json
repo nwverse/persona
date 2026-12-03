@@ -1,0 +1,7 @@
+{
+  "source_mail": "邮件",
+  "source_lark": "飞书",
+  "source_github": "GitHub",
+  "source_subscription": "订阅",
+  "from": "发件人：{sender}"
+}
