@@ -404,6 +404,17 @@ func TestNotificationsLogDeduplicatesLongRoutineRuns(t *testing.T) {
 	tb.working("mac/sess-long", now.Add(-20*time.Minute+5*time.Second))
 	gen := tb.ended("mac/sess-long", now.Add(-time.Minute), false)
 	s.notifyFinishedNow("mac", "sess-long", gen, s.notifyTimings(), supervisionEnd{})
+	// The routine's record is written once the hub has answered its push (off the caller's way).
+	waitFor(t, "the routine's notification", func() bool {
+		s.notifs.mu.Lock()
+		defer s.notifs.mu.Unlock()
+		for _, it := range s.notifs.items {
+			if it.Source == "routine_done" && string(it.SessionID) == "sess-long" {
+				return true
+			}
+		}
+		return false
+	})
 
 	rec := httptest.NewRecorder()
 	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/assistant/notifications", nil))

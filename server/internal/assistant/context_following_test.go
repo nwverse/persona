@@ -227,9 +227,9 @@ func TestSnapshotFollowingClipsFreeText(t *testing.T) {
 // The inbox section has its own omission step before scheduled follow-ups: its heading and total stay within budget.
 func TestFitSnapshotFollowingOmitsBeforeFollowups(t *testing.T) {
 	var omitted prompts.SnapshotOmit
-	snapshotOmits[3](&omitted)
+	snapshotOmits[4](&omitted)
 	if !omitted.Following || omitted.Followups {
-		t.Fatalf("the fourth omission = %+v, want Following alone", omitted)
+		t.Fatalf("the fifth omission = %+v, want Following alone", omitted)
 	}
 	now := time.Date(2026, 11, 13, 0, 0, 0, 0, time.UTC)
 	following := make([]prompts.SnapshotFollowing, 5)

@@ -544,7 +544,7 @@ type Service struct {
 	// rec is the recording module (recording.go, internal/recordinghost); nil without it. meetingModel stands in for
 	// the meeting.answer model in tests (nil: the configured one).
 	rec          recordingLayer
-	ui           knowledgeuihost.Layer // the knowledge pages' module (knowledge_ui.go); nil without it
+	ui           knowledgeuihost.Layer // the knowledge history import's module (knowledge_ui.go); nil without it
 	healthMod    healthhost.Layer      // the Health module, nil without it (health_layer.go)
 	execPools    execpoolhost.Layer    // the execution pools module, nil without it (execpool_layer.go)
 	recOpts      recordingOptions      // Options' recording knobs, for the module's Host
@@ -564,6 +564,9 @@ var _ Handler = (*Service)(nil)
 
 // New makes the assistant; nothing runs until the hub calls it.
 func New(o Options) *Service {
+	// What the modules row switches off with another (modapi.ImpliedOff), whoever built the list: ReadModuleSwitch's
+	// Off has added it already, a caller that names ids itself has not.
+	o.ModulesOff = modapi.WithImpliedOff(o.ModulesOff)
 	s := &Service{moduleSwitch: moduleswitch.Off(o.ModulesOff...), hub: o.Hub, logf: o.Logf, mux: http.NewServeMux(), epoch: randomHex(8), tasks: newTasksState(), born: time.Now(),
 		devs: o.Devices, trustSrc: o.Trust, agentDirs: o.AgentDirs, herdrSessions: o.HerdrSessions, orcaChats: o.OrcaChats, id: o.ID, build: o.Build, repositoryConfig: o.RepositoryConfig, urgentWake: make(chan struct{}, 1),
 		machineHandoffWake: make(chan struct{}, 1), a2aWake: make(chan struct{}, 1), a2aLogicalWrites: make(chan struct{}, 4)}
@@ -684,7 +687,7 @@ func New(o Options) *Service {
 	s.recOpts.now, s.recOpts.after = o.RecordingFeedNow, o.RecordingFeedAfter
 	s.lark.timings, s.lark.lists = maps.Clone(o.LarkTimings), maps.Clone(o.LarkTimingLists)
 	s.loadRecording()
-	s.loadKnowledgeUI() // the knowledge pages' module (knowledge_ui.go)
+	s.loadKnowledgeUI() // the knowledge history import's module (knowledge_ui.go)
 	s.kbRoutes()
 	s.searchRoutes()
 	s.historyRoutes()

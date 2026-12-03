@@ -339,7 +339,7 @@ func (s *Service) getKBSelectionCandidates(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	out := kbSelectionCandidates{Source: source, Chats: []kbSelectionCandidate{}}
-	if s.ui == nil { // without the knowledge-ui module no source offers its history here
+	if s.ui == nil { // without the knowledge-history module no source offers its history here
 		apierr.Write(w, http.StatusNotFound, i18n.Err("assistant-kb_selection.no_history", i18n.Args{"source": source}))
 		return
 	}

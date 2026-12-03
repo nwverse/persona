@@ -711,6 +711,8 @@ python3 scripts/diag/transcript_stats.py --compare before-upgrade.json --against
 ```
 
 The offline command validates both snapshots, leaves them unchanged and reads no transcript directories.
+When scanning, each directory passed explicitly must exist. An existing empty directory is valid, and default runtime
+directories can be absent when a runtime is not installed.
 
 API smoke tests: `curl -H "Authorization: Bearer $TOKEN" …/api/v1/machines`, `…/api/v1/sessions?machine_id=<machine>`.
 

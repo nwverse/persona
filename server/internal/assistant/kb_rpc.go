@@ -333,7 +333,7 @@ func (s *Service) kbDayRPC(ctx context.Context, day assistantwire.KBDayParams, s
 	if err != nil {
 		return nil, kbRPCError(err)
 	}
-	if sentOrigin { // the marks are the core's (assistant/kbsent), with or without the knowledge-ui module
+	if sentOrigin { // the marks are the core's (assistant/kbsent), with or without the knowledge-history module
 		out, err := s.kbDaySent(ctx, e, day)
 		return &out, kbRPCError(err)
 	}
