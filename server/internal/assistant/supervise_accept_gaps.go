@@ -14,15 +14,22 @@ import (
 
 // Evidence must explicitly name unfinished verification; ordinary negative research findings
 // and quoted historical prose are not completion signals.
-var acceptanceGapEvidence = lazyre.New(`(?i)(?:^|[;；\n.,，。!?！？][[:space:]]*)(?:missing[[:space:]:：]|not (?:yet )?(?:run|tested|verified)(?:[[:space:].:;]|$)|untested(?:[[:space:].:;]|$)|(?:(?:ci|build|checks?)[[:space:]:：]+)?pending(?:[[:space:].,;:!?]|$)|not yet(?:[[:space:].,;:!?]|$)|still missing[[:space:]]|未验证|未测试|未执行|尚未验证|还缺|缺少)|(?:verification|validation|acceptance|tests?)[[:space:]]+(?:is |are |was |were )?(?:still )?(?:missing|pending|not (?:yet )?(?:run|verified|complete))(?:[[:space:].:;]|$)|待(?:验证|测试|验收|执行)|未(?:完成|验证|测试|执行)|仍缺(?:少)?|尚缺`) // i18n-ignore: evidence supplied by agents
+var acceptanceGapEvidence = lazyre.New(`(?i)(?:^|[;；\n.,，。!?！？][[:space:]]*)(?:missing[[:space:]:：]|not (?:yet )?(?:run|tested|verified)(?:[[:space:].:;]|$)|untested(?:[[:space:].:;]|$)|(?:(?:ci|build|checks?)[[:space:]:：]+(?:(?:is|are|was|were)[[:space:]]+)?)?pending(?:[[:space:].,;:!?]|$)|not yet(?:[[:space:].,;:!?]|$)|still missing[[:space:]]|未验证|未测试|未执行|尚未验证|还缺|缺少)|(?:verification|validation|acceptance|tests?)[[:space:]]+(?:is |are |was |were )?(?:still )?(?:missing|pending|not (?:yet )?(?:run|verified|complete))(?:[[:space:].:;]|$)|待(?:验证|测试|验收|执行)|未(?:完成|验证|测试|执行)|仍缺(?:少)?|尚缺`) // i18n-ignore: evidence supplied by agents
 
 // A pending-item description can report completion rather than an unfinished status.
 // Match the complete statement, so later unfinished work cannot be exempted with it.
-var completedPendingEvidence = lazyre.New(`(?i)^pending[[:space:]]+(?:checks?|tests?|work|items?|verification|validation|acceptance)[[:space:]]+(?:are|is|were|was)[[:space:]]+(?:complete|completed|done|finished|resolved)$`)
+// The be verb is optional: "Pending checks complete" is as completed as "are complete".
+var completedPendingEvidence = lazyre.New(`(?i)^pending[[:space:]]+(?:checks?|tests?|work|items?|verification|validation|acceptance)[[:space:]]+(?:(?:are|is|were|was)[[:space:]]+)?\b(?:complete|completed|done|finished|resolved)$`)
+
+// A contrasting conjunction can join a negated clause to a later, un-negated gap
+// claim with no punctuation. Split it first so the negation exempts only its own
+// clause and the clause after "but"/"however" is still evaluated (ARK review #21629).
+var contrastClauseBoundary = lazyre.New(`(?i)[[:space:]]+(?:but|however)\b[,:]?[[:space:]]+`)
 
 // Evaluate each statement separately: an explicit negation such as "No tests pending"
 // must not hide a real pending status in the next statement.
 func acceptanceEvidenceHasGap(text string) bool {
+	text = contrastClauseBoundary.ReplaceAllString(text, "; ")
 	// i18n-ignore: CJK punctuation are statement separators, not user copy.
 	for _, statement := range strings.FieldsFunc(text, func(r rune) bool {
 		return strings.ContainsRune(";；\n.,，。!?！？", r) // i18n-ignore: statement separators

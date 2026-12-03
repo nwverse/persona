@@ -90,6 +90,48 @@ func TestAcceptanceGapsDispositions(t *testing.T) {
 	}
 }
 
+func TestAcceptanceGapsARKNegationClauseAndCopulaLessCompletion(t *testing.T) {
+	// ARK review on 69da60a: a leading negation must not exempt a later contrast
+	// clause carrying a real gap, while copula-less pending-completion wording
+	// must still be accepted.
+	for _, tc := range []struct {
+		name, evidence string
+		gap            bool
+	}{
+		{"negation then but-gap", "Nothing failed but verification is pending", true},
+		{"negation then however-gap", "No tests failed however CI pending", true},
+		{"copula-less complete", "Pending checks complete", false},
+		{"copula-less resolved", "Pending items resolved", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, todo := acceptanceGapTask(t, "The available work is complete.")
+			setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationModelLed })
+			checks := metChecks()
+			checks[0].Evidence = tc.evidence
+			before := len(todoNow(s, todo.ID).Supervision.Reviews)
+			_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{
+				"verdict": reviewAccepted, "note": "All work is finished", "checks": checks,
+			}))
+			current := todoNow(s, todo.ID)
+			if tc.gap {
+				if err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap") {
+					t.Fatalf("contrast-clause gap was accepted: %v", err)
+				}
+				if current.DoneAt != nil || len(current.Supervision.Reviews) != before {
+					t.Fatal("refusal mutated task or audit")
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("copula-less completion refused: %v", err)
+				}
+				if current.DoneAt == nil {
+					t.Fatal("completion evidence did not close the task")
+				}
+			}
+		})
+	}
+}
+
 func TestAcceptanceGapsWaitingLineDispositions(t *testing.T) {
 	const waiting = "Platform approval for the launch gate"
 	for _, disposition := range []string{"linked follow-up", "no follow-up"} {
@@ -128,6 +170,13 @@ func TestAcceptanceGapEvidenceBoundaries(t *testing.T) {
 		{"Local checks passed; pending verification on device", true}, {"未验证线上效果", true}, // i18n-ignore: agent evidence
 		{"The hypothesis does not hold", false}, {"The experiment was inconclusive", false},
 		{"Verified the missing-field regression", false}, {"No missing evidence", false},
+		// A leading negation covers only its own clause; a contrasting clause after
+		// "but"/"however" can still carry an explicit gap (ARK review on 69da60a).
+		{"Nothing failed but verification is pending", true},
+		{"No blockers yet but CI pending", true},
+		{"No tests failed however CI pending", true},
+		// Copula-less completions are still completions, not pending gaps.
+		{"Pending checks complete", false}, {"Pending items resolved", false}, {"Pending tests finished", false},
 	} {
 		if got := acceptanceEvidenceHasGap(tc.text); got != tc.gap {
 			t.Errorf("%q: gap=%v want %v", tc.text, got, tc.gap)
