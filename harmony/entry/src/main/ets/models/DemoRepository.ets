@@ -3,6 +3,17 @@ import { LocalStore } from '../platform/LocalStore';
 import { ChatMessage, ResourceRow, Wire } from './Wire';
 import { HubRepository } from './HubRepository';
 import { DemoTransport } from './DemoTransport';
+import {
+  DEMO_BENCHMARKS_TSV,
+  DEMO_DIAGRAM_SVG,
+  DEMO_HTML_VIEW_BLOCK,
+  DEMO_METRICS_CSV,
+  DEMO_NOTEBOOK_IPYNB,
+  DEMO_PNG_BASE64,
+  DEMO_REPORT_CSS,
+  DEMO_REPORT_HTML,
+  DEMO_WAV_BASE64
+} from '../core/DemoRichMediaFixtures';
 
 function demoValidSpaceSlug(slug: string): boolean {
   if (!slug || slug.length < 2 || slug.length > 32) return false;
@@ -145,10 +156,12 @@ function parsePath(path: string): DemoPath {
   const queryAt = path.indexOf('?'), pathname = queryAt < 0 ? path : path.slice(0, queryAt);
   const parts = pathname.split('/').slice(3);
   if (!parts.length || parts.some((part: string) => !part)) throw new HttpFailure(400, 'demo_invalid_path');
-  const decoded = parts.map((part: string): string => {
+  const decoded = parts.map((part: string, index: number): string => {
     let value = '';
     try { value = decodeURIComponent(part); } catch (_) { throw new HttpFailure(400, 'demo_invalid_path'); }
-    if (!value || value === '.' || value === '..' || value.includes('/') || value.includes('\\') || /[\u0000-\u001f]/.test(value))
+    const allowViewSlash = index === 4 && parts[0] === 'assistant' && parts[1] === 'conversations' && parts[3] === 'views' &&
+      value.split('/').every((sub: string) => !!sub && sub !== '.' && sub !== '..');
+    if (!value || value === '.' || value === '..' || (!allowViewSlash && value.includes('/')) || value.includes('\\') || /[\u0000-\u001f]/.test(value))
       throw new HttpFailure(400, 'demo_invalid_path');
     return value;
   });
@@ -182,7 +195,18 @@ export interface DemoTranscriptMeta {
 
 /** A synchronous roster for the demo entry screen; every call returns detached rows. */
 export class DemoRepository extends HubRepository {
-  readonly features: string[] = ['managers', 'messaging', 'starred_messages', 'assistant_search', 'conversation_origin', 'agent_autoname', 'conversation_topics'];
+  readonly features: string[] = [
+    'managers',
+    'messaging',
+    'starred_messages',
+    'assistant_search',
+    'conversation_origin',
+    'agent_autoname',
+    'conversation_topics',
+    'assistant_views',
+    'assistant_html_bridge',
+    'file_download'
+  ];
   private sessionsData: DemoRecord[] = [];
   private conversationsData: DemoRecord[] = [];
   private todosData: DemoRecord[] = [];
@@ -226,6 +250,9 @@ export class DemoRepository extends HubRepository {
   private pendingEditGroups: Map<string, DemoRecord> = new Map();
   private operationResults: Map<string, DemoRecord> = new Map();
   private operationOrder: string[] = [];
+  private demoViewActions: Map<string, DemoRecord> = new Map();
+  private demoMainHtmlItemId: string = '';
+  private demoMainHtmlBlockKey: string = '';
   private counter: number = 0;
   private messageSequence: number = 0;
   readonly mainId: string = 'demo-main';
@@ -245,6 +272,7 @@ export class DemoRepository extends HubRepository {
     this.transcriptHistory = new Map(); this.demoTailBranches = new Map(); this.demoBranches = new Map();
     this.demoGroupVersions = new Map(); this.pendingEditGroups = new Map();
     this.counter = 0; this.messageSequence = 0; this.transcripts = new Map(); this.operationResults = new Map(); this.operationOrder = [];
+    this.demoViewActions = new Map(); this.demoMainHtmlItemId = ''; this.demoMainHtmlBlockKey = '';
     this.connectorThreads = new Map(); this.fileModes = new Map();
     this.fileModes.set('/demo/ReleaseDesk', 0o755);
     this.fileModes.set('/demo/ReleaseDesk/src', 0o755);
@@ -252,6 +280,14 @@ export class DemoRepository extends HubRepository {
     this.fileModes.set('/demo/ReleaseDesk/CHANGELOG.md', 0o644);
     this.fileModes.set('/demo/ReleaseDesk/README.md', 0o644);
     this.fileModes.set('/demo/ReleaseDesk/package.json', 0o644);
+    this.fileModes.set('/demo/ReleaseDesk/metrics.csv', 0o644);
+    this.fileModes.set('/demo/ReleaseDesk/benchmarks.tsv', 0o644);
+    this.fileModes.set('/demo/ReleaseDesk/release-analysis.ipynb', 0o644);
+    this.fileModes.set('/demo/ReleaseDesk/release-report.html', 0o644);
+    this.fileModes.set('/demo/ReleaseDesk/report.css', 0o644);
+    this.fileModes.set('/demo/ReleaseDesk/diagram.svg', 0o644);
+    this.fileModes.set('/demo/ReleaseDesk/release-chime.wav', 0o644);
+    this.fileModes.set('/demo/ReleaseDesk/preview-card.png', 0o644);
     this.fileModes.set('/demo/ReleaseDesk/src/release.ts', 0o750);
     this.fileModes.set('/demo/ReleaseDesk/src/index.ts', 0o644);
     this.fileModes.set('/demo/ReleaseDesk/tests/release.test.ts', 0o644);
@@ -448,9 +484,15 @@ export class DemoRepository extends HubRepository {
     this.ownerReplyApproval = false;
     this.persistentOwnerActionCards = false;
     this.ownerReplyApprovalPhrases = ['发', '同意'];
+    const htmlCardMessage = 'Interactive release scorecard and rich file previews (`metrics.csv`, `benchmarks.tsv`, `release-analysis.ipynb`, `release-report.html`, `release-chime.wav`, `preview-card.png`) are ready in `/demo/ReleaseDesk`.\n\n```persona-view\n' +
+      JSON.stringify(DEMO_HTML_VIEW_BLOCK) + '\n```';
+    const htmlCardItem = this.item('assistant', htmlCardMessage);
+    this.demoMainHtmlItemId = Wire.text(htmlCardItem, 'id');
+    this.demoMainHtmlBlockKey = this.demoMainHtmlItemId + '/0';
     this.transcripts.set(this.transcriptKey(DEMO_MACHINE, this.mainId), [
       this.item('assistant', 'Ready to explore the local Persona demo. Messages stay on this device and do not reach an agent or service.'),
-      this.item('assistant', '### What you can preview offline\n- **Agents & Live Workbench** — inspect rich Markdown reports, code blocks, diffs, files, and terminal output\n- **Needs You Queue** — approve or decline the open release plan in *Review release checks*\n- **Machines & Quota** — browse live-shaped CPU, memory, per-core load, and subscription windows\n- **Inbox & To-Dos** — reply to sample threads, hand off items, or complete tasks')
+      this.item('assistant', '### What you can preview offline\n- **Agents & Live Workbench** — inspect rich Markdown reports, code blocks, diffs, files, and terminal output\n- **Needs You Queue** — approve or decline the open release plan in *Review release checks*\n- **Machines & Quota** — browse live-shaped CPU, memory, per-core load, and subscription windows\n- **Inbox & To-Dos** — reply to sample threads, hand off items, or complete tasks'),
+      htmlCardItem
     ]);
     const mainItems = this.transcripts.get(this.transcriptKey(DEMO_MACHINE, this.mainId)) || [];
     if (mainItems.length >= 2) {
@@ -1331,11 +1373,112 @@ export class DemoRepository extends HubRepository {
           demoRecord(['id', 'todo_id', 'state', 'at'], ['demo-card-release', 'demo-todo-release', 'needs_you', '2026-11-27T08:50:00Z']),
           demoRecord(['id', 'todo_id', 'state', 'at'], ['demo-card-docs', 'demo-todo-docs', 'working', '2026-11-27T08:55:00Z'])
         ];
-        return demoRecord(['items', 'plans', 'task_cards'], [emptyItems, emptyPlans, taskCards]);
+        const viewActionsKeys: string[] = [];
+        const viewActionsValues: Object[] = [];
+        this.demoViewActions.forEach((record: DemoRecord, key: string) => {
+          viewActionsKeys.push(key);
+          viewActionsValues.push(cloneRecord(record));
+        });
+        const viewActionsObj = Wire.payload(viewActionsKeys, viewActionsValues);
+        const emptyViews: DemoRecord = {};
+        const viewBlocks: string[] = this.demoMainHtmlBlockKey ? [this.demoMainHtmlBlockKey] : [];
+        const feedValues: Object[] = [emptyItems, emptyPlans, taskCards, emptyViews, viewActionsObj, viewBlocks];
+        return demoRecord(
+          ['items', 'plans', 'task_cards', 'views', 'view_actions', 'view_blocks'],
+          feedValues
+        );
       }
       return demoRecord(['items'], [[]]);
     }
+    if (parts.length === 6 && parts[1] === 'conversations' && parts[3] === 'views' && parts[5] === 'html-actions' && method === 'POST') {
+      return this.demoHandleHTMLAction(parts[2], parts[4], query, body);
+    }
+    if (parts.length === 6 && parts[1] === 'conversations' && parts[3] === 'views' && parts[5] === 'actions' && method === 'POST') {
+      return this.demoHandleViewAction(parts[2], parts[4], query, body);
+    }
     throw new HttpFailure(404, 'demo_unsupported');
+  }
+
+  private demoHandleHTMLAction(convId: string, viewKey: string, query: Record<string, string>, body: DemoRecord): DemoRecord {
+    const manager = query['manager'] || '';
+    if (manager && manager !== DEMO_MANAGER) throw new HttpFailure(404, 'demo_chat_not_found');
+    if (!this.findChat(DEMO_MACHINE, convId)) throw new HttpFailure(404, 'demo_chat_not_found');
+    if (!this.demoMainHtmlBlockKey || viewKey !== this.demoMainHtmlBlockKey) {
+      throw new HttpFailure(404, 'assistant_view_unavailable');
+    }
+    if (!Wire.bool(body, 'confirmed')) throw new HttpFailure(400, 'bad_request');
+    const expectedVersion = Wire.number(body, 'expected_version', 0);
+    if (expectedVersion !== 1) throw new HttpFailure(409, 'view_changed');
+    const componentKey = Wire.text(body, 'component_key');
+    if (componentKey !== 'release_scorecard') throw new HttpFailure(400, 'bad_request');
+    const kind = Wire.text(body, 'kind');
+    if (kind === 'open') {
+      const targetUrl = Wire.text(body, 'url');
+      if (!targetUrl || (!targetUrl.startsWith('https://') && !targetUrl.startsWith('persona://'))) {
+        throw new HttpFailure(400, 'bad_request');
+      }
+      return demoRecord(['open', 'version'], [targetUrl, 1]);
+    }
+    if (kind === 'reply') {
+      const replyText = Wire.text(body, 'text').trim();
+      const clientMsgId = Wire.text(body, 'client_msg_id');
+      if (!replyText || !clientMsgId) throw new HttpFailure(400, 'bad_request');
+      const existing = this.demoViewActions.get(viewKey);
+      if (existing) {
+        if (
+          Wire.text(existing, 'kind') === 'html' &&
+          Wire.text(existing, 'client_msg_id') === clientMsgId &&
+          Wire.text(existing, 'text') === replyText &&
+          Wire.text(existing, 'action') === componentKey
+        ) {
+          return demoRecord(['action'], [cloneRecord(existing)]);
+        }
+        throw new HttpFailure(409, 'already_answered');
+      }
+      const emptyValues: DemoRecord = {};
+      const actionValues: Object[] = [
+        viewKey, componentKey, Wire.text(body, 'page'), clientMsgId, emptyValues, 1, 'sent', 1, 'html', replyText
+      ];
+      const actionRecord = demoRecord(
+        ['key', 'action', 'page', 'client_msg_id', 'values', 'revision', 'status', 'version', 'kind', 'text'],
+        actionValues
+      );
+      this.demoViewActions.set(viewKey, actionRecord);
+      this.appendTranscript(DEMO_MACHINE, convId, [
+        this.item('user', replyText),
+        this.item('assistant', 'Recorded card selection locally in the demo: "' + replyText + '".')
+      ]);
+      return demoRecord(['action'], [cloneRecord(actionRecord)]);
+    }
+    throw new HttpFailure(400, 'bad_request');
+  }
+
+  private demoHandleViewAction(convId: string, viewKey: string, query: Record<string, string>, body: DemoRecord): DemoRecord {
+    const manager = query['manager'] || '';
+    if (manager && manager !== DEMO_MANAGER) throw new HttpFailure(404, 'demo_chat_not_found');
+    if (!this.findChat(DEMO_MACHINE, convId)) throw new HttpFailure(404, 'demo_chat_not_found');
+    if (!this.demoMainHtmlBlockKey || viewKey !== this.demoMainHtmlBlockKey) {
+      throw new HttpFailure(404, 'assistant_view_unavailable');
+    }
+    const expectedVersion = Wire.number(body, 'expected_version', 1);
+    if (expectedVersion !== 1) throw new HttpFailure(409, 'view_changed');
+    const actionId = Wire.text(body, 'action');
+    const clientMsgId = Wire.text(body, 'client_msg_id');
+    if (!actionId || !clientMsgId) throw new HttpFailure(400, 'bad_request');
+    const existing = this.demoViewActions.get(viewKey);
+    if (existing) {
+      if (Wire.text(existing, 'client_msg_id') === clientMsgId && Wire.text(existing, 'action') === actionId) {
+        return demoRecord(['action'], [cloneRecord(existing)]);
+      }
+      throw new HttpFailure(409, 'already_answered');
+    }
+    const values = Wire.object(body, 'values');
+    const actionRecord = demoRecord(
+      ['key', 'action', 'page', 'client_msg_id', 'values', 'revision', 'status', 'version', 'kind'],
+      [viewKey, actionId, Wire.text(body, 'page'), clientMsgId, cloneRecord(values), 1, 'sent', 1, 'action']
+    );
+    this.demoViewActions.set(viewKey, actionRecord);
+    return demoRecord(['action'], [cloneRecord(actionRecord)]);
   }
 
   private searchAssistantConversations(query: Record<string, string>): DemoRecord {
@@ -1791,20 +1934,61 @@ export class DemoRepository extends HubRepository {
         ? [entry('release.ts', false, 1420), entry('index.ts', false, 680)]
         : clean.endsWith('/tests')
           ? [entry('release.test.ts', false, 1920)]
-          : [entry('src', true, 0), entry('tests', true, 0), entry('CHANGELOG.md', false, 1840), entry('README.md', false, 1290), entry('package.json', false, 540)];
+          : [
+              entry('src', true, 0),
+              entry('tests', true, 0),
+              entry('CHANGELOG.md', false, 1840),
+              entry('README.md', false, 1290),
+              entry('package.json', false, 540),
+              entry('metrics.csv', false, utf8Bytes(DEMO_METRICS_CSV)),
+              entry('benchmarks.tsv', false, utf8Bytes(DEMO_BENCHMARKS_TSV)),
+              entry('release-analysis.ipynb', false, utf8Bytes(DEMO_NOTEBOOK_IPYNB)),
+              entry('release-report.html', false, utf8Bytes(DEMO_REPORT_HTML)),
+              entry('report.css', false, utf8Bytes(DEMO_REPORT_CSS)),
+              entry('diagram.svg', false, utf8Bytes(DEMO_DIAGRAM_SVG)),
+              entry('release-chime.wav', false, Math.floor((DEMO_WAV_BASE64.length * 3) / 4)),
+              entry('preview-card.png', false, Math.floor((DEMO_PNG_BASE64.length * 3) / 4))
+            ];
     return demoRecord(['path', 'truncated', 'entries'], [clean, false, rows]);
   }
 
   private demoFileRead(path: string): DemoRecord {
     const name = path.split('/').pop() || 'README.md';
+    if (name === 'release-chime.wav') {
+      return demoRecord(
+        ['name', 'size', 'mime', 'data', 'offset', 'next', 'truncated'],
+        [name, Math.floor((DEMO_WAV_BASE64.length * 3) / 4), 'audio/wav', DEMO_WAV_BASE64, 0, 0, false]
+      );
+    }
+    if (name === 'preview-card.png') {
+      return demoRecord(
+        ['name', 'size', 'mime', 'data', 'offset', 'next', 'truncated'],
+        [name, Math.floor((DEMO_PNG_BASE64.length * 3) / 4), 'image/png', DEMO_PNG_BASE64, 0, 0, false]
+      );
+    }
     const bodies: Record<string, string> = {
       'CHANGELOG.md': '# v2.4.0\n\n## Highlights\n- Foldable 3-column Live Workbench for tri-fold & tablet layouts\n- iOS 26 borderless Liquid Glass card hierarchy\n\n## Fixes\n- Per-core machine load formatting (`Load 2.4 · 0.2/core`)\n',
       'release.ts': 'export interface CheckResult {\n  name: string;\n  passed: boolean;\n  skipped?: boolean;\n}\n\nexport function verifyReleaseGate(checks: CheckResult[]): boolean {\n  return checks.every((item) => item.passed && !item.skipped);\n}\n',
-      'README.md': '# ReleaseDesk\n\nSynthetic sample workspace for offline Persona preview.\n\n1. Inspect files & diffs safely on-device.\n2. Review release checklist tasks and approval gates.\n'
+      'README.md': '# ReleaseDesk\n\nSynthetic sample workspace for offline Persona preview.\n\n1. Inspect files & diffs safely on-device.\n2. Review release checklist tasks and approval gates.\n',
+      'metrics.csv': DEMO_METRICS_CSV,
+      'benchmarks.tsv': DEMO_BENCHMARKS_TSV,
+      'release-analysis.ipynb': DEMO_NOTEBOOK_IPYNB,
+      'release-report.html': DEMO_REPORT_HTML,
+      'report.css': DEMO_REPORT_CSS,
+      'diagram.svg': DEMO_DIAGRAM_SVG
+    };
+    const mimes: Record<string, string> = {
+      'metrics.csv': 'text/csv; charset=utf-8',
+      'benchmarks.tsv': 'text/tab-separated-values; charset=utf-8',
+      'release-analysis.ipynb': 'application/x-ipynb+json; charset=utf-8',
+      'release-report.html': 'text/html; charset=utf-8',
+      'report.css': 'text/css; charset=utf-8',
+      'diagram.svg': 'image/svg+xml; charset=utf-8'
     };
     const text = bodies[name] || ('// Sample preview file: ' + (safePath(path) ? path : '/demo/ReleaseDesk/' + name) + '\n');
+    const mime = mimes[name] || 'text/plain; charset=utf-8';
     return demoRecord(['name', 'size', 'mime', 'text', 'offset', 'next', 'truncated'],
-      [name, utf8Bytes(text), 'text/plain; charset=utf-8', text, 0, 0, false]);
+      [name, utf8Bytes(text), mime, text, 0, 0, false]);
   }
 
   private demoGitStatus(): DemoRecord {
