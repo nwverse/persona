@@ -1045,12 +1045,13 @@ Code: `assistant/inbox_settle.go`.
   message from someone else (`InboxLark.reply_to`) through the connector's `messages_around` group tool (whose `mine` marks the
   owner's messages; the hub cuts an answer past 8 KB, so the pass reads what is whole). Only messages after the event count, and
   after a hand reopen only those newer than what it was filed on; a recalled message of the owner's counts for nothing.
-  - The owner's message quoting or in the thread of one of the event's messages (the ids its context names), or in a direct chat
-    any message of the owner's with no other open event of the chat in between (it may answer that one), is a reply:
-    `done_by=replied`, a `self_replied` entry linking that position, without a model.
-  - Anything else after the event goes to the triage model with `settled.md` (the later lines carry what they reply to and their
-    topic): `replied`, `over` or `open` (left alone, the default when unsure). `replied` without a message of the owner's after
-    the event is taken as `over`, so the chain never says the owner replied when they didn't. An `open` is not asked again until
+  - Whatever came after the event goes to the triage model with `settled.md` (the later lines carry what they reply to and their
+    topic): `replied`, `over`, `committed` or `open` (left alone, the default when unsure). The owner's message quoting or in the
+    thread of one of the event's messages, or in a direct chat any message of the owner's, used to file the event without a model
+    (2026-12-03, #21483): a reply such as "I'll send the draft tomorrow" moved it to Done. Now `replied` means the reply settles
+    the request; `committed` (the owner took on more work) keeps it open and offers a to-do (`SuggestTodo`, with the model's
+    `todo` text), which the owner confirms or dismisses. `replied` without a message of the owner's after the event is taken as
+    `over`, so the chain never says the owner replied when they didn't. An `open` or `committed` is not asked again until
     something newer comes; a failed call is.
   - Nothing after the event: nothing to do. In a busy chat the owner's reply may lie beyond the five messages read; such an event
     waits for its next move, or for the owner.
@@ -1064,7 +1065,21 @@ Code: `assistant/inbox_settle.go`.
   done") linking the to-do. An item with the AI twin's processing conversation is left to it (its judge links the item to the
   task carrying the work on). Reopened, it is not filed again for the same to-do (`settled_of` is `todo:<id>`; an answered mail's
   is `mail:<uid>`). A to-do continued by a task planned after the item was filed does not reopen it.
-- Not covered: emoji reactions. The Lark plugin's group tool doesn't say who reacted; reading them needs the plugin.
+- **The connector reports what the owner did** (2026-12-03, #21483): a thing may carry `owner_response` (`connectorwire.OwnerResponse`,
+  schema `ConnectorOwnerResponse`), the owner's own `reply` (its text, with `done: "replied"`) or `reaction` (its type and the
+  message it is on, on an ordinary thing without `done`), with a `position` marking it. The larkx extension sends both
+  (nwverse/persona-extensions#1589); it reads only the owner's current reactions, on the newest unanswered incoming messages.
+  For an open Needs you item that no conversation handles and no suggestion waits on, the hub keeps the evidence on the item
+  (`owner_response`, kept, not listed) instead of filing it on the report, and the pass above asks the triage model with
+  `settled.md` (one call per position; a reaction is rendered as "(reacted "OK" to m1)"). `replied` files it `done_by=replied`
+  with a `self_replied` entry ("You replied", or for a reaction "You acknowledged it in Lark with a reaction"); a reaction
+  settles a request only when it asks for nothing more than acknowledgment. `over` files it `done_by=manager`; `committed`
+  offers a to-do as above; `open` leaves it. `settled_of` records the position, so a hand reopen is not undone by the same
+  reply or reaction. A reaction taken off, or new messages after it, clear the evidence. The connector reports a held reply
+  again on every collect; only new evidence changes, saves and announces the item. An item that moved while the model was
+  asked drops that answer and is asked again on the next pass, not 20 minutes later; so is one whose visibility could not be
+  read. Items in other tiers, migrated things, and connectors that send no evidence keep filing on `replied` as before. Code:
+  `assistant/inbox_owner_response.go`.
 
 ## Mark All as Done (2026-11-04, #1105)
 

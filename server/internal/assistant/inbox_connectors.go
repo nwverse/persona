@@ -185,6 +185,15 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 			open = recovered
 		}
 		if t.Done != "" {
+			if open != nil {
+				// The user's reply is evidence for the settle pass, not a filing (inbox_owner_response.go).
+				if deferred, moved := b.deferOwnerReply(open, t); deferred {
+					if moved && !containsItem(changed, open) {
+						changed = append(changed, open)
+					}
+					continue
+				}
+			}
 			if open != nil && b.settleThing(open, t, now) {
 				index.note(open)
 				if !containsItem(changed, open) {
@@ -237,6 +246,10 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 					changed = append(changed, open)
 				}
 			}
+			// The user's reaction (or its absence) is evidence about the item's newest move only.
+			if (t.At.IsZero() || !t.At.Before(open.UpdatedAt)) && b.takeOwnerResponse(open, t) && !containsItem(changed, open) {
+				changed = append(changed, open)
+			}
 			// Read elsewhere counts only for the item's newest move: an older thing read (a connector restarted after it
 			// moved the item to a later step it was not notified of) says nothing of whether that step was seen.
 			if t.Read && !open.Read && (t.At.IsZero() || !t.At.Before(open.UpdatedAt)) {
@@ -268,6 +281,10 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 			it.SuggestSeq = 1
 		}
 		b.setConnectorExternalPath(it, t)
+		if r := t.OwnerResponse; r != nil && r.Kind == connectorwire.OwnerResponseReaction && r.Position != "" {
+			keep := *r
+			it.OwnerResponse = &keep // judged once triage makes it Needs you
+		}
 		b.noteReceived(it, inboxSeen{}, nil)
 		if t.Tier != "" {
 			b.noteTriaged(it)
