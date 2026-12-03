@@ -6,6 +6,10 @@ Pitfalls, odd behavior and the trade-offs made at the time (formerly in `CLAUDE.
   hooks return `setMode` directly with a recorded `plan_then` fallback. Preserve authenticated actor metadata outside
   client bodies, and distinguish a returned hook decision from runtime confirmation.
 
+- Keep verified owner chat provenance separate from an Agent's paraphrase (#21239). A relayed task decision needs
+  its owner-message reference and actual words through both send and record paths; cancellation must recheck the
+  current task, authorized recorder, latest decision and source freshness before abandoning received findings.
+
 - A clean ready task workspace can still hold a stopped launch receipt. Continuation recovery must release that
   exact receipt through the Node before replacing the manager's workspace head; checkout drift is not required.
   Preserve the old directory and choose a separate directory and generated branch for the replacement. A changed
@@ -377,3 +381,10 @@ Apple builds, where a cold build costs the most:
   run the read-only `personad extension list` in that same environment and print and verify the home and address again
   (the list itself does not print them), as `scripts/ci/core-sample.py` does; the smoke scripts start their hubs with a
   clean environment for the same reason.
+
+- A managed checkout can have a canonical receipt path while Git retains registration through a symlinked home directory
+  (#21187). Resolve only the registered path for comparison with the guarded checkout; do not relax the actual checkout
+  or Git metadata path checks. Otherwise registration failure masks branch drift and prevents guarded task recovery.
+
+- Routed questions without offered options need one text answer in both structured normalization and final validation
+  (#21202). Preserve punctuation and line breaks; do not apply comma-separated option parsing to free text.
