@@ -235,13 +235,19 @@ export class ClientModel {
     }
   }
   private applyCountsRosterReconcile(hub: string): void {
-    if (!hub) return;
-    const next = reconcileCountsViewsWithRoster(this.countsViews, hub, this.features, this.countsRosterEntries());
-    if (next !== this.countsViews) {
-      this.countsViews = next;
-      this.countsRevision++;
-      this.persistCountsViews(hub);
-      this.notifyStatusHooks();
+    const target = this.countsAuthority();
+    const activeHub = hub || target.activeHubKey();
+    if (!activeHub) return;
+    const features = target.features.length > 0 ? target.features : this.features;
+    const roster = this !== target && this.managers.length > 0
+      ? this.countsRosterEntries()
+      : target.countsRosterEntries();
+    const next = reconcileCountsViewsWithRoster(target.countsViews, activeHub, features, roster);
+    if (next !== target.countsViews) {
+      target.countsViews = next;
+      target.countsRevision++;
+      target.persistCountsViews(activeHub);
+      target.notifyStatusHooks();
     }
   }
   async pushDeviceId(): Promise<string> {
@@ -1271,9 +1277,12 @@ export class ClientModel {
     this.cleanupProfiles.set(id, profile.hubId || id); this.pendingCleanupCount = this.cleanupProfiles.size;
     this.forgettingProfiles.add(id); AssistantViewModel.forgetProfile(id); conversationTopicsStore.forgetHub(id); this.retireViews(id);
     this.retirePairing(id);
+    const profileHubId = profile.hubId;
+    const sharedHubElsewhere = !!profileHubId && profileHubId !== id &&
+      this.profiles.some((item: HubProfile) => item.id !== id && item.hubId === profileHubId);
     let nextCounts = reduceCountsViews(this.countsViews, { event: 'signedOut', hub: id });
-    if (profile.hubId && profile.hubId !== id) {
-      nextCounts = reduceCountsViews(nextCounts, { event: 'signedOut', hub: profile.hubId });
+    if (profileHubId && profileHubId !== id && !sharedHubElsewhere) {
+      nextCounts = reduceCountsViews(nextCounts, { event: 'signedOut', hub: profileHubId });
     }
     if (nextCounts !== this.countsViews) {
       this.countsViews = nextCounts;
@@ -1307,9 +1316,12 @@ export class ClientModel {
     const forgettingLook = deviceLook.forgetHub(id, profile.hubId || id);
     // Retire writes before awaiting credential removal so late callbacks cannot recreate cached content.
     const purging = this.local.purgeHub(id);
+    const purgingCounts = profile.hubId && profile.hubId !== id && !sharedHubElsewhere
+      ? this.local.remove(this.countsViewsKey(profile.hubId))
+      : Promise.resolve();
     this.forgottenProfile = id; this.forgottenEpoch++;
     MutationStore.forgetHub(this.local, id);
-    const cleanup = await Promise.allSettled([forgettingSsh, forgettingRecordings, forgettingLook, purging]);
+    const cleanup = await Promise.allSettled([forgettingSsh, forgettingRecordings, forgettingLook, purging, purgingCounts]);
     let cleanupFailed = cleanup.some((result: PromiseSettledResult<void>): boolean => result.status === 'rejected');
     if (this.context) { try { await ChatAttachments.forgetHub(this.context, profile.hubId || id); } catch (_) { cleanupFailed = true; } }
     if (this.context) { try { clearImagePreviews(this.context, profile.hubId || id); } catch (_) { cleanupFailed = true; } }

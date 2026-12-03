@@ -3,7 +3,8 @@ import type {
   DonePref,
   NotifyPrefsMutationKind,
   NotifyPrefsState,
-  QuietHoursConfig
+  QuietHoursConfig,
+  QuietHoursPatch
 } from '../core/NotificationSettings';
 import {
   clockToMinutes,
@@ -15,12 +16,11 @@ import {
   formatNotifyDurationSpec,
   minutesToClock,
   NotifyPrefsMutationQueue,
-  quietTimeZoneDiffers,
-  toggleManagerMuted
+  quietTimeZoneDiffers
 } from '../core/NotificationSettings';
 import { buildLnModePayload, parseLnModeResponse, pushLnModePath } from '../core/PushIntercepts';
 import { Colors } from '../design/Colors';
-import { PersonaSectionLabel, PersonaSheetHeader } from '../design/NormalizedPrimitives';
+import { PersonaSectionLabel } from '../design/NormalizedPrimitives';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { tr, trError } from '../design/Strings';
 import { Symbols } from '../design/Symbols';
@@ -157,7 +157,7 @@ export struct NotificationSettingsPanel {
         this.lnModeLoaded = true;
       } else {
         const err = lnRes.reason as Object;
-        if (err instanceof HttpFailure && (err.status === 404 || err.status === 405)) {
+        if (err instanceof HttpFailure && (err.status === 404 || err.status === 405 || err.status === 501)) {
           this.lnModeSupported = false;
           this.lnModeEnabled = false;
         }
@@ -239,26 +239,23 @@ export struct NotificationSettingsPanel {
 
   private toggleManagerNotifications(managerId: string, allowNotifications: boolean): void {
     const queue = this.queue;
-    const current = this.prefs;
-    if (!queue || !current) return;
+    if (!queue || !this.prefs) return;
     const ids = this.rosterManagerIds();
-    const nextMuted = toggleManagerMuted(current.muted_managers || [], managerId, !allowNotifications, ids);
-    void queue.enqueueMutedManagers(nextMuted, ids);
+    void queue.enqueueToggleMutedManager(managerId, !allowNotifications, ids);
   }
 
   private quietConfig(): QuietHoursConfig {
     return this.prefs?.quiet || { enabled: false, start: DEFAULT_QUIET_START, end: DEFAULT_QUIET_END };
   }
 
-  private saveQuietHours(next: QuietHoursConfig): void {
+  private saveQuietHours(patch: QuietHoursPatch): void {
     const queue = this.queue;
     if (!queue) return;
     const localTz = currentTimeZoneId();
-    const tz = localTz || next.tz || '';
-    const payload: QuietHoursConfig = tz
-      ? { enabled: next.enabled, start: next.start, end: next.end, tz: tz }
-      : { enabled: next.enabled, start: next.start, end: next.end };
-    void queue.enqueueQuietHours(payload);
+    const withTz: QuietHoursPatch = localTz
+      ? { enabled: patch.enabled, start: patch.start, end: patch.end, tz: localTz }
+      : patch;
+    void queue.enqueueQuietHours(withTz);
   }
 
   private pickQuietClock(which: 'start' | 'end'): void {
@@ -271,14 +268,10 @@ export struct NotificationSettingsPanel {
       selected: seed,
       useMilitaryTime: true,
       onAccept: (result: TimePickerResult): void => {
-        const latest = this.quietConfig();
         const h = result.hour ?? Math.floor(mins / 60);
         const m = result.minute ?? (mins % 60);
         const picked = minutesToClock(h * 60 + m);
-        const next: QuietHoursConfig = which === 'start'
-          ? { enabled: latest.enabled, start: picked, end: latest.end, tz: latest.tz }
-          : { enabled: latest.enabled, start: latest.start, end: picked, tz: latest.tz };
-        this.saveQuietHours(next);
+        this.saveQuietHours(which === 'start' ? { start: picked } : { end: picked });
       }
     });
   }
@@ -571,7 +564,7 @@ export struct NotificationSettingsPanel {
                   const cur = this.quietConfig();
                   if (val === cur.enabled) return;
                   Haptics.selection();
-                  this.saveQuietHours({ enabled: val, start: cur.start, end: cur.end, tz: cur.tz });
+                  this.saveQuietHours({ enabled: val });
                 })
                 .id('notifications.prefs.quiet.toggle')
             }
@@ -813,7 +806,9 @@ export struct NotificationSettingsPanel {
                     Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
                   }
                 }
-              }, (mgr: ResourceRow) => mgr.id + ':' + mgr.title)
+              }, (mgr: ResourceRow, idx: number) =>
+                mgr.id + ':' + mgr.title + ':' + (idx < this.rosterManagers().length - 1 ? '1' : '0')
+              )
             }
             .width('100%')
             .clip(true)
@@ -837,36 +832,5 @@ export struct NotificationSettingsPanel {
       }
     }
     .width('100%')
-  }
-}
-
-@ComponentV2
-export struct NotificationSettingsSheet {
-  @Require @Param model: ClientModel;
-  @Event onClose: () => void = () => {};
-
-  build() {
-    Column({ space: 0 }) {
-      PersonaSheetHeader({
-        title: tr('notifications'),
-        closeIdentity: 'notifications.prefs.sheet.close',
-        showDivider: true,
-        onClose: () => this.onClose()
-      })
-      Scroll() {
-        Column() {
-          NotificationSettingsPanel({ model: this.model, active: true })
-        }
-        .width('100%')
-        .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceM, bottom: Tokens.spaceXl })
-      }
-      .width('100%')
-      .layoutWeight(1)
-      .align(Alignment.TopStart)
-    }
-    .width('100%')
-    .height('100%')
-    .backgroundColor(Colors.sheetBackground)
-    .id('notifications.prefs.sheet')
   }
 }

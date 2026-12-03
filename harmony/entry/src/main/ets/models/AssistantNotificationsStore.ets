@@ -2,6 +2,7 @@ import type {
   AssistantNotificationEntry,
   AssistantNotificationsFilter,
   HeldPushRecord,
+  NotificationAck,
   NotificationRecord
 } from '../core/AssistantNotifications';
 import {
@@ -61,6 +62,8 @@ export class AssistantNotificationsStore {
   private visible: boolean = false;
   private pollTimer: number = -1;
   private stopObservingEvents: (() => void) | undefined = undefined;
+  private ackVersions: Map<string, number> = new Map();
+  private ackOverrides: Map<string, NotificationAck> = new Map();
 
   configure(model: ClientModel): boolean {
     const scope = model.scope();
@@ -100,6 +103,8 @@ export class AssistantNotificationsStore {
       this.intercepts = [];
       this.lowDistractionEnabled = model.pushGradingEnabled === true;
       this.busyIds = [];
+      this.ackVersions.clear();
+      this.ackOverrides.clear();
       this.isRefreshing = false;
       this.errorMessage = '';
       this.state = 'idle';
@@ -144,6 +149,8 @@ export class AssistantNotificationsStore {
     this.intercepts = [];
     this.lowDistractionEnabled = false;
     this.busyIds = [];
+    this.ackVersions.clear();
+    this.ackOverrides.clear();
     this.isRefreshing = false;
     this.errorMessage = '';
     this.state = 'idle';
@@ -177,7 +184,10 @@ export class AssistantNotificationsStore {
 
   refreshDestinations(model?: ClientModel): void {
     const active = model || this.boundModel;
-    if (!active || !this.lowDistractionEnabled || this.intercepts.length === 0) return;
+    if (!active) return;
+    if (this.records.length === 0 && (!this.lowDistractionEnabled || this.intercepts.length === 0)) {
+      return;
+    }
     this.applyRecords(active);
   }
 
@@ -190,7 +200,7 @@ export class AssistantNotificationsStore {
     void this.load(model);
   }
 
-  handlePushGradingChanged(model: ClientModel, enabled: boolean): void {
+  handlePushGradingChanged(model: ClientModel, enabled: boolean, bypassConnectedGate: boolean = false): void {
     this.configureIfNeeded(model);
     if (this.lowDistractionEnabled !== enabled) {
       this.lowDistractionEnabled = enabled;
@@ -204,13 +214,13 @@ export class AssistantNotificationsStore {
       this.pendingReload = true;
       return;
     }
-    void this.load(model);
+    void this.load(model, 150, bypassConnectedGate);
   }
 
-  async load(model: ClientModel = this.boundModel!, limit: number = 150): Promise<void> {
+  async load(model: ClientModel = this.boundModel!, limit: number = 150, bypassConnectedGate: boolean = false): Promise<void> {
     if (!model) return;
     this.configureIfNeeded(model);
-    if (!model.profile.id || (!model.connected && !model.demo)) {
+    if (!model.profile.id || (!bypassConnectedGate && !model.connected && !model.demo)) {
       return;
     }
     if (this.inFlightTask) {
@@ -223,6 +233,39 @@ export class AssistantNotificationsStore {
     const task = this.runLoad(model, limit, epoch, seq);
     this.inFlightTask = task;
     await task;
+  }
+
+  private cloneWithAck(record: NotificationRecord, ack: NotificationAck): NotificationRecord {
+    return {
+      id: record.id,
+      kind: record.kind,
+      source: record.source,
+      title: record.title,
+      body: record.body,
+      at: record.at,
+      machine_id: record.machine_id,
+      session_id: record.session_id,
+      conversation_title: record.conversation_title,
+      todo_id: record.todo_id,
+      task_id: record.task_id,
+      task_title: record.task_title,
+      run_id: record.run_id,
+      run_status: record.run_status,
+      space: record.space,
+      held: record.held,
+      held_reason: record.held_reason,
+      push_id: record.push_id,
+      push_level: record.push_level,
+      delivery_failed: record.delivery_failed,
+      delivery_outcome: record.delivery_outcome,
+      delivery_reason: record.delivery_reason,
+      delivery_followup_sent: record.delivery_followup_sent,
+      delivery_suppress_wake: record.delivery_suppress_wake,
+      fallback_channel: record.fallback_channel,
+      fallback_status: record.fallback_status,
+      fallback_reason: record.fallback_reason,
+      ack
+    };
   }
 
   private async runLoad(model: ClientModel, limit: number, epoch: number, seq: number): Promise<void> {
@@ -240,6 +283,7 @@ export class AssistantNotificationsStore {
     try {
       while (current()) {
         this.pendingReload = false;
+        const preLoadVersions = new Map<string, number>(this.ackVersions);
         try {
           const repo = model.repo();
           const settled = await Promise.allSettled([
@@ -278,7 +322,21 @@ export class AssistantNotificationsStore {
           this.intercepts = nextIntercepts;
 
           if (notifRes.status === 'fulfilled') {
-            this.records = parseAssistantNotificationsResponse(notifRes.value);
+            const rawRecords = parseAssistantNotificationsResponse(notifRes.value);
+            this.records = rawRecords.map((rec: NotificationRecord) => {
+              const curVer = this.ackVersions.get(rec.id) || 0;
+              const preVer = preLoadVersions.get(rec.id) || 0;
+              if (this.isBusy(rec.id) || curVer > preVer) {
+                const overrideAck = this.ackOverrides.get(rec.id);
+                if (overrideAck) {
+                  return this.cloneWithAck(rec, overrideAck);
+                }
+              } else if (curVer > 0) {
+                this.ackVersions.delete(rec.id);
+                this.ackOverrides.delete(rec.id);
+              }
+              return rec;
+            });
             this.applyRecords(model);
             this.errorMessage = '';
             this.state = 'ready';
@@ -328,40 +386,17 @@ export class AssistantNotificationsStore {
     const scope = model.scope();
     const previous = this.records[idx];
     const nextState: 'handled' | 'unhandled' = handled ? 'handled' : 'unhandled';
+    const optimisticAck: NotificationAck = handled
+      ? { state: 'handled', at: new Date().toISOString() }
+      : { state: 'unhandled' };
 
     this.setBusy(id, true);
-    const optimistic: NotificationRecord = {
-      id: previous.id,
-      kind: previous.kind,
-      source: previous.source,
-      title: previous.title,
-      body: previous.body,
-      at: previous.at,
-      machine_id: previous.machine_id,
-      session_id: previous.session_id,
-      conversation_title: previous.conversation_title,
-      todo_id: previous.todo_id,
-      task_id: previous.task_id,
-      task_title: previous.task_title,
-      run_id: previous.run_id,
-      run_status: previous.run_status,
-      space: previous.space,
-      held: previous.held,
-      held_reason: previous.held_reason,
-      push_id: previous.push_id,
-      push_level: previous.push_level,
-      delivery_failed: previous.delivery_failed,
-      delivery_outcome: previous.delivery_outcome,
-      delivery_reason: previous.delivery_reason,
-      delivery_followup_sent: previous.delivery_followup_sent,
-      delivery_suppress_wake: previous.delivery_suppress_wake,
-      fallback_channel: previous.fallback_channel,
-      fallback_status: previous.fallback_status,
-      fallback_reason: previous.fallback_reason,
-      ack: handled ? { state: 'handled', at: new Date().toISOString() } : { state: 'unhandled' }
-    };
+    const optimisticVer = (this.ackVersions.get(id) || 0) + 1;
+    this.ackVersions.set(id, optimisticVer);
+    this.ackOverrides.set(id, optimisticAck);
+    const optimistic = this.cloneWithAck(previous, optimisticAck);
 
-    this.records = this.records.map((item: NotificationRecord, index: number) => index === idx ? optimistic : item);
+    this.records = this.records.map((item: NotificationRecord) => item.id === id ? optimistic : item);
     this.applyRecords(model);
 
     try {
@@ -374,6 +409,9 @@ export class AssistantNotificationsStore {
       );
       if (!this.matchesScope(model, epoch)) return false;
       const updated = parseNotificationAckResponse(res);
+      const settledAck = updated ? updated.ack : optimisticAck;
+      this.ackVersions.set(id, optimisticVer + 1);
+      this.ackOverrides.set(id, settledAck);
       if (updated) {
         this.records = this.records.map((item: NotificationRecord) => item.id === id ? updated : item);
         this.applyRecords(model);
@@ -382,7 +420,9 @@ export class AssistantNotificationsStore {
       return true;
     } catch (err) {
       if (!this.matchesScope(model, epoch)) return false;
-      this.records = this.records.map((item: NotificationRecord) => item.id === id ? previous : item);
+      this.ackVersions.set(id, optimisticVer + 1);
+      this.ackOverrides.set(id, previous.ack);
+      this.records = this.records.map((item: NotificationRecord) => item.id === id ? this.cloneWithAck(item, previous.ack) : item);
       this.applyRecords(model);
       Haptics.error();
       toastCenter.error(this.formatFailure(err as Object));
@@ -398,11 +438,25 @@ export class AssistantNotificationsStore {
     if (model !== this.boundModel) return;
     if (type === 'hello') {
       const parsed = Wire.parse(payload);
-      if (Wire.has(parsed, 'push_grading')) {
-        this.handlePushGradingChanged(model, Wire.bool(parsed, 'push_grading'));
-      } else {
-        void this.load(model);
+      const hasPushGrading = Wire.has(parsed, 'push_grading');
+      const gradingEnabled = hasPushGrading ? Wire.bool(parsed, 'push_grading') : this.lowDistractionEnabled;
+      const epoch = this.scopeEpoch;
+      if (hasPushGrading && this.lowDistractionEnabled !== gradingEnabled) {
+        this.lowDistractionEnabled = gradingEnabled;
+        if (!gradingEnabled) {
+          this.intercepts = [];
+          this.applyRecords(model);
+        }
       }
+      // ClientModel notifies eventListeners before flipping `connected = true` on `'hello'`.
+      Promise.resolve().then(() => {
+        if (model !== this.boundModel || epoch !== this.scopeEpoch) return;
+        if (hasPushGrading) {
+          this.handlePushGradingChanged(model, gradingEnabled, true);
+        } else {
+          void this.load(model, 150, true);
+        }
+      });
       return;
     }
     if (type === 'assistant_notifications') {

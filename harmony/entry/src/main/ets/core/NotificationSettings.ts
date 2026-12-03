@@ -33,6 +33,13 @@ export interface CoreNotifyPrefsPatch {
   readonly lock_details?: boolean;
 }
 
+export interface QuietHoursPatch {
+  readonly enabled?: boolean;
+  readonly start?: string;
+  readonly end?: string;
+  readonly tz?: string;
+}
+
 export type NotifyPrefsMutationKind = 'core' | 'mute_while_desktop' | 'muted_managers' | 'quiet';
 
 export const DEFAULT_QUIET_START = '23:00';
@@ -41,6 +48,19 @@ export const DEFAULT_LONG_TURN_SECONDS = 60;
 export const DEFAULT_DONE_DELAY_SECONDS = 60;
 export const MAX_MUTED_MANAGERS = 64;
 export const PUSH_REGISTRATION_REQUIRED_CODE = 'push_registration_required';
+
+function mergeQuietHours(base: QuietHoursConfig | undefined, patch: QuietHoursPatch): QuietHoursConfig {
+  const seed: QuietHoursConfig = base || { enabled: false, start: DEFAULT_QUIET_START, end: DEFAULT_QUIET_END };
+  const rawStart = patch.start !== undefined ? patch.start.trim() : seed.start;
+  const rawEnd = patch.end !== undefined ? patch.end.trim() : seed.end;
+  const tzCandidate = patch.tz !== undefined ? patch.tz.trim() : (seed.tz || '').trim();
+  return {
+    enabled: patch.enabled !== undefined ? patch.enabled : seed.enabled,
+    start: isValidClockHHMM(rawStart) ? rawStart : seed.start,
+    end: isValidClockHHMM(rawEnd) ? rawEnd : seed.end,
+    ...(tzCandidate ? { tz: tzCandidate } : {})
+  };
+}
 
 function isRecord(value: Object | undefined | null): value is Record<string, Object> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
@@ -338,6 +358,23 @@ export class NotifyPrefsMutationQueue {
     );
   }
 
+  enqueueToggleMutedManager(
+    managerId: string,
+    muted: boolean,
+    rosterManagerIds?: readonly string[]
+  ): Promise<boolean> {
+    const apply = (cur: NotifyPrefsState): NotifyPrefsState => ({
+      ...cur,
+      muted_managers: toggleManagerMuted(cur.muted_managers || [], managerId, muted, rosterManagerIds)
+    });
+    return this.enqueue(
+      'muted_managers',
+      apply,
+      (base: NotifyPrefsState) =>
+        buildMutedManagersPayload(toggleManagerMuted(base.muted_managers || [], managerId, muted, rosterManagerIds), rosterManagerIds)
+    );
+  }
+
   enqueueMutedManagers(
     mutedIds: readonly string[],
     rosterManagerIds?: readonly string[]
@@ -352,17 +389,15 @@ export class NotifyPrefsMutationQueue {
     );
   }
 
-  enqueueQuietHours(quiet: QuietHoursConfig): Promise<boolean> {
-    const normalized: QuietHoursConfig = {
-      enabled: quiet.enabled,
-      start: isValidClockHHMM(quiet.start) ? quiet.start.trim() : DEFAULT_QUIET_START,
-      end: isValidClockHHMM(quiet.end) ? quiet.end.trim() : DEFAULT_QUIET_END,
-      ...(quiet.tz && quiet.tz.trim() ? { tz: quiet.tz.trim() } : {})
-    };
+  enqueueQuietHours(patch: QuietHoursPatch): Promise<boolean> {
+    const apply = (cur: NotifyPrefsState): NotifyPrefsState => ({
+      ...cur,
+      quiet: mergeQuietHours(cur.quiet, patch)
+    });
     return this.enqueue(
       'quiet',
-      (cur: NotifyPrefsState): NotifyPrefsState => ({ ...cur, quiet: normalized }),
-      () => buildQuietHoursPayload(normalized)
+      apply,
+      (base: NotifyPrefsState) => buildQuietHoursPayload(mergeQuietHours(base.quiet, patch))
     );
   }
 

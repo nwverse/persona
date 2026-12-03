@@ -53,7 +53,7 @@ export struct AssistantNotificationsPage {
     this.store.configure(this.model);
   }
 
-  @Monitor('model.todos', 'model.machines')
+  @Monitor('model.todos', 'model.machines', 'model.mainMachineId')
   onDestinationsChanged(): void {
     this.store.refreshDestinations(this.model);
   }
@@ -102,21 +102,31 @@ export struct AssistantNotificationsPage {
       this.onOpenLink(dest.url);
       return;
     }
+    const targetGroup = dest.group || this.model.profile.id;
+    const targetManager = this.model.profile.manager;
     const pool = this.model.directorySessions.concat(this.model.sessions).concat(this.model.conversations);
     const existing = pool.find((r: ResourceRow) =>
-      r.machine === dest.machineId && (r.session || r.id) === dest.sessionId
+      r.machine === dest.machineId &&
+      (r.session || r.id) === dest.sessionId &&
+      (r.group === targetGroup ||
+        (!r.group && targetGroup === this.model.profile.id) ||
+        (!!dest.group && dest.group === this.model.profile.hubId && r.group === this.model.profile.id)) &&
+      (r.manager === targetManager || !r.manager)
     );
     if (existing) {
       this.onClose();
       this.onOpenSession(existing);
       return;
     }
+    const rowGroup = dest.group && dest.group === this.model.profile.hubId
+      ? this.model.profile.id
+      : (dest.group || this.model.profile.id);
     const row = ResourceRow.from(
       Wire.payload(['id', 'session_id', 'machine_id', 'manager', 'title'],
         [dest.sessionId, dest.sessionId, dest.machineId, this.model.profile.manager, tr('agent_untitled')]),
       'session'
     );
-    row.group = dest.group || this.model.profile.id;
+    row.group = rowGroup;
     row.manager = this.model.profile.manager;
     row.machine = dest.machineId;
     row.session = dest.sessionId;
@@ -139,6 +149,47 @@ export struct AssistantNotificationsPage {
   private fallbackLabel(badge: NotificationFallbackBadge): string {
     const channelName = badge.channel.trim() || '-';
     return tr(badge.labelKey).replace('{channel}', channelName);
+  }
+
+  private destinationKey(dest: AssistantNotificationDestination | null | undefined): string {
+    if (!dest) return 'none';
+    if (dest.kind === 'session') {
+      return 'session:' + dest.machineId + ':' + dest.sessionId + ':' + (dest.group || '');
+    }
+    if (dest.kind === 'todo') return 'todo:' + dest.todoId;
+    if (dest.kind === 'task_run') return 'task_run:' + dest.taskId + ':' + (dest.runId || '');
+    return 'url:' + dest.url;
+  }
+
+  private deliveryBadgeKey(badge: NotificationDeliveryBadge | undefined): string {
+    if (!badge) return 'none';
+    return badge.tone + '|' + badge.labelKey + '|' + (badge.detail || '');
+  }
+
+  private fallbackBadgeKey(badge: NotificationFallbackBadge | undefined): string {
+    if (!badge) return 'none';
+    return badge.tone + '|' + badge.labelKey + '|' + badge.channel + '|' + (badge.detail || '');
+  }
+
+  private entryRenderKey(entry: AssistantNotificationEntry): string {
+    return [
+      entry.id,
+      entry.isHandled ? '1' : '0',
+      entry.canAck ? '1' : '0',
+      entry.record?.held === true ? '1' : '0',
+      entry.heldReasonKey,
+      entry.title,
+      entry.summary,
+      String(entry.extraLines.length),
+      entry.extraLines.join('\u001f'),
+      entry.runStatus || '',
+      entry.sourceLabel,
+      String(entry.timestampMs),
+      this.destinationKey(entry.destination),
+      this.deliveryBadgeKey(entry.deliveryBadge),
+      this.fallbackBadgeKey(entry.fallbackBadge),
+      this.store.isBusy(entry.id) ? '1' : '0'
+    ].join('\u001e');
   }
 
   private runStatusTone(status: string): PersonaStatusTone {
@@ -388,37 +439,67 @@ export struct AssistantNotificationsPage {
 
       // Delivery / Fallback / Routine status badges
       if (entry.deliveryBadge || entry.fallbackBadge || entry.runStatus) {
-        Flex({
-          wrap: FlexWrap.Wrap,
-          alignItems: ItemAlign.Center,
-          alignContent: FlexAlign.Center,
-          space: { main: LengthMetrics.vp(Tokens.spaceSm), cross: LengthMetrics.vp(Tokens.spaceXs) }
-        }) {
-          if (entry.runStatus) {
-            PersonaStatusPill({
-              tone: this.runStatusTone(entry.runStatus),
-              label: this.runStatusLabel(entry.runStatus),
-              showDot: true
-            })
+        Column({ space: Tokens.spaceXs }) {
+          Flex({
+            wrap: FlexWrap.Wrap,
+            alignItems: ItemAlign.Center,
+            alignContent: FlexAlign.Center,
+            space: { main: LengthMetrics.vp(Tokens.spaceSm), cross: LengthMetrics.vp(Tokens.spaceXs) }
+          }) {
+            if (entry.runStatus) {
+              PersonaStatusPill({
+                tone: this.runStatusTone(entry.runStatus),
+                label: this.runStatusLabel(entry.runStatus),
+                showDot: true
+              })
+            }
+            if (entry.deliveryBadge) {
+              PersonaStatusPill({
+                tone: this.deliveryTone(entry.deliveryBadge),
+                label: tr(entry.deliveryBadge.labelKey),
+                showDot: true,
+                identity: 'notifications.row.delivery.' + entry.id
+              })
+            }
+            if (entry.fallbackBadge) {
+              PersonaStatusPill({
+                tone: this.fallbackTone(entry.fallbackBadge),
+                label: this.fallbackLabel(entry.fallbackBadge),
+                showDot: true,
+                identity: 'notifications.row.fallback.' + entry.id
+              })
+            }
           }
-          if (entry.deliveryBadge) {
-            PersonaStatusPill({
-              tone: this.deliveryTone(entry.deliveryBadge),
-              label: tr(entry.deliveryBadge.labelKey) + (entry.deliveryBadge.detail ? ' · ' + entry.deliveryBadge.detail : ''),
-              showDot: true,
-              identity: 'notifications.row.delivery.' + entry.id
-            })
+          .width('100%')
+
+          if (entry.deliveryBadge && entry.deliveryBadge.detail) {
+            Text(entry.deliveryBadge.detail)
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+              .fontColor(entry.deliveryBadge.tone === 'danger' ? Colors.danger : Colors.secondary)
+              .maxLines(3)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+              .id('notifications.row.delivery_detail.' + entry.id)
           }
-          if (entry.fallbackBadge) {
-            PersonaStatusPill({
-              tone: this.fallbackTone(entry.fallbackBadge),
-              label: this.fallbackLabel(entry.fallbackBadge) + (entry.fallbackBadge.detail ? ' · ' + entry.fallbackBadge.detail : ''),
-              showDot: true,
-              identity: 'notifications.row.fallback.' + entry.id
-            })
+
+          if (entry.fallbackBadge && entry.fallbackBadge.detail) {
+            Text(entry.fallbackBadge.detail)
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+              .fontColor(entry.fallbackBadge.tone === 'danger' ? Colors.danger : Colors.secondary)
+              .maxLines(3)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .width('100%')
+              .id('notifications.row.fallback_detail.' + entry.id)
           }
         }
         .width('100%')
+        .alignItems(HorizontalAlign.Start)
       }
 
       // Action bar: Open Destination + Mark Handled / Reopen
@@ -659,12 +740,10 @@ export struct AssistantNotificationsPage {
               ListItem() {
                 this.notificationCard(entry)
               }
-              .swipeAction({
+              .swipeAction(entry.canAck ? {
                 end: () => this.swipeAckAction(entry)
-              })
-            }, (entry: AssistantNotificationEntry) =>
-              entry.id + ':' + (entry.isHandled ? '1' : '0') + ':' + entry.heldReasonKey + ':' + String(this.store.isBusy(entry.id))
-            )
+              } : undefined)
+            }, (entry: AssistantNotificationEntry) => this.entryRenderKey(entry))
           }
           .cachedCount(5)
           .width('100%')

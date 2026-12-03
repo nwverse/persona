@@ -214,7 +214,8 @@ const { phoneSettingsSearchCatalog } = await import('../entry/src/main/ets/core/
 const { ClientModel } = await import('../entry/src/main/ets/models/ClientModel.ets');
 const { AssistantNotificationsStore } = await import('../entry/src/main/ets/models/AssistantNotificationsStore.ets');
 const { DemoRepository } = await import('../entry/src/main/ets/models/DemoRepository.ets');
-const { ResourceRow } = await import('../entry/src/main/ets/models/Wire.ets');
+const { HubProfile, ResourceRow } = await import('../entry/src/main/ets/models/Wire.ets');
+const { HubTransport, EndpointConfig, HttpFailure } = await import('../entry/src/main/ets/platform/HubTransport.ets');
 
 const etsRoot = new URL('../entry/src/main/ets/', import.meta.url);
 const resRoot = new URL('../entry/src/main/resources/', import.meta.url);
@@ -420,7 +421,7 @@ test('AssistantNotificationsStore: handles ack optimistic update, failure rollba
   toastErrors.length = 0;
   let calls = [];
   let failAck = false;
-  let mode = 200; // 200 ok | 404 unsupported
+  let mode = 200; // 200 ok | 404 unsupported | 501 notif_only_unsupported
   const listeners = new Set();
   const notifState = {
     notifications: [
@@ -451,9 +452,12 @@ test('AssistantNotificationsStore: handles ack optimistic update, failure rollba
         call: async (path, method = 'GET', body = {}) => {
           calls.push({ path, method, body });
           if (mode === 404) {
-            throw { status: 404, code: 'not_found', message: 'not_found' };
+            throw new HttpFailure(404, 'not_found');
           }
           if (path.startsWith('/api/v1/assistant/notifications?')) {
+            if (mode === 501) {
+              throw new HttpFailure(501, 'unimplemented');
+            }
             return { notifications: structuredClone(notifState.notifications) };
           }
           if (path === '/api/v1/push/ln-mode') {
@@ -505,7 +509,197 @@ test('AssistantNotificationsStore: handles ack optimistic update, failure rollba
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(store.unhandledCount, 1);
 
+  // Notifications endpoint returns 501 while /ln-mode still enabled -> stays ready with intercepts only
+  mode = 501;
+  notifState.ln = true;
+  await store.load(fakeModel);
+  assert.equal(store.state, 'ready');
+  assert.equal(store.unhandledCount, 1);
+
+  // Legacy hub returns 404 for both -> unsupported, cleared state, zero error banner
+  mode = 404;
+  await store.load(fakeModel);
+  assert.equal(store.state, 'unsupported');
+  assert.equal(store.entries.length, 0);
+  assert.equal(store.unhandledCount, 0);
+  assert.equal(store.lowDistractionEnabled, false);
+  assert.equal(store.errorMessage, '');
+
   store.dispose();
+});
+
+test('AssistantNotificationsStore: preserves concurrent/recent ack across stale GET, refreshes destinations without ln-mode, and loads on hello', async () => {
+  toastErrors.length = 0;
+  const deferred = () => {
+    let resolve, reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  };
+
+  let getNotifGate = null;
+  let ackGate = null;
+  let serverAckState = 'unhandled';
+  const listeners = new Set();
+
+  const raceModel = {
+    profile: { id: 'hub-race', manager: 'personal', hubId: 'hub-race' },
+    connected: true,
+    demo: false,
+    rosterDefaultId: 'personal',
+    mainMachineId: '',
+    machines: [],
+    todos: [],
+    pushGradingEnabled: false,
+    scope: () => '["hub-race","personal"]',
+    connectionGeneration: () => 1,
+    owns: (g, s) => g === 1 && s === '["hub-race","personal"]',
+    observeEvents(cb) {
+      listeners.add(cb);
+      return () => listeners.delete(cb);
+    },
+    repo() {
+      return {
+        call: async (path, method = 'GET', body = {}) => {
+          if (path.startsWith('/api/v1/assistant/notifications?')) {
+            if (getNotifGate) {
+              const gate = getNotifGate;
+              getNotifGate = null;
+              return gate.promise;
+            }
+            return {
+              notifications: [
+                { id: 'n-race', kind: 'notify_user', title: 'Session ping', session_id: 'sess-9', at: '2026-12-03T10:00:00Z', ack: { state: serverAckState } }
+              ]
+            };
+          }
+          if (path === '/api/v1/push/ln-mode') {
+            return { enabled: false };
+          }
+          if (path.endsWith('/ack') && method === 'POST') {
+            if (ackGate) {
+              const gate = ackGate;
+              ackGate = null;
+              return gate.promise;
+            }
+            serverAckState = body.state;
+            return {
+              notification: {
+                id: 'n-race', kind: 'notify_user', title: 'Session ping', session_id: 'sess-9', at: '2026-12-03T10:00:00Z',
+                ack: { state: serverAckState, at: '2026-12-03T10:01:00Z' }
+              }
+            };
+          }
+          return {};
+        }
+      };
+    }
+  };
+
+  const store = new AssistantNotificationsStore();
+  await store.load(raceModel);
+  assert.equal(store.entries.length, 1);
+  assert.equal(store.entries[0].destination, null);
+  assert.equal(store.unhandledCount, 1);
+
+  // refreshDestinations must recompute session_id-only links even while lowDistractionEnabled === false
+  raceModel.machines = [{ id: 'mac-late' }];
+  store.refreshDestinations(raceModel);
+  assert.deepEqual(store.entries[0].destination, {
+    kind: 'session',
+    group: '',
+    machineId: 'mac-late',
+    sessionId: 'sess-9'
+  });
+
+  // Case 1: GET leaves server first, toggleAck completes BEFORE stale GET settles -> must NOT revert
+  const gate1 = deferred();
+  getNotifGate = gate1;
+  const staleLoad = store.load(raceModel);
+  await Promise.resolve();
+  const ackRes = await store.toggleAck(raceModel, 'n-race', true);
+  assert.equal(ackRes, true);
+  assert.equal(store.unhandledCount, 0);
+  gate1.resolve({
+    notifications: [
+      { id: 'n-race', kind: 'notify_user', title: 'Session ping', session_id: 'sess-9', at: '2026-12-03T10:00:00Z', ack: { state: 'unhandled' } }
+    ]
+  });
+  await staleLoad;
+  assert.equal(store.entries[0].isHandled, true);
+  assert.equal(store.unhandledCount, 0);
+
+  // Case 2: GET settles while POST /ack is still in-flight (busy), then POST /ack fails -> preserves optimistic then rolls back cleanly
+  const gate2 = deferred();
+  const ackDeferred = deferred();
+  getNotifGate = gate2;
+  ackGate = ackDeferred;
+  const loadDuringAck = store.load(raceModel);
+  await Promise.resolve();
+  const unackTask = store.toggleAck(raceModel, 'n-race', false);
+  assert.equal(store.entries[0].isHandled, false);
+  gate2.resolve({
+    notifications: [
+      { id: 'n-race', kind: 'notify_user', title: 'Session ping', session_id: 'sess-9', at: '2026-12-03T10:00:00Z', ack: { state: 'handled' } }
+    ]
+  });
+  await loadDuringAck;
+  assert.equal(store.entries[0].isHandled, false); // Optimistic override preserved while busy
+  ackDeferred.reject(new Error('ack_timeout'));
+  assert.equal(await unackTask, false);
+  assert.equal(store.entries[0].isHandled, true); // Rolled back cleanly
+
+  // Fresh GET after ack settled picks up server truth normally
+  serverAckState = 'unhandled';
+  await store.load(raceModel);
+  assert.equal(store.entries[0].isHandled, false);
+  assert.equal(store.unhandledCount, 1);
+  store.dispose();
+
+  // Case 3: 'hello' event arrives BEFORE ClientModel sets `connected = true`
+  const helloListeners = new Set();
+  const helloModel = {
+    profile: { id: 'hub-hello', manager: 'assistant', hubId: 'hub-hello' },
+    connected: false,
+    demo: false,
+    rosterDefaultId: 'assistant',
+    mainMachineId: 'mac-1',
+    machines: [{ id: 'mac-1' }],
+    todos: [],
+    pushGradingEnabled: undefined,
+    scope: () => '["hub-hello","assistant"]',
+    connectionGeneration: () => 2,
+    owns: (g, s) => g === 2 && s === '["hub-hello","assistant"]',
+    observeEvents(cb) {
+      helloListeners.add(cb);
+      return () => helloListeners.delete(cb);
+    },
+    repo() {
+      if (!this.connected) throw new Error('offline');
+      return {
+        call: async (path) => {
+          if (path.startsWith('/api/v1/assistant/notifications?')) {
+            return {
+              notifications: [
+                { id: 'n-hello', kind: 'notify_user', title: 'After hello', at: '2026-12-03T10:10:00Z', ack: { state: 'unhandled' } }
+              ]
+            };
+          }
+          if (path === '/api/v1/push/ln-mode') return { enabled: false };
+          return {};
+        }
+      };
+    }
+  };
+  const helloStore = new AssistantNotificationsStore();
+  helloStore.configure(helloModel);
+  assert.equal(helloStore.state, 'idle');
+  for (const cb of helloListeners) cb(JSON.stringify({ type: 'hello', hub_id: 'hub-hello', push_grading: false }), 'hello');
+  helloModel.connected = true; // Mirrors ClientModel.event() setting connected = true immediately after eventListeners loop
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(helloStore.state, 'ready');
+  assert.equal(helloStore.unhandledCount, 1);
+  assert.equal(helloStore.entries[0]?.id, 'n-hello');
+  helloStore.dispose();
 });
 
 test('CountsView: replays spec/fixtures/counts/views.json, enforces 16 KiB limit, epoch/rev ordering, and roster/feature gates', () => {
@@ -594,7 +788,6 @@ test('CountsView: replays spec/fixtures/counts/views.json, enforces 16 KiB limit
 });
 
 test('ClientModel + HubTransport: advertises counts_view, ingests WS counts/push_grading frames, persists/purges, and updates badges cleanly', async () => {
-  const { HubTransport, EndpointConfig } = await import('../entry/src/main/ets/platform/HubTransport.ets');
   const transport = new HubTransport(new EndpointConfig('https://desk.test/', '', 'tok'));
   let connectedPath = '';
   transport.connectSecure = async (reqPath) => {
@@ -681,6 +874,69 @@ test('ClientModel + HubTransport: advertises counts_view, ingests WS counts/push
 
   model.connected = false;
   assert.equal(model.phoneNeedsYouBadge(() => false), 0);
+
+  // Detached viewFor() routes applyCountsRosterReconcile through countsAuthority()
+  const root = new ClientModel();
+  stopClientTimers(root);
+  root.profile = new HubProfile('prof-root', 'Root', 'https://root.test');
+  root.profile.hubId = 'hub-auth';
+  root.profile.manager = 'assistant';
+  root.connected = true;
+  root.features = ['counts_view'];
+  root.managers = [ResourceRow.from({ id: 'assistant', online: true, counts_view: true }, 'manager')];
+  root.event(JSON.stringify({
+    type: 'counts',
+    manager: 'assistant',
+    view: {
+      epoch: 'ep-auth',
+      rev: 1,
+      as_of: 2000,
+      build: '1.0.0',
+      counts: { agents_needs_you: { n: 4 }, todos_needs_you: { n: 2 }, persona_cards: { n: 1 } }
+    }
+  }));
+  assert.equal(root.phoneAgentBadge(() => false), 4);
+  assert.ok(root.local.data.has(root.countsViewsKey('hub-auth')));
+
+  const child = new ClientModel();
+  stopClientTimers(child);
+  child.detached = true;
+  child.directoryParent = root;
+  child.profile = new HubProfile('prof-root', 'Child', 'https://root.test');
+  child.profile.hubId = 'hub-auth';
+  child.profile.manager = 'work';
+  child.managers = [ResourceRow.from({ id: 'assistant', online: true, counts_view: false }, 'manager')];
+  child.applyCountsRosterReconcile('hub-auth');
+  assert.equal(root.phoneAgentBadge(() => false), 0);
+  assert.equal(root.local.data.has(root.countsViewsKey('hub-auth')), false);
+
+  // Re-seed view under distinct hubId and test forgetProfile() cleanup
+  root.managers = [ResourceRow.from({ id: 'assistant', online: true, counts_view: true }, 'manager')];
+  root.event(JSON.stringify({
+    type: 'counts',
+    manager: 'assistant',
+    view: {
+      epoch: 'ep-auth',
+      rev: 2,
+      as_of: 2001,
+      build: '1.0.0',
+      counts: { agents_needs_you: { n: 3 } }
+    }
+  }));
+  assert.ok(root.local.data.has(root.countsViewsKey('hub-auth')));
+
+  // When another profile still shares hub-auth, forgetting prof-root preserves shared hub cache
+  const sharedOther = new HubProfile('prof-other', 'Other', 'https://root.test');
+  sharedOther.hubId = 'hub-auth';
+  sharedOther.manager = 'work';
+  root.profiles = [root.profile, sharedOther];
+  await root.forgetProfile('prof-root');
+  assert.ok(root.local.data.has(root.countsViewsKey('hub-auth')));
+
+  // When no other profile shares hub-auth, forgetProfile() removes distinct hubId counts cache & in-memory counts
+  await root.forgetProfile('prof-other');
+  assert.equal(root.local.data.has(root.countsViewsKey('hub-auth')), false);
+  assert.equal(root.countsViews['hub-auth'], undefined);
 });
 
 test('NotificationSettings: isolated partial PUT payloads, roster filtering, FIFO queue, single-edit rollback, and 409 push_registration_required retry', async () => {
@@ -758,6 +1014,84 @@ test('NotificationSettings: isolated partial PUT payloads, roster filtering, FIF
   assert.equal(await q409.enqueueMuteWhileDesktop(true), true);
   assert.equal(registrations, 1);
   assert.equal(putAttempts, 2);
+
+  // Concurrent muted_managers and quiet field deltas when edit #1 fails must NOT commit failed edit #1
+  const mutePayloads = [];
+  const md1 = deferred();
+  const md2 = deferred();
+  const qMuted = new prefsCore.NotifyPrefsMutationQueue({
+    putPrefs: async (payload) => {
+      mutePayloads.push(structuredClone(payload));
+      return mutePayloads.length === 1 ? md1.promise : md2.promise;
+    },
+    registerDevice: async () => true,
+    onApplied: () => {}
+  });
+  qMuted.setLoaded({
+    input: true,
+    done: 'long',
+    live_activity: true,
+    lock_details: false,
+    mute_while_desktop: false,
+    muted_managers: []
+  });
+  const mp1 = qMuted.enqueueToggleMutedManager('assistant', true, ['assistant', 'work']);
+  const mp2 = qMuted.enqueueToggleMutedManager('work', true, ['assistant', 'work']);
+  assert.deepEqual(mutePayloads[0], { muted_managers: ['assistant'] });
+  assert.deepEqual(qMuted.getShown().muted_managers, ['assistant', 'work']);
+  md1.reject(new Error('mute_1_failed'));
+  assert.equal(await mp1, false);
+  await Promise.resolve();
+  assert.deepEqual(mutePayloads[1], { muted_managers: ['work'] });
+  md2.resolve({
+    input: true,
+    done: 'long',
+    live_activity: true,
+    lock_details: false,
+    mute_while_desktop: false,
+    muted_managers: ['work']
+  });
+  assert.equal(await mp2, true);
+  assert.deepEqual(qMuted.getConfirmed().muted_managers, ['work']);
+
+  const quietPayloads = [];
+  const qd1 = deferred();
+  const qd2 = deferred();
+  const qQuiet = new prefsCore.NotifyPrefsMutationQueue({
+    putPrefs: async (payload) => {
+      quietPayloads.push(structuredClone(payload));
+      return quietPayloads.length === 1 ? qd1.promise : qd2.promise;
+    },
+    registerDevice: async () => true,
+    onApplied: () => {}
+  });
+  qQuiet.setLoaded({
+    input: true,
+    done: 'long',
+    live_activity: true,
+    lock_details: false,
+    mute_while_desktop: false,
+    quiet: { enabled: true, start: '23:00', end: '07:00', tz: 'Asia/Shanghai' }
+  });
+  const qp1 = qQuiet.enqueueQuietHours({ start: '22:00', tz: 'Asia/Shanghai' });
+  const qp2 = qQuiet.enqueueQuietHours({ end: '06:30', tz: 'Asia/Shanghai' });
+  assert.deepEqual(quietPayloads[0], { quiet: { enabled: true, start: '22:00', end: '07:00', tz: 'Asia/Shanghai' } });
+  assert.deepEqual(qQuiet.getShown().quiet, { enabled: true, start: '22:00', end: '06:30', tz: 'Asia/Shanghai' });
+  qd1.reject(new Error('quiet_start_failed'));
+  assert.equal(await qp1, false);
+  await Promise.resolve();
+  // Because qp1 failed, qp2 MUST start from confirmed start='23:00' instead of failed '22:00'
+  assert.deepEqual(quietPayloads[1], { quiet: { enabled: true, start: '23:00', end: '06:30', tz: 'Asia/Shanghai' } });
+  qd2.resolve({
+    input: true,
+    done: 'long',
+    live_activity: true,
+    lock_details: false,
+    mute_while_desktop: false,
+    quiet: { enabled: true, start: '23:00', end: '06:30', tz: 'Asia/Shanghai' }
+  });
+  assert.equal(await qp2, true);
+  assert.deepEqual(qQuiet.getConfirmed().quiet, { enabled: true, start: '23:00', end: '06:30', tz: 'Asia/Shanghai' });
 });
 
 test('DemoRepository: serves /api/v1/assistant/notifications, /ack, /api/v1/devices, and /prefs cleanly offline', async () => {
@@ -857,6 +1191,7 @@ test('Localization, QuickCommandPalette, Settings search, UI wiring, and wire-sc
   assert.match(indexSrc, /shell\.rail\.notifications/);
   assert.match(indexSrc, /shell\.menu\.notifications/);
   assert.match(indexSrc, /action:open_notifications/);
+  assert.match(indexSrc, /ButtonStyles\.touchRegion\(40\)[\s\S]*?shell\.rail\.notifications/);
 
   const settingsSrc = readEts('components/SettingsPage.ets');
   assert.match(settingsSrc, /settings\.notifications\.center/);
@@ -865,10 +1200,13 @@ test('Localization, QuickCommandPalette, Settings search, UI wiring, and wire-sc
   const pageSrc = readEts('components/AssistantNotificationsPage.ets');
   assert.doesNotMatch(pageSrc, /#[0-9A-Fa-f]{6,8}\b/);
   assert.doesNotMatch(pageSrc, /JSON\.stringify/);
+  assert.match(pageSrc, /\.swipeAction\(entry\.canAck \?/);
 
   const prefsSheetSrc = readEts('components/NotificationSettingsSheet.ets');
   assert.doesNotMatch(prefsSheetSrc, /#[0-9A-Fa-f]{6,8}\b/);
   assert.doesNotMatch(prefsSheetSrc, /JSON\.stringify/);
+  assert.doesNotMatch(prefsSheetSrc, /export struct NotificationSettingsSheet/);
+  assert.match(prefsSheetSrc, /err\.status === 501/);
 
   // Guarded schema keys must NEVER appear in .ets files
   for (const rel of ['models/ClientModel.ets', 'pages/Index.ets', 'models/DemoRepository.ets']) {
