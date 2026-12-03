@@ -125,8 +125,9 @@ type LauncherDetail struct {
 
 // LauncherCheck is one "Test" run: a real one-word request through the launcher.
 type LauncherCheck struct {
-	QuotaScope string `json:"quota_scope,omitempty"`
-	OK         bool   `json:"ok"`
+	QuotaRefreshed bool   `json:"quota_refreshed,omitempty"` // explicit native quota read completed; absent on older runtimes
+	QuotaScope     string `json:"quota_scope,omitempty"`
+	OK             bool   `json:"ok"`
 	// NotLoggedIn reports that a native sign-in channel has no local login credentials (zero-request local probe).
 	NotLoggedIn bool   `json:"not_logged_in,omitempty"`
 	Agent       string `json:"agent,omitempty"`

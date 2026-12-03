@@ -1,8 +1,22 @@
 package persona.spacepro.ui
 
-import androidx.compose.animation.Crossfade
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import kotlinx.coroutines.delay
+import persona.core.contracts.api.TerminalSize
+import persona.spacepro.state.TerminalGeometry
+import persona.spacepro.state.TerminalPanelRole
+import persona.spacepro.state.TerminalKeyMapper
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -43,7 +57,6 @@ import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.design.TextField
 import com.pico.spatial.ui.design.TitleBar
-import persona.core.contracts.AgentState
 import persona.core.contracts.Interaction
 import persona.core.contracts.SessionKey
 import persona.core.domain.answer.AnswerAction
@@ -57,8 +70,7 @@ import persona.spacepro.state.SubwindowTab
 /**
  * Attached right-hand companion `Subwindow` content (360dp wide, matching owner height,
  * native `Material.Regular` glass — do not double-wrap glass per PICO Subwindow guide / CE-001).
- * Enforces >=60dp hit targets, >=16dp gaps, >=24dp separation between Approve and Deny,
- * and crisp 6DoF tactile confirmation on explicit approval/answer submission.
+ * Enforces >=60dp hit targets, >=16dp gaps, and >=24dp separation between Approve and Deny.
  */
 @Composable
 fun CompanionSubwindowContent(
@@ -67,8 +79,9 @@ fun CompanionSubwindowContent(
     onClose: () -> Unit,
     onSwitchTab: (SubwindowTab) -> Unit,
     onPopOutAgent: (SessionKey) -> Unit,
-    onInterruptSession: (SessionKey) -> Unit,
     onSendTerminalKeys: (SessionKey, List<String>, String) -> Unit,
+    onTerminalViewport: (SessionKey, TerminalPanelRole, TerminalSize) -> Unit = { _, _, _ -> },
+    onTerminalPanelGone: (SessionKey, TerminalPanelRole) -> Unit = { _, _ -> },
     onUpdateDraft: (SessionKey, String) -> Unit,
     onSendMessage: (SessionKey, String) -> Unit,
     onToggleToolGroup: (String) -> Unit,
@@ -82,13 +95,11 @@ fun CompanionSubwindowContent(
         verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
         if (mode == SubwindowMode.None) return
-        val inspectedSession = (mode as? SubwindowMode.AgentInspector)?.let { inspector ->
-            state.sessions.firstOrNull { it.key == inspector.sessionKey }
-        }
         val headerTitle = when (mode) {
             SubwindowMode.None -> ""
             is SubwindowMode.AgentInspector -> {
-                inspectedSession?.displayTitle ?: mode.sessionKey.sessionId.take(8)
+                state.sessions.firstOrNull { it.key == mode.sessionKey }?.displayTitle
+                    ?: mode.sessionKey.sessionId.take(8)
             }
             is SubwindowMode.NeedsYouReviewer -> stringResource(R.string.spacepro_pending_requests_title)
             SubwindowMode.PicoHooks -> stringResource(R.string.spacepro_settings_spatial_hooks)
@@ -106,27 +117,12 @@ fun CompanionSubwindowContent(
             },
             trailingActions = if (mode is SubwindowMode.AgentInspector) {
                 {
-                    Row(horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
-                        if (inspectedSession?.foldedState == AgentState.Working) {
-                            IconButton(
-                                onClick = { onInterruptSession(mode.sessionKey) },
-                                modifier = Modifier.spatialIconTarget(),
-                            ) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_spacepro_stop),
-                                    contentDescription = stringResource(R.string.spacepro_interrupt),
-                                    tint = SpatialAccents.DangerRed,
-                                    modifier = Modifier.size(20.dp),
-                                )
-                            }
-                        }
-                        IconButton(onClick = { onPopOutAgent(mode.sessionKey) }, modifier = Modifier.spatialIconTarget()) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_spacepro_popout),
-                                contentDescription = stringResource(R.string.spacepro_popout_window),
-                                modifier = Modifier.size(22.dp),
-                            )
-                        }
+                    IconButton(onClick = { onPopOutAgent(mode.sessionKey) }, modifier = Modifier.spatialIconTarget()) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_spacepro_popout),
+                            contentDescription = stringResource(R.string.spacepro_popout_window),
+                            modifier = Modifier.size(22.dp),
+                        )
                     }
                 }
             } else null,
@@ -138,6 +134,8 @@ fun CompanionSubwindowContent(
                 mode = mode,
                 onSwitchTab = onSwitchTab,
                 onSendTerminalKeys = onSendTerminalKeys,
+                onTerminalViewport = onTerminalViewport,
+                onTerminalPanelGone = onTerminalPanelGone,
                 onUpdateDraft = onUpdateDraft,
                 onSendMessage = onSendMessage,
                 onToggleToolGroup = onToggleToolGroup,
@@ -165,6 +163,8 @@ private fun ColumnScope.AgentInspectorSubwindow(
     mode: SubwindowMode.AgentInspector,
     onSwitchTab: (SubwindowTab) -> Unit,
     onSendTerminalKeys: (SessionKey, List<String>, String) -> Unit,
+    onTerminalViewport: (SessionKey, TerminalPanelRole, TerminalSize) -> Unit = { _, _, _ -> },
+    onTerminalPanelGone: (SessionKey, TerminalPanelRole) -> Unit = { _, _ -> },
     onUpdateDraft: (SessionKey, String) -> Unit,
     onSendMessage: (SessionKey, String) -> Unit,
     onToggleToolGroup: (String) -> Unit,
@@ -175,7 +175,7 @@ private fun ColumnScope.AgentInspectorSubwindow(
 
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp),
-        horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
+        horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
         SubwindowTabChip(
             label = stringResource(R.string.spacepro_subwindow_terminal_tab),
@@ -194,39 +194,36 @@ private fun ColumnScope.AgentInspectorSubwindow(
         )
     }
 
-    Spacer(modifier = Modifier.height(4.dp))
+    Spacer(modifier = Modifier.height(SpatialTokens.GapMin))
     Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-        Crossfade(
-            targetState = mode.tab,
-            animationSpec = tween(durationMillis = 180),
-            label = "subwindow_tab_crossfade",
-        ) { activeTab ->
-            when (activeTab) {
-                SubwindowTab.Terminal -> LiveTerminalPanel(
-                    sessionKey = mode.sessionKey,
+        when (mode.tab) {
+            SubwindowTab.Terminal -> LiveTerminalPanel(
+                sessionKey = mode.sessionKey,
+                role = TerminalPanelRole.Inspector,
+                state = state,
+                onSendTerminalKeys = onSendTerminalKeys,
+                onTerminalViewport = onTerminalViewport,
+                onTerminalPanelGone = onTerminalPanelGone,
+            )
+            SubwindowTab.Chat -> if (session != null) {
+                ConversationPane(
+                    session = session,
                     state = state,
-                    onSendTerminalKeys = onSendTerminalKeys,
+                    composerPlaceholder = stringResource(R.string.spacepro_agent_composer_placeholder),
+                    onUpdateDraft = onUpdateDraft,
+                    onSendMessage = onSendMessage,
+                    onToggleToolGroup = onToggleToolGroup,
                 )
-                SubwindowTab.Chat -> if (session != null) {
-                    ConversationPane(
-                        session = session,
-                        state = state,
-                        composerPlaceholder = stringResource(R.string.spacepro_agent_composer_placeholder),
-                        onUpdateDraft = onUpdateDraft,
-                        onSendMessage = onSendMessage,
-                        onToggleToolGroup = onToggleToolGroup,
-                    )
-                }
-                SubwindowTab.Approvals -> {
-                    val sessionCards = state.actionableInteractions.filter { it.sessionKey == mode.sessionKey }
-                    PendingApprovalList(
-                        interactions = sessionCards,
-                        reviewedPlanIds = state.reviewedPlanIds,
-                        onMarkPlanRead = onMarkPlanRead,
-                        onResolve = onResolveInteraction,
-                        onQuickReply = onSendMessage,
-                    )
-                }
+            }
+            SubwindowTab.Approvals -> {
+                val sessionCards = state.actionableInteractions.filter { it.sessionKey == mode.sessionKey }
+                PendingApprovalList(
+                    interactions = sessionCards,
+                    reviewedPlanIds = state.reviewedPlanIds,
+                    onMarkPlanRead = onMarkPlanRead,
+                    onResolve = onResolveInteraction,
+                    onQuickReply = onSendMessage,
+                )
             }
         }
     }
@@ -251,14 +248,35 @@ private fun SubwindowTabChip(
     }
 }
 
+private val TerminalPanelPadding = 16.dp
+private val TerminalLineSpacing = 6.dp
+private const val TerminalResizeDebounceMs = 150L
+
 @Composable
 fun LiveTerminalPanel(
     sessionKey: SessionKey,
+    role: TerminalPanelRole,
     state: SpatialUiState,
     onSendTerminalKeys: (SessionKey, List<String>, String) -> Unit,
+    onTerminalViewport: (SessionKey, TerminalPanelRole, TerminalSize) -> Unit = { _, _, _ -> },
+    onTerminalPanelGone: (SessionKey, TerminalPanelRole) -> Unit = { _, _ -> },
 ) {
     val snapshot = state.terminalSnapshots[sessionKey]
     var cmdInput by remember(sessionKey) { mutableStateOf("") }
+    val density = LocalDensity.current
+    val focusRequester = remember(sessionKey) { FocusRequester() }
+    var fitted by remember(sessionKey) { mutableStateOf<TerminalSize?>(null) }
+    // Fit the grid to the panel (#21529); re-sent when the hub's frames come back at another size (reconnect).
+    LaunchedEffect(sessionKey, fitted, snapshot?.cols, snapshot?.rows) {
+        val size = fitted ?: return@LaunchedEffect
+        // Debounce: a window being dragged to a new size settles before the hub resizes the terminal.
+        delay(TerminalResizeDebounceMs)
+        onTerminalViewport(sessionKey, role, size)
+    }
+    // Leaving the screen hands the terminal size to the session's other panel, if one is still shown.
+    DisposableEffect(sessionKey, role) {
+        onDispose { onTerminalPanelGone(sessionKey, role) }
+    }
 
     Column(
         modifier = Modifier
@@ -266,35 +284,78 @@ fun LiveTerminalPanel(
             .padding(start = 20.dp, end = 20.dp, bottom = 20.dp),
         verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            PulsingStatusDot(
-                color = if (snapshot?.isLive == true) SpatialAccents.WorkingGreen else SpatialAccents.UnreadBlue,
-                pulsing = snapshot?.isLive == true,
-                size = 8.dp,
-            )
-            Text(
-                text = stringResource(
-                    if (snapshot?.isLive == true) R.string.spacepro_terminal_live else R.string.spacepro_terminal_demo,
-                ),
-                style = spatialMetaStyle(),
-                color = if (snapshot?.isLive == true) SpatialAccents.WorkingGreen else SpatialAccents.UnreadBlue,
-            )
-        }
+        Text(
+            text = stringResource(
+                if (snapshot?.isLive == true) R.string.spacepro_terminal_live else R.string.spacepro_terminal_demo,
+            ),
+            style = spatialMetaStyle(),
+            color = if (snapshot?.isLive == true) SpatialAccents.WorkingGreen else SpatialAccents.UnreadBlue,
+        )
+        Text(
+            text = stringResource(
+                R.string.spacepro_terminal_size_hint,
+                snapshot?.cols ?: TerminalGeometry.DEFAULT_COLS,
+                snapshot?.rows ?: TerminalGeometry.DEFAULT_ROWS,
+            ),
+            style = spatialMetaStyle(),
+            color = PicoTheme.colorScheme.labelSecondary,
+            maxLines = 1,
+        )
 
         LazyColumn(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .glassCardSurface(
-                    fill = SpatialAccents.TerminalSurface,
-                    border = SpatialAccents.GlassBorderSubtle,
-                    radius = SpatialTokens.CardRadius,
-                )
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+                .clip(RoundedCornerShape(SpatialTokens.CardRadius))
+                .background(SpatialAccents.TerminalSurface)
+                .onSizeChanged { px ->
+                    val inner = TerminalPanelPadding.value * 2
+                    val cell = TerminalGeometry.estimateCell(
+                        fontSp = SpatialTokens.MetaFontSize.value,
+                        lineSpacingDp = TerminalLineSpacing.value,
+                        fontScale = density.fontScale,
+                    )
+                    fitted = TerminalGeometry.fit(
+                        widthDp = px.width / density.density - inner,
+                        heightDp = px.height / density.density - inner,
+                        cell = cell,
+                    )
+                }
+                // A hardware keyboard types into the terminal once it is focused (tap the output).
+                .focusRequester(focusRequester)
+                .onPreviewKeyEvent { event ->
+                    if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                    val native = event.nativeKeyEvent
+                    val plainMeta = native.metaState and
+                        android.view.KeyEvent.META_CTRL_MASK.inv() and
+                        android.view.KeyEvent.META_ALT_MASK.inv()
+                    if (TerminalKeyMapper.isModifierOnly(native.keyCode)) return@onPreviewKeyEvent true
+                    when (
+                        val input = TerminalKeyMapper.map(
+                            keyCode = native.keyCode,
+                            unicodeChar = native.getUnicodeChar(plainMeta),
+                            ctrl = native.isCtrlPressed,
+                            alt = native.isAltPressed,
+                            shift = native.isShiftPressed,
+                        )
+                    ) {
+                        is TerminalKeyMapper.Input.Named -> {
+                            onSendTerminalKeys(sessionKey, listOf(input.name), "")
+                            true
+                        }
+                        is TerminalKeyMapper.Input.Text -> {
+                            onSendTerminalKeys(sessionKey, emptyList(), input.text)
+                            true
+                        }
+                        null -> false
+                    }
+                }
+                .focusable()
+                .clickable(
+                    onClickLabel = stringResource(R.string.spacepro_terminal_keyboard_hint),
+                ) { focusRequester.requestFocus() }
+                .padding(TerminalPanelPadding),
+            verticalArrangement = Arrangement.spacedBy(TerminalLineSpacing),
         ) {
             val lines = snapshot?.lines.orEmpty()
             items(lines.indices.toList()) { idx ->
@@ -311,29 +372,29 @@ fun LiveTerminalPanel(
             Button(
                 onClick = { onSendTerminalKeys(sessionKey, listOf("enter"), "") },
                 size = ButtonDefaults.Regular,
-                modifier = Modifier.spatialCompactHitTarget(),
+                modifier = Modifier.spatialHitTarget(),
             ) { Text(text = stringResource(R.string.spacepro_key_enter), style = spatialMetaStyle(), maxLines = 1) }
             Button(
                 onClick = { onSendTerminalKeys(sessionKey, listOf("tab"), "") },
                 size = ButtonDefaults.Regular,
-                modifier = Modifier.spatialCompactHitTarget(),
+                modifier = Modifier.spatialHitTarget(),
             ) { Text(text = stringResource(R.string.spacepro_key_tab), style = spatialMetaStyle(), maxLines = 1) }
             Button(
                 onClick = { onSendTerminalKeys(sessionKey, listOf("esc"), "") },
                 size = ButtonDefaults.Regular,
-                modifier = Modifier.spatialCompactHitTarget(),
+                modifier = Modifier.spatialHitTarget(),
             ) { Text(text = stringResource(R.string.spacepro_key_esc), style = spatialMetaStyle(), maxLines = 1) }
             Button(
                 onClick = { onSendTerminalKeys(sessionKey, listOf("ctrl+c"), "") },
                 size = ButtonDefaults.Regular,
-                modifier = Modifier.spatialCompactHitTarget(),
+                modifier = Modifier.spatialHitTarget(),
             ) { Text(text = stringResource(R.string.spacepro_key_ctrl_c), style = spatialMetaStyle(), maxLines = 1) }
         }
 
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
+            horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
         ) {
             TextField(
                 value = cmdInput,
@@ -392,7 +453,6 @@ fun PendingApprovalList(
     onResolve: (Interaction, AnswerAction, AnswerDraft) -> Unit,
     onQuickReply: ((SessionKey, String) -> Unit)? = null,
 ) {
-    val confirmHaptic = rememberSpatialConfirmHaptic()
     if (interactions.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
             Text(
@@ -413,12 +473,7 @@ fun PendingApprovalList(
                 planReviewed = interaction.id in reviewedPlanIds,
                 isPrimaryCard = index == 0,
                 onMarkPlanRead = { onMarkPlanRead(interaction.id) },
-                onResolve = { action, draft ->
-                    if (action != AnswerAction.Deny && action != AnswerAction.Reject) {
-                        confirmHaptic()
-                    }
-                    onResolve(interaction, action, draft)
-                },
+                onResolve = { action, draft -> onResolve(interaction, action, draft) },
                 onQuickReply = onQuickReply?.let { reply -> { text -> reply(interaction.sessionKey, text) } },
             )
         }
@@ -440,11 +495,8 @@ private fun ApprovalCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .glassCardSurface(
-                fill = SpatialAccents.NeutralSurface,
-                border = if (isPrimaryCard) SpatialAccents.AttentionAmberBorder else SpatialAccents.GlassBorderSubtle,
-                radius = SpatialTokens.CardRadius,
-            )
+            .clip(RoundedCornerShape(SpatialTokens.CardRadius))
+            .background(SpatialAccents.NeutralSurface)
             .padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
@@ -705,7 +757,8 @@ private fun PicoHooksSubwindow(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .glassCardSurface(radius = SpatialTokens.CardRadius)
+                    .clip(RoundedCornerShape(SpatialTokens.CardRadius))
+                    .background(SpatialAccents.NeutralSurface)
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {

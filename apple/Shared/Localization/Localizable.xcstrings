@@ -1,6 +1,54 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "%@ fills these into the app “%@”:": {
+      "comment": "An app fill card's lead: the computer, then the app's name.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ fills these into the app “%2$@”:"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ がこれらをアプリ「%2$@」に入力します："
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ 要把这些填进 App「%2$@」："
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Fill Passwords Into an App?": {
+      "comment": "The hand-off card's title when computer_run fills a sign-in into an app on a Mac (#20352).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fill Passwords Into an App?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "パスワードをアプリに入力しますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "把密码填进 App？"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Start Fresh (/clear)": {
       "extractionState": "manual",
       "localizations": {
@@ -1246,6 +1294,30 @@
           "stringUnit": {
             "state": "translated",
             "value": "%1$@ 上的浏览器要把这些填进 %2$@："
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "These go into the app “%@”:": {
+      "comment": "An app fill card's lead without a computer name: the app's name.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "These go into the app “%@”:"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "これらをアプリ「%@」に入力します："
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这些要填进 App「%@」："
           }
         }
       },
@@ -53208,6 +53280,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "Codex 设置"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Codex did not confirm the answer. Check the conversation or terminal before trying again.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex did not confirm the answer. Check the conversation or terminal before trying again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex が回答の受信を確認できませんでした。会話またはターミナルを確認してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex 未确认收到回答。请先检查会话或终端。"
           }
         }
       },
@@ -108604,6 +108699,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "正在载入预设的模型选项…"
+          }
+        }
+      }
+    },
+    "Loading this computer's folders and launchers…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading this computer's folders and launchers…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコンピューターのフォルダとランチャーを読み込み中…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在载入这台电脑的目录和启动器…"
           }
         }
       }
@@ -195620,6 +195738,52 @@
         }
       }
     },
+    "The answer could not be delivered because the Agent ended or the question is no longer open.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The answer could not be delivered because the Agent ended or the question is no longer open."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェントが終了したか質問が閉じられたため、回答を届けられませんでした。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent 已结束或问题已关闭，回答未能送达。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "The answer is queued. It will be delivered when the Agent is idle.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The answer is queued. It will be delivered when the Agent is idle."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回答を待機列に追加しました。エージェントが空き次第、送信します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回答已排队，待 Agent 空闲时送达。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "The app asks every address at once and uses the first in this order that answers; a later one only when the earlier ones don't. The paired address always comes first.": {
       "extractionState": "manual",
       "localizations": {
@@ -204357,6 +204521,29 @@
         }
       }
     },
+    "The terminal has a draft. Send or clear it there, then submit your answer again.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The terminal has a draft. Send or clear it there, then submit your answer again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ターミナルに下書きがあります。送信または消去してから、再度回答してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "终端里有草稿。请在终端发送或清空草稿，再提交回答。"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "The terminal is asking you": {
       "localizations": {
         "en": {
@@ -204398,6 +204585,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "终端已回到电脑上的尺寸"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "The terminal is waiting for a choice. Resolve it there, then submit your answer again.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The terminal is waiting for a choice. Resolve it there, then submit your answer again."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ターミナルで選択を待っています。ターミナルで操作してから、再度回答してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "终端正在等待选择。请在终端处理后，再提交回答。"
           }
         }
       },
@@ -257050,6 +257260,167 @@
           "stringUnit": {
             "state": "translated",
             "value": "桌面"
+          }
+        }
+      }
+    },
+    "The glasses are too hot. Let them cool down, then try again": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The glasses are too hot. Let them cool down, then try again"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メガネが熱くなりすぎています。冷めてからもう一度お試しください"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "眼镜太热了，请等它凉下来再试"
+          }
+        }
+      }
+    },
+    "The glasses' battery is too low for the camera. Charge them, then try again": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The glasses' battery is too low for the camera. Charge them, then try again"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メガネのバッテリーが少なく、カメラを使えません。充電してからもう一度お試しください"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "眼镜电量太低，无法使用相机，请充电后再试"
+          }
+        }
+      }
+    },
+    "The glasses are folded. Unfold them, then try again": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The glasses are folded. Unfold them, then try again"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メガネが折りたたまれています。開いてからもう一度お試しください"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "眼镜是折叠的，请展开后再试"
+          }
+        }
+      }
+    },
+    "The glasses are paused. Put them on and unfold them, then try again": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The glasses are paused. Put them on and unfold them, then try again"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メガネが一時停止しています。メガネを開いて装着してから、もう一度お試しください"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "眼镜已暂停，请戴上并展开眼镜后再试"
+          }
+        }
+      }
+    },
+    "Paused. Put the glasses on and unfold them to continue": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paused. Put the glasses on and unfold them to continue"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一時停止中です。メガネを開いて装着すると再開します"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已暂停。戴上并展开眼镜即可继续"
+          }
+        }
+      }
+    },
+    "The glasses are getting warm": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The glasses are getting warm"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メガネが熱くなってきました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "眼镜有点热了"
+          }
+        }
+      }
+    },
+    "The glasses' battery is low": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The glasses' battery is low"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メガネのバッテリー残量が少なくなっています"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "眼镜电量低"
           }
         }
       }

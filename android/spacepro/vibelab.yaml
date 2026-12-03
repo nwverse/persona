@@ -1,43 +1,51 @@
 # PICO Vibe Lab / PICO Store publishing configuration for Persona on PICO Space Pro.
-# Validate and publish with `pico-release-cli` (or `pico-cli tool exec pico-release`).
+# Publish with the PICO Vibe Lab release client for your region (npm `@picoxr/pico-release-cli-us` or `-row`); see its `--help` for commands.
+# Local publishing assets under `assets/` and `.vibelab/` stay untracked; fill `app.id` with the release client.
 
 app:
   name: Persona
-  slogan: Calm Vision Pro-grade spatial cockpit for your personal assistant and live coding agents.
+  slogan: Spatial cockpit for your personal SuperAgent and live coding agents.
   description: >-
-    Persona brings your self-hosted personal SuperAgent and live coding agents (Claude Code, Codex,
-    Antigravity, Herdr, Orca) into PICO OS 6 Shared Space. Stay centered in a calm Cloud Crystal
-    glass workspace with zero-friction Mac Hub auto-discovery, full main-branch parity views,
-    a floating bottom Needs You ornament, and a real audio-reactive 3D Voice Orb.
+    Persona brings your self-hosted personal SuperAgent and coding agents into PICO OS 6
+    Shared Space. Keep your everyday assistant chat centered at a comfortable reading distance,
+    switch cleanly between Assistant and Agents, and open live agent terminals, pending approvals,
+    and floating remote desktop windows beside your main workspace.
 
     Core capabilities:
-    - Vision Pro-aligned Cloud Crystal shell with Assistant & Agents vertical TabBar and calm secondary workspace navigation (Inbox, To-dos, Knowledge, Token Usage, Machines & Files, Extensions, Hub Settings)
-    - Signature floating bottom Needs You glass ornament with live combined badge and 1-pinch Go jump (smoothly hidden when caught up)
-    - Hierarchical Agents tree (Computer -> Repository -> Worktree -> live sessions) with 1-pinch Approve, Answer, Interrupt, Quick-Start, and multi-window Pop-Out
-    - Real audio-reactive 3D volumetric Voice Orb powered by live 16kHz PCM AudioRecord RMS & hardware echo cancellation
-    - Zero-friction local Mac Hub auto-discovery/auto-pair, headset camera QR pairing, OPAQUE password login, and pinned-TLS Remote Screen streaming
+    - Multi-window spatial cockpit with Cloud Crystal materials and viewpoint-following navigation
+    - Dedicated spatial Subwindow and pop-out WindowContainer for live agent terminals and approvals
+    - Floating Needs You toolbar capsule for fast one-tap permission, plan, and question review
+    - Headset camera QR pairing with macro focus, plus full offline Demo Mode out of the box
+    - Floating spatial Remote Screen window and PICO OS 6 App Functions integration
   tags:
     - vibelab_server_vibe_app_tag_productivity
   category: application
-  icon: src/main/res/mipmap-xxxhdpi/ic_spatial_launcher.png
+  # Provide 1024x1024 JPEG review icon and 2560x1440 runtime captures under android/spacepro/assets/ before `add`.
+  icon: assets/icon-1024.jpg
+  landscape: assets/landscape-2560x1440.png
+  detail_images:
+    - assets/detail-1-cockpit.png
+    - assets/detail-2-agents-subwindow.png
+    - assets/detail-3-needs-you-toolbar.png
+    - assets/detail-4-remote-screen.png
   videos: []
 
 version:
   name: V1.0.0
   notes: >-
-    Native PICO Space Pro client built with PICO Spatial Compose 6.3.4:
-    - Vision Pro-faithful Cloud Crystal shell with floating Needs You glass ornament and full main-branch Hub parity views
-    - Zero-friction Mac Hub auto-discovery and loopback auto-pairing alongside QR & OPAQUE login
-    - Hierarchical Agents tree with inline Approve, Interrupt, Quick-Start, companion Subwindow, and detached multi-window sessions
-    - Real audio-reactive 3D Voice Orb with live AudioRecord RMS spectrum, speech transcript ribbon, and 6DoF haptic confirmation
-    - Complete Simplified Chinese (zh-Hans), English, and Japanese localization
+    Added native PICO Space Pro client built with PICO Spatial Compose 6.3.4:
+    - Added Cloud Crystal multi-window cockpit with Assistant, Agents, and Settings navigation
+    - Added companion Subwindow and independent pop-out windows for live agent terminals and remote screens
+    - Added floating Needs You spatial toolbar capsule and PICO OS 6 App Functions hooks
+    - Added headset camera QR pairing, offline Demo Mode, and full en / zh-Hans / ja localization
 
 build:
   repo_url: https://github.com/nwverse/persona
   repo_visibility: public
+  # Leave commit_sha omitted on first release so `commit` resolves the final pushed HEAD.
   tech_stack: android_spatial
   ai_tool: Antigravity
-  ai_model: gemini-4-neon-xhigh
+  ai_model: gemini-pro
   features:
     - hand_tracking
     - eye_tracking

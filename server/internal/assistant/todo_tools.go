@@ -183,6 +183,7 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 	if err != nil {
 		return "", err
 	}
+	t = formatTodo(t)
 	now, loc := time.Now(), s.location(ctx)
 	var b strings.Builder
 	b.WriteString(todoLine(t, now, loc) + "\n")
@@ -266,6 +267,22 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 			fmt.Fprintf(&b, "stage %s %s\n", cmpOr(t.Stage, "-"), t.PRURL)
 		}
 	}
+	if t.Phase != "" {
+		fmt.Fprintf(&b, "phase: %s\n", t.Phase)
+	}
+	if t.WaitState != nil {
+		if raw, err := json.Marshal(t.WaitState); err == nil {
+			fmt.Fprintf(&b, "wait_state: %s\n", raw)
+		}
+	}
+	if t.Supervision != nil {
+		fmt.Fprintf(&b, "supervision.state: %s\n", t.Supervision.state(t))
+		if parked := t.Supervision.parked(); parked != nil {
+			if raw, err := json.Marshal(parked); err == nil {
+				fmt.Fprintf(&b, "supervision.parked: %s\n", raw)
+			}
+		}
+	}
 	if strings.TrimSpace(t.Notes) != "" {
 		b.WriteString("notes:\n" + clip(strings.TrimSpace(t.Notes), 4000) + "\n")
 	}
@@ -306,6 +323,13 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 			}
 			if c.Evidence != "" {
 				fmt.Fprintf(&b, "\n   %s", c.Evidence)
+			}
+			if len(c.Artifacts) > 0 {
+				artifacts, err := json.Marshal(c.Artifacts)
+				if err != nil {
+					return "", err
+				}
+				fmt.Fprintf(&b, "\n   artifacts: %s", artifacts)
 			}
 			b.WriteString("\n")
 		}
@@ -422,6 +446,7 @@ func (s *Service) toolTodoCreate(ctx context.Context, machine, self string, args
 		}
 		return s.larkModule().DecideTopicTodo(ctx, run, title, strings.TrimSpace(a.Notes))
 	}
+
 	if err := checkToolRepositoryRows(a.RepositoryBindings, "repository_bindings."); err != nil {
 		return "", err
 	}

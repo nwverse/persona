@@ -418,36 +418,58 @@ func (c *Client) messages(ctx context.Context, hc *http.Client, key string, r Re
 		turns = append(turns, map[string]any{"role": m.Role, "content": m.Content})
 	}
 	bodyMap := map[string]any{"model": c.cfg.Model, "max_tokens": r.MaxTokens, "system": r.System, "messages": turns, "stream": true}
-	ApplyReasoningEffort(bodyMap, "messages", c.cfg.Model, effortForRequest(c.cfg.ReasoningEffort, r))
-	body, _ := json.Marshal(bodyMap)
-	req, err := http.NewRequestWithContext(ctx, "POST", apiEndpoint(c.cfg.BaseURL, "messages"), bytes.NewReader(body))
-	if err != nil {
-		return reply, false, err
+	effort := messagesEffortForRequest(c.cfg, r)
+	droppedEffort := OmitMessagesEffort(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, effort)
+	if !droppedEffort {
+		ApplyReasoningEffort(bodyMap, "messages", c.cfg.Model, effort)
 	}
-	c.setCustomHeaders(req)
-	req.Header.Set("content-type", "application/json")
-	req.Header.Set("accept", "text/event-stream")
-	if c.cfg.Bearer {
-		req.Header.Set("authorization", "Bearer "+key)
-	} else {
-		req.Header.Set("x-api-key", key)
+	for {
+		body, _ := json.Marshal(bodyMap)
+		req, err := http.NewRequestWithContext(ctx, "POST", apiEndpoint(c.cfg.BaseURL, "messages"), bytes.NewReader(body))
+		if err != nil {
+			return reply, false, err
+		}
+		c.setCustomHeaders(req)
+		req.Header.Set("content-type", "application/json")
+		req.Header.Set("accept", "text/event-stream")
+		if c.cfg.Bearer {
+			req.Header.Set("authorization", "Bearer "+key)
+		} else {
+			req.Header.Set("x-api-key", key)
+		}
+		req.Header.Set("anthropic-version", "2023-06-01")
+		c.setGatewayHeaders(ctx, req, r)
+		resp, err := hc.Do(req)
+		if err != nil {
+			return reply, false, fmt.Errorf("ai: %w", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+			resp.Body.Close()
+			_, hasThinking := bodyMap["thinking"]
+			_, hasOutputConfig := bodyMap["output_config"]
+			// Compatible gateways translating Messages to other backends can reject thinking or output_config with 400.
+			// Strip the rejected fields and retry once, remembering the rejection for later calls. Recognized machine
+			// codes, policy ceilings, and unrelated 400s (such as prompt-too-long) are never retried.
+			if !droppedEffort && (hasThinking || hasOutputConfig) && resp.StatusCode == http.StatusBadRequest && !HasRecognizedErrorCode(raw) {
+				if rejected, fieldOnly := MessagesRejectsEffort(raw); rejected {
+					RememberMessagesEffortRejection(c.cfg.BaseURL, key, c.cfg.Model, c.cfg.ViaMachine, effort, fieldOnly)
+					droppedEffort = true
+					delete(bodyMap, "thinking")
+					delete(bodyMap, "output_config")
+					logf("ai: messages: gateway rejected thinking/output_config; retrying once without it")
+					continue
+				}
+			}
+			return reply, false, c.newHTTPError(resp, raw, key)
+		}
+		defer resp.Body.Close()
+		in := bufio.NewReader(resp.Body)
+		if wholeMessage(in) {
+			return readMessage(in)
+		}
+		return readMessageStreamTo(in, r.OnText)
 	}
-	req.Header.Set("anthropic-version", "2023-06-01")
-	c.setGatewayHeaders(ctx, req, r)
-	resp, err := hc.Do(req)
-	if err != nil {
-		return reply, false, fmt.Errorf("ai: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
-		return reply, false, c.newHTTPError(resp, raw, key)
-	}
-	in := bufio.NewReader(resp.Body)
-	if wholeMessage(in) {
-		return readMessage(in)
-	}
-	return readMessageStreamTo(in, r.OnText)
 }
 
 // wholeMessage says the answer is one JSON message rather than an event stream: its first byte past any white space
@@ -748,8 +770,12 @@ func ApplyReasoningEffort(body map[string]any, api, model, effort string) bool {
 				body["output_config"] = map[string]any{"effort": "low"}
 			case messagesThinkingDisabledUnsupported(model):
 				body["output_config"] = map[string]any{"effort": "low"}
-			default:
+			case MessagesClaudeModel(model):
 				body["thinking"] = DisabledThinking()
+			default:
+				// Non-Claude models behind an Anthropic-compatible gateway often reject thinking.disabled
+				// (e.g. translating it to reasoning_effort="none" on models that only allow low..max).
+				// Omit thinking/output_config unless the caller resolved a model-supported lowest level.
 			}
 		case "low", "medium", "high", "xhigh", "max":
 			body["output_config"] = map[string]any{"effort": effort}
@@ -774,7 +800,9 @@ func (c *Client) respond(ctx context.Context, hc *http.Client, key string, r Req
 	if r.BoundOutput && r.MaxTokens > 0 {
 		req["max_output_tokens"] = r.MaxTokens
 	}
-	ApplyReasoningEffort(req, "responses", c.cfg.Model, effortForRequest(c.cfg.ReasoningEffort, r))
+	if !c.cfg.ModelNoEffort {
+		ApplyReasoningEffort(req, "responses", c.cfg.Model, effortForRequest(c.cfg.ReasoningEffort, r))
+	}
 	body, _ := json.Marshal(req)
 	hreq, err := http.NewRequestWithContext(ctx, "POST", apiEndpoint(c.cfg.BaseURL, "responses"), bytes.NewReader(body))
 	if err != nil {

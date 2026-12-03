@@ -42,10 +42,7 @@ object SecureHubStore {
         val deviceId: String?,
         val candidates: List<String> = emptyList(),
         val systemOrigins: Set<String> = emptySet(),
-    ) {
-        override fun toString(): String =
-            "StoredHub(hubId=$hubId, address=$address, deviceId=$deviceId, candidates=${candidates.size}, token=<redacted>)"
-    }
+    )
 
     fun hasStoredHub(context: Context): Boolean {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

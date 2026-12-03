@@ -217,6 +217,26 @@ if args == ['tool', 'dist', 'list']:
             time.sleep(.01)
         self.fail("timed out waiting for " + path.name)
 
+    def wait_pid_file(self, path, process):
+        """Wait until a helper has actually written its pid.
+
+        The synthetic blocker creates the file and only then writes the pid; under a loaded runner the file can be
+        observed between creation and the write, so a bare exists() wait followed by read_text() can see an empty
+        file (CI failure: int('')).
+        """
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                pid = int(path.read_text().strip())
+                if pid > 0:
+                    return pid
+            except (FileNotFoundError, ValueError):
+                pass
+            if process.poll() is not None:
+                self.fail("helper exited before " + path.name)
+            time.sleep(.01)
+        self.fail("timed out waiting for a pid in " + path.name)
+
     def test_cancellation_resumes_writers_and_reaps_child_group(self):
         for phase, cancel_signal in (("quiesce", signal.SIGINT), ("dump", signal.SIGTERM),
                                      ("resume", signal.SIGINT), ("failed-resume", signal.SIGINT),
@@ -260,10 +280,13 @@ pathlib.Path({str(resumed)!r}).touch()
                         try:
                             process.stdin.write(json.dumps(request))
                             process.stdin.close()
-                            self.wait_file(entered, process)
+                            if phase == "resume":
+                                # The resume hook only touches the file as a signal; it never writes a pid.
+                                self.wait_file(entered, process)
+                            else:
+                                child_group = self.wait_pid_file(entered, process)
                             if phase != "resume":
-                                child_group = int(entered.read_text())
-                            process.send_signal(cancel_signal)
+                                process.send_signal(cancel_signal)
                             if phase == "resume":
                                 time.sleep(.05)
                                 process.send_signal(signal.SIGTERM)
@@ -395,7 +418,7 @@ pathlib.Path({str(resumed)!r}).touch()
             "runtime-packages/bridge/assets", "cache/thumb", "logs/old", "run/pid", "hub.log.1",
             "node-attach.sock", "shell.lock", "resident.run", "backups/old.tar", "releases/dist",
             "update/development/old", "future-feature/large-file", "unknown.json", "docker/unrelated/state",
-            "controlled-upgrade/attempt.json", "managers/assistant/controlled-upgrade/recovery.json",
+            "controlled-upgrade/attempt.json", "managers/assistant/controlled-upgrade/attempt.json",
             "assistant-m-added-feature/unrelated", "tracks-m-abcdex/unrelated",
             "extensions/cache/packages/cached", "extensions/run/worker/state", "data/.search/index",
             "managers/assistant/cache/remote-images/image", "managers/assistant/manager.log",

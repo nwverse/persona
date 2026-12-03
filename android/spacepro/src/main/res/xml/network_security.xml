@@ -1,6 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Cleartext HTTP is scoped strictly to loopback (127.0.0.1 / localhost) for local Mac Hub tunnels;
-     remote hubs use HTTPS trusting system CAs (or SPKI certificate pinning verified during pairing). -->
+<!-- Loopback tunnels may use HTTP. LAN and remote hubs require HTTPS. -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="false">
         <trust-anchors>
@@ -10,5 +9,7 @@
     <domain-config cleartextTrafficPermitted="true">
         <domain includeSubdomains="false">127.0.0.1</domain>
         <domain includeSubdomains="false">localhost</domain>
+        <domain includeSubdomains="false">::1</domain>
+        <domain includeSubdomains="false">[::1]</domain>
     </domain-config>
 </network-security-config>

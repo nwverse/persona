@@ -48,10 +48,16 @@ func TestRequestDisableThinkingWire(t *testing.T) {
 		model string
 		check func(t *testing.T, body map[string]any)
 	}{
-		{"messages", "thinking-model", func(t *testing.T, body map[string]any) {
+		{"messages", "claude-haiku-5-5", func(t *testing.T, body map[string]any) {
 			thinking, _ := body["thinking"].(map[string]any)
 			if thinking["type"] != "disabled" {
 				t.Fatalf("messages thinking = %#v, want type disabled; body %v", thinking, body)
+			}
+		}},
+		// Non-Claude models behind an Anthropic-compatible gateway must not receive thinking.disabled.
+		{"messages", "gpt-6-astra", func(t *testing.T, body map[string]any) {
+			if _, ok := body["thinking"]; ok {
+				t.Fatalf("non-Claude messages model unexpectedly sent thinking: %v", body)
 			}
 		}},
 		{"chat", "thinking-model", func(t *testing.T, body map[string]any) {

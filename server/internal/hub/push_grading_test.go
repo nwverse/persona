@@ -18,6 +18,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -78,6 +79,25 @@ func (s *gradingStore) addRowsLocked(entries []db.PushSent) int {
 	return added
 }
 
+func (s *gradingStore) UpdatePushSentOutcome(_ context.Context, out db.PushSentOutcome) error {
+	if out.PushID == "" {
+		return errors.New("push sent outcome has no push id")
+	}
+	s.sentMu.Lock()
+	defer s.sentMu.Unlock()
+	for i := range s.sentRows {
+		if s.sentRows[i].ID == out.PushID {
+			s.sentRows[i].Outcome = out.Outcome
+			s.sentRows[i].AcceptedCount = out.AcceptedCount
+			s.sentRows[i].RefusedCount = out.RefusedCount
+			s.sentRows[i].UnknownCount = out.UnknownCount
+			s.sentRows[i].LastErrorSummary = out.LastErrorSummary
+			break
+		}
+	}
+	return nil
+}
+
 func (s *gradingStore) PushSentAfter(_ context.Context, after time.Time, limit int) ([]db.PushSent, error) {
 	s.sentMu.Lock()
 	defer s.sentMu.Unlock()
@@ -134,6 +154,9 @@ func (s *gradingStore) ReconcilePushDevices(context.Context, time.Time, time.Dur
 }
 func (s *gradingStore) Devices(context.Context) ([]db.Device, error)  { return nil, nil }
 func (s *gradingStore) UpsertDevice(context.Context, db.Device) error { return nil }
+func (s *gradingStore) DeleteDeviceIfCurrent(context.Context, db.Device) (bool, error) {
+	return true, nil
+}
 func (s *gradingStore) SetDevicePrefs(context.Context, string, string, json.RawMessage) error {
 	return nil
 }
@@ -592,4 +615,30 @@ func TestPushGradingStaleRefreshDoesNotUndoSet(t *testing.T) {
 	if !p.pushGradingOn() {
 		t.Fatal("a stale refresh turned the switch back off")
 	}
+}
+
+func TestSourceSyncP1HeldAndCriticalP0PassesNotifyRequest(t *testing.T) {
+	h, apns := gradingHub(t)
+	if err := h.push.setPushGrading(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	health := connectorwire.SyncHealth{Subject: "account", State: connectorwire.SyncReconnect, FailureSince: at, Sustained: true}
+	source := connectorwire.SyncIncident{Source: "mail", Category: connectorwire.SyncCategoryMail, Health: health, BlocksInbox: true}
+	attempts := gradingAttempts(h)
+	for _, alert := range connectorwire.SyncNotices([]connectorwire.SyncIncident{source}, at.Add(time.Hour), true) {
+		n := assistantwire.Notification{ID: alert.ID(), Kind: assistantwire.NotifyPush, Level: string(alert.Level),
+			RelatedKey: alert.RelatedKey(), Title: "Source sync", Body: "Reconnect mail in Settings"}
+		res := gradingNotifyBusCall(t, h, n)
+		if n.Level == assistantwire.LevelP1 && (res["held"] != true || res["reason"] != interceptReasonP1) {
+			t.Errorf("P1 bypassed grading: %v", res)
+		}
+		if n.Level == assistantwire.LevelP0 && res["held"] == true {
+			t.Errorf("critical P0 was held: %v", res)
+		}
+	}
+	if *attempts != 1 || len(h.push.heldPushesView("", 0)) != 1 {
+		t.Fatalf("got %d phone pushes and %d held, want one each", *attempts, len(h.push.heldPushesView("", 0)))
+	}
+	apns.calls(t, 1)
 }

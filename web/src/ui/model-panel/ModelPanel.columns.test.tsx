@@ -9,6 +9,7 @@ import type { LauncherModels } from "../../lib/launcher-models";
 import type { PanelModel, PanelProvider, PanelState } from "../../lib/model-panel";
 import type { Session } from "../../lib/types";
 import { t } from "../../i18n";
+import { LauncherRow } from "./LauncherRow";
 
 vi.hoisted(() => {
   const g = globalThis as Record<string, unknown>;
@@ -23,7 +24,7 @@ vi.hoisted(() => {
 });
 
 const { ModelPanel } = await import("./ModelPanel");
-const { panelStoreKey } = await import("./store");
+const { modelGroupRulesKey, panelStoreKey } = await import("./store");
 const { sessionPanel } = await import("../../lib/session-panel");
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -103,6 +104,44 @@ describe("the model panel's columns", () => {
     expect(document.body.querySelector("[data-panel-launcher]")).toBeNull();
     expect(side("claude").getAttribute("aria-description")).toContain("needs a new conversation");
     expect(side("claude").querySelector("[data-panel-axis-reason]")?.textContent).toContain("needs a new conversation");
+  });
+
+  it("says what the model picked costs under its levels, in figures, and an unknown price as unknown", async () => {
+    const priced: PanelProvider = {
+      id: "codex",
+      name: "codex",
+      engine: "codex",
+      models: [
+        { id: "gpt-5.5", name: "GPT 5.5", efforts: ["low", "high"], price: { input: 2, output: 10, cache_read: 0.2 } },
+        { id: "mystery", name: "Mystery", efforts: [] },
+      ],
+    };
+    act(() =>
+      root.render(<ModelPanel anchor={anchor} onClose={vi.fn()} providers={[priced]} state={{ current: { provider: "codex", model: "gpt-5.5" }, recommended: ["codex"] }} scope="agent" onPick={vi.fn(async () => true)} />),
+    );
+    await flush();
+    const column = document.body.querySelector("[data-panel-levels]")!;
+    expect(rows()[0].querySelector("[data-row-price] [aria-hidden]")?.textContent).toBe("$2 / $10");
+    expect(rows()[1].querySelector("[data-row-price]")).toBeNull();
+    const details = column.querySelector("[data-model-price]")!;
+    expect([...details.querySelectorAll("dt")].map((d) => d.textContent)).toEqual(["输入", "输出", "缓存读取"]);
+    expect([...details.querySelectorAll("dd")].map((d) => d.textContent)).toEqual(["$2", "$10", "$0.2"]);
+    // the price is no thinking level: it follows the levels' group rather than sit in it
+    const group = column.querySelector('[role="group"]')!;
+    expect(group.getAttribute("aria-label")).toBe(t("ui-modelpanel.effort"));
+    expect(group.querySelectorAll("[data-panel-level]")).toHaveLength(2);
+    expect(details.closest('[role="group"]')).toBeNull();
+    expect(group.nextElementSibling).toBe(details);
+    act(() => rows()[1].click());
+    await flush();
+    expect(column.querySelector("[data-model-price]")).toBeNull();
+    expect(column.querySelector("[data-price-unknown]")?.textContent).toBe("价格未知");
+  });
+
+  it("draws no price in a Persona chat's columns", async () => {
+    await open();
+    act(() => side("codex").click());
+    expect(document.body.querySelector("[data-panel-levels] [data-model-price], [data-panel-levels] [data-price-unknown]")).toBeNull();
   });
 
   it("shows the running model's levels and picks another level's own model", async () => {
@@ -319,6 +358,70 @@ describe("the model panel's columns", () => {
     expect(groups.find((g) => g.dataset.panelFamily === "other")?.querySelector("[data-panel-fold]")).toBeNull();
   });
 
+  it("groups the middle column by the user's own rules first, and follows a change made in another tab", async () => {
+    const agyMixed: PanelProvider = {
+      id: "agy",
+      name: "agy",
+      engine: "agy",
+      models: [
+        ...["high", "xhigh", "medium", "low"].map((e) => level("gemini-4-neon", "Gemini 4 Neon", e)),
+        { id: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)", efforts: [] },
+        { id: "gemini-pro-orchestrator-argon", name: "Orchestrator (Argon)", efforts: [] },
+        ...["low", "medium", "high"].map((e) => level("claude-opus-5-5", "Claude Opus 5.5", e)),
+        { id: "custom-alpha", name: "Custom Alpha", efforts: [] },
+      ],
+    };
+    localStorage.setItem(modelGroupRulesKey(), JSON.stringify([
+      { match: "gemini-pro-orchestrator*", group: "Orchestrators" },
+      { match: "custom alpha", group: "Mine" },
+    ]));
+    act(() =>
+      root.render(
+        <ModelPanel
+          anchor={anchor}
+          onClose={vi.fn()}
+          providers={[agyMixed, claude, codex]}
+          state={{ current: { provider: "agy", model: "gemini-pro-orchestrator-neon" }, recommended: ["agy"] }}
+          scope="assistant"
+          onPick={vi.fn(async () => true)}
+        />,
+      ),
+    );
+    await flush();
+    const families = () => [...document.body.querySelectorAll<HTMLElement>("[data-panel-family]")].map((g) => [g.dataset.panelFamily, g.getAttribute("aria-label")]);
+    const familyRows = (key: string) =>
+      [...document.body.querySelectorAll<HTMLElement>(`[data-panel-family="${key}"] [data-panel-row]`)].map((r) => r.querySelector(".truncate")?.textContent);
+    expect(families()).toEqual([
+      ["gemini", "Gemini"],
+      ["group:orchestrators", "Orchestrators"],
+      ["claude", "Claude"],
+      ["group:mine", "Mine"],
+    ]);
+    expect(familyRows("group:orchestrators")).toEqual(["Orchestrator (Neon)", "Orchestrator (Argon)"]);
+    expect(familyRows("group:mine")).toEqual(["Custom Alpha"]);
+
+    // another tab of this hub keeps other rules: the open panel follows at once
+    localStorage.setItem(modelGroupRulesKey(), JSON.stringify([{ match: "gemini-4-neon", group: "Neon" }]));
+    act(() => void window.dispatchEvent(new StorageEvent("storage", { key: modelGroupRulesKey() })));
+    expect(families()).toEqual([
+      ["group:neon", "Neon"],
+      ["gemini", "Gemini"],
+      ["claude", "Claude"],
+      ["other", "其他"],
+    ]);
+    expect(familyRows("group:neon")).toEqual(["Gemini 4 Neon"]);
+    expect(familyRows("gemini")).toEqual(["Orchestrator (Neon)", "Orchestrator (Argon)"]);
+
+    // and none at all: the panel groups as it always did
+    localStorage.removeItem(modelGroupRulesKey());
+    act(() => void window.dispatchEvent(new StorageEvent("storage", { key: modelGroupRulesKey() })));
+    expect(families()).toEqual([
+      ["gemini", "Gemini"],
+      ["claude", "Claude"],
+      ["other", "其他"],
+    ]);
+  });
+
   it("an Agent's Claude Code default entry keeps the model it runs as its second line, with no ID line; the effort column names that model", async () => {
     const list: LauncherModels = { agent: "claude", models: [
       { id: "default", name: "Default (recommended)", default: true, resolved: "claude-opus-5-5", efforts: ["low", "medium", "high"] },
@@ -478,4 +581,84 @@ describe("the columns after a switch (live defects)", () => {
     const opusRow = rows().find((r) => r.dataset.panelRow === "model:relaygate\nclaude-opus-5-5")!;
     expect(opusRow.getAttribute("title")).toBe("自定义 Opus 模型（claude-opus-5-5）");
   });
+});
+
+it("shows the exhausted reset on a disabled narrow launcher row", () => {
+  const onToggle = vi.fn();
+  const reset = new Date(Date.now() + 48 * 3600_000).toISOString();
+  act(() => root.render(<LauncherRow provider={{ ...agy, models: null, unavailable: "Quota exhausted", unavailableUntil: reset }} state={state} expanded={false} frozen={false} onToggle={onToggle} />));
+  const blocked = host.querySelector<HTMLButtonElement>("[data-panel-launcher=agy]")!;
+  expect(blocked.disabled).toBe(true);
+  expect(blocked.textContent).toContain(t("ui-modelpanel.quota_exhausted"));
+  expect(blocked.textContent).toContain("重置");
+  act(() => blocked.click());
+  expect(onToggle).not.toHaveBeenCalled();
+});
+
+
+it("keeps AGY available when only one model is quota exhausted", async () => {
+  const onPick = vi.fn(async () => true);
+  const reason = "额度已用尽 · 12/3 14:58 重置"; // i18n-ignore
+  const provider: PanelProvider = { ...agy, models: [
+    { id: "gemini-4-carbon", name: "Gemini 4 Carbon", efforts: [], unavailable: reason },
+    { id: "gemini-4-neon-high", name: "Gemini 4 Neon", efforts: [] },
+  ] };
+  act(() => root.render(<ModelPanel anchor={anchor} onClose={() => {}} providers={[provider]} state={{ ...state, current: null }} scope="assistant" onPick={onPick} />));
+  await flush();
+  expect(side("agy").disabled).toBe(false);
+  const rows = [...document.body.querySelectorAll<HTMLElement>("[data-panel-row]")];
+  const blocked = rows.find((r) => r.textContent?.includes("Gemini 4 Carbon"))!;
+  const healthy = rows.find((r) => r.textContent?.includes("Gemini 4 Neon"))!;
+  expect(blocked.getAttribute("aria-disabled")).toBe("true");
+  expect(blocked.textContent).toContain(reason);
+  act(() => { blocked.click(); blocked.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); });
+  expect(onPick).not.toHaveBeenCalled();
+  act(() => healthy.click());
+  await flush();
+  expect(onPick).toHaveBeenCalled();
+});
+
+it("does not disable healthy effort variants when one AGY tier is exhausted", async () => {
+  const onPick = vi.fn(async () => true);
+  const provider: PanelProvider = { ...agy, models: agy.models!.map((m) => m.defaultEffort === "high" ? { ...m, unavailable: "Quota exhausted" } : m) };
+  act(() => root.render(<ModelPanel anchor={anchor} onClose={() => {}} providers={[provider]} state={{ ...state, current: { provider: "agy", model: "gemini-4-neon-low" } }} scope="assistant" onPick={onPick} />));
+  await flush();
+  const exhausted = rows().find((r) => r.dataset.panelRow === "model:agy\ngemini-4-neon-high")!;
+  expect(exhausted.getAttribute("aria-disabled")).toBe("true");
+  expect(levels().map((b) => b.dataset.panelLevel)).toEqual(["low", "medium", "xhigh"]);
+  act(() => levels().find((b) => b.dataset.panelLevel === "xhigh")!.click());
+  await flush();
+  expect(onPick).toHaveBeenCalledWith({ provider: "agy", model: "gemini-4-neon-xhigh" });
+});
+
+it("offers an immediate quota check beside the AGY launcher while a model is exhausted", async () => {
+  const onCheckQuota = vi.fn(async () => {});
+  const provider = { ...agy, models: [{ id: "carbon", name: "Carbon", efforts: [], unavailable: "Quota exhausted" }] };
+  act(() => root.render(<ModelPanel anchor={anchor} onClose={() => {}} providers={[provider]} state={state} scope="assistant" onPick={async () => true} onCheckQuota={onCheckQuota} />));
+  await flush();
+  const check = document.body.querySelector<HTMLButtonElement>("[data-quota-recheck] button")!;
+  expect(check).not.toBeNull();
+  await act(async () => check.click());
+  expect(onCheckQuota).toHaveBeenCalledWith("agy");
+  expect(side("agy").disabled).toBe(false);
+});
+
+it("keeps the legacy reset visible while inspecting an exhausted route in the engine column", async () => {
+  const onPick = vi.fn(async () => true);
+  const reset = new Date(Date.now() + 48 * 3600_000).toISOString();
+  act(() => root.render(<ModelPanel anchor={anchor} onClose={() => {}} providers={[codex, { ...agy, models: null, unavailable: "Quota exhausted", unavailableUntil: reset }]} state={{ ...state, current: { provider: "codex", model: "gpt-5.5" } }} scope="assistant" onPick={onPick} />));
+  await flush();
+  const route = side("agy");
+  expect(route.textContent).toContain(t("ui-modelpanel.quota_exhausted"));
+  expect(route.textContent).toContain("重置");
+  act(() => route.click());
+  await flush();
+  expect(onPick).not.toHaveBeenCalled();
+});
+
+it("does not mark an AGY engine unavailable from an estimated reset alone", async () => {
+  act(() => root.render(<ModelPanel anchor={anchor} onClose={() => {}} providers={[{ ...agy, unavailableUntil: new Date(Date.now() + 48 * 3600_000).toISOString() }]} state={state} scope="assistant" onPick={async () => true} />));
+  await flush();
+  expect(side("agy").querySelector("[data-panel-axis-reason]")).toBeNull();
+  expect(side("agy").getAttribute("aria-disabled")).not.toBe("true");
 });
