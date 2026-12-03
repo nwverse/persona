@@ -215,6 +215,55 @@ function convergeColumnCards(rawCards: readonly DirectionKanbanCardModel[]): {
   return { cards, activeTaskCount: rawCards.length };
 }
 
+/**
+ * Walks `part_of` links across the full board projection (and any optimistically created cards)
+ * to collect every descendant of `rootId` with cycle protection, so an `include_children: true`
+ * move updates cross-column descendants optimistically alongside same-column converged children.
+ */
+function collectSubtreeDescendantIds(
+  board: TodoBoardProjection | null,
+  optimisticCreated: readonly DirectionKanbanCardModel[],
+  rootId: string,
+  convergedSubtasks: readonly DirectionKanbanSubtaskModel[],
+): string[] {
+  const childrenByParent = new Map<string, string[]>();
+  const addEdge = (parentId: string | undefined, childId: string) => {
+    const p = parentId?.trim();
+    if (!p || p === childId) return;
+    const list = childrenByParent.get(p);
+    if (list) {
+      if (!list.includes(childId)) list.push(childId);
+    } else {
+      childrenByParent.set(p, [childId]);
+    }
+  };
+  for (const group of board?.status_groups ?? []) {
+    for (const entry of group.entries) {
+      addEdge(entry.part_of, entry.todo_id);
+    }
+  }
+  for (const created of optimisticCreated) {
+    addEdge(created.partOf, created.id);
+  }
+  for (const sub of convergedSubtasks) {
+    addEdge(rootId, sub.id);
+  }
+
+  const visited = new Set<string>([rootId]);
+  const descendants: string[] = [];
+  const queue: string[] = [rootId];
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    for (const childId of childrenByParent.get(cur) ?? []) {
+      if (visited.has(childId)) continue;
+      visited.add(childId);
+      descendants.push(childId);
+      queue.push(childId);
+    }
+  }
+  return descendants;
+}
+
 export function buildDirectionKanbanColumns({
   board,
   manager,
@@ -589,8 +638,12 @@ export function TaskWorkspaceDirectionKanban({
       const currentDirId = currentCard?.directionId ?? directionByTask.get(taskId)?.id ?? "";
       if (currentDirId === targetDirectionId) return;
 
-      const nestedIds = currentCard?.activeSubtasks.map((sub) => sub.id) ?? [];
-      const affectedIds = [taskId, ...nestedIds];
+      const convergedSubtasks = currentCard?.activeSubtasks ?? [];
+      const includeChildren = convergedSubtasks.length > 0;
+      const descendantIds = includeChildren
+        ? collectSubtreeDescendantIds(board, optimisticCreated, taskId, convergedSubtasks)
+        : [];
+      const affectedIds = [taskId, ...descendantIds];
       const prevOptimistic: Record<string, string | undefined> = {};
       for (const id of affectedIds) {
         prevOptimistic[id] = optimisticMoves[id];
@@ -604,15 +657,25 @@ export function TaskWorkspaceDirectionKanban({
       });
 
       try {
-        await reorganizeWorkspaceTasks(
+        const result = await reorganizeWorkspaceTasks(
           {
             ids: [taskId],
             direction_id: targetDirectionId,
-            ...(nestedIds.length > 0 ? { include_children: true } : {}),
+            ...(includeChildren ? { include_children: true } : {}),
           },
           { manager, owner },
         );
         for (const id of affectedIds) inFlightMovesRef.current.delete(id);
+        if (result.updated.length > 0) {
+          setOptimisticMoves((prev) => {
+            const next = { ...prev };
+            for (const item of result.updated) {
+              if (!item.id) continue;
+              next[item.id] = item.direction_id ?? targetDirectionId;
+            }
+            return next;
+          });
+        }
         toast(
           t("task-workspace.kanban_moved", { direction: directionNameFor(targetDirectionId) }),
           "ok",
@@ -631,7 +694,18 @@ export function TaskWorkspaceDirectionKanban({
         toast(t("task-workspace.kanban_move_failed", { error: errorText(err) }), "error");
       }
     },
-    [canWrite, cardById, directionByTask, optimisticMoves, manager, owner, directionNameFor, onRefresh],
+    [
+      canWrite,
+      board,
+      optimisticCreated,
+      cardById,
+      directionByTask,
+      optimisticMoves,
+      manager,
+      owner,
+      directionNameFor,
+      onRefresh,
+    ],
   );
 
   const openInlineAdd = (colKey: string) => {

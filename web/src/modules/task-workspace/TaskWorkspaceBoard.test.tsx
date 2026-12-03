@@ -1756,4 +1756,172 @@ describe("TaskWorkspaceDetailContext", () => {
     expect(boardPane.hasAttribute("inert")).toBe(false);
     expect(boardPane.getAttribute("aria-hidden")).toBeNull();
   });
+
+  it("moves cross-column descendants optimistically on include_children reorganize and rolls back on failure", async () => {
+    const reorganizeCalls: Array<{ ids: string[]; direction_id?: string; include_children?: boolean }> = [];
+    let failNextReorganize = false;
+    let boardCalls = 0;
+
+    const CROSS_COL_TASKS: TaskSummary[] = [
+      { id: taskID("p_1"), manager: taskManagerID("team-mgr"), title: "Parent epic" as never, phase: "working", updated_at: "2026-12-01T10:00:00Z" },
+      { id: taskID("c_same"), manager: taskManagerID("team-mgr"), title: "Same-column child" as never, phase: "working", updated_at: "2026-12-01T10:01:00Z" },
+      { id: taskID("c_cross"), manager: taskManagerID("team-mgr"), title: "Cross-column child" as never, phase: "working", updated_at: "2026-12-01T10:02:00Z" },
+      { id: taskID("g_cross"), manager: taskManagerID("team-mgr"), title: "Grandchild in other column" as never, phase: "working", updated_at: "2026-12-01T10:03:00Z" },
+    ];
+
+    const CROSS_COL_BOARD = {
+      status_groups: [
+        {
+          key: "in_progress",
+          total_count: 4,
+          visible_count: 4,
+          entries: [
+            { todo_id: "p_1", child_summary: { total: 3, open: 3, needs_you: 0, working: 3, done: 0 } },
+            { todo_id: "c_same", part_of: "p_1", parent_title: "Parent epic" },
+            { todo_id: "c_cross", part_of: "p_1", parent_title: "Parent epic" },
+            { todo_id: "g_cross", part_of: "c_cross", parent_title: "Cross-column child" },
+          ],
+        },
+      ],
+      direction_groups: [
+        {
+          direction_id: "dir_source",
+          label: "Source",
+          counts: { needs_you: 0, in_progress: 2, pending_review: 0, waiting: 0, done: 0, total: 2 },
+          todo_ids: ["p_1", "c_same"],
+        },
+        {
+          direction_id: "dir_other",
+          label: "Other",
+          counts: { needs_you: 0, in_progress: 2, pending_review: 0, waiting: 0, done: 0, total: 2 },
+          todo_ids: ["c_cross", "g_cross"],
+        },
+        {
+          direction_id: "dir_target",
+          label: "Target",
+          counts: { needs_you: 0, in_progress: 0, pending_review: 0, waiting: 0, done: 0, total: 0 },
+          todo_ids: [],
+        },
+      ],
+      project_groups: [],
+      pending_decisions: [],
+      sidebar_tree: [],
+      counts: {
+        needs_you: 0,
+        can_wait: 0,
+        in_progress: 4,
+        pending_review: 0,
+        waiting: 0,
+        todo: 0,
+        someday: 0,
+        done: 0,
+        cancelled: 0,
+        open_total: 4,
+      },
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = new URL(input, "http://hub.example.com");
+        const method = init?.method ?? "GET";
+        if (url.pathname === "/api/v1/modules/task-workspace/board") {
+          boardCalls += 1;
+          // Simulate a refresh failure after the initial board load so optimistic state must remain consistent.
+          if (boardCalls > 1) {
+            return Promise.resolve(new Response(JSON.stringify({ error: "refresh unavailable" }), { status: 503 }));
+          }
+          return json(CROSS_COL_BOARD);
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/directions") {
+          return json({
+            directions: [
+              { id: "dir_source", name: "Source" },
+              { id: "dir_other", name: "Other" },
+              { id: "dir_target", name: "Target" },
+            ],
+          });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/repositories") return json({ repositories: [] });
+        if (url.pathname === "/api/v1/modules/task-workspace/write-conflicts") return json({ conflicts: [] });
+        if (url.pathname === "/api/v1/modules/task-workspace/reorganize" && method === "POST") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as { ids: string[]; direction_id?: string; include_children?: boolean };
+          reorganizeCalls.push(body);
+          if (failNextReorganize) {
+            return Promise.resolve(new Response(JSON.stringify({ error: "move failed" }), { status: 500 }));
+          }
+          return json({
+            updated: ["p_1", "c_same", "c_cross", "g_cross"].map((id) => ({
+              id,
+              title: id,
+              part_of: "",
+              direction_id: body.direction_id ?? "",
+            })),
+          });
+        }
+        return json({});
+      }),
+    );
+
+    act(() =>
+      root.render(
+        <TaskWorkspaceBoard
+          manager="team-mgr"
+          detailManager="team-mgr"
+          tasks={CROSS_COL_TASKS}
+          canWrite
+          narrow={false}
+          refreshTick={0}
+          onSelectTask={vi.fn()}
+          onSwitchToBasic={vi.fn()}
+          onRefresh={vi.fn()}
+          detailPane={<div data-testid="detail-slot" />}
+        />,
+      ),
+    );
+    await flush();
+
+    // Open Direction Kanban tab
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-overview-mode-board"]')!.click());
+    await flush();
+
+    // Initially Source (p_1 + c_same) and Other (c_cross + g_cross) are both visible.
+    let cols = [...host.querySelectorAll<HTMLElement>('[data-testid="tw-kanban-column"]')];
+    expect(cols.map((c) => c.getAttribute("data-direction-id"))).toEqual(["dir_source", "dir_other"]);
+
+    // Move p_1 to Target: sends include_children: true and optimistically moves cross-column c_cross & g_cross too.
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-kanban-move-btn-p_1"]')!.click());
+    await flush();
+    const targetItem = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')].find((el) =>
+      el.textContent?.includes("Target"),
+    )!;
+    act(() => targetItem.click());
+    await flush();
+
+    expect(reorganizeCalls[0]).toEqual({ ids: ["p_1"], direction_id: "dir_target", include_children: true });
+    // Even though the post-move board refresh failed (503), Source and Other are empty/hidden and Target holds all 4 tasks.
+    cols = [...host.querySelectorAll<HTMLElement>('[data-testid="tw-kanban-column"]')];
+    expect(cols.map((c) => c.getAttribute("data-direction-id"))).toEqual(["dir_target"]);
+    const targetCol = cols[0]!;
+    expect(targetCol.querySelector('[data-testid="tw-kanban-col-active-count"]')?.textContent).toBe("4");
+    expect(
+      [...targetCol.querySelectorAll<HTMLElement>('[data-testid="tw-kanban-subtask-row"]')].map((el) =>
+        el.getAttribute("data-task-id"),
+      ),
+    ).toEqual(["c_same", "c_cross", "g_cross"]);
+
+    // Failing move back to Source rolls back all 4 tasks cleanly to Target.
+    failNextReorganize = true;
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-kanban-move-btn-p_1"]')!.click());
+    await flush();
+    const sourceItem = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')].find((el) =>
+      el.textContent?.includes("Source"),
+    )!;
+    act(() => sourceItem.click());
+    await flush();
+
+    cols = [...host.querySelectorAll<HTMLElement>('[data-testid="tw-kanban-column"]')];
+    expect(cols.map((c) => c.getAttribute("data-direction-id"))).toEqual(["dir_target"]);
+    expect(cols[0]!.querySelector('[data-testid="tw-kanban-col-active-count"]')?.textContent).toBe("4");
+  });
 });
