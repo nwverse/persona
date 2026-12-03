@@ -23,7 +23,10 @@ var completedPendingEvidence = lazyre.New(`(?i)^pending[[:space:]]+(?:checks?|te
 // Evaluate each statement separately: an explicit negation such as "No tests pending"
 // must not hide a real pending status in the next statement.
 func acceptanceEvidenceHasGap(text string) bool {
-	for _, statement := range strings.FieldsFunc(text, func(r rune) bool { return strings.ContainsRune(";；\n.,，。!?！？", r) }) {
+	// i18n-ignore: CJK punctuation are statement separators, not user copy.
+	for _, statement := range strings.FieldsFunc(text, func(r rune) bool {
+		return strings.ContainsRune(";；\n.,，。!?！？", r) // i18n-ignore: statement separators
+	}) {
 		statement = strings.TrimSpace(statement)
 		lower := strings.ToLower(statement)
 		if strings.HasPrefix(lower, "no ") || strings.HasPrefix(lower, "nothing ") || strings.HasPrefix(lower, "there is no ") || strings.HasPrefix(lower, "there are no ") {
@@ -67,8 +70,15 @@ func (s *Service) acceptedGapError(ctx context.Context, t Todo, checks []ReviewC
 			}
 		}
 		if report := deliveryCloseout(acceptanceReportLabels.Replace(answer)); report != "" {
-			if c, _, ok := closeout.Parse(report); ok && c.Missing != "" {
-				gaps = append(gaps, c.Missing)
+			if c, _, ok := closeout.Parse(report); ok {
+				// An outstanding Closeout Waiting line is the same hand-off signal as
+				// Missing: bare acceptance must name a disposition for it too (#21629).
+				if c.Missing != "" {
+					gaps = append(gaps, c.Missing)
+				}
+				if c.Waiting != "" {
+					gaps = append(gaps, c.Waiting)
+				}
 			}
 		}
 	}

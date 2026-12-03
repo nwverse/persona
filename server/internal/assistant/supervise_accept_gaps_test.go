@@ -27,6 +27,7 @@ func TestAcceptanceGapsRefuseBareAccepted(t *testing.T) {
 		checks      []ReviewCheck
 	}{
 		{"report Missing", gapReport("Missing", "Production validation"), metChecks()},
+		{"report Waiting only", gapReport("Waiting", "Platform approval for the launch gate"), metChecks()},
 		{"report legacy missing", gapReport("还缺", "Production validation"), metChecks()}, // i18n-ignore: legacy field label
 		{"unmet check", "The analysis is ready.", []ReviewCheck{{Criterion: "Production validation", Met: false, Evidence: "Not run"}}},
 		{"pending Chinese verification", "The analysis is ready.", []ReviewCheck{{Criterion: "Production validation", Met: true, Evidence: "待验证"}}}, // i18n-ignore: agent evidence
@@ -84,6 +85,29 @@ func TestAcceptanceGapsDispositions(t *testing.T) {
 			}
 			if !refuse && disposition == "no follow-up" && triageLatestReview(current.Supervision).Note != fields["note"] {
 				t.Fatal("decision not persisted")
+			}
+		})
+	}
+}
+
+func TestAcceptanceGapsWaitingLineDispositions(t *testing.T) {
+	const waiting = "Platform approval for the launch gate"
+	for _, disposition := range []string{"linked follow-up", "no follow-up"} {
+		t.Run(disposition, func(t *testing.T) {
+			s, _, todo := acceptanceGapTask(t, gapReport("Waiting", waiting))
+			setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationModelLed })
+			fields := map[string]any{"verdict": reviewAccepted, "checks": metChecks(), "note": "The report is complete"}
+			if disposition == "linked follow-up" {
+				next := createRequestAndPiece(t, s, "conv1", waiting, "", todo.ID, nil)
+				fields["deferred_scope"], fields["follow_up_todo_id"] = waiting, next.ID
+			} else {
+				fields["note"] = "No follow-up: " + waiting + ". Reason: The launch gate was cancelled."
+			}
+			if _, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, fields)); err != nil {
+				t.Fatalf("valid %s disposition for a Waiting line refused: %v", disposition, err)
+			}
+			if todoNow(s, todo.ID).DoneAt == nil {
+				t.Fatalf("%s disposition did not close the task", disposition)
 			}
 		})
 	}
