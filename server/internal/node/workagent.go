@@ -7,13 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -97,7 +97,7 @@ func (n *Node) agyPaneLauncherQ(name string, q func(string) string) string {
 	return n.launcherCommandQ(name, q)
 }
 
-var agyRemoteProjectRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+var agyRemoteProjectRe = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 
 // workAgent is one such agent: its herdr name, and the program a start types when the launcher is the agent itself.
 func workAgent(kind string) (herdrName, program string, ok bool) {
