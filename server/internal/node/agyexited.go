@@ -20,8 +20,9 @@ import (
 // running is listed offline when agy's presence lock (agypresence.go) is free: the file exists, so an agy CLI had the
 // conversation open, and no process holds it, so that CLI has left it. Without a lock file only a conversation whose
 // folder is gone is offline. A held lock, one the node cannot read, and a missing one in a folder that is still there
-// leave the row as the companion says. The lock is never taken (#14561), and the stop cause stays unknown, as for a
-// Claude Code pane that closed: nothing says the user ended it.
+// leave the row as the companion says. Each list reads the locks once: a conversation an agy CLI opens right after the
+// read can be offline in that list, and the next list reads its lock held. The lock is never taken (#14561), and the
+// stop cause stays unknown, as for a Claude Code pane that closed: nothing says the user ended it.
 //
 // The row stays the companion's: its history and search keep it, and a message to it goes to the companion as before,
 // which makes the conversation Persona's.
