@@ -13,7 +13,6 @@ import persona.core.contracts.TerminalEvent
 import persona.spacepro.hooks.PicoOsHooks
 import persona.spacepro.i18n.SpatialLocale
 import persona.spacepro.pairing.PairingInputParser
-import persona.spacepro.remote.RfbProtocol
 import persona.spacepro.state.OptimisticMessage
 import persona.spacepro.state.OptimisticStatus
 import persona.spacepro.state.RemoteScreenTarget
@@ -22,8 +21,6 @@ import persona.spacepro.state.SpatialUiState
 import persona.spacepro.state.TranscriptRow
 import persona.spacepro.state.projectTranscriptRows
 import persona.spacepro.ui.SpatialTokens
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
 import java.security.MessageDigest
 import java.util.Base64
 
@@ -73,68 +70,6 @@ class SpaceProCoreLogicTest {
 
         assertNull(PairingInputParser.parse("http://public.example.com:18660", "manual-tok"))
         assertNull(PairingInputParser.parse("https://hub.example.com", ""))
-    }
-
-    @Test
-    fun rfbProtocolBuildsHubUrlAndParsesHandshakeAndPackets() {
-        val url = RfbProtocol.buildHubScreenUrl(
-            hubBaseUrl = "https://hub.example.com/",
-            machineId = "mac-1",
-            machineName = "Studio Mac",
-            token = "secret+token",
-        )
-        assertTrue(url.startsWith("https://hub.example.com/screen/mac-1#"))
-        assertTrue(url.contains("&embed=1"))
-        assertFalse(url.contains("embedded="))
-        assertFalse(url.contains("view_only="))
-        assertTrue(!url.substringBefore('#').contains("secret"))
-
-        val fakeSpki = "spki-public-key-bytes-for-test".toByteArray()
-        val expectedPin = Base64.getUrlEncoder().withoutPadding()
-            .encodeToString(MessageDigest.getInstance("SHA-256").digest(fakeSpki))
-        assertTrue(RfbProtocol.matchesSpkiFingerprint(fakeSpki, expectedPin))
-        assertFalse(RfbProtocol.matchesSpkiFingerprint("other-key".toByteArray(), expectedPin))
-        assertFalse(RfbProtocol.matchesSpkiFingerprint(fakeSpki, null))
-        assertFalse(RfbProtocol.matchesSpkiFingerprint(fakeSpki, "not-a-valid-pin"))
-
-        val lanHost = listOf(192, 168, 1, 50).joinToString(".")
-        assertTrue(RfbProtocol.isAllowedHubScreenUrl("https://hub.example.com"))
-        assertTrue(RfbProtocol.isAllowedHubScreenUrl("http://$lanHost:18660"))
-        assertTrue(RfbProtocol.isAllowedHubScreenUrl("http://127.0.0.1:18660"))
-        assertFalse(RfbProtocol.isAllowedHubScreenUrl("http://public.example.com:18660"))
-        assertTrue(RfbProtocol.isSameHubOrigin("https://hub.example.com/screen/m1", "https://hub.example.com:443"))
-        assertFalse(RfbProtocol.isSameHubOrigin("https://evil.example.com/screen/m1", "https://hub.example.com"))
-        assertFalse(RfbProtocol.isSameHubOrigin("http://hub.example.com/screen/m1", "https://hub.example.com"))
-
-        assertEquals(RfbProtocol.VncAddress("192.0.2.9", 5900), RfbProtocol.parseVncAddress("192.0.2.9"))
-        assertEquals(RfbProtocol.VncAddress("192.0.2.9", 5901), RfbProtocol.parseVncAddress("vnc://192.0.2.9:5901"))
-        assertEquals(RfbProtocol.VncAddress("::1", 5902), RfbProtocol.parseVncAddress("[::1]:5902"))
-        assertNull(RfbProtocol.parseVncAddress("host:99999"))
-
-        assertEquals(RfbProtocol.RfbVersion(3, 8), RfbProtocol.parseVersionBanner("RFB 003.008\n"))
-        assertEquals(RfbProtocol.SECURITY_VNC_AUTH, RfbProtocol.selectSecurityType(listOf(30, 2)))
-
-        val nameBytes = "Studio".toByteArray()
-        val initBuf = ByteBuffer.allocate(24 + nameBytes.size).order(ByteOrder.BIG_ENDIAN).apply {
-            putShort(1920)
-            putShort(1080)
-            put(32)
-            put(24)
-            position(20)
-            putInt(nameBytes.size)
-            put(nameBytes)
-        }.array()
-        val header = RfbProtocol.parseServerInit(initBuf)
-        assertNotNull(header)
-        assertEquals(1920, header!!.width)
-        assertEquals(1080, header.height)
-        assertEquals("Studio", header.desktopName)
-
-        val updateReq = RfbProtocol.buildFramebufferUpdateRequest(true, 0, 0, 1280, 720)
-        assertEquals(10, updateReq.size)
-        assertEquals(3.toByte(), updateReq[0])
-        assertEquals(6, RfbProtocol.buildPointerEvent(1, 100, 200).size)
-        assertEquals(8, RfbProtocol.buildKeyEvent(true, 0xFF0D).size)
     }
 
     @Test

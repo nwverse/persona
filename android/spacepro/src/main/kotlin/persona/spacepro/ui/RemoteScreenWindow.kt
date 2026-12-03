@@ -27,7 +27,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.pico.spatial.ui.design.Button
@@ -38,7 +37,8 @@ import com.pico.spatial.ui.design.TitleBar
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import persona.spacepro.R
-import persona.spacepro.remote.RfbProtocol
+import persona.spacepro.remote.HubScreenPage
+import persona.spacepro.remote.HubTlsPin
 import persona.spacepro.state.RemoteScreenTarget
 import persona.spacepro.state.SpatialAppController
 
@@ -151,7 +151,7 @@ fun RemoteScreenWindow(
             val hubUrl = target.hubUrl
             val bearer = target.bearerToken
             if (!target.demoMode && !hubUrl.isNullOrBlank() && !bearer.isNullOrBlank()) {
-                val allowedUrl = RfbProtocol.isAllowedHubScreenUrl(hubUrl)
+                val allowedUrl = HubScreenPage.isAllowedHubUrl(hubUrl)
                 val expectedPin = target.hubFingerprint?.takeIf(String::isNotBlank)
                 val requiresSpkiPreflight = allowedUrl &&
                     !target.systemTrusted &&
@@ -179,7 +179,7 @@ fun RemoteScreenWindow(
                     }
                     pinState = PinPreflightState.Checking
                     val ok = withContext(Dispatchers.IO) {
-                        RfbProtocol.verifyPinnedHubTls(hubUrl, expectedPin)
+                        HubTlsPin.verifyPinnedHubTls(hubUrl, expectedPin)
                     }
                     pinState = if (ok) PinPreflightState.Verified else PinPreflightState.Failed
                 }
@@ -217,7 +217,7 @@ fun RemoteScreenWindow(
 
                     PinPreflightState.Verified -> {
                         val streamUrl = remember(hubUrl, target.machineId, target.machineName, bearer) {
-                            RfbProtocol.buildHubScreenUrl(
+                            HubScreenPage.url(
                                 hubBaseUrl = hubUrl,
                                 machineId = target.machineId,
                                 machineName = target.machineName,
@@ -300,7 +300,7 @@ private fun createPinnedHubWebViewClient(
     override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
         val targetUrl = request.url?.toString()
         // Block cross-origin navigations or redirects so `#token=` never escapes the paired hub origin.
-        return !RfbProtocol.isSameHubOrigin(targetUrl, allowedHubUrl)
+        return !HubScreenPage.isSameHubOrigin(targetUrl, allowedHubUrl)
     }
 
     override fun onPageFinished(view: WebView, url: String?) {
@@ -313,7 +313,7 @@ private fun createPinnedHubWebViewClient(
 
     override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
         val cert = error.certificate?.x509Certificate
-        val pinned = cert != null && RfbProtocol.matchesSpkiFingerprint(cert.publicKey.encoded, hubFingerprint)
+        val pinned = cert != null && HubTlsPin.matchesSpki(cert.publicKey.encoded, hubFingerprint)
         if (pinned) {
             handler.proceed()
         } else {
@@ -353,11 +353,6 @@ private fun DemoRemoteScreenCanvas(
                 text = stringResource(R.string.spacepro_remote_screen_demo_note),
                 style = spatialBodyStyle(),
                 color = SpatialAccents.TerminalText,
-            )
-            Text(
-                text = RfbProtocol.CLIENT_VERSION_3_8.trim(),
-                style = spatialMetaStyle().copy(fontFamily = FontFamily.Monospace),
-                color = SpatialAccents.WorkingGreen,
             )
             Text(
                 text = stringResource(

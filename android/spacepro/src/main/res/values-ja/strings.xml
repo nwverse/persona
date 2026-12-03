@@ -82,11 +82,9 @@
     <string name="spacepro_remote_screen_view_only">閲覧のみ</string>
     <string name="spacepro_remote_screen_control">操作を有効化</string>
     <string name="spacepro_remote_screen_reconnect">再接続</string>
-    <string name="spacepro_remote_screen_demo_note">デモモードのフローティング空間ディスプレイプレビューです。ハブとペアリングするとライブ画面共有やVNCを表示できます。</string>
+    <string name="spacepro_remote_screen_demo_note">デモモードのフローティング空間ディスプレイプレビューです。ハブとペアリングすると、コンピュータの画面をライブで表示できます。</string>
     <string name="spacepro_remote_screen_pin_failed">ペアリング済みハブのTLS証明書フィンガープリントを検証できなかったため、接続をブロックしました。</string>
     <string name="spacepro_held">送信待機中</string>
-    <string name="spacepro_remote_screen_direct_vnc_label">直接VNCホスト（host:port）</string>
-    <string name="spacepro_remote_screen_connect_vnc">VNCに接続</string>
     <string name="spacepro_remote_screen_empty">オンラインのコンピューターを選択すると空間リモート画面が開きます。</string>
 
     <string name="spacepro_voice_orb_title">空間ボイスオーブ</string>

@@ -1,6 +1,6 @@
 package persona.spacepro.state
 
-import persona.spacepro.remote.RfbProtocol
+import persona.spacepro.remote.HubScreenPage
 
 /** Connection details a Remote Screen window needs, recorded once when the workspace connects (live or demo). */
 data class RemoteScreenCredentials(
@@ -42,7 +42,7 @@ object RemoteScreenTargets {
 
     /** A hub without a pinned fingerprint, or reached on an origin the system trusts, needs no SPKI preflight. */
     fun systemTrusted(fingerprint: String?, liveUrl: String?, systemOrigins: Set<String>): Boolean =
-        fingerprint == null || (liveUrl?.let(RfbProtocol::originKey)?.let { it in systemOrigins } == true)
+        fingerprint == null || (liveUrl?.let(HubScreenPage::originKey)?.let { it in systemOrigins } == true)
 
     fun credentialsFor(
         hubUrl: String?,

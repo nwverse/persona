@@ -82,11 +82,9 @@
     <string name="spacepro_remote_screen_view_only">仅观看</string>
     <string name="spacepro_remote_screen_control">接管操控</string>
     <string name="spacepro_remote_screen_reconnect">重新连接</string>
-    <string name="spacepro_remote_screen_demo_note">演示模式下的独立空间悬浮屏预览。配对 hub 机器后即可实时查看 macOS 屏幕共享或直连 VNC。</string>
+    <string name="spacepro_remote_screen_demo_note">演示模式下的独立空间悬浮屏预览。配对 hub 后即可实时查看电脑屏幕。</string>
     <string name="spacepro_remote_screen_pin_failed">无法验证已配对 hub 的 TLS 证书指纹，已拦截连接以保护凭据。</string>
     <string name="spacepro_held">已排队等待投递</string>
-    <string name="spacepro_remote_screen_direct_vnc_label">直连 VNC 地址（host:port）</string>
-    <string name="spacepro_remote_screen_connect_vnc">连接 VNC</string>
     <string name="spacepro_remote_screen_empty">选择一台在线电脑，打开它的独立空间悬浮屏幕。</string>
 
     <string name="spacepro_voice_orb_title">空间语音小球</string>
