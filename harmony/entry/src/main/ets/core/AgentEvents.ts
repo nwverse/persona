@@ -1,4 +1,5 @@
 import type { JsonObject, JsonValue, TranscriptItem } from './Domain';
+import { legacyContextTag } from './WireCompatibility.ts';
 
 export type EventWords = (key: string) => string;
 export type EventTone = 'normal' | 'attention' | 'danger';
@@ -22,7 +23,9 @@ export function eventClock(value: JsonValue | undefined): string {
   return Number.isFinite(date.getTime()) ? String(date.getHours()).padStart(2, '0') + ':' + String(date.getMinutes()).padStart(2, '0') : '';
 }
 
-const contextBlock = /^\s*<(persona-context|jarvis-context)\b([^>]*)>([\s\S]*?)<\/\1>\s*/;
+// The legacy tag is read through the compatibility boundary constant so the
+// old/new context envelope dual-read stays in the registered carrier (#21448).
+const contextBlock = new RegExp('^\\s*<(persona-context|' + legacyContextTag + ')\\b([^>]*)>([\\s\\S]*?)<\\/\\1>\\s*');
 function inputSource(item: TranscriptItem): JsonObject | undefined {
   const explicit = obj(item.source), injected = obj(item.injected);
   if (str(explicit?.kind)) return explicit?.kind === 'user' ? undefined : explicit;
