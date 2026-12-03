@@ -1017,7 +1017,7 @@ struct InboxPage: View {
 
     // MARK: Section bar (#9053)
 
-    /// Needs You · In Progress · FYI · Done · All with their counts, the grouping at its end: the Agents list's capsule
+    /// Needs You · In Progress · FYI · Collapsed · Done · All with their counts, the grouping at its end: the Agents list's capsule
     /// on iOS (#7033); elsewhere (visionOS) the source and kind filters' own chips below it, the chosen one filled.
     @ViewBuilder private func sectionBar(_ entries: [InboxBar.Entry]) -> some View {
         #if os(iOS)
