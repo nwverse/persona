@@ -12,8 +12,10 @@ import (
 // scheduled run, a wake-up…): the apps show one line instead of a bubble with the model's instructions in it
 // (docs/protocol/protocol.md "Messages injected by Persona"). Read off the text so old lines get it too.
 // App delivery IDs keep their messages user-authored. Internal logical supervision IDs can carry provenance.
-// A task notice is tied to its task when the assistant's report names one open task by that title.
+// A task notice is tied to its task when the assistant's report names one open task by that title. Every path to the
+// apps comes through here, so replies get their language here too (withTextLang).
 func (h *Hub) withInjected(items []proto.Item) []proto.Item {
+	withTextLang(items)
 	for i := range items {
 		it := &items[i]
 		it.Source = prompts.ItemSource(*it)
