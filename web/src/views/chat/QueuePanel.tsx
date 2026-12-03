@@ -520,7 +520,13 @@ function QueuePanelBody({
       cwd={session.cwd}
       editable={editable}
       movable={editable && own > 1 && row.i >= 0}
-      takesNow={takesNow && row.i >= 0}
+      // A default /t Codex keeps the row optimistic until the session push
+      // projects session.queued; the POST has already answered {queued:true}
+      // and the app-server holds the entry (#21867 real-UI round 4). Let that
+      // Codex optimistic row offer Send now too; the node resolves the first
+      // queue entry itself when the click carries no projected text. Other
+      // agents keep the confirmed-row-only behaviour.
+      takesNow={takesNow && (row.i >= 0 || session.agent === "codex")}
       sendNowTip={sendNowTip}
       explain={explain}
       explainId={explainId}
