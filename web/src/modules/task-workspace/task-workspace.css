@@ -31,8 +31,8 @@
 
 @container (min-width: 900px) {
   .tw-board-pane {
-    flex: 0 0 440px;
-    max-width: 500px;
+    flex: 0 0 380px;
+    max-width: 420px;
     border-right: 1px solid var(--line);
   }
 }
@@ -42,21 +42,219 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 56px;
-  padding: 10px 16px;
+  min-height: 52px;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--line);
   flex-shrink: 0;
 }
 
-.tw-filters {
+.tw-toolbar {
   display: flex;
-  flex-wrap: wrap;
+  flex-direction: column;
+  padding: 8px 10px 6px;
+  flex-shrink: 0;
+}
+
+.tw-grouping-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 32px;
+  padding: 0 9px;
+  border-radius: var(--radius-control);
+  background: var(--inset);
+  color: var(--ink-2);
+  font-size: var(--text-submeta);
+  font-weight: 500;
+  white-space: nowrap;
+  box-shadow: var(--shadow-hairline);
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.tw-grouping-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.tw-grouping-btn[aria-expanded="true"] {
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.tw-grouping-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.tw-filter-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  flex-shrink: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--ink-3);
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.tw-filter-trigger:hover,
+.tw-filter-trigger[aria-expanded="true"] {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.tw-filter-trigger:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.tw-filter-dot {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--accent);
+  pointer-events: none;
+}
+
+.tw-filter-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 40;
+  width: 248px;
+  max-width: calc(100vw - 24px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+}
+
+.tw-select-full {
+  width: 100%;
+  max-width: none;
+}
+
+.tw-active-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 190px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 9999px;
+  background: var(--accent-tint);
+  color: var(--accent-ink);
+  font-size: var(--text-submeta);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms ease, opacity 140ms ease;
+}
+
+.tw-active-filter-chip[data-tone="orange"] {
+  background: var(--orange-tint);
+  color: var(--orange);
+}
+
+.tw-active-filter-chip:hover {
+  opacity: 0.85;
+}
+
+.tw-active-filter-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.tw-all-entry-wrap {
+  padding: 0 8px 8px;
+  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+}
+
+.tw-all-entry {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  border-radius: var(--radius-control);
+  padding: 2px;
+  transition: background-color 140ms ease;
+}
+
+.tw-all-entry:hover {
+  background: var(--hover);
+}
+
+.tw-all-entry[data-active="true"] {
+  background: color-mix(in srgb, var(--accent-tint) 70%, transparent);
+}
+
+.tw-all-entry-main {
+  display: flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 16px;
-  border-bottom: 1px solid var(--line);
-  background: var(--inset);
+  min-width: 0;
+  flex: 1 1 0%;
+  min-height: 30px;
+  padding: 3px 8px;
+  border-radius: calc(var(--radius-control) - 2px);
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.tw-all-entry-main:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.tw-entry-alert-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 9999px;
+  font-size: var(--text-submeta);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
   flex-shrink: 0;
+  cursor: pointer;
+  background: var(--inset);
+  color: var(--ink-2);
+  transition: background-color 140ms ease, filter 140ms ease;
+}
+
+.tw-entry-alert-badge[data-tone="attention"] {
+  background: var(--orange-tint);
+  color: var(--attention);
+}
+
+.tw-entry-alert-badge[data-tone="orange"] {
+  background: var(--orange-tint);
+  color: var(--orange);
+}
+
+.tw-entry-alert-badge:hover {
+  filter: brightness(0.96);
+}
+
+.tw-entry-alert-badge:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 
 .tw-select {
@@ -137,7 +335,330 @@
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 12px 14px 20px;
+  padding: 8px 8px 20px;
+}
+
+/* ── P4-14c Direction Tree Sidebar Rows & History Folds ──────── */
+
+.tw-dir-section {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.tw-dir-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  border-radius: var(--radius-control);
+  padding-right: 2px;
+  transition: background-color 140ms ease;
+}
+
+.tw-dir-row[data-active="true"] {
+  background: color-mix(in srgb, var(--accent-tint) 70%, transparent);
+}
+
+.tw-dir-chevron-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 28px;
+  flex-shrink: 0;
+  border-radius: var(--radius-control);
+  color: var(--ink-2);
+  background: transparent;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.tw-dir-chevron-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.tw-dir-chevron-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.tw-dir-chevron-spacer {
+  width: 24px;
+  height: 28px;
+  flex-shrink: 0;
+}
+
+.tw-dir-title-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 0%;
+  min-height: 28px;
+  padding: 3px 6px 3px 4px;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--ink-2);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.tw-dir-title-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.tw-dir-row[data-active="true"] .tw-dir-title-btn {
+  color: var(--ink);
+}
+
+.tw-dir-title-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.tw-dir-done-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 24px;
+  padding: 0 6px;
+  flex-shrink: 0;
+  border-radius: var(--radius-chip);
+  background: transparent;
+  color: var(--ink-3);
+  font-size: var(--text-submeta);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.tw-dir-done-btn:hover {
+  background: var(--hover);
+  color: var(--ink-2);
+}
+
+.tw-dir-done-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.tw-section-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  min-height: 28px;
+  padding: 3px 8px;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--ink-2);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.tw-section-header:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.tw-section-header:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.tw-tree-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 8px;
+  padding-top: 2px;
+}
+
+.tw-tree-children {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-left: 16px;
+  margin-top: 2px;
+  padding-left: 8px;
+  border-left: 1px solid var(--line);
+}
+
+.tw-tree-children-deep {
+  margin-left: 12px;
+}
+
+.tw-task-row {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  border-radius: var(--radius-control);
+  padding: 6px 8px;
+  cursor: pointer;
+  transition: background-color 140ms ease;
+}
+
+.tw-task-row:hover {
+  background: var(--hover);
+}
+
+.tw-task-row[data-selected="true"] {
+  background: color-mix(in srgb, var(--accent-tint) 70%, transparent);
+}
+
+.tw-task-row-hit {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+
+.tw-task-row-hit:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.tw-task-row-content {
+  position: relative;
+  z-index: 1;
+  min-width: 0;
+  flex: 1 1 0%;
+  pointer-events: none;
+}
+
+.tw-parent-progress-btn {
+  position: relative;
+  z-index: 2;
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 9999px;
+  background: var(--field);
+  color: var(--ink-2);
+  font-size: var(--text-submeta);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.tw-parent-progress-btn:hover {
+  background: var(--hover-2);
+  color: var(--ink);
+}
+
+.tw-parent-progress-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.tw-parent-progress-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 9999px;
+  background: var(--field);
+  color: var(--ink-2);
+  font-size: var(--text-submeta);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.tw-history-root {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+}
+
+.tw-history-fold {
+  border-top: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+  padding-top: 6px;
+}
+
+.tw-history-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 30px;
+  padding: 4px 8px;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--ink-3);
+  font-size: var(--text-label);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.tw-history-toggle:hover {
+  background: var(--hover);
+  color: var(--ink-2);
+}
+
+.tw-history-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.tw-history-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  max-width: 150px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 9999px;
+  background: var(--inset);
+  color: var(--ink-2);
+  font-size: var(--text-submeta);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.tw-history-chip:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.tw-history-chip[aria-pressed="true"] {
+  background: var(--ink);
+  color: var(--surface);
+  font-weight: 500;
+}
+
+.tw-history-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+@media (pointer: coarse) {
+  .tw-dir-title-btn,
+  .tw-dir-chevron-btn,
+  .tw-section-header,
+  .tw-all-entry-main,
+  .tw-task-row,
+  .tw-history-toggle {
+    min-height: 44px;
+  }
 }
 
 .tw-bucket {
@@ -696,53 +1217,7 @@
   max-width: 260px;
 }
 
-/* ── P4-14b Dual-Mode Right Canvas, Lightweight Left Scope Bar & Native Detail Subtasks ── */
-
-.tw-scope-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 5px;
-  padding: 8px 14px;
-  border-bottom: 1px solid var(--line);
-  background: var(--page);
-  flex-shrink: 0;
-}
-
-.tw-scope-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  max-width: 170px;
-  height: 28px;
-  padding: 0 10px;
-  border-radius: 9999px;
-  border: 1px solid var(--line);
-  background: transparent;
-  color: var(--ink-2);
-  font-size: var(--text-submeta);
-  font-weight: 500;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
-}
-
-.tw-scope-pill:hover {
-  background: var(--hover);
-  color: var(--ink);
-}
-
-.tw-scope-pill[data-active="true"] {
-  background: var(--surface);
-  border-color: var(--line-strong);
-  color: var(--ink);
-  box-shadow: var(--shadow-btn);
-}
-
-.tw-scope-pill:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 1px;
-}
+/* ── P4-14b Dual-Mode Right Canvas & Native Detail Subtasks ── */
 
 .tw-canvas-pane {
   display: flex;
@@ -1056,7 +1531,20 @@ button.tw-metric-card:focus-visible {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .tw-scope-pill,
+  .tw-grouping-btn,
+  .tw-filter-trigger,
+  .tw-active-filter-chip,
+  .tw-all-entry,
+  .tw-entry-alert-badge,
+  .tw-dir-row,
+  .tw-dir-chevron-btn,
+  .tw-dir-title-btn,
+  .tw-dir-done-btn,
+  .tw-section-header,
+  .tw-task-row,
+  .tw-parent-progress-btn,
+  .tw-history-toggle,
+  .tw-history-chip,
   .tw-canvas-tab,
   .tw-metric-card,
   .tw-direction-card,
