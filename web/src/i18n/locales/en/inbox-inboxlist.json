@@ -112,5 +112,6 @@
   "todo_title_other": "Add {count} rows to to-dos",
   "todo_add": "Add",
   "todo_add_short": "Add to to-dos",
-  "todo_due": "Due"
+  "todo_due": "Due",
+  "empty_noise": "Nothing collapsed"
 }

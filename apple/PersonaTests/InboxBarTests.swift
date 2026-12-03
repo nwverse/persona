@@ -21,7 +21,7 @@ struct InboxBarTests {
         #expect(state.query.isEmpty)
     }
 
-    @Test func aChoiceDrawsItsSectionAloneAndCollapsedOnlyUnderAll() {
+    @Test func aChoiceDrawsItsSectionAloneAndCollapsedUnderItsOwnOrAll() {
         for choice in InboxChoice.allCases {
             let tiers = InboxItem.Tier.allCases.filter { InboxBar.draws($0, chosen: choice) }
             switch choice {
@@ -32,11 +32,13 @@ struct InboxBarTests {
             #expect(InboxBar.drawsDone(chosen: choice) == (choice == .done || choice == .all), "\(choice)")
         }
         #expect(!InboxItem.Tier.allCases.contains { InboxBar.draws($0, chosen: .action) && $0 == .noise })
+        #expect(InboxItem.Tier.allCases.filter { InboxBar.draws($0, chosen: .noise) } == [.noise])
     }
 
     @Test func groupingAppliesWhereASectionHasGroups() {
         #expect(InboxChoice.action.groups)
         #expect(InboxChoice.fyi.groups)
+        #expect(InboxChoice.noise.groups)
         #expect(InboxChoice.all.groups)
         #expect(!InboxChoice.done.groups, "Done is always by when it was done")
         #expect(!InboxChoice.working.groups, "In Progress is never grouped")
@@ -117,7 +119,7 @@ struct InboxBarTests {
     /// "Section bar"), so the three clients read alike.
     @Test func theLineUnderAnEmptyChoiceIsTheContracts() throws {
         #expect(InboxPage.emptyMessage(.done) == String(localized: "What you mark done shows up here."))
-        for choice in [InboxChoice.action, .working, .fyi] {
+        for choice in [InboxChoice.action, .working, .fyi, .noise] {
             #expect(InboxPage.emptyMessage(choice) == String(localized: "The rest are in the other sections above."))
         }
         let words: [String: [String]] = [

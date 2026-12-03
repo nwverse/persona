@@ -118,7 +118,6 @@ struct InboxBarFixtureTests {
 
         struct Expected: Decodable {
             var choice: String
-            var open_collapsed: Bool
         }
     }
 
@@ -128,8 +127,7 @@ struct InboxBarFixtureTests {
         #expect(!fixture.cases.isEmpty)
         for c in fixture.cases {
             let landing = InboxBar.landing(c.input.item)
-            #expect(landing.choice.rawValue == c.expected.choice, "\(c.name): choice \(landing.choice)")
-            #expect(landing.openCollapsed == c.expected.open_collapsed, "\(c.name): open collapsed")
+            #expect(landing.rawValue == c.expected.choice, "\(c.name): choice \(landing)")
         }
     }
 

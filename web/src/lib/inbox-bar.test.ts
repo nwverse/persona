@@ -23,7 +23,7 @@ type BarCase = {
   };
   expected: { bar: { id: BarChoice; count: number | null; tone: string | null }[]; shown_sections: string[]; empty: string | null };
 };
-type LandingCase = { name: string; input: { item: InboxItem }; expected: { choice: BarChoice; open_collapsed: boolean } };
+type LandingCase = { name: string; input: { item: InboxItem }; expected: { choice: BarChoice } };
 type SearchCase = {
   name: string;
   input: { start: { chosen: BarChoice; saved: BarChoice | null; query: string }; steps: BarStep[] };
@@ -80,7 +80,7 @@ describe("where an item opened from outside the list lands (bar_landing.json)", 
   it("is the inbox_bar_landing operation", () => expect(file.operation).toBe("inbox_bar_landing"));
   for (const c of file.cases) {
     it(c.name, () => {
-      expect(barLanding(c.input.item)).toEqual({ choice: c.expected.choice, openCollapsed: c.expected.open_collapsed });
+      expect(barLanding(c.input.item)).toEqual(c.expected);
     });
   }
 });
