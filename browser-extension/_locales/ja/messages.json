@@ -205,16 +205,31 @@
     "message": "このサイトで Persona をオン/オフ"
   },
   "commandAnnotatePage": {
-    "message": "このページの領域や要素に注釈"
+    "message": "このページの要素を選択して注釈"
   },
-  "popupShortcutLabel": {
+  "popupShortcutsTitle": {
     "message": "キーボードショートカット"
   },
+  "popupShortcutsEdit": {
+    "message": "ショートカットを変更"
+  },
+  "popupShortcutNotSet": {
+    "message": "未設定 — クリックして設定"
+  },
   "popupShortcutHint": {
-    "message": "Persona をすばやくオン/オフ。クリックして Chrome のショートカット設定で変更できます。"
+    "message": "chrome://extensions/shortcuts を開きます。Mac では Ctrl の代わりに ⌘ を使います。"
+  },
+  "annotationInspectHint": {
+    "message": "クリックで要素を選択 · ↑ 親 ↓ 子 ← → 兄弟 · Shift+クリックで複数選択 · Enter で注釈"
+  },
+  "annotationModeRegion": {
+    "message": "領域ドラッグ"
+  },
+  "annotationModeInspect": {
+    "message": "要素を選択"
   },
   "annotationBarHint": {
-    "message": "要素をクリックまたは領域をドラッグ · Space 長押しでページを操作 · Esc で終了"
+    "message": "領域をドラッグ · 「要素を選択」で DOM ツリーセレクタ · Space 長押しでページを操作"
   },
   "annotationCancel": {
     "message": "終了"

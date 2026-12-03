@@ -205,16 +205,31 @@
     "message": "在此网站开启或关闭 Persona"
   },
   "commandAnnotatePage": {
-    "message": "标注当前页面的区域或元素"
+    "message": "点选或标注当前页面的元素"
   },
-  "popupShortcutLabel": {
+  "popupShortcutsTitle": {
     "message": "快捷键"
   },
+  "popupShortcutsEdit": {
+    "message": "修改快捷键"
+  },
+  "popupShortcutNotSet": {
+    "message": "未设置 — 点此配置"
+  },
   "popupShortcutHint": {
-    "message": "快速开启或关闭 Persona。点击可在 Chrome 快捷键设置中修改。"
+    "message": "打开 chrome://extensions/shortcuts 修改。Mac 上请用 ⌘ 代替 Ctrl。"
+  },
+  "annotationInspectHint": {
+    "message": "点击选择元素 · ↑ 父元素 ↓ 子元素 ← → 兄弟元素 · Shift+点击多选 · 回车标注"
+  },
+  "annotationModeRegion": {
+    "message": "拖拽框选"
+  },
+  "annotationModeInspect": {
+    "message": "点选元素"
   },
   "annotationBarHint": {
-    "message": "点击元素或拖动框选区域 · 按住空格可临时操作网页 · Esc 退出"
+    "message": "拖拽框选区域 · 点「点选元素」使用 DOM 树选择器 · 按住空格可临时操作网页"
   },
   "annotationCancel": {
     "message": "退出"

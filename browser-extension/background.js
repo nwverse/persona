@@ -182,7 +182,7 @@ async function handleSendComment(payload) {
   }
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message.type !== "string") return false;
 
   if (message.type === "persona.getSettings") {
@@ -212,14 +212,24 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message.type === "persona.captureScreenshot") {
     // dataUrl of the visible viewport; the content script crops it to the annotated
-    // region/element. Requires activeTab/<all_urls> host permission (manifest).
-    chrome.tabs.captureVisibleTab(undefined, { format: "png" }, (dataUrl) => {
-      if (chrome.runtime.lastError || !dataUrl) {
-        sendResponse({ ok: false, error: chrome.runtime.lastError?.message || "capture failed" });
-      } else {
-        sendResponse({ ok: true, dataUrl });
+    // region/element. Aim at the requesting content script's own window: when the
+    // user has multiple Chrome windows, `undefined` would capture whichever window
+    // currently has OS focus (and can even hit a chrome:// page -> permission error).
+    const windowId = sender?.tab?.windowId;
+    const capture = (winId) => {
+      try {
+        chrome.tabs.captureVisibleTab(winId, { format: "png" }, (dataUrl) => {
+          if (chrome.runtime.lastError || !dataUrl) {
+            sendResponse({ ok: false, error: chrome.runtime.lastError?.message || "capture failed" });
+          } else {
+            sendResponse({ ok: true, dataUrl });
+          }
+        });
+      } catch (err) {
+        sendResponse({ ok: false, error: err?.message || "capture threw" });
       }
-    });
+    };
+    capture(typeof windowId === "number" ? windowId : undefined);
     return true;
   }
 

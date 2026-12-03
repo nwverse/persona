@@ -205,16 +205,31 @@
     "message": "Turn Persona on or off on this site"
   },
   "commandAnnotatePage": {
-    "message": "Annotate a region or element on this page"
+    "message": "Pick or annotate an element on this page"
   },
-  "popupShortcutLabel": {
-    "message": "Keyboard shortcut"
+  "popupShortcutsTitle": {
+    "message": "Keyboard shortcuts"
+  },
+  "popupShortcutsEdit": {
+    "message": "Change shortcuts"
+  },
+  "popupShortcutNotSet": {
+    "message": "Not set — configure"
   },
   "popupShortcutHint": {
-    "message": "Quickly turn Persona on or off. Click to change keys in Chrome shortcuts."
+    "message": "Opens chrome://extensions/shortcuts. On Mac use ⌘ instead of Ctrl."
+  },
+  "annotationInspectHint": {
+    "message": "Click an element · ↑ parent ↓ child ← → siblings · Shift+click multi-select · Enter to annotate"
+  },
+  "annotationModeRegion": {
+    "message": "Drag region"
+  },
+  "annotationModeInspect": {
+    "message": "Pick element"
   },
   "annotationBarHint": {
-    "message": "Click an element or drag a region · hold Space to use the page · Esc to exit"
+    "message": "Drag a region · switch to “Pick element” for the DOM tree selector · hold Space to use the page"
   },
   "annotationCancel": {
     "message": "Exit"

@@ -92,13 +92,23 @@
           <input id="toggle-selection-btn" class="toggle-input" type="checkbox" checked />
         </label>
 
-        <button id="shortcuts-settings-btn" class="shortcut-row" type="button">
-          <span class="toggle-copy">
-            <span class="toggle-title" data-i18n="popupShortcutLabel">Keyboard shortcut</span>
-            <span class="toggle-hint" data-i18n="popupShortcutHint">Turn Persona on or off on this page. Click to change keys.</span>
-          </span>
-          <kbd id="shortcut-toggle-keys" class="shortcut-keys">Ctrl+Shift+P</kbd>
-        </button>
+        <div class="shortcuts-card">
+          <div class="shortcuts-card-head">
+            <span class="toggle-title" data-i18n="popupShortcutsTitle">Keyboard shortcuts</span>
+            <button id="shortcuts-settings-btn" class="shortcuts-edit-btn" type="button" data-i18n="popupShortcutsEdit">
+              Change shortcuts
+            </button>
+          </div>
+          <div class="shortcut-line">
+            <span class="shortcut-name" data-i18n="commandTogglePersona">Turn Persona on or off on this site</span>
+            <kbd id="shortcut-toggle-keys" class="shortcut-keys">Ctrl+Shift+P</kbd>
+          </div>
+          <div class="shortcut-line">
+            <span class="shortcut-name" data-i18n="commandAnnotatePage">Pick or annotate an element</span>
+            <kbd id="shortcut-annotate-keys" class="shortcut-keys">Ctrl+Shift+A</kbd>
+          </div>
+          <p class="shortcuts-hint" data-i18n="popupShortcutHint">Click “Change shortcuts” to open chrome://extensions/shortcuts. On Mac use ⌘ instead of Ctrl.</p>
+        </div>
 
         <div class="url-rules">
           <label class="field-label" for="url-rules-mode" data-i18n="popupUrlRulesModeLabel">Where the selection button appears</label>

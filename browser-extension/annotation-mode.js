@@ -13,6 +13,12 @@
   let active = false;
   let spaceDown = false;
   let drag = null;
+  // "inspect" = DevTools-like DOM tree picker (default); "region" = drag rectangle fallback.
+  let mode = "inspect";
+  // Element the highlight currently follows (mouse hover, moved by arrow keys / Alt+wheel).
+  let currentEl = null;
+  // Shift+click multi-selection; a plain click replaces it with one element and composes.
+  let picked = [];
   let lastTarget = null;
   let lastKind = "element";
   let lastRect = null;
@@ -31,11 +37,19 @@
   .veil.passthrough{background:transparent}
   .bar,.composer{pointer-events:auto}
   .hit{position:fixed;z-index:2147483646;pointer-events:none;border:2px solid #3b82f6;background:rgba(59,130,246,.14);border-radius:4px}
+  .hit.picked{border-color:#7c3aed;background:rgba(124,58,237,.16)}
+  .pick-box{position:fixed;z-index:2147483646;pointer-events:none;border:2px solid #7c3aed;background:rgba(124,58,237,.12);border-radius:4px}
+  .badge{position:fixed;z-index:2147483647;pointer-events:none;max-width:70vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+       background:#2563eb;color:#fff;font:600 11.5px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;padding:2px 7px;border-radius:6px;
+       box-shadow:0 2px 8px rgba(0,0,0,.25)}
   .region{position:fixed;z-index:2147483646;pointer-events:none;border:2px dashed #2563eb;background:rgba(37,99,235,.16)}
   .bar{position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:2147483647;display:flex;gap:8px;align-items:center;
-       background:#111827;color:#fff;font:500 13px/1.3 system-ui,sans-serif;padding:8px 12px;border-radius:999px;box-shadow:0 8px 24px rgba(0,0,0,.3)}
-  .bar button{border:0;border-radius:999px;padding:5px 12px;font:600 12.5px system-ui;cursor:pointer}
+       max-width:calc(100vw - 24px);background:#111827;color:#fff;font:500 13px/1.3 system-ui,sans-serif;padding:8px 12px;border-radius:999px;box-shadow:0 8px 24px rgba(0,0,0,.3)}
+  .bar .hint{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .bar button{border:0;border-radius:999px;padding:5px 12px;font:600 12.5px system-ui;cursor:pointer;white-space:nowrap}
   .bar .primary{background:#fff;color:#111827}.bar .ghost{background:rgba(255,255,255,.16);color:#fff}
+  .bar .mode-on{background:#3b82f6;color:#fff}
+  .bar .count{background:#7c3aed;color:#fff;border-radius:999px;padding:2px 8px;font-size:11.5px;font-weight:700;white-space:nowrap}
   .composer{position:fixed;z-index:2147483647;width:min(360px,calc(100vw - 24px));background:#fff;color:#111827;border:1px solid rgba(0,0,0,.14);
        border-radius:14px;box-shadow:0 16px 44px rgba(0,0,0,.28);padding:12px;display:flex;flex-direction:column;gap:9px;font:13px/1.45 system-ui,sans-serif}
   .composer h4{margin:0;font-size:13.5px;font-weight:700}
@@ -65,7 +79,7 @@
     shadow = null;
   }
 
-  function setHit(rect) {
+  function setHit(rect, opts = {}) {
     let el = shadow.querySelector(".hit");
     if (!rect) { el?.remove(); return; }
     if (!el) {
@@ -73,10 +87,72 @@
       el.className = "hit";
       shadow.appendChild(el);
     }
+    el.classList.toggle("picked", Boolean(opts.picked));
     el.style.left = `${rect.x}px`;
     el.style.top = `${rect.y}px`;
     el.style.width = `${rect.width}px`;
     el.style.height = `${rect.height}px`;
+  }
+
+  function setBadge(text, rect) {
+    let el = shadow.querySelector(".badge");
+    if (!text || !rect) { el?.remove(); return; }
+    if (!el) {
+      el = document.createElement("div");
+      el.className = "badge";
+      shadow.appendChild(el);
+    }
+    el.textContent = text;
+    // Prefer the top-left just above the highlight; flip below near the viewport top.
+    const bw = el.offsetWidth || 120;
+    let x = Math.min(Math.max(6, rect.x), innerWidth - bw - 6);
+    let y = rect.y - 24;
+    if (y < 6) y = rect.y + rect.height + 4;
+    el.style.left = `${x}px`;
+    el.style.top = `${y}px`;
+  }
+
+  function renderPickedBoxes() {
+    shadow.querySelectorAll(".pick-box").forEach((n) => n.remove());
+    for (const el of picked) {
+      if (!el || !el.isConnected) continue;
+      const r = el.getBoundingClientRect();
+      const box = document.createElement("div");
+      box.className = "pick-box";
+      box.style.left = `${Math.round(r.x)}px`;
+      box.style.top = `${Math.round(r.y)}px`;
+      box.style.width = `${Math.round(r.width)}px`;
+      box.style.height = `${Math.round(r.height)}px`;
+      shadow.appendChild(box);
+    }
+    const count = shadow.querySelector(".bar .count");
+    if (count) {
+      count.hidden = picked.length <= 1;
+      count.textContent = String(picked.length);
+    }
+  }
+
+  function highlightCurrent() {
+    if (!currentEl || !currentEl.isConnected) {
+      currentEl = null;
+      setHit(null);
+      setBadge("", null);
+      return;
+    }
+    const r = currentEl.getBoundingClientRect();
+    const rect = { x: r.x, y: r.y, width: r.width, height: r.height };
+    const isPicked = picked.includes(currentEl);
+    setHit(rect, { picked: isPicked });
+    setBadge(logic().elementBadge(currentEl, rect), rect);
+  }
+
+  function navigateTree(action) {
+    const next = logic().moveInTree(currentEl || document.body, action);
+    if (next) {
+      currentEl = next;
+      try { next.scrollIntoView?.({ block: "nearest", inline: "nearest" }); } catch { /* noop */ }
+      highlightCurrent();
+    }
   }
 
   function setRegion(rect) {
@@ -97,19 +173,37 @@
     return { x: e.clientX, y: e.clientY };
   }
 
+  function pickElementAt(clientX, clientY) {
+    const el = document.elementFromPoint(clientX, clientY);
+    return el && el.nodeType === 1 && !host.contains(el) ? el : null;
+  }
+
   function onMove(e) {
     if (spaceDown) return;
-    if (drag) {
-      const rect = logic().normalizeRect(drag.start, eventPoint(e), innerWidth, innerHeight);
-      setRegion(rect);
-      drag.rect = rect;
+    // Never retarget the highlight onto our own bar/composer/shadow nodes.
+    if (e.composedPath?.().some((n) => n === host || (shadow && n.getRootNode && n.getRootNode() === shadow))) return;
+    if (mode === "region") {
+      if (drag) {
+        const rect = logic().normalizeRect(drag.start, eventPoint(e), innerWidth, innerHeight);
+        setRegion(rect);
+        drag.rect = rect;
+      }
       return;
     }
-    const el = document.elementFromPoint(e.clientX, e.clientY);
-    if (el && !host.contains(el)) {
-      lastTarget = el;
-      setHit(el.getBoundingClientRect());
+    // Inspect mode: hover follows the DOM element under the cursor (DevTools style).
+    const el = pickElementAt(e.clientX, e.clientY);
+    if (el && el !== currentEl) {
+      currentEl = el;
+      highlightCurrent();
     }
+  }
+
+  function onWheel(e) {
+    // Alt + wheel = walk the DOM tree without moving the pointer (Atlas/DevTools-like).
+    if (mode !== "inspect" || !e.altKey || spaceDown) return;
+    e.preventDefault();
+    e.stopPropagation();
+    navigateTree(e.deltaY < 0 ? "parent" : "child");
   }
 
   function onDown(e) {
@@ -117,41 +211,91 @@
     if (e.composedPath().some((n) => n === host)) return;
     e.preventDefault();
     e.stopPropagation();
-    drag = { start: eventPoint(e), rect: null };
+    if (mode === "region") drag = { start: eventPoint(e), rect: null };
   }
 
   function onUp(e) {
-    if (spaceDown || !drag) return;
+    if (spaceDown || e.button !== 0) return;
+    if (e.composedPath().some((n) => n === host)) return;
     e.preventDefault();
     e.stopPropagation();
-    const rect = logic().normalizeRect(drag.start, eventPoint(e), innerWidth, innerHeight);
-    setRegion(null);
-    setHit(null);
-    drag = null;
-    if (logic().isUsefulRect(rect)) {
-      lastKind = "region";
-      lastRect = rect;
-      lastTarget = null;
-      void captureAndCompose(rect, null);
+    if (mode === "region") {
+      if (!drag) return;
+      const rect = logic().normalizeRect(drag.start, eventPoint(e), innerWidth, innerHeight);
+      setRegion(null);
+      drag = null;
+      if (logic().isUsefulRect(rect)) {
+        lastKind = "region";
+        lastRect = rect;
+        lastTarget = null;
+        void captureAndCompose(rect, null);
+      }
       return;
     }
-    // Treat as a click: annotate the hovered element.
-    const el = document.elementFromPoint(e.clientX, e.clientY);
-    if (el && !host.contains(el)) {
-      lastKind = "element";
-      lastTarget = el;
-      const r = el.getBoundingClientRect();
-      lastRect = { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) };
-      void captureAndCompose(lastRect, el);
+    // Inspect mode: click selects; Shift+click toggles into a multi-selection.
+    const el = pickElementAt(e.clientX, e.clientY) || currentEl;
+    if (!el) return;
+    currentEl = el;
+    if (e.shiftKey) {
+      picked = logic().togglePicked(picked, el);
+      renderPickedBoxes();
+      highlightCurrent();
+      return;
     }
+    picked = [el];
+    renderPickedBoxes();
+    commitElements([el]);
+  }
+
+  function commitElements(els) {
+    const list = (els || []).filter(Boolean);
+    if (!list.length) return;
+    lastKind = "element";
+    lastTarget = list[0];
+    const rects = list.map((el) => {
+      const r = el.getBoundingClientRect();
+      return { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) };
+    });
+    lastRect = list.length > 1 ? logic().unionRect(rects) : rects[0];
+    void captureAndCompose(lastRect, list.length > 1 ? list : list[0]);
+  }
+
+  function eventInsideComposer(e) {
+    // Key events from the open shadow-DOM textarea are retargeted to `host` at the
+    // document listener, so inspect the composed path rather than e.target.
+    return e.composedPath?.().some((n) => n?.matches?.("textarea,input,[contenteditable='true']")) || isTyping(e.target);
   }
 
   function onKeyDown(e) {
-    if (e.code === "Space" && !isTyping(e.target)) {
+    if (eventInsideComposer(e)) return;
+    if (e.code === "Space") {
+      e.preventDefault();
       spaceDown = true;
       shadow.querySelector(".veil")?.classList.add("passthrough");
+      return;
     }
-    if (e.key === "Escape") stopAnnotation();
+    if (e.key === "Escape") {
+      // First Esc clears a multi-selection; a second exits (handled by stop on empty).
+      if (picked.length > 1) {
+        picked = [];
+        renderPickedBoxes();
+        highlightCurrent();
+        return;
+      }
+      stopAnnotation();
+      return;
+    }
+    if (mode !== "inspect") return;
+    // Arrow keys walk the DOM tree: ↑ parent, ↓ first child, ←/→ siblings.
+    const map = { ArrowUp: "parent", ArrowDown: "child", ArrowLeft: "prev", ArrowRight: "next" };
+    if (map[e.key]) {
+      e.preventDefault();
+      e.stopPropagation();
+      navigateTree(map[e.key]);
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      commitElements(picked.length ? picked : (currentEl ? [currentEl] : []));
+    }
   }
   function onKeyUp(e) {
     if (e.code === "Space") {
@@ -163,10 +307,41 @@
     return t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable);
   }
 
+  function renderBar() {
+    const bar = shadow.querySelector(".bar");
+    if (!bar) return;
+    const hint = bar.querySelector(".hint");
+    if (hint) {
+      hint.textContent = mode === "inspect"
+        ? i18n("annotationInspectHint", "Click an element · ↑ parent ↓ child ← → siblings · Shift+click multi-select · Enter to annotate")
+        : i18n("annotationBarHint", "Drag a region · click “Pick element” for the DOM tree selector · hold Space to use the page");
+    }
+    const modeBtn = bar.querySelector(".mode-toggle");
+    if (modeBtn) {
+      modeBtn.textContent = mode === "inspect"
+        ? i18n("annotationModeRegion", "Drag region")
+        : i18n("annotationModeInspect", "Pick element");
+      modeBtn.classList.toggle("mode-on", mode === "region");
+    }
+    renderPickedBoxes();
+  }
+
+  function setMode(next) {
+    mode = next === "region" ? "region" : "inspect";
+    setHit(null);
+    setBadge("", null);
+    setRegion(null);
+    drag = null;
+    renderBar();
+  }
+
   function startAnnotation() {
     if (active) return;
     if (typeof chrome === "undefined" || !chrome.runtime?.id || !logic()) return;
     active = true;
+    mode = "inspect";
+    currentEl = null;
+    picked = [];
     ensureHost();
     const veil = document.createElement("div");
     veil.className = "veil";
@@ -174,17 +349,36 @@
 
     const bar = document.createElement("div");
     bar.className = "bar";
-    bar.innerHTML = `<span>${i18n("annotationBarHint", "Click an element or drag a region · hold Space to use the page · Esc to exit")}</span>`;
+    const hint = document.createElement("span");
+    hint.className = "hint";
+    bar.appendChild(hint);
+    const count = document.createElement("span");
+    count.className = "count";
+    count.hidden = true;
+    bar.appendChild(count);
+    const modeBtn = document.createElement("button");
+    modeBtn.type = "button";
+    modeBtn.className = "ghost mode-toggle";
+    // mousedown inside the bar must not start a page pick/drag.
+    modeBtn.addEventListener("mousedown", (e) => e.stopPropagation());
+    modeBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      setMode(mode === "inspect" ? "region" : "inspect");
+    });
+    bar.appendChild(modeBtn);
     const cancel = document.createElement("button");
     cancel.className = "ghost";
     cancel.textContent = i18n("annotationCancel", "Exit");
+    cancel.addEventListener("mousedown", (e) => e.stopPropagation());
     cancel.addEventListener("click", stopAnnotation);
     bar.appendChild(cancel);
     shadow.appendChild(bar);
+    renderBar();
 
     document.addEventListener("mousemove", onMove, true);
     document.addEventListener("mousedown", onDown, true);
     document.addEventListener("mouseup", onUp, true);
+    document.addEventListener("wheel", onWheel, { capture: true, passive: false });
     document.addEventListener("keydown", onKeyDown, true);
     document.addEventListener("keyup", onKeyUp, true);
   }
@@ -194,8 +388,12 @@
     document.removeEventListener("mousemove", onMove, true);
     document.removeEventListener("mousedown", onDown, true);
     document.removeEventListener("mouseup", onUp, true);
+    document.removeEventListener("wheel", onWheel, { capture: true });
     document.removeEventListener("keydown", onKeyDown, true);
     document.removeEventListener("keyup", onKeyUp, true);
+    currentEl = null;
+    picked = [];
+    drag = null;
     removeHost();
   }
 
@@ -254,9 +452,12 @@
     return i >= 0 ? dataUrl.slice(i + 1) : "";
   }
 
-  async function captureAndCompose(rect, el) {
-    const target = el ? logic().describeElement(el, rect) : { rect };
-    const kind = el ? "element" : "region";
+  async function captureAndCompose(rect, elOrList) {
+    const els = Array.isArray(elOrList) ? elOrList : (elOrList ? [elOrList] : []);
+    // For a single element describe with its own border rect; the union rect is only for crop/position.
+    const targets = els.map((el) => logic().describeElement(el));
+    const target = targets[0] || { rect };
+    const kind = els.length ? "element" : "region";
     // Open the composer immediately with element/region metadata; attach the
     // cropped screenshot asynchronously so a slow/failed capture never blocks note-taking.
     const shotPromise = (async () => {
@@ -271,18 +472,21 @@
       if (bar) bar.style.visibility = "";
       return shot;
     })();
-    openComposer({ target, rect, kind, shot: null, shotPromise });
+    openComposer({ target, targets, rect, kind, shot: null, shotPromise });
   }
 
-  function openComposer({ target, kind, shot, shotPromise }) {
+  function openComposer({ target, targets, kind, shot, shotPromise }) {
     // Replace any prior composer.
     shadow?.querySelector(".composer")?.remove();
     const box = document.createElement("div");
     box.className = "composer";
     box.setAttribute("data-persona-role", "annotation-composer");
     const title = i18n("annotationComposerTitle", "Send annotation to Persona");
-    const meta = kind === "element" && target?.selector ? target.selector
-      : kind === "element" && target?.tag ? `<${target.tag}>`
+    const list = Array.isArray(targets) && targets.length ? targets : [target];
+    const meta = kind === "element"
+      ? (list.length > 1
+        ? `${list.length} elements · ${list.map((t) => t?.path || t?.selector || t?.tag).filter(Boolean).slice(0, 3).join(" , ")}`
+        : (target?.path || target?.selector || (target?.tag ? `<${target.tag}>` : "element")))
       : `region ${target?.rect?.width || 0}×${target?.rect?.height || 0}`;
     box.innerHTML = `
       <h4></h4>
@@ -335,7 +539,7 @@
         try { resolvedShot = await Promise.race([shotPromise, new Promise((r) => setTimeout(() => r(null), 2600))]); } catch { resolvedShot = null; }
       }
       const text = logic().formatAnnotationMessage({
-        title: document.title, url: location.href, comment: ta.value, target, kind,
+        title: document.title, url: location.href, comment: ta.value, target, targets: list, kind,
       });
       const images = resolvedShot ? [{ mime: resolvedShot.mime, data: base64FromDataUrl(resolvedShot.dataUrl) }] : undefined;
       const res = await new Promise((resolve) => {

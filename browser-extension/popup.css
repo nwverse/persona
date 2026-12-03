@@ -318,23 +318,57 @@ body {
   flex-shrink: 0;
 }
 
-.shortcut-row {
+.shortcuts-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-2, rgba(127, 127, 127, 0.06));
+}
+
+.shortcuts-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.shortcuts-edit-btn {
+  flex-shrink: 0;
+  border: 1px solid var(--line-strong, rgba(127, 127, 127, 0.45));
+  background: var(--bg);
+  color: var(--ink);
+  border-radius: 8px;
+  padding: 4px 10px;
+  font: 600 11.5px/1.3 system-ui, sans-serif;
+  cursor: pointer;
+}
+
+.shortcuts-edit-btn:hover {
+  border-color: var(--accent, #2563eb);
+  color: var(--accent, #2563eb);
+}
+
+.shortcut-line {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  width: 100%;
-  padding: 8px 10px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: transparent;
-  color: var(--ink);
-  text-align: left;
-  cursor: pointer;
 }
 
-.shortcut-row:hover {
-  background: var(--surface-2, rgba(127, 127, 127, 0.08));
+.shortcut-name {
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--ink-2);
+}
+
+.shortcuts-hint {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--ink-3, #8a8a93);
 }
 
 .shortcut-keys {
@@ -348,6 +382,14 @@ body {
   background: var(--bg);
   color: var(--ink-2);
   white-space: nowrap;
+}
+
+.shortcut-keys.is-unset {
+  font-family: inherit;
+  font-size: 10.5px;
+  font-style: normal;
+  border-style: dashed;
+  color: #b45309;
 }
 
 .url-rules {

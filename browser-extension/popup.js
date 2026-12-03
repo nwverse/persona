@@ -73,6 +73,7 @@ const urlRulesChips = document.getElementById("url-rules-chips");
 const urlRulesEmpty = document.getElementById("url-rules-empty");
 const urlRuleCurrentSiteBtn = document.getElementById("url-rule-current-site");
 const shortcutToggleKeys = document.getElementById("shortcut-toggle-keys");
+const shortcutAnnotateKeys = document.getElementById("shortcut-annotate-keys");
 const shortcutsSettingsBtn = document.getElementById("shortcuts-settings-btn");
 const openPersonaBtn = document.getElementById("open-persona-btn");
 const signOutBtn = document.getElementById("signout-btn");
@@ -179,11 +180,25 @@ function refreshCurrentSiteButton() {
 }
 
 function refreshShortcutLabel() {
-  if (!shortcutToggleKeys || typeof chrome === "undefined" || !chrome.commands?.getAll) return;
+  if (typeof chrome === "undefined" || !chrome.commands?.getAll) return;
   chrome.commands.getAll((commands) => {
     if (chrome.runtime?.lastError || !Array.isArray(commands)) return;
-    const toggle = commands.find((c) => c.name === "toggle-persona");
-    if (toggle?.shortcut) shortcutToggleKeys.textContent = toggle.shortcut;
+    // CDP --test-type installs leave suggested keys unbound: show an explicit
+    // "Not set" state instead of the manifest default that does not actually work.
+    const bindKey = (el, name, fallback) => {
+      if (!el) return;
+      const cmd = commands.find((c) => c.name === name);
+      if (cmd?.shortcut) {
+        el.textContent = cmd.shortcut;
+        el.classList.remove("is-unset");
+      } else {
+        el.textContent = msg("popupShortcutNotSet", "Not set — click to configure");
+        el.classList.add("is-unset");
+        el.title = fallback || "";
+      }
+    };
+    bindKey(shortcutToggleKeys, "toggle-persona");
+    bindKey(shortcutAnnotateKeys, "annotate-page");
   });
 }
 
