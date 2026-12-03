@@ -529,7 +529,7 @@ func polledPRsExcept(t Todo, excluded map[string]bool) []string {
 			break
 		}
 		if u := externalParkPRURL(r); u != "" && !slices.ContainsFunc(out, func(known string) bool {
-			return ciPRURL.MatchString(known) && triageNormalizePRURL(known) == u
+			return triageNormalizePRURL(known) == u
 		}) {
 			out = append(out, u)
 		}

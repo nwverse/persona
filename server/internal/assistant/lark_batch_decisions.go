@@ -84,6 +84,9 @@ func batchRecommendEligible(t Todo, a *acceptAsk) bool {
 	if _, findingDrop := findingDropID(a.Reason); findingDrop {
 		return false
 	}
+	if a.VisualEvidence.HasAny() {
+		return false
+	}
 	return askRisk(a, t.Agents) == assistantwire.OwnerAskRiskSafe
 }
 
@@ -107,6 +110,8 @@ func batchIneligibleReasonKey(t Todo, a *acceptAsk) string {
 		return "assistant-reports.batch_reason_no_recommend"
 	case !a.Reversible:
 		return "assistant-reports.batch_reason_not_reversible"
+	case a.VisualEvidence.HasAny():
+		return "assistant-reports.batch_reason_visual_evidence"
 	case a.manualTerminalRecommendation(t.Agents):
 		return "assistant-reports.batch_reason_manual"
 	default:
@@ -139,57 +144,10 @@ type batchDecisionSection struct {
 }
 
 // batchTodoPolicyBlocked reports whether task t (and optionally its pending ask a) is blocked
-// or redacted from Feishu batch decision cards under either track/space isolation
-// (todoPolicyBlocked) or content-level exitPolicy inspection (matching todo_ask.go / briefing.go).
+// or redacted from Feishu batch decision cards under track/space isolation, private ("Just me")
+// turns, or content-level exitPolicy inspection (matching visual_evidence.go / todo_ask.go / briefing.go).
 func (s *Service) batchTodoPolicyBlocked(ctx context.Context, t Todo, a *acceptAsk) bool {
-	if s.todoPolicyBlocked(ctx, "", t) {
-		return true
-	}
-	var parts []string
-	if title := strings.TrimSpace(t.Title); title != "" {
-		parts = append(parts, title)
-	}
-	if notes := strings.TrimSpace(t.Notes); notes != "" {
-		parts = append(parts, notes)
-	}
-	if a != nil {
-		if h, d := decisionHeadlineAndDetail(a); h != "" || d != "" {
-			parts = append(parts, h, d)
-		}
-		if r := strings.TrimSpace(a.Reason); r != "" {
-			parts = append(parts, r)
-		}
-		if c := fullCostOfWaiting(a); c != "" {
-			parts = append(parts, c)
-		}
-		for _, o := range a.Options {
-			parts = append(parts, o.Label, o.LeadsTo)
-		}
-	}
-	text := strings.Join(parts, "\n")
-	if text == "" {
-		return false
-	}
-	sessionID := t.Origin
-	if sessionID == "" && t.Supervision != nil {
-		sessionID = t.Supervision.Supervisor
-	}
-	space, _ := s.selfSpace(ctx, sessionID)
-	if pol := s.exitPolicy(ctx, text, sessionID, space); pol.Redact || pol.ConfirmOutbound {
-		return true
-	}
-	if t.Supervision != nil && t.Supervision.Supervisor != "" && t.Supervision.Supervisor != sessionID {
-		supSpace, _ := s.selfSpace(ctx, t.Supervision.Supervisor)
-		if pol := s.exitPolicy(ctx, text, t.Supervision.Supervisor, supSpace); pol.Redact || pol.ConfirmOutbound {
-			return true
-		}
-	}
-	for _, sp := range t.Spaces {
-		if pol := s.exitPolicy(ctx, text, sessionID, sp.Space); pol.Redact || pol.ConfirmOutbound {
-			return true
-		}
-	}
-	return false
+	return s.askPolicyBlocked(ctx, t, a)
 }
 
 func (s *Service) collectLarkDecisionGroups(ctx context.Context) (batchable []batchDecisionSection, individual []batchDecisionEntry, total int, err error) {
@@ -693,6 +651,9 @@ func formatBatchItemDetail(l i18n.Lang, item batchDecisionEntry, showRec bool) s
 	parts = append(parts, head)
 	if item.detail != "" {
 		parts = append(parts, closeOpenMarkdown(botcard.CardMarkdown(closeOpenMarkdown(item.detail))))
+	}
+	if cue := visualEvidenceMetaCue(l, item.ask.VisualEvidence); cue != "" {
+		parts = append(parts, botcard.EscapeMarkdown(cue))
 	}
 	if cost := fullCostOfWaiting(&item.ask); cost != "" {
 		parts = append(parts, botcard.EscapeMarkdown(i18n.T(l, "assistant-reports.decision_cost", i18n.Args{"cost": cost})))

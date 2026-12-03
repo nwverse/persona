@@ -25,7 +25,7 @@
   "agents_title": "Agents",
   "agents_inspect": "Inspect panel",
   "agents_popout": "Pop out window",
-  "agents_state_needs_you": "Needs you",
+  "agents_state_needs_you": "Awaiting confirmation",
   "agents_state_working": "Working",
   "agents_state_done": "Ready",
   "agents_terminal_title": "Live Terminal",

@@ -1179,6 +1179,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		Phase    *assistantwire.TaskPhase     `json:"phase"`
 		Wait     *assistantwire.TaskWaitState `json:"wait_state"`
 		PR       string                       `json:"delivery_pr"`
+		Watch    *agentParkWatchRequest       `json:"watch"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %v", err)
@@ -1242,6 +1243,12 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 			}
 		}
 	}
+	if a.Watch != nil {
+		if a.Kind != upReportBlocked {
+			return "", errors.New("watch is allowed only on a blocked report")
+		}
+		return s.parkAgentWatch(ctx, t, machine, session, *a.Watch, text, now)
+	}
 	reports, err := cleanCriterionReports(a.Criteria, t.Supervision.DoneWhen)
 	if err != nil {
 		return "", err
@@ -1283,6 +1290,11 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		if a.Wait == nil && (phase == assistantwire.TaskPhaseWaiting || t.Phase == assistantwire.TaskPhaseWaiting) {
 			phase = assistantwire.TaskPhaseWorking
 		}
+	}
+	if !blocked && phase == assistantwire.TaskPhaseWaiting && a.Wait != nil && a.Wait.WaitingOn == assistantwire.WaitExternal {
+		// Keep the reporter/deadline for progress waits too. The report remains
+		// progress; only its eventual due signal uses the blocked-wait path.
+		block, _ = newTaskRuntimeBlock(t, SessionRef{MachineID: machine, SessionID: session}, a.Wait, a.PR, text, now)
 	}
 	if err := s.recordTaskRuntimeReport(ctx, t, machine, session, a.Kind, phase, a.Wait, a.PR, block, now); err != nil {
 		if a.PR != "" {
