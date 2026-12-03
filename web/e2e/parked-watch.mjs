@@ -18,7 +18,7 @@ const timeout = setTimeout(() => { console.error("TIMEOUT parked-watch browser c
 const now = Date.now();
 const iso = ms => new Date(now + ms).toISOString();
 const since = iso(-3600000);
-const watch = { park_at: since, machine: "Example computer", command: "check-release --status", interval_s: 60, timeout_s: 10, trigger: "exit_code", exit_code: 0, risk: "low", observation: { checked_at: iso(-60000), result: { exit_code: 1, summary: "Release is still building" } } };
+const watch = { park_at: since, machine: "Example computer", command: "check-release --status", interval_s: 60, timeout_s: 10, trigger: "exit_code", exit_code: 0, risk: "low", observation: { checked_at: iso(-60000), failure: { code: "unavailable", message: "Waiting for the test computer" }, result: { exit_code: 1, summary: "Release is still building" } } };
 const task = { id: "watch-task", title: "Wait for the release", origin: "demo-main", created_at: since, updated_at: since, agents: [],
   wait: { kind: "external_event", waiting_on: "Release", wake_condition: "The release is ready", since, until: iso(3600000), watch },
   supervision: { supervisor: "demo-main", state: "parked", parked: { reason: "Waiting for the release", until: iso(3600000), waiting_on: "external_event", count: 1 } } };
@@ -95,6 +95,7 @@ try {
     await openCard();
     const card = page.locator('[data-task-wait-info="watch-task"]');
     assert((await card.innerText()).includes("The release is ready"));
+    assert((await card.locator("[data-watch-result]").innerText()).includes("Waiting for the test computer"));
     await card.locator('[data-wait-toggle]').click();
     const details = card.locator('[data-watch-details]');
     assert.equal(await details.getAttribute("open"), null);

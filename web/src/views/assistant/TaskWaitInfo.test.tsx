@@ -459,6 +459,15 @@ describe("TodoWait wire fixtures", () => {
 });
 
 describe("watch evidence", () => {
+  it("renders a typed failure message as inert text", async () => {
+    const todo = makeTodo(undefined, { wait: { kind: "external_event", watch: {
+      park_at: new Date(NOW).toISOString(), machine: "computer", command: "check-build", interval_s: 60, timeout_s: 10, trigger: "changed", exit_code: 0, risk: "low",
+      observation: { checked_at: new Date(NOW).toISOString(), failure: {code: "unavailable", message: "<script>offline</script>"}, failures: 1 },
+    } } });
+    await render(todo);
+    expect(text("[data-watch-result]")).toContain("<script>offline</script>");
+    expect(host.querySelector("[data-watch-result] script")).toBeNull();
+  });
   it("shows the current result and discloses technical details with command details collapsed", async () => {
     const todo = makeTodo(undefined, { wait: { kind: "external_event", wake_condition: "The build completes", watch: {
       park_at: new Date(NOW).toISOString(), machine: "computer", command: "check-build", interval_s: 60, timeout_s: 10, trigger: "exit_code", exit_code: 0, risk: "low",

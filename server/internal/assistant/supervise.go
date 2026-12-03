@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -241,9 +242,10 @@ type OwnerWait struct {
 }
 
 type ReviewCheck struct {
-	Criterion string `json:"criterion"`
-	Met       bool   `json:"met"`
-	Evidence  string `json:"evidence,omitempty"`
+	Artifacts []assistantwire.CriterionArtifact `json:"artifacts,omitempty"`
+	Criterion string                            `json:"criterion"`
+	Met       bool                              `json:"met"`
+	Evidence  string                            `json:"evidence,omitempty"`
 }
 
 func (v *Supervision) clone() *Supervision {
@@ -258,6 +260,10 @@ func (v *Supervision) clone() *Supervision {
 		out.Reviews[i] = r
 		if r.WatchObservation != nil {
 			o := *r.WatchObservation
+			if o.Failure != nil {
+				failure := *o.Failure
+				o.Failure = &failure
+			}
 			out.Reviews[i].WatchObservation = &o
 		}
 		if r.Handoff != nil {
@@ -265,6 +271,9 @@ func (v *Supervision) clone() *Supervision {
 			out.Reviews[i].Handoff = &handoff
 		}
 		out.Reviews[i].Checks = slices.Clone(r.Checks)
+		for j := range out.Reviews[i].Checks {
+			out.Reviews[i].Checks[j].Artifacts = slices.Clone(r.Checks[j].Artifacts)
+		}
 		out.Reviews[i].Options = slices.Clone(r.Options)
 		out.Reviews[i].Evidence = r.Evidence.clone()
 		if r.Automatic != nil {
@@ -551,6 +560,7 @@ func (s *Service) startSupervisionRound(ctx context.Context, id string) {
 	if t, ok := s.todoNow(id); !ok || t.Supervision == nil {
 		return
 	}
+	s.clearDriftCheck(id)
 	if _, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
 		changed := false
 		if v.State == reviewAccepted || v.State == reviewCancelled {

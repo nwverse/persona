@@ -1,4 +1,5 @@
 import type { TodoWaitWatch, TodoWaitWatchObservation } from "./todo-wait-wire";
+import type { CriterionArtifact, CriterionReview } from "./criterion-evidence-wire";
 import { formatDate, t } from "../i18n";
 import { isLegacyCodexRouteNotice } from "./compatibility";
 import type { Todo } from "./todos";
@@ -75,6 +76,7 @@ export function withoutParkInteraction(todo: Todo): Todo {
 }
 
 export interface ReviewCheck {
+  artifacts?: CriterionArtifact[];
   criterion: string;
   met: boolean;
   evidence?: string;
@@ -121,10 +123,15 @@ export interface Supervision {
   auto_review?: AutoReview;
 }
 
+export type { CriterionArtifact } from "./criterion-evidence-wire";
 export interface CriterionStatus {
+  evidence_at?: string;
+  return_reason?: string;
+  review?: CriterionReview;
   criterion: string;
   state: "pending" | "met" | "not_met";
   evidence?: string;
+  artifacts?: CriterionArtifact[];
   at?: string;
   /** agent:<machine>/<session>, supervisor:<conversation>, or judge. */
   by?: string;
@@ -240,12 +247,15 @@ export function reviewBadge(todo: Pick<Todo, "done_at" | "decision_review"> & { 
   return { label: t("assistant-tasks.review_ongoing"), tone: "muted" };
 }
 
-export type CheckMark = "met" | "missing" | "open" | "unchecked";
+export type CheckMark = "met" | "missing" | "open" | "unchecked" | "stale";
 
 export interface ChecklistEntry {
+  return_reason?: string;
+  review?: CriterionReview;
   criterion: string;
   mark: CheckMark;
   evidence?: string;
+  artifacts?: CriterionArtifact[];
   at?: string;
   by?: string;
 }
@@ -263,8 +273,11 @@ export function checklist(sup: Supervision | undefined): ChecklistEntry[] {
   for (const c of current ?? sup.reviews?.flatMap((r) => r.checks ?? []) ?? []) {
     latest.set(c.criterion, {
       criterion: c.criterion,
-      mark: "state" in c ? (c.state === "met" ? "met" : c.state === "not_met" ? "missing" : "open") : c.met ? "met" : "missing",
+      mark: "state" in c && c.state !== "not_met" && c.artifacts?.some((a) => a.stale) ? "stale" : "state" in c ? (c.state === "met" ? "met" : c.state === "not_met" ? "missing" : "open") : c.met ? "met" : "missing",
       evidence: c.evidence || undefined,
+      artifacts: c.artifacts,
+      review: "state" in c ? c.review : undefined,
+      return_reason: "state" in c ? c.return_reason : undefined,
       ...("state" in c ? { at: c.at, by: c.by } : {}),
     });
   }

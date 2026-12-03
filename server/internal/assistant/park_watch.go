@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -29,13 +30,42 @@ type parkWatch struct {
 }
 
 type parkWatchObservation struct {
-	Baseline    string                   `json:"baseline,omitempty"`
-	CheckedAt   time.Time                `json:"checked_at,omitzero"`
-	Result      proto.RoutineCheckResult `json:"result"`
-	Error       string                   `json:"error,omitempty"`
-	Failures    int                      `json:"failures,omitempty"`
-	FailureTold bool                     `json:"failure_told,omitempty"`
-	Hit         bool                     `json:"hit,omitempty"`
+	Baseline    string                              `json:"baseline,omitempty"`
+	CheckedAt   time.Time                           `json:"checked_at,omitzero"`
+	Result      proto.RoutineCheckResult            `json:"result"`
+	Failure     *assistantwire.TodoWaitWatchFailure `json:"failure,omitempty"`
+	Failures    int                                 `json:"failures,omitempty"`
+	FailureTold bool                                `json:"failure_told,omitempty"`
+	Hit         bool                                `json:"hit,omitempty"`
+}
+
+var errInvalidWatchResult = errors.New("node returned an invalid observation or execution failure")
+var errWatchUnavailable = errors.New("computer is offline or does not support command watches")
+
+// Older observations stored a string error. Only storage reads accept that shape;
+// new writes and public projections always use the typed failure.
+func (o *parkWatchObservation) UnmarshalJSON(data []byte) error {
+	type stored parkWatchObservation
+	var next stored
+	legacy := struct {
+		*stored
+		LegacyError string `json:"error"`
+	}{stored: &next}
+	if err := json.Unmarshal(data, &legacy); err != nil {
+		return err
+	}
+	if next.Failure == nil && legacy.LegacyError != "" {
+		next.Failure = &assistantwire.TodoWaitWatchFailure{Code: assistantwire.TodoWaitWatchFailureCodeExecutionFailed, Message: legacy.LegacyError}
+	}
+	*o = parkWatchObservation(next)
+	return nil
+}
+
+func (o parkWatchObservation) failureMessage() string {
+	if o.Failure == nil {
+		return ""
+	}
+	return o.Failure.Message
 }
 
 type parkWatchStore interface {
@@ -133,14 +163,25 @@ func observeParkWatch(w parkWatch, prev parkWatchObservation, result proto.Routi
 	next := prev
 	next.CheckedAt = now
 	next.Result = result
-	next.Error = ""
+	next.Failure = nil
 	next.Hit = false
 	_, hashErr := hex.DecodeString(result.OutputHash)
 	if runErr == nil && (hashErr != nil || len(result.OutputHash) != 64 || result.ExitCode < 0 || result.ExitCode > 1) {
-		runErr = errors.New("node returned an invalid observation or execution failure")
+		runErr = errInvalidWatchResult
 	}
 	if runErr != nil {
-		next.Error = runErr.Error()
+		code := assistantwire.TodoWaitWatchFailureCodeExecutionFailed
+		switch {
+		case errors.Is(runErr, context.DeadlineExceeded):
+			code = assistantwire.TodoWaitWatchFailureCodeTimeout
+		case errors.Is(runErr, context.Canceled):
+			code = assistantwire.TodoWaitWatchFailureCodeCancelled
+		case errors.Is(runErr, errInvalidWatchResult):
+			code = assistantwire.TodoWaitWatchFailureCodeInvalidResult
+		case errors.Is(runErr, errWatchUnavailable):
+			code = assistantwire.TodoWaitWatchFailureCodeUnavailable
+		}
+		next.Failure = &assistantwire.TodoWaitWatchFailure{Code: code, Message: clip(runErr.Error(), 2048)}
 		next.Failures++
 		return next
 	}
@@ -226,13 +267,13 @@ func (s *Service) checkParkWatch(ctx context.Context, st parkWatchStore, row db.
 	nodes, announced := s.physicalDevices().(nodeAnnouncer)
 	var err error
 	if !announced || !nodes.NodeAnnounced(w.Machine, nodeproto.ParkWatch) {
-		err = errors.New("computer is offline or does not support command watches")
+		err = errWatchUnavailable
 	} else {
 		err = call(cctx, w.Machine, proto.MethodWatchCheck, proto.RoutineCheckParams{Command: w.Command, Timeout: w.Timeout, Match: w.Match}, &result)
 	}
 	next := observeParkWatch(w, prev, result, err, time.Now().UTC())
 	s.logf("task %s: watch observation park=%s checked=%s baseline=%t hit=%t failures=%d error=%q", row.TodoID,
-		row.ParkAt.Format(time.RFC3339Nano), next.CheckedAt.Format(time.RFC3339Nano), next.Baseline != "", next.Hit, next.Failures, next.Error)
+		row.ParkAt.Format(time.RFC3339Nano), next.CheckedAt.Format(time.RFC3339Nano), next.Baseline != "", next.Hit, next.Failures, next.failureMessage())
 	row.NextAt = now.Add(time.Duration(w.Interval) * time.Second)
 	wake := ""
 	if next.Hit {

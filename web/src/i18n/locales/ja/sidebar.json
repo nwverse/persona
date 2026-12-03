@@ -208,5 +208,6 @@
   "nav_personal_todos_hint": "個人のメモ、チェックリスト、リマインダー。",
   "module_task_workspace": "タスクワークスペース",
   "module_task_workspace_hint": "方向・リポジトリ・停滞で絞り込めるタスクボード。",
-  "tag_groups_customize": "タググループを固定…"
+  "tag_groups_customize": "タググループを固定…",
+  "nav_meetings": "会議"
 }

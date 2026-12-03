@@ -830,7 +830,7 @@ func projectionFacts(t listedTodo, sessions map[[2]string]proto.Session, loc *ti
 						ExitCode: watch.ExitCode, Match: watch.Match, Risk: assistantwire.TodoWaitWatchRisk(watch.Risk)}
 					if o := p.WatchObservation; o != nil {
 						parked.WatchObservation = &assistantwire.TodoWaitWatchObservation{CheckedAt: o.CheckedAt.UTC(),
-							Error: o.Error, Failures: o.Failures, Hit: o.Hit,
+							Failure: o.Failure, Failures: o.Failures, Hit: o.Hit,
 							Result: &assistantwire.TodoWaitWatchResult{ExitCode: o.Result.ExitCode,
 								OutputHash: o.Result.OutputHash, Summary: o.Result.Summary, Matched: o.Result.Matched}}
 					}

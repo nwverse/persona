@@ -44,7 +44,7 @@ export function TaskWatchInfo({ todo, watch, condition, until, expanded }: {
       {until !== undefined && <p>{t("task-wait.deadline", { time: formatDate(until, { dateStyle: "medium", timeStyle: "short" }) })}</p>}
       <p data-watch-result>{observation?.checked_at ? <>
         {t("task-wait.watch_checked", { time: formatDate(observation.checked_at, { dateStyle: "medium", timeStyle: "short" }) })}
-        {" · "}{observation.error || observation.result?.summary || t("task-wait.watch_no_summary")}
+        {" · "}{observation.failure?.message || observation.result?.summary || t("task-wait.watch_no_summary")}
         {observation.hit && <> · {t("task-wait.watch_hit")}</>}
       </> : t("task-wait.watch_pending")}</p>
       {watchStopped ? <p role="status">{t("task-wait.watch_stopped")}</p> : <div className="flex flex-wrap gap-2" aria-busy={!!busy}>
