@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -98,6 +99,9 @@ type Options struct {
 
 // Service is the assistant. It implements Handler.
 type Service struct {
+	parkWatchSweep        sync.Mutex
+	criterionObservations criterionObservationBook
+
 	toolVisibility   toolVisibilityBook
 	blockerReconcile todoBlockerReconciler
 	// modules are the feature modules loaded (modules.go); nil, none.
@@ -205,6 +209,7 @@ type Service struct {
 	storeApprovals storeApprovals
 	ownerWaits     ownerActionWaits
 	routineChecks  routineCheckApprovalBook
+	preparedExec   preparedExecutorBook
 
 	hubMu       sync.Mutex
 	hub         Hub
@@ -303,7 +308,9 @@ type Service struct {
 	pubMu sync.Mutex
 	// urgentWake wakes urgentLoop (urgent_call_loop.go): a call rang.
 	urgentWake chan struct{}
-	seq        uint64
+	// calls are the calls going on now on the owner's devices (live_calls.go).
+	calls liveCalls
+	seq   uint64
 
 	startingAssistants assistantStarts // machine_privacy.go
 
@@ -410,6 +417,7 @@ type Service struct {
 	repoMirrors       repoMirrorSyncState     // repo_mirrors.go: opt-in low-frequency periodic mirror sync
 	// ownerVerifiesAll: every deployed task asks the owner to verify, not only the big ones (ownerVerifies; tests).
 	ownerVerifiesAll         bool
+	visualEvidenceRoot       string       // optional contained artifact root for local visual evidence reads (visual_evidence.go)
 	later                    laterBook    // later.go: questions that can wait for a briefing
 	reporters                reporterBook // reporters.go
 	sched                    schedule     // schedule.go
@@ -605,6 +613,7 @@ func New(o Options) *Service {
 	s.northStarRoutes()
 	s.selfCheckRoutes()
 	s.urgentCallRoutes() // urgent_call.go
+	s.liveCallRoutes()   // live_calls.go
 	s.attentionRoutes()  // attention.go
 	s.reporterRoutes()
 	s.directionRoutes()
@@ -1177,13 +1186,17 @@ func (s *Service) push(ctx context.Context, n Notification) {
 // pushResult is push with the hub's answer: Held/reason say ln mode kept the notice for the briefing instead of
 // alerting the phone (notify_user shows that to the model).
 func (s *Service) pushResult(ctx context.Context, n Notification) (NotifyResult, error) {
-	n.ID, n.Kind = "ntf_"+randomHex(8), NotifyPush
+	n.Kind = NotifyPush
 	if n.CardID != "" {
 		n.ID = "card:" + n.CardID // a card's push asked for again replaces the one the phone shows (managerPushCollapseID)
+	} else if n.ID == "" {
+		n.ID = "ntf_" + randomHex(8)
 	}
 	// A track's push_cap holds the level (track_attention.go).
 	s.capTrackPush(ctx, &n)
 	s.applyTodosV2PushAttention(ctx, &n)
+	src := cardSourceOf(ctx)
+	n.GateClass = cardGateClass(src, n)
 	if n.Asked { // the conversation pushed what matters itself: its own finished push is left out (fleet_push.go)
 		s.noteAsked(n.SessionID)
 	}
@@ -1192,8 +1205,32 @@ func (s *Service) pushResult(ctx context.Context, n Notification) (NotifyResult,
 		s.logf("assistant: push: %v", err)
 	} else {
 		s.noteCardResult(ctx, "", n, res) // its source is on ctx (withCard; card_layers.go)
+		if res.Held && isDecisionGateHeldReason(res.Reason) && !n.Asked && !callerRecordsNotification(src) {
+			s.recordNotification(ctx, notificationEntry{
+				id:         n.ID,
+				kind:       assistantwire.NotificationKindNotifyUser,
+				source:     cmp.Or(src, cardUntagged),
+				title:      n.Title,
+				body:       n.Body,
+				machineID:  n.DeviceID,
+				sessionID:  n.SessionID,
+				space:      n.Track,
+				held:       true,
+				heldReason: res.Reason,
+			})
+		}
 	}
 	return res, err
+}
+
+// callerRecordsNotification reports card sources whose pushResult caller writes its own richer notification record.
+func callerRecordsNotification(src string) bool {
+	switch src {
+	case cardScheduleFailed, cardScheduleRecovered, cardScheduleSkipped, cardScheduleStreak, cardScheduleLimitRetry:
+		return true
+	default:
+		return false
+	}
 }
 
 // event tells the apps what changed (ws.broadcast: the hub sends ev to them as it is).
@@ -1437,6 +1474,7 @@ func (s *Service) turnStartedObserved(ctx context.Context, r SessionRef, newTurn
 // TurnEnded: a task's agent may be done (in the background: it waits for the agents to settle), an agent's turn is
 // triaged; a new conversation is named after its first turn.
 func (s *Service) TurnEnded(ctx context.Context, r SessionRef) {
+	s.deliveryFollowupTurnEnded(r.SessionID)
 	s.a2aRecipientIdle(ctx, a2aRef{r.MachineID, r.SessionID})
 	if ctx.Value(approvalEndHandledKey{}) == nil {
 		s.approvalAnswerTurnEnded(r)
@@ -1461,7 +1499,7 @@ func (s *Service) turnEnded(ctx context.Context, r SessionRef, meeting bool) {
 		s.backgroundRoundTurnEnded(ctx, r.SessionID, time.Now())
 		s.availTurnEnded(ctx, r.MachineID, r.SessionID, time.Now()) // an assistant conversation's round (availability.go)
 		s.pageTurnEnded(r.MachineID, r.SessionID, time.Now())       // the taps on pages it took up are answered (pages_actions.go)
-		s.afterSettle(context.WithoutCancel(ctx), s.taskTurnSettled, r.MachineID, r.SessionID)
+		s.scheduleTaskTurnSettle(context.WithoutCancel(ctx), r.MachineID, r.SessionID)
 		// A review's reviewer answered (supervise_autoreview.go, agents_session_review.go).
 		go s.autoReviewTurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID)
 		go s.sessionReviewTurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID)

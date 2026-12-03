@@ -799,6 +799,13 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	if cur, supervised, reachable := s.leaderSupervisor(t); !supervised || !reachable || cur.MachineID != lead.MachineID || cur.SessionID != lead.SessionID {
 		return "", fmt.Errorf("task %s is not one of your workers: you review the workers you handed out with task_plan, nothing else", t.ID)
 	}
+	for i := range a.Checks {
+		artifacts, err := cleanCriterionArtifacts(t, a.Checks[i].Artifacts)
+		if err != nil {
+			return "", err
+		}
+		a.Checks[i].Artifacts = artifacts
+	}
 	if a.Verdict == reviewFindings {
 		return s.reviewInvestigationFindings(ctx, t, a.Findings, a.Checks, lead.SessionID, func(cur Todo) bool {
 			supervisor, supervised, reachable := s.leaderSupervisor(cur)
@@ -848,14 +855,18 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	}
 	var cancelCheckedAgents []TodoAgent
 	cancelWorkersGone := false
+	var staleCheckedAgents []TodoAgent
+	staleWorkersGone := false
 	if verdict == reviewCancelled {
 		cancelCheckedAgents, cancelWorkersGone = s.checkStaleInvestigationCancelWorkers(ctx, t)
+	} else if verdict == reviewAccepted && t.DoneAt == nil {
+		staleCheckedAgents, staleWorkersGone = s.probeConfirmedStaleWorkers(ctx, t)
 	}
 	var guard func(Todo) bool
 	if verdict == reviewAccepted || verdict == reviewCancelled {
 		guard = func(cur Todo) bool {
 			if !(verdict == reviewCancelled && staleInvestigationCancelAllowed(cur, cancelCheckedAgents, cancelWorkersGone)) {
-				findingErr = s.investigationTransitionError(ctx, cur, cur.Supervision, nil)
+				findingErr = s.investigationTransitionErrorWithProbe(ctx, cur, cur.Supervision, nil, staleCheckedAgents, staleWorkersGone)
 			}
 			if findingErr == nil {
 				var acceptedChecks []ReviewCheck

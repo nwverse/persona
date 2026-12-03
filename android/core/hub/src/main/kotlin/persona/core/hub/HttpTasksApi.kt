@@ -35,9 +35,13 @@ import kotlinx.serialization.builtins.ListSerializer
 import persona.core.contracts.TaskPlan
 import persona.core.contracts.Todo
 import persona.core.contracts.TodoDecision
+import persona.core.contracts.TodoDecisionBatchItem
+import persona.core.contracts.TodoDecisionBatchRequest
+import persona.core.contracts.TodoDecisionBatchResponse
 import persona.core.contracts.TodoDecisionResponse
 import persona.core.contracts.TodoDecisionsResponse
 import persona.core.contracts.TodoDue
+import persona.core.contracts.generated.TodoDecisionGroupsResponse
 import persona.core.contracts.TodosPageResponse
 import persona.core.contracts.api.AssistantManagerChoice
 import persona.core.contracts.api.AssistantViewAnswer
@@ -466,6 +470,16 @@ class HttpTasksApi internal constructor(
             }
         })["todo"] ?: error("no todo in the answer")))
 
+    override suspend fun clearTodoDue(id: String): Todo =
+        stamped(JsonCodec.decodeFromJsonElement(call(path("todos", id), "PATCH", buildJsonObject {
+            put("due_at", JsonNull)
+        })["todo"] ?: error("no todo in the answer")))
+
+    override suspend fun setTodoPriority(id: String, priority: String): Todo =
+        stamped(JsonCodec.decodeFromJsonElement(call(path("todos", id), "PATCH", buildJsonObject {
+            put("priority", priority)
+        })["todo"] ?: error("no todo in the answer")))
+
     /** One to-do's answer comes from its manager unstamped: it keeps the manager its list showed it under. */
     private fun stamped(todo: Todo): Todo =
         if (todo.manager != null) todo else todo.copy(manager = AssistantManagerChoice.itemHeader(listOf("todos", todo.id)))
@@ -485,6 +499,23 @@ class HttpTasksApi internal constructor(
             reason.trim().takeIf { it.isNotEmpty() }?.let { put("reason", it) }
             supersedesId.takeIf { it.isNotEmpty() }?.let { put("supersedes_id", it) }
         })).decision
+
+    override suspend fun submitTodoDecisionsBatch(items: List<TodoDecisionBatchItem>): TodoDecisionBatchResponse {
+        val body = JsonCodec.encodeToJsonElement(TodoDecisionBatchRequest.serializer(), TodoDecisionBatchRequest(items))
+        return JsonCodec.decodeFromJsonElement<TodoDecisionBatchResponse>(
+            call(path("todos", "decisions", "batch"), "POST", body),
+        )
+    }
+
+    override suspend fun todoDecisionGroups(): TodoDecisionGroupsResponse? = try {
+        JsonCodec.decodeFromJsonElement<TodoDecisionGroupsResponse>(call(path("todos", "decisions", "groups")))
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: HubFailure) {
+        if (failure.kind == HubError.PairingExpired) throw failure
+        // Older hubs (404) or hubs with todos_v2 disabled (409 todos_v2_disabled) fall back cleanly to flat queue.
+        if (failure.status == 404 || failure.status == 409) null else throw failure
+    }
 
     override suspend fun linkTodoAgent(todoId: String, machineId: String, sessionId: String) {
         call(path("todos", todoId, "agents", machineId, sessionId), "PUT", JsonObject(emptyMap()))

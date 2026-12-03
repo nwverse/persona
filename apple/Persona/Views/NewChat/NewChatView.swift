@@ -377,6 +377,7 @@ struct NewChatView: View {
             defaultsLoaded: defaultsFor == machineID,
             loading: loading,
             starting: starting,
+            presetNeedsModels: presetNeedsModels,
             cwd: cwd,
             desktopScratch: desktopScratch,
             launcher: launcher,
@@ -388,8 +389,11 @@ struct NewChatView: View {
         )
     }
 
-    /// Nothing missing for Start Chat, and the machine's own launchers and directories are in.
-    private var ready: Bool { NewAgentStart.isReady(readinessInput) }
+    /// First condition holding Start Chat back; nil when ready or actively starting.
+    private var startBlocker: NewAgentStart.StartBlocker? { NewAgentStart.startBlocker(readinessInput) }
+
+    /// Nothing missing for Start Chat, and the machine's own launchers, directories, and preset models are ready.
+    private var ready: Bool { !starting && startBlocker == nil }
 
     private var codexNeedsMessage: Bool {
         codexNeedsFirst && contextBlock == nil && prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -400,8 +404,8 @@ struct NewChatView: View {
         FirstMessage.hold(codex: codex, omp: omp, attached: !attachments.isEmpty, uploading: attachments.uploading)
     }
 
-    /// Why Start Chat is greyed out, the first thing missing in `ready`'s order; nil when it is ready (or still loading).
-    private var notReadyReason: String? { NewAgentStart.notReadyReason(readinessInput) }
+    /// Why Start Chat is greyed out, the first thing missing in `ready`'s order; nil when ready or actively starting.
+    private var notReadyReason: String? { startBlocker?.message }
 
     private var startingLabel: String {
         let name = machine?.name ?? ""
@@ -700,29 +704,24 @@ struct NewChatView: View {
                 VStack(spacing: Theme.Space.s) {
                 // Next to the button, not as the form's last section: below First Message and under this button it went
                 // unseen, the button just turned back to Start Chat (and a retry started a second agent).
-                if presetNeedsModels {
-                    Label(String(localized: "Loading the preset's model options…"), systemImage: Theme.Icon.ai)
-                        .font(Theme.Font.caption).foregroundStyle(Color.secondary).lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(Theme.Space.m)
-                        .background(.regularMaterial, in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
-                        .accessibilityIdentifier("newChat.preset.loading")
-                } else if let error {
+                let blocker = startBlocker
+                if let error {
                     Label(error, systemImage: Theme.Icon.errorFilled)
                         .font(Theme.Font.caption).foregroundStyle(Theme.danger).lineLimit(4)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(Theme.Space.m)
                         .background(.regularMaterial, in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
                         .accessibilityIdentifier("newChat.error")
-                } else if let notReadyReason {
+                }
+                if let blocker, !(error != nil && blocker.kind == .loadingMachine) {
                     // A grey button alone left the user checking every row for what was missing. On the error's card:
-                    // the form scrolls under this inset, and bare text mixed with the form's (#2677).
-                    Label(notReadyReason, systemImage: Theme.Icon.info)
+                    // the form scrolls under this inset, and bare text mixed with the form's (#2677, #21356).
+                    Label(blocker.message, systemImage: blocker.kind == .presetNeedsModels ? Theme.Icon.ai : Theme.Icon.info)
                         .font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(2)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(Theme.Space.m)
                         .background(.regularMaterial, in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
-                        .accessibilityIdentifier("newChat.notReady")
+                        .accessibilityIdentifier(blocker.kind == .presetNeedsModels ? "newChat.preset.loading" : "newChat.notReady")
                 }
                 #if os(iOS) || os(visionOS)
                 Button {
@@ -737,13 +736,13 @@ struct NewChatView: View {
                 }
                 .themedButton(prominent: true)
                 .controlSize(.large)
-                .disabled(starting || loading || presetNeedsModels || !ready)
+                .disabled(starting || !ready)
                 #endif
                 }
                 .padding(.horizontal, Theme.Space.xl)
                 .padding(.bottom, Theme.Space.s)
             }
-            .task(id: [machineID, String(projectApplied)]) { await loadMachine() }
+            .task(id: [machineID, String(projectApplied), String(machine?.online == true)]) { await loadMachine() }
             .task(id: "\(machineID)|\(desktopStart)|\(codex)") {
                 desktopProjects = desktopStart ? DesktopStart.projectsFolder(model.sessionsByMachine[ref] ?? [], codex: codex) ?? "" : ""
             }

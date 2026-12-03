@@ -646,106 +646,55 @@ describe("TasksBasicPage", () => {
     expect(host.textContent).toContain("Done version 2");
   });
 
-  it("keeps pending_review out of Needs you and pages legacy mixed needs_you until all open tasks are scanned", async () => {
-    const requestedUrls: string[] = [];
+  it.each([
+    { server: "a legacy server returning mixed phases", legacy: true },
+    { server: "a server filtering before pagination", legacy: false },
+  ])("includes owner reviews and pages Needs you with $server", async ({ legacy }) => {
+    const task = (id: string, title: string, phase: string, updated_at: string) => ({
+      id, manager: "assistant", title, phase, updated_at,
+    });
+    const decision = task("todo_decide", "Make a rollout decision", "needs_you", "2026-12-01T11:00:00Z");
+    const review = task("todo_review", "Review the research report", "pending_review", "2026-12-01T10:30:00Z");
+    const deferred = task("todo_deferred", "Decide later", "needs_you", "2026-12-01T09:00:00Z");
+    const closed = task("todo_closed", "Closed task", "done", "2026-12-01T08:00:00Z");
+    const counts = { open: 3, closed: 500, needs_you: legacy ? 1 : 3 };
+    const requestedCursors: (string | null)[] = [];
     vi.stubGlobal(
       "fetch",
       vi.fn((input: string) => {
-        const url = String(input);
-        requestedUrls.push(url);
-        if (url.includes("filter=needs_you") && url.includes("cursor=legacy_p2")) {
-          return json({
-            tasks: [
-              {
-                id: "todo_needs_2",
-                manager: "assistant",
-                title: "Deferred needs-you task on page 2",
-                phase: "needs_you",
-                updated_at: "2026-12-01T09:00:00Z",
-              },
-              {
-                id: "todo_closed_2",
-                manager: "assistant",
-                title: "Closed page 2",
-                phase: "done",
-                updated_at: "2026-12-01T07:00:00Z",
-              },
-            ],
-            // counts.needs_you under-reports (1 < 2 actual needs_you); all 3 open tasks are now scanned.
-            counts: { open: 3, closed: 500, needs_you: 1 },
-            next_cursor: "legacy_closed_only_p3",
-          });
+        const params = new URL(String(input), "http://localhost").searchParams;
+        if (params.get("filter") !== "needs_you") return json({ tasks: [review], counts });
+        const cursor = params.get("cursor");
+        requestedCursors.push(cursor);
+        if (cursor === "page2") {
+          return json({ tasks: [deferred], counts, next_cursor: legacy ? "closed_history" : undefined });
         }
-        if (url.includes("filter=needs_you")) {
-          // Legacy server ignores ?filter=needs_you and returns mixed phases: 1 needs_you + 1 pending_review + 1 done.
-          return json({
-            tasks: [
-              {
-                id: "todo_needs_1",
-                manager: "assistant",
-                title: "Immediate needs-you task",
-                phase: "needs_you",
-                updated_at: "2026-12-01T11:00:00Z",
-              },
-              {
-                id: "todo_review_1",
-                manager: "assistant",
-                title: "Supervisor pending review",
-                phase: "pending_review",
-                updated_at: "2026-12-01T10:30:00Z",
-              },
-              {
-                id: "todo_closed_1",
-                manager: "assistant",
-                title: "Closed page 1",
-                phase: "done",
-                updated_at: "2026-12-01T08:00:00Z",
-              },
-            ],
-            counts: { open: 3, closed: 500, needs_you: 1 },
-            next_cursor: "legacy_p2",
-          });
-        }
-        return json({
-          tasks: [
-            {
-              id: "todo_review_1",
-              manager: "assistant",
-              title: "Supervisor pending review",
-              phase: "pending_review",
-              updated_at: "2026-12-01T10:30:00Z",
-            },
-          ],
-          counts: { open: 3, closed: 500, needs_you: 1 },
-        });
+        return json({ tasks: legacy ? [decision, review, closed] : [decision, review], counts, next_cursor: "page2" });
       }),
     );
 
     act(() => root.render(<TasksBasicPage />));
     await flush();
+    expect(host.textContent).toContain(review.title);
 
-    // Active tab includes pending_review.
-    expect(host.textContent).toContain("Supervisor pending review");
-
-    // Switch to Needs you tab -> excludes pending_review, keeps sentinel mounted because openScanned (2) < counts.open (3)
-    // even though matchedCount (1) >= counts.needs_you (1).
-    const needsTab = [...host.querySelectorAll('[role="tab"]')].find((el) =>
+    const needsTab = [...host.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((el) =>
       el.textContent?.includes(t("tasks-core.filter_needs_you")),
-    ) as HTMLElement;
+    )!;
     act(() => needsTab.click());
     await flush();
 
-    expect(host.textContent).toContain("Immediate needs-you task");
-    expect(host.textContent).not.toContain("Supervisor pending review");
+    expect(host.textContent).toContain(decision.title);
+    expect(host.textContent).toContain(review.title);
+    expect(host.textContent).not.toContain(closed.title);
+    // The legacy count underreports, and paging must still reach the remaining open task.
     const sentinel = host.querySelector('[data-testid="tasks-load-more-sentinel"]')!;
     expect(sentinel).toBeTruthy();
-
-    // Auto-loading page 2 discovers the second needs_you task and stops once openScanned (3) >= counts.open (3).
-    act(() => triggerIntersection(sentinel, true));
+    act(() => triggerIntersection(sentinel));
     await flush();
-    expect(host.textContent).toContain("Deferred needs-you task on page 2");
+
+    expect(host.textContent).toContain(deferred.title);
     expect(host.querySelector('[data-testid="tasks-load-more-sentinel"]')).toBeNull();
-    expect(requestedUrls.some((u) => u.includes("legacy_closed_only_p3"))).toBe(false);
+    expect(requestedCursors).toEqual([null, "page2"]);
   });
 
   it("auto-continues across rolling-upgrade empty pages and stops at the consecutive empty-page safety cap", async () => {
@@ -813,6 +762,39 @@ describe("TasksBasicPage", () => {
 });
 
 describe("TaskDetailView independent (manager, id) cold read and 5 closed loops", () => {
+  it.each(["pending_review", "done", "cancelled"])("keeps the review and lifecycle actions for %s", async (phase) => {
+    const pending = phase === "pending_review";
+    const at = "2026-12-01T10:30:00Z";
+    const path = "/api/v1/tasks/todo_review";
+    const task = {
+      id: "todo_review", manager: "assistant", title: "Review the research report", phase,
+      created_at: at, updated_at: at, agents: [],
+      ...(pending ? { ask: { verdict: "Review the findings", asked_at: at } } : { done_at: at }),
+    };
+    const writes: unknown[] = [];
+    vi.stubGlobal("fetch", vi.fn((input: string, init?: RequestInit) => {
+      const url = String(input);
+      if (init?.body) writes.push({ url, method: init.method, body: JSON.parse(String(init.body)) });
+      return url.endsWith("/timeline") ? json({ events: [] }) : json({ task });
+    }));
+
+    act(() => root.render(<TaskDetailView taskId={task.id} manager={task.manager} />));
+    await flush();
+
+    const button = (key: string) => [...host.querySelectorAll("button")].find((el) => el.textContent?.trim() === t(key));
+    const accept = button("tasks-core.ask_accept");
+    const reopen = button("tasks-core.action_reopen");
+    expect(Boolean(button("tasks-core.action_complete"))).toBe(pending);
+    expect(Boolean(accept)).toBe(pending);
+    expect(Boolean(reopen)).toBe(!pending);
+
+    act(() => (pending ? accept! : reopen!).click());
+    await flush();
+    expect(writes).toEqual(pending
+      ? [{ url: `${path}/accept`, method: "POST", body: { asked_at: at } }]
+      : [{ url: path, method: "PATCH", body: { done: false } }]);
+  });
+
   it("cold-reads a task not present in the list, renders all 5 loops, and executes core write actions", async () => {
     const requests: { method: string; url: string; manager: string | null }[] = [];
     vi.stubGlobal(

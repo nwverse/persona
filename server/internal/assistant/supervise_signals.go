@@ -431,6 +431,15 @@ type superviseBook struct {
 	// inboxReminders answers the Inbox's side of a queued reminder's recheck (supervise_digest.go); the Inbox module
 	// sets it when it registers (inbox_module.go), before any digest runs.
 	inboxReminders inboxReminderReader
+	// investigationWakes bounds repeated supervisor wakes when owner Pass/Close/Delete
+	// hits the same unconfirmed or stale investigation findings version. Protected by mu.
+	investigationWakes map[string]investigationWakeRecord
+}
+
+type investigationWakeRecord struct {
+	key string
+	at  time.Time
+	seq uint64
 }
 
 func (b *superviseBook) init() {
@@ -1542,6 +1551,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	s.recoverOutsideDirectionDigests(ctx)
 	s.pruneAllStoppedDedup(ctx)
 	s.prunePRMergeWakes(ctx)
+	s.startParkWatchSweep(ctx, now)
 	s.sweepTodoAfterReady(ctx)
 	s.sweepParentCloseout(ctx)
 	if err := s.replayPRStatusClaims(ctx); err != nil {

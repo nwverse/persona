@@ -256,7 +256,7 @@ func (n *Node) agentResumeArgv(spec agentLaunch, id string) (argv []string, ok b
 		resumeID := id
 		model := spec.Model
 		if kind == agyAgent {
-			launcher = n.launcherCommandQ(launcher, dquote)
+			launcher = n.agyPaneLauncherQ(launcher, dquote)
 			resumeID = spec.AgyConversation
 			model = agyEffortModel(model, spec.Effort)
 			if proto.IsOrchestratorModelID(model) {
@@ -401,7 +401,9 @@ func (n *Node) resumeOnSessionStart(pane, id string) {
 	if !isHerdr || h.c == nil || host.ParsePane(pane).Kind != host.Herdr {
 		return
 	}
+	n.resumeWait.Add(1)
 	go func() {
+		defer n.resumeWait.Done()
 		n.reportResume(context.Background(), h, pane, spec)
 		n.updatePersonaTabOnSessionMove(context.Background(), h, pane, prevID, id)
 	}()
@@ -530,7 +532,9 @@ func (n *Node) backfillResume(agents []host.Agent) {
 	if len(work) == 0 && len(moved) == 0 && len(reports) == 0 && len(tabMarks) == 0 {
 		return
 	}
+	n.resumeWait.Add(1)
 	go func() {
+		defer n.resumeWait.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 		marked := map[string]bool{}
@@ -646,7 +650,11 @@ func (n *Node) followClaudeResumeMode(id, mode string, pick bool) {
 	if !isHerdr || h.c == nil || host.ParsePane(pane).Kind != host.Herdr {
 		return
 	}
-	go n.reportResume(context.Background(), h, pane, spec)
+	n.resumeWait.Add(1)
+	go func() {
+		defer n.resumeWait.Done()
+		n.reportResume(context.Background(), h, pane, spec)
+	}()
 }
 
 // noteAgyConversationMode mirrors a Persona-started agy pane's permission mode to its verified companion row ID

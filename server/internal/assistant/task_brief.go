@@ -873,6 +873,7 @@ func (s *Service) lineageStep(id string) (LineageStep, bool) {
 func (s *Service) withBrief(t Todo) Todo {
 	if v, ok := s.briefOfTodo(t.ID); ok {
 		t.Brief = &v
+		t = withoutRequestEcho(t, v)
 		t.Lineage = s.taskLineage(t.ID)
 	}
 	return t
@@ -882,6 +883,7 @@ func (s *Service) withBrief(t Todo) Todo {
 func (s *Service) withBriefFrom(t Todo, links briefLinks) Todo {
 	if v, ok := s.briefOfTodo(t.ID); ok {
 		t.Brief = &v
+		t = withoutRequestEcho(t, v)
 		t.Lineage = s.lineageOf(t.ID, links.on[links.of[t.ID]])
 	}
 	return t

@@ -227,8 +227,9 @@ func (b builtinSources) mail(ctx context.Context, src *subscriptionsui.Builtin) 
 	enabled := src.Status != connector.StateDisabled && !h.inboxVisibilityBlocksSource("mail")
 	inboxOn := enabled && on
 	src.SyncHealth = h.projectMailSync(health, enabled, src.Inbox, src.Archive)
+	at := h.sourceHealthTime()
 	if inboxOn {
-		src.Read = syncInboxRead(health[connectorwire.SyncInboxAccounts][""])
+		src.Read = syncInboxRead(health[connectorwire.SyncInboxAccounts][""].WithElapsed(at, inboxMailPoll))
 	}
 	accounts, err := h.mail.ListAccounts()
 	if err != nil {
@@ -237,9 +238,12 @@ func (b builtinSources) mail(ctx context.Context, src *subscriptionsui.Builtin) 
 	for _, a := range accounts {
 		out := subscriptionsui.Account{ID: a.ID.String(), Name: a.Email}
 		if inboxOn {
-			out.Read = syncInboxRead(health[connectorwire.SyncInboxAccount][connectorwire.SyncSubject(a.ID)])
+			out.Read = syncInboxRead(health[connectorwire.SyncInboxAccount][connectorwire.SyncSubject(a.ID)].WithElapsed(at, inboxMailPoll))
 			if out.Read == nil {
 				out.Read = h.inboxReads.get("mail:" + a.ID.String())
+				if out.Read != nil && out.Read.Error != "" {
+					out.Read = nil
+				}
 			}
 		}
 		src.Accounts = append(src.Accounts, out)
@@ -250,7 +254,10 @@ func syncInboxRead(h connectorwire.SyncHealth) *subscriptionsui.Read {
 	if h.LastAttemptAt.IsZero() {
 		return nil
 	}
-	r := &subscriptionsui.Read{At: h.LastAttemptAt, Error: string(h.Code)}
+	r := &subscriptionsui.Read{At: h.LastAttemptAt}
+	if h.Alertable() {
+		r.Error = string(h.Code)
+	}
 	if !h.LastSuccessAt.IsZero() {
 		r.OK = &h.LastSuccessAt
 	}

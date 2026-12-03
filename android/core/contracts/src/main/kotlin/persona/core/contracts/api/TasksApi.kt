@@ -43,6 +43,10 @@ interface TasksApi {
     suspend fun setTodoSeen(id: String, seen: Boolean): Todo = error("setTodoSeen not implemented")
     /** Moves a to-do's due date (`PATCH /api/v1/todos/{id}` with `due_at` or `due_date`, the other cleared; #2045). */
     suspend fun setTodoDue(id: String, due: persona.core.contracts.TodoDue): Todo = error("setTodoDue not implemented")
+    /** Clears a to-do's due date (`PATCH /api/v1/todos/{id}` with `{"due_at": null}`), leaving reminder and priority intact. */
+    suspend fun clearTodoDue(id: String): Todo = error("clearTodoDue not implemented")
+    /** Updates a to-do's priority (`PATCH /api/v1/todos/{id}` with `{"priority": "high" | "" | "low"}`). */
+    suspend fun setTodoPriority(id: String, priority: String): Todo = error("setTodoPriority not implemented")
     /** The detail page's due date, reminder and priority, all three in one PATCH (#4636). */
     suspend fun setTodoPlan(id: String, plan: persona.core.contracts.TodoPlan): Todo = error("setTodoPlan not implemented")
     suspend fun deleteTodo(id: String) = Unit
@@ -57,6 +61,11 @@ interface TasksApi {
     /** Records a decision by hand; with [supersedesId], one that revises that earlier decision. A blank reason is not sent. */
     suspend fun addTodoDecision(todoId: String, question: String, choice: String, reason: String = "", supersedesId: String = ""):
         persona.core.contracts.TodoDecision = error("addTodoDecision not implemented")
+    /** Submits explicit options or custom replies for multiple pending decisions (`POST /api/v1/todos/decisions/batch`). */
+    suspend fun submitTodoDecisionsBatch(items: List<persona.core.contracts.TodoDecisionBatchItem>):
+        persona.core.contracts.TodoDecisionBatchResponse = error("submitTodoDecisionsBatch not implemented")
+    /** Server-computed same-cause clusters of pending decisions (`GET /api/v1/todos/decisions/groups`); null when unsupported or disabled. */
+    suspend fun todoDecisionGroups(): persona.core.contracts.generated.TodoDecisionGroupsResponse? = null
 
     /** A conversation's feed after [since] (an ISO time; null: all of it), with the plans its `plan` items name. */
     suspend fun feed(conversation: String, since: String?): FeedResponse

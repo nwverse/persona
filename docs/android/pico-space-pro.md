@@ -18,10 +18,10 @@ Both tracks preserve Persona's highest-priority product rules and follow PICO OS
   - `>= 24 dp/px` separation between destructive `Deny`/`Disconnect` and `Allow`/`Approve` (`SpatialTokens.DestructiveGap` / `--sp-destructive-gap`) so gaze-pinch errors cannot trigger accidental approvals.
   - Single-layer Cloud Crystal glass (`baseplate_visibility: "hidden"`), concentric corner radii (`28 dp/px` window outer − `12 dp/px` inset = `16 dp/px` card), `>= 17 sp/px` Medium+ body typography, max 1 primary filled CTA per panel, zero dual stacked headers, zero `autoFocus` virtual-keyboard ambush in headset mode, and 1-tap voice/approval quick-reply chips.
 - **Multi-window spatial cockpit (`android/spacepro`)**:
-  - **Main window (`persona_main_window`, `Form.Planar`)**: Viewpoint-following `TabBar` (`Assistant` / `Agents`), 316 dp `SideNavigation` rail (main chat, pinned directions, recent chats, Settings entry), and main conversation or Agents canvas.
+  - **Main window (`persona_main_window`, `Form.Planar`)**: Assistant and Agents share a navigation rail. Choose a recent conversation to continue reading or writing in the main window. Session tools and connection settings open on demand.
   - **Companion `Subwindow` (`SubwindowPlacement.Right`, 360 dp)**: Native single-layer glass panel for inspecting an Agent's live terminal (`ScrollbackGrid`), chat, and pending approvals without leaving the cockpit.
   - **Floating Needs You capsule (`Toolbar`)**: Bottom Z-elevated segmented toolbar surfacing the actionable oldest-first **Needs You** queue (mirror cards and supervisor-held cards excluded) plus quick access to PICO OS 6 hooks.
-  - **Detached Agent window (`persona_agent_window`, `Form.Planar`)**: Pop-out `WindowContainer` (960 × 680 dp) launched from any Agent row or subwindow for parallel live terminal + approval monitoring.
+  - **Detached Agent window (`persona_agent_window`, `Form.Planar`)**: Open a separate `WindowContainer` (960 × 680 dp) from the session details to keep its terminal or approvals visible.
 
 ### Capabilities extending beyond visionOS
 
@@ -31,8 +31,16 @@ Compared with `docs/apple/vision.md`, PICO OS 6 grants hardware and windowing ho
 | --- | --- | --- |
 | Camera QR pairing | Third-party apps cannot access headset cameras for QR scanning | `android/spacepro/src/main/kotlin/persona/spacepro/pairing/QrPairingScanActivity.kt` uses the headset camera (supporting Space Pro macro focus) with ZXing decoding and `persona://pair?...` validation in `android/spacepro/src/main/kotlin/persona/spacepro/pairing/PairingInputParser.kt` |
 | Floating remote screen | Sample-buffer PiP is unavailable on visionOS | Independent `WindowContainer` (`persona_remote_screen_window`, 1120 × 700 dp) in `android/spacepro/src/main/kotlin/persona/spacepro/ui/RemoteScreenWindow.kt` with hub `/screen/<machine>` streaming and RFB/VNC framing helpers in `android/spacepro/src/main/kotlin/persona/spacepro/remote/RfbProtocol.kt` |
-| System hooks & spatial orb | Limited to App Intents without a volumetric companion orb | `android/spacepro/src/main/kotlin/persona/spacepro/hooks/PicoOsHooks.kt` declares safe navigation and local-demo PICO OS 6 App Functions (`persona.open_assistant`, `persona.open_agents`, `persona.review_needs_you`, `persona.open_agent_window`, `persona.open_remote_screen`, `persona.start_qr_pairing`, `persona.enter_demo`) and opens the volumetric `VoiceOrbVolumeWindow` (`Form.Volumetric`, 520 × 420 × 360 dp) |
+| System hooks & spatial orb | Limited to App Intents without a volumetric companion orb | `android/spacepro/src/main/kotlin/persona/spacepro/hooks/PicoOsHooks.kt` declares safe navigation and local-demo PICO OS 6 entry functions, reachable today as intent actions and not yet registered as an Android App Functions service (`persona.open_assistant`, `persona.open_agents`, `persona.review_needs_you`, `persona.open_agent_window`, `persona.open_remote_screen`, `persona.start_qr_pairing`, `persona.enter_demo`) and opens the volumetric `VoiceOrbVolumeWindow` (`Form.Volumetric`, 520 × 420 × 360 dp) |
 | Offline Demo Mode | Available through shared demo hub | Built-in **No hub? Try the demo** flow powered by `android/core/demo`, showcasing Assistant, Agents, Needs You approvals, interactive demo terminal, and floating windows with zero hub setup |
+
+## Connect a computer and open an Agent session
+
+Connect the headset to your computer with ADB, start the Persona hub and run
+`scripts/spacepro-auto-pair.sh --help` for the pairing options. A returning headset restores its saved connection. Open
+**Agents** and choose a session on the connected computer to read its conversation. Start a new session to see the
+runtimes available on that computer. To switch hubs or recover a connection, open **Settings → Connection**.
+For hands-free input, grant microphone access when you open voice input.
 
 ## Native module architecture (`android/spacepro`)
 
@@ -86,7 +94,7 @@ sdkmanager --sdk_root="$ANDROID_HOME" \
   "build-tools;37.0.0"
 ```
 
-- **PICO CLI**: verify your local environment with `pico-cli doctor --format json`.
+- **PICO CLI** (optional): install it with `npm install -g @picoxr/pico-cli` and check the environment with `pico-cli doctor --format json` ([installation guide](https://developer.picoxr.com/document/pico-cli-installation-guide.md)). Those are the only PICO CLI commands this guide relies on; for anything else (device, app or project commands) use `pico-cli --help` and the [official PICO CLI documentation](https://developer.picoxr.com/document/pico-cli/), since command names change between CLI releases.
 
 ### Building and testing the native APK
 
@@ -135,18 +143,25 @@ npm run build
 npm run build:core-only
 ```
 
+## Phase 1 hardening (#21529)
+
+Use an HTTPS hub URL when pairing over a LAN or VPN. A QR code containing an HTTP address, certificate fingerprint and TLS port can still select its HTTPS endpoint. For local debugging, the headset accepts HTTP at `localhost`, `127.0.0.1` and IPv6 loopback over an ADB reverse tunnel.
+
+- **Detached Agent windows stay bound**: `android/spacepro/src/main/kotlin/persona/spacepro/state/DetachedWindowBinding.kt` resolves a pop-out window's Agent from its own bundle once. A window restored without one adopts the pop-out that existed when it first appeared and never follows later pop-outs, the selected Agent or the first session; with nothing to adopt it asks to be opened again.
+- **Remote Screen survives cold starts and reconnects**: `android/spacepro/src/main/kotlin/persona/spacepro/state/RemoteScreenTargets.kt` derives a window's target from the machine list and the connection recorded when the workspace connects. A `persona.spacepro.ACTION_OPEN_REMOTE_SCREEN` deep link for a machine the hub has not listed yet opens its window, which shows "waiting for this computer" until the machine appears; it never switches to another machine. Once the hub has listed its computers and the requested one is not among them, the window says so. A hydrated window uses the hub address the client was paired with; one opened from the computer list uses the route the connection is currently on.
+- **Terminal fits its window and takes a keyboard**: `android/spacepro/src/main/kotlin/persona/spacepro/state/TerminalGeometry.kt` fits columns and rows to the measured panel (replacing the fixed 88 × 26) and reports them to the hub as `terminal_input` `control`; `android/spacepro/src/main/kotlin/persona/spacepro/state/TerminalKeyMapper.kt` turns hardware keyboard keys into the key names `POST …/keys` takes (`enter`, `ctrl+c`, `shift+tab`, `f5`), the same names as the phone app and the web, queued so they reach the hub in the order typed. Tap the terminal output to type into it; Ctrl+Shift+letter (the usual copy / paste chord) is left to the system rather than sent as Ctrl+letter. Resizes are debounced while a window is dragged, and a reconnect resubscribes at the fitted size. When a session shows in both the inspector and its pop-out window, only the pop-out sets the size (`android/spacepro/src/main/kotlin/persona/spacepro/state/TerminalViewportArbiter.kt`) and the inspector follows; closing the pop-out hands the size back. In Demo Mode, typed text stays on the current `$ ` prompt line until Enter.
+- **Voice orb records**: `android/spacepro/src/main/kotlin/persona/spacepro/voice/VoiceOrb.kt` is the orb's state machine; `Listen` starts the headset's speech recognizer (asking for the microphone once), shows partial results and sends the final transcript to the Assistant. A quick prompt or closing the orb stops listening, so nothing heard afterwards is sent. A headset without a speech service (or a model for the language), a refused microphone, no hub connection or a recognizer error each shows its own message.
+- **Deferred to a later phase**: Android App Functions registration (needs `compileSdk 36`), a native RFB client in place of the hub `/screen` page, a 3D orb, photo attachments from the headset camera, CameraX scanning and a new-conversation button. The unused `com.pico.spatial.sense` and `com.pico.spatial.tracking` dependencies were removed; add them back with the feature that uses them.
+
 ## Installing and launching on PICO Space Pro
 
-### Option A: Native APK via ADB or `pico-cli`
+### Option A: Native APK via ADB
 
 Enable Developer Mode and USB Debugging on the headset, verify `adb devices`, then install:
 
 ```bash
 # Direct ADB install (debug APK)
 adb install -r android/spacepro/build/outputs/apk/debug/spacepro-debug.apk
-
-# Or install through pico-cli
-pico-cli app install android/spacepro/build/outputs/apk/debug/spacepro-debug.apk
 
 # Launch the main cockpit
 adb shell am start -n com.example.persona.spacepro/persona.spacepro.platform.LaunchActivity
@@ -160,11 +175,7 @@ On first launch without a hub, tap **No hub? Try the demo** to explore Assistant
 
 ### Option B: WebSpatial instant launch (no APK install)
 
-Serve the built Persona hub UI over HTTPS (`https://<hub address>`), then launch it inside Space Pro's `WebRouterActivity`:
-
-```bash
-pico-cli url launch --manifest-url https://<hub address>/manifest.webmanifest
-```
+Serve the built Persona hub UI over HTTPS (`https://<hub address>`), then open `https://<hub address>/?spatial=1` in the headset's browser. To start it from a computer instead, use the URL-launch command your PICO CLI version lists in `pico-cli --help`.
 
 You can also preview spatial CSS and multi-window affordances in a desktop browser by appending `?spatial=1` to any Persona web URL.
 
@@ -172,14 +183,7 @@ You can also preview spatial CSS and multi-window affordances in a desktop brows
 
 ### 1. Regenerate layered 3D launcher icons (`PXRC-Package-R1001`)
 
-When updating the 1024 × 1024 background and foreground icon layers, regenerate the SDF maps and manifest arrays with:
-
-```bash
-pico-cli project icon create \
-  --dir android \
-  --target-module :spacepro \
-  --icon-files <background-1024.png>,<foreground-1024.png>
-```
+When updating the 1024 × 1024 background and foreground icon layers, regenerate the layer PNGs, their SDF maps and the `icon_3d_list` / `icon_sdf_list` arrays with PICO's official spatial icon tooling (see the PICO developer documentation for the current tool and its options), and replace the files under `android/spacepro/src/main/res/` in place.
 
 Confirm `array/icon_3d_list`, `array/icon_sdf_list`, `icon_3d_layer_{0,1}.png`, `icon_3d_sdf_{0,1}.png`, and `mipmap-xxxhdpi/ic_spatial_launcher.png` are present in the release APK via `aapt2 dump resources`.
 
@@ -201,7 +205,7 @@ Never commit keystores or signing passwords to git. Sign `android/spacepro/build
 "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose spacepro-release-signed.apk
 ```
 
-### 3. Publish via PICO Vibe Lab (`pico-release-cli`)
+### 3. Publish via PICO Vibe Lab
 
 `android/spacepro/vibelab.yaml` follows the PICO Vibe Lab publishing schema (`category: application`, `tech_stack: android_spatial`, `version.name: V1.0.0`). Store-review captures belong in a local `assets/` directory inside `android/spacepro` (ignored by `android/spacepro/.gitignore`):
 
@@ -209,16 +213,11 @@ Never commit keystores or signing passwords to git. Sign `android/spacepro/build
 - `assets/landscape-2560x1440.png` (2560 × 1440 hero screenshot from headset)
 - `assets/detail-1-cockpit.png` through `assets/detail-4-remote-screen.png` (2560 × 1440 runtime screenshots)
 
-Then run the release CLI from `android/spacepro/`:
+Then publish from `android/spacepro/` with the Vibe Lab release client for your region. It is published on npm with a region suffix (`@picoxr/pico-release-cli-us` or `@picoxr/pico-release-cli-row`); its sign-in, upload and status commands are listed by its own help, so check them before scripting anything:
 
 ```bash
 cd android/spacepro
-pico-release-cli login
-pico-release-cli init --from-app <your-app-id>   # or register a new app via `add`
-pico-release-cli add --apk /path/to/spacepro-release-signed.apk
-pico-release-cli commit
-pico-release-cli push
-pico-release-cli state
+npx @picoxr/pico-release-cli-<us|row> --help
 ```
 
 ### 4. PICO Store submission checklist

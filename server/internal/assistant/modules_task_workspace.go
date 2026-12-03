@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -16,8 +17,9 @@ import (
 func (port briefTodoPort) WorkspaceBoard(ctx context.Context, query modapi.WorkspaceBoardQuery) (*modapi.WorkspaceBoard, error) {
 	s := port.s
 	cfg, _ := s.settingsLastGood(ctx)
-	// The module always uses the v2 projection. The legacy list still uses its own saved switch.
+	// The loaded module uses v2 buckets and Core task phases throughout its lifetime.
 	cfg.TodosV2 = nil
+	cfg.TasksKernel = tasksKernelSetting{state: tasksKernelEnabled}
 	rows, err := s.collectTodoReadRows(ctx, true, false, nil, zoneOf(cfg.Timezone))
 	if err != nil {
 		return nil, err
@@ -33,17 +35,34 @@ func (port briefTodoPort) WorkspaceBoard(ctx context.Context, query modapi.Works
 	matched := rows[:0]
 	filtered := todoProjection{repos: p.repos}
 	for i, row := range rows {
+		applyWorkspaceTerminalSection(&row, p.tasks[i].summary.Phase)
 		if !workspaceBoardMatches(row, p.repos[row.ID], p.facts[i].Sessions, now, query) {
 			continue
 		}
 		row.ChildSummary = nil
 		matched = append(matched, row)
 		filtered.facts = append(filtered.facts, p.facts[i])
-		filtered.views = append(filtered.views, p.views[i])
 	}
 	populateTodoParentTitles(matched)
-	populateTodoChildSummaries(matched, filtered.views)
-	return s.todoBoardOf(ctx, matched, filtered, directions, cfg.todosV2FoldChildrenOn(), filtered.counts()), nil
+	return s.todoBoardOf(ctx, matched, filtered, directions, todoBoardOptions{
+		foldChildren: cfg.todosV2FoldChildrenOn(), includeOpenChildren: query.IncludeOpenChildren,
+	}), nil
+}
+
+func applyWorkspaceTerminalSection(row *listedTodo, phase assistantwire.CoreTaskPhase) {
+	var terminal assistantwire.TodoBoardSectionKey
+	switch phase {
+	case assistantwire.CoreTaskPhaseDone:
+		terminal = boardSectionDone
+	case assistantwire.CoreTaskPhaseCancelled:
+		terminal = boardSectionCancelled
+	default:
+		return
+	}
+	// Keep the v2 sort order for rows already in the correct terminal bucket.
+	if section, _ := classifyBoardSection(*row); section != terminal {
+		row.stateSection = string(terminal)
+	}
 }
 
 func workspaceBoardMatches(row listedTodo, repos []repository.TaskRepository, sessions []proto.Session, now time.Time, query modapi.WorkspaceBoardQuery) bool {
