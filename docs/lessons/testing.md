@@ -1,5 +1,9 @@
 # Lessons: testing and validation
 
+- When a JSONL diagnostic reports a physical line number (#21886), test invalid bytes as well as invalid JSON.
+  A text reader can decode several lines at once and raise before handing the bad line to the parser. Decode UTF-8
+  inside the numbered row loop so both failures identify the damaged line without an incomplete report.
+
 - A manager route's response contract is also asserted by hub relay tests (#13234). When making a closed plan's
   dismiss response idempotent, update both the manager's route test and the hub's end-to-end plan lifecycle test;
   verify the returned state and persisted state, rather than only replacing the expected HTTP status.
@@ -621,6 +625,15 @@ Ordinary `go test` and CI do not include `//go:build herdrlive`, so a node helpe
 ## Keep service proxy routing out of server fixtures (2026-11-08, #1175)
 
 - Server test children must not inherit service proxy routing (#1175). An ambient HTTPS proxy redirected a local Git clone and synthetic voice DNS fixtures, and remained visible outside an extension sandbox. A local rejecting proxy reproduced all four failures; isolating only the test child's upper/lowercase HTTP, HTTPS, ALL and NO proxy variables made the unchanged fixtures pass. `server_test_env.clean_environment` removes that routing at launch; explicit fixture proxy setup still works. Preserve the parent's route for toolchain resolution, dependency preparation and publishing, rather than changing production proxy settings or increasing test deadlines.
+
+## Keep the Manager's cutover declaration in the package manifest (#21005)
+
+The Hub's local package index records the verified program identities and hashes. It omits the release's
+`hub_preflight` declaration. A standalone Manager that reads that index can stage the new executable without
+learning its predecessor generation, then fail its database compatibility check. The
+[isolated cutover drill](../operations/testing.md#controlled-upgrade-cutover-drill) uses the immutable package
+directory supported by the private release publisher. It makes the complete release manifest and the matching
+program visible through that directory after the Hub confirms.
 
 ## A shell proxy sends the mock suites' loopback calls away (2026-11-18, #10465)
 

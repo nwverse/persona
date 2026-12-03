@@ -1,3 +1,5 @@
+import { CriterionReviewActions } from "./assistant/CriterionReviewActions";
+import { GoalReturn } from "./assistant/TaskGoal";
 // What a to-do waits on from the user (#2056, docs/assistant/todos.md "Waiting for the owner"), where the to-do is shown:
 // the verdict line its Lark card says, the option a decision recommends, and one button that answers it through
 // POST /todos/{id}/accept, the route the briefing's Accept takes (Brief.tsx) — OK takes a decision's recommendation, Got it
@@ -44,7 +46,7 @@ export interface TodoAskPanelProps extends TodoAskControls {
   hideBriefingMark?: boolean;
 }
 
-const TONE: Record<ReturnType<typeof askTone>, string> = { attention: "text-attention", red: "text-red", green: "text-green" };
+const TONE: Record<ReturnType<typeof askTone>, string> = { attention: "text-status-needs-ink", red: "text-red", green: "text-green" };
 const ICON: Record<ReturnType<typeof askTone>, IconName> = { attention: "hand", red: "info", green: "check" };
 
 /** The button's word: short on a row or a card, the whole action on the to-do's page. */
@@ -202,7 +204,7 @@ export function TodoAskPanel({ todo, todosV2, hideBriefingMark, ...controls }: T
         aria-label={stateName("needs_you")}
         data-testid="todo-ask-panel"
         data-ask="decide"
-        className="mt-4 min-w-0 rounded-control bg-inset p-3.5 shadow-hairline ring-1 ring-attention/40"
+        className="mt-4 min-w-0 rounded-control bg-inset p-3.5 shadow-hairline ring-1 ring-status-needs/40"
       >
         <div className="flex items-center gap-2">
           <Icon name={ICON.attention} size={13} stroke={2.2} className={TONE.attention} />
@@ -247,7 +249,7 @@ function AskPanel({ todo, ask, onOpenConversation, ...controls }: TodoAskPanelPr
       aria-label={stateName("needs_you")}
       data-testid="todo-ask-panel"
       data-ask={ask.outcome || "deployed"}
-      className={cx("mt-4 min-w-0 rounded-control bg-inset p-3.5 shadow-hairline", decide && "ring-1 ring-attention/40")}
+      className={cx("mt-4 min-w-0 rounded-control bg-inset p-3.5 shadow-hairline", decide && "ring-1 ring-status-needs/40")}
     >
       <div className="flex items-center gap-2">
         <Icon name={ICON[tone]} size={13} stroke={2.2} className={TONE[tone]} />
@@ -257,8 +259,9 @@ function AskPanel({ todo, ask, onOpenConversation, ...controls }: TodoAskPanelPr
       {!ask.outcome && ask.summary && <p className="mt-1 whitespace-pre-wrap text-sm leading-relaxed text-ink-2 select-text [overflow-wrap:anywhere]" title={ask.summary}>{ask.summary}</p>}
       {!ask.outcome && <EvidenceLink verification link={ask.link} todoId={todo.id} />}
       {ask.recommend && <p className="mt-1 text-[13px] leading-[1.55] text-ink select-text [overflow-wrap:anywhere]">{t("assistant-brief.recommend", { option: ask.recommend })}</p>}
+      {!ask.outcome && !settled && <div className="mt-2"><VerificationFollowUp todo={todo} textLink /></div>}
       {(what || controlledConversation) && !replyDone && (
-        <div className="mt-3 flex flex-wrap items-center gap-2">
+        <div data-acceptance-footer={!ask.outcome || undefined} className={cx("mt-3 flex flex-wrap items-center gap-2", !ask.outcome && "justify-end border-t border-line pt-3")}>
           {what &&
             (settled ? (
               <span data-ask-done={taking} className="text-[12.5px] text-ink-2">
@@ -269,7 +272,7 @@ function AskPanel({ todo, ask, onOpenConversation, ...controls }: TodoAskPanelPr
                 {takeLabel(what, false)}
               </Button>
             ))}
-          {taking === "idle" && <VerificationFollowUp todo={todo} />}
+          {taking === "idle" && (todo.goal_review ? <GoalReturn todo={todo} disabled={replyBusy || replyUncertain} /> : !ask.outcome ? <CriterionReviewActions todo={todo} disabled={replyBusy || replyUncertain || taking !== "idle"} admission={admission} onBusyChange={(busy) => setReplyBusyRound(busy ? ask.asked_at : null)} /> : <VerificationFollowUp todo={todo} />)}
           {controlledConversation && (
             <Button icon="chat" onClick={() => controlledConversation(todo, ask)}>{t("todos.ask_answer")}</Button>
           )}

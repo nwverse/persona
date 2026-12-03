@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -269,7 +270,9 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	var memDir string
 	if !isGuest {
 		n.assistantRuntimeSkillsForSend(cwd)
-		memDir = n.memoryForUse(cwd)
+		if origin != originInbox {
+			memDir = n.memoryForUse(cwd)
+		}
 	}
 	environment, releaseEnv, bindEnv := n.assistantEnvForRuntimeLease(h, cwd, id)
 	turn := map[string]any{"assistant": true}
@@ -293,7 +296,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	}
 	var inboxPolicy *inboxRuntimePolicy
 	if origin == originInbox && !isGuest {
-		p := n.inboxRuntimePolicy()
+		p := n.inboxRuntimePolicy(cwd)
 		inboxPolicy = &p
 	}
 	var guestPolicy *guestRuntimePolicy
@@ -545,8 +548,10 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			live = joinInstructionRemainderAndPolicy(remainder, live)
 		}
 		if !isGuest && st.AwaitingFirstMessage {
-			memoryTools := h.remoteAgent() && n.guestOf(id) == nil && cwd != "" && identity.IsAssistantDir(filepath.Clean(cwd))
-			live = strings.TrimSpace(n.runtimeInstructionsWithTools(cwd, memDir, memoryTools) + "\n" + live)
+			memoryTools := h.remoteAgent() && origin != originInbox && n.guestOf(id) == nil && cwd != "" && identity.IsAssistantDir(filepath.Clean(cwd))
+			if inst := n.runtimeInstructionsWithTools(cwd, memDir, memoryTools); inst != "" {
+				live = strings.TrimSpace(inst + "\n" + live)
+			}
 		}
 	}
 	if len(selected) > 0 && !isGuest {
@@ -572,6 +577,9 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	}
 	if supportsPolicy && !isGuest {
 		params["supervision_instructions"] = policy
+	}
+	if wake, a2a := ctx.Value(a2aIdleKey{}).(bool); a2a && wake {
+		params["a2a_wake_on_send"] = true
 	}
 	var resumePendingOrigin *pendingOriginStart
 	if origin == originInbox && !isGuest {
@@ -834,12 +842,19 @@ func (n *Node) closeUnattestedRuntimeSession(ctx context.Context, h *runtimeConn
 
 // runtimeStartWith starts a session on h with params (cwd and the rest) and lists it right away (runtimeStart).
 func (n *Node) runtimeStartWith(ctx context.Context, h *runtimeConn, params map[string]any) (*proto.Session, error) {
-	cctx, cancel := context.WithTimeout(ctx, runtimeCallTimeout)
+	cctx, cancel := context.WithTimeout(ctx, runtimeStartBudget)
 	defer cancel()
+	callParams := maps.Clone(params)
+	if callParams == nil {
+		callParams = map[string]any{}
+	}
+	if ms := runtimeStartTimeoutMS(cctx); ms > 0 {
+		callParams["timeout_ms"] = ms
+	}
 	var res struct {
 		Session proto.Session `json:"session"`
 	}
-	if err := h.peer.Call(cctx, "session.start", params, &res); err != nil {
+	if err := h.peer.Call(cctx, "session.start", callParams, &res); err != nil {
 		return nil, err
 	}
 	return n.listStarted(h, res.Session, "")
@@ -860,11 +875,16 @@ func (n *Node) runtimeInstructionsWithTools(cwd, memDir string, memoryTools bool
 			r.Gates = append(r.Gates, prompts.RuntimeGate{Title: g.Title, Command: g.Command, Tool: g.Tool.Name})
 		}
 	}
-	index, _ := os.ReadFile(filepath.Join(memDir, "MEMORY.md"))
-	if len(index) > 24*1024 {
-		r.Index, r.Truncated = strings.TrimLeftFunc(string(index[:24*1024]), unicode.IsSpace), true
-	} else {
-		r.Index = strings.TrimSpace(string(index))
+	if memDir == "" && len(r.Gates) == 0 {
+		return ""
+	}
+	if memDir != "" {
+		index, _ := os.ReadFile(filepath.Join(memDir, "MEMORY.md"))
+		if len(index) > 24*1024 {
+			r.Index, r.Truncated = strings.TrimLeftFunc(string(index[:24*1024]), unicode.IsSpace), true
+		} else {
+			r.Index = strings.TrimSpace(string(index))
+		}
 	}
 	return prompts.RenderRuntimeInstructions(r)
 }

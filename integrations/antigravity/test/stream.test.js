@@ -265,6 +265,108 @@ function nativeState(directory, status, stepCount, notFullyIdle = 0) {
 
 const sessionStatus = (node) => node.last('runtime.sessions')?.sessions.find((session) => session.session_id === SESSION)?.status
 
+function subagentReceipt(index, child, at) {
+  const header = 'Created At: ' + at + '\nCompleted At: ' + at + '\n'
+  return { step_index: index, type: 'GENERIC', status: 'DONE', source: 'MODEL', created_at: at,
+    content: header + header + 'Created the following subagent:\n' + JSON.stringify({
+      conversationId: child, logAbsoluteUri: 'file:///example/log', workspaceUris: [],
+    }, null, 2) }
+}
+
+test('parallel subagent receipts and native summaries keep the quiet parent prompt alive', async (t) => {
+  const logs = []
+  const { node, directory, promptCount } = await fixture(t, {
+    exportPollMs: 20, promptInactivityMs: 550, log: (line) => logs.push(line),
+  })
+  const row = () => node.last('runtime.sessions')?.sessions.find((session) => session.session_id === SESSION)
+  const one = '22222222-2222-4222-8222-222222222221'
+  const two = '22222222-2222-4222-8222-222222222222'
+  const unrelated = '22222222-2222-4222-8222-222222222223'
+  const put = (writes) => {
+    const db = new DatabaseSync(join(directory, 'config/conversation_summaries.db'))
+    try {
+      db.exec('CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id TEXT PRIMARY KEY, status TEXT, not_fully_idle INTEGER, killed INTEGER, step_count INTEGER, title TEXT, workspace_uris TEXT, last_modified_time TEXT)')
+      const insert = db.prepare("INSERT OR REPLACE INTO conversation_summaries VALUES (?, ?, 0, 0, 1, '', '[]', ?)")
+      for (const [id, status] of writes) insert.run(id, 'CASCADE_RUN_STATUS_' + status, new Date().toISOString())
+    } finally { db.close() }
+  }
+
+  await node.peer.call('session.send', { session_id: SESSION, text: 'Run two reviews.' })
+  await promptCount(1)
+  put([[one, 'RUNNING'], [two, 'RUNNING'], [unrelated, 'RUNNING']])
+  const at = new Date().toISOString()
+  const steps = [
+    userStep(0, 'Run two reviews.'),
+    { ...replyStep(1, ''), created_at: at, tool_calls: [{ name: 'invoke_subagent' }, { name: 'invoke_subagent' }] },
+    subagentReceipt(2, one, at), subagentReceipt(3, two, at), replyStep(4, 'Waiting for both reviews.'),
+    { ...replyStep(5, ''), created_at: at, tool_calls: [{ name: 'read_file' }] },
+    subagentReceipt(6, unrelated, at),
+  ]
+  transcripts(directory, steps, steps)
+  const holds = () => logs.filter((line) => line.includes('keeping the wait')).length
+  await until('first inactivity check', () => holds() || row()?.turn_error)
+  assert.equal(row()?.turn_error, undefined, 'live children must keep the parent prompt open')
+  put([[one, 'IDLE']])
+  await until('second inactivity check', () => holds() > 1 || row()?.turn_error)
+  assert.equal(row()?.turn_error, undefined, 'the second child is still running')
+  put([[two, 'IDLE']])
+  await until('a stalled parent expires once both children are idle', () => row()?.turn_error?.includes('prompt inactive'))
+  assert.equal(holds(), 2, 'completed children must no longer extend the wait')
+})
+
+test('an exported subagent report renews the prompt inactivity window once', async (t) => {
+  const windowMs = 650
+  const { node, directory, chunk, promptCount, runtime } = await fixture(t, {
+    exportPollMs: 20, promptInactivityMs: windowMs,
+  })
+  const row = () => node.last('runtime.sessions')?.sessions.find((session) => session.session_id === SESSION)
+  const send = 'Wait for a report.'
+  await node.peer.call('session.send', { session_id: SESSION, text: send })
+  await promptCount(1)
+  await chunk('Waiting for the review.')
+  const steps = [userStep(0, send), replyStep(1, 'Waiting for the review.')]
+  transcripts(directory, steps, steps)
+  await new Promise((resolve) => setTimeout(resolve, windowMs / 2))
+  const at = new Date().toISOString()
+  const report = { step_index: 2, type: 'SYSTEM_MESSAGE', source: 'SYSTEM', status: 'DONE', created_at: at,
+    content: 'The following is a <SYSTEM_MESSAGE> from the system.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=' + at +
+      ' sender=22222222-2222-4222-8222-222222222221 priority=MESSAGE_PRIORITY_HIGH content=Review complete.' }
+  const withReport = [...steps, report]
+  transcripts(directory, withReport, withReport)
+  await new Promise((resolve) => setTimeout(resolve, windowMs * 0.7))
+  assert.equal(row()?.turn_error, undefined, 'the original deadline must not expire after a newly exported report')
+  assert.equal(runtime.idle(), false, 'the native prompt is still pending')
+  await until('an unchanged report stops extending the watchdog', () => row()?.turn_error?.includes('prompt inactive'))
+  assert.equal(row()?.status === 'working', false)
+})
+
+test('foreground settlement does not disable recovery when background work ends silently', async (t) => {
+  const { node, directory, chunk, promptCount, runtime } = await fixture(t, {
+    exportPollMs: 20, bgWaitGraceMs: 0, promptInactivityMs: 400,
+  })
+  const send = 'Start a background check.'
+  await node.peer.call('session.send', { session_id: SESSION, text: send })
+  await promptCount(1)
+  await chunk('The check has started.')
+  const at = new Date().toISOString()
+  const steps = [userStep(0, send),
+    { ...replyStep(1, ''), created_at: at, tool_calls: [{ name: 'run_command' }] },
+    { step_index: 2, type: 'GENERIC', status: 'RUNNING', created_at: at,
+      content: 'Tool is running as a background task with task id: ' + RAW + '/task-1' },
+    replyStep(3, 'The check has started.'),
+  ]
+  transcripts(directory, steps, steps)
+  const marker = join(directory, 'config/brain', RAW, '.persona-turn-completion')
+  await until('the foreground reply has settled', () => readFileSync(marker, 'utf8').trim())
+  assert.equal(runtime.idle(), false, 'foreground settlement must leave ACP prompt pending')
+
+  steps[2] = { ...steps[2], status: 'DONE', updated_at: new Date().toISOString() }
+  transcripts(directory, steps, steps)
+  const row = () => node.last('runtime.sessions')?.sessions.find((session) => session.session_id === SESSION)
+  await until('background completion appears on the session', () => row()?.background_ended?.length)
+  await until('a still-stuck prompt expires after its task finishes', () => row()?.turn_error?.includes('prompt inactive'), 1200)
+})
+
 test('autonomous wakes stream work and settle only once native work is idle and exported', async (t) => {
   const { node, directory, calls, update, chunk, runtime } = await fixture(t, { exportPollMs: 20 })
   const prior = [userStep(0, 'Run the workflow.'), replyStep(1, 'Workflow started.')]
@@ -631,8 +733,10 @@ test('an autonomous wake preserves a previous unexported reply through interrupt
   assert.ok(node.last('session.items').from_seq > 0)
   await node.peer.call('session.interrupt', { session_id: SESSION })
   await until('prior transcript restored and autonomous tool removed', () => node.last('session.items')?.history !== prior)
-  assert.equal(node.last('session.items').from_seq, 0)
-  assert.deepEqual(node.last('session.items').items.map((item) => item.text), ['Run the workflow.', 'Workflow started.'])
+  assert.deepEqual(node.last('session.items').items, [])
+  assert.equal(node.last('session.items').from_seq, node.last('session.items').to_seq)
+  const restored = await node.peer.call('session.items', { session_id: SESSION })
+  assert.deepEqual(restored.items.map((item) => item.text), ['Run the workflow.', 'Workflow started.'])
 
   await chunk('Workflow finished.')
   const complete = [userStep(0, 'Run the workflow.'), { step_index: 1, type: 'SYSTEM_MESSAGE', content: 'Progress update.' },
@@ -869,9 +973,13 @@ test('a native planner completion at the same index replaces watched content', a
   const history = node.last('session.items').history
   const complete = [old[0], { ...pending, content: 'Review complete.' }]
   transcripts(directory, complete, complete)
-  await until('same-index completion is pushed', () => node.last('session.items')?.items.some((item) => item.text === 'Review complete.'))
-  assert.equal(node.last('session.items').to_seq, 2)
-  assert.notEqual(node.last('session.items').history, history)
+  await until('same-index rewrite resets the watched window', () => {
+    const batch = node.last('session.items')
+    return batch?.history !== history && batch.items?.length === 0 && batch.from_seq === batch.to_seq
+  })
+  const page = await node.peer.call('session.items', { session_id: SESSION })
+  assert.equal(page.to_seq, 2)
+  assert.equal(page.items.find((item) => item.kind === 'text' && item.role === 'assistant')?.text, 'Review complete.')
 })
 
 test('normal AGY pages recover the complete native reply through the same source as full items', async (t) => {
@@ -892,9 +1000,9 @@ test('normal AGY pages recover the complete native reply through the same source
 
 test('live AGY items apply Persona page limits to the complete native reply', async (t) => {
   const { node, directory } = await fixture(t)
-  const complete = '## Report\n' + 'A detailed report row.\n'.repeat(2000) + 'Literal example: <truncated 7 bytes>.'
+  const complete = '## Report\n' + 'A detailed report row.\n'.repeat(2500) + 'Literal example: <truncated 7 bytes>.'
   transcripts(directory,
-    [userStep(0, 'Read the report.'), { ...replyStep(1, '## Report\n<truncated 40000 bytes>\nEnd.'), truncated_fields: ['content'] }],
+    [userStep(0, 'Read the report.'), { ...replyStep(1, '## Report\n<truncated 56000 bytes>\nEnd.'), truncated_fields: ['content'] }],
     [userStep(0, 'Read the report.'), replyStep(1, complete)])
   await until('the reply is pushed', () => node.last('session.items')?.to_seq === 2)
   const reply = node.last('session.items').items.find((item) => item.role === 'assistant' && item.kind === 'text')
@@ -944,9 +1052,13 @@ test('owned ACP turns publish the user prompt, working state and live tool steps
   })
 
   const exported = [userStep(0, 'Inspect the repository.'), replyStep(1, 'Inspection complete.')]
+  const liveHistory = node.last('session.items')?.history || liveInitial.history
   transcripts(directory, exported, exported)
   update({ end: true })
-  await until('native export replaces live steps', () => node.last('session.items')?.items?.some((it) => it.role === 'assistant' && it.text === 'Inspection complete.'))
+  await until('native export resets the replaced live steps', () => {
+    const batch = node.last('session.items')
+    return batch?.history !== liveHistory && batch.items?.length === 0 && batch.from_seq === batch.to_seq
+  })
   const finalPage = await node.peer.call('session.items', { session_id: SESSION })
   assert.equal(finalPage.items[0].client_msg_id, 'msg-1')
   assert.equal(finalPage.items.at(-1).text, 'Inspection complete.')
@@ -1064,9 +1176,11 @@ test('live thinking chunks, parallel tool updates and settling keep history stab
     const latest = node.last('session.items')
     return latest && latest.history !== liveHistory && latest.to_seq === 6
   })
-  assert.equal(node.last('session.items').from_seq, 0)
-  assert.equal(node.last('session.items').items.filter((it) => it.kind !== 'turn_duration').at(-1).text, 'Fixed cleanly.')
-  assert.equal(node.last('session.items').items.at(-1).kind, 'turn_duration')
+  assert.deepEqual(node.last('session.items').items, [])
+  assert.equal(node.last('session.items').from_seq, node.last('session.items').to_seq)
+  const flushedPage = await node.peer.call('session.items', { session_id: SESSION })
+  assert.equal(flushedPage.items.filter((it) => it.kind !== 'turn_duration').at(-1).text, 'Fixed cleanly.')
+  assert.equal(flushedPage.items.at(-1).kind, 'turn_duration')
 })
 
 test('trailing thinking chunks arriving right before turn completion are not dropped on settle (#11129)', { timeout: 20_000 }, async (t) => {
@@ -1098,7 +1212,7 @@ test('trailing thinking chunks arriving right before turn completion are not dro
   assert.equal(page.items.find((it) => it.id === thoughtItem.id)?.text, 'First half + second half.')
 })
 
-test('main chat sends append under the same history; each native export changes it once (#12014)', { timeout: 25_000 }, async (t) => {
+test('main chat sends and equivalent native exports keep one history (#12014)', { timeout: 25_000 }, async (t) => {
   const { node, directory, update, chunk, promptCount } = await fixture(t, {}, { assistant: true })
   let exported = [userStep(0, 'Old prompt.'), replyStep(1, 'Old answer.')]
   transcripts(directory, exported, exported)
@@ -1125,15 +1239,24 @@ test('main chat sends append under the same history; each native export changes 
       assert.ok(batch.from_seq > 0)
     }
 
-    exported = [...exported, userStep(exported.length, `Request ${n}.`), replyStep(exported.length + 1, `Reply ${n}.`)]
+    const live = await node.peer.call('session.items', { session_id: SESSION })
+    const liveUser = live.items.find((item) => item.role === 'user' && item.text === `Request ${n}.`)
+    const liveReply = live.items.find((item) => item.role === 'assistant' && item.text === `Reply ${n}.`)
+    const exportBatchCount = node.all('session.items').length
+    exported = [...exported,
+      { ...userStep(exported.length, `Request ${n}.`), created_at: liveUser.ts },
+      { ...replyStep(exported.length + 1, `Reply ${n}.`), created_at: liveReply.ts }]
     transcripts(directory, exported, exported)
-    await until('the native export replaces the projected turn', () => node.last('session.items')?.history !== idle.history)
-    await new Promise((resolve) => setTimeout(resolve, 600))
-    const changes = node.all('session.items').slice(pushed).filter((batch) => batch.history !== idle.history)
-    assert.equal(new Set(changes.map((batch) => batch.history)).size, 1, 'one history change per turn')
-    assert.equal(changes[0].from_seq, 0)
-    assert.deepEqual(changes[0].items.filter((item) => item.kind === 'text').map((item) => item.text),
+    await until('equivalent export reaches the watcher', () => node.all('session.items').slice(exportBatchCount)
+      .some((batch) => batch.history === idle.history && batch.update === true && batch.items.some((item) => item.id === liveReply.id)))
+    const settled = await node.peer.call('session.items', { session_id: SESSION })
+    assert.equal(settled.history, idle.history, 'an equivalent export keeps the live history')
+    assert.deepEqual(settled.items.filter((item) => item.kind === 'text').map((item) => item.text),
       exported.map((step) => step.content))
+    for (const batch of node.all('session.items').slice(pushed)) {
+      assert.equal(batch.history, idle.history)
+      assert.notEqual(batch.from_seq, 0, 'the equivalent export must not replay history')
+    }
   }
 })
 
@@ -1241,7 +1364,9 @@ for (const secondReply of ['Second answer.', 'First answer.']) {
     update({ end: true })
     await promptCount(2)
     await chunk(secondReply)
+    const liveText = (await node.peer.call('session.items', { session_id: SESSION })).items.filter((item) => item.kind === 'text')
     const first = [userStep(0, 'First.'), replyStep(1, 'First answer.')]
+      .map((step, index) => ({ ...step, created_at: liveText[index].ts }))
     transcripts(directory, first, first)
     update({ end: true })
     await until('second turn settled', () => node.last('session.delta')?.text === '')
@@ -1250,18 +1375,28 @@ for (const secondReply of ['Second answer.', 'First answer.']) {
       ['First.', 'First answer.', 'Second.', secondReply])
     assert.equal(page.history, idle.history, 'a send behind an unexported turn appends too (#12014)')
     for (const batch of node.all('session.items')) assert.equal(batch.history, idle.history)
+    const settledText = page.items.filter((item) => item.kind === 'text')
     const full = [...first, userStep(2, 'Second.'), replyStep(3, secondReply)]
+      .map((step, index) => index < first.length ? step : { ...step, created_at: settledText[index].ts })
+    const exportBatchCount = node.all('session.items').length
     transcripts(directory, full, full)
-    await until('second export replaces pending', () => node.last('session.items') && node.last('session.items').history !== page.history)
-    const pushedItems = node.last('session.items').items
-    assert.equal(pushedItems.filter((item) => item.kind !== 'turn_duration').at(-1).text, secondReply)
-    assert.equal(pushedItems.at(-1).kind, 'turn_duration')
+    await until('successor export reaches the watcher', () => node.all('session.items').slice(exportBatchCount)
+      .some((batch) => batch.history === page.history && batch.update === true && batch.items.some((item) => item.id === settledText.at(-1).id)))
+    const settled = await node.peer.call('session.items', { session_id: SESSION })
+    assert.equal(settled.history, page.history)
+    assert.deepEqual(settled.items.filter((item) => item.kind === 'text').map((item) => item.text),
+      full.map((step) => step.content))
+    assert.equal(settled.items.at(-1).kind, 'turn_duration')
+    for (const batch of node.all('session.items').slice(exportBatchCount)) {
+      assert.equal(batch.history, page.history)
+      assert.notEqual(batch.from_seq, 0)
+    }
   })
 }
 
 
 for (const externalReply of [false, true]) {
-  test(`a native successor supersedes pending live history (reply: ${externalReply})`, async (t) => {
+  test(`a native successor appends to equivalent pending live history (reply: ${externalReply})`, async (t) => {
     const { node, directory, update, chunk, promptCount } = await fixture(t)
     await node.peer.call('session.send', { session_id: SESSION, text: 'First.' })
     await promptCount(1)
@@ -1269,11 +1404,19 @@ for (const externalReply of [false, true]) {
     update({ end: true })
     await until('first reply settled', () => node.last('session.delta')?.text === '')
     const pending = await node.peer.call('session.items', { session_id: SESSION })
-    const steps = [userStep(0, 'First.'), replyStep(1, 'First answer.'), userStep(2, 'External question.')]
+    const pendingText = pending.items.filter((item) => item.kind === 'text')
+    const steps = [
+      { ...userStep(0, 'First.'), created_at: pendingText[0].ts },
+      { ...replyStep(1, 'First answer.'), created_at: pendingText[1].ts },
+      userStep(2, 'External question.'),
+    ]
     if (externalReply) steps.push(replyStep(3, 'External answer.'))
+    const exportBatchCount = node.all('session.items').length
     transcripts(directory, steps, steps)
+    await until('native successor reaches the watcher', () => node.all('session.items').slice(exportBatchCount)
+      .some((batch) => batch.history === pending.history && batch.to_seq === steps.length && batch.items.some((item) => item.text === 'External question.')))
     const page = await node.peer.call('session.items', { session_id: SESSION })
-    assert.notEqual(page.history, pending.history)
+    assert.equal(page.history, pending.history)
     assert.deepEqual(page.items.filter((item) => item.kind !== 'turn_duration').map((item) => item.text), steps.map((step) => step.content))
   })
 }

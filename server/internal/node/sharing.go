@@ -3,12 +3,31 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
+
+func creationFailureReason(err error) string {
+	if err == nil {
+		return ""
+	}
+	var re *rpc.Error
+	code := ""
+	if errors.As(err, &re) {
+		code = re.Code
+	}
+	return devicewire.ClassifyCreationFailureCode(
+		code,
+		errors.Is(err, context.DeadlineExceeded),
+		errors.Is(err, context.Canceled),
+		errors.Is(err, rpc.ErrClosed) || errors.Is(err, rpc.ErrDropped),
+	)
+}
 
 // creationResult covers synchronous terminal, async registration, launcher
 // runtimes and engine runtimes. Resume never establishes new ownership.
@@ -34,7 +53,7 @@ func (n *Node) creationResult(s *proto.Session, err error, resume, creation, inc
 				result = "receipt_not_requested"
 			}
 		}
-		devicewire.ShareCreationLog(n.logf, id, "node_receipt", result)
+		devicewire.ShareCreationLogWithReason(n.logf, id, "node_receipt", result, creationFailureReason(err))
 		return out, err
 	}
 	state, ok := n.state.get(s.SessionID)
@@ -64,12 +83,13 @@ func (n *Node) shareProjection(ctx context.Context, params json.RawMessage) (dev
 	deny := func(reason string) (devicewire.ShareProjection, error) {
 		return devicewire.ShareProjection{Reason: reason, Messages: []devicewire.ShareProjectionMessage{}}, nil
 	}
-	_, codex := n.codexSource(p.SessionID)
-	runtimeTranscript := n.runtimes.transcriptOf(p.SessionID)
-	if p.Incarnation == "" || (!validID(p.SessionID) && !codex && runtimeTranscript == "") {
+	sessionID := string(p.SessionID)
+	_, codex := n.codexSource(sessionID)
+	runtimeTranscript := n.runtimes.transcriptOf(sessionID)
+	if p.Incarnation == "" || (!validID(sessionID) && !codex && runtimeTranscript == "") {
 		return deny("source_unsupported")
 	}
-	if state, ok := n.state.get(p.SessionID); ok && state.Incarnation != "" {
+	if state, ok := n.state.get(sessionID); ok && state.Incarnation != "" {
 		if p.Inspect {
 			p.Incarnation = state.Incarnation
 		} else if state.Incarnation != p.Incarnation {
@@ -78,7 +98,7 @@ func (n *Node) shareProjection(ctx context.Context, params json.RawMessage) (dev
 	}
 	// Runtime-native Claude transcripts use the same complete schema-backed
 	// source. Runtime Item streams alone have no complete checkpoint contract.
-	path := n.transcriptPath(p.SessionID)
+	path := n.transcriptPath(sessionID)
 	if path == "" {
 		return deny("source_incomplete")
 	}

@@ -1,8 +1,22 @@
 // HTTP client, scoped snapshot cache, and pure helpers for the Task Workspace module
 // (/api/v1/modules/task-workspace/*, #19908 P4-6). Kept inside src/modules/task-workspace so
 // zero bytes ship on the first screen or while the module is off.
-import { api, ApiError, credentialOwner, enc, onCredentialChange } from "../../lib/api";
+import type { TaskSummary } from "../../features/tasks";
+import { api, ApiError, credentialOwner, enc, onCredentialChange, pastHub } from "../../lib/api";
 import { currentHeaders, MANAGER_HEADER } from "../../lib/manager-choice";
+import {
+  BUILTIN_REPOSITORY_PROVIDERS,
+  InvalidRepositoryReply,
+  repositoryRequestOptions,
+  validRepositoryBinding,
+  type RepositoryBinding,
+  type RepositoryCatalog,
+  type RepositoryPreview,
+  type RepositoryProvider,
+  type RepositoryRequestContext,
+  type RepositorySaveInput,
+} from "../../lib/task-repositories";
+import type { TodosV2DigestWindowMinutes } from "../../lib/types";
 import type {
   TodoBoardCounts,
   TodoBoardEntry,
@@ -10,6 +24,9 @@ import type {
   TodoBoardSectionKey,
   TodoChildSummary,
 } from "../../lib/todo-board-wire";
+import type { WorkspaceRules, WorkspaceRulesPatch } from "../../lib/workspace-naming";
+import type { DirectionNotesDeps, DirectionNotesEntry } from "../../views/settings/DirectionNotes";
+import type { RepositoriesTransport } from "../../views/settings/Repositories";
 
 const PREFIX = "/modules/task-workspace";
 
@@ -19,6 +36,7 @@ export interface WorkspaceBoardQuery {
   manager?: string;
   direction?: string;
   repository?: string;
+  includeOpenChildren?: boolean;
   stale?: boolean;
   staleHours?: number;
   signal?: AbortSignal;
@@ -56,6 +74,8 @@ export interface WorkspaceHierarchyLink {
 
 export interface WorkspaceHierarchy extends WorkspaceHierarchyLink {
   children: string[];
+  parent?: TaskSummary;
+  child_items?: TaskSummary[];
 }
 
 export type WorkspaceDecisionCauseKind =
@@ -462,8 +482,10 @@ export async function fetchWorkspaceBoard(opts: WorkspaceBoardQuery = {}): Promi
   const query: Record<string, string> = {};
   const dir = opts.direction?.trim();
   const repo = opts.repository?.trim();
+  const includeOpenChildren = opts.includeOpenChildren ?? true;
   if (dir) query.direction = dir;
   if (repo) query.repository = repo;
+  if (includeOpenChildren) query.include_open_children = "true";
   if (opts.stale) {
     query.stale = "true";
     if (opts.staleHours !== undefined && Number.isFinite(opts.staleHours) && opts.staleHours > 0) {
@@ -479,7 +501,7 @@ export async function fetchWorkspaceBoard(opts: WorkspaceBoardQuery = {}): Promi
   });
   const board = normalizeBoard(raw);
   const owner = opts.owner ?? credentialOwner();
-  if (!dir && !repo && !opts.stale && owner === credentialOwner()) {
+  if (!dir && !repo && !opts.stale && includeOpenChildren && owner === credentialOwner()) {
     mergeSnapshot(owner, opts.manager, { board });
   }
   return board;
@@ -544,6 +566,8 @@ export async function fetchWorkspaceHierarchy(
     task_id: res.task_id || taskId,
     part_of: res.part_of || "",
     children: Array.isArray(res.children) ? res.children : [],
+    ...(res.parent && typeof res.parent === "object" ? { parent: res.parent } : {}),
+    ...(Array.isArray(res.child_items) ? { child_items: res.child_items } : {}),
   };
 }
 
@@ -980,6 +1004,149 @@ export function buildRepositoryOptions(
   return [...byId.values()].sort((a, b) => a.label.localeCompare(b.label));
 }
 
+/**
+ * Projects a full workspace board down to a single direction scope for the right-hand
+ * Direction Workspace Canvas without removing sibling directions from the left rail tree.
+ */
+export function scopeBoardToDirection(
+  board: TodoBoardProjection | null | undefined,
+  directionId: string,
+): TodoBoardProjection | null {
+  if (!board) return null;
+  const dir = directionId.trim();
+  if (!dir) return board;
+
+  const matchedGroup = board.direction_groups.find((g) => g.direction_id?.trim() === dir);
+  const scopedIds = new Set<string>(matchedGroup?.todo_ids ?? []);
+
+  const closedKeys = new Set<string>(["done", "cancelled"]);
+  let openTotal = 0;
+  const countByKey = new Map<string, number>();
+
+  const status_groups = board.status_groups.map((group) => {
+    const entries = group.entries.filter((entry) => scopedIds.has(entry.todo_id));
+    let totalCount = entries.length;
+    if (group.key === "done" && matchedGroup) {
+      totalCount = Math.max(entries.length, matchedGroup.counts.done);
+    }
+    countByKey.set(group.key, totalCount);
+    if (!closedKeys.has(group.key)) {
+      openTotal += totalCount;
+    }
+    return {
+      ...group,
+      total_count: totalCount,
+      visible_count: entries.length,
+      entries,
+    };
+  });
+
+  const direction_groups = matchedGroup ? [matchedGroup] : [];
+  const project_groups = (board.project_groups ?? []).filter(
+    (pg) => pg.direction_id?.trim() === dir || pg.todo_ids.some((tid) => scopedIds.has(tid)),
+  );
+  const pending_decisions = (board.pending_decisions ?? []).filter((item) => scopedIds.has(item.todo_id));
+
+  const needsYou = matchedGroup ? matchedGroup.counts.needs_you : (countByKey.get("needs_you") ?? 0);
+  const inProgress = matchedGroup ? matchedGroup.counts.in_progress : (countByKey.get("in_progress") ?? 0);
+  const pendingReview = matchedGroup ? matchedGroup.counts.pending_review : (countByKey.get("pending_review") ?? 0);
+  const waiting = matchedGroup ? matchedGroup.counts.waiting : (countByKey.get("waiting") ?? 0);
+  const done = matchedGroup ? matchedGroup.counts.done : (countByKey.get("done") ?? 0);
+  const minOpen = needsYou + inProgress + pendingReview + waiting;
+
+  return {
+    ...board,
+    status_groups,
+    direction_groups,
+    project_groups,
+    pending_decisions,
+    counts: {
+      needs_you: needsYou,
+      can_wait: countByKey.get("can_wait") ?? 0,
+      in_progress: inProgress,
+      pending_review: pendingReview,
+      waiting,
+      todo: countByKey.get("todo") ?? 0,
+      someday: countByKey.get("someday") ?? 0,
+      done,
+      cancelled: countByKey.get("cancelled") ?? 0,
+      open_total: Math.max(openTotal, minOpen),
+    },
+  };
+}
+
+/**
+ * Collects the set of task IDs belonging to a selected direction scope (`null` when viewing the
+ * global workspace). Combines `direction_groups` from both the active filtered board and the
+ * cached unfiltered board, plus visible status-group entries of the direction-filtered board.
+ */
+export function collectDirectionScopedTaskIds(
+  directionId: string,
+  board: TodoBoardProjection | null | undefined,
+  unfilteredBoard?: TodoBoardProjection | null,
+): ReadonlySet<string> | null {
+  const dir = directionId.trim();
+  if (!dir) return null;
+  const ids = new Set<string>();
+  const addFromBoard = (source: TodoBoardProjection | null | undefined) => {
+    if (!source) return;
+    for (const dg of source.direction_groups ?? []) {
+      if (dg.direction_id?.trim() === dir) {
+        for (const tid of dg.todo_ids ?? []) ids.add(tid);
+      }
+    }
+  };
+  addFromBoard(unfilteredBoard);
+  addFromBoard(board);
+  return ids;
+}
+
+/** Filters pending decision groups to tasks inside the active direction scope. */
+export function filterDecisionGroupsByTasks(
+  data: WorkspaceDecisionGroups,
+  scopedTaskIds: ReadonlySet<string> | null | undefined,
+): WorkspaceDecisionGroups {
+  if (!scopedTaskIds) return data;
+  const groups: WorkspaceDecisionGroup[] = [];
+  let totalPending = 0;
+  for (const group of data.groups) {
+    const items = group.items.filter((item) => scopedTaskIds.has(item.task_id));
+    if (items.length === 0) continue;
+    groups.push({ ...group, items, count: items.length });
+    totalPending += items.length;
+  }
+  return { groups, total_pending: totalPending };
+}
+
+/** Filters active write-scope conflicts to pairs touching at least one task in the active scope. */
+export function filterWriteConflictsByTasks(
+  conflicts: readonly WorkspaceWriteConflict[],
+  scopedTaskIds: ReadonlySet<string> | null | undefined,
+): WorkspaceWriteConflict[] {
+  if (!scopedTaskIds) return [...conflicts];
+  return conflicts.filter((c) => scopedTaskIds.has(c.task_a) || scopedTaskIds.has(c.task_b));
+}
+
+/** Filters the read-only merge train snapshot to pull requests belonging to tasks in the active scope. */
+export function filterMergeTrainByTasks(
+  snapshot: WorkspaceMergeTrainSnapshot,
+  scopedTaskIds: ReadonlySet<string> | null | undefined,
+): WorkspaceMergeTrainSnapshot {
+  if (!scopedTaskIds) return snapshot;
+  const repos: WorkspaceMergeTrainRepoQueue[] = [];
+  for (const repo of snapshot.repos) {
+    const head = repo.head && scopedTaskIds.has(repo.head.todo_id) ? repo.head : undefined;
+    const queue = repo.queue.filter((item) => scopedTaskIds.has(item.todo_id));
+    if (!head && queue.length === 0) continue;
+    repos.push({ repo_key: repo.repo_key, ...(head ? { head } : {}), queue });
+  }
+  const byTodo: Record<string, WorkspaceMergeTrainTodoBadge> = {};
+  for (const [tid, badge] of Object.entries(snapshot.by_todo)) {
+    if (scopedTaskIds.has(tid)) byTodo[tid] = badge;
+  }
+  return { repos, by_todo: byTodo };
+}
+
 /** Extracts lightweight workspace metadata for a single task from the board projection and catalogs. */
 export function resolveTaskWorkspaceContext(
   taskId: string,
@@ -1047,5 +1214,245 @@ export function resolveTaskWorkspaceContext(
     ...(matchedEntry?.parent_title ? { parentTitle: matchedEntry.parent_title } : {}),
     ...(matchedEntry?.child_summary && matchedEntry.child_summary.total > 0 ? { childSummary: matchedEntry.child_summary } : {}),
     foldedCount: matchedEntry?.folded_count ?? 0,
+  };
+}
+
+// ── P4-8 Workspace Settings configuration clients ─────────────────────────────
+
+export type WorkspaceTaskPreference = "prefer-existing" | "prefer-new";
+
+export interface WorkspaceProfile {
+  manager: string;
+  workspace_rules?: WorkspaceRules;
+  effective_workspace_rules?: WorkspaceRules;
+  system_defaults?: WorkspaceRules;
+  workspace_naming_version?: string;
+  task_workspace_preference?: WorkspaceTaskPreference;
+}
+
+export interface WorkspaceProfileEdit {
+  workspace_rules?: WorkspaceRulesPatch;
+  task_workspace_preference?: WorkspaceTaskPreference;
+}
+
+export interface WorkspaceAttentionPrefs {
+  manager: string;
+  digest_window_minutes: TodosV2DigestWindowMinutes;
+}
+
+export interface WorkspaceDirectionConfig extends WorkspaceDirectionItem {
+  notes?: string;
+  notes_at?: string;
+}
+
+export async function fetchWorkspaceProfile(
+  opts: WorkspaceRequestOptions = {},
+): Promise<WorkspaceProfile> {
+  return api<WorkspaceProfile>(`${PREFIX}/workspace-profiles`, {
+    headers: managerHeaders(opts.manager),
+    signal: opts.signal,
+    dedupe: false,
+    isAuthContextCurrent: authFence(opts.owner),
+  });
+}
+
+export async function updateWorkspaceProfile(
+  edit: WorkspaceProfileEdit,
+  opts: WorkspaceRequestOptions = {},
+): Promise<WorkspaceProfile> {
+  return api<WorkspaceProfile>(`${PREFIX}/workspace-profiles`, {
+    method: "PUT",
+    json: edit,
+    headers: managerHeaders(opts.manager),
+    signal: opts.signal,
+    isAuthContextCurrent: authFence(opts.owner),
+  });
+}
+
+export async function fetchWorkspaceAttentionPrefs(
+  opts: WorkspaceRequestOptions = {},
+): Promise<WorkspaceAttentionPrefs> {
+  return api<WorkspaceAttentionPrefs>(`${PREFIX}/attention-prefs`, {
+    headers: managerHeaders(opts.manager),
+    signal: opts.signal,
+    dedupe: false,
+    isAuthContextCurrent: authFence(opts.owner),
+  });
+}
+
+export async function saveWorkspaceAttentionPrefs(
+  minutes: TodosV2DigestWindowMinutes,
+  opts: WorkspaceRequestOptions = {},
+): Promise<WorkspaceAttentionPrefs> {
+  return api<WorkspaceAttentionPrefs>(`${PREFIX}/attention-prefs`, {
+    method: "PUT",
+    json: { digest_window_minutes: minutes },
+    headers: managerHeaders(opts.manager),
+    signal: opts.signal,
+    isAuthContextCurrent: authFence(opts.owner),
+  });
+}
+
+/**
+ * DirectionNotes transport backed by `/api/v1/modules/task-workspace/directions*`.
+ * Tracks each direction's latest `notes_at` revision for optimistic concurrency on PUT.
+ */
+export function workspaceDirectionNotesDeps(manager: string, owner?: string): DirectionNotesDeps {
+  const notesAtById = new Map<string, string | null>();
+  return {
+    list: async (): Promise<DirectionNotesEntry[]> => {
+      const res = await api<{ manager?: string; directions?: WorkspaceDirectionConfig[] }>(`${PREFIX}/directions`, {
+        headers: managerHeaders(manager),
+        dedupe: false,
+        isAuthContextCurrent: authFence(owner),
+      });
+      if (res.manager && res.manager !== manager) {
+        throw new Error("Direction list returned another assistant");
+      }
+      const list = Array.isArray(res.directions) ? res.directions : [];
+      notesAtById.clear();
+      return list.map((d) => {
+        notesAtById.set(d.id, d.notes_at ?? null);
+        return {
+          id: d.id,
+          name: d.name,
+          title: d.title,
+          project: d.project,
+          ended: Boolean(d.ended_at),
+          notes: d.notes,
+          notes_at: d.notes_at,
+        };
+      });
+    },
+    save: async (id: string, notes: string): Promise<string> => {
+      const expectedAt = notesAtById.get(id);
+      const res = await api<{ notes?: string; notes_at?: string }>(`${PREFIX}/directions/${enc(id)}/notes`, {
+        method: "PUT",
+        json: expectedAt ? { notes, notes_at: expectedAt } : { notes },
+        headers: managerHeaders(manager),
+        isAuthContextCurrent: authFence(owner),
+      });
+      notesAtById.set(id, res.notes_at ?? null);
+      return res.notes ?? "";
+    },
+  };
+}
+
+function isSafeRevision(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function validProviderRow(value: unknown): value is RepositoryProvider {
+  if (!value || typeof value !== "object") return false;
+  const p = value as Partial<RepositoryProvider>;
+  return typeof p.id === "string" && p.id.length > 0
+    && typeof p.name === "string" && p.name.length > 0
+    && typeof p.builtin === "boolean"
+    && Array.isArray(p.hosts) && p.hosts.every((h) => typeof h === "string")
+    && (p.state === "available" || p.state === "off");
+}
+
+/**
+ * Repositories CRUD transport backed by `/api/v1/modules/task-workspace/repositories*`,
+ * adapting the module's flattened preview response and receipt-only delete response to
+ * match `Repositories`'s expected contracts.
+ */
+export function createWorkspaceRepositoriesTransport(): RepositoriesTransport {
+  const repoPrefix = `${PREFIX}/repositories`;
+  return {
+    loadCatalog: async (context: RepositoryRequestContext): Promise<RepositoryCatalog> => {
+      const result = await api<RepositoryCatalog>(repoPrefix, repositoryRequestOptions(context));
+      if (!context.isCurrent() || result?.manager !== context.manager || !isSafeRevision(result.catalog_revision)
+        || !Array.isArray(result.repositories)
+        || !result.repositories.every((r) => validRepositoryBinding(r, true))) {
+        throw new InvalidRepositoryReply("Invalid workspace repository catalog response");
+      }
+      return {
+        ...result,
+        supports_repository_references: result.supports_repository_references ?? true,
+      };
+    },
+    loadProviders: async (context: RepositoryRequestContext): Promise<readonly RepositoryProvider[]> => {
+      let result: { manager?: string; providers?: RepositoryProvider[] };
+      try {
+        result = await api<typeof result>(`${repoPrefix}/providers`, repositoryRequestOptions(context));
+      } catch (failure) {
+        if (failure instanceof ApiError && failure.status === 404 && context.isCurrent()) {
+          return BUILTIN_REPOSITORY_PROVIDERS;
+        }
+        throw failure;
+      }
+      if (!context.isCurrent() || result.manager !== context.manager || !Array.isArray(result.providers)
+        || !result.providers.every(validProviderRow)) {
+        throw new Error("Invalid workspace repository providers response");
+      }
+      return result.providers;
+    },
+    preview: async (context: RepositoryRequestContext, input: RepositorySaveInput, signal?: AbortSignal): Promise<RepositoryPreview> => {
+      const result = await api<{ manager?: string; repository?: RepositoryBinding }>(`${repoPrefix}/preview`, {
+        ...repositoryRequestOptions(context),
+        method: "POST",
+        json: input,
+        timeout: pastHub(8_000),
+        signal,
+      });
+      const repo = result?.repository;
+      if (!context.isCurrent() || result?.manager !== context.manager || !repo
+        || typeof repo.provider !== "string" || typeof repo.instance_url !== "string"
+        || typeof repo.path !== "string" || typeof repo.canonical_url !== "string") {
+        throw new InvalidRepositoryReply("Invalid workspace repository preview");
+      }
+      const identity = {
+        provider: repo.provider,
+        instance_url: repo.instance_url,
+        path: repo.path,
+        canonical_url: repo.canonical_url,
+      };
+      if (input.save_mode === "reference" && (identity.provider !== "reference" || typeof repo.name !== "string" || !repo.name.trim())) {
+        throw new InvalidRepositoryReply("Invalid workspace reference preview");
+      }
+      return {
+        identity,
+        name: repo.name,
+        provider_name: repo.provider_name,
+        agent_check_url: repo.agent_check_url,
+      };
+    },
+    save: async (context: RepositoryRequestContext, input: RepositorySaveInput, id?: string): Promise<RepositoryBinding> => {
+      const path = id ? `${repoPrefix}/${enc(id)}` : repoPrefix;
+      const result = await api<{ manager?: string; repository?: RepositoryBinding }>(path, {
+        ...repositoryRequestOptions(context),
+        method: id ? "PUT" : "POST",
+        json: input,
+        timeout: pastHub(8_000),
+      });
+      const reference = input.save_mode === "reference";
+      if (!context.isCurrent() || result?.manager !== context.manager || !validRepositoryBinding(result.repository, true)
+        || (id && result.repository.id !== id) || (reference && result.repository.provider !== "reference")) {
+        throw new InvalidRepositoryReply("Invalid saved workspace repository");
+      }
+      return result.repository;
+    },
+    unbind: async (context: RepositoryRequestContext, id: string): Promise<{ receipt?: string }> => {
+      const result = await api<{ receipt?: string }>(`${repoPrefix}/${enc(id)}`, {
+        ...repositoryRequestOptions(context),
+        method: "DELETE",
+        timeout: pastHub(8_000),
+      });
+      if (!context.isCurrent()) throw new Error("The editor connection changed");
+      return { receipt: result?.receipt };
+    },
+    restore: async (context: RepositoryRequestContext, id: string, receipt: string): Promise<{ repository?: RepositoryBinding }> => {
+      const result = await api<{ manager?: string; repository?: RepositoryBinding }>(`${repoPrefix}/${enc(id)}/restore`, {
+        ...repositoryRequestOptions(context),
+        method: "POST",
+        json: { receipt },
+        timeout: pastHub(8_000),
+      });
+      if (!context.isCurrent() || result?.manager !== context.manager) {
+        throw new InvalidRepositoryReply("Invalid restored workspace repository");
+      }
+      return { repository: result.repository };
+    },
   };
 }

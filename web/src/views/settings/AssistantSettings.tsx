@@ -3,6 +3,7 @@
 // ("About me" = `notes`, saved on "Save" or when leaving; "Memory" = the memories you can read, edit or delete), and where
 // it runs (read-only here). Its model is Settings › Models › Main chat, not here (#1291).
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { moduleOn, useModuleStates } from "../../core/module-host";
 import { t } from "../../i18n";
 import { BASE } from "../../lib/base";
 import { settingsHref } from "./nav";
@@ -25,7 +26,8 @@ import { momentLabel, upcoming, type Task } from "../../lib/routines";
 import { refreshAssistant, useStore } from "../../lib/store";
 import { Button, cx, Loading, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
-import { Disclosure, Group, Pill, Row, settingsInputClass, Switch } from "../settings/SettingsParts";
+import { Disclosure, Group, Pill, Row, settingsFieldClass, settingsInputClass, Switch } from "../settings/SettingsParts";
+import { MeetingGlossaryRow, MeetingServiceRow } from "./MeetingTranscriptionRows";
 import { SettingsChapter } from "./SettingsToc";
 import { SkillsGroup } from "./Skills";
 import { lazyPage } from "../../lib/lazy-page";
@@ -84,6 +86,11 @@ interface AssistantState extends AgentAutoNamingState {
   /** The role a meeting recording pre-selects (#2981, docs/assistant/meeting-minutes.md "Attendance fields"); only from a hub
    *  that attends meetings. */
   meeting_attendance_default?: string;
+  /** Which speech service transcribes meetings on the hub ("" Built-In) and the glossary it prefers (phase 5); only from
+   *  a hub that transcribes meetings (MeetingTranscriptionRows). */
+  meeting_transcription_extension?: string;
+  meeting_glossary?: string[];
+  meeting_transcription_ready?: boolean;
   /** How many days recordings stay (#3235), in effect; the phone drops its own older ones too. From a hub with
    *  `recording_audio_days` it is that value's old name. */
   recording_days?: number;
@@ -113,6 +120,8 @@ interface AssistantState extends AgentAutoNamingState {
   inbox_todo_forward?: boolean;
   /** Unified Integrations & Extensions Labs trial (#14802): off by default; unset from a hub before it. */
   integrations_v2?: boolean;
+  /** Modular Task Kernel Labs trial (#19908): off by default; unset from a hub before it. */
+  tasks_kernel?: boolean;
   /** "The main chat supervises its own tasks" (#4927, #5082, docs/assistant/unified-entry.md "Background supervisor"):
    *  off by default, which means the built-in background supervisor follows up the tasks no leader supervises; unset
    *  from a hub before it. */
@@ -176,7 +185,7 @@ const ADVANCED_AUTOMATION_ANCHORS = new Set([
   "advanced-automation", "main-supervises", "auto-supervision-mode", "supervision-triage",
   "delivery-gate", "orchestration-policy", "claude-interactive", "cache-keepalive", "work-guide",
 ]);
-const CACHE_KEEPALIVE_DEFAULTS = { cache_keepalive: true, cache_keepalive_minutes: 55, cache_keepalive_max: 24 } as const;
+const CACHE_KEEPALIVE_DEFAULTS = { cache_keepalive: false, cache_keepalive_minutes: 55, cache_keepalive_max: 24 } as const;
 const ROTATION_LIMITS = [
   { field: "idle_auto_rotate_minutes", max: 10080 },
   { field: "idle_auto_rotate_turns", max: 10000 },
@@ -208,10 +217,11 @@ export function AssistantSettings({ bare, manager, revealAnchor }: {
   revealAnchor?: string | null;
 } = {}) {
   const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner);
-  return <ConfigurationManager manager={manager}>{(target) => <AssistantSettingsForManager key={JSON.stringify([target, owner])} manager={target} owner={owner} bare={bare} revealAnchor={revealAnchor} />}</ConfigurationManager>;
+  return <ConfigurationManager manager={manager}>{(target) => <AssistantSettingsForManager key={JSON.stringify([target, owner])} manager={target} owner={owner} explicitManager={manager} bare={bare} revealAnchor={revealAnchor} />}</ConfigurationManager>;
 }
 
-function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { manager: string; owner: string; bare?: boolean; revealAnchor?: string | null }) {
+function AssistantSettingsForManager({ manager, owner, explicitManager, bare, revealAnchor }: { manager: string; owner: string; explicitManager?: string; bare?: boolean; revealAnchor?: string | null }) {
+  useModuleStates();
   const [outboundRevision, setOutboundRevision] = useState(0);
   const outboundChanged = useCallback(() => setOutboundRevision(n => n + 1), []);
   const [notesSaves] = useState(() => aboutMeSaves(manager, owner));
@@ -227,13 +237,32 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
   useEffect(() => {
     if (info && info.manager === manager && manager === defaultId && owner === credentialOwner()) applyAssistantDictationConfig(info);
   }, [info?.manager, info?.dictation_transcription_mode, info?.dictation_transcription_extension, info?.dictation_transcription_ready, manager, defaultId, owner]);
+  const transcriptionRows = typeof info?.dictation_transcription_mode === "string" || typeof info?.meeting_transcription_extension === "string";
   useEffect(() => {
-    if (typeof info?.dictation_transcription_mode !== "string") return;
+    if (!transcriptionRows) return;
     let live = true;
     void scopedApi<{ extensions?: HubExtension[] }>("/extensions").then(r => { if (live) setSpeechServices(r.extensions ?? []); }, () => { if (live) setSpeechServices([]); });
     return () => { live = false; };
   // The page remounts when its manager changes.
-  }, [info?.dictation_transcription_mode !== undefined]);
+  }, [transcriptionRows]);
+  const [meetingTxBusy, setMeetingTxBusy] = useState(false);
+  // the meeting transcription's service and glossary: the hub's answer is what shows (it trims and drops repeats)
+  const saveMeetingTranscription = async (patch: { meeting_transcription_extension?: string; meeting_glossary?: string[] }): Promise<boolean> => {
+    setMeetingTxBusy(true);
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: patch });
+      if (r.manager !== manager || (patch.meeting_transcription_extension !== undefined && r.meeting_transcription_extension !== patch.meeting_transcription_extension)) {
+        throw new Error(t("settings-assistantsettings.meeting_attendance_unconfirmed")); // "this meeting setting", as attendance's
+      }
+      setInfo((i) => i ? { ...i, meeting_transcription_extension: r.meeting_transcription_extension, meeting_glossary: r.meeting_glossary, meeting_transcription_ready: r.meeting_transcription_ready } : i);
+      return true;
+    } catch (e) {
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+      return false;
+    } finally {
+      setMeetingTxBusy(false);
+    }
+  };
   const setDictation = async (field: "dictation_transcription_mode" | "dictation_transcription_extension", value: string) => {
     setDictationBusy(true);
     try {
@@ -267,6 +296,18 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
   useEffect(() => {
     if (revealAnchor && ADVANCED_AUTOMATION_ANCHORS.has(revealAnchor)) setAdvancedOpen(true);
   }, [revealAnchor]);
+  const focusedPermissionsAnchor = useRef(false);
+  useEffect(() => {
+    if (revealAnchor !== "default-permissions") {
+      focusedPermissionsAnchor.current = false;
+      return;
+    }
+    if (!info || info.manager !== manager || focusedPermissionsAnchor.current) return;
+    const select = document.querySelector<HTMLSelectElement>('[data-settings-row="default-permissions"] select');
+    if (!select) return;
+    focusedPermissionsAnchor.current = true;
+    select.focus({ preventScroll: true });
+  }, [revealAnchor, info, manager]);
   const [startBusy, setStartBusy] = useState(false);
   const [permissionBusy, setPermissionBusy] = useState(false);
   const [readonlyBusy, setReadonlyBusy] = useState(false);
@@ -689,9 +730,10 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
 
   const hasMeetingsOrRecordings =
     typeof info?.dictation_transcription_mode === "string" || typeof info?.meeting_attendance_default === "string" ||
+    typeof info?.meeting_transcription_extension === "string" || Array.isArray(info?.meeting_glossary) ||
     (typeof info?.recording_text_days === "number" && typeof info.recording_audio_days === "number") ||
     typeof info?.recording_days === "number";
-  const cacheKeepaliveCustomized = info?.cache_keepalive === false ||
+  const cacheKeepaliveCustomized = info?.cache_keepalive === true ||
     (typeof info?.cache_keepalive_minutes === "number" && info.cache_keepalive_minutes !== CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_minutes) ||
     (typeof info?.cache_keepalive_max === "number" && info.cache_keepalive_max !== CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_max);
   const workGuideCustomized = info?.work_guide === false;
@@ -817,7 +859,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
         <Row label={t("settings-assistantsettings.workspace_preference")} hint={t("settings-assistantsettings.workspace_hint")} wrapHint stackOnNarrow anchor="workspace-preference">
           <select aria-label={t("settings-assistantsettings.workspace_preference")} value={info?.task_workspace_preference ?? "prefer-existing"}
             disabled={!info || info.manager !== manager || workspaceBusy}
-            className="w-full min-w-0 max-w-full rounded-control bg-field px-3 py-2 text-[13px] text-ink shadow-inset-field sm:w-auto [@media(pointer:coarse)]:min-h-11"
+            className={cx(settingsFieldClass, "w-full sm:w-auto")}
             onChange={(e) => void setWorkspacePreference(e.target.value as "prefer-existing" | "prefer-new")}>
             <option value="prefer-existing">{t("settings-assistantsettings.workspace_prefer_existing")}</option>
             <option value="prefer-new">{t("settings-assistantsettings.workspace_prefer_new")}</option>
@@ -826,7 +868,27 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
         <TaskTrust manager={manager} machineName={(id) => machines.find((machine) => machine.id === id)?.name || id} />
       </Group>
 
-      {info?.manager === manager && info.workspace_naming_version && (
+      {info?.tasks_kernel === true && moduleOn("task-workspace") ? (
+        <Group anchor="task-workspace-settings" title={t("settings-assistantsettings.task_workspace_moved_title")}>
+          <a
+            data-settings-row="task-workspace-moved"
+            data-task-workspace-moved=""
+            href={BASE + settingsHref("task-workspace", null, false, explicitManager)}
+            onClick={(e) => {
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+              e.preventDefault();
+              navigate(settingsHref("task-workspace", null, false, explicitManager));
+            }}
+            className="flex items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors hover:bg-hover pointer-coarse:min-h-11"
+          >
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-meta text-ink">{t("settings-assistantsettings.task_workspace_moved_label")}</div>
+              <div className="mt-0.5 text-submeta leading-snug text-ink-3">{t("settings-assistantsettings.task_workspace_moved_hint")}</div>
+            </div>
+            <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />
+          </a>
+        </Group>
+      ) : info?.manager === manager && info.workspace_naming_version && (
         <div data-settings-group="workspace-naming">
           <PageBoundary page="workspace-naming">
             <Suspense fallback={<Loading />}>
@@ -923,7 +985,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
                 <Row label={t("settings-assistantsettings.auto_supervision_mode")} hint={t("settings-assistantsettings.auto_supervision_mode_hint")} wrapHint stackOnNarrow anchor="auto-supervision-mode">
                   <select aria-label={t("settings-assistantsettings.auto_supervision_mode")} value={supervisionMode}
                     disabled={info.manager !== manager || supervisionBusy}
-                    className="min-w-0 max-w-full rounded-control bg-field px-3 py-2 text-meta text-ink shadow-inset-field pointer-coarse:min-h-11"
+                    className={settingsFieldClass}
                     onChange={(e) => void setSupervisionMode(e.target.value)}>
                     {!supervisionChoices.includes(supervisionMode) && <option value={supervisionMode} disabled>{supervisionMode}</option>}
                     {supervisionChoices.map((m) => <option key={m} value={m}>{t(`settings-assistantsettings.auto_supervision_mode_${m}`)}</option>)}
@@ -939,7 +1001,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
                 <Row label={t("settings-assistantsettings.delivery_gate")} hint={t("settings-assistantsettings.delivery_gate_hint")} wrapHint stackOnNarrow anchor="delivery-gate">
                   <select aria-label={t("settings-assistantsettings.delivery_gate")} value={info.delivery_gate}
                     disabled={info.manager !== manager || deliveryBusy}
-                    className="min-w-0 max-w-full rounded-control bg-field px-3 py-2 text-meta text-ink shadow-inset-field pointer-coarse:min-h-11"
+                    className={settingsFieldClass}
                     onChange={(e) => void setDeliveryGate(e.target.value)}>
                     {!(DELIVERY_GATES as readonly string[]).includes(info.delivery_gate) && <option value={info.delivery_gate} disabled>{info.delivery_gate}</option>}
                     {DELIVERY_GATES.map((gate) => <option key={gate} value={gate}>{t(`settings-assistantsettings.delivery_gate_${gate}`)}</option>)}
@@ -950,7 +1012,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
                 <Row label={t("settings-assistantsettings.orchestration_policy")} hint={t("settings-assistantsettings.orchestration_policy_hint")} wrapHint stackOnNarrow anchor="orchestration-policy">
                   <select aria-label={t("settings-assistantsettings.orchestration_policy")} value={info.orchestration_policy}
                     disabled={info.manager !== manager || orchestrationBusy}
-                    className="min-w-0 max-w-full rounded-control bg-field px-3 py-2 text-meta text-ink shadow-inset-field pointer-coarse:min-h-11"
+                    className={settingsFieldClass}
                     onChange={(e) => void setOrchestrationPolicy(e.target.value)}>
                     {!(ORCHESTRATION_POLICIES as readonly string[]).includes(info.orchestration_policy) && <option value={info.orchestration_policy} disabled>{info.orchestration_policy}</option>}
                     {ORCHESTRATION_POLICIES.map((policy) => <option key={policy} value={policy}>{t(`settings-assistantsettings.orchestration_policy_${policy}`)}</option>)}
@@ -964,7 +1026,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
               )}
               {cacheKeepaliveCustomized && (
                 <Row anchor="cache-keepalive" label={t("settings-assistantsettings.cache_keepalive")}
-                  hint={t("settings-assistantsettings.cache_keepalive_current", {
+                  hint={t("settings-assistantsettings.cache_keepalive_warning") + " " + t("settings-assistantsettings.cache_keepalive_current", {
                     state: t(info.cache_keepalive === false ? "settings-configuration.off" : "settings-configuration.on"),
                     minutes: info.cache_keepalive_minutes ?? CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_minutes,
                     max: info.cache_keepalive_max ?? CACHE_KEEPALIVE_DEFAULTS.cache_keepalive_max,
@@ -1011,7 +1073,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
       <Group title={t("settings-assistantsettings.default_permissions")} footer={t("settings-assistantsettings.default_permissions_hint")}>
         <Row label={t("settings-assistantsettings.default_permissions")} anchor="default-permissions">
           <select aria-label={t("settings-assistantsettings.default_permissions")} value={info?.default_permission_mode ?? ""} disabled={!info || info.manager !== manager || permissionBusy}
-            className="min-w-0 max-w-full rounded-control bg-field px-3 py-2 text-[13px] text-ink shadow-inset-field"
+            className={settingsFieldClass}
             onChange={(e) => void setPermission(e.target.value)}>
             <option value="" disabled>{t("settings-assistantsettings.default_permissions_unset")}</option>
             {PERMISSION_MODES.map((mode) => <option key={mode.id} value={mode.id}>{mode.title}</option>)}
@@ -1020,7 +1082,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
         <Row label={t("settings-assistantsettings.readonly_mode")} hint={t("settings-assistantsettings.readonly_mode_hint")} wrapHint stackOnNarrow anchor="readonly-mode">
           <select aria-label={t("settings-assistantsettings.readonly_mode")} value={info?.readonly_mode ?? "sandbox"}
             disabled={!info || info.manager !== manager || readonlyBusy}
-            className="min-w-0 max-w-full rounded-control bg-field px-3 py-2 text-meta text-ink shadow-inset-field pointer-coarse:min-h-11"
+            className={settingsFieldClass}
             onChange={(e) => void setReadonlyMode(e.target.value as "sandbox" | "prompt")}>
             <option value="sandbox">{t("settings-assistantsettings.readonly_mode_sandbox")}</option>
             <option value="prompt">{t("settings-assistantsettings.readonly_mode_prompt")}</option>
@@ -1083,13 +1145,25 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
             <Group anchor="meetings" title={t("settings-assistantsettings.meetings_title")} footer={t("settings-assistantsettings.meeting_attendance_footer")}>
               <Row label={t("settings-assistantsettings.meeting_attendance")}>
                 <select aria-label={t("settings-assistantsettings.meeting_attendance")} value={info.meeting_attendance_default} disabled={info.manager !== manager || meetingBusy}
-                  className="min-w-0 max-w-full rounded-control bg-field px-3 py-2 text-[13px] text-ink shadow-inset-field"
+                  className={settingsFieldClass}
                   onChange={(e) => void setMeetingRole(e.target.value)}>
                   {/* A role this page does not know yet stays shown as it is, not as the first option. */}
                   {!(MEETING_ROLES as readonly string[]).includes(info.meeting_attendance_default) && <option value={info.meeting_attendance_default} disabled>{info.meeting_attendance_default}</option>}
                   {MEETING_ROLES.map((role) => <option key={role} value={role}>{t(`settings-assistantsettings.meeting_attendance_${role}`)}</option>)}
                 </select>
               </Row>
+            </Group>
+          )}
+          {/* the meeting transcription's service and glossary (M12): the hub's, shared with the iPhone */}
+          {(typeof info?.meeting_transcription_extension === "string" || Array.isArray(info?.meeting_glossary)) && (
+            <Group anchor="meeting-transcription" title={t("settings-assistantsettings.meeting_transcription_title")}>
+              {typeof info?.meeting_transcription_extension === "string" && (
+                <MeetingServiceRow value={info.meeting_transcription_extension} services={speechServices} manager={manager} disabled={info.manager !== manager || meetingTxBusy}
+                  onChange={(v) => void saveMeetingTranscription({ meeting_transcription_extension: v })} />
+              )}
+              {Array.isArray(info?.meeting_glossary) && (
+                <MeetingGlossaryRow terms={info.meeting_glossary} disabled={info.manager !== manager || meetingTxBusy} onSave={(terms) => saveMeetingTranscription({ meeting_glossary: terms })} />
+              )}
             </Group>
           )}
 
@@ -1153,7 +1227,7 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
         <Group anchor="standing-memory" footer={t("settings-assistantsettings.standing_memory_footer")}>
           <Row label={t("settings-assistantsettings.standing_memory")} hint={t("settings-assistantsettings.standing_memory_hint")} wrapHint>
             <select aria-label={t("settings-assistantsettings.standing_memory")} value={String(info.memory_extension_standing_bytes)} disabled={info.manager !== manager || standingBusy}
-              className="min-w-0 max-w-full rounded-control bg-field px-3 py-2 text-meta text-ink shadow-inset-field"
+              className={settingsFieldClass}
               onChange={(e) => void setStandingBytes(Number(e.target.value))}>
               {/* A value this page does not know stays shown as it is, not as the first option. */}
               {!(STANDING_MEMORY_BYTES as readonly number[]).includes(info.memory_extension_standing_bytes) && <option value={String(info.memory_extension_standing_bytes)} disabled>{info.memory_extension_standing_bytes}</option>}
@@ -1163,11 +1237,13 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
         </Group>
       )}
 
-      <DirectionNotes deps={directionNotes} onOpenPermissions={() => {
-        const select = document.querySelector<HTMLSelectElement>('[data-settings-row="default-permissions"] select');
-        select?.scrollIntoView?.({ block: "center" });
-        select?.focus({ preventScroll: true });
-      }} />
+      {!(info?.tasks_kernel === true && moduleOn("task-workspace")) && (
+        <DirectionNotes deps={directionNotes} onOpenPermissions={() => {
+          const select = document.querySelector<HTMLSelectElement>('[data-settings-row="default-permissions"] select');
+          select?.scrollIntoView?.({ block: "center" });
+          select?.focus({ preventScroll: true });
+        }} />
+      )}
 
       {/* Learning from finished tasks (#12295): off by default, only from a hub that has it; the lessons are on each
           project's page in Knowledge */}
@@ -1179,11 +1255,35 @@ function AssistantSettingsForManager({ manager, owner, bare, revealAnchor }: { m
         </Group>
       )}
 
-      <PageBoundary page="repositories">
-        <Suspense fallback={<Group title={t("settings-repositories.title")}><Loading /></Group>}>
-          <Repositories manager={manager} owner={owner} />
-        </Suspense>
-      </PageBoundary>
+      {!(info?.tasks_kernel === true && moduleOn("task-workspace")) && (
+        <>
+          <PageBoundary page="repositories">
+            <Suspense fallback={<Group title={t("settings-repositories.title")}><Loading /></Group>}>
+              <Repositories manager={manager} owner={owner} defaultExpanded={settingsHash === "repositories"} />
+            </Suspense>
+          </PageBoundary>
+          {typeof info?.tasks_kernel === "boolean" && (
+            <Group anchor="task-workspace-enable">
+              <a
+                data-task-workspace-enable-cta=""
+                href={`${BASE}${settingsHref("labs", null, false)}#configuration-assistant-tasks-kernel-tasks_kernel`}
+                onClick={(e) => {
+                  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                  e.preventDefault();
+                  navigate(`${settingsHref("labs", null, false)}#configuration-assistant-tasks-kernel-tasks_kernel`);
+                }}
+                className="flex items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors hover:bg-hover pointer-coarse:min-h-11"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-meta text-ink">{t("settings-assistantsettings.task_workspace_enable_label")}</div>
+                  <div className="mt-0.5 text-submeta leading-snug text-ink-3">{t("settings-assistantsettings.task_workspace_enable_hint")}</div>
+                </div>
+                <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />
+              </a>
+            </Group>
+          )}
+        </>
+      )}
 
 
       <SkillsGroup manager={manager} />

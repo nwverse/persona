@@ -30,10 +30,15 @@ export interface KeptChunk {
 export interface KeptSound {
   save(m: KeptMeeting): Promise<void>;
   add(id: string, chunk: KeptChunk): Promise<void>;
-  /** The chunks kept for `id`, in order. */
-  read(id: string): Promise<KeptChunk[]>;
+  /** The chunks kept for `id` that start in [`from`, `to`) (all, without), in order. */
+  read(id: string, from?: number, to?: number): Promise<KeptChunk[]>;
+  /** Where the kept sound starts and ends (seconds) and how many chunks it is; null when none is kept. Read without
+   *  loading the sound: a long outage can keep hours of it. */
+  bounds(id: string): Promise<{ first: number; end: number; count: number } | null>;
   /** Forgets the chunks that end at or before `before` (seconds). */
   drop(id: string, before: number): Promise<void>;
+  /** Forgets the chunks that start in [`from`, `to`). */
+  remove(id: string, from: number, to: number): Promise<void>;
   /** Forgets the meeting and all its sound. */
   forget(id: string): Promise<void>;
   meetings(): Promise<KeptMeeting[]>;
@@ -79,15 +84,36 @@ export function browserKeptSound(): KeptSound {
         }),
     );
   const span = (id: string, before: number) => IDBKeyRange.bound([id, -Infinity], [id, before], false, false);
+  const within = (id: string, from: number, to: number) => IDBKeyRange.bound([id, from], [id, to], false, true);
+  const bounds = (id: string) =>
+    database().then(
+      (db) =>
+        new Promise<{ first: number; end: number; count: number } | null>((resolve, reject) => {
+          const tx = db.transaction([SOUND], "readonly");
+          const store = tx.objectStore(SOUND);
+          const count = store.count(span(id, Infinity));
+          const first = store.openCursor(span(id, Infinity), "next");
+          const last = store.openCursor(span(id, Infinity), "prev");
+          tx.oncomplete = () => {
+            const a = first.result?.value as { at: number } | undefined;
+            const z = last.result?.value as { at: number; pcm: ArrayBuffer } | undefined;
+            resolve(a && z ? { first: a.at, end: z.at + z.pcm.byteLength / 2 / RATE, count: count.result } : null);
+          };
+          tx.onabort = () => reject(tx.error);
+          tx.onerror = () => reject(tx.error);
+        }),
+    );
   return {
+    bounds,
     save: (m) => run([MEETINGS], "readwrite", (tx) => void tx.objectStore(MEETINGS).put(m)).then(() => {}),
     add: (id, c) => run([SOUND], "readwrite", (tx) => void tx.objectStore(SOUND).put({ id, at: c.at, pcm: c.pcm.buffer })).then(() => {}),
-    read: (id) =>
-      run<{ at: number; pcm: ArrayBuffer }[]>([SOUND], "readonly", (tx) => tx.objectStore(SOUND).getAll(span(id, Infinity))).then((rows) =>
+    read: (id, from = -Infinity, to = Infinity) =>
+      run<{ at: number; pcm: ArrayBuffer }[]>([SOUND], "readonly", (tx) => tx.objectStore(SOUND).getAll(within(id, from, to))).then((rows) =>
         (rows ?? []).map((r) => ({ at: r.at, pcm: new Int16Array(r.pcm) })),
       ),
     // a chunk at `at` ends a second later at most: the ones that end by `before` start at `before - 1` or earlier
     drop: (id, before) => (before < 1 ? Promise.resolve() : run([SOUND], "readwrite", (tx) => void tx.objectStore(SOUND).delete(span(id, before - 1))).then(() => {})),
+    remove: (id, from, to) => run([SOUND], "readwrite", (tx) => void tx.objectStore(SOUND).delete(within(id, from, to))).then(() => {}),
     forget: (id) =>
       run([MEETINGS, SOUND], "readwrite", (tx) => {
         tx.objectStore(MEETINGS).delete(id);
@@ -124,8 +150,10 @@ export function keptRuns(chunks: KeptChunk[], rate: number, most: number): { at:
 
 /** 16 kHz PCM16 mono, the meeting audio's format. */
 export const RATE = 16_000;
-/** At most 300 seconds a `PUT …/audio` (9.6 MB, under the hub's 10 MiB). */
-const MOST = 300 * RATE;
+/** At most 300 seconds read, held and sent at a time (one `PUT …/audio`, 9.6 MB, under the hub's 10 MiB): a long outage
+ *  can keep hours of sound, never loaded whole. */
+const WINDOW = 300;
+const MOST = WINDOW * RATE;
 
 export interface SendDeps {
   kept: KeptSound;
@@ -144,20 +172,29 @@ export function uploadBody(m: KeptMeeting, revision: number, complete: boolean, 
   };
 }
 
-/** Sends the sound kept for `id` over `PUT …/audio` (only what lies in `only`, when given); the hub keeps none twice.
+/** Sends the sound kept for `id` over `PUT …/audio` (only what lies in `only`, when given), a window at a time; the hub
+ *  keeps none twice. With `removeSent` each window is forgotten once it went up, so a later try goes on from there.
  *  Settles with the seconds sent; throws the first refusal. */
-export async function sendKept(d: SendDeps, id: string, only?: [number, number][]): Promise<number> {
+export async function sendKept(d: SendDeps, id: string, only?: [number, number][], removeSent = false): Promise<number> {
+  const kept = await d.kept.bounds(id);
+  if (!kept) return 0;
   let sent = 0;
-  for (const run of keptRuns(await d.kept.read(id), RATE, MOST)) {
-    const end = run.at + run.pcm.length / RATE;
-    for (const [from, to] of only ?? [[run.at, end]]) {
-      const a = Math.max(from, run.at);
-      const b = Math.min(to, end);
-      if (b <= a) continue;
-      const pcm = run.pcm.subarray(Math.round((a - run.at) * RATE), Math.round((b - run.at) * RATE));
-      if (!pcm.length) continue;
-      await d.uploadAudio(id, a, pcm.slice());
-      sent += pcm.length / RATE;
+  for (const [from, to] of only ?? [[kept.first, kept.end]]) {
+    for (let w = Math.floor(Math.max(from, kept.first)); w < Math.min(to, kept.end); w += WINDOW) {
+      for (const run of keptRuns(await d.kept.read(id, w, w + WINDOW), RATE, MOST)) {
+        const a = Math.max(from, run.at);
+        const b = Math.min(to, run.at + run.pcm.length / RATE);
+        if (b <= a) continue;
+        const pcm = run.pcm.subarray(Math.round((a - run.at) * RATE), Math.round((b - run.at) * RATE));
+        if (!pcm.length) continue;
+        await d.uploadAudio(id, a, pcm.slice());
+        sent += pcm.length / RATE;
+      }
+      if (!removeSent) continue;
+      // only what went up whole is forgotten: with `only`, a chunk (a second) wholly inside [from, to)
+      const lo = only ? Math.max(w, Math.ceil(from)) : w;
+      const hi = only ? Math.min(w + WINDOW, Math.floor(to)) : w + WINDOW;
+      if (hi > lo) await d.kept.remove(id, lo, hi);
     }
   }
   return sent;
@@ -177,10 +214,12 @@ export function finalRefusal(e: unknown): boolean {
 export async function finishKept(d: SendDeps, m: KeptMeeting): Promise<FinishOutcome> {
   let kept = 0;
   try {
-    kept = (await d.kept.read(m.id)).reduce((n, c) => n + c.pcm.length / RATE, 0);
-    await sendKept(d, m.id);
-    const last = await d.kept.read(m.id);
-    const seconds = Math.max(m.seconds, ...last.map((c) => c.at + c.pcm.length / RATE));
+    const span = await d.kept.bounds(m.id);
+    kept = span?.count ?? 0; // chunks of a second
+    const seconds = Math.max(m.seconds, span?.end ?? 0);
+    // the windows are forgotten as they go up: the row keeps the sound's true end for a try after a failed upload
+    if (seconds > m.seconds) await d.kept.save({ ...m, seconds });
+    await sendKept(d, m.id, undefined, true);
     await d.upload(m.id, uploadBody({ ...m, seconds }, d.now(), true, d.now()));
   } catch (e) {
     if (!finalRefusal(e)) return { kind: "waiting" };

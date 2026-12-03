@@ -520,7 +520,11 @@ func (n *Node) discoverCodex() {
 	r.mu.Unlock()
 	cfg := n.codexInventory()
 	// Existing official control sockets are discoverable without starting a daemon.
+	deadline := time.Now().Add(n.codexHomeListBudget())
 	for _, home := range cfg.Homes {
+		if !n.codexHomeReadable(home, deadline) {
+			continue
+		}
 		socket := filepath.Join(home, "app-server-control", "app-server-control.sock")
 		// 0.163's socket is an alias to one in a shared private directory (codexSocketPath).
 		if p, err := codexSocketPath(socket); err != nil {
@@ -833,6 +837,9 @@ func (p *codexListPass) appState(home string) *codexAppState {
 	if p == nil {
 		return loadCodexAppState(home)
 	}
+	if p.homeUnavailable(home) {
+		return nil
+	}
 	app, ok := p.apps[home]
 	if !ok {
 		app = loadCodexAppState(home)
@@ -913,7 +920,10 @@ func (n *Node) lastCodexRow(id string) (proto.Session, bool) {
 }
 
 func (n *Node) codexSessions(seen map[string]bool) []proto.Session {
-	return n.codexSessionsIn(seen, newCodexListPass())
+	pass := newCodexListPass()
+	out := n.codexSessionsIn(seen, pass)
+	n.linkCodexSidesIn(out, pass)
+	return out
 }
 
 // codexSessionsIn lists the Codex threads as offline rows, looking up through pass (nil: each time).
@@ -965,7 +975,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 		if last, ok := previous[id]; ok && !seen[id] && !pass.runtimeOf(src.thread).live &&
 			(!n.agentFiltered("codex", src.path) || n.keptSessions()[id]) {
 			seen[id] = true
-			out = append(out, unavailableCodexRow(last))
+			out = append(out, n.unavailableCodexRow(last))
 			if pass.unavailable == nil {
 				pass.unavailable = make(map[string]bool)
 			}

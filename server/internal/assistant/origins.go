@@ -41,6 +41,9 @@ const (
 	OriginExtension = "extension"
 	// OriginWeeklyReview is a weekly review meeting's call conversation (#19127); origin_ref is the review's id.
 	OriginWeeklyReview = "weekly_review"
+	// OriginAside is a read-only side chat opened beside another assistant conversation (aside.go,
+	// docs/assistant/assistant.md "Side chats"); origin_ref is that conversation's public id.
+	OriginAside = "aside"
 )
 
 // purposeLarkAgent is the model purpose the Feishu plugin's /agent conversations run under.
@@ -190,6 +193,23 @@ func (s *Service) inboxOrigin(ctx context.Context, machine, id string) (inbox, k
 	}
 	o := b.m[id]
 	return o != nil && o.Origin == OriginInbox && (o.MachineID == "" || s.sameMachine(machine, o.MachineID)), true
+}
+
+// originMachine returns the computer recorded when conversation id was opened, or "" if unknown.
+func (s *Service) originMachine(ctx context.Context, id string) string {
+	if id == "" {
+		return ""
+	}
+	b := &s.origins
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !s.originsLocked(ctx) {
+		return ""
+	}
+	if o := b.m[id]; o != nil {
+		return o.MachineID
+	}
+	return ""
 }
 
 // taskOwnOrigin verifies that the saved destination belongs to an ordinary task conversation.

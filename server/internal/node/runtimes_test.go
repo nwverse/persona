@@ -52,6 +52,12 @@ func (b *runtimeHub) lastList() []proto.Session {
 	return b.lists[len(b.lists)-1]
 }
 
+func (b *runtimeHub) listCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.lists)
+}
+
 // runtimeNode is a node with a runtime socket in a short temp dir (unix socket paths are short on macOS) and a fake hub.
 func runtimeNode(t *testing.T) (*Node, *runtimeHub) {
 	t.Helper()
@@ -155,13 +161,23 @@ func runtimeNodeTapped(t *testing.T, shared *RuntimeHost, tap io.Writer) (*Node,
 	}
 	go func() { _ = hub.Serve(ctx, n2hR) }()
 	go func() { _ = peer.Serve(ctx, h2nR) }()
+	var ownRH *RuntimeHost
 	if shared != nil {
 		n.runtimeSock = shared.path
 		shared.attach(n)
-	} else if _, err := n.listenRuntimeSocket(ctx); err != nil {
-		t.Fatal(err)
+	} else {
+		rh, err := n.listenRuntimeSocket(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ownRH = rh
 	}
-	t.Cleanup(func() { cancel(); _ = n2hW.Close(); _ = h2nW.Close() })
+	t.Cleanup(func() {
+		cancel()
+		_ = n2hW.Close()
+		_ = h2nW.Close()
+		ownRH.waitDone()
+	})
 	// Runs first, while the hub still reads: an engine switch's list, still being built, goes to it and reads package
 	// state (botmuxBin) that later tests swap.
 	t.Cleanup(n.engLists.Wait)
@@ -170,17 +186,18 @@ func runtimeNodeTapped(t *testing.T, shared *RuntimeHost, tap io.Writer) (*Node,
 
 // fakeRuntime is a runtime: what it was asked, and how it answers.
 type fakeRuntime struct {
-	peer   *rpc.Peer
-	conn   net.Conn
-	mu     sync.Mutex
-	calls  []string
-	params map[string][]json.RawMessage
-	answer func(method string, params json.RawMessage) (any, error)
-	events []string       // event names the node pushed, in order
-	hubs   []bool         // runtime.hub pushes: whether a hub is connected
-	driven []string       // runtime.driven pushes: the sessions the hub started through another runtime
-	helloR map[string]any // what runtime.hello answered
-	closed chan struct{}  // closed when the connection ends (helloAt)
+	answerCtx rpc.Handler
+	peer      *rpc.Peer
+	conn      net.Conn
+	mu        sync.Mutex
+	calls     []string
+	params    map[string][]json.RawMessage
+	answer    func(method string, params json.RawMessage) (any, error)
+	events    []string       // event names the node pushed, in order
+	hubs      []bool         // runtime.hub pushes: whether a hub is connected
+	driven    []string       // runtime.driven pushes: the sessions the hub started through another runtime
+	helloR    map[string]any // what runtime.hello answered
+	closed    chan struct{}  // closed when the connection ends (helloAt)
 }
 
 func (f *fakeRuntime) got(method string) []json.RawMessage {
@@ -213,8 +230,11 @@ func runtimeOn(t *testing.T, c net.Conn, hello map[string]any) *fakeRuntime {
 		f.mu.Lock()
 		f.calls = append(f.calls, method)
 		f.params[method] = append(f.params[method], params)
-		answer := f.answer
+		answer, answerCtx := f.answer, f.answerCtx
 		f.mu.Unlock()
+		if answerCtx != nil {
+			return answerCtx(ctx, method, params)
+		}
 		if answer != nil {
 			return answer(method, params)
 		}
@@ -499,7 +519,7 @@ func TestRuntimeLeavingTakesItsSessions(t *testing.T) {
 				return false
 			}
 		}
-		return len(hub.lists) > 1
+		return hub.listCount() > 1
 	})
 	if _, ok := listed(t, n)["session-1"]; ok {
 		t.Fatal("still listed after its host left")

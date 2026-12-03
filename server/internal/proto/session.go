@@ -624,6 +624,23 @@ const (
 	// (node/starthost.go). Nothing ran. A task start the hub sent there by default starts again in the computer's
 	// default host (assistant/tasks_placement.go, #13447); one that named the host is refused.
 	CodeAgyCompanionOffline = "agy_companion_offline"
+	// CodeAgyPoolFull: the Antigravity shared worker pool reached its resident cap and could not admit a new
+	// directory worker within the admission budget (#21106). Nothing ran.
+	CodeAgyPoolFull = "agy_pool_full"
+	// CodeAgyUpgrading: the Antigravity companion is upgrading or draining to restart (#21106). Nothing ran.
+	CodeAgyUpgrading = "agy_upgrading"
+	// CodeAgyColdStartTimeout: the Antigravity cold-start courtesy gate timed out before starting a worker (#21106).
+	// Nothing ran.
+	CodeAgyColdStartTimeout = "agy_cold_start_timeout"
+	// CodeAgyIncompatible: the installed Antigravity CLI failed Persona's compatibility probe (#16311, #21106).
+	// Nothing ran.
+	CodeAgyIncompatible = "agy_incompatible"
+	// CodeWorkspaceStartInFlight: another exclusive task start is already running for the same workspace directory
+	// on this computer (#21106). Nothing ran.
+	CodeWorkspaceStartInFlight = "workspace_start_in_flight"
+	// CodeWorkspaceSessionActive: a live session is already running in this exclusive task workspace directory on
+	// this computer (#21106). Nothing ran.
+	CodeWorkspaceSessionActive = "workspace_session_active"
 )
 
 // Codes session.modes refuses with (node/modes.go), the text in the request's language (apierr.Call). 409.
@@ -828,6 +845,10 @@ type UndeliveredMessage struct {
 	NextAt     *time.Time `json:"next_at,omitempty"`     // when the next try is due while waiting
 	Error      string     `json:"error,omitempty"`       // why the last try did not go in, in the owner's language
 	DeleteOnly bool       `json:"delete_only,omitempty"` // a failure the owner can delete but cannot retry
+	// Queued is true when a waiting kept message is queued behind active conversation work (busy, compacting,
+	// engine switch, or earlier queued messages) rather than delayed by an offline computer or startup failure.
+	// Clients render it with a neutral queued style instead of an undelivered warning while keeping Delete available.
+	Queued bool `json:"queued,omitempty"`
 	// Computer is set on a message held for an Agent while its computer was away (#10661, internal/devices held.go):
 	// that computer's name. Error is then the whole line to show under the bubble ("Will send when … is back"), and
 	// Retry / Delete go to the session's held routes (POST /api/v1/sessions/{mid}/{sid}/held/{msg}/retry, DELETE …).

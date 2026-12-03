@@ -1514,6 +1514,42 @@ test('supervision_policy and assistant_environment are explicit assistant-only c
   assert.equal(noSend.hello.caps.assistant_environment, undefined)
 })
 
+test('remote_agent is an explicit assistant-only capability that excludes a local environment and listening', async (t) => {
+  const remote = await startFakeNode(t)
+  const rt = createRuntime(
+    minimal({ start: async () => ({ session: { session_id: 's1', status: 'idle' } }), send: async () => {} }),
+    { runtime: 'remote-like', socketPath: remote.path, retryMs: 20, assistant: true, remoteAgent: true },
+  )
+  t.after(() => rt.stop())
+  rt.start()
+  await remote.ready
+  assert.equal(remote.hello.caps.assistant, true)
+  assert.equal(remote.hello.caps.remote_agent, true)
+  assert.equal(remote.hello.caps.assistant_environment, undefined)
+
+  const plain = await startFakeNode(t)
+  const local = createRuntime(
+    minimal({ start: async () => ({ session: { session_id: 's1', status: 'idle' } }), send: async () => {} }),
+    { runtime: 'local-like', socketPath: plain.path, retryMs: 20, assistant: true },
+  )
+  t.after(() => local.stop())
+  local.start()
+  await plain.ready
+  assert.equal(plain.hello.caps.remote_agent, undefined, 'absent unless explicitly opted in')
+
+  const noAsst = await startFakeNode(t)
+  const nonAsst = createRuntime(minimal(), { runtime: 'plain', socketPath: noAsst.path, retryMs: 20, remoteAgent: true })
+  t.after(() => nonAsst.stop())
+  nonAsst.start()
+  await noAsst.ready
+  assert.equal(noAsst.hello.caps.remote_agent, undefined, 'never advertised without assistant')
+
+  assert.throws(() => createRuntime(minimal(), { runtime: 'x', assistant: true, remoteAgent: true, assistantEnvironment: true }),
+    /remoteAgent and assistantEnvironment cannot be combined/)
+  assert.throws(() => createRuntime(minimal(), { runtime: 'x', assistant: true, remoteAgent: true, listen: { token: 't' } }),
+    /listening runtime cannot be a remote agent/)
+})
+
 test('hello carries codex_claims only when codexClaims names an app-server instance (#12571)', async (t) => {
   const plain = await startFakeNode(t)
   const unclaimed = createRuntime(minimal(), { runtime: 'plain', socketPath: plain.path, retryMs: 20 })
@@ -1798,4 +1834,88 @@ test('append with reset: true emits a lightweight history-reset span without lea
     to_seq: 20,
     history: 'h2',
   })
+})
+
+test('session.start receives rpc.cancel signal and runtime.binary_update is advertised when implemented', async (t) => {
+  const n = await startFakeNode(t, { cancels: ['session.start'] })
+  let startAborted = false
+  let updatedPath = ''
+  const rt = createRuntime(minimal({
+    start: async (_params, _onEarlyId, { signal }) => {
+      await new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => {
+          startAborted = true
+          reject(signal.reason)
+        }, { once: true })
+      })
+    },
+    updateBinary: async ({ path }) => {
+      updatedPath = path
+      return { ok: true, binary_gen: 1 }
+    },
+  }), { runtime: 'toy', socketPath: n.path, retryMs: 20, refreshMs: 0 })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+
+  assert.equal(n.hello.caps.binary_update, true)
+  const updated = await n.peer.call('runtime.binary_update', { path: '/opt/new/agy' })
+  assert.deepEqual(updated, { ok: true, binary_gen: 1 })
+  assert.equal(updatedPath, '/opt/new/agy')
+
+  await assert.rejects(n.peer.call('session.start', { cwd: '/tmp' }, { timeoutMs: 40 }), (err) => err.code === 'timeout')
+  await until('driver.start signal aborted by rpc.cancel', () => startAborted)
+})
+
+test('session.start strips timeout_ms, clamps huge values, and fires deadline AbortSignal', async (t) => {
+  const n = await startFakeNode(t, { cancels: ['session.start'] })
+  const calls = []
+  const rt = createRuntime(minimal({
+    start: async (params, _onEarlyId, ctx) => {
+      const entry = { params, timeoutMs: ctx?.timeoutMs, remaining: ctx?.remainingMs?.(), aborted: false, reason: null }
+      calls.push(entry)
+      await new Promise((resolve) => {
+        ctx.signal.addEventListener('abort', () => {
+          entry.aborted = true
+          entry.reason = ctx.signal.reason
+          resolve()
+        }, { once: true })
+      })
+      throw ctx.signal.reason
+    },
+  }), { runtime: 'toy', socketPath: n.path, retryMs: 20, refreshMs: 0 })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+
+  // 1. timeout_ms is stripped from driver params and aborts startCtx.signal with code 'timeout'.
+  await assert.rejects(
+    n.peer.call('session.start', { cwd: '/w/a', timeout_ms: 50 }, { timeoutMs: 5000 }),
+    (err) => err?.code === 'timeout',
+  )
+  assert.equal(calls.length, 1)
+  assert.equal(Object.hasOwn(calls[0].params, 'timeout_ms'), false)
+  assert.equal(calls[0].timeoutMs, 50)
+  assert.ok(calls[0].remaining > 0 && calls[0].remaining <= 50)
+  assert.equal(calls[0].aborted, true)
+  assert.equal(calls[0].reason?.code, 'timeout')
+
+  // 2. Huge timeout_ms (> 2^31 - 1) is clamped to 2147483647 without overflowing to immediate 1ms abort.
+  const warnings = []
+  const onWarning = (w) => warnings.push(w)
+  process.on('warning', onWarning)
+  try {
+    const ac = new AbortController()
+    const p = n.peer.call('session.start', { cwd: '/w/b', timeout_ms: 1e12 }, { timeoutMs: 5000, signal: ac.signal })
+    await until('second start reached driver', () => calls.length === 2)
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    assert.equal(calls[1].timeoutMs, 2147483647)
+    assert.equal(calls[1].aborted, false)
+    assert.equal(warnings.filter((w) => w.name === 'TimeoutOverflowWarning').length, 0)
+    ac.abort(new Error('cancel-huge'))
+    await assert.rejects(p, /cancel-huge/)
+    await until('second start cancelled by rpc.cancel', () => calls[1].aborted)
+  } finally {
+    process.off('warning', onWarning)
+  }
 })

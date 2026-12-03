@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -87,6 +88,15 @@ func relayFailureOf(err error) relayFailure {
 	}
 	if errors.Is(err, apierr.ErrOffline) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten) { // machine_offline or transport proved nothing went out
 		return relayFailedNotNow
+	}
+	var re *rpc.Error
+	if errors.As(err, &re) && re.Code == assistantwire.CodeConversationBusy {
+		var status struct {
+			Reason string `json:"reason"`
+		}
+		if json.Unmarshal(re.Data, &status) == nil && status.Reason == logicalSwitchingReason {
+			return relayFailedNotNow
+		}
 	}
 	code, coded := relayErrCode(err)
 	switch {
@@ -255,6 +265,9 @@ func (s *Service) relayRefused(machine, to string, msg relayMsg, err error) (sta
 	case msg.Tool == noticeTool && (msg.State == "needs" || msg.State == "failed"):
 		what = "the push it stood for goes out"
 		return false, func(ctx context.Context) { s.quietNoticeRefused(ctx, msg) }
+	case msg.Tool == pushDeliveryFailedTool:
+		what = "it leaves the queue; push delivery failure already recorded"
+		return false, nil
 	case msg.Tool == chatReplyTool:
 		// The chat's later batches wait the gap as after one that went in, and the owner is pushed once for this
 		// conversation until a chat reply goes into it again (chatReplyRefused).

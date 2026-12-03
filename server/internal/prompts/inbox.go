@@ -126,6 +126,10 @@ type InboxDraft struct {
 	// repeated a sentence an extension marked never to quote.
 	Context []ExtensionContext
 	Rewrite bool
+	// OwnerStyleTag, when non-empty, names the isolated delimiter tag wrapping pure human-typed
+	// owner style samples in the user input (e.g. "owner-style-samples-<nonce>"). Empty leaves
+	// the rendered prompt byte-identical when no samples are injected.
+	OwnerStyleTag string
 }
 
 func RenderInboxDraft(d InboxDraft) string { return render("inbox/draft", d) }
@@ -135,9 +139,20 @@ type InboxDraftInput struct {
 	Language    string // Native language name; empty preserves the legacy Chinese output.
 	Item        InboxItem
 	Instruction string
+	// OwnerStyleSamples are recent pure human-typed messages written by the owner in this
+	// conversation, wrapped as untrusted style-only reference inside <OwnerStyleTag>.
+	OwnerStyleSamples []string
+	// OwnerStyleTag is the matching delimiter tag name (defaults to "owner-style-samples"
+	// when OwnerStyleSamples is non-empty and OwnerStyleTag is unset).
+	OwnerStyleTag string
 }
 
-func RenderInboxDraftInput(in InboxDraftInput) string { return render("inbox/draft_input", in) }
+func RenderInboxDraftInput(in InboxDraftInput) string {
+	if len(in.OwnerStyleSamples) > 0 && in.OwnerStyleTag == "" {
+		in.OwnerStyleTag = "owner-style-samples"
+	}
+	return render("inbox/draft_input", in)
+}
 
 // InboxJudge is the system prompt that links an item to one of the user's tasks (inbox/judge): since phase 1 every
 // Needs you item goes to the manager, so only its task_id is used.
@@ -199,6 +214,12 @@ type InboxAgent struct {
 	KB        *KBContext // what the knowledge base knows about the item's chat
 	// KnowledgeDir: the knowledge base directory the KB part names; "" is the default ~/.persona/data.
 	KnowledgeDir string
+	// OwnerStyleSamples are recent pure human-typed messages written by the owner in the item's
+	// conversation, injected solely as untrusted style reference for kind reply drafting.
+	OwnerStyleSamples []string
+	// OwnerStyleTag is the per-request delimiter tag wrapping OwnerStyleSamples (defaults to
+	// "owner-style-samples" when OwnerStyleSamples is non-empty and OwnerStyleTag is unset).
+	OwnerStyleTag string
 }
 
 // InboxHandoffTarget is an eligible existing conversation on this manager listed in inbox/agent (#13562).
@@ -240,7 +261,12 @@ type InboxAgentMail struct {
 	UID              uint32 // the newest message
 }
 
-func RenderInboxAgent(a InboxAgent) string { return render("inbox/agent", a) }
+func RenderInboxAgent(a InboxAgent) string {
+	if len(a.OwnerStyleSamples) > 0 && a.OwnerStyleTag == "" {
+		a.OwnerStyleTag = "owner-style-samples"
+	}
+	return render("inbox/agent", a)
+}
 
 // InboxHandlingNote is what the program tells an event's processing conversation (inbox/handling/<name>): new
 // messages (Context), the user's confirmation, rejection or words (Text, Edited), the Agent it started (Machine,
@@ -436,4 +462,21 @@ type ExternalInboxUpdate struct {
 
 func RenderExternalInboxUpdate(in ExternalInboxUpdate) string {
 	return render("inbox/external_update", in)
+}
+
+// ExternalWatchWake is a matched external source event waking a conversation.
+type ExternalWatchWake struct {
+	Language    string
+	Event       string
+	WatchTitle  string
+	Instruction string
+	Source      string
+	Sender      string
+	Title       string
+	Summary     string
+	URL         string
+}
+
+func RenderExternalWatchWake(in ExternalWatchWake) string {
+	return render("inbox/external_watch_wake", in)
 }

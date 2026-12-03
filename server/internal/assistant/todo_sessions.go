@@ -161,6 +161,7 @@ func (s *Service) linkDelayedDoneCreation(machine string, c proto.Session, creat
 	defer cancel()
 	if !eligible {
 		s.todos.writing.Unlock()
+		s.confirmPendingPlacement(ctx, creationID, machine, c.SessionID)
 		s.retractStartUnknown(ctx, creationID)
 		return true, false
 	}
@@ -168,6 +169,8 @@ func (s *Service) linkDelayedDoneCreation(machine string, c proto.Session, creat
 	s.todos.writing.Unlock()
 	if err != nil {
 		s.logf("todos: delayed creation-id link %s on %s/%s: %v", creationID, machine, c.SessionID, err)
+	} else {
+		s.confirmPendingPlacement(ctx, creationID, machine, c.SessionID)
 	}
 	// The exact done identity is confirmed on every handled path, not only after insertion. The provisional unknown
 	// result is stale even when membership was already present, dismissed, or guarded by a newer manual choice (#5732).
@@ -377,6 +380,7 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 					if err == nil && inserted {
 						s.todos.writing.Unlock()
 						if item.source == "assistant_start" {
+							s.confirmPendingPlacement(ctx, item.todoID, item.machineID, item.sessionID)
 							s.retractStartUnknown(ctx, item.todoID)
 						}
 						continue
@@ -400,6 +404,7 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session) bool {
 			defer cancel()
 			for _, item := range pending {
 				if item.source == "assistant_start" {
+					s.confirmPendingPlacement(ctx, item.todoID, item.machineID, item.sessionID)
 					s.retractStartUnknown(ctx, item.todoID)
 				}
 			}
