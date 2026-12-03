@@ -336,16 +336,16 @@ func TestLogicalResumableDisconnectKeepsRoutePendingUntilSettled(t *testing.T) {
 	cardID := "agy-fedcba9876543210"
 	created := time.Now().UTC().Truncate(time.Microsecond)
 	ix := proto.Interaction{
-		ID:        cardID,
-		SessionID: "agy-active-1",
-		Kind:      proto.IxPermission,
-		ToolName:  "Edit",
-		Summary:   "edit file",
+		ID:           cardID,
+		SessionID:    "agy-active-1",
+		Kind:         proto.IxPermission,
+		ToolName:     "Edit",
+		Summary:      "edit file",
 		Cwd:          "/home/u/.persona/assistant",
 		OutwardWrite: true,
 		Resumable:    true,
-		CreatedAt: created,
-		ExpiresAt: created.Add(30 * time.Minute),
+		CreatedAt:    created,
+		ExpiresAt:    created.Add(30 * time.Minute),
 	}
 	raw, err := json.Marshal(map[string]any{"interaction": ix})
 	if err != nil {
@@ -419,16 +419,16 @@ func TestLogicalRejectedOrDuplicateCreatePreservesExistingPendingRoute(t *testin
 	cardID := "agy-1122334455667788"
 	created := time.Now().UTC().Truncate(time.Microsecond)
 	original := proto.Interaction{
-		ID:        cardID,
-		SessionID: "agy-active-1",
-		Kind:      proto.IxPermission,
-		ToolName:  "Edit",
-		Summary:   "original edit",
+		ID:           cardID,
+		SessionID:    "agy-active-1",
+		Kind:         proto.IxPermission,
+		ToolName:     "Edit",
+		Summary:      "original edit",
 		Cwd:          "/home/u/.persona/assistant",
 		OutwardWrite: true,
 		Resumable:    true,
-		CreatedAt: created,
-		ExpiresAt: created.Add(30 * time.Minute),
+		CreatedAt:    created,
+		ExpiresAt:    created.Add(30 * time.Minute),
 	}
 	origRaw, _ := json.Marshal(map[string]any{"interaction": original})
 	callCtx, cancel := context.WithCancel(ctx)

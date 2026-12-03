@@ -58,9 +58,10 @@ type usageWindowsState struct {
 	accounts     map[string]proto.UsageNodeAccount // by reporting source
 	dirty        bool                              // accounts need saving
 	scanRestored bool                              // still need to scan local files over the restored samples
-	scanGen      uint64                            // bumps on completed local/poll scans so concurrent snapshots keep runtime updates
-	claudeProbes map[string]claudeUsageProbe       // by realPath(configDir): last probe time and next reset
-	agyProbes    map[string]agyUsageProbe          // by launcher name
+	scanGen            uint64                      // bumps on completed local/poll scans so concurrent snapshots keep runtime updates
+	builtinAgyInferred bool                        // current built-in runtime:agy entry came from local-status backfill (legacy companion)
+	claudeProbes       map[string]claudeUsageProbe // by realPath(configDir): last probe time and next reset
+	agyProbes          map[string]agyUsageProbe    // by launcher name
 }
 
 // setUsageWindows is the hub's word (node.configure usage_windows): whether the node reads the windows at all. Off
@@ -80,7 +81,7 @@ func (n *Node) setUsageWindows(on bool) {
 		}
 		st.at, st.accounts, st.claudeProbes = time.Time{}, nil, nil
 		st.agyProbes = nil
-		st.dirty, st.scanRestored = false, false
+		st.dirty, st.scanRestored, st.builtinAgyInferred = false, false, false
 	}
 	st.mu.Unlock()
 	if !on {
@@ -285,17 +286,31 @@ func (n *Node) runtimeUsageWindows(h *runtimeConn, params json.RawMessage, now t
 	a.ReadingSource = "" // A runtime event is independent of this node's rollout reader.
 	a.Windows = liveWindows(windows, now)
 	a.SampledAt = a.SampledAt.UTC()
-	inferredLocally := enrichLegacyAgyUsage(&a, &accountKey, now)
 
 	h.mu.Lock()
 	base := "runtime:" + h.hello.Runtime
 	h.mu.Unlock()
+	isBuiltinAgy := base == "runtime:"+agyRuntimeID && isAgyUsageProvider(a.Provider)
+	n.restoreUsageWindows(now)
+	st := &n.usageWin
+	skipLocalStatus := false
+	if isBuiltinAgy && accountKey == "" && strings.EqualFold(a.Name, "Antigravity") {
+		st.mu.Lock()
+		if st.off {
+			st.mu.Unlock()
+			return
+		}
+		skipLocalStatus = !st.builtinAgyInferred && hasBuiltinAgyNamedOrKeyedEntry(st.accounts)
+		st.mu.Unlock()
+	}
+	var inferredLocally bool
+	if !skipLocalStatus {
+		inferredLocally = enrichLegacyAgyUsage(&a, &accountKey, now)
+	}
 	source := base
 	if accountKey != "" {
 		source += ":" + accountKey
 	}
-	n.restoreUsageWindows(now)
-	st := &n.usageWin
 	st.mu.Lock()
 	if st.off {
 		st.mu.Unlock()
@@ -306,11 +321,37 @@ func (n *Node) runtimeUsageWindows(h *runtimeConn, params json.RawMessage, now t
 		return
 	}
 	accounts := st.copyAccounts()
-	if accountKey != "" {
-		if inferredLocally && !replaceSingleAgyRuntimeUsage(accounts, base, a.SampledAt) {
-			st.mu.Unlock()
-			return
+	if isBuiltinAgy {
+		switch {
+		case inferredLocally:
+			// Never let a concurrent local-status probe overwrite a modern verified or named built-in runtime:agy entry.
+			if !st.builtinAgyInferred && hasBuiltinAgyNamedOrKeyedEntry(accounts) {
+				st.mu.Unlock()
+				return
+			}
+		case accountKey == "" && strings.EqualFold(a.Name, "Antigravity"):
+			// Preserve an existing modern verified/named built-in runtime:agy snapshot across transient GetUserStatus
+			// failures (or tier-only placeholder responses) without forging a newer timestamp or duplicate entry.
+			if !st.builtinAgyInferred && hasBuiltinAgyNamedOrKeyedEntry(accounts) {
+				st.mu.Unlock()
+				return
+			}
+			if st.builtinAgyInferred && !replaceBuiltinAgyRuntimeUsage(accounts, source, a.SampledAt) {
+				st.mu.Unlock()
+				return
+			}
+		default:
+			if !replaceBuiltinAgyRuntimeUsage(accounts, source, a.SampledAt) {
+				st.mu.Unlock()
+				return
+			}
 		}
+	}
+	if inferredLocally && !replaceSingleAgyRuntimeUsage(accounts, base, a.SampledAt) {
+		st.mu.Unlock()
+		return
+	}
+	if accountKey != "" {
 		if legacy, ok := accounts[base]; ok && (strings.EqualFold(legacy.Provider, a.Provider) ||
 			isAgyUsageProvider(legacy.Provider) && isAgyUsageProvider(a.Provider)) {
 			delete(accounts, base)
@@ -322,6 +363,12 @@ func (n *Node) runtimeUsageWindows(h *runtimeConn, params json.RawMessage, now t
 		accounts[source] = proto.UsageNodeAccount{UsageAccount: a, AccountKey: accountKey, SourceKey: source}
 	}
 	st.setAccounts(accounts, now)
+	if isBuiltinAgy {
+		st.builtinAgyInferred = inferredLocally && len(a.Windows) > 0
+		if !inferredLocally && (accountKey != "" || !strings.EqualFold(a.Name, "Antigravity")) {
+			invalidateAgyIdentityCache()
+		}
+	}
 	st.mu.Unlock()
 	n.persistUsageWindows()
 }
