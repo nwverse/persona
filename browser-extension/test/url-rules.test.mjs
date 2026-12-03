@@ -72,6 +72,39 @@ test("connected hub origin is always blocked in either mode, including whitelist
   );
 });
 
+test("host wildcard can never cross a path separator (deploy review regression)", () => {
+  // Reproduced in deployment review: "*" compiled to ".*" let the wildcard swallow
+  // "/path/allowed", so a foreign host ending in a matching path fooled the rule.
+  const smuggled = "https://unlisted.example.net/path/allowed.example.com";
+  assert.equal(rules.urlMatchesRule(smuggled, "*.example.com"), false);
+  assert.equal(rules.urlMatchesRule(smuggled, "*.example.com/*"), false);
+  assert.equal(
+    rules.isSelectionButtonAllowed(smuggled, { mode: "whitelist", rules: "*.example.com" }),
+    false,
+  );
+  // A path-bearing rule must still match a genuinely matching host + path.
+  assert.equal(rules.urlMatchesRule("https://a.example.com/path/x", "*.example.com/path/*"), true);
+  // Wildcard still spans dots for multi-level subdomains, just not slashes.
+  assert.equal(rules.urlMatchesRule("https://a.b.example.com/", "*.example.com"), true);
+});
+
+test("resolveSelectionGate stays fail-closed until settings are ready", () => {
+  assert.equal(rules.resolveSelectionGate({ ready: false, url: "https://anything.org/" }), false);
+  assert.equal(
+    rules.resolveSelectionGate({ ready: true, url: "https://anything.org/", mode: "blacklist", rules: "" }),
+    true,
+  );
+  assert.equal(
+    rules.resolveSelectionGate({ ready: true, url: "https://hub.test/x", hubUrl: "https://hub.test" }),
+    false,
+  );
+  // Even a whitelist that would match cannot open the gate before readiness.
+  assert.equal(
+    rules.resolveSelectionGate({ ready: false, url: "https://d.example.com/", mode: "whitelist", rules: "*.example.com" }),
+    false,
+  );
+});
+
 test("blockedOrigins accepts multiple hub origins and non-http pages are never allowed", () => {
   assert.equal(
     rules.isSelectionButtonAllowed("https://hub-a.test/x", { blockedOrigins: ["https://hub-a.test", "https://hub-b.test"] }),

@@ -72,8 +72,12 @@
     const pathPart = slash === -1 ? "" : rule.slice(slash); // begins with "/"
     if (!hostPort) return null;
 
+    // Wildcards in the HOST must never cross a path separator: compiling them to ".*"
+    // let "*.example.com" match "https://evil.net/path/allowed.example.com" because the
+    // wildcard swallowed "/path/allowed". "[^/]*" still permits dots (multi-level
+    // subdomains such as "a.b.example.com") but cannot leave the host segment.
     const hostHasWildcard = hostPort.includes("*");
-    let hostPattern = escapeRegExp(hostPort).replace(/\\\*/g, ".*");
+    let hostPattern = escapeRegExp(hostPort).replace(/\\\*/g, "[^/]*");
     // A bare name without wildcards ("example.com") covers the host itself and every
     // subdomain ("www.example.com", "a.b.example.com") but not "evilexample.com":
     // the optional prefix must end in a dot.
@@ -144,6 +148,16 @@
     return normalizeMode(opts.mode) === MODE_WHITELIST ? matched : !matched;
   }
 
+  /**
+   * Fail-closed gate used by the content script. Before the first settings read
+   * resolves (`ready === false`) the button must stay hidden, otherwise a fast
+   * selection could flash the button under the implicit empty-blacklist default.
+   */
+  function resolveSelectionGate({ ready = false, url, mode, rules, hubUrl, blockedOrigins } = {}) {
+    if (!ready) return false;
+    return isSelectionButtonAllowed(url, { mode, rules, hubUrl, blockedOrigins });
+  }
+
   root.PersonaUrlRules = {
     MODE_BLACKLIST,
     MODE_WHITELIST,
@@ -154,5 +168,6 @@
     urlMatchesAnyRule,
     originOf,
     isSelectionButtonAllowed,
+    resolveSelectionGate,
   };
 })(typeof globalThis !== "undefined" ? globalThis : this);

@@ -158,4 +158,70 @@ describe("AuthorizeBrowser", () => {
     });
     expect(nav).toHaveBeenCalledWith({ name: "persona" });
   });
+
+  it("drops a stale decide reply after switching to another request (#19503 review race)", async () => {
+    // Two independently controllable approve calls: req-old's Allow reply is held
+    // open, the component switches to req-new, and only then the old reply resolves
+    // with a 2-digit number. The old number/state must never overwrite req-new's card.
+    let resolveOld: ((v: BrowserLoginApproveResponse) => void) | null = null;
+    const oldDecide = new Promise<BrowserLoginApproveResponse>((resolve) => {
+      resolveOld = resolve;
+    });
+    const calls: Array<{ id?: string; allow?: boolean }> = [];
+    const approve = vi.fn(async (body: { id: string; hub: string; allow?: boolean; show_number?: boolean }) => {
+      calls.push(body);
+      if (body.id === "req-old" && body.allow === true) return oldDecide;
+      if (body.allow === undefined) {
+        return { name: "Extension NEW", state: "scanned", source: "198.51.100.9", network: "lan" };
+      }
+      return { name: "Extension NEW", state: "confirm", number: "11" };
+    });
+
+    function renderWith(id: string) {
+      act(() => {
+        root.render(
+          <AuthorizeBrowser
+            requestId={id}
+            onToggleSidebar={() => {}}
+            deps={{ getHubId: async () => "hub-1", approve }}
+          />,
+        );
+      });
+    }
+
+    renderWith("req-old");
+    await flush();
+    expect(host.querySelector('[data-testid="authorize-browser-allow"]')).not.toBeNull();
+
+    // Click Allow on req-old; its decide promise stays pending.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="authorize-browser-allow"]')!.click();
+    });
+    expect(calls.some((c) => c.id === "req-old" && c.allow === true)).toBe(true);
+
+    // Switch to req-new before the old decide resolves.
+    renderWith("req-new");
+    await flush();
+    expect(calls[0]).toEqual({ id: "req-old", hub: "hub-1" });
+    expect(calls.some((c) => c.id === "req-new" && !("allow" in c))).toBe(true);
+
+    // req-new is ready; approve it to its own confirm number "11".
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="authorize-browser-allow"]')!.click();
+    });
+    await flush();
+    expect(host.querySelector('[data-testid="authorize-browser-number"]')?.textContent).toBe("11");
+
+    // Now the stale req-old decide resolves with a different number "99".
+    await act(async () => {
+      resolveOld!({ name: "Extension OLD", state: "confirm", number: "99" });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await flush();
+
+    // The visible number must remain req-new's "11", never the stale "99".
+    expect(host.querySelector('[data-testid="authorize-browser-number"]')?.textContent).toBe("11");
+    expect(text()).not.toContain("99");
+  });
 });

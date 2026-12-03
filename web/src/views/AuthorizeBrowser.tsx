@@ -100,6 +100,10 @@ export function AuthorizeBrowser({ requestId, onToggleSidebar, deps }: Authorize
 
   const depsRef = useRef(deps);
   depsRef.current = deps;
+  // Bumped whenever the request id changes or the component unmounts. A decide()
+  // reply that resolves after a switch must not overwrite the new request's state
+  // or 2-digit number (deployment review race).
+  const actionGenRef = useRef(0);
 
   useEffect(() => {
     if (!trimmedId) {
@@ -108,6 +112,8 @@ export function AuthorizeBrowser({ requestId, onToggleSidebar, deps }: Authorize
       return;
     }
     let live = true;
+    // Switching to another request invalidates any decide() still in flight for the old one.
+    const generation = ++actionGenRef.current;
     setView({ kind: "loading" });
     setActionError("");
     setBusyAction(null);
@@ -118,13 +124,13 @@ export function AuthorizeBrowser({ requestId, onToggleSidebar, deps }: Authorize
     (async () => {
       try {
         const resolvedHubId = await readHubId();
-        if (!live) return;
+        if (!live || generation !== actionGenRef.current) return;
         setHubId(resolvedHubId);
         const reply = await callApprove({ id: trimmedId, hub: resolvedHubId });
-        if (!live) return;
+        if (!live || generation !== actionGenRef.current) return;
         setView(mapReplyToState(reply));
       } catch (err) {
-        if (!live) return;
+        if (!live || generation !== actionGenRef.current) return;
         if (isExpiredOrCancelled(err)) {
           setView({ kind: "expired" });
           return;
@@ -135,6 +141,7 @@ export function AuthorizeBrowser({ requestId, onToggleSidebar, deps }: Authorize
 
     return () => {
       live = false;
+      actionGenRef.current += 1;
     };
   }, [trimmedId]);
 
@@ -150,6 +157,7 @@ export function AuthorizeBrowser({ requestId, onToggleSidebar, deps }: Authorize
 
   async function decide(allow: boolean) {
     if (!trimmedId || !hubId || busyAction) return;
+    const generation = actionGenRef.current;
     setBusyAction(allow ? "allow" : "decline");
     setActionError("");
     const callApprove = depsRef.current?.approve ?? defaultApprove;
@@ -157,15 +165,19 @@ export function AuthorizeBrowser({ requestId, onToggleSidebar, deps }: Authorize
       const reply = await callApprove(
         allow ? { id: trimmedId, hub: hubId, allow: true, show_number: true } : { id: trimmedId, hub: hubId, allow: false },
       );
+      // A request switch (or unmount) happened while the decide was in flight:
+      // drop this reply instead of overwriting the new request's card/number.
+      if (generation !== actionGenRef.current) return;
       setView(mapReplyToState(reply));
     } catch (err) {
+      if (generation !== actionGenRef.current) return;
       if (isExpiredOrCancelled(err)) {
         setView({ kind: "expired" });
       } else {
         setActionError(errorText(err));
       }
     } finally {
-      setBusyAction(null);
+      if (generation === actionGenRef.current) setBusyAction(null);
     }
   }
 
