@@ -327,19 +327,26 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		// Asked for explicitly: every device, the Feishu bot too, and no separate push when this turn ends. pushResult holds
 		// it to its track's push_cap (track_attention.go), and the track tells immersive mode where it is from.
+		decision := s.classifyNotifyAlert(ctx, machine, self, a.PushLevel, a.OwnerQuote, cardNotifyUser, time.Now())
 		notifID := "ntf_" + randomHex(8)
-		res, err := s.pushResult(withCard(ctx, cardNotifyUser), Notification{ID: notifID, Subtitle: "Persona", DeviceID: machine, SessionID: self, Title: a.Title, Body: a.Body,
-			Asked: true, Level: a.PushLevel, RelatedKey: clip(strings.TrimSpace(a.RelatedKey), 200), Track: space})
+		res, err := s.pushResult(withCard(ctx, decision.CardSource), Notification{ID: notifID, Subtitle: "Persona", DeviceID: machine, SessionID: self, Title: a.Title, Body: a.Body,
+			Asked: true, Level: a.PushLevel, RelatedKey: clip(strings.TrimSpace(a.RelatedKey), 200), Track: space, GateClass: decision.GateClass})
 		if err != nil {
 			return "", err
 		}
-		// The Feishu bot and the channels with pushes on (channels_copies.go), unless the hub's low-distraction mode held
-		// the notice for the briefing (a P1 one, or a repeat of a related key within 12 hours): a copy there would
-		// interrupt where the phone does not, as a conclusion's card would (push_quiet.go). A held notice marks no
-		// channel pushed, so a turn-end mirror goes as it would without it (#8268).
+		if res.Held && res.Reason == assistantwire.PushHeldDecisionGate && decision.HeldReason != "" {
+			res.Reason = decision.HeldReason
+		}
+		if !res.Held && decision.ConsumeQuoteKey != "" {
+			s.consumeOwnerNotifyQuote(ctx, decision.ConsumeQuoteKey, time.Now())
+		}
+		// The Feishu bot and the channels with pushes on (channels_copies.go), unless the hub's low-distraction mode or
+		// default decision-rights gate held the notice off the phone: a copy there would interrupt where the phone does
+		// not, as a conclusion's card would (push_quiet.go). A held notice marks no channel pushed, so a turn-end mirror
+		// goes as it would without it (#8268).
 		var copies *copyReport
 		if res.Held {
-			s.logf("assistant: notify_user held by low-distraction mode (%s): no copy to the chat channels", res.Reason)
+			s.logf("assistant: notify_user held (%s): no copy to the chat channels", res.Reason)
 		} else {
 			copies = s.channelsCopied(machine, self, a.Title, a.Body)
 		}
@@ -347,7 +354,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		s.recordNotification(ctx, notificationEntry{
 			id:         notifID,
 			kind:       assistantwire.NotificationKindNotifyUser,
-			source:     cardNotifyUser,
+			source:     decision.CardSource,
 			title:      a.Title,
 			body:       a.Body,
 			machineID:  machine,
@@ -2531,6 +2538,7 @@ type notifyUserArgs struct {
 	Body       string `json:"body"`
 	PushLevel  string `json:"push_level"`
 	RelatedKey string `json:"related_key"`
+	OwnerQuote string `json:"owner_quote"`
 }
 
 // parseNotifyUserArgs reads and checks a notify_user call. An empty level is passed through, not normalised to P1: with

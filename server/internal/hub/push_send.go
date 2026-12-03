@@ -106,6 +106,11 @@ func (p *Pusher) sendFromPolicyTracked(manager string, policy pushPolicy, build 
 		pushID = id
 		rule = p.hushRule(rule) // quiet mode: without a sound on every device (push_attention.go)
 	} else {
+		if reason := policy.decisionGateHeldReason(); reason != "" {
+			// Default decision-rights gate when push grading and attention modes are off: keep non-decision,
+			// non-subscribed, non-P0 pushes off the phone without writing hub_push_sent or ln_intercepts.
+			return 0, 0, reason, nil
+		}
 		// The switch is off, so applyPushGrading never runs; the daily delivery counts still record one logical push.
 		policy.manager = manager
 		level := policy.level
