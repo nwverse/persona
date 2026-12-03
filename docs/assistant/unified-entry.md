@@ -205,7 +205,8 @@ rule below. Native clients keep their existing two-entry presentation until they
 - **Finished** (#10922, every client; zh-Hans 已完成, ja 完了): the tasks the conversation handed out (in the main
   conversation every handed-out task, as for the other entries) that finished in the last 24 hours, seen or not, newest
   finished first and the same moment by id. Finished means the To-dos page's Just finished or Done section (closed,
-  cancelled, accepted, deployed, or a finished turn the owner has already seen; never a failed start), and a task
+  cancelled, accepted, deployed; never a failed start, and since #19378 never a finished turn the owner has seen on a
+  to-do nobody closed: that is open work in Check and close, a row of In progress), and a task
   finished at the moment its triage rule reads (`finishedAt`: its close, its accepting review, its deploy, else its last
   move). The window is `JUST_DONE_MS`, the one the To-dos page keeps Just finished by, so a row nobody has opened since
   it finished is exactly that section's: it keeps Just finished's look (the unread green as a plain dot and the word

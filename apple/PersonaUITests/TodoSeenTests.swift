@@ -1,13 +1,13 @@
 import XCTest
 
 /// Got It on the To-dos list (#5707, #7148) against the mock hub (`MOCK_TODO_LIST=1`): a Just Finished row files under
-/// Done at once, and Undo puts it back. Its compact chip shares the status line under the time and has a finger-sized
+/// Check and Close at once, still open (#19378), and Undo puts it back. Its compact chip shares the status line under the time and has a finger-sized
 /// hit area without opening the to-do. `TEST_RUNNER_PERSONA_TODOS_HUB=<mock URL>`; `TEST_RUNNER_PERSONA_SHOTS=<dir>`
 /// also saves the screens (`TEST_RUNNER_PERSONA_SHOTS_APPEARANCE` names them).
 final class TodoSeenTests: XCTestCase {
     private var app: XCUIApplication!
 
-    @MainActor func testGotItFilesAJustFinishedRowUnderDoneAndUndoPutsItBack() throws {
+    @MainActor func testGotItFilesAJustFinishedRowUnderCheckAndCloseAndUndoPutsItBack() throws {
         guard let hub = ProcessInfo.processInfo.environment["PERSONA_TODOS_HUB"] else {
             throw XCTSkip("needs scripts/mock/mock_hub.py with MOCK_TODO_LIST=1 (PERSONA_TODOS_HUB)")
         }
@@ -32,8 +32,8 @@ final class TodoSeenTests: XCTestCase {
         let undo = undoButton()
         XCTAssertTrue(undo.waitForExistence(timeout: 5), "no toast with Undo")
         let moved = app.descendants(matching: .any).matching(NSPredicate(format: "label IN %@",
-            ["Moved to Done", "已移到「已完成」", "「完了」に移動しました"])).firstMatch // i18n-ignore: the toast in each language
-        XCTAssertTrue(moved.waitForExistence(timeout: 5), "Got It did not immediately say Moved to Done")
+            ["Moved to Check and close", "已移到「待你确认完成」", "「完了の確認待ち」に移動しました"])).firstMatch // i18n-ignore: the toast in each language
+        XCTAssertTrue(moved.waitForExistence(timeout: 5), "Got It did not immediately say Moved to Check and close")
         XCTAssertTrue(gotIt.waitForNonExistence(timeout: 5), "the row stayed in Just Finished")
         XCTAssertTrue(app.buttons["todos.filter"].exists, "Got It opened the to-do instead of filing it")
         XCTAssertFalse(app.buttons["todo.toggleDone"].exists, "the to-do detail opened")
