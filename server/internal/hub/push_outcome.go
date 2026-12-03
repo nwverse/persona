@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"net/url"
-	"regexp"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -14,15 +13,16 @@ import (
 	"github.com/nwverse/persona/server/internal/apns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 // pushErrorSummaryMax bounds the sanitized error summary stored in hub_push_sent.last_error and forwarded to managers.
 const pushErrorSummaryMax = 160
 
 var (
-	pushErrorURLPattern    = regexp.MustCompile(`https?://\S+`)
-	pushErrorBearerPattern = regexp.MustCompile(`(?i)\bBearer\s+\S+`)
-	pushErrorTokenPattern  = regexp.MustCompile(`\b[0-9a-fA-F]{32,}\b`)
+	pushErrorURLPattern    = lazyre.New(`https?://\S+`)
+	pushErrorBearerPattern = lazyre.New(`(?i)\bBearer\s+\S+`)
+	pushErrorTokenPattern  = lazyre.New(`\b[0-9a-fA-F]{32,}\b`)
 )
 
 // pushTrackMeta binds one alert push's logical hub_push_sent.push_id to its transport outcome aggregation and optional

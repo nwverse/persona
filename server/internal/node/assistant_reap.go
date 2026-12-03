@@ -319,6 +319,7 @@ func (n *Node) compactIdle(p *assistantProc) {
 	startedAt := time.Now().UTC()
 	p.compacting, p.compacted = true, true
 	p.releaseCompaction = state.IsMain
+	p.compactionStartedAt = startedAt
 	p.compactLang, p.compactCanceled = "", false
 	p.lastActive = startedAt
 	p.mu.Unlock()

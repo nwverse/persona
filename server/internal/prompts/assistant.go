@@ -1108,6 +1108,9 @@ type RuntimeGate struct {
 }
 
 func RenderRuntimeInstructions(r RuntimeInstructions) string {
+	if r.Dir == "" && len(r.Gates) == 0 {
+		return ""
+	}
 	return render("assistant/runtime_instructions", r)
 }
 

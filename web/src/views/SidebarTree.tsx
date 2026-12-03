@@ -6,6 +6,8 @@ import { isSpaceMuted } from "../lib/agent-filter";
 import { isQuiet, sessionHost, type AgentMutes, type Space } from "../lib/agent-groups";
 import { engineName } from "../lib/engine-names";
 import { sessionTitle } from "../lib/format";
+import { holdSidebarScroll } from "../lib/sidebar-api";
+import { sidebarKeepPlace } from "../lib/labs-sidebar-keep-place";
 import { openNewAgent } from "../lib/new-agent";
 import { useHeldSeenOrder } from "../lib/seen-rows";
 import { showsWorktreeLevel, type RepoMachine, type RepoTree, type RepoWorktree } from "../lib/agent-repos-core";
@@ -238,6 +240,18 @@ export const TreeTodoRows = memo(function TreeTodoRows({ td, top, ...p }: { td: 
   );
 });
 
+/** A to-do group's copy of an Agent row (a key prefix): with Labs › "Keep the sidebar in place" on, opening it leaves the
+ *  sidebar's scroll where it is instead of revealing its row in the Agents section (#21604). Off, `go` as it was. */
+function keepPlaceGo(go: GoFn, s: Session): GoFn {
+  return (to, open) => {
+    const click = go(to, open);
+    return (e) => {
+      if (sidebarKeepPlace()) holdSidebarScroll(`s:${s.machine_id}/${s.session_id}`);
+      click(e);
+    };
+  };
+}
+
 /** An agent and, folded under it, the agents it spawned for the same todo. */
 const TreeAgentRows = memo(function TreeAgentRows({ a, depth, showHost, keyPrefix = "", reg, hover, activeKey, go, onRowMenu }: { a: TreeAgent; depth: number } & TreeRowProps) {
   const subtree = (n: TreeAgent): Session[] => n.children.flatMap((c) => [c.session, ...subtree(c)]);
@@ -253,7 +267,7 @@ const TreeAgentRows = memo(function TreeAgentRows({ a, depth, showHost, keyPrefi
           </button>
         )}
         <div className="min-w-0 flex-1">
-          <SessionRow s={s} k={key} reg={reg} hover={hover} active={activeKey === key} to={{ name: "session", mid: s.machine_id, sid: s.session_id }} go={go} host={showHost && sessionHost(s) !== "herdr" && sessionHost(s) !== "botmux" ? engineName(sessionHost(s)) : undefined} onMenu={onRowMenu} />
+          <SessionRow s={s} k={key} reg={reg} hover={hover} active={activeKey === key} to={{ name: "session", mid: s.machine_id, sid: s.session_id }} go={keyPrefix ? keepPlaceGo(go, s) : go} host={showHost && sessionHost(s) !== "herdr" && sessionHost(s) !== "botmux" ? engineName(sessionHost(s)) : undefined} onMenu={onRowMenu} />
         </div>
       </div>
       {a.children.length > 0 && (
