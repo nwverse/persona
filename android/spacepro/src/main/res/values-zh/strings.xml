@@ -294,7 +294,6 @@
     <string name="spacepro_overview_title">总览</string>
     <string name="spacepro_overview_open">总览</string>
     <string name="spacepro_overview_recall">召回总览到面前</string>
-    <string name="spacepro_overview_recall_hint">总览会停在你放置的位置，随时可以召回到面前。</string>
     <string name="spacepro_overview_refresh">刷新</string>
     <string name="spacepro_overview_done_yesterday">昨天完成</string>
     <string name="spacepro_overview_done_none">昨天没有完成的事项</string>

@@ -312,7 +312,6 @@
     <string name="spacepro_overview_title">Overview</string>
     <string name="spacepro_overview_open">Overview</string>
     <string name="spacepro_overview_recall">Bring overview here</string>
-    <string name="spacepro_overview_recall_hint">The overview stays where you place it. Bring it back in front of you any time.</string>
     <string name="spacepro_overview_refresh">Refresh</string>
     <string name="spacepro_overview_done_yesterday">Done yesterday</string>
     <string name="spacepro_overview_done_none">Nothing finished yesterday</string>

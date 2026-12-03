@@ -294,7 +294,6 @@
     <string name="spacepro_overview_title">概要</string>
     <string name="spacepro_overview_open">概要</string>
     <string name="spacepro_overview_recall">概要を手前に戻す</string>
-    <string name="spacepro_overview_recall_hint">概要は置いた場所にとどまります。いつでも手前に戻せます。</string>
     <string name="spacepro_overview_refresh">更新</string>
     <string name="spacepro_overview_done_yesterday">昨日完了</string>
     <string name="spacepro_overview_done_none">昨日完了したものはありません</string>
