@@ -180,6 +180,27 @@ describe("QueuePanel row actions", () => {
     expect(Boolean(rows()[0].querySelector("[data-send-now]"))).toBe(queue_send_now);
   });
 
+  it("offers Send now for a pane Codex session whose node advertises no explicit queue capability (#21867)", async () => {
+    vi.mocked(api).mockResolvedValue({});
+    const codex: Session = { ...session, agent: "codex", source_kind: undefined, capabilities: undefined, queued: ["First queued Codex note"] } as unknown as Session;
+    render(<QueuePanel session={codex} draftKey="qp-codex-send" canEdit />);
+    // Edit/delete stay (queue_edit fallback), and Send now is offered for Codex too.
+    expect(rows()[0].querySelector("[data-queue-edit]")).not.toBeNull();
+    const send = within(0, "[data-send-now]");
+    click(send);
+    expect(calls()).toEqual([["/sessions/m/s/queue/send-now", {}]]);
+    await settle();
+  });
+
+  it("hides Send now for a Codex row whose node explicitly disables it (external owner, Desktop, no app-server route) (#21867)", () => {
+    const codex: Session = {
+      ...session, agent: "codex", source_kind: "codex_app_server",
+      capabilities: { queue_edit: false, queue_send_now: false }, queued: ["Native read-only queue"],
+    } as unknown as Session;
+    render(<QueuePanel session={codex} draftKey="qp-codex-disabled" canEdit />);
+    expect(rows()[0].querySelector("[data-send-now]")).toBeNull();
+  });
+
   it("says in the Persona chat's words what sending now does", () => {
     const persona = { ...session, agent: undefined, assistant: true, queued: ["我的"] } as unknown as Session;
     render(<QueuePanel session={persona} draftKey="qp-persona-send" canEdit persona="Nova" />);
