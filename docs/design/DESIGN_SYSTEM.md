@@ -5534,7 +5534,6 @@ show acceptance without claiming execution finished, and keep failures visible w
 never borrows watch evidence from supervision history. Existing non-watch waits keep their conditions visible
 when waiting details are expanded. These controls share the existing button tokens, keyboard behavior and wrapped
 button group; no new motion or visual tokens are introduced.
-
 ## New Agent directory admission
 
 Who this serves: people starting an Agent from any web entry, including Inbox. Start accepts an absolute folder path;
