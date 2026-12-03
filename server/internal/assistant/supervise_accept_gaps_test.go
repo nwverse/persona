@@ -29,6 +29,8 @@ func TestAcceptanceGapsRefuseBareAccepted(t *testing.T) {
 		{"report Missing", gapReport("Missing", "Production validation"), metChecks()},
 		{"report legacy missing", gapReport("还缺", "Production validation"), metChecks()}, // i18n-ignore: legacy field label
 		{"unmet check", "The analysis is ready.", []ReviewCheck{{Criterion: "Production validation", Met: false, Evidence: "Not run"}}},
+		{"pending Chinese verification", "The analysis is ready.", []ReviewCheck{{Criterion: "Production validation", Met: true, Evidence: "待验证"}}}, // i18n-ignore: agent evidence
+		{"missing Chinese screenshots", "The analysis is ready.", []ReviewCheck{{Criterion: "Production validation", Met: true, Evidence: "仍缺截图"}}}, // i18n-ignore: agent evidence
 		{"explicit evidence gap", "The analysis is ready.", []ReviewCheck{{Criterion: "Production validation", Met: true, Evidence: "Production verification is still missing"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -92,6 +94,8 @@ func TestAcceptanceGapEvidenceBoundaries(t *testing.T) {
 		text string
 		gap  bool
 	}{
+		{"待验证", true}, {"仍缺截图", true}, {"本地通过；仍缺截图", true}, {"现场效果待验证", true}, // i18n-ignore: agent evidence
+		{"待办已全部完成", false}, // i18n-ignore: completed work is not a gap
 		{"Not run", true}, {"Missing: live check", true}, {"Tests not yet run", true},
 		{"Local checks passed; pending verification on device", true}, {"未验证线上效果", true}, // i18n-ignore: agent evidence
 		{"The hypothesis does not hold", false}, {"The experiment was inconclusive", false},
@@ -171,5 +175,48 @@ func TestAcceptanceGapsLatestAnswerSupersedesPreview(t *testing.T) {
 	f.setItems(proto.Item{Role: "assistant", Kind: proto.KindText, Text: gapReport("Verified", "Production validation passed"), TS: time.Now()})
 	if _, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{"verdict": reviewAccepted, "checks": metChecks()})); err != nil {
 		t.Fatalf("stale preview overrode current report: %v", err)
+	}
+}
+
+func TestAcceptanceGapsCompletionWordingIsNotGap(t *testing.T) {
+	s, _, todo := acceptanceGapTask(t, "The available work is complete.")
+	checks := metChecks()
+	checks[0].Evidence = "待办已全部完成" // i18n-ignore: completed work is not a gap
+	if _, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{"verdict": reviewAccepted, "checks": checks})); err != nil {
+		t.Fatal(err)
+	}
+	if todoNow(s, todo.ID).DoneAt == nil {
+		t.Fatal("completed work was not accepted")
+	}
+}
+
+func TestAcceptanceGapsDeclineRequiresRationale(t *testing.T) {
+	for _, policy := range []string{orchestrationGuided, orchestrationModelLed} {
+		t.Run(policy, func(t *testing.T) {
+			s, _, todo := acceptanceGapTask(t, "The available work is complete.")
+			setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = policy })
+			checks := metChecks()
+			checks[0].Met, checks[0].Evidence = false, "Not run"
+			before := len(todoNow(s, todo.ID).Supervision.Reviews)
+			for _, ending := range []string{"", ".", ".   ", ";   ", "; Reason:   "} {
+				note := "No follow-up: " + checks[0].Criterion + ending
+				_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{"verdict": reviewAccepted, "checks": checks, "note": note}))
+				if err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap") {
+					t.Fatalf("reason-free decline accepted: %q: %v", note, err)
+				}
+				cur := todoNow(s, todo.ID)
+				if cur.DoneAt != nil || len(cur.Supervision.Reviews) != before {
+					t.Fatal("refused decline changed the task or audit")
+				}
+			}
+			note := "No follow-up: " + checks[0].Criterion + ". Reason: The experiment was retired."
+			if _, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{"verdict": reviewAccepted, "checks": checks, "note": note})); err != nil {
+				t.Fatal(err)
+			}
+			saved := triageLatestReview(todoNow(s, todo.ID).Supervision)
+			if len(saved.Checks) != 2 || saved.Checks[0].Met || saved.Checks[0].Evidence != "Not run" {
+				t.Fatalf("unmet audit changed: %+v", saved)
+			}
+		})
 	}
 }
