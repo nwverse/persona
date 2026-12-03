@@ -193,8 +193,9 @@ export function useSidebarTransition(opts: {
     if (!state.active) {
       cancelAnimationFrame(raf.current);
       activeRun.current = false;
-      // what went is unmounted now: its held last frame can go
-      for (const a of moving.current?.keep ?? []) a.cancel();
+      // what went is unmounted now: its held last frame can go; a motion left partway (narrowed past the breakpoint,
+      // reduced motion turned on, no layout) has its parts still moving too, which nothing could stop once let go
+      for (const a of [...(moving.current?.anims ?? []), ...(moving.current?.keep ?? [])]) a.cancel();
       moving.current = null;
       clearIfDirty();
       return;
@@ -232,6 +233,10 @@ export function useSidebarTransition(opts: {
       });
       return;
     }
+    // frames from here on (the window's chrome changed since a motion in transforms started): that motion's animations
+    // would draw over them, and its end would clear the column's width under them
+    for (const a of [...(moving.current?.anims ?? []), ...(moving.current?.keep ?? [])]) a.cancel();
+    moving.current = null;
     const fromW = activeRun.current ? liveW.current : targetWidth(state.from, column);
     const toW = targetWidth(state.to, column);
     liveW.current = fromW;

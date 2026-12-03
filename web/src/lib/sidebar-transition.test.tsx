@@ -6,8 +6,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
+// the motion in transforms (moveSidebar), used only once preloadSidebarMotion() loaded it and the column can animate:
+// what it started, so a test can see what was stopped
+const moved = vi.hoisted(() => ({ runs: [] as { anims: { cancel: () => void }[]; keep: { cancel: () => void }[] }[] }));
+vi.mock("./sidebar-motion", () => ({
+  moveSidebar: () => {
+    const animation = () => ({ cancel: vi.fn(), finished: new Promise(() => {}) });
+    const run = { anims: [animation()], keep: [animation()], followers: [] };
+    moved.runs.push(run);
+    return run;
+  },
+}));
 import { PANEL_GAP, SIDEBAR_DEFAULT, setSidebarCollapsed, takeFocusHandoff, toggleSidebarColumn, useLayout } from "./layout";
-import { SIDEBAR_COLLAPSE_MS, SIDEBAR_EXPAND_MS, SIDEBAR_RAIL_WIDTH, useSidebarTransition, type MacContourDriver, type SidebarMode } from "./sidebar-transition";
+import { preloadSidebarMotion, SIDEBAR_COLLAPSE_MS, SIDEBAR_EXPAND_MS, SIDEBAR_RAIL_WIDTH, useSidebarTransition, type MacContourDriver, type SidebarMode } from "./sidebar-transition";
 import { CollapseButton } from "../views/SidebarRail";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -494,5 +505,44 @@ describe("useSidebarTransition", () => {
     advanceFrame(SIDEBAR_COLLAPSE_MS);
     expect(fullLayer()).toBeNull();
     act(() => setSidebarCollapsed(false));
+  });
+});
+
+describe("useSidebarTransition's motion in transforms", () => {
+  it("stops every part of a motion left partway, not only what the leaving layer keeps", async () => {
+    preloadSidebarMotion();
+    await vi.dynamicImportSettled();
+    // the column can animate: the transform path (jsdom has no Web Animations)
+    Object.defineProperty(HTMLElement.prototype, "animate", { value: () => ({}), configurable: true, writable: true });
+    try {
+      act(() => root.render(<Harness mode="expanded" />));
+      act(() => root.render(<Harness mode="rail" />));
+      expect(moved.runs).toHaveLength(1);
+      const run = moved.runs[0]!;
+      act(() => root.render(<Harness mode="rail" narrow />)); // narrowed past the breakpoint before it ended
+      expect(run.keep[0]!.cancel).toHaveBeenCalled();
+      expect(run.anims[0]!.cancel).toHaveBeenCalled();
+    } finally {
+      delete (HTMLElement.prototype as { animate?: unknown }).animate;
+    }
+  });
+
+  it("stops a motion in transforms when the next one is drawn in frames (the window's chrome changed)", async () => {
+    preloadSidebarMotion();
+    await vi.dynamicImportSettled();
+    Object.defineProperty(HTMLElement.prototype, "animate", { value: () => ({}), configurable: true, writable: true });
+    try {
+      moved.runs.length = 0;
+      act(() => root.render(<Harness mode="expanded" />));
+      act(() => root.render(<Harness mode="rail" />));
+      const run = moved.runs[0]!;
+      act(() => root.render(<Harness mode="expanded" macWindowed />)); // drawn in frames from here
+      expect(moved.runs).toHaveLength(1);
+      expect(frames.size).toBe(1);
+      expect(run.anims[0]!.cancel).toHaveBeenCalled();
+      expect(run.keep[0]!.cancel).toHaveBeenCalled();
+    } finally {
+      delete (HTMLElement.prototype as { animate?: unknown }).animate;
+    }
   });
 });
