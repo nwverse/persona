@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { componentPage, connect, decodeState, encodeState, ExtError, image, isWidget, open, values, type Program } from "./index.ts";
 import { View } from "./components.ts";
+import { inboxScopeChannelID, inboxScopeLocalID, inboxScopeMachineID, inboxScopeSessionID } from "./wire.ts";
 
 // A hub's end of connect(): send a request, wait for its answer.
 function harness(prog: Program) {
@@ -651,8 +652,8 @@ test("inbox scopes", async () => {
     id: "example", version: "1.0.0",
     inboxScopes: {
       agents: {
-        list: () => ({ scopes: [{ id: "reviewer", name: "Reviewer", session: { machine_id: "m1", session_id: "s1" } }] }),
-        channels: ({ scope }) => ({ channels: [{ source: "example", id: scope }, { source: "mail" }] }),
+        list: () => ({ scopes: [{ id: inboxScopeLocalID("reviewer"), name: "Reviewer", session: { machine_id: inboxScopeMachineID("m1"), session_id: inboxScopeSessionID("s1") } }] }),
+        channels: ({ scope }) => ({ channels: [{ source: "example", id: inboxScopeChannelID(scope) }, { source: "mail" }] }),
       },
     },
   });
