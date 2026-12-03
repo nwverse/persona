@@ -399,7 +399,13 @@ export function navigate(r: Route | string, replace = false, state: Record<strin
   const to = typeof r === "string" ? BASE + r : href(r);
   // the query is part of the address (/s/…?view=term): the same page with another view is somewhere else.
   // A replace still applies at the same address: reselecting a drill-down as a root clears its entry state (#12055).
-  if (to === location.pathname + location.search && !replace) return;
+  if (to === location.pathname + location.search && !replace) {
+    if (state && typeof state.card === "string") {
+      history.replaceState({ ...(history.state && typeof history.state === "object" ? history.state : null), ...state }, "", to);
+      routeChanged();
+    }
+    return;
+  }
   if (!replace && typeof r !== "string" && r.name === "machine") state = { ...state, machineBack: location.pathname + location.search };
   returnedTo = "";
   // From inside an open overlay (a drawer's link, a sheet's action): the new page takes the overlay's entry, so Back
