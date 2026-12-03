@@ -982,7 +982,7 @@
       "description": "What the owner did in the source after the thread's newest incoming messages, as evidence (docs/assistant/inbox.md \"Handled elsewhere\"): a reply (with done replied) or a reaction (on an ordinary thing, no done). The hub asks the Inbox triage model what it means for an open Needs you item instead of filing it on the report; a hub that does not know the field ignores it.",
       "type": "object",
       "properties": {
-        "kind": {"type": "string", "enum": ["reply", "reaction"], "description": "reply or reaction."},
+        "kind": {"$ref": "#/$defs/ConnectorOwnerResponseKind"},
         "text": {"type": "string", "description": "The owner's reply text, for a reply; the hub keeps the first 1000 characters."},
         "reaction": {"type": "string", "description": "The reaction type, for a reaction (for example OK)."},
         "on": {"type": "string", "description": "The message the reply answers or the reaction is on, when known."},
@@ -990,6 +990,12 @@
         "position": {"type": "string", "description": "A stable mark of this response: the hub records it once it files the item, so moving the item back is never undone by the same response."}
       },
       "required": ["kind", "position"]
+    },
+    "ConnectorOwnerResponseKind": {
+      "description": "What the owner did: reply (wrote in the thread) or reaction (reacted to a message).",
+      "type": "string",
+      "enum": ["reply", "reaction"],
+      "x-enum": "closed"
     },
     "ConnectorLarkChatID": {
       "type": "string",

@@ -5436,8 +5436,7 @@ export interface ConnectorOwnerPromise {
  * know the field ignores it.
  */
 export interface ConnectorOwnerResponse {
-  /** reply or reaction. */
-  kind: string;
+  kind: ConnectorOwnerResponseKind;
   /** The owner's reply text, for a reply; the hub keeps the first 1000 characters. */
   text?: string;
   /** The reaction type, for a reaction (for example OK). */
@@ -5451,6 +5450,27 @@ export interface ConnectorOwnerResponse {
    * undone by the same response.
    */
   position: string;
+}
+
+/**
+ * What the owner did: reply (wrote in the thread) or reaction (reacted to a message).
+ */
+export type ConnectorOwnerResponseKind = "reply" | "reaction";
+export const CONNECTOR_OWNER_RESPONSE_KINDS: readonly ConnectorOwnerResponseKind[] = ["reply", "reaction"];
+
+/** A ConnectorOwnerResponseKind this app does not know, kept as it came. */
+export interface UnknownConnectorOwnerResponseKind {
+  unknown: string;
+}
+
+/** A raw ConnectorOwnerResponseKind: one this app knows, or UnknownConnectorOwnerResponseKind with the raw value. */
+export function parseConnectorOwnerResponseKind(raw: string): ConnectorOwnerResponseKind | UnknownConnectorOwnerResponseKind {
+  const known = CONNECTOR_OWNER_RESPONSE_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownConnectorOwnerResponseKind = { unknown: raw };
+  return unknown;
 }
 
 /**

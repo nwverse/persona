@@ -5051,8 +5051,7 @@ type ConnectorOwnerPromise struct {
 // done). The hub asks the Inbox triage model what it means for an open Needs you item instead of filing it on the
 // report; a hub that does not know the field ignores it.
 type ConnectorOwnerResponse struct {
-	// reply or reaction.
-	Kind string `json:"kind"`
+	Kind ConnectorOwnerResponseKind `json:"kind"`
 	// The owner's reply text, for a reply; the hub keeps the first 1000 characters.
 	Text string `json:"text,omitempty"`
 	// The reaction type, for a reaction (for example OK).
@@ -5064,6 +5063,27 @@ type ConnectorOwnerResponse struct {
 	// A stable mark of this response: the hub records it once it files the item, so moving the item back is never undone
 	// by the same response.
 	Position string `json:"position"`
+}
+
+// ConnectorOwnerResponseKind: what the owner did: reply (wrote in the thread) or reaction (reacted to a message).
+// A value this side does not know keeps its raw string and is not Valid.
+type ConnectorOwnerResponseKind string
+
+const (
+	ConnectorOwnerResponseKindReply    ConnectorOwnerResponseKind = "reply"
+	ConnectorOwnerResponseKindReaction ConnectorOwnerResponseKind = "reaction"
+)
+
+// ConnectorOwnerResponseKinds are the values of ConnectorOwnerResponseKind, in order.
+var ConnectorOwnerResponseKinds = []ConnectorOwnerResponseKind{ConnectorOwnerResponseKindReply, ConnectorOwnerResponseKindReaction}
+
+// Valid reports whether v is one of ConnectorOwnerResponseKinds.
+func (v ConnectorOwnerResponseKind) Valid() bool {
+	switch v {
+	case ConnectorOwnerResponseKindReply, ConnectorOwnerResponseKindReaction:
+		return true
+	}
+	return false
 }
 
 // ConnectorLarkChatID: A Lark group chat's ID.

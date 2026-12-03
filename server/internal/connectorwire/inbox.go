@@ -98,23 +98,30 @@ type InboxThing struct {
 	OwnerResponse *OwnerResponse `json:"owner_response,omitempty"`
 }
 
+// OwnerResponseKind is what the user did in the source (OwnerResponse.Kind): a closed set. A kind this hub does not
+// know is not evidence (Known).
+type OwnerResponseKind string
+
 // Kinds of an OwnerResponse.
 const (
-	OwnerResponseReply    = "reply"    // the user wrote the thread's newest messages (with Done: DoneReplied)
-	OwnerResponseReaction = "reaction" // the user has a reaction on one of the unanswered incoming messages (no Done)
+	OwnerResponseReply    OwnerResponseKind = "reply"    // the user wrote the thread's newest messages (with Done: DoneReplied)
+	OwnerResponseReaction OwnerResponseKind = "reaction" // the user has a reaction on one of the unanswered incoming messages (no Done)
 )
+
+// Known says whether k is one of the kinds.
+func (k OwnerResponseKind) Known() bool { return k == OwnerResponseReply || k == OwnerResponseReaction }
 
 // OwnerResponse is the user's own response in the source, as a connector saw it. Kind is OwnerResponseReply or
 // OwnerResponseReaction. Text is a reply's words (the connector may cut them), Reaction the source's key of a reaction
 // ("OK", "THUMBSUP"). On is the message replied or reacted to, when known. Position is the evidence's stable key in the
 // connector's own words (a message position, "reaction:<message>:<key>"): the same response always has the same one.
 type OwnerResponse struct {
-	Kind     string    `json:"kind"`
-	Text     string    `json:"text,omitempty"`
-	Reaction string    `json:"reaction,omitempty"`
-	On       string    `json:"on,omitempty"`
-	At       time.Time `json:"at,omitzero"`
-	Position string    `json:"position"`
+	Kind     OwnerResponseKind `json:"kind"`
+	Text     string            `json:"text,omitempty"`
+	Reaction string            `json:"reaction,omitempty"`
+	On       string            `json:"on,omitempty"`
+	At       time.Time         `json:"at,omitzero"`
+	Position string            `json:"position"`
 }
 
 // OwnerPromise carries the exact source of a hand-typed follow-up. Request
