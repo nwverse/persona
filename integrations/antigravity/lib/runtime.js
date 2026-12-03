@@ -416,7 +416,7 @@ function readNativeError(rawId,native=nativeStateOf(rawId),transcript=exportedTr
   if (!transcriptKey || native?.status !== "CASCADE_RUN_STATUS_IDLE") return -1;
   const entry = noCutChecks.get(rawId);
   return entry?.retryAt === 0 && entry.cut === undefined && Number.isInteger(entry.verifiedSteps) &&
-    entry.key === transcriptKey + "\0" + nativeCutState(native) ? entry.verifiedSteps : -1;
+    entry.key === nativeCutKeyWithState(transcriptKey, native) ? entry.verifiedSteps : -1;
 }
 
 function resolvedSessionStatus(rawId, native, state, statesFailed, evidence) {
@@ -554,11 +554,15 @@ function inputKey(rawId,transcript=exportedTranscriptOf(rawId)){const input=tran
 
 function nativeCutTranscriptKey(transcript, maxStep = maxNumericStepIndex(transcript.steps)) {
   return [transcript.branch, transcript.revision, transcript.compact ? 1 : 0,
-    transcript.steps.length, maxStep].join(" ");
+    transcript.steps.length, maxStep].join("\0");
 }
 
 function nativeCutCacheKey(transcript, native) {
-  return nativeCutTranscriptKey(transcript) + " " + nativeCutState(native);
+  return nativeCutKeyWithState(nativeCutTranscriptKey(transcript), native);
+}
+
+function nativeCutKeyWithState(transcriptKey, native) {
+  return transcriptKey + "\0" + nativeCutState(native);
 }
 
 const listedTranscriptCache = new Map();
@@ -724,7 +728,7 @@ function coldHistoryCanSkipNative(rawId, native, evidence) {
   if (!Number.isInteger(count)) return true;
   const cut = noCutChecks.get(rawId);
   const needsCut = count >= 0 && evidence.maxNumericStep >= count &&
-    !(cut?.key === evidence.cutKey + "\0" + nativeCutState(native) && cut.cut === undefined && (!cut.retryAt || Date.now() < cut.retryAt));
+    !(cut?.key === nativeCutKeyWithState(evidence.cutKey, native) && cut.cut === undefined && (!cut.retryAt || Date.now() < cut.retryAt));
   const tail = nativeTails.get(rawId);
   const needsTail = evidence.missingTail?.some((index) => !tail?.found.has(index)) &&
     !(tail?.key === evidence.tailKey && (!tail.retryAt || Date.now() < tail.retryAt));
