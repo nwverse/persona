@@ -522,6 +522,7 @@ func (s *Service) loadWork(ctx context.Context) bool {
 	now := time.Now()
 	var forgot []db.SessionWork
 	var forgotIDs []string
+	var retiredReplyIDs []string
 	cards := map[string]proto.Interaction{}
 	var up map[string]proto.Interaction
 	for i := range rows {
@@ -530,6 +531,7 @@ func (s *Service) loadWork(ctx context.Context) bool {
 		if e.Work.By == conversationReplyBy {
 			if e.InteractionID != "" {
 				forgotIDs = append(forgotIDs, e.InteractionID)
+				retiredReplyIDs = append(retiredReplyIDs, e.InteractionID)
 			}
 			e.InteractionID, e.WakeAt = "", nil
 			e.Work = proto.WorkState{TurnAt: e.TurnAt}
@@ -591,6 +593,11 @@ func (s *Service) loadWork(ctx context.Context) bool {
 	}
 	for _, id := range forgotIDs {
 		s.recordEnd(id, "cancelled", nil) // kept pending across the restart for this (db ExpireStaleInteractions)
+	}
+	for _, id := range retiredReplyIDs {
+		// The interaction inventory can restore a legacy card before work loads.
+		// Ending history alone would leave that live card keeping sessionBusy true.
+		s.finishInteraction(id)
 	}
 	return true
 }
