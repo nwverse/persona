@@ -7,7 +7,7 @@ import { isQuiet, sessionHost, type AgentMutes, type Space } from "../lib/agent-
 import { engineName } from "../lib/engine-names";
 import { sessionTitle } from "../lib/format";
 import { holdSidebarScroll } from "../lib/sidebar-api";
-import { sidebarKeepPlace } from "../lib/labs-sidebar-keep-place";
+import { sidebarKeepPlace } from "../lib/labs";
 import { openNewAgent } from "../lib/new-agent";
 import { useHeldSeenOrder } from "../lib/seen-rows";
 import { showsWorktreeLevel, type RepoMachine, type RepoTree, type RepoWorktree } from "../lib/agent-repos-core";
