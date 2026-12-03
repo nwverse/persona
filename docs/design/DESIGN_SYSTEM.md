@@ -1898,10 +1898,10 @@ chat (#5033), where the panel only offers models and says plainly which one the 
   (`web/src/ui/RouteAxisFields.tsx`), the model and effort fields after them. The footer gives the model an ordered speed selector on
   `--hover-2` when the session offers choices, and Claude Code's ultracode where offered. Standard / Fast stay a
   compact pair, and Ultrafast and other advertised tiers get their own segments. A pick there keeps the panel open; outside or
-  Esc closes it. The reason a launcher can't take a pick shows once, above its models, never as a line under each one. Customize opens a 264 px flyout to the panel's left: the effort slider, the same speed selector, the engine, an exact catalog
-  reference-price line where known, and a footer that says whether the setup is the recommended one, customized or
-  saved. A launcher summary adds its weekly-remaining bar only when the existing launcher quota answer supplies a
-  weekly ratio; its tooltip names the window and reset time.
+  Esc closes it. The reason a launcher can't take a pick shows once, above its models, never as a line under each one. Customize opens a 264 px flyout to the panel's left: the effort slider, the same speed selector, the engine, the
+  model's reference price (or **Price unknown**; an Agents panel's only, "Usage placement" below), and a footer that
+  says whether the setup is the recommended one, customized or saved. A launcher summary adds its weekly-remaining bar
+  only when the existing launcher quota answer supplies a weekly ratio; its tooltip names the window and reset time.
 - Catalog refresh (#15481): a quiet **Refresh models** button with the retry icon sits above the selected launcher's
   models in the wide panel and above each expanded list in the narrow panel. Its accessible label names the launcher.
   The existing loading status appears while the button is disabled and the last list stays usable. If the request fails,
@@ -1933,8 +1933,18 @@ chat (#5033), where the panel only offers models and says plainly which one the 
   the header or the model-pill container. The composer, Session Insights and enabled sidebar details use the same
   context share and progress bar. When only the current context size is available, the composer and Session Insights
   show that token count. Cumulative usage from loaded messages has its own total. Quota bars use the established accent / orange /
-  red quota tones (≤ 30% left warning, ≤ 10% or exhausted critical); price marks use neutral `ink-2`, one to three `$` by
-  standard output price, and the flyout's values use tabular numerals. Unknown data never creates placeholder marks.
+  red quota tones (≤ 30% left warning, ≤ 10% or exhausted critical). A model row says its reference price in figures,
+  input / output per one million tokens ("$4 / $20"), at its right before the effort, in the "Latest" word's style
+  (`text-submeta` `ink-3`, tabular numerals, one line), with the same in words as its tooltip and for a screen reader.
+  The figures give way first: they take only the room the name, its marks and the row's buttons leave, and where they
+  don't fit whole they are not drawn rather than cut or wrapped, so a name is never cut short for them (the details
+  still say them). The model's details (the flyout, and the columns' effort column under the levels behind a `line`
+  rule, outside the levels' group) list **Per 1M tokens** and one figure a line as a definition list: the term in
+  `ink-3`, the amount right-aligned in `ink` at medium weight with tabular numerals, all `text-label`; cache writes that
+  cost differently for 5 minutes and 1 hour are a heading in `ink-3` over a list of their own, its terms indented
+  12 px. An unknown price draws no figure on the row and says **Price unknown** in `ink-3` in the details; no tier,
+  mark or placeholder figure stands in for it. Why figures rather than the earlier one to three `$` marks: the marks
+  said neither what a model costs nor what they counted (`docs/web/web.md` "Quota and prices").
 - Header strip (Persona chats, #5033, `PickStrip` in `web/src/views/chat/AssistantModelPanel.tsx`): one line above the
   search, 14 px side and 8 px vertical padding, a `line` rule below, 12 px `ink-2` text that truncates. It says where the
   chat's setup comes from in plain words ("Following the default · …", "Picked for this chat · …", "For this new chat ·
