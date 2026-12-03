@@ -40,6 +40,19 @@ const (
 	clipNoteFormat = clipNotePrefix + "%d" + clipNoteSuffix
 )
 
+// clipNoteStart begins every note a clipped text ends with (ClipNote's and the pages', pageTextLimit).
+const clipNoteStart = "\n…（已截断" // i18n-ignore: the hub's own note, matched back
+
+// Unclipped is an item's text without the note a page or a push ends it with where the hub cut it (FullSize set).
+func Unclipped(it proto.Item) string {
+	if it.FullSize > 0 {
+		if i := strings.LastIndex(it.Text, clipNoteStart); i >= 0 {
+			return it.Text[:i]
+		}
+	}
+	return it.Text
+}
+
 // ClipNote returns the suffix that marks a tool input string as truncated from total bytes.
 func ClipNote(total int) string { return fmt.Sprintf(clipNoteFormat, total) }
 

@@ -203,6 +203,7 @@ type Node struct {
 	agyCompactions     map[string]*agyCompactionCursor
 	projectGlobs       atomic.Int64          // counts project lookups (globProjects)
 	projectDirectories projectDirectoryCache // directory entries shared by session discovery and the usage sweep
+	dirProbes          dirProbeIndex         // bounded availability probes for Claude and Antigravity directories
 	// liveClaudeScans counts liveClaudes calls, each a glob+stat+proc scan of every sessions/*.json directory.
 	liveClaudeScans atomic.Int64
 	listPush        listPush // the list pushes sends ask for, one build at a time (notifySessionsSoon)
@@ -1400,10 +1401,14 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		route, hasRoute = sessionRouteFrom(ctx)
 	}
 	if hasRoute {
-		ctx = withSessionRoute(ctx, route)
 		if route.Kind == proto.SessionRouteAppServer {
-			p.SessionID = n.codexSessionIDForRoute(p.SessionID, route)
+			if terminal := n.codexTerminalControlRoute(method, p.SessionID); terminal.Valid() {
+				route = terminal
+			} else {
+				p.SessionID = n.codexSessionIDForRoute(p.SessionID, route)
+			}
 		}
+		ctx = withSessionRoute(ctx, route)
 	}
 	// A session a connected runtime lists is the runtime's, also when its thread is in this machine's own Codex inventory
 	// (a Codex CLI process the runtime hosts): its calls go on to the runtime below, unless a manager-leased route

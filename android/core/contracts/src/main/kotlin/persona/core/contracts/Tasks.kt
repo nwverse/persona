@@ -281,6 +281,8 @@ data class Todo(
     @WireTime @SerialName("someday_until") val somedayUntil: String? = null,
     /** Server-computed view summary (`view` on GET /api/v1/todos); null from older hubs or without `todo_view`. */
     val view: TodoSummary? = null,
+    /** Private images attached when this to-do was created (`images` on GET /api/v1/todos, #11084); metadata only. */
+    val images: List<TodoImage> = emptyList(),
 ) {
     val isDone: Boolean get() = doneAt != null
     /** Closed by cancellation, including the legacy supervision-only representation; never counted as completed (#5732). */
@@ -313,6 +315,9 @@ data class Todo(
         is TodoDue.At -> copy(dueAt = due.at.toString(), dueDate = null)
         is TodoDue.Day -> copy(dueAt = null, dueDate = due.day.toString())
     }
+
+    /** The to-do with both `due_at` and `due_date` cleared, matching `PATCH /api/v1/todos/{id}` `{due_at: null}`. */
+    fun withoutDue(): Todo = copy(dueAt = null, dueDate = null)
 }
 
 /** A to-do's due date as `PATCH /api/v1/todos/{id}` sets it: a moment (`due_at`) or a day in the user's time zone (`due_date`). */

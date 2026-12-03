@@ -112,6 +112,8 @@ func (s *Service) tool(ctx context.Context, call ToolCall) proto.ToolResult {
 		return s.toolPersonaSettings(ctx, call, args) // settings_tool.go
 	case externalSourcesReadTool, externalSourcesWriteTool:
 		return s.toolExternalSources(ctx, call, args)
+	case watchSourceTool:
+		return s.toolWatchSource(ctx, call, args)
 	case "task_plan", "agent_start", "conversation_new":
 		// The optional dispatch policy is checked first: it can refuse a model's call where the task-agent refusal
 		// below still lets a scheduled conversation through. The hub's own starts (an inbox hand-off) come through
@@ -1983,7 +1985,11 @@ func (s *Service) Action(ctx context.Context, a Action) (ActionResult, error) {
 
 // machineByName is the machine by its id, else by its name or ssh alias (any case).
 func (s *Service) machineByName(ctx context.Context, id string) (Device, bool) {
-	devices := s.devices(ctx)
+	return machineNamed(s.devices(ctx), id)
+}
+
+// machineNamed is machineByName in a machine list already read.
+func machineNamed(devices []Device, id string) (Device, bool) {
 	for _, m := range devices {
 		if m.ID == id {
 			return m, true

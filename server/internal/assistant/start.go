@@ -1563,6 +1563,7 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 		// another sent it (secret_handoff.go)
 		s.humanSent.voidSend(p.SessionID, id)
 	case err == nil && p.Human: // a paired device can also vouch for handoffUserTurn
+		s.clearExternalWatchWake(p.SessionID)
 		s.humanSent.note(p.SessionID, id, sent)
 		if said {
 			s.rememberReplyInput(ctx, p.MachineID, p.SessionID, id, received)
@@ -1890,6 +1891,12 @@ func (s *Service) sendModel(ctx context.Context, machine, sid string, p map[stri
 				}
 				if proto.ValidModelID(model) {
 					p["model"] = model
+				}
+			}
+			// And the effort it runs, so follow-up turns do not silently clear it to "".
+			if e, _ := p["effort"].(string); strings.TrimSpace(e) == "" {
+				if effort := strings.TrimSpace(c.Effort); effort != "" {
+					p["effort"] = effort
 				}
 			}
 		}

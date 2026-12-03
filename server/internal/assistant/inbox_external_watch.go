@@ -20,6 +20,80 @@ type externalWatchStore interface {
 	DeleteExternalWatch(context.Context, w.ExternalWatchID) error
 }
 
+type externalWatchWakeMark struct {
+	machine string
+	watchID w.ExternalWatchID
+	at      time.Time
+}
+
+func (s *Service) noteExternalWatchWake(machine, session string, watchID w.ExternalWatchID, at time.Time) {
+	if session == "" || watchID == "" {
+		return
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	s.inbox.watchWakes.Store(session, externalWatchWakeMark{
+		machine: machine,
+		watchID: watchID,
+		at:      at.UTC(),
+	})
+}
+
+func (s *Service) clearExternalWatchWake(session string) {
+	if session == "" {
+		return
+	}
+	s.inbox.watchWakes.Delete(session)
+}
+
+func (s *Service) activeExternalWatchWake(machine, session string, now time.Time) (w.ExternalWatchID, bool) {
+	if session == "" {
+		return "", false
+	}
+	raw, ok := s.inbox.watchWakes.Load(session)
+	if !ok {
+		return "", false
+	}
+	mark := raw.(externalWatchWakeMark)
+	if machine != "" && mark.machine != "" && mark.machine != machine {
+		return "", false
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	if delta := now.Sub(mark.at); delta < -reportLead || delta > runWatchTimeout {
+		return "", false
+	}
+	return mark.watchID, true
+}
+
+// ownerSubscribedExternalWatch reports whether (machine, session) is currently executing an
+// owner-created external watch wake (either a dedicated conversation started with OriginTask
+// pointing to a watch rule, or an active same-chat watch wake before the owner's next message).
+func (s *Service) ownerSubscribedExternalWatch(ctx context.Context, machine, session string, now time.Time) bool {
+	if session == "" {
+		return false
+	}
+	store, ok := s.store().(externalWatchStore)
+	if !ok {
+		return false
+	}
+	if origins, ok := s.conversationOrigins(); ok {
+		if o, found := origins[session]; found && o.origin == OriginTask && o.ref != "" && (machine == "" || o.machine == "" || o.machine == machine) {
+			if _, exists, err := store.ExternalWatch(ctx, w.ExternalWatchID(o.ref)); err == nil && exists {
+				return true
+			}
+		}
+	}
+	watchID, ok := s.activeExternalWatchWake(machine, session, now)
+	if !ok {
+		return false
+	}
+	_, exists, err := store.ExternalWatch(ctx, watchID)
+	return err == nil && exists
+}
+
 func (s *Service) deliverExternalWatches(ctx context.Context, store externalInboxStore, now time.Time, work w.ExternalInboxWork, watches []w.ExternalWatch) error {
 	var failures []error
 	for _, watch := range watches {
@@ -31,14 +105,20 @@ func (s *Service) deliverExternalWatches(ctx context.Context, store externalInbo
 		if !claimed {
 			continue
 		}
+		var deliverErr error
 		switch claimedWatch.OnMatch {
 		case w.ExternalWatchActionNotify:
-			if err := s.deliverExternalWatchNotify(ctx, claimedWatch, work, now); err != nil {
-				failures = append(failures, err)
-			}
+			deliverErr = s.deliverExternalWatchNotify(ctx, claimedWatch, work, now)
 		case w.ExternalWatchActionWake:
-			if err := s.deliverExternalWatchWake(ctx, claimedWatch, work, now); err != nil {
-				failures = append(failures, err)
+			deliverErr = s.deliverExternalWatchWake(ctx, claimedWatch, work, now)
+		}
+		if deliverErr != nil {
+			failures = append(failures, deliverErr)
+			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			releaseErr := store.ReleaseExternalWatchHit(releaseCtx, claimedWatch.ID, work.Key, now)
+			cancel()
+			if releaseErr != nil {
+				failures = append(failures, releaseErr)
 			}
 		}
 	}
@@ -120,6 +200,7 @@ func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.External
 			"resume_only":   true,
 			"client_msg_id": namedClientID("external watch wake\n" + string(watch.ID) + "\n" + work.Key),
 		}
+		s.noteExternalWatchWake(machine, string(watch.SessionID), watch.ID, now)
 		err := s.call(ctx, machine, DeviceAssistantSend, params, nil)
 		if err == nil {
 			return nil
@@ -129,6 +210,7 @@ func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.External
 			s.logf("inbox: external watch %s wake into %s uncertain: %v", watch.ID, short(string(watch.SessionID)), err)
 			return nil
 		}
+		s.clearExternalWatchWake(string(watch.SessionID))
 		s.logf("inbox: external watch %s originating chat %s unavailable (%v); opening a new conversation", watch.ID, short(string(watch.SessionID)), err)
 	}
 	sess, err := s.startConversation(ctx, startParams{
@@ -140,6 +222,12 @@ func (s *Service) deliverExternalWatchWake(ctx context.Context, watch w.External
 		Space:     watch.Space,
 	})
 	if err != nil {
+		if sess.SessionID != "" || startResultUnknown(err) || sendUnknown(err) {
+			// Ambiguous start after the hit was durably claimed: the node may already have created
+			// the conversation, so keep the hit claimed rather than risking a duplicate wake.
+			s.logf("inbox: external watch %s new conversation start uncertain: %v", watch.ID, err)
+			return nil
+		}
 		return err
 	}
 	if sess.SessionID != "" {
