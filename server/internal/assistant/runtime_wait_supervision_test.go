@@ -69,7 +69,7 @@ func TestRuntimeExternalWaitDeliversParkedDue(t *testing.T) {
 		explicit time.Duration
 		legacy   bool
 	}{
-		{name: "default"},
+		{name: "standard recheck", explicit: 2 * time.Hour},
 		{name: "explicit", explicit: 20 * time.Minute},
 		{name: "already expired before restart", legacy: true},
 	} {
@@ -143,13 +143,13 @@ func TestStoppedReportedBlockReachesDirectionSupervisor(t *testing.T) {
 		{"no target", nil, time.Hour, true},
 		{"unsupported check and lock", &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal,
 			Target: assistantwire.TaskWaitTarget{Ref: "https://checks.example.org/runs/421?state=pending"},
-			Reason: "Wait for the check and shared deployment lock to clear"}, time.Hour, true},
+			Reason: "Wait for the check and shared deployment lock to clear"}, time.Hour, false},
 		{"file lock", &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal,
 			Target: assistantwire.TaskWaitTarget{Ref: "file:///tmp/release.lock"},
-			Reason: "Wait for the shared deployment lock"}, time.Hour, true},
+			Reason: "Wait for the shared deployment lock"}, time.Hour, false},
 		{"opaque work item", &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal,
 			Target: assistantwire.TaskWaitTarget{Ref: "release-42"}, Reason: "Wait for the release"},
-			time.Hour, true},
+			time.Hour, false},
 		{"explicit deadline", &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitDate,
 			Reason: "Recheck after the release window"}, 90 * time.Minute, false},
 	} {

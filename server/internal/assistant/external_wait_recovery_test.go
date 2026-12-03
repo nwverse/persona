@@ -61,30 +61,34 @@ func TestUnobservedExternalParkRequiresWatchOrExplicitRecheck(t *testing.T) {
 }
 
 func TestProgressExternalWaitRequiresExplicitDeadline(t *testing.T) {
-	s, _, task := newSupervisedService(t)
-	a := task.Agents[0]
-	report := map[string]any{"kind": "progress", "phase": "waiting", "text": "Waiting for build and deployment", "wait_state": map[string]any{"waiting_on": "external", "wait_target": map[string]any{"ref": "build and deployment"}, "reason": "The build and deployment must finish"}}
-	raw, _ := json.Marshal(report)
-	if _, err := s.reportToSupervisor(t.Context(), a.MachineID, a.SessionID, raw, time.Now()); err == nil || !strings.Contains(err.Error(), "explicit until") {
-		t.Fatalf("unobserved runtime wait accepted: %v", err)
-	}
-	if got := todoNow(s, task.ID); got.WaitState != nil {
-		t.Fatal("refused report changed runtime wait")
-	}
-	report["wait_state"].(map[string]any)["until"] = time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
-	raw, _ = json.Marshal(report)
-	if _, err := s.reportToSupervisor(t.Context(), a.MachineID, a.SessionID, raw, time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	current := todoNow(s, task.ID)
-	current.Agents = append(current.Agents, TodoAgent{MachineID: a.MachineID, SessionID: "peer", LinkedAt: current.runtimeAt.Add(-time.Minute)})
-	agents := []proto.Session{
-		{MachineID: a.MachineID, SessionID: a.SessionID, Status: proto.StatusIdle, State: proto.StateIdle},
-		{MachineID: a.MachineID, SessionID: "peer", Status: proto.StatusIdle, State: proto.StateWorking},
-	}
-	signals := watchSignals(current, agents, time.Now().Add(2*time.Hour))
-	if !slices.ContainsFunc(signals, func(g superviseSignal) bool { return g.reportedBlock() && g.Session == a.SessionID }) {
-		t.Fatalf("progress deadline lost its reporter among multiple Agents: %+v", signals)
+	for _, kind := range []string{"progress", "blocked"} {
+		t.Run(kind, func(t *testing.T) {
+			s, _, task := newSupervisedService(t)
+			a := task.Agents[0]
+			report := map[string]any{"kind": kind, "phase": "waiting", "text": "Waiting for build and deployment", "wait_state": map[string]any{"waiting_on": "external", "wait_target": map[string]any{"ref": "build and deployment"}, "reason": "The build and deployment must finish"}}
+			raw, _ := json.Marshal(report)
+			if _, err := s.reportToSupervisor(t.Context(), a.MachineID, a.SessionID, raw, time.Now()); err == nil || !strings.Contains(err.Error(), "explicit until") {
+				t.Fatalf("unobserved runtime wait accepted: %v", err)
+			}
+			if got := todoNow(s, task.ID); got.WaitState != nil {
+				t.Fatal("refused report changed runtime wait")
+			}
+			report["wait_state"].(map[string]any)["until"] = time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+			raw, _ = json.Marshal(report)
+			if _, err := s.reportToSupervisor(t.Context(), a.MachineID, a.SessionID, raw, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			current := todoNow(s, task.ID)
+			current.Agents = append(current.Agents, TodoAgent{MachineID: a.MachineID, SessionID: "peer", LinkedAt: current.runtimeAt.Add(-time.Minute)})
+			agents := []proto.Session{
+				{MachineID: a.MachineID, SessionID: a.SessionID, Status: proto.StatusIdle, State: proto.StateIdle},
+				{MachineID: a.MachineID, SessionID: "peer", Status: proto.StatusIdle, State: proto.StateWorking},
+			}
+			signals := watchSignals(current, agents, time.Now().Add(2*time.Hour))
+			if !slices.ContainsFunc(signals, func(g superviseSignal) bool { return g.reportedBlock() && g.Session == a.SessionID }) {
+				t.Fatalf("progress deadline lost its reporter among multiple Agents: %+v", signals)
+			}
+		})
 	}
 }
 

@@ -801,11 +801,12 @@ dependency or date), a `wait_target` with a reference and optional kind and summ
 deadline. A new phase outside waiting clears the wait. A typed work contract can start tracking phase from the kind
 of its first report. The existing stage ledger keeps these optional fields in both to-do modes and across restarts.
 An external wait that explicitly asks the task's supervisor to act becomes an immediate blocked report. The task
-stays actionable for the supervisor. A blocked report without a watched source or deadline goes straight to the
-supervisor. If the Agent stops, the snapshot shows the reported blocker and its start time. The supervision watch
-raises a stalled reminder after one hour for an unsupported blocker, or at an explicit deadline if no park already
-handles it. A progress-only external wait retains its two-hour default and the usual parked reminder. A reminder
-asks for a recheck. A registered PR, observed check or matching Inbox event can still wake the task earlier. A bare
+stays actionable for the supervisor. A blocked report without a structured external wait goes straight to the
+supervisor. A structured external wait without a known observer must supply an explicit recheck deadline or use
+the approved command-watch form; this applies to progress and blocked reports alike. If the Agent stops, the
+snapshot shows the reported blocker and its start time. The supervision watch raises a stalled reminder after one hour for an unsupported blocker, or at an explicit deadline if no park already
+handles it. Legacy progress-only external waits retain their two-hour fallback and the usual parked reminder.
+A reminder asks for a recheck. A registered PR, observed check or matching Inbox event can still wake the task earlier. A bare
 file-lock path or private check URL supplies context until a connector publishes an event for it.
 
 For a structured task, an explicit `delivery_pr` uses a saved delivery link or the Agent's verified checkout.
