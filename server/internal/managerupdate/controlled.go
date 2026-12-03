@@ -112,11 +112,22 @@ func preflightManagerCutover(ctx context.Context, dir string, from int64, active
 	return plan, backup.CheckControlledSubscriptions(ctx, target)
 }
 
-// PreflightStandalone checks the candidate's selected database and backup prerequisites before the Manager stops.
-func (i *DevelopmentImage) PreflightStandalone(ctx context.Context, dir string, active *db.DB) error {
+// PreflightStandalone checks backup prerequisites and the shared retry deadline before the Manager stops.
+func (i *DevelopmentImage) PreflightStandalone(ctx context.Context, dir string, active *db.DB) (bool, error) {
 	if i.FromGeneration == 0 {
-		return nil
+		return true, nil
 	}
+	if deferred, err := i.retryDeferred(dir, time.Now()); deferred || err != nil {
+		return false, err
+	}
+	err := i.preflightStandalone(ctx, dir, active)
+	if err != nil && ctx.Err() == nil {
+		err = errors.Join(err, i.deferRetry(dir))
+	}
+	return err == nil, err
+}
+
+func (i *DevelopmentImage) preflightStandalone(ctx context.Context, dir string, active *db.DB) error {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	identity, err := active.Identity(ctx)
@@ -313,7 +324,7 @@ func prepareDevelopmentCutover(ctx context.Context, dir string, launcher update.
 	cutover = managerCutover{managerInstallState(dir), id}
 	// run and the old worker have both returned. Their shutdown writes and database close precede this receipt.
 	if err := cutover.state.MarkQuiesced(id); err != nil {
-		return cutover, errors.Join(err, cutover.rollbackUnconfirmed())
+		return cutover, err
 	}
 	return cutover, nil
 }
