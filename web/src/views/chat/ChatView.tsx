@@ -2459,7 +2459,17 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const handoffGroupState = useMemo(() => new Map<string, boolean>(), [mid, sid]);
   // A pending send belongs to the next exchange. Keep the completed reply and its translation usable
   // until that prompt reaches the transcript, matching chatLines' outgoing guard above.
-  const busySegment = useMemo(() => (lastLive && !outgoing ? lines.findLast((line) => line.kind === "segment")?.id : undefined), [lastLive, outgoing, lines]);
+  // A running background supervision round folds into one top-level `supervision` line placed after the owner's
+  // finished exchange, so the last top-level segment is that already-finished reply. It must not be marked busy:
+  // doing so removes its ReplyBar and translation/actions for the whole patrol (#todo). The round's own segments
+  // render inside the supervision line and never receive this marker.
+  const busySegment = useMemo(() => {
+    if (!lastLive || outgoing) return undefined;
+    const index = lines.findLastIndex((line) => line.kind === "segment");
+    if (index < 0) return undefined;
+    if (lines.slice(index + 1).some((line) => line.kind === "supervision" && line.live)) return undefined;
+    return lines[index].id;
+  }, [lastLive, outgoing, lines]);
   // the last two exchanges are always drawn (the one going on, the one just done); those before them skip drawing while
   // off screen (SegmentView `offscreen`). Not on a touch-only screen: a script moving the view (keeping it still as one
   // is drawn) can stop a fling there.

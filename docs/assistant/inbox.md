@@ -1116,21 +1116,23 @@ which users saw as one action: clear this batch they do not need to handle now. 
 
 ## Section bar (2026-11-16, #9053)
 
-One row of choices at the top of the list picks which section the Inbox shows: **Needs you · In progress · FYI · Done · All**
-(zh-Hans 需要你 · 进行中 · 知悉即可 · 已处理 · 全部). It replaces scrolling past every Needs-you row to reach FYI or Done.
+One row of choices at the top of the list picks which section the Inbox shows: **Needs you · In progress · FYI · Collapsed · Done · All**
+(zh-Hans 需要你 · 进行中 · 知悉即可 · 已折叠 · 已处理 · 全部; Collapsed since 2026-12-03, #21821, the owner). It replaces scrolling past every Needs-you row to reach FYI or Done.
 Who it serves: everyone using the Inbox on the Assistant side; it adds no setting. Shared cases: `spec/fixtures/inbox/bar.json`,
-`bar_landing.json` and `bar_search.json`, replayed by web, iOS / iPadOS and Android (README "Section bar").
+`bar_landing.json` and `bar_search.json`, replayed by web, iOS / iPadOS and Android (README "Section bar"); Collapsed's own choice
+(#21821) is in `spec/fixtures/inbox/collapsed/`, laid over the first two by web and iOS, and by Android from #21822 (README "Collapsed's own choice").
 
-- **Choices**: Needs you and All always; In progress and FYI while they have a row (or are chosen); Done while it has a row, the hub's
+- **Choices**: Needs you and All always; In progress, FYI and Collapsed while they have a row (or are chosen); Done while it has a row, the hub's
   day counts name a done item (no filter or search on; the apps read the counts when the Inbox is shown, as Done already did), or it
   is chosen. A choice shows that section alone, with its source or time
   groups and their folds as in "Grouping and selection". **All** is the page as it was: every section stacked, folding as before.
-  Collapsed has no choice of its own; it stays folded near the end of All.
+  Under All, Collapsed stays folded near the end as before; its own choice shows it alone and open (it had none until #21821: seeing
+  it meant All, the end of the list and its fold). Android follows in #21822.
 - **Default**: the Inbox opens on Needs you each time it is entered (the sidebar, a widget, a quick action, "N more in Inbox", launch).
   The choice stays while you are in the Inbox (an item opened and closed, a refresh, a filter) and is not kept across visits, so a
   remembered FYI or Done never hides new requests.
 - **Counts**: Needs you shows its rows (items and waiting Agents under the filters and search, the section's own count) in the
-  Needs-you `CountBadge` tone; In progress and FYI show their rows in the neutral tone; Done and All show none. Zero hides the badge,
+  Needs-you `CountBadge` tone; In progress, FYI and Collapsed show their rows in the neutral tone; Done and All show none. Zero hides the badge,
   99+ caps it, and the number is part of the choice's spoken name ("Needs you, 12"). The sidebar's Inbox badge keeps counting unread
   Needs-you items (#5974 decides one number).
 - **Inside a choice** the section's title stays as a heading with its actions (FYI's Mark All Seen, Done's Jump To and Fold All /
@@ -1143,13 +1145,13 @@ Who it serves: everyone using the Inbox on the Assistant side; it adds no settin
 - **Search** looks through the whole Inbox: text in the field shows All, the counts say where the matches are, a choice narrows them,
   and clearing the field returns to the choice you had. Source and kind filters narrow whatever is shown, and the counts follow them.
 - **Empty**: All caught up only when nothing is open anywhere. A chosen section with nothing in it says so in its own words
-  (Nothing needs you, Nothing in progress, Nothing to read, Nothing done yet), under them "The rest are in the other sections
+  (Nothing needs you, Nothing in progress, Nothing to read, Nothing collapsed, Nothing done yet), under them "The rest are in the other sections
   above." (Done: "What you mark done shows up here."), with the other counts right above it. zh-Hans 没有需要你处理的 / 没有进行中的 /
-  没有要看的 / 还没有已处理的, 其余的在上面的其他分区里。 / 标为已处理的会出现在这里。; ja 対応が必要なものはありません / 進行中のものはありません /
-  読むものはありません / 完了したものはまだありません, 残りは上のほかの区分にあります。 / 対応済みにしたものがここに表示されます。 Apple writes the
+  没有要看的 / 没有已折叠的 / 还没有已处理的, 其余的在上面的其他分区里。 / 标为已处理的会出现在这里。; ja 対応が必要なものはありません / 進行中のものはありません /
+  読むものはありません / 折りたたまれたものはありません / 完了したものはまだありません, 残りは上のほかの区分にあります。 / 対応済みにしたものがここに表示されます。 Apple writes the
   English titles in title case. The filtered and no-match states stay as in "Nothing open" below.
 - **Opening an item from outside the Inbox** (a link, ⌘K, a Needs-you line) lands the list on the item's choice: Done for a done
-  item, All with Collapsed open for a collapsed one (its time group opened too). Beside the item on a wide screen its row is in sight
+  item, Collapsed for a collapsed one (until #21821 All with Collapsed unfolded; its time group opens too). Beside the item on a wide screen its row is in sight
   and marked; on a phone, closing the item shows the list there, so a link lands where the item lives. **Opening one from inside**
   (another item's chain or relations) moves a list shown beside the item the same way and leaves a list that isn't shown alone;
   Back or closing returns it to the choice it had. A list that already shows the item (All, or the item's own choice) does not move.
@@ -1302,7 +1304,8 @@ serves: everyone reading the Inbox on the Assistant side; it adds no setting and
   opened from outside (a Needs-you line over the composer) is pushed over the Inbox, the list landed on its choice (`InboxBarLanding`), so
   closing it shows the list there, as an item a place kept and brings back does; an item opened from another item's chain or relations is
   pushed over that item and leaves the choice alone, so Back returns to it. A strip that doesn't fit scrolls with `.edgeFade()`, and the
-  choice landed on or tapped scrolls clear of the fade (`revealsSelection`).
+  choice landed on or tapped scrolls clear of the fade with the chip beside it, the strip's start never stopping inside a chip's name
+  (`revealsSelection`, `CapsuleReveal`; #21821).
   Sections: Needs you (expanded), Working (always expanded, non-tappable heading, Inbox phase 1; present only with hub `status`, absent on older hubs using `tier`; excluded from badges and Watch Needs you, while urgent `status: action` still counts), FYI (expanded, Mark All Seen to the heading's right), Collapsed (collapsed, Clear All), then Done (collapsed); groups and selection in "Grouping and selection".
   Tap headings to expand / collapse. Row: 40-point avatar (18pt source badge at bottom right: Lark blue, mail neutral gray), title (headline) + type `Chip` (mentions red), time;
   a connector's row shows its thread's picture (`connector.avatar_url`; iOS `ChatAvatar`, Android `JAvatar` through `rememberLarkAvatar` at the avatar's actual dp size times display density; #10923, #10932, `docs/protocol/protocol.md` ("Avatars (#10923)")), the initial while it loads, without one or when it fails. Android keeps the item's manager on deferred reads and cache keys, and does not request a loaded picture again on scroll-back;

@@ -28,6 +28,12 @@ type superviseFingerprint struct {
 }
 
 func digestFingerprint(e prompts.SuperviseEntry, g superviseSignal) (string, string) {
+	if g.Kind == sigReport && (g.DeliveryAssociationPR != "" || strings.HasPrefix(g.Key, "missing-delivery-pr:")) {
+		// A retractable source must not share an acknowledgment slot with an unrelated report or Agent wording.
+		key, _ := json.Marshal([]string{g.id()})
+		sum := sha256.Sum256([]byte(g.Key))
+		return string(key), hex.EncodeToString(sum[:])
+	}
 	if g.TaskResultID != "" {
 		key, _ := json.Marshal([]string{g.Todo, g.Kind, g.TaskResultID})
 		sum := sha256.Sum256([]byte(g.Key))
@@ -209,6 +215,15 @@ func (s *Service) reserveSupervisionDelivery(ctx context.Context, entries []prom
 		key, hash := digestFingerprint(entry, signals[i])
 		current, undelivered := pending[signals[i].id()]
 		seen, ok := next[key]
+		if !ok && signals[i].Kind == sigReport && strings.HasPrefix(signals[i].Key, "missing-delivery-pr:") {
+			legacy := signals[i]
+			legacy.Key = "" // the old generic fingerprint did not include a report key
+			legacyKey, legacyHash := digestFingerprint(entry, legacy)
+			if old, found := next[legacyKey]; found && old.Key == "" && old.Hash == legacyHash {
+				seen, ok = old, true // honor a proven pre-upgrade ACK, never an unconfirmed reservation
+				seen.Hash = hash
+			}
+		}
 		if !ok && signals[i].externalPRReview() && signals[i].Recipient == "" && signals[i].To != "" {
 			alt := signals[i]
 			alt.Recipient = alt.To
@@ -296,7 +311,7 @@ func (s *Service) ackSupervisionDedupLocked(ctx context.Context, signals []super
 		if hasTodoDelivery(g) {
 			continue
 		}
-		stable := g.TaskResultID != "" || g.Kind == sigAdmissionWait || g.Kind == sigAgentSendReplies || g.Kind == sigPRConflict || g.Kind == sigDraftPR || g.Kind == sigPRMerged || g.Kind == sigNeedsUserExternalInfo || g.Kind == sigOutageRecovery || g.Kind == sigTopicFollowup ||
+		stable := g.Kind == sigReport && strings.HasPrefix(g.Key, "missing-delivery-pr:") || g.TaskResultID != "" || g.Kind == sigAdmissionWait || g.Kind == sigAgentSendReplies || g.Kind == sigPRConflict || g.Kind == sigDraftPR || g.Kind == sigPRMerged || g.Kind == sigNeedsUserExternalInfo || g.Kind == sigOutageRecovery || g.Kind == sigTopicFollowup ||
 			g.Kind == sigTodoReady || g.todoV2Wake() || g.Kind == sigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled" || g.inboxForwardFailed() || g.Kind == sigIdle && g.Handoff
 		if !stable {
 			// Unmarked legacy deliveries retain their established acknowledgment path.

@@ -91,6 +91,7 @@ const SECTION_EMPTY: Record<Exclude<BarChoice, "all">, string> = {
   action: "inbox-inboxlist.empty_action",
   working: "inbox-inboxlist.empty_working",
   fyi: "inbox-inboxlist.empty_fyi",
+  noise: "inbox-inboxlist.empty_noise",
   done: "inbox-inboxlist.empty_done",
 };
 
@@ -437,13 +438,13 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   // one, All with Collapsed open for a collapsed one; a folded group it is in opens. Opened from outside the Inbox (a
   // link, ⌘K, a Needs-you line elsewhere), that is where the list stays when the item closes, so a link lands where its
   // item lives. Opened from inside (another item's chain or relations), only a list beside the item moves, and closing
-  // the item goes back to where the list was: the choice it moved from, Collapsed folded again, the same scroll; a list
+  // the item goes back to where the list was: the choice it moved from, the same scroll; a list
   // hidden under the item is left as it is. Once per item opened, so an item marked done from its own page doesn't take
   // the list along to Done; a returned entry keeps the choice it had.
   const [landedFor, setLandedFor] = useState(() => (view.restored ? selectedKey : ""));
   const [landings, setLandings] = useState(0);
-  // what inside landings changed besides the choice, to put back with it: the list's scroll before them, Collapsed opened
-  const [landing, setLanding] = useState<{ top: number; noise: boolean } | null>(null);
+  // what inside landings changed besides the choice, to put back with it: the list's scroll before them
+  const [landing, setLanding] = useState<{ top: number } | null>(null);
   // the scroll to put back once the list has gone back
   const [goneBack, setGoneBack] = useState<{ top: number } | null>(null);
   // the folded group the item is in, by its fold's id; "" when it is in none
@@ -459,7 +460,6 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
     if (!selectedKey) {
       // an outside landing has nothing to go back to: the list stays where the item lives, its group open
       if (bar.landedFrom) setBar({ ...bar, chosen: bar.landedFrom, landedFrom: null });
-      if (landing?.noise && isOpen(group, "noise")) toggle(group, "noise");
       if (landing || bar.landedFrom) {
         setGoneBack({ top: landing?.top ?? 0 });
         setLandOpen("");
@@ -473,15 +473,13 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
       const moves = !shows && member && (outside || listBeside());
       if (moves) {
         const land = barLanding(routed);
-        const noise = land.openCollapsed && !isOpen(group, "noise");
-        if (noise) toggle(group, "noise");
         if (outside) {
           // for good, over any way back an earlier item left
           if (land.choice !== choice || bar.landedFrom) setBar({ ...bar, chosen: land.choice, landedFrom: null });
           setLanding(null);
         } else {
           if (land.choice !== choice) setBar({ ...bar, chosen: land.choice, landedFrom: bar.landedFrom ?? choice });
-          setLanding({ top: landing?.top ?? view.listScroll(), noise: noise || Boolean(landing?.noise) });
+          setLanding({ top: landing?.top ?? view.listScroll() });
         }
       } else if (shows && (bar.landedFrom || landing)) {
         // opened from the list under the choice it moved to: that is where the reader is now

@@ -132381,6 +132381,29 @@
         }
       }
     },
+    "Nothing Collapsed": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nothing Collapsed"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "折りたたまれたものはありません"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有已折叠的"
+          }
+        }
+      }
+    },
     "Nothing Done Yet": {
       "extractionState": "manual",
       "localizations": {

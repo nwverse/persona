@@ -623,31 +623,20 @@ With over ten Agents running, most mid-task questions concern internal choices t
 - **Manager restart while deciding** (#2587): `delegating` and the background decision live in the manager's memory, and a restored card comes back with neither (`restoreInteractions` does not know whether it rang). So `delegate` records `delegate_start` (the card id) in `session_work_events`, and `delegateNow` records `delegate_end` once it has decided: after the assistant's answer, and before the user is told on a hand-over, so a restart right after does not push twice. No migration. As the next manager starts, `resumeDelegations` takes the restored cards whose latest mark is `delegate_start` (within 24 hours) and that do not find a supervisor route again (`restoreRoute`, "Asks go to the supervisor first" in `docs/assistant/unified-entry.md`); a hook that claims its card before the hub's handshake gets the same, from `waitInteraction`. within `timeout_seconds` of that start the assistant decides again for the time left (the card is `delegating` in the hub's first full list); past it, or when delegation is now off or the question repeats, the card goes to the user through the usual push / bot / channel path (`escalate`), recording `delegate_failed` with reason `restart` when it was the time. Restored cards without an open start were told before the restart and are not told again. Only resumable hook cards (Claude Code) are restored this way; a Codex card a node lists again after a restart goes through `announce` again (`codexAnnounced` starts empty), so it is delegated anew.
 - **Client UI**: web has "Assistant is looking", the `delegate` context and "Change answer", plus the delegated answers in **Session info** (#544, `docs/web/web.md` "Pages"); iOS / Mac have the same (`docs/apple/ios.md`, "Information architecture"). Android has the same pending-card looking/context presentation (#544, `docs/android/android.md` "Session controls, session origin and capabilities") and already has Change Answer.
 
-### Prose-only decision fallback (#21083)
+### Optional prose-question reminder (#21623)
 
-Who this serves: Assistant users who need to see a question without searching a conversation's final reply.
-After an Assistant turn settles, the manager reads its final reply and checks both its own formal-ask state and the
-turn's tool results. A conservative block-level rule recognizes only replies directly waiting for the user's answer in
-English, Simplified Chinese and Japanese; relays, status reports, declarative summaries ending in a period, standalone
-headings, bare truncated list titles, self-directed plans, courtesy closers, quoted text, fenced or indented code,
-inline examples and explicit rhetorical forms are excluded. This is a conservative safety net ("prefer fewer cards"),
-not a general question classifier. A read failure leaves the turn unchanged.
+Who this serves: everyday Assistant users, whose ordinary conversations should not create inferred obligations.
+After an Assistant turn settles, a narrow rule recognizes direct offers in English, Simplified Chinese and Japanese.
+It excludes quoted text, code, rhetorical forms, Markdown headings starting with `#`, and whole-line bold headings.
+Successful `ask_user` or `task_review needs_user` results suppress the reminder.
 
-Without a formal `ask_user`, `task_review needs_user`, or native question tool in that turn (including canonical,
-legacy and single-underscore MCP names, clipped `task_review` inputs, rework-cap escalations, and active manager-owned
-questions), or an existing pending interaction, a recognized prompt gets one persisted work-question entry,
-**Waiting for your reply in the conversation**, containing the full question paragraph and any attached options, plus
-the originating conversation in `Question.Header` and `SessionTitle`, with no invented choices. It uses the existing
-Needs you question surface and reply delivery. Its per-interaction request home is Main, while its original
-conversation remains the reply target and is reachable via **View in Chat**, is private to the user, and cannot
-delegate a decision to a supervisor. It carries no default or authorization.
-The next context reminds the assistant to read any new answer first and send a structured card only if still needed;
-turn completion is never refused.
+Only the assistant's next live context receives guidance: read the new reply first, and use `ask_user` or
+`task_review needs_user` if a decision is still needed. Turn completion remains allowed. No inferred interaction,
+Needs you entry, pending work or push is created. A later settled answer replaces or clears this transient guidance;
+a manager restart discards it. Read failures leave the turn unchanged.
 
-A user message or a replacement question card withdraws the inferred entry without recording a decision. Background
-turns do not count as answers. Restart restoration, delivery retries and the standard 24-hour work-card lifetime
-reuse the existing work-question lifecycle. This does not backfill arbitrary historical conversations or create the
-broader decision ledger proposed in #1277.
+On upgrade, legacy `conversation_reply` work records are retired before either hub-card or database restoration.
+Their pending cards and work states no longer appear in snapshots. Explicit structured decisions are unaffected.
 
 ## Asking without holding the turn (#4928)
 
@@ -676,10 +665,14 @@ owner to-do. The owner-card lifecycle below applies to questions explicitly addr
 - **The owner writes in the chat instead**: nothing is withdrawn (`withdrawAskUser` skips these: no turn is held behind the card). The card stays answerable, and a later tap on it is delivered as its one message. What the owner wrote may itself have been the answer, or a "no", and only the model can tell. So that they wrote is kept on the question's record (`askLaterSpoke`, from `UserSpoke`; kept across a restart), and a card that then runs out unanswered makes no to-do and takes no deadline default: a waiting question is taken back at that point, and a default must not be taken over the owner's typed "no". The conversation is told once (the table's last row), and the Lark card closes as "Replied in the chat" instead of "Moved to to-dos". Until it runs out the card still counts as waiting for the owner (the reminder and the Lark nudge still fire): the assistant has no tool to take a no-wait card back.
 - **Channels**: a channel run (`checkChannelRun`) is not held by such a card: the turn that asked has ended, so its closing words are sent back as the answer (`hasPending` leaves out `Interaction.AskedWithoutWaiting`; any other card of the conversation still holds the run). In a text-ask channel (WeChat) a waiting card takes the owner's next message as its answer whatever it says; a no-wait card may be up for 2 hours while the conversation looks idle, so it takes only a reply that names one of its options (`channel.ReadsAsAnswer`, `channel.Ask.Later`). Other words answer a card asked before it that does hold a turn, else they are an ordinary message to the conversation (which counts as the owner writing there, above). A voice call still asks the card aloud and takes the caller's next words as its answer (`docs/assistant/voice.md`): there the question was just said and the capture lasts one exchange.
 - **Told once**: the question stays among the manager's questions until its message went or is queued. An end that could not be told (no conversation to tell) makes the hand-over fail, so it is tried again (`keepAnswer`, `askOnPhone`); the message is kept on the record when the card ends, so a retry says the same. A message that still cannot go 24 hours after the card's expiry is dropped (`askLaterKeep`).
-- **An answer needs follow-through** (#18264): when the turn started by the owner's card answer ends without a
-  potentially state-changing tool call, the hub wakes the conversation once with the same answer. The retry tells
-  the Assistant to check the action's current state before acting. If the retry also ends without an attempt, a
-  review item in Needs you links back to the conversation. A forwarded permission or question uses its original
+- **An answer needs follow-through** (#18264, #21881): when the turn started by the owner's card answer ends with
+  neither a potentially state-changing tool call nor a substantive final assistant reply (for example, no output, a
+  runtime placeholder such as `No response requested.` or `(no content)`, read-only calls with no written reply, or a
+  failed/cut-off reply), the hub wakes the conversation once with the same answer. A plain-text confirmation (such as
+  acknowledging a "no" or "don't add" choice) settles the wake without retrying or escalating. The retry tells the
+  Assistant to check the action's current state before acting. If the retry still leaves the answer unhandled, a review
+  item in Needs you names the conversation, the original question, the owner's answer, why it was flagged, what to do
+  next, and a link back to the conversation when configured. A forwarded permission or question uses its original
   pending card as the source of truth. If it is still pending after two delivered turns, the hub passes it up to the
   next reviewer or makes that same card answerable in the app. Delivery retries use the same ID and do not use up a
   follow-through attempt.

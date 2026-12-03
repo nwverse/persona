@@ -447,13 +447,7 @@ func noDialogPlaceholder(t *testing.T, screenText string, poll, window time.Dura
 // A card made while its dialog is not drawn yet goes to the apps but does not ring (#4450: it used to ring twice).
 func TestScreenCardWithoutDialogShowsWithoutAPush(t *testing.T) {
 	ft, n := noDialogPlaceholder(t, "  ✢ Percolating… (running PreToolUse hooks… 1/2 · 3s)\n", 20*time.Millisecond, 600*time.Millisecond)
-	told := ""
-	for _, params := range ft.toldOf(assistantwire.EventFleetInteraction) {
-		told += string(params)
-	}
-	if !strings.Contains(told, `"id":"scr_mac_s1"`) {
-		t.Fatal("the placeholder was not put on the apps")
-	}
+	ft.waitShown("scr_mac_s1", 2*time.Second)
 	// Persona Link's summary lists it, but notifies only the real card, which the phone is pushed for.
 	summary := func() link.Attention {
 		agents, ixs, told := ft.s.fleetInputs()
