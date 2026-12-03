@@ -316,7 +316,7 @@ Outside the scale: composer 32 (`Shell.composerRadius`, `apple/Shared/Design/The
 - Widths: `readable` 560 (web chat column 880, pages 760), sidebar 340/400/480, drawer `min(0.82 x width, 380)` (Android the same).
 - Android regular-window pages keep `Tokens.Size.splitPageMin` (400dp, matching iOS) beside a column. Where the ordinary column and page do not fit, the Assistant sidebar and Agents list overlay a full-width page with the existing scrim; a scrim tap or row pick dismisses it and the existing sidebar control reopens it. Separating hinges retain their existing safe split; compact drawers and wide-window geometry stay unchanged (`docs/android/android-design.md`, section 3.1; #9170).
 - Android's bottom bar of a page's actions stops at `Tokens.Size.readable` (560dp, the same logical width as iOS's `Theme.Size.readable`) on a wide window and is centered, in every style: the to-do page's Complete / Reopen and Hand to agent, as iOS's row of pills (#9009, #9008). The page frame alone keeps a bottom bar within `ReadingWidth` + 40dp (800dp), which left each of two buttons about 370dp wide on a tablet or an unfolded screen. The cap grows with the text size, `Tokens.Size.readable` times the font scale (at least 1) up to the page frame's limit, as the tool arguments' label column does with `box120`: a fixed 560dp cut the Japanese 「エージェントに任せる」 from 1.3 times the text size in Glass (1.5 in Brief and Board), where the uncapped bar showed it whole, and this bar has no stacked form as iOS's `StackingButtonRow` gives its row. A window narrower than the cap, a phone upright, keeps the bar's width (`docs/android/android-design.md`, section 3.1).
-- Android rich-message table columns: `RichTextTokens.tableColumnMinimum` 160 dp and `tableColumnMaximum` 220 dp include the cell padding and scale with the message's font size; they do not alter a table that fits the upstream renderer unchanged.
+- Android rich-message table columns and inline rich-text geometry: `RichTextTokens.tableColumnMinimum` 160 dp and `tableColumnMaximum` 220 dp include the cell padding and scale with the message's font size (they do not alter a table that fits the upstream renderer unchanged); `RichTextTokens` also reads generated `Tokens.Android.Size.*` dimensions (`spec/tokens/dimension-android.json`) for inline file chips (6 dp radius, 1 dp border), borderless inline-code pills (4.5 dp radius), external-link micro-arrows, soft link underlines, and Brief code/quote frames (`docs/android/android-design.md`, section 2.1).
 - `cardColumn` 330 is the minimum logical column width of an adaptive machine card: iOS pt and Android dp, with the shared token's `px` representing each platform's design unit rather than a physical pixel. `spec/tokens/dimension.json` is the cross-platform record; Android reads the generated `Tokens.Size.cardColumn`.
 - Sidebar rows: `Theme.Sidebar` (`apple/Shared/Design/SidebarMetrics.swift`), 44 on iOS; 24/28/32 on Mac; web 32 (touch 44 via a hit-area expander). The web's top-level headings (Pages, Persona chats, Personal Agents, Agents) take `--sidebar-heading`, 24 (touch 44), the height of the tallest control a heading carries, the Agents title row's fold-all button (#10637; iOS's `SidebarHeadingBox`, #10561).
 - A To-dos row's "OK: ‹option›" (iOS, hubs with `todo_view`, from #10465's switch-on): `todoAnswerMax` 260, the widest
@@ -795,6 +795,7 @@ on-demand model panel, not the everyday Assistant home (#6887).
   no clicks. Where it goes is measured when the pointer or the focus comes into the bubble's row, and only its classes
   change, so the button Tab reached keeps the focus (`docs/web/web.md`, "The hover bar beside your bubbles").
 - Android Markdown tables in chat and file previews (`ReadableMarkdownTable`): a table that fits the upstream renderer stays unchanged. In a wide one, short columns keep their natural width, long columns wrap between the font-scaled `RichTextTokens` minimum and maximum, and only the table scrolls sideways. Share pictures keep the unchanged static table.
+- Android chat rich-text hyperlinks, inline file chips, code and quotes (`RichTextChips`, `ChatRichTextSpans`, `ReplyBlocks`; `docs/android/android-design.md`, sections 2.1–2.2): hyperlinks read `PersonaPalette.link` (`accent` on Glass and Board; editorial ink-blue `#1B5698` light / `#7AB8FF` dark on Brief, synced with manual non-`Style` `ThemeColor` overrides) with a soft baseline-offset underline, and external `http(s)://` links attach a non-breaking trailing micro-arrow (`ArrowUpRight`) without altering `AnnotatedString.text`. Verified `persona-path:` file references render as measured `InlineTextContent` chips (`fileChipFill` + 1 dp `fileChipBorder`, semantic file icon in `palette.link`, folded parent prefix + file name + monospace `:line`, raw `alternateText` preserved for copy and selection), visually distinct from borderless `inlineCodeFill` inline code pills. Code blocks (including URL-bearing blocks) share `JCodeBlock` on `codeSurface` / `codeHeader` / `codeBorder`, and `ReplyQuote` uses `quoteFill` + `quoteBar` while keeping its four-line fold.
 - Android tool diffs (`DiffView`, an Edit / MultiEdit / Write call's detail): as iOS `DiffView`, an added or removed line sits on the palette's diff fill (`diffAddFill` / `diffDelFill`: Glass reads `Tokens.Common.<Light|Dark>.Diff`, iOS `Theme.Diff.addFill` / `delFill`; Brief and Board keep their own diff hue at the tokens' strength), the words that changed in a paired line on the deeper emphasis (`diffAddEmphasis` / `diffDelEmphasis`, the generated `Tokens.Common.<Light|Dark>.Diff.addEmphasis` / `delEmphasis` from `spec/tokens`, iOS `addEmphasis` / `delEmphasis`; the older `diffAddWord` / `diffDelWord` stay for the extension review), the sign and the +N −N keep the plain diff colors, and the code stays the label color. Long runs of unchanged lines fold into one quiet row until Show All; a Codex patch shows whole, on plain rows with no tint and no word marks. No second diff component: the Git page and the extension review keep their own surfaces.
 - Web Markdown tables in replies: a column is as narrow as its words. Headers never wrap and have no minimum width; a
   cell whose words fit one line in about 5.5em stays on one line with no minimum; only longer cells keep 7em, so a
@@ -839,6 +840,9 @@ on-demand model panel, not the everyday Assistant home (#6887).
   changes, never on a timer, a refresh or the app back in front.
 
 ### 3.3 Cards and surfaces
+
+Web task acceptance uses one inset card per criterion: readable status, original evidence, dated external observations, and reviewer provenance. Existing authenticated file/HTML viewers and image thumbnails open the evidence. Unknown or old PR observations never imply a current merge. Review-list progress counts the criteria marked met by the current ledger, excluding server-expired evidence. The Needs You panel places decisions above optional owner acceptance, retaining their existing separate count meanings; combined tasks appear once, with a compact acceptance summary below their decision. Full detail uses the same order. Revision-bound per-item Pass/Return reuse Button and Dialog; returning requires a reason, preserves that draft on failure, and never changes another criterion or answers a task-level decision.
+
 
 | Component | Use | Source |
 | --- | --- | --- |
@@ -921,6 +925,12 @@ The answerable decision row (iOS, #3804; `apple/Persona/Views/Assistant/Tasks/De
 `OrphanedLine` (iOS, #3618; `apple/Persona/Views/Assistant/Tasks/SupervisionViews.swift`) is one caption line, "Nobody is working on this · <reason>", in `Theme.cautionText` with the warning mark (`Theme.Icon.error`) under a task's state on the To-dos row and the to-do's page; the task board puts the same words first in its subtitle. The words carry the state, so color is not the only signal (section 6.3). It is not shown while the task waits for the user, nor on a done to-do. It is a status line, not a notice: no surface and no action of its own. The frozen Mac app draws neither the decision row nor this line.
 
 The brief box (web and Android, #3822; `web/src/views/assistant/TaskBrief.tsx`, `android/feature/chat/src/main/kotlin/persona/feature/chat/PlanTaskBrief.kt`) shows what a task is held to. The web draws it on the plan card before **Start** and on the to-do's page above its criteria; Android draws it on the open plan card before **Start**. It adds no surface: it is the inset well the review checklist already uses (`rounded-control`, `bg-inset`, `shadow-hairline`), with the closeout card's label / value rows. Whose words a line holds is never left to styling: the owner's own are introduced as theirs with the date, work they did not ask for names who started it, and a brief made later says it was reconstructed and labels the hand-over prompt as that. Long text is held to a few lines with **Show all** in place (principle 2). On the plan card the whole brief is folded to who asked and one line that counts the rest, behind that one control, and the card's buttons stay at the bottom edge of the tray it scrolls in: added detail never puts a pending request's answer out of reach (section 4.8). The criteria keep one list, the review checklist's own (met, missing, open, not checked); under it a finished task adds only the criteria a scope change dropped (`--ink-3`, the undo mark, the criterion struck through, the word and the change that dropped it) and what was done beyond the brief. Overdue is a caution chip (`--orange` on `--orange-tint` with the clock) plus a sentence, not a tint over the box. Other clients that draw a brief keep the same first lines and add the dropped state to their one list of criteria.
+
+Web criterion evidence uses a compact owner-review row for everyday task owners (#19473). Only a current owner-authored pass folds by default: the criterion remains readable, with a single green owner-pass/time receipt and a quiet small text action to return it with a reason. Criteria share one surface with hairline dividers; the state and title share their first line. Unresolved checks use normal-weight small secondary outlined `Button` actions, matching the approved acceptance prototype. The criterion disclosure exposes its evidence without changing the review. Expired, missing and failed checks stay expanded and retain their available review actions; agent and supervisor reports are not owner acceptance. Action labels retain criterion-scoped accessible names and the existing touch target minimum. This follows the compact caption hierarchy of `apple/Persona/Views/Assistant/Tasks/SupervisionViews.swift`; no Apple behavior changes. Disclosure is immediate, including reduced motion.
+
+Expanded Web acceptance cards show their core products above the compact criterion summary (#19473): current criterion artifacts and the latest supervisor checks reuse the read-only file/HTML viewer, image thumbnails and dated PR observations. When file or image products are not registered, a bounded manager read may return only final words from a linked, ended task turn; pre-binding, peer, side-conversation and unfinished turns cannot supply it. Client fallback parses files through the existing path-presence cards and safe links, never prose as a live PR state. The same product section serves the needs-you tray and conversation conclusion, appears only once in each card, and preserves the separate owner request and acceptance contract.
+
+
 
 **Background tasks panel** (web, #5421, the owner's requested alignment with cindy's Background tasks tab, `BackgroundTasksBody`; `web/src/views/chat/BackgroundPanel.tsx`). An Agent's side panel, opened only by hand (the top bar's button, the loop mark, a workflow card, `/workflows`). Under the side panel's header (Background tasks, list mark):
 - sections **Running** and **Completed**, 11 px medium headings in `--ink-3`;
@@ -3381,6 +3391,7 @@ Current gaps against this contract are listed in `docs/design/HIG_AUDIT.md`. No 
 
 | Topic | Apple | Web | Android | Verdict |
 | --- | --- | --- | --- | --- |
+| Criterion evidence and individual owner review | Existing criterion ledger; richer preview/actions not implemented | Typed evidence cards, compact conversation summary, revision-bound Pass/Return | Existing criterion ledger; richer preview/actions not implemented | Additive wire contract; Web scope |
 | Styles | 5 | 1 | 3 (Glass shared) | different sets |
 | Accent presets | 5 | same hex | same set | consistent |
 | Roles (danger, positive, ai) | reference | different hex | same hex | web differs |
@@ -3406,6 +3417,7 @@ Current gaps against this contract are listed in `docs/design/HIG_AUDIT.md`. No 
 | Assistant update status | Outside scope of #15687 | Live update and idle-restart notice in Assistant | Outside scope of #15687 | web change |
 | Main chat idle auto-rotation | Manager policy applies | Settings and archive link (#20711) | Manager policy applies | Web controls |
 | Direction chat clearing | Tracked in #20862 | Clear context with turn confirmation and earlier history on demand | Outside scope of #20862 | Existing chat controls |
+| Inbox hand-off to an existing Persona conversation | Main chat and existing hand-off controls | Two conversation choices and overflow in the bar menu and dialog (#20431) | Main chat and existing hand-off controls | Web first |
 | Orca terminal at the phone's size | Follow-up in #17056 | Read at the computer's size | Fitted while the phone controls it: "Controlling", the phone's grid under the title (#19324) | Android first |
 | Tokens source | hand-written | hand-written | generated from `spec/tokens` | Apple and Android drift fails a test; the web is unchecked |
 
@@ -5517,6 +5529,22 @@ introduced. Successful reports return the stored canonical delivery URL and repo
 Supervision also flags code tasks in review or deployment with no delivery PR. Reuse report deduplication, suppress
 the reminder once a delivery link is present, and do not flag general tasks or tasks still in development.
 
+## Parked watch evidence
+
+Audience: people waiting for a to-do to resume in Assistant. Web reuses the waiting evidence presentation in to-do
+rows, details and conversation task cards. A recorded watch shows its wake condition and latest recorded check in
+plain language. The generated optional `TodoWait.watch` payload is authoritative, including the current observation and the latest
+review identity (`park_at`). The condition, computer and interval, latest check, deadline and risk remain visible.
+The existing waiting-details disclosure retains source evidence; a nested native **Check details** disclosure
+contains the command, timeout, trigger, exit status, output fingerprint and failure count. Watch commands, controls
+and observations load only when a watch card is rendered, never in the startup or idle preload tier; the waiting
+condition remains visible while that chunk loads. Technical details stay
+collapsed even in the to-do detail view. Commands are inert text. **Check now** and **Stop watching** post the
+unchanged projected review identity to the manager. Both actions disable immediately while a request is pending,
+show acceptance without claiming execution finished, and keep failures visible with retry available. A newer wait
+never borrows watch evidence from supervision history. Existing non-watch waits keep their conditions visible
+when waiting details are expanded. These controls share the existing button tokens, keyboard behavior and wrapped
+button group; no new motion or visual tokens are introduced.
 ## New Agent directory admission
 
 Who this serves: people starting an Agent from any web entry, including Inbox. Start accepts an absolute folder path;

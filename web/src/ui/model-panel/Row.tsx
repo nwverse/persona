@@ -96,7 +96,7 @@ export function Row({ row, second, describes, keepSecond, asButton, dense, route
     </span>
   );
   const setupTitle = [agentName(provider.engine, provider.engineLabel), effort && effortTitle(effort), speedName].filter(Boolean).join(" · ");
-  const off = Boolean(blocked) || Boolean(frozen);
+  const off = Boolean(model.unavailable) || Boolean(blocked) || Boolean(frozen);
   // the running model's row stays reachable while picks are off: its Customize still opens the flyout (effort, Fast), so it
   // is not announced as disabled (its pick is a no-op anyway, and Enter does nothing while blocked)
   const ariaOff = off && !(row.current && customizable && !frozen);
@@ -249,6 +249,7 @@ export function Row({ row, second, describes, keepSecond, asButton, dense, route
           </span>
         )}
       </div>
+      {model.unavailable && <div className="truncate pt-px pl-[26px] text-submeta text-ink-3">{model.unavailable}</div>}
       {!saved && shownSecond && !(dense && describes) && (keepSecond || idLine !== "always") && (
         <div title={shownSecond} className={cx("min-w-0 truncate pt-px pl-[26px] text-[12px] leading-[1.4] text-ink-2", describes && "max-w-[30ch]", !keepSecond && idLine === "touch" && "[@media(hover:none)]:hidden")}>
           {shownSecond}

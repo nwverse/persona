@@ -98,6 +98,9 @@ type Options struct {
 
 // Service is the assistant. It implements Handler.
 type Service struct {
+	parkWatchSweep        sync.Mutex
+	criterionObservations criterionObservationBook
+
 	toolVisibility   toolVisibilityBook
 	blockerReconcile todoBlockerReconciler
 	// modules are the feature modules loaded (modules.go); nil, none.
@@ -303,7 +306,9 @@ type Service struct {
 	pubMu sync.Mutex
 	// urgentWake wakes urgentLoop (urgent_call_loop.go): a call rang.
 	urgentWake chan struct{}
-	seq        uint64
+	// calls are the calls going on now on the owner's devices (live_calls.go).
+	calls liveCalls
+	seq   uint64
 
 	startingAssistants assistantStarts // machine_privacy.go
 
@@ -605,6 +610,7 @@ func New(o Options) *Service {
 	s.northStarRoutes()
 	s.selfCheckRoutes()
 	s.urgentCallRoutes() // urgent_call.go
+	s.liveCallRoutes()   // live_calls.go
 	s.attentionRoutes()  // attention.go
 	s.reporterRoutes()
 	s.directionRoutes()
@@ -1461,7 +1467,7 @@ func (s *Service) turnEnded(ctx context.Context, r SessionRef, meeting bool) {
 		s.backgroundRoundTurnEnded(ctx, r.SessionID, time.Now())
 		s.availTurnEnded(ctx, r.MachineID, r.SessionID, time.Now()) // an assistant conversation's round (availability.go)
 		s.pageTurnEnded(r.MachineID, r.SessionID, time.Now())       // the taps on pages it took up are answered (pages_actions.go)
-		s.afterSettle(context.WithoutCancel(ctx), s.taskTurnSettled, r.MachineID, r.SessionID)
+		s.scheduleTaskTurnSettle(context.WithoutCancel(ctx), r.MachineID, r.SessionID)
 		// A review's reviewer answered (supervise_autoreview.go, agents_session_review.go).
 		go s.autoReviewTurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID)
 		go s.sessionReviewTurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID)

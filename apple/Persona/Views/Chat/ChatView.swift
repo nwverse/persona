@@ -3754,7 +3754,10 @@ struct ChatView: View {
             }
         }
         .rewindDialogs(menu: menu)
-        return presented
+        // Stage the onChange/task modifier tail as its own expression. Written as a dot-continuation of
+        // `return presented` it was one ~18-level generic chain that Xcode 26.0 could not type-check in
+        // reasonable time (ChatView.swift:3757 error, #21353; the same split as #2971). Runtime unchanged.
+        let tailed = presented
         // New content while following: back to offset 0 (exact; nothing to estimate).
         .onChange(of: store.clearGeneration) { _, _ in
             if case .line = entry { entry = nil }
@@ -3796,6 +3799,11 @@ struct ChatView: View {
                                 pending: Set(store.pending.map(ChatLines.frozenKey)), failedAt: ChatLines.failedLines(failed))
             }
         }
+        // Split the long dot-continuation tail into staged expressions (#21353, same split as #2971): a single
+        // `let tailed = presented` still leaves every following modifier in one initializer expression, and the
+        // multi-statement onChange/task closures are re-checked with the whole chain during solver backtracking
+        // (measured ~13.7s -> ~1.4s for chatScroll's body under Swift 6.4.3). Runtime and modifier order unchanged.
+        let tailedB = tailed
         .onChange(of: store.rows.last?.id) { _, _ in contentArrived(foldChrome: false) }
         .onChange(of: lines.count, initial: true) { _, _ in landEntry(lines) }
         .onChange(of: store.backlogBuilt) { _, _ in landEntry(lines) }
@@ -3812,6 +3820,7 @@ struct ChatView: View {
             editBranches.noteTranscriptChanged(history: store.history, tailID: store.items.last?.id)
             Task { await editBranches.syncBranchOverlayIfNeeded(key: shownKey, store: store, model: model) }
         }
+        let tailedC = tailedB
         .modifier(ChatStreamFollow(store: store) { contentArrived(foldChrome: true) })
         .background { model.voice?.tailFollower(key: key) { contentArrived(foldChrome: false) } } // a voice call's captions, likewise
         // Your own message brings you to the newest — only yours (one typed on the computer, or sent by another session,
@@ -3835,6 +3844,7 @@ struct ChatView: View {
         }
         // Parse what rows will show (Markdown, paths) in the background as messages load: scrolling then only lays out.
         .task(id: prewarmKey) { await prewarmRows() }
+        return tailedC
     }
 
     #if DEBUG

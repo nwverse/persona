@@ -1179,6 +1179,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		Phase    *assistantwire.TaskPhase     `json:"phase"`
 		Wait     *assistantwire.TaskWaitState `json:"wait_state"`
 		PR       string                       `json:"delivery_pr"`
+		Watch    *agentParkWatchRequest       `json:"watch"`
 	}
 	if err := json.Unmarshal(args, &a); err != nil {
 		return "", fmt.Errorf("arguments: %v", err)
@@ -1241,6 +1242,12 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 				return "Your task leader is gone and nobody is above it, so this task was cancelled. Stop here; the user is not asked.", errNoSupervisor
 			}
 		}
+	}
+	if a.Watch != nil {
+		if a.Kind != upReportBlocked {
+			return "", errors.New("watch is allowed only on a blocked report")
+		}
+		return s.parkAgentWatch(ctx, t, machine, session, *a.Watch, text, now)
 	}
 	reports, err := cleanCriterionReports(a.Criteria, t.Supervision.DoneWhen)
 	if err != nil {
@@ -1457,11 +1464,12 @@ func (s *Service) reportNow(ctx context.Context, t Todo, machine, session, kind,
 		s.signal(g)
 	}
 	progress := TaskProgress{Kind: effectiveKind, Step: step, Steps: steps, Text: clip(oneLine(text), 200), At: now.UTC(),
-		machine: machine, session: session}
+		machine: s.canonical(machine), session: session}
 	if text != progress.Text {
 		progress.Detail = text
 	}
-	if s.noteProgress(ctx, t.ID, progress) {
+	noted := s.noteProgress(ctx, t.ID, progress)
+	if noted {
 		s.goReportLine(t, progress.At, effectiveKind, text) // off the tool call: it answers right away
 	}
 	if !current.hasTaskRuntime() {
@@ -1478,6 +1486,9 @@ func (s *Service) reportNow(ctx context.Context, t Todo, machine, session, kind,
 	s.logf("task %s: %s reports %s", t.ID, short(session), effectiveKind)
 	if done {
 		s.goRecordWorkerReport(ctx, t, machine, session, text, evidence, now)
+		if noted {
+			s.acceleratePendingTaskSettle(ctx, machine, session)
+		}
 	}
 	if subagentDone {
 		return "Noted as subagent progress for your supervisor (the primary agent is still active on this task).", nil
