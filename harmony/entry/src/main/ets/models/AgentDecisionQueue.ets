@@ -1,6 +1,12 @@
 import type { ClientModel } from './ClientModel';
 import { Decision, ResourceRow, Wire } from './Wire';
-import { decodeInteractionDecision, interactionCanSubmit, interactionIsOpen, interactionSupervisorHeld } from './InteractionDecision';
+import {
+  decodeInteractionDecision,
+  interactionCanSubmit,
+  interactionIsOpen,
+  interactionRequiresCardInput,
+  interactionSupervisorHeld
+} from './InteractionDecision';
 
 // A runtime can host several providers. Its own name alone does not identify which one is asking.
 function previewAgent(data:Record<string,Object>):string {
@@ -49,7 +55,7 @@ export class AgentDecisionCard {
   questionAgent(row:ResourceRow):string { return this.requestAgent || previewAgent(row.data()); }
 
   quickOptions(): string[] {
-    if (!interactionCanSubmit(this.request)) return [];
+    if (!interactionCanSubmit(this.request) || interactionRequiresCardInput(this.request)) return [];
     if (this.request.kind==='permission' && !this.request.fields.length) return ['allow','deny'];
     if (this.request.kind==='question' && this.request.fields.length===1 && this.request.fields[0].kind==='choice' &&
         this.request.fields[0].choices.length<=4) return this.request.fields[0].choices;
@@ -177,7 +183,7 @@ export class AgentDecisionQueue {
     if (card.request.kind==='question') values[card.request.fields[0].key]=choice;
     await this.answerForm(root,row,card,card.request.kind==='question' ? 'answer' : choice,values,op,visible);
   }
-  async answerForm(root:ClientModel,row:ResourceRow,card:AgentDecisionCard,option:string,values:Record<string,Object>,op:string,visible:()=>boolean):Promise<void> {
+  async answerForm(root:ClientModel,row:ResourceRow,card:AgentDecisionCard,option:string,values:Record<string,Object>,op:string,visible:()=>boolean,fromCard:boolean=false):Promise<void> {
     if (!visible() || !this.enabled(root,row,card)) return;
     const generation=this.generation, owner=card.owner, ownerGeneration=owner.connectionGeneration(), ownerScope=owner.scope(), repo=owner.repo();
     const rootGeneration=root.connectionGeneration(), rootScope=root.scope(), rootManager=root.profile?.manager;
@@ -192,7 +198,7 @@ export class AgentDecisionQueue {
       }
       const dispatch=():boolean => current() && this.cards.some((pending:AgentDecisionCard) =>
         pending.key===card.key && pending.request.raw===actual.request.raw && interactionCanSubmit(pending.request));
-      await repo.resolve(actual.request,option,values,op,dispatch);
+      await repo.resolve(actual.request,option,values,op,dispatch,fromCard);
       if (current()) {
         this.acknowledged.set(card.key,card.request.raw);
         card.request.status='resolved';
@@ -201,8 +207,36 @@ export class AgentDecisionQueue {
     } catch (failure) {
       if (current()) {
         const data=failure as Object as Record<string,Object>;
-        this.error=Wire.bool(data,'resultUnknown') ? 'result_unknown' : Wire.bool(data,'resultPending') ? 'pending' : 'failed';
+        const errCode=Wire.text(data,'code');
+        this.error=Wire.bool(data,'resultUnknown') ? 'result_unknown' : Wire.bool(data,'resultPending') ? 'pending' :
+          ['secret_handoff_elsewhere','secret_run_env_elsewhere','secret_run_card_only','secret_handoff_card_only'].includes(errCode) ? errCode : 'failed';
       }
+    } finally {
+      if (this.generation===generation) {
+        if (current()) await this.reload(root,this.singleOwner);
+        this.submitted=this.submitted.filter((key:string) => key!==card.key);
+      }
+    }
+  }
+  async answerOwnerReply(root:ClientModel,row:ResourceRow,card:AgentDecisionCard,visible:()=>boolean):Promise<boolean> {
+    if (!visible() || !this.enabled(root,row,card)) return false;
+    const generation=this.generation, owner=card.owner, ownerGeneration=owner.connectionGeneration(), ownerScope=owner.scope();
+    const rootGeneration=root.connectionGeneration(), rootScope=root.scope(), rootManager=root.profile?.manager;
+    const current=():boolean => root.owns(rootGeneration,rootScope) && root.profile?.manager===rootManager && this.generation===generation &&
+      this.current===root && visible() && root.directoryOwnerFor(row)===owner && owner.owns(ownerGeneration,ownerScope) && owner.canApproveSession(row);
+    this.submitted=this.submitted.concat([card.key]); this.error='';
+    try {
+      const ok=await owner.sendOwnerApprovalPhrase(card.request,current);
+      if (!ok) {
+        if (current() && owner.error) this.error=owner.error;
+        return false;
+      }
+      if (current()) {
+        this.acknowledged.set(card.key,card.request.raw);
+        card.request.status='resolved';
+        this.cards=this.cards.filter((value:AgentDecisionCard) => value.key!==card.key);
+      }
+      return true;
     } finally {
       if (this.generation===generation) {
         if (current()) await this.reload(root,this.singleOwner);

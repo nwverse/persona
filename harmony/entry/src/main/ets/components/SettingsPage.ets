@@ -42,6 +42,7 @@ import { NotificationSettingsPanel } from './NotificationSettingsSheet';
 import { AssistantNotificationsStore, assistantNotificationsStore } from '../models/AssistantNotificationsStore';
 import { TranslationSettingsSheet } from './TranslationSettingsSheet';
 import { ModelProfilesSection } from './ModelProfilesSection';
+import { SecretProviderSections } from './SecretCardsForm';
 import { Haptics } from '../platform/Haptics';
 import { toastCenter } from '../models/ToastCenter';
 import { common } from '@kit.AbilityKit';
@@ -1835,21 +1836,110 @@ export struct SettingsPage {
       }
       ForEach(this.extensionSecretFieldsBindings, (binding: BoundRow<ManagementInput>) => {
         ListItem() {
-          Column() {
-            TextInput({ text: binding.value.value, placeholder: binding.value.label }).type(InputType.Password).showPasswordIcon(false)
-              .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('bodyUi'))
-              .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-              .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab) })
-              .constraintSize({ minHeight: Tokens.controlTouch })
-              .onChange((value: string) => this.management.changeInput(this.management.extensionSecretFields, binding.value.key, value))
+          Column({ space: 6 }) {
+            Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
+              Text(binding.value.label)
+                .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('bodyUi'))
+                .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.ink)
+              Text(
+                (binding.value.referenceProviderName || binding.value.referenceProvider)
+                  ? tr('secret_ref_from_provider').replace('{provider}', binding.value.referenceProviderName || binding.value.referenceProvider)
+                  : binding.value.set || this.secretSet(binding.value.key)
+                    ? tr('secret_ref_state_set')
+                    : binding.value.required
+                      ? tr('secret_ref_state_required')
+                      : tr('secret_ref_state_not_set')
+              )
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor((binding.value.referenceProviderName || binding.value.referenceProvider) ? Colors.link : Colors.secondary)
+            }.width('100%')
+            if (binding.value.description) {
+              Text(binding.value.description)
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+                .width('100%')
+            }
+            if (binding.value.referenceTitle) {
+              Text(binding.value.referenceTitle)
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+                .width('100%')
+            }
+            if (this.management.supportsExtensionSecretReferences(this.model) && !Wire.bool(this.management.extensionDetail, 'read_only')) {
+              Row() {
+                Text(tr('secret_ref_use_toggle'))
+                  .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
+                  .fontColor(Colors.ink)
+                  .layoutWeight(1)
+                Toggle({ type: ToggleType.Switch, isOn: binding.value.useReference })
+                  .selectedColor(Colors.action)
+                  .onChange((checked: boolean) => this.management.setSecretUseReference(binding.value.key, checked))
+                  .id('extension.secret.ref_toggle.' + binding.value.key)
+              }.width('100%').constraintSize({ minHeight: Tokens.touch })
+            }
+            if (binding.value.useReference && this.management.supportsExtensionSecretReferences(this.model)) {
+              TextInput({ text: binding.value.value, placeholder: tr('secret_ref_placeholder') })
+                .type(InputType.Normal)
+                .fontFamily('monospace')
+                .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('bodyUi'))
+                .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab) })
+                .constraintSize({ minHeight: Tokens.controlTouch })
+                .onChange((value: string) => this.management.changeInput(this.management.extensionSecretFields, binding.value.key, value))
+                .id('extension.secret.ref.' + binding.value.key)
+              Text(tr('secret_ref_hint'))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+                .width('100%')
+            } else {
+              TextInput({ text: binding.value.value, placeholder: binding.value.set || this.secretSet(binding.value.key) ? tr('secret_ref_enter_new') : binding.value.label })
+                .type(InputType.Password).showPasswordIcon(false)
+                .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('bodyUi'))
+                .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab) })
+                .constraintSize({ minHeight: Tokens.controlTouch })
+                .onChange((value: string) => this.management.changeInput(this.management.extensionSecretFields, binding.value.key, value))
+              Text(tr('secret_ref_value_hint'))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+                .width('100%')
+            }
             Row() {
-              Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('save')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('save', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('save')).bindTips(tr('save')).enabled(!!binding.value.value && !this.management.saving).onClick(() => this.management.saveExtensionSecret(this.model, binding.value))
-              if (this.secretSet(binding.value.key)) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('clear')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('clear', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('clear')).bindTips(tr('clear')).onClick(() => this.management.clearExtensionSecret(this.model, binding.value))
+              Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('save')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('save', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('save')).bindTips(tr('save')).enabled(!!binding.value.value.trim() && !this.management.saving && !Wire.bool(this.management.extensionDetail, 'read_only')).onClick(() => this.management.saveExtensionSecret(this.model, binding.value))
+              if (this.secretSet(binding.value.key) || !!binding.value.referenceUri) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('clear')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('clear', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('clear')).bindTips(tr('clear')).enabled(!this.management.saving && !Wire.bool(this.management.extensionDetail, 'read_only')).onClick(() => this.management.clearExtensionSecret(this.model, binding.value))
             }
           }.padding(Tokens.inset).width('100%').alignItems(HorizontalAlign.Start)
         }.id('extension.secret.' + binding.value.key)
       }, (binding: BoundRow<ManagementInput>) => binding.key)
+      if (this.management.extensionSecretUsers.length > 0 || this.management.extensionHandoffRules.length > 0) {
+        ListItem() {
+          SecretProviderSections({
+            secretUsers: this.management.extensionSecretUsers,
+            handoffRules: this.management.extensionHandoffRules,
+            saving: this.management.saving,
+            readOnly: Wire.bool(this.management.extensionDetail, 'read_only'),
+            resolveMachineName: (id: string): string => this.model.machineName(id),
+            onRemoveRule: (ruleId: string) => { void this.management.removeExtensionHandoffRule(this.model, ruleId); }
+          }).padding(Tokens.inset)
+        }.id('extension.secret_provider')
+      }
       if (this.model.features.includes('extension_auth') && Object.keys(this.management.auth).length > 0) {
         ListItem() { ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: tr('sign_in'),
           secondaryText: Wire.text(this.management.auth, 'account', Wire.text(this.management.auth, 'state')) }) }) }
