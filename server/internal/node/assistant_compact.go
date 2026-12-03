@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -183,6 +184,7 @@ func (n *Node) compactAssistantProc(ctx context.Context, p *assistantProc, start
 	p.mu.Lock()
 	p.compacting, p.compacted, p.manual = true, true, true
 	p.compactLang, p.compactCanceled = i18n.From(ctx), false
+	p.compactionStartedAt = startedAt
 	p.lastActive = startedAt
 	p.mu.Unlock()
 	n.setCompaction(id, &proto.Compaction{State: proto.CompactionRunning, StartedAt: startedAt})
@@ -196,6 +198,7 @@ func (n *Node) compactAssistantProc(ctx context.Context, p *assistantProc, start
 	if err != nil {
 		p.mu.Lock()
 		p.compacting, p.manual = false, false
+		p.compactionStartedAt = time.Time{}
 		p.mu.Unlock()
 		n.compactionEnded(id, "没能开始压缩："+err.Error())
 		return err
@@ -243,7 +246,18 @@ func (n *Node) compactionEnded(id, failure string) {
 	n.notifySessions()
 }
 
-// sweepCompactions fails the compactions whose process is gone: it exited, or the node restarted under them.
+// sweepCompactions fails the compactions whose process is gone: it exited, or the node restarted under them. It also
+// ends a running record whose registered process is alive but no longer compacting: an owner send that needed a
+// process restart mid-compaction (#21579) stops the compacting process and registers a replacement that carries none
+// of the compaction flags or generation, so without this the record stays running forever and the manager keeps the
+// conversation's auto-compaction in flight.
+//
+// A flag-cleared live process is not always an orphan: the stream completion readers clear the compaction flags
+// under p.mu and only afterwards call compactionEnded to move the record out of Running, so a sweep tick can land in
+// that completion window (#21590 review P2). The process stamps compactionStartedAt with the record's StartedAt
+// generation when a compaction starts; the sweep therefore only fails a flag-free live process when its generation
+// does not match the running record (a replacement process has the zero generation). A live process that still
+// carries compaction flags owns the compaction outright and is left alone.
 func (n *Node) sweepCompactions() {
 	var lost []string
 	n.state.mu.Lock()
@@ -254,13 +268,47 @@ func (n *Node) sweepCompactions() {
 	}
 	n.state.mu.Unlock()
 	for _, id := range lost {
+		st, ok := n.state.get(id)
+		if !ok || st.Compaction == nil || st.Compaction.State != proto.CompactionRunning {
+			continue // the completion reader finalized it while this sweep was running
+		}
+		recordStart := st.Compaction.StartedAt
 		n.mu.Lock()
 		p := n.procs[id]
 		n.mu.Unlock()
-		if p == nil || !p.alive() {
+		switch {
+		case p == nil || !p.alive():
 			n.compactionEnded(id, "压缩时进程退出了，没有压完")
+		case p.compactionInProgress():
+			// The process still runs the compaction.
+		case p.compactionGenerationMatches(recordStart):
+			// Same generation as the record: the completion reader cleared the flags and is about to end the record.
+		default:
+			n.compactionEnded(id, "压缩进行中进程被重启，压缩没有完成")
 		}
 	}
+}
+
+// compactionInProgress reports whether the process is itself running a compaction: an idle compaction
+// (p.compacting), an explicit /compact (p.manual, whose end is reported on the turn result/boundary), or the
+// main-chat compaction before an idle release (p.releaseCompaction). Callers need not hold p.mu; the flags are
+// read under the lock.
+func (p *assistantProc) compactionInProgress() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.compacting || p.manual || p.releaseCompaction
+}
+
+// compactionGenerationMatches reports whether the process is the same generation that started the compaction record
+// at startedAt. A zero process generation (a replacement process that never ran a compaction) never matches a real
+// record start.
+func (p *assistantProc) compactionGenerationMatches(startedAt time.Time) bool {
+	if startedAt.IsZero() {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.compactionStartedAt.IsZero() && p.compactionStartedAt.Equal(startedAt)
 }
 
 // claudeCompactionCanceled is the local command source emitted in stream-json by Claude Code 2.1.326 and 2.1.329.
@@ -308,10 +356,11 @@ type Handoff struct {
 }
 
 // assistantHandoff reads what a new main conversation should know of conversation id (docs/assistant/assistant.md
-// "New main chat").
-func (n *Node) assistantHandoff(ctx context.Context, id string) (Handoff, error) {
+// "New main chat"); without the recent messages of its background rounds when skipBackground
+// (assistant.main_handoff_skips_background).
+func (n *Node) assistantHandoff(ctx context.Context, id string, skipBackground bool) (Handoff, error) {
 	if n.runtimeAssistant(id) {
-		return n.assistantHandoffRuntime(ctx, id)
+		return n.assistantHandoffRuntime(ctx, id, skipBackground)
 	}
 	if !validID(id) {
 		return Handoff{}, errors.New("invalid session id")
@@ -332,7 +381,7 @@ func (n *Node) assistantHandoff(ctx context.Context, id string) (Handoff, error)
 	}
 	n.refresh(id, f)
 	page, _, _ := f.Page(0, handoffPageLimit)
-	return Handoff{Summary: clipHandoff(summary, handoffSummaryMax), Recent: recentTurns(page, at)}, nil
+	return Handoff{Summary: clipHandoff(summary, handoffSummaryMax), Recent: recentTurns(page, at, skipBackground)}, nil
 }
 
 // lastCompactSummary is the summary of a transcript's last compaction (Claude Code's JSONL or a Codex rollout) and
@@ -349,10 +398,16 @@ func lastCompactSummary(r io.Reader) (summary string, at int) {
 }
 
 // recentTurns are the text of the user's and the assistant's messages after line `after`, the newest last, within
-// handoffTurns messages and handoffRecentMax characters.
-func recentTurns(items []proto.Item, after int) []HandoffTurn {
+// handoffTurns messages and handoffRecentMax characters. With skipBackground, the messages of background rounds
+// (prompts.BackgroundRounds: supervision, follow-ups, patrols, other conversations' messages, task notices, and the
+// replies to them) are left out, so only the owner's own exchanges are carried.
+func recentTurns(items []proto.Item, after int, skipBackground bool) []HandoffTurn {
 	out := []HandoffTurn{}
+	var rounds prompts.BackgroundRounds
 	for _, it := range items {
+		if background := rounds.In(it); skipBackground && background {
+			continue
+		}
 		if it.Seq <= after || it.Kind != proto.KindText || (it.Role != "user" && it.Role != "assistant") {
 			continue
 		}

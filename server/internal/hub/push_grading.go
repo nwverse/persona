@@ -187,6 +187,29 @@ type pushPolicy struct {
 	mainConv     bool
 	// link is the page the push opens (assistantwire.Notification.Link, checked): the payload carries it as `link`.
 	link string
+	// gateClass is the server-determined decision-rights gate class used when push grading and attention modes are off.
+	gateClass assistantwire.PushGateClass
+}
+
+// decisionGateHeldReason returns the held reason when push grading and owner attention modes are off and
+// the push does not qualify under the default "only ring what needs the owner" gate (owner decisions,
+// owner-subscribed alerts/reminders, or P0).
+func (p pushPolicy) decisionGateHeldReason() string {
+	if p.system || p.level == assistantwire.LevelP0 {
+		return ""
+	}
+	switch p.gateClass {
+	case assistantwire.PushGateDecision, assistantwire.PushGateSubscribed, assistantwire.PushGateUrgent:
+		return ""
+	case assistantwire.PushGateSilent:
+		return assistantwire.PushHeldDecisionGate
+	}
+	// Empty GateClass (older manager, extension /api/v1/notify, or direct hub caller): fail closed for
+	// explicit notify_user alerts without P0 while preserving cards, done/water alerts, and HTTP /api/v1/notify.
+	if p.kind == assistantwire.NotifyPush && p.asked {
+		return assistantwire.PushHeldDecisionGate
+	}
+	return ""
 }
 
 func (p pushPolicy) levelOr(level string) pushPolicy {
@@ -427,8 +450,12 @@ func (p *Pusher) applyPushGradingID(policy pushPolicy) (allow bool, reason, push
 	mgr := normalizeGradingManager(policy.manager)
 	p.gradingMu.Lock()
 	if !attn.Active() && !cfg.Enabled {
+		if reason := policy.decisionGateHeldReason(); reason != "" {
+			p.gradingMu.Unlock()
+			return false, reason, ""
+		}
 		// Grading is off for this manager and no attention mode is in force:
-		// every push goes out as before, and the delivery counts still remember it.
+		// allowed pushes go out and the delivery counts still remember them.
 		pushID = p.addSentLocked(pushSent{At: now.UTC(), Level: level, RelatedKey: key, Manager: policy.manager})
 		p.gradingMu.Unlock()
 		return true, "", pushID

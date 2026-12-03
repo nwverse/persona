@@ -437,3 +437,20 @@ type ExternalInboxUpdate struct {
 func RenderExternalInboxUpdate(in ExternalInboxUpdate) string {
 	return render("inbox/external_update", in)
 }
+
+// ExternalWatchWake is a matched external source event waking a conversation.
+type ExternalWatchWake struct {
+	Language    string
+	Event       string
+	WatchTitle  string
+	Instruction string
+	Source      string
+	Sender      string
+	Title       string
+	Summary     string
+	URL         string
+}
+
+func RenderExternalWatchWake(in ExternalWatchWake) string {
+	return render("inbox/external_watch_wake", in)
+}

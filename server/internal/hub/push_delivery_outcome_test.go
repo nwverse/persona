@@ -716,7 +716,7 @@ func TestNotifyUserZeroAcceptanceEndToEndOverBus(t *testing.T) {
 	dialAssistant(t, h, srv.URL, false)
 
 	relatedKey := "e2e:zero-accept:" + t.Name()
-	rawArgs, _ := json.Marshal(map[string]string{"title": "E2E zero accept", "body": "Only device is gone.", "related_key": relatedKey})
+	rawArgs, _ := json.Marshal(map[string]string{"title": "E2E zero accept", "body": "Only device is gone.", "related_key": relatedKey, "push_level": "P0"})
 	params, _ := json.Marshal(map[string]any{"name": "notify_user", "args": json.RawMessage(rawArgs), "session_id": "main-e2e", "assistant": true})
 	res, err := nodeAsks(ctx, n.m, "mcp.call", params)
 	if err != nil {

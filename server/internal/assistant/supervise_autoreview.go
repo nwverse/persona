@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -75,6 +76,14 @@ type AutoReview struct {
 	Count    int    `json:"count"`
 	Blocking int    `json:"blocking"`
 	Error    string `json:"error,omitempty"`
+
+	workerSessionID string
+}
+
+// storedAutoReview adds the internal source session to the existing ledger JSON.
+type storedAutoReview struct {
+	AutoReview
+	WorkerSessionID string `json:"worker_session_id,omitempty"`
 }
 
 // Why a run failed or was cancelled, and what the supervisor hears when its rework did not reach the agent: model
@@ -125,31 +134,29 @@ func (s *Service) reviewConfig(ctx context.Context) assistantwire.ReviewConfig {
 
 // autoReviewBegin: supervised task t's agents stopped after work (work: when it began) and the judge said done, for
 // reason. True when the review takes it from here (it started now, or one already ran or runs for this work): the task
-// does not wait for review yet. False: no review (not configured, no agent directory): it waits for review as before.
-func (s *Service) autoReviewBegin(ctx context.Context, t Todo, work time.Time, reason string) bool {
-	if !s.reviewConfig(ctx).On() || t.Supervision == nil {
-		return false
-	}
+// does not wait for review yet. Otherwise it waits for its supervisor, with any exclusion reason.
+func (s *Service) autoReviewBegin(ctx context.Context, t Todo, work time.Time, reason string, guard db.TodoSupervisionGuard) (bool, string) {
 	key := work.UTC().Format(time.RFC3339Nano)
 	if a := t.Supervision.AutoReview; a != nil && (a.Work == key || a.State == autoRunning) {
-		return true
+		return true, ""
 	}
-	agents := s.taskAgents(ctx, t)
-	if len(agents) == 0 {
-		return false
-	}
-	c := pickTaskAgent(agents)
-	cwd := cmp.Or(c.WorkspaceCwd, c.Cwd)
-	if cwd == "" {
-		return false
+	c, skip := s.autoReviewTarget(ctx, t)
+	if skip != "" {
+		return false, skip
 	}
 	if prev := t.Supervision.AutoReview; prev != nil {
 		s.cleanAutoReview(ctx, *prev) // the run it replaces on the ledger: its leftovers go first
 	}
 	run := AutoReview{ID: "rv_" + randomHex(6), State: autoRunning, Work: key, Judged: clip(oneLine(reason), 300),
-		MachineID: c.MachineID, Cwd: cwd, StartedAt: time.Now().UTC()}
+		MachineID: c.MachineID, Cwd: c.Worktree, StartedAt: time.Now().UTC(), workerSessionID: c.SessionID}
 	began, taken := false, false
-	_, _, err := s.updateSupervision(ctx, t.ID, func(v *Supervision) bool {
+	_, _, err := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool {
+		if cur.Supervision.state(cur) == reviewParked {
+			skip = whyReviewParked
+			return false
+		}
+		return cur.DoneAt == nil && !reviewClosedSince(cur.Supervision, work)
+	}, func(v *Supervision) bool {
 		if a := v.AutoReview; a != nil && (a.Work == key || a.State == autoRunning) {
 			taken = true
 			return false
@@ -161,22 +168,22 @@ func (s *Service) autoReviewBegin(ctx context.Context, t Todo, work time.Time, r
 		v.AutoReview = &run
 		began = true
 		return true
-	})
+	}, guard)
 	if err != nil {
 		s.logf("task %s: review: %v", t.ID, err)
-		return false
+		return false, ""
 	}
 	if !began {
-		return taken
+		return taken, skip
 	}
 	s.logf("task %s: review %s begins on %s", t.ID, run.ID, run.MachineID)
 	go s.runAutoReview(context.WithoutCancel(ctx), t.ID, run)
-	return true
+	return true, ""
 }
 
 // runAutoReview gets run's change, its copy and its reviewer; what fails on the way fails the run.
 func (s *Service) runAutoReview(ctx context.Context, todoID string, run AutoReview) {
-	t, ok := s.todoNow(todoID)
+	t, ok := s.readyAutoReview(ctx, todoID, run)
 	if !ok {
 		return
 	}
@@ -189,6 +196,13 @@ func (s *Service) runAutoReview(ctx context.Context, todoID string, run AutoRevi
 		s.endAutoReview(ctx, todoID, run.ID, reviewEnd{failed: whyNoChange})
 		return
 	}
+	if proto.NodeKey(rev.Root) != proto.NodeKey(run.Cwd) {
+		s.endAutoReview(ctx, todoID, run.ID, reviewEnd{failed: whyReviewMoved})
+		return
+	}
+	if _, ok := s.readyAutoReview(ctx, todoID, run); !ok {
+		return
+	}
 	diff, omitted := reviewDiff(*rev)
 
 	var snap proto.WorktreeSnapshot
@@ -199,12 +213,22 @@ func (s *Service) runAutoReview(ctx context.Context, todoID string, run AutoRevi
 		s.endAutoReview(ctx, todoID, run.ID, reviewEnd{failed: whyNoCopy + errText(err)})
 		return
 	}
+	if proto.NodeKey(snap.Root) != proto.NodeKey(run.Cwd) {
+		s.endAutoReview(ctx, todoID, run.ID, reviewEnd{failed: whyReviewMoved})
+		run.State, run.Worktree = autoFailed, snap.Path
+		s.cleanAutoReview(ctx, run)
+		return
+	}
 	if !s.updateAutoReview(ctx, todoID, run.ID, func(a *AutoReview) { a.Worktree = snap.Path }) {
-		run.Worktree = snap.Path
+		run.State, run.Worktree = autoCancelled, snap.Path
 		s.cleanAutoReview(ctx, run) // ended meanwhile
 		return
 	}
 	run.Worktree = snap.Path
+	t, ok = s.readyAutoReview(ctx, todoID, run)
+	if !ok {
+		return
+	}
 
 	cfg := s.reviewConfig(ctx)
 	prompt := prompts.RenderAgentReview(prompts.AgentReview{Language: answerLanguage(s.hello(ctx).Locale), Title: t.Title,
@@ -234,7 +258,7 @@ func (s *Service) runAutoReview(ctx context.Context, todoID string, run AutoRevi
 	}
 	sid := res.Session.SessionID
 	if !s.updateAutoReview(ctx, todoID, run.ID, func(a *AutoReview) { a.SessionID = sid }) {
-		run.SessionID = sid
+		run.State, run.SessionID = autoCancelled, sid
 		s.cleanAutoReview(ctx, run)
 		return
 	}
@@ -243,6 +267,26 @@ func (s *Service) runAutoReview(ctx context.Context, todoID string, run AutoRevi
 	}
 	s.publishSoon() // the reviewer leaves the session lists
 	s.logf("task %s: review %s: reviewer %s on %s", todoID, run.ID, short(sid), run.MachineID)
+}
+
+func (s *Service) runningAutoReview(todoID, id string) (Todo, bool) {
+	t, ok := s.todoNow(todoID)
+	return t, ok && t.Supervision != nil && t.Supervision.AutoReview != nil &&
+		t.Supervision.AutoReview.ID == id && t.Supervision.AutoReview.State == autoRunning
+}
+
+// Each node call may outlive the evidence used to authorize it.
+func (s *Service) readyAutoReview(ctx context.Context, todoID string, run AutoReview) (Todo, bool) {
+	t, ok := s.runningAutoReview(todoID, run.ID)
+	if !ok || t.DoneAt != nil {
+		return Todo{}, false
+	}
+	if _, skip := s.autoReviewSource(ctx, t, run); skip != "" {
+		s.endAutoReview(ctx, todoID, run.ID, reviewEnd{failed: skip})
+		return Todo{}, false
+	}
+	t, ok = s.runningAutoReview(todoID, run.ID)
+	return t, ok && t.DoneAt == nil
 }
 
 func errText(err error) string {
@@ -451,14 +495,25 @@ type reviewEnd struct {
 // endAutoReview ends run id of todo id as e says, once (see above), and does what follows: the rework goes to the
 // agent, or the task waits for review and the supervisor hears it. The reviewer and its copy are taken away after.
 func (s *Service) endAutoReview(ctx context.Context, todoID, id string, e reviewEnd) {
-	cur, ok := s.todoNow(todoID)
+	cur, ok := s.runningAutoReview(todoID, id)
 	if !ok {
 		return
 	}
+	findings, count, blocking, marked := parseReviewFindings(e.reply)
+	var worker proto.Session
+	var reworkSkip string
 	var ended AutoReview
+	var beforeRework Supervision
 	rework, pending := false, false
 	reworkCap := s.maxReworkRounds(ctx)
-	v, changed, err := s.updateSupervision(ctx, todoID, func(v *Supervision) bool {
+	if marked && blocking > 0 && e.failed == "" && e.cancelled == "" && cur.DoneAt == nil &&
+		cur.Supervision.stalledReworkRounds() < reworkCap && cur.Supervision.Round < maxTotalReworkRounds {
+		worker, reworkSkip = s.autoReviewSource(ctx, cur, *cur.Supervision.AutoReview)
+	}
+	v, changed, err := s.updateSupervisionGuarded(ctx, todoID, func(current Todo) bool {
+		cur = current
+		return true
+	}, func(v *Supervision) bool {
 		a := v.AutoReview
 		if a == nil || a.ID != id || a.State != autoRunning {
 			return false
@@ -471,7 +526,6 @@ func (s *Service) endAutoReview(ctx context.Context, todoID, id string, e review
 		case e.failed != "":
 			a.State, a.Error = autoFailed, e.failed
 		default:
-			findings, count, blocking, marked := parseReviewFindings(e.reply)
 			a.Findings, a.Count, a.Blocking = clipMiddle(findings, reviewFindingMax), count, blocking
 			a.State = autoClean
 			if blocking > 0 {
@@ -481,12 +535,23 @@ func (s *Service) endAutoReview(ctx context.Context, todoID, id string, e review
 				a.State, a.Error = autoFailed, whyNoMarker
 			}
 		}
-		if st := v.state(cur); a.State != autoCancelled && (st != "" && st != reviewRework || v.Round != a.Round || cur.DoneAt != nil) {
+		st := v.state(cur)
+		park := v.parking()
+		parkedHandoff := park != nil && (park.Evidence == nil || park.Evidence.Kind != "watch")
+		if a.State != autoCancelled && (st != "" && st != reviewRework && !parkedHandoff || v.Round != a.Round || cur.DoneAt != nil) {
 			a.State, a.Error = autoCancelled, cmp.Or(a.Error, whyDecided) // the supervisor decided meanwhile
+		}
+		if a.State == autoBlocking {
+			a.Error = reworkSkip
+			if parkedHandoff {
+				a.Error = whyReviewParked
+			}
 		}
 		switch {
 		case a.State == autoCancelled:
-		case a.State == autoBlocking && v.stalledReworkRounds() < reworkCap && v.Round < maxTotalReworkRounds:
+		case a.State == autoBlocking && a.Error == "" && worker.SessionID != "" &&
+			v.stalledReworkRounds() < reworkCap && v.Round < maxTotalReworkRounds:
+			beforeRework = *v
 			round, stalled := v.applyReworkAccounting("")
 			v.State = reviewRework
 			v.Reviews = append(v.Reviews, TaskReview{At: now, Verdict: reviewRework, By: reviewerBy, Round: round,
@@ -496,7 +561,7 @@ func (s *Service) endAutoReview(ctx context.Context, todoID, id string, e review
 			}
 			rework = true
 		default:
-			v.State = reviewPending
+			v.State, v.Waits = reviewPending, nil
 			pending = true
 		}
 		ended = *a
@@ -518,19 +583,66 @@ func (s *Service) endAutoReview(ctx context.Context, todoID, id string, e review
 		}
 		text := prompts.RenderSuperviseReviewRework(prompts.SuperviseReviewRework{Round: v.Round, Max: displayMax,
 			Count: ended.Count, Blocking: ended.Blocking, Findings: ended.Findings})
-		if t, ok := s.todoNow(todoID); !ok {
-			break
-		} else if _, err := s.sendToTask(ctx, t, text); err != nil {
-			// The agent did not get it: the supervisor hears the task stopped short, with why.
-			s.logf("task %s: review rework: %v", todoID, err)
-			s.signal(superviseSignal{Todo: todoID, Kind: sigIdle, Key: "review@" + id, Handoff: true,
-				Detail: whyReworkUnsent + err.Error()})
-		}
+		s.sendAutoReviewRework(ctx, cur, worker, ended, v.Round, beforeRework, text)
 	case pending:
 		s.logf("task %s: waits for review (reviewed: %s)", todoID, ended.State)
 		s.signal(superviseSignal{Todo: todoID, Kind: sigReview, Key: reviewKey(&v), Detail: ended.Judged})
 	}
 	s.cleanAutoReview(ctx, ended)
+}
+
+// Send to the reviewed worker only. The ledger write and a fresh session read
+// can straddle a takeover, a new turn, or another session entering the worktree.
+func (s *Service) sendAutoReviewRework(ctx context.Context, t Todo, worker proto.Session, run AutoReview, round int, before Supervision, text string) {
+	currentRework := func(v *Supervision) bool {
+		return v != nil && v.State == reviewRework && v.Round == round && v.AutoReview != nil &&
+			v.AutoReview.ID == run.ID && v.AutoReview.State == autoBlocking
+	}
+	work, _ := time.Parse(time.RFC3339Nano, run.Work)
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
+	defer cancel()
+	var skip string
+	_, err := s.sendTaskInputTo(sctx, t, worker, text, false, nil, func(ctx context.Context) error {
+		current, ok := s.todoNow(t.ID)
+		if !ok || !currentRework(current.Supervision) || !s.taskWorkCurrent(t.ID, work) {
+			return db.ErrTodoSupervisionChanged
+		}
+		_, skip = s.autoReviewSource(ctx, current, run)
+		current, ok = s.todoNow(t.ID)
+		if !ok || current.DoneAt != nil || !currentRework(current.Supervision) || !s.taskWorkCurrent(t.ID, work) {
+			skip = ""
+			return db.ErrTodoSupervisionChanged
+		}
+		if skip != "" {
+			return errors.New(skip)
+		}
+		return nil
+	})
+	if skip != "" {
+		v, changed, uerr := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool {
+			return cur.DoneAt == nil && s.taskWorkCurrent(t.ID, work)
+		}, func(v *Supervision) bool {
+			if !currentRework(v) {
+				return false
+			}
+			v.State, v.Waits = reviewPending, nil
+			v.Round, v.StalledReworkRounds, v.Reviews = before.Round, before.StalledReworkRounds, before.Reviews
+			v.AutoReview.Error = skip
+			return true
+		})
+		if uerr != nil {
+			s.logf("task %s: hold unsafe review rework: %v", t.ID, uerr)
+		}
+		if changed {
+			s.signal(superviseSignal{Todo: t.ID, Kind: sigReview, Key: reviewKey(&v), Detail: run.Judged})
+		}
+		return
+	}
+	if err != nil && !errors.Is(err, db.ErrTodoSupervisionChanged) && !errors.Is(err, db.ErrTodoCompleted) {
+		s.logf("task %s: review rework: %v", t.ID, err)
+		s.signal(superviseSignal{Todo: t.ID, Kind: sigIdle, Key: "review@" + run.ID, Handoff: true,
+			Detail: whyReworkUnsent + err.Error()})
+	}
 }
 
 // autoReviewTurnEnded: a session on machine finished a turn; when it is a running review's reviewer, its answer ends

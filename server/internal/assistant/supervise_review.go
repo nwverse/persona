@@ -1434,11 +1434,18 @@ func (s *Service) sendTaskInput(ctx context.Context, t Todo, text string, wait b
 	if len(live) > 0 {
 		c = pickTaskAgent(live)
 	}
+	if resumeStopped {
+		if _, ok := s.device(ctx, c.MachineID); !ok {
+			return "", errors.New("its machine is offline")
+		}
+		return s.resumeStoppedTaskAgent(ctx, t, c, text)
+	}
+	return s.sendTaskInputTo(ctx, t, c, text, wait, event, beforeSend)
+}
+
+func (s *Service) sendTaskInputTo(ctx context.Context, t Todo, c proto.Session, text string, wait bool, event *taskInboxEvent, beforeSend func(context.Context) error) (string, error) {
 	if _, ok := s.device(ctx, c.MachineID); !ok {
 		return "", errors.New("its machine is offline")
-	}
-	if resumeStopped {
-		return s.resumeStoppedTaskAgent(ctx, t, c, text)
 	}
 	send := func(ctx context.Context) error {
 		// The user may complete or reopen the task during session lookup or before an offline send starts.

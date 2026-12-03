@@ -445,6 +445,13 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 					inboxBaseCwd = resolvedCwds[0]
 				}
 			}
+			if !badRawCwd && n.inboxRuntimePermissionMemoryDenied(ix.ToolName, ix.ToolInput, inboxBaseCwd, sessionCwd) {
+				return proto.Resolution{
+					Allow:   proto.Bool(false),
+					Reason:  "inbox_memory_deny",
+					Message: inboxMemoryWriteRefusal,
+				}, nil
+			}
 			if badRawCwd || (rawCwd != "" && n.inboxSecretPathDeniedWithMode(rawCwd, sessionCwd, false)) || n.inboxRuntimePermissionSecretDenied(ix.ToolName, ix.ToolInput, inboxBaseCwd) {
 				return proto.Resolution{
 					Allow:   proto.Bool(false),

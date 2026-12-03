@@ -90,6 +90,9 @@ func notifyDevicesText(l i18n.Lang, res NotifyResult) string {
 	case res.Queued:
 		return i18n.T(l, "assistant-notify.hub_away_notice")
 	case res.Held:
+		if isDecisionGateHeldReason(res.Reason) {
+			return decisionGateAnswerText(l, res.Reason)
+		}
 		// ln mode kept it off the phone (a non-main conversation's ordinary notice): say so, so the model does not
 		// believe the user was alerted.
 		return i18n.T(l, "assistant-notify.ln_held_notice")

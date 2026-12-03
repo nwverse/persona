@@ -57,6 +57,8 @@ type notificationBook struct {
 	items           []assistantwire.NotificationRecord
 	ackedRuns       map[string]time.Time
 	pendingFailures map[string]pendingDeliveryFailure
+	quotesLoaded    bool
+	ownerQuotes     []consumedOwnerQuote
 }
 
 type notificationEntry struct {
