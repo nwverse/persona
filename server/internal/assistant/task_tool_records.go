@@ -81,19 +81,15 @@ func (s *Service) toolTaskLinks(ctx context.Context, machine, self string, args 
 	default:
 		return "", errors.New("action must be list, add, update or remove")
 	}
-	st, ok := s.taskLinkStore()
-	if !ok {
-		return "", errTodosUnavailable
-	}
 	if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "task_links", string(args), task.Title, args); err != nil || !ok {
 		return todoNotAllowed(outcome, err)
 	}
 	if in.Action == "remove" {
-		err := s.deleteTaskLink(ctx, st, task.ID, string(in.Link.ID))
+		err := s.deleteTaskLink(ctx, task.ID, string(in.Link.ID))
 		return taskToolJSON(assistantwire.TaskWriteOK{OK: true}, err)
 	}
-	link, err := s.saveTaskLink(ctx, st, task.ID, in.Link, in.Action == "add")
-	return taskToolJSON(assistantwire.TaskLinkReply{Link: taskLinkRecord(link)}, err)
+	link, err := s.saveTaskLink(ctx, task.ID, in.Link, in.Action == "add")
+	return taskToolJSON(assistantwire.TaskLinkReply{Link: link}, err)
 }
 
 func (s *Service) toolTaskDecisions(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {

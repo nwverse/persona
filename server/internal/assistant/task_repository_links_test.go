@@ -79,7 +79,7 @@ func TestCoreRepositoryTaskLinksReadMemory(t *testing.T) {
 	if outward, err := e.s.toolTaskLinks(withOutwardReader(ctx), "server", "owner", json.RawMessage(fmt.Sprintf(`{"id":%q,"action":"list"}`, td.ID))); err == nil {
 		t.Fatalf("outward task_links list exposed records: %s", outward)
 	}
-	if private := decodeTaskReply[taskDetails](t, e.doAs("limited", http.MethodGet, core, "")); len(private.Links) != 0 {
-		t.Fatalf("limited detail exposed links: %+v", private.Links)
+	if private := decodeTaskReply[taskDetails](t, e.doAs(roleAnswer, http.MethodGet, core, "")); len(private.Links) != 0 {
+		t.Fatalf("answer-only detail exposed links: %+v", private.Links)
 	}
 }
