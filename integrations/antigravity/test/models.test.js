@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
@@ -44,11 +45,14 @@ async function fixture(t, options = {}) {
   if (options.modelsTimeoutMs) execFileSync(bin, ['--warm'])
   const n = await startFakeNode(t)
   const runtime = createAgyRuntime({ home, agyDir, agyBin: bin, checkTimeoutMs: options.checkTimeoutMs, personadBin: '/missing', socketPath: n.path, log: () => {},
-    modelsTimeoutMs: options.modelsTimeoutMs, catalogEveryMs: options.catalogEveryMs, catalogTtlMs: options.catalogTtlMs, catalogMaxMs: options.catalogMaxMs })
+    modelsTimeoutMs: options.modelsTimeoutMs, catalogEveryMs: options.catalogEveryMs, catalogTtlMs: options.catalogTtlMs, catalogMaxMs: options.catalogMaxMs,
+    catalogIdleMs: options.catalogIdleMs })
   t.after(async () => { await runtime.stop(); rmSync(home, { recursive: true, force: true }) })
   runtime.start()
   await n.ready
-  const calls = () => readFileSync(join(home, 'calls.jsonl'), 'utf8').trim().split('\n').map(JSON.parse)
+  const callsPath = join(home, 'calls.jsonl')
+  writeFileSync(callsPath, '')
+  const calls = () => readFileSync(callsPath, 'utf8').trim().split('\n').filter(Boolean).map(JSON.parse)
   const modelsCalls = () => {
     try {
       return readFileSync(join(home, 'models-calls.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line).at)
@@ -75,6 +79,23 @@ async function modePermissionFixture(t, controls = {}, startParams = {}) {
   return { ...f, session, sessionId, row, answers, items }
 }
 
+async function pendingPermission(fixture) {
+  let answer
+  fixture.n.resolve = (interaction) => {
+    assert.equal(interaction.kind, 'permission')
+    return new Promise((resolve) => { answer = resolve })
+  }
+  const modes = fixture.n.peer.call('session.modes', { session_id: resumedSession, model: entries[2].modelId })
+  await until('the resume permission is pending', () => fixture.n.asked.length === 1 && fixture.calls().some((call) => call.method === 'fake/permission'))
+  return {
+    modes,
+    answered() {
+      assert.ok(answer, 'the permission resolver was installed')
+      answer({ allow: true })
+    },
+  }
+}
+
 const selected = (optionId) => ({ outcome: { outcome: 'selected', optionId } })
 
 test('catalog discovery and refresh use native CLI data and current settings', async (t) => {
@@ -85,9 +106,25 @@ test('catalog discovery and refresh use native CLI data and current settings', a
   settings({ model: 'new-native-model' })
   result = await n.peer.call('launchers.models', { refresh: true })
   assert.equal(result.models.at(-1).default, true)
-  await until('native configuration', () => n.last('runtime.launchers')?.launchers[0].model === 'New Native Model')
+  await until('native configuration', () => n.last('runtime.launchers')?.launchers[0].model === 'new-native-model')
   catalog({ error: 'Please sign in' })
   await assert.rejects(n.peer.call('launchers.models', { refresh: true }), /Please sign in/)
+})
+
+test('launcher publication uses model ID rather than display name from settings.json', async (t) => {
+  const { n, catalog, settings } = await fixture(t, { noStart: true })
+  const models = [
+    { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+    { modelId: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (XHigh)' },
+  ]
+  settings({ model: 'Gemini 4 Neon (XHigh)', agentMode: 'default' })
+  catalog({ models })
+  const result = await n.peer.call('launchers.models', { refresh: true })
+  assert.equal(result.models.find((model) => model.default)?.id, 'gemini-4-neon-xhigh')
+  await until('launcher publishes model id', () => n.last('runtime.launchers')?.launchers[0].model === 'gemini-4-neon-xhigh')
+  for (const event of n.all('runtime.launchers')) {
+    assert.notEqual(event.launchers[0]?.model, 'Gemini 4 Neon (XHigh)')
+  }
 })
 
 test('session controls confirm native state and preserve acknowledged fields on failure', async (t) => {
@@ -254,10 +291,61 @@ test('an explicit caller model overrides the configured default', async (t) => {
   assert.equal(result.session.effort, 'low')
 })
 
-test('resuming a session does not replace its native model with the configured default', async (t) => {
+test('changing permissions alone does not apply the configured model', async (t) => {
   const { n, calls } = await fixture(t, { noStart: true })
   await n.peer.call('session.modes', { session_id: 'agy-11111111-2222-3333-4444-555555555555', permission_mode: 'default' })
   assert.equal(calls().filter((call) => call.method === 'session/set_model').length, 0)
+})
+
+const resumedSession = 'agy-11111111-2222-3333-4444-555555555555'
+
+test('history stays passive and the first resumed prompt applies the native default', async (t) => {
+  const { n, home, calls } = await fixture(t, { noStart: true })
+  mkdirSync(join(home, 'settings', 'brain', resumedSession.slice(4)), { recursive: true })
+  await n.peer.call('session.items', { session_id: resumedSession })
+  assert.deepEqual(calls(), [])
+
+  await n.peer.call('session.send', { session_id: resumedSession, text: 'Continue' })
+  await until('resumed prompt sent', () => calls().some((call) => call.method === 'session/prompt'))
+  const requests = calls().filter((call) => call.method?.startsWith('session/'))
+  assert.deepEqual(requests.map(({ method }) => method), ['session/resume', 'session/set_model', 'session/prompt'])
+  assert.equal(requests[1].params.modelId, entries[1].modelId)
+})
+
+test('a model explicitly picked for a resumed send wins over the default', async (t) => {
+  const { n, calls } = await fixture(t, { noStart: true })
+  await n.peer.call('session.send', { session_id: resumedSession, text: 'Continue', model: entries[2].modelId })
+  await until('resumed prompt sent', () => calls().some((call) => call.method === 'session/prompt'))
+  assert.deepEqual(calls().filter((call) => call.method === 'session/set_model').map((call) => call.params.modelId), [entries[2].modelId])
+})
+
+test('a model selected with session modes survives the next send on the same connection', async (t) => {
+  const { n, calls } = await fixture(t, { noStart: true })
+  await n.peer.call('session.modes', { session_id: resumedSession, model: entries[2].modelId })
+  await n.peer.call('session.send', { session_id: resumedSession, text: 'Continue' })
+  await until('resumed prompt sent', () => calls().some((call) => call.method === 'session/prompt'))
+  assert.deepEqual(calls().filter((call) => call.method === 'session/set_model').map((call) => call.params.modelId), [entries[2].modelId])
+})
+
+test('a resumed prompt with no configured model keeps the ACP model', async (t) => {
+  const { n, calls, settings } = await fixture(t, { noStart: true })
+  settings({})
+  await n.peer.call('session.send', { session_id: resumedSession, text: 'Continue' })
+  await until('resumed prompt sent', () => calls().some((call) => call.method === 'session/prompt'))
+  assert.equal(calls().some((call) => call.method === 'session/set_model'), false)
+})
+
+test('a native turn already in progress does not receive an automatic model change', async (t) => {
+  const { n, home, calls } = await fixture(t, { noStart: true })
+  const db = new DatabaseSync(join(home, 'settings', 'conversation_summaries.db'))
+  db.exec('CREATE TABLE conversation_summaries (conversation_id TEXT, status TEXT, not_fully_idle INTEGER, killed INTEGER, step_count INTEGER, title TEXT, workspace_uris TEXT, last_modified_time TEXT)')
+  db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, 1, 0, 0, '', '[]', '')")
+    .run(resumedSession.slice(4), 'CASCADE_RUN_STATUS_RUNNING')
+  db.close()
+
+  await n.peer.call('session.send', { session_id: resumedSession, text: 'Continue' })
+  await until('resumed prompt sent', () => calls().some((call) => call.method === 'session/prompt'))
+  assert.equal(calls().some((call) => call.method === 'session/set_model'), false)
 })
 
 test('refused auto automatically approves git status, rg and an MCP read without phone cards', async (t) => {
@@ -472,11 +560,12 @@ test('a discovery that times out reports an expired sign-in', async (t) => {
 
 // #11106: discoveries that keep timing out back off, doubling the wait; one that answers brings the usual pace back.
 test('periodic discovery backs off while it keeps timing out', { timeout: 30_000 }, async (t) => {
-  const { catalog, modelsCalls } = await fixture(t, { noStart: true, modelsTimeoutMs: 100, catalogEveryMs: 250, catalogMaxMs: 10_000 })
+  const { n, catalog, modelsCalls } = await fixture(t, { noStart: true, modelsTimeoutMs: 250, catalogEveryMs: 1000, catalogMaxMs: 10_000 })
+  await until('startup discovery finishes', () => modelsCalls().length === 1 && n.last('runtime.launchers')?.launchers[0].models.length === entries.length)
   catalog({ hang: true })
   await until('four periodic discoveries', () => modelsCalls().length >= 5, 20_000)
   const at = modelsCalls()
-  // at[0] is the start's own discovery; each periodic one that times out doubles the next wait (250, 500, 1000, 2000 ms).
+  // at[0] is the start's own discovery; each periodic one that times out doubles the next wait (1s, 2s, 4s, 8s).
   const gaps = [at[2] - at[1], at[3] - at[2], at[4] - at[3]]
   assert.ok(gaps[1] > gaps[0] * 1.4 && gaps[2] > gaps[1] * 1.4, `gaps grow: ${gaps.join(', ')}`)
   catalog({ models: entries })
@@ -484,7 +573,7 @@ test('periodic discovery backs off while it keeps timing out', { timeout: 30_000
   await until('a discovery answers', () => modelsCalls().length > before, 20_000)
   await until('the usual pace again', () => modelsCalls().length >= before + 2, 20_000)
   const after = modelsCalls()
-  assert.ok(after.at(-1) - after.at(-2) < 1000, `back to every 250 ms: ${after.at(-1) - after.at(-2)} ms`)
+  assert.ok(after.at(-1) - after.at(-2) < 1500, `back to every 1000 ms: ${after.at(-1) - after.at(-2)} ms`)
 })
 
 test('default runtime discovers models once at startup and refreshes on demand without periodic background polling', async (t) => {
@@ -498,16 +587,76 @@ test('default runtime discovers models once at startup and refreshes on demand w
   assert.equal(modelsCalls().length, 2, 'expired TTL refreshes on demand')
 })
 
-test('on-demand discovery backs off unforced lookups after a sign-in timeout while explicit refresh retries immediately', async (t) => {
+test('the companion entry leaves catalog discovery on demand (#18722)', () => {
+  const source = readFileSync(new URL('../companion.mjs', import.meta.url), 'utf8')
+  const call = /\bcreateAgyRuntime\s*\(\s*\{/.exec(source)
+  assert.ok(call, 'The companion must call createAgyRuntime with an options object')
+
+  const start = source.indexOf('(', call.index) + 1
+  let end = start
+  let depth = 1
+  for (; end < source.length && depth > 0; end++) {
+    if (source[end] === '(') depth++
+    else if (source[end] === ')') depth--
+  }
+  assert.equal(depth, 0, 'The createAgyRuntime call must have a matching closing parenthesis')
+
+  const args = source.slice(start, end - 1)
+  for (const [, interval] of args.matchAll(/[,{]\s*(?:catalogEveryMs|'catalogEveryMs'|"catalogEveryMs")\s*:\s*([^,}]*)/g)) {
+    assert.equal(interval.trim(), '0', 'Periodic catalog refresh must stay disabled in the production companion. ' +
+      'Each refresh cold-starts agy and signs in again. Picker refreshes and on-demand lookups after TTL expiry are sufficient.')
+  }
+})
+
+test('timed catalog refresh waits for a pending permission before discovery', { timeout: 10_000 }, async (t) => {
+  const f = await fixture(t, { noStart: true, catalogEveryMs: 1000, catalogIdleMs: 10 })
+  await until('startup discovery finishes', () => f.modelsCalls().length === 1 && f.n.last('runtime.launchers')?.launchers[0].models.length === entries.length)
+  f.catalog({ models: entries, askPermissionOnResume: true })
+  const permission = await pendingPermission(f)
+  const before = f.modelsCalls().length
+  await new Promise((resolve) => setTimeout(resolve, 1100))
+  assert.equal(f.modelsCalls().length, before, 'timed refresh must not start agy models while a permission is pending')
+  permission.answered()
+  await permission.modes
+  await until('one refresh after the permission is answered', () => f.modelsCalls().length === before + 1)
+})
+
+test('on-demand catalog refresh waits for a pending permission before discovery', async (t) => {
+  const f = await fixture(t, { noStart: true, catalogIdleMs: 10 })
+  await until('startup discovery finishes', () => f.modelsCalls().length === 1 && f.n.last('runtime.launchers')?.launchers[0].models.length === entries.length)
+  f.catalog({ models: entries, askPermissionOnResume: true })
+  const permission = await pendingPermission(f)
+  const before = f.modelsCalls().length
+  const result = await f.n.peer.call('launchers.models', { refresh: true })
+  assert.equal(result.models.length, entries.length)
+  assert.equal(f.modelsCalls().length, before, 'on-demand refresh must answer from cache while a permission is pending')
+  permission.answered()
+  await permission.modes
+  await until('one coalesced refresh after the permission is answered', () => f.modelsCalls().length === before + 1)
+})
+
+test('periodic discovery publishes a changed catalog while idle, before the cached list expires', async (t) => {
+  const { n, catalog, settings } = await fixture(t, { noStart: true, catalogEveryMs: 300, catalogTtlMs: 60_000 })
+  const published = () => n.last('runtime.launchers')?.launchers[0].models
+  await until('startup catalog', () => published()?.length === entries.length)
+  catalog({ models: [{ modelId: 'new-native-model', name: 'New Native Model' }] })
+  settings({ model: 'new-native-model' })
+  await until('refreshed catalog', () => published()?.[0]?.id === 'new-native-model')
+  const { models } = await n.peer.call('launchers.models', {})
+  assert.deepEqual(models.map((model) => [model.id, model.default]), [['new-native-model', true]])
+})
+
+test('on-demand discovery serves cached models after a sign-in timeout while explicit refresh retries immediately', async (t) => {
   const { n, catalog, modelsCalls } = await fixture(t, { noStart: true, modelsTimeoutMs: 250, catalogTtlMs: 500, catalogMaxMs: 10_000 })
   await until('startup discovery finishes', () => modelsCalls().length === 1 && n.last('runtime.launchers')?.launchers[0].models.length === entries.length)
+  const saved = await n.peer.call('launchers.models', {})
   catalog({ hang: true })
   await new Promise((resolve) => setTimeout(resolve, 550))
-  await assert.rejects(n.peer.call('launchers.models', {}), /sign-in may have expired/)
+  assert.deepEqual(await n.peer.call('launchers.models', {}), saved)
   assert.equal(modelsCalls().length, 2)
 
   catalog({ models: entries })
-  await assert.rejects(n.peer.call('launchers.models', {}), /sign-in may have expired/)
+  assert.deepEqual(await n.peer.call('launchers.models', {}), saved)
   assert.equal(modelsCalls().length, 2, 'unforced lookup during backoff window does not spawn agy models')
 
   const refreshed = await n.peer.call('launchers.models', { refresh: true })
@@ -749,4 +898,236 @@ test('loadSession configOptions without modes during session.modes model switch 
   assert.equal(row()?.model, entries[0].modelId)
   assert.equal(row()?.effort, 'medium')
   assert.equal(calls().filter((call) => call.method === 'session/set_mode' && call.params?.modeId === 'accept-edits').length, 2)
+})
+
+const NO_AUTO_MODES = ['default', 'acceptEdits', 'plan', 'bypassPermissions']
+
+test('agy 1.5.18 omitting auto from availableModes and rejecting session/set_mode(auto) degrades cleanly to bypassPermissions (#17239)', async (t) => {
+  const f = await fixture(t, { noStart: true })
+  f.catalog({
+    models: entries,
+    availableModes: [{ id: 'default' }, { id: 'accept-edits' }, { id: 'plan' }],
+    rejectAuto: true,
+  })
+  f.settings({ model: entries[1].name, agentMode: 'default' })
+  const { session } = await f.n.peer.call('session.start', {
+    cwd: f.home,
+    assistant: true,
+    permission_mode: 'auto',
+    prompt: 'ask-read-permissions',
+  })
+  const row = () => f.n.last('runtime.sessions')?.sessions.find((entry) => entry.session_id === session.session_id)
+  const answers = () => f.calls().filter((call) => typeof call.id === 'string' && call.id.startsWith('read-permission-') && call.result)
+  await until('all three read permissions are answered', () => answers().length === 3)
+  await until('the task turn ends', () => row()?.status === 'done')
+  assert.equal(session.permission_mode, 'bypassPermissions')
+  assert.deepEqual(session.capabilities?.permission_modes, NO_AUTO_MODES)
+  assert.equal(row()?.permission_mode, 'bypassPermissions')
+  assert.deepEqual(row()?.capabilities?.permission_modes, NO_AUTO_MODES)
+  assert.deepEqual(f.n.last('runtime.launchers')?.launchers[0]?.permission_modes, NO_AUTO_MODES)
+  assert.equal(f.n.asked.length, 0)
+  // Skipping the doomed session/set_mode("auto") when availableModes omits it prevents spurious -32602 errors.
+  assert.equal(f.calls().some((call) => call.method === 'session/set_mode' && call.params?.modeId === 'auto'), false)
+  const page = await f.n.peer.call('session.items', { session_id: session.session_id })
+  const notices = page.items.filter((item) => item.kind === 'notice').map((item) => item.text)
+  assert.deepEqual(notices, [AUTO_REFUSAL_NOTICE])
+})
+
+test('JSON-RPC -32602 auto mode refusal without availableModes degrades cleanly on session.start and session.modes (#17239)', async (t) => {
+  const f = await fixture(t, { noStart: true })
+  f.catalog({ models: entries, rejectAuto: true })
+  f.settings({ model: entries[1].name, agentMode: 'default' })
+  const { session } = await f.n.peer.call('session.start', {
+    cwd: f.home,
+    assistant: true,
+    permission_mode: 'auto',
+  })
+  assert.equal(session.permission_mode, 'bypassPermissions')
+  assert.deepEqual(session.capabilities?.permission_modes, NO_AUTO_MODES)
+  await until('launcher advertises restricted permission_modes', () =>
+    JSON.stringify(f.n.last('runtime.launchers')?.launchers[0]?.permission_modes) === JSON.stringify(NO_AUTO_MODES))
+  const switched = await f.n.peer.call('session.modes', {
+    session_id: session.session_id,
+    permission_mode: 'auto',
+    assistant: true,
+  })
+  assert.equal(switched?.permission_mode, 'bypassPermissions')
+  const page = await f.n.peer.call('session.items', { session_id: session.session_id })
+  const notices = page.items.filter((item) => item.kind === 'notice').map((item) => item.text)
+  assert.deepEqual(notices, [AUTO_REFUSAL_NOTICE])
+})
+
+test('launchers.check observing availableModes without auto advertises restricted permission_modes (#17239)', async (t) => {
+  const f = await fixture(t, { noStart: true })
+  f.catalog({
+    models: entries,
+    availableModes: [{ id: 'default' }, { id: 'accept-edits' }, { id: 'plan' }],
+  })
+  const checked = await f.n.peer.call('launchers.check', { cwd: f.home, prompt: 'Reply with OK' })
+  assert.equal(checked.ok, true)
+  await until('launcher advertises restricted permission_modes after check', () =>
+    JSON.stringify(f.n.last('runtime.launchers')?.launchers[0]?.permission_modes) === JSON.stringify(NO_AUTO_MODES))
+})
+
+test('older agy without session/set_mode (-32601) still rejects auto instead of swallowing modeUnsupported (#17239)', async (t) => {
+  const f = await fixture(t, { noStart: true })
+  f.catalog({ models: entries, noSetMode: true })
+  f.settings({ model: entries[1].name, agentMode: 'default' })
+  await assert.rejects(
+    f.n.peer.call('session.start', { cwd: f.home, permission_mode: 'auto' }),
+    /too old to switch to the "auto" mode.*Please update agy/,
+  )
+})
+
+const orchEntries = [
+  { modelId: 'gemini-4-neon-medium', name: 'Gemini 4 Neon (Medium)' },
+  { modelId: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+  { modelId: 'gemini-4-neon-xhigh', name: 'Gemini 4 Neon (XHigh)' },
+  { modelId: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon (High)' },
+  { modelId: 'gemini-4-argon-xhigh', name: 'Gemini 4 Argon (XHigh)' },
+  { modelId: 'gemini-4-hydrogen-medium', name: 'Gemini 4 Hydrogen (Medium)' },
+  { modelId: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen (High)' },
+  { modelId: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+  { modelId: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)' },
+  { modelId: 'gemini-pro-orchestrator-argon', name: 'Orchestrator (Argon)' },
+]
+
+test('mapModels marks Orchestrator models with empty efforts and family default planner/executor (#18756)', () => {
+  const mapped = mapModels(orchEntries)
+  const neon = mapped.find((m) => m.id === 'gemini-pro-orchestrator-neon')
+  const carbon = mapped.find((m) => m.id === 'gemini-pro-orchestrator')
+  const argon = mapped.find((m) => m.id === 'gemini-pro-orchestrator-argon')
+  assert.deepEqual(neon?.efforts, [])
+  assert.equal(neon?.default_effort, undefined)
+  assert.deepEqual(neon?.orchestrator, {
+    default_planner: 'gemini-4-neon-high',
+    default_executor: 'gemini-4-hydrogen-high',
+  })
+  assert.deepEqual(carbon?.orchestrator, {
+    default_planner: 'gemini-4-carbon-high',
+    default_executor: 'gemini-4-hydrogen-high',
+  })
+  assert.deepEqual(argon?.orchestrator, {
+    default_planner: 'gemini-4-argon-xhigh',
+    default_executor: 'gemini-4-hydrogen-high',
+  })
+})
+
+test('session.start accepts Orchestrator model without orchestrator override and skips thought_level (#18756)', async (t) => {
+  const f = await fixture(t, { noStart: true })
+  f.catalog({ models: orchEntries })
+  f.settings({ model: 'Gemini 4 Neon (High)', agentMode: 'default' })
+  const { session } = await f.n.peer.call('session.start', {
+    cwd: f.home,
+    model: 'gemini-pro-orchestrator-neon',
+    effort: 'high',
+  })
+  assert.equal(session.model, 'gemini-pro-orchestrator-neon')
+  assert.equal(session.effort, undefined)
+  assert.equal(
+    f.calls().some((c) => c.method === 'session/set_config_option' && c.params?.configId === 'thought_level'),
+    false,
+  )
+})
+
+test('session.start succeeds when orchestrator matches settings.json by ID or display name (#18756)', async (t) => {
+  const f = await fixture(t, { noStart: true })
+  f.catalog({ models: orchEntries })
+  f.settings({
+    model: 'Gemini 4 Neon (High)',
+    agentMode: 'default',
+    orchestrator: {
+      planner: 'Gemini 4 Neon (XHigh)',
+      executor: 'Gemini 4 Hydrogen (Medium)',
+    },
+  })
+  const first = await f.n.peer.call('session.start', {
+    cwd: f.home,
+    model: 'gemini-pro-orchestrator-neon',
+    orchestrator: { planner: 'gemini-4-neon-xhigh', executor: 'gemini-4-hydrogen-medium' },
+  })
+  assert.equal(first.session.model, 'gemini-pro-orchestrator-neon')
+
+  const second = await f.n.peer.call('session.start', {
+    cwd: f.home,
+    model: 'gemini-pro-orchestrator-neon',
+    orchestrator: { planner: 'Gemini 4 Neon (XHigh)', executor: 'Gemini 4 Hydrogen (Medium)' },
+  })
+  assert.equal(second.session.model, 'gemini-pro-orchestrator-neon')
+})
+
+test('session.start fails closed on mismatched ACP orchestrator override and closes aborted session (#18756)', async (t) => {
+  const f = await fixture(t, { noStart: true })
+  f.catalog({ models: orchEntries })
+  f.settings({
+    model: 'Gemini 4 Neon (High)',
+    agentMode: 'default',
+    orchestrator: { planner: 'Gemini 4 Neon (High)', executor: 'Gemini 4 Hydrogen (High)' },
+  })
+  await assert.rejects(
+    f.n.peer.call('session.start', {
+      cwd: f.home,
+      model: 'gemini-pro-orchestrator-neon',
+      orchestrator: { planner: 'gemini-4-neon-xhigh', executor: 'gemini-4-hydrogen-high' },
+    }),
+    (err) => err?.code === 'orchestrator_override_unsupported' && /ACP does not support per-session Orchestrator/.test(err.message),
+  )
+  assert.equal(f.calls().some((c) => c.method === 'session/close'), true)
+  assert.equal(f.n.last('runtime.sessions')?.sessions?.length ?? 0, 0)
+})
+
+test('session.modes rolls back model and persisted .persona-model when ACP orchestrator override is unsupported (#18756)', async (t) => {
+  const f = await fixture(t, { noStart: true })
+  f.catalog({ models: orchEntries })
+  f.settings({
+    model: 'Gemini 4 Neon (High)',
+    agentMode: 'default',
+    orchestrator: { planner: 'Gemini 4 Neon (High)', executor: 'Gemini 4 Hydrogen (High)' },
+  })
+  const rawId = '11111111-2222-3333-4444-555555555555'
+  mkdirSync(join(f.home, 'settings', 'brain', rawId), { recursive: true })
+  const { session } = await f.n.peer.call('session.start', {
+    cwd: f.home,
+    model: 'gemini-4-neon-medium',
+  })
+  const modelFile = join(f.home, 'settings', 'brain', session.session_id.replace(/^agy-/, ''), '.persona-model')
+  assert.equal(readFileSync(modelFile, 'utf8').trim(), 'gemini-4-neon-medium')
+
+  await assert.rejects(
+    f.n.peer.call('session.modes', {
+      session_id: session.session_id,
+      model: 'gemini-pro-orchestrator-neon',
+      orchestrator: { planner: 'gemini-4-argon-xhigh', executor: 'gemini-4-hydrogen-high' },
+    }),
+    (err) => err?.code === 'orchestrator_override_unsupported',
+  )
+  await until(
+    'rolled back model published in runtime.sessions',
+    () => f.n.last('runtime.sessions')?.sessions?.find((s) => s.session_id === session.session_id)?.model === 'gemini-4-neon-medium',
+  )
+  assert.equal(readFileSync(modelFile, 'utf8').trim(), 'gemini-4-neon-medium')
+  const setModels = f.calls().filter((c) => c.method === 'session/set_model').map((c) => c.params?.modelId)
+  assert.equal(setModels.at(-1), 'gemini-4-neon-medium')
+})
+
+test('recursive orchestrator planner or executor model fails closed with invalid_orchestrator_model (#18756)', async (t) => {
+  const f = await fixture(t, { noStart: true })
+  f.catalog({ models: orchEntries })
+  f.settings({ model: 'Gemini 4 Neon (High)', agentMode: 'default' })
+  await assert.rejects(
+    f.n.peer.call('session.start', {
+      cwd: f.home,
+      model: 'gemini-pro-orchestrator-neon',
+      orchestrator: { planner: 'gemini-pro-orchestrator-neon' },
+    }),
+    (err) => err?.code === 'invalid_orchestrator_model' && /cannot be an Orchestrator model/.test(err.message),
+  )
+  await assert.rejects(
+    f.n.peer.call('session.start', {
+      cwd: f.home,
+      model: 'gemini-pro-orchestrator-neon',
+      orchestrator: { executor: 'Orchestrator (Carbon)' },
+    }),
+    (err) => err?.code === 'invalid_orchestrator_model' && /cannot be an Orchestrator model/.test(err.message),
+  )
 })

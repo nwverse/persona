@@ -79,6 +79,7 @@ data class ChatAppBindings(
     val usage: (suspend () -> List<persona.core.contracts.api.UsageAccount>)? = null,
     /** Forward to's Recent for this group (#3901): on the phone, ids only, gone with the pairing; null where there is none. */
     val forwardMemory: ForwardMemory? = null,
+    val execution: ExecutionConfig? = null,
 )
 
 interface ChatWiringSource {
@@ -225,6 +226,10 @@ fun ChatDestination(
     val assistantManagement = remember(wiring?.assistantManagement, managerId) {
         wiring?.assistantManagement?.forManager(managerId)
     }
+    val executionConfig = remember(wiring?.execution, managerId) {
+        val id = managerId?.takeIf(String::isNotBlank)
+        if (id == null) wiring?.execution else wiring?.execution?.forManager(id)
+    }
     // The hub's leader conversations fold their background rounds in the Assistant tab too (#6595): the repository's
     // snapshot follows the selected manager, the same one this assistant surface belongs to.
     val assistantSnapshot by services.assistantRepository().assistant.collectAsStateWithLifecycle()
@@ -272,6 +277,11 @@ fun ChatDestination(
                         if (historyReadOnly) onHistoryBack?.invoke()
                         navigator.navigate(ChatRoute(it.machineId, it.sessionId))
                     },
+                    decisionSource = route.decisionSource,
+                    onOpenDecisionSource = if (historyReadOnly) null else ({ chat, toolUseId ->
+                        navigator.navigate(ChatRoute(chat.machineId, chat.sessionId, persona.core.navigation.ConversationKind.Agent,
+                            subagentDetail = true, decisionSource = persona.core.navigation.DecisionSource(toolUseId)))
+                    }),
                     onOpenSide = if (historyReadOnly) null else ({ navigator.navigate(ChatRoute(it.machineId, it.sessionId,
                         persona.core.navigation.ConversationKind.Agent, side = true)) }),
                     onOpenAssistant = {
@@ -291,6 +301,7 @@ fun ChatDestination(
                     onOpenPath = if (canOpenFilePath) ({ path, line -> open(path, line) }) else null,
                     tasks = wiring?.tasks?.takeIf { style == ChatRenderStyle.Assistant && !historyReadOnly },
                     assistantManagement = assistantManagement,
+                    execution = executionConfig,
                     mainConversation = assistantSnapshot.mainSession?.sessionId,
                     leaderConversations = assistantSnapshot.leaders.toSet(),
                     agentShares = sharing,

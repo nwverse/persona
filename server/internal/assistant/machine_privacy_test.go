@@ -67,7 +67,7 @@ func privacyService(t *testing.T) (*Service, *fleetDevs, *privacyHub, *privacyEx
 		d.add(id, id)
 	}
 	d.machines["work"].trust = "work"
-	s := New(Options{Hub: f, Devices: d, Logf: t.Logf})
+	s := New(Options{Hub: f, Devices: d, Logf: testLogf(t)})
 	e := &privacyExt{}
 	s.SetExtensions(e)
 	return s, d, f, e
@@ -158,9 +158,64 @@ func TestAssistantMachineAuthorization(t *testing.T) {
 	if got, _ := s.assistantLark(ctx, "other"); got.CLI == nil || got.CLI.Bin != "" {
 		t.Fatalf("other machine, default bin: %+v", got.CLI)
 	}
-	before := len(ext.called)
-	if got, err := s.assistantLark(ctx, "work"); err != nil || !reflect.DeepEqual(got, proto.AssistantLark{}) || len(ext.called) != before {
-		t.Fatalf("work machine: %+v %v", got, err)
+	wantWork := proto.AssistantLark{Rules: ext.lark.Rules, CLI: &proto.LarkCLI{}}
+	if got, err := s.assistantLark(ctx, "work"); err != nil || !reflect.DeepEqual(got, wantWork) {
+		t.Fatalf("legacy work machine: %+v %v", got, err)
+	}
+}
+
+func TestOtherMachineLarkRelaysWithoutCredentials(t *testing.T) {
+	s, _, _, ext := privacyService(t)
+	relay := proto.CommandGate{
+		Command:   "relay-cli",
+		Script:    "example/scripts/cli.sh",
+		Title:     "Example",
+		BaseEnv:   "EXAMPLE_BASE",
+		Secret:    []string{"EXAMPLE_TOKEN"},
+		Relay:     true,
+		SocketEnv: "EXAMPLE_SOCKET",
+		Rules:     []proto.LarkRule{{Method: "GET", Path: "/v1/items/*", Action: "allow"}},
+		Env: map[string]string{
+			"EXAMPLE_BASE":   "https://manager.invalid",
+			"EXAMPLE_SOCKET": "/run/example/manager.sock",
+			"EXAMPLE_TOKEN":  "manager-secret",
+		},
+	}
+	direct := proto.CommandGate{
+		Command: "direct-cli",
+		BaseEnv: "DIRECT_BASE",
+		Auth:    &proto.GateAuth{Header: "Authorization", Value: "${DIRECT_TOKEN}"},
+		Env:     map[string]string{"DIRECT_TOKEN": "direct-secret"},
+	}
+	incomplete := proto.CommandGate{
+		Command:   "incomplete-relay-cli",
+		Relay:     true,
+		SocketEnv: "EXAMPLE_SOCKET",
+		Env:       map[string]string{"EXAMPLE_TOKEN": "incomplete-secret"},
+	}
+	ext.lark = proto.AssistantLark{Gates: []proto.CommandGate{direct, relay, incomplete}}
+	before, _ := json.Marshal(ext.lark)
+
+	got, err := s.assistantLark(context.Background(), "other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRelay := relay
+	wantRelay.Env = nil
+	wantRelay.Auth = nil
+	want := proto.AssistantLark{Gates: []proto.CommandGate{wantRelay}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("other machine:\n got: %+v\nwant: %+v", got, want)
+	}
+	wire, _ := json.Marshal(got)
+	for _, secret := range []string{"manager-secret", "/run/example/manager.sock", "https://manager.invalid", "direct-secret", "incomplete-secret"} {
+		if strings.Contains(string(wire), secret) {
+			t.Fatalf("other machine received %q: %s", secret, wire)
+		}
+	}
+	after, _ := json.Marshal(ext.lark)
+	if string(after) != string(before) {
+		t.Fatalf("other-machine projection mutated the full config:\nbefore: %s\n after: %s", before, after)
 	}
 }
 
@@ -205,29 +260,15 @@ func TestAnotherManagerAssistantToolsFollowItsDirectory(t *testing.T) {
 	}
 }
 
-func TestWorkMachineToolsDeniedAtExecution(t *testing.T) {
-	s, _, f, e := privacyService(t)
-	for _, hint := range []bool{false, true} {
-		names := privacyTools(t, s, "work", "ordinary", hint)
-		if !slices.Contains(names, "report_to_supervisor") {
-			t.Fatal("work agent lost its supervisor tool")
-		}
-		for _, name := range []string{"phone_contacts", "mail_search", "lark_chats", "computer_run", "kb_search", "agents_list"} {
-			if slices.Contains(names, name) {
-				t.Fatalf("work machine lists %s", name)
-			}
-			if res := privacyCall(t, s, "work", "ordinary", name, hint); !res.IsError {
-				t.Fatalf("work machine called %s", name)
-			}
-		}
-	}
-	if f.phoneCalls != 0 || len(e.called) != 0 {
-		t.Fatalf("denied request reached phone/extension: %d %v", f.phoneCalls, e.called)
-	}
-	for _, trust := range []string{"", "personal"} {
-		t.Run("personal="+trust, func(t *testing.T) {
-			s, d, _, _ := privacyService(t)
+func TestLegacyWorkMachineHasPersonalToolAccess(t *testing.T) {
+	for _, trust := range []string{"", "personal", "work"} {
+		t.Run("trust="+trust, func(t *testing.T) {
+			s, d, f, _ := privacyService(t)
 			d.machines["other"].trust = trust
+			if trust == "work" {
+				// Even if an older hub still advertises work_machines, the manager treats it as personal.
+				f.hello.Assistant.WorkMachines = []string{"other"}
+			}
 			for _, name := range []string{"phone_contacts", "mail_search"} {
 				if !slices.Contains(privacyTools(t, s, "other", "ordinary", false), name) {
 					t.Fatalf("missing %s", name)
@@ -261,25 +302,19 @@ func TestExplicitAssistantStartAuthority(t *testing.T) {
 	}
 }
 
-func TestAssistantSettingsRejectWorkMachine(t *testing.T) {
+func TestAssistantSettingsAcceptLegacyWorkMachine(t *testing.T) {
 	s, _, f, _ := privacyService(t)
 	f.sessions["work"] = nil
-	for _, lang := range []string{"en", "zh-Hans", "ja"} {
-		r := httptest.NewRequest(http.MethodPut, "/api/v1/assistant", strings.NewReader(`{"machine_id":"work"}`))
-		r.Header.Set(RoleHeader, "full")
-		r.Header.Set("Accept-Language", lang)
-		w := httptest.NewRecorder()
-		s.ServeHTTP(w, r)
-		if w.Code != http.StatusBadRequest || strings.Contains(w.Body.String(), "assistant-start.work_machine") {
-			t.Fatalf("%s: %d %s", lang, w.Code, w.Body)
-		}
+	f.hello.Assistant.WorkMachines = []string{"work"}
+	r := httptest.NewRequest(http.MethodPut, "/api/v1/assistant", strings.NewReader(`{"machine_id":"work"}`))
+	r.Header.Set(RoleHeader, "full")
+	r.Header.Set("Accept-Language", "en")
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT /api/v1/assistant for legacy work machine: %d %s", w.Code, w.Body)
 	}
-	if got := s.effective(context.Background(), Settings{MachineID: "work"}).MachineID; got != "server" {
-		t.Fatalf("persisted work placement: %s", got)
-	}
-	// During propagation either trusted configuration can tighten access.
-	f.hello.Assistant.WorkMachines = []string{"other"}
-	if !s.isWorkMachine("other") {
-		t.Fatal("new hub restriction lost to stale devices")
+	if got := s.effective(context.Background(), Settings{MachineID: "work"}).MachineID; got != "work" {
+		t.Fatalf("persisted placement: %s, want work", got)
 	}
 }

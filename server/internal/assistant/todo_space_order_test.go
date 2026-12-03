@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -108,7 +107,7 @@ func (st *workspaceStore) UnlinkTodoSpace(_ context.Context, todo, mid, space st
 	}
 	return nil
 }
-func (st *workspaceStore) LinkTodoAgentWithSource(_ context.Context, todo, mid, sid, title, cwd, agent, startError, source, via string, at time.Time) ([]string, error) {
+func (st *workspaceStore) LinkTodoAgentWithSource(_ context.Context, todo, mid, sid, title, cwd, agent, startError, source, via string, at time.Time, _ ...*db.TodoRun) ([]string, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	for i := range st.agents {
@@ -121,7 +120,7 @@ func (st *workspaceStore) LinkTodoAgentWithSource(_ context.Context, todo, mid, 
 	st.agents = append(st.agents, db.TodoAgentRow{TodoID: todo, MachineID: mid, SessionID: sid, Title: title, Cwd: cwd, Agent: agent, StartError: startError, Source: source, Via: via, LinkedAt: at})
 	return nil, nil
 }
-func (st *workspaceStore) AutoLinkUnlinkedTodoAgent(ctx context.Context, todo, mid, sid, title, cwd, agent, startError, source, via string, at time.Time) (bool, []string, error) {
+func (st *workspaceStore) AutoLinkUnlinkedTodoAgent(ctx context.Context, todo, mid, sid, title, cwd, agent, startError, source, via string, at time.Time, _ *db.TodoRun) (bool, []string, error) {
 	if st.autoBefore != nil {
 		st.autoBefore()
 	}
@@ -188,9 +187,7 @@ func waitWorkspaceRequest(t *testing.T, done <-chan struct{}, method string) {
 			return true
 		default:
 		}
-		buf := make([]byte, 1<<20)
-		buf = buf[:runtime.Stack(buf, true)]
-		for _, stack := range strings.Split(string(buf), "\n\n") {
+		for _, stack := range goroutineStacks() {
 			if strings.Contains(stack, "[sync.Mutex.Lock]") && strings.Contains(stack, "(*Service)."+method+"(") {
 				return true
 			}

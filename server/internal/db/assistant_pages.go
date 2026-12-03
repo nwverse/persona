@@ -925,6 +925,17 @@ func (d *DB) ExpireAssistantDrafts(ctx context.Context, now time.Time) ([]Assist
 	return out, err
 }
 
+const conversationPageRemovalFilter = `status <> 'removed' AND (owner_kind = 'conversation' AND owner_machine = $1 AND owner_ref = $2
+	OR status = 'draft' AND created_machine = $1 AND created_session = $2)`
+
+// CountConversationAssistantPages previews the same saved pages and drafts as the deletion transaction.
+func (d *DB) CountConversationAssistantPages(ctx context.Context, machine, conversation string) (int, error) {
+	var count int
+	err := d.pool.QueryRow(ctx, `SELECT count(*) FROM assistant_pages WHERE `+conversationPageRemovalFilter,
+		machine, conversation).Scan(&count)
+	return count, err
+}
+
 // RemoveConversationAssistantPages is RemoveConversationAssistantPagesTx in a transaction of its own.
 func (d *DB) RemoveConversationAssistantPages(ctx context.Context, machine, conversation string, at time.Time) ([]AssistantPageRow, error) {
 	var out []AssistantPageRow
@@ -950,8 +961,7 @@ func RemoveConversationAssistantPagesTx(ctx context.Context, tx pgx.Tx, machine,
 	at = at.UTC().Truncate(time.Microsecond)
 	out, err := collectAssistantPages(tx.Query(ctx, `UPDATE assistant_pages SET status = 'removed', removed_at = $3,
 		removed_by = 'conversation_deleted', pinned = false, pinned_at = NULL, updated_at = $3
-		WHERE status <> 'removed' AND (owner_kind = 'conversation' AND owner_machine = $1 AND owner_ref = $2
-			OR status = 'draft' AND created_machine = $1 AND created_session = $2)
+		WHERE `+conversationPageRemovalFilter+`
 		RETURNING `+assistantPageSummary, machine, conversation, at))
 	if err != nil || len(out) == 0 {
 		return out, err
@@ -1010,25 +1020,6 @@ func (d *DB) AssistantPages(ctx context.Context, q AssistantPageQuery) ([]Assist
 func (d *DB) RecentlyRemovedAssistantPages(ctx context.Context, now time.Time) ([]AssistantPageRow, error) {
 	return collectAssistantPages(d.pool.Query(ctx, `SELECT `+assistantPageSummary+` FROM assistant_pages WHERE `+listedSQL+`
 		AND removed_at > $1 ORDER BY removed_at DESC, id DESC LIMIT $2`, now.Add(-AssistantPageRemovedLife), AssistantPagesRemovedMost))
-}
-
-// AssistantPageVersions are a page's stored versions, the latest first.
-func (d *DB) AssistantPageVersions(ctx context.Context, id string) ([]AssistantPageVersionRow, error) {
-	rows, err := d.pool.Query(ctx, `SELECT page_id, version, title, view, by_kind, by_machine, by_session, by_device, note, at
-		FROM assistant_page_versions WHERE page_id = $1 ORDER BY version DESC`, id)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []AssistantPageVersionRow{}
-	for rows.Next() {
-		var v AssistantPageVersionRow
-		if err := rows.Scan(&v.PageID, &v.Version, &v.Title, &v.View, &v.By.Kind, &v.By.Machine, &v.By.Session, &v.By.Device, &v.By.Note, &v.At); err != nil {
-			return nil, err
-		}
-		out = append(out, v)
-	}
-	return out, rows.Err()
 }
 
 // PurgeAssistantPages deletes the pages removed AssistantPageRemovedLife or longer before now (listed, declined and

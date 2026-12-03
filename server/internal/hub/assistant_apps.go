@@ -5,8 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The hub's plain capabilities the assistant asks for its directory and its settings (app.call, assistantwire): the
@@ -30,14 +34,20 @@ func (h *Hub) assistantAppCall(ctx context.Context, from string, p assistantwire
 		out = map[string]any{"settings": list}
 	case assistantwire.AppNotify + " " + assistantwire.NotifyQuietGet:
 		out = map[string]bool{"quiet": h.push.quietNow()}
+	case assistantwire.AppDevices + " " + assistantwire.DevicesDescribeMethod:
+		var req assistantwire.DevicesDescribe
+		if err := json.Unmarshal(p.Params, &req); err != nil || len(req.Ids) > devicesDescribeMost {
+			return nil, true, fmt.Errorf("devices.describe takes at most %d ids", devicesDescribeMost)
+		}
+		out, err = h.describeDevices(ctx, req.Ids, time.Now())
 	case assistantwire.AppSettings + " " + assistantwire.AgentsDisplayGet:
 		owner := h.defaultOwner(ctx)
 		if from == owner {
 			return json.RawMessage(`{}`), true, nil // the caller owns the settings
 		}
-		var res assistantwire.HTTPResponse
 		req := assistantwire.HTTPRequest{Method: http.MethodGet, Path: "/api/v1/agents/display-settings"}
-		if err := h.callBus(ctx, owner, assistantwire.MethodHTTP, req, &res); err != nil {
+		res, err := buswire.Call(ctx, h.managerCaller(owner), assistantwire.HTTPMethod, req)
+		if err != nil {
 			return nil, true, err
 		}
 		if res.Status != http.StatusOK {
@@ -52,6 +62,35 @@ func (h *Hub) assistantAppCall(ctx context.Context, from string, p assistantwire
 	}
 	raw, err := json.Marshal(out)
 	return raw, true, err
+}
+
+// devicesDescribeMost is how many devices one devices.describe names.
+const devicesDescribeMost = 16
+
+// describeDevices names those of ids that are the owner's signed-in devices at now (#21320): a full or read-only
+// credential that is neither revoked nor expired, and not a computer's Persona Link. What it was made for is its
+// kind, "other" for any kind this hub does not name.
+func (h *Hub) describeDevices(ctx context.Context, ids []wireids.DeviceID, now time.Time) (assistantwire.DevicesDescribed, error) {
+	out := assistantwire.DevicesDescribed{Devices: []assistantwire.OwnerDevice{}}
+	if h.store == nil || len(ids) == 0 {
+		return out, nil
+	}
+	list, err := h.store.DeviceTokens(ctx)
+	if err != nil {
+		return out, err
+	}
+	for _, t := range list {
+		if !slices.Contains(ids, wireids.DeviceID(t.ID)) || t.RevokedAt != nil || (t.ExpiresAt != nil && !t.ExpiresAt.After(now)) ||
+			(t.Role != roleFull && t.Role != roleAnswer) {
+			continue
+		}
+		kind := assistantwire.OwnerDeviceKind(t.Kind)
+		if !kind.Valid() {
+			kind = assistantwire.OwnerDeviceKindOther
+		}
+		out.Devices = append(out.Devices, assistantwire.OwnerDevice{ID: wireids.DeviceID(t.ID), Name: t.Name, Kind: kind})
+	}
+	return out, nil
 }
 
 // noDevice is device.call's and app.call's error for a machine the hub does not have.

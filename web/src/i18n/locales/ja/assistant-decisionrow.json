@@ -9,6 +9,14 @@
   "choose_recommended": "「{title}」でおすすめの「{option}」を選ぶ",
   "another": "その他…",
   "another_row": "「{title}」に自分の言葉で答える",
+  "reply_label": "回答を入力",
+  "reply_placeholder": "独自の指示を入力…",
+  "reply_send": "送信",
+  "reply_sending": "回答を送信中…",
+  "reply_unconfirmed": "回答が届いたか確認できません。再送する前に、このToDoに更新があるか確認してください。",
+  "ask_in_main_chat": "メインチャットで聞く",
+  "ask_in_main_failed": "メインチャットを開けませんでした。{error}",
+  "ask_discussion_context": "ユーザーは保留中の判断について質問しています。背景や影響を説明し、別のメッセージやカードで明確な回答があるまで判断を保留してください。",
   "more": "ほかの答え",
   "decide_yourself": "任せます",
   "decide_yourself_detail": "Persona が決め、前提を記録します。",
@@ -29,5 +37,7 @@
   "answer_recorded": "回答を記録しました。",
   "open_link": "リンクを開く",
   "open_link_host": "リンクを開く · {host}",
-  "open_link_aria": "{label} を開く"
+  "open_link_aria": "{label} を開く",
+  "show_more": "全文を表示",
+  "show_less": "折りたたむ"
 }

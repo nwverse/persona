@@ -12,7 +12,7 @@ struct ShellView: View {
     /// Opens on the app's tab: the page behind is built when it is first selected or dragged in. `selectedTabNow`: this
     /// runs each time `RootView`'s body builds the struct, and reading the observed tab there made that body follow it.
     @State private var shell = ShellState(page: ShellState.index(for: AppModel.shared.selectedTabNow),
-                                          pageCount: LarkHomePreference.shared.shows ? 3 : 2)
+                                          pageCount: MessagesPreference.shared.shows ? 3 : 2)
     /// Where the system puts its bars down the side (iPhone Duo's outer display, the inner one on its side): the top
     /// bars are the side rail there (`ShellSideRail`); nil on every other iPhone.
     @State private var railEdge: HorizontalEdge?
@@ -27,14 +27,14 @@ struct ShellView: View {
             .environment(\.shell, shell)
             .environment(\.shellRailEdge, railEdge)
             .readsVerticalBarEdge($railEdge)
-            .sheet(isPresented: $model.shellSettings) {
+            .sheet(isPresented: $model.shellSettings, onDismiss: { model.consumePendingLinkSheet() }) {
                 // The sheet outlives RootView's rebuild for a new look: it takes the look as its identity too, or Appearance's
                 // sample and everything else drawn with the static tokens keeps the old colors.
                 SettingsView()
                     .environment(\.shell, shell)
                     .id(model.look)
             }
-            .onChange(of: LarkHomePreference.shared.shows, initial: true) { _, enabled in
+            .onChange(of: MessagesPreference.shared.shows, initial: true) { _, enabled in
                 shell.setPageCount(enabled ? 3 : 2)
             }
             // The shell takes the app's tab as it is set (`ShellState.route`): not an onChange here, which was skipped now
@@ -77,8 +77,8 @@ struct ShellView: View {
                         // A chat under the Agents page's rail keeps its buttons clear of the tab bar (iPhone Duo, #9837).
                         .modifier(SideColumnScope(own: true))
                 }
-                if LarkHomePreference.shared.shows, shell.feishuBuilt {
-                    LarkConversationsView()
+                if MessagesPreference.shared.shows, shell.messagesBuilt {
+                    MessagesView()
                         .modifier(ShellPageSlide(shell: shell, index: 2))
                 }
             }
@@ -116,7 +116,8 @@ struct ShellView: View {
                          openSpace: { go(.space($0)) },
                          openNewSpace: { go(.newSpace) },
                          openRecordingsPage: openRecordingsPage,
-                         openStarred: openStarredPage)
+                         openStarred: openStarredPage,
+                         openNotifications: openNotificationsPage)
             // Keep the drawer's route closures out of the page strip's opaque type (#6735, #12249).
             .stackSegment()
     }
@@ -124,6 +125,14 @@ struct ShellView: View {
     private var openStarredPage: (() -> Void)? {
         #if os(iOS)
         { go(.starred) }
+        #else
+        nil
+        #endif
+    }
+
+    private var openNotificationsPage: (() -> Void)? {
+        #if os(iOS)
+        { go(.notifications) }
         #else
         nil
         #endif
@@ -230,7 +239,7 @@ private struct ShellMovingBar: View {
                         .opacity(max(0, 1 - p) * (model.assistantCurrent == nil ? 0.4 : 1))
                     ShellCircleButton(symbol: Theme.Icon.compose, label: String(localized: "New Session [Chats View 58e21b]"), id: "shell-moving-agents-new") {}
                         .opacity(max(0, 1 - abs(p - 1)))
-                    ShellCircleButton(symbol: Theme.Icon.settings, label: String(localized: "Lark Settings"), id: "shell-moving-feishu-settings") {}
+                    ShellCircleButton(symbol: Theme.Icon.settings, label: String(localized: "messages.settings.button", defaultValue: "Messages Settings", comment: "Button opening Settings › Messages"), id: "shell-moving-feishu-settings") {}
                         .opacity(max(0, p - 1))
                 }
             }

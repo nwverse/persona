@@ -48,7 +48,7 @@ func (m *Meta) applyQueue(op, content string) {
 		if len(m.queued) > 0 {
 			m.queued = m.queued[1:]
 		}
-	case "remove", "popAll":
+	case "remove", "popOne", "popAll":
 		if content == "" || !removeOne() {
 			if op == "popAll" {
 				m.queued = nil
@@ -97,7 +97,7 @@ func noticeKeyOf(s string) noticeKey {
 
 func userText(mk func(int, string, string) proto.Item, s string, meta *Meta) []proto.Item {
 	s = StripInterject(s)
-	s = dropTagged(caveatRe, "<local-command-caveat>", dropTagged(pastedRe, "pasted_content", dropTagged(ContextRe, "-context>", dropTagged(ViewErrorsRe, "<persona-view-errors", s))))
+	s = dropTagged(caveatRe, "<local-command-caveat>", dropTagged(pastedRe, "pasted_content", StripSnapshot(dropTagged(ViewErrorsRe, "<persona-view-errors", s))))
 	trimmed := legacyLarkAgent(strings.TrimSpace(s))
 	if trimmed == "" {
 		return nil
@@ -149,9 +149,10 @@ func userText(mk func(int, string, string) proto.Item, s string, meta *Meta) []p
 			meta.localInput = true
 			return nil
 		}
-		if name == "/compact" && strings.TrimSpace(args) == "" {
-			// Persona compacts an idle assistant conversation itself (node/assistant_reap.go): a notice, not a message
-			// the user sent, and not activity that would make the conversation unread.
+		if strings.TrimSpace(name) == "/compact" {
+			// Persona compacts assistant conversations with instructions (node/assistant_compact.go,
+			// node/assistant_reap.go) and users may run /compact with focus text: a notice, not a user
+			// message, so it folds into the compaction divider and does not mark the conversation unread.
 			it := mk(0, "system", proto.KindNotice)
 			it.Text = CompactNotice
 			return []proto.Item{it}
@@ -213,7 +214,7 @@ func userText(mk func(int, string, string) proto.Item, s string, meta *Meta) []p
 		return nil
 	}
 	it := mk(0, "user", proto.KindText)
-	it.Text = clip(text)
+	clipUserText(&it, text)
 	return []proto.Item{it}
 }
 

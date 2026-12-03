@@ -4,6 +4,7 @@ Runs the function as it is in scripts/deploy/deploy.sh with `field` and `is_here
 stub `uname` / `ssh` commands, so it behaves the same on macOS and Linux.
 """
 from pathlib import Path
+import os
 import re
 import shutil
 import subprocess
@@ -135,30 +136,35 @@ class DeployBuildsEveryPlatformTests(unittest.TestCase):
         # "Redeploy" takes the node binary from the hub's bin/nodes, so the hub needs every platform a node can run.
         text = DEPLOY.read_text()
         self.assertIn('PLATFORMS=(linux-amd64 linux-arm64 darwin-amd64 darwin-arm64)', text)
-        self.assertIn('for plat in "${PLATFORMS[@]}"; do\n  GOOS=${plat%-*} GOARCH=${plat#*-}', text)
-        self.assertIn('for plat in "${PLATFORMS[@]}"; do\n        remote_state "$PERSONA_HUB_SSH"', text)
-        # persona-node is built for every platform too, beside personad; the hub gets it whole, its old version file
-        # gone first and the new one written last.
-        self.assertIn('-o "bin/persona-node-$plat" ./cmd/persona-node', text)
-        # Both binaries land whole: the old version file goes first, the binary is staged, then renamed over its final path.
-        self.assertIn('n="$PERSONA_HOME/bin/nodes/\'"personad-$plat"\'"; rm -f "$n.version"; cat > "$n.new" && mv "$n.new" "$n"\' < "bin/personad-$plat"', text)
-        self.assertIn('rm -f "$n.version"; cat > "$n.new" && mv "$n.new" "$n"\' < "bin/persona-node-$plat"\n'
-                      '        printf \'%s\\n\' "$VERSION" | remote_state "$PERSONA_HUB_SSH" \'cat > "$PERSONA_HOME/bin/nodes/\'"persona-node-$plat.version"', text)
+        build = text.index('for plat in "${PLATFORMS[@]}"; do\n  for p in ')
+        loop = text[build:text.index('\ndone\n', build)]
+        # Every program a node, a manager or a switch to Persona Link runs is built for every platform, and each build is
+        # one of the packages the hub gets.
+        self.assertIn('for p in personad persona-node persona-manager persona-link; do\n'
+                      '    GOOS=${plat%-*} GOARCH=${plat#*-}', loop)
+        self.assertIn('-o "bin/$p-$plat" "./cmd/$p"\n    PACKAGES+=("$p-$plat")', loop)
+        self.assertIn('PACKAGES+=("$p-$plat.exe")', text)
+        # The hub publishes them with the same publisher as its own updates (update.PublishPackages), from a private
+        # staging directory: it lands each binary whole, its old version file gone first and the new one written last
+        # (server/internal/update/packages_test.go), so a deploy that stops half way never leaves a torn package.
+        hub = text.index('install_bin "$t" "bin/personad-$hub_plat"')
+        publish = text.index('COPYFILE_DISABLE=1 tar -C bin -cf - "${PACKAGES[@]}" |', hub)
+        upload = text[publish:text.index("'\n", text.index('hub publish-packages', publish)) + 1]
+        self.assertIn('staging=$(mktemp -d "$PERSONA_HOME/.node-packages.XXXXXXXX")', upload)
+        self.assertIn("trap '\\''rm -rf \"$staging\"'\\'' EXIT", upload)
+        self.assertIn('tar -xf - -C "$staging"', upload)
+        self.assertIn('"$PERSONA_HOME/bin/personad" hub publish-packages "$staging"\'', upload)
 
     def test_the_hub_carries_the_connector_of_its_version(self):
         # A switch of an ssh computer to Persona Link sends the hub's persona-link-<plat> only while its version file
-        # says the hub's (devices/connector_package.go): built for every platform, it lands whole with the old version
-        # file gone first and the new one written after the binary.
+        # says the hub's (devices/connector_package.go): it is built for every platform and is one of the packages the
+        # hub's publisher lands with its version file (update.PublishPackages).
         text = DEPLOY.read_text()
-        build = text.index('for plat in "${PLATFORMS[@]}"; do\n  GOOS=${plat%-*} GOARCH=${plat#*-}')
-        self.assertIn('-o "bin/persona-link-$plat" ./cmd/persona-link', text[build:text.index('\ndone\n', build)])
-        upload = text.index('for plat in "${PLATFORMS[@]}"; do\n        remote_state "$PERSONA_HUB_SSH"')
-        loop = text[upload:text.index('\n      done\n', upload)]
-        binary = loop.index('n="$PERSONA_HOME/bin/nodes/\'"persona-link-$plat"\'"; rm -f "$n.version"; '
-                            'cat > "$n.new" && mv "$n.new" "$n"\' < "bin/persona-link-$plat"')
-        version = loop.index('printf \'%s\\n\' "$VERSION" | remote_state "$PERSONA_HUB_SSH" '
-                             '\'cat > "$PERSONA_HOME/bin/nodes/\'"persona-link-$plat.version"\'"\'')
-        self.assertLess(binary, version, 'the version file must come after the binary')
+        build = text.index('for plat in "${PLATFORMS[@]}"; do\n  for p in ')
+        loop = text[build:text.index('\ndone\n', build)]
+        self.assertIn(' persona-link; do', loop.splitlines()[1])
+        self.assertIn('PACKAGES+=("$p-$plat")', loop)
+        self.assertIn('hub publish-packages', text[text.index('tar -C bin -cf - "${PACKAGES[@]}"'):])
 
     def test_the_hub_and_the_nodes_do_not_pick_a_build_from_os_alone(self):
         text = DEPLOY.read_text()
@@ -167,6 +173,161 @@ class DeployBuildsEveryPlatformTests(unittest.TestCase):
         self.assertIn('plat=$(machine_platform "$t"); then', text)
         # An unreachable machine is still skipped without failing the run; only a platform without a build fails it.
         self.assertIn('echo "$t: unreachable, skipped" >&2', text)
+
+    def test_deploy_prepares_owned_build_outputs_before_building(self):
+        text = DEPLOY.read_text()
+        prepare = text.index('\nprepare_build_outputs\n')
+        build = text.index('for plat in "${PLATFORMS[@]}"; do\n  for p in ')
+        self.assertLess(prepare, build)
+        install = text[text.index('install_program() {'):text.index('\n}\n', text.index('install_program() {'))]
+        self.assertIn('prepare_build_output "$bin"', install)
+
+
+def prepare_build_outputs_source():
+    text = DEPLOY.read_text()
+    one = re.search(r'^prepare_build_output\(\) \{\n.*?^\}\n', text, re.S | re.M)
+    many = re.search(r'^prepare_build_outputs\(\) \{\n.*?^\}\n', text, re.S | re.M)
+    assert one and many, 'prepare_build_output(s) not found in deploy.sh'
+    return one.group(0) + '\n' + many.group(0)
+
+
+class DeployStaleBuildOutputTests(unittest.TestCase):
+    def run_helper(self, cwd, body):
+        script = (
+            'set -euo pipefail\n'
+            'PLATFORMS=(linux-amd64 linux-arm64 darwin-amd64 darwin-arm64)\n'
+            'WINDOWS_PLATFORMS=(windows-amd64 windows-arm64)\n'
+            + prepare_build_outputs_source()
+            + '\n'
+            + body
+            + '\n'
+        )
+        return subprocess.run(
+            [BASH, '--noprofile', '--norc', '-c', script],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            stdin=subprocess.DEVNULL,
+        )
+
+    def init_repo(self, root):
+        env = dict(
+            os.environ,
+            GIT_AUTHOR_NAME='Test',
+            GIT_AUTHOR_EMAIL='test@example.com',
+            GIT_COMMITTER_NAME='Test',
+            GIT_COMMITTER_EMAIL='test@example.com',
+            GIT_CONFIG_GLOBAL='/dev/null',
+            GIT_CONFIG_NOSYSTEM='1',
+        )
+        subprocess.run(['git', 'init', '-q'], cwd=root, env=env, check=True)
+        return env
+
+    def test_recovers_stale_non_object_windows_output_and_preserves_unowned_files(self):
+        go = shutil.which('go')
+        self.assertIsNotNone(go, 'go toolchain required to verify stale output recovery')
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            self.init_repo(repo)
+            server = repo / 'server'
+            (server / 'bin').mkdir(parents=True)
+            (server / 'go.mod').write_text('module example.test/stalebin\n\ngo 1.24\n')
+            (server / 'main.go').write_text('package main\nfunc main() {}\n')
+
+            stale = server / 'bin/personad-windows-amd64.exe'
+            stale.write_bytes(b'corrupted or non-object leftover executable bytes')
+            unowned = server / 'bin/unrelated-note.txt'
+            unowned.write_text('keep me\n')
+
+            # Confirm Go itself refuses to overwrite the stale non-object file before recovery.
+            build_env = dict(os.environ, GOOS='windows', GOARCH='amd64', CGO_ENABLED='0')
+            before = subprocess.run(
+                [go, 'build', '-o', 'bin/personad-windows-amd64.exe', '.'],
+                cwd=server,
+                env=build_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertNotEqual(before.returncode, 0)
+            self.assertIn('already exists and is not an object file', before.stderr)
+
+            # Preparing owned outputs removes the stale file without touching unrelated files.
+            res = self.run_helper(server, 'prepare_build_outputs')
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(stale.exists())
+            self.assertEqual(unowned.read_text(), 'keep me\n')
+
+            # Rebuilding now succeeds cleanly.
+            after = subprocess.run(
+                [go, 'build', '-o', 'bin/personad-windows-amd64.exe', '.'],
+                cwd=server,
+                env=build_env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(after.returncode, 0, after.stderr)
+            self.assertTrue(stale.is_file())
+            self.assertEqual(stale.read_bytes()[:2], b'MZ')
+
+    def test_refuses_symlinks_directories_unexpected_paths_and_tracked_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            env = self.init_repo(repo)
+            server = repo / 'server'
+            bin_dir = server / 'bin'
+            bin_dir.mkdir(parents=True)
+
+            # Valid and dangling symlinks are refused without deleting their target.
+            target = repo / 'live-artifact'
+            target.write_text('live')
+            link = bin_dir / 'personad-windows-amd64.exe'
+            link.symlink_to(target)
+            res = self.run_helper(server, 'prepare_build_outputs')
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn('symlink', res.stderr)
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(target.read_text(), 'live')
+            link.unlink()
+
+            link.symlink_to(repo / 'missing-target')
+            res = self.run_helper(server, 'prepare_build_outputs')
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn('symlink', res.stderr)
+            link.unlink()
+
+            # A directory at an output path is refused.
+            link.mkdir()
+            res = self.run_helper(server, 'prepare_build_outputs')
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn('non-regular', res.stderr)
+            link.rmdir()
+
+            # A git-tracked file at an output path is refused.
+            link.write_text('tracked')
+            subprocess.run(['git', 'add', '-f', 'server/bin/personad-windows-amd64.exe'], cwd=repo, env=env, check=True)
+            res = self.run_helper(server, 'prepare_build_outputs')
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn('git-tracked', res.stderr)
+            self.assertEqual(link.read_text(), 'tracked')
+            subprocess.run(['git', 'rm', '-q', '--cached', 'server/bin/personad-windows-amd64.exe'], cwd=repo, env=env, check=True)
+            link.unlink()
+
+            # Unexpected paths outside bin/ or with traversal/dotfile names are refused.
+            for bad in ('../outside', 'bin/', 'bin/.hidden', 'bin/sub/file', 'other/personad-linux-amd64'):
+                res = self.run_helper(server, f'prepare_build_output {quote(bad)}')
+                self.assertNotEqual(res.returncode, 0, bad)
+
+            # A symlinked bin directory itself is refused.
+            real_bin = repo / 'real-bin'
+            real_bin.mkdir()
+            bin_dir.rmdir()
+            bin_dir.symlink_to(real_bin)
+            res = self.run_helper(server, 'prepare_build_outputs')
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn('symlink build output directory', res.stderr)
 
 
 if __name__ == '__main__':

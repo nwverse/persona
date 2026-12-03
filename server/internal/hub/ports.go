@@ -14,6 +14,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -117,7 +118,7 @@ func (h *Hub) probePort(w http.ResponseWriter, r *http.Request, m *Machine) {
 	}
 	res, err := m.probe(r.Context(), port)
 	if err != nil {
-		callErr(w, err)
+		callErr(w, r, err)
 		return
 	}
 	writeJSON(w, res)
@@ -133,7 +134,7 @@ func (h *Hub) openPort(w http.ResponseWriter, r *http.Request, m *Machine) {
 	}
 	res, err := m.probe(r.Context(), port)
 	if err != nil {
-		callErr(w, err)
+		callErr(w, r, err)
 		return
 	}
 	if !res.Listening {
@@ -148,11 +149,20 @@ func (h *Hub) openPort(w http.ResponseWriter, r *http.Request, m *Machine) {
 // (docs/extensions/computer-use.md "Live view").
 const screenPort = 5900
 
+// screenPortOf is the port of m's live screen: its Linux desktop's VNC port as its node reported it (#18142,
+// configurable there, 5900 by default), else macOS's Screen Sharing's.
+func (h *Hub) screenPortOf(m *Machine) int {
+	if d := h.desktopOf(m); d != nil && d.VNC && d.Port > 0 && d.Port <= 65535 {
+		return d.Port
+	}
+	return screenPort
+}
+
 // portAllowed: an agent on the machine listens on port, or the user opened it, or it is the screen of a Mac the
 // plugin cua or ego is on for (ego's first-run setup is done over it, #1507). An agent is any row of the manager's
 // list, an archived one too: told apart from the list (Machine.archived, #6836) it allows what it allowed in it.
 func (h *Hub) portAllowed(m *Machine, port int) bool {
-	if port == screenPort && h.screenAllowed(m) { // the manager's report: cua or ego is on for it
+	if port == h.screenPortOf(m) && h.screenAllowed(m) { // the manager's report: cua or ego is on for it, or its Linux VNC answers
 		return true
 	}
 	list, archived := m.keptWhole()
@@ -196,10 +206,14 @@ func (h *Hub) connectPort(w http.ResponseWriter, r *http.Request, m *Machine) {
 		writeErr(w, http.StatusTooManyRequests, errors.New("too many connections to this machine's ports"))
 		return
 	}
+	// clientReq is the caller's original request context, before trackRelayed swaps in a child context that
+	// credential revocation can cancel. The 499 client-close decision must use the original context so a revoked
+	// relay is reported as a server-side 502, not a client disconnect (#19729 review r4).
+	clientReq := r
 	r, untrack := h.trackRelayed(r)
 	defer untrack()
 	if err := r.Context().Err(); err != nil {
-		callErr(w, err)
+		callErr(w, clientReq, err)
 		return
 	}
 	id := hubStreamIDs.next("p")
@@ -231,10 +245,16 @@ func (h *Hub) connectPort(w http.ResponseWriter, r *http.Request, m *Machine) {
 			writeErr(w, http.StatusGone, err) // the phone starts the screen over
 			return
 		}
-		callErr(w, err)
+		callErr(w, clientReq, err)
 		return
 	}
 	h.bridgeStream(w, r, mux, id, dial.Link && res.Link == 1)
+}
+
+type portDialCaller func(context.Context, string, any, any) error
+
+func (call portDialCaller) Call(ctx context.Context, method string, params, out any) error {
+	return call(ctx, method, params, out)
 }
 
 // dialPortStream dials an already registered stream and starts pumping a TCP endpoint if supplied.
@@ -244,8 +264,8 @@ func (m *Machine) dialPortStream(ctx context.Context, mux *streams.Mux, dial dev
 	if tcp != nil {
 		dial.StreamVersion = devicewire.PortStreamHalfCloseV1
 	}
-	var res devicewire.PortDialReply
-	if err := m.call(ctx, devicewire.MethodPortDial, dial, &res); err != nil {
+	res, err := buswire.Call(ctx, portDialCaller(m.call), devicewire.PortDialMethod, dial)
+	if err != nil {
 		if tcp != nil {
 			_ = tcp.Close()
 		}

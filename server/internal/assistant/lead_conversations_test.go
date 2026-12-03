@@ -90,9 +90,7 @@ func TestDeleteRefusesACurrentLead(t *testing.T) {
 	}
 }
 
-// The direction tree lists a direction whose conversation its computer does not list, and one whose conversation was
-// deleted (while it was not a lead, then made one again, or before deleting a lead was refused), each with its name
-// and tasks.
+// A missing inventory row keeps its direction and tasks. A durable deletion ends a legacy leader.
 func TestDirectionTreeListsDirectionsWhoseConversationIsMissing(t *testing.T) {
 	e := treeEnv(t) // leads conv_lead_a and conv_lead_b
 	ctx := context.Background()
@@ -103,9 +101,9 @@ func TestDirectionTreeListsDirectionsWhoseConversationIsMissing(t *testing.T) {
 	}
 	e.f.setSessions("server", proto.Session{MachineID: "server", SessionID: treeMain, Assistant: true, Status: proto.StatusIdle})
 	e.leaders("conv_lead_a", "conv_lead_b")
-	e.syncLeaders()
 	a := e.task("A's task", supervisedBy("conv_lead_a"))
 	b := e.task("B's task", supervisedBy("conv_lead_b"))
+	e.syncLeaders()
 
 	rec := httptest.NewRecorder()
 	e.s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/assistant/directions/tree", nil))
@@ -114,13 +112,13 @@ func TestDirectionTreeListsDirectionsWhoseConversationIsMissing(t *testing.T) {
 		t.Fatalf("tree: %d %s", rec.Code, rec.Body)
 	}
 	got := tree.Directions
-	if len(got) != 3 || !got[2].Secretary {
+	if len(got) != 2 || !got[1].Secretary {
 		t.Fatalf("directions: %+v", got)
 	}
 	if got[0].ID != "conv_lead_a" || got[0].Name != "Android parity" || !slices.Equal(taskIDs(got[0]), []string{a}) {
 		t.Fatalf("not listed: %+v", got[0])
 	}
-	if got[1].ID != "conv_lead_b" || got[1].Name != "Push relay" || !slices.Equal(taskIDs(got[1]), []string{b}) {
+	if !slices.Contains(taskIDs(got[1]), b) {
 		t.Fatalf("deleted: %+v", got[1])
 	}
 	if _, listed := e.s.session(ctx, "server", "conv_lead_a"); listed {
@@ -330,7 +328,7 @@ func TestLeadersApprovalComparesTheWholeList(t *testing.T) {
 			owner()
 			// The card's text alone does not show the change: it is what the same proposal reads now.
 			v, _ := json.Marshal(value)
-			if fresh, err := s.setLeaders(ctx, v); err != nil || fresh.apply == nil || fresh.card(s.lang(ctx)) != q.Summary {
+			if fresh, err := s.setLeaders(ctx, v); err != nil || fresh.apply == nil || fresh.card(s.lang(ctx)) != cardChange(q.Summary) {
 				t.Fatalf("the card text differs, so this does not test the whole-list comparison: %v", err)
 			}
 		}
@@ -1063,6 +1061,8 @@ func TestDirectionNotesSendThatNeverReachedTheComputerIsNotTaken(t *testing.T) {
 	}{
 		{"offline", fmt.Errorf("server: %w", apierr.ErrOffline), false},
 		{"offline, from the bus", fromBus(CodeMachineOffline), false},
+		{"reconnecting, as the devices layer answers it", &rpc.Error{Code: devicewire.CodeNodeReconnecting, Message: "reconnecting", Data: json.RawMessage(`{"delivered":"none","retryable":true}`)}, false},
+		{"reconnecting, from the bus without its data", fromBus(devicewire.CodeNodeReconnecting), false},
 		{"not one of the hub's", fmt.Errorf("%w %q", ErrNoDevice, "server"), false},
 		{"not one of the hub's, from the bus", fromBus(CodeNoDevice), false},
 		{"cancelled before it left", rpc.NotSent(context.Canceled), false},
@@ -1233,6 +1233,7 @@ func newNoticeBus(t *testing.T, s *Service) *noticeBus {
 
 func (n *noticeBus) hello() {
 	n.t.Helper()
+	n.b.client.OnConnecting()
 	if err := n.b.onHello(json.RawMessage(`{}`)); err != nil {
 		n.t.Fatal(err)
 	}
@@ -1247,7 +1248,10 @@ func (n *noticeBus) read(msg, outcome string) busEvent {
 		n.t.Fatal(err)
 	}
 	n.b.queueEvent(assistantwire.EventConversationSent, raw)
-	ev := <-n.b.events
+	ev, ok := n.b.events.take()
+	if !ok {
+		n.t.Fatal("the notice is not in line")
+	}
 	n.b.pending.Add(-1)
 	return ev
 }

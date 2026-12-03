@@ -10,9 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/screen"
 )
 
 // Characterization tests of what the node does to herdr to start, prompt, key, close and rename sessions: the exact
@@ -27,11 +29,18 @@ func startHerdr(f *fakeHerdr, pane, status string) {
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 }
 
-// agentEnvParam is the env an Agent's new tab starts with (startShellEnv: the Agent mark and the startup switches), as
-// herdr's tab.create / workspace.create take it.
-var agentEnvParam = map[string]any{
-	"PERSONA_AGENT": "1", "DISABLE_AUTO_UPDATE": "true", "DISABLE_UPDATE_PROMPT": "true",
-	"ZSH_DISABLE_COMPFIX": "true", "POWERLEVEL9K_DISABLE_CONFIGURATION_WIZARD": "true",
+// agentEnvParam is the env an Agent's new tab starts with (startShellEnvFor: the Agent mark, the startup switches, and
+// the 1Password CLI guard when active), as herdr's tab.create / workspace.create take it.
+func agentEnvParam(dir string) map[string]any {
+	env := map[string]any{
+		"PERSONA_AGENT": "1", "DISABLE_AUTO_UPDATE": "true", "DISABLE_UPDATE_PROMPT": "true",
+		"ZSH_DISABLE_COMPFIX": "true", "POWERLEVEL9K_DISABLE_CONFIGURATION_WIZARD": "true",
+	}
+	if opGuardActive(dir) {
+		env[opBiometricUnlockEnv] = "false"
+		env[opConfigDirEnv] = opGuardConfigDir(dir)
+	}
+	return env
 }
 
 // startCmd is the command a Claude start types into its herdr pane (and herdr's resume of it evals): the node's
@@ -48,11 +57,12 @@ func claudeCmd(launcher, args, dir string, q func(string) string) string {
 }
 
 // ownToolsRule is the --allowedTools of a Claude Agent Persona starts without its plugin: the Agent's own Persona tools
-// under both registered names (agentAllowedTools); with the plugin the office rule follows (pluginToolsRule).
+// under both registered names (agentAllowedTools); with the plugin the no-ask rule of the current version's office
+// script follows (pluginToolsRule).
 var ownToolsRule = strings.Join(compat.MCPAllowedToolNames(assistantwire.AgentOwnTools, true), ",")
 
 func pluginToolsRule(dir string) string {
-	return ownToolsRule + ",Bash(sh " + filepath.Join(dir, "agent-plugin", "skills", "persona-office", "scripts", "office.sh") + " *)"
+	return ownToolsRule + ",Bash(sh " + filepath.Join(assistantskills.PluginPath(filepath.Join(dir, "agent-plugin")), "skills", "persona-office", "scripts", "office.sh") + " *)"
 }
 
 // resumeHeld are the two reports that give herdr the pane's resume command (herdrresume.go): any stale Persona
@@ -83,6 +93,8 @@ func readANSI(pane string) string {
 }
 
 func agentGet(pane string) string { return call("agent.get", map[string]any{"target": pane}) }
+
+func paneGet(pane string) string { return call("pane.get", map[string]any{"pane_id": pane}) }
 
 func sendKeys(pane string, keys ...string) string {
 	return call("pane.send_keys", map[string]any{"pane_id": pane, "keys": keys})
@@ -119,7 +131,8 @@ func mkdir(t *testing.T, p string) string {
 
 // session.start (async, the app's path): the workspace named after the directory is reused, a new tab in it (named
 // agent-<n> past the taken ones), the launcher typed with the session id, mode and effort flags, the trust dialog
-// accepted, then the agent renamed and the first message prompted. The pane is bound to the session from then on.
+// accepted, then the agent renamed and the first message prompted. The pane is bound to the session from then on, and
+// herdr resumes it in the mode it started in (#18250).
 func TestHerdrStartInTheProjectsWorkspace(t *testing.T) {
 	n, f, home := herdrNode(t)
 	cwd := mkdir(t, filepath.Join(home, "proj"))
@@ -148,17 +161,18 @@ func TestHerdrStartInTheProjectsWorkspace(t *testing.T) {
 	assertTrace(t, f.trace(), []string{
 		call("workspace.list", nil),
 		call("session.snapshot", nil),
-		call("tab.create", map[string]any{"workspace_id": "w1", "cwd": cwd, "label": "agent-2", "focus": false, "env": agentEnvParam}),
+		call("tab.create", map[string]any{"workspace_id": "w1", "cwd": cwd, "label": "agent-2", "focus": false, "env": agentEnvParam(personaDir(home))}),
 		markTab("w1:p2", startID),
+		call("pane.process_info", map[string]any{"pane_id": "w1:p2"}),
 		call("pane.send_input", map[string]any{"pane_id": "w1:p2", "keys": []string{"Enter"},
 			"text": startCmd("claude", "--session-id "+startID+" --permission-mode plan --effort high", personaDir(home))}),
 		readVisible("w1:p2"), // the trust dialog, cursor on "No, exit"
 		sendKeys("w1:p2", "down", "enter"),
-		readVisible("w1:p2"), agentGet("w1:p2"), // ready once…
-		readVisible("w1:p2"), agentGet("w1:p2"), // …and twice
+		readVisible("w1:p2"), agentGet("w1:p2"), paneGet("w1:p2"), // ready once…
+		readVisible("w1:p2"), agentGet("w1:p2"), paneGet("w1:p2"), // …and twice
 		call("agent.rename", map[string]any{"target": "w1:p2", "name": "j-0e0000"}),
-		resumeHeld("w1:p2", startID, resumeCmd("claude", "--resume "+startID+" --effort high", personaDir(home)))[0],
-		resumeHeld("w1:p2", startID, resumeCmd("claude", "--resume "+startID+" --effort high", personaDir(home)))[1],
+		resumeHeld("w1:p2", startID, resumeCmd("claude", "--resume "+startID+" --permission-mode plan --effort high", personaDir(home)))[0],
+		resumeHeld("w1:p2", startID, resumeCmd("claude", "--resume "+startID+" --permission-mode plan --effort high", personaDir(home)))[1],
 		call("agent.prompt", map[string]any{"target": "w1:p2", "text": "fix the build"}),
 		call("session.snapshot", nil), // sessionFor
 	})
@@ -198,13 +212,14 @@ func TestHerdrStartCreatesTheWorkspaceAndResumes(t *testing.T) {
 	}
 	assertTrace(t, f.trace(), []string{
 		call("workspace.list", nil),
-		call("workspace.create", map[string]any{"cwd": cwd, "label": "fresh", "focus": false, "env": agentEnvParam}),
+		call("workspace.create", map[string]any{"cwd": cwd, "label": "fresh", "focus": false, "env": agentEnvParam(personaDir(home))}),
 		call("tab.rename", map[string]any{"tab_id": "w7:t1", "label": "fix the build"}),
 		markTab("w7:p1", startID),
+		call("pane.process_info", map[string]any{"pane_id": "w7:p1"}),
 		call("pane.send_input", map[string]any{"pane_id": "w7:p1", "keys": []string{"Enter"},
 			"text": startCmd("work_claude", "--resume "+startID, personaDir(home))}),
-		readVisible("w7:p1"), agentGet("w7:p1"),
-		readVisible("w7:p1"), agentGet("w7:p1"),
+		readVisible("w7:p1"), agentGet("w7:p1"), paneGet("w7:p1"),
+		readVisible("w7:p1"), agentGet("w7:p1"), paneGet("w7:p1"),
 		call("agent.rename", map[string]any{"target": "w7:p1", "name": "j-0e0000"}),
 		resumeHeld("w7:p1", startID, resumeCmd("work_claude", "--resume "+startID, personaDir(home)))[0],
 		resumeHeld("w7:p1", startID, resumeCmd("work_claude", "--resume "+startID, personaDir(home)))[1],
@@ -382,11 +397,10 @@ func TestHerdrAnExtensionsResumeOfAnUnlistedChat(t *testing.T) {
 }
 
 // The gate attack on #10941's resume rule, its finding 1: a run started in the health space whose shell left it is
-// listed at its latest folder (#12097), and the apps' Resume names that folder, which the start writes into the node's
-// record before Claude is up. Once Claude Code's cleanup took the transcript, the record was all the node had of the
-// run and said outside the space, so an extension's resume of the unlisted id passed and started a conversation under
-// the run's id outside the space, with the run's kept task instructions. A terminal record no longer lets a resume pass
-// alone: the run is refused, before herdr is asked anything, and its record keeps its instructions.
+// listed at its latest folder (#12097), and the apps' Resume names that folder. The record keeps its folder inside
+// the health space (#12216), and a terminal record no longer lets an extension resume pass alone: once Claude Code's
+// cleanup takes the transcript, an extension's resume is refused before herdr is asked anything, and its record keeps
+// its instructions.
 func TestHerdrAResumeElsewhereDoesNotLetAnExtensionPastAHealthRunsRecord(t *testing.T) {
 	const run = "0a1b2c3d-7777-4f60-8a7b-9c0d1e2f3a41"
 	n, f, home := herdrNode(t)
@@ -409,7 +423,7 @@ func TestHerdrAResumeElsewhereDoesNotLetAnExtensionPastAHealthRunsRecord(t *test
 	if _, err := request(t, n, "session.start", map[string]any{"cwd": elsewhere, "launcher": "claude", "resume_session_id": run}); err != nil {
 		t.Fatalf("the owner's resume: %v", err)
 	}
-	if st, _ := n.state.get(run); st.Cwd != elsewhere || st.TaskInstructions == "" {
+	if st, _ := n.state.get(run); st.Cwd != charts || st.TaskInstructions == "" {
 		t.Fatalf("the record after the owner's resume elsewhere: %+v", st)
 	}
 	// Claude Code's cleanup takes the transcript.
@@ -430,9 +444,145 @@ func TestHerdrAResumeElsewhereDoesNotLetAnExtensionPastAHealthRunsRecord(t *test
 	}) {
 		t.Fatalf("the refused resume reached herdr: %v", after)
 	}
-	if st, _ := n.state.get(run); st.TaskInstructions == "" {
+	if st, _ := n.state.get(run); st.Cwd != charts || st.TaskInstructions == "" {
 		t.Fatalf("the refused resume changed the record: %+v", st)
 	}
+}
+
+// A resume of a run whose transcript is gone starts fresh under the same id without the kept record's task
+// instructions, and keeps a record's folder inside its space (#12216 item 10).
+func TestHerdrResumeWithoutTranscriptDropsTaskInstructionsAndKeepsSpaceFolder(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		refusalOnly bool
+	}{
+		{name: "claude dedicated channel without a transcript"},
+		{name: "claude dedicated channel after removing a refusal-only transcript", refusalOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const run = "0a1b2c3d-7777-4f60-8a7b-9c0d1e2f3a42"
+			const rules = "Log the dose every night"
+			n, f, home := herdrNode(t)
+			charts := mkdir(t, filepath.Join(home, ".persona", "health", "charts"))
+			elsewhere := mkdir(t, filepath.Join(home, "elsewhere"))
+			n.state.put(run, sessionState{
+				Launcher:               "claude",
+				Cwd:                    charts,
+				TaskInstructions:       rules,
+				TaskInstructionChannel: "claude",
+			})
+			if tc.refusalOnly {
+				path := writePruneFile(t, refusalTurnLines("one"))
+				n.mu.Lock()
+				n.paths[run] = path
+				n.mu.Unlock()
+			}
+			f.reply("workspace.list", map[string]any{"workspaces": []any{}})
+			f.reply("workspace.create", map[string]any{"workspace": map[string]any{"workspace_id": "w8"},
+				"tab": map[string]any{"tab_id": "w8:t1"}, "root_pane": map[string]any{"pane_id": "w8:p1"}})
+			startHerdr(f, "w8:p1", proto.StatusDone)
+			f.setScreen("w8:p1", screenFixture(t, "claude-2.1.312-empty-162.txt"))
+
+			if _, err := request(t, n, "session.start", map[string]any{
+				"cwd":               elsewhere,
+				"launcher":          "claude",
+				"resume_session_id": run,
+				"task_instructions": "Caller rule must not apply to transcriptless resume",
+			}); err != nil {
+				t.Fatalf("resume without transcript: %v", err)
+			}
+			sent := strings.Join(f.trace("pane.send_input"), "\n")
+			if !strings.Contains(sent, "--session-id "+run) || strings.Contains(sent, "--resume "+run) {
+				t.Fatalf("expected fresh --session-id start, got pane.send_input:\n%s", sent)
+			}
+			if strings.Contains(sent, "--append-system-prompt-file") || strings.Contains(sent, rules) {
+				t.Fatalf("transcriptless resume carried task instructions:\n%s", sent)
+			}
+			st, ok := n.state.get(run)
+			if !ok {
+				t.Fatal("missing session state after resume")
+			}
+			if st.Cwd != charts {
+				t.Fatalf("record Cwd = %q, want %q (stay in health space)", st.Cwd, charts)
+			}
+			if st.TaskInstructions != "" || st.TaskInstructionFile != "" || st.TaskInstructionChannel != "" {
+				t.Fatalf("record kept task instructions after transcriptless resume: %+v", st)
+			}
+		})
+	}
+
+	t.Run("fallback channel bare resume succeeds without kept instructions", func(t *testing.T) {
+		const run = "0a1b2c3d-7777-4f60-8a7b-9c0d1e2f3a43"
+		const rules = "Keep the health scope"
+		n, f, home := herdrNode(t)
+		charts := mkdir(t, filepath.Join(home, ".persona", "health", "charts"))
+		elsewhere := mkdir(t, filepath.Join(home, "elsewhere"))
+		n.state.put(run, sessionState{
+			Launcher:               "fallback_wrapper",
+			Cwd:                    charts,
+			TaskInstructions:       rules,
+			TaskInstructionChannel: "claude",
+		})
+		// Positive control: while the transcript exists, bare resume on a fallback launcher still refuses.
+		writeUserLine(t, home, charts, run, "Original health task")
+		if _, err := request(t, n, "session.start", map[string]any{
+			"cwd":               elsewhere,
+			"launcher":          "fallback_wrapper",
+			"resume_session_id": run,
+		}); rpcCode(err) != "task_instructions_resume" {
+			t.Fatalf("bare fallback resume with transcript = %v, want task_instructions_resume", err)
+		}
+		if err := os.Remove(n.transcriptPath(run)); err != nil {
+			t.Fatal(err)
+		}
+		f.reply("workspace.list", map[string]any{"workspaces": []any{}})
+		f.reply("workspace.create", map[string]any{"workspace": map[string]any{"workspace_id": "w9"},
+			"tab": map[string]any{"tab_id": "w9:t1"}, "root_pane": map[string]any{"pane_id": "w9:p1"}})
+		startHerdr(f, "w9:p1", proto.StatusDone)
+		f.setScreen("w9:p1", screenFixture(t, "claude-2.1.312-empty-162.txt"))
+
+		if _, err := request(t, n, "session.start", map[string]any{
+			"cwd":               elsewhere,
+			"launcher":          "fallback_wrapper",
+			"resume_session_id": run,
+		}); err != nil {
+			t.Fatalf("bare fallback resume without transcript failed: %v", err)
+		}
+		if sent := strings.Join(f.trace("pane.send_input"), "\n"); strings.Contains(sent, rules) || strings.Contains(sent, "--append-system-prompt-file") {
+			t.Fatalf("fallback transcriptless resume carried task instructions:\n%s", sent)
+		}
+		st, _ := n.state.get(run)
+		if st.Cwd != charts || st.TaskInstructions != "" || st.TaskInstructionChannel != "" {
+			t.Fatalf("unexpected state after fallback transcriptless resume: %+v", st)
+		}
+	})
+
+	t.Run("keepSpaceCwd", func(t *testing.T) {
+		home := t.TempDir()
+		charts := filepath.Join(home, ".persona", "health", "charts")
+		notes := filepath.Join(home, ".persona", "health", "notes")
+		otherSpace := filepath.Join(home, ".persona", "tracks", "work", "sub")
+		outside := filepath.Join(home, "proj")
+		otherOutside := filepath.Join(home, "other")
+
+		cases := []struct {
+			name string
+			prev string
+			next string
+			want string
+		}{
+			{"space to outside stays in space", charts, outside, charts},
+			{"space to another space stays in original space", charts, otherSpace, charts},
+			{"space to same space updates", charts, notes, notes},
+			{"outside to outside updates", outside, otherOutside, otherOutside},
+			{"outside to space updates", outside, charts, charts},
+		}
+		for _, tc := range cases {
+			if got := keepSpaceCwd(tc.prev, tc.next); got != tc.want {
+				t.Errorf("%s: keepSpaceCwd(%q, %q) = %q, want %q", tc.name, tc.prev, tc.next, got, tc.want)
+			}
+		}
+	})
 }
 
 // The owner's resume carries no resume_outside_health: a run started in the health space resumes as before, wherever
@@ -474,24 +624,37 @@ func TestHerdrStartIntoAGivenWorkspaceReturnsOnABlockedClaude(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitCalls(t, f, "session.snapshot", 2)
+	// A managed launcher's start gets Persona's settings with its gateway merged in (#1336), in a private per-start
+	// file with the model this start runs, not the shared "<launcher>-claude-settings.json" (#17035).
+	settings, err := filepath.Glob(filepath.Join(personaDir(home), "launcher-settings", "model-aliases-*.json"))
+	if err != nil || len(settings) != 1 {
+		t.Fatalf("per-start settings %v, %v; want one model-aliases file", settings, err)
+	}
+	if info, err := os.Stat(settings[0]); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("the per-start settings must be private: %v", err)
+	}
+	s := readSettings(t, settings[0])
+	env, _ := s["env"].(map[string]any)
+	if env["ANTHROPIC_BASE_URL"] != "https://gateway.example.com" || env["ANTHROPIC_MODEL"] != "m" || s["model"] != "m" {
+		t.Fatalf("the launcher's gateway and model are missing: %v", s)
+	}
 	assertTrace(t, f.trace(), []string{
 		call("session.snapshot", nil),
-		call("tab.create", map[string]any{"workspace_id": "w2", "cwd": home, "label": "a very long tab name that goes p", "focus": false, "env": agentEnvParam}),
+		call("tab.create", map[string]any{"workspace_id": "w2", "cwd": home, "label": "a very long tab name that goes p", "focus": false, "env": agentEnvParam(personaDir(home))}),
 		markTab("w2:p5", startID),
-		// A managed launcher's start gets Persona's settings with its gateway merged in (#1336).
+		call("pane.process_info", map[string]any{"pane_id": "w2:p5"}),
 		call("pane.send_input", map[string]any{"pane_id": "w2:p5", "keys": []string{"Enter"},
 			"text": inAgentEnv(personaDir(home), "HERDR_AGENT=claude /tmp/persona-test/personad launch work_gw --session-id "+startID+" --settings "+
-				shellQuote(filepath.Join(personaDir(home), "launcher-settings", "work_gw-claude-settings.json"))+
-				" --mcp-config "+shellQuote(filepath.Join(personaDir(home), "mcp.json"))+" --allowedTools "+shellQuote(ownToolsRule), shellQuote)}),
-		readVisible("w2:p5"), agentGet("w2:p5"),
+				shellQuote(settings[0])+
+				" --mcp-config "+shellQuote(filepath.Join(personaDir(home), "mcp.json"))+" --allowedTools "+shellQuote(ownToolsRule)+" --model m", shellQuote)}),
+		readVisible("w2:p5"), agentGet("w2:p5"), paneGet("w2:p5"),
 		call("agent.rename", map[string]any{"target": "w2:p5", "name": "j-0e0000"}),
-		// herdr's restore resumes it through the launcher too, not with a bare `claude --resume` (#1879).
+		// herdr's restore resumes it through the launcher too, not with a bare `claude --resume` (#1879), with the
+		// same per-start settings and model.
 		resumeHeld("w2:p5", startID, inAgentEnv(personaDir(home), "HERDR_AGENT=claude /tmp/persona-test/personad launch work_gw --resume "+startID+" --settings "+
-			filepath.Join(personaDir(home), "launcher-settings", "work_gw-claude-settings.json")+
-			" --mcp-config "+filepath.Join(personaDir(home), "mcp.json")+" --allowedTools "+ownToolsRule, dquote))[0],
+			settings[0]+" --mcp-config "+filepath.Join(personaDir(home), "mcp.json")+" --allowedTools "+ownToolsRule+" --model m", dquote))[0],
 		resumeHeld("w2:p5", startID, inAgentEnv(personaDir(home), "HERDR_AGENT=claude /tmp/persona-test/personad launch work_gw --resume "+startID+" --settings "+
-			filepath.Join(personaDir(home), "launcher-settings", "work_gw-claude-settings.json")+
-			" --mcp-config "+filepath.Join(personaDir(home), "mcp.json")+" --allowedTools "+ownToolsRule, dquote))[1],
+			settings[0]+" --mcp-config "+filepath.Join(personaDir(home), "mcp.json")+" --allowedTools "+ownToolsRule+" --model m", dquote))[1],
 		call("session.snapshot", nil),
 	})
 	f.reply("session.snapshot", snapshot(nil, nil, []any{claudeAgent(startID, proto.StatusIdle, "w2:p5", "w2:t5", "w2", home, "")}, nil))
@@ -526,13 +689,14 @@ func TestHerdrStartNamesTheTabOnceItExists(t *testing.T) {
 	waitCalls(t, f, "session.snapshot", 2)
 	assertTrace(t, f.trace(), []string{
 		call("session.snapshot", nil),
-		call("tab.create", map[string]any{"workspace_id": "w2", "cwd": home, "label": "agent-1", "focus": false, "env": agentEnvParam}),
+		call("tab.create", map[string]any{"workspace_id": "w2", "cwd": home, "label": "agent-1", "focus": false, "env": agentEnvParam(personaDir(home))}),
 		markTab("w2:p6", startID),
 		call("tab.rename", map[string]any{"tab_id": "w2:t6", "label": "named early"}),
+		call("pane.process_info", map[string]any{"pane_id": "w2:p6"}),
 		call("pane.send_input", map[string]any{"pane_id": "w2:p6", "keys": []string{"Enter"},
 			"text": startCmd("claude", "--session-id "+startID, personaDir(home))}),
-		readVisible("w2:p6"), agentGet("w2:p6"),
-		readVisible("w2:p6"), agentGet("w2:p6"),
+		readVisible("w2:p6"), agentGet("w2:p6"), paneGet("w2:p6"),
+		readVisible("w2:p6"), agentGet("w2:p6"), paneGet("w2:p6"),
 		call("agent.rename", map[string]any{"target": "w2:p6", "name": "j-0e0000"}),
 		resumeHeld("w2:p6", startID, resumeCmd("claude", "--resume "+startID, personaDir(home)))[0],
 		resumeHeld("w2:p6", startID, resumeCmd("claude", "--resume "+startID, personaDir(home)))[1],
@@ -549,7 +713,7 @@ func TestHerdrStartFailsWhenTheTabCannotBeMade(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitCalls(t, f, "tab.create", 1)
-	assertTrace(t, f.trace(), []string{call("session.snapshot", nil), call("tab.create", map[string]any{"workspace_id": "w9", "cwd": home, "label": "agent-1", "focus": false, "env": agentEnvParam})})
+	assertTrace(t, f.trace(), []string{call("session.snapshot", nil), call("tab.create", map[string]any{"workspace_id": "w9", "cwd": home, "label": "agent-1", "focus": false, "env": agentEnvParam(personaDir(home))})})
 	var s proto.Session
 	deadline := time.Now().Add(10 * time.Second)
 	for s.StartError == "" {
@@ -565,7 +729,7 @@ func TestHerdrStartFailsWhenTheTabCannotBeMade(t *testing.T) {
 		t.Errorf("listed %+v", s)
 	}
 	trace := slices.DeleteFunc(f.trace(), func(c string) bool { return c == call("session.snapshot", nil) })
-	assertTrace(t, trace, []string{call("tab.create", map[string]any{"workspace_id": "w9", "cwd": home, "label": "agent-1", "focus": false, "env": agentEnvParam})})
+	assertTrace(t, trace, []string{call("tab.create", map[string]any{"workspace_id": "w9", "cwd": home, "label": "agent-1", "focus": false, "env": agentEnvParam(personaDir(home))})})
 }
 
 // withStartWaits shortens how long n's starts wait for the shell to run claude, then for claude's input box. Set on n
@@ -762,14 +926,11 @@ func TestHerdrStartOfALiveSessionAndWithoutHerdr(t *testing.T) {
 	assertTrace(t, f.trace(), []string{call("workspace.list", nil)})
 }
 
-// session.send to an agent herdr does not prompt (agent.prompt: *_not_found, as for a compatible CLI): the text is typed and
-// enter pressed; other errors are returned as they are. A Codex pane is checked before typing and after submission
-// with colored reads of its end (a pane scrolled back reads the same).
+// When agent.prompt returns agent_not_found, session.send can paste and press Enter after checking the foreground process.
+// Other prompt errors stop the send. A Codex pane is checked before typing and after submission with colored reads of its end.
 func TestHerdrSendFallsBackToTyping(t *testing.T) {
-	n, f, _ := herdrNode(t)
-	for _, pane := range []string{"w1:p1", "w1:p2"} {
-		f.setScreen(pane, cxEmpty)
-	}
+	n, f, home := herdrNode(t)
+	f.setScreen("w1:p1", cxEmpty)
 	f.after(func(c herdrCall) {
 		pane := str(c.Params["pane_id"])
 		switch {
@@ -781,15 +942,11 @@ func TestHerdrSendFallsBackToTyping(t *testing.T) {
 	})
 	f.reply("pane.process_info", foreground([2]string{"zsh", "-zsh"}, [2]string{"node", "traex"}))
 	seedAgents(t, n, f,
-		agentOf("codex", sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", "/tmp/c", ""),
-		agentOf("codex", sidB, proto.StatusIdle, "w1:p2", "w1:t2", "w1", "/tmp/c", ""),
-		agentOf("codex", sidC, proto.StatusIdle, "w1:p3", "w1:t3", "w1", "/tmp/c", ""))
+		agentOf("codex", sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", home, ""),
+		agentOf("codex", sidB, proto.StatusIdle, "w1:p2", "w1:t2", "w1", home, ""))
 	f.handle("agent.prompt", func(p map[string]any) any {
-		switch p["target"] {
-		case "w1:p1":
+		if p["target"] == "w1:p1" {
 			return herdrFail{Code: "agent_not_found", Message: "no agent in pane"}
-		case "w1:p2":
-			return herdrFail{Code: "pane_not_found", Message: "no pane"}
 		}
 		return herdrFail{Code: "internal", Message: "boom"}
 	})
@@ -800,10 +957,7 @@ func TestHerdrSendFallsBackToTyping(t *testing.T) {
 	if err := send(sidA, "line one\nline two"); err != nil {
 		t.Fatal(err)
 	}
-	if err := send(sidB, "x"); err != nil {
-		t.Fatal(err)
-	}
-	if err := send(sidC, "y"); err == nil || !strings.Contains(err.Error(), "boom") {
+	if err := send(sidB, "y"); err == nil || !strings.Contains(err.Error(), "boom") {
 		t.Fatalf("err %v", err)
 	}
 	assertTrace(t, f.trace(), []string{
@@ -814,13 +968,7 @@ func TestHerdrSendFallsBackToTyping(t *testing.T) {
 		sendKeys("w1:p1", "enter"),
 		readCodexEnd("w1:p1"),
 		readCodexEnd("w1:p2"),
-		call("agent.prompt", map[string]any{"target": "w1:p2", "text": "x"}),
-		call("pane.process_info", map[string]any{"pane_id": "w1:p2"}),
-		call("pane.send_text", map[string]any{"pane_id": "w1:p2", "text": pasteStart + "x" + pasteEnd}),
-		sendKeys("w1:p2", "enter"),
-		readCodexEnd("w1:p2"),
-		readCodexEnd("w1:p3"),
-		call("agent.prompt", map[string]any{"target": "w1:p3", "text": "y"}),
+		call("agent.prompt", map[string]any{"target": "w1:p2", "text": "y"}),
 	})
 }
 
@@ -885,13 +1033,14 @@ func TestHerdrSendResumesAnOfflineSession(t *testing.T) {
 	assertTrace(t, f.trace(), []string{
 		call("session.snapshot", nil), // is it running?
 		call("workspace.list", nil),
-		call("workspace.create", map[string]any{"cwd": cwd, "label": "proj", "focus": false, "env": agentEnvParam}),
+		call("workspace.create", map[string]any{"cwd": cwd, "label": "proj", "focus": false, "env": agentEnvParam(personaDir(home))}),
 		call("tab.rename", map[string]any{"tab_id": "w7:t1", "label": "agent-1"}),
 		markTab("w7:p1", sidA),
+		call("pane.process_info", map[string]any{"pane_id": "w7:p1"}),
 		call("pane.send_input", map[string]any{"pane_id": "w7:p1", "keys": []string{"Enter"},
 			"text": startCmd("claude", "--resume "+sidA, personaDir(home))}),
-		readVisible("w7:p1"), agentGet("w7:p1"),
-		readVisible("w7:p1"), agentGet("w7:p1"),
+		readVisible("w7:p1"), agentGet("w7:p1"), paneGet("w7:p1"),
+		readVisible("w7:p1"), agentGet("w7:p1"), paneGet("w7:p1"),
 		call("agent.rename", map[string]any{"target": "w7:p1", "name": "j-0d0000"}),
 		resumeHeld("w7:p1", sidA, resumeCmd("claude", "--resume "+sidA, personaDir(home)))[0],
 		resumeHeld("w7:p1", sidA, resumeCmd("claude", "--resume "+sidA, personaDir(home)))[1],
@@ -1060,10 +1209,12 @@ func strs(v any) []string {
 }
 
 // space.rename renames the workspace; session.rename renames the tab of a live session and sends /rename for the
-// title, and writes the title into the transcript of a session that is not running.
+// title once the box checks out as for any command (a draft refuses it, #19353), and writes the title into the
+// transcript of a session that is not running.
 func TestHerdrRenames(t *testing.T) {
 	n, f, home := herdrNode(t)
 	seedAgents(t, n, f, claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", "/tmp/r", ""))
+	f.setScreens("w1:p1", screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi"))
 	if _, err := request(t, n, "space.rename", map[string]any{"workspace_id": "w1", "name": "  backend "}); err != nil {
 		t.Fatal(err)
 	}
@@ -1074,11 +1225,27 @@ func TestHerdrRenames(t *testing.T) {
 		"title": "  fix   the\nbuild "}); err != nil {
 		t.Fatal(err)
 	}
-	assertTrace(t, f.trace(), []string{
+	assertTrace(t, squeeze(f.trace()), []string{
 		call("workspace.rename", map[string]any{"workspace_id": "w1", "label": "backend"}),
 		call("tab.rename", map[string]any{"tab_id": "w1:t1", "label": "review"}),
+		readANSI("w1:p1"), // the same box check as a message
 		call("agent.prompt", map[string]any{"target": "w1:p1", "text": "/rename fix the build"}),
 	})
+
+	// A draft typed at the computer: refused with its text, nothing typed (before, /rename went in after the draft and
+	// both were submitted).
+	f.reset()
+	f.setScreens("w1:p1", screenFixture(t, "claude-2.1.312-typed-162.txt"), screenFixture(t, "claude-2.1.312-typed-162.ansi"))
+	_, err := request(t, n, "session.rename", map[string]any{"session_id": sidA, "title": "fix the build"})
+	if code, data := refusalOf(t, err); code != screen.InputDraft || data["draft"] != "fix the flaky test" {
+		t.Fatalf("rename over a draft: %q %v: %v", code, data, err)
+	}
+	for _, c := range f.trace() {
+		if strings.Contains(c, "agent.prompt") || strings.Contains(c, "pane.send") {
+			t.Fatalf("typed over a draft: %v", f.trace())
+		}
+	}
+	f.setScreens("w1:p1", screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi"))
 
 	// Not running: the tab cannot be renamed; the title goes into the transcript, no herdr call.
 	f.reset()

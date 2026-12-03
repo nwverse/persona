@@ -28,12 +28,31 @@ func TestReferenceReportLinks(t *testing.T) {
 			want: []string{foreign},
 		},
 		{
+			name: "Chinese upstream heading and ownership disclaimer",
+			text: "- 上游编译修复 PR " + foreign + "\n此 PR " + other + " 已由他人完成，非本任务交付。交付是 " + own, // i18n-ignore: report fixture
+			want: []string{foreign, other},
+		},
+		{
+			name: "Chinese reference and related headings",
+			text: "参考历史 PR：" + foreign + "\n相关工作：" + other + "\n本任务的 PR：" + own, // i18n-ignore: report fixture
+			want: []string{foreign, other},
+		},
+		{
+			name: "Japanese reference heading and ownership disclaimer",
+			text: "- 参考資料：" + foreign + "\nこの PR " + other + " は別の担当者が対応済み。本タスクの成果は " + own, // i18n-ignore: report fixture
+			want: []string{foreign, other},
+		},
+		{
+			name: "Japanese review does not change ownership",
+			text: "本タスクの PR " + own + " は別の担当者がレビューした。", // i18n-ignore: report fixture
+		},
+		{
 			name: "citation footer",
 			text: "Shipped in " + own + ".\n<oai-mem-citation>\n<citation_entries>\nnotes:1|note=[see " + other + "]\n</citation_entries>\n</oai-mem-citation>",
 			want: []string{other},
 		},
 		{
-			name: "plain delivery report keeps delivery default",
+			name: "plain wording adds no legacy reference markers",
 			text: "Status: done\nPR: " + own + " and a follow-up " + foreign + " ready for review.",
 			want: nil,
 		},

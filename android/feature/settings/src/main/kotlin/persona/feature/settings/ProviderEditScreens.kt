@@ -75,12 +75,8 @@ private fun modelDetail(m: PresetModel): String? = listOfNotNull(
     m.efforts?.takeIf { it.isNotEmpty() }?.joinToString("/"),
 ).joinToString(" · ").ifEmpty { null }
 
-/** 200000 -> "200K", 1000000 -> "1M". */
-internal fun tokensText(n: Int): String = when {
-    n >= 1_000_000 && n % 1_000_000 == 0 -> "${n / 1_000_000}M"
-    n >= 1_000 && n % 1_000 == 0 -> "${n / 1_000}K"
-    else -> n.toString()
-}
+/** A model's context window is a token count. */
+internal fun tokensText(n: Int): String = persona.core.contracts.TokenFormat.count(n.toLong())
 
 /** A thinking level's words. */
 @Composable
@@ -295,12 +291,6 @@ internal fun ProviderComputersPage(
             }
             checkRows("machine", chosen, scope.machines, name, editable) { onChange(scope.toggle(it)) }
             scope.problem?.let { problem -> item("machines-problem") { JInlineStatus(problem.text(), Modifier.padding(top = Tokens.Space.s), tone = InlineTone.Failed) } }
-        }
-        val work = if (scope.share == Share.All) addableWork(machines, scope.work) else emptyList()
-        if (work.isNotEmpty()) {
-            item("work-header") { JSectionHeader(stringResource(R.string.settings_pscope_work), Modifier.padding(top = Tokens.Space.m), count = scope.work.size) }
-            checkRows("work", work, scope.work, name, editable) { onChange(scope.toggleWork(it)) }
-            item("work-hint") { SettingsCaption(stringResource(R.string.settings_pscope_work_hint), Modifier.padding(horizontal = rowPadding, vertical = Tokens.Space.s)) }
         }
         if (scope.share != Share.None) {
             val own = ownServiceDetected(kind, agent)

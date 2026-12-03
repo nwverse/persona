@@ -12,10 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type todosListSnapshot struct {
@@ -101,6 +101,7 @@ func assertTodosV2Flag(t *testing.T, s *Service, want bool) {
 func TestTodosV2CombinedRollbackSuite(t *testing.T) {
 	ctx := context.Background()
 	s, f := transferEnv(t)
+	setTodosV2Enabled(t, s, false)
 	now := time.Now().UTC().Truncate(time.Second)
 
 	// Register additional worker sessions needed for pending_review and autonomous auto-seen tasks.
@@ -264,14 +265,14 @@ func TestTodosV2CombinedRollbackSuite(t *testing.T) {
 	}
 	s.todos.mu.Unlock()
 
-	wantSharedPRIDs := []string{sharedPrA.ID, sharedPrB.ID}
+	wantSharedPRIDs := []wireids.TodoID{wireids.TodoID(sharedPrA.ID), wireids.TodoID(sharedPrB.ID)}
 	slices.Sort(wantSharedPRIDs)
-	wantSharedBlockers := []projection.SharedBlocker{{
+	wantSharedBlockers := []assistantwire.TodoSharedBlocker{{
 		Key:     "pull_request:https://github.com/acme/core/pull/99",
-		Kind:    projection.SharedBlockerKindPullRequest,
+		Kind:    assistantwire.TodoSharedBlockerKindPullRequest,
 		Label:   "acme/core#99",
 		URL:     "https://github.com/acme/core/pull/99",
-		TodoIDs: wantSharedPRIDs,
+		TodoIds: wantSharedPRIDs,
 		Count:   2,
 	}}
 
@@ -411,7 +412,7 @@ func TestTodosV2CombinedRollbackSuite(t *testing.T) {
 		if !hasBlockers {
 			t.Fatal("todos_v2=true expected shared_blockers key in GET /api/v1/todos")
 		}
-		var gotBlockers []projection.SharedBlocker
+		var gotBlockers []assistantwire.TodoSharedBlocker
 		if err := json.Unmarshal(rawBlockers, &gotBlockers); err != nil {
 			t.Fatalf("decode shared_blockers: %v", err)
 		}
@@ -619,7 +620,7 @@ func TestTodosV2CombinedRollbackSuite(t *testing.T) {
 		if !hasBlockers {
 			t.Fatal("re-enabled todos_v2 missing shared_blockers")
 		}
-		var gotBlockers []projection.SharedBlocker
+		var gotBlockers []assistantwire.TodoSharedBlocker
 		if err := json.Unmarshal(rawBlockers, &gotBlockers); err != nil {
 			t.Fatalf("decode re-enabled shared_blockers: %v", err)
 		}

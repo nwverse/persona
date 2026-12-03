@@ -38,9 +38,6 @@
   "Persona\/Views\/Chat\/MessageMenu.swift" : {
     "hstackSpacing" : 1
   },
-  "Persona\/Views\/Chat\/MessageViews.swift" : {
-    "rawSymbol" : 1
-  },
   "Persona\/Views\/Chat\/RenderedMarkdown.swift" : {
     "rawSymbol" : 2
   },
@@ -104,9 +101,6 @@
   },
   "Persona\/Views\/Inbox\/Lark\/LarkComposer.swift" : {
     "rawSymbol" : 2
-  },
-  "Persona\/Views\/Inbox\/Lark\/LarkConversationRow.swift" : {
-    "rawSymbol" : 1
   },
   "Persona\/Views\/Inbox\/Lark\/LarkEncryption.swift" : {
     "rawSymbol" : 1
@@ -180,7 +174,7 @@
   },
   "Persona\/Views\/Session\/SessionPanes.swift" : {
     "animation" : 1,
-    "padding" : 2
+    "padding" : 1
   },
   "Persona\/Views\/Session\/Terminal\/TerminalTheme.swift" : {
     "hexColor" : 100

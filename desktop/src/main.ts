@@ -1,13 +1,17 @@
 import { join } from "node:path";
-import { BrowserWindow, Menu, app, dialog, nativeTheme, protocol, screen, shell, powerMonitor, Notification } from "electron";
-import { parseDeepLink, parseHubAddress, externalBrowserURL, inHub } from "./urls.js";
+import { BrowserWindow, Menu, app, desktopCapturer, dialog, nativeTheme, protocol, screen, shell, powerMonitor, powerSaveBlocker, Notification } from "electron";
+import { parseDeepLink, parseHubAddress, inHub, allowHubPermission } from "./urls.js";
+import { AdminWindow, keepNavigation, openNewWindowLink } from "./hub-links.js";
 import type { HubAddress } from "./urls.js";
 import { appPairingURL } from "./pairing.js";
 import { parseConnectInput } from "./connect-input.js";
 import { classifyConnectError } from "./connect-errors.js";
 import { allowPinnedSessionRequest, isValidPin, verifyPinnedCertificate } from "./tls-pin.js";
 import type { HubPin } from "./tls-pin.js";
+import { setBadge } from "./badge.js";
 import { installDesktopIPC, DesktopNotifications } from "./ipc.js";
+import { applyDesktopThemeSource, parseDesktopThemeSource } from "./theme-source.js";
+import { applyMacSurfaceStyle, liquidGlassVibrancy, seedMacSurfaceState } from "./surface-style.js";
 import { PageRoutes } from "./page-routes.js";
 import { installSetupIPC, installSetupProtocol } from "./setup-ipc.js";
 import type { ConnectResponse } from "./setup-ipc.js";
@@ -23,9 +27,14 @@ import type { UpdateMenuItem } from "./update-state.js";
 import { hubPartition } from "./sessions.js";
 import { installSmokeCapture } from "./smoke.js";
 import { installAutoUpdate } from "./updater.js";
-import { HubWindowLifecycle } from "./hub-window-lifecycle.js";
+import { HubWindowLifecycle, installHubBadgeReset } from "./hub-window-lifecycle.js";
 import { desktopPresence } from "./presence.js";
 import { NotchIsland, installIslandProtocol } from "./island.js";
+import { DesktopLiveState, liveMenu } from "./live.js";
+import { DesktopRinger } from "./ring.js";
+import { grantDisplay, pickScreen, screenSound } from "./display-capture.js";
+import type { LiveLabels } from "./live.js";
+import type { DesktopLive, DesktopLiveAction } from "../../spec/desktop-bridge.js";
 import { ISLAND_SCHEME } from "./island-page.js";
 
 installSmokeCapture();
@@ -48,6 +57,48 @@ let screenLocked = false;
 let presenceTimer: ReturnType<typeof setInterval> | undefined;
 const hubWindow = new HubWindowLifecycle<BrowserWindow | undefined>();
 const store = () => JSONStore.inUserData(app.getPath("userData"));
+
+// Calls and meetings (live.ts, #21379): what the page keeps live, which the tray offers to act on; the system is kept
+// from suspending the app while one is, and Quit asks first. The tray's words come with the strings, once loaded.
+let liveLabels: LiveLabels | undefined;
+let drawLive: (live: DesktopLive) => void = () => {};
+const live = new DesktopLiveState(powerSaveBlocker, next => {
+  drawLive(next);
+  island.setLive(next);
+});
+let quitConfirmed = false;
+let quitWords: { call: string; recording: string; detail: string; quit: string; cancel: string } | undefined;
+
+/** The tray's choice goes to the page; Call Persona and Start Meeting bring the window forward too. */
+function liveAction(action: DesktopLiveAction): void {
+  const window = mainWindow;
+  if (!window || window.isDestroyed()) return;
+  if (action === "call" || action === "start-meeting") {
+    window.show();
+    window.focus();
+  }
+  window.webContents.send("desktop:live-action", action);
+}
+
+/** Whether the app may quit now: always, unless a call or a recording is live, when the person is asked first and Quit
+ *  is remembered (so the quit that follows does not ask again). */
+function mayQuit(): boolean {
+  if (quitConfirmed || !live.busy()) return true;
+  const now = live.get();
+  const words = quitWords ?? { call: "A call is on. Quit Persona anyway?", recording: "A meeting is being recorded. Quit Persona anyway?", detail: "Quitting ends it.", quit: "Quit", cancel: "Cancel" };
+  const choice = dialog.showMessageBoxSync({ type: "warning", message: now.call ? words.call : words.recording, detail: words.detail, buttons: [words.quit, words.cancel], defaultId: 1, cancelId: 1 });
+  quitConfirmed = choice === 0;
+  return quitConfirmed;
+}
+
+// First of the before-quit listeners: while a call or a recording is live, Quit asks first (Cmd+Q, the tray, the Dock;
+// Restart to update asks before it closes anything: updater.ts). Kept on: the others see defaultPrevented and leave
+// everything as it was.
+app.prependListener("before-quit", event => {
+  if (mayQuit()) return;
+  event.preventDefault();
+  quitting = false;
+});
 function windowBackground(surface: "hub" | "setup" = "hub"): string {
   if (surface === "setup") {
     // Match --page in setup.css until the local renderer paints.
@@ -55,6 +106,10 @@ function windowBackground(surface: "hub" | "setup" = "hub"): string {
   }
   // Match the Web shell canvas and its prepaint background.
   return nativeTheme.shouldUseDarkColors ? "#0b0b0c" : "#f1f1f4";
+}
+function applySurfaceStyle(window: BrowserWindow, style: DesktopSurfaceStyle): void {
+  if (process.platform !== "darwin") return;
+  applyMacSurfaceStyle(window, style, nativeTheme.shouldUseDarkColors, windowBackground());
 }
 // Each hub window's routes wait until its page listens (page-routes.ts, #10282): no route is sent around them.
 const pageRoutes = new WeakMap<BrowserWindow, PageRoutes>();
@@ -93,12 +148,25 @@ async function applySessionPin(window: BrowserWindow, owner: HubAddress): Promis
   await ses.closeAllConnections();
 }
 // The island at the MacBook notch (#7669): off until the person turns it on; a clicked row opens as a notification does.
+// Its calls and meetings (#21418): Answer and Decline go to the window's ringer as the notification's buttons do, a
+// live row's words bring the window forward, and the rest go to the page as the tray's choices do.
+let currentRinger: DesktopRinger | undefined;
 const island = new NotchIsland(route => {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.show();
     mainWindow.focus();
     openRoute(mainWindow, route);
   } else void showMain();
+}, (action, ringId) => {
+  if (action === "answer" || action === "decline") {
+    if (ringId) currentRinger?.act(ringId, action);
+    return;
+  }
+  if (action === "open") {
+    if (mainWindow && !mainWindow.isDestroyed()) { mainWindow.show(); mainWindow.focus(); }
+    return;
+  }
+  liveAction(action);
 });
 
 function navigateFromDeepLink(raw: string): void {
@@ -119,32 +187,74 @@ function navigateFromDeepLink(raw: string): void {
   mainWindow?.show();
 }
 
-function secureHubWindow(window: BrowserWindow): void {
+/** `openAdmin`: the Assistant window sends Hub Admin to its own window (hub-links.ts, #16992); the admin window has none. */
+function secureHubWindow(window: BrowserWindow, openAdmin?: (url: string) => void): void {
   const contents = window.webContents;
+  const targets = { admin: openAdmin, browser: (url: string) => { void shell.openExternal(url); } };
   contents.setWindowOpenHandler(({ url }) => {
-    const external = externalBrowserURL(url);
-    if (external && (!hub || !inHub(hub, url))) void shell.openExternal(external);
-    else if (hub && inHub(hub, url)) void window.loadURL(url);
+    openNewWindowLink(hub, url, { ...targets, here: page => { void window.loadURL(page); } });
     return { action: "deny" };
   });
   contents.on("will-navigate", (event, url) => {
-    if (hub && inHub(hub, url)) return;
-    event.preventDefault();
-    const external = externalBrowserURL(url);
-    if (external) void shell.openExternal(external);
+    if (!keepNavigation(hub, url, targets)) event.preventDefault();
   });
   contents.on("will-redirect", (event, url) => {
-    if (hub && inHub(hub, url)) return;
-    event.preventDefault();
-    const external = externalBrowserURL(url);
-    if (external) void shell.openExternal(external);
+    if (!keepNavigation(hub, url, targets)) event.preventDefault();
   });
   contents.on("will-attach-webview", event => event.preventDefault());
-  contents.session.setPermissionRequestHandler((_contents, permission, callback) => {
-    // The web notification preference still resolves; the OS notification itself comes from Electron.
-    callback(permission === "notifications");
+  contents.session.setPermissionRequestHandler((_contents, permission, callback, details) => {
+    callback(allowHubPermission(hub, permission, details.isMainFrame, details.requestingUrl));
   });
-  contents.session.setPermissionCheckHandler((_contents, permission) => permission === "notifications");
+  contents.session.setPermissionCheckHandler((_contents, permission, _origin, details) =>
+    allowHubPermission(hub, permission, details.isMainFrame, details.requestingUrl));
+  // Sharing the screen (display-capture.ts, #21411): the hub's own top document, inside a click, gets the primary
+  // screen (with the system's sound on Windows); macOS 15+ asks with the system's picker instead.
+  contents.session.setDisplayMediaRequestHandler((request, callback) => {
+    const top = request.frame !== null && request.frame.parent === null;
+    if (!grantDisplay({ topFrame: top, origin: request.securityOrigin, userGesture: request.userGesture }, hub)) {
+      callback({});
+      return;
+    }
+    desktopCapturer.getSources({ types: ["screen"] }).then(sources => {
+      const source = pickScreen(sources, String(screen.getPrimaryDisplay().id));
+      if (!source) callback({});
+      else callback(screenSound(process.platform) && request.audioRequested ? { video: source, audio: "loopback" } : { video: source });
+    }, () => callback({}));
+  }, { useSystemPicker: true });
+}
+
+/** Hub Admin's window (#16992): the Assistant window's hub session (its sign-in cookies, TLS pin and permission
+ *  handlers) and the same link rules, but no preload, since the admin page uses no desktop capability, and the
+ *  system's standard title bar, so no inset under the window controls is needed. */
+function createAdminWindow(owner: HubAddress | undefined): BrowserWindow {
+  const admin = new BrowserWindow({
+    width: 1180,
+    height: 800,
+    minWidth: 760,
+    minHeight: 560,
+    show: false,
+    title: "Persona",
+    autoHideMenuBar: true,
+    backgroundColor: windowBackground(),
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      webSecurity: true,
+      allowRunningInsecureContent: false,
+      devTools: !app.isPackaged,
+      nodeIntegrationInWorker: false,
+      nodeIntegrationInSubFrames: false,
+      webviewTag: false,
+      spellcheck: true,
+      ...(owner ? { partition: hubPartition(owner) } : {}),
+    },
+  });
+  secureHubWindow(admin);
+  admin.once("ready-to-show", () => {
+    if (!quitting && !admin.isDestroyed()) admin.show();
+  });
+  return admin;
 }
 
 // A different hub needs a new window and its own persistent session, not navigation of the old window.
@@ -187,15 +297,27 @@ async function showMain(): Promise<BrowserWindow | undefined> {
     mainWindow.show();
     return mainWindow;
   }
-  const state = restoreWindow((await store().read<{ window?: unknown }>())?.window, screen.getAllDisplays().map(d => d.workArea));
+  const saved = await store().read<{ window?: unknown; surfaceStyle?: unknown; themeSource?: unknown }>();
+  const state = restoreWindow(saved?.window, screen.getAllDisplays().map(d => d.workArea));
   if (owner !== hub || generation !== hubWindow.generation) return undefined;
+  const savedTheme = parseDesktopThemeSource(saved?.themeSource);
+  if (savedTheme && nativeTheme.themeSource !== savedTheme) nativeTheme.themeSource = savedTheme;
+  const initialStyle: DesktopSurfaceStyle = saved?.surfaceStyle === "liquid-glass" ? "liquid-glass" : "default";
+  const initialVibrancy = liquidGlassVibrancy(nativeTheme.shouldUseDarkColors);
+  const initialBackground = initialStyle === "liquid-glass" ? "#00000000" : windowBackground();
   const current = new BrowserWindow({
     ...DEFAULT_WINDOW,
     ...state,
     show: false,
     title: "Persona",
     autoHideMenuBar: true,
-    backgroundColor: windowBackground(),
+    backgroundColor: initialBackground,
+    ...(process.platform === "darwin" ? {
+      titleBarStyle: "hiddenInset" as const,
+      trafficLightPosition: { x: 14, y: 19 },
+      ...(initialStyle === "liquid-glass" ? { vibrancy: initialVibrancy } : {}),
+      visualEffectState: "active" as const,
+    } : {}),
     webPreferences: {
       preload: join(import.meta.dirname, "preload.cjs"),
       contextIsolation: true,
@@ -213,6 +335,30 @@ async function showMain(): Promise<BrowserWindow | undefined> {
     },
   });
   mainWindow = current;
+  installHubBadgeReset(current, () => mainWindow, setBadge);
+  let surfaceStyle: DesktopSurfaceStyle = initialStyle;
+  if (process.platform === "darwin") {
+    seedMacSurfaceState(current, {
+      vibrancy: initialStyle === "liquid-glass" ? initialVibrancy : null,
+      background: initialBackground,
+    });
+  }
+  const readWindowChrome = (): DesktopWindowChrome => ({
+    unifiedTitlebar: process.platform === "darwin",
+    fullScreen: !current.isDestroyed() && current.isFullScreen(),
+    focused: !current.isDestroyed() && current.isFocused(),
+  });
+  const publishChrome = () => {
+    if (!current.isDestroyed()) current.webContents.send("desktop:window-chrome-changed", readWindowChrome());
+  };
+  current.on("enter-full-screen", publishChrome);
+  current.on("leave-full-screen", publishChrome);
+  const onThemeUpdated = () => {
+    if (current.isDestroyed()) return;
+    if (process.platform === "darwin") applySurfaceStyle(current, surfaceStyle);
+    else current.setBackgroundColor(windowBackground());
+  };
+  nativeTheme.on("updated", onThemeUpdated);
   const routes = new PageRoutes(route => {
     if (!current.isDestroyed()) current.webContents.send("desktop:notification-open", route);
   });
@@ -231,8 +377,33 @@ async function showMain(): Promise<BrowserWindow | undefined> {
       void current.webContents.executeJavaScript("({title: document.title, text: document.body.innerText.slice(0, 500), html: document.body.innerHTML.slice(0, 500)})").then(value => log(value));
     });
   }
-  secureHubWindow(current);
+  // Hub Admin opens beside this window, never in it; it closes with this window, whose hub it belongs to.
+  const admin = new AdminWindow(() => createAdminWindow(owner));
+  secureHubWindow(current, url => { admin.open(url); });
   closeToTray(current, () => quitting);
+  // A call ringing in this window's page (ring.ts, #21403): its notification's Answer and Decline, the Dock bouncing
+  // (the taskbar flashing elsewhere), and the window shown in front without taking the keyboard.
+  const ringer = new DesktopRinger({
+    notify: (n, on) => {
+      const note = new Notification({ title: n.title, body: n.body, actions: n.buttons.map(text => ({ type: "button" as const, text })), timeoutType: "never", urgency: "critical" });
+      note.on("action", (details, index) => on.action(typeof details?.actionIndex === "number" ? details.actionIndex : index));
+      note.on("click", on.click);
+      note.show();
+      return { close: () => note.close() };
+    },
+    attention: () => {
+      if (process.platform === "darwin" && app.dock) {
+        const id = app.dock.bounce("critical");
+        return () => app.dock?.cancelBounce(id);
+      }
+      if (!current.isDestroyed()) current.flashFrame(true);
+      return () => { if (!current.isDestroyed()) current.flashFrame(false); };
+    },
+    showInactive: () => { if (!current.isDestroyed()) current.showInactive(); },
+    focus: () => { if (!current.isDestroyed()) { current.show(); current.focus(); } },
+    send: (id, action) => { if (!current.isDestroyed()) current.webContents.send("desktop:ring-action", id, action); },
+  }, rings => island.setRings(rings));
+  currentRinger = ringer;
   const removeIPC = installDesktopIPC(current, {
     // The partition is immutable, so derive authorization from this window's actual origin, never a later global hub.
     hub: () => {
@@ -253,10 +424,23 @@ async function showMain(): Promise<BrowserWindow | undefined> {
       state: value => island.setState(value, page),
     },
     notifications: new DesktopNotifications(route => {
+      if (current.isDestroyed()) return;
       current.show();
       current.focus();
       routes.open(route);
     }),
+    windowChrome: readWindowChrome,
+    live: { set: value => live.set(value), clear: () => live.clear() },
+    ring: { ring: value => ringer.ring(value), stop: id => ringer.stop(id), stopAll: () => ringer.stopAll() },
+    setSurfaceStyle: style => {
+      surfaceStyle = style;
+      applySurfaceStyle(current, style);
+      void store().update({ surfaceStyle: style });
+    },
+    setThemeSource: theme => {
+      applyDesktopThemeSource(nativeTheme, theme, () => applySurfaceStyle(current, surfaceStyle));
+      void store().update({ themeSource: theme });
+    },
   });
   const save = () => {
     if (current.isDestroyed() || current.isMinimized()) return;
@@ -279,7 +463,7 @@ async function showMain(): Promise<BrowserWindow | undefined> {
   // The island's state is this page's (#7669): once the page is gone (a hub change destroys this window, its renderer
   // crashed), the island forgets it, so nothing of this hub stays at the notch; a newer page's state stays.
   current.webContents.on("render-process-gone", () => island.forget(page));
-  current.once("closed", () => { removeIPC(); island.forget(page); if (mainWindow === current) mainWindow = undefined; });
+  current.once("closed", () => { nativeTheme.removeListener("updated", onThemeUpdated); removeIPC(); island.forget(page); admin.close(); if (mainWindow === current) mainWindow = undefined; });
   if (owner) {
     await applySessionPin(current, owner);
     const targetURL = pendingInitialURL && pendingInitialURL.origin === owner.url.origin && inHub(owner, pendingInitialURL.href)
@@ -311,8 +495,9 @@ async function showMain(): Promise<BrowserWindow | undefined> {
 
 async function showSetup(): Promise<void> {
   if (quitting) return;
-  if (setupWindow && !setupWindow.isDestroyed()) { setupWindow.show(); setupWindow.focus(); return; }
   const isSettings = Boolean(mainWindow && !mainWindow.isDestroyed());
+  if (!isSettings) setBadge(undefined, 0);
+  if (setupWindow && !setupWindow.isDestroyed()) { setupWindow.show(); setupWindow.focus(); return; }
   const isRecovery = !isSettings && connectionFailed && Boolean(hub);
   const bounds = isSettings
     ? { width: 760, height: 560, minWidth: 640, minHeight: 480 }
@@ -534,6 +719,20 @@ else {
     powerMonitor.on("resume", publishPresence);
     presenceTimer = setInterval(publishPresence, 30_000);
     const strings = await loadStrings(join(import.meta.dirname, "locales"), desktopLocale(app.getLocale()));
+    liveLabels = {
+      call: strings.tray_call ?? "Call Persona", startMeeting: strings.tray_start_meeting ?? "Start Meeting",
+      onCall: strings.tray_on_call ?? "On a call with {name}", mute: strings.tray_mute ?? "Mute", unmute: strings.tray_unmute ?? "Unmute",
+      hangUp: strings.tray_hang_up ?? "Hang Up", recording: strings.tray_recording ?? "Recording “{name}”", stopRecording: strings.tray_stop_recording ?? "Stop Recording",
+    };
+    island.setLiveWords({
+      mute: liveLabels.mute, unmute: liveLabels.unmute, hangUp: liveLabels.hangUp, stop: strings.island_stop ?? "Stop",
+      pause: strings.island_pause ?? "Pause", resume: strings.island_resume ?? "Resume",
+      recording: strings.island_recording ?? "Recording", paused: strings.island_paused ?? "Paused",
+    });
+    quitWords = {
+      call: strings.quit_live_call ?? "A call is on. Quit Persona anyway?", recording: strings.quit_live_recording ?? "A meeting is being recorded. Quit Persona anyway?",
+      detail: strings.quit_live_detail ?? "Quitting ends it.", quit: strings.quit_live_quit ?? "Quit", cancel: strings.quit_live_cancel ?? "Cancel",
+    };
     const applicationMenu = appMenuTemplate(process.platform, app.name, strings);
     if (applicationMenu) {
       Menu.setApplicationMenu(Menu.buildFromTemplate(applicationMenu));
@@ -545,6 +744,7 @@ else {
     const updates = installAutoUpdate({
       changed: state => { updateItems = updateMenu(state, strings); tray?.setUpdate(updateItems); },
       prepareQuit: () => { quitting = true; },
+      mayQuit,
     });
     const saved = await store().read<{ hub?: string; island?: boolean; pins?: Record<string, string> }>();
     if (saved?.pins && typeof saved.pins === "object" && !Array.isArray(saved.pins)) {
@@ -571,19 +771,27 @@ else {
     }, () => { quitting = true; app.quit(); }, action => {
       if (action === "restart") updates?.restart();
       else updates?.check();
-    });
+    }, liveAction);
     tray.setUpdate(updateItems);
+    const shownTray = tray;
+    drawLive = next => shownTray.setLive(liveLabels ? liveMenu(next, liveLabels) : []);
+    drawLive(live.get());
   }).catch(error => {
     if (quitting) return;
     dialog.showErrorBox("Persona could not start", error instanceof Error ? error.message : String(error));
     app.quit();
   });
 }
-app.on("before-quit", () => { quitting = true; if (presenceTimer) clearInterval(presenceTimer); });
+app.on("before-quit", event => {
+  if (event.defaultPrevented) return; // kept on (a call or a recording is live, above)
+  quitting = true;
+  if (presenceTimer) clearInterval(presenceTimer);
+});
 app.on("window-all-closed", () => {
   // Closing to the tray deliberately keeps the app alive; an explicit Quit exits on every platform.
 });
 
 // Developing Persona (#9675): the shell's own record while the page's switch is on (dev-diagnostics.ts).
 import { installDevDiagnostics } from "./dev-diagnostics.js";
+import type { DesktopSurfaceStyle, DesktopThemeSource, DesktopWindowChrome } from "../../spec/desktop-bridge.js";
 installDevDiagnostics();

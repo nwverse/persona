@@ -1,28 +1,54 @@
-import type { ModuleMailboxInboxSwitchProps, ModuleMailboxSettingsProps } from "../../core/module-host";
+import type { ModuleMailboxInboxSwitchProps } from "../../core/module-host";
+import type { MailSettingsProps } from "../../lib/mail";
 import { useEffect, useId, useRef, useState } from "react";
-import { managerHeaderFor, sameManager, useChosenManager } from "../../lib/manager-choice";
+import { currentAssistant, ownedAssistant, type ScopedAssistantClient } from "../../lib/scoped-assistant-api";
+import { useScopedAssistant } from "../../views/settings/integrations/useScopedAssistant";
 import { clientIDError, EMPTY_MAIL_FORM, MAIL_KINDS, mailAccountLine, mailCodeGuide, mailErrors, mailProviderBadge, mailRequest, signsInOnPhone, type MailForm, type MicrosoftConfig } from "./account-form";
 import { mailSummary, type MailAccount } from "../../lib/agent-settings";
 import { t } from "../../i18n";
 import { ExternalSourceSettingsEntry } from "../../features/external-sources/ExternalSourceSettingsEntry";
 import { api, enc, errorText } from "../../lib/api";
-import { listConnectors, setConnector, type HubConnector } from "../../lib/connectors";
+import { connectorOf, listConnectors, setConnector, type HubConnector } from "../../lib/connectors";
 import { Button, copyText, cx, Dialog, IconButton, Loading, Spinner, toast } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { Group, Pill, RowConfirm, Switch } from "../../views/settings/SettingsParts";
 
-export function Mail({ hideInboxSwitch = false, manager, reloadKey, onHasAccounts }: ModuleMailboxSettingsProps = {}) {
+export function Mail(props: MailSettingsProps = {}) {
+  const { manager } = props;
+  const { client } = useScopedAssistant(manager ? ownedAssistant(manager) : currentAssistant, "service", "mail");
+  return <MailAccounts key={client.key} {...props} client={client} />;
+}
+
+function MailAccounts({
+  hideInboxSwitch = false,
+  hideExternalSources = false,
+  hideAddInHeader = false,
+  groupTitle,
+  addOpen,
+  onAddOpenChange,
+  onAccountsChange,
+  manager,
+  reloadKey,
+  onHasAccounts,
+  client,
+}: MailSettingsProps & { client: ScopedAssistantClient }) {
   const [accounts, setAccounts] = useState<MailAccount[] | null>(null);
   const [error, setError] = useState("");
-  const [adding, setAdding] = useState(false);
+  const [uncontrolledAdding, setUncontrolledAdding] = useState(false);
   const [confirm, setConfirm] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
+
+  const adding = addOpen !== undefined ? addOpen : uncontrolledAdding;
+  const setAdding = (next: boolean) => {
+    if (addOpen === undefined) setUncontrolledAdding(next);
+    onAddOpenChange?.(next);
+  };
 
   const read = useRef(0);
   const load = async () => {
     const n = ++read.current;
     try {
-      const r = await api<{ accounts: MailAccount[] }>("/mail/accounts");
+      const r = await client.request<{ accounts: MailAccount[] }>("/mail/accounts");
       if (n === read.current) {
         setAccounts(r.accounts ?? []);
         setError("");
@@ -31,13 +57,17 @@ export function Mail({ hideInboxSwitch = false, manager, reloadKey, onHasAccount
       if (n === read.current) setError(errorText(e));
     }
   };
-  useEffect(() => void load(), [reloadKey]);
+  useEffect(() => {
+    void load();
+    return () => { read.current++; };
+  }, [client, reloadKey]);
   useEffect(() => onHasAccounts?.(!!accounts?.length), [accounts, onHasAccounts]);
+  useEffect(() => onAccountsChange?.({ accounts, error }), [accounts, error, onAccountsChange]);
 
   const remove = async (a: MailAccount) => {
     setDeleting(a.id);
     try {
-      await api(`/mail/accounts/${enc(a.id)}`, { method: "DELETE" });
+      await client.request(`/mail/accounts/${enc(a.id)}`, { method: "DELETE" });
       toast(t("settings-connectors.mail_deleted", { email: a.email }), "ok");
       setConfirm(null);
       await load();
@@ -48,21 +78,25 @@ export function Mail({ hideInboxSwitch = false, manager, reloadKey, onHasAccount
     }
   };
 
+  const resolvedTitle = groupTitle !== undefined
+    ? (groupTitle || undefined)
+    : (
+      <span className="flex items-center gap-2">
+        {t("settings-connectors.mail")}
+        {accounts && <span className="font-normal">{mailSummary(accounts)}</span>}
+      </span>
+    );
+
   return (
     <>
       <Group
         anchor="mail"
-        title={
-          <span className="flex items-center gap-2">
-            {t("settings-connectors.mail")}
-            {accounts && <span className="font-normal">{mailSummary(accounts)}</span>}
-          </span>
-        }
-        right={
+        title={resolvedTitle}
+        right={hideAddInHeader ? undefined : (
           <Button tone="quiet" icon="plus" onClick={() => setAdding(true)} className="-mb-1 h-7">
             {t("settings-connectors.add_mail")}
           </Button>
-        }
+        )}
         footer={t("settings-connectors.mail_footer")}
       >
         {!accounts && !error && (
@@ -99,9 +133,10 @@ export function Mail({ hideInboxSwitch = false, manager, reloadKey, onHasAccount
         ))}
         {!hideInboxSwitch && accounts && accounts.length > 0 && <MailInboxSwitch manager={manager} />}
       </Group>
-      {!!accounts?.length && <ExternalSourceSettingsEntry provider="mail" manager={manager}
+      {!hideExternalSources && !!accounts?.length && <ExternalSourceSettingsEntry provider="mail" manager={manager}
         accounts={accounts.map((account) => ({ channel: account.id, name: account.email }))} />}
       <AddMail
+        client={client}
         open={adding}
         onClose={() => setAdding(false)}
         onAdded={(email) => {
@@ -117,25 +152,24 @@ export function Mail({ hideInboxSwitch = false, manager, reloadKey, onHasAccount
 /** Mail's Add to Inbox (#5307): the same switch as Settings › Inbox Sources' mail page; off, no account's mail comes into
  *  the Inbox (search, replies and the knowledge base go on). Only a hub that has the switch lists it (`inbox`). */
 export function MailInboxSwitch({ manager, grouped }: ModuleMailboxInboxSwitchProps = {}) {
-  const picked = useChosenManager();
+  const { client } = useScopedAssistant(manager ? ownedAssistant(manager) : currentAssistant, "connector", "mail");
   const [mail, setMail] = useState<HubConnector | null>(null);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     let alive = true;
-    const owner = manager ?? managerHeaderFor("/connectors/mail") ?? picked ?? undefined;
     setMail(null);
-    listConnectors(true).then(
-      (list) => alive && setMail(list.find((c) => c.id === "mail" && sameManager(c.manager, owner)) ?? null),
+    listConnectors(true, client).then(
+      (list) => alive && setMail(connectorOf(list, "mail", client.managerId) ?? null),
       () => {}, // an older hub, or none to say: no switch
     );
     return () => void (alive = false);
-  }, [manager, picked]);
+  }, [client]);
   if (mail?.inbox == null) return null;
   const title = t("settings-hubconnector.to_inbox");
   const change = async (v: boolean) => {
     setBusy(true);
     try {
-      const c = await setConnector("mail", { inbox: v }, mail.manager);
+      const c = await setConnector("mail", { inbox: v }, mail.manager, client);
       setMail((current) => current === mail ? { ...mail, inbox: c.inbox ?? v } : current);
     } catch (e) {
       toast(t("settings-connectors.mail_inbox_failed", { error: errorText(e) }), "error");
@@ -157,7 +191,7 @@ const fieldClass = "h-9 w-full rounded-control bg-field px-3 text-[13px] text-in
 
 // "Add mail account" (iOS AddMailAccountView): Lark or any IMAP server with a password / app password; the hub logs in to IMAP and SMTP
 // before it saves, so a wrong password comes back as an error here and nothing is stored.
-function AddMail({ open, onClose, onAdded }: { open: boolean; onClose: () => void; onAdded: (email: string) => void }) {
+function AddMail({ open, onClose, onAdded, client }: { client: ScopedAssistantClient; open: boolean; onClose: () => void; onAdded: (email: string) => void }) {
   const [f, setF] = useState<MailForm>(EMPTY_MAIL_FORM);
   const [tried, setTried] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -171,11 +205,11 @@ function AddMail({ open, onClose, onAdded }: { open: boolean; onClose: () => voi
       setF(EMPTY_MAIL_FORM);
       setTried(false);
       setError("");
-      api<{ configured: boolean }>("/mail/oauth/google/config")
+      client.request<{ configured: boolean }>("/mail/oauth/google/config")
         .then((r) => setGoogleSignIn(r.configured !== false))
         .catch(() => setGoogleSignIn(true));
     }
-  }, [open]);
+  }, [client, open]);
 
   const gmailAppPassword = f.kind === "gmail" && !googleSignIn;
   const errors = mailErrors(f, gmailAppPassword);
@@ -190,7 +224,7 @@ function AddMail({ open, onClose, onAdded }: { open: boolean; onClose: () => voi
     setBusy(true);
     setError("");
     try {
-      await api("/mail/accounts", { method: "POST", json: req });
+      await client.request("/mail/accounts", { method: "POST", json: req });
       onAdded(req.email);
     } catch (e) {
       setError(errorText(e));
@@ -248,7 +282,7 @@ function AddMail({ open, onClose, onAdded }: { open: boolean; onClose: () => voi
               disabled={busy}
               onClick={() => (setF((x) => ({ ...x, kind: k.k })), setTried(false), setError(""))}
               className={cx(
-                "flex h-7 flex-1 items-center justify-center whitespace-nowrap rounded-[7px] px-2.5 text-[12.5px] transition-[background-color,color] duration-150",
+                "flex h-7 flex-1 items-center justify-center whitespace-nowrap rounded-[6px] px-2.5 text-[12.5px] transition-[background-color,color] duration-150",
                 f.kind === k.k ? "bg-surface font-medium text-ink shadow-btn" : "text-ink-3 hover:text-ink-2",
               )}
             >
@@ -257,12 +291,16 @@ function AddMail({ open, onClose, onAdded }: { open: boolean; onClose: () => voi
           ))}
         </div>
 
+        <p data-initial-sync-scope="mail" className="rounded-control bg-inset px-3 py-2.5 text-xs leading-relaxed text-ink-2 shadow-hairline">
+          {t("settings-connectors.mail_initial_sync")}
+        </p>
+
         {f.kind === "gmail" && !gmailAppPassword ? (
           <Note title={t("settings-connectors.gmail_title")} body={t("settings-connectors.gmail_body")} />
         ) : f.kind === "outlook" ? (
           <>
             <Note title={t("settings-connectors.outlook_title")} body={t("settings-connectors.outlook_body")} />
-            <OutlookClient />
+            <OutlookClient client={client} />
           </>
         ) : (
           <form
@@ -329,7 +367,8 @@ const OUTLOOK_STEPS = [1, 2, 3, 4, 5, 6].map((n) => `settings-connectors.outlook
  * signs in with. Once the hub has one this says so (and where it came from) with "Change"; else the steps, the callback to
  * register and the field. The sign-in itself stays on the phone.
  */
-export function OutlookClient() {
+export function OutlookClient({ client }: { client?: ScopedAssistantClient } = {}) {
+  const request = client?.request ?? api;
   const [config, setConfig] = useState<MicrosoftConfig | null>(null);
   const [failed, setFailed] = useState("");
   const [editing, setEditing] = useState(false);
@@ -339,8 +378,8 @@ export function OutlookClient() {
   const [error, setError] = useState("");
   const problemId = useId();
   useEffect(() => {
-    api<MicrosoftConfig>("/mail/oauth/microsoft/config").then(setConfig, (e) => setFailed(errorText(e)));
-  }, []);
+    request<MicrosoftConfig>("/mail/oauth/microsoft/config").then(setConfig, (e) => setFailed(errorText(e)));
+  }, [request]);
 
   const problem = tried ? clientIDError(id) : "";
   const save = async () => {
@@ -349,7 +388,7 @@ export function OutlookClient() {
     setBusy(true);
     setError("");
     try {
-      const c = await api<MicrosoftConfig>("/mail/oauth/microsoft/config", { method: "PUT", json: { client_id: id.trim() } });
+      const c = await request<MicrosoftConfig>("/mail/oauth/microsoft/config", { method: "PUT", json: { client_id: id.trim() } });
       setConfig(c);
       setEditing(false);
       toast(t("settings-connectors.client_id_saved"), "ok");

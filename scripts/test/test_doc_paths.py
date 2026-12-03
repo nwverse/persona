@@ -73,6 +73,8 @@ GENERATED = {
     "apple/PersonaSiriCalls.entitlements",  # written by xcodegen with app.siri_calls on (apple/siri-calls.yml), git-ignored
     "apple/Persona.xcodeproj",
     "android/app/build/outputs/apk/debug/app-debug.apk",
+    "android/spacepro/build/outputs/apk/debug/spacepro-debug.apk",
+    "android/spacepro/build/outputs/apk/release/spacepro-release-unsigned.apk",
     "android/local.properties",  # each machine's own SDK location (sdk.dir), git-ignored
     "web/dist",
     "web/public/pake/THIRD_PARTY_NOTICES.txt",  # written by web/scripts/build-pake.mjs (THIRD_PARTY_NOTICES.md)
@@ -127,7 +129,7 @@ TABLE_DELIMITER = re.compile(r"^\s*\|?(?:\s*:?-+:?\s*\|)+(?:\s*:?-+:?)?\s*$")
 HEADING_LINE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 LIST_ITEM = re.compile(r"^\s*(?:[-*+]|\d+\.)\s")
 
-# The files whose "## Docs index" section is the index: CLAUDE.md now, docs/README.md once it moves (#10613).
+# The files whose "## Docs index" section is the index: CLAUDE.md and docs/README.md; the maintained index lives in the latter (#18166).
 INDEX_HOMES = ("CLAUDE.md", "docs/README.md")
 
 # <!-- moved-from: <old doc> --> or <!-- moved-from: <old doc> "<H2 that moved whole>" -->, on a line of its own.

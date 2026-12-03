@@ -81,7 +81,7 @@ func TestGoldenSessionTitle(t *testing.T) {
 	f.replies = []string{"改个名字", "修复 | 搜索框和顶栏重叠"}
 	s := newTestService(t, f)
 	started := time.Date(2026, 11, 1, 2, 0, 0, 0, time.UTC)
-	if got, _ := s.makeTitle(context.Background(), started, "搜索的时候搜索框和顶栏叠在一起了", "是两个组件一起用导致的。", ""); got != "1101 | 修复 | 搜索框和顶栏重叠" {
+	if got, _, _ := s.makeTitle(context.Background(), started, titleInputForTest("搜索的时候搜索框和顶栏叠在一起了", "是两个组件一起用导致的。", "")); got != "1101 | 修复 | 搜索框和顶栏重叠" {
 		t.Fatalf("%q", got)
 	}
 	c := f.modelCalls()
@@ -100,7 +100,7 @@ func TestGoldenSessionTitleHinted(t *testing.T) {
 	f.replies = []string{"探索 | 连通性测试"}
 	s := newTestService(t, f)
 	started := time.Date(2026, 11, 1, 2, 0, 0, 0, time.UTC)
-	if got, _ := s.makeTitle(context.Background(), started, "ping", "连通正常，已经在群里回复了。", "/agent · 示例群 · ping"); got != "1101 | 探索 | 连通性测试" {
+	if got, _, _ := s.makeTitle(context.Background(), started, titleInputForTest("ping", "连通正常，已经在群里回复了。", "/agent · 示例群 · ping")); got != "1101 | 探索 | 连通性测试" {
 		t.Fatalf("%q", got)
 	}
 	golden(t, "session_title.user_hinted", f.modelCalls()[0].User)
@@ -148,6 +148,9 @@ func TestGoldenTaskPrompt(t *testing.T) {
 		{"interval_inbox_worthy", Task{Title: "价格监控", Prompt: "看看我关注的商品有没有降价", Repeat: repeatInterval, EveryMinutes: 30, Push: pushAsked, Inbox: inboxWorthy}, 0, false, false, false},
 		{"daily_inbox_every", Task{Title: "早报", Prompt: "给我今天的早报", Repeat: repeatDaily, Time: "09:00", Inbox: inboxEvery}, 0, false, false, false},
 		{"daily_continued_push_asked", Task{Title: "日报", Prompt: "有要紧的事才告诉我", Repeat: repeatDaily, Push: pushAsked}, 0, false, true, true},
+		// A run that may end as nothing to report (#20495): told when, and for an asked task instead of "say a short line".
+		{"interval_quiet", Task{Title: "看 CI", Prompt: "看看 main 的 CI，只在失败时告诉我", Repeat: repeatInterval, EveryMinutes: 30, quietOK: true}, 0, false, false, true},
+		{"interval_push_asked_quiet", Task{Title: "新邮件", Prompt: "看看邮箱有没有新邮件，有就告诉我", Repeat: repeatInterval, EveryMinutes: 5, Push: pushAsked, quietOK: true}, 0, false, false, false},
 	} {
 		golden(t, "task_prompt."+c.name, taskPrompt(c.task, due, due.Add(c.late), loc, c.manual, c.kb, c.continued))
 	}
@@ -246,6 +249,16 @@ func TestGoldenTodoThreadReply(t *testing.T) {
 	golden(t, "bot_message.topic", prompts.RenderBotMessage(in))
 }
 
+func TestGoldenUnboundTopicMessage(t *testing.T) {
+	for _, locale := range []string{"en", "zh-Hans", "ja"} {
+		in := prompts.BotMessage{Persona: true, Topic: true, UnboundTopic: true,
+			Language: answerLanguage(locale), Text: "Review the seed order"}
+		golden(t, "bot_message.answer_only."+locale, prompts.RenderBotMessage(in))
+		in.TopicMessageID = "om_example"
+		golden(t, "bot_message.main_decides."+locale, prompts.RenderBotMessage(in))
+	}
+}
+
 func TestGoldenStandingActions(t *testing.T) {
 	golden(t, "standing_actions.system", prompts.RenderStandingActions())
 	golden(t, "standing_actions.input", prompts.RenderStandingActionsInput(prompts.StandingActionsInput{
@@ -255,20 +268,28 @@ func TestGoldenStandingActions(t *testing.T) {
 }
 
 // What the main conversation gets for the owner's "@bot /read …" in a Lark group (bot/read_group, #11803): in each
-// language, in a topic, and with no words after the command.
+// language, in a topic, and with no words after the command; the answer held for the owner (#14437), and with the
+// read_group_direct switch posted straight into the group.
 func TestGoldenBotReadGroup(t *testing.T) {
 	// The prompt as the lark module fills it for a /read (its read.go; readPrompt checks it is these).
-	readPrompt := func(owner, lang, chat, message, thread, task string) prompts.BotReadGroup {
+	readPrompt := func(owner, lang, chat, message, thread, task string, direct bool) prompts.BotReadGroup {
 		return prompts.BotReadGroup{Owner: owner, Language: lang, ChatID: chat, MessageID: message, ThreadID: thread, Task: task,
-			Dir: "~/.persona/lark-read/" + message, Default: 40, Most: 500, FileMB: 50, TotalMB: 200, Images: 20}
+			Dir: "~/.persona/lark-read/" + message, Default: 40, Most: 500, FileMB: 50, TotalMB: 200, Images: 20,
+			Minutes: 20, Calls: 40, Direct: direct}
 	}
-	in := readPrompt("示例用户", "", "oc_example", "om_example", "", "看下这几条告警是不是同一个原因")
-	golden(t, "bot_read_group", prompts.RenderBotReadGroup(in))
-	in.Language, in.Owner, in.Task = "English", "Example User", "Are these alerts the same cause?"
-	golden(t, "bot_read_group.en", prompts.RenderBotReadGroup(in))
-	in.Language, in.Owner, in.Task = "日本語", "サンプルユーザー", "これらのアラートは同じ原因ですか"
-	golden(t, "bot_read_group.ja", prompts.RenderBotReadGroup(in))
-	in = readPrompt("", "", "oc_example", "om_example", "omt_example", "")
+	for _, direct := range []bool{false, true} {
+		suffix := ""
+		if direct {
+			suffix = ".direct"
+		}
+		in := readPrompt("示例用户", "", "oc_example", "om_example", "", "看下这几条告警是不是同一个原因", direct)
+		golden(t, "bot_read_group"+suffix, prompts.RenderBotReadGroup(in))
+		in.Language, in.Owner, in.Task = "English", "Example User", "Are these alerts the same cause?"
+		golden(t, "bot_read_group"+suffix+".en", prompts.RenderBotReadGroup(in))
+		in.Language, in.Owner, in.Task = "日本語", "サンプルユーザー", "これらのアラートは同じ原因ですか"
+		golden(t, "bot_read_group"+suffix+".ja", prompts.RenderBotReadGroup(in))
+	}
+	in := readPrompt("", "", "oc_example", "om_example", "omt_example", "", false)
 	golden(t, "bot_read_group.topic_no_task", prompts.RenderBotReadGroup(in))
 }
 

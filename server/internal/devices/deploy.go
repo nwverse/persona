@@ -1,23 +1,28 @@
 package devices
 
 import (
+	"cmp"
 	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
@@ -58,13 +63,16 @@ func remoteTarget(cfg MachineConfig, info proto.NodeInfo, bin string) string {
 	return defaultRemoteBin
 }
 
-// gzipPipe is r gzipped as it is read, for an ssh's stdin. The caller closes it once ssh is done: exec copies a
-// non-*os.File Stdin in its own goroutine and never closes it, so once ssh exits early (auth failure, connect timeout,
-// the remote script failing, ctx done) nothing reads it, and the gzip writer would block for good (#2377). Closing it
-// makes that Write fail with io.ErrClosedPipe so it returns.
-func gzipPipe(r io.Reader) *io.PipeReader {
+// gzipPipe is r gzipped as it is read, for an ssh's stdin. The returned cleanup closes the pipe and waits for the
+// writer goroutine to return: exec copies a non-*os.File Stdin in its own goroutine and never closes it, so once ssh
+// exits early (auth failure, connect timeout, the remote script failing, ctx done) nothing reads it, and the gzip
+// writer would block for good (#2377). Closing it makes that Write fail with io.ErrClosedPipe so it returns before the
+// caller closes r.
+func gzipPipe(r io.Reader) (*io.PipeReader, func()) {
 	pr, pw := io.Pipe()
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		zw, _ := gzip.NewWriterLevel(pw, gzip.BestSpeed)
 		_, err := io.Copy(zw, r)
 		if err == nil {
@@ -72,7 +80,96 @@ func gzipPipe(r io.Reader) *io.PipeReader {
 		}
 		pw.CloseWithError(err)
 	}()
-	return pr
+	return pr, func() {
+		_ = pr.Close()
+		<-done
+	}
+}
+
+// validateSSHHost rejects hosts that could be parsed as ssh options, ssh:// URIs, or inject shell/ProxyCommand
+// characters across OpenSSH versions (including CVE-2023-51385).
+func validateSSHHost(host string) error {
+	if host == "" {
+		return errors.New("empty ssh host")
+	}
+	const badChars = "/`$;|&'\"\\()<>*?"
+	for _, r := range host {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || strings.ContainsRune(badChars, r) {
+			return fmt.Errorf("invalid ssh host %q: contains forbidden character", host)
+		}
+	}
+	hostPart := host
+	if user, rest, hasAt := strings.Cut(host, "@"); hasAt {
+		if user == "" || rest == "" || strings.ContainsRune(rest, '@') {
+			return fmt.Errorf("invalid ssh host %q: malformed user@host", host)
+		}
+		if strings.HasPrefix(user, "-") || strings.ContainsRune(user, '%') {
+			return fmt.Errorf("invalid ssh host %q: invalid username", host)
+		}
+		hostPart = rest
+	}
+	if strings.HasPrefix(hostPart, "-") {
+		return fmt.Errorf("invalid ssh host %q: must not start with '-'", host)
+	}
+	if strings.HasPrefix(hostPart, "[") || strings.HasSuffix(hostPart, "]") {
+		if !strings.HasPrefix(hostPart, "[") || !strings.HasSuffix(hostPart, "]") {
+			return fmt.Errorf("invalid ssh host %q: unmatched bracket", host)
+		}
+		inner := hostPart[1 : len(hostPart)-1]
+		if strings.ContainsAny(inner, "[]") || !validIPv6Literal(inner) {
+			return fmt.Errorf("invalid ssh host %q: invalid bracketed IPv6 host", host)
+		}
+		return nil
+	}
+	if strings.ContainsAny(hostPart, "[]") {
+		return fmt.Errorf("invalid ssh host %q: unexpected bracket", host)
+	}
+	if strings.ContainsRune(hostPart, '%') && !validIPv6Literal(hostPart) {
+		return fmt.Errorf("invalid ssh host %q: forbidden '%%' outside IPv6 zone", host)
+	}
+	return nil
+}
+
+func validIPv6Literal(s string) bool {
+	addr, err := netip.ParseAddr(s)
+	if err != nil || !addr.Is6() {
+		return false
+	}
+	if z := addr.Zone(); z != "" {
+		if strings.HasPrefix(z, "-") {
+			return false
+		}
+		for _, r := range z {
+			if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// validateRemotePath rejects empty, option-like, directory-like, or multi-line/control remote binary paths
+// (anyShellQuote requires one line because csh rejects newlines inside quotes, and remoteTarget may come from
+// node-reported NodeInfo.Executable).
+func validateRemotePath(remote string) error {
+	if remote == "" {
+		return errors.New("empty remote target path")
+	}
+	if strings.HasPrefix(remote, "-") {
+		return fmt.Errorf("invalid remote target path %q: must not start with '-'", remote)
+	}
+	if strings.HasSuffix(remote, "/") {
+		return fmt.Errorf("invalid remote target path %q: must name a file", remote)
+	}
+	for _, r := range remote {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			return fmt.Errorf("invalid remote target path %q: contains control character", remote)
+		}
+	}
+	if base := path.Base(remote); base == "." || base == ".." {
+		return fmt.Errorf("invalid remote target path %q: invalid file name %q", remote, base)
+	}
+	return nil
 }
 
 // errFallbackOnRedeploy: an update the manager makes by itself found a fallback build (the newest release, another
@@ -124,7 +221,7 @@ func (m *Machine) waitDeploy(ctx context.Context, run *deployRun) error {
 
 // beginDeployLocked starts one outcome wait for every caller that joins this deployment.
 func (m *Machine) beginDeployLocked(phase string) *deployRun {
-	m.deploying, m.deployErr, m.deployPhase = true, "", phase
+	m.deploying, m.deployErr, m.deployFailedInstance, m.deployPhase = true, "", "", phase
 	m.deploySource, m.deployVersion = "", ""
 	m.deployRun = &deployRun{done: make(chan struct{})}
 	return m.deployRun
@@ -174,15 +271,25 @@ func (m *Machine) startDeployOf(auto bool) (*deployRun, error) {
 		return nil, blocked
 	}
 	// The build for its platform and kind of program (packages.go): looked up afresh, a release's manifest at most.
-	lookup, cancel := context.WithTimeout(m.d.deployContext(), packageLookup)
-	pkg, err := m.d.nodePackageFor(lookup, info.OS, info.Arch, info.Program)
-	cancel()
+	// lookupShared enforces packageLookup internally so a site timeout still runs offline fallbacks and caches backoff.
+	pkg, err := m.d.nodePackageForInfo(m.d.deployContext(), info)
 	m.d.changed() // what the machine should run may be another build now
 	if err != nil {
 		return nil, err
 	}
-	if auto && pkg.Fallback {
-		return nil, errFallbackOnRedeploy
+	if auto {
+		cfg := m.d.config()
+		if !cfg.AutoUpdateNodes {
+			return nil, errAutoNodeUpdatesDisabled
+		}
+		if pkg.Fallback || pkg.Version != cfg.HubVersion {
+			return nil, errFallbackOnRedeploy
+		}
+	}
+	// A temporary local node takes the manager's build when spawned. For a
+	// resident, never put a stand-in release into a shared local executable.
+	if m.cfg.Kind == "local" && (pkg.Fallback || pkg.Version != m.d.hubVersion()) {
+		return nil, i18n.Err("hub-machine.deploy_local")
 	}
 	if linked {
 		return m.startRPCDeploymentRun(pkg, nil)
@@ -192,6 +299,10 @@ func (m *Machine) startDeployOf(auto bool) (*deployRun, error) {
 		run := m.deployRun
 		m.mu.Unlock()
 		return run, nil
+	}
+	var prevInstance proto.NodeInstanceID
+	if m.info.Instance.Valid() {
+		prevInstance = m.info.Instance.ID
 	}
 	run := m.beginDeployLocked("transferring")
 	m.mu.Unlock()
@@ -210,6 +321,7 @@ func (m *Machine) startDeployOf(auto bool) (*deployRun, error) {
 		m.endDeployLocked(err)
 		if err != nil {
 			m.deployErr = err.Error()
+			m.deployFailedInstance = prevInstance
 		}
 		m.mu.Unlock()
 		if err != nil {
@@ -217,7 +329,7 @@ func (m *Machine) startDeployOf(auto bool) (*deployRun, error) {
 		} else {
 			m.d.logf("[%s] deployed build %s", m.cfg.ID, target)
 		}
-		m.saveDeployOutcome(ctx, target, err)
+		m.saveDeployOutcome(ctx, target, prevInstance, err)
 		m.d.changed()
 	}()
 	return run, nil
@@ -228,10 +340,10 @@ func (m *Machine) startDeployOf(auto bool) (*deployRun, error) {
 // machine uid, so nothing is replaced and the owner updates the binary the wrapper runs.
 const deployExitWrapper = 5
 
-// deployScript is the remote command that installs the gzipped binary on stdin as bin and stops a resident node so
-// launchd restarts it. The staged binary must run `version` before it can replace the installed one or stop the node.
+// deployScript installs the gzipped binary on stdin as bin and asks a
+// legacy resident service using it to reload once idle.
+// The staged binary must run `version` before it can replace the installed one.
 // An installed file that is a script is never replaced (deployExitWrapper); one that is replaced is kept as bin.prev.
-// The pkill pattern is written so it does not match this ssh session's own command line.
 // personaNode: the binary is persona-node, which never replaces a file that is not persona-node already (a personad,
 // which may run a hub or a manager too, put there since the node said what it runs). The file says which it is in
 // node-update-check; a build that does not say is personad.
@@ -245,19 +357,46 @@ func deployScript(bin string, personaNode bool) string {
 		keep = `if [ -e "$b" ] && ! "$b" node-update-check 2>/dev/null | grep -q '"program":"persona-node"'; then rm -f "$b.new"; ` +
 			`echo "$b is personad, which may run a hub or a manager too: not replacing it with persona-node" >&2; exit 3; fi; `
 	}
-	return posixCommand("set -e; b=" + target + `; mkdir -p "$(dirname "$b")"; gzip -dc > "$b.new"; chmod 755 "$b.new"; ` + keep +
+	legacy := shellQuote(compat.DaemonBinary)
+	return posixCommand("set -e; b=" + target + `; mkdir -p -- "$(dirname -- "$b")"; d=$(cd -P -- "$(dirname -- "$b")" && pwd); b="$d/${b##*/}"; ` +
+		`if [ -L "$b" ]; then case "${b##*/}:$(readlink "$b")" in ` + legacy + `:personad|` + legacy + `:"$d/personad") b="$d/personad";; *) exit ` +
+		strconv.Itoa(deployExitWrapper) + `;; esac; fi; gzip -dc > "$b.new"; chmod 755 "$b.new"; ` + keep +
 		`if ! "$b.new" version >/dev/null; then rm -f "$b.new"; echo "$b failed its staged version check: keeping the current binary and node" >&2; exit 4; fi; ` +
 		`if [ -f "$b" ] && [ "$(head -c 2 "$b")" = '#!' ]; then rm -f "$b.new"; ` +
 		`echo "$b is a script, not personad: not replacing it (update the personad it runs instead)" >&2; exit ` + strconv.Itoa(deployExitWrapper) + `; fi; ` +
 		`if [ -f "$b" ]; then ln -f "$b" "$b.prev" 2>/dev/null || cp -p "$b" "$b.prev"; fi; ` +
-		`mv "$b.new" "$b"; pkill -f '` + residentNodePattern + `' || true`)
+		`mv "$b.new" "$b"; ` + reloadLegacyResident)
 }
 
-// residentNodePattern is what the deploy script's pkill -f looks for (an extended regular expression): a resident node's
-// command line, as persona-link's service runs it (`<data dir>/bin/personad node --attach`, or bin/persona-node on a
-// device), or an older installed service whose executable still has its original name.
-// The brackets keep it from matching the remote command itself, whose text contains the pattern.
-const residentNodePattern = compat.ResidentNodePattern
+// Capable nodes use update RPC directly. Older installations check their
+// managed services and signal only the main process using the replaced image.
+// Must remain a single line because deployScript wraps it with anyShellQuote
+// and csh/tcsh reject newlines inside quotes.
+const reloadLegacyResident = `if [ -d /proc ] && command -v systemctl >/dev/null; then ` +
+	`for unit in personad-node.service persona-node.service ` + compat.HubService + `-node.service; do ` +
+	`pid=$(systemctl --user show --property=MainPID --value "$unit" 2>/dev/null) || continue; ` +
+	`case "$pid" in ''|*[!0-9]*) continue;; esac; ` +
+	`[ "$pid" -gt 1 ] || continue; ` +
+	`exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || continue; ` +
+	`[ "$exe" = "$b (deleted)" ] || continue; ` +
+	`awk '$1 == "SigCgt:" && $2 ~ /[13579bdf]$/ { ok=1 } END { exit !ok }' "/proc/$pid/status" 2>/dev/null || continue; ` +
+	`kill -HUP "$pid" 2>/dev/null || true; ` +
+	`break; ` +
+	`done; ` +
+	`elif command -v launchctl >/dev/null; then ` +
+	`for label in com.persona.node ` + compat.NodeLabel + `; do ` +
+	`job=$(launchctl print "gui/$(id -u)/$label" 2>/dev/null) || continue; ` +
+	`exe=$(printf '%s\n' "$job" | sed -n 's/^[[:space:]]*program = //p' | head -n 1); ` +
+	`[ -n "$exe" ] || continue; ` +
+	`exed=$(cd -P -- "$(dirname -- "$exe")" 2>/dev/null && pwd) && exep="$exed/${exe##*/}" || exep="$exe"; ` +
+	`[ "$exep" = "$b" ] || [ "$exe" = "$b" ] || { [ "$exep" = "$d/` + compat.DaemonBinary + `" ] && [ "$b" = "$d/personad" ]; } || { [ "$exe" = "$d/` + compat.DaemonBinary + `" ] && [ "$b" = "$d/personad" ]; } || continue; ` +
+	`pid=$(printf '%s\n' "$job" | sed -n 's/^[[:space:]]*pid = //p' | head -n 1); ` +
+	`case "$pid" in ''|*[!0-9]*) continue;; esac; ` +
+	`[ "$pid" -gt 1 ] || continue; ` +
+	`kill -HUP "$pid" 2>/dev/null || true; ` +
+	`break; ` +
+	`done; ` +
+	`fi`
 
 // shellQuote quotes s for a POSIX shell only (the script inside posixCommand); a remote command goes through
 // anyShellQuote.
@@ -277,31 +416,69 @@ func anyShellQuote(s string) string {
 	return "'" + strings.NewReplacer(`'`, `'\''`, `\`, `'\\'`, `!`, `'\!'`).Replace(s) + "'"
 }
 
-// deploy installs bin, the build target, on the machine and waits for its node to come back running it.
+// deployBaseline captures the node connection and process identity observed before a deploy starts, so post-deploy
+// verification never succeeds on the pre-deploy connection or an unreplaced resident process.
+type deployBaseline struct {
+	peer        *rpc.Peer
+	connectedAt time.Time
+	instance    proto.NodeInstanceID
+	version     string
+}
+
+func (m *Machine) deployBaseline() deployBaseline {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var inst proto.NodeInstanceID
+	if m.info.Instance.Valid() {
+		inst = m.info.Instance.ID
+	}
+	return deployBaseline{
+		peer:        m.peer,
+		connectedAt: m.connectedAt,
+		instance:    inst,
+		version:     m.info.Version,
+	}
+}
+
+// deploy installs bin, the build target, on the machine and waits for its new node process to come back running it.
+// Transfer is bounded by inactivity (deployTransferIdle) rather than a short total deadline so slow links that keep
+// moving bytes are not cut off, and post-deploy verification keeps its own deployWait budget.
 func (m *Machine) deploy(ctx context.Context, bin, target string) error {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute) // a slow link: about 8 MB gzipped
-	defer cancel()
+	base := m.deployBaseline()
 	m.mu.Lock()
 	via := m.via
 	m.mu.Unlock()
 	if via == "tailcat" { // no ssh to it now: the node takes the binary over tailcat itself
-		if err := m.deployTailcat(ctx, bin); err != nil {
+		uploadCtx, touch, stopUpload := newIdleContext(ctx, deployTransferIdle)
+		err := m.deployTailcat(uploadCtx, bin, touch)
+		timedOut := errors.Is(uploadCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+		stopUpload()
+		if err != nil {
+			if timedOut {
+				err = context.DeadlineExceeded
+			}
 			return explain(i18n.Err("devices-deploy.install_failed", i18n.Args{"err": err.Error()}), err)
 		}
 		// The node exits about a second after answering: reconnecting before that would land on the old one.
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(5 * time.Second):
+		case <-time.After(deployTailcatSettle):
 		}
-		return m.waitDeployed(ctx, target)
+		return m.waitDeployedFrom(ctx, target, base)
 	}
 	m.mu.Lock()
 	remote := remoteTarget(m.cfg, m.info, bin)
 	m.mu.Unlock()
+	if err := validateRemotePath(remote); err != nil {
+		return explain(i18n.Err("devices-deploy.install_failed", i18n.Args{"err": err.Error()}), err)
+	}
 	host := m.cfg.SSHHost
 	if host == "" {
 		host = m.cfg.ID
+	}
+	if err := validateSSHHost(host); err != nil {
+		return explain(i18n.Err("devices-deploy.install_failed", i18n.Args{"err": err.Error()}), err)
 	}
 	f, err := os.Open(bin)
 	if err != nil {
@@ -311,28 +488,43 @@ func (m *Machine) deploy(ctx context.Context, bin, target string) error {
 	// The guard keeps persona-node off a file that is not the device's own (a personad installed since the node said
 	// what it runs); the device's file takes either program.
 	guard := isPersonaNodeBuild(bin) && !update.IsDeviceFile(remote)
-	cmd := exec.CommandContext(ctx, "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host, deployScript(remote, guard))
-	pr := gzipPipe(f)
-	defer pr.Close()
-	cmd.Stdin = pr
+	uploadCtx, touch, stopUpload := newIdleContext(ctx, deployTransferIdle)
+	defer stopUpload()
+	cmd := exec.CommandContext(uploadCtx, "ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "--", host, deployScript(remote, guard))
+	pr, closePipe := gzipPipe(f)
+	defer closePipe()
+	cmd.Stdin = progressReader{r: pr, onProgress: touch}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) && exit.ExitCode() == deployExitWrapper {
 			return i18n.Err("devices-deploy.wrapper", i18n.Args{"path": remote})
 		}
-		msg := strings.TrimSpace(string(out))
-		if msg == "" {
-			msg = err.Error()
+		timedOut := errors.Is(uploadCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+		if timedOut {
+			err = context.DeadlineExceeded
 		}
-		return i18n.Err("devices-deploy.install_failed", i18n.Args{"err": msg})
+		msg := strings.TrimSpace(string(out))
+		switch {
+		case msg == "":
+			msg = err.Error()
+		case timedOut && !strings.Contains(msg, err.Error()):
+			msg = msg + ": " + err.Error()
+		}
+		return explain(i18n.Err("devices-deploy.install_failed", i18n.Args{"err": msg}), err)
 	}
-	return m.waitDeployed(ctx, target)
+	stopUpload()
+	return m.waitDeployedFrom(ctx, target, base)
 }
 
-// deployWait bounds how long waitDeployed waits for the machine to come back (a variable for tests): the new node
+// deployWait bounds how long waitDeployed waits for the machine to come back (variables for tests): the new node
 // answers within a few seconds, a resident one waits for launchd's restart (ThrottleInterval 10 s), and over tailcat
-// the new node first brings its endpoint up again.
-var deployWait, deployPoll = 2 * time.Minute, 2 * time.Second
+// the new node first brings its endpoint up again. deployTransferIdle bounds upload stalls with no byte progress.
+var (
+	deployWait          = 2 * time.Minute
+	deployPoll          = 2 * time.Second
+	deployTransferIdle  = 2 * time.Minute
+	deployTailcatSettle = 5 * time.Second
+)
 
 // waitText is how long a wait was, in the owner's words.
 func waitText(l i18n.Lang, d time.Duration) string {
@@ -342,9 +534,46 @@ func waitText(l i18n.Lang, d time.Duration) string {
 	return i18n.T(l, "devices-deploy.seconds", i18n.Args{"count": int(d.Round(time.Second) / time.Second)})
 }
 
-// waitDeployed reconnects and waits for the machine to come back on the hub's build.
+// deployedReady reports whether a post-deploy connection proves a new process is up and running target.
+func deployedReady(target string, base deployBaseline, online bool, peer *rpc.Peer, connectedAt time.Time, info proto.NodeInfo) bool {
+	if !online || target == "" || info.Version == "" || info.Version != target {
+		return false
+	}
+	if base.peer != nil && (peer == nil || peer == base.peer) {
+		return false
+	}
+	if base.peer == nil && !base.connectedAt.IsZero() && !connectedAt.After(base.connectedAt) {
+		return false
+	}
+	if base.instance != "" {
+		if info.Instance.Valid() {
+			return info.Instance.ID != base.instance
+		}
+		// The pre-deploy node reported node_instance_v1; accept a replacement without Instance only when
+		// downgrading to an older build that does not announce node_instance_v1 and changed version.
+		return !nodeHas(info, nodeproto.NodeInstance) && info.Version != base.version
+	}
+	if base.version != "" && info.Version == base.version && !info.Instance.Valid() {
+		// Pre-deploy node had no node_instance_v1 and version did not change: a fresh SSH/tailcat
+		// connection alone could still be attached to the unreplaced resident process.
+		return false
+	}
+	return true
+}
+
+// waitDeployed reconnects and waits for a new node process to come back running target.
 func (m *Machine) waitDeployed(ctx context.Context, target string) error {
+	return m.waitDeployedFrom(ctx, target, m.deployBaseline())
+}
+
+func (m *Machine) waitDeployedFrom(ctx context.Context, target string, base deployBaseline) error {
 	start := time.Now()
+	m.mu.Lock()
+	alreadyReplaced := (base.peer != nil || !base.connectedAt.IsZero()) && deployedReady(target, base, m.online, m.peer, m.connectedAt, m.info)
+	m.mu.Unlock()
+	if alreadyReplaced {
+		return nil
+	}
 	m.reconnect()
 	deadline := start.Add(deployWait)
 	for time.Now().Before(deadline) {
@@ -354,19 +583,19 @@ func (m *Machine) waitDeployed(ctx context.Context, target string) error {
 		case <-time.After(deployPoll):
 		}
 		m.mu.Lock()
-		online, version := m.online, m.info.Version
+		ready := deployedReady(target, base, m.online, m.peer, m.connectedAt, m.info)
 		m.mu.Unlock()
-		if online && !buildDiffers(target, version) {
+		if ready {
 			return nil
 		}
 	}
 	m.mu.Lock()
-	online, version, why := m.online, m.info.Version, m.err
+	online, peer, connectedAt, info, why := m.online, m.peer, m.connectedAt, m.info, m.err
 	if m.dialErrAt.Before(start) {
 		why = "" // how the old connection ended (our own reconnect), not why the new node is not reached
 	}
 	m.mu.Unlock()
-	if online && !buildDiffers(target, version) {
+	if deployedReady(target, base, online, peer, connectedAt, info) {
 		return nil // came back just now
 	}
 	if !online {
@@ -378,7 +607,10 @@ func (m *Machine) waitDeployed(ctx context.Context, target string) error {
 		}
 		return i18n.Err("devices-deploy.not_back", i18n.Args{"wait": waitText(l, deployWait)})
 	}
-	return i18n.Err("devices-deploy.still_old", i18n.Args{"version": version})
+	if target != "" && info.Version == target {
+		return i18n.Err("devices-deploy.not_restarted", i18n.Args{"version": info.Version})
+	}
+	return i18n.Err("devices-deploy.still_old", i18n.Args{"version": cmp.Or(info.Version, "unknown")})
 }
 
 // updateNodes redeploys each connected machine whose node is not the hub's build, one at a time, and queues the
@@ -390,33 +622,29 @@ func (d *Devices) updateNodes(ctx context.Context) {
 	}
 	for _, m := range d.machinesNow() {
 		m.mu.Lock()
-		local, online, info := m.cfg.Kind == "local", m.online, m.info
-		offlineLinked := !m.online && m.rpcDeploymentLocked()
+		temporary := m.cfg.Kind == "local" && !m.residentUpdateLocked()
+		online, info := m.online, m.info
+		offlineLinked := !online && !temporary && m.rpcDeploymentLocked()
 		m.mu.Unlock()
+		if temporary || isMacBundleManaged(info) {
+			continue
+		}
 		if offlineLinked {
 			if err := m.queueOfflineNodeUpdate(ctx); err != nil {
 				d.logf("update: [%s] queue node update: %v", m.cfg.ID, err)
 			}
 			continue
 		}
-		if local || !online {
+		if !online || !buildDiffers(d.hubVersion(), info.Version) {
 			continue
 		}
-		// The build its platform resolves to (the hub's, or the newest release this manager drives); not known while
-		// the release site is away, and then left alone. A fallback build is offered, sent only on Redeploy.
-		pkg, known := d.resolvedPackageKnown(ctx, info)
-		if !known || !buildDiffers(pkg.Version, info.Version) {
-			continue
-		}
-		if pkg.Fallback {
-			d.logf("update: [%s] node %s is not build %s, a fallback (not the hub's version): sent only on Redeploy", m.cfg.ID, info.Version, pkg.Version)
-			continue
-		}
+		// An explicit package check must look beyond a cached fallback. A
+		// private publisher may have activated the exact build since then.
 		if err := m.startAutoDeploy(); err != nil {
 			d.logf("update: [%s] %v", m.cfg.ID, err)
 			continue
 		}
-		for i := 0; i < 500; i++ { // deploy gives up after 15 minutes
+		for i := 0; i < 500; i++ { // cap fleet serialization per machine so one slow update does not block the rest
 			m.mu.Lock()
 			busy := m.deploying
 			m.mu.Unlock()
@@ -448,8 +676,9 @@ func (m *Machine) updateOnConnect(ctx context.Context) {
 	}
 	m.mu.Lock()
 	online, deploying, info := m.online, m.deploying, m.info
+	temporary := m.cfg.Kind == "local" && !m.residentUpdateLocked()
 	m.mu.Unlock()
-	if m.cfg.Kind == "local" || m.d.hubVersion() == "" || !online || deploying {
+	if temporary || isMacBundleManaged(info) || m.d.hubVersion() == "" || !online || deploying {
 		return
 	}
 	if m.d.linkSwitchUnfinished(m.cfg.ID) { // nothing recorded: the next connection after the switch looks again
@@ -488,21 +717,26 @@ func (m *Machine) updateOnConnect(ctx context.Context) {
 	} else if err != nil {
 		m.d.logf("[%s] update: %v", m.cfg.ID, err)
 		// the reason stays on the machine's card, as a failed Redeploy's does
+		var prevInstance proto.NodeInstanceID
+		if info.Instance.Valid() {
+			prevInstance = info.Instance.ID
+		}
 		m.mu.Lock()
 		m.deployErr = err.Error()
+		m.deployFailedInstance = prevInstance
 		m.mu.Unlock()
 		m.d.changed()
-		m.saveDeployOutcome(ctx, version, err)
+		m.saveDeployOutcome(ctx, version, prevInstance, err)
 	}
 }
 
 // saveDeployOutcome keeps what came of a deploy over ssh or tailcat (the update protocol saves its own,
 // deploy_rpc.go), so updateOnConnect does not send a machine the same build again on every reconnect.
-func (m *Machine) saveDeployOutcome(ctx context.Context, target string, err error) {
+func (m *Machine) saveDeployOutcome(ctx context.Context, target string, prevInstance proto.NodeInstanceID, err error) {
 	if target == "" {
 		return
 	}
-	record := nodeDeployRecord{Target: target, State: "succeeded", At: time.Now().UTC()}
+	record := nodeDeployRecord{Target: target, State: "succeeded", At: time.Now().UTC(), PreviousInstance: prevInstance}
 	m.mu.Lock()
 	if m.deployVersion == target {
 		record.Source = m.deploySource

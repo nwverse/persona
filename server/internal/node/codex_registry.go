@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"os"
@@ -44,10 +45,14 @@ type codexRegistry struct {
 	liveEndpoints     map[string]string          // rollout id → resolved shared endpoint when held by a --listen app-server
 	liveCanQuit       map[string]bool            // rollout id → standalone CLI in a safe-quit terminal
 	stdioHomes        map[string]bool            // canonical home → a stdio app-server currently runs there
+	desktopHomes      map[string]bool            // canonical Codex home → desktop App process running
 	remoteDiags       map[string]codexRemoteDiag // resolved endpoint → last connection failure kind
 	byPane            map[string]string
 	byPanePID         map[string]int
+	byPanePIDStart    map[string]string
 	threads           map[string]codexSource
+	appThreadsGen     map[string]codexAppThreadsCursor // home → last codexAppDB snapshot registered into threads
+	desktopAsks       map[string]codexSource
 	remotes           map[string]*codexRemote
 	retries           map[string]codexRetry // server id -> attempts that did not connect (codex_backoff.go)
 	report            func(proto.CodexConfig)
@@ -138,6 +143,16 @@ func codexSourceID(home, raw, legacy string) string {
 	return "c0de-" + hex.EncodeToString(h[:16])
 }
 
+// matchesSourceID reports whether id is the source's registry key: the raw thread ID in the legacy home or an opaque key in other homes.
+func (r *codexRegistry) matchesSourceID(id string, src codexSource) bool {
+	if r == nil || src.thread == "" {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return codexSourceID(src.home, src.thread, r.config.LegacyHome) == id
+}
+
 func (n *Node) configureCodex(c proto.CodexConfig) {
 	if n.sessionScope != nil {
 		discovery := false
@@ -160,9 +175,11 @@ func (n *Node) configureCodex(c proto.CodexConfig) {
 	}
 	if c.LegacyHome != "" && len(r.threads) == 0 {
 		r.config.LegacyHome = canonicalCodexHome(c.LegacyHome, n.home)
+		r.appThreadsGen = nil
 	}
 	if r.config.LegacyHome == "" {
 		r.config.LegacyHome = canonicalCodexHome(firstNonEmpty(c.LegacyHome, n.codexHome()), n.home)
+		r.appThreadsGen = nil
 	}
 	for _, home := range append(c.Homes, n.codexHome()) {
 		p := canonicalCodexHome(home, n.home)
@@ -279,15 +296,39 @@ func (n *Node) registerCanonicalCodex(home, thread, path string) string {
 	if path == "" {
 		path = old.path
 	} else if old.path != "" && old.path != path {
-		// A process may still hold an older segment. Do not replace the current transcript with it.
+		// A process may still hold an older segment, or SQLite/remote metadata may still name a stale .jsonl
+		// path after Codex compressed it to .jsonl.zst. Never replace a live existing path with a missing or older one.
 		if previous, err := os.Stat(old.path); err == nil {
-			if next, err := os.Stat(path); err == nil && (previous.ModTime().After(next.ModTime()) || previous.ModTime().Equal(next.ModTime()) && old.path > path) {
+			if next, err := os.Stat(path); err == nil {
+				if previous.ModTime().After(next.ModTime()) || previous.ModTime().Equal(next.ModTime()) && old.path > path {
+					path = old.path
+				}
+			} else if errors.Is(err, os.ErrNotExist) {
 				path = old.path
 			}
 		}
 	}
 	r.threads[id] = codexSource{home, thread, path}
 	return id
+}
+
+// cacheCodexSourcePath updates a thread's cached rollout path when it still matches oldPath, so resolved
+// .jsonl.zst paths (or moved/deleted rollouts) are reused directly on subsequent 1s list passes without
+// clobbering concurrent updates from discoverCodex or registerCodex.
+func (n *Node) cacheCodexSourcePath(id, oldPath, newPath string) {
+	r := n.codices
+	if r == nil || oldPath == newPath {
+		return
+	}
+	if newPath != "" && !n.scopedTranscript(newPath) {
+		return
+	}
+	r.mu.Lock()
+	if cur, ok := r.threads[id]; ok && cur.path == oldPath {
+		cur.path = newPath
+		r.threads[id] = cur
+	}
+	r.mu.Unlock()
 }
 
 func (n *Node) codexSource(id string) (codexSource, bool) {
@@ -339,6 +380,7 @@ func (n *Node) discoverCodex() {
 	found := scan()
 	byPane := map[string]string{}
 	byPanePID := map[string]int{}
+	byPanePIDStart := map[string]string{}
 	for _, p := range found {
 		if n.herdrSessionBlocked(p.herdrSession) {
 			continue
@@ -370,12 +412,16 @@ func (n *Node) discoverCodex() {
 			}
 			if pidPane != "" {
 				byPanePID[pidPane] = p.pid
+				if start := procStartMarkOf(p.pid); start != "" {
+					byPanePIDStart[pidPane] = start
+				}
 			}
 		}
 	}
 	r.mu.Lock()
 	r.byPane = byPane
 	r.byPanePID = byPanePID
+	r.byPanePIDStart = byPanePIDStart
 	r.mu.Unlock()
 	claudeIDs := map[string]bool{}
 	for _, path := range n.globProjects("*", "*.jsonl") {
@@ -442,6 +488,7 @@ func (n *Node) discoverCodex() {
 	r.liveCanQuit = liveCanQuit
 	r.stdioHomes = stdioHomes
 	r.mu.Unlock()
+	desktopHomes := map[string]bool{}
 	for _, p := range found {
 		if n.herdrSessionBlocked(p.herdrSession) {
 			continue
@@ -449,6 +496,9 @@ func (n *Node) discoverCodex() {
 		home := canonicalCodexHome(firstNonEmpty(p.home, n.codexHome()), n.home)
 		if home == "" {
 			continue
+		}
+		if p.desktop {
+			desktopHomes[home] = true
 		}
 		r.mu.Lock()
 		if !slices.Contains(r.config.Homes, home) {
@@ -465,9 +515,16 @@ func (n *Node) discoverCodex() {
 		}
 		r.mu.Unlock()
 	}
+	r.mu.Lock()
+	r.desktopHomes = desktopHomes
+	r.mu.Unlock()
 	cfg := n.codexInventory()
 	// Existing official control sockets are discoverable without starting a daemon.
+	deadline := time.Now().Add(n.codexHomeListBudget())
 	for _, home := range cfg.Homes {
+		if !n.codexHomeReadable(home, deadline) {
+			continue
+		}
 		socket := filepath.Join(home, "app-server-control", "app-server-control.sock")
 		// 0.163's socket is an alias to one in a shared private directory (codexSocketPath).
 		if p, err := codexSocketPath(socket); err != nil {
@@ -648,6 +705,7 @@ type codexListPass struct {
 	real             map[string]string        // directory → realPath
 	stats            map[string]codexStat     // rollout path → os.Stat
 	desktop          map[string]bool          // Codex home → codexDesktopBusAvailable
+	desktopRun       map[string]bool          // Codex home → desktop App process or bus running
 	own              string                   // assistantProject, once ownSet
 	ownSet           bool
 	// runtimes is the runtime session each Codex thread is listed as (thread → session, runtimecodex.go): the list
@@ -661,6 +719,16 @@ type codexListPass struct {
 	apps map[string]*codexAppState
 	// looks is the missLook by Codex home that rolloutPathIn checks each thread with no rollout against.
 	looks map[string]*missLook
+	// titles is session_index.jsonl titles by Codex home, loaded once per pass instead of stat'ing per row.
+	titles map[string]map[string]string
+	// agentKinds maps a session id listed in this pass to its row's agent kind. Transcript lookup uses it to skip a TRAE
+	// probe for a row sessionListIn already knows belongs to another agent. Nil/untagged ids keep the probe.
+	agentKinds map[string]string
+	// liveClaudes holds a single liveClaudes() scan for the whole pass so decorateIn and claudeSessions
+	// do not re-glob and re-stat every sessions/<pid>.json for each row in the list (#19312).
+	liveClaudesSet bool
+	liveClaudes    []claudeProc
+	liveClaudeByID map[string]claudeProc
 }
 
 func (p *codexListPass) markHomeUnavailable(home string) {
@@ -692,7 +760,8 @@ type codexStat struct {
 
 func newCodexListPass() *codexListPass {
 	return &codexListPass{real: map[string]string{}, stats: map[string]codexStat{}, desktop: map[string]bool{},
-		paginated: map[string]map[string]codexAppThread{}, apps: map[string]*codexAppState{}, looks: map[string]*missLook{}}
+		desktopRun: map[string]bool{}, paginated: map[string]map[string]codexAppThread{}, apps: map[string]*codexAppState{},
+		looks: map[string]*missLook{}}
 }
 
 func (p *codexListPass) realPath(dir string) string {
@@ -738,10 +807,38 @@ func (p *codexListPass) desktopAvailable(home string) bool {
 	return codexDesktopQueueCLI(home) != ""
 }
 
+// desktopRunning reports whether the Codex App bus is live or discoverCodex saw a desktop App process for home.
+func (p *codexListPass) desktopRunning(n *Node, home string) bool {
+	if p.desktopAvailable(home) {
+		return true
+	}
+	if n == nil || n.codices == nil {
+		return false
+	}
+	if p != nil {
+		if run, ok := p.desktopRun[home]; ok {
+			return run
+		}
+	}
+	n.codices.mu.Lock()
+	run := n.codices.desktopHomes[canonicalCodexHome(home, n.home)]
+	n.codices.mu.Unlock()
+	if p != nil {
+		if p.desktopRun == nil {
+			p.desktopRun = map[string]bool{}
+		}
+		p.desktopRun[home] = run
+	}
+	return run
+}
+
 // appState is loadCodexAppState with each home's state looked up once per pass.
 func (p *codexListPass) appState(home string) *codexAppState {
 	if p == nil {
 		return loadCodexAppState(home)
+	}
+	if p.homeUnavailable(home) {
+		return nil
 	}
 	app, ok := p.apps[home]
 	if !ok {
@@ -791,6 +888,17 @@ func (p *codexListPass) paginatedThreadOf(src codexSource) (codexAppThread, bool
 	return t, ok
 }
 
+// knownNonTraexAgent reports whether this pass's list row for id is an agent other than TRAE, so a fresh cached
+// transcript path needs no TRAE database probe. A nil pass or an id the pass did not tag answers false and preserves
+// the probe, keeping every caller without list agent knowledge on the original lookup order.
+func (p *codexListPass) knownNonTraexAgent(id string) bool {
+	if p == nil || p.agentKinds == nil {
+		return false
+	}
+	kind := p.agentKinds[id]
+	return kind != "" && kind != traexAgent
+}
+
 func (p *codexListPass) assistantProject(n *Node) string {
 	if p == nil {
 		return n.assistantProject()
@@ -812,7 +920,10 @@ func (n *Node) lastCodexRow(id string) (proto.Session, bool) {
 }
 
 func (n *Node) codexSessions(seen map[string]bool) []proto.Session {
-	return n.codexSessionsIn(seen, newCodexListPass())
+	pass := newCodexListPass()
+	out := n.codexSessionsIn(seen, pass)
+	n.linkCodexSidesIn(out, pass)
+	return out
 }
 
 // codexSessionsIn lists the Codex threads as offline rows, looking up through pass (nil: each time).
@@ -857,11 +968,12 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 		parent, root string
 	}
 	var adopted []adoption
+	desktopAsks := map[string]codexSource{}
 	emitUnavailable := func(id string, src codexSource) {
 		if last, ok := previous[id]; ok && !seen[id] && !pass.runtimeOf(src.thread).live &&
 			(!n.agentFiltered("codex", src.path) || n.keptSessions()[id]) {
 			seen[id] = true
-			out = append(out, unavailableCodexRow(last))
+			out = append(out, n.unavailableCodexRow(last))
 			if pass.unavailable == nil {
 				pass.unavailable = make(map[string]bool)
 			}
@@ -895,10 +1007,11 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 		}
 		elsewhere := false
 		desktopViewOnly := false
+		ownerAmbiguous := false
 		if n.programRun(id, src, pass) {
 			continue
 		}
-		if codexThreadOrigin(src).guardian { // an approval review of a tool call, not an Agent (#5486), its rollout gone too (#8191)
+		if codexThreadOriginIn(src, pass).guardian { // an approval review of a tool call, not an Agent (#5486), its rollout gone too (#8191)
 			continue
 		}
 		if n.agentFiltered("codex", src.path) && !n.keptSessions()[id] { // another platform's runs (agentfilters.go)
@@ -981,7 +1094,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 			if c.spec.Name != "" {
 				s.AgentName = c.spec.Name
 			}
-			s.ParentThreadID = firstNonEmpty(t.parent, readCodexOrigin(src.path).parent)
+			s.ParentThreadID = firstNonEmpty(t.parent, readCodexOriginIn(src.path, pass).parent)
 			if t.title != "" {
 				s.Title = t.title
 			}
@@ -997,6 +1110,9 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 			}
 			s.Capabilities.Send, s.Capabilities.Attach = t.parent == "", t.parent == ""
 			s.Capabilities.Approve, s.Capabilities.Interrupt = t.joined, t.turn != "" && t.parent == ""
+			if (t.status == proto.StatusWorking || t.status == proto.StatusBlocked) && t.externalTurn {
+				s.SetExternalTurn(true)
+			}
 			s.ReadOnlyReason = ""
 			if t.parent != "" {
 				s.ReadOnlyReason = "仅查看：这个子 Agent 由父 Agent 驱动"
@@ -1008,6 +1124,29 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 			n.codexSpeedRow(&s)
 			n.codexRewindRow(id, &s)
 		} else if err != errCodexNoOwner {
+			ownerAmbiguous = true
+			if err == errCodexMultipleOwners {
+				if summary, ok := n.codexLoadedSummary(id); ok {
+					if summary.status != "" && summary.status != proto.StatusOffline {
+						s.Status = summary.status
+					}
+					if summary.title != "" {
+						s.Title = summary.title
+					}
+					if summary.cwd != "" {
+						s.Cwd = summary.cwd
+					}
+					if summary.model != "" {
+						s.Model = summary.model
+					}
+					if summary.parent != "" && s.ParentThreadID == "" {
+						s.ParentThreadID = summary.parent
+					}
+					if (summary.status == proto.StatusWorking || summary.status == proto.StatusBlocked) && summary.externalTurn {
+						s.SetExternalTurn(true)
+					}
+				}
+			}
 			s.ReadOnlyReason = err.Error()
 		} else if codexDesktopChatIn(src, pass) {
 			// Retain App identity and grouping when an update removes its bus, including database-only chats.
@@ -1022,6 +1161,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 				s.Capabilities.Interrupt = false
 			}
 			if s.Capabilities.Send {
+				s.Capabilities.AnswerQuestions = true
 				s.ReadOnlyReason = ""
 				if busUp {
 					n.codexDesktopEffortRow(&s, src, m) // codex_desktop_effort.go
@@ -1033,8 +1173,11 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 						}
 					}
 				}
+				if time.Since(s.UpdatedAt) < codexAskMaxAge {
+					desktopAsks[id] = src
+				}
 			}
-		} else if o := codexThreadOrigin(src); o.desktop { // a subagent whose rollout is gone too: its database row (#8191)
+		} else if o := codexThreadOriginIn(src, pass); o.desktop { // a subagent whose rollout is gone too: its database row (#8191)
 			if o.parent != "" {
 				s.AgentName, s.ParentThreadID, s.AgentSurface = "Codex App", o.parent, transcript.SurfaceDesktop
 				s.ReadOnlyReason = "仅查看：这个子 Agent 由父 Agent 驱动"
@@ -1052,23 +1195,47 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 		}
 		n.decorateCodexSessionIn(&s, src, cfg.LegacyHome, projects, pass)
 		if s.IsSubagent && pass != nil && len(pass.runtimes) > 0 {
-			if root := codexThreadOrigin(src).root; pass.runtimeOf(s.ParentThreadID).session != "" || pass.runtimeOf(root).session != "" {
+			if root := codexThreadOriginIn(src, pass).root; pass.runtimeOf(s.ParentThreadID).session != "" || pass.runtimeOf(root).session != "" {
 				adopted = append(adopted, adoption{len(out), s.ParentThreadID, root})
 			}
 		}
-		if !desktopViewOnly && s.SourceKind == "codex_history" && !s.Capabilities.Send && !s.IsSubagent && s.Status == proto.StatusOffline && n.codexResumableIn(context.Background(), id, pass) {
-			// Nothing has it open: a stopped agent, read-only like any (stopped.go, #4754); its terminal page's Resume
-			// brings it back in a new tab (session.start, codex_resume.go).
-			s.Capabilities.Terminal = true
-			s.ReadOnlyReason = stoppedReason
-			s.Capabilities.StopCause = n.stopCause(id)
+		if s.SourceKind == "codex_history" && !s.Capabilities.Send && !s.IsSubagent && !n.codexBlocked(id) && !ownerAmbiguous {
+			// A shared stamp corroborated by the App sidebar uses the same takeover safeguards.
+			if codexAppOriginIn(src, pass) || desktopViewOnly && codexThreadOriginIn(src, pass).sharedAppStamp() && pass.appState(src.home).listed(src.thread) {
+				liveWriter := liveRollouts[id] != "" || s.Status == proto.StatusWorking || n.codexRemoteConnecting(src.home)
+				if !liveWriter && !pass.desktopAvailable(src.home) {
+					resumable := n.codexResumableIn(context.Background(), id, pass)
+					if resumable {
+						s.Capabilities.Terminal = true
+						s.Capabilities.StopCause = n.codexHistoryStopCause(id, src, m, true)
+					}
+					if takeover := n.codexTakeoverRowIn(id, src, m, false, pass); takeover != nil {
+						s.Capabilities.Takeover = takeover
+						if takeover.CanResume || resumable {
+							s.ReadOnlyReason = i18n.T(i18n.Default, codexDesktopRecoverableKey)
+						} else {
+							s.ReadOnlyReason = i18n.T(i18n.Default, codexDesktopContinueOnlyKey)
+						}
+					} else if resumable {
+						s.ReadOnlyReason = i18n.T(i18n.Default, codexDesktopRecoverableKey)
+					}
+				}
+			} else if !desktopViewOnly {
+				if s.Status == proto.StatusOffline && n.codexResumableIn(context.Background(), id, pass) {
+					// Nothing has it open: a stopped agent, read-only like any (stopped.go, #4754); its terminal page's Resume
+					// brings it back in a new tab (session.start, codex_resume.go).
+					s.Capabilities.Terminal = true
+					s.ReadOnlyReason = stoppedReason
+					s.Capabilities.StopCause = n.stopCause(id)
+				}
+				if !pass.homeUnavailable(src.home) {
+					s.Capabilities.Takeover = n.codexTakeoverRowIn(id, src, m, liveRollouts[id] != "" || s.Status == proto.StatusWorking, pass)
+				}
+			}
 		}
 		if pass.homeUnavailable(src.home) {
 			emitUnavailable(id, src)
 			continue
-		}
-		if s.SourceKind == "codex_history" && !s.Capabilities.Send && !s.IsSubagent && !n.codexBlocked(id) {
-			s.Capabilities.Takeover = n.codexTakeoverRowIn(id, src, m, liveRollouts[id] != "" || s.Status == proto.StatusWorking, pass)
 		}
 		if n.codexBlocked(id) {
 			markCodexConflict(&s)
@@ -1079,6 +1246,9 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 			} else {
 				s.Title = "Codex"
 			}
+		}
+		if !s.Capabilities.Send || s.IsSubagent {
+			delete(desktopAsks, id)
 		}
 		seen[id] = true
 		out = append(out, s)
@@ -1136,8 +1306,9 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 		}
 	}
 	n.codices.mu.Lock()
+	n.codices.desktopAsks = desktopAsks
 	if seq > n.codices.savedSeq {
-		n.codices.lastRows, n.codices.savedSeq = saved, seq
+		n.codices.lastRows, n.codices.desktopAsks, n.codices.savedSeq = saved, desktopAsks, seq
 	}
 	n.codices.mu.Unlock()
 	return out

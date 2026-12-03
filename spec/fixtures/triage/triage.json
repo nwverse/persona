@@ -317,7 +317,6 @@
       },
       "from_test": "spec fixture: dismissed decisions yield to the open-PR rule"
     },
-
     {
       "name": "owner_decides_ask",
       "description": "ask 是一个决定：等你拍板。",
@@ -2697,6 +2696,54 @@
       "derived": true
     },
     {
+      "name": "deferred_work_card_after_turn_error",
+      "description": "A model error whose work card the owner deferred leaves the to-do in Other open.",
+      "source": [
+        "docs/assistant/todo-status-sop.md \"Decision table\"",
+        "server/internal/assistant/todo_triage.go triageInterrupted",
+        "web/src/lib/todos.ts interruptedAgent"
+      ],
+      "input": {
+        "now": "2026-11-10T12:00:00Z",
+        "sessions": [
+          {
+            "machine_id": "m",
+            "session_id": "cut",
+            "state": "idle",
+            "status": "done",
+            "updated_at": "2026-11-10T11:00:00.000Z",
+            "turn_error": "The selected model is unavailable.",
+            "turn_error_code": "model_route",
+            "work": {
+              "phase": "blocked",
+              "on": "user",
+              "deferred": true
+            }
+          }
+        ],
+        "todo": {
+          "id": "t",
+          "title": "t",
+          "created_at": "2026-10-29T00:00:00.000Z",
+          "updated_at": "2026-11-10T11:00:00.000Z",
+          "done_at": null,
+          "agents": [
+            {
+              "machine_id": "m",
+              "session_id": "cut",
+              "linked_at": "2026-11-02T04:00:00.000Z"
+            }
+          ],
+          "origin": "conv"
+        }
+      },
+      "expected": {
+        "section": "other",
+        "rule": "rest"
+      },
+      "derived": true
+    },
+    {
       "name": "usage_limit_waits",
       "description": "订阅额度用完、重置还没到：不算打断，不是等你。",
       "source": [
@@ -3319,7 +3366,7 @@
     },
     {
       "name": "finished_unseen_seen",
-      "description": "Agent 做完一轮，用户点了「知道了」，之后没动静：「已完成」（不算未完成）。",
+      "description": "An Agent finished a turn, the owner saw it (Got it), and nothing moved since: Check and close, still open, not Done (#19378).",
       "source": [
         "docs/assistant/todo-status-sop.md \"Seen\"",
         "web/src/lib/todo-triage.ts triage"
@@ -3381,10 +3428,79 @@
         }
       },
       "expected": {
-        "section": "done",
+        "section": "check",
         "rule": "seen"
       },
-      "from_test": "web/src/lib/todo-triage.test.ts > a finished turn seen since it last moved is Done, unless its PR is open"
+      "from_test": "web/src/lib/todo-triage.test.ts > a finished turn seen since it last moved waits in Check and close, unless its PR is open"
+    },
+    {
+      "name": "finished_unseen_seen_then_inactive",
+      "description": "A finished turn the owner saw, on a task with no move for 48 hours: Shelved (rule 10 comes first), like any task, not Check and close or Done (#19378).",
+      "source": [
+        "docs/assistant/todo-status-sop.md \"Decision table\"",
+        "web/src/lib/todo-triage.ts triage"
+      ],
+      "input": {
+        "now": "2026-11-12T12:00:00Z",
+        "sessions": [
+          {
+            "machine_id": "m",
+            "session_id": "ask",
+            "state": "needs_you",
+            "status": "idle",
+            "updated_at": "2026-11-10T11:00:00.000Z"
+          },
+          {
+            "machine_id": "m",
+            "session_id": "run",
+            "state": "working",
+            "status": "working",
+            "updated_at": "2026-11-10T11:00:00.000Z"
+          },
+          {
+            "machine_id": "m",
+            "session_id": "unseen",
+            "state": "unread",
+            "status": "idle",
+            "updated_at": "2026-11-10T11:00:00.000Z"
+          },
+          {
+            "machine_id": "m",
+            "session_id": "idle",
+            "state": "idle",
+            "status": "idle",
+            "updated_at": "2026-11-10T10:00:00.000Z"
+          },
+          {
+            "machine_id": "m",
+            "session_id": "old",
+            "state": "idle",
+            "status": "idle",
+            "updated_at": "2026-11-06T08:00:00.000Z"
+          }
+        ],
+        "todo": {
+          "id": "t",
+          "title": "t",
+          "created_at": "2026-10-29T00:00:00.000Z",
+          "updated_at": "2026-11-10T11:00:00.000Z",
+          "done_at": null,
+          "agents": [
+            {
+              "machine_id": "m",
+              "session_id": "unseen",
+              "linked_at": "2026-11-02T04:00:00.000Z"
+            }
+          ],
+          "origin": "conv",
+          "seen_at": "2026-11-10T11:30:00.000Z"
+        }
+      },
+      "expected": {
+        "section": "shelved",
+        "rule": "stale"
+      },
+      "from_test": "web/src/lib/todo-triage.test.ts > a finished turn seen since it last moved waits in Check and close, unless its PR is open"
     },
     {
       "name": "supervised_finished_unseen_seen_stays_awaiting_review",

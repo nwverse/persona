@@ -6,6 +6,9 @@ import PersonaCoreTestSupport
 import PersonaWire
 
 @MainActor struct AgentSortShadowTests {
+    /// What By Status's five phases change against the core's six-state sections (#15397, P5b).
+    private static let fivePhaseSections: Set<String> = ["grouping", "active-groups", "rank", "folding", "folded-state"]
+
     private func session(_ json: ContinuityJSON) throws -> Session {
         try JSON.decoder.decode(Session.self, from: Data(json.encoded().utf8))
     }
@@ -49,6 +52,11 @@ import PersonaWire
         nativeSettings.model = settings.text("model_filter") ?? ""
         nativeSettings.pinnedOnly = settings["pinned_only"]?.bool ?? false
         if let held = settings.text("held") { nativeSettings.held = SessionKey(path: held) }
+        for (path, place) in settings["held_seen"]?.object ?? [:] {
+            if let key = SessionKey(path: path) {
+                nativeSettings.heldSeen[key] = place.string == "just_finished" ? .justFinished : .unread
+            }
+        }
         nativeSettings.kept = Set((settings["kept"]?.array?.compactMap(\.string) ?? []).compactMap(SessionKey.init(path:)))
         // These shared fixtures predate multi-pane rows. They describe the underlying session order, not a tab-card UI.
         let sessions = try (input["native_sessions"]?.array ?? input["sessions"]?.array ?? []).map(session)
@@ -72,7 +80,13 @@ import PersonaWire
                 let native = AgentSortComparable(native: input, presentation: snapshot.presentation, now: snapshot.now)
                 let core = try ProjectionFixture.project(fixture.input, fixture.name, using: PersonaCoreProjections.sort)
                 let coreComparable = try AgentSortComparable(core: try JSONDecoder().decode(AgentSortCoreProjection.self, from: Data(PersonaCoreProjections.sort(inputJSON: AgentSortProjectionAdapter.coreInput(input, presentation: snapshot.presentation, now: snapshot.now)).utf8)), input: input, presentation: snapshot.presentation)
-                let differences = AgentSortComparable.differences(native: native, core: coreComparable)
+                var differences = AgentSortComparable.differences(native: native, core: coreComparable)
+                // iOS goes first with the five phases (#15397, P5b): By Status's sections and their order are the view's
+                // (`AgentView.rank`), while the core and these shared cases still draw the six-state sections. Only how
+                // a By Status list is sectioned and ordered may differ; what it filters, pins, counts and marks may not.
+                if input.settings.grouping == "state" {
+                    differences.removeAll { Self.fivePhaseSections.contains($0) }
+                }
                 let known: [String: Set<String>] = [:]
                 if let expected = known[fixture.name], expected == Set(differences) {
                     withKnownIssue("Tracked core discrepancy for \(fixture.name)") {
@@ -105,27 +119,50 @@ import PersonaWire
         #expect(AgentSortComparable.differences(native: native, core: core) == [])
     }
 
+    /// The open row seen while it was Just finished keeps Done's place until it is left (#2213), in By Status's five
+    /// phases (#15397, P5b); the core, still on the six-state sections, agrees on everything but the sections.
     @Test func holdingASeenJustFinishedRowKeepsItsRankThroughTheRealCABI() throws {
         let fixture = try #require(ProjectionFixture.cases(in: "sort", operation: "agents_list")
             .first { $0.name == "just_finished_rank_and_precedence" })
         var input = try nativeInput(fixture)
         let i = try #require(input.sessions.firstIndex { $0.sessionID == "finished" })
-        let sharedGroups = try #require(fixture.expected["groups"]?.array)
+        let path = input.sessions[i].key.path
         let original = AgentSortComparable(native: input)
-        #expect(original.groups.map(\.id) == sharedGroups.compactMap { $0.text("id") })
-        #expect(original.groups.map(\.rows) == sharedGroups.map { $0["rows"]?.array?.compactMap(\.string) ?? [] })
+        #expect(original.groups.first { $0.rows.contains(path) }?.id == "state/done")
         input.settings.held = input.sessions[i].key
         input.settings.heldJustFinished = true
-        input.sessions[i].markLocallySeen()
+        input.sessions[i].seenByTheHub()
         for held in [true, false] {
             if !held { input.settings.held = nil; input.settings.heldJustFinished = false }
             let native = AgentSortComparable(native: input)
             let output = try PersonaCoreProjections.sort(inputJSON: AgentSortProjectionAdapter.coreInput(input))
             let core = try AgentSortComparable(core: JSONDecoder().decode(AgentSortCoreProjection.self, from: Data(output.utf8)), input: input)
-            #expect(AgentSortComparable.differences(native: native, core: core).isEmpty)
-            #expect(native.groups.contains { $0.id == "state/just_finished" } == held)
+            #expect(AgentSortComparable.differences(native: native, core: core).filter { !Self.fivePhaseSections.contains($0) }.isEmpty)
+            #expect(native.groups.first { $0.rows.contains(path) }?.id == (held ? "state/done" : "state/idle"))
             #expect(native.unread.isEmpty)
         }
+    }
+
+    @Test func multipleHeldSeenRowsCompareThroughShadowWithNoHeldSetScope() async throws {
+        let fixture = try #require(ProjectionFixture.cases(in: "sort", operation: "agents_list")
+            .first { $0.name == "held_set_machine_section_shows_read_rows" })
+        let snapshot = try nativeSnapshot(fixture)
+        var input = snapshot.input
+        let extra = try session(.object([
+            "machine_id": .string("machine-a"), "session_id": .string("read-two"),
+            "title": .string("Read second"), "cwd": .string("/home/user/project"),
+            "status": .string("idle"), "state": .string("idle"),
+            "space_id": .string("space-a"), "space_name": .string("Example project"),
+            "updated_at": .string("2026-01-01T00:00:15Z"),
+        ]))
+        input.sessions.append(extra)
+        input.settings.heldSeen[extra.key] = .unread
+        let recorder = Recorder()
+        let shadow = AgentSortShadow(report: { mismatch in Task { await recorder.report(mismatch) } })
+        shadow.submit(input, presentation: snapshot.presentation, now: snapshot.now)
+        try await recorder.waitForSummary()
+        let reports = await recorder.reports
+        #expect(reports.map(\.rule) == ["summary-compared-1-mismatches-0"], "unexpected shadow reports: \(reports)")
     }
 
     @Test func adapterKeepsSwiftOutputIdentical() throws {

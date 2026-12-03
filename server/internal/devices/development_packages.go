@@ -3,6 +3,7 @@ package devices
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
@@ -47,7 +48,11 @@ func (t developmentTransport) RoundTrip(r *http.Request) (*http.Response, error)
 
 func (d *Devices) developmentSite(t devicewire.DevelopmentTarget) (*http.Client, string, error) {
 	cfg := d.config()
-	if !t.Valid() || cfg.DevelopmentHold || cfg.DevelopmentTarget == nil || *cfg.DevelopmentTarget != t || cfg.HubVersion != t.Version {
+	current := cfg.DevelopmentTarget
+	if t.ValidPublished() {
+		current = cfg.PublishedTarget
+	}
+	if (!t.Valid() && !t.ValidPublished()) || cfg.DevelopmentHold || current == nil || *current != t || cfg.HubVersion != t.Version {
 		return nil, "", i18n.Err("devices-deploy.hub_changed")
 	}
 	if d.opts.PackageHub == nil || !d.busUp() {
@@ -69,8 +74,10 @@ func (d *Devices) developmentSite(t devicewire.DevelopmentTarget) (*http.Client,
 	if c.HTTPClient != nil && c.HTTPClient.Transport != nil {
 		transport = c.HTTPClient.Transport // includes the binding's TLS fingerprint
 	}
-	client := &http.Client{Transport: developmentTransport{base, c.Token, t.Commit, transport}, Timeout: packageDownload,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := idleHTTPClient(&http.Client{
+		Transport:     developmentTransport{base, c.Token, t.Commit, transport},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}, packageDownloadIdle)
 	return client, address, nil
 }
 
@@ -91,10 +98,15 @@ func (d *Devices) developmentManifest(ctx context.Context, t devicewire.Developm
 	if m.Version != t.Version || m.Commit != t.Commit || m.Build != t.Build {
 		return nil, i18n.Err("devices-deploy.hub_changed")
 	}
+	if err := m.ValidateEdition(d.edition()); err != nil {
+		return nil, err
+	}
 	return m, nil
 }
 
 var platformPart = lazyre.New(`^[a-z0-9]+$`)
+
+var errNoPublishedPackage = errors.New("no package for this platform on the Hub")
 
 func (d *Devices) lookupDevelopment(ctx context.Context, k packageKey) (nodePackage, error) {
 	if !platformPart.MatchString(k.goos) || !platformPart.MatchString(k.arch) {
@@ -124,8 +136,21 @@ func (d *Devices) lookupDevelopment(ctx context.Context, k packageKey) (nodePack
 			f, found = m.Files[plat]
 		}
 	}
-	name := nodeBinaryName(program, plat) + ".gz"
+	name := nodeBinaryName(program, plat)
+	if !t.ValidPublished() {
+		name += ".gz"
+	} else if !found {
+		return nodePackage{}, errNoPublishedPackage
+	}
 	p := nodePackage{Version: t.Version, build: t.Build, goos: k.goos, arch: k.arch, Program: program, development: &t, file: update.File{Name: name}}
+	if k.program == "persona-manager" {
+		p.edition = k.own
+		if m != nil {
+			p.preflight = m.HubPreflight
+		}
+	} else if t.ValidPublished() {
+		p.edition = k.edition
+	}
 	if found {
 		if f.Name != name || f.Size <= 0 || !validDigest(f.SHA256) || !validDigest(f.BinarySHA256) {
 			return nodePackage{}, errors.New("invalid development package manifest entry")
@@ -163,7 +188,7 @@ func developmentCached(p nodePackage, want string) (string, string, bool) {
 		return "", "", false
 	}
 	sum, err := fileSHA256(bin)
-	return bin, r.Source, err == nil && sum == r.SHA256
+	return bin, r.Source, err == nil && sum == r.SHA256 && (p.edition == "" || checkPackageEdition(bin, p.edition) == nil)
 }
 
 func (d *Devices) fetchDevelopment(ctx context.Context, p nodePackage) (string, string, error) {
@@ -189,8 +214,12 @@ func (d *Devices) fetchDevelopment(ctx context.Context, p nodePackage) (string, 
 	var got string
 	source, sum := sourceHub, p.file.BinarySHA256
 	if sum != "" {
-		got, err = update.Download(ctx, client, base, p.file, stage)
-		if err != nil && !update.IsNotFound(err) {
+		if t.ValidPublished() {
+			got, err = update.DownloadBinary(ctx, client, base, p.file, stage)
+		} else {
+			got, err = update.Download(ctx, client, base, p.file, stage)
+		}
+		if err != nil && (t.ValidPublished() || !update.IsNotFound(err)) {
 			return "", "", i18n.Err("devices-deploy.package_bad", i18n.Args{"os": p.goos, "arch": p.arch, "err": err.Error()})
 		}
 	}
@@ -226,13 +255,51 @@ func (d *Devices) fetchDevelopment(ctx context.Context, p nodePackage) (string, 
 
 // ManagerDevelopmentPackage uses the same verified store as the nodes. Only an
 // independent manager that received the target can obtain its own program.
-func (d *Devices) ManagerDevelopmentPackage(ctx context.Context, t devicewire.DevelopmentTarget) (string, error) {
-	p, err := d.lookupDevelopment(ctx, packageKey{goos: runtime.GOOS, arch: runtime.GOARCH, program: "persona-manager", development: t})
+func (d *Devices) ManagerDevelopmentPackage(ctx context.Context, t devicewire.DevelopmentTarget) (string, json.RawMessage, error) {
+	k := packageKey{goos: runtime.GOOS, arch: runtime.GOARCH, program: "persona-manager", own: d.edition(), development: t}
+	p, err := d.lookupDevelopment(ctx, k)
+	if errors.Is(err, errNoPublishedPackage) {
+		return d.managerReleasePackage(ctx, k)
+	}
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	name, _, err := d.fetchDevelopment(ctx, p)
-	return name, err
+	return name, p.preflight, err
+}
+
+func (d *Devices) managerReleasePackage(ctx context.Context, k packageKey) (string, json.RawMessage, error) {
+	t := k.development
+	k.base = d.config().NodePackagesURL
+	if k.base == "" {
+		return "", nil, errNoPublishedPackage
+	}
+	m, err := d.fetchManifest(ctx, k.base+"/"+url.PathEscape(t.Version)+"/"+update.ReleaseManifestName(k.own))
+	flat := errors.Is(err, errNoManifest)
+	if flat {
+		m, err = d.fetchManifest(ctx, k.base+"/"+update.FeedName(k.own))
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	if m.Version != t.Version || m.Build != t.Build || m.Commit != t.Commit {
+		return "", nil, i18n.Err("devices-deploy.hub_changed")
+	}
+	plat := k.goos + "-" + k.arch
+	program, f := k.program, m.Programs[k.program][plat]
+	if f.Name == "" {
+		program, f = "personad", m.Files[plat]
+	}
+	if f.Name != nodeBinaryName(program, plat)+".gz" || f.Size <= 0 || !validDigest(f.SHA256) || !validDigest(f.BinarySHA256) {
+		return "", nil, errNoPublishedPackage
+	}
+	p := remotePackage(k, m, t.Version, f, false)
+	p.Program, p.flat = program, flat
+	path, err := d.fetchPackage(ctx, p)
+	if err == nil {
+		err = checkPackageEdition(path, p.edition)
+	}
+	return path, m.HubPreflight, err
 }
 
 // CheckDevelopmentTarget rechecks the Hub immediately before activation, including after an idle wait.
@@ -267,6 +334,29 @@ func (d *Devices) DevelopmentTarget() *devicewire.DevelopmentTarget {
 		return nil
 	}
 	return cfg.DevelopmentTarget
+}
+
+// ManagerBuild is what the Hub currently authorizes this manager to follow.
+// With fleet updates disabled the manager checks for a local installation of
+// the same build before taking it.
+func (d *Devices) ManagerBuild() (target *devicewire.DevelopmentTarget, automatic bool) {
+	cfg := d.config()
+	if cfg.DevelopmentHold || !d.busUp() {
+		return nil, false
+	}
+	for _, t := range []*devicewire.DevelopmentTarget{cfg.DevelopmentTarget, cfg.PublishedTarget} {
+		if t != nil && (t.Valid() || t.ValidPublished()) && t.Version == cfg.HubVersion {
+			return t, cfg.AutoUpdateNodes
+		}
+	}
+	return nil, false
+}
+
+// ManagerPackagePreferred stays true through an unconfirmed Hub switch. The declaration applies only to the
+// attached Hub's own build, and package activation still requires its verified manifest and authorization.
+func (d *Devices) ManagerPackagePreferred(runningVersion string) bool {
+	cfg := d.config()
+	return cfg.ManagerFromGeneration > 0 && cfg.HubVersion != runningVersion
 }
 
 func (d *Devices) DevelopmentIdle() bool {

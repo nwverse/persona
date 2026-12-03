@@ -171,7 +171,7 @@ func TestSetHelloUsesTheHubsSectionsItCouldNotTake(t *testing.T) {
 	}
 }
 
-func TestOwnConfigRejectsWorkAssistantMachine(t *testing.T) {
+func TestOwnConfigIgnoresLegacyWorkMachines(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "manager.json")
 	write := func(machine string) {
 		t.Helper()
@@ -182,7 +182,7 @@ func TestOwnConfigRejectsWorkAssistantMachine(t *testing.T) {
 	h := Hello{Assistant: assistantwire.Placement{MachineID: "personal", Machines: []string{"personal", "work"}, WorkMachines: []string{"work"}}}
 	write("personal")
 	b := NewBusHub(BusOptions{ConfigFile: file, Logf: t.Logf})
-	if got := b.setHello(h); got.Assistant.MachineID != "personal" {
+	if got := b.setHello(h); got.Assistant.MachineID != "personal" || len(got.Assistant.WorkMachines) != 0 {
 		t.Fatalf("personal placement: %+v", got.Assistant)
 	}
 	write("work")
@@ -190,52 +190,53 @@ func TestOwnConfigRejectsWorkAssistantMachine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := c.validatePlacement(h); err == nil {
-		t.Fatal("accepted a work assistant machine")
+	if got := c.over(h); got.Assistant.MachineID != "work" || len(got.Assistant.WorkMachines) != 0 {
+		t.Fatalf("legacy work override: %+v", got.Assistant)
 	}
-	if got := c.over(h); got.Assistant.MachineID != "personal" {
-		t.Fatalf("work override: %+v", got.Assistant)
+	if got := b.setHello(h); got.Assistant.MachineID != "work" {
+		t.Fatalf("live edit placement: %+v", got.Assistant)
 	}
-	if got := b.setHello(h); got.Assistant.MachineID != "personal" {
-		t.Fatalf("invalid live edit changed placement: %+v", got.Assistant)
-	}
-	// A fresh manager reports the bad configuration before its handshake can expose any data.
+	// Even when an older hub sends WorkMachines in hello, the manager ignores it and accepts placement.
 	fresh := NewBusHub(BusOptions{ConfigFile: file, Logf: t.Logf})
 	raw, _ := json.Marshal(h)
-	if err := fresh.onHello(raw); err == nil {
-		t.Fatal("handshake accepted work assistant.machine")
+	if err := fresh.onHello(raw); err != nil {
+		t.Fatalf("handshake rejected legacy work assistant.machine: %v", err)
 	}
-	// A previously valid setting cannot restore a machine whose trust has changed.
-	write("personal")
-	h.Assistant.WorkMachines = append(h.Assistant.WorkMachines, "personal")
-	if got := b.setHello(h); got.Assistant.MachineID != "" {
-		t.Fatalf("stale configuration restored work placement: %+v", got.Assistant)
+	if got, err := fresh.Hello(context.Background()); err != nil || got.Assistant.MachineID != "work" || len(got.Assistant.WorkMachines) != 0 {
+		t.Fatalf("fresh hello placement: %+v, %v", got.Assistant, err)
 	}
 }
 
-func TestRejectedPlacementStillRestrictsConnectedWorkMachine(t *testing.T) {
+// kb.speaker_turns_import defaults to false, is read once when the manager starts, and does not change if
+// manager.json is edited while running or when a new hello arrives.
+func TestSpeakerTurnsImportReadAtStart(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "manager.json")
-	if err := os.WriteFile(file, []byte(`{"assistant":{"machine":"computer"}}`), 0600); err != nil {
+	bOff := NewBusHub(BusOptions{ConfigFile: file, Logf: t.Logf})
+	svcOff := New(Options{Hub: bOff, Logf: t.Logf})
+	if bOff.speakerTurnsImport || svcOff.speakerTurnsImport.Load() || (recordingHost{s: svcOff}).SpeakerTurnsImport() {
+		t.Fatal("kb.speaker_turns_import defaulted to true")
+	}
+	// Editing manager.json after start and processing a hello must not flip the switch on.
+	if err := os.WriteFile(file, []byte(`{"kb":{"speaker_turns_import":true}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	b := NewBusHub(BusOptions{ConfigFile: file, Logf: t.Logf})
-	h := Hello{Assistant: assistantwire.Placement{MachineID: "computer", Machines: []string{"computer"}}}
-	b.setHello(h)
-	d := newFleetDevs()
-	d.add("computer", "Computer") // the existing node still has the old, personal configuration
-	s := New(Options{Hub: b, Devices: d, Logf: t.Logf})
-	if s.isWorkMachine("computer") {
-		t.Fatal("initial personal configuration is restricted")
+	bOff.setHello(Hello{})
+	if bOff.speakerTurnsImport || svcOff.speakerTurnsImport.Load() || (recordingHost{s: svcOff}).SpeakerTurnsImport() {
+		t.Fatal("editing manager.json after start turned kb.speaker_turns_import on")
 	}
-	h.Assistant.WorkMachines = []string{"computer"}
-	raw, _ := json.Marshal(h)
-	if err := b.onHello(raw); err == nil {
-		t.Fatal("invalid placement accepted")
+
+	// Starting a fresh manager with kb.speaker_turns_import: true enables it, and clearing manager.json while
+	// running does not turn it off until restart.
+	bOn := NewBusHub(BusOptions{ConfigFile: file, Logf: t.Logf})
+	svcOn := New(Options{Hub: bOn, Logf: t.Logf})
+	if !bOn.speakerTurnsImport || !svcOn.speakerTurnsImport.Load() || !(recordingHost{s: svcOn}).SpeakerTurnsImport() {
+		t.Fatal("kb.speaker_turns_import: true was not read at start")
 	}
-	if !s.isWorkMachine("computer") {
-		t.Fatal("rejected handshake retained stale personal access")
+	if err := os.WriteFile(file, []byte(`{"kb":{"speaker_turns_import":false}}`), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if got := s.mcpCall(context.Background(), "computer", "session", "phone_contacts", nil, false); !got.IsError {
-		t.Fatal("existing node retained phone access")
+	bOn.setHello(Hello{})
+	if !bOn.speakerTurnsImport || !svcOn.speakerTurnsImport.Load() || !(recordingHost{s: svcOn}).SpeakerTurnsImport() {
+		t.Fatal("editing manager.json after start turned kb.speaker_turns_import off")
 	}
 }

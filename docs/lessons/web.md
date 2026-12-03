@@ -1,5 +1,172 @@
 # Lessons: web UI and interactions
 
+## A terminal already opened owns its connection state (#19589)
+
+A pane inventory read can fail while keeping its cached layout, and a session refresh can briefly project a live
+Agent as history. Recomputing the active view from either answer unmounted xterm, exposed Chat, then rebuilt the
+terminal when the metadata recovered. Keep the opened terminal mounted until the user leaves it; let its feed show
+a disconnect. Test the real ChatView across inventory loss, capability loss, recovery and an explicit switch to Chat,
+asserting the same terminal element survives. An explicit `view=term` cold visit stays on Terminal unavailable until
+capabilities arrive, rather than silently showing Chat. This preserves presentation, never grants input authority.
+
+## Repository evidence has one identity across sources (#21008)
+
+A registered link and a PR snapshot can describe the same repository item even when their kind, computer or path
+metadata differs. Deduplicate that identity before rendering products; choose the latest dated observation and preserve
+terminal merge facts. Keep report query strings distinct. A failed image thumbnail keeps its file-preview action and
+one caption, following the existing document-card fallback, rather than exposing broken-image alternate text.
+
+A manager handler is not reachable through the hub until its pattern is in `assistantwire.Routes`. Register evidence
+refresh beside criterion review, keep its route-scope snapshot full-device-only, and test the real hub-to-manager
+relay as well as the manager handler. A component refresh test alone cannot catch a missing relay registration.
+
+Evidence IDs and observed states belong to the wire schema: use shared `x-id` definitions and a named closed state
+set, then regenerate the Go and TypeScript contracts. Check legacy JSON bytes, omitted fields and unknown future
+observation round trips before updating callers; adding a weak-type exception does not repair the contract.
+
+## Worktree creation must not require a secure context (#21315)
+
+LAN HTTP pages have `crypto.getRandomValues` but may not have `crypto.subtle`.
+Credential-partitioned worktree receipts must use the same SHA-256 bytes on HTTP and HTTPS;
+a weaker hash or a shared fallback partition breaks recovery or credential isolation.
+Test creation with SubtleCrypto absent, then reload under HTTPS and recover the same receipt.
+Verify the fallback against standard SHA-256 across UTF-8 input and block-padding boundaries.
+
+## Inbox handoff previews need their item identity across a reload (#20746)
+
+A main-chat handoff can reach the queue with a hub-added Inbox write-back context before the submitted payload.
+Match the wrapper's item and the full submitted payload, one preview per queue occurrence. Preserve the item ID
+when saving the preview, so a page reload while the handoff is queued still shows a single entry.
+
+## Importing the store must not read storage (2026-12-01, #19641)
+
+`lib/store.ts` built its initial state with `isTemporaryViewSession()`, which read the persisted credentials first.
+Vitest's Node environment has no `localStorage` (`vite.config.ts` turns Node's own off), and about 250 Node test files
+import the store through some module, so 228 of them failed before running a test. A run of the changed files alone
+(jsdom ones) did not show it.
+
+- A value the store computes at import reads the cheap, guarded source first (`getTemporaryViewToken`) and touches
+  `localStorage` only when it decides the answer.
+- A new import-time call into `lib/api` also breaks partial `vi.mock("./api", () => ({ … }))` factories
+  (`links.test.ts`, `PathLinks.test.tsx`): add the export to them.
+- Before merging a change to what `store.ts` or `api.ts` run at import, run the Node test files that reach the store,
+  not only the files the change touches.
+
+## A clamped scroll at the end is not the reader leaving it (2026-12-01, #19453)
+
+The chat ended following when a scroll event moved the offset up while a press on the view itself was held (a scroll
+bar drag). That press often gets no `pointerup` (a scroll bar press, `pointercancel`, a release outside the window), so
+the flag stayed set, and the browser clamping `scrollTop` when the content got shorter (a work group folding, the live
+line ending) read as a drag up: the reader sat at the end and the next message landed below the view.
+
+- Decide "left the end" from where the view is after the event (`gap > REPIN_AT_BOTTOM` in `leavesOnScrollbarDrag`),
+  not from the direction alone: a clamp leaves the view at the end, a real drag up does not.
+- Do not compare heights between the scroll event and the size observer to spot a clamp: the observer runs in the
+  frame the content shrank, before the clamp's scroll event is dispatched, so it has already seen the new height. A
+  test has to call the observer first (`ChatView.follow-shrink.test.tsx`).
+
+## Inline marks and click-only modules on the first screen: measure each move (#18057)
+
+The first screen went 4,270 B over `FIRST_SCREEN_BUDGET` in ja from four features. Moving their code behind
+`lib/on-demand.ts` gave back very different amounts, measured with the build's own count on one base: the approval rules
+of a "Needs you" row −1,360 B (with `lib/command-prompt.ts`, so the chat's cards ask `isCommandPrompt` without the rest of
+`lib/command-ask.ts`), an avatar's vendor and engine tables −521 B, a single Agent menu's layout −63 B. NavPageIcon gave
+nothing: it already loads its artwork on demand, and what is left is the sidebar passing the icon's address. The shared
+helper cost 80 B on its own, so it pays only once several loaders use it. The largest win was not code: six Agent marks and
+two connector marks that Vite inlined as data URIs (under `assetsInlineLimit`) were about 3.6 KB of every first screen;
+as `?no-inline` files they load beside it. Such a mark keeps its final box from the first frame, so nothing moves when the
+file lands, and falls back to its letter or generic icon on a failed load (`ui/mark-file.ts`); a mask cannot report a
+failure, so a probe `Image` asks for the file once a page. Tests that open a menu or read an avatar right after rendering
+load the module first (`agentMenuLayout.load()`, `avatarParts.load()`, `approvalRules.load()`), and one test per loader
+checks what shows before it is in. React 19's `renderToStaticMarkup` puts an image preload `<link>` before an `<img>` of a
+file, which a test reading the first tag has to skip.
+
+Moving a module off the first screen can push the idle tier over `IDLE_TIER_BUDGET` instead (#18099): an idle
+`lazyPage` (the palette) that imports it now counts its chunk. #18087's `lib/shortcut-catalog.ts` added 640 B there.
+Give the idle page a module with only what it reads (`lib/shortcut-labels.ts`): files under 1 KB count raw bytes, not
+gzip, so every name it does not need costs. Read the idle line of the build after any first-screen move.
+
+A fix inside a module an idle page bundles fails every build once the tier has no room left (#20587): #20410's Unicode
+case folding in `lib/file-find.ts` added about 250 B to the palette's chunk when the tier had under 120 B of room, and
+`vite build` failed on `main` from then on. Code an idle page needs only once it is open (the palette's file matcher and
+the file list's loader) goes in a module it imports on first use (`views/palette/FilesSection.tsx` imports
+`lib/file-find.ts` with `import()`), with only what it draws kept static (`lib/file-hits.ts`).
+
+## Split a click-only overlay without moving its owner state
+
+A lazy overlay saves useful first-screen code only when its items and rendering move too. Keep the button or chip,
+row state, draft and dialog hosts eager; move the portal, positioning and item builders to `lazyOverlay`, with small
+shared definitions in an eager module instead of a dynamic-import cycle. Leave entangled menus alone when their dialogs
+must survive closing. Install dismissal listeners in the trigger handler: a suspended child may not commit the parent's
+effect in time, and a popover must not appear after an outside-click or Escape already cancelled it. Keep the eager
+component's Tab, narrow-screen Back, IME and focus rules too (`openOverlay`, `composing`); do not replace them with a
+simplified Escape handler. Let the lazy child release the pending Back entry before it registers its own
+(`beforeBackClose`), follow width changes with the lazy page's `ready()` state rather than arming only at the trigger,
+and check both mount and close depths so a loaded menu never leaves a dead second entry. Test the deferred cases, and
+make synchronous unit suites preload the new boundary; the browser check still opens the real chunk.
+New files need the named text tokens, not hard-coded pixel sizes with a zero font-ratchet baseline.
+
+## Narrow startup locale entries against the built cold chunks
+
+A source import walk is not enough: Rollup can retain a different set of exports. Check the built cold application
+chunks (not the generated catalog chunks) with the same key-literal scan as `startupGaps`, and keep every dynamic prefix
+they name. Startup entries are prefixes, so `sidepanel.back` also keeps `background`, and `lib-workflows.agent` keeps
+`agents_progress` and `agent_failed`. Pin the exact eager set in a test, then let the production build prove no cold
+chunk needs a deferred key.
+
+## Idle app ownership still needs takeover confirmation (#17419)
+
+A Codex takeover plan's `running` and `app_owned` flags describe different things. An idle app-owned session still
+requires explicit confirmation and `confirm_stop: true`; use both flags when opening the dialog and building the POST
+body. Keep the running-turn warning for active turns and show app-ownership copy for idle App sessions.
+
+## Closed history extends the to-do list without replacing the board (#17695)
+
+The hub projects the board and its direction counts before bounding the closed rows in GET /todos. Use those counts to
+offer a direction review even before its first completed row is loaded. Keep that review selected while the cursor reads
+older rows. Append those rows to Done or Cancelled without feeding them back into active board groups. Calendar shows
+the dated rows already in memory.
+
+Use `board.counts.needs_you` for the Web attention total. The section's visible count includes surfaced rows that
+do not add to that total, and Batch decide counts the immediate projected rows with an open decision. A merged
+board has hub-wide totals. Read the selected assistant's board when the browser shows one of several assistants.
+
+The canonical board keeps delivered work in Needs you until it is seen (#20161). Use the projected row reason for
+the cue and spoken status. A missing view can use the board's generic owner cue, while a known `finished_unseen`
+view gives the row a quiet completion cue.
+
+## Keep to-do projections from one list response (#18344)
+
+Read the selected assistant's board from `boards_by_manager` in the same response as its rows. A legacy scoped read
+can only fill in the list response that asked for it. A Seen write overlays the latest list while pending so a refresh
+can deliver other edits and a failed mark can restore the current server state.
+
+## Channel refreshes keep the routing draft (#17664)
+
+A channel read updates the current configuration document under one resource key. A refresh counter in that key or a
+different component tree at the split-pane breakpoint discards unsaved input. A committed PUT acknowledges the edit even
+when a GET overlaps it. Read again after the PUT to reconcile the displayed state and ignore the overlapping reply once
+that follow-up starts.
+
+## Extension view parsing belongs with the response readers (#18029)
+
+The sidebar needs slot metadata, and idle extension renderers need presentation helpers. Keep both independent of the
+declarative view decoder so opening the shell and preloading the renderer can skip parsing code. Check both the
+language-specific first-screen budgets and the idle budget in the same production build.
+
+## A later projection read needs a fresh request (#18332)
+
+A view can ignore earlier responses by sequence and still join a GET that sampled the assistant before a write or sign-in
+change. Use a fresh read on the bound client for confirmation. The pending readers take the new answer, and other
+assistants' reads keep their own request. Build links from that same assistant binding, including links to its Admin page.
+
+## Configuration editors share the resource's write order (#17762)
+
+A layout can remount an editor while its save is in flight. Put the confirmed snapshot, draft and write queue under the
+same scoped resource key as its requests. When an endpoint receives a whole document, read a fresh baseline before
+applying the edited fields. A follow-up read can confirm a lost response for the named fields without repeating the
+write. Test a remount and a credential replacement separately, since only the latter retires the resource's queue.
+
 ## A TypeError is not a network failure (#16182)
 
 fetch rejects a failed connection with a TypeError, and JavaScript throws one for a bug in the page's own code.
@@ -9,6 +176,18 @@ that Retry could never close, while the hub logged the read as a 200. `lib/api.t
 and a body that breaks off, into `HubUnreachableError`. Only that, or a TypeError carrying the browser's fetch-failure
 message, is a gap (`isNetworkFailure`). Any other TypeError says what broke ("Something went wrong on this page: …") and
 is not retried. When code needs to know whether a request reached the hub, use `isNetworkFailure`, not `instanceof TypeError`.
+
+## Closed-task links keep native navigation and the app base (#6819)
+
+Build closed-task banner links with the router's `href` and handle clicks with `onLinkClick`. Plain clicks stay
+in-app, modified clicks retain native navigation, and native destinations retain the reverse-proxy base path.
+Test the rendered anchor and its click behavior at both the root and a nested base path, not only the router helper.
+
+## Reopening a model picker can reuse the computer's catalog (#15481)
+
+The browser's repeat read and the computer's forced discovery are separate. Use the opening read for fast results
+and send `refresh=1` for an explicit refresh or Retry. Keep the previous list visible while the request runs, and
+verify that a changed catalog replaces its rows in the same opening.
 
 ## A text shimmer needs an opaque source color (#15367)
 
@@ -26,6 +205,13 @@ section of that name. When either is ambiguous, keep it apart. A fixture where e
 reaches this fallback, so test sessions with a removed tree's bare `cwd`. Check the folder is at the computer's home: a
 cwd in a folder of a repository's own tree (`/code/app/.worktrees/feature/src`) has the same shape, and joining by the
 tree's name moved its Agent into an unrelated repository's section.
+
+## Approval waiting is not delivery waiting (#9762)
+
+Settings and the Sent ledger can share a localization namespace. Keep the
+permission-card waiting message separate from a pending delivery outcome;
+reusing `pending` silently replaced the approval instructions with a delivery
+badge. Exercise the pending card and the outcome badge independently.
 
 ## A folded launcher must retain its identity (#10249)
 
@@ -554,6 +740,8 @@ The old Agent work line was called folded, but still previewed five tool/thinkin
 
 External jump/search reveals use the expansion-memory API, not the summary button. When run overrides are separate from remembered history state, bridge those reveals into the live override and collapse both at completion. Mark untouched resumed runs too: otherwise an earlier historical expansion can return automatically at completion. A fold's virtual block ID can differ from its first real nonzero block; test the real segment parser and stabilize both the transcript row and summary identity, while leaving wire IDs unchanged. Preserve existing input-backed segment identities.
 
+When narration placement depends on expansion (#20988), the turn layout needs the same keyed expansion state as the summary header. Subscribe to both manual toggles and external reveals. Keep the reveal notification separate because it tells long timelines to draw every step immediately for a jump.
+
 A background wake can reopen an exchange before its recap. Find the live exchange from the latest source item rather than the last drawn block; keep continuation calls in the normal summary, not a second drawer. Test actual browser replacement, manual expansion, folded history, recap wakes and reload. A lazy collapse can retain its children during its closing animation; checking raw `textContent` then is not a visibility assertion. Use the latest-text slot and folded header state, or browser-visible locators.
 
 
@@ -603,6 +791,7 @@ The supervision feed's `body.evidence` is a separate array, not part of `body.te
 - `lib/viewport.ts` caches each MediaQueryList. A responsive test mock must expose a live `matches` getter (and deliver change events when testing an in-place resize), rather than capture its first value. Pin the test language explicitly: a shared Chrome's browser preferences can differ from the test driver's locale.
 - A host-owned secondary page under a connector route must opt out of the connector split-detail layout (#2412); otherwise the record ledger keeps an unrelated connector list beside it. Scope category-button assertions to the settings navigation: a secondary page's Back button can have the same label as its parent category. Legacy path aliases also need normalization on browser history events, not only on initial mount.
 - Continuous deep-link reloads hit a Vite development-module fetch failure during this check. Keep the failure record and rerun against the production build with the same mock hub; a working initial dev screenshot does not prove reload/share behavior.
+- A route change in lazy Settings can still alter the first screen. Calling `useShownOffline` with options kept its controlled-hook branches on the startup path. Match the existing offline result to the route owner in Settings. Importing the Settings path parser before the URL builder also reordered Vite's preload dependencies for other pages. Keep the parser behind the integration codec and compare the normalized production counts for each language on the same base (#17762).
 
 ## Message provenance is independent of model roles (#2125)
 
@@ -733,6 +922,13 @@ Adding Bcc to the request alone leaves Bcc-only edits lost on dismissal and Bcc-
 
 - Assistant conversation rows use `showState={false}` to retain their chat / pin icon and timestamp rather than the full Agent-row presentation. That must not suppress the working `StatusMark`: use the existing status token while working, restore the idle icon when work ends, and leave the timestamp and layout alone.
 - Automatic conversation groups have their own working tally; that does not cover individual recent or pinned conversations. Regress first load and live session updates for both, including pinned `/agent` chats and legacy hubs that only report `status`.
+
+## Unread marks on Persona chat rows (2026-11-23, #13425)
+
+- **A row that hides its state hides every state it does not let through**: `showState={false}` kept the chat icon in the slot, and #5870 let only the working arc back in, so an unread Persona chat under Pinned or Recent looked read on the web while the main row and the iOS and Android drawers marked it. When a row turns its state column off, list each state it must still say (working, Unread, Just finished, needs you's count) and regress each one on that row.
+- **One slot, one rank**: a lead's arc for work running under it and the lead's own state compete for the same 14 px. Decide by the list rank, as iOS's `RowStateMark` does: its own needs you, working or Unread wins; Just finished ranks after Working and gives way. Draw Unread with the predicate the row uses (`unreadShown`: a turn a usage limit stopped is drawn seen), and count with the same one, or a folded heading counts a chat its row draws read.
+- **Count what the reference tally counts, in its words**: the folded heading reuses the Agents list's `StateTally`, which counts Unread but not Just finished, and whose spoken label said "Folded agents"; a list of chats needs its own noun (`chats`), or a screen reader hears agents.
+- **A chat on screen is seen on every store update**: `set` marks each viewed chat that turns Unread seen at once (`seeViewed`), so a test of "a later reply brings the mark back" must close the chat's view first; with it open, the reply is seen as it lands, as it should be. In the browser, the open chat's row is the current row, medium weight like every current row: check a read title's weight after leaving the chat.
 
 ## Knowledge counts change pill wrapping (2026-11-06, #4047)
 
@@ -1010,6 +1206,10 @@ Six parallel lanes (chat rendering, message actions, Agents list / Machines, Ter
 - Debounced drafts must flush pending writes on composer unmount, session change, and `pagehide` (#4591). Cleanup with only `clearTimeout` loses final text when switching within 250 milliseconds (chat remounts by session `key`). On the render changing `draftKey`, text is still old but key is new; write only when keys match. Clearing on send also clears the pending write.
 - Reproduce slow delivery / failure locally with mock hub `MOCK_SEND_DELAY_MS=<milliseconds>`, `MOCK_SEND_FAIL=1`.
 - Restoration must check whether the composer still belongs to that session (#4551): switching away during send remounts chat, making old `setDraft` ineffective after the saved draft was deleted; changing only `draftKey` instead puts text into another session. Restore through `sendDraft(key, { type: "unsent" })`: use that session's open composer, otherwise saved draft. Images, context, and references already followed this separation; text was missed.
+- Image previews and their original object URLs belong to the draft store across composer unmounts (#17179). A
+  confirmed refusal puts the held URLs back into the sending conversation. The IndexedDB layer saves original
+  image bytes so an edited draft can make a new source URL on reload. Fence pending reads and writes when the
+  draft or credentials change.
 
 ## Smooth, stable expansion / collapse (2026-11-04, #1124)
 
@@ -1047,6 +1247,9 @@ Six parallel lanes (chat rendering, message actions, Agents list / Machines, Ter
 - Upward scroll position does not necessarily mean user action: composer height remeasurement briefly collapses it, growing the viewport and causing the browser to clamp `scrollTop` upward a few pixels; again, the event arrives late.
   Stop following only when the user is scrolling (upward wheel, touch, scroll keys, scrollbar drag, and within 700ms afterward) and position moves upward (`followsAfterScroll`).
 - When content below the list (composer, task dock, question card) grows, content stays unchanged but viewport shrinks. ResizeObserver must observe the viewport too, or the latest row is covered.
+- Detect prepends against the chat's last rendered front (#19778). A newest page or socket replay can add earlier
+  rows over a cached tail before the reader has asked for an older page. Once the reader scrolls up, keep the
+  reading row at its offset on any such prepend. `ChatView.cachedTurn.test.tsx` covers both arrivals.
 - Regression: `scripts/test/web_chat_scroll_e2e.py` (usage in `docs/web/web.md`, "Running it").
 
 ## Spreadsheet viewer (2026-11-04, #1310)
@@ -1237,6 +1440,7 @@ Nothing may float under a page's header assuming its height: the connection-stat
 - `useScrollMemory(ref, key)` (`lib/scroll-memory.ts`) remembers `scrollTop` per key and restores it only when the router saw Back / Forward land on the current address (`takeReturn`); a link or a tap starts at the top. Decide the target once per key: React's StrictMode runs the layout effect twice in development, and the second run would find the return already taken.
 - Checking it in a browser: an edit made while Vite is running can keep serving the old module (the "negative control" passed with the hook disabled). Restart Vite with `--force` and fetch the module to confirm before trusting a before/after comparison.
 - The key names the page the scroller shows, not everything in the address. Settings keyed it `settings/<tab>/<sub>`, and on Models `sub` is the purpose whose dialog is open: opening and closing the dialog each read as a fresh visit and put the page at the top, away from the row just saved (#4282). Include an item in the key only where it replaces the page (`itemIsPage`). A row opened from the page in view also passes no section to `pick`: naming one scrolls that section to the top of the page the row is already on. A link from another page still names it.
+- A remembered Settings page can need an assistant's Labs mode before its URL is valid (#18426). Keep the bare entry pending until validation completes, and give any explicit navigation priority. An entry replaced with a remembered phone detail uses the existing shared-link Back path. Test that separately from browser Back to the category list while Settings stays mounted.
 
 ## Keep background task drawers open across turn status changes (2026-11-06)
 
@@ -1390,6 +1594,12 @@ invalidation in that opener module; import resolution and child-request assembly
 from the lazy menu (#3223).
 Check the real production bundle against the fixed main baseline and retain the
 same owner, manager, host and workspace safety checks.
+
+The same boundary applies to keyboard shortcuts and node menus: the eager dispatcher and tree need only structural
+ids, chords and node shapes, while localized names and action builders belong to the lazy palette/settings/menu. The
+startup guard scans every locale-looking literal, not only `t(...)` calls, so merely renaming a label to a key in cold
+data saves nothing. Controlled menu variants should use the same lazy view with injected actions/dependencies rather
+than importing the action builder back into the opener; this also keeps default hub dependencies untouched in tests.
 
 ## Preserve workspace controls when adopting shared fold motion
 
@@ -1552,6 +1762,12 @@ even through memoized rows. Carry it as a prop only on live transcript lines (in
 background round). Compare message-action renders for starting and ending separately against different history
 lengths, and retain the single-timer tests for Agent and Persona chats.
 
+## Direct links and local selection both drive the split pane (#19908)
+
+The address identifies the to-do to cold-read. In the wide To-dos workspace, a row or prerequisite click can select
+another item immediately. Keep the local selection for those clicks, and synchronize it to a changed link before
+paint. The existing row, prerequisite and subtask tests exercise this alongside the direct-link tests.
+
 ## Same-address history replacements need a route snapshot change (#12055)
 
 `history.replaceState` can change a drill-down's origin while leaving its URL unchanged. Calling the router's listeners is
@@ -1581,6 +1797,17 @@ Use a label linked by ID, with the select beside it. When a label wraps the nati
 include the option text in the label. Check the label in a real browser and attach any inherited-policy hint with
 `aria-describedby` so it stays available without changing the control's name.
 
+## Resolve Integrations support for the owning assistant (#17762)
+
+The roster announces the projection per assistant. Wait for that credential's roster before selecting the catalog
+reader. A failed projection read stays with its assistant and can be retried. A connector referenced by a detail
+section is loaded for that owner even when the sidebar shows another assistant with an identically named connector.
+
+The roster advertises capabilities for connected assistants. A missing projection flag on an offline assistant
+requires checking that assistant again before choosing legacy reads. Authentication changes replace a projected
+connector read for the same assistant. Its existing waiters follow the replacement read, so a pre-sign-in
+response cannot set the connection status after the refresh.
+
 ## A cached first screen is not evidence of an outcome (#16286)
 
 The chat draws its cached page at once and reads the hub's newest page behind it (`useTranscript`, `firstRead`). The
@@ -1590,3 +1817,95 @@ and Retry sent the question a second time although the reply was in the transcri
 act on them only once the page holds the newest read, `firstRead` without an `error` (`chatLines` `stale`). A failed
 read keeps its "Refresh failed" pill, which reloads and sends nothing. Test with a cache that lacks the reply and a held
 read (`sync/fake-hub.ts` `hold`), not with a mocked transcript.
+
+## Anchor comments to the reply before looking for its words (#18902)
+
+A translated reply replaces the source DOM and can change all offsets. Give both renderings the same transcript item
+identity, keep the selection's displayed version and quote, and resolve deferred rows through transcript navigation
+before matching words. When the current rendering has no reliable match, highlight the reply itself.
+
+## A pending next prompt does not own the previous reply (#19309)
+
+Keep the busy segment aligned with the transcript's outgoing guard. A locally pending prompt belongs to the next
+exchange, not the completed answer still at the end of the transcript. Hiding that answer's reply bar also hides
+its translation and toggle, even though the translation hook retains its result. Regress the real ChatView from
+idle through a pending send and the next streamed answer, including a translation requested before sending.
+A stream and its end marker can both arrive before the new prompt's transcript echo. Render that preview after
+its pending bubble, never in the previous persisted answer's slot, and retain it until the echo takes ownership.
+Cover both the active stream and the end-marker / saved-item gap; a test that echoes the prompt before streaming
+misses this ordering and can pass while the deployed page still replaces the previous translation.
+
+## Async chat creation checks the conversation, not the URL (#19455)
+
+A query, fragment or session-to-tab normalization can change the address while the same chat stays open.
+After creating a continuation, compare the source conversation identity before navigating; preserve a deliberate
+move elsewhere and offer an explicit Open new chat action so the created conversation stays reachable.
+Assistant chats also render on `/tracks/<slug>/<sid>`: include that route in the identity check and test both
+an unchanged track address and navigation away while creation is pending.
+
+## A comment's selection can start outside its reply wrapper (#19560)
+
+A DOM Range whose start or end is on a parent element can still select only one reply. Resolve the selected child at
+each boundary and check that both belong to the same reply. When the words are streamed, retain the prompt's item ID
+until the reply has its own. A draft with missing source metadata can search paginated and folded replies for its quote
+and use the existing message outline when the passage cannot be matched in the displayed Markdown.
+
+## Keep active rolling text in flex flow inside `<button>`
+
+In Chromium, placing a child with `position: absolute` inside a shrink-to-fit (`w-fit`) `<button>` alongside `min-w-0 shrink` makes `border-box` width measurement subtract the button's horizontal padding and collapse the active label box down to ~18 px, prematurely ellipsizing short labels during blur-roll transitions. Keep the active label (`TurnStatusVerb` in `web/src/views/chat/TurnStatusCapsuleBody.tsx`) in normal flex flow so the button measures its natural width, and position only the transient outgoing ghost text (`verb.outgoing`) absolutely (`top-0 left-0 pointer-events-none`) with no inline `width` freeze.
+
+## Reconcile queue ownership when dispatch metadata arrives (#20181)
+
+A queue push can arrive before a local send learns the queue that preceded its POST. Revisit unmatched server rows
+when the local candidates change, even if the queue snapshot is unchanged. Compare occurrence counts with the queue
+at dispatch so an older equal message never settles a new send. Transcript reconciliation must also inspect every
+loaded user segment: background supervision can push a real message beyond an arbitrary tail window before React
+observes its echo. Preserve exact `client_msg_id` matches and one-copy-per-send matching for untagged transcripts.
+
+Optimistic reconciliation does not reconcile two transcript records for the same send. When an accepted input is
+replayed under a different record ID, render its latest `client_msg_id`-owned record once, keeping its full set of
+blocks and the earlier work. Keep the transport items unchanged for history coverage. Never deduplicate historical
+inputs by their visible text: two deliberate sends can contain the same quote and comment. A browser sample that
+only observes a pending bubble becoming one history row does not exercise transcript-to-transcript replay; record
+both transcript IDs and their client message IDs before attributing a reported duplicate to that path.
+
+### Quote headings are not send identities
+
+A comment starts with a shared heading and selected passage. Matching only the first twelve normalized characters
+can bind a later comment to an older unmatched send, leaving the actual send as a second optimistic bubble. Compare
+every available normalized character while preserving prefix compatibility for clipped records and pages. Exercise
+the node receipt binding as well as the Web projection: client-side reconciliation correctly rejects an authoritative
+tag naming a different send, so removing that identity check would hide independent messages.
+
+## Targeted quota checks must not fan out to other collectors (#19387)
+
+After a native launcher query has collected its windows, read back the hub's stored windows with GET. Do not follow it
+with the all-account Refresh action: another provider's collector can time out and keep the target's successful query
+waiting. Propagate readback failures to the check button instead of swallowing them and reporting success. Preserve the
+shared reading sequence and credential fence so stale polls or another sign-in cannot overwrite the new result. Regress
+both a successful native check followed by changed readings and a successful check followed by a failed readback.
+
+## New Agent directory labels are not launch paths (#21085)
+
+Inbox forwards context without a directory preset. New Agent restores the computer's last folder from browser storage;
+nonempty text there is not proof of an absolute path. Gate both the Start button and keyboard admission, and send the
+resolved directory through normal starts, worktree preparation and comparisons. A tilde expansion belongs to the matching
+computer, manager, credential and directory request. Keep discovery failures and blocked-start recovery visible even when
+Advanced options is collapsed.
+
+
+## Cached discovery and acknowledged mutations (#21085)
+
+A quick snapshot read is not a refresh-after-write barrier. Keep ordinary polling fast, but explicitly request bounded
+fresh discovery after a workspace mutation or a user's refresh. An already-running poll can have captured the host
+before the mutation: finish it, then read again within the same deadline. Mark timeout fallback stale, and never
+mutate a shared flight's response map to annotate one caller.
+
+## Assistant background rounds need their own composer presentation (#21177)
+
+Runtime background flags describe commands, workflows and subagents after a foreground turn ends. An Assistant
+supervision round is itself a model turn, so those flags can remain absent while the transcript correctly folds it
+as background activity. Reuse its supervision source and `backgroundSource` for the latest input-bearing segment
+when presenting Send/Stop, including streamed background output. A new owner input must restore foreground controls. Test both empty and
+typed drafts, sending, and the transition back to an interruptible owner turn. Include generic session routes:
+the session's Assistant identity is authoritative even when the page does not pass the `assistant` prop.

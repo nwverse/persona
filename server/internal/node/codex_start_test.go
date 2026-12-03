@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -149,6 +150,59 @@ func TestCodexStartAnswersWithTheThread(t *testing.T) {
 	}
 }
 
+// herdr numbers its workspaces again after its server restarts, so a start's new tab can get the pane id of a tab an
+// older session ran in, and the hub hands that session's binding back on every connection (#14682). The Codex started
+// there is its own session only: until its thread is known the pane is not listed as the older session, which then is
+// not left behind in the new folder, and the older session's record no longer names the pane.
+func TestCodexStartInAReusedPaneIsNoOlderSession(t *testing.T) {
+	withCodexLaunchers(t, map[string][]string{"codex": {"codex"}})
+	n, f, cwd, _ := codexStartHerdr(t, time.Second)
+	const older = "5b0e9a52-6f3c-4d21-9a7e-2c8b1d4f6e30" // ran in a tab w1:p2 before herdr's restart
+	n.state.put(older, sessionState{Launcher: "claude", Cwd: mkdir(t, filepath.Join(n.home, "elsewhere")), Pane: "w1:p2"})
+	n.mu.Lock()
+	n.panes["w1:p2"] = older // as the hub's stored bindings come back (fetchState)
+	n.mu.Unlock()
+	typed := make(chan struct{}, 1)
+	f.after(func(c herdrCall) {
+		if c.Method == "pane.send_input" && str(c.Params["pane_id"]) == "w1:p2" {
+			select {
+			case typed <- struct{}{}:
+			default:
+			}
+		}
+	})
+	params, _ := json.Marshal(map[string]any{"cwd": "~/proj", "launcher": "codex", "prompt": "hello"})
+	done := make(chan error, 1)
+	go func() {
+		_, err := n.handle(context.Background(), "session.start", params)
+		done <- err
+	}()
+	select {
+	case <-typed:
+	case err := <-done:
+		t.Fatalf("the start ended before it typed anything: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the start typed nothing in 10 s")
+	}
+	// Codex runs in the pane and has written no thread yet: herdr names no session for it.
+	for _, s := range listSessions(t, n) {
+		if s.SessionID == older && (s.Agent == "codex" || s.PaneID != "" || s.Cwd == cwd) {
+			t.Errorf("while the start waits for its thread, the older session is listed as the new tab's: %+v", s)
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range listSessions(t, n) {
+		if s.SessionID == older && (s.Agent == "codex" || s.PaneID != "" || s.Cwd == cwd) {
+			t.Errorf("after the start, the older session is listed as the new tab's: %+v", s)
+		}
+	}
+	if st, _ := n.state.get(older); st.Pane != "" {
+		t.Errorf("the older session's record still names the pane: %+v", st)
+	}
+}
+
 func TestCodexStartUsesThePurposeModel(t *testing.T) {
 	withCodexLaunchers(t, map[string][]string{"cx": {"codex", "--model=old", "-c", "model_reasoning_effort=low"}})
 	n, _, _, _ := codexStartHerdr(t, 0)
@@ -159,6 +213,37 @@ func TestCodexStartUsesThePurposeModel(t *testing.T) {
 	want := []string{"codex", "-c", "model_reasoning_effort=low", "--model", "purpose-model"}
 	if strings.Join(ran, "\x00") != strings.Join(want, "\x00") {
 		t.Fatalf("runs %q, want %q", ran, want)
+	}
+}
+
+func TestCodexStartKeepsPinWhenLauncherDefaultChanges(t *testing.T) {
+	const pin = "gpt-6.2-sol"
+	for _, current := range []string{pin, "gpt-6.2-astra"} {
+		t.Run(current, func(t *testing.T) {
+			for _, tc := range []struct {
+				name  string
+				model any
+				want  []string
+			}{
+				{"pinned", pin, []string{"codex", "--model", pin}},
+				{"follow with null", nil, []string{"codex", "-m", current}},
+				{"follow with empty ID", "", []string{"codex", "-m", current}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					withCodexLaunchers(t, map[string][]string{"cx": {"codex", "-m", current}})
+					n, _, _, _ := codexStartHerdr(t, 0)
+					_, err := request(t, n, "session.start", map[string]any{
+						"cwd": "~/proj", "launcher": "cx", "prompt": "hello", "model": tc.model,
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !slices.Equal(ran, tc.want) {
+						t.Fatalf("runs %q, want %q", ran, tc.want)
+					}
+				})
+			}
+		})
 	}
 }
 
@@ -325,15 +410,19 @@ func TestCodexStartBypassLauncherArguments(t *testing.T) {
 	}
 }
 
-func TestCodexStartRefusals(t *testing.T) {
+func TestCodexStartAsyncRequestReturnsTheRealThread(t *testing.T) {
 	withCodexLaunchers(t, map[string][]string{"codex": {"codex"}})
-	n, _, _, cmds := codexStartHerdr(t, 0)
-	_, err := request(t, n, "session.start", map[string]any{"cwd": "~/proj", "launcher": "codex", "prompt": "hi", "async": true})
-	if code, _ := refusalOf(t, err); code != "codex_needs_prompt" {
-		t.Errorf("async: %v", err)
+	n, _, cwd, cmds := codexStartHerdr(t, 100*time.Millisecond)
+	res, err := request(t, n, "session.start", map[string]any{"cwd": "~/proj", "launcher": "codex", "prompt": "hi", "async": true})
+	if err != nil {
+		t.Fatalf("Codex async request: %v", err)
 	}
-	if len(*cmds) != 0 {
-		t.Errorf("ran %q", *cmds)
+	s := decodeSessions(t, []any{res["session"]})[0]
+	if s.SessionID != startThread || s.Agent != "codex" || s.Cwd != cwd || s.Starting {
+		t.Fatalf("answered %+v, want the completed Codex thread %s", s, startThread)
+	}
+	if len(*cmds) != 1 || !slices.Equal(ran, []string{"codex"}) {
+		t.Fatalf("Codex commands %q, argv %q", *cmds, ran)
 	}
 }
 
@@ -452,9 +541,11 @@ func TestCodexStartFailureShowsATopDialog(t *testing.T) {
 	t.Cleanup(func() { codexStartWait = old })
 	n, f, _, _ := codexStartHerdr(t, time.Hour)
 	tallPane(f, 51)
-	f.setScreen("w1:p2", "  Sign in with ChatGPT\n\n› 1. Sign in with ChatGPT\n  2. Sign in with Device Code\n  3. Sign in another way\n\n  Press enter to continue\n")
+	// A dialog the start does not answer: neither the trust dialog, an update offer nor the sign-in screen, which ends
+	// the start at once (TestCodexStartOnSignInScreenFailsAtOnce).
+	f.setScreen("w1:p2", "  Pick a color theme\n\n› 1. Dark\n  2. Light\n  3. Match the terminal\n\n  Press enter to continue\n")
 	_, err := request(t, n, "session.start", map[string]any{"cwd": "~/proj", "launcher": "codex", "prompt": "hi"})
-	if err == nil || !strings.Contains(err.Error(), "没认出它这次的会话") || !strings.Contains(err.Error(), "Sign in another way") {
+	if err == nil || !strings.Contains(err.Error(), "没认出它这次的会话") || !strings.Contains(err.Error(), "Match the terminal") {
 		t.Errorf("err %v", err)
 	}
 	if keys := f.trace("pane.send_keys"); len(keys) != 0 {
@@ -1051,7 +1142,7 @@ alias dmcc='ANTHROPIC_BASE_URL=http://127.0.0.1:8 claude'
 	}
 	// Plain codex on the PATH is a launcher of its own.
 	list, codex, _, _ = mergeLaunchers(launcherBegin + "\x1d\x1d/usr/local/bin/codex\n" + launcherEnd)
-	if len(list) != 2 || list[1].Name != "codex" || list[1].Agent != "codex" || len(codex["codex"]) != 1 {
+	if len(list) != 1 || list[0].Name != "codex" || list[0].Agent != "codex" || len(codex["codex"]) != 1 {
 		t.Errorf("plain codex: %+v %v", list, codex)
 	}
 }
@@ -1167,5 +1258,61 @@ for arg do printf 'arg=%s\n' "$arg"; done
 				}
 			})
 		}
+	}
+}
+
+func TestStartCodexRejectsInvalidConfigModelWhenUnset(t *testing.T) {
+	t.Run("unset model fails fast before opening tab", func(t *testing.T) {
+		n, f, cwd, _ := codexStartHerdr(t, 0)
+		if err := os.MkdirAll(n.codexHome(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(n.codexHome(), "config.toml"), []byte("model = \"GPT-6.2 Sol\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", []string{"codex"}, modelExecution{}, "hello", "w1", "", "")
+		if err == nil || refusalCode(err) != "codex_invalid_config_model" || !strings.Contains(err.Error(), "gpt-6.2-sol") {
+			t.Fatalf("got err=%v (code=%q), want codex_invalid_config_model suggesting gpt-6.2-sol", err, refusalCode(err))
+		}
+		if len(f.trace("tab.create")) != 0 {
+			t.Fatalf("expected fail-fast before tab.create, got %v", f.trace("tab.create"))
+		}
+	})
+
+	t.Run("explicit model bypasses invalid config.toml model", func(t *testing.T) {
+		n, _, cwd, _ := codexStartHerdr(t, 5*time.Millisecond)
+		if err := os.MkdirAll(n.codexHome(), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(n.codexHome(), "config.toml"), []byte("model = \"GPT-6.2 Sol\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s, err := n.startCodex(t.Context(), n.defaultHost().(host.Launcher), cwd, "codex", []string{"codex"}, modelExecution{Model: "gpt-6.2-sol"}, "hello", "w1", "", "")
+		if err != nil {
+			t.Fatalf("explicit model startCodex failed: %v", err)
+		}
+		if s == nil {
+			t.Fatal("expected session")
+		}
+	})
+}
+
+func TestCodexExecutionDefaultPlaceholder(t *testing.T) {
+	for _, argv := range [][]string{{"codex", "exec"}, {"codex", "--model", "default", "exec"}, {"codex", "--model=default", "exec", "--"}} {
+		for _, model := range []string{"", "default"} {
+			got := codexExecutionArgs(argv, modelExecution{Model: model})
+			for _, arg := range got {
+				if arg == "default" || arg == "--model=default" {
+					t.Fatalf("placeholder reached Codex: %v", got)
+				}
+			}
+		}
+	}
+}
+
+func TestCodexPlaceholderKeepsLauncherDefault(t *testing.T) {
+	got := codexExecutionArgs([]string{"codex", "--model", "configured-model", "exec"}, modelExecution{Model: "default"})
+	if !slices.Contains(got, "configured-model") {
+		t.Fatalf("lost target launcher default: %v", got)
 	}
 }

@@ -16,6 +16,9 @@
   "wait_kind_question": "问题无人回答",
   "wait_kind_permission": "权限无人批准",
   "wait_kind_private": "私密卡等你处理",
+  "wait_kind_park_follow_up": "需要跟进",
+  "park_reminder_delivered": "提醒已送达主管，仍未处置。",
+  "park_reminder_unconfirmed": "尚未确认提醒送达，仍未处置。",
   "wait_kind_parked": "挂起中",
   "wait_kind_capacity": "没有名额",
   "wait_kind_orphaned": "没有 Agent 在跑",
@@ -43,5 +46,8 @@
   "later_handled": "已标记为处理过。",
   "pr_followup_host_not_connected": "未监控：{host} 未连接。",
   "pr_followup_unsupported_host": "未监控：Persona 暂不支持读取 {host} 上的评审或冲突状态。",
-  "pr_followup_unwatched": "未监控：代码托管未连接。"
+  "pr_followup_unwatched": "未监控：代码托管未连接。",
+  "supervision_deferred": "留到早晚报查看的跟进",
+  "supervision_triage_unavailable": "后台模型暂时不可用。",
+  "supervision_triage_invalid": "后台模型未给出有效判断。"
 }

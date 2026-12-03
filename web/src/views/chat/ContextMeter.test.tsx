@@ -44,17 +44,17 @@ describe("ContextMeter", () => {
   it("names both shares for assistive technology and in the tooltip", () => {
     const html = renderToStaticMarkup(<ContextMeter session={s} />);
     expect(html).toMatch(/^<button type="button" aria-haspopup="dialog" aria-expanded="false"/);
-    expect(html).toContain('aria-label="上下文 39%（已用），还剩 61%"');
-    expect(html).toContain('role="progressbar" aria-label="上下文 39%（已用），还剩 61%" aria-valuenow="39"');
-    expect(html).toMatch(/title="上下文 39%（已用），还剩 61%\n上下文是 Agent/);
-    expect(html).toContain('aria-description="上下文是 Agent 在这段对话里能记住的量');
+    expect(html).toContain('aria-label="上下文已用 39%，剩余 61%"');
+    expect(html).toContain('role="progressbar" aria-label="上下文已用 39%，剩余 61%" aria-valuenow="39"');
+    expect(html).toMatch(/title="上下文已用 39%，剩余 61%\n上下文表示 Agent/);
+    expect(html).toContain('aria-description="上下文表示 Agent 在当前对话中能够记住的内容容量');
     expect(html).not.toContain("opus");
   });
   it("keeps the labelled share and popover button in compact mode", () => {
     const html = renderToStaticMarkup(<ContextMeter session={s} compact />);
     expect(html).toMatch(/^<button type="button" aria-haspopup="dialog"/);
     expect(html).toContain(">上下文 39%<");
-    expect(html).toContain('aria-label="上下文 39%（已用），还剩 61%"');
+    expect(html).toContain('aria-label="上下文已用 39%，剩余 61%"');
     expect(html).not.toContain("progressbar");
     expect(html).not.toContain("opus");
     expect(renderToStaticMarkup(<ContextMeter session={{ ...s, context_tokens: 0 }} compact />)).toBe("");
@@ -64,8 +64,8 @@ describe("ContextMeter", () => {
       <ContextMeter session={{ ...s, agent: "agy", model: "custom", context_tokens: 7200, context_window: 0 }}
         items={[{ id: "1", seq: 1, role: "assistant", kind: "text", usage: [{ in: 25_000 }] }]} />,
     );
-    expect(html).toContain(t("context.current_tokens", { tokens: "7.2k" }));
-    expect(html).not.toMatch(/progressbar|%|25.0k/);
+    expect(html).toContain(t("context.current_tokens", { tokens: "7.2K" }));
+    expect(html).not.toMatch(/progressbar|%|25K/);
   });
   it("shows a compact token pill when context window is unknown but item token usage exists", () => {
     const html = renderToStaticMarkup(
@@ -75,7 +75,7 @@ describe("ContextMeter", () => {
         assistant
       />,
     );
-    expect(html).toContain("4.0k tok");
+    expect(html).toContain("4K tok");
     expect(html).not.toContain("progressbar");
   });
   it("deduplicates subagent reports by per-field maxima so the pill total matches aggregateSessionTokens", () => {
@@ -100,7 +100,7 @@ describe("ContextMeter", () => {
         ]}
       />,
     );
-    // max(1200, 900) + max(400, 700) = 1900 -> 1.9k tok (not max(1600, 1600) = 1.6k tok)
-    expect(html).toContain("1.9k tok");
+    // max(1200, 900) + max(400, 700) = 1900 -> 1.9K tok (not max(1600, 1600) = 1.6K tok)
+    expect(html).toContain("1.9K tok");
   });
 });

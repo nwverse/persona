@@ -2,6 +2,8 @@ package lark
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"slices"
 	"strconv"
@@ -37,14 +39,18 @@ func (s core) FeishuAction(ctx context.Context, p FeishuAction) (*botcard.CardRe
 func (s core) botCardAction(ctx context.Context, a *botcard.CardAction, action string) *botcard.CardResponse {
 	l := s.botLang(ctx)
 	switch a.Str("a") {
-	case "nop": // a link of a "more" menu was opened: nothing to do
+	case "nop": // backwards-compatibility for legacy already-sent cards whose "_open" overflow callback maps to nop
 		return nil
 	case "ix":
 		return s.answerFromCard(ctx, a, action)
+	case "rd": // a /read's answer held for the owner: post it into the group, or not (read_held.go)
+		return s.readHeldAction(ctx, a)
 	case "accept":
 		// The hub checked the owner pressed it; marking a task verified approves nothing. The decision is the core's
 		// (its acceptance ledger and decisions), and so is what the toast says.
 		return toast(s.h.AcceptAction(ctx, a))
+	case "batch_decide":
+		return s.batchDecideAction(ctx, a)
 	case "later_done": // the Handled button of a question that can wait, on a briefing card (later.go)
 		ok, err := s.h.LaterHandled(ctx, a.Str("id"))
 		if err != nil { // the queue (or a question's to-do) can't be read or written: the question stays, the button works again
@@ -140,7 +146,7 @@ func (s core) botCardAction(ctx context.Context, a *botcard.CardAction, action s
 		// A progress card may outlive its run when its final edit was refused.
 		f, _ := s.feishuFeatures(ctx)
 		t := botTarget{Kind: a.Str("k"), MachineID: a.Str("m"), SessionID: a.Str("s")}
-		return toast(s.h.StopProgressCard(ctx, f, t, a.Context.MessageID))
+		return toast(s.stopProgressCard(ctx, f, t, a.Context.MessageID))
 	}
 	return toast("info", i18n.T(l, "assistant-feishu_cards.card_expired"))
 }
@@ -149,10 +155,168 @@ func (s core) botCardAction(ctx context.Context, a *botcard.CardAction, action s
 // Feishu's 3 seconds, and the press came over the bus (the timing "card_answer_wait").
 const cardAnswerWait = 1500 * time.Millisecond
 
+// botBatchReplayWindow is how long a completed batch_decide press is remembered per (messageID, payloadDigest)
+// so a rapid double-click or Feishu 3s redelivery returns an idempotent toast without overwriting the redrawn card.
+const botBatchReplayWindow = 15 * time.Second
+
+const batchDoneMaxEntries = 256
+
+func batchReplayKey(mid string, a *botcard.CardAction) string {
+	if mid == "" || a == nil {
+		return ""
+	}
+	raw, err := json.Marshal(a.Action.Value["items"])
+	if err != nil {
+		raw = []byte(a.Str("items"))
+	}
+	sum := sha256.Sum256(raw)
+	return mid + "|" + hex.EncodeToString(sum[:8])
+}
+
+// acquireBatchCard claims the card for one press. It returns "" when the press may run, or the toast text key that
+// answers a press that must not (one already working, or a completed press replayed).
+func (s core) acquireBatchCard(mid, replayKey string) string {
+	if mid == "" {
+		return ""
+	}
+	now := s.fbot().clock()
+	window := s.timing("batch_replay_window")
+	s.t.mu.Lock()
+	defer s.t.mu.Unlock()
+	if s.t.batchInFlight == nil {
+		s.t.batchInFlight = map[string]bool{}
+	}
+	if s.t.batchInFlight[mid] {
+		return "assistant-feishu_cards.working_on_it"
+	}
+	if replayKey != "" && window > 0 && len(s.t.batchDone) > 0 {
+		for k, at := range s.t.batchDone {
+			if now.Sub(at) >= window {
+				delete(s.t.batchDone, k)
+			}
+		}
+		if at, ok := s.t.batchDone[replayKey]; ok && now.Sub(at) < window {
+			return "assistant-feishu_cards.already_handled"
+		}
+	}
+	s.t.batchInFlight[mid] = true
+	return ""
+}
+
+func (s core) finishBatchCard(mid, replayKey string, completed bool) {
+	if mid == "" {
+		return
+	}
+	now := s.fbot().clock()
+	window := s.timing("batch_replay_window")
+	s.t.mu.Lock()
+	defer s.t.mu.Unlock()
+	delete(s.t.batchInFlight, mid)
+	if !completed || replayKey == "" || window <= 0 {
+		return
+	}
+	if s.t.batchDone == nil {
+		s.t.batchDone = map[string]time.Time{}
+	}
+	for k, at := range s.t.batchDone {
+		if now.Sub(at) >= window {
+			delete(s.t.batchDone, k)
+		}
+	}
+	if len(s.t.batchDone) >= batchDoneMaxEntries {
+		var oldestKey string
+		var oldestAt time.Time
+		for k, at := range s.t.batchDone {
+			if oldestKey == "" || at.Before(oldestAt) {
+				oldestKey, oldestAt = k, at
+			}
+		}
+		if oldestKey != "" {
+			delete(s.t.batchDone, oldestKey)
+		}
+	}
+	s.t.batchDone[replayKey] = now
+}
+
+func batchResponseCompleted(resp *botcard.CardResponse) bool {
+	return resp != nil && resp.Card != nil && (resp.Toast == nil || resp.Toast.Type != "error")
+}
+
+// batchDecideAction executes a grouped batch decision confirm press within Feishu's 3s callback budget:
+// fast completions return the toast and redrawn card inline; slower agent deliveries return "Working on it…"
+// and edit the card in place via botUpdateCard once finished. Concurrent presses on the same card message are
+// serialized, and rapid post-completion replays of the same payload return an idempotent toast without
+// clobbering the redrawn card.
+func (s core) batchDecideAction(ctx context.Context, a *botcard.CardAction) *botcard.CardResponse {
+	l := s.botLang(ctx)
+	mid := a.Context.MessageID
+	replayKey := batchReplayKey(mid, a)
+	if busy := s.acquireBatchCard(mid, replayKey); busy != "" {
+		return toast("info", i18n.T(l, busy))
+	}
+	done := make(chan *botcard.CardResponse, 1)
+	s.t.workers.Add(1)
+	go func() {
+		defer s.t.workers.Done()
+		defer close(done)
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+		defer cancel()
+		done <- s.h.BatchDecisionAction(rctx, a)
+	}()
+	timer := time.NewTimer(s.timing("card_answer_wait"))
+	defer timer.Stop()
+	select {
+	case resp, ok := <-done:
+		s.finishBatchCard(mid, replayKey, ok && batchResponseCompleted(resp))
+		if !ok {
+			return toast("error", i18n.T(l, "http-status.unavailable"))
+		}
+		return resp
+	case <-timer.C:
+		s.t.workers.Add(1)
+		go func() {
+			var completed bool
+			defer s.t.workers.Done()
+			defer func() { s.finishBatchCard(mid, replayKey, completed) }()
+			resp, ok := <-done
+			if !ok || resp == nil {
+				return
+			}
+			completed = batchResponseCompleted(resp)
+			if mid == "" {
+				return
+			}
+			uCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer cancel()
+			if resp.Card != nil {
+				if c, isCard := resp.Card.Data.(*botcard.Card); isCard {
+					if err := s.botUpdateCard(uCtx, mid, c); err == nil {
+						return
+					} else {
+						s.logf("bots: batch decide redraw: %v", err)
+					}
+				}
+			}
+			if resp.Toast != nil && resp.Toast.Content != "" {
+				s.botNote(uCtx, mid, resp.Toast.Content)
+			}
+		}()
+		return toast("info", i18n.T(l, "assistant-feishu_cards.working_on_it"))
+	}
+}
+
 // answerFromCard turns a press on an interaction card into the same answer the app would give, and resolves it.
 func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action string) *botcard.CardResponse {
 	l := s.botLang(ctx)
 	id := a.Str("id")
+	var expected *time.Time
+	if raw := strings.TrimSpace(a.Str("created_at")); raw != "" {
+		at, err := time.Parse(time.RFC3339Nano, raw)
+		if err != nil {
+			return toast("info", i18n.T(l, "assistant-feishu_cards.card_expired"))
+		}
+		expected = &at
+	}
 	var got struct {
 		Interaction proto.Interaction `json:"interaction"`
 		OK          bool              `json:"ok"`
@@ -168,14 +332,15 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 	}
 	if !got.OK {
 		// Over for good (answered elsewhere, maybe while the assistant was away): this card is closed as such, its
-		// buttons gone.
-		b := s.fbot()
-		b.mu.Lock()
-		s.loadBotLocked(ctx)
-		card, had := b.cards[id]
-		s.keepBotCardLocked(id, nil)
-		b.mu.Unlock()
+		// buttons gone. A same-ID replacement already in the ledger is not the occurrence pressed here.
 		ix := proto.Interaction{ID: id}
+		if expected != nil {
+			ix.CreatedAt = *expected
+		}
+		card, had, same := s.takeBotCardOccurrence(id, ix)
+		if !same {
+			return toast("info", i18n.T(l, "assistant-feishu_cards.already_handled"))
+		}
 		if had {
 			ix = card.Ix
 		}
@@ -184,6 +349,11 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 			Card: s.answeredCard(ctx, ix, ended).Raw()}
 	}
 	ix := got.Interaction
+	if expected != nil && !ix.CreatedAt.Equal(*expected) {
+		// The live card is a same-ID replacement, not the operation pressed here.
+		// Reject before consuming an owner action or mutating either bot card.
+		return toast("info", i18n.T(l, "assistant-feishu_cards.already_handled"))
+	}
 	type outcome struct {
 		ok  bool
 		err error
@@ -212,7 +382,7 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 		go func() {
 			rctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
-			ok, err := s.h.ClarifyInteraction(rctx, id, question, clientMsgID, action, a.Context.ChatID, a.Context.MessageID)
+			ok, err := s.h.ClarifyInteractionAt(rctx, id, question, clientMsgID, action, a.Context.ChatID, a.Context.MessageID, expected)
 			done <- outcome{ok, err}
 		}()
 		select {
@@ -301,11 +471,12 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 		return toast("error", i18n.T(l, "assistant-feishu_cards.unknown_action"))
 	}
 	// This card is closed by the answer below, not again when the interaction ends.
-	b := s.fbot()
-	b.mu.Lock()
-	card, had := b.cards[id]
-	s.keepBotCardLocked(id, nil)
-	b.mu.Unlock()
+	// The occurrence check makes the optimistic removal a compare-and-swap: a
+	// replacement announced after the lookup must stay answerable.
+	card, had, same := s.takeBotCardOccurrence(id, ix)
+	if !same {
+		return toast("info", i18n.T(l, "assistant-feishu_cards.already_handled"))
+	}
 	restore := func(ctx context.Context) bool {
 		if had {
 			return s.botRestoreCard(ctx, id, card)
@@ -318,7 +489,7 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 	go func() {
 		rctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		ok, err := s.h.ResolveInteraction(rctx, id, r, action)
+		ok, err := s.h.ResolveInteractionAt(rctx, id, r, action, expected)
 		done <- outcome{ok, err}
 	}()
 	select {
@@ -328,7 +499,15 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 			restore(ctx)
 			return toast("error", clip(oneLine(o.err.Error()), 80))
 		case !o.ok:
-			return toast("info", i18n.T(l, "assistant-feishu_cards.already_handled"))
+			// Not taken: answered elsewhere while this press was out, as a late press can be. The card left the records
+			// above, so its interaction.ended finds nothing to close (#12499): put it back while it still waits, else
+			// close it here as handled, its buttons gone.
+			lost := i18n.T(l, "assistant-feishu_cards.already_handled")
+			if restore(ctx) {
+				return toast("info", lost)
+			}
+			return &botcard.CardResponse{Toast: &botcard.Toast{Type: "info", Content: lost},
+				Card: s.answeredCard(ctx, ix, i18n.T(l, "assistant-feishu_cards.handled")).Raw()}
 		}
 		return &botcard.CardResponse{Toast: &botcard.Toast{Type: "success", Content: how}, Card: s.answeredCard(ctx, ix, how).Raw()}
 	case <-time.After(s.timing("card_answer_wait")):
@@ -371,21 +550,52 @@ func (s core) answerFromCard(ctx context.Context, a *botcard.CardAction, action 
 	}
 }
 
+// differentBotCardOccurrence distinguishes two occurrence-bearing cards under
+// one runtime ID. A zero timestamp is the legacy ID-only form and retains its
+// old behavior; newly written ledger entries always carry the timestamp.
+func differentBotCardOccurrence(a, b proto.Interaction) bool {
+	return !a.CreatedAt.IsZero() && !b.CreatedAt.IsZero() &&
+		(!a.CreatedAt.Equal(b.CreatedAt) || a.MachineID != b.MachineID || a.SessionID != b.SessionID)
+}
+
+// takeBotCardOccurrence removes id's ledger entry only if it still represents
+// expected. same is false when a same-ID replacement arrived after the lookup.
+func (s core) takeBotCardOccurrence(id string, expected proto.Interaction) (card botCard, had, same bool) {
+	b := s.fbot()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	s.loadBotLocked(context.Background())
+	card, had = b.cards[id]
+	if had && differentBotCardOccurrence(card.Ix, expected) {
+		return card, true, false
+	}
+	s.keepBotCardLocked(id, nil)
+	return card, had, true
+}
+
 // botRestoreCard puts back the card of interaction id, closed optimistically for an answer that did not go through,
 // unless the hub says it is no longer pending: it ended while the answer was out, and its interaction.ended found no
 // card to close, so putting it back would leave a card waiting that nothing answers (#5012). When that cannot be
-// asked either, the card is put back, as before. It reports whether the card waits again.
+// asked either, the card is put back, as before. A different occurrence, live or already in the ledger, is never
+// overwritten. It reports whether the card waits again.
 func (s core) botRestoreCard(ctx context.Context, id string, card botCard) bool {
 	var got struct {
-		OK bool `json:"ok"`
+		OK          bool              `json:"ok"`
+		Interaction proto.Interaction `json:"interaction"`
 	}
-	if err := s.appCallTo(ctx, assistantwire.AppInteractions, InteractionsGet, map[string]any{"interaction_id": id}, &got); err == nil && !got.OK {
-		return false
+	if err := s.appCallTo(ctx, assistantwire.AppInteractions, InteractionsGet, map[string]any{"interaction_id": id}, &got); err == nil {
+		if !got.OK || differentBotCardOccurrence(card.Ix, got.Interaction) {
+			return false
+		}
 	}
 	b := s.fbot()
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	s.loadBotLocked(ctx)
+	if current, ok := b.cards[id]; ok && differentBotCardOccurrence(card.Ix, current.Ix) {
+		return false
+	}
 	s.keepBotCardLocked(id, &card)
-	b.mu.Unlock()
 	return true
 }
 

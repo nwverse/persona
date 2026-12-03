@@ -27,10 +27,13 @@ type Config struct {
 	Lark lark.Config `json:"lark"`
 	// LarkGate and ConnectorGate: the rules for the assistant's Feishu writes and the connectors' writes
 	// (internal/connector/gate.go).
-	LarkGate      []proto.LarkRule     `json:"lark_gate,omitempty"`
-	ConnectorGate []connector.Rule     `json:"connector_gate,omitempty"`
-	GitHub        *githubwire.Config   `json:"github,omitempty"`
-	IMessage      *imessagewire.Config `json:"imessage,omitempty"`
+	LarkGate      []proto.LarkRule `json:"lark_gate,omitempty"`
+	ConnectorGate []connector.Rule `json:"connector_gate,omitempty"`
+	// ConnectorAutoConfirm: opt-in hub-side policies allowing verified extension installations to participate in
+	// guarded conditional auto-confirm for exact actions (all off by default; internal/connector/auto_confirm.go).
+	ConnectorAutoConfirm []connector.AutoConfirmPolicy `json:"connector_auto_confirm,omitempty"`
+	GitHub               *githubwire.Config            `json:"github,omitempty"`
+	IMessage             *imessagewire.Config          `json:"imessage,omitempty"`
 	// Google and Microsoft: mail's sign-ins (docs/extensions/mail.md).
 	Google           GoogleConfig      `json:"google"`
 	Microsoft        MicrosoftConfig   `json:"microsoft,omitempty"`
@@ -42,6 +45,8 @@ type Config struct {
 	TrustedExtensionMarkets []string `json:"trusted_extension_markets,omitempty"`
 	// ExtensionMarket configures outbound marketplace reads and package downloads.
 	ExtensionMarket ExtensionMarketConfig `json:"extension_market,omitempty"`
+	// ExtensionResources configures per-extension soft memory limits (GOMEMLIMIT) and Linux OOM eviction priority.
+	ExtensionResources extensionResourcesConfig `json:"extension_resources,omitempty"`
 	// ExtensionRuntime pins the shared engine; missing/unsupported enforcement blocks source activation.
 	ExtensionRuntime *denohost.Config  `json:"extension_runtime,omitempty"`
 	UIPageSessions   PageSessionLimits `json:"ui_page_sessions,omitempty"`
@@ -55,6 +60,8 @@ type Config struct {
 	// RemoteImages is manager.json's remote_images, read here for the avatars route's fetches (avatars.go) as the
 	// assistant reads it for /remote-image: its doh.
 	RemoteImages RemoteImagesConfig `json:"remote_images,omitempty"`
+	// MapTiles is the base map's tile source under extensions' maps (map_tiles.go): AMap's when absent.
+	MapTiles mapTilesConfig `json:"map_tiles,omitzero"`
 
 	dir      string
 	warnings []string // said once when the manager starts (loadConfig)
@@ -134,6 +141,14 @@ func loadConfig(dir, file string) (*Config, error) {
 			where = file
 		}
 		return cfg, fmt.Errorf("%s: connector_gate: %w", where, err)
+	}
+	if err := connector.ValidateAutoConfirmPolicies(cfg.ConnectorAutoConfirm); err != nil {
+		cfg.ConnectorAutoConfirm = nil
+		where := "hub.json"
+		if file != "" {
+			where = file
+		}
+		return cfg, fmt.Errorf("%s: connector_auto_confirm: %w", where, err)
 	}
 	if err := cfg.Lark.Validate(); err != nil { // was the hub's check at start; now the manager's, which uses it
 		cfg.warnings = append(cfg.warnings, err.Error()+": lark is not read")

@@ -33,18 +33,24 @@ nonisolated struct LarkConversation: Codable, Identifiable, Hashable, Sendable {
     var account: Int?
     /// Client only: whose account it is, shown beside Lark while more than one is signed in.
     var accountName: String?
+    /// Client only: the `contributes.messaging` source id this conversation belongs to (nil for legacy /api/v1/lark).
+    var sourceID: String?
+    /// Client only: display name of the messaging source (shown as a badge when multiple sources are active).
+    var sourceName: String?
 
     enum CodingKeys: String, CodingKey {
         case avatarURL = "avatar_url"
         case id, name, avatar, unread, muted, pinned, flagged, done, tags, preview
         case account = "ol_account", accountName = "account_name"
+        case sourceID = "source_id", sourceName = "source_name"
         case isGroup = "is_group", isTopic = "is_topic", markedUnread = "marked_unread", atMe = "at_me", atAll = "at_all"
         case previewSender = "preview_sender", isMine = "is_mine", updatedAt = "updated_at"
         case readPosition = "read_position", mentionPosition = "mention_position"
     }
 
     init(id: String, name: String, avatar: String? = nil, isGroup: Bool, isTopic: Bool? = nil, unread: Int = 0, atMe: Bool = false,
-         muted: Bool = false, preview: String = "", isMine: Bool = false, focus: String? = nil) {
+         muted: Bool = false, preview: String = "", isMine: Bool = false, focus: String? = nil,
+         sourceID: String? = nil, sourceName: String? = nil) {
         self.id = id
         self.name = name
         self.avatar = avatar
@@ -56,11 +62,17 @@ nonisolated struct LarkConversation: Codable, Identifiable, Hashable, Sendable {
         self.preview = preview
         self.isMine = isMine
         self.focus = focus
+        self.sourceID = sourceID
+        self.sourceName = sourceName
     }
 
-    /// What the chat's caches and listeners go by: its feed, apart per account (one group can be in two of them).
-    var key: String { Self.key(id, account: account) }
-    static func key(_ feed: String, account: Int?) -> String { account.map { "a\($0)-\(feed)" } ?? feed }
+    /// What the chat's caches and listeners go by: isolated by source id and account so two sources with the same
+    /// conversation id never collide.
+    var key: String { Self.key(id, account: account, sourceID: sourceID) }
+    static func key(_ feed: String, account: Int?, sourceID: String? = nil) -> String {
+        let base = account.map { "a\($0)-\(feed)" } ?? feed
+        return sourceID.map { "s:\($0):\(base)" } ?? base
+    }
 
     /// The number on the avatar: unread messages, or 1 for a chat marked unread.
     var badge: Int { unread > 0 ? unread : (markedUnread == true ? 1 : 0) }
@@ -113,12 +125,6 @@ nonisolated struct LarkFlaggedMessage: Codable, Identifiable, Hashable, Sendable
         case message, chatAvatarURL = "chat_avatar_url"
         case feedID = "feed_id", chatName = "chat_name", chatAvatar = "chat_avatar", flaggedAt = "flagged_at"
     }
-}
-
-nonisolated struct LarkLabel: Codable, Identifiable, Hashable, Sendable {
-    var id: String
-    var name: String
-    var count: Int?
 }
 
 /// One element of a message as the Lark gateway projects it (`MessagePart`): text runs, mentions, links, images,
@@ -287,20 +293,6 @@ extension APIClient {
         var conversations: [LarkConversation]
         var messages: [LarkFlaggedMessage]
     }
-    struct LarkChatLabels: Decodable {
-        var labelIDs: [String]
-        var labels: [LarkLabel]
-        enum CodingKeys: String, CodingKey { case labels; case labelIDs = "label_ids" }
-    }
-    /// What to change on a chat: Done, Pin, Flag, Mute, labels. Nil fields stay as they are.
-    struct LarkSettings: Encodable {
-        var done: Bool?
-        var pinned: Bool?
-        var flagged: Bool?
-        var muted: Bool?
-        var labelIDs: [String]?
-        enum CodingKeys: String, CodingKey { case done, pinned, flagged, muted; case labelIDs = "label_ids" }
-    }
     struct LarkReadReport: Encodable {
         var position: String
         var badgeCount: Int?
@@ -346,23 +338,7 @@ extension APIClient {
         if let source = messagingSource { return try await messagingConversations(source, cursor: nil, pinned: true).conversations }
         return try await get("/api/v1/lark/pinned", as: LarkConversations.self).conversations
     }
-    func larkLabels() async throws -> [LarkLabel] {
-        struct R: Decodable { var labels: [LarkLabel] }
-        return try await get("/api/v1/lark/labels", as: R.self).labels
-    }
-    func larkUnreadCount() async throws -> Int {
-        struct R: Decodable { var count: Int }
-        return try await get("/api/v1/lark/unread-count", as: R.self).count
-    }
     func larkFlags() async throws -> LarkFlags { try await get("/api/v1/lark/flags") }
-    func larkChatLabels(_ id: String) async throws -> LarkChatLabels { try await get("/api/v1/lark/conversations/\(id)/labels") }
-    func larkUpdate(_ id: String, _ settings: LarkSettings) async throws {
-        try await post("/api/v1/lark/conversations/\(id)/settings", body: settings)
-    }
-    struct LarkUnread: Encodable { var unread: Bool }
-    func larkSetUnread(_ id: String, unread: Bool) async throws {
-        try await post("/api/v1/lark/conversations/\(id)/unread", body: LarkUnread(unread: unread))
-    }
     /// A page of a chat: the latest (no cursor), older than `before`, newer than `after`, or around `around`;
     /// a topic group's threads with `topic`.
     /// Decoded off the main thread: an open chat asks again on every change in it, and a page of cards takes a few ms.
@@ -438,9 +414,10 @@ extension APIClient {
         }
         return try await get("/api/v1/lark/conversations/\(id)/members", query: ["q": query, "limit": String(limit)])
     }
-    /// Reports what the reader has seen (never sent just for opening a chat).
+    /// Reports what the reader has seen (never sent just for opening a chat, and skipped for sources without `read`).
     func larkRead(_ id: String, _ report: LarkReadReport) async throws {
         if let source = messagingSource {
+            if messagingCapabilities?.canRead == false { return }
             struct Body: Encodable { var position: String; var message_ids: [String]? }
             // A source takes at most 100 ids at a time (docs/extensions/extension-messaging.md): a long read goes in turns.
             let ids = report.messageIDs ?? []

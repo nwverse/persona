@@ -57,30 +57,63 @@ DOMAINS = [
     "desktops_mock",  # desktop client registration (hub/desktops.go), GET /mock/desktops, MOCK_DESKTOPS
     "bg_stalled_mock",  # an Agent whose background work stalled, still Working (#13744), MOCK_BG_STALLED
     "side_unread_mock",  # side sessions with unseen replies for the sidebar's Unread row (#13496), MOCK_SIDE_UNREAD
+    "herdr_repositories_mock",  # herdr repository grouping fixtures (#13505), MOCK_HERDR_REPOSITORIES
+    "project_headings_mock",  # same-named projects for the native By Project headings (#13558), MOCK_PROJECT_HEADINGS
     "github_mock",  # GitHub's sign-ins and MOCK_GITHUB_INBOX's thread page (/api/v1/connectors/github/…)
     "kb_selection_mock",  # Settings › Knowledge selection (/api/v1/kb/selection), MOCK_KB_SELECTION
+    "project_tree_mock",  # the knowledge base's projects as a tree with milestones (#12927), MOCK_KB_TREE
     "project_lessons_mock",  # a project's lessons from finished tasks (/api/v1/kb/projects/{id}/lessons…), MOCK_PROJECT_LESSONS
     "mail_mock",  # mail accounts and write paths (/api/v1/mail/…, GET /mock/mail), MOCK_MAIL, MOCK_GOOGLE, MOCK_OUTLOOK
     "hub_update_mock",  # the hub's own update (/api/v1/hub/update…, GET /mock/hub_update), MOCK_HUB_UPDATE
     "imessage_mock",  # Messages' reader (/api/v1/imessage…), MOCK_IMESSAGE; the connector stays in mock_hub.py
     "saved_prompts_mock",  # Settings › Saved Prompts (/api/v1/assistant/saved-prompts…), MOCK_SAVED_PROMPTS
+    "urgent_ring_mock",  # an urgent call ringing the web (GET /mock/urgent_ring, call_ring), MOCK_URGENT_RING
     "link_switch_mock",  # SSH to Persona Link scenarios (/api/v1/machines/{mid}/link-switch), MOCK_LINK_SWITCH
     "starred_mock",  # Starred messages (/api/v1/assistant/starred…), MOCK_STARRED
     "page_counts_mock",  # A paged session read with its counts, MOCK_PAGE_COUNTS
+    "space_order_mock",  # the Agents list's space order from the hub (#19276), MOCK_SPACE_ORDER
+    "orca_workers_mock",  # Orca workers folded into their coordinator's chat as side sessions (#4575), MOCK_ORCA_WORKERS
     "task_skip_mock",  # One scheduled occurrence, MOCK_SKIP_OCCURRENCE
     "outside_directions_mock",  # conversationless reporting directions (#8236), MOCK_OUTSIDE_DIRECTIONS
     "direction_sessions_mock",  # Move To… and one direction's page (#11516), MOCK_DIRECTION_SESSIONS
     "dock_mock",  # more of the main conversation's tasks waiting in the To Decide pager (#12831), MOCK_DOCK
     "meeting_finishing_mock",  # a meeting's final pass in progress for shots of the minutes line (#13461), MOCK_MEETING_FINISHING
+    "recordings_now_mock",  # meetings recorded now (GET /api/v1/recordings?now=1, #21156), MOCK_RECORDING_NOW
+    "weekly_review_mock",  # a ready weekly review with its meeting booked and its call (#19127), MOCK_WEEKLY_REVIEW
+    "live_calls_mock",  # the calls going on now on the owner's devices (#21320), MOCK_LIVE_CALLS
     "extension_scene_mock",  # UI version 11's scene on a made-up Home page (#12544), MOCK_EXTENSION_SCENE
+    "space_folders_mock",  # two of the MacBook's spaces with one name, in two folders (#13522), MOCK_SPACE_FOLDERS
     "extension_map_mock",  # UI version 12's map page, overview card, and tool_views (#14730), MOCK_EXTENSION_MAP
     "spaces_mock",  # domain spaces: tracks, kinds, SPACE.md, categories, extension trust (#13500), MOCK_SPACES
     "question_rail_mock",  # the main chat's question rail states and read marks (#13021), MOCK_QUESTION_RAIL
     "hub_modules_mock",  # a hub that publishes module flags: `modules` and `module.<id>` (#13849), MOCK_HUB_MODULES
     "usage_map_mock",  # the disk usage map: scan, trash, cleanup and an offload provider (#14576), MOCK_USAGE_MAP
     "machine_load_mock",  # moderate CPU with work queued on some cores: MOCK_LOAD_QUEUE (#12519)
+    "orca_stopped_mock",  # Orca installed and not running, or incompatible, in the engine rows (#17037), MOCK_ORCA_STOPPED
+    "todo_calendar_mock",  # a month of synthetic to-dos around today for calendar screenshots, MOCK_TODO_CALENDAR
     "todo_wait_reasons_mock",  # to-dos waiting for different reasons with the hub's typed `wait` (#16168), MOCK_TODO_WAIT_REASONS
     "dashboards_mock",  # Dashboards: the -pages places and pages, the `dashboards` switch (#15017), MOCK_DASHBOARDS
+    "kb_chat_inbox_mock",  # a chat's Inbox items on its knowledge page and its items' kb_chat (#15356), MOCK_KB_CHAT_INBOX
+    "command_input_mock",  # an Antigravity command waiting at a prompt (#14527), MOCK_COMMAND_INPUT
+    "recording_minutes_debates_mock",  # disagreements in meeting minutes (#16728), POST /mock/recording_minutes_debates
+    "recording_speakers_mock",  # meeting speakers samples and edit route (#17674), POST /api/v1/recordings/{id}/speakers
+    "orca_chat_launchers_mock",  # the server's Orca chat launchers in New Agent (#17047), MOCK_ORCA_CHAT_LAUNCHERS
+    "orca_chat_starts_mock",  # the server's "Start new Agents as Orca chats" switch (#17650), MOCK_ORCA_CHAT_STARTS
+    "prompt_cache_mock",  # an idle Agent whose prompt cache expired, for the line over its composer (#18249), MOCK_PROMPT_CACHE
+    "plan_start_mock",  # open plan start presentation reason and legacy variant (#17853, #18546), MOCK_PLAN_START_REASON
+    "feishu_group_access_mock",  # Lark bot group access policy and fixtures (#16848, #18546), MOCK_BOT_GROUP
+    "sent_shapes_mock",  # sent photo hit-area fixtures (#18234, #18546), MOCK_SENT_SHAPES
+    "viewer_shapes_mock",  # large image viewer zoom fixtures (#18225, #18546), MOCK_VIEWER_SHAPES
+    "guard_switches_mock",  # the 2026-12-01 freeze batch: MOCK_SIDE_CHAT, MOCK_LOOSE, MOCK_INBOX_RETRY, MOCK_HOST_LAUNCHERS_SECONDS, MOCK_SPACE_DIRTY (#19405)
+    "everyday_screens_mock",  # the #19554 everyday-screen states: MOCK_TODO_FOLLOW rows and MOCK_INBOX_OFFERS=old (#19554)
+    "mesh_pair_mock",  # mesh center health and member-to-center forwarding for #19592: MOCK_MESH_CENTER, MOCK_MESH_FORWARD
+    "feishu_chat_mock",  # Feishu chat page, topic group, and Moments fixtures (MOCK_LARK, MOCK_LARK_TOPIC, MOCK_LARK_RICH)
+    "add_computer_mock",  # Adding a computer from a signed-in device (#287), MOCK_ADD_COMPUTER
+    "reply_translation_mock",  # a reply translated block by block, POST /api/v1/translate/message (#20662), MOCK_REPLY_TRANSLATE
+    "reply_table_mock",  # a long reply with a table mid-reply whose cells wrap on a phone (#21184), MOCK_REPLY_TABLE
+    "direction_clear_mock",  # iOS direction /clear and its earlier transcript (#20862)
+    "quiet_run_mock",  # a scheduled run that ended as nothing to report (#20495), MOCK_QUIET_RUN
+    "model_groups_mock",  # a gateway's own model IDs for the user's model groups (#21262), MOCK_MODEL_GROUP_RULES (with MOCK_MODEL_PICK)
 ]
 
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")

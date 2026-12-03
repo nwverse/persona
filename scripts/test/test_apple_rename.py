@@ -75,12 +75,15 @@ class AppleRenameTests(unittest.TestCase):
             'PersonaShare': 'PersonaShare', 'PersonaVisionShare': 'PersonaShare',
             'PersonaWatchWidgets': 'PersonaWatchWidgets', 'PersonaVisionWidgets': 'PersonaWidgets',
         }
-        self.assertEqual(set(targets), {*expected, 'PersonaTests', 'PersonaUITests', *TEST_ONLY_TARGET_EXCEPTIONS})
+        self.assertEqual(set(targets), {*expected, 'PersonaTests', 'PersonaUITests', 'PersonaVisionUITests',
+                                         *TEST_ONLY_TARGET_EXCEPTIONS})
         for target, module in expected.items():
             with self.subTest(target=target):
                 self.assertIn('PRODUCT_MODULE_NAME: ' + module + '\n', targets[target])
                 self.assertIn('PRODUCT_NAME: Persona', targets[target])
         self.assertIn('TEST_TARGET_NAME: Persona\n', targets['PersonaUITests'])
+        self.assertIn('TEST_TARGET_NAME: PersonaVision\n', targets['PersonaVisionUITests'])
+        self.assertIn('platform: visionOS\n', targets['PersonaVisionUITests'])
         self.assertIn('Persona.app/Persona"', targets['PersonaTests'])
 
     def test_vision_target_uses_canonical_source_and_scheme(self):
@@ -125,9 +128,10 @@ class AppleRenameTests(unittest.TestCase):
             'Persona/Intents/PersonaStatusIntent.swift': ['PersonaStatusIntent'],
             'Persona/Intents/PersonaShortcuts.swift': ['PersonaShortcuts'],
             'PersonaWidgets/PersonaControls.swift': ['AskPersonaControl', 'PersonaAgentsControl', 'DictatePersonaControl',
-                                                     'CallPersonaControl'],
+                                                     'CallPersonaControl', 'MessagePersonaControl'],
             'LiveActivity/PersonaControlIntents.swift': ['OpenPersonaAssistantIntent', 'OpenPersonaAgentsIntent',
-                                                         'OpenPersonaDictationIntent', 'OpenPersonaCallIntent'],
+                                                         'OpenPersonaDictationIntent', 'OpenPersonaCallIntent',
+                                                         'OpenPersonaTypingIntent'],
             'LiveActivity/PersonaActivityAttributes.swift': ['PersonaActivityAttributes'],
         }
         for path, names in expected.items():

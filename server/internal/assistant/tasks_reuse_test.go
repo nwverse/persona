@@ -204,9 +204,11 @@ func TestTaskPlanTodoIDIsCheckedAgainOnStart(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		do   func(e *threadEnv, todo Todo)
-		want string
+		want string // the task's error; "" when the to-do it takes covers it instead
 	}{
-		{"closed meanwhile", func(e *threadEnv, todo Todo) { e.must("PATCH", "/api/v1/todos/"+todo.ID, `{"done":true}`) }, "already done"},
+		// A to-do closed for good is confirmed existing work: the task is settled as covered by it, not started and not
+		// an error (#20861).
+		{"closed meanwhile", func(e *threadEnv, todo Todo) { e.must("PATCH", "/api/v1/todos/"+todo.ID, `{"done":true}`) }, ""},
 		{"given an agent meanwhile", func(e *threadEnv, todo Todo) { e.must("PUT", "/api/v1/todos/"+todo.ID+"/agents/box/agent01", "") }, "an agent is already working on it"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -221,7 +223,11 @@ func TestTaskPlanTodoIDIsCheckedAgainOnStart(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(p.Tasks[0].Error, c.want) || p.Tasks[0].TodoID != "" {
+			if c.want == "" {
+				if task := p.Tasks[0]; !task.Skipped || task.CoveredBy == nil || string(task.CoveredBy.TodoID) != todo.ID || task.Error != "" || task.TodoID != "" {
+					t.Fatalf("plan task %+v, want it covered by %s", task, todo.ID)
+				}
+			} else if !strings.Contains(p.Tasks[0].Error, c.want) || p.Tasks[0].TodoID != "" {
 				t.Fatalf("plan task %+v", p.Tasks[0])
 			}
 			time.Sleep(100 * time.Millisecond) // a start that went on would have asked a machine by now
@@ -238,17 +244,17 @@ func TestTodoTakenByAStartedPlanIsNotTakenTwice(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	e := newThreadEnv(t, nil)
 	todo := e.openedTodo()
-	if _, err := e.s.takeTodoForTask(context.Background(), "new-plan", "m1", PlanTask{ReuseTodo: todo.ID}); err != nil {
+	if _, err := e.s.takeTodoForTask(context.Background(), "new-plan", "m1", &PlanTask{ReuseTodo: todo.ID}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.s.takeTodoForTask(context.Background(), "new-plan", "m1", PlanTask{ReuseTodo: todo.ID}); err == nil || !strings.Contains(err.Error(), "another plan is starting an agent on it") {
+	if _, err := e.s.takeTodoForTask(context.Background(), "new-plan", "m1", &PlanTask{ReuseTodo: todo.ID}); err == nil || !strings.Contains(err.Error(), "another plan is starting an agent on it") {
 		t.Fatalf("a second take: %v", err)
 	}
 	if _, err := e.s.toolTaskPlan(context.Background(), "m1", reuseArgs(true, todo.ID)); err == nil || !strings.Contains(err.Error(), "another plan is starting") {
 		t.Fatalf("a plan made in the gap: %v", err)
 	}
 	e.s.releaseTakenTodo(todo.ID)
-	if _, err := e.s.takeTodoForTask(context.Background(), "new-plan", "m1", PlanTask{ReuseTodo: todo.ID}); err != nil {
+	if _, err := e.s.takeTodoForTask(context.Background(), "new-plan", "m1", &PlanTask{ReuseTodo: todo.ID}); err != nil {
 		t.Fatalf("after it was let go: %v", err)
 	}
 }
@@ -262,12 +268,12 @@ func TestTaskPlanTodoIDIsNotItsOwnDuplicate(t *testing.T) {
 	todo := onlyTodo(e.s)
 	putTodo(e.s, Todo{ID: "todo_else", Title: "也是 #1234", Origin: "c1x1x1"})
 	task := PlanTask{Title: "修 #1234", Prompt: "修好登录崩溃", Machine: "box", Cwd: "/code/app"}
-	got := e.s.planDuplicates(context.Background(), []PlanTask{task})
+	got := e.s.planDuplicates(context.Background(), []PlanTask{task}, nil)
 	if !strings.Contains(got, todo.ID) || !strings.Contains(got, "todo_else") {
 		t.Fatalf("without todo_id both todos are hinted: %q", got)
 	}
 	task.ReuseTodo = todo.ID
-	got = e.s.planDuplicates(context.Background(), []PlanTask{task})
+	got = e.s.planDuplicates(context.Background(), []PlanTask{task}, nil)
 	if strings.Contains(got, todo.ID) || !strings.Contains(got, "todo_else") {
 		t.Fatalf("with todo_id only the other todo is hinted: %q", got)
 	}

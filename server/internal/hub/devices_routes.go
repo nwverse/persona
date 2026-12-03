@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -49,10 +50,18 @@ func (h *Hub) metricsRoutesRelayed(api *http.ServeMux) {
 
 // usageRoutesRelayed relays the subscription usage windows' route (devicewire.UsageRoutes) to the manager, which
 // asks the machines it connects and the account-pool gateways (docs/server/usage-windows.md); 503 assistant_offline while
-// it is away.
+// it is away. The dialog's account details and Refresh now answer only one of the user's own signed-in devices
+// (userDeviceWrite): the details name accounts, and a refresh runs collectors on the computers.
 func (h *Hub) usageRoutesRelayed(api *http.ServeMux) {
 	for _, pattern := range devicewire.UsageRoutes {
-		api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) { h.forwardAwaited(w, r, h.byRequest) })
+		private := pattern == devicewire.UsageDetailsRoute || pattern == devicewire.UsageRefreshRoute
+		api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+			if private && !userDeviceWrite(principalOf(r.Context())) {
+				writeErrCode(w, http.StatusForbidden, "forbidden", i18n.Err("hub-devices_routes.usage_private"))
+				return
+			}
+			h.forwardAwaited(w, r, h.byRequest)
+		})
 	}
 }
 
@@ -118,10 +127,16 @@ func (h *Hub) adminUsageRoutesRelayed(mux *http.ServeMux) {
 
 // deviceRoutesRelayed relays the apps' requests on the routes that are the manager's (devicewire.Routes: its own
 // settings of each machine and what only it can do) to it, as the assistant's (forwardHTTP); while it is not
-// connected they are answered 503 assistant_offline.
+// connected they are answered 503 assistant_offline. A route of a machine ({mid}) goes to the machine's manager; one
+// of the manager's computers as a whole (the Persona-only session filter) to the manager the request names, else the
+// default.
 func (h *Hub) deviceRoutesRelayed(api *http.ServeMux) {
 	for _, pattern := range devicewire.Routes {
 		fullOnly := pattern == linkSwitchRoute // not an app's pairing code standing in for one (link_switch.go)
+		if !strings.Contains(pattern, "{mid}") {
+			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) { h.forwardAwaited(w, r, h.byRequest) })
+			continue
+		}
 		api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 			if pattern == devicewire.HeldOutboxRoute && !personSent(r.Context()) {
 				writeErrCode(w, http.StatusForbidden, proto.CodeReadOnly, i18n.Err("outbox.read_only"))
@@ -156,8 +171,8 @@ func (h *Hub) managerHTTP(ctx context.Context, id, method, path string, body any
 		}
 		req.Body = b
 	}
-	var res assistantwire.HTTPResponse
-	if err := h.callBus(ctx, id, assistantwire.MethodHTTP, req, &res); err != nil {
+	res, err := buswire.Call(ctx, h.managerCaller(id), assistantwire.HTTPMethod, req)
+	if err != nil {
 		if errors.Is(err, errBusOffline) {
 			return errAssistantOffline
 		}

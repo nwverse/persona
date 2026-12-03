@@ -3,13 +3,14 @@
 // FileResultRow; the matching and the loading are in lib/file-find.ts.
 import { forwardRef, useEffect, useMemo, useState } from "react";
 import { t } from "../../i18n";
-import { cachedIndex, createFileSearch, fileContext, highlightRuns, hitPath, indexFresh, loadFileIndex, mentionOf, type FileContext, type FileHit, type FileIndex } from "../../lib/file-find";
+import type { FileIndex, FileSearch } from "../../lib/file-find";
+import { fileContext, highlightRuns, hitPath, mentionOf, type FileContext, type FileHit } from "../../lib/file-hits";
 import { openPanel } from "../../lib/panel";
 import type { MachinePanes } from "../../lib/palette";
 import type { Route } from "../../lib/router";
 import { getSession } from "../../lib/store";
 import { copyText } from "../../ui/atoms";
-import { FileGlyph } from "../session/files/parts";
+import { FileGlyph } from "../session/files/file-glyph";
 
 /** One selectable row of the files section. */
 export interface FileRow {
@@ -28,6 +29,15 @@ export interface PaletteFiles {
   rows: FileRow[];
 }
 
+type FileFind = typeof import("../../lib/file-find");
+let fileFind: FileFind | undefined;
+
+/** The matcher and the loader, imported the first time the palette opens somewhere it can search: the palette is in
+ *  the idle tier and they are not (#20587). Once they are in, later opens use them at once. */
+function loadFileFind(): Promise<FileFind> {
+  return fileFind ? Promise.resolve(fileFind) : import("../../lib/file-find").then((m) => (fileFind = m));
+}
+
 /**
  * The files the typed text finds. The list is fetched when the palette opens (so it is there by the time something is
  * typed) and held for a while; each keystroke narrows the last one's matches.
@@ -41,33 +51,40 @@ export function usePaletteFiles(o: { open: boolean; jump: boolean; text: string;
   const ctx = useMemo(() => fileContext(route, pane, (m, s) => getSession(m, s)?.cwd, () => spaces), [route.name, mid, id, pane?.mid, pane?.sid, spaces]);
   const key = ctx ? `${ctx.mid}\n${ctx.cwd}` : "";
 
-  const [loaded, setLoaded] = useState<{ key: string; index: FileIndex } | null>(null);
+  const [loaded, setLoaded] = useState<{ key: string; index: FileIndex; search: FileSearch } | null>(null);
   const [failed, setFailed] = useState("");
   useEffect(() => {
     if (!open || !jump || !ctx) return;
     let live = true;
-    const held = cachedIndex(ctx);
-    if (held) setLoaded({ key, index: held });
-    if (indexFresh(ctx)) return;
-    setFailed("");
-    loadFileIndex(ctx).then(
-      (index) => live && setLoaded({ key, index }),
-      () => live && setFailed(key),
-    );
+    // the same list keeps its search, which remembers the last query's matches
+    const show = (find: FileFind, index: FileIndex) =>
+      live && setLoaded((prev) => (prev?.key === key && prev.index === index ? prev : { key, index, search: find.createFileSearch(index.files) }));
+    const start = (find: FileFind) => {
+      if (!live) return;
+      const held = find.cachedIndex(ctx);
+      if (held) show(find, held);
+      if (find.indexFresh(ctx)) return;
+      setFailed("");
+      find.loadFileIndex(ctx).then(
+        (index) => show(find, index),
+        () => live && setFailed(key),
+      );
+    };
+    if (fileFind) start(fileFind);
+    else loadFileFind().then(start, () => live && setFailed(key));
     return () => {
       live = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- ctx is its key
   }, [open, jump, key]);
 
-  const index = loaded?.key === key ? loaded.index : undefined;
-  const search = useMemo(() => (index ? createFileSearch(index.files) : null), [index]);
+  const held = loaded?.key === key ? loaded : undefined;
   const rows = useMemo<FileRow[]>(() => {
-    if (!open || !jump || !ctx || !search || !text) return [];
-    return search.search(text).map((hit) => ({ kind: "file" as const, key: `f:${hit.path}`, hit, ctx }));
-  }, [open, jump, ctx, search, text]);
+    if (!open || !jump || !ctx || !held || !text) return [];
+    return held.search.search(text).map((hit) => ({ kind: "file" as const, key: `f:${hit.path}`, hit, ctx }));
+  }, [open, jump, ctx, held, text]);
 
-  const status: FilesStatus = !ctx || !jump ? "off" : index ? "ready" : failed === key ? "error" : "loading";
+  const status: FilesStatus = !ctx || !jump ? "off" : held ? "ready" : failed === key ? "error" : "loading";
   return { ctx, status, rows };
 }
 

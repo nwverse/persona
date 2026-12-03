@@ -46,9 +46,13 @@ func (n *Node) checkTaskDirectory(id, cwd, launcher string) error {
 	if row, owner, listed := n.runtimes.rowOf(id); listed {
 		previous := row.Launcher
 		if previous == "" {
-			owner.mu.Lock()
-			previous = owner.hello.Launcher
-			owner.mu.Unlock()
+			if ok && st.Launcher != "" && n.assistantRuntime(st.Launcher) == owner {
+				previous = st.Launcher
+			} else {
+				owner.mu.Lock()
+				previous = owner.hello.Launcher
+				owner.mu.Unlock()
+			}
 		}
 		// Match the sender's stored-launcher precedence before falling back to the runtime owner.
 		launcher = launcherOr(launcher, previous)
@@ -58,8 +62,8 @@ func (n *Node) checkTaskDirectory(id, cwd, launcher string) error {
 		st.Cwd, st.Launcher, ok = row.Cwd, previous, true
 	}
 	if !ok {
-		if _, _, known := n.runtimes.belongs(id); known {
-			return i18n.Err("assistant-schedule.execution_context_unavailable") // known ownership is not proof of a gone conversation
+		if _, _, known := n.runtimes.belongs(id); known || n.runtimeResumablePending(id, launcher) {
+			return i18n.Err("assistant-schedule.execution_context_unavailable") // known or still-starting runtime ownership is not proof of a gone conversation
 		}
 		return fmt.Errorf("conversation %s is gone", id)
 	}

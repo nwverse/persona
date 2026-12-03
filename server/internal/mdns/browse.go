@@ -47,6 +47,9 @@ func group(m *message, typ name) (insts []*instRecords, addrs []record) {
 				if len(r.name) != len(typ)+1 || !r.name[1:].equal(typ) {
 					continue
 				}
+				if r.typ == typeSRV && r.ttl > 0 && (r.port == 0 || len(r.target) == 0) {
+					continue
+				}
 				g := get(r.name[0])
 				if r.typ == typeSRV {
 					g.srv = r
@@ -73,16 +76,26 @@ func clampTTL(ttl uint32) time.Duration {
 
 // instance is what the browser knows about one instance, gathered over several messages.
 type instance struct {
-	label    string
-	ttl      time.Duration
-	expire   time.Time // the instance is dropped (and reported gone) after this
-	host     name      // nil until an SRV arrives
-	port     uint16
-	txt      map[string]string
-	addrs    map[netip.Addr]time.Time // address -> expiry
-	seen     time.Time
-	asked    time.Time // last follow-up query for missing records
-	reported *Entry    // what Found last got; nil if never reported
+	label       string
+	ttl         time.Duration
+	expire      time.Time // the instance is dropped (and reported gone) after this
+	hasLiveness bool      // true once PTR or SRV has set the authoritative instance lifetime
+	host        name      // nil until an SRV arrives
+	port        uint16
+	txt         map[string]string
+	addrs       map[netip.Addr]time.Time // address -> expiry
+	seen        time.Time
+	asked       time.Time // last follow-up query for missing records
+	reported    *Entry    // what Found last got; nil if never reported
+}
+
+func (in *instance) setLiveness(exp time.Time) {
+	if !in.hasLiveness {
+		in.expire = exp
+		in.hasLiveness = true
+	} else {
+		in.expire = later(in.expire, exp)
+	}
 }
 
 func (in *instance) entry() Entry {
@@ -148,6 +161,12 @@ func (b *browser) apply(m *message, zone string, now time.Time) (found []Entry, 
 			}
 			continue
 		}
+		if g.ptr == nil && g.srv == nil && g.txt != nil && g.txt.ttl == 0 && (in == nil || !in.hasLiveness) {
+			if in != nil {
+				delete(b.insts, key)
+			}
+			continue
+		}
 		if in == nil {
 			if len(b.insts) >= maxInstances {
 				continue
@@ -159,7 +178,7 @@ func (b *browser) apply(m *message, zone string, now time.Time) (found []Entry, 
 		in.seen = now
 		if g.ptr != nil {
 			in.ttl = clampTTL(g.ptr.ttl)
-			in.expire = later(in.expire, now.Add(in.ttl))
+			in.setLiveness(now.Add(in.ttl))
 		}
 		if g.srv != nil {
 			if in.host != nil && !in.host.equal(g.srv.target) {
@@ -171,13 +190,16 @@ func (b *browser) apply(m *message, zone string, now time.Time) (found []Entry, 
 			if g.ptr == nil {
 				in.ttl = ttl
 			}
-			in.expire = later(in.expire, now.Add(ttl))
+			in.setLiveness(now.Add(ttl))
 		}
 		if g.txt != nil {
 			if g.txt.ttl == 0 {
 				in.txt = nil
 			} else {
 				in.txt = decodeTXT(g.txt.txt)
+				if !in.hasLiveness {
+					in.expire = later(in.expire, now.Add(clampTTL(g.txt.ttl)))
+				}
 			}
 		}
 		touched[in] = true
@@ -199,15 +221,31 @@ func (b *browser) apply(m *message, zone string, now time.Time) (found []Entry, 
 			touched[in] = true
 		}
 	}
+	touchedList := make([]*instance, 0, len(touched))
 	for in := range touched {
+		touchedList = append(touchedList, in)
+	}
+	slices.SortFunc(touchedList, func(a, b *instance) int {
+		return strings.Compare(asciiLower(a.label), asciiLower(b.label))
+	})
+	addFollow := func(qs ...question) {
+		for _, q := range qs {
+			if !slices.ContainsFunc(follow, func(existing question) bool {
+				return existing.typ == q.typ && existing.class == q.class && existing.name.equal(q.name)
+			}) {
+				follow = append(follow, q)
+			}
+		}
+	}
+	for _, in := range touchedList {
 		if in.host == nil || len(in.addrs) == 0 {
 			if now.Sub(in.asked) >= followEvery {
 				in.asked = now
 				if in.host == nil {
 					n := append(name{in.label}, b.typ...)
-					follow = append(follow, question{name: n, typ: typeSRV, class: classIN}, question{name: n, typ: typeTXT, class: classIN})
+					addFollow(question{name: n, typ: typeSRV, class: classIN}, question{name: n, typ: typeTXT, class: classIN})
 				} else {
-					follow = append(follow, question{name: in.host, typ: typeA, class: classIN}, question{name: in.host, typ: typeAAAA, class: classIN})
+					addFollow(question{name: in.host, typ: typeA, class: classIN}, question{name: in.host, typ: typeAAAA, class: classIN})
 				}
 			}
 		}

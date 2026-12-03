@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { t } from "../i18n";
 import {
   modelPurpose, modelProviderTitle, modelSummary, providerName, runtimeFallbackText, runtimeLabel,
   type ModelProvider, type ModelPurpose,
@@ -24,6 +25,16 @@ const providers: ModelProvider[] = [
 afterEach(() => vi.unstubAllGlobals());
 
 describe("用途配置", () => {
+  it("offers TRAE thread permissions for assistant tasks and preserves the Inbox and terminal scopes", () => {
+    const modes = (id: string, launch: ModelPurpose["launch"]) => permissionModesForProvider(
+      { ...purpose, id, launch, fields: ["permission_mode"] }, undefined, "traex",
+    ).map((mode) => mode.id);
+    expect(modes("task.report", "headless")).toContain("plan");
+    expect(executionForm({ ...purpose, id: "task.report", launch: "headless", effective: { provider: "launcher.traex" } }).backend).toBe("traex app-server");
+    expect(modes("inbox.agent", "headless")).not.toContain("plan");
+    expect(modes("agent.new", "engine")).toEqual([]);
+  });
+
   it("displays the built-in TRAE CLI provider without changing its saved ID or custom names", () => {
     for (const launcher of ["traex", "traecli", "trae-cli"]) {
       const provider = { id: `launcher.${launcher}`, name: launcher, kind: "launcher" as const };
@@ -65,20 +76,37 @@ describe("用途配置", () => {
     expect(resetPatch(main, "", "legacy")).toMatchObject({ revision: 3, config_dir: "legacy" }); // a reset keeps it, as it keeps the runtime
     expect(resetPatch(purpose, "", "legacy")).not.toHaveProperty("config_dir");
   });
-  it("handles permission_mode on launcher purposes only and clears it when switching providers", () => {
+  it("offers safety options separately while model drafts, saves, and resets never carry permission choices", () => {
     const withPerm: ModelPurpose = {
       ...purpose,
       override: { provider: "strong", permission_mode: "acceptEdits" },
       fields: ["provider", "model", "effort", "permission_mode"],
     };
     const draft = draftFor(withPerm);
-    expect(draft.permission_mode).toBe("acceptEdits");
-    expect(chooseProvider(draft, "other").permission_mode).toBe("");
-    expect(modelPatch(withPerm, draft)).toMatchObject({ revision: 3, permission_mode: "acceptEdits" });
-    expect(resetPatch(withPerm)).toMatchObject({ revision: 3, permission_mode: null });
+    expect(draft).not.toHaveProperty("permission_mode");
+    expect(chooseProvider(draft, "other")).not.toHaveProperty("permission_mode");
+    expect(modelPatch(withPerm, { ...draft, permission_mode: "bypassPermissions" })).not.toHaveProperty("permission_mode");
+    expect(modelPatch(withPerm, chooseProvider(draft, "other"))).toMatchObject({ provider: "other", permission_mode: "acceptEdits" });
+    expect(resetPatch(withPerm)).toMatchObject({ permission_mode: "acceptEdits" });
     expect(permissionModesForProvider(withPerm, { id: "launcher.claude", name: "Claude", kind: "launcher", agent: "claude" }, "claude").length).toBeGreaterThan(0);
     expect(permissionModesForProvider(withPerm, { id: "launcher.omp", name: "OMP", kind: "launcher", agent: "omp" }, "omp")).toEqual([]);
     expect(permissionModesForProvider({ ...withPerm, kind: "api" }, { id: "api", name: "API", kind: "api" }, "")).toEqual([]);
+    const restrictedAgy = permissionModesForProvider(withPerm, {
+      id: "launcher.agy", name: "Antigravity", kind: "launcher", agent: "agy",
+      permission_modes: ["default", "acceptEdits", "plan", "bypassPermissions"],
+    }, "agy");
+    expect(restrictedAgy.map((m) => m.id)).toEqual(["default", "acceptEdits", "plan", "bypassPermissions"]);
+    expect(restrictedAgy[0].title).toBe(t("lib-session-actions.mode_default"));
+  });
+  it("does not reintroduce a legacy permission field on API purposes during provider changes or reset", () => {
+    const legacyApi: ModelPurpose = {
+      ...purpose,
+      kind: "api",
+      override: { provider: "strong", permission_mode: "acceptEdits" },
+      fields: ["provider", "model", "effort", "permission_mode"],
+    };
+    expect(modelPatch(legacyApi, chooseProvider(draftFor(legacyApi), "other"))).not.toHaveProperty("permission_mode");
+    expect(resetPatch(legacyApi)).not.toHaveProperty("permission_mode");
   });
   it("uses server capability candidates and keeps a referenced hidden provider", () => {
     expect(providersFor(purpose, providers).map((p) => p.id)).toEqual(["strong", "other"]);
@@ -259,7 +287,7 @@ describe("后台督办的用途 (#5082)", () => {
     // a hub before #5086 sends none: nothing for Main chat, this page's own sentence for the background supervisor
     expect(purposeDescription(main)).toBe("");
     expect(purposeDescription({ ...main, description: "   " })).toBe("");
-    expect(purposeDescription(supervise)).toContain("跟进并验收");
+    expect(purposeDescription(supervise)).toContain("跟进并审核");
   });
 });
 
@@ -315,6 +343,8 @@ describe("the two meeting uses (#7980)", () => {
     expect(overridden({})).toBe(false);
     expect(overridden({ effort: "low" })).toBe(true);
     expect(overridden({ runtime: "agentsdk" })).toBe(false);
+    expect(overridden({ permission_mode: "bypassPermissions" })).toBe(false);
+    expect(overridden({ model: "sonnet", permission_mode: "bypassPermissions" })).toBe(true);
   });
 
   it("puts each right after its category, behind the background supervisor for Main chat", () => {
@@ -413,5 +443,5 @@ describe("the two meeting uses (#7980)", () => {
 });
 
 describe("退回 CLI", () => {
-  it("says why", () => expect(runtimeFallbackText(" 没有 Node.js 22+ ")).toBe("已退回 CLI：没有 Node.js 22+"));
+  it("says why", () => expect(runtimeFallbackText(" 没有 Node.js 22+ ")).toBe("已回退至 CLI：没有 Node.js 22+"));
 });

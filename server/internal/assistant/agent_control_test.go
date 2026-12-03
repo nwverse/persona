@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -65,6 +67,184 @@ func TestAgentInterrupt(t *testing.T) {
 	}
 	if got := len(f.interrupted()); got != 1 {
 		t.Fatalf("interrupted %d", got)
+	}
+}
+
+func TestAgentInterruptOwnedFollowUpRechecksBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		transfer   bool
+		duringStop bool
+	}{
+		{name: "supervision changes", transfer: true},
+		{name: "target space changes"},
+		{name: "target space changes while stopping", duringStop: true},
+		{name: "supervision changes while stopping", transfer: true, duringStop: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newFakeHub().withMachine()
+			f.setSessions("server", proto.Session{SessionID: "conv1", Cwd: assistantHome, Assistant: true})
+			s := New(Options{Hub: f, Logf: testLogf(t)})
+			s.noBackground = true
+			setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "conv1", "server" })
+			agent := proto.Session{SessionID: "worker-1", MachineID: "box", Cwd: "/code/app", Status: proto.StatusWorking}
+			f.setSessions("box", agent)
+			todo, err := s.createTodo(ctx, "Review the budget", "", "conv1", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.linkTodoAgent(ctx, todo.ID, agent.MachineID, agent.SessionID, "", agent.Cwd, "claude"); err != nil {
+				t.Fatal(err)
+			}
+			moved := agent
+			moved.Space = SpaceHealth
+			var (
+				hookMu     sync.Mutex
+				targetGets int
+				mutated    atomic.Bool
+				stopped    atomic.Bool
+			)
+			if tc.duringStop {
+				f.answerNode("session.interrupt", func(string, json.RawMessage) (any, error) {
+					if !tc.transfer {
+						f.sessions[agent.MachineID] = []proto.Session{moved}
+						mutated.Store(true)
+					} else {
+						stopped.Store(true)
+					}
+					return map[string]bool{"settled": true}, nil
+				})
+				if tc.transfer {
+					f.mu.Lock()
+					f.beforeSessionGetCall = func(machine, sessionID string) {
+						if machine != agent.MachineID || sessionID != agent.SessionID || !stopped.Load() || !mutated.CompareAndSwap(false, true) {
+							return
+						}
+						if err := s.superviseTodo(ctx, todo.ID, "another-supervisor", nil, 0); err != nil {
+							t.Error(err)
+						}
+					}
+					f.mu.Unlock()
+				}
+			} else {
+				f.mu.Lock()
+				f.beforeSessionGetCall = func(machine, sessionID string) {
+					if machine != agent.MachineID || sessionID != agent.SessionID {
+						return
+					}
+					hookMu.Lock()
+					targetGets++
+					n := targetGets
+					hookMu.Unlock()
+					// Let the initial ownedAgentFollowUp target read authorize the follow-up, then change its boundary
+					// right before ownedInterruptTarget revalidates it. Keying on target reads avoids coupling to how
+					// many source/origin session reads internalAgentSendSafe or todoPolicyBlocked performs.
+					if n != 2 || !mutated.CompareAndSwap(false, true) {
+						return
+					}
+					if tc.transfer {
+						if err := s.superviseTodo(ctx, todo.ID, "another-supervisor", nil, 0); err != nil {
+							t.Error(err)
+						}
+					} else {
+						f.setSessions(agent.MachineID, moved)
+					}
+				}
+				f.mu.Unlock()
+			}
+			_, err = s.runTool(ctx, "server", "conv1", "agent_interrupt", standingJSON(t, map[string]string{
+				"machine": agent.MachineID, "session_id": agent.SessionID, "then": "Review the $500 budget.",
+			}))
+			if !mutated.Load() {
+				t.Fatal("test hook did not trigger the boundary change")
+			}
+			wantStops := 0
+			if tc.duringStop {
+				wantStops = 1
+			}
+			if err == nil || !strings.Contains(err.Error(), "the Agent's supervision or privacy space changed; nothing was sent") ||
+				len(f.interrupted()) != wantStops || len(sentToAgent(f)) != 0 {
+				t.Fatalf("changed boundary should withhold the follow-up: err=%v interrupts=%v sends=%q", err, f.interrupted(), sentToAgent(f))
+			}
+		})
+	}
+}
+
+func TestAgentInterruptBoundaryChangeDuringInitialCheckRequiresOwnerCard(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		transfer bool
+	}{
+		{name: "supervision changes", transfer: true},
+		{name: "target space changes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			f := newFakeHub().withMachine()
+			f.setSessions("server", proto.Session{SessionID: "conv1", Cwd: assistantHome, Assistant: true})
+			s := New(Options{Hub: f, Logf: testLogf(t)})
+			s.noBackground = true
+			s.noInfoTag = false
+			f.fakeModel(t)
+			f.mu.Lock()
+			f.infoTag = `{"categories":["finance"]}`
+			f.mu.Unlock()
+			setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "conv1", "server" })
+			agent := proto.Session{SessionID: "worker-1", MachineID: "box", Cwd: "/code/app", Status: proto.StatusWorking}
+			f.setSessions("box", agent)
+			todo, err := s.createTodo(ctx, "Review the budget", "", "conv1", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.linkTodoAgent(ctx, todo.ID, agent.MachineID, agent.SessionID, "", agent.Cwd, "claude"); err != nil {
+				t.Fatal(err)
+			}
+			moved := agent
+			moved.Space = SpaceHealth
+			var mutated atomic.Bool
+			f.mu.Lock()
+			f.beforeSessionGetCall = func(machine, sessionID string) {
+				if machine != agent.MachineID || sessionID != agent.SessionID || !mutated.CompareAndSwap(false, true) {
+					return
+				}
+				// Change the boundary before the initial ownedAgentFollowUp target read: it must fall back to
+				// owner confirmation instead of bypassing confirmOutbound.
+				if tc.transfer {
+					if err := s.superviseTodo(ctx, todo.ID, "another-supervisor", nil, 0); err != nil {
+						t.Error(err)
+					}
+				} else {
+					f.setSessions(agent.MachineID, moved)
+				}
+			}
+			f.mu.Unlock()
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := s.runTool(ctx, "server", "conv1", "agent_interrupt", standingJSON(t, map[string]string{
+					"machine": agent.MachineID, "session_id": agent.SessionID, "then": "Review the $500 budget.",
+				}))
+				done <- err
+			}()
+			card, ok := awaitCard(s)
+			if !ok || card.ToolName != "agent_interrupt" || card.SessionID != "conv1" || !card.OwnerProposal {
+				t.Fatalf("expected an owner confirmation card when boundary changes during initial check, got %+v", card)
+			}
+			if !mutated.Load() {
+				t.Fatal("test hook did not trigger the boundary change")
+			}
+			if len(f.interrupted()) != 0 || len(sentToAgent(f)) != 0 {
+				t.Fatalf("interrupt or follow-up reached the node before confirmation: interrupts=%v sends=%q", f.interrupted(), sentToAgent(f))
+			}
+			if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: json.RawMessage(`{"allow":false}`)}); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil || len(f.interrupted()) != 0 || len(sentToAgent(f)) != 0 {
+				t.Fatalf("declined interrupt: err=%v interrupts=%v sends=%q", err, f.interrupted(), sentToAgent(f))
+			}
+		})
 	}
 }
 

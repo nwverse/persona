@@ -193,6 +193,40 @@ func TestComputerLocaleRPCAndStatus(t *testing.T) {
 	}
 }
 
+func TestBrowserLocaleUnsupportedOS(t *testing.T) {
+	const note = "当前 macOS 12.7.4 低于 ego lite 要求的 13.0，无法运行"
+	for _, builtin := range []bool{false, true} {
+		t.Run(map[bool]string{false: "legacy-node", true: "builtin-node"}[builtin], func(t *testing.T) {
+			h, _ := extensionTestHub(t)
+			m, _ := computerMac(t, h, "mac")
+			enableComputerLocaleExtensions(t, h)
+			computerLocaleNode(t, m, builtin, func(method string) (any, error) {
+				switch method {
+				case "browser.open":
+					return nil, &rpc.Error{Message: note}
+				case "browser.status":
+					return proto.Browser{Note: note, Job: &proto.ComputerJob{Kind: "install", State: "failed", Error: note}, Checked: time.Now()}, nil
+				default:
+					return map[string]any{}, nil
+				}
+			})
+			mux := h.routes()
+			for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+				want := i18n.T(lang, "hub-browser.rpc_unsupported_os", i18n.Args{"current": "12.7.4", "required": "13.0"})
+				status, out := computerLocaleRequest(t, mux, "POST", "/api/v1/machines/mac/browser/open", "", h.cfg.Token, lang)
+				if status != 409 || out["error"] != want {
+					t.Errorf("open %s: %d %v, want %q", lang, status, out, want)
+				}
+				status, out = computerLocaleRequest(t, mux, "GET", "/api/v1/machines/mac/browser", "", h.cfg.Token, lang)
+				job, _ := out["job"].(map[string]any)
+				if status != 200 || out["note"] != want || job["error"] != want {
+					t.Errorf("status %s: %d %v, want %q", lang, status, out, want)
+				}
+			}
+		})
+	}
+}
+
 func TestComputerLocaleOfflineOutdatedAndDatabase(t *testing.T) {
 	h, _ := extensionTestHub(t)
 	m, _ := computerMac(t, h, "mac")
@@ -282,11 +316,16 @@ func TestComputerLocaleLCUEndToEnd(t *testing.T) {
 }
 
 func TestComputerLocaleEnumValuesStayOriginal(t *testing.T) {
-	raw := json.RawMessage(`{"mode":"form","message":"Pick one","requestedSchema":{"type":"object","properties":{"choice":{"type":"string","enum":["Deny","Deny (cancel)","拒绝","拒否"]}},"required":["choice"]}}`)
+	// Runtime values equal to the English and Japanese decline labels (and the English fallback) stay original;
+	// the bridge's own decline is relabelled around them.
+	raw := json.RawMessage(`{"mode":"form","message":"Pick one","requestedSchema":{"type":"object","properties":{"choice":{"type":"string","enum":["Deny","Deny (cancel)","拒否"]}},"required":["choice"]}}`)
 	original := lcuconfirm.Card(raw)
+	if len(original.Questions) != 1 || len(original.Questions[0].Options) != 4 {
+		t.Fatalf("enum card: %+v", original)
+	}
 	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 		ix, choices := computerElicitPresentation(lang, raw, original)
-		for n, option := range original.Questions[0].Options[:4] {
+		for n, option := range original.Questions[0].Options[:3] {
 			if ix.Questions[0].Options[n].Label != option.Label {
 				t.Fatal("runtime enum translated")
 			}
@@ -294,8 +333,22 @@ func TestComputerLocaleEnumValuesStayOriginal(t *testing.T) {
 				t.Fatal("runtime enum reinterpreted as decline")
 			}
 		}
-		if choices[ix.Questions[0].Options[4].Label] != "拒绝" {
+		if choices[ix.Questions[0].Options[3].Label] != "拒绝" {
 			t.Fatal("decline not restored")
+		}
+	}
+
+	// A runtime value equal to the canonical decline 拒绝 could never be submitted (the parser reads it as decline),
+	// so lcuconfirm fails closed on it (#20192): the generic card, with no runtime option to present or restore.
+	collides := json.RawMessage(`{"mode":"form","message":"Pick one","requestedSchema":{"type":"object","properties":{"choice":{"type":"string","enum":["Deny","拒绝"]}},"required":["choice"]}}`)
+	if kind := lcuconfirm.Kind(collides); kind != lcuconfirm.KindOther {
+		t.Fatalf("enum with 拒绝 classified as %q, want %q", kind, lcuconfirm.KindOther)
+	}
+	other := lcuconfirm.Card(collides)
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		ix, choices := computerElicitPresentation(lang, collides, other)
+		if len(ix.Questions) != 0 || len(choices) != 0 {
+			t.Fatalf("enum with 拒绝 presented as a choice: %+v %v", ix.Questions, choices)
 		}
 	}
 }

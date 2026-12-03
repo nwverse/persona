@@ -21,11 +21,7 @@ import (
 
 const Version = "workspace-naming/v1"
 
-type Rules struct {
-	BaseDirectory         string `json:"base_directory,omitempty"`
-	TaskDirectoryTemplate string `json:"task_directory_template,omitempty"`
-	BranchTemplate        string `json:"branch_template,omitempty"`
-}
+type Rules repositorywire.WorkspaceRules
 
 func Defaults() Rules { return Rules{"{home}/workspace", "task-{task-id}", "persona/{task-id}"} }
 func (r Rules) fields() map[string]string {
@@ -374,6 +370,14 @@ func PhysicalHomePath(path, home, physicalHome string) string {
 // workspace path before checking its length and freezing the plan. The original
 // context and rules stay in the snapshot, including for previously valid plans.
 func ResolveWithPhysicalHome(s Source, n NodeContext, physicalHome string) Preview {
+	return ResolveWithPhysicalBase(s, n, func(base string) string { return PhysicalHomePath(base, n.Home, physicalHome) })
+}
+
+// ResolveWithPhysicalBase is ResolveWithPhysicalHome with the node's whole
+// mapping from the expanded base directory to the path it freezes into the plan.
+// A node uses it to spell existing components the way its file system stores
+// them, so that the paths Git reports compare equal to the planned ones.
+func ResolveWithPhysicalBase(s Source, n NodeContext, physicalBase func(string) string) Preview {
 	p := Preview{Status: "complete", Diagnostics: []Problem{}}
 	p.Describe(s)
 	rules := s.Rules
@@ -430,11 +434,27 @@ func ResolveWithPhysicalHome(s Source, n NodeContext, physicalHome string) Previ
 	if state == "" {
 		state = filepath.Join(n.Home, ".persona")
 	}
-	if !filepath.IsAbs(base) || InPrivateState(base, state) {
+	state = filepath.Clean(state)
+	physicalState := state
+	if physicalBase != nil {
+		if mapped := physicalBase(state); mapped != "" {
+			physicalState = filepath.Clean(mapped)
+		}
+	}
+	inState := func(path string) bool {
+		return InPrivateState(path, state) || (physicalState != "" && InPrivateState(path, physicalState))
+	}
+	if !filepath.IsAbs(base) || inState(base) {
 		p.add("base_scope_denied", "base_directory", "", "error")
 		return p
 	}
-	base = PhysicalHomePath(base, n.Home, physicalHome)
+	if physicalBase != nil {
+		base = physicalBase(base)
+	}
+	if !filepath.IsAbs(base) || inState(base) {
+		p.add("base_scope_denied", "base_directory", "", "error")
+		return p
+	}
 	rel, err := expand(s.Rules.TaskDirectoryTemplate, "task_directory_template", values, false)
 	if err != nil {
 		e := err.(Problem)
@@ -446,7 +466,7 @@ func ResolveWithPhysicalHome(s Source, n NodeContext, physicalHome string) Previ
 		return p
 	}
 	root := filepath.Join(base, filepath.FromSlash(rel))
-	if !within(base, root) || root == base || InPrivateState(root, state) {
+	if !within(base, root) || root == base || inState(root) {
 		p.add("path_invalid", "task_directory_template", "", "error")
 		return p
 	}

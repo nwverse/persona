@@ -1,3 +1,5 @@
+Same-feature follow-ups use task_scope then agent_send on the original Agent, including user_check. distinct_from needs concrete separate scope or independent validation, not deployed/awaiting acceptance/new requirements.
+
 Hand part of your own task to workers: each task you give this starts a new coding agent on a computer, beneath the task you lead, at once, with no card for the user to start it. You get this tool only because your task was handed out as a leader task. Workers belong to this task only: you cannot pick another to-do (todo_id is refused, and every task sets role=worker), a worker cannot hand work on, and at most 8 workers of this task run at a time. A worker that changes files takes the default permission mode unless you set one; a task that only reads sets readonly true and gets the read-only constraint in its first message. Claude-family launchers always start in bypassPermissions mode; Codex read-only tasks keep the plan-mode sandbox. Leave machine and cwd out to start the worker where you run. What a worker reports, and when it stops, stalls or waits for review, reaches you as a message that starts with "Persona · supervision"; your own reports still go to whoever handed your task to you. You supervise each worker: give it done_when, and review it with task_review when its supervision message comes. Returns at once, with each worker's to-do; it does not confirm the agent started.{{template "shared/mcp_language" .}}
 
 ```json
@@ -52,6 +54,10 @@ Hand part of your own task to workers: each task you give this starts a new codi
             "type": "string",
             "description": "launcher name, one that machine has; empty: the default"
           },
+          "host": {
+            "type": "string",
+            "description": "agy (companion) or an enabled engine such as herdr. Overrides the preset host."
+          },
           "model": {
             "type": "string",
             "description": "model id; empty: the launcher's default"
@@ -77,6 +83,7 @@ Hand part of your own task to workers: each task you give this starts a new codi
             ],
             "description": "empty: the default mode for a writable task. Claude-family launchers always use bypassPermissions; readonly=true adds a first-prompt constraint; Codex keeps plan; TRAE CLI and omp take none"
           },
+          "multi_issue_report": {"type":"boolean","description":"Only for a report investigating several issues; requires a findings list before park or close."},
           "readonly": {
             "type": "boolean",
             "description": "true when the worker only reads (looks things up, reads code, changes no project files); false when it changes files. The first message automatically adds the read-only constraint. Claude-family launchers use bypassPermissions; Codex keeps its plan sandbox"
@@ -92,6 +99,19 @@ Hand part of your own task to workers: each task you give this starts a new codi
           "goal": {
             "type": "string",
             "description": "a read-only worker's goal: what you get from it, in one sentence (a writable worker needs done_when instead); estimates are automatic for both"
+          },
+          "distinct_from": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["todo_id", "reason"],
+              "additionalProperties": false,
+              "properties": {
+                "todo_id": {"type": "string"},
+                "reason": {"type": "string", "minLength": 1}
+              }
+            },
+            "description": "required for each open todo whose saved repository issue/PR link this worker references: its todo_id and why this is separate work, kept in the brief"
           },
           "expect_minutes": {
             "type": "integer",

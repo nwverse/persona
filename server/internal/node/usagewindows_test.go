@@ -15,6 +15,10 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func init() {
+	agyLocalUserStatus = func() (agyUserIdentity, bool) { return agyUserIdentity{}, false }
+}
+
 func usageFixture(t *testing.T, name string) []byte {
 	t.Helper()
 	b, err := os.ReadFile(filepath.Join("testdata", "usagewindows", name))
@@ -223,7 +227,7 @@ func TestCollectUsageWindowsReadsCodexAndTheClaudeDrop(t *testing.T) {
 		t.Fatalf("sources: %+v", got)
 	}
 	c := got["codex:"+codexUsageKey(realPath(n.codexHome()))]
-	if c.Name != "Codex Plus" || len(c.Windows) != 1 || c.Windows[0].UsedPercent != 33 || now.Sub(c.SampledAt) < time.Hour {
+	if c.ReadingSource != "rollout" || c.Name != "Codex Plus" || len(c.Windows) != 1 || c.Windows[0].UsedPercent != 33 || now.Sub(c.SampledAt) < time.Hour {
 		t.Errorf("codex = %+v", c)
 	}
 	cl := got["claude:claude.json"]
@@ -278,6 +282,45 @@ func TestMergeUsageForgetsSamplesOlderThanThreeDays(t *testing.T) {
 	}
 }
 
+func TestMergeUsageKeepsLauncherIdentityUntilStatusSucceeds(t *testing.T) {
+	now := time.Now().UTC()
+	sourceA, sourceB := agyUsagePrefix+"agy-a", agyUsagePrefix+"agy-b"
+	sample := func(source, name, plan, key string, at time.Time, used float64) proto.UsageNodeAccount {
+		return proto.UsageNodeAccount{
+			UsageAccount: proto.UsageAccount{
+				Provider: "agy", Name: name, Plan: plan, SampledAt: at,
+				Windows: []proto.UsageWindow{{WindowMinutes: 300, UsedPercent: used}},
+			},
+			SourceKey: source, AccountKey: key,
+		}
+	}
+	aliceKey, bobKey := codexUsageKey("agy:alice@example.com"), codexUsageKey("agy:bob@example.com")
+	kept := map[string]proto.UsageNodeAccount{
+		sourceA: sample(sourceA, "alice@example.com", "Pro", aliceKey, now.Add(-time.Minute), 10),
+	}
+	found := map[string]proto.UsageNodeAccount{
+		sourceA: sample(sourceA, "Antigravity", "", "", now, 30),
+		sourceB: sample(sourceB, "Antigravity", "", "", now, 50),
+	}
+	refreshed := mergeUsage(kept, found, now)
+	if got := refreshed[sourceA]; got.Name != "alice@example.com" || got.Plan != "Pro" || got.AccountKey != aliceKey ||
+		!got.SampledAt.Equal(now) || len(got.Windows) != 1 || got.Windows[0].UsedPercent != 30 {
+		t.Fatalf("expected previous identity with fresh windows, got %+v", got)
+	}
+	if got := refreshed[sourceB]; got.Name != "Antigravity" || got.Plan != "" || got.AccountKey != "" {
+		t.Fatalf("identity leaked to a different launcher: %+v", got)
+	}
+
+	switchedAt := now.Add(time.Minute)
+	switched := mergeUsage(refreshed, map[string]proto.UsageNodeAccount{
+		sourceA: sample(sourceA, "bob@example.com", "", bobKey, switchedAt, 20),
+	}, switchedAt)
+	if got := switched[sourceA]; got.Name != "bob@example.com" || got.Plan != "" || got.AccountKey != bobKey ||
+		!got.SampledAt.Equal(switchedAt) || len(got.Windows) != 1 || got.Windows[0].UsedPercent != 20 {
+		t.Fatalf("expected switched identity and windows, got %+v", got)
+	}
+}
+
 func TestUsageSnapshotWithNothingToReadAnswersAnEmptyList(t *testing.T) {
 	n := &Node{home: t.TempDir(), dir: t.TempDir()}
 	if snap := n.usageSnapshot(); !snap.Enabled || snap.Accounts == nil || len(snap.Accounts) != 0 {
@@ -325,7 +368,7 @@ func TestCodexUsageRefreshPrefersAccountBoundWindowsAndFallsBackBySource(t *test
 				t.Errorf("app-server sample: %+v", account)
 			}
 		case codexUsageKey(realPath(legacyHome)):
-			if account.AccountKey != "" || account.Name != "Codex Plus" ||
+			if account.ReadingSource != "" || account.AccountKey != "" || account.Name != "Codex Plus" ||
 				len(account.Windows) != 1 || account.Windows[0].UsedPercent != 0 {
 				t.Errorf("legacy app-server sample: %+v", account)
 			}
@@ -366,7 +409,7 @@ func TestCodexUsageRefreshPrefersAccountBoundWindowsAndFallsBackBySource(t *test
 	delete(rolloutCaches.byHome, n.codexHome())
 	rolloutCaches.Unlock()
 	n.refreshUsageWindows(t.Context())
-	if account := current(); account.AccountKey != "" || account.Windows[0].UsedPercent != 11 {
+	if account := current(); account.ReadingSource != "rollout" || account.AccountKey != "" || account.Windows[0].UsedPercent != 11 {
 		t.Fatalf("new rollout did not become an unidentified source: %+v", account)
 	}
 
@@ -382,7 +425,7 @@ func TestCodexUsageRefreshPrefersAccountBoundWindowsAndFallsBackBySource(t *test
 	writeCodexUsageReply(t, n.codexHome(), fmt.Sprintf(`{"accountId":%q,
 		"rateLimits":{"limitId":"codex","planType":"team","primary":{"usedPercent":10,"windowDurationMins":300}}}`, id))
 	n.refreshUsageWindows(t.Context())
-	if account := current(); account.AccountKey != "" || account.Plan != "team" || account.Windows[0].UsedPercent != 10 {
+	if account := current(); account.ReadingSource != "" || account.AccountKey != "" || account.Plan != "team" || account.Windows[0].UsedPercent != 10 {
 		t.Fatalf("workspace ID was used as a personal quota ID: %+v", account)
 	}
 }
@@ -501,6 +544,144 @@ func TestCodexUsageRefreshDoesNotBlockSnapshotsAndDisableCancelsIt(t *testing.T)
 	}
 }
 
+func TestCodexUsageRefreshForwardsLoginShellProxyEnv(t *testing.T) {
+	useFakeCodexUsageApp(t)
+	prevShell := detectShellProxy
+	detectShellProxy = func(context.Context) shellProxy {
+		return shellProxy{HTTPSProxy: "http://proxy.example.test:8080", NoProxy: "127.0.0.1,localhost"}
+	}
+	t.Cleanup(func() { detectShellProxy = prevShell })
+	for _, k := range shellProxyEnvClear {
+		t.Setenv(k, "")
+		_ = os.Unsetenv(k)
+	}
+
+	n := &Node{home: t.TempDir(), dir: t.TempDir()}
+	mkdir(t, n.codexHome())
+	writeCodexUsageReply(t, n.codexHome(), `{"accountId":"proxy-acct","rateLimits":{"planType":"plus","primary":{"usedPercent":17,"windowDurationMins":10080}}}`)
+
+	n.refreshUsageWindows(t.Context())
+	snap := n.usageSnapshot()
+	if len(snap.Accounts) != 1 || snap.Accounts[0].AccountKey != codexUsageKey("proxy-acct") {
+		t.Fatalf("expected account-bound usage, got %+v", snap)
+	}
+	gotProxy, err := os.ReadFile(filepath.Join(n.codexHome(), "fixture-usage-https-proxy"))
+	if err != nil || string(gotProxy) != "http://proxy.example.test:8080" {
+		t.Fatalf("expected app-server to receive HTTPS_PROXY, got %q (err=%v)", string(gotProxy), err)
+	}
+}
+
+func TestRuntimeUsageWindowsPreservesAccountKeyAndEnrichesLegacyAgy(t *testing.T) {
+	now := time.Date(2026, 11, 27, 2, 0, 0, 0, time.UTC)
+	reset := now.Add(2 * time.Hour).Format(time.RFC3339)
+
+	n := &Node{home: t.TempDir(), dir: t.TempDir()}
+	conn := &runtimeConn{hello: runtimeHello{Runtime: "agy"}}
+	payload := fmt.Sprintf(`{"provider":"agy","name":"alice@example.com","plan":"Google AI Ultra","account_key":"acct-digest-alice","sampled_at":%q,"windows":[{"label":"5h","window_minutes":300,"used_percent":12.5,"resets_at":%q,"model":"Gemini Models"}]}`, now.Format(time.RFC3339), reset)
+	n.runtimeUsageWindows(conn, json.RawMessage(payload), now)
+	snap := n.usageSnapshot()
+	if len(snap.Accounts) != 1 || snap.Accounts[0].AccountKey != "acct-digest-alice" || snap.Accounts[0].Name != "alice@example.com" {
+		t.Fatalf("expected runtime account_key in snapshot, got %+v", snap)
+	}
+
+	parsed, ok := parseAgyUserStatusJSON([]byte(`{"userStatus":{"email":"bob@example.com","name":"Bob","userTier":{"name":"Google AI Ultra"}}}`))
+	if !ok || parsed.name != "bob@example.com" || parsed.plan != "Google AI Ultra" || len(parsed.accountKey) != 64 {
+		t.Fatalf("unexpected parsed user status: %+v ok=%v", parsed, ok)
+	}
+	prev := agyLocalUserStatus
+	agyLocalUserStatus = func() (agyUserIdentity, bool) { return parsed, true }
+	agyIdentityCache.mu.Lock()
+	agyIdentityCache.checked = false
+	agyIdentityCache.mu.Unlock()
+	t.Cleanup(func() {
+		agyLocalUserStatus = prev
+		agyIdentityCache.mu.Lock()
+		agyIdentityCache.checked = false
+		agyIdentityCache.mu.Unlock()
+	})
+
+	legacy := fmt.Sprintf(`{"provider":"agy","name":"Antigravity","sampled_at":%q,"windows":[{"label":"5h","window_minutes":300,"used_percent":20,"resets_at":%q,"model":"Gemini Models"}]}`, now.Add(time.Minute).Format(time.RFC3339), reset)
+	n.runtimeUsageWindows(conn, json.RawMessage(legacy), now.Add(time.Minute))
+	snap = n.usageSnapshot()
+	if len(snap.Accounts) != 1 || snap.Accounts[0].Name != "bob@example.com" || snap.Accounts[0].Plan != "Google AI Ultra" || snap.Accounts[0].AccountKey != parsed.accountKey {
+		t.Fatalf("expected legacy agy sample to be enriched with local identity, got %+v", snap)
+	}
+
+	n.runtimeUsageWindows(conn, json.RawMessage(payload), now.Add(time.Minute))
+	n.runtimeUsageWindows(conn, json.RawMessage(legacy), now.Add(time.Minute))
+	if snap = n.usageSnapshot(); len(snap.Accounts) != 2 {
+		t.Fatalf("legacy agy sample overwrote a runtime account: %+v", snap)
+	}
+}
+
+func TestRuntimeUsageWindowsKeysLegacyAgyEmail(t *testing.T) {
+	now := time.Now().UTC()
+	n := &Node{}
+	conn := &runtimeConn{hello: runtimeHello{Runtime: "agy"}}
+	aliceKey, bobKey := codexUsageKey("agy:alice@example.com"), codexUsageKey("agy:bob@example.com")
+	windows := []proto.UsageWindow{{WindowMinutes: 300, UsedPercent: 25}}
+	n.usageWin.accounts = map[string]proto.UsageNodeAccount{
+		"agy-launcher:agy-a": {
+			UsageAccount: proto.UsageAccount{Provider: "agy", Name: "alice@example.com", SampledAt: now.Add(-time.Minute), Windows: windows},
+			AccountKey:   aliceKey, SourceKey: "agy-launcher:agy-a",
+		},
+	}
+	for _, email := range []string{" Alice@Example.COM ", "bob@example.com"} {
+		payload, err := json.Marshal(proto.UsageAccount{
+			Provider: "agy", Name: email, Plan: "Pro", SampledAt: now, Windows: windows,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		n.runtimeUsageWindows(conn, payload, now)
+	}
+	got := n.usageSnapshot().Accounts
+	if len(got) != 2 {
+		t.Fatalf("expected two runtime accounts after deduplicating the wrapper, got %+v", got)
+	}
+	for _, a := range got {
+		key := map[string]string{"Alice@Example.COM": aliceKey, "bob@example.com": bobKey}[a.Name]
+		if key == "" || a.AccountKey != key || a.SourceKey != "runtime:agy:"+key || a.Plan != "Pro" {
+			t.Fatalf("expected a keyed companion account, got %+v", a)
+		}
+	}
+	if _, exists := n.usageWin.accounts["runtime:agy"]; exists || len(n.usageWin.accounts) != 3 {
+		t.Fatalf("expected distinct runtime source keys, got %+v", n.usageWin.accounts)
+	}
+}
+
+func TestRuntimeUsageWindowsKeepsMultipleAccounts(t *testing.T) {
+	now := time.Now().UTC()
+	n := &Node{}
+	conn := &runtimeConn{hello: runtimeHello{Runtime: "agy"}}
+	window := proto.UsageWindow{WindowMinutes: 300, UsedPercent: 25}
+	push := func(provider, key string, offset time.Duration, windows []proto.UsageWindow) {
+		t.Helper()
+		payload, err := json.Marshal(proto.UsageNodeAccount{
+			UsageAccount: proto.UsageAccount{Provider: provider, Name: "Example account", SampledAt: now.Add(offset), Windows: windows},
+			AccountKey:   key,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		n.runtimeUsageWindows(conn, payload, now)
+	}
+	push("antigravity", "", -2*time.Minute, []proto.UsageWindow{window})
+	push("agy", "account-a", -time.Minute, []proto.UsageWindow{window})
+	push("agy", "account-b", 0, []proto.UsageWindow{window})
+	push("agy", "account-a", -2*time.Minute, []proto.UsageWindow{}) // a stale report cannot clear a newer reading
+	got := n.usageSnapshot().Accounts
+	if len(got) != 2 || got[0].SourceKey != "runtime:agy:account-a" || got[1].SourceKey != "runtime:agy:account-b" {
+		t.Fatalf("expected both keyed accounts without the legacy reading, got %+v", got)
+	}
+	push("claude", "", 0, []proto.UsageWindow{window})
+	push("agy", "account-a", 0, []proto.UsageWindow{})
+	got = n.usageSnapshot().Accounts
+	if len(got) != 2 || got[0].Provider != "claude" || got[0].SourceKey != "runtime:agy" || got[1].SourceKey != "runtime:agy:account-b" {
+		t.Fatalf("keyed empty report cleared another account or provider: %+v", got)
+	}
+}
+
 func useFakeCodexUsageApp(t *testing.T) {
 	t.Helper()
 	if runtime.GOOS == "windows" {
@@ -552,6 +733,9 @@ func TestFakeCodexUsageApp(t *testing.T) {
 		case "initialized":
 			initialized = true
 		case "account/rateLimits/read":
+			if p := os.Getenv("HTTPS_PROXY"); p != "" {
+				_ = os.WriteFile(filepath.Join(home, "fixture-usage-https-proxy"), []byte(p), 0o600)
+			}
 			var params map[string]bool
 			if err := json.Unmarshal(message.Params, &params); err != nil || !initialized || !params["excludeResetCreditDetails"] {
 				t.Fatal("unexpected usage request")

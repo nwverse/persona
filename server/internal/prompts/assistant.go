@@ -52,6 +52,7 @@ type AssistantMachine struct {
 // AssistantClaudeMD is the assistant directory's CLAUDE.md (assistant/claude_md).
 type AssistantClaudeMD struct {
 	WorkGuide    bool
+	ModelLed     bool
 	Owner        string // "" is "user"
 	Machines     []AssistantMachine
 	Notes        string // Settings › Assistant › About me, trimmed
@@ -69,6 +70,11 @@ type AssistantClaudeMD struct {
 	// PhoneTools reports a real device phone_* tool other than calendar, whose query guidance is gated separately.
 	// Always-available write-queue tools and a lone calendar tool do not enable unrelated iPhone procedures.
 	PhoneTools bool
+	// PhoneLocationReminders gates location-based reminder procedures on phone_reminders_create being available.
+	PhoneLocationReminders bool
+	// PhoneSystemOps gates iPhone system operation procedures (contacts, messages, calls, maps, media, alarms,
+	// shortcuts, home) on at least one corresponding device tool being available.
+	PhoneSystemOps bool
 	// PhoneCalendar keeps calendar-specific guidance conditional on that device tool being available.
 	PhoneCalendar bool
 	// PhoneCalendarWrite keeps the exact-occurrence safeguards when only calendar update/delete tools are mounted.
@@ -171,6 +177,9 @@ type SnapshotAgent struct {
 	Link                    string             // its page in the hub's web app ("" when the hub has no public_url)
 	Ultracode               string             // "on" / "off"; empty when the node does not know
 	Plan                    *SnapshotAgentPlan // its own task list (Session.Plan), nil when it keeps none
+	// AsksUser: an unread one stopped on a decision only the user can give, with no card up for it (cards off, muted,
+	// "Not now"): the only unread agents whose rows the snapshot keeps (Snapshot.UnreadAsking, #16606).
+	AsksUser bool
 	// Closeout: what its closeout says of merging and deploying, nil when it wrote none or says neither.
 	Closeout *SnapshotAgentCloseout
 }
@@ -264,6 +273,7 @@ type SnapshotTask struct {
 	ID, Title, State string
 	Machine, Session string // its latest agent, when it has one
 	Last             string // what that agent said last, in a line
+	PlacementWait    string // additional placement detail when another state takes precedence
 	// Doing: the step that agent is on (its latest tool call, transcript.Activity) while it works or has said nothing
 	// yet, and DoingFor how long that step has gone on ("3 minutes"), "" when unknown or not working.
 	Doing, DoingFor string
@@ -315,12 +325,12 @@ type SnapshotOpenTodo struct {
 }
 
 // SnapshotReport is a supervised task's agent's latest report: its kind (progress, question, blocked, done), the step
-// of how many (0: not said), what it said in a line and how many minutes ago.
+// of how many (0: not said), what it said in a line, and when it was recorded in the user's zone.
 type SnapshotReport struct {
 	Kind        string
 	Step, Steps int
 	Text        string
-	Minutes     int
+	At          time.Time
 }
 
 // SnapshotWorkflow is a Claude Code workflow run still running in an agent's background (#2935): the agent's turn
@@ -335,10 +345,14 @@ type SnapshotWorkflow struct {
 // SnapshotProfile is the model profile in use (docs/assistant/model-profiles.md) with its tiers, the Agent presets
 // agent_start and task_plan take; Unreadable when the profiles could not be read, Gone when the one in use was deleted
 // (a rollback to it).
+// Lookup is the tool the conversation reading the snapshot has for a profile's tiers in full ("" when its tool list
+// has none): with one the line names the tiers only and points to it, without one it says what each tier runs on and
+// is for, since the conversation picks a tier by that and has nowhere else to read it (#16606).
 type SnapshotProfile struct {
 	ID, Name         string
 	Tiers            []SnapshotTier // by name
 	Unreadable, Gone bool
+	Lookup           string
 }
 
 // SnapshotTier is one tier of the profile in use: what an Agent started on it runs on first ("" model or effort: the
@@ -352,13 +366,18 @@ type SnapshotTier struct {
 
 // Snapshot is the live context a starting assistant gets in its system prompt.
 type Snapshot struct {
-	ModelProfile  *SnapshotProfile // nil: none in use; always refreshed outside the cached sources
-	Now           time.Time        // in the user's zone
-	Zone          string
-	Machines      []SnapshotMachine
-	Needs, Unread []SnapshotAgent
+	SourceSyncHeading  string
+	SourceSync         []string
+	ModelProfile       *SnapshotProfile // nil: none in use; always refreshed outside the cached sources
+	DefaultCodingAgent string           // resolved Coding (agent.new) launcher/provider summary for main chat dispatch
+	Now                time.Time        // in the user's zone
+	Zone               string
+	Machines           []SnapshotMachine
+	Needs, Unread      []SnapshotAgent
 	// Waiting: stopped on something the hub waits out for them (a retry, a deploy, another agent); Done: finished
 	// within a day. Their details stay out of the snapshot; Done renders only a count and agents_list state=done.
+	// Unread (finished, the result not looked at) renders its count and agents_list state=unread too, with rows only
+	// for the ones that stopped on the user's decision (UnreadAsking, #16606).
 	Waiting, Done []SnapshotAgent
 	// Awaiting: stopped on a question to the user, who looked at it and has not answered (docs/protocol/agent-states.md
 	// "Awaiting your reply", #5096).
@@ -381,6 +400,7 @@ type Snapshot struct {
 	RoutinesTotal   int                // all of them
 	Missed          []SnapshotMiss     // scheduled runs that failed or were skipped since yesterday 18:00, newest first
 	MissedTotal     int                // all of them (Missed is the newest six)
+	TasksKernel     bool               // use the Core task list for open-task lookups
 	Tasks           []SnapshotTask     // tasks opened from assistant conversations (task_plan), newest first
 	OpenTodos       []SnapshotOpenTodo // compact index of open todos, including personal todos
 	OpenTodosTotal  int                // all open todos; OpenTodos is bounded for very large lists
@@ -414,7 +434,7 @@ type Snapshot struct {
 // and count with where to see the rows (a tool, or the App for Inbox follow-ups), never as empty: the node sends only
 // what changed, so a section that went missing would read as gone, and one rendered without its items as "none".
 type SnapshotOmit struct {
-	Waiting, Unread, Routines, Following, Followups, Asked, KB, OtherChats, Unaccepted, OpenTodos, Tasks, Approvals bool
+	Waiting, Routines, Following, Followups, Asked, KB, Unaccepted, OpenTodos, Tasks, Approvals bool
 }
 
 // SnapshotCut is the line a snapshot cut short ends with (assistant/snapshot_cut).
@@ -482,6 +502,7 @@ func RenderSnapshotWorkflow(w SnapshotWorkflow) string {
 // saying so first (assistant/context). Node puts what changed of it at the start of each message (TurnContext).
 type AssistantContext struct {
 	ScheduledWorkPlan bool // Inline instructions for a granted scheduled round when the manager uses persona-work.
+	ModelLed          bool
 	Main              bool
 	Leader            bool // a direction lead supervises its planned tasks and explicitly assigned Agents
 	Owner             string
@@ -528,14 +549,21 @@ type TaskRun struct {
 	Continued bool
 	// PushAsked: the task pushes only what the run sends with notify_user (its push "asked", #2396).
 	PushAsked bool
+	// QuietOK: the run may end as nothing to report with schedule_run_quiet (#20495): not in the main conversation,
+	// not a briefing or a dashboard routine.
+	QuietOK bool
 	// InboxWorthy, InboxEvery: the task's inbox setting (#6430): a run puts a row in the Inbox only when it finds something
 	// worth a look (inbox_post), or the manager puts one after every run.
 	InboxWorthy, InboxEvery bool
+	// DirectionTodos is the current unassigned work for a run sent back to a direction's lead conversation.
+	DirectionTodos string
 	// Facts: the run's facts Persona worked out (RenderBriefFacts), above the task's prompt; "" for a task without them.
 	Facts string
 	State string // formatted scheduled-task state and update instructions
 	// PageHeader: for a routine bound to a dashboard page (#13020), the rendered page_routine_run header.
 	PageHeader string
+	// Wake: for a one-off that waited for a reply in a chat, the rendered task_wake block (RenderTaskWake).
+	Wake string
 }
 
 func RenderTaskRun(t TaskRun) string { return render("assistant/task_run", t) }
@@ -667,7 +695,6 @@ func RenderTaskEnded(n TaskEnded) string { return render("assistant/task_ended",
 type PRFollowupNotice struct {
 	ID, Title, PRURL string
 	Event            string
-	Realtime         bool
 	Language         string
 }
 
@@ -743,6 +770,7 @@ func RenderAskTodoAnswer(a AskTodoAnswer) string { return render("assistant/ask_
 // (Spoke: no to-do, no default), or, with none of them, that the card ended unanswered. The questions and answers
 // are escaped by the caller.
 type AskLater struct {
+	Internal  bool   // supervisor decision, never attributed to the owner
 	When      string // when it was asked, MM-DD HH:MM in the user's zone
 	Questions []string
 	Answers   []AskTodoChoice
@@ -873,6 +901,10 @@ type SuperviseEntry struct {
 	ParentCloseout string
 	// OutageRecovery: localized coalesced recovery summary after a provider-wide outage held interrupted/unjudged signals (#13158).
 	OutageRecovery string
+	// AgentSendIncomplete marks a reply batch with targets that settled without a reply.
+	AgentSendIncomplete bool
+	// DriftCheck carries a read-only [Drift Check] advisory block attached in model_led supervision.
+	DriftCheck string
 }
 
 // SuperviseTodoReady describes an open, unstarted to-do ready to advance once all of its after prerequisites are met.
@@ -932,6 +964,8 @@ func RenderInboxToAgent(d InboxToAgent) string { return render("assistant/inbox_
 type SuperviseParked struct {
 	Reason, WaitingOn, Until string
 	Count, Left              int
+	// Resent: a parked_due told again because no task_review followed the earlier reminder; 1 is the first resend.
+	Resent int
 }
 
 // SuperviseDecision is a decision a task's supervisor put to the owner (task_review needs_user), as a supervision
@@ -1074,6 +1108,9 @@ type RuntimeGate struct {
 }
 
 func RenderRuntimeInstructions(r RuntimeInstructions) string {
+	if r.Dir == "" && len(r.Gates) == 0 {
+		return ""
+	}
 	return render("assistant/runtime_instructions", r)
 }
 
@@ -1130,11 +1167,9 @@ type TaskDone struct {
 
 func RenderTaskDone(d TaskDone) string { return render("assistant/task_done", d) }
 
-// RenderTaskDelivery is the delivery standard a task's agent is handed after its prompt (assistant/task_delivery,
-// docs/assistant/todos.md "Delivery"): done is live and checked, and its last line says how far it got. closeout: the
-// closeout's form follows in the same prompt (agents/closeout_brief), so the line goes before that block, not last.
-func RenderTaskDelivery(closeout bool) string {
-	return render("assistant/task_delivery", struct{ Closeout bool }{closeout})
+// RenderTaskDelivery describes live delivery and how the Agent reports its evidence.
+func RenderTaskDelivery(lang string) string {
+	return render("assistant/task_delivery", struct{ Lang string }{lang})
 }
 
 // TaskAttachments ends a message to an agent with the files and pictures the user gave the assistant for it (#2437):

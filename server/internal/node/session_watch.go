@@ -101,12 +101,13 @@ func (n *Node) watchFor(parent context.Context, id string, since int) error {
 				n.mu.Unlock()
 			}()
 			for i := 0; i < 120 || pw.dbHistory; i++ {
+				delay := pendingWatchDelay(i)
 				select {
 				case <-wctx.Done(): // unwatched, or the connection ended, before the transcript appeared
 					return
-				case <-time.After(500 * time.Millisecond):
+				case <-time.After(delay):
 				}
-				if i%2 == 0 {
+				if i%2 == 0 || delay >= 2*time.Second {
 					n.pumpTools(pw)
 				}
 				f, err := n.file(id)
@@ -210,7 +211,9 @@ func (n *Node) pushItems(id string, items []proto.Item, span transcript.Span) {
 	}
 	n.mu.Lock()
 	f := n.files[id]
+	w := n.watches[id]
 	n.mu.Unlock()
+	items = n.applyBotmuxTurnsCached(id, f, items)
 	agentUsage(f, items) // finished subagents' results carry what they used (agent_usage.go)
 	items = n.echoed(id, f, items)
 	n.toolViews.attach(id, items, true, f)
@@ -220,6 +223,7 @@ func (n *Node) pushItems(id string, items []proto.Item, span transcript.Span) {
 	for _, part := range pushParts(pushImages(items), span) {
 		_ = n.peer.NotifyBulk(context.Background(), "session.items", withSpan(map[string]any{"session_id": id, "items": nonNil(part.items)}, part.span, true))
 	}
+	n.refreshWatchedBotmux(w)
 	n.liveRecheck(id) // the words these items brought replace their live copy, right after them (livereply.go)
 }
 
@@ -263,7 +267,7 @@ func pushParts(items []proto.Item, span transcript.Span) []pushPart {
 	for i := range items {
 		size += itemSize(items[i])
 		lineEnds := i+1 == len(items) || items[i+1].Seq != items[i].Seq
-		if size >= pushBytesMax && lineEnds && i+1 < len(items) {
+		if size >= pushBytesMax && lineEnds && i+1 < len(items) && items[i].Seq > from {
 			sp := span
 			sp.From, sp.To = from, items[i].Seq
 			parts = append(parts, pushPart{items: items[start : i+1], span: sp})
@@ -428,6 +432,9 @@ func (n *Node) pumpWatch(w *watch, live int) {
 	// The path is cached: a lookup and a stat, a search at most every 30 s. A file being read (Changed says true without
 	// waiting for it) is followed in the goroutine that reads it, so the pump never waits for another's parse.
 	follow := w.ticks%followEvery == 0
+	if follow {
+		n.refreshWatchedBotmux(w)
+	}
 	// TRAE database changes and a Codex rollout disappearing can both require a new projection.
 	refreshHistory := follow && w.dbHistory
 	if !w.f.Changed() && !refreshHistory {
@@ -460,4 +467,20 @@ func (n *Node) watchEnded(w *watch) {
 	}
 	n.mu.Unlock()
 	n.endLive(w)
+}
+
+// pendingWatchDelay keeps 500 ms polling during the first minute of a new session,
+// then steps up for long-lived unmaterialized dbHistory watches so idle threads
+// do not spin at 2 Hz indefinitely.
+func pendingWatchDelay(attempt int) time.Duration {
+	switch {
+	case attempt < 120:
+		return 500 * time.Millisecond
+	case attempt < 150:
+		return 2 * time.Second
+	case attempt < 180:
+		return 5 * time.Second
+	default:
+		return 15 * time.Second
+	}
 }

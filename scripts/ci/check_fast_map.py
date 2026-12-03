@@ -113,6 +113,8 @@ TABLE = (
         (("spec/fixtures/*",), ()),
         # test_gen_tokens.py and test_gen_icon_meanings.py, in the suites below.
         (("spec/tokens/*", "spec/icons/*"), ()),
+        # test_cross_client_tracking.py, in the suites below.
+        (("spec/cross-client-tracking.yaml",), ()),
         (("server/internal/*/*", "server/cmd/*/*", "server/plugins/*/*", "server/scripts/*/*"), ("go-package",)),
         # A file directly in server/plugins/ is the plugins package, which the repo-wide guards run.
         (("server/plugins/*",), ()),
@@ -233,7 +235,7 @@ TABLE = (
     # scripts/hooks into their temp repositories and run the hooks there (the latter also scripts/gen/deno_adapter.sh);
     # check_bundle_privacy.py imports privacy_check; test_merge_pr_sh.py copies privacy_check.py into its temp
     # repositories, where merge-pr.sh runs it, and checks that pr_watch_merge.py's merge lock excludes merge-pr.sh's.
-    # It copies changed_ratchets.py and the two ratchets it imports there too (#7977), with ratchet_base.py, which
+    # It copies changed_ratchets.py and the ratchets it imports there too (#7977), with ratchet_base.py, which
     # they and the prompt-language ratchet import (#12785); test_changed_ratchets.py imports them, and the ratchets'
     # own suites load ratchet_base.py through them (test_prompt_language_ratchet.py copies both). test_ci.py and test_check_fast_inputs.py run server.sh and check-fast.sh with go_trimpath.sh, which composes
     # their GOFLAGS; test_check_fast_inputs.py runs check-fast.sh with heavy_slot.py too, and test_android_sh.py runs
@@ -250,9 +252,13 @@ TABLE = (
          ("scripts/test/test_merge_pr_sh.py",)),
         (("scripts/ci/sleep_ratchet.py", "scripts/ci/web_font_ratchet.py", "scripts/ci/wire_types_ratchet.py"),
          ("scripts/ci/test_changed_ratchets.py", "scripts/test/test_merge_pr_sh.py")),
+        (("scripts/ci/everyday_copy_ratchet.py",),
+         ("scripts/ci/test_everyday_copy_ratchet.py", "scripts/ci/test_changed_ratchets.py",
+          "scripts/test/test_merge_pr_sh.py")),
         (("scripts/ci/ratchet_base.py",),
          ("scripts/ci/test_changed_ratchets.py", "scripts/test/test_merge_pr_sh.py", "scripts/ci/test_sleep_ratchet.py",
-          "scripts/ci/test_web_font_ratchet.py", "scripts/test/test_prompt_language_ratchet.py",
+          "scripts/ci/test_web_font_ratchet.py", "scripts/ci/test_everyday_copy_ratchet.py",
+          "scripts/test/test_prompt_language_ratchet.py",
           "scripts/ci/test_web_module_boundary_ratchet.py", "scripts/ci/test_wire_types_ratchet.py",
           "scripts/ci/test_migration_enum_check.py")),
         (("scripts/ci/prompt_language_ratchet.py",), ("scripts/test/test_prompt_language_ratchet.py",)),
@@ -307,6 +313,11 @@ TABLE = (
          ("scripts/release/test_debug_switches.py", "scripts/release/test_release_debug_guard.py",
           "scripts/test/test_apple_release_switch_names.py")),
     ),
+    # The Release binary's Swift protocol conformance guard (#17178): release.sh runs it before export/upload.
+    (
+        (("scripts/release/check_swift_conformances.py", "scripts/release/release.sh"),
+         ("scripts/release/test_check_swift_conformances.py",)),
+    ),
     # test_docker_entrypoint.py also reads the root Dockerfile.
     (
         (("deploy/docker/*", "docs/operations/docker.md", "Dockerfile"), ("scripts/test/test_docker_entrypoint.py",)),
@@ -333,6 +344,12 @@ TABLE = (
          ("scripts/test/test_counts_surfaces.py", "scripts/test/test_counts_agreement.py")),
         (("docs/plans/plan-derived-counts.md", "schema/wire/counts.schema.json", *_counts_table_files()),
          ("scripts/test/test_counts_surfaces.py",)),
+    ),
+    # Cross-client tracking matrix (#21633): validates spec/cross-client-tracking.yaml and byte-exact generation of
+    # docs/cross-client-tracking.md without binding unrelated Web files.
+    (
+        (("spec/cross-client-tracking.yaml", "docs/cross-client-tracking.md"),
+         ("scripts/ci/test_cross_client_tracking.py",)),
     ),
 )
 

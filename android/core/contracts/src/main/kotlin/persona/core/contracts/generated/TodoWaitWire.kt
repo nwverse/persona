@@ -213,4 +213,312 @@ data class TodoWait(
      * Title of the child step whose wait rolled up onto this parent to-do; absent when the to-do itself is waiting.
      */
     val step: String? = null,
+    /**
+     * Current parked watch, absent for other waits or older peers.
+     */
+    val watch: TodoWaitWatch? = null,
+)
+
+/**
+ * A bound repository ID, or the canonical host and path of an unbound repository. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class TodoRepositoryID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * One persisted blocker edge. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class TodoBlockerID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * The identity selected for the primary wait. A value this app does not know decodes to Unknown with the raw value,
+ * and encodes back as it came.
+ */
+@Serializable(with = TodoWaitTargetKindSerializer::class)
+sealed interface TodoWaitTargetKind {
+    val raw: String
+
+    data object PullRequest : TodoWaitTargetKind { override val raw: String = "pull_request" }
+    data object Todo : TodoWaitTargetKind { override val raw: String = "todo" }
+    data object Blocker : TodoWaitTargetKind { override val raw: String = "blocker" }
+    data object ExternalTarget : TodoWaitTargetKind { override val raw: String = "external_target" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : TodoWaitTargetKind
+
+    companion object {
+        val ALL: List<TodoWaitTargetKind> = listOf(TodoWaitTargetKind.PullRequest, TodoWaitTargetKind.Todo, TodoWaitTargetKind.Blocker, TodoWaitTargetKind.ExternalTarget)
+
+        fun of(raw: String): TodoWaitTargetKind = when (raw) {
+            "pull_request" -> TodoWaitTargetKind.PullRequest
+            "todo" -> TodoWaitTargetKind.Todo
+            "blocker" -> TodoWaitTargetKind.Blocker
+            "external_target" -> TodoWaitTargetKind.ExternalTarget
+            else -> TodoWaitTargetKind.Unknown(raw)
+        }
+    }
+}
+
+object TodoWaitTargetKindSerializer : KSerializer<TodoWaitTargetKind> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.TodoWaitTargetKind", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): TodoWaitTargetKind {
+        val raw = decoder.decodeString()
+        val value = TodoWaitTargetKind.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: TodoWaitTargetKind) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * The manager-selected wait with its exact identity. The canonical repo_key and pr_number distinguish equal pull
+ * request numbers in different repositories.
+ */
+@Serializable
+data class TodoPrimaryWait(
+    /**
+     * What kind of wait holds the to-do.
+     */
+    val kind: TodoWaitKind = TodoWaitKind.Unknown(""),
+    /**
+     * Who or what target the to-do waits on (person or reviewer name, PR label, external target, another Agent,
+     * linked to-do title, or run title); absent when none is named.
+     */
+    @SerialName("waiting_on") val waitingOn: String? = null,
+    /**
+     * Plain one-line description of what the to-do waits for; absent when kind and waiting_on say it alone.
+     */
+    val reason: String? = null,
+    /**
+     * Observable event, check, or follow-up trigger that wakes the to-do; absent when none is recorded.
+     */
+    @SerialName("wake_condition") val wakeCondition: String? = null,
+    /**
+     * Absolute RFC 3339 UTC time when the hub or limit is next scheduled to wake the to-do; absent for purely
+     * event-driven waits with no scheduled wake before their deadline.
+     */
+    @SerialName("wake_at") val wakeAt: String? = null,
+    /**
+     * Absolute RFC 3339 UTC deadline or fallback check-in time; absent when there is no deadline.
+     */
+    val until: String? = null,
+    /**
+     * Absolute RFC 3339 UTC time when the current wait began; absent when unknown.
+     */
+    val since: String? = null,
+    /**
+     * Link to the pull request, review, issue, or external source; absent when none.
+     */
+    val url: String? = null,
+    /**
+     * Linked to-do ID that this task waits on when kind is todo_handoff; absent otherwise.
+     */
+    @SerialName("handoff_todo_id") val handoffTodoId: TodoID? = null,
+    /**
+     * Sent request details backing a person_reply or merge_review wait; absent otherwise.
+     */
+    val contact: TodoWaitContact? = null,
+    /**
+     * Structured reasons an open PR is still waiting to merge (when kind is pr_merge); absent when none are reported.
+     */
+    @SerialName("pr_blockers") val prBlockers: List<TodoWaitPRBlocker>? = null,
+    /**
+     * Title of the child step whose wait rolled up onto this parent to-do; absent when the to-do itself is waiting.
+     */
+    val step: String? = null,
+    /**
+     * Current parked watch, absent for other waits or older peers.
+     */
+    val watch: TodoWaitWatch? = null,
+    @SerialName("target_kind") val targetKind: TodoWaitTargetKind = TodoWaitTargetKind.Unknown(""),
+    @SerialName("repo_id") val repoId: TodoRepositoryID? = null,
+    @SerialName("repo_key") val repoKey: String? = null,
+    @SerialName("pr_number") val prNumber: Int? = null,
+    @SerialName("todo_id") val todoId: TodoID? = null,
+    @SerialName("blocker_id") val blockerId: TodoBlockerID? = null,
+)
+
+@Serializable
+data class TodoWaitWatchResult(
+    @SerialName("exit_code") val exitCode: Int,
+    @SerialName("output_hash") val outputHash: String? = null,
+    val summary: String? = null,
+    val matched: Boolean? = null,
+)
+
+@Serializable
+data class TodoWaitWatchObservation(
+    @SerialName("checked_at") val checkedAt: String? = null,
+    val result: TodoWaitWatchResult? = null,
+    val failures: Int? = null,
+    val hit: Boolean? = null,
+    val failure: TodoWaitWatchFailure? = null,
+)
+
+/**
+ * An admitted watch and its current observation. park_at is the latest review time and must be echoed unchanged to
+ * watch/check and watch/stop; never derive it on a client.
+ */
+@Serializable
+data class TodoWaitWatch(
+    @SerialName("park_at") val parkAt: String,
+    val machine: String,
+    val command: String,
+    @SerialName("interval_s") val intervalS: Int,
+    @SerialName("timeout_s") val timeoutS: Int,
+    val trigger: TodoWaitWatchTrigger,
+    @SerialName("exit_code") val exitCode: Int,
+    val match: String? = null,
+    val risk: TodoWaitWatchRisk,
+    val observation: TodoWaitWatchObservation? = null,
+    /**
+     * The owner stopped checks for this parking round; older hubs omit it.
+     */
+    val stopped: Boolean? = null,
+)
+
+/**
+ * TodoWaitWatchTrigger: a closed set of values. A value this app does not know decodes to Unknown with the raw value,
+ * and encodes back as it came.
+ */
+@Serializable(with = TodoWaitWatchTriggerSerializer::class)
+sealed interface TodoWaitWatchTrigger {
+    val raw: String
+
+    data object ExitCode : TodoWaitWatchTrigger { override val raw: String = "exit_code" }
+    data object Changed : TodoWaitWatchTrigger { override val raw: String = "changed" }
+    data object Match : TodoWaitWatchTrigger { override val raw: String = "match" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : TodoWaitWatchTrigger
+
+    companion object {
+        val ALL: List<TodoWaitWatchTrigger> = listOf(TodoWaitWatchTrigger.ExitCode, TodoWaitWatchTrigger.Changed, TodoWaitWatchTrigger.Match)
+
+        fun of(raw: String): TodoWaitWatchTrigger = when (raw) {
+            "exit_code" -> TodoWaitWatchTrigger.ExitCode
+            "changed" -> TodoWaitWatchTrigger.Changed
+            "match" -> TodoWaitWatchTrigger.Match
+            else -> TodoWaitWatchTrigger.Unknown(raw)
+        }
+    }
+}
+
+object TodoWaitWatchTriggerSerializer : KSerializer<TodoWaitWatchTrigger> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.TodoWaitWatchTrigger", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): TodoWaitWatchTrigger {
+        val raw = decoder.decodeString()
+        val value = TodoWaitWatchTrigger.of(raw)
+        if (value is TodoWaitWatchTrigger.Unknown) TodoWaitWireDefects.unknownEnum?.invoke("TodoWaitWatchTrigger", raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: TodoWaitWatchTrigger) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * TodoWaitWatchRisk: a closed set of values. A value this app does not know decodes to Unknown with the raw value,
+ * and encodes back as it came.
+ */
+@Serializable(with = TodoWaitWatchRiskSerializer::class)
+sealed interface TodoWaitWatchRisk {
+    val raw: String
+
+    data object Low : TodoWaitWatchRisk { override val raw: String = "low" }
+    data object High : TodoWaitWatchRisk { override val raw: String = "high" }
+    data object Forbidden : TodoWaitWatchRisk { override val raw: String = "forbidden" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : TodoWaitWatchRisk
+
+    companion object {
+        val ALL: List<TodoWaitWatchRisk> = listOf(TodoWaitWatchRisk.Low, TodoWaitWatchRisk.High, TodoWaitWatchRisk.Forbidden)
+
+        fun of(raw: String): TodoWaitWatchRisk = when (raw) {
+            "low" -> TodoWaitWatchRisk.Low
+            "high" -> TodoWaitWatchRisk.High
+            "forbidden" -> TodoWaitWatchRisk.Forbidden
+            else -> TodoWaitWatchRisk.Unknown(raw)
+        }
+    }
+}
+
+object TodoWaitWatchRiskSerializer : KSerializer<TodoWaitWatchRisk> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.TodoWaitWatchRisk", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): TodoWaitWatchRisk {
+        val raw = decoder.decodeString()
+        val value = TodoWaitWatchRisk.of(raw)
+        if (value is TodoWaitWatchRisk.Unknown) TodoWaitWireDefects.unknownEnum?.invoke("TodoWaitWatchRisk", raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: TodoWaitWatchRisk) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * TodoWaitWatchFailureCode: a closed set of values. A value this app does not know decodes to Unknown with the raw
+ * value, and encodes back as it came.
+ */
+@Serializable(with = TodoWaitWatchFailureCodeSerializer::class)
+sealed interface TodoWaitWatchFailureCode {
+    val raw: String
+
+    data object Unavailable : TodoWaitWatchFailureCode { override val raw: String = "unavailable" }
+    data object Timeout : TodoWaitWatchFailureCode { override val raw: String = "timeout" }
+    data object Cancelled : TodoWaitWatchFailureCode { override val raw: String = "cancelled" }
+    data object InvalidResult : TodoWaitWatchFailureCode { override val raw: String = "invalid_result" }
+    data object ExecutionFailed : TodoWaitWatchFailureCode { override val raw: String = "execution_failed" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : TodoWaitWatchFailureCode
+
+    companion object {
+        val ALL: List<TodoWaitWatchFailureCode> = listOf(TodoWaitWatchFailureCode.Unavailable, TodoWaitWatchFailureCode.Timeout, TodoWaitWatchFailureCode.Cancelled, TodoWaitWatchFailureCode.InvalidResult, TodoWaitWatchFailureCode.ExecutionFailed)
+
+        fun of(raw: String): TodoWaitWatchFailureCode = when (raw) {
+            "unavailable" -> TodoWaitWatchFailureCode.Unavailable
+            "timeout" -> TodoWaitWatchFailureCode.Timeout
+            "cancelled" -> TodoWaitWatchFailureCode.Cancelled
+            "invalid_result" -> TodoWaitWatchFailureCode.InvalidResult
+            "execution_failed" -> TodoWaitWatchFailureCode.ExecutionFailed
+            else -> TodoWaitWatchFailureCode.Unknown(raw)
+        }
+    }
+}
+
+object TodoWaitWatchFailureCodeSerializer : KSerializer<TodoWaitWatchFailureCode> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.TodoWaitWatchFailureCode", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): TodoWaitWatchFailureCode {
+        val raw = decoder.decodeString()
+        val value = TodoWaitWatchFailureCode.of(raw)
+        if (value is TodoWaitWatchFailureCode.Unknown) TodoWaitWireDefects.unknownEnum?.invoke("TodoWaitWatchFailureCode", raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: TodoWaitWatchFailureCode) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+@Serializable
+data class TodoWaitWatchFailure(
+    val code: TodoWaitWatchFailureCode,
+    val message: String,
 )

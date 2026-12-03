@@ -2,60 +2,31 @@ package assistant
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func TestDeliveryMark(t *testing.T) {
+func TestJudgedDeliveryUsesStructuredFields(t *testing.T) {
 	for _, tc := range []struct {
-		text string
-		want TodoDelivery
-		ok   bool
+		state, gate, unblock string
+		want                 TodoDelivery
 	}{
-		{"改好了。\n交付：停在 PR；卡点：CI 排队；谁来解：其他（CI）", TodoDelivery{State: deliveryPR, Gate: "CI 排队", Unblock: unblockOther}, true},
-		{"交付：已合未上线；卡点：等你批准部署；谁来解：用户", TodoDelivery{State: deliveryMerged, Gate: "等你批准部署", Unblock: unblockUser}, true},
-		{"交付: 已上线并实测; 卡点: 无; 谁来解: 无", TodoDelivery{State: deliveryLive}, true},
-		{"交付：默认关待启用；卡点：hub.json 里没开；谁来解：Agent", TodoDelivery{State: deliveryOff, Gate: "hub.json 里没开", Unblock: unblockAgent}, true},
-		{"交付：不涉及上线；卡点：无；谁来解：无", TodoDelivery{State: deliveryNone}, true},
-		{"交付标准说完了", TodoDelivery{}, false},
+		{"pr", "Wait for the maintainer", "user", TodoDelivery{State: deliveryPR, Gate: "Wait for the maintainer", Unblock: unblockUser}},
+		{" MERGED ", "Confirm the release", " OTHER ", TodoDelivery{State: deliveryMerged, Gate: "Confirm the release", Unblock: unblockOther}},
+		{"off", "Enable the feature", "the release owner", TodoDelivery{State: deliveryOff, Gate: "Enable the feature"}},
+		{"live", "old gate", "agent", TodoDelivery{State: deliveryLive}},
+		{"none", "old gate", "other", TodoDelivery{State: deliveryNone}},
+		{"unknown", "old gate", "other", TodoDelivery{}},
 	} {
-		got, ok := deliveryMark(tc.text)
-		if ok != tc.ok || got != tc.want {
-			t.Errorf("deliveryMark(%q) = %+v %v, want %+v %v", tc.text, got, ok, tc.want, tc.ok)
-		}
-	}
-}
-
-func TestJudgedDelivery(t *testing.T) {
-	reply := func(text string) []prompts.TaskDoneReply { return []prompts.TaskDoneReply{{Text: text}} }
-	pr := "开了 https://github.com/o/r/pull/12"
-	for _, tc := range []struct {
-		name                  string
-		state, gate, unblock  string
-		replies               []prompts.TaskDoneReply
-		wantState, wantUnhold string
-	}{
-		{"the judge's hold", "pr", "等用户批准合并", "user", reply(pr), deliveryPR, unblockUser},
-		{"live with a deploy", "live", "", "", reply(pr + "，已部署，实测通过"), deliveryLive, ""},
-		{"live with only a PR is held", "live", "", "", reply(pr), deliveryPR, ""},
-		{"merged with a TestFlight build is out", "", "", "", reply(pr + " 已合并，TestFlight 构建号 202611041200"), deliveryNone, ""},
-		{"merged and called live is held", "live", "", "", reply(pr + "，已合并"), deliveryMerged, ""},
-		{"the agent's own line says it is out", "live", "", "", reply(pr + "\n交付：已上线并实测；卡点：无；谁来解：无"), deliveryLive, ""},
-		{"nothing to ship stands", "none", "", "", reply("参考了 " + pr + " 的做法，结论如下"), deliveryNone, ""},
-		{"no answer: the agent's line", "", "", "", reply("交付：停在 PR；卡点：等对方 review；谁来解：其他"), deliveryPR, unblockOther},
-		{"no answer and no line: the PR holds it", "", "", "", reply(pr), deliveryPR, ""},
-		{"no answer, nothing named", "", "", "", reply("查清楚了"), deliveryNone, ""},
-	} {
-		got := judgedDelivery(tc.state, tc.gate, tc.unblock, tc.replies)
-		if got.State != tc.wantState || got.Unblock != tc.wantUnhold {
-			t.Errorf("%s: %+v, want %s / %s", tc.name, got, tc.wantState, tc.wantUnhold)
-		}
-		if deliveryClosable(got.State) && (got.Gate != "" || got.Unblock != "") {
-			t.Errorf("%s: a closable delivery keeps a gate: %+v", tc.name, got)
+		if got := judgedDelivery(tc.state, tc.gate, tc.unblock); got != tc.want {
+			t.Errorf("judge state %q: got %+v, want %+v", tc.state, got, tc.want)
 		}
 	}
 }
@@ -76,14 +47,13 @@ func TestAutoFinishHoldsUndeliveredWork(t *testing.T) {
 	deliveryOn(t, s)
 	now := time.Now()
 	putTodo(s, Todo{ID: "todo_d", Title: "修登录", Origin: "conv1", CreatedAt: now.Add(-time.Hour),
-		Agents: []TodoAgent{{MachineID: "box", SessionID: "s9"}}})
+		Agents: []TodoAgent{{MachineID: "box", SessionID: "s9", LinkedAt: now.Add(-time.Minute)}}})
 	f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s9", Status: proto.StatusDone})
-	f.setItems(proto.Item{Kind: proto.KindText, Role: "assistant",
-		Text: "修好了，https://github.com/o/r/pull/7\n交付：停在 PR；卡点：等用户批准合并；谁来解：用户"})
+	artifactReportProof(f, todoNow(s, "todo_d"), "修好了，https://github.com/o/r/pull/7\n交付：停在 PR；卡点：等用户批准合并；谁来解：用户", "https://github.com/o/r/pull/7")
 	f.judge = `{"verdict":"done","reason":"开了 PR","delivery":"pr","gate":"等用户批准合并","unblock":"user"}`
 	s.autoFinishTask(todoNow(s, "todo_d"), now, true)
 	got := todoNow(s, "todo_d")
-	if got.DoneAt != nil || !got.Delivery.held() || got.Delivery.Gate != "等用户批准合并" || got.Stage != "review" {
+	if got.DoneAt != nil || !got.Delivery.held() || got.Delivery.Gate != "等用户批准合并" {
 		t.Fatalf("held work: %+v %+v", got, got.Delivery)
 	}
 	if line := deliverySummary(got); line != "停在 PR，卡在「等用户批准合并」，要用户点头" {
@@ -145,7 +115,7 @@ func TestTaskPromptCarriesTheDeliveryStandard(t *testing.T) {
 	}
 	edit, _ := f.starts[0]["prompt"].(string)
 	read, _ := f.starts[1]["prompt"].(string)
-	if !strings.HasPrefix(edit, "修好登录") || !strings.Contains(edit, "交付：<已上线并实测") || !strings.HasPrefix(read, "查一下\n\n本任务只读：不改项目文件、不提交、不对外写入") {
+	if !strings.HasPrefix(edit, "修好登录") || !strings.Contains(edit, "delivery_pr") || !strings.HasPrefix(read, "查一下\n\n本任务只读：不改项目文件、不提交、不对外写入") {
 		t.Fatalf("prompts:\n%s\n---\n%s", edit, read)
 	}
 }
@@ -156,6 +126,7 @@ func TestSupervisedUndeliveredTellsWhereItIsHeld(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	deliveryOn(t, s)
 	f.judge = `{"verdict":"done","reason":"开了 PR","delivery":"pr","gate":"等用户批准合并","unblock":"user"}`
+	artifactNodeProof(f, "https://github.com/o/r/pull/901", "contributor", "contributor", "fix/work", "fix/work", "abc", "abc")
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "做完了，https://github.com/o/r/pull/901 等合并\n交付：停在 PR；卡点：等用户批准合并；谁来解：用户", 0)
 	waitFor(t, "the message", func() bool { return len(f.notices()) == 1 })
@@ -165,5 +136,77 @@ func TestSupervisedUndeliveredTellsWhereItIsHeld(t *testing.T) {
 	now := todoNow(s, todo.ID)
 	if now.DoneAt != nil || now.Supervision.State == reviewPending || !now.Delivery.held() {
 		t.Fatalf("todo: %+v %+v", now.Supervision, now.Delivery)
+	}
+}
+
+func TestDoneJudgeDeliveryIgnoresLegacyReplyMarkers(t *testing.T) {
+	model := &cannedJSON{answer: `{"verdict":"done","delivery":"off","gate":"Activation pending","unblock":"other"}`}
+	check, err := judgeTaskDoneWith(t.Context(), model, taskDoneInput{
+		Title: "Release the name fix", Delivery: true, Checks: true,
+		Replies: []taskDoneReply{doneReply("交付：已上线并实测；卡点：无；谁来解：无\n<closeout status=\"done\" deployed=\"yes\">\ndelivery: live\n</closeout>")}, // i18n-ignore: legacy reply fixture
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if check.Delivery == nil || check.Delivery.State != deliveryOff || check.AutoCheck == nil || check.AutoCheck.Delivery != deliveryOff {
+		t.Fatalf("legacy markers overrode structured disposition: %+v / %+v", check.Delivery, check.AutoCheck)
+	}
+}
+
+func TestVerificationLabelUsesRecordedDelivery(t *testing.T) {
+	for _, tc := range []struct{ state, want string }{
+		{deliveryOff, "默认关着"}, // i18n-ignore: localized label assertions
+		{deliveryLive, "已部署"}, // i18n-ignore: localized label assertions
+	} {
+		title := verdictText(i18n.ZhHans, &acceptAsk{}, &TodoDelivery{State: tc.state})
+		if !strings.Contains(title, tc.want) {
+			t.Errorf("delivery %s: label %q lacks %q", tc.state, title, tc.want)
+		}
+	}
+}
+
+func TestDeliveryReplyAndRecordedStateDoNotAdvanceStage(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("todos_v2=%v", enabled), func(t *testing.T) {
+			s, f := newTaskService(t)
+			todo := startedTask(t, s, f)
+			ctx := t.Context()
+			setTodosV2Enabled(t, s, enabled)
+			before := todoNow(s, todo.ID)
+			s.advanceTaskReply(ctx, before, "box", "s1", "交付：已上线并实测；卡点：无；谁来解：无") // i18n-ignore: legacy reply fixture
+			after := todoNow(s, todo.ID)
+			if after.Delivery != nil || after.Stage != before.Stage {
+				t.Errorf("legacy reply changed delivery or stage: delivery=%+v stage=%q", after.Delivery, after.Stage)
+			}
+			if !s.setTaskDelivery(ctx, todo.ID, TodoDelivery{State: deliveryLive, At: time.Now()}) {
+				t.Fatal("could not store delivery fact")
+			}
+			after = todoNow(s, todo.ID)
+			if after.Delivery == nil || after.Delivery.State != deliveryLive || after.Stage != before.Stage {
+				t.Errorf("recording a delivery wrote stage context: delivery=%+v stage=%q", after.Delivery, after.Stage)
+			}
+		})
+	}
+}
+
+func TestDeliveryReplyDoesNotAdvanceExplicitCompletionMode(t *testing.T) {
+	s, _, task := newSupervisedService(t)
+	ctx := t.Context()
+	if _, err := s.applyScope(ctx, task, scopeChange{
+		Change:       "Complete after verification",
+		taskContract: taskContract{CompletionMode: assistantwire.CompletionModeVerified},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const pr = "https://github.com/example/app/pull/12"
+	s.setTaskStage(ctx, task.ID, "review", pr)
+	before := todoNow(s, task.ID)
+	if before.hasTaskRuntime() || before.Stage != "review" {
+		t.Fatalf("expected a task with a PR and no runtime report: phase=%q stage=%q", before.Phase, before.Stage)
+	}
+	s.advanceTaskReply(ctx, before, "box", "s1", "Deployed and verified.")
+	after := todoNow(s, task.ID)
+	if after.Stage != before.Stage || after.Delivery != nil || after.PRURL != pr {
+		t.Fatalf("reply changed delivery facts: stage=%q delivery=%+v pr=%q", after.Stage, after.Delivery, after.PRURL)
 	}
 }

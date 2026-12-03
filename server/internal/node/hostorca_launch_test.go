@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -199,11 +200,8 @@ func TestOrcaResumesAnOfflineSession(t *testing.T) {
 		t.Errorf("Orca was asked %v", c)
 	}
 
-	// Only Claude sessions: a TRAE CLI resume is refused, and so is one an Orca native chat owns (its runtime's).
-	_, err = request(t, n, "session.start", map[string]any{"session_id": id, "resume_session_id": id, "cwd": projDir, "launcher": traexAgent})
-	if !isRefusal(err, "orca_resume") {
-		t.Errorf("TRAE CLI resume: %v", err)
-	}
+	// One an Orca native chat owns (its runtime's) is refused. (Other agents' sessions resume in Orca too since
+	// #17044: orca_resume_test.go.)
 	if n.runtimes == nil {
 		n.runtimes = newRuntimeRegistry()
 	}
@@ -880,5 +878,43 @@ func TestOrcaRetryLeavesATabWhoseAgentCameUp(t *testing.T) {
 	n.mu.Unlock()
 	if !ok || k.taken {
 		t.Errorf("the tab is not left kept (its expiry leaves a bound tab open): %v %+v", ok, k)
+	}
+}
+
+// A start never adds a repository in the temporary folder or the home folder to Orca, whichever of a link or its target
+// spells the folder: callers pass paths with links resolved, and on macOS $TMPDIR (/var/folders/…) is a link's
+// spelling of /private/var/folders/… (#18539). A sibling whose name only starts like the temporary folder's may be.
+func TestOrcaRegisterableSeesThroughLinks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix folders and links")
+	}
+	base := t.TempDir()
+	tempReal := mkdir(t, filepath.Join(base, "temp"))
+	homeReal := mkdir(t, filepath.Join(base, "home"))
+	tempLink, homeLink := filepath.Join(base, "temp-link"), filepath.Join(base, "home-link")
+	for target, link := range map[string]string{tempReal: tempLink, homeReal: homeLink} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range []string{
+		filepath.Join(realPath(tempReal), "repo"), // what orcaLaunchPath hands over
+		filepath.Join(tempLink, "repo"),
+		mkdir(t, filepath.Join(tempReal, "..cache", "repo")), // a folder whose name starts with two dots is still inside
+		realPath(homeReal),
+		homeLink,
+		"/",
+	} {
+		if orcaRegisterable(p, homeLink, tempLink) {
+			t.Errorf("%s may be added to Orca", p)
+		}
+	}
+	for _, p := range []string{
+		mkdir(t, filepath.Join(base, "temp-project")),
+		mkdir(t, filepath.Join(homeReal, "proj")),
+	} {
+		if !orcaRegisterable(realPath(p), homeLink, tempLink) {
+			t.Errorf("%s may not be added to Orca", p)
+		}
 	}
 }

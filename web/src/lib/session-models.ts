@@ -11,14 +11,16 @@ import { t } from "../i18n";
 import { ApiError, credentialOwner, errorText, onCredentialChange } from "./api";
 import { agentId, sessionAgent } from "./agent-kind";
 import { modelShort } from "./context-usage";
-import { sessionCan, stateOf } from "./format";
+import { isExecutionProviderId } from "./execution-id";
+import { sessionCan, activityOf, stateOf } from "./format";
 import { runsAssistant, type AssistantLauncher } from "./assistant-chat";
 import { SUPERVISE_PURPOSE } from "./background-supervisor";
 import {
-  defaultModel, effortVariantBase, forgetCustomModel, launcherModels, listedModel, machineLaunchers, modelName, withoutCustom, withoutEffortQualifier, type AgentModel, type LauncherDefault, type LauncherModels, type UnavailableLauncher,
+  defaultModel, effortOfModel, effortVariantBase, forgetCustomModel, LAUNCHER_DEFAULT_MODEL_ID, launcherModels, listedModel, machineLaunchers, modelName, withoutCustom, withoutEffortQualifier, type AgentModel, type LauncherDefault, type LauncherModels, type UnavailableLauncher,
 } from "./launcher-models";
 import { canSwitchModel, isCurrentModel, namesWholeModel, rowModelIds, sessionLauncher } from "./model-switch";
 import { hasEffortOnly, hasModes } from "./session-actions";
+import { speedId } from "./session-speed";
 import type { Launcher, Session } from "./types";
 import { chosenManager, defaultKnown, defaultManager, onDefaultManager, onManagerChoice } from "./manager-choice";
 
@@ -27,7 +29,7 @@ export interface ModelList {
   list?: LauncherModels | null;
   /** A read is on its way. */
   loading?: boolean;
-  /** The last read failed and there is no list to show. */
+  /** The first read or a requested refresh failed. */
   error?: string;
 }
 
@@ -46,10 +48,47 @@ const changed = () => {
   version++;
   for (const f of subscribers) f();
 };
+let offHealth: (() => void) | undefined;
+let healthGeneration = 0;
 const subscribe = (f: () => void) => {
   subscribers.add(f);
-  return () => void subscribers.delete(f);
+  if (subscribers.size === 1) {
+    const generation = ++healthGeneration;
+    // Fire-and-forget health subscription: a missing/renamed export or a
+    // module-load failure must never become an unhandled rejection (many test
+    // suites mock ../lib/store with only the surface they use).
+    void import("./store")
+      .then(({ onHubEvent }) => {
+        if (generation === healthGeneration && subscribers.size && typeof onHubEvent === "function") {
+          offHealth = onHubEvent("launcher_health", refreshHealthModels);
+        }
+      })
+      .catch(() => {
+        // The launcher-health push subscription is optional; model lists still
+        // refresh through their explicit reads.
+      });
+  }
+  return () => {
+    subscribers.delete(f);
+    if (!subscribers.size) { healthGeneration++; offHealth?.(); offHealth = undefined; }
+  };
 };
+
+function refreshHealthModels(msg: unknown): void {
+  const record = (msg as { record?: { machine?: string; launcher?: string } }).record;
+  if (!record?.machine || !record.launcher) return;
+  for (const key of lists.keys()) {
+    const [owner, manager, mid, name, purpose, host] = JSON.parse(key) as string[];
+    if (mid !== record.machine || name !== record.launcher) continue;
+    const p = purpose === "assistant" ? "assistant" : undefined;
+    const scope = catalogScope(p);
+    if (owner !== scope.owner || manager !== (scope.manager ?? "")) continue;
+    const refresh = () => key === listKey(mid, name, p, undefined, host) ? readModels(mid, name, { purpose: p, host, again: true }) : Promise.resolve();
+    const pending = reads.get(key)?.promise;
+    // A GET started before the event may return stale quota metadata; refresh after it settles.
+    void (pending ? pending.then(refresh) : refresh());
+  }
+}
 type CatalogScope = { owner: string; manager?: string };
 const catalogScope = (purpose?: "assistant"): CatalogScope => ({ owner: credentialOwner(),
   manager: (purpose === "assistant" ? chosenManager() : null) ?? (defaultKnown() ? defaultManager() : undefined) });
@@ -72,7 +111,7 @@ export function useModelLists(): number {
 }
 
 export const modelList = (mid: string, launcher: string, purpose?: "assistant", host?: string): ModelList =>
-  lists.get(listKey(mid, launcher, purpose, undefined, host)) ?? {};
+  !launcher || isExecutionProviderId(launcher) ? {} : (lists.get(listKey(mid, launcher, purpose, undefined, host)) ?? {});
 
 /** The launchers of `mid` as last read; undefined before the first answer. */
 export const machineLauncherList = (mid: string): Launcher[] | undefined => machines.get(machineKey(mid))?.launchers;
@@ -219,14 +258,15 @@ function slot(first: boolean): Promise<() => void> {
   });
 }
 
-/** Reads a launcher's list: once (the pill), or `again` behind the one shown (an opening, Retry). */
-export function readModels(mid: string, launcher: string, o: { again?: boolean; first?: boolean; purpose?: "assistant"; host?: string } = {}): Promise<void> {
+/** Reads a launcher's list once, `again` on opening, or with `refresh` to skip the computer's cache. */
+export function readModels(mid: string, launcher: string, o: { again?: boolean; first?: boolean; purpose?: "assistant"; host?: string; refresh?: boolean } = {}): Promise<void> {
+  if (!launcher || isExecutionProviderId(launcher)) return Promise.resolve();
   const scope = catalogScope(o.purpose);
   const key = listKey(mid, launcher, o.purpose, scope, o.host);
   const reading = reads.get(key);
   if (reading) return reading.promise;
   const had = lists.get(key);
-  if (had?.list !== undefined && !o.again) return Promise.resolve();
+  if (had?.list !== undefined && !o.again && !o.refresh) return Promise.resolve();
   lists.set(key, { list: had?.list, loading: true });
   changed();
   const sharedKey = JSON.stringify(launcherKeyParts(mid, launcher, scope));
@@ -235,7 +275,9 @@ export function readModels(mid: string, launcher: string, o: { again?: boolean; 
     try {
       if (scope.owner !== credentialOwner()) return;
       // This read owns a queued generation; the per-key cache above, not an older GET, coalesces its callers.
-      const r = await launcherModels(mid, launcher, { purpose: o.purpose, host: o.host, manager: scope.manager, dedupe: false });
+      const r = await launcherModels(mid, launcher, {
+        purpose: o.purpose, host: o.host, manager: scope.manager, refresh: o.refresh, dedupe: false,
+      });
       for (const id of hidden) {
         if (r?.models.some((m) => m.id === id && m.custom)) {
           forgetting.get(sharedKey)?.get(id)?.restore.set(key, withoutCustom(r, id).restore);
@@ -245,8 +287,11 @@ export function readModels(mid: string, launcher: string, o: { again?: boolean; 
     } catch (e) {
       // Keep the catalog on a failed refresh. A new omp start still needs the node to confirm its capability.
       const list = lists.get(key)?.list;
-      lists.set(key, list === undefined ? { error: errorText(e) } :
-        { list: list?.supports_start_model ? { ...list, supports_start_model: false } : list });
+      const error = list === undefined || o.refresh ? errorText(e) : undefined;
+      lists.set(key, {
+        ...(list !== undefined && { list: list?.supports_start_model ? { ...list, supports_start_model: false } : list }),
+        ...(error && { error }),
+      });
     } finally {
       done();
       reads.delete(key);
@@ -292,6 +337,7 @@ export function readForPanel(mid: string, own: string, host?: string): void {
 
 /** Forgets an ID typed before (#1644): off the list at once, back where it was when the hub says no. "": done; else why not. */
 export async function forgetModel(mid: string, launcher: string, id: string, purpose?: "assistant", host?: string): Promise<string> {
+  if (!launcher || isExecutionProviderId(launcher)) return "";
   const scope = catalogScope(purpose);
   const sharedKey = JSON.stringify(launcherKeyParts(mid, launcher, scope));
   const pending = forgetting.get(sharedKey) ?? new Map<string, ModelForget>();
@@ -358,13 +404,13 @@ export const ENGINE_SWITCH_FEATURE = "engine_switch";
 export function engineSwitchable(s: Session): boolean {
   const engine = sessionEngine(s);
   if (engine === "claude") return !s.source_kind && canSwitchModel(s);
-  return (engine === "codex" || engine === "agy") && !s.assistant && !s.source_kind && Boolean(s.pane_id) && sessionCan(s, "send") && stateOf(s) !== "offline";
+  return (engine === "codex" || engine === "agy") && !s.assistant && !s.source_kind && Boolean(s.pane_id) && sessionCan(s, "send") && activityOf(s) !== "offline";
 }
 
 /** What the pill and the panel can change on the session now: its model (Claude Code in a terminal, a runtime that says
  *  so), its effort (the composer's chips used to; a Codex thread on its app-server too). Neither: the pill is a label. */
 export function sessionSwitches(s: Session): { model: boolean; effort: boolean } {
-  const live = stateOf(s) !== "offline";
+  const live = activityOf(s) !== "offline";
   return { model: canSwitchModel(s), effort: live && (hasModes(s) || hasEffortOnly(s)) };
 }
 
@@ -388,8 +434,34 @@ export function modelLabel(id: string): string {
   return claude !== trimmed ? claude : modelName({ id: trimmed });
 }
 
+/** A model by the name its list gives it on a row of its own ("Opus 5.5"; never Claude Code's `default` entry, which
+ *  resolves to it too), else a short form of its id. */
+const listedName = (list: LauncherModels | null | undefined, id: string): string => {
+  const m = currentModelRow((list?.models ?? []).filter((x) => x.id !== LAUNCHER_DEFAULT_MODEL_ID), id);
+  return m ? modelName(m) : modelLabel(id);
+};
+
+/** What a launcher runs when no model is given, by name ("" when nothing says): `followed` where Model settings name
+ *  that model on it (New Agent's, a Persona chat's: the hub sends it); else its own `--model` where it fixes one
+ *  (`fixed`, the launcher's model; a locked list, which takes neither); else the model of the row its list marks
+ *  default, else `fixed`. The row marked is Claude Code's `default` entry or, where a launcher's own settings fix a
+ *  model, that model's row (the node marks it and the entry keeps only what it resolves to); a model is named as
+ *  listedName names it, never "Default (recommended)". The pills and a provider's Default row (lib/model-panel.ts
+ *  followDefaultRow) say it. */
+export function defaultRunsName(list: LauncherModels | null | undefined, fixed?: string, followed?: string): string {
+  if (list?.locked) return fixed ? modelLabel(fixed) : "";
+  if (followed) return listedName(list, followed);
+  const d = list ? defaultModel(list.models) : undefined;
+  if (!d) return fixed ? modelLabel(fixed) : "";
+  if (d.resolved) return listedName(list, d.resolved);
+  return d.id === LAUNCHER_DEFAULT_MODEL_ID ? "" : modelName(d);
+}
+
 export function pillModel(row: AgentModel | undefined, active: string | undefined, fallback = active): Pick<PillSetup, "model" | "effort"> {
   if (!row || !namesWholeModel(row, active)) return { model: fallback ? modelLabel(fallback) : undefined };
+  // a suffixed id the hub folded into its model's row: the model's own name, at the effort the id carries
+  const variant = effortOfModel(row, active);
+  if (variant) return { model: modelName(row), effort: variant };
   const base = effortVariantBase(row.id, row.default_effort);
   if (!base) return { model: modelName(row) };
   const name = row.name?.trim() || row.id;
@@ -410,7 +482,7 @@ export interface PillSetup {
   /** The model's name; absent while not known (no reply yet and no list to say what the launcher runs by default). */
   model?: string;
   effort?: string;
-  fast?: boolean;
+  speed?: string;
 }
 
 /** What the pill says: the engine, the launcher and the model the session runs (its list's name for it once read), the
@@ -435,16 +507,18 @@ export function pendingEngine(s: Session): string {
 }
 
 /** The switch to another launcher waiting for the next message (#5035), as the pill draws it: that launcher, the model
- *  picked (its list's name for it once read; none picked: the launcher's default), the effort picked or the one it runs
- *  with now. A switch to the other engine (#5054) draws that engine, and no effort of the engine it leaves: the one
- *  picked, else the model's own default. null: none waits. */
+ *  picked (its list's name for it once read; none picked: what the launcher runs by default, defaultRunsName), the
+ *  effort picked or the one it runs with now. A switch to the other engine (#5054) draws that engine, and no effort of
+ *  the engine it leaves: the one picked, else the model's own default. null: none waits. */
 export function pendingView(s: Session, listOf: (launcher: string) => ModelList): PillSetup | null {
   const ps = s.pending_switch;
   if (!ps?.launcher || ps.launcher === sessionLauncher(s)) return null;
-  const models = listOf(ps.launcher).list?.models ?? [];
+  const list = listOf(ps.launcher).list;
+  const models = list?.models ?? [];
   const row = ps.model ? listedModel(models, ps.model) : defaultModel(models);
   const to = pendingEngine(s);
-  const out: PillSetup = { engine: to || sessionEngine(s), provider: ps.launcher, model: row ? modelName(row) : ps.model ? modelLabel(ps.model) : t("chat-modelpill.default_model") };
+  const model = (!ps.model && defaultRunsName(list)) || (row ? modelName(row) : ps.model ? modelLabel(ps.model) : t("chat-modelpill.default_model"));
+  const out: PillSetup = { engine: to || sessionEngine(s), provider: ps.launcher, model };
   const effort = ps.effort || (to ? row?.default_effort : s.effort);
   if (effort) out.effort = effort;
   return out;
@@ -452,10 +526,13 @@ export function pendingView(s: Session, listOf: (launcher: string) => ModelList)
 
 export function pillView(s: Session, e: ModelList, displayModel?: string): PillView {
   const active = s.model || displayModel;
-  const out: PillView = { ...pillModel(currentModelRow(e.list?.models ?? [], active), active), engine: sessionEngine(s), provider: sessionLauncher(s), loading: e.list === undefined && Boolean(e.loading), failed: e.list === undefined && Boolean(e.error) };
+  const row = currentModelRow(e.list?.models ?? [], active);
+  // none reported yet: the model Claude Code's default entry runs, not its "Default (recommended)"
+  const runs = !active && row?.id === LAUNCHER_DEFAULT_MODEL_ID && defaultRunsName(e.list);
+  const out: PillView = { ...(runs ? { model: runs } : pillModel(row, active)), engine: sessionEngine(s), provider: sessionLauncher(s), loading: e.list === undefined && Boolean(e.loading), failed: e.list === undefined && Boolean(e.error) };
   if (s.agent_label) out.engineLabel = s.agent_label;
-  if (s.effort) out.effort = s.effort;
-  if (s.service_tier === "priority") out.fast = true;
+  if (s.effort && !effortOfModel(row, active)) out.effort = s.effort; // a suffixed id says its effort itself
+  if (s.service_tier) out.speed = speedId(s.service_tier);
   return out;
 }
 

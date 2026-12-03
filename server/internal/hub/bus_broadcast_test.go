@@ -64,6 +64,12 @@ func hubSentTypes(t *testing.T) []string {
 			out = append(out, s)
 		}
 	}
+	for _, typ := range proto.HubEventTypes { // the typed events the hub sends (proto/hub_events.go, #15397 P7)
+		add(string(typ))
+	}
+	for _, typ := range proto.SendStateEventTypes {
+		add(string(typ))
+	}
 	inString := func(s string) {
 		for _, part := range strings.Split(s, `"type":"`)[1:] {
 			if end := strings.IndexByte(part, '"'); end > 0 {
@@ -111,15 +117,10 @@ func hubSentTypes(t *testing.T) []string {
 	return out
 }
 
-// managerSentTypes are the types of the messages the managers' code sends the apps: the assistant's Service.event and
-// broadcastEvent, its extensions' manager's broadcast (….broadcast(msg)) and broadcastExtension(kind, …)
-// (extension_<kind> and plugin_<kind>). A message is a literal with a "type" key or Type field, assigned to the variable
-// passed in the same function; one the test cannot read is an error, but for the extensions' own types
-// (apiBroadcast: declared in their manifests) and broadcastExtension's.
-func managerSentTypes(t *testing.T) []string {
+func wireStringConstants(t *testing.T, dir string) map[string]string {
 	t.Helper()
-	wireConstants := map[string]string{}
-	for _, file := range goFiles(t, "../assistantwire") {
+	constants := map[string]string{}
+	for _, file := range goFiles(t, dir) {
 		for _, decl := range file.Decls {
 			group, ok := decl.(*ast.GenDecl)
 			if !ok || group.Tok != token.CONST {
@@ -129,16 +130,30 @@ func managerSentTypes(t *testing.T) []string {
 				value := spec.(*ast.ValueSpec)
 				for i, expr := range value.Values {
 					if literal, ok := stringLit(expr); ok {
-						wireConstants[value.Names[i].Name] = literal
+						constants[value.Names[i].Name] = literal
 					}
 				}
 			}
 		}
 	}
+	return constants
+}
+
+// managerSentTypes are the types of the messages the managers' code sends the apps: the assistant's Service.event and
+// broadcastEvent, its extensions' manager's broadcast (….broadcast(msg)) and broadcastExtension(kind, …)
+// (extension_<kind> and plugin_<kind>). A message is a literal with a "type" key or Type field, assigned to the variable
+// passed in the same function; one the test cannot read is an error, but for the extensions' own types
+// (apiBroadcast: declared in their manifests) and broadcastExtension's.
+func managerSentTypes(t *testing.T) []string {
+	t.Helper()
+	wireConstants := map[string]map[string]string{
+		"assistantwire": wireStringConstants(t, "../assistantwire"),
+		"extwire":       wireStringConstants(t, "../extwire"),
+	}
 	eventType := func(expr ast.Expr) (string, bool) {
 		if sel, ok := expr.(*ast.SelectorExpr); ok {
-			if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "assistantwire" {
-				s, ok := wireConstants[sel.Sel.Name]
+			if pkg, ok := sel.X.(*ast.Ident); ok {
+				s, ok := wireConstants[pkg.Name][sel.Sel.Name]
 				return s, ok
 			}
 		}
@@ -174,7 +189,7 @@ func managerSentTypes(t *testing.T) []string {
 		for _, el := range lit.Elts {
 			if kv, ok := el.(*ast.KeyValueExpr); ok {
 				if k, _ := stringLit(kv.Key); k == "type" {
-					return stringLit(kv.Value)
+					return eventType(kv.Value)
 				}
 				if k, ok := kv.Key.(*ast.Ident); ok && k.Name == "Type" {
 					return eventType(kv.Value)
@@ -209,7 +224,9 @@ func managerSentTypes(t *testing.T) []string {
 							t.Errorf("%s %s: broadcastExtension of a kind the test cannot read", name, fn.Name.Name)
 						}
 					case pkg == "assistant" && recv != nil && recv.Name == "s" && len(call.Args) == 2 &&
-						(sel.Sel.Name == "event" || (sel.Sel.Name == "broadcastEvent" && fn.Name.Name != "event")),
+						(sel.Sel.Name == "event" || (sel.Sel.Name == "broadcastEvent" && fn.Name.Name != "event" && fn.Name.Name != "conversationEvent")),
+						// a typed event with a conversation's content: (ctx, conversation, event)
+						pkg == "assistant" && recv != nil && recv.Name == "s" && sel.Sel.Name == "conversationEvent" && len(call.Args) == 3,
 						// a package moved out of assistant sends through the Host's Event, with the same two arguments
 						pkg == "assistant/saved" && sel.Sel.Name == "Event" && len(call.Args) == 2,
 						// These modules send through their Host the same way (their event, as the assistant's).
@@ -256,6 +273,39 @@ func TestBroadcastTypes(t *testing.T) {
 		}
 		if !hubMessageTypes[typ] {
 			t.Errorf("the hub sends the apps %q: add it to hubMessageTypes (bus_broadcast.go)", typ)
+		}
+	}
+}
+
+func TestAssistantSettingsBroadcastIdentifiesEachManager(t *testing.T) {
+	h, _, a, b, _, _ := todoViewHub(t)
+	app := wsApp(t, h)
+	for _, manager := range []*guardManager{a, b} {
+		h.keepExtReport(manager.id, &extwire.Report{EventsDeclared: true}) // enforce the current event allowlist
+		if err := manager.peer.Notify(assistantwire.EventBroadcast, assistantwire.Broadcast{
+			Message: json.RawMessage(`{"type":"assistant_settings","manager":"elsewhere"}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case raw := <-app.out:
+				var event struct {
+					Type    string `json:"type"`
+					Manager string `json:"manager"`
+				}
+				if json.Unmarshal(raw, &event) != nil || event.Type != "assistant_settings" {
+					continue
+				}
+				if event.Manager != manager.id {
+					t.Errorf("broadcast = %s, want manager %q", raw, manager.id)
+				}
+			case <-timer.C:
+				t.Fatalf("settings broadcast from %s did not reach the app", manager.id)
+			}
+			break
 		}
 	}
 }
@@ -467,6 +517,23 @@ func TestABroadcastChecksNestedRefs(t *testing.T) {
 	}
 	if !marked(got, "B's plan") || !marked(got, "A's feed") {
 		t.Fatalf("a manager's own nested references were dropped: %v", got)
+	}
+}
+
+// The Notifications page's change event reaches the apps from a current assistant, whose report declares its
+// extensions' types and none of them is assistant_notifications (#20147): the type is the managers' own.
+func TestAssistantNotificationsReachTheApps(t *testing.T) {
+	h, a, _ := pathsHub(t, quiet, quiet)
+	h.keepExtReport(assistantwire.AssistantID, &extwire.Report{EventsDeclared: true})
+	app := wsApp(t, h)
+	msg, err := json.Marshal(assistantwire.NotificationsChangedEvent{Type: assistantwire.EventNotificationsChanged})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := broadcastsTo(t, app, a, string(msg)); !slices.ContainsFunc(got, func(m map[string]json.RawMessage) bool {
+		return string(m["type"]) == `"`+string(assistantwire.EventNotificationsChanged)+`"`
+	}) {
+		t.Fatalf("assistant_notifications did not reach the app: %v", got)
 	}
 }
 

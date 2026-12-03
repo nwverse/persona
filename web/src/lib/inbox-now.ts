@@ -8,7 +8,7 @@ import { stateName } from "./state-labels";
 
 // State keys only: the catalogs also hold composition fragments (next, look_again…) and calendar words.
 const NOW_KEYS = new Set([
-  "confirm_reply", "confirm_agent", "decide", "queued", "looking", "agent_working", "waiting", "follow_up_ask", "check_due", "failed",
+  "confirm_reply", "confirm_agent", "confirm_handoff", "decide", "queued", "looking", "agent_working", "waiting", "follow_up_ask", "check_due", "failed",
   "needs_you", "fyi", "folded", "done_replied", "done_manager", "done_user", "done_read", "done_dismissed", "done_muted", "done_superseded",
 ]);
 
@@ -43,6 +43,7 @@ function present(value?: string): string | undefined {
 export function nowText(item: InboxItem): string | undefined {
   const key = item.now;
   if (!key || !NOW_KEYS.has(key)) return undefined;
+  if (key === "confirm_reply" && item.suggestion?.target_stale) return t("inbox-inboxevent.draft_outdated");
   if (key === "needs_you") return stateName("needs_you");
   const follow = item.follow;
   const who = present(follow?.who);

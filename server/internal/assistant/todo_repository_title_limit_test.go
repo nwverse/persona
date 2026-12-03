@@ -13,7 +13,7 @@ import (
 )
 
 func TestTodoRepositoryToolsEnforceTitleByteLimitAtomically(t *testing.T) {
-	database, err := db.Open(t.Context(), newDatabase(t), db.ManagerSet)
+	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +43,9 @@ func TestTodoRepositoryToolsEnforceTitleByteLimitAtomically(t *testing.T) {
 			for _, length := range []int{513, 512} {
 				title := strings.Repeat("é", length)
 				links := []repository.LinkInput{{Kind: "issue", Number: "7", Title: title}}
-				rows := []repository.TaskInput{{RepoID: catalog.Repository.ID, Links: links}}
+				// A tool call names its ref's kind: the zero RequestedRef marshals as {"kind":""}, which the
+				// schema's enum and the tool input check refuse (#18978).
+				rows := []repository.TaskInput{{RepoID: catalog.Repository.ID, RequestedRef: repository.RequestedRef{Kind: "default"}, Links: links}}
 				args := map[string]any{"id": id, "expected_revision": before.Revision}
 				switch name {
 				case "todo_create":

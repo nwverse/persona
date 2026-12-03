@@ -226,7 +226,10 @@ func TestUndeliveredDecisionIdleIgnoresFutureWake(t *testing.T) {
 	f.setSessions("box", proto.Session{SessionID: sid, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusDone,
 		State: proto.StateNeedsYou, PendingInteractions: 1, LastText: "synthetic question", UpdatedAt: now.Add(-time.Minute),
 		Loop: &proto.LoopInfo{Kind: "wakeup", NextAt: now.Add(time.Hour)}})
-	res := s.decisionNotDelivered(context.Background(), todo.ID, now.Add(-time.Minute), "use the safe option", errors.New("synthetic send failure"))
+	res, err := s.decisionNotDelivered(context.Background(), todo.ID, now.Add(-time.Minute), "use the safe option", errors.New("synthetic send failure"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !res.taken || res.undelivered == nil {
 		t.Fatalf("decision failure was not handed off: %+v", res)
 	}
@@ -246,7 +249,10 @@ func TestUndeliveredDecisionIdleSurvivesOrdinaryIdle(t *testing.T) {
 	f.setSessions("box", proto.Session{SessionID: sid, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusDone,
 		State: proto.StateUnread, TurnError: "synthetic turn failure", UpdatedAt: now.Add(-time.Minute),
 		Loop: &proto.LoopInfo{Kind: "wakeup", NextAt: now.Add(time.Hour)}})
-	res := s.decisionNotDelivered(context.Background(), todo.ID, now.Add(-time.Minute), "use the safe option", errors.New("synthetic send failure"))
+	res, err := s.decisionNotDelivered(context.Background(), todo.ID, now.Add(-time.Minute), "use the safe option", errors.New("synthetic send failure"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !res.taken || res.undelivered == nil {
 		t.Fatalf("decision failure was not handed off: %+v", res)
 	}
@@ -327,6 +333,9 @@ func TestUndeliveredDecisionIdleRestartIgnoresFutureWake(t *testing.T) {
 	st := planUpdateStore{&planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}}}
 	s, f, todo := newSupervisedServiceOn(t, st)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
+	// The handoff skips the gather (#17099), so the hour above does not keep it until the simulated restart: hold the
+	// digest timer, as if the manager stopped before its digest ran. The explicit wakeRound below still delivers.
+	s.stopSuperviseTimers()
 	now := time.Now()
 	sid := todo.Agents[0].SessionID
 	f.setSessions("box", proto.Session{SessionID: sid, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusDone,
@@ -384,9 +393,19 @@ func TestAutomaticReviewUnsentReworkIdleIgnoresFutureWake(t *testing.T) {
 	f.mu.Unlock()
 	n.answer(f, a.SessionID, "1. P0 login/view.swift:11 fix the blocking regression\n<review-findings count=\"1\" blocking=\"1\"/>")
 	s.autoReviewTurnEnded(context.Background(), "box", a.SessionID)
-	waitFor(t, "the unsent automatic-review rework to reach its supervisor despite the future wakeup", func() bool {
-		return len(idleDigestSends(f, "conv1")) == 1
+	// A worker with a pending wakeup is an active loop: since #21624 its blocking findings are not sent back as
+	// automatic rework but go to the supervisor with the reason, and the future wakeup does not hold them back.
+	waitFor(t, "the blocking findings to reach the supervisor despite the future wakeup", func() bool {
+		for _, send := range assistantSendsTo(f, "conv1") {
+			if text, _ := send["text"].(string); strings.Contains(text, "signal="+sigReview) && strings.Contains(text, "login/view.swift:11") {
+				return true
+			}
+		}
+		return false
 	})
+	if got := idleWakeSends(f, "box", sid, "login/view.swift:11"); len(got) != 0 {
+		t.Fatalf("automatic rework went to a worker with an active loop: %q", got)
+	}
 }
 
 func TestFutureNativeWakeFailOpenBoundaries(t *testing.T) {

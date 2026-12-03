@@ -42,6 +42,8 @@ func fakeAgyModels(t *testing.T, home string) (catalog, calls string) {
 	}
 	t.Setenv("HOME", home)
 	t.Setenv("ZDOTDIR", home)
+	writeFile(t, filepath.Join(home, ".zshenv"), "export PATH="+bin+":$PATH\n")
+	writeFile(t, filepath.Join(home, ".zshrc"), "export PATH="+bin+":$PATH\n")
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	catalog, calls = filepath.Join(home, "catalog.txt"), filepath.Join(home, "agy-calls.txt")
 	t.Setenv("AGY_FIXTURE_CATALOG", catalog)
@@ -106,10 +108,11 @@ func TestAgyLauncherModelsDiscoveryAndRefresh(t *testing.T) {
 	writeFile(t, catalog, "example-low\tExample Low\n")
 	check(false, "example-high", "Example High")
 	check(true, "example-low", "Example Low")
+	writeFile(t, catalog, "unverified-high\tUnverified Model\n")
 	for _, stream := range []string{"", "stderr"} {
 		t.Setenv("AGY_FIXTURE_FAILURE", "Please sign in")
 		t.Setenv("AGY_FIXTURE_STDERR", stream)
-		if _, err := ask(true); err == nil || !strings.Contains(err.Error(), "Please sign in") {
+		if _, err := ask(true); err == nil || !strings.Contains(err.Error(), "exit status 1") || !strings.Contains(err.Error(), "Please sign in") {
 			t.Fatalf("failed discovery (%q) = %v", stream, err)
 		}
 	}

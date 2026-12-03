@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -26,7 +27,7 @@ func (p GatewayQuotaPool) valid() bool {
 	return len(p.Source) <= 128 && p.Source != "" && strings.TrimSpace(p.Source) == p.Source &&
 		strings.IndexFunc(p.Source, func(r rune) bool {
 			return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_' || r == '.')
-		}) < 0 && (p.Provider == "claude" || p.Provider == "codex")
+		}) < 0 && (p.Provider == "claude" || p.Provider == "codex" || p.Provider == "antigravity" || p.Provider == "auto")
 }
 
 type taskGatewayWait struct {
@@ -44,7 +45,7 @@ func (e *gatewayQuotaWaitError) Error() string { return e.queue.Reason }
 
 type gatewayQueueStore interface {
 	UnstartedQueuedTodo(context.Context, string, string, time.Time) (bool, error)
-	ClaimUnstartedTaskQueue(context.Context, string, int, string, time.Time, json.RawMessage, json.RawMessage, json.RawMessage, time.Time) (bool, error)
+	ClaimUnstartedTaskQueue(context.Context, string, int, string, time.Time, json.RawMessage, json.RawMessage, json.RawMessage, time.Time, *db.TodoDispatchGate) (bool, error)
 }
 
 type gatewayQueueStateError struct{ cause error }
@@ -66,11 +67,10 @@ func (s *Service) gatewayPool(ctx context.Context, launcher string) (GatewayQuot
 	if cfg.Enabled != nil && !*cfg.Enabled {
 		return GatewayQuotaPool{}, false
 	}
-	group, ok := cfg.launcherGroup(launcher)
-	if !ok || group.QuotaPool == nil || !group.QuotaPool.valid() {
-		return GatewayQuotaPool{}, false
+	if group, ok := cfg.launcherGroup(launcher); ok && group.QuotaPool != nil && group.QuotaPool.valid() {
+		return *group.QuotaPool, true // an admission group's own pool wins over its channel's
 	}
-	return *group.QuotaPool, true
+	return s.channelQuotaOf(ctx, launcher)
 }
 
 // deferGatewayStart runs for the first background launch only. When quota
@@ -86,7 +86,22 @@ func (s *Service) deferGatewayStart(ctx context.Context, task *PlanTask, m Devic
 		return nil
 	}
 	now := time.Now().UTC()
-	wait := &taskGatewayWait{Pool: pool, Launcher: launcher, Since: now, Deadline: now.Add(gatewayQuotaMaxWait)}
+	candidate := *task
+	fitted := maps.Clone(params)
+	agent, err := s.fitTaskLauncher(ctx, &candidate, m, own, fitted)
+	if err != nil || fitted["launcher"] != launcher {
+		return nil
+	}
+	resolvedPool := pool
+	if resolvedPool.Provider == "auto" {
+		if agent.snapshot == "" {
+			return nil
+		}
+		resolvedPool.Provider = agent.snapshot
+	} else if agent.snapshot != resolvedPool.Provider {
+		return nil
+	}
+	wait := &taskGatewayWait{Pool: resolvedPool, Launcher: launcher, Since: now, Deadline: now.Add(gatewayQuotaMaxWait)}
 	recovery := s.gatewayWaitRecovery(ctx, wait, now)
 	if recovery.IsZero() {
 		return nil
@@ -94,21 +109,15 @@ func (s *Service) deferGatewayStart(ctx context.Context, task *PlanTask, m Devic
 	if ready, err := s.gatewayTaskReadyAt(ctx, *task, wait.Since); err != nil || !ready {
 		return nil
 	}
-	candidate := *task
-	fitted := maps.Clone(params)
-	agent, err := s.fitTaskLauncher(ctx, &candidate, m, own, fitted)
-	if err != nil || fitted["launcher"] != launcher || agent.snapshot != pool.Provider {
-		return nil
-	}
 	return &gatewayQuotaWaitError{queue: s.gatewayWaiting(ctx, wait, now, now, recovery, 1)}
 }
 
 func (s *Service) gatewayWaitRecovery(ctx context.Context, wait *taskGatewayWait, now time.Time) time.Time {
 	pool, ok := s.gatewayPool(ctx, wait.Launcher)
-	if !ok || pool != wait.Pool || s.devs == nil || !now.Before(wait.Deadline) {
+	if !ok || pool.Source != wait.Pool.Source || (pool.Provider != wait.Pool.Provider && pool.Provider != "auto") || s.devs == nil || !now.Before(wait.Deadline) {
 		return time.Time{}
 	}
-	recovery := s.devs.GatewayRetryAt(pool.Source, pool.Provider, now)
+	recovery := s.devs.GatewayRetryAt(pool.Source, wait.Pool.Provider, now)
 	if !recovery.After(now) || recovery.After(wait.Deadline) {
 		return time.Time{}
 	}
@@ -170,13 +179,17 @@ func (s *Service) retryGatewayWait(ctx context.Context, plan *TaskPlan, i int, t
 			return
 		}
 	}
-	if s.settings(ctx).todosV2On() {
-		if refs := s.activeTodoBlockerRefs(ctx, task.TodoID); len(refs) > 0 {
-			q := s.blockerWaitQueue(refs)
-			q.Retry = queue.Retry
-			s.replaceTaskQueue(ctx, task, q, queueCAS)
-			return
-		}
+	todo, _ := s.todoNow(task.TodoID)
+	readiness, err := s.taskTodoReadiness(ctx, todo, task)
+	if err != nil {
+		s.logf("task %s: quota queue: read prerequisites: %v", task.TodoID, err)
+		return
+	}
+	if !readiness.ready() {
+		q := s.blockerWaitQueue(ctx, readiness.refs())
+		q.Retry = queue.Retry
+		s.replaceTaskQueue(ctx, task, q, queueCAS)
+		return
 	}
 	queue.Claimed, queue.NextAt = true, now
 	queue.Reason = i18n.T(s.lang(ctx), "assistant-tasks.request_unconfirmed")

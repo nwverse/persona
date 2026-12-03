@@ -2,6 +2,7 @@ package node
 
 import (
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -198,7 +199,7 @@ func setContext(s *proto.Session, m quickMeta) {
 	if m.codex && m.serviceTier != "" {
 		s.ServiceTier = m.serviceTier
 	}
-	s.OutputTokens = m.outputTokens
+	s.SetOutputTokens(m.outputTokens)
 	s.ContextRestartRecommended = m.contextRestartRecommended
 	s.TitleManual = s.TitleManual || m.titleManual
 	if m.title != "" && s.Title == m.title || m.title == "" && m.titleSource == "prompt" {
@@ -206,9 +207,17 @@ func setContext(s *proto.Session, m quickMeta) {
 		// once the complete scan proves that no custom/AI title exists.
 		s.TitleSource = proto.ParseTitleSource(m.titleSource)
 	}
+	s.SetContextSampleTime(m.contextAt)
 	if m.contextTokens <= 0 {
+		s.SetContextSampleTime(time.Time{})
 		s.SetContextBreakdown(nil)
+		s.SetPromptCache(nil)
 		return
+	}
+	if m.codex {
+		s.SetPromptCache(nil) // Claude Code's cache lifetimes only (#18249); a Codex rollout reports none
+	} else {
+		s.SetPromptCache(proto.NewPromptCache(m.contextAt, m.cacheTTL, m.contextTokens))
 	}
 	s.ContextTokens = proto.Tokens32(m.contextTokens)
 	s.ContextWindow = proto.Tokens32(contextWindowOf(m.model, m.contextWindow, m.contextTokens))
@@ -346,7 +355,8 @@ func (n *Node) sessionAutoCompactThreshold(id, explicitLauncher string, window i
 	}
 	threshold := 0
 	if id != "" && n.state != nil {
-		if st, ok := n.state.get(id); ok && st.IsMain && st.MainCompactWindow > 0 {
+		// The window the manager held it to: the main conversation's or a leader conversation's (#15318).
+		if st, ok := n.state.get(id); ok && st.MainCompactWindow > 0 {
 			threshold = smallerCapacity(threshold, st.MainCompactWindow)
 		}
 	}

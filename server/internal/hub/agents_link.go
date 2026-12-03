@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -90,6 +92,122 @@ func (h *Hub) managerConnected() {
 	}
 }
 
+// requireStartCapability keeps the ordinary startup wait and distinguishes an offline manager from an older one.
+func (h *Hub) requireStartCapability(w http.ResponseWriter, ctx context.Context, owner, capability string) bool {
+	if !h.waitManagerOf(ctx, owner) {
+		callErrNoRequest(w, errManagerOffline)
+		return false
+	}
+	if !h.managerCan(owner, capability) {
+		writeErrCode(w, http.StatusConflict, "manager_outdated", i18n.Err("assistant-execution.err_start_manager_outdated"))
+		return false
+	}
+	return true
+}
+
+// resolveExecutionPool asks the manager to resolve an Execution Pool request for POST /api/v1/sessions {pool}.
+func (h *Hub) resolveExecutionPool(ctx context.Context, owner string, req proto.ExecutionPoolResolveRequest) (proto.ExecutionPoolResolveResult, error) {
+	var res proto.ExecutionPoolResolveResult
+	err := errBusOffline
+	if h.waitManagerOf(ctx, owner) {
+		err = h.asstOf(owner).call(ctx, assistantwire.MethodExecutionPoolResolve, assistantwire.ExecutionPoolResolveParams{
+			Request: req,
+			Lang:    string(h.contextLang(ctx)),
+		}, &res)
+	}
+	var re *rpc.Error
+	switch {
+	case err == nil:
+		return res, nil
+	case errors.As(err, &re) && re.Code == assistantwire.CodeBadRequest:
+		return res, &startRefused{re.Message}
+	case errors.Is(err, errBusOffline):
+		return res, errManagerOffline
+	}
+	return res, err
+}
+
+// reserveExecutionPool resolves a pool request and atomically claims a concurrency slot when the manager advertises
+// CapabilityExecutionPoolReserve. Older managers fall back to check-only resolveExecutionPool with an empty id.
+func (h *Hub) reserveExecutionPool(ctx context.Context, owner string, req proto.ExecutionPoolResolveRequest) (proto.ExecutionPoolResolveResult, assistantwire.ExecutionPoolReservationID, error) {
+	if !h.managerCan(owner, assistantwire.CapabilityExecutionPoolReserve) {
+		res, err := h.resolveExecutionPool(ctx, owner, req)
+		return res, "", err
+	}
+	var out assistantwire.ExecutionPoolReserveResult
+	err := errBusOffline
+	if h.waitManagerOf(ctx, owner) {
+		err = h.asstOf(owner).call(ctx, assistantwire.MethodExecutionPoolReserve, assistantwire.ExecutionPoolResolveParams{
+			Request: req,
+			Lang:    string(h.contextLang(ctx)),
+		}, &out)
+	}
+	var re *rpc.Error
+	switch {
+	case err == nil:
+		return out.Result, out.ReservationID, nil
+	case errors.As(err, &re) && re.Code == assistantwire.CodeBadRequest:
+		return out.Result, "", &startRefused{re.Message}
+	case errors.Is(err, errBusOffline):
+		return out.Result, "", errManagerOffline
+	}
+	return out.Result, "", err
+}
+
+// releaseExecutionPoolSlot releases a pool slot reservation minted by reserveExecutionPool. Best effort: uses a fresh
+// bounded context so client disconnects still free the slot; a lost hub is covered by the manager's reservation TTL.
+func (h *Hub) releaseExecutionPoolSlot(owner string, id assistantwire.ExecutionPoolReservationID) {
+	if id == "" || h.busConnOf(owner) == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var out assistantwire.ExecutionPoolReleaseResult
+	err := h.asstOf(owner).call(ctx, assistantwire.MethodExecutionPoolRelease, assistantwire.ExecutionPoolReleaseParams{
+		ReservationID: id,
+	}, &out)
+	if err != nil && !errors.Is(err, errBusOffline) {
+		h.logf("pool release %s on %s: %v", id, owner, err)
+	}
+}
+
+// poolSlotSettleWait bounds how long an async HTTP start holds its pool reservation while waiting for the session to
+// settle out of Starting (matches the manager's reservation TTL).
+var poolSlotSettleWait = 4 * time.Minute
+
+// releasePoolSlotOnceSettled mirrors modelUsedOnceStarted for async starts: holds the pool reservation until the node's
+// session leaves Starting (running or failed) or poolSlotSettleWait elapses, then releases it.
+func (h *Hub) releasePoolSlotOnceSettled(owner, machine, sid string, id assistantwire.ExecutionPoolReservationID) {
+	defer h.releaseExecutionPoolSlot(owner, id)
+	for end := time.Now().Add(poolSlotSettleWait); time.Now().Before(end); time.Sleep(startSettlePoll) {
+		if m := h.localMachine(machine); m != nil {
+			if s, ok := m.session(sid); ok && !s.Starting {
+				return
+			}
+		}
+	}
+}
+
+// attachSessionLinks has the manager keep the links a start asked for (POST /api/v1/sessions parent and links): all of
+// them or none. The session runs either way, so the start's answer carries the error for the caller to attach them again.
+func (h *Hub) attachSessionLinks(ctx context.Context, owner, machineID, sessionID string, links []proto.EntityLinkInput) error {
+	if len(links) == 0 || machineID == "" || sessionID == "" {
+		return nil
+	}
+	err := errBusOffline
+	if h.waitManagerOf(ctx, owner) {
+		var out map[string]any
+		err = h.asstOf(owner).call(ctx, assistantwire.MethodEntitySessionLinks, assistantwire.EntitySessionLinksParams{
+			Session: proto.SessionEntityRef(machineID, sessionID),
+			Links:   links,
+		}, &out)
+	}
+	if err != nil {
+		h.logf("session links %s/%s: %v", machineID, sessionID, err)
+	}
+	return err
+}
+
 // agentStartParams has the manager fill in params, an Agent the app starts on m (POST /api/v1/sessions): what it runs
 // on (Models › Agents, the launcher / model / effort picked for this start over it) and, from nameFrom when it is not
 // "", a local placeholder for its tab. Once the start answers, agents.tab_name_started finishes model naming in the
@@ -146,7 +264,7 @@ func (h *Hub) applyResumeLauncher(ctx context.Context, m *Machine, sid string, p
 		h.logf("resume %s: the manager did not say what it runs on: %v", sid, err)
 		return
 	}
-	for _, k := range []string{"launcher", "model", "effort", "model_fingerprint"} {
+	for _, k := range []string{"launcher", "model", "effort", "model_fingerprint", "proc_fingerprint"} {
 		if v, ok := res.Params[k]; ok {
 			p[k] = v
 		}
@@ -156,15 +274,13 @@ func (h *Hub) applyResumeLauncher(ctx context.Context, m *Machine, sid string, p
 // autoTabName is a short name for the herdr tab of a new agent, from its first message (the manager's
 // agents.tab_name). "" when there is no message, or no name came: the node names it agent-<n>.
 func (h *Hub) autoTabName(ctx context.Context, prompt string) string {
-	var res struct {
-		Name string `json:"name"`
-	}
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if !h.waitManager(cctx) {
 		return ""
 	}
-	if err := h.asst().call(cctx, assistantwire.MethodAgentTabName, map[string]any{"prompt": prompt}, &res); err != nil {
+	res, err := callAssistant(cctx, h.asst(), assistantwire.AgentTabNameMethod, assistantwire.AgentTabNameParams{Prompt: prompt})
+	if err != nil {
 		h.logf("tab name: %v", err)
 		return ""
 	}

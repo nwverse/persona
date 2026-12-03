@@ -10,12 +10,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/sdk/go/wire"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/modules/knowledge-ui/kbhistory"
-	"github.com/nwverse/persona/server/internal/modules/knowledge-ui/kbsent"
 )
 
 // Host is what the module needs of the core: the assistant's Service, through internal/knowledgeuihost.Host, which
@@ -40,9 +41,6 @@ type Host interface {
 	HistoryPage(ctx context.Context, id string, q connectorwire.HistoryQuery) (connectorwire.HistoryPage, error)
 	HistoryAnchors(ctx context.Context, id string, q connectorwire.HistoryAnchorsQuery) (connectorwire.HistoryAnchors, error)
 	ArchiveMedia(ctx context.Context, id, ref string) (connectorwire.Media, error)
-	HasSentLedger() bool
-	SentAsUsersForArchive(ctx context.Context, connector string, since, until time.Time) ([]connectorwire.SentAsUser, error)
-	DayStart(now time.Time) time.Time
 }
 
 // Layer is the module for one manager: the history import's shared state (one request in flight to any source, the
@@ -119,13 +117,9 @@ func (l *Layer) Need(sel *kb.Selection, ret kb.Retention, connector string, c co
 		Collapsed: c.Collapsed, Done: c.Done, Bot: c.Bot, Estimate: c.Estimate, FiledAs: c.Source})
 }
 
-// Day is the day p names with the lines the owner sent from Persona marked (kbsent).
-func (l *Layer) Day(ctx context.Context, e *kb.Engine, p assistantwire.KBDayParams) (assistantwire.KBDayResult, error) {
-	var st any
-	if l.h.HasSentLedger() {
-		st = l.h
-	}
-	return kbsent.Day(ctx, st, l.h.DayStart, e, p)
+// ProviderCheckpoint resolves the owner's exact connector identity before exposing any progress.
+func (l *Layer) ProviderCheckpoint(e *kb.Engine, cfg *assistantwire.KBHistory, binding assistantwire.KBImportProvider, day string, now time.Time) (wire.KBImportCheckpointResult, bool) {
+	return kbhistory.ProviderCheckpoint(e, cfg, binding, day, now)
 }
 
 // tools are the assistant's history import tools.

@@ -1,12 +1,14 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -85,10 +87,11 @@ var rowIDs = map[string]func(row string) string{
 	"- 飞书未读会话":       rowLabel,
 }
 
-// rowTodoID is the id a task's row gives after its title: "（todo_1）：" or "（todo_1，链接 …）：".
-var rowTodoID = lazyre.New(`（(todo_[0-9A-Za-z_]+)(?:，链接 [^）]*)?）：`)
+// rowTodoID reads the task ID after its title. The source conversation can contain its own full-width parentheses.
+var rowTodoID = lazyre.New(`（(todo_[0-9A-Za-z_]+)(?:，链接 [^）\r\n]*)?(?:，来源对话：[^\r\n]*)?）：`)
 
 func rowTodo(row string) string {
+	row, _, _ = strings.Cut(row, "\n")
 	if m := rowTodoID.FindStringSubmatch(row); m != nil {
 		return m[1]
 	}
@@ -472,6 +475,19 @@ type contextAnswer struct {
 // assistantContext asks the hub for the live snapshot (prompts.AssistantContext) and the view errors to report. The
 // hub answers from what it read lately and waits only briefly for a new read, so this doesn't hold the message up.
 func (n *Node) assistantContext(id string) contextAnswer {
+	return n.assistantContextFor(id, "")
+}
+
+// assistantContextFor is assistantContext with the current turn's user text (capped to 4 KiB) so the hub can attach
+// entity-triggered local memory for the main conversation without waiting on any model.
+func (n *Node) assistantContextFor(id, query string) contextAnswer {
+	return n.assistantContextForCwd(id, "", query)
+}
+
+// assistantContextForCwd is assistantContextFor with the conversation's launch directory cwd (falling back to persisted
+// session state when cwd is empty) so a new space conversation gets its space context on the very first turn, before
+// assistant.send returns or sessions.changed publishes the session (#17557).
+func (n *Node) assistantContextForCwd(id, cwd, query string) contextAnswer {
 	if n.peer == nil {
 		return contextAnswer{}
 	}
@@ -479,7 +495,20 @@ func (n *Node) assistantContext(id string) contextAnswer {
 	defer cancel()
 	st, _ := n.state.get(id)
 	res := contextAnswer{requested: true, requestedRecoveryID: st.RecoveryPending}
-	if err := n.peer.Call(ctx, "assistant.context", map[string]any{"session_id": id, "recovery_id": st.RecoveryPending, "prepare_recovery": true}, &res); err != nil {
+	params := map[string]any{"session_id": id, "recovery_id": st.RecoveryPending, "prepare_recovery": true}
+	if dir := cmp.Or(strings.TrimSpace(cwd), strings.TrimSpace(st.Cwd)); dir != "" {
+		params["cwd"] = dir
+	}
+	if q := strings.TrimSpace(query); q != "" {
+		if len(q) > 4096 {
+			q = q[:4096]
+			for len(q) > 0 && !utf8.ValidString(q) {
+				q = q[:len(q)-1]
+			}
+		}
+		params["query"] = q
+	}
+	if err := n.peer.Call(ctx, "assistant.context", params, &res); err != nil {
 		n.logger.Printf("assistant context: %v", err)
 		return contextAnswer{requested: true, requestedRecoveryID: st.RecoveryPending}
 	}

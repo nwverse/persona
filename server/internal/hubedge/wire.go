@@ -14,13 +14,21 @@ package hubedge
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"io"
 	"sync"
+	"time"
 )
 
 // Proto is the edge protocol this build speaks: what slots and `hub switch` say in hello / status. A slot speaks
 // every protocol up to its own; an edge older than a binary's Proto is restarted by the deploy instead of switched.
 const Proto = 1
+
+// ControlledActivateWait includes the stopped PostgreSQL backup and the candidate's startup.
+const ControlledActivateWait = 10 * time.Minute
+
+// ErrUpdateCommitted reports that the requested update crossed its commit fence and cannot be rolled back.
+var ErrUpdateCommitted = errors.New("the controlled update has committed")
 
 // Message types between the edge and a slot (one JSON object per line, over two pipes the edge gives the slot), and
 // between `personad hub switch` and the edge (over the control socket).
@@ -53,20 +61,22 @@ const (
 
 // Msg is every message; T says which, the rest is what that one carries.
 type Msg struct {
-	T       string `json:"t"`
-	Proto   int    `json:"proto,omitempty"`
-	Version string `json:"version,omitempty"`
-	Build   int64  `json:"build,omitempty"`
-	PID     int    `json:"pid,omitempty"`
-	Slot    string `json:"slot,omitempty"`
-	Binary  string `json:"binary,omitempty"`
-	Prev    string `json:"prev,omitempty"` // the binary to go back to when Binary fails while taking over
-	Kind    string `json:"kind,omitempty"`
-	Expect  int64  `json:"expect,omitempty"` // the build Binary must say it is (0: any)
-	Phase   string `json:"phase,omitempty"`
-	Edge    string `json:"edge,omitempty"` // status: the edge's own version (Version and Build are the serving slot's)
-	OK      bool   `json:"ok,omitempty"`
-	Reason  string `json:"reason,omitempty"`
+	T            string `json:"t"`
+	Proto        int    `json:"proto,omitempty"`
+	Version      string `json:"version,omitempty"`
+	Build        int64  `json:"build,omitempty"`
+	PID          int    `json:"pid,omitempty"`
+	Slot         string `json:"slot,omitempty"`
+	Binary       string `json:"binary,omitempty"`
+	Prev         string `json:"prev,omitempty"` // the binary to go back to when Binary fails while taking over
+	Kind         string `json:"kind,omitempty"`
+	Expect       int64  `json:"expect,omitempty"` // the build Binary must say it is (0: any)
+	Phase        string `json:"phase,omitempty"`
+	Edge         string `json:"edge,omitempty"`          // status: the edge's own version (Version and Build are the serving slot's)
+	RecoveryGate bool   `json:"recovery_gate,omitempty"` // status: the resident Edge enforces the install journal
+	Controlled   bool   `json:"controlled,omitempty"`    // activation includes a stopped database backup
+	OK           bool   `json:"ok,omitempty"`
+	Reason       string `json:"reason,omitempty"`
 }
 
 // lineWriter writes messages whole, one per line, from any goroutine.

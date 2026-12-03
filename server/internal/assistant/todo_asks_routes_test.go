@@ -128,6 +128,7 @@ func todoAskScene(t *testing.T, state string) askScene {
 	s, f, todo := newDecisionAnswerServiceOn(t, todoTestDB(t))
 	sc := askScene{s: s, f: f, row: todo.ID, values: map[string]string{}}
 	if state == "cannot" {
+		setTodosV2Enabled(t, s, false)
 		if _, err := s.acceptAskLocked(todo.ID); err != nil { // the book is read before it is written
 			t.Fatal(err)
 		}
@@ -382,6 +383,9 @@ func TestTodoAskWordsNoAgentRecorded(t *testing.T) {
 	for _, state := range []string{"decision_no_agent", "decision_no_origin_no_agent"} {
 		t.Run(state, func(t *testing.T) {
 			sc := todoAskScene(t, state)
+			// The handoff skips the scene's one-hour gather (#17099): hold the digest timer so it is still pending
+			// when read below, instead of already told to the main conversation.
+			sc.s.stopSuperviseTimers()
 			asked := askOf(sc.s, sc.row).AskedAt
 			const words = "Hanami, but only with a late check-in"
 			rec := answerTodoAsk(sc.s, sc.row, sc.own, `{"text":"`+words+`"}`)
@@ -453,6 +457,7 @@ func TestTodoAskDeclineNewerReview(t *testing.T) {
 func TestTodoAskDeclineCannotWithReview(t *testing.T) {
 	sc := todoAskScene(t, "decision")
 	s := sc.s
+	setTodosV2Enabled(t, s, false)
 	s.accept.mu.Lock()
 	s.accept.asks[sc.row] = &acceptAsk{Conclusion: true, Outcome: outcomeCannot, NoCard: true, AskedAt: time.Now().UTC(),
 		Reason: "The ryokan takes no bookings from abroad"}

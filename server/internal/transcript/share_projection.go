@@ -256,9 +256,9 @@ func projectShareBytes(ctx context.Context, data []byte, source, incarnation str
 		}
 		final := segments[len(segments)-1]
 		for _, clean := range segments[:len(segments)-1] {
-			current.execution = append(current.execution, devicewire.ShareExecution{Kind: "text", Text: ShareDisplayText(clean)})
+			current.execution = append(current.execution, devicewire.ShareExecution{Kind: devicewire.ShareExecutionKindText, Text: ShareDisplayText(clean)})
 		}
-		return add("turn:"+current.id, current.first, current.timestamp, devicewire.PublicShareMessage{Role: "assistant", Text: ShareDisplayText(final), Execution: current.execution})
+		return add("turn:"+current.id, current.first, current.timestamp, devicewire.PublicShareMessage{Role: devicewire.PublicShareRoleAssistant, Text: ShareDisplayText(final), Execution: current.execution})
 	}
 	for _, r := range records {
 		if tree.hidden[r.id] || r.entry.IsSidechain {
@@ -276,7 +276,7 @@ func projectShareBytes(ctx context.Context, data []byte, source, incarnation str
 			if err != nil {
 				omission("component_limit")
 			} else if text != "" {
-				if !add("human:"+r.id, r.start, e.Timestamp, devicewire.PublicShareMessage{Role: "user", Text: ShareDisplayText(text)}) {
+				if !add("human:"+r.id, r.start, e.Timestamp, devicewire.PublicShareMessage{Role: devicewire.PublicShareRoleUser, Text: ShareDisplayText(text)}) {
 					return deny("source_limit")
 				}
 			}
@@ -317,7 +317,7 @@ func projectShareBytes(ctx context.Context, data []byte, source, incarnation str
 						continue
 					}
 					current.tools[b.ID] = len(current.execution)
-					current.execution = append(current.execution, devicewire.ShareExecution{Kind: "tool", ToolID: shareDigest([]byte(b.ID)), Name: ShareDisplayText(name), Arguments: ShareDisplayText(args), Results: []devicewire.ShareResult{}})
+					current.execution = append(current.execution, devicewire.ShareExecution{Kind: devicewire.ShareExecutionKindTool, ToolID: devicewire.ShareToolID(shareDigest([]byte(b.ID))), Name: ShareDisplayText(name), Arguments: ShareDisplayText(args), Results: []devicewire.ShareResult{}})
 				}
 			}
 		}

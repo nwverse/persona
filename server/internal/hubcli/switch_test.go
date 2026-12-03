@@ -1,6 +1,7 @@
 package hubcli
 
 import (
+	"context"
 	"encoding/json"
 	"net"
 	"os"
@@ -13,9 +14,19 @@ import (
 	"github.com/nwverse/persona/server/internal/hubedge"
 )
 
+func TestMain(m *testing.M) {
+	if len(os.Args) == 3 && os.Args[1] == "upgrade" && os.Args[2] == "check" {
+		if err := Upgrade(context.Background(), os.Args[2:], os.Stdout); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
 // fakeEdge answers on the hub's control socket as an edge whose active slot runs slot ("": nothing serves), and sends
 // the binary each switch asks for.
-func fakeEdge(t *testing.T, slot string) <-chan string {
+func fakeEdge(t *testing.T, slot string, result ...hubedge.Msg) <-chan string {
 	t.Helper()
 	root, err := os.MkdirTemp("", "psw") // short: a unix socket's path has a length limit
 	if err != nil {
@@ -44,6 +55,9 @@ func fakeEdge(t *testing.T, slot string) <-chan string {
 				if m.T == hubedge.MsgSwitch {
 					asked <- m.Binary
 					r = hubedge.Msg{T: hubedge.MsgDone, OK: true, Version: "v2", Build: 2}
+					if len(result) > 0 {
+						r = result[0]
+					}
 				}
 				_ = json.NewEncoder(c).Encode(r)
 			}
@@ -53,13 +67,46 @@ func fakeEdge(t *testing.T, slot string) <-chan string {
 	return asked
 }
 
+func TestSwitchSyncsLocalNodeOnlyAfterSuccessfulTakeover(t *testing.T) {
+	binary := filepath.Join(t.TempDir(), "personad")
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\nprintf 'direct_start\\n'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+		ok   bool
+		sync bool
+	}{
+		{name: "default", ok: true, sync: true},
+		{name: "operator opt-out", ok: true, args: []string{"--hub-only"}},
+		{name: "status", ok: true, args: []string{"--status"}},
+		{name: "failed takeover"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeEdge(t, binary, hubedge.Msg{T: hubedge.MsgDone, OK: tc.ok, Version: "v2", Build: 2, Reason: "failed"})
+			calls := 0
+			err := runHubSwitchWith(tc.args, func(_ context.Context, version string, build int64) error {
+				calls++
+				if version != "v2" || build != 2 {
+					t.Fatalf("reloaded for %s build %d", version, build)
+				}
+				return nil
+			})
+			if (err == nil) != tc.ok || (calls == 1) != tc.sync {
+				t.Fatalf("switch error %v, local reload requests %d", err, calls)
+			}
+		})
+	}
+}
+
 // Without --binary, a switch goes on with the program the edge's active slot runs, whichever program asks for it
 // (`persona-hub switch` or `personad hub switch`; here the test binary, neither): a hub on personad stays on personad,
 // one on persona-hub stays on persona-hub (docs/operations/hub-restart.md "Blue-green switching: the hub's edge").
 func TestSwitchKeepsTheProgramTheHubRuns(t *testing.T) {
 	bin := t.TempDir()
 	for _, name := range []string{"personad", "personad.prev", "persona-hub", "persona-hub.prev"} {
-		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\nprintf 'direct_start\\n'\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -95,6 +142,7 @@ func TestSwitchKeepsTheProgramTheHubRuns(t *testing.T) {
 // With nothing serving there is no program to go on with: the switch names the server binary, this one when it is not
 // persona-hub. A real edge only takes such a switch once a slot is up again; while it backs off it refuses any.
 func TestSwitchWithNothingServing(t *testing.T) {
+	t.Setenv("PERSONA_DATABASE_URL", "")
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -114,6 +162,22 @@ func TestSwitchWithNothingServing(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("no switch asked for")
+	}
+}
+
+func TestSwitchRefusesCutoverBeforeAnOlderEdgeCanStartIt(t *testing.T) {
+	binary := filepath.Join(t.TempDir(), "personad")
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\nprintf 'requires_controlled_update: use controlled update\\n'\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	asked := fakeEdge(t, binary)
+	if err := runHubSwitch(nil); err == nil || !strings.Contains(err.Error(), "requires_controlled_update") {
+		t.Fatalf("cutover candidate was not refused: %v", err)
+	}
+	select {
+	case b := <-asked:
+		t.Fatalf("the older Edge was asked to start %s", b)
+	default:
 	}
 }
 

@@ -17,7 +17,8 @@ import (
 // T is the wall-clock minutes from dispatch to acceptance (p50) and FP the first-pass rate (accepted with no rework
 // review), both over the last 14 days of the same tier on the same launcher + model, shrunk toward the tier's pooled
 // prior with five samples' weight; a tier with no samples at all uses 30 minutes and 0.5. n is the candidate's own
-// sample count (fewer samples cost more), H its pace-based headroom (candidate_headroom.go; unknown adds nothing).
+// sample count (fewer samples cost more once it has been tried; an untried one carries no κ term, shortagePenalty),
+// H its pace-based headroom (candidate_headroom.go; unknown adds nothing).
 // A candidate with known H ≤ 0 is passed over unless every usable one is (then the first usable, over_pace). Scores
 // within one point go to the earlier candidate, so with no data and room everywhere the first candidate is chosen,
 // exactly as with one candidate.
@@ -111,11 +112,25 @@ func median(v []float64) float64 {
 type scoreInput struct {
 	Index    int
 	Launcher string
+	Agent    string
 	Model    string
 	// Usable: the launcher is on this computer and its health check does not rule it out.
 	Usable   bool
 	Headroom candidateHeadroom
 	Stats    candidateStats
+}
+
+// scoreOptions controls default replacement priority and Codex fallback guards
+// applied on top of the pace scorer for real tier dispatches. Explicit ordered
+// tiers and direct scoreCandidates calls keep their pure behavior unchanged.
+type scoreOptions struct {
+	// CodexFallbackOnly keeps Codex candidates out of competition while any
+	// non-Codex candidate is eligible (or usable under over_pace).
+	CodexFallbackOnly bool
+	// PreferReplacementOrder narrows the winning competition pool to the highest
+	// available replacement priority (agy > Claude family > other non-Codex > Codex)
+	// before applying the score and tie-breaker within that priority tier.
+	PreferReplacementOrder bool
 }
 
 // candidateScore is one candidate's line in the dispatch detail (model_routing, PlanTask.dispatch args).
@@ -140,20 +155,38 @@ type candidateChoice struct {
 	Scores []candidateScore `json:"scores"`
 }
 
+// shortagePenalty is the κ term: fewer samples cost more, κ·T/√(n+1), once a candidate has been tried. An untried
+// candidate (n = 0) carries none (#17011): its T and FP are already the tier's pooled values, and charging it the
+// full κ·T while a tried one pays κ·T/√(n+1) put it behind as soon as any other candidate had one sample; it then
+// never ran, never got a sample, and stayed locked out. So a candidate the owner listed is tried once before the
+// samples decide.
+func shortagePenalty(n int, t float64) float64 {
+	if n <= 0 {
+		return 0
+	}
+	return scoreKappa * t / math.Sqrt(float64(n)+1)
+}
+
 // shrink pulls an observed value toward the prior with scorePriorWeight samples' weight.
 func shrink(n int, observed, prior float64) float64 {
 	return (float64(n)*observed + scorePriorWeight*prior) / (float64(n) + scorePriorWeight)
 }
 
 // scoreCandidates chooses among in (the tier's candidates in order) by prior. Pure. One candidate is the caller's to
-// short-circuit (reason only); here it is scored like any other.
-func scoreCandidates(in []scoreInput, prior candidateStats) candidateChoice {
+// short-circuit (reason only); here it is scored like any other. Under the ordered policy the first eligible candidate
+// in declared order wins even when another has a better score.
+func scoreCandidates(in []scoreInput, prior candidateStats, policy string) candidateChoice {
+	return scoreCandidatesWithOptions(in, prior, policy, scoreOptions{})
+}
+
+func scoreCandidatesWithOptions(in []scoreInput, prior candidateStats, policy string, opts scoreOptions) candidateChoice {
 	tPrior, fpPrior := scorePriorMinutes, scorePriorPass
 	if prior.N > 0 {
 		tPrior, fpPrior = prior.MinutesP50, prior.FirstPass
 	}
 	out := candidateChoice{Index: -1, Scores: make([]candidateScore, len(in))}
 	firstUsable := -1
+	var usable []int
 	var eligible []int
 	for i, c := range in {
 		line := candidateScore{Index: c.Index, Launcher: c.Launcher, Model: c.Model, Stats: c.Stats, Headroom: c.Headroom}
@@ -164,13 +197,14 @@ func scoreCandidates(in []scoreInput, prior candidateStats) candidateChoice {
 			if firstUsable < 0 {
 				firstUsable = i
 			}
+			usable = append(usable, i)
 			if c.Headroom.Known && c.Headroom.H <= 0 {
 				line.Skip = dispatchQuota
 				break
 			}
 			t := shrink(c.Stats.N, c.Stats.MinutesP50, tPrior)
 			fp := shrink(c.Stats.N, c.Stats.FirstPass, fpPrior)
-			score := t*(1+scoreBeta*(1-fp)) + scoreKappa*t/math.Sqrt(float64(c.Stats.N)+1)
+			score := t*(1+scoreBeta*(1-fp)) + shortagePenalty(c.Stats.N, t)
 			if c.Headroom.Known {
 				score += scoreMu / (1 + 10*c.Headroom.H)
 			}
@@ -185,15 +219,29 @@ func scoreCandidates(in []scoreInput, prior candidateStats) candidateChoice {
 		return out
 	}
 	if len(eligible) == 0 {
-		out.Index, out.Reason = in[firstUsable].Index, dispatchOverPace
+		chosen := firstUsable
+		if policy != candidatePolicyOrdered && (opts.CodexFallbackOnly || opts.PreferReplacementOrder) {
+			pool := filterScorePool(in, usable, opts)
+			if len(pool) > 0 {
+				chosen = pool[0]
+			}
+		}
+		out.Index, out.Reason = in[chosen].Index, dispatchOverPace
 		return out
 	}
+	if policy == candidatePolicyOrdered {
+		chosen := eligible[0]
+		out.Index = in[chosen].Index
+		out.Reason = choiceReason(out.Scores, chosen, eligible[0])
+		return out
+	}
+	pool := filterScorePool(in, eligible, opts)
 	least := math.Inf(1)
-	for _, i := range eligible {
+	for _, i := range pool {
 		least = math.Min(least, *out.Scores[i].Score)
 	}
-	chosen := eligible[0]
-	for _, i := range eligible {
+	chosen := pool[0]
+	for _, i := range pool {
 		if *out.Scores[i].Score-least < scoreTie {
 			chosen = i
 			break
@@ -202,6 +250,46 @@ func scoreCandidates(in []scoreInput, prior candidateStats) candidateChoice {
 	out.Index = in[chosen].Index
 	out.Reason = choiceReason(out.Scores, chosen, eligible[0])
 	return out
+}
+
+// filterScorePool narrows eligible or usable candidate positions according to opts:
+//   - CodexFallbackOnly excludes Codex while any non-Codex candidate is in pool;
+//   - PreferReplacementOrder narrows to the best available replacement priority tier
+//     (agy > Claude family > other non-Codex > Codex) while preserving declared order
+//     within that tier.
+func filterScorePool(in []scoreInput, pool []int, opts scoreOptions) []int {
+	if len(pool) <= 1 {
+		return pool
+	}
+	if opts.CodexFallbackOnly {
+		var nonCodex []int
+		for _, i := range pool {
+			if !isCodexReplacement(in[i].Launcher, in[i].Agent) {
+				nonCodex = append(nonCodex, i)
+			}
+		}
+		if len(nonCodex) > 0 {
+			pool = nonCodex
+		}
+	}
+	if opts.PreferReplacementOrder && len(pool) > 1 {
+		best := replacementPriority(in[pool[0]].Launcher, in[pool[0]].Agent)
+		for _, i := range pool[1:] {
+			if p := replacementPriority(in[i].Launcher, in[i].Agent); p < best {
+				best = p
+			}
+		}
+		var top []int
+		for _, i := range pool {
+			if replacementPriority(in[i].Launcher, in[i].Agent) == best {
+				top = append(top, i)
+			}
+		}
+		if len(top) > 0 {
+			pool = top
+		}
+	}
+	return pool
 }
 
 // choiceReason names why position chosen won: first when nothing before it was passed over, score when an earlier
@@ -255,10 +343,17 @@ func (s *Service) scoreTier(ctx context.Context, in tierRankInput) candidateChoi
 	stats := s.candidateTierStats(ctx, in.Tier, now)
 	inputs := make([]scoreInput, len(in.List))
 	for i, c := range in.List {
-		usable := i < len(in.Checks) && in.Checks[i].Available
-		inputs[i] = scoreInput{Index: i, Launcher: c.Launcher, Model: c.Model, Usable: usable,
-			Headroom: s.candidateHeadroomAt(ctx, accounts, in.Machine, c.Launcher, c.Model, now),
+		var check tierCandidateCheck
+		if i < len(in.Checks) {
+			check = in.Checks[i]
+		}
+		inputs[i] = scoreInput{Index: i, Launcher: c.Launcher, Agent: check.agent, Model: c.Model, Usable: check.Available,
+			Headroom: s.dispatchHeadroom(ctx, c, check.quotaScope, accounts, in.Machine, now, in.Policy),
 			Stats:    stats.By[candidateStatsKey{c.Launcher, c.Model}]}
 	}
-	return scoreCandidates(inputs, stats.Prior)
+	opts := scoreOptions{
+		CodexFallbackOnly:      !isRunbookOpsTier(in.Tier, in.Description),
+		PreferReplacementOrder: true,
+	}
+	return scoreCandidatesWithOptions(inputs, stats.Prior, in.Policy, opts)
 }

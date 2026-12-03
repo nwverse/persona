@@ -18,6 +18,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -78,6 +79,25 @@ func (s *gradingStore) addRowsLocked(entries []db.PushSent) int {
 	return added
 }
 
+func (s *gradingStore) UpdatePushSentOutcome(_ context.Context, out db.PushSentOutcome) error {
+	if out.PushID == "" {
+		return errors.New("push sent outcome has no push id")
+	}
+	s.sentMu.Lock()
+	defer s.sentMu.Unlock()
+	for i := range s.sentRows {
+		if s.sentRows[i].ID == out.PushID {
+			s.sentRows[i].Outcome = out.Outcome
+			s.sentRows[i].AcceptedCount = out.AcceptedCount
+			s.sentRows[i].RefusedCount = out.RefusedCount
+			s.sentRows[i].UnknownCount = out.UnknownCount
+			s.sentRows[i].LastErrorSummary = out.LastErrorSummary
+			break
+		}
+	}
+	return nil
+}
+
 func (s *gradingStore) PushSentAfter(_ context.Context, after time.Time, limit int) ([]db.PushSent, error) {
 	s.sentMu.Lock()
 	defer s.sentMu.Unlock()
@@ -134,6 +154,9 @@ func (s *gradingStore) ReconcilePushDevices(context.Context, time.Time, time.Dur
 }
 func (s *gradingStore) Devices(context.Context) ([]db.Device, error)  { return nil, nil }
 func (s *gradingStore) UpsertDevice(context.Context, db.Device) error { return nil }
+func (s *gradingStore) DeleteDeviceIfCurrent(context.Context, db.Device) (bool, error) {
+	return true, nil
+}
 func (s *gradingStore) SetDevicePrefs(context.Context, string, string, json.RawMessage) error {
 	return nil
 }
@@ -184,6 +207,20 @@ func setGradingClock(h *Hub, at time.Time) {
 }
 
 var gradingClocks sync.Map // *Pusher → *atomic.Int64
+
+// restartPusher is h's hub started again on store at h's moment: a new Pusher that reads h's clock and gets the store
+// only then, so its startup load (the grading switch, the held pushes, the delivered pushes) runs on the fixture's
+// clock, as gradingHub builds its own. newPusher(dir, store, …) loads on the wall clock, and held and delivered rows
+// expire after heldPushMaxAge: rows stamped by gradingHub's fixed clock would all count as expired once the real
+// date passes it by that much.
+func restartPusher(t *testing.T, h *Hub, store Store) *Pusher {
+	t.Helper()
+	p := newPusher(t.TempDir(), nil, t.Logf)
+	p.now = h.push.now
+	p.store = store
+	p.loadPushGradingState()
+	return p
+}
 
 // moveGradingClock sets the clock setGradingClock made.
 func moveGradingClock(h *Hub, at time.Time) {
@@ -362,13 +399,23 @@ func TestPushGradingSwitchAndInterceptsPersist(t *testing.T) {
 	if !h.push.waitInterceptsSaved(2 * time.Second) {
 		t.Fatal("the held pushes were not saved")
 	}
-	restarted := newPusher(t.TempDir(), store, t.Logf)
+	restarted := restartPusher(t, h, store)
 	if !restarted.pushGradingOn() {
 		t.Fatal("the ln mode switch did not survive a restart")
 	}
 	view := restarted.heldPushesView("", 0)
 	if len(view) != 1 || view[0].RelatedKey != "persisted" {
 		t.Fatalf("restored intercepts = %+v, want the held P2 entry", view)
+	}
+	// The held row lives heldPushMaxAge: a restart a second short of that still has it, one at the limit drops it.
+	held := view[0].At
+	moveGradingClock(h, held.Add(heldPushMaxAge-time.Second))
+	if view := restartPusher(t, h, store).heldPushesView("", 0); len(view) != 1 {
+		t.Fatalf("a restart inside heldPushMaxAge restored %+v, want the held P2 entry", view)
+	}
+	moveGradingClock(h, held.Add(heldPushMaxAge))
+	if view := restartPusher(t, h, store).heldPushesView("", 0); len(view) != 0 {
+		t.Fatalf("a restart heldPushMaxAge later restored %+v, want the expired row dropped", view)
 	}
 }
 
@@ -568,4 +615,30 @@ func TestPushGradingStaleRefreshDoesNotUndoSet(t *testing.T) {
 	if !p.pushGradingOn() {
 		t.Fatal("a stale refresh turned the switch back off")
 	}
+}
+
+func TestSourceSyncP1HeldAndCriticalP0PassesNotifyRequest(t *testing.T) {
+	h, apns := gradingHub(t)
+	if err := h.push.setPushGrading(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
+	health := connectorwire.SyncHealth{Subject: "account", State: connectorwire.SyncReconnect, FailureSince: at, Sustained: true}
+	source := connectorwire.SyncIncident{Source: "mail", Category: connectorwire.SyncCategoryMail, Health: health, BlocksInbox: true}
+	attempts := gradingAttempts(h)
+	for _, alert := range connectorwire.SyncNotices([]connectorwire.SyncIncident{source}, at.Add(time.Hour), true) {
+		n := assistantwire.Notification{ID: alert.ID(), Kind: assistantwire.NotifyPush, Level: string(alert.Level),
+			RelatedKey: alert.RelatedKey(), Title: "Source sync", Body: "Reconnect mail in Settings"}
+		res := gradingNotifyBusCall(t, h, n)
+		if n.Level == assistantwire.LevelP1 && (res["held"] != true || res["reason"] != interceptReasonP1) {
+			t.Errorf("P1 bypassed grading: %v", res)
+		}
+		if n.Level == assistantwire.LevelP0 && res["held"] == true {
+			t.Errorf("critical P0 was held: %v", res)
+		}
+	}
+	if *attempts != 1 || len(h.push.heldPushesView("", 0)) != 1 {
+		t.Fatalf("got %d phone pushes and %d held, want one each", *attempts, len(h.push.heldPushesView("", 0)))
+	}
+	apns.calls(t, 1)
 }

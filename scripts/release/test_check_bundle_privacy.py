@@ -1028,7 +1028,9 @@ class BinaryPlistTests(unittest.TestCase):
         self.assertEqual(cbp.plist_xml(plists["integer"]).count("<integer>8443</integer>"), 1)
         self.assertEqual(cbp.plist_xml(plists["float32"]).count("<real>0.10000000149011612</real>"), 1)
         self.assertEqual(cbp.plist_xml(plists["shared object"]).count("<string>twice</string>"), 2)
-        for name in ("cycle", "integer key", "NUL", "set", "not a plist"):
+        # macOS 26's plutil prints a string with NUL as it is (older ones printed nothing).
+        self.assertEqual(cbp.plist_xml(plists["NUL"]), cbp.PLIST_XML_HEAD + "<string>a\0b</string>\n</plist>\n")
+        for name in ("cycle", "integer key", "set", "not a plist"):
             with self.subTest(name=name):
                 self.assertEqual(cbp.plist_xml(plists[name]), "")
 
@@ -1044,6 +1046,10 @@ class BinaryPlistTests(unittest.TestCase):
                     path.write_bytes(data)
                     printed = subprocess.run(["plutil", "-convert", "xml1", "-o", "-", str(path)],
                                              capture_output=True, text=True).stdout
+                    if name == "NUL" and printed == "":
+                        # The view follows macOS 26's plutil, which prints a string with NUL; an older plutil prints
+                        # nothing for it, so only this sample has no reference on such a Mac.
+                        self.skipTest("this macOS's plutil prints nothing for a string with NUL (before macOS 26)")
                     self.assertEqual(cbp.plist_xml(data), printed)
 
     def test_values_only_the_xml_view_decodes_still_fail(self):
@@ -1160,6 +1166,316 @@ class MachOSignatureTests(unittest.TestCase):
         for length in range(len(data)):
             with self.subTest(length=length):
                 self.assertEqual(cbp.signature_ranges(data[:length]), [])
+
+
+class LzfsePrivacyTests(unittest.TestCase):
+    address = str(ipaddress.ip_address(0x0A63584D))
+
+    @staticmethod
+    def _encode_lzfse(payload: bytes) -> bytes:
+        result = subprocess.run(["compression_tool", "-encode", "-a", "lzfse"], input=payload, capture_output=True)
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr.decode(errors="replace"))
+        return result.stdout
+
+    def scan(self, data: bytes, words=(), filename="Metadata.actionsdata", *, whole_short=False, config=None):
+        with tempfile.TemporaryDirectory(prefix="bundle-privacy-lzfse-") as directory:
+            path = Path(directory) / filename
+            path.write_bytes(data)
+            output = io.StringIO()
+            argv = ["check_bundle_privacy.py"] + (["--whole-short"] if whole_short else []) + [directory]
+            with patch.object(sys, "argv", argv), \
+                    patch.object(cbp.pc, "module_paths", return_value=None), \
+                    patch.object(cbp.pc, "terms", return_value=(words, set())), \
+                    patch.object(cbp.persona_config, "load", return_value=config or {}), redirect_stdout(output):
+                try:
+                    cbp.main()
+                except SystemExit as error:
+                    return error.code, output.getvalue()
+            return 0, output.getvalue()
+
+    def test_non_lzfse_bvx_prefixed_file_is_still_scanned(self):
+        code, output = self.scan(b"bvx_plain " + self.address.encode() + b" " + EMAIL.encode())
+        self.assertNotEqual(code, 0)
+        self.assertIn("private IP", output)
+        self.assertIn("email", output)
+
+        code_clean, output_clean = self.scan(b"bvx_plain totally safe text")
+        self.assertEqual(code_clean, 0, output_clean)
+
+    def test_corrupt_lzfse_magic_file_fails_closed_and_scans_raw_bytes(self):
+        code, output = self.scan(b"bvx2not-valid-lzfse " + self.address.encode())
+        self.assertNotEqual(code, 0)
+        self.assertIn("private IP", output)
+        self.assertIn("unreadable lzfse stream", output)
+
+        code2, output2 = self.scan(b"bvx2" + bytes(range(64)))
+        self.assertNotEqual(code2, 0)
+        self.assertIn("unreadable lzfse stream", output2)
+
+        # Crafted magic flood must not trigger quadratic subprocess spawning.
+        with patch.object(cbp.subprocess, "Popen") as popen:
+            code3, output3 = self.scan(b"bvx-\x00\x00\x00\x00bvx$" + b"bvx2" * 200)
+        self.assertNotEqual(code3, 0)
+        self.assertIn("unreadable lzfse stream", output3)
+        self.assertEqual(popen.call_count, 0)
+
+    @unittest.skipUnless(shutil.which("compression_tool"), "macOS compression_tool required")
+    def test_valid_lzfse_decodes_compressed_and_trailing_and_concatenated_streams(self):
+        # Valid empty LZFSE stream (bvx- with n_raw=0 + bvx$) must pass cleanly without false failure.
+        empty_stream = self._encode_lzfse(b"")
+        code, output = self.scan(empty_stream)
+        self.assertEqual(code, 0, output)
+
+        # Valid stream containing literal b"bvx$bvx2corrupt" inside payload must not false-fail.
+        tricky_stream = self._encode_lzfse(b"harmless prefix bvx$bvx2corrupt suffix")
+        code, output = self.scan(tricky_stream)
+        self.assertEqual(code, 0, output)
+
+        clean_stream = self._encode_lzfse(b"safe public metadata " * 400)
+        self.assertEqual(clean_stream[:4], b"bvx2")
+        code, output = self.scan(clean_stream)
+        self.assertEqual(code, 0, output)
+
+        # Genuinely bvx2-compressed secret where raw bytes do NOT contain the plaintext IP.
+        secret_payload = b"".join(f"entry-{i:04d}: endpoint={self.address} pad={i % 97:02d}\n".encode() for i in range(450))
+        secret_stream = self._encode_lzfse(secret_payload)
+        self.assertEqual(secret_stream[:4], b"bvx2")
+        self.assertNotIn(self.address.encode(), secret_stream)
+        code, output = self.scan(secret_stream)
+        self.assertNotEqual(code, 0)
+        self.assertIn("private IP", output)
+
+        # Decode once per file in main() (not duplicated across modes=(False, True)).
+        real_popen = cbp.subprocess.Popen
+        with patch.object(cbp.subprocess, "Popen", wraps=real_popen) as popen:
+            code, output = self.scan(clean_stream)
+        self.assertEqual(code, 0, output)
+        self.assertEqual(popen.call_count, 1)
+
+        # Trailing plaintext appended after valid LZFSE bvx$ end-of-stream marker.
+        code, output = self.scan(clean_stream + b"trailing " + self.address.encode())
+        self.assertNotEqual(code, 0)
+        self.assertIn("private IP", output)
+
+        # Second LZFSE stream concatenated after a clean first stream.
+        code, output = self.scan(clean_stream + secret_stream)
+        self.assertNotEqual(code, 0)
+        self.assertIn("private IP", output)
+
+        # Padded second LZFSE stream after bvx$ end-of-stream marker.
+        code, output = self.scan(clean_stream + b"X" + secret_stream)
+        self.assertNotEqual(code, 0)
+        self.assertIn("private IP", output)
+
+        # Corrupt trailing stream (both immediate and padded) fails closed consistently.
+        for suffix in (b"bvx2corrupt", b"X" + b"bvx2corrupt"):
+            with self.subTest(suffix=suffix):
+                code, output = self.scan(clean_stream + suffix)
+                self.assertNotEqual(code, 0)
+                self.assertIn("unreadable lzfse stream", output)
+
+        # Stream starting with empty bvx$ marker followed by a compressed secret stream.
+        code, output = self.scan(b"bvx$" + secret_stream)
+        self.assertNotEqual(code, 0)
+        self.assertIn("private IP", output)
+
+        # Nested LZFSE-in-LZFSE must be decoded recursively (and excessive depth fails closed).
+        nested_stream = self._encode_lzfse(secret_stream)
+        self.assertNotIn(self.address.encode(), nested_stream)
+        code, output = self.scan(nested_stream)
+        self.assertNotEqual(code, 0)
+        self.assertIn("private IP", output)
+
+        deep = clean_stream
+        for _ in range(cbp.LZFSE_MAX_DEPTH + 1):
+            deep = self._encode_lzfse(deep)
+        code, output = self.scan(deep)
+        self.assertNotEqual(code, 0)
+        self.assertIn("unreadable lzfse stream", output)
+
+        # Compressed binary plist inside LZFSE (genuinely bvx2-compressed, no plaintext IP in stream).
+        bplist_raw = plistlib.dumps(
+            {f"endpoint_{i:04d}": f"{self.address}:{i}" for i in range(450)},
+            fmt=plistlib.FMT_BINARY,
+        )
+        bplist_stream = self._encode_lzfse(bplist_raw)
+        self.assertEqual(bplist_stream[:4], b"bvx2")
+        self.assertNotIn(self.address.encode(), bplist_stream)
+        code, output = self.scan(bplist_stream)
+        self.assertNotEqual(code, 0)
+        self.assertIn("private IP", output)
+
+        # LZFSE embedded inside a binary plist <data> value.
+        outer_bplist = plistlib.dumps({"blob": secret_stream}, fmt=plistlib.FMT_BINARY)
+        self.assertNotIn(self.address.encode(), outer_bplist)
+        code, output = self.scan(outer_bplist, filename="Info.plist")
+        self.assertNotEqual(code, 0)
+        self.assertIn("private IP", output)
+
+        # Shared refs to identical LZFSE <data> objects in a bplist must deduplicate and never exhaust stream budget.
+        shared_refs_bplist = plistlib.dumps([clean_stream] * 20, fmt=plistlib.FMT_BINARY)
+        with patch.object(cbp.subprocess, "Popen", wraps=real_popen) as popen:
+            code, output = self.scan(shared_refs_bplist, filename="Shared.plist")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(popen.call_count, 1)
+
+        # Nested bplist-in-bplist containing LZFSE must be decoded (and excessive bplist nesting fails closed).
+        nested_bplist = plistlib.dumps({"inner": outer_bplist}, fmt=plistlib.FMT_BINARY)
+        self.assertNotIn(self.address.encode(), nested_bplist)
+        code, output = self.scan(nested_bplist, filename="Nested.plist")
+        self.assertNotEqual(code, 0)
+        self.assertIn("private IP", output)
+
+        deep_bplist = plistlib.dumps({"blob": clean_stream}, fmt=plistlib.FMT_BINARY)
+        for _ in range(cbp.LZFSE_MAX_DEPTH + 1):
+            deep_bplist = plistlib.dumps({"wrap": deep_bplist}, fmt=plistlib.FMT_BINARY)
+        code, output = self.scan(deep_bplist, filename="Deep.plist")
+        self.assertNotEqual(code, 0)
+        self.assertIn("unreadable lzfse stream", output)
+
+        # Unreferenced <data> object in a bplist00 object table (not reachable from root) must still be decoded.
+        # Object 0 (root): empty string ""; Object 1 (unreferenced): <data> containing secret_stream.
+        length_bytes = len(secret_stream).to_bytes(2, "big")
+        obj0 = b"\x50"
+        obj1 = b"\x4f\x11" + length_bytes + secret_stream
+        body = b"bplist00" + obj0 + obj1
+        off0, off1 = 8, 8 + len(obj0)
+        table_offset = len(body)
+        offset_table = struct.pack(">HH", off0, off1)
+        trailer = struct.pack(">6xBBQQQ", 2, 1, 2, 0, table_offset)
+        unreferenced_bplist = body + offset_table + trailer
+        self.assertNotIn(self.address.encode(), unreferenced_bplist)
+        code, output = self.scan(unreferenced_bplist, filename="Unref.plist")
+        self.assertNotEqual(code, 0)
+        self.assertIn("private IP", output)
+
+        # LZFSE embedded inside a --whole-short gzip member.
+        gz_embedded = b"ELF-stub" + gzip.compress(secret_stream)
+        self.assertNotIn(self.address.encode(), gz_embedded)
+        code, output = self.scan(gz_embedded, filename="personad", whole_short=True)
+        self.assertNotEqual(code, 0)
+        self.assertIn("private IP", output)
+
+        # --whole-short LZFSE(gzip(secret)) must also be decoded and scanned.
+        lzfse_of_gzip = self._encode_lzfse(gzip.compress(secret_payload))
+        self.assertNotIn(self.address.encode(), lzfse_of_gzip)
+        code, output = self.scan(lzfse_of_gzip, filename="payload.lzfse", whole_short=True)
+        self.assertNotEqual(code, 0)
+        self.assertIn("private IP", output)
+
+        # Cumulative byte budget across concatenated streams in one file fails closed.
+        part = self._encode_lzfse(b"B" * 40_000)
+        with patch.object(cbp, "LZFSE_OUTPUT_LIMIT", 64 * 1024):
+            code, output = self.scan(part + part)
+            self.assertNotEqual(code, 0)
+            self.assertIn("unreadable lzfse stream", output)
+
+        # Decompression bomb exceeding LZFSE_OUTPUT_LIMIT fails closed without OOM.
+        bomb = self._encode_lzfse(b"A" * 200_000)
+        with patch.object(cbp, "LZFSE_OUTPUT_LIMIT", 64 * 1024):
+            with self.assertRaises(cbp.LzfseDecodeError):
+                list(cbp.decode_lzfse_streams(bomb, limit=64 * 1024))
+            code, output = self.scan(bomb)
+            self.assertNotEqual(code, 0)
+            self.assertIn("unreadable lzfse stream", output)
+
+        # Runtime stdout cap also catches a deceptive/oversized decoder output stream.
+        with patch.object(cbp, "LZFSE_OUTPUT_LIMIT", 64 * 1024):
+            with self.assertRaises(cbp.LzfseDecodeError):
+                cbp._run_lzfse_decode(bomb, limit=64 * 1024)
+
+        # In-memory snapshot must decode `data` without reading `path` from disk.
+        texts = list(cbp.texts("/nonexistent/archive-member/Metadata.actionsdata", secret_stream))
+        self.assertTrue(any(self.address in t for t in texts))
+
+    # A made-up bundle id, a made-up private word that is a piece of it, and one that is not.
+    BUNDLE_ID = "org.example.quillmoss"
+    PIECE = "quillmoss"
+    OTHER = "fernquartz"
+
+    def nlu_stream(self, tail=b""):
+        """App Intents NLU-like text, small enough for LZVN: the id's shared prefix becomes a match and its tail a
+        literal, so the compressed bytes hold the piece but not the whole id (#19350)."""
+        payload = ("intent org.example.shared.alpha; intent org.example.shared.beta; "
+                   "app %s.Search; app %s.Open" % (self.BUNDLE_ID, self.BUNDLE_ID)).encode() + tail
+        stream = self._encode_lzfse(payload)
+        self.assertEqual(stream[:4], b"bvxn")
+        self.assertIn(self.PIECE.encode(), stream)
+        self.assertNotIn(self.BUNDLE_ID.encode(), stream)
+        return stream
+
+    @staticmethod
+    def _bvx2_with_skipped_bytes(stream, extra):
+        """compression_tool decodes a bvx2 block with extra bytes at the start of its literal payload, skipping them."""
+        n_raw, v0, v1, v2 = struct.unpack_from("<IQQQ", stream, 4)
+        header = v2 & 0xFFFFFFFF
+        n_literal_payload = (v0 >> 20) & 0xFFFFF
+        v0 = (v0 & ~(0xFFFFF << 20)) | ((n_literal_payload + len(extra)) << 20)
+        return b"bvx2" + struct.pack("<IQQQ", n_raw, v0, v1, v2) + stream[32:header] + extra + stream[header:]
+
+    @unittest.skipUnless(shutil.which("compression_tool"), "macOS compression_tool required")
+    def test_pieces_of_the_bundle_id_in_compressed_bytes_are_judged_on_the_decoded_text(self):
+        config = {"app": {"bundle_id": self.BUNDLE_ID}}
+        words = (self.PIECE, self.OTHER)
+        piece_hit = "private value (%d chars)" % len(self.PIECE)
+        stream = self.nlu_stream()
+        code, output = self.scan(stream, words, filename="nlu.lzfse", config=config)
+        self.assertEqual(code, 0, output)
+
+        # Without the id configured, the decoded text itself holds the word.
+        code, output = self.scan(stream, words, filename="nlu.lzfse")
+        self.assertNotEqual(code, 0)
+        self.assertIn(piece_hit, output)
+
+        # The word in the decoded text outside the id.
+        code, output = self.scan(self.nlu_stream(b"; owner " + self.PIECE.encode()), words, filename="nlu.lzfse",
+                                 config=config)
+        self.assertNotEqual(code, 0)
+        self.assertIn(piece_hit, output)
+
+        # The word appended after the stream's end, or between two streams.
+        for data in (stream + b" " + self.PIECE.encode(), stream + b" gap " + self.PIECE.encode() + b" " + stream):
+            with self.subTest(data=len(data)):
+                code, output = self.scan(data, words, filename="nlu.lzfse", config=config)
+                self.assertNotEqual(code, 0)
+                self.assertIn(piece_hit, output)
+                self.assertNotIn("unreadable lzfse stream", output)
+
+        # A stream that doesn't decode fails closed, and its compressed bytes are scanned for every value again.
+        n_raw, n_payload = struct.unpack_from("<II", stream, 4)
+        junk = b"padding"
+        broken = (b"bvxn" + struct.pack("<II", n_raw, n_payload + len(junk)) + stream[12:12 + n_payload] + junk
+                  + b"bvx$")
+        with self.assertRaises(cbp.LzfseDecodeError):
+            cbp._run_lzfse_decode(broken)
+        code, output = self.scan(broken, words, filename="nlu.lzfse", config=config)
+        self.assertNotEqual(code, 0)
+        self.assertIn("unreadable lzfse stream", output)
+        self.assertIn(piece_hit, output)
+
+        # Bytes the decoder skips: a value its decoded text lacks, IP addresses and emails are still looked for.
+        clean_payload = b"safe public metadata " * 400
+        clean = self._encode_lzfse(clean_payload)
+        self.assertEqual(clean[:4], b"bvx2")
+        for extra, kind in ((b" " + self.OTHER.encode() + b" ", "private value (%d chars)" % len(self.OTHER)),
+                            (b" " + self.address.encode() + b" ", "private IP"),
+                            (b" " + EMAIL.encode() + b" ", "email")):
+            with self.subTest(kind=kind):
+                hidden = self._bvx2_with_skipped_bytes(clean, extra)
+                self.assertEqual(cbp._run_lzfse_decode(hidden), clean_payload)
+                code, output = self.scan(hidden, words, filename="nlu.lzfse", config=config)
+                self.assertNotEqual(code, 0)
+                self.assertIn(kind, output)
+                self.assertNotIn("unreadable lzfse stream", output)
+
+    def test_missing_compression_tool_fails_closed_on_lzfse_magic(self):
+        # Header-valid non-empty literal stream reaches Popen and fails closed when compression_tool is absent.
+        valid_literal = b"bvx-" + struct.pack("<I", 5) + b"hello" + b"bvx$"
+        with patch.object(cbp.subprocess, "Popen", side_effect=FileNotFoundError("compression_tool")):
+            code, output = self.scan(valid_literal)
+        self.assertNotEqual(code, 0)
+        self.assertIn("unreadable lzfse stream", output)
 
 
 if __name__ == "__main__":

@@ -52,6 +52,10 @@ data class KnowledgeEntry(
     val paused: RecordingPaused? = null,
     /** Client-only: the imported meeting this recording stands for in the merged Meetings list. */
     @Transient val imported: KnowledgeEntry? = null,
+    /** A project's parent as it shows (#12927); null at the top level and from an older hub. Read only on Android. */
+    val parent: String? = null,
+    /** A project's milestone flags (#12927); null without any and from an older hub. Read only on Android. */
+    val milestones: List<KnowledgeMilestone>? = null,
 ) {
     val key: String get() = "$kind/$id"
 }
@@ -180,7 +184,30 @@ data class KnowledgeSegment(val start: Double = 0.0, val end: Double = 0.0, val 
 
 /** [agents]: the live, non-assistant sessions working in a project's code directories (projects only). */
 @Serializable
-data class KnowledgeDetailResponse(val detail: KnowledgeDetail, val agents: List<Session>? = null)
+data class KnowledgeDetailResponse(
+    val detail: KnowledgeDetail,
+    val agents: List<Session>? = null,
+    /** A project's place in the project tree (#12927); null from an older hub. Read only on Android. */
+    val tree: KnowledgeProjectTree? = null,
+)
+
+/** A milestone flag on a project (#12927); every field optional so a later field or a damaged flag never fails a list. */
+@Serializable
+data class KnowledgeMilestone(val id: String? = null, val title: String? = null, val target: String? = null, val state: String? = null)
+
+/** A project as the tree names it: a parent, one above it, one under it. */
+@Serializable
+data class KnowledgeProjectRef(val id: String = "", val name: String? = null, val status: String? = null, val children: Int? = null)
+
+/** `tree` of a project's detail (`GET /api/v1/kb/projects/{id}`, #12927). */
+@Serializable
+data class KnowledgeProjectTree(
+    val parent: KnowledgeProjectRef? = null,
+    val ancestors: List<KnowledgeProjectRef>? = null,
+    val children: List<KnowledgeProjectRef>? = null,
+    val milestones: List<KnowledgeMilestone>? = null,
+    val depth: Int? = null,
+)
 
 /**
  * Tagging set by hand (`PUT /api/v1/kb/{kind}/{id}`); the hub keeps it over its automatic tagging. Only the fields
@@ -193,6 +220,14 @@ data class KnowledgeUpdate(
     val tags: List<String>? = null,
     val status: String? = null,
     @SerialName("project_kind") val projectKind: String? = null,
+    /** Topic or entry display name (`PUT /api/v1/kb/topics/{id}`); locked once set by hand. */
+    val name: String? = null,
+    /** One-line description (`PUT /api/v1/kb/topics/{id}`); locked once set by hand. */
+    val note: String? = null,
+    /** Aliases to add to a topic or project (`PUT /api/v1/kb/topics/{id}`). */
+    val aliases: List<String>? = null,
+    /** Aliases to remove from a topic or project (`PUT /api/v1/kb/topics/{id}`). */
+    @SerialName("remove_aliases") val removeAliases: List<String>? = null,
 )
 
 @Serializable
@@ -251,6 +286,14 @@ interface KnowledgeRepository {
     /** Hands a finished recording to an Agent; the answer is the try the hub kept, sent or failed. */
     suspend fun handOff(id: String, request: MeetingHandoffRequest): MeetingHandoff =
         throw UnsupportedOperationException("Meeting handoff unavailable")
+
+    /** Whether background knowledge-point topic curation (`kb_topics` on `GET /api/v1/assistant`) is enabled. */
+    suspend fun topicsCurationEnabled(): Boolean =
+        throw UnsupportedOperationException("Topics curation unavailable")
+
+    /** Enables or disables background knowledge-point topic curation (`PUT /api/v1/assistant` with `kb_topics`). */
+    suspend fun setTopicsCurationEnabled(enabled: Boolean): Boolean =
+        throw UnsupportedOperationException("Topics curation unavailable")
 }
 
 /** The composition root clears this before disposing a pairing's HTTP client. */

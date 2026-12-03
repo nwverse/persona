@@ -20,11 +20,16 @@ import { patchDiffs, withoutCutMark } from "../../lib/tool-detail";
 import { changePath, editLines } from "../../lib/turn-changes";
 import { useChatContext } from "./chat-context";
 import { useFullText } from "./FullText";
-import { hasStepDetail, showsResult, StepDetail } from "./StepDetail";
+import { hasStepDetail, showsResult } from "./step-detail-kind";
+import { lazyPage } from "../../lib/lazy-page";
 import { useReveal } from "./search-reveal";
 import { Thumb } from "./Steps";
 import { t } from "../../i18n";
 
+// A plan or questions are drawn only once their step is opened (step-detail-kind.ts says which steps have one), so the
+// detail's chunk loads then, or as the pointer or focus reaches such a row: not on every first screen.
+const StepDetail = lazyPage(() => import("./StepDetail").then((m) => m.StepDetail));
+const preloadStepDetail = () => void StepDetail.preload().catch(() => {});
 // L3 per-step attribution badges load lazily only when a step with telemetry is expanded (#13054).
 const StepTelemetry = lazy(() => import("./StepTelemetry").then((m) => ({ default: m.StepTelemetry })));
 
@@ -487,12 +492,13 @@ function ActionRowView({
   // on a compact layout the duration stays in the hover title, not in the crowded row
   const rowTitle = [p.param?.title, narrow && duration].filter(Boolean).join(" · ") || undefined;
   // A supervision trace is historical: show the original parameters/result, never today's file in the side panel.
-  const detail = open && !trace && hasStepDetail(use);
+  const structured = !trace && hasStepDetail(use);
+  const detail = open && structured;
   const input = open && !detail ? trace ? JSON.stringify(use.tool_input ?? {}, null, 2) : inlineInput(use) : "";
   const output = result && (trace || showsResult(name, result)) ? fullText : "";
   return (
     <div className="flex min-w-0 flex-col" data-action-row={name} data-tool-use={call} data-items={ids.join(" ")}>
-      <button type="button" onClick={activate} aria-expanded={inPlace ? open : undefined} aria-label={label || name} title={rowTitle} className={ROW}>
+      <button type="button" onClick={activate} onPointerEnter={structured ? preloadStepDetail : undefined} onFocus={structured ? preloadStepDetail : undefined} aria-expanded={inPlace ? open : undefined} aria-label={label || name} title={rowTitle} className={ROW}>
         <span role="img" aria-label={running ? t("chat-actionrow.status_running") : error ? t("chat-actionrow.status_error") : t("chat-actionrow.status_done")} className={cx(STATUS_SLOT, error && "text-red")}>
           {running ? <Spinner size={13} /> : <Icon name={error ? "x" : "check"} size={13} />}
         </span>
@@ -546,7 +552,9 @@ function ActionRowView({
           )}
           {detail && (
             <div className="font-sans">
-              <StepDetail use={use} result={result} />
+              <Suspense fallback={null}>
+                <StepDetail use={use} result={result} />
+              </Suspense>
             </div>
           )}
           {COMMAND_TOOLS.has(name) && str((use.tool_input as Record<string, unknown> | undefined)?.description) && <div className="mb-2 font-sans">{str((use.tool_input as Record<string, unknown>).description)}</div>}
@@ -814,7 +822,7 @@ function renderDiffLineText(r: LineRow) {
     : r.text || " ";
 }
 
-export function DiffBlocks({ diffs, mode = "unified" }: { diffs: Op[][]; mode?: "unified" | "split" }) {
+export function DiffBlocks({ diffs, mode = "unified", wrap = false }: { diffs: Op[][]; mode?: "unified" | "split"; wrap?: boolean }) {
   const rows = useMemo(() => buildDiffRows(diffs), [diffs]);
   const split = useMemo(() => (mode === "split" ? toSplitDiffRows(rows) : null), [mode, rows]);
   if (split) {
@@ -856,28 +864,30 @@ export function DiffBlocks({ diffs, mode = "unified" }: { diffs: Op[][]; mode?: 
       </div>
     );
   }
+  const numCol = wrap ? "w-7" : "w-9";
+  const signCol = wrap ? "w-5" : "w-6";
   return (
-    <div className="min-w-fit overflow-hidden rounded-[8px] py-1 font-mono text-xs leading-[1.6] shadow-hairline" data-diff-mode="unified">
+    <div className={cx(wrap ? "w-full" : "min-w-fit", "overflow-hidden rounded-[8px] py-1 font-mono text-xs leading-[1.6] shadow-hairline")} data-diff-mode="unified" data-diff-wrap={wrap ? "true" : undefined}>
       {rows.map((r, i) =>
         r.kind === "gap" ? (
-          <div key={i} className="flex min-w-fit items-center bg-inset/80 py-0.5 text-submeta text-ink-3 select-none" data-diff-gap>
-            <span className="w-9 shrink-0 pr-1.5 text-right tabular-nums">⋯</span>
-            <span className="w-9 shrink-0 border-r border-line/60 pr-1.5 text-right tabular-nums">⋯</span>
-            <span className="w-6 shrink-0 text-center">⋯</span>
+          <div key={i} className={cx("flex items-center bg-inset/80 py-0.5 text-submeta text-ink-3 select-none", wrap ? "min-w-0" : "min-w-fit")} data-diff-gap>
+            <span className={cx(numCol, "shrink-0 pr-1.5 text-right tabular-nums")}>⋯</span>
+            <span className={cx(numCol, "shrink-0 border-r border-line/60 pr-1.5 text-right tabular-nums")}>⋯</span>
+            <span className={cx(signCol, "shrink-0 text-center")}>⋯</span>
             {r.skipped ? <span className="pr-3 text-submeta text-ink-3">{t("chat-actionrow.diff_skipped", { count: r.skipped })}</span> : null}
           </div>
         ) : (
-          <div key={i} className={cx("flex min-w-fit pr-3", r.kind === "add" && "bg-diff-add-bg", r.kind === "del" && "bg-diff-del-bg")} data-diff-line={r.kind}>
-            <span className={cx("w-9 shrink-0 pr-1.5 text-right text-submeta tabular-nums select-none", r.kind === "add" ? "text-diff-add-fg/75" : r.kind === "del" ? "text-diff-del-fg/75" : "text-ink-3/70")}>
+          <div key={i} className={cx("flex pr-3", wrap ? "min-w-0" : "min-w-fit", r.kind === "add" && "bg-diff-add-bg", r.kind === "del" && "bg-diff-del-bg")} data-diff-line={r.kind}>
+            <span className={cx(numCol, "shrink-0 pr-1.5 text-right text-submeta tabular-nums select-none", r.kind === "add" ? "text-diff-add-fg/75" : r.kind === "del" ? "text-diff-del-fg/75" : "text-ink-3/70")}>
               {r.oldLine ?? ""}
             </span>
-            <span className={cx("w-9 shrink-0 border-r border-line/60 pr-1.5 text-right text-submeta tabular-nums select-none", r.kind === "add" ? "text-diff-add-fg/75" : r.kind === "del" ? "text-diff-del-fg/75" : "text-ink-3/70")}>
+            <span className={cx(numCol, "shrink-0 border-r border-line/60 pr-1.5 text-right text-submeta tabular-nums select-none", r.kind === "add" ? "text-diff-add-fg/75" : r.kind === "del" ? "text-diff-del-fg/75" : "text-ink-3/70")}>
               {r.newLine ?? ""}
             </span>
-            <span className={cx("w-6 shrink-0 text-center select-none", r.kind === "add" ? "text-diff-add-fg" : r.kind === "del" ? "text-diff-del-fg" : "text-ink-3")}>
+            <span className={cx(signCol, "shrink-0 text-center select-none", r.kind === "add" ? "text-diff-add-fg" : r.kind === "del" ? "text-diff-del-fg" : "text-ink-3")}>
               {r.kind === "add" ? "+" : r.kind === "del" ? "−" : " "}
             </span>
-            <span className="whitespace-pre text-ink">{renderDiffLineText(r)}</span>
+            <span className={wrap ? "min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere] text-ink" : "whitespace-pre text-ink"}>{renderDiffLineText(r)}</span>
           </div>
         ),
       )}

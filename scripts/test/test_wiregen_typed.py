@@ -220,7 +220,13 @@ class Languages(unittest.TestCase):
                 ts = generate(flavor)
                 self.assertIn('export type Phase = "needs_you" | "working" | "done" | "error" | "idle" | "unknown";', ts)
                 self.assertNotIn('"unknown" | (string & {})', ts)
-                self.assertIn('export type Legacy = "a" | "b" | (string & {});', ts)  # open: as before
+                if flavor == "arkts":
+                    self.assertIn("export type Legacy = string;", ts)
+                    self.assertIn('export const LEGACIES: readonly string[] = ["a", "b"];', ts)
+                    self.assertNotIn("as const", ts)
+                    self.assertNotIn("(string & {})", ts)
+                else:
+                    self.assertIn('export type Legacy = "a" | "b" | (string & {});', ts)  # open: as before
                 self.assertIn("export function parsePhase(raw: string): Phase | UnknownPhase {", ts)
                 self.assertIn('hook("Phase", raw);', ts)
                 self.assertIn("export class TypedWireDefects {", ts)
@@ -228,7 +234,7 @@ class Languages(unittest.TestCase):
                 self.assertIn("export function sessionID(raw: string): SessionID {", ts)
                 self.assertIn("counts: ViewCounts;", ts)
                 self.assertIn("loose?: Record<string, number>;", ts)
-                self.assertIn("export type ToolInput = unknown;", ts)
+                self.assertIn(f"export type ToolInput = {'Object' if flavor == 'arkts' else 'unknown'};", ts)
                 self.assertIn("related?: SessionID[];", ts)
                 # x-text: a plain alias, so string literals still type-check; x-tristate: an optional boolean
                 self.assertIn("export type Label = string;", ts)
@@ -339,7 +345,7 @@ class Languages(unittest.TestCase):
 
 
 class SharedIDs(unittest.TestCase):
-    """A property's x-id may name an ID of a shared file (ids.schema.json, SHARED_WIRE): the generators refer to it and
+    """A property's x-id may name an ID of ids.schema.json: the generators refer to it and
     import it where the language needs, and never write it again."""
 
     IDS = {"$defs": {"MachineID": {"type": "string", "x-id": "MachineID", "description": "A computer."},
@@ -387,6 +393,29 @@ class SharedIDs(unittest.TestCase):
         defs = self.load(typed=False)
         self.assertNotIn("MachineID", defs)
         self.assertEqual(defs["Ref"].fields[0].type.kind, "string")
+
+
+class ComposedWireObjects(unittest.TestCase):
+    def test_flat_object_and_optional_sibling_reference(self):
+        base = {"type": "object", "required": ["kind"], "properties": {"kind": {"type": "string"}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "some-peer.schema.json").write_text(json.dumps({"$defs": {"Peer": base}}))
+            (root / "test.schema.json").write_text(json.dumps({"$defs": {
+                "Base": base,
+                "Read": {"type": "object", "x-embed": True, "allOf": [{"$ref": "#/$defs/Base"}], "properties": {
+                    "peer": {"anyOf": [{"$ref": "some-peer.schema.json#/$defs/Peer"}, {"type": "null"}]},
+                }},
+            }}))
+            defs = GEN._model.load(root, ["test.schema.json"], shared=("some-peer.schema.json",))
+        go = GEN.gofmt(GEN.gen_go(defs, packages={"some-peer.schema.json": ("", "wire")}))
+        self.assertRegex(go, r"type Read struct \{\n\s+Base\n\s+Peer\s+\*Peer")
+        self.assertNotIn("type Peer struct", go)
+        ts = GEN.gen_ts(defs, modules={"some-peer.schema.json": "./peer-wire"})
+        self.assertIn('import type { Peer } from "./peer-wire";', ts)
+        self.assertIn("export interface Read {\n  kind: string;\n  peer?: Peer | null;", ts)
+        self.assertIn("public var peer: Peer?", GEN.gen_swift(defs, prefix=""))
+        self.assertIn("val peer: Peer?", GEN.gen_kotlin(defs, prefix=""))
 
 
 class TypedExcept(unittest.TestCase):

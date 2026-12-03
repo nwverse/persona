@@ -34,6 +34,7 @@ import persona.core.contracts.api.ExtensionViewPush
 import persona.core.navigation.ExtensionUiRoute
 import persona.core.designsystem.*
 import persona.core.designsystem.icons.PhIcons
+import persona.core.domain.views.AssistantOpenTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -118,7 +119,10 @@ internal suspend fun extensionNotificationLockedAfterUnlockSettles(
 fun ExtensionUiPage(extensions: ExtensionManagement?, extensionId: String, uiId: String, title: String, onBack: () -> Unit,
                     initialState: String? = null, depth: Int = 0, shown: Boolean = true, availableAdapter: NativeExtensionStreamAdapter? = null,
                     onPush: (ExtensionUiRoute) -> Unit = {}, manager: String? = null, onAsk: ((String) -> Unit)? = null,
+                    onCompose: ((String, String?) -> Unit)? = null,
+                    onSettings: ((String, String?) -> Unit)? = null,
                     onConversation: ((String, String) -> Unit)? = null,
+                    onOpenTask: ((String) -> Unit)? = null,
                     notificationActionToken: String? = null,
                     notificationIntent: Intent? = null,
                     notificationStore: ExtensionNotificationActionStore = ExtensionNotificationActionStore.shared,
@@ -192,12 +196,19 @@ fun ExtensionUiPage(extensions: ExtensionManagement?, extensionId: String, uiId:
             kotlinx.coroutines.withTimeoutOrNull(5000) { adapter.close() }
         }
     }
+    val routeOpenTarget: (AssistantOpenTarget) -> Unit = { target ->
+        when (target) {
+            is AssistantOpenTarget.Session -> onConversation?.invoke(target.machine, target.session)
+            is AssistantOpenTarget.Task -> onOpenTask?.invoke(target.id)
+            else -> Unit
+        }
+    }
     if (adapter != null && !nativeUnsupported) {
         require(adapter.session.identity.extension == extensionId && adapter.session.identity.contribution == uiId)
         // The bar hides Back at a regular-width root; a stream pop still leaves the page (onBack).
         NativeExtensionStreamPage(adapter, title, onBack, showBack = barBack != null, onPush = { push ->
             ExtensionViewText.pushed(extensionId, uiId, title, depth, push, binding?.manager ?: pageManager)?.let(onPush)
-        }, presentations = owned?.presentations)
+        }, presentations = owned?.presentations, onOpenTarget = routeOpenTarget)
         return
     }
     if (extensions == null) {
@@ -215,21 +226,34 @@ fun ExtensionUiPage(extensions: ExtensionManagement?, extensionId: String, uiId:
     val scope = rememberCoroutineScope()
     val ask = onAsk
     val handle = rememberExtensionView(model, appLink = { url ->
-        val conversation = if (extensionId == "space-conversations") ExtensionViewText.spaceConversation(url) else null
-        if (conversation != null && onConversation != null) {
-            onConversation(conversation.first, conversation.second)
+        val settings = ExtensionViewText.settings(extensionId, url)
+        if (settings != null && onSettings != null) {
+            onSettings(settings, manager)
             true
         } else {
-        // Set Up with … is only answered here, and only from these pages. Close the page, then hand the text on.
-        val text = ExtensionViewText.askFrom(extensionId, url) ?: return@rememberExtensionView false
-        val send = ask ?: return@rememberExtensionView false
-        onBack()
-        send(text)
-        true
+            val conversation = if (extensionId == "space-conversations") ExtensionViewText.spaceConversation(url) else null
+            if (conversation != null && onConversation != null) {
+                onConversation(conversation.first, conversation.second)
+                true
+            } else {
+                val compose = ExtensionViewText.composeFrom(extensionId, url)
+                if (compose != null && onCompose != null) {
+                    // A page's own quick prompt goes to the assistant's composer, unsent. Close the page first.
+                    onBack()
+                    onCompose(compose, pageManager)
+                    return@rememberExtensionView true
+                }
+                // Set Up with … is only answered here, and only from these pages. Close the page, then hand the text on.
+                val text = ExtensionViewText.askFrom(extensionId, url) ?: return@rememberExtensionView false
+                val send = ask ?: return@rememberExtensionView false
+                onBack()
+                send(text)
+                true
+            }
         }
     }, onPush = { push ->
         ExtensionViewText.pushed(extensionId, uiId, title, depth, push, pageManager)?.let { model.covered(); onPush(it) }
-    }, onPop = onBack)
+    }, onPop = onBack, onOpenTarget = routeOpenTarget)
     var notificationActionStarted by remember(model) { mutableStateOf(false) }
     LaunchedEffect(model, notification) {
         val execution = notification?.execution
@@ -383,7 +407,7 @@ fun LauncherPage(machines: MachineManagement?, extensions: ExtensionManagement?,
                 if (state.view == null && state.error == null) return@forEach
                 item("$key-title") { JSectionHeader(state.view?.title?.takeIf { it.isNotBlank() } ?: place.title.ifBlank { place.extension }) }
                 viewStatus(key, state, onRetry = { scope.launch { models.firstOrNull { it.first == place }?.second?.load() } })
-                extensionViewItems(key, state, handle, compactGraph = true)
+                extensionViewItems(key, state, handle, compactPreview = true)
             }
             if (placesState.places == null && placesState.loading || sections.any { it.second.view == null && it.second.loading }) {
                 item("places-loading") { JLoading() }

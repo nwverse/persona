@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -47,10 +49,15 @@ func serveAgentSourceExtensionForTest() {
 			defer mu.Unlock()
 			switch method {
 			case "status":
-				return map[string]any{"accounts": []any{map[string]any{"accountId": "acc", "provider": "example_bot", "status": "active", "sessionCount": 1}}}, nil
+				return map[string]any{"accounts": []any{map[string]any{
+					"accountId": "acc", "provider": "example_bot", "status": "active", "sessionCount": 1,
+					"avatarUrl": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMDAgMTAwIj48cGF0aCBkPSJNNTAgOGE0MiA0MiAwIDEgMSAwIDg0YTQyIDQyIDAgMSAxIDAtODR6IiBmaWxsPSIjRkYzMDlCIi8+PC9zdmc+",
+				}}}, nil
 			case "sessions":
 				return map[string]any{"sessions": []any{map[string]any{"sessionKey": "room/1", "provider": "example_bot", "title": "Room",
-					"canSend": true, "unreadCount": len(sent), "rankTimeMs": 100 + len(sent)}}}, nil
+					"canSend": true, "unreadCount": len(sent), "rankTimeMs": 100 + len(sent),
+					"previewText": "Last line", "previewIsMine": true, "onTopRankTimeMs": 42,
+					"quota": map[string]any{"state": "low", "percent": 15, "show": false, "resetsAt": 1800000000000, "future": "kept"}}}}, nil
 			case "messages":
 				msgs := []any{}
 				for i, t := range sent {
@@ -116,11 +123,43 @@ func TestExtensionAgentSource(t *testing.T) {
 	})
 
 	id := "examplebot:room/1"
+	// account avatar from agentsrc.status is surfaced as hasAvatar+avatarVersion (never raw URL) and served via the account avatar route
+	_, statusOut := call(t, mux, "GET", "/api/v1/agents", master, "")
+	if rawStatus, _ := json.Marshal(statusOut); strings.Contains(string(rawStatus), "data:") {
+		t.Fatalf("status leaked raw avatarUrl: %s", rawStatus)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/agents/accounts/examplebot/acc/avatar", nil)
+	req.Header.Set("Authorization", "Bearer "+master)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/png" {
+		t.Fatalf("account avatar: %d %q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	etag := rec.Header().Get("ETag")
+	if etag == "" {
+		t.Fatalf("account avatar missing ETag")
+	}
+	req304 := httptest.NewRequest(http.MethodGet, "/api/v1/agents/accounts/examplebot/acc/avatar", nil)
+	req304.Header.Set("Authorization", "Bearer "+master)
+	req304.Header.Set("If-None-Match", etag)
+	rec304 := httptest.NewRecorder()
+	mux.ServeHTTP(rec304, req304)
+	if rec304.Code != http.StatusNotModified {
+		t.Fatalf("account avatar 304: %d", rec304.Code)
+	}
 	path := "/api/v1/agents/sessions/" + url.PathEscape(id)
 	_, out := call(t, mux, "GET", "/api/v1/agents/sessions?provider=example_bot", master, "")
 	list, _ := out["sessions"].([]any)
 	if len(list) != 1 || list[0].(map[string]any)["id"] != id || list[0].(map[string]any)["source"] != "examplebot" {
 		t.Fatalf("sessions: %v", out)
+	}
+	// the list's preview and the source's own pin reach the apps unchanged
+	if row := list[0].(map[string]any); row["previewText"] != "Last line" || row["previewIsMine"] != true || row["onTopRankTimeMs"] != float64(42) {
+		t.Fatalf("preview fields: %v", row)
+	}
+	// the quota as the source sent it, fields the hub does not know and show=false included
+	if q, _ := list[0].(map[string]any)["quota"].(map[string]any); q["state"] != "low" || q["percent"] != float64(15) || q["show"] != false || q["future"] != "kept" {
+		t.Fatalf("quota: %v", list[0])
 	}
 	if code, out := call(t, mux, "GET", "/api/v1/agents/sessions/"+url.PathEscape("examplebot:nope")+"/messages", master, ""); code != 404 {
 		t.Fatalf("a session the plugin does not have: %d %v", code, out)

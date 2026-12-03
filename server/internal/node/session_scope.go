@@ -137,12 +137,21 @@ func (n *Node) scopedTranscriptAllows(path string) bool {
 		return false
 	}
 	defer f.Close()
-	return n.sessionScopeAllows(scopeTranscriptCwd(f))
+	reader, closeReader, err := codexRolloutReader(f)
+	if err != nil {
+		return false
+	}
+	defer closeReader()
+	return n.sessionScopeAllows(scopeTranscriptCwd(reader))
 }
 
 func (n *Node) offlineCacheKey() string {
+	key := n.home
 	if n.sessionScope != nil {
-		return n.home + "\x00" + n.dir + "\x00" + n.sessionScope.dir
+		key += "\x00" + n.dir + "\x00" + n.sessionScope.dir
 	}
-	return n.home
+	if n.personaStartedSessionsOnly.Load() {
+		key += "\x00persona-started"
+	}
+	return key
 }

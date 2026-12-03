@@ -1,32 +1,51 @@
 // The model panel of a Persona chat (#5033, docs/web/web.md "Model pill and model panel"), loaded on its pill's first tap
-// (ModelPill.tsx AssistantModelPill): the shared panel (ui/model-panel, scope "assistant") fed with the assistant
-// computer's providers (lib/assistant-panel.ts), a strip on top saying whether the chat follows the default or has its
-// own pick, with the way back. On a hub that keeps picks a pick is PUT for the conversation (it holds from the next
-// message, on every device), drawn at once and put back with the hub's words if it says no; following the default again
-// is a DELETE. An older hub: the pick lasts for this page and goes with each message, as before. The new-conversation
-// page: the pick goes with the conversation's start.
+// (ModelPill.tsx AssistantModelPill): a single anchored ModelPanel with dual views — Model-First (recommended models +
+// thinking effort in one click, matching best runnable engine & channel) and Engine & Channel (full 3-column routes with
+// 4D combination validation and alternatives). Never swaps to a centered modal.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
+import { agentName, providerAgent, sessionAgent } from "../../lib/agent-kind";
 import { api, ApiError, errorText, sessionPath } from "../../lib/api";
+import { queryAGYQuota } from "../../lib/manual-quota";
 import { assistantModelHost, assistantPickKey, assistantSetup, ASSISTANT_START_SERVICE_TIER_FEATURE, canonicalLauncher, findAssistantLauncher, type AssistantChat, type AssistantSetup } from "../../lib/assistant-models";
 import { assistantPanel, assistantPickOf } from "../../lib/assistant-panel";
-import { pickEffort, pickFast, pickLauncher, pickModel } from "../../lib/assistant-chat";
-import { conversationModelPath, dropConversationPick } from "../../lib/assistant-pick";
-import { modelSupportsFast } from "../../lib/launcher-models";
-import { useChosenManager } from "../../lib/manager-choice";
-import type { PanelConfig } from "../../lib/model-panel";
+import { pickExecutionRoute, pickEffort, pickLauncher, pickModel, pickServiceTier, pickStartMachine } from "../../lib/assistant-chat";
+import { conversationModelBody, conversationModelPath, dropConversationPick } from "../../lib/assistant-pick";
+import { chosenManager, useChosenManager } from "../../lib/manager-choice";
+import type { PanelConfig, PanelOverride } from "../../lib/model-panel";
 import { usePanelQuotas } from "../../lib/panel-quotas";
 import { TYPED_MODELS_FEATURE } from "../../lib/model-id";
 import { providerTitle } from "../../lib/provider-names";
 import type { LauncherQuotaAnswer } from "../../lib/quota";
+import { speedOptions, startSpeedTier } from "../../lib/session-speed";
 import { speedStep } from "../../lib/session-panel";
 import { assistantLaunchers, forgetModel, modelList, readModels, useModelLists, type AssistantLaunchers, type ModelList } from "../../lib/session-models";
 import { getSession, hubHas, refreshAssistant, upsertSession, useStore } from "../../lib/store";
-import type { ModelPick, Session } from "../../lib/types";
+import type { Machine, ModelPick, Session } from "../../lib/types";
 import { Button, Dialog, toast } from "../../ui/atoms";
 import { ModelPanel, type ModelPanelProps } from "../../ui/model-panel/ModelPanel";
-import { ASSISTANT_SEGMENTS_FEATURE, assistantSwitchNeeded, conversationSwitchState, prepareConversationSwitch, submitConversationSwitch, type ConversationSwitchRequest, type ConversationSwitchState } from "../../lib/conversation-switch";
+import { ASSISTANT_SEGMENTS_FEATURE, assistantEngineId, assistantSpecSwitchNeeded, conversationSwitchState, prepareConversationSwitch, submitConversationSwitch, type ConversationSwitchRequest, type ConversationSwitchState } from "../../lib/conversation-switch";
 import { setServiceTier } from "./SessionDialogs";
+import {
+  channelLabel,
+  executionProviderId,
+  isExecutionProviderId,
+  parseExecutionProviderId,
+  pickOfSpec,
+  passthroughModelProviders,
+  refreshExecutionChannelModels,
+  runtimeLabel,
+  cleanSpec,
+  conversationLastGood,
+  recommendedPicks,
+  restoreConversationLastGood,
+  sameSpec,
+  type ExecutionCatalog,
+  type ExecutionSpec,
+  type LastGoodSpec,
+} from "../../lib/execution";
+import { useExecutionCatalog, useVerdict } from "../execution/hooks";
+import { specText, VerdictNote } from "../execution/VerdictNote";
 
 export type AssistantModelNoticeTone = "info" | "ok" | "error";
 export type AssistantModelNotice = (text: string, tone?: AssistantModelNoticeTone) => void;
@@ -38,7 +57,7 @@ async function keepPick(s: Session, pick: ModelPick, notify: AssistantModelNotic
   const before = s.model_pick;
   upsertSession({ ...s, model_pick: pick });
   try {
-    await api(conversationModelPath(s), { method: "PUT", json: { ...pick, machine_id: s.machine_id } });
+    await api(conversationModelPath(s), { method: "PUT", json: conversationModelBody(s, pick) });
     return true;
   } catch (e) {
     upsertSession({ ...(getSession(s.machine_id, s.session_id) ?? s), model_pick: before });
@@ -120,8 +139,8 @@ export interface AssistantModelPanelProps {
   onDropPick?: (session?: Session) => boolean | void | Promise<boolean | void>;
   /** Controlled page-local/draft pick writer replacing `pickLauncher` / `pickModel` / `pickEffort`. */
   onPickDraft?: (pick: ModelPick) => void;
-  /** Controlled new-conversation Fast flag writer replacing `pickFast`. */
-  onPickFast?: (fast: boolean) => void;
+  /** Controlled new-conversation service-tier writer replacing `pickServiceTier`. */
+  onPickServiceTier?: (tier: string | undefined) => void;
   /** Controlled older-hub effort writer replacing `POST .../modes { effort }` + `upsertSession`. */
   onSetEffort?: (session: Session, effort: string) => boolean | Promise<boolean>;
   /** Controlled service-tier writer replacing `setServiceTier`. */
@@ -131,19 +150,28 @@ export interface AssistantModelPanelProps {
   /** Controlled typed-model forget handler replacing `forgetModel`. */
   onForget?: (provider: string, model: string) => void;
   /** Controlled explicit conversation switch hooks replacing `prepareConversationSwitch`, `submitConversationSwitch`, and `refreshAssistant`. */
-  onPrepareSwitch?: (session: Session, pick: ModelPick) => Promise<ConversationSwitchRequest>;
+  onPrepareSwitch?: (session: Session, pick: ModelPick, targetMachineId?: string) => Promise<ConversationSwitchRequest>;
   onSubmitSwitch?: (session: Session, request: ConversationSwitchRequest) => Promise<void>;
   onRefreshAssistant?: () => void | Promise<unknown>;
+  /** Controlled known computers list skips `useStore(s => s.machines)`. */
+  machines?: readonly Machine[];
+  /** Assistant's default computer id when starting a new conversation on another computer. */
+  defaultMachineId?: string;
+  /** Controlled target-computer writer for a new side conversation replacing `pickStartMachine`. */
+  onPickMachine?: (machineId: string | undefined) => void;
   /** Controlled notification handler replacing global `toast`. */
   onNotice?: AssistantModelNotice;
   /** Controlled "Configure models" handler forwarded to `ModelPanel`. */
   onConfigure?: () => void;
+  /** Controlled execution catalog (`null`: none, the launcher panel only) skips GET /execution/catalog. */
+  execution?: ExecutionCatalog | null;
 }
 
-interface ResolvedCapabilitiesProps extends Omit<AssistantModelPanelProps, "canSwitch" | "typed" | "startServiceTier"> {
+interface ResolvedCapabilitiesProps extends Omit<AssistantModelPanelProps, "canSwitch" | "typed" | "startServiceTier" | "machines"> {
   canSwitch: boolean;
   typed: boolean;
   startServiceTier: boolean;
+  machines: readonly Machine[];
 }
 
 interface ResolvedCatalogProps extends ResolvedCapabilitiesProps {
@@ -160,6 +188,7 @@ export function AssistantModelPanel(props: AssistantModelPanelProps) {
         canSwitch={props.canSwitch}
         typed={props.typed}
         startServiceTier={props.startServiceTier}
+        machines={props.machines ?? []}
       />
     );
   }
@@ -170,12 +199,14 @@ function DefaultCapabilitiesPanel(props: AssistantModelPanelProps) {
   const storeCanSwitch = useStore((s) => hubHas(s.features, ASSISTANT_SEGMENTS_FEATURE));
   const storeTyped = useStore((s) => hubHas(s.features, TYPED_MODELS_FEATURE));
   const storeStartServiceTier = useStore((s) => hubHas(s.features, ASSISTANT_START_SERVICE_TIER_FEATURE));
+  const storeMachines = useStore((s) => s.machines ?? []);
   const canSwitch = props.canSwitch ?? storeCanSwitch;
   const typed = props.typed ?? storeTyped;
+  const machines = props.machines ?? storeMachines;
   if (props.startServiceTier !== undefined) {
-    return <AssistantModelCatalog {...props} canSwitch={canSwitch} typed={typed} startServiceTier={props.startServiceTier} />;
+    return <AssistantModelCatalog {...props} canSwitch={canSwitch} typed={typed} startServiceTier={props.startServiceTier} machines={machines} />;
   }
-  return <DefaultStartServiceTierPanel {...props} canSwitch={canSwitch} typed={typed} hubStartServiceTier={storeStartServiceTier} />;
+  return <DefaultStartServiceTierPanel {...props} canSwitch={canSwitch} typed={typed} machines={machines} hubStartServiceTier={storeStartServiceTier} />;
 }
 
 function DefaultStartServiceTierPanel({
@@ -193,10 +224,17 @@ function AssistantModelCatalog(props: ResolvedCapabilitiesProps) {
   return <DefaultModelCatalogPanel {...props} />;
 }
 
+function engineDisplayName(raw: string, label?: string): string {
+  const id = assistantEngineId(raw);
+  const named = agentName(id, label);
+  return named === id ? (runtimeLabel(id) || named) : named;
+}
+
 function DefaultModelCatalogPanel(props: ResolvedCapabilitiesProps) {
   const catalogVersion = useModelLists();
   const session = props.chat.session;
   const defaultListOf = useCallback((name: string) => {
+    if (!name || isExecutionProviderId(name)) return {};
     const host = assistantModelHost(session, name);
     return host ? modelList(props.mid, name, "assistant", host) : modelList(props.mid, name, "assistant");
   }, [props.mid, session]);
@@ -233,7 +271,7 @@ function AssistantModelPanelView({
   onKeepPick,
   onDropPick,
   onPickDraft,
-  onPickFast,
+  onPickServiceTier,
   onSetEffort,
   onSetServiceTier,
   onReload: controlledReload,
@@ -243,15 +281,28 @@ function AssistantModelPanelView({
   onRefreshAssistant,
   onNotice,
   onConfigure,
+  execution,
+  launchersInfo,
+  machines,
+  defaultMachineId,
+  onPickMachine,
 }: ResolvedCatalogProps) {
+  // the four dimensions' catalog: read with the panel unless the caller controls the launcher catalog (or gives one)
+  const exec = useExecutionCatalog(mid, launchersInfo === undefined, execution, "assistant");
   const [switchPick, setSwitchPick] = useState<ModelPick | null>(null);
+  const [switchLabel, setSwitchLabel] = useState("");
+  const [targetMachineId, setTargetMachineId] = useState<string>(() => chat.session?.machine_id ?? mid);
   const [switchError, setSwitchError] = useState("");
   const [switching, setSwitching] = useState(false);
   const [switchUncertain, setSwitchUncertain] = useState(false);
+  const [restoring, setRestoring] = useState(false);
+  const [lastGood, setLastGood] = useState<LastGoodSpec | null>(null);
+  const [inspected, setInspected] = useState<{ config: PanelConfig | null; view: "models" | "routes" }>({ config: null, view: "models" });
   const switchFlight = useRef(false);
   const switchRequest = useRef<ConversationSwitchRequest | null>(null);
   const setup = controlledSetup ?? assistantSetup(chat, info);
-  const engine = chat.session?.agent || "claude";
+  const engine = (chat.session ? sessionAgent(chat.session).agent : "") || "claude";
+  const runs = assistantEngineId(engine);
   const [loadedSupervision, setLoadedSupervision] = useState(false);
   const roleMachine = chat.session?.machine_id;
   const roleSession = chat.session?.session_id;
@@ -273,14 +324,53 @@ function AssistantModelPanelView({
   const supervisionRequired = controlledSupervision ?? loadedSupervision;
   // a chat that runs keeps its engine; one whose agent isn't known is refused nothing on a guess, as on the hub
   const running = Boolean(chat.session?.agent);
-  const fast = Boolean(chat.session?.service_tiers?.some((x) => x.id === "priority"));
-  const fastOn = Boolean(setup.fast);
+  const tiers = chat.session?.service_tiers;
   const switchingMode = Boolean(canSwitch && chat.kept && chat.session);
+  const eligibleMachines = useMemo(() => {
+    const currentId = chat.session?.machine_id ?? mid;
+    const currentMachine = machines.find((m) => m.id === currentId);
+    const manager = currentMachine?.manager ?? "";
+    const filtered = machines.filter((m) => (m.manager ?? "") === manager);
+    return filtered.length > 0 ? filtered : machines;
+  }, [machines, chat.session?.machine_id, mid]);
+  const canChooseMachine = Boolean(switchingMode && chat.session && !chat.session.guest && eligibleMachines.length > 1);
+  const canChooseStartMachine = Boolean(!chat.session && !chat.isMain && eligibleMachines.length > 1);
+  const handlePickStartMachine = (nextId: string) => {
+    const fallbackDefault = defaultMachineId || mid;
+    const chosen = nextId === fallbackDefault ? undefined : nextId;
+    if (onPickMachine) {
+      onPickMachine(chosen);
+      return;
+    }
+    pickStartMachine(chosen);
+  };
+  useEffect(() => {
+    setTargetMachineId(chat.session?.machine_id ?? mid);
+  }, [chat.session?.machine_id, chat.session?.session_id, mid]);
   const startingMode = !chat.session && startServiceTier;
   const { providers, state } = useMemo(
-    () => assistantPanel(setup, info, listOf, { typed, engine, running, switching: switchingMode, supervision: supervisionRequired, starting: startingMode, fast, fastOn }),
+    () => {
+      const projection = assistantPanel(setup, info, listOf, { typed, engine, running, switching: switchingMode, supervision: supervisionRequired, starting: startingMode, speeds: speedOptions({ service_tiers: tiers }), def: chat.def });
+      const routeProviders = passthroughModelProviders(exec.catalog, mid);
+      projection.providers = projection.providers.filter((p) => !routeProviders.some((route) => route.id === p.id));
+      projection.providers.push(...routeProviders.map((p) => {
+        const routeEngine = assistantEngineId(p.engine);
+        return {
+          ...p,
+          ...(supervisionRequired ? { unavailable: t("chat-modelpanel.supervision_unavailable") }
+            : running && !switchingMode && routeEngine !== runs && p.id !== setup.provider
+              ? { unavailable: t("chat-modelpanel.other_engine", { from: engineDisplayName(runs, chat.session?.agent_label), to: engineDisplayName(routeEngine) }) }
+              : {}),
+        };
+      }));
+      if (isExecutionProviderId(setup.provider)) {
+        const own = projection.providers.find((p) => p.id === setup.provider);
+        if (own && !own.unavailable) projection.state.recommended = [setup.provider];
+      }
+      return projection;
+    },
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `catalogVersion` stands for what was read from the default cache
-    [setup.provider, setup.model, setup.effort, setup.fast, info, listOf, typed, engine, running, fast, fastOn, switchingMode, startingMode, supervisionRequired, catalogVersion],
+    [setup.provider, setup.model, setup.effort, setup.speed, info, listOf, typed, engine, runs, chat.session?.agent_label, chat.def, running, tiers, switchingMode, startingMode, supervisionRequired, catalogVersion, exec.catalog, mid],
   );
   const latest = () => (getLatestSession ? getLatestSession() : chat.session ? (getSession(chat.session.machine_id, chat.session.session_id) ?? chat.session) : undefined);
   const key = assistantPickKey(chat);
@@ -296,19 +386,56 @@ function AssistantModelPanelView({
       return;
     }
     pickLauncher(key, pick.launcher);
+    pickExecutionRoute(key, pick);
     pickModel(key, pick.model);
     if (!chat.session) pickEffort(key, pick.effort);
   };
-  const setFastDraft = (on: boolean) => {
-    if (onPickFast) onPickFast(on);
-    else pickFast(on);
-  };
-  const apply = async (pick: ModelPick): Promise<boolean> => {
+  const setDraftServiceTier = onPickServiceTier ?? pickServiceTier;
+  const apply = async (pick: ModelPick, providerId?: string): Promise<boolean> => {
     const s = latest();
-    const provider = providers.find((p) => p.id === pick.launcher);
-    const target = findAssistantLauncher(info, pick.launcher);
-    if (s && chat.kept && canSwitch && provider && target && assistantSwitchNeeded(s, target, provider.engine)) {
-      setSwitchPick(pick);
+    const provider =
+      (providerId ? providers.find((p) => p.id === providerId) : undefined) ??
+      (pick.launcher ? providers.find((p) => p.id === pick.launcher) : undefined) ??
+      (pick.channel && pick.runtime
+        ? providers.find(
+            (p) =>
+              p.id === executionProviderId(pick.channel!, pick.runtime!) ||
+              (p.channel === pick.channel && assistantEngineId(p.runtime || p.engine) === assistantEngineId(pick.runtime)),
+          )
+        : undefined);
+    if (provider?.unavailable) {
+      notify(provider.unavailable, "error");
+      return false;
+    }
+    const candidateLauncher = pick.launcher || (providerId && !isExecutionProviderId(providerId) ? providerId : "");
+    const target = candidateLauncher ? findAssistantLauncher(info, candidateLauncher) : undefined;
+    const targetEngine =
+      provider?.engine ??
+      (target ? providerAgent(target.agent_type || target.agent || "claude", target.name) : undefined) ??
+      pick.runtime ??
+      "";
+    if (s && running && !switchingMode && targetEngine && assistantEngineId(targetEngine) !== runs) {
+      notify(
+        t("chat-modelpanel.other_engine", {
+          from: engineDisplayName(runs, s.agent_label),
+          to: engineDisplayName(targetEngine),
+        }),
+        "error",
+      );
+      return false;
+    }
+    if (s && chat.kept && canSwitch && assistantSpecSwitchNeeded(s, pick, target, targetEngine)) {
+      const switchTarget: ModelPick = !pick.launcher && target ? { ...pick, launcher: target.name } : pick;
+      const destination =
+        provider?.name ||
+        (target ? providerTitle(target) : "") ||
+        (pick.channel
+          ? [channelLabel(exec.catalog, pick.channel), runtimeLabel(pick.runtime)].filter(Boolean).join(" · ")
+          : runtimeLabel(pick.runtime)) ||
+        switchTarget.launcher;
+      setSwitchPick(switchTarget);
+      setSwitchLabel(destination);
+      setTargetMachineId(s.machine_id);
       switchRequest.current = null;
       setSwitchError("");
       setSwitchUncertain(false);
@@ -321,49 +448,54 @@ function AssistantModelPanelView({
     return true;
   };
   const onPick = async (config: PanelConfig) => {
-    const list = listOf(config.provider).list;
+    const list = isExecutionProviderId(config.provider) ? undefined : listOf(config.provider).list;
     // On a new draft, state.current is the displayed setup rather than a saved pick: picking it still pins every option.
-    const pick = assistantPickOf(config, list, chat.session ? state.current : null);
+    const pick = config.runtime || config.channel
+      ? pickOfSpec({ runtime: config.runtime, channel: config.channel, model: config.model === "default" ? undefined : config.model, effort: config.effort })
+      : assistantPickOf(config, list, chat.session ? state.current : null);
     if (pick) {
-      if (!(await apply(pick))) return false;
+      if (!(await apply(pick, config.provider))) return false;
     } else if (!chat.session || config.provider !== state.current?.provider || config.model !== state.current.model) {
       return false;
     }
     if (!chat.session) {
       const row = list?.models.find((m) => m.id === config.model);
-      const nextFast = Boolean(startServiceTier && config.fast && modelSupportsFast(row));
-      setFastDraft(nextFast);
+      setDraftServiceTier(startServiceTier ? startSpeedTier(row, config.speed) : undefined);
     }
     return true;
   };
-  const onApplyCurrent = async (patch: { effort?: string; fast?: boolean }) => {
+  const onApplyCurrent = async (patch: PanelOverride) => {
     const s = latest();
     const now = state.current;
-    if (!now || (patch.effort === undefined && patch.fast === undefined)) return false;
+    if (!now || (patch.effort === undefined && patch.speed === undefined)) return false;
     let effortApplied = false;
-    if (patch.fast !== undefined) {
+    const nowList = isExecutionProviderId(now.provider) ? undefined : listOf(now.provider).list;
+    if (patch.speed !== undefined) {
       if (!s) {
-        const list = listOf(now.provider).list;
-        const row = list?.models.find((m) => m.id === now.model);
-        if (patch.fast && (!startServiceTier || !modelSupportsFast(row))) return false;
-        if (patch.fast) {
+        const row = nowList?.models.find((m) => m.id === now.model);
+        const tier = startServiceTier ? startSpeedTier(row, patch.speed) : undefined;
+        if (patch.speed !== "standard" && !tier) return false;
+        if (tier) {
           // Pin every displayed start option: a cleared main must not revive its carried launcher, model or effort.
-          const pick = assistantPickOf({ ...now, effort: patch.effort ?? now.effort }, list, null);
+          const pick = assistantPickOf({ ...now, effort: patch.effort ?? now.effort }, nowList, null);
           if (!pick) return false;
           keepHere(pick);
           effortApplied = patch.effort !== undefined;
         }
-        setFastDraft(patch.fast);
+        setDraftServiceTier(tier);
       } else {
-        const speed = speedStep(s, patch.fast, true);
+        const speed = speedStep(s, patch.speed, true);
         if (!(speed && "service_tier" in speed)) return false;
         const ok = onSetServiceTier ? Boolean(await onSetServiceTier(s, speed.service_tier)) : await setServiceTier(s, speed.service_tier);
         if (!ok) return false;
       }
     }
     if (patch.effort === undefined || effortApplied) return true;
-    const pick = assistantPickOf({ ...now, effort: patch.effort }, listOf(now.provider).list, null);
-    return pick ? apply(pick) : false;
+    const execRoute = parseExecutionProviderId(now.provider);
+    const pick = execRoute
+      ? pickOfSpec({ runtime: now.runtime ?? execRoute.runtime, channel: now.channel ?? execRoute.channel, model: now.model === "default" ? undefined : now.model, effort: patch.effort })
+      : assistantPickOf({ ...now, effort: patch.effort }, nowList, null);
+    return pick ? apply(pick, now.provider) : false;
   };
   const back = () => {
     const s = latest();
@@ -379,26 +511,37 @@ function AssistantModelPanelView({
     else {
       pickLauncher(key, undefined);
       pickEffort(key, undefined);
-      pickFast(false);
+      setDraftServiceTier(undefined);
     }
   };
-  const onReload = controlledReload ?? ((provider: string) => {
+  const reloadLegacy = controlledReload ?? ((provider: string) => {
+    if (!provider || isExecutionProviderId(provider)) return;
     const host = assistantModelHost(chat.session, provider);
     void readModels(mid, provider, {
       purpose: "assistant",
-      again: true,
+      refresh: true,
       first: canonicalLauncher(provider) === canonicalLauncher(setup.provider),
       ...(host ? { host } : {}),
     });
   });
+  const onReload = (provider: string) => {
+    const route = providers.find((p) => p.id === provider);
+    if (route?.channel) void refreshExecutionChannelModels(route.channel).then(exec.reload).catch((e) => notify(errorText(e), "error"));
+    else if (!isExecutionProviderId(provider)) reloadLegacy(provider);
+  };
   const onForget = controlledForget ?? ((provider: string, model: string) => {
+    if (!provider || isExecutionProviderId(provider)) return;
     const host = assistantModelHost(chat.session, provider);
     void (host ? forgetModel(mid, provider, model, "assistant", host) : forgetModel(mid, provider, model, "assistant"))
       .then((error) => error && notify(error, "error"));
   });
   const launcher = findAssistantLauncher(info, setup.provider);
-  const row = providers.find((p) => p.id === (launcher?.name ?? setup.provider))?.models?.find((m) => m.id === state.current?.model);
-  const named = [launcher ? providerTitle(launcher) : canonicalLauncher(setup.provider), row?.name].filter(Boolean).join(" · ");
+  const activeProvider = providers.find((p) => p.id === (launcher?.name ?? setup.provider));
+  const row = activeProvider?.models?.find((m) => m.id === state.current?.model);
+  // following a default, a provider's Default row is named by the model it runs, as the pill names it; a pick of that row
+  // keeps its name (it follows the launcher's default from then on)
+  const rowName = row?.providerDefault && setup.source !== "pick" ? row.runs || row.name : row?.name;
+  const named = [launcher ? providerTitle(launcher) : (activeProvider?.name ?? canonicalLauncher(setup.provider)), rowName].filter(Boolean).join(" · ");
 
   const confirmSwitch = async () => {
     const session = latest();
@@ -408,10 +551,15 @@ function AssistantModelPanelView({
     setSwitchError("");
     let submitted = false;
     try {
-      switchRequest.current ??= await (onPrepareSwitch ?? prepareConversationSwitch)(session, switchPick);
+      const destinationMachine = targetMachineId && targetMachineId !== session.machine_id ? targetMachineId : undefined;
+      switchRequest.current ??= destinationMachine
+        ? await (onPrepareSwitch ?? prepareConversationSwitch)(session, switchPick, destinationMachine)
+        : await (onPrepareSwitch ?? prepareConversationSwitch)(session, switchPick);
       submitted = true;
       await (onSubmitSwitch ?? submitConversationSwitch)(session, switchRequest.current);
       setSwitchPick(null);
+      setSwitchLabel("");
+      setTargetMachineId(session.machine_id);
       switchRequest.current = null;
       notify(t("chat-modelpanel.switch_requested"));
       try {
@@ -427,7 +575,152 @@ function AssistantModelPanelView({
     }
     finally { switchFlight.current = false; setSwitching(false); }
   };
-  const cancelSwitch = () => { if (!switchFlight.current) { setSwitchPick(null); switchRequest.current = null; } };
+  const cancelSwitch = () => {
+    if (!switchFlight.current) {
+      setSwitchPick(null);
+      setSwitchLabel("");
+      setTargetMachineId(chat.session?.machine_id ?? mid);
+      switchRequest.current = null;
+    }
+  };
+  const startMachineSwitch = (nextMachineId: string) => {
+    const s = latest();
+    if (!s || !nextMachineId || nextMachineId === s.machine_id) return;
+    const pick: ModelPick = {
+      launcher: s.model_pick?.launcher || launcher?.name || s.launcher || setup.provider || "claude",
+      ...(s.model_pick?.runtime ? { runtime: s.model_pick.runtime } : {}),
+      ...(s.model_pick?.channel ? { channel: s.model_pick.channel } : {}),
+      ...(s.model_pick?.model || (state.current?.model && state.current.model !== "default")
+        ? { model: s.model_pick?.model || state.current?.model }
+        : {}),
+      ...(s.model_pick?.effort || state.current?.effort ? { effort: s.model_pick?.effort || state.current?.effort } : {}),
+    };
+    setTargetMachineId(nextMachineId);
+    setSwitchPick(pick);
+    setSwitchLabel(named || pick.launcher);
+    switchRequest.current = null;
+    setSwitchError("");
+    setSwitchUncertain(false);
+  };
+  const targetMachine = eligibleMachines.find((m) => m.id === targetMachineId);
+  const targetMachineName = targetMachine?.name || targetMachineId;
+  const crossMachineSwitch = Boolean(chat.session && targetMachineId && targetMachineId !== chat.session.machine_id);
+  const machineOptionLabel = (m: Machine) => {
+    const label = m.name || m.id;
+    if (chat.session && m.id === chat.session.machine_id) return t("chat-modelpanel.switch_computer_current", { name: label });
+    if (!m.online) return t("chat-modelpanel.switch_computer_offline", { name: label });
+    return label;
+  };
+
+  const keptSession = chat.kept && chat.session ? chat.session : undefined;
+  const skipUncontrolledFetch = launchersInfo !== undefined && execution === undefined;
+  useEffect(() => {
+    if (!keptSession || skipUncontrolledFetch) {
+      setLastGood(null);
+      return;
+    }
+    let live = true;
+    conversationLastGood(keptSession)
+      .then((g) => live && setLastGood(g))
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [keptSession, skipUncontrolledFetch]);
+
+  const restoreLastGood = async () => {
+    if (!keptSession || restoring) return;
+    setRestoring(true);
+    try {
+      const r = await restoreConversationLastGood(keptSession);
+      if (!r) {
+        setLastGood(null);
+        notify(t("execution.restore_none"), "info");
+        return;
+      }
+      if (r.model_pick) {
+        const s = latest();
+        if (s) upsertSession({ ...s, model_pick: r.model_pick });
+      }
+      notify(t("execution.restored"), "ok");
+      onClose();
+    } catch (e) {
+      notify(t("execution.restore_failed", { error: errorText(e) }), "error");
+    } finally {
+      setRestoring(false);
+    }
+  };
+
+  const activeLauncher = launcher?.name ?? setup.provider;
+  const activeModel = state.current?.model ?? setup.model;
+  const activeEffort = state.current?.effort ?? setup.effort;
+  const activeRoute = chat.session?.model_pick;
+  const matchesLastGood = Boolean(
+    lastGood &&
+    (!activeRoute?.runtime || lastGood.spec.runtime === activeRoute.runtime) &&
+    (!activeRoute?.channel || lastGood.spec.channel === activeRoute.channel) &&
+    (lastGood.spec.model || "") === (activeModel || "") &&
+    (lastGood.spec.effort || "") === (activeEffort || ""),
+  );
+  const lastGoodText = useMemo(
+    () => (lastGood ? specText(exec.catalog, { model: lastGood.spec.model, effort: lastGood.spec.effort }) : ""),
+    [lastGood, exec.catalog],
+  );
+  const lastGoodBanner = keptSession && lastGood && (Boolean(keptSession.turn_error_code) || !matchesLastGood) ? (
+    <div data-testid="panel-last-good" className="flex items-center gap-2 border-b border-line bg-inset/70 px-3.5 py-2 text-label leading-[1.4] text-ink-2">
+      <span className="min-w-0 flex-1 truncate">{t("execution.last_good", { setup: lastGoodText || t("execution.model_default") })}</span>
+      <button
+        type="button"
+        data-testid="panel-restore"
+        disabled={restoring}
+        onClick={() => void restoreLastGood()}
+        className="shrink-0 font-medium whitespace-nowrap text-accent-ink hover:underline disabled:opacity-50"
+      >
+        {t("execution.restore")}
+      </button>
+    </div>
+  ) : undefined;
+
+  const picks = useMemo(
+    () => recommendedPicks(exec.catalog),
+    [exec.catalog],
+  );
+  const handleInspect = useCallback((config: PanelConfig | null, view: "models" | "routes") => {
+    setInspected({ config, view });
+  }, []);
+  const inspectedProvider = inspected.config?.provider ?? "";
+  const inspectedSpec = useMemo(() => {
+    const config = inspected.config;
+    if (!config) return null;
+    const provider = providers.find((p) => p.id === config.provider);
+    const saved = config.provider === activeLauncher ? chat.session?.model_pick : undefined;
+    const runtime = config.runtime ?? saved?.runtime ?? provider?.engine;
+    const channel = config.channel ?? saved?.channel;
+    if (!runtime && !channel) return null;
+    return cleanSpec({ runtime, channel, model: config.model === "default" ? undefined : config.model, effort: config.effort });
+  }, [inspected.config, providers, activeLauncher, chat.session?.model_pick]);
+  const catalogVerdict = useMemo(() => {
+    if (!exec.catalog?.verdicts || !inspectedSpec) return null;
+    return exec.catalog.verdicts.find((c) => sameSpec(c.spec, inspectedSpec)) ?? null;
+  }, [exec.catalog, inspectedSpec]);
+  const shouldValidateLive = Boolean(exec.catalog && inspectedSpec && !catalogVerdict && inspected.view === "routes");
+  const { verdict: liveVerdict } = useVerdict(shouldValidateLive ? inspectedSpec : null, mid, catalogVerdict, "assistant");
+  const activeVerdict = catalogVerdict ?? liveVerdict;
+  const inspectedSideProvider = providers.find((p) => p.id === inspectedProvider);
+  const showVerdictNote = Boolean(
+    activeVerdict &&
+    activeVerdict.level !== "allowed" &&
+    (!inspectedSideProvider?.unavailable || (activeVerdict.alternatives?.length ?? 0) > 0),
+  );
+  const handleAlternative = (alt: ExecutionSpec) => {
+    const nextPick = pickOfSpec(alt);
+    void apply(nextPick).then((ok) => {
+      if (ok) onClose();
+    });
+  };
+  const routeNote = showVerdictNote && activeVerdict ? (
+    <VerdictNote verdict={activeVerdict} catalog={exec.catalog} busy={switching || restoring} onReplace={handleAlternative} />
+  ) : undefined;
 
   const panelProps: ModelPanelProps = {
     anchor,
@@ -436,13 +729,66 @@ function AssistantModelPanelView({
     providers,
     state,
     scope: "assistant",
+    initialView: "models",
+    recommended: picks,
     onPick,
     onApplyCurrent,
     onReload,
+    onCheckQuota: async (provider) => {
+      const manager = chosenManager();
+      await queryAGYQuota(mid, provider, manager ?? undefined);
+      if (chosenManager() !== manager) throw new DOMException("Superseded", "AbortError");
+      await readModels(mid, provider, { purpose: "assistant", again: true, host: assistantModelHost(chat.session, provider) });
+    },
     onForget,
     onConfigure,
-    header: <PickStrip chat={chat} setup={setup} named={named} onBack={back} />,
+    onInspect: handleInspect,
+    header: (
+      <>
+        <PickStrip chat={chat} setup={setup} named={named} onBack={back} />
+        {canChooseMachine && chat.session && (
+          <div data-testid="switch-computer-bar" className="flex items-center justify-between gap-2 border-b border-line px-3.5 py-1.5 text-xs text-ink-2">
+            <label htmlFor="assistant-panel-computer" className="shrink-0">{t("chat-modelpanel.switch_computer")}</label>
+            <select
+              id="assistant-panel-computer"
+              data-testid="panel-computer-select"
+              value={chat.session.machine_id}
+              onChange={(e) => startMachineSwitch(e.target.value)}
+              className="min-w-0 max-w-[65%] truncate rounded border border-line bg-surface px-2 py-0.5 text-xs text-ink"
+            >
+              {eligibleMachines.map((m) => (
+                <option key={m.id} value={m.id} disabled={!m.online && m.id !== chat.session?.machine_id}>
+                  {machineOptionLabel(m)}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+        {canChooseStartMachine && (
+          <div data-testid="start-computer-bar" className="flex items-center justify-between gap-2 border-b border-line px-3.5 py-1.5 text-xs text-ink-2">
+            <label htmlFor="assistant-start-computer" className="shrink-0">{t("chat-modelpanel.switch_computer")}</label>
+            <select
+              id="assistant-start-computer"
+              data-testid="panel-computer-select"
+              value={mid}
+              onChange={(e) => handlePickStartMachine(e.target.value)}
+              className="min-w-0 max-w-[65%] truncate rounded border border-line bg-surface px-2 py-0.5 text-xs text-ink"
+            >
+              {eligibleMachines.map((m) => (
+                <option key={m.id} value={m.id} disabled={!m.online && m.id !== mid}>
+                  {machineOptionLabel(m)}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+      </>
+    ),
+    banner: lastGoodBanner,
+    routeNote,
   };
+
+  const switchDisplayName = switchLabel || providers.find((p) => p.id === switchPick?.launcher)?.name || switchPick?.launcher || "";
 
   return ( <>
     {controlledQuotas !== undefined ? (
@@ -452,7 +798,35 @@ function AssistantModelPanelView({
     )}
     <Dialog open={Boolean(switchPick)} title={t("chat-modelpanel.switch_title")} onClose={cancelSwitch}
       footer={<><Button disabled={switching} onClick={cancelSwitch}>{t(switchUncertain ? "common.close" : "common.cancel")}</Button><Button disabled={switching} busy={switching} onClick={() => void confirmSwitch()}>{t("chat-modelpanel.switch_confirm")}</Button></>}>
-      <p>{t("chat-modelpanel.switch_explanation", { name: providers.find((p) => p.id === switchPick?.launcher)?.name ?? switchPick?.launcher ?? "" })}</p>
+      <p>
+        {crossMachineSwitch
+          ? t("chat-modelpanel.switch_computer_explanation", { name: switchDisplayName, computer: targetMachineName })
+          : t("chat-modelpanel.switch_explanation", { name: switchDisplayName })}
+      </p>
+      {canChooseMachine && (
+        <div className="mt-3 flex items-center justify-between gap-2 text-sm">
+          <label htmlFor="assistant-switch-computer" className="shrink-0 text-ink-2">{t("chat-modelpanel.switch_computer")}</label>
+          <select
+            id="assistant-switch-computer"
+            data-testid="switch-computer-select"
+            disabled={switching}
+            value={targetMachineId}
+            onChange={(e) => {
+              setTargetMachineId(e.target.value);
+              switchRequest.current = null;
+              setSwitchError("");
+              setSwitchUncertain(false);
+            }}
+            className="min-w-0 flex-1 rounded border border-line bg-surface px-2.5 py-1.5 text-sm text-ink"
+          >
+            {eligibleMachines.map((m) => (
+              <option key={m.id} value={m.id} disabled={!m.online && m.id !== chat.session?.machine_id}>
+                {machineOptionLabel(m)}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
       {switchError && <p role="alert" className="text-red">{switchError}</p>}
     </Dialog>
   </> );

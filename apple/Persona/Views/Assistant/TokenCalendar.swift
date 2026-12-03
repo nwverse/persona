@@ -126,6 +126,8 @@ nonisolated struct TokenCalendarLayout: Equatable, Sendable {
 
     private(set) var days: UsageDays?
     private(set) var hours: UsageHours?
+    /// Today's, the last 3 and the last 7 days' tokens by project (#16530); nil from a hub without them (no section).
+    private(set) var projects: UsageProjects?
     /// The page's read failed and it has nothing to show.
     private(set) var failed = false
     @ObservationIgnored private let api: () -> APIClient?
@@ -159,16 +161,30 @@ nonisolated struct TokenCalendarLayout: Equatable, Sendable {
             if hours == nil { failed = true }
         }
     }
+
+    /// The projects; a failed read keeps what was there, and an older hub's 404 leaves none (the section is not shown).
+    func loadProjects() async {
+        guard let api = api() else { return }
+        if let fresh = try? await api.usageProjects(), !fresh.ranges.isEmpty, fresh != projects { projects = fresh }
+    }
 }
 
 // MARK: - Words
 
-/// The calendar's sentences and numbers, in the language's own short numbers (`TokenFormat.short`).
+/// The calendar's sentences and numbers; token counts in K / M / B in every language (`TokenFormat.count`).
 nonisolated enum TokenCalendarText {
     static func day(_ date: String, locale: Locale = .autoupdatingCurrent) -> String {
         let cal = TokenCalendarLayout.calendar(locale: locale)
         guard let d = TokenCalendarLayout.date(date, cal) else { return date }
         return d.formatted(Date.FormatStyle(locale: locale, calendar: cal, timeZone: .gmt).month(.abbreviated).day().weekday(.abbreviated))
+    }
+
+    /// A day said briefly, for a chart's axis: its month and day in numbers ("11/23" in English; in Chinese the same
+    /// numbers, each followed by its month or day sign).
+    static func shortDay(_ date: String, locale: Locale = .autoupdatingCurrent) -> String {
+        let cal = TokenCalendarLayout.calendar(locale: locale)
+        guard let d = TokenCalendarLayout.date(date, cal) else { return date }
+        return d.formatted(Date.FormatStyle(locale: locale, calendar: cal, timeZone: .gmt).month(.defaultDigits).day())
     }
 
     /// An hour on the clock in the language's way (12 AM in English; the hour and its sign in Chinese and Japanese).
@@ -178,10 +194,10 @@ nonisolated enum TokenCalendarText {
         return d.formatted(Date.FormatStyle(locale: locale, calendar: cal, timeZone: .gmt).hour())
     }
 
-    /// "Input 3.51M · Output 24.6M · Cache Write 181M · Cache Read 5.64B", in the language's short numbers.
+    /// "Input 3.51M · Output 24.6M · Cache Write 181M · Cache Read 5.64B".
     static func kinds(_ t: UsageTokens) -> String {
         [UsageKind.input, .output, .cacheWrite, .cacheRead]
-            .map { "\($0.title) \(TokenFormat.short(t.value($0)))" }
+            .map { "\($0.title) \(TokenFormat.count(t.value($0)))" }
             .joined(separator: " · ")
     }
 }
@@ -267,7 +283,7 @@ struct UsageCalendar: View {
     private var accessibilityValue: String {
         let date = picked ?? days.last?.date
         guard let date, let day = days.first(where: { $0.date == date }) else { return "" }
-        return String(localized: "\(TokenCalendarText.day(date)): \(TokenFormat.short(day.tokens.total)) tokens",
+        return String(localized: "\(TokenCalendarText.day(date)): \(TokenFormat.count(day.tokens.total)) tokens",
                       comment: "The token calendar's day read aloud: its date and tokens")
     }
 }
@@ -322,13 +338,13 @@ struct TokenDayLine: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xxs) {
             if let picked, let day = days.days.first(where: { $0.date == picked }) {
-                Text("\(Text(TokenCalendarText.day(picked)).font(Theme.Font.secondaryStrong)) · \(Text(TokenFormat.short(day.tokens.total)).font(Theme.Font.secondaryStrong)) tokens",
+                Text("\(Text(TokenCalendarText.day(picked)).font(Theme.Font.secondaryStrong)) · \(Text(TokenFormat.count(day.tokens.total)).font(Theme.Font.secondaryStrong)) tokens",
                      comment: "The token calendar's picked day: its date and its tokens, as in Nov 16 · 5.85B tokens")
                 Text(TokenCalendarText.kinds(day.tokens))
                     .font(Theme.Font.label)
                     .foregroundStyle(.secondary)
             } else {
-                Text("Today \(Text(TokenFormat.short(days.last(1).total)).font(Theme.Font.secondaryStrong).foregroundStyle(Color.primary)) tokens · Last 30 days \(Text(TokenFormat.short(days.last(30).total)).font(Theme.Font.secondaryStrong).foregroundStyle(Color.primary))",
+                Text("Today \(Text(TokenFormat.count(days.last(1).total)).font(Theme.Font.secondaryStrong).foregroundStyle(Color.primary)) tokens · Last 30 days \(Text(TokenFormat.count(days.last(30).total)).font(Theme.Font.secondaryStrong).foregroundStyle(Color.primary))",
                      comment: "The token calendar's line: today's tokens and the last 30 days', as in Today 3.2B tokens · Last 30 days 56.7B")
             }
         }
@@ -341,10 +357,13 @@ struct TokenDayLine: View {
 
 // MARK: - Page
 
-/// The card's page: today, the last 7 and 30 days; the calendar with its key; the last 7 days by the hour; by computer,
-/// by agent (an older hub sends no agents: no section) and by kind.
+/// The card's page: today, the last 7 and 30 days; by project (#16530, TokenProjects.swift; none from an older hub);
+/// the calendar with its key; the last 7 days by the hour; by computer, by agent (an older hub sends no agents: no
+/// section) and by kind.
 struct TokenUsagePage: View {
     @State private var usage = TokenUsageModel()
+    /// By project's range: the last 7 days, as the page's other sections; a project's page shares it.
+    @State private var projectRange = 2
     @State private var pickedDay: String?
     @State private var pickedHour: HeatGrid.Cell?
 
@@ -353,6 +372,9 @@ struct TokenUsagePage: View {
             VStack(alignment: .leading, spacing: Theme.Space.l) {
                 if let days = usage.days {
                     totals(days)
+                    if let projects = usage.projects {
+                        UsageProjectsSection(projects: projects, range: $projectRange)
+                    }
                     section(String(localized: "Each Day", comment: "Token usage page: the calendar's heading")) {
                         VStack(alignment: .leading, spacing: Theme.Space.m) {
                             // Today's and the 30 days' totals are the page's first row: here only a picked day's own.
@@ -400,7 +422,8 @@ struct TokenUsagePage: View {
         .tabActiveTask {
             async let d: Void = usage.loadDays(TokenUsageModel.yearDays)
             async let h: Void = usage.loadHours()
-            _ = await (d, h)
+            async let p: Void = usage.loadProjects()
+            _ = await (d, h, p)
         }
     }
 
@@ -416,7 +439,7 @@ struct TokenUsagePage: View {
     private func stat(_ title: String, _ n: Int64) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.xxs) {
             Text(title).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
-            Text(TokenFormat.short(n)).font(Theme.Font.title.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.7)
+            Text(TokenFormat.count(n)).font(Theme.Font.title.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.7)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
@@ -439,7 +462,7 @@ struct TokenUsagePage: View {
                     Text(m.name.isEmpty ? String(localized: "Removed Computer") : m.name)
                         .font(Theme.Font.body).lineLimit(1)
                     MeterBar(fraction: top > 0 ? Double(m.tokens.total) / top : 0, color: Theme.accent)
-                    Text(TokenFormat.short(m.tokens.total))
+                    Text(TokenFormat.count(m.tokens.total))
                         .font(Theme.Font.secondary.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
                         .gridColumnAlignment(.trailing)
                 }
@@ -467,7 +490,7 @@ struct TokenUsagePage: View {
                     }
                     .layoutPriority(1) // at large text sizes the bar gives way before the name does
                     MeterBar(fraction: top > 0 ? Double(a.tokens.total) / top : 0, color: Theme.accent)
-                    Text(TokenFormat.short(a.tokens.total))
+                    Text(TokenFormat.count(a.tokens.total))
                         .font(Theme.Font.secondary.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
                         .gridColumnAlignment(.trailing)
                 }
@@ -487,7 +510,7 @@ struct TokenUsagePage: View {
                     Circle().fill(UsageColor.of(k)).scaledFrame(width: Theme.Size.dotS, height: Theme.Size.dotS)
                     Text(k.title).font(Theme.Font.body)
                     Spacer(minLength: Theme.Space.s)
-                    Text(TokenFormat.short(total.value(k))).font(Theme.Font.secondary.monospacedDigit()).foregroundStyle(.secondary)
+                    Text(TokenFormat.count(total.value(k))).font(Theme.Font.secondary.monospacedDigit()).foregroundStyle(.secondary)
                     Text((Double(total.value(k)) / all).formatted(.percent.precision(.significantDigits(1...3))))
                         .font(Theme.Font.secondary.monospacedDigit()).foregroundStyle(.secondary)
                 }
@@ -582,7 +605,7 @@ struct UsageHourGrid: View {
                     .accessibilityHidden(true)
                 }
             }
-            HeatLegend(low: "0", high: TokenFormat.short(layout.max))
+            HeatLegend(low: "0", high: TokenFormat.count(layout.max))
                 .frame(maxWidth: .infinity, alignment: .trailing)
             Text("Each square is an hour in your time zone, shaded by where it ranks among the week's hours.")
                 .font(Theme.Font.label)
@@ -594,7 +617,7 @@ struct UsageHourGrid: View {
     @ViewBuilder private var pickedLine: some View {
         if let picked, layout.tokens.indices.contains(picked.column), layout.tokens[picked.column].indices.contains(picked.row) {
             let t = layout.tokens[picked.column][picked.row]
-            Text("\(layout.rowNames[picked.row]) \(TokenCalendarText.hour(picked.column)) · \(TokenFormat.short(t.total)) tokens",
+            Text("\(layout.rowNames[picked.row]) \(TokenCalendarText.hour(picked.column)) · \(TokenFormat.count(t.total)) tokens",
                  comment: "The hour grid's picked hour: its day, hour and tokens, as in Mon, Nov 16 2 PM · 520M tokens")
                 .font(Theme.Font.secondary.monospacedDigit())
                 .lineLimit(1)

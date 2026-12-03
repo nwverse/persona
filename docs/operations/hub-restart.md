@@ -258,7 +258,7 @@ A manager that is not the hub's child keeps running when the hub stops: one made
   - Items are kept while the hub is not connected, and while older items still wait, so nothing overtakes them.
   - A push or update whose sending got no answer from the hub is kept too: the bus dropped, the call timed out, or the write failed. It may have arrived.
 - **Bounds.** Each kind is bounded on its own, so live updates never crowd out pushes: at most 1000 pushes and 200 updates, oldest out first.
-  - A push older than 24 hours is no news any more.
+  - A push older than 24 hours is no news any more. Source sync alerts also expire when their outage clears or the source is turned off. The manager checks current health before handing them to the hub.
   - A live update older than 10 minutes goes too. Apps of a hub that was away longer start a new event stream and load everything again ("Event resume"), and an old update would only take them back.
 - **What is not kept.** What the hub shows of the manager is reported whole on every connection anyway: the snapshot, the machines' sessions, the cards, the Live Activity.
 - **Handing over.** On every connection the manager first reports its state, its extensions (once they started, at most a minute) and its cards: a card's push needs the card, and an extension's update the extension. Only then does it send the outbox, oldest first, in batches (100 items, 4 MiB), with `manager.outbox {items:[{id, at, notification | message}]}` → `{done:[id…]}`, and it forgets what the hub took.
@@ -282,6 +282,10 @@ Unchanged: Docker deployment (`deploy/docker/`, no `LISTEN_FDS`, still listens i
 
 After blue-green switching ("Blue-green switching" above):
 
+- A successful `personad hub switch` checks the resident node service under the same state root. When the running
+  executable and the verified installed executable have different inodes, it sends one SIGHUP to the main process.
+  The node finishes active work before handing over its listener. `--hub-only` skips that request. An automatic Hub
+  update makes the same check after confirmation when automatic node updates are enabled.
 - Before replacing the hub binary, deploy.sh saves the old one as `personad.prev` (and `persona-hub.prev`, `persona-manager.prev` for the two programs it puts beside it).
 - When the unit has not changed and the hub is running, `hub-systemd.sh` first runs `personad hub switch --binary <personad> --prev …` (the program it means, not the default):
   - Exit code 0: switch complete, restart nothing;

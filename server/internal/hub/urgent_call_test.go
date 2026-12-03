@@ -66,16 +66,17 @@ func relayGrant(t *testing.T, srv *httptest.Server, token, topic string) string 
 
 var testRing = assistantwire.CallRing{ID: "call_7f3a", Title: "登录失败率 18%", ConversationID: "conv_1", Attempt: 1}
 
-// TestRingCallThroughRelay: a ring goes to the phone's PushKit token as a voip push that carries only the sealed
-// matter; the phone opens the call's id, title, manager and conversation from it.
+// TestRingCallThroughRelay: the manager rings over the bus. The push to the phone's PushKit token carries the
+// call's id, title, manager and conversation sealed for the phone.
 func TestRingCallThroughRelay(t *testing.T) {
 	h, f, priv, _ := callHub(t, true)
 	if route, _ := h.push.callRouteOfID("phone"); route.Route != pushRelay {
 		t.Fatalf("call route %+v", route)
 	}
-	res := h.push.ringCall(context.Background(), "assistant", testRing)
-	if res.Devices != 1 || res.Reason != "" {
-		t.Fatalf("ring %+v", res)
+	a := connectAssistant(t, h)
+	res, err := a.bh.CallRing(t.Context(), testRing)
+	if err != nil || res.Devices != 1 || res.Reason != "" {
+		t.Fatalf("ring %+v, %v", res, err)
 	}
 	r := f.wait(t, 1)[0]
 	if r.PushType != "voip" || r.Token != callVoIPToken || r.Topic != "app.example.voip" || r.Priority != "10" {
@@ -94,8 +95,27 @@ func TestRingCallThroughRelay(t *testing.T) {
 	if call["id"] != "call_7f3a" || call["title"] != "登录失败率 18%" || call["manager"] != "assistant" || call["conversation_id"] != "conv_1" || call["attempt"] != 1.0 {
 		t.Fatalf("opened %v", p)
 	}
+	if _, ok := call["kind"]; ok {
+		t.Fatalf("an urgent call names no kind, as before #19127: %v", call)
+	}
 	if p["iat"] == nil || p["hub_id"] != h.hubID() {
 		t.Fatalf("opened %v", p)
+	}
+}
+
+// TestRingCallSaysItsKind: a review meeting's ring tells the phone it is one (#19127), so the phone names the call before
+// it reads it.
+func TestRingCallSaysItsKind(t *testing.T) {
+	h, f, priv, _ := callHub(t, true)
+	a := connectAssistant(t, h)
+	ring := testRing
+	ring.Kind = assistantwire.UrgentCallKindReview
+	if res, err := a.bh.CallRing(t.Context(), ring); err != nil || res.Devices != 1 {
+		t.Fatalf("ring %+v, %v", res, err)
+	}
+	call, _ := opened(t, priv, f.wait(t, 1)[0])["urgent_call"].(map[string]any)
+	if call["kind"] != "review" || call["id"] != "call_7f3a" {
+		t.Fatalf("opened %v", call)
 	}
 }
 

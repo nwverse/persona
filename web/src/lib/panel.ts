@@ -65,12 +65,12 @@ export type Panel =
   | { kind: "git"; mid: string; sid: string; cwd: string; at?: GitSpot }
   /** Reviewing the session's changes (#151): `scope` to open at, `at` a comment's file and line to go to, or a changed
    *  file to scroll to (`path` from the repository's root, or a full path inside it; no `line`). */
-  | { kind: "review"; mid: string; sid: string; cwd: string; scope?: "uncommitted" | "branch" | "commit"; at?: ReviewSpot }
+  | { kind: "review"; mid: string; sid: string; cwd: string; scope?: "uncommitted" | "branch" | "commit" | "turn"; base?: string; target?: string; live?: boolean; at?: ReviewSpot }
   /** The transcript's own edits, by exchange or session: `turn` scopes the exchange and `at` selects a file / call. */
   | { kind: "changes"; mid: string; sid: string; turn?: string; at?: { path: string; call?: string } }
   /** `sid`: the session whose message box takes the comments made in it (else the one last used). `readOnly`: suppress
    *  edit and Show-in-Files write entries (for read-only archive views such as disabled Health data). */
-  | { kind: "file"; mid: string; path: string; cwd?: string; line?: number; to?: number; sid?: string; readOnly?: boolean }
+  | { kind: "file"; mid: string; path: string; cwd?: string; line?: number; to?: number; sid?: string; readOnly?: boolean; navigationId?: string }
   /** `manager`: the chat's it was opened from, which reads it (none: the default's). */
   | { kind: "link"; url: string; title?: string; manager?: string }
   /** A task of a conversation, opened from it while Agents open in the side panel (lib/agent-open.ts, #5424): its
@@ -98,7 +98,12 @@ export type Panel =
   | { kind: "subagent"; mid: string; sid: string; parentMid?: string; parentSid?: string; call?: string; from?: "overview" | "card" | "link" }
   /** The session's dev server in a headless browser on its computer (docs/web/preview.md); `port` / `path`: the one to
    *  show (a localhost link of a reply), else the one shown last or the first running one. */
-  | { kind: "preview"; mid: string; sid: string; cwd: string; port?: number; path?: string };
+  | { kind: "preview"; mid: string; sid: string; cwd: string; port?: number; path?: string }
+  /** Subscription quota limits and unconnected providers (#19348): stays open across navigation like a link panel. */
+  | { kind: "usage" }
+  /** An Inbox chat item's conversation (views/inbox/chat-panel.ts): the item page hands the chat over by its item key
+   *  (lib/inbox.ts itemKey) and the panel draws it, beside the item instead of under it (the owner, 2026-12-01). */
+  | { kind: "inbox-chat"; key: string };
 
 /** Files and Git state belongs to a directory even when that workspace has no Agent/session ID. */
 export function directoryPanelKey(panel: { mid: string; sid: string; cwd: string }): string {
@@ -167,6 +172,10 @@ function panelTargetKey(p: Panel): string {
       return `task:${p.todo}`;
     case "conversation-tasks":
       return `conversation-tasks:${p.manager}:${p.mid}/${p.sid}`;
+    case "usage":
+      return "usage";
+    case "inbox-chat":
+      return `inbox-chat:${p.key}`;
   }
 }
 
@@ -251,10 +260,13 @@ export function panelOpener(): Element | null {
   return opener;
 }
 
-/** Toggle a session panel from a header button: the same kind for the same session closes it; another replaces it. */
+/** Toggle a side panel from a trigger button: the same kind (and session, for session panels) closes it; another replaces it. */
 export function togglePanel(p: Panel) {
   const c = current;
-  const sameKind = c && c.kind === p.kind && "mid" in c && "mid" in p && c.mid === p.mid && ("sid" in c && "sid" in p ? c.sid === p.sid : true);
+  const sameKind = c && c.kind === p.kind && (
+    c.kind === "usage"
+    || ("mid" in c && "mid" in p && c.mid === p.mid && ("sid" in c && "sid" in p ? c.sid === p.sid : true))
+  );
   openPanel(sameKind ? null : p, { push: false });
 }
 

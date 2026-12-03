@@ -105,7 +105,7 @@ class AgentCreationServiceTest {
                 """{"name":"odd","agent":"paseo","permission_modes":"default"},{"name":"claude"}]}"""))
             val launchers = service.launchers("computer")
             assertEquals(listOf("grok", "kimi", "odd", "claude"), launchers.map { it.name })
-            assertEquals(listOf("Grok", "kimi", "odd", "claude"), launchers.map { it.title })
+            assertEquals(listOf("Grok", "kimi", "odd", "Claude Code"), launchers.map { it.title })
             assertEquals(listOf(listOf("default", "bypassPermissions"), listOf("default"), null, null), launchers.map { it.permissionModes })
             assertEquals(listOf("paseo", "paseo", "paseo", "claude"), launchers.map { it.agentType })
         }
@@ -237,11 +237,18 @@ class AgentCreationServiceTest {
                 assertTrue(error, runCatching { service.workspaceCatalog("computer") }.isFailure)
             }
             server.enqueue(MockResponse().setBody("""{"workspaces":[],"errors":[{"machine_id":"computer","source":" ","error":"Offline"}]}"""))
-            assertFalse(service.workspaceCatalog("computer").complete)
+            val unscoped = service.workspaceCatalog("computer")
+            assertFalse(unscoped.complete)
+            assertTrue(unscoped.unscopedFailure)
             for (error in listOf("""{"machine_id":"other","error":"Offline"}""", """{"machine_id":"computer","source":"orca","error":"Offline"}""")) {
                 server.enqueue(MockResponse().setBody("""{"workspaces":[],"errors":[$error]}"""))
                 assertTrue(service.workspaceCatalog("computer").complete)
             }
+            server.enqueue(MockResponse().setBody("""{"workspaces":[],"errors":[{"machine_id":"computer","source":"herdr","error":"Offline"}]}"""))
+            val herdrPartial = service.workspaceCatalog("computer")
+            assertTrue(herdrPartial.complete)
+            assertEquals(setOf("herdr"), herdrPartial.failedSources)
+            assertFalse(herdrPartial.unscopedFailure)
         }
     }
 
@@ -298,6 +305,21 @@ class AgentCreationServiceTest {
             // launchers() is the same list
             server.enqueue(MockResponse().setBody("""{"launchers":[{"name":"claude"}],"unavailable":[{"name":"deepseek","code":"launcher_own_service"}]}"""))
             assertEquals(listOf(AgentLauncher("claude")), service.launchers("computer"))
+        }
+    }
+
+    /** A start in another engine of the computer's set asks for that host's list (#19313); the default's names none. */
+    @Test fun anEngineHostsListNamesTheHost() = runBlocking {
+        MockWebServer().use { server ->
+            val service = HttpAgentCreationService("hub/pairing", server.url("/").toString(), "test-token", OkHttpClient())
+            server.enqueue(MockResponse().setBody("""{"launchers":[{"name":"claude-sub","source":"paseo"}],"host":"paseo","host_runtime":true}"""))
+            assertEquals(listOf("claude-sub"), service.launcherList("computer", "paseo").launchers.map { it.name })
+            assertEquals("/api/v1/machines/computer/launchers?host=paseo", server.takeRequest().path)
+            for (none in listOf(null, "")) {
+                server.enqueue(MockResponse().setBody("""{"launchers":[{"name":"claude"}]}"""))
+                service.launcherList("computer", none)
+                assertEquals("/api/v1/machines/computer/launchers", server.takeRequest().path)
+            }
         }
     }
 

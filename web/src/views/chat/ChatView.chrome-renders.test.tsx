@@ -2,6 +2,7 @@
 // Each item pushed to the open conversation renders ChatView again (its transcript changed). The header and the composer
 // around it did not change, so they stay put: counted through a leaf each one draws (the header's "Session info" dialog,
 // the composer's context chips, the composer's permission picker).
+import { openAgentMore } from "../../test/agent-menu";
 import { act, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
@@ -56,7 +57,8 @@ vi.mock("./chat-actions", async (load) => {
 vi.mock("../../lib/panel", async (load) => ({ ...(await load<typeof import("../../lib/panel")>()), usePanel: () => null }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }) }));
 
-import { applyCompleteSessions, applyMachine, getState, refreshTodos, reset, type ItemsEvent } from "../../lib/store";
+import { applyCompleteSessions, applyMachine, getSession, getState, refreshTodos, reset, type ItemsEvent } from "../../lib/store";
+import { runtimeAgents, SESSIONS_LOOKUP_FEATURE } from "../../lib/runtime-list";
 import { whenComposer } from "../../lib/links";
 import { closePanel, getPanel, openPanel } from "../../lib/panel";
 import { currentPlatform } from "../../lib/shortcuts";
@@ -92,7 +94,7 @@ const waitForUpdateNotice = (label: string) => vi.waitFor(async () => {
 let host: HTMLDivElement;
 let root: Root;
 let opened = "";
-let fetcher: ReturnType<typeof vi.fn>;
+let fetcher: ReturnType<typeof vi.fn<(url: string, init?: RequestInit) => Promise<Response>>>;
 // An agent's header loads its compare menu lazily (ChatView: import("../../lib/compare-runs")) and finished replies
 // load their bar lazily (MessageActions: import("./ReplyBar")), each drawing again when it arrives. Loaded here first,
 // neither arrives mid-test under a full parallel run and counts as a render caused by pushes or turn transitions.
@@ -151,12 +153,12 @@ it("shows and answers the linked task's current decision above the Agent compose
     id: "task1", title: "Release checks", created_at: round, updated_at: round,
     agents: [{ machine_id: "mac", session_id: "s1", linked_at: round }],
     ask: { outcome: "decide", asked_at: round, verdict: "Needs your decision", question: "How should the release proceed?",
-      recommend: "Try a staged rollout", options: [{ label: "Try a staged rollout" }, { label: "Wait for verification" }] },
+      recommend: "Try a staged rollout", options: [{ label: "Try a staged rollout", leads_to: "" }, { label: "Wait for verification", leads_to: "" }] },
   };
   let todos: Todo[] = [{ ...task, id: "task2", ask: { ...task.ask!, question: "A different task's decision" } }];
   const fallback = fetcher.getMockImplementation() as typeof fetch;
   fetcher.mockImplementation(async (url: string, init?: RequestInit) => {
-    const path = String(url);
+    const path = new URL(String(url), location.origin).pathname; // the list read carries closed_limit (#16680)
     if (path.endsWith("/todos/task1/accept") && init?.method === "POST") {
       todos = [{ ...task, ask: undefined }];
       return Response.json({});
@@ -197,7 +199,7 @@ it("a completed task remains a labelled, clickable owner, not a prompt to link i
     }));
     act(() => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-chatview.more_actions")}"]`)!.click());
     await settle();
-    const menu = document.querySelector('[role="menu"]')!;
+    const menu = openAgentMore();
     const label = t("chat-chatview.todo_completed_label", { title: "Completed example task" });
     expect(menu.textContent).toContain(label);
     expect(menu.textContent).not.toContain(t("chat-chatview.link_todo"));
@@ -208,6 +210,44 @@ it("a completed task remains a labelled, clickable owner, not a prompt to link i
   } finally {
     navigate.mockRestore();
   }
+});
+
+it.each([false, true])("a closed task has a persistent ownership banner and keeps its composer (cancelled: %s)", async (cancelled) => {
+  await open(<ChatView mid="mac" sid="s1" inPage />, row({
+    status: "idle", state: "idle", completed_todo: { id: "done-task", title: "Disposable task", cancelled },
+  }));
+  await act(async () => { await vi.dynamicImportSettled(); });
+  const notice = host.querySelector("[data-completed-todo]")!;
+  expect(notice.textContent).toContain(t(cancelled ? "chat-closed.cancelled" : "chat-closed.completed"));
+  expect(notice.textContent).toContain("Disposable task");
+  expect(notice.textContent).toContain(t("chat-closed.continue"));
+  expect(notice.closest("[data-chat-scroll]")).toBeNull();
+  expect(notice.querySelector("a")?.getAttribute("href")).toBe("/todos?id=done-task");
+  expect(host.querySelector("textarea")).not.toBeNull();
+  expect(host.querySelector("[data-stopped-agent]")).toBeNull();
+});
+
+it("active task ownership suppresses a stale completed association", async () => {
+  await open(<ChatView mid="mac" sid="s1" inPage />, row({
+    todo: { id: "active", title: "Current task" },
+    completed_todo: { id: "done-task", title: "Old task", cancelled: true },
+  }));
+  expect(host.querySelector("[data-completed-todo]")).toBeNull();
+});
+
+it("a stopped closed-task session says why and does not promise it can receive messages", async () => {
+  const reason = "Stopped because its to-do was closed. Resume from the terminal to continue.";
+  act(() => applyCompleteSessions([row({
+    status: "offline", state: "offline", read_only_reason: reason,
+    capabilities: { read: true, terminal: true },
+    completed_todo: { id: "done-task", title: "Disposable task", cancelled: true },
+  })]));
+  act(() => root.render(<ChatView mid="mac" sid="s1" inPage />));
+  await act(async () => { await vi.dynamicImportSettled(); });
+  for (let i = 0; i < 6; i++) await settle();
+  expect(host.querySelector("[data-stopped-agent]")?.textContent).toContain(reason);
+  expect(host.querySelector("[data-completed-todo]")?.textContent).not.toContain(t("chat-closed.continue"));
+  expect(host.querySelector("textarea")).toBeNull();
 });
 
 // Rename…, Rename space… and Delete… open dialogs from a chunk of their own (#10382): the ⋯ menu starts it as it opens, so
@@ -380,7 +420,18 @@ it("follows the conversation owner's computer update and pending restart without
   expect(updateNotice()).toBeNull();
   expect(renders).toEqual({ info: 0, chips: 0, modes: 0 });
 
-  for (const phase of ["waiting_idle", "transferring", "restarting", "confirming"] as const) {
+  for (const phase of ["waiting_idle", "transferring"] as const) {
+    await update(phase);
+    await waitForUpdateNotice(t(`chat-assistantupdate.${phase}`));
+    expect(updateNotice()?.getAttribute("role")).toBe("status");
+    expect(updateNotice()?.textContent).toContain(t("chat-assistantupdate.reconnect"));
+  }
+  await update("draining");
+  await waitForUpdateNotice(t("chat-assistantupdate.draining"));
+  expect(updateNotice()?.getAttribute("role")).toBe("status");
+  expect(updateNotice()?.textContent).toContain(t("chat-assistantupdate.restart_when_idle"));
+  expect(updateNotice()?.textContent).not.toContain(t("chat-assistantupdate.reconnect"));
+  for (const phase of ["restarting", "confirming"] as const) {
     await update(phase);
     await waitForUpdateNotice(t(`chat-assistantupdate.${phase}`));
     expect(updateNotice()?.getAttribute("role")).toBe("status");
@@ -437,6 +488,20 @@ it("a Persona conversation that is not the main one has the model pill too, as t
 it("an Agent's session has its own model pill", async () => {
   await open(<ChatView mid="mac" sid="s1" inPage />);
   expect(host.querySelector("[data-model-pill]")).not.toBeNull();
+});
+
+it("a missing Agent session mounts neither model nor permission selectors", async () => {
+  getState().features = [SESSIONS_LOOKUP_FEATURE];
+  getState().conn = "online";
+  fetcher.mockImplementation((url: string) => Promise.resolve(new Response(JSON.stringify(
+    String(url).includes("/sessions?") ? { sessions: [], remove: [], has_more: false, revision: "r", total: 0 } :
+      String(url).includes("/items") ? { items: [], to_seq: 0 } : String(url).endsWith("/managers") ? currentRoster() ?? {} : {},
+  ), { status: 200, headers: { "Content-Type": "application/json" } })));
+  await act(async () => root.render(<ChatView mid="mac" sid="missing" inPage />));
+  await vi.waitFor(() => expect(host.querySelector("textarea")?.placeholder).toBe(t("chat-chatview.session_gone_placeholder")));
+  expect(host.querySelector("[data-model-pill]")).toBeNull();
+  expect(host.querySelector('[data-testid="permission-picker"]')).toBeNull();
+  expect(fetcher.mock.calls.filter(([url]) => String(url).includes("/models"))).toEqual([]);
 });
 
 it("the top bar is one line (#5421): a Persona conversation's has no subtitle", async () => {
@@ -519,6 +584,38 @@ it("/workflows opens the Background tasks panel at the latest run instead of goi
   expect(posted("/sessions/mac/s1/messages")).toHaveLength(0);
   expect(getPanel()).toEqual({ kind: "background", mid: "mac", sid: "s1", run: "new" });
   act(() => openPanel(null));
+});
+
+it.each(["list", "lookup"])("does not interrupt from an open Agent header after the %s revokes permission", async (source) => {
+  const shown = row({ capabilities: { read: true, send: true, interrupt: true }, updated_at: "2026-01-01T00:00:00.123000000Z" });
+  const revoked = { ...shown, capabilities: { ...shown.capabilities, interrupt: false }, updated_at: "2026-01-01T00:00:00.123000001Z" };
+  let exact = shown;
+  const page = (session: Session) => Response.json({ sessions: [session], revision: "2", has_more: false, total: 1, remove: [] });
+  const fallback = fetcher.getMockImplementation()!;
+  fetcher.mockImplementation((url: string, init?: RequestInit) => {
+    if (url.includes("/sessions?") && url.includes("session_id=s1")) return Promise.resolve(page(exact));
+    if (url.includes("/sessions?agents_only=1")) return Promise.resolve(page({ ...revoked, waiting: false }));
+    return fallback(url, init);
+  });
+  if (source === "lookup") applyCompleteSessions([shown], [], { features: [SESSIONS_LOOKUP_FEATURE] });
+  await open(<ChatView mid="mac" sid="s1" inPage />, shown);
+  act(() => host.querySelector<HTMLButtonElement>(`button[aria-label="${t("chat-chatview.more_actions")}"]`)!.click());
+  const stop = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((r) => r.textContent?.includes(t("chat-chatview.interrupt")))!;
+  expect(stop).toBeDefined();
+  if (source === "list") {
+    await act(async () => { await runtimeAgents.load(); });
+    expect(runtimeAgents.getSnapshot().rows[0].capabilities?.interrupt).toBe(false);
+  } else {
+    exact = revoked;
+  }
+  expect(getSession("mac", "s1")?.capabilities?.interrupt).toBe(true);
+  const reads = () => fetcher.mock.calls.filter(([url]) => String(url).includes("session_id=s1")).length;
+  const before = reads();
+  await act(async () => stop.click());
+  await settle();
+  if (source === "lookup") await vi.waitFor(() => expect(reads()).toBe(before + 1), { timeout: 5_000 });
+  await settle();
+  expect(posted("/sessions/mac/s1/interrupt")).toHaveLength(0);
 });
 
 it("after the pushes, sending and stopping still go out", async () => {
@@ -692,4 +789,57 @@ it("a stop the hub lost track of is not reported as done, and can be pressed aga
   });
   expect(posted("/sessions/mac/s1/interrupt")).toHaveLength(1);
   expect(host.querySelector(`button[aria-label="${t("chat-composer.interrupt")}"]`)).toBeTruthy();
+});
+
+it("does not interrupt a working turn or close TitleEditor when Escape cancels an IME composition", async () => {
+  await open(<ChatView mid="mac" sid="s1" inPage />);
+  // Open TitleEditor via double-click on the chat title.
+  act(() => {
+    host.querySelector<HTMLElement>("h1[data-chat-title]")!.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+  });
+  const titleInput = host.querySelector<HTMLInputElement>("input[data-chat-title-input]");
+  expect(titleInput).toBeTruthy();
+
+  // 1. IME Escape (isComposing: true) inside TitleEditor bubbles to window: must neither close TitleEditor nor interrupt.
+  await act(async () => {
+    titleInput!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", isComposing: true, bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 0));
+  });
+  expect(host.querySelector("input[data-chat-title-input]")).toBeTruthy();
+  expect(posted("/sessions/mac/s1/interrupt")).toHaveLength(0);
+
+  // 2. Safari IME Escape (keyCode: 229) inside TitleEditor must neither close TitleEditor nor interrupt.
+  const safariTitle = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+  Object.defineProperty(safariTitle, "keyCode", { value: 229 });
+  await act(async () => {
+    titleInput!.dispatchEvent(safariTitle);
+    await new Promise((r) => setTimeout(r, 0));
+  });
+  expect(host.querySelector("input[data-chat-title-input]")).toBeTruthy();
+  expect(posted("/sessions/mac/s1/interrupt")).toHaveLength(0);
+
+  // 3. Normal Escape closes TitleEditor without interrupting.
+  await act(async () => {
+    titleInput!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 0));
+  });
+  expect(host.querySelector("input[data-chat-title-input]")).toBeNull();
+  expect(posted("/sessions/mac/s1/interrupt")).toHaveLength(0);
+
+  // 4. IME Escape (isComposing and Safari keyCode 229) on window while working must not interrupt.
+  const safariWindow = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+  Object.defineProperty(safariWindow, "keyCode", { value: 229 });
+  await act(async () => {
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", isComposing: true, bubbles: true, cancelable: true }));
+    document.body.dispatchEvent(safariWindow);
+    await new Promise((r) => setTimeout(r, 0));
+  });
+  expect(posted("/sessions/mac/s1/interrupt")).toHaveLength(0);
+
+  // 5. Real Escape while working still interrupts.
+  await act(async () => {
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 0));
+  });
+  expect(posted("/sessions/mac/s1/interrupt")).toHaveLength(1);
 });

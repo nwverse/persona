@@ -13,7 +13,7 @@ import (
 )
 
 func directoryStats(path, kind string) any {
-	return map[string]any{"stats": []map[string]string{{"path": path, "kind": kind}}}
+	return map[string]any{"stats": []map[string]any{{"path": path, "kind": kind, "missing_confirmed": kind == "missing"}}}
 }
 
 func statRequestPath(t *testing.T, raw json.RawMessage) string {

@@ -27,29 +27,33 @@ func bodyText(blob []byte) (string, error) {
 	if !bytes.HasPrefix(blob, typedMagic) {
 		return "", errNotTyped
 	}
-	at := bytes.Index(blob, stringClass)
-	if at < 0 {
-		return "", errNoString
+	search := blob[len(typedMagic):]
+	for {
+		at := bytes.Index(search, stringClass)
+		if at < 0 {
+			return "", errNoString
+		}
+		// The version and the superclass take a few bytes; the type comes right after them.
+		rest := search[at+len(stringClass):]
+		t := bytes.Index(rest[:min(len(rest), 16)], cStringType)
+		if t < 0 {
+			search = rest
+			continue
+		}
+		rest = rest[t+len(cStringType):]
+		n, rest, err := typedLength(rest)
+		if err != nil {
+			return "", err
+		}
+		if n > len(rest) {
+			return "", errBadLength
+		}
+		s := rest[:n]
+		if !utf8.Valid(s) {
+			return "", errNoString
+		}
+		return string(s), nil
 	}
-	// The version and the superclass take a few bytes; the type comes right after them.
-	rest := blob[at+len(stringClass):]
-	t := bytes.Index(rest[:min(len(rest), 16)], cStringType)
-	if t < 0 {
-		return "", errNoString
-	}
-	rest = rest[t+len(cStringType):]
-	n, rest, err := typedLength(rest)
-	if err != nil {
-		return "", err
-	}
-	if n > len(rest) {
-		return "", errBadLength
-	}
-	s := rest[:n]
-	if !utf8.Valid(s) {
-		return "", errNoString
-	}
-	return string(s), nil
 }
 
 // typedLength reads a typedstream integer used as a length: one byte below 0x80, or 0x81 and two bytes, or 0x82 and

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A planned stop (systemctl restart, a deploy, an update: SIGTERM) that the apps should not notice
@@ -21,7 +23,7 @@ func (h *Hub) beginStop() {
 	if h.stopping.Swap(true) {
 		return
 	}
-	b, _ := json.Marshal(map[string]any{"type": "hub_restarting", "back_in_ms": restartBackIn.Milliseconds()})
+	b, _ := json.Marshal(proto.NewHubRestartingEvent(restartBackIn))
 	h.mu.Lock()
 	clients := make([]*client, 0, len(h.clients))
 	for c := range h.clients {
@@ -46,6 +48,9 @@ func (h *Hub) beginStop() {
 	// own to its next process apart (internal/devices warm.go). A Store call already under way may finish after the
 	// deadline, but the stop caller does not wait for it and no new machine-entries write starts after it.
 	h.shutdown.step(h, "machine handover", func(ctx context.Context) error {
+		if h.upd != nil && h.upd.cutoverShutdown.Load() != nil {
+			ctx = withQuiesceHeld(ctx)
+		}
 		h.saveDevicesWarm(ctx)
 		h.saveMachineEntries(ctx) // and what each one has, each machine last seen as of now (machine_entries.go)
 		return nil

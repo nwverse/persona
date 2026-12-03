@@ -1,7 +1,7 @@
 // Package host is what the node needs from a terminal host — where the terminals run (herdr, later Orca): its panes,
 // reading their screens, typing into them, opening and closing them. What runs inside a pane (Claude Code, Codex,
 // a compatible CLI) is the agent; telling agents apart, finding their sessions and judging their state stay in the node, on top
-// of any host (docs/plans/plan-orca-support.md).
+// of any host (docs/integrations/engines.md "The host layer").
 //
 // A host implements Host; everything else is an optional capability the node finds with a type assertion.
 package host
@@ -9,7 +9,7 @@ package host
 import (
 	"context"
 	"errors"
-	"path/filepath"
+	"path"
 	"strings"
 	"time"
 )
@@ -85,6 +85,25 @@ type Watcher interface {
 // check: a draft and Claude's grey placeholder look the same without colors). A host without it keeps colors.
 type PlainScreen interface {
 	PlainScreen() bool
+}
+
+// Scrollbacker is a host whose "recent" read is the screen alone but which keeps a pane's earlier output apart from it
+// (Orca: terminal.read's output tail, and its log by cursor beyond that). The node pages what a client shows above
+// the screen from it (session.screen.before, session.screen "recent"); the node's own checks of a pane keep reading
+// its screen, which is what the pane shows.
+type Scrollbacker interface {
+	// Scrollback is up to lines (0: all it has) of the pane's output, oldest first, ending with what the program writes
+	// now; rows it redrew in place appear as they ended. None when nothing is above the screen (a program on the
+	// alternate screen). dropped: the pane wrote output older than the first line that is not available: the host let
+	// it go, or keeps it only in a form that does not line up with these lines.
+	Scrollback(ctx context.Context, pane PaneRef, lines int) (output []string, dropped bool, err error)
+}
+
+// QuickScreen is a host whose screen read is cheap enough to repeat several times a second while someone watches a
+// pane it cannot stream (Orca: one request on its local socket, answered from its own terminal emulator).
+// ScreenRefresh is the shortest gap a client should leave between reads then; a host without it is read once a second.
+type QuickScreen interface {
+	ScreenRefresh() time.Duration
 }
 
 // ScreenDriver is a host that may not drive its panes' terminals at all: when CanDriveScreen is false, Read, SendText
@@ -183,6 +202,28 @@ type Controller interface {
 	// Control takes the pane's terminal at cols × rows, streaming frames to fn. ErrAttachBusy (errors.Is) when another
 	// client holds it and takeover is false.
 	Control(ctx context.Context, pane PaneRef, cols, rows int, takeover bool, fn func(Frame)) (Control, error)
+}
+
+// Fitter is a host that cannot stream a pane's terminal but can give it the size of the app driving it, and give it
+// back (Orca: terminal.resizeForClient, the fit Orca's own phone app makes; docs/integrations/terminal.md "32. Orca
+// terminals at the phone's size"). The app then reads the plain screen at its own size. The node fits a pane only
+// while an app drives it, once per drive, and gives it back however the drive ends; what the host needs to check and
+// give back a fit (its hold) is the host's own, and the node keeps it on disk while the fit lasts.
+type Fitter interface {
+	// CanFit: as far as the host knows without asking, it can fit (an Orca that answered method_not_found cannot,
+	// until another runtime answers).
+	CanFit() bool
+	// Fit gives the pane's terminal cols × rows, or the nearest size the host allows, and returns that size and the
+	// fit's hold. keep is handed the hold before anything changes: when it fails, nothing is fitted. ErrAttachBusy
+	// (errors.Is) when another client of the host has the terminal at its size and takeover is false.
+	Fit(ctx context.Context, pane PaneRef, cols, rows int, takeover bool, keep func(hold string) error) (fitCols, fitRows int, hold string, err error)
+	// FitHeld is nil while the fit is still on the terminal; ErrTakenOver when it is not (another client fitted it; also
+	// ErrTakenBack when someone at the computer took it back), ErrGone when the terminal is gone; any other error when
+	// it cannot tell.
+	FitHeld(ctx context.Context, hold string) error
+	// Unfit gives the terminal back the size it had before the fit: nil also when there is nothing to give back (taken
+	// back, another client's fit on it now, the terminal gone); an error when it could not tell (the host not running).
+	Unfit(ctx context.Context, hold string) error
 }
 
 // FullClienter runs the host's own interactive client in a terminal of the node's, for the web's full herdr view: the
@@ -288,6 +329,10 @@ var (
 	ErrAttachBusy = errors.New("attach_busy")
 	// ErrTakenOver: the terminal being driven was taken by another client.
 	ErrTakenOver = errors.New("taken_over")
+	// ErrTakenBack: someone at the computer took back a terminal an app drove (with ErrTakenOver).
+	ErrTakenBack = errors.New("taken_back")
+	// ErrGone: the pane's terminal is gone (closed, its process exited).
+	ErrGone = errors.New("gone")
 	// ErrNotRunning: the host is not running on this machine (no socket): it has no panes, as opposed to panes it
 	// cannot be asked about right now.
 	ErrNotRunning = errors.New("not running")
@@ -303,8 +348,8 @@ var (
 
 // Mark makes err also match kind with errors.Is, keeping its text and what it already matches.
 func Mark(err, kind error) error {
-	if err == nil {
-		return nil
+	if err == nil || kind == nil {
+		return err
 	}
 	return marked{err, kind}
 }
@@ -352,12 +397,14 @@ type Agent struct {
 	// session's, herdr.QualifyID).
 	PaneID string
 	// ParentPaneID is the pane that started this one as a PaneRef string (String), "" when the host says it belongs to
-	// none. A host that knows its panes' parent (herdr-core's terminal.parent) reports it: the node draws the session
-	// under its parent's while both are listed (linkHerdrChildren).
+	// none. A host that knows its panes' parent (herdr-core's terminal.parent, the coordinator Orca names for a worker
+	// it dispatched) reports it: the node draws the session under its parent's while both are listed (linkHostChildren).
 	ParentPaneID string
 	// TabID, WorkspaceID: the host's slot and space ids.
 	TabID       string
 	WorkspaceID string
+	// RestoreFailed marks a saved pane the host could not bring back. It has no usable terminal.
+	RestoreFailed bool
 	// Title is the terminal title without escapes; RawTitle as set (with the spinner a busy TUI puts in front).
 	Title    string
 	RawTitle string
@@ -396,11 +443,16 @@ func (a Agent) SessionID() string {
 	case "id":
 		return a.AgentSession.Value
 	case "path":
-		name := strings.TrimSuffix(filepath.Base(a.AgentSession.Value), filepath.Ext(a.AgentSession.Value))
+		norm := strings.TrimRight(strings.ReplaceAll(a.AgentSession.Value, `\`, "/"), "/")
+		if norm == "" || (len(norm) == 2 && norm[1] == ':') {
+			return ""
+		}
+		base := path.Base(norm)
+		name := strings.TrimSuffix(base, path.Ext(base))
 		if i := strings.LastIndexByte(name, '_'); i >= 0 {
 			name = name[i+1:]
 		}
-		if name == "." || name == "/" {
+		if strings.Trim(name, ".") == "" || name == "/" {
 			return ""
 		}
 		return name
@@ -434,6 +486,9 @@ type Space struct {
 	Unread                              *bool
 	SidebarStatus, WorkspaceKind        string
 	Head                                string
+	// Pinned: pinned in the host itself, which keeps no pin time (Orca's Pin); its place among the host's pins is its
+	// place in the host's list. Listing it never changes it.
+	Pinned bool
 }
 
 // Slot holds panes inside a space (herdr: a tab).

@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"slices"
 	"sort"
 	"strings"
@@ -36,7 +35,7 @@ type boardRow struct {
 	link     string
 	nudged   bool // the bot nudged under its card in the chat (the lark module's nudge.go, #6084)
 	// machine and session are the chat a card or a question that can wait came from, empty when it came from none; the
-	// apps open it from the brief item (briefing_feed.go).
+	// apps open it from the brief item (modules/briefing/feed.go).
 	machine, session string
 	// asked is when the "Please verify" ask of a to-do waiting to be verified was made (its card, if it has one, went out then) (zero: the row is not one); id is the to-do.
 	asked time.Time
@@ -62,7 +61,7 @@ func (s *Service) boardRows(ctx context.Context, l i18n.Lang, web string, now ti
 	}
 	for _, a := range s.awaitingAcceptance(ctx) {
 		summary := i18n.T(l, "assistant-feishu_cards.board_verify", i18n.Args{"title": clip(oneLine(a.title), 40)})
-		verdict := verdictText(l, &a.ask, a.delivery)
+		verdict := clip(oneLine(verdictText(l, &a.ask, a.delivery)), decisionSummaryMaxRunes)
 		if a.ask.Conclusion { // the task's conclusion, as its card says it
 			summary = i18n.T(l, "assistant-feishu_cards.board_verdict", i18n.Args{"title": clip(oneLine(a.title), 40), "verdict": verdict})
 		}
@@ -156,6 +155,10 @@ func (s *Service) awaitingAcceptance(ctx context.Context) []awaitingAccept {
 // acceptanceRounds reads open asks. includeReturned is for the recheck sweep itself; every owner-facing projection
 // leaves returned rounds out, including legacy undecidable reviews and rechecks persisted by an older release.
 func (s *Service) acceptanceRounds(ctx context.Context, includeReturned bool) []awaitingAccept {
+	return s.acceptanceRoundsOf(ctx, includeReturned, nil)
+}
+
+func (s *Service) acceptanceRoundsOf(ctx context.Context, includeReturned bool, ids map[string]bool) []awaitingAccept {
 	b := &s.accept
 	b.mu.Lock()
 	if !s.loadAcceptLocked(ctx) {
@@ -163,19 +166,25 @@ func (s *Service) acceptanceRounds(ctx context.Context, includeReturned bool) []
 		return nil
 	}
 	asks := map[string]acceptAsk{}
-	for id, a := range b.asks {
-		if !a.AskedAt.IsZero() && a.AcceptedAt.IsZero() {
+	add := func(id string, a *acceptAsk) {
+		if a != nil && !a.AskedAt.IsZero() && a.AcceptedAt.IsZero() {
 			asks[id] = *a
+		}
+	}
+	if ids == nil {
+		for id, a := range b.asks {
+			add(id, a)
+		}
+	} else {
+		for id := range ids {
+			add(id, b.asks[id])
 		}
 	}
 	b.mu.Unlock()
 	var out []awaitingAccept
 	for id, a := range asks {
 		t, ok := s.todoNow(id)
-		if !ok || acceptAskEnded(&a, t) || acceptAskStale(&a, t) {
-			continue
-		}
-		if !includeReturned && (!a.RecheckAt.IsZero() || ownerDecisionReturned(t.Supervision)) {
+		if !ok || !acceptRoundWaits(&a, t, includeReturned) {
 			continue
 		}
 		var review *TaskReview
@@ -193,6 +202,12 @@ func (s *Service) acceptanceRounds(ctx context.Context, includeReturned bool) []
 	return out
 }
 
+// acceptRoundWaits applies the same lifecycle rules to current lists and historical brief actions.
+func acceptRoundWaits(a *acceptAsk, t Todo, includeReturned bool) bool {
+	return !acceptAskEnded(a, t) && !acceptAskStale(a, t) &&
+		(includeReturned || a.RecheckAt.IsZero() && !ownerDecisionReturned(t.Supervision))
+}
+
 // boardRowMarkdown is one row: its number and what it is, then how long it has waited, whether it was nudged, who asked and a link.
 func boardRowMarkdown(l i18n.Lang, n int, r boardRow) string {
 	var b strings.Builder
@@ -208,12 +223,7 @@ func boardRowMarkdown(l i18n.Lang, n int, r boardRow) string {
 	return b.String()
 }
 
-// boardLinkOK: u is an http(s) address with a host that a Markdown link can hold (card links are documented for
-// http(s) only, as safeLinkButton checks).
-func boardLinkOK(u string) bool {
-	p, err := url.Parse(u)
-	return err == nil && u != "" && (p.Scheme == "http" || p.Scheme == "https") && p.Host != "" && !strings.ContainsAny(u, "() \t\r\n")
-}
+var boardLinkOK = botcard.MarkdownLinkOK
 
 // boardCard is the board and the same as plain text (the fallback when Feishu refuses the card): one line a thing,
 // with what is waiting and a note of when it was written; when nothing is, it says so. said is the card without that

@@ -235,11 +235,13 @@ func TestBusHello(t *testing.T) {
 		Managers: []busManagerBrief{{ID: "assistant", Name: "助手", Role: bus.RoleManager, Online: true}, {ID: "desk", Name: "工作", Role: bus.RoleManager}},
 		Hello: assistantwire.Hello{DoneDelayMS: taskSettleDelay(h.cfg.Notify).Milliseconds(), Locale: "zh-Hans", // the user's language
 			Mutes: &assistantwire.Mutes{Spaces: []string{}, Sessions: []string{}}, // the hub's mutes (none)
+			Pins:  &assistantwire.Pins{Spaces: []string{}, Sessions: []string{}},  // the hub's pins (none)
 			// the finished push's timings: the manager's to apply (fleet_push.go there)
 			Notify:      assistantwire.NotifyTimings{DoneDelayMS: 60000, LongTurnMS: 60000, BackgroundHoldMS: 7200000},
 			PersonaView: true, HTMLViews: true, // the cards, always on, for a manager from before #5509
 			SecretHandoffGate: true,  // this hub checks who approves a hand-off card (secret_handoff.go)
-			ArchivedApart:     true}} // it takes a machine's archived rows apart from its list (fleet.archived, #6836)
+			ArchivedApart:     true,  // it takes a machine's archived rows apart from its list (fleet.archived, #6836)
+			ApprovalMirrors:   true}} // display-only approval copies are capability-negotiated per client
 	if !jsonEqual(reply, want) {
 		t.Fatalf("hello answer %+v, want %+v", reply, want)
 	}

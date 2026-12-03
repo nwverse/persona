@@ -141,9 +141,10 @@ var (
 // charts and sparks, a row's extra actions, grids and carousels, date, time, multiple choice and multi-line fields,
 // title styles, named colors and more icons (#5464); 7 a section's key for the native stream (#5956), which needs no
 // downgrade; 8 the columns layout, a section's span, icon, link and columns (#9158); 9 a tile's gauge (#9337); 10 a
-// graph (#9727); 11 a scene (#12544); 12 a map (#14730). An app says which it draws (context.ui_version, 1 when it
-// says nothing); the hub leaves out of a View what the app does not know, or draws it with what it knows (Fit).
-const UIVersion = 12
+// graph (#9727); 11 a scene (#12544); 12 a map (#14730); 13 a code's navigate, go to definition. An app says which it
+// draws (context.ui_version, 1 when it says nothing); the hub leaves out of a View what the app does not know, or
+// draws it with what it knows (Fit).
+const UIVersion = 13
 
 // PageSlot says whether placement is the extension's own page: extension_page, or plugin_page as it was called.
 func PageSlot(placement string) bool {
@@ -193,8 +194,11 @@ type UIParams struct {
 	State        string            `json:"state"`
 	Action       string            `json:"action,omitempty"`
 	Values       map[string]string `json:"values,omitempty"`
-	Placement    string            `json:"placement"`
-	Size         string            `json:"size"`
+	// OwnerUIToken is set on a ui.action to an extension granted assistant.entries.write: one use, 30 seconds, it
+	// lets the managed rulebook write this action makes be stored as the owner's (extmgr/rulebook_tokens.go).
+	OwnerUIToken string `json:"owner_ui_token,omitempty"`
+	Placement    string `json:"placement"`
+	Size         string `json:"size"`
 	// UIVersion is what the app that asks draws (UIVersion at most): a plugin may draw an older app something it knows.
 	UIVersion int          `json:"ui_version"`
 	TZ        string       `json:"tz,omitempty"`     // the user's time zone ("Asia/Shanghai"); "" when unknown
@@ -248,6 +252,15 @@ type SecretProviderItem = wire.SecretProviderItem
 // (docs/extensions/repository-providers.md).
 type RepositoryProviderItem = wire.RepositoryProviderItem
 
+// TextLookupItem is a contribution to text_lookup: a dictionary the apps ask for a word the user taps
+// (docs/extensions/extensions.md "Looking up a word").
+type TextLookupItem = wire.TextLookupItem
+
+// CodeIntelligenceItem is a contribution to code_intelligence: a provider the built-in file viewer asks where a name
+// is defined, implemented and used, what it is and what a file holds (docs/extensions/extensions.md "Code
+// intelligence for the file viewer").
+type CodeIntelligenceItem = wire.CodeIntelligenceItem
+
 // RepositoryLinkLabel is what a repository provider calls one kind of its links (wire.RepositoryLinkKinds), "MR" for a
 // pull_request: it only relabels.
 type RepositoryLinkLabel = wire.RepositoryLinkLabel
@@ -263,6 +276,7 @@ var (
 		"inbox.changed":             true,
 		"agent.needs_you":           true,
 		"agent.finished":            true,
+		"agent.changed":             true,
 		"todo.changed":              true,
 		"todo.decision":             true,
 		"leader.changed":            true,
@@ -271,19 +285,28 @@ var (
 		"lark.messages":             true,
 	}
 
-	// EventScopes are the hub scopes an event needs besides the subscription: only an extension granted the scope
-	// (or the legacy full-hub grant) is told. A topic not listed needs none.
-	EventScopes = map[string]string{
-		"assistant.entries.changed": ScopeAssistantEntriesRead,
-		"kb.changed":                ScopeKBRead,
-		"kb.forgotten":              ScopeKBRead,
-		"todo.changed":              ScopeTodosRead,
-		"todo.decision":             ScopeTodosRead,
-		"leader.changed":            ScopeLeadersRead,
-		"leader.report":             ScopeLeadersRead,
-		"placement.pending":         ScopeTasksSchedule,
-		"lark.messages":             ScopeLarkMessagesRead,
+	// EventScopes are the hub scopes an event needs besides the subscription, any one of them: only an extension
+	// granted one (or the legacy full-hub grant, for a scope in every scope) is told. A topic not listed needs none.
+	EventScopes = map[string][]string{
+		"assistant.entries.changed": {ScopeAssistantEntriesRead},
+		"kb.changed":                {ScopeKBRead},
+		"kb.forgotten":              {ScopeKBRead},
+		"inbox.changed":             {ScopeInboxRead},
+		"agent.needs_you":           {ScopeAgentsAttention, ScopeAgentsRead},
+		"agent.finished":            {ScopeAgentsAttention, ScopeAgentsRead},
+		"agent.changed":             {ScopeAgentsRead},
+		"todo.changed":              {ScopeTodosRead},
+		"todo.decision":             {ScopeTodosRead},
+		"leader.changed":            {ScopeLeadersRead},
+		"leader.report":             {ScopeLeadersRead},
+		"placement.pending":         {ScopeTasksSchedule},
+		"lark.messages":             {ScopeLarkMessagesRead},
 	}
+
+	// EventsScopedLater are the topics that reached every subscriber without a scope until #19435. An extension
+	// installed before then that subscribes to one keeps hearing it through a one-time implied grant the extension
+	// manager records (docs/extensions/extensions.md "Events"); new installs and updates declare a scope of EventScopes.
+	EventsScopedLater = []string{"agent.needs_you", "agent.finished", "inbox.changed"}
 )
 
 // The View and its components are the wire types generated from schema/extension/view.schema.json (sdk/go/wire):

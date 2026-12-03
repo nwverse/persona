@@ -62,6 +62,11 @@ func (t Task) grantBasis(binding ...ModelBinding) string {
 	if t.ExecutionMachineID != "" || t.Cwd != "" {
 		parts = append(parts, t.ExecutionMachineID, t.Cwd)
 	}
+	// A grant under a tier holds while the tier does, whichever model the profile in use gives it, as one without a
+	// model of its own holds across Main chat's.
+	if t.Tier != "" {
+		parts = append(parts, "tier", t.Tier)
+	}
 	if len(binding) > 0 {
 		raw, _ := json.Marshal(binding[0])
 		parts = append(parts, "model", string(raw))
@@ -110,6 +115,9 @@ func dropEditedTaskGrants(previous, tasks []Task) {
 // legacy hash and inheritance; configured tasks bind to the effective execution configuration.
 // Unlike resolveModel(task.ID), this accepts the already-locked task without reacquiring the schedule lock.
 func (s *Service) taskGrantBasis(ctx context.Context, t Task) (string, error) {
+	if t.Tier != "" {
+		return t.grantBasis(), nil // as its runs consume it (taskRecordSnapshot)
+	}
 	record, err := s.modelRecord(ctx, "task."+t.ID)
 	if err != nil {
 		return "", err
@@ -286,6 +294,10 @@ func (s *Service) endRound(machine, session, task string) {
 		delete(s.sched.clean, session)
 	}
 	k := roundKey(machine, session)
+	if s.sched.endedRounds == nil {
+		s.sched.endedRounds = map[string]time.Time{}
+	}
+	s.sched.endedRounds[k] = time.Now().UTC()
 	list := slices.DeleteFunc(s.sched.rounds[k], func(r schedRound) bool { return r.task == task })
 	if len(list) == 0 {
 		delete(s.sched.rounds, k)

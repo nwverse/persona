@@ -21,7 +21,9 @@ const ManifestMost = 256 << 10
 const SecretsMost = 32
 
 var (
-	idPattern     = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+	idPattern = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+	// textLookupID is an extension-point item id that may be longer than a manifest id (up to 64).
+	textLookupID  = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 	secretPattern = lazyre.New(`^[a-z][a-z0-9_]{0,31}$`)
 	envPattern    = lazyre.New(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	platformKey   = lazyre.New(`^[a-z0-9]+-[a-z0-9]+$`)
@@ -59,6 +61,7 @@ type Manifest struct {
 	ExtensionPack []PackMember    `json:"extension_pack,omitempty"`
 	Configuration json.RawMessage `json:"configuration,omitempty"`
 	Secrets       []SecretSpec    `json:"secrets,omitempty"`
+	SetupGuide    setupGuide      `json:"setup_guide,omitzero"`
 	// SettingsCheck: the program checks a change of its settings or secrets before the hub saves it (settings.check,
 	// configured.go, #5906).
 	SettingsCheck bool        `json:"settings_check,omitempty"`
@@ -188,6 +191,8 @@ type SecretSpec struct {
 	Title       string `json:"title"`
 	Description string `json:"description,omitempty"`
 	Required    bool   `json:"required,omitempty"`
+	// Section groups the secret with configuration fields in the same settings section.
+	Section settingsSection `json:"section,omitzero"`
 	// Hint "last4": once set, the settings show its last four characters (configured.go, #5906).
 	Hint string `json:"hint,omitempty"`
 }
@@ -216,6 +221,9 @@ func Parse(data []byte) (*Manifest, error) {
 	}
 	if err := m.Validate(); err != nil {
 		return nil, err
+	}
+	if m.Permissions.Browser != nil {
+		m.Permissions.Browser = normalizedBrowser(m.Permissions.Browser)
 	}
 	if !ValidIconPath(m.Icon) {
 		m.Icon = ""

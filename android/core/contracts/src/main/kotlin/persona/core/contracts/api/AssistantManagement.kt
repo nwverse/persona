@@ -51,6 +51,10 @@ interface AssistantManagement {
         throw UnsupportedOperationException("Model pick unavailable")
     /** The conversation follows the default again (`DELETE …/conversations/{id}/model`): Follow default, Undo pick. */
     suspend fun clearModelPick(session: SessionKey): Unit = throw UnsupportedOperationException("Model pick unavailable")
+    /** `GET /api/v1/assistant/conversations/{id}/model/last-good`: last turn that ended without an error; null when none or 404. */
+    suspend fun lastGoodModel(session: SessionKey): LastGoodSpec? = null
+    /** `POST /api/v1/assistant/conversations/{id}/model/restore`: restores the last working setup; null on 404. */
+    suspend fun restoreLastGoodModel(session: SessionKey): LastGoodRestore? = null
     /**
      * Logical-conversation segment state for explicit cross-engine / runtime switching
      * (`GET /api/v1/assistant/conversations/{id}/segments?machine_id=...`, feature `assistant_segments`).
@@ -139,6 +143,8 @@ interface AssistantManagement {
     suspend fun setNotes(text: String)
     suspend fun memory(): List<MemoryFile>
     suspend fun saveMemory(name: String, content: String)
+    suspend fun memoryCards(): List<MemoryFile> = memory()
+    suspend fun editMemory(name: String, edit: MemoryEdit): MemoryFile = throw UnsupportedOperationException("Memory editing unavailable")
     suspend fun deleteMemory(name: String)
     /**
      * Saved places (GET /api/v1/assistant/places, #1598 / #9293): home, the office, and other spots reminders use.
@@ -209,6 +215,32 @@ interface AssistantManagement {
     /** Sets what extension [id] may read (PUT …/extension-trust/{id}); answers it as the hub kept it. */
     suspend fun setExtensionTrust(id: String, trust: ExtensionTrust): ExtensionTrust =
         throw UnsupportedOperationException("Extension trust unavailable")
+
+    /**
+     * Reads one logical conversation's review board (`GET /api/v1/assistant/conversations/{id}/topics`,
+     * feature `conversation_topics`). Older or unready managers return `capability = Unavailable`, never zero counts.
+     */
+    suspend fun conversationTopics(session: SessionKey): persona.core.contracts.ConversationTopicsRead =
+        persona.core.contracts.ConversationTopicsRead(capability = persona.core.contracts.ConversationTopicsCapability.Unavailable)
+
+    /** Schedules an asynchronous incremental organization pass (`POST …/topics/refresh`, 202 Accepted). */
+    suspend fun refreshConversationTopics(session: SessionKey): Unit =
+        throw UnsupportedOperationException("Conversation topics unavailable")
+
+    /** Adds an owner-authored topic synchronously without a model call (`POST …/topics/items`). */
+    suspend fun addConversationTopic(
+        session: SessionKey,
+        input: persona.core.contracts.ConversationTopicAddInput,
+    ): persona.core.contracts.ConversationTopicsRead =
+        throw UnsupportedOperationException("Conversation topics unavailable")
+
+    /** Applies an owner correction or deletion tombstone synchronously (`PATCH …/topics/items/{item_id}`). */
+    suspend fun patchConversationTopic(
+        session: SessionKey,
+        itemId: String,
+        input: persona.core.contracts.ConversationTopicPatchInput,
+    ): persona.core.contracts.ConversationTopicsRead =
+        throw UnsupportedOperationException("Conversation topics unavailable")
 }
 
 /** One message a chat was found by (`docs/protocol/protocol.md` "Assistant chat search"). `ranges` are UTF-16 `[start, end)` in [snippet]. */
@@ -265,7 +297,7 @@ data class ScheduledTask(
     val id: String = "",
     val title: String = "",
     val prompt: String = "",
-    /** [ONCE] / [DAILY] / [INTERVAL]. */
+    /** [ONCE] / [DAILY] / [INTERVAL] / [CRON]. */
     @SerialName("repeat") val repeats: String = ONCE,
     /** once: when; interval: the next run. */
     val at: String? = null,
@@ -301,12 +333,17 @@ data class ScheduledTask(
      * [INBOX_EVERY] = after every answered run. Independent of [push]; the hub offers it with [INBOX_FEATURE].
      */
     val inbox: String? = null,
+    /** cron: "minute hour day-of-month month day-of-week" (or @daily…) in the user's time zone; null on older hubs or non-cron tasks. */
+    val cron: String? = null,
+    /** Read-only hub wording for [cron] in the reader's language; never written back in [editable]. */
+    @SerialName("cron_text") val cronText: String? = null,
 ) {
     val pushesOnlyAsked: Boolean get() = push == PUSH_ASKED
 
     /**
-     * The fields `PUT /api/v1/assistant/tasks/{id}` saves; "" = the default. `push` and `inbox` go only when the task has one,
-     * so a hub without them is never sent them and unchanged values stay as they are.
+     * The fields `PUT /api/v1/assistant/tasks/{id}` saves; "" = the default. `cron`, `push` and `inbox` go only when set,
+     * so a hub without them is never sent them, unchanged values stay as they are, and switching a cron task to another
+     * repeat can send `cron = ""` explicitly to clear the server's legacy cron rule.
      */
     fun editable(): JsonObject = buildJsonObject {
         if (id.isNotBlank()) put("id", id)
@@ -317,6 +354,7 @@ data class ScheduledTask(
         put("time", time.orEmpty())
         put("weekdays", JsonArray(weekdays.map(::JsonPrimitive)))
         put("every_minutes", everyMinutes)
+        cron?.let { put("cron", it) }
         put("enabled", enabled)
         put("session_id", sessionId.orEmpty())
         put("permission_mode", permissionMode.orEmpty())
@@ -328,6 +366,9 @@ data class ScheduledTask(
         const val ONCE = "once"
         const val DAILY = "daily"
         const val INTERVAL = "interval"
+        const val CRON = "cron"
+        /** The hello feature of a hub that runs cron tasks (`repeat = "cron"`, [cron]). */
+        const val CRON_FEATURE = "task_cron"
         /** "Only when it asks to" (docs/assistant/assistant.md "Push after running"). */
         const val PUSH_ASKED = "asked"
         /** The hello feature of a hub that reads and writes [push]. */
@@ -364,7 +405,24 @@ data class AssistantNotes(
 )
 
 @Serializable
-data class MemoryFile(val name: String = "", val content: String = "", @SerialName("updated_at") val updatedAt: String? = null)
+data class MemoryFile(
+    val name: String = "",
+    val content: String = "",
+    @SerialName("updated_at") val updatedAt: String? = null,
+    val card: MemoryCard? = null,
+)
+
+@Serializable
+data class MemoryCard(
+    val title: String,
+    val body: String,
+    val category: String? = null,
+    val description: String? = null,
+    val revision: String? = null,
+    @SerialName("edit_metadata") val editMetadata: Boolean = false,
+)
+
+data class MemoryEdit(val revision: String, val title: String? = null, val category: String? = null, val body: String? = null)
 
 /** What "New main chat" did: the conversation put away ([archived], empty when there was none) and whether any of it carries over. */
 data class NewMainResult(val archived: String = "", val carried: Boolean = false)

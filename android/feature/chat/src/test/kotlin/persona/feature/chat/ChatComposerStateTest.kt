@@ -18,6 +18,7 @@ import org.junit.Assert.*
 import org.junit.Test
 import persona.core.contracts.HubScope
 import persona.core.contracts.JsonCodec
+import persona.core.contracts.ProtocolCompatibility
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.*
 import persona.core.domain.AttachedFile
@@ -132,6 +133,21 @@ class ChatComposerStateTest {
         assertEquals(sent, restored.message())
     }
 
+    @Test fun queuedPhotosRestoreRemotePathsAsUploadedAttachments() {
+        val paths = listOf("/tmp/first.jpg", """C:\Temp\second.jpg""", "E:/uploads/third.jpg",
+            """\\server\share\fourth.jpg""", "~/fifth.jpg", """~\sixth.jpg""")
+        val invalid = listOf("photo.jpg", "C:relative.jpg", """\\server""", "C:/bad\rphoto.jpg", "C:/bad\u0000photo.jpg")
+        val body = (paths + "path: ${paths[1]}" + invalid).joinToString("\r\n")
+        val queued = "Please look at the photos\r\n<attached_images>\r\n$body\r\n</attached_images>"
+        val restored = ChatComposerState().apply { restoreQueued(queued) }
+        assertEquals(paths, restored.attachments.map { it.path })
+        assertEquals(listOf("first.jpg", "second.jpg", "third.jpg", "fourth.jpg", "fifth.jpg", "sixth.jpg"),
+            restored.attachments.map { it.name })
+        assertTrue(restored.attachments.all { it.uploadState == DraftUploadState.Uploaded })
+        assertEquals("", restored.value.text)
+        assertEquals(paths.size, composerPhotoCount(queued))
+    }
+
     @Test fun fileTagsRoundTripThroughEditQueuedTakeBackAndStoredDrafts() {
         val file = ComposerAttachment("file", "a & b.txt", "content://example.com/file", false,
             "/up/a & b.txt", size = 86, uploadState = DraftUploadState.Uploaded)
@@ -162,12 +178,17 @@ class ChatComposerStateTest {
     @Test fun forwardedContextKeepsItsOwnFileTagsOutOfTheNewAttachments() {
         val nested = AttachedFile("file", "/up/quoted.txt", "quoted.txt", 10).toXml()
         val own = AttachedFile("file", "/up/own.txt", "own.txt", 20).toXml()
-        val raw = "Review\n\n<persona-context kind=\"quote\">\n$nested\n</persona-context>\n\n$own"
-        val edited = ChatComposerState().apply { editMessage(raw) }
-        assertEquals(listOf("/up/own.txt"), edited.attachments.map { it.path })
-        assertTrue(edited.value.text.contains(nested))
-        assertFalse(edited.value.text.contains(own))
-        assertEquals(raw, edited.message())
+        val canonical = "Review\n\n<persona-context kind=\"quote\">\n$nested\n<attached_images>\n/up/quoted.jpg\n</attached_images>\n</persona-context>\n\n$own"
+        val legacy = ProtocolCompatibility.messageForHub(canonical)
+        assertNotEquals(canonical, legacy)
+        for (raw in listOf(canonical, legacy)) {
+            val edited = ChatComposerState().apply { editMessage(raw) }
+            assertEquals(listOf("/up/own.txt"), edited.attachments.map { it.path })
+            assertTrue(edited.value.text.contains("/up/quoted.txt"))
+            assertTrue(edited.value.text.contains("/up/quoted.jpg"))
+            assertFalse(edited.value.text.contains("/up/own.txt"))
+            if (raw == canonical) assertEquals(raw, edited.message())
+        }
     }
 
     @Test fun tenFilesFitButTheEleventhHasNoPlace() {

@@ -4,12 +4,74 @@ import { ResourceRow, Wire } from './Wire';
 import { segment } from './HubRepository';
 import { HubTransport, HttpFailure } from '../platform/HubTransport';
 import { FileTransfer, transferMachineTrustedOnline } from './FileTransfer';
+import type { FileInfoData } from '../core/FilePermissions';
+import { parseFileInfoResponse } from '../core/FilePermissions';
+import type { TerminalControlState } from '../core/TerminalFit';
+import {
+  buildTerminalSubscribePayload,
+  canSendTerminalKeysFallback
+} from '../core/TerminalFit';
 
 const TRANSFER_LIMIT: number = 32 * 1024 * 1024;
 const TERMINAL_COLS_MIN: number = 10;
 const TERMINAL_COLS_MAX: number = 240;
 const TERMINAL_ROWS_MIN: number = 4;
 const TERMINAL_ROWS_MAX: number = 100;
+
+function decodeBase64ToBytes(raw: string): Uint8Array {
+  const clean = raw.replace(/[\r\n\s]+/g, '');
+  if (!clean) return new Uint8Array(0);
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  const lookup = new Int16Array(128).fill(-1);
+  for (let i = 0; i < alphabet.length; i++) lookup[alphabet.charCodeAt(i)] = i;
+  let padding = 0;
+  if (clean.endsWith('==')) padding = 2;
+  else if (clean.endsWith('=')) padding = 1;
+  const outLen = Math.max(0, Math.floor((clean.length * 3) / 4) - padding);
+  const out = new Uint8Array(outLen);
+  let pos = 0;
+  for (let i = 0; i + 3 < clean.length; i += 4) {
+    const c0 = clean.charCodeAt(i);
+    const c1 = clean.charCodeAt(i + 1);
+    const c2 = clean.charCodeAt(i + 2);
+    const c3 = clean.charCodeAt(i + 3);
+    const v0 = c0 < 128 ? lookup[c0] : -1;
+    const v1 = c1 < 128 ? lookup[c1] : -1;
+    const v2 = c2 === 61 ? 0 : c2 < 128 ? lookup[c2] : -1;
+    const v3 = c3 === 61 ? 0 : c3 < 128 ? lookup[c3] : -1;
+    if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) return new Uint8Array(0);
+    const triplet = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+    if (pos < outLen) out[pos++] = (triplet >> 16) & 0xff;
+    if (pos < outLen) out[pos++] = (triplet >> 8) & 0xff;
+    if (pos < outLen) out[pos++] = triplet & 0xff;
+  }
+  return out;
+}
+
+function encodeUtf8String(text: string): Uint8Array {
+  const bytes: number[] = [];
+  for (let i = 0; i < text.length; i++) {
+    let cp = text.charCodeAt(i);
+    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        cp = 0x10000 + ((cp - 0xd800) << 10) + (next - 0xdc00);
+        i++;
+      }
+    }
+    if (cp < 0x80) bytes.push(cp);
+    else if (cp < 0x800) { bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f)); }
+    else if (cp < 0x10000) { bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f)); }
+    else { bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f)); }
+  }
+  return new Uint8Array(bytes);
+}
+
+function needsBinaryPreviewBytes(name: string, mime: string): boolean {
+  const lowerMime = mime.split(';')[0].trim().toLowerCase();
+  if (lowerMime.startsWith('audio/') || (lowerMime.startsWith('image/') && lowerMime !== 'image/svg+xml')) return true;
+  return /\.(mp3|m4a|aac|wav|flac|aif|aiff|caf|m4b|oga|ogg|opus|png|jpe?g|gif|webp|bmp)$/i.test(name);
+}
 
 export class WorkspaceEntry {
   name: string = '';
@@ -162,6 +224,9 @@ export class SessionWorkspace {
   @Trace selectedFileMime: string = '';
   @Trace selectedFileText: string = '';
   @Trace selectedFileIsText: boolean = false;
+  @Trace selectedFileBase64: string = '';
+  @Trace selectedFileBytes: ArrayBuffer | undefined = undefined;
+  @Trace selectedFileBytesBusy: boolean = false;
   @Trace fileOffset: number = 0;
   @Trace fileNext: number = 0;
   @Trace fileHasMore: boolean = false;
@@ -211,12 +276,10 @@ export class SessionWorkspace {
   @Trace fileWriteError: string = '';
   @Trace fileConflictName: string = '';
   @Trace trashUndo: WorkspaceTrashItem[] = [];
-  @Trace screenText: string = '';
-  @Trace screenError: string = '';
-  @Trace screenBusy: boolean = false;
-  @Trace screenKeyBusy: boolean = false;
-  @Trace screenControlRequested: boolean = false;
-  @Trace screenRevision: number = 0;
+  @Trace terminalTextMode: boolean = false;
+  @Trace textKeyBusy: boolean = false;
+  private textPollBusy: boolean = false;
+  private textControlLease: number = 0;
   @Trace previewServers: WorkspacePreviewServer[] = [];
   @Trace previewError: string = '';
   @Trace previewState: string = 'idle';
@@ -231,6 +294,11 @@ export class SessionWorkspace {
   @Trace terminalError: string = '';
   @Trace terminalControlState: string = 'off';
   @Trace terminalControlRequested: boolean = false;
+  @Trace terminalFitted: boolean = false;
+  @Trace terminalFittable: boolean = false;
+  @Trace terminalFitCols: number = 0;
+  @Trace terminalFitRows: number = 0;
+  @Trace terminalTakenBack: boolean = false;
   @Trace terminalCols: number = 80;
   @Trace terminalRows: number = 24;
   @Trace terminalGridCols: number = 80;
@@ -252,6 +320,7 @@ export class SessionWorkspace {
   private visible: boolean = false;
   private connectionReady: boolean = false;
   private terminalSubscribed: boolean = false;
+  private terminalAskedFit: boolean = false;
   private terminalEpoch: string = '';
   private terminalSeq: number = 0;
   private terminalGrid: string[][] = blankGrid(80, 24);
@@ -262,7 +331,6 @@ export class SessionWorkspace {
   private terminalOscEscape: boolean = false;
   private terminalPending: Uint8Array = new Uint8Array(0);
   private terminalPollTimer: number = -1;
-  private screenPollTimer: number = -1;
   private previewPollTimer: number = -1;
   private fsRefreshTimer: number = -1;
   private revision: number = 0;
@@ -306,7 +374,6 @@ export class SessionWorkspace {
     this.fileWriteBusy = false; this.fileWriteState = 'idle'; this.fileWriteError = ''; this.fileConflictName = ''; this.trashUndo = [];
     this.fileError = '';
     this.gitError = '';
-    this.screenText = ''; this.screenError = ''; this.screenRevision = 0; this.screenBusy = false; this.screenControlRequested = false;
     this.previewServers = []; this.previewError = ''; this.previewState = 'idle'; this.previewFrame = undefined;
     this.previewMessage = ''; this.previewPort = 0; this.previewPath = '/'; this.previewName = '';
     this.previewExternalUrl = '';
@@ -409,15 +476,6 @@ export class SessionWorkspace {
     return this.canUsePreview() && this.sessionWritable() && !this.hasPending(this.requestPath('/preview/start'));
   }
 
-  canControlScreen(): boolean {
-    if (!this.current() || !this.visible || this.tab !== 3 || this.screenKeyBusy || this.hasPending(this.screenKeysPath()) ||
-      !this.machineTrustedOnline() || !this.sessionWritable()) return false;
-    const data = this.model?.selected.data();
-    const caps = data ? Wire.object(data, 'capabilities') : Wire.payload([], []);
-    const sourced = !!data && !!Wire.text(data, 'source_kind');
-    return !sourced || Wire.bool(caps, 'terminal');
-  }
-
   private hasPending(path: string): boolean {
     const records = this.model?.repo().mutations?.blocked() || [];
     return records.some((record) => record.path === path && record.method === 'POST');
@@ -468,19 +526,18 @@ export class SessionWorkspace {
   }
 
   selectTab(value: number): void {
-    const next = Math.max(0, Math.min(4, value));
+    // Restored links to the former terminal snapshot tab now open the unified terminal.
+    const next = value === 3 ? 2 : Math.max(0, Math.min(4, value));
     if (next === this.tab && this.visible) return;
     if (next !== this.tab) {
       this.revision++;
       this.gitStashEpoch++; this.gitStashBusy=false; this.gitPrEpoch++; if (this.gitPrBusy) this.gitPrKey=''; this.gitPrBusy=false;
       this.fileListEpoch++; if (this.findBusy) this.resetFileFind();
       this.gitStatusEpoch++; this.gitHistoryEpoch++; this.gitHistoryBusy=false; this.closeGitShow(); this.closeGitDiff();
-      this.fileBusy = false; this.fileReadBusy = false; this.gitBusy = false; this.gitDiffBusy = false; this.screenBusy = false;
-      this.screenKeyBusy = false;
+      this.fileBusy = false; this.fileReadBusy = false; this.gitBusy = false; this.gitDiffBusy = false;
       this.fileWriteBusy = false; this.gitWriteBusy = false;
     }
     if (this.tab === 2 && next !== 2) this.releaseTerminal(true);
-    if (this.tab === 3 && next !== 3) this.stopScreen(true);
     if (this.tab === 4 && next !== 4) this.closePreview();
     this.tab = next;
     if (this.visible) this.activateTab(next);
@@ -490,24 +547,21 @@ export class SessionWorkspace {
     if (!this.current()) return;
     if (value === 0) {
       this.releaseTerminal(true);
-      this.stopScreen(true); this.closePreview();
+      this.closePreview();
       this.sendFsWatch([this.currentPath || this.cwd], false);
       this.loadFiles();
       this.loadFileGitMarks();
     } else if (value === 1) {
       this.releaseTerminal(true);
-      this.stopScreen(true); this.closePreview();
+      this.closePreview();
       this.sendFsWatch([], true);
       this.loadGit();
     } else if (value === 2) {
-      this.stopScreen(true); this.closePreview();
+      this.closePreview();
       this.sendFsWatch([], false);
       this.startTerminal(false);
-    } else if (value === 3) {
-      this.releaseTerminal(true); this.closePreview(); this.sendFsWatch([], false);
-      this.startScreenPoll();
     } else {
-      this.releaseTerminal(true); this.stopScreen(true); this.sendFsWatch([], false);
+      this.releaseTerminal(true); this.sendFsWatch([], false);
       this.loadPreviewServers();
     }
   }
@@ -598,13 +652,11 @@ export class SessionWorkspace {
     this.fileTransfer.hide();
     this.resetBusyState();
     if (this.fsRefreshTimer !== -1) clearTimeout(this.fsRefreshTimer);
-    if (this.terminalPollTimer !== -1) clearTimeout(this.terminalPollTimer);
-    if (this.screenPollTimer !== -1) clearTimeout(this.screenPollTimer);
     if (this.previewPollTimer !== -1) clearTimeout(this.previewPollTimer);
-    this.fsRefreshTimer = -1; this.terminalPollTimer = -1; this.screenPollTimer = -1; this.previewPollTimer = -1;
+    this.fsRefreshTimer = -1; this.previewPollTimer = -1;
     this.sendFsWatch([], false, true);
     this.releaseTerminal(true);
-    this.stopScreen(false); this.closePreview();
+    this.closePreview();
     this.connectionReady = false;
   }
 
@@ -629,14 +681,11 @@ export class SessionWorkspace {
     this.terminalSubscribed = false;
     this.fsWatchPath = '';
     this.fsWatchGit = false;
-    if (this.terminalPollTimer !== -1) clearTimeout(this.terminalPollTimer);
     if (this.fsRefreshTimer !== -1) clearTimeout(this.fsRefreshTimer);
-    if (this.screenPollTimer !== -1) clearTimeout(this.screenPollTimer);
     if (this.previewPollTimer !== -1) clearTimeout(this.previewPollTimer);
-    this.terminalPollTimer = -1; this.fsRefreshTimer = -1; this.screenPollTimer = -1; this.previewPollTimer = -1;
-    this.screenControlRequested = false;
+    this.fsRefreshTimer = -1; this.previewPollTimer = -1;
     this.releaseTerminal(false);
-    this.stopScreen(false); this.closePreview();
+    this.closePreview();
   }
 
   onBinary(_payload: ArrayBuffer): void {
@@ -648,9 +697,62 @@ export class SessionWorkspace {
     let event: Record<string, Object>;
     try { event = typeof raw === 'string' ? Wire.parse(raw) : raw; } catch (_) { return; }
     const type = Wire.text(event, 'type');
-    if (type === 'terminal' || type === 'terminal_control') {
+    if (type === 'terminal' || type === 'terminal_control' || type === 'terminal.end') {
+      if (!this.terminalSubscribed || this.terminalTextMode) return;
       if (Wire.text(event, 'machine_id') !== this.machineId || Wire.text(event, 'session_id') !== this.sessionId || this.tab !== 2) return;
-      if (type === 'terminal_control') { this.terminalControlState = Wire.text(event, 'state', 'off'); return; }
+      if (type === 'terminal.end') {
+        const reason = Wire.text(event, 'reason');
+        if (reason === 'taken_back' || reason === 'taken') {
+          this.terminalTakenBack = true;
+          this.terminalControlState = 'off';
+          this.terminalControlRequested = false;
+          this.terminalFitted = false;
+          this.terminalFitCols = 0;
+          this.terminalFitRows = 0;
+          this.terminalError = Wire.text(event, 'error') || 'terminal_taken_back';
+        }
+        return;
+      }
+      if (type === 'terminal_control') {
+        const nextState = Wire.text(event, 'state', 'off');
+        if (nextState === 'fitted') {
+          if (this.terminalControlRequested) {
+            this.terminalControlState = 'fitted';
+            this.terminalFitted = true;
+            this.terminalFittable = true;
+            this.terminalTakenBack = false;
+            this.terminalFitCols = Wire.number(event, 'cols', this.terminalCols);
+            this.terminalFitRows = Wire.number(event, 'rows', this.terminalRows);
+            this.terminalError = '';
+            this.pollTerminal();
+          } else {
+            this.terminalControlState = 'off';
+            this.terminalFitted = false;
+            this.sendTerminalSubscribe(false, false);
+          }
+          return;
+        }
+        if (nextState === 'active') {
+          this.terminalControlState = 'active';
+          this.terminalFitted = false;
+          this.terminalTakenBack = false;
+          this.terminalError = '';
+          return;
+        }
+        if (nextState === 'taken' || nextState === 'taken_back') {
+          this.terminalControlState = nextState;
+          this.terminalControlRequested = false;
+          this.terminalFitted = false;
+          this.terminalFitCols = 0;
+          this.terminalFitRows = 0;
+          this.terminalTakenBack = true;
+          this.terminalError = Wire.text(event, 'error') || 'terminal_taken_back';
+          return;
+        }
+        this.terminalControlState = nextState;
+        this.terminalFitted = false;
+        return;
+      }
       this.receiveTerminal(event);
       return;
     }
@@ -733,6 +835,7 @@ export class SessionWorkspace {
     this.selectedFileName = name;
     this.selectedFileSize = 0; this.selectedFileMime = '';
     this.selectedFileText = ''; this.selectedFileIsText = false;
+    this.selectedFileBase64 = ''; this.selectedFileBytes = undefined; this.selectedFileBytesBusy = false;
     this.fileOffset = 0; this.fileNext = 0; this.fileHasMore = false;
     this.fileSheetOpen = true;
     await this.readFilePage(selected, 0, revision, false);
@@ -756,12 +859,77 @@ export class SessionWorkspace {
       this.fileNext = Wire.number(result, 'next');
       this.fileHasMore = this.fileNext > 0 && Wire.bool(result, 'truncated', true);
       this.fileTruncated = Wire.bool(result, 'truncated');
+      const dataValue = result['data'];
+      if (!this.selectedFileIsText && typeof dataValue === 'string' && dataValue.length > 0) {
+        this.selectedFileBase64 = dataValue as string;
+        const decoded = decodeBase64ToBytes(this.selectedFileBase64);
+        if (decoded.byteLength > 0) {
+          this.selectedFileBytes = decoded.buffer.slice(decoded.byteOffset, decoded.byteOffset + decoded.byteLength) as ArrayBuffer;
+        }
+      }
       if (!this.selectedFileIsText && !Wire.has(result, 'stream') && Wire.has(result, 'data')) this.selectedFileIsText = false;
+      if (!this.selectedFileIsText && !this.selectedFileBytes && needsBinaryPreviewBytes(this.selectedFileName, this.selectedFileMime)) {
+        void this.loadSelectedFileBytes(path, epoch, revision);
+      }
     } catch (error) {
       if (epoch === this.fileReadEpoch && revision === this.revision && this.current() && this.fileSheetOpen) this.fileError = this.message(error as Error);
     } finally {
       if (epoch === this.fileReadEpoch && revision === this.revision) this.fileReadBusy = false;
     }
+  }
+
+  private async loadSelectedFileBytes(path: string, epoch: number, revision: number): Promise<void> {
+    this.selectedFileBytesBusy = true;
+    try {
+      const bytes = await this.fetchFileBytesForPath(path);
+      if (epoch !== this.fileReadEpoch || revision !== this.revision || !this.current() || !this.fileSheetOpen || this.selectedFile !== path) return;
+      if (bytes && bytes.byteLength > 0) {
+        this.selectedFileBytes = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+      }
+    } catch (_) {
+      // Leave bytes undefined so binary fallback or error state displays cleanly.
+    } finally {
+      if (epoch === this.fileReadEpoch && revision === this.revision) this.selectedFileBytesBusy = false;
+    }
+  }
+
+  async fetchFileBytesForPath(path: string): Promise<Uint8Array | undefined> {
+    if (!this.current() || !path) return undefined;
+    const target = this.ownerTarget, generation = this.ownerGeneration, model = this.model;
+    if (!model) return undefined;
+    if (model.demo) {
+      const result = await this.request(this.requestPath('/file?' + query([
+        'path=' + segment(path), 'cwd=' + segment(this.cwd)
+      ])));
+      if (!this.sameOwner(target, generation)) return undefined;
+      if (typeof result['data'] === 'string' && (result['data'] as string).length > 0) {
+        const decoded = decodeBase64ToBytes(result['data'] as string);
+        return decoded.byteLength > 0 ? decoded : undefined;
+      }
+      if (typeof result['text'] === 'string') {
+        return encodeUtf8String(result['text'] as string);
+      }
+      return undefined;
+    }
+    if (this.feature('file_download')) {
+      const response = await model.repo().transport.requestBytes(this.requestPath('/file/download?' + query([
+        'path=' + segment(path), 'cwd=' + segment(this.cwd)
+      ])), 'GET');
+      if (!this.sameOwner(target, generation) || response.data.byteLength > TRANSFER_LIMIT) return undefined;
+      return new Uint8Array(response.data);
+    }
+    const result = await this.request(this.requestPath('/file?' + query([
+      'path=' + segment(path), 'cwd=' + segment(this.cwd)
+    ])));
+    if (!this.sameOwner(target, generation)) return undefined;
+    if (typeof result['data'] === 'string' && (result['data'] as string).length > 0) {
+      const decoded = decodeBase64ToBytes(result['data'] as string);
+      return decoded.byteLength > 0 ? decoded : undefined;
+    }
+    if (typeof result['text'] === 'string') {
+      return encodeUtf8String(result['text'] as string);
+    }
+    return undefined;
   }
 
   loadMoreText(): void {
@@ -771,7 +939,10 @@ export class SessionWorkspace {
     this.readFilePage(path, offset, revision, true);
   }
 
-  closeFile(): void { this.fileSheetOpen = false; this.fileReadEpoch++; this.fileReadBusy = false; }
+  closeFile(): void {
+    this.fileSheetOpen = false; this.fileReadEpoch++; this.fileReadBusy = false;
+    this.selectedFileBase64 = ''; this.selectedFileBytes = undefined; this.selectedFileBytesBusy = false;
+  }
 
   async uploadFile(name: string, bytes: ArrayBuffer): Promise<void> {
     if (!this.canUploadFiles()) throw new Error('write_unavailable');
@@ -898,6 +1069,24 @@ export class SessionWorkspace {
     if (revision !== this.revision || !this.current() || this.selectedFile !== path) throw new Error('scope_changed');
     if (result.data.byteLength > TRANSFER_LIMIT) throw new Error('transfer_limit');
     return { data: result.data, name: this.selectedFileName || path.split('/').pop() || 'download', contentType: result.contentType };
+  }
+
+  async statFileInfo(path: string): Promise<FileInfoData | undefined> {
+    if (!this.current() || !path) throw new Error('offline');
+    const target = this.ownerTarget, generation = this.ownerGeneration;
+    const url = this.requestPath('/stat?' + query(['path=' + segment(path), 'cwd=' + segment(this.cwd), 'detail=1']));
+    const result = await this.request(url);
+    if (!this.sameOwner(target, generation)) throw new Error('scope_changed');
+    return parseFileInfoResponse(result);
+  }
+
+  async chmodFile(path: string, mode: number): Promise<number> {
+    if (!this.current() || !path) throw new Error('write_unavailable');
+    const target = this.ownerTarget, generation = this.ownerGeneration;
+    const cleanMode = mode & 0o777;
+    const result = await this.request(this.requestPath('/files/chmod'), 'POST', Wire.payload(['path', 'cwd', 'mode'], [path, this.cwd, cleanMode]));
+    if (!this.sameOwner(target, generation)) throw new Error('scope_changed');
+    return Wire.number(result, 'mode', cleanMode);
   }
 
   private applyGitStatus(result:Record<string,Object>, forcePr:boolean):void {
@@ -1198,75 +1387,6 @@ export class SessionWorkspace {
 
   closeGitDiff():void { this.gitDiffEpoch++; this.gitDiffPath=''; this.gitDiff=''; this.gitDiffTruncated=false; this.gitDiffError=''; this.gitDiffBusy=false; }
 
-  private canReadScreen(): boolean {
-    if (!this.current() || !this.visible || this.tab !== 3 || !this.machineTrustedOnline()) return false;
-    const data = this.model?.selected.data();
-    const caps = data ? Wire.object(data, 'capabilities') : Wire.payload([], []);
-    const sourced = !!data && !!Wire.text(data, 'source_kind');
-    return !sourced || Wire.bool(caps, 'terminal');
-  }
-
-  private startScreenPoll(): void {
-    this.screenControlRequested = false;
-    this.screenError = '';
-    if (!this.canReadScreen()) { this.screenError = 'screen_unavailable'; return; }
-    this.pollScreen();
-  }
-
-  private pollScreen(): void {
-    if (!this.canReadScreen() || this.screenBusy) return;
-    const revision = this.revision, target = this.ownerTarget;
-    this.screenBusy = true;
-    this.request('/api/v1/sessions/' + segment(this.machineId) + '/' + segment(this.sessionId) + '/screen?lines=60&source=visible')
-      .then((result: Record<string, Object>) => {
-        if (!this.activeRevision(revision, target, 3)) return;
-        this.screenText = Wire.text(result, 'text'); this.screenRevision++; this.screenError = '';
-      }).catch((error: Error) => {
-        if (this.activeRevision(revision, target, 3)) this.screenError = this.message(error);
-      }).finally(() => {
-        if (revision !== this.revision) return;
-        this.screenBusy = false;
-        if (this.visible && this.tab === 3 && this.current()) this.screenPollTimer = setTimeout(() => this.pollScreen(), 1200);
-      });
-  }
-
-  refreshScreen(): void {
-    if (!this.screenBusy) { this.screenError = ''; this.pollScreen(); }
-  }
-
-  private stopScreen(clear: boolean): void {
-    if (this.screenPollTimer !== -1) clearTimeout(this.screenPollTimer);
-    this.screenPollTimer = -1; this.screenBusy = false; this.screenKeyBusy = false; this.screenControlRequested = false;
-    if (clear) this.screenText = '';
-  }
-
-  enableScreenControl(): boolean {
-    if (!this.canControlScreen()) return false;
-    this.screenControlRequested = true;
-    return true;
-  }
-
-  revokeScreenControl(): void { this.screenControlRequested = false; }
-
-  async sendScreenKeys(keys: string[], text: string, expectedRevision: number): Promise<boolean> {
-    if (!this.screenControlRequested || this.screenKeyBusy || !this.canControlScreen() || expectedRevision !== this.screenRevision || (!keys.length && !text)) return false;
-    const safeKeys = keys.filter((key: string) => ['enter', 'esc', 'tab', 'backspace', 'up', 'down', 'left', 'right', 'ctrl+c', 'ctrl+d'].includes(key));
-    if (keys.length && safeKeys.length !== keys.length) return false;
-    const revision = this.revision, screenRevision = this.screenRevision;
-    this.screenKeyBusy = true;
-    try {
-      await this.request(this.screenKeysPath(), 'POST', Wire.payload(['keys', 'text'], [safeKeys as Object, text]));
-      if (revision === this.revision && this.current() && screenRevision === this.screenRevision) this.pollScreen();
-      return true;
-    } catch (error) {
-      if (revision === this.revision && this.current()) {
-        this.screenError = this.message(error as Error);
-        if (this.hasPending(this.screenKeysPath())) this.screenControlRequested = false;
-      }
-      return false;
-    } finally { if (revision === this.revision) this.screenKeyBusy = false; }
-  }
-
   async loadPreviewServers(): Promise<void> {
     if (!this.current() || !this.visible || this.tab !== 4) return;
     if (!this.feature('preview')) { this.previewState = 'unsupported'; this.previewError = 'preview_unavailable'; return; }
@@ -1432,12 +1552,15 @@ export class SessionWorkspace {
     if (this.previewState !== 'unsupported') this.previewState = 'idle';
   }
 
+  private canReadTerminal(): boolean {
+    if (!this.visible || this.tab !== 2 || !this.connectionReady || !this.current() || !this.model?.connected) return false;
+    const data = this.model!.selected.data();
+    return !Wire.text(data, 'source_kind') || Wire.bool(Wire.object(data, 'capabilities'), 'terminal');
+  }
+
   canControlTerminal(): boolean {
-    if (!this.current() || !this.visible || this.tab !== 2 || !this.feature('terminal_control') ||
-      !this.machineTrustedOnline() || !this.sessionWritable()) return false;
-    const data = this.model?.selected.data();
-    const caps = data ? Wire.object(data, 'capabilities') : Wire.payload([], []);
-    return !data || !Wire.text(data, 'source_kind') || Wire.bool(caps, 'terminal');
+    return this.canReadTerminal() && this.machineTrustedOnline() && this.sessionWritable() &&
+      (this.terminalTextMode ? !this.hasPending(this.screenKeysPath()) : this.feature('terminal_control'));
   }
 
   private startTerminal(continuing: boolean): void {
@@ -1450,26 +1573,58 @@ export class SessionWorkspace {
 
   setTerminalControl(on: boolean): void {
     if (!this.current() || !this.visible || this.tab !== 2) return;
-    if (on && !this.canControlTerminal()) {
-      this.terminalControlState = 'unsupported';
+    if (on && !this.canControlTerminal()) return;
+    this.terminalControlRequested = on;
+    if (this.terminalTextMode) {
+      this.textControlLease++;
+      this.terminalControlState = on ? 'active' : 'off';
       return;
     }
-    this.terminalControlRequested = on;
+    this.terminalTakenBack = false;
+    this.terminalError = '';
     if (on) {
       this.terminalControlState = 'starting';
       this.sendTerminalSubscribe(false, false);
-    }
-    else {
+    } else {
       this.terminalControlState = 'off';
+      this.terminalFitted = false;
+      this.terminalFitCols = 0;
+      this.terminalFitRows = 0;
       this.sendTerminalSubscribe(false, false);
     }
   }
 
   takeOverTerminal(): void {
-    if (!this.canControlTerminal()) return;
+    if (this.terminalTextMode || !this.canControlTerminal()) return;
     this.terminalControlRequested = true;
+    this.terminalTakenBack = false;
     this.terminalControlState = 'starting';
+    this.terminalError = '';
     this.sendTerminalSubscribe(false, true);
+  }
+
+  canUseFallbackKeys(): boolean {
+    return this.current() && this.visible && this.tab === 2 && this.machineTrustedOnline() && this.sessionWritable() &&
+      canSendTerminalKeysFallback(this.terminalControlState as TerminalControlState, this.terminalControlRequested);
+  }
+
+  async sendTerminalFallbackKeys(keys: string[], text: string): Promise<boolean> {
+    if (!this.canUseFallbackKeys() || (!keys.length && !text)) return false;
+    const safeKeys = keys.filter((key: string) => ['enter', 'esc', 'tab', 'backspace', 'up', 'down', 'left', 'right', 'ctrl+c', 'ctrl+d'].includes(key));
+    if (keys.length && safeKeys.length !== keys.length) return false;
+    const revision = this.revision;
+    try {
+      await this.request(this.screenKeysPath(), 'POST', Wire.payload(['keys', 'text'], [safeKeys as Object, text]));
+      if (revision === this.revision && this.current() && this.visible && this.tab === 2) {
+        this.pollTerminal();
+      }
+      return true;
+    } catch (error) {
+      if (revision === this.revision && this.current()) {
+        this.terminalError = this.message(error as Error);
+      }
+      return false;
+    }
   }
 
   resizeTerminal(cols: number, rows: number): void {
@@ -1478,29 +1633,72 @@ export class SessionWorkspace {
     const nextRows = Math.max(TERMINAL_ROWS_MIN, Math.min(TERMINAL_ROWS_MAX, Math.floor(rows)));
     if (nextCols === this.terminalCols && nextRows === this.terminalRows) return;
     this.terminalCols = nextCols; this.terminalRows = nextRows;
-    if (this.terminalControlRequested && ['active', 'starting'].includes(this.terminalControlState)) {
+    if (!this.terminalTextMode && this.terminalControlRequested && ['active', 'starting'].includes(this.terminalControlState)) {
       const control = Wire.payload(['cols', 'rows'], [nextCols, nextRows]);
       const body = Wire.payload(['type', 'machine_id', 'session_id', 'control'], ['terminal_input', this.machineId, this.sessionId, control]);
       this.sendSocket(body);
     }
   }
 
+  async submitTerminalInput(text: string): Promise<boolean> {
+    if (!text || !this.terminalControlRequested || this.terminalControlState !== 'active' || !this.canControlTerminal()) return false;
+    if (this.terminalTextMode) return this.sendTextModeKeys(['enter'], text);
+    this.sendTerminalText(text);
+    this.sendTerminalKey('enter');
+    return true;
+  }
+
+  private async sendTextModeKeys(keys: string[], text: string): Promise<boolean> {
+    const revision = this.revision, lease = this.textControlLease;
+    // Check outstanding writes before the repository journals this request as pending.
+    if (!this.terminalTextMode || this.textKeyBusy || !this.terminalControlRequested || !this.canControlTerminal()) return false;
+    const admitted = (): boolean => this.revision === revision && this.textControlLease === lease && this.terminalTextMode &&
+      this.terminalControlRequested && this.canReadTerminal() && this.machineTrustedOnline() && this.sessionWritable();
+    this.textKeyBusy = true;
+    try {
+      await this.request(this.screenKeysPath(), 'POST', Wire.payload(['keys', 'text'], [keys as Object, text]), admitted);
+      return true;
+    } catch (error) {
+      if (revision === this.revision && this.current()) {
+        this.terminalError = this.message(error as Error);
+        if (this.hasPending(this.screenKeysPath())) this.setTerminalControl(false);
+      }
+      return false;
+    } finally { if (revision === this.revision) this.textKeyBusy = false; }
+  }
+
   sendTerminalText(text: string): void {
-    if (this.terminalControlState !== 'active' || !this.terminalControlRequested || !text ||
-      !this.current() || !this.visible || this.tab !== 2 || !this.model?.connected || !this.connectionReady) return;
+    if (!text || !this.current() || !this.visible || this.tab !== 2) return;
+    if (this.terminalControlState === 'fitted') {
+      void this.sendTerminalFallbackKeys(['enter'], text);
+      return;
+    }
+    if (this.terminalTextMode || this.terminalControlState !== 'active' || !this.terminalControlRequested ||
+      !this.model?.connected || !this.connectionReady) return;
     let terminalBytes = text;
     if (/\n/.test(text)) terminalBytes = '\u001b[200~' + text.replace(/\r\n/g, '\n').replace(/\n/g, '\r') + '\u001b[201~';
     this.sendTerminalBytes(terminalBytes);
   }
 
   private sendTerminalBytes(text: string): void {
-    if (this.terminalControlState !== 'active' || !this.terminalControlRequested || !text ||
+    if (this.terminalTextMode || this.terminalControlState !== 'active' || !this.terminalControlRequested || !text ||
       !this.current() || !this.visible || this.tab !== 2 || !this.model?.connected || !this.connectionReady) return;
     const body = Wire.payload(['type', 'machine_id', 'session_id', 'text'], ['terminal_input', this.machineId, this.sessionId, text]);
     this.sendSocket(body);
   }
 
   sendTerminalKey(key: string): void {
+    if (this.terminalTextMode) {
+      const snapshotKey = key === 'escape' ? 'esc' : key.replace('ctrl_', 'ctrl+');
+      if (['enter', 'tab', 'esc', 'backspace', 'up', 'down', 'left', 'right', 'ctrl+c', 'ctrl+d'].includes(snapshotKey))
+        this.sendTextModeKeys([snapshotKey], '');
+      return;
+    }
+    if (this.terminalControlState === 'fitted') {
+      const mapped = key === 'escape' ? 'esc' : key === 'ctrl_c' ? 'ctrl+c' : key === 'ctrl_d' ? 'ctrl+d' : key;
+      void this.sendTerminalFallbackKeys([mapped], '');
+      return;
+    }
     let text: string = '';
     switch (key) {
       case 'enter': text = '\r'; break;
@@ -1520,19 +1718,22 @@ export class SessionWorkspace {
 
   private sendTerminalSubscribe(continuing: boolean, takeover: boolean): void {
     if (!this.current() || !this.visible || this.tab !== 2 || !this.model?.connected) return;
-    const fields: string[] = ['type', 'machine_id', 'session_id'];
-    const values: Object[] = ['terminal_subscribe', this.machineId, this.sessionId];
-    if (this.terminalControlRequested) {
-      const control = Wire.payload(['cols', 'rows'], [this.terminalCols, this.terminalRows]);
-      fields.push('control'); values.push(control);
-    }
-    if (takeover) { fields.push('takeover'); values.push(true); }
-    if (continuing && this.terminalEpoch) {
-      fields.push('epoch'); values.push(this.terminalEpoch);
-      fields.push('after_seq'); values.push(this.terminalSeq);
-    }
+    const features = this.model.features || [];
+    this.terminalAskedFit = this.terminalControlRequested && features.includes('terminal_control') && features.includes('terminal_fit');
+    const payload = buildTerminalSubscribePayload({
+      machineId: this.machineId,
+      sessionId: this.sessionId,
+      controlRequested: this.terminalControlRequested,
+      cols: this.terminalCols,
+      rows: this.terminalRows,
+      takeover,
+      continuing,
+      epoch: this.terminalEpoch,
+      seq: this.terminalSeq,
+      features
+    });
     this.terminalSubscribed = true;
-    this.sendSocket(Wire.payload(fields, values));
+    this.sendSocket(payload);
   }
 
   private sendSocket(body: Record<string, Object>): void {
@@ -1548,35 +1749,67 @@ export class SessionWorkspace {
       const body = Wire.payload(['type', 'machine_id', 'session_id'], ['terminal_unsubscribe', this.machineId, this.sessionId]);
       this.sendSocket(body);
     }
+    this.terminalTextMode = false;
+    this.textPollBusy = false;
+    this.textKeyBusy = false;
     this.terminalSubscribed = false;
+    this.terminalAskedFit = false;
     this.terminalControlRequested = false;
     this.terminalControlState = 'off';
+    this.terminalFitted = false;
+    this.terminalFitCols = 0;
+    this.terminalFitRows = 0;
+    this.terminalTakenBack = false;
   }
 
   private beginTerminalPoll(): void {
-    this.terminalControlState = 'unsupported';
+    if (this.terminalTextMode || this.terminalControlState === 'fitted') return;
+    this.terminalTextMode = true;
+    this.terminalControlRequested = false;
+    this.terminalControlState = 'off';
+    this.terminalEpoch = '';
+    this.terminalSeq = 0;
     this.pollTerminal();
   }
 
-  private pollTerminal(): void {
-    if (!this.visible || this.tab !== 2 || !this.current()) return;
-    const revision = this.revision;
-    this.request('/api/v1/sessions/' + segment(this.machineId) + '/' + segment(this.sessionId) + '/screen?lines=60&source=visible')
-      .then((result: Record<string, Object>) => {
-        if (revision !== this.revision || !this.visible || this.tab !== 2 || !this.current()) return;
-        this.terminalText = Wire.text(result, 'text'); this.terminalError = '';
-      }).catch((error: Error) => { if (revision === this.revision) this.terminalError = this.message(error); })
-      .finally(() => {
-        if (revision === this.revision && this.visible && this.tab === 2) this.terminalPollTimer = setTimeout(() => this.pollTerminal(), 1000);
-      });
+  // Text mode and a terminal fitted to the phone both read the visible screen instead of the stream.
+  private snapshotTerminal(): boolean { return this.terminalTextMode || this.terminalControlState === 'fitted'; }
+
+  private async pollTerminal(): Promise<void> {
+    if (!this.snapshotTerminal() || this.textPollBusy || !this.visible || this.tab !== 2 || !this.current() || !this.connectionReady) return;
+    const revision = this.revision, target = this.ownerTarget;
+    const current = (): boolean => this.snapshotTerminal() && this.activeRevision(revision, target, 2);
+    if (!this.canReadTerminal()) { this.terminalError = 'session_tools_terminal_unavailable'; return; }
+    this.textPollBusy = true;
+    try {
+      const result = await this.request('/api/v1/sessions/' + segment(this.machineId) + '/' + segment(this.sessionId) + '/screen?lines=60&source=visible');
+      if (current()) { this.terminalText = Wire.text(result, 'text'); if (!this.terminalTakenBack) this.terminalError = ''; }
+    } catch (error) {
+      if (current()) this.terminalError = this.message(error as Error);
+    } finally {
+      if (current()) {
+        this.textPollBusy = false;
+        this.terminalPollTimer = setTimeout(() => this.pollTerminal(), 1000);
+      }
+    }
   }
 
   private receiveTerminal(event: Record<string, Object>): void {
     const error = Wire.text(event, 'error');
     if (error) {
-      this.terminalSubscribed = false;
-      if (Wire.bool(event, 'unsupported')) this.beginTerminalPoll();
-      else this.terminalError = error;
+      if (Wire.bool(event, 'unsupported')) {
+        if (this.terminalAskedFit && this.terminalControlState === 'busy') {
+          this.terminalFittable = true;
+        }
+        if (this.terminalControlState === 'fitted' || this.terminalFittable) {
+          this.terminalFittable = true;
+          this.pollTerminal();
+          return;
+        }
+        this.beginTerminalPoll();
+      } else {
+        this.terminalError = error;
+      }
       return;
     }
     const epoch = Wire.text(event, 'epoch'), seq = Wire.number(event, 'seq'), data = Wire.text(event, 'data');
@@ -1634,8 +1867,13 @@ export class SessionWorkspace {
       return;
     }
     if (this.terminalEscape === 2) {
-      this.terminalCsi += char;
-      if (code >= 0x40 && code <= 0x7e) { this.applyCsi(this.terminalCsi); this.terminalCsi = ''; this.terminalEscape = 0; }
+      if (code >= 0x40 && code <= 0x7e) {
+        this.applyCsi(this.terminalCsi, char);
+        this.terminalCsi = '';
+        this.terminalEscape = 0;
+      } else {
+        this.terminalCsi += char;
+      }
       return;
     }
     if (code === 0x1b) { this.terminalEscape = 1; return; }
@@ -1651,12 +1889,12 @@ export class SessionWorkspace {
     this.terminalCursorColumn = Math.min(this.terminalGridCols, this.terminalCursorColumn + 1);
   }
 
-  private applyCsi(value: string): void {
-    const final = value.charAt(value.length - 1);
-    const nums = value.replace(/^[?=>!]+/, '').replace(/[ -/]+/g, '').split(';');
-    const first = nums[0] ? Number(nums[0]) : (final === 'J' || final === 'K' ? 0 : 1);
-    const second = Number(nums[1] || '1');
+  private applyCsi(parameters: string, final: string): void {
     if (final === 'm' || final === 'h' || final === 'l' || final === 'n' || final === 'c') return;
+    if (!/^[0-9;]*$/.test(parameters)) return;
+    const nums = parameters.split(';');
+    const first = Number(nums[0]) || (final === 'J' || final === 'K' ? 0 : 1);
+    const second = Number(nums[1]) || 1;
     if (final === 'J') {
       if (first === 2 || first === 3) this.terminalGrid = blankGrid(this.terminalGridCols, this.terminalGridRows);
       else if (first === 0) for (let row = this.terminalCursorRow; row < this.terminalGridRows; row++) {
@@ -1705,6 +1943,7 @@ export class SessionWorkspace {
   private renderTerminal(): string { return this.terminalGrid.map((row: string[]) => row.join('').replace(/ +$/, '')).join('\n'); }
 
   private message(error: Error): string {
+    if (error instanceof HttpFailure && error.userMessage) return error.userMessage;
     const text = error.message || 'failed';
     return text === 'scope_changed' ? 'request_updated' : text;
   }
@@ -1715,6 +1954,5 @@ export class SessionWorkspace {
     this.gitStatusEpoch++; this.gitHistoryEpoch++; this.gitHistoryBusy=false; this.closeGitShow(); this.closeGitDiff();
     this.fileBusy = false; this.fileReadBusy = false; this.fileWriteBusy = false;
     this.gitBusy = false; this.gitDiffBusy = false; this.gitWriteBusy = false;
-    this.screenBusy = false; this.screenKeyBusy = false;
   }
 }

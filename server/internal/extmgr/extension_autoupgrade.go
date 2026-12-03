@@ -369,17 +369,29 @@ func (u *extensionUpgrades) candidateIn(p *extension.Extension, l i18n.Lang) (up
 		return up, rec, nil, false
 	}
 	rec, e, err := u.h.marketEntry(mid, p.Record.ID)
-	if err != nil || !extension.NewerVersion(e.Parsed.Version, p.Record.Version) {
+	if err != nil {
 		return up, rec, nil, false
 	}
 	m := e.Parsed
+	version, engineProblem := m.Version, e.EngineProblem(u.h.build.Number)
+	if !extension.NewerVersion(version, p.Record.Version) {
+		// The active release is already installed. A later release can still explain how to get an update.
+		version, engineProblem = e.LatestIncompatible()
+		if engineProblem == nil || !extension.NewerVersion(version, p.Record.Version) {
+			return up, rec, nil, false
+		}
+	}
 	if m.ID != p.Record.ID && (e.Replaces != p.Record.ID || p.Record.Origin != "market:"+mid+"/"+p.Record.ID || u.h.extensions.reg.Get(m.ID) != nil) {
 		return up, rec, nil, false
 	}
 	id := p.Record.StorageKey()
-	up = ExtensionUpgrade{ID: p.Record.ID, Name: p.Manifest.Name, Market: mid, From: p.Record.Version, To: m.Version}
+	up = ExtensionUpgrade{ID: p.Record.ID, Name: p.Manifest.Name, Market: mid, From: p.Record.Version, To: version}
 	if m.ID != p.Record.ID {
 		up.RenameFrom, up.RenameTo = p.Record.ID, m.ID
+	}
+	if engineProblem != nil {
+		up.State, up.Detail = upgradeIncompatible, i18n.Localize(engineProblem, l)
+		return up, rec, nil, true
 	}
 	bundleConsent := false
 	if len(m.Depends) > 0 || len(m.ExtensionPack) > 0 {
@@ -395,11 +407,9 @@ func (u *extensionUpgrades) candidateIn(p *extension.Extension, l i18n.Lang) (up
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	s := u.settings
-	switch _, engines := extension.CheckEngines(m, u.h.build.Number); {
+	switch {
 	case e.PackageFor(extension.Platform()) == nil:
 		up.State, up.Detail = upgradeIncompatible, i18n.T(l, "hub-extension_autoupgrade.no_package", i18n.Args{"platform": extension.Platform()})
-	case engines != nil:
-		up.State, up.Detail = upgradeIncompatible, i18n.Localize(engines, l)
 	case u.h.cantRunHere(m) != nil:
 		up.State, up.Detail = upgradeIncompatible, i18n.Localize(u.h.cantRunHere(m), l)
 	case s.Skipped[id] == m.Version:
@@ -437,7 +447,7 @@ func (u *extensionUpgrades) candidateIn(p *extension.Extension, l i18n.Lang) (up
 // page (#1828): no note, no broadcast, no push, as for any other new version; the user is told once both are on again.
 func (u *extensionUpgrades) upgrade(ctx context.Context) {
 	h := u.h
-	for _, p := range h.extensions.reg.List() {
+	for _, p := range h.extensions.reg.Snapshots() {
 		id := p.Record.StorageKey()
 		up, rec, e, ok := u.candidate(p)
 		if !ok {
@@ -540,6 +550,8 @@ func (u *extensionUpgrades) install(ctx context.Context, p *extension.Extension,
 	}
 	backedUp := false
 	if err == nil { // its data is kept first (extension_upgrade_backup.go)
+		h.extensions.packageMu.Lock()
+		defer h.extensions.packageMu.Unlock()
 		if err = h.extensions.backupBeforeUpgrade(ctx, p, pv.Manifest, up.To); err != nil {
 			reg.Discard(pv.ID)
 		} else {
@@ -771,7 +783,7 @@ func (h *Manager) upgradeRoutes(api *http.ServeMux) {
 			return
 		}
 		id := r.PathValue("id")
-		p := h.extensions.reg.Get(id)
+		p := h.extensions.reg.Snapshot(id)
 		if p == nil {
 			writeErrCode(w, http.StatusNotFound, "not_found", errors.New("no such plugin"))
 			return
@@ -791,6 +803,11 @@ func (h *Manager) upgradeRoutes(api *http.ServeMux) {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
-		writeJSON(w, detailOut(r, h.extensions.detail(r.Context(), h.extensions.reg.Get(id))))
+		d, ok := h.extensions.detailSnapshot(r.Context(), p.Record.ID)
+		if !ok {
+			writeErrCode(w, http.StatusNotFound, "not_found", errors.New("no such plugin"))
+			return
+		}
+		writeJSON(w, detailOut(r, d))
 	}))
 }

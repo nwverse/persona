@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { codexDefaultModels } from "./launcher-model-binding.fixture";
+import { exactModelMatch } from "./launcher-model-binding";
 import {
   customModel, defaultDetail, defaultLabel, effortChoices, effortRule, fitEffort, followedBinding, forgetCustomModel, launcherAgent, launcherModels, listedModel, listedModes, modelDetail,
   modelName, modelRows, nativeOmpStart, pickerLauncher, machineLaunchers, providerModels, startPicks, takesEffort, takesTypedModel, tierLeftOut, typedModelOffered, withoutCustom,
@@ -111,6 +113,15 @@ describe("列表", () => {
     expect(modelRows(codex.models, "agentic").rows.map((m) => m.name)).toEqual(["GPT-5.5-Codex"]);
   });
 
+  it("keeps a catalog's concrete default selectable and folds only the default placeholder", () => {
+    const { models } = codexDefaultModels();
+    expect(modelRows(models, "")).toEqual({ showDefault: true, rows: models });
+    expect(defaultDetail(models, {})).toBe("gpt-6.2-sol");
+    expect(modelRows([...models, { id: "default", name: "Default" }], "")).toEqual({ showDefault: true, rows: models });
+    expect(modelRows(models, "gpt-6.2-sol")).toEqual({ showDefault: true, rows: [models[0]] });
+    expect(customModel(models, "gpt-6.2-sol")).toBe("");
+  });
+
   it("asks the launcher (again with refresh); an older hub has no list", async () => {
     vi.stubGlobal("localStorage", { getItem: () => "mock" });
     const fetcher = vi.fn()
@@ -211,9 +222,9 @@ describe("思考强度", () => {
     expect(startPicks({ agent: "paseo", list, model: "", effort: "max", launcher: grok })).toEqual({});
     expect(startPicks({ agent: "paseo", list, model: "", effort: "high" }), "an older computer's launcher: no effort, as before").toEqual({});
     expect(startPicks({ agent: "codex", list: codexRich, model: "", effort: "" })).toEqual({});
-    expect(startPicks({ agent: "codex", list: codexRich, model: "gpt-5.5", effort: "" })).toEqual({});
-    expect(startPicks({ agent: "codex", list: codexRich, model: "gpt-5.5", effort: "minimal" })).toEqual({ effort: "minimal" });
-    expect(startPicks({ agent: "codex", list: codexRich, model: "gpt-5.5", effort: "ultra" })).toEqual({});
+    expect(startPicks({ agent: "codex", list: codexRich, model: "gpt-5.5", effort: "" })).toEqual({ model: "gpt-5.5" });
+    expect(startPicks({ agent: "codex", list: codexRich, model: "gpt-5.5", effort: "minimal" })).toEqual({ model: "gpt-5.5", effort: "minimal" });
+    expect(startPicks({ agent: "codex", list: codexRich, model: "gpt-5.5", effort: "ultra" })).toEqual({ model: "gpt-5.5" });
     expect(startPicks({ agent: "codex", list: codexRich, model: "gpt-5.5-none", effort: "none" })).toEqual({ model: "gpt-5.5-none" });
     expect(startPicks({ agent: "codex", list: codexRich, model: "gpt-5.5-ultra", effort: "ultra" })).toEqual({ model: "gpt-5.5-ultra", effort: "ultra" });
     expect(startPicks({ agent: "codex", list: codexRich, model: "gpt-5.5-plain", effort: "high" })).toEqual({ model: "gpt-5.5-plain" });
@@ -222,6 +233,14 @@ describe("思考强度", () => {
 });
 
 describe("启动时发什么", () => {
+  it("sends only the model and effort offered by the TRAE CLI catalog", () => {
+    const list: LauncherModels = { agent: "traex", models: [{ id: "example-fast", name: "Example Fast", efforts: ["medium", "xhigh"] }] };
+    expect(startPicks({ agent: "traex", list, model: "example-fast", effort: "xhigh" }))
+      .toEqual({ model: "example-fast", effort: "xhigh" });
+    expect(startPicks({ agent: "traex", list, model: "example-fast", effort: "max" })).toEqual({ model: "example-fast" });
+    expect(startPicks({ agent: "traex", list, model: "", effort: "" })).toEqual({});
+  });
+
   it("sends a picked model unless it is the default or the launcher fixes its own", () => {
     expect(startPicks({ agent: "claude", list: claude, model: "opus", effort: "" })).toEqual({ model: "opus" });
     expect(startPicks({ agent: "claude", list: claude, model: "default", effort: "" })).toEqual({});
@@ -264,7 +283,11 @@ describe("启动器的默认值 (#2455)", () => {
     vi.stubGlobal("fetch", fetcher);
     expect((await machineLaunchers("m1", { purpose: "assistant" })).default).toEqual(body.default);
     await machineLaunchers("m1");
-    expect(fetcher.mock.calls.map((c) => c[0])).toEqual(["/api/v1/machines/m1/launchers?purpose=assistant", "/api/v1/machines/m1/launchers"]);
+    // the engine a start opens in (#19313); none for the computer's default
+    await machineLaunchers("m1", { host: "paseo" });
+    await machineLaunchers("m1", { host: "" });
+    expect(fetcher.mock.calls.map((c) => c[0])).toEqual(["/api/v1/machines/m1/launchers?purpose=assistant", "/api/v1/machines/m1/launchers",
+      "/api/v1/machines/m1/launchers?host=paseo", "/api/v1/machines/m1/launchers"]);
   });
 });
 
@@ -309,7 +332,10 @@ describe("手动输入的模型 ID（#1644）", () => {
     expect(typedModelOffered("omp", list)).toBe(false);
     expect(startPicks({ ...pick, list })).toEqual({ model: pick.model });
     expect(startPicks({ ...pick, list, model: "opus" })).toEqual({ model: "opus" });
+    expect(nativeOmpStart("omp", { name: "omp" }, "orca")).toBe(true);
+    expect(startPicks({ ...pick, nativeOmp: nativeOmpStart("omp", { name: "omp" }, "orca"), list })).toEqual({ model: pick.model });
     expect(nativeOmpStart("omp", { name: "alias" }, "herdr")).toBe(false);
+    expect(nativeOmpStart("omp", { name: "alias" }, "orca")).toBe(false);
     expect(nativeOmpStart("omp", { name: "omp", source: "paseo" }, "herdr")).toBe(false);
     expect(nativeOmpStart("omp", { name: "omp" }, "herdr-core")).toBe(false);
     expect(nativeOmpStart("codex", { name: "omp" }, "herdr")).toBe(false);
@@ -360,7 +386,10 @@ describe("spellings the hub folded into one row (#10365)", () => {
     expect(effortChoices(gateway, "haiku")).toEqual(["low", "high"]);
     expect(effortChoices(gateway, "", { provider: "launcher.gateway-api", model: "opus" })).toEqual(["low", "high"]);
     expect(customModel(gateway.models, "fable")).toBe("");
-    expect(ids(modelRows(gateway.models, "fable").rows)).toEqual(["claude-opus-5-5"]);
+    const { rows } = modelRows(gateway.models, "fable");
+    expect(ids(rows)).toEqual(["claude-opus-5-5"]);
+    expect(exactModelMatch(rows, "fable")?.id).toBe("claude-opus-5-5");
+    expect(ids(modelRows(gateway.models, "").rows)).toEqual(["claude-opus-5-5", "kiro/claude-opus-5-5"]);
   });
 });
 

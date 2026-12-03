@@ -7,13 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // ownerBuiltinWrite is the closed set of built-in writes owner_action_prepare
 // can approve. Reads, runtime prompts and capture keep their existing paths.
 func ownerBuiltinWrite(tool string) bool {
 	switch tool {
-	case "persona_settings", "model_profile_switch", "model_profile_rollback":
+	case "persona_settings", "model_profile_switch", "model_profile_rollback", "model_profile_deactivate", "model_profile_clear":
 		return true
 	default:
 		return false
@@ -22,9 +24,11 @@ func ownerBuiltinWrite(tool string) bool {
 
 type ownerBuiltinPreparation struct {
 	display           string
+	digest            string
 	revision          *int64
 	modelProfileWrite bool
 	profileAfter      map[string]ModelProfile
+	clearsProfiles    bool
 }
 
 type ownerProfilePlan struct {
@@ -43,20 +47,20 @@ func ownerProfilePlanFrom(ctx context.Context) *ownerProfilePlan {
 	return plan
 }
 
-func withoutOwnerProfilePlan(ctx context.Context) context.Context {
-	return context.WithValue(ctx, ownerProfilePlanContextKey{}, (*ownerProfilePlan)(nil))
-}
-
 // advanceOwnerProfilePlan applies one prepared catalog write only to the
 // batch's private planning snapshot. The database remains untouched until each
 // approved direct call passes its exact revision and display checks.
 func advanceOwnerProfilePlan(ctx context.Context, prepared ownerBuiltinPreparation) error {
-	if !prepared.modelProfileWrite {
+	if !prepared.modelProfileWrite && !prepared.clearsProfiles {
 		return nil
 	}
 	plan := ownerProfilePlanFrom(ctx)
-	if plan == nil || !plan.loaded || prepared.revision == nil || len(prepared.profileAfter) == 0 {
+	if plan == nil || !plan.loaded || prepared.revision == nil || (!prepared.clearsProfiles && len(prepared.profileAfter) == 0) {
 		return errors.New("a model-profile batch write did not produce its complete planned after-image")
+	}
+	if prepared.clearsProfiles {
+		plan.profiles = modelProfiles{Revision: *prepared.revision + 1}
+		return nil
 	}
 	for id, after := range prepared.profileAfter {
 		i := -1
@@ -109,7 +113,19 @@ func (s *Service) prepareOwnerBuiltin(ctx context.Context, machine, session, too
 		if change == nil || change.apply == nil {
 			return ownerBuiltinPreparation{}, errors.New("the built-in setting has nothing to change; no batch item was created")
 		}
-		return ownerBuiltinPreparation{display: change.card(s.lang(ctx)), revision: change.revision,
+		proposal := change.card(s.lang(ctx))
+		digest := change.effectiveDigest(a.Key, a.Action, proposal)
+		display := proposal
+		if isSensitiveSettingKey(a.Key) || (change.preview != nil && change.preview.redacted) {
+			title := setting.Title
+			if setting.cardTitle != nil {
+				title = setting.cardTitle(s.lang(ctx))
+			} else if k, ok := settingTitles[setting.Key]; ok {
+				title = i18n.T(s.lang(ctx), "assistant-settings_tool."+k)
+			}
+			display = redactSensitiveSummary(title, a.Action)
+		}
+		return ownerBuiltinPreparation{display: display, digest: digest, revision: change.revision,
 			modelProfileWrite: change.modelProfileWrite, profileAfter: change.profileAfter}, nil
 	}
 
@@ -132,17 +148,24 @@ func (s *Service) prepareOwnerBuiltin(ctx context.Context, machine, session, too
 		if err = dec.Decode(&in); err == nil {
 			approval, err = s.prepareModelProfileRollback(ctx)
 		}
+	case "model_profile_deactivate", "model_profile_clear":
+		if err = decodeManagedProfileJSON(input, &struct{}{}); err == nil {
+			approval, err = s.prepareModelProfileRemoval(ctx, tool)
+		}
 	default:
 		return ownerBuiltinPreparation{}, fmt.Errorf("%s is not a supported built-in write", tool)
 	}
 	if err != nil {
 		return ownerBuiltinPreparation{}, err
 	}
-	return ownerBuiltinPreparation{display: approval.display, revision: &approval.revision}, nil
+	return ownerBuiltinPreparation{display: approval.display, revision: &approval.revision, clearsProfiles: tool == "model_profile_clear"}, nil
 }
 
-func ownerChangeMatches(change *ownChange, display string, item ownerActionItem) bool {
+func ownerChangeMatches(change *ownChange, display, digest string, item ownerActionItem) bool {
 	if item.Display == "" || display != item.Display {
+		return false
+	}
+	if item.DisplayDigest != "" && digest != item.DisplayDigest {
 		return false
 	}
 	return item.Revision == nil || change.revision != nil && *change.revision == *item.Revision

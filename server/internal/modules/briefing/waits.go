@@ -1,9 +1,12 @@
 package briefing
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"time"
@@ -34,15 +37,31 @@ func Defaults() Waits {
 
 // waitsOf is the waits in force for what is stored: the defaults when nothing (or nothing readable) is.
 func waitsOf(stored json.RawMessage) Waits {
-	out := Defaults()
-	if len(stored) == 0 || string(stored) == "null" {
-		return out
+	def := Defaults()
+	raw := bytes.TrimSpace(stored)
+	if len(raw) == 0 || string(raw) == "null" {
+		return def
 	}
-	var w Waits
-	if json.Unmarshal(stored, &w) != nil {
-		return out
+	out := def
+	if json.Unmarshal(raw, &out) != nil {
+		return def
 	}
-	return w
+	if out.StalledMinutes < 1 || out.StalledMinutes > 7*24*60 {
+		out.StalledMinutes = def.StalledMinutes
+	}
+	if out.SilentMinutes < 1 || out.SilentMinutes > 7*24*60 {
+		out.SilentMinutes = def.SilentMinutes
+	}
+	if out.OrphanMinutes < 1 || out.OrphanMinutes > 7*24*60 {
+		out.OrphanMinutes = def.OrphanMinutes
+	}
+	if out.CardMinutes < 1 || out.CardMinutes > 7*24*60 {
+		out.CardMinutes = def.CardMinutes
+	}
+	if out.MaxRows < 1 || out.MaxRows > 100 {
+		out.MaxRows = def.MaxRows
+	}
+	return out
 }
 
 // Validate says whether w may be stored.
@@ -65,7 +84,9 @@ func value(stored json.RawMessage) json.RawMessage {
 
 func check(proposed json.RawMessage) (json.RawMessage, error) {
 	var next *Waits
-	if err := json.Unmarshal(proposed, &next); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(proposed))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&next); err != nil || dec.Decode(&struct{}{}) != io.EOF {
 		return nil, errors.New("value must be the whole BriefingWaits object, or null for the defaults")
 	}
 	if next == nil {
@@ -98,17 +119,21 @@ func OwnerWait(kind string) bool {
 	return kind == "needs_user" || kind == "question" || kind == "permission" || kind == "private"
 }
 
-// Fold puts the owner's rows first, then the oldest; MaxRows bounds only the others. Owner describes the direction,
-// not its rows: the same non-owner-wait bound applies to main and every leader.
-func (w Waits) Fold(rows []modapi.WaitRow) (keep []int, more int) {
-	order := make([]int, len(rows))
-	for i := range order {
-		order[i] = i
+// FoldDirection keeps every owner wait and exhausted park, then up to MaxRows other waits. Each group is oldest first.
+func (w Waits) FoldDirection(d *modapi.BriefDirection) {
+	if d == nil {
+		return
 	}
-	slices.SortStableFunc(order, func(i, j int) int {
-		a, b := rows[i], rows[j]
+	rows := append([]modapi.BriefWait{}, d.Waits...)
+	slices.SortStableFunc(rows, func(a, b modapi.BriefWait) int {
 		if ao, bo := OwnerWait(a.Kind), OwnerWait(b.Kind); ao != bo {
 			if ao {
+				return -1
+			}
+			return 1
+		}
+		if af, bf := a.Kind == "park_follow_up", b.Kind == "park_follow_up"; af != bf {
+			if af {
 				return -1
 			}
 			return 1
@@ -116,17 +141,15 @@ func (w Waits) Fold(rows []modapi.WaitRow) (keep []int, more int) {
 		if c := a.Since.Compare(b.Since); c != 0 {
 			return c
 		}
-		return strings.Compare(a.Key, b.Key)
+		return cmp.Or(strings.Compare(a.TodoID, b.TodoID), strings.Compare(a.InteractionID, b.InteractionID))
 	})
-	keep = make([]int, 0, len(rows))
-	others := 0
-	for _, i := range order {
-		if OwnerWait(rows[i].Kind) || others < w.MaxRows {
-			keep = append(keep, i)
-		}
-		if !OwnerWait(rows[i].Kind) {
-			others++
+	maxRows := max(0, w.MaxRows)
+	keep := len(rows)
+	for i, row := range rows {
+		if !OwnerWait(row.Kind) && row.Kind != "park_follow_up" {
+			keep = min(len(rows), i+maxRows)
+			break
 		}
 	}
-	return keep, max(0, others-w.MaxRows)
+	d.Waits, d.More = rows[:keep], len(rows)-keep
 }

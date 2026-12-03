@@ -21,6 +21,18 @@ interface InboxAssistantTransport {
     val scope: String
     val replyImages: ReplyImageSource? get() = null
     suspend fun inbox(): JsonObject
+    /**
+     * The list asked with `since` (docs/protocol/protocol.md "Inbox delta"): with a `cursor` the answer names, either the
+     * whole list or, with `delta`, only the items added or changed since the list [since] names and the ones `removed`.
+     * "0" names no list. A transport or hub without deltas answers the whole list with no cursor.
+     */
+    suspend fun inbox(since: String): JsonObject = inbox()
+    /**
+     * The managers the merged list asks (`GET /api/v1/managers`), in its order: the default, then those online by id;
+     * null when unknown. A `managers` push that leaves them as they were (a "Needs you" count moved) leaves the cursor
+     * naming the held list valid (#21189).
+     */
+    suspend fun inboxManagers(): List<String>? = null
     /** One item by its hub id, including a done item the list no longer carries; 404 means it does not exist. */
     suspend fun item(itemId: String): JsonObject = throw UnsupportedOperationException("Inbox item lookup unavailable")
     suspend fun larkConversations(cursor: String? = null): JsonObject = throw UnsupportedOperationException("Conversation metadata unavailable")
@@ -215,6 +227,13 @@ interface InboxAssistantConnection {
 }
 
 interface AssistantConversations : AssistantRepository {
+    /**
+     * Manager [manager]'s main conversation when it already exists, without creating one. The default reads the selected
+     * manager's snapshot only; implementations that can ask a manager directly do so.
+     */
+    suspend fun mainConversationOrNull(manager: String): SessionKey? =
+        assistant.value.takeIf { it.managerId == manager }?.mainSession
+
     /**
      * Manager [manager]'s main conversation, made if it has none (docs/assistant/managers.md step 4): a message written while it
      * was on the page goes there even if the page moved on since. Fails rather than answer another manager's.

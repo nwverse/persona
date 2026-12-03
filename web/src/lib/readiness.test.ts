@@ -3,12 +3,13 @@
 // button says, a refused start's card, a turn's model error that the user must fix.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getState } from "./store";
-import { ApiError } from "./api";
+import { ApiError, setToken } from "./api";
+import { chooseManager, MANAGER_HEADER, resetManagerChoice } from "./manager-choice";
 import { parseAPIError } from "./api-errors";
 import { providerName } from "./model-config";
 import { initI18n } from "../i18n";
 import {
-  actionLabel, blockingStep, claudeMissing, readinessChanged, refreshReadiness, resetReadiness, retryWhileBlocked, claudeWorks, codedFailure, helpTopic, knownAction, passesBySelf, providersPath, runAction, sendLabel, turnErrorFix, type Readiness,
+  actionLabel, blockingStep, claudeMissing, currentReadiness, readinessChanged, readinessPending, refreshReadiness, resetReadiness, retryWhileBlocked, claudeWorks, codedFailure, helpTopic, knownAction, passesBySelf, providersPath, runAction, sendLabel, turnErrorFix, type Readiness,
   type ReadinessStep,
 } from "./readiness";
 
@@ -48,15 +49,23 @@ describe("sendLabel", () => {
   it("says what to do first", () => {
     expect(sendLabel(step("computer", "todo", { code: "no_machine" }))).toBe("先添加电脑");
     expect(sendLabel(step("computer", "problem", { code: "node_unreachable" }))).toBe("先唤醒电脑");
-    expect(sendLabel(step("claude", "problem", { code: "claude_missing" }))).toBe("先接上模型");
-    expect(sendLabel(step("model", "problem", { code: "auth_failed" }))).toBe("先接上模型");
+    expect(sendLabel(step("claude", "problem", { code: "claude_missing" }))).toBe("先连接模型");
+    expect(sendLabel(step("model", "problem", { code: "auth_failed" }))).toBe("先连接模型");
   });
 });
 
 describe("codedFailure", () => {
   it("keeps the hub's words, the action and the original for 详情", () => {
     const e = new ApiError(409, "Persona 要在你的一台电脑上干活，现在还没接上电脑。", { code: "no_machine", error: "…", detail: "assistant machine is not configured", action: "add_computer", request_id: "r1" });
-    expect(codedFailure(e)).toEqual({ code: "no_machine", error: e.message, detail: "assistant machine is not configured", action: "add_computer", machine: undefined, launcher: undefined, requestId: "r1" });
+    expect(codedFailure(e)).toEqual({ code: "no_machine", error: e.message, detail: "assistant machine is not configured", action: "add_computer", machine: undefined, launcher: undefined, requestId: "r1", retryable: false });
+  });
+
+  it("marks reconnect/restart codes retryable after their quiet retries are exhausted", () => {
+    expect(codedFailure(new ApiError(503, "reconnecting", { code: "node_reconnecting", delivered: "none", retryable: true }))).toMatchObject({ code: "node_reconnecting", retryable: true });
+    expect(codedFailure(new ApiError(503, "restarting", { code: "assistant_offline" }))).toMatchObject({ code: "assistant_offline", retryable: true });
+    // a code with a real setup action stays action-driven, not retry-driven
+    expect(codedFailure(new ApiError(409, "offline", { code: "node_unreachable" }))).toMatchObject({ code: "node_unreachable", action: "wake_computer", retryable: false });
+    expect(codedFailure(new ApiError(500, "boom", { code: "internal" }))).toMatchObject({ code: "", retryable: false });
   });
 
   it("gives an offline computer its button and leaves other errors without a code", () => {
@@ -74,6 +83,7 @@ describe("codedFailure", () => {
 
   it("knows the restart that passes by itself", () => {
     expect(passesBySelf(new ApiError(503, "x", { code: "assistant_offline" }))).toBe(true);
+    expect(passesBySelf(new ApiError(503, "x", { code: "node_reconnecting", delivered: "none", retryable: true }))).toBe(true);
     expect(passesBySelf(new ApiError(409, "x", { code: "no_machine" }))).toBe(false);
   });
 });
@@ -180,7 +190,7 @@ describe("turn errors", () => {
   it("says a signed-out CLI is the one to sign in, not the desktop app, in every language (#9366)", async () => {
     const words = {
       en: ["Claude Code CLI", "Claude desktop app's sign-in doesn't count", "claude auth login", "API key"],
-      "zh-Hans": ["Claude Code 命令行", "Claude 桌面版登录了也不算", "claude auth login", "API Key"],
+      "zh-Hans": ["Claude Code 命令行", "Claude 桌面版的登录状态不与此通用", "claude auth login", "API Key"],
       ja: ["Claude Code CLI", "Claude デスクトップアプリのログインはこれに含まれません", "claude auth login", "API キー"],
     };
     try {
@@ -317,6 +327,8 @@ describe("what the provider wizard reads", () => {
 describe("asking again", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+    resetManagerChoice();
+    setToken("");
     resetReadiness();
   });
 
@@ -373,5 +385,109 @@ describe("asking again", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("clears readiness on manager switch and ignores late probes or refreshes from the previous assistant", async () => {
+    Object.assign(getState(), { features: ["assistant_readiness"] });
+    const json = (r: unknown) => new Response(JSON.stringify(r), { status: 200, headers: { "Content-Type": "application/json" } });
+    const pending: Array<{ url: string; manager: string | null; resolve: (r: Response) => void }> = [];
+    vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+      if (!String(url).includes("/assistant/readiness")) return Promise.resolve(json({}));
+      return new Promise<Response>((resolve) => {
+        pending.push({ url: String(url), manager: new Headers(init?.headers).get(MANAGER_HEADER), resolve });
+      });
+    }));
+    resetReadiness();
+
+    // Start a slow probe under the default assistant, then switch to another assistant.
+    const oldProbe = refreshReadiness({ probe: true });
+    expect(pending).toHaveLength(1);
+    expect(pending[0].manager).toBeNull();
+
+    chooseManager("m-work");
+    expect(currentReadiness()).toBeNull();
+    expect(readinessPending()).toBe(true);
+
+    // The old assistant's probe finishing before the new assistant responds must not mark the new assistant tried or populate its readiness.
+    const workReq = refreshReadiness({ force: true });
+    expect(pending).toHaveLength(2);
+    expect(pending[1].manager).toBe("m-work");
+
+    // Even after the new assistant succeeds with "full", the old assistant's late probe must not overwrite it with "setup".
+    pending[1].resolve(json(ready("full", [step("computer", "ok")])));
+    await workReq;
+    expect(currentReadiness()?.mode).toBe("full");
+
+    pending[0].resolve(json(ready("setup", [step("computer", "todo", { code: "no_machine" })], "computer")));
+    await oldProbe;
+    expect(currentReadiness()?.mode).toBe("full");
+
+    // Switching again before an in-flight plain refresh finishes keeps pending=true when that old refresh settles.
+    const slowWork = refreshReadiness({ force: true });
+    expect(pending).toHaveLength(3);
+    chooseManager(null);
+    expect(currentReadiness()).toBeNull();
+    expect(readinessPending()).toBe(true);
+
+    pending[2].resolve(json(ready("setup", [step("model", "problem", { code: "auth_failed" })], "model")));
+    await slowWork;
+    expect(currentReadiness()).toBeNull();
+    expect(readinessPending()).toBe(true);
+  });
+
+  it("clears cached readiness on credential change and drops late responses from the previous credential", async () => {
+    Object.assign(getState(), { features: ["assistant_readiness"] });
+    const json = (r: unknown) => new Response(JSON.stringify(r), { status: 200, headers: { "Content-Type": "application/json" } });
+    const pending: Array<{ auth: string | null; resolve: (r: Response) => void }> = [];
+    vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+      if (!String(url).includes("/assistant/readiness")) return Promise.resolve(json({}));
+      return new Promise<Response>((resolve) => {
+        pending.push({ auth: new Headers(init?.headers).get("Authorization"), resolve });
+      });
+    }));
+    setToken("tok-a");
+    resetReadiness();
+
+    const first = refreshReadiness({ force: true });
+    pending[0].resolve(json(ready("setup", [step("computer", "todo", { code: "no_machine" })], "computer")));
+    await first;
+    expect(currentReadiness()?.mode).toBe("setup");
+
+    const staleProbe = refreshReadiness({ probe: true });
+    expect(pending).toHaveLength(2);
+
+    // Switching credentials immediately clears cached readiness so a non-forced refresh fetches for the new token.
+    setToken("tok-b");
+    expect(currentReadiness()).toBeNull();
+    expect(readinessPending()).toBe(true);
+
+    const second = refreshReadiness();
+    expect(pending).toHaveLength(3);
+    expect(pending[2].auth).toBe("Bearer tok-b");
+
+    pending[1].resolve(json(ready("setup", [step("model", "problem", { code: "auth_failed" })], "model")));
+    await staleProbe;
+    expect(currentReadiness()).toBeNull();
+    expect(readinessPending()).toBe(true);
+
+    pending[2].resolve(json(ready("full", [step("computer", "ok")])));
+    await second;
+    expect(currentReadiness()?.mode).toBe("full");
+  });
+
+  it("invalidates in-flight forced requests when resetReadiness is called", async () => {
+    Object.assign(getState(), { features: ["assistant_readiness"] });
+    const json = (r: Readiness) => new Response(JSON.stringify(r), { status: 200, headers: { "Content-Type": "application/json" } });
+    let resolve!: (r: Response) => void;
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((r) => (resolve = r))));
+    resetReadiness();
+
+    const stale = refreshReadiness({ force: true });
+    resetReadiness();
+    resolve(json(ready("setup", [step("computer", "todo", { code: "no_machine" })], "computer")));
+    await stale;
+
+    expect(currentReadiness()).toBeNull();
+    expect(readinessPending()).toBe(true);
   });
 });

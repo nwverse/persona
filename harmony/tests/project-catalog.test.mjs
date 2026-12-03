@@ -1,3 +1,4 @@
+import { WorkingPeerOrder } from '../entry/src/main/ets/core/WorkingPeerOrder.ts';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
@@ -5,7 +6,10 @@ import test from 'node:test';
 
 registerHooks({
   resolve(specifier, context, next) {
-    if (context.parentURL?.endsWith('.ets') && ['./Wire','./ProjectCatalog','./SessionSpace','./AgentRepositoryPlace','./InteractionDecision'].includes(specifier)) {
+    if (context.parentURL?.endsWith('.ets') && specifier === '../core/SessionNaming') {
+      return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
+    }
+    if (context.parentURL?.endsWith('.ets') && ['./Wire','./ProjectCatalog','./SessionSpace','./AgentRepositoryPlace','./InteractionDecision','./AgentViews','./AgentViewWire'].includes(specifier)) {
       return { url: new URL(specifier + '.ets', context.parentURL).href, shortCircuit: true };
     }
     return next(specifier, context);
@@ -17,10 +21,34 @@ registerHooks({
   }
 });
 const { ProjectAgent, ProjectCatalog, ProjectWorktree, ProjectBrowserState, projectDirectory } = await import('../entry/src/main/ets/models/ProjectCatalog.ets');
-const { projectOutline, projectHosts, projectSearchAgents, worktreeSpaceCards } = await import('../entry/src/main/ets/models/ProjectOutline.ets');
+const { expandProjectSessions, ProjectLine, projectOutline, projectHosts, projectSearchAgents, worktreeSpaceCards } = await import('../entry/src/main/ets/models/ProjectOutline.ets');
 const { ResourceRow } = await import('../entry/src/main/ets/models/Wire.ets');
 const { SessionSpace, sessionSpace, worktreeForSessionSpace } = await import('../entry/src/main/ets/models/SessionSpace.ets');
 const { AgentSessionInfo,agentHeaderWords,sessionInfoPath } = await import('../entry/src/main/ets/models/AgentSessionInfo.ets');
+
+test('repository families expand only beneath a visible parent and keep stable child row identities', () => {
+  const agent = id => {
+    const data = { session_id: id, machine_id: 'sample', title: id };
+    return new ProjectAgent(ResourceRow.from(data, 'session'), data);
+  };
+  const parent = agent('parent'), child = agent('child'), other = agent('other');
+  const project = {}, tree = {};
+  const outline = () => [parent, other].map(row => {
+    const line = new ProjectLine('session', row.row.key(), project, 2, tree, row);
+    line.first = line.last = true;
+    return line;
+  });
+  const base = outline();
+  const opened = expandProjectSessions(base, row => row === parent ? [child] : []);
+  assert.deepEqual(opened.map(line => line.agent.row.id), ['parent', 'child', 'other']);
+  assert.equal(opened[1].tree, tree);
+  assert.equal(opened[1].level, 3);
+  assert.equal(opened[1].key, 'session/' + child.row.key());
+  assert.deepEqual(opened.map(line => line.last), [false, true, true]);
+  assert.equal(base[0].last, true, 'opening cannot change the cached parent used after collapse');
+  assert.equal(opened[2], base[1], 'unaffected rows preserve identity');
+  assert.deepEqual(expandProjectSessions(base, () => []), base);
+});
 
 test('legacy sessions keep their native brand mark without inventing a runtime or overriding an explicit provider', () => {
   for (const [fields, mark, runtime] of [
@@ -36,13 +64,20 @@ test('legacy sessions keep their native brand mark without inventing a runtime o
 });
 
 test('the Agent title prioritizes active state and worktree and the info sheet retains the separate slot and machine',()=>{
-  const tr=key=>({phone_todo_section_needs:'需要你',agent_group_idle:'已看'}[key] || key);
-  const needs=ResourceRow.from({session_id:'heic',machine_id:'studio',state:'needs_you',slot_index:1},'session');
+  const tr=key=>({needs_you:'需要你',agent_group_idle:'已看',phone_session_error:'出错'}[key] || key);
+  const needs=ResourceRow.from({session_id:'heic',machine_id:'studio',state:'needs_you',slot_index:1,
+    view:{phase:'needs_you',reason:{kind:'terminal_dialog'},counted:true,rank:0}},'session');
   const words=agentHeaderWords(needs,'Mac Studio','photo-sync',true,tr);
   assert.deepEqual([words.full,words.short,words.location],['需要你 · Mac Studio · photo-sync','需要你 · photo-sync','Mac Studio › photo-sync › #1']);
-  const quiet=ResourceRow.from({session_id:'pr',machine_id:'book',state:'idle',slot_name:'review',slot_index:2},'session');
+  const quiet=ResourceRow.from({session_id:'pr',machine_id:'book',state:'idle',slot_name:'review',slot_index:2,
+    view:{phase:'idle',reason:{kind:'seen'},rank:40}},'session');
   const pr=agentHeaderWords(quiet,'MacBook','weather',true,tr);
   assert.deepEqual([pr.full,pr.short,pr.status,pr.location],['MacBook · weather','weather','已看','MacBook › weather › review']);
+  // The manager's view decides, not the frozen state: an interrupted session reads as an error.
+  const failed=ResourceRow.from({session_id:'f',machine_id:'book',state:'unknown',status:'interrupted',
+    view:{phase:'error',reason:{kind:'restart_interrupted',resumable:true},rank:10}},'session');
+  const error=agentHeaderWords(failed,'MacBook','weather',true,tr);
+  assert.deepEqual([error.state,error.short],['error','出错 · weather']);
   assert.equal(sessionInfoPath('/Users/me/code/weather','/Users/me'),'~/code/weather');
   assert.equal(sessionInfoPath('/data00/home/agent/repo',''),'~/repo');
 });
@@ -768,6 +803,26 @@ test('one mounted tab header keeps its arrow, spoken action and handler in sync 
   assert.match(builder,/rotate\(\{angle:this\.tabOpen\(key\)/);
 });
 
+test('Agent repositories retain running order after their worktree sorts by new activity', () => {
+  const catalog = new ProjectCatalog();
+  const machine = row('machine',{id:'m',name:'Machine',online:true});
+  const model = {scope:()=>'home',directoryMachines:[machine]};
+  const working = (id, minute) => session(id,{state:'working',status:'working',cwd:'/project',
+    updated_at:'2026-11-15T10:'+minute+':00Z',last_activity:'2026-11-15T10:'+minute+':00Z'});
+  let prior;
+  const listed = rows => {
+    const order = new WorkingPeerOrder('scope',prior);
+    const projects=catalog.agentDirectory(model,rows,true,'',()=>true,order,()=>20);
+    prior=order;
+    const agents=projects.flatMap(p=>p.trees).flatMap(t=>t.agents.map(a=>a.row.id));
+    const sessions=projects.flatMap(p=>p.trees).flatMap(t=>t.sessions.map(s=>s.id));
+    assert.deepEqual(agents,sessions);
+    return agents;
+  };
+  assert.deepEqual(listed([working('one','02'),working('two','01')]),['one','two']);
+  assert.deepEqual(listed([working('new','09'),working('two','08'),working('one','02')]),['one','two','new']);
+});
+
 test('Agents uses only its admitted inventory and exposes registered workspaces of known, admitted owners', () => {
   const parent=workspace('main',{is_main:true}), child=workspace('feature',{parent_source_id:'main'}),
     idle=workspace('demo',{title:'Demo release',source:'paseo',pinned_at:'2026-02-02T09:00:00Z'}),
@@ -847,7 +902,7 @@ test('an open worktree form adopts its same live name and retries only a fresh r
   canonical={...fresh,cwd:'/different/checkpoint'};page.retryEditor();assert.equal(editor.error,'request_updated');assert.equal(calls.length,1);
 });
 
-test('project search counts scoped pending sessions once across the search; terminal and unread admit only their real query matches', async () => {
+test('project search counts the core\'s counted Needs you rows plus each scoped sessionless card, and admits the core\'s rows', async () => {
   const {projectSearchResult}=await import('../entry/src/main/ets/models/ProjectSearch.ets');
   const owns=(id)=>({profile:{id,manager:'assistant'},owns:(generation,scope)=>generation===1 && scope===id});
   const local=owns('local'), other=owns('other'), removed=owns('removed');
@@ -856,38 +911,25 @@ test('project search counts scoped pending sessions once across the search; term
     const result=ResourceRow.from({session_id:name,machine_id:'mac',manager:'assistant',state,...extra},'session');
     result.group=owner;return result;
   };
-  const wait=row('parent','needs_you'), outside=row('outside','idle'), cross=row('outside','idle','other'),
-    done=row('done','unread'), masked=row('mask','needs_you','local',{hidden_by_directory:true}),
+  const wait=row('parent','needs_you'), done=row('done','unread'), masked=row('mask','needs_you','local',{hidden_by_directory:true}),
     persona=row('persona','needs_you','local',{assistant:true});
-  const rows=[wait,outside,cross,done,masked,persona];
+  const rows=[wait,done,masked,persona];
   const ask=(id,session_id,extra={})=>({id,session_id,machine_id:'mac',...extra});
   const snapshot=(owner,records,generation=1)=>({owner,scope:owner.profile.id,generation,records});
-  const pending=[snapshot(local,[ask('1','parent'),ask('2','child',{folded_under:'parent'}),ask('3','outside'),
-    ask('4','outside'),ask('5','mask'),ask('6','persona'),ask('7','stale',{status:'resolved'}),
-    ask('8','unlisted'),ask('9',''),ask('9',''),ask('10','hidden',{manager:'other'})]),
-    snapshot(other,[ask('11','outside')]),snapshot(local,[ask('old-owner-generation','old')],0),
-    snapshot(removed,[ask('lost-owner','lost')])];
-  const search=(quick,machine,filtered)=>projectSearchResult(root,rows,{queryMatches:[wait.key(),done.key()],
-    filtered:filtered.map(r=>r.key()),filter_counts:{needsYou:1,unread:1,working:0,terminal:1}},
+  const pending=[snapshot(local,[ask('1','parent'),ask('9',''),ask('9',''),ask('7','',{status:'resolved'}),
+    ask('held','',{kind:'plan',delegating:true}),ask('10','',{manager:'other'})]),
+    snapshot(other,[ask('11','')]),snapshot(local,[ask('old-owner-generation','')],0),snapshot(removed,[ask('lost-owner','')])];
+  // The core's projection: its counts are the counted views among the query's matches.
+  const search=(quick,machine,filtered)=>projectSearchResult(root,rows,{counts:{needsYou:1},
+    filtered:filtered.map(r=>r.key()),filter_counts:{needsYou:2,unread:1,working:0,terminal:1}},
     pending,machine,quick,row=>row.key());
-  const general=search('all','',[wait,done]);
-  assert.deepEqual(general.counts,{needsYou:5,unread:1,working:0,terminal:1});
-  assert.deepEqual(general.rows,new Set([wait.key(),done.key()]));
+  const general=search('all','',[wait,done,masked,persona]);
+  assert.deepEqual(general.counts,{needsYou:3,unread:1,working:0,terminal:1});
+  assert.deepEqual(general.rows,new Set([wait.key(),done.key()]),'hidden and Persona rows are no project rows');
   const localMachine=JSON.stringify(['local','assistant','mac']);
-  const needs=search('needsYou',localMachine,[wait]);
-  assert.equal(needs.counts.needsYou,4);
-  assert.deepEqual(needs.rows,new Set([wait.key(),outside.key()]));
-  assert.deepEqual(search('terminal',localMachine,[done]).rows,new Set([done.key()]));
-  assert.deepEqual(search('unread',localMachine,[done]).rows,new Set([done.key()]));
-  pending.splice(0,pending.length,snapshot(local,[
-    {interaction:ask('supervised','child',{folded_under:'parent',kind:'screen',delegating:true})},
-    ask('outside-agent','',{kind:'plan',delegating:true})
-  ]));
-  assert.equal(search('needsYou',localMachine,[wait]).counts.needsYou,0);
-  assert.deepEqual(search('needsYou',localMachine,[wait]).rows,new Set());
-  pending[0].records.push(ask('mine','parent',{kind:'question',delegating:true}));
+  assert.equal(search('needsYou',localMachine,[wait]).counts.needsYou,2);
   assert.deepEqual(search('needsYou',localMachine,[wait]).rows,new Set([wait.key()]));
-
+  assert.deepEqual(search('unread',localMachine,[done]).rows,new Set([done.key()]));
 });
 
 test('the repository tree keeps matching workspace paths with no sessions and projects only the selected source rows', () => {
@@ -908,7 +950,7 @@ test('the repository tree keeps matching workspace paths with no sessions and pr
 test('active project search follows the same fixed navigation field and separate scalable filter controls as compact Agents', () => {
   const source=readFileSync(new URL('../entry/src/main/ets/components/ProjectsPage.ets',import.meta.url),'utf8');
   const search=source.split('@Builder searchAndFilter()')[1].split('@Builder projectMenu(')[0];
-  assert.match(search,/\.height\(this\.compact \? 44 :/);
+  assert.match(search,/\.constraintSize\(\{minHeight:this\.compact \? 44 :/);
   assert.match(search,/\.margin\(this\.compact \? 0 :/);
   assert.match(search,/Row\(\{space:this\.searchMode \? 11 : 8\}\)/);
   assert.match(search,/\.width\(44\)\.height\(44\).*\n[^\n]*\.accessibilityText\(tr\('cancel'\)\)/);
@@ -941,4 +983,33 @@ test('the compact project quick bar opens the real grouping menu and restores a 
   assert.deepEqual(calls,[true,'observe','restore']);assert.equal(page.quick,'unread');
   assert.deepEqual([catalog.browser.query,catalog.browser.searchGrouping,catalog.browser.machine],['','machine','owner-scoped']);
   catalog.browser.clear();assert.deepEqual([catalog.browser.searchActive,catalog.browser.searchQuick,catalog.browser.searchGrouping,catalog.browser.machine],[false,'','','']);
+});
+
+test('worktrees pinned in Orca come first in the server pin order, their repository ahead of an older hub pin time (#19323)', () => {
+  const trip = { project_id: 'trip', project_name: 'Trip' };
+  const projects = projectDirectory([workspace('plain', trip), workspace('second', { ...trip, pin_order: 2 }),
+    workspace('main', { ...trip, is_main: true }), workspace('first', { ...trip, pin_order: 1 }), workspace('zero', { ...trip, pin_order: 0 }),
+    workspace('legacy', { source: 'paseo', project_id: 'notes', project_name: 'Notes', pinned_at: '2026-02-02T09:00:00Z' })], [], [machine]);
+  assert.deepEqual(projects.map(p => p.title), ['Trip', 'Notes']);
+  assert.deepEqual(projects[0].roots.map(t => t.sourceId), ['first', 'second', 'main', 'plain', 'zero']);
+  assert.deepEqual(projects[0].roots.map(t => t.pinnedAt > 0), [true, true, false, false, false]);
+  assert.ok(projects[1].roots[0].pinnedAt > 0);
+});
+
+test('split-pane width drives outline density and worktree headers outrank subordinate agent titles', () => {
+  const source = readFileSync(new URL('../entry/src/main/ets/components/ProjectsPage.ets', import.meta.url), 'utf8');
+  const methods = source.slice(source.indexOf('  private narrowOutline()'), source.indexOf('  private treeInset('));
+  const environment = { windowWidthPx: 2200, fontScale: 1 };
+  const Page = new Function('nativeEnvironment', 'PhoneStyle', 'return ' + stripTypeScriptTypes('class Page {' + methods + '}'))(environment, { page: 16 });
+  const page = new Page();
+  page.getUIContext = () => ({ px2vp: px => px / 3, vp2px: vp => vp * 3 });
+  page.paneWidthVp = 240;
+  assert.equal(page.narrowOutline(), true);
+  page.paneWidthVp = 340;
+  assert.equal(page.narrowOutline(), false);
+  assert.ok(page.spaceCardScale() >= 0.88 && page.spaceCardScale() < 1);
+  const treeBlock = source.slice(source.indexOf('  @Builder treeLine('), source.indexOf('  @Builder subsidiaryLine('));
+  assert.match(treeBlock, /Tokens\.typeSize\('secondary'/);
+  assert.match(treeBlock, /\.fontWeight\(FontWeight\.Medium\)/);
+  assert.match(source, /AgentDirectoryRowContent\(\{[\s\S]*subordinate:\s*true/);
 });

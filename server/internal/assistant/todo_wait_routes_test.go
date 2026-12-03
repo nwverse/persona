@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -16,6 +17,7 @@ import (
 // parked rows and omit it on non-waiting rows (#16168).
 func TestTodosRoutesEmitTypedWait(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, _ *db.DB) {
+		setTodosV2Enabled(t, e.s, false)
 		ctx := context.Background()
 		now := time.Now().UTC().Truncate(time.Second)
 		sentAt := now.Add(-20 * time.Minute)
@@ -132,31 +134,35 @@ func TestActiveBlockerWaitEmitsTypedTodoWait(t *testing.T) {
 	list := []listedTodo{
 		{
 			Todo: Todo{ID: "t1", Title: "Deploy release"},
-			ActiveBlockers: []todoActiveBlockerView{
-				{ID: "b1", Kind: todoBlockerKindExternalPR, TargetRef: "https://github.com/example/app/pull/77", State: "active"},
+			ActiveBlockers: []assistantwire.TodoActiveBlocker{
+				{ID: "b1", Kind: assistantwire.TodoActiveBlockerKindExternalPr, TargetRef: "https://github.com/example/app/pull/77", State: assistantwire.TodoBlockerStateActive},
 			},
 		},
 		{
 			Todo: Todo{ID: "t2", Title: "Publish docs"},
-			ActiveBlockers: []todoActiveBlockerView{
-				{ID: "b2", Kind: "external_target", TargetRef: "Upstream CDN rollout", State: "active"},
-				{ID: "b3", Kind: "external_target", TargetRef: "DNS propagation", State: "active"},
+			ActiveBlockers: []assistantwire.TodoActiveBlocker{
+				{ID: "b2", Kind: "external_target", TargetRef: "Upstream CDN rollout", State: assistantwire.TodoBlockerStateActive},
+				{ID: "b3", Kind: "external_target", TargetRef: "DNS propagation", State: assistantwire.TodoBlockerStateActive},
 			},
 		},
 	}
-	views := []assistantwire.TodoSummary{
-		{Phase: assistantwire.TodoPhaseTodo, Section: assistantwire.TodoListSectionTodo, Reason: assistantwire.TodoReasonRest},
-		{Phase: assistantwire.TodoPhaseTodo, Section: assistantwire.TodoListSectionTodo, Reason: assistantwire.TodoReasonRest},
+	facts := make([]projection.Facts, len(list))
+	for i, row := range list {
+		facts[i] = projectionFacts(row, nil, nil)
+		facts[i].TodosV2 = true
 	}
-	waits := make([]*assistantwire.TodoWait, 2)
-	applyActiveBlockersToViews(list, views, waits)
+	views, waits := projection.ViewsAndWaits(facts, time.Now())
 
 	if waits[0] == nil || waits[0].Kind != assistantwire.TodoWaitKindPrMerge ||
 		waits[0].WaitingOn != "example/app#77" || waits[0].URL != "https://github.com/example/app/pull/77" {
 		t.Fatalf("unexpected PR blocker wait: %+v", waits[0])
 	}
 	if waits[1] == nil || waits[1].Kind != assistantwire.TodoWaitKindExternalEvent ||
-		waits[1].WaitingOn != "Upstream CDN rollout (+1 more)" {
+		waits[1].WaitingOn != "Upstream CDN rollout" {
 		t.Fatalf("unexpected external blocker wait: %+v", waits[1])
+	}
+	if line := views[1].Line; !line.HasKey(assistantwire.TodoLineKeyParked) ||
+		line.Args[assistantwire.TodoLineArgReason] != "Upstream CDN rollout" || line.Args["remaining"] != "1" {
+		t.Fatalf("external blocker did not send a target and separate count: %+v", line)
 	}
 }

@@ -57,8 +57,9 @@ if (!before && !counts.todo) {
   process.exit(1);
 }
 const SEGMENTS = ["待办", "机器", "仓库", "项目", "状态"];
-// the complete list's quick filters (lib/agent-filter.ts), the paged list's chips too on a hub with sessions_quick_filters
-const QUICK = ["全部", "需要你", "完成未看", "工作中", "后台等待中", "飞书群", "终端"];
+// the complete list's quick filters (lib/agent-filter.ts), the paged list's chips too on a hub with sessions_quick_filters;
+// In a tab (在标签页中) is no longer offered (2026-12-02)
+const QUICK = ["全部", "需要你", "完成未看", "工作中", "后台等待中", "飞书群"];
 
 const browser = await chromium.launch({ channel, headless: true });
 try {
@@ -128,7 +129,7 @@ try {
     const pagedChips = await chipNames();
     check(pagedChips[0] === "全部" && pagedChips.every((name) => QUICK.includes(name)), `${theme}: the paged list's chips are the complete list's quick filters`, pagedChips.join(" / "));
     const pagedMenu = await listMenu("paged-menu");
-    check(pagedMenu.includes("已归档的 Agent") && !pagedMenu.includes("状态优先") && !pagedMenu.includes("最近更新"), `${theme}: the paged list's ⋯ has archives and no activity sort`, pagedMenu.join(" / "));
+    check(pagedMenu.includes("已归档会话") && !pagedMenu.includes("状态优先") && !pagedMenu.includes("最近更新"), `${theme}: the paged list's ⋯ has archives and no activity sort`, pagedMenu.join(" / "));
     const sections = () => paged.locator("[data-session-group]").evaluateAll((els) => els.map((el) => ({
       key: el.getAttribute("data-session-group") ?? "",
       name: el.querySelector("button[aria-expanded]")?.querySelector("span")?.textContent ?? el.querySelector("button[aria-expanded]")?.textContent ?? "",
@@ -158,6 +159,9 @@ try {
     await load();
     await paged.waitFor({ timeout: 20_000 });
     check(true, `${theme}: unpinned, the paged list again`);
+
+    // In a tab is no longer offered: nearly every Agent runs in a terminal tab (2026-12-02)
+    check(await paged.getByRole("radio", { name: /^在标签页中/ }).count() === 0, `${theme}: no In a tab chip`);
 
     // By machine and By state stay paged; By repository takes the complete list
     for (const [label, name] of [["机器", "paged-machine"], ["状态", "paged-state"]]) {

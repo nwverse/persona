@@ -6,7 +6,7 @@
 // it as "Close…" (#7125, closeOffer), which closes a busy agent too after saying what that interrupts.
 import { useSyncExternalStore } from "react";
 import { api, ApiError, errorText, sessionPath } from "./api";
-import { sessionDeletable, sessionMenuActions, sessionTitle, stateOf } from "./format";
+import { sessionDeletable, sessionMenuActions, sessionTitle, activityOf, stateOf } from "./format";
 import { dropSession, getState, refresh, upsertSession, useStore } from "./store";
 import { toast } from "../ui/atoms";
 import { t } from "../i18n";
@@ -19,7 +19,7 @@ export const AGENT_ARCHIVE_CLOSE_FEATURE = "agent_session_archive_close";
 /** Busy as the manager counts it for an archive (agent_archives.go agentArchiveBusy): working, starting, waiting for an
  *  answer, background work, running subagents or workflows. Awaiting the user's reply is not busy. */
 export function archiveBusy(s: Session): boolean {
-  const st = stateOf(s);
+  const st = activityOf(s);
   return Boolean(
     s.starting || s.status === "working" || s.status === "blocked" || st === "working" || st === "needs_you" ||
       s.background_working || s.background_waiting || (s.pending_interactions ?? 0) > 0 ||
@@ -61,7 +61,7 @@ export function archiveOffers(s: Session, features: readonly string[]): { archiv
   const agent = s.agent ?? "";
   const resumable = agent === "" || agent === "claude" || ((agent === "codex" || agent === "traex") && Boolean(s.started_by_persona));
   const agy = agent === "agy" && (!s.source_kind || (s.source_kind === "runtime" && s.capabilities?.close === true));
-  const open = stateOf(s) !== "offline" && s.status !== "offline" && !s.start_error;
+  const open = activityOf(s) !== "offline" && s.status !== "offline" && !s.start_error;
   const closable = features.includes(AGENT_ARCHIVE_CLOSE_FEATURE) && (agy || (!s.source_kind && resumable)) && open;
   return { archive, close: !closable ? "no" : closeBusy(s) ? "busy" : "ok" };
 }
@@ -147,16 +147,22 @@ export function noteArchivedList(rows: Session[]) {
 }
 
 export function noteArchived(s: Session, archived: boolean) {
-  if (archived) known.set(keyOf(s.machine_id, s.session_id), { ...s, archived: true });
-  else known.delete(keyOf(s.machine_id, s.session_id));
+  if (archived) {
+    known.set(keyOf(s.machine_id, s.session_id), { ...s, archived: true });
+  } else {
+    known.delete(keyOf(s.machine_id, s.session_id));
+    const existing = getState().sessions[s.machine_id]?.find((x) => x.session_id === s.session_id);
+    if (existing?.archived) upsertSession({ ...existing, archived: false });
+  }
   knownChanged();
 }
 
 /** Whether mid/sid is archived as this page last saw it, outside React: the automatic reads of an open chat stop for
  *  an archived session, which gets no new lines (#13677). Back in the lists, it is not archived any more. */
 export function archivedNow(mid: string, sid: string): boolean {
-  if (!known.has(keyOf(mid, sid))) return false;
-  return !getState().sessions[mid]?.some((x) => x.session_id === sid);
+  const row = getState().sessions[mid]?.find((x) => x.session_id === sid);
+  if (row) return Boolean(row.archived);
+  return known.has(keyOf(mid, sid));
 }
 
 /** The archived session mid/sid as this page last saw it; undefined when it is not known to be archived. */
@@ -169,9 +175,8 @@ export function useArchived(mid: string, sid: string): Session | undefined {
     () => knownRev,
     () => knownRev,
   );
-  // back in the lists (new activity restored it, or another device did): not archived any more
-  const listed = useStore((st) => Boolean(st.sessions[mid]?.some((x) => x.session_id === sid)));
-  return listed ? undefined : known.get(keyOf(mid, sid));
+  const row = useStore((st) => st.sessions[mid]?.find((x) => x.session_id === sid));
+  return row && !row.archived ? undefined : known.get(keyOf(mid, sid)) ?? row;
 }
 
 // ── the actions, with their toasts (tests pass their own deps) ──

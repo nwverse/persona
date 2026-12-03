@@ -276,6 +276,9 @@ func (s *Service) startRefused(ctx context.Context, machine, launcher string, er
 	if err != nil && !coded {
 		return
 	}
+	if coded && re.Code == proto.CodeLauncherMissing {
+		s.invalidateLauncherListCache(machine)
+	}
 	cur := s.readinessRecordNow(ctx).Start
 	if err == nil && (cur == nil || cur.Machine != machine || cur.Launcher != launcher) {
 		return // nothing to clear: no write on every start
@@ -568,6 +571,8 @@ func (s *Service) readinessModel(ctx context.Context, lang i18n.Lang, d Device, 
 				}
 				ev = append(ev, readinessEvidence{at: h.CheckedAt, code: proto.TurnErrorRateLimited, occurrence: occurrence})
 			}
+		case h.State == healthNotLoggedIn:
+			ev = append(ev, readinessEvidence{at: h.CheckedAt, code: proto.TurnErrorNotLoggedIn})
 		case time.Since(h.CheckedAt) >= healthStale:
 		case h.State == healthOK:
 			ev = append(ev, readinessEvidence{at: h.CheckedAt, ok: true})
@@ -607,6 +612,9 @@ func (s *Service) readinessModel(ctx context.Context, lang i18n.Lang, d Device, 
 	}
 	if newest != nil {
 		code := newest.code
+		if code == proto.TurnErrorRuntimeStepDesync {
+			code = "" // the runtime cancelled its own tool steps: nothing about the model's setup (#18239)
+		}
 		if code == "" {
 			code = turnErrorCode(newest.text)
 		}

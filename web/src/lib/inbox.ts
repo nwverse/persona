@@ -13,13 +13,11 @@ import { useEffect, useRef, useSyncExternalStore } from "react";
 import { api, ApiError, enc, errorText } from "./api";
 import type { AgentMutes } from "./agent-groups";
 import { agentName } from "./agent-kind";
-import { connectorOpenTitle } from "./connector-profiles";
-import { contextBody } from "./context-body";
 import type { Route } from "./router";
 import { isResumed } from "./reconnect";
 import { sameValue } from "./stable-lines";
 import { onHubEvent } from "./store";
-import type { Interaction, Session } from "./types";
+import type { GatedCommandSummary, Interaction, Session } from "./types";
 import { toast } from "../ui/atoms";
 import { byTime } from "./times";
 import { homeKey } from "./folded-rows";
@@ -29,6 +27,8 @@ import type { ChainEntry, InboxHandling, InboxRelated, InboxStatus, InboxSuggest
 import { actedText, actOnSuggestion, statusOf } from "./inbox-suggestion"; // not inbox-events.ts: that one is the Inbox page's
 import type { MailAccount } from "./agent-settings";
 import type { ExternalRef } from "../features/external-sources/api";
+import type { InboxStoredSources } from "./inbox-sources-wire";
+import type { InboxHandoffOffers, InboxItemOffers } from "./inbox-offers-wire";
 
 // Not the Inbox's: re-exported from their own modules until their importers import them from there (#11538).
 export { withToken } from "./media-url";
@@ -103,7 +103,9 @@ export interface InboxTodoForward {
   forwarded_at?: string;
 }
 
-export interface InboxItem {
+/** `can_reply` / `can_draft` (InboxItemOffers): what its manager offers now (#19151); absent from an older hub, whose
+ *  items keep the clients' own rules (lib/inbox-handoff.ts). */
+export interface InboxItem extends InboxItemOffers {
   id: string;
   /** The manager whose inbox it is, in the hub's merged list (docs/protocol/protocol.md "Per-manager routing"); none: the default.
    *  Two managers may list the same id (one account in both): an item is its id and its manager (itemKey). */
@@ -150,12 +152,18 @@ export interface InboxItem {
   /** Only in GET /inbox/{id}, for a mail: whether the hub clipped the newest mail's text when it stored `context`.
    *  Absent: the hub does not know (or is from before it sent this). Read it through storedMailClipping (lib/mail-stored.ts). */
   mail_body_truncated?: boolean;
+  /** Only in GET /inbox/{id}: the knowledge base chat it came from, when there is one (#15356). */
+  kb_chat?: { id: string; path?: string } | null;
+  /** Only in GET /inbox/{id}, for the user's own devices: the one-tap hand-off asks in this page's language and the
+   *  Agents it can go to now (#19151); absent from an older hub. */
+  handoff?: InboxHandoffOffers;
   agent?: InboxAgent;
   /** Deterministic PR/Issue auto-forward status and linked to-do metadata (#12492). */
   todo_forward?: InboxTodoForward;
   /** New foreign mail translated by the hub as it came in (for a device whose Settings › Translation asks), by target language. */
   translations?: Record<string, { subject: string; preview: string }>;
-  /** What it grew out of (docs/assistant/inbox.md "Relationships: parents and children"): another item, a todo or an agent session ("<machine>/<session>"). */
+  /** What it grew out of (docs/assistant/inbox.md "Relationships: parents and children"): another item, a todo, a
+   *  coding Agent's session ("<machine>/<session>") or a personal Agent's session ("<source>:<sessionKey>"). */
   parent?: InboxParent;
   /** The folder path it is filed under ("work/alerts/engine"; docs/assistant/inbox.md "Folders"); absent: unfiled. `folder_by`
    *  says who filed it: the model, or the user (then the model leaves it alone). */
@@ -211,11 +219,11 @@ export interface InboxMute extends InboxMuteOption {
   manager?: string;
 }
 
-export type InboxParentKind = "inbox" | "todo" | "session";
+export type InboxParentKind = "inbox" | "todo" | "session" | "agent";
 export interface InboxParent { kind: InboxParentKind; id: string; by?: "continues" | "connector" | "user" }
 
-/** GET /api/v1/inbox/tree/{kind}/{id}: the node's ancestors (nearest first; the last may be a todo or a session,
- * with no item) and the items right under it. */
+/** GET /api/v1/inbox/tree/{kind}/{id}: the node's ancestors (nearest first; the last may be a todo, a coding Agent
+ * session or a personal Agent session, with no item) and the items right under it. */
 export interface InboxTree {
   node: InboxParent;
   item?: InboxItem;
@@ -231,6 +239,7 @@ export function itemRoute(it: { id: string; manager?: string }): Extract<Route, 
 }
 
 export interface InboxConnector {
+  preview_media?: import("./connectors").ThreadMedia[];
   thread: string;
   /** The row's tag: "review requested". */
   label?: string;
@@ -285,30 +294,6 @@ export function connectorReference(it: InboxItem): string | undefined {
   return t && t.includes("#") ? t : undefined;
 }
 
-/** The button that opens a connector item's `open_url`, where the user answers it. */
-export function openTitle(it: InboxItem): string {
-  const url = it.connector?.open_url;
-  if (url?.startsWith("sms:")) return t("lib-inbox.reply_in_messages");
-  return connectorOpenTitle(it.source) ?? (url ? tightCJK(t("lib-inbox.open_in", { name: it.account_name || it.source })) : t("lib-inbox.open"));
-}
-
-/**
- * Drops template spaces between adjacent Chinese characters. Spaces around Latin product names remain;
- * other scripts are left alone.
- */
-export function tightCJK(text: string): string {
-  return text.replace(/(?<=\p{Script=Han}) (?=\p{Script=Han})/gu, "");
-}
-
-/** A connector item's `open_url` as the browser opens it; an sms: one carries the reply as its body (the kept edit, or
- *  the AI twin's draft). */
-export function openURL(it: InboxItem): string | undefined {
-  const raw = it.connector?.open_url;
-  if (!raw) return undefined;
-  const draft = unsentReplies.get(itemKey(it)) ?? agentDraft(it);
-  return raw.startsWith("sms:") && draft ? `${raw}&body=${encodeURIComponent(draft)}` : raw;
-}
-
 const AT_ME = t("lib-inbox.kind_at_me");
 
 /** The short tag next to the title. */
@@ -328,11 +313,6 @@ export function kindLabel(it: InboxItem): string | undefined {
     default:
       return undefined;
   }
-}
-
-/** @me is red (it is about you); every other tag is neutral. */
-export function labelIsUrgent(it: InboxItem): boolean {
-  return it.kind === "mention" || kindLabel(it) === AT_ME;
 }
 
 export function docTypeName(type?: string): string {
@@ -376,20 +356,6 @@ export function agentDraft(it: InboxItem): string | undefined {
   return it.agent?.state === "drafted" && it.agent.draft ? it.agent.draft : undefined;
 }
 
-/** A proposed status move's key: its row and field. */
-export const docChangeKey = (c: DocChange) => `${c.ref}|${c.field}`;
-
-/** The AI twin's proposed status moves the user left ticked (`dropped`: the unticked ones' docChangeKey): what goes
- *  with the reply. */
-export function keptChanges(it: InboxItem, dropped: readonly string[]): DocChange[] {
-  const changes = agentDraft(it) ? it.agent?.changes ?? [] : [];
-  return dropped.length ? changes.filter((c) => !dropped.includes(docChangeKey(c))) : changes;
-}
-
-export function agentWorking(it: InboxItem): boolean {
-  return it.agent?.state === "queued" || it.agent?.state === "running";
-}
-
 /** Item ids are `lark:<feed>:<pos>` / `mail:<acc>:<thread>:<uid>`: the colons stay as they are in the path. */
 export function itemPath(id: string): string {
   return `/inbox/${enc(id).replace(/%3A/gi, ":")}`;
@@ -419,16 +385,6 @@ export interface InboxFilter {
   query: string;
   folder?: string;
 }
-
-export const KIND_FILTERS: { key: string; label: string }[] = [
-  { key: "mention", label: AT_ME },
-  { key: "dm", label: t("lib-inbox.kind_dm") },
-  { key: "group", label: t("lib-inbox.kind_group") },
-  { key: "bot", label: t("lib-inbox.kind_bot") },
-  { key: "doc", label: t("lib-inbox.filter_doc") },
-  { key: "mail", label: t("lib-inbox.kind_mail") },
-  { key: "agent", label: "Agent" },
-];
 
 function hasText(fields: (string | undefined)[], query: string): boolean {
   const q = query.trim().toLowerCase();
@@ -474,21 +430,6 @@ export function badgeCount(items: InboxItem[]): number {
   return items.filter((it) => !isDone(it) && !it.read && statusOf(it) === "action").length;
 }
 
-/** The connectors with items in the list (GitHub…), one filter chip each, in the order they first come. */
-export function connectorSources(items: InboxItem[]): { id: string; name: string }[] {
-  const seen = new Map<string, string>();
-  for (const it of items) if (it.connector && !isLarkSource(it) && !seen.has(it.account)) seen.set(it.account, it.account_name || it.source);
-  return [...seen].map(([id, name]) => ({ id, name }));
-}
-
-/** Mail accounts for the filter chips: the hub's list, else the ones the items name. */
-export function mailAccounts(accounts: MailAccount[], items: InboxItem[]): MailAccount[] {
-  if (accounts.length) return accounts;
-  const seen = new Map<string, MailAccount>();
-  for (const it of items) if (it.source === "mail" && !seen.has(it.account)) seen.set(it.account, { id: it.account, email: it.account_name || it.account });
-  return [...seen.values()];
-}
-
 // ── agents waiting on the user (they head "Needs you") ────────
 
 /** Muted: the agent itself, or its space unless the agent was turned back on there (the hub's rule). A child session's
@@ -503,15 +444,24 @@ export function interactionMuted(ix: Interaction, sessions: Record<string, Sessi
   return Boolean(space && mutes.spaces.includes(`${ix.machine_id}/${space}`));
 }
 
-/** What it waits for: "Claude is asking you", "Plan waiting for your approval"…; Persona's ask_user and other agents by
- *  name: the card's own name for an agent the app doesn't know (a Paseo provider's label, "Grok", #8142), never its id. */
+/** What it waits for: "Persona is asking you", "Plan waiting for your approval"…; ask_user and other agents by name:
+ *  the card's own name for an agent the app doesn't know (a Paseo provider's label, "Grok", #8142), never its id. */
 export function interactionTitle(ix: Interaction): string {
   if (ix.tool_name === "ask_user") return t("lib-inbox.ix_persona_asks");
   const name = ix.agent && ix.agent !== "claude" ? agentName(ix.agent, ix.agent_label) : "";
   if (name && ix.kind === "question") return t("lib-inbox.ix_named_asks", { name });
   if (name && ix.kind === "permission") return t("lib-inbox.ix_named_permission", { name });
   if (ix.kind === "elicitation") return ix.elicitation?.mode === "url" ? t("lib-inbox.ix_elicitation_url") : t("lib-inbox.ix_elicitation_form");
-  return { question: t("lib-inbox.ix_claude_asks"), plan: t("lib-inbox.ix_plan"), permission: t("lib-inbox.ix_permission"), screen: t("lib-inbox.ix_screen") }[ix.kind];
+  if (ix.agent === "claude" && ix.kind === "question") return t("lib-inbox.ix_named_asks", { name: "Claude" });
+  return { question: t("lib-inbox.ix_persona_asks"), plan: t("lib-inbox.ix_plan"), permission: t("lib-inbox.ix_permission"), screen: t("lib-inbox.ix_screen") }[ix.kind];
+}
+
+export function gatedCommandRiskLabel(risk: GatedCommandSummary["risk"]): string {
+  switch (risk) {
+    case "read": return t("lib-inbox.gated_read");
+    case "write": return t("lib-inbox.gated_write");
+    default: return t("lib-inbox.gated_unknown");
+  }
 }
 
 /** What it asks, in a line. */
@@ -522,6 +472,11 @@ export function interactionAsk(ix: Interaction): string {
     case "question":
       return ix.questions?.[0]?.question || ix.summary || "";
     case "permission":
+      if (ix.gated_command) {
+        const risk = gatedCommandRiskLabel(ix.gated_command.risk);
+        const reference = ix.gated_command.references?.[0];
+        return reference ? `${risk} · ${reference}` : risk;
+      }
       return ix.summary || str(input?.description) || str(input?.command) || ix.tool_title || ix.tool_name || "";
     case "screen":
       return ix.dialog?.question || ix.summary || "";
@@ -536,7 +491,7 @@ export function waitingAgents(interactions: Interaction[], sessions: Record<stri
   if (f.source || f.folder || (f.kind && f.kind !== "agent")) return [];
   // a card a task's supervisor holds is not the user's yet (lib/supervisor-held.ts)
   const shown = interactions
-    .filter((ix) => !supervisorHeld(ix) && !interactionMuted(ix, sessions, mutes) && hasText([ix.session_title, ix.summary, interactionTitle(ix), interactionAsk(ix)], f.query))
+    .filter((ix) => !ix.mirror_of && !supervisorHeld(ix) && !interactionMuted(ix, sessions, mutes) && hasText([ix.session_title, ix.summary, interactionTitle(ix), interactionAsk(ix)], f.query))
     .sort((a, b) => byTime(a.created_at, b.created_at) || a.id.localeCompare(b.id));
   return withChildCardsUnderParents(shown);
 }
@@ -550,15 +505,6 @@ function withChildCardsUnderParents(cards: Interaction[]): Interaction[] {
   const at = new Map<string, number>();
   for (const ix of cards) if (!at.has(group(ix))) at.set(group(ix), at.size);
   return [...cards].sort((a, b) => at.get(group(a))! - at.get(group(b))!);
-}
-
-function escAttr(s: string) {
-  return s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
-/** `<persona-context kind="…" title="…" url="…">` the way the app writes it (ContextRef.xml). */
-export function contextXML(kind: string, title: string, url: string, text: string): string {
-  return `<persona-context kind="${kind}" title="${escAttr(title)}" url="${escAttr(url)}">\n${contextBody(text)}\n</persona-context>`;
 }
 
 /** "Hand to AI" to Persona's main conversation (docs/assistant/inbox.md "Item actions"): the item's manager sends text there
@@ -639,38 +585,14 @@ export interface InboxTriageSource {
   read_reason?: string;
 }
 
-/** What a state says when the hub gives no reason (the same words on iOS and Android). */
-export const TRIAGE_REASONS: Record<string, string> = {
-  unconfigured: t("lib-inbox.triage_unconfigured"),
-  paused: t("lib-inbox.triage_paused"),
-  error: t("lib-inbox.triage_error"),
-  timeout: t("lib-inbox.triage_timeout"),
-  behind: t("lib-inbox.triage_behind"),
-};
-
-/**
- * The banner over the list while new items wait for triage; null when none wait, triage is ok, or the hub is older.
- * One source waiting names it ("3 Lark messages waiting to be sorted: …"), several do not; the reason is the hub's, else the
- * state's words (an unknown state without a reason says only how many wait). `configure`: "Set up", only for a model
- * not set up.
- */
-export function triageBanner(tr: InboxTriage | null | undefined): { text: string; configure: boolean } | null {
-  if (!tr || typeof tr !== "object" || !tr.state || tr.state === "ok" || !(Number(tr.waiting) > 0)) return null;
-  const sources = (Array.isArray(tr.sources) ? tr.sources : []).filter((x) => x && Number(x.waiting) > 0);
-  const name = sources.length === 1 ? (sources[0].name ?? "").trim() : "";
-  const reason = (tr.reason ?? "").trim() || TRIAGE_REASONS[tr.state] || "";
-  const count = Number(tr.waiting);
-  const waiting = name ? t("lib-inbox.triage_waiting_named", { count, name }) : t("lib-inbox.triage_waiting", { count });
-  const text = reason ? t("lib-inbox.triage_waiting_reason", { waiting, reason }) : waiting;
-  return { text, configure: tr.state === "unconfigured" };
-}
-
 // ── the list, shared by the page and the sidebar badge ───
 
 interface InboxState {
   items: InboxItem[];
   /** The hub's triage state from the last list; null from an older hub. */
   triage: InboxTriage | null;
+  /** Every retained built-in source, including completed history. Null from an old or mixed-version hub (unknown). */
+  storedSources: InboxStoredSources | null;
   loaded: boolean;
   loading: boolean;
   error: string;
@@ -699,7 +621,7 @@ interface InboxState {
   routing: string[];
 }
 
-const EMPTY: InboxState = { items: [], triage: null, loaded: false, loading: false, error: "", sending: [], uncertainReplies: {}, moving: [], history: [], historyMore: [""], historyLoading: false, historyError: {}, doneDays: {}, groupLoading: [], groupComplete: [], routing: [] };
+const EMPTY: InboxState = { items: [], triage: null, storedSources: null, loaded: false, loading: false, error: "", sending: [], uncertainReplies: {}, moving: [], history: [], historyMore: [""], historyLoading: false, historyError: {}, doneDays: {}, groupLoading: [], groupComplete: [], routing: [] };
 let state: InboxState = EMPTY;
 const listeners = new Set<() => void>();
 /** A Map that tells its watchers when it changes. The unsent replies live outside InboxState: a keystroke in the draft
@@ -889,7 +811,7 @@ let again = false;
 /** The hub's last list as it came (before the marks were laid over it) and what names it: its cursor, so a reload asks
  * only for what changed since (docs/protocol/protocol.md "Inbox delta"), and its validator, sent as If-None-Match: a
  * 304 says the list is still this one ("Inbox validator"). Memory only: a page's first list is whole. */
-let lastList: { etag: string; cursor: string; items: InboxItem[]; triage: InboxTriage | null } | null = null;
+let lastList: { etag: string; cursor: string; items: InboxItem[]; triage: InboxTriage | null; storedSources: InboxStoredSources | null } | null = null;
 /** What a reload sends before it has a validator: a tag no list has, which asks the hub for its own. */
 const NO_LIST_TAG = 'W/"i1-"';
 /** Until when reloads ask without `since`: an answer had no cursor (an older hub or manager, or one that failed), so the
@@ -938,7 +860,7 @@ export function reloadInbox(): Promise<void> {
           // "0" until a list is held: one no list has, so the hub answers the whole list and its cursor
           const since = Date.now() < deltasOff ? "" : held?.cursor || "0";
           // If-None-Match too: a hub that knows no `since` still answers a list it has with a 304
-          const r = await api<{ items?: InboxItem[]; triage?: InboxTriage; cursor?: string; delta?: boolean; removed?: { id: string; manager?: string }[] }>(`/inbox?sources=all${since && `&since=${enc(since)}`}`, {
+          const r = await api<{ items?: InboxItem[]; triage?: InboxTriage; stored_sources?: InboxStoredSources | null; cursor?: string; delta?: boolean; removed?: { id: string; manager?: string }[] }>(`/inbox?sources=all${since && `&since=${enc(since)}`}`, {
             headers: { "If-None-Match": held?.etag || NO_LIST_TAG },
             onResponse: (headers, code) => {
               status = code;
@@ -951,10 +873,10 @@ export function reloadInbox(): Promise<void> {
             const cursor = r.cursor ?? "";
             if (since && !cursor) deltasOff = Date.now() + 600_000;
             // a delta answers only the cursor sent, so the list it changes is the one held
-            list = { etag, cursor, items: r.delta && held ? applyInboxDelta(held.items, r.items ?? [], r.removed ?? []) : r.items ?? [], triage: r.triage ?? null };
+            list = { etag, cursor, items: r.delta && held ? applyInboxDelta(held.items, r.items ?? [], r.removed ?? []) : r.items ?? [], triage: r.triage ?? null, storedSources: r.stored_sources ?? null };
             lastList = etag || cursor ? list : null;
           }
-          if (list) set({ items: keepSameItems(state.items, withPending(list.items, seq)), triage: list.triage, loaded: true, error: "",
+          if (list) set({ items: keepSameItems(state.items, withPending(list.items, seq)), triage: list.triage, storedSources: list.storedSources, loaded: true, error: "",
             uncertainReplies: replyHintsAfterRead(status === 304 ? [] : r.items ?? [], observed) });
         } finally {
           endList(seq);
@@ -994,8 +916,8 @@ export async function refreshInbox(): Promise<void> {
   const seq = beginList();
   const observed = state.uncertainReplies;
   try {
-    const r = await api<{ items?: InboxItem[]; triage?: InboxTriage }>("/inbox/refresh?sources=all", { method: "POST" });
-    set({ items: keepSameItems(state.items, withPending(r.items ?? [], seq)), triage: r.triage ?? null, loaded: true, error: "",
+    const r = await api<{ items?: InboxItem[]; triage?: InboxTriage; stored_sources?: InboxStoredSources | null }>("/inbox/refresh?sources=all", { method: "POST" });
+    set({ items: keepSameItems(state.items, withPending(r.items ?? [], seq)), triage: r.triage ?? null, storedSources: r.stored_sources ?? null, loaded: true, error: "",
       uncertainReplies: replyHintsAfterRead(r.items ?? [], observed) });
   } catch (e) {
     toast(t("lib-inbox.refresh_failed", { error: errorText(e) }), "error");
@@ -1423,7 +1345,7 @@ export async function setAllDone(items: InboxItem[], action: BulkAction | boolea
 /** "Send": the hub replies in the chat / by mail / in the document (moving the rows' status in `changes` first) and
  * files the item as done. Filed at once; a failure puts the item back and keeps the text and the unticked changes for
  * the draft card and dialog. */
-export async function sendReply(item: InboxItem, text: string, changes: DocChange[] = []): Promise<boolean> {
+export async function sendReply(item: InboxItem, text: string, changes: DocChange[] = [], expectedSender?: "bot" | "user", selectedSender?: string, onError?: (code?: string) => void): Promise<boolean> {
   const key = itemKey(item);
   if (state.sending.includes(key)) return false;
   const before = listed(item);
@@ -1437,7 +1359,15 @@ export async function sendReply(item: InboxItem, text: string, changes: DocChang
   unsentReplies.delete(key);
   droppedChanges.delete(key);
   try {
-    const r = await api<InboxItem>(`${itemPath(item.id)}/reply`, { method: "POST", json: { text, changes: changes.length ? changes : undefined }, headers: itemRequest(item) });
+    const r = await api<InboxItem>(`${itemPath(item.id)}/reply`, {
+      method: "POST",
+      json: {
+        text,
+        changes: changes.length ? changes : undefined,
+        ...(selectedSender ? { selected_sender: selectedSender } : expectedSender ? { expected_sender_identity: expectedSender } : {}),
+      },
+      headers: itemRequest(item),
+    });
     const hub = r?.id === item.id ? keepStamp(r, item) : undefined;
     settleMark(key, mark, true, hub);
     if (hub) replaceItem(withPending([hub])[0]);
@@ -1448,6 +1378,7 @@ export async function sendReply(item: InboxItem, text: string, changes: DocChang
     undoMarks(new Map([[key, before ?? item]]));
     if (text) unsentReplies.set(key, text);
     if (dropped) droppedChanges.set(key, dropped);
+    onError?.(e instanceof ApiError && typeof e.body?.code === "string" ? e.body.code : undefined);
     toast(t("lib-inbox.reply_failed", { error: errorText(e) }), "error");
     return false;
   } finally {
@@ -1487,9 +1418,13 @@ function reconcileSuggestionItem(ref: InboxItem, fresh: InboxItem, observed = st
   }
   const latest = (it: InboxItem | undefined) => Math.max(it?.suggestion?.version ?? 0, ...(it?.suggestion_attempts ?? []).map((a) => a.version));
   const kept = before && (before !== ref || latest(before) > Math.max(latest(fresh), ref.suggestion?.version ?? 0)) ? before : fresh;
+  // A target conflict can arrive after a newer copy of the same draft. Keep that copy and apply the Hub's send block.
+  const suggestion = fresh.suggestion?.target_stale && kept.suggestion?.version === fresh.suggestion.version
+    ? { ...kept.suggestion, target_stale: true }
+    : kept.suggestion;
   // Match the server's existing bounded handling-chain history; missing older receipts stay unknown to the UI.
   const receipts = [...attempts.values()].sort((a, b) => a.version - b.version).slice(-50);
-  const next = { ...kept, ...(receipts.length ? { suggestion_attempts: receipts } : {}) };
+  const next = { ...kept, suggestion, ...(receipts.length ? { suggestion_attempts: receipts } : {}) };
   const uncertain = replyHintsAfterRead([keepStamp(fresh, ref)], observed);
   const replace = (it: InboxItem) => sameItem(it, ref) ? keepStamp(next, it) : it;
   set({ items: state.items.map(replace), history: state.history.map(replace), uncertainReplies: uncertain });
@@ -1506,7 +1441,7 @@ async function readSuggestionItem(item: InboxItem): Promise<void> {
 }
 
 /** Run only the displayed suggestion version; reconcile its outcome with updates received while it was in flight. */
-export async function suggestionAct(item: InboxItem, action: SuggestionAction, text?: string, due?: string, expectedVersion = item.suggestion?.version): Promise<boolean> {
+export async function suggestionAct(item: InboxItem, action: SuggestionAction, text?: string, due?: string, expectedVersion = item.suggestion?.version, selectedSender?: string, onError?: (code?: string) => void): Promise<boolean> {
   const current = suggestionSnapshot(item);
   const s = current.suggestion;
   const key = itemKey(current);
@@ -1514,14 +1449,14 @@ export async function suggestionAct(item: InboxItem, action: SuggestionAction, t
   const attempt = current.suggestion_attempts?.find((a) => a.version === s.version);
   const confirmation = action === "confirm" && s.kind === "reply" && !s.handback;
   const uncertainKey = uncertainReplyKey(current, s.version);
-  if (confirmation && (state.uncertainReplies[uncertainKey] || attempt && (attempt.status !== "failed" || !attempt.retryable))) return false;
+  if (confirmation && (s.target_stale || state.uncertainReplies[uncertainKey] || attempt && (attempt.status !== "failed" || !attempt.retryable))) return false;
   // A stale editor must not silently confirm different words from the frozen attempt.
   if (confirmation && attempt && text !== undefined && text !== attempt.text) return false;
   const sentText = attempt?.text ?? text ?? s.text;
   set({ sending: [...state.sending, key] });
   try {
     // A Retry confirms the frozen server payload; it never submits the current editor's draft as a new send.
-    const r = await actOnSuggestion(itemPath(current.id), s.version, action, confirmation && attempt ? undefined : text, undefined, current.manager, due);
+    const r = await actOnSuggestion(itemPath(current.id), s.version, action, confirmation && attempt ? undefined : text, undefined, current.manager, due, confirmation ? selectedSender : undefined);
     if (r.ok) {
       if (r.item?.id === current.id) reconcileSuggestionItem(current, r.item);
       toast(actedText(s, action), "ok");
@@ -1531,14 +1466,25 @@ export async function suggestionAct(item: InboxItem, action: SuggestionAction, t
       if (r.item) reconcileSuggestionItem(current, r.item);
       else void reloadInbox();
       toast(r.error, "info");
+    } else if (confirmation && r.code === "reply_target_changed") {
+      if (r.item) reconcileSuggestionItem(current, r.item);
+      else await readSuggestionItem(current);
+    } else if (s.kind === "handoff" && r.code === "handoff_target_unavailable") {
+      if (r.item) reconcileSuggestionItem(current, r.item);
+      toast(t("lib-inbox-events.handoff_unavailable"), "error");
     } else {
       if (confirmation) {
-        set({ uncertainReplies: { ...state.uncertainReplies, [uncertainKey]: {
-          version: s.version, status: "unknown", retryable: false, text: sentText, at: new Date().toISOString(), conversation: s.conversation,
-        } } });
-        if (!r.item || !reconcileSuggestionItem(current, r.item)) await readSuggestionItem(current);
+        if (r.delivered === "none" && (r.code === "invalid_sender_selection" || r.code === "outbound_sender_changed")) {
+          if (r.item) reconcileSuggestionItem(current, r.item);
+        } else {
+          set({ uncertainReplies: { ...state.uncertainReplies, [uncertainKey]: {
+            version: s.version, status: "unknown", retryable: false, text: sentText, at: new Date().toISOString(), conversation: s.conversation,
+          } } });
+          if (!r.item || !reconcileSuggestionItem(current, r.item)) await readSuggestionItem(current);
+        }
       }
       if (r.code === "inbox_item_done") void reloadInbox();
+      onError?.(r.code);
       toast(t("lib-inbox.suggestion_failed", { error: r.error }), "error");
     }
     return false;

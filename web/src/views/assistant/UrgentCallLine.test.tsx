@@ -14,12 +14,12 @@ describe("urgent call rows", () => {
   };
 
   it("says how each call went", () => {
-    expect(callSummary(ended)).toMatch(/^已接 · \S/); // the duration as lib/format writes it
-    expect(callSummary({ ...ended, state: "missed", attempt: 2 })).toBe("未接（打了 2 次）");
-    expect(callSummary({ ...ended, state: "missed", attempt: 1 })).toBe("未接");
+    expect(callSummary(ended)).toMatch(/^已接听 · \S/); // the duration as lib/format writes it
+    expect(callSummary({ ...ended, state: "missed", attempt: 2 })).toBe("未接听（响铃 2 次）");
+    expect(callSummary({ ...ended, state: "missed", attempt: 1 })).toBe("未接听");
     expect(callSummary({ ...ended, state: "declined" })).toBe("已拒接");
     expect(callSummary({ ...ended, state: "cancelled" })).toBe("已在别处处理");
-    expect(callSummary({ ...ended, state: "answered", seconds: 0 })).toBe("已接");
+    expect(callSummary({ ...ended, state: "answered", seconds: 0 })).toBe("已接听");
   });
 
   it("starts folded, and opens to the matter, the outcome and the transcript", () => {
@@ -35,5 +35,15 @@ describe("urgent call rows", () => {
     expect(items.map((i) => [i.id, i.at, i.kind])).toEqual([["call-call_1", "2026-11-16T08:00:01Z", "urgent_call"]]);
     const lines = displayLines([], items as FeedItem[]);
     expect(lines.some((l) => l.kind === "feed" && l.item.id === "call-call_1")).toBe(true);
+  });
+
+  // #20818: a missed urgent call is called back from its row, in its conversation
+  it("offers Call Back for a missed urgent call only, not for one answered or a review meeting's", () => {
+    const missed: UrgentCall = { ...ended, id: "call_m", state: "missed", attempt: 2, machine_id: "server" };
+    const has = (c: UrgentCall) => renderToStaticMarkup(<UrgentCallLine item={callItems("conv", [c])[0]} />).includes('data-testid="urgent-call-back"');
+    expect(has(missed)).toBe(true);
+    expect(has({ ...missed, state: "ended" })).toBe(false);
+    expect(has({ ...missed, why: "review" })).toBe(false);
+    expect(has({ ...missed, machine_id: undefined })).toBe(false);
   });
 });

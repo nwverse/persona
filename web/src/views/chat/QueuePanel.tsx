@@ -20,11 +20,12 @@ import { inSendOrder, outboxKey } from "../../lib/outbox";
 import { keepAllBut, moved, movedTo, parseQueued, queuedMarks, type QueuedParts } from "../../lib/queue";
 import { relayedFrom } from "../../lib/queue-relayed";
 import { useStore } from "../../lib/store";
-import type { Session } from "../../lib/types";
+import type { BackgroundTask, Session } from "../../lib/types";
 import { hasFinePointer } from "../../lib/viewport";
 import { Collapse, cx, Spinner, toast } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { t } from "../../i18n";
+import { AmbientBackgroundWaitBar, CompactBackgroundWaitLabel, QueueWaitCausePill, QueueWaitInspector } from "./QueueBackgroundWait";
 import { useQueueEntries, type QueueCandidate, type QueueEntry, type QueueSnapshot } from "./queue-entries";
 import { restoreQueued, type QueuedImage } from "./queue-restore";
 
@@ -63,6 +64,16 @@ export interface QueuePanelProps {
   getSendFeedback?: (id: string) => SendFeedback | undefined;
   /** Explicit offline connection state replacing default `useStore((s) => s.conn === "offline")`. */
   offline?: boolean;
+  /** Running shell/monitor background tasks still holding an open turn after the reply was written (#21108). */
+  waitTasks?: BackgroundTask[];
+  /** Interrupt the foreground turn / stop waiting on the active background tasks. */
+  onStopWait?: () => Promise<void> | void;
+  /** True while a foreground/wait stop request is in flight. */
+  stoppingWait?: boolean;
+  /** Opens a background task's output detail in the side panel. */
+  onOpenBackgroundTask?: (task: BackgroundTask) => void;
+  /** Controlled clipboard copy handler for background task commands. */
+  onCopyCommand?: (command: string) => void | Promise<void>;
 }
 
 /** cindy's: four rows or fewer show in full; past that the first three and "N more". */
@@ -72,8 +83,8 @@ const FOLDED_ROWS = 3;
 const MAX_PHOTO_THUMBS = 3;
 /** Thumbnail request size in px (crisp on 2x-3x displays for a 28 px tile). */
 const PHOTO_THUMB_SIZE = 96;
-/** How long a reorder keeps its order on screen after the hub said yes, waiting for the push that shows it. */
-const HOLD_MS = 1500;
+/** How long a queue change keeps its optimistic view on screen after the hub said yes, waiting for the push that shows it. */
+const HOLD_MS = 4000;
 /** How long a keyboard reorder's handle takes the focus back when its row is drawn again (the agent re-queues them). */
 const REFOCUS_MS = 5000;
 
@@ -137,6 +148,11 @@ function QueuePanelBody({
   resolveDownloadURL,
   getSendFeedback,
   offline,
+  waitTasks,
+  onStopWait,
+  stoppingWait,
+  onOpenBackgroundTask,
+  onCopyCommand,
   sessionGen,
 }: QueuePanelProps & { sessionGen: RefObject<number> }) {
   const queued = useMemo(() => session.queued ?? [], [session.queued]);
@@ -152,10 +168,13 @@ function QueuePanelBody({
   const takesNow = canEdit && (session.capabilities?.queue_send_now ?? (!runtime && (session.agent === "claude" || session.agent === "agy" || (persona !== undefined && own > 0))));
   const listId = useId();
   const explainId = useId();
+  const inspectorId = useId();
   const region = useRef<HTMLDivElement>(null);
+  const composerEl = useRef<HTMLElement | null>(null);
   const list = useRef<HTMLDivElement>(null);
   const rowEls = useRef(new Map<string, HTMLElement>());
   const handles = useRef(new Map<string, HTMLButtonElement>());
+  const waitToggleRef = useRef<HTMLButtonElement>(null);
 
   const [busy, setBusy] = useState<string | null>(null);
   const [withdraw, setWithdraw] = useState<{ id: string; del: boolean } | null>(null);
@@ -170,6 +189,8 @@ function QueuePanelBody({
   const [relayedOpen, setRelayedOpen] = useState(false);
   // compact: the rows under its one line, opened
   const [open, setOpen] = useState(false);
+  // inline background task inspector drawer (#21108), collapsed by default
+  const [waitOpen, setWaitOpen] = useState(false);
   const [drag, setDrag] = useState<Drag | null>(null);
   // the drag as the window's pointer listeners see it, and how to stop them (the row moves in the page as it is
   // dragged down, which would take a pointer capture away from its handle)
@@ -187,7 +208,7 @@ function QueuePanelBody({
       return { ...(confirmed[i] ?? { raw, id: `${nth}:${raw}` }), i, own: i < own };
     });
   }, [queued, own, confirmed]);
-  const queueKey = queued.join("\u0000");
+  const queueKey = `${own}\u0000${queued.join("\u0000")}`;
   const holdOrder = held && held.queue === queueKey ? held.order : null;
   const locked = busy !== null || withdraw !== null || holdOrder !== null || drag !== null;
 
@@ -198,12 +219,17 @@ function QueuePanelBody({
   const relayedRows = useMemo(() => rows.slice(own).map((row) => ({ row, source: relayedFrom(row.raw) })), [rows, own]);
   const noWakeCount = relayedRows.filter(({ source }) => source?.noWake).length;
   const mixedRelays = noWakeCount > 0 && noWakeCount < relayedRows.length;
-  const shown = [...order.map((i) => ownRows[i]), ...optimistic.map((p): Row => ({ ...p, i: -1, own: true }))];
+  const visibleOptimistic = withdraw?.del ? optimistic.filter((p) => p.id !== withdraw.id) : optimistic;
+  const shown = [...order.map((i) => ownRows[i]), ...visibleOptimistic.map((p): Row => ({ ...p, i: -1, own: true }))];
   const folds = shown.length > FOLD_OVER;
   const visible = folds && !expanded ? shown.slice(0, FOLDED_ROWS) : shown;
   const current = useRef(ownRows);
-  useLayoutEffect(() => { current.current = ownRows; }, [ownRows]);
-  const newest = optimistic.at(-1)?.id;
+  useLayoutEffect(() => {
+    current.current = ownRows;
+    const box = region.current?.closest("[data-composer-top]")?.parentElement;
+    if (box) composerEl.current = box;
+  }, [ownRows]);
+  const newest = visibleOptimistic.at(-1)?.id;
   useLayoutEffect(() => {
     if (!newest || compact) return;
     if (folds) setExpanded(true);
@@ -279,7 +305,15 @@ function QueuePanelBody({
     if (!mounted.current) return;
     const at = document.activeElement;
     if (!hasFinePointer() || !(always || !at || at === document.body || region.current?.contains(at))) return;
-    region.current?.closest("[data-composer-top]")?.parentElement?.querySelector<HTMLElement>(COMPOSER_INPUT)?.focus({ preventScroll: true });
+    const box = region.current?.closest("[data-composer-top]")?.parentElement ?? composerEl.current;
+    box?.querySelector<HTMLElement>(COMPOSER_INPUT)?.focus({ preventScroll: true });
+  };
+  const holdFor = (mine: { order: number[]; queue: string }) => {
+    if (holdTimer.current !== null) clearTimeout(holdTimer.current);
+    holdTimer.current = setTimeout(() => {
+      holdTimer.current = null;
+      if (mounted.current) setHeld((h) => (h === mine ? null : h));
+    }, HOLD_MS);
   };
   const editQueue = (keep: number[], isMountedRun: () => boolean): Promise<QueueEditOutcome> => {
     const targetMid = session.machine_id;
@@ -317,6 +351,7 @@ function QueuePanelBody({
       setWithdraw({ id: row.id, del });
       return;
     }
+    if (!local && inFlight.current !== null) return;
     // Snapshot the target session, draft key, row, and handlers when the action starts so pull-back
     // restoration still writes back to the originating draft after queue-clear unmount and never writes to a newer session.
     const targetSession = session;
@@ -326,12 +361,19 @@ function QueuePanelBody({
     const targetIndex = row.i;
     const targetRaw = row.raw;
     const targetImages = row.images;
+    const keep = !local ? keepAllBut(own, targetIndex) : null;
+    const mine = keep ? { order: keep, queue: queueKey } : null;
+    if (del && mine) setHeld(mine);
     void run(row.id, async (ctx) => {
       let r: QueueEditResult | undefined;
-      if (!local) {
-        const edited = await editQueue(keepAllBut(own, targetIndex), ctx.isMountedRun);
+      if (!local && keep) {
+        const edited = await editQueue(keep, ctx.isMountedRun);
         if (!edited.sent) return false;
         r = edited.result;
+        if (!del && mine && ctx.isMountedRun()) {
+          setHeld(mine);
+          holdFor(mine);
+        }
       }
       const raw = local
         ? targetRaw
@@ -348,7 +390,13 @@ function QueuePanelBody({
         else await restoreQueued(targetDraftKey, targetSession, parsed, images);
       }
       return ctx.isMountedRun();
-    }).then((ok) => ok && toBox(!del));
+    }).then((ok) => {
+      if (mounted.current && mine && del) {
+        if (ok) holdFor(mine);
+        else setHeld((h) => (h === mine ? null : h));
+      }
+      if (ok) toBox(!del);
+    });
   };
   useEffect(() => {
     if (!withdraw || optimistic.length > 0) return;
@@ -368,24 +416,26 @@ function QueuePanelBody({
       if (!ok || keep.every((i, at) => ownRows[i].raw === ownRows[at].raw)) {
         setHeld((h) => (h === mine ? null : h));
       } else {
-        if (holdTimer.current !== null) clearTimeout(holdTimer.current);
-        holdTimer.current = setTimeout(() => {
-          holdTimer.current = null;
-          if (mounted.current) setHeld((h) => (h === mine ? null : h));
-        }, HOLD_MS);
+        holdFor(mine);
       }
     });
   };
   // at one press, with no dialog: it loses nothing (the messages go now rather than at the next step), and Stop, which
   // cuts the whole turn, and Delete beside it act at one press too (DESIGN_SYSTEM.md 4.4)
   const sendNow = (row: Row) => {
+    if (inFlight.current !== null) return;
     const targetMid = session.machine_id;
     const targetSid = session.session_id;
     const targetSendNow = onSendNow;
     const targetAgent = agent;
+    const mine = { order: runtimeSource ? identity.slice(1) : [], queue: queueKey };
     void run(row.id, async (ctx) => {
       if (targetSendNow) await targetSendNow();
       else await api(`${sessionPath(targetMid, targetSid)}/queue/send-now`, { method: "POST", json: {} });
+      if (ctx.isMountedRun()) {
+        setHeld(mine);
+        holdFor(mine);
+      }
       ctx.notifyIfSameSession(t("chat-queuepanel.sent_now", { agent: targetAgent }), "ok");
       return ctx.isMountedRun();
     }).then((ok) => ok && toBox(false));
@@ -444,8 +494,19 @@ function QueuePanelBody({
     setDrag(dragging.current.drag);
   };
 
+  const activeWaitTasks = waitTasks ?? [];
+  const hasWait = activeWaitTasks.length > 0;
+  useEffect(() => {
+    if (!hasWait) setWaitOpen(false);
+  }, [hasWait]);
+
   const total = queued.length + optimistic.length;
-  if (!total) return null;
+  const shownTotal = shown.length + relayedRows.length;
+  const hasQueue = total > 0 && shownTotal > 0;
+  useEffect(() => {
+    if (shownTotal === 0) setOpen(false);
+  }, [shownTotal]);
+  if (!hasQueue && !hasWait) return null;
   const hidden = shown.length - visible.length;
   const rowFor = (row: Row, pos: number) => (
     <QueueRow
@@ -487,7 +548,7 @@ function QueuePanelBody({
   // Its hairline only parts it from the owner's rows above: with none of those it is the card's first thing, and a line
   // over it (and the empty list's padding) would stand alone at the card's top.
   const relayedLine = relayedRows.length > 0 && (
-    <div data-queue-relayed-group className={cx(shown.length > 0 && "border-t border-line")}>
+    <div data-queue-relayed-group className={cx((shown.length > 0 || hasWait) && "border-t border-line")}>
       <button
         type="button"
         aria-expanded={relayedOpen}
@@ -525,14 +586,66 @@ function QueuePanelBody({
       )}
     </div>
   );
+  const stalledSince = session.background_waiting ? undefined : session.background_stalled_since;
+  const waitInspector = hasWait ? (
+    <QueueWaitInspector
+      waitTasks={activeWaitTasks}
+      stalledSince={stalledSince}
+      offline={offline}
+      open={waitOpen}
+      inspectorId={inspectorId}
+      toggleRef={waitToggleRef}
+      hasBelow={shown.length > 0}
+      onClose={() => setWaitOpen(false)}
+      onStopWait={onStopWait}
+      stoppingWait={stoppingWait}
+      onOpenBackgroundTask={onOpenBackgroundTask}
+      onCopyCommand={onCopyCommand}
+      onNotify={onNotify}
+    />
+  ) : null;
   const rowsAndFold = (
     <>
-      {!compact && shown.length > 0 && (
-        <div data-queue-header className="flex items-center gap-1.5 px-3 pt-2 pb-0.5 text-submeta leading-none text-ink-2">
+      {shown.length > 0 && (!compact || hasWait) && (
+        <div
+          data-queue-header
+          className={cx(
+            "flex min-w-0 items-center gap-1.5 px-3 pt-2 text-submeta leading-none text-ink-2",
+            hasWait && waitOpen ? "pb-2" : "pb-0.5",
+          )}
+        >
           <Icon name="clock" size={12} stroke={2} className="shrink-0 text-ink-3" />
-          <span className="font-medium">{t("chat-queuepanel.status")}</span>
+          <span className="shrink-0 font-medium whitespace-nowrap">
+            {hasWait ? t("chat-queuepanel.status_short") : t("chat-queuepanel.status")}
+          </span>
+          {hasWait && (
+            <>
+              <span aria-hidden className="shrink-0 text-ink-3">·</span>
+              <QueueWaitCausePill
+                waitTasks={activeWaitTasks}
+                stalledSince={stalledSince}
+                offline={offline}
+                open={waitOpen}
+                inspectorId={inspectorId}
+                toggleRef={waitToggleRef}
+                onToggle={() => setWaitOpen((o) => !o)}
+              />
+            </>
+          )}
         </div>
       )}
+      {shown.length === 0 && hasWait && !(compact && shownTotal === 0) && (
+        <AmbientBackgroundWaitBar
+          waitTasks={activeWaitTasks}
+          stalledSince={stalledSince}
+          offline={offline}
+          open={waitOpen}
+          inspectorId={inspectorId}
+          toggleRef={waitToggleRef}
+          onToggle={() => setWaitOpen((o) => !o)}
+        />
+      )}
+      {!(compact && shownTotal === 0) && waitInspector}
       {shown.length > 0 && (
         <div ref={list} id={listId} role="list" className="flex max-h-[196px] flex-col overflow-y-auto overscroll-contain px-1 pt-1.5 pb-1">
           {visible.map((row, pos) => rowFor(row, pos))}
@@ -560,36 +673,58 @@ function QueuePanelBody({
     <div
       ref={region}
       role="region"
-      aria-label={t("chat-queuepanel.region")}
+      aria-label={hasQueue ? t("chat-queuepanel.region") : t("chat-queuepanel.wait_region")}
       data-queue-panel
       data-queue-strip={compact || undefined}
-      className={cx("w-full", compact ? "rounded-[12px] bg-surface p-1 shadow-card" : "border-b border-line")}
+      className={cx("w-full", compact && "rounded-[12px] bg-surface p-1 shadow-card")}
       style={{ animation: "fade-in 160ms ease-out both" }}
     >
       {compact ? (
-        <>
-          <button
-            type="button"
-            aria-expanded={open}
-            aria-controls={shown.length > 0 ? listId : undefined}
-            onClick={() => setOpen((o) => !o)}
-            className="flex h-7 w-full min-w-0 items-center gap-1.5 rounded-[8px] px-1.5 text-left text-[11.5px] font-medium text-ink-3 transition-colors hover:bg-hover"
-          >
-            <Icon name="inbox" size={13} />
-            <span className="min-w-0 flex-1 truncate">{t("chat-queuepanel.summary", { count: total })}</span>
-            {optimistic.length > 0 ? (
-              <QueueSendStatus
-                mid={session.machine_id}
-                sid={session.session_id}
-                id={optimistic[0].id}
-                getSendFeedback={getSendFeedback}
+        shownTotal === 0 && hasWait ? (
+          <>
+            <button
+              ref={waitToggleRef}
+              type="button"
+              data-queue-wait-toggle
+              aria-expanded={waitOpen}
+              aria-controls={waitOpen ? inspectorId : undefined}
+              onClick={() => setWaitOpen((o) => !o)}
+              className="flex h-7 w-full min-w-0 items-center gap-1.5 rounded-[8px] px-1.5 text-left text-submeta font-medium text-ink-3 transition-colors hover:bg-hover"
+            >
+              <CompactBackgroundWaitLabel
+                waitTasks={activeWaitTasks}
+                stalledSince={stalledSince}
                 offline={offline}
               />
-            ) : busy !== null && <Spinner />}
-            <Icon name="chevron" size={12} stroke={2.2} className={cx("shrink-0 transition-transform duration-200", open && "rotate-180")} />
-          </button>
-          <Collapse open={open}>{rowsAndFold}</Collapse>
-        </>
+              <Icon name="chevron" size={12} stroke={2.2} className={cx("shrink-0 transition-transform duration-200", waitOpen && "rotate-180")} />
+            </button>
+            {waitInspector}
+          </>
+        ) : (
+          <>
+            <button
+              type="button"
+              aria-expanded={open}
+              aria-controls={shown.length > 0 ? listId : undefined}
+              onClick={() => setOpen((o) => !o)}
+              className="flex h-7 w-full min-w-0 items-center gap-1.5 rounded-[8px] px-1.5 text-left text-[11.5px] font-medium text-ink-3 transition-colors hover:bg-hover"
+            >
+              <Icon name="inbox" size={13} />
+              <span className="min-w-0 flex-1 truncate">{t("chat-queuepanel.summary", { count: shownTotal })}</span>
+              {optimistic.length > 0 ? (
+                <QueueSendStatus
+                  mid={session.machine_id}
+                  sid={session.session_id}
+                  id={optimistic[0].id}
+                  getSendFeedback={getSendFeedback}
+                  offline={offline}
+                />
+              ) : busy !== null && <Spinner />}
+              <Icon name="chevron" size={12} stroke={2.2} className={cx("shrink-0 transition-transform duration-200", open && "rotate-180")} />
+            </button>
+            <Collapse open={open}>{rowsAndFold}</Collapse>
+          </>
+        )
       ) : (
         rowsAndFold
       )}

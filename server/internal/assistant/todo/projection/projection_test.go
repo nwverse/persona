@@ -19,9 +19,9 @@ import (
 // manager, so the same facts always give the same view and the hub's contract types are all it shares. The standard
 // library it may use is listed, so a package that reads the disk, the network or randomness never gets in unnoticed.
 func TestProjectionStaysPure(t *testing.T) {
-	allowed := []string{"cmp", "errors", "fmt", "maps", "reflect", "regexp", "slices", "sort", "strconv", "strings",
+	allowed := []string{"cmp", "errors", "fmt", "maps", "net/url", "reflect", "regexp", "slices", "sort", "strconv", "strings",
 		"sync", "time", "unicode/utf8", "github.com/nwverse/persona/server/internal/proto",
-		"github.com/nwverse/persona/server/internal/assistantwire"}
+		"github.com/nwverse/persona/server/internal/assistantwire", "github.com/nwverse/persona/server/internal/wireids"}
 	clock := []string{"Now", "Since", "Until", "Sleep", "After", "AfterFunc", "Tick", "NewTimer", "NewTicker", "LoadLocation"}
 	files, err := filepath.Glob("*.go")
 	if err != nil {
@@ -40,8 +40,7 @@ func TestProjectionStaysPure(t *testing.T) {
 		for _, imp := range f.Imports {
 			path, _ := strconv.Unquote(imp.Path.Value)
 			if !slices.Contains(allowed, path) {
-				t.Errorf("%s imports %s: the projection reads only its facts (the listed standard library, proto and "+
-					"assistantwire)", name, path)
+				t.Errorf("%s imports %s: the projection reads only its facts (the listed standard library and wire packages)", name, path)
 			}
 			if path == "time" {
 				timeAs = "time"
@@ -88,7 +87,7 @@ func TestClosedParentKeepsItsStepsApart(t *testing.T) {
 		v.Steps == nil || v.Steps.Total != 1 || v.Steps.Done != 0 || len(v.Asks) != 0 {
 		t.Fatalf("closed parent: %+v", v)
 	}
-	if c := Counts(list, views); c.NeedsYou != 1 || c.Open != 1 || c.Sections["just_finished"] != 1 {
+	if c := Counts(list, views); c.NeedsYou != 1 || c.Open != 1 || c.Sections.Of(assistantwire.TodoListSectionJustFinished) != 1 {
 		t.Fatalf("a closed parent's asking step counts %+v", c)
 	}
 
@@ -101,7 +100,7 @@ func TestClosedParentKeepsItsStepsApart(t *testing.T) {
 		v.Asks[0].ID != "step:todo_s/run:m1/s1@"+hours(-1).Format(time.RFC3339Nano) {
 		t.Fatalf("open parent: %+v (line %+v)", v, v.Line)
 	}
-	if c := Counts(list, views); c.NeedsYou != 1 || c.Open != 1 || c.Sections["needs_you"] != 1 {
+	if c := Counts(list, views); c.NeedsYou != 1 || c.Open != 1 || c.Sections.Of(assistantwire.TodoListSectionNeedsYou) != 1 {
 		t.Fatalf("an open parent and its asking step count %+v", c)
 	}
 }
@@ -176,12 +175,16 @@ func TestOwnerDecidesWithoutAReview(t *testing.T) {
 	f := Facts{ID: "todo_r", CreatedAt: hours(-5), UpdatedAt: hours(-5), Agents: []Agent{},
 		Supervision: &Supervision{State: reviewNeedsUser, UpdatedAt: hours(-1)}}
 	if v := View(f, testNow); v.Reason != assistantwire.TodoReasonOwnerDecides || v.Line == nil ||
-		v.Line.Key != assistantwire.TodoLineKeyDecision || v.Line.Args != nil || !v.Since.IsZero() {
+		!v.Line.HasKey(assistantwire.TodoLineKeyDecision) || v.Line.Args != nil || !v.Since.IsZero() {
 		t.Fatalf("%+v", v)
 	}
 }
 
-func TestPersonalVerificationStaysInNeedsYou(t *testing.T) {
+// TestPersonalVerificationStaysOutOfNeedsYou is the #15680 (#15638) resolution of the placement #16002 briefly gave
+// personal verification: the owner chose a calm, separate "to verify" layer (tree review + counts.user_check, a calm
+// web tray), so an open user_check must not be counted as red Needs you. #16080 explicitly left that product call to
+// #15680. Reintroducing the ownerDecides verify placement makes these assertions fail.
+func TestPersonalVerificationStaysOutOfNeedsYou(t *testing.T) {
 	f := Facts{ID: "todo_verify", Origin: "conv_lead", CreatedAt: hours(-5), UpdatedAt: hours(-1),
 		Delivery: &Delivery{State: deliveryLive, At: hours(-2)},
 		Ask:      &Ask{Verdict: "Please verify the result", AskedAt: hours(-1)}}
@@ -191,14 +194,11 @@ func TestPersonalVerificationStaysInNeedsYou(t *testing.T) {
 	f.Supervision = &Supervision{State: reviewUserCheck, UpdatedAt: hours(-1), Reviews: []Review{{Verdict: reviewAccepted, At: hours(-1)}}}
 	views := Views([]Facts{f}, testNow)
 	v := views[0]
-	if v.Phase != assistantwire.TodoPhaseNeedsYou || v.Section != assistantwire.TodoListSectionNeedsYou || v.Reason != assistantwire.TodoReasonVerify {
-		t.Fatalf("personal verification view: %+v", v)
+	if v.Section == assistantwire.TodoListSectionNeedsYou || v.Phase == assistantwire.TodoPhaseNeedsYou || v.Reason == assistantwire.TodoReasonVerify {
+		t.Fatalf("personal verification must stay out of Needs you under #15680, view: %+v", v)
 	}
-	if v.Line == nil || v.Line.Args["text"] != f.Ask.Verdict || !v.Since.Equal(f.Ask.AskedAt) {
-		t.Fatalf("personal verification line and round: %+v", v)
-	}
-	if c := Counts([]Facts{f}, views); c.Open != 1 || c.NeedsYou != 1 {
-		t.Fatalf("personal verification counts: %+v", c)
+	if c := Counts([]Facts{f}, views); c.NeedsYou != 0 {
+		t.Fatalf("personal verification counts = %+v, want NeedsYou=0", c)
 	}
 }
 
@@ -316,5 +316,88 @@ func TestRunAskKindAndRiskFromItsCard(t *testing.T) {
 		if v := View(f, testNow); len(v.Asks) != 1 || v.Asks[0].Risk != want {
 			t.Errorf("a decision listed %q: %+v", listed, v.Asks)
 		}
+	}
+}
+
+func TestDeferredWorkCardDoesNotKeepTodoInterrupted(t *testing.T) {
+	baseSession := func(deferred bool) proto.Session {
+		return proto.Session{
+			MachineID:     "m4",
+			SessionID:     "s1",
+			State:         proto.StateIdle,
+			StateSince:    hours(-2),
+			UpdatedAt:     hours(-2),
+			TurnError:     "There's an issue with the selected model (provider/missing-model).",
+			TurnErrorCode: proto.TurnErrorModelRoute,
+			Work: &proto.WorkState{
+				Phase:    proto.WorkBlocked,
+				On:       proto.WaitUser,
+				Deferred: deferred,
+			},
+		}
+	}
+
+	activeErr := Facts{
+		ID:        "todo_err",
+		Title:     "Broken model active",
+		CreatedAt: hours(-3),
+		UpdatedAt: hours(-2),
+		Origin:    "conv_main",
+		Agents:    []Agent{{MachineID: "m4", SessionID: "s1", Title: "Broken run"}},
+		Sessions:  []proto.Session{baseSession(false)},
+	}
+	if v := View(activeErr, testNow); v.Section != assistantwire.TodoListSectionNeedsYou || v.Reason != assistantwire.TodoReasonInterrupted {
+		t.Fatalf("non-deferred broken model view = %+v, want needs_you/interrupted", v)
+	}
+
+	deferredErr := activeErr
+	deferredErr.Sessions = []proto.Session{baseSession(true)}
+	for _, turnAt := range []time.Time{{}, hours(-2)} {
+		deferredErr.Sessions[0].Work.TurnAt = turnAt
+		if v := View(deferredErr, testNow); v.Phase == assistantwire.TodoPhaseNeedsYou || v.Section == assistantwire.TodoListSectionNeedsYou ||
+			v.Reason == assistantwire.TodoReasonInterrupted || v.Reason == assistantwire.TodoReasonStoppedUnfinished {
+			t.Errorf("deferred broken model with turn_at %v still needs attention: %+v", turnAt, v)
+		}
+	}
+}
+
+func TestDeferredStopSupersedesOlderUnfinishedStop(t *testing.T) {
+	f := closeoutFacts(proto.CloseoutNotDone)
+	deferredAt := f.CreatedAt.Add(time.Hour)
+	f.Agents = append(f.Agents, Agent{MachineID: "box", SessionID: "newer", LinkedAt: &deferredAt})
+	f.Sessions = append(f.Sessions, proto.Session{
+		MachineID: "box", SessionID: "newer", State: proto.StateIdle,
+		Work: &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, TurnAt: deferredAt, Deferred: true},
+	})
+	if v := View(f, deferredAt.Add(2*time.Hour)); v.Phase == assistantwire.TodoPhaseNeedsYou || v.Reason == assistantwire.TodoReasonStoppedUnfinished {
+		t.Fatalf("the newer deferred stop should supersede the older unfinished stop: %+v", v)
+	}
+}
+
+func TestStoppedFollowupTimer(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		on        string
+		deferred  bool
+		wantTimer bool
+	}{
+		{name: "unfinished stop", on: proto.WaitUser, wantTimer: true},
+		{name: "deferred work card", on: proto.WaitUser, deferred: true},
+		{name: "waiting on an agent", on: proto.WaitAgent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := closeoutFacts(proto.CloseoutBlocked)
+			s := &f.Sessions[0]
+			s.State = proto.StateIdle
+			s.Work.Phase, s.Work.On, s.Work.Deferred = proto.WorkBlocked, tc.on, tc.deferred
+			now := s.Work.TurnAt.Add(10 * time.Minute)
+			followupAt := s.Work.TurnAt.Add(stoppedFollowupAfter + time.Nanosecond)
+			if got := slices.ContainsFunc(moments(&f, now), followupAt.Equal); got != tc.wantTimer {
+				t.Errorf("moments includes stopped follow-up at %v: got %t, want %t", followupAt, got, tc.wantTimer)
+			}
+			if got := View(f, now).NextChangeAt; got.Equal(followupAt) != tc.wantTimer {
+				t.Errorf("next_change_at = %v; want stopped follow-up at %v: %t", got, followupAt, tc.wantTimer)
+			}
+		})
 	}
 }

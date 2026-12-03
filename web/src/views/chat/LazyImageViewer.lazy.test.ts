@@ -19,7 +19,7 @@ describe("the image viewer boundary", () => {
     expect(lazy).toMatch(/lazyOverlay\(\(\) => import\("\.\/ImageViewer"\)\.then\(\(m\) => m\.ImageViewer\)\)/);
     expect(lazy).toMatch(/lazyOverlay\(\(\) => import\("\.\/ImageViewer"\)\.then\(\(m\) => m\.ChatImageViewer\)\)/);
     expect(startup).not.toContain("chat-imageviewer");
-    expect(startup).toContain("chat-attachedphotos");
+    expect(startup).toContain("chat-attachedphotos.photo");
   });
 
   it("keeps the viewer out of the idle extension view", () => {

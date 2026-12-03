@@ -49,7 +49,7 @@ class PartitionTests(unittest.TestCase):
             gp.patterns(["Test%06d%s" % (i, "x" * 40) for i in range(6000)], 2)
 
     def test_only_the_packages_themselves_are_partitioned(self):
-        for name in ("node", "assistant"):
+        for name in ("node", "assistant", "devices", "db"):
             self.assertEqual(gp.partitioned("./internal/" + name), "./internal/" + name)
             self.assertEqual(gp.partitioned("./internal/%s/" % name), "./internal/" + name)
             self.assertEqual(gp.partitioned("github.com/example/persona/server/internal/" + name), "./internal/" + name)
@@ -57,6 +57,7 @@ class PartitionTests(unittest.TestCase):
         self.assertFalse(gp.is_partitioned("github.com/example/persona/server/internal/nodeupdate"))
         self.assertFalse(gp.is_partitioned("github.com/example/persona/server/internal/assistantwire"))
         self.assertFalse(gp.is_partitioned("github.com/example/persona/server/internal/assistant/fleet"))
+        self.assertFalse(gp.is_partitioned("github.com/example/persona/server/internal/db/dbtest"))
 
     def test_split_keeps_the_rest_in_order_and_names_each_partitioned_package_once(self):
         module = "github.com/example/persona/server"
@@ -85,6 +86,24 @@ class PartitionTests(unittest.TestCase):
         self.assertEqual(listed.call_args.args[0], [*prefix, "go", "test", *flags, "-list", ".*", "./internal/assistant"])
         self.assertEqual(listed.call_args.kwargs["cwd"], "/server")
         self.assertIs(listed.call_args.kwargs["env"], env)
+
+    def test_partition_count_scales_with_tests_and_cpus_under_race_only(self):
+        self.assertEqual(gp.partition_count("./internal/assistant", 9000, race=False, cpus=64), 8)
+        self.assertEqual(gp.partition_count("./internal/assistant", 9000, race=True, cpus=64), 32)
+        self.assertEqual(gp.partition_count("./internal/assistant", 9000, race=True, cpus=16), 16)
+        self.assertEqual(gp.partition_count("./internal/assistant", 9000, race=True, cpus=4), 8)
+        self.assertEqual(gp.partition_count("./internal/hub", 2100, race=True, cpus=64), 8)
+        self.assertEqual(gp.partition_count("./internal/devices", 600, race=True, cpus=64), 4)
+        self.assertEqual(gp.partition_count("./internal/node", 4400, race=True, cpus=64), 16)
+
+    def test_list_patterns_auto_scales_partitions_when_race_flag_is_passed(self):
+        listing = "\n".join("Test%04d" % i for i in range(9000)) + "\nok  \texample\t0.1s\n"
+        with mock.patch.object(gp.subprocess, "check_output", return_value=listing), \
+                mock.patch.object(gp.os, "cpu_count", return_value=64):
+            plain = gp.list_patterns("/server", "./internal/assistant")
+            raced = gp.list_patterns("/server", "./internal/assistant", flags=("-race",))
+        self.assertEqual(len(plain), gp.PACKAGES["./internal/assistant"])
+        self.assertEqual(len(raced), gp.RACE_MAX_PARTITIONS)
 
     def test_a_package_that_splits_itself_is_partitioned_and_still_has_its_own_split(self):
         # go_test_partitioned.py leaves these to their own TestMain under a <dir>/... argument: a package that lost its

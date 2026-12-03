@@ -23,6 +23,7 @@ internal/approval
 internal/archguard
 internal/assistant
 internal/assistant/archiverecovery
+internal/assistant/kbsent
 internal/assistant/kernel
 internal/assistant/repository
 internal/assistant/repositorystore
@@ -30,7 +31,6 @@ internal/assistant/saved
 internal/assistant/todo/conflict
 internal/assistant/todo/mergetrain
 internal/assistant/todo/projection
-internal/assistant/todo/stagegate
 internal/assistantskills
 internal/assistantwire
 internal/botcard
@@ -121,7 +121,6 @@ internal/modules/health
 internal/modules/imessage
 internal/modules/knowledge-ui
 internal/modules/knowledge-ui/kbhistory
-internal/modules/knowledge-ui/kbsent
 internal/modules/lark
 internal/modules/lark/connector/larkcli
 internal/modules/lark/feishubot
@@ -187,7 +186,6 @@ internal/relayproto
 internal/remoteimage
 internal/repositorywire
 internal/resourcequeue
-internal/rexcli
 internal/rpc
 internal/runtimepkg
 internal/runtimepkg/gen
@@ -209,7 +207,6 @@ internal/sysmon
 internal/taskworkspace
 internal/teamdocs
 internal/terminalmaintenance
-internal/terncli
 internal/testhome
 internal/tmux
 internal/toolcli

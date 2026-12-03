@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -94,6 +95,9 @@ type principal struct {
 	// names when it drops the token (extwire.HubTokenRevoked). extAt: when the hub asked the managers whose it is.
 	extHash string
 	extAt   time.Time
+	// extAuthConn binds the verdict (or its legacy snapshot) to the connection that validated the route and token.
+	extAuthConn *busConn
+	extOwner    extwire.OwnerVerdict
 	// extOpens, extScope: an extension's token opens the request's route (the manager said), else the scope it lacks.
 	extOpens bool
 	extScope string
@@ -179,6 +183,10 @@ func (h *Hub) lookupToken(ctx context.Context, tok string) (principal, bool, err
 	}
 	if strings.HasPrefix(tok, extTokenPrefix) { // the manager made it and says whose it is (extensions_link.go)
 		p, ok, _, _, _ := h.authorizeExtension(ctx, tok, nil)
+		return p, ok, nil
+	}
+	if strings.HasPrefix(tok, viewLinkPrefix) { // short-lived read-only view link (view_links.go)
+		p, ok := h.lookupViewLink(tok)
 		return p, ok, nil
 	}
 	if h.store == nil {
@@ -290,24 +298,38 @@ func (h *Hub) lookupToken(ctx context.Context, tok string) (principal, bool, err
 		}
 	}
 	touch := time.Since(t.touched[c.p.ID]) > 5*time.Minute
+	t.mu.Unlock()
 	if touch {
-		// Account for the async last_seen write under the quiescer before
-		// spawning: paused snapshots skip the touch (without stamping touched,
-		// so the next request after resume updates it), and already-started
-		// touches finish before pause returns.
+		// Account for the async last_seen write under the quiescer without holding
+		// t.mu (t.mu is a leaf lock; quiesce.beginOrDefer can acquire h.mesh.mu):
+		// paused snapshots skip the touch (without stamping touched, so the next
+		// request after resume updates it), and already-started touches finish
+		// before pause returns.
 		if h.quiesce.begin() {
-			t.touched[c.p.ID] = time.Now()
+			t.mu.Lock()
+			if t.isRevoked(c.p.ID) {
+				t.mu.Unlock()
+				h.quiesce.end()
+				return principal{}, false, nil
+			}
+			if t.touched == nil {
+				t.touched = map[string]time.Time{}
+			}
+			if time.Since(t.touched[c.p.ID]) > 5*time.Minute {
+				t.touched[c.p.ID] = time.Now()
+				t.mu.Unlock()
+				go func(id string) {
+					defer h.quiesce.end()
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					_ = h.store.TouchDeviceToken(ctx, id)
+				}(c.p.ID)
+				return *c.p, true, nil
+			}
 			t.mu.Unlock()
-			go func(id string) {
-				defer h.quiesce.end()
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				_ = h.store.TouchDeviceToken(ctx, id)
-			}(c.p.ID)
-			return *c.p, true, nil
+			h.quiesce.end()
 		}
 	}
-	t.mu.Unlock()
 	return *c.p, true, nil
 }
 
@@ -353,7 +375,7 @@ func allowed(p principal, method, path string) bool {
 // terminal, pressing more than a menu's key, filling in a card's fields and making a tool's approval stand (always) are
 // for a full device. A screen card's own "don't ask again" is one of its options, and the watch shows it.
 func answerMayResolve(r proto.Resolution) bool {
-	if r.Text != "" || r.EditedText != "" || len(r.PreKeys) > 0 || r.Always || r.Message != "" || len(r.Values) > 0 || r.Action != "" || len(r.Content) > 0 {
+	if r.Text != "" || r.EditedText != "" || r.EditedFrom != "" || len(r.PreKeys) > 0 || r.Always || r.Message != "" || len(r.Values) > 0 || r.Action != "" || len(r.Content) > 0 {
 		return false
 	}
 	return len(r.Keys) == 0 || len(r.Keys) == 1 && answerKey.MatchString(r.Keys[0])
@@ -467,7 +489,8 @@ func (h *Hub) tokenRoutes(api *http.ServeMux) {
 			ok, err = h.store.RedeemPairToken(r.Context(), p.PairHash, dt, hashToken(tok))
 			if err == nil && !ok {
 				failures := 0
-				if h.sourceOf(r) == sourcePublic {
+				// A member that forwarded the request already counts the 401 against the source (peer_http.go memberForward).
+				if _, fwd := forwardedOf(r); !fwd && h.sourceOf(r) == sourcePublic {
 					failures = h.devtok.failures.fail(authSourceKey(r), time.Now(), h.cfg.Security)
 				}
 				h.securityError(w, r, http.StatusUnauthorized, "", failures)
@@ -684,6 +707,7 @@ func (h *Hub) revoked(id string) {
 	}
 	// Registration holds h.mu while checking t.mu; release t.mu before taking h.mu.
 	t.mu.Unlock()
+	h.previewDeviceRevoked(id)
 	go func() {
 		_ = h.notifyManagers(bus.EventCredentialRevoked, bus.DeviceCredential{ID: id})
 	}()
@@ -694,6 +718,7 @@ func (h *Hub) revoked(id string) {
 			delete(h.wokeAt, deviceID)
 		}
 	}
+	delete(h.clientOS, id)
 	delete(h.rings.devices, id) // its kept notify events (notifyring.go)
 	var gone []*client
 	for c := range h.clients {

@@ -23,37 +23,44 @@ import (
 // Probing the lock by taking flock (even LOCK_SH|LOCK_NB) races with a starting agy CLI: agy tries LOCK_EX|LOCK_NB once
 // and never retries, so a momentary shared lock leaves that agy session without its presence lock (#14561). The node
 // therefore never calls flock on the presence file: on Linux it reads /proc/locks for the file's device and inode, and
-// where no lock table can be read it falls back to the presence file plus recent transcript writes by another process.
+// on macOS it checks for an open descriptor with lsof. When a probe cannot determine the state, the node falls back to
+// the presence file plus recent transcript writes by another process.
 
 // agyPresenceSource is where a herdr-core terminal's agy conversation comes from: the presence lock its agy holds open.
 const agyPresenceSource = "herdr-core:agy-presence"
 
 const (
 	// agyPresenceActiveWindow is how long a recent transcript write by another process treats a presence-file
-	// conversation as open when no lock table can be read (matches the Antigravity companion's cliActiveMs).
+	// conversation as open when the probe cannot determine the lock state (matches the companion's cliActiveMs).
 	agyPresenceActiveWindow = time.Minute
 	// agyExportSettleWindow is how long after the companion finishes work on a conversation its own transcript export
 	// may still update the transcript file (matches the Antigravity companion's exportSettleTimeoutMs).
-	agyExportSettleWindow = 15 * time.Second
+	agyExportSettleWindow   = 15 * time.Second
+	agyPresenceProbeTimeout = 2 * time.Second
 )
 
 // agyLockState is what the node can tell about presence/<conversation>.lock without taking flock.
 type agyLockState uint8
 
 const (
-	agyLockMissing agyLockState = iota // presence file does not exist
-	agyLockHeld                        // lock table confirms a held FLOCK WRITE lock on the presence file
-	agyLockFree                        // lock table was read and shows no held FLOCK WRITE lock on it
-	agyLockUnknown                     // presence file exists, but no lock table can be read
+	agyLockMissing agyLockState = iota // presence file is missing or is a directory
+	agyLockHeld                        // kernel lock table or open-file probe indicates a holder
+	agyLockFree                        // probe completed and found no holder
+	agyLockUnknown                     // probe could not determine whether there is a holder
 )
 
 // agyPresenceOf is the conversation whose presence lock the process pid holds open, else "" (none, several, or a
-// system the node cannot look into). A variable so tests can stand in for /proc.
+// system the node cannot look into). A variable so tests can stand in for the platform probe.
 var agyPresenceOf = agyPresenceLocks
 
 // agyPresenceLockProbe inspects presence/<conversation>.lock without taking flock. A variable so tests can cover all
-// lock-table states and fallback paths deterministically.
+// lock states and fallback paths deterministically.
 var agyPresenceLockProbe = agyPresenceLockState
+
+// agyPresenceLockSweep is agyPresenceLockProbe for many conversations at once, one state per path, as the session
+// list asks for every conversation the Antigravity companion lists (agyexited.go): on Linux it reads /proc/locks once,
+// not once per conversation. A variable so tests can stand in for it.
+var agyPresenceLockSweep = agyPresenceLockStates
 
 // agyPresenceNow is the clock for presence transcript-write windows; tests override it to avoid sleeping.
 var agyPresenceNow = time.Now
@@ -89,36 +96,43 @@ func agyPresenceSession(pid int) *host.AgentSession {
 	if pid <= 0 {
 		return nil
 	}
-	if id := agyPresenceOf(pid); id != "" {
+	ctx, cancel := context.WithTimeout(context.Background(), agyPresenceProbeTimeout)
+	defer cancel()
+	if id := agyPresenceOf(ctx, pid); id != "" {
 		return &host.AgentSession{Source: agyPresenceSource, Agent: agyAgent, Kind: "id", Value: id}
 	}
 	return nil
 }
 
-// agyPresenceScanSupported reports whether this platform (Linux /proc/<pid>/fd) or a test stub can inspect foreground
+// agyPresenceScanSupported reports whether this platform (Linux or macOS) or a test stub can inspect foreground
 // process file descriptors for agy presence locks without extra host RPCs on platforms where it always returns "".
 func agyPresenceScanSupported() bool {
-	return runtime.GOOS == "linux" || reflect.ValueOf(agyPresenceOf).Pointer() != reflect.ValueOf(agyPresenceLocks).Pointer()
+	return runtime.GOOS == "linux" || runtime.GOOS == "darwin" ||
+		reflect.ValueOf(agyPresenceOf).Pointer() != reflect.ValueOf(agyPresenceLocks).Pointer()
 }
 
-// agyPresenceForPane inspects the foreground processes of a classic herdr pane for an open presence/<uuid>.lock,
-// mirroring herdr-core's withAgyPresence (#13603). Returns nil when zero or multiple conversations are found.
+// agyPresenceForPane inspects the foreground processes of a classic herdr or Orca pane for an open
+// presence/<uuid>.lock, mirroring herdr-core's withAgyPresence (#13603). Returns nil when zero or multiple
+// conversations are found.
 func agyPresenceForPane(ctx context.Context, h host.Host, pane string) *host.AgentSession {
 	if h == nil || pane == "" || !agyPresenceScanSupported() {
 		return nil
 	}
-	pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	pctx, cancel := context.WithTimeout(ctx, agyPresenceProbeTimeout)
+	defer cancel()
 	pids, err := h.PaneProcesses(pctx, host.ParsePane(pane))
-	cancel()
 	if err != nil || len(pids) == 0 {
 		return nil
 	}
 	found := ""
 	for _, pid := range pids {
+		if pctx.Err() != nil {
+			return nil
+		}
 		if pid <= 0 {
 			continue
 		}
-		id := agyPresenceOf(pid)
+		id := agyPresenceOf(pctx, pid)
 		if id == "" || !uuidRe.MatchString(id) {
 			continue
 		}
@@ -127,17 +141,22 @@ func agyPresenceForPane(ctx context.Context, h host.Host, pane string) *host.Age
 		}
 		found = id
 	}
-	if found == "" {
+	if found == "" || pctx.Err() != nil {
 		return nil
 	}
 	return &host.AgentSession{Source: agyPresenceSource, Agent: agyAgent, Kind: "id", Value: found}
 }
 
-// enrichHerdrAgyPresence resolves classic herdr agy panes from their foreground process presence lock when neither
+// agyPresenceHosts are the engines whose agy panes enrichAgyPresence names from the presence lock: their
+// PaneProcesses list the pane's agy. herdr-core names its own (withAgyPresence).
+var agyPresenceHosts = map[string]bool{host.Herdr: true, host.Orca: true}
+
+// enrichAgyPresence resolves classic herdr and Orca agy panes from their foreground process presence lock when neither
 // herdr's antigravity_cli integration nor Persona's own agy hook has reported a conversation for the pane (e.g.
-// integration missing, agent_session replaced by custom:persona, hooks opted out, or after a node restart).
-func (n *Node) enrichHerdrAgyPresence(ctx context.Context, h host.Host, agents []host.Agent) {
-	if h == nil || h.Kind() != host.Herdr || !agyPresenceScanSupported() {
+// integration missing, agent_session replaced by custom:persona, hooks opted out, or after a node restart). Without
+// it an Orca pane's conversation stayed unknown, so a message to it met the lock with no pane and was refused (#16531).
+func (n *Node) enrichAgyPresence(ctx context.Context, h host.Host, agents []host.Agent) {
+	if h == nil || !agyPresenceHosts[h.Kind()] || !agyPresenceScanSupported() {
 		return
 	}
 	for i := range agents {
@@ -161,37 +180,60 @@ func (n *Node) enrichHerdrAgyPresence(ctx context.Context, h host.Host, agents [
 // identified by (major, minor, ino). Blocked waiter lines ("->") are ignored because a waiter does not hold the lock.
 func procLocksHasDevIno(data []byte, major, minor uint32, ino uint64) bool {
 	for _, raw := range bytes.Split(data, []byte{'\n'}) {
-		fields := strings.Fields(string(raw))
-		// Linux fs/locks.c prints:
-		//   "<id>: FLOCK ADVISORY WRITE <pid> <major_hex>:<minor_hex>:<ino_dec> <start> <end>"
-		// Waiter lines insert "->" as fields[1], so checking fields[1] == "FLOCK" skips them.
-		if len(fields) < 8 {
-			continue
-		}
-		if !strings.HasSuffix(fields[0], ":") || fields[1] != "FLOCK" || fields[3] != "WRITE" {
-			continue
-		}
-		if _, err := strconv.ParseUint(strings.TrimSuffix(fields[0], ":"), 10, 64); err != nil {
-			continue
-		}
-		if _, err := strconv.ParseInt(fields[4], 10, 64); err != nil {
-			continue
-		}
-		parts := strings.Split(fields[5], ":")
-		if len(parts) != 3 {
-			continue
-		}
-		maj, err1 := strconv.ParseUint(parts[0], 16, 32)
-		min, err2 := strconv.ParseUint(parts[1], 16, 32)
-		inode, err3 := strconv.ParseUint(parts[2], 10, 64)
-		if err1 != nil || err2 != nil || err3 != nil {
-			continue
-		}
-		if uint32(maj) == major && uint32(min) == minor && inode == ino {
+		if file, ok := procLockedFile(raw); ok && file == (lockedFile{major, minor, ino}) {
 			return true
 		}
 	}
 	return false
+}
+
+// lockedFile is a file /proc/locks names: its device's major and minor numbers and its inode.
+type lockedFile struct {
+	major, minor uint32
+	ino          uint64
+}
+
+// procLocksHeld is every file a /proc/locks snapshot shows a held FLOCK WRITE lock on, read once for many lock files
+// (procLocksHasDevIno reads the snapshot again for each).
+func procLocksHeld(data []byte) map[lockedFile]bool {
+	held := map[lockedFile]bool{}
+	for _, raw := range bytes.Split(data, []byte{'\n'}) {
+		if file, ok := procLockedFile(raw); ok {
+			held[file] = true
+		}
+	}
+	return held
+}
+
+// procLockedFile is the file one /proc/locks line holds a FLOCK WRITE lock on; ok is false for any other line.
+func procLockedFile(raw []byte) (lockedFile, bool) {
+	fields := strings.Fields(string(raw))
+	// Linux fs/locks.c prints:
+	//   "<id>: FLOCK ADVISORY WRITE <pid> <major_hex>:<minor_hex>:<ino_dec> <start> <end>"
+	// Waiter lines insert "->" as fields[1], so checking fields[1] == "FLOCK" skips them.
+	if len(fields) < 8 {
+		return lockedFile{}, false
+	}
+	if !strings.HasSuffix(fields[0], ":") || fields[1] != "FLOCK" || fields[3] != "WRITE" {
+		return lockedFile{}, false
+	}
+	if _, err := strconv.ParseUint(strings.TrimSuffix(fields[0], ":"), 10, 64); err != nil {
+		return lockedFile{}, false
+	}
+	if _, err := strconv.ParseInt(fields[4], 10, 64); err != nil {
+		return lockedFile{}, false
+	}
+	parts := strings.Split(fields[5], ":")
+	if len(parts) != 3 {
+		return lockedFile{}, false
+	}
+	maj, err1 := strconv.ParseUint(parts[0], 16, 32)
+	min, err2 := strconv.ParseUint(parts[1], 16, 32)
+	inode, err3 := strconv.ParseUint(parts[2], 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil {
+		return lockedFile{}, false
+	}
+	return lockedFile{uint32(maj), uint32(min), inode}, true
 }
 
 // agyTranscriptWrittenAt returns the latest modification time across a conversation's exported transcripts, or zero
@@ -456,6 +498,38 @@ func (b *runtimeRegistry) agyCompanionOwnsWrite(conversation string, writtenAt, 
 	return !e.endedAt.IsZero() && !writtenAt.After(e.endedAt.Add(agyExportSettleWindow))
 }
 
+// agyTurnActive reports whether the node currently has an in-flight or unsettled companion driving call for id.
+func (b *runtimeRegistry) agyTurnActive(h *runtimeConn, id string) bool {
+	if b == nil || h == nil || h.agent() != agyAgent {
+		return false
+	}
+	conversation, ok := agyConversationID(id)
+	if !ok {
+		return false
+	}
+	now := agyPresenceNow()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	e := b.agyWork[conversation]
+	if e == nil {
+		return false
+	}
+	if e.inFlight > 0 {
+		return true
+	}
+	if !e.active || e.ownerSerial != h.serial {
+		return false
+	}
+	if e.sawWorking {
+		return true
+	}
+	if now.Sub(e.endedAt) <= agyExportSettleWindow {
+		return true
+	}
+	e.active = false
+	return false
+}
+
 // agyDrives: the calls that make the companion run agy on a conversation (or change it), as opposed to reading it.
 func agyDrives(method string) bool {
 	return !awayReads[method] && method != "session.unwatch"
@@ -496,7 +570,7 @@ func (n *Node) agyOpenIn(id string) (pane string, a host.Agent, held bool) {
 	if pane != "" {
 		return pane, a, true
 	}
-	return "", host.Agent{}, agyPresenceHeldWith(n.agyDataRoot(), conversation, func(writtenAt, now time.Time) bool {
+	return "", host.Agent{}, agyPresenceHeldWith(n.agyRootFor(conversation), conversation, func(writtenAt, now time.Time) bool {
 		return n.runtimes.agyCompanionOwnsWrite(conversation, writtenAt, now)
 	})
 }

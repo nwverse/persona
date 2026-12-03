@@ -6,6 +6,11 @@ type PRMergedWake struct {
 	Language string
 	PRURL    string
 	OtherPRs []string
+	Children []ParentCloseoutChild // completed part_of children included in a concern wake
+	// Concern asks for an independent verification and an owner report through concern_report, never task completion.
+	Concern bool
+	// Parked: the reason the task is parked for, when it still is (its park waits on something other than these PRs).
+	Parked string
 }
 
 // RenderPRMergedWake renders the localized PR-merge closeout wake text.
@@ -23,8 +28,11 @@ type ParentCloseoutChild struct {
 type ParentCloseoutWake struct {
 	Language string
 	Personal bool
-	Children []ParentCloseoutChild
-	Notes    string
+	// Concern asks for an independent verification and an owner report through concern_report, never automatic close.
+	Concern   bool
+	Children  []ParentCloseoutChild
+	MergedPRs []string // merged direct delivery PRs of the concern itself
+	Notes     string
 }
 
 // RenderParentCloseoutWake renders the localized parent closeout wake text.

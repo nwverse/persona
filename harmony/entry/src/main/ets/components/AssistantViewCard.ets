@@ -1,12 +1,14 @@
 import { IconActions } from '../design/IconActions';
 import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
+import type { AssistantActionDisplayEntry } from '../core/ExtensionPresentation';
 import { ClientModel } from '../models/ClientModel';
 import { AssistantFeedModel } from '../models/AssistantFeed';
 import { AssistantViewModel } from '../models/AssistantView';
 import { Wire } from '../models/Wire';
 import { Tokens } from '../design/Tokens';
 import { tr } from '../design/Strings';
+import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { ExtensionView } from './ExtensionView';
 
 /** Native assistant card host. The presentation itself lives in a bounded owner-scoped cache. */
@@ -24,6 +26,7 @@ export struct AssistantViewCard {
   @Local mounted: boolean = false;
   @Local visible: boolean = false;
   @Local hostVisit: number = 0;
+  @Local private env: NativeEnvironment = nativeEnvironment;
 
   aboutToAppear(): void { this.hostVisit++; this.mounted = true; this.bindPresentation(); }
   aboutToDisappear(): void {
@@ -134,29 +137,69 @@ export struct AssistantViewCard {
   build() {
     Column({ space: Tokens.gap }) {
       if (!this.presentation) {
-        Text(tr('assistant_feed_view_unavailable')).fontSize(Tokens.body).fontColor($r('sys.color.font_secondary'))
+        Text(tr('assistant_feed_view_unavailable'))
+          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('bodyUi'))
+          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+          .fontColor($r('sys.color.font_secondary'))
       } else {
         if (this.showTitle && this.presentation.pageTitle) Row({ space: Tokens.gap }) {
           if (this.presentation.pageStack.length > 0) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('back')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('back', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('back')).bindTips(tr('back')).onClick(() => this.presentation?.back())
-          Text(this.presentation.pageTitle).fontSize(Tokens.body).fontWeight(FontWeight.Medium)
+          Text(this.presentation.pageTitle)
+            .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('cardTitle'))
+            .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+            .fontWeight(FontWeight.Medium)
             .layoutWeight(1).accessibilityLevel('yes')
         }.width('100%')
-        if (this.presentation.error) Text(tr(this.presentation.error)).fontSize(Tokens.meta)
+        if (this.presentation.error) Text(tr(this.presentation.error))
+          .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor($r('sys.color.font_secondary')).width('100%')
-        if (this.presentation.selectedSummaryKey) Text(tr(this.presentation.selectedSummaryKey)).fontSize(Tokens.meta)
+        if (this.presentation.selectedSummaryKey) Text(tr(this.presentation.selectedSummaryKey))
+          .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor($r('sys.color.font_secondary')).width('100%')
-        if (this.presentation.actionError) Text(tr('assistant_view_submit_failed')).fontSize(Tokens.meta)
+        if (this.presentation.actionRecordText) Text(this.presentation.actionRecordText)
+          .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.ink).width('100%')
+          .copyOption(CopyOptions.LocalDevice)
+        if (this.presentation.actionRecordEntries.length > 0) Column({ space: Tokens.fine }) {
+          ForEach(this.presentation.actionRecordEntries, (entry: AssistantActionDisplayEntry) => {
+            Text(entry.label + ': ' + entry.value)
+              .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
+              .fontColor($r('sys.color.font_secondary')).width('100%')
+          }, (entry: AssistantActionDisplayEntry) => entry.label + ':' + entry.value)
+        }.width('100%').alignItems(HorizontalAlign.Start)
+        if (this.presentation.actionError) Text(tr('assistant_view_submit_failed'))
+          .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor($r('app.color.persona_danger')).width('100%')
         if (this.presentation.canRetryOriginal) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('assistant_view_retry_original')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('assistant_view_retry_original', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('assistant_view_retry_original')).bindTips(tr('assistant_view_retry_original'))
           .enabled(this.effectiveActive() && !this.presentation.busy)
           .onClick(() => this.presentation?.retryOriginal().catch(() => {}))
         if (!this.presentation.valid || !this.presentation.complete) {
-          Text(this.presentation.fallbackText || tr('assistant_feed_view_unavailable')).fontSize(Tokens.body).width('100%')
+          Text(this.presentation.fallbackText || tr('assistant_feed_view_unavailable'))
+            .fontSize(Tokens.typeSize('bodyReading', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyReading'))
+            .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+            .width('100%')
         } else {
           ExtensionView({ model: this.presentation, compact: true, active: this.effectiveActive(), showTitle: false,
             onLink: (address: string) => this.onLink(address) })
           if (!this.hasContent(this.presentation.view) && this.presentation.fallbackText) {
-            Text(this.presentation.fallbackText).fontSize(Tokens.body).width('100%')
+            Text(this.presentation.fallbackText)
+              .fontSize(Tokens.typeSize('bodyReading', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('bodyReading'))
+              .maxFontScale(Tokens.typeMaxScale('bodyReading'))
+              .width('100%')
           }
         }
       }

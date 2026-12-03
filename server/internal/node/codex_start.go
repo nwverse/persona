@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -183,10 +184,70 @@ func insertBeforeDashDash(args, extra []string) []string {
 	return append(out, args[end:]...)
 }
 
+// codexArgvHasModelOrProfile reports whether argv specifies a model, profile, or local-provider flag before "--".
+func codexArgvHasModelOrProfile(argv []string) bool {
+	for i := 0; i < len(argv); i++ {
+		a := argv[i]
+		if a == "--" {
+			return false
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			continue
+		}
+		flag, val, attached := a, "", false
+		if strings.HasPrefix(a, "--") {
+			flag, val, attached = strings.Cut(a, "=")
+		} else if len(a) > 2 {
+			flag, val, attached = a[:2], a[2:], true
+		}
+		if !attached && codexValueFlags[flag] && i+1 < len(argv) {
+			i++
+			val = argv[i]
+		}
+		key, _, _ := strings.Cut(val, "=")
+		switch {
+		case flag == "-m", flag == "--model", flag == "-p", flag == "--profile", flag == "--oss":
+			return true
+		case (flag == "-c" || flag == "--config") && strings.TrimSpace(key) == "model":
+			return true
+		}
+	}
+	return false
+}
+
+func (n *Node) codexConfigHomeForArgv(argv []string) (codexHome string, plainCodex bool) {
+	words := argv
+	var codexEnv, homeEnv string
+	for len(words) > 0 && shellcmd.AssignRe.MatchString(words[0]) {
+		key, val, _ := strings.Cut(words[0], "=")
+		switch key {
+		case "CODEX_HOME":
+			codexEnv = val
+		case "HOME":
+			homeEnv = val
+		}
+		words = words[1:]
+	}
+	if len(words) == 0 || filepath.Base(words[0]) != "codex" {
+		return "", false
+	}
+	if codexEnv != "" {
+		return proto.ExpandHome(codexEnv, firstNonEmpty(homeEnv, n.home)), true
+	}
+	if homeEnv != "" {
+		return filepath.Join(homeEnv, ".codex"), true
+	}
+	return n.codexHome(), true
+}
+
 // codexExecutionArgs is a Codex launcher's words argv running model execution e: its model in place of any the words
 // name, and its effort, which as the purpose's explicit choice takes precedence over the launcher's defaults.
 func codexExecutionArgs(argv []string, e modelExecution) []string {
 	var extra []string
+	argv = withoutCodexDefaultModel(argv)
+	if e.Model == "default" {
+		e.Model = ""
+	}
 	if e.Model != "" {
 		argv = withoutModelArgs(argv)
 		extra = append(extra, "--model", e.Model)
@@ -209,6 +270,13 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		execution.Source.Role = "task_agent"
 	}
 	execution.Source.Session = "" // a fresh Codex thread has no Persona session ID yet
+	if execution.Model == "" && !codexOnRemote(argv) && !codexArgvHasModelOrProfile(argv) {
+		if codexHome, ok := n.codexConfigHomeForArgv(argv); ok {
+			if err := validateCodexConfigModel(codexHome); err != nil {
+				return nil, err
+			}
+		}
+	}
 	waiting := strings.TrimSpace(prompt) == ""
 	if waiting {
 		prompt = ""
@@ -228,7 +296,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	dedicatedInstructions := execution.TaskInstructions != "" && slices.Contains(argv, codexTaskConfig(execution.TaskInstructions))
 	if execution.CodexEffortFallback == proto.CodexFallbackAnnounced {
 		runs.Effort = execution.Effort
-	} else if runs.Effort != "" {
+	} else if shouldPrepareCodexThread(argv, cwd, runs, dedicatedInstructions) {
 		var err error
 		prepared, err = n.prepareCodexEffort(ctx, launch, argv, cwd, execution)
 		if err != nil {
@@ -240,7 +308,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 			}
 			return nil, err
 		}
-		if prepared == nil && execution.CodexEffortFallback == proto.CodexFallbackNotify && !codexOnRemote(argv) {
+		if prepared == nil && runs.Effort != "" && execution.CodexEffortFallback == proto.CodexFallbackNotify && !codexOnRemote(argv) {
 			return nil, refusal(proto.CodeCodexEffortTerminal, i18n.T(i18n.From(ctx), "assistant-tasks.codex_effort_terminal"), nil)
 		}
 	}
@@ -302,20 +370,20 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		delete(n.codexStarting, pane)
 		n.mu.Unlock()
 	}()
-	shells := n.startPaneShells(ctx, launch, created)
-	cmd := n.agentStartCommand(shellQuote(n.bin)+" codex-start "+shellQuote(file), shellQuote, shells...) // agentenv.go
 	began := time.Now()
 	if err := n.settleShell(ctx, pane); err != nil { // the fresh shell at rest first (shellsettle.go, #2570)
 		return nil, n.startTabFailed(ctx, launch, created, ws, "", err)
 	}
-	done, err := n.runAgentCommand(ctx, launch, created, ws, "", cmd, shells...) // typedstart.go
+	shells := n.startPaneShells(ctx, launch, created)
+	cmd := n.agentStartCommand(shellQuote(n.bin)+" codex-start "+shellQuote(file), shellQuote, shells...) // agentenv.go
+	typed, err := n.runAgentCommand(ctx, launch, created, ws, "", cmd, shells...)                         // typedstart.go
 	if err != nil {
 		if adoptedPane(ctx) != nil && filePrompt != "" && n.codexMessageMayHaveGone(ctx, pane, file) {
 			return nil, unconfirmedStart(err) // a switch's message may be in it (engine_switch.go)
 		}
 		return nil, err
 	}
-	defer done()
+	defer typed.done()
 	exited := paneStartExit{file: file}
 	var id string
 	if prepared != nil {
@@ -337,6 +405,17 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		if strings.TrimSpace(shown) == "" { // a screen Codex draws from the top of a tall pane: the bottom rows are blank
 			shown, _ = n.readPane(ctx, pane, "visible", 30)
 		}
+		// Preserve the self-deleting start script and the pane at the failure before cleanup can close it (#21297).
+		scriptName, scriptContent := typed.preserveScript()
+		var failCode string
+		var coded0 *rpc.Error
+		if errors.As(err, &coded0) {
+			failCode = coded0.Code
+		}
+		n.saveStartEvidence(startEvidenceRecord{
+			Engine: "Codex", Pane: pane, Workspace: ws, Cwd: cwd, Launcher: launcher,
+			Code: failCode, Error: err.Error(),
+		}, scriptName, scriptContent, shown)
 		if adoptedPane(ctx) != nil && filePrompt != "" && n.codexMessageMayHaveGone(ctx, pane, file) {
 			// A switch's message (engine_switch.go) may be in the Codex the line started: no other start may get it too.
 			return nil, unconfirmedStart(fmt.Errorf("%v\n%s", err, lastLines(shown, 12)))
@@ -365,10 +444,15 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 			n.mu.Unlock()
 		}
 		message := fmt.Sprintf("%v\n%s", err, lastLines(shown, 12))
+		var coded *rpc.Error
 		if cleanupErr != nil {
+			// A start that met Codex's sign-in screen stays that refusal: what stopped it is the launcher's sign-in,
+			// whatever became of its tab (the cleanup's words follow).
+			if errors.As(err, &coded) && coded.Code == proto.CodeCodexNotLoggedIn {
+				return nil, &rpc.Error{Code: coded.Code, Message: message + "\n" + cleanupErr.Error(), Data: coded.Data}
+			}
 			return nil, &rpc.Error{Code: proto.CodeAgentStartStalled, Message: message + "\n" + cleanupErr.Error()}
 		}
-		var coded *rpc.Error
 		if errors.As(err, &coded) {
 			return nil, &rpc.Error{Code: coded.Code, Message: message, Data: coded.Data}
 		}
@@ -384,12 +468,12 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	}
 	n.bindPane(pane, id)
 	n.namePersonaTab(ctx, pane, id) // the tab was marked before the thread was known (personatab.go)
-	st := sessionState{ModelSource: execution.Source, Pane: pane, Launcher: launcher, Cwd: cwd, StartedAt: began.UTC(), Model: execution.Model, ModelEffort: execution.Effort, TaskInstructions: execution.TaskInstructions}
+	st := sessionState{ModelSource: execution.Source, Pane: pane, Launcher: launcher, Cwd: cwd, StartedAt: began.UTC(), Model: execution.Model, ModelEffort: execution.Effort, CodexStartTier: execution.ServiceTier, TaskInstructions: execution.TaskInstructions}
 	if dedicatedInstructions {
 		st.TaskInstructionChannel = "codex"
 	}
 	if mode == "plan" {
-		st.AppMode = mode
+		st.AppMode, st.PlanThen = mode, proto.PlanAfterMode(execution.PlanThen)
 	}
 	if legs, ok := engineHistoryOf(ctx); ok { // a switch from Claude Code starts it (engine_switch.go)
 		st.EngineHistory = legs
@@ -399,16 +483,24 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	n.joinCodexPanes(ctx)
 	if prepared != nil {
 		keep = true
+		// This route can still withhold the first message if the terminal is in
+		// the wrong directory. Creation itself already produced a native thread.
+		if b := backendLaunchFrom(ctx); b != nil && host.ParsePane(pane).Kind == host.Orca {
+			a := n.codexStartAgent(ctx, id, pane, cwd, proto.StatusWorking)
+			if n.backendAgentCwd(ctx, a, true) != b.executor.journal.Plan.RootPath {
+				if err := b.executor.recordLaunchSession(id); err != nil {
+					return nil, err
+				}
+				return nil, b.cwdMismatch()
+			}
+		}
 		if prompt != "" {
 			if err := n.sendCodex(ctx, id, prompt, nil); err != nil {
 				return nil, err
 			}
 		}
 	}
-	a, ok := n.agent(id)
-	if !ok {
-		a = host.Agent{Agent: "codex", PaneID: pane, Cwd: cwd, AgentStatus: proto.StatusWorking}
-	}
+	a := n.codexStartAgent(ctx, id, pane, cwd, proto.StatusWorking)
 	s := n.sessionFor(id, a)
 	s.Agent = "codex"
 	if host.ParsePane(pane).Kind != host.Botmux {
@@ -416,6 +508,20 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		n.codexPaneControls(s, n.metaOf(id))
 	}
 	return s, nil
+}
+
+func (n *Node) codexStartAgent(ctx context.Context, id, pane, cwd, status string) host.Agent {
+	backendOrca := backendLaunchFrom(ctx) != nil && host.ParsePane(pane).Kind == host.Orca
+	if a, ok := n.agent(id); ok && (!backendOrca || a.PaneID == pane) {
+		return a
+	}
+	if backendOrca {
+		if a, err := n.paneAgent(ctx, pane); err == nil && a != nil && a.Agent == "codex" {
+			return *a
+		}
+		cwd = "" // A requested directory cannot verify an unobserved backend launch.
+	}
+	return host.Agent{Agent: "codex", PaneID: pane, Cwd: cwd, AgentStatus: status}
 }
 
 // codexOnRemote: the launcher attaches to an app-server of its own (--remote).
@@ -503,6 +609,9 @@ func (n *Node) waitCodexThread(ctx context.Context, pane, cwd, prompt string, be
 		if err := n.codexStartupFailure(ctx, pane, text, exit); err != nil {
 			return "", err
 		}
+		if codexSignInScreen(text) {
+			return "", codexNotLoggedIn()
+		}
 		if keys := codexTrustKeys(text); keys != nil {
 			_ = n.sendKeys(ctx, pane, keys...)
 			select { // the dialog goes before the next look, which would otherwise answer it again
@@ -557,6 +666,33 @@ func codexTrustKeys(text string) []string {
 	return append(keys, "enter")
 }
 
+// codexSignInScreen: the screen is Codex's sign-in screen, which it shows in place of its input box when it has no
+// login on this computer. Nothing a start may answer (only a person can sign in) and nothing a wait outlasts, so a
+// start ends on it at once (codexNotLoggedIn) instead of waiting out codexStartWait. Known by what it offers, not by
+// its numbers, its heading or the other options: every version lists a "Sign in with …" choice ("Sign in with
+// ChatGPT", later also "Sign in with Device Code"), next to "Provide your own API key" in older ones and "Sign in
+// another way" in newer ones. Only a choice under the cursor counts, and never with the input box drawn: a message
+// quoting those words in the conversation is no dialog.
+func codexSignInScreen(text string) bool {
+	d := screen.ParseDialog(text)
+	if d == nil || d.Cursor == "" || len(d.Options) < 2 || screen.ReadCodex(text).View == screen.CodexComposer {
+		return false
+	}
+	for _, o := range d.Options {
+		if strings.HasPrefix(strings.ToLower(o.Label), "sign in with ") {
+			return true
+		}
+	}
+	return false
+}
+
+// codexNotLoggedIn is the refusal of a start that met Codex's sign-in screen (codexSignInScreen). Its code is what the
+// hub words in the user's language and counts as the launcher's sign-in (launcher health's auth), never as a stalled
+// start.
+func codexNotLoggedIn() error {
+	return refusal(proto.CodeCodexNotLoggedIn, i18n.T(i18n.Default, "node-codex-start.not_logged_in"), nil)
+}
+
 // codexThreadStart is when a rollout's thread began (its session_meta) and the text of its first user message ("" when
 // there is none yet).
 func codexThreadStart(path string) (time.Time, string) {
@@ -565,7 +701,12 @@ func codexThreadStart(path string) (time.Time, string) {
 		return time.Time{}, ""
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
+	reader, closeReader, err := codexRolloutReader(f)
+	if err != nil {
+		return time.Time{}, ""
+	}
+	defer closeReader()
+	sc := bufio.NewScanner(reader)
 	sc.Buffer(make([]byte, 64<<10), 8<<20)
 	var began time.Time
 	for lines := 0; sc.Scan() && lines < 200; lines++ {
@@ -710,6 +851,11 @@ func runStartFile(f codexStartFile, codex bool) error {
 		env = append(withoutEnv(env, []string{"PERSONA_CODEX_START"}), codexStartMarker)
 		explicit = append(explicit, codexStartMarker)
 	}
+	if nodeDir := filepath.Dir(nodeclient.SocketPath()); opGuardActive(nodeDir) {
+		env = withOpGuardEnv(env, nodeDir)
+		explicit = append(explicit, opGuardEnvList(nodeDir)...)
+		explicit = append(explicit, opGuardBinCarrierEnv+"="+opGuardBinDir(nodeDir))
+	}
 	path, err := exec.LookPath(words[0])
 	if err != nil && words[0] == "codex" && runtime.GOOS != "windows" {
 		// A native launcher may exist only as an rc function or on the rc-provided PATH.
@@ -793,12 +939,10 @@ func codexStartNotef(w io.Writer, format string, a ...any) {
 	fmt.Fprintf(w, codexStartNote+" "+format+"\n", a...)
 }
 
-// The rc file may change directory or export defaults. Restore the start's decisions without parsing them as code.
+// The rc file may export defaults. Restore the start's environment without parsing it as code.
 // Only the names of the saved environment entries reach argv; values can be secrets. Indirection never evals them.
 // A carrier holds the whole NAME=value assignment: even NAME= is nonempty and restores an explicitly empty value.
-const codexNativeStartScript = `
-builtin cd -- "$1" || exit
-shift
+const codexShellRestoreEnv = `
 while [ "$1" != -- ]; do
   if [ -n "${ZSH_VERSION-}" ]; then
     [ -n "${(P)1}" ] || exit 1
@@ -811,6 +955,22 @@ while [ "$1" != -- ]; do
   shift
 done
 shift
+`
+
+func codexShellEnvCarriers(assignments []string) (args, env []string) {
+	prefix := "__PERSONA_CODEX_START_" + rand.Text() + "_"
+	for i, assignment := range assignments {
+		name := prefix + strconv.Itoa(i)
+		args = append(args, name)
+		env = append(env, name+"="+assignment)
+	}
+	return append(args, "--"), env
+}
+
+const codexNativeStartScript = `
+builtin cd -- "$1" || exit
+shift
+` + codexShellRestoreEnv + opGuardShellRestorePathSnippet + `
 if [[ -n "${PERSONA_MODEL_SOURCE_BIN-}" && -n "${PERSONA_MODEL_SOURCE_HOSTS-}" ]]; then
   function __persona_source_codex { "${PERSONA_MODEL_SOURCE_BIN}" model-source codex "$@"; }
   if [[ -n "${ZSH_VERSION-}" ]] && (( $+functions[codex] )); then
@@ -843,14 +1003,11 @@ func codexStartExec(path string, argv, env, explicit []string) (string, []string
 		// A different shell's rc file must not override the user's native launcher function.
 		if shell, err := exec.LookPath(codexStartShellProgram()); err == nil {
 			// Resolve a same-name function after its rc file, without expanding aliases twice or parsing data as code.
-			run = []string{shell, "-ic", codexNativeStartScript, "persona-codex-start", cwd}
-			prefix := "__PERSONA_CODEX_START_" + rand.Text() + "_"
-			for i, assignment := range explicit {
-				name := prefix + strconv.Itoa(i)
-				env = append(env, name+"="+assignment)
-				run = append(run, name)
-			}
-			run = append(append(run, "--"), argv...)
+			run = []string{shell, shellFlag(shell), codexNativeStartScript, "persona-codex-start", cwd}
+			carriers, extraEnv := codexShellEnvCarriers(explicit)
+			env = append(env, extraEnv...)
+			run = append(run, carriers...)
+			run = append(run, argv...)
 		}
 	}
 	logf := func(format string, a ...any) { codexStartNotef(os.Stderr, format, a...) }
@@ -859,4 +1016,24 @@ func codexStartExec(path string, argv, env, explicit []string) (string, []string
 		return path, argv, env, st
 	}
 	return wrapped[0], wrapped, wenv, st
+}
+
+// withoutCodexDefaultModel removes UI placeholder model flags even for a legacy saved launcher.
+func withoutCodexDefaultModel(argv []string) []string {
+	out := make([]string, 0, len(argv))
+	for i := 0; i < len(argv); i++ {
+		if argv[i] == "--" {
+			out = append(out, argv[i:]...)
+			break
+		}
+		if argv[i] == "--model=default" {
+			continue
+		}
+		if (argv[i] == "--model" || argv[i] == "-m") && i+1 < len(argv) && argv[i+1] == "default" {
+			i++
+			continue
+		}
+		out = append(out, argv[i])
+	}
+	return out
 }

@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -8,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -113,8 +115,14 @@ func (s *Service) recordTaskOutcome(t Todo, doneAt time.Time) {
 	if s.outcomeRecorded(rctx, t.ID, key) {
 		return // another assistant on the same store got there first
 	}
-	agents := s.outcomeAgents(rctx, t)
+	agents, unlinked := s.outcomeAgents(rctx, t)
 	if len(agents) == 0 {
+		if len(unlinked) > 0 {
+			recipient := cmp.Or(supervisorOf(t), t.Origin)
+			machine := s.conversationMachine(rctx, recipient, "")
+			s.logf("task %s: outcome: no agent reply to read: agy_unlinked %s", t.ID, s.agyUnlinkedDetail(rctx, t, unlinked, machine, recipient))
+			return
+		}
 		s.logf("task %s: outcome: no agent reply to read", t.ID)
 		return
 	}
@@ -173,8 +181,8 @@ func (s *Service) outcomeRecorded(ctx context.Context, todoID, key string) bool 
 
 // outcomeAgents are t's agents that said something last, the most recently linked first: their whole last reply
 // from the transcript, else the session list's clipped last_text.
-func (s *Service) outcomeAgents(ctx context.Context, t Todo) []outcomeAgent {
-	var out []outcomeAgent
+func (s *Service) outcomeAgents(ctx context.Context, t Todo) (out []outcomeAgent, unlinked []unlinkedPane) {
+	awaitingAnswer := false
 	for i := len(t.Agents) - 1; i >= 0; i-- {
 		a := t.Agents[i]
 		if a.ReleasedAt != nil || a.DismissedAt != nil {
@@ -185,7 +193,13 @@ func (s *Service) outcomeAgents(ctx context.Context, t Todo) []outcomeAgent {
 			name = m.Name
 		}
 		resolved, sid, listed := s.resolveTaskSession(ctx, a.MachineID, a.SessionID)
-		_, text := s.lastTurn(ctx, a.MachineID, sid)
+		items, _ := s.lastTurnItems(ctx, a.MachineID, sid)
+		if listed && isUnlinkedAgyPane(resolved, items) {
+			unlinked = append(unlinked, unlinkedPane{MachineID: a.MachineID, SessionID: a.SessionID, LinkedAt: a.LinkedAt})
+			continue
+		}
+		awaitingAnswer = awaitingAnswer || taskTurnAwaitingAnswer(items)
+		_, text := turnExchange(items)
 		cwd := a.Cwd
 		if listed {
 			if text == "" {
@@ -200,7 +214,10 @@ func (s *Service) outcomeAgents(ctx context.Context, t Todo) []outcomeAgent {
 		}
 		out = append(out, outcomeAgent{MachineID: a.MachineID, Machine: name, SessionID: a.SessionID, Cwd: cwd, Text: text})
 	}
-	return out
+	if awaitingAnswer {
+		unlinked = nil // an unfinished turn also explains why the task has no outcome yet
+	}
+	return out, unlinked
 }
 
 // pullOutcome asks the model what the task came to (the kb.project purpose: it writes the projects' timelines).
@@ -347,6 +364,9 @@ func (s *Service) writeOutcomeLine(ctx context.Context, t Todo, agents []outcome
 	}
 }
 
+// outcomeLinesHeldKey persists outcome lines waiting for their to-do's verdict across manager restarts (#12216).
+const outcomeLinesHeldKey = "assistant.outcome_lines_held"
+
 // heldOutcomeLine is an outcome line whose to-do's verdict could not be told when its task closed: the to-do as it was
 // then, its agents and what it came to.
 type heldOutcomeLine struct {
@@ -355,21 +375,33 @@ type heldOutcomeLine struct {
 	o      taskOutcome
 }
 
+type savedOutcomeLine struct {
+	Todo    Todo           `json:"todo"`
+	Agents  []outcomeAgent `json:"agents,omitempty"`
+	Outcome taskOutcome    `json:"outcome"`
+}
+
 // outcomeLines are the outcome lines that wait for their to-do's verdict (holdOutcomeLine), in order; armed: a judgement
-// again is scheduled, tries how many in a row found one still untold (todoRetryDelay). In memory only: a manager that
-// starts again has none, and such an outcome stays in its to-do's decisions alone.
+// again is scheduled, tries how many in a row found one still untold (todoRetryDelay). Persisted under
+// outcomeLinesHeldKey so a manager restart does not lose what waits (#12216).
 type outcomeLines struct {
-	mu    sync.Mutex
-	held  []heldOutcomeLine
-	armed bool
-	tries int
-	after func(d time.Duration, f func()) // tests replace the timer
+	mu       sync.Mutex
+	held     []heldOutcomeLine
+	inFlight []heldOutcomeLine // batch currently being judged by retryOutcomeLines
+	armed    bool
+	tries    int
+	loaded   bool
+	after    func(d time.Duration, f func()) // tests replace the timer
+	saveMu   sync.Mutex                      // serializes PutSetting writes to outcomeLinesHeldKey
 }
 
 // holdOutcomeLine keeps l, whose to-do's verdict could not be told, to be judged again after todoRetryDelay, as a held
 // todo.decision is (todoHold): written once its verdict is told shown, dropped once hidden. Past todoEventLimit the
 // oldest held is dropped.
 func (s *Service) holdOutcomeLine(l heldOutcomeLine) {
+	ctx, cancel := context.WithTimeout(s.runCtx(), todoNoticeTimeout)
+	s.loadHeldOutcomeLines(ctx)
+	cancel()
 	h := &s.outcomeLines
 	h.mu.Lock()
 	if len(h.held) >= todoEventLimit {
@@ -379,6 +411,108 @@ func (s *Service) holdOutcomeLine(l heldOutcomeLine) {
 	h.held = append(h.held, l)
 	arm := !h.armed
 	h.armed = true
+	delay := todoRetryDelay(h.tries)
+	after := h.after
+	h.mu.Unlock()
+	s.saveHeldOutcomeLines()
+	if !arm {
+		return
+	}
+	if after == nil {
+		after = func(d time.Duration, f func()) { time.AfterFunc(d, f) }
+	}
+	after(delay, s.retryOutcomeLines)
+}
+
+func (s *Service) saveHeldOutcomeLines() {
+	st := s.store()
+	if st == nil {
+		return
+	}
+	h := &s.outcomeLines
+	h.saveMu.Lock()
+	defer h.saveMu.Unlock()
+	h.mu.Lock()
+	combined := make([]heldOutcomeLine, 0, len(h.inFlight)+len(h.held))
+	combined = append(combined, h.inFlight...)
+	combined = append(combined, h.held...)
+	h.mu.Unlock()
+	if len(combined) > todoEventLimit {
+		combined = combined[len(combined)-todoEventLimit:]
+	}
+	snap := make([]savedOutcomeLine, len(combined))
+	for i, l := range combined {
+		snap[i] = savedOutcomeLine{Todo: l.t, Agents: l.agents, Outcome: l.o}
+	}
+	ctx, cancel := context.WithTimeout(s.runCtx(), todoNoticeTimeout)
+	defer cancel()
+	if err := st.PutSetting(ctx, outcomeLinesHeldKey, snap); err != nil {
+		s.logf("todos: save held outcome lines: %v", err)
+	}
+}
+
+func (s *Service) loadHeldOutcomeLines(ctx context.Context) bool {
+	st := s.store()
+	if st == nil {
+		return false
+	}
+	h := &s.outcomeLines
+	h.mu.Lock()
+	if h.loaded {
+		h.mu.Unlock()
+		return false
+	}
+	h.mu.Unlock()
+
+	h.saveMu.Lock()
+	defer h.saveMu.Unlock()
+	h.mu.Lock()
+	if h.loaded {
+		h.mu.Unlock()
+		return false
+	}
+	h.mu.Unlock()
+
+	var saved []savedOutcomeLine
+	ok, err := st.Setting(ctx, outcomeLinesHeldKey, &saved)
+	if err != nil {
+		s.logf("todos: load held outcome lines: %v", err)
+		return false
+	}
+	var restored []heldOutcomeLine
+	if ok && len(saved) > 0 {
+		restored = make([]heldOutcomeLine, 0, len(saved))
+		for _, sl := range saved {
+			if sl.Todo.ID == "" {
+				continue
+			}
+			restored = append(restored, heldOutcomeLine{t: sl.Todo, agents: sl.Agents, o: sl.Outcome})
+		}
+	}
+	h.mu.Lock()
+	h.loaded = true
+	if len(restored) > 0 {
+		combined := append(restored, h.held...)
+		if len(combined) > todoEventLimit {
+			combined = combined[len(combined)-todoEventLimit:]
+		}
+		h.held = combined
+	}
+	hasHeld := len(h.held) > 0
+	h.mu.Unlock()
+	return hasHeld
+}
+
+func (s *Service) recoverHeldOutcomeLines(ctx context.Context) {
+	if !s.loadHeldOutcomeLines(ctx) {
+		return
+	}
+	h := &s.outcomeLines
+	h.mu.Lock()
+	arm := len(h.held) > 0 && !h.armed
+	if arm {
+		h.armed = true
+	}
 	delay := todoRetryDelay(h.tries)
 	after := h.after
 	h.mu.Unlock()
@@ -399,8 +533,12 @@ func (s *Service) retryOutcomeLines() {
 	h.armed = false
 	held := h.held
 	h.held = nil
+	h.inFlight = held
 	h.mu.Unlock()
 	if len(held) == 0 || s.runCtx().Err() != nil {
+		h.mu.Lock()
+		h.inFlight = nil
+		h.mu.Unlock()
 		return
 	}
 	ids := make([]string, 0, len(held))
@@ -410,19 +548,27 @@ func (s *Service) retryOutcomeLines() {
 		gone[l.t.ID] = l.t
 	}
 	ctx, cancel := context.WithTimeout(s.runCtx(), todoNoticeTimeout)
-	verdicts := s.todoVerdicts(ctx, ids, gone, nil)
+	loadErr := s.ensureTodosLoaded(ctx)
+	var verdicts map[string]todoVerdict
+	if loadErr == nil {
+		verdicts = s.todoVerdicts(ctx, ids, gone, nil)
+	}
 	cancel()
 	var again []heldOutcomeLine
-	for _, l := range held {
-		switch verdicts[l.t.ID] {
-		case todoShown:
-			wctx, wcancel := context.WithTimeout(s.runCtx(), outcomeWriteTimeout)
-			if s.kbWritable(wctx) {
-				s.writeOutcomeLine(wctx, l.t, l.agents, l.o)
+	if loadErr != nil {
+		again = held
+	} else {
+		for _, l := range held {
+			switch verdicts[l.t.ID] {
+			case todoShown:
+				wctx, wcancel := context.WithTimeout(s.runCtx(), outcomeWriteTimeout)
+				if s.kbWritable(wctx) {
+					s.writeOutcomeLine(wctx, l.t, l.agents, l.o)
+				}
+				wcancel()
+			case todoUntold:
+				again = append(again, l)
 			}
-			wcancel()
-		case todoUntold:
-			again = append(again, l)
 		}
 	}
 	h.mu.Lock()
@@ -431,12 +577,18 @@ func (s *Service) retryOutcomeLines() {
 	} else {
 		h.tries++
 	}
-	h.held = append(again, h.held...)
+	combined := append(again, h.held...)
+	if len(combined) > todoEventLimit {
+		combined = combined[len(combined)-todoEventLimit:]
+	}
+	h.held = combined
+	h.inFlight = nil
 	arm := len(h.held) > 0 && !h.armed
 	h.armed = h.armed || arm
 	delay := todoRetryDelay(h.tries)
 	after := h.after
 	h.mu.Unlock()
+	s.saveHeldOutcomeLines()
 	if !arm {
 		return
 	}
@@ -507,7 +659,7 @@ func (s *Service) projectContext(ctx context.Context, machine, dir string) strin
 
 // projectContextSlugs is projectContext and the slugs of the projects dir belongs to.
 func (s *Service) projectContextSlugs(ctx context.Context, machine, dir string) (string, []string) {
-	if strings.TrimSpace(dir) == "" || s.isWorkMachine(machine) {
+	if strings.TrimSpace(dir) == "" {
 		return "", nil
 	}
 	e, err := s.kbGet(ctx)
@@ -521,9 +673,6 @@ func (s *Service) projectContextSlugs(ctx context.Context, machine, dir string) 
 // projectContextForTodoSlugs applies task ownership before directory inference. It is the read counterpart of the
 // worker-memory writer, so a spawned worker whose cwd belongs to another project still sees its explicit direction.
 func (s *Service) projectContextForTodoSlugs(ctx context.Context, machine, dir string, t Todo) (string, []string) {
-	if s.isWorkMachine(machine) {
-		return "", nil
-	}
 	e, err := s.kbGet(ctx)
 	if err != nil || e == nil {
 		return "", nil
@@ -630,19 +779,30 @@ func (s *Service) withProjectContext(ctx context.Context, machine, dir, lead, pr
 }
 
 func (s *Service) withProjectContextForTodo(ctx context.Context, machine, dir, lead string, t Todo, prompt string) string {
+	return s.withProjectContextForTodoAgent(ctx, machine, dir, lead, t, "", prompt)
+}
+
+// withProjectContextForAgent is withProjectContext for a known agent kind. An agy workflow
+// command keeps its body at byte 0 and receives the project context after it.
+func (s *Service) withProjectContextForAgent(ctx context.Context, machine, dir, lead, agent, prompt string) string {
+	return s.withProjectContextForTodoAgent(ctx, machine, dir, lead, Todo{}, agent, prompt)
+}
+
+func (s *Service) withProjectContextForTodoAgent(ctx context.Context, machine, dir, lead string, t Todo, agent, prompt string) string {
 	if strings.TrimSpace(prompt) == "" {
 		return prompt
 	}
+	return agentprompt.WithContext(agent, prompt, s.projectBackgroundForTodo(ctx, machine, dir, lead, t, prompt))
+}
+
+func (s *Service) projectBackgroundForTodo(ctx context.Context, machine, dir, lead string, t Todo, prompt string) string {
 	background := s.projectHandoffContextForTodo(ctx, machine, dir, lead, t)
 	// The memory extension's entries the work bears on (memory_extension_source.go); a planned task's carry them in
 	// handOffMemory instead.
 	if memory := s.agentStartMemory(ctx, machine, strings.TrimSpace(t.Title+"\n"+prompt)); memory != "" {
 		background = strings.TrimSpace(background + "\n\n" + memory)
 	}
-	if background != "" {
-		return background + "\n\n" + prompt
-	}
-	return prompt
+	return background
 }
 
 func (s *Service) projectHandoffContext(ctx context.Context, machine, dir, lead string) string {
@@ -650,9 +810,6 @@ func (s *Service) projectHandoffContext(ctx context.Context, machine, dir, lead 
 }
 
 func (s *Service) projectHandoffContextForTodo(ctx context.Context, machine, dir, lead string, t Todo) string {
-	if s.isWorkMachine(machine) {
-		return ""
-	}
 	if id, _, ok := s.directionForTodo(ctx, t); ok {
 		lead = id
 	}

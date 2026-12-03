@@ -27,11 +27,12 @@ nonisolated enum ServerEvent: Sendable {
     /// sessions new or different, whole, and the ids gone (docs/protocol/protocol.md「Session deltas」).
     case sessionsDelta(machineID: String, upsert: [Session], remove: [String])
     /// A lightweight hint, never an authoritative row checkpoint. `changes`: which rows changed since which revision,
-    /// when the hub can say (`SessionListChanges`).
-    case sessionsList(revision: String, changes: SessionListChanges? = nil)
+    /// when the hub can say (`SessionListChanges`). `spaceOrder`: the Agents list's space order changed while no row
+    /// did (a pin, #19150): a list that reads the order reads again even at the revision it holds.
+    case sessionsList(revision: String, changes: SessionListChanges? = nil, spaceOrder: Bool = false)
     /// hasMore is nil when the event cannot know (a catch-up after since_seq): only pages from the end tell. moreAfter:
     /// the hub capped a catch-up, more came after these.
-    case items(SessionKey, [Item], backlog: Bool, hasMore: Bool?, span: ItemSpan, moreAfter: Bool)
+    case items(SessionKey, [Item], backlog: Bool, hasMore: Bool?, span: ItemSpan, moreAfter: Bool, tailBranches: [BranchSummary]? = nil)
     case screen(SessionKey, text: String, status: SessionStatus)
     case delta(SessionKey, text: String)
     /// Claude's current status line; nil clears it on recovery, turn end or unwatch.
@@ -39,6 +40,7 @@ nonisolated enum ServerEvent: Sendable {
     case interaction(Interaction)
     /// assistant: what the assistant answered and why, when it answered the question for the user (#544).
     case interactionResolved(String, assistant: AssistantAnswer?)
+    case interactionResolvedOccurrence(String, assistant: AssistantAnswer?, createdAt: String)
     /// The user changed the assistant's answer, on this device or another: only the questions that changed (#544).
     case interactionReanswered(id: String, answers: [String: String])
     case toolCall(callID: String, name: String, args: JSONValue)
@@ -76,6 +78,14 @@ nonisolated enum ServerEvent: Sendable {
     case savedPrompts(manager: String?)
     /// An invalidation for the assistant's starred snapshots. The event does not carry saved text.
     case starredMessages(manager: String?)
+    /// The assistant notification log changed: clients re-read `GET /api/v1/assistant/notifications`.
+    case assistantNotifications(manager: String?)
+    /// The hub's Low-Distraction Mode (push grading) switch changed (`push_grading`).
+    case pushGrading(enabled: Bool)
+    /// Content-free invalidation for one logical conversation's Conversation Topics board.
+    case conversationTopics(conversation: String, version: Int64)
+    /// An assistant's settings or Labs switches changed on another device (`assistant_settings`): re-read `GET /api/v1/assistant`.
+    case assistantSettings(manager: String?)
     /// The personas the hub offers changed, e.g. a tiered look moved to another tier (docs/apple/persona.md): list them again.
     case personas
     /// The avatar chosen on the hub changed (another device chose one, or the hub went back to the default when its
@@ -109,6 +119,9 @@ nonisolated enum ServerEvent: Sendable {
     /// An extension's data changed (`ui.invalidate`, docs/extensions/extensions.md「ui.invalidate」): its interface `id` (nil: all of
     /// them) is drawn again where it is shown.
     case extensionInvalidate(extension: String, id: String?)
+    /// The text_lookup extension point changed (turned on or off, another contribution, its saved words or its
+    /// underline setting, #10977): the app reads `GET /api/v1/text-lookup` again.
+    case textLookupChanged
     /// A meeting's conversation changed (#3862, docs/assistant/meeting-minutes.md「The `meeting_live` event」): content-free,
     /// only the parts that changed (an open set) and their revisions; the app reads the newer parts with `GET …/live?parts=`.
     case meetingLive(recordingID: String, changed: [String], revs: [String: Int64])
@@ -135,12 +148,14 @@ nonisolated enum ServerEvent: Sendable {
         /// Session-list revisions are opaque strings; health-item revisions are integers.
         var revision: JSONValue?
         var items: [Item]?
+        var tailBranches: [BranchSummary]?
         var backlog: Bool?
         var hasMore: Bool?
         var moreAfter: Bool?
         var history: String?
         var fromSeq: Int?
         var toSeq: Int?
+        var clearFloorSeq: Int?
         var text: String?
         var status: SessionStatus?
         var interaction: Interaction?
@@ -204,6 +219,7 @@ nonisolated enum ServerEvent: Sendable {
         var git: Bool?
         /// interaction_resolved's, for a question the assistant answered; raw so no other event's keys can break the envelope.
         var answeredBy: JSONValue?
+        var createdAt: String?
         var reason: JSONValue?
         var answers: JSONValue?
         /// interaction_reanswered's.
@@ -217,18 +233,26 @@ nonisolated enum ServerEvent: Sendable {
         var changed: JSONValue?
         /// A `sessions_list` hint's starting revision; raw, so another message's `since` of another shape cannot break it.
         var since: JSONValue?
+        /// A `sessions_list` hint's `"space_order": true` (#19150); raw, as `since`.
+        var spaceOrder: JSONValue?
+        /// `conversation_topics` invalidation version; raw so another event's `version` cannot break envelope decoding.
+        var version: JSONValue?
+        /// `push_grading` switch state; raw so another event's `enabled` cannot break envelope decoding.
+        var enabled: JSONValue?
 
         enum CodingKeys: String, CodingKey {
+            case clearFloorSeq = "clear_floor_seq"
             case type, machines, sessions, live, upsert, remove, revision, items, backlog, text, status, interaction, id, name, args, event, message, error, revs, fleet, history
             case features, epoch, seq, full, cols, rows, data, unsupported, state, desktops, mesh, channel, build, update, item, view, action, key, conversation, plan
             case plugin, badge, invalidate, cwd, dirs, git, operation, auth, source, conversations, account, reason, answers, resolution, manager
-            case effective, changed, since
-            case answeredBy = "answered_by", recordingID = "recording_id"
+            case effective, changed, since, version, enabled
+            case spaceOrder = "space_order"
+            case answeredBy = "answered_by", createdAt = "created_at", recordingID = "recording_id"
             case extensionID = "extension"
             case hubID = "hub_id", hubName = "hub_name", protocolVersion = "protocol", minAppBuild = "min_app_build", publicURL = "public_url"
             case settingsChanged = "settings_changed", olAccount = "ol_account"
             case machineID = "machine_id", sessionID = "session_id", hasMore = "has_more", callID = "call_id",
-                 moreAfter = "more_after", fromSeq = "from_seq", toSeq = "to_seq",
+                 moreAfter = "more_after", fromSeq = "from_seq", toSeq = "to_seq", tailBranches = "tail_branches",
                  lastAssistantMessage = "last_assistant_message", feedIDs = "feed_ids", sessionIDs = "session_ids"
         }
     }
@@ -272,14 +296,17 @@ nonisolated enum ServerEvent: Sendable {
         case "sessions":
             guard let m = e.machineID else { return nil }
             return .sessions(machineID: m, (e.sessions ?? []).map { var s = $0; s.machineID = m; return s })
-        case "sessions_list": return e.revision?.string.map { .sessionsList(revision: $0, changes: SessionListChanges(since: e.since, changed: e.changed)) }
+        case "sessions_list":
+            return e.revision?.string.map { .sessionsList(revision: $0, changes: SessionListChanges(since: e.since, changed: e.changed),
+                                                          spaceOrder: e.spaceOrder == .bool(true)) }
         case "sessions_delta":
             guard let m = e.machineID else { return nil }
             return .sessionsDelta(machineID: m, upsert: (e.upsert ?? []).map { var s = $0; s.machineID = m; return s }, remove: e.remove ?? [])
         case "items":
             guard let key else { return nil }
             return .items(key, e.items ?? [], backlog: e.backlog ?? false, hasMore: e.hasMore,
-                          span: ItemSpan(history: e.history, from: e.fromSeq, to: e.toSeq), moreAfter: e.moreAfter ?? false)
+                          span: ItemSpan(history: e.history, from: e.fromSeq, to: e.toSeq, clearFloorSeq: e.clearFloorSeq), moreAfter: e.moreAfter ?? false,
+                          tailBranches: e.tailBranches)
         case "screen":
             guard let key else { return nil }
             return .screen(key, text: e.text ?? "", status: e.status ?? .unknown)
@@ -294,6 +321,9 @@ nonisolated enum ServerEvent: Sendable {
             guard let id = e.id else { return nil }
             let assistant = e.answeredBy?.string == AssistantAnswer.assistant
                 ? AssistantAnswer(answers: Delegated.answers(in: e.answers), reason: e.reason?.string ?? "") : nil
+            if let createdAt = e.createdAt {
+                return .interactionResolvedOccurrence(id, assistant: assistant, createdAt: createdAt)
+            }
             return .interactionResolved(id, assistant: assistant)
         case "interaction_reanswered":
             guard let id = e.id else { return nil }
@@ -320,6 +350,14 @@ nonisolated enum ServerEvent: Sendable {
         case "todos": return .todos
         case "assistant_saved_prompts": return .savedPrompts(manager: e.manager?.string)
         case "assistant_starred": return .starredMessages(manager: e.manager?.string)
+        case "assistant_notifications": return .assistantNotifications(manager: e.manager?.string)
+        case "push_grading": return .pushGrading(enabled: e.enabled?.bool ?? false)
+        case "conversation_topics":
+            guard let conversation = e.conversation, !conversation.isEmpty else { return nil }
+            let version = e.version?.int.map(Int64.init) ?? 0
+            return .conversationTopics(conversation: conversation, version: version)
+        case "assistant_settings": return .assistantSettings(manager: e.manager?.string)
+        case "text_lookup_changed": return .textLookupChanged
         case "personas": return .personas
         case "look":
             guard (e.effective ?? e.id).map({ !$0.isEmpty }) == true else { return nil }
@@ -390,8 +428,8 @@ nonisolated extension ServerEvent {
         switch self {
         case .machines(let list): return .machines(list.map { var m = $0; m.group = group; return m })
         case .sessions(let machine, let list): return .sessions(machineID: machine, list.map { var s = $0; s.group = group; return s })
-        case .items(let key, let items, let backlog, let hasMore, let span, let moreAfter):
-            return .items(k(key), items, backlog: backlog, hasMore: hasMore, span: span, moreAfter: moreAfter)
+        case .items(let key, let items, let backlog, let hasMore, let span, let moreAfter, let tailBranches):
+            return .items(k(key), items, backlog: backlog, hasMore: hasMore, span: span, moreAfter: moreAfter, tailBranches: tailBranches)
         case .screen(let key, let text, let status): return .screen(k(key), text: text, status: status)
         case .delta(let key, let text): return .delta(k(key), text: text)
         case .live(let key, let live): return .live(k(key), live)
@@ -403,9 +441,10 @@ nonisolated extension ServerEvent {
         case .sessionsDelta(let machine, let upsert, let remove):
             return .sessionsDelta(machineID: machine, upsert: upsert.map { var s = $0; s.group = group; return s }, remove: remove)
         case .sendReceipt(let receipt): var receipt = receipt; receipt.key.group = group; return .sendReceipt(receipt)
-        case .sessionsList, .hello, .interactionResolved, .interactionReanswered, .toolCall, .revs, .lark, .messaging, .agents, .inbox, .fleet, .hubUpdate, .desktops, .todos,
+        case .sessionsList, .hello, .interactionResolved, .interactionResolvedOccurrence, .interactionReanswered, .toolCall, .revs, .lark, .messaging, .agents, .inbox, .fleet, .hubUpdate, .desktops, .todos,
              .personas, .look, .managers, .directions, .healthIntake, .healthItems, .healthStrength, .assistantPages, .assistantFeed, .assistantView, .assistantViewAction, .assistantViewBlock, .taskPlan, .pluginBadge,
-             .extensionInvalidate, .fsChanged, .extensionOperation, .extensionAuth, .meetingLive, .urgentCall, .savedPrompts, .starredMessages: return self
+             .extensionInvalidate, .fsChanged, .extensionOperation, .extensionAuth, .meetingLive, .urgentCall, .savedPrompts, .starredMessages, .assistantNotifications, .pushGrading, .assistantSettings,
+             .conversationTopics, .textLookupChanged: return self
         }
     }
 }
@@ -674,6 +713,16 @@ final class LiveConnection {
         }
     }
 
+    /// Adopts a route selected while this socket is idle (for example, a CarPlay start while the phone app is in the
+    /// background), so `HubLink.api` and `VoiceDeps.live` target that hub without opening the main WebSocket while
+    /// suspended.
+    func adoptRoute(_ picked: ServerConfig) {
+        guard state == .idle, picked != config else { return }
+        cursor = EventCursor()
+        config = picked
+        onRoute?(picked)
+    }
+
     private func finishRoute(_ result: Result<ServerConfig?, Error>) {
         let waiting = routeWaiters
         routeWaiters.removeAll()
@@ -758,15 +807,76 @@ final class LiveConnection {
         heartbeat(t, gen)
     }
 
+    /// Opens a short-lived authenticated WebSocket to read the first `hello` frame and closes it right away.
+    /// Used during pairing with `hub` + `via` (#19592) to verify the center's `hub_id` before saving the pairing.
+    nonisolated static func fetchHello(_ config: ServerConfig, timeout: Duration = .seconds(15)) async throws -> HubHello {
+        var comps = URLComponents(url: config.url, resolvingAgainstBaseURL: false)!
+        var base = comps.percentEncodedPath
+        if base.hasSuffix("/") { base.removeLast() }
+        comps.percentEncodedPath = base + "/api/v1/ws"
+        comps.scheme = config.url.scheme?.lowercased() == "https" ? "wss" : "ws"
+        comps.queryItems = Self.queryItems(EventCursor())
+        var req = URLRequest(url: HubTransport.resolve(comps.url!, hub: config.url))
+        config.authorize(&req)
+        req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
+        RequestClientMetadata.current.apply(to: &req)
+        req.timeoutInterval = 15
+        let task = URLSession.shared.webSocketTask(with: req)
+        task.delegate = HubRedirects.shared
+        task.maximumMessageSize = 64 << 20
+        let timedOut = OSAllocatedUnfairLock(initialState: false)
+        let timer = Task {
+            try? await Task.sleep(for: timeout)
+            guard !Task.isCancelled else { return }
+            timedOut.withLock { $0 = true }
+            task.cancel(with: .goingAway, reason: nil)
+        }
+        defer {
+            timer.cancel()
+            task.cancel(with: .goingAway, reason: nil)
+        }
+        return try await withTaskCancellationHandler {
+            task.resume()
+            while true {
+                let msg: URLSessionWebSocketTask.Message
+                do {
+                    msg = try await task.receive()
+                } catch {
+                    if Task.isCancelled { throw CancellationError() }
+                    if timedOut.withLock({ $0 }) { throw URLError(.timedOut) }
+                    if (task.response as? HTTPURLResponse)?.statusCode == 401 {
+                        throw APIError(status: 401, message: "invalid token", fields: ["code": "invalid_token"])
+                    }
+                    if CloudflareAccess.blocked(task.response) {
+                        throw CloudflareAccessError(tokenSent: config.access != nil)
+                    }
+                    throw error
+                }
+                let data: Data? = switch msg {
+                case .string(let s): s.data(using: .utf8)
+                case .data(let d): d
+                @unknown default: nil
+                }
+                if let data, case .hello(let hello)? = ServerEvent.decode(data) {
+                    return hello
+                }
+            }
+        } onCancel: {
+            timer.cancel()
+            task.cancel(with: .goingAway, reason: nil)
+        }
+    }
+
     /// The socket URL's query: session lists as deltas (an older hub ignores the question and sends whole lists), the
     /// extensions' install steps (`extension_operation`, #3307), the managers' roster changes (`managers`,
     /// docs/assistant/managers.md), Persona Link entries in the `desktops` event (`desktops_link`, `DesktopDevice`),
     /// Claude's live status (`session_live`), a to-do write's receipts (`todo_send_state`, also in `client_hello`: here
     /// the hub knows it from the upgrade on, so a write it takes before the hello's answer still says Processing), and
     /// where to resume the broadcasts from once a hello gave a stream.
-    static func queryItems(_ cursor: EventCursor, sessionList: Bool = false, extensionStream: Bool = false, sessionLive: Bool = false,
-                           todoReceipts: Bool = false) -> [URLQueryItem] {
-        [URLQueryItem(name: "features", value: (extensionStream ? "extension_ui_stream_v1," : "") + (sessionLive ? "session_live," : "") + (sessionList ? "sessions_list," + SessionListChanges.feature + "," : "") + (todoReceipts ? SendReceipt.todoFeature + "," : "") + "sessions_delta,extension_operations,managers,desktops_link," + HubNaming.feature)] + cursor.queryItems
+    nonisolated static func queryItems(_ cursor: EventCursor, sessionList: Bool = false, extensionStream: Bool = false, sessionLive: Bool = false,
+                                       todoReceipts: Bool = false) -> [URLQueryItem] {
+        let approvalMirrors = helloFeatures(RequestClientMetadata.current).contains(approvalMirrorsFeature) ? "," + approvalMirrorsFeature : ""
+        return [URLQueryItem(name: "features", value: (extensionStream ? "extension_ui_stream_v1," : "") + (sessionLive ? "session_live," : "") + (sessionList ? "sessions_list," + SessionListChanges.feature + "," : "") + (todoReceipts ? SendReceipt.todoFeature + "," : "") + "sessions_delta,extension_operations,managers,desktops_link," + HubNaming.feature + approvalMirrors)] + cursor.queryItems
     }
 
     private func heartbeat(_ t: URLSessionWebSocketTask, _ gen: Int) {
@@ -1030,7 +1140,8 @@ final class LiveConnection {
         let client = RequestClientMetadata.current
         send(["type": "client_hello", "locale": LanguageStore.shared.launched,
               "features": Self.helloFeatures(client) + (followsMessaging ? [Self.larkViaMessagingFeature] : []),
-              "platform": client.platform, "version": client.version, "os": AppVersion.helloOS])
+              "platform": client.platform, "version": client.version, "os": AppVersion.helloOS,
+              "client_protocol": HubCompat.clientProtocol, "min_hub_protocol": HubCompat.minHubProtocol])
     }
 
     /// The app's Feishu screens follow the hub's `messaging` events (a messaging source, #2138), so the legacy `lark`
@@ -1056,7 +1167,7 @@ final class LiveConnection {
         let chatApps = [RequestClientMetadata.Platform.iOS, .macOS, .visionOS].map { $0.rawValue + "-" + RequestClientMetadata.Surface.app.rawValue }
         return [HubNaming.feature]
             + (client.platform == iOSApp ? ["elicitation", UndeliveredMessage.agentHoldFeature, SendReceipt.todoFeature, toolViewsFeature] : [])
-            + (chatApps.contains(client.platform) ? [cardRingFeature, "closeout.markdown.v1"] : [])
+            + (chatApps.contains(client.platform) ? [cardRingFeature, "closeout.markdown.v1", approvalMirrorsFeature] : [])
     }
 
     /// Whether this app asks for `todo_send_state` (`helloFeatures`), which the socket's URL then says as well.
@@ -1068,6 +1179,9 @@ final class LiveConnection {
     nonisolated static let cardRingFeature = "persona_card_ring"
     /// The client_hello / X-Persona-Features feature that says this app draws `tool_views` inline in chats.
     nonisolated static let toolViewsFeature = "tool_views"
+
+    /// Main-conversation display copies are sent only to clients that deduplicate their aggregate views.
+    nonisolated static let approvalMirrorsFeature = "approval_mirrors"
 
     func send(_ object: [String: Any]) {
         if let local {

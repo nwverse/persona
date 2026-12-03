@@ -19,6 +19,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.filter
@@ -99,6 +101,9 @@ class PersonaApp : Application() {
         capsule.start()
         restorePairing()
         errorReporting.start(scope, hub)
+        scope.launch(Dispatchers.IO) {
+            val _ = runCatching { persona.android.assist.AssistScreenshotStore.pruneExpired(this@PersonaApp) }
+        }
         scope.launch {
             connection.state.map { it == persona.core.contracts.api.ConnectionState.Online }.distinctUntilChanged()
                 .collect { online -> if (online) { val _ = runCatching { personas.refresh() } } }
@@ -111,6 +116,34 @@ class PersonaApp : Application() {
         }
         // Light/dark for what Compose does not draw (WebView pages, system dialogs) too: the app's own night mode.
         scope.launch { appearance.scheme.collect { applyNightMode(it) } }
+        // Placed widgets follow AppStyleStore and the active persona package; observe style, theme color,
+        // colour scheme, and active persona in one flow so cold start emits zero redundant refreshes.
+        scope.launch {
+            var previousStyleAccent: Pair<persona.core.designsystem.AppStyle, persona.core.designsystem.ThemeAccent?>? = null
+            kotlinx.coroutines.flow.combine(
+                appearance.style,
+                appearance.color,
+                appearance.scheme,
+                personas.current,
+            ) { style, color, scheme, pack ->
+                val accent = persona.core.designsystem.ThemeColors.accent(color, pack?.manifest?.colors)
+                Triple(style, accent, scheme)
+            }
+                .distinctUntilChanged()
+                .onEach { (style, accent, _) ->
+                    if (previousStyleAccent == null) previousStyleAccent = style to accent
+                }
+                .drop(1)
+                .collect { (style, accent, _) ->
+                    val styleAccent = style to accent
+                    if (styleAccent != previousStyleAccent) {
+                        previousStyleAccent = styleAccent
+                        persona.platform.shortcuts.PersonaWidget.refreshAppearance(this@PersonaApp)
+                        persona.platform.shortcuts.AskPersonaWidget.refreshAppearance(this@PersonaApp)
+                    }
+                    persona.platform.shortcuts.MainChatWidget.refreshAppearance(this@PersonaApp)
+                }
+        }
         // A tiered look moved to another tier: the new tier is downloaded whole before the face changes. The two events
         // are taken off the event flow first, so the download holds up no other live event (#4038).
         scope.launch {

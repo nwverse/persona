@@ -6,12 +6,13 @@ import { t } from "../../i18n";
 import type { Session } from "../../lib/types";
 import { Button, Dialog, IconButton, Menu, toast, useMenu } from "../../ui/atoms";
 import { upsertSession } from "../../lib/store";
+import { ClaudeTakeoverAction, claudeForkLabel } from "./ClaudeTakeoverAction";
 
 /** Localized labels for the top-bar overflow menu entries, loaded lazily with this chunk to stay off the first screen. */
-export function takeoverMenuLabels(): { takeOver: string; continueNew: string } {
+export function takeoverMenuLabels(claude = false): { takeOver: string; continueNew: string } {
   return {
     takeOver: t("chat-takeover.takeover"),
-    continueNew: t("chat-takeover.takeover_new"),
+    continueNew: claude ? claudeForkLabel() : t("chat-takeover.takeover_new"),
   };
 }
 
@@ -19,15 +20,7 @@ export function takeoverContinueLabel(): string {
   return t("chat-takeover.takeover_new");
 }
 
-export default function TakeoverAction({
-  session,
-  variant = "default",
-  takeOverRequested = false,
-  onTakeOverConsumed,
-  continueRequested = false,
-  onContinueConsumed,
-  onPendingChange,
-}: {
+export interface TakeoverActionProps {
   session: Session;
   variant?: "default" | "compact";
   /** One-shot request from the top-bar overflow menu (e.g. Terminal view); consumed via [onTakeOverConsumed]. */
@@ -38,7 +31,21 @@ export default function TakeoverAction({
   onContinueConsumed?: () => void;
   /** True while a request or confirmation dialog is active, so hosts keep this mounted across SSE updates. */
   onPendingChange?: (pending: boolean) => void;
-}) {
+}
+
+export default function TakeoverAction(props: TakeoverActionProps) {
+  return props.session.agent === "claude" ? <ClaudeTakeoverAction {...props} /> : <CodexTakeoverAction {...props} />;
+}
+
+function CodexTakeoverAction({
+  session,
+  variant = "default",
+  takeOverRequested = false,
+  onTakeOverConsumed,
+  continueRequested = false,
+  onContinueConsumed,
+  onPendingChange,
+}: TakeoverActionProps) {
   const [plan, setPlan] = useState<CodexTakeoverPlan | null>(null);
   const [loading, setLoading] = useState(false);
   const [confirmStop, setConfirmStop] = useState(false);
@@ -81,7 +88,7 @@ export default function TakeoverAction({
       const result = await api<CodexTakeoverPlan>(path);
       setPlan(result);
       if (!result.can_resume) return;
-      if (result.running) { setConfirmStop(true); return; }
+      if (result.running || result.app_owned) { setConfirmStop(true); return; }
       await commit(result, false);
     } catch (e) { toast(errorText(e), "error"); }
     finally { setLoading(false); }
@@ -161,13 +168,16 @@ export default function TakeoverAction({
         : <><Button tone="quiet" disabled={busy} onClick={() => { setPlan(null); setConfirmStop(false); }}>{t("chat-chatview.not_now")}</Button>
           {plan?.can_resume && <Button tone={confirmStop ? "danger" : "accent"} busy={busy} onClick={() => plan && void commit(plan, confirmStop)}>{t("chat-takeover.takeover_confirm")}</Button>}
           {plan && <Button tone="secondary" disabled={busy} onClick={continueElsewhere}>{t("chat-takeover.takeover_new")}</Button>}</>}>
-      {confirmStop ? <p>{t("chat-takeover.takeover_running_confirm")}</p> : <p>{takeoverReason(plan?.reason)}</p>}
+      {confirmStop ? <p>{plan?.app_owned && !plan?.running
+        ? t("chat-takeover.takeover_app_confirm")
+        : t("chat-takeover.takeover_running_confirm")}</p> : <p>{takeoverReason(plan?.reason)}</p>}
     </Dialog>
   </>;
 }
 
 function takeoverReason(reason: string | undefined): string {
   switch (reason) {
+    case "app_running": return t("chat-takeover.reason_app_running");
     case "encrypted_context": return t("chat-takeover.reason_encrypted_context");
     case "unavailable": return t("chat-takeover.reason_unavailable");
     default: return t("chat-takeover.reason_unavailable");

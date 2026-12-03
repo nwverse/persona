@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -55,7 +56,9 @@ type a2aToolArgs struct {
 	Before         string `json:"before"`
 	CWD            string `json:"cwd"`
 	Launcher       string `json:"launcher"`
+	Tier           string `json:"tier"`
 	PermissionMode string `json:"permission_mode"`
+	Presets        bool   `json:"presets"`
 	Turns          int    `json:"turns"`
 }
 
@@ -85,6 +88,9 @@ func (t *a2aTask) view() a2aTaskView {
 				out.WaitingSince, out.WaitingReason = e.At, a2aWaitingReason(e)
 				if t.State == a2aQueued {
 					out.WaitingReason = "Waiting behind an earlier task in the receiving session's FIFO."
+					if e.DeliveryReason != "" {
+						out.WaitingReason += " " + e.DeliveryReason
+					}
 				}
 				out.WaitingSeconds = max(0, int64(time.Since(e.At).Seconds()))
 			}
@@ -100,12 +106,27 @@ func (s *Service) a2aToolCall(ctx context.Context, st a2aStore, cfg assistantwir
 		return nil, errA2AInvalid
 	}
 	a.a2aRef = s.a2aResolve(ctx, cfg, a.a2aRef) // an id the session's conversation went by: its row now (a2a_resolve.go)
+	// A conversation in a space acts in its own scope only (a2a.go "the source of the tasks it starts itself").
+	spaceScoped := s.a2aInSpace(ctx, c.Ref)
+	if spaceScoped && !s.a2aSpaceSourceAllowed(ctx, cfg, c.Ref) {
+		return nil, errA2AUnavailable
+	}
 	var t *a2aTask
 	var err error
 	switch name {
 	case "a2a_sessions":
-		return s.a2aDiscover(ctx, cfg, c.Ref, a.Machine), nil
+		var sessions any = []any{} // no peer discovery from a space
+		if !spaceScoped {
+			sessions = s.a2aDiscover(ctx, cfg, c.Ref, a.Machine)
+		}
+		if a.Presets { // and where a2a_send can start an Agent, with the Agent presets each computer can start
+			return map[string]any{"sessions": sessions, "computers": s.a2aComputers(ctx, cfg, a.Machine)}, nil
+		}
+		return sessions, nil
 	case "a2a_read":
+		if spaceScoped {
+			return nil, errA2ASpaceScope
+		}
 		return s.a2aRead(ctx, cfg, c.Ref, a.a2aRef, a.Turns)
 	case "a2a_get":
 		if a.Task == "" {
@@ -125,14 +146,28 @@ func (s *Service) a2aToolCall(ctx context.Context, st a2aStore, cfg assistantwir
 				if err := s.workerRefusal(ctx, c.Ref.Machine, c.Ref.Session); err != nil {
 					return nil, err
 				}
-				launch = &a2aLaunch{CWD: a.CWD, Launcher: a.Launcher, PermissionMode: a.PermissionMode, Pending: true, Subagent: true}
+				launch = &a2aLaunch{CWD: a.CWD, Launcher: a.Launcher, Tier: strings.TrimSpace(a.Tier), PermissionMode: a.PermissionMode, Pending: true, Subagent: true}
+			} else if spaceScoped {
+				return nil, errA2ASpaceScope // no unsolicited message to another session from a space
 			} else if err := s.a2aCanSendMessage(ctx, c.Ref, a.a2aRef, a.Text); err != nil {
 				return nil, err
 			}
 			if old, err := decodeA2A(st.A2ARequest(ctx, c.Owner, a.ID)); err == nil && old == nil && a2aValidID(a.ID) && a2aValidText(a.Text) &&
 				a.a2aRef != c.Ref && (launch != nil || s.a2aAllowed(ctx, cfg, a.a2aRef)) {
-				// A new hand-off, not a retry of one already made (a2aStart answers those).
-				if err := s.a2aConfirm(ctx, c.Ref, a.a2aRef, a.CWD, a.Text, args); err != nil {
+				// A new hand-off, not a retry of one already made (a2aStart answers those). Its tier is resolved, or
+				// refused, before anything is asked or recorded (agent_presets.go), and a launch that could not start
+				// read-only where it would go is refused there too (start_host.go).
+				where := a.CWD
+				if launch != nil {
+					if err := s.a2aLaunchTier(ctx, cfg, a.Machine, launch); err != nil {
+						return nil, err
+					}
+					if err := s.a2aLaunchCheck(ctx, cfg, a.a2aRef, a.Context, launch); err != nil {
+						return nil, err
+					}
+					where = s.a2aLaunchWhere(ctx, launch)
+				}
+				if err := s.a2aConfirm(ctx, c.Ref, a.a2aRef, where, a.Text, args); err != nil {
 					return nil, err
 				}
 			}
@@ -156,7 +191,7 @@ func (s *Service) a2aToolCall(ctx context.Context, st a2aStore, cfg assistantwir
 			if err := s.a2aCanSendMessage(ctx, c.Ref, t.target(), a.Text); err != nil {
 				return false, err
 			}
-			return a2aContinue(t, a.ID, a.Text)
+			return s.a2aContinueWithPlan(ctx, t, a.ID, a.Text)
 		})
 	case "a2a_report":
 		t, err = s.a2aMutate(ctx, st, cfg, c, a.Task, func(t *a2aTask) (bool, error) {
@@ -293,9 +328,10 @@ func (s *Service) a2aInbox(ctx context.Context, st a2aStore, cfg assistantwire.A
 func (s *Service) a2aDiscover(ctx context.Context, cfg assistantwire.A2AConfig, self a2aRef, machine string) any {
 	type peer struct {
 		a2aRef
-		Title  string `json:"title"`
-		Agent  string `json:"agent,omitempty"`
-		Status string `json:"status"`
+		Title     string `json:"title"`
+		Agent     string `json:"agent,omitempty"`
+		Status    string `json:"status"`
+		Assistant bool   `json:"assistant,omitempty"`
 	}
 	out := []peer{}
 	machines := cfg.Machines
@@ -311,7 +347,7 @@ func (s *Service) a2aDiscover(ctx context.Context, cfg assistantwire.A2AConfig, 
 		for _, sess := range s.a2aSessionsOn(ctx, mid) {
 			ref := a2aRef{mid, sess.SessionID}
 			if ref != self && a2aSendable(sess) && s.a2aAllowed(ctx, cfg, ref) {
-				out = append(out, peer{ref, sess.Title, sess.Agent, sess.Status})
+				out = append(out, peer{a2aRef: ref, Title: sess.Title, Agent: sess.Agent, Status: sess.Status, Assistant: sess.Assistant})
 			}
 		}
 	}

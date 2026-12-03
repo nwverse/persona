@@ -41,6 +41,18 @@ func (n *Node) taskTerminalReceipt(ctx context.Context, s *proto.Session, mark t
 		return nil
 	}
 	target := devicewire.TaskTerminal{SessionID: s.SessionID, PaneID: s.PaneID, TabID: s.TabID, WorkspaceID: s.WorkspaceID, Token: mark.token}
+	if host.ParsePane(target.PaneID).Kind == host.Orca {
+		h, ok := n.hosts.Get(host.Orca).(*orcaHost)
+		if !ok {
+			return nil
+		}
+		process := n.orcaTaskAgent(ctx, h, target, false)
+		if process.start == "" {
+			return nil
+		}
+		target.PID, target.Process = process.pid, process.start
+		return &target
+	}
 	route, ok := n.taskTerminalRoute(ctx, target)
 	if !ok {
 		return nil
@@ -89,6 +101,12 @@ func (n *Node) closeTaskTerminal(ctx context.Context, target devicewire.TaskTerm
 		return skipped
 	}
 	defer unlock()
+	if host.ParsePane(target.PaneID).Kind == host.Orca {
+		if h, ok := n.hosts.Get(host.Orca).(*orcaHost); ok {
+			return n.closeOrcaTaskTerminal(ctx, h, target, authorize)
+		}
+		return skipped
+	}
 	route, ok := n.taskTerminalRoute(ctx, target)
 	if !ok {
 		return skipped
@@ -146,7 +164,7 @@ func taskTerminalAgent(ctx context.Context, route herdrRoute, target devicewire.
 			otherTabs++
 			continue
 		}
-		if p.PaneID != route.id || route.qualify(p.TabID) != target.TabID ||
+		if p.RestoreError != "" || p.PaneID != route.id || route.qualify(p.TabID) != target.TabID ||
 			p.Tokens[taskTerminalToken] != target.Token || p.Tokens[personaTabToken] != target.SessionID {
 			return host.Agent{}, false
 		}
@@ -195,8 +213,10 @@ func (n *Node) taskTerminalAtRest(ctx context.Context, target devicewire.TaskTer
 	if err != nil || screen.DialogHead(text) != "" || offersSendNow(text) || n.allowDialog(id) != "" {
 		return false
 	}
-	draft, err := n.promptHasDraft(ctx, pane)
-	return err == nil && !draft
+	// Claude's grey suggestion is no draft: on a plain screen (Orca) text in the box is probed (#19352), and a draft, or
+	// a box the probe cannot tell, keeps the terminal open. The node holds the session's typing lock here.
+	box, err := n.claudeBox(ctx, pane, true)
+	return err == nil && !box.draft
 }
 
 func (n *Node) taskTerminalLocallyIdle(target devicewire.TaskTerminal, agent host.Agent) bool {

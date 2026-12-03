@@ -3,6 +3,7 @@ package persona.core.domain.tasks
 import java.time.Instant
 import java.time.ZoneOffset
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -18,6 +19,9 @@ import persona.core.contracts.TodoAgent
 import persona.core.contracts.TodoAsk
 import persona.core.contracts.TodoDelivery
 import persona.core.contracts.TodoPRStatus
+import persona.core.contracts.generated.TodoWait
+import persona.core.contracts.generated.TodoWaitKind
+import persona.core.contracts.generated.TodoWaitPRBlocker
 import persona.core.contracts.TodoState
 import persona.core.contracts.WorkState
 
@@ -116,8 +120,8 @@ class TodoTriageTest {
         assertEquals(ms(hoursAgo(5)), finished(todo("t", agents = listOf(agent("idle")), supervision = acceptedReopened())))
         assertEquals(ms(hoursAgo(2)), finished(todo("t", delivery = TodoDelivery(state = "live", at = hoursAgo(2)))))
         assertEquals(ms(hoursAgo(6)), finished(todo("t", updated = 6, delivery = TodoDelivery(state = "live"))))
-        // a finished turn the owner saw (Done, rule 9a): its last move, here its Agent's an hour ago
-        assertEquals(ms(hoursAgo(1)), finished(todo("t", updated = 3, agents = listOf(agent("unseen"))).copy(seenAt = minutesAgo(30))))
+        // A finished turn awaiting review falls back to its Agent's last move.
+        assertEquals(ms(hoursAgo(1)), finished(todo("t", updated = 3, agents = listOf(agent("unseen")))))
         // a failed start a related to-do finished: its close
         assertEquals(ms(hoursAgo(2)), finished(todo("f", startError = "x", doneAt = hoursAgo(2)), superseded = true))
     }
@@ -859,17 +863,30 @@ class TodoTriageTest {
     }
 
     @Test
-    fun aFinishedTurnSeenSinceItLastMovedIsDoneUnlessItsPrIsOpen() {
-        // the unseen session last moved an hour ago
-        val seen = at(todo("t", agents = listOf(agent("unseen"))).copy(seenAt = minutesAgo(30)))
-        assertEquals(TriageSection.Done to TriageRule.Seen, seen.section to seen.rule)
-        val movedSince = at(todo("t", agents = listOf(agent("unseen"))).copy(seenAt = hoursAgo(2)))
+    fun aSeenFinishedTurnWaitsInCheckAndCloseUnlessItsPrIsOpen() {
+        val unseen = todo("t", agents = listOf(agent("unseen")))
+        val seen = unseen.copy(seenAt = minutesAgo(30))
+        val placed = at(seen)
+        assertEquals(TriageSection.Check to TriageRule.Seen, placed.section to placed.rule)
+        assertEquals(TodoBucket.Open, seen.bucket(lookup, now))
+        assertTrue(seen.checksAsOpen(placed))
+        assertFalse(seen.showsJustFinished(placed, now))
+        val movedSince = at(unseen.copy(seenAt = hoursAgo(2)))
         assertEquals(TriageSection.JustDone to TriageRule.FinishedUnseen, movedSince.section to movedSince.rule)
-        val pr = at(todo("t", agents = listOf(agent("unseen")), prUrl = "https://example.com/pull/1", prStatus = openPr("https://example.com/pull/1")).copy(seenAt = minutesAgo(30)))
+        val pr = at(seen.copy(prUrl = "https://example.com/pull/1", prStatus = openPr("https://example.com/pull/1")))
         assertEquals(TriageSection.Pr to TriageRule.PrOpen, pr.section to pr.rule)
-        // seen, it is no longer open work
-        assertEquals(TodoBucket.Closed, todo("t", agents = listOf(agent("unseen"))).copy(seenAt = minutesAgo(30)).bucket(lookup, now))
-        assertEquals(TodoBucket.Open, todo("t", agents = listOf(agent("unseen"))).bucket(lookup, now))
+        assertEquals(TodoBucket.Open, unseen.bucket(lookup, now))
+    }
+
+    @Test
+    fun aSeenFinishedTurnShelvesAt48HoursWithoutActivity() {
+        val look = lookupOf(session("unseen", "unread", updatedHoursAgo = 48))
+        val seen = todo("t", updated = 48, agents = listOf(agent("unseen"))).copy(seenAt = hoursAgo(1))
+        val before = seen.triage(look, now - 1, zone = zone)
+        assertEquals(TriageSection.Check to TriageRule.Seen, before.section to before.rule)
+        val atBoundary = seen.triage(look, now, zone = zone)
+        assertEquals(TriageSection.Shelved to TriageRule.Stale, atBoundary.section to atBoundary.rule)
+        assertEquals(TodoBucket.Shelved, seen.bucket(look, now))
     }
 
     @Test
@@ -891,14 +908,15 @@ class TodoTriageTest {
     @Test
     fun unfinishedSectionsComeFirstAndOpenShelvedAndDoneFoldedDoneLast() {
         assertEquals(
-            listOf(TriageSection.Waiting, TriageSection.Working, TriageSection.Pr, TriageSection.Other, TriageSection.JustDone, TriageSection.Shelved, TriageSection.Done, TriageSection.Cancelled),
+            listOf(TriageSection.Waiting, TriageSection.Working, TriageSection.Pr, TriageSection.Other,
+                TriageSection.JustDone, TriageSection.Check, TriageSection.Shelved, TriageSection.Done, TriageSection.Cancelled),
             TriageSection.entries.toList(),
         )
         assertEquals(listOf(TriageSection.Shelved, TriageSection.Done, TriageSection.Cancelled), TriageSection.entries.filter { it.folded })
     }
 
     @Test
-    fun unfinishedToDosLeadARowAndComeBeforeJustFinishedSeenOnesAreDone() {
+    fun unfinishedToDosLeadARowAndSeenOnesWaitInCheckAndClose() {
         val look = lookupOf(session("unseen", "unread"), session("unseen2", "unread"), session("idle", "idle", 2))
         val r = triageTodos(
             listOf(
@@ -912,8 +930,9 @@ class TodoTriageTest {
         )
         assertEquals(listOf(listOf("test", "fix")), r.rows(TriageSection.Other).map { g -> g.members.map { it.id } })
         assertEquals(0, r.rows(TriageSection.JustDone).size)
-        assertEquals(listOf("speed", "logs", "notes"), r.rows(TriageSection.Done).map { it.lead.id })
-        assertEquals(listOf(2, 0, 3), listOf(r.open, r.shelved, r.finished))
+        assertEquals(listOf("speed"), r.rows(TriageSection.Check).map { it.lead.id })
+        assertEquals(listOf("logs", "notes"), r.rows(TriageSection.Done).map { it.lead.id })
+        assertEquals(listOf(3, 0, 2), listOf(r.open, r.shelved, r.finished))
     }
 
     @Test
@@ -935,5 +954,49 @@ class TodoTriageTest {
         val done = todo("done", doneAt = hoursAgo(2), prUrl = "https://example.com/pull/42?w=1")
         val unrelated = todo("other-failed", startError = "boom", doneAt = hoursAgo(3), prUrl = "https://example.com/pull/99?tab=files")
         assertEquals(setOf("failed"), supersededFailedStarts(listOf(failed, done, unrelated)))
+    }
+
+    @Test fun restStatusCoversOpenPRsParkedAndConcernsWithoutOverridingActiveOrDraft() {
+        val fresh = minutesAgo(5)
+        val stale = hoursAgo(2)
+        val prUrl = "https://github.com/org/repo/pull/7"
+        fun withPr(
+            draft: Boolean = false,
+            state: String = "open",
+            review: String = "approved",
+            checks: String = "success",
+            conflicts: Boolean = false,
+            checkedAt: String = fresh,
+        ) = todo("pr", prUrl = prUrl, prStatus = TodoPRStatus(prUrl, state, draft, review, checks, conflicts, checkedAt))
+
+        assertEquals(TodoRestStatus.PrWaitingMerge, withPr().restStatus(lookup, now))
+        assertEquals(TodoRestStatus.PrInReview, withPr(review = "required").restStatus(lookup, now))
+        assertEquals(TodoRestStatus.PrChecksPending, withPr(review = "pending", checks = "pending").restStatus(lookup, now))
+        assertEquals(TodoRestStatus.PrChecksFailed, withPr(checks = "failure").restStatus(lookup, now))
+        assertEquals(TodoRestStatus.PrChangesRequested, withPr(review = "changes_requested").restStatus(lookup, now))
+        assertEquals(TodoRestStatus.PrConflicts, withPr(conflicts = true, review = "changes_requested", checks = "failure").restStatus(lookup, now))
+        // Draft, stale, merged, closed stay null (standard NotStarted).
+        assertNull(withPr(draft = true).restStatus(lookup, now))
+        assertNull(withPr(checkedAt = stale).restStatus(lookup, now))
+        assertNull(withPr(state = "merged").restStatus(lookup, now))
+        assertNull(withPr(state = "closed").restStatus(lookup, now))
+
+        // Projected TodoWait (including bound repository PR waits) maps cleanly.
+        val waitPr = todo("wait-pr").copy(wait = TodoWait(kind = TodoWaitKind.PrMerge, prBlockers = listOf(TodoWaitPRBlocker.Conflicts)))
+        assertEquals(TodoRestStatus.PrConflicts, waitPr.restStatus(lookup, now))
+        val waitMergeReview = todo("wait-mr").copy(wait = TodoWait(kind = TodoWaitKind.MergeReview))
+        assertEquals(TodoRestStatus.ParkedMergeReview, waitMergeReview.restStatus(lookup, now))
+        val parked = todo("parked", supervision = Supervision(supervisor = "c", state = "parked"))
+        assertEquals(TodoRestStatus.Parked, parked.restStatus(lookup, now))
+
+        // Open concern without active agent -> Tracking; with open PR -> PR status; with active/idle agent -> null (Working/FollowUp).
+        val openConcern = todo("concern").withKind("concern")
+        assertEquals(TodoRestStatus.ConcernTracking, openConcern.restStatus(lookup, now))
+        assertEquals(TodoRestStatus.PrWaitingMerge, withPr().withKind("concern").restStatus(lookup, now))
+        assertNull(todo("working-concern", agents = listOf(agent("run"))).withKind("concern").restStatus(lookup, now))
+        assertNull(todo("idle-concern", agents = listOf(agent("idle"))).withKind("concern").restStatus(lookup, now))
+        assertNull(todo("done-concern", doneAt = minutesAgo(10)).withKind("concern").restStatus(lookup, now))
+        assertNull(withPr().copy(supervision = Supervision(supervisor = "c", state = "needs_user")).restStatus(lookup, now))
+        assertNull(todo("ordinary").restStatus(lookup, now))
     }
 }

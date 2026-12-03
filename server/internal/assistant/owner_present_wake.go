@@ -221,7 +221,7 @@ func (s *Service) ownerAppeared(ctx context.Context, source, excludeConv string)
 			continue
 		}
 		key, detail, ok := ownerPresentTodoWait(t)
-		if !ok {
+		if !ok || recentOwnerInput(t, now) {
 			continue
 		}
 		if s.hasPendingOwnerOnlyCard(&t, t.Supervision.Supervisor) {
@@ -322,6 +322,8 @@ func (s *Service) nudgeSupervisorOwnerPresent(ctx context.Context, w ownerAction
 		s.publish(ctx)
 		if c.Status != proto.StatusWorking && !c.Starting {
 			s.drainRelays(machine, []proto.Session{c})
+		} else {
+			s.drainIfIdle(ctx, machine, to)
 		}
 		return true
 	}
@@ -334,6 +336,7 @@ func (s *Service) nudgeSupervisorOwnerPresent(ctx context.Context, w ownerAction
 			return false
 		}
 		s.publish(ctx)
+		s.scheduleQueuedRetry(machine, to, err)
 		return true
 	}
 	return true

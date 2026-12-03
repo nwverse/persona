@@ -204,16 +204,16 @@ extension PushHealth {
 extension PushHealth {
     /// The current hub's token list answered for group: the way it pushes to this device (nil: none it knows of),
     /// nothing left unchecked. Unlike a registration response, a missing route here is a confirmed outage.
-    mutating func read(_ route: APIClient.PushRoute?, group: String) {
+    nonisolated mutating func read(_ route: APIClient.PushRoute?, group: String) {
         apply(route, group: group, confirmedMissing: route == nil)
     }
 
     /// A registration response carries no route on an older hub; that says nothing about a confirmed outage (#9612).
-    mutating func readRegistration(_ route: APIClient.PushRoute?, group: String) {
+    nonisolated mutating func readRegistration(_ route: APIClient.PushRoute?, group: String) {
         apply(route, group: group, confirmedMissing: false)
     }
 
-    private mutating func apply(_ route: APIClient.PushRoute?, group: String, confirmedMissing: Bool) {
+    private nonisolated mutating func apply(_ route: APIClient.PushRoute?, group: String, confirmedMissing: Bool) {
         routes[group] = route
         if confirmedMissing {
             missingRoutes = (missingRoutes ?? []).union([group])
@@ -225,8 +225,16 @@ extension PushHealth {
         if unchecked?.isEmpty == true { unchecked = nil }
     }
 
+    /// Whether the hub at group can push to this device, from what it last said: false for a route that reaches nothing
+    /// (`none`) and for a confirmed missing route (no push registration from this credential, #16756); nil when it never
+    /// said (an older hub that reports no routes, or none read yet). A failed read keeps the last answer, as `routes` does.
+    nonisolated func pushReaches(group: String) -> Bool? {
+        if missingRoutes?.contains(group) == true { return false }
+        return routes[group]?.reaches
+    }
+
     /// The route at group could not be read: why, in the error's words.
-    mutating func readFailed(_ why: String, group: String) {
+    nonisolated mutating func readFailed(_ why: String, group: String) {
         var all = unchecked ?? [:]
         all[group] = why
         unchecked = all

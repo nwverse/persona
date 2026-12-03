@@ -37,6 +37,15 @@ func init() {
 			return nil, nil
 		},
 		Namespaces: map[string]pserve.Handler{"kbtest": func(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+			if method == "checkpoint" || method == "markers" {
+				name := kbImportCheckpoint
+				if method == "markers" {
+					name = kbSentMarkers
+				}
+				var result json.RawMessage
+				err := hub.Call(ctx, name, raw, &result)
+				return result, err
+			}
 			if method == "day" {
 				var result assistantwire.KBDayResult
 				err := hub.Call(ctx, assistantwire.MethodKBDay, raw, &result)
@@ -53,7 +62,7 @@ func init() {
 			}
 			var saved assistantwire.KBUpdateResult
 			if err := hub.Call(ctx, assistantwire.MethodKBUpdate, assistantwire.KBUpdateParams{
-				Kind: kb.KindProject, ID: p.ID, Update: kb.Update{Name: p.ID, Summary: "process correction"},
+				Kind: kb.KindProject, ID: assistantwire.KBEntityID(p.ID), Update: kb.Update{Name: p.ID, Summary: "process correction"},
 			}, &saved); err != nil {
 				return nil, err
 			}
@@ -92,9 +101,10 @@ func withFakeKB(h *Manager) *fakeKB {
 		if env.Extension == "" {
 			return nil, errors.New("no extension on the write")
 		}
+		id := p.ID.String()
 		k.mu.Lock()
-		k.projects[p.ID] = p.Summary
-		k.names[p.ID] = p.Name
+		k.projects[id] = p.Summary
+		k.names[id] = p.Name
 		k.mu.Unlock()
 		return assistantwire.KBUpdateResult{ID: p.ID}, nil
 	})
@@ -103,12 +113,13 @@ func withFakeKB(h *Manager) *fakeKB {
 		_ = json.Unmarshal(raw, &p)
 		k.mu.Lock()
 		defer k.mu.Unlock()
-		summary, ok := k.projects[p.ID]
+		id := p.ID.String()
+		summary, ok := k.projects[id]
 		if !ok {
 			return assistantwire.KBGetResult{}, nil
 		}
-		meta, _ := json.Marshal(map[string]string{"name": k.names[p.ID]})
-		return assistantwire.KBGetResult{Detail: &kb.Detail{Kind: p.Kind, ID: p.ID, Meta: meta, Summary: summary}}, nil
+		meta, _ := json.Marshal(map[string]string{"name": k.names[id]})
+		return assistantwire.KBGetResult{Detail: &kb.Detail{Kind: p.Kind.String(), ID: id, Meta: meta, Summary: summary}}, nil
 	})
 	k.a.on(assistantwire.MethodKBList, func(json.RawMessage) (any, error) {
 		k.mu.Lock()

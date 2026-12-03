@@ -3,6 +3,8 @@ package extmgr
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
@@ -240,9 +242,10 @@ func TestVolcMeetingsSwitch(t *testing.T) {
 	})
 	config := func(out map[string]any) map[string]any { c, _ := out["config"].(map[string]any); return c }
 
-	code, out := call(t, mux, "PUT", base+"config", tok, `{"config": {"meetings": true, "voice": "zh_male_m191_uranus_bigtts"}}`)
+	const on = `{"config": {"meetings": true, "voice": "zh_male_m191_uranus_bigtts"}}`
+	code, out := call(t, mux, "PUT", base+"config", tok, on)
 	if code != 200 || config(out)["meetings"] != true || choice.Extension != "volc/volc" || choice.Default != "hub" {
-		t.Fatalf("on: %d %v, choice %+v", code, out, choice)
+		t.Fatalf("legacy save: %d %v, choice %+v", code, out, choice)
 	}
 	saved := string(h.extensions.reg.SavedConfig(h.extensions.reg.Get(volc.ExtensionID)))
 	if strings.Contains(saved, "meetings") || !strings.Contains(saved, "zh_male_m191_uranus_bigtts") {
@@ -257,14 +260,29 @@ func TestVolcMeetingsSwitch(t *testing.T) {
 	// A save that changes only the switch (back on) restarts nothing.
 	hp := h.extensions.get(volc.ExtensionID)
 	proc := hp.proc
-	code, out = call(t, mux, "PUT", base+"config", tok, `{"config": {"meetings": true, "voice": "zh_male_m191_uranus_bigtts"}}`)
+	code, out = call(t, mux, "PUT", base+"config", tok, on)
 	if code != 200 || choice.Extension != "volc/volc" || h.extensions.get(volc.ExtensionID).proc != proc {
 		t.Fatalf("switch only: %d %v, choice %+v", code, out, choice)
 	}
 	// Off: back to the built-in one and the phone.
-	code, out = call(t, mux, "PUT", base+"config", tok, `{"config": {"meetings": false, "voice": "zh_male_m191_uranus_bigtts"}}`)
+	code, out = putTestExtensionConfig(t, mux, base+"config", tok, `{"config": {"meetings": false, "voice": "zh_male_m191_uranus_bigtts"}}`)
 	if code != 200 || config(out)["meetings"] != false || choice.Extension != "" || choice.Default != "device" {
 		t.Fatalf("off: %d %v, choice %+v", code, out, choice)
+	}
+	revision, _ := out["revision"].(string)
+	if revision == "" {
+		t.Fatal("editable config has no revision")
+	}
+	code, out = call(t, mux, "PUT", base+"config", tok,
+		`{"config":{"meetings":true},"expected_revision":"stale"}`)
+	if code != http.StatusConflict || out["code"] != "settings_moved" || choice.Extension != "" {
+		t.Fatalf("a stale config changed the meeting choice: %d %v, choice %+v", code, out, choice)
+	}
+	code, out = call(t, mux, "PUT", base+"config", tok, fmt.Sprintf(
+		`{"config":{"meetings":true,"voice":"zh_male_m191_uranus_bigtts"},"expected_revision":%q}`, revision))
+	if code != http.StatusOK || out["revision"] != revision || choice.Extension != "volc/volc" ||
+		h.extensions.get(volc.ExtensionID).proc != proc {
+		t.Fatalf("versioned choice only: %d %v, choice %+v", code, out, choice)
 	}
 
 	// The assistant's settings tool: the switch is neither listed nor set.
@@ -274,5 +292,14 @@ func TestVolcMeetingsSwitch(t *testing.T) {
 	}
 	if _, err := h.setExtensionSettings(volc.ExtensionID, "x", json.RawMessage(`{"meetings": true}`)); err == nil {
 		t.Fatal("the assistant's tool set the meetings switch")
+	}
+	// The row in the store never holds the switch either (#16263, plan §14-1): a package's schema has no meetings key,
+	// so a row holding one could not be handed off or adopted.
+	stored := h.store.(*extensionStore)
+	stored.mu.Lock()
+	row := stored.rows[volc.ExtensionID]
+	stored.mu.Unlock()
+	if row.Source != extension.SourceBuiltin || strings.Contains(string(row.Config), "meetings") || !strings.Contains(string(row.Config), "zh_male_m191_uranus_bigtts") {
+		t.Fatalf("stored row %s %s", row.Source, row.Config)
 	}
 }

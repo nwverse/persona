@@ -2,6 +2,7 @@
 // The hub tags the list (ETag W/"t1-…", #9590); the page sends the tag back and a 304 applies the list it kept.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setToken } from "./api";
+import { saveTodosV2AttentionPrefs, todosV2LabsSource } from "./labs-todos-v2";
 import { getState, refreshTodos, reset } from "./store";
 
 const todo = (id: string, title: string) => ({ id, title, created_at: "", updated_at: "", spaces: [] });
@@ -27,6 +28,9 @@ beforeEach(() => {
   vi.stubGlobal("localStorage", storage());
   setToken("tok-a");
   vi.stubGlobal("fetch", vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+    if (new URL(url, "http://hub").pathname.endsWith("/assistant") && init?.method === "PUT") {
+      return Response.json({ manager: "assistant", todos_v2: JSON.parse(String(init.body)).todos_v2 });
+    }
     if (!new URL(url, "http://hub").pathname.endsWith("/todos")) return new Response("{}", { status: 200 });
     sent.push(new Headers(init?.headers).get("If-None-Match"));
     const a = answers.shift();
@@ -43,6 +47,32 @@ afterEach(() => {
 });
 
 describe("the to-do list's validator", () => {
+  it("refreshes without the previous validator when the Labs switch changes in either direction", async () => {
+    answers.push({ status: 200, etag: 'W/"standard"', todos: [todo("t1", "Standard")] });
+    await refreshTodos();
+    const source = todosV2LabsSource("assistant");
+    const update = { schema_version: 1 as const, id: "assistant-todos-v2" };
+
+    // On by default since #19542: turning it off is one direction, and the reset, which turns it back on, the other.
+    answers.push({ status: 200, etag: 'W/"off"', todos: [todo("t1", "Off")] });
+    await source.update({ ...update, revision: "true", changes: { todos_v2: false } });
+    await vi.waitFor(() => expect(getState().todos[0]?.title).toBe("Off"));
+
+    answers.push({ status: 200, etag: 'W/"back-on"', todos: [todo("t1", "Back on")] });
+    await source.update({ ...update, revision: "false", reset: ["todos_v2"] });
+    await vi.waitFor(() => expect(getState().todos[0]?.title).toBe("Back on"));
+    expect(sent).toEqual([null, null, null]);
+  });
+
+  it("invalidates the list for attention SLA changes", async () => {
+    answers.push({ status: 200, etag: 'W/"before-sla"', todos: [todo("t1", "Before")] });
+    await refreshTodos();
+    answers.push({ status: 200, etag: 'W/"after-sla"', todos: [todo("t1", "After")] });
+    await saveTodosV2AttentionPrefs("assistant", { todos_v2_pending_review_sla_hours: 12, todos_v2_can_wait_sla_hours: 24 });
+    await vi.waitFor(() => expect(getState().todos[0]?.title).toBe("After"));
+    expect(sent).toEqual([null, null]);
+  });
+
   it("sends the last tag back and keeps the list it has on a 304", async () => {
     answers.push({ status: 200, etag: 'W/"t1-aaa"', todos: [todo("t1", "first")] });
     await refreshTodos();

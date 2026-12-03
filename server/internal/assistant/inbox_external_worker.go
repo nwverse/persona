@@ -8,11 +8,13 @@ import (
 	"time"
 
 	w "github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 const (
 	externalInboxSweepInterval = 15 * time.Second
+	externalInboxSweepLeaseTTL = 2 * time.Minute
 	externalInboxRetry         = time.Minute
 	externalInboxBatchSize     = 12
 )
@@ -43,6 +45,7 @@ func (s *Service) externalInboxLoop(ctx context.Context) {
 }
 
 func (s *Service) sweepExternalInbox(ctx context.Context, now time.Time) error {
+	ctx = db.Background(ctx)
 	store := s.externalInboxDB()
 	if store == nil {
 		return nil
@@ -54,12 +57,19 @@ func (s *Service) sweepExternalInbox(ctx context.Context, now time.Time) error {
 	if err := s.inboxReady(ctx); err != nil {
 		return err
 	}
-	return store.WithExternalInboxSweep(ctx, func() error {
-		return s.routeReadyExternalInbox(ctx, store, now)
-	})
+	lease, err := store.AcquireExternalInboxSweepLease(ctx, "external-inbox:"+randomHex(8), externalInboxSweepLeaseTTL)
+	if err != nil || lease == nil {
+		return err
+	}
+	defer func() {
+		relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = store.ReleaseExternalInboxSweepLease(relCtx, lease)
+	}()
+	return s.routeReadyExternalInbox(ctx, store, lease, now)
 }
 
-func (s *Service) routeReadyExternalInbox(ctx context.Context, store externalInboxStore, now time.Time) error {
+func (s *Service) routeReadyExternalInbox(ctx context.Context, store externalInboxStore, lease *db.ManagerBackgroundLease, now time.Time) error {
 	work, err := store.ReadyExternalInboxEvents(ctx, now, 64)
 	if err != nil || len(work) == 0 {
 		return err
@@ -74,7 +84,16 @@ func (s *Service) routeReadyExternalInbox(ctx context.Context, store externalInb
 	groups := map[string][]externalInboxReady{}
 	var groupOrder []string
 	var failures []error
-	for _, ev := range work {
+	for i, ev := range work {
+		if i > 0 && lease != nil {
+			if err := store.RenewExternalInboxSweepLease(ctx, lease, externalInboxSweepLeaseTTL); err != nil {
+				if errors.Is(err, db.ErrConversationLeaseLost) {
+					return errors.Join(failures...)
+				}
+				failures = append(failures, err)
+				return errors.Join(failures...)
+			}
+		}
 		ready := externalInboxReady{work: ev}
 		visible, err := s.externalInboxVisible(ctx, store, ev, cfg.Visibility)
 		if err != nil {
@@ -91,6 +110,16 @@ func (s *Service) routeReadyExternalInbox(ctx context.Context, store externalInb
 			continue
 		}
 		ready.selection = selection
+		if len(selection.watches) > 0 {
+			if err := s.deliverExternalWatches(ctx, store, now, ev, selection.watches); err != nil {
+				failures = append(failures, err, store.SaveExternalInboxProgress(ctx, ev.Key, now.Add(externalInboxRetry), ev.Plan, false))
+				continue
+			}
+		}
+		if ev.WatchOnly {
+			failures = append(failures, store.SaveExternalInboxProgress(ctx, ev.Key, now, nil, true))
+			continue
+		}
 		if ev.Plan != nil {
 			ready.plan = *ev.Plan
 			failures = append(failures, s.deliverExternalPlan(ctx, store, now, ready))
@@ -123,6 +152,15 @@ func (s *Service) routeReadyExternalInbox(ctx context.Context, store externalInb
 	}
 	for _, key := range groupOrder {
 		for group := range slices.Chunk(groups[key], externalInboxBatchSize) {
+			if lease != nil {
+				if err := store.RenewExternalInboxSweepLease(ctx, lease, externalInboxSweepLeaseTTL); err != nil {
+					if errors.Is(err, db.ErrConversationLeaseLost) {
+						return errors.Join(failures...)
+					}
+					failures = append(failures, err)
+					return errors.Join(failures...)
+				}
+			}
 			failures = append(failures, s.triageExternalInboxBatch(ctx, store, now, group))
 		}
 	}
@@ -134,8 +172,11 @@ func (s *Service) externalSelection(ctx context.Context, store externalInboxStor
 	if err != nil {
 		return externalSelection{}, err
 	}
-	if len(config.Bindings) == 0 && len(config.Policies) == 0 {
+	if len(config.Bindings) == 0 && len(config.Policies) == 0 && len(config.Watches) == 0 {
 		return externalSelection{}, nil
+	}
+	if work.WatchOnly {
+		return selectExternalCandidates(work, config, nil)
 	}
 	briefs, err := s.externalTargetBriefs(ctx, config)
 	if err != nil {

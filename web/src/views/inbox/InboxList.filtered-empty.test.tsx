@@ -48,8 +48,11 @@ let root: Root;
 const flush = async () => {
   for (let i = 0; i < 8; i++) await act(async () => { await Promise.resolve(); });
 };
-// the list's buttons, not the section bar's choices (its All is a choice of sections, not the chips' All)
+// the list's buttons, not the section bar's choices (its All is a choice of sections, not a filter's)
 const button = (text: string) => [...host.querySelectorAll<HTMLButtonElement>("button:not([data-bar-choice])")].find((b) => b.textContent?.trim() === text);
+// the filters' menu buttons (R1 / B, 2026-12): Source and Kind
+const sourceMenu = () => host.querySelector<HTMLButtonElement>('[data-filter-menu="source"]')!;
+const radios = () => [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')];
 // the section bar opens on Needs you (#9053): these cases are about the whole list, All
 const showAll = () => act(() => host.querySelector<HTMLButtonElement>('[data-bar-choice="all"]')!.click());
 const cleanAll = () => host.querySelector<HTMLButtonElement>("[data-clean-all]")!;
@@ -95,15 +98,15 @@ describe("a list emptied by its filters (audit item 15)", () => {
     await flush();
     showAll();
     const empty = host.querySelector("[data-inbox-filtered-empty]");
-    expect(empty?.textContent).toContain("没有符合筛选的未处理条目");
-    expect(host.textContent).not.toContain("都处理完了");
+    expect(empty?.textContent).toContain("没有符合筛选条件的未处理消息");
+    expect(host.textContent).not.toContain("已全部处理完毕");
     expect(host.querySelector(".bg-green-tint")).toBeNull();
-    expect(cleanAll().textContent).not.toContain("没有未处理的");
+    expect(cleanAll().textContent).not.toContain("暂无待处理事项");
     expect(cleanAll().textContent).toContain("飞书 · 邮件");
     expect(cleanAll().disabled).toBe(true);
 
     // a finger's 44 px around it, and the keyboard is not dropped when the button goes with the empty state: it lands on
-    // the first filter chip in the toolbar (no duplicate "全部" chip beside the section bar's "全部")
+    // the first filter's menu button, which says its choice again (no "全部" button beside the section bar's "全部")
     const clear = button("清除筛选")!;
     expect(clear.className).toContain("touch-hit");
     act(() => clear.focus());
@@ -111,38 +114,39 @@ describe("a list emptied by its filters (audit item 15)", () => {
     await flush();
     expect(clear.isConnected).toBe(false);
     expect(button("全部")).toBeUndefined();
-    expect(document.activeElement).toBe(button("飞书"));
-    expect(document.activeElement?.getAttribute("aria-pressed")).toBe("false");
+    expect(document.activeElement).toBe(sourceMenu());
+    expect(sourceMenu().getAttribute("aria-label")).toBe("来源：全部来源");
     expect(localStorage.getItem("inbox.source")).toBeNull();
     expect(localStorage.getItem("inbox.kind")).toBeNull();
     expect(host.querySelector("[data-inbox-filtered-empty]")).toBeNull();
     expect(rows()).toEqual(["l1", "m1"]);
-    expect(cleanAll().textContent).toContain("全部 · 2 件");
+    expect(cleanAll().textContent).toContain("全部 · 2 项");
   });
 
-  it("keeps only one 全部 button across the Inbox header and renders filters on a single non-wrapping row", async () => {
+  it("keeps only one 全部 button across the Inbox header: each filter's 全部 is the first choice in its menu, with no Clear chip", async () => {
     act(() => root.render(<InboxList />));
     await flush();
     const allButtons = [...host.querySelectorAll<HTMLButtonElement>("button")].filter((b) => b.textContent?.trim() === "全部");
     expect(allButtons).toHaveLength(1);
     expect(allButtons[0]?.dataset.barChoice).toBe("all");
 
-    const toolbar = host.querySelector<HTMLElement>('[role="toolbar"][aria-label="筛选"]')!;
-    expect(toolbar.className).toContain("flex-nowrap");
-    expect(toolbar.className).toContain("overflow-x-auto");
-    expect(toolbar.className).not.toContain("flex-wrap");
-    expect(toolbar.contains(cleanAll())).toBe(false);
+    const filters = host.querySelector<HTMLElement>('[role="group"][aria-label="筛选"]')!;
+    expect(filters.contains(sourceMenu())).toBe(true);
+    expect(filters.contains(cleanAll())).toBe(true);
     expect(host.querySelector("[data-clear-filters]")).toBeNull();
 
-    // Selecting a filter shows a contextual Clear filters button instead of a duplicate "全部" chip.
-    await act(async () => button("飞书")!.click());
+    // choosing a source adds no Clear button: the menu's 全部来源 takes it back
+    await act(async () => sourceMenu().click());
+    await act(async () => radios().find((el) => el.textContent === "飞书")!.click());
     await flush();
-    const clearChip = host.querySelector<HTMLButtonElement>("[data-clear-filters]")!;
-    expect(clearChip).not.toBeNull();
-    await act(async () => clearChip.click());
-    await flush();
+    expect(sourceMenu().textContent?.trim()).toBe("飞书");
     expect(host.querySelector("[data-clear-filters]")).toBeNull();
-    expect(button("飞书")?.getAttribute("aria-pressed")).toBe("false");
+    await act(async () => sourceMenu().click());
+    expect(radios()[0]?.textContent).toBe("全部来源");
+    await act(async () => radios()[0]!.click());
+    await flush();
+    expect(sourceMenu().textContent?.trim()).toBe("全部来源");
+    expect(localStorage.getItem("inbox.source")).toBeNull();
   });
 
   it("a search with no hit keeps 没有匹配的, without the green check, and Clear search empties the field", async () => {
@@ -151,16 +155,16 @@ describe("a list emptied by its filters (audit item 15)", () => {
     showAll();
     await typeSearch("zzzz");
     const empty = host.querySelector("[data-inbox-filtered-empty]");
-    expect(empty?.textContent).toContain("没有匹配的");
+    expect(empty?.textContent).toContain("无匹配结果");
     expect(host.querySelector(".bg-green-tint")).toBeNull();
-    expect(cleanAll().textContent).not.toContain("没有未处理的");
+    expect(cleanAll().textContent).not.toContain("暂无待处理事项");
 
     const clear = button("清除搜索")!;
     act(() => clear.focus());
     await act(async () => clear.click());
     await flush();
     expect(host.querySelector<HTMLInputElement>('input[aria-label="搜索收件箱"]')!.value).toBe("");
-    expect(document.activeElement).toBe(button("飞书"));
+    expect(document.activeElement).toBe(sourceMenu());
     expect(rows()).toEqual(["l1", "m1"]);
   });
 
@@ -168,9 +172,9 @@ describe("a list emptied by its filters (audit item 15)", () => {
     hub.items = [];
     act(() => root.render(<InboxList />));
     await flush();
-    expect(host.textContent).toContain("都处理完了");
+    expect(host.textContent).toContain("已全部处理完毕");
     expect(host.querySelector("[data-inbox-filtered-empty]")).toBeNull();
-    expect(cleanAll().textContent).toContain("没有未处理的");
+    expect(cleanAll().textContent).toContain("暂无待处理事项");
   });
 });
 
@@ -192,7 +196,7 @@ describe("Clean up all before the list is known (audit item 84)", () => {
       await flush();
       expect(cleanAll().textContent?.trim()).toBe("全部清理");
       const line = host.querySelector("[data-inbox-read-failed]");
-      expect(line?.textContent).toContain("连不上 hub");
+      expect(line?.textContent).toContain("无法连接 hub");
       expect(host.textContent).toContain("改登录页");
 
       hub.mode = "ok";
@@ -202,7 +206,7 @@ describe("Clean up all before the list is known (audit item 84)", () => {
       await flush();
       expect(hub.calls.filter((c) => c.startsWith("/inbox?")).length).toBe(before + 1);
       expect(host.querySelector("[data-inbox-read-failed]")).toBeNull();
-      expect(cleanAll().textContent).toContain("全部 · 2 件");
+      expect(cleanAll().textContent).toContain("全部 · 2 项");
     } finally {
       fakeStore.waiting = false;
     }

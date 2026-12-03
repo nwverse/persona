@@ -224,7 +224,7 @@ describe("message context interaction paths", () => {
     act(() => host.querySelector<HTMLButtonElement>('button[aria-label="更多"]')!.click());
     await settle();
     act(() => item("回退到这里").click());
-    await act(async () => item("只回退对话").click());
+    await act(async () => item("仅回退对话").click());
     expect(run).toHaveBeenCalledExactlyOnceWith("u1#0", selected, "conversation");
   });
 
@@ -240,7 +240,7 @@ describe("message context interaction paths", () => {
       ));
       const open = () => act(() => void host.querySelector<HTMLButtonElement>('button[aria-label="更多"]')!.click());
       const item = (label: string) => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((el) => el.textContent?.trim() === label)!;
-      await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="改后重发"]')!.click());
+      await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="编辑并重发"]')!.click());
       expect(received).toHaveBeenCalledWith({ type: "replace", text: selected });
       open();
       await settle();
@@ -348,7 +348,7 @@ describe("message context interaction paths", () => {
     act(() => host.querySelector<HTMLButtonElement>('button[aria-label="更多"]')!.click());
     const menu = document.querySelector('[role="menu"]')!;
     expect([...menu.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent?.trim())).toEqual([
-      "转发", "作为上下文", "回退到这里", "存为常用提示词…",
+      "转发", "作为上下文", "回退到这里", "保存为常用提示词…",
     ]);
     expect(menu.querySelectorAll('[role="separator"]')).toHaveLength(1);
   });

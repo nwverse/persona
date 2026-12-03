@@ -3,6 +3,8 @@ package assistant
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,8 +12,11 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -31,6 +36,10 @@ type personaSettingsInput struct {
 	Key    string          `json:"key"`
 	Value  json.RawMessage `json:"value"`
 	ID     string          `json:"id"` // remove's, as the hub's own settings take it
+	// Reason and UserQuote are what the approval card shows besides the change (settingCardContext): why the
+	// assistant asks, and the owner's own words that asked for it. Optional; never the setting's value.
+	Reason    string `json:"reason,omitempty"`
+	UserQuote string `json:"user_quote,omitempty"`
 }
 
 // ownSetting is one of the assistant's own settings persona_settings offers.
@@ -65,6 +74,182 @@ type ownChange struct {
 	// reversible is present only on the audited, exactly restorable settings. Its raw before-image distinguishes an
 	// unset pointer from an explicitly saved default; applyAutomatic checks it again under the settings write lock.
 	reversible *reversibleSetting
+	// decisionClass optionally overrides proto.SettingDecisionClass when a setting's decision class depends on its
+	// payload (e.g. standing authorizations adding an outward message or spending grant).
+	decisionClass proto.DecisionClass
+	// preview carries the full, non-sensitive before/after values for line-level diff preview and full-content
+	// inspection on approval cards. Sensitive settings leave preview nil or set redacted: true.
+	preview *settingChangePreview
+	// proposalDigest is an exact SHA-256 fingerprint of the complete before/after state captured when the card
+	// was prepared, so concurrent edits beyond clipped summary text cannot slip past stale-write checks.
+	proposalDigest string
+}
+
+// settingChangePreview holds the complete before/after representation for a non-sensitive setting approval card.
+type settingChangePreview struct {
+	before   string
+	after    string
+	note     string
+	redacted bool
+}
+
+const maxSettingPreviewBytes = 64 * 1024
+
+func settingProposalDigest(key, action, before, after string) string {
+	h := sha256.New()
+	write := func(s string) {
+		fmt.Fprintf(h, "%d:%s\n", len(s), s)
+	}
+	write(key)
+	write(action)
+	write(before)
+	write(after)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (c *ownChange) effectiveDigest(key, action, cardText string) string {
+	if c == nil {
+		return ""
+	}
+	if c.proposalDigest != "" {
+		return c.proposalDigest
+	}
+	if c.preview != nil {
+		return settingProposalDigest(key, action, c.preview.before, c.preview.after)
+	}
+	return settingProposalDigest(key, action, cardText, "")
+}
+
+// isSensitiveSettingKey reports whether key names a password, key, token, secret or credential setting whose
+// plaintext must never appear in approval card summaries, diffs or ToolInput.
+func isSensitiveSettingKey(key string) bool {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return false
+	}
+	// Numeric context-window token thresholds and direction prompts are non-sensitive.
+	switch key {
+	case "assistant.idle_auto_compact_tokens", "assistant.agy_idle_auto_compact_tokens", "assistant.main_auto_compact_tokens":
+		return false
+	case "mail.accounts":
+		return true
+	}
+	if _, ok := directionPromptSettingID(key); ok {
+		return false
+	}
+	if proto.SecretKey(key) {
+		return true
+	}
+	for _, seg := range strings.FieldsFunc(key, func(r rune) bool { return r == '.' || r == '/' || r == ':' }) {
+		if proto.SecretKey(seg) {
+			return true
+		}
+	}
+	return false
+}
+
+// changedExcerpt returns the changed span with surrounding context when either side exceeds the 120-rune
+// summary clip, so compact clients (iOS, Android, push) see edits past the leading prefix instead of identical
+// truncated heads. Inputs are valid UTF-8.
+func changedExcerpt(before, after string) (string, string) {
+	if before == "" || after == "" {
+		return before, after
+	}
+	b, a := []rune(before), []rune(after)
+	if len(b) <= 120 && len(a) <= 120 {
+		return before, after
+	}
+	prefix := 0
+	for prefix < len(b) && prefix < len(a) && b[prefix] == a[prefix] {
+		prefix++
+	}
+	suffix := 0
+	for suffix < len(b)-prefix && suffix < len(a)-prefix && b[len(b)-1-suffix] == a[len(a)-1-suffix] {
+		suffix++
+	}
+	const contextRunes = 40
+	start := max(0, prefix-contextRunes)
+	beforeEnd, afterEnd := min(len(b), len(b)-suffix+contextRunes), min(len(a), len(a)-suffix+contextRunes)
+	beforeText, afterText := string(b[start:beforeEnd]), string(a[start:afterEnd])
+	if start > 0 {
+		beforeText, afterText = "…"+beforeText, "…"+afterText
+	}
+	if beforeEnd < len(b) {
+		beforeText += "…"
+	}
+	if afterEnd < len(a) {
+		afterText += "…"
+	}
+	return beforeText, afterText
+}
+
+// redactJSONForPreview redacts secret-named fields inside a JSON document and pretty-prints it for diff display.
+func redactJSONForPreview(raw json.RawMessage) string {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return ""
+	}
+	redacted := proto.RedactArgs(raw)
+	if redacted == "" {
+		return ""
+	}
+	var out bytes.Buffer
+	if err := json.Indent(&out, []byte(redacted), "", "  "); err != nil {
+		return redacted
+	}
+	return out.String()
+}
+
+func clipPreviewBytes(s string, maxBytes int) (string, bool) {
+	if len(s) <= maxBytes {
+		return s, false
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end], true
+}
+
+// redactSensitiveSummary returns a fixed, secret-free approval summary for sensitive settings so raw secrets of
+// any length (including short PINs, clipped prefixes or nested JSON values) can never leak into Summary.
+func redactSensitiveSummary(title, action string) string {
+	if title == "" {
+		return proto.Redacted
+	}
+	if action != "" && action != "set" {
+		return fmt.Sprintf("%s (%s): %s", title, action, proto.Redacted)
+	}
+	return title + ": " + proto.Redacted
+}
+
+func settingCardToolInput(toolName, key, title, action string, value json.RawMessage, preview *settingChangePreview, sensitive bool) json.RawMessage {
+	if toolName != "persona_settings" {
+		shown, _ := json.Marshal(map[string]string{"setting": title, "action": action})
+		return shown
+	}
+	if sensitive {
+		shown, _ := json.Marshal(map[string]any{"setting": title, "key": key, "action": action, "redacted": true})
+		return shown
+	}
+	payload := map[string]any{"setting": title, "key": key, "action": action}
+	if preview != nil {
+		before, cutBefore := clipPreviewBytes(preview.before, maxSettingPreviewBytes)
+		after, cutAfter := clipPreviewBytes(preview.after, maxSettingPreviewBytes)
+		payload["before"] = before
+		payload["after"] = after
+		if note := strings.TrimSpace(preview.note); note != "" {
+			payload["note"] = note
+		}
+		if cutBefore || cutAfter {
+			payload["truncated"] = true
+		}
+	} else if len(bytes.TrimSpace(value)) > 0 {
+		if redacted := proto.RedactArgs(value); redacted != "" {
+			payload["value"] = json.RawMessage(redacted)
+		}
+	}
+	shown, _ := json.Marshal(payload)
+	return shown
 }
 
 const autoApproveReversibleSettingsKey = "assistant.auto_approve_reversible_settings"
@@ -110,20 +295,29 @@ func (s *Service) ownSettings() []ownSetting {
 }
 
 // moduleSettingKeys are the keys below that a feature module serves (modules.go moduleStored).
-var moduleSettingKeys = map[string]bool{"assistant.briefing_waits": true}
+var moduleSettingKeys = map[string]bool{"assistant.briefing_waits": true, weeklyReviewSettingKey: true}
 
 func (s *Service) allOwnSettings() []ownSetting {
 	getSet := []string{"get", "set"}
-	return []ownSetting{
+	settings := []ownSetting{
+		{Setting: Setting{Key: outboundPrivacyKey, Title: "Outbound privacy screening", Actions: getSet,
+			About: "how Persona checks content before using an existing external send authorization",
+			Value: `"rules_only", "model_only" or "rules_and_model" (default)`},
+			get: s.outboundPrivacyMode, set: s.setOutboundPrivacy,
+			cardTitle: func(l i18n.Lang) string { return i18n.T(l, "assistant-outbound.privacy_title") }},
+		{Setting: Setting{Key: outboundIdentityKey, Title: "Outward-message identity", Actions: getSet,
+			About: "default Lark message sender; bot preserves existing behavior; changing it never broadens a standing message grant",
+			Value: `"bot" or "user"; only supported identity-aware transports use this setting`},
+			get: s.outboundIdentity, set: s.setOutboundIdentity},
 		s.hiddenDirSetting(),
 		s.blockedHerdrSessionsSetting(),
 		{Setting: Setting{Key: modulesKey, Title: "Built-in modules", Actions: getSet,
-			About: "built-in feature modules switched off; a change applies when the manager next starts, not to the running process",
-			Value: `{"disabled": ["<module id>", …]}; null or an empty list restores every compiled-in module`},
+			About: "built-in feature modules switched off, and the opt-in ones switched on; a change applies when the manager next starts, not to the running process",
+			Value: `{"disabled": ["<module id>", …], "enabled": ["<opt-in module id>", …]}; null or empty lists restore the default: every compiled-in module but the opt-in ones (execution-pools)`},
 			get: s.getModuleSwitch, set: s.setModuleSwitch},
 		{Setting: Setting{Key: standingAuthorizationsKey, Title: "Standing authorizations", Actions: getSet,
-			About: "user-confirmed actions for one computer and absolute directory tree; only the main conversation may set them, and every change requires the user’s own permission approval",
-			Value: "{revision, authorizations: [{id?, machine_id, directory, actions, conditions, quote, source, reversible}]}; get first; retain existing entries unchanged or remove them; omit id for new grants; granted_at is set by the server"},
+			About: "user-confirmed computer/directory actions or exact outward-message scopes; only the main conversation may set them, and every change requires the user’s own permission approval",
+			Value: "{revision, authorizations: [{id?, machine_id, directory, actions, conditions, quote, source, reversible, messages?}]}; messages: {channel: larkcli, target: exact oc_ chat or empty for all chats, scenario: inbox_reply or assistant_message, identity: bot or user}; message grants require actions [send], reversible true, empty conditions/computer/directory. Get first; retain existing entries unchanged or remove them; omit id for new grants; granted_at is set by the server"},
 			get: s.getStandingAuthorizations, set: s.setStandingAuthorizations},
 		{Setting: Setting{Key: "assistant.notes", Title: "关于我", Actions: getSet,
 			About: "what Persona knows about the user (设置 › 助手 › 关于我), Markdown appended to the assistant's instructions; new conversations read it",
@@ -137,14 +331,27 @@ func (s *Service) allOwnSettings() []ownSetting {
 			Value: "true or false"},
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.mainTasksQuiet(ctx)), nil },
 			set: s.setMainTasksQuiet},
+		{Setting: Setting{Key: "assistant.approval_mirror_main", Title: "Show approvals in the main chat", Actions: getSet,
+			About: "on (the default): a non-private approval for a change in another Assistant conversation also appears in the main conversation; " +
+				"read-only requests stay in their original conversation, and answering either copy of a routed request resolves the same request. Off applies to new cards. Agent, private and health conversations are unchanged",
+			Value: "true or false"},
+			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.approvalMirrorMain(ctx)), nil },
+			set: s.setApprovalMirrorMain},
 		{Setting: Setting{Key: "assistant.start_requested_tasks", Title: "我在对话里说过的，直接开始", Actions: getSet,
 			About: "on (the default): task_plan tasks marked user_requested (the user asked for that very task in this turn) start at once " +
 				"instead of waiting for 开始 on the plan card; off: only read-only tasks and remembered kinds start without asking",
 			Value: "true or false"},
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.startRequestedTasks(ctx)), nil },
 			set: s.setStartRequestedTasks},
+		{Setting: Setting{Key: "assistant.supervised_tasks_quiet_unread", Title: "Keep supervised task sessions out of Unread", Actions: getSet,
+			About: "off (the default): supervised task sessions (agent_start / task_plan) appear in Unread as usual. " +
+				"on: treat assistant/leader-dispatched supervised task sessions as digested by their supervisor so they stay out of Unread and finished-turn pushes unless escalated (needs_you) or replied to directly by the owner",
+			Value: "true or false"},
+			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.supervisedTasksQuietUnread(ctx)), nil },
+			set: s.setSupervisedTasksQuietUnread},
 		{Setting: Setting{Key: "assistant.idle_auto_compact", Title: "Compact idle conversations", Actions: getSet,
-			About: "on (the default): compact an idle conversation when the idle time and context size thresholds are both reached",
+			About: "on (the default): compact an idle conversation when the idle time and context size thresholds are both reached. " +
+				"Antigravity assistant chats (the main chat and leader chats among them) follow it and the two settings below too",
 			Value: "true or false"},
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.idleAutoCompact(ctx)), nil },
 			set: s.setIdleAutoCompact},
@@ -154,12 +361,40 @@ func (s *Service) allOwnSettings() []ownSetting {
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.idleAutoCompactMinutes(ctx)), nil },
 			set: s.setIdleAutoCompactMinutes},
 		{Setting: Setting{Key: "assistant.idle_auto_compact_tokens", Title: "Context size before compaction", Actions: getSet,
-			About: "minimum context size before automatic compaction; 300000 tokens by default. Once saved, it is also the size " +
+			About: "minimum context size before idle automatic compaction; 300000 tokens by default. Once saved, it is also the size " +
 				"at which the main chat is compacted before its idle process is let go (assistant.idle_release_minutes), " +
-				"whatever assistant.idle_auto_compact says; never saved, that compaction stays at 75% of the conversation's window",
+				"whatever assistant.idle_auto_compact says; never saved, that compaction stays at 75% of the conversation's window. " +
+				"Does not control post-turn main-chat auto-compaction (use assistant.main_auto_compact_tokens instead)",
 			Value: "a whole number from 10000 to 10000000"},
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.idleAutoCompactTokens(ctx)), nil },
 			set: s.setIdleAutoCompactTokens},
+		{Setting: Setting{Key: "assistant.main_auto_compact_tokens", Title: "Post-turn compaction threshold for the main chat", Actions: getSet,
+			About: "0 (the default): post-turn auto-compaction of the main chat triggers at 75% of the effective compaction window " +
+				"(the smaller of context_window and assistant.main_compact_window, or context_window when main_compact_window is 0). " +
+				"Set a token count to override that threshold explicitly, or 0 to restore the 75% default. " +
+				"Independent of assistant.idle_auto_compact_tokens, which governs idle-time and pre-release compaction",
+			Value: "0 (default 75% of effective window), or a whole number from 10000 to 10000000"},
+			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.mainAutoCompactTokens(ctx)), nil },
+			set: s.setMainAutoCompactTokens},
+		{Setting: Setting{Key: "assistant.agy_idle_auto_compact", Title: "Compact idle Antigravity sessions", Actions: getSet,
+			About: "on (the default): proactively compact Persona-managed Antigravity sessions once both their idle time and context size thresholds are reached. " +
+				"Task agents use assistant.agy_idle_auto_compact_minutes and _tokens. Antigravity assistant chats (including the main chat and leader chats) " +
+				"use assistant.idle_auto_compact, assistant.idle_auto_compact_minutes and _tokens, like other main chats. Off stops both",
+			Value: "true or false"},
+			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.agyIdleAutoCompact(ctx)), nil },
+			set: s.setAgyIdleAutoCompact},
+		{Setting: Setting{Key: "assistant.agy_idle_auto_compact_minutes", Title: "Antigravity task agent idle time before compaction", Actions: getSet,
+			About: "An Antigravity task agent must be idle for at least this long before automatic compaction. The default is 10 minutes. " +
+				"Antigravity assistant chats use assistant.idle_auto_compact_minutes instead",
+			Value: "a whole number from 1 to 1440"},
+			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.agyIdleAutoCompactMinutes(ctx)), nil },
+			set: s.setAgyIdleAutoCompactMinutes},
+		{Setting: Setting{Key: "assistant.agy_idle_auto_compact_tokens", Title: "Antigravity task agent context size before compaction", Actions: getSet,
+			About: "An Antigravity task agent needs at least this much context before automatic compaction. The default is 200,000 tokens. " +
+				"Antigravity assistant chats use assistant.idle_auto_compact_tokens instead",
+			Value: "a whole number from 10000 to 10000000"},
+			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.agyIdleAutoCompactTokens(ctx)), nil },
+			set: s.setAgyIdleAutoCompactTokens},
 		{Setting: Setting{Key: "assistant.idle_release_minutes", Title: "Main chat stays loaded when idle", Actions: getSet,
 			About: "how long the main chat's process stays loaded after its last activity before it is let go (it resumes on the " +
 				"next message); 20 minutes by default. Just before, it is compacted when its context is large (assistant.idle_auto_compact_tokens " +
@@ -175,24 +410,66 @@ func (s *Service) allOwnSettings() []ownSetting {
 			Value: "sandbox or prompt"},
 			get: func(ctx context.Context) (string, error) { return readonlyModeOf(s.settings(ctx)), nil },
 			set: s.setReadonlyMode},
+		{Setting: Setting{Key: orchestrationPolicyKey, Title: "Task orchestration policy", Actions: getSet,
+			About: "guided (the default) keeps step-by-step workflow instructions and strict ceremony checks. " +
+				"model_led keeps all safety, ownership, delivery-gate, and anti-runaway guardrails while replacing " +
+				"tactical workflow scripts with concise principles, softening non-safety ceremony refusals into advisories, " +
+				"and surfacing unstarted backlog after task closeout. Switch back to guided to restore the default",
+			Value: "guided or model_led"},
+			get: func(ctx context.Context) (string, error) { return orchestrationPolicyOf(s.settings(ctx)), nil },
+			set: s.setOrchestrationPolicy},
+		s.supervisionPromptSetting(leaderAcceptancePromptKey, "Lead acceptance guidance",
+			"how direction leads divide verification work in guided supervision; acceptance and delivery requirements still apply",
+			"assistant-settings_tool.effect_leader_acceptance_prompt", getSet,
+			func(v *Settings) *string { return &v.LeaderAcceptancePrompt }),
+		s.supervisionPromptSetting(autoReviewFocusPromptKey, "Automatic code review focus",
+			"what automatic code reviewers should pay extra attention to when reviewing the task's changes",
+			"assistant-settings_tool.effect_auto_review_focus_prompt", getSet,
+			func(v *Settings) *string { return &v.AutoReviewFocusPrompt }),
+		{Setting: Setting{Key: maxReworkRoundsKey, Title: "Maximum rework rounds", Actions: getSet,
+			About: "how many consecutive stalled or low-ROI rework rounds a task may take before escalating to needs_user, " +
+				"and the round at which model_led begins adding rework ROI reminders. 2 by default; always capped at 10 (the " +
+				"hard overall rework safety valve). Applies to subsequent task reviews",
+			Value: "a whole number from 1 to 10"},
+			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.maxReworkRounds(ctx)), nil },
+			set: s.setMaxReworkRounds},
 		{Setting: Setting{Key: "assistant.task_workspace_preference", Title: "Task workspace preference", Actions: getSet,
 			About: "prefer-existing (default) reuses a free task directory. prefer-new isolates writable Git tasks. Read-only tasks use their original directory. Busy Git directories use a new workspace. Explicit choices take precedence. New workspaces follow naming rules on supported computers",
 			Value: "prefer-existing or prefer-new"},
 			get: func(ctx context.Context) (string, error) { return s.taskWorkspacePreference(ctx), nil },
 			set: s.setTaskWorkspacePreference},
-		{Setting: Setting{Key: "assistant.recording_days", Title: "录音在知识库里保留", Actions: getSet,
-			About: "how many days the phone's and watch's recording transcripts stay in the knowledge base (kind recordings); older " +
-				"transcripts are deleted from it, and the phone deletes its local recordings too (audio and text). " +
-				"Meeting minutes follow assistant.minutes_days instead. 14 by default",
-			Value: "a whole number of days, 1–365"},
-			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.recordingDays(ctx)), nil },
-			set: s.setRecordingDays},
-		{Setting: Setting{Key: "assistant.minutes_days", Title: "Keep meeting minutes", Actions: getSet,
-			About: "how many days a meeting recording's minutes stay in the knowledge base. Past assistant.recording_days its " +
-				"transcript, summary and live log are deleted and only the minutes (and the recording's metadata) stay, still " +
-				"searchable and readable with kb_get, until this many days after the meeting; then the rest goes too. Never " +
-				"fewer than assistant.recording_days for finite windows. 0 (or forever) keeps minutes until the user deletes them, " +
+		{Setting: Setting{Key: "assistant.recording_audio_days", Title: "Keep recording audio", Actions: getSet,
+			About: "how many days recording audio is kept: the phone and watch delete their local recordings (audio and their " +
+				"copy of the text) older than this; the hub keeps no meeting audio past its minutes. 14 by default. " +
+				"The text in the knowledge base follows assistant.recording_text_days",
+			Value: "0 or forever, or a whole number of days, 1–3650"},
+			get: func(ctx context.Context) (string, error) {
+				return minutesDaysLabel(s.lang(ctx), s.recordingAudioDays(ctx)), nil
+			},
+			set: s.setRecordingAudioDays},
+		{Setting: Setting{Key: "assistant.recording_text_days", Title: "Keep recording text", Actions: getSet,
+			About: "how many days a recording's text stays in the knowledge base (kind recordings): its transcript, summary and " +
+				"live log, whether a phone, a watch or an extension wrote it (meeting notes, imported transcripts). Past it the " +
+				"text is deleted; minutes follow assistant.minutes_days. 0 (or forever) keeps it until the user deletes it, " +
 				"which is the default",
+			Value: "0 or forever, or a whole number of days, 1–3650"},
+			get: func(ctx context.Context) (string, error) {
+				return minutesDaysLabel(s.lang(ctx), s.recordingTextDays(ctx)), nil
+			},
+			set: s.setRecordingTextDays},
+		{Setting: Setting{Key: "assistant.recording_days", Title: "Keep recording audio (old name)", Actions: getSet,
+			About: "old name of assistant.recording_audio_days, kept for compatibility: reads and sets the same value",
+			Value: "0 or forever, or a whole number of days, 1–3650"},
+			get: func(ctx context.Context) (string, error) {
+				return minutesDaysLabel(s.lang(ctx), s.recordingAudioDays(ctx)), nil
+			},
+			set: s.setRecordingAudioDays},
+		{Setting: Setting{Key: "assistant.minutes_days", Title: "Keep meeting minutes", Actions: getSet,
+			About: "how many days a meeting recording's minutes stay in the knowledge base. Past a finite " +
+				"assistant.recording_text_days its transcript, summary and live log are deleted and only the minutes (and the " +
+				"recording's metadata) stay, still searchable and readable with kb_get, until this many days after the meeting; " +
+				"then the rest goes too. Never fewer than assistant.recording_text_days (forever while the text is kept " +
+				"forever). 0 (or forever) keeps minutes until the user deletes them, which is the default",
 			Value: "0 or forever, or a whole number of days, 1–3650"},
 			get: func(ctx context.Context) (string, error) {
 				return minutesDaysLabel(s.lang(ctx), s.minutesDays(ctx)), nil
@@ -220,12 +497,13 @@ func (s *Service) allOwnSettings() []ownSetting {
 				return fmt.Sprint(s.settings(ctx).foldRoutineRelayReplies()), nil
 			},
 			set: s.setFoldRoutineRelayReplies},
-		{Setting: Setting{Key: "assistant.main_compact_window", Title: "Main chat compaction window", Actions: getSet,
-			About: "400000 (the default): the main conversation is compacted at about this many tokens (and sent /compact when " +
-				"idle at 75% of it) instead of its model's whole window, when it runs on a launcher Persona manages that declares " +
-				"a larger one; fewer tokens re-read every turn and rewritten after a long pause, while early details stay in the " +
-				"task ledger and the old conversation. 0: the launcher's window, as for every other conversation and Agent. " +
-				"Applies from the main conversation's next message while it is idle",
+		{Setting: Setting{Key: "assistant.main_compact_window", Title: "Compaction window for the main chat and leader conversations", Actions: getSet,
+			About: "400000 (the default): the main conversation and each leader conversation (a direction's lead, " +
+				"assistant.leaders) are compacted at about this many tokens (and sent /compact when idle at 75% of it) instead " +
+				"of their model's whole window, when they run on a launcher Persona manages that declares a larger one; fewer " +
+				"tokens re-read every turn and rewritten after a long pause, while early details stay in the task ledger and the " +
+				"old conversation. 0: the launcher's window, as for every other conversation and Agent. Applies from each one's " +
+				"next message while it is idle",
 			Value: "0, or a whole number of tokens, 100000–10000000"},
 			get: func(ctx context.Context) (string, error) {
 				return fmt.Sprint(mainCompactWindowOf(s.settings(ctx))), nil
@@ -289,6 +567,13 @@ func (s *Service) allOwnSettings() []ownSetting {
 			get: s.moduleSettingGet("assistant.briefing_waits"),
 			set: s.moduleSettingSet("assistant.briefing_waits", "change_briefing_waits",
 				"assistant.briefing_waits updated; the next briefing's deterministic wait lists use it.")},
+		{Setting: Setting{Key: weeklyReviewSettingKey, Title: "Weekly review", Actions: getSet,
+			About: "whether Persona prepares a review of the owner's last seven days on its own each week, on which weekday and at " +
+				"what local time, and which sources it may read; a review asked for by hand is prepared either way",
+			Value: "the whole object {enabled, weekday 1 (Monday)–7 (Sunday), time \"HH:MM\", sources {todos, assistant}}; null restores the defaults (off, Friday 17:00, every source)"},
+			get: s.moduleSettingGet(weeklyReviewSettingKey),
+			set: s.moduleSettingSet(weeklyReviewSettingKey, "change_weekly_review",
+				weeklyReviewSettingKey+" updated; the next weekly review follows it.")},
 		{Setting: Setting{Key: "assistant.interject_background", Title: "Move running work to the background when I interject", Actions: getSet,
 			About: "off (the default): a message the user sends while a Claude conversation is still answering waits until the command " +
 				"or subagent running in the foreground ends; on: that work moves to the background (it goes on and reports when done) " +
@@ -340,6 +625,15 @@ func (s *Service) allOwnSettings() []ownSetting {
 			Value: "true or false"},
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.taskLessons(ctx)), nil },
 			set: s.setTaskLessons},
+		{Setting: Setting{Key: "assistant.memory_dreaming", Title: "Consolidate preferences into memory", Actions: getSet,
+			About: "off (the default, or follows manager.json's assistant.memory_dreaming until changed here): nothing runs in the background. " +
+				"on: while the main chat on a personal computer is idle, a background pass (at most once a day, using the Information processing model) " +
+				"summarizes durable preferences and explicit corrections from recent user messages into an editable dreaming.md note in Memory, " +
+				"excluding Health, other chats, tool output, and automated messages. Turning off stops future passes while keeping existing notes. " +
+				"Applies from the next idle check",
+			Value: "true or false"},
+			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.memoryDreaming(ctx)), nil },
+			set: s.setMemoryDreaming},
 		{Setting: Setting{Key: "assistant.close_ended_terminals", Title: "Close an Agent's terminal when it ends", Actions: getSet,
 			About: "off (the default): an Agent's terminal tab stays open after it stops, with the shell it ran in, until the user " +
 				"closes it. on: when an Agent Persona started ends, Persona closes the tab it opened for it, the way Archive and " +
@@ -352,6 +646,17 @@ func (s *Service) allOwnSettings() []ownSetting {
 			Value: "true or false"},
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.closeEndedTerminals(ctx)), nil },
 			set: s.setCloseEndedTerminals},
+		{Setting: Setting{Key: "assistant.agent_cards_to_owner", Title: "Agents' cards come straight to me", Actions: getSet,
+			About: "off (the default): a question, tool permission, plan or terminal dialog an Agent raises goes to a supervising " +
+				"conversation first: its task's supervisor (the main conversation, a direction's lead or a task leader), or the " +
+				"main conversation as a reviewer for an Agent on no task, and reaches the user only when that conversation passes " +
+				"it up or does not handle it in time. on: every such card of an ordinary Agent goes to the user at once, pushed as " +
+				"any card is; cards a supervisor holds when it is turned on are handed over too. Unchanged either way: the " +
+				"assistant's own conversations' internal cards keep their reviewer, and owner-only cards always reach the user. " +
+				"Applies to the next card",
+			Value: "true or false"},
+			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.agentCardsToOwner(ctx)), nil },
+			set: s.setAgentCardsToOwner},
 		{Setting: Setting{Key: "assistant.inbox_signals", Title: "Tell a task's supervisor about new Inbox messages on it", Actions: getSet,
 			About: "off (the default): an Inbox message the AI twin's judge links to a task only reaches the twin's handling chat " +
 				"(and a message card once it drafts a reply). on: new messages from other people linked to a supervised task also " +
@@ -362,12 +667,30 @@ func (s *Service) allOwnSettings() []ownSetting {
 			Value: "true or false"},
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.inboxSignalsOn(ctx)), nil },
 			set: s.setInboxSignals},
+		{Setting: Setting{Key: "assistant.auto_supervision_mode", Title: "Automatic supervision messages", Actions: getSet,
+			About: "all (the default): the assistant sends every follow-up message about supervised tasks on its own (they wake the " +
+				"main conversation, a leader or the background supervisor, and each costs a model turn). outcomes: only the one-shot " +
+				"ones a supervisor has to act on, when a task finishes for review, stops unfinished, fails, its Agent reports done, " +
+				"blocked or a question, or a decision or the user's attention is needed; the routine checks while a task runs " +
+				"(stalled, no progress, estimates, review nudges, schedule checks, the parked summary, PR and Inbox side signals) " +
+				"are dropped, and those still waiting are withdrawn once. off: it sends none, queues none and schedules none, and " +
+				"what was waiting is withdrawn once. Not affected: the task ledger and states, the user's own questions and " +
+				"task_review, approval and permission cards, and the safety checks. A wider mode takes only what happens " +
+				"afterwards. Applies at once",
+			Value: "all, outcomes or off"},
+			get: func(ctx context.Context) (string, error) { return s.supervisionMode(ctx), nil },
+			set: s.setAutoSupervisionMode},
+		{Setting: Setting{Key: supervisionTriageSettingKey, Title: i18n.T(i18n.Default, "assistant-settings_tool.title_supervision_triage"), Actions: getSet,
+			About: "off (the default) sends eligible routine reminders through ordinary delivery. on asks the Sorting model " +
+				"whether each eligible reminder should wake the supervisor or wait for the morning and evening briefings. " +
+				"Applies to new decisions as soon as the owner approves the change",
+			Value: "true or false"},
+			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.supervisionTriageOn(ctx)), nil },
+			set: s.setSupervisionTriage},
 		{Setting: Setting{Key: "assistant.auto_supervision_messages", Title: "Automatic supervision messages", Actions: getSet,
-			About: "on (the default): the assistant sends its follow-up messages about supervised tasks on its own (they wake the main " +
-				"conversation, a leader or the background supervisor, and each costs a model turn). off: it sends none, queues none and " +
-				"schedules none, and what was waiting is withdrawn once. Not affected: the task ledger and states, the user's own " +
-				"questions and task_review, approval and permission cards, and the safety checks. Turning it back on takes only what " +
-				"happens afterwards. Applies at once",
+			About: "older on/off form of assistant.auto_supervision_mode: reads true unless the mode is off; true sets the mode " +
+				"to all, false to off (withdrawing what was waiting once). Prefer assistant.auto_supervision_mode (all / outcomes / " +
+				"off). Applies at once",
 			Value: "true or false"},
 			get: func(ctx context.Context) (string, error) { return fmt.Sprint(s.autoSupervisionOn(ctx)), nil },
 			set: s.setAutoSupervisionMessages},
@@ -418,15 +741,27 @@ func (s *Service) allOwnSettings() []ownSetting {
 				return fmt.Sprint(backgroundKeepsContext(s.settings(ctx))), nil
 			},
 			set: s.setBackgroundSupervisorKeepsContext},
+		{Setting: Setting{Key: "assistant.main_handoff_skips_background", Title: "A new main chat carries over only my own conversation", Actions: getSet,
+			About: "off (the default): a new main conversation (New main chat, or the idle rotation) carries over the old " +
+				"one's summary and its recent messages, whoever started each round. on: the recent messages it carries over " +
+				"are only the owner's own exchanges; the rounds the owner did not start (supervision, other conversations' " +
+				"messages, patrols, follow-ups, task notices) are left out, so the next conversation starts lighter. The " +
+				"summary is carried over either way, and nothing is deleted. Applies from the next new main conversation",
+			Value: "true or false"},
+			get: func(ctx context.Context) (string, error) {
+				return fmt.Sprint(s.settings(ctx).MainHandoffSkipsBackground), nil
+			},
+			set: s.setMainHandoffSkipsBackground},
 		{Setting: Setting{Key: "assistant.chat_reply_relay", Title: "Tell chats where it wrote as me about new replies", Actions: getSet,
 			About: "off (the default): nothing is passed on. on: after a conversation wrote into a Lark chat as the user, other " +
-				"people's new messages in that chat are told to that conversation (once, at most every 10 minutes per chat), for all " +
-				"chats, not one by one. Turning it off drops those still waiting in a conversation's queue",
+				"people's new messages in that chat are told to that conversation (once, at most every 10 minutes per chat), until " +
+				"the owner personally speaks in that chat or mutes the chat via assistant.chat_reply_relay_muted_chats. Turning it off drops those still waiting in a conversation's queue",
 			Value: "true or false"},
 			get: func(ctx context.Context) (string, error) {
 				return fmt.Sprint(chatReplyRelayOn(s.settings(ctx))), nil
 			},
 			set: s.setChatReplyRelay},
+		s.chatReplyMutedChatsSetting(),
 		{Setting: Setting{Key: "assistant.launcher", Title: "Persona 的启动器", Actions: getSet,
 			About: "which launcher (model) new Persona conversations start with by default",
 			Value: "a launcher name from this setting's get"},
@@ -446,6 +781,16 @@ func (s *Service) allOwnSettings() []ownSetting {
 			Value: "a JSON list of launcher names from this setting's get, at most 8; [] turns it off"},
 			get: s.getLimitFallbacks,
 			set: s.setLimitFallbacks},
+		{Setting: Setting{Key: "assistant.rulebooks", Title: "Managed rulebooks", Actions: getSet,
+			About: "[] (the default): none. A JSON list of managed rulebooks (docs/assistant/rulebooks.md), each {slug, title, " +
+				"description, groups, max_lines, max_bytes, snapshot_max_bytes, scope, audience {roles, project, inject_snapshot}, " +
+				"writers {roles, app_ui}, header_notice, materialize {enabled, machine_id, target_slug}}: small sets of rules " +
+				"kept as type rule entries, curated by an extension granted assistant.entries.write and read by every owner " +
+				"conversation with rulebook_read. Roles are main, leader or leader:<slug>; writers.app_ui lets the owner's own " +
+				"edits on the extension's screen be stored as theirs. Never a file path",
+			Value: "the whole JSON list, at most 16; [] turns them off"},
+			get: s.getRulebooks,
+			set: s.setRulebooks},
 		{Setting: Setting{Key: "assistant.machine_fallbacks", Title: "Backup computers when offline", Actions: getSet,
 			About: "[] (the default): automatic cross-machine failover is off; the main chat, direction leaders and default " +
 				"scheduled routines stay on their configured computer while it is offline. An ordered list of non-work computer " +
@@ -479,13 +824,14 @@ func (s *Service) allOwnSettings() []ownSetting {
 			set: s.setModelTiers},
 		{Setting: Setting{Key: admissionSettingsKey, Title: "Execution Agent admission gate", Actions: getSet,
 			About: "the lines an execution Agent's start is checked against on every computer: enabled, load_per_core, min_memory_bytes, " +
-				"max_claude_procs (and the hub machine's own hub_* lines, per-machine overrides), and the per-direction cap. " +
+				"max_claude_procs, max_swap_percent (and the hub machine's own hub_* lines, per-machine overrides), and the per-direction cap. " +
 				"direction_cap_by_direction keys are a supervisor conversation id or a direction's displayed name and win over " +
-				"direction_cap_by_project, which wins over direction_cap and the code default. launcher_groups (none by default) caps " +
+				"direction_cap_by_project, which wins over direction_cap. The global direction_cap defaults to 0 (unlimited); " +
+				"only a positive value limits one direction. launcher_groups (none by default) caps " +
 				"running tasks across launchers that share one budget, on every computer: each {name, launchers (exact launcher names), " +
 				"cap}, a launcher in one group at most; a task held by a full group stays queued until it has room. " +
 				"Get first and send the whole object",
-			Value: "the full AdmissionSettings JSON object from get; a nil pointer keeps the code default, every set line must be positive"},
+			Value: "the full AdmissionSettings JSON object from get; a nil pointer keeps the code default, direction_cap accepts 0 (unlimited) or a positive cap, every other set line must be positive"},
 			get: s.getAdmission,
 			set: s.setAdmission},
 		// Dashboards (#15017, pages_tool.go): read only. The owner turns it on in Settings › Assistant; a change from
@@ -521,9 +867,35 @@ func (s *Service) allOwnSettings() []ownSetting {
 				return fmt.Sprint(s.settings(ctx).todosV2FoldChildrenOn()), nil
 			},
 			set: s.setTodosV2FoldChildren},
+		{Setting: Setting{Key: todosV2QuietHoursSettingKey, Title: "Quiet hours for routine notifications (todos_v2)", Actions: getSet,
+			About: "optional 24-hour local-time quiet window (HH:MM-HH:MM, e.g. 22:00-08:00 or 13:00-15:00) under todos_v2=true during which routine non-card, non-P0, non-notify_user pushes downgrade to LevelP2; empty string disables quiet hours (default); P0, cards, approvals, and notify_user are never muted; no effect when todos_v2 is off",
+			Value: `"" (off) or "HH:MM-HH:MM"`},
+			get: func(ctx context.Context) (string, error) {
+				return s.settings(ctx).todosV2QuietHours(), nil
+			},
+			set: s.setTodosV2QuietHours},
+		{Setting: Setting{Key: todosV2DigestWindowMinutesSettingKey, Title: "Routine notification digest window in minutes (todos_v2)", Actions: getSet,
+			About: "optional burst-coalescing window in minutes under todos_v2=true: 0 (off, default), 30, 60, or 120; follow-up routine non-card, non-P0, non-notify_user pushes for the same session/direction within the window downgrade to LevelP2; P0, cards, approvals, and notify_user are never muted; no effect when todos_v2 is off",
+			Value: "0, 30, 60 or 120"},
+			get: func(ctx context.Context) (string, error) {
+				return fmt.Sprint(s.settings(ctx).todosV2DigestWindowMinutes()), nil
+			},
+			set: s.setTodosV2DigestWindowMinutes},
+		{Setting: Setting{Key: memoryExtensionStandingSettingKey, Title: i18n.T(i18n.Default, "assistant-settings_tool.title_memory_extension_standing_bytes"), Actions: getSet,
+			About: "how many bytes of the memory extension's standing (always-in-context) entries each conversation's standing context carries: " +
+				"4096 (4 KB, the default), 8192 (8 KB) or 16384 (16 KB), in bytes of entry text; no other value is accepted. " +
+				"It is the budget when the extension states none, and the most it may state when above 8192 (an extension's own " +
+				"stated budget up to 8192 holds as before). Past it the most important entries are kept and the rest left out whole. " +
+				"Applies from the next message, no restart; a larger choice adds up to that many bytes to every main-conversation snapshot",
+			Value: "4096, 8192 or 16384 (bytes)"},
+			get: func(ctx context.Context) (string, error) {
+				return fmt.Sprint(s.settings(ctx).memoryExtensionStandingBytes()), nil
+			},
+			set: s.setMemoryExtensionStandingBytes},
 		s.trustSetting(),
 		s.urgentRulesSetting(), // urgent_call_rules.go
 	}
+	return append(settings, s.idleAutoRotateSettings(getSet)...)
 }
 
 func (s *Service) managedOwnSettings(ctx context.Context) []ownSetting {
@@ -578,6 +950,7 @@ func (s *Service) toolPersonaSettings(ctx context.Context, call ToolCall, args j
 	if err := s.checkPersonaSettingLocation(ctx, call, a); err != nil {
 		return fail(err)
 	}
+	ctx = withSettingCardContext(ctx, a.Reason, a.UserQuote)
 	own := s.managedOwnSettings(ctx)
 	if a.Action == "" || a.Action == "list" {
 		text, err := s.listSettings(ctx, own)
@@ -676,8 +1049,20 @@ func (s *Service) ownSettingActionExact(ctx context.Context, call ToolCall, o ow
 	}
 	l := s.lang(ctx)
 	proposal := change.card(l)
+	expectedDigest := change.effectiveDigest(o.Key, action, proposal)
+	sensitive := isSensitiveSettingKey(o.Key) || (change.preview != nil && change.preview.redacted)
+	title := o.Title
+	if o.cardTitle != nil {
+		title = o.cardTitle(l)
+	} else if k, ok := settingTitles[o.Key]; ok {
+		title = i18n.T(l, "assistant-settings_tool."+k)
+	}
+	cardSummary := proposal
+	if sensitive {
+		cardSummary = redactSensitiveSummary(title, action)
+	}
 	if execution != nil {
-		if change.apply == nil || !ownerChangeMatches(change, proposal, execution.Item) {
+		if change.apply == nil || !ownerChangeMatches(change, cardSummary, expectedDigest, execution.Item) {
 			return s.finishOwnerBuiltin(ctx, *execution, "", fmt.Errorf("the setting changed after the batch card was shown: %w", approvalops.ErrStale))
 		}
 		text, runErr := change.apply(ctx)
@@ -686,47 +1071,71 @@ func (s *Service) ownSettingActionExact(ctx context.Context, call ToolCall, o ow
 	if change.apply == nil {
 		return change.summary, nil // nothing to change
 	}
-	title := o.Title
-	if o.cardTitle != nil {
-		title = o.cardTitle(l)
-	} else if k, ok := settingTitles[o.Key]; ok {
-		title = i18n.T(l, "assistant-settings_tool."+k)
-	}
-	shown, _ := json.Marshal(map[string]string{"setting": title, "action": action})
-	now := time.Now().UTC()
-	if action == "set" && s.hello(ctx).Assistant.AutoApproveReversibleSettings && reversibleSettingAutoApproved(o.Key) && change.reversible != nil {
-		return s.applyAutomaticReversibleSetting(ctx, call, o.Key, proposal, change.reversible)
-	}
 	toolName := o.toolName
 	if toolName == "" {
 		toolName = "persona_settings"
 	}
-	outcome, err := s.waitPreparedCard(ctx, proto.Interaction{ID: "ix_" + randomHex(6), MachineID: call.MachineID, SessionID: call.SessionID,
-		Kind: proto.IxPermission, ToolName: toolName, Summary: proposal, ToolInput: shown, SessionTitle: "Persona",
-		CreatedAt: now, ExpiresAt: now.Add(settingCardWait)}, approvalops.Operation{
-		Replacement: call.MachineID + "\x00" + call.SessionID + "\x00setting\x00" + o.Key,
-		Denied:      "The user declined the change: nothing changed.",
-		Unanswered:  prompts.RenderSettingUnanswered(),
+	shown := settingCardToolInput(toolName, o.Key, title, action, value, change.preview, sensitive)
+	now := time.Now().UTC()
+	if action == "set" && s.hello(ctx).Assistant.AutoApproveReversibleSettings && reversibleSettingAutoApproved(o.Key) && change.reversible != nil {
+		return s.applyAutomaticReversibleSetting(ctx, call, o.Key, cardSummary, change.reversible)
+	}
+	class := change.decisionClass
+	if !class.Valid() {
+		class = proto.SettingDecisionClass(o.Key, action, false)
+	}
+	card := proto.Interaction{ID: "ix_" + randomHex(6), MachineID: call.MachineID, SessionID: call.SessionID,
+		Kind: proto.IxPermission, ToolName: toolName, Summary: cardSummary + settingCardContextText(ctx, l, title, o.Key, class, sensitive),
+		ToolInput: shown, SessionTitle: "Persona",
+		DecisionClass: class, CreatedAt: now, ExpiresAt: now.Add(settingCardWait)}
+	replacement := call.MachineID + "\x00" + call.SessionID + "\x00setting\x00" + o.Key
+	deniedText := "The user declined the change: nothing changed."
+	unansweredText := prompts.RenderSettingUnanswered()
+	op := approvalops.Operation{
+		Replacement: replacement,
+		Denied:      deniedText,
+		Unanswered:  unansweredText,
+		Durable:     s.buildAssistantSettingDurable(call, toolName, action, o.Key, value, l, proposal, expectedDigest, sensitive, change.applyChecksProposal, card, replacement, deniedText, unansweredText),
 		Apply: func(ctx context.Context, _ proto.Resolution) (string, error) {
 			if change.applyChecksProposal {
 				// This apply already re-reads and compares the approved revision
 				// under its state lock; do not rebase it onto a newer revision.
 				return change.apply(ctx)
 			}
-			// Rebuild from current state: only the exact visible proposal the owner
-			// approved may execute, and the freshly validated operation is used.
+			// Rebuild from current state: only the exact complete proposal the owner
+			// approved may execute, checked against both visible summary and full-content digest.
 			fresh, err := s.prepareOwnSettingAction(ctx, o, action, value)
 			if err != nil {
 				// The setter only rebuilds and validates a fresh operation here;
 				// fresh.apply below is the first possible side effect.
 				return "", fmt.Errorf("%w: validate the approved operation against current state: %v", approvalops.ErrNotApplied, err)
 			}
-			if fresh == nil || fresh.apply == nil || fresh.card(l) != proposal {
+			if fresh == nil || fresh.apply == nil {
+				return "", approvalops.ErrStale
+			}
+			freshProposal := fresh.card(l)
+			if freshProposal != proposal || fresh.effectiveDigest(o.Key, action, freshProposal) != expectedDigest {
 				return "", approvalops.ErrStale
 			}
 			return fresh.apply(ctx)
 		},
-	})
+	}
+	if call.MachineID == "" && call.SessionID == "" {
+		// Settings-page approvals have no conversation to receive questions.
+		answer, err := s.ask(ctx, card)
+		if err != nil {
+			return "", err
+		}
+		switch {
+		case answer.UserAllowed():
+			return op.Apply(ctx, answer)
+		case answer.UserDenied():
+			return op.Denied, nil
+		default:
+			return op.Unanswered, nil
+		}
+	}
+	outcome, err := s.waitPreparedCard(ctx, card, op)
 	return outcome.Text, err
 }
 
@@ -762,7 +1171,7 @@ func (s *Service) applyAutomaticReversibleSetting(ctx context.Context, call Tool
 	ix := proto.Interaction{ID: "ix_" + randomHex(6), MachineID: call.MachineID, SessionID: call.SessionID,
 		Kind: proto.IxPermission, ToolName: "persona_settings", SessionTitle: "Persona", CreatedAt: now, ToolInput: audit,
 		Private: s.justMeNow(call.MachineID, call.SessionID), Summary: proposal}
-	if err := writer.InsertResolvedInteraction(ctx, ix, resolution); err != nil {
+	if err := writer.InsertResolvedInteraction(db.WithEndedBy(ctx, db.EndedByAssistant), ix, resolution); err != nil {
 		return "", fmt.Errorf("%w: write the reversible-setting history record: %v", approvalops.ErrNotApplied, err)
 	}
 	_, saveErr := s.updateSettingsChecked(ctx, func(v *Settings) error {
@@ -797,22 +1206,30 @@ func orNone(s string) string {
 
 // settingTitles are the settings' titles for the card the user approves on, in this file's namespace (Title stays
 // what the assistant reads).
-var settingTitles = map[string]string{modulesKey: "title_modules", standingAuthorizationsKey: "title_standing_authorizations", "assistant.notes": "title_notes", "assistant.main_tasks_quiet": "title_main_tasks_quiet",
+var settingTitles = map[string]string{modulesKey: "title_modules", standingAuthorizationsKey: "title_standing_authorizations", "assistant.notes": "title_notes", "assistant.main_tasks_quiet": "title_main_tasks_quiet", "assistant.supervised_tasks_quiet_unread": "title_supervised_tasks_quiet_unread",
 	"assistant.idle_auto_compact": "title_idle_auto_compact", "assistant.idle_auto_compact_minutes": "title_idle_auto_compact_minutes", "assistant.idle_auto_compact_tokens": "title_idle_auto_compact_tokens",
+	"assistant.main_auto_compact_tokens": "title_main_auto_compact_tokens",
+	"assistant.agy_idle_auto_compact":    "title_agy_idle_auto_compact", "assistant.agy_idle_auto_compact_minutes": "title_agy_idle_auto_compact_minutes", "assistant.agy_idle_auto_compact_tokens": "title_agy_idle_auto_compact_tokens",
 	"assistant.idle_release_minutes":      "title_idle_release_minutes",
 	readonlyModeKey:                       "title_readonly_mode",
+	orchestrationPolicyKey:                "title_orchestration_policy",
+	leaderAcceptancePromptKey:             "title_leader_acceptance_prompt",
+	autoReviewFocusPromptKey:              "title_auto_review_focus_prompt",
+	maxReworkRoundsKey:                    "title_max_rework_rounds",
 	"assistant.task_workspace_preference": "title_task_workspace_preference",
-	"assistant.start_requested_tasks":     "title_start_requested_tasks", "assistant.launcher": "title_launcher", "assistant.limit_fallbacks": "title_limit_fallbacks",
+	"assistant.start_requested_tasks":     "title_start_requested_tasks", "assistant.launcher": "title_launcher", "assistant.limit_fallbacks": "title_limit_fallbacks", "assistant.rulebooks": "title_rulebooks",
 	"assistant.machine_fallbacks": "title_machine_fallbacks", "assistant.machine_fallback_minutes": "title_machine_fallback_minutes",
-	"assistant.recording_days": "title_recording_days", "assistant.delivery_gate": "title_delivery_gate", "assistant.done_needs_delivery": "title_done_needs_delivery",
-	"assistant.review_sample_percent": "title_review_sample_percent", "assistant.leaders": "title_leaders", "assistant.briefing_waits": "title_briefing_waits", "assistant.background_supervisor_keeps_context": "title_background_supervisor_keeps_context", "assistant.chat_reply_relay": "title_chat_reply_relay",
-	"assistant.interject_background": "title_interject_background", "assistant.claude_interactive": "title_claude_interactive", "assistant.agent_tasks": "title_agent_tasks", "assistant.task_lessons": "title_task_lessons", "assistant.close_ended_terminals": "title_close_ended_terminals", "assistant.inbox_signals": "title_inbox_signals", "assistant.auto_supervision_messages": "title_auto_supervision_messages", "inbox.todo_forward.enabled": "title_inbox_todo_forward", "assistant.pr_events_route_to_agent": "title_pr_events_route_to_agent", "assistant.main_supervises_own_tasks": "title_main_supervises_own_tasks", "assistant.supervision_batch_minutes": "title_supervision_batch_minutes", modelProfileBindingsKey: "title_model_bindings", "model_profiles.tiers": "title_model_tiers",
+	"assistant.recording_days": "title_recording_days", "assistant.recording_audio_days": "title_recording_audio_days", "assistant.recording_text_days": "title_recording_text_days", "assistant.delivery_gate": "title_delivery_gate", "assistant.done_needs_delivery": "title_done_needs_delivery",
+	"assistant.review_sample_percent": "title_review_sample_percent", "assistant.leaders": "title_leaders", "assistant.briefing_waits": "title_briefing_waits", "assistant.background_supervisor_keeps_context": "title_background_supervisor_keeps_context", "assistant.main_handoff_skips_background": "title_main_handoff_skips_background", "assistant.chat_reply_relay": "title_chat_reply_relay", chatReplyMutedChatsKey: "title_chat_reply_relay_muted_chats",
+	"assistant.interject_background": "title_interject_background", "assistant.claude_interactive": "title_claude_interactive", "assistant.agent_tasks": "title_agent_tasks", "assistant.task_lessons": "title_task_lessons", "assistant.memory_dreaming": "title_memory_dreaming", "assistant.close_ended_terminals": "title_close_ended_terminals", "assistant.agent_cards_to_owner": "title_agent_cards_to_owner", "assistant.inbox_signals": "title_inbox_signals", "assistant.auto_supervision_messages": "title_auto_supervision_messages", "assistant.auto_supervision_mode": "title_auto_supervision_mode", "inbox.todo_forward.enabled": "title_inbox_todo_forward", "assistant.pr_events_route_to_agent": "title_pr_events_route_to_agent", "assistant.main_supervises_own_tasks": "title_main_supervises_own_tasks", "assistant.supervision_batch_minutes": "title_supervision_batch_minutes", modelProfileBindingsKey: "title_model_bindings", "model_profiles.tiers": "title_model_tiers",
+	supervisionTriageSettingKey:               "title_supervision_triage",
 	"assistant.load_all_tools":                "title_load_all_tools",
 	"assistant.meeting_transcription_default": "title_meeting_transcription_default",
 	"assistant.meeting_attendance_default":    "title_meeting_attendance_default", "assistant.minutes_days": "title_minutes_days",
 	"assistant.kb_topics": "title_kb_topics", "assistant.main_background_folded": "title_main_background_folded",
 	"assistant.fold_routine_relay_replies": "title_fold_routine_relay_replies",
 	"assistant.main_compact_window":        "title_main_compact_window",
+	memoryExtensionStandingSettingKey:      "title_memory_extension_standing_bytes",
 	"assistant.recent_task_chats":          "title_recent_task_chats", admissionSettingsKey: "title_admission", trustSetting: "title_task_trust",
 	dashboardsSettingKey: "title_dashboards"}
 
@@ -821,11 +1238,18 @@ var settingTitles = map[string]string{modulesKey: "title_modules", standingAutho
 const dashboardsSettingKey = "assistant.dashboards"
 
 const (
-	todosV2AutoSeenSettingKey         = "assistant.todos_v2_auto_seen"
-	todosV2PendingReviewSLASettingKey = "assistant.todos_v2_pending_review_sla_hours"
-	todosV2CanWaitSLASettingKey       = "assistant.todos_v2_can_wait_sla_hours"
-	todosV2FoldChildrenSettingKey     = "assistant.todos_v2_fold_children"
+	todosV2AutoSeenSettingKey            = "assistant.todos_v2_auto_seen"
+	todosV2PendingReviewSLASettingKey    = "assistant.todos_v2_pending_review_sla_hours"
+	todosV2CanWaitSLASettingKey          = "assistant.todos_v2_can_wait_sla_hours"
+	todosV2FoldChildrenSettingKey        = "assistant.todos_v2_fold_children"
+	todosV2QuietHoursSettingKey          = "assistant.todos_v2_quiet_hours"
+	todosV2DigestWindowMinutesSettingKey = "assistant.todos_v2_digest_window_minutes"
+	memoryExtensionStandingSettingKey    = "assistant.memory_extension_standing_bytes"
 )
+
+// memoryExtensionStandingBytesInvalid is the refusal of a standing budget that is not one of
+// memoryExtensionStandingOptions, from PUT /api/v1/assistant and persona_settings alike.
+const memoryExtensionStandingBytesInvalid = "memory_extension_standing_bytes must be 4096, 8192 or 16384 (bytes: 4 KB, 8 KB or 16 KB)"
 
 // clipped is a value as the card shows it, in l.
 func clipped(l i18n.Lang, s string) string {
@@ -843,7 +1267,7 @@ func (s *Service) setIdleAutoCompact(ctx context.Context, raw json.RawMessage) (
 	return s.setBoolSetting(ctx, raw, s.idleAutoCompact, i18n.T(s.lang(ctx), "assistant-settings_tool.idle_auto_compact_unchanged"), func(l i18n.Lang, before, after string) string {
 		return i18n.T(l, "assistant-settings_tool.change_idle_auto_compact", i18n.Args{"before": before, "after": after})
 	}, func(v *Settings) **bool { return &v.IdleAutoCompact },
-		"Idle compaction setting saved (%v); applies from the next unattended message.")
+		"Idle compaction setting saved (%v).")
 }
 
 func (s *Service) setIdleAutoCompactMinutes(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
@@ -883,13 +1307,120 @@ func (s *Service) setIdleAutoCompactTokens(ctx context.Context, raw json.RawMess
 		return nil, errors.New("no database on this hub")
 	}
 	return &ownChange{cardText: func(l i18n.Lang) string {
-		return i18n.T(l, "assistant-settings_tool.change_idle_auto_compact_tokens", i18n.Args{"before": before, "after": value})
+		return i18n.T(l, "assistant-settings_tool.change_idle_auto_compact_tokens", i18n.Args{"before": i18n.TokenCount(int64(before)), "after": i18n.TokenCount(int64(value))})
 	}, apply: func(ctx context.Context) (string, error) {
 		if _, err := s.updateSettings(ctx, func(v *Settings) error { v.IdleAutoCompactTokens = &value; return nil }); err != nil {
 			return "", err
 		}
 		s.settingsChanged(ctx)
 		return i18n.T(s.lang(ctx), "assistant-settings_tool.idle_auto_compact_saved"), nil
+	}}, nil
+}
+
+func (s *Service) setMainAutoCompactTokens(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	var n *int
+	if err := json.Unmarshal(raw, &n); err != nil || n == nil || !validMainAutoCompactTokens(*n) {
+		return nil, i18n.Err("assistant-settings_tool.bad_main_auto_compact_tokens")
+	}
+	value := *n
+	before := s.mainAutoCompactTokens(ctx)
+	if value == before {
+		return &ownChange{summary: i18n.T(s.lang(ctx), "assistant-settings_tool.main_auto_compact_tokens_unchanged")}, nil
+	}
+	if s.store() == nil {
+		return nil, errors.New("no database on this hub")
+	}
+	label := func(l i18n.Lang, v int) string {
+		if v == 0 {
+			return i18n.T(l, "assistant-settings_tool.main_auto_compact_tokens_default")
+		}
+		return i18n.T(l, "assistant-settings_tool.main_auto_compact_tokens_value", i18n.Args{"tokens": i18n.TokenCount(int64(v))})
+	}
+	return &ownChange{cardText: func(l i18n.Lang) string {
+		return i18n.T(l, "assistant-settings_tool.change_main_auto_compact_tokens", i18n.Args{"before": label(l, before), "after": label(l, value)})
+	}, apply: func(ctx context.Context) (string, error) {
+		if _, err := s.updateSettings(ctx, func(v *Settings) error {
+			if value == 0 {
+				v.MainAutoCompactTokens = nil
+			} else {
+				v.MainAutoCompactTokens = &value
+			}
+			return nil
+		}); err != nil {
+			return "", err
+		}
+		s.settingsChanged(ctx)
+		return i18n.T(s.lang(ctx), "assistant-settings_tool.main_auto_compact_tokens_saved"), nil
+	}}, nil
+}
+
+func (s *Service) setAgyIdleAutoCompact(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	var value *bool
+	if err := json.Unmarshal(raw, &value); err != nil || value == nil {
+		return nil, i18n.Err("assistant-settings_tool.bad_agy_idle_auto_compact")
+	}
+	before := s.agyIdleAutoCompact(ctx)
+	change, err := s.setBoolSetting(ctx, raw, s.agyIdleAutoCompact, i18n.T(s.lang(ctx), "assistant-settings_tool.agy_idle_auto_compact_unchanged"), func(l i18n.Lang, before, after string) string {
+		return i18n.T(l, "assistant-settings_tool.change_agy_idle_auto_compact", i18n.Args{"before": before, "after": after})
+	}, func(v *Settings) **bool { return &v.AgyIdleAutoCompact },
+		"Antigravity idle compaction setting saved (%v).")
+	if err == nil && change != nil && change.apply != nil {
+		orig := change.apply
+		after := *value
+		change.apply = func(ctx context.Context) (string, error) {
+			out, aerr := orig(ctx)
+			if aerr == nil && before != after {
+				s.logf("assistant: agy_idle_auto_compact changed: %v -> %v (via persona_settings)", before, after)
+			}
+			return out, aerr
+		}
+	}
+	return change, err
+}
+
+func (s *Service) setAgyIdleAutoCompactMinutes(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	var value int
+	if err := json.Unmarshal(raw, &value); err != nil || !assistantwire.AgyIdleMinutesValid(value) {
+		return nil, i18n.Err("assistant-settings_tool.bad_agy_idle_auto_compact_minutes")
+	}
+	before := s.agyIdleAutoCompactMinutes(ctx)
+	if value == before {
+		return &ownChange{summary: i18n.T(s.lang(ctx), "assistant-settings_tool.agy_idle_auto_compact_unchanged")}, nil
+	}
+	if s.store() == nil {
+		return nil, errors.New("no database on this hub")
+	}
+	return &ownChange{cardText: func(l i18n.Lang) string {
+		return i18n.T(l, "assistant-settings_tool.change_agy_idle_auto_compact_minutes", i18n.Args{"before": before, "after": value})
+	}, apply: func(ctx context.Context) (string, error) {
+		if _, err := s.updateSettings(ctx, func(v *Settings) error { v.AgyIdleAutoCompactMinutes = &value; return nil }); err != nil {
+			return "", err
+		}
+		s.settingsChanged(ctx)
+		return i18n.T(s.lang(ctx), "assistant-settings_tool.agy_idle_auto_compact_saved"), nil
+	}}, nil
+}
+
+func (s *Service) setAgyIdleAutoCompactTokens(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
+	var value int
+	if err := json.Unmarshal(raw, &value); err != nil || !assistantwire.AgyIdleTokensValid(value) {
+		return nil, i18n.Err("assistant-settings_tool.bad_agy_idle_auto_compact_tokens")
+	}
+	before := s.agyIdleAutoCompactTokens(ctx)
+	if value == before {
+		return &ownChange{summary: i18n.T(s.lang(ctx), "assistant-settings_tool.agy_idle_auto_compact_unchanged")}, nil
+	}
+	if s.store() == nil {
+		return nil, errors.New("no database on this hub")
+	}
+	return &ownChange{cardText: func(l i18n.Lang) string {
+		return i18n.T(l, "assistant-settings_tool.change_agy_idle_auto_compact_tokens", i18n.Args{"before": i18n.TokenCount(int64(before)), "after": i18n.TokenCount(int64(value))})
+	}, apply: func(ctx context.Context) (string, error) {
+		if _, err := s.updateSettings(ctx, func(v *Settings) error { v.AgyIdleAutoCompactTokens = &value; return nil }); err != nil {
+			return "", err
+		}
+		s.settingsChanged(ctx)
+		return i18n.T(s.lang(ctx), "assistant-settings_tool.agy_idle_auto_compact_saved"), nil
 	}}, nil
 }
 
@@ -929,11 +1460,27 @@ func (s *Service) setNotes(ctx context.Context, v json.RawMessage) (*ownChange, 
 	if s.store() == nil {
 		return nil, errors.New("no database on this hub")
 	}
-	return &ownChange{cardText: func(l i18n.Lang) string {
-		return i18n.T(l, "assistant-settings_tool.change_notes", i18n.Args{"before": clipped(l, before), "after": clipped(l, text)})
-	},
+	shownBefore, shownAfter := changedExcerpt(before, text)
+	return &ownChange{
+		preview:        &settingChangePreview{before: before, after: text},
+		proposalDigest: settingProposalDigest("assistant.notes", "set", before, text),
+		cardText: func(l i18n.Lang) string {
+			return i18n.T(l, "assistant-settings_tool.change_notes", i18n.Args{"before": clipped(l, shownBefore), "after": clipped(l, shownAfter)})
+		},
 		apply: func(ctx context.Context) (string, error) {
-			if _, err := s.updateSettings(ctx, func(v *Settings) error { v.Notes = &text; return nil }); err != nil {
+			if _, err := s.updateSettingsChecked(ctx, func(v *Settings) error {
+				v.Notes = &text
+				return nil
+			}, func(v Settings) error {
+				current := strings.TrimSpace(s.hello(ctx).OwnerNotes)
+				if v.Notes != nil {
+					current = strings.TrimSpace(*v.Notes)
+				}
+				if current != before {
+					return fmt.Errorf("%w: assistant.notes changed concurrently", approvalops.ErrStale)
+				}
+				return nil
+			}); err != nil {
 				return "", err
 			}
 			s.settingsChanged(ctx)
@@ -946,6 +1493,12 @@ func (s *Service) setNotes(ctx context.Context, v json.RawMessage) (*ownChange, 
 // card's language), field where Settings keeps it, and applied the tool's answer once it is (a format of the value).
 func (s *Service) setBoolSetting(ctx context.Context, v json.RawMessage, current func(context.Context) bool, unchanged string,
 	card func(l i18n.Lang, before, after string) string, field func(*Settings) **bool, applied string) (*ownChange, error) {
+	return s.setBoolSettingWith(ctx, v, current, unchanged, card, func(v *Settings, on bool) { *field(v) = &on }, applied)
+}
+
+// setBoolSettingWith is setBoolSetting for a setting kept some other way than a *bool (write stores on).
+func (s *Service) setBoolSettingWith(ctx context.Context, v json.RawMessage, current func(context.Context) bool, unchanged string,
+	card func(l i18n.Lang, before, after string) string, write func(v *Settings, on bool), applied string) (*ownChange, error) {
 	var on bool
 	if err := json.Unmarshal(v, &on); err != nil {
 		return nil, errors.New("value must be true or false")
@@ -960,7 +1513,7 @@ func (s *Service) setBoolSetting(ctx context.Context, v json.RawMessage, current
 	word := map[bool]string{true: "assistant-settings_tool.on", false: "assistant-settings_tool.off"}
 	return &ownChange{cardText: func(l i18n.Lang) string { return card(l, i18n.T(l, word[before]), i18n.T(l, word[on])) },
 		apply: func(ctx context.Context) (string, error) {
-			if _, err := s.updateSettings(ctx, func(v *Settings) error { *field(v) = &on; return nil }); err != nil {
+			if _, err := s.updateSettings(ctx, func(v *Settings) error { write(v, on); return nil }); err != nil {
 				return "", err
 			}
 			s.settingsChanged(ctx)
@@ -1029,6 +1582,24 @@ func (s *Service) setMainTasksQuiet(ctx context.Context, v json.RawMessage) (*ow
 		"assistant.main_tasks_quiet is %v for tasks opened from now on (existing ones keep theirs).")
 }
 
+func (s *Service) setSupervisedTasksQuietUnread(ctx context.Context, v json.RawMessage) (*ownChange, error) {
+	var value *bool
+	if err := json.Unmarshal(v, &value); err != nil || value == nil {
+		return nil, i18n.Err("assistant-settings_tool.bad_supervised_tasks_quiet_unread")
+	}
+	return s.setBoolSetting(ctx, v, s.supervisedTasksQuietUnread, i18n.T(s.lang(ctx), "assistant-settings_tool.supervised_tasks_quiet_unread_unchanged"), func(l i18n.Lang, before, after string) string {
+		return i18n.T(l, "assistant-settings_tool.change_supervised_tasks_quiet_unread", i18n.Args{"before": before, "after": after})
+	}, func(v *Settings) **bool { return &v.SupervisedTasksQuietUnread },
+		"assistant.supervised_tasks_quiet_unread is %v now.")
+}
+
+func (s *Service) setApprovalMirrorMain(ctx context.Context, v json.RawMessage) (*ownChange, error) {
+	return s.setBoolSetting(ctx, v, s.approvalMirrorMain, "assistant.approval_mirror_main is unchanged", func(l i18n.Lang, before, after string) string {
+		return i18n.T(l, "assistant-settings_tool.change_approval_mirror_main", i18n.Args{"before": before, "after": after})
+	}, func(v *Settings) **bool { return &v.ApprovalMirrorMain },
+		"assistant.approval_mirror_main is %v for new cards.")
+}
+
 func (s *Service) setStartRequestedTasks(ctx context.Context, v json.RawMessage) (*ownChange, error) {
 	return s.setBoolSetting(ctx, v, s.startRequestedTasks, "「我在对话里说过的，直接开始」没有变化", func(l i18n.Lang, before, after string) string {
 		return i18n.T(l, "assistant-settings_tool.change_start_requested_tasks", i18n.Args{"before": before, "after": after})
@@ -1089,28 +1660,58 @@ func (s *Service) setKBTopics(ctx context.Context, v json.RawMessage) (*ownChang
 		"assistant.kb_topics is %v from the knowledge base's next round on.")
 }
 
-func (s *Service) setRecordingDays(ctx context.Context, v json.RawMessage) (*ownChange, error) {
-	var days int
-	if err := json.Unmarshal(v, &days); err != nil || days < minRecordingDays || days > maxRecordingDays {
-		return nil, errors.New("value must be a whole number of days, 1–365")
+// parseRetentionDays reads a retention value of persona_settings: 0 or "forever", or 1–3650 days.
+func parseRetentionDays(v json.RawMessage) (int, bool) {
+	var word string
+	if json.Unmarshal(v, &word) == nil && strings.EqualFold(strings.TrimSpace(word), "forever") {
+		return 0, true
 	}
-	before := s.recordingDays(ctx)
+	var days int
+	if strings.TrimSpace(string(v)) == "null" || json.Unmarshal(v, &days) != nil || !recordingDaysValid(&days, false) {
+		return 0, false
+	}
+	return days, true
+}
+
+// setRecordingAudioDays changes recording_audio_days (also the old recording_days): the phone's window.
+func (s *Service) setRecordingAudioDays(ctx context.Context, v json.RawMessage) (*ownChange, error) {
+	return s.setRecordingRetention(ctx, v, s.recordingAudioDays(ctx), "assistant.recording_audio_days",
+		"change_recording_audio_days", func(v *Settings, days *int) { v.RecordingAudioDays = days },
+		"the phone deletes its own recordings older than that")
+}
+
+// setRecordingTextDays changes recording_text_days: how long the knowledge base keeps a recording's text.
+func (s *Service) setRecordingTextDays(ctx context.Context, v json.RawMessage) (*ownChange, error) {
+	return s.setRecordingRetention(ctx, v, s.recordingTextDays(ctx), "assistant.recording_text_days",
+		"change_recording_text_days", func(v *Settings, days *int) { v.RecordingTextDays = days },
+		"recording text older than that leaves the knowledge base")
+}
+
+func (s *Service) setRecordingRetention(ctx context.Context, v json.RawMessage, before int, key, card string,
+	save func(*Settings, *int), effect string) (*ownChange, error) {
+	days, ok := parseRetentionDays(v)
+	if !ok {
+		return nil, i18n.Err("assistant-profile.bad_recording_days")
+	}
 	if days == before {
-		return &ownChange{summary: "「录音在知识库里保留」没有变化"}, nil
+		return &ownChange{summary: key + " is unchanged"}, nil
 	}
 	if s.store() == nil {
 		return nil, errors.New("no database on this hub")
 	}
 	return &ownChange{cardText: func(l i18n.Lang) string {
-		return i18n.T(l, "assistant-settings_tool.change_recording_days", i18n.Args{"before": before, "after": days})
+		return i18n.T(l, "assistant-settings_tool."+card, i18n.Args{"before": minutesDaysLabel(l, before), "after": minutesDaysLabel(l, days)})
 	},
 		apply: func(ctx context.Context) (string, error) {
-			if _, err := s.updateSettings(ctx, func(v *Settings) error { v.RecordingDays = &days; return nil }); err != nil {
+			if _, err := s.updateSettings(ctx, func(v *Settings) error { save(v, &days); return nil }); err != nil {
 				return "", err
 			}
 			s.settingsChanged(ctx)
 			s.kbWake() // a shorter retention prunes now
-			return fmt.Sprintf("assistant.recording_days is %d: recordings older than that leave the knowledge base.", days), nil
+			if days == 0 {
+				return key + " is forever: nothing is deleted for its age.", nil
+			}
+			return fmt.Sprintf("%s is %d days: %s.", key, days, effect), nil
 		}}, nil
 }
 
@@ -1122,8 +1723,8 @@ func minutesDaysLabel(l i18n.Lang, days int) string {
 	return i18n.T(l, "assistant-settings_tool.minutes_days_value", i18n.Args{"days": days})
 }
 
-// setMinutesDays compares the saved setting, not its recording_days floor. A finite value below that floor is saved
-// for when recording_days becomes shorter. Unset and 0 both mean forever; the card names the effective before/after.
+// setMinutesDays compares the saved setting, not its recording_text_days floor. A finite value below that floor is
+// saved for when recording_text_days becomes shorter. Unset and 0 both mean forever; the card names the effective before/after.
 func (s *Service) setMinutesDays(ctx context.Context, v json.RawMessage) (*ownChange, error) {
 	var days int
 	var word string
@@ -1132,7 +1733,7 @@ func (s *Service) setMinutesDays(ctx context.Context, v json.RawMessage) (*ownCh
 		return nil, i18n.Err("assistant-profile.bad_minutes_days")
 	}
 	cur := s.settings(ctx)
-	saved, recording := minutesDaysSetting(cur), recordingDaysOf(cur)
+	saved, recording := minutesDaysSetting(cur), recordingTextDaysOf(cur)
 	before, after := kb.MinutesDaysFor(saved, recording), kb.MinutesDaysFor(days, recording)
 	args := func(l i18n.Lang) i18n.Args {
 		return i18n.Args{"before": minutesDaysLabel(l, before), "after": minutesDaysLabel(l, after),
@@ -1313,11 +1914,25 @@ func (s *Service) setTaskLessons(ctx context.Context, v json.RawMessage) (*ownCh
 		"assistant.task_lessons is %v from the next accepted task and the next new Agent on (lessons already learned stay on the project's page).")
 }
 
+func (s *Service) setMemoryDreaming(ctx context.Context, v json.RawMessage) (*ownChange, error) {
+	return s.setBoolSetting(ctx, v, s.memoryDreaming, "assistant.memory_dreaming is unchanged", func(l i18n.Lang, before, after string) string {
+		return i18n.T(l, "assistant-settings_tool.change_memory_dreaming", i18n.Args{"before": before, "after": after})
+	}, func(v *Settings) **bool { return &v.MemoryDreaming },
+		"assistant.memory_dreaming is %v from the next idle main-chat check on (existing memory notes stay).")
+}
+
 func (s *Service) setCloseEndedTerminals(ctx context.Context, v json.RawMessage) (*ownChange, error) {
 	return s.setBoolSetting(ctx, v, s.closeEndedTerminals, "assistant.close_ended_terminals is unchanged", func(l i18n.Lang, before, after string) string {
 		return i18n.T(l, "assistant-settings_tool.change_close_ended_terminals", i18n.Args{"before": before, "after": after})
 	}, func(v *Settings) **bool { return &v.CloseEndedTerminals },
 		"assistant.close_ended_terminals is %v for Agents that end from now on (terminals already left open stay).")
+}
+
+func (s *Service) setAgentCardsToOwner(ctx context.Context, v json.RawMessage) (*ownChange, error) {
+	return s.setBoolSetting(ctx, v, s.agentCardsToOwner, "assistant.agent_cards_to_owner is unchanged", func(l i18n.Lang, before, after string) string {
+		return i18n.T(l, "assistant-settings_tool.change_agent_cards_to_owner", i18n.Args{"before": before, "after": after})
+	}, func(v *Settings) **bool { return &v.AgentCardsToOwner },
+		"assistant.agent_cards_to_owner is %v from the next card on (cards a supervisor held are handed to the user now when it is on).")
 }
 
 func (s *Service) setInboxSignals(ctx context.Context, v json.RawMessage) (*ownChange, error) {
@@ -1327,11 +1942,55 @@ func (s *Service) setInboxSignals(ctx context.Context, v json.RawMessage) (*ownC
 		"assistant.inbox_signals is %v from the next new Inbox message on (signals already waiting go out only while it is on).")
 }
 
+func (s *Service) setSupervisionTriage(ctx context.Context, v json.RawMessage) (*ownChange, error) {
+	return s.setBoolSetting(ctx, v, s.supervisionTriageOn, supervisionTriageSettingKey+" is unchanged",
+		func(l i18n.Lang, before, after string) string {
+			return i18n.T(l, "assistant-settings_tool.change_supervision_triage", i18n.Args{"before": before, "after": after})
+		}, func(v *Settings) **bool { return &v.SupervisionTriage }, supervisionTriageSettingKey+" is %v.")
+}
+
+// setAutoSupervisionMessages is the older on/off form: true is the mode all, false off. A value already in effect is a
+// no-op, so true leaves outcomes as it is.
 func (s *Service) setAutoSupervisionMessages(ctx context.Context, v json.RawMessage) (*ownChange, error) {
 	return s.setBoolSetting(ctx, v, s.autoSupervisionOn, "assistant.auto_supervision_messages is unchanged", func(l i18n.Lang, before, after string) string {
 		return i18n.T(l, "assistant-settings_tool.change_auto_supervision_messages", i18n.Args{"before": before, "after": after})
-	}, func(v *Settings) **bool { return &v.AutoSupervisionMessages },
-		"assistant.auto_supervision_messages is %v now (settingsChanged applies the switch at once; turning it off withdraws what waited, turning it on replays nothing).")
+	}, func(v *Settings) **bool {
+		v.AutoSupervisionMode = "" // the saved switch decides again (supervisionModeOf): true is all, false off
+		return &v.AutoSupervisionMessages
+	}, "assistant.auto_supervision_messages is %v now (settingsChanged applies the switch at once; turning it off withdraws what waited, turning it on replays nothing).")
+}
+
+// setAutoSupervisionMode changes which automatic supervision messages are sent (supervise_switch.go). The older switch
+// is kept in step (mode != off) for older readers and downgrades.
+func (s *Service) setAutoSupervisionMode(ctx context.Context, v json.RawMessage) (*ownChange, error) {
+	var mode string
+	if err := json.Unmarshal(v, &mode); err != nil || !slices.Contains(supervisionModes, mode) {
+		return nil, errors.New("value must be all, outcomes or off")
+	}
+	before := s.supervisionMode(ctx)
+	if mode == before {
+		return &ownChange{summary: "assistant.auto_supervision_mode is unchanged"}, nil
+	}
+	if s.store() == nil {
+		return nil, errors.New("no database on this hub")
+	}
+	name := func(l i18n.Lang, m string) string {
+		return i18n.T(l, "assistant-settings_tool.auto_supervision_mode_"+m)
+	}
+	return &ownChange{cardText: func(l i18n.Lang) string {
+		return i18n.T(l, "assistant-settings_tool.change_auto_supervision_mode", i18n.Args{"before": name(l, before), "after": name(l, mode)})
+	},
+		apply: func(ctx context.Context) (string, error) {
+			on := mode != supervisionModeOff
+			if _, err := s.updateSettings(ctx, func(v *Settings) error {
+				v.AutoSupervisionMode, v.AutoSupervisionMessages = mode, &on
+				return nil
+			}); err != nil {
+				return "", err
+			}
+			s.settingsChanged(ctx)
+			return fmt.Sprintf("assistant.auto_supervision_mode is %s now (applied at once; what the new mode drops is withdrawn, nothing withdrawn is replayed).", mode), nil
+		}}, nil
 }
 
 func (s *Service) setInboxTodoForward(ctx context.Context, v json.RawMessage) (*ownChange, error) {
@@ -1365,6 +2024,14 @@ func (s *Service) setBackgroundSupervisorKeepsContext(ctx context.Context, v jso
 			"finishes as it is).")
 }
 
+func (s *Service) setMainHandoffSkipsBackground(ctx context.Context, v json.RawMessage) (*ownChange, error) {
+	return s.setBoolSettingWith(ctx, v, func(ctx context.Context) bool { return s.settings(ctx).MainHandoffSkipsBackground },
+		"assistant.main_handoff_skips_background is unchanged", func(l i18n.Lang, before, after string) string {
+			return i18n.T(l, "assistant-settings_tool.change_main_handoff_skips_background", i18n.Args{"before": before, "after": after})
+		}, func(v *Settings, on bool) { v.MainHandoffSkipsBackground = on },
+		"assistant.main_handoff_skips_background is %v from the next new main conversation (the current one is unchanged).")
+}
+
 func (s *Service) setChatReplyRelay(ctx context.Context, v json.RawMessage) (*ownChange, error) {
 	ch, err := s.setBoolSetting(ctx, v, func(ctx context.Context) bool { return chatReplyRelayOn(s.settings(ctx)) },
 		"assistant.chat_reply_relay is unchanged", func(l i18n.Lang, before, after string) string {
@@ -1378,7 +2045,7 @@ func (s *Service) setChatReplyRelay(ctx context.Context, v json.RawMessage) (*ow
 	ch.apply = func(ctx context.Context) (string, error) {
 		out, err := apply(ctx)
 		if err == nil && !chatReplyRelayOn(s.settings(ctx)) {
-			s.dropQueuedChatReplies(ctx)
+			s.dropQueuedChatReplies(ctx, "", time.Time{})
 		}
 		return out, err
 	}
@@ -1472,6 +2139,35 @@ func (s *Service) setTodosV2CanWaitSLAHours(ctx context.Context, v json.RawMessa
 	}, nil
 }
 
+// setMemoryExtensionStandingBytes is persona_settings' set of assistant.memory_extension_standing_bytes: one of
+// memoryExtensionStandingOptions, a JSON number; anything else is refused, never rounded or capped.
+func (s *Service) setMemoryExtensionStandingBytes(ctx context.Context, v json.RawMessage) (*ownChange, error) {
+	var bytes *int
+	if err := json.Unmarshal(v, &bytes); err != nil || bytes == nil || !slices.Contains(memoryExtensionStandingOptions, *bytes) {
+		return nil, errors.New(memoryExtensionStandingBytesInvalid)
+	}
+	next := *bytes
+	before := s.settings(ctx).memoryExtensionStandingBytes()
+	if next == before {
+		return &ownChange{summary: memoryExtensionStandingSettingKey + " is unchanged"}, nil
+	}
+	if s.store() == nil {
+		return nil, errors.New("no database on this hub")
+	}
+	return &ownChange{
+		cardText: func(l i18n.Lang) string {
+			return i18n.T(l, "assistant-settings_tool.change_memory_extension_standing_bytes", i18n.Args{"before": before / 1024, "after": next / 1024})
+		},
+		apply: func(ctx context.Context) (string, error) {
+			if _, err := s.updateSettings(ctx, func(v *Settings) error { v.MemoryExtensionStandingBytes = &next; return nil }); err != nil {
+				return "", err
+			}
+			s.settingsChanged(ctx)
+			return fmt.Sprintf("%s is %d (bytes; applies from the next message).", memoryExtensionStandingSettingKey, next), nil
+		},
+	}, nil
+}
+
 func (s *Service) setTodosV2FoldChildren(ctx context.Context, v json.RawMessage) (*ownChange, error) {
 	var onPtr *bool
 	if err := json.Unmarshal(v, &onPtr); err != nil || onPtr == nil {
@@ -1496,6 +2192,73 @@ func (s *Service) setTodosV2FoldChildren(ctx context.Context, v json.RawMessage)
 			s.settingsChanged(ctx)
 			s.todosChanged(ctx)
 			return fmt.Sprintf("%s is %v (applies when todos_v2 is enabled).", todosV2FoldChildrenSettingKey, on), nil
+		},
+	}, nil
+}
+
+func (s *Service) setTodosV2QuietHours(ctx context.Context, v json.RawMessage) (*ownChange, error) {
+	var rawPtr *string
+	if err := json.Unmarshal(v, &rawPtr); err != nil || rawPtr == nil {
+		return nil, errors.New("todos_v2_quiet_hours must be empty or HH:MM-HH:MM (24-hour range with distinct start and end)")
+	}
+	next := strings.TrimSpace(*rawPtr)
+	if next != "" {
+		if _, ok := parseTodosV2QuietHours(next); !ok {
+			return nil, errors.New("todos_v2_quiet_hours must be empty or HH:MM-HH:MM (24-hour range with distinct start and end)")
+		}
+	}
+	before := s.settings(ctx).todosV2QuietHours()
+	if next == before {
+		return &ownChange{summary: todosV2QuietHoursSettingKey + " is unchanged"}, nil
+	}
+	if s.store() == nil {
+		return nil, errors.New("no database on this hub")
+	}
+	display := func(val string) string {
+		if val == "" {
+			return "off"
+		}
+		return val
+	}
+	return &ownChange{
+		cardText: func(l i18n.Lang) string {
+			return fmt.Sprintf("Change %s: %s → %s", todosV2QuietHoursSettingKey, display(before), display(next))
+		},
+		apply: func(ctx context.Context) (string, error) {
+			if _, err := s.updateSettings(ctx, func(v *Settings) error { v.TodosV2QuietHours = next; return nil }); err != nil {
+				return "", err
+			}
+			s.settingsChanged(ctx)
+			s.todosChanged(ctx)
+			return fmt.Sprintf("%s is %s (applies when todos_v2 is enabled).", todosV2QuietHoursSettingKey, display(next)), nil
+		},
+	}, nil
+}
+
+func (s *Service) setTodosV2DigestWindowMinutes(ctx context.Context, v json.RawMessage) (*ownChange, error) {
+	var mins *int
+	if err := json.Unmarshal(v, &mins); err != nil || mins == nil || !slices.Contains(todosV2DigestWindowOptions, *mins) {
+		return nil, errors.New("todos_v2_digest_window_minutes must be 0, 30, 60 or 120")
+	}
+	next := *mins
+	before := s.settings(ctx).todosV2DigestWindowMinutes()
+	if next == before {
+		return &ownChange{summary: todosV2DigestWindowMinutesSettingKey + " is unchanged"}, nil
+	}
+	if s.store() == nil {
+		return nil, errors.New("no database on this hub")
+	}
+	return &ownChange{
+		cardText: func(l i18n.Lang) string {
+			return fmt.Sprintf("Change %s: %d → %d", todosV2DigestWindowMinutesSettingKey, before, next)
+		},
+		apply: func(ctx context.Context) (string, error) {
+			if _, err := s.updateAttentionDigest(ctx, next, false, nil); err != nil {
+				return "", err
+			}
+			s.settingsChanged(ctx)
+			s.todosChanged(ctx)
+			return fmt.Sprintf("%s is %d (applies when todos_v2 is enabled).", todosV2DigestWindowMinutesSettingKey, next), nil
 		},
 	}, nil
 }

@@ -68,22 +68,12 @@ func CompletedSilentSupervisionRound(items []proto.Item) bool {
 		return false
 	}
 	uses := pairedToolUses(items)
-	if supervisionUserAction(items, uses) {
+	if promotedSupervisionRound(items, uses) {
 		return false
 	}
 	silent := false
 	for _, it := range items {
 		if it.Kind == proto.KindNotice && it.Text == InterruptedNotice {
-			return false
-		}
-		if it.SupervisionUser || it.Fold != nil && it.Fold.SupervisionUser {
-			return false
-		}
-		in := it.Injected
-		if in == nil {
-			in = prompts.ParseInjected(it.Text)
-		}
-		if in != nil && in.State == "supervise" && in.Level == "user" {
 			return false
 		}
 		if it.Kind != proto.KindToolResult || it.IsError || it.ToolUseID == "" {
@@ -97,17 +87,43 @@ func CompletedSilentSupervisionRound(items []proto.Item) bool {
 	return silent
 }
 
-var supervisionMCPTools = compat.MCPToolNames([]string{"notify_user", "ask_user", "supervision_finish", "task_review"})
+func promotedSupervisionRound(items []proto.Item, uses map[string]proto.Item) bool {
+	if supervisionUserAction(items, uses) {
+		return true
+	}
+	for _, it := range items {
+		if it.SupervisionUser || it.Fold != nil && it.Fold.SupervisionUser {
+			return true
+		}
+		in := it.Injected
+		if in == nil {
+			in = prompts.ParseInjected(it.Text)
+		}
+		if in != nil && in.State == "supervise" && in.Level == "user" {
+			return true
+		}
+	}
+	return false
+}
+
+var supervisionTools = []string{"notify_user", "ask_user", "supervision_finish", "task_review"}
+
+// IsSupervisionToolName reports whether name is one of Persona's supervision tools
+// whose arguments or results affect supervision round visibility classification.
+func IsSupervisionToolName(name string) bool {
+	return slices.Contains(supervisionTools, supervisionToolName(name))
+}
 
 func supervisionToolName(name string) string {
 	name = compat.CanonicalMCPToolName(name)
 	if !strings.HasPrefix(name, "mcp__") {
 		return name
 	}
-	if !slices.Contains(supervisionMCPTools, name) {
+	server, tool, ok := strings.Cut(strings.TrimPrefix(name, "mcp__"), "__")
+	if !ok || tool == "" || !compat.IsMCPServer(strings.TrimPrefix(server, "plugin_")) || !slices.Contains(supervisionTools, tool) {
 		return "" // A similarly named tool on another MCP server is not Persona's user action.
 	}
-	return name[strings.LastIndex(name, "__")+2:]
+	return tool
 }
 
 func supervisionFinishVisibility(result proto.Item) string {

@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -52,12 +53,15 @@ type fakeHub struct {
 	beforeAssistantSend func()
 	// beforeSessionGet runs once before checking an answer's destination, with no fake lock held.
 	beforeSessionGet func()
-	afterList        map[string]func()
-	sendHangs        bool
-	hello            Hello
-	settings         *Settings
-	launcherList     []proto.Launcher            // the nodes' launchers.list (nil: the list fails, so it can't be told)
-	zshrc            map[string][]proto.Launcher // a machine\'s own launchers.list (over launcherList)
+	// beforeSessionGetCall, when set, runs before every session.get with the requested machine and session_id,
+	// with no fake lock held.
+	beforeSessionGetCall func(machine, sessionID string)
+	afterList            map[string]func()
+	sendHangs            bool
+	hello                Hello
+	settings             *Settings
+	launcherList         []proto.Launcher            // the nodes' launchers.list (nil: the list fails, so it can't be told)
+	zshrc                map[string][]proto.Launcher // a machine\'s own launchers.list (over launcherList)
 	// hostLaunchers: a machine's launchers.list for a start in its engine host (the call names a host), answered as an
 	// engine that runs only its own launchers would (host_runtime, #8140).
 	hostLaunchers       map[string][]proto.Launcher
@@ -71,14 +75,17 @@ type fakeHub struct {
 	modelsLocked        map[string]string                  // launchers.models's locked, by launcher
 	managed             map[string][]proto.ManagedLauncher // what each node was given (launchers.managed)
 	// catalogNodes: the nodes take launchers.catalog (a node from before it answers unknown method); catalog is what each got.
-	catalogNodes   bool
-	catalog        map[string][]proto.ManagedLauncher
-	ownServices    map[string]proto.OwnServiceState // launchers.own_service by machine/agent (none: unknown method)
-	presets        []assistantwire.LauncherPreset
-	voice          []assistantwire.VoicePlugin
-	modelExts      []assistantwire.ModelExtension // plugins.models: the extensions granted models (model_rpc.go)
-	needTriage     []string
-	ownModels      bool                         // the test sets hello.Models itself: no fake model
+	catalogNodes       bool
+	catalog            map[string][]proto.ManagedLauncher
+	ownServices        map[string]proto.OwnServiceState // launchers.own_service by machine/agent (none: unknown method)
+	presets            []assistantwire.LauncherPreset
+	voice              []assistantwire.VoicePlugin
+	modelExts          []assistantwire.ModelExtension // plugins.models: the extensions granted models (model_rpc.go)
+	needTriage         []string
+	ownModels          bool // the test sets hello.Models itself: no fake model
+	dispatchSeparation string
+
+	dispatchMatch  string                       // optional response from the dispatch overlap judge
 	infoTagModel   bool                         // the service tags with information categories (Service.noInfoTag off)
 	devices        []Device                     // devices.list answers these when set (else one per machine with sessions)
 	devicesFull    bool                         // devices.list says its list is complete (a machine not in it was removed)
@@ -166,9 +173,10 @@ type fakeHub struct {
 	triage      string
 	triageAsked []modelCall
 	// infoTag answers the information tagging (info_tag.go): {"categories":[]} when empty; infoTagFails fails it.
-	infoTag      string
-	infoTagFails bool
-	infoTagAsked []modelCall
+	infoTag                   string
+	infoTagFails              bool
+	outboundPrivacyModelDelay time.Duration
+	infoTagAsked              []modelCall
 	// captureSort answers sorting a quick capture (capture_sort.go): it fails when empty.
 	captureSort      string
 	captureSortAsked []modelCall
@@ -310,6 +318,20 @@ func listHooked(ctx context.Context) context.Context {
 }
 
 func (f *fakeHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+	if p.Method == assistantwire.DeviceChannelStart {
+		var request assistantwire.ChannelStartRequest
+		if err := json.Unmarshal(p.Params, &request); err != nil {
+			return nil, err
+		}
+		if request.ID == "" {
+			return json.RawMessage(`{"epoch":"test-node"}`), nil
+		}
+		raw, err := json.Marshal(request.Params)
+		if err != nil {
+			return nil, err
+		}
+		p.Method, p.Params = DeviceAssistantSend, raw
+	}
 	if p.Method == DeviceSessionsList {
 		f.mu.Lock()
 		check := f.sessionsContextCheck
@@ -325,9 +347,17 @@ func (f *fakeHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 		f.mu.Lock()
 		hook := f.beforeSessionGet
 		f.beforeSessionGet = nil
+		onGet := f.beforeSessionGetCall
 		f.mu.Unlock()
 		if hook != nil {
 			hook()
+		}
+		if onGet != nil {
+			var args struct {
+				SessionID string `json:"session_id"`
+			}
+			_ = json.Unmarshal(p.Params, &args)
+			onGet(p.Device, args.SessionID)
 		}
 	}
 	if p.Device == DeviceAll && p.Method == DeviceDevicesList {
@@ -777,28 +807,30 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 		if f.onSend != nil {
 			f.onSend(f, a)
 		}
-		return json.RawMessage(`{}`), nil
+		return json.RawMessage(`{"ok":true}`), nil
 	case deviceSessionRetire:
 		if f.retireErr != nil {
 			return nil, f.retireErr
 		}
 		f.retired = append(f.retired, a["session_id"].(string))
-		f.retireArgs = append(f.retireArgs, map[string]any{"method": p.Method, "close_terminal": a["close_terminal"]})
+		f.retireArgs = append(f.retireArgs, map[string]any{"method": p.Method, "close_terminal": a["close_terminal"], "after_exit": a["after_exit"]})
 		return json.RawMessage(`{"closed":true}`), nil
 	case deviceSessionRetireGuarded:
 		if f.retireErr != nil {
 			return nil, f.retireErr
 		}
 		f.retired = append(f.retired, a["session_id"].(string))
-		f.retireArgs = append(f.retireArgs, map[string]any{"method": p.Method, "close_terminal": a["close_terminal"]})
+		f.retireArgs = append(f.retireArgs, map[string]any{"method": p.Method, "close_terminal": a["close_terminal"], "after_exit": a["after_exit"]})
 		return json.RawMessage(`{"closed":true,"guard_verified":true}`), nil
-	case deviceSessionStop:
+	case deviceSessionStop, nodeproto.StopIfIdle:
 		if f.retireErr != nil {
 			return nil, f.retireErr
 		}
 		if retire, _ := a["retire"].(bool); retire {
 			f.retired = append(f.retired, a["session_id"].(string))
-			f.retireArgs = append(f.retireArgs, map[string]any{"method": p.Method, "retire": true})
+			f.retireArgs = append(f.retireArgs, map[string]any{
+				"method": p.Method, "retire": true, "stop_cause": a["stop_cause"], "close_terminal": a["close_terminal"],
+			})
 		} else {
 			f.stopped = append(f.stopped, a["session_id"].(string))
 		}
@@ -873,8 +905,11 @@ func (f *fakeHub) AppCall(ctx context.Context, p AppCall) (json.RawMessage, erro
 	if err := f.hungAppCall(ctx, p); err != nil {
 		return nil, err
 	}
-	if f.inbox != nil { // outside the lock: a round calls back into the assistant
-		if out, ok, err := f.inbox.answer(ctx, p); ok {
+	f.mu.Lock()
+	in := f.inbox
+	f.mu.Unlock()
+	if in != nil { // outside the lock: a round calls back into the assistant
+		if out, ok, err := in.answer(ctx, p); ok {
 			return out, err
 		}
 	}
@@ -1003,12 +1038,12 @@ func (f *fakeHub) CredentialRevoked(_ context.Context, id string) (bool, error) 
 
 func (f *fakeHub) InboxChanged(ctx context.Context, c assistantwire.InboxChanged) {
 	f.mu.Lock()
-	hook := f.inboxHook
+	hook, in := f.inboxHook, f.inbox
 	f.mu.Unlock()
 	if hook != nil {
 		hook(ctx)
 	}
-	if in := f.inbox; in != nil {
+	if in != nil {
 		in.mu.Lock()
 		in.changed = append(in.changed, c)
 		in.mu.Unlock()
@@ -1020,6 +1055,13 @@ func (f *fakeHub) InboxChanged(ctx context.Context, c assistantwire.InboxChanged
 
 func (f *fakeHub) Snapshot(_ context.Context, s Snapshot) (SnapshotResult, error) {
 	f.mu.Lock()
+	if n := len(f.snaps); n > 0 {
+		last := f.snaps[n-1]
+		if s.Epoch != "" && s.Epoch == last.Epoch && s.Seq > 0 && s.Seq <= last.Seq {
+			f.mu.Unlock()
+			return SnapshotResult{}, ErrStaleSnapshot
+		}
+	}
 	f.snaps = append(f.snaps, s)
 	hook := f.onTell
 	f.mu.Unlock()
@@ -1159,10 +1201,11 @@ func (f *fakeHub) eventTypes() string {
 // in memory, as Service does with no store).
 type memStore struct {
 	noPlans
-	mu      sync.Mutex
-	vals    map[string][]byte
-	outside map[string]db.OutsideDirection
-	puts    int
+	mu                sync.Mutex
+	vals              map[string][]byte
+	outside           map[string]db.OutsideDirection
+	puts              int
+	channelAdmissions map[int64]db.ChannelAdmission
 	// failSetting: what reading a setting fails with (nil: it reads; set through setFailSetting).
 	failSetting error
 	// failPut: what writing settings fails with (nil: it writes; set through setFailPut); nothing is written then.
@@ -1171,6 +1214,8 @@ type memStore struct {
 	failKeys map[string]error
 	// routing: the model_routing rows written (PutModelRouting).
 	routing []db.ModelRoutingRow
+	// placements: the full PlacementRow records written via PutPlacement, keyed by ID.
+	placements map[string]db.PlacementRow
 }
 
 // rawSetting returns a cloned copy of the raw JSON bytes stored for key under m.mu.
@@ -1235,7 +1280,76 @@ func (m *memStore) failKey(key string, err error) {
 type noPlans struct{}
 
 func (m *memStore) PutPlacement(ctx context.Context, p db.PlacementRow) error {
-	return m.PutSetting(ctx, "placement."+p.ID, p.Decision)
+	if err := m.PutSetting(ctx, "placement."+p.ID, p.Decision); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if m.placements == nil {
+		m.placements = map[string]db.PlacementRow{}
+	}
+	cp := p
+	cp.Decision = slices.Clone(p.Decision)
+	m.placements[p.ID] = cp
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *memStore) placementRow(id string) (db.PlacementRow, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	row, ok := m.placements[id]
+	if !ok {
+		return db.PlacementRow{}, false
+	}
+	row.Decision = slices.Clone(row.Decision)
+	return row, true
+}
+
+func (m *memStore) ConfirmPendingPlacement(ctx context.Context, taskID, machine, sessionID string) (bool, error) {
+	if taskID == "" || machine == "" || sessionID == "" {
+		return false, nil
+	}
+	m.mu.Lock()
+	var bestKey string
+	var best placement
+	for key, raw := range m.vals {
+		if !strings.HasPrefix(key, "placement.") {
+			continue
+		}
+		var p placement
+		if json.Unmarshal(raw, &p) != nil {
+			continue
+		}
+		if p.TaskID != taskID || p.SessionID != "" || p.SchedulerAction != "" {
+			continue
+		}
+		if p.Status != "" && p.Status != placementStatusPending {
+			continue
+		}
+		match := p.Target == machine || p.Choice == machine ||
+			(p.Target == "" && p.Choice == "" && (p.Requested == "" || p.Requested == "auto" || p.Requested == machine))
+		if !match {
+			continue
+		}
+		if bestKey == "" || p.At.After(best.At) || (p.At.Equal(best.At) && p.ID > best.ID) {
+			bestKey, best = key, p
+		}
+	}
+	m.mu.Unlock()
+	if bestKey == "" {
+		return false, nil
+	}
+	best.markChosen(machine, sessionID)
+	raw, err := json.Marshal(&best)
+	if err != nil {
+		return false, err
+	}
+	if err := m.PutPlacement(ctx, db.PlacementRow{
+		ID: best.ID, TaskID: best.TaskID, Machine: best.Choice, SessionID: best.SessionID, At: best.At, Decision: raw,
+	}); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (noPlans) PutPlacement(context.Context, db.PlacementRow) error { return nil }
@@ -1379,6 +1493,45 @@ func (m *memStore) PutSettings(ctx context.Context, values map[string]any) error
 	return nil
 }
 
+func (m *memStore) UpdateSetting(ctx context.Context, key string, edit func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := cmp.Or(m.failSetting, m.failKeys[key]); err != nil {
+		return nil, err
+	}
+	current := m.vals[key]
+	next, err := edit(slices.Clone(current))
+	if err != nil || next == nil {
+		return slices.Clone(current), err
+	}
+	if m.failPut != nil {
+		return nil, m.failPut
+	}
+	if m.vals == nil {
+		m.vals = map[string][]byte{}
+	}
+	m.vals[key] = slices.Clone(next)
+	m.puts++
+	return next, nil
+}
+
+func (m *memStore) TakeSetting(_ context.Context, key string, out any) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.failPut != nil {
+		return false, m.failPut
+	}
+	raw, ok := m.vals[key]
+	if !ok {
+		return false, nil
+	}
+	delete(m.vals, key)
+	return true, json.Unmarshal(raw, out)
+}
+
 func (m *memStore) OutsideDirections(_ context.Context) (map[string]db.OutsideDirection, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1505,15 +1658,33 @@ func storelessService(t testing.TB, f *fakeHub) *Service {
 // newServiceOn is an assistant on f with st as its database.
 func newServiceOn(t testing.TB, f *fakeHub, st Store) *Service {
 	t.Helper()
+	return newServiceOnOpts(t, f, st, Options{})
+}
+
+// newServiceOnOpts is newServiceOn with caller-supplied Options (such as Hub or Devices) installed before New starts
+// any background work.
+func newServiceOnOpts(t testing.TB, f *fakeHub, st Store, opts Options) *Service {
+	t.Helper()
 	if database, ok := st.(*db.DB); ok {
 		st = repositorystore.New(database)
 	}
-	return withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
+	if opts.Hub == nil {
+		opts.Hub = f
+	}
+	if opts.Store == nil && st != nil {
+		opts.Store = func() Store { return st }
+	}
+	if opts.Logf == nil {
+		opts.Logf = testLogf(t)
+	}
+	return withSettings(t, f, New(opts))
 }
 
 // withSettings saves f.settings as s's own (none: s keeps what it has), and gives the hub's hello the fake model.
 func withSettings(t testing.TB, f *fakeHub, s *Service) *Service {
 	t.Helper()
+	t.Cleanup(s.stopReceiptRechecks)
+	s.handoffs = newFailingHandoffStore(nil, nil, nil)
 	installTestTrackKinds(s)
 	f.fakeModel(t)
 	// These tests are about what a plan does once it exists; what task_plan requires of a brief is task_brief_test.go's,
@@ -1522,11 +1693,17 @@ func withSettings(t testing.TB, f *fakeHub, s *Service) *Service {
 	// And they start the main conversation's plans from their cards: that a supervisor's plan starts at once is
 	// plan_owner_step_test.go's, which turns this off.
 	s.mainPlansWait = true
+	// And about one start attempt (with its one quick retry after a dropped link): the hub's own automatic retries of a
+	// passing failure are stuck_watch_test.go's, which turns them on.
+	s.startAutoRetry = []time.Duration{}
 	// And about what a supervisor does with its tasks, told to the main conversation: the background supervisor that
 	// takes them by default is supervise_background_test.go's, which turns this off.
 	s.noBackground = true
 	// And with each report told at once, not held for its Agent's stop (reportStopHold): supervise_slim_test.go's.
 	s.noReportHold = true
+	// Legacy tests pre-populate synthetic shell/runtime launchers on fake hubs without opting each in;
+	// execution_discovered_test.go turns this off to exercise production opt-in directly.
+	s.discoveredAllowAll = true
 	// And with no information tagging (info_tag.go), as before it: its tests turn it on (f.infoTagModel).
 	s.noInfoTag = !f.infoTagModel
 	if f.settings != nil {
@@ -1542,6 +1719,7 @@ func setSettings(t testing.TB, s *Service, fn func(*Settings)) {
 		t.Fatal(err)
 	}
 	s.settingsChanged(context.Background())
+	s.waitSpaceBackfillScan()
 }
 
 // todoNow is todo id as the assistant has it now ({} when there is none).
@@ -1676,7 +1854,11 @@ func putTodo(s *Service, t Todo) {
 	if t.Spaces == nil {
 		t.Spaces = []TodoSpace{}
 	}
+	if previous := s.todos.todos[t.ID]; previous != nil {
+		s.todos.indexTodoLocked(previous, false)
+	}
 	s.todos.todos[t.ID] = &t
+	s.todos.indexTodoLocked(&t, true)
 	for _, a := range t.Agents {
 		if a.ReleasedAt == nil && a.DismissedAt == nil && t.DoneAt == nil {
 			s.todos.activeBySession[[2]string{a.MachineID, a.SessionID}] = t.ID
@@ -1717,7 +1899,7 @@ type told struct {
 
 // launcherAgent is the agent a launcher starts in these tests: the one its name starts with, else claude.
 func launcherAgent(name string) string {
-	for _, other := range []string{"codex", "gemini"} {
+	for _, other := range []string{"codex", "gemini", "traex"} {
 		if strings.HasPrefix(name, other) {
 			return other
 		}
@@ -1738,6 +1920,7 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 	}
 	jsonOnly := strings.TrimSpace(prompts.RenderJSONOnly(""))
 	tabName := prompts.RenderTabName()
+	dispatchReuse := strings.TrimSpace(prompts.RenderDispatchReuse())
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.modelRequests++
@@ -1769,6 +1952,9 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 		case strings.HasPrefix(in.System, "You tag a piece of text"): // information tagging (info_tag.go)
 			f.infoTagAsked = append(f.infoTagAsked, modelCall{in.System, user})
 			reply, fail = cmp.Or(f.infoTag, `{"categories":[]}`), f.infoTagFails
+			if strings.Contains(in.System, "proposed for delivery outside Persona") {
+				delay = f.outboundPrivacyModelDelay
+			}
 		case strings.HasPrefix(in.System, "You sort a note the owner jotted down"): // quick capture (capture_sort.go)
 			f.captureSortAsked = append(f.captureSortAsked, modelCall{in.System, user})
 			reply, fail = f.captureSort, f.captureSort == ""
@@ -1790,6 +1976,10 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 		case strings.Contains(in.System, `{"lessons":[`): // the lessons of an accepted task (task_lessons.go), in any language
 			f.lessonsAsked = append(f.lessonsAsked, modelCall{in.System, user})
 			reply, fail = f.lessons, f.lessons == ""
+		case strings.HasPrefix(in.System, strings.TrimSpace(prompts.RenderDispatchSeparation())):
+			reply = cmp.Or(f.dispatchSeparation, `{"separate":false}`)
+		case strings.HasPrefix(in.System, dispatchReuse):
+			reply = cmp.Or(f.dispatchMatch, `{"candidate":0}`)
 		case strings.HasSuffix(strings.TrimSpace(in.System), jsonOnly):
 			f.judged++
 			f.judgeAsked = append(f.judgeAsked, user)

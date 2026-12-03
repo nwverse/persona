@@ -127,7 +127,16 @@ func normalSnapshot(t *testing.T, s string) string {
 }
 
 func snapshotHub(t *testing.T, full bool) *Hub {
+	t.Helper()
+	return snapshotHubOn(t, full, nil)
+}
+
+func snapshotHubOn(t *testing.T, full bool, store Store) *Hub {
+	t.Helper()
 	h := newTestHub(t)
+	if store != nil {
+		h.store = store
+	}
 	h.cfg.PublicURL = "http://hub.example.com:18660" // the default names this machine, and it shows in the links
 	putAssistantSettings(t, h, assistant.Settings{Timezone: "Asia/Shanghai"})
 	goldenMachines(h)
@@ -190,12 +199,15 @@ func TestGoldenAssistantSnapshot(t *testing.T) {
 func TestGoldenAssistantContextMain(t *testing.T) {
 	store := testDB(t)
 	ctx := context.Background()
-	if err := store.PutSetting(ctx, "assistant", assistant.Settings{Main: "main-session", Timezone: "Asia/Shanghai"}); err != nil {
-		t.Fatal(err)
+	clearAssistantSettings(store)
+	if list, err := store.ListTodos(ctx); err == nil {
+		for _, r := range list {
+			_ = store.DeleteTodo(ctx, r.ID)
+		}
 	}
-	t.Cleanup(func() { _ = store.PutSetting(ctx, "assistant", nil) })
-	h := snapshotHub(t, false)
-	h.store = store
+	t.Cleanup(func() { clearAssistantSettings(store) })
+	h := snapshotHubOn(t, false, store)
+	putAssistantSettings(t, h, assistant.Settings{Main: "main-session", Timezone: "Asia/Shanghai"})
 	setManagerJSON(t, h, "assistant.owner", "示例用户")
 	raw, _ := json.Marshal(map[string]string{"session_id": "main-session"})
 	res, err := nodeAsks(ctx, h.byID["server"], "assistant.context", raw)
@@ -250,6 +262,9 @@ func TestGoldenChannelMessage(t *testing.T) {
 	for _, l := range []struct{ name, language string }{{"zh-Hans", ""}, {"en", "English"}, {"ja", "日本語"}} {
 		golden(t, "channel_message.images_out."+l.name, prompts.RenderChannelMessage(prompts.ChannelMessage{Persona: true, Name: "WeChat",
 			Plain: true, Asks: true, ImagesOut: true, Language: l.language, Text: "Show me the chart"}))
+		// The same for a public mention on a plain channel that sends pictures (review of #12158).
+		golden(t, "channel_mention_message.images_out."+l.name, prompts.RenderChannelMessage(prompts.ChannelMessage{Persona: true,
+			Name: "Example Chat", Public: true, Plain: true, ImagesOut: true, Language: l.language, Text: "Show me the chart"}))
 	}
 }
 
@@ -297,7 +312,10 @@ func TestGoldenTaskDone(t *testing.T) {
 	golden(t, "task_done.delivery", prompts.RenderTaskDone(prompts.TaskDone{Owner: "示例用户", Delivery: true}))
 	// The reason in the user's language: the apps show it on the task (#3180).
 	golden(t, "task_done.language", prompts.RenderTaskDone(prompts.TaskDone{Owner: "示例用户", Language: "English"}))
-	golden(t, "task_delivery", prompts.RenderTaskDelivery(false)) // handed to a task's agent after its prompt (#3306)
+	golden(t, "task_delivery", prompts.RenderTaskDelivery(""))
+	for _, lang := range []string{"en", "zh-Hans", "ja"} {
+		golden(t, "task_delivery."+lang, prompts.RenderTaskDelivery(lang))
+	}
 	// The user's files, copied to the agent's computer (#2437).
 	golden(t, "task_attachments", prompts.RenderTaskAttachments(prompts.TaskAttachments{Copied: true,
 		Files:    []string{"/home/me/.persona/uploads/terminal/2026-11-09/ab12-notes.txt"},
@@ -426,8 +444,7 @@ func TestTodoDecisionsGolden(t *testing.T) {
 func TestAssistantContextViewErrorsAreTheConnectionsMachine(t *testing.T) {
 	store := testDB(t)
 	ctx := context.Background()
-	h := snapshotHub(t, false)
-	h.store = store
+	h := snapshotHubOn(t, false, store)
 	helloChanged(t, h)
 	conv := "view-errors-hub-" + randomHex(4)
 	if err := store.RecordAssistantViewErrors(ctx, conv, "server", "item-a", []string{"fallback: include a plain text summary of the card"}, time.Now().UTC()); err != nil {

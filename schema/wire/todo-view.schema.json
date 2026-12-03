@@ -11,7 +11,6 @@
     "arkts": "harmony/entry/src/main/ets/models/TodoViewWire.ets"
   },
   "x-guard": ["arkts", "rust"],
-  "x-typed-except": ["go"],
   "x-reserved": ["AssistantNeeds"],
   "x-guard-keys": ["next_change_at", "default_at", "can_wait", "finished_seen", "finished_recent", "closed_unseen", "steps_proposed"],
   "$defs": {
@@ -73,7 +72,7 @@
       "type": "string",
       "x-enum": "closed",
       "x-unknown": "count",
-      "enum": ["failed_start", "agent_asks", "interrupted", "decision", "decision_default", "cannot", "awaits_reply", "working", "persona_working", "starting", "background", "parked", "finished", "accepted", "deployed", "pr_open", "usage_limit", "run_waits", "finished_seen", "completed", "canceled", "reported", "superseded", "someday"]
+      "enum": ["failed_start", "agent_asks", "interrupted", "stopped_unfinished", "decision", "decision_default", "cannot", "awaits_reply", "working", "persona_working", "starting", "background", "parked", "finished", "accepted", "deployed", "pr_open", "usage_limit", "run_waits", "finished_seen", "completed", "canceled", "reported", "superseded", "someday"]
     },
     "TodoLineArg": {
       "description": "The argument names produced by this version of the projection. TodoLine.args remains an open string dictionary on the wire.",

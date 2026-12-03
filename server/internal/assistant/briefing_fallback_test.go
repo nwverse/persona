@@ -188,6 +188,60 @@ func TestBriefFallbackDeduplicatesOccurrenceAcrossRetryAndRestart(t *testing.T) 
 	}
 }
 
+func TestBriefFallbackRedactsTaskLabelAcrossOutputs(t *testing.T) {
+	needsLarkLayer(t)
+	needsBriefingModule(t)
+	for _, tc := range []struct {
+		name      string
+		title     string
+		space     string
+		sensitive bool
+	}{
+		{name: "sensitive track", title: "private diagnosis", space: "unknown-sensitive", sensitive: true},
+		{name: "ordinary task", title: "Morning briefing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			f := newFakeHub().withMachine()
+			capture := briefFallbackCapture(f)
+			s := newStorelessService(t, f)
+			initBriefFallbackState(s)
+			due := time.Date(2026, 11, 18, 9, 0, 0, 0, time.UTC)
+			run := ScheduleRun{ID: "run", RefID: "morning", SessionID: "s-morning", MachineID: "server", Due: due}
+			task := Task{ID: "morning", Title: tc.title, Facts: true, Space: tc.space}
+			attachBriefFallback(s, run.SessionID, task.Title, false)
+			s.briefFallback(ctx, run, task, Device{ID: "server", Name: "Server"})
+			waitFor(t, "the brief fallback notification", func() bool { return len(f.pushed()) == 1 })
+			waitFor(t, "the brief fallback card", func() bool { return len(capture.list()) == 1 })
+
+			items, _, err := s.feed(ctx, run.SessionID, time.Time{})
+			if err != nil || len(items) == 0 {
+				t.Fatalf("fallback feed: %d items, %v", len(items), err)
+			}
+			var body modapi.BriefBody
+			if err := json.Unmarshal(items[0].Body, &body); err != nil {
+				t.Fatalf("fallback feed body: %v", err)
+			}
+			card := capture.cards()[0]
+			push := f.pushed()[0]
+			if tc.sensitive {
+				safe := i18n.T(s.lang(ctx), "assistant-health.sensitive_notice_title")
+				all := body.Title + string(items[0].Body) + card + push.Title + push.Body
+				if strings.Contains(all, tc.title) {
+					t.Fatalf("brief fallback leaked the task label: %s", all)
+				}
+				if body.Title != safe || push.Title != safe || !strings.Contains(card, safe) || !strings.Contains(push.Body, safe) {
+					t.Fatalf("brief fallback did not use the safe label: feed=%q card=%q push=%+v", body.Title, card, push)
+				}
+				return
+			}
+			if body.Title != tc.title || push.Title != tc.title || !strings.Contains(card, tc.title) || !strings.Contains(push.Body, tc.title) {
+				t.Fatalf("ordinary fallback label changed: feed=%q card=%q push=%+v", body.Title, card, push)
+			}
+		})
+	}
+}
+
 func TestBriefNotStartedFallbackDeduplicatesRetryAndRestart(t *testing.T) {
 	needsLarkLayer(t)
 	needsBriefingModule(t)
@@ -277,7 +331,7 @@ func TestBriefReportFactsAreFallbackOnly(t *testing.T) {
 	if model := s.briefReportStart(ctx, task, time.Now().UTC()); model != "" {
 		t.Fatalf("Report without a north-star store got different model input: %q", model)
 	}
-	s.briefSent(task.ID, "s-report", false)
+	s.briefSent(ScheduleRun{RefID: task.ID, SessionID: "s-report", Due: time.Now()})
 	run := s.briefOf("s-report")
 	if run == nil || !run.FallbackOnly || run.Facts == nil {
 		t.Fatalf("Report has no retained fallback facts: %+v", run)
@@ -305,13 +359,11 @@ func TestBriefReportFactsAreFallbackOnly(t *testing.T) {
 func TestBriefFallbackFeishuRetryUsesStableCardAndFailedTurn(t *testing.T) {
 	needsLarkLayer(t)
 	needsBriefingModule(t)
-	oldDelay, oldRetries := feishuMirrorRetry, feishuMirrorRetries
-	feishuMirrorRetry, feishuMirrorRetries = 10*time.Millisecond, 1
-	t.Cleanup(func() { feishuMirrorRetry, feishuMirrorRetries = oldDelay, oldRetries })
 	f := newFakeHub().withMachine()
 	capture := briefFallbackCapture(f)
 	capture.failNext = 1
 	s := newStorelessService(t, f)
+	s.setLarkTiming("mirror_retry", quickMirrorRetry)
 	initBriefFallbackState(s)
 	f.setItems(proto.Item{ID: "u1", Role: "user", Kind: proto.KindText, Text: "⏰ Morning briefing"},
 		proto.Item{ID: "a1", Role: "assistant", Kind: proto.KindText, Text: "API Error: 529"})

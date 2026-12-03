@@ -58,11 +58,29 @@ func Acquire(rows *[]Lease, in Request, now time.Time, id string, seq int64) (Re
 	if in.Holder.Machine == "" || in.Holder.Session == "" {
 		return Reply{}, errors.New("a verified session is required")
 	}
+	var cachedReplay *Lease
+	if in.ID != "" {
+		for i := range *rows {
+			l := &(*rows)[i]
+			if l.ID != in.ID {
+				continue
+			}
+			if l.Key != key {
+				return Reply{}, errors.New("request ID already belongs to another key")
+			}
+			if l.Holder.Owner() != in.Holder.Owner() {
+				return Reply{}, errors.New("request ID already used")
+			}
+			if l.State != "queued" && l.State != "granted" && !(l.State == "released" && CacheOK(l.Outcome, now)) {
+				return Reply{}, errors.New("request ID already used")
+			}
+			if l.State == "released" {
+				cachedReplay = l
+			}
+		}
+	}
 	for i := range *rows {
 		l := &(*rows)[i]
-		if in.ID != "" && l.ID == in.ID && l.Key != key {
-			return Reply{}, errors.New("request ID already belongs to another key")
-		}
 		if l.Key != key {
 			continue
 		}
@@ -77,10 +95,21 @@ func Acquire(rows *[]Lease, in Request, now time.Time, id string, seq int64) (Re
 		}
 	}
 	// A current run takes precedence over retained successful history for the same key.
+	if cachedReplay != nil {
+		return Reply{Status: "cached", Lease: cachedReplay}, nil
+	}
 	for i := len(*rows) - 1; i >= 0; i-- {
 		l := &(*rows)[i]
 		if l.Key == key && l.State == "released" && CacheOK(l.Outcome, now) {
 			return Reply{Status: "cached", Lease: l}, nil
+		}
+	}
+	if in.ID != "" {
+		id = in.ID
+	}
+	for _, l := range *rows {
+		if l.ID == id {
+			return Reply{}, errors.New("request ID already used")
 		}
 	}
 	n := 0
@@ -94,13 +123,11 @@ func Acquire(rows *[]Lease, in Request, now time.Time, id string, seq int64) (Re
 	if n >= 2 {
 		return Reply{Status: "refused", Pending: pending}, nil
 	}
-	if in.ID != "" {
-		id = in.ID
-	}
 	l := Lease{Priority: in.Priority, ID: id, Seq: seq, Resource: in.Resource, Key: key, State: "queued", Holder: in.Holder, CreatedAt: now, HeartbeatUntil: now.Add(90 * time.Second), WaitUntil: now.Add(90 * time.Minute)}
 	if CacheOK(in.Cached, now) {
+		cached := *in.Cached
 		l.State = "released"
-		l.Outcome = in.Cached
+		l.Outcome = &cached
 	}
 	*rows = append(*rows, l)
 	status := "queued"
@@ -129,14 +156,17 @@ func Mutate(rows []Lease, in Request, now time.Time) (Reply, error) {
 			return Reply{}, errors.New("only the holder may change a lease")
 		}
 		if in.Action == "cancel" && l.State == "queued" {
+			if (!l.HeartbeatUntil.IsZero() && !now.Before(l.HeartbeatUntil)) || (!l.WaitUntil.IsZero() && !now.Before(l.WaitUntil)) {
+				return Reply{Status: "fenced"}, nil
+			}
 			l.State = "cancelled"
 			return Reply{Status: l.State, Lease: l}, nil
 		}
-		if in.Action == "renew" && l.State == "queued" && in.Token == 0 && now.Before(l.HeartbeatUntil) {
+		if in.Action == "renew" && l.State == "queued" && in.Token == 0 && now.Before(l.HeartbeatUntil) && (l.WaitUntil.IsZero() || now.Before(l.WaitUntil)) {
 			l.HeartbeatUntil = now.Add(90 * time.Second)
 			return Reply{Status: l.State, Lease: l}, nil
 		}
-		if l.State != "granted" || l.Token != in.Token || !now.Before(l.HeartbeatUntil) {
+		if l.State != "granted" || l.Token != in.Token || !now.Before(l.HeartbeatUntil) || (!l.HoldUntil.IsZero() && !now.Before(l.HoldUntil)) {
 			return Reply{Status: "fenced"}, nil
 		}
 		switch in.Action {
@@ -144,10 +174,12 @@ func Mutate(rows []Lease, in Request, now time.Time) (Reply, error) {
 			l.HeartbeatUntil = now.Add(90 * time.Second)
 		case "release":
 			l.State = "released"
-			l.Outcome = in.Outcome
-			if l.Outcome != nil {
-				l.Outcome.FinishedAt = now
-				l.ExternalRef = l.Outcome.Run
+			l.Outcome = nil
+			if in.Outcome != nil {
+				out := *in.Outcome
+				out.FinishedAt = now
+				l.Outcome = &out
+				l.ExternalRef = out.Run
 			}
 		default:
 			return Reply{}, errors.New("unknown resource action")

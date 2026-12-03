@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -183,8 +185,8 @@ func (h *Manager) widgetCall(ctx context.Context, id, uiID string, in uiRequest)
 	w.mu.Unlock()
 	cctx, cancel := context.WithTimeout(ctx, uiTimeout)
 	defer cancel()
-	var raw json.RawMessage
-	if err := hp.proc.Call(cctx, "ui.render", params, &raw); err != nil {
+	raw, err := buswire.Call(cctx, hp.proc, uiRenderMethod, params)
+	if err != nil {
 		var re *rpc.Error
 		if errors.As(err, &re) {
 			return out, errors.New(re.Message)
@@ -264,7 +266,8 @@ func (h *Manager) shortcutCall(ctx context.Context, id, sid string, in wire.Shor
 		Locale: ctxParams.Locale, Platform: ctxParams.Platform}
 	cctx, cancel := context.WithTimeout(ctx, uiTimeout)
 	defer cancel()
-	if err := hp.proc.Call(cctx, "shortcut.run", params, &out); err != nil {
+	out, err := buswire.Call(cctx, hp.proc, extwire.ShortcutRunMethod, params)
+	if err != nil {
 		var re *rpc.Error
 		if errors.As(err, &re) {
 			return out, errors.New(re.Message)
@@ -358,16 +361,9 @@ func (h *Manager) widgetsDropExtension(id string) {
 // widgetsChanged takes what an extension said changed (ui.invalidate: its ui ids, "" for all of them): the views kept
 // of them are dropped, and each device showing one of them is woken (a background push with extension_widget), once
 // in widgetPushEvery per widget.
-func (h *Manager) widgetsChanged(id string, ids map[string]bool) {
-	if h.extensions == nil {
-		return
-	}
-	p := h.extensions.reg.Get(id)
-	if p == nil {
-		return
-	}
+func (h *Manager) widgetsChanged(id string, manifest *extension.Manifest, ids map[string]bool) {
 	changed := map[string]bool{}
-	for _, u := range p.Manifest.UIs() {
+	for _, u := range manifest.UIs() {
 		if u.Placement == "widget" && (ids[""] || ids[u.ID]) {
 			changed[u.ID] = true
 		}

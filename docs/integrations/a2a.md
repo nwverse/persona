@@ -8,7 +8,7 @@ integration that can act on task updates.
 
 ## Default scope
 
-A2A is available by default on the confirmed personal computers of a manager.
+A2A is available by default on the confirmed computers of a manager.
 Upgrade the hub, manager, and participating nodes together. To narrow the scope,
 set `agents.a2a.machines` in the owning manager's `manager.json` and restart
 the manager. Use the exact IDs from the Computers page. An empty list disables
@@ -23,7 +23,20 @@ A2A for that manager.
 ```
 
 Sessions in scope can address other eligible sessions on those computers.
-Guest, work-trust, pending, hidden, archived, and health sessions are excluded.
+Guest, pending, hidden, archived, and space (track) sessions are excluded.
+
+An assistant conversation in a space (a track other than the main chat, the
+health space included) takes part in one role only: the source of the tasks it
+starts itself. It can list the computers and Agent presets
+(`a2a_sessions` with `presets: true`; its `sessions` list is always empty),
+start its own Agent with `a2a_send` (`machine_id`, a project `cwd` and a
+`tier` or `launcher`; never a folder inside a space), follow, answer and cancel
+those tasks, and receive their replies. The Agent is folded under it and gets
+no more permission than the conversation has. A space conversation is never
+discovered, addressed or read by another session, and it cannot read or
+message other sessions. Everything it hands out goes through its space's
+outbound confirmation, and a space whose hand-offs are confirmed answers an
+Agent's question only with an explicit `a2a_send` and the `task_id`.
 Keep enrollment to computers whose sessions may exchange tasks. A container
 running a node enrolls by its machine ID. A runtime daemon enrolls through its
 node. To let it call A2A tools, set `"a2a": true` on that daemon's entry
@@ -50,7 +63,7 @@ themselves, and nodes with no verified absolute executable keep the plain
 
 | Tool | Purpose |
 | --- | --- |
-| `a2a_sessions` | Discover eligible session addresses, harnesses and states |
+| `a2a_sessions` | Discover eligible session addresses, harnesses and states; with `presets`, also the computers a subagent can start on and their Agent presets |
 | `a2a_read` | Read a session's recent conversation: the user's messages, its replies and one line per tool call |
 | `a2a_send` | Send a request to a session, start an Agent, or answer its request for input |
 | `a2a_get` | Get a task and its delivery receipts, or list the caller's incoming and outgoing tasks |
@@ -72,32 +85,68 @@ busy session are queued and delivered in FIFO order when the active task ends.
 An active request waiting for delivery is retried when the recipient becomes idle.
 Idle session lists and turn-end events make that request due immediately, rather
 than leaving it behind the delivery worker's previous polling lease.
-If it still cannot be delivered after ten minutes of active waiting, it fails with
-an explanation and the next queued task is released. Time spent behind another
-task in the FIFO does not consume this delivery budget. The deadline survives a
-manager restart and is not reset by a node refusing a busy session.
+When a new request or task reply targets a visible assistant conversation
+(including the main conversation) whose backend process was idle-released, the
+manager wakes it through `session.a2a.send` (`a2a_wake_on_send: true`) once no
+owner turn is in progress—never interrupting an active owner turn—and delivers
+the request with the conversation's model and category settings. Space
+conversations remain unreachable by other sessions, and explicitly user-stopped
+assistant conversations are not woken automatically. To prevent wake storms and
+ping-pong loops without adding an approval gate, concurrent or short-burst wakes
+for the same target assistant conversation are coalesced (15-second window),
+cold-start wakes are rate-limited (up to 6 per target and 10 per sender in 10
+minutes), and peer A2A exchanges share the conversation relay hop and round-trip
+limits (`relayMaxHops` / `relayRoundsMax`, reset when the owner speaks).
+If a request still cannot be delivered after ten minutes of active waiting, it
+fails with an explanation and the next queued task is released. Time spent behind
+another task in the FIFO does not consume this delivery budget. The deadline
+survives a manager restart and is not reset by a node refusing a busy session.
 The recipient can use `a2a_report` with `failed` or `completed` to clear an
 undelivered request, including one still in the FIFO. Its input is discarded,
 not marked as delivered. Other reports return an error explaining how to clear it.
 Task views expose `waiting_since`, `waiting_seconds`, and `waiting_reason`;
 JSON-RPC metadata uses `personaWaitingSince`, `personaWaitingSeconds`, and
 `personaWaitingReason`. These describe the total wait, including FIFO time.
+When a target cannot be woken—because its computer is offline, the session was
+deleted or archived, the session was stopped, it is a non-assistant offline
+session, an owner turn is running, a wake is already in progress, or wake rate
+or hop limits were reached—`a2a_send` returns that specific reason in its error
+or `waiting_reason` / `personaWaitingReason` rather than a generic live-and-idle
+wait message.
 
 ```sh
 personad tool a2a_send '{"machine_id":"box","session_id":"runtime.session-1","message_id":"request-001","text":"Run the checks and return the failing cases."}'
 ```
+
+`personad tool` waits up to 30 minutes for a call, because `a2a_send` may
+wait for the owner's answer on the phone. A read (`a2a_sessions`, `a2a_get`,
+`a2a_read`, and `dispatch_read`, which adds its own `wait_seconds`) gets 30
+seconds. Without an answer by then it fails with exit code 3 and kind
+`unavailable`, and its error names the tool and what did not answer. A read
+changes nothing, so it can be tried again; a write that got no answer may still
+have run. On macOS, a call started in a folder that does not answer, such as a
+protected folder while the system service that checks access to it is stuck,
+moves to `/` after 2 seconds instead of waiting for the folder: Go programs
+otherwise wait for their folder before they start (`server/internal/startdir`).
 
 To start a new cross-machine or cross-harness subagent, provide the target
 `machine_id` (which may be the caller's own computer for cross-harness work such
 as Claude launching Codex) and `cwd`, with an optional `launcher` and optional
 `permission_mode`. New launches default to `plan`. Requesting any mode above
 `plan` (`default`, `acceptEdits`, `auto`, `bypassPermissions`) requires live
-source-node permission attestation bound to the calling request (cached session
-snapshots are never trusted, and unmapped modes fail closed): `prompting`
-attestation allows at most `default`, while `bypass` attestation allows any
-supported mode. Launching subagents is enabled by default on the manager's
-confirmed personal computers, using the manager's Agent model and existing
-depth (1) and concurrency (`agents.dispatch.max_active`, default 3) limits. Set
+permission evidence captured by the calling session's node at call time (cached
+session snapshots are never trusted, and unmapped modes fail closed): a session
+running with interactive approval prompts allows at most `default`, while a
+full-access (`bypassPermissions`) session allows any supported mode. On Claude
+Code, the node reads the caller's live terminal footer (tmux, herdr, Orca, or
+Tern), fresh transcript records (including large user prompts and long turns),
+process arguments (`--permission-mode` / `--dangerously-skip-permissions`), and
+effective settings (`--settings` and `permissions.defaultMode`), looking up the
+caller's `CLAUDE_CONFIG_DIR` directly from its process environment so alias and
+wrapper launchers work immediately. Launching subagents is enabled by default on the manager's
+confirmed personal computers, using the manager's Agent model (or the Agent
+preset named below) and existing depth (1) and concurrency
+(`agents.dispatch.max_active`, default 3) limits. Set
 `agents.a2a.launch` to `false` in `manager.json` to disable launching new
 sessions while keeping peer messaging (queued launches that have not yet called
 `session.start` also recheck this switch and fail cleanly), or set
@@ -111,20 +160,67 @@ while remaining allowed to receive messages, call `a2a_report`, and be observed
 on their own launch task.
 Reuse the same `message_id` when a tool reply is lost. The manager records the
 request and a reserved session ID before attempting the launch.
+A new Agent starts where `agent_start` would start one, since nobody sits at
+its pane either: when its launcher runs the Antigravity CLI (agy) and the
+target computer's Antigravity companion runs that launcher, it starts on the
+companion, which holds `plan` in agy's own plan mode.
+A launch in `plan` whose launcher has no read-only mode on that computer (pi,
+the Cursor CLI, or agy where only a terminal runs it) is refused when
+`a2a_send` is called, before the task is recorded, with `readonly_unsupported`
+naming that computer's Claude Code and Codex launchers. The launch is checked
+again when it goes out, since it can wait for its computer. If the companion
+went away meanwhile, a writable launch starts in the computer's default host
+and a read-only one fails. A launch that did not start fails with the reason,
+such as the node's refusal; only a launch whose outcome is unknown fails with
+`Persona could not confirm the Agent started.`
 
 ```sh
 personad tool a2a_send '{"machine_id":"box","cwd":"~/code/project","message_id":"request-002","text":"Inspect the failing integration test and explain the cause."}'
 ```
 
+Add `tier` to start a subagent on one of the owner's Agent presets: the tiers
+of the model profile in use ([model profiles](../assistant/model-profiles.md)
+"Agent presets (tiers)"), each with a description saying when to use it. The
+tier resolves as it does for the assistant's `agent_start`, before anything is
+recorded or started: an unknown tier is refused (`err_tier_not_found`, naming
+the tiers there are), and so is one whose launcher the target computer lacks
+(`launcher_not_on_machine`, naming the launchers it has). A `launcher` named
+with it that is not the tier's own wins, and the tier then gives nothing. The
+tier's launcher, model, effort and faster speed go to `session.start`, with the
+manager's Agent model filling in what the tier leaves out. Its
+`permission_mode` is not used: the launch keeps the mode described above,
+`plan` unless a higher one is requested and attested. This is deliberate. An
+owner's presets never raise what an Agent-started Agent may do. A retry with
+the same `message_id` must name the same tier; another tier is a conflict.
+
+To see the presets first, call `a2a_sessions` with `"presets": true`. It
+answers `{"sessions": […], "computers": […]}`: each computer a launch can go to,
+the caller's own included, whether it is online, and the presets it can run,
+with what each runs (launcher, model, effort, speed) and its description. The
+list is filtered as New Agent's is: only presets whose launcher that computer
+has, a preset whose launcher failed its latest check marked `unavailable`, and
+`presets_unread` on an online computer whose launcher list could not be read.
+
 When Agent dispatch is enabled, `dispatch_start` uses A2A for new tasks and
 keeps the existing launcher, worktree and supervision options. It returns the
 new session and task IDs. Supply a stable `message_id` when retrying a launch.
-`dispatch_read` accepts either ID for new dispatches and can still read the
-dispatch history created earlier.
+It takes `tier` too, resolved, refused and matched on retries the same way; the
+started Agent keeps the permission rule dispatch gives it.
+It chooses the companion for agy the same way and keeps its own permission
+mode. When Model configuration starts it in `plan`, a launcher that cannot
+start read-only there is refused before the task is recorded.
+`dispatch_read` without arguments lists each computer a task can go to with
+the presets it can run. It accepts either ID for new dispatches and can still
+read the dispatch history created earlier.
 
 When the receiving Agent needs something from the sender, it reports an
 `input_required` event with the question. The sender responds with
-`a2a_send` using the same `task_id` and a new `message_id`. Persona also
+`a2a_send` using the same `task_id` and a new `message_id`. Once a task reaches
+a terminal state (`completed`, `failed`, or `canceled`), it is immutable and no
+longer accepts replies on the same `task_id` (sending with that `task_id` is
+rejected with an error explaining the terminal state; to send a follow-up or
+confirmation, start a new task without `task_id`, optionally reusing
+`context_id`). Persona also
 supports this exchange through chat. The recipient can start its final reply
 with `A2A <task ID> input_required` or `A2A <task ID> failed` and put the
 question or reason on the following line. The sender can reply to a question
@@ -138,10 +234,13 @@ Questions, approval waits, resumed work, and final results go back to the
 sending session once it is live and idle.
 Ordinary progress is available in the task history. Set `wake: false` to
 read updates with `a2a_get` instead. Messages and receipts survive a manager
-restart. If a device is offline or the user stopped the session, pending
-messages wait for a live session. Returning results can also resume a parent
-whose node recorded an idle stop or restart. Runtimes such as Paseo can also
-wake a parent they released while idle. If the runtime may have taken a message
+restart. If a device is offline, the user stopped the session, or a new request
+targets a non-assistant offline peer session, pending messages wait for a live
+session. Idle-released assistant conversations are woken automatically for both
+new requests and returning results (once no owner turn is running, subject to
+wake coalescing, rate limits, and hop limits). Returning results can also resume
+a non-assistant parent whose node recorded an idle stop or restart, and runtimes
+such as Paseo can wake a parent they released while idle. If the runtime may have taken a message
 and its reply was lost, the manager checks for delivery evidence. An unresolved
 delivery is shown as `uncertain` for up to ten minutes. It then records
 `unconfirmed` and releases the task's hold on the recipient. A closed receiving
@@ -155,9 +254,14 @@ conversation as text: a line with its title, harness, computer, state and
 folder, then the user's messages, its replies and one line per tool call, cut
 to the last 40,000 bytes. It reads the sessions `a2a_send` can address in the
 same scope, and also read-only sessions in that scope, which take no messages.
-It never reads guest, work-trust, pending, hidden, archived or health sessions,
-or the assistant's own conversations. Reading changes no task and does not
-notify the session.
+It never reads guest, pending, hidden, archived or health sessions,
+or the assistant's own conversations. `a2a_sessions` lists visible assistant
+conversations with `"assistant": true` so Agents can message them via `a2a_send`,
+while `a2a_read` rejects visible assistant conversations with a dedicated privacy
+error (owner conversations are read only with `conversation_read` from an
+assistant conversation); hidden, archived, subagent, or missing targets return
+`A2A session not found` without leaking existence. Reading changes no task and
+does not notify the session.
 
 ```sh
 personad tool a2a_read '{"machine_id":"box","session_id":"runtime.session-1","turns":4}'

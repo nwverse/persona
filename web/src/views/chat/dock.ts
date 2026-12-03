@@ -3,7 +3,7 @@
 // screen. The heights follow the visible viewport (`--kb-h`, lib/viewport.ts), so they shrink with the keyboard.
 import { interactionAsk, interactionTitle } from "../../lib/inbox";
 import type { AgentState, Interaction } from "../../lib/types";
-import type { Segment } from "../../lib/turns";
+import type { Segment, Step } from "../../lib/turns";
 
 /** A share of the visible height, capped at `cap` px, as a CSS length. */
 export function visibleShare(share: number, cap?: number): string {
@@ -62,9 +62,9 @@ export interface NextWaiting {
   count: number;
 }
 
-/** The cards other chats wait on you with (#4091): the same list "Overview"'s "Needs you" shows, this chat's taken out. */
+/** Authoritative cards other chats wait on you with (#4091): the same list "Overview"'s "Needs you" shows, this chat's taken out. */
 export function nextWaiting(all: Interaction[], mid: string, sid: string): NextWaiting | null {
-  const others = all.filter((ix) => ix.machine_id !== mid || ix.session_id !== sid);
+  const others = all.filter((ix) => !ix.mirror_of && (ix.machine_id !== mid || ix.session_id !== sid));
   return others.length ? { ix: others[0], count: others.length } : null;
 }
 
@@ -83,6 +83,11 @@ export const RETRY_IDLE_GRACE_MS = 2_000;
  * at work (#3654): the transcript has the message before the node's next sessions push says working, and in between the
  * chat showed nothing. True for AWAIT_MS after the message; never while offline or waiting on you.
  */
+/** Background task notices (e.g., task completions or server-restart stops) are not assistant output. */
+export function isTaskNoticeStep(step: Step): boolean {
+  return step.kind === "notice" && Boolean(step.item?.task);
+}
+
 export function awaitingTurn(
   last: Pick<Segment, "user" | "steps" | "answer"> | undefined,
   state: AgentState,
@@ -92,8 +97,10 @@ export function awaitingTurn(
   settled = false,
 ): boolean {
   if (!last?.user || last.answer || settled) return false;
-  // Opening a completed exchange must not revive it. An unanswered tool/thought can precede the hub's working state.
-  if (last.steps.length && !last.steps.some(s => s.kind === "thinking" || (s.kind === "tool" && !s.result))) return false;
+  // Opening a completed exchange must not revive it. Background task notices are not assistant work,
+  // and an unanswered tool/thought can precede the hub's working state.
+  const assistantSteps = last.steps.filter((s) => !isTaskNoticeStep(s));
+  if (assistantSteps.length && !assistantSteps.some(s => s.kind === "thinking" || (s.kind === "tool" && !s.result))) return false;
   if (state !== "idle" && state !== "unread" && state !== "unknown") return false;
   const at = last.user.ts ? Date.parse(last.user.ts) : NaN;
   if (Number.isNaN(at) || now - at >= AWAIT_MS) return false;

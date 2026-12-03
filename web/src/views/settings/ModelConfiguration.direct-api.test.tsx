@@ -40,6 +40,7 @@ const models: Record<"messages" | "responses" | "chat", ProviderModel[]> = {
 };
 type Call = { path: string; method: string; body?: Record<string, unknown>; headers: Headers };
 let calls: Call[];
+let previewWarning: (body: Record<string, unknown>) => string;
 let current: ModelPurpose;
 let result: Record<string, unknown> | undefined;
 let root: Root;
@@ -49,11 +50,12 @@ const flush = async () => { for (let i = 0; i < 6; i++) await act(async () => { 
 const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]')!;
 const button = (label: string, scope: ParentNode = document) => [...scope.querySelectorAll<HTMLButtonElement>("button")].find((node) => node.textContent === label)!;
 const select = (label: string) => [...dialog().querySelectorAll<HTMLSelectElement>("select")].find((node) => node.closest("label")?.querySelector("span")?.textContent === label)!;
-const modelInput = () => dialog().querySelector<HTMLInputElement>("input")!;
+const modelInput = () => dialog().querySelector<HTMLInputElement>("input");
+const otherModelButton = () => dialog().querySelector<HTMLButtonElement>('[data-testid="api-model-other"]');
 const options = (node: HTMLSelectElement) => [...node.options].map((option) => option.value);
 const probes = () => calls.filter((call) => call.path.endsWith("/launchers/test"));
 const writes = () => calls.filter((call) => ["PUT", "PATCH", "DELETE"].includes(call.method)
-  || (call.method === "POST" && !["/api/v1/launchers/test", "/api/v1/launchers/discover"].includes(call.path)));
+  || (call.method === "POST" && !["/api/v1/launchers/test", "/api/v1/launchers/discover", "/api/v1/launchers/api-risk"].includes(call.path)));
 
 async function choose(node: HTMLSelectElement, value: string) {
   await act(async () => {
@@ -64,7 +66,11 @@ async function choose(node: HTMLSelectElement, value: string) {
 }
 function typeModel(value: string) {
   act(() => {
-    const input = modelInput();
+    const toggle = otherModelButton();
+    if (toggle) toggle.click();
+  });
+  act(() => {
+    const input = modelInput()!;
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
     input.dispatchEvent(new Event("input", { bubbles: true }));
   });
@@ -90,6 +96,7 @@ async function render() {
 beforeEach(async () => {
   await initI18n("zh-Hans");
   calls = [];
+  previewWarning = () => "";
   result = undefined;
   providers[2].chat_effort = true;
   models.chat[2] = { id: "chat-none", efforts: [], no_effort: true };
@@ -98,6 +105,7 @@ beforeEach(async () => {
     const path = String(input).split("?")[0];
     const method = init?.method ?? "GET";
     const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined;
+    if (path.endsWith("/launchers/api-risk")) return json({ api_warning: previewWarning(body!) });
     calls.push({ path, method, body, headers: new Headers(init?.headers) });
     if (path.endsWith("/model-config")) return json({ purposes: [current], providers });
     if (path.endsWith("/purposes/assistant.supervise")) return json({ error: "not found" }, 404);
@@ -127,6 +135,20 @@ describe.each(["kb", "inbox.triage", "agent.delegate"])("%s Direct API editor", 
     };
   });
 
+  it("clears the saved warning when a model-only draft preview returns none", async () => {
+    current.api_warning = "Saved Claude account risk";
+    current.override!.model = "claude-example";
+    current.effective.model = "claude-example";
+    previewWarning = (body) => (body.binding as { model: string }).model.includes("claude") ? current.api_warning! : "";
+    await render();
+    expect(dialog().textContent).toContain(current.api_warning);
+    typeModel("other-model");
+    await flush();
+    expect(dialog().querySelector('[data-testid="claude-api-warning"]')).toBeNull();
+    expect(modelInput()?.value).toBe("other-model");
+    expect(writes()).toEqual([]);
+  });
+
   it("replaces Unverified with the successful draft result instead of keeping contradictory badges", async () => {
     current.status = "未验证"; // i18n-ignore: stable protocol sentinel.
     await render();
@@ -141,10 +163,11 @@ describe.each(["kb", "inbox.triage", "agent.delegate"])("%s Direct API editor", 
     await render();
     expect(calls.filter((call) => call.path.endsWith("/launchers/discover")).map((call) => call.body)).toEqual([{ name: "messages" }]);
     expect(options(select(t("settings-modelconfiguration.api_models")))).toEqual(["", "saved-manual-model", "messages-default", "messages-new"]);
-    expect(modelInput().value).toBe("saved-manual-model");
+    expect(modelInput()?.value).toBe("saved-manual-model");
     expect(select(t("settings-modelconfiguration.effort")).value).toBe("provider-special");
     await choose(select(t("settings-modelconfiguration.api_models")), "messages-new");
-    expect(modelInput().value).toBe("messages-new");
+    expect(modelInput()).toBeNull();
+    expect(otherModelButton()).not.toBeNull();
     expect(options(select(t("settings-modelconfiguration.effort")))).toEqual(["", "provider-special", "low", "high"]);
     await choose(select(t("settings-modelconfiguration.effort")), "high");
     typeModel("private/manual-model");
@@ -230,7 +253,7 @@ describe.each(["kb", "inbox.triage", "agent.delegate"])("%s Direct API editor", 
     expect(current).toEqual(saved);
     await act(async () => button(t("common.cancel"), dialog()).click());
     await open();
-    expect(modelInput().value).toBe("saved-manual-model");
+    expect(modelInput()?.value).toBe("saved-manual-model");
     expect(select(t("settings-modelconfiguration.effort")).value).toBe("provider-special");
     expect(dialog().textContent).not.toContain(t("settings-modelconfiguration.api_test_ok", { ms: 42 }));
   });

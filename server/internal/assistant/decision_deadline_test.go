@@ -124,6 +124,10 @@ func TestIrreversibleDecisionIsOnlyRemindedAtTheDeadline(t *testing.T) {
 	if todoNow(s, todo.ID).Supervision.State != reviewNeedsUser {
 		t.Fatal("no longer waits for the user")
 	}
+	// the list keeps the passed deadline beside "never": the row says how long it has waited past it (#18758)
+	if listed, ok := s.todoAsks(context.Background())[todo.ID]; !ok || !listed.Deadline.Equal(a.Deadline) || listed.Default != defaultNever {
+		t.Fatalf("listed ask after the reminder: %+v, want deadline %s and never", listed.TodoDecisionAsk, a.Deadline)
+	}
 	if n := deadlinePushes(f, todo.ID); n != pushes+1 {
 		t.Fatalf("%d reminder pushes, want 1", n-pushes)
 	}
@@ -270,7 +274,7 @@ func TestParseDeadline(t *testing.T) {
 
 // ---- ask_user ----
 
-const askDeadlineArgsJSON = `{"deadline":"%s","reversible":%s,"questions":[{"question":"Merge the release PR now?","header":"Merge",` +
+const askDeadlineArgsJSON = `{"why_owner":"priority","deadline":"%s","reversible":%s,"questions":[{"question":"Merge the release PR now?","header":"Merge",` +
 	`"recommend":"Merge","options":[{"label":"Merge","description":"CI is green"},{"label":"Wait"}]}]}`
 
 // askWith is askTodoEnv.ask with args, the card expiring unanswered.
@@ -533,6 +537,10 @@ func TestFailedDefaultRemindsInsteadOfRetrying(t *testing.T) {
 	a := askOf(s, todo.ID)
 	if !a.AcceptedAt.IsZero() || a.ByDefault || a.DueAt.IsZero() {
 		t.Fatalf("ask after a failed default: %+v", a)
+	}
+	// still the owner's, and the list says so beside the passed deadline (#18758)
+	if listed, ok := s.todoAsks(context.Background())[todo.ID]; !ok || !listed.Deadline.Equal(a.Deadline) || listed.Default != defaultNever {
+		t.Fatalf("listed ask after a failed default: %+v, want deadline %s and never", listed.TodoDecisionAsk, a.Deadline)
 	}
 	if n := deadlinePushes(f, todo.ID); n != pushes+1 {
 		t.Fatalf("%d reminders, want 1", n-pushes)

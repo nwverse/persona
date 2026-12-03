@@ -3,7 +3,7 @@ import { t } from "../../i18n";
 import { useChosenManager, useKnownDefault, useShownManager } from "../../lib/manager-choice";
 import { managerOrder, useRoster } from "../../lib/managers";
 import { Loading } from "../../ui/atoms";
-import { Group, Row } from "./SettingsParts";
+import { Group, Row, settingsFieldClass } from "./SettingsParts";
 
 /**
  * Which manager a configuration editor reads and writes, independently of late requests (its children are drawn again
@@ -12,7 +12,7 @@ import { Group, Row } from "./SettingsParts";
  * pick counts before). `pick`: an editor outside those pages (the hub's download mirrors) with its own picker,
  * starting on the current assistant and kept in the address (`?manager=`).
  */
-export function ConfigurationManager({ children, title, rowLabel, hint, hideSingle = false, pick = false }: {
+export function ConfigurationManager({ children, title, rowLabel, hint, hideSingle = false, pick = false, manager }: {
   children: (manager: string) => ReactNode;
   title?: string;
   /** A shorter label beside the picker, when the group title already names it. */
@@ -20,7 +20,9 @@ export function ConfigurationManager({ children, title, rowLabel, hint, hideSing
   hint?: string;
   hideSingle?: boolean;
   pick?: boolean;
+  manager?: string;
 }) {
+  if (manager) return <div key={manager}>{children(manager)}</div>;
   return pick ? <PickedManager title={title} rowLabel={rowLabel} hint={hint} hideSingle={hideSingle}>{children}</PickedManager> : <CurrentManager>{children}</CurrentManager>;
 }
 
@@ -52,7 +54,7 @@ function PickedManager({ children, title, rowLabel, hint, hideSingle }: {
     {(!hideSingle || managers.length > 1 || !valid) && <Group title={label} footer={hint ?? t("settings-assistantsettings.configuration_target_hint")}>
       <Row label={rowLabel ?? label}>
         <select aria-label={label} value={manager} disabled={!managers.length}
-          className="min-w-0 max-w-full rounded-control bg-field px-3 py-2 text-[13px] text-ink shadow-inset-field"
+          className={settingsFieldClass}
           onChange={(e) => {
             const target = e.target.value;
             setPicked(target);

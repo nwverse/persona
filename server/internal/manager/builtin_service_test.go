@@ -285,6 +285,27 @@ var cancelAfterRestart = func() {}
 
 const goodBinary = "#!/bin/sh\necho personad test\n"
 
+func TestBuiltinControlledReplacementDrainsBeforeRestart(t *testing.T) {
+	_, write, restarts := newBinaryEnv(t, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var drained, askedIdle atomic.Bool
+	runAssistant = func(run context.Context, _ update.Build, _ io.Reader, hooks assistant.MainHooks) error {
+		hooks.Ready(func(context.Context) (bool, string) {
+			askedIdle.Store(true)
+			return false, "busy"
+		})
+		write(goodBinary+"# controlled candidate\n", 0o755)
+		<-run.Done()
+		drained.Store(true)
+		return run.Err()
+	}
+	err := RunBuiltinWithCutover(ctx, update.Build{}, io.Discard, func() error { return nil }, func() bool { return true })
+	if err != nil || !drained.Load() || askedIdle.Load() || restarts.Load() != 0 {
+		t.Fatalf("controlled drain: stopped=%t, asked idle=%t, exec count=%d, err=%v", drained.Load(), askedIdle.Load(), restarts.Load(), err)
+	}
+}
+
 // runBuiltin runs RunBuiltin until done is closed (or a restart worked), with main standing in for the manager:
 // it is given the idle the manager would give, and runs until its context ends. It returns the output, how many
 // times the manager ran, and RunBuiltin's error.
@@ -390,13 +411,28 @@ func TestBuiltinNewBinaryWaitsForIdle(t *testing.T) {
 	}
 }
 
-// (a) Busy for longer than idleMost: it starts again anyway, and says so.
-func TestBuiltinNewBinaryIdleBound(t *testing.T) {
+// Work continues even after the former forced-restart deadline.
+func TestBuiltinNewBinaryKeepsWaitingWhileBusy(t *testing.T) {
 	_, write, restarts := newBinaryEnv(t, nil)
 	idleMost = 50 * time.Millisecond
-	out, _, err := runBuiltin(t, func(context.Context) (bool, string) { return false, "answering 1 request(s) of the hub's" },
-		func(int) { write(goodBinary+"# new\n", 0o755) }, nil)
-	if err != nil || restarts.Load() != 1 || !strings.Contains(out, "still not idle after 50ms (answering 1 request(s) of the hub's): starting again on the new binary anyway") {
+	checked := make(chan struct{}, 1)
+	var idle atomic.Bool
+	out, _, err := runBuiltin(t, func(context.Context) (bool, string) {
+		select {
+		case checked <- struct{}{}:
+		default:
+		}
+		return idle.Load(), "answering a Hub request"
+	}, func(int) {
+		write(goodBinary+"# new\n", 0o755)
+		<-checked
+		<-time.After(2 * idleMost)
+		if restarts.Load() != 0 {
+			t.Error("restarted before the manager was idle")
+		}
+		idle.Store(true)
+	}, nil)
+	if err != nil || restarts.Load() != 1 || !strings.Contains(out, "answering a Hub request") {
 		t.Fatalf("err %v, restarts %d\n%s", err, restarts.Load(), out)
 	}
 }
@@ -521,16 +557,24 @@ func TestBuiltinNewBinaryHangs(t *testing.T) {
 	}
 }
 
-// (a) An Idle that does not answer (its database stuck) counts as busy; idleMost still holds.
+// An Idle that does not answer counts as busy until it recovers.
 func TestBuiltinIdleThatHangs(t *testing.T) {
 	_, write, restarts := newBinaryEnv(t, nil)
 	idleMost = 100 * time.Millisecond
 	stuck := make(chan struct{})
-	defer close(stuck)
-	out, _, err := runBuiltin(t, func(context.Context) (bool, string) { <-stuck; return true, "" },
-		func(int) { write(goodBinary+"# new\n", 0o755) }, nil)
-	if err != nil || restarts.Load() != 1 || !strings.Contains(out, "does not answer") || !strings.Contains(out, "anyway") {
-		t.Fatalf("err %v, restarts %d\n%s", err, restarts.Load(), out)
+	var out syncBuffer
+	_, err := runBuiltinTo(t, &out, func(context.Context) (bool, string) { <-stuck; return true, "" },
+		func(int) {
+			write(goodBinary+"# new\n", 0o755)
+			waitFor(t, "an unresponsive idle check", func() bool { return strings.Contains(out.String(), "does not answer") })
+			<-time.After(2 * idleMost)
+			if restarts.Load() != 0 {
+				t.Error("restarted while the idle check was unresponsive")
+			}
+			close(stuck)
+		}, nil)
+	if err != nil || restarts.Load() != 1 || !strings.Contains(out.String(), "does not answer") {
+		t.Fatalf("err %v, restarts %d\n%s", err, restarts.Load(), out.String())
 	}
 }
 
@@ -554,6 +598,10 @@ func TestBuiltinCheckedAgainBeforeExec(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			bin, write, restarts := newBinaryEnv(t, nil)
+			// Idle changes the file before it answers. An answer later than idleCheck counts as no answer, and
+			// waitIdle's own next look would then see the change and drop the restart before the check right
+			// before the exec, the one this test is about (#18701): the production value leaves the answer time.
+			idleCheck = 10 * time.Second
 			if err := os.Link(bin, bin+".start"); err != nil { // keep the start file to put it back
 				t.Fatal(err)
 			}

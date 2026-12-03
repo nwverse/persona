@@ -92,7 +92,7 @@ func (s *Service) spawnReported(from, to string) {
 	}
 	c.Reported = true
 	b.st.Spawned[from] = c
-	s.saveRelayLocked()
+	s.saveRelayBestEffortLocked()
 }
 
 // assistantTurnSettled: a turn of machine's session sid ended and stayed still. For an assistant conversation, a
@@ -115,6 +115,7 @@ func (s *Service) assistantTurnSettled(ctx context.Context, machine, sid string)
 			cmp.Or(sess.TurnErrorKind, "-"), cmp.Or(sess.TurnErrorCode, turnErrorCode(sess.TurnError), "-"))
 	}
 	s.spawnedTurnSettled(ctx, sess, failed)
+	s.recoverCardWakes(ctx, machine, sess)
 	s.recoverMissingReply(ctx, machine, sess)
 	if !failed {
 		s.inboxPostEvery(ctx, machine, sid) // a task set to put every run in the Inbox (inbox_post.go)
@@ -143,7 +144,7 @@ func (s *Service) spawnedTurnSettled(ctx context.Context, sess proto.Session, fa
 	}
 	c.Noticed = true // one notice, whatever comes of it
 	b.st.Spawned[sid] = c
-	s.saveRelayLocked()
+	s.saveRelayBestEffortLocked()
 	b.mu.Unlock()
 	hop, answer := 0, false
 	name, err := s.relayFrom(ctx, sid)
@@ -171,13 +172,24 @@ func (s *Service) spawnedTurnSettled(ctx context.Context, sess proto.Session, fa
 
 // relayOrQueue puts msg into assistant conversation to: now, or queued behind its turn (drainRelays sends it then).
 func (s *Service) relayOrQueue(ctx context.Context, to string, msg relayMsg) {
-	machine := s.settings(ctx).MachineID
+	s.relayOrQueueOn(ctx, s.directionMachine(ctx, s.settings(ctx), to), to, msg)
+}
+
+// relayOrQueueOn is relayOrQueue targeting an explicit machine (falling back to directionMachine when empty).
+func (s *Service) relayOrQueueOn(ctx context.Context, machine, to string, msg relayMsg) {
+	if machine == "" {
+		machine = s.directionMachine(ctx, s.settings(ctx), to)
+	}
 	c, ok := s.session(ctx, machine, to)
 	if !ok || c.Status == proto.StatusWorking || c.Starting || s.relayWaits(to, msg) {
 		if s.queueRelay(to, msg) > 0 {
 			s.publish(ctx) // shown waiting above its composer
-			if ok && c.Status != proto.StatusWorking && !c.Starting {
-				s.drainRelays(machine, []proto.Session{c})
+			if ok {
+				if c.Status != proto.StatusWorking && !c.Starting {
+					s.drainRelays(machine, []proto.Session{c})
+				} else {
+					s.drainIfIdle(ctx, machine, to)
+				}
 			}
 		}
 		return
@@ -189,6 +201,7 @@ func (s *Service) relayOrQueue(ctx context.Context, to string, msg relayMsg) {
 		s.logf("relay %s to %s: %v; queued", msg.Tool, short(to), err)
 		if s.queueRelay(to, msg) > 0 {
 			s.publish(ctx)
+			s.scheduleQueuedRetry(machine, to, err)
 		}
 	}
 }

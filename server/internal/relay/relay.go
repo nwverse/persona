@@ -89,6 +89,9 @@ func New(cfg Config, sender Sender, secret []byte, logf func(string, ...any)) (*
 	if len(cfg.Topics) == 0 {
 		return nil, errors.New("relay.json: topics is empty")
 	}
+	if logf == nil {
+		logf = func(string, ...any) {}
+	}
 	block, _ := aes.NewCipher(secret)
 	aead, _ := cipher.NewGCM(block)
 	s := &Server{apns: sender, aead: aead, topics: map[string]bool{}, proxySecret: cfg.ProxySecret, logf: logf, now: time.Now,
@@ -170,14 +173,51 @@ func (s *Server) Handler() http.Handler {
 	})
 }
 
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody))
+	err := dec.Decode(dst)
+	if err == nil {
+		var extra any
+		if tailErr := dec.Decode(&extra); !errors.Is(tailErr, io.EOF) {
+			if tailErr != nil {
+				err = tailErr
+			} else {
+				err = errors.New("trailing json")
+			}
+		}
+	}
+	if err == nil {
+		return true
+	}
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		writeErr(w, http.StatusRequestEntityTooLarge, "body over 8 KB")
+		return false
+	}
+	writeErr(w, http.StatusBadRequest, "bad json")
+	return false
+}
+
+func bearerGrant(r *http.Request) (string, bool) {
+	headers := r.Header.Values("Authorization")
+	if len(headers) != 1 {
+		return "", false
+	}
+	scheme, value, ok := strings.Cut(strings.TrimSpace(headers[0]), " ")
+	value = strings.TrimSpace(value)
+	if !ok || !strings.EqualFold(scheme, "Bearer") || value == "" || strings.ContainsAny(value, " \t\r\n,") {
+		return "", false
+	}
+	return value, true
+}
+
 func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	if !s.regLimit.allow("ip:"+s.clientIP(r), s.now()) {
 		writeErr(w, http.StatusTooManyRequests, "too many registrations")
 		return
 	}
 	var body relayproto.RegisterRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, maxBody)).Decode(&body); err != nil {
-		writeErr(w, http.StatusBadRequest, "bad json")
+	if !decodeJSONBody(w, r, &body) {
 		return
 	}
 	switch {
@@ -204,7 +244,12 @@ var liveActivityKeys = map[string]bool{
 }
 
 func (s *Server) push(w http.ResponseWriter, r *http.Request) {
-	g, err := s.open(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	tok, ok := bearerGrant(r)
+	if !ok {
+		writeErr(w, http.StatusUnauthorized, "bad grant")
+		return
+	}
+	g, err := s.open(tok)
 	if err != nil {
 		writeErr(w, http.StatusUnauthorized, err.Error())
 		return
@@ -213,13 +258,16 @@ func (s *Server) push(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "topic not served by this relay")
 		return
 	}
+	if s.apns == nil {
+		writeErr(w, http.StatusServiceUnavailable, "apns not configured")
+		return
+	}
 	if !s.pushLimit.allow("dev:"+g.Token, s.now()) {
 		writeErr(w, http.StatusTooManyRequests, "too many pushes for this device")
 		return
 	}
 	var req PushRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, maxBody)).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "bad json")
+	if !decodeJSONBody(w, r, &req) {
 		return
 	}
 	out, status, msg := s.envelope(g, req)
@@ -342,7 +390,9 @@ func (s *Server) clientIP(r *http.Request) string {
 	// Only behind the Worker (it proved it with the secret): the first X-Forwarded-For entry is the client it saw.
 	if s.proxySecret != "" {
 		if f := r.Header.Get("X-Forwarded-For"); f != "" {
-			return strings.TrimSpace(strings.Split(f, ",")[0])
+			if ip := strings.TrimSpace(strings.Split(f, ",")[0]); ip != "" {
+				return ip
+			}
 		}
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -370,7 +420,11 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 }
 
 // sweepAbove: past this many keys, a new key first forgets the buckets that have refilled.
-const sweepAbove = 50000
+// maxBuckets: hard ceiling on tracked keys so a flood of distinct IPs or tokens cannot exhaust memory between sweeps.
+const (
+	sweepAbove = 50000
+	maxBuckets = 2 * sweepAbove
+)
 
 // limiter is a token bucket per key.
 type limiter struct {
@@ -378,6 +432,7 @@ type limiter struct {
 	perMin  float64
 	burst   float64
 	refill  time.Duration // an empty bucket is full again after this
+	maxKeys int           // hard ceiling on len(buckets); defaults to maxBuckets when <= 0
 	buckets map[string]*bucket
 	swept   time.Time // last time allow forgot the refilled buckets
 }
@@ -389,7 +444,7 @@ type bucket struct {
 
 func newLimiter(perMin, burst float64) *limiter {
 	return &limiter{perMin: perMin, burst: burst,
-		refill: time.Duration(burst / perMin * float64(time.Minute)), buckets: map[string]*bucket{}}
+		refill: time.Duration(burst / perMin * float64(time.Minute)), maxKeys: maxBuckets, buckets: map[string]*bucket{}}
 }
 
 func (l *limiter) allow(key string, now time.Time) bool {
@@ -397,21 +452,39 @@ func (l *limiter) allow(key string, now time.Time) bool {
 	defer l.mu.Unlock()
 	b := l.buckets[key]
 	if b == nil {
+		capKeys := l.maxKeys
+		if capKeys <= 0 {
+			capKeys = maxBuckets
+		}
 		// Forget the buckets that have refilled: a new one starts full, so no answer changes. At most once per refill
 		// time: otherwise every new key of a flood scans the whole table under the lock, usually forgetting nothing.
-		if len(l.buckets) > sweepAbove && now.Sub(l.swept) >= l.refill {
-			l.swept = now
-			for k, v := range l.buckets {
-				if now.Sub(v.at) > l.refill {
-					delete(l.buckets, k)
+		if len(l.buckets) > sweepAbove || len(l.buckets) >= capKeys {
+			if !l.swept.IsZero() && now.Before(l.swept) {
+				l.swept = now
+			}
+			if l.swept.IsZero() || now.Sub(l.swept) >= l.refill {
+				l.swept = now
+				for k, v := range l.buckets {
+					if now.Sub(v.at) > l.refill {
+						delete(l.buckets, k)
+					} else if now.Before(v.at) {
+						v.at = now
+					}
 				}
 			}
+		}
+		if len(l.buckets) >= capKeys {
+			return false
 		}
 		b = &bucket{tokens: l.burst, at: now}
 		l.buckets[key] = b
 	}
-	b.tokens = min(l.burst, b.tokens+now.Sub(b.at).Minutes()*l.perMin)
-	b.at = now
+	if elapsed := now.Sub(b.at); elapsed > 0 {
+		b.tokens = min(l.burst, b.tokens+elapsed.Minutes()*l.perMin)
+		b.at = now
+	} else if elapsed < 0 {
+		b.at = now
+	}
 	if b.tokens < 1 {
 		return false
 	}
@@ -437,7 +510,11 @@ func Run(ctx context.Context, path string) error {
 		return fmt.Errorf("relay apns key: %w", err)
 	}
 	client.Base = cfg.APNsBase
-	secret, err := loadSecret(expand(cfg.SecretPath, filepath.Join(filepath.Dir(path), "relay.secret")))
+	secretPath, err := expand(cfg.SecretPath, filepath.Join(filepath.Dir(path), "relay.secret"))
+	if err != nil {
+		return err
+	}
+	secret, err := loadSecret(secretPath)
 	if err != nil {
 		return err
 	}
@@ -498,34 +575,70 @@ func serve(ctx context.Context, ln net.Listener, hs *http.Server) error {
 	return nil
 }
 
-func expand(p, def string) string {
+func expand(p, def string) (string, error) {
 	if p == "" {
-		return def
+		return def, nil
 	}
-	if strings.HasPrefix(p, "~/") {
-		home, _ := os.UserHomeDir()
-		return home + p[1:]
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return "", fmt.Errorf("relay secret path %q: cannot determine home directory", p)
+		}
+		return home + p[1:], nil
 	}
-	return p
+	return p, nil
 }
 
 // loadSecret reads the grant secret, creating it (0600) the first time.
 func loadSecret(path string) ([]byte, error) {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		b = make([]byte, 32)
-		_, _ = rand.Read(b)
-		if err := os.WriteFile(path, b, 0o600); err != nil {
-			return nil, fmt.Errorf("relay secret: %w", err)
+		b, err = createSecret(path)
+		if err == nil {
+			log.Printf("relay: created %s; losing it makes every phone register again", path)
+			return b, nil
 		}
-		log.Printf("relay: created %s; losing it makes every phone register again", path)
-		return b, nil
+		if !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
+		b, err = os.ReadFile(path) // another first run linked its secret first, whole
 	}
 	if err != nil {
 		return nil, fmt.Errorf("relay secret: %w", err)
 	}
 	if len(b) != 32 {
 		return nil, fmt.Errorf("relay secret %s: want 32 bytes, got %d", path, len(b))
+	}
+	return b, nil
+}
+
+// createSecret makes a new secret at path. It writes and syncs a temporary file beside path, then hard-links it into
+// place, which fails if path exists: path never names a partly written secret, so a first run racing another one
+// reads the whole secret the winner linked rather than an empty file. An error that wraps os.ErrExist means another
+// run created path first.
+func createSecret(path string) ([]byte, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return nil, fmt.Errorf("relay secret: %w", err)
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("relay secret: %w", err)
+	}
+	f, err := os.CreateTemp(dir, ".relay-secret-*") // 0600
+	if err != nil {
+		return nil, fmt.Errorf("relay secret: %w", err)
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	_, werr := f.Write(b)
+	serr := f.Sync()
+	cerr := f.Close()
+	if err := errors.Join(werr, serr, cerr); err != nil {
+		return nil, fmt.Errorf("relay secret: %w", err)
+	}
+	if err := os.Link(tmp, path); err != nil {
+		return nil, fmt.Errorf("relay secret: %w", err)
 	}
 	return b, nil
 }

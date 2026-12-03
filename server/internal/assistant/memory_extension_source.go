@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -41,6 +42,10 @@ const (
 	// first; memoryInboxMax the most the Inbox's helper is given, as much as an extension's Inbox context was.
 	memoryRecallMax = 3072
 	memoryInboxMax  = 1 << 10
+	// memoryProjectScopePrefix marks project-scoped tags ("scope:project:<project>") on extension memory entries.
+	memoryProjectScopePrefix = "scope:project:"
+	// memoryProjectRecallBoost is added to the recall score of entries matching the active project scope.
+	memoryProjectRecallBoost = 200
 )
 
 // memoryExtensionCache is the memoryExtensionSource of the extensions' manager: the merged batch of every memory
@@ -140,7 +145,8 @@ func (c *memoryExtensionCache) read(ctx context.Context, gen uint64, done chan s
 
 // memoryReadBounds are the bounds of memory_extension_wire.go, for the extensions' manager.
 func memoryReadBounds() extmgr.MemoryReadBounds {
-	return extmgr.MemoryReadBounds{PageLimit: memoryExtensionPageLimit, ReadTimeout: memoryExtensionReadTimeout, TotalMost: memoryExtensionTotalMost,
+	return extmgr.MemoryReadBounds{PageLimit: memoryExtensionPageLimit, MaxPages: memoryExtensionMaxPages,
+		ReadTimeout: memoryExtensionReadTimeout, TotalMost: memoryExtensionTotalMost,
 		CallTimeout: memoryExtensionCallTimeout, AnswerMost: memoryExtensionAnswerMost}
 }
 
@@ -231,7 +237,7 @@ func (s *Service) assembleExtension(ctx context.Context, f assembleFor, b memory
 	if len(all) == 0 {
 		return assembled{}
 	}
-	f.ExtensionStanding = b.standingBudget()
+	f.ExtensionStanding = b.standingBudget(s.memoryExtensionStandingBytes(ctx))
 	return assembleEntries(all, f, info)
 }
 
@@ -273,9 +279,9 @@ func mostImportantWithin(entries []proto.AssistantEntry, most int) []proto.Assis
 }
 
 // ownersPersonal says whether conversation session on machine may be given what is about the owner: the owner's own
-// assistant machine, not a guest's conversation or a work computer.
+// assistant machine, not a guest's conversation.
 func (s *Service) ownersPersonal(ctx context.Context, machine, session string) bool {
-	if machine == "" || machine != s.settings(ctx).MachineID || s.isWorkMachine(machine) {
+	if machine == "" || machine != s.settings(ctx).MachineID {
 		return false
 	}
 	_, guest, err := s.guestOf(ctx, machine, session)
@@ -321,7 +327,7 @@ func (s *Service) withStandingMemory(ctx context.Context, machine, session, snap
 // on machine (an agent the assistant starts, a to-do handed to a new Agent): general entries query (what it is asked)
 // bears on, only on the owner's own computer; never a sensitive one, as no confirmed plan named their categories.
 func (s *Service) agentStartMemory(ctx context.Context, machine, query string) string {
-	if machine == "" || machine != s.settings(ctx).MachineID || s.isWorkMachine(machine) {
+	if machine == "" || machine != s.settings(ctx).MachineID {
 		return ""
 	}
 	b := s.extensionMemoryBatch(ctx)
@@ -360,18 +366,200 @@ type recalledMemory struct {
 	Text string `json:"text"`
 }
 
+// normalizeRecallProject canonicalizes a project identifier for case- and whitespace-insensitive matching.
+func normalizeRecallProject(project string) string {
+	return strings.ToLower(strings.TrimSpace(project))
+}
+
+// resolveRecallProject determines the effective project filter for a recall call. Today it uses the
+// caller-supplied explicit project; future space-to-project bindings can supply a fallback here without
+// coupling tool dispatch or recall scoring to the project's source.
+func (s *Service) resolveRecallProject(_ context.Context, _ string, explicitProject string) string {
+	return normalizeRecallProject(explicitProject)
+}
+
+// projectScopeMatch inspects an entry's tags for "scope:project:<X>" markers (case-insensitive, ignoring
+// empty <X>) and reports whether the entry carries any project scope tag and whether one of them matches
+// normProject (already normalized via normalizeRecallProject).
+func projectScopeMatch(tags []string, normProject string) (hasProjectScope, matchesProject bool) {
+	for _, raw := range tags {
+		trimmed := strings.TrimSpace(raw)
+		if len(trimmed) <= len(memoryProjectScopePrefix) || !strings.EqualFold(trimmed[:len(memoryProjectScopePrefix)], memoryProjectScopePrefix) {
+			continue
+		}
+		scoped := normalizeRecallProject(trimmed[len(memoryProjectScopePrefix):])
+		if scoped == "" {
+			continue
+		}
+		hasProjectScope = true
+		if normProject != "" && scoped == normProject {
+			matchesProject = true
+		}
+	}
+	return hasProjectScope, matchesProject
+}
+
 // recallExtensionMemory is the memory extension's entries a recall in conversation session returns (scene 2): its own
 // track's, general ones from elsewhere and sensitive ones from elsewhere only when the conversation carries their
-// categories; with tag only those it names; the most important within memoryRecallMax.
-func (s *Service) recallExtensionMemory(ctx context.Context, session, tag string) []recalledMemory {
-	b := s.extensionMemoryBatch(ctx).about(tag)
+// categories; with tag, full-term matches come first and remaining budget is backfilled by multi-term hit count and
+// subject/rank relevance; when project is non-empty, entries tagged with another scope:project:<other> are excluded
+// and entries tagged with matching scope:project:<project> receive +200 score while global entries stay unchanged;
+// at most memoryRecallMax bytes.
+func (s *Service) recallExtensionMemory(ctx context.Context, session, tag, project string) []recalledMemory {
+	b := s.extensionMemoryBatch(ctx)
 	if len(b.Entries) == 0 {
 		return nil
 	}
+	// Enforce visibility and category checks before scoring so hidden or sensitive entries never leak.
 	a := s.assembleExtension(ctx, s.assembleForConversation(ctx, session, assembleRecall), b)
+	if len(a.Entries) == 0 {
+		return nil
+	}
+	terms := uniqueQueryTerms(tag)
+	normProject := normalizeRecallProject(project)
+	if len(terms) == 0 && normProject == "" {
+		var out []recalledMemory
+		for _, e := range mostImportantWithin(a.Entries, memoryRecallMax) {
+			out = append(out, recalledMemory{ID: e.ID, Text: e.Text})
+		}
+		return out
+	}
+	byID := make(map[string]memoryExtensionEntry, len(b.Entries))
+	for _, orig := range b.Entries {
+		byID[memoryExtensionIDPrefix+orig.ID] = orig
+	}
+	type scored struct {
+		entry        proto.AssistantEntry
+		fullMatch    bool
+		matchedTerms int
+		score        int
+		rank         int
+		order        int
+	}
+	var candidates []scored
+	for idx, e := range a.Entries {
+		orig := byID[e.ID]
+		matchesProject := false
+		if normProject != "" {
+			hasProjectScope, matchedProj := projectScopeMatch(orig.Tags, normProject)
+			if hasProjectScope && !matchedProj {
+				continue
+			}
+			matchesProject = matchedProj
+		}
+		projectBoost := 0
+		if matchesProject {
+			projectBoost = memoryProjectRecallBoost
+		}
+		if len(terms) == 0 {
+			candidates = append(candidates, scored{
+				entry:     e,
+				fullMatch: true,
+				score:     orig.Rank + projectBoost,
+				rank:      orig.Rank,
+				order:     idx,
+			})
+			continue
+		}
+		matched, subjectHits, exactSubjectHits := scoreRecallEntry(orig, terms)
+		if matched == 0 {
+			continue
+		}
+		candidates = append(candidates, scored{
+			entry:        e,
+			fullMatch:    matched == len(terms),
+			matchedTerms: matched,
+			score:        exactSubjectHits*40 + subjectHits*15 + matched*10 + orig.Rank + projectBoost,
+			rank:         orig.Rank,
+			order:        idx,
+		})
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	slices.SortStableFunc(candidates, func(x, y scored) int {
+		if x.fullMatch != y.fullMatch {
+			if x.fullMatch {
+				return -1
+			}
+			return 1
+		}
+		if c := cmp.Compare(y.matchedTerms, x.matchedTerms); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(y.score, x.score); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(y.rank, x.rank); c != 0 {
+			return c
+		}
+		return cmp.Compare(y.order, x.order)
+	})
+	left := memoryRecallMax
 	var out []recalledMemory
-	for _, e := range mostImportantWithin(a.Entries, memoryRecallMax) {
-		out = append(out, recalledMemory{ID: e.ID, Text: e.Text})
+	for _, c := range candidates {
+		if len(c.entry.Text) > left {
+			continue
+		}
+		left -= len(c.entry.Text)
+		out = append(out, recalledMemory{ID: c.entry.ID, Text: c.entry.Text})
+		if left == 0 {
+			break
+		}
 	}
 	return out
+}
+
+func uniqueQueryTerms(tag string) []string {
+	var out []string
+	for _, t := range strings.Fields(strings.ToLower(tag)) {
+		if t != "" && !slices.Contains(out, t) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func scoreRecallEntry(e memoryExtensionEntry, terms []string) (matched, subjectHits, exactSubjectHits int) {
+	textLower := strings.ToLower(e.Text)
+	facetLower := strings.ToLower(e.Facet)
+	tagsLower := make([]string, len(e.Tags))
+	for i, v := range e.Tags {
+		tagsLower[i] = strings.ToLower(v)
+	}
+	catsLower := make([]string, len(e.Categories))
+	for i, v := range e.Categories {
+		catsLower[i] = strings.ToLower(v)
+	}
+	for _, term := range terms {
+		inTag := false
+		exactTag := false
+		for _, v := range tagsLower {
+			if strings.Contains(v, term) {
+				inTag = true
+				if v == term {
+					exactTag = true
+				}
+			}
+		}
+		inFacet := facetLower != "" && strings.Contains(facetLower, term)
+		inText := strings.Contains(textLower, term)
+		inCat := false
+		for _, v := range catsLower {
+			if strings.Contains(v, term) {
+				inCat = true
+				break
+			}
+		}
+		if inTag || inFacet || inText || inCat {
+			matched++
+			if inTag || inFacet {
+				subjectHits++
+			}
+			if exactTag || facetLower == term {
+				exactSubjectHits++
+			}
+		}
+	}
+	return matched, subjectHits, exactSubjectHits
 }

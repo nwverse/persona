@@ -6,14 +6,17 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 var errNoInboxItem = i18n.ErrEnglish("inbox-errors.no_item")
@@ -36,6 +39,7 @@ func (s *Service) inboxRoutes() {
 	s.inboxMergeRoutes()
 	s.inboxTodoRoutes()
 	s.inboxSuggestionRoutes()
+	s.inboxSendersRoutes()
 	s.inboxRetryRoutes()
 	s.inboxHandoffRoutes()
 	s.inboxHistoryRoutes()
@@ -48,10 +52,10 @@ func (s *Service) inboxRoutes() {
 			return
 		}
 		if q := r.URL.Query(); q.Has("since") { // only what changed since a list it had (inbox_delta.go)
-			s.writeInboxSince(w, inboxShape{all: q.Get("sources") == "all", lean: q.Get("chain") == "last"}, q.Get("since"))
+			s.writeInboxSince(r.Context(), w, inboxShape{all: q.Get("sources") == "all", lean: q.Get("chain") == "last"}, q.Get("since"))
 			return
 		}
-		s.writeInboxList(w, r.URL.Query().Get("sources") == "all") // from each item's kept bytes (inbox_list_memo.go)
+		s.writeInboxList(r.Context(), w, r.URL.Query().Get("sources") == "all") // from each item's kept bytes (inbox_list_memo.go)
 	})
 	s.handle("GET /api/v1/inbox/{id}", func(w http.ResponseWriter, r *http.Request) {
 		if !s.inboxUp(w, r) {
@@ -68,6 +72,10 @@ func (s *Service) inboxRoutes() {
 		var c InboxItem
 		if ok {
 			c = it.shown()
+			if it.Source == "larkx" {
+				cutoff := time.Now().Add(-inboxKeepDone)
+				b.larkDuplicates(cutoff, b.listedDoneCut(cutoff, true), true).link(&c)
+			}
 		}
 		b.mu.Unlock()
 		if !ok { // a done item of the history memory no longer holds (inbox_history.go)
@@ -82,10 +90,24 @@ func (s *Service) inboxRoutes() {
 			apierr.Write(w, http.StatusNotFound, errNoInboxItem)
 			return
 		}
+		// Its knowledge base chat (inbox_kb_chat.go) and how it can be handed off (inbox_offers.go), for the user's own
+		// apps: an extension reading the item learns nothing of the user's Agents.
+		var chat *inboxKBChat
+		var handoff *assistantwire.InboxHandoffOffers
+		if fullRole(r) {
+			chat = s.itemKBChat(r.Context(), &c)
+			lang := i18n.OfWriter(w) // the relayed request's (its Accept-Language, else the user's)
+			if lang == "" {
+				lang = i18n.FromRequest(r)
+			}
+			handoff = s.inboxHandoffOffers(r.Context(), &c, lang, r.URL.Query().Get("handoff_conversations") == "all")
+		}
 		apierr.WriteJSON(w, struct {
 			InboxItem
-			ReplyTarget *inboxMailTarget `json:"reply_target,omitempty"`
-		}{c, mailTarget(c)})
+			ReplyTarget *inboxMailTarget                  `json:"reply_target,omitempty"`
+			KBChat      *inboxKBChat                      `json:"kb_chat,omitempty"`
+			Handoff     *assistantwire.InboxHandoffOffers `json:"handoff,omitempty"`
+		}{c, mailTarget(c), chat, handoff})
 	})
 	s.handle("POST /api/v1/inbox/{id}/done", func(w http.ResponseWriter, r *http.Request) {
 		if !s.inboxUp(w, r) {
@@ -145,12 +167,14 @@ func (s *Service) inboxRoutes() {
 			return
 		}
 		var in struct {
-			Text            string      `json:"text"`
-			Changes         []DocChange `json:"changes"` // documents: status moves to make with the reply
-			ClientID        string      `json:"client_id"`
-			ExpectedUID     *uint32     `json:"expected_uid"`
-			ExpectedVersion *string     `json:"expected_version"`
-			Card            string      `json:"card"` // the message card it is sent from (sendFromCard)
+			Text            string          `json:"text"`
+			Changes         []DocChange     `json:"changes"` // documents: status moves to make with the reply
+			ClientID        string          `json:"client_id"`
+			ExpectedUID     *uint32         `json:"expected_uid"`
+			ExpectedVersion *string         `json:"expected_version"`
+			ExpectedSender  string          `json:"expected_sender_identity"`
+			SelectedSender  proto.SenderKey `json:"selected_sender,omitempty"`
+			Card            string          `json:"card"` // the message card it is sent from (sendFromCard)
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || strings.TrimSpace(in.Text) == "" && len(in.Changes) == 0 {
 			apierr.Write(w, http.StatusBadRequest, i18n.ErrEnglish("inbox-errors.text_required"))
@@ -158,13 +182,43 @@ func (s *Service) inboxRoutes() {
 		}
 		if !fullRole(r) {
 			// Posted as the user, a "/agent …" comes back as their request and starts an agent (docs/extensions/lark-agent.md).
-			if len(in.Changes) > 0 || assistantwire.AsksAgent(in.Text) {
+			if len(in.Changes) > 0 || assistantwire.AsksAgent(in.Text) || in.SelectedSender != "" {
 				apierr.Write(w, http.StatusForbidden, i18n.ErrEnglish("inbox-errors.reply_text_only"))
 				return
 			}
 		}
+		if in.SelectedSender != "" {
+			if !ownFullDevice(r) {
+				apierr.Write(w, http.StatusForbidden, i18n.ErrEnglish("inbox-errors.reply_text_only"))
+				return
+			}
+			if len(in.Changes) > 0 || !validSelectedSenderKey(in.SelectedSender) || !utf8.ValidString(in.Text) || len(strings.TrimSpace(in.Text)) > maxOutboundMessageBytes {
+				apierr.WriteBody(w, http.StatusBadRequest, map[string]any{
+					"code":      "invalid_sender_selection",
+					"error":     i18n.T(i18n.OfWriter(w), "assistant-outbound.invalid_sender_selection"),
+					"retryable": false,
+					"delivered": "none",
+				})
+				return
+			}
+		}
+		ctx := r.Context()
+		if in.ExpectedSender != "" {
+			if !validMessageIdentity(in.ExpectedSender) {
+				apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-outbound.scope_changed"))
+				return
+			}
+			ctx = context.WithValue(ctx, inboxExpectedSenderKey{}, in.ExpectedSender)
+		}
+		if in.SelectedSender != "" {
+			surface := inboxSurfaceReply
+			if in.Card != "" {
+				surface = inboxSurfaceTaskDraft
+			}
+			ctx = withInboxSelectedSender(ctx, in.SelectedSender, surface)
+		}
 		send := func() (InboxItem, error) {
-			return s.replyInboxCheckedRole(r.Context(), r.PathValue("id"), strings.TrimSpace(in.Text), in.ClientID, in.Card != "", fullRole(r), in.ExpectedUID, in.ExpectedVersion, in.Changes...)
+			return s.replyInboxCheckedRole(ctx, r.PathValue("id"), strings.TrimSpace(in.Text), in.ClientID, in.Card != "", fullRole(r), in.ExpectedUID, in.ExpectedVersion, in.Changes...)
 		}
 		var it InboxItem
 		var err error
@@ -174,8 +228,14 @@ func (s *Service) inboxRoutes() {
 			it, err = send()
 		}
 		switch {
+		case errors.Is(err, errInboxInvalidSender):
+			apierr.WriteBody(w, http.StatusBadRequest, map[string]any{"code": "invalid_sender_selection", "error": i18n.T(i18n.OfWriter(w), "assistant-outbound.invalid_sender_selection"), "retryable": false, "delivered": "none"})
+		case errors.Is(err, errInboxSenderChanged):
+			apierr.WriteBody(w, http.StatusConflict, map[string]any{"code": "outbound_sender_changed", "error": i18n.T(i18n.OfWriter(w), "assistant-outbound.scope_changed"), "retryable": false, "delivered": "none"})
 		case errors.Is(err, errMailReplyTargetChanged):
 			apierr.WriteBody(w, http.StatusConflict, map[string]any{"code": "mail_reply_target_changed", "error": i18n.T(i18n.OfWriter(w), "assistant-inbox.mail_target_changed"), "retryable": false, "delivered": "none"})
+		case errors.Is(err, errReplyTargetChanged):
+			s.writeInboxSendError(w, r, "reply", r.PathValue("id"), err, it)
 		case errors.Is(err, errDraftDismissed):
 			apierr.WriteBody(w, http.StatusConflict, map[string]any{"code": "task_draft_dismissed", "error": i18n.T(i18n.OfWriter(w), "assistant-tasks.draft_dismissed"), "retryable": false, "delivered": "none"})
 		case errors.Is(err, errInboxItemDone):
@@ -220,14 +280,35 @@ func (s *Service) inboxRoutes() {
 		if !s.inboxUp(w, r) {
 			return
 		}
-		if err := s.appCall(r.Context(), AppInbox, assistantwire.InboxCollect, map[string]any{"round": assistantwire.RoundFull}, nil); err != nil {
+		var body struct {
+			LarkReplay json.RawMessage `json:"lark_replay"`
+		}
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
+			apierr.Write(w, http.StatusBadRequest, errors.New("expected one JSON object"))
+			return
+		}
+		in := assistantwire.InboxCollectRequest{Round: assistantwire.RoundFull}
+		if len(body.LarkReplay) > 0 {
+			if err := json.Unmarshal(body.LarkReplay, &in.LarkReplay); err != nil || in.LarkReplay == nil {
+				apierr.Write(w, http.StatusBadRequest, errors.New("lark_replay must be an object"))
+				return
+			}
+			in.Round = ""
+		}
+		if err := s.appCall(r.Context(), AppInbox, assistantwire.InboxCollect, in, nil); err != nil {
 			s.logf("inbox: refresh: %v", err)
 			l := i18n.OfWriter(w)
 			apierr.WriteBody(w, http.StatusBadGateway, map[string]any{"code": assistantwire.CodeInboxRefreshFailed,
 				"error": i18n.T(l, "assistant-inbox.refresh_failed"), "detail": i18n.Localize(err, l), "retryable": true})
 			return
 		}
-		s.writeInboxList(w, r.URL.Query().Get("sources") == "all")
+		s.writeInboxList(r.Context(), w, r.URL.Query().Get("sources") == "all")
 	})
 }
 
@@ -315,13 +396,16 @@ func (s *Service) inboxListAt(all bool) ([]InboxItem, time.Time) {
 	now := time.Now()
 	cutoff := now.Add(-inboxKeepDone)
 	cut := b.listedDoneCut(cutoff, all)
+	duplicates := b.larkDuplicates(cutoff, cut, all)
 	out := make([]InboxItem, 0, len(b.items))
 	for _, it := range b.items {
-		if !inboxShows(it, cutoff, cut, all) {
+		if duplicates.hidden[it.ID] || !inboxShows(it, cutoff, cut, all) {
 			continue
 		}
 		it.arrived(now)
-		out = append(out, it.listed())
+		item := it.listed()
+		duplicates.link(&item)
+		out = append(out, item)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return inboxListOrder(out[i].UpdatedAt, out[i].ID, out[j].UpdatedAt, out[j].ID) < 0

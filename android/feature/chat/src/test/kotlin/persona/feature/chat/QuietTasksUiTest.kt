@@ -158,8 +158,8 @@ class QuietTasksUiTest {
                 Text(explanation, Modifier.testTag("invalid-two-line-control").width(200.dp),
                     style = PersonaTheme.type.caption, maxLines = 2)
                 Column(Modifier.testTag("invalid-shot").background(PersonaTheme.palette.background)) {
-                    AssistantTrays(host, tray, emptyList(), emptyList(), emptyList(), { 900.dp }, busy = false, enabled = true,
-                        onApprove = {}, onReview = {}, onSend = {}, onSchedule = {})
+                    AssistantTrays(host, tray, emptyList(), emptyList(), { 900.dp }, busy = false, enabled = true,
+                        onApprove = {}, onReview = {}, onSend = {})
                 }
             }
         }
@@ -196,8 +196,8 @@ class QuietTasksUiTest {
         val tray = AssistantTrayState().also { it.expanded = AssistantTray.NeedsYou }
         rule.setContent {
             PersonaTheme(reduceMotion = true) {
-                AssistantTrays(host, tray, emptyList(), emptyList(), emptyList(), { 900.dp }, busy = false, enabled = true,
-                    onApprove = {}, onReview = {}, onSend = {}, onSchedule = {})
+                AssistantTrays(host, tray, emptyList(), emptyList(), { 900.dp }, busy = false, enabled = true,
+                    onApprove = {}, onReview = {}, onSend = {})
             }
         }
         rule.onNodeWithText("Didn't start: The connection to this computer dropped", substring = true).assertDoesNotExist()
@@ -205,6 +205,8 @@ class QuietTasksUiTest {
         rule.onNodeWithText("Retry").performClick()
         rule.runOnIdle { assertEquals(listOf("failed"), api.retried); assertNull(host.sheet.value) }
         rule.onNodeWithText("Remove").performClick()
+        rule.runOnIdle { assertEquals(emptyList<String>(), api.removed) }
+        rule.onAllNodesWithText("Remove").onLast().performClick()
         rule.runOnIdle { assertEquals(listOf("failed"), api.removed); assertNull(host.sheet.value) }
         rule.onNodeWithText("Continue").performClick()
         rule.runOnIdle { assertEquals(listOf("failed", "cut"), api.retried); assertNull(host.sheet.value) }
@@ -251,12 +253,12 @@ class QuietTasksUiTest {
                     Column(Modifier.testTag("shot").width(400.dp).background(PersonaTheme.palette.background).padding(Tokens.Space.m),
                         verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
                         AgentHandoffCards(handoffs, host)
-                        AssistantTrays(host, needs, emptyList(), emptyList(), emptyList(), { 700.dp }, busy = false, enabled = true,
-                            onApprove = {}, onReview = {}, onSend = {}, onSchedule = {})
-                        AssistantTrays(host, running, emptyList(), emptyList(), emptyList(), { 700.dp }, busy = false, enabled = true,
-                            onApprove = {}, onReview = {}, onSend = {}, onSchedule = {})
-                        AssistantTrays(host, finishedTray, emptyList(), emptyList(), emptyList(), { 700.dp }, busy = false, enabled = true,
-                            onApprove = {}, onReview = {}, onSend = {}, onSchedule = {})
+                        AssistantTrays(host, needs, emptyList(), emptyList(), { 700.dp }, busy = false, enabled = true,
+                            onApprove = {}, onReview = {}, onSend = {})
+                        AssistantTrays(host, running, emptyList(), emptyList(), { 700.dp }, busy = false, enabled = true,
+                            onApprove = {}, onReview = {}, onSend = {})
+                        AssistantTrays(host, finishedTray, emptyList(), emptyList(), { 700.dp }, busy = false, enabled = true,
+                            onApprove = {}, onReview = {}, onSend = {})
                     }
                 }
             }

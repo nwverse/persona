@@ -90,7 +90,11 @@ func (e extensionSink) answer(ctx context.Context, r *channel.Run, answer, note 
 		return nil
 	}
 	text := strings.TrimSpace(strings.TrimSpace(answer) + "\n\n" + note)
-	err := e.s.channelSend(ctx, e.id, r.ID+":"+fmt.Sprint(r.Base), text, channel.OutAnswer, r.ReplyTo)
+	ref := r.ID + ":" + fmt.Sprint(r.Base)
+	if r.Held && !r.HeldAt.IsZero() {
+		ref += ":" + fmt.Sprint(r.HeldAt.UnixNano())
+	}
+	err := e.s.channelSend(ctx, e.id, ref, text, channel.OutAnswer, r.ReplyTo)
 	if errors.Is(err, errCannotSend) || errors.Is(err, errNoChannel) {
 		e.s.logf("channels: %s: an answer could not be sent: %v", e.id, err)
 		return nil
@@ -106,24 +110,25 @@ func (e extensionSink) typing(ctx context.Context, on bool) {
 
 // --- a message from the owner ---
 
-// channelReceive takes one of the owner's messages: a command, the answer to what was asked, or a message for the
+// receiveChannelMessage takes one of the owner's messages: a command, the answer to what was asked, or a message for the
 // conversation the channel talks to.
 // action is the owner's action the hub handed over with it: what it answers, it answers with that.
-func (s *Service) channelReceive(id string, m channel.Message, action string) {
-	s.channelReceiveInGeneration(id, m, action, s.channelGeneration(id))
-}
-
-func (s *Service) channelReceiveInGeneration(id string, m channel.Message, action string, generation uint64) {
-	if !s.channelGenerationCurrent(id, generation) {
-		return
+func (s *Service) receiveChannelMessage(ctx context.Context, binding threadBindingRef, m channel.Message, action string, delivery *channelDelivery) (*channel.Run, error) {
+	if !s.threadBindingCurrent(binding) {
+		return nil, errChannelAdmissionChanged
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
+	id := binding.channel
+	var pluginErr error
+	plugin := sync.OnceValue(func() channel.View {
+		v, _, err := s.pluginChannelNow(ctx, id)
+		pluginErr = err
+		return v
+	})
 	text := strings.TrimSpace(m.Text)
 	if strings.HasPrefix(text, "/") && len(m.Images) == 0 && len(m.Files) == 0 {
-		handled, rest := s.channelCommandInGeneration(ctx, id, m, text, generation)
+		handled, rest, err := s.handleChannelCommand(ctx, &binding, m.ID, text, plugin, delivery)
 		if handled {
-			return
+			return nil, err
 		}
 		// What a command did not take ("/new help me…") goes on without its name: answering a pending ask must not
 		// read "/new" as part of the answer. An unknown command returns the text unchanged, so non-command paths
@@ -131,88 +136,106 @@ func (s *Service) channelReceiveInGeneration(id string, m channel.Message, actio
 		text = strings.TrimSpace(rest)
 		m.Text = text
 	}
-	if !s.channelGenerationCurrent(id, generation) {
-		return
+	if !s.threadBindingCurrent(binding) {
+		return nil, errChannelAdmissionChanged
 	}
-	if s.channelAnswerAsk(ctx, id, m, text, action) {
-		return
+	if handled, err := s.channelAnswerAsk(ctx, binding, m, text, action, delivery); handled {
+		return nil, err
 	}
-	if err := s.channelForwardInGeneration(ctx, id, m, generation); err != nil && s.channelGenerationCurrent(id, generation) {
-		s.logf("channels: %s: send: %v", id, err)
-		_ = s.channelTell(ctx, id, m.ID, i18n.T(s.botLang(ctx), "assistant-channels_plugin.not_sent", i18n.Args{"error": clip(oneLine(err.Error()), 200)}), channel.OutNote)
+	v := plugin()
+	if pluginErr != nil {
+		return nil, channelDeliveryRetry{pluginErr}
 	}
+	return s.forwardChannelMessage(ctx, binding, v, m, delivery)
 }
 
-// channelCommand runs one of the commands every channel has; false (and the text to send on) for one it does not
+// handleChannelCommand runs one of the commands every channel has; false (and the text to send on) for one it does not
 // know: it may be the conversation's own (/compact).
-func (s *Service) channelCommand(ctx context.Context, id string, m channel.Message, text string) (bool, string) {
-	return s.channelCommandInGeneration(ctx, id, m, text, s.channelGeneration(id))
-}
-
-func (s *Service) channelCommandInGeneration(ctx context.Context, id string, m channel.Message, text string, generation uint64) (bool, string) {
+func (s *Service) handleChannelCommand(ctx context.Context, binding *threadBindingRef, messageID, text string, plugin func() channel.View, delivery *channelDelivery) (bool, string, error) {
+	id := binding.channel
 	name, rest, _ := strings.Cut(text, " ")
 	rest = strings.TrimSpace(rest)
 	l := s.botLang(ctx)
 	reply := func(t string) {
-		if s.channelGenerationCurrent(id, generation) {
-			_ = s.channelTell(ctx, id, m.ID, t, channel.OutNote)
+		if s.threadBindingCurrent(*binding) {
+			if delivery != nil {
+				delivery.notice = t
+			} else {
+				_ = s.channelTell(ctx, id, messageID, t, channel.OutNote)
+			}
 		}
-	}
-	setTarget := func(t channel.Target) {
-		c := &s.chans
-		c.mu.Lock()
-		if c.generation[id] != generation {
-			c.mu.Unlock()
-			return
-		}
-		s.loadChannelsLocked(ctx)
-		s.channelPrefLocked(id).Target = &t
-		s.saveChannelsLocked()
-		c.mu.Unlock()
 	}
 	switch strings.ToLower(name) {
 	case "/help", "/帮助":
 		reply(i18n.T(l, "assistant-channels_plugin.help"))
 	case "/main", "/主对话":
-		setTarget(channel.Target{Kind: channel.TargetMain})
+		var err error
+		if delivery != nil {
+			err = s.applyChannelRouteCommand(ctx, binding, delivery, channel.TargetMain)
+		} else {
+			err = s.setChannelTarget(ctx, *binding, channel.Target{Kind: channel.TargetMain})
+		}
+		if err != nil {
+			if delivery == nil {
+				reply(i18n.T(l, "http-status.unavailable"))
+			}
+			return true, "", err
+		}
 		reply(i18n.T(l, "assistant-channels_plugin.now_to_main"))
 	case "/new", "/新对话":
 		// In a thread it starts the thread over; the channel's target stays where it is.
-		thread := s.channelThreadKey(ctx, id, m)
-		if thread != "" {
-			s.unbindChannelThread(id, thread, generation)
+		threaded := binding.isThread()
+		var err error
+		if delivery != nil {
+			err = s.applyChannelRouteCommand(ctx, binding, delivery, channel.TargetNew)
+		} else if threaded {
+			err = s.resetThreadBinding(binding)
 		} else {
-			setTarget(channel.Target{Kind: channel.TargetNew})
+			err = s.setChannelTarget(ctx, *binding, channel.Target{Kind: channel.TargetNew})
+		}
+		if err != nil {
+			if delivery == nil {
+				reply(i18n.T(l, "http-status.unavailable"))
+			}
+			return true, "", err
 		}
 		if rest == "" {
-			if thread != "" {
+			if threaded {
 				reply(i18n.T(l, "assistant-channels_plugin.thread_next_is_new"))
 			} else {
 				reply(i18n.T(l, "assistant-channels_plugin.next_is_new"))
 			}
-			return true, ""
+			return true, "", nil
 		}
-		return false, rest // "/new help me…": the rest starts it
+		return false, rest, nil // "/new help me…": the rest starts it
 	case "/stop", "/停":
-		rt, _, err := s.channelRoute(ctx, id, m)
-		if !s.channelGenerationCurrent(id, generation) {
-			return true, ""
+		rt, err := s.channelRoute(ctx, *binding, plugin())
+		if !s.threadBindingCurrent(*binding) {
+			return true, "", errChannelAdmissionChanged
 		}
 		switch {
 		case err != nil:
 			reply(i18n.T(l, "assistant-channels_plugin.not_stopped", i18n.Args{"error": err.Error()}))
+			return true, "", err
 		case rt.isNew:
 			reply(i18n.T(l, "assistant-channels_plugin.nothing_running"))
 		default:
+			if delivery != nil {
+				checkpoint := delivery.checkpoint
+				checkpoint.SingleUse = true
+				if err := s.checkpointChannelDelivery(ctx, *binding, delivery, checkpoint); err != nil {
+					return true, "", err
+				}
+			}
 			if err := s.call(ctx, rt.machine, "session.interrupt", map[string]any{"session_id": rt.session.SessionID}, nil); err != nil {
 				reply(i18n.T(l, "assistant-channels_plugin.not_stopped", i18n.Args{"error": clip(oneLine(err.Error()), 200)}))
-				return true, ""
+				return true, "", err
 			}
 			c := &s.chans
 			c.mu.Lock()
-			if c.generation[id] != generation {
+			if !c.bindingCurrent(*binding) {
 				c.mu.Unlock()
-				return true, ""
+				return true, "", errChannelAdmissionChanged
 			}
 			c.st.Runs = slices.DeleteFunc(c.st.Runs, func(r *channel.Run) bool { return r.Channel == id && r.SessionID == rt.session.SessionID })
 			s.saveChannelStateLocked()
@@ -222,17 +245,17 @@ func (s *Service) channelCommandInGeneration(ctx context.Context, id string, m c
 			reply(i18n.T(l, "assistant-channels_plugin.stopped"))
 		}
 	case "/status", "/状态":
-		reply(s.channelStatusText(ctx, id, m))
+		reply(s.channelStatusText(ctx, *binding, plugin()))
 	default:
-		return false, text
+		return false, text, nil
 	}
-	return true, ""
+	return true, "", nil
 }
 
-func (s *Service) channelStatusText(ctx context.Context, id string, m channel.Message) string {
+func (s *Service) channelStatusText(ctx context.Context, binding threadBindingRef, v channel.View) string {
 	l := s.botLang(ctx)
 	where := i18n.T(l, "assistant-channels_plugin.main_chat")
-	if rt, _, err := s.channelRoute(ctx, id, m); err == nil {
+	if rt, err := s.channelRoute(ctx, binding, v); err == nil {
 		switch {
 		case rt.isNew && !rt.main:
 			where = i18n.T(l, "assistant-channels_plugin.next_new_chat")
@@ -240,7 +263,7 @@ func (s *Service) channelStatusText(ctx context.Context, id string, m channel.Me
 			where = rt.label
 		}
 	}
-	w := s.channelWaiting(id)
+	w := s.channelWaiting(binding.channel)
 	out := i18n.T(l, "assistant-channels_plugin.status_to", i18n.Args{"target": where})
 	if w.Answers > 0 {
 		out += i18n.T(l, "assistant-channels_plugin.status_answers", i18n.Args{"count": w.Answers})
@@ -253,12 +276,16 @@ func (s *Service) channelStatusText(ctx context.Context, id string, m channel.Me
 
 // channelTarget is where channel id's messages go now.
 func (s *Service) channelTarget(ctx context.Context, id string) (resolvedTarget, error) {
-	v, plugin := s.pluginChannel(ctx, id)
+	v, _ := s.pluginChannel(ctx, id)
+	return s.channelTargetFor(ctx, id, v)
+}
+
+func (s *Service) channelTargetFor(ctx context.Context, id string, v channel.View) (resolvedTarget, error) {
 	c := &s.chans
 	c.mu.Lock()
 	s.loadChannelsLocked(ctx)
 	t := channel.Target{Kind: channel.TargetMain}
-	if plugin && v.Kind == channel.KindMention {
+	if v.Kind == channel.KindMention {
 		t.Kind = channel.TargetNew
 	}
 	if p := s.channelPrefLocked(id); p.Target != nil {
@@ -284,37 +311,13 @@ func (s *Service) channelTarget(ctx context.Context, id string) (resolvedTarget,
 	return s.resolveBotTarget(ctx, botTarget{Kind: targetMain})
 }
 
-// channelThreadKey is the routing key m uses when channel id keeps per-thread/group/topic conversations, ""
-// when m goes to the channel's target. While integrations_v2 is off, legacy capabilities.threads + m.Thread runs unchanged.
-func (s *Service) channelThreadKey(ctx context.Context, id string, m channel.Message) string {
-	v, ok := s.pluginChannel(ctx, id)
-	if !ok {
-		return ""
+// channelRoute is where the accepted message goes: its thread's conversation when the channel keeps one per thread
+// (a new one for the thread's first message, or when the thread's is gone), else the channel's target.
+func (s *Service) channelRoute(ctx context.Context, binding threadBindingRef, v channel.View) (resolvedTarget, error) {
+	if !binding.isThread() {
+		return s.channelTargetFor(ctx, binding.channel, v)
 	}
-	if !s.integrationsV2On(ctx) {
-		if !v.Capabilities.Threads {
-			return ""
-		}
-		return strings.TrimSpace(m.Thread)
-	}
-	c := &s.chans
-	c.mu.Lock()
-	s.loadChannelsLocked(ctx)
-	mode := s.channelPrefLocked(id).ThreadMode.Effective(v.Capabilities.Threads)
-	c.mu.Unlock()
-	return channelRouteKey(mode, m)
-}
-
-// channelRoute is where channel id's message m goes: its thread's conversation when the channel keeps one per thread
-// (a new one for the thread's first message, or when the thread's is gone), else the channel's target. thread is the
-// thread's key, "" for the target.
-func (s *Service) channelRoute(ctx context.Context, id string, m channel.Message) (rt resolvedTarget, thread string, err error) {
-	thread = s.channelThreadKey(ctx, id, m)
-	if thread == "" {
-		rt, err = s.channelTarget(ctx, id)
-		return rt, "", err
-	}
-	if t := s.channelThreadOf(ctx, id, thread); t != nil {
+	if t := s.lookupThreadBinding(binding); t != nil {
 		if d, ok := s.device(ctx, t.MachineID); ok {
 			// Only a conversation its computer says is gone starts the thread over: one that can't be asked now is an
 			// error the owner is told, not a reason to lose the thread's history.
@@ -323,41 +326,56 @@ func (s *Service) channelRoute(ctx context.Context, id string, m channel.Message
 				OK      bool          `json:"ok"`
 			}
 			if err := s.call(ctx, d.ID, DeviceSessionGet, map[string]any{"session_id": t.SessionID}, &res); err != nil {
-				return resolvedTarget{}, thread, err
+				return resolvedTarget{}, err
 			}
 			if res.OK {
 				sess := res.Session
 				sess.SessionID, sess.MachineID = t.SessionID, d.ID
 				main := s.settings(ctx).Main
-				return resolvedTarget{machine: d.ID, machineName: d.Name, session: sess, label: conversationName(sess, main), main: t.SessionID == main}, thread, nil
+				return resolvedTarget{machine: d.ID, machineName: d.Name, session: sess, label: conversationName(sess, main), main: t.SessionID == main}, nil
 			}
 		}
 	}
-	rt, err = s.resolveBotTarget(ctx, botTarget{Kind: targetPersona})
-	return rt, thread, err
+	return s.resolveBotTarget(ctx, botTarget{Kind: targetPersona})
 }
 
-// channelForward sends the owner's message to the conversation the channel talks to (starting it when there is none
-// yet) and follows its turn.
-func (s *Service) channelForward(ctx context.Context, id string, m channel.Message) error {
-	return s.channelForwardInGeneration(ctx, id, m, s.channelGeneration(id))
-}
-
-func (s *Service) channelForwardInGeneration(ctx context.Context, id string, m channel.Message, generation uint64) error {
-	if !s.channelGenerationCurrent(id, generation) {
-		return nil
+// forwardChannelMessage pins the destination and rendered input before any node
+// write. Recovery uses the same execution identity and the original target.
+func (s *Service) forwardChannelMessage(ctx context.Context, binding threadBindingRef, v channel.View, m channel.Message, delivery *channelDelivery) (*channel.Run, error) {
+	turn, err := s.prepareChannelTurn(ctx, binding, v, m)
+	if err != nil || turn == nil {
+		return nil, err
 	}
-	v, ok := s.pluginChannel(ctx, id)
-	if !ok {
-		return fmt.Errorf("no channel %s", id)
+	if delivery != nil {
+		if turn.Start != nil {
+			if err := s.prepareChannelFirstTurn(ctx, turn.Run.MachineID, turn.Start); err != nil {
+				return nil, err
+			}
+		}
+		checkpoint := delivery.checkpoint
+		checkpoint.Turn = turn
+		if err := s.checkpointChannelDelivery(ctx, binding, delivery, checkpoint); err != nil {
+			return nil, err
+		}
+	}
+	return s.dispatchChannelTurn(ctx, binding, turn, false)
+}
+
+func (s *Service) prepareChannelTurn(ctx context.Context, binding threadBindingRef, v channel.View, m channel.Message) (*preparedChannelTurn, error) {
+	if !s.threadBindingCurrent(binding) {
+		return nil, errChannelAdmissionChanged
+	}
+	id := binding.channel
+	if v.ID == "" {
+		return nil, fmt.Errorf("no channel %s", id)
 	}
 	if v.Kind == channel.KindMention && m.Owner == nil {
-		return errors.New(i18n.T(s.botLang(ctx), "assistant-channels_plugin.mention_owner_required"))
+		return nil, errors.New(i18n.T(s.botLang(ctx), "assistant-channels_plugin.mention_owner_required"))
 	}
 	caps := v.Capabilities.Normalized()
-	rt, thread, err := s.channelRoute(ctx, id, m)
+	rt, err := s.channelRoute(ctx, binding, v)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	hello := s.hello(ctx)
 	lang := i18n.Lang(hello.Locale)
@@ -393,84 +411,45 @@ func (s *Service) channelForwardInGeneration(ctx context.Context, id string, m c
 		}
 		path, err := s.uploadBytes(ctx, rt.machine, firstNonEmpty(f.Name, "file"), f.Data)
 		if err != nil {
-			return fmt.Errorf("%s%w", i18n.T(s.botLang(ctx), "assistant-channels_plugin.save_file", i18n.Args{"machine": rt.machineName}), err)
+			return nil, fmt.Errorf("%s%w", i18n.T(s.botLang(ctx), "assistant-channels_plugin.save_file", i18n.Args{"machine": rt.machineName}), err)
 		}
 		in.Files = append(in.Files, path)
 	}
 	in.Unsupported = slices.Compact(in.Unsupported)
 	if m.Empty() && len(images) == 0 {
-		return nil
+		return nil, nil
 	}
 	text := prompts.RenderChannelMessage(in)
 	var ext map[string]string
 	if v.Kind == channel.KindMention {
 		ext = map[string]string{"chat": m.Chat, "thread": m.Topic, "public": "1"}
 	}
-	if !s.channelGenerationCurrent(id, generation) {
-		return nil
-	}
-	run := &channel.Run{ID: id + "_" + m.ID, Channel: id, ReplyTo: m.ID, TargetKind: channel.TargetConversation, Label: rt.label, Ext: ext,
+	run := channel.Run{ID: id + "_" + m.ID, Channel: id, ReplyTo: m.ID, MachineID: rt.machine, TargetKind: channel.TargetConversation, Label: rt.label, Ext: ext,
 		Started: time.Now().UTC(), Probe: channel.Probe(in.Text, append(slices.Clone(in.Files), in.Forward, in.Quote)...)}
 	if rt.isNew {
-		sess, err := s.Start(ctx, StartParams{Text: text, Images: images, Main: rt.main, Origin: OriginChannel, OriginRef: id, Public: v.Kind == channel.KindMention})
-		if err != nil {
-			return fmt.Errorf("%s%w", i18n.T(s.botLang(ctx), "assistant-channels_plugin.not_started"), err)
-		}
-		if !s.channelGenerationCurrent(id, generation) {
-			return nil
-		}
-		if thread != "" { // the thread's first message: the thread goes on in it, the channel's target stays
-			if !s.bindChannelThread(id, thread, sess.MachineID, sess.SessionID, generation) {
-				return nil
-			}
-		} else if !rt.main { // /new: the chat goes on in it
-			c := &s.chans
-			c.mu.Lock()
-			if c.generation[id] != generation {
-				c.mu.Unlock()
-				return nil
-			}
-			s.loadChannelsLocked(ctx)
-			s.channelPrefLocked(id).Target = &channel.Target{Kind: channel.TargetConversation, MachineID: sess.MachineID, SessionID: sess.SessionID}
-			s.saveChannelsLocked()
-			c.mu.Unlock()
-		}
-		run.MachineID, run.SessionID, run.Probe = sess.MachineID, sess.SessionID, ""
-	} else {
-		sid := rt.session.SessionID
-		run.MachineID, run.SessionID = rt.machine, sid
-		run.Base = s.lastSeq(ctx, rt.machine, sid)
-		cid := channel.ClientMsgID(id, m.ID)
-		run.MsgIDs = []string{cid}
-		p := map[string]any{"session_id": sid, "text": text, "client_msg_id": cid}
-		if v.Kind == channel.KindMention {
-			p["public"] = true
-		}
-		if len(images) > 0 {
-			p["images"] = images
-		}
-		if !s.channelGenerationCurrent(id, generation) {
-			return nil
-		}
-		s.UserSpoke(ctx, SessionRef{MachineID: rt.machine, SessionID: sid}) // unarchived, and its title the user's to keep
-		params, err := s.SendParams(ctx, SendParams{MachineID: rt.machine, SessionID: sid, Params: p})
-		if err != nil {
-			return err
-		}
-		if !s.channelGenerationCurrent(id, generation) {
-			return nil
-		}
-		if err := s.sendOnce(ctx, rt.machine, params); err != nil {
-			return err
-		}
-		if thread != "" {
-			if !s.bindChannelThread(id, thread, rt.machine, sid, generation) {
-				return nil
-			} // the thread is still alive
-		}
+		return &preparedChannelTurn{Run: run, Start: &channelFirstTurn{Text: text, Images: images, Main: rt.main, Public: v.Kind == channel.KindMention}}, nil
 	}
-	s.startChannelRunForBinding(run, &generation)
-	return nil
+	sid := rt.session.SessionID
+	run.SessionID = sid
+	cid := channel.ClientMsgID(id, m.ID)
+	run.MsgIDs = []string{cid}
+	applySessionBase(&run, s.lastBase(ctx, rt.machine, sid))
+	p := map[string]any{"session_id": sid, "text": text, "client_msg_id": cid}
+	if v.Kind == channel.KindMention {
+		p["public"] = true
+	}
+	if len(images) > 0 {
+		p["images"] = images
+	}
+	if !s.threadBindingCurrent(binding) {
+		return nil, errChannelAdmissionChanged
+	}
+	s.UserSpoke(ctx, SessionRef{MachineID: rt.machine, SessionID: sid}) // unarchived, and its title the user's to keep
+	params, err := s.SendParams(ctx, SendParams{MachineID: rt.machine, SessionID: sid, Params: p})
+	if err != nil {
+		return nil, err
+	}
+	return &preparedChannelTurn{Run: run, Send: params}, nil
 }
 
 // sendOnce sends a message to a conversation under the hub's once-only guard (session.send_once): a message id the
@@ -479,17 +458,44 @@ func (s *Service) sendOnce(ctx context.Context, machine string, params map[strin
 	return s.call(ctx, machine, DeviceSessionSendOnce, params, nil)
 }
 
-// lastSeq is the conversation's last line now (0 when it has none yet).
-func (s *Service) lastSeq(ctx context.Context, machine, sid string) int {
+type sessionBase struct {
+	seq       int
+	history   string
+	committed bool
+}
+
+// lastBase is the conversation's tail cursor and history generation now. When the runtime reports a lower
+// committed_to_seq than to_seq (an active synthetic projection whose live steps may shrink on export), lastBase
+// anchors at committed_to_seq so queued channel turns stay ahead of Base without rescanning from seq 0.
+func (s *Service) lastBase(ctx context.Context, machine, sid string) sessionBase {
 	var res struct {
-		ToSeq int `json:"to_seq"`
+		ToSeq          int    `json:"to_seq"`
+		CommittedToSeq *int   `json:"committed_to_seq"`
+		History        string `json:"history"`
 	}
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if err := s.call(cctx, machine, DeviceSessionItems, map[string]any{"session_id": sid, "limit": 1, "lazy_images": true}, &res); err != nil {
-		return 0
+		return sessionBase{}
 	}
-	return res.ToSeq
+	if res.CommittedToSeq != nil && *res.CommittedToSeq >= 0 && *res.CommittedToSeq < res.ToSeq {
+		return sessionBase{seq: *res.CommittedToSeq, history: res.History, committed: true}
+	}
+	return sessionBase{seq: res.ToSeq, history: res.History}
+}
+
+func applySessionBase(r *channel.Run, b sessionBase) {
+	r.Base, r.BaseHistory = b.seq, b.history
+	if b.committed && len(r.MsgIDs) > 0 {
+		// Anchored before an active synthetic turn on a runtime that echoes client_msg_id: drop the text probe so
+		// the active turn cannot false-match before this message lands.
+		r.Probe = ""
+	}
+}
+
+// lastSeq is the conversation's last line now (0 when it has none yet).
+func (s *Service) lastSeq(ctx context.Context, machine, sid string) int {
+	return s.lastBase(ctx, machine, sid).seq
 }
 
 // uploadBytes saves a file on a machine (its temp directory, like the app's uploads) and returns the path.
@@ -534,7 +540,10 @@ func (s *Service) textChannels(ctx context.Context) []channel.View {
 		return nil
 	}
 	var out []channel.View
-	v2 := s.integrationsV2On(ctx)
+	v2, err := s.integrationsV2On(ctx)
+	if err != nil {
+		return nil
+	}
 	for _, v := range list {
 		if v.Source == channel.SourcePlugin && v.Kind == channel.KindIM && v.State == channel.StateConnected {
 			out = append(out, s.filledChannel(ctx, v, v2))
@@ -619,12 +628,16 @@ func eachChannel(parent context.Context, ids []string, send func(ctx context.Con
 	wg.Wait()
 }
 
+func sameChannelAskOccurrence(a *channel.Ask, ix proto.Interaction) bool {
+	return a.ID == ix.ID && (a.CreatedAt.IsZero() || ix.CreatedAt.IsZero() || a.CreatedAt.Equal(ix.CreatedAt))
+}
+
 func (s *Service) askInChannel(ctx context.Context, id string, ix proto.Interaction) {
 	c := &s.chans
 	c.mu.Lock()
 	s.loadChannelStateLocked(ctx)
-	known := slices.ContainsFunc(c.st.Asks, func(a *channel.Ask) bool { return a.Channel == id && a.ID == ix.ID })
-	generation := c.generation[id]
+	known := slices.ContainsFunc(c.st.Asks, func(a *channel.Ask) bool { return a.Channel == id && sameChannelAskOccurrence(a, ix) })
+	generation := c.bindings.generation(id)
 	now := c.clock()
 	c.mu.Unlock()
 	if known {
@@ -645,7 +658,7 @@ func (s *Service) askInChannel(ctx context.Context, id string, ix proto.Interact
 		return
 	}
 	c.mu.Lock()
-	if _, ended := c.ended[ix.ID]; !ended && c.generation[id] == generation && !slices.ContainsFunc(c.st.Asks, func(x *channel.Ask) bool { return x.Channel == id && x.ID == a.ID }) {
+	if !s.interactionEndedForLocked(ix) && c.bindings.generation(id) == generation && !slices.ContainsFunc(c.st.Asks, func(x *channel.Ask) bool { return x.Channel == id && sameChannelAskOccurrence(x, ix) }) {
 		c.st.Asks = append(c.st.Asks, a)
 		s.saveChannelStateLocked()
 	}
@@ -667,7 +680,7 @@ func (s *Service) channelInteractionEnded(ix proto.Interaction, inChat bool) {
 	}
 	n := len(c.st.Asks)
 	c.st.Asks = slices.DeleteFunc(c.st.Asks, func(a *channel.Ask) bool {
-		if a.ID != ix.ID {
+		if !sameChannelAskOccurrence(a, ix) {
 			return false
 		}
 		if !inChat {
@@ -693,13 +706,17 @@ func (c *channelsBook) noteEndedLocked(a *channel.Ask) {
 	if c.lastEnded == nil {
 		c.lastEnded = map[string]endedAsk{}
 	}
+	if previous, ok := c.lastEnded[a.Channel]; ok && previous.ask != nil &&
+		!a.CreatedAt.IsZero() && !previous.ask.CreatedAt.IsZero() && a.CreatedAt.Before(previous.ask.CreatedAt) {
+		return // a delayed terminal event must not replace a newer occurrence's late-answer marker
+	}
 	c.lastEnded[a.Channel] = endedAsk{ask: a, at: c.clock()}
 }
 
 // channelAnsweredElsewhere: nothing waits in channel id, but text reads as a late reply to its latest ask that ended
 // elsewhere (#5093): the owner is told so, and the words do not go into the conversation as a new message. Any other
 // message forgets that ask: what comes after it is ordinary.
-func (s *Service) channelAnsweredElsewhere(ctx context.Context, id string, m channel.Message, text string) bool {
+func (s *Service) channelAnsweredElsewhere(ctx context.Context, id string, m channel.Message, text string, delivery *channelDelivery) bool {
 	c := &s.chans
 	c.mu.Lock()
 	e, ok := c.lastEnded[id]
@@ -709,38 +726,57 @@ func (s *Service) channelAnsweredElsewhere(ctx context.Context, id string, m cha
 	if !fresh || len(m.Images) > 0 || len(m.Files) > 0 || !channel.ReadsAsAnswer(e.ask, text) {
 		return false
 	}
-	_ = s.channelTell(ctx, id, m.ID, i18n.T(s.botLang(ctx), "assistant-channels_plugin.answered_elsewhere"), channel.OutNote)
+	s.channelAdmissionReply(ctx, id, m.ID, i18n.T(s.botLang(ctx), "assistant-channels_plugin.answered_elsewhere"), delivery)
 	return true
+}
+
+func (s *Service) channelAdmissionReply(ctx context.Context, id, messageID, text string, delivery *channelDelivery) {
+	if delivery == nil {
+		_ = s.channelTell(ctx, id, messageID, text, channel.OutNote)
+	} else if delivery.notice == "" {
+		delivery.notice = text
+	} else {
+		delivery.notice += "\n\n" + text
+	}
 }
 
 // channelAnswerAsk takes the owner's message as the answer to the latest thing asked in the channel; false when
 // nothing waits (or what waited was answered elsewhere): the message is then an ordinary one. A question asked
 // without waiting (channel.Ask.Later) holds no turn and may be up for hours, so it takes only a reply that reads as
 // its answer (an option's number or name); other words answer what was asked before it, else are an ordinary message.
-func (s *Service) channelAnswerAsk(ctx context.Context, id string, m channel.Message, text, action string) bool {
+func (s *Service) channelAnswerAsk(ctx context.Context, binding threadBindingRef, m channel.Message, text, action string, delivery *channelDelivery) (bool, error) {
 	if text == "" {
-		return false
+		return false, nil
 	}
+	id := binding.channel
 	c := &s.chans
 	c.mu.Lock()
 	s.loadChannelStateLocked(ctx)
 	waits := slices.ContainsFunc(c.st.Asks, func(a *channel.Ask) bool { return a.Channel == id })
 	c.mu.Unlock()
 	if !waits {
-		return s.channelAnsweredElsewhere(ctx, id, m, text)
+		return s.channelAnsweredElsewhere(ctx, id, m, text, delivery), nil
 	}
 	pending := s.pendingIDs(ctx) // before s.chans.mu: a call to the hub is never made under it
 	l := s.botLang(ctx)
 	if pending == nil {
-		return false // the hub could not be asked: an ordinary message
+		if delivery != nil {
+			return true, channelDeliveryRetry{errors.New("the pending channel questions could not be read")}
+		}
+		return false, nil
 	}
 	c.mu.Lock()
+	if !c.bindingCurrent(binding) {
+		c.mu.Unlock()
+		return true, errChannelAdmissionChanged
+	}
 	n := len(c.st.Asks)
 	c.st.Asks = slices.DeleteFunc(c.st.Asks, func(a *channel.Ask) bool {
-		if pending[a.ID] {
-			return false
+		at, ok := pending[a.ID]
+		if ok && (a.CreatedAt.IsZero() || a.CreatedAt.Equal(at)) {
+			return false // a timestamp-less persisted ask retains its legacy ID-only cleanup
 		}
-		c.noteEndedLocked(a) // its interaction.ended was missed
+		c.noteEndedLocked(a) // its interaction.ended was missed, or this ID now names a different occurrence
 		return true
 	})
 	var a *channel.Ask
@@ -754,7 +790,15 @@ func (s *Service) channelAnswerAsk(ctx context.Context, id string, m channel.Mes
 	}
 	if a == nil {
 		c.mu.Unlock()
-		return s.channelAnsweredElsewhere(ctx, id, m, text)
+		return s.channelAnsweredElsewhere(ctx, id, m, text, delivery), nil
+	}
+	if delivery != nil {
+		checkpoint := delivery.checkpoint
+		checkpoint.SingleUse = true
+		if err := s.writeChannelCheckpointLocked(ctx, delivery, binding.generation, checkpoint, nil); err != nil {
+			c.mu.Unlock()
+			return true, err
+		}
 	}
 	delete(c.lastEnded, id) // this reply answers one still waiting: an ask that ended before it is past
 	// A question ask can sit at its final step while it is otherwise still pending: after a crash between ReadAnswer
@@ -770,22 +814,33 @@ func (s *Service) channelAnswerAsk(ctx context.Context, id string, m channel.Mes
 		// the resolution's copy here under the lock so the two never touch the same map concurrently.
 		r.Answers = maps.Clone(r.Answers)
 	}
+	var nextQuestion string
+	if !done && again == "" {
+		nextQuestion = channel.QuestionText(l, a, a.Step)
+	}
 	s.saveChannelStateLocked()
 	c.mu.Unlock()
-	reply := func(t string) { _ = s.channelTell(ctx, id, m.ID, t, channel.OutNote) }
+	reply := func(t string) { s.channelAdmissionReply(ctx, id, m.ID, t, delivery) }
 	switch {
 	case again != "":
 		reply(again)
-		return true
+		return true, nil
 	case !done:
-		reply(channel.QuestionText(l, a, a.Step)) // a question answered, the next one asked
-		return true
+		reply(nextQuestion)
+		return true, nil
 	}
-	ok, err := s.resolveInteraction(ctx, id, a.ID, r, action)
+	var expected *time.Time
+	if !a.CreatedAt.IsZero() {
+		expected = &a.CreatedAt
+	}
+	ok, err := s.resolveInteractionAt(ctx, id, a.ID, r, action, expected)
+	sameOccurrence := func(x *channel.Ask) bool {
+		return x.ID == a.ID && x.CreatedAt.Equal(a.CreatedAt)
+	}
 	c.mu.Lock()
 	if err == nil {
-		c.st.Asks = slices.DeleteFunc(c.st.Asks, func(x *channel.Ask) bool { return x.ID == a.ID })
-		if e, ok := c.lastEnded[id]; ok && e.ask.ID == a.ID {
+		c.st.Asks = slices.DeleteFunc(c.st.Asks, func(x *channel.Ask) bool { return sameOccurrence(x) })
+		if e, ok := c.lastEnded[id]; ok && e.ask.ID == a.ID && e.ask.CreatedAt.Equal(a.CreatedAt) {
 			delete(c.lastEnded, id) // answered here: interaction.ended came before the resolve returned
 		}
 	} else {
@@ -797,7 +852,7 @@ func (s *Service) channelAnswerAsk(ctx context.Context, id string, m channel.Mes
 	left := 0
 	for _, x := range c.st.Asks {
 		// On a failed resolve this ask is still in the list and is the one the note is about: it is not "more".
-		if x.Channel == id && x.ID != a.ID {
+		if x.Channel == id && !sameOccurrence(x) {
 			left++
 		}
 	}
@@ -814,18 +869,25 @@ func (s *Service) channelAnswerAsk(ctx context.Context, id string, m channel.Mes
 	if left > 0 {
 		reply(i18n.T(l, "assistant-channels_plugin.more_waiting", i18n.Args{"count": left}))
 	}
-	return true
+	return true, err
 }
 
 // resolveInteraction answers a card as the user did in channel ch (interactions.resolve), with the owner's action the
 // hub handed over with that message or press there (the hub refuses one without it, or one of another channel):
 // false when it is no longer pending.
 func (s *Service) resolveInteraction(ctx context.Context, ch, id string, r proto.Resolution, action string) (bool, error) {
+	return s.resolveInteractionAt(ctx, ch, id, r, action, nil)
+}
+
+func (s *Service) resolveInteractionAt(ctx context.Context, ch, id string, r proto.Resolution, action string, expected *time.Time) (bool, error) {
 	var res struct {
 		OK bool `json:"ok"`
 	}
-	err := s.appCall(ctx, AppInteractions, InteractionsResolve, map[string]any{"interaction_id": id, "resolution": r,
-		"action": action, "channel": ch}, &res)
+	params := map[string]any{"interaction_id": id, "resolution": r, "action": action, "channel": ch}
+	if expected != nil {
+		params["created_at"] = expected.Format(time.RFC3339Nano)
+	}
+	err := s.appCall(ctx, AppInteractions, InteractionsResolve, params, &res)
 	return res.OK, err
 }
 
@@ -833,11 +895,19 @@ func (s *Service) resolveInteraction(ctx context.Context, ch, id string, r proto
 // verification without resolving the card. The explicit reply target is the
 // card's own chat/message, never the bot's currently selected conversation.
 func (s *Service) clarifyInteraction(ctx context.Context, ch, id, text, clientMsgID, action, chatID, messageID string) (bool, error) {
+	return s.clarifyInteractionAt(ctx, ch, id, text, clientMsgID, action, chatID, messageID, nil)
+}
+
+func (s *Service) clarifyInteractionAt(ctx context.Context, ch, id, text, clientMsgID, action, chatID, messageID string, expected *time.Time) (bool, error) {
 	var res struct {
 		OK bool `json:"ok"`
 	}
-	err := s.appCall(ctx, AppInteractions, assistantwire.InteractionsClarify, map[string]any{"interaction_id": id,
-		"text": text, "client_msg_id": clientMsgID, "action": action, "channel": ch, "chat_id": chatID, "message_id": messageID}, &res)
+	params := map[string]any{"interaction_id": id, "text": text, "client_msg_id": clientMsgID,
+		"action": action, "channel": ch, "chat_id": chatID, "message_id": messageID}
+	if expected != nil {
+		params["created_at"] = expected.Format(time.RFC3339Nano)
+	}
+	err := s.appCall(ctx, AppInteractions, assistantwire.InteractionsClarify, params, &res)
 	return res.OK, err
 }
 
@@ -911,6 +981,10 @@ func (s *Service) channelPushTold(parent context.Context, machine, session, titl
 // extensionMirror sends a turn that ended without being asked for in a channel: the main conversation's to those
 // with sync on, a scheduled task's own conversation's to those with pushes on.
 func (s *Service) extensionMirror(ctx context.Context, machine, session string) {
+	s.extensionMirrorChecked(ctx, machine, session, false)
+}
+
+func (s *Service) extensionMirrorChecked(ctx context.Context, machine, session string, quietCleared bool) {
 	parent := ctx // what each channel's send gets its own time from (eachChannel)
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -926,6 +1000,9 @@ func (s *Service) extensionMirror(ctx context.Context, machine, session string) 
 	main := s.isMainOn(ctx, machine, session)
 	task := s.taskOfConversation(ctx, machine, session)
 	if !main && task == "" {
+		return
+	}
+	if !quietCleared && s.quietTaskTurn(ctx, machine, session) {
 		return
 	}
 	sess, ok := s.session(ctx, machine, session)
@@ -1019,18 +1096,16 @@ func (s *Service) taskOfConversation(ctx context.Context, machine, session strin
 	return ""
 }
 
-// stripContext leaves out the context blocks of a message (what the user wrote is after them); a block left open
-// ends it.
+// stripContext leaves out the context blocks of a message (what the user wrote is after them); a clipped block left
+// open at the start of a line ends it, while inline literal tag mentions in the user's own words stay intact.
 func stripContext(s string) string {
-	s = contextBlockRe.ReplaceAllString(s, "")
-	if loc := contextOpenRe.FindStringIndex(s); loc != nil {
+	s = compat.StripContextBlocks(s, "", false)
+	if loc := clippedContextOpenRe.FindStringIndex(s); loc != nil {
 		s = s[:loc[0]]
 	}
 	return strings.TrimSpace(s)
 }
 
-// contextBlockRe and contextOpenRe are a <persona-context> block.
-var (
-	contextBlockRe = lazyre.New(`(?s)<` + compat.ContextPattern() + `\b[^>]*>.*?</` + compat.ContextPattern() + `>`)
-	contextOpenRe  = lazyre.New(`<` + compat.ContextPattern() + `\b`)
-)
+// clippedContextOpenRe matches an unclosed context block truncated at line start (either followed immediately by
+// a newline after '>' or cut off before '>'), never inline user prose like "请修 <persona-context> 问题".
+var clippedContextOpenRe = lazyre.New(`(?:^|\n)<` + compat.ContextPattern() + `(?:\b[^<>]*(?:>\r?\n|$)|$)`)

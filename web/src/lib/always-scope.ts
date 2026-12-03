@@ -5,13 +5,14 @@ import type { Interaction } from "./types";
 
 type AlwaysCard = Pick<
   Interaction,
-  "agent" | "tool_name" | "tool_title" | "tool_name_title" | "always_label" | "always_keys" | "always_honored"
+  "agent" | "tool_name" | "tool_title" | "tool_name_title" | "always_label" | "always_keys" | "always_honored" | "sender_options"
 >;
 
 /** Whether a permission card offers "Always allow": as the manager says when it does (always_honored, #3590: its own
  *  cards keep nothing), else Claude's, and another agent's (Codex, an agent runtime) only when it says what always
- *  allows. */
+ *  allows. Cards with manager-prepared sender choices never offer Always allow. */
 export function offersAlways(ix: AlwaysCard): boolean {
+  if (ix.sender_options?.length) return false;
   if (ix.always_honored !== undefined) return ix.always_honored;
   return !ix.agent || ix.agent === "claude" || !!ix.always_label;
 }
@@ -25,8 +26,8 @@ function alwaysToolName(ix: AlwaysCard): string {
 export function alwaysScope(ix: AlwaysCard): string {
   if (!offersAlways(ix)) return "";
   if (ix.always_label) return t("chat-interactions.always_scope_named", { scope: ix.always_label });
-  if (ix.agent && ix.agent !== "claude") return "";
   const keys = ix.always_keys ?? [];
+  if (ix.agent && ix.agent !== "claude" && !keys.length) return "";
   if (keys.length && keys.every((key) => /^tool:(Read|Edit)\(\/\/.*\/\*\*\)$/.test(key))) {
     return t("chat-interactions.always_scope_directory");
   }

@@ -46,6 +46,9 @@ const (
 	// needs CapHistory.
 	CapHistory        Capability = "history"         // History
 	CapHistoryAnchors Capability = "history_anchors" // HistoryAnchorsReader
+	// CapOutboundSend declares that a connector participates in owner-approved outbound sends
+	// (connector.outbound.prepare + connector.outbound.send).
+	CapOutboundSend Capability = "outbound_send" // OutboundSender
 )
 
 // Manifest is what a connector says it is and does, in one place (docs/extensions/connectors.md "Capability declarations: one explicit manifest"): read whenever the
@@ -65,6 +68,12 @@ type Manifest struct {
 	// connector_gate says, the user confirms them on the phone (Decide). A deny rule still denies. It is a floor the
 	// connector sets for its writes, not a permission: the user's own sends (Registry.Run) are not gated at all.
 	ConfirmAlways []string
+	// WritePolicies are what the connector promises about some of its write actions, one entry per exact action
+	// (WritePolicy). They only ever let the gate ask less under the hub's own checks (connector.gate): a
+	// connector_gate rule, ConfirmAlways, a conversation that confirms each write and the outbound privacy review still
+	// win, and the hub refuses a policy for an action whose name reads as sending, paying, deleting or touching
+	// credentials (CheckWritePolicies).
+	WritePolicies []WritePolicy
 	// Poll is how often the hub asks Archive for changes; 0 is the hub's default.
 	Poll time.Duration
 	// InboxSwitch: it brings things into the Inbox through a path of the manager's own, not Collect (mail, #5307), and
@@ -103,6 +112,16 @@ func (m Manifest) Listed(name string) bool { return !slices.ContainsFunc(m.Unlis
 // AlwaysConfirms says whether the action name is one the gate always has the user confirm (ConfirmAlways).
 func (m Manifest) AlwaysConfirms(name string) bool {
 	return slices.ContainsFunc(m.ConfirmAlways, matching(name))
+}
+
+// WritePolicyFor is the write policy declared for the exact action name, if there is one.
+func (m Manifest) WritePolicyFor(name string) (WritePolicy, bool) {
+	for _, p := range m.WritePolicies {
+		if p.Action == name {
+			return p, true
+		}
+	}
+	return WritePolicy{}, false
 }
 
 // matching is whether a pattern (path.Match) matches name.
