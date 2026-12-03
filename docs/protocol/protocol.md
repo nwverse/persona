@@ -815,7 +815,8 @@ request at or below that threshold or at the next compaction. Later growth after
 clear. Evidence comes from Claude Code reply usage or Codex rollout token counts. The web composer offers a fresh
 chat and remembers dismissal in that browser. The main chat uses the existing summary carry confirmation.
 
-`context_sample_at` is an optional timestamp on a session: the runtime request/reply sample behind
+`context_sample_at` is an optional timestamp on a session (a zero Go value is omitted with `omitzero`; missing or null
+from older peers means no evidence): the runtime request/reply sample behind
 `context_tokens`, copied from the native transcript. It is not the session update time or an opaque revision.
 Older peers omit it. Main-conversation automatic compaction treats a plausible context as authoritative unless
 this sample predates accepted input or a known compaction; only missing, implausible, or proven stale context
