@@ -19,7 +19,7 @@ import { deviceLookQuoteInk, DeviceLookColorSet } from '../core/DeviceLook';
 import { ConversationMarkdownCache, parseMarkdown, markdownInlineText, structuredBubble } from '../core/Markdown';
 import { ToolGlyph } from '../design/ToolGlyph';
 import { IconActions } from '../design/IconActions';
-import { Theme, UIObserver, SymbolGlyphModifier, FoldSplitContainer, HoverModeStatus, FrameCallback, LengthMetrics, window, promptAction } from '@kit.ArkUI';
+import { Theme, UIContext, UIObserver, SymbolGlyphModifier, FoldSplitContainer, HoverModeStatus, FrameCallback, LengthMetrics, window, promptAction } from '@kit.ArkUI';
 import { ComposerOverlayWorkspace, ComposerOverlaySession } from '../models/ComposerOverlayWorkspace';
 import { composerPopupLayout, ComposerPopupLayout } from '../core/ComposerPopupLayout';
 import { util } from '@kit.ArkTS';
@@ -391,6 +391,8 @@ export struct Conversation {
   @Local lines: ConversationLine[] = [];
   private photoDialog: promptAction.DialogController | undefined;
   private annotationDialog: promptAction.DialogController | undefined;
+  private annotationDialogId: number = -1;
+  private annotationUiContext: UIContext | undefined = undefined;
   @Local photoOpen: boolean = false;
   @Local imageGallery: MessageImageGalleryEntry[] = [];
   private imageIndices: Map<string, number> = new Map();
@@ -3086,10 +3088,13 @@ export struct Conversation {
     const target = this.model.target();
     const scope = this.model.scope();
     const hub = this.model.profile.hubId || this.model.profile.id;
+    const uiContext: UIContext = this.getUIContext();
     const dialog = new promptAction.DialogController();
     this.annotationDialog = dialog;
-    this.getUIContext().getPromptAction().presentCustomDialog(
-      () => this.annotationContent(bytes, mime, name, replaceId, target, scope, hub, dialog),
+    this.annotationDialogId = -1;
+    this.annotationUiContext = uiContext;
+    uiContext.getPromptAction().presentCustomDialog(
+      () => this.annotationContent(bytes, mime, name, replaceId, target, scope, hub, dialog, uiContext),
       dialog,
       {
         width: '100%',
@@ -3102,25 +3107,43 @@ export struct Conversation {
         transition: this.environment.reduceMotion ? TransitionEffect.IDENTITY : TransitionEffect.OPACITY.animation({ duration: 160 }),
         onDidDisappear: () => this.finishAnnotation(dialog)
       }
-    ).then(() => {
-      if (this.annotationDialog !== dialog) dialog.close();
+    ).then((dialogId: number) => {
+      if (this.annotationDialog !== dialog) {
+        try { uiContext.getPromptAction().closeCustomDialog(dialogId); } catch (_) {}
+        return;
+      }
+      this.annotationDialogId = dialogId;
     }).catch(() => {
       if (this.annotationDialog !== dialog) return;
       this.finishAnnotation(dialog);
       if (this.mounted && this.active) {
-        this.getUIContext().getPromptAction().showToast({ message: tr('preview_unavailable') });
+        uiContext.getPromptAction().showToast({ message: tr('preview_unavailable') });
       }
     });
   }
   private finishAnnotation(dialog: promptAction.DialogController): void {
     if (this.annotationDialog !== dialog) return;
     this.annotationDialog = undefined;
+    this.annotationDialogId = -1;
+    this.annotationUiContext = undefined;
+  }
+  private closeAnnotationDialog(dialog: promptAction.DialogController, uiContext: UIContext): void {
+    const activeDialogId = this.annotationDialog === dialog ? this.annotationDialogId : -1;
+    if (this.annotationDialog === dialog) {
+      this.finishAnnotation(dialog);
+    }
+    uiContext.runScopedTask(() => {
+      if (activeDialogId >= 0) {
+        try { uiContext.getPromptAction().closeCustomDialog(activeDialogId); } catch (_) {}
+      }
+      try { dialog.close(); } catch (_) {}
+    });
   }
   private retireAnnotation(): void {
     const dialog = this.annotationDialog;
     if (!dialog) return;
-    this.finishAnnotation(dialog);
-    dialog.close();
+    const uiContext = this.annotationUiContext || this.getUIContext();
+    this.closeAnnotationDialog(dialog, uiContext);
   }
   @Builder annotationContent(
     bytes: ArrayBuffer,
@@ -3130,15 +3153,16 @@ export struct Conversation {
     expectedTarget: string,
     expectedScope: string,
     expectedHub: string,
-    dialog: promptAction.DialogController
+    dialog: promptAction.DialogController,
+    uiContext: UIContext
   ) {
     ImageAnnotationEditor({
       sourceBytes: bytes,
       sourceMime: mime,
       sourceName: name,
-      onCancel: () => dialog.close(),
+      onCancel: () => this.closeAnnotationDialog(dialog, uiContext),
       onDone: (pngBytes: ArrayBuffer, outMime: string, outName: string) => {
-        dialog.close();
+        this.closeAnnotationDialog(dialog, uiContext);
         if (!this.active || !this.mounted || this.model.target() !== expectedTarget ||
           this.model.scope() !== expectedScope || (this.model.profile.hubId || this.model.profile.id) !== expectedHub) {
           return;
