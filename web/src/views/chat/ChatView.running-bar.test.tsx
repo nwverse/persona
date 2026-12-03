@@ -43,6 +43,8 @@ const { ChatView } = await import("./ChatView");
 let host: HTMLDivElement;
 let root: Root;
 const flush = async () => {
+  // The first dock bar suspends while its module loads. Timer ticks alone can finish before it renders.
+  await act(() => vi.dynamicImportSettled());
   for (let i = 0; i < 6; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
 };
 const dockBar = () => host.querySelector("[data-running-status]");

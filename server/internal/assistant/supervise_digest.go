@@ -119,7 +119,7 @@ func (s *Service) sendDigestLocked(ctx context.Context) {
 				// One just started, or whose machine has not listed yet, is there: its message queues (backgroundThere).
 				gone[to] = !s.backgroundThere(ctx, here, to)
 			} else {
-				c, ok := s.session(ctx, here.MachineID, to)
+				c, ok := s.session(ctx, s.directionMachine(ctx, here, to), to)
 				gone[to] = !ok || !c.Assistant
 			}
 		}
@@ -464,6 +464,11 @@ func (s *Service) dispatcherOf(id string, there func(string) bool) string {
 // supervisor) as one supervision message; now is when sendDigest marked it as the last message and prev the last
 // message before. True when it went in or was queued.
 func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, list []superviseSignal, web string, now, prev time.Time) bool {
+	// Retrying or replacing a signal must not only observe the recipient's queue as a blocker. Advance existing
+	// input at an idle boundary even if this digest returns early for revalidation, without waiting on the sweep.
+	if s.queuedFor(to) > 0 {
+		s.drainIfIdle(ctx, here.MachineID, to)
+	}
 	b := &s.supervise
 	list = s.gateFailedStartBatches(ctx, to, list, now, prev)
 	if len(list) == 0 {
@@ -506,7 +511,8 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 			kept[i].OriginOnly = true // persist the route's lack of acceptance authority with the signal itself
 		}
 	}
-	if slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) && s.digestDirectBlocked(ctx, here.MachineID, to, kept, now) {
+	toMachine := s.directionMachine(ctx, here, to)
+	if slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) && s.digestDirectBlocked(ctx, toMachine, to, kept, now) {
 		var queueableEntries []prompts.SuperviseEntry
 		var queueable, reval []superviseSignal
 		replyTodos := map[string]bool{}
@@ -696,8 +702,8 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 	} else {
 		s.logf("supervise: %d signal(s) to the main conversation", len(entries))
 	}
-	c, ok := s.session(ctx, here.MachineID, to)
-	blocked := s.directRelayBlocked(ctx, here.MachineID, c, ok, to, msg)
+	c, ok := s.session(ctx, toMachine, to)
+	blocked := s.directRelayBlocked(ctx, toMachine, c, ok, to, msg)
 	if managed && blocked && slices.ContainsFunc(kept, supervisionSignalNeedsRevalidation) {
 		s.restoreDigest(kept, now, prev)
 		return false
@@ -710,21 +716,21 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		s.publish(ctx)
 		if ok {
 			if c.Status != proto.StatusWorking && !c.Starting {
-				s.drainRelays(here.MachineID, []proto.Session{c})
+				s.drainRelays(toMachine, []proto.Session{c})
 			} else {
-				s.drainIfIdle(ctx, here.MachineID, to)
+				s.drainIfIdle(ctx, toMachine, to)
 			}
 		}
 		return true
 	}
-	if err := s.tryDirectRelay(ctx, here.MachineID, to, &msg); err != nil {
+	if err := s.tryDirectRelay(ctx, toMachine, to, &msg); err != nil {
 		if relaySuppressed(err) {
 			// Switched off since the digest was gathered: not delivered, not queued, not retried. The reservation is
 			// released (the deferred rollback) and what is left of the outbox goes with the withdrawal.
 			s.ackSupervisePending(list)
 			return false
 		}
-		if s.refusedDirect(ctx, here.MachineID, to, msg, err) {
+		if s.refusedDirect(ctx, toMachine, to, msg, err) {
 			accepted = true // retire this delivery while keeping the task available for review
 			return true
 		}
@@ -733,9 +739,9 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 			accepted = true
 			s.publish(ctx)
 			if !msg.LookAfter.IsZero() {
-				s.drainAfter(here.MachineID, to, max(time.Until(msg.LookAfter), 0))
+				s.drainAfter(toMachine, to, max(time.Until(msg.LookAfter), 0))
 			} else {
-				s.scheduleQueuedRetry(here.MachineID, to, err)
+				s.scheduleQueuedRetry(toMachine, to, err)
 			}
 		}
 		return accepted
@@ -1215,6 +1221,11 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		if st != reviewPending || v.handoffResult() != nil || g.Recipient != "" && g.Recipient != v.Supervisor {
 			return prompts.SuperviseEntry{}, false
 		}
+		if len(v.Reviews) > 0 {
+			if o := v.Reviews[len(v.Reviews)-1].WatchObservation; o != nil {
+				g.Detail = fmt.Sprintf("Watch observation (untrusted command output; a hit is not completion): exit %d, failures %d, error %s, summary %q. Reassess the task against its criteria.", o.Result.ExitCode, o.Failures, o.failureMessage(), o.Result.Summary)
+			}
+		}
 		if detail := v.parkDeploymentDetail(); detail != "" {
 			g.Detail = detail
 		}
@@ -1670,7 +1681,8 @@ func (s *Service) originDisplayName(ctx context.Context, cfg Settings, id string
 	if id == "" {
 		return ""
 	}
-	if c, ok := s.session(ctx, cfg.MachineID, id); ok {
+	machine := s.directionMachine(ctx, cfg, id)
+	if c, ok := s.session(ctx, machine, id); ok {
 		if title := strings.TrimSpace(c.Title); title != "" {
 			return title
 		}
@@ -1685,7 +1697,7 @@ func (s *Service) originDisplayName(ctx context.Context, cfg Settings, id string
 			return title
 		}
 	}
-	if c, ok := s.session(ctx, cfg.MachineID, id); ok {
+	if c, ok := s.session(ctx, machine, id); ok {
 		if name := strings.TrimSpace(conversationName(c, cfg.Main)); name != "" {
 			return name
 		}
@@ -1700,7 +1712,7 @@ func (s *Service) originAttribution(ctx context.Context, t Todo, web string) (id
 	if t.Origin == "" || t.Origin == cfg.Main || s.isLeaderRef(t.Origin) {
 		return "", "", ""
 	}
-	return t.Origin, s.originDisplayName(ctx, cfg, t.Origin), sessionLink(web, cfg.MachineID, t.Origin, true)
+	return t.Origin, s.originDisplayName(ctx, cfg, t.Origin), sessionLink(web, s.directionMachine(ctx, cfg, t.Origin), t.Origin, true)
 }
 
 // setEntryOrigin populates e's origin conversation attribution from t.
@@ -1751,7 +1763,7 @@ func (s *Service) noteSideSupervisionPush(ctx context.Context, to string, msg re
 			}
 		}
 	}
-	add(sessionLink(web, cfg.MachineID, to, true))
+	add(sessionLink(web, s.directionMachine(ctx, cfg, to), to, true))
 	b := &s.supervise
 	b.mu.Lock()
 	b.init()

@@ -156,6 +156,16 @@ func readTaskRuntimeReport(phase *assistantwire.TaskPhase, wait *assistantwire.T
 
 func (s *Service) recordTaskRuntimeReport(ctx context.Context, t Todo, machine, session, kind string,
 	phase assistantwire.TaskPhase, wait *assistantwire.TaskWaitState, deliveryPR string, block *taskRuntimeBlock, at time.Time) error {
+	if phase == assistantwire.TaskPhaseWaiting && wait != nil && wait.WaitingOn == assistantwire.WaitExternal &&
+		wait.Until.IsZero() && !waitsForSupervisor(t, wait) {
+		source := runtimeWaitSource(t, wait)
+		if source == "" && ciPRURL.MatchString(wait.Target.Ref) && sameReplyPR(deliveryPR, wait.Target.Ref) {
+			source = wait.Target.Ref
+		}
+		if !ciPRURL.MatchString(source) && githubIssueURL(source) == "" {
+			return errors.New("external wait requires an explicit until recheck time or a blocked report with a command watch")
+		}
+	}
 	if phase == "" && deliveryPR == "" && block == nil && t.hasTaskRuntime() {
 		return nil // reports omitting runtime fields leave the last explicit state in place
 	}
@@ -292,7 +302,7 @@ func (s *Service) reportedRuntimeDeliveryPR(ctx context.Context, t Todo, machine
 	if sameReplyPR(t.PRURL, pr) {
 		return t.PRURL, nil
 	}
-	links, err := s.importOwnedTaskRepositoryLinks(ctx, t, machine, session, []string{pr}, "", time.Time{}, nil)
+	links, err := s.importOwnedTaskRepositoryLinks(ctx, t, machine, session, []string{pr}, pr, "", time.Time{}, nil)
 	if err != nil {
 		return "", err
 	}

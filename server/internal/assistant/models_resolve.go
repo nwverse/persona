@@ -313,6 +313,63 @@ func launcherProvider(name string) string {
 	return "launcher." + name
 }
 
+// providerModelCapabilities returns the declared thinking levels (AllEfforts when present, else Efforts) and
+// explicit NoEffort flag for model from the provider's catalog. An unlisted model or empty list means unknown.
+func providerModelCapabilities(models []proto.ProviderModel, model string) (efforts []string, noEffort bool) {
+	for _, candidate := range models {
+		if candidate.ID != model {
+			continue
+		}
+		if candidate.NoEffort {
+			return nil, true
+		}
+		if len(candidate.AllEfforts) > 0 {
+			return slices.Clone(candidate.AllEfforts), false
+		}
+		if len(candidate.Efforts) > 0 {
+			return slices.Clone(candidate.Efforts), false
+		}
+		return nil, false
+	}
+	return nil, false
+}
+
+// messagesEffortForModel applies the provider's declared model capabilities on the Messages API.
+// NoEffort always suppresses effort. For confirmed Claude models, "off" is preserved so ApplyReasoningEffort
+// encodes thinking.disabled (or the model-specific sonnet-5-5 / low-effort fallback). For non-Claude models
+// with declared efforts, "off" maps to the model's lowest Messages-supported level rather than thinking.disabled.
+func messagesEffortForModel(models []proto.ProviderModel, model, effort string) string {
+	if effort == "" {
+		return ""
+	}
+	for _, candidate := range models {
+		if candidate.ID != model {
+			continue
+		}
+		if candidate.NoEffort {
+			return ""
+		}
+		levels := candidate.Efforts
+		if len(candidate.AllEfforts) > 0 {
+			levels = candidate.AllEfforts
+		}
+		if len(levels) == 0 {
+			return effort
+		}
+		if ai.ChatNoThinking(effort) {
+			if ai.MessagesClaudeModel(model) {
+				return effort
+			}
+			return ai.MessagesLowestEffort(levels)
+		}
+		if slices.ContainsFunc(levels, func(v string) bool { return strings.EqualFold(strings.TrimSpace(v), strings.TrimSpace(effort)) }) {
+			return effort
+		}
+		return ""
+	}
+	return effort
+}
+
 // chatEffortForModel applies the provider's declared model capabilities without treating an empty list as a
 // declaration of "no efforts" (empty currently means unknown). NoEffort is explicit and always wins. AllEfforts is
 // the direct API's complete list when present; older Efforts-only entries keep off as a separate control.
@@ -442,8 +499,11 @@ func (s *Service) apiConfig(ctx context.Context, b ModelBinding) (ai.Config, err
 	if c.API != "" && c.API != "messages" && c.API != "responses" && c.API != "chat" {
 		return c, i18n.Err("assistant-models.err_api_protocol")
 	}
+	c.ModelEfforts, c.ModelNoEffort = providerModelCapabilities(providerModels, c.Model)
 	if c.API == "chat" {
 		c.ReasoningEffort = chatEffortForModel(providerModels, c.Model, c.ReasoningEffort)
+	} else if messagesAPI(c.API) {
+		c.ReasoningEffort = messagesEffortForModel(providerModels, c.Model, c.ReasoningEffort)
 	}
 	return c, nil
 }

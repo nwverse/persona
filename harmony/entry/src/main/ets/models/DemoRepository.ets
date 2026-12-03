@@ -280,6 +280,9 @@ export class DemoRepository extends HubRepository {
       [id, id, DEMO_MACHINE, DEMO_MANAGER, title, state, status, cwd, '/demo/ReleaseDesk', cwd, branch, branch, 'ReleaseDesk', 'live',
         cloneRecord(capabilities), 'demo:pane-' + id, title, launcher, model, lastText, false, false, false, true, '2026-11-27T09:00:00Z']);
     const changelog = session('demo-agent-changelog', 'Prepare the changelog', 'working', 'working', '/demo/ReleaseDesk', 'docs', 'codex', 'gpt-5.3-codex', 'Drafting v2.4 changelog & verifying diffs...');
+    const coverageId = 'demo-agent-changelog@coverage';
+    changelog['subagents'] = [demoRecord(['id', 'session_id', 'description', 'running', 'status', 'last_text'],
+      ['coverage', coverageId, 'Check release-note coverage', false, 'done', 'Each change has a release note.'])];
     const changelogCaps = Wire.object(changelog, 'capabilities');
     changelogCaps['queue_send_now'] = true;
     changelogCaps['modes'] = true;
@@ -507,6 +510,10 @@ export class DemoRepository extends HubRepository {
       this.toolUseItem('Bash', 'demo-changelog-test', demoRecord(['command', 'description'], ['npm test -- release-gate', 'Run release-gate checks'])),
       this.toolResultItem('demo-changelog-test', '42 passed, 0 failed (1.4s)'),
       this.item('assistant', 'The local draft groups the sample changes by feature and fix.\n\n### Highlights\n- **Foldable Workbench**: side-by-side Pulse, Code, and Machines panes\n- **Liquid Glass**: borderless inset-grouped cards across light & dark schemes\n\n### Fixes\n- Normalized per-core load labels (`Load 2.4 · 0.2/core`)\n- Prevented duplicate row subtitles on narrow screens\n\n```typescript\nexport interface ReleaseGateCheck {\n  readonly suite: string;\n  readonly passed: number;\n  readonly skipped: number;\n}\n\nexport function verifyReleaseGate(checks: readonly ReleaseGateCheck[]): boolean {\n  return checks.length > 0 && checks.every((item) => item.passed > 0 && item.skipped === 0);\n}\n```')
+    ]);
+    this.transcripts.set(this.transcriptKey(DEMO_MACHINE, coverageId), [
+      this.item('user', 'Compare /demo/ReleaseDesk/CHANGELOG.md with the release checklist and list any missing entries.'),
+      this.item('assistant', 'Checked the changelog against the release checklist. Each change has a release note.')
     ]);
     this.transcripts.set(this.transcriptKey(DEMO_MACHINE, 'demo-agent-notes'), [
       this.item('user', 'Summarize the architectural notes in `/demo/Notes`.'),
@@ -1313,6 +1320,13 @@ export class DemoRepository extends HubRepository {
 
   private machinesRoute(parts: string[], query: Record<string, string>, method: string, body: DemoRecord): DemoRecord {
     if (parts.length === 1 && method === 'GET') return demoRecord(['machines'], [[this.machineData()]]);
+    if (parts.length === 5 && parts[1] === DEMO_MACHINE && parts[2] === 'launchers' && parts[4] === 'models' && method === 'GET') {
+      const names = parts[3] === 'claude' ? ['sonnet','opus'] : parts[3] === 'codex' ? ['codex-demo'] : [];
+      return demoRecord(['agent','models'], [parts[3], names.map(id => demoRecord(['id','name'],[id,id]))]);
+    }
+    if (parts.length === 3 && parts[1] === DEMO_MACHINE && parts[2] === 'launchers' && method === 'GET') {
+      return demoRecord(['launchers'], [['claude', 'codex', 'gemini'].map(name => demoRecord(['name','agent_type','prompt_optional'],[name,name,true]))]);
+    }
     if (parts.length >= 2 && parts[1] === DEMO_MACHINE && method === 'GET') {
       if (parts.length === 2) return demoRecord(['machine'], [this.machineData()]);
       if (parts.length === 3 && parts[2] === 'metrics') return demoRecord(['metrics'], [this.demoMachineMetrics(query['range'] || '1h')]);
@@ -1899,7 +1913,8 @@ export class DemoRepository extends HubRepository {
   private createAgentRecord(body: DemoRecord): DemoRecord {
     const machine = Wire.text(body, 'machine_id'), requestedCwd = Wire.text(body, 'cwd'), cwd = requestedCwd || '/demo/ReleaseDesk';
     const launcher = Wire.text(body, 'launcher');
-    const prompt = nonEmpty(Wire.text(body, 'prompt'), MAX_TEXT_BYTES);
+    const first = Wire.text(body, 'prompt');
+    const prompt = first || !launcher ? nonEmpty(first, MAX_TEXT_BYTES) : '';
     if (machine !== DEMO_MACHINE || !safePath(cwd) || !['', 'codex', 'claude', 'gemini'].includes(launcher)) throw new HttpFailure(400, 'demo_invalid_input');
     this.ensureRoom(this.sessionsData);
     const todoId = Wire.text(body, 'todo_id');
@@ -1912,7 +1927,9 @@ export class DemoRepository extends HubRepository {
       'branch', 'source_kind', 'assistant', 'archived', 'can_fork', 'capabilities', 'created_at', 'updated_at'],
       [id, id, DEMO_MACHINE, DEMO_MANAGER, title, 'working', 'working', cwd, cwd, cwd, 'demo', 'live', false, false, true,
         capabilities, '2026-11-11T09:30:00Z', '2026-11-11T09:30:00Z']);
-    if (launcher) session['launcher'] = launcher;
+    if (launcher) { session['launcher'] = launcher; session['agent'] = launcher; }
+    if (Wire.text(body, 'model')) session['model'] = Wire.text(body, 'model');
+    if (!prompt) { session['state'] = 'idle'; session['status'] = 'idle'; }
     const tab = Wire.text(body, 'tab_name').trim();
     if (tab) session['slot_name'] = nonEmpty(tab);
     this.sessionsData.unshift(session);
@@ -1922,7 +1939,7 @@ export class DemoRepository extends HubRepository {
         [DEMO_MACHINE, id, title, cwd, launcher, 'manual', '2026-11-11T09:30:00Z']));
       todo['agents'] = agents;
     }
-    this.transcripts.set(this.transcriptKey(DEMO_MACHINE, id), [this.item('user', prompt), this.item('assistant', 'A sample agent was created inside the local demo.')]);
+    this.transcripts.set(this.transcriptKey(DEMO_MACHINE, id), prompt ? [this.item('user', prompt), this.item('assistant', 'A sample agent was created inside the local demo.')] : []);
     return demoRecord(['session'], [cloneRecord(session)]);
   }
 

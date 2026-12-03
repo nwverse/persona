@@ -67,6 +67,34 @@ func newTaskRuntimeBlock(t Todo, a SessionRef, w *assistantwire.TaskWaitState, p
 
 func (t Todo) currentRuntimeBlock() *taskRuntimeBlock {
 	b := t.runtimeBlock
+	// Structured progress waits predate blocked-report receipts. Reconstruct the
+	// same stable deadline signal for their one current Agent, including after
+	// restart, without inventing a provider subscription or rewriting history.
+	if b == nil && t.Phase == assistantwire.TaskPhaseWaiting && t.WaitState != nil &&
+		t.WaitState.WaitingOn == assistantwire.WaitExternal && !t.runtimeAt.IsZero() {
+		var agent SessionRef
+		for _, a := range t.Agents {
+			if a.ReleasedAt != nil || a.DismissedAt != nil {
+				continue
+			}
+			linked := taskRepositoryAgentLinkedAt(t, a.MachineID, a.SessionID)
+			if linked.IsZero() || linked.After(t.runtimeAt) {
+				continue
+			}
+			if agent.SessionID != "" {
+				return nil
+			}
+			agent = SessionRef{MachineID: a.MachineID, SessionID: a.SessionID}
+		}
+		if agent.SessionID != "" {
+			b, _ = newTaskRuntimeBlock(t, agent, t.WaitState, "", t.WaitState.Reason, t.runtimeAt)
+			source := runtimeWaitSource(t, t.WaitState)
+			b.Recheck = !ciPRURL.MatchString(source) && githubIssueURL(source) == ""
+			if t.WaitState.Until.IsZero() && b.Recheck {
+				b.Due = t.runtimeAt.Add(unobservedExternalWait)
+			}
+		}
+	}
 	if b == nil || t.DoneAt != nil || t.runtimeObservedWait || t.ReopenedAt != nil && b.Since.Before(*t.ReopenedAt) {
 		return nil
 	}
