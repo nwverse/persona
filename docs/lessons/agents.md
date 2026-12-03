@@ -2221,3 +2221,14 @@ A digest that restores a revalidation-only signal because its recipient has queu
 at an observed idle boundary before returning. Replacing a queued digest needs the same progress path. Waiting
 only for a later sweep can leave repeated signal checks making no progress; an idle recheck must also refresh the
 owner-turn gate. Test real digest attempts across busy/idle transitions, not only queue selection or a manual sweep.
+
+## Every Codex home reader must go through `codexHomeIndex`
+
+A remembered `CODEX_HOME` can sit on an offline mount or inside a macOS privacy-protected folder (`~/Documents`,
+`~/Desktop`) where `open()` blocks indefinitely while `stat()` succeeds. `codexHomeIndex` isolates those opens
+inside bounded workers, but any secondary reader that iterates `codexInventory().Homes` directly (`linkCodexSides`,
+`desktopWorkspaces`, `collectUsageWindows`, `oldCodexTranscript`, `codexHistory`, or `botmux`) bypasses the guard
+and permanently deadlocks `sessionList` / `listPush`, `workspaces.list`, `usage.windows`, or `session.items`.
+Always check `codexHomeStatus` / `codexHomeReadable` (or a bounded `probe` when read-only lookups must not mutate
+the thread registry) and read cached App thread rows (`cachedCodexAppThreads`) inside list passes instead of
+re-opening discovered homes on the caller goroutine.
