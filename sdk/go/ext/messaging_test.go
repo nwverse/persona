@@ -200,6 +200,8 @@ func TestMessagingFullProvider(t *testing.T) {
 		wire.MessagingCapabilityRead,
 		wire.MessagingCapabilityAccounts,
 		wire.MessagingCapabilityPinned,
+		wire.MessagingCapabilityMentions,
+		wire.MessagingCapabilityProfiles,
 	}
 	if !slices.Equal(caps, wantCaps) {
 		t.Fatalf("capabilities = %v, want %v", caps, wantCaps)
@@ -436,6 +438,65 @@ func TestMessagingOptionalInterfacesAreIndependent(t *testing.T) {
 	hp.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/messaging/src/users/u_1/chat", bytes.NewBufferString(`{}`)))
 	if rec.Code != http.StatusNotImplemented {
 		t.Fatalf("profile-only chat = %d, want 501", rec.Code)
+	}
+}
+
+type chatOpenerOnlyProvider struct {
+	minimalMessagingProvider
+}
+
+func (p *chatOpenerOnlyProvider) OpenChat(context.Context, string, string) (wire.MessagingChatOpened, error) {
+	return wire.MessagingChatOpened{ConversationID: "dm_1"}, nil
+}
+
+type profileAndChatOpenerProvider struct {
+	minimalMessagingProvider
+}
+
+func (p *profileAndChatOpenerProvider) Profile(context.Context, string, string, string) (wire.MessagingProfile, error) {
+	return wire.MessagingProfile{ID: "u_1", Name: "Alex"}, nil
+}
+
+func (p *profileAndChatOpenerProvider) OpenChat(context.Context, string, string) (wire.MessagingChatOpened, error) {
+	return wire.MessagingChatOpened{ConversationID: "dm_1"}, nil
+}
+
+// MessagingCapabilities advertises "mentions" for MessagingMembersProvider and "profiles" for
+// MessagingProfileProvider or MessagingChatOpener; implementing both profile interfaces still lists
+// "profiles" exactly once, and each optional interface stays independent of the others.
+func TestMessagingCapabilitiesOptionalInterfaces(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		provider MessagingProvider
+		want     []string
+	}{
+		{
+			name:     "members only gets mentions without profiles",
+			provider: &membersOnlyProvider{},
+			want:     []string{wire.MessagingCapabilityReadOnly, wire.MessagingCapabilityMentions},
+		},
+		{
+			name:     "profile only gets profiles without mentions",
+			provider: &profileOnlyProvider{},
+			want:     []string{wire.MessagingCapabilityReadOnly, wire.MessagingCapabilityProfiles},
+		},
+		{
+			name:     "chat opener only gets profiles without mentions",
+			provider: &chatOpenerOnlyProvider{},
+			want:     []string{wire.MessagingCapabilityReadOnly, wire.MessagingCapabilityProfiles},
+		},
+		{
+			name:     "profile and chat opener list profiles once",
+			provider: &profileAndChatOpenerProvider{},
+			want:     []string{wire.MessagingCapabilityReadOnly, wire.MessagingCapabilityProfiles},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := MessagingCapabilities(tc.provider)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("capabilities = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

@@ -143,6 +143,14 @@ func MessagingCapabilities(provider MessagingProvider) []string {
 	if _, ok := provider.(MessagingPinnedProvider); ok {
 		caps = append(caps, wire.MessagingCapabilityPinned)
 	}
+	if _, ok := provider.(MessagingMembersProvider); ok {
+		caps = append(caps, wire.MessagingCapabilityMentions)
+	}
+	if _, ok := provider.(MessagingProfileProvider); ok {
+		caps = append(caps, wire.MessagingCapabilityProfiles)
+	} else if _, ok := provider.(MessagingChatOpener); ok {
+		caps = append(caps, wire.MessagingCapabilityProfiles)
+	}
 	return caps
 }
 
