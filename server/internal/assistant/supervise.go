@@ -576,6 +576,7 @@ func (s *Service) startSupervisionRound(ctx context.Context, id string) {
 		return
 	}
 	s.clearDriftCheck(id)
+	s.clearPlaceholderState(ctx, id, false)
 	if _, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
 		changed := false
 		if v.State == reviewAccepted || v.State == reviewCancelled {
