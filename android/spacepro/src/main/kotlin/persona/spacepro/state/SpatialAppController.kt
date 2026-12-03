@@ -78,6 +78,7 @@ import persona.core.hub.HttpChatComposerService
 import persona.core.hub.HttpExtensionManagement
 import persona.core.hub.HttpInboxAssistantTransport
 import persona.core.hub.HttpMachineManagement
+import persona.core.hub.HttpMachineMetricsApi
 import persona.core.hub.HttpMessageTransport
 import persona.core.hub.HttpTasksApi
 import persona.core.hub.HubChatTransport
@@ -1004,6 +1005,11 @@ class SpatialAppController(
         if (isDemo) {
             sendTerminalKeys(sessionKey, listOf("ctrl+c"), "")
         }
+    }
+
+    /** The Overview glance window reports whether it is open, so the cockpit offers to bring it back instead of a second one. */
+    fun setOverviewWindowOpen(open: Boolean) {
+        _state.update { if (it.overviewWindowOpen == open) it else it.copy(overviewWindowOpen = open) }
     }
 
     fun refreshHubParity() {
@@ -2923,12 +2929,24 @@ class SpatialAppController(
                     if (extMgmt == null) null
                     else runCatching { extMgmt.listing().extensions }.getOrNull()
                 }
+                val loadsDeferred = async {
+                    if (token == null || baseUrl == null) null
+                    else runCatching {
+                        HttpMachineMetricsApi(
+                            baseUrl = baseUrl,
+                            token = token,
+                            client = connection.http.client,
+                            isCurrent = { isCurrentLiveConnection(hubGen, connection) },
+                        ).dashboard().machines.mapNotNull { m -> m.latest?.let { m.machineId to it } }.toMap()
+                    }.getOrNull()
+                }
 
                 val inboxItems = inboxDeferred.await()
                 val todos = todosDeferred.await()
                 val directions = directionsDeferred.await()
                 val usage = usageDeferred.await()
                 val extensions = extensionsDeferred.await()
+                val loads = loadsDeferred.await()
 
                 synchronized(hubStorageLock) {
                     if (lifecycleGen != hubGen || activeLiveConnection !== connection) return@coroutineScope
@@ -2941,6 +2959,7 @@ class SpatialAppController(
                                 directions = directions ?: prev.directions,
                                 tokenUsage = usage ?: prev.tokenUsage,
                                 extensions = extensions ?: prev.extensions,
+                                machineLoads = loads ?: prev.machineLoads,
                                 loading = false,
                                 lastSyncedAtMs = System.currentTimeMillis(),
                             ),
