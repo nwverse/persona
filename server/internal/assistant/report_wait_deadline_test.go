@@ -220,3 +220,37 @@ func TestReportedDateWaitLateBackfillKeepsDeadline(t *testing.T) {
 		})
 	}
 }
+
+func TestReportedWaitInferenceRetainsDeclarationAndByteBound(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		waiting    string
+		structured bool
+		wantWait   bool
+	}{
+		{name: "CJK reason", waiting: strings.Repeat("観測", 150), wantWait: true}, // i18n-ignore: CJK report data exercises UTF-8 byte admission.
+		{name: "ASCII reason", waiting: strings.Repeat("observation ", 70), wantWait: true},
+		{name: "structured CJK reason", waiting: strings.Repeat("観測", 150), structured: true, wantWait: true}, // i18n-ignore: CJK report data exercises UTF-8 byte admission.
+		{name: "late owner gate", waiting: strings.Repeat("observation ", 12) + " user approval is required", structured: true},
+		{name: "oversized declaration", waiting: strings.Repeat("observation ", 70) + " user approval is required", structured: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, task, c, now := runtimeWaitFixture(t)
+			text := "Wait until " + now.Add(10*time.Minute).Format(time.RFC3339) + " " + tc.waiting
+			if tc.structured {
+				text = "<closeout status=\"blocked\">\nwaiting: " + text + "\n</closeout>"
+			}
+			raw, _ := json.Marshal(map[string]any{"kind": "blocked", "text": text})
+			if _, err := s.reportToSupervisor(t.Context(), c.MachineID, c.SessionID, raw, now); err != nil {
+				t.Fatal(err)
+			}
+			wait := todoNow(s, task.ID).WaitState
+			if (wait != nil) != tc.wantWait {
+				t.Fatalf("wait=%+v, want inferred=%v", wait, tc.wantWait)
+			}
+			if wait != nil && len(wait.Reason) > 600 {
+				t.Fatalf("reason exceeds byte admission: %d", len(wait.Reason))
+			}
+		})
+	}
+}

@@ -153,3 +153,8 @@ A durable queue receipt is not delivery. When admitting a parked reminder advanc
 queue revalidation must still accept the latest admitted key for the same park and retain its resend number.
 Reject older reminders after a newer admission, and invalidate all of them when the park ends. Exercise the
 queue's final recheck after writing the admission receipt; checking signal generation alone misses this boundary.
+
+Report-time wait inference must use the same bounded scheduling parser as stopped-turn recovery, never the
+short display projection. Keep the complete bounded declaration for authority checks; if it was clipped, ask
+for clarification instead of subscribing. Only then byte-limit the display reason to its wire admission limit:
+a rune limit can exceed that limit in CJK text, and an ellipsis can add bytes even to an ASCII report.

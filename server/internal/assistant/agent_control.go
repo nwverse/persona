@@ -1196,20 +1196,23 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	// Only terminal wait reports infer a schedule; ordinary progress can quote dates.
 	if a.Wait == nil && (a.Phase == nil || *a.Phase == assistantwire.TaskPhaseWaiting) && (a.Kind == upReportBlocked || a.Kind == upReportDone) {
 		waiting := a.Text
-		if c, _, ok := closeout.Parse(a.Text); ok {
+		if c, _, ok := closeout.ParseForWait(a.Text); ok {
 			waiting = c.Waiting
+			if strings.HasSuffix(waiting, "…") {
+				waiting = "" // A clipped declaration cannot authorize a wait.
+			}
 		}
 		if at, ok := reportedWaitDeadline(waiting, now, s.location(ctx)); ok && reportedTimedAction(waiting, now, s.location(ctx)) && !closeoutOwnPRWork.MatchString(waiting) && (a.Kind == upReportBlocked || reportedWaitIntent(waiting)) {
 			a.Wait = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitDate,
 				Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetTime, Ref: at.Format(time.RFC3339)},
-				Reason: clip(oneLine(waiting), 600), Until: at}
+				Reason: clipBytes(oneLine(waiting), 600), Until: at}
 		} else if deployment := reportedDeploymentWait(waiting); deployment != nil {
 			a.Wait = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal,
-				Target: assistantwire.TaskWaitTarget{Ref: deployment.Commit}, Reason: clip(oneLine(waiting), 600)}
+				Target: assistantwire.TaskWaitTarget{Ref: deployment.Commit}, Reason: clipBytes(oneLine(waiting), 600)}
 		} else if source := closeoutPRSource(waiting + "\n" + strings.Join(a.Evidence, "\n")); source != "" && upstreamCloseout(waiting) && !closeoutOwnPRWork.MatchString(waiting) &&
 			!containsAny(strings.ToLower(waiting), []string{"owner decision", "user decision", "owner approval", "user approval", "用户决定", "用户批准", "用户拍板"}) { // i18n-ignore: literal Agent owner-action inputs.
 			a.Wait = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal,
-				Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetPR, Ref: source}, Reason: clip(oneLine(waiting), 600)}
+				Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetPR, Ref: source}, Reason: clipBytes(oneLine(waiting), 600)}
 		}
 	}
 	phase, err := readTaskRuntimeReport(a.Phase, a.Wait)
