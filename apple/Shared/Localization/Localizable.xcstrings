@@ -49,6 +49,30 @@
       },
       "extractionState": "manual"
     },
+    "Fixed Order": {
+      "comment": "Agents list Sort menu: rows in the fixed layout of computers, spaces, tabs and panes (the web's and Android's Fixed Order).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fixed Order"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "固定順"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "固定顺序"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Start Fresh (/clear)": {
       "extractionState": "manual",
       "localizations": {

@@ -283,6 +283,9 @@ type ExternalInboxEvent struct {
 	Mentions  []string            `json:"mentions,omitempty"`
 	URL       string              `json:"url,omitempty"`
 	WatchOnly bool                `json:"watch_only,omitempty"`
+	// Payload is the source snapshot for delivery. The Inbox worker discards
+	// the pending input after it records delivery.
+	Payload string `json:"payload,omitempty"`
 }
 
 // ExternalInboxTarget names a recipient selected from the effective bindings.

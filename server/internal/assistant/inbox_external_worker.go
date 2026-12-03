@@ -29,6 +29,9 @@ func (s *Service) externalInboxLoop(ctx context.Context) {
 	s.inbox.init()
 	tick := time.NewTicker(externalInboxSweepInterval)
 	defer tick.Stop()
+	eventExpiry := time.NewTicker(time.Hour)
+	defer eventExpiry.Stop()
+	s.pruneSystemEventPayloads(ctx)
 	for {
 		cctx, stop := context.WithTimeout(ctx, 90*time.Second)
 		if err := s.sweepExternalInbox(cctx, time.Now()); err != nil && cctx.Err() == nil {
@@ -40,6 +43,8 @@ func (s *Service) externalInboxLoop(ctx context.Context) {
 			return
 		case <-s.inbox.externalWake:
 		case <-tick.C:
+		case <-eventExpiry.C:
+			s.pruneSystemEventPayloads(ctx)
 		}
 	}
 }

@@ -84,6 +84,79 @@ import type { CountsManagerRosterEntry, KeptHubCountsViews } from '../core/Count
 import { buildDeviceRegisterPayload, deviceRegisterPath } from '../core/NotificationSettings';
 import { clearWidgetSnapshot, scheduleWidgetSnapshotSync } from '../platform/NativeFormSync';
 
+const TODOS_V2_AUTO_SEEN_CHOICES: string[] = ['off', 'subtasks', 'all_autonomous'];
+const TODOS_V2_REVIEW_SLA_CHOICES: number[] = [0, 12, 24, 48];
+const TODOS_V2_CAN_WAIT_SLA_CHOICES: number[] = [0, 24, 48, 72];
+const TODOS_V2_DIGEST_CHOICES: number[] = [0, 30, 60, 120];
+const TODOS_V2_QUIET_RE: RegExp = /^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$/;
+
+export interface ClientTodosV2AttentionPrefs {
+  readonly todos_v2_auto_seen: string;
+  readonly todos_v2_pending_review_sla_hours: number;
+  readonly todos_v2_can_wait_sla_hours: number;
+  readonly todos_v2_fold_children: boolean;
+  readonly todos_v2_quiet_hours: string;
+  readonly todos_v2_digest_window_minutes: number;
+}
+
+function validTodosV2QuietHours(raw: string): boolean {
+  if (raw === '') return true;
+  const m = TODOS_V2_QUIET_RE.exec(raw);
+  return !!m && `${m[1]}:${m[2]}` !== `${m[3]}:${m[4]}`;
+}
+
+function defaultClientTodosV2Prefs(): ClientTodosV2AttentionPrefs {
+  return {
+    todos_v2_auto_seen: 'all_autonomous',
+    todos_v2_pending_review_sla_hours: 24,
+    todos_v2_can_wait_sla_hours: 48,
+    todos_v2_fold_children: true,
+    todos_v2_quiet_hours: '',
+    todos_v2_digest_window_minutes: 0
+  };
+}
+
+function resolveClientTodosV2Prefs(raw: Record<string, Object> | undefined, prev?: ClientTodosV2AttentionPrefs): ClientTodosV2AttentionPrefs {
+  const base = prev || defaultClientTodosV2Prefs();
+  if (!raw) return base;
+  const autoRaw = raw['todos_v2_auto_seen'];
+  const autoSeen = typeof autoRaw === 'string' && TODOS_V2_AUTO_SEEN_CHOICES.includes(autoRaw) ? autoRaw : base.todos_v2_auto_seen;
+  const pendingRaw = raw['todos_v2_pending_review_sla_hours'];
+  const pending = typeof pendingRaw === 'number' && TODOS_V2_REVIEW_SLA_CHOICES.includes(pendingRaw) ? pendingRaw : base.todos_v2_pending_review_sla_hours;
+  const waitRaw = raw['todos_v2_can_wait_sla_hours'];
+  const wait = typeof waitRaw === 'number' && TODOS_V2_CAN_WAIT_SLA_CHOICES.includes(waitRaw) ? waitRaw : base.todos_v2_can_wait_sla_hours;
+  const foldRaw = raw['todos_v2_fold_children'];
+  const fold = typeof foldRaw === 'boolean' ? foldRaw : base.todos_v2_fold_children;
+  const quietRaw = raw['todos_v2_quiet_hours'];
+  const quiet = typeof quietRaw === 'string' && validTodosV2QuietHours(quietRaw.trim()) ? quietRaw.trim() : base.todos_v2_quiet_hours;
+  const digestRaw = raw['todos_v2_digest_window_minutes'];
+  const digest = typeof digestRaw === 'number' && TODOS_V2_DIGEST_CHOICES.includes(digestRaw) ? digestRaw : base.todos_v2_digest_window_minutes;
+  return {
+    todos_v2_auto_seen: autoSeen,
+    todos_v2_pending_review_sla_hours: pending,
+    todos_v2_can_wait_sla_hours: wait,
+    todos_v2_fold_children: fold,
+    todos_v2_quiet_hours: quiet,
+    todos_v2_digest_window_minutes: digest
+  };
+}
+
+function managerHeaderMap(managerId: string): Record<string, string> {
+  const clean = (managerId || '').trim();
+  const headers: Record<string, string> = {};
+  if (clean) headers['X-Persona-Manager'] = clean;
+  return headers;
+}
+
+function parseAssistantLabsSeen(raw: Record<string, Object> | undefined): string[] | null {
+  if (!raw || !Array.isArray(raw['labs_seen'])) return null;
+  const out: string[] = [];
+  for (const item of raw['labs_seen'] as Object[]) {
+    if (typeof item === 'string' && item.trim() && !out.includes(item.trim())) out.push(item.trim());
+  }
+  return out;
+}
+
 
 
 
@@ -205,6 +278,16 @@ export class ClientModel {
   @Trace nextSuggestionsSaving: boolean = false;
   @Trace nextSuggestionsError: string = '';
   private nextSuggestionsRevision: number = 0;
+  @Trace todosV2: boolean = true;
+  @Trace todosV2Supported: boolean = false;
+  @Trace todosV2Prefs: ClientTodosV2AttentionPrefs = defaultClientTodosV2Prefs();
+  @Trace labsSeen: string[] | null = null;
+  @Trace todosV2Saving: boolean = false;
+  @Trace todosV2Conflict: boolean = false;
+  @Trace todosV2Error: string = '';
+  @Trace assistantSettingsRevision: number = 0;
+  private assistantLabsRevision: number = 0;
+  private assistantSettingsReadRev: number = 0;
   @Trace countsViews: KeptHubCountsViews = {};
   @Trace countsRevision: number = 0;
   @Trace pushGradingEnabled: boolean | undefined = undefined;
@@ -1189,6 +1272,10 @@ export class ClientModel {
     if (!keep && previousHub !== this.activeHubKey()) { this.countsViews = {}; this.countsRevision++; }
     this.demo = false; this.demoRepository = undefined;
     this.nextSuggestionsValue = null; this.nextSuggestionsLoaded = false; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++;
+    if (!keep) {
+      this.todosV2 = true; this.todosV2Supported = false; this.todosV2Prefs = defaultClientTodosV2Prefs();
+      this.labsSeen = null; this.todosV2Saving = false; this.todosV2Conflict = false; this.todosV2Error = ''; this.assistantSettingsRevision++; this.assistantLabsRevision++;
+    }
     this.namingAgentKeys = [];
     if (!keep) { this.sessionsReady = false; this.sessions = []; this.machines = []; this.conversations = []; this.todos = []; this.inbox = []; this.knowledge = []; this.messages = []; } this.selected = keep ? selection : new ResourceRow(); this.draftLoading = false;
     if (!keep && !this.detached) { this.directoryReady = false; this.directoryLoading = false; this.directoryUnavailable = 0; this.publishDirectory(); }
@@ -1392,7 +1479,8 @@ export class ClientModel {
       this.sessionsReady = false; this.sessions = []; this.conversations = []; this.machines = []; this.managers = []; this.todos = []; this.knowledge = []; this.inbox = [];
       this.clearPendingDecisions();
       this.messages = []; this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.localMessages = []; this.renderedMessages = []; this.echoedMessages.clear(); this.detail = ''; this.reply = ''; this.mainId = ''; this.mainMachineId = ''; this.sidebarConfig = '';
-      this.unresolvedWrites = []; this.operationState = ''; this.notificationTarget = ''; this.pendingXiaoYiRoute = ''; this.pendingContinuation = ''; this.pendingContinuationDraft = undefined; this.draftLoading = false; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = false; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.nextSuggestionsValue = null; this.nextSuggestionsLoaded = false; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++; this.error = ''; this.hubCompat = 'ok'; this.hubCompatNoticeDismissed = false; if (!this.detached) replyTranslationStore.resetAll();
+      this.unresolvedWrites = []; this.operationState = ''; this.notificationTarget = ''; this.pendingXiaoYiRoute = ''; this.pendingContinuation = ''; this.pendingContinuationDraft = undefined; this.draftLoading = false; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = false; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.nextSuggestionsValue = null; this.nextSuggestionsLoaded = false; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++;
+      this.todosV2 = true; this.todosV2Supported = false; this.todosV2Prefs = defaultClientTodosV2Prefs(); this.labsSeen = null; this.todosV2Saving = false; this.todosV2Conflict = false; this.todosV2Error = ''; this.assistantSettingsRevision++; this.assistantLabsRevision++; this.error = ''; this.hubCompat = 'ok'; this.hubCompatNoticeDismissed = false; if (!this.detached) replyTranslationStore.resetAll();
       this.namingAgentKeys = [];
       this.publishedImageLimits = {};
       this.pushGradingEnabled = undefined;
@@ -1517,6 +1605,29 @@ export class ClientModel {
           this.terminalText = (this.terminalText + Wire.text(data, 'data')).slice(-200000);
       } else if (type === 'assistant_starred') {
         this.starredRevision++;
+      } else if (type === 'assistant_settings') {
+        const eventManager = Wire.text(data, 'manager');
+        if (!eventManager || eventManager === this.profile.manager) {
+          if (Wire.has(data, 'settings')) this.acceptAssistantSettings(Wire.object(data, 'settings'));
+          else this.acceptAssistantSettings(data);
+          this.assistantSettingsRevision++;
+          this.todoRead.change++;
+          if (!this.demo && this.repository) {
+            this.refreshAssistantSettings().catch(() => {});
+            this.queueRefresh(true);
+          }
+        }
+      } else if (type === 'assistant_labs_seen') {
+        const eventManager = Wire.text(data, 'manager');
+        if (!eventManager || eventManager === this.profile.manager) {
+          const parsedSeen = parseAssistantLabsSeen(data);
+          if (parsedSeen !== null) {
+            this.labsSeen = parsedSeen;
+            this.assistantSettingsRevision++;
+          } else if (!this.demo && this.repository) {
+            this.refreshAssistantSettings().catch(() => {});
+          }
+        }
       } else if (type === 'conversation_topics') {
         const convId = Wire.text(data, 'conversation_id', Wire.text(data, 'conversation'));
         const ver = Wire.number(data, 'version', 0);
@@ -1613,6 +1724,7 @@ export class ClientModel {
         this.reconcileMessageCopies();
       }
       this.acceptSidebarConfig(assistant);
+      this.acceptAssistantSettings(assistant);
       this.mainId = Wire.text(assistant, 'main'); this.mainMachineId = Wire.text(assistant, 'main_machine_id', Wire.text(assistant, 'machine_id'));
       const conversations = Wire.rows(assistant, 'conversations').map((data: Record<string, Object>) => {
         const row = ResourceRow.from(data, 'conversation'); row.manager = this.profile.manager;
@@ -1788,6 +1900,139 @@ export class ClientModel {
       return false;
     } finally {
       if (this.owns(generation, scope) && rev === this.agentsDisplayRevision) this.hideAgentIntroducedUnreadSaving = false;
+    }
+  }
+  acceptAssistantSettings(assistant: Record<string, Object>, confirmedEdit: boolean = false, fullSnapshot: boolean = false): void {
+    const supported = typeof assistant['todos_v2'] === 'boolean';
+    const nextTodosV2 = supported ? assistant['todos_v2'] === true : true;
+    const nextPrefs = resolveClientTodosV2Prefs(assistant, this.todosV2Prefs);
+    const nextSeen = parseAssistantLabsSeen(assistant);
+    if (fullSnapshot || Wire.has(assistant, 'todos_v2') || supported) {
+      this.todosV2Supported = supported;
+      this.todosV2 = nextTodosV2;
+    } else if (!this.todosV2Supported) {
+      this.todosV2 = true;
+    }
+    this.todosV2Prefs = nextPrefs;
+    if (nextSeen !== null) this.labsSeen = nextSeen;
+    const parent = this.directoryParent;
+    if (confirmedEdit && parent && parent.scope() === this.scope() && parent.profile.hubId === this.profile.hubId) {
+      parent.todosV2Supported = this.todosV2Supported;
+      parent.todosV2 = this.todosV2;
+      parent.todosV2Prefs = this.todosV2Prefs;
+      if (this.labsSeen !== null) parent.labsSeen = this.labsSeen;
+      parent.assistantSettingsRevision++;
+    }
+  }
+  async refreshAssistantSettings(): Promise<Record<string, Object>> {
+    if ((!this.connected && !this.demo) || !this.repository) return {};
+    const generation = this.generation, scope = this.scope(), repo = this.repository, manager = this.profile.manager;
+    const rev = ++this.assistantSettingsReadRev;
+    const path = '/api/v1/assistant' + (manager ? '?manager=' + segment(manager) : '');
+    const result = await repo.call(path, 'GET', {}, '', undefined, false, undefined, false, undefined, managerHeaderMap(manager));
+    if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.assistantSettingsReadRev) return {};
+    this.acceptAssistantSettings(result, false, true);
+    this.assistantSettingsRevision++;
+    if (!this.todosV2Conflict) this.todosV2Error = '';
+    return result;
+  }
+  clearTodosV2Conflict(): void { this.todosV2Conflict = false; }
+  async setTodosV2(value: boolean): Promise<boolean> {
+    if ((!this.connected && !this.demo) || !this.repository || this.todosV2Saving) return false;
+    if (!this.todosV2Supported) return false;
+    const expected = this.todosV2;
+    if (expected === value) return true;
+    const generation = this.generation, scope = this.scope(), repo = this.repository, manager = this.profile.manager;
+    const rev = ++this.assistantLabsRevision;
+    const path = '/api/v1/assistant' + (manager ? '?manager=' + segment(manager) : '');
+    const payload: Record<string, Object> = {};
+    payload['todos_v2'] = value;
+    payload['expected_todos_v2'] = expected;
+    this.todosV2Saving = true;
+    this.todosV2Error = '';
+    this.todosV2Conflict = false;
+    this.todosV2 = value;
+    try {
+      const result = await repo.call(path, 'PUT', payload, '', undefined, false, undefined, false, undefined, managerHeaderMap(manager));
+      if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.assistantLabsRevision) return false;
+      const resultManager = Wire.text(result, 'manager');
+      if (manager && resultManager && resultManager !== manager || result['todos_v2'] !== value) {
+        this.todosV2 = expected;
+        this.todosV2Error = 'failed';
+        return false;
+      }
+      this.acceptAssistantSettings(result, true);
+      this.assistantSettingsRevision++;
+      this.todoRead.change++;
+      if (this.demo) this.refreshDemo();
+      else this.queueRefresh(true);
+      return true;
+    } catch (error) {
+      if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.assistantLabsRevision) return false;
+      this.todosV2 = expected;
+      if (error instanceof HttpFailure && (error.status === 409 || error.code === 'configuration_conflict')) {
+        this.todosV2Conflict = true;
+        this.todosV2Error = 'labs_conflict_notice';
+        this.refreshAssistantSettings().catch(() => {});
+      } else {
+        this.todosV2Error = error instanceof Error ? error.message : 'failed';
+        this.failure(error as Error);
+      }
+      return false;
+    } finally {
+      if (this.owns(generation, scope) && rev === this.assistantLabsRevision) this.todosV2Saving = false;
+    }
+  }
+  async saveTodosV2AttentionPrefs(patch: Record<string, Object>): Promise<boolean> {
+    if ((!this.connected && !this.demo) || !this.repository || this.todosV2Saving || !Object.keys(patch).length) return false;
+    const generation = this.generation, scope = this.scope(), repo = this.repository, manager = this.profile.manager;
+    const rev = ++this.assistantLabsRevision;
+    const path = '/api/v1/assistant' + (manager ? '?manager=' + segment(manager) : '');
+    const previous = this.todosV2Prefs;
+    this.todosV2Saving = true;
+    this.todosV2Error = '';
+    this.todosV2Prefs = resolveClientTodosV2Prefs(patch, previous);
+    try {
+      const result = await repo.call(path, 'PUT', patch, '', undefined, false, undefined, false, undefined, managerHeaderMap(manager));
+      if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.assistantLabsRevision) return false;
+      this.acceptAssistantSettings(result, true);
+      this.assistantSettingsRevision++;
+      this.todoRead.change++;
+      if (this.demo) this.refreshDemo();
+      else this.queueRefresh(true);
+      return true;
+    } catch (error) {
+      if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.assistantLabsRevision) return false;
+      this.todosV2Prefs = previous;
+      this.todosV2Error = error instanceof Error ? error.message : 'failed';
+      this.failure(error as Error);
+      return false;
+    } finally {
+      if (this.owns(generation, scope) && rev === this.assistantLabsRevision) this.todosV2Saving = false;
+    }
+  }
+  async markLabsSeen(ids: readonly string[] = ['todos_v2']): Promise<boolean> {
+    if ((!this.connected && !this.demo) || !this.repository) return false;
+    const known = this.labsSeen || [];
+    const missing = ids.filter((id: string) => !!id && !known.includes(id));
+    if (!missing.length && this.labsSeen !== null) return true;
+    const generation = this.generation, scope = this.scope(), repo = this.repository, manager = this.profile.manager;
+    const merged: string[] = known.slice();
+    for (const id of ids) { if (id && !merged.includes(id)) merged.push(id); }
+    this.labsSeen = merged;
+    const path = '/api/v1/assistant' + (manager ? '?manager=' + segment(manager) : '');
+    const payload: Record<string, Object> = {};
+    payload['labs_seen'] = merged;
+    try {
+      const result = await repo.call(path, 'PUT', payload, '', undefined, false, undefined, false, undefined, managerHeaderMap(manager));
+      if (!this.owns(generation, scope) || this.repository !== repo) return false;
+      const confirmed = parseAssistantLabsSeen(result);
+      if (confirmed !== null) this.labsSeen = confirmed;
+      this.assistantSettingsRevision++;
+      if (this.demo) this.refreshDemo();
+      return true;
+    } catch (_) {
+      return false;
     }
   }
   syncNextSuggestions(assistant: Record<string, Object>): void {
@@ -3585,6 +3830,18 @@ export class ClientModel {
       this.acceptSidebarConfig(Wire.payload(['main', 'main_machine_id', 'leaders'], [roster.mainId, this.mainMachineId, roster.leaders]));
     }
     this.todos = roster.todos; this.knowledge = roster.knowledge; this.inbox = roster.inbox;
+    this.todosV2Supported = true;
+    this.todosV2 = demo.todosV2Enabled();
+    const demoPrefs = demo.todosV2PrefsSnapshot();
+    this.todosV2Prefs = {
+      todos_v2_auto_seen: demoPrefs.todos_v2_auto_seen,
+      todos_v2_pending_review_sla_hours: demoPrefs.todos_v2_pending_review_sla_hours,
+      todos_v2_can_wait_sla_hours: demoPrefs.todos_v2_can_wait_sla_hours,
+      todos_v2_fold_children: demoPrefs.todos_v2_fold_children,
+      todos_v2_quiet_hours: demoPrefs.todos_v2_quiet_hours,
+      todos_v2_digest_window_minutes: demoPrefs.todos_v2_digest_window_minutes
+    };
+    this.labsSeen = demo.labsSeenIds();
     this.managers = [new ResourceRow('demo', tr('local_demo'), 'manager')];
     if (this.selected.kind === 'session') { const current = this.sessions.find((row: ResourceRow) => row.id === this.selected.id && row.machine === this.selected.machine); if (current) this.selected = current; }
     else if (this.selected.kind === 'conversation') { const current = this.conversations.find((row: ResourceRow) => row.id === this.selected.id && (!row.machine || !this.selected.machine || row.machine === this.selected.machine)); if (current) this.selected = current; }
@@ -3602,6 +3859,8 @@ export class ClientModel {
     this.countsViews = {}; this.countsRevision++; this.pushGradingEnabled = undefined;
     this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = true; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++;
     this.nextSuggestionsValue = true; this.nextSuggestionsLoaded = true; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++;
+    this.todosV2 = true; this.todosV2Supported = true; this.todosV2Prefs = defaultClientTodosV2Prefs();
+    this.labsSeen = null; this.todosV2Saving = false; this.todosV2Conflict = false; this.todosV2Error = ''; this.assistantSettingsRevision++; this.assistantLabsRevision++;
     this.sendAttempts.clear(); this.feedbackChanged();
     this.demoRepository = new DemoRepository(this.local); this.repository = this.demoRepository;
     this.selected = new ResourceRow(); this.messages = []; this.publishedSource = undefined; this.revisionItems = []; this.revisionItemsVersion++; this.clearPendingDecisions(); this.pendingContinuationDraft = undefined; this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.draftLoading = false;

@@ -444,6 +444,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			// A pane-derived caller can scope policy while preserving the connector's existing dispatch context.
 			VisibilitySessionID    wireids.SessionID `json:"visibility_session_id"`
 			VisibilityUnattributed bool              `json:"visibility_unattributed"`
+			VerifiedEventCaller    bool              `json:"verified_event_caller"`
 		}
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, true, err
@@ -454,6 +455,12 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			ctx = devicewire.WithSourcePermission(ctx, p.SourcePermission)
 		}
 		p.Name = compat.MCPToolIdentity(p.Name)
+		if p.Name == expandEventTool {
+			if !p.VerifiedEventCaller || p.VisibilityUnattributed || p.SessionID == "" || p.Guest {
+				return proto.TextResult("expand_event requires a verified conversation", true), true, nil
+			}
+			ctx = context.WithValue(ctx, verifiedEventCallerKey{}, true)
+		}
 		visibilityMachine, visibilitySession := machine, p.SessionID
 		if p.VisibilityUnattributed {
 			visibilitySession = ""

@@ -3,9 +3,10 @@
 // asks of the core (Host), each in terms both sides name (the standard library, the knowledge base, the contracts).
 // The composition root (internal/modules/all) provides the module in the init of its file, under the module's build
 // constraint; without it nothing is provided and the core runs with no such layer: no history import, its tools and
-// its chat lists, and no checkpoint for an installed import provider to read. The marks of what the owner sent from
-// Persona on a knowledge base day are the core's (internal/assistant/kbsent): the sent-as-user ledger and
-// the day files they are read from both are.
+// its chat lists. The owner's consent plan, the STOP record and the import checkpoint are the core's
+// (internal/kb/historyconsent and its adapter, #16266 K2): kb.import_checkpoint answers from the host-held plan
+// with or without the module. The marks of what the owner sent from Persona on a knowledge base day are the core's
+// too (internal/assistant/kbsent): the sent-as-user ledger and the day files they are read from both are.
 //
 // The module is provided while the program initializes, before main runs, and only read afterwards.
 package knowledgeuihost
@@ -14,8 +15,6 @@ import (
 	"context"
 	"encoding/json"
 	"time"
-
-	"github.com/nwverse/persona/sdk/go/wire"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -32,15 +31,11 @@ const ModuleID = "knowledge-history"
 // until #16266: switching it off switches the import off too.
 const PagesModuleID = "knowledge-ui"
 
-// Layer is what the core asks of the knowledge pages' module.
+// Layer is what the core asks of the knowledge history module. The consent/checkpoint projection is core-owned
+// (internal/kb/historyconsent); the module is the driver.
 type Layer interface {
-	// ProviderCheckpoint is the import's durable progress for the chat an installed provider's binding names
-	// (kb.import_checkpoint, kb.sent_markers; docs/assistant/knowledge.md "Reading a selected import from an
-	// extension"): false unless the owner's approved plan lists that exact chat and still covers what the selection
-	// reads of it.
-	ProviderCheckpoint(e *kb.Engine, cfg *assistantwire.KBHistory, binding assistantwire.KBImportProvider, day string, now time.Time) (wire.KBImportCheckpointResult, bool)
-	// Tool runs one of the history import's assistant tools (kb_history_plan, kb_history_status, kb_history_stop,
-	// kb_history_resume).
+	// Tool runs one of the history import's assistant tools (kb_history_plan, kb_history_status,
+	// kb_history_stop, kb_history_resume).
 	Tool(ctx context.Context, name string, args json.RawMessage) (string, error)
 	// RunOnce runs what the history import of the knowledge base in data can run now.
 	RunOnce(ctx context.Context, data string) error

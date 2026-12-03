@@ -38,6 +38,7 @@ function settingIcon(id:string):Resource {
   switch (id) {
     case 'models': return $r('sys.symbol.square_stack_3d');
     case 'assistant': return Symbols.persona;
+    case 'labs': return $r('sys.symbol.slider_horizontal_2');
     case 'standing_authorizations': return $r('sys.symbol.checkmark_shield');
     case 'owner_approval': return $r('sys.symbol.checkmark_shield');
     case 'saved_prompts': return $r('sys.symbol.doc_plaintext');
@@ -103,6 +104,7 @@ function settingTint(id:string):ResourceColor {
       return Colors.indigo;
     case 'models':
     case 'assistant':
+    case 'labs':
     case 'standing_authorizations':
     case 'owner_approval':
     case 'saved_prompts':
@@ -155,6 +157,7 @@ function settingLabel(id:string, label:(page:string)=>string):string {
   if (id === 'phone_language_options') return tr('phone_settings_language_dictation');
   if (id === 'models') return tr('phone_settings_models');
   if (id === 'assistant') return tr('phone_settings_profile');
+  if (id === 'labs') return tr('labs_title');
   if (id === 'standing_authorizations') return tr('standing_auth_title');
   if (id === 'owner_approval') return tr('owner_approval_title');
   if (id === 'saved_prompts') return tr('saved_prompts_title');
@@ -255,6 +258,7 @@ export struct SettingsDirectory {
   private account():string { return this.currentManager()?.title || this.ownerName || tr('persona'); }
   private subtitle(id:string):string {
     if (id==='phone_hubs') return tr(!this.model.connected ? 'offline' : this.model.ssh.phase==='connected' ? 'phone_hub_connected_ssh' : 'phone_hub_connected');
+    if (id==='labs') return this.model.labsSeen !== null && !this.model.labsSeen.includes('todos_v2') ? tr('labs_new_badge') : '';
     if (id==='hub_update' || id==='phone_settings_advanced') {
       const message=phoneHubUpdateMessage(Wire.text(this.hubUpdate,'state'),Wire.bool(Wire.object(this.hubUpdate,'latest'),'newer'),Wire.text(this.hubUpdate,'channel'));
       return message ? tr(message) : id==='hub_update' ? Wire.text(this.hubUpdate,'version') : '';

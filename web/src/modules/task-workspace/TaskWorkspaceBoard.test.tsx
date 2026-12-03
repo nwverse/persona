@@ -5,9 +5,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearTaskCache, taskID, taskManagerID, type TaskDetailsResponse, type TaskSummary } from "../../features/tasks";
 import { t } from "../../i18n";
+import { credentialOwner } from "../../lib/api";
 import { MANAGER_HEADER } from "../../lib/manager-choice";
 import { reset } from "../../lib/store";
-import { clearWorkspaceCache, fetchWorkspaceBoard } from "./api";
+import { clearWorkspaceCache, fetchWorkspaceBoard, getCachedWorkspaceSnapshot } from "./api";
 import { TaskWorkspaceBoard } from "./TaskWorkspaceBoard";
 import { TaskWorkspaceDetailContext } from "./TaskWorkspaceDetailContext";
 import { buildSectionTaskTree } from "./workspace-tree";
@@ -30,12 +31,6 @@ const flush = async () => {
     });
   }
 };
-
-function setSelectValue(el: HTMLSelectElement, value: string) {
-  const desc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!;
-  desc.set!.call(el, value);
-  el.dispatchEvent(new Event("change", { bubbles: true }));
-}
 
 function setInputValue(el: HTMLInputElement, value: string) {
   const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!;
@@ -271,22 +266,28 @@ describe("TaskWorkspaceBoard", () => {
     expect(host.querySelector('[data-testid="tw-done-fold"]')?.getAttribute("aria-expanded")).toBe("true");
     expect(host.querySelector('[data-tw-task="todo_closed"]')).not.toBeNull();
 
-    // 4. Compact filter popover handles repository, stale, stale_hours, and reset
+    // 4. Compact filter popover handles multi-select repository checklist, stale, stale_hours, and reset
     expect(host.querySelector('[data-testid="tw-filter-popover"]')).toBeNull();
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-filter-trigger"]')!.click());
     await flush();
     expect(host.querySelector('[data-testid="tw-filter-popover"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="tw-filter-repository-list"]')).not.toBeNull();
 
-    act(() => setSelectValue(host.querySelector<HTMLSelectElement>('[data-testid="tw-filter-repository"]')!, "repo_api"));
+    const apiRepoCheckbox = host.querySelector<HTMLInputElement>(
+      '[data-testid="tw-filter-repo-option"][data-repo-id="repo_api"] input[type="checkbox"]',
+    )!;
+    act(() => apiRepoCheckbox.click());
     await flush();
     expect(boardRequests.at(-1)?.search).toBe("?repository=repo_api&include_open_children=true");
     expect(host.querySelector('[data-tw-task="todo_verify"]')).not.toBeNull();
     expect(host.querySelector('[data-tw-task="todo_release"]')).toBeNull();
-    expect(host.querySelector('[data-testid="tw-active-repo-chip"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="tw-active-repo-chip"][data-repo-id="repo_api"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="tw-filter-active-count"]')?.textContent).toBe("1");
 
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-filter-stale"]')!.click());
     await flush();
     expect(boardRequests.at(-1)?.search).toBe("?repository=repo_api&include_open_children=true&stale=true&stale_hours=72");
+    expect(host.querySelector('[data-testid="tw-filter-active-count"]')?.textContent).toBe("2");
 
     act(() => setInputValue(host.querySelector<HTMLInputElement>('[data-testid="tw-stale-hours"]')!, "24"));
     await flush();
@@ -1923,5 +1924,314 @@ describe("TaskWorkspaceDetailContext", () => {
     cols = [...host.querySelectorAll<HTMLElement>('[data-testid="tw-kanban-column"]')];
     expect(cols.map((c) => c.getAttribute("data-direction-id"))).toEqual(["dir_target"]);
     expect(cols[0]!.querySelector('[data-testid="tw-kanban-col-active-count"]')?.textContent).toBe("4");
+  });
+
+  it("serializes repeated repository query parameters in fetchWorkspaceBoard and preserves the unfiltered snapshot cache (P4-16c)", async () => {
+    const requests: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = new URL(input, "http://hub.example.com");
+        requests.push(url.search);
+        const repos = url.searchParams.getAll("repository");
+        if (repos.length > 0) {
+          return json({
+            ...FULL_BOARD,
+            status_groups: [FULL_BOARD.status_groups[1]],
+            counts: { ...FULL_BOARD.counts, needs_you: 0, done: 0, open_total: 1 },
+          });
+        }
+        return json(FULL_BOARD);
+      }),
+    );
+
+    const owner = credentialOwner();
+    await fetchWorkspaceBoard({ manager: "team-mgr", owner });
+    expect(requests[0]).toBe("?include_open_children=true");
+    expect(getCachedWorkspaceSnapshot(owner, "team-mgr")?.board?.counts.open_total).toBe(2);
+
+    // Multi-repo query trims blanks, deduplicates across repositories + legacy repository, and preserves order.
+    await fetchWorkspaceBoard({
+      manager: "team-mgr",
+      owner,
+      direction: "dir_release",
+      repositories: [" repo_web ", "", "repo_api", "repo_web"],
+      repository: "repo_api",
+      stale: true,
+      staleHours: 48,
+    });
+    expect(requests[1]).toBe(
+      "?direction=dir_release&repository=repo_web&repository=repo_api&include_open_children=true&stale=true&stale_hours=48",
+    );
+
+    // Single legacy repository option stays backward-compatible.
+    await fetchWorkspaceBoard({
+      manager: "team-mgr",
+      owner,
+      repository: "repo_api",
+      includeOpenChildren: false,
+    });
+    expect(requests[2]).toBe("?repository=repo_api");
+
+    // Filtered queries never overwrite the cached default unfiltered snapshot.
+    expect(getCachedWorkspaceSnapshot(owner, "team-mgr")?.board?.counts.open_total).toBe(2);
+  });
+
+  it("supports multi-select repository checklist, inline search (>5 repos), single-chip removal, clear-all, and direction/stale coordination (P4-16c)", async () => {
+    const REPOS = [
+      { id: "repo_alpha", name: "example-org/persona", count: 2 },
+      { id: "repo_beta", name: "example-org/hub-service", count: 1 },
+      { id: "repo_gamma", name: "example-org/mobile-app", count: 1 },
+      { id: "repo_delta", name: "example-org/docs-site", count: 0 },
+      { id: "repo_eps", name: "example-org/cli-tools", count: 0 },
+      { id: "repo_zeta", name: "example-org/design-tokens", count: 0 },
+    ];
+
+    const MULTI_TASKS: TaskSummary[] = [
+      { id: taskID("t_alpha"), manager: taskManagerID("team-mgr"), title: "Persona multi-repo filter" as never, phase: "needs_you", updated_at: "2026-12-01T10:00:00Z" },
+      { id: taskID("t_beta"), manager: taskManagerID("team-mgr"), title: "Hub query union" as never, phase: "working", updated_at: "2026-12-01T11:00:00Z" },
+      { id: taskID("t_gamma"), manager: taskManagerID("team-mgr"), title: "Mobile board parity" as never, phase: "working", updated_at: "2026-12-01T12:00:00Z" },
+    ];
+
+    const makeBoard = (repos: string[], stale: boolean) => {
+      const want = new Set(repos);
+      const keep = (repoId: string, taskId: string) => {
+        if (stale && taskId === "t_gamma") return false;
+        return want.size === 0 || want.has(repoId);
+      };
+      const entriesNeeds = keep("repo_alpha", "t_alpha") ? [{ todo_id: "t_alpha" }] : [];
+      const entriesWork = [
+        ...(keep("repo_beta", "t_beta") ? [{ todo_id: "t_beta" }] : []),
+        ...(keep("repo_gamma", "t_gamma") ? [{ todo_id: "t_gamma" }] : []),
+      ];
+      const d1Ids = [
+        ...(entriesNeeds.length ? ["t_alpha"] : []),
+        ...(entriesWork.some((e) => e.todo_id === "t_beta") ? ["t_beta"] : []),
+      ];
+      const d2Ids = entriesWork.some((e) => e.todo_id === "t_gamma") ? ["t_gamma"] : [];
+
+      return {
+        status_groups: [
+          { key: "needs_you", total_count: entriesNeeds.length, visible_count: entriesNeeds.length, entries: entriesNeeds },
+          { key: "in_progress", total_count: entriesWork.length, visible_count: entriesWork.length, entries: entriesWork },
+        ],
+        direction_groups: [
+          {
+            direction_id: "dir_core",
+            label: "Core Platform",
+            counts: { needs_you: entriesNeeds.length, in_progress: d1Ids.length - entriesNeeds.length, pending_review: 0, waiting: 0, done: 0, total: d1Ids.length },
+            todo_ids: d1Ids,
+          },
+          {
+            direction_id: "dir_mobile",
+            label: "Mobile",
+            counts: { needs_you: 0, in_progress: d2Ids.length, pending_review: 0, waiting: 0, done: 0, total: d2Ids.length },
+            todo_ids: d2Ids,
+          },
+        ],
+        project_groups: [
+          {
+            key: "dir_core::repo_alpha",
+            direction_id: "dir_core",
+            label: "Persona",
+            repositories: [{ repo_id: "repo_alpha", label: "example-org/persona" }],
+            todo_ids: entriesNeeds.length ? ["t_alpha"] : [],
+            counts: { total: entriesNeeds.length ? 2 : 0, open: entriesNeeds.length, needs_you: entriesNeeds.length },
+          },
+          {
+            key: "dir_core::repo_beta",
+            direction_id: "dir_core",
+            label: "Hub",
+            repositories: [{ repo_id: "repo_beta", label: "example-org/hub-service" }],
+            todo_ids: entriesWork.some((e) => e.todo_id === "t_beta") ? ["t_beta"] : [],
+            counts: { total: entriesWork.some((e) => e.todo_id === "t_beta") ? 1 : 0, open: 1, needs_you: 0 },
+          },
+          {
+            key: "dir_mobile::repo_gamma",
+            direction_id: "dir_mobile",
+            label: "Mobile",
+            repositories: [{ repo_id: "repo_gamma", label: "example-org/mobile-app" }],
+            todo_ids: entriesWork.some((e) => e.todo_id === "t_gamma") ? ["t_gamma"] : [],
+            counts: { total: entriesWork.some((e) => e.todo_id === "t_gamma") ? 1 : 0, open: 1, needs_you: 0 },
+          },
+        ],
+        pending_decisions: [],
+        sidebar_tree: [],
+        counts: {
+          needs_you: entriesNeeds.length,
+          can_wait: 0,
+          in_progress: entriesWork.length,
+          pending_review: 0,
+          waiting: 0,
+          todo: 0,
+          someday: 0,
+          done: 0,
+          cancelled: 0,
+          open_total: entriesNeeds.length + entriesWork.length,
+        },
+      };
+    };
+
+    const boardUrls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = new URL(input, "http://hub.example.com");
+        if (url.pathname === "/api/v1/modules/task-workspace/board") {
+          boardUrls.push(url.search);
+          return json(makeBoard(url.searchParams.getAll("repository"), url.searchParams.get("stale") === "true"));
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/directions") {
+          return json({
+            directions: [
+              { id: "dir_core", name: "Core Platform" },
+              { id: "dir_mobile", name: "Mobile" },
+            ],
+          });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/repositories") {
+          return json({
+            repositories: REPOS.map((r) => ({ id: r.id, name: r.name, provider_name: "GitHub" })),
+          });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/write-conflicts") return json({ conflicts: [] });
+        return json({});
+      }),
+    );
+
+    act(() =>
+      root.render(
+        <TaskWorkspaceBoard
+          manager="team-mgr"
+          detailManager="team-mgr"
+          tasks={MULTI_TASKS}
+          canWrite
+          narrow={false}
+          refreshTick={0}
+          onSelectTask={vi.fn()}
+          onSwitchToBasic={vi.fn()}
+          onRefresh={vi.fn()}
+          detailPane={<div data-testid="detail-slot" />}
+        />,
+      ),
+    );
+    await flush();
+
+    // Switch right pane to Direction Kanban so we can verify multi-repo filtering syncs both panes.
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-overview-mode-board"]')!.click());
+    await flush();
+    expect(host.querySelectorAll('[data-testid="tw-kanban-column"]')).toHaveLength(2);
+
+    // Open filter popover: >5 repos automatically shows compact repository search input.
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-filter-trigger"]')!.click());
+    await flush();
+    const repoSearch = host.querySelector<HTMLInputElement>('[data-testid="tw-filter-repo-search"]')!;
+    expect(repoSearch).not.toBeNull();
+    expect(host.querySelectorAll('[data-testid="tw-filter-repo-option"]')).toHaveLength(6);
+
+    // Search narrows the checklist and handles no-match cleanly.
+    act(() => setInputValue(repoSearch, "hub-service"));
+    await flush();
+    expect(host.querySelectorAll('[data-testid="tw-filter-repo-option"]')).toHaveLength(1);
+    expect(host.querySelector('[data-testid="tw-filter-repo-option"]')?.getAttribute("data-repo-id")).toBe("repo_beta");
+
+    act(() => setInputValue(repoSearch, "nonexistent-repo"));
+    await flush();
+    expect(host.querySelector('[data-testid="tw-filter-repo-no-match"]')).not.toBeNull();
+
+    // Clear search and select two repositories via checkboxes.
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-filter-repo-search-clear"]')!.click());
+    await flush();
+    expect(host.querySelectorAll('[data-testid="tw-filter-repo-option"]')).toHaveLength(6);
+
+    const checkRepo = (id: string) =>
+      host.querySelector<HTMLInputElement>(`[data-testid="tw-filter-repo-option"][data-repo-id="${id}"] input[type="checkbox"]`)!;
+
+    act(() => checkRepo("repo_alpha").click());
+    await flush();
+    expect(boardUrls.at(-1)).toBe("?repository=repo_alpha&include_open_children=true");
+
+    act(() => checkRepo("repo_beta").click());
+    await flush();
+    expect(boardUrls.at(-1)).toBe("?repository=repo_alpha&repository=repo_beta&include_open_children=true");
+
+    // Funnel badge shows 2 active filters; popover header shows selected count + inline Clear.
+    expect(host.querySelector('[data-testid="tw-filter-active-count"]')?.textContent).toBe("2");
+    expect(host.querySelector('[data-testid="tw-filter-repo-count"]')?.textContent).toContain("2");
+    expect(host.querySelector('[data-testid="tw-filter-repo-clear"]')).not.toBeNull();
+
+    // Right-hand Direction Kanban synced to multi-repo union (only Core Platform has active tasks; Mobile hidden).
+    const kanbanCols = [...host.querySelectorAll<HTMLElement>('[data-testid="tw-kanban-column"]')];
+    expect(kanbanCols.map((c) => c.getAttribute("data-direction-id"))).toEqual(["dir_core"]);
+    expect(host.querySelector('[data-tw-task="t_alpha"]')).not.toBeNull();
+    expect(host.querySelector('[data-tw-task="t_beta"]')).not.toBeNull();
+    expect(host.querySelector('[data-tw-task="t_gamma"]')).toBeNull();
+
+    // Active chips display each repo cleanly with "Clear all" button when >= 2 active filters.
+    const repoChips = [...host.querySelectorAll<HTMLButtonElement>('[data-testid="tw-active-repo-chip"]')];
+    expect(repoChips.map((el) => el.getAttribute("data-repo-id"))).toEqual(["repo_alpha", "repo_beta"]);
+    expect(repoChips[0]!.textContent).toContain("example-org/persona");
+    expect(repoChips[1]!.textContent).toContain("example-org/hub-service");
+    expect(host.querySelector('[data-testid="tw-active-filters-clear-all"]')).not.toBeNull();
+
+    // Combine with stale filter, then inline-clear only repositories -> stale stays active.
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-filter-stale"]')!.click());
+    await flush();
+    expect(boardUrls.at(-1)).toBe(
+      "?repository=repo_alpha&repository=repo_beta&include_open_children=true&stale=true&stale_hours=72",
+    );
+    expect(host.querySelector('[data-testid="tw-filter-active-count"]')?.textContent).toBe("3");
+
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-filter-repo-clear"]')!.click());
+    await flush();
+    expect(boardUrls.at(-1)).toBe("?include_open_children=true&stale=true&stale_hours=72");
+    expect(host.querySelectorAll('[data-testid="tw-active-repo-chip"]')).toHaveLength(0);
+    expect(host.querySelector('[data-testid="tw-active-stale-chip"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="tw-filter-active-count"]')?.textContent).toBe("1");
+
+    // Re-select two repos, close popover with Escape, remove one chip directly via its X button.
+    act(() => checkRepo("repo_alpha").click());
+    await flush();
+    act(() => checkRepo("repo_gamma").click());
+    await flush();
+    expect(boardUrls.at(-1)).toBe(
+      "?repository=repo_alpha&repository=repo_gamma&include_open_children=true&stale=true&stale_hours=72",
+    );
+
+    act(() => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    await flush();
+    expect(host.querySelector('[data-testid="tw-filter-popover"]')).toBeNull();
+
+    act(() =>
+      host.querySelector<HTMLButtonElement>('[data-testid="tw-active-repo-chip"][data-repo-id="repo_alpha"]')!.click(),
+    );
+    await flush();
+    expect(boardUrls.at(-1)).toBe("?repository=repo_gamma&include_open_children=true&stale=true&stale_hours=72");
+    expect(
+      [...host.querySelectorAll<HTMLElement>('[data-testid="tw-active-repo-chip"]')].map((el) =>
+        el.getAttribute("data-repo-id"),
+      ),
+    ).toEqual(["repo_gamma"]);
+
+    // Click "Clear all" in the active chips bar -> resets both repo and stale filters.
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-active-filters-clear-all"]')!.click());
+    await flush();
+    expect(boardUrls.at(-1)).toBe("?include_open_children=true");
+    expect(host.querySelector('[data-testid="tw-active-filters"]')).toBeNull();
+    expect(host.querySelector('[data-testid="tw-filter-active-count"]')).toBeNull();
+
+    // Selecting a direction scope while multi-repo filtering preserves the direction workspace view cleanly.
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-scope-dir-dir_core"]')!.click());
+    await flush();
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-filter-trigger"]')!.click());
+    await flush();
+    act(() => checkRepo("repo_alpha").click());
+    await flush();
+    act(() => checkRepo("repo_beta").click());
+    await flush();
+    expect(boardUrls.at(-1)).toBe("?repository=repo_alpha&repository=repo_beta&include_open_children=true");
+    expect(host.querySelector('[data-testid="tw-scope-dir-dir_core"]')?.getAttribute("data-active")).toBe("true");
   });
 });

@@ -28,11 +28,11 @@ registerHooks({
       if (specifier.startsWith('.')) { const base=new URL(specifier,context.parentURL); return {url:base.href+(existsSync(new URL(base.href+'.ts'))?'.ts':'.ets'),shortCircuit:true}; }
     }
     if (context.parentURL?.endsWith('/DemoRepository.ets') || context.parentURL?.endsWith('/DemoTransport.ets') || context.parentURL?.endsWith('/HubRepository.ets') || context.parentURL?.endsWith('/MutationStore.ets')) {
-      if (['./Wire','./HubRepository','./InteractionDecision','./MutationStore','./DemoTransport'].includes(specifier)) return {url:new URL(specifier+'.ets',context.parentURL).href,shortCircuit:true};
+      if (['./Wire','./TodoViewWire','./IDsWire','./HubRepository','./InteractionDecision','./MutationStore','./DemoTransport'].includes(specifier)) return {url:new URL(specifier+'.ets',context.parentURL).href,shortCircuit:true};
       if (specifier==='../core/StorageOwnership' || specifier==='../core/DemoRichMediaFixtures') return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
       return {url:'client-boundary:'+specifier,shortCircuit:true};
     }
-    if (context.parentURL?.endsWith('/InboxWorkspace.ets') || context.parentURL?.endsWith('/TodoWorkspace.ets') || context.parentURL?.endsWith('/TodoHubView.ets') || context.parentURL?.endsWith('/TodoPhoneSections.ets') || context.parentURL?.endsWith('/PhoneTodoDetailEditor.ets') ||
+    if (context.parentURL?.endsWith('/InboxWorkspace.ets') || context.parentURL?.endsWith('/TodoWorkspace.ets') || context.parentURL?.endsWith('/TodoHubView.ets') || context.parentURL?.endsWith('/TodoViewWire.ets') || context.parentURL?.endsWith('/TodoPhoneSections.ets') || context.parentURL?.endsWith('/PhoneTodoDetailEditor.ets') ||
       context.parentURL?.endsWith('/MessageImage.ets') || context.parentURL?.endsWith('/RemoteDocument.ets')) {
       if (specifier === '@kit.ArkTS' || specifier === '../platform/HubTransport') return {url:'client-boundary:'+specifier,shortCircuit:true};
       if (specifier === '../core/ConnectorThread') return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
@@ -2498,4 +2498,70 @@ test('chat export keeps tool names and arguments for both tool wire shapes', asy
   assert.equal(workExportText({ tool: 'Read', input: { path: 'a.txt' } }, results, 'Work'), 'Read\n{\n  "path": "a.txt"\n}\nok');
   assert.equal(workExportText({ tool_name: 'Grep', tool_input: {}, text: 'pattern' }, [], 'Work'), 'Grep\npattern');
   assert.equal(workExportText({ text: 'raw' }, [], 'Work'), 'Work\nraw');
+});
+
+test('ClientModel manages todosV2 default, CAS 409 conflict + X-Persona-Manager, SLA prefs, labs_seen, and WS events', async () => {
+  const model = createClient();
+  model.connected = true;
+  model.profile = Object.assign(model.profile || {}, { id: 'hub-1', manager: 'work' });
+  model.features = ['todo_view', 'todo_seen'];
+  const calls = [];
+  let assistantDoc = { manager: 'work' };
+  let failConflict = false;
+  const repo = {
+    async call(path, method = 'GET', body = {}, _op = '', _admit, _ack, _cb, _empty, _bytes, extraHeaders = {}) {
+      calls.push({ path, method, body, extraHeaders });
+      if (method === 'GET' && path.startsWith('/api/v1/assistant')) return { ...assistantDoc };
+      if (method === 'PUT' && path.startsWith('/api/v1/assistant')) {
+        if (failConflict) {
+          throw new HttpFailure(409, 'configuration_conflict');
+        }
+        assistantDoc = { ...assistantDoc, ...body };
+        return { ...assistantDoc };
+      }
+      return {};
+    },
+    async bootstrap() { return {}; }
+  };
+  model.repository = repo;
+  model.queueRefresh = () => {};
+
+  // Server omitting todos_v2 defaults todosV2 to true and unsupported flag
+  assert.equal(model.todosV2, true);
+  await model.refreshAssistantSettings();
+  assert.equal(model.todosV2Supported, false);
+  assert.equal(model.todosV2, true);
+  assert.equal(calls.at(-1).extraHeaders['X-Persona-Manager'], 'work');
+
+  // Supported server + CAS toggle sends expected_todos_v2 & X-Persona-Manager
+  assistantDoc = { manager: 'work', todos_v2: true };
+  await model.refreshAssistantSettings();
+  assert.equal(model.todosV2Supported, true);
+  assert.equal(await model.setTodosV2(false), true);
+  assert.deepEqual(calls.at(-1).body, { todos_v2: false, expected_todos_v2: true });
+  assert.equal(calls.at(-1).extraHeaders['X-Persona-Manager'], 'work');
+  assert.equal(model.todosV2, false);
+
+  // 409 configuration_conflict reverts toggle, sets conflict state, preserves notice, and releases todosV2Saving
+  failConflict = true;
+  assert.equal(await model.setTodosV2(true), false);
+  assert.equal(model.todosV2, false);
+  assert.equal(model.todosV2Conflict, true);
+  assert.equal(model.todosV2Saving, false);
+  assert.equal(model.todosV2Error, 'labs_conflict_notice');
+  failConflict = false;
+
+  // Save SLA attention pref + labs_seen
+  assert.equal(await model.saveTodosV2AttentionPrefs({ todos_v2_auto_seen: 'subtasks', todos_v2_pending_review_sla_hours: 12 }), true);
+  assert.equal(model.todosV2Prefs.todos_v2_auto_seen, 'subtasks');
+  assert.equal(model.todosV2Prefs.todos_v2_pending_review_sla_hours, 12);
+  assert.equal(await model.markLabsSeen(['todos_v2']), true);
+  assert.deepEqual(model.labsSeen, ['todos_v2']);
+
+  // Live WS assistant_settings & assistant_labs_seen updates
+  model.event(JSON.stringify({ type: 'assistant_settings', manager: 'work', settings: { manager: 'work', todos_v2: true, todos_v2_fold_children: false } }));
+  assert.equal(model.todosV2, true);
+  assert.equal(model.todosV2Prefs.todos_v2_fold_children, false);
+  model.event(JSON.stringify({ type: 'assistant_labs_seen', manager: 'work', labs_seen: ['todos_v2', 'other'] }));
+  assert.deepEqual(model.labsSeen, ['todos_v2', 'other']);
 });

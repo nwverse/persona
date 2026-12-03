@@ -7739,6 +7739,41 @@ is gathered as "Context" by the tags above; background-task notifications use `k
 
 
 
+### System event payloads
+
+The Manager budgets model-facing event text before it enters a known recipient conversation. The limits are in
+UTF-8 bytes and apply to the event payload outside its routing envelope.
+
+| Delivery | Inline limit |
+| --- | ---: |
+| Inbox forwards to an Agent or its supervisor, routed external updates, watch wakes and extension warnings | 3,072 |
+| FYI Inbox forwards, informational supervision digests, quiet relays carried into a turn, A2A progress and informational extension events | 2,048 |
+| Cross-conversation relay text and A2A receipts | 4,096 |
+| Routine supervision signals and Agent reports, including reports to coding Agent leaders | 8,192 |
+| Relay text alongside a verified owner quote and critical extension event details | 16,384 |
+
+Direct owner input, verified owner quotes and actionable supervision digests keep their full text inline.
+Actionable digests include `needs_you`, pending questions and options, owner answers and reports that ask for a
+decision. A2A requests and receipts that ask for input or authorization also keep their text inline.
+
+At or below the limit the payload goes in verbatim. Above it, a JSON summary gives the title, source, status,
+leading excerpt, original link when available, and `event_id` with `expand_event` arguments. The Manager writes the
+original payload to its Postgres database before sending the reference. Existing provenance and delivery receipts
+continue to drive the folded transcript and retries. When a watch or relay opens a new chat, the payload is reserved
+before the start. It becomes readable when the node confirms the actual receiving session. An unconfirmed start
+leaves an unreadable reservation subject to the same expiry and limits. Feed-only updates and separately scheduled
+routine prompts follow their existing delivery contracts.
+
+`expand_event({"id":"event_…"})` reads up to 4,096 payload bytes at a UTF-8 boundary. Pass the result's
+`next_offset` as `offset` to read the next page. The node attests the caller's session and the Manager reads only
+rows for that exact recipient. This includes the active segment of the same logical conversation. Unknown,
+expired, evicted and foreign IDs all give the same unavailable response. The tool is deferred in Assistant
+chats and available to verified Agent sessions. Older nodes need an update to attest the caller.
+
+The Manager keeps up to 32 spilled payloads per conversation and 256 payloads or 64 MiB per Manager in total.
+Expiry is seven days, with cleanup before spills and during idle maintenance. The newest events take priority
+when a limit is reached. The tool accepts no writes and reads unexpired payloads after a Manager restart.
+
 ### Workspace catalog lineage (#1399)
 
 Each `workspaces.list` / `GET /api/v1/workspaces` workspace may carry `parent_source_id` and `index` (host order). A parent identity is `(machine_id, source, parent_source_id)`, never the globally qualified workspace `id` or its directory. Optional `project_id`, `project_name`, `project_path` and `is_main` describe the host project separately: multiple root workspaces share one project ID, while a cross-project child still follows its explicit workspace parent. Project IDs are scoped to machine and source, and names are labels. Optional `head`, `unread`, `sidebar_status` and `workspace_kind` preserve host-owned sidebar presentation; they are not inferred Agent capabilities. Optional `pinned_at` is the host's native workspace pin timestamp (RFC3339; missing means unpinned/unsupported; Paseo's), keyed by the exact machine/source/workspace identity. Optional `pin_order` (#19323) is a native pin's place among its computer's native pins, 1 first, as the server orders them: every native pin has one, Paseo's (which keep `pinned_at` too) and Orca's (`isPinned` on a local worktree's `worktree.ps` row, which has no time); 0 or absent means not natively pinned. The node numbers them over its whole catalog (`rankNativePins`): the computer's default engine's pins first, then each other source's in catalog order; within a source a pin time newest first, then pins with no time in the host's own order (Orca: `worktree.ps`'s). The manager numbers each computer's merged catalog again without changing that order (`numberNativePins`): an older node's `pinned_at`-only pins after the numbered ones, newest first, and the rows kept from the snapshot for a source that failed this time after the rows listed now; the snapshot stores the numbers, so they hold while the computer is unreachable. The Agents workspace tree orders pinned workspaces and their repository ancestors first, by `pin_order` (from an older hub with no `pin_order`, newest `pinned_at` first), without changing Persona's independent session/project pins; reading the catalog never changes a host's pins. A client that ignores `pin_order` keeps ordering Paseo's pins by `pinned_at` and shows Orca's worktrees unpinned. Optional `owned` (an engine runtime's rows only, #6297) marks a worktree the runtime made and removes with its workspace: the web offers Delete worktree on a Paseo row only with it. Optional `hidden_by_directory` is computed dynamically by the manager from enabled `hidden_agent_dirs` rules (never persisted in `workspace_snapshots`): explicit Workspace Board cards keep their bindings while Agents sidebars exclude hidden empty workspaces. The node preserves the host's user-visible title in `title` without changing session names or pin identities. Missing fields remain compatible with old nodes and clients. Existing discovery snapshots preserve these fields as part of their JSON; no new table is required. Workspace containers are independent of Agent sessions, including empty parents and multiple distinct workspaces in one directory.

@@ -404,13 +404,17 @@ func a2aValidText(text string) bool {
 }
 
 func a2aCleanText(text string) string {
+	return clip(a2aReplyText(text), 2800)
+}
+
+func a2aReplyText(text string) string {
 	text = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) && r != '\n' && r != '\t' {
 			return -1
 		}
 		return r
 	}, text)
-	return clip(strings.TrimSpace(text), 2800)
+	return strings.TrimSpace(text)
 }
 
 func (s *Service) a2aSave(ctx context.Context, st a2aStore, t *a2aTask) error {

@@ -503,19 +503,27 @@ can pass `{"day":"2026-01-02","approval":"<token>"}` to `kb.sent_markers`. The r
 line numbers and their provenance. Pass `next_after` back as `after` for the next page. Refresh the checkpoint
 after a selection or approval change. The host applies the selection and retention window on each request.
 
-Both calls report on the knowledge-history module's importer. In a build without it (`persona_without_knowledge_history`,
-`persona_core_only`) or with the module switched off (as `knowledge-history`, or as `knowledge-ui`, which switches the
-import off too), nothing is importing, and both answer `permission_denied` as
-for an unselected provider. Lines an import already wrote stay in the day files and are read like any other. The
-marks themselves are the core's: they come from the sent ledger and the day files, so an extension's `kb.day` with
-`sent.read` is marked with or without the module (`docs/extensions/extensions.md`, "Messages sent as the user").
+`kb.import_checkpoint` is a core read: the owner's consent plan, its approval and widening rules, the `STOP` record
+and the checkpoint projection are the declared core slice `server/internal/kb/historyconsent` (its
+`historyconsentadapt` owns the on-disk `history/plan-<source>.json` and `history/STOP` shapes, unchanged from the
+import's own files). The checkpoint therefore answers in a build without the knowledge-history module
+(`persona_without_knowledge_history`, the legacy `persona_without_knowledge_ui`, `persona_core_only`) or with the
+module switched off (as `knowledge-history`, or as `knowledge-ui`, which switches the import off too) for an import
+the host still holds on disk; with no binding, plan or approval it answers `permission_denied` as for an unselected
+provider. `kb.sent_markers` still goes through the built-in importer's seam while the driver is the in-tree module,
+so it refuses without that module until the import runs as an installed provider (K3–K5 of #16266). Lines an import
+already wrote stay in the day files and are read like any other. The marks themselves are the core's: they come from
+the sent ledger and the day files, so an extension's `kb.day` with `sent.read` is marked with or without the module
+(`docs/extensions/extensions.md`, "Messages sent as the user").
 
 ### History import
 
 A chat source that can read a conversation backwards hands its older history to the knowledge base page by page: the live archive only reads forward from each connector's cursor,
 so a chat's messages from before it began come in through this separate, read-only import (connector side: `docs/protocol/connector-protocol.md` "History"). The writing is
-`server/internal/kb/history.go`; the driver that picks chats, paces the reads and stops on errors is the knowledge-history module's `server/internal/modules/knowledge-history/kbhistory` (docs/architecture/core-and-modules.md "Knowledge history import"), and the assistant's
-`kb_history_*` tools control it. It is **off by default**.
+`server/internal/kb/history.go`; the owner's consent — the source plan and its listed chats, the approval fingerprint, revoke and widening checks, `STOP` and the checkpoint
+projection — is the core domain slice `server/internal/kb/historyconsent` (with `historyconsentadapt` for the JSON files); the driver that picks chats, paces the reads and stops on
+errors is the knowledge-history module's `server/internal/modules/knowledge-history/kbhistory`, which imports that slice so the consent rules have one definition, and the
+assistant's `kb_history_*` tools control it. It is **off by default**.
 
 #### Writing
 
