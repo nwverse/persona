@@ -1489,7 +1489,8 @@ Provider responses carry only the description and `has_key`, never secrets. Defa
                 // clients show progress.line ?? text in the Progress row and progress.detail ?? text (Markdown) in the task's details;
                 // line and detail are for the apps only: no prompt, supervision message, briefing, card or push reads them
                 // the latest independent review of its change (#2173, docs/assistant/unified-entry.md "Independent review"); absent when none ran
-                "auto_review":{"id":"rv_…","state":"running|clean|blocking|failed|cancelled","round":0,"count":2,"blocking":1,
+                "auto_review":{"id":"rv_…","state":"running|clean|blocking|skipped|failed|cancelled","round":0,"count":2,"blocking":1,
+                               "repo_root":"<resolved repo root when cwd is a non-git parent>","other_repos":["<other changed sibling repos>"],
                                "findings":"the reviewer's report","error":"why it failed","session_id":"<reviewer>","worktree":"<its copy>",
                                "started_at":"...","ended_at":"..."},
                 // the done judge found the latest stretch of work stopped on a decision only the owner can make (#1277,
