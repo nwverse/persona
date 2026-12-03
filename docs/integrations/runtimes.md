@@ -700,7 +700,9 @@ macOS, and never takes it (#14561); on other systems it cannot tell whether a lo
 case applies. A held lock, or one the node cannot read, leaves the row as the companion lists it. An offline row keeps
 its history and search, a message to it goes to the companion as before, and its stop cause stays unknown, as for a
 Claude Code pane that was closed; By Project shows it with the sessions that are not running, not as a project of its
-own. A companion from before `agy_native` does not send it, and the node lists its rows unchanged.
+own. A companion from before `agy_native` does not send it, and the node lists its rows unchanged. Only the local `agy`
+companion's rows are read this way: a remote-agent instance (`agy-remote`, "Antigravity remote agents" below) lists from
+its own agy directory, and the node lists its rows as it sends them.
 
 The web Agent session overview requests `session.info` while open for a terminal pane or a local Antigravity runtime session.
 For a runtime row without a transcript, the node adds the saved `stop_cause` to this answer, alongside the
