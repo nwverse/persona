@@ -370,7 +370,7 @@ private fun VolumetricAudioOrb(
 
     Box3D(
         modifier = Modifier
-            .size(144.dp)
+            .size(SpatialTokens.OrbSlot)
             .spatialControlFocus(SpatialTokens.PillRadius)
             .spatialHoverEffect()
             .clickable(role = Role.Button, onClick = onTapOrb),
@@ -382,11 +382,11 @@ private fun VolumetricAudioOrb(
             VoiceOrb3D(
                 orb = recognition,
                 onSceneFailed = { sceneFailed = true },
-                modifier = Modifier.size(132.dp).scale3D(orbScale),
+                modifier = Modifier.size(SpatialTokens.OrbStage).scale3D(orbScale),
             )
         } else {
             Canvas(
-                modifier = Modifier.size(132.dp).scale3D(orbScale),
+                modifier = Modifier.size(SpatialTokens.OrbStage).scale3D(orbScale),
             ) {
                 val radius = size.minDimension * .41f
                 val highlight = center - Offset(radius * .33f, radius * .46f)
@@ -437,7 +437,7 @@ private fun VoiceOrb3D(
         onDispose { scene.close() }
     }
     SpatialView(
-        modifier = modifier.requiredDepth(132.dp),
+        modifier = modifier.requiredDepth(SpatialTokens.OrbStage),
         update = { _, _ -> if (!failed) scene.apply(visual) },
         initial = { content, _ ->
             try {

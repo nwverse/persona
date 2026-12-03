@@ -94,16 +94,17 @@ object SpatialTokens {
     val WindowContentInset = 24.dp
 
     /**
-     * Width, height and depth of the 3D voice orb's `SpatialView` stage inside the volume window: the orb's slot
-     * in the 540 x 520 dp volume layout, so the title, transcript and buttons below it always fit.
+     * The voice orb's slot in the 540 x 520 dp volume layout (its focus and tap area), sized so the title,
+     * transcript and buttons below it always fit.
      */
-    val OrbStage = 144.dp
+    val OrbSlot = 144.dp
+    /**
+     * Width, height and depth of the orb inside [OrbSlot]: the 3D `SpatialView` stage, or the flat gradient sphere
+     * drawn instead when the 3D scene cannot load or the app runs off a PICO device.
+     */
+    val OrbStage = 132.dp
     /** Widest a pending-photo tile in the composer grows before its words wrap. */
     val PhotoTileMaxWidth = 560.dp
-
-    /** Flat voice orb shown when the 3D scene cannot load, and its microphone glyph. */
-    val OrbFallbackSize = 72.dp
-    val OrbFallbackIcon = 32.dp
 }
 
 /**

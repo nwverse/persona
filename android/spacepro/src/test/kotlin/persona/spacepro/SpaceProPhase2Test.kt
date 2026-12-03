@@ -1176,4 +1176,25 @@ class SpaceProPhase2Test {
     }
 
     // endregion
+
+    // region 3D orb stage sizing
+
+    @Test
+    fun orbStageFitsItsSlotAndIsTheOnlySizeTheOrbUses() {
+        val stage = persona.spacepro.ui.SpatialTokens.OrbStage
+        val slot = persona.spacepro.ui.SpatialTokens.OrbSlot
+        assertTrue(stage.value > 0f)
+        assertTrue(stage <= slot)
+        // The 3D stage and the flat fallback share one token for width, height and depth; no hard-coded orb size.
+        val source = File("src/main/kotlin/persona/spacepro/ui/VoiceOrbVolumeWindow.kt").readText()
+        val orbCode = source.substring(source.indexOf("private fun VolumetricAudioOrb("))
+            .substringBefore("private fun LiveSpeechWaveformRibbon(")
+        assertTrue(orbCode.contains("requiredDepth(SpatialTokens.OrbStage)"))
+        assertEquals(2, Regex("""Modifier\.size\(SpatialTokens\.OrbStage\)""").findAll(orbCode).count())
+        assertTrue(orbCode.contains(".size(SpatialTokens.OrbSlot)"))
+        assertFalse(orbCode.contains("132.dp"))
+        assertFalse(orbCode.contains("144.dp"))
+    }
+
+    // endregion
 }

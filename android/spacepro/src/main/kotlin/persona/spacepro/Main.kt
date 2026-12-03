@@ -87,7 +87,7 @@ fun personaSpatialApp(scope: SpatialAppScope) = with(scope) {
         PicoTheme(colorScheme = spatialWindowColors) {
             VoiceOrbVolumeWindow(
                 controller = controller,
-                // Upstream's volume layout; the 3D orb stage (SpatialTokens.OrbStage) takes the orb's slot in it.
+                // Upstream's volume layout; the orb (3D stage or flat sphere, SpatialTokens.OrbStage) sits in its SpatialTokens.OrbSlot.
                 modifier = Modifier.windowConstraints(width = 540.dp, height = 520.dp, depth = 360.dp),
             )
         }
