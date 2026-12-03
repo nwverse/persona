@@ -12,7 +12,7 @@
     "valid_rate_min": 0.95,
     "max_misses": {
       "silent": 1,
-      "notify": 2,
+      "notify": 3,
       "interrupt": 1
     }
   },

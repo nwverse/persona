@@ -5,15 +5,15 @@
   "thresholds": {
     "accuracy_min": 0.85,
     "interrupt_precision_min": 0.75,
-    "interrupt_recall_min": 0.85,
+    "interrupt_recall_min": 0.8,
     "silent_recall_min": 0.85,
     "boundary_accuracy_min": 0.75,
     "notify_recall_min": 0.75,
     "valid_rate_min": 0.95,
     "max_misses": {
       "silent": 1,
-      "notify": 1,
-      "interrupt": 1
+      "notify": 2,
+      "interrupt": 2
     }
   },
   "cases": [

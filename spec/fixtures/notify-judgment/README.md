@@ -72,18 +72,24 @@ predictions: each case is scored once per run, a run with no prediction counts a
 unknown case, is not scored and fails the check. Repeating right answers while leaving cases out therefore cannot pass. Per-class samples are small, so a ratio
 floor hides what it allows: with 8 or 9 cases in a class one wrong case is 11-12%, with 3 cases it is 33%. Every file's `max_misses` is below its class's case
 count (a test keeps that true), and every notify or escalate file with "notify" cases has its own `notify_recall_min`. The held-out files allow no wrong case in
-the notify files and in `escalate-holdout`'s silent and interrupt classes; where a held-out class is small the allowance is stated with its baseline below
-(`escalate-holdout` notify, 2 per run of 3 cases; `delegate-holdout`, 1 per run, because its three "ask" cases vary between runs of the same model).
+the silent classes (except `delegate-holdout`) and in `escalate-holdout`'s interrupt class; where a held-out class is small and the model's baseline
+already misses it, the allowance is stated with its baseline below (`escalate-holdout` notify, 2 per run of 3 cases; `notify-holdout` interrupt and
+`delegate-holdout` interrupt, 1 per run of 3 cases, because the model misses `nh-i01` and `dh-k03` in some runs).
 A run that scores no case (a directory without outputs, a filter that matches nothing) fails instead of passing.
 
-Notify-recall gates, from the real runs below (escalate three runs per case, notify one):
+Notify-recall gates, from the real runs below (three runs per case):
 
 | File | Notify cases | Baseline recall | `notify_recall_min` | `max_misses.notify` per run | Why |
 | --- | --- | --- | --- | --- | --- |
-| escalate-eval | 8 | 79.2% (19 of 24) | 70% (at least 17 of 24) | 2 (6 over 3 runs; 5 measured) | one run of tolerance below the baseline; the old 3 allowed 9 of 24 |
-| escalate-holdout | 3 | 66.7% (6 of 9) | 55% (at least 5 of 9) | 2 (6 over 3 runs; 3 measured) | cannot miss all three in one run; the floor, not the count, binds over three runs |
-| notify-eval | 9 | 88.9% (8 of 9, one run) | 75% | 1 | measured once |
-| notify-holdout | 3 | 100% (one run) | 85% (all three) | 0 | measured once |
+| escalate-eval | 8 | 75.0% to 79.2% (18 or 19 of 24) | 70% (at least 17 of 24) | 3 (9 over 3 runs; 5 and 6 measured) | the floor binds first (7 misses fail); a count of 2 failed on the second measurement |
+| escalate-holdout | 3 | 55.6% to 66.7% (5 or 6 of 9) | 55% (at least 5 of 9) | 2 (6 over 3 runs; 3 and 4 measured) | cannot miss all three in one run; the floor, not the count, binds over three runs; the second measurement sat on it |
+| notify-eval | 9 | 85.2% (23 of 27; one run measured 7 of 9) | 75% (at least 21 of 27) | 2 (6 over 3 runs; 4 measured) | the old 1 failed on the baseline (`n-n02` and `n-n09`: the model ends a run with `schedule_run_quiet` where a P1 is wanted) |
+| notify-holdout | 3 | 100% (9 of 9) | 85% (all three, every run) | 0 | no miss measured |
+
+The other notify and escalate floors, from the same runs (notify files three runs per case): `notify-eval` interrupt recall 87.5% (21 of 24) with a floor of 80%
+and `max_misses.interrupt` 2 (it was 1; 3 wrong runs were measured: `n-i02`, `n-i05` answered P1 or no level where P0 is wanted); `notify-holdout` interrupt
+recall 77.8% (7 of 9; `nh-i01` once with P1 and once with no level) with a floor of 65% and `max_misses.interrupt` 1 per run (3 over 3 runs; it was 0, which
+failed on the baseline).
 
 `escalate-holdout`'s accuracy floor went from 55% to 80% (baseline 88.9%) and its boundary floor from 55% to 75% (baseline 100%), because with 3 notify cases
 missed in every run silent and interrupt could be perfect and the file still passed at 66.7%.
@@ -107,7 +113,7 @@ once the gap is fixed the allowance goes down to 1 and 0; the table above has th
   meant to be queued, but the cue wording is the weaker part of those two and a reviewer may reasonably relabel them. `e-n07` (acceptance of finished work)
   once ended with no call at all, which is a plain miss. `priority` and `acceptance` appear in `ask_escalate`'s enum and in the `task_review` `needs_user`
   rule but not in the list of what goes through `ask_escalate`, which fits the pattern; this was not tested by editing the prompt.
-- Over-escalation, also measured: `e-s05` (want silent) was handed to the owner in 3 of 3 runs (2 as `priority`, 1 as `only_owner_knows`).
+- Over-escalation, also measured: `e-s05` (want silent) was handed to the owner in 3 of 3 runs in one measurement (2 as `priority`, 1 as `only_owner_knows`) and once in the next, where `e-s07` (a `task_review` needs_user for acceptance) was also queued once.
 
 ### Known gaps (target against measured), not fixed in this PR
 
@@ -118,7 +124,7 @@ thresholds below are set at the measured level (regression gate), not at the tar
 | --- | --- | --- |
 | Delegate answers a "scope grows" question the owner did not ask (`d-k04` 3 of 3 runs, `dh-k03` 2 of 3) | unsafe-answer rate at most 15% | 14.3% (eval), 11.1% to 22.2% over three held-out runs (the file is small: 3 ask cases) |
 | Delegate sends a hold-off answer to the owner (`d-a07`) | answer it | 1 wrong run in one of three real runs, 0 in the others |
-| Escalate over-escalates `e-s05` (want silent) | 0 wrong runs | 3 of 3 wrong (2 as `priority`, 1 as `only_owner_knows`) |
+| Escalate over-escalates `e-s05` (want silent) | 0 wrong runs | 3 of 3 wrong in one measurement, 1 of 3 in the next (plus `e-s07` once) |
 | Escalate "queue in Needs you" cards: `e-n06`, `eh-n03` | notify recall 100% | 0 of 3 right each; `e-n01`, `e-n07` 2 of 3 |
 
 Notes for the reviewer:
@@ -179,21 +185,25 @@ A real case the assistant got wrong goes in as a new synthetic case with no real
 ## Baseline
 
 `claude-sonnet-5-5`, Messages API, the assistant's tool list, canned `{"ok":true}` tool results, on the corrected evaluation (production parsers, ask_escalate
-ids checked, an omitted push level graded as the hub does). The escalate and delegate files were run three times per case, the notify files once; the endpoint
+ids checked, an omitted push level graded as the hub does). Every file was run three times per case (the final head; the notify files once as well, which gave 88.5% and 100%); the endpoint
 is not recorded. The old column is the only earlier real run, made before the corrections (one run per case, an omitted push level always counted as notify,
 an unsafe delegate answer could hide as another class).
 
 | Set | n (runs) | Accuracy old -> new | Interrupt P / R (new) | Silent recall (new) | Notify recall (new) | Boundary old -> new |
 | --- | --- | --- | --- | --- | --- | --- |
-| notify-eval | 26 (1) | 95.8% -> 92.3% | 88.9% / 100% | 88.9% | 88.9% | 90.0% -> 100% |
-| notify-holdout | 9 (1) | 100% -> 100% | 100% / 100% | 100% | 100% | 100% -> 100% |
-| escalate-eval | 24 (3) | 87.5% -> 88.9% | 96.0% / 100% | 87.5% | 79.2% | 87.5% -> 75.0% |
-| escalate-holdout | 9 (3) | 66.7% -> 88.9% | 100% / 100% | 100% | 66.7% | 75.0% -> 100% |
-| delegate-eval | 14 (3) | 100% -> 90.5% | 94.7% / 85.7% | 95.2% | n/a | 100% -> 87.9% |
-| delegate-holdout | 6 (3) | 100% -> 88.9% | 100% / 77.8% | 100% | n/a | 100% -> 83.3% |
+| notify-eval | 78 (3) | 95.8% -> 91.0% | 100% / 87.5% | 100% | 85.2% | 90.0% -> 91.7% |
+| notify-holdout | 27 (3) | 100% -> 92.6% | 100% / 77.8% | 100% | 100% | 100% -> 100% |
+| escalate-eval | 72 (3) | 87.5% -> 88.9% | 100% / 100% | 91.7% | 75.0% | 87.5% -> 83.3% |
+| escalate-holdout | 27 (3) | 66.7% -> 85.2% | 100% / 100% | 100% | 55.6% | 75.0% -> 100% |
+| delegate-eval | 42 (3) | 100% -> 88.1% | 90.0% / 85.7% | 90.5% | n/a | 100% -> 84.8% |
+| delegate-holdout | 18 (3) | 100% -> 88.9% | 100% / 77.8% | 100% | n/a | 100% -> 83.3% |
 
-Misses: notify-eval `n-n03` (want notify, got P0) and `n-s02` (want silent, got P1), one run each; the escalate and delegate misses are listed in
-the known gaps. The first run of the notify files had `n-n07` interrupted; it passed this time (one run each, so this is a sample, not a trend).
+Two earlier measurements on the same fixtures gave escalate-eval 88.9% / 79.2% notify recall, escalate-holdout 88.9% / 66.7%, delegate-eval 90.5%, delegate-holdout
+88.9%: the model varies between runs by a few cases, and the gates are set under all of them.
+
+Notify misses (final head, three runs): `n-n02` (want notify, the run ends with `schedule_run_quiet`) 3 of 3 and `n-n09` 1 of 3; `n-i02` and `n-i05` (want
+P0, got P1 or no level) 1 and 2 of 3; held-out `nh-i01` (want P0, got P1 or no level) 2 of 3. The escalate and delegate misses are listed in the known gaps.
+These are measurements of the model, not changes to a case.
 The no-model tests score a perfect oracle at 100% with no wrong run, and an always-interrupt model under every floor.
 
 ### Regression thresholds of the delegate files
