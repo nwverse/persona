@@ -2,7 +2,7 @@
   "sign_in_first": "Sign in to the hub on the web first, then open this page.",
   "offline": "{name} is offline. Try again once it's back.",
   "no_extension": "Neither the computer control nor the browser (ego lite) extension is on, or this isn't a Mac.",
-  "extension_off": "Computer control or Browser isn't on for this Mac yet. Turn one on from its machine page.",
+  "extension_off": "Computer control or Browser isn't on for this Mac yet. Turn one on from its page in Resources.",
   "sharing_off": "Screen Sharing is off on this Mac. Turn it on in System Settings › General › Sharing.",
   "not_found": "This machine isn't on the hub, or isn't a Mac.",
   "unauthorized_app": "The hub didn't accept this device's credentials. Pair again in the app under Settings › hub.",
