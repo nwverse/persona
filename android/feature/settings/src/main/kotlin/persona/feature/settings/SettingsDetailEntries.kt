@@ -67,9 +67,14 @@ fun EntryProviderScope<NavKey>.settingsDetailEntries(navigator: Navigator, servi
     }
     entry<ConnectorRoute> { route ->
         val subscriptionsTitle = stringResource(R.string.settings_subscriptions_title)
+        val extSources = rememberExternalSourcesApi(services)?.let { api ->
+            if (!route.manager.isNullOrBlank()) api.forManager(route.manager) else api
+        }
         HubConnectorPage(services.connectors.takeUnless { demo }, route.connectorId, onBack = navigator::back, manager = route.manager,
             extensions = services.extensions.takeUnless { demo },
-            onSubscriptions = { navigator.navigate(subscriptionsRoute(subscriptionsTitle, connector = route.connectorId)) })
+            onSubscriptions = { navigator.navigate(subscriptionsRoute(subscriptionsTitle, connector = route.connectorId)) },
+            externalSources = extSources,
+            onOpenTodo = { id -> navigator.navigate(persona.core.navigation.TodoDetailRoute(id)) })
     }
     entry<ExtensionUiRoute> { route ->
         val groups by (services.hubs?.groups ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
@@ -114,8 +119,11 @@ fun EntryProviderScope<NavKey>.settingsDetailEntries(navigator: Navigator, servi
     }
     // One of the current assistant's channels and model providers (its Settings, docs/assistant/managers.md "Clients").
     entry<ChannelRoute> { route ->
-        ChannelPage(services.forCurrentAssistant().channels.takeUnless { demo }, route.channelId, onBack = navigator::back, onOpen = navigator::navigate,
-            larkBot = rememberLarkBotEntry())
+        val mine = services.forCurrentAssistant()
+        ChannelPage(mine.channels.takeUnless { demo }, route.channelId, onBack = navigator::back, onOpen = navigator::navigate,
+            larkBot = rememberLarkBotEntry(),
+            externalSources = rememberExternalSourcesApi(mine),
+            onOpenTodo = { id -> navigator.navigate(persona.core.navigation.TodoDetailRoute(id)) })
     }
     entry<persona.core.navigation.ModelProviderRoute> { route ->
         val machines by services.sessions.machines.collectAsState()

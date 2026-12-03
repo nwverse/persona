@@ -149,7 +149,7 @@ struct NotebookHtmlOutput {
         .backgroundColor(Colors.control)
         .borderRadius(Tokens.radiusControl)
       } else {
-        Web({ src: 'about:blank', controller: this.controller, incognitoMode: true })
+        Web({ src: '', controller: this.controller, incognitoMode: true })
           .javaScriptAccess(false)
           .fileAccess(false)
           .domStorageAccess(false)
@@ -169,7 +169,9 @@ struct NotebookHtmlOutput {
             }
             return true;
           })
-          .onPageEnd((): void => {
+          .onPageEnd((event): void => {
+            const url = (event?.url || '').trim().toLowerCase();
+            if (!url || url === 'about:blank') return;
             if (this.docPending) {
               this.docPending = false;
               this.allowBlankLoad = false;

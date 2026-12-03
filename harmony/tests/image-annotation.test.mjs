@@ -341,6 +341,8 @@ test('static guards: zero any/unknown, zero hex literals in .ets, OffscreenCanva
   }
   assert.ok(editorSrc.includes("'image.editor.ink.' + String(idx)"));
   assert.ok(editorSrc.includes("'image.editor.width.' + String(wIdx)"));
+  assert.ok(editorSrc.includes('.responseRegion(ButtonStyles.touchRegion(26))'), 'compact 26vp ink buttons keep all 6 swatches unclipped on narrow phones');
+  assert.ok(editorSrc.includes('.responseRegion(ButtonStyles.touchRegion(28))'), 'compact 28vp stroke width buttons fit beside 6 swatches');
 
   assert.match(viewerSrc, /@Param\s+canAnnotate:\s*boolean\s*=\s*true/);
   assert.match(viewerSrc, /@Event\s+onAnnotate:/);
