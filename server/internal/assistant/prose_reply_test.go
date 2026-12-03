@@ -41,7 +41,7 @@ func TestAssistantProseReplyNeverAsks(t *testing.T) {
 			s, f := proseReplyRig(t, reply)
 			ctx := context.Background()
 			s.TurnEnded(ctx, SessionRef{MachineID: "box", SessionID: "brief"})
-			time.Sleep(300 * time.Millisecond) // every settled-turn hook has had its chance
+			time.Sleep(300 * time.Millisecond) // sleep-ok: a check that nothing happens; TurnEnded's hooks run on untracked goroutines and settle timers, with nothing to wait on
 			if cards := s.workCards(); len(cards) != 0 {
 				t.Fatalf("a reply's prose became a card: %+v", cards)
 			}
