@@ -992,7 +992,8 @@ func (n *Node) processRuntimeItemsPayload(sessionID string, raw json.RawMessage,
 	needToolViews := n.toolViews.mayAttachRaw(sessionID, raw, allowBind)
 	needTTFT := n.ttft.mayAnnotateRaw(sessionID, raw)
 	foldWork := p.FoldWork && p.AfterSeq == nil && p.ThroughSeq <= 0
-	if !needEcho && !needToolViews && !needTTFT && !foldWork {
+	needLang := bytes.Contains(raw, []byte(`"assistant"`)) // a reply to mark with its language (text_lang.go)
+	if !needEcho && !needToolViews && !needTTFT && !foldWork && !needLang {
 		return raw
 	}
 
@@ -1023,6 +1024,9 @@ func (n *Node) processRuntimeItemsPayload(sessionID string, raw json.RawMessage,
 			if n.ttft.annotate(sessionID, items, allowBind) {
 				changed = true
 			}
+		}
+		if markTextLang(items) {
+			changed = true
 		}
 	}
 	if foldWork {

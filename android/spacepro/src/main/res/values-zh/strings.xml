@@ -4,7 +4,6 @@
     <string name="spacepro_nav_settings">设置</string>
     <string name="spacepro_main_chat">主对话</string>
     <string name="spacepro_recent_chats">最近</string>
-    <string name="spacepro_new_chat">新对话</string>
     <string name="spacepro_close">关闭</string>
     <string name="spacepro_cancel">取消</string>
     <string name="spacepro_send">发送</string>
@@ -30,7 +29,6 @@
     <string name="spacepro_tools_summary_collapsed">已执行 %1$d 个步骤 · 点击展开</string>
     <string name="spacepro_tools_summary_expanded">收起 %1$d 个步骤</string>
     <string name="spacepro_empty_chat">发送第一条消息。</string>
-    <string name="spacepro_you_label">我</string>
 
     <string name="spacepro_state_needs_you">需要你</string>
     <string name="spacepro_state_working">工作中</string>
@@ -82,18 +80,15 @@
     <string name="spacepro_remote_screen_view_only">仅观看</string>
     <string name="spacepro_remote_screen_control">接管操控</string>
     <string name="spacepro_remote_screen_reconnect">重新连接</string>
-    <string name="spacepro_remote_screen_demo_note">演示模式下的独立空间悬浮屏预览。配对 hub 机器后即可实时查看 macOS 屏幕共享或直连 VNC。</string>
+    <string name="spacepro_remote_screen_demo_note">演示模式下的独立空间悬浮屏预览。配对 hub 后即可实时查看电脑屏幕。</string>
     <string name="spacepro_remote_screen_pin_failed">无法验证已配对 hub 的 TLS 证书指纹，已拦截连接以保护凭据。</string>
     <string name="spacepro_held">已排队等待投递</string>
-    <string name="spacepro_remote_screen_direct_vnc_label">直连 VNC 地址（host:port）</string>
-    <string name="spacepro_remote_screen_connect_vnc">连接 VNC</string>
     <string name="spacepro_remote_screen_empty">选择一台在线电脑，打开它的独立空间悬浮屏幕。</string>
 
     <string name="spacepro_voice_orb_title">空间语音小球</string>
     <string name="spacepro_voice_orb_subtitle">说出指令或点击快捷短语，直接交给助手处理。</string>
     <string name="spacepro_voice_orb_listen">开始语音指令</string>
     <string name="spacepro_voice_orb_stop">停止收音</string>
-    <string name="spacepro_voice_orb_recenter">重置空间视角</string>
     <string name="spacepro_voice_prompt_status">看看现在有哪些需要我处理的事项</string>
     <string name="spacepro_voice_prompt_summary">汇总正在运行的 Agent 进度</string>
 
@@ -119,11 +114,12 @@
     <string name="spacepro_settings_replace_hub_title">确认使用新收到的配对链接替换当前已连接的 hub？</string>
     <string name="spacepro_settings_replace_hub_confirm">替换 hub</string>
     <string name="spacepro_settings_replace_hub_cancel">保留当前连接</string>
-    <string name="spacepro_settings_hooks_desc">面向 PICO OS 6 系统 Intent、系统扫码与空间窗口路由的安全只读与导航联动钩子。</string>
+    <string name="spacepro_settings_hooks_desc">从 PICO OS 6 系统 Intent、系统扫码和空间窗口打开 Persona 页面的入口。打开演示会断开 hub，并清除尚未发送的消息和照片；之后可以重新连接。</string>
     <string name="spacepro_settings_hooks_launch_qr">打开 PICO 系统扫码入口</string>
     <string name="spacepro_settings_hooks_voice_orb">打开空间语音小球窗体</string>
-    <string name="spacepro_settings_hooks_recenter">视角回正驾驶舱</string>
-    <string name="spacepro_settings_hooks_contract_title">入口功能（Intent 动作）</string>
+    <string name="spacepro_settings_hooks_contract_title">入口功能（Intent 动作与 App Functions）</string>
+    <string name="spacepro_settings_hooks_appfunctions_available">此系统支持 Android App Functions。获得授权的系统助手和 adb 可以调用这些入口功能。</string>
+    <string name="spacepro_settings_hooks_appfunctions_unavailable">此系统不支持 Android App Functions，请改用 Intent 动作。</string>
     <string name="spacepro_settings_about_version">版本 %1$s · PICO Spatial Compose 6.3.4</string>
     <string name="spacepro_settings_about_desc">专为 PICO Space Pro（PICO OS 6 / Android 16）打造的 Persona 自托管个人 SuperAgent 原生空间客户端。</string>
 
@@ -247,6 +243,36 @@
     <string name="spacepro_voice_orb_error">没有听清，请再试一次。</string>
     <string name="spacepro_voice_orb_not_connected">请先连接到你的 hub，然后再试一次。</string>
     <string name="spacepro_remote_screen_unknown_machine">这台电脑不在当前 hub 上，请从电脑列表打开远程屏幕。</string>
+    <string name="spacepro_remote_screen_type">在这台电脑上输入</string>
+    <string name="spacepro_remote_screen_type_hint">输入文字，按回车发送</string>
+    <string name="spacepro_remote_screen_send">发送</string>
+    <string name="spacepro_remote_screen_hub_too_old">请更新 hub 后再从头显输入</string>
+    <string name="spacepro_remote_screen_type_not_ready">仍在连接。文字已保留，屏幕显示后再发送。</string>
+    <string name="spacepro_remote_screen_keys_not_ready">仍在连接。屏幕显示后再试一次。</string>
+    <string name="spacepro_remote_screen_phase_connecting">正在连接…</string>
+    <string name="spacepro_remote_screen_phase_signin">请在屏幕上登录</string>
+    <string name="spacepro_remote_screen_phase_live">实时</string>
+    <string name="spacepro_remote_screen_phase_closed">已断开</string>
+    <string name="spacepro_remote_screen_phase_blocked">不可用</string>
+    <string name="spacepro_attach_photo">拍照</string>
+    <string name="spacepro_photo_capturing">正在打开相机…</string>
+    <string name="spacepro_photo_uploading">正在把照片发送到电脑…</string>
+    <string name="spacepro_photo_ready">可以发送</string>
+    <string name="spacepro_photo_remove">移除照片</string>
+    <plurals name="spacepro_photo_count">
+        <item quantity="other">%1$d 张照片</item>
+    </plurals>
+    <string name="spacepro_photo_only_text">请看图片</string>
+    <string name="spacepro_photo_no_camera">这台头显没有应用可用的相机。请改用手机发送照片。</string>
+    <string name="spacepro_photo_no_camera_app">这台头显上没有相机应用。请改用手机发送照片。</string>
+    <string name="spacepro_photo_permission_denied">拍照需要相机权限。请在设置中允许，或改用手机发送照片。</string>
+    <string name="spacepro_photo_capture_failed">拍照失败，请重试。</string>
+    <string name="spacepro_photo_upload_offline">离线时无法发送照片。恢复在线后点“重试”。</string>
+    <string name="spacepro_photo_offline">未连接到 hub。恢复在线后再试一次。</string>
+    <string name="spacepro_photo_upload_too_large">照片太大，无法发送。</string>
+    <string name="spacepro_photo_upload_unsupported">需要先更新 hub 或电脑上的服务才能发送照片。</string>
+    <string name="spacepro_photo_upload_failed">照片发送失败。请重试，消息已保留。</string>
+    <string name="spacepro_photo_demo_unavailable">发送照片需要连接 hub。请先配对你的 hub 电脑。</string>
     <string name="spacepro_connect_computer">连接电脑</string>
     <string name="spacepro_computer_sessions">电脑会话</string>
     <string name="spacepro_all_sessions">所有会话</string>

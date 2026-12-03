@@ -22,6 +22,13 @@ func enableCoreTaskReads(t *testing.T, s *Service) {
 	setSettings(t, s, func(v *Settings) { v.TasksKernel = tasksKernelSetting{state: tasksKernelEnabled} })
 }
 
+func createLegacyTask(t *testing.T, e *todoEnv, title string) Todo {
+	t.Helper()
+	body, err := json.Marshal(map[string]string{"title": title, "item_type": db.ItemTypeTask})
+	mustDo(t, err)
+	return decodeTaskReply[struct{ Todo Todo }](t, e.must(http.MethodPost, "/api/v1/todos", string(body))).Todo
+}
+
 func TestCoreTaskReadsShareTheTodoLedger(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, _ *db.DB) {
 		clock := newFakeClock()
@@ -31,7 +38,7 @@ func TestCoreTaskReadsShareTheTodoLedger(t *testing.T) {
 		e.s.tview.mu.Lock()
 		e.s.tview.after = clock.After
 		e.s.tview.mu.Unlock()
-		old := e.create("Old finished task")
+		old := createLegacyTask(t, e, "Old finished task")
 		oldPath := "/api/v1/todos/" + old.ID
 		e.must(http.MethodPatch, oldPath, `{"done":true}`)
 		const listPath = "/api/v1/tasks?limit=1"
@@ -39,7 +46,7 @@ func TestCoreTaskReadsShareTheTodoLedger(t *testing.T) {
 			t.Fatalf("disabled task list: %d %s", w.Code, w.Body)
 		}
 		enableCoreTaskReads(t, e.s)
-		open := e.create("Current task")
+		open := createLegacyTask(t, e, "Current task")
 		legacyList := e.must(http.MethodGet, "/api/v1/todos?closed_limit=1", "")
 		var oldList todosList
 		if err := json.Unmarshal(legacyList.Body.Bytes(), &oldList); err != nil || oldList.Board == nil {
@@ -118,13 +125,13 @@ func TestCoreTaskReadsShareTheTodoLedger(t *testing.T) {
 func TestCoreTaskReadsFilterBeforePagination(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, database *db.DB) {
 		enableCoreTaskReads(t, e.s)
-		idle := e.create("Next task")
-		deferred := e.create("Decision that can wait")
-		quiet := e.create("Quiet decision")
+		idle := createLegacyTask(t, e, "Next task")
+		deferred := createLegacyTask(t, e, "Decision that can wait")
+		quiet := createLegacyTask(t, e, "Quiet decision")
 		e.must(http.MethodPut, "/api/v1/tasks/"+quiet.ID+"/quiet", `{"quiet":true}`)
-		finished := e.create("Finished task")
+		finished := createLegacyTask(t, e, "Finished task")
 		e.must(http.MethodPatch, "/api/v1/todos/"+finished.ID, `{"done":true}`)
-		recent := e.create("Recently finished task")
+		recent := createLegacyTask(t, e, "Recently finished task")
 		e.must(http.MethodPatch, "/api/v1/todos/"+recent.ID, `{"done":true}`)
 
 		now := e.s.todoViewNow()
@@ -234,9 +241,9 @@ func TestCoreTaskReadPhasesAndLegacyRollups(t *testing.T) {
 	parent := e.create("Prepare the release")
 	decision := createRequestAndPiece(t, e.s, "", "Choose a release date", "", parent.ID, nil)
 	verification := createRequestAndPiece(t, e.s, "", "Verify the package", "", parent.ID, nil)
-	supervisor := e.create("Review the release notes")
-	accepted := e.create("Publish the approved package")
-	cancelled := e.create("Publish another package")
+	supervisor := createLegacyTask(t, e, "Review the release notes")
+	accepted := createLegacyTask(t, e, "Publish the approved package")
+	cancelled := createLegacyTask(t, e, "Publish another package")
 	external := e.create("Run the external checks")
 	for _, review := range []struct{ id, state string }{
 		{decision.ID, reviewNeedsUser}, {verification.ID, reviewUserCheck}, {supervisor.ID, reviewPending},
@@ -419,8 +426,8 @@ func TestCoreTaskReadsUseTheStoredDetailAndLifecycle(t *testing.T) {
 
 func TestCoreTaskReadsGateWaitsWithLegacyViewDisabled(t *testing.T) {
 	e := newTodoEnv(t, todoTestDB(t))
-	prerequisite := e.create("Prepare the samples")
-	subject := e.create("Review the samples")
+	prerequisite := createLegacyTask(t, e, "Prepare the samples")
+	subject := createLegacyTask(t, e, "Review the samples")
 	gate, err := e.s.AddTodoBlocker(t.Context(), subject.ID, todoBlockerKindTodoDone, prerequisite.ID, "{}")
 	if err != nil || gate == nil {
 		t.Fatalf("add gate: %v, %v", gate, err)

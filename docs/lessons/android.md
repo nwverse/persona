@@ -1120,3 +1120,20 @@ buttons' `getUnclippedBoundsInRoot()`, in every style and with a one-button stat
 (`softWrap = false`), cut or not. Draw each language at each text size (`LocalDensity` with the font scale, not the configuration). To
 draw `main` for a side-by-side, run a shots test that does not name the new token in a worktree of `main`: the same file draws both
 sides, and `android_shots_diff.py` shows a phone's pictures identical and the difference on a wide one only inside the bar.
+
+## PICO Space Pro: engine classes are on the headset, optional hardware stays optional, and API 37 builds (#21529)
+
+- **PICO ECS code runs only on a headset.** The Spatial SDK jars (`com.pico.spatial:core` and `ui-foundation` 6.3.4) reference
+  engine bindings (`com.pico.spatial.foundation.extensions.*`) that no Maven artifact contains: PICO OS provides them at run time.
+  `Entity` and `SpatialViewContent` also check they are on the main thread. Keep what a scene should look like in a pure model
+  (`VoiceOrbVisuals`) that JVM tests pin, make the ECS glue (`VoiceOrbScene`) idempotent because `SpatialView`'s `update` runs on
+  every recomposition, and catch `ResourceLoadingException` from every resource factory with a flat fallback.
+- **compileSdk 37 with PICO Spatial BOM 6.3.4 builds**: `:spacepro` went from `compileSdk = 35` to 37 for
+  `androidx.appfunctions` 1.0.0 (its `AppFunctionManager` references API 37.0 classes, so 36 is not enough) and the PICO aars,
+  lint, unit tests and R8 were all fine; `minSdk`/`targetSdk` stay 35. The platform package is `android-37.0`.
+- **Optional hardware stays optional in the merged manifest.** Declare a feature you only use when present (such as
+  `android.hardware.camera.any` for `:spacepro`'s photos) with `android:required="false"` yourself instead of trusting the
+  dependencies to stay quiet: the `CAMERA` permission alone implies a camera, and any aar can add a `<uses-feature>`. Check the
+  result with `aapt2 dump badging` (`uses-feature-not-required`) and `build/outputs/logs/manifest-merger-*-report.txt`.
+- **`:spacepro` treats a dropped must-use result as a compile error** (`configureReturnValueChecks()`): a `runCatching { … }`
+  statement or `list.add(x)` at the end of a `Unit` lambda fails the build; write `val _ = …`.

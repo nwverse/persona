@@ -645,3 +645,26 @@ test("connect().shutdown() aborts queued pageCalls waiting behind initialize", a
   const mountReply = written.find((msg) => msg.id === "m1");
   expect(mountReply?.error?.message).toBe("page operation canceled");
 });
+
+test("inbox scopes", async () => {
+  const { call } = harness({
+    id: "example", version: "1.0.0",
+    inboxScopes: {
+      agents: {
+        list: () => ({ scopes: [{ id: "reviewer", name: "Reviewer", session: { machine_id: "m1", session_id: "s1" } }] }),
+        channels: ({ scope }) => ({ channels: [{ source: "example", id: scope }, { source: "mail" }] }),
+      },
+    },
+  });
+  await call("initialize", { protocol: 1, hub: { build: 0 }, granted: {} });
+  expect((await call("inbox_scope.list", { contribution: "agents" })).result).toEqual({
+    scopes: [{ id: "reviewer", name: "Reviewer", session: { machine_id: "m1", session_id: "s1" } }],
+  });
+  expect((await call("inbox_scope.channels", { contribution: "agents", scope: "reviewer" })).result).toEqual({
+    channels: [{ source: "example", id: "reviewer" }, { source: "mail" }],
+  });
+  for (const contribution of ["missing", "toString"]) {
+    expect((await call("inbox_scope.list", { contribution })).error.code).toBe("no_contribution");
+  }
+  expect((await call("inbox_scope.items", { contribution: "agents" })).error.code).toBe("unknown_method");
+});
