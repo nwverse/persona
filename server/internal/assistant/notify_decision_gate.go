@@ -304,7 +304,7 @@ func (s *Service) classifyNotifyAlert(ctx context.Context, machine, session, raw
 		}
 	}
 	// 1. Server-verified owner-subscribed scheduled or watch task (category 7).
-	if _, ok := s.ownerSubscribedScheduledTask(ctx, machine, session, now); ok {
+	if _, ok := s.ownerSubscribedScheduledTask(ctx, machine, session, now); ok || s.ownerSubscribedExternalWatch(ctx, machine, session, now) {
 		return notifyGateDecision{
 			GateClass:   assistantwire.PushGateSubscribed,
 			CardSource:  cardNotifyScheduled,

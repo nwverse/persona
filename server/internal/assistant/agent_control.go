@@ -1342,8 +1342,11 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		}
 		return "", err
 	}
+	// No observable wait or deadline: the supervisor is asked to own it. The ask goes to the supervisor only; the
+	// Progress row, the feed and the report line keep the Agent's own words.
+	signalText := text
 	if a.Wait == nil && !supervisorWait && (a.Kind == upReportBlocked || a.Kind == upReportDone && reportedWaitIntent(text)) {
-		text = prompts.RenderAgentWaitUnscheduled(prompts.AgentWaitUnscheduled{Lang: string(s.botLang(ctx)), Text: clip(text, 1700)})
+		signalText = prompts.RenderAgentWaitUnscheduled(prompts.AgentWaitUnscheduled{Lang: string(s.botLang(ctx)), Text: clip(text, 1700)})
 	}
 
 	receipt := ""
@@ -1388,13 +1391,13 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 			return answer + receipt, nil
 		}
 		prefix := answer // it goes as an urgent one: the answer says so first
-		res, err := s.reportNow(ctx, t, machine, session, a.Kind, text, evidence, step, steps, now, false)
+		res, err := s.reportNowSignal(ctx, t, machine, session, a.Kind, text, signalText, evidence, step, steps, now, false)
 		if err == nil {
 			s.clearSpawnedDone(machine, session)
 		}
 		return prefix + res + receipt, err
 	}
-	res, err := s.reportNow(ctx, t, machine, session, a.Kind, text, evidence, step, steps, now, immediate)
+	res, err := s.reportNowSignal(ctx, t, machine, session, a.Kind, text, signalText, evidence, step, steps, now, immediate)
 	if err == nil {
 		if a.Kind == upReportDone {
 			s.noteSpawnedDone(machine, session, now)
@@ -1488,6 +1491,12 @@ func (s *Service) isSpawnedSubagentWithActivePrimary(t Todo, machine, session st
 
 // reportNow sends a report to the supervisor of task t as a signal, and shows it in its conversation.
 func (s *Service) reportNow(ctx context.Context, t Todo, machine, session, kind, text string, evidence []string, step, steps int, now time.Time, immediate bool) (string, error) {
+	return s.reportNowSignal(ctx, t, machine, session, kind, text, text, evidence, step, steps, now, immediate)
+}
+
+// reportNowSignal is reportNow with the supervision signal's own text: signalText may add what only the supervisor
+// is asked to do (an unscheduled wait, agent_wait_unscheduled), while text is the Agent's report everywhere else.
+func (s *Service) reportNowSignal(ctx context.Context, t Todo, machine, session, kind, text, signalText string, evidence []string, step, steps int, now time.Time, immediate bool) (string, error) {
 	current, _ := s.todoNow(t.ID)
 	subagentDone := kind == upReportDone && s.isSpawnedSubagentWithActivePrimary(t, machine, session)
 	effectiveKind := kind
@@ -1500,7 +1509,7 @@ func (s *Service) reportNow(ctx context.Context, t Todo, machine, session, kind,
 	}
 	s.progressReported(machine, session, len(evidence), step, now) // evidence or a later step is progress (supervise_progress.go)
 	g := superviseSignal{Todo: t.ID, Kind: sigReport, Key: now.UTC().Format(time.RFC3339Nano), At: now, Machine: machine,
-		Session: session, Report: effectiveKind, Detail: text, Evidence: evidence, Step: step, Steps: steps, SourcePermission: devicewire.SourcePermissionFrom(ctx)}
+		Session: session, Report: effectiveKind, Detail: signalText, Evidence: evidence, Step: step, Steps: steps, SourcePermission: devicewire.SourcePermissionFrom(ctx)}
 	if !immediate && effectiveKind != upReportProgress && s.reportsMidTurn(ctx, machine, session) {
 		g.NotBefore = now.Add(reportStopHold) // it waits for its Agent's stop, to go out with it (releaseReportsLocked)
 	}

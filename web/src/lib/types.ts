@@ -1137,6 +1137,9 @@ export interface Interaction {
   id: string;
   can_queue_answer?: boolean;
   answer_delivery?: "queued" | "unconfirmed" | "input_draft" | "dialog_open";
+  answer_queued_at?: string;
+  answer_wait_reason?: string;
+  can_interrupt_answer?: boolean;
   /** Authoritative interaction for a display-only copy; aggregates count only cards without this field. */
   mirror_of?: string;
   /** The manager it belongs to (docs/protocol/protocol.md "Per-manager routing"); none: the default one. */

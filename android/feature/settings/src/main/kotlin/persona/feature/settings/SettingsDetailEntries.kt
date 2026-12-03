@@ -72,6 +72,8 @@ fun EntryProviderScope<NavKey>.settingsDetailEntries(navigator: Navigator, servi
             onSubscriptions = { navigator.navigate(subscriptionsRoute(subscriptionsTitle, connector = route.connectorId)) })
     }
     entry<ExtensionUiRoute> { route ->
+        val groups by (services.hubs?.groups ?: remember { kotlinx.coroutines.flow.MutableStateFlow(emptyList()) }).collectAsState()
+        val groupKey = if (groups.isNotEmpty()) groups.firstOrNull { it.selected }?.namespace else persona.core.designsystem.LocalManagerGroup.current
         ExtensionUiPage(services.extensions.takeUnless { demo }, route.extensionId, route.uiId, route.title, onBack = navigator::back,
             initialState = route.state, depth = route.depth,
             shown = LocalExtensionPageVisible.current && (persona.core.navigation.LocalDetailKey.current == null || persona.core.navigation.LocalDetailKey.current == route),
@@ -80,7 +82,15 @@ fun EntryProviderScope<NavKey>.settingsDetailEntries(navigator: Navigator, servi
             onSettings = { id, owner -> navigator.navigate(ExtensionRoute(id, manager = owner)) },
             onAsk = if (route.extensionId == persona.core.contracts.api.SUBSCRIPTIONS_UI) askPersona?.let { ask -> { text -> ask(navigator, text) } } else null,
             onCompose = composePersona?.let { compose -> { text, owner -> compose(navigator, text, owner) } },
-            onConversation = { machine, session -> navigator.navigate(persona.core.navigation.ChatRoute(machine, session)) })
+            onConversation = { machine, session ->
+                val targetMachine = if (!groupKey.isNullOrEmpty() && persona.core.contracts.GroupKeys.namespaceOf(machine) == null) {
+                    persona.core.contracts.GroupKeys.machine(machine, groupKey)
+                } else {
+                    machine
+                }
+                navigator.navigate(persona.core.navigation.ChatRoute(targetMachine, session))
+            },
+            onOpenTask = { id -> navigator.navigate(persona.core.navigation.TodoDetailRoute(id)) })
     }
     // The market of the current assistant's Extensions (docs/assistant/managers.md "Clients"): what it installs is that one's.
     entry<ExtensionMarketRoute> {

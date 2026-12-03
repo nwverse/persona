@@ -2774,8 +2774,10 @@ selected or typed answer is resolved only after delivery and its outcome are con
 returns the existing delivery error and informs the supervising conversation. It must not silently replace the card
 or automatically resend an uncertain answer. This reuses the pending-card and send-error patterns (#18151).
 
-A terminal Codex question shows **The answer is queued** in the existing pending-card status line while the Agent
-is busy. Its choices are disabled while delivery is pending. A confirmed answer closes the card, and an unconfirmed
+A terminal Codex question remains answerable during a running turn. When its native queued-question pane can be
+identified safely, the answer is delivered there without stopping the turn (#19397). Otherwise it shows **The answer
+is queued** in the existing pending-card status line until idle delivery is safe. Choices are disabled only after an
+answer has been accepted and delivery is pending. A confirmed answer closes the card, and an unconfirmed
 answer keeps the question visible for checking in the terminal. If the question or Agent goes away before delivery,
 the app explains why the answer could not be delivered.
 
@@ -3659,7 +3661,7 @@ done, not applicable, or deviated (with the reason). It is short on purpose. The
 - [ ] Checkable: each item above marked done carries its evidence (screenshot, test name, command output) in the PR (principle 6).
 - [ ] Fast, local-first and stateful: local Sending is immediate, hub receipt shows Processing, failure recovers; before/after feedback and execution timings are separate (principle 7).
 - [ ] Other platforms: done / issue #N / not applicable (reason)
-- [ ] Parity list row updated
+- [ ] Cross-client tracking updated (`spec/cross-client-tracking.yaml` + regenerated `docs/cross-client-tracking.md`), or `n/a` for UI-only or single-client changes
 
 **Rules**
 
@@ -5548,6 +5550,14 @@ by default without any user-facing Labs toggle (Principles 1, 2, 3, 4, 6, and 7;
     `spec/fixtures/rewind-edit/eligibility.json` and `spec/fixtures/rewind-edit/branch_view.json`.
   - On Web, the inline edit bubble, branch history viewer, and new localization strings load lazily off the first screen
     so `FIRST_SCREEN_BUDGET` adds zero bytes.
+
+### Waiting answer recovery (#19397)
+
+Audience: people answering an Agent's question in Web. An accepted but undelivered answer keeps its card and answer
+controls disabled, preserving the first accepted answer. The status uses the manager's wait reason and accepted-at
+time to show the cause and elapsed seconds. The localized **Interrupt and deliver** button sits outside the disabled
+answer controls only when the manager advertises that action. One click disables the button while its existing
+worker handles it; it does not resubmit the answer. Unconfirmed delivery offers no automatic resend or interrupt.
 
 ## Delivery PR association feedback (#19603)
 

@@ -150,14 +150,22 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 		ix.AlwaysHonored = &yes
 	}
 	confirmEach := connector.ConfirmsEach(ctx)
+	moveSummary := ""
+	if moveCall != nil {
+		moveSummary = moveCall.summary
+	}
+	deniedText := "The user declined " + name + "."
+	unansweredText := prompts.RenderOutboundUnanswered(prompts.OutboundUnanswered{Outcome: proto.OutcomeUnanswered, Nothing: name + " did not run"})
+	durable := buildConnectorDurable(by, name, prep, class, confirmEach, privacyReview, canFollow, summary, moveSummary, ix, deniedText, unansweredText)
 	var (
 		applyMu     sync.Mutex
 		applyResult *proto.ToolResult
 		appliedOK   bool
 	)
 	op := approval.Operation{
-		Denied:     "The user declined " + name + ".",
-		Unanswered: prompts.RenderOutboundUnanswered(prompts.OutboundUnanswered{Outcome: proto.OutcomeUnanswered, Nothing: name + " did not run"}),
+		Denied:     deniedText,
+		Unanswered: unansweredText,
+		Durable:    durable,
 		Discard: func(_ context.Context, _ string) {
 			prep.Discard()
 		},

@@ -3,34 +3,11 @@
 // through the generic configuration form, as the terminal renderer's module (lib/labs-terminal.ts) does.
 import { t } from "../i18n";
 import { checkUpdate, CONFIGURATION_VERSION, ConfigurationError, type ConfigurationDocument, type ConfigurationSource, type ConfigurationUpdate } from "./configuration/contract";
+import { sidebarKeepPlace, subscribeSidebarKeepPlace, writeSidebarKeepPlace } from "./labs";
 
-export const SIDEBAR_KEEP_PLACE_KEY = "persona.labs.sidebar_keep_place";
+export { SIDEBAR_KEEP_PLACE_KEY, sidebarKeepPlace } from "./labs";
 export const SIDEBAR_KEEP_PLACE_ID = "sidebar-keep-place";
 const FIELD = "keep_place";
-
-const listeners = new Set<() => void>();
-
-/** Whether the lab is on in this browser; an unreadable store reads as off. */
-export function sidebarKeepPlace(): boolean {
-  try {
-    return localStorage.getItem(SIDEBAR_KEEP_PLACE_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
-function write(on: boolean): boolean {
-  const raw = on ? "1" : null;
-  try {
-    if (raw === null) localStorage.removeItem(SIDEBAR_KEEP_PLACE_KEY);
-    else localStorage.setItem(SIDEBAR_KEEP_PLACE_KEY, raw);
-    if (localStorage.getItem(SIDEBAR_KEEP_PLACE_KEY) !== raw) return false;
-  } catch {
-    return false;
-  }
-  listeners.forEach((l) => l());
-  return true;
-}
 
 function document_(): ConfigurationDocument {
   return {
@@ -59,19 +36,9 @@ export function sidebarKeepPlaceLabsSource(): ConfigurationSource {
       const refused = checkUpdate(document_(), u);
       if (refused) throw refused;
       const next = u.reset?.includes(FIELD) ? false : u.changes?.[FIELD] === true;
-      if (!write(next)) throw new ConfigurationError("storage_failed", t("settings-labs.save_failed"));
+      if (!writeSidebarKeepPlace(next)) throw new ConfigurationError("storage_failed", t("settings-labs.save_failed"));
       return document_();
     },
-    subscribe: (l) => {
-      listeners.add(l);
-      const storage = (e: StorageEvent) => {
-        if (e.key === null || e.key === SIDEBAR_KEEP_PLACE_KEY) l();
-      };
-      window.addEventListener("storage", storage);
-      return () => {
-        listeners.delete(l);
-        window.removeEventListener("storage", storage);
-      };
-    },
+    subscribe: subscribeSidebarKeepPlace,
   };
 }

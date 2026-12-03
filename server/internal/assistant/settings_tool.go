@@ -1088,10 +1088,14 @@ func (s *Service) ownSettingActionExact(ctx context.Context, call ToolCall, o ow
 		Kind: proto.IxPermission, ToolName: toolName, Summary: cardSummary + settingCardContextText(ctx, l, title, o.Key, class, sensitive),
 		ToolInput: shown, SessionTitle: "Persona",
 		DecisionClass: class, CreatedAt: now, ExpiresAt: now.Add(settingCardWait)}
+	replacement := call.MachineID + "\x00" + call.SessionID + "\x00setting\x00" + o.Key
+	deniedText := "The user declined the change: nothing changed."
+	unansweredText := prompts.RenderSettingUnanswered()
 	op := approvalops.Operation{
-		Replacement: call.MachineID + "\x00" + call.SessionID + "\x00setting\x00" + o.Key,
-		Denied:      "The user declined the change: nothing changed.",
-		Unanswered:  prompts.RenderSettingUnanswered(),
+		Replacement: replacement,
+		Denied:      deniedText,
+		Unanswered:  unansweredText,
+		Durable:     s.buildAssistantSettingDurable(call, toolName, action, o.Key, value, l, proposal, expectedDigest, sensitive, change.applyChecksProposal, card, replacement, deniedText, unansweredText),
 		Apply: func(ctx context.Context, _ proto.Resolution) (string, error) {
 			if change.applyChecksProposal {
 				// This apply already re-reads and compares the approved revision

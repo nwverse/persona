@@ -209,6 +209,7 @@ type Service struct {
 	storeApprovals storeApprovals
 	ownerWaits     ownerActionWaits
 	routineChecks  routineCheckApprovalBook
+	preparedExec   preparedExecutorBook
 
 	hubMu       sync.Mutex
 	hub         Hub

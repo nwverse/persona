@@ -26,6 +26,8 @@ import persona.core.designsystem.LocalizedFormats
 import persona.core.designsystem.Tone
 import persona.core.designsystem.UiText
 import persona.core.designsystem.failureReasonText
+import persona.core.domain.views.AssistantOpen
+import persona.core.domain.views.AssistantOpenTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -47,6 +49,9 @@ import org.intellij.markdown.parser.MarkdownParser
 
 // An extension's declarative UI (docs/extensions/extensions.md "Declarative UI"): drawing a view, its fields' values, its buttons. The
 // renderer is in ExtensionViewContent.kt; the pages that hold one are in ExtensionUiScreen.kt.
+
+/** Whether [ExtensionViewAction] triggers a server callback, a pushed page, or a validated local open target. */
+internal fun ExtensionViewAction.hasTarget(): Boolean = id.isNotEmpty() || push != null || !open.isNullOrEmpty()
 
 internal object ExtensionViewText {
     /** The four tones an extension may give, as the app's role colours; anything else is neutral. */
@@ -168,6 +173,25 @@ internal object ExtensionViewText {
         return parts[0] to parts[2]
     }
 
+    /**
+     * A validated internal target an extension page's `action.open` may navigate to (#14617):
+     * `persona://session/<machine>/<session>` or `persona://task/<id>` (and the legacy scheme alias),
+     * reusing [AssistantOpen.target] and matching `sdk/go/wire/assistantview.go:CheckExtensionOpen`.
+     */
+    fun openTarget(url: String?): AssistantOpenTarget? {
+        val raw = url?.takeIf { it.isNotEmpty() } ?: return null
+        if ('?' in raw || '#' in raw) return null
+        val schemeEnd = raw.indexOf("://")
+        val normalized = if (schemeEnd > 0) raw.substring(0, schemeEnd).lowercase() + raw.substring(schemeEnd) else raw
+        return when (val parsed = AssistantOpen.target(normalized)) {
+            is AssistantOpenTarget.Session -> parsed.takeUnless {
+                it.machine == "." || it.machine == ".." || it.session == "." || it.session == ".."
+            }
+            is AssistantOpenTarget.Task -> parsed.takeUnless { it.id == "." || it.id == ".." }
+            else -> null
+        }
+    }
+
     /** Which `open_url` a button may bring back: https, this page's own settings, and the reserved pages' links. */
     fun opens(extension: String, url: String?): Boolean =
         isHttps(url) || settings(extension, url) != null || askFrom(extension, url) != null || composeFrom(extension, url) != null ||
@@ -266,7 +290,7 @@ internal object ExtensionViewText {
 
     /** A row's or tile's extra actions (UI version 6) that can be sent, at most four. */
     fun rowActions(actions: List<persona.core.contracts.api.ExtensionRowAction>?): List<persona.core.contracts.api.ExtensionRowAction> =
-        actions.orEmpty().filter { it.title.isNotBlank() && (it.action.id.isNotEmpty() || it.action.push != null) }.take(4)
+        actions.orEmpty().filter { it.title.isNotBlank() && it.action.hasTarget() }.take(4)
 
     /** A date field's value read (`YYYY-MM-DD`). */
     fun date(value: String?): java.time.LocalDate? = runCatching { java.time.LocalDate.parse(value?.take(10) ?: return null) }.getOrNull()
@@ -314,7 +338,7 @@ internal object ExtensionViewText {
         "markdown" -> !item.text.isNullOrBlank()
         "table" -> !item.columns.isNullOrEmpty()
         "empty" -> !item.title.isNullOrBlank()
-        "button" -> item.action?.id?.isNotEmpty() == true
+        "button" -> item.action?.hasTarget() == true
         "link" -> isHttps(item.url)
         "field" -> !item.name.isNullOrEmpty() && item.kind in FieldKinds
         "chart" -> chart(item) != null
@@ -976,6 +1000,7 @@ internal data class ExtensionActionOutcome(
     val error: ExtensionFailure? = null,
     val push: ExtensionViewPush? = null,
     val pop: Boolean = false,
+    val openTarget: AssistantOpenTarget? = null,
 )
 
 /**
@@ -1203,6 +1228,13 @@ internal class ExtensionViewModel(
      * submits. A new view replaces the page; nothing back draws it again.
      */
     suspend fun press(action: ExtensionViewAction, values: Map<String, String>? = null): ExtensionActionOutcome {
+        // A full extension page may open a validated Persona session or to-do locally without calling ui.action (#14617).
+        val open = action.open?.takeIf { it.isNotEmpty() }
+        if (open != null) {
+            val target = ExtensionViewText.openTarget(open)
+                ?: return ExtensionActionOutcome(error = ExtensionFailure(R.string.settings_ext_action_failed, UiText.Res(R.string.settings_card_bad_link)))
+            return ExtensionActionOutcome(openTarget = target)
+        }
         // A push is not sent: the page draws the extension's page on top (UI version 3).
         action.push?.let { return ExtensionActionOutcome(push = it) }
         if (state.value.busy || action.id.isEmpty()) return ExtensionActionOutcome()
