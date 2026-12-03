@@ -24,9 +24,10 @@ struct CapsuleFilterBar<Trailing: View>: View {
     var scrollID = "agents.filters.scroll"
     var itemIDPrefix = "agents.filter."
     /// The strip scrolls the chosen item into sight whenever the choice changes, by a tap or by the page (a search
-    /// showing All, a landing), and when it appears; by the least it can, so the first items stay in sight as far as
-    /// they fit, and clear of the edge's fade (the Inbox's section bar, #9053). Off: a tap centres its item, as the
-    /// Agents filters do.
+    /// showing All, a landing), when it appears, and when the items change (counts arriving widen the chips and can push
+    /// the chosen one out, #21821); by the least it can, so the first items stay in sight as far as they fit, and clear
+    /// of the edge's fade, whose outermost points draw nothing (the Inbox's section bar, #9053). Off: a tap centres its
+    /// item, as the Agents filters do.
     var revealsSelection = false
     /// The hairline and the trailing menu; off while the menu has nothing to offer (the Inbox's grouping under In
     /// Progress and Done, #9053).
@@ -65,11 +66,14 @@ struct CapsuleFilterBar<Trailing: View>: View {
                 .frame(minHeight: Theme.Size.tapTarget)
                 .accessibilityIdentifier(scrollID)
                 // The trailing edge fades while more lies past it, the leading edge once the strip has left its start.
-                .edgeFade()
+                .edgeFade(clear: revealsSelection ? Theme.Space.sm : 0)
                 .modifier(CapsuleStripScroll(on: revealsSelection, position: $position, geometry: geometry))
                 .onAppear { if revealsSelection { reveal(selection, animated: false) } }
                 .onChange(of: selection) { _, chosen in
                     if revealsSelection { reveal(chosen, animated: true) }
+                }
+                .onChange(of: items.map { "\($0.id) \($0.count ?? -1)" }) {
+                    if revealsSelection { reveal(selection, animated: false) }
                 }
             }
             if showsTrailing {
