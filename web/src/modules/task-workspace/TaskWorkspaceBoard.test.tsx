@@ -6,9 +6,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearTaskCache, taskID, taskManagerID, type TaskDetailsResponse, type TaskSummary } from "../../features/tasks";
 import { MANAGER_HEADER } from "../../lib/manager-choice";
 import { reset } from "../../lib/store";
-import { clearWorkspaceCache } from "./api";
+import { clearWorkspaceCache, fetchWorkspaceBoard } from "./api";
 import { TaskWorkspaceBoard } from "./TaskWorkspaceBoard";
 import { TaskWorkspaceDetailContext } from "./TaskWorkspaceDetailContext";
+import { buildSectionTaskTree } from "./workspace-tree";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -84,7 +85,7 @@ const FULL_BOARD = {
       key: "in_progress",
       total_count: 1,
       visible_count: 1,
-      entries: [{ todo_id: "todo_verify", parent_title: "Prepare release" }],
+      entries: [{ todo_id: "todo_verify", parent_title: "Prepare release", part_of: "todo_release" }],
     },
     {
       key: "done",
@@ -164,7 +165,7 @@ afterEach(() => {
 });
 
 describe("TaskWorkspaceBoard", () => {
-  it("renders status buckets, filters by direction/repository/stale with X-Persona-Manager, and opens tasks on click", async () => {
+  it("requests include_open_children=true by default, renders v2 direction tree with indented parent/child expansion, bottom folded history, and filter popover", async () => {
     const boardRequests: { search: string; manager: string | null }[] = [];
     vi.stubGlobal(
       "fetch",
@@ -202,6 +203,9 @@ describe("TaskWorkspaceBoard", () => {
             catalog_revision: 1,
           });
         }
+        if (url.pathname === "/api/v1/modules/task-workspace/write-conflicts") {
+          return json({ conflicts: [] });
+        }
         return json({});
       }),
     );
@@ -226,46 +230,264 @@ describe("TaskWorkspaceBoard", () => {
     );
     await flush();
 
-    // Initial unfiltered board request carries X-Persona-Manager
-    expect(boardRequests[0]).toEqual({ search: "", manager: "team-mgr" });
-    expect(host.querySelector('[data-tw-bucket="needs_you"]')).not.toBeNull();
-    expect(host.querySelector('[data-tw-bucket="in_progress"]')).not.toBeNull();
-    // Closed bucket is collapsed by default
-    expect(host.querySelector('[data-tw-task="todo_closed"]')).toBeNull();
-    // Expand done bucket
-    act(() => host.querySelector<HTMLButtonElement>('[data-tw-bucket="done"] .tw-bucket-header')!.click());
+    // 1. Default unfiltered board request carries include_open_children=true & X-Persona-Manager
+    expect(boardRequests[0]).toEqual({ search: "?include_open_children=true", manager: "team-mgr" });
+
+    // 2. Default grouping is "direction": renders Release direction with indented active child under parent
+    const dirSection = host.querySelector('[data-testid="tw-direction-section"][data-direction-id="dir_release"]')!;
+    expect(dirSection).not.toBeNull();
+    expect(dirSection.querySelector('[data-testid="tw-direction-open-count"]')?.textContent).toBe("2");
+    expect(dirSection.querySelector('[data-testid="tw-direction-done-count"]')?.textContent).toContain("1");
+    expect(dirSection.querySelector('[data-testid="tw-tree-children"][data-parent-id="todo_release"]')).not.toBeNull();
+    expect(
+      dirSection.querySelector('[data-testid="tw-tree-children"][data-parent-id="todo_release"] [data-tw-task="todo_verify"]'),
+    ).not.toBeNull();
+    // Parent progress badge shows compact done/total (no dead "+N folded" pill)
+    expect(dirSection.querySelector('[data-tw-task="todo_release"] [data-testid="tw-child-progress"]')?.textContent).toBe("1/2");
+
+    // Collapsing & re-expanding parent subtasks in place without selecting the parent
+    const parentToggle = dirSection.querySelector<HTMLButtonElement>('[data-testid="tw-parent-toggle"][data-parent-id="todo_release"]')!;
+    expect(parentToggle.getAttribute("aria-expanded")).toBe("true");
+    act(() => parentToggle.click());
     await flush();
+    expect(parentToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(dirSection.querySelector('[data-tw-task="todo_verify"]')).toBeNull();
+    expect(onSelectTask).not.toHaveBeenCalled();
+
+    act(() => parentToggle.click());
+    await flush();
+    expect(dirSection.querySelector('[data-tw-task="todo_verify"]')).not.toBeNull();
+
+    // Clicking an indented active subtask opens it in TaskDetailView
+    act(() => host.querySelector<HTMLButtonElement>('[data-tw-task="todo_verify"] .tw-task-row-hit')!.click());
+    expect(onSelectTask).toHaveBeenCalledWith("todo_verify", "team-mgr");
+
+    // 3. Closed tasks are folded at the bottom by default; clicking ✓ Done N expands Completed fold
+    expect(host.querySelector('[data-tw-task="todo_closed"]')).toBeNull();
+    expect(host.querySelector('[data-testid="tw-done-fold"]')?.getAttribute("aria-expanded")).toBe("false");
+    act(() => dirSection.querySelector<HTMLButtonElement>('[data-testid="tw-direction-done-count"]')!.click());
+    await flush();
+    expect(host.querySelector('[data-testid="tw-done-fold"]')?.getAttribute("aria-expanded")).toBe("true");
     expect(host.querySelector('[data-tw-task="todo_closed"]')).not.toBeNull();
 
-    // Click a task card to open Core TaskDetailView
-    act(() => host.querySelector<HTMLButtonElement>('[data-tw-task="todo_release"]')!.click());
-    expect(onSelectTask).toHaveBeenCalledWith("todo_release", "team-mgr");
-
-    // Filter by direction
-    act(() => setSelectValue(host.querySelector<HTMLSelectElement>('[data-testid="tw-filter-direction"]')!, "dir_release"));
+    // 4. Compact filter popover handles repository, stale, stale_hours, and reset
+    expect(host.querySelector('[data-testid="tw-filter-popover"]')).toBeNull();
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-filter-trigger"]')!.click());
     await flush();
-    expect(boardRequests.at(-1)?.search).toBe("?direction=dir_release");
+    expect(host.querySelector('[data-testid="tw-filter-popover"]')).not.toBeNull();
 
-    // Filter by repository
     act(() => setSelectValue(host.querySelector<HTMLSelectElement>('[data-testid="tw-filter-repository"]')!, "repo_api"));
     await flush();
-    expect(boardRequests.at(-1)?.search).toBe("?direction=dir_release&repository=repo_api");
+    expect(boardRequests.at(-1)?.search).toBe("?repository=repo_api&include_open_children=true");
     expect(host.querySelector('[data-tw-task="todo_verify"]')).not.toBeNull();
     expect(host.querySelector('[data-tw-task="todo_release"]')).toBeNull();
+    expect(host.querySelector('[data-testid="tw-active-repo-chip"]')).not.toBeNull();
 
-    // Toggle stale filter & change stale_hours
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-filter-stale"]')!.click());
     await flush();
-    expect(boardRequests.at(-1)?.search).toBe("?direction=dir_release&repository=repo_api&stale=true&stale_hours=72");
+    expect(boardRequests.at(-1)?.search).toBe("?repository=repo_api&include_open_children=true&stale=true&stale_hours=72");
 
     act(() => setInputValue(host.querySelector<HTMLInputElement>('[data-testid="tw-stale-hours"]')!, "24"));
     await flush();
-    expect(boardRequests.at(-1)?.search).toBe("?direction=dir_release&repository=repo_api&stale=true&stale_hours=24");
+    expect(boardRequests.at(-1)?.search).toBe("?repository=repo_api&include_open_children=true&stale=true&stale_hours=24");
 
-    // Reset filters restores unfiltered board
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-filter-reset"]')!.click());
     await flush();
-    expect(boardRequests.at(-1)?.search).toBe("");
+    expect(boardRequests.at(-1)?.search).toBe("?include_open_children=true");
+    expect(host.querySelector('[data-testid="tw-active-filters"]')).toBeNull();
+  });
+
+  it("supports grouping switch (Direction / Status / Project), Uncategorized at bottom, search with ancestor context, zero-noise All workspace entry, and cancelled fold (P4-14c)", async () => {
+    const RICH_TASKS: TaskSummary[] = [
+      { id: taskID("t_parent"), manager: taskManagerID("team-mgr"), title: "Design System Audit" as never, phase: "working", updated_at: "2026-12-01T10:00:00Z" },
+      { id: taskID("t_child"), manager: taskManagerID("team-mgr"), title: "Fix dark contrast tokens" as never, phase: "working", updated_at: "2026-12-01T11:00:00Z" },
+      { id: taskID("t_uncat"), manager: taskManagerID("team-mgr"), title: "Triage miscellaneous note" as never, phase: "idle", updated_at: "2026-12-01T09:00:00Z" },
+      { id: taskID("t_done"), manager: taskManagerID("team-mgr"), title: "Ship icon audit" as never, phase: "done", updated_at: "2026-11-29T10:00:00Z" },
+      { id: taskID("t_cancel"), manager: taskManagerID("team-mgr"), title: "Legacy prototype" as never, phase: "cancelled", updated_at: "2026-11-28T10:00:00Z" },
+    ];
+
+    const ZERO_NOISE_BOARD = {
+      status_groups: [
+        {
+          key: "in_progress",
+          total_count: 2,
+          visible_count: 2,
+          entries: [
+            { todo_id: "t_parent", child_summary: { total: 3, open: 1, needs_you: 0, working: 1, done: 2 } },
+            { todo_id: "t_child", part_of: "t_parent", parent_title: "Design System Audit" },
+          ],
+        },
+        { key: "todo", total_count: 1, visible_count: 1, entries: [{ todo_id: "t_uncat" }] },
+        { key: "done", total_count: 2, visible_count: 1, entries: [{ todo_id: "t_done" }] },
+        { key: "cancelled", total_count: 1, visible_count: 1, entries: [{ todo_id: "t_cancel" }] },
+      ],
+      direction_groups: [
+        {
+          direction_id: "",
+          label: "",
+          counts: { needs_you: 0, in_progress: 0, pending_review: 0, waiting: 0, done: 0, total: 1 },
+          todo_ids: ["t_uncat"],
+        },
+        {
+          direction_id: "dir_ui",
+          label: "Design System",
+          counts: { needs_you: 0, in_progress: 2, pending_review: 0, waiting: 0, done: 2, total: 5 },
+          todo_ids: ["t_parent", "t_child", "t_done", "t_cancel"],
+        },
+      ],
+      project_groups: [
+        {
+          key: "dir_ui::repo_web",
+          direction_id: "dir_ui",
+          label: "Web Client",
+          repositories: [{ repo_id: "repo_web", label: "example/web" }],
+          todo_ids: ["t_parent", "t_child"],
+          counts: { total: 2, open: 2, needs_you: 0 },
+        },
+      ],
+      pending_decisions: [],
+      sidebar_tree: [],
+      counts: {
+        needs_you: 0,
+        can_wait: 0,
+        in_progress: 2,
+        pending_review: 0,
+        waiting: 0,
+        todo: 1,
+        someday: 0,
+        done: 2,
+        cancelled: 1,
+        open_total: 3,
+      },
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = new URL(input, "http://hub.example.com");
+        if (url.pathname === "/api/v1/modules/task-workspace/board") return json(ZERO_NOISE_BOARD);
+        if (url.pathname === "/api/v1/modules/task-workspace/directions") {
+          return json({ directions: [{ id: "dir_ui", name: "Design System" }] });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/repositories") return json({ repositories: [] });
+        if (url.pathname === "/api/v1/modules/task-workspace/write-conflicts") return json({ conflicts: [] });
+        return json({});
+      }),
+    );
+
+    act(() =>
+      root.render(
+        <TaskWorkspaceBoard
+          manager="team-mgr"
+          detailManager="team-mgr"
+          tasks={RICH_TASKS}
+          canWrite
+          narrow={false}
+          refreshTick={0}
+          onSelectTask={vi.fn()}
+          onSwitchToBasic={vi.fn()}
+          onRefresh={vi.fn()}
+          detailPane={<div data-testid="detail-slot" />}
+        />,
+      ),
+    );
+    await flush();
+
+    // 1. Zero visual noise when decisions === 0 and conflicts === 0
+    expect(host.querySelector('[data-testid="tw-all-decisions-badge"]')).toBeNull();
+    expect(host.querySelector('[data-testid="tw-all-conflicts-badge"]')).toBeNull();
+
+    // 2. Uncategorized direction is ALWAYS placed at the bottom (after named directions)
+    const dirSections = [...host.querySelectorAll('[data-testid="tw-direction-section"]')];
+    expect(dirSections.map((el) => el.getAttribute("data-uncategorized"))).toEqual(["false", "true"]);
+
+    // 3. Cancelled fold sits at the bottom and starts collapsed; expanding reveals cancelled task
+    expect(host.querySelector('[data-tw-task="t_cancel"]')).toBeNull();
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-cancelled-fold"]')!.click());
+    await flush();
+    expect(host.querySelector('[data-tw-task="t_cancel"]')).not.toBeNull();
+
+    // 4. Search preserves parent ancestor when child matches
+    const searchInput = host.querySelector<HTMLInputElement>('[data-testid="tw-toolbar"] input')!;
+    act(() => setInputValue(searchInput, "contrast"));
+    await flush();
+    expect(host.querySelector('[data-tw-task="t_parent"]')).not.toBeNull();
+    expect(host.querySelector('[data-tw-task="t_child"]')).not.toBeNull();
+    expect(host.querySelector('[data-tw-task="t_uncat"]')).toBeNull();
+    act(() => setInputValue(searchInput, ""));
+    await flush();
+
+    // 5. Switch grouping to Status -> open status buckets appear; closed stay in bottom history fold
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-grouping-trigger"]')!.click());
+    await flush();
+    const statusMenuItem = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')].find((el) =>
+      el.textContent?.includes("Status") || el.textContent?.includes("状态"),
+    )!;
+    expect(statusMenuItem).not.toBeNull();
+    act(() => statusMenuItem.click());
+    await flush();
+    expect(host.querySelector('[data-tw-bucket="in_progress"]')).not.toBeNull();
+    expect(host.querySelector('[data-tw-bucket="todo"]')).not.toBeNull();
+    expect(host.querySelector('[data-tw-bucket="done"]')).toBeNull();
+
+    // 6. Switch grouping to Project -> project sections render with in-place parent/child tree
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-grouping-trigger"]')!.click());
+    await flush();
+    const projectMenuItem = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')].find((el) =>
+      el.textContent?.includes("Project") || el.textContent?.includes("项目"),
+    )!;
+    act(() => projectMenuItem.click());
+    await flush();
+    expect(host.querySelector('[data-testid="tw-project-section"][data-project-key="dir_ui::repo_web"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="tw-tree-children"][data-parent-id="t_parent"]')).not.toBeNull();
+  });
+
+  it("allows fetchWorkspaceBoard to opt out of include_open_children and guards buildSectionTaskTree against cycles", async () => {
+    const urls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        urls.push(new URL(input, "http://hub.example.com").search);
+        return json(FULL_BOARD);
+      }),
+    );
+
+    await fetchWorkspaceBoard({ manager: "team-mgr" });
+    await fetchWorkspaceBoard({ manager: "team-mgr", includeOpenChildren: false });
+    expect(urls).toEqual(["?include_open_children=true", ""]);
+
+    // Cycle safety in buildSectionTaskTree: neither task disappears
+    const tree = buildSectionTaskTree([
+      {
+        id: "a",
+        bucket: "in_progress",
+        isClosed: false,
+        entry: { todo_id: "a" as never, part_of: "b" as never },
+        title: "A",
+        waitReason: "",
+        hasPendingDecision: false,
+        repos: [],
+      },
+      {
+        id: "b",
+        bucket: "in_progress",
+        isClosed: false,
+        entry: { todo_id: "b" as never, part_of: "a" as never },
+        title: "B",
+        waitReason: "",
+        hasPendingDecision: false,
+        repos: [],
+      },
+    ]);
+    const collectedIds: string[] = [];
+    const walk = (nodes: typeof tree) => {
+      for (const n of nodes) {
+        collectedIds.push(n.task.id);
+        walk(n.children);
+      }
+    };
+    walk(tree);
+    expect(collectedIds.sort()).toEqual(["a", "b"]);
   });
 
   it("degrades gracefully on 404 (module unavailable) and 503 (manager offline) with flat-list fallback", async () => {
@@ -678,16 +900,29 @@ describe("TaskWorkspaceDetailContext", () => {
     expect(leftPane.querySelector('[data-testid="tw-cockpit-bar"]')).toBeNull();
     expect(rightCanvas.querySelector('[data-testid="tw-cockpit-bar"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="detail-slot"]')).toBeNull();
-    // Global counts show 2 pending decisions and 2 write conflicts
+    // Global counts show 2 pending decisions and 2 write conflicts — AND light up restrained badges beside "All workspace"
     expect(host.querySelector('[data-testid="tw-tab-decisions-count"]')?.textContent).toBe("2");
     expect(host.querySelector('[data-testid="tw-tab-conflicts-count"]')?.textContent).toBe("2");
+    expect(host.querySelector('[data-testid="tw-all-decisions-badge"]')?.textContent).toContain("2");
+    expect(host.querySelector('[data-testid="tw-all-conflicts-badge"]')?.textContent).toContain("2");
 
-    // 2. Click Direction scope "Release" -> canvas switches to direction scope and filters ALL tabs automatically!
+    // 2. Click Direction row title "Release" -> canvas switches to direction scope and filters ALL tabs automatically,
+    //    while keeping BOTH directions visible in the left direction tree!
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-scope-dir-dir_release"]')!.click());
     await flush();
     expect(host.querySelector('[data-testid="tw-canvas-title"]')?.textContent).toBe("Release");
     expect(host.querySelector('[data-testid="tw-tab-decisions-count"]')?.textContent).toBe("1");
     expect(host.querySelector('[data-testid="tw-tab-conflicts-count"]')?.textContent).toBe("1");
+    expect(host.querySelectorAll('[data-testid="tw-direction-section"]').length).toBe(2);
+
+    // Direction chevron toggles folding independently without losing right canvas scope
+    const dirToggle = host.querySelector<HTMLButtonElement>('[data-testid="tw-direction-toggle"][data-direction-id="dir_release"]')!;
+    act(() => dirToggle.click());
+    await flush();
+    expect(dirToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(host.querySelector('[data-testid="tw-canvas-title"]')?.textContent).toBe("Release");
+    act(() => dirToggle.click());
+    await flush();
 
     // Decisions tab shows only todo_rel_1
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-tab-decisions"]')!.click());
@@ -731,6 +966,10 @@ describe("TaskWorkspaceDetailContext", () => {
     await flush();
     expect(host.querySelector('[data-testid="detail-slot"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="tw-workspace-canvas"]')).toBeNull();
+    // Clicking "All workspace" while viewing a task navigates cleanly back to /tasks
+    history.replaceState(null, "", "/tasks/todo_rel_1");
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-scope-all"]')!.click());
+    expect(location.pathname).toBe("/tasks");
   });
 
   it("consumes P4-14a hierarchy child_items & parent with zero N+1 hydration and obeys todos_v2 done-children collapse thresholds", async () => {
