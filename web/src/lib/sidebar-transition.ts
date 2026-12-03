@@ -218,11 +218,13 @@ export function useSidebarTransition(opts: {
 
     cancelAnimationFrame(raf.current);
     if (sidebarMotion && typeof column.animate === "function" && !envRef.current.macWindowed) {
+      // turned back from a fold drawn in frames (the window's chrome changed since): from the width its last frame drew
+      const fromW = activeRun.current && !moving.current ? liveW.current : targetWidth(state.from, column);
       activeRun.current = true;
       stylesDirty.current = true;
       const gap = state.from === "hidden" || state.to === "hidden" ? PANEL_GAP : 0;
       moving.current = sidebarMotion.moveSidebar({
-        from: state.from, to: state.to, full: expandedWidth(column), fromW: targetWidth(state.from, column), toW: targetWidth(state.to, column),
+        from: state.from, to: state.to, full: expandedWidth(column), fromW, toW: targetWidth(state.to, column),
         gap, railW: SIDEBAR_RAIL_WIDTH, shell, column, main: curMain ?? null, fullLayer: fullLayerRef.current, railLayer: railLayerRef.current,
         prev: moving.current,
       }, () => {
@@ -234,9 +236,13 @@ export function useSidebarTransition(opts: {
       return;
     }
     // frames from here on (the window's chrome changed since a motion in transforms started): that motion's animations
-    // would draw over them, and its end would clear the column's width under them
-    for (const a of [...(moving.current?.anims ?? []), ...(moving.current?.keep ?? [])]) a.cancel();
-    moving.current = null;
+    // would draw over them, and its end would clear the column's width under them. Only frames keep liveW, so they go on
+    // from the width that motion left the column at, not from a width no frame has drawn.
+    if (moving.current) {
+      for (const a of [...moving.current.anims, ...moving.current.keep]) a.cancel();
+      moving.current = null;
+      liveW.current = column.getBoundingClientRect().width;
+    }
     const fromW = activeRun.current ? liveW.current : targetWidth(state.from, column);
     const toW = targetWidth(state.to, column);
     liveW.current = fromW;

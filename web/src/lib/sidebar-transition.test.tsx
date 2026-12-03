@@ -8,11 +8,11 @@ vi.hoisted(() => {
 });
 // the motion in transforms (moveSidebar), used only once preloadSidebarMotion() loaded it and the column can animate:
 // what it started, so a test can see what was stopped
-const moved = vi.hoisted(() => ({ runs: [] as { anims: { cancel: () => void }[]; keep: { cancel: () => void }[] }[] }));
+const moved = vi.hoisted(() => ({ runs: [] as { anims: { cancel: () => void }[]; keep: { cancel: () => void }[]; fromW: number }[] }));
 vi.mock("./sidebar-motion", () => ({
-  moveSidebar: () => {
+  moveSidebar: (o: { fromW: number }) => {
     const animation = () => ({ cancel: vi.fn(), finished: new Promise(() => {}) });
-    const run = { anims: [animation()], keep: [animation()], followers: [] };
+    const run = { anims: [animation()], keep: [animation()], followers: [], fromW: o.fromW };
     moved.runs.push(run);
     return run;
   },
@@ -228,7 +228,7 @@ describe("useSidebarTransition", () => {
     advanceFrame(SIDEBAR_EXPAND_MS, () => {
       expect(railLayer()).not.toBeNull();
       expect(railLayer()!.style.opacity).toBe("0");
-      expect(px(col().style.width)).toBe(SIDEBAR_DEFAULT);
+      expect(px(host.querySelector<HTMLElement>("[data-sidebar-column]")!.style.width)).toBe(SIDEBAR_DEFAULT);
       expect(col().style.overflow).toBe("hidden");
       expect(shell().dataset.sidebarAnimating).toBe("1");
     });
@@ -512,6 +512,7 @@ describe("useSidebarTransition's motion in transforms", () => {
   it("stops every part of a motion left partway, not only what the leaving layer keeps", async () => {
     preloadSidebarMotion();
     await vi.dynamicImportSettled();
+    moved.runs.length = 0;
     // the column can animate: the transform path (jsdom has no Web Animations)
     Object.defineProperty(HTMLElement.prototype, "animate", { value: () => ({}), configurable: true, writable: true });
     try {
@@ -519,6 +520,7 @@ describe("useSidebarTransition's motion in transforms", () => {
       act(() => root.render(<Harness mode="rail" />));
       expect(moved.runs).toHaveLength(1);
       const run = moved.runs[0]!;
+      expect(run.fromW).toBe(SIDEBAR_DEFAULT); // a fold of its own starts from the sidebar's width
       act(() => root.render(<Harness mode="rail" narrow />)); // narrowed past the breakpoint before it ended
       expect(run.keep[0]!.cancel).toHaveBeenCalled();
       expect(run.anims[0]!.cancel).toHaveBeenCalled();
@@ -541,6 +543,29 @@ describe("useSidebarTransition's motion in transforms", () => {
       expect(frames.size).toBe(1);
       expect(run.anims[0]!.cancel).toHaveBeenCalled();
       expect(run.keep[0]!.cancel).toHaveBeenCalled();
+      // the first frame starts where that motion left the column (its drawn width), never from nothing
+      expect(px(host.querySelector<HTMLElement>("[data-sidebar-column]")!.style.width)).toBe(SIDEBAR_DEFAULT);
+    } finally {
+      delete (HTMLElement.prototype as { animate?: unknown }).animate;
+    }
+  });
+
+  it("turns a fold drawn in frames back in transforms from the width its last frame drew", async () => {
+    preloadSidebarMotion();
+    await vi.dynamicImportSettled();
+    Object.defineProperty(HTMLElement.prototype, "animate", { value: () => ({}), configurable: true, writable: true });
+    try {
+      moved.runs.length = 0;
+      const column = () => host.querySelector<HTMLElement>("[data-sidebar-column]")!;
+      act(() => root.render(<Harness mode="expanded" macWindowed />));
+      act(() => root.render(<Harness mode="rail" macWindowed />)); // folding, drawn in frames
+      advanceFrame(SIDEBAR_COLLAPSE_MS / 2);
+      const drawn = px(column().style.width);
+      expect(drawn).toBeGreaterThan(SIDEBAR_RAIL_WIDTH);
+      expect(drawn).toBeLessThan(SIDEBAR_DEFAULT);
+      act(() => root.render(<Harness mode="expanded" />)); // the chrome changed back, then turned back
+      expect(moved.runs).toHaveLength(1);
+      expect(moved.runs[0]!.fromW).toBeCloseTo(drawn, 1);
     } finally {
       delete (HTMLElement.prototype as { animate?: unknown }).animate;
     }
