@@ -255,6 +255,10 @@ private data class PendingCardConfirmation(
  * Renders one extension `overview_card` inside Overview, reusing Android's existing `persona-view` declarative
  * renderer ([LocalViewBlocks]) for display items while wiring interactive actions directly to [ExtensionUi].
  */
+/** Whether [this] `extension_ui` event invalidates the card described by [place] (id-scoped or extension-wide broadcast). */
+internal fun ExtensionUiEvent.invalidatesCard(place: ExtensionUiPlace): Boolean =
+    invalidate && extension == place.extension && (id.isNullOrEmpty() || id == place.id)
+
 @Composable
 fun OverviewExtensionCard(
     api: ExtensionUi,
@@ -275,7 +279,7 @@ fun OverviewExtensionCard(
     LaunchedEffect(controller) { controller.load() }
     LaunchedEffect(controller, invalidations) {
         invalidations.collect { ev ->
-            if (ev.invalidate && ev.extension == place.extension) controller.load()
+            if (ev.invalidatesCard(place)) controller.load()
         }
     }
     val refreshSeconds = state.view?.refreshAfter?.takeIf { it > 0 }
