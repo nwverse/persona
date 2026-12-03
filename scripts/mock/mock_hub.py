@@ -3222,12 +3222,12 @@ def _todo_list_fixture(variant):
         d = today + timedelta(days=n)
         return (min(d, cap) if cap else d).isoformat()
 
-    def agent(n, title, cwd, state, minutes, last, **kw):
+    def agent(n, title, cwd, state, minutes, last, machine="macbook", **kw):
         sid = f"c3d5e7f9-0000-4000-8000-{3712000 + n:012d}"
         status = {"working": "working", "needs_you": "blocked", "unread": "done", "idle": "idle"}[state]
         space = cwd.rstrip("/").rsplit("/", 1)[-1]
-        SESSIONS.append(sess("macbook", sid, title, cwd, status, state, space, 7, "1", 1, minutes, last, **kw))
-        return {"machine_id": "macbook", "session_id": sid, "linked_at": ago(minutes=minutes + 30), "released_at": None,
+        SESSIONS.append(sess(machine, sid, title, cwd, status, state, space, 7, "1", 1, minutes, last, **kw))
+        return {"machine_id": machine, "session_id": sid, "linked_at": ago(minutes=minutes + 30), "released_at": None,
                 "title": title, "cwd": cwd, "agent": "claude", "start_error": "", "source": "spawned", "via": ""}
 
     def todo(tid, title, minutes, agents=(), **kw):
@@ -3264,9 +3264,9 @@ def _todo_list_fixture(variant):
         todo(f"tl_done_{i}", title, 60 * 24 * days, done_at=ago(days=days), **({"due_date": day(-8)} if i == 0 else {}))
     if os.environ.get("MOCK_TODO_SEEN_OPEN") == "1":
         # #19378: a finished turn the owner has seen (seen_at after its last move) on a to-do nobody closed: Check and
-        # close, open, with the ordinary empty tick (before #19378: Done)
-        todo("tl_seen_open", "账单导出加日期筛选", 90, [agent(9, "账单导出", p, "unread", 90, "日期筛选加好了，导出的文件也核对过。")],
-             seen_at=ago(minutes=30))
+        # close, open, with the ordinary empty tick (before #19378: Done). On studio: the apps list its session there.
+        todo("tl_seen_open", "账单导出加日期筛选", 90, [agent(9, "账单导出", p, "unread", 90, "日期筛选加好了，导出的文件也核对过。",
+             machine="studio")], seen_at=ago(minutes=30))
     if variant == "failed":
         failed = dict(done_at=ago(hours=12), start_error="rpc: connection closed", agents=[])
         todo("tl_failed_rce", "修复控制台远程执行漏洞", 60 * 12, plan_id="plan_tl_rce", **failed)
