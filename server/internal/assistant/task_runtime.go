@@ -156,6 +156,16 @@ func readTaskRuntimeReport(phase *assistantwire.TaskPhase, wait *assistantwire.T
 
 func (s *Service) recordTaskRuntimeReport(ctx context.Context, t Todo, machine, session, kind string,
 	phase assistantwire.TaskPhase, wait *assistantwire.TaskWaitState, deliveryPR string, block *taskRuntimeBlock, at time.Time) error {
+	if phase == assistantwire.TaskPhaseWaiting && wait != nil && wait.WaitingOn == assistantwire.WaitExternal &&
+		wait.Until.IsZero() && !waitsForSupervisor(t, wait) {
+		source := runtimeWaitSource(t, wait)
+		if source == "" && ciPRURL.MatchString(wait.Target.Ref) && sameReplyPR(deliveryPR, wait.Target.Ref) {
+			source = wait.Target.Ref
+		}
+		if !ciPRURL.MatchString(source) && githubIssueURL(source) == "" {
+			return errors.New("external wait requires an explicit until recheck time or a blocked report with a command watch")
+		}
+	}
 	if phase == "" && deliveryPR == "" && block == nil && t.hasTaskRuntime() {
 		return nil // reports omitting runtime fields leave the last explicit state in place
 	}
@@ -248,6 +258,26 @@ func (s *Service) recordTaskRuntimeReport(ctx context.Context, t Todo, machine, 
 func (s *Service) reportedRuntimeDeliveryPR(ctx context.Context, t Todo, machine, session, raw string) (string, error) {
 	_, link, err := repository.ParseTaskLink(raw)
 	if err != nil || link.Kind != "pull_request" {
+		// Extension providers can define custom review paths; accept them when
+		// already saved on this to-do as a pull_request link.
+		if linkShape(repository.LinkInput{URL: raw}) == nil {
+			if rows, ok := s.replyRepositoryBindings(ctx, t.ID); ok {
+				for _, row := range rows {
+					for _, saved := range row.Links {
+						if saved.Kind != "pull_request" || saved.CanonicalURL != raw {
+							continue
+						}
+						role, _ := repository.NormalizeLinkRole(saved.Role)
+						switch role {
+						case repository.LinkRoleDelivery:
+							return saved.CanonicalURL, nil
+						case repository.LinkRoleReference:
+							return "", errors.New("delivery_pr is recorded as a reference")
+						}
+					}
+				}
+			}
+		}
 		return "", errors.New("delivery_pr must be a full pull request URL")
 	}
 	pr := link.CanonicalURL
@@ -272,7 +302,7 @@ func (s *Service) reportedRuntimeDeliveryPR(ctx context.Context, t Todo, machine
 	if sameReplyPR(t.PRURL, pr) {
 		return t.PRURL, nil
 	}
-	links, err := s.importOwnedTaskRepositoryLinks(ctx, t, machine, session, []string{pr}, "", time.Time{}, nil)
+	links, err := s.importOwnedTaskRepositoryLinks(ctx, t, machine, session, []string{pr}, pr, "", time.Time{}, nil)
 	if err != nil {
 		return "", err
 	}

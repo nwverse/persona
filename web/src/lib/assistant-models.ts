@@ -9,10 +9,10 @@ import { executionProviderId, isExecutionProviderId, parseExecutionProviderId } 
 // code: the panel's own data is lib/assistant-panel.ts, loaded with the panel.
 import { agentId, isMarked, providerAgent, sessionAgent } from "./agent-kind";
 import { explicitLauncherModel } from "./compatibility";
-import { conversationKey, launcherOffered, NEW_CONVERSATION, pickedExecutionRoute, pickedEffort, pickedLauncher, pickedModel, pickedServiceTier, type AssistantLauncher } from "./assistant-chat";
-import { effortOfModel, type LauncherDefault } from "./launcher-models";
+import { conversationKey, NEW_CONVERSATION, pickedExecutionRoute, pickedEffort, pickedLauncher, pickedModel, pickedServiceTier, type AssistantLauncher } from "./assistant-chat";
+import { effortOfModel, LAUNCHER_DEFAULT_MODEL_ID, type LauncherDefault } from "./launcher-models";
 import { providerTitle } from "./provider-names";
-import { currentModelRow, pillModel, sessionModelHost, type AssistantLaunchers, type ModelList, type PillView } from "./session-models";
+import { currentModelRow, defaultRunsName, pillModel, sessionModelHost, type AssistantLaunchers, type ModelList, type PillView } from "./session-models";
 import { speedId, startSpeedTier } from "./session-speed";
 import type { ModelPick, Session } from "./types";
 
@@ -90,6 +90,12 @@ export function findAssistantLauncher(info: AssistantLaunchers | undefined, name
   return info.launchers.find((l) => l.name === name)
     ?? info.launchers.find((l) => canonicalLauncher(l.name) === canonicalLauncher(name));
 }
+
+/** The model a chat's default (`def`) names on `launcher`, which a pick of that launcher with no model runs too: the hub
+ *  fills in the purpose's model where its launcher is the one picked (assistant/model_pick.go applyPick). None where the
+ *  default is another launcher's or names no model of its own (`model_source` "launcher": that launcher's default). */
+export const followedModel = (def: LauncherDefault | null | undefined, launcher: string): string | undefined =>
+  def?.provider && def.model_source !== "launcher" && canonicalLauncher(def.provider) === canonicalLauncher(launcher) ? explicitLauncherModel(def.model) : undefined;
 
 /** The launcher a running Persona session actually uses: its reported launcher, else its runtime instance or non-Claude engine. */
 export function sessionActualLauncher(s: Session): string | undefined {
@@ -202,15 +208,14 @@ export function assistantSetup(c: AssistantChat, info: AssistantLaunchers | unde
     const effort = sessionEffort(model);
     return { provider, model, effort: c.isMain ? def?.effort || effort : effort ?? (def?.effort || undefined), ...speed, source: "default" };
   }
-  // a launcher the list no longer offers is not what the next message runs on: the hub moves the chat to the assistant's
+  // The catalog lists launchers for new Assistant chats. An existing chat can run an Inbox-only or hidden launcher.
   const actual = sessionActualLauncher(s);
-  const candidate = s.launcher || actual;
-  const own = candidate && (launcherOffered(info?.launchers ?? null, candidate) || (!info && actual)) ? candidate : undefined;
-  return { provider: own || c.config || "claude", model: own ? s.model : undefined, effort: s.effort, ...speed, source: "own" };
+  if (!actual && c.config && canonicalLauncher(c.config) !== "claude") return { provider: c.config, source: "own" };
+  return { provider: actual || c.config || "claude", model: s.model, effort: s.effort, ...speed, source: "own" };
 }
 
-/** What the pill draws: the launcher (its name for people), the model as its list names it (none set: its default entry,
- *  else the model it is configured with), the effort and speed. */
+/** What the pill draws: the launcher (its name for people), the model as its list names it (none set: what its default
+ *  entry runs, else the model it is configured with), the effort and speed. */
 export function assistantPillView(c: AssistantChat, setup: AssistantSetup, info: AssistantLaunchers | undefined, e: ModelList): PillView {
   const execRoute = parseExecutionProviderId(setup.provider);
   const launcher = findAssistantLauncher(info, setup.provider);
@@ -235,28 +240,16 @@ export function assistantPillView(c: AssistantChat, setup: AssistantSetup, info:
     sessionEng,
   );
   const sessionModel = setup.source !== "pick" && matchesSession ? c.session?.model : undefined;
-  const activeModel = setup.model || sessionModel;
+  // a pick with no model runs the model the chat's default names on its launcher, if any
+  const activeModel = setup.model || sessionModel || (setup.source === "pick" ? followedModel(c.def === undefined ? info?.def : c.def, setup.provider) : undefined);
   const id = activeModel || explicitLauncherModel(launcher?.model);
   const models = e.list?.models ?? [];
-  let row = currentModelRow(models, activeModel) ?? (id !== activeModel ? currentModelRow(models, id) : undefined);
-  let displayActive = activeModel;
-  let displayFallback = id;
-  // When following a default without an explicit "default" pick, prefer the concrete resolved model over a generic label.
-  if (!activeModel && setup.source !== "pick" && row?.id === "default" && row.resolved) {
-    const resolvedId = row.resolved;
-    const resolvedRow = currentModelRow(models, resolvedId);
-    if (resolvedRow && resolvedRow.id !== "default") {
-      row = resolvedRow;
-      displayActive = resolvedId;
-      displayFallback = resolvedId;
-    } else {
-      row = undefined;
-      displayActive = resolvedId;
-      displayFallback = resolvedId;
-    }
-  }
+  const row = currentModelRow(models, activeModel) ?? (id !== activeModel ? currentModelRow(models, id) : undefined);
+  // no model named (a default that names none, a pick of the default entry): the model that entry runs, never its
+  // "Default (recommended)"
+  const runs = !activeModel && row?.id === LAUNCHER_DEFAULT_MODEL_ID && defaultRunsName(e.list, id);
   const out: PillView = {
-    ...pillModel(row, displayActive, displayFallback),
+    ...(runs ? { model: runs } : pillModel(row, activeModel, id)),
     engine,
     provider: providerTitle(launcher ?? { name: providerBare }),
     loading: e.list === undefined && Boolean(e.loading),
@@ -264,7 +257,7 @@ export function assistantPillView(c: AssistantChat, setup: AssistantSetup, info:
   };
   if (c.session?.agent_label && matchesSession && engine === agentId(sessionEng)) out.engineLabel = c.session.agent_label;
   // a suffixed id says its effort itself (the runtime is passed none of its own): that is what the next message runs at
-  if (setup.effort && !effortOfModel(row, displayActive)) out.effort = setup.effort;
+  if (setup.effort && !effortOfModel(row, activeModel)) out.effort = setup.effort;
   if (setup.speed && (c.session || startSpeedTier(row, setup.speed))) out.speed = setup.speed;
   return out;
 }

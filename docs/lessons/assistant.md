@@ -117,6 +117,7 @@
 - Prove a reported PR's ownership before asking its repository provider (#9725). A provider-specific address is eligible when a successful native creation record names that exact plain URL; an unstructured CLI URL is not equivalent proof. Recheck the original address's report turn and active Agent after asynchronous resolution, even when the provider canonicalizes an alias. Share only provider metadata across pending reports, never their authorization.
 - A reply can name a dependency's merged or deployed PR (#9725). Use the same ownership proof or the task's recorded PR for progress, delivery judgment, and the receipt's PR field. If a reply describes several PRs, its merge or deploy words cannot establish the task PR's state. A separate check of the task PR can still establish delivery.
 - On admission retries, reserve a compatible destination before changing placement (#20989). Use the previous refusal and the current one to detect sustained resource pressure. Key the supervision notice to the saved queue episode so fluctuating readings and restarts cannot repeat it.
+- Keep a scheduler block from an otherwise compatible admission alternative until the ranked search ends (#21057). If no alternative can take the task, use the scheduler enforcer to return its coded refusal and write one audit entry. A temporary admission refusal would queue the task and lose the scheduler reason.
 - Deterministic task admission must use saved repository links, not advisory duplicate hints (#9725). Check the original title, goal and prompt before clipping, and recheck waiting cards before Start. Read associations without importing legacy metadata; a store failure is not proof that no match exists. A distinct-work override must identify every conflicting to-do and preserve its reason in the brief. Validate original URLs before discarding query parameters: canonicalization must not hide credentials from the repository parser or echo them in an error.
 - Saving an Agent's PR association is only half the feedback path (#9725). Inbox routing must read the same saved links, not only the legacy current PR or transcript preview, and its repository-scope check must retain that exact association. Import explicit work artifacts only for the session's current open task and a turn at or after its Agent link; reuse report receipts so retries cannot resurrect links the user removed. A final closeout's PR artifacts outrank incidental background links in the reply.
 - Inbox handoffs may continue an existing Agent without making a plan (#9725). Apply the same persisted-source inference to `agent_send` and `task_scope`; refuse ambiguity before sending or logging scope. Record the task backlink and Agent chain link, not the coding Agent as the item's processing conversation, and preserve the task's original Inbox source. After delivery or a queued receipt, save the association with a fresh bounded context independent of the send deadline and caller cancellation. Report a real association-save failure as partial success so it cannot cause a blind duplicate send.
@@ -1348,3 +1349,20 @@ Compare paths together with their computer. A destination with the same absolute
 checkout. Ask the original Node to attest its checkout and require every prior use to be stopped and released.
 Compare the attested head's revision when reserving the destination so a newer use blocks replacement. Keep
 the original checkout and operation available.
+
+- Failed-start events and the stuck watch describe the same incident (#21175). Share their initial wake in the
+  durable ledger and keep its escalation backstop. Recheck supervisor handling and replacement starts at delivery,
+  rather than waiting for the next watch pass to invalidate queued signals. A handled failed attempt is history.
+- Dispatch background notes can include a whole release checklist (#21175). A shared review reference there is not
+  evidence of shared functional scope: ground the existing-task quote in its title or goal. A `distinct_from`
+  declaration explains separation; its presence alone must not manufacture a duplicate match.
+
+## A section needs a way out that its rows can use (#20161)
+
+The canonical state table (#18506) put a delivery awaiting acknowledgement in Needs you. The acknowledgement is the
+seen receipt, and the clients offer it only in Just finished: Got it on the row, or opening the to-do. In Needs you a
+delivery had neither, and no time limit moved it, so accepted work the owner had not opened stayed there for days.
+The web then left it out of its attention count (#20264), and the badge stopped matching the section. A delivery now
+reads as closed and unseen (`spec/fixtures/todo-view/README.md`, `closed_unseen`): Just finished for its first 24
+hours, then Done. Before a state goes into a section, check that every client offers the action that moves it out
+there, or that time moves it out.

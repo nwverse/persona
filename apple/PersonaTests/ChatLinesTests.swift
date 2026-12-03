@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import Persona
+import PersonaWire
 
 /// The chat's lines (`ChatLines`) from items, without the chat: one exchange per message, open work lines unfolded,
 /// several messages of a finished turn merged, BeautifulUI's runs of tool calls.
@@ -683,5 +684,46 @@ struct ChatLinesTests {
         #expect(outcome("restart_failed", "start_failed") == "没能重启到「\(all)」：新进程没起来，会话按原来的模式继续")
         #expect(outcome("restart_failed", nil) == "没能重启到「\(all)」")
         #expect(outcome("restart_dropped", "claude 4101, the process it was picked for, has exited") == "已取消，不会重启到「\(all)」")
+    }
+
+    @Test func loadedFromSkipsZeroDatesAndReturnsOldestMeaningfulTimestamp() {
+        let zero = JSON.parseDate("0001-01-01T00:00:00Z")
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let t1 = t0.addingTimeInterval(300)
+        let items = [
+            Item(id: "1#0", seq: 1, ts: nil, role: "user", kind: .text, text: "No date", toolUseID: nil, toolName: nil, toolInput: nil, isError: nil, image: nil),
+            Item(id: "2#0", seq: 2, ts: zero, role: "assistant", kind: .text, text: "Zero date", toolUseID: nil, toolName: nil, toolInput: nil, isError: nil, image: nil),
+            sent(3, at: t0),
+            sent(4, at: t1, role: "assistant"),
+        ]
+        #expect(ChatLines.loadedFrom([]) == nil)
+        #expect(ChatLines.loadedFrom(items.prefix(2)) == nil)
+        #expect(ChatLines.loadedFrom(items) == t0)
+    }
+
+    @Test func mergeFeedClipsHistoricalCardsBeforeEarliestWhenHasMore() {
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let lines = ChatLines(openWork: []).build(blocks([
+            sent(10, at: t0),
+            sent(11, at: t0.addingTimeInterval(60), role: "assistant"),
+            sent(12, at: t0.addingTimeInterval(600)),
+            sent(13, at: t0.addingTimeInterval(660), role: "assistant"),
+        ]), live: nil)
+        let olderCard = FeedItem(id: "yesterday-task", conversation: "c1", at: t0.addingTimeInterval(-3600), kind: .task, ref: "t-old", body: nil)
+        let boundaryCard = FeedItem(id: "boundary-task", conversation: "c1", at: t0, kind: .task, ref: "t-boundary", body: nil)
+        let midCard = FeedItem(id: "today-task", conversation: "c1", at: t0.addingTimeInterval(120), kind: .task, ref: "t-mid", body: nil)
+        let latestCard = FeedItem(id: "latest-task", conversation: "c1", at: t0.addingTimeInterval(720), kind: .task, ref: "t-new", body: nil)
+        let feed = [olderCard, boundaryCard, midCard, latestCard]
+
+        // Partial window (hasMore == true): historical cards before earliest loaded item stay out of the timeline.
+        let clipped = ChatLines.mergeFeed(lines, feed, earliest: t0)
+        #expect(!clipped.contains { $0.id == "feed-yesterday-task" })
+        #expect(clipped.map(\.id) == ["10#0", "11#0", "feed-boundary-task", "feed-today-task", "12#0", "13#0", "feed-latest-task"])
+
+        // Full history loaded (earliest == nil) or empty transcript retains all cards.
+        let full = ChatLines.mergeFeed(lines, feed, earliest: nil)
+        #expect(full.contains { $0.id == "feed-yesterday-task" })
+        let emptyTranscript = ChatLines.mergeFeed([], feed, earliest: nil)
+        #expect(emptyTranscript.map(\.id) == ["feed-yesterday-task", "feed-boundary-task", "feed-today-task", "feed-latest-task"])
     }
 }

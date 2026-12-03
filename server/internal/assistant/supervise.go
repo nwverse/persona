@@ -9,6 +9,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -165,6 +166,7 @@ type TaskReview struct {
 	Headline       string           `json:"headline,omitempty"`
 	Reason         string           `json:"reason,omitempty"`
 	EvidenceDetail string           `json:"evidence_detail,omitempty"`
+	VisualEvidence *visualEvidence  `json:"visual_evidence,omitempty"`
 	Recommend      string           `json:"recommend,omitempty"`
 	Options        []DecisionOption `json:"options,omitempty"`
 	CostOfWaiting  string           `json:"cost_of_waiting,omitempty"`
@@ -183,6 +185,8 @@ type TaskReview struct {
 	// DueResends: how many times its parked_due was told again because no task_review followed the reminder.
 	DueResends        int                       `json:"due_resends,omitempty"`
 	DueDeliveredAt    time.Time                 `json:"due_delivered_at,omitzero"`
+	WatchStopped      bool                      `json:"watch_stopped,omitempty"`
+	WatchObservation  *parkWatchObservation     `json:"watch_observation,omitempty"`
 	DeployObservation parkDeploymentObservation `json:"deploy_observation,omitzero"`
 	// ParkEndedAt is recorded when this wait is replaced or resolved, so its time is excluded from stalled checks.
 	ParkEndedAt time.Time `json:"park_ended_at,omitzero"`
@@ -239,9 +243,10 @@ type OwnerWait struct {
 }
 
 type ReviewCheck struct {
-	Criterion string `json:"criterion"`
-	Met       bool   `json:"met"`
-	Evidence  string `json:"evidence,omitempty"`
+	Artifacts []assistantwire.CriterionArtifact `json:"artifacts,omitempty"`
+	Criterion string                            `json:"criterion"`
+	Met       bool                              `json:"met"`
+	Evidence  string                            `json:"evidence,omitempty"`
 }
 
 func (v *Supervision) clone() *Supervision {
@@ -254,12 +259,24 @@ func (v *Supervision) clone() *Supervision {
 	out.Reviews = make([]TaskReview, len(v.Reviews))
 	for i, r := range v.Reviews {
 		out.Reviews[i] = r
+		if r.WatchObservation != nil {
+			o := *r.WatchObservation
+			if o.Failure != nil {
+				failure := *o.Failure
+				o.Failure = &failure
+			}
+			out.Reviews[i].WatchObservation = &o
+		}
 		if r.Handoff != nil {
 			handoff := *r.Handoff
 			out.Reviews[i].Handoff = &handoff
 		}
 		out.Reviews[i].Checks = slices.Clone(r.Checks)
+		for j := range out.Reviews[i].Checks {
+			out.Reviews[i].Checks[j].Artifacts = slices.Clone(r.Checks[j].Artifacts)
+		}
 		out.Reviews[i].Options = slices.Clone(r.Options)
+		out.Reviews[i].VisualEvidence = r.VisualEvidence.Clone()
 		out.Reviews[i].Evidence = r.Evidence.clone()
 		if r.Automatic != nil {
 			a := *r.Automatic

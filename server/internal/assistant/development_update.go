@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/managerupdate"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/update"
 )
 
@@ -25,19 +26,29 @@ func followDevelopment(ctx context.Context, dir, hostDataDir string, build updat
 	defer tick.Stop()
 	var lastError string
 	var ready bool
-	for {
+	// Report readiness immediately. Give a restarted worker one polling interval before it
+	// re-offers a package whose preflight may have failed while the worker was stopped.
+	for checkPackages := false; ; checkPackages = true {
 		t, _ := d.ManagerBuild()
-		if t != nil && (t.Version != build.Version || t.Commit != build.Commit || t.Build != build.Number) {
+		if t != nil && t.Version == build.Version && t.Commit == build.Commit && t.Build == build.Number {
+			if !ready && d.CheckDevelopmentTarget(ctx, t) == nil {
+				if err := managerupdate.DevelopmentReady(dir, build, *t); err != nil {
+					logf("development manager readiness: %v", err)
+				} else {
+					ready = true
+				}
+			}
+		} else if t != nil && checkPackages {
 			// The service's own watcher handles an installed replacement. A
 			// manager with its own executable can also follow a co-located
 			// node that just received this exact build on Redeploy.
 			exe, _ := os.Executable()
 			exe = strings.TrimSuffix(exe, " (deleted)")
 			eligible := func(automatic bool) bool {
-				if managerProgramAt(ctx, exe, *t, "personad", "persona-manager") {
+				if managerProgramAt(ctx, exe, *t, build.Edition, "personad", "persona-manager") {
 					return active != nil && d.ManagerPackagePreferred(build.Version)
 				}
-				return automatic || nodeInstalledAt(ctx, hostDataDir, *t)
+				return automatic || nodeInstalledAt(ctx, hostDataDir, *t, build.Edition)
 			}
 			image, err := prepareDevelopmentManager(ctx, dir, *t, d, idle, eligible)
 			if image != nil && image.FromGeneration != 0 && active != nil {
@@ -51,12 +62,6 @@ func followDevelopment(ctx context.Context, dir, hostDataDir string, build updat
 			}
 			if image != nil && err == nil {
 				return image
-			}
-		} else if t != nil && !ready && d.CheckDevelopmentTarget(ctx, t) == nil {
-			if err := managerupdate.DevelopmentReady(dir, build, *t); err != nil {
-				logf("development manager readiness: %v", err)
-			} else {
-				ready = true
 			}
 		}
 		select {
@@ -115,26 +120,26 @@ func prepareDevelopmentManager(ctx context.Context, dir string, t devicewire.Dev
 	return image, nil
 }
 
-func nodeInstalledAt(ctx context.Context, root string, t devicewire.DevelopmentTarget) bool {
+func nodeInstalledAt(ctx context.Context, root string, t devicewire.DevelopmentTarget, edition nodeproto.Edition) bool {
 	if root == "" {
 		return false
 	}
 	for _, name := range []string{"persona-node", "personad"} {
-		if managerProgramAt(ctx, filepath.Join(root, "bin", name), t, name) {
+		if managerProgramAt(ctx, filepath.Join(root, "bin", name), t, edition, name) {
 			return true
 		}
 	}
 	return false
 }
 
-func managerProgramAt(ctx context.Context, path string, t devicewire.DevelopmentTarget, programs ...string) bool {
+func managerProgramAt(ctx context.Context, path string, t devicewire.DevelopmentTarget, edition nodeproto.Edition, programs ...string) bool {
 	info, err := buildinfo.ReadFile(path)
 	if err != nil {
 		return false
 	}
 	for _, program := range programs {
 		if info.Path == "github.com/nwverse/persona/server/cmd/"+program {
-			return update.CheckBinary(ctx, path, &update.Manifest{Version: t.Version, Build: t.Build}) == nil
+			return update.CheckBinary(ctx, path, &update.Manifest{Version: t.Version, Build: t.Build, Edition: edition.Marker()}) == nil
 		}
 	}
 	return false
