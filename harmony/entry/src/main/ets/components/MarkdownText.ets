@@ -32,11 +32,12 @@ import {
   trimCodeForCopy
 } from '../core/StreamMarkdown';
 import { ClientModel } from '../models/ClientModel';
+import { ReplyTranslationEntry, ReplyTranslationSlot } from '../models/ReplyTranslationStore';
 import { ConversationCode } from './ConversationCode';
 import { TranscriptImage } from './TranscriptImage';
 import { conversationImageKey, messageImageGalleryWindow } from '../core/MessageImageGallery';
 import type { ConversationPhotoRequest, LoadedMessageImage, MessageImageGalleryEntry } from '../core/MessageImageGallery';
-import { MarkdownBlock, MarkdownInline, MarkdownProseRun, MarkdownTableRow, agentReplyBodySize, hasHanProse, markdownProseRuns, parseMarkdown, recapGlyphSize, markdownProseText, markdownCodeSelection, ConversationMarkdownCache, chatImagePath, markdownLinkProvider, markdownMediaRuns, MarkdownMediaRun, markdownImagePaths, chatFilePath, markdownInlineText, markdownVisibleText, markdownTableWidths } from '../core/Markdown';
+import { MarkdownBlock, MarkdownInline, MarkdownProseRun, MarkdownTableRow, agentReplyBodySize, hasHanProse, markdownProseRuns, parseInlines, parseMarkdown, recapGlyphSize, markdownProseText, markdownCodeSelection, ConversationMarkdownCache, chatImagePath, markdownLinkProvider, markdownMediaRuns, MarkdownMediaRun, markdownImagePaths, chatFilePath, markdownInlineText, markdownVisibleText, markdownTableWidths } from '../core/Markdown';
 import { Tokens } from '../design/Tokens';
 import { Colors } from '../design/Colors';
 import { BoundRow, reconcileBoundRows } from '../models/RowBinding';
@@ -121,9 +122,112 @@ function referenceMark(url: string): Resource | undefined {
 }
 
 @ComponentV2
+struct MarkdownTranslationSlot {
+  @Require @Param slot: ReplyTranslationSlot;
+  @Require @Param entry: ReplyTranslationEntry;
+  @Param heading: boolean = false;
+  @Param tableCell: boolean = false;
+  @Param alignment: TextAlign = TextAlign.Start;
+  @Param copyable: boolean = true;
+  @Event onLink: (url: string) => void = (_url: string) => {};
+  @Local private environment: NativeEnvironment = nativeEnvironment;
+
+  private slotFontSizeVp(): number {
+    return this.tableCell
+      ? Tokens.typeSize('caption', this.environment.isCompactSlab)
+      : Tokens.typeSize('secondary', this.environment.isCompactSlab);
+  }
+
+  private slotCodeSizeVp(): number {
+    return this.tableCell
+      ? Tokens.typeSize('label', this.environment.isCompactSlab)
+      : Tokens.typeSize('caption', this.environment.isCompactSlab);
+  }
+
+  private inlineNodes(): MarkdownInline[] {
+    return parseInlines(this.slot.text);
+  }
+
+  @Builder
+  private slotLeaf(value: string, bold: boolean, italic: boolean, url: string) {
+    if (url) {
+      Span(markdownProseText(value))
+        .fontColor(Colors.reference)
+        .fontWeight(bold ? FontWeight.Bold : FontWeight.Medium)
+        .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+        .onClick(() => this.onLink(url))
+    } else {
+      Span(markdownProseText(value))
+        .fontColor(Colors.secondary)
+        .fontWeight(bold ? FontWeight.Bold : FontWeight.Normal)
+        .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+    }
+  }
+
+  @Builder
+  private slotInlineNode(node: MarkdownInline, bold: boolean = false, italic: boolean = false, url: string = '') {
+    if (node.kind === 'bold') {
+      ForEach(node.children, (child: MarkdownInline) => this.slotInlineNode(child, true, italic, url),
+        (child: MarkdownInline, idx: number) => String(idx) + ':' + inlineNodeContentKey(child))
+    } else if (node.kind === 'italic') {
+      ForEach(node.children, (child: MarkdownInline) => this.slotInlineNode(child, bold, true, url),
+        (child: MarkdownInline, idx: number) => String(idx) + ':' + inlineNodeContentKey(child))
+    } else if (node.kind === 'link') {
+      ForEach(node.children, (child: MarkdownInline) => this.slotInlineNode(child, bold, italic, node.url),
+        (child: MarkdownInline, idx: number) => String(idx) + ':' + inlineNodeContentKey(child))
+    } else if (node.kind === 'code') {
+      if (node.gapBefore) Span('\u2009').fontSize(this.slotFontSizeVp())
+      Span(node.text)
+        .fontFamily('monospace')
+        .fontSize(this.slotCodeSizeVp())
+        .fontWeight(bold ? FontWeight.Bold : FontWeight.Normal)
+        .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+        .fontColor(url ? Colors.reference : Colors.inlineCode)
+        .onClick(url ? () => this.onLink(url) : undefined)
+      if (node.gapAfter) Span('\u2009').fontSize(this.slotFontSizeVp())
+    } else if (node.kind === 'image' || node.kind === 'file') {
+      this.slotLeaf(markdownInlineText(node.children) || tr(node.kind === 'image' ? 'image' : 'file'), bold, italic, url)
+    } else {
+      this.slotLeaf(node.text, bold, italic, url)
+    }
+  }
+
+  build() {
+    if (this.slot.ended && this.slot.kept) {
+      // Kept unchanged (already target language / code / identifier).
+    } else if (this.slot.text.length > 0) {
+      Text() {
+        ForEach(this.inlineNodes(), (node: MarkdownInline) => this.slotInlineNode(node, false, false, ''),
+          (node: MarkdownInline, idx: number) => String(idx) + ':' + inlineNodeContentKey(node))
+      }
+        .fontSize(this.slotFontSizeVp())
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.environment.isCompactSlab))
+        .fontColor(Colors.secondary)
+        .textAlign(this.alignment)
+        .wordBreak(WordBreak.BREAK_WORD)
+        .copyOption(this.copyable ? CopyOptions.LocalDevice : CopyOptions.None)
+        .width(this.tableCell ? '100%' : undefined)
+        .padding({ top: this.tableCell ? 2 : (this.heading ? 2 : 3) })
+        .id('markdown.translation.slot.' + this.slot.id)
+    } else if (!this.slot.ended && this.entry.running) {
+      Row()
+        .width(this.tableCell ? '68%' : '56%')
+        .height(10)
+        .margin({ top: this.tableCell ? 3 : 4, bottom: 2 })
+        .borderRadius(Tokens.radiusCapsule)
+        .backgroundColor(Colors.pressOverlay)
+        .accessibilityLevel('no')
+        .id('markdown.translation.pending.' + this.slot.id)
+    }
+  }
+}
+
+@ComponentV2
 struct MarkdownTable {
   @Require @Param table: MarkdownBlock;
-  @BuilderParam cellText: (nodes: MarkdownInline[], header: boolean, alignment: TextAlign) => void;
+  @BuilderParam cellText: (nodes: MarkdownInline[], header: boolean, alignment: TextAlign, slotId?: string) => void;
   @Param environment: NativeEnvironment = nativeEnvironment;
   @Local viewport: number = 0;
 
@@ -157,14 +261,14 @@ struct MarkdownTable {
           if (rowIndex > 0) Divider().strokeWidth(Tokens.hairline).color(Colors.divider)
           Flex({ direction: FlexDirection.Row, alignItems: ItemAlign.Stretch }) {
             ForEach(row.cells, (cell: MarkdownInline[], col: number) => {
-              Column() { this.cellText(cell, row.header, this.alignment(col)) }
+              Column() { this.cellText(cell, row.header, this.alignment(col), row.cellSlotIds ? row.cellSlotIds[col] : '') }
                 .width(this.widths[col]).flexShrink(0).alignItems(HorizontalAlign.Start)
                 .padding({ left: col === 0 ? 0 : 9, right: col === this.widths.length - 1 ? 0 : 9,
                   top: Tokens.gap, bottom: Tokens.gap })
                 .id('markdown.table.cell.' + rowIndex + '.' + col)
             }, (_cell: MarkdownInline[], col: number) => String(col))
           }.width(this.total)
-        }, (row: MarkdownTableRow, index: number) => String(index) + ':' + JSON.stringify(row.cells))
+        }, (row: MarkdownTableRow, index: number) => String(index) + ':' + JSON.stringify(row.cells) + ':' + (row.cellSlotIds ? row.cellSlotIds.join(',') : ''))
       }.width(this.total).alignItems(HorizontalAlign.Start)
     }.width('100%').align(Alignment.TopStart).scrollable(ScrollDirection.Horizontal)
       .scrollBar(this.total > this.viewport + 1 ? BarState.Auto : BarState.Off).clip(true)
@@ -268,12 +372,17 @@ export struct MarkdownText {
   @Param mediaWidth: number = 0;
   @Event onEditImage: (image: LoadedMessageImage) => void = () => {};
   @Param mediaActive: boolean = false;
+  @Param translation: ReplyTranslationEntry | undefined = undefined;
+  @Param extractTranslationSlots: boolean = false;
   @Event onPreview: (request: ConversationPhotoRequest) => void = () => {};
   @Event onOpenFile: (path: string) => void = (_path: string) => {};
   @Event onLink: (url: string) => void = (_url: string) => {};
   @Event onSelectionChange: (selected: boolean) => void = (_selected: boolean) => {};
   @Local blocks: BoundRow<MarkdownBlock>[] = [];
   private prevText: string = '';
+  private prevExtractSlots: boolean = false;
+  private attachedTranslation: ReplyTranslationEntry | undefined = undefined;
+  private detachTranslation: (() => void) | undefined = undefined;
   private codeMetricsCache: Map<string, CodeBlockMetrics> = new Map();
   @Local foreground: ResourceColor = $r('sys.color.font_primary');
   @Local secondary: ResourceColor = $r('sys.color.font_secondary');
@@ -284,12 +393,45 @@ export struct MarkdownText {
     this.emphasize = theme.colors.fontEmphasize; this.codeFill = theme.colors.compBackgroundTertiary;
   }
 
+  private releaseTranslationAttachment(): void {
+    if (this.detachTranslation) {
+      this.detachTranslation();
+      this.detachTranslation = undefined;
+    }
+    this.attachedTranslation = undefined;
+  }
+
+  private syncTranslationAttachment(): void {
+    if (this.attachedTranslation === this.translation) return;
+    this.releaseTranslationAttachment();
+    this.attachedTranslation = this.translation;
+    if (this.translation && !this.disposed) {
+      this.detachTranslation = this.translation.attach();
+    }
+  }
+
   aboutToAppear(): void { this.disposed = false;
-    this.prevText = this.text; this.parseBlocks(); }
+    this.prevText = this.text; this.prevExtractSlots = this.extractTranslationSlots; this.parseBlocks(); this.syncTranslationAttachment(); }
+  aboutToReuse(): void {
+    this.disposed = false;
+    this.prevText = this.text;
+    this.prevExtractSlots = this.extractTranslationSlots;
+    this.parseBlocks();
+    this.syncTranslationAttachment();
+  }
+  aboutToRecycle(): void {
+    this.releaseTranslationAttachment();
+    this.clearSelectionSafely();
+    this.wrappedCodeKeys = [];
+    this.copiedCodeKey = '';
+    this.pressedCodeKey = '';
+  }
   aboutToDisappear(): void {
     this.disposed = true; this.readSequence++; this.pending = false;
+    this.releaseTranslationAttachment();
     this.clearSelectionSafely();
     this.prevText = '';
+    this.prevExtractSlots = false;
     this.wrappedCodeKeys = [];
     this.copiedCodeKey = '';
     this.pressedCodeKey = '';
@@ -299,10 +441,16 @@ export struct MarkdownText {
       this.copyResetTimer = -1;
     }
   }
-  @Monitor('text', 'messageId') textChanged(): void {
+  @Monitor('translation') translationChanged(): void {
+    this.syncTranslationAttachment();
+  }
+  @Monitor('text', 'messageId', 'extractTranslationSlots') textChanged(): void {
     const nextText = this.text;
-    const replaced = isMarkdownMessageReplacement(this.prevText, nextText);
+    const nextExtract = this.extractTranslationSlots;
+    const modeChanged = this.prevExtractSlots !== nextExtract || this.prevText.includes('\uE010') !== nextText.includes('\uE010');
+    const replaced = modeChanged || isMarkdownMessageReplacement(this.prevText, nextText);
     this.prevText = nextText;
+    this.prevExtractSlots = nextExtract;
     if (replaced) { this.clearSelectionSafely(); this.cache.reset(); }
     this.readSequence++; this.original = ''; this.pending = false; this.unavailable = false;
     this.parseBlocks();
@@ -379,13 +527,14 @@ export struct MarkdownText {
   }
   private parseBlocks(): void {
     const source = this.original || this.text;
-    const entries = this.streaming ? this.cache.update(source) : undefined;
+    const extractSlots = this.extractTranslationSlots;
+    const entries = this.streaming && !extractSlots ? this.cache.update(source) : undefined;
     const parsed = entries ? entries.map((entry: KeyedMarkdownBlock) => entry.block) :
-      this.documents ? this.documents.parse(source) : parseMarkdown(source);
+      this.documents ? this.documents.parse(source, extractSlots) : parseMarkdown(source, extractSlots);
     const keys = new Map<MarkdownBlock, string>();
     parsed.forEach((block: MarkdownBlock, index: number) => {
       const value = this.ownMessage || block.kind === 'table' ? block.kind : block.source;
-      keys.set(block, entries ? entries[index].key : String(index) + ':' + value);
+      keys.set(block, entries ? entries[index].key : String(index) + ':' + value + (extractSlots ? ':slotted' : ''));
     });
     this.blocks = reconcileBoundRows(this.blocks, parsed, (b: MarkdownBlock) => keys.get(b)!, this, this, 'text', 'text');
   }
@@ -1121,11 +1270,54 @@ export struct MarkdownText {
     }
   }
 
+  @Builder tableCellContent(nodes: MarkdownInline[], size: number, header: boolean, align: TextAlign, slotId: string = '') {
+    if (slotId && this.translation && this.extractTranslationSlots) {
+      Column({ space: 2 }) {
+        this.inlineText(nodes, size, header, align, true)
+        MarkdownTranslationSlot({
+          slot: this.translation.slot(slotId),
+          entry: this.translation,
+          tableCell: true,
+          alignment: align,
+          copyable: this.nativeTextSelection && !this.usesSelectionContainer(),
+          onLink: (address: string): void => this.onLink(address)
+        })
+      }.width('100%').alignItems(HorizontalAlign.Start)
+    } else {
+      this.inlineText(nodes, size, header, align, true)
+    }
+  }
+
   @Builder blockView(block: MarkdownBlock, path: string = '') {
     if (block.kind === 'paragraph') {
-      this.inlineText(block.inlines, this.proseSize, false, TextAlign.Start, false)
+      if (block.slotId && this.translation && this.extractTranslationSlots) {
+        Column({ space: 2 }) {
+          this.inlineText(block.inlines, this.proseSize, false, TextAlign.Start, false)
+          MarkdownTranslationSlot({
+            slot: this.translation.slot(block.slotId),
+            entry: this.translation,
+            copyable: this.nativeTextSelection && !this.usesSelectionContainer(),
+            onLink: (address: string): void => this.onLink(address)
+          })
+        }.width(this.fitContent ? undefined : '100%').alignItems(HorizontalAlign.Start)
+      } else {
+        this.inlineText(block.inlines, this.proseSize, false, TextAlign.Start, false)
+      }
     } else if (block.kind === 'heading') {
-      this.inlineText(block.inlines, this.compact ? Tokens.meta : this.headingSize(block.level), true)
+      if (block.slotId && this.translation && this.extractTranslationSlots) {
+        Column({ space: 2 }) {
+          this.inlineText(block.inlines, this.compact ? Tokens.meta : this.headingSize(block.level), true)
+          MarkdownTranslationSlot({
+            slot: this.translation.slot(block.slotId),
+            entry: this.translation,
+            heading: true,
+            copyable: this.nativeTextSelection && !this.usesSelectionContainer(),
+            onLink: (address: string): void => this.onLink(address)
+          })
+        }.width(this.fitContent ? undefined : '100%').alignItems(HorizontalAlign.Start)
+      } else {
+        this.inlineText(block.inlines, this.compact ? Tokens.meta : this.headingSize(block.level), true)
+      }
     } else if (block.kind === 'code' && this.agentTranscript) {
       ConversationCode({ code: block.text, language: block.language, onBodyTap: this.onBodyTap, hold: this.hold })
     } else if (block.kind === 'code') {
@@ -1158,8 +1350,8 @@ export struct MarkdownText {
       }.width('100%').alignItems(HorizontalAlign.Start)
         .padding({top:this.dockPlan && path !== '0' ? Math.max(0,this.readingPoints(Tokens.body)*0.2-6) : 0})
     } else if (block.kind === 'table') {
-      MarkdownTable({ table: block, cellText: (nodes: MarkdownInline[], header: boolean, align: TextAlign): void =>
-        this.inlineText(nodes, 15, header, align, true) })
+      MarkdownTable({ table: block, cellText: (nodes: MarkdownInline[], header: boolean, align: TextAlign, slotId: string = ''): void =>
+        this.tableCellContent(nodes, 15, header, align, slotId) })
     }
   }
 
@@ -1239,13 +1431,32 @@ export struct MarkdownText {
   }
   @Builder systemBlockView(block: MarkdownBlock, first: boolean = false, blockKey: string = '', quoted: boolean = false) {
     if (block.kind === 'paragraph') {
-      this.systemInlineText(block.inlines, this.profileDisplayProse ? 0.26 : this.paragraphLineSpacingEm, Tokens.body, FontWeight.Normal,
-        TextAlign.Start, false, quoted, !quoted && (this.recapProse || this.profileDisplayProse), false, quoted)
+      Column({ space: 2 }) {
+        this.systemInlineText(block.inlines, this.profileDisplayProse ? 0.26 : this.paragraphLineSpacingEm, Tokens.body, FontWeight.Normal,
+          TextAlign.Start, false, quoted, !quoted && (this.recapProse || this.profileDisplayProse), false, quoted)
+        if (block.slotId && this.translation && this.extractTranslationSlots) {
+          MarkdownTranslationSlot({
+            slot: this.translation.slot(block.slotId),
+            entry: this.translation,
+            copyable: this.nativeTextSelection && !this.usesSelectionContainer(),
+            onLink: (address: string): void => this.onLink(address)
+          })
+        }
+      }.alignItems(HorizontalAlign.Start).width(this.fitContent ? undefined : '100%')
     } else if (block.kind === 'heading') {
-      Column() {
+      Column({ space: 2 }) {
         this.systemInlineText(block.inlines, 0.26, this.headingSize(block.level),
           (this.chatReply || this.compactHeadings) ? (block.level <= 2 ? FontWeight.Bold : 600) : FontWeight.Bold,
           TextAlign.Start, false, quoted || ((this.chatReply || this.compactHeadings) && block.level >= 4), false, false, quoted, block.level)
+        if (block.slotId && this.translation && this.extractTranslationSlots) {
+          MarkdownTranslationSlot({
+            slot: this.translation.slot(block.slotId),
+            entry: this.translation,
+            heading: true,
+            copyable: this.nativeTextSelection && !this.usesSelectionContainer(),
+            onLink: (address: string): void => this.onLink(address)
+          })
+        }
       }.alignItems(HorizontalAlign.Start).width(this.fitContent ? undefined : '100%')
         .padding({ top: (this.chatReply || this.compactHeadings) && !first ? (block.level <= 1 ? 14 : block.level === 2 ? 12 : 10) : 0 })
     } else if (block.kind === 'code') {
@@ -1346,7 +1557,7 @@ export struct MarkdownText {
           .color(this.effectiveDivider())
       }
       Flex({ direction: FlexDirection.Row, alignItems: ItemAlign.Stretch }) {
-        ForEach(row.cells, (cell: MarkdownInline[], index: number) => this.systemTableCell(cell, table, index, row.header),
+        ForEach(row.cells, (cell: MarkdownInline[], index: number) => this.systemTableCell(cell, table, index, row.header, row.cellSlotIds ? row.cellSlotIds[index] : ''),
           (cell: MarkdownInline[], index: number) => 'cell.' + String(index) + '.' + markdownTableCellKey(cell))
       }
         .backgroundColor(row.header
@@ -1356,12 +1567,22 @@ export struct MarkdownText {
             : this.effectiveTableSurface())
     }
   }
-  @Builder systemTableCell(cell: MarkdownInline[], table: MarkdownBlock, index: number, header: boolean) {
-    Column() {
+  @Builder systemTableCell(cell: MarkdownInline[], table: MarkdownBlock, index: number, header: boolean, slotId: string = '') {
+    Column({ space: 2 }) {
       this.systemInlineText(cell, 0.22, this.chatReply ? 14.5 : Tokens.meta, header ? 600 : FontWeight.Normal,
         this.systemTableTextAlign(table, index),
         this.cellNeedsBreakAll(cell, this.tableCellWidth(table, index), header),
         false, false, false, false, 0, true)
+      if (slotId && this.translation && this.extractTranslationSlots) {
+        MarkdownTranslationSlot({
+          slot: this.translation.slot(slotId),
+          entry: this.translation,
+          tableCell: true,
+          alignment: this.systemTableTextAlign(table, index),
+          copyable: this.nativeTextSelection && !this.usesSelectionContainer(),
+          onLink: (address: string): void => this.onLink(address)
+        })
+      }
     }
       .width(this.tableCellWidth(table, index))
       .flexShrink(0)

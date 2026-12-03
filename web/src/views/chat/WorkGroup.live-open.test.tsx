@@ -141,8 +141,10 @@ describe.each(["assistant", "agents"] as const)("%s compact execution", (style) 
     expect(host.textContent).not.toContain("Latest progress.");
     tap();
     expect(detailText()).toContain("Latest progress.");
+    expect(detail()?.contains(slot())).toBe(true);
     draw(style, seg(finished), false);
-    expect(slot()).toBe(originalSlot);
+    expect(detail()?.contains(slot())).not.toBe(true);
+    expect(host.querySelectorAll("[data-latest-text]")).toHaveLength(1);
     expect(slot()?.querySelectorAll("[data-answer]")).toHaveLength(1);
     expect(slot()?.textContent).toContain("Final result.");
   });
@@ -151,6 +153,7 @@ describe.each(["assistant", "agents"] as const)("%s compact execution", (style) 
     draw(style, seg(steps), true);
     tap();
     expect(detailText()).toContain("Earlier text.");
+    expect(detailText()).toContain("Latest text.");
     draw(style, seg([...steps, tool(3, false)]), true);
     expect(header().getAttribute("aria-expanded")).toBe("true");
     expect(detailText()).toContain("echo 3");
@@ -233,10 +236,11 @@ describe.each(["assistant", "agents"] as const)("%s folded history", (style) => 
     expect(before.id).not.toBe(after.id);
     const expand = vi.fn(async () => draw(style, after, true, expand));
     draw(style, before, true, expand);
-    const originalSlot = slot();
     tap();
+    const openSlot = slot();
+    expect(detail()?.contains(openSlot)).toBe(true);
     await settle();
-    expect(slot()).toBe(originalSlot);
+    expect(slot()).toBe(openSlot);
     expect(expand).toHaveBeenCalledTimes(1);
     expect(header().getAttribute("aria-expanded")).toBe("true");
     expect(detailText()).toContain("echo 1");

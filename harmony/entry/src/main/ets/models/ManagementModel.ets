@@ -269,15 +269,15 @@ export class ManagementModel {
     const target = modePage ? model.target() : '';
     this.selectedTarget = target;
     this.error = ''; this.loading = true; this.saving = false; this.rows = []; this.data = {}; this.purpose = {}; this.providers = [];
-    this.catalogPurposes = []; this.providerModels = []; this.selectedId = page === 'translation' ? 'kb' : '';
+    this.catalogPurposes = []; this.providerModels = []; this.selectedId = '';
     this.catalogRows = []; this.catalogMarkets = []; this.preview = {}; this.operation = {}; this.extensionDetail = {}; this.extensionDetailMissing = false;
     this.extensionConfigFields = []; this.extensionSecretFields = []; this.auth = {}; this.authPrompt = {}; this.authFields = [];
     this.extensionSchemaSupported = true;
     this.connectorPrompt = {}; this.connectorFields = []; this.channelDetail = {}; this.channelPrompt = {}; this.channelFields = [];
     this.scheduleRuns = []; this.triageUnsupported = false;
     try {
-      if (page === 'appearance' || page === 'notifications' || page === 'urgent_calls' || page === 'privacy' || page === 'diagnostics' || page === 'phone') return;
-      if (['models','models_catalog','model_purpose','translation'].includes(page)) {
+      if (page === 'appearance' || page === 'notifications' || page === 'urgent_calls' || page === 'translation' || page === 'privacy' || page === 'diagnostics' || page === 'phone') return;
+      if (['models','models_catalog','model_purpose'].includes(page)) {
         const catalog = await this.read('/api/v1/model-config', model);
         if (!this.active(model, generation, scope)) return;
         this.data = catalog;
@@ -290,7 +290,7 @@ export class ManagementModel {
           else this.error='no_capability';
           return;
         }
-        const preferred = page === 'translation' ? 'kb' : 'assistant';
+        const preferred = 'assistant';
         const selected = this.catalogPurposes.find((row: Record<string, Object>) => Wire.text(row, 'id') === (this.selectedId || preferred)) || this.catalogPurposes[0];
         if (selected) await this.loadPurpose(model, selected, generation, scope);
       } else if (modePage) {

@@ -32,6 +32,7 @@ export class NativeNotifications {
       'extension_ui_stream_v1',
       'elicitation',
       'file_transfer',
+      'counts_view',
       'todo_view',
       'todo_places',
       'todo_timeline',

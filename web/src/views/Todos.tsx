@@ -623,6 +623,7 @@ function TodosWorkspace({
         openFromList={openFromList}
         toggleDone={toggleDone}
         onCreated={setActiveId}
+        selectRow={(id) => bulk.enter([id])}
       />
       {categoriesFor === categoryTarget && categoryCatalog.settings && (
         <Suspense fallback={<Dialog open onClose={closeCategories} title={t("todo-categories.manage")}><Loading /></Dialog>}>
