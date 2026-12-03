@@ -100,5 +100,6 @@
   "todo_title": "ToDoに追加（{count}件）",
   "todo_add": "追加",
   "todo_add_short": "ToDoに追加",
-  "todo_due": "期限"
+  "todo_due": "期限",
+  "empty_noise": "折りたたまれたメッセージはありません"
 }

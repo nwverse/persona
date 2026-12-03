@@ -1641,45 +1641,10 @@ type questions struct {
 }
 
 func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, args json.RawMessage) (string, error) {
-	var a struct {
-		Questions []struct {
-			Question    string                 `json:"question"`
-			Header      string                 `json:"header"`
-			MultiSelect bool                   `json:"multiSelect"`
-			Options     []proto.QuestionOption `json:"options"`
-		} `json:"questions"`
-		// Wait false: the card goes up and the tool returns at once (ask_later.go). Unset is true.
-		Wait          *bool  `json:"wait"`
-		DecisionScope string `json:"decision_scope"`
-		WhyOwner      string `json:"why_owner"`
-		OwnerAction   string `json:"owner_action"`
-	}
-	if err := json.Unmarshal(args, &a); err != nil || len(a.Questions) == 0 {
-		return "", fmt.Errorf("questions are required")
-	}
-	if a.WhyOwner != "" && !slices.Contains(whyOwners, a.WhyOwner) {
-		return "", fmt.Errorf("why_owner is one of %s", strings.Join(whyOwners, ", "))
-	}
-	if a.OwnerAction != "" && !slices.Contains([]string{"personal_unlock", "login", "second_factor", "experience_check", "spending"}, a.OwnerAction) {
-		return "", errors.New("owner_action must name a personal unlock, login, second factor, experience check or spending")
-	}
-	var da askDeadlineArgs
-	if err := json.Unmarshal(args, &da); err != nil {
-		return "", fmt.Errorf("arguments: %v", err) // a deadline or reversible of the wrong type is no deadline to ignore
-	}
 	now := time.Now()
-	deadline, err := readAskDeadline(da, now)
+	a, da, deadline, err := parseAskUserArgs(args, now)
 	if err != nil {
 		return "", err
-	}
-	if a.DecisionScope != "" && a.DecisionScope != "internal" && a.DecisionScope != "owner" {
-		return "", errors.New("decision_scope must be internal or owner")
-	}
-	if a.WhyOwner == "" && a.OwnerAction == "" && a.DecisionScope != "internal" {
-		return "", errors.New("say decision_scope=internal for execution questions, or supply why_owner/owner_action for an owner decision; personal unlocks must use owner_action=personal_unlock, never provide a private key")
-	}
-	if a.DecisionScope == "internal" && (a.WhyOwner != "" || a.OwnerAction != "") {
-		return "", errors.New("an owner reason or personal action cannot be labelled internal")
 	}
 	if a.DecisionScope == "internal" && s.justMeNow(machine, sessionID) {
 		return "", errors.New("cannot route an internal ask_user during a private (Just me) turn: decide execution details yourself or supply why_owner/owner_action for an owner decision")
@@ -1716,14 +1681,7 @@ func (s *Service) toolAskUser(ctx context.Context, machine, sessionID string, ar
 			Recommend: askRecommend(da, i, q.Options)})
 	}
 	keepAskDecision(&ix, da, deadline)
-	if !deadline.At.IsZero() && deadline.Reversible && (a.OwnerAction != "" || a.WhyOwner == whyVisible || a.WhyOwner == whyIrreversible) {
-		return "", errors.New("personal actions, outward writes, spending and irreversible decisions cannot take a default")
-	}
 	markRecommended(s.lang(ctx), s.location(ctx), ix.Questions, deadline)
-	// Answers come back keyed by question text: two questions with the same text would lose one answer.
-	if proto.HasDuplicateQuestionText(ix.Questions) {
-		return "", i18n.Err("hub-hub.duplicate_question")
-	}
 	if questionOwnerSource(ix) != "" {
 		if err := s.promoteSupervision(sessionID); err != nil {
 			return "", err
@@ -2543,6 +2501,63 @@ func (s *Service) healthTools(ctx context.Context, machine, session string) []pr
 		return nil
 	}
 	return localizedMCPTools(toolsNamed(healthToolNames), s.toolLanguage(ctx))
+}
+
+// askUserCall is what ask_user is called with.
+type askUserCall struct {
+	Questions []struct {
+		Question    string                 `json:"question"`
+		Header      string                 `json:"header"`
+		MultiSelect bool                   `json:"multiSelect"`
+		Options     []proto.QuestionOption `json:"options"`
+	} `json:"questions"`
+	// Wait false: the card goes up and the tool returns at once (ask_later.go). Unset is true.
+	Wait          *bool  `json:"wait"`
+	DecisionScope string `json:"decision_scope"`
+	WhyOwner      string `json:"why_owner"`
+	OwnerAction   string `json:"owner_action"`
+}
+
+// parseAskUserArgs reads and checks an ask_user call as of now: questions, the decision rights and the deadline. The
+// notify judgment evaluation reads the model's calls with it too.
+func parseAskUserArgs(args json.RawMessage, now time.Time) (a askUserCall, da askDeadlineArgs, deadline askDeadline, err error) {
+	if err := json.Unmarshal(args, &a); err != nil || len(a.Questions) == 0 {
+		return a, da, deadline, fmt.Errorf("questions are required")
+	}
+	if a.WhyOwner != "" && !slices.Contains(whyOwners, a.WhyOwner) {
+		return a, da, deadline, fmt.Errorf("why_owner is one of %s", strings.Join(whyOwners, ", "))
+	}
+	if a.OwnerAction != "" && !slices.Contains([]string{"personal_unlock", "login", "second_factor", "experience_check", "spending"}, a.OwnerAction) {
+		return a, da, deadline, errors.New("owner_action must name a personal unlock, login, second factor, experience check or spending")
+	}
+	if err := json.Unmarshal(args, &da); err != nil {
+		return a, da, deadline, fmt.Errorf("arguments: %v", err) // a deadline or reversible of the wrong type is no deadline to ignore
+	}
+	deadline, err = readAskDeadline(da, now)
+	if err != nil {
+		return a, da, deadline, err
+	}
+	if a.DecisionScope != "" && a.DecisionScope != "internal" && a.DecisionScope != "owner" {
+		return a, da, deadline, errors.New("decision_scope must be internal or owner")
+	}
+	if a.WhyOwner == "" && a.OwnerAction == "" && a.DecisionScope != "internal" {
+		return a, da, deadline, errors.New("say decision_scope=internal for execution questions, or supply why_owner/owner_action for an owner decision; personal unlocks must use owner_action=personal_unlock, never provide a private key")
+	}
+	if a.DecisionScope == "internal" && (a.WhyOwner != "" || a.OwnerAction != "") {
+		return a, da, deadline, errors.New("an owner reason or personal action cannot be labelled internal")
+	}
+	if !deadline.At.IsZero() && deadline.Reversible && (a.OwnerAction != "" || a.WhyOwner == whyVisible || a.WhyOwner == whyIrreversible) {
+		return a, da, deadline, errors.New("personal actions, outward writes, spending and irreversible decisions cannot take a default")
+	}
+	// Answers come back keyed by question text: two questions with the same text would lose one answer.
+	asked := make([]proto.Question, len(a.Questions))
+	for i, q := range a.Questions {
+		asked[i].Question = q.Question
+	}
+	if proto.HasDuplicateQuestionText(asked) {
+		return a, da, deadline, i18n.Err("hub-hub.duplicate_question")
+	}
+	return a, da, deadline, nil
 }
 
 // notifyUserArgs is what notify_user is called with.

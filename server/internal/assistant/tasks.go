@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -320,6 +321,10 @@ type PlanTask struct {
 	// good, so the slot stays counted through the metrics/ledger gap. Never serialized (admission.go).
 	admissionRelease      func()
 	admissionClaimMachine string
+	// launchAttempted, when non-nil, records that this start attempted a node launch or reached an
+	// unconfirmed no-replay outcome. Completion hooks use it to tell a pre-launch early return apart
+	// from an unconfirmed node launch. Never serialized.
+	launchAttempted *atomic.Bool
 }
 
 // Keep the default protection unless the owner opted into instructions only. Spawned helpers keep their caller's mode.
@@ -518,6 +523,10 @@ type tasksState struct {
 	todoVersion    uint64
 	overlapCache   map[string]planOverlapCache
 	overlapRefresh map[string]uint64
+	// admissionClaimsRecovered records that startup recovery has swept persisted stale admission-queue claims once.
+	admissionClaimsRecovered atomic.Bool
+	// admissionDispatching tracks admission-queue retries currently in flight in this process (by todo ID), under mu.
+	admissionDispatching map[string]int
 }
 
 func newTasksState() tasksState {

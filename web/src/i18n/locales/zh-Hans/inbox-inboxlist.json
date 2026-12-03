@@ -100,5 +100,6 @@
   "todo_title": "加入待办（{count} 条）",
   "todo_add": "添加",
   "todo_add_short": "加入待办",
-  "todo_due": "截止"
+  "todo_due": "截止",
+  "empty_noise": "暂无已折叠的消息"
 }

@@ -305,6 +305,11 @@ type relayMsg struct {
 	// CardRouted ties a digest card to its current ladder rung.
 	CardRouted  bool `json:"card_routed,omitempty"`
 	CardRetried bool `json:"card_retried,omitempty"`
+	// CardQuestion and CardAnswer carry the owner's original question and
+	// answer summary across the follow-up retry so an escalated Needs you
+	// to-do keeps full context without re-parsing localized prompt text.
+	CardQuestion string `json:"card_question,omitempty"`
+	CardAnswer   string `json:"card_answer,omitempty"`
 	// Internal marks a message meant only for the assistant, such as a card-ledger report or a card routed away
 	// from the owner. queuedRelays leaves it out of the queue shown above the composer; delivery is unchanged. A
 	// version that does not know it drops it on its next save: the relay then shows above the composer until it is
