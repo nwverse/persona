@@ -112,6 +112,36 @@ describe("a Health conversation's /persona link with the module off", () => {
     expect(chat()?.dataset.chat).toBe("hub/plain-c1");
     expect(chat()?.dataset.at).toBe("item-1");
   });
+
+  it("moves a Health conversation known only from the assistant payload", async () => {
+    // b6d3a81fda lists conversations on the assistant too; a row that reached no list still names its space.
+    setModuleSwitchedOff("health", true);
+    Object.assign(getState(), {
+      loaded: true,
+      sessions: {},
+      sessionSummaries: [],
+      assistant: { machine_id: "hub", main: "main-a", conversations: [healthRow] },
+    });
+    await open("health-c1", "item-1");
+    expect(location.pathname).toBe("/tracks/health/health-c1");
+    expect(location.search).toBe("?at=item-1");
+    expect(chat()).toBeNull();
+  });
+
+  it("moves a Health conversation stored on another computer to the archive, target kept", async () => {
+    // b6d3a81fda: a conversation runs on its own computer, not the assistant's; the archive redirect must still win.
+    setModuleSwitchedOff("health", true);
+    const remote = { ...healthRow, machine_id: "mac" };
+    Object.assign(getState(), {
+      loaded: true,
+      sessions: { mac: [remote] },
+      assistant: { machine_id: "hub", main: "main-a", conversations: [remote] },
+    });
+    await open("health-c1", "u1#0");
+    expect(location.pathname).toBe("/tracks/health/health-c1");
+    expect(location.search).toBe("?at=u1%230");
+    expect(chat()).toBeNull();
+  });
 });
 
 describe("the same link with the module on", () => {
@@ -124,6 +154,20 @@ describe("the same link with the module on", () => {
     await open("health-c1", "item-1");
     expect(location.pathname).toBe("/persona/health-c1");
     expect(chat()?.dataset.chat).toBe("hub/health-c1");
+    expect(chat()?.dataset.at).toBe("item-1");
+  });
+
+  it("opens an ordinary conversation stored on another computer, on that computer", async () => {
+    // b6d3a81fda: the row's own machine_id names the chat's computer when it differs from the assistant's.
+    const remote = { ...plainRow, machine_id: "mac" };
+    Object.assign(getState(), {
+      loaded: true,
+      sessions: { mac: [remote] },
+      assistant: { machine_id: "hub", main: "main-a", conversations: [remote] },
+    });
+    await open("plain-c1", "item-1");
+    expect(location.pathname).toBe("/persona/plain-c1");
+    expect(chat()?.dataset.chat).toBe("mac/plain-c1");
     expect(chat()?.dataset.at).toBe("item-1");
   });
 });

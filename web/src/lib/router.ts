@@ -133,7 +133,7 @@ export function parse(path: string, search = ""): Route {
   if (p[0] === "tracks" && p[1] === "new" && !p[2]) return { name: "track-new" };
   if (p[0] === "tracks" && p[1]) {
     const fresh = p[2] === "new" && !p[3];
-    return fresh ? { name: "track", slug: p[1], fresh: true } : { name: "track", slug: p[1], sid: p[2] || undefined, ...(trackAt && p[2] ? { at: trackAt } : {}) };
+    return fresh ? { name: "track", slug: p[1], fresh: true } : { name: "track", slug: p[1], sid: p[2] || undefined };
   }
   if (p[0] === "assistant") return { name: "profile" };
   if (p[0] === "inbox") {
@@ -380,6 +380,11 @@ export function replaceReturnedEntry(url: string, state: unknown) {
 /** Notifies route subscribers after an out-of-band `history.replaceState` (such as consuming `?at=`). */
 export function syncRouteAfterReplace() {
   routeChanged();
+}
+
+/** Whether this address was reached by Back / Forward, without taking it (the page that restores its spot does). */
+export function peekReturn(): boolean {
+  return returnedTo !== "" && returnedTo === location.pathname + location.search;
 }
 
 /** Whether the page now at the address was reached by Back / Forward (once: the next call says no). */

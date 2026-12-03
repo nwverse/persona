@@ -118,7 +118,7 @@ Relationship to other docs:
    (`docs/extensions/secret-providers.md` "In the apps").
 5. Never write `glassEffect` or `.glass` directly. Go through `.surface` and `.themedButton`.
 6. Docs are English only. User-visible strings go through the string catalogs (section 5.5).
-7. Apple confirmations use `.accessibleConfirmationDialog` (`apple/Persona/DesignSystem/WindowTextSize.swift`), never SwiftUI's `.confirmationDialog` directly in a page. Through the interface's xxxLarge cap it is the existing confirmation dialog; above the cap it presents an alert, whose labels and button capsules use compatible traits. Keep every action label on one line under rule 3. Set `hasCancel: true` exactly when the existing actions already include Cancel; otherwise the alert adds Cancel once. `ConfirmationDialogRuleTests` rejects direct calls.
+7. Apple confirmations use `.accessibleConfirmationDialog` (`apple/Persona/DesignSystem/WindowTextSize.swift`). The shared component uses a confirmation dialog through xxxLarge and an alert above it. Set `requiresVisibleCancel: true` on a confirmation with a payload when Cancel must stay visible even if iOS would use a popover. That confirmation uses an alert at every text size. Keep every action label on one line under rule 3. Set `hasCancel: true` when the actions already include Cancel. The alert adds it otherwise. `ConfirmationDialogRuleTests` rejects direct SwiftUI confirmation dialog calls.
 
 ### 1.3 Enforcement today
 
@@ -316,7 +316,7 @@ Outside the scale: composer 32 (`Shell.composerRadius`, `apple/Shared/Design/The
 - Widths: `readable` 560 (web chat column 880, pages 760), sidebar 340/400/480, drawer `min(0.82 x width, 380)` (Android the same).
 - Android regular-window pages keep `Tokens.Size.splitPageMin` (400dp, matching iOS) beside a column. Where the ordinary column and page do not fit, the Assistant sidebar and Agents list overlay a full-width page with the existing scrim; a scrim tap or row pick dismisses it and the existing sidebar control reopens it. Separating hinges retain their existing safe split; compact drawers and wide-window geometry stay unchanged (`docs/android/android-design.md`, section 3.1; #9170).
 - Android's bottom bar of a page's actions stops at `Tokens.Size.readable` (560dp, the same logical width as iOS's `Theme.Size.readable`) on a wide window and is centered, in every style: the to-do page's Complete / Reopen and Hand to agent, as iOS's row of pills (#9009, #9008). The page frame alone keeps a bottom bar within `ReadingWidth` + 40dp (800dp), which left each of two buttons about 370dp wide on a tablet or an unfolded screen. The cap grows with the text size, `Tokens.Size.readable` times the font scale (at least 1) up to the page frame's limit, as the tool arguments' label column does with `box120`: a fixed 560dp cut the Japanese 「エージェントに任せる」 from 1.3 times the text size in Glass (1.5 in Brief and Board), where the uncapped bar showed it whole, and this bar has no stacked form as iOS's `StackingButtonRow` gives its row. A window narrower than the cap, a phone upright, keeps the bar's width (`docs/android/android-design.md`, section 3.1).
-- Android rich-message table columns: `RichTextTokens.tableColumnMinimum` 160 dp and `tableColumnMaximum` 220 dp include the cell padding and scale with the message's font size; they do not alter a table that fits the upstream renderer unchanged.
+- Android rich-message table columns and inline rich-text geometry: `RichTextTokens.tableColumnMinimum` 160 dp and `tableColumnMaximum` 220 dp include the cell padding and scale with the message's font size (they do not alter a table that fits the upstream renderer unchanged); `RichTextTokens` also reads generated `Tokens.Android.Size.*` dimensions (`spec/tokens/dimension-android.json`) for inline file chips (6 dp radius, 1 dp border), borderless inline-code pills (4.5 dp radius), external-link micro-arrows, soft link underlines, and Brief code/quote frames (`docs/android/android-design.md`, section 2.1).
 - `cardColumn` 330 is the minimum logical column width of an adaptive machine card: iOS pt and Android dp, with the shared token's `px` representing each platform's design unit rather than a physical pixel. `spec/tokens/dimension.json` is the cross-platform record; Android reads the generated `Tokens.Size.cardColumn`.
 - Sidebar rows: `Theme.Sidebar` (`apple/Shared/Design/SidebarMetrics.swift`), 44 on iOS; 24/28/32 on Mac; web 32 (touch 44 via a hit-area expander). The web's top-level headings (Pages, Persona chats, Personal Agents, Agents) take `--sidebar-heading`, 24 (touch 44), the height of the tallest control a heading carries, the Agents title row's fold-all button (#10637; iOS's `SidebarHeadingBox`, #10561).
 - A To-dos row's "OK: ‹option›" (iOS, hubs with `todo_view`, from #10465's switch-on): `todoAnswerMax` 260, the widest
@@ -508,7 +508,9 @@ on-demand model panel, not the everyday Assistant home (#6887).
   Failed · Tap to Retry, a thin accent bar along the bottom while it waits or uploads, and the photos' ✕ at the top
   corner (hit through `tapTargetOutset(.all)`). Up to 10, three uploading at once; a tap on a failed card tries again. Send waits for them as for a video.
 - Web attachments (#15408): photos and remote files share one wrapping strip above the field with an 8 px gap.
-  The 52 px tiles use the card radius and an inset `line` border. A 1 px frame leaves the border visible around
+  The 52 px tiles use the control radius (8 px) and an inset `line` border: the strip sits on the composer card's 6 px
+  padding, so the tiles' corners are concentric with the card's 14 px ones; the picture inside its 1 px frame takes 7 px.
+  Quote, forward and pasted-text bars there take the control radius too (the 2026-12-02 radius pass). A 1 px frame leaves the border visible around
   white screenshots. Photos open in the markup editor. Remote files reuse the Files panel glyphs and show size,
   upload progress, or a retry action. Both use the tray's circular `touch-hit-corner` remove control, visible on
   hover, keyboard focus, and touch. The strip takes up no room when empty. `FileTiles` loads its tile body on the
@@ -519,7 +521,9 @@ on-demand model panel, not the everyday Assistant home (#6887).
   dark 28 px circle (`ink` fill, `surface` icon, 40% when it can't be pressed): a filled plane for Send (**Queue message**
   while the Agent works or needs you), a 10 px square for Stop (never red), round voice in an idle empty box, the main
   conversation's not-ready button as a pill in the same fill. With something typed while the Agent works, a second Stop
-  sits left of voice. No @ or / button: typing them opens their menus. The model pill is the `trailing` slot and the
+  sits left of voice. Where the running status bar above shows **Interrupt Esc** (an Agent chat, from `sm`, 640 px, up),
+  the box draws neither Stop (the owner, 2026-12-02: two stops for one action); a narrow screen, where the bar hides its
+  Interrupt, and Persona's conversations, which have no bar, keep them. No @ or / button: typing them opens their menus. The model pill is the `trailing` slot and the
   picker the `leading` one, in an Agent chat and in a Persona chat (#5033; the new-chat page has no picker). The card is the
   `composer` container whose width sets the pill's and the picker's modes ("Model pill and unified model panel" in 3.8).
 - Web + / @ panel (#5324, `ComposerPanel.tsx`): one panel for both entries, 480 px and never wider than the composer
@@ -556,8 +560,10 @@ on-demand model panel, not the everyday Assistant home (#6887).
   while waiting. Fresh results preserve the selected identity while it is available.
 - Editing state (web, #4503): editing the last message puts its words and quotes back into the box under a one-line bar at the box's top, above the context chips and quote bars. The bar has an accent pencil, **Editing last message** (`ink-2`, medium), a truncating hint (`ink-3`, precise pointers only) and a × with the quote bar's 24 px look. It is the only sign of the state, and the text field stays the same field. The irreversible step (the rewind) waits for an explicit send, which the bar's hint names. Esc or × leaves with nothing changed (`docs/web/web.md` "Pages", **Edit last message**).
 - Queued messages (web, #5327): drawn as cindy's pending queue at the owner's request (where cindy and the older design
-  differ, cindy wins for this area). They sit in the composer's `top` slot, first in the card, flush with its border and
-  edges, with a `line` hairline between them and the input; the card's own border and focus ring hold both. List: at
+  differ, cindy wins for this area). They sit in the composer's `top` slot: a tab on the card's top edge (the owner, 2026-12-02):
+  a surface beside the card, so its top corners take the card radius (`--radius-card`, 14 px), and one radius narrower
+  on each side, so its sides rise where the card's corners end; a `line` border on its top and sides, and its foot
+  tucked 4 px under the card's edge, so the queue reads as part of the composer without widening it. List: at
   most 196 px, then it scrolls; padding 4 px sides, 6 px top. Row: 8 px radius, 2 px vertical padding, 6 px gap, one
   line of 13 px / 1.25 text, `ink-2` at rest and `ink` with the `hover` fill while hovered or focused; no visible
   number (labels carry the index). Left, a 20 px drag handle (`grip` icon, 12 px, `ink-3`) shown with the row's actions;
@@ -576,11 +582,13 @@ on-demand model panel, not the everyday Assistant home (#6887).
   `ShellComposerBar`, queued messages (`ComposerQueuedTop`) and task routing (`ComposerRouteTop`) sit in the
   composer's `top` slot (`ComposerTopSlot`), fused into the top edge of `ComposerSurface` above a `Theme.Size.hairline`
   divider (`Theme.Shell.composerStroke`), while floating answer cards (`QuestionDock`) stay above the status bar. The
-  collapsed queue is one concise row (clock icon, `N queued`, first-message preview, expand chevron, and one-tap
-  **Send Now** when the session steers queued messages; stacking **Send Now** onto a second line via `ViewThatFits` at
-  `Theme.interfaceLargestTypeSize` so button text never wraps). Tapping the header expands the scrollable list (up to
-  three visible rows) inside the same top edge with edit/reorder/copy/delete menus, folded relayed messages, and
-  in-flight sending rows. Agent chats (`.dev`) keep the standalone `QueueStrip`.
+  collapsed queue gives the first-message preview its own line below the clock, `N queued` and expand chevron (#20412).
+  The header has larger insets from the rounded corners, and spacing below the divider separates the queue from the
+  input. The one-tap **Send Now** action uses a secondary themed button when the session steers queued messages.
+  At `Theme.interfaceLargestTypeSize` it stacks below the summary so its label stays on one line. Both controls use
+  the standard minimum touch height. Tapping the summary expands the scrollable list (up to three visible rows)
+  inside the same top edge with edit/reorder/copy/delete menus, folded relayed messages, and in-flight sending rows.
+  Agent chats (`.dev`) keep the standalone `QueueStrip`.
 - Single-slot advisory banner arbitration (iOS Assistant conversations, #16165, `ComposerBannerCoordinator`): secondary
   advisories above the Assistant composer (`ModelFallbackCard`, `UltracodeLostNote`, `CompactionSlot`,
   `PushHealthNotice`, ended voice call line, and `SuggestionPill`) share a single slot in priority order. Critical
@@ -793,6 +801,7 @@ on-demand model panel, not the everyday Assistant home (#6887).
   no clicks. Where it goes is measured when the pointer or the focus comes into the bubble's row, and only its classes
   change, so the button Tab reached keeps the focus (`docs/web/web.md`, "The hover bar beside your bubbles").
 - Android Markdown tables in chat and file previews (`ReadableMarkdownTable`): a table that fits the upstream renderer stays unchanged. In a wide one, short columns keep their natural width, long columns wrap between the font-scaled `RichTextTokens` minimum and maximum, and only the table scrolls sideways. Share pictures keep the unchanged static table.
+- Android chat rich-text hyperlinks, inline file chips, code and quotes (`RichTextChips`, `ChatRichTextSpans`, `ReplyBlocks`; `docs/android/android-design.md`, sections 2.1–2.2): hyperlinks read `PersonaPalette.link` (`accent` on Glass and Board; editorial ink-blue `#1B5698` light / `#7AB8FF` dark on Brief, synced with manual non-`Style` `ThemeColor` overrides) with a soft baseline-offset underline, and external `http(s)://` links attach a non-breaking trailing micro-arrow (`ArrowUpRight`) without altering `AnnotatedString.text`. Verified `persona-path:` file references render as measured `InlineTextContent` chips (`fileChipFill` + 1 dp `fileChipBorder`, semantic file icon in `palette.link`, folded parent prefix + file name + monospace `:line`, raw `alternateText` preserved for copy and selection), visually distinct from borderless `inlineCodeFill` inline code pills. Code blocks (including URL-bearing blocks) share `JCodeBlock` on `codeSurface` / `codeHeader` / `codeBorder`, and `ReplyQuote` uses `quoteFill` + `quoteBar` while keeping its four-line fold.
 - Android tool diffs (`DiffView`, an Edit / MultiEdit / Write call's detail): as iOS `DiffView`, an added or removed line sits on the palette's diff fill (`diffAddFill` / `diffDelFill`: Glass reads `Tokens.Common.<Light|Dark>.Diff`, iOS `Theme.Diff.addFill` / `delFill`; Brief and Board keep their own diff hue at the tokens' strength), the words that changed in a paired line on the deeper emphasis (`diffAddEmphasis` / `diffDelEmphasis`, the generated `Tokens.Common.<Light|Dark>.Diff.addEmphasis` / `delEmphasis` from `spec/tokens`, iOS `addEmphasis` / `delEmphasis`; the older `diffAddWord` / `diffDelWord` stay for the extension review), the sign and the +N −N keep the plain diff colors, and the code stays the label color. Long runs of unchanged lines fold into one quiet row until Show All; a Codex patch shows whole, on plain rows with no tint and no word marks. No second diff component: the Git page and the extension review keep their own surfaces.
 - Web Markdown tables in replies: a column is as narrow as its words. Headers never wrap and have no minimum width; a
   cell whose words fit one line in about 5.5em stays on one line with no minimum; only longer cells keep 7em, so a
@@ -837,6 +846,9 @@ on-demand model panel, not the everyday Assistant home (#6887).
   changes, never on a timer, a refresh or the app back in front.
 
 ### 3.3 Cards and surfaces
+
+Web task acceptance uses one inset card per criterion: readable status, original evidence, dated external observations, and reviewer provenance. Existing authenticated file/HTML viewers and image thumbnails open the evidence. Unknown or old PR observations never imply a current merge. Review-list progress counts the criteria marked met by the current ledger, excluding server-expired evidence. The Needs You panel places decisions above optional owner acceptance, retaining their existing separate count meanings; combined tasks appear once, with a compact acceptance summary below their decision. Full detail uses the same order. Revision-bound per-item Pass/Return reuse Button and Dialog; returning requires a reason, preserves that draft on failure, and never changes another criterion or answers a task-level decision.
+
 
 | Component | Use | Source |
 | --- | --- | --- |
@@ -920,6 +932,12 @@ The answerable decision row (iOS, #3804; `apple/Persona/Views/Assistant/Tasks/De
 
 The brief box (web and Android, #3822; `web/src/views/assistant/TaskBrief.tsx`, `android/feature/chat/src/main/kotlin/persona/feature/chat/PlanTaskBrief.kt`) shows what a task is held to. The web draws it on the plan card before **Start** and on the to-do's page above its criteria; Android draws it on the open plan card before **Start**. It adds no surface: it is the inset well the review checklist already uses (`rounded-control`, `bg-inset`, `shadow-hairline`), with the closeout card's label / value rows. Whose words a line holds is never left to styling: the owner's own are introduced as theirs with the date, work they did not ask for names who started it, and a brief made later says it was reconstructed and labels the hand-over prompt as that. Long text is held to a few lines with **Show all** in place (principle 2). On the plan card the whole brief is folded to who asked and one line that counts the rest, behind that one control, and the card's buttons stay at the bottom edge of the tray it scrolls in: added detail never puts a pending request's answer out of reach (section 4.8). The criteria keep one list, the review checklist's own (met, missing, open, not checked); under it a finished task adds only the criteria a scope change dropped (`--ink-3`, the undo mark, the criterion struck through, the word and the change that dropped it) and what was done beyond the brief. Overdue is a caution chip (`--orange` on `--orange-tint` with the clock) plus a sentence, not a tint over the box. Other clients that draw a brief keep the same first lines and add the dropped state to their one list of criteria.
 
+Web criterion evidence uses a compact owner-review row for everyday task owners (#19473). Only a current owner-authored pass folds by default: the criterion remains readable, with a single green owner-pass/time receipt and a quiet small text action to return it with a reason. Criteria share one surface with hairline dividers; the state and title share their first line. Unresolved checks use normal-weight small secondary outlined `Button` actions, matching the approved acceptance prototype. The criterion disclosure exposes its evidence without changing the review. Expired, missing and failed checks stay expanded and retain their available review actions; agent and supervisor reports are not owner acceptance. Action labels retain criterion-scoped accessible names and the existing touch target minimum. This follows the compact caption hierarchy of `apple/Persona/Views/Assistant/Tasks/SupervisionViews.swift`; no Apple behavior changes. Disclosure is immediate, including reduced motion.
+
+Expanded Web acceptance cards show their core products above the compact criterion summary (#19473): current criterion artifacts and the latest supervisor checks reuse the read-only file/HTML viewer, image thumbnails and dated PR observations. When file or image products are not registered, a bounded manager read may return only final words from a linked, ended task turn; pre-binding, peer, side-conversation and unfinished turns cannot supply it. Client fallback parses files through the existing path-presence cards and safe links, never prose as a live PR state. The same product section serves the needs-you tray and conversation conclusion, appears only once in each card, and preserves the separate owner request and acceptance contract.
+
+
+
 **Background tasks panel** (web, #5421, the owner's requested alignment with cindy's Background tasks tab, `BackgroundTasksBody`; `web/src/views/chat/BackgroundPanel.tsx`). An Agent's side panel, opened only by hand (the top bar's button, the loop mark, a workflow card, `/workflows`). Under the side panel's header (Background tasks, list mark):
 - sections **Running** and **Completed**, 11 px medium headings in `--ink-3`;
 - rows of a 20 px round kind mark on the chip fill, a 13 px status mark and the 13 px title, with an 11 px meta line ("status · n/m Agent · duration · tokens · tool uses"); only a failure is red; only rows that open something are buttons;
@@ -990,6 +1008,15 @@ number of workers in the native roster. Expanding it shows read-only worker name
 existing overview list style.
 
 ### 3.4 Lists and rows
+
+**Prose-only Assistant questions (#21083).** Everyday users see a recognized direct decision request in the existing
+Needs you question surface as **Waiting for your reply in the conversation**, with the original question and no
+invented choices. Reply in the conversation or send a replacement structured question to clear it. This inferred
+entry never authorizes work or supplies a default. Reuse the current question layout, navigation and count;
+there is no additional setting or visual style. The existing per-interaction request-home fields also surface a
+direction's fallback in Main; answering still targets the original direction. The assistant's next context asks it to
+repair a still-open question.
+
 
 - **Android Agents seen rows** (#12584): reading a visible Unread or Just finished row keeps it in place as Seen for the
   current visit. Fresh work takes its usual position and only unread work contributes to the Unread count. By state offers
@@ -1839,15 +1866,24 @@ chat (#5033), where the panel only offers models and says plainly which one the 
   Rows have two lines led by the Agent's mark (16 px, the launcher summaries too; the right side holds only effort and
   Fast) with hover-revealed Favorite and Customize; the model that runs has a static selected fill, no
   check. One row per model: a model listed once per thinking level (Antigravity) is one row named without the level,
-  its level at the right side and the levels on the effort control (#12315). A name has a tooltip only when cut
+  its level at the right side and the levels on the effort control (#12315). A provider's Default row (New Agent's, and
+  Claude Code's `default` entry in an Agent's and a Persona chat's panel on the web) reads **Follow launcher default**
+  (**Follow Agents setting** in New Agent, **Follow Model settings** in a Persona chat, where Model configuration names
+  the model it runs) with that model as its second line, which stays in the columns' one-line rows (#18970); Apple and
+  Android still list Claude Code's entry as "Default (recommended)". A name has a tooltip only when cut
   short. Four independent dimensions(four-dimension picker, `web/src/lib/route-axes.ts`): every picker opens on **model + effort**
   with the engine and channel matched for you and said in one line on top ("Auto: engine · channel · model · effort");
   **Engine & channel** unfolds them. At 768 px and wider that view is four columns (#12315,
-  `web/src/ui/model-panel/Columns.tsx` `AxisColumn`, `LevelColumn`): **Engine** (148 px; real runtimes only, with
+  `web/src/ui/model-panel/Columns.tsx` `AxisColumn`, `LevelColumn`): **Engine** (160 px; real runtimes only, with
   their marks: a gateway, a managed launcher or a computer's launcher is never an engine), **Channel** (148 px; the
-  native sign-in first, then each gateway once however many runtimes it serves), the models of the chosen engine ×
-  channel (single-line rows, a check on the one that runs, no effort word), and the thinking efforts (156 px; every
-  level the engine and channel offer, a check on the one in use, "Recommended" after the default). An option the other
+  native sign-in first, then each gateway once however many runtimes it serves: a launcher and the hub's
+  `execution:<channel>:<runtime>` route for the same engine × channel are one option, the launcher chosen; a direct API
+  connection is its own option named "<gateway> (Direct API)"; no two options ever read the same), the models of the
+  chosen engine × channel (single-line rows, a check on the one that runs, no effort word), and the thinking efforts
+  (156 px; every level the engine and channel offer, a check on the one in use, "Recommended" after the default; after
+  a switch to a route whose models don't include the one that runs, the new route's default model's levels, never a
+  blank column). Every entry in these scrolling columns keeps its own height (`shrink-0`): a greyed option's reason
+  wraps onto more lines and the column scrolls, never overlapping the next option. An option the other
   dimensions rule out is never hidden and never pickable: it is greyed with one short reason on a line of its own
   ("Not available for the current engine (serves Codex)", "This model doesn't support this effort"); an engine stays
   pickable and says when choosing it switches the channel. Below 768 px the same view groups the launchers under an
@@ -2054,12 +2090,12 @@ Settings' model pickers, one column on a phone and two from `sm`.
 
 ### 3.11 Code blocks, inline code and quotes in replies
 
-Drawn as Telegram draws them (#2984), with one look on iPhone / iPad, the web and Android; the frozen Mac keeps its hover Copy and plain quotes. Inline code lost its gray box on iPhone / iPad and the web (#9477); Android uses the same treatment (#9483). There was no component for these: replies used the Markdown renderer's defaults (a plain code box with Copy on hover, a thin bar), and the one code block with a title bar (`LarkCodeBlock`, Inbox) is the template, not a reply's.
+Drawn as Telegram draws them (#2984), with one look on iPhone / iPad, the web and Android; the frozen Mac keeps its hover Copy and plain quotes. Inline code lost its gray box on iPhone / iPad and the web (#9477); Android (#9483) and HarmonyOS (#14512) use the same treatment. There was no component for these: replies used the Markdown renderer's defaults (a plain code box with Copy on hover, a thin bar), and the one code block with a title bar (`LarkCodeBlock`, Inbox) is the template, not a reply's.
 
 | Piece | Look | Interaction | Source |
 | --- | --- | --- | --- |
 | Code block | a title bar on top (iOS `Theme.codeBar`) with the fence's language (none when it names none) and Copy (icon and word); the code under it in the monospaced font on the code well (iOS `Theme.codeBackground`, web `--inset`, Android `JCodeBlock`'s), scrolling sideways | Copy takes the whole block, with the "Copied" notice (and the success haptic on iOS and Android). Copy's hit area is the touch size (44 pt, past the bar's edges on iOS; web `touch-hit`, 44 px). A sideways drag on a wide block still goes to the code | iOS `ReplyCodeBlock` (`apple/Persona/Views/Chat/ReplyBlocks.swift`); web `CodeBar` (`web/src/ui/ReplyBlocks.tsx`), `CodeBlock` (`web/src/ui/Markdown.tsx`); Android `CodeBar` (`android/feature/chat/src/main/kotlin/persona/feature/chat/ReplyBlocks.kt`) in `JCodeBlock`'s `header` slot (`android/core/designsystem/src/main/kotlin/persona/core/designsystem/Lists.kt`), so every style's box holds the bar |
-| Inline code | no background, border or padding (#9477): the system's monospaced face at 0.94 em (SF Mono's x-height is the body's; its wider letters made it look larger), CJK inside it in the body's system face (no font bundled; the web lists the body's CJK families before the generic `monospace`), in an ink a step quieter than the body (iOS `Theme.Reply.codeInk`, web `--ink` and `--ink-2` mixed 55:45, ≥ 4.5:1 on every page and card); words in an ink of their own (a quote, a quieter heading, an agent's quiet words) keep it, and in a written link it is the link's. About 0.12 em of room where it meets a CJK letter directly (iOS a thin space, `InlineCodeGap`; web a margin, `data-gap`), none beside a space or CJK punctuation. Android uses a thin space outside the code style and blends its primary and secondary inks 55:45 | a click or tap copies it ("Copied"); on the web so do Enter or Space when it is focused, and a pale wash shows under the pointer; a click ending a drag that selected words doesn't, and on Android neither does a tap in a message whose words are selected in place (4.2). Blue is kept for what opens: code that is a path there (inside a link) opens the file, not a copy. On iOS a long press still lifts the message | iOS `CodeCopyMarkdown`, `InlineCodeGap` (PersonaKit), `InlineCodeInk`, `RunFonts`; web `copyInlineCode`, `rehypeLinkedCode`; Android `copyingCode` (a `LinkAnnotation.Clickable` styled as code) |
+| Inline code | no background, border or padding (#9477): the system's monospaced face at 0.94 em (SF Mono's x-height is the body's; its wider letters made it look larger), CJK inside it in the body's system face (no font bundled; the web lists the body's CJK families before the generic `monospace`), in an ink a step quieter than the body (iOS `Theme.Reply.codeInk`, web `--ink` and `--ink-2` mixed 55:45, ≥ 4.5:1 on every page and card); words in an ink of their own (a quote, a quieter heading, an agent's quiet words) keep it, and in a written link it is the link's. About 0.12 em of room where it meets a CJK letter directly (iOS a thin space, `InlineCodeGap`; web a margin, `data-gap`), none beside a space or CJK punctuation. Android uses a thin space outside the code style and blends its primary and secondary inks 55:45. HarmonyOS uses Noto Sans Mono at 0.9 em (at 0.94 em, where its x-height matches HarmonyOS Sans, its wider letters looked larger) and a thin space outside the code style; its thin strokes made the 55:45 blend look faded, so its alpha ink is 90 % of the body's black or white (`persona_inline_code_ink`), which reads a step quieter through the lighter face | a click or tap copies it ("Copied"); on the web so do Enter or Space when it is focused, and a pale wash shows under the pointer; a click ending a drag that selected words doesn't, and on Android neither does a tap in a message whose words are selected in place (4.2). Blue is kept for what opens: code that is a path there (inside a link) opens the file, not a copy. On iOS a long press still lifts the message | iOS `CodeCopyMarkdown`, `InlineCodeGap` (PersonaKit), `InlineCodeInk`, `RunFonts`; web `copyInlineCode`, `rehypeLinkedCode`; Android `copyingCode` (a `LinkAnnotation.Clickable` styled as code); HarmonyOS `MarkdownText` `inlineLeaf`, `markCodeGaps` (`core/Markdown.ts`) |
 | Quote | the accent bar on a faint accent card (iOS `Theme.quoteBackground`, web `--accent` at 8%, Android `accentSoft`), a quote mark at the top end (iOS `Theme.Icon.quoteMark`) | longer than about four lines (iOS `Theme.Size.quoteFold`, scaled with the text) it folds with its end faded; a click or tap opens it, its chevron (at the touch size) folds it again. A reply still being written never folds its quotes | iOS `ReplyQuote`, `replyStreaming`; web `ReplyQuote`, `ReplyStreaming`; Android `ReplyQuote`, `LocalReplyStreaming` |
 
 The iOS in-place selection view (`LiftSelection.swift`) draws the quote card under the selection highlight. A code block's title bar is not drawn there yet.
@@ -2387,6 +2423,14 @@ dismissal Close. Actual session updates, rather than an optimistic engine rename
 confirm activation. Older hubs keep their existing unavailable-engine explanation.
 
 
+For people following work in a pinned direction (#20862), **Start Fresh (/clear)** lives in the direction chat's
+existing title menu and command list. It starts a fresh context in the same chat. A running turn requires a
+confirmation identifying that turn. The iOS alert shows the localized title, explanation, destructive action and
+Cancel together at every text size. A waiting question or approval blocks the action. Progress and refusal appear
+above the composer, with the chat footer reserving their height. A stale confirmation refreshes the chat and
+requires a new user action. Earlier messages and cards open on request from the chat's
+oldest edge. An older message link opens a focused window without expanding the default transcript.
+
 Severity ladder to adopt:
 
 1. Reversible: do it and offer Undo in a toast (inbox bulk actions, remove from list, folder trash do this).
@@ -2520,6 +2564,7 @@ Tool execution is one summary line, never opens by itself, shows the latest text
 **Blank replies** (web, #13957). An interrupted turn shows the localized interruption notice below its work summary. A
 settled user turn without visible output shows “No response returned” there. Retry sends that turn's message again, with
 its attachments, when the conversation can send. Silent supervision keeps its existing visibility.
+On HarmonyOS, public progress paragraphs stay in chronological order. A muted action summary follows each passage. Expanding the summary reveals its calls along a thin vertical rule. Each call retains its own arguments, output, images and timestamps. The latest running Claude command shows elapsed time since the recorded opening of the current turn, immediately after its title. Other running command groups show elapsed time from their own recorded start. The independent plan disclosure shows its current step and completion count. Opening it reveals the ordered checklist. A checked circle, a partial ring and a dashed circle mark completed, active and pending items. Reader-initiated disclosure uses a short fade and respects the system setting for reduced motion.
 
 **Interleaved narration** (#20988). On Web, Apple, and Android, when work follows the latest narration in a live or interrupted turn, the collapsed summary shows that narration below it as a preview. Opening the summary moves the narration into the timeline at its original position. It appears once and stays in place as newer text streams into the reply slot. The interrupted turn keeps this placement if one of its tool results arrives after the next turn starts.
 
@@ -3094,6 +3139,16 @@ Claude Code's AskUserQuestion, the assistant's ask_user and Codex's questions.
   review as not answered, and its main button opens the card at that question with every answer kept.
 - **The plan pill folds** while a card asks something, so it never sits over the card's buttons.
 
+### Smart Categories on Web To-dos
+
+Smart Categories (#21001) serve people organizing to-dos that span several areas of their life. An empty category list
+keeps the To-dos toolbar and detail as before. **Manage categories** opens a lazily loaded Dialog from the list's existing
+grouping menu. Rules and AI hints expand inside that dialog. This keeps the settings available without adding a toolbar
+button on a fresh install. With saved categories, a tag pill filters the list alongside its ownership choices. **By
+category** reuses folding sections and keeps **Uncategorized** last. The detail pill changes just this to-do and offers
+**Save as rule** after a manual correction. Category management, filtering and the detail pill use the existing menu,
+form, focus and light/dark tokens. [The To-dos contract](../assistant/todos.md#smart-categories) owns matching and locks.
+
 ### 4.12 Keyboard in web lists and forms
 
 For people who work from the keyboard on the web (web audit, 2026-11-14). Every list-and-detail page and every form
@@ -3309,7 +3364,7 @@ catalogs and `Localizable.xcstrings`.
 - **Reading content** keeps growing to AX5: a chat message's body (the user's and the assistant's, replies, quotes, and the same in an Agent session; code blocks follow the reply and scroll sideways), an Inbox item's body and detail, knowledge and file preview bodies, a to-do's description and plan, meeting minutes, transcript and the messages in a meeting's conversation, and what is being typed in a text field (the field's own buttons stay capped, its line limit stays). A tool row, a "Worked for…" fold header, expanded tool output, a diff and the terminal are interface (the terminal has its own text size).
 - A view lifts the cap with `.readingContent()` (`apple/Persona/DesignSystem/ReadingSize.swift`): it sets the size the reader chose, kept by `RootView` in `\.readingTypeSize`. Put it on the text, not on a whole screen. `scripts/test/test_apple_reading_content.py` lists the files that may use it; adding a file needs the reason there. Outside a reading container a view never sees an accessibility size, so it has no AX-only layout: `scripts/test/test_apple_ax_branches.py` lets only the files it lists mention `isAccessibilitySize` or `.accessibility1…5`.
 - Android applies the same semantic split in `PersonaTheme`: interface density stops at `InterfaceFontScaleCap` (1.35, the rounded product conversion of Apple's 23 / 17 xxxLarge body ratio), while the original chosen density is retained through nested themes. `ReadingContent` restores that density on a semantic body or editor; `InterfaceContent` re-caps decorations and other controls embedded in reading content. Placeholders stay interface. Shared neutral Markdown, code, reader and field renderers do not choose a scope themselves. Persona overlays retain both densities across their window boundary above the cap and preserve the legacy window's rendering at and below it; a legacy raw window uses `currentTextDensities()` outside and `RetainedTextDensity` inside. At and below the cap Android retains the original `Density`; only larger scales change. This conversion does not assert identical Apple and Android font metrics.
-- The system draws its own menus, alerts, confirmation dialogs, share sheet and keyboard at the system's size; do not cap them. On iOS, an action sheet is the one system-presentation exception to a simple trait cap: above xxxLarge its button capsules can follow the window's cap while their labels still use the application's larger size. `.accessibleConfirmationDialog` therefore keeps the existing confirmation dialog through xxxLarge and uses an alert above it, with the same title, message and actions and exactly one Cancel. This is a presentation choice inside `WindowTextSize`, not a cap on the system's label and not an accessibility-only page layout. visionOS has no window cap and keeps the confirmation dialog.
+- The system draws its own menus, alerts, confirmation dialogs, share sheet and keyboard at the system's size; do not cap them. On iOS, an action sheet is the one system-presentation exception to a simple trait cap: above xxxLarge its button capsules can follow the window's cap while their labels still use the application's larger size. `.accessibleConfirmationDialog` therefore keeps the existing confirmation dialog through xxxLarge and uses an alert above it, with the same title, message and actions and exactly one Cancel. This is a presentation choice inside `WindowTextSize`, not a cap on the system's label and not an accessibility-only page layout. A confirmation that requires a visible Cancel uses an alert at every size, as in section 1.2. visionOS has no window cap and otherwise keeps the confirmation dialog.
 - Because the interface is capped, it needs no layout of its own for the accessibility sizes. Do not add one: no `isAccessibilitySize` branch and no `.accessibility1…5` in interface code (`PR 2` of #6448 removes the old ones). The shared confirmation-presentation choice above is the only exception, and pages never make it themselves. A control that still does not fit at xxLarge or xxxLarge uses the rules in section 1.2 (shorten, stack by the width that is there with `StackingButtonRow` or `firstFittingText`).
 - Large Content Viewer: a capped control shows its name and icon large on a long press (`accessibilityShowsLargeContentViewer`); VoiceOver reads the whole content as before.
 - Screenshots: an interface screen is shot at the largest size up to xxxLarge (`simctl ui <udid> content_size extra-extra-extra-large`); only a screen with reading content is also shot at AX5 (`accessibility-extra-extra-extra-large`). Android's native JVM evidence uses 1.0, the exact 1.35 cap and the 2.0 system maximum in Glass, Brief and Board, light and dark; default and cap captures must match the pre-change RGBA pixels exactly, while reading bodies still grow at 2.0.
@@ -3343,6 +3398,7 @@ Current gaps against this contract are listed in `docs/design/HIG_AUDIT.md`. No 
 
 | Topic | Apple | Web | Android | Verdict |
 | --- | --- | --- | --- | --- |
+| Criterion evidence and individual owner review | Existing criterion ledger; richer preview/actions not implemented | Typed evidence cards, compact conversation summary, revision-bound Pass/Return | Existing criterion ledger; richer preview/actions not implemented | Additive wire contract; Web scope |
 | Styles | 5 | 1 | 3 (Glass shared) | different sets |
 | Accent presets | 5 | same hex | same set | consistent |
 | Roles (danger, positive, ai) | reference | different hex | same hex | web differs |
@@ -3368,6 +3424,7 @@ Current gaps against this contract are listed in `docs/design/HIG_AUDIT.md`. No 
 | Assistant update status | Outside scope of #15687 | Live update and idle-restart notice in Assistant | Outside scope of #15687 | web change |
 | Main chat idle auto-rotation | Manager policy applies | Settings and archive link (#20711) | Manager policy applies | Web controls |
 | Direction chat clearing | Tracked in #20862 | Clear context with turn confirmation and earlier history on demand | Outside scope of #20862 | Existing chat controls |
+| Inbox hand-off to an existing Persona conversation | Main chat and existing hand-off controls | Two conversation choices and overflow in the bar menu and dialog (#20431) | Main chat and existing hand-off controls | Web first |
 | Orca terminal at the phone's size | Follow-up in #17056 | Read at the computer's size | Fitted while the phone controls it: "Controlling", the phone's grid under the title (#19324) | Android first |
 | Tokens source | hand-written | hand-written | generated from `spec/tokens` | Apple and Android drift fails a test; the web is unchecked |
 
@@ -3859,15 +3916,20 @@ card, "Hidden" under its name. The greeting and its summary are not part of it a
 
 ## Arranging conversations in place (#12017)
 
-The Assistant's ordinary conversations use the same progressive-disclosure pattern in the sidebar's Recent and in All
-chats. **Arrange chats** lives in an existing row/display menu, so an untouched list has no extra handles or buttons.
-While arranging, each row keeps its own content, made `inert`; a grip starts an HTML drag onto another row, and named
-**Move up / Move down** `IconButton`s provide the same action to keyboard and touch users. The edit heading explains
-that the order is shared, with **Use activity time** (Reset with Undo) and **Done**. The main conversation and the
-Directions group stay fixed; a new or not-yet-loaded conversation remains visible in a deterministic place rather than
-being discarded. Android uses the same edit state and actions with its native long-press drag pattern. With no saved
+The Assistant's ordinary conversations are moved in place in the sidebar's Recent and in All chats, with no mode and
+no handles on an untouched list (the owner, 2026-12-02; an **Arrange chats** mode reached from the row menu came
+before). With a mouse or a pen, press a row and hold it still for 300 ms: it lifts (half faded, the pointer a closed
+hand), a 2 px accent line on the row under the pointer shows where it lands (above that row when it moves up, below
+when it moves down), and the release saves the whole order; Escape or a release away from the rows puts it back, a
+press that moves sooner is an ordinary click or drag, and the click that ends a move never opens the row
+(`web/src/views/assistant/hold-arrange.ts`, loaded on the first pointer over the list). A finger's long press keeps
+opening the row's menu, where **Move up / Move down** (with "Or press and hold a row, then drag it" as their tooltip)
+do the same for touch and keyboard users, and **Use activity time** (Reset with Undo) appears once the order is the
+user's own: in the row menu in Recent, in the display options in All chats. The main conversation, the built-in
+supervisor and the Directions group stay fixed; a new or not-yet-loaded conversation remains visible in a deterministic place rather than
+being discarded. Android uses its native long-press drag pattern. With no saved
 choice, the existing activity-time groups and rows are exactly as before. This is presentation only: it neither pins a
-conversation nor changes supervision. The shared row and edit heading add no color, spacing or elevation tokens.
+conversation nor changes supervision. The lifted row and the drop line add no color, spacing or elevation tokens.
 
 ## Choosing conversation tag filters (#12018)
 
@@ -5274,6 +5336,16 @@ own model). The everyday answer is the first page; each later page is one step m
 - **When a Settings tab becomes pages**: when it holds several ideas a person must tell apart to change one thing,
   and the in-page outline only helps them jump between those ideas. A tab that is long but about one idea keeps the
   outline (`SettingsChapter`).
+- **Settings as one long page (web desktop, 2026-12-02)**: every category is a section of one scroll, the sidebar is its
+  table of contents (the category being read, then its chapters), and a panel on the right explains the setting under
+  the pointer or the focus where the content column and the panel both fit (scroller 900 px and up). Who it serves:
+  anyone changing a setting, who can now read every option in order instead of guessing which category holds it. A
+  section draws its content as it comes near and keeps it, so nothing is lost by scrolling away, the same promise as
+  the pages above. The phone keeps its list of categories and a page each.
+- **One field look in Settings**: every select, text, number and time box is 32 px high, `rounded-control`, `bg-field`
+  with `shadow-inset-field`, `text-meta`, and the accent ring on focus (`settingsInputClass` across a row,
+  `settingsFieldClass` sized by its content, 44 px on touch); switches are `Switch`, choices of two to four are
+  `Segmented`, checkboxes take the accent color. A prose box (About me) and a path box (mono) keep their own size.
 
 ## Integrations & Extensions in web Settings
 
@@ -5468,6 +5540,30 @@ so the supervisor can explicitly bind the delivery in one tool call after checki
 introduced. Successful reports return the stored canonical delivery URL and repository revision to the Agent.
 Supervision also flags code tasks in review or deployment with no delivery PR. Reuse report deduplication, suppress
 the reminder once a delivery link is present, and do not flag general tasks or tasks still in development.
+
+## Parked watch evidence
+
+Audience: people waiting for a to-do to resume in Assistant. Web reuses the waiting evidence presentation in to-do
+rows, details and conversation task cards. A recorded watch shows its wake condition and latest recorded check in
+plain language. The generated optional `TodoWait.watch` payload is authoritative, including the current observation and the latest
+review identity (`park_at`). The condition, computer and interval, latest check, deadline and risk remain visible.
+The existing waiting-details disclosure retains source evidence; a nested native **Check details** disclosure
+contains the command, timeout, trigger, exit status, output fingerprint and failure count. Watch commands, controls
+and observations load only when a watch card is rendered, never in the startup or idle preload tier; the waiting
+condition remains visible while that chunk loads. Technical details stay
+collapsed even in the to-do detail view. Commands are inert text. **Check now** and **Stop watching** post the
+unchanged projected review identity to the manager. Both actions disable immediately while a request is pending,
+show acceptance without claiming execution finished, and keep failures visible with retry available. A newer wait
+never borrows watch evidence from supervision history. Existing non-watch waits keep their conditions visible
+when waiting details are expanded. These controls share the existing button tokens, keyboard behavior and wrapped
+button group; no new motion or visual tokens are introduced.
+## New Agent directory admission
+
+Who this serves: people starting an Agent from any web entry, including Inbox. Start accepts an absolute folder path;
+a display name alone is not a destination. Resolve tilde input through the chosen computer's directory response.
+If the workspace list fails or a remembered folder is unresolved, show the reason outside collapsed Advanced options,
+preserve the message, and offer the existing folder picker. Both the Start button and keyboard shortcut enforce this
+rule. Temporary desktop conversations keep their existing empty-directory behavior.
 
 ## Unified composer background-wait disclosure (#21108)
 
