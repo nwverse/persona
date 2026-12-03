@@ -71,6 +71,7 @@ function settingIcon(id:string):Resource {
     case 'appearance': return Symbols.appearance;
     case 'phone_language_options': return $r('sys.symbol.textformat');
     case 'notifications': return $r('sys.symbol.bell');
+    case 'urgent_calls': return $r('sys.symbol.waveform_circle');
     case 'translation': return $r('sys.symbol.translate');
     case 'phone': return $r('sys.symbol.phone_doc');
     case 'privacy': return $r('sys.symbol.checkmark_shield');
@@ -88,6 +89,7 @@ function settingIcon(id:string):Resource {
 function settingTint(id:string):ResourceColor {
   switch (id) {
     case 'notifications':
+    case 'urgent_calls':
     case 'push_intercepts':
     case 'phone_native_alarms':
     case 'phone_health_reports':
@@ -153,6 +155,7 @@ function settingLabel(id:string, label:(page:string)=>string):string {
   if (id === 'owner_approval') return tr('owner_approval_title');
   if (id === 'saved_prompts') return tr('saved_prompts_title');
   if (id === 'push_intercepts') return tr('push_intercepts_title');
+  if (id === 'urgent_calls') return tr('urgent_calls_title');
   if (id === 'appearance') return tr('phone_settings_display');
   if (id === 'phone_meeting_options') return tr('meetings');
   if (id === 'machines') return tr('phone_machines');
