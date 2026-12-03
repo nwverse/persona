@@ -11,32 +11,35 @@ Diagrams use ASCII, at most 80 columns; `[P]` marks a proposal.
 <!-- diagram:overview -->
 ```text
                             +---------+
-                            |  OWNER  |
+                            | OWNER   |
                             +----+----+
-              talks, decides     |       is told, is asked
-        +------------------------+-------------------------+
-        v                                                  ^
- +--------------+   plans/asks   +------------------------+ |
- |  ASSISTANT   |--------------->|  WORK                  | |
- | main chat +  |                | to-do / task /        | |
- | directions  |<---------------| Agent run / supervised | |
- +--+-------+---+  results/asks   | acceptance             | |
-    |       ^                   +-----------+------------+ |
-    |       | incoming information          | runs on      |
-    v       |                               v              |
- +--------+ +---------------+       +-------------------+  |
- | MEMORY | | INPUTS        |       | COMPUTERS         |  |
- | KB     | | Inbox /       |       | Claude / Codex /  |  |
- | files  | | connectors /  |       | registered        |  |
- | search | | channels      |       | runtimes          |  |
- +--------+ +-------+-------+       +-------------------+  |
-                    ^                                      |
-         mail / Lark / GitHub / phone / IM                  |
-                                                           |
- +---------------------------------------------------------+-+
- | ATTENTION: cards / pushes; optional briefings              |
- | Attention policies; north-star metrics measure owner load  |
- +-----------------------------------------------------------+
+         talks / decides         |      is told / is asked
+        +------------------------+--------------------------------+
+        v                                                         ^
+ +------+-------+  plans/asks   +------------------------+        |
+ | ASSISTANT    +-------------->| WORK                   |        |
+ | main chat +  |               | to-do / task /         |        |
+ | directions   +<--------------+ Agent run / supervised |        |
+ +--+-------+---+ results/asks  | acceptance             |        |
+    |       ^                   +-----------+------------+        |
+    |       +-------+                       |                     |
+    |               | incoming              | runs on             |
+    v               |                       v                     |
+ +--+-----+ +-------+------+        +-------+----------+          |
+ | MEMORY | | INPUTS       |        | COMPUTERS        |          |
+ | KB     | | Inbox /      |        | Claude / Codex / |          |
+ | files  | | connectors / |        | registered       |          |
+ | search | | channels     |        | runtimes         |          |
+ +--------+ +--------------+        +------------------+          |
+                    ^                                             |
+        mail / Lark / GitHub / phone / IM                         |
+                                                                  |
+                                                                  |
+ +--------------------------------------------------------------+ |
+ | ATTENTION: cards / pushes; optional briefings                +-+
+ | Attention policies; north-star metrics measure owner load    |
+ +--------------------------------------------------------------+
+
  Modules/extensions add features; the core works without them.
 ```
 
@@ -65,23 +68,24 @@ runtime budget enforcing every notification.
             |
             v
    +-----------------+    plan     +------------------+
-   | Assistant or a  |------------>|  to-do           |
-   | direction lead  |             |  goal + done_when|
-   +--------^--------+             +--------+---------+
-            |                               | dispatch
+   | Assistant or a  +------------>| to-do            |
+   | direction lead  |             | goal + done_when |
+   +--------+--------+             +--------+---------+
+            ^                               | dispatch
             |                               v
-            |                      +------------------+
-            |                      |  Agent task      |
-            |  signals: idle,      |  on a computer   |
-            |  report, stalled,    +--------+---------+
-            |  overdue             |        | report / closeout
-            +----------------------+        v
-                                   +------------------+
-                                   |  supervisor      |
-                                   |  review          |
-                                   +---------+--------+
-                                             |
-                 +---------------------------+
+            |  signals: idle,      +--------+---------+
+            |  report, stalled,    | Agent task       |
+            |  overdue             | on a computer    |
+            +----------------------+                  |
+                                   +--------+---------+
+                                            | report / closeout
+                                            v
+                                   +--------+---------+
+                                   | supervisor       |
+                                   | review           |
+                                   +--------+---------+
+                                            |
+                 +--------------------------+
                  |
                  +-- accepted --> evidence / delivery gates;
                  |                personal user_check if required
@@ -90,7 +94,7 @@ runtime budget enforcing every notification.
                  +-- parked ----> external condition / person / date
                  +-- cancelled -> end task without claiming success
                  +-- findings --> review investigation findings;
-                                  not task acceptance
+                 |                not task acceptance
 ```
 
 | Stage | Source |
@@ -127,7 +131,7 @@ and [task workflow](../assistant/unified-entry.md).
        |                  |                  |                |
        +---------+--------+                  |                |
                  v                           |                |
-       decisions / interaction cards <------+ asks           |
+       decisions / interaction cards <-------+ asks           |
        app answer -> hub identity check      |                |
        scoped caller -> manager check        |                |
        owning service applies decision       v                |
@@ -205,22 +209,25 @@ section below.
 ## 5. Core and extension seams
 
 ```text
-            +------------------ PERSONA CORE -------------------+
-            | Assistant / Work / Memory / Inputs / Computers /  |
-            | Attention / hub plumbing / extension host          |
-            +-----+-----------+-----------+-----------+---------+
-                  |           |           |           |
-             +----v---+  +----v----+ +----v-----+ +---v--------+
-             | MODULES|  |CONNECT- | | CHANNELS | | RUNTIMES   |
-             | built- |  |ORS      | | shared   | | other Agent|
-             | in     |  |sources /| | Assistant| | engines,   |
-             | feature|  |read     | | dialogue | | terminal-  |
-             | slots: |  |tools /  | | from     | | free       |
-             | tools, |  |gated    | | messaging| | sessions   |
-             | cards, |  |actions  | | surfaces | |            |
-             | routes,|  |         | |          | |            |
-             | jobs   |  |         | |          | |            |
-             +--------+  +---------+ +----------+ +------------+
+            +------------------ PERSONA CORE ---------------------+
+            | Assistant / Work / Memory / Inputs / Computers /    |
+            | Attention / hub plumbing / extension host           |
+            +-----+------+------------------+-----------------+---+
+                  |      |                  |                 |
+        +---------+      |                  |                 |
+        v                v                  v                 v
+ +------+-----+   +------+-------+   +------+------+   +------+-------+
+ | MODULES    |   | CONNECTORS   |   | CHANNELS    |   | RUNTIMES     |
+ | built-in   |   | sources /    |   | shared      |   | other Agent  |
+ | feature    |   | read tools / |   | Assistant   |   | engines,     |
+ | slots:     |   | gated        |   | dialogue    |   | terminal-    |
+ | tools,     |   | actions      |   | from        |   | free         |
+ | cards,     |   |              |   | messaging   |   | sessions     |
+ | routes,    |   |              |   | surfaces    |   |              |
+ | jobs       |   |              |   |             |   |              |
+ |            |   |              |   |             |   |              |
+ +------------+   +--------------+   +-------------+   +--------------+
+
 
   Extension host loads granted processes and their declared contributions.
   Disabled modules stop served contributions; their stored data remains.
@@ -297,11 +304,11 @@ hosting paths; herdr is neither the Agent brain nor the control plane.
 | | herdr / Claude   |  | headless / Codex |  | herdr / Claude   |     |
 | | workdir A        |  | workdir B        |  | workdir C        |     |
 | | native history A |  | native history B |  | native history C |     |
-| +------------------+  +------------------+  +------------------+     |
-|         |                     |                     |                |
-|         +---------------------+---------------------+                |
-|                               |                                      |
-|                               v                                      |
+| +---------+--------+  +---------+--------+  +---------+--------+     |
+|           |                     |                     |              |
+|           +---------------------+---------------------+              |
+|                                 |                                    |
+|                                 v                                    |
 | Shared checkouts / build cache / ports / simulators                  |
 | Current: workspace locks + configured shared-resource leases         |
 | [P] General lock-aware placement across all resource types           |
@@ -362,17 +369,17 @@ Implementation: [Agent states](../protocol/agent-states.md),
 control plane                      execution machine
 +----------------------------+     +--------------------------------------+
 | [P] CAPABILITY PROFILE     |     | [P] NODE + CREDENTIAL BROKER         |
-| engine / model             | ==> | Render task config / verify grants   |
+| engine / model             +--==>| Render task config / verify grants   |
 | MCP / skills / hooks       |     | Proxy only approved destinations     |
 | network / credentials      |     |                 |                    |
 | isolation level            |     |                 v                    |
-+----------------------------+     | +----------- SANDBOX ------------+   |
-                                   | | Engine: own workdir / HOME     |   |
-[P] Credentials stay in the        | | Read-only trusted config      |    |
-owning service or broker;          | | Placeholder / scoped grant    |    |
-audit each use, no raw keys        | | Network only via scoped proxy |    |
-inside the Agent sandbox.          | +-------------------------------+    |
-                                   +--------------------------------------+
+|                            |     | +---------- SANDBOX -------------+   |
++----------------------------+     | | Engine: own workdir / HOME     |   |
+                                   | | Read-only trusted config       |   |
+[P] Credentials stay in the        | | Placeholder / scoped grant     |   |
+owning service or broker;          | | Network only via scoped proxy  |   |
+audit each use, no raw keys        | +--------------------------------+   |
+inside the Agent sandbox.          +--------------------------------------+
 
 Current: selected command gates proxy credentials; secret tickets can
 also deliver real values into an Agent environment.
@@ -510,17 +517,17 @@ controls depend on node/engine capabilities. See
    on the machine                          in the control plane
    (engine-specific)                       (normalized; partial)
 
-  +----------------------+                +--------------------------+
-  | native session       | -- items+seq -> | conversation history     |
+  +----------------------+  items+seq     +--------------------------+
+  | native session       +--------------->| conversation history     |
   | Claude transcript /  |                | items with sequence      |
   | Codex thread         |                | numbers, catch-up reads  |
   +----------+-----------+                +------------+-------------+
-             |                                        |
+             |                                         |
    1 same-machine native resume            2 [P] general reconstruction
      if compatible state remains             after machine/engine change:
                                              new session from items +
-                                             summary, not native resume
-             |
+             |                               summary, not native resume
+
    3 [P] native-session backup to object storage
          -> same-engine resume on another machine
 ```
