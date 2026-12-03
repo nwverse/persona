@@ -286,10 +286,19 @@ Core reads report saved execution gates even when `todos_v2` is disabled.
 | `GET /api/v1/tasks/{id}/timeline` | Retained lifecycle facts in chronological order. An event can carry a `cause_ref` when its source is recorded. |
 | `GET /api/v1/tasks/{id}/images/{image}` | Private image bytes for full and answer devices. |
 
+The list, detail, and revision use each task's own phase and wait. A child
+appears on its own row with its own status. Completion (`done_at` set with no
+`start_error`) is terminal even when the owner has yet to open the delivery.
+It reads as `done` or `cancelled`, with no wait. An open task under automatic
+supervisor review (`supervision.state = pending_review`) reads as `working`.
+Core `pending_review` is reserved for an explicit owner verification request
+(`supervision.state = user_check`). A finished external run with no active
+execution or owner request leaves its open task `idle`.
+
 Use the optional `filter` to select which tasks can appear on a page.
 
 - `active` includes all nonterminal tasks.
-- `needs_you` includes tasks whose Core phase is `needs_you`.
+- `needs_you` includes tasks whose Core phase is `needs_you` or `pending_review`.
 - `closed` includes tasks whose Core phase is `done` or `cancelled`.
 
 Omit `filter` or leave it empty to page through all visible tasks together.
@@ -299,8 +308,8 @@ Keep the same filter when following a cursor. An unsupported value returns
 Every page includes totals across the full visible list. `open` counts the
 active tasks and `closed` counts done and cancelled tasks. The flat Core list
 uses `TaskListCounts.needs_you` for the `needs_you` filter total. It counts
-every task in that phase, including decisions that can wait and quiet tasks
-when they have that phase. Navigation badges and `/api/v1/todos` use
+every task matching the filter, including decisions that can wait and quiet
+tasks in either phase. Navigation badges and `/api/v1/todos` use
 `TodoCounts.needs_you` (`todos_needs_you`) for immediate attention, excluding
 quiet tasks and decisions that can wait.
 

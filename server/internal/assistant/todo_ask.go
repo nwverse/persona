@@ -54,7 +54,7 @@ const (
 type listedTodo struct {
 	Todo
 	stateSection           string
-	taskGateWait           *assistantwire.CoreTaskWait
+	taskSummary            *assistantwire.TaskSummary
 	blockerReadFailed      bool
 	PrimaryWait            *assistantwire.TodoPrimaryWait `json:"primary_wait,omitempty"`
 	readinessWaits         []assistantwire.TodoWait

@@ -115,7 +115,7 @@ func (s *Service) toolTaskGet(ctx context.Context, args json.RawMessage) (string
 	if err := decodeTaskToolArgs(args, &in); err != nil {
 		return "", err
 	}
-	t, found, err := s.viewedTodo(ctx, strings.TrimSpace(in.ID.String()))
+	t, _, found, err := s.viewedTodoRuns(ctx, strings.TrimSpace(in.ID.String()), false, false)
 	if err != nil {
 		return "", err
 	}
@@ -125,7 +125,7 @@ func (s *Service) toolTaskGet(ctx context.Context, args json.RawMessage) (string
 	return taskToolJSON(struct {
 		Task     taskDetailRow    `json:"task"`
 		Criteria []BriefCriterion `json:"criteria"`
-	}{s.taskDetailRow(t, isOutwardReader(ctx)), taskCriteria(t.Todo)}, nil)
+	}{taskDetailOf(t, isOutwardReader(ctx)), taskCriteria(t.Todo)}, nil)
 }
 
 func (s *Service) toolTaskCreate(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
