@@ -37,7 +37,7 @@ import { ConversationCode } from './ConversationCode';
 import { TranscriptImage } from './TranscriptImage';
 import { conversationImageKey, messageImageGalleryWindow } from '../core/MessageImageGallery';
 import type { ConversationPhotoRequest, LoadedMessageImage, MessageImageGalleryEntry } from '../core/MessageImageGallery';
-import { MarkdownBlock, MarkdownInline, MarkdownProseRun, MarkdownTableRow, agentReplyBodySize, hasHanProse, markdownProseRuns, parseMarkdown, recapGlyphSize, markdownProseText, markdownCodeSelection, ConversationMarkdownCache, chatImagePath, markdownLinkProvider, markdownMediaRuns, MarkdownMediaRun, markdownImagePaths, chatFilePath, markdownInlineText, markdownVisibleText, markdownTableWidths } from '../core/Markdown';
+import { MarkdownBlock, MarkdownInline, MarkdownProseRun, MarkdownTableRow, agentReplyBodySize, hasHanProse, markdownProseRuns, parseInlines, parseMarkdown, recapGlyphSize, markdownProseText, markdownCodeSelection, ConversationMarkdownCache, chatImagePath, markdownLinkProvider, markdownMediaRuns, MarkdownMediaRun, markdownImagePaths, chatFilePath, markdownInlineText, markdownVisibleText, markdownTableWidths } from '../core/Markdown';
 import { Tokens } from '../design/Tokens';
 import { Colors } from '../design/Colors';
 import { BoundRow, reconcileBoundRows } from '../models/RowBinding';
@@ -129,14 +129,78 @@ struct MarkdownTranslationSlot {
   @Param tableCell: boolean = false;
   @Param alignment: TextAlign = TextAlign.Start;
   @Param copyable: boolean = true;
+  @Event onLink: (url: string) => void = (_url: string) => {};
   @Local private environment: NativeEnvironment = nativeEnvironment;
+
+  private slotFontSizeVp(): number {
+    return this.tableCell
+      ? Tokens.typeSize('caption', this.environment.isCompactSlab)
+      : Tokens.typeSize('secondary', this.environment.isCompactSlab);
+  }
+
+  private slotCodeSizeVp(): number {
+    return this.tableCell
+      ? Tokens.typeSize('label', this.environment.isCompactSlab)
+      : Tokens.typeSize('caption', this.environment.isCompactSlab);
+  }
+
+  private inlineNodes(): MarkdownInline[] {
+    return parseInlines(this.slot.text);
+  }
+
+  @Builder
+  private slotLeaf(value: string, bold: boolean, italic: boolean, url: string) {
+    if (url) {
+      Span(markdownProseText(value))
+        .fontColor(Colors.reference)
+        .fontWeight(bold ? FontWeight.Bold : FontWeight.Medium)
+        .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+        .onClick(() => this.onLink(url))
+    } else {
+      Span(markdownProseText(value))
+        .fontColor(Colors.secondary)
+        .fontWeight(bold ? FontWeight.Bold : FontWeight.Normal)
+        .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+    }
+  }
+
+  @Builder
+  private slotInlineNode(node: MarkdownInline, bold: boolean = false, italic: boolean = false, url: string = '') {
+    if (node.kind === 'bold') {
+      ForEach(node.children, (child: MarkdownInline) => this.slotInlineNode(child, true, italic, url),
+        (child: MarkdownInline, idx: number) => String(idx) + ':' + inlineNodeContentKey(child))
+    } else if (node.kind === 'italic') {
+      ForEach(node.children, (child: MarkdownInline) => this.slotInlineNode(child, bold, true, url),
+        (child: MarkdownInline, idx: number) => String(idx) + ':' + inlineNodeContentKey(child))
+    } else if (node.kind === 'link') {
+      ForEach(node.children, (child: MarkdownInline) => this.slotInlineNode(child, bold, italic, node.url),
+        (child: MarkdownInline, idx: number) => String(idx) + ':' + inlineNodeContentKey(child))
+    } else if (node.kind === 'code') {
+      if (node.gapBefore) Span('\u2009').fontSize(this.slotFontSizeVp())
+      Span(node.text)
+        .fontFamily('monospace')
+        .fontSize(this.slotCodeSizeVp())
+        .fontWeight(bold ? FontWeight.Bold : FontWeight.Normal)
+        .fontStyle(italic ? FontStyle.Italic : FontStyle.Normal)
+        .fontColor(url ? Colors.reference : Colors.inlineCode)
+        .onClick(url ? () => this.onLink(url) : undefined)
+      if (node.gapAfter) Span('\u2009').fontSize(this.slotFontSizeVp())
+    } else if (node.kind === 'image' || node.kind === 'file') {
+      this.slotLeaf(markdownInlineText(node.children) || tr(node.kind === 'image' ? 'image' : 'file'), bold, italic, url)
+    } else {
+      this.slotLeaf(node.text, bold, italic, url)
+    }
+  }
 
   build() {
     if (this.slot.ended && this.slot.kept) {
       // Kept unchanged (already target language / code / identifier).
     } else if (this.slot.text.length > 0) {
-      Text(this.slot.text)
-        .fontSize(this.tableCell ? Tokens.typeSize('caption', this.environment.isCompactSlab) : Tokens.typeSize('secondary', this.environment.isCompactSlab))
+      Text() {
+        ForEach(this.inlineNodes(), (node: MarkdownInline) => this.slotInlineNode(node, false, false, ''),
+          (node: MarkdownInline, idx: number) => String(idx) + ':' + inlineNodeContentKey(node))
+      }
+        .fontSize(this.slotFontSizeVp())
         .minFontScale(Tokens.typeMinScale('secondary'))
         .maxFontScale(Tokens.typeMaxScale('secondary'))
         .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.environment.isCompactSlab))
@@ -316,6 +380,7 @@ export struct MarkdownText {
   @Event onSelectionChange: (selected: boolean) => void = (_selected: boolean) => {};
   @Local blocks: BoundRow<MarkdownBlock>[] = [];
   private prevText: string = '';
+  private prevExtractSlots: boolean = false;
   private attachedTranslation: ReplyTranslationEntry | undefined = undefined;
   private detachTranslation: (() => void) | undefined = undefined;
   private codeMetricsCache: Map<string, CodeBlockMetrics> = new Map();
@@ -328,12 +393,17 @@ export struct MarkdownText {
     this.emphasize = theme.colors.fontEmphasize; this.codeFill = theme.colors.compBackgroundTertiary;
   }
 
-  private syncTranslationAttachment(): void {
-    if (this.attachedTranslation === this.translation) return;
+  private releaseTranslationAttachment(): void {
     if (this.detachTranslation) {
       this.detachTranslation();
       this.detachTranslation = undefined;
     }
+    this.attachedTranslation = undefined;
+  }
+
+  private syncTranslationAttachment(): void {
+    if (this.attachedTranslation === this.translation) return;
+    this.releaseTranslationAttachment();
     this.attachedTranslation = this.translation;
     if (this.translation && !this.disposed) {
       this.detachTranslation = this.translation.attach();
@@ -341,16 +411,27 @@ export struct MarkdownText {
   }
 
   aboutToAppear(): void { this.disposed = false;
-    this.prevText = this.text; this.parseBlocks(); this.syncTranslationAttachment(); }
+    this.prevText = this.text; this.prevExtractSlots = this.extractTranslationSlots; this.parseBlocks(); this.syncTranslationAttachment(); }
+  aboutToReuse(): void {
+    this.disposed = false;
+    this.prevText = this.text;
+    this.prevExtractSlots = this.extractTranslationSlots;
+    this.parseBlocks();
+    this.syncTranslationAttachment();
+  }
+  aboutToRecycle(): void {
+    this.releaseTranslationAttachment();
+    this.clearSelectionSafely();
+    this.wrappedCodeKeys = [];
+    this.copiedCodeKey = '';
+    this.pressedCodeKey = '';
+  }
   aboutToDisappear(): void {
     this.disposed = true; this.readSequence++; this.pending = false;
-    if (this.detachTranslation) {
-      this.detachTranslation();
-      this.detachTranslation = undefined;
-    }
-    this.attachedTranslation = undefined;
+    this.releaseTranslationAttachment();
     this.clearSelectionSafely();
     this.prevText = '';
+    this.prevExtractSlots = false;
     this.wrappedCodeKeys = [];
     this.copiedCodeKey = '';
     this.pressedCodeKey = '';
@@ -365,8 +446,11 @@ export struct MarkdownText {
   }
   @Monitor('text', 'messageId', 'extractTranslationSlots') textChanged(): void {
     const nextText = this.text;
-    const replaced = isMarkdownMessageReplacement(this.prevText, nextText);
+    const nextExtract = this.extractTranslationSlots;
+    const modeChanged = this.prevExtractSlots !== nextExtract || this.prevText.includes('\uE010') !== nextText.includes('\uE010');
+    const replaced = modeChanged || isMarkdownMessageReplacement(this.prevText, nextText);
     this.prevText = nextText;
+    this.prevExtractSlots = nextExtract;
     if (replaced) { this.clearSelectionSafely(); this.cache.reset(); }
     this.readSequence++; this.original = ''; this.pending = false; this.unavailable = false;
     this.parseBlocks();
@@ -1195,7 +1279,8 @@ export struct MarkdownText {
           entry: this.translation,
           tableCell: true,
           alignment: align,
-          copyable: this.nativeTextSelection
+          copyable: this.nativeTextSelection && !this.usesSelectionContainer(),
+          onLink: (address: string): void => this.onLink(address)
         })
       }.width('100%').alignItems(HorizontalAlign.Start)
     } else {
@@ -1211,7 +1296,8 @@ export struct MarkdownText {
           MarkdownTranslationSlot({
             slot: this.translation.slot(block.slotId),
             entry: this.translation,
-            copyable: this.nativeTextSelection
+            copyable: this.nativeTextSelection && !this.usesSelectionContainer(),
+            onLink: (address: string): void => this.onLink(address)
           })
         }.width(this.fitContent ? undefined : '100%').alignItems(HorizontalAlign.Start)
       } else {
@@ -1225,7 +1311,8 @@ export struct MarkdownText {
             slot: this.translation.slot(block.slotId),
             entry: this.translation,
             heading: true,
-            copyable: this.nativeTextSelection
+            copyable: this.nativeTextSelection && !this.usesSelectionContainer(),
+            onLink: (address: string): void => this.onLink(address)
           })
         }.width(this.fitContent ? undefined : '100%').alignItems(HorizontalAlign.Start)
       } else {
@@ -1351,7 +1438,8 @@ export struct MarkdownText {
           MarkdownTranslationSlot({
             slot: this.translation.slot(block.slotId),
             entry: this.translation,
-            copyable: this.nativeTextSelection
+            copyable: this.nativeTextSelection && !this.usesSelectionContainer(),
+            onLink: (address: string): void => this.onLink(address)
           })
         }
       }.alignItems(HorizontalAlign.Start).width(this.fitContent ? undefined : '100%')
@@ -1365,7 +1453,8 @@ export struct MarkdownText {
             slot: this.translation.slot(block.slotId),
             entry: this.translation,
             heading: true,
-            copyable: this.nativeTextSelection
+            copyable: this.nativeTextSelection && !this.usesSelectionContainer(),
+            onLink: (address: string): void => this.onLink(address)
           })
         }
       }.alignItems(HorizontalAlign.Start).width(this.fitContent ? undefined : '100%')
@@ -1490,7 +1579,8 @@ export struct MarkdownText {
           entry: this.translation,
           tableCell: true,
           alignment: this.systemTableTextAlign(table, index),
-          copyable: this.nativeTextSelection
+          copyable: this.nativeTextSelection && !this.usesSelectionContainer(),
+          onLink: (address: string): void => this.onLink(address)
         })
       }
     }

@@ -414,6 +414,28 @@ test('Settings › Translation payload stays isolated to { translate } across al
   assert.equal(calls[0].path, '/api/v1/devices/dev-123/prefs');
   assert.equal(calls[0].method, 'PUT');
   assert.deepEqual(calls[0].body, { translate: { enabled: true, target: 'zh-Hant', mail: false } });
+  assert.deepEqual(JSON.parse(await local.get('device:translate.prefs')), { enabled: true, target: 'zh-Hant', mail: false });
+
+  // Failed PUT must rollback in-memory prefs and NOT persist the unconfirmed value into LocalStore
+  const failingOwner = new ReplyTranslationOwner(
+    '["hub","mgr"]',
+    async () => { throw new HttpFailure(503, 'upstream_down'); },
+    async () => 'dev-123'
+  );
+  const failedSave = await store.saveRemotePrefs(failingOwner, local, { enabled: false, target: 'ko', mail: true });
+  assert.equal(failedSave, false);
+  assert.deepEqual(store.prefs, { enabled: true, target: 'zh-Hant', mail: false });
+  assert.deepEqual(JSON.parse(await local.get('device:translate.prefs')), { enabled: true, target: 'zh-Hant', mail: false });
+
+  // Server localized wait/error strings preserve noticeCode for busy detection without losing human text
+  const waitCtrl = new ReplyTranslationController('Hi', 'zh-Hans', {
+    start: async () => ({ id: 'w1', events: [], next: 0 }),
+    poll: async () => ({ id: 'w1', events: [], next: 0 }),
+    cancel: async () => {}
+  });
+  waitCtrl.applyEvents([{ type: 'wait', code: 'model_busy', error: 'Translation model is busy; retrying in 5s.' }]);
+  assert.equal(waitCtrl.noticeCode, 'model_busy');
+  assert.equal(waitCtrl.notice, 'Translation model is busy; retrying in 5s.');
 });
 
 test('#21232 HubTransport hello constants, HubCompat evaluation, and ClientModel hello compat banner state work accurately', () => {
@@ -597,12 +619,30 @@ test('#21829 neutral queued tones, source hygiene, Surpass-iOS Read Aloud transl
   assert.match(settingsPage, /TranslationSettingsSheet\(/);
   assert.doesNotMatch(settingsPage, /else if \(this\.page === 'model_purpose' \|\| this\.page === 'translation'\)/);
 
-  // Surpass-iOS Read Aloud translated reply wiring
+  // Surpass-iOS Read Aloud translated reply wiring & localized server sentence error handling
   const conv = readEts('components/Conversation.ets');
   assert.match(conv, /readAloudTranslation/);
   assert.match(conv, /chat\.translate\.read\./);
   assert.match(conv, /ttsLocaleForTarget/);
   assert.match(conv, /chat_undelivered_queued_default/);
+  assert.match(conv, /!\s*\/?\^?\[a-z0-9_\]\+\$\/\.test\(trimmed\)/);
+  assert.match(conv, /entry\.error && !entry\.visible/);
+
+  // MarkdownText SelectionContainer ownership, inline Markdown slot spans, and Repeat recycling cleanup
+  const markdownText = readEts('components/MarkdownText.ets');
+  const slotCalls = [...markdownText.matchAll(/MarkdownTranslationSlot\(\{[\s\S]*?\}\)/g)];
+  assert.equal(slotCalls.length, 6);
+  for (const call of slotCalls) {
+    assert.match(call[0], /copyable:\s*this\.nativeTextSelection\s*&&\s*!this\.usesSelectionContainer\(\)/);
+  }
+  assert.match(markdownText, /parseInlines\(this\.slot\.text\)/);
+  assert.match(markdownText, /aboutToRecycle\(\):\s*void/);
+  assert.match(markdownText, /aboutToReuse\(\):\s*void/);
+
+  // TranslationSettingsSheet queries & opens translate model config against default manager scope
+  assert.match(translationSheet, /defaultManagerId\(/);
+  assert.match(translationSheet, /owner\.viewFor\(ref\)/);
+  assert.match(settingsPage, /managerOverride/);
 
   // 4-locale parity on reply_translation.json and zero key collisions in each locale
   const baseEntries = readRes('base', 'reply_translation.json').string.map((s) => s.name);

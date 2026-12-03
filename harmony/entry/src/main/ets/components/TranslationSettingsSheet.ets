@@ -19,7 +19,7 @@ import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironm
 export struct TranslationSettingsSheet {
   @Require @Param model: ClientModel;
   @Param active: boolean = true;
-  @Event onOpenModel: (purposeId: string, defaultTitle: string, rowData: Record<string, Object>) => void = () => {};
+  @Event onOpenModel: (purposeId: string, defaultTitle: string, rowData: Record<string, Object>, managerId: string) => void = () => {};
 
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private store: ReplyTranslationStore = replyTranslationStore;
@@ -90,10 +90,24 @@ export struct TranslationSettingsSheet {
     this.loadModelSummary(owner, seq, generation, scope).catch(() => {});
   }
 
+  private defaultManagerId(owner: ClientModel = this.model): string {
+    if (owner.rosterDefaultId && !owner.demo) return owner.rosterDefaultId;
+    return owner.profile.manager;
+  }
+
   private async loadModelSummary(owner: ClientModel, seq: number, generation: number, scope: string): Promise<void> {
     if (!owner.connected && !owner.demo) return;
     try {
-      const detail = await owner.repo().call('/api/v1/model-config/purposes/translate');
+      const targetManager = this.defaultManagerId(owner);
+      let modelOwner: ClientModel = owner;
+      if (targetManager && targetManager !== owner.profile.manager && !owner.demo) {
+        const ref = new ResourceRow('translate', tr('settings_translation_model'), 'settings_detail');
+        ref.group = owner.profile.id;
+        ref.manager = targetManager;
+        modelOwner = await owner.viewFor(ref);
+        if (!this.mounted || !this.active || this.model !== owner || !owner.owns(generation, scope) || seq !== this.loadSeq) return;
+      }
+      const detail = await modelOwner.repo().call('/api/v1/model-config/purposes/translate');
       if (!this.mounted || !this.active || this.model !== owner || !owner.owns(generation, scope) || seq !== this.loadSeq) return;
       const purpose = Wire.object(detail, 'purpose');
       this.modelPurposeRow = purpose;
@@ -157,7 +171,7 @@ export struct TranslationSettingsSheet {
 
   private openModelEditor(): void {
     Haptics.tap();
-    this.onOpenModel('translate', tr('settings_translation_model'), this.modelPurposeRow);
+    this.onOpenModel('translate', tr('settings_translation_model'), this.modelPurposeRow, this.defaultManagerId());
   }
 
   build() {

@@ -94,6 +94,7 @@ export class ReplyTranslationEntry {
   @Trace whole: string | undefined = undefined;
   @Trace error: string = '';
   @Trace notice: string = '';
+  @Trace noticeCode: string = '';
   @Trace shown: boolean = false;
   @Trace mode: ReplyTranslationMode = 'bilingual';
   @Trace version: number = 0;
@@ -130,6 +131,7 @@ export class ReplyTranslationEntry {
     this.whole = snapshot.whole;
     this.error = snapshot.error;
     this.notice = snapshot.notice;
+    this.noticeCode = snapshot.noticeCode;
     this.shown = snapshot.shown;
     this.mode = snapshot.mode;
     snapshot.slots.forEach((st, id) => {
@@ -167,7 +169,7 @@ export class ReplyTranslationEntry {
   }
 
   get busy(): boolean {
-    return this.notice === 'model_busy';
+    return this.noticeCode === 'model_busy' || this.notice === 'model_busy';
   }
 
   get hasText(): boolean {
@@ -409,6 +411,7 @@ export class ReplyTranslationStore {
     if (!text.trim()) return undefined;
     const entry = this.ensureEntry(owner, rowId, text, target, historical);
     if (entry.shown && !entry.error) entry.hide();
+    else if (entry.error) entry.retry();
     else entry.show();
     this.bump();
     return entry;
@@ -528,18 +531,16 @@ export class ReplyTranslationStore {
     const seq = ++this.prefsSaveSeq;
     this.savingPrefs = true;
     try {
-      await local.put(DEVICE_PREFS_KEY, JSON.stringify(normalized)).catch(() => {});
       const deviceId = await owner.deviceId();
       if (!deviceId) throw new Error('device_unavailable');
       const payload = buildTranslatePrefsPayload(normalized);
       const raw = await owner.callDirect('/api/v1/devices/' + encodeURIComponent(deviceId) + '/prefs', 'PUT', payload, 15000);
       if (seq !== this.prefsSaveSeq) return true;
       const serverPrefs = parseDeviceTranslatePrefs(raw);
-      if (serverPrefs) {
-        this.prefs = serverPrefs;
-        await local.put(DEVICE_PREFS_KEY, JSON.stringify(serverPrefs)).catch(() => {});
-      }
+      const confirmed = serverPrefs || normalized;
+      this.prefs = confirmed;
       this.prefsLoaded = true;
+      await local.put(DEVICE_PREFS_KEY, JSON.stringify(confirmed)).catch(() => {});
       return true;
     } catch (error) {
       if (seq === this.prefsSaveSeq) {

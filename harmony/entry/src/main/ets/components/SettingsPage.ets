@@ -190,10 +190,10 @@ export struct SettingsPage {
     this.serviceTier = Wire.text(owner.selected.data(), 'service_tier');
     this.syncConnectorStartPoll();
   }
-  private openDetail(page: string, item?: ManagementRow): void {
+  private openDetail(page: string, item?: ManagementRow, managerOverride: string = ''): void {
     if (!this.mounted || !this.active) return;
     const row = new ResourceRow(item?.id || 'catalog', item?.title || tr('extension_market'), 'settings_detail');
-    row.group = this.model.profile.id; row.manager = this.model.profile.manager; row.detail = item?.detail || ''; row.raw = JSON.stringify(item?.raw || Wire.payload([], [])); this.onDetail(page, row);
+    row.group = this.model.profile.id; row.manager = managerOverride || this.model.profile.manager; row.detail = item?.detail || ''; row.raw = JSON.stringify(item?.raw || Wire.payload([], [])); this.onDetail(page, row);
   }
 
   aboutToDisappear(): void { this.mounted = false; this.appearanceRevision++; this.machineRevision++; this.stopConnectorStartPoll(); if (this.page === 'appearance') this.look.bind(undefined); }
@@ -689,13 +689,14 @@ export struct SettingsPage {
     if (!id || !this.management.modelCatalogRows().some((entry:Record<string,Object>)=>Wire.text(entry,'id')===id)) return;
     this.openDetail('model_purpose',new ManagementRow(id,this.purposeLabel(row),Wire.text(row,'description'),row));
   }
-  private openTranslationModel(purposeId: string, defaultTitle: string, rowData: Record<string, Object>): void {
+  private openTranslationModel(purposeId: string, defaultTitle: string, rowData: Record<string, Object>, managerId: string = ''): void {
     const id = Wire.text(rowData, 'id');
+    const resolvedManager = managerId || (this.model.rosterDefaultId && !this.model.demo ? this.model.rosterDefaultId : this.model.profile.manager);
     if (!id) {
-      this.onOpen('models');
+      this.openDetail('models', new ManagementRow('models', tr('phone_settings_models'), '', Wire.payload([], [])), resolvedManager);
       return;
     }
-    this.openDetail('model_purpose', new ManagementRow(purposeId, Wire.text(rowData, 'name', defaultTitle), Wire.text(rowData, 'description'), rowData));
+    this.openDetail('model_purpose', new ManagementRow(purposeId, Wire.text(rowData, 'name', defaultTitle), Wire.text(rowData, 'description'), rowData), resolvedManager);
   }
   @Builder modelCatalogPage() {
     List({space:8}) {
@@ -2833,8 +2834,8 @@ export struct SettingsPage {
       else if (this.page === 'translation') TranslationSettingsSheet({
         model: this.model,
         active: this.active,
-        onOpenModel: (purposeId: string, defaultTitle: string, rowData: Record<string, Object>): void => {
-          this.openTranslationModel(purposeId, defaultTitle, rowData);
+        onOpenModel: (purposeId: string, defaultTitle: string, rowData: Record<string, Object>, managerId: string): void => {
+          this.openTranslationModel(purposeId, defaultTitle, rowData, managerId);
         }
       })
       else if (this.page === 'session_permissions') this.sessionModePage('permission_mode')

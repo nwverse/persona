@@ -93,6 +93,7 @@ export interface ReplyTranslationSnapshot {
   readonly whole: string | undefined;
   readonly error: string;
   readonly notice: string;
+  readonly noticeCode: string;
   readonly shown: boolean;
   readonly mode: ReplyTranslationMode;
   readonly version: number;
@@ -385,6 +386,7 @@ export class ReplyTranslationController {
   whole: string | undefined = undefined;
   error: string = '';
   notice: string = '';
+  noticeCode: string = '';
   shown: boolean = false;
   mode: ReplyTranslationMode = 'bilingual';
   version: number = 0;
@@ -475,6 +477,7 @@ export class ReplyTranslationController {
       whole: this.whole,
       error: this.error,
       notice: this.notice,
+      noticeCode: this.noticeCode,
       shown: this.shown,
       mode: this.mode,
       version: this.version,
@@ -580,6 +583,7 @@ export class ReplyTranslationController {
     }
     this.resumable = resumable;
     this.notice = '';
+    this.noticeCode = '';
     this.emit();
   }
 
@@ -625,6 +629,7 @@ export class ReplyTranslationController {
     this.phase = 'starting';
     this.error = '';
     this.notice = '';
+    this.noticeCode = '';
     this.resumable = false;
     this.busyRetried = busyRetried;
     this.emit();
@@ -748,6 +753,7 @@ export class ReplyTranslationController {
           }
         }
         this.notice = '';
+        this.noticeCode = '';
       } else if (ev.type === 'end') {
         if (ev.id) {
           const st = this.slotState(ev.id);
@@ -757,7 +763,9 @@ export class ReplyTranslationController {
           st.text = kept ? '' : (ev.text || '');
         }
         this.notice = '';
+        this.noticeCode = '';
       } else if (ev.type === 'wait') {
+        this.noticeCode = ev.code || '';
         this.notice = ev.error || ev.code || '';
       } else if (ev.type === 'done' || ev.type === 'error') {
         terminal = ev;
@@ -775,6 +783,7 @@ export class ReplyTranslationController {
     }
     this.phase = 'done';
     this.notice = '';
+    this.noticeCode = '';
     this.error = '';
     this.goneRestarts = 0;
     this.emit();
@@ -789,6 +798,7 @@ export class ReplyTranslationController {
         this.phase = 'stopped';
       }
       this.notice = '';
+      this.noticeCode = '';
       this.emit();
       return;
     }
@@ -802,6 +812,7 @@ export class ReplyTranslationController {
       !this.busyRetried
     ) {
       this.busyRetried = true;
+      this.noticeCode = ev.code || 'model_busy';
       this.notice = ev.error || ev.code || '';
       this.phase = 'starting';
       this.emit();
@@ -815,6 +826,7 @@ export class ReplyTranslationController {
     }
     this.phase = 'failed';
     this.notice = '';
+    this.noticeCode = '';
     const msg = (ev.error || '').trim();
     this.error = msg || ev.code || 'translation_failed';
     this.emit();

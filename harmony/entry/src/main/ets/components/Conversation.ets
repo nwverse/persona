@@ -2336,16 +2336,21 @@ export struct Conversation {
   }
   private translationButtonLabel(entry: ReplyTranslationEntry | undefined): string {
     if (entry && entry.running) return tr('reply_translate_stop');
+    if (entry && entry.error && !entry.visible) return tr('reply_translate');
     if (entry && entry.shown) return tr('reply_translate_show_original');
     return tr('reply_translate');
   }
-  private translationErrorText(code: string): string {
-    if (code === 'model_busy') return tr('reply_translate_busy');
-    if (code === 'model_quota') return tr('reply_translate_quota');
-    if (code === 'model_refused') return tr('reply_translate_refused');
-    if (code === 'translation_gone') return tr('reply_translate_gone');
-    const mapped = trError(code);
-    return mapped !== code && mapped !== tr('failed') ? mapped : tr('reply_translate_failed');
+  private translationErrorText(codeOrMessage: string): string {
+    const trimmed = (codeOrMessage || '').trim();
+    if (!trimmed) return tr('reply_translate_failed');
+    if (!/^[a-z0-9_]+$/.test(trimmed)) return trimmed;
+    if (trimmed === 'model_busy') return tr('reply_translate_busy');
+    if (trimmed === 'model_quota') return tr('reply_translate_quota');
+    if (trimmed === 'model_refused') return tr('reply_translate_refused');
+    if (trimmed === 'translation_gone') return tr('reply_translate_gone');
+    if (trimmed === 'translation_failed') return tr('reply_translate_failed');
+    const mapped = trError(trimmed);
+    return mapped !== trimmed && mapped !== tr('failed') ? mapped : tr('reply_translate_failed');
   }
   private translationModeMenuBuilder(entry: ReplyTranslationEntry): CustomBuilder {
     return (): void => { this.translationModeMenu(entry); };
@@ -3865,18 +3870,18 @@ export struct Conversation {
               } else {
                 SymbolGlyph($r('sys.symbol.translate'))
                   .fontSize('13vp')
-                  .fontColor([trEntry && trEntry.shown ? Colors.link : Colors.secondary])
+                  .fontColor([trEntry && trEntry.visible ? Colors.link : Colors.secondary])
                   .accessibilityLevel('no')
               }
               Text(this.translationButtonLabel(trEntry))
                 .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('label'))
                 .maxFontScale(Tokens.typeMaxScale('label'))
-                .fontColor(trEntry && trEntry.shown && !trEntry.running ? Colors.link : Colors.secondary)
+                .fontColor(trEntry && trEntry.visible && !trEntry.running ? Colors.link : Colors.secondary)
                 .maxLines(1)
             }
             .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
-            .backgroundColor(trEntry && trEntry.shown ? Colors.selection : Colors.control)
+            .backgroundColor(trEntry && (trEntry.running || trEntry.visible) ? Colors.selection : Colors.control)
             .borderRadius(Tokens.radiusCapsule)
           }
           .constraintSize({ minHeight: Tokens.controlBar })

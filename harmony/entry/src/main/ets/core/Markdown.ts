@@ -583,7 +583,7 @@ function markCodeGaps(nodes: MarkdownInline[]): MarkdownInline[] {
 }
 
 /** A block's inline nodes, with the room inline code keeps beside CJK letters marked. */
-function parseInlines(value: string): MarkdownInline[] {
+export function parseInlines(value: string): MarkdownInline[] {
   return markCodeGaps(parseInlineMarkdown(value));
 }
 
