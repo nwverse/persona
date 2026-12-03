@@ -124,6 +124,42 @@
   }
 
   /**
+   * The blacklist line used by "Disable on this site": the bare host. A bare
+   * host rule already matches the host itself and every subdomain, any port and
+   * path, so no "*." / "/*" decoration is needed. Returns "" for non-http(s).
+   */
+  function hostRuleForUrl(rawUrl) {
+    const u = tryHttpUrl(rawUrl);
+    return u ? u.hostname : "";
+  }
+
+  /**
+   * Appends one rule to newline-separated rule text without duplicates, keeping
+   * existing comments/order. Returns the new text. Empty input starts a list.
+   */
+  function appendRule(rulesText, rule) {
+    const line = String(rule ?? "").trim();
+    if (!line) return String(rulesText ?? "");
+    const existing = parseRules(rulesText);
+    if (existing.some((r) => r.toLowerCase() === line.toLowerCase())) {
+      return String(rulesText ?? "").replace(/\s*$/, "");
+    }
+    const base = String(rulesText ?? "").replace(/\s+$/, "");
+    return base ? `${base}\n${line}` : line;
+  }
+
+  /** Removes every line equal to `rule` (case-insensitive); preserves other lines. */
+  function removeRule(rulesText, rule) {
+    const line = String(rule ?? "").trim().toLowerCase();
+    if (!line) return String(rulesText ?? "");
+    return String(rulesText ?? "")
+      .split(/\r?\n/)
+      .filter((l) => l.trim().toLowerCase() !== line)
+      .join("\n")
+      .replace(/^\s+|\s+$/g, "");
+  }
+
+  /**
    * Detects a first-party Persona Web surface independently of which host the
    * hub is reached through. The stored hubUrl origin alone misses the same hub
    * opened over a different IP / LAN address / domain (127.0.0.1 vs
@@ -195,6 +231,9 @@
     urlMatchesRule,
     urlMatchesAnyRule,
     originOf,
+    hostRuleForUrl,
+    appendRule,
+    removeRule,
     isPersonaSurface,
     isSelectionButtonAllowed,
     resolveSelectionGate,

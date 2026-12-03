@@ -176,5 +176,29 @@
   },
   "popupDeviceName": {
     "message": "Persona 浏览器扩展"
+  },
+  "contextMenuDisableSite": {
+    "message": "在此网站关闭 Persona"
+  },
+  "popoverDisableSite": {
+    "message": "在此网站关闭 Persona"
+  },
+  "toastSiteDisabled": {
+    "message": "已在此网站关闭 Persona"
+  },
+  "urlRulesAddRule": {
+    "message": "添加"
+  },
+  "urlRulesRemoveRule": {
+    "message": "删除"
+  },
+  "urlRulesCurrentRules": {
+    "message": "已保存的网站规则"
+  },
+  "urlRulesEmpty": {
+    "message": "还没有网站规则。"
+  },
+  "urlRulesDisableCurrentSite": {
+    "message": "在当前网站关闭"
   }
 }

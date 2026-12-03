@@ -26,6 +26,8 @@
     popoverSending: "Sending…",
     popoverRetry: "Retry",
     popoverSentToast: "Sent to Persona",
+    toastSiteDisabled: "Persona is off on this site",
+    popoverDisableSite: "Turn off Persona on this site",
     errorSendFailed: "Couldn't send: $1",
     errorContextInvalidated: "Persona extension was updated — refresh this page, then try again.",
   };
@@ -211,6 +213,39 @@
       font-size: 13px;
       color: var(--p-ink);
       min-width: 0;
+    }
+
+    .header-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      flex-shrink: 0;
+    }
+
+    .site-disable-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 26px;
+      height: 26px;
+      padding: 0 6px;
+      border: 0;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--p-ink-2);
+      cursor: pointer;
+      font-size: 14px;
+      line-height: 1;
+    }
+
+    .site-disable-btn:hover:not(:disabled) {
+      background: var(--p-surface-2);
+      color: var(--p-danger-ink);
+    }
+
+    .site-disable-btn:disabled {
+      opacity: 0.5;
+      cursor: default;
     }
 
     .close-btn {
@@ -464,7 +499,10 @@
     popoverEl.innerHTML = `
       <div class="popover-header">
         <div class="brand">${MARK_SVG}<span class="popover-title-text"></span></div>
-        <button type="button" class="close-btn" aria-label="">×</button>
+        <div class="header-actions">
+          <button type="button" class="site-disable-btn" title="" aria-label="">⊘</button>
+          <button type="button" class="close-btn" aria-label="">×</button>
+        </div>
       </div>
       <div class="popover-body">
         <div class="quote-box">
@@ -486,6 +524,9 @@
     popoverEl.querySelector(".popover-title-text").textContent = msg("popoverTitle");
     const closeBtn = popoverEl.querySelector(".close-btn");
     closeBtn.setAttribute("aria-label", msg("popoverClose"));
+    const disableSiteBtn = popoverEl.querySelector(".site-disable-btn");
+    disableSiteBtn.setAttribute("aria-label", msg("popoverDisableSite"));
+    disableSiteBtn.title = msg("popoverDisableSite");
     quoteTitleEl = popoverEl.querySelector(".quote-title");
     quoteTextEl = popoverEl.querySelector(".quote-text");
     commentInput = popoverEl.querySelector(".comment-input");
@@ -499,6 +540,9 @@
 
     closeBtn.addEventListener("click", () => {
       if (!sending) closePopover();
+    });
+    disableSiteBtn.addEventListener("click", () => {
+      void disableCurrentSite(disableSiteBtn);
     });
     cancelBtn.addEventListener("click", () => {
       if (!sending) closePopover();
@@ -617,6 +661,36 @@
     requestAnimationFrame(() => {
       commentInput.focus();
     });
+  }
+
+  async function disableCurrentSite(btn) {
+    const pageUrl = currentPageUrl || location.href;
+    if (btn) btn.disabled = true;
+    try {
+      const res = await new Promise((resolve) => {
+        chrome.runtime.sendMessage({ type: "persona.disableOnSite", url: pageUrl }, (r) => {
+          if (chrome.runtime.lastError) resolve({ ok: false });
+          else resolve(r || { ok: false });
+        });
+      });
+      if (res?.ok) {
+        // storage.onChanged updates urlRulesText/mode; hide immediately and close.
+        try {
+          const host = new URL(pageUrl).hostname;
+          if (host) {
+            urlRulesText = res.rulesText || urlRulesText;
+            urlRulesMode = "blacklist";
+          }
+        } catch { /* keep prior text */ }
+        closePopover();
+        hideFloatingButton();
+        showToast(msg("toastSiteDisabled"));
+      } else if (btn) {
+        btn.disabled = false;
+      }
+    } catch {
+      if (btn) btn.disabled = false;
+    }
   }
 
   async function submitComment() {

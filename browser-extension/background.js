@@ -1,8 +1,10 @@
 import { formatSelectionMessage } from "./lib/context-xml.js";
 import { createClientMsgId, HubRequestError, sendToMainConversation } from "./lib/hub-client.js";
-import { clearPairing, readState } from "./lib/storage.js";
+import { appendRule, hostRuleForUrl } from "./lib/url-rules.js";
+import { saveUrlRules, readState, clearPairing } from "./lib/storage.js";
 
 const CONTEXT_MENU_ID = "persona-comment-selection";
+const DISABLE_SITE_MENU_ID = "persona-disable-site";
 
 function msg(key, substitutions) {
   try {
@@ -19,6 +21,12 @@ function registerContextMenu() {
       title: msg("contextMenuSend"),
       contexts: ["selection"],
     });
+    // One-click "disable on this site"; available both on page and selection contexts.
+    chrome.contextMenus.create({
+      id: DISABLE_SITE_MENU_ID,
+      title: msg("contextMenuDisableSite"),
+      contexts: ["page", "selection", "action"],
+    });
   });
 }
 
@@ -30,7 +38,23 @@ chrome.runtime.onStartup.addListener(() => {
   registerContextMenu();
 });
 
+async function disableOnSite(pageUrl) {
+  const hostRule = hostRuleForUrl(pageUrl);
+  if (!hostRule) return { ok: false, reason: "unsupported_url" };
+  const state = await readState();
+  // "Disable on this site" always lands in blacklist semantics: if the user was in
+  // whitelist mode, switch to blacklist and preserve their existing text as rules.
+  const nextText = appendRule(state.urlRules, hostRule);
+  await saveUrlRules({ mode: "blacklist", rulesText: nextText });
+  return { ok: true, rule: hostRule, mode: "blacklist", rulesText: nextText };
+}
+
 chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (info.menuItemId === DISABLE_SITE_MENU_ID) {
+    const pageUrl = info.pageUrl || tab?.url || "";
+    void disableOnSite(pageUrl);
+    return;
+  }
   if (info.menuItemId !== CONTEXT_MENU_ID || !tab?.id) return;
   const selectionText = typeof info.selectionText === "string" ? info.selectionText : "";
   chrome.tabs.sendMessage(
@@ -139,6 +163,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           urlRules: "",
         });
       });
+    return true;
+  }
+
+  if (message.type === "persona.disableOnSite") {
+    disableOnSite(message.url || "")
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, reason: "error", error: err?.message || "Unexpected error" }));
     return true;
   }
 

@@ -176,5 +176,29 @@
   },
   "popupDeviceName": {
     "message": "Persona Browser Extension"
+  },
+  "contextMenuDisableSite": {
+    "message": "Turn off Persona on this site"
+  },
+  "popoverDisableSite": {
+    "message": "Turn off Persona on this site"
+  },
+  "toastSiteDisabled": {
+    "message": "Persona is off on this site"
+  },
+  "urlRulesAddRule": {
+    "message": "Add"
+  },
+  "urlRulesRemoveRule": {
+    "message": "Remove"
+  },
+  "urlRulesCurrentRules": {
+    "message": "Saved site rules"
+  },
+  "urlRulesEmpty": {
+    "message": "No site rules yet."
+  },
+  "urlRulesDisableCurrentSite": {
+    "message": "Turn off on current site"
   }
 }

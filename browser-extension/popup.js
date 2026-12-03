@@ -9,6 +9,7 @@ import {
   startBrowserLogin,
 } from "./lib/hub-client.js";
 import { renderQrSvg } from "./lib/qr-render.js";
+import { appendRule, hostRuleForUrl, parseRules, removeRule } from "./lib/url-rules.js";
 import {
   clearPairing,
   clearPendingPairing,
@@ -65,6 +66,9 @@ const toggleSelectionBtn = document.getElementById("toggle-selection-btn");
 const urlRulesMode = document.getElementById("url-rules-mode");
 const urlRulesList = document.getElementById("url-rules-list");
 const urlRulesSaved = document.getElementById("url-rules-saved");
+const urlRulesChips = document.getElementById("url-rules-chips");
+const urlRulesEmpty = document.getElementById("url-rules-empty");
+const urlRuleCurrentSiteBtn = document.getElementById("url-rule-current-site");
 const openPersonaBtn = document.getElementById("open-persona-btn");
 const signOutBtn = document.getElementById("signout-btn");
 const connectedActions = document.getElementById("connected-actions");
@@ -109,6 +113,32 @@ function setSetupBusy(busy, mode = "qr") {
   webAuthSetupBtn.textContent = busy && mode === "web" ? msg("popupConnecting") : msg("popupWebAuthButton");
 }
 
+function renderRuleChips(rulesText) {
+  const rules = parseRules(rulesText);
+  urlRulesChips.textContent = "";
+  urlRulesEmpty.hidden = rules.length > 0;
+  for (const rule of rules) {
+    const li = document.createElement("li");
+    li.className = "url-rule-chip";
+    const code = document.createElement("code");
+    code.textContent = rule;
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "url-rule-remove";
+    del.setAttribute("aria-label", `${msg("urlRulesRemoveRule")}: ${rule}`);
+    del.textContent = "×";
+    del.addEventListener("click", async () => {
+      const next = removeRule(urlRulesList.value, rule);
+      urlRulesList.value = next;
+      await saveUrlRules({ rulesText: next });
+      renderRuleChips(next);
+      flashUrlRulesSaved();
+    });
+    li.append(code, del);
+    urlRulesChips.appendChild(li);
+  }
+}
+
 function renderConnected(current) {
   stopPolling();
   state = current;
@@ -119,10 +149,27 @@ function renderConnected(current) {
   if (document.activeElement !== urlRulesList) {
     urlRulesList.value = current.urlRules || "";
   }
+  renderRuleChips(current.urlRules || "");
+  refreshCurrentSiteButton();
   forceLocalSignOut = false;
   signOutConfirm.hidden = true;
   connectedActions.hidden = false;
   showView("connected");
+}
+
+function refreshCurrentSiteButton() {
+  if (!urlRuleCurrentSiteBtn || typeof chrome === "undefined" || !chrome.tabs?.query) return;
+  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+    if (chrome.runtime?.lastError) return;
+    const host = hostRuleForUrl(tabs?.[0]?.url || "");
+    if (host) {
+      urlRuleCurrentSiteBtn.hidden = false;
+      urlRuleCurrentSiteBtn.dataset.host = host;
+      urlRuleCurrentSiteBtn.textContent = `${msg("urlRulesDisableCurrentSite")} (${host})`;
+    } else {
+      urlRuleCurrentSiteBtn.hidden = true;
+    }
+  });
 }
 
 function prefillFromActivePersonaTab(current) {
@@ -416,12 +463,26 @@ urlRulesMode.addEventListener("change", async () => {
 });
 
 urlRulesList.addEventListener("input", () => {
+  renderRuleChips(urlRulesList.value);
   clearTimeout(urlRulesSaveTimer);
   urlRulesSaveTimer = setTimeout(async () => {
     await saveUrlRules({ rulesText: urlRulesList.value });
     flashUrlRulesSaved();
   }, 350);
 });
+
+if (urlRuleCurrentSiteBtn) {
+  urlRuleCurrentSiteBtn.addEventListener("click", async () => {
+    const host = urlRuleCurrentSiteBtn.dataset.host || "";
+    if (!host) return;
+    const next = appendRule(urlRulesList.value, host);
+    urlRulesList.value = next;
+    urlRulesMode.value = "blacklist";
+    await saveUrlRules({ mode: "blacklist", rulesText: next });
+    renderRuleChips(next);
+    flashUrlRulesSaved();
+  });
+}
 
 openPersonaBtn.addEventListener("click", () => {
   if (state?.hubUrl) {

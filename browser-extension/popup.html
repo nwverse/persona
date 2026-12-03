@@ -112,6 +112,14 @@
           <p class="hint url-rules-hint" data-i18n="popupUrlRulesHint">
             Examples: example.com, *.example.com/*, https://news.site.org/article/*. Your connected Persona address is always blocked because Persona Web already shows selection comments there.
           </p>
+          <button id="url-rule-current-site" class="btn btn-secondary btn-full" type="button" data-i18n="urlRulesDisableCurrentSite">
+            Turn off on current site
+          </button>
+          <div class="url-rules-chips-head">
+            <span class="field-label" data-i18n="urlRulesCurrentRules">Saved site rules</span>
+          </div>
+          <ul id="url-rules-chips" class="url-rules-chips"></ul>
+          <p id="url-rules-empty" class="hint url-rules-empty" data-i18n="urlRulesEmpty">No site rules yet.</p>
           <p id="url-rules-saved" class="url-rules-saved" role="status" hidden data-i18n="popupUrlRulesSaved">Saved</p>
         </div>
 

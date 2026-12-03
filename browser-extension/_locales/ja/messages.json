@@ -176,5 +176,29 @@
   },
   "popupDeviceName": {
     "message": "Persona ブラウザ拡張"
+  },
+  "contextMenuDisableSite": {
+    "message": "このサイトで Persona をオフ"
+  },
+  "popoverDisableSite": {
+    "message": "このサイトで Persona をオフ"
+  },
+  "toastSiteDisabled": {
+    "message": "このサイトで Persona をオフにしました"
+  },
+  "urlRulesAddRule": {
+    "message": "追加"
+  },
+  "urlRulesRemoveRule": {
+    "message": "削除"
+  },
+  "urlRulesCurrentRules": {
+    "message": "保存済みサイトルール"
+  },
+  "urlRulesEmpty": {
+    "message": "サイトルールはまだありません。"
+  },
+  "urlRulesDisableCurrentSite": {
+    "message": "現在のサイトでオフ"
   }
 }

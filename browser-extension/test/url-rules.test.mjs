@@ -105,6 +105,27 @@ test("resolveSelectionGate stays fail-closed until settings are ready", () => {
   );
 });
 
+test("appendRule/removeRule/hostRuleForUrl power one-click disable and the settings list", () => {
+  assert.equal(rules.hostRuleForUrl("https://www.example.com/a?b=1"), "www.example.com");
+  assert.equal(rules.hostRuleForUrl("not a url"), "");
+
+  let text = rules.appendRule("", "example.com");
+  assert.equal(text, "example.com");
+  // Dedup is case-insensitive and does not duplicate.
+  assert.equal(rules.appendRule(text, "EXAMPLE.com"), "example.com");
+  text = rules.appendRule(text, "*.other.org/*");
+  assert.equal(text, "example.com\n*.other.org/*");
+
+  text = rules.removeRule(text, "example.com");
+  assert.equal(text, "*.other.org/*");
+  assert.equal(rules.removeRule(text, "missing.net"), "*.other.org/*");
+
+  // The appended bare host actually hides that site and its subdomains.
+  const blocked = rules.appendRule("", rules.hostRuleForUrl("https://news.dwork.test/x"));
+  assert.equal(rules.isSelectionButtonAllowed("https://news.dwork.test/a", { rules: blocked }), false);
+  assert.equal(rules.isSelectionButtonAllowed("https://other.test/a", { rules: blocked }), true);
+});
+
 test("first-party Persona page markers hide the button even on an unconfigured origin (duplicate pill regression)", () => {
   // User pairs via one loopback/host but opens the same hub over another host or
   // address: origin mismatch must not let Ask Persona duplicate Persona Web's own toolbar.
