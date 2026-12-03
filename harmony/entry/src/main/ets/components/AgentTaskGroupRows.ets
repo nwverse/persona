@@ -107,12 +107,17 @@ export struct AgentTaskGroupRows {
       if (!this.folded(this.section)) {
         if (!this.section.lines.length && this.section.hint) {
           ListItem() {
-            Text(tr(this.section.hint)).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontColor(Colors.secondary)
+            Text(tr(this.section.hint)).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).lineHeight(Tokens.typeLineHeightVp('caption', this.environment.fontScale, this.isCompact)).fontColor(Colors.secondary)
               .width('100%').padding({left:16,right:16,top:8,bottom:8}).backgroundColor(Colors.surface)
           }.id('agents.group.empty.' + this.section.key)
         }
         Repeat<AgentTaskLine>(this.section.lines).each((entry: RepeatItem<AgentTaskLine>) => {
-          if (entry.item.kind === 'session') this.rowContent(entry.item.row,entry.item.depth)
+          if (entry.item.kind === 'session') {
+            this.rowContent(entry.item.row,entry.item.depth)
+            ForEach(this.workspace.expandedChildren(entry.item.row), (child: ResourceRow) => {
+              this.rowContent(child,entry.item.depth + 1)
+            }, (child: ResourceRow) => child.key())
+          }
           else this.taskOrTree(entry.item)
         }).key((line: AgentTaskLine) => line.kind + line.row.key())
       }

@@ -453,6 +453,19 @@ func purposeFailureKindFor(err error, status int) assistantwire.PurposeFailureKi
 	}
 }
 
+// purposeFailureReason builds the circuit record's LastFailure text: ai.LogReason plus, when the failure was a
+// structured JSON gateway error, a sanitized summary of error.message (at most 120 runes, never a raw body; #18514).
+func purposeFailureReason(err error) string {
+	reason := textfmt.Clip(textfmt.OneLine(ai.LogReason(err)), 200)
+	if summary := ai.GatewayErrorMessage(err); summary != "" {
+		if reason == "" {
+			return summary
+		}
+		return reason + ": " + summary
+	}
+	return reason
+}
+
 // record observes one finished call for key. Caller cancellations and not-configured errors are excluded from the
 // error-rate window (and cleanly release any matching half-open probe).
 func (b *purposeHealthBook) record(key purposeHealthKey, err error, isProbe bool, probeToken uint64, degradedPassthrough bool, logf func(string, ...any)) {
@@ -477,7 +490,7 @@ func (b *purposeHealthBook) record(key purposeHealthKey, err error, isProbe bool
 	e := b.entryLocked(key, now)
 	errReason, errKind := "", assistantwire.PurposeFailureKind("")
 	if err != nil {
-		errReason = textfmt.Clip(textfmt.OneLine(ai.LogReason(err)), 200)
+		errReason = purposeFailureReason(err)
 		errKind = purposeFailureKind(err)
 	}
 

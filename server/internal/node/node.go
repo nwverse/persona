@@ -139,6 +139,11 @@ type Node struct {
 	bin          string // the spelling of this program handed to the processes it starts (selfprogram.go)
 	uid          string // the computer's own id (machineuid.go); empty when it could not be read or made
 
+	// signingOnce caches the darwin code-signing probe behind node.info (#21415); signingProbe is a test seam.
+	signingOnce   sync.Once
+	signingResult *proto.NodeSigning
+	signingProbe  signingProbeFunc
+
 	personaStartedSessionsOnly atomic.Bool
 	sessionListingPending      atomic.Bool
 	sessionConfigReady         chan struct{} // closed once this connection receives its initial session policy
@@ -259,6 +264,7 @@ type Node struct {
 	allowed             allowWatches                      // session -> its pane, followed after an allow (allowwatch.go)
 	firstWait           sync.WaitGroup                    // first messages being checked (firstprompt.go)
 	engLists            sync.WaitGroup                    // new engines' session lists being built in the background (useEngine)
+	resumeWait          sync.WaitGroup                    // herdr resume reports running in the background (herdrresume.go, hooksplugin.go)
 	lostFirst           lostPrompts                       // session id -> why its first message did not go in (firstprompt.go)
 	workSent            workSent                          // Cursor / agy pane -> when a message last went in (worksent.go)
 	agyQueues           agyQueues                         // busy agy pane -> queued follow-up prompts and screen previews (agyqueue.go)
@@ -3368,10 +3374,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return map[string]any{"skills": assistantskills.List(assistantskills.UserDir(), n.skillSelection(cwd))}, nil
 	case "assistant.prepare":
 		var a struct {
-			Dir          string `json:"dir"`
-			ClaudeMD     string `json:"claude_md"`
-			WorkGuideMD  string `json:"work_guide_md"`
-			ViewsGuideMD string `json:"views_guide_md"`
+			Dir               string                      `json:"dir"`
+			ClaudeMD          string                      `json:"claude_md"`
+			WorkGuideMD       string                      `json:"work_guide_md"`
+			WorkGuideFeatures nodeproto.WorkGuideFeatures `json:"work_guide_features"`
+			ViewsGuideMD      string                      `json:"views_guide_md"`
 			// Connectors are the hub's signed in: the built-in skills that need one go in the directory (Requires).
 			Connectors []string `json:"connectors"`
 			// CLIs are their command lines (name → connector id), on the assistant's PATH (node/clicall.go).
@@ -3420,7 +3427,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if n.assistantPrepared == nil {
 			n.assistantPrepared = map[string]assistantPrepareState{}
 		}
-		n.assistantPrepared[key] = assistantPrepareState{connectors: a.Connectors, clis: a.CLIs, workGuide: a.WorkGuideMD != "",
+		n.assistantPrepared[key] = assistantPrepareState{connectors: a.Connectors, clis: a.CLIs, workGuide: a.WorkGuideMD != "", workGuideFeatures: a.WorkGuideFeatures,
 			trackKind: trackKindValue(a.TrackKind), categories: prepCats, categoriesKnown: prepCatsKnown}
 		n.mu.Unlock()
 		var need []string
@@ -3699,6 +3706,7 @@ func (n *Node) info(ctx context.Context) proto.NodeInfo {
 		Runners:            n.runnerInventory(), // runner_handover.go: only with node_runner_v1
 		RunnersBefore:      before,
 		RunnersReattached:  reattached,
+		Signing:            n.signingInfo(ctx), // darwin code-signing state for the signing-setup offer (#21415); nil off macOS
 	}
 }
 

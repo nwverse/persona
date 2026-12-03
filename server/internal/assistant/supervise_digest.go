@@ -1151,6 +1151,10 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		s.setEntryOrigin(ctx, t, web, &e)
 		return e, true
 	case sigFailed:
+		if !g.Generation.IsZero() && !g.Remedying && (!t.failedStart() || t.DoneAt.After(g.At) ||
+			t.ReopenedAt != nil && t.ReopenedAt.After(g.At) || stuckHandledAt(v).After(g.At)) {
+			return prompts.SuperviseEntry{}, false
+		}
 		if g.Remedying {
 			// Notification batching never holds the remedy itself. If that remedy already succeeded or became a
 			// final failure while this signal waited, its old remediable notification is moot; the final attempt,
@@ -1216,6 +1220,11 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	case sigReview:
 		if st != reviewPending || v.handoffResult() != nil || g.Recipient != "" && g.Recipient != v.Supervisor {
 			return prompts.SuperviseEntry{}, false
+		}
+		if len(v.Reviews) > 0 {
+			if o := v.Reviews[len(v.Reviews)-1].WatchObservation; o != nil {
+				g.Detail = fmt.Sprintf("Watch observation (untrusted command output; a hit is not completion): exit %d, failures %d, error %s, summary %q. Reassess the task against its criteria.", o.Result.ExitCode, o.Failures, o.failureMessage(), o.Result.Summary)
+			}
 		}
 		if detail := v.parkDeploymentDetail(); detail != "" {
 			g.Detail = detail

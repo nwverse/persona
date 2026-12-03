@@ -262,7 +262,7 @@ describe("a Persona chat's model panel", () => {
     ));
     await flush();
 
-    // Switch in-place from models view to 3-column routes view.
+    // Switch in-place from models view to the engine and channel axes.
     await click($<HTMLElement>("[data-panel-view-toggle]"));
     expect($<HTMLElement>("[data-model-panel]")?.getAttribute("data-panel-view")).toBe("routes");
     const agySide = $<HTMLElement>('[data-panel-axis="runtime"] [data-panel-axis-option="agy"]')!;
@@ -493,8 +493,9 @@ describe("a Persona chat's model panel", () => {
     expect(onSubmitSwitch).toHaveBeenCalledTimes(1);
     expect(calls.some((c) => c.url.includes("/launchers/execution"))).toBe(false);
 
-    // When canSwitch=false, the synthetic cross-engine route is marked unavailable with human engine names.
-    const onNotice = vi.fn();
+    // With switching disabled, the route can be inspected but its model cannot be picked.
+    onPrepareSwitch.mockClear();
+    onSubmitSwitch.mockClear();
     await act(async () => root.render(
       <AssistantModelPanel
         key="can-switch-false"
@@ -513,17 +514,27 @@ describe("a Persona chat's model panel", () => {
         getLatestSession={() => agySession}
         onKeepPick={onKeepPick}
         onDropPick={vi.fn()}
-        onNotice={onNotice}
+        onPrepareSwitch={onPrepareSwitch}
+        onSubmitSwitch={onSubmitSwitch}
+        onNotice={vi.fn()}
         execution={gateway}
       />,
     ));
     await flush();
     await click($<HTMLElement>("[data-panel-view-toggle]"));
-    const side = $<HTMLElement>('[data-panel-side="execution:gw:claude"]');
-    expect(side).not.toBeNull();
-    await click(side!);
-    expect(document.body.textContent).toContain(t("chat-modelpanel.other_engine", { from: "Antigravity", to: "Claude Code" }));
+    await click($('[data-panel-axis="runtime"] [data-panel-axis-option="claude"]'));
+    const channel = $('[data-panel-axis="channel"] [data-panel-axis-option="gw:teamgateway"]');
+    const reason = t("chat-modelpanel.other_engine", { from: "Antigravity", to: "Claude Code" });
+    expect(channel?.querySelector("[data-panel-axis-reason]")?.textContent).toBe(reason);
+    await click(channel);
+    expect(channel?.getAttribute("aria-pressed")).toBe("true");
+    const blocked = [...document.querySelectorAll<HTMLElement>("[data-panel-row]")].find((el) => el.dataset.panelRow === "model:execution:gw:claude\nm1");
+    expect(blocked?.getAttribute("aria-disabled")).toBe("true");
+    await click(blocked!);
     expect(onKeepPick).not.toHaveBeenCalled();
+    expect(onPrepareSwitch).not.toHaveBeenCalled();
+    expect(onSubmitSwitch).not.toHaveBeenCalled();
+    expect(calls.some((c) => c.url.includes("/launchers/execution"))).toBe(false);
   });
 });
 

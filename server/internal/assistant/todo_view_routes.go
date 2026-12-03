@@ -153,7 +153,9 @@ func applyTodoProjection(list []listedTodo, p todoProjection) {
 		list[i].Wait = p.waits[i]
 		list[i].stateSection = p.sections[i]
 		list[i].PrimaryWait = p.primaryWaits[i]
-		list[i].taskGateWait = p.taskGateWaits[list[i].ID]
+		if p.tasks != nil {
+			list[i].taskSummary = &p.tasks[i].summary
+		}
 	}
 }
 
@@ -199,18 +201,18 @@ type todoItem struct {
 // viewedTodo is to-do id as GET /api/v1/todos/{id} answers it: its row as the list has it, with its view and its
 // brief; false when there is none.
 func (s *Service) viewedTodo(ctx context.Context, id string) (listedTodo, bool, error) {
-	t, _, found, err := s.viewedTodoRuns(ctx, id, false)
+	t, _, found, err := s.viewedTodoRuns(ctx, id, false, true)
 	return t, found, err
 }
 
 // viewedTodoRuns is viewedTodo with the sessions of the to-do's active runs as its view read them (todoFactsOf),
 // which its timeline reads rather than ask the computers again (todo_timeline.go).
-func (s *Service) viewedTodoRuns(ctx context.Context, id string, extension bool) (listedTodo, []proto.Session, bool, error) {
+func (s *Service) viewedTodoRuns(ctx context.Context, id string, extension, legacy bool) (listedTodo, []proto.Session, bool, error) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return listedTodo{}, nil, false, err
 	}
 	cfg, _ := s.settingsLastGood(ctx)
-	ids, hierarchy := s.todoDetailNeighborhood(id, cfg.todosV2On())
+	ids, hierarchy := s.todoDetailNeighborhood(id, legacy && cfg.todosV2On())
 	if ids == nil {
 		return listedTodo{}, nil, false, nil
 	}
@@ -222,14 +224,14 @@ func (s *Service) viewedTodoRuns(ctx context.Context, id string, extension bool)
 	if i == -1 {
 		return listedTodo{}, nil, false, nil
 	}
-	p := s.projectTodoRows(ctx, list, s.todoViewNow(), s.todoSupersededFor(list), cfg, true)
+	p := s.projectTodoReads(ctx, list, s.todoViewNow(), s.todoSupersededFor(list), cfg, true, legacy)
 	if p.err != nil {
 		return listedTodo{}, nil, false, p.err
 	}
 	applyTodoProjection(list, p)
 	t := list[i]
 	t.View.Rank = 0 // A detail response is a one-item list for ordering purposes.
-	if cfg.todosV2On() {
+	if hierarchy != nil {
 		if extension {
 			// Direction and parent labels use only visible hierarchy rows.
 			visible, _, err := s.extensionRows(ctx, hierarchy, p)
@@ -308,7 +310,7 @@ func (s *Service) todoViewRoutes() {
 			f(id)
 		}
 		ext := r.Header.Get(RoleHeader) == roleExtension
-		t, sessions, found, err := s.viewedTodoRuns(r.Context(), id, ext)
+		t, sessions, found, err := s.viewedTodoRuns(r.Context(), id, ext, true)
 		switch {
 		case err != nil:
 			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
