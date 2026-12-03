@@ -288,14 +288,15 @@ type AssistantEntryScopeFilter struct {
 }
 
 type AssistantEntriesParams struct {
-	After  string                     `json:"after,omitempty"`
-	Limit  int                        `json:"limit,omitempty"`
-	By     string                     `json:"by,omitempty"`
-	Trust  string                     `json:"trust,omitempty"`
-	Status AssistantEntryStatus       `json:"status,omitempty"`
-	Scope  *AssistantEntryScopeFilter `json:"scope,omitempty"`
-	Tag    string                     `json:"tag,omitempty"`
-	Type   AssistantEntryType         `json:"type,omitempty"`
+	After   string                     `json:"after,omitempty"`
+	Limit   int                        `json:"limit,omitempty"`
+	By      string                     `json:"by,omitempty"`
+	Trust   string                     `json:"trust,omitempty"`
+	Status  AssistantEntryStatus       `json:"status,omitempty"`
+	Scope   *AssistantEntryScopeFilter `json:"scope,omitempty"`
+	Tag     string                     `json:"tag,omitempty"`
+	Project string                     `json:"project,omitempty"`
+	Type    AssistantEntryType         `json:"type,omitempty"`
 }
 
 type AssistantEntriesResult struct {
