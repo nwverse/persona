@@ -104,7 +104,7 @@ extension ReplyTranslationUITests {
     /// Select Text on a reply whose translation shows: the words selected are those that show. Original and
     /// Translation: the original and each block's translation, every line of the text view over them on the lifted
     /// reply's (`-showLiftLines`); Translation Only: the translated words, none of the original's. A double tap on the
-    /// translated item picks a word of it; Copy copies what was picked, and all of it.
+    /// translated item picks a word of it, and Copy copies that word (what Copy makes of all of it: `ReplyTranslationTests`).
     @MainActor func testSelectTextSelectsTheWordsThatShow() throws {
         continueAfterFailure = ProcessInfo.processInfo.environment["PERSONA_KEEP_GOING"] == "1"
         for mode in ["bilingual", "translation"] {
@@ -137,24 +137,12 @@ extension ReplyTranslationUITests {
             XCTAssertTrue(page.waitForNonExistence(timeout: 3), "\(mode): 拷贝 did not put the reply back")
             let word = pasted()
             XCTAssertTrue(!word.isEmpty && item.contains(word), "\(mode): the double tap picked \(word), not a word of \(item)")
-            // All of it, after the word in the box.
-            let again = selectAll(at: "确认分支上", mode, shot: false)
-            menuItem("拷贝").tap()
-            XCTAssertTrue(again.waitForNonExistence(timeout: 3), "\(mode): 拷贝 did not put the reply back")
-            let copied = pasted()
-            if mode == "bilingual" {
-                XCTAssertTrue(copied.contains("Set up the release checklist\n设置发布检查清单\n"), "\(mode): copied \(copied)")
-                XCTAssertTrue(copied.contains("| Step<br>步骤 | Owner<br>负责人 |"), "\(mode): the table: \(copied)")
-            } else {
-                XCTAssertTrue(copied.contains("设置发布检查清单\n"), "\(mode): copied \(copied)")
-                XCTAssertFalse(copied.contains("Set up the release checklist"), "\(mode): copied \(copied)")
-            }
         }
     }
 
     /// Long-presses the reply on the words starting with `words` (in the part of them on screen, clear of the bars: a
     /// press under the top bar goes to its Back), then Select Text: all of the reply selected where it is.
-    @MainActor private func selectAll(at words: String, _ mode: String, shot shoots: Bool = true) -> XCUIElement {
+    @MainActor private func selectAll(at words: String, _ mode: String) -> XCUIElement {
         let text = self.words(words)
         XCTAssertTrue(text.waitForExistence(timeout: 10), "\(mode): no \(words):\n\(app.debugDescription)")
         sleep(2) // the chat settles at its newest
@@ -172,7 +160,7 @@ extension ReplyTranslationUITests {
         XCTAssertTrue(page.waitForExistence(timeout: 5), "\(mode): 选择文本 did not select in place:\n\(app.debugDescription)")
         XCTAssertTrue(menuItem("拷贝").waitForExistence(timeout: 3), "\(mode): no edit menu over the words")
         sleep(1)
-        if shoots { shot("select-\(mode)") }
+        shot("select-\(mode)")
         return page
     }
 
@@ -209,14 +197,19 @@ extension ReplyTranslationUITests {
     }
 
     /// What the app put on the pasteboard, pasted into the box from its edit menu (the runner reading the app's copy
-    /// itself is not allowed, as in SelectTextTests). The next launch starts with no draft.
+    /// itself is not allowed, as in SelectTextTests). The next launch starts with no draft. A press as the keyboard
+    /// comes up now and then shows no menu: pressed once more.
     @MainActor private func pasted() -> String {
         let field = app.descendants(matching: .any)["shell-composer-field"].firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 5), "no box:\n\(app.debugDescription)")
         field.tap()
-        field.press(forDuration: 1.0)
         let paste = menuItem("粘贴")
-        XCTAssertTrue(paste.waitForExistence(timeout: 3), "no 粘贴 in the box's edit menu:\n\(app.debugDescription)")
+        for _ in 0..<2 where !paste.exists {
+            sleep(1)
+            field.press(forDuration: 1.0)
+            _ = paste.waitForExistence(timeout: 3)
+        }
+        XCTAssertTrue(paste.exists, "no 粘贴 in the box's edit menu:\n\(app.debugDescription)")
         paste.tap()
         sleep(1)
         return field.value as? String ?? ""
