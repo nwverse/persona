@@ -33,6 +33,14 @@ export function workToolArguments(use: TranscriptItem): string {
   return typeof input === 'string' ? input : JSON.stringify(input, null, 2);
 }
 
+// A tool step as plain text for a chat export: its name, its arguments and what it returned.
+export function workExportText(use: TranscriptItem, results: TranscriptItem[], fallbackTitle: string): string {
+  const input = use.tool_input ?? use.input;
+  const empty = input !== null && typeof input === 'object' && !Object.keys(input as object).length;
+  return [workToolName(use) || fallbackTitle, empty ? use.text || '' : workToolArguments(use),
+    results.map((item: TranscriptItem) => item.text || '').join('\n')].filter((value: string) => !!value).join('\n');
+}
+
 export function workToolStatus(step: ToolInspectionStep, live: boolean): string {
   if (!step.result) return live || step.use.live_tool === true ? 'working' : 'work_no_result';
   switch (firstText(record(step.result.outcome), ['status'])) {
