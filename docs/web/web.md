@@ -1546,7 +1546,12 @@ interject note (`<persona-context kind="context" title="插话">`) is stripped i
 owner-bubble quote chip; `e2e/leader-background-rounds.mjs` checks the leader chat with synthetic data and takes the
 before/after screenshots.
 Opened, its inputs are source blocks, not raw model input; a scheduled task's or follow-up's input shows only its line,
-never the prompt (`promptHidden`), folded or not. The supervision visibility rule (`supervisionVisible`) keeps rounds that
+never the prompt (`promptHidden`), folded or not. Opening a quiet supervision round shows each task, why Persona checked it,
+and any Agent update, evidence or question. Task, Agent and source links use the existing Web routes. The full prompt stays
+under **Show raw prompt**. Unrecognized inputs still show the original text. The summary loads on the first expansion
+through `views/chat/SupervisionTrace.tsx` (#21759).
+
+The supervision visibility rule (`supervisionVisible`) keeps rounds that
 asked or told the user shown. By default, a completed, nonempty reply from another conversation appears in the main chat
 and receives its ordinary finished notification. Settings › Assistant › **Fold routine replies from other chats**
 (`fold_routine_relay_replies`, #11899) keeps those replies in the expandable record and quiets that notification when
