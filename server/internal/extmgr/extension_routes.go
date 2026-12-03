@@ -17,19 +17,39 @@ import (
 // The plugin API (docs/extensions/extensions.md "The hub's API"). /api/v1/plugins/<id>/… is relayed to the plugin, so the hub's own
 // routes live under the reserved "-" segment: /api/v1/plugins/-/… and /api/v1/plugins/<id>/-/….
 
+// RollbackView is the owner-facing rollback affordance on an extension detail. The server computes
+// it from the registry's rollback decision so every client offers Roll back exactly when the rollback
+// endpoint accepts it, including the anchor-less rollback to a yielded built-in predecessor (#21926).
+type RollbackView struct {
+	// Available says POST …/rollback would accept the request for this snapshot.
+	Available bool `json:"available"`
+	// Version is the version the rollback restores when Available: the previous package version,
+	// or the compiled-in built-in predecessor's version when Target is "builtin".
+	Version string `json:"version,omitempty"`
+	// Target is "previous" (the package version before the last upgrade) or "builtin" (the
+	// build's compiled-in extension that handed the slot to the installed package).
+	Target string `json:"target,omitempty"`
+}
+
 // ExtensionDetail is one plugin with its form, settings and permissions (GET /api/v1/plugins/{id}/-/).
 type ExtensionDetail struct {
 	ExtensionView
-	Publisher       string                     `json:"publisher,omitempty"`
-	Homepage        string                     `json:"homepage,omitempty"`
-	Origin          string                     `json:"origin,omitempty"`
-	PreviousVersion string                     `json:"previous_version,omitempty"`
-	ReadOnly        bool                       `json:"read_only,omitempty"` // hub.json's: changed there only
-	Form            *extension.Schema          `json:"form,omitempty"`
-	Config          json.RawMessage            `json:"config,omitempty"`
-	Revision        string                     `json:"revision,omitempty"`
-	Secrets         []ExtensionSecretView      `json:"secrets,omitempty"`
-	Permissions     []extension.PermissionLine `json:"permissions"`
+	Publisher       string `json:"publisher,omitempty"`
+	Homepage        string `json:"homepage,omitempty"`
+	Origin          string `json:"origin,omitempty"`
+	PreviousVersion string `json:"previous_version,omitempty"`
+	// Rollback is the server-computed Roll back affordance, using the same acceptance as
+	// POST …/rollback (extension.Registry.RollbackTargetFor). It is always present on a detail;
+	// Available false means no rollback is accepted right now. Version names what rollback restores
+	// (the previous package version, or the yielded compiled-in built-in's version with Target
+	// "builtin"). Additive: older clients ignore the object and keep using previous_version.
+	Rollback    RollbackView               `json:"rollback"`
+	ReadOnly    bool                       `json:"read_only,omitempty"` // hub.json's: changed there only
+	Form        *extension.Schema          `json:"form,omitempty"`
+	Config      json.RawMessage            `json:"config,omitempty"`
+	Revision    string                     `json:"revision,omitempty"`
+	Secrets     []ExtensionSecretView      `json:"secrets,omitempty"`
+	Permissions []extension.PermissionLine `json:"permissions"`
 	// UI are the pages it draws, opened from its settings (plugin_page, and nav_page also on the main navigation;
 	// POST /api/v1/plugins/{id}/-/ui/{ui}).
 	UI []UIPlace `json:"ui,omitempty"`
@@ -135,6 +155,14 @@ func (ps *extensions) detail(ctx context.Context, p *extension.Extension) Extens
 	d := ExtensionDetail{ExtensionView: ps.view(ctx, p), Publisher: m.Publisher, Homepage: m.Homepage, Origin: p.Record.Origin,
 		PreviousVersion: p.Record.PreviousVersion, ReadOnly: p.ReadOnly(), Form: form, Permissions: extension.ExplainWith(l, m, ps.reg.Config(p)),
 		Contributions: ps.contributionViews(p), Depends: ps.reg.DependenciesContext(ctx, m), ExtensionPack: m.ExtensionPack}
+	if target, ok := ps.reg.RollbackTargetFor(p); ok {
+		d.Rollback = RollbackView{Available: true, Version: target.Version}
+		if target.Builtin {
+			d.Rollback.Target = "builtin"
+		} else {
+			d.Rollback.Target = "previous"
+		}
+	}
 	if m.IsPack() {
 		d.PackMembersFollow = true
 		if cur := ps.reg.Snapshot(p.Record.ID); cur != nil {

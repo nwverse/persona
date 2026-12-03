@@ -59,6 +59,52 @@ func (r *Registry) hasYielded(id string) bool {
 	return r.yielded[id] != nil
 }
 
+// RollbackTarget is what a successful Rollback restores for an installation.
+type RollbackTarget struct {
+	// Version is the restored version: the previous package version, or the compiled-in
+	// built-in predecessor's version for the hand-off rollback paths.
+	Version string
+	// Builtin is true when the rollback restores the build's compiled-in extension that
+	// yielded its slot to the installed package (the anchored and anchor-less cases, #16263).
+	Builtin bool
+}
+
+// RollbackTargetFor is the server-computed rollback affordance for a detail response: it reports
+// whether Rollback would accept the request for the snapshot p and which version it restores.
+// Clients gate their Roll back control on this instead of inferring it from PreviousVersion, which
+// is empty in the anchor-less built-in predecessor state even though Rollback succeeds (#21926).
+// The predicates must stay in sync with Rollback's decision and rollbackBuiltin's acceptance;
+// like the action itself, the answer is advisory and re-checked under the operation lock.
+func (r *Registry) RollbackTargetFor(p *Extension) (RollbackTarget, bool) {
+	if p == nil || p.Record.Source != SourceInstalled || errors.Is(p.problemErr, ErrIdentity) || p.Record.AttachedPackage() {
+		return RollbackTarget{}, false
+	}
+	id := p.Record.ID
+	if p.Record.BuiltinPredecessor && p.Record.VerifiedBuiltinPredecessor() {
+		anchored := p.Record.PreviousOrigin == builtinOrigin(id)
+		anchorless := p.Record.PreviousVersion == ""
+		// Rollback routes the same two anchors to rollbackBuiltin; that path also requires the
+		// built-in to be yielded by this build (a build without the module refuses with ErrIdentity).
+		if (anchored || anchorless) && r.hasYielded(id) {
+			if back := r.yieldedSnapshot(id); back != nil {
+				return RollbackTarget{Version: back.Record.Version, Builtin: true}, true
+			}
+		}
+	}
+	prev := p.Record.PreviousVersion
+	if prev == "" || p.Record.Remote != nil {
+		return RollbackTarget{}, false
+	}
+	return RollbackTarget{Version: prev}, true
+}
+
+// yieldedSnapshot returns a stable copy of the built-in put aside for id, or nil.
+func (r *Registry) yieldedSnapshot(id string) *Extension {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return snapshotExtension(r.yielded[id])
+}
+
 // Rollback goes back to the version installed before the last upgrade.
 func (r *Registry) Rollback(ctx context.Context, id, actor string) (*Extension, error) {
 	unlock, err := r.beginOperation()
