@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -1192,6 +1193,37 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	if a.Kind == upReportBlocked {
 		fillReportedWaitTime(a.Wait)
 	}
+	// Only terminal wait reports infer a schedule; ordinary progress can quote dates.
+	if a.Wait == nil && (a.Phase == nil || *a.Phase == assistantwire.TaskPhaseWaiting) && (a.Kind == upReportBlocked || a.Kind == upReportDone) {
+		waiting := a.Text
+		if c, _, ok := closeout.ParseForWait(a.Text); ok {
+			waiting = c.Waiting
+			if strings.HasSuffix(waiting, "…") {
+				waiting = "" // A clipped declaration cannot authorize a wait.
+			}
+		}
+		if at, ok := reportedWaitDeadline(waiting, now, s.location(ctx)); ok && reportedTimedAction(waiting, now, s.location(ctx)) && !closeoutOwnPRWork.MatchString(waiting) && (a.Kind == upReportBlocked || reportedWaitIntent(waiting)) {
+			a.Wait = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitDate,
+				Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetTime, Ref: at.Format(time.RFC3339)},
+				Reason: clipBytes(oneLine(waiting), 600), Until: at}
+		} else if deployment := reportedDeploymentWait(waiting); deployment != nil {
+			candidate := &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal,
+				Target: assistantwire.TaskWaitTarget{Ref: deployment.Commit}, Reason: clipBytes(oneLine(waiting), 600)}
+			if runtimeDeploymentWait(candidate) == nil {
+				deploymentNote := " [wait until local_hub nwverse/persona contains commit " + deployment.Commit + "]"
+				candidate.Reason = clipBytes(oneLine(waiting), 600-len(deploymentNote)) + deploymentNote
+				if runtimeDeploymentWait(candidate) == nil {
+					// A byte cut can leave a partial repository token in the prose.
+					candidate.Reason = deploymentNote
+				}
+			}
+			a.Wait = candidate
+		} else if source := closeoutPRSource(waiting + "\n" + strings.Join(a.Evidence, "\n")); source != "" && upstreamCloseout(waiting) && !closeoutOwnPRWork.MatchString(waiting) &&
+			!containsAny(strings.ToLower(waiting), []string{"owner decision", "user decision", "owner approval", "user approval", "用户决定", "用户批准", "用户拍板"}) { // i18n-ignore: literal Agent owner-action inputs.
+			a.Wait = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal,
+				Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetPR, Ref: source}, Reason: clipBytes(oneLine(waiting), 600)}
+		}
+	}
 	phase, err := readTaskRuntimeReport(a.Phase, a.Wait)
 	if err != nil {
 		return "", err
@@ -1272,6 +1304,9 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	if err := s.recordCriterionReports(ctx, t, machine, session, reports, now.UTC()); err != nil {
 		return "", err
 	}
+	if a.Wait != nil && !a.Wait.Until.IsZero() && waitsForSupervisor(t, a.Wait) {
+		a.Wait.WaitingOn = assistantwire.WaitDate
+	}
 	supervisorWait := waitsForSupervisor(t, a.Wait)
 	if supervisorWait {
 		if text != a.Wait.Reason {
@@ -1307,6 +1342,13 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		}
 		return "", err
 	}
+	// No observable wait or deadline: the supervisor is asked to own it. The ask goes to the supervisor only; the
+	// Progress row, the feed and the report line keep the Agent's own words.
+	signalText := text
+	if a.Wait == nil && !supervisorWait && (a.Kind == upReportBlocked || a.Kind == upReportDone && reportedWaitIntent(text)) {
+		signalText = prompts.RenderAgentWaitUnscheduled(prompts.AgentWaitUnscheduled{Lang: string(s.botLang(ctx)), Text: clip(text, 1700)})
+	}
+
 	receipt := ""
 	if a.PR != "" {
 		if store, ok := s.store().(todoRepositoryStore); ok {
@@ -1349,13 +1391,13 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 			return answer + receipt, nil
 		}
 		prefix := answer // it goes as an urgent one: the answer says so first
-		res, err := s.reportNow(ctx, t, machine, session, a.Kind, text, evidence, step, steps, now, false)
+		res, err := s.reportNowSignal(ctx, t, machine, session, a.Kind, text, signalText, evidence, step, steps, now, false)
 		if err == nil {
 			s.clearSpawnedDone(machine, session)
 		}
 		return prefix + res + receipt, err
 	}
-	res, err := s.reportNow(ctx, t, machine, session, a.Kind, text, evidence, step, steps, now, immediate)
+	res, err := s.reportNowSignal(ctx, t, machine, session, a.Kind, text, signalText, evidence, step, steps, now, immediate)
 	if err == nil {
 		if a.Kind == upReportDone {
 			s.noteSpawnedDone(machine, session, now)
@@ -1449,6 +1491,12 @@ func (s *Service) isSpawnedSubagentWithActivePrimary(t Todo, machine, session st
 
 // reportNow sends a report to the supervisor of task t as a signal, and shows it in its conversation.
 func (s *Service) reportNow(ctx context.Context, t Todo, machine, session, kind, text string, evidence []string, step, steps int, now time.Time, immediate bool) (string, error) {
+	return s.reportNowSignal(ctx, t, machine, session, kind, text, text, evidence, step, steps, now, immediate)
+}
+
+// reportNowSignal is reportNow with the supervision signal's own text: signalText may add what only the supervisor
+// is asked to do (an unscheduled wait, agent_wait_unscheduled), while text is the Agent's report everywhere else.
+func (s *Service) reportNowSignal(ctx context.Context, t Todo, machine, session, kind, text, signalText string, evidence []string, step, steps int, now time.Time, immediate bool) (string, error) {
 	current, _ := s.todoNow(t.ID)
 	subagentDone := kind == upReportDone && s.isSpawnedSubagentWithActivePrimary(t, machine, session)
 	effectiveKind := kind
@@ -1461,7 +1509,7 @@ func (s *Service) reportNow(ctx context.Context, t Todo, machine, session, kind,
 	}
 	s.progressReported(machine, session, len(evidence), step, now) // evidence or a later step is progress (supervise_progress.go)
 	g := superviseSignal{Todo: t.ID, Kind: sigReport, Key: now.UTC().Format(time.RFC3339Nano), At: now, Machine: machine,
-		Session: session, Report: effectiveKind, Detail: text, Evidence: evidence, Step: step, Steps: steps, SourcePermission: devicewire.SourcePermissionFrom(ctx)}
+		Session: session, Report: effectiveKind, Detail: signalText, Evidence: evidence, Step: step, Steps: steps, SourcePermission: devicewire.SourcePermissionFrom(ctx)}
 	if !immediate && effectiveKind != upReportProgress && s.reportsMidTurn(ctx, machine, session) {
 		g.NotBefore = now.Add(reportStopHold) // it waits for its Agent's stop, to go out with it (releaseReportsLocked)
 	}

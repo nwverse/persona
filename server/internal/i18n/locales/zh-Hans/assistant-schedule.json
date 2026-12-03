@@ -55,6 +55,8 @@
   "cron_day_of_week": "星期（0–7 或 SUN–SAT，0 和 7 都是周日）",
   "cron_often": "{cron} 两次运行只隔 {gap} 分钟。定时任务最多每 {min} 分钟运行一次。",
   "cron_never": "{cron} 永远不会运行：未来 5 年里没有符合的日期。",
+  "execution_launcher_unverified": "无法核实档位「{tier}」在 {machine} 上的启动器。请检查连接后重试。",
+  "tier_no_assistant": "档位「{tier}」的启动器（{launchers}）都无法在 {machine} 上运行定时任务的助手对话。",
   "execution_offline": "所选电脑离线或不可用，请重新连接后重试。",
   "execution_directory": "无法使用此工作目录，请在所选电脑上检查目录后重试。详情：{error}",
   "execution_directory_whitespace": "工作目录包含首尾空白，请移除后重试。",
@@ -93,5 +95,12 @@
   "bad_topic_policy": "请选择每次运行是开新对话，还是接着同一个对话。",
   "space_owner_only": "只有你本人能在 App 里把任务移进或移出空间。",
   "bad_delivery": "投递锚点必须指定 channel 为 \"feishu\" 及有效的 chat_id 和 thread_id。",
-  "tier_with_model": "定时任务要么跟随层级，要么用自己的启动器 / 模型 / 思考强度：指定层级时这三项留空，或者不指定层级。"
+  "tier_with_model": "定时任务要么跟随层级，要么用自己的启动器 / 模型 / 思考强度：指定层级时这三项留空，或者不指定层级。",
+  "consent_create": "新建周期任务「{title}」（{schedule}；{push}）",
+  "consent_edit": "修改周期任务「{title}」（{schedule}；{push}）",
+  "consent_promote": "将「{title}」转为周期任务（{schedule}；{push}）",
+  "consent_push_every": "每次运行都推送",
+  "consent_push_asked": "有事时再推送",
+  "consent_prompt": "任务内容：{prompt}",
+  "consent_run_if": "运行前检查命令：{command}"
 }

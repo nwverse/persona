@@ -451,6 +451,8 @@ internal class AgentsViewModel(
             }?.counts
             fun SessionListCounts.states() = AgentState.entries.associateWith { state -> this.state[state.wire] ?: 0 }
             val countedGroups = projected.list.groups.map { group ->
+                // A named space can gain loose rows while a count for its old membership is still cached.
+                if (projected.settings.grouping == AgentGrouping.MachineSpace && group.projectCountGroupId == null) return@map group
                 count("group:${group.id}")?.let { group.copy(totalCount = it.total, stateCounts = it.states(), waitingInBackground = it.backgroundWaiting) } ?: group
             }
             val countedMachines = projected.list.machines.map { machine ->
@@ -498,8 +500,7 @@ internal class AgentsViewModel(
                 SessionListFilter(machineId = machine, project = project)
             }
             AgentGrouping.MachineSpace -> {
-                val id = members.map { it.session.spaceId?.takeIf(String::isNotEmpty) ?: it.session.workspaceId.orEmpty() }
-                    .distinct().singleOrNull() ?: return
+                val id = group.projectCountGroupId ?: return
                 SessionListFilter(machineId = machine, group = id)
             }
             else -> return // Pin/mute ranks and custom to-do sections are not server groups.
@@ -1166,7 +1167,8 @@ internal class AgentsViewModel(
     }
     fun answer(interaction: Interaction, action: AnswerAction, draft: AnswerDraft = AnswerDraft(), fullPlanRead: Boolean = false) {
         val latest = interactions.pending.value.firstOrNull { it.id == interaction.id } ?: return
-        if (latest != interaction || latest.expired(Instant.now()) || RequestDeliveries.locks(_delivery.value[interaction.id])) return
+        if (latest != interaction || latest.answerLocked || latest.expired(Instant.now()) ||
+            RequestDeliveries.locks(_delivery.value[interaction.id])) return
         if (page.value.sessions.firstOrNull { it.key == latest.sessionKey }?.canAnswerInteraction(latest) == false) {
             _notice.value = AgentText(R.string.agents_notice_approve_blocked); return
         }
@@ -1184,6 +1186,10 @@ internal class AgentsViewModel(
                     ResolveOutcome()
                 } ?: interactions.resolveOccurrence(latest, resolution,
                     handoffCard = (latest.isSecretHandoff || latest.secretRun?.delivery == "env") && resolution.allow == true)
+                if (outcome.queued) {
+                    _delivery.update { it - latest.id }
+                    return@launch
+                }
                 _delivery.update { it + (interaction.id to RequestDelivery.Sent) }
                 val effective = if (outcome.already) outcome.resolution else resolution
                 // The notice outlives the card: it keeps the answer without a password card's typed value (#1581).
@@ -1193,6 +1199,11 @@ internal class AgentsViewModel(
             } catch (e: CancellationException) {
                 _delivery.update { it + (interaction.id to RequestDelivery.Unknown) }
                 throw e
+            } catch (_: CodexAnswerUnconfirmedException) {
+                _delivery.update { it - latest.id }
+                _haptics.tryEmit(Haptic.Error)
+            } catch (_: CodexAnswerGoneException) {
+                _delivery.update { it - latest.id }
             } catch (e: Exception) {
                 if (latest.isCommandInputPermission) {
                     val problem = classifyInteractionFailure(e, keepUnconfirmedReason = true)

@@ -170,9 +170,19 @@ func TestDistBudget(t *testing.T) {
 	// Antigravity subagent receipt tracking, report activity and stalled-worker recovery bring the total to 371,600 B (#21208).
 	// Targeted native quota refresh and readback status (#19387) add 203 B over main.
 	// Reusing active transcript snapshots and their projections under the parsed-history limit adds 1,357 B (#21350).
-	// Main then measured 378,236 B, already over the 373,160 B ceiling (374,006 B where that ceiling was set). An explicit
-	// switch for the Antigravity Assistant Bash command gate in Full access adds 78 B (378,314 B).
-	const budget = 378_314
+	// Starting from #21361's measured 373,160 B, reusing cold Companion history (#21438) adds 4,545 B (377,705 B).
+	// Pausing interactive OAuth recovery after an outage (#21469) adds 531 B (378,236 B).
+	// Settling late responses and unresolved retries (#21486) adds 53 B (378,289 B).
+	// Isolating remote agents in their own Companion instance (#21503) adds 3,482 B in Antigravity and 89 B
+	// in runtime-sdk (3,571 B total), bringing the generated packages to 381,860 B.
+	// Saying which Antigravity rows are conversations Persona neither started nor continued (`agy_native`), and
+	// recording the ones it continues (`.persona-driven`, #21257), adds 175 B (382,035 B).
+	// Assistant 48 KiB reply paging threshold, external output.txt detection without truncated_fields, and desktop :compact history suffix add 309 B (382,035 B -> 382,344 B).
+	// Acknowledging cancellations before native session creation adds 106 B.
+	// Antigravity bounded sign-in grace replacement, auth-generation worker cutover, stale-process token reversion guard, and darwin active-file Keychain bypass add 2,501 B (382,450 B -> 384,951 B).
+	// An explicit switch for the Antigravity Assistant Bash command gate in Full access adds 57 B in the merged
+	// build (385,008 B).
+	const budget = 385_008
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

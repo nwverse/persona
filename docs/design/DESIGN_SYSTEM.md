@@ -1580,6 +1580,7 @@ Android's `JMenu` takes a choice list in groups: an action can open a group with
 - System `.sheet` with detents for most things (43 detent sites). Settings is a near-full sheet with a close button.
 - The composer's + panel on the iPhone (`AttachSheet`) is a system sheet with detents medium and large and the drag indicator, like the system's photo picker; its bar sits in `safeAreaInset(edge: .bottom)` so the keyboard pushes it up (#4312).
 - Link card: detents 0.6 and large, background stays interactive down to 0.6 (`apple/Persona/Views/Link/LinkSheet.swift:142-146`).
+- A day's card on a phone's to-dos calendar (#21698, `TodoCalendarDayCard`): detents medium and large with the drag indicator, the month behind it interactive up through medium (another day tapped changes the card, the picked day marked, its week scrolled above the card), a to-do's page pushed inside it at large; ✕ at `.cancellationAction`, Show Day at `.primaryAction`.
 - **Bar buttons of a presented page** (`apple/Persona/DesignSystem/SheetActions.swift`, #9653): `SheetClose` is the ✕ at `.cancellationAction`: a close-role button with the style's ✕ (`ThemedIcon(Theme.Icon.close)`) in the primary ink, named Close for VoiceOver, closed by Esc from a keyboard, identifier `sheet-close` unless the page gives its own. The system's own ✕ (`Button(role: .close)` without a label) takes the app's tint, which read 2–3:1 on the bar's glass in dark. `SheetConfirm` is an edit sheet's ✓, the system's confirm button (`Button(role: .confirm)`, a white tick on the accent, at least 3.5:1 by `PersonaPalette`) at `.confirmationAction`; a verb that says more stays the page's own item there. Edit sheets reach `SheetClose` through `sheetCancel(unsaved:)`, which asks to discard on Mac only; on iOS it leaves at once. A page that only shows things and is also pushed elsewhere takes `sheetDone`: the ✕ as a sheet, nothing when `detailPresentation` pushed it into a column (a to-do's details). A self-drawn header (the link card, a hosted chat, the terminal's grab bar, the image viewer) puts its ✕ first, before its title. Pages never write their own close or put one at the trailing edge; `SheetCloseTests` counts both. Before iOS 26 (no close or confirm roles) the ✕ is a plain button with the same icon, and the ✓ is the word it stands for (its name, or Done), as iOS 18's own sheets have it: a ✓ there read like the selection ticks of the form under it.
 - A word on a sheet's bar that only closes draws in the primary ink, `sheetBarLabel()` (`apple/Persona/DesignSystem/SheetActions.swift`, #9460): on the bar's glass, which turns lighter in a dark sheet over a light page, the accent read 2.1:1 (Send To) and 3.1:1 (Forward To), and 2–3:1 across the app's 54 bar Cancels (#9634). `SheetClose`'s ✕ replaced those words; a confirming button keeps the accent.
 - Busy sheets disable interactive dismissal. Detents and drag indicators are inconsistent (DS-22).
@@ -1689,6 +1690,12 @@ Assistant avatar: a disc with the first character of the assistant's name. The d
 The task stage strip (#3380) reuses `TodoStageBar` on the task detail, home card and briefing, and iOS and Android draw it by the same rule (#11590). `stage_kind: general` omits the strip: the existing task status already describes non-code progress. Code tasks keep the six steps and `aria-current="step"`; unknown kinds retain the legacy display. Work closed with nothing left to deploy (`stage_done`, #11590) ends the strip with a Done step after the steps it went through: every dot passed (the done style), none current, the steps it never took left out rather than ticked, and never Verified, which stays the confirmed check of deployed work (#3240). The Done step reuses the passed dot, its connector and the label tokens; it adds no token. `plan` is current only for a pending plan-approval card before review, not guessed from prose or a running state. GitHub links retain `PR #N`; GitLab-style merge request paths on any host read `MR !N`, with the existing link behavior and tokens unchanged. No new setting, visual style or motion is introduced.
 
 On iOS, `TodoStageBar` goes by the measured width, not the text size (the same rule as `StackingButtonRow`): while every step name fits its sixth of the width whole, at the normal type size and never scaled down, the bar is one element saying the stage (#5892). When one does not (HIG-027: names ended in "…" or ran together at the larger sizes), it draws its six dots and their lines without the names. One line under the dots names the current step and its place, "Step 2 of 6 · Develop", in the current name's style, and wraps if it has to; a no-break space before the "·" keeps it at the end of the first line, so the second line never starts with it (in every language). VoiceOver reads each dot in full (its name, its place, and done, current step or still ahead), and the line, which says the same, is hidden from it.
+
+Direct Claude API account notices (#20835) reuse the existing neutral inset explanation and settings text tokens.
+The manager identifies a Claude model name or official API endpoint; Web draws the notice beside the provider or
+purpose draft before automatic connection checks. The notice explains subscription-backed gateways and regional
+restrictions without asking for new credential-source settings. Ordinary Claude Code execution is excluded.
+Idle cache keepalive is off by default; its existing recovery row explains replay risks for explicit opt-ins.
 
 Model configuration reuses settings `Group` / `Row` and neutral `Pill` components for execution-form groups and chips
 (`docs/assistant/model-config.md`, "Execution form"). Long explanatory pills opt into `wrap` on narrow rows; other
@@ -1892,10 +1899,10 @@ chat (#5033), where the panel only offers models and says plainly which one the 
   (`web/src/ui/RouteAxisFields.tsx`), the model and effort fields after them. The footer gives the model an ordered speed selector on
   `--hover-2` when the session offers choices, and Claude Code's ultracode where offered. Standard / Fast stay a
   compact pair, and Ultrafast and other advertised tiers get their own segments. A pick there keeps the panel open; outside or
-  Esc closes it. The reason a launcher can't take a pick shows once, above its models, never as a line under each one. Customize opens a 264 px flyout to the panel's left: the effort slider, the same speed selector, the engine, an exact catalog
-  reference-price line where known, and a footer that says whether the setup is the recommended one, customized or
-  saved. A launcher summary adds its weekly-remaining bar only when the existing launcher quota answer supplies a
-  weekly ratio; its tooltip names the window and reset time.
+  Esc closes it. The reason a launcher can't take a pick shows once, above its models, never as a line under each one. Customize opens a 264 px flyout to the panel's left: the effort slider, the same speed selector, the engine, the
+  model's reference price (or **Price unknown**; an Agents panel's only, "Usage placement" below), and a footer that
+  says whether the setup is the recommended one, customized or saved. A launcher summary adds its weekly-remaining bar
+  only when the existing launcher quota answer supplies a weekly ratio; its tooltip names the window and reset time.
 - Catalog refresh (#15481): a quiet **Refresh models** button with the retry icon sits above the selected launcher's
   models in the wide panel and above each expanded list in the narrow panel. Its accessible label names the launcher.
   The existing loading status appears while the button is disabled and the last list stays usable. If the request fails,
@@ -1922,13 +1929,25 @@ chat (#5033), where the panel only offers models and says plainly which one the 
   (unrecognized models and custom typed IDs) sit under a localized **Other** header in the same `text-submeta` `ink-3`
   style (no fold) so they never visually fall under the preceding series. Why: grouping at series level avoids noisy
   per-tier header clutter while keeping each line's newest version visible and older ones one tap (or search) away
-  (2026-11-17, updated #16792).
+  (2026-11-17, updated #16792). A group of the user's own rules (Settings › Models › Connections › Model groups,
+  `docs/web/web.md` "The user's own groups") is drawn exactly as a series: the same header, its name as typed, its own
+  fold; a rule naming a built-in series adds to that series' block rather than drawing a second header.
 - Usage placement (#5056): the Agent's context meter is a separate, right-aligned row below the composer card, not part of
   the header or the model-pill container. The composer, Session Insights and enabled sidebar details use the same
   context share and progress bar. When only the current context size is available, the composer and Session Insights
   show that token count. Cumulative usage from loaded messages has its own total. Quota bars use the established accent / orange /
-  red quota tones (≤ 30% left warning, ≤ 10% or exhausted critical); price marks use neutral `ink-2`, one to three `$` by
-  standard output price, and the flyout's values use tabular numerals. Unknown data never creates placeholder marks.
+  red quota tones (≤ 30% left warning, ≤ 10% or exhausted critical). A model row says its reference price in figures,
+  input / output per one million tokens ("$4 / $20"), at its right before the effort, in the "Latest" word's style
+  (`text-submeta` `ink-3`, tabular numerals, one line), with the same in words as its tooltip and for a screen reader.
+  The figures give way first: they take only the room the name, its marks and the row's buttons leave, and where they
+  don't fit whole they are not drawn rather than cut or wrapped, so a name is never cut short for them (the details
+  still say them). The model's details (the flyout, and the columns' effort column under the levels behind a `line`
+  rule, outside the levels' group) list **Per 1M tokens** and one figure a line as a definition list: the term in
+  `ink-3`, the amount right-aligned in `ink` at medium weight with tabular numerals, all `text-label`; cache writes that
+  cost differently for 5 minutes and 1 hour are a heading in `ink-3` over a list of their own, its terms indented
+  12 px. An unknown price draws no figure on the row and says **Price unknown** in `ink-3` in the details; no tier,
+  mark or placeholder figure stands in for it. Why figures rather than the earlier one to three `$` marks: the marks
+  said neither what a model costs nor what they counted (`docs/web/web.md` "Quota and prices").
 - Header strip (Persona chats, #5033, `PickStrip` in `web/src/views/chat/AssistantModelPanel.tsx`): one line above the
   search, 14 px side and 8 px vertical padding, a `line` rule below, 12 px `ink-2` text that truncates. It says where the
   chat's setup comes from in plain words ("Following the default · …", "Picked for this chat · …", "For this new chat ·
@@ -2756,8 +2775,10 @@ selected or typed answer is resolved only after delivery and its outcome are con
 returns the existing delivery error and informs the supervising conversation. It must not silently replace the card
 or automatically resend an uncertain answer. This reuses the pending-card and send-error patterns (#18151).
 
-A terminal Codex question shows **The answer is queued** in the existing pending-card status line while the Agent
-is busy. Its choices are disabled while delivery is pending. A confirmed answer closes the card, and an unconfirmed
+A terminal Codex question remains answerable during a running turn. When its native queued-question pane can be
+identified safely, the answer is delivered there without stopping the turn (#19397). Otherwise it shows **The answer
+is queued** in the existing pending-card status line until idle delivery is safe. Choices are disabled only after an
+answer has been accepted and delivery is pending. A confirmed answer closes the card, and an unconfirmed
 answer keeps the question visible for checking in the terminal. If the question or Agent goes away before delivery,
 the app explains why the answer could not be delivered.
 
@@ -3641,7 +3662,7 @@ done, not applicable, or deviated (with the reason). It is short on purpose. The
 - [ ] Checkable: each item above marked done carries its evidence (screenshot, test name, command output) in the PR (principle 6).
 - [ ] Fast, local-first and stateful: local Sending is immediate, hub receipt shows Processing, failure recovers; before/after feedback and execution timings are separate (principle 7).
 - [ ] Other platforms: done / issue #N / not applicable (reason)
-- [ ] Parity list row updated
+- [ ] Cross-client tracking updated (`spec/cross-client-tracking.yaml` + regenerated `docs/cross-client-tracking.md`), or `n/a` for UI-only or single-client changes
 
 **Rules**
 
@@ -5530,6 +5551,14 @@ by default without any user-facing Labs toggle (Principles 1, 2, 3, 4, 6, and 7;
     `spec/fixtures/rewind-edit/eligibility.json` and `spec/fixtures/rewind-edit/branch_view.json`.
   - On Web, the inline edit bubble, branch history viewer, and new localization strings load lazily off the first screen
     so `FIRST_SCREEN_BUDGET` adds zero bytes.
+
+### Waiting answer recovery (#19397)
+
+Audience: people answering an Agent's question in Web. An accepted but undelivered answer keeps its card and answer
+controls disabled, preserving the first accepted answer. The status uses the manager's wait reason and accepted-at
+time to show the cause and elapsed seconds. The localized **Interrupt and deliver** button sits outside the disabled
+answer controls only when the manager advertises that action. One click disables the button while its existing
+worker handles it; it does not resubmit the answer. Unconfirmed delivery offers no automatic resend or interrupt.
 
 ## Delivery PR association feedback (#19603)
 

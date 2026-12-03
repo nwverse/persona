@@ -5,11 +5,6 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
-    <!-- Optional PICO OS 6 perception permissions when opting into Full Stage spatial sensors: -->
-    <!-- <uses-permission android:name="com.picovr.permission.SPATIAL_DATA" /> -->
-    <!-- <uses-permission android:name="com.picovr.permission.HAND_TRACKING" /> -->
-    <!-- <uses-permission android:name="com.picovr.permission.EYE_TRACKING" /> -->
-
     <uses-feature
         android:name="android.hardware.vr.headtracking"
         android:required="false"
@@ -24,12 +19,15 @@
     <application
         android:name=".platform.PersonaSpatialApplication"
         android:allowBackup="false"
+        android:enableOnBackInvokedCallback="true"
         android:extractNativeLibs="false"
+        android:hardwareAccelerated="true"
         android:icon="@mipmap/ic_spatial_launcher"
         android:label="${spaceproAppLabel}"
         android:networkSecurityConfig="@xml/network_security"
         android:roundIcon="@mipmap/ic_spatial_launcher"
-        android:supportsRtl="true">
+        android:supportsRtl="true"
+        android:theme="@style/Theme.PersonaSpacePro">
 
         <!-- Required since PICO Spatial SDK 6.3.4 when opting into experimental spatial APIs. -->
         <meta-data
@@ -48,13 +46,15 @@
             android:name=".platform.LaunchActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|density|uiMode|locale|layoutDirection"
             android:exported="true"
-            android:launchMode="singleTop">
+            android:hardwareAccelerated="true"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.PersonaSpacePro">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
-            <!-- Deep links for pairing (persona://pair?url=...&token=...) and PICO OS 6 / pico-cli handoff. -->
+            <!-- Deep links for pairing (persona://pair?url=...&token=...) and PICO OS 6 / adb handoff. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -62,7 +62,7 @@
                 <data android:scheme="persona" />
             </intent-filter>
 
-            <!-- Safe PICO OS 6 App Function / pico-cli entry actions. -->
+            <!-- Safe PICO OS 6 entry actions (system intents, adb `am start`). -->
             <intent-filter>
                 <action android:name="persona.spacepro.ACTION_OPEN_ASSISTANT" />
                 <action android:name="persona.spacepro.ACTION_OPEN_AGENTS" />
@@ -104,5 +104,13 @@
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|density|uiMode|locale|layoutDirection"
             android:exported="false"
             android:theme="@style/Theme.AppCompat.NoActionBar" />
+
+        <!-- Asks for the microphone for the voice orb, then closes (#21529). -->
+        <activity
+            android:name=".voice.VoicePermissionActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|density|uiMode|locale|layoutDirection"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
     </application>
 </manifest>
