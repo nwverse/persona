@@ -3356,6 +3356,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const overview = useMemo(() => showOverview
     ? { id: overviewId, open: overviewOpen, toggle: () => setOverviewOpen((open) => !open) }
     : undefined, [overviewId, overviewOpen, showOverview]);
+  // drawn from its first opening on, so that it closes with its motion too (SessionOverview)
+  const [overviewMounted, setOverviewMounted] = useState(false);
+  if (overview?.open && !overviewMounted) setOverviewMounted(true);
   // Its background or subagent detail takes the side panel's space, rather than squeezing the mounted overview and losing its place.
   const overviewDetail = panelDrawn && (backgroundPanelOf(panel, mid, sid)?.from === "overview" || subagentPanel?.from === "overview");
   const isAssistant = Boolean(assistant || session?.assistant);
@@ -4007,10 +4010,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       {decisionDrill && (
         <DecisionSourceDialog key={decisionKey(decisionDrill)} open card={decisionDrill} onClose={() => setDecisionDrill(null)} />
       )}
-      {session && overview?.open && (
+      {session && overview && overviewMounted && (
         <PageBoundary page={`overview:${mid}/${sid}`}>
-          <Suspense fallback={<div className="p-3"><Loading /></div>}>
-            <SessionOverview id={overviewId} session={session} machineName={machineName} items={tr.items} tasks={tasks}
+          {/* no stand-in while it loads: one taking room in the chat made it jump twice (it moves in once it is in) */}
+          <Suspense fallback={null}>
+            <SessionOverview open={overview.open} id={overviewId} session={session} machineName={machineName} items={tr.items} tasks={tasks}
               children={kids.rows} onJumpToCall={jump} focusSubagents={focusSubagents} hidden={overviewDetail} />
           </Suspense>
         </PageBoundary>
