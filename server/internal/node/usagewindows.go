@@ -58,6 +58,7 @@ type usageWindowsState struct {
 	accounts     map[string]proto.UsageNodeAccount // by reporting source
 	dirty        bool                              // accounts need saving
 	scanRestored bool                              // still need to scan local files over the restored samples
+	scanGen      uint64                            // bumps on completed local/poll scans so concurrent snapshots keep runtime updates
 	claudeProbes map[string]claudeUsageProbe       // by realPath(configDir): last probe time and next reset
 	agyProbes    map[string]agyUsageProbe          // by launcher name
 }
@@ -122,7 +123,7 @@ func (n *Node) refreshUsageWindows(ctx context.Context) {
 	st.mu.Unlock()
 	defer cancel()
 
-	homes := n.readableUsageCodexHomes(n.usageWindowCodexHomes())
+	homes := n.usageWindowCodexHomes()
 	claudeDirs := n.usageWindowClaudeDirs()
 	found := n.collectUsageWindows(time.Now(), homes)
 	collectCodexAppUsage(ctx, homes, found)
@@ -149,6 +150,7 @@ func (n *Node) refreshUsageWindows(ctx context.Context) {
 		}
 		st.setAccounts(mergeUsage(st.accounts, found, now), now)
 		st.scanRestored = false
+		st.scanGen++
 	}
 	st.mu.Unlock()
 	n.persistUsageWindows()
@@ -163,12 +165,29 @@ func (n *Node) usageSnapshot() proto.UsageSnapshot {
 		st.mu.Unlock()
 		return proto.UsageSnapshot{Accounts: []proto.UsageNodeAccount{}}
 	}
-	scanned := st.accounts == nil || st.scanRestored
-	if scanned {
-		now := time.Now()
-		found := n.collectUsageWindows(now, n.usageWindowCodexHomes())
+	if st.accounts != nil && !st.scanRestored {
+		view := maps.Clone(st.accounts)
+		at := st.at
+		st.mu.Unlock()
+		return formatUsageSnapshot(view, at)
+	}
+	gen := st.scanGen
+	st.mu.Unlock()
+
+	now := time.Now()
+	found := n.collectUsageWindows(now, n.usageWindowCodexHomes())
+
+	st.mu.Lock()
+	if st.off {
+		st.mu.Unlock()
+		return proto.UsageSnapshot{Accounts: []proto.UsageNodeAccount{}}
+	}
+	scanned := false
+	if st.scanGen == gen {
 		st.setAccounts(mergeUsage(st.accounts, found, now), now)
 		st.scanRestored = false
+		st.scanGen++
+		scanned = true
 	}
 	view := maps.Clone(st.accounts)
 	at := st.at
@@ -176,6 +195,10 @@ func (n *Node) usageSnapshot() proto.UsageSnapshot {
 	if scanned {
 		n.persistUsageWindows()
 	}
+	return formatUsageSnapshot(view, at)
+}
+
+func formatUsageSnapshot(view map[string]proto.UsageNodeAccount, at time.Time) proto.UsageSnapshot {
 	dedupeClaudeUsage(view, claudeUsageNow().UTC())
 	dedupeAgyUsage(view)
 	keys := make([]string, 0, len(view))
@@ -323,7 +346,7 @@ func (n *Node) collectUsageWindows(now time.Time, homes []string) map[string]pro
 	pass := newCodexListPass()
 	for _, home := range n.readableUsageCodexHomes(homes) {
 		if a, ok := codexUsageAccountIn(home, now, pass); ok {
-			source := codexUsageKey(realPath(home))
+			source := codexUsageKey(usageRealPath(home))
 			out["codex:"+source] = proto.UsageNodeAccount{UsageAccount: a, SourceKey: source}
 		}
 	}
@@ -344,12 +367,15 @@ func (n *Node) collectUsageWindows(now time.Time, homes []string) map[string]pro
 	return out
 }
 
+var usageRealPath = realPath
+
 // The registry may list the default home again through an alias. Poll one source for each physical home, using
 // the first spelling to start the app-server with the same CODEX_HOME as the existing local install.
+// Filter unreachable or blocked homes before resolving symlinks so offline mounts cannot stall the caller.
 func (n *Node) usageWindowCodexHomes() []string {
 	seen := map[string]bool{}
-	return slices.DeleteFunc(n.usageCodexHomes(), func(home string) bool {
-		path := realPath(home)
+	return slices.DeleteFunc(n.readableUsageCodexHomes(n.usageCodexHomes()), func(home string) bool {
+		path := usageRealPath(home)
 		duplicate := seen[path]
 		seen[path] = true
 		return duplicate
