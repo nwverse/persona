@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.CAMERA" />
@@ -41,6 +42,11 @@
         android:networkSecurityConfig="@xml/network_security"
         android:roundIcon="@mipmap/ic_spatial_launcher"
         android:supportsRtl="true">
+
+        <!-- Agent-facing instructions for the App Functions below (androidx.appfunctions app metadata). -->
+        <property
+            android:name="android.app.appfunctions.app_metadata"
+            android:resource="@xml/app_metadata" />
 
         <!-- Required since PICO Spatial SDK 6.3.4 when opting into experimental spatial APIs. -->
         <meta-data
@@ -131,6 +137,27 @@
             android:excludeFromRecents="true"
             android:exported="false"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!--
+          Android App Functions (API 36+) for the entry functions in PicoOsHooks. The App Functions compiler (KSP)
+          generates PersonaAppFunctionService and assets/persona_app_functions.xml from BasePersonaAppFunctionService.
+          Only system assistants holding EXECUTE_APP_FUNCTIONS, adb and Persona itself can call them.
+        -->
+        <service
+            android:name=".hooks.PersonaAppFunctionService"
+            android:exported="true"
+            android:permission="android.permission.BIND_APP_FUNCTION_SERVICE"
+            tools:targetApi="36">
+            <property
+                android:name="android.app.appfunctions.schema"
+                android:value="app_functions_schema.xsd" />
+            <property
+                android:name="android.app.appfunctions.v2"
+                android:value="persona_app_functions.xml" />
+            <intent-filter>
+                <action android:name="android.app.appfunctions.AppFunctionService" />
+            </intent-filter>
+        </service>
 
         <!-- Hands the camera app a content:// URI to write the capture into (PhotoCaptureActivity.AUTHORITY_SUFFIX). -->
         <provider

@@ -10,6 +10,7 @@ import persona.core.contracts.Interaction
 import persona.core.contracts.Item
 import persona.core.contracts.SessionKey
 import persona.core.contracts.TerminalEvent
+import persona.spacepro.hooks.AppFunctionDispatcher
 import persona.spacepro.hooks.PicoOsHooks
 import persona.spacepro.i18n.SpatialLocale
 import persona.spacepro.pairing.PairingInputParser
@@ -140,6 +141,7 @@ class SpaceProCoreLogicTest {
         assertTrue("persona.open_remote_screen" in ids)
         assertTrue("persona.start_qr_pairing" in ids)
         assertTrue(PicoOsHooks.declaredFunctions.all { it.safetyTier in setOf("navigation", "local_demo") })
+        assertTrue(PicoOsHooks.declaredFunctions.all { it.methodName in AppFunctionDispatcher.methodNames.values })
     }
 
     @Test

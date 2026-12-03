@@ -26,6 +26,8 @@ import persona.core.contracts.api.MessageRequest
 import persona.core.contracts.api.MessageTransport
 import persona.core.contracts.api.MessageTransportResult
 import persona.core.domain.messageText
+import persona.spacepro.hooks.AppFunctionDispatcher
+import persona.spacepro.hooks.PicoOsHooks
 import persona.spacepro.photo.PendingPhoto
 import persona.spacepro.photo.PhotoAttachmentReducer
 import persona.spacepro.photo.PhotoEvent
@@ -643,6 +645,96 @@ class SpaceProPhase2Test {
         assertEquals("linux", RemoteScreenTargets.defaultMachine(listOf(offline, linux, macOff))?.id)
         assertEquals("off", RemoteScreenTargets.defaultMachine(listOf(offline))?.id)
         assertNull(RemoteScreenTargets.defaultMachine(emptyList()))
+    }
+
+    // endregion
+
+    // region appfunctions
+
+    @Test
+    fun everyDeclaredFunctionHasAUniqueLowerCamelMethodName() {
+        val ids = PicoOsHooks.declaredFunctions.map { it.id }.toSet()
+        assertEquals(AppFunctionDispatcher.methodNames.keys, ids)
+        val methods = AppFunctionDispatcher.methodNames.values
+        assertEquals(methods.size, methods.toSet().size)
+        assertTrue(methods.all { it.matches(Regex("[a-z][a-zA-Z]*")) })
+        PicoOsHooks.declaredFunctions.forEach { spec ->
+            assertEquals(AppFunctionDispatcher.methodNames.getValue(spec.id), spec.methodName)
+            assertEquals(
+                "persona.spacepro.hooks.BasePersonaAppFunctionService#${spec.methodName}",
+                AppFunctionDispatcher.identifier(spec.id),
+            )
+        }
+        assertNull(AppFunctionDispatcher.identifier("persona.delete_everything"))
+    }
+
+    @Test
+    fun appFunctionResolveMapsEachIdToItsCommand() {
+        val expected = mapOf(
+            "persona.open_assistant" to PicoOsHooks.ResolvedIntentCommand.OpenAssistant,
+            "persona.open_agents" to PicoOsHooks.ResolvedIntentCommand.OpenAgents,
+            "persona.review_needs_you" to PicoOsHooks.ResolvedIntentCommand.ReviewNeedsYou,
+            "persona.open_agent_window" to PicoOsHooks.ResolvedIntentCommand.OpenAgentWindow("mac-a", "s1"),
+            "persona.open_remote_screen" to PicoOsHooks.ResolvedIntentCommand.OpenRemoteScreen("mac-a"),
+            "persona.start_qr_pairing" to PicoOsHooks.ResolvedIntentCommand.StartQrPairing,
+            "persona.enter_demo" to PicoOsHooks.ResolvedIntentCommand.EnterDemo,
+        )
+        assertEquals(AppFunctionDispatcher.methodNames.keys, expected.keys)
+        expected.forEach { (id, command) ->
+            val outcome = AppFunctionDispatcher.resolve(id, machineId = "mac-a", sessionId = "s1")
+            assertEquals(AppFunctionDispatcher.Outcome.Dispatch(id, command), outcome)
+        }
+    }
+
+    @Test
+    fun appFunctionUnknownIdIsRejected() {
+        assertEquals(
+            AppFunctionDispatcher.Outcome.Rejected("persona.delete_everything", AppFunctionDispatcher.Reason.UnknownFunction),
+            AppFunctionDispatcher.resolve("persona.delete_everything"),
+        )
+    }
+
+    @Test
+    fun appFunctionAgentWindowNeedsBothIdsOrNeither() {
+        val id = "persona.open_agent_window"
+        val partial = AppFunctionDispatcher.Outcome.Rejected(id, AppFunctionDispatcher.Reason.PartialAgentTarget)
+        assertEquals(partial, AppFunctionDispatcher.resolve(id, "mac-a", null))
+        assertEquals(partial, AppFunctionDispatcher.resolve(id, null, "s1"))
+        assertEquals(partial, AppFunctionDispatcher.resolve(id, "mac-a", " "))
+        assertEquals(
+            AppFunctionDispatcher.Outcome.Dispatch(id, PicoOsHooks.ResolvedIntentCommand.OpenAgentWindow(null, null)),
+            AppFunctionDispatcher.resolve(id, "", " "),
+        )
+        assertEquals(
+            AppFunctionDispatcher.Outcome.Dispatch(id, PicoOsHooks.ResolvedIntentCommand.OpenAgentWindow("mac-a", "s1")),
+            AppFunctionDispatcher.resolve(id, "mac-a", "s1"),
+        )
+    }
+
+    @Test
+    fun appFunctionBlankMachineIdBecomesNullAndRejectedNeverAccepted() {
+        val id = "persona.open_remote_screen"
+        assertEquals(
+            AppFunctionDispatcher.Outcome.Dispatch(id, PicoOsHooks.ResolvedIntentCommand.OpenRemoteScreen(null)),
+            AppFunctionDispatcher.resolve(id, "  "),
+        )
+        val dispatch = AppFunctionDispatcher.resolve("persona.enter_demo")
+        assertEquals(
+            AppFunctionDispatcher.Result("persona.enter_demo", true, AppFunctionDispatcher.DETAIL_SHOWN),
+            AppFunctionDispatcher.result(dispatch, shown = true),
+        )
+        assertEquals(
+            AppFunctionDispatcher.Result("persona.enter_demo", false, AppFunctionDispatcher.DETAIL_NOT_SHOWN),
+            AppFunctionDispatcher.result(dispatch, shown = false),
+        )
+        val rejected = listOf(
+            AppFunctionDispatcher.resolve("persona.nope"),
+            AppFunctionDispatcher.resolve("persona.open_agent_window", "mac-a", null),
+        )
+        rejected.forEach { outcome ->
+            assertFalse(AppFunctionDispatcher.result(outcome, shown = true).accepted)
+            assertFalse(AppFunctionDispatcher.result(outcome, shown = false).accepted)
+        }
     }
 
     // endregion

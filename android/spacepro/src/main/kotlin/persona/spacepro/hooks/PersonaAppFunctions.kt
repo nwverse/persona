@@ -1,0 +1,120 @@
+package persona.spacepro.hooks
+
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import androidx.annotation.RequiresApi
+import androidx.appfunctions.AppFunctionDeclaration
+import androidx.appfunctions.AppFunctionFunctionNotFoundException
+import androidx.appfunctions.AppFunctionInvalidArgumentException
+import androidx.appfunctions.AppFunctionManager
+import androidx.appfunctions.AppFunctionSerializable
+import androidx.appfunctions.AppFunctionService
+import androidx.appfunctions.AppFunctionServiceEntryPoint
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import persona.spacepro.platform.LaunchActivity
+
+/**
+ * The result of a Persona navigation function.
+ *
+ * @property functionId The Persona entry function that ran, for example persona.open_assistant.
+ * @property accepted True when Persona accepted the request to show the destination.
+ * @property detail A short note: "requested", or "open Persona first" when Persona could not come to the front.
+ */
+@AppFunctionSerializable(isDescribedByKDoc = true)
+data class HookResult(val functionId: String, val accepted: Boolean, val detail: String)
+
+/**
+ * Persona's Android App Functions (#21529). The App Functions compiler generates the bound service
+ * `PersonaAppFunctionService` and the function XML from this class; identifiers are
+ * `persona.spacepro.hooks.BasePersonaAppFunctionService#<method>`, so renaming a method is a public change.
+ *
+ * Every function only navigates: it starts `LaunchActivity` with the same intent action adb's `am start` uses, which
+ * goes through [PicoOsHooks.resolveIntent] to the controller. Nothing here reads or changes data, and the service
+ * never opens a spatial window itself. Function KDoc ships to callers as metadata, so it stays plain English.
+ */
+@RequiresApi(36)
+@AppFunctionServiceEntryPoint(
+    serviceName = "PersonaAppFunctionService",
+    appFunctionXmlFileName = "persona_app_functions",
+)
+abstract class BasePersonaAppFunctionService : AppFunctionService() {
+    /** Shows Persona's Assistant conversation. Navigation only; reads or changes no data. */
+    @AppFunctionDeclaration(isDescribedByKDoc = true)
+    suspend fun openAssistant(): HookResult = run("persona.open_assistant")
+
+    /** Shows the list of Persona's coding agents. Navigation only; reads or changes no data. */
+    @AppFunctionDeclaration(isDescribedByKDoc = true)
+    suspend fun openAgents(): HookResult = run("persona.open_agents")
+
+    /** Shows the agent requests that are waiting for the person. Navigation only; answers nothing. */
+    @AppFunctionDeclaration(isDescribedByKDoc = true)
+    suspend fun reviewNeedsYou(): HookResult = run("persona.review_needs_you")
+
+    /**
+     * Opens one agent conversation in its own window. Navigation only; sends nothing.
+     *
+     * @param machineId The computer the agent runs on. Give it together with sessionId, or leave both out.
+     * @param sessionId The agent conversation to open. Give it together with machineId, or leave both out.
+     */
+    @AppFunctionDeclaration(isDescribedByKDoc = true)
+    suspend fun openAgentWindow(machineId: String?, sessionId: String?): HookResult =
+        run("persona.open_agent_window", machineId, sessionId)
+
+    /**
+     * Opens the remote screen of one of the person's computers, view only until the person takes control.
+     *
+     * @param machineId The computer to show; leave it out to use the one already chosen.
+     */
+    @AppFunctionDeclaration(isDescribedByKDoc = true)
+    suspend fun openRemoteScreen(machineId: String?): HookResult = run("persona.open_remote_screen", machineId)
+
+    /** Opens the QR scanner that pairs the headset with a Persona hub. The person scans and confirms. */
+    @AppFunctionDeclaration(isDescribedByKDoc = true)
+    suspend fun startQrPairing(): HookResult = run("persona.start_qr_pairing")
+
+    /** Switches Persona to its local demo with sample data. Nothing is sent anywhere. */
+    @AppFunctionDeclaration(isDescribedByKDoc = true)
+    suspend fun enterDemo(): HookResult = run("persona.enter_demo")
+
+    private suspend fun run(functionId: String, machineId: String? = null, sessionId: String? = null): HookResult {
+        val outcome = AppFunctionDispatcher.resolve(functionId, machineId, sessionId)
+        if (outcome is AppFunctionDispatcher.Outcome.Rejected) {
+            val detail = AppFunctionDispatcher.result(outcome, shown = false).detail
+            when (outcome.reason) {
+                AppFunctionDispatcher.Reason.UnknownFunction -> throw AppFunctionFunctionNotFoundException(detail)
+                AppFunctionDispatcher.Reason.PartialAgentTarget -> throw AppFunctionInvalidArgumentException(detail)
+            }
+        }
+        val shown = withContext(Dispatchers.Main) { bringCockpitForward(this@BasePersonaAppFunctionService, functionId, machineId, sessionId) }
+        val result = AppFunctionDispatcher.result(outcome, shown)
+        return HookResult(result.functionId, result.accepted, result.detail)
+    }
+}
+
+/** Starts `LaunchActivity` with the function's intent action; false when Android refuses the start. */
+private fun bringCockpitForward(context: Context, functionId: String, machineId: String?, sessionId: String?): Boolean {
+    val spec = PicoOsHooks.declaredFunctions.firstOrNull { it.id == functionId } ?: return false
+    val intent = Intent(context, LaunchActivity::class.java)
+        .setAction(spec.action)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    machineId?.takeIf { it.isNotBlank() }?.let { val _ = intent.putExtra(PicoOsHooks.EXTRA_MACHINE_ID, it) }
+    sessionId?.takeIf { it.isNotBlank() }?.let { val _ = intent.putExtra(PicoOsHooks.EXTRA_SESSION_ID, it) }
+    return try {
+        context.startActivity(intent)
+        true
+    } catch (_: ActivityNotFoundException) {
+        false
+    } catch (_: SecurityException) {
+        false
+    }
+}
+
+/**
+ * Whether this system can bind Persona's App Functions service: API 36+ with the App Functions manager present.
+ * Reads system services, so call it off the main thread.
+ */
+fun appFunctionsAvailable(context: Context): Boolean =
+    Build.VERSION.SDK_INT >= 36 && AppFunctionManager.getInstance(context) != null

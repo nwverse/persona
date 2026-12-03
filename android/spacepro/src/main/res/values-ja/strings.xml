@@ -121,7 +121,9 @@
     <string name="spacepro_settings_hooks_launch_qr">PICOシステムQRを開く</string>
     <string name="spacepro_settings_hooks_voice_orb">空間ボイスオーブを開く</string>
     <string name="spacepro_settings_hooks_recenter">コックピット視点をリセット</string>
-    <string name="spacepro_settings_hooks_contract_title">エントリー機能（インテント操作）</string>
+    <string name="spacepro_settings_hooks_contract_title">エントリー機能（インテント操作と App Functions）</string>
+    <string name="spacepro_settings_hooks_appfunctions_registered">Android App Functions として登録済みです。権限を持つシステムアシスタントと adb からこれらのエントリー機能を呼び出せます。</string>
+    <string name="spacepro_settings_hooks_appfunctions_unavailable">このシステムでは Android App Functions を利用できません。代わりにインテント操作を使ってください。</string>
     <string name="spacepro_settings_about_version">バージョン%1$s・PICO Spatial Compose 6.3.4</string>
     <string name="spacepro_settings_about_desc">PICO Space Pro（PICO OS 6 / Android 16）向けのPersonaセルフホスト型SuperAgentネイティブ空間クライアントです。</string>
     <string name="spacepro_detached_window_unbound">このウィンドウはエージェントとの関連付けを失いました。エージェント一覧から開き直してください。</string>

@@ -11,8 +11,11 @@ import persona.spacepro.VOICE_ORB_WINDOW_ID
 
 /**
  * Safe, read-only and UI-navigation hooks bridging Persona with PICO OS 6 system intents,
- * system QR controls and spatial multi-window routing. [declaredFunctions] documents the intent actions; it is not
- * registered as an Android App Functions service yet (that needs compileSdk 36, a later phase of #21529).
+ * system QR controls and spatial multi-window routing. [declaredFunctions] is the public entry contract: each id has
+ * an intent action on `LaunchActivity` (adb `am start`) and an Android App Function on
+ * [BasePersonaAppFunctionService] (identifier `<entry point>#<methodName>`, routed by [AppFunctionDispatcher]).
+ * Only callers holding `EXECUTE_APP_FUNCTIONS` (system assistants), adb and Persona itself can run the App Functions;
+ * no PICO assistant that calls them is documented yet.
  */
 object PicoOsHooks {
     const val ACTION_OPEN_ASSISTANT = "persona.spacepro.ACTION_OPEN_ASSISTANT"
@@ -32,6 +35,8 @@ object PicoOsHooks {
         val id: String,
         val action: String,
         val safetyTier: String,
+        /** Method on [BasePersonaAppFunctionService]; the App Function identifier is `<entry point>#<methodName>`. */
+        val methodName: String = AppFunctionDispatcher.methodNames.getValue(id),
     )
 
     /** Declared non-destructive App Functions exposed by Persona Space Pro. */

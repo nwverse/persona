@@ -757,6 +757,7 @@ private fun PicoHooksSubwindow(
                 color = PicoTheme.colorScheme.labelPrimary,
             )
         }
+        item { AppFunctionsStatusLine() }
         items(PicoOsHooks.declaredFunctions, key = { it.id }) { fn ->
             Column(
                 modifier = Modifier
@@ -773,6 +774,11 @@ private fun PicoHooksSubwindow(
                 )
                 Text(
                     text = fn.action,
+                    style = spatialMetaStyle(),
+                    color = PicoTheme.colorScheme.labelTertiary,
+                )
+                Text(
+                    text = appFunctionIdentifier(fn),
                     style = spatialMetaStyle(),
                     color = PicoTheme.colorScheme.labelTertiary,
                 )

@@ -121,7 +121,9 @@
     <string name="spacepro_settings_hooks_launch_qr">打开 PICO 系统扫码入口</string>
     <string name="spacepro_settings_hooks_voice_orb">打开空间语音小球窗体</string>
     <string name="spacepro_settings_hooks_recenter">视角回正驾驶舱</string>
-    <string name="spacepro_settings_hooks_contract_title">入口功能（Intent 动作）</string>
+    <string name="spacepro_settings_hooks_contract_title">入口功能（Intent 动作与 App Functions）</string>
+    <string name="spacepro_settings_hooks_appfunctions_registered">已注册为 Android App Functions。获得授权的系统助手和 adb 可以调用这些入口功能。</string>
+    <string name="spacepro_settings_hooks_appfunctions_unavailable">此系统不支持 Android App Functions，请改用 Intent 动作。</string>
     <string name="spacepro_settings_about_version">版本 %1$s · PICO Spatial Compose 6.3.4</string>
     <string name="spacepro_settings_about_desc">专为 PICO Space Pro（PICO OS 6 / Android 16）打造的 Persona 自托管个人 SuperAgent 原生空间客户端。</string>
     <string name="spacepro_detached_window_unbound">该窗口已与 Agent 断开，请从「Agents」重新打开。</string>

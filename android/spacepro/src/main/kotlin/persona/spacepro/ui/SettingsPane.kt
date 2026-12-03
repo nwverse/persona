@@ -366,6 +366,7 @@ private fun SpatialHooksSettingsCard(
                 }
             }
         }
+        item { AppFunctionsStatusLine() }
         items(PicoOsHooks.declaredFunctions, key = { it.id }) { spec ->
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
@@ -375,6 +376,11 @@ private fun SpatialHooksSettingsCard(
                 )
                 Text(
                     text = spec.action,
+                    style = spatialMetaStyle(),
+                    color = PicoTheme.colorScheme.labelTertiary,
+                )
+                Text(
+                    text = appFunctionIdentifier(spec),
                     style = spatialMetaStyle(),
                     color = PicoTheme.colorScheme.labelTertiary,
                 )

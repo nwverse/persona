@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  App-level instructions for agents calling Persona's App Functions (android.app.appfunctions.app_metadata).
+  The library reads the attributes of the first element only (AppFunctionPackageMetadata in
+  androidx.appfunctions 1.0.0): `instructions` in the res-auto or androidx.appfunctions namespace.
+-->
+<AppFunctionAppMetadata xmlns:appfn="http://schemas.android.com/apk/androidx.appfunctions"
+    appfn:instructions="Persona Space Pro shows a person's Assistant and coding agents in a spatial window. These functions only bring a screen of the app to the front: they read and change no data and send nothing. They return accepted=false with the detail 'open Persona first' when the app could not come to the front; ask the person to open Persona then. openAgentWindow takes machineId and sessionId together or neither." />
