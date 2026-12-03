@@ -135,7 +135,8 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		t.WaitInputID = ""
 		t.BackendStartDigest = ""
 		t.WorkspaceError = nil
-		asked := strings.TrimSpace(t.Permission) // the caller's own, before read-only replaces it
+		requestedPermission := strings.TrimSpace(t.Permission)
+		asked := requestedPermission // the caller's own, before read-only replaces it
 		if t.Readonly {
 			asked = ""
 		}
@@ -382,7 +383,15 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 				if providerSwitch {
 					if pred, ok := s.todoPredecessor(ctx, prevTodo); ok {
 						srcPerm := cmp.Or(pred.permission(), "default")
-						if asked == "" && (!t.Readonly || srcPerm == "plan") {
+						// Read-only normalization happens before this check, so use the original input to
+						// distinguish an omitted mode from an explicit read-only choice. A bypass predecessor
+						// keeps bypass only on an allow-all target; every other read-only source stays narrowed.
+						inherit := asked == ""
+						if t.Readonly {
+							inherit = requestedPermission == "" && (srcPerm == "plan" ||
+								srcPerm == "bypassPermissions" && fitOK && fit.allowAll())
+						}
+						if inherit {
 							t.Permission = srcPerm
 							cp := t.Permission
 							t.CallerPermission = &cp
