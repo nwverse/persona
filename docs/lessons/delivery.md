@@ -158,3 +158,7 @@ Report-time wait inference must use the same bounded scheduling parser as stoppe
 short display projection. Keep the complete bounded declaration for authority checks; if it was clipped, ask
 for clarification instead of subscribing. Only then byte-limit the display reason to its wire admission limit:
 a rune limit can exceed that limit in CJK text, and an ellipsis can add bytes even to an ASCII report.
+
+Stopped-turn recovery must keep the same byte limits as report admission even when it writes runtime state
+directly. Reserve the bytes of a deployment annotation before clipping its prose, then append the complete
+commit annotation; clipping the combined result can silently remove the observed SHA.

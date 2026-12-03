@@ -308,3 +308,60 @@ func TestProgressThenDatedCloseoutKeepsOriginalInstant(t *testing.T) {
 		})
 	}
 }
+
+func TestRecoveredWaitReasonUsesByteLimitAndKeepsDeploymentSHA(t *testing.T) {
+	for _, deployment := range []bool{false, true} {
+		t.Run(map[bool]string{false: "date", true: "deployment"}[deployment], func(t *testing.T) {
+			s, f, task, c, now := runtimeWaitFixture(t)
+			stopped := now.Add(-time.Minute)
+			deadline := stopped.Add(10 * time.Minute)
+			commit := "aabbccdd11" + strings.Repeat("a", 30)
+			_, err := s.updateTaskRuntime(t.Context(), task.ID, func(_ Todo, st *todoStage) (bool, error) {
+				st.Phase = assistantwire.TaskPhaseWorking
+				st.RuntimeAt = stopped.Add(-time.Minute)
+				if deployment {
+					st.bindPR("https://github.com/nwverse/persona/pull/42")
+				}
+				return true, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			padding := strings.Repeat("観測", 180) // i18n-ignore: CJK closeout data exercises UTF-8 byte admission.
+			// Supplementary CJK exceeds 600 bytes while fitting the evidence character limit.
+			waiting := "Wait until " + deadline.Format(time.RFC3339) + " " + strings.Repeat("\U00020000", 160)
+			if deployment {
+				waiting = "Wait for deployment batch 20300101T120000-123456 " + padding + ", PR head " + commit[:10]
+				s.todos.mu.Lock()
+				s.todos.todos[task.ID].PRStatus = &TodoPRStatus{URL: "https://github.com/nwverse/persona/pull/42", State: "open", HeadOID: commit, CheckedAt: now}
+				s.todos.mu.Unlock()
+			}
+			if len(waiting) <= 600 {
+				t.Fatal("fixture must exceed 600 bytes")
+			}
+			reply := automaticCloseout(waiting, "", nil)
+			c.Status, c.State, c.UpdatedAt, c.LastText = proto.StatusDone, proto.StateIdle, stopped, reply
+			f.setSessions(c.MachineID, c)
+			f.setItems(turnPage("cjk-recovered-wait", reply, true)...)
+			current, _ := s.backfillCloseout(t.Context(), todoNow(s, task.ID), machineSessions{c.MachineID: {list: []proto.Session{c}}}, now)
+			w := current.WaitState
+			if w == nil || current.Supervision.parking() == nil {
+				t.Fatalf("wait not recovered: %+v", w)
+			}
+			if len(w.Reason) > 600 {
+				t.Fatalf("recovered reason exceeds contract: %d bytes", len(w.Reason))
+			}
+			if _, err := readTaskRuntimeReport(nil, w); err != nil {
+				t.Fatalf("recovered wait violates admission: %v", err)
+			}
+			if deployment {
+				suffix := " [local_hub nwverse/persona contains commit " + commit + "]"
+				if !strings.HasSuffix(w.Reason, suffix) || w.Target.Ref != commit || runtimeDeploymentWait(w) == nil {
+					t.Fatalf("deployment SHA or observer lost: %+v", w)
+				}
+			} else if !w.Until.Equal(deadline) {
+				t.Fatalf("date moved: %v", w.Until)
+			}
+		})
+	}
+}
