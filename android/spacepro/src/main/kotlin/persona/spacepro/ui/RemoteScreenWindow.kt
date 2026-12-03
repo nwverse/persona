@@ -2,19 +2,26 @@ package persona.spacepro.ui
 
 import android.annotation.SuppressLint
 import android.net.http.SslError
+import android.os.Handler
+import android.os.Looper
+import android.webkit.JavascriptInterface
 import android.webkit.SslErrorHandler
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -22,23 +29,34 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.pico.spatial.ui.design.Button
 import com.pico.spatial.ui.design.ButtonDefaults
 import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
+import com.pico.spatial.ui.design.TextField
 import com.pico.spatial.ui.design.TitleBar
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import persona.spacepro.R
 import persona.spacepro.remote.HubScreenPage
 import persona.spacepro.remote.HubTlsPin
+import persona.spacepro.remote.ScreenKeysyms
+import persona.spacepro.remote.ScreenPageEvent
+import persona.spacepro.remote.ScreenPageEvents
+import persona.spacepro.remote.ScreenPageScripts
+import persona.spacepro.remote.ScreenPhase
 import persona.spacepro.state.RemoteScreenTarget
 import persona.spacepro.state.SpatialAppController
 
@@ -73,6 +91,31 @@ fun RemoteScreenWindow(
     val unknownMachine = target == null && boundMachineId != null &&
         state.remoteScreenCredentials != null && state.machines.isNotEmpty()
     var reloadNonce by remember { mutableIntStateOf(0) }
+    val page = remember { ScreenPageHandle() }
+    var typing by remember { mutableStateOf(false) }
+    var typed by remember { mutableStateOf("") }
+    var hubTooOld by remember { mutableStateOf(false) }
+    // The Type bar and chord buttons reach a live page only while the user has taken control.
+    val canType = target != null && !target.demoMode && !target.viewOnly
+    val sendTyped: () -> Unit = {
+        val text = typed
+        if (text.isNotEmpty()) {
+            page.evaluate(ScreenPageScripts.sendKeys(ScreenKeysyms.ofText(text, enter = true))) { result ->
+                hubTooOld = ScreenPageScripts.isMissing(result)
+                if (!hubTooOld) typed = ""
+            }
+        }
+    }
+    val pressChord: (Int) -> Unit = { keysym ->
+        val modifiers = if (keysym == ScreenKeysyms.ESCAPE || keysym == ScreenKeysyms.TAB) {
+            IntArray(0)
+        } else {
+            intArrayOf(ScreenKeysyms.SUPER_L)
+        }
+        page.evaluate(ScreenPageScripts.pressKey(keysym, modifiers)) { result ->
+            hubTooOld = ScreenPageScripts.isMissing(result)
+        }
+    }
 
     Column(
         modifier = modifier.fillMaxSize(),
@@ -92,7 +135,29 @@ fun RemoteScreenWindow(
             },
             trailingActions = {
                 if (target != null) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val phaseWords = if (target.demoMode) null else phaseWordsRes(target.phase)
+                        if (phaseWords != null) {
+                            Text(
+                                text = stringResource(phaseWords),
+                                style = spatialMetaStyle(),
+                                color = PicoTheme.colorScheme.labelSecondary,
+                                maxLines = 1,
+                            )
+                        }
+                        if (canType) {
+                            Button(
+                                onClick = { typing = !typing },
+                                size = ButtonDefaults.Regular,
+                                modifier = Modifier.spatialHitTarget(),
+                                leadingIcon = { SpatialLeadingIcon(R.drawable.ic_spacepro_keyboard) },
+                            ) {
+                                Text(text = stringResource(R.string.spacepro_remote_screen_type), style = spatialBodyStyle(), maxLines = 1)
+                            }
+                        }
                         Button(
                             onClick = { controller.toggleRemoteScreenViewOnly(target.machineId) },
                             size = ButtonDefaults.Regular,
@@ -111,9 +176,13 @@ fun RemoteScreenWindow(
                                 maxLines = 1,
                             )
                         }
-                        if (!target.demoMode) {
+                        if (!target.demoMode && target.phase.offersReconnect) {
                             Button(
-                                onClick = { reloadNonce++ },
+                                onClick = {
+                                    hubTooOld = false
+                                    controller.setRemoteScreenPhase(target.machineId, ScreenPhase.Unknown)
+                                    reloadNonce++
+                                },
                                 size = ButtonDefaults.Regular,
                                 modifier = Modifier.spatialHitTarget(),
                             ) {
@@ -142,11 +211,26 @@ fun RemoteScreenWindow(
             return
         }
 
+        if (canType && typing) {
+            RemoteScreenTypeBar(
+                typed = typed,
+                hubTooOld = hubTooOld,
+                onTypedChange = { typed = it },
+                onSend = sendTyped,
+                onChord = pressChord,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = SpatialTokens.WindowContentInset),
+            )
+        }
+
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(start = 24.dp, end = 24.dp, bottom = 24.dp),
+                .padding(
+                    start = SpatialTokens.WindowContentInset,
+                    end = SpatialTokens.WindowContentInset,
+                    bottom = SpatialTokens.WindowContentInset,
+                ),
         ) {
             val hubUrl = target.hubUrl
             val bearer = target.bearerToken
@@ -230,6 +314,8 @@ fun RemoteScreenWindow(
                             viewOnly = target.viewOnly,
                             hubFingerprint = expectedPin,
                             reloadNonce = reloadNonce,
+                            page = page,
+                            onPhase = { phase -> controller.setRemoteScreenPhase(target.machineId, phase) },
                             modifier = Modifier.fillMaxSize(),
                         )
                     }
@@ -241,7 +327,146 @@ fun RemoteScreenWindow(
     }
 }
 
-@SuppressLint("SetJavaScriptEnabled")
+/** The title bar's plain state word for the page's phase; nothing before the page has said where it stands. */
+private fun phaseWordsRes(phase: ScreenPhase): Int? = when (phase) {
+    ScreenPhase.Checking, ScreenPhase.Connecting -> R.string.spacepro_remote_screen_phase_connecting
+    ScreenPhase.SignIn -> R.string.spacepro_remote_screen_phase_signin
+    ScreenPhase.Live -> R.string.spacepro_remote_screen_phase_live
+    ScreenPhase.Closed -> R.string.spacepro_remote_screen_phase_closed
+    ScreenPhase.Blocked -> R.string.spacepro_remote_screen_phase_blocked
+    ScreenPhase.Unknown -> null
+}
+
+/**
+ * The Type bar: the headset's system keyboard types into a field here (it cannot reach a WebView canvas), and Send
+ * hands the text to the page as keysyms followed by Return. The chord buttons are the Apple client's set.
+ */
+@Composable
+private fun RemoteScreenTypeBar(
+    typed: String,
+    hubTooOld: Boolean,
+    onTypedChange: (String) -> Unit,
+    onSend: () -> Unit,
+    onChord: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
+        ) {
+            TextField(
+                value = typed,
+                onValueChange = onTypedChange,
+                modifier = Modifier.weight(1f).defaultMinSize(minHeight = SpatialTokens.HitMin),
+                placeholder = { Text(text = stringResource(R.string.spacepro_remote_screen_type_hint), style = spatialMetaStyle()) },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                keyboardActions = KeyboardActions(onSend = { onSend() }),
+            )
+            Button(
+                onClick = onSend,
+                enabled = typed.isNotEmpty(),
+                size = ButtonDefaults.Regular,
+                modifier = Modifier.spatialHitTarget(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = PicoTheme.colorScheme.fillPrimary,
+                    contentColor = PicoTheme.colorScheme.labelPrimaryLight,
+                ),
+                leadingIcon = { SpatialLeadingIcon(R.drawable.ic_spacepro_send) },
+            ) {
+                Text(text = stringResource(R.string.spacepro_remote_screen_send), style = spatialBodyStyle(), maxLines = 1)
+            }
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
+        ) {
+            ChordButton(R.string.spacepro_remote_screen_key_cmd_c) { onChord('c'.code) }
+            ChordButton(R.string.spacepro_remote_screen_key_cmd_v) { onChord('v'.code) }
+            ChordButton(R.string.spacepro_key_esc) { onChord(ScreenKeysyms.ESCAPE) }
+            ChordButton(R.string.spacepro_key_tab) { onChord(ScreenKeysyms.TAB) }
+            if (hubTooOld) {
+                Text(
+                    text = stringResource(R.string.spacepro_remote_screen_hub_too_old),
+                    style = spatialMetaStyle(),
+                    color = SpatialAccents.AttentionAmber,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChordButton(label: Int, onClick: () -> Unit) {
+    Button(
+        onClick = onClick,
+        size = ButtonDefaults.Regular,
+        modifier = Modifier.spatialHitTarget(),
+    ) { Text(text = stringResource(label), style = spatialMetaStyle(), maxLines = 1) }
+}
+
+/**
+ * The live page's WebView, for the Type bar and chord buttons, and the control state last applied to it. Main thread
+ * only (Compose and the bridge's posted events).
+ */
+private class ScreenPageHandle {
+    var webView: WebView? = null
+        private set
+    private var control: Boolean? = null
+
+    /** Keys whose press Compose handed to the page, so their release goes there too and no key sticks down. */
+    val forwardedKeys: MutableSet<Int> = mutableSetOf()
+
+    fun attach(view: WebView) {
+        webView = view
+        control = null
+        forwardedKeys.clear()
+    }
+
+    fun detach(view: WebView) {
+        if (webView === view) webView = null
+        forwardedKeys.clear()
+    }
+
+    /** Taking control focuses the page so a hardware keyboard types there; View only lets go of the keys. */
+    fun applyControl(view: WebView, on: Boolean) {
+        if (control == on) return
+        control = on
+        if (on) {
+            view.evaluateJavascript(ScreenPageScripts.focus(), null)
+            view.requestFocus()
+        } else {
+            forwardedKeys.clear()
+            view.clearFocus()
+        }
+    }
+
+    fun evaluate(script: String, onResult: (String?) -> Unit) {
+        webView?.evaluateJavascript(script) { result -> onResult(result) }
+    }
+}
+
+/**
+ * `window.personaScreenAndroid`: the page's `toApp` messages, one JSON string each. Called on WebView's own thread;
+ * events are parsed with a strict shape there and handled on the main thread.
+ */
+private class ScreenPageBridge(private val onEvent: (ScreenPageEvent) -> Unit) {
+    private val main = Handler(Looper.getMainLooper())
+
+    @JavascriptInterface
+    fun postMessage(json: String?) {
+        val event = ScreenPageEvents.parse(json) ?: return
+        main.post { onEvent(event) }
+    }
+
+    companion object {
+        const val NAME = "personaScreenAndroid"
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
 @Composable
 private fun HubRemoteScreenWebView(
     allowedHubUrl: String,
@@ -249,47 +474,104 @@ private fun HubRemoteScreenWebView(
     viewOnly: Boolean,
     hubFingerprint: String?,
     reloadNonce: Int,
+    page: ScreenPageHandle,
+    onPhase: (ScreenPhase) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val loadKey = "$streamUrl::$reloadNonce"
-    AndroidView(
-        modifier = modifier.clip(RoundedCornerShape(SpatialTokens.CardRadius)),
-        factory = { context ->
-            WebView(context).apply {
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                settings.mediaPlaybackRequiresUserGesture = false
-                webViewClient = createPinnedHubWebViewClient(
+    val currentOnPhase by rememberUpdatedState(onPhase)
+    // A fresh load (a new window, Reconnect) has said nothing yet; a phase left from an earlier page would mislead.
+    LaunchedEffect(loadKey) { currentOnPhase(ScreenPhase.Unknown) }
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(SpatialTokens.CardRadius))
+            // A key typed while Compose holds focus (the window just opened, a title bar button was used) still reaches
+            // the page: its press moves focus into the WebView, and from then on keys go there directly, never twice.
+            .onPreviewKeyEvent { event ->
+                val webView = page.webView ?: return@onPreviewKeyEvent false
+                val native = event.nativeKeyEvent
+                when (event.type) {
+                    KeyEventType.KeyDown -> if (viewOnly || webView.isFocused) {
+                        false
+                    } else {
+                        page.forwardedKeys += native.keyCode
+                        webView.requestFocus()
+                        webView.dispatchKeyEvent(native)
+                        true
+                    }
+
+                    KeyEventType.KeyUp -> if (page.forwardedKeys.remove(native.keyCode)) {
+                        webView.dispatchKeyEvent(native)
+                        true
+                    } else {
+                        false
+                    }
+
+                    else -> false
+                }
+            }
+            .focusable(),
+    ) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { context ->
+                WebView(context).apply {
+                    isFocusable = true
+                    isFocusableInTouchMode = true
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.mediaPlaybackRequiresUserGesture = false
+                    settings.setSupportZoom(false)
+                    // Safe only because the pinned client below keeps every other origin out, and the bridge takes one
+                    // string it parses with a strict shape.
+                    val view = this
+                    addJavascriptInterface(
+                        ScreenPageBridge { event ->
+                            when (event) {
+                                is ScreenPageEvent.Phase -> currentOnPhase(event.kind)
+                                // The headset keeps no sign-in: the page shows its own form.
+                                ScreenPageEvent.CredentialsWanted -> if (page.webView === view) {
+                                    view.evaluateJavascript(ScreenPageScripts.signInWithForm(), null)
+                                }
+                                // Nothing is kept here, so there is nothing to unlock with, store or forget.
+                                ScreenPageEvent.Unlock, ScreenPageEvent.Forget, is ScreenPageEvent.CredentialsWorked -> Unit
+                            }
+                        },
+                        ScreenPageBridge.NAME,
+                    )
+                    webViewClient = createPinnedHubWebViewClient(
+                        allowedHubUrl = allowedHubUrl,
+                        hubFingerprint = hubFingerprint,
+                        initialViewOnly = viewOnly,
+                    )
+                    page.attach(this)
+                    tag = loadKey
+                    loadUrl(streamUrl)
+                }
+            },
+            update = { webView ->
+                webView.webViewClient = createPinnedHubWebViewClient(
                     allowedHubUrl = allowedHubUrl,
                     hubFingerprint = hubFingerprint,
                     initialViewOnly = viewOnly,
                 )
-                tag = loadKey
-                loadUrl(streamUrl)
-            }
-        },
-        update = { webView ->
-            webView.webViewClient = createPinnedHubWebViewClient(
-                allowedHubUrl = allowedHubUrl,
-                hubFingerprint = hubFingerprint,
-                initialViewOnly = viewOnly,
-            )
-            if (webView.tag != loadKey) {
-                webView.tag = loadKey
-                webView.loadUrl(streamUrl)
-            } else {
-                webView.evaluateJavascript(
-                    "window.personaScreen && window.personaScreen.setControl(${!viewOnly});",
-                    null,
-                )
-            }
-        },
-        onRelease = { webView ->
-            webView.stopLoading()
-            webView.loadUrl("about:blank")
-            webView.destroy()
-        },
-    )
+                if (webView.tag != loadKey) {
+                    webView.tag = loadKey
+                    webView.loadUrl(streamUrl)
+                } else {
+                    webView.evaluateJavascript(ScreenPageScripts.setControl(!viewOnly), null)
+                }
+                page.applyControl(webView, on = !viewOnly)
+            },
+            onRelease = { webView ->
+                page.detach(webView)
+                webView.removeJavascriptInterface(ScreenPageBridge.NAME)
+                webView.stopLoading()
+                webView.loadUrl("about:blank")
+                webView.destroy()
+            },
+        )
+    }
 }
 
 private fun createPinnedHubWebViewClient(
@@ -305,10 +587,8 @@ private fun createPinnedHubWebViewClient(
 
     override fun onPageFinished(view: WebView, url: String?) {
         super.onPageFinished(view, url)
-        view.evaluateJavascript(
-            "window.personaScreen && window.personaScreen.setControl(${!initialViewOnly});",
-            null,
-        )
+        view.evaluateJavascript(ScreenPageScripts.setControl(!initialViewOnly), null)
+        if (!initialViewOnly) view.evaluateJavascript(ScreenPageScripts.focus(), null)
     }
 
     override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {

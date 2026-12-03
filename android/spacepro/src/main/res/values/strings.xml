@@ -144,6 +144,17 @@
     <string name="spacepro_voice_orb_error">Couldn\'t hear that. Try again.</string>
     <string name="spacepro_voice_orb_not_connected">Connect to your hub first, then try again.</string>
     <string name="spacepro_remote_screen_unknown_machine">This computer isn\'t on this hub. Open Remote Screen from the computer list.</string>
+    <string name="spacepro_remote_screen_type">Type on this computer</string>
+    <string name="spacepro_remote_screen_type_hint">Text, then Enter</string>
+    <string name="spacepro_remote_screen_send">Send</string>
+    <string name="spacepro_remote_screen_hub_too_old">Update the hub to type from the headset</string>
+    <string name="spacepro_remote_screen_phase_connecting">Connecting…</string>
+    <string name="spacepro_remote_screen_phase_signin">Sign in on the screen</string>
+    <string name="spacepro_remote_screen_phase_live">Live</string>
+    <string name="spacepro_remote_screen_phase_closed">Disconnected</string>
+    <string name="spacepro_remote_screen_phase_blocked">Not available</string>
+    <string name="spacepro_remote_screen_key_cmd_c" translatable="false">⌘C</string>
+    <string name="spacepro_remote_screen_key_cmd_v" translatable="false">⌘V</string>
     <string name="spacepro_attach_photo">Take photo</string>
     <string name="spacepro_photo_capturing">Opening camera…</string>
     <string name="spacepro_photo_uploading">Sending photo to your computer…</string>

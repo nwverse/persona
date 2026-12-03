@@ -38,6 +38,9 @@ object SpatialTokens {
     val SubTitleFontSize = 18.sp
     val TitleFontSize = 22.sp
 
+    /** Side inset of a window's content below its title bar (the Remote Screen page and its Type bar). */
+    val WindowContentInset = 24.dp
+
     /** Width, height and depth of the 3D voice orb's `SpatialView` stage inside the volume window. */
     val OrbStage = 200.dp
     /** Widest a pending-photo tile in the composer grows before its words wrap. */

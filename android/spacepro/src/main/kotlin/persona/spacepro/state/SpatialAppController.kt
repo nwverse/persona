@@ -78,6 +78,7 @@ import persona.spacepro.photo.PhotoSizingPolicy
 import persona.spacepro.photo.PhotoStager
 import persona.spacepro.photo.PhotoState
 import persona.spacepro.photo.SendGate
+import persona.spacepro.remote.ScreenPhase
 import persona.spacepro.voice.VoiceEffect
 import persona.spacepro.voice.VoiceOrbEvent
 import persona.spacepro.voice.VoiceOrbReducer
@@ -364,6 +365,7 @@ class SpatialAppController(
             systemTrusted = isSystemTrusted,
             demoMode = isDemo,
             viewOnly = existing?.viewOnly ?: true,
+            phase = existing?.phase ?: ScreenPhase.Unknown,
         )
         _state.update { current ->
             current.copy(
@@ -382,6 +384,11 @@ class SpatialAppController(
             val updated = target.copy(viewOnly = !target.viewOnly)
             current.copy(remoteScreenTargets = current.remoteScreenTargets + (target.machineId to updated))
         }
+    }
+
+    /** The Remote Screen page's phase for [machineId]; never creates a target for a machine this client doesn't know. */
+    fun setRemoteScreenPhase(machineId: String, phase: ScreenPhase) {
+        _state.update { current -> RemoteScreenTargets.withPhase(current, machineId, phase) }
     }
 
     /** The orb's Listen / Stop button: starts or stops the headset's speech recognizer (#21529). */

@@ -54,6 +54,7 @@ import persona.spacepro.hooks.PicoOsHooks
 import persona.spacepro.i18n.SpatialLocale
 import persona.spacepro.pairing.QrPairingScanActivity
 import persona.spacepro.state.PrimaryDestination
+import persona.spacepro.state.RemoteScreenTargets
 import persona.spacepro.state.SettingsSection
 import persona.spacepro.state.SpatialAppController
 import persona.spacepro.state.SpatialUiState
@@ -244,7 +245,7 @@ private fun CockpitContent(
             onReviewNext = controller::reviewNextNeedsYou,
             onScanQr = { QrPairingScanActivity.launch(context) },
             onOpenRemoteScreen = {
-                val target = state.machines.firstOrNull { it.online } ?: state.machines.firstOrNull()
+                val target = RemoteScreenTargets.defaultMachine(state.machines)
                 if (target != null) controller.openRemoteScreenWindow(context, target)
             },
             onOpenVoiceOrb = { PicoOsHooks.openVoiceOrbWindow(context) },

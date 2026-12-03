@@ -134,6 +134,15 @@
     <string name="spacepro_voice_orb_error">没有听清，请再试一次。</string>
     <string name="spacepro_voice_orb_not_connected">请先连接到你的 hub，然后再试一次。</string>
     <string name="spacepro_remote_screen_unknown_machine">这台电脑不在当前 hub 上，请从电脑列表打开远程屏幕。</string>
+    <string name="spacepro_remote_screen_type">在这台电脑上输入</string>
+    <string name="spacepro_remote_screen_type_hint">输入文字，按回车发送</string>
+    <string name="spacepro_remote_screen_send">发送</string>
+    <string name="spacepro_remote_screen_hub_too_old">请更新 hub 后再从头显输入</string>
+    <string name="spacepro_remote_screen_phase_connecting">正在连接…</string>
+    <string name="spacepro_remote_screen_phase_signin">请在屏幕上登录</string>
+    <string name="spacepro_remote_screen_phase_live">实时</string>
+    <string name="spacepro_remote_screen_phase_closed">已断开</string>
+    <string name="spacepro_remote_screen_phase_blocked">不可用</string>
     <string name="spacepro_attach_photo">拍照</string>
     <string name="spacepro_photo_capturing">正在打开相机…</string>
     <string name="spacepro_photo_uploading">正在把照片发送到电脑…</string>

@@ -134,6 +134,15 @@
     <string name="spacepro_voice_orb_error">聞き取れませんでした。もう一度お試しください。</string>
     <string name="spacepro_voice_orb_not_connected">先にハブに接続してから、もう一度お試しください。</string>
     <string name="spacepro_remote_screen_unknown_machine">このコンピューターはこのハブにありません。コンピューター一覧からリモート画面を開いてください。</string>
+    <string name="spacepro_remote_screen_type">このコンピューターに入力</string>
+    <string name="spacepro_remote_screen_type_hint">文字を入力して Enter</string>
+    <string name="spacepro_remote_screen_send">送信</string>
+    <string name="spacepro_remote_screen_hub_too_old">ヘッドセットから入力するにはハブを更新してください</string>
+    <string name="spacepro_remote_screen_phase_connecting">接続中…</string>
+    <string name="spacepro_remote_screen_phase_signin">画面でサインインしてください</string>
+    <string name="spacepro_remote_screen_phase_live">ライブ</string>
+    <string name="spacepro_remote_screen_phase_closed">切断されました</string>
+    <string name="spacepro_remote_screen_phase_blocked">利用できません</string>
     <string name="spacepro_attach_photo">写真を撮る</string>
     <string name="spacepro_photo_capturing">カメラを起動しています…</string>
     <string name="spacepro_photo_uploading">写真をパソコンに送信しています…</string>

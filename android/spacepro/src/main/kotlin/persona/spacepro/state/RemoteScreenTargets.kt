@@ -1,6 +1,8 @@
 package persona.spacepro.state
 
+import persona.core.contracts.Machine
 import persona.spacepro.remote.HubScreenPage
+import persona.spacepro.remote.ScreenPhase
 
 /** Connection details a Remote Screen window needs, recorded once when the workspace connects (live or demo). */
 data class RemoteScreenCredentials(
@@ -39,6 +41,25 @@ object RemoteScreenTargets {
     fun resolveUnbound(state: SpatialUiState): RemoteScreenTarget? =
         state.activeRemoteScreenMachineId?.let { resolve(state, it) }
             ?: state.remoteScreenTargets.values.firstOrNull()
+
+    /**
+     * Records the page's [phase] on [machineId]'s target. A machine this state cannot resolve (not opened, not listed)
+     * gets nothing: a late message from a closed window never conjures a target.
+     */
+    fun withPhase(state: SpatialUiState, machineId: String, phase: ScreenPhase): SpatialUiState {
+        val target = resolve(state, machineId) ?: return state
+        if (target.phase == phase && state.remoteScreenTargets[machineId] == target) return state
+        return state.copy(remoteScreenTargets = state.remoteScreenTargets + (machineId to target.copy(phase = phase)))
+    }
+
+    /**
+     * The computer the toolbar's Remote Screen opens: an online one with Screen Sharing on, then any online one (a Linux
+     * desktop has no Screen Sharing flag), then the first listed.
+     */
+    fun defaultMachine(machines: List<Machine>): Machine? =
+        machines.firstOrNull { it.online && it.computer?.screenSharing == true }
+            ?: machines.firstOrNull { it.online }
+            ?: machines.firstOrNull()
 
     /** A hub without a pinned fingerprint, or reached on an origin the system trusts, needs no SPKI preflight. */
     fun systemTrusted(fingerprint: String?, liveUrl: String?, systemOrigins: Set<String>): Boolean =

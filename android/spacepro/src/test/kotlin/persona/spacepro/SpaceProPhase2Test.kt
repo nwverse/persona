@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -15,6 +16,8 @@ import org.junit.Test
 import persona.core.contracts.CoreText
 import persona.core.contracts.HubScope
 import persona.core.contracts.ImageLimits
+import persona.core.contracts.Machine
+import persona.core.contracts.MachineComputer
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.ChatComposerService
 import persona.core.contracts.api.ComposerDelivery
@@ -31,8 +34,17 @@ import persona.spacepro.photo.PhotoMessage
 import persona.spacepro.photo.PhotoSizingPolicy
 import persona.spacepro.photo.PhotoState
 import persona.spacepro.photo.SendGate
+import persona.spacepro.remote.ScreenKeysyms
+import persona.spacepro.remote.ScreenPageEvent
+import persona.spacepro.remote.ScreenPageEvents
+import persona.spacepro.remote.ScreenPageScripts
+import persona.spacepro.remote.ScreenPhase
 import persona.spacepro.state.OptimisticStatus
+import persona.spacepro.state.RemoteScreenCredentials
+import persona.spacepro.state.RemoteScreenTarget
+import persona.spacepro.state.RemoteScreenTargets
 import persona.spacepro.state.SpatialAppController
+import persona.spacepro.state.SpatialUiState
 import persona.spacepro.state.WorkspaceMode
 import persona.spacepro.voice.OrbColor
 import persona.spacepro.voice.OrbRepeat
@@ -479,6 +491,158 @@ class SpaceProPhase2Test {
         assertEquals(PhotoFailure.NoCameraApp, controller.state.value.photoNotice)
         controller.removePendingPhoto(photoSession, missing)
         assertNull(controller.state.value.pendingPhotos[photoSession])
+    }
+
+    // endregion
+
+    // region screen
+
+    @Test
+    fun keysymsFollowThePagesRule() {
+        assertEquals(0x61, ScreenKeysyms.ofCodePoint('a'.code))
+        assertEquals(0xe9, ScreenKeysyms.ofCodePoint('é'.code))
+        assertEquals(0xff0d, ScreenKeysyms.ofCodePoint('\n'.code))
+        assertEquals(0xff0d, ScreenKeysyms.ofCodePoint('\r'.code))
+        assertEquals(0xff09, ScreenKeysyms.ofCodePoint('\t'.code))
+        assertEquals(0x01004E2D, ScreenKeysyms.ofCodePoint(0x4E2D))
+        assertEquals(0x0101F600, ScreenKeysyms.ofCodePoint(0x1F600))
+        assertEquals(0x0100007f, ScreenKeysyms.ofCodePoint(0x7f))
+        assertArrayEquals(intArrayOf(0x61, 0x62, 0xff0d), ScreenKeysyms.ofText("ab", enter = true))
+        assertArrayEquals(intArrayOf(0x61, 0x62), ScreenKeysyms.ofText("ab", enter = false))
+        // An astral character is one keysym, not two surrogates.
+        assertArrayEquals(intArrayOf(0x0101F600, 0xff0d), ScreenKeysyms.ofText("\uD83D\uDE00", enter = true))
+        assertArrayEquals(intArrayOf(0xff0d), ScreenKeysyms.ofText("", enter = true))
+    }
+
+    @Test
+    fun keyCodesMapToX11Keysyms() {
+        val table = mapOf(
+            66 to 0xff0d, 160 to 0xff0d, 61 to 0xff09, 111 to 0xff1b, 67 to 0xff08, 112 to 0xffff,
+            122 to 0xff50, 21 to 0xff51, 19 to 0xff52, 22 to 0xff53, 20 to 0xff54,
+            92 to 0xff55, 93 to 0xff56, 123 to 0xff57, 124 to 0xff63,
+        )
+        table.forEach { (code, keysym) -> assertEquals("keycode $code", keysym, ScreenKeysyms.ofKeyCode(code)) }
+        // F1..F12 are contiguous.
+        (0 until 12).forEach { i -> assertEquals(0xffbe + i, ScreenKeysyms.ofKeyCode(131 + i)) }
+        assertEquals(0xffc9, ScreenKeysyms.ofKeyCode(142))
+        // Space (62), letters (29 = A) and modifiers (59 = Shift) are left to the page.
+        listOf(62, 29, 59).forEach { assertNull(ScreenKeysyms.ofKeyCode(it)) }
+    }
+
+    @Test
+    fun modifiersComeInAFixedOrder() {
+        assertArrayEquals(intArrayOf(0xffe1, 0xffe3), ScreenKeysyms.modifiers(4096 or 1))
+        assertArrayEquals(
+            intArrayOf(ScreenKeysyms.SHIFT_L, ScreenKeysyms.CONTROL_L, ScreenKeysyms.ALT_L, ScreenKeysyms.SUPER_L),
+            ScreenKeysyms.modifiers(65536 or 2 or 4096 or 1),
+        )
+        assertArrayEquals(intArrayOf(), ScreenKeysyms.modifiers(0))
+    }
+
+    @Test
+    fun pageScriptsAreExactAndCarryNumbersOnly() {
+        assertEquals("window.personaScreen&&window.personaScreen.setControl(true);", ScreenPageScripts.setControl(true))
+        assertEquals("window.personaScreen&&window.personaScreen.setControl(false);", ScreenPageScripts.setControl(false))
+        assertEquals(
+            "window.personaScreen&&window.personaScreen.focus&&window.personaScreen.focus();",
+            ScreenPageScripts.focus(),
+        )
+        assertEquals(
+            "window.personaScreen&&window.personaScreen.signIn&&window.personaScreen.signIn(null);",
+            ScreenPageScripts.signInWithForm(),
+        )
+        val send = ScreenPageScripts.sendKeys(intArrayOf(0xff1b, 0x61))
+        assertEquals(
+            "window.personaScreen?(window.personaScreen.sendKeys?(window.personaScreen.sendKeys([65307,97]),\"ok\")" +
+                ":\"missing\"):\"loading\"",
+            send,
+        )
+        val press = ScreenPageScripts.pressKey(0x63, intArrayOf(0xffeb))
+        assertEquals(
+            "window.personaScreen?(window.personaScreen.pressKey?(window.personaScreen.pressKey(99,[65515]),\"ok\")" +
+                ":\"missing\"):\"loading\"",
+            press,
+        )
+        // Outside the three fixed result words, only identifiers, digits, brackets and punctuation: no user text.
+        val shape = Regex("""^[A-Za-z.?():,\[\]0-9]+$""")
+        listOf(send, press, ScreenPageScripts.sendKeys(ScreenKeysyms.ofText("\"');alert(1)//", enter = true))).forEach { script ->
+            val stripped = script.replace("\"ok\"", "").replace("\"missing\"", "").replace("\"loading\"", "")
+            assertTrue(script, shape.matches(stripped))
+        }
+        assertTrue(ScreenPageScripts.isMissing("\"missing\""))
+        assertFalse(ScreenPageScripts.isMissing("\"ok\""))
+        assertFalse(ScreenPageScripts.isMissing("\"loading\""))
+        assertFalse(ScreenPageScripts.isMissing(null))
+    }
+
+    @Test
+    fun pageEventsParseStrictlyAndNeverThrow() {
+        mapOf(
+            "checking" to ScreenPhase.Checking,
+            "blocked" to ScreenPhase.Blocked,
+            "connecting" to ScreenPhase.Connecting,
+            "signin" to ScreenPhase.SignIn,
+            "live" to ScreenPhase.Live,
+            "closed" to ScreenPhase.Closed,
+            "later" to ScreenPhase.Unknown,
+        ).forEach { (kind, phase) ->
+            assertEquals(ScreenPageEvent.Phase(phase), ScreenPageEvents.parse("""{"phase":"$kind"}"""))
+        }
+        assertEquals(ScreenPageEvent.CredentialsWanted, ScreenPageEvents.parse("""{"credentials":"wanted"}"""))
+        assertEquals(ScreenPageEvent.Unlock, ScreenPageEvents.parse("""{"credentials":"unlock"}"""))
+        assertEquals(ScreenPageEvent.Forget, ScreenPageEvents.parse("""{"credentials":"forget"}"""))
+        assertEquals(
+            ScreenPageEvent.CredentialsWorked("a", "p"),
+            ScreenPageEvents.parse("""{"credentials":"worked","account":"a","password":"p"}"""),
+        )
+        assertFalse(ScreenPageEvent.CredentialsWorked("a", "secret").toString().contains("secret"))
+        listOf(
+            null, "", " ", "garbage", "[]", "42", "{", """{"phase":7}""", """{"credentials":"worked","account":"a"}""",
+            """{"credentials":"other"}""", """{}""",
+        ).forEach { assertNull(it, ScreenPageEvents.parse(it)) }
+    }
+
+    @Test
+    fun reconnectIsOfferedOnlyWhereThePageStoppedOrNeverSpoke() {
+        val offered = ScreenPhase.entries.filter { it.offersReconnect }.toSet()
+        assertEquals(setOf(ScreenPhase.Closed, ScreenPhase.Blocked, ScreenPhase.Unknown), offered)
+    }
+
+    @Test
+    fun remoteScreenPhaseUpdatesOnlyKnownMachines() {
+        val credentials = RemoteScreenCredentials(hubUrl = "https://hub.example", bearerToken = "t")
+        val explicit = RemoteScreenTarget(machineId = "mac-a", machineName = "Studio A", viewOnly = false)
+        val other = RemoteScreenTarget(machineId = "mac-b", machineName = "Studio B")
+        val state = SpatialUiState(
+            machines = listOf(Machine(id = "mac-a"), Machine(id = "mac-c", name = "Listed")),
+            remoteScreenTargets = mapOf("mac-a" to explicit, "mac-b" to other),
+            remoteScreenCredentials = credentials,
+        )
+        val live = RemoteScreenTargets.withPhase(state, "mac-a", ScreenPhase.Live)
+        assertEquals(explicit.copy(phase = ScreenPhase.Live), live.remoteScreenTargets["mac-a"])
+        assertEquals(other, live.remoteScreenTargets["mac-b"])
+        // A listed machine without an opened target is hydrated, then keeps its phase.
+        val hydrated = RemoteScreenTargets.withPhase(state, "mac-c", ScreenPhase.SignIn)
+        assertEquals(ScreenPhase.SignIn, hydrated.remoteScreenTargetFor("mac-c")?.phase)
+        // A machine this state doesn't know gets nothing.
+        assertEquals(state, RemoteScreenTargets.withPhase(state, "ghost", ScreenPhase.Live))
+        assertEquals(live, RemoteScreenTargets.withPhase(live, "mac-a", ScreenPhase.Live))
+
+        val controller = SpatialAppController()
+        controller.setRemoteScreenPhase("ghost", ScreenPhase.Live)
+        assertTrue(controller.state.value.remoteScreenTargets.isEmpty())
+    }
+
+    @Test
+    fun defaultMachinePrefersScreenSharingThenOnline() {
+        val offline = Machine(id = "off", computer = MachineComputer(screenSharing = true))
+        val linux = Machine(id = "linux", online = true)
+        val mac = Machine(id = "mac", online = true, computer = MachineComputer(screenSharing = true))
+        val macOff = Machine(id = "mac-off", online = true, computer = MachineComputer(screenSharing = false))
+        assertEquals("mac", RemoteScreenTargets.defaultMachine(listOf(offline, linux, macOff, mac))?.id)
+        assertEquals("linux", RemoteScreenTargets.defaultMachine(listOf(offline, linux, macOff))?.id)
+        assertEquals("off", RemoteScreenTargets.defaultMachine(listOf(offline))?.id)
+        assertNull(RemoteScreenTargets.defaultMachine(emptyList()))
     }
 
     // endregion

@@ -11,6 +11,7 @@ import persona.core.contracts.parseTime
 import persona.spacepro.photo.PendingPhoto
 import persona.spacepro.photo.PhotoFailure
 import persona.spacepro.photo.PhotoMessage
+import persona.spacepro.remote.ScreenPhase
 import persona.spacepro.voice.VoiceOrbState
 
 /** Super Rule 3: Assistant and Agents are the only primary home destinations. */
@@ -80,6 +81,8 @@ data class RemoteScreenTarget(
     val systemTrusted: Boolean = false,
     val demoMode: Boolean = false,
     val viewOnly: Boolean = true,
+    /** Where the hub's `/screen` page stands, as the page last said; [ScreenPhase.Unknown] until it says. */
+    val phase: ScreenPhase = ScreenPhase.Unknown,
 )
 
 data class TerminalSnapshot(
