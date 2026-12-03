@@ -213,7 +213,8 @@ try {
     await page.screenshot({ path: `${output}/${name}-card.png` });
     const card = await page.locator(`[data-card="${CARD.id}"]`).innerText();
     assert.ok(!card.includes("op://"), `${name}: no reference on the card`);
-    assert.ok(cardKind === "fill" ? card.includes("login.example.com") : card.includes("REGISTRY_TOKEN"), `${name}: the card's words`);
+    const words = { fill: "login.example.com", app: "Example Sign In" }[cardKind] ?? "REGISTRY_TOKEN";
+    assert.ok(card.includes(words), `${name}: the card's words`);
     if (cardKind === "script" || cardKind === "function") {
       assert.ok(await page.locator(`[data-card="${CARD.id}"] [data-handoff-launcher]`).count(), `${name}: the launcher line`);
     }
