@@ -54,6 +54,30 @@ export interface DesktopIslandState {
   readonly summary: string;
 }
 
+/** A call going on in the page (#21379): who it is with, in the user's language, and whether its microphone is off. */
+export interface DesktopLiveCall {
+  readonly name: string;
+  readonly muted: boolean;
+}
+
+/** A meeting the page records (#21379): its name and whether it is paused. */
+export interface DesktopLiveRecording {
+  readonly name: string;
+  readonly paused: boolean;
+}
+
+/** What the page keeps live and what it can start (#21379, docs/desktop/desktop.md "Calls and meetings"): the shell
+ *  keeps the computer awake while a call or a recording is live, offers their actions in the tray and asks before
+ *  quitting. `offers`: the tray's Call Persona and Start Meeting, while the page can act on them. */
+export interface DesktopLive {
+  readonly call?: DesktopLiveCall;
+  readonly recording?: DesktopLiveRecording;
+  readonly offers: { readonly call: boolean; readonly meeting: boolean };
+}
+
+/** A tray entry the page acts on. */
+export type DesktopLiveAction = "call" | "start-meeting" | "mute" | "unmute" | "hang-up" | "stop-recording";
+
 /** Window frame state for the macOS unified titlebar (#16607). */
 export interface DesktopWindowChrome {
   readonly unifiedTitlebar: boolean;
@@ -115,4 +139,8 @@ export interface DesktopBridge {
   setSurfaceStyle?(style: DesktopSurfaceStyle): void;
   /** Syncs Electron nativeTheme.themeSource with the web theme so macOS vibrancy and window backing match (#16776). */
   setThemeSource?(theme: DesktopThemeSource): void;
+  /** What the page keeps live (#21379); the shell keeps the latest. Absent in shells before it. */
+  setLive?(live: DesktopLive): void;
+  /** The tray entries the user picked, for the page to act on. Absent in shells before it. */
+  onLiveAction?(callback: (action: DesktopLiveAction) => void): () => void;
 }
