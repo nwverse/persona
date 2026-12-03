@@ -77,10 +77,10 @@ describe("the panel's providers", () => {
     expect(provider(p, "codex").isDefault).toBe(false);
     expect(claude.models?.map((m) => m.id)).toEqual(["default", "opus", "sonnet", "gateway/glm-5.3", "vendor/model-x"]);
     // the model settings run sonnet on claude: its Default row says so, and takes their effort as its default
-    expect(claude.models?.[0]).toMatchObject({ name: "跟随 Agents 设置", description: "Sonnet 5.5 · Use the default model", providerDefault: true, defaultEffort: "high", efforts: ["low", "medium", "high"] });
+    expect(claude.models?.[0]).toMatchObject({ name: "跟随 Agents 设置", description: `Sonnet 5.5 · ${t("ui-modelpanel.desc_use_default")}`, providerDefault: true, defaultEffort: "high", efforts: ["low", "medium", "high"] });
     expect(claude.typable).toBe(true);
     // another launcher's Default row names the model its default entry stands for, by the list's own name for it
-    expect(provider(panel({ configured: null }), "claude").models?.[0]).toMatchObject({ name: t("lib-new-agent-panel.follow_launcher"), description: "Opus 5.5 · Use the default model", runs: "Opus 5.5" });
+    expect(provider(panel({ configured: null }), "claude").models?.[0]).toMatchObject({ name: t("lib-new-agent-panel.follow_launcher"), description: `Opus 5.5 · ${t("ui-modelpanel.desc_use_default")}`, runs: "Opus 5.5" });
   });
 
   it("a launcher whose own settings fix a model: its Default row and the pill name that model, never the default entry", () => {
@@ -100,6 +100,17 @@ describe("the panel's providers", () => {
     ]);
     expect(provider(p, "gw").defaultModel).toBe("Opus");
     expect(newAgentPill({ launchers: [gw], runs: "gw", list: { list: fixedList }, choice: none, configured: null, fallback: "" }).model).toBe("Opus");
+  });
+
+  it("a model's reference price goes with its row; the Default row stands for no model of its own and has none", () => {
+    const price = { input: 4, output: 20, cache_read: 0.2 };
+    const priced: LauncherModels = { ...claudeList, models: claudeList.models.map((m) => (m.id === "opus" || m.id === "default" ? { ...m, price } : m)) };
+    const p = panel({ listOf: (name) => (name === "claude" ? { list: priced } : listOf(name)) });
+    const models = provider(p, "claude").models!;
+    expect(models.find((m) => m.id === "opus")?.price).toEqual(price);
+    expect(models.find((m) => m.id === "sonnet")?.price).toBeUndefined();
+    expect(models[0].providerDefault).toBe(true);
+    expect(models[0].price).toBeUndefined();
   });
 
   it("a launcher that failed its check here is listed, its rows off with why and a fix to show (#1643)", () => {

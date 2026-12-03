@@ -19,7 +19,13 @@ import (
 func (s *Service) nonOwnerCardTarget(ctx context.Context, machine, sessionID string) (target string, standalone bool) {
 	cfg := s.settings(ctx)
 	if machine != "" && sessionID != "" && s.ensureTodosLoaded(ctx) == nil {
-		t, found := s.todoOfSession(ctx, s.canonical(machine), sessionID)
+		canon := s.canonical(machine)
+		t, found := s.todoOfSession(ctx, canon, sessionID)
+		if !found {
+			if c, ok := s.session(ctx, canon, sessionID); ok {
+				t, found = s.dedicatedTaskWorkspaceTodo(ctx, machine, c.Cwd)
+			}
+		}
 		standalone = !found
 		if found && t.Supervision != nil {
 			switch t.Supervision.state(t) {
@@ -102,6 +108,9 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 	if s.ownerKeepsAgentCard(context.Background(), ix) {
 		return false // the owner answers their Agents' cards themselves (ask_owner.go); private cards kept their boundary above
 	}
+	if ownerAuthLinkQuestion(ix) {
+		return false // external login / OAuth / SSO authorization links go straight to the owner; private cards kept their boundary above
+	}
 	if !s.internalCard(ix) {
 		return false
 	}
@@ -141,19 +150,19 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 	}
 	to, home := s.internalReviewer(ctx, ix)
 	if to == "" || home == "" || to == ix.SessionID {
-		// Legacy node questions outside the five manager-owned sources keep
-		// their manual-session fallback when Assistant has not been configured.
-		if src == cardAgentQuestion && ix.ToolName != "ask_user" && (to == "" || to != ix.SessionID) {
+		if managerOwnedQuestion(ix) {
 			return false
 		}
-		s.workEvent(ix.MachineID, ix.SessionID, "ask_internal_unavailable", map[string]any{"id": ix.ID, "source": src})
-		_ = s.resolveRemembered(ix.ID, proto.Resolution{Dismiss: true, Reason: "internal_reviewer_unavailable"}, false)
-		return true
+		return s.closeUnavailableInternalReviewer(ix, src, to, home)
 	}
 	_, standalone := s.nonOwnerCardTarget(ctx, ix.MachineID, ix.SessionID)
 	todo := ""
 	if !cfg.supervisorConversation(ix.SessionID) {
-		if t, found := s.taskOf(ctx, s.canonical(ix.MachineID), ix.SessionID); found && t.Supervision != nil {
+		t, found := s.taskOf(ctx, s.canonical(ix.MachineID), ix.SessionID)
+		if !found {
+			t, found = s.dedicatedTaskWorkspaceCard(ctx, ix)
+		}
+		if found && t.Supervision != nil {
 			if state := t.Supervision.state(t); state != reviewAccepted && state != reviewCancelled {
 				todo = t.ID
 			}
@@ -220,6 +229,69 @@ func (s *Service) handNonOwnerCard(ix proto.Interaction) bool {
 		"id":     ix.ID,
 	})
 	return true
+}
+
+// closeUnavailableInternalReviewer fails closed when no reviewer exists or the only candidate is the card's own
+// conversation. The explicit owner-started and interactive checks above must run first, so a self target here is a
+// routing loop rather than a designed owner approval.
+func (s *Service) closeUnavailableInternalReviewer(ix proto.Interaction, src, to, home string) bool {
+	reason := ""
+	switch {
+	case to != "" && to == ix.SessionID:
+		reason = "reviewer_self"
+	case to == "" || home == "":
+		reason = "reviewer_unavailable"
+	default:
+		return false
+	}
+	if src == cardAgentQuestion && ix.ToolName != "ask_user" {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		if !s.internalAgentReviewExpected(ctx, ix) {
+			return false
+		}
+		return s.holdUnroutedInternalAgentCard(ix, reason)
+	}
+	s.workEvent(ix.MachineID, ix.SessionID, "ask_internal_unavailable", map[string]any{"id": ix.ID, "source": src, "reason": reason})
+	_ = s.resolveRemembered(ix.ID, proto.Resolution{Dismiss: true, Reason: "internal_reviewer_unavailable"}, false)
+	return true
+}
+
+// internalAgentReviewExpected reports whether this card belongs to an Assistant installation or an open supervised
+// task. Raw node UI before Assistant setup and purely manual work machines retain their established owner fallback.
+func (s *Service) internalAgentReviewExpected(ctx context.Context, ix proto.Interaction) bool {
+	cfg := s.settings(ctx)
+	if cfg.Main != "" || cfg.BackgroundSupervisor != "" || len(cfg.Leaders) > 0 {
+		return true
+	}
+	return s.openTaskSupervises(ctx, ix.MachineID, ix.SessionID)
+}
+
+// managerOwnedQuestion identifies question cards created by the manager's own work, review and tool-loop state
+// machines. They keep their existing owner-facing lifecycle even when Assistant has no reviewer configured.
+func managerOwnedQuestion(ix proto.Interaction) bool {
+	if ix.Kind != proto.IxQuestion {
+		return false
+	}
+	return ix.ToolName == workCardTool || ix.ToolName == sessionReviewTool || ix.ToolName == toolLoopCardTool
+}
+
+// unroutedInternalAgentCard reports whether ix is a non-six-class Agent card that must not fall back to an owner push
+// after its supervisor route is unavailable. Six-class plans reuse the same owner-only checks as other decision cards.
+func (s *Service) unroutedInternalAgentCard(ix proto.Interaction) bool {
+	if managerOwnedQuestion(ix) {
+		return false
+	}
+	source := s.inputCardSource(ix, false)
+	switch source {
+	case cardAgentPermission, cardAgentQuestion:
+		return s.internalCard(ix)
+	case cardAgentPlan:
+		return !secretOrForm(ix) && !ix.Private && !ix.OutwardWrite && !ix.DecisionClass.Valid() &&
+			!ix.OwnerProposal && ix.ApprovalBatchID == "" && userApproval(ix) == ""
+	default:
+		return false
+	}
 }
 
 // showInteractiveOwnerPermission puts an owner-present interactive Assistant conversation's ordinary

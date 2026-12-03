@@ -47,6 +47,12 @@ func drainingNow(s *Service, id string) bool {
 	return s.relays.draining[id]
 }
 
+func drainFinished(s *Service, id string) bool {
+	s.relays.mu.Lock()
+	defer s.relays.mu.Unlock()
+	return !s.relays.draining[id] && s.relays.drainActive[id] == 0
+}
+
 // Every try of a queued message goes under one once_id (the node sends an id once), and no client_msg_id; another message
 // has its own id.
 func TestRelayTriesShareOneMessageID(t *testing.T) {
@@ -391,7 +397,7 @@ func TestRelayInDoubtLooksAgainBeforeSendingAgain(t *testing.T) {
 func drainRelayTest(t *testing.T, s *Service, c proto.Session) {
 	t.Helper()
 	s.drainRelays(c.MachineID, []proto.Session{c})
-	waitFor(t, "the relay drain", func() bool { return !drainingNow(s, c.SessionID) })
+	waitFor(t, "the relay drain", func() bool { return drainFinished(s, c.SessionID) })
 }
 
 func stopRelayTimer(s *Service, to string) {

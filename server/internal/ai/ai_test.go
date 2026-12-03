@@ -70,7 +70,7 @@ func TestJSONRequestPreservesDisableThinkingAndBoundOutputAcrossRetry(t *testing
 			})
 		}))
 		defer srv.Close()
-		c := New(Config{BaseURL: srv.URL, APIKey: "k", Model: "m", ReasoningEffort: "high"})
+		c := New(Config{BaseURL: srv.URL, APIKey: "k", Model: "claude-haiku-5-5", ReasoningEffort: "high"})
 		var out struct{ Goal string }
 		err := c.JSONRequest(context.Background(), Request{
 			System:          "sys",
@@ -195,7 +195,7 @@ func TestMessagesAPIWithThinkingDisabled(t *testing.T) {
 	defer srv.Close()
 	keyFile := filepath.Join(t.TempDir(), "key")
 	_ = os.WriteFile(keyFile, []byte("k\n"), 0o600)
-	c := New(Config{BaseURL: srv.URL, APIKeyFile: keyFile, Model: "m", ReasoningEffort: "off"})
+	c := New(Config{BaseURL: srv.URL, APIKeyFile: keyFile, Model: "claude-haiku-5-5", ReasoningEffort: "off"})
 	text, err := c.Complete(context.Background(), "sys", "user", 16)
 	if err != nil || text != "ok" {
 		t.Fatalf("Complete = %q, %v", text, err)

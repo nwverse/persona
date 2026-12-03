@@ -233,14 +233,12 @@ func (e *edge) switchTo(r switchReq) error {
 		return e.ctx.Err()
 	}
 	green.send(Msg{T: MsgActivate})
-	activateWait := e.o.ActivateWait
-	if m.Controlled {
-		activateWait = max(activateWait, ControlledActivateWait)
-	}
-	if err := e.await(green, MsgReady, activateWait); err != nil {
-		e.kill(green)
+	if err := e.awaitActivation(green, m.Controlled); err != nil {
 		if e.ctx.Err() != nil {
 			return e.ctx.Err()
+		}
+		if errors.Is(err, errUpdateRecovery) {
+			return err
 		}
 		back := m.Prev
 		if m.Kind == KindUpdate && e.o.RestoreUpdate != nil {
@@ -305,6 +303,10 @@ func (e *edge) unconfirmed() error {
 	}
 	binary, ok, err := e.o.RestoreUpdate(build, nil)
 	if err != nil {
+		if p := e.current(); errors.Is(err, ErrUpdateCommitted) && build != 0 && p != nil && p.hello.Build == build && p.alive() {
+			e.logf("hub edge: build %d committed; keeping slot %s serving while it confirms", build, p.name)
+			return nil
+		}
 		e.logf("hub edge: restoration failed; recovery retained: %v", err)
 		return fmt.Errorf("%w: %w", errUpdateRecovery, err)
 	}
