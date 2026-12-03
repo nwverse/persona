@@ -1,4 +1,5 @@
-import type { WorkInspectionStep, TranscriptItem } from '../core/Domain';
+import type { WorkInspectionStep } from '../core/Domain';
+import { workExportText } from '../core/WorkPresentation';
 import { common } from '@kit.AbilityKit';
 import { uniformTypeDescriptor } from '@kit.ArkData';
 import { util } from '@kit.ArkTS';
@@ -112,11 +113,7 @@ export struct ChatExportSheet {
   private workText(step: WorkInspectionStep): string {
     if (step.kind === 'narration') return step.item.text || '';
     if (step.kind === 'fold') return tr('work_summary') + ' · ' + (step.toolCount + step.thoughtCount);
-    const use = Wire.record(JSON.parse(JSON.stringify(step.use)) as Object);
-    const name = Wire.text(use, 'tool', Wire.text(use, 'name', tr('work_summary')));
-    const input = Wire.object(use, 'input');
-    return [name, Object.keys(input).length ? JSON.stringify(input, null, 2) : step.use.text || '',
-      step.results.map((item: TranscriptItem) => item.text || '').join('\n')].filter((value: string) => !!value).join('\n');
+    return workExportText(step.use, step.results, tr('work_summary'));
   }
 
   @Computed get exportInputs(): ChatExportMessageInput[] {
