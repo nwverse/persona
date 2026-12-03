@@ -8,5 +8,6 @@
   "too_many": "ソースは最大 {n} 件です",
   "not_found": "そのソースはありません",
   "busy": "前回のテストがまだ終わっていません。しばらくしてからもう一度お試しください",
-  "invalid_providers": "非表示にするプロバイダーは codex や claude のような名前にしてください（最大 16 件）"
+  "invalid_providers": "非表示にするプロバイダーは codex や claude のような名前にしてください（最大 16 件）",
+  "invalid_models": "非表示にするモデルグループは「プロバイダー:モデル」の形で書いてください（例: antigravity:Gemini Models。最大 {n} 件、モデル名は 64 文字まで）"
 }

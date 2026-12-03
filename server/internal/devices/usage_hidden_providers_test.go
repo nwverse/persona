@@ -141,14 +141,14 @@ func TestAdminUsageHiddenProviders(t *testing.T) {
 // The answer names the hidden providers (#13179) and is unchanged when nothing is hidden.
 func TestUsageWindowsAnswerHiddenProviders(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0)
-	plain := usageWindowsAnswer(nil, nil, now)
+	plain := usageWindowsAnswer(nil, nil, nil, now)
 	if _, ok := plain["hidden_providers"]; ok {
 		t.Fatalf("nothing hidden must not add the field: %v", plain)
 	}
 	if acc, _ := plain["accounts"].([]proto.UsageAccount); acc == nil {
 		t.Fatalf("accounts must be an empty list, not null: %v", plain)
 	}
-	got := usageWindowsAnswer(nil, []string{"claude", "codex"}, now)
+	got := usageWindowsAnswer(nil, []string{"claude", "codex"}, nil, now)
 	if h, _ := got["hidden_providers"].([]string); len(h) != 2 || h[0] != "claude" || h[1] != "codex" {
 		t.Fatalf("hidden_providers = %v", got["hidden_providers"])
 	}

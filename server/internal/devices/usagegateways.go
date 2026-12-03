@@ -48,6 +48,9 @@ type UsageConfig struct {
 	// HiddenProviders are providers ("codex", "claude"…) the usage bars leave out (#11753). Display only: nodes and
 	// gateways are still read and the scheduler's capacity view still counts them.
 	HiddenProviders []string `json:"hidden_providers,omitempty"`
+	// HiddenModels are single model groups the usage bars leave out, each "<provider>:<model>" such as
+	// "antigravity:Claude and GPT models" (usage_hidden_models.go). Display only, as HiddenProviders.
+	HiddenModels []string `json:"hidden_models,omitempty"`
 }
 
 // UsageSourceConfig is one gateway.
@@ -175,6 +178,7 @@ func (g *usageGateways) setConfig(cfg UsageConfig) {
 func (g *usageGateways) setLocked(cfg UsageConfig) {
 	cfg.Sources = slices.Clone(cfg.Sources)
 	cfg.HiddenProviders = canonicalHiddenUsageProviders(cfg.HiddenProviders)
+	cfg.HiddenModels = canonicalHiddenUsageModels(cfg.HiddenModels)
 	g.cfg = cfg
 	g.pruneLocked()
 }
@@ -215,6 +219,7 @@ func (g *usageGateways) config() UsageConfig {
 	c := g.cfg
 	c.Sources = slices.Clone(c.Sources)
 	c.HiddenProviders = slices.Clone(c.HiddenProviders)
+	c.HiddenModels = slices.Clone(c.HiddenModels)
 	return c
 }
 

@@ -1374,15 +1374,17 @@ func usageRowID(provider, key string) string {
 func (d *Devices) usageWindowRoutes(api *http.ServeMux) {
 	api.HandleFunc("GET /api/v1/usage/windows", func(w http.ResponseWriter, r *http.Request) {
 		now := time.Now()
-		hidden := d.usageGW.config().HiddenProviders
-		writeJSON(w, usageWindowsAnswer(hideUsageProviders(d.usageWin.read(r.Context(), d.usageSources(), now), hidden), hidden, now))
+		cfg := d.usageGW.config()
+		hidden := cfg.HiddenProviders
+		writeJSON(w, usageWindowsAnswer(hideUsageProviders(d.usageWin.read(r.Context(), d.usageSources(), now), hidden), hidden, cfg.HiddenModels, now))
 	})
 	api.HandleFunc(devicewire.UsageDetailsRoute, func(w http.ResponseWriter, r *http.Request) {
 		now := time.Now()
-		hidden := d.usageGW.config().HiddenProviders
+		cfg := d.usageGW.config()
+		hidden := cfg.HiddenProviders
 		w.Header().Set("Cache-Control", "private, no-store")
 		shown := hideUsageProviders(d.usageWin.read(r.Context(), d.usageSources(), now), hidden)
-		writeJSON(w, usageWindowsAnswer(usageAccountDetails(shown), hidden, now))
+		writeJSON(w, usageWindowsAnswer(usageAccountDetails(shown), hidden, cfg.HiddenModels, now))
 	})
 	api.HandleFunc(devicewire.UsageRefreshRoute, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "private, no-store")
@@ -1392,10 +1394,11 @@ func (d *Devices) usageWindowRoutes(api *http.ServeMux) {
 			return
 		}
 		now := time.Now()
-		hidden := d.usageGW.config().HiddenProviders
+		cfg := d.usageGW.config()
+		hidden := cfg.HiddenProviders
 		shown := hideUsageProviders(accounts, hidden)
-		out := usageWindowsAnswer(shown, hidden, now)
-		out["details"] = usageWindowsAnswer(usageAccountDetails(shown), hidden, now)["accounts"]
+		out := usageWindowsAnswer(shown, hidden, cfg.HiddenModels, now)
+		out["details"] = usageWindowsAnswer(usageAccountDetails(shown), hidden, cfg.HiddenModels, now)["accounts"]
 		writeJSON(w, out)
 	})
 }
@@ -1422,13 +1425,15 @@ func usageDetailsEmail(a proto.UsageAccount) string {
 
 // usageWindowsAnswer is the body of GET /api/v1/usage/windows. hidden_providers (#13179) names the providers the owner
 // left out of the bars, so a client does not list them some other way (the web's "not connected" rows); it is left
-// out when nothing is hidden, so the answer is what it was before.
-func usageWindowsAnswer(accounts []proto.UsageAccount, hidden []string, now time.Time) map[string]any {
+// out when nothing is hidden, so the answer is what it was before. hiddenModels (usage.hidden_models) are dropped after
+// the Antigravity rows are reconciled, so the pairing of a computer's and a gateway's rows still sees every window.
+func usageWindowsAnswer(accounts []proto.UsageAccount, hidden, hiddenModels []string, now time.Time) map[string]any {
 	if accounts == nil {
 		accounts = []proto.UsageAccount{}
 	}
 	// can_refresh announces Refresh now (POST /api/v1/usage/windows/refresh): a manager from before it says nothing.
-	out := map[string]any{"accounts": reconcileAntigravityUsage(accounts, now), "checked_at": now.UTC(), "can_refresh": true}
+	shown := hideUsageModels(reconcileAntigravityUsage(accounts, now), hiddenModels)
+	out := map[string]any{"accounts": shown, "checked_at": now.UTC(), "can_refresh": true}
 	if len(hidden) > 0 {
 		out["hidden_providers"] = hidden
 	}

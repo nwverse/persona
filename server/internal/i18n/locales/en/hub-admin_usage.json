@@ -8,5 +8,6 @@
   "too_many": "At most {n} sources",
   "not_found": "No such source",
   "busy": "The previous test is still running, try again shortly",
-  "invalid_providers": "The providers to hide must be names such as codex or claude (at most 16)"
+  "invalid_providers": "The providers to hide must be names such as codex or claude (at most 16)",
+  "invalid_models": "Each model group to hide is written provider:model, such as antigravity:Gemini Models (at most {n}, a model at most 64 characters)"
 }

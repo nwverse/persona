@@ -88,7 +88,7 @@ func TestUsageWindowsReconcilesAntigravitySources(t *testing.T) {
 		Sources: []string{"External"}, SampledAt: now, Windows: []proto.UsageWindow{uw("5h", 300, 0, five), uw("7d", 10080, 0, week)}}
 	codex := proto.UsageAccount{Provider: "codex", Name: "Codex Pro", SampledAt: now, Windows: []proto.UsageWindow{uw("7d", 10080, 23, week)}}
 	merged := mergeUsageAccounts([]proto.UsageAccount{node, gemini, claude, codex}, now)
-	got := usageWindowsAnswer(merged, nil, now)["accounts"].([]proto.UsageAccount)
+	got := usageWindowsAnswer(merged, nil, nil, now)["accounts"].([]proto.UsageAccount)
 	if len(got) != 3 || got[0].Name != "Codex Pro" || got[1].Name != gemini.Name || got[2].Name != claude.Name {
 		t.Fatalf("want Codex and two distinct external Antigravity quota groups: %+v", got)
 	}
@@ -123,7 +123,7 @@ func TestUsageWindowsKeepsDistinctAntigravityWindows(t *testing.T) {
 	remote := proto.UsageAccount{Provider: "antigravity", Name: "Antigravity · Gemini", Ref: "source:gemini",
 		Sources: []string{"External"}, SampledAt: now, Windows: []proto.UsageWindow{uw("7d", 10080, 39, week)}}
 	answer := func(accounts ...proto.UsageAccount) []proto.UsageAccount {
-		return usageWindowsAnswer(mergeUsageAccounts(accounts, now), nil, now)["accounts"].([]proto.UsageAccount)
+		return usageWindowsAnswer(mergeUsageAccounts(accounts, now), nil, nil, now)["accounts"].([]proto.UsageAccount)
 	}
 	got := answer(local, remote)
 	if len(got) != 2 || mostUsed(got[0]) != 39 || len(got[1].Windows) != 1 || got[1].Windows[0].Model != claude.Model {
@@ -199,7 +199,7 @@ func TestAntigravityGenericIdleSibling(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got := usageWindowsAnswer(cache, nil, now)["accounts"].([]proto.UsageAccount)
+			got := usageWindowsAnswer(cache, nil, nil, now)["accounts"].([]proto.UsageAccount)
 			after, err := json.Marshal(cache)
 			if err != nil || string(before) != string(after) {
 				t.Fatalf("display changed poll cache: %s -> %s (%v)", before, after, err)
@@ -264,7 +264,7 @@ func TestAntigravitySiblingCollisions(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			answer := func(in []proto.UsageAccount) []proto.UsageAccount {
-				return usageWindowsAnswer(mergeUsageAccounts(in, now), nil, now)["accounts"].([]proto.UsageAccount)
+				return usageWindowsAnswer(mergeUsageAccounts(in, now), nil, nil, now)["accounts"].([]proto.UsageAccount)
 			}
 			got := answer(tc.in)
 			if len(got) != len(tc.in) {
@@ -876,7 +876,7 @@ func TestMergeUsageAccountsKeepsDistinctModelOnlyAccountsApart(t *testing.T) {
 		Windows: []proto.UsageWindow{mw(100, week, "Claude and GPT models"), mw(35, week, "Gemini Models")}}
 	extGemini := proto.UsageAccount{Provider: "antigravity", Name: "Antigravity · Gemini", Pass: true, Origin: "ext#0", Sources: []string{"External"}, SampledAt: now.Add(-time.Minute),
 		Windows: []proto.UsageWindow{uw("7d", 10080, 32, week)}}
-	reconciled := usageWindowsAnswer(mergeUsageAccounts([]proto.UsageAccount{nodeA, nodeB, extGemini}, now), nil, now)["accounts"].([]proto.UsageAccount)
+	reconciled := usageWindowsAnswer(mergeUsageAccounts([]proto.UsageAccount{nodeA, nodeB, extGemini}, now), nil, nil, now)["accounts"].([]proto.UsageAccount)
 	if len(reconciled) != 2 {
 		t.Fatalf("expected 1 external Gemini row + 1 merged local Claude/GPT row, got %d: %+v", len(reconciled), reconciled)
 	}
@@ -1417,7 +1417,7 @@ func TestMergeUsageAccountsDeduplicatesLocalIntoPassExtension(t *testing.T) {
 			}}}, nil
 		}}
 		polled := hub.poll(context.Background(), []usageSource{node}, now)
-		got := usageWindowsAnswer(polled, nil, now)["accounts"].([]proto.UsageAccount)
+		got := usageWindowsAnswer(polled, nil, nil, now)["accounts"].([]proto.UsageAccount)
 		if len(got) != 1 || got[0].Name != "Work Codex" || got[0].Stale || !got[0].Local ||
 			!slices.Equal(got[0].Machines, []string{"Workstation"}) || !slices.Equal(got[0].Sources, []string{"Extension"}) {
 			t.Fatalf("expected 1 merged live account from poll+answer, got %+v", got)

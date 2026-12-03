@@ -53,6 +53,8 @@ type adminUsageView struct {
 	// two, what the bars last showed and what is hidden already (#11753).
 	HiddenProviders []string `json:"hidden_providers"`
 	Providers       []string `json:"providers"`
+	// HiddenModels are the model groups left out of the usage bars, "<provider>:<model>" (usage_hidden_models.go).
+	HiddenModels []string `json:"hidden_models"`
 }
 
 // usageConfigNow is manager.json's usage as it is on disk now; the running config follows it (a hand edit is taken up the
@@ -82,13 +84,14 @@ func (d *Devices) diskUsage() (UsageConfig, error) {
 		return cfg.Usage, err
 	}
 	cfg.Usage.HiddenProviders = canonicalHiddenUsageProviders(cfg.Usage.HiddenProviders)
+	cfg.Usage.HiddenModels = canonicalHiddenUsageModels(cfg.Usage.HiddenModels)
 	return cfg.Usage, nil
 }
 
 func (d *Devices) adminUsageView() adminUsageView {
 	cfg := d.usageConfigNow()
 	v := adminUsageView{Enabled: cfg.on(), PollMinutes: int(cfg.interval() / time.Minute), Sources: []adminUsageSource{}, Limit: usageSourcesMost,
-		HiddenProviders: append([]string{}, cfg.HiddenProviders...)}
+		HiddenProviders: append([]string{}, cfg.HiddenProviders...), HiddenModels: append([]string{}, cfg.HiddenModels...)}
 	v.Providers = uniqueSorted(append(append([]string{"claude", "codex"}, cfg.HiddenProviders...), d.usageWin.providers()...))
 	for _, s := range cfg.Sources {
 		v.Sources = append(v.Sources, adminUsageSource{ID: s.ID, Name: s.Name, Type: s.Type, URL: s.URL, Extension: s.Extension, Launcher: s.Launcher, HasKey: s.Key != "", Enabled: s.on(), Status: d.usageGW.status(s.ID)})
@@ -277,6 +280,7 @@ func (d *Devices) adminUsageRoutes(mux *http.ServeMux) {
 			Enabled         *bool     `json:"enabled"`
 			PollMinutes     *int      `json:"poll_minutes"`
 			HiddenProviders *[]string `json:"hidden_providers"`
+			HiddenModels    *[]string `json:"hidden_models"`
 		}
 		if !readAdminJSON(w, r, &in) {
 			return
@@ -293,11 +297,26 @@ func (d *Devices) adminUsageRoutes(mux *http.ServeMux) {
 				return
 			}
 		}
+		var hiddenModels []string
+		if in.HiddenModels != nil {
+			var ok bool
+			if hiddenModels, ok = cleanHiddenModels(*in.HiddenModels); !ok {
+				writeErrCode(w, http.StatusBadRequest, "invalid_models", i18n.Err("hub-admin_usage.invalid_models", i18n.Args{"n": hiddenModelsMost}))
+				return
+			}
+		}
 		err := d.editUsage(func(u *managerconf.Object, list []json.RawMessage) (*managerconf.Object, []json.RawMessage, error) {
 			if in.HiddenProviders != nil {
 				if len(hidden) == 0 {
 					u.Del("hidden_providers")
 				} else if err := u.Set("hidden_providers", hidden); err != nil {
+					return u, list, err
+				}
+			}
+			if in.HiddenModels != nil {
+				if len(hiddenModels) == 0 {
+					u.Del("hidden_models")
+				} else if err := u.Set("hidden_models", hiddenModels); err != nil {
 					return u, list, err
 				}
 			}
