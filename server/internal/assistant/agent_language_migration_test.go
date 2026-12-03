@@ -190,9 +190,10 @@ func TestGoldenAgentLanguageAnswersAndCloseout(t *testing.T) {
 			t.Run(locale+map[bool]string{false: "/owner", true: "/assistant"}[delegated], func(t *testing.T) {
 				s, f := workService(t)
 				setAgentLanguage(f, locale)
-				f.triage = `{"phase":"blocked","on":"user","line":"Choose","questions":[{"question":"用哪个方案？","header":"Choice","options":[{"label":"用 D4"},{"label":"用 D2"}]}]}`
 				f.setSessions("box", stopped("s1", "用哪个方案？"))
-				triage(t, s, "s1")
+				q := choice("用哪个方案？", "用 D4", "用 D2")
+				q.Header = "Choice"
+				ruleCard(t, s, "s1", "Choose", q)
 				cards := s.workCards()
 				if len(cards) != 1 {
 					t.Fatalf("cards: %+v", cards)
