@@ -69,16 +69,6 @@ func resolvePoolSessionTimeouts(role PoolRole, cfg *openConfig) PoolSessionTimeo
 		return PoolSessionTimeouts{}
 	}
 	out := defaultPoolSessionTimeouts(role)
-	if cfg != nil && (cfg.sessionTimeoutsSet || cfg.statementTimeoutSet) {
-		if cfg.sessionTimeoutsSet {
-			out.IdleInTx = cfg.sessionTimeouts.IdleInTx
-			out.LockTimeout = cfg.sessionTimeouts.LockTimeout
-		}
-		if cfg.statementTimeoutSet {
-			out.Statement = cfg.sessionTimeouts.Statement
-		}
-		return out
-	}
 	if d, ok := parsePGTimeoutEnv("PERSONA_DB_STATEMENT_TIMEOUT"); ok {
 		out.Statement = d
 	}
@@ -98,6 +88,15 @@ func resolvePoolSessionTimeouts(role PoolRole, cfg *openConfig) PoolSessionTimeo
 		}
 		if d, ok := parsePGTimeoutEnv("PERSONA_DB_LOCK_TIMEOUT" + suffix); ok {
 			out.LockTimeout = d
+		}
+	}
+	if cfg != nil {
+		if cfg.sessionTimeoutsSet {
+			out.IdleInTx = cfg.sessionTimeouts.IdleInTx
+			out.LockTimeout = cfg.sessionTimeouts.LockTimeout
+		}
+		if cfg.statementTimeoutSet {
+			out.Statement = cfg.sessionTimeouts.Statement
 		}
 	}
 	return out
@@ -135,7 +134,8 @@ func applySessionTimeouts(params map[string]string, role PoolRole, cfg *openConf
 }
 
 // WithSessionTimeouts overrides Postgres idle_in_transaction_session_timeout and lock_timeout for
-// all pools opened by this DB (0 disables the respective timeout).
+// all pools opened by this DB (0 disables the respective timeout). It leaves statement_timeout
+// overrides and its role defaults unchanged.
 func WithSessionTimeouts(idleInTx, lockTimeout time.Duration) OpenOption {
 	return func(c *openConfig) {
 		c.sessionTimeoutsSet = true
