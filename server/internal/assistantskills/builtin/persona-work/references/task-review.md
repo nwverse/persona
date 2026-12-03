@@ -29,6 +29,11 @@ be loaded with every request. Read the section for the verdict you are about to 
 ## `needs_user`
 
 - `headline` (preferred, up to 120 characters): the concise core question for the first screen. `reason` is its legacy alias; more than 120 characters splits into a collapsed panel. Put long rationale or metrics in `evidence_detail` (up to 2000 characters, shown collapsed).
+- `visual_evidence` (optional, `needs_user` only, shown inside the collapsed panel without pushing action buttons off the mobile first screen):
+  - `screenshots` (up to 4): `{label?, caption?, img_key?, path?, machine_id?, preview_url?}` — at least one of `img_key` (pre-uploaded Feishu key), `path` (PNG/JPEG/WebP/GIF `<= 5 MiB`, canonical absolute path strictly inside a task-bound agent's non-root `Cwd` or configured artifact root; no `~` or `..`), or `preview_url` (`http`/`https`). Upload or file errors degrade gracefully to `preview_url` or a note without blocking card delivery; privacy-blocked tasks never upload screenshots.
+  - `metrics` (up to 8): `{metric, before?, after?, delta?, status?}` (`before` or `after` required; `status`: `improved`, `regressed`, `unchanged`, `pass`, `fail`, `warn`).
+  - `links` (up to 4): `{label?, url, kind?}` (`http`/`https` only; `kind`: `preview`, `recording`, `report`, `dashboard`, `diff`).
+  - Decisions carrying `visual_evidence` require individual inspection (excluded from batch auto-collapse and marked `risk=open`).
 - Required: `recommend` (the recommended option's label, listed first; the owner's OK sends it to the Agent), `why_owner`, `options` (2–4, recommended first) and `cost_of_waiting` (up to 80 characters).
 - `why_owner`: `irreversible` (delete, production, spending), `visible_to_others` (external message, comment or review), `priority` (whether or in which order), `acceptance` (visual check), `only_owner_knows` (a private fact). Anything else you decide yourself.
 - Each option has a short `label` and `leads_to` (up to 80 characters, only what differs; no repeated boilerplate). An optional `follow_up_message` is a one-shot bot send to an `oc_` group (`channel: larkcli`, `identity: bot`, `target`, `text`), pre-approved when the owner picks that option.

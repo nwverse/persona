@@ -24,6 +24,13 @@ func enableCoreTaskReads(t *testing.T, s *Service) {
 
 func TestCoreTaskReadsShareTheTodoLedger(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, _ *db.DB) {
+		clock := newFakeClock()
+		e.s.tpush.mu.Lock()
+		e.s.tpush.after = clock.After
+		e.s.tpush.mu.Unlock()
+		e.s.tview.mu.Lock()
+		e.s.tview.after = clock.After
+		e.s.tview.mu.Unlock()
 		old := e.create("Old finished task")
 		oldPath := "/api/v1/todos/" + old.ID
 		e.must(http.MethodPatch, oldPath, `{"done":true}`)
@@ -37,6 +44,9 @@ func TestCoreTaskReadsShareTheTodoLedger(t *testing.T) {
 		var oldList todosList
 		if err := json.Unmarshal(legacyList.Body.Bytes(), &oldList); err != nil || oldList.Board == nil {
 			t.Fatalf("legacy list did not carry its board: %v", err)
+		}
+		if legacyList.Header().Get(assistantwire.TodoRevisionHeader) == "" {
+			t.Fatal("legacy list did not carry its revision header")
 		}
 		w := e.must(http.MethodGet, listPath, "")
 		var keys map[string]json.RawMessage
