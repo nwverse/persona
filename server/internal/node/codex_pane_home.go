@@ -114,6 +114,9 @@ func (p *codexPaneReads) retain(panes []host.Agent) {
 // across nodes, supersede an expired pending read after a bounded cooldown, and never
 // reuse another pane identity's result after a timeout.
 func (n *Node) codexPaneIdentity(a host.Agent, bound string, waiting bool, taken map[string]host.Agent, deadline time.Time) (codexPaneMatch, bool) {
+	if id := n.codexHookPane(a); id != "" {
+		return codexPaneMatch{id: id, named: id}, true
+	}
 	q := codexPaneQuery{reported: a.SessionID(), bound: bound, title: a.Title, waiting: waiting}
 	q.home, q.verified = n.codexPaneOwner(a, q.reported, bound)
 	if q.home == "" {
