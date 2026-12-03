@@ -110,33 +110,29 @@ object RfbProtocol {
         }.getOrDefault(false)
     }
 
-    /** Formats a URL's `"host:port"` origin key matching `HubPairingClient.systemTrustedOrigin`. */
+    /** Formats a URL's `"host:port"` origin key matching `HubPairingClient.systemTrustedOrigin`, canonicalizing IPv6 literals. */
     fun originKey(rawUrl: String): String? {
         val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return null
-        val host = uri.host?.lowercase()?.takeIf(String::isNotBlank) ?: return null
+        val rawHost = uri.host?.lowercase()?.takeIf(String::isNotBlank) ?: return null
         val port = when {
             uri.port > 0 -> uri.port
             uri.scheme.equals("https", ignoreCase = true) -> 443
             uri.scheme.equals("http", ignoreCase = true) -> 80
             else -> return null
         }
-        val bracketed = if (host.contains(':') && !host.startsWith('[')) "[$host]" else host
-        return "$bracketed:$port"
+        val bare = rawHost.trim('[', ']')
+        val canonicalHost = if (bare.contains(':')) {
+            val v6 = PairingInputParser.parseIpv6Bytes(bare) ?: return null
+            "[${PairingInputParser.canonicalizeIpv6(v6)}]"
+        } else {
+            bare
+        }
+        return "$canonicalHost:$port"
     }
 
-    /**
-     * Allows HTTPS origins and private/loopback LAN/Tailscale HTTP origins only; rejects cleartext
-     * public HTTP URLs before a WebView can transmit authenticated `#token=` fragments.
-     */
     fun isAllowedHubScreenUrl(rawUrl: String): Boolean {
         val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return false
-        val scheme = uri.scheme?.lowercase() ?: return false
-        val host = uri.host?.takeIf(String::isNotBlank) ?: return false
-        return when (scheme) {
-            "https" -> true
-            "http" -> PairingInputParser.isPrivateOrLoopbackHost(host)
-            else -> false
-        }
+        return PairingInputParser.normalizedHubTransport(uri) != null
     }
 
     /** Restricts WebView navigations strictly to the same scheme + host:port origin as [allowedHubUrl]. */
