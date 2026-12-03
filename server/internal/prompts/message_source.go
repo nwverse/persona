@@ -184,6 +184,18 @@ func ItemSource(it proto.Item) *proto.MessageSource {
 	return proto.SourceFromInjected(ParseInjected(it.Text))
 }
 
+// DeliveredSource is the provenance a message's text carries in front of it when Persona delivered it for someone
+// else (#22046): a message-source block that is not the owner's mark, or the canonical relay envelope. Unlike ItemSource
+// it reads no ids and none of Persona's templates (a message the owner wrote that merely looks like one stays theirs),
+// and it trusts the text: use it only where the owner's messages are protected (ProtectUserMessage), as in the
+// assistant's own conversations. nil for the owner's words.
+func DeliveredSource(text string) *proto.MessageSource {
+	if source, found := sourceMetadata(text); found {
+		return source // the owner's mark, or malformed metadata: no guessed source either way
+	}
+	return ParseRelaySource(text)
+}
+
 // UserAuthoredContext marks a protected user message for other legacy classifiers.
 func UserAuthoredContext(text string) bool {
 	source, found := sourceMetadata(text)

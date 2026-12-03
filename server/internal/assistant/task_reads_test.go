@@ -124,6 +124,7 @@ func TestCoreTaskReadsShareTheTodoLedger(t *testing.T) {
 
 func TestCoreTaskReadsFilterBeforePagination(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, database *db.DB) {
+		todoViewClock(e)
 		enableCoreTaskReads(t, e.s)
 		idle := createLegacyTask(t, e, "Next task")
 		deferred := createLegacyTask(t, e, "Decision that can wait")
@@ -237,6 +238,7 @@ func TestCoreTaskReadsFilterBeforePagination(t *testing.T) {
 func TestCoreTaskReadPhasesAndLegacyRollups(t *testing.T) {
 	st := todoTestDB(t)
 	e := newTodoEnv(t, st)
+	todoViewClock(e)
 	ctx := t.Context()
 	parent := e.create("Prepare the release")
 	decision := createRequestAndPiece(t, e.s, "", "Choose a release date", "", parent.ID, nil)
@@ -297,7 +299,8 @@ func TestCoreTaskReadPhasesAndLegacyRollups(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			setTodosV2Enabled(t, e.s, tc.v2)
-			legacyPath := "/api/v1/todos"
+			const legacyPath = "/api/v1/todos"
+			const legacyRevisionPath = legacyPath + "/revision"
 			before := e.must(http.MethodGet, legacyPath, "")
 			legacy := decodeTaskReply[todosList](t, before)
 			legacyViews := make(map[string]*assistantwire.TodoSummary, len(legacy.Todos))
@@ -310,7 +313,10 @@ func TestCoreTaskReadPhasesAndLegacyRollups(t *testing.T) {
 			if tc.v2 && legacyViews[external.ID].Phase != assistantwire.TodoPhaseReady {
 				t.Fatalf("finished external run legacy phase = %q, want ready", legacyViews[external.ID].Phase)
 			}
-			legacyRevision := before.Header().Get(assistantwire.TodoRevisionHeader)
+			legacyRevision := e.must(http.MethodGet, legacyRevisionPath, "").Header().Get("ETag")
+			if legacyRevision == "" {
+				t.Fatal("legacy revision endpoint did not return an ETag")
+			}
 
 			w := e.must(http.MethodGet, "/api/v1/tasks", "")
 			list := decodeTaskReply[assistantwire.TaskList](t, w)
@@ -341,8 +347,7 @@ func TestCoreTaskReadPhasesAndLegacyRollups(t *testing.T) {
 					}
 				}
 			}
-			legacyTag := e.must(http.MethodGet, legacyPath+"/revision", "").Header().Get("ETag")
-			if legacyRevision == "" || legacyRevision != legacyTag {
+			if legacyTag := e.must(http.MethodGet, legacyRevisionPath, "").Header().Get("ETag"); legacyRevision != legacyTag {
 				t.Fatalf("Core reads changed the legacy revision from %q to %q", legacyRevision, legacyTag)
 			}
 			if after := e.must(http.MethodGet, legacyPath, ""); !bytes.Equal(before.Body.Bytes(), after.Body.Bytes()) {
@@ -426,6 +431,7 @@ func TestCoreTaskReadsUseTheStoredDetailAndLifecycle(t *testing.T) {
 
 func TestCoreTaskReadsGateWaitsWithLegacyViewDisabled(t *testing.T) {
 	e := newTodoEnv(t, todoTestDB(t))
+	todoViewClock(e)
 	prerequisite := createLegacyTask(t, e, "Prepare the samples")
 	subject := createLegacyTask(t, e, "Review the samples")
 	gate, err := e.s.AddTodoBlocker(t.Context(), subject.ID, todoBlockerKindTodoDone, prerequisite.ID, "{}")

@@ -9,12 +9,12 @@ const coreGroups: Record<string,string[]> = {
 };
 const advancedGroups: Record<string,string[]> = {
   'assistant':['labs','standing_authorizations','owner_approval','saved_prompts','memory','phone_knowledge_selection','phone_meeting_options','phone_agent_options'],
-  'device':['assistant_notifications','push_intercepts','appearance','phone_language_options','phone_live_screen','translation','storage','phone_health_reports','phone_native_alarms','phone_xiaoyi','phone'],
+  'device':['navigation_order','assistant_notifications','push_intercepts','appearance','phone_language_options','phone_live_screen','translation','storage','phone_health_reports','phone_native_alarms','phone_xiaoyi','phone'],
   'hub':['hub_update','managers','phone_look_avatar','phone_pairing']
 };
 export const phoneSettingsSearchCatalog:string[] = [
   'models','assistant','labs','standing_authorizations','owner_approval','saved_prompts','memory','channels','connectors','phone_inbox_sources','extensions','phone_agent_options','appearance',
-  'phone_language_options','notifications','assistant_notifications','urgent_calls','push_intercepts','translation','storage','about','phone_hubs','hub_update','managers','phone_look_avatar','phone_pairing',
+  'navigation_order','phone_language_options','notifications','assistant_notifications','urgent_calls','push_intercepts','translation','storage','about','phone_hubs','hub_update','managers','phone_look_avatar','phone_pairing',
   'triage','phone_agent_followup','phone_claude_config','phone_codex_config','phone_agy_config','phone_look_color','phone_look_style','phone_look_scheme',
   'phone_knowledge_selection','phone_meeting_options','phone_live_screen','phone_agent_layout','phone_health_reports','phone_xiaoyi','phone','phone_native_alarms','machines','devices'
 ];

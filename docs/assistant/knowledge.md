@@ -395,6 +395,11 @@ The manager hands the document to the engine (`Engine.Selection`); an engine wit
   and tells the apps (`kb_selection` event); `GET /api/v1/kb/selection/candidates?source=<connector id>` lists the source's chats (`connectors.history_chats`: id,
   name, kind, flags, estimate, the `source` a per-item setting names, the setting itself, and what the selection reads of it: `whole`, `personal` or `none`). While the
   history import runs or is stopped, the candidates come from its plan's list instead (`cached: true`), so the paced import is never interleaved with another call.
+  `GET /api/v1/kb/selection/sources` (K2b of #16266) is the manager's authoritative list of the sources the picker can add: `{available, reason?, sources:[{id, history_anchors?}]}`
+  computed from the same `connectors.archives` projection the driver's chat listing checks (a source is advertised only when its archive is in the knowledge base and it declares
+  `history`), sorted by id. With the knowledge-history module compiled out or switched off the answer is `available: false`, `reason: "history_unavailable"` and an empty list, so
+  Web and Android show the no-sources state instead of listing connectors whose candidates call would 404. Both clients read the advertisement when the hub sends it and keep today's
+  `GET /api/v1/connectors` `history`-capability filter (scoped to the selected manager) when an older hub answers `404` or the read fails; the connector roster still supplies names.
   Listing refreshes the names of per-item settings by their ids, so a renamed chat keeps its setting and shows its new name. The engine reads the document through
   a cache refreshed on every PUT and every five minutes; a read that fails keeps the document read before for another minute before the database is asked again.
   A document that cannot be read and never was (no database, an outage at start) never means the defaults, which would drop what a chat sends: until it reads,

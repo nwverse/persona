@@ -7,6 +7,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,6 +17,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -114,7 +117,7 @@ type notificationEntry struct {
 	deliveryFailed bool
 	deliveryReason string
 	// needsOwner: a scheduled task's turn that asks the owner something, was cut off or is blocked; it starts unhandled
-	// like a failed run (routineNeedsOwner).
+	// like a failed run (startingAck).
 	needsOwner bool
 }
 
@@ -273,6 +276,19 @@ func (s *Service) scheduleRunForSession(ctx context.Context, machine, session st
 	return best, found
 }
 
+// notificationConversationTitle is how a notification names its conversation: the main conversation by that name, any
+// other by its own title, and "" while it has none (the node then lists the directory's name, "assistant", which is no
+// name for the owner). conversationName is the same rule for the model.
+func notificationConversationTitle(c proto.Session, main string, l i18n.Lang) string {
+	if main != "" && c.SessionID == main {
+		return i18n.T(l, "assistant-feishu_cards.main_chat")
+	}
+	if t := strings.TrimSpace(c.Title); t != "" && t != "Claude Code" && t != path.Base(c.Cwd) {
+		return t
+	}
+	return ""
+}
+
 // startingAck is a new record's state. A scheduled task's record starts handled unless it needs the owner: its run
 // failed, nobody was told (the push failed), or the turn asks something, was cut off or is blocked (needsOwner). A
 // routine run that went as planned is history, not a to-do; notify_user alerts always start unhandled (#22038).
@@ -329,8 +345,8 @@ func (s *Service) recordNotification(ctx context.Context, in notificationEntry) 
 	}
 	convTitle := in.conversationTitle
 	if convTitle == "" && in.machineID != "" && in.sessionID != "" {
-		if c, ok := s.session(ctx, in.machineID, in.sessionID); ok && strings.TrimSpace(c.Title) != "" {
-			convTitle = clip(strings.TrimSpace(c.Title), maxNotificationTitleRunes)
+		if c, ok := s.session(ctx, in.machineID, in.sessionID); ok {
+			convTitle = clip(notificationConversationTitle(c, s.settings(ctx).Main, s.lang(ctx)), maxNotificationTitleRunes)
 		}
 	}
 
@@ -722,10 +738,17 @@ func (s *Service) listNotifications(w http.ResponseWriter, r *http.Request) {
 	out := make([]assistantwire.NotificationRecord, 0, len(recorded)+len(runEntries))
 	out = append(out, recorded...)
 	out = append(out, runEntries...)
+	main, lang := s.settings(ctx).Main, s.lang(ctx)
+	mainName := i18n.T(lang, "assistant-feishu_cards.main_chat")
 	for i := range out {
+		if main != "" && string(out[i].SessionID) == main {
+			// Named here, in the reader's language: records written before carry the node's title, the directory's name.
+			out[i].ConversationTitle = mainName
+			continue
+		}
 		if out[i].ConversationTitle == "" && out[i].MachineID != "" && out[i].SessionID != "" {
-			if c, ok := s.session(ctx, string(out[i].MachineID), string(out[i].SessionID)); ok && strings.TrimSpace(c.Title) != "" {
-				out[i].ConversationTitle = clip(strings.TrimSpace(c.Title), maxNotificationTitleRunes)
+			if c, ok := s.session(ctx, string(out[i].MachineID), string(out[i].SessionID)); ok {
+				out[i].ConversationTitle = clip(notificationConversationTitle(c, main, lang), maxNotificationTitleRunes)
 			}
 		}
 	}
