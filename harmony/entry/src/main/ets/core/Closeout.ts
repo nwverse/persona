@@ -236,7 +236,7 @@ const REPORT_REGEX =
 const REPORT_FENCE_REGEX = /^[\t ]*(`{3,}|~{3,})([^\r\n]*)/gm;
 const XML_CLOSEOUT_REGEX = /<closeout\b[^>]*>[\s\S]*?<\/closeout>/g;
 const FENCE_OPEN_TAIL_REGEX = /(^|\n)[ \t]*(`{3,}|~{3,})[^\n`]*\n[ \t]*$/;
-const FENCE_CLOSE_HEAD_REGEX = /^[ \t]*\n[ \t]*(`{3,}|~{3,})[ \t]*(?=\n|\z|$)/;
+const FENCE_CLOSE_HEAD_REGEX = /^[ \t]*\n[ \t]*(`{3,}|~{3,})[ \t]*(?=\n|$)/;
 
 function insideReportFence(text: string, endIndex: number): boolean {
   const prefix = text.slice(0, endIndex);

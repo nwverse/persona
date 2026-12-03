@@ -103,9 +103,11 @@ import { TurnChangesCard } from './WorkStepsCard';
 import { CloseoutCard } from './CloseoutCard';
 import { shownSessionCloseout, stripCloseoutBlock } from '../core/Closeout';
 import { WorkflowCallCard, WorkflowSection, SubagentCard } from './WorkflowSubagentCards';
-import { buildSubagentPayload, parseSessionSubagents, parseSessionWorkflows, shownWorkflows, SubagentItem, WorkflowRun } from '../core/WorkflowCards';
+import { buildSubagentPayload, parseSessionSubagents, parseSessionWorkflows, shownWorkflows, workflowRunId } from '../core/WorkflowCards';
+import type { SubagentItem, WorkflowRun } from '../core/WorkflowCards';
 import { BotmuxExternalTriggerBanner, BotmuxMessagesView, BotmuxModeBar } from './BotmuxMessagesView';
-import { BotmuxDisplayMode, BotmuxExternalTrigger, BotmuxSyntheticReply, extractBotmuxRepliesFromWork, hidesBotmuxSentinel, isBotmuxSessionData, parseBotmuxExternalTrigger } from '../core/BotmuxPresentation';
+import { extractBotmuxRepliesFromWork, hidesBotmuxSentinel, isBotmuxSessionData, parseBotmuxExternalTrigger } from '../core/BotmuxPresentation';
+import type { BotmuxDisplayMode, BotmuxExternalTrigger, BotmuxSyntheticReply } from '../core/BotmuxPresentation';
 import { TurnReviewSheet } from './TurnReviewSheet';
 import { canReviewTurnChanges, routeTurnReview } from '../core/TurnChanges';
 import type { TurnChangedFile, TurnChangeSet } from '../core/WorkPresentation';
@@ -3142,7 +3144,9 @@ export struct Conversation {
   @Computed get lastAssistantLineId(): string {
     for (let i = this.lines.length - 1; i >= 0; i--) {
       const candidate = this.lines[i]?.message;
-      if (candidate && candidate.role === 'assistant' && !candidate.narration) return candidate.id;
+      if (!candidate) continue;
+      if (candidate.role === 'user' || candidate.event?.supervision_user === true) break;
+      if (candidate.role === 'assistant' && !candidate.narration) return candidate.id;
     }
     return '';
   }
@@ -3867,7 +3871,7 @@ export struct Conversation {
             run,
             onOpenAgent: (sessionId: string): void => this.openSubagentSession(sessionId)
           })
-        }, (run: WorkflowRun) => run.task_id + ':' + run.status + ':' + String(run.running) + ':' + String(run.agents_done ?? 0))
+        }, (run: WorkflowRun) => workflowRunId(run))
         ForEach(this.subagentsForWork(entry.item.message!.work!), (subagent: SubagentItem) => {
           SubagentCard({
             subagent,
@@ -3968,7 +3972,7 @@ export struct Conversation {
         ? this.renderedMessageText(entry.item.message!).trim().length > 0
         : entry.item.message!.text.length > 0) && entry.item.message!.id !== this.issueEchoId) {
         WithTheme({ colorMode: this.environment.dark ? ThemeColorMode.DARK : ThemeColorMode.LIGHT, theme: nativeMessageTheme(this.look, this.model.style, entry.item.message!.role === 'user', this.environment.dark) }) {
-        MessageSurface({ sourceId:'chat.lift.source.'+entry.item.id, agentTranscript:this.model.selected.kind === 'session', personaReply:entry.item.message!.role === 'assistant' && this.model.selected.kind === 'conversation', own: entry.item.message!.role === 'user', structured: entry.item.message!.role === 'user' && structuredBubble(entry.item.message!.text), text:entry.item.message!.text, maximum: entry.item.message!.role === 'user' ? this.messageMaximum(entry.item.message!) : Tokens.readingMax,
+        MessageSurface({ sourceId:'chat.lift.source.'+entry.item.id, agentTranscript:this.model.selected.kind === 'session', personaReply:entry.item.message!.role === 'assistant' && this.model.selected.kind === 'conversation', own: entry.item.message!.role === 'user', structured: entry.item.message!.role === 'user' && structuredBubble(entry.item.message!.text), text: entry.item.message!.role === 'assistant' ? this.renderedMessageText(entry.item.message!) : entry.item.message!.text, maximum: entry.item.message!.role === 'user' ? this.messageMaximum(entry.item.message!) : Tokens.readingMax,
           timeHint:this.timeHint(entry.item.message!), onTime:() => this.toggleMessageTime(entry.item.message!) }) {
           if (entry.item.message!.role === 'assistant' && this.model.selected.kind === 'conversation') AssistantMessage({ streaming:this.isStreamingMessage(entry.item.message!), model: this.model, documents:this.documents, feed: this.feed, message: entry.item.message!, translation:this.translationEntry(entry.item.message!), translationVersion:this.translationEntry(entry.item.message!)?.version ?? 0, active: this.active, workspaceRoot:this.markdownWorkspace, mediaWidth:Math.min(Tokens.readingMax,this.availableWidth - 2 * Tokens.page), onPreview:(request: ConversationPhotoRequest) => this.showPhoto(request), onEditImage:(image: LoadedMessageImage) => this.editReceivedImage(image), onOpenFile:(path: string) => this.onOpenFile(path), onLink: (address: string) => this.onLink(address), onOpenResource: (row: ResourceRow) => this.onOpenResource(row), onQuoteSelection: (text: string) => this.quoteSelectionFromMessage(entry.item.message!, text), onCreateTodoSelection: (text: string) => { void this.createTodoFromSelection(text); },
             onReadAloudSelection: (text: string) => { void this.readAloudText(text, this.model.selected.title || tr('persona'), (entry.item.message!.itemId || entry.item.message!.id) + ':sel'); } })
@@ -4059,7 +4063,8 @@ export struct Conversation {
         .id('chat.starred.badge.' + (entry.item.message!.itemId || entry.item.message!.id))
       }
       if (entry.item.message!.role === 'user' && entry.item.message!.at > 0) this.messageTime(entry.item.message!)
-      if (this.isTranslationCandidate(entry.item.message!) || (entry.item.message!.role === 'assistant' && entry.item.message!.replyUsage !== null)) {
+      if (!hidesBotmuxSentinel(entry.item.message!.text, entry.item.message!.role, this.botmuxMode) &&
+        (this.isTranslationCandidate(entry.item.message!) || (entry.item.message!.role === 'assistant' && entry.item.message!.replyUsage !== null))) {
         this.assistantFooterBar(entry.item.message!, this.translationEntry(entry.item.message!))
       }
       if (entry.item.message!.held) this.heldStatus(entry.item.message!)

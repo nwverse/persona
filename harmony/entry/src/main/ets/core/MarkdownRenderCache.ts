@@ -36,7 +36,9 @@ export function isAllowedMarkdownRenderUrl(rawUrl: string): boolean {
   if (!trimmed) return false;
   const lower = trimmed.toLowerCase();
   if (lower === 'about:blank') return true;
-  if (lower.startsWith('data:')) return true;
+  if (lower.startsWith('data:')) {
+    return lower.startsWith('data:image/') || lower.startsWith('data:font/') || lower.startsWith('data:application/font');
+  }
   if (lower.startsWith('resource://rawfile/')) {
     const tail = trimmed.slice('resource://rawfile/'.length);
     if (!tail || /[\u0000-\u001f\u007f\\]/.test(tail)) return false;
@@ -351,6 +353,14 @@ export class MarkdownRenderMemoryCache {
 
   failActive(key: string, reason: string): string[] {
     this.storeFailure(key, reason);
+    const waiters = Array.from(this.jobs.get(key)?.waiters ?? []);
+    this.jobs.delete(key);
+    if (this.activeKey === key) this.activeKey = '';
+    return waiters;
+  }
+
+  /** Clears the active job without recording a permanent failure (for transient host crashes/timeouts). */
+  abandonActive(key: string): string[] {
     const waiters = Array.from(this.jobs.get(key)?.waiters ?? []);
     this.jobs.delete(key);
     if (this.activeKey === key) this.activeKey = '';

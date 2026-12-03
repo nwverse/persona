@@ -3,10 +3,11 @@ import { webview } from '@kit.ArkWeb';
 import { image } from '@kit.ImageKit';
 import {
   isAllowedMarkdownRenderUrl,
-  MarkdownRenderJobSpec,
   RENDER_MAX_WIDTH_VP
 } from '../core/MarkdownRenderCache';
-import { markdownRenderQueue, MarkdownRenderOutput } from '../platform/MarkdownRenderQueue';
+import type { MarkdownRenderJobSpec } from '../core/MarkdownRenderCache';
+import { markdownRenderQueue } from '../platform/MarkdownRenderQueue';
+import type { MarkdownRenderOutput } from '../platform/MarkdownRenderQueue';
 
 class MarkdownRenderBridgeHost {
   private readonly onDoneCallback: (payloadJson: string) => void;
@@ -255,7 +256,7 @@ export struct MarkdownRenderHost {
 
   build() {
     Column() {
-      if (this.webEpoch >= 0) {
+      ForEach([this.webEpoch], (gen: number) => {
         Web({ src: $rawfile('render/render.html'), controller: this.controller, incognitoMode: false })
           .javaScriptAccess(true)
           .fileAccess(false)
@@ -310,8 +311,8 @@ export struct MarkdownRenderHost {
           })
           .width(this.hostWidthVp)
           .height(this.hostHeightVp)
-          .id('markdown.render.host.web')
-      }
+          .id('markdown.render.host.web.' + String(gen))
+      }, (gen: number) => String(gen))
     }
     .width(this.hostWidthVp)
     .height(this.hostHeightVp)

@@ -1,7 +1,6 @@
 import { LengthMetrics } from '@kit.ArkUI';
 import {
   formatWorkflowDuration,
-  SubagentItem,
   workflowAgentDetail,
   workflowAgentRunState,
   workflowAgentTitle,
@@ -11,14 +10,17 @@ import {
   workflowOutcome,
   workflowPhaseBlockRows,
   workflowPhaseBlocks,
+  workflowRunId,
+  workflowTally,
+  workflowTitle
+} from '../core/WorkflowCards';
+import type {
+  SubagentItem,
+  WorkflowAgent,
   WorkflowPhaseBlock,
   WorkflowPhaseRows,
   WorkflowRun,
-  workflowRunId,
-  workflowTally,
-  WorkflowTally,
-  workflowTitle,
-  WorkflowAgent
+  WorkflowTally
 } from '../core/WorkflowCards';
 import { Colors } from '../design/Colors';
 import { Motion } from '../design/Motion';
@@ -260,7 +262,7 @@ export struct WorkflowCallCard {
       }
       ForEach(info.rows.slice(), (agent: WorkflowAgent) => {
         this.agentRow(agent)
-      }, (agent: WorkflowAgent) => (agent.session_id || agent.id) + ':' + (agent.status || '') + ':' + String(agent.running))
+      }, (agent: WorkflowAgent) => (agent.session_id || agent.id) + ':' + (agent.status || '') + ':' + String(agent.running) + ':' + (agent.model || '') + ':' + (agent.latest_tool?.name || '') + ':' + (agent.latest_tool?.summary || '') + ':' + (agent.last_text || ''))
 
       if (info.folded > 0 || (showAll && block.agents.length > info.rows.length)) {
         Button(showAll ? tr('workflow_phase_fewer') : tr('workflow_phase_more').replace('{count}', String(info.folded)), {
@@ -354,7 +356,7 @@ export struct WorkflowCallCard {
         Column({ space: Tokens.spaceXs }) {
           ForEach(workflowPhaseBlocks(this.run), (block: WorkflowPhaseBlock) => {
             this.phaseSection(block, this.isPhaseShowingAll(block.id), this.phaseRowsFor(block))
-          }, (block: WorkflowPhaseBlock) => block.id + ':' + block.done + ':' + block.running + ':' + block.failed)
+          }, (block: WorkflowPhaseBlock) => block.id + ':' + (this.isPhaseShowingAll(block.id) ? '1' : '0') + ':' + String(block.started) + ':' + String(block.done) + ':' + String(block.running) + ':' + String(block.failed) + ':' + block.agents.map((a: WorkflowAgent) => (a.session_id || a.id) + ':' + (a.status || '') + ':' + (a.latest_tool?.name || '') + ':' + (a.latest_tool?.summary || '')).join(','))
         }
         .width('100%')
         .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceS })
@@ -390,7 +392,7 @@ export struct WorkflowSection {
             run,
             onOpenAgent: (sessionId: string): void => this.onOpenAgent(sessionId)
           })
-        }, (run: WorkflowRun) => workflowRunId(run) + ':' + run.status + ':' + String(run.running) + ':' + String(run.agents_done ?? 0))
+        }, (run: WorkflowRun) => workflowRunId(run))
       }
       .width('100%')
       .id('workflow.section')

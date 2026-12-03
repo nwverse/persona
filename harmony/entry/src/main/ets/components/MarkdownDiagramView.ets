@@ -2,7 +2,9 @@ import { ColorMetrics, LengthMetrics, promptAction } from '@kit.ArkUI';
 import { image } from '@kit.ImageKit';
 import {
   extractMermaidSummary,
-  formatMathFallback,
+  formatMathFallback
+} from '../core/MarkdownRenderCache';
+import type {
   MarkdownRenderEntry,
   MarkdownRenderKind
 } from '../core/MarkdownRenderCache';
@@ -15,9 +17,9 @@ import { Tokens } from '../design/Tokens';
 import {
   createMarkdownRenderCancelHandle,
   MarkdownRenderQueue,
-  markdownRenderQueue,
-  MarkdownRenderRequestHandle
+  markdownRenderQueue
 } from '../platform/MarkdownRenderQueue';
+import type { MarkdownRenderRequestHandle } from '../platform/MarkdownRenderQueue';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 
 function makeTintFilter(ink: ResourceColor): ColorFilter {
@@ -124,7 +126,11 @@ struct MarkdownDiagramZoomViewer {
               .colorFilter(this.kind !== 'mermaid' ? makeTintFilter(this.dark ? Colors.exportCardDarkInk : Colors.exportCardLightInk) : undefined)
           }
           .padding(Tokens.spaceL)
-          .backgroundColor(this.kind === 'mermaid' ? Colors.surface : Colors.codeCanvas)
+          .backgroundColor(
+            this.kind === 'mermaid'
+              ? Colors.surface
+              : (this.dark ? Colors.exportCardDarkBg : Colors.exportCardLightBg)
+          )
           .borderRadius(Tokens.radiusCard)
           .scale({ x: this.zoom, y: this.zoom })
           .translate({ x: this.shiftX, y: this.shiftY })

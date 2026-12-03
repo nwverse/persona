@@ -3,11 +3,13 @@ import { fileIo } from '@kit.CoreFileKit';
 import { util } from '@kit.ArkTS';
 import { image } from '@kit.ImageKit';
 import {
-  MarkdownRenderEntry,
-  MarkdownRenderJobSpec,
-  MarkdownRenderKind,
   MarkdownRenderMemoryCache,
   renderCacheKey
+} from '../core/MarkdownRenderCache';
+import type {
+  MarkdownRenderEntry,
+  MarkdownRenderJobSpec,
+  MarkdownRenderKind
 } from '../core/MarkdownRenderCache';
 
 export interface MarkdownRenderOutput {
@@ -256,7 +258,7 @@ export class MarkdownRenderQueue {
     const disk = this.readDiskCache(key, kind);
     if (disk) return disk;
 
-    const ready = await this.waitForHost(1500, handle);
+    const ready = await this.waitForHost(3500, handle);
     if (handle?.cancelled) throw new Error('render_cancelled');
     if (!ready || !this.executor) {
       throw new Error('renderer_unavailable');
@@ -326,7 +328,11 @@ export class MarkdownRenderQueue {
       }
     } catch (err) {
       const reason = err instanceof Error && err.message ? err.message : 'render_failed';
-      this.cache.failActive(next.key, reason);
+      const transient = reason === 'web_process_exited' || reason === 'host_disposed' ||
+        reason === 'render_timeout' || reason === 'renderer_not_ready' ||
+        reason === 'superseded' || reason === 'js_eval_failed' || reason === 'snapshot_failed';
+      if (transient) this.cache.abandonActive(next.key);
+      else this.cache.failActive(next.key, reason);
       const list = this.waitersByKey.get(next.key) ?? [];
       this.waitersByKey.delete(next.key);
       for (const waiter of list) {

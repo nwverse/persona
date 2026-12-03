@@ -4228,8 +4228,10 @@ export class ClientModel {
   }
   canAutoRenameAgent(row: ResourceRow): boolean {
     if (!this.connected || row.kind !== 'session' || Wire.bool(row.data(), 'assistant')) return false;
-    if (!this.demo && !this.features.includes('agent_autoname')) return false;
+    const data = row.data();
     const sid = row.session || row.id;
+    if (sid.includes('@') || Wire.bool(data, 'is_subagent') || Wire.text(data, 'source_kind') === 'subagent_transcript') return false;
+    if (!this.demo && !this.features.includes('agent_autoname')) return false;
     return !!row.machine && !!sid;
   }
   isAutoRenamingRow(row: ResourceRow): boolean {

@@ -35,14 +35,15 @@ import {
 } from '../core/StreamMarkdown';
 import { ClientModel } from '../models/ClientModel';
 import { ReplyTranslationEntry, ReplyTranslationSlot } from '../models/ReplyTranslationStore';
-import { CodeInk, CodeRun, chatCodeRuns } from '../core/ChatCode';
+import { chatCodeRuns } from '../core/ChatCode';
+import type { CodeInk, CodeRun } from '../core/ChatCode';
 import { formatMathFallback, renderCacheKey } from '../core/MarkdownRenderCache';
 import { rewriteMathMarkdown } from '../core/MathMarkdown';
 import {
   createMarkdownRenderCancelHandle,
-  markdownRenderQueue,
-  MarkdownRenderRequestHandle
+  markdownRenderQueue
 } from '../platform/MarkdownRenderQueue';
+import type { MarkdownRenderRequestHandle } from '../platform/MarkdownRenderQueue';
 import { MarkdownDiagramView } from './MarkdownDiagramView';
 import { TranscriptImage } from './TranscriptImage';
 import { conversationImageKey, messageImageGalleryWindow } from '../core/MessageImageGallery';
@@ -474,6 +475,11 @@ export struct MarkdownText {
   @Monitor('translation') translationChanged(): void {
     this.syncTranslationAttachment();
   }
+  @Monitor('environment.fontScale') fontScaleChanged(): void {
+    if (!this.ownMessage && !this.compact && this.blocks.length > 0) {
+      this.prefetchInlineMath(this.blocks.map((b: BoundRow<MarkdownBlock>) => b.value));
+    }
+  }
   @Monitor('text', 'messageId', 'extractTranslationSlots') textChanged(): void {
     const nextText = this.text;
     const nextExtract = this.extractTranslationSlots;
@@ -609,13 +615,18 @@ export struct MarkdownText {
     }
   }
 
+  private inlineMathPoints(): number {
+    const scale = this.fixedType ? 1 : Math.min(Tokens.typeMaxScale('bodyReading'), Math.max(0.85, this.environment.fontScale));
+    return Math.max(12, Math.round(this.proseSize * scale));
+  }
+
   private prefetchInlineMath(blocks: MarkdownBlock[]): void {
-    if (!markdownRenderQueue.isHostAvailable()) return;
+    if (this.disposed || this.ownMessage || this.compact) return;
     const formulas: string[] = [];
     this.collectBlockMathTex(blocks, formulas);
     if (formulas.length === 0) return;
     const dark = this.isDarkTheme();
-    const pts = Math.max(12, Math.round(this.proseSize));
+    const pts = this.inlineMathPoints();
     const hostCtx = this.getUIContext().getHostContext();
     for (let i = 0; i < formulas.length; i++) {
       const tex = formulas[i];
@@ -654,7 +665,7 @@ export struct MarkdownText {
   private inlineMathSlot(tex: string, sizeVp: number): InlineMathSlot | undefined {
     void this.inlineMathRevision;
     if (this.ownMessage || this.compact) return undefined;
-    const pts = Math.max(12, Math.round(this.proseSize));
+    const pts = this.inlineMathPoints();
     const key = renderCacheKey('inlineMath', tex, this.isDarkTheme(), pts);
     const slot = this.inlineMathSlots.get(key);
     if (!slot) return undefined;
@@ -1207,7 +1218,7 @@ export struct MarkdownText {
             color: this.isCodeWrapped(blockKey) ? this.effectiveLink() : Color.Transparent,
             radius: Tokens.radiusCapsule
           })
-          .responseRegion({ x: -4, y: -9, width: 68, height: Tokens.controlBar })
+          .responseRegion({ x: 0, y: -9, width: '100%', height: Tokens.controlBar })
           .accessibilityText(tr(this.isCodeWrapped(blockKey) ? 'code_unwrap_lines' : 'code_wrap_lines'))
           .bindTips(tr(this.isCodeWrapped(blockKey) ? 'code_unwrap_lines' : 'code_wrap_lines'))
           .onClick(() => this.toggleCodeWrap(blockKey))
@@ -1613,10 +1624,10 @@ export struct MarkdownText {
         .textBackgroundStyle({ color: node.kind === 'code' && !this.chatReply ? this.codeFill : Color.Transparent, radius: Tokens.fine })
         .decoration({ type: TextDecorationType.Underline, color: this.emphasize }).onClick(() => this.onLink(url))
     } else if (node.kind === 'math') {
-      if (this.inlineMathSlot(node.text, Tokens.body)) {
-        ImageSpan(this.inlineMathSlot(node.text, Tokens.body)!.pixelMap)
-          .width(String(this.inlineMathSlot(node.text, Tokens.body)!.widthVp) + 'vp')
-          .height(String(this.inlineMathSlot(node.text, Tokens.body)!.heightVp) + 'vp')
+      if (this.inlineMathSlot(node.text, this.inlineMathPoints())) {
+        ImageSpan(this.inlineMathSlot(node.text, this.inlineMathPoints())!.pixelMap)
+          .width(String(this.inlineMathSlot(node.text, this.inlineMathPoints())!.widthVp) + 'vp')
+          .height(String(this.inlineMathSlot(node.text, this.inlineMathPoints())!.heightVp) + 'vp')
           .verticalAlign(ImageSpanAlignment.CENTER)
           .colorFilter(this.mathTintFilter())
           .margin({ left: 2, right: 2 })

@@ -1,10 +1,12 @@
 import { LengthMetrics } from '@kit.ArkUI';
 import {
-  BotmuxDisplayMode,
-  BotmuxExternalTrigger,
-  BotmuxMessage,
   isBotmuxInbound,
   needsBotmuxReplyPlaceholder
+} from '../core/BotmuxPresentation';
+import type {
+  BotmuxDisplayMode,
+  BotmuxExternalTrigger,
+  BotmuxMessage
 } from '../core/BotmuxPresentation';
 import { Colors } from '../design/Colors';
 import { Motion } from '../design/Motion';
@@ -114,6 +116,22 @@ export struct BotmuxMessagesView {
   @Local private loadingFull: boolean = false;
   @Local private fullError: string = '';
 
+  @Monitor('itemId')
+  itemChanged(): void {
+    this.resetDisclosureState();
+  }
+
+  aboutToReuse(): void {
+    this.resetDisclosureState();
+  }
+
+  private resetDisclosureState(): void {
+    this.rawOpen = false;
+    this.fullText = '';
+    this.loadingFull = false;
+    this.fullError = '';
+  }
+
   private buildTags(): string[] {
     const m = this.botmux;
     const tags: string[] = [];
@@ -174,7 +192,7 @@ export struct BotmuxMessagesView {
               .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceXxs, bottom: Tokens.spaceXxs })
               .backgroundColor(Colors.control)
               .borderRadius(Tokens.radiusCapsule)
-          }, (label: string) => this.itemId + ':tag:' + label)
+          }, (label: string, idx: number) => this.itemId + ':tag:' + String(idx) + ':' + label)
         }.width('100%')
       }
 

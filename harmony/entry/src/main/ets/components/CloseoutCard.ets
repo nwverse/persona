@@ -1,10 +1,6 @@
 import { LengthMetrics } from '@kit.ArkUI';
-import {
-  CloseoutClaim,
-  SessionCloseoutPresentation,
-  shownSessionCloseout,
-  WorkArtifact
-} from '../core/Closeout';
+import { shownSessionCloseout } from '../core/Closeout';
+import type { CloseoutClaim, SessionCloseoutPresentation, WorkArtifact } from '../core/Closeout';
 import type { JsonObject } from '../core/Domain';
 import { Colors } from '../design/Colors';
 import { Motion } from '../design/Motion';
@@ -37,14 +33,27 @@ export struct CloseoutCard {
   @Local private open: boolean = true;
   private requestedDetailKey: string = '';
 
+  private currentSessionKey: string = '';
+
   aboutToAppear(): void {
-    this.open = this.startsOpen;
+    this.syncSessionOpen();
     this.requestDetailIfNeeded();
   }
 
-  @Monitor('sessionData')
+  @Monitor('sessionData', 'startsOpen')
   sessionChanged(): void {
+    this.syncSessionOpen();
     this.requestDetailIfNeeded();
+  }
+
+  private syncSessionOpen(): void {
+    const sid = typeof this.sessionData['session_id'] === 'string'
+      ? this.sessionData['session_id'] as string
+      : (typeof this.sessionData['id'] === 'string' ? this.sessionData['id'] as string : '');
+    if (this.currentSessionKey !== sid) {
+      this.currentSessionKey = sid;
+      this.open = this.startsOpen;
+    }
   }
 
   @Computed get presentation(): SessionCloseoutPresentation | undefined {
@@ -91,25 +100,22 @@ export struct CloseoutCard {
 
   private hubText(subject: 'merged' | 'deployed', claim: CloseoutClaim): string {
     if (claim.state === 'confirmed') return tr('closeout_hub_confirmed');
-    if (claim.state === 'contradicted') {
+    if (claim.state === 'contradicted' || claim.state === 'found') {
       if (subject === 'merged') return claim.found === true ? tr('closeout_hub_merged_yes') : tr('closeout_hub_merged_no');
       return claim.found === true ? tr('closeout_hub_deployed_yes') : tr('closeout_hub_deployed_no');
-    }
-    if (claim.state === 'found') {
-      return subject === 'merged' ? tr('closeout_hub_merged_yes') : tr('closeout_hub_deployed_yes');
     }
     return tr('closeout_hub_unchecked');
   }
 
   private hubColor(claim: CloseoutClaim): ResourceColor {
-    if (claim.state === 'confirmed' || claim.state === 'found') return Colors.positive;
-    if (claim.state === 'contradicted') return Colors.danger;
+    if (claim.state === 'confirmed' || (claim.state === 'found' && claim.found === true)) return Colors.positive;
+    if (claim.state === 'contradicted' || (claim.state === 'found' && claim.found === false)) return Colors.danger;
     return Colors.secondary;
   }
 
   private hubBg(claim: CloseoutClaim): ResourceColor {
-    if (claim.state === 'confirmed' || claim.state === 'found') return Colors.unreadWash;
-    if (claim.state === 'contradicted') return Colors.dangerWash;
+    if (claim.state === 'confirmed' || (claim.state === 'found' && claim.found === true)) return Colors.unreadWash;
+    if (claim.state === 'contradicted' || (claim.state === 'found' && claim.found === false)) return Colors.dangerWash;
     return Colors.control;
   }
 
@@ -139,9 +145,9 @@ export struct CloseoutCard {
           .fontColor(Colors.ink)
         Row({ space: Tokens.spaceXs }) {
           SymbolGlyph(
-            claim.state === 'contradicted'
+            claim.state === 'contradicted' || (claim.state === 'found' && claim.found === false)
               ? $r('sys.symbol.exclamationmark_triangle_fill')
-              : (claim.state === 'confirmed' || claim.state === 'found')
+              : (claim.state === 'confirmed' || (claim.state === 'found' && claim.found === true))
                 ? $r('sys.symbol.checkmark_circle_fill')
                 : $r('sys.symbol.minus')
           )
@@ -187,7 +193,7 @@ export struct CloseoutCard {
             .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
       }
-      .constraintSize({ minHeight: Tokens.controlCompact })
+      .constraintSize({ minHeight: Tokens.controlBar })
       .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
       .backgroundColor(Colors.selection)
       .onClick((): void => {
@@ -404,7 +410,7 @@ export struct CloseoutCard {
           .width('100%')
           .constraintSize({ minHeight: Tokens.controlBar })
           .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceS, bottom: Tokens.spaceS })
-          .id('closeout.head')
+          .id('closeout.head.static')
         }
 
         if (this.presentation!.hasDetails && this.open) {

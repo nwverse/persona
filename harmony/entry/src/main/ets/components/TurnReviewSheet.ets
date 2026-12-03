@@ -1,12 +1,12 @@
 import { LengthMetrics } from '@kit.ArkUI';
 import {
-  GitReviewFile,
   gitReviewFilePatch,
   isInsideWorkspace,
   parseGitReviewResponse,
   relativeWorkspacePath,
   turnReviewInsideFiles
 } from '../core/TurnChanges';
+import type { GitReviewFile } from '../core/TurnChanges';
 import type { TurnChangedFile, TurnChangeSet } from '../core/WorkPresentation';
 import { Colors } from '../design/Colors';
 import { PhoneStyle } from '../design/PhoneStyle';
@@ -259,7 +259,7 @@ export struct TurnReviewSheet {
           Row({ space: Tokens.spaceXs }) {
             ForEach(this.changes.files.slice(), (file: TurnChangedFile) => {
               this.fileChip(file, file.path === this.selectedPath)
-            }, (file: TurnChangedFile) => file.path)
+            }, (file: TurnChangedFile) => file.path + ':' + (file.path === this.selectedPath ? '1' : '0') + ':' + String(file.additions) + ':' + String(file.deletions) + ':' + (file.exact ? '1' : '0'))
           }
         }
         .scrollable(ScrollDirection.Horizontal)
