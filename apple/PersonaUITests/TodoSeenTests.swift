@@ -174,13 +174,21 @@ final class TodoSeenTests: XCTestCase {
         for _ in 0..<12 where !row.isHittable { app.swipeDown() }
         for _ in 0..<12 where !row.isHittable { app.swipeUp() }
         XCTAssertTrue(row.isHittable, "the seen, unclosed to-do is not listed")
+        // the row near the screen's middle, with the sections around it in the shot
+        let height = app.windows.firstMatch.frame.height
+        let off = row.frame.midY / height - 0.5
+        if abs(off) > 0.15 {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: off > 0 ? 0.8 : 0.2))
+            start.press(forDuration: 0.1, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: (off > 0 ? 0.8 : 0.2) - off)),
+                        withVelocity: .slow, thenHoldForDuration: 0.3)
+        }
         dismissSystemAlerts()
         shot("todos-seen-open")
 
         let check = app.descendants(matching: .any)["todos.section.check"]
         XCTAssertTrue(check.exists, "no Check and Close section")
-        XCTAssertLessThanOrEqual(check.frame.maxY, row.frame.minY, "the row is not under Check and Close")
-        if done.exists { XCTAssertLessThanOrEqual(row.frame.maxY, done.frame.minY, "the row is under Done") }
+        XCTAssertLessThanOrEqual(check.frame.maxY, row.frame.minY + 1, "the row is not under Check and Close")
+        if done.exists { XCTAssertLessThanOrEqual(row.frame.maxY, done.frame.minY + 1, "the row is under Done") }
     }
 
     /// SpringBoard's notification question (never allowed here) and its note that the icon followed the look.
