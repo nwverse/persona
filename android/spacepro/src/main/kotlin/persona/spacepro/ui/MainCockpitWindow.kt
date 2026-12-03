@@ -40,6 +40,9 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.pico.spatial.ui.design.Button
@@ -244,42 +247,50 @@ private fun CockpitContent(
         }
 
         // Super Rule 3 & docs/apple/vision.md: Assistant and Agents are the only primary destinations in TabBar.
+        val assistantTabLabel = stringResource(R.string.spacepro_nav_assistant)
+        val agentsTabLabel = stringResource(R.string.spacepro_nav_agents)
         TabBar(followViewpoints = followPoints) {
             item(
                 selected = !state.settingsOpen && state.primaryDestination == PrimaryDestination.Assistant,
                 onClick = {
-                    controller.openHubWebDestination(null)
                     controller.selectPrimaryDestination(PrimaryDestination.Assistant)
+                },
+                modifier = Modifier.semantics(mergeDescendants = true) {
+                    contentDescription = assistantTabLabel
+                    role = Role.Tab
                 },
                 mainContent = {
                     Icon(
                         painter = painterResource(R.drawable.ic_spacepro_assistant),
-                        contentDescription = stringResource(R.string.spacepro_nav_assistant),
+                        contentDescription = null,
                         tint = LocalContentColor.current,
                     )
                 },
                 badge = if (state.assistantNeedsYouCount > 0) {
                     { NumberBadge(number = state.assistantNeedsYouCount) }
                 } else null,
-                supportContent = { Text(text = stringResource(R.string.spacepro_nav_assistant), style = spatialMetaStyle()) },
+                supportContent = { Text(text = assistantTabLabel, style = spatialMetaStyle()) },
             )
             item(
                 selected = !state.settingsOpen && state.primaryDestination == PrimaryDestination.Agents,
                 onClick = {
-                    controller.openHubWebDestination(null)
                     controller.selectPrimaryDestination(PrimaryDestination.Agents)
+                },
+                modifier = Modifier.semantics(mergeDescendants = true) {
+                    contentDescription = agentsTabLabel
+                    role = Role.Tab
                 },
                 mainContent = {
                     Icon(
                         painter = painterResource(R.drawable.ic_spacepro_agents),
-                        contentDescription = stringResource(R.string.spacepro_nav_agents),
+                        contentDescription = null,
                         tint = LocalContentColor.current,
                     )
                 },
                 badge = if (state.agentNeedsYouCount > 0) {
                     { NumberBadge(number = state.agentNeedsYouCount) }
                 } else null,
-                supportContent = { Text(text = stringResource(R.string.spacepro_nav_agents), style = spatialMetaStyle()) },
+                supportContent = { Text(text = agentsTabLabel, style = spatialMetaStyle()) },
             )
         }
 
@@ -368,16 +379,18 @@ private fun CockpitContextPane(
                         val isMain = session.sessionId == state.mainAssistantSessionId
                         val title = if (isMain) stringResource(R.string.spacepro_main_chat) else session.displayTitle
                         val pendingCount = state.actionableInteractions.count { it.sessionKey == session.key }
+                        val isSelected = !state.settingsOpen &&
+                            state.activeWebDestination == null &&
+                            state.activeAssistantSession?.key == session.key
                         ContextPaneRow(
                             label = title,
-                            selected = !state.settingsOpen &&
-                                state.activeWebDestination == null &&
-                                state.activeAssistantSession?.key == session.key,
+                            selected = isSelected,
                             leading = {
                                 Icon(
                                     painter = painterResource(R.drawable.ic_spacepro_assistant),
                                     contentDescription = null,
                                     modifier = Modifier.size(20.dp),
+                                    tint = if (isSelected) PicoTheme.colorScheme.labelPrimary else PicoTheme.colorScheme.labelSecondary,
                                 )
                             },
                             trailing = if (pendingCount > 0) {
@@ -400,14 +413,16 @@ private fun CockpitContextPane(
 
                 items(workspaceItems, key = { "ws-${it.name}" }) { dest ->
                     val badgeMeta = workspaceBadgeMeta(state, dest)
+                    val isSelected = !state.settingsOpen && state.activeWebDestination == dest
                     ContextPaneRow(
                         label = stringResource(hubWebDestinationTitleRes(dest)),
-                        selected = !state.settingsOpen && state.activeWebDestination == dest,
+                        selected = isSelected,
                         leading = {
                             Icon(
                                 painter = painterResource(hubWebDestinationIconRes(dest)),
                                 contentDescription = null,
                                 modifier = Modifier.size(20.dp),
+                                tint = if (isSelected) PicoTheme.colorScheme.labelPrimary else PicoTheme.colorScheme.labelSecondary,
                             )
                         },
                         trailing = badgeMeta?.let { meta ->
@@ -494,6 +509,7 @@ private fun CockpitContextPane(
                     painter = painterResource(R.drawable.ic_spacepro_settings),
                     contentDescription = null,
                     modifier = Modifier.size(20.dp),
+                    tint = if (state.settingsOpen) PicoTheme.colorScheme.labelPrimary else PicoTheme.colorScheme.labelSecondary,
                 )
             },
             onClick = {
@@ -506,7 +522,7 @@ private fun CockpitContextPane(
 
 @Composable
 private fun BrandStatusHeader(state: SpatialUiState) {
-    val (statusRes, statusColor, isPulsing) = when (val mode = state.workspaceMode) {
+    val (statusRes, dotColor, isPulsing) = when (val mode = state.workspaceMode) {
         WorkspaceMode.Unpaired -> when {
             state.autoPairingInProgress -> Triple(R.string.spacepro_connecting_badge, SpatialAccents.UnreadBlue, true)
             state.localHubProbe.detected -> Triple(R.string.spacepro_local_hub_detected_title, SpatialAccents.WorkingGreen, true)
@@ -519,6 +535,11 @@ private fun BrandStatusHeader(state: SpatialUiState) {
             ConnectionState.Connecting -> Triple(R.string.spacepro_connecting_badge, SpatialAccents.UnreadBlue, true)
             else -> Triple(R.string.spacepro_offline_badge, PicoTheme.colorScheme.labelTertiary, false)
         }
+    }
+    val labelColor = if (dotColor == SpatialAccents.WorkingGreen) {
+        SpatialAccents.ConnectedEmeraldText
+    } else {
+        PicoTheme.colorScheme.labelSecondary
     }
 
     Column(
@@ -535,11 +556,11 @@ private fun BrandStatusHeader(state: SpatialUiState) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            PulsingStatusDot(color = statusColor, pulsing = isPulsing, size = 8.dp)
+            PulsingStatusDot(color = dotColor, pulsing = isPulsing, size = 8.dp)
             Text(
                 text = stringResource(statusRes),
                 style = spatialMetaStyle(),
-                color = statusColor,
+                color = labelColor,
                 maxLines = 1,
             )
         }
@@ -793,7 +814,7 @@ private fun VisionNeedsYouOrnament(
                 Text(
                     text = stringResource(R.string.spacepro_needs_you_summary),
                     style = spatialSubtitleStyle(),
-                    color = PicoTheme.colorScheme.labelPrimary,
+                    color = SpatialAccents.OrnamentOnDark,
                     maxLines = 1,
                 )
                 CountPill(count = displayedCount, accent = SpatialAccents.AttentionAmber)
@@ -804,7 +825,7 @@ private fun VisionNeedsYouOrnament(
                     modifier = Modifier.spatialHitTarget(),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = SpatialAccents.AttentionAmber,
-                        contentColor = PicoTheme.colorScheme.labelPrimaryLight,
+                        contentColor = SpatialAccents.OrnamentOnAmber,
                     ),
                     trailingIcon = {
                         SpatialLeadingIcon(R.drawable.ic_spacepro_arrow_right)

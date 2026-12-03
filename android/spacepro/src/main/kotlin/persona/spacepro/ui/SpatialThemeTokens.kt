@@ -187,6 +187,7 @@ object SpatialAccents {
     val AttentionAmberBorder = Color(0x66F59E0B)
     val WorkingGreen = Color(0xFF34D399)
     val WorkingGreenContainer = Color(0x2E34D399)
+    val ConnectedEmeraldText = Color(0xFF0F7A47)
     val UnreadBlue = Color(0xFF60A5FA)
     val UnreadBlueContainer = Color(0x2E60A5FA)
     val OrbIndigo = Color(0xFF818CF8)
@@ -196,7 +197,9 @@ object SpatialAccents {
     val SelectedSurface = Color(0x2EFFFFFF)
     val GlassBorderSubtle = Color(0x22FFFFFF)
     val GlassBorderElevated = Color(0x38FFFFFF)
-    val OrnamentGlassSurface = Color(0xCC141923)
+    val OrnamentGlassSurface = Color(0xD9141923)
+    val OrnamentOnDark = Color(0xFFF4F7FC)
+    val OrnamentOnAmber = Color(0xFF0F172A)
     val UserBubbleSurface = Color(0x383B82F6)
     val TerminalSurface = Color(0xD9090D16)
     val TerminalText = Color(0xFFE2E8F0)
@@ -294,10 +297,11 @@ fun interactionKindLabel(kind: String): String = stringResource(
     },
 )
 
-/** Formats large token counts compactly (e.g. 12.4K, 1.8M) for calm spatial summaries. */
+/** Formats large token counts compactly (e.g. 12.4K, 1.8M, 10.4B) for calm spatial summaries. */
 fun formatCompactTokens(tokens: Long): String = when {
-    tokens >= 1_000_000L -> String.format("%.1fM", tokens / 1_000_000.0)
-    tokens >= 1_000L -> String.format("%.1fK", tokens / 1_000.0)
+    tokens >= 1_000_000_000L -> String.format(java.util.Locale.US, "%.1fB", tokens / 1_000_000_000.0)
+    tokens >= 1_000_000L -> String.format(java.util.Locale.US, "%.1fM", tokens / 1_000_000.0)
+    tokens >= 1_000L -> String.format(java.util.Locale.US, "%.1fK", tokens / 1_000.0)
     else -> tokens.toString()
 }
 

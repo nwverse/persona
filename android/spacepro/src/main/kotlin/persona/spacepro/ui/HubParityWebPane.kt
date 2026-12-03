@@ -1,8 +1,11 @@
 package persona.spacepro.ui
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.graphics.Color as AndroidColor
 import android.net.http.SslError
+import android.view.View
+import android.view.ViewGroup
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -438,8 +441,8 @@ private fun VerifiedHubParityWebView(
             AndroidView(
                 modifier = modifier.clip(RoundedCornerShape(SpatialTokens.CardRadius)),
                 factory = { context ->
-                    WebView(context).apply {
-                        setBackgroundColor(AndroidColor.TRANSPARENT)
+                    SpatialVisibleWebView(context).apply {
+                        setBackgroundColor(AndroidColor.parseColor("#0F1522"))
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = true
                         settings.mediaPlaybackRequiresUserGesture = false
@@ -457,9 +460,12 @@ private fun VerifiedHubParityWebView(
                         )
                         tag = loadKey
                         loadUrl(targetUrl)
+                        onResume()
+                        resumeTimers()
                     }
                 },
                 update = { webView ->
+                    webView.onResume()
                     webView.webViewClient = createHubParityWebViewClient(
                         allowedHubUrl = hubUrl,
                         hubFingerprint = expectedPin,
@@ -473,12 +479,75 @@ private fun VerifiedHubParityWebView(
                     }
                 },
                 onRelease = { webView ->
+                    webView.onPause()
                     webView.stopLoading()
                     webView.loadUrl("about:blank")
                     webView.destroy()
                 },
             )
         }
+    }
+}
+
+/**
+ * PICO OS 6 `SpatialLaunchActivity` keeps the host `DecorView` at `View.INVISIBLE`, causing stock
+ * Android `WebView` (`AwContents`) to stay `document.visibilityState == "hidden"` at 0 FPS.
+ * Reporting `View.VISIBLE` and enforcing hardware-accelerated layers keeps embedded Hub views
+ * and Remote Screen streams rendering smoothly inside spatial windows.
+ */
+internal class SpatialVisibleWebView(context: Context) : WebView(context) {
+    init {
+        try {
+            enableSlowWholeDocumentDraw()
+        } catch (_: Throwable) {
+            // Best-effort for Chromium draw outside standard DecorView visibility.
+        }
+        layoutParams = ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        )
+        setLayerType(View.LAYER_TYPE_HARDWARE, null)
+    }
+
+    override fun getWindowVisibility(): Int = View.VISIBLE
+
+    override fun isShown(): Boolean = visibility == View.VISIBLE
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(View.VISIBLE)
+        ensureSpatialVisible()
+    }
+
+    override fun dispatchWindowVisibilityChanged(visibility: Int) {
+        super.dispatchWindowVisibilityChanged(View.VISIBLE)
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, View.VISIBLE)
+        ensureSpatialVisible()
+    }
+
+    override fun onVisibilityAggregated(isVisible: Boolean) {
+        super.onVisibilityAggregated(true)
+        ensureSpatialVisible()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        ensureSpatialVisible()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w > 0 && h > 0) {
+            ensureSpatialVisible()
+        }
+    }
+
+    private fun ensureSpatialVisible() {
+        onResume()
+        resumeTimers()
+        invalidate()
     }
 }
 
@@ -533,10 +602,10 @@ private fun injectSpatialGlassTheme(webView: WebView) {
             }
             style.textContent = [
               ':root { color-scheme: dark; }',
-              'html, body, #root { background: transparent !important; background-color: transparent !important; }',
-              '.bg-canvas { background-color: rgba(14, 19, 30, 0.34) !important; }',
+              'html, body, #root { width: 100%; height: 100%; min-height: 100vh; min-height: 100dvh; background-color: #0F1522 !important; color: #F1F5F9; }',
+              '.bg-canvas { background-color: rgba(15, 21, 34, 0.92) !important; }',
               '.bg-surface, .bg-inset { background-color: rgba(255, 255, 255, 0.06) !important; backdrop-filter: blur(18px); }',
-              'button, a, [role="button"] { min-height: 40px; }',
+              'button, a, [role="button"] { min-height: 44px; }',
               '::-webkit-scrollbar { width: 6px; height: 6px; }',
               '::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.18); border-radius: 999px; }'
             ].join('\n');

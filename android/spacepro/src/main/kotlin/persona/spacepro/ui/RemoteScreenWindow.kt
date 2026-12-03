@@ -1,6 +1,7 @@
 package persona.spacepro.ui
 
 import android.annotation.SuppressLint
+import android.graphics.Color as AndroidColor
 import android.net.http.SslError
 import android.webkit.SslErrorHandler
 import android.webkit.WebResourceRequest
@@ -258,7 +259,8 @@ private fun HubRemoteScreenWebView(
     AndroidView(
         modifier = modifier.clip(RoundedCornerShape(SpatialTokens.CardRadius)),
         factory = { context ->
-            WebView(context).apply {
+            SpatialVisibleWebView(context).apply {
+                setBackgroundColor(AndroidColor.parseColor("#090D16"))
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
                 settings.mediaPlaybackRequiresUserGesture = false
@@ -269,9 +271,12 @@ private fun HubRemoteScreenWebView(
                 )
                 tag = loadKey
                 loadUrl(streamUrl)
+                onResume()
+                resumeTimers()
             }
         },
         update = { webView ->
+            webView.onResume()
             webView.webViewClient = createPinnedHubWebViewClient(
                 allowedHubUrl = allowedHubUrl,
                 hubFingerprint = hubFingerprint,
@@ -288,6 +293,7 @@ private fun HubRemoteScreenWebView(
             }
         },
         onRelease = { webView ->
+            webView.onPause()
             webView.stopLoading()
             webView.loadUrl("about:blank")
             webView.destroy()
