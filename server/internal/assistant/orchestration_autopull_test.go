@@ -1971,23 +1971,30 @@ func TestAutopullPhaseAncestorsConversationOutcomesPromptAndEviction(t *testing.
 		}
 	})
 
-	t.Run("run_tick_safely_recovers_panic_and_keeps_loop_healthy", func(t *testing.T) {
+	t.Run("tick_panic_propagates_and_clears_running", func(t *testing.T) {
 		s, f, _, _ := newAutopullFixture(t, base, "lead1")
 		putTestTodo(s, &Todo{ID: "t_ready", Title: "Add parser tests", DirectionID: "lead1", CreatedAt: base})
 		s.autopull.mu.Lock()
 		s.autopull.now = func() time.Time { panic("simulated clock panic") }
 		s.autopull.mu.Unlock()
-		// Must not panic out of runAutopullTickSafely, and must leave running == false.
-		s.runAutopullTickSafely(ctx)
+		// A defect in a tick is not swallowed (archguard's recover-site rule), and the tick still leaves running == false.
+		func() {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Fatal("a panic in the tick was swallowed")
+				}
+			}()
+			s.runAutopullTick(ctx)
+		}()
 		s.autopull.mu.Lock()
 		running := s.autopull.running
 		s.autopull.now = func() time.Time { return base }
 		s.autopull.mu.Unlock()
 		if running {
-			t.Fatal("autopull running flag stuck true after panic recovery")
+			t.Fatal("autopull running flag stuck true after a panicking tick")
 		}
 		if got := s.autopullIdleDirectionsTick(ctx); got != 1 || f.sent() != 1 {
-			t.Fatalf("subsequent tick after panic recovery should succeed: woken=%d sends=%d", got, f.sent())
+			t.Fatalf("the tick after a panicking one should succeed: woken=%d sends=%d", got, f.sent())
 		}
 	})
 }

@@ -86,6 +86,7 @@ The **Zero-Block Architecture** guarantees that user interactions (viewing progr
 +---------------------------------------------------------------------------------+
 | Wave 2: Unified Cross-Harness Capabilities (Planned)                            |
 | - Claude: Lossless Fork and confirmed managed-terminal Takeover (#21063)      |
+| - Codex: Approvals, shared starts, desktop queues and async hooks (Completed)  |
 | - Unified Elicitation across Claude, Codex, and AGY                             |
 | - Consistent plan approval and modification feedback                            |
 | - Deep terminal input and queue resilience                                      |
@@ -113,6 +114,12 @@ image attachments and empty-session first-message config (#22017). AGY CLI hooks
 plugin `persona-agy` (`~/.gemini/config/plugins/persona-agy/`) with `SessionStart` / `PostToolUse` hooks, legacy `hooks.json`
 cleanup, in-memory loopback LS / PID association, guarded external-terminal ConnectRPC direct control, and live `default` / `plan`
 mode switching (#22019).
+
+**Wave 2 Codex (#20575, #20985, #22025).** #20983 covers native approvals, plan decisions, and shared starts; #21035 covers
+desktop queues across multiple apps and Codex homes. #22025 adds async-only observation hooks (5-second timeout,
+no Persona `PermissionRequest` hooks), `hooks/list` trust verification, localized `codex-hooks` Doctor diagnostics, and
+idle-only dangling daemon socket recovery (bounded, rate-limited per home, preserving `codex_daemon_socket_gone` when any
+turn is active).
 
 ## Exclusive File Boundaries & Per-Package Ownership
 

@@ -34,7 +34,23 @@ import { replyTranslationStore, ReplyTranslationOwner } from './ReplyTranslation
 import type { ReplyTranslationMode, TranslationPrefsData } from '../core/ReplyTranslation';
 import { conversationTopicsStore } from './ConversationTopicsStore';
 import { parseMessageContent } from '../core/MessageContent';
-import { decodeInteractionDecision, firstBlockingDecision, interactionCanSubmit, isPersonaAskUserQuestion } from './InteractionDecision';
+import {
+  DELEGATED_KEPT_MAX,
+  SECRET_HANDOFF_REFUSED_CODE,
+  SECRET_RUN_ENV_REFUSED_CODE,
+  buildOwnerApprovalReplyBody,
+  decodeInteractionDecision,
+  extractOwnerApprovalPhrase,
+  firstBlockingDecision,
+  interactionCanSubmit,
+  interactionRawData,
+  isPersonaAskUserQuestion,
+  parseDelegatedQuestions,
+  parseInteractionReansweredEvent,
+  parseResolutionInfo,
+  reanswerErrorKey
+} from './InteractionDecision';
+import type { DelegatedAnswer, DelegatedQuestion } from '../core/DelegateDecisions';
 import { ChatAttachments } from './ChatAttachments';
 import { AgentAttentionCard, agentAttentionCards, waitingAgentBadge } from './AgentAttention';
 import type { PreparedAttachmentSend } from './ChatAttachments';
@@ -562,6 +578,120 @@ export class ClientModel {
   private todayTokensEpoch: number = 0;
   readonly questionReadsBook: QuestionReadsBook = new QuestionReadsBook();
   @Trace questionReadsRevision: number = 0;
+  @Trace delegatedRevision: number = 0;
+  private delegatedAnswersList: DelegatedAnswer[] = [];
+  private reansweredAnswers: Map<string, Record<string, string>> = new Map();
+
+  delegatedForSelected(): DelegatedAnswer[] {
+    if (!this.isChat()) return [];
+    const machine = this.selected.machine;
+    const session = this.selected.session || this.selected.id;
+    const group = this.profile.id;
+    const _rev = this.delegatedRevision;
+    return this.delegatedAnswersList.filter((item: DelegatedAnswer) =>
+      item.machineId === machine && item.sessionId === session && (!item.group || item.group === group)
+    );
+  }
+
+  reansweredFor(uid: string): Record<string, string> | undefined {
+    const _rev = this.delegatedRevision;
+    return this.reansweredAnswers.get(uid);
+  }
+
+  dropDelegated(uid: string): void {
+    const next = this.delegatedAnswersList.filter((item: DelegatedAnswer) => item.id !== uid);
+    if (next.length !== this.delegatedAnswersList.length) {
+      this.delegatedAnswersList = next;
+      this.delegatedRevision++;
+    }
+  }
+
+  private clearDelegatedState(): void {
+    this.delegatedAnswersList = [];
+    this.reansweredAnswers.clear();
+    this.delegatedRevision++;
+  }
+
+  private keepDelegatedAnswer(decision: Decision, answeredBy: string, reason: string, answers: Record<string, string>): void {
+    if (decision.kind !== 'question' || answeredBy !== 'assistant') return;
+    const group = this.profile.id;
+    const uid = group ? group + '|' + decision.id : decision.id;
+    if (this.delegatedAnswersList.some((item: DelegatedAnswer) => item.id === uid)) return;
+    const raw = interactionRawData(decision);
+    const questions: DelegatedQuestion[] = parseDelegatedQuestions(raw);
+    const manager = Wire.text(raw, 'manager') || this.profile.manager;
+    const entry: DelegatedAnswer = {
+      id: uid,
+      interactionId: decision.id,
+      group,
+      machineId: decision.machine,
+      sessionId: decision.session,
+      manager,
+      questions,
+      answers,
+      reason,
+      at: Date.now(),
+      reanswerable: questions.length > 0,
+      rawInteraction: raw
+    };
+    const next = this.delegatedAnswersList.concat([entry]);
+    if (next.length > DELEGATED_KEPT_MAX) {
+      next.splice(0, next.length - DELEGATED_KEPT_MAX);
+    }
+    this.delegatedAnswersList = next;
+    this.delegatedRevision++;
+  }
+
+  noteReanswered(uidOrId: string, answers: Record<string, string>): void {
+    const keys = Object.keys(answers);
+    if (!uidOrId || keys.length === 0) return;
+    const candidates: string[] = [uidOrId];
+    if (this.profile.id && !uidOrId.includes('|')) {
+      candidates.push(this.profile.id + '|' + uidOrId);
+    }
+    for (const targetUid of candidates) {
+      const existing = this.reansweredAnswers.get(targetUid) || {};
+      const merged: Record<string, string> = {};
+      for (const k of Object.keys(existing)) merged[k] = existing[k];
+      for (const k of keys) merged[k] = answers[k];
+      this.reansweredAnswers.set(targetUid, merged);
+    }
+    this.delegatedRevision++;
+  }
+
+  canChangeDelegatedAnswer(answer: DelegatedAnswer): boolean {
+    if (!this.connected && !this.demo) return false;
+    const machine = answer.machineId;
+    const sid = answer.sessionId;
+    const row = this.sessions.find((item: ResourceRow) =>
+      item.machine === machine && (item.session || item.id) === sid
+    ) || this.conversations.find((item: ResourceRow) =>
+      (item.session || item.id) === sid && (!item.machine || !machine || item.machine === machine)
+    );
+    if (!row) {
+      return this.isChat() && this.selected.machine === machine && (this.selected.session || this.selected.id) === sid && this.canCompose();
+    }
+    return this.capabilities(row).canSend;
+  }
+
+  async reanswerDelegated(answer: DelegatedAnswer, changedAnswers: Record<string, string>): Promise<string> {
+    if (Object.keys(changedAnswers).length === 0) return tr('delegate_error_no_answer');
+    if ((!this.connected && !this.demo) || !this.repository) return tr('delegate_error_offline');
+    const generation = this.generation, scope = this.scope(), repo = this.repository;
+    try {
+      await repo.reanswer(answer.interactionId, changedAnswers, answer.manager, (): boolean => this.owns(generation, scope));
+      if (!this.owns(generation, scope)) return tr('delegate_error_offline');
+      this.noteReanswered(answer.id, changedAnswers);
+      return '';
+    } catch (error) {
+      if (error instanceof HttpFailure) {
+        const key = reanswerErrorKey(error.status, error.code, error.userMessage);
+        const translated = tr(key);
+        return translated !== key ? translated : (error.userMessage || tr('delegate_error_failed'));
+      }
+      return tr('delegate_error_failed');
+    }
+  }
 
   acceptSidebarConfig(assistant: Record<string,Object>, confirmedEdit: boolean = false): void {
     const existing = Wire.parse(this.sidebarConfig);
@@ -1295,6 +1425,9 @@ export class ClientModel {
     if (!this.connected && this.reconnectPaused && this.error &&
       !(error instanceof HttpFailure && (error.resultUnknown || error.resultPending))) return;
     if (error instanceof HttpFailure) {
+      if (['secret_handoff_elsewhere', 'secret_run_env_elsewhere', 'secret_run_card_only', 'secret_handoff_card_only'].includes(error.code)) {
+        this.error = error.userMessage || error.code; return;
+      }
       if (error.code === 'cloudflare_access_required' || error.code === 'cloudflare_access_rejected') {
         this.stopReconnect(); this.error = error.resultUnknown ? 'result_unknown' : error.code; return;
       }
@@ -1649,6 +1782,7 @@ export class ClientModel {
       this.sendAttempts.clear(); this.feedbackChanged();
       this.sessionsReady = false; this.sessions = []; this.conversations = []; this.machines = []; this.managers = []; this.todos = []; this.knowledge = []; this.inbox = [];
       this.clearPendingDecisions();
+      this.clearDelegatedState();
       this.messages = []; this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.localMessages = []; this.renderedMessages = []; this.echoedMessages.clear(); this.detail = ''; this.reply = ''; this.mainId = ''; this.mainMachineId = ''; this.sidebarConfig = ''; this.navigationSyncStatus = 'unknown'; this.navigationError = ''; this.startPageKey = ''; this.navAuthoritativeConfig = ''; this.navPendingUpload = false; this.navPagesPendingUpload = false; this.navStartPendingUpload = false; this.todayTokens = 0; this.todayTokensRefreshing = false; this.todayTokensEpoch++; this.questionReadsBook.reset(); this.questionReadsRevision++;
       this.unresolvedWrites = []; this.operationState = ''; this.notificationTarget = ''; this.pendingXiaoYiRoute = ''; this.pendingContinuation = ''; this.pendingContinuationDraft = undefined; this.pendingComposeDraft = undefined; this.draftLoading = false; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = false; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.nextSuggestionsValue = null; this.nextSuggestionsLoaded = false; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++;
       this.todosV2 = true; this.todosV2Supported = false; this.todosV2Prefs = defaultClientTodosV2Prefs(); this.labsSeen = null; this.todosV2Saving = false; this.todosV2Conflict = false; this.todosV2Error = ''; this.assistantSettingsRevision++; this.assistantLabsRevision++; this.error = ''; this.hubCompat = 'ok'; this.hubCompatNoticeDismissed = false; if (!this.detached) replyTranslationStore.resetAll();
@@ -1807,7 +1941,21 @@ export class ClientModel {
         const convId = Wire.text(data, 'conversation_id', Wire.text(data, 'conversation'));
         const ver = Wire.number(data, 'version', 0);
         if (convId) conversationTopicsStore.invalidate(this, convId, ver);
+      } else if (type === 'interaction_reanswered') {
+        const parsedRe = parseInteractionReansweredEvent(data);
+        if (parsedRe) this.noteReanswered(parsedRe.id, parsedRe.answers);
       } else if (['interaction', 'interactions', 'interaction_resolved', 'session', 'sessions', 'sessions_delta', 'item', 'items', 'session_delta', 'todo', 'inbox', 'task_plan', 'assistant_feed', 'managers', 'machines'].includes(type)) {
+        if (type === 'interaction_resolved') {
+          const ixObj = Wire.object(data, 'interaction');
+          const resolvedId = Wire.text(data, 'id') || Wire.text(ixObj, 'id');
+          const resInfo = parseResolutionInfo(data);
+          if (resolvedId && resInfo.answered_by === 'assistant') {
+            const matched = this.pendingDecisions.find((item: Decision) => item.id === resolvedId) ||
+              (this.decision?.id === resolvedId ? this.decision : undefined) ||
+              (Object.keys(ixObj).length > 0 ? decodeInteractionDecision(data) : undefined);
+            if (matched) this.keepDelegatedAnswer(matched, resInfo.answered_by, resInfo.reason, resInfo.answers);
+          }
+        }
         if (type === 'inbox') this.inboxRead.change++;
         if (type === 'todo') this.todoRead.change++;
         this.queueRefresh(['session','sessions','sessions_delta','session_delta','machines','managers','todo','inbox'].includes(type));
@@ -3598,7 +3746,58 @@ export class ClientModel {
     if (this.demo && this.demoRepository === repo) this.refreshDemo(); else this.queueRefresh();
     return true;
   }
-  async answer(option: string, values: Record<string, Object>, expected?: Decision, admit?: () => boolean): Promise<void> {
+  async sendOwnerApprovalPhrase(decision: Decision, admit?: () => boolean): Promise<boolean> {
+    if (admit && !admit()) return false;
+    if (!this.connected || !interactionCanSubmit(decision)) return false;
+    const rawData = interactionRawData(decision);
+    const phrase = extractOwnerApprovalPhrase(rawData);
+    const machine = decision.machine || Wire.text(rawData, 'machine_id') || this.selected.machine;
+    const session = decision.session || Wire.text(rawData, 'session_id') ||
+      (this.selected.kind === 'session' ? (this.selected.session || this.selected.id) : '');
+    if (!phrase || !machine || !session) {
+      this.error = 'request_updated';
+      return false;
+    }
+    const canApproveTarget = (): boolean => {
+      if (!this.connected || this.viewerRole === 'answer_only') return false;
+      const targetSession = this.sessions.find((item: ResourceRow) =>
+        item.machine === machine && (item.session || item.id) === session
+      );
+      if (targetSession) return this.capabilities(targetSession).canApprove;
+      const selectedTargetMatches = this.selected.kind === 'session' &&
+        this.selected.machine === machine &&
+        (this.selected.session || this.selected.id) === session;
+      return selectedTargetMatches ? this.canApprove() : true;
+    };
+    if (!canApproveTarget()) return false;
+    const generation = this.generation, scope = this.scope(), repo = this.repo();
+    const raw = decision.raw;
+    const dispatch = (): boolean => this.owns(generation, scope) && this.repository === repo &&
+      decision.status === 'pending' && decision.raw === raw && canApproveTarget() && (!admit || admit());
+    this.error = '';
+    const opId = util.generateRandomUUID().toLowerCase();
+    const replyBody = buildOwnerApprovalReplyBody(decision.id, Wire.text(rawData, 'created_at'), phrase, opId);
+    decision.status = 'pending';
+    try {
+      const reply = await repo.replyOwnerApproval(machine, session, replyBody, opId, dispatch);
+      if (!this.owns(generation, scope) || this.repository !== repo) return false;
+      if (reply['approval_reply'] !== true || Wire.text(reply, 'interaction_id') !== decision.id) {
+        throw new HttpFailure(502, 'owner_approval_unconfirmed');
+      }
+      decision.status = 'resolved';
+      this.pendingDecisions = this.pendingDecisions.filter((item: Decision): boolean => item.id !== decision.id);
+      if (this.decision?.id === decision.id) this.decision = undefined;
+      this.queueRefresh();
+      return true;
+    } catch (error) {
+      if (!this.owns(generation, scope) || this.repository !== repo) return false;
+      decision.status = error instanceof HttpFailure && error.resultPending ? 'pending' : error instanceof HttpFailure && error.resultUnknown ? 'unknown' : 'open';
+      this.failure(error as Error);
+      return false;
+    }
+  }
+
+  async answer(option: string, values: Record<string, Object>, expected?: Decision, admit?: () => boolean, fromCard: boolean = false): Promise<void> {
     if (admit && !admit()) return;
     if (!this.canApprove()) return;
     const row = this.selected, target = this.target();
@@ -3611,6 +3810,7 @@ export class ClientModel {
       this.error = 'request_updated'; return;
     }
     if (!interactionCanSubmit(decision)) return;
+    this.error = '';
     const personaQuestion = isPersonaAskUserQuestion(decision, row.kind);
     const request = new Decision();
     request.id = decision.id; request.raw = decision.raw; request.kind = decision.kind; request.revision = decision.revision;
@@ -3622,10 +3822,53 @@ export class ClientModel {
         !this.pendingDecisionTarget && this.pendingDecisions.length === 0 && this.decision === decision);
     const ownedDecision = decision, previousState = this.operationState; let retiredBeforeSend = false;
     const dispatch = (): boolean => { const allowed = current() && ownedDecision.status === 'pending' && ownedDecision.raw === request.raw && this.canApprove() && (!admit || admit()); if (!allowed) retiredBeforeSend = true; return allowed; };
+    if (option === 'owner_reply') {
+      const rawData = interactionRawData(decision);
+      const phrase = extractOwnerApprovalPhrase(rawData);
+      const requestedPhrase = Wire.text(values, 'phrase');
+      const targetMachine = decision.machine || Wire.text(rawData, 'machine_id') || row.machine;
+      const targetSession = decision.session || Wire.text(rawData, 'session_id') || session;
+      if (!phrase || (requestedPhrase && requestedPhrase !== phrase) || !targetMachine || !targetSession) {
+        this.error = 'request_updated';
+        return;
+      }
+      const opId = util.generateRandomUUID().toLowerCase();
+      const createdAt = Wire.text(rawData, 'created_at');
+      const replyBody = buildOwnerApprovalReplyBody(decision.id, createdAt, phrase, opId);
+      decision.status = 'pending';
+      this.operationState = 'pending';
+      try {
+        const reply = await repo.replyOwnerApproval(targetMachine, targetSession, replyBody, opId, dispatch);
+        if (!current()) return;
+        if (reply['approval_reply'] !== true || Wire.text(reply, 'interaction_id') !== decision.id) {
+          throw new HttpFailure(502, 'owner_approval_unconfirmed');
+        }
+      } catch (error) {
+        if (!current()) return;
+        if (retiredBeforeSend) {
+          if (decision.status === 'pending' && decision.raw === request.raw) {
+            decision.status = 'open';
+            if (this.operationState === 'pending') this.operationState = previousState;
+          }
+          return;
+        }
+        decision.status = error instanceof HttpFailure && error.resultPending ? 'pending' : error instanceof HttpFailure && error.resultUnknown ? 'unknown' : 'open';
+        this.operationState = ['pending', 'unknown'].includes(decision.status) ? decision.status : 'failed';
+        this.failure(error as Error);
+        return;
+      }
+      if (!current()) return;
+      decision.status = 'resolved';
+      this.operationState = 'done';
+      if (this.demo && this.demoRepository === repo) this.refreshDemo();
+      try { await this.loadChat(row); } catch (error) { if (this.owns(generation, scope) && this.target() === target) this.failure(error as Error); }
+      return;
+    }
     decision.status = 'pending';
     if (!personaQuestion) this.operationState = 'pending';
+    let resolveResult: Record<string, Object> = {};
     try {
-      await repo.resolve(request, option, values, util.generateRandomUUID(), dispatch);
+      resolveResult = await repo.resolve(request, option, values, util.generateRandomUUID(), dispatch, fromCard);
     } catch (error) {
       if (!current()) return;
       if (retiredBeforeSend) {
@@ -3642,6 +3885,12 @@ export class ClientModel {
       return;
     }
     if (!current()) return;
+    if (resolveResult['already'] === true && decision.kind === 'question') {
+      const resInfo = parseResolutionInfo(resolveResult);
+      if (resInfo.answered_by === 'assistant') {
+        this.keepDelegatedAnswer(decision, resInfo.answered_by, resInfo.reason, resInfo.answers);
+      }
+    }
     decision.status = 'resolved';
     if (!personaQuestion) this.operationState = 'done';
     if (this.demo && this.demoRepository === repo) this.refreshDemo();
@@ -4251,7 +4500,7 @@ export class ClientModel {
     this.labsSeen = null; this.todosV2Saving = false; this.todosV2Conflict = false; this.todosV2Error = ''; this.assistantSettingsRevision++; this.assistantLabsRevision++;
     this.sendAttempts.clear(); this.feedbackChanged();
     this.demoRepository = new DemoRepository(this.local); this.repository = this.demoRepository;
-    this.selected = new ResourceRow(); this.messages = []; this.publishedSource = undefined; this.revisionItems = []; this.revisionItemsVersion++; this.clearPendingDecisions(); this.pendingContinuationDraft = undefined; this.pendingComposeDraft = undefined; this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.draftLoading = false;
+    this.selected = new ResourceRow(); this.messages = []; this.publishedSource = undefined; this.revisionItems = []; this.revisionItemsVersion++; this.clearPendingDecisions(); this.clearDelegatedState(); this.pendingContinuationDraft = undefined; this.pendingComposeDraft = undefined; this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.draftLoading = false;
     this.localMessages = []; this.renderedMessages = []; this.echoedMessages.clear(); this.unresolvedWrites = []; this.operationState = ''; this.resourceRows = []; this.detail = ''; this.reply = '';
     this.knowledgeKind = 'projects'; this.refreshDemo(); this.error = ''; this.section = 0;
   }
