@@ -320,6 +320,9 @@ func TestUnattendedPermissionPreservesOwnerBoundaries(t *testing.T) {
 			if ix.Private {
 				wantPushes = 0
 			}
+			if wantPushes > 0 {
+				waitFor(t, "owner boundary card pushed", func() bool { return e.pushesOf(ix.ID) == wantPushes })
+			}
 			if e.lastShown(ix.ID).Delegating || e.pushesOf(ix.ID) != wantPushes {
 				t.Fatalf("owner boundary changed: delegating=%v pushes=%d", e.lastShown(ix.ID).Delegating, e.pushesOf(ix.ID))
 			}
