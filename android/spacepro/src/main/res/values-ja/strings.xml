@@ -4,9 +4,7 @@
     <string name="spacepro_nav_settings">設定</string>
     <string name="spacepro_main_chat">メインチャット</string>
     <string name="spacepro_recent_chats">最近</string>
-    <string name="spacepro_new_chat">新しいチャット</string>
     <string name="spacepro_close">閉じる</string>
-    <string name="spacepro_cancel">キャンセル</string>
     <string name="spacepro_send">送信</string>
     <string name="spacepro_retry">再試行</string>
     <string name="spacepro_processing">処理中</string>
@@ -30,7 +28,6 @@
     <string name="spacepro_tools_summary_collapsed">%1$d件のステップを確認済み・タップで展開</string>
     <string name="spacepro_tools_summary_expanded">%1$d件のステップを折りたたむ</string>
     <string name="spacepro_empty_chat">下から会話を開始してください。画面を切り替えても下書きは保持されます。</string>
-    <string name="spacepro_you_label">自分</string>
 
     <string name="spacepro_state_needs_you">要対応</string>
     <string name="spacepro_state_working">作業中</string>
@@ -91,7 +88,6 @@
     <string name="spacepro_voice_orb_subtitle">音声またはクイック操作でアシスタントに指示を送ります。</string>
     <string name="spacepro_voice_orb_listen">音声入力を開始</string>
     <string name="spacepro_voice_orb_stop">音声入力を停止</string>
-    <string name="spacepro_voice_orb_recenter">視点をリセット</string>
     <string name="spacepro_voice_prompt_status">要対応の項目を確認してください</string>
     <string name="spacepro_voice_prompt_summary">作業中のエージェントの進捗をまとめてください</string>
 
@@ -120,7 +116,6 @@
     <string name="spacepro_settings_hooks_desc">PICO OS 6 のインテント、システムQRスキャナー、空間ウィンドウ切り替え向けの安全な参照・ナビゲーションフックです。</string>
     <string name="spacepro_settings_hooks_launch_qr">PICOシステムQRを開く</string>
     <string name="spacepro_settings_hooks_voice_orb">空間ボイスオーブを開く</string>
-    <string name="spacepro_settings_hooks_recenter">コックピット視点をリセット</string>
     <string name="spacepro_settings_hooks_contract_title">エントリー機能（インテント操作と App Functions）</string>
     <string name="spacepro_settings_hooks_appfunctions_registered">Android App Functions として登録済みです。権限を持つシステムアシスタントと adb からこれらのエントリー機能を呼び出せます。</string>
     <string name="spacepro_settings_hooks_appfunctions_unavailable">このシステムでは Android App Functions を利用できません。代わりにインテント操作を使ってください。</string>

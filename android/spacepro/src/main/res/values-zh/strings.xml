@@ -4,9 +4,7 @@
     <string name="spacepro_nav_settings">设置</string>
     <string name="spacepro_main_chat">主对话</string>
     <string name="spacepro_recent_chats">最近</string>
-    <string name="spacepro_new_chat">新对话</string>
     <string name="spacepro_close">关闭</string>
-    <string name="spacepro_cancel">取消</string>
     <string name="spacepro_send">发送</string>
     <string name="spacepro_retry">重试</string>
     <string name="spacepro_processing">处理中</string>
@@ -30,7 +28,6 @@
     <string name="spacepro_tools_summary_collapsed">已执行 %1$d 个步骤 · 点击展开</string>
     <string name="spacepro_tools_summary_expanded">收起 %1$d 个步骤</string>
     <string name="spacepro_empty_chat">在下方输入内容开始对话，切换窗口时草稿会自动保留。</string>
-    <string name="spacepro_you_label">我</string>
 
     <string name="spacepro_state_needs_you">需要你</string>
     <string name="spacepro_state_working">工作中</string>
@@ -91,7 +88,6 @@
     <string name="spacepro_voice_orb_subtitle">说出指令或点击快捷短语，直接交给助手处理。</string>
     <string name="spacepro_voice_orb_listen">开始语音指令</string>
     <string name="spacepro_voice_orb_stop">停止收音</string>
-    <string name="spacepro_voice_orb_recenter">重置空间视角</string>
     <string name="spacepro_voice_prompt_status">看看现在有哪些需要我处理的事项</string>
     <string name="spacepro_voice_prompt_summary">汇总正在运行的 Agent 进度</string>
 
@@ -120,7 +116,6 @@
     <string name="spacepro_settings_hooks_desc">面向 PICO OS 6 系统 Intent、系统扫码与空间窗口路由的安全只读与导航联动钩子。</string>
     <string name="spacepro_settings_hooks_launch_qr">打开 PICO 系统扫码入口</string>
     <string name="spacepro_settings_hooks_voice_orb">打开空间语音小球窗体</string>
-    <string name="spacepro_settings_hooks_recenter">视角回正驾驶舱</string>
     <string name="spacepro_settings_hooks_contract_title">入口功能（Intent 动作与 App Functions）</string>
     <string name="spacepro_settings_hooks_appfunctions_registered">已注册为 Android App Functions。获得授权的系统助手和 adb 可以调用这些入口功能。</string>
     <string name="spacepro_settings_hooks_appfunctions_unavailable">此系统不支持 Android App Functions，请改用 Intent 动作。</string>

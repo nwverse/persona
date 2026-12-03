@@ -14,9 +14,7 @@
     <string name="spacepro_nav_settings">Settings</string>
     <string name="spacepro_main_chat">Main chat</string>
     <string name="spacepro_recent_chats">Recent</string>
-    <string name="spacepro_new_chat">New chat</string>
     <string name="spacepro_close">Close</string>
-    <string name="spacepro_cancel">Cancel</string>
     <string name="spacepro_send">Send</string>
     <string name="spacepro_retry">Retry</string>
     <string name="spacepro_processing">Processing</string>
@@ -40,7 +38,6 @@
     <string name="spacepro_tools_summary_collapsed">Checked %1$d steps · Tap to inspect</string>
     <string name="spacepro_tools_summary_expanded">Hide %1$d steps</string>
     <string name="spacepro_empty_chat">Start a conversation below. Your draft stays saved while you switch views.</string>
-    <string name="spacepro_you_label">You</string>
 
     <string name="spacepro_state_needs_you">Needs you</string>
     <string name="spacepro_state_working">Working</string>
@@ -101,7 +98,6 @@
     <string name="spacepro_voice_orb_subtitle">Speak or pick a quick command to hand off to your assistant.</string>
     <string name="spacepro_voice_orb_listen">Start voice prompt</string>
     <string name="spacepro_voice_orb_stop">Stop listening</string>
-    <string name="spacepro_voice_orb_recenter">Recenter window</string>
     <string name="spacepro_voice_prompt_status">Check what needs my attention</string>
     <string name="spacepro_voice_prompt_summary">Summarize active agent progress</string>
 
@@ -130,7 +126,6 @@
     <string name="spacepro_settings_hooks_desc">Safe read-only and navigation hooks for PICO OS 6 intents, the system QR scanner, and spatial window routing.</string>
     <string name="spacepro_settings_hooks_launch_qr">Open PICO system QR center</string>
     <string name="spacepro_settings_hooks_voice_orb">Open Spatial Voice Orb window</string>
-    <string name="spacepro_settings_hooks_recenter">Recenter spatial cockpit</string>
     <string name="spacepro_settings_hooks_contract_title">Entry functions (intent actions and App Functions)</string>
     <string name="spacepro_settings_hooks_appfunctions_registered">Registered as Android App Functions. System assistants that have permission, and adb, can call these entry functions.</string>
     <string name="spacepro_settings_hooks_appfunctions_unavailable">Android App Functions are not available on this system; use the intent actions instead.</string>
