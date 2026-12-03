@@ -414,8 +414,8 @@ type Service struct {
 	repoRootsMu       sync.Mutex              // pr_number_ref.go: one write of the repository roots at a time
 	repoMirrors       repoMirrorSyncState     // repo_mirrors.go: opt-in low-frequency periodic mirror sync
 	// ownerVerifiesAll: every deployed task asks the owner to verify, not only the big ones (ownerVerifies; tests).
-	ownerVerifiesAll   bool
-	visualEvidenceRoot string // optional contained artifact root for local visual evidence reads (visual_evidence.go)
+	ownerVerifiesAll         bool
+	visualEvidenceRoot       string       // optional contained artifact root for local visual evidence reads (visual_evidence.go)
 	later                    laterBook    // later.go: questions that can wait for a briefing
 	reporters                reporterBook // reporters.go
 	sched                    schedule     // schedule.go
@@ -1184,9 +1184,11 @@ func (s *Service) push(ctx context.Context, n Notification) {
 // pushResult is push with the hub's answer: Held/reason say ln mode kept the notice for the briefing instead of
 // alerting the phone (notify_user shows that to the model).
 func (s *Service) pushResult(ctx context.Context, n Notification) (NotifyResult, error) {
-	n.ID, n.Kind = "ntf_"+randomHex(8), NotifyPush
+	n.Kind = NotifyPush
 	if n.CardID != "" {
 		n.ID = "card:" + n.CardID // a card's push asked for again replaces the one the phone shows (managerPushCollapseID)
+	} else if n.ID == "" {
+		n.ID = "ntf_" + randomHex(8)
 	}
 	// A track's push_cap holds the level (track_attention.go).
 	s.capTrackPush(ctx, &n)

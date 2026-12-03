@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -187,6 +188,30 @@ func (s *Service) historySource(ctx context.Context, machine, method string, par
 	return s.call(context.WithValue(ctx, historySourceKey{}, true), machine, method, params, out)
 }
 
+// historyGeneration reads the current source token without ingesting a page.
+func (s *Service) historyGeneration(ctx context.Context, machine, sid string, through int) (string, error) {
+	var result struct {
+		History string `json:"history"`
+	}
+	if agyCompanionIDRe.MatchString(sid) {
+		// AGY item sequences start at one. Older nodes and companions already
+		// return the current generation on this empty, exclusive older page.
+		// An after_seq page can carry hundreds of items regardless of limit.
+		err := s.historySource(ctx, machine, DeviceSessionItems, map[string]any{"session_id": sid, "before_seq": 1, "limit": 1, "lazy_images": true}, &result)
+		if err == nil && result.History != "" {
+			return result.History, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		result.History = ""
+	}
+	// Keep the existing probe for other runtimes and for an older peer
+	// that did not return a generation on the empty older page.
+	err := s.historySource(ctx, machine, DeviceSessionItems, map[string]any{"session_id": sid, "after_seq": through, "limit": 1, "lazy_images": true}, &result)
+	return result.History, err
+}
+
 func (s *Service) historySession(ctx context.Context, machine, sid string) (proto.Session, bool) {
 	if s.devs != nil {
 		if c, ok := s.physicalDevices().Session(machine, sid); ok {
@@ -222,6 +247,7 @@ type historyParams struct {
 	Limit              int      `json:"limit"`
 	Turns              int      `json:"turns"`
 	LazyImages         bool     `json:"lazy_images"`
+	SkipBackground     bool     `json:"skip_background"` // assistant.handoff: leave the background rounds out of the recent messages (prompts.BackgroundRounds)
 	FoldWork           bool     `json:"fold_work"`
 	Strict             bool     `json:"strict_read"`
 	UserInputs         bool     `json:"user_inputs"`
@@ -313,7 +339,7 @@ func (s *Service) historyCall(ctx context.Context, machine, method string, raw j
 				fresh = c.Rev > 0 && c.Rev == h.Revision && !s.historyDirty(searchKey{machine, p.SessionID})
 			}
 			if fresh {
-				if out, ok := s.historyHandoff(ctx, st, h, false); ok {
+				if out, ok := s.historyHandoff(ctx, st, h, false, p.SkipBackground); ok {
 					return out, true, nil
 				}
 			}
@@ -324,7 +350,7 @@ func (s *Service) historyCall(ctx context.Context, machine, method string, raw j
 			if ctx.Err() != nil {
 				return nil, true, ctx.Err()
 			}
-			if out, ok := s.historyHandoff(ctx, st, h, true); ok {
+			if out, ok := s.historyHandoff(ctx, st, h, true, p.SkipBackground); ok {
 				if !fresh || s.historyMachineOffline(ctx, machine) {
 					var handoff mainHandoff
 					if json.Unmarshal(out, &handoff) == nil {
@@ -876,11 +902,10 @@ func (s *Service) historyRemember(ctx context.Context, st conversationHistorySto
 		}
 	}
 	if upgrades > 0 {
-		var check historyPage
-		err := s.historySource(upgradeCtx, machine, DeviceSessionItems, map[string]any{"session_id": sid, "after_seq": through, "limit": 1, "lazy_images": true}, &check)
+		generation, err := s.historyGeneration(upgradeCtx, machine, sid, through)
 		if err != nil {
 			items = page.Items
-		} else if check.History != "" && check.History != page.History {
+		} else if generation != "" && generation != page.History {
 			return db.ErrConversationHistoryChanged
 		}
 	}
@@ -888,7 +913,9 @@ func (s *Service) historyRemember(ctx context.Context, st conversationHistorySto
 		Revision: revision, FromSeq: from, ThroughSeq: through, Tail: tail, Items: items})
 }
 
-func (s *Service) historyHandoff(ctx context.Context, st conversationHistoryStore, h *db.ConversationHistory, allowPartial bool) (json.RawMessage, bool) {
+// historyHandoff is assistant.handoff read from durable history; skipBackground leaves the background rounds out of
+// the recent messages (prompts.BackgroundRounds, assistant.main_handoff_skips_background).
+func (s *Service) historyHandoff(ctx context.Context, st conversationHistoryStore, h *db.ConversationHistory, allowPartial, skipBackground bool) (json.RawMessage, bool) {
 	if h.TailSeq == nil {
 		return nil, false
 	}
@@ -910,13 +937,18 @@ func (s *Service) historyHandoff(ctx context.Context, st conversationHistoryStor
 			afterCompact = max(afterCompact, row.Item.Seq)
 		}
 	}
+	var rounds prompts.BackgroundRounds
 	for _, row := range rows {
 		it := row.Item
+		background := rounds.In(it)
 		if !row.Complete {
 			result.Partial = true
 			if !allowPartial {
 				return nil, false
 			}
+		}
+		if skipBackground && background {
+			continue
 		}
 		if !row.Complete || it.Seq <= afterCompact || it.Kind != proto.KindText || (it.Role != "user" && it.Role != "assistant") {
 			continue
@@ -1246,14 +1278,13 @@ func (s *Service) historySync(ctx context.Context, st conversationHistoryStore, 
 				if err == nil {
 					// The summary is read through a separate runtime method. Fence a
 					// rewrite between the page and summary reads before checkpointing it.
-					var verified historyPage
 					cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-					verifyErr := s.historySource(cctx, machine, DeviceSessionItems, map[string]any{"session_id": c.SessionID, "after_seq": intValue(fresh.TailSeq), "limit": 1, "lazy_images": true}, &verified)
+					generation, verifyErr := s.historyGeneration(cctx, machine, c.SessionID, intValue(fresh.TailSeq))
 					cancel()
 					if verifyErr != nil {
 						return verifyErr
 					}
-					if verified.History != fresh.History {
+					if generation != fresh.History {
 						return db.ErrConversationHistoryChanged
 					}
 					if err := st.PutConversationSummary(ctx, machine, c.SessionID, fresh.History, fresh.Revision, clip(handoff.Summary, 12000)); err != nil {
