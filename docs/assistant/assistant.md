@@ -1288,7 +1288,9 @@ transcript/usage updates arrive shortly after turn end while the conversation st
 - **Attribution**: the manager sends optional `compact_origin: "auto"` with its `assistant.compact` request.
   Node-initiated main-chat compaction before unattended delivery or idle release records the same origin.
   The native node persists the resulting boundary's exact history/ID and projects its existing `auto` trigger to
-  transcript readers, so clients reuse their localized Automatic label. User commands and old manual boundaries
+  transcript readers, so clients reuse their localized Automatic label. This includes Codex `ContextCompaction`
+  notices without native compact metadata; only a recorded automatic request adds the `auto` projection, without
+  inventing token counts. User commands and old manual boundaries
   keep their original attribution; failed automatic requests cannot claim a later manual boundary.
 - **Safety and silence**: the manager triggers `assistant.compact` only for the active main conversation while it is
   confirmed idle (no running turn, background work, queued or undelivered messages, queued relays, pending interactions,

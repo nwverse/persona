@@ -73,7 +73,7 @@ func (n *Node) automaticCompactItems(id string, f *transcript.File, items []prot
 			boundary := ""
 			for _, it := range page {
 				after = max(after, it.Seq)
-				if it.Compact != nil {
+				if it.Compact != nil || (it.Role == "system" && it.Kind == proto.KindNotice && it.Text == transcript.CompactedNotice) {
 					boundary = it.ID
 					break
 				}
@@ -98,13 +98,20 @@ func (n *Node) automaticCompactItems(id string, f *transcript.File, items []prot
 	st, _ = n.state.get(id)
 	var cloned bool
 	for i, it := range items {
-		if it.Compact == nil || !slices.ContainsFunc(st.AutomaticCompacts, func(r automaticCompact) bool { return r.History == history && r.Boundary != "" && r.Boundary == it.ID }) {
+		// Codex ContextCompaction is a canonical notice without typed metadata.
+		if it.Compact == nil && (it.Role != "system" || it.Kind != proto.KindNotice || it.Text != transcript.CompactedNotice) {
+			continue
+		}
+		if !slices.ContainsFunc(st.AutomaticCompacts, func(r automaticCompact) bool { return r.History == history && r.Boundary != "" && r.Boundary == it.ID }) {
 			continue
 		}
 		if !cloned {
 			items, cloned = slices.Clone(items), true
 		}
-		compact := *it.Compact
+		compact := proto.Compact{}
+		if it.Compact != nil {
+			compact = *it.Compact
+		}
 		compact.Trigger = "auto"
 		items[i].Compact = &compact
 	}
