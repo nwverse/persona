@@ -58,8 +58,7 @@ nonisolated enum AssistantViewLink {
     static func parseInternal(_ raw: String, caseSensitiveHost: Bool = false) -> (host: String, parts: [String])? {
         guard !raw.contains("?"), !raw.contains("#"),
               let components = validatedComponents(raw),
-              let scheme = components.scheme?.lowercased(),
-              scheme == "persona" || scheme == LegacyNames.urlScheme,
+              let scheme = components.scheme?.lowercased(), internalScheme(scheme),
               let rawHost = components.host,
               components.port == nil, components.query == nil, components.fragment == nil else { return nil }
         let host = caseSensitiveHost ? rawHost : rawHost.lowercased()
@@ -81,6 +80,15 @@ nonisolated enum AssistantViewLink {
             return (host, parts)
         default:
             return nil
+        }
+    }
+
+    /// Persona's own scheme, or the previous name's, which a client still opens during a rolling upgrade
+    /// (docs/protocol/rolling-upgrade-compatibility.md).
+    private static func internalScheme(_ scheme: String) -> Bool {
+        switch scheme {
+        case "persona", LegacyNames.urlScheme: true
+        default: false
         }
     }
 
