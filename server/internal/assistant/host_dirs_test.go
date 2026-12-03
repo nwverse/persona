@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -241,5 +242,31 @@ func TestIdlePlanReuseSkipsHostDirs(t *testing.T) {
 				t.Errorf("%s: receipt %q, want only %q", tc.dir, got, tc.want)
 			}
 		}
+	}
+}
+
+// A scheduled round in the home whose previous round still runs the same task is refused and recorded as skipped, as
+// in a repository (TestRoundRefusedForItsPreviousRoundsTaskIsRecordedSkipped): the overlap is only suspected there,
+// and the refusal does not depend on that.
+func TestRoundInHomeIsStillSkippedForItsPreviousRound(t *testing.T) {
+	g := newGrantFixture(t)
+	machine, session := g.round("deps", nil)
+	out, err := roundTaskPlan(g, machine, session, "~")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	g.s.ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/task-plans/"+planIDPattern.FindString(out)+"/start", strings.NewReader(`{"schedule_grant":true}`)))
+	waitFor(t, "the first round's agent", func() bool { return fakeStarts(g.f) == 1 && len(onlyTodo(g.s).Agents) == 1 })
+	g.s.endRound(machine, session, "deps")
+
+	machine, session2 := g.round("deps", nil)
+	_, err = roundTaskPlan(g, machine, session2, "~")
+	var overlap dispatchOverlap
+	if !errors.As(err, &overlap) || overlap.certainty != assistantwire.PlanOverlapCertaintySuspected {
+		t.Fatalf("the next round's same task in the home while the first runs: %v (%+v), want a suspected overlap", err, overlap)
+	}
+	if run := newestRun(t, g.s, "deps", session2); run.Status != runSkipped || !strings.Contains(run.Error, "Update dependencies") {
+		t.Fatalf("the refused round's run = %+v, want skipped with the previous round's task named", run)
 	}
 }
