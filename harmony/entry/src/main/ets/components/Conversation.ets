@@ -59,6 +59,8 @@ import { BranchHistorySheet, BranchSwitcherPill, HistoryBranchBanner, HistoryRea
 import { TranscriptImage } from './TranscriptImage';
 import { BeautifulSendStatus } from './BeautifulSendStatus';
 import { ConversationPhotoViewer } from './ConversationPhotoViewer';
+import { ImageAnnotationEditor } from './ImageAnnotationEditor';
+import { buildDemoAnnotationSamplePng } from '../core/ImageAnnotation';
 import { conversationImageEntries, conversationImageKey, attachmentFileName, messageAttachmentImages } from '../core/MessageImageGallery';
 import type { MessageImageGalleryEntry, LoadedMessageImage, ConversationPhotoRequest } from '../core/MessageImageGallery';
 import { MarkdownText } from './MarkdownText';
@@ -388,6 +390,7 @@ export struct Conversation {
   private focusTimer: number = -1;
   @Local lines: ConversationLine[] = [];
   private photoDialog: promptAction.DialogController | undefined;
+  private annotationDialog: promptAction.DialogController | undefined;
   @Local photoOpen: boolean = false;
   @Local imageGallery: MessageImageGalleryEntry[] = [];
   private imageIndices: Map<string, number> = new Map();
@@ -1320,7 +1323,7 @@ export struct Conversation {
   @Computed get restingSize(): ComposerSize { return restingComposerSize(this.environment.fontScale, this.environment.isCompactSlab); }
   private composerActionSize(): number { return this.composerAvailable() ? this.restingSize.target : Tokens.touch; }
   private inlineKeyboardAction(): boolean { return this.fieldFocused || this.environment.keyboardHeightPx > 0; }
-  private leftActionWidth(size: number): number { return !this.model.demo || this.showContextMenu ? size : 0; }
+  private leftActionWidth(size: number): number { return size; }
   private hasComposerAction(): boolean {
     return this.sending || !!this.model.draft.trim() || this.attachments.attachments.length > 0 || !!this.model.sourceContext || this.primaryStop();
   }
@@ -1531,26 +1534,32 @@ export struct Conversation {
   }
   private preserveInput(event: ClickEvent): boolean { return this.fieldFocused && event.source === SourceType.TouchScreen; }
   private assignChooser(session: ComposerOverlaySession): void {
-    this.chooserItems = session.kind === 'attachments' ? [
-      new ComposerChoice(session, 'photos', tr('photos'), Symbols.apps),
-      new ComposerChoice(session, 'files', tr('files'), Symbols.document),
-      new ComposerChoice(session, 'knowledge', tr('knowledge'), Symbols.document),
-      new ComposerChoice(session, 'todo', tr('todos'), Symbols.calendar),
-      new ComposerChoice(session, 'inbox', tr('inbox'), Symbols.inbox)
-    ] : this.actionItems.map((item: SheetInfo, index: number) => new ComposerChoice(session, String(index), item.title, undefined, item.action));
-    if (session.kind === 'attachments') {
-      this.chooserItems = this.chooserItems.concat([
-        new ComposerChoice(session, 'mention', tr('mention_menu_action'), Symbols.agents)
-      ]);
-      if (NativeVisionTools.isOcrSupported()) {
+    if (session.kind === 'attachments' && this.model.demo) {
+      this.chooserItems = [
+        new ComposerChoice(session, 'demo_annotate', tr('image_editor_demo_entry'), $r('sys.symbol.paintbrush_pointed'))
+      ];
+    } else {
+      this.chooserItems = session.kind === 'attachments' ? [
+        new ComposerChoice(session, 'photos', tr('photos'), Symbols.apps),
+        new ComposerChoice(session, 'files', tr('files'), Symbols.document),
+        new ComposerChoice(session, 'knowledge', tr('knowledge'), Symbols.document),
+        new ComposerChoice(session, 'todo', tr('todos'), Symbols.calendar),
+        new ComposerChoice(session, 'inbox', tr('inbox'), Symbols.inbox)
+      ] : this.actionItems.map((item: SheetInfo, index: number) => new ComposerChoice(session, String(index), item.title, undefined, item.action));
+      if (session.kind === 'attachments') {
         this.chooserItems = this.chooserItems.concat([
-          new ComposerChoice(session, 'ocr', tr('vision_ocr_extract'), Symbols.document)
+          new ComposerChoice(session, 'mention', tr('mention_menu_action'), Symbols.agents)
         ]);
-      }
-      if (NativeVisionTools.isDocScanSupported()) {
-        this.chooserItems = this.chooserItems.concat([
-          new ComposerChoice(session, 'doc_scan', tr('vision_scan_document'), Symbols.document)
-        ]);
+        if (NativeVisionTools.isOcrSupported()) {
+          this.chooserItems = this.chooserItems.concat([
+            new ComposerChoice(session, 'ocr', tr('vision_ocr_extract'), Symbols.document)
+          ]);
+        }
+        if (NativeVisionTools.isDocScanSupported()) {
+          this.chooserItems = this.chooserItems.concat([
+            new ComposerChoice(session, 'doc_scan', tr('vision_scan_document'), Symbols.document)
+          ]);
+        }
       }
     }
     if (session.kind==='attachments' && this.showContextMenu) this.chooserItems=this.chooserItems.concat([new ComposerChoice(session,'actions',tr('more'),Symbols.apps)]);
@@ -1618,19 +1627,20 @@ export struct Conversation {
     this.chooser.sync(this.model, true);
     if (session.owner !== this.model || !this.chooser.current(session) || session.kind === 'actions' && (!this.actionsVisible || session.request !== this.actionsRequest)) return;
     if (session.kind === 'actions') { this.closeChooser(session); choice.action?.(); return; }
-    const local = choice.key === 'photos' || choice.key === 'files' || choice.key === 'ocr' || choice.key === 'doc_scan' || choice.key === 'mention';
+    const local = choice.key === 'photos' || choice.key === 'files' || choice.key === 'ocr' || choice.key === 'doc_scan' || choice.key === 'mention' || choice.key === 'demo_annotate';
     if (!local && !this.chooser.current(session, true)) return;
     this.closeChooser(session);
     if (choice.key === 'actions') this.requestComposerActions(session.preserveInput);
     else if (choice.key === 'photos') this.attachments.choosePhotos();
     else if (choice.key === 'files') this.attachments.chooseFiles();
+    else if (choice.key === 'demo_annotate') { this.openDemoAnnotateEditor(); }
     else if (choice.key === 'mention') { this.triggerMentionInput(); }
     else if (choice.key === 'ocr') { void this.runComposerOcr(); }
     else if (choice.key === 'doc_scan') { this.openDocScanner(); }
     else { this.contextKind = choice.key; this.attachmentSheet = true; }
   }
   private itemEnabled(choice: ComposerChoice): boolean {
-    return this.composerAvailable() && choice.session.owner === this.model && this.chooser.current(choice.session, choice.session.kind === 'attachments' && !['photos', 'files', 'ocr', 'doc_scan', 'mention'].includes(choice.key));
+    return this.composerAvailable() && choice.session.owner === this.model && this.chooser.current(choice.session, choice.session.kind === 'attachments' && !['photos', 'files', 'ocr', 'doc_scan', 'mention', 'demo_annotate'].includes(choice.key));
   }
   private nativeChooser(kind: string): boolean { const session = this.chooser.session; return this.chooser.shown && session?.kind === kind && !session.preserveInput; }
   private recordChooserHeight(choice: ComposerChoice, index: number, height: number): void {
@@ -1669,7 +1679,7 @@ export struct Conversation {
           }.constraintSize({ minHeight: Tokens.input }).padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: Tokens.gap }).width('100%')
             .onAreaChange((_old: Area, area: Area) => this.recordChooserHeight(choice, index, Number(area.height)))
         }.enabled(this.itemEnabled(choice)).onClick(() => this.chooseItem(choice)).attributeModifier(choice)
-          .id('chat.' + (choice.session.kind === 'attachments' ? 'attachment.choice.' : 'action.choice.') + choice.key)
+          .id(choice.key === 'demo_annotate' ? 'chat.attach.demo_annotate' : 'chat.' + (choice.session.kind === 'attachments' ? 'attachment.choice.' : 'action.choice.') + choice.key)
       }, (choice: ComposerChoice) => choice.session.id + ':' + choice.key)
     }.width(this.chooserLayout().width).height(this.chooserLayout().maximumHeight).scrollBar(BarState.Auto)
       .divider({ strokeWidth: Tokens.divider, startMargin: Tokens.page, endMargin: Tokens.page, color: Colors.divider })
@@ -1679,7 +1689,7 @@ export struct Conversation {
       ForEach(this.chooserItems, (choice: ComposerChoice) => {
         MenuItem({ content: choice.title, symbolStartIcon: choice.symbol ? new SymbolGlyphModifier(choice.symbol) : undefined })
           .constraintSize({ minHeight: Tokens.touch }).enabled(this.itemEnabled(choice)).onClick(() => this.chooseItem(choice))
-          .id('chat.' + (choice.session.kind === 'attachments' ? 'attachment.choice.' : 'action.choice.') + choice.key)
+          .id(choice.key === 'demo_annotate' ? 'chat.attach.demo_annotate' : 'chat.' + (choice.session.kind === 'attachments' ? 'attachment.choice.' : 'action.choice.') + choice.key)
       }, (choice: ComposerChoice) => choice.session.id + ':' + choice.key)
     }
   }
@@ -1791,11 +1801,21 @@ export struct Conversation {
   private syncAttachments(): void {
     if (!this.active) this.attachmentSheet = false;
     if (!this.active && this.attachments.picking && !this.model.demo && this.model.isChat() && this.attachmentKey === this.model.target()) return;
-    if (!this.active || !this.model.isChat() || this.model.demo) { this.attachmentKey = ''; this.attachments.close(); return; }
+    if (!this.active || !this.model.isChat()) {
+      this.retireAnnotation();
+      this.attachmentKey = '';
+      this.attachments.close();
+      return;
+    }
     // System pickers may pause the ability and reconnect its transport; the local draft keeps its owner.
     const key = this.model.target(); if (key === this.attachmentKey) return;
+    this.retireAnnotation();
     const host = this.getUIContext().getHostContext(); if (!host) return;
     this.attachmentKey = key;
+    if (this.model.demo) {
+      this.attachments.openDemo(this.model, host as common.UIAbilityContext, this.model.selected);
+      return;
+    }
     const row = this.model.selected; this.attachments.busy = true;
     this.model.restoreLocalDelivery().then(async (): Promise<void> => {
       if (!this.active || this.attachmentKey !== key || this.model.target() !== key) return;
@@ -1922,6 +1942,18 @@ export struct Conversation {
       if (sent && owner.demo && current() && typeof owner.refresh === 'function') void owner.refresh();
       return;
     }
+    if (owner.demo) {
+      const names = this.attachments.attachments.map((item: ChatAttachment) => item.name).join(', ');
+      const messageText = draft.trim() ? owner.prepareMessageText(draft, 'chat_context_image_note') : '[' + tr('annotate') + ': ' + names + ']';
+      const sent = await owner.send(current, messageText);
+      if (sent && current()) {
+        this.attachments.clearDemo();
+        owner.sourceContext = '';
+        owner.updateDraft('');
+        if (typeof owner.refresh === 'function') void owner.refresh();
+      }
+      return;
+    }
     this.sending = true;
     try {
       const hasImage=this.attachments.attachments.some((item:ChatAttachment)=>item.kind==='image');
@@ -1935,6 +1967,10 @@ export struct Conversation {
     finally { this.sending = false; }
   }
   private async preview(item: ChatAttachment): Promise<void> {
+    if (this.model.demo && item.kind === 'image') {
+      this.editAttachmentImage(item.id);
+      return;
+    }
     const host = this.getUIContext().getHostContext(), key = this.attachmentKey; if (!host) return;
     try { await previewAttachment(host as common.UIAbilityContext, item.localPath, item.name, item.mime); }
     catch (_) { if (key === this.attachmentKey) this.attachments.errorKey = 'preview_unavailable'; }
@@ -2601,6 +2637,7 @@ export struct Conversation {
     this.questions.retire(); this.actionIntent = undefined; this.chooser.retire();
     this.onLongDraftHeader(false);
     this.retirePhoto();
+    this.retireAnnotation();
     this.onPrimaryStop(false); this.readingKey = ''; this.readingEpoch++;
     if (this.feedTimer !== -1) clearTimeout(this.feedTimer); this.feedTimer = -1; this.feed.close(); this.feedKey = '';
     this.attachmentKey = ''; this.attachments.close(); this.invalidateRevisionMenuContext(); this.revisionContextKey = '';
@@ -2644,9 +2681,10 @@ export struct Conversation {
     return this.imageIndices.get(this.imageKey(message, kind, source, index)) ?? -1;
   }
   private editReceivedImage(image: LoadedMessageImage): void {
-    const attachments = this.attachments;
-    if (!this.active || this.sending || this.model.demo || image.target !== this.model.target() || this.attachmentKey !== image.target) return;
-    void attachments.editReceivedImage(image.data, image.mime, image.target, image.scope, image.generation, image.hub);
+    if (!this.active || this.sending || image.target !== this.model.target()) return;
+    if (!this.model.demo && this.attachmentKey !== image.target) return;
+    const name = image.source.remotePath ? attachmentFileName(image.source.remotePath) : 'image.png';
+    this.openAnnotationEditor(image.data, image.mime, name, undefined);
   }
   private syncHarmonyShare(): void {
     if (!this.mounted || !this.active) {
@@ -3003,7 +3041,111 @@ export struct Conversation {
     dialog.close();
   }
   @Builder photoContent(request: ConversationPhotoRequest, dialog: promptAction.DialogController) {
-    ConversationPhotoViewer({ request, model:this.model, active:this.active, onClose:() => dialog.close() })
+    ConversationPhotoViewer({
+      request,
+      model: this.model,
+      active: this.active,
+      canAnnotate: true,
+      onClose: () => dialog.close(),
+      onAnnotate: (data: ArrayBuffer, mime: string) => {
+        const entry = request.gallery.entries[request.gallery.selectedIndex];
+        const name = entry?.remotePath ? attachmentFileName(entry.remotePath) : 'annotated.png';
+        dialog.close();
+        this.openAnnotationEditor(data, mime, name, undefined);
+      }
+    })
+  }
+  private openDemoAnnotateEditor(): void {
+    if (!this.active || this.sending || !this.model.isChat()) return;
+    if (!this.attachmentKey) {
+      const host = this.getUIContext().getHostContext();
+      if (host && this.model.demo) {
+        this.attachmentKey = this.model.target();
+        this.attachments.openDemo(this.model, host as common.UIAbilityContext, this.model.selected);
+      }
+    }
+    const sample = buildDemoAnnotationSamplePng();
+    const buf = new ArrayBuffer(sample.byteLength);
+    new Uint8Array(buf).set(sample);
+    this.openAnnotationEditor(buf, 'image/png', 'demo-sample.png', undefined);
+  }
+  private editAttachmentImage(id: string): void {
+    if (!this.active || this.sending || this.attachments.busy) return;
+    const item = this.attachments.attachments.find((entry: ChatAttachment) => entry.id === id);
+    if (!item || item.kind !== 'image') return;
+    const bytes = this.attachments.readAttachmentBytes(id);
+    if (!bytes) {
+      this.getUIContext().getPromptAction().showToast({ message: tr('preview_unavailable') });
+      return;
+    }
+    this.openAnnotationEditor(bytes, item.mime || 'image/png', item.name || 'image.png', item.id);
+  }
+  private openAnnotationEditor(bytes: ArrayBuffer, mime: string, name: string, replaceId?: string): void {
+    if (this.annotationDialog || !this.active || !this.mounted || !this.model.isChat()) return;
+    if (!bytes || !bytes.byteLength) return;
+    const target = this.model.target();
+    const scope = this.model.scope();
+    const hub = this.model.profile.hubId || this.model.profile.id;
+    const dialog = new promptAction.DialogController();
+    this.annotationDialog = dialog;
+    this.getUIContext().getPromptAction().presentCustomDialog(
+      () => this.annotationContent(bytes, mime, name, replaceId, target, scope, hub, dialog),
+      dialog,
+      {
+        width: '100%',
+        height: '100%',
+        alignment: DialogAlignment.Center,
+        cornerRadius: 0,
+        maskColor: Color.Transparent,
+        backgroundColor: Color.Transparent,
+        backgroundBlurStyle: BlurStyle.NONE,
+        transition: this.environment.reduceMotion ? TransitionEffect.IDENTITY : TransitionEffect.OPACITY.animation({ duration: 160 }),
+        onDidDisappear: () => this.finishAnnotation(dialog)
+      }
+    ).then(() => {
+      if (this.annotationDialog !== dialog) dialog.close();
+    }).catch(() => {
+      if (this.annotationDialog !== dialog) return;
+      this.finishAnnotation(dialog);
+      if (this.mounted && this.active) {
+        this.getUIContext().getPromptAction().showToast({ message: tr('preview_unavailable') });
+      }
+    });
+  }
+  private finishAnnotation(dialog: promptAction.DialogController): void {
+    if (this.annotationDialog !== dialog) return;
+    this.annotationDialog = undefined;
+  }
+  private retireAnnotation(): void {
+    const dialog = this.annotationDialog;
+    if (!dialog) return;
+    this.finishAnnotation(dialog);
+    dialog.close();
+  }
+  @Builder annotationContent(
+    bytes: ArrayBuffer,
+    mime: string,
+    name: string,
+    replaceId: string | undefined,
+    expectedTarget: string,
+    expectedScope: string,
+    expectedHub: string,
+    dialog: promptAction.DialogController
+  ) {
+    ImageAnnotationEditor({
+      sourceBytes: bytes,
+      sourceMime: mime,
+      sourceName: name,
+      onCancel: () => dialog.close(),
+      onDone: (pngBytes: ArrayBuffer, outMime: string, outName: string) => {
+        dialog.close();
+        if (!this.active || !this.mounted || this.model.target() !== expectedTarget ||
+          this.model.scope() !== expectedScope || (this.model.profile.hubId || this.model.profile.id) !== expectedHub) {
+          return;
+        }
+        void this.attachments.attachAnnotatedImageBytes(pngBytes, outMime, outName, replaceId);
+      }
+    })
   }
   @Builder workImages(message: ChatMessage, step: ToolInspectionStep) {
     ForEach(step.images.slice(), (item: TranscriptItem) => {
@@ -4516,7 +4658,7 @@ export struct Conversation {
       }
       if (this.model.hasForwardContext()) PhoneChatForwardTray({model:this.model})
       AttachmentStrip({ attachments: this.attachments.attachments, errorKey: this.attachments.errorKey, actionsEnabled: !this.sending && !this.attachments.busy,
-          onRemove: (id: string) => this.attachments.remove(id), onEdit: (id: string) => this.attachments.editPhoto(id), onPreview: (item: ChatAttachment) => this.preview(item) })
+          onRemove: (id: string) => this.attachments.remove(id), onEdit: (id: string) => this.editAttachmentImage(id), onPreview: (item: ChatAttachment) => this.preview(item) })
       ForEach(this.model.draftMessageQuotes(),(ref:Record<string,Object>) => {
         Row({space:Tokens.gap}) {
           Rect().width(3).height(28).fill(Colors.ai).borderRadius(Tokens.radiusCapsule)
@@ -4698,7 +4840,7 @@ export struct Conversation {
         }.id(this.editorAnchorId)
           .onAreaChange((_old: Area, area: Area) => { this.editorLeft = Number(area.globalPosition.x); this.editorTop = Number(area.globalPosition.y); this.editorWidth = Number(area.width); this.editorHeight = Number(area.height); })
           .bindPopup(this.chooser.shown && this.chooser.session?.preserveInput === true, this.chooserPopupOptions())
-        if (!this.model.demo || this.showContextMenu || this.expandedComposer() && this.inlineKeyboardAction()) GridCol({ span: this.verticalActions() ? this.composerColumns() : this.leftColumns(), order: this.expandedComposer() ? this.verticalActions() ? 2 : 1 : 0 }) {
+        GridCol({ span: this.verticalActions() ? this.composerColumns() : this.leftColumns(), order: this.expandedComposer() ? this.verticalActions() ? 2 : 1 : 0 }) {
           Row({ space: this.expandedComposer() ? Tokens.fine : Tokens.gap }) {
             if (!this.model.demo) Button({ type: ButtonType.Circle }) { SymbolGlyph(Symbols.plus).fontSize(String(this.restingSize.plus) + 'vp').fontWeight(FontWeight.Regular).fontColor([this.toolInk()]) }
               .attributeModifier(ButtonStyles.quiet).width(this.composerActionSize()).height(this.composerActionSize()).padding(0)
@@ -4708,12 +4850,26 @@ export struct Conversation {
               .bindMenu(this.nativeChooser('attachments'), this.attachmentNativeMenu, this.attachmentMenuOptions())
               .parallelGesture(LongPressGesture().onAction(() => { if (this.showContextMenu) this.requestComposerActions(false); }))
               .bindContextMenu(this.nativeChooser('actions'), this.attachmentNativeMenu, this.actionContextMenuOptions())
-            if (this.showContextMenu && this.model.demo) Button({ type: ButtonType.Circle }) {
+            else if (this.showContextMenu && this.model.demo) Button({ type: ButtonType.Circle }) {
               SymbolGlyph(Symbols.plus).fontSize(String(this.restingSize.plus) + 'vp').fontWeight(FontWeight.Regular).fontColor([this.toolInk()])
             }
-              .attributeModifier(ButtonStyles.quiet).width(this.composerActionSize()).height(this.composerActionSize()).padding(0).accessibilityText(tr('more')).onClick((event: ClickEvent) => { Haptics.tap(); this.openComposerActions(event); })
+              .attributeModifier(ButtonStyles.quiet).width(this.composerActionSize()).height(this.composerActionSize()).padding(0)
+              .responseRegion(ButtonStyles.touchRegion(this.composerActionSize()))
+              .accessibilityText(tr('attach'))
+              .enabled(!this.sending && !this.attachments.busy && !this.model.draftLoading)
+              .onClick((event: ClickEvent) => { Haptics.tap(); this.openAttachmentChooser(event); }).id('chat.attach')
+              .bindMenu(this.nativeChooser('attachments'), this.attachmentNativeMenu, this.attachmentMenuOptions())
               .parallelGesture(LongPressGesture().onAction(() => this.requestComposerActions(false)))
-              .bindContextMenu(this.nativeChooser('actions'), this.attachmentNativeMenu, this.actionContextMenuOptions()).id('chat.more')
+              .bindContextMenu(this.nativeChooser('actions'), this.attachmentNativeMenu, this.actionContextMenuOptions())
+            else Button({ type: ButtonType.Circle }) {
+              SymbolGlyph(Symbols.plus).fontSize(String(this.restingSize.plus) + 'vp').fontWeight(FontWeight.Regular).fontColor([this.toolInk()])
+            }
+              .attributeModifier(ButtonStyles.quiet).width(this.composerActionSize()).height(this.composerActionSize()).padding(0)
+              .responseRegion(ButtonStyles.touchRegion(this.composerActionSize()))
+              .accessibilityText(tr('attach'))
+              .enabled(!this.sending && !this.attachments.busy && !this.model.draftLoading)
+              .onClick((event: ClickEvent) => { Haptics.tap(); this.openAttachmentChooser(event); }).id('chat.attach')
+              .bindMenu(this.nativeChooser('attachments'), this.attachmentNativeMenu, this.attachmentMenuOptions())
             if (this.expandedComposer() && this.inlineKeyboardAction()) this.hideKeyboard(false)
           }.width('100%').padding({left:this.expandedComposer() ? Tokens.fine : 0}).constraintSize({ minHeight: this.composerActionSize() }).alignItems(VerticalAlign.Center)
         }
