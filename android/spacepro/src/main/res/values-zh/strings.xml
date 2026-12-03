@@ -134,4 +134,22 @@
     <string name="spacepro_voice_orb_error">没有听清，请再试一次。</string>
     <string name="spacepro_voice_orb_not_connected">请先连接到你的 hub，然后再试一次。</string>
     <string name="spacepro_remote_screen_unknown_machine">这台电脑不在当前 hub 上，请从电脑列表打开远程屏幕。</string>
+    <string name="spacepro_attach_photo">拍照</string>
+    <string name="spacepro_photo_capturing">正在打开相机…</string>
+    <string name="spacepro_photo_uploading">正在把照片发送到电脑…</string>
+    <string name="spacepro_photo_ready">可以发送</string>
+    <string name="spacepro_photo_remove">移除照片</string>
+    <plurals name="spacepro_photo_count">
+        <item quantity="other">%1$d 张照片</item>
+    </plurals>
+    <string name="spacepro_photo_only_text">请看图片</string>
+    <string name="spacepro_photo_no_camera">这台头显没有应用可用的相机。请改用手机发送照片。</string>
+    <string name="spacepro_photo_no_camera_app">这台头显上没有相机应用。请改用手机发送照片。</string>
+    <string name="spacepro_photo_permission_denied">拍照需要相机权限。请在设置中允许，或改用手机发送照片。</string>
+    <string name="spacepro_photo_capture_failed">拍照失败，请重试。</string>
+    <string name="spacepro_photo_upload_offline">正在重新连接 hub。恢复在线后会发送照片。</string>
+    <string name="spacepro_photo_upload_too_large">照片太大，无法发送。</string>
+    <string name="spacepro_photo_upload_unsupported">需要先更新 hub 或电脑上的服务才能发送照片。</string>
+    <string name="spacepro_photo_upload_failed">照片发送失败。请重试，消息已保留。</string>
+    <string name="spacepro_photo_demo_unavailable">发送照片需要连接 hub。请先配对你的 hub 电脑。</string>
 </resources>

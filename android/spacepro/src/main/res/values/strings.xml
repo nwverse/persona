@@ -144,4 +144,23 @@
     <string name="spacepro_voice_orb_error">Couldn\'t hear that. Try again.</string>
     <string name="spacepro_voice_orb_not_connected">Connect to your hub first, then try again.</string>
     <string name="spacepro_remote_screen_unknown_machine">This computer isn\'t on this hub. Open Remote Screen from the computer list.</string>
+    <string name="spacepro_attach_photo">Take photo</string>
+    <string name="spacepro_photo_capturing">Opening camera…</string>
+    <string name="spacepro_photo_uploading">Sending photo to your computer…</string>
+    <string name="spacepro_photo_ready">Ready to send</string>
+    <string name="spacepro_photo_remove">Remove photo</string>
+    <plurals name="spacepro_photo_count">
+        <item quantity="one">%1$d photo</item>
+        <item quantity="other">%1$d photos</item>
+    </plurals>
+    <string name="spacepro_photo_only_text">Please look at the image</string>
+    <string name="spacepro_photo_no_camera">This headset has no camera that apps can use. Send the photo from your phone instead.</string>
+    <string name="spacepro_photo_no_camera_app">No camera app on this headset. Send the photo from your phone instead.</string>
+    <string name="spacepro_photo_permission_denied">Camera access is needed to take a photo. Allow it in Settings, or send the photo from your phone.</string>
+    <string name="spacepro_photo_capture_failed">Couldn\'t take the photo. Try again.</string>
+    <string name="spacepro_photo_upload_offline">Reconnecting to your hub. The photo will be sent once you\'re back online.</string>
+    <string name="spacepro_photo_upload_too_large">The photo is too large to send.</string>
+    <string name="spacepro_photo_upload_unsupported">Your hub or computer needs an update before photos can be sent.</string>
+    <string name="spacepro_photo_upload_failed">Couldn\'t send the photo. Try again; your message is kept.</string>
+    <string name="spacepro_photo_demo_unavailable">Photos need a connected hub. Pair your hub machine to send one.</string>
 </resources>

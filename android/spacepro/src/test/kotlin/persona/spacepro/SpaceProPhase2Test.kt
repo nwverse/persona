@@ -1,10 +1,39 @@
 package persona.spacepro
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import persona.core.contracts.CoreText
+import persona.core.contracts.HubScope
+import persona.core.contracts.ImageLimits
+import persona.core.contracts.SessionKey
+import persona.core.contracts.api.ChatComposerService
+import persona.core.contracts.api.ComposerDelivery
+import persona.core.contracts.api.ComposerOperationException
+import persona.core.contracts.api.MessageRequest
+import persona.core.contracts.api.MessageTransport
+import persona.core.contracts.api.MessageTransportResult
+import persona.core.domain.messageText
+import persona.spacepro.photo.PendingPhoto
+import persona.spacepro.photo.PhotoAttachmentReducer
+import persona.spacepro.photo.PhotoEvent
+import persona.spacepro.photo.PhotoFailure
+import persona.spacepro.photo.PhotoMessage
+import persona.spacepro.photo.PhotoSizingPolicy
+import persona.spacepro.photo.PhotoState
+import persona.spacepro.photo.SendGate
+import persona.spacepro.state.OptimisticStatus
+import persona.spacepro.state.SpatialAppController
+import persona.spacepro.state.WorkspaceMode
 import persona.spacepro.voice.OrbColor
 import persona.spacepro.voice.OrbRepeat
 import persona.spacepro.voice.OrbTargetKind
@@ -12,8 +41,11 @@ import persona.spacepro.voice.OrbTween
 import persona.spacepro.voice.OrbVisual
 import persona.spacepro.voice.VoiceOrbState
 import persona.spacepro.voice.VoiceOrbVisuals
+import java.io.File
+import javax.xml.parsers.DocumentBuilderFactory
 
 /** Phase 2 of the PICO Space Pro client (#21529). Plain JVM: nothing here may load `android.*` or PICO engine classes. */
+@OptIn(ExperimentalCoroutinesApi::class)
 class SpaceProPhase2Test {
 
     // region orb
@@ -144,6 +176,309 @@ class SpaceProPhase2Test {
         assertFalse(VoiceOrbVisuals.of(VoiceOrbState.Idle) == VoiceOrbVisuals.of(VoiceOrbState.Starting))
         assertEquals(OrbColor(1f, 0f, 0f), OrbColor.rgb(0xFF0000))
         assertEquals(OrbColor(0.5f, 0f, 0f, 0.5f), OrbColor(1f, 0f, 0f, 0.5f).scaled(0.5f))
+    }
+
+    // endregion
+
+    // region photo
+
+    private val photoSession = SessionKey("mac-a", "assistant-1")
+    private val remotePath = "/Users/me/uploads/2026-12-03/photo-1.jpg"
+
+    @Test
+    fun photoSizingNeverEnlargesAndKeepsTheAspect() {
+        assertEquals(800 to 600, PhotoSizingPolicy.targetSize(800, 600, 1600))
+        assertEquals(1600 to 1200, PhotoSizingPolicy.targetSize(4000, 3000, 1600))
+        assertEquals(900 to 1600, PhotoSizingPolicy.targetSize(1800, 3200, 1600))
+        assertEquals(1600 to 1, PhotoSizingPolicy.targetSize(10_000, 2, 1600))
+    }
+
+    @Test
+    fun photoLadderFollowsThePhoneComposer() {
+        val standard = PhotoSizingPolicy.ladder(ImageLimits.Standard)
+        assertEquals(listOf(1600 to 75, 1600 to 60, 1280 to 60), standard.map { it.maxSide to it.quality })
+        assertEquals(1000, PhotoSizingPolicy.ladder(ImageLimits(maxSide = 1000)).last().maxSide)
+        assertTrue(PhotoSizingPolicy.fits(ImageLimits.DEFAULT_IMAGE_BYTES, ImageLimits.Standard))
+        assertFalse(PhotoSizingPolicy.fits(ImageLimits.DEFAULT_IMAGE_BYTES + 1, ImageLimits.Standard))
+        assertEquals(1, PhotoSizingPolicy.roomFor(0, ImageLimits.Standard))
+        assertEquals(0, PhotoSizingPolicy.roomFor(1, ImageLimits.Standard))
+        assertEquals(0, PhotoSizingPolicy.roomFor(0, ImageLimits(perMessage = 0)))
+    }
+
+    @Test
+    fun photoReducerWalksCaptureToReady() {
+        var list = PhotoAttachmentReducer.reduce(emptyList(), PhotoEvent.CaptureStarted("p", "p.jpg"))
+        assertEquals(PhotoState.Capturing, list.single().state)
+        list = PhotoAttachmentReducer.reduce(list, PhotoEvent.Captured("p", "/cache/camera-p.jpg"))
+        assertEquals(PhotoState.Staging, list.single().state)
+        list = PhotoAttachmentReducer.reduce(list, PhotoEvent.Staged("p", "/cache/upload-p.jpg"))
+        assertEquals(PendingPhoto("p", "/cache/upload-p.jpg", "p.jpg", PhotoState.Uploading), list.single())
+        list = PhotoAttachmentReducer.reduce(list, PhotoEvent.Uploaded("p", remotePath))
+        assertEquals(PhotoState.Ready(remotePath), list.single().state)
+        assertEquals(emptyList<PendingPhoto>(), PhotoAttachmentReducer.reduce(list, PhotoEvent.Removed("p")))
+    }
+
+    @Test
+    fun photoReducerFailuresAndRetries() {
+        val uploading = listOf(PendingPhoto("p", "/cache/upload-p.jpg", "p.jpg", PhotoState.Uploading))
+        val tooLarge = PhotoAttachmentReducer.reduce(uploading, PhotoEvent.UploadFailed("p", PhotoFailure.UploadTooLarge, false))
+        assertEquals(PhotoState.Failed(PhotoFailure.UploadTooLarge, false), tooLarge.single().state)
+        assertEquals(tooLarge, PhotoAttachmentReducer.reduce(tooLarge, PhotoEvent.RetryRequested("p")))
+        assertFalse(PhotoFailure.UploadTooLarge.retryable)
+
+        val failed = PhotoAttachmentReducer.reduce(uploading, PhotoEvent.UploadFailed("p", PhotoFailure.UploadFailed, true))
+        assertEquals(PhotoState.Uploading, PhotoAttachmentReducer.reduce(failed, PhotoEvent.RetryRequested("p")).single().state)
+
+        val started = PhotoAttachmentReducer.reduce(emptyList(), PhotoEvent.CaptureStarted("c", "c.jpg"))
+        assertEquals(emptyList<PendingPhoto>(), PhotoAttachmentReducer.reduce(started, PhotoEvent.CaptureCancelled("c")))
+        assertEquals(emptyList<PendingPhoto>(), PhotoAttachmentReducer.reduce(started, PhotoEvent.CaptureFailed("c", PhotoFailure.Cancelled)))
+        val noApp = PhotoAttachmentReducer.reduce(started, PhotoEvent.CaptureFailed("c", PhotoFailure.NoCameraApp))
+        assertEquals(PhotoState.Failed(PhotoFailure.NoCameraApp, false), noApp.single().state)
+        val captureFailed = PhotoAttachmentReducer.reduce(started, PhotoEvent.CaptureFailed("c", PhotoFailure.CaptureFailed))
+        // Nothing was kept from a failed capture: retrying opens the camera again.
+        assertEquals(PhotoState.Capturing, PhotoAttachmentReducer.reduce(captureFailed, PhotoEvent.RetryRequested("c")).single().state)
+
+        assertEquals(uploading, PhotoAttachmentReducer.reduce(uploading, PhotoEvent.Uploaded("unknown", remotePath)))
+    }
+
+    @Test
+    fun uploadFailuresMapToPhotoWords() {
+        assertEquals(PhotoFailure.UploadOffline, PhotoAttachmentReducer.uploadFailureFor(CoreText.Key.ComposerUploadOffline))
+        assertEquals(PhotoFailure.UploadTooLarge, PhotoAttachmentReducer.uploadFailureFor(CoreText.Key.ComposerFileTooLarge))
+        assertEquals(PhotoFailure.UploadTooLarge, PhotoAttachmentReducer.uploadFailureFor(CoreText.Key.UploadTooLarge))
+        assertEquals(PhotoFailure.UploadUnsupported, PhotoAttachmentReducer.uploadFailureFor(CoreText.Key.UploadHubUnsupported))
+        assertEquals(PhotoFailure.UploadUnsupported, PhotoAttachmentReducer.uploadFailureFor(CoreText.Key.UploadNodeOutdated))
+        assertEquals(PhotoFailure.UploadFailed, PhotoAttachmentReducer.uploadFailureFor(CoreText.Key.UploadFailed))
+        val unrelated = CoreText.Key.entries.first { it !in mappedUploadKeys && it != CoreText.Key.UploadFailed }
+        assertEquals(PhotoFailure.UploadFailed, PhotoAttachmentReducer.uploadFailureFor(unrelated))
+    }
+
+    private val mappedUploadKeys = setOf(
+        CoreText.Key.ComposerUploadOffline, CoreText.Key.ComposerFileTooLarge, CoreText.Key.UploadTooLarge,
+        CoreText.Key.UploadHubUnsupported, CoreText.Key.UploadNodeOutdated,
+    )
+
+    @Test
+    fun photoMessageRoundTripsThroughTheSharedReader() {
+        val composed = PhotoMessage.compose("look", listOf(remotePath), "Please look at the image")
+        assertTrue(composed.endsWith("\n\n<attached_images>\n$remotePath\n</attached_images>"))
+        assertEquals("look", PhotoMessage.shown(composed).text)
+        assertEquals(listOf(remotePath), PhotoMessage.shown(composed).images)
+        assertEquals(messageText(composed, files = false), PhotoMessage.shown(composed))
+
+        val photoOnly = PhotoMessage.compose("  ", listOf(remotePath), "请看图片") // i18n-ignore: wire data
+        assertTrue(photoOnly.startsWith("请看图片\n\n<attached_images>")) // i18n-ignore: wire data
+        assertEquals("look", PhotoMessage.compose("look", emptyList(), "unused"))
+    }
+
+    /** Literal copies of `ChatComposerState.composerPhotoStandIns`: wire data the phone and web match, not interface copy. */
+    private val phonePhotoStandIns = setOf(
+        "Please look at the image", "Please look at the images", "Please look at the photos", "See the images",
+        "请看图片", // i18n-ignore: wire data
+        "画像を見てください", // i18n-ignore: wire data
+    )
+
+    @Test
+    fun photoOnlyWordsAreStandInsTheOtherClientsRecognise() {
+        val res = File("src/main/res")
+        assertTrue("run from the module directory", res.isDirectory)
+        val factory = DocumentBuilderFactory.newInstance()
+        for (dir in listOf("values", "values-zh", "values-ja")) {
+            val doc = factory.newDocumentBuilder().parse(File(res, "$dir/strings.xml"))
+            val strings = doc.getElementsByTagName("string")
+            val value = (0 until strings.length).map { strings.item(it) }
+                .single { it.attributes.getNamedItem("name").nodeValue == "spacepro_photo_only_text" }.textContent
+            assertTrue("$dir: $value", value in phonePhotoStandIns)
+        }
+        assertTrue(PhotoMessage.ENGLISH_PHOTO_ONLY in phonePhotoStandIns)
+    }
+
+    @Test
+    fun sendGateWaitsForPhotos() {
+        fun photo(state: PhotoState) = PendingPhoto("p", "", "p.jpg", state)
+        assertEquals(SendGate.Empty, PhotoMessage.canSend(" ", emptyList()))
+        assertEquals(SendGate.Ready, PhotoMessage.canSend("hi", emptyList()))
+        assertEquals(SendGate.Ready, PhotoMessage.canSend("", listOf(photo(PhotoState.Ready(remotePath)))))
+        assertEquals(SendGate.Ready, PhotoMessage.canSend("hi", listOf(photo(PhotoState.Ready(remotePath)))))
+        for (busy in listOf(PhotoState.Capturing, PhotoState.Staging, PhotoState.Uploading)) {
+            assertEquals(SendGate.PhotosNotReady, PhotoMessage.canSend("hi", listOf(photo(busy))))
+        }
+        assertEquals(
+            SendGate.PhotosNotReady,
+            PhotoMessage.canSend("hi", listOf(photo(PhotoState.Failed(PhotoFailure.UploadFailed, true)))),
+        )
+    }
+
+    private class FakeTransport : MessageTransport {
+        val requests = mutableListOf<MessageRequest>()
+        var next = CompletableDeferred<MessageTransportResult>()
+        override val readyToSend: StateFlow<Boolean> = MutableStateFlow(true)
+        override val supportsClientOps: Boolean = true
+        override suspend fun send(request: MessageRequest): MessageTransportResult {
+            requests += request
+            return next.await()
+        }
+    }
+
+    private class FakeComposer(private val outcome: () -> String) : ChatComposerService {
+        val uploads = mutableListOf<Pair<String, String?>>()
+        override val deliveries: StateFlow<Map<String, ComposerDelivery>> = MutableStateFlow(emptyMap())
+        override suspend fun upload(session: SessionKey, name: String, file: File): String {
+            uploads += name to null
+            return outcome()
+        }
+        override suspend fun upload(session: SessionKey, name: String, file: File, destination: String): String {
+            uploads += name to destination
+            return outcome()
+        }
+        override suspend fun interrupt(session: SessionKey) = Unit
+        override suspend fun retryRefused(clientMessageId: String, clearDraft: Boolean): ComposerDelivery =
+            throw UnsupportedOperationException()
+    }
+
+    private val photoHub = HubScope("hub-1", "gen-1")
+    private val stagedFile = File("build/photo-test/upload-photo.jpg")
+
+    /** A controller with one Ready photo in [photoSession]'s composer, uploaded through [composer]. */
+    private suspend fun controllerWithReadyPhoto(
+        controller: SpatialAppController,
+        transport: FakeTransport,
+        composer: FakeComposer,
+    ): String {
+        controller.installLiveTransportsForTest(photoHub, transport, composer)
+        val id = requireNotNull(controller.beginPhotoCapture(photoSession))
+        controller.uploadStagedPhoto(photoSession, id, stagedFile)
+        return id
+    }
+
+    @Test
+    fun sendingAPhotoShowsProcessingAtOnceAndClearsOnAccept() = runTest {
+        val controller = SpatialAppController(backgroundScope)
+        val transport = FakeTransport()
+        val composer = FakeComposer { remotePath }
+        val id = controllerWithReadyPhoto(controller, transport, composer)
+        assertEquals(listOf("$id.jpg" to "attachment"), composer.uploads)
+        assertEquals(PhotoState.Ready(remotePath), controller.state.value.pendingPhotos.getValue(photoSession).single().state)
+
+        controller.updateDraft(photoSession, "what is this?")
+        controller.sendMessage(photoSession, "what is this?")
+        // Super Rule 5: Processing is on screen before the transport answers.
+        val bubble = controller.state.value.optimisticMessages.getValue(photoSession).single()
+        assertEquals(OptimisticStatus.Processing, bubble.status)
+        assertEquals("what is this?", bubble.text)
+        assertEquals(listOf(remotePath), bubble.photoPaths)
+        assertNull(controller.state.value.pendingPhotos[photoSession])
+        assertEquals("", controller.state.value.drafts[photoSession])
+
+        runCurrent()
+        assertEquals(
+            "what is this?\n\n<attached_images>\n$remotePath\n</attached_images>",
+            transport.requests.single().text,
+        )
+        transport.next.complete(MessageTransportResult.Accepted)
+        runCurrent()
+        val state = controller.state.value
+        assertEquals(OptimisticStatus.Delivered, state.optimisticMessages.getValue(photoSession).single().status)
+        assertNull(state.pendingPhotos[photoSession])
+        assertEquals("", state.drafts[photoSession])
+    }
+
+    @Test
+    fun anUnsentPhotoMessageComesBackAsWordsAndAReadyPhoto() = runTest {
+        for (failure in listOf(MessageTransportResult.NoReceipt, MessageTransportResult.NotSent, MessageTransportResult.HubError(error = "boom"))) {
+            val controller = SpatialAppController(backgroundScope)
+            val transport = FakeTransport()
+            val composer = FakeComposer { remotePath }
+            val id = controllerWithReadyPhoto(controller, transport, composer)
+            controller.sendMessage(photoSession, "look")
+            runCurrent()
+            transport.next.complete(failure)
+            runCurrent()
+            val state = controller.state.value
+            assertEquals("$failure", "look", state.drafts[photoSession])
+            assertEquals(PendingPhoto(id, "", "$id.jpg", PhotoState.Ready(remotePath)), state.pendingPhotos.getValue(photoSession).single())
+            assertEquals(OptimisticStatus.Failed, state.optimisticMessages.getValue(photoSession).single().status)
+            assertEquals("no second upload", 1, composer.uploads.size)
+        }
+    }
+
+    @Test
+    fun retryingAnIdenticalPhotoMessageReusesItsId() = runTest {
+        val controller = SpatialAppController(backgroundScope)
+        val transport = FakeTransport()
+        controllerWithReadyPhoto(controller, transport, FakeComposer { remotePath })
+        controller.sendMessage(photoSession, "")
+        runCurrent()
+        transport.next.complete(MessageTransportResult.NoReceipt)
+        runCurrent()
+        assertEquals("", controller.state.value.drafts[photoSession])
+
+        transport.next = CompletableDeferred()
+        controller.sendMessage(photoSession, "")
+        runCurrent()
+        val (first, second) = transport.requests
+        assertEquals(first.text, second.text)
+        assertTrue(first.text.startsWith(PhotoMessage.ENGLISH_PHOTO_ONLY + "\n\n<attached_images>"))
+        assertEquals(first.clientMessageId, second.clientMessageId)
+        transport.next.complete(MessageTransportResult.Accepted)
+        runCurrent()
+    }
+
+    @Test
+    fun aPhotoStillUploadingHoldsTheMessage() = runTest {
+        val controller = SpatialAppController(backgroundScope)
+        val transport = FakeTransport()
+        controller.installLiveTransportsForTest(photoHub, transport, FakeComposer { remotePath })
+        val _ = requireNotNull(controller.beginPhotoCapture(photoSession))
+        assertNull("one photo per message", controller.beginPhotoCapture(photoSession))
+        controller.sendMessage(photoSession, "wait")
+        runCurrent()
+        assertTrue(transport.requests.isEmpty())
+        assertNull(controller.state.value.optimisticMessages[photoSession])
+    }
+
+    @Test
+    fun uploadRefusalsBecomeFailedTiles() = runTest {
+        val controller = SpatialAppController(backgroundScope)
+        val composer = FakeComposer { throw ComposerOperationException(CoreText.of(CoreText.Key.UploadTooLarge)) }
+        controller.installLiveTransportsForTest(photoHub, FakeTransport(), composer)
+        val id = requireNotNull(controller.beginPhotoCapture(photoSession))
+        controller.uploadStagedPhoto(photoSession, id, stagedFile)
+        assertEquals(
+            PhotoState.Failed(PhotoFailure.UploadTooLarge, retryable = false),
+            controller.state.value.pendingPhotos.getValue(photoSession).single().state,
+        )
+    }
+
+    @Test
+    fun demoModeTakesNoPhotos() {
+        val controller = SpatialAppController()
+        controller.installLiveTransportsForTest(photoHub, FakeTransport(), null, WorkspaceMode.Demo)
+        assertNull(controller.beginPhotoCapture(photoSession))
+        assertEquals(PhotoFailure.DemoMode, controller.state.value.photoNotice)
+        assertNull(controller.state.value.pendingPhotos[photoSession])
+        controller.dismissBannerNotice()
+        assertNull(controller.state.value.photoNotice)
+    }
+
+    @Test
+    fun aCancelledCaptureLeavesNothingAndAMissingCameraExplainsItself() {
+        val controller = SpatialAppController()
+        controller.installLiveTransportsForTest(photoHub, FakeTransport(), FakeComposer { remotePath })
+        val cancelled = requireNotNull(controller.beginPhotoCapture(photoSession))
+        controller.onPhotoCaptureFailed(photoSession, cancelled, PhotoFailure.Cancelled)
+        assertNull(controller.state.value.pendingPhotos[photoSession])
+        assertNull(controller.state.value.photoNotice)
+
+        val missing = requireNotNull(controller.beginPhotoCapture(photoSession))
+        controller.onPhotoCaptureFailed(photoSession, missing, PhotoFailure.NoCameraApp)
+        assertEquals(
+            PhotoState.Failed(PhotoFailure.NoCameraApp, retryable = false),
+            controller.state.value.pendingPhotos.getValue(photoSession).single().state,
+        )
+        assertEquals(PhotoFailure.NoCameraApp, controller.state.value.photoNotice)
+        controller.removePendingPhoto(photoSession, missing)
+        assertNull(controller.state.value.pendingPhotos[photoSession])
     }
 
     // endregion

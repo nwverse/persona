@@ -97,6 +97,28 @@ class SpaceProCoreLogicTest {
     }
 
     @Test
+    fun transcriptProjectionStripsEchoedPhotoBlocks() {
+        val path = "/Users/me/uploads/2026-12-03/photo-1.jpg"
+        val items = listOf(
+            Item(id = "u1", seq = 1, role = "user", kind = "text", clientMsgId = "cid-1",
+                text = "What is this?\n\n<attached_images>\n$path\n</attached_images>"),
+            Item(id = "u2", seq = 2, role = "user", kind = "text", clientMsgId = "cid-2",
+                text = "Please look at the image\n\n<attached_images>\n$path\n</attached_images>"),
+        )
+        val optimistic = listOf(
+            OptimisticMessage("cid-1", "What is this?", OptimisticStatus.Delivered, photoPaths = listOf(path)),
+            OptimisticMessage("cid-3", "", OptimisticStatus.Processing, photoPaths = listOf(path)),
+        )
+        val rows = projectTranscriptRows(items, optimistic).map { it as TranscriptRow.MessageRow }
+        assertEquals(listOf("u1", "u2", "opt-cid-3"), rows.map { it.stableId })
+        assertEquals("What is this?", rows[0].text)
+        assertEquals(1, rows[0].imageCount)
+        assertEquals("Please look at the image", rows[1].text)
+        assertTrue(rows.none { "attached_images" in it.text })
+        assertEquals(1, rows[2].imageCount)
+    }
+
+    @Test
     fun needsYouOrderingSortsOldestFirstAndExcludesMirrorsAndSupervisorHeld() {
         val state = SpatialUiState(
             pendingInteractions = listOf(

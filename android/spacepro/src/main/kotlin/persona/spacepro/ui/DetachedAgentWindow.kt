@@ -14,6 +14,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.pico.spatial.ui.design.Divider
@@ -38,6 +39,14 @@ fun DetachedAgentWindow(
     modifier: Modifier = Modifier,
 ) {
     val state by controller.state.collectAsState()
+    val context = LocalContext.current
+    val photoActions = remember(controller, context) {
+        PhotoComposerActions(
+            onAttach = { key -> controller.attachPhoto(context, key) },
+            onRemove = controller::removePendingPhoto,
+            onRetry = { key, id -> controller.retryPendingPhoto(context, key, id) },
+        )
+    }
     // Resolved once per window: later pop-outs or selection changes must never retarget this window (#21529).
     val binding = remember(bundleMachineId, bundleSessionId) {
         DetachedWindowBinding.resolve(bundleMachineId, bundleSessionId, controller.state.value.poppedAgentWindowKey)
@@ -117,6 +126,7 @@ fun DetachedAgentWindow(
                         onUpdateDraft = controller::updateDraft,
                         onSendMessage = controller::sendMessage,
                         onToggleToolGroup = controller::toggleToolGroupExpanded,
+                        photoActions = photoActions,
                     )
                 }
             }

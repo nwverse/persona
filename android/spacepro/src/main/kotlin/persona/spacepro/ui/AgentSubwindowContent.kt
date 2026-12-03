@@ -85,6 +85,7 @@ fun CompanionSubwindowContent(
     onUpdateDraft: (SessionKey, String) -> Unit,
     onSendMessage: (SessionKey, String) -> Unit,
     onToggleToolGroup: (String) -> Unit,
+    photoActions: PhotoComposerActions? = null,
     onMarkPlanRead: (String) -> Unit,
     onResolveInteraction: (Interaction, AnswerAction, AnswerDraft) -> Unit,
     onLaunchSystemQr: () -> Unit,
@@ -139,6 +140,7 @@ fun CompanionSubwindowContent(
                 onUpdateDraft = onUpdateDraft,
                 onSendMessage = onSendMessage,
                 onToggleToolGroup = onToggleToolGroup,
+                photoActions = photoActions,
                 onMarkPlanRead = onMarkPlanRead,
                 onResolveInteraction = onResolveInteraction,
             )
@@ -168,6 +170,7 @@ private fun ColumnScope.AgentInspectorSubwindow(
     onUpdateDraft: (SessionKey, String) -> Unit,
     onSendMessage: (SessionKey, String) -> Unit,
     onToggleToolGroup: (String) -> Unit,
+    photoActions: PhotoComposerActions?,
     onMarkPlanRead: (String) -> Unit,
     onResolveInteraction: (Interaction, AnswerAction, AnswerDraft) -> Unit,
 ) {
@@ -213,6 +216,7 @@ private fun ColumnScope.AgentInspectorSubwindow(
                     onUpdateDraft = onUpdateDraft,
                     onSendMessage = onSendMessage,
                     onToggleToolGroup = onToggleToolGroup,
+                    photoActions = photoActions,
                 )
             }
             SubwindowTab.Approvals -> {

@@ -40,6 +40,8 @@ object SpatialTokens {
 
     /** Width, height and depth of the 3D voice orb's `SpatialView` stage inside the volume window. */
     val OrbStage = 200.dp
+    /** Widest a pending-photo tile in the composer grows before its words wrap. */
+    val PhotoTileMaxWidth = 560.dp
 
     /** Flat voice orb shown when the 3D scene cannot load, and its microphone glyph. */
     val OrbFallbackSize = 72.dp

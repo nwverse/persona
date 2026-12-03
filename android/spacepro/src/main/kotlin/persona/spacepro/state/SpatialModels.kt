@@ -8,6 +8,9 @@ import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.parseTime
+import persona.spacepro.photo.PendingPhoto
+import persona.spacepro.photo.PhotoFailure
+import persona.spacepro.photo.PhotoMessage
 import persona.spacepro.voice.VoiceOrbState
 
 /** Super Rule 3: Assistant and Agents are the only primary home destinations. */
@@ -64,6 +67,8 @@ data class OptimisticMessage(
     val text: String,
     val status: OptimisticStatus,
     val error: String? = null,
+    /** The photos this message carries, as paths on the computer; the bubble counts them. */
+    val photoPaths: List<String> = emptyList(),
 )
 
 data class RemoteScreenTarget(
@@ -103,6 +108,8 @@ sealed interface TranscriptRow {
         val text: String,
         val timestamp: String?,
         val optimisticStatus: OptimisticStatus? = null,
+        /** Photos the message carried in its `<attached_images>` block, shown as a count, never as the raw block. */
+        val imageCount: Int = 0,
     ) : TranscriptRow
 
     data class ToolGroupRow(
@@ -141,6 +148,10 @@ data class SpatialUiState(
     val activeRemoteScreenMachineId: String? = null,
     val drafts: Map<SessionKey, String> = emptyMap(),
     val optimisticMessages: Map<SessionKey, List<OptimisticMessage>> = emptyMap(),
+    /** Headset photos waiting in each conversation's composer (#21529). */
+    val pendingPhotos: Map<SessionKey, List<PendingPhoto>> = emptyMap(),
+    /** A photo problem the notice strip explains in plain words; localized by the pane, cleared with the banner. */
+    val photoNotice: PhotoFailure? = null,
     val expandedToolGroups: Set<String> = emptySet(),
     val terminalSnapshots: Map<SessionKey, TerminalSnapshot> = emptyMap(),
     val voiceOrb: VoiceOrbState = VoiceOrbState.Idle,
@@ -237,14 +248,19 @@ fun projectTranscriptRows(
                 }
             }
             "text", "notice", "recap" -> {
-                val body = item.text?.trim().orEmpty()
-                if (body.isEmpty()) continue
+                val isUser = item.role == "user"
+                // A user's message carries its photos as an `<attached_images>` block: count them, never draw the XML.
+                val shown = if (isUser && item.kind == "text") PhotoMessage.shown(item.text.orEmpty()) else null
+                val body = (shown?.text ?: item.text)?.trim().orEmpty()
+                val imageCount = shown?.images?.size ?: 0
+                if (body.isEmpty() && imageCount == 0) continue
                 flushTools()
                 rows += TranscriptRow.MessageRow(
                     stableId = item.id,
-                    isUser = item.role == "user",
+                    isUser = isUser,
                     text = body,
                     timestamp = item.ts,
+                    imageCount = imageCount,
                 )
             }
             else -> Unit
@@ -261,6 +277,7 @@ fun projectTranscriptRows(
             text = msg.text,
             timestamp = null,
             optimisticStatus = msg.status,
+            imageCount = msg.photoPaths.size,
         )
     }
     return rows

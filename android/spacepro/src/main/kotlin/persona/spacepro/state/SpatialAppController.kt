@@ -12,16 +12,19 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import persona.core.contracts.Endpoint
 import persona.core.contracts.HubScope
+import persona.core.contracts.ImageLimits
 import persona.core.contracts.Interaction
 import persona.core.contracts.InteractionEvent
 import persona.core.contracts.InteractionResolvedEvent
@@ -33,7 +36,9 @@ import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.SessionsEvent
 import persona.core.contracts.TerminalEvent
+import persona.core.contracts.api.ChatComposerService
 import persona.core.contracts.api.ChatTransport
+import persona.core.contracts.api.ComposerOperationException
 import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.ItemsQuery
@@ -47,6 +52,7 @@ import persona.core.domain.answer.AnswerAction
 import persona.core.domain.answer.AnswerBuilder
 import persona.core.domain.answer.AnswerContext
 import persona.core.domain.answer.AnswerDraft
+import persona.core.hub.HttpChatComposerService
 import persona.core.hub.HttpMessageTransport
 import persona.core.hub.HubChatTransport
 import persona.core.hub.HubConnectionConfig
@@ -57,15 +63,27 @@ import persona.core.hub.OkHttpHubConnection
 import persona.core.terminal.ScrollbackGrid
 import persona.core.terminal.TerminalText
 import persona.spacepro.BuildConfig
+import persona.spacepro.R
 import persona.spacepro.hooks.PicoOsHooks
 import persona.spacepro.i18n.SpatialLocale
 import persona.spacepro.pairing.PairingInputParser
 import persona.spacepro.pairing.QrPairingScanActivity
+import persona.spacepro.photo.PendingPhoto
+import persona.spacepro.photo.PhotoAttachmentReducer
+import persona.spacepro.photo.PhotoCaptureActivity
+import persona.spacepro.photo.PhotoEvent
+import persona.spacepro.photo.PhotoFailure
+import persona.spacepro.photo.PhotoMessage
+import persona.spacepro.photo.PhotoSizingPolicy
+import persona.spacepro.photo.PhotoStager
+import persona.spacepro.photo.PhotoState
+import persona.spacepro.photo.SendGate
 import persona.spacepro.voice.VoiceEffect
 import persona.spacepro.voice.VoiceOrbEvent
 import persona.spacepro.voice.VoiceOrbReducer
 import persona.spacepro.voice.VoicePermissionActivity
 import persona.spacepro.voice.VoiceRecognizer
+import java.io.File
 import java.util.UUID
 
 /**
@@ -82,6 +100,14 @@ class SpatialAppController(
     private var activeLiveConnection: OkHttpHubConnection? = null
     private var activeChatTransport: ChatTransport? = null
     private var activeMessageTransport: MessageTransport? = null
+    /** Uploads headset photos to the session's computer; live hubs only (Demo has no upload path). */
+    private var activeComposerService: ChatComposerService? = null
+    /** The hub's hello `image_limits`, which size a photo before it goes up. */
+    private var activeImageLimits: () -> ImageLimits = { ImageLimits.Standard }
+    /** Photo-only stand-in words in the app's language, refreshed whenever a photo is attached. */
+    @Volatile private var photoOnlyWords: String = PhotoMessage.ENGLISH_PHOTO_ONLY
+    /** Turns a capture into the JPEG that goes up; replaced in tests, which cannot decode images. */
+    internal var photoStager: suspend (File, ImageLimits) -> File = PhotoStager::stage
     private var activeTerminalTransport: HubTerminalTransport? = null
     private var activeHubScope: HubScope? = null
     private var activeHubUrl: String? = null
@@ -176,7 +202,7 @@ class SpatialAppController(
     }
 
     fun dismissBannerNotice() {
-        _state.update { it.copy(bannerNotice = null) }
+        _state.update { it.copy(bannerNotice = null, photoNotice = null) }
     }
 
     fun selectAssistantSession(sessionKey: SessionKey) {
@@ -429,8 +455,7 @@ class SpatialAppController(
         val target = _state.value.activeAssistantSession?.key ?: return false
         if (activeMessageTransport == null) return false
         _state.update { it.copy(primaryDestination = PrimaryDestination.Assistant) }
-        sendMessage(target, prompt)
-        return true
+        return submitMessage(target, prompt)
     }
 
     fun enterDemo(context: Context) {
@@ -630,11 +655,23 @@ class SpatialAppController(
     }
 
     fun sendMessage(sessionKey: SessionKey, rawText: String) {
-        val text = rawText.trim()
-        val transport = activeMessageTransport ?: return
-        val hubScope = activeHubScope ?: return
+        val _ = submitMessage(sessionKey, rawText)
+    }
+
+    /**
+     * Sends the typed words with the conversation's ready photos; false when nothing was sent (no hub, nothing to
+     * send, or a photo still on its way). The photos' paths ride in an `<attached_images>` block, as the phone writes.
+     */
+    private fun submitMessage(sessionKey: SessionKey, rawText: String): Boolean {
+        val words = rawText.trim()
+        val transport = activeMessageTransport ?: return false
+        val hubScope = activeHubScope ?: return false
         val activeScope = hubCoroutineScope ?: scope
-        if (text.isEmpty()) return
+        val photos = _state.value.pendingPhotos[sessionKey].orEmpty()
+        if (PhotoMessage.canSend(words, photos) != SendGate.Ready) return false
+        val sentPhotos = photos.filter { it.state is PhotoState.Ready }
+        val photoPaths = sentPhotos.mapNotNull { (it.state as? PhotoState.Ready)?.remotePath }
+        val text = if (photoPaths.isEmpty()) words else PhotoMessage.compose(words, photoPaths, photoOnlyWords)
 
         // Reuse the same opId/clientMessageId when retrying an identical restored draft after NoReceipt.
         val clientMsgId = synchronized(terminalGridsLock) {
@@ -647,16 +684,20 @@ class SpatialAppController(
         }
         val optimistic = OptimisticMessage(
             clientMessageId = clientMsgId,
-            text = text,
+            text = PhotoMessage.shown(text).text,
             status = OptimisticStatus.Processing,
+            photoPaths = photoPaths,
         )
+        val sentIds = sentPhotos.map { it.id }.toSet()
         // Super Rule 5: immediate local feedback ("Processing") before network scheduling or model output.
         _state.update { current ->
             val prevList = current.optimisticMessages[sessionKey].orEmpty()
                 .filterNot { it.clientMessageId == clientMsgId }
+            val leftPhotos = current.pendingPhotos[sessionKey].orEmpty().filterNot { it.id in sentIds }
             current.copy(
                 drafts = current.drafts + (sessionKey to ""),
                 optimisticMessages = current.optimisticMessages + (sessionKey to (prevList + optimistic)),
+                pendingPhotos = current.pendingPhotos.withPhotos(sessionKey, leftPhotos),
             )
         }
 
@@ -672,12 +713,14 @@ class SpatialAppController(
                     ),
                 )
             }.getOrElse { err ->
+                if (err is CancellationException) throw err
                 MessageTransportResult.HubError(error = err.message, retryable = true)
             }
             if (activeHubScope !== hubScope) return@launch
             when (result) {
                 MessageTransportResult.Accepted, MessageTransportResult.Kept -> {
                     synchronized(terminalGridsLock) { retryOpIds.remove(sessionKey) }
+                    sentPhotos.forEach { deleteLocalPhoto(it) }
                     _state.update { current ->
                         val updated = current.optimisticMessages[sessionKey].orEmpty().map {
                             if (it.clientMessageId == clientMsgId) it.copy(status = OptimisticStatus.Delivered) else it
@@ -688,6 +731,7 @@ class SpatialAppController(
                 }
                 MessageTransportResult.Held -> {
                     synchronized(terminalGridsLock) { retryOpIds.remove(sessionKey) }
+                    sentPhotos.forEach { deleteLocalPhoto(it) }
                     _state.update { current ->
                         val updated = current.optimisticMessages[sessionKey].orEmpty().map {
                             if (it.clientMessageId == clientMsgId) it.copy(status = OptimisticStatus.Held) else it
@@ -700,37 +744,206 @@ class SpatialAppController(
                     // Preserve retryOpIds on both NoReceipt and offline NotSent so retries stay idempotent.
                     synchronized(terminalGridsLock) { retryOpIds[sessionKey] = text to clientMsgId }
                     val code = if (result == MessageTransportResult.NoReceipt) "no_receipt" else "not_sent"
-                    _state.update { current ->
-                        val updated = current.optimisticMessages[sessionKey].orEmpty().map {
-                            if (it.clientMessageId == clientMsgId) {
-                                it.copy(status = OptimisticStatus.Failed, error = code)
-                            } else it
-                        }
-                        val restoredDraft = current.drafts[sessionKey].orEmpty().ifEmpty { text }
-                        current.copy(
-                            drafts = current.drafts + (sessionKey to restoredDraft),
-                            optimisticMessages = current.optimisticMessages + (sessionKey to updated),
-                        )
-                    }
+                    restoreUnsent(sessionKey, clientMsgId, code, words, sentPhotos)
                 }
                 else -> {
                     synchronized(terminalGridsLock) { retryOpIds.remove(sessionKey) }
                     val reason = (result as? MessageTransportResult.HubError)?.error
-                    _state.update { current ->
-                        val updated = current.optimisticMessages[sessionKey].orEmpty().map {
-                            if (it.clientMessageId == clientMsgId) {
-                                it.copy(status = OptimisticStatus.Failed, error = reason)
-                            } else it
-                        }
-                        val restoredDraft = current.drafts[sessionKey].orEmpty().ifEmpty { text }
-                        current.copy(
-                            drafts = current.drafts + (sessionKey to restoredDraft),
-                            optimisticMessages = current.optimisticMessages + (sessionKey to updated),
-                        )
-                    }
+                    restoreUnsent(sessionKey, clientMsgId, reason, words, sentPhotos)
                 }
             }
         }
+        return true
+    }
+
+    /**
+     * A message that did not get through: its bubble turns Failed, the typed [words] (never the composed text with its
+     * image block) go back into the field, and its photos come back as ready. They are already on the computer, so
+     * sending again does not upload them twice.
+     */
+    private fun restoreUnsent(
+        sessionKey: SessionKey,
+        clientMsgId: String,
+        error: String?,
+        words: String,
+        photos: List<PendingPhoto>,
+    ) {
+        _state.update { current ->
+            val updated = current.optimisticMessages[sessionKey].orEmpty().map {
+                if (it.clientMessageId == clientMsgId) it.copy(status = OptimisticStatus.Failed, error = error) else it
+            }
+            val restoredDraft = current.drafts[sessionKey].orEmpty().ifEmpty { words }
+            val held = current.pendingPhotos[sessionKey].orEmpty()
+            val restoredPhotos = photos.filterNot { photo -> held.any { it.id == photo.id } } + held
+            current.copy(
+                drafts = current.drafts + (sessionKey to restoredDraft),
+                optimisticMessages = current.optimisticMessages + (sessionKey to updated),
+                pendingPhotos = current.pendingPhotos.withPhotos(sessionKey, restoredPhotos),
+            )
+        }
+    }
+
+    /**
+     * The composer's camera button: takes a photo for [sessionKey] through [PhotoCaptureActivity]. Demo mode has no
+     * computer to send it to, so it only explains that.
+     */
+    fun attachPhoto(context: Context, sessionKey: SessionKey) {
+        photoOnlyWords = SpatialLocale.wrapContext(context.applicationContext).getString(R.string.spacepro_photo_only_text)
+        val photoId = beginPhotoCapture(sessionKey) ?: return
+        try {
+            PhotoCaptureActivity.launch(context.applicationContext, sessionKey, photoId)
+        } catch (_: RuntimeException) {
+            onPhotoCaptureFailed(sessionKey, photoId, PhotoFailure.CaptureFailed)
+        }
+    }
+
+    /** Adds a Capturing tile and returns its id, or null when no photo can be taken now (Demo, offline, no room). */
+    internal fun beginPhotoCapture(sessionKey: SessionKey): String? {
+        val current = _state.value
+        if (current.workspaceMode == WorkspaceMode.Demo) {
+            _state.update { it.copy(photoNotice = PhotoFailure.DemoMode) }
+            return null
+        }
+        if (activeComposerService == null || activeHubScope == null) {
+            _state.update { it.copy(photoNotice = PhotoFailure.UploadOffline) }
+            return null
+        }
+        val held = current.pendingPhotos[sessionKey].orEmpty()
+        if (PhotoSizingPolicy.roomFor(held.size, activeImageLimits()) <= 0) return null
+        val photoId = "photo-${UUID.randomUUID()}"
+        reducePhotos(sessionKey, PhotoEvent.CaptureStarted(photoId, "$photoId.jpg"))
+        return photoId
+    }
+
+    /** The camera wrote [file] for [photoId]: stage it as a JPEG and send it to the session's computer. */
+    fun onPhotoCaptured(sessionKey: SessionKey, photoId: String, file: File) {
+        if (!reducePhotos(sessionKey, PhotoEvent.Captured(photoId, file.absolutePath))) {
+            deleteFile(file)
+            return
+        }
+        val hubScope = activeHubScope
+        val activeScope = hubCoroutineScope ?: scope
+        activeScope.launch {
+            val staged = try {
+                photoStager(file, activeImageLimits())
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                deleteFile(file)
+                if (activeHubScope === hubScope) reducePhotos(sessionKey, PhotoEvent.CaptureFailed(photoId, PhotoFailure.CaptureFailed))
+                return@launch
+            }
+            if (activeHubScope !== hubScope || !reducePhotos(sessionKey, PhotoEvent.Staged(photoId, staged.absolutePath))) {
+                deleteFile(staged)
+                return@launch
+            }
+            uploadStagedPhoto(sessionKey, photoId, staged)
+        }
+    }
+
+    /**
+     * Uploads a staged photo into the computer's attachments, waiting a little for the connection to catch up (it often
+     * lags after the camera Activity). A failure keeps the file, so the tile's Retry sends it again.
+     */
+    internal suspend fun uploadStagedPhoto(sessionKey: SessionKey, photoId: String, staged: File) {
+        val hubScope = activeHubScope
+        val service = activeComposerService
+        if (service == null) {
+            reducePhotos(sessionKey, PhotoEvent.UploadFailed(photoId, PhotoFailure.UploadOffline, retryable = true))
+            return
+        }
+        (service as? MessageTransport)?.readyToSend?.let { ready ->
+            val _ = withTimeoutOrNull(UPLOAD_READY_WAIT_MILLIS) { ready.first { it } }
+        }
+        val event = try {
+            PhotoEvent.Uploaded(photoId, service.upload(sessionKey, "$photoId.jpg", staged, "attachment"))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: ComposerOperationException) {
+            val reason = PhotoAttachmentReducer.uploadFailureFor(error.text.key)
+            PhotoEvent.UploadFailed(photoId, reason, reason.retryable)
+        } catch (_: Exception) {
+            PhotoEvent.UploadFailed(photoId, PhotoFailure.UploadFailed, retryable = true)
+        }
+        if (activeHubScope !== hubScope) return
+        if (!reducePhotos(sessionKey, event)) deleteFile(staged)
+    }
+
+    /** The capture did not produce a photo: Cancelled drops the tile silently; anything else stays as a Failed tile. */
+    fun onPhotoCaptureFailed(sessionKey: SessionKey, photoId: String, reason: PhotoFailure) {
+        val _ = reducePhotos(sessionKey, PhotoEvent.CaptureFailed(photoId, reason))
+        if (reason in setOf(PhotoFailure.NoCamera, PhotoFailure.NoCameraApp, PhotoFailure.PermissionDenied)) {
+            _state.update { it.copy(photoNotice = reason) }
+        }
+    }
+
+    fun removePendingPhoto(sessionKey: SessionKey, photoId: String) {
+        val photo = _state.value.pendingPhotos[sessionKey].orEmpty().firstOrNull { it.id == photoId } ?: return
+        val _ = reducePhotos(sessionKey, PhotoEvent.Removed(photoId))
+        deleteLocalPhoto(photo)
+    }
+
+    /** The tile's Retry: sends a kept photo again, or opens the camera again when there is nothing to send. */
+    fun retryPendingPhoto(context: Context, sessionKey: SessionKey, photoId: String) {
+        val before = _state.value.pendingPhotos[sessionKey].orEmpty().firstOrNull { it.id == photoId } ?: return
+        val failed = before.state as? PhotoState.Failed ?: return
+        if (!reducePhotos(sessionKey, PhotoEvent.RetryRequested(photoId))) return
+        val after = _state.value.pendingPhotos[sessionKey].orEmpty().firstOrNull { it.id == photoId } ?: return
+        when (after.state) {
+            PhotoState.Uploading -> {
+                val staged = File(after.localPath)
+                (hubCoroutineScope ?: scope).launch { uploadStagedPhoto(sessionKey, photoId, staged) }
+            }
+            PhotoState.Capturing -> try {
+                PhotoCaptureActivity.launch(
+                    context.applicationContext,
+                    sessionKey,
+                    photoId,
+                    openSettingsIfBlocked = failed.reason == PhotoFailure.PermissionDenied,
+                )
+            } catch (_: RuntimeException) {
+                onPhotoCaptureFailed(sessionKey, photoId, PhotoFailure.CaptureFailed)
+            }
+            else -> Unit
+        }
+    }
+
+    /** Applies [event] to [sessionKey]'s photos; false when the photo is no longer there (removed or sent). */
+    private fun reducePhotos(sessionKey: SessionKey, event: PhotoEvent): Boolean {
+        var known = false
+        _state.update { current ->
+            val list = current.pendingPhotos[sessionKey].orEmpty()
+            known = event is PhotoEvent.CaptureStarted || list.any { it.id == event.id }
+            if (!known) return@update current
+            current.copy(pendingPhotos = current.pendingPhotos.withPhotos(sessionKey, PhotoAttachmentReducer.reduce(list, event)))
+        }
+        return known
+    }
+
+    private fun Map<SessionKey, List<PendingPhoto>>.withPhotos(
+        sessionKey: SessionKey,
+        photos: List<PendingPhoto>,
+    ): Map<SessionKey, List<PendingPhoto>> = if (photos.isEmpty()) this - sessionKey else this + (sessionKey to photos)
+
+    private fun deleteLocalPhoto(photo: PendingPhoto) {
+        if (photo.localPath.isNotBlank()) deleteFile(File(photo.localPath))
+    }
+
+    private fun deleteFile(file: File) {
+        if (file.exists() && !file.delete()) file.deleteOnExit()
+    }
+
+    /** Wires live transports without a hub connection, so the composer's send and photo paths run on the JVM. */
+    internal fun installLiveTransportsForTest(
+        hubScope: HubScope,
+        transport: MessageTransport,
+        composer: ChatComposerService?,
+        workspaceMode: WorkspaceMode = WorkspaceMode.Live("https://hub.example.com", hubScope.hubId, ConnectionState.Online),
+    ) {
+        activeHubScope = hubScope
+        activeMessageTransport = transport
+        activeComposerService = composer
+        _state.update { it.copy(workspaceMode = workspaceMode) }
     }
 
     fun resolveInteraction(
@@ -1132,10 +1345,24 @@ class SpatialAppController(
         val chatTransport = HubChatTransport(connection)
         val messageTransport = HttpMessageTransport(hubScope, connection, childScope)
         val terminalTransport = HubTerminalTransport(connection)
+        // The public constructor brings the 10-minute file timeouts, `upload_attachment` gating and the single
+        // `unknown dest` retry with it. Sending still goes through [messageTransport]; this only uploads photos.
+        val composerService = HttpChatComposerService(
+            hubScope,
+            messageTransport,
+            connection,
+            token,
+            onRetryDelivery = { _, _, _, _ -> },
+            // The connection itself records an expired pairing and the Settings connection row reports it.
+            onPairingExpired = {},
+            isCurrent = { activeHubScope === hubScope },
+        )
 
         activeLiveConnection = connection
         activeChatTransport = chatTransport
         activeMessageTransport = messageTransport
+        activeComposerService = composerService
+        activeImageLimits = { connection.imageLimits.value.topLevel }
         activeTerminalTransport = terminalTransport
         activeHubScope = hubScope
         activeHubUrl = address
@@ -1277,10 +1504,14 @@ class SpatialAppController(
         hubCoroutineScope = null
         activeDemoHub?.close()
         activeDemoHub = null
+        // The rebuilt workspace starts with an empty composer: drop the photos this one was holding.
+        _state.value.pendingPhotos.values.flatten().forEach(::deleteLocalPhoto)
         activeLiveConnection?.close()
         activeLiveConnection = null
         activeChatTransport = null
         activeMessageTransport = null
+        activeComposerService = null
+        activeImageLimits = { ImageLimits.Standard }
         activeTerminalTransport = null
         activeHubScope = null
         activeHubUrl = null
@@ -1337,6 +1568,8 @@ class SpatialAppController(
 
     companion object {
         private const val MAX_TERMINAL_DIM = 1000
+        /** How long a photo upload waits for the connection to catch up after the camera (the phone waits as long). */
+        private const val UPLOAD_READY_WAIT_MILLIS = 15_000L
         val shared: SpatialAppController = SpatialAppController()
     }
 }

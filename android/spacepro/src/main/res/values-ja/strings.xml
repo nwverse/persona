@@ -134,4 +134,22 @@
     <string name="spacepro_voice_orb_error">聞き取れませんでした。もう一度お試しください。</string>
     <string name="spacepro_voice_orb_not_connected">先にハブに接続してから、もう一度お試しください。</string>
     <string name="spacepro_remote_screen_unknown_machine">このコンピューターはこのハブにありません。コンピューター一覧からリモート画面を開いてください。</string>
+    <string name="spacepro_attach_photo">写真を撮る</string>
+    <string name="spacepro_photo_capturing">カメラを起動しています…</string>
+    <string name="spacepro_photo_uploading">写真をパソコンに送信しています…</string>
+    <string name="spacepro_photo_ready">送信できます</string>
+    <string name="spacepro_photo_remove">写真を削除</string>
+    <plurals name="spacepro_photo_count">
+        <item quantity="other">写真 %1$d 枚</item>
+    </plurals>
+    <string name="spacepro_photo_only_text">画像を見てください</string>
+    <string name="spacepro_photo_no_camera">このヘッドセットにはアプリが使えるカメラがありません。写真はスマートフォンから送ってください。</string>
+    <string name="spacepro_photo_no_camera_app">このヘッドセットにはカメラアプリがありません。写真はスマートフォンから送ってください。</string>
+    <string name="spacepro_photo_permission_denied">写真を撮るにはカメラへのアクセスが必要です。設定で許可するか、スマートフォンから送ってください。</string>
+    <string name="spacepro_photo_capture_failed">写真を撮れませんでした。もう一度お試しください。</string>
+    <string name="spacepro_photo_upload_offline">ハブに再接続しています。オンラインに戻ったら写真を送信します。</string>
+    <string name="spacepro_photo_upload_too_large">写真が大きすぎて送信できません。</string>
+    <string name="spacepro_photo_upload_unsupported">写真を送るには、ハブまたはパソコンのサービスを更新してください。</string>
+    <string name="spacepro_photo_upload_failed">写真を送信できませんでした。もう一度お試しください。メッセージは保存されています。</string>
+    <string name="spacepro_photo_demo_unavailable">写真を送るにはハブへの接続が必要です。ハブのパソコンとペアリングしてください。</string>
 </resources>

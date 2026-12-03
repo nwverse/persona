@@ -97,6 +97,13 @@ private fun CockpitContent(
 ) {
     val context = LocalContext.current
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val photoActions = remember(controller, context) {
+        PhotoComposerActions(
+            onAttach = { key -> controller.attachPhoto(context, key) },
+            onRemove = controller::removePendingPhoto,
+            onRetry = { key, id -> controller.retryPendingPhoto(context, key, id) },
+        )
+    }
     val followPoints = remember(isRtl) {
         setOf(ViewPoint.Front, if (isRtl) ViewPoint.Right else ViewPoint.Left)
     }
@@ -116,8 +123,9 @@ private fun CockpitContent(
                     onExitDemo = controller::exitDemo,
                 )
 
-                state.bannerNotice?.let { notice ->
-                    NoticeStrip(notice = notice, onDismiss = controller::dismissBannerNotice)
+                val notice = state.bannerNotice ?: state.photoNotice?.let { stringResource(photoFailureTextRes(it)) }
+                notice?.let {
+                    NoticeStrip(notice = it, onDismiss = controller::dismissBannerNotice)
                 }
 
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -151,6 +159,7 @@ private fun CockpitContent(
                             onUpdateDraft = controller::updateDraft,
                             onSendMessage = controller::sendMessage,
                             onToggleToolGroup = controller::toggleToolGroupExpanded,
+                            photoActions = photoActions,
                         )
 
                         else -> AgentsPane(
@@ -215,6 +224,7 @@ private fun CockpitContent(
                     onUpdateDraft = controller::updateDraft,
                     onSendMessage = controller::sendMessage,
                     onToggleToolGroup = controller::toggleToolGroupExpanded,
+                    photoActions = photoActions,
                     onMarkPlanRead = controller::markPlanReviewed,
                     onResolveInteraction = controller::resolveInteraction,
                     onLaunchSystemQr = {
