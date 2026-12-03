@@ -84,20 +84,29 @@ func TestAssistantStructuredAskStillReachesTheUser(t *testing.T) {
 	}
 }
 
+// An Agent's own question and a permission request reach the user from the user-opened assistant chat and from a
+// coding Agent's session alike.
 func TestAgentStructuredQuestionAndPermissionStillReachTheUser(t *testing.T) {
-	s, _ := proseReplyRig(t, "Here is what I found.")
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	for _, ix := range []proto.Interaction{
-		{ID: "agent-question", MachineID: "box", SessionID: "brief", Kind: proto.IxQuestion, ToolName: "AskUserQuestion",
-			Questions: []proto.Question{{Question: "Which build?", Options: []proto.QuestionOption{{Label: "A"}, {Label: "B"}}}}, ExpiresAt: time.Now().Add(time.Minute)},
-		{ID: "agent-permission", MachineID: "box", SessionID: "brief", Kind: proto.IxPermission, Summary: "Run the deploy script",
-			ExpiresAt: time.Now().Add(time.Minute)},
-	} {
-		go func() { _, _ = s.waitInteraction(ctx, ix) }()
-		waitFor(t, ix.ID, func() bool { _, ok := s.pendingIx(ix.ID); return ok })
-	}
-	if len(s.workCards()) != 0 {
-		t.Fatal("a structured ask became an inferred card too")
+	for _, sid := range []string{"brief", "agent"} {
+		for _, ix := range []proto.Interaction{
+			{ID: "agent-question", Kind: proto.IxQuestion, ToolName: "AskUserQuestion",
+				Questions: []proto.Question{{Question: "Which build?", Options: []proto.QuestionOption{{Label: "A"}, {Label: "B"}}}}},
+			{ID: "agent-permission", Kind: proto.IxPermission, OutwardWrite: true, Summary: "Run the deploy script"},
+		} {
+			t.Run(sid+"/"+ix.ID, func(t *testing.T) {
+				s, f := proseReplyRig(t, "Here is what I found.")
+				f.mu.Lock()
+				f.sessions["box"] = append(f.sessions["box"], stopped("agent", "Here is what I found."))
+				f.mu.Unlock()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				ix.MachineID, ix.SessionID, ix.ExpiresAt = "box", sid, time.Now().Add(time.Minute)
+				go func() { _, _ = s.waitInteraction(ctx, ix) }()
+				waitFor(t, ix.ID, func() bool { _, ok := s.pendingIx(ix.ID); return ok })
+				if len(s.workCards()) != 0 {
+					t.Fatal("a structured ask became an inferred card too")
+				}
+			})
+		}
 	}
 }

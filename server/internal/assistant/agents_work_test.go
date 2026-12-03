@@ -451,7 +451,7 @@ func TestDecisionCard(t *testing.T) {
 	f.muted = map[string][]string{"box": {"s3"}}
 	f.setSessions("box", stopped("s3", "用哪个方案？要不要推到 beta？"))
 	triage(t, s, "s3")
-	if e := entryOf(t, s, "s3"); e.InteractionID != "" || len(s.workCards()) != 0 {
+	if e, _ := s.workEntry([2]string{"box", "s3"}); e.InteractionID != "" || len(s.workCards()) != 0 {
 		t.Fatalf("muted: %+v", e)
 	}
 }
