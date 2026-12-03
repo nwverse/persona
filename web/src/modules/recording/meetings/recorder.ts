@@ -563,6 +563,11 @@ export async function stopRecording(): Promise<void> {
   set({ phase: "ended", interim: null });
 }
 
+/** Cancels a device meeting still in its starting phase (first-run asset download / engine setup). */
+export function cancelStartingRecording(): void {
+  deviceController?.cancel();
+}
+
 /** Forgets an ended or failed recording (the page's "Start another"). */
 export function clearRecording(): void {
   if (current && (current.phase === "ended" || current.phase === "failed")) {

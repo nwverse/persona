@@ -329,9 +329,60 @@ describe("device-mode meeting recorder", () => {
     r.leaveRecording();
     expect(mock.cancelCount).toBe(1);
     expect(h.uploads.at(-1)?.opts).toEqual({ keepalive: true });
-    expect(h.uploads.at(-1)?.body).toMatchObject({
-      complete: true,
-      segments: [{ start: 0, end: 2, text: "离开前的一句。" }],
+    const leaveBody = h.uploads.at(-1)?.body as Record<string, unknown>;
+    // pagehide keepalive is a lightweight complete marker: segment/bookmark arrays are empty (the line already
+    // reached the hub via POST /live, which is the source of truth for device minutes).
+    expect(leaveBody).toMatchObject({ complete: true, transcription: "device" });
+    expect(leaveBody.segments).toEqual([]);
+    expect(leaveBody.bookmarks).toEqual([]);
+    expect(h.livePosts.at(-1)?.body.segments).toEqual([{ start: 0, end: 2, text: "离开前的一句。" }]);
+  });
+
+  it("fails with model_unavailable and cancels the helper when ready never arrives", async () => {
+    const mock = createBridgeMock(true);
+    vi.stubGlobal("window", {
+      personaDesktop: mock.bridge,
+      addEventListener: () => {},
+      removeEventListener: () => {},
     });
+    const h = createHarness();
+    const r = await import("./recorder");
+    r.setRecorderDeps(h.deps);
+
+    await r.startRecording("mic", "Slow first-run assets", "device");
+    expect(r.recording()?.phase).toBe("starting");
+    const readyTimer = h.timers.find((t) => t.ms === 120_000 && !t.cleared);
+    expect(readyTimer).toBeDefined();
+    readyTimer!.f();
+    await settle();
+
+    expect(r.recording()).toMatchObject({ phase: "failed", error: "model_unavailable", link: "down" });
+    expect(mock.cancelCount).toBe(1);
+    expect(mock.hasListener()).toBe(false);
+    expect(h.uploads[0]?.body).toMatchObject({ complete: false, transcription: "device" });
+  });
+
+  it("cancelStartingRecording returns to the quick start without an error and cancels the helper once", async () => {
+    const mock = createBridgeMock(true);
+    vi.stubGlobal("window", {
+      personaDesktop: mock.bridge,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    });
+    const h = createHarness();
+    const r = await import("./recorder");
+    r.setRecorderDeps(h.deps);
+
+    await r.startRecording("mic", "Cancel me", "device");
+    expect(r.recording()?.phase).toBe("starting");
+    r.cancelStartingRecording();
+    expect(r.recording()).toMatchObject({ phase: "failed", error: null });
+    expect(mock.cancelCount).toBe(1);
+    expect(mock.hasListener()).toBe(false);
+
+    // Starting again disposes the failed controller; dispose must not issue a second helper cancel.
+    await r.startRecording("mic", "Second try", "device");
+    expect(mock.cancelCount).toBe(1);
+    expect(r.recording()?.phase).toBe("starting");
   });
 });

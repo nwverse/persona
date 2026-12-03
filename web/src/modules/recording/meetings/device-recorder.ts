@@ -46,6 +46,8 @@ const UPLOAD_MS = 30_000;
 const CLOCK_MS = 1_000;
 const STOP_WAIT_MS = 3_500;
 const LIVE_FLUSH_TIMEOUT_MS = 4_000;
+/** First run may download on-device speech assets; if `ready` never arrives, fail with a readable error. */
+const READY_TIMEOUT_MS = 120_000;
 const RETRY_BASE_MS = 2_000;
 const RETRY_MAX_MS = 60_000;
 
@@ -152,6 +154,7 @@ export class DeviceMeetingController {
   private clockTimer: unknown = null;
   private uploadTimer: unknown = null;
   private liveRetryTimer: unknown = null;
+  private readyTimer: unknown = null;
   private ending = false;
   private disposed = false;
 
@@ -220,7 +223,7 @@ export class DeviceMeetingController {
       return;
     }
 
-    if (this.disposed) return;
+    if (this.disposed || this.ending) return;
     this.unsubscribe = bridge!.onMeetingTranscriptionEvent!((event) => this.onHelperEvent(event));
 
     try {
@@ -233,7 +236,9 @@ export class DeviceMeetingController {
     } catch {
       this.detachBridge();
       this.cb.patch({ phase: "failed", error: "failed", link: "down" });
+      return;
     }
+    this.readyTimer = this.deps.setTimer(() => this.onReadyTimeout(), READY_TIMEOUT_MS);
   }
 
   pause(on: boolean): void {
@@ -315,7 +320,24 @@ export class DeviceMeetingController {
     this.stopTimers();
     this.deps.bridge()?.cancelMeetingTranscription?.();
     this.detachBridge();
-    void this.uploadState(true, { keepalive: true }).catch(() => {});
+    // pagehide keepalive bodies are capped (~64 KiB in Chromium), and a device-mode PUT does not persist the
+    // segment arrays (the /live lines are the source of truth for minutes): send only the lightweight complete marker.
+    void this.uploadState(true, { keepalive: true, lightweight: true }).catch(() => {});
+  }
+
+  /** User cancels while the helper is still starting (first-run asset download / engine setup); no meeting exists yet. */
+  cancel(): void {
+    const rec = this.cb.state();
+    if (!rec || rec.phase !== "starting") return;
+    this.ending = true;
+    this.liveStopped = true;
+    this.stopTimers();
+    this.cb.meter(0);
+    this.deps.bridge()?.cancelMeetingTranscription?.();
+    this.detachBridge();
+    this.cb.guard(false);
+    // Back to the Quick Start without an error banner: the user cancelled the start.
+    this.cb.patch({ phase: "failed", error: null, link: "down" });
   }
 
   dispose(): void {
@@ -334,6 +356,7 @@ export class DeviceMeetingController {
 
     switch (event.type) {
       case "ready": {
+        this.clearReadyTimer();
         if (rec.phase === "starting" && !this.ending) {
           this.cb.guard(true);
           this.cb.patch({ phase: "recording", link: "live" });
@@ -374,6 +397,7 @@ export class DeviceMeetingController {
         const mapped = mapHelperError(event.code);
         this.helperEndResolve?.();
         if (rec.phase === "starting" && !this.ending) {
+          this.clearReadyTimer();
           this.detachBridge();
           this.cb.guard(false);
           this.cb.patch({ phase: "failed", error: mapped, link: "down" });
@@ -386,6 +410,7 @@ export class DeviceMeetingController {
       case "ended": {
         this.helperEndResolve?.();
         if (!this.ending && rec.phase === "starting") {
+          this.clearReadyTimer();
           this.detachBridge();
           this.cb.guard(false);
           this.cb.patch({ phase: "failed", error: "failed", link: "down" });
@@ -420,6 +445,24 @@ export class DeviceMeetingController {
     this.clockTimer = null;
     this.deps.clearTimer(this.uploadTimer);
     this.uploadTimer = null;
+    this.clearReadyTimer();
+  }
+
+  private clearReadyTimer(): void {
+    this.deps.clearTimer(this.readyTimer);
+    this.readyTimer = null;
+  }
+
+  private onReadyTimeout(): void {
+    this.readyTimer = null;
+    if (this.disposed || this.ending) return;
+    const rec = this.cb.state();
+    if (!rec || rec.phase !== "starting") return;
+    this.ending = true;
+    this.detachBridge();
+    this.deps.bridge()?.cancelMeetingTranscription?.();
+    this.cb.guard(false);
+    this.cb.patch({ phase: "failed", error: "model_unavailable", link: "down" });
   }
 
   private detachBridge(): void {
@@ -428,23 +471,26 @@ export class DeviceMeetingController {
     unsub?.();
   }
 
-  private uploadState(complete: boolean, opts?: { keepalive?: boolean }) {
+  private uploadState(complete: boolean, opts?: { keepalive?: boolean; lightweight?: boolean }) {
     const now = this.deps.now();
     this.revision = Math.max(this.revision + 1, now);
     const lastEnd = this.segments.length ? this.segments[this.segments.length - 1].end : 0;
     const duration = Math.max(this.seconds, lastEnd);
+    // Lightweight complete (pagehide keepalive): no segment/bookmark arrays — device lines live in /live.
+    const segments = opts?.lightweight ? [] : this.segments;
+    const bookmarks = opts?.lightweight ? [] : this.bookmarks;
     const body = deviceUploadBody({
       revision: this.revision,
       startedAt: this.startedAt,
       duration,
       language: this.language,
       title: this.title,
-      segments: this.segments,
-      bookmarks: this.bookmarks,
+      segments,
+      bookmarks,
       complete,
       now,
     });
-    return this.deps.upload(this.id, body, opts);
+    return this.deps.upload(this.id, body, { keepalive: opts?.keepalive });
   }
 
   private kickLive(): Promise<void> {

@@ -220,9 +220,28 @@ private enum AnalyzerChoice {
         }
     }
 
-    static func ensureAssets(_ module: any SpeechModule) async throws {
+    /// Downloads the on-device speech assets, bounded so a slow network cannot leave the start screen hanging.
+    /// A timeout or failure throws; the mic caller falls back to the legacy on-device SFSpeechRecognizer path.
+    static func ensureAssets(_ module: any SpeechModule, timeoutSeconds: TimeInterval = 90) async throws {
         guard let req = try await AssetInventory.assetInstallationRequest(supporting: [module]) else { return }
-        try await req.downloadAndInstall()
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask { try await req.downloadAndInstall() }
+            group.addTask {
+                try await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                throw NSError(
+                    domain: "MeetingTranscriber",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Speech asset download timed out after \(Int(timeoutSeconds))s"]
+                )
+            }
+            do {
+                try await group.next()
+                group.cancelAll()
+            } catch {
+                group.cancelAll()
+                throw error
+            }
+        }
     }
 
     static func extractTokens(_ text: AttributedString, fallback: CMTimeRange) -> [TimedToken] {
@@ -381,7 +400,7 @@ final class MeetingTranscriber: @unchecked Sendable {
         if #available(macOS 26.0, *) {
             Task {
                 if let choice = await AnalyzerChoice.pick(for: locale) {
-                    await self.runAnalyzerFile(url: url, choice: choice)
+                    await self.runAnalyzerFile(url: url, choice: choice, locale: locale)
                 } else {
                     self.runLegacyFile(url: url, locale: locale)
                 }
@@ -446,10 +465,19 @@ final class MeetingTranscriber: @unchecked Sendable {
     }
 
     private func stopAudioEngine() {
-        if engine.isRunning { engine.stop() }
-        if tapInstalled {
-            engine.inputNode.removeTap(onBus: 0)
-            tapInstalled = false
+        // AVAudioEngine is not thread-safe; stop/removeTap must run on the main queue, the same queue the
+        // analyzer/legacy install paths use. Terminal callers may arrive from a cooperative Task, so hop synchronously.
+        let perform = {
+            if self.engine.isRunning { self.engine.stop() }
+            if self.tapInstalled {
+                self.engine.inputNode.removeTap(onBus: 0)
+                self.tapInstalled = false
+            }
+        }
+        if Thread.isMainThread {
+            perform()
+        } else {
+            DispatchQueue.main.sync(execute: perform)
         }
     }
 
@@ -508,13 +536,14 @@ final class MeetingTranscriber: @unchecked Sendable {
     // MARK: - macOS 26+ SpeechAnalyzer File Mode
 
     @available(macOS 26.0, *)
-    private func runAnalyzerFile(url: URL, choice: AnalyzerChoice) async {
+    private func runAnalyzerFile(url: URL, choice: AnalyzerChoice, locale: Locale) async {
         do {
             let module = choice.makeModule()
             do {
                 try await AnalyzerChoice.ensureAssets(module)
             } catch {
-                self.fail("model-unavailable", message: "On-device speech model unavailable: \(error.localizedDescription)")
+                // Asset download timed out or failed: use the legacy on-device recognizer for the file, like the mic path.
+                self.runLegacyFile(url: url, locale: locale)
                 return
             }
 
@@ -559,7 +588,7 @@ final class MeetingTranscriber: @unchecked Sendable {
         do {
             try await AnalyzerChoice.ensureAssets(module)
         } catch {
-            // Fall back to on-device SFSpeechRecognizer if SpeechAnalyzer asset install fails.
+            // Asset download timed out or failed: fall back to the on-device SFSpeechRecognizer mic path.
             DispatchQueue.main.async {
                 self.startLegacyMic(locale: fallbackLocale)
             }
@@ -569,6 +598,18 @@ final class MeetingTranscriber: @unchecked Sendable {
         guard !isFinishedOrStopping() else { return }
 
         let targetFormat = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [module])
+        // AVAudioEngine is not thread-safe and the stop/cancel paths touch it on the main queue; perform all
+        // inputNode / installTap / prepare / start work on the main queue too (same convention as
+        // macos-dictation.swift). Asset and format preparation above stays on the cooperative pool.
+        DispatchQueue.main.async {
+            self.startAnalyzerMicOnMain(module: module, targetFormat: targetFormat)
+        }
+    }
+
+    @available(macOS 26.0, *)
+    private func startAnalyzerMicOnMain(module: any SpeechModule, targetFormat: AVAudioFormat?) {
+        guard !isFinishedOrStopping() else { return }
+
         let inputNode = engine.inputNode
         let inputFormat = inputNode.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
@@ -588,7 +629,9 @@ final class MeetingTranscriber: @unchecked Sendable {
             converter = nil
         }
 
-        let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
+        // Bounded buffer: if the analyzer falls behind real-time audio, drop oldest frames instead of growing
+        // an unbounded stream memory-wise; the frame clock stays continuous via bufferStartTime.
+        let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .bufferingNewest(16))
         let analyzer = SpeechAnalyzer(
             modules: [module],
             options: .init(priority: .userInitiated, modelRetention: .processLifetime)

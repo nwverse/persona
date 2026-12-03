@@ -13,7 +13,7 @@ import { Icon } from "../../../ui/icons";
 import { DictationWave } from "../../../views/chat/DictationWave";
 import { durationLabel } from "../recording-view";
 import {
-  bookmark, clearRecording, desktopMeetingTranscriptionSupported, dismissFinishing, finishingMeetings, finishKeptMeetings, meterLevel, pauseRecording, recording, startRecording, stopRecording, subscribeRecording,
+  bookmark, cancelStartingRecording, clearRecording, desktopMeetingTranscriptionSupported, dismissFinishing, finishingMeetings, finishKeptMeetings, meterLevel, pauseRecording, recording, startRecording, stopRecording, subscribeRecording,
   type Finishing, type MeetingSource, type MeetingTranscriptionMode, type Recording,
 } from "./recorder";
 import { liveClock, sourceSupport, sourceWords } from "./meeting-parts";
@@ -23,7 +23,15 @@ import { PhotoButton, PhotoStrip, usePhotosOn } from "./LivePhotos";
 
 const SOURCE_KEY = "persona.meetings.source";
 const TRANSCRIBE_KEY = "persona.meetings.transcribe";
+/** Legacy single consent key: it recorded agreement to the hub/cloud copy and stays valid for hub mode only. */
 const CONSENT_KEY = "persona.meetings.consented";
+/** Consent is per transcription mode: the on-device privacy copy is a different agreement from the hub one. */
+const consentKeyFor = (mode: MeetingTranscriptionMode): string => `persona.meetings.consented.${mode}`;
+
+function hasMeetingConsent(mode: MeetingTranscriptionMode): boolean {
+  if (localStorage.getItem(consentKeyFor(mode)) === "1") return true;
+  return mode === "hub" && localStorage.getItem(CONSENT_KEY) === "1";
+}
 const SOURCES: MeetingSource[] = ["mic", "tab", "screen"];
 /** The start refusals the page words itself; any other code (a hub problem it names) reads as "could not start". */
 const WORDED_FAILURES = new Set([
@@ -99,7 +107,8 @@ function FinishingRow({ f }: { f: Finishing }) {
 }
 
 function QuickStart({ failed, others }: { failed: string | null; others: RecordingNow[] }) {
-  const deviceSupported = desktopMeetingTranscriptionSupported();
+  // sendSync bridge probe is synchronous IPC; memoize it per mount so typing in the title does not re-probe on every render.
+  const [deviceSupported] = useState(() => desktopMeetingTranscriptionSupported());
   const [elsewhere, setElsewhere] = useState<RecordingNow | null>(null);
   const [title, setTitle] = useState("");
   const [source, setSource] = useState<MeetingSource>(storedSource);
@@ -125,7 +134,7 @@ function QuickStart({ failed, others }: { failed: string | null; others: Recordi
     clearRecording();
     void startRecording(effectiveSource, title.trim(), effectiveMode);
   };
-  const consented = () => (localStorage.getItem(CONSENT_KEY) ? start() : setAsking(true));
+  const consented = () => (hasMeetingConsent(effectiveMode) ? start() : setAsking(true));
   // another device records a meeting now: ask first, so it is not recorded twice by mistake
   const begin = () => (others.length ? setElsewhere(others[0]) : consented());
   const items: MenuItem[] = SOURCES.map((s) => {
@@ -237,11 +246,14 @@ function QuickStart({ failed, others }: { failed: string | null; others: Recordi
         width={420}
         footer={
           <>
-            <Button tone="quiet" onClick={() => setAsking(false)}>{t("recording.meet_cancel")}</Button>
+            <Button tone="quiet" testId="meeting-consent-cancel" onClick={() => setAsking(false)}>{t("recording.meet_cancel")}</Button>
             <Button
               tone="primary"
+              testId="meeting-consent-ok"
               onClick={() => {
-                localStorage.setItem(CONSENT_KEY, "1");
+                localStorage.setItem(consentKeyFor(effectiveMode), "1");
+                // Keep the legacy key in sync for hub mode so older builds and the old check keep working.
+                if (effectiveMode === "hub") localStorage.setItem(CONSENT_KEY, "1");
                 setAsking(false);
                 start();
               }}
@@ -306,9 +318,15 @@ function LiveMeeting({ rec }: { rec: Recording }) {
           {paused ? t("recording.meet_resume") : t("recording.meet_pause")}
         </Button>
         {photosOn && <PhotoButton rec={rec} />}
-        <Button tone="secondary" icon="stop" testId="meeting-stop" onClick={() => setEnding(true)} disabled={rec.phase === "starting"} className="ml-auto text-red">
-          {t("recording.meet_stop")}
-        </Button>
+        {rec.phase === "starting" && rec.transcription === "device" ? (
+          <Button tone="secondary" icon="x" testId="meeting-cancel-start" onClick={() => cancelStartingRecording()} className="ml-auto text-red">
+            {t("recording.meet_cancel")}
+          </Button>
+        ) : (
+          <Button tone="secondary" icon="stop" testId="meeting-stop" onClick={() => setEnding(true)} disabled={rec.phase === "starting"} className="ml-auto text-red">
+            {t("recording.meet_stop")}
+          </Button>
+        )}
       </div>
       <Dialog
         open={ending}

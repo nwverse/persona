@@ -40,6 +40,7 @@ let root: Root;
 function stubDesktopBridge(supported: boolean) {
   let listener: ((event: DesktopMeetingTranscriptionEvent) => void) | null = null;
   const startFn = vi.fn(async () => ({ ok: true as const }));
+  const cancelFn = vi.fn();
   const bridge: Partial<DesktopBridge> = {
     version: 1,
     platform: "darwin",
@@ -48,7 +49,7 @@ function stubDesktopBridge(supported: boolean) {
     startMeetingTranscription: startFn,
     pauseMeetingTranscription: vi.fn(),
     stopMeetingTranscription: vi.fn(),
-    cancelMeetingTranscription: vi.fn(),
+    cancelMeetingTranscription: cancelFn,
     onMeetingTranscriptionEvent: vi.fn((cb: (event: DesktopMeetingTranscriptionEvent) => void) => {
       listener = cb;
       return () => {
@@ -61,6 +62,7 @@ function stubDesktopBridge(supported: boolean) {
   Object.defineProperty(window, "personaDesktop", { value: bridge, configurable: true, writable: true });
   return {
     startFn,
+    cancelFn,
     emit: (event: DesktopMeetingTranscriptionEvent) => listener?.(event),
   };
 }
@@ -99,7 +101,7 @@ describe("MeetingsPage on-device transcription gating and UI", () => {
 
   it("offers Mac on-device mode when desktop bridge is available, allows starting even when hub is not ready, and shows live lines", async () => {
     apiMock.ready = false;
-    localStorage.setItem("persona.meetings.consented", "1");
+    localStorage.setItem("persona.meetings.consented.device", "1");
     const bridge = stubDesktopBridge(true);
     const { MeetingsPage } = await import("./MeetingsPage");
     const { clearRecording } = await import("./recorder");
@@ -165,5 +167,68 @@ describe("MeetingsPage on-device transcription gating and UI", () => {
 
     const startBtn = host.querySelector('[data-testid="meeting-start"]') as HTMLButtonElement;
     expect(startBtn.disabled).toBe(true);
+  });
+
+  it("asks for the on-device consent when only the legacy hub consent key exists, then remembers the device key", async () => {
+    apiMock.ready = false;
+    // A returning user consented to the old hub/cloud copy; the new device privacy copy needs its own agreement.
+    localStorage.setItem("persona.meetings.consented", "1");
+    const bridge = stubDesktopBridge(true);
+    const { MeetingsPage } = await import("./MeetingsPage");
+
+    await act(async () => root.render(<MeetingsPage />));
+    await act(async () => {});
+
+    const startBtn = host.querySelector('[data-testid="meeting-start"]') as HTMLButtonElement;
+    await act(async () => {
+      startBtn.click();
+    });
+    await act(async () => {});
+
+    // The consent dialog is portaled to document.body; nothing must have started yet.
+    const consentOk = document.body.querySelector('[data-testid="meeting-consent-ok"]') as HTMLButtonElement | null;
+    expect(consentOk).not.toBeNull();
+    expect(apiMock.uploads).toHaveLength(0);
+    expect(bridge.startFn).not.toHaveBeenCalled();
+
+    await act(async () => {
+      consentOk!.click();
+    });
+    await act(async () => {});
+
+    expect(localStorage.getItem("persona.meetings.consented.device")).toBe("1");
+    expect(apiMock.uploads).toHaveLength(1);
+    expect(bridge.startFn).toHaveBeenCalledOnce();
+  });
+
+  it("offers a Cancel action while the device helper is starting and returns to Quick Start", async () => {
+    apiMock.ready = false;
+    localStorage.setItem("persona.meetings.consented.device", "1");
+    const bridge = stubDesktopBridge(true);
+    const { MeetingsPage } = await import("./MeetingsPage");
+
+    await act(async () => root.render(<MeetingsPage />));
+    await act(async () => {});
+
+    const startBtn = host.querySelector('[data-testid="meeting-start"]') as HTMLButtonElement;
+    await act(async () => {
+      startBtn.click();
+    });
+    await act(async () => {});
+
+    expect(host.querySelector('[data-testid="meeting-live"]')).not.toBeNull();
+    const cancelStart = host.querySelector('[data-testid="meeting-cancel-start"]') as HTMLButtonElement | null;
+    expect(cancelStart).not.toBeNull();
+    // During device starting the blocked Stop button is replaced by the explicit Cancel action.
+    expect(host.querySelector('[data-testid="meeting-stop"]')).toBeNull();
+
+    await act(async () => {
+      cancelStart!.click();
+    });
+    await act(async () => {});
+
+    expect(bridge.cancelFn).toHaveBeenCalledOnce();
+    expect(host.querySelector('[data-testid="meeting-quick-start"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="meeting-live"]')).toBeNull();
   });
 });
