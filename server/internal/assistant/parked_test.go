@@ -625,6 +625,11 @@ func TestParkedDueQueueReceiptKeepsReminderDeliverable(t *testing.T) {
 	if p := todoNow(s, todo.ID).Supervision.parking(); p == nil || p.DueAt.IsZero() || !p.DueDeliveredAt.IsZero() {
 		t.Fatalf("expected queued but undelivered receipt: %+v", p)
 	}
+	nextKey := parkDueKey(todoNow(s, todo.ID).Supervision.parking())
+	if nextKey != due.Key+"#resend=1" {
+		t.Fatalf("admission did not advance the next key: queued=%s next=%s", due.Key, nextKey)
+	}
+	t.Logf("queued key=%s; next key after admission=%s", due.Key, nextKey)
 	_, stale, retry := s.recheckQueuedDigest(ctx, "conv1", msg)
 	if stale || retry {
 		t.Fatalf("queue receipt discarded its own reminder: stale=%v retry=%v", stale, retry)
