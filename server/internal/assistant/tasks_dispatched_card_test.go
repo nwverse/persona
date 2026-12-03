@@ -234,6 +234,8 @@ func TestAutomaticAdmissionFailureAndRetrySharePlanCard(t *testing.T) {
 		Status: proto.StatusIdle, State: proto.StateIdle})
 	f.mu.Lock()
 	f.hello.Locale = "en"
+	// A grounded overlap with the old task: since #21213 distinct_from alone no longer makes one.
+	f.dispatchMatch = `{"candidate":1,"proposed_evidence":"login crash","existing_evidence":"Login compiler fix"}`
 	f.dispatchSeparation = acceptSeparation
 	f.mu.Unlock()
 	// The same overlap check passes while making the plan and fails when admission rechecks the saved plan.

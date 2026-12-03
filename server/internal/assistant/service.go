@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -208,6 +209,7 @@ type Service struct {
 	storeApprovals storeApprovals
 	ownerWaits     ownerActionWaits
 	routineChecks  routineCheckApprovalBook
+	preparedExec   preparedExecutorBook
 
 	hubMu       sync.Mutex
 	hub         Hub
@@ -1193,6 +1195,8 @@ func (s *Service) pushResult(ctx context.Context, n Notification) (NotifyResult,
 	// A track's push_cap holds the level (track_attention.go).
 	s.capTrackPush(ctx, &n)
 	s.applyTodosV2PushAttention(ctx, &n)
+	src := cardSourceOf(ctx)
+	n.GateClass = cardGateClass(src, n)
 	if n.Asked { // the conversation pushed what matters itself: its own finished push is left out (fleet_push.go)
 		s.noteAsked(n.SessionID)
 	}
@@ -1201,8 +1205,32 @@ func (s *Service) pushResult(ctx context.Context, n Notification) (NotifyResult,
 		s.logf("assistant: push: %v", err)
 	} else {
 		s.noteCardResult(ctx, "", n, res) // its source is on ctx (withCard; card_layers.go)
+		if res.Held && isDecisionGateHeldReason(res.Reason) && !n.Asked && !callerRecordsNotification(src) {
+			s.recordNotification(ctx, notificationEntry{
+				id:         n.ID,
+				kind:       assistantwire.NotificationKindNotifyUser,
+				source:     cmp.Or(src, cardUntagged),
+				title:      n.Title,
+				body:       n.Body,
+				machineID:  n.DeviceID,
+				sessionID:  n.SessionID,
+				space:      n.Track,
+				held:       true,
+				heldReason: res.Reason,
+			})
+		}
 	}
 	return res, err
+}
+
+// callerRecordsNotification reports card sources whose pushResult caller writes its own richer notification record.
+func callerRecordsNotification(src string) bool {
+	switch src {
+	case cardScheduleFailed, cardScheduleRecovered, cardScheduleSkipped, cardScheduleStreak, cardScheduleLimitRetry:
+		return true
+	default:
+		return false
+	}
 }
 
 // event tells the apps what changed (ws.broadcast: the hub sends ev to them as it is).
@@ -1446,6 +1474,7 @@ func (s *Service) turnStartedObserved(ctx context.Context, r SessionRef, newTurn
 // TurnEnded: a task's agent may be done (in the background: it waits for the agents to settle), an agent's turn is
 // triaged; a new conversation is named after its first turn.
 func (s *Service) TurnEnded(ctx context.Context, r SessionRef) {
+	s.deliveryFollowupTurnEnded(r.SessionID)
 	s.a2aRecipientIdle(ctx, a2aRef{r.MachineID, r.SessionID})
 	if ctx.Value(approvalEndHandledKey{}) == nil {
 		s.approvalAnswerTurnEnded(r)

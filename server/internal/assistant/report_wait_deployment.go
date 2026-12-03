@@ -66,7 +66,7 @@ func reportedTaskDeploymentWait(t Todo, text string, now time.Time) *parkDeploym
 		return d
 	}
 	lower := strings.ToLower(text)
-	if !reportedWaitIntent(text) || !containsAny(lower, []string{"local_hub", "local deployment", "local hub", "deployment batch", "deploy batch", "部署批次", "本机部署"}) ||
+	if !reportedWaitIntent(text) || !containsAny(lower, []string{"local_hub", "local deployment", "local hub", "deployment batch", "deploy batch", "部署批次", "本机部署"}) || // i18n-ignore: literal Agent deployment-scope inputs.
 		closeoutOwnPRWork.MatchString(text) || containsAny(lower, []string{"remote", "staging", "非本机", "远端", "user approval", "owner approval", "owner decision", "user decision", "用户批准", "用户决定", "用户拍板", "等我", "待我", "由我", "我来", "not contain", "不包含"}) { // i18n-ignore: literal Agent scope/authority inputs.
 		return nil
 	}

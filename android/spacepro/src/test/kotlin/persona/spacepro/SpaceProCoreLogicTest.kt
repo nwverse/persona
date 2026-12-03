@@ -1,5 +1,12 @@
 package persona.spacepro
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
+import persona.spacepro.state.PairingJobs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -14,6 +21,8 @@ import persona.spacepro.hooks.PicoOsHooks
 import persona.spacepro.i18n.SpatialLocale
 import persona.spacepro.pairing.PairingInputParser
 import persona.spacepro.remote.RfbProtocol
+import persona.spacepro.state.SubwindowMode
+import persona.spacepro.state.withPendingInteractions
 import persona.spacepro.state.OptimisticMessage
 import persona.spacepro.state.OptimisticStatus
 import persona.spacepro.state.RemoteScreenTarget
@@ -40,7 +49,7 @@ class SpaceProCoreLogicTest {
     }
 
     @Test
-    fun pairingParserHandlesQrLinksTlsUpgradeSystemOriginsAndRejectsPublicCleartextHttp() {
+    fun pairingParserUsesTlsOutsideLoopbackAndPreservesPinnedQrUpgrade() {
         val lanAltHost = listOf(192, 168, 1, 10).joinToString(".")
         val lanHost = listOf(192, 168, 1, 50).joinToString(".")
         val validPin = Base64.getUrlEncoder().withoutPadding()
@@ -52,7 +61,7 @@ class SpaceProCoreLogicTest {
         assertNotNull(parsedLanTls)
         assertEquals("https://$lanHost:18661", parsedLanTls!!.url)
         assertEquals(18661, parsedLanTls.tlsPort)
-        assertEquals(listOf("http://$lanHost:18660"), parsedLanTls.alternates)
+        assertTrue(parsedLanTls.alternates.isEmpty())
         assertTrue(parsedLanTls.systemOrigins.isEmpty())
 
         // Reverse-proxied HTTPS hostname + fp + tls port records systemOrigins for public-CA trust.
@@ -64,14 +73,38 @@ class SpaceProCoreLogicTest {
         assertEquals("hub1", parsed.hubId)
         assertEquals(validPin, parsed.fingerprint)
         assertTrue("https://hub.example.com" in parsed.alternates)
-        assertTrue("http://$lanAltHost:18660" in parsed.alternates)
+        assertFalse("http://$lanAltHost:18660" in parsed.alternates)
         assertEquals(setOf("hub.example.com:443"), parsed.systemOrigins)
 
-        val lan = PairingInputParser.parse("http://$lanHost:18660", "manual-tok")
-        assertNotNull(lan)
-        assertEquals("http://$lanHost:18660", lan!!.url)
+        assertNull(PairingInputParser.parse("http://$lanHost:18660", "manual-tok"))
+        assertNull(PairingInputParser.parse("http://studio.local:18660", "manual-tok"))
+        assertEquals("http://127.0.0.1:18660", PairingInputParser.normalizeUrl("http://[::ffff:7f00:1]:18660"))
+        assertEquals("http://[::1]:18660", PairingInputParser.normalizeUrl("http://[0:0:0:0:0:0:0:1]:18660"))
+        assertNotNull(PairingInputParser.parse("https://$lanHost:18662", "manual-tok"))
 
         assertNull(PairingInputParser.parse("http://public.example.com:18660", "manual-tok"))
+        assertNull(PairingInputParser.parse("http://$lanHost.attacker.com:18660", "manual-tok"))
+        assertNull(PairingInputParser.parse("http://127.0.0.1.nip.io:18660", "manual-tok"))
+        // Leading-zero IPv4 octets are parsed as octal by Chromium/WHATWG URL and must be rejected.
+        val octalTen = listOf("010", "0", "0", "1").joinToString(".")
+        val octalRfc1918 = listOf("172", "016", "0", "1").joinToString(".")
+        val octalCgnat = listOf("100", "077", "0", "1").joinToString(".")
+        val octalLan = listOf("192", "168", "01", "50").joinToString(".")
+        assertNull(PairingInputParser.parse("http://$octalTen:18660", "manual-tok"))
+        assertNull(PairingInputParser.parse("http://$octalRfc1918:18660", "manual-tok"))
+        assertNull(PairingInputParser.parse("http://$octalCgnat:18660", "manual-tok"))
+        assertNull(PairingInputParser.parse("http://$octalLan:18660", "manual-tok"))
+        assertNull(PairingInputParser.parse("http://[::ffff:$octalTen]:18660", "manual-tok"))
+        assertNull(PairingInputParser.parse("https://192.0.2.010:18661", "manual-tok"))
+        assertNull(PairingInputParser.parse("https://$octalTen:18661", "manual-tok"))
+        assertNull(PairingInputParser.parse("https://[::ffff:192.0.2.010]:18661", "manual-tok"))
+        assertNull(PairingInputParser.parse("https://[::ffff:$octalTen]:18661", "manual-tok"))
+        assertNotNull(PairingInputParser.parse("https://192.0.2.9:18661", "manual-tok"))
+        assertNotNull(PairingInputParser.parse("https://[::ffff:192.0.2.9]:18661", "manual-tok"))
+        assertNull(PairingInputParser.parse("http://[fd00::1]:18660", "manual-tok"))
+        assertNull(PairingInputParser.parse("http://[fe80::1]:18660", "manual-tok"))
+        assertNotNull(PairingInputParser.parse("https://[fd00::1]:18662", "manual-tok"))
+        assertNull(PairingInputParser.parse("http://[2001:db8::1]:18660", "manual-tok"))
         assertNull(PairingInputParser.parse("https://hub.example.com", ""))
     }
 
@@ -99,10 +132,32 @@ class SpaceProCoreLogicTest {
 
         val lanHost = listOf(192, 168, 1, 50).joinToString(".")
         assertTrue(RfbProtocol.isAllowedHubScreenUrl("https://hub.example.com"))
-        assertTrue(RfbProtocol.isAllowedHubScreenUrl("http://$lanHost:18660"))
+        assertFalse(RfbProtocol.isAllowedHubScreenUrl("http://$lanHost:18660"))
+        assertTrue(RfbProtocol.isAllowedHubScreenUrl("https://$lanHost:18662"))
         assertTrue(RfbProtocol.isAllowedHubScreenUrl("http://127.0.0.1:18660"))
+        assertFalse(RfbProtocol.isAllowedHubScreenUrl("http://[fd00::1]:18660"))
         assertFalse(RfbProtocol.isAllowedHubScreenUrl("http://public.example.com:18660"))
+        assertFalse(RfbProtocol.isAllowedHubScreenUrl("http://$lanHost.attacker.com:18660"))
+        assertFalse(RfbProtocol.isAllowedHubScreenUrl("http://127.0.0.1.nip.io:18660"))
+        val octalTen = listOf("010", "0", "0", "1").joinToString(".")
+        val octalRfc1918 = listOf("172", "016", "0", "1").joinToString(".")
+        val octalCgnat = listOf("100", "077", "0", "1").joinToString(".")
+        assertFalse(RfbProtocol.isAllowedHubScreenUrl("http://$octalTen:18660"))
+        assertFalse(RfbProtocol.isAllowedHubScreenUrl("http://$octalRfc1918:18660"))
+        assertFalse(RfbProtocol.isAllowedHubScreenUrl("http://$octalCgnat:18660"))
+        assertFalse(RfbProtocol.isAllowedHubScreenUrl("http://[::ffff:$octalTen]:18660"))
+        assertFalse(RfbProtocol.isAllowedHubScreenUrl("https://192.0.2.010:18661"))
+        assertFalse(RfbProtocol.isAllowedHubScreenUrl("https://$octalTen:18661"))
+        assertFalse(RfbProtocol.isAllowedHubScreenUrl("https://[::ffff:192.0.2.010]:18661"))
+        assertTrue(RfbProtocol.isAllowedHubScreenUrl("https://192.0.2.9:18661"))
+        assertTrue(RfbProtocol.isAllowedHubScreenUrl("https://[::ffff:192.0.2.9]:18661"))
         assertTrue(RfbProtocol.isSameHubOrigin("https://hub.example.com/screen/m1", "https://hub.example.com:443"))
+        assertTrue(
+            RfbProtocol.isSameHubOrigin(
+                "https://[2001:0db8:0000:0000:0000:0000:0000:0001]:443/screen/m1",
+                "https://[2001:db8::1]",
+            ),
+        )
         assertFalse(RfbProtocol.isSameHubOrigin("https://evil.example.com/screen/m1", "https://hub.example.com"))
         assertFalse(RfbProtocol.isSameHubOrigin("http://hub.example.com/screen/m1", "https://hub.example.com"))
 
@@ -173,6 +228,48 @@ class SpaceProCoreLogicTest {
         )
         assertEquals(2, state.needsYouCount)
         assertEquals(listOf("older", "newer"), state.actionableInteractions.map { it.id })
+    }
+
+    @Test
+    fun immediateAndSupersededPairingCallbacksHonorTheRegisteredJob() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val pairing = PairingJobs(Any())
+        val attempts = mutableListOf<Job>()
+        val committed = mutableListOf<Int>()
+        try {
+            repeat(2) { index ->
+                pairing.start(scope) { attempt ->
+                    attempts += attempt
+                    pairing.whileCurrent(attempt) { committed += index }
+                    awaitCancellation()
+                }
+            }
+            assertTrue(attempts.first().isCancelled)
+            pairing.whileCurrent(attempts.first()) { committed += 10 }
+            pairing.whileCurrent(attempts.last()) { committed += 2 }
+            pairing.cancel()
+            assertTrue(attempts.last().isCancelled)
+            pairing.whileCurrent(attempts.last()) { committed += 20 }
+            assertEquals(listOf(0, 1, 2), committed)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun reviewerPreservesCurrentRequestThenAdvancesToOldestRemainingSession() {
+        val first = Interaction(id = "first", machineId = "one", sessionId = "a", kind = "permission", createdAt = "2026-12-02T00:00:00Z")
+        val second = first.copy(id = "second", sessionId = "b", createdAt = "2026-12-02T01:00:00Z")
+        val state = SpatialUiState(
+            pendingInteractions = listOf(second, first),
+            selectedAgentSessionKey = second.sessionKey,
+            subwindowMode = SubwindowMode.NeedsYouReviewer(second.id),
+        )
+        assertEquals(SubwindowMode.NeedsYouReviewer(second.id), state.withPendingInteractions(listOf(first, second)).subwindowMode)
+        val advanced = state.withPendingInteractions(listOf(first))
+        assertEquals(SubwindowMode.NeedsYouReviewer(first.id), advanced.subwindowMode)
+        assertEquals(first.sessionKey, advanced.selectedAgentSessionKey)
+        assertEquals(SubwindowMode.NeedsYouReviewer(null), advanced.withPendingInteractions(emptyList()).subwindowMode)
     }
 
     @Test
