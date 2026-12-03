@@ -82,7 +82,13 @@ func TestAgyRemoteCLIListedBesideAgy(t *testing.T) {
 	if slices.ContainsFunc(list, func(l proto.Launcher) bool { return l.Name == "agy-remote" }) {
 		t.Fatal("the pane launcher must not take the ACP companion's agy-remote name")
 	}
-	parts[7] = ""
+	// When agy is the user's own alias (here a Codex one), `agy --remote-agent` is not Antigravity's: no remote row.
+	parts[1] = "agy\x1fcodex\x1f--model\x1fm\x1f\x1e"
+	list, _, _, _ = mergeLaunchers(launcherBegin + strings.Join(parts, "\x1d") + launcherEnd)
+	if _, ok := byName(list)[agyRemoteCLILauncher]; ok {
+		t.Fatal("remote row listed while agy is the user's own alias")
+	}
+	parts[1], parts[7] = "", ""
 	list, _, _, _ = mergeLaunchers(launcherBegin + strings.Join(parts, "\x1d") + launcherEnd)
 	if _, ok := byName(list)[agyRemoteCLILauncher]; ok {
 		t.Fatal("remote row listed without agy on PATH")
@@ -224,6 +230,11 @@ func TestAgyRemoteLauncherRefusesModelRun(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "remote agents") {
 			t.Fatalf("%s: model run = %v, want a pane-only refusal", name, err)
 		}
+	}
+	// The probe (launcher page, model checks) reads the built-in row as agy, never a Claude it cannot find. Last: a probe
+	// may refresh the launcher list.
+	if d := n.launcherProbeCached(t.Context(), agyRemoteCLILauncher); d.Agent != agyAgent {
+		t.Fatalf("probe = %+v, want agy", d)
 	}
 }
 
