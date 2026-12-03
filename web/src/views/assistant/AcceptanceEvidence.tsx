@@ -26,7 +26,7 @@ function freshObservation(at?: string): boolean {
   return age >= 0 && age <= PR_STATUS_FRESH_MS;
 }
 
-function RefreshObservation({ todo, url }: { todo: Todo; url: string }) {
+function RefreshObservation({ todo, url, old = true }: { todo: Todo; url: string; old?: boolean }) {
  const [busy, setBusy] = useState(false);
  const [error, setError] = useState("");
  const supported = useStore((state) => hubHas(state.features, "todo_criterion_review"));
@@ -40,9 +40,10 @@ function RefreshObservation({ todo, url }: { todo: Todo; url: string }) {
   } catch (error) { if (credentialOwner()===owner) setError(errorText(error)); }
   finally {setBusy(false);}
  }
+ if (!supported && !old) return null;
  return <span className="flex flex-wrap items-center gap-1 text-submeta text-ink-3">
-  <span>{t("criterion-review.acceptance_observation_old")}</span>
-  {supported && <Button size="sm" tone="quiet" busy={busy} disabled={busy} onClick={() => void refresh()}>{t("criterion-review.acceptance_refresh")}</Button>}
+  {old && <span>{t("criterion-review.acceptance_observation_old")}</span>}
+  {supported && <Button size="sm" tone="quiet" busy={busy} disabled={busy} onClick={() => void refresh()}>{t(old ? "criterion-review.acceptance_refresh" : "criterion-review.acceptance_refresh_now")}</Button>}
   {error && <span role="alert">{t("criterion-review.acceptance_failed",{error})}</span>}
  </span>;
 }
@@ -80,7 +81,7 @@ export function AcceptanceEvidence({ todo, entry }: { todo: Todo; entry: Checkli
         return <div key={p.url} data-testid="acceptance-pr" className="flex flex-wrap gap-2">
           <a href={evidenceURL(p.url)} target="_blank" rel="noopener noreferrer" className="text-accent underline">{p.title || p.url}</a>
           <span>{t(`criterion-review.acceptance_${state}`)}</span>
-          {!known && <RefreshObservation todo={todo} url={p.url} />}
+          <RefreshObservation todo={todo} url={p.url} old={!known} />
           <time dateTime={observedAt}>{t("criterion-review.acceptance_observed", { time: formatDate(observedAt, { dateStyle: "short", timeStyle: "short" }) })}</time>
         </div>;
       })}
@@ -102,7 +103,7 @@ export function AcceptanceEvidence({ todo, entry }: { todo: Todo; entry: Checkli
           {a.observed_at && Number.isFinite(Date.parse(a.observed_at)) && <time dateTime={a.observed_at} className="text-submeta text-ink-3">{t("criterion-review.acceptance_observed", { time: formatDate(a.observed_at, { dateStyle: "short", timeStyle: "short" }) })}</time>}
         </div>;
         if (url && a.kind === "pr" && !facts.some((p) => p && normalizedPR(p.url) === normalizedPR(url))) return <div key={i}><a href={url} target="_blank" rel="noopener noreferrer" className="text-accent underline">{a.label || url}</a> · {t(`criterion-review.acceptance_${(a.observed_state === "merged" || freshObservation(a.observed_at)) && a.observed_state && ["merged", "closed", "review", "conflicts"].includes(a.observed_state) ? a.observed_state : "unknown"}`)}
-          {a.observed_state !== "merged" && !freshObservation(a.observed_at) && <RefreshObservation todo={todo} url={url} />}
+          <RefreshObservation todo={todo} url={url} old={a.observed_state !== "merged" && !freshObservation(a.observed_at)} />
           {a.observed_at && Number.isFinite(Date.parse(a.observed_at)) && <time dateTime={a.observed_at} className="block text-submeta text-ink-3">{t("criterion-review.acceptance_observed", { time: formatDate(a.observed_at, { dateStyle: "short", timeStyle: "short" }) })}</time>}
         </div>;
         if (url && a.kind !== "pr") return <a key={i} href={url} target="_blank" rel="noopener noreferrer" className="text-accent underline">{a.label || url}</a>;
