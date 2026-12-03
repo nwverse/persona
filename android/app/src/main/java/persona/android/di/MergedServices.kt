@@ -148,6 +148,9 @@ internal fun mergedInteractions(stacks: GroupStacks): InteractionCenter = object
     override val arrivals = stacks.stacks.flatMapLatest { list ->
         list.map { s -> s.mapped(s.repositories.interactions.arrivals) { interaction(it) } }.merge()
     }
+    override val lostAnswers = stacks.stacks.flatMapLatest { list ->
+        list.map { it.repositories.interactions.lostAnswers }.merge()
+    }
     override suspend fun refresh() = stacks.forEach { it.repositories.interactions.refresh() }
     // Only the request's own group: another group answering says nothing about this one (#5697).
     override suspend fun refresh(id: String) = stacks.use(GroupKeys.namespaceOf(id)) { it.repositories.interactions.refresh() }
@@ -436,6 +439,14 @@ internal fun routedFiles(lookup: (machineId: String) -> SessionFiles?): SessionF
     override suspend fun stat(machineId: String, cwd: String, paths: List<String>) = of(machineId).stat(machineId, cwd, paths)
     override suspend fun download(machineId: String, cwd: String, path: String, into: java.io.File) =
         of(machineId).download(machineId, cwd, path, into)
+    override suspend fun download(
+        machineId: String, cwd: String, path: String, into: java.io.File,
+        onProgress: (downloaded: Long, total: Long) -> Unit,
+    ) = of(machineId).download(machineId, cwd, path, into, onProgress)
+    override suspend fun download(
+        machineId: String, cwd: String, path: String, into: java.io.OutputStream,
+        onProgress: (downloaded: Long, total: Long) -> Unit,
+    ) = of(machineId).download(machineId, cwd, path, into, onProgress)
     override suspend fun readLogTail(machineId: String, cwd: String, path: String, manager: String?) =
         of(machineId).readLogTail(machineId, cwd, path, manager)
     override fun comparesVersions(machineId: String) = lookup(machineId)?.comparesVersions(machineId) == true

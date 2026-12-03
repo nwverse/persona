@@ -21,24 +21,47 @@ func a2aBusy() error {
 	return refusal("a2a_session_busy", "A2A delivery is waiting for a live, idle session", nil)
 }
 
-func (n *Node) a2aIdleSession(ctx context.Context, id string, wake, refresh bool) bool {
+func (n *Node) a2aSessionReady(ctx context.Context, id string, wake, refresh bool) error {
 	for _, sess := range n.sessionList(ctx, refresh) {
 		if sess.SessionID != id || sess.Archived || sess.Starting || len(sess.Queued) != 0 {
 			continue
 		}
 		if sess.Status == proto.StatusIdle || sess.Status == proto.StatusDone {
-			return true
+			return nil
+		}
+		if !wake || sess.Status != proto.StatusOffline {
+			return a2aBusy()
 		}
 		caps := sess.Capabilities
-		return wake && sess.Status == proto.StatusOffline && sess.SourceKind == proto.SourceRuntime && caps != nil &&
-			caps.Send && caps.A2AWakeOnSend && (caps.StopCause == "" || caps.StopCause == proto.StopIdle || caps.StopCause == proto.StopRestart)
+		if n.isAssistantSession(id) {
+			if caps != nil && !caps.Send {
+				return a2aBusy()
+			}
+			cause := n.stopCause(id)
+			if caps != nil && caps.StopCause != "" {
+				cause = caps.StopCause
+			}
+			if cause != "" && cause != proto.StopIdle && cause != proto.StopRestart {
+				return n.stoppedRefusal(id)
+			}
+			return nil
+		}
+		if sess.SourceKind == proto.SourceRuntime && caps != nil &&
+			caps.Send && caps.A2AWakeOnSend && (caps.StopCause == "" || caps.StopCause == proto.StopIdle || caps.StopCause == proto.StopRestart) {
+			return nil
+		}
+		return a2aBusy()
 	}
-	return false
+	return a2aBusy()
+}
+
+func (n *Node) a2aIdleSession(ctx context.Context, id string, wake, refresh bool) bool {
+	return n.a2aSessionReady(ctx, id, wake, refresh) == nil
 }
 
 func (n *Node) a2aSendReady(ctx context.Context, id string) error {
-	if wake, a2a := ctx.Value(a2aIdleKey{}).(bool); a2a && !n.a2aIdleSession(ctx, id, wake, false) {
-		return a2aBusy()
+	if wake, a2a := ctx.Value(a2aIdleKey{}).(bool); a2a {
+		return n.a2aSessionReady(ctx, id, wake, false)
 	}
 	return nil
 }
@@ -235,6 +258,10 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		if handled, err := n.sendThroughDesktopApp(ctx, id, text, images); handled {
 			return err
 		}
+		ctx, err = n.forkTerminal(ctx, id)
+		if err != nil {
+			return err
+		}
 		// A session continuing in a runtime is taken over there (runtimecontrol.go).
 		if _, ok := engineRuntimes[n.startKind(ctx)]; ok {
 			return n.continueInRuntime(ctx, id, text, images, opts.ClientMsgID)
@@ -314,6 +341,10 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		text = claudeMessageText(keepImagePaths(text))
 		watch = n.watchPrompt(id, text) // where the transcript ends before the typing: what comes after may be this (sendsafe_submit.go)
 	}
+	wasWorking := false
+	if current, ok := n.agent(id); ok {
+		wasWorking = current.AgentStatus == proto.StatusWorking
+	}
 	typedAt := time.Now()
 	err = n.prompt(ctx, pane, text)
 	if errors.Is(err, host.ErrAgentBlocked) && (kind == "codex" || kind == traexAgent) {
@@ -337,6 +368,16 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 		n.lostFirst.clear(id) // the message the start could not deliver went in now, or another one
 		if kind == "claude" {
 			confirmed, err := n.afterPrompt(ctx, id, pane, text, typedAt, watch) // sendsafe_submit.go
+			if err == nil && confirmed && wasWorking && strings.TrimSpace(text) != "" && len(images) == 0 && host.ParsePane(pane).Kind != host.Botmux {
+				if sendErr := n.sendQueuedNowAt(ctx, id, text); sendErr != nil {
+					if maybeDelivered(sendErr) {
+						return uncertain(sendErr)
+					}
+					if rpcCode(sendErr) != "nothing_queued" {
+						markSendQueued(ctx)
+					}
+				}
+			}
 			if owner := ownerDeliveryOf(ctx); owner != nil && host.ParsePane(pane).Kind == host.Tmux {
 				if err == nil && !confirmed {
 					err = uncertain(errors.New("消息已经打进电脑上的 tmux，但会话记录里没有看到它：先在电脑上看一眼再决定要不要重发。"))

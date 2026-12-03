@@ -259,6 +259,7 @@ type AgentReview struct {
 	Scope    string   // what the diff is compared with, one line
 	Diff     string   // the capped diff text
 	Omitted  int      // files left out of the diff once the budget ran out
+	Focus    string   // owner-approved focus for automatic review
 }
 
 func RenderAgentReview(r AgentReview) string { return render("agents/review", r) }
@@ -373,4 +374,14 @@ type AgentCloseoutBrief struct {
 
 func RenderAgentCloseoutBrief(c AgentCloseoutBrief) string {
 	return render("agents/closeout_brief", c)
+}
+
+// AgentWaitUnscheduled retains the Agent's report and asks its supervisor to own an unbound wait.
+type AgentWaitUnscheduled struct {
+	Lang string
+	Text string
+}
+
+func RenderAgentWaitUnscheduled(w AgentWaitUnscheduled) string {
+	return render("agents/wait_unscheduled", w)
 }

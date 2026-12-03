@@ -112,6 +112,8 @@ func (s *Service) tool(ctx context.Context, call ToolCall) proto.ToolResult {
 		return s.toolPersonaSettings(ctx, call, args) // settings_tool.go
 	case externalSourcesReadTool, externalSourcesWriteTool:
 		return s.toolExternalSources(ctx, call, args)
+	case watchSourceTool:
+		return s.toolWatchSource(ctx, call, args)
 	case "task_plan", "agent_start", "conversation_new":
 		// The optional dispatch policy is checked first: it can refuse a model's call where the task-agent refusal
 		// below still lets a scheduled conversation through. The hub's own starts (an inbox hand-off) come through
@@ -327,34 +329,47 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		// Asked for explicitly: every device, the Feishu bot too, and no separate push when this turn ends. pushResult holds
 		// it to its track's push_cap (track_attention.go), and the track tells immersive mode where it is from.
-		res, err := s.pushResult(withCard(ctx, cardNotifyUser), Notification{Subtitle: "Persona", DeviceID: machine, SessionID: self, Title: a.Title, Body: a.Body,
-			Asked: true, Level: a.PushLevel, RelatedKey: clip(strings.TrimSpace(a.RelatedKey), 200), Track: space})
+		decision := s.classifyNotifyAlert(ctx, machine, self, a.PushLevel, a.OwnerQuote, cardNotifyUser, time.Now())
+		notifID := "ntf_" + randomHex(8)
+		suppressWake := s.inDeliveryFollowupTurn(self)
+		res, err := s.pushResult(withCard(ctx, decision.CardSource), Notification{ID: notifID, Subtitle: "Persona", DeviceID: machine, SessionID: self, Title: a.Title, Body: a.Body,
+			Asked: true, Level: a.PushLevel, RelatedKey: clip(strings.TrimSpace(a.RelatedKey), 200), Track: space, GateClass: decision.GateClass})
 		if err != nil {
 			return "", err
 		}
-		// The Feishu bot and the channels with pushes on (channels_copies.go), unless the hub's low-distraction mode held
-		// the notice for the briefing (a P1 one, or a repeat of a related key within 12 hours): a copy there would
-		// interrupt where the phone does not, as a conclusion's card would (push_quiet.go). A held notice marks no
-		// channel pushed, so a turn-end mirror goes as it would without it (#8268).
+		if res.Held && res.Reason == assistantwire.PushHeldDecisionGate && decision.HeldReason != "" {
+			res.Reason = decision.HeldReason
+		}
+		if !res.Held && decision.ConsumeQuoteKey != "" {
+			s.consumeOwnerNotifyQuote(ctx, decision.ConsumeQuoteKey, time.Now())
+		}
+		// The Feishu bot and the channels with pushes on (channels_copies.go), unless the hub's low-distraction mode or
+		// default decision-rights gate held the notice off the phone: a copy there would interrupt where the phone does
+		// not, as a conclusion's card would (push_quiet.go). A held notice marks no channel pushed, so a turn-end mirror
+		// goes as it would without it (#8268).
 		var copies *copyReport
 		if res.Held {
-			s.logf("assistant: notify_user held by low-distraction mode (%s): no copy to the chat channels", res.Reason)
+			s.logf("assistant: notify_user held (%s): no copy to the chat channels", res.Reason)
 		} else {
-			copies = s.channelsCopied(machine, self, a.Title, a.Body)
+			copies = s.channelsCopiedFor(notifID, machine, self, a.Title, a.Body)
 		}
+		copied := copies.wait(notifyCopyWait)
 		s.recordNotify(ctx, machine, self, notifyMissed(res)) // an interruption when a device took it (north_star.go)
 		s.recordNotification(ctx, notificationEntry{
-			kind:       assistantwire.NotificationKindNotifyUser,
-			source:     cardNotifyUser,
-			title:      a.Title,
-			body:       a.Body,
-			machineID:  machine,
-			sessionID:  self,
-			space:      space,
-			held:       res.Held,
-			heldReason: res.Reason,
+			id:                   notifID,
+			pushLevel:            a.PushLevel,
+			kind:                 assistantwire.NotificationKindNotifyUser,
+			source:               decision.CardSource,
+			title:                a.Title,
+			body:                 a.Body,
+			machineID:            machine,
+			sessionID:            self,
+			space:                space,
+			held:                 res.Held,
+			heldReason:           res.Reason,
+			deliverySuppressWake: suppressWake,
 		})
-		return notifyAnswerText(s.lang(ctx), res, copies.wait(notifyCopyWait)), nil
+		return notifyAnswerText(s.lang(ctx), res, copied), nil
 	case "urgent_call":
 		return s.toolUrgentCall(ctx, machine, self, args) // urgent_call_tool.go
 	case "conversations_list":
@@ -991,10 +1006,12 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		decision := newPlacement(am.ID, "enforce")
 		ctx = context.WithValue(ctx, placementKey{}, decision)
+		laid, _ := run["model"].(string) // the caller's, the tier's or Model configuration's, before the fit
 		swapped, fit, err := s.fitNewLauncher(ctx, am, own, run)
 		if err != nil {
 			if len(decision.candidate(am.ID).Hits) > 0 {
 				decision.ReasonKey = "launcher_missing"
+				decision.markFailed(am.ID, err.Error())
 				s.savePlacement(ctx, decision)
 			}
 			return "", fmt.Errorf("%w; no agent was started", err)
@@ -1008,6 +1025,13 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		a.Speed, _ = run["speed"].(string)
 		if err := checkStartSpeed(run, fit, ""); err != nil {
 			return "", fmt.Errorf("%w; no agent was started", err)
+		}
+		// The model as fitted on this computer, whether or not the launcher was swapped: a bare family name
+		// ("gemini") the caller, a tier or Model configuration gave is now a model the launcher runs, or left out
+		// for its own default (fitStartModel), and that is what the node is sent below, never the bare name.
+		_, bareLaid := bareModelFamily(laid)
+		if bareLaid {
+			a.Model, _ = run["model"].(string)
 		}
 		if swapped != "" {
 			a.Launcher, _ = run["launcher"].(string)
@@ -1036,6 +1060,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// The admission gate refuses a too-busy computer before the user is asked to approve anything.
 		gated, _ := run["launcher"].(string)
 		if err := s.checkAgentStartInPool(ctx, am.ID, s.startLauncher(ctx, gated), a.Pool); err != nil {
+			decision.markFailed(am.ID, err.Error())
 			s.savePlacement(ctx, decision)
 			return "", fmt.Errorf("%w; no agent was started", err)
 		}
@@ -1085,6 +1110,12 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		params := map[string]any{"cwd": a.Cwd, "launcher": a.Launcher, "model": a.Model, "effort": a.Effort, "speed": a.Speed, "permission_mode": a.PermissionMode, "tab_name": title, "title": title}
 		if own.model != "" {
 			params["explicit_model"] = own.model
+			if _, bare := bareModelFamily(own.model); bare {
+				params["explicit_model"] = a.Model // as fitted above; "" with the launcher's own default
+				if a.Model == "" {
+					delete(params, "explicit_model")
+				}
+			}
 		}
 		if len(a.ModelAliases) != 0 {
 			params["model_aliases"] = a.ModelAliases
@@ -1099,7 +1130,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if a.Ultracode {
 			params["ultracode"] = true
 		}
-		if err := s.applyModel(sctx, "agent.new", params); err != nil {
+		// A bare family name left out for the launcher's own default stays out: Model configuration does not fill it in.
+		if err := s.applyModelBinding(sctx, "agent.new", params, bareLaid && a.Model == ""); err != nil {
 			return "", err
 		}
 		// A launcher that failed its health check here runs on a machine where it works (launcher_health_check.go).
@@ -1111,7 +1143,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		decision.Reason = note
 		if moved {
-			decision.Choice = alt.ID
+			decision.markPending(alt.ID)
 			a.Cwd = rehome(a.Cwd, am, alt)
 			params["cwd"], am = a.Cwd, alt
 			// The same launcher name may mean a different agent on the destination. Reuse its list before choosing permissions.
@@ -1227,6 +1259,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		decision.TaskID = task.ID
 		params["creation_id"], params["incarnation"] = task.ID, "start_"+randomHex(8)
+		params["op_id"] = "op_" + randomHex(12)
 		// The to-do is there before the start, so the Agent's model requests name it from their first one: the headers are
 		// fixed when the Agent starts, and linking it to the to-do afterwards does not reach them.
 		params["model_source"] = planModelSource(PlanTask{TodoID: task.ID})
@@ -1260,6 +1293,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		final, _ := params["launcher"].(string)
 		release, err := s.admitAgentStartInPool(sctx, am.ID, s.startLauncher(ctx, final), a.Pool)
 		if err != nil {
+			decision.markFailed(am.ID, err.Error())
 			s.savePlacement(ctx, decision)
 			failBeforeStart(err.Error())
 			return "", fmt.Errorf("%w; no agent was started", err)
@@ -1512,7 +1546,7 @@ var liveSendWait = 90 * time.Second
 func (s *Service) startedWithoutAnswer(ctx context.Context, decision *placement, m Device, launcher, launcherKind, cwd, note, expectID string, knownIDs map[string]bool, task Todo, told, requestedName, nameFrom string, run *db.TodoRun) string {
 	confirmed := func(sess proto.Session, source string) string {
 		// The machine confirmed this identity even if linking its task fails.
-		decision.SessionID = sess.SessionID
+		decision.markChosen(m.ID, sess.SessionID)
 		s.savePlacement(ctx, decision)
 		s.nameAgentTabLater(agentTabNameStart(m.ID, sess, requestedName, nameFrom))
 		closed, linkErr := s.linkStartedAgentTask(ctx, task, m, cwd, sess.SessionID, cmp.Or(sess.Agent, launcherKind), run)
@@ -1765,6 +1799,9 @@ func (s *Service) ask(ctx context.Context, ix proto.Interaction) (proto.Resoluti
 	}
 	s.questions.m[ix.ID] = q
 	s.questions.mu.Unlock()
+	if ix.ToolName == "ask_user" && ix.Kind == proto.IxQuestion {
+		s.clearConversationReply(ctx, ix.MachineID, ix.SessionID)
+	}
 	s.publish(context.WithoutCancel(ctx))
 	defer func() {
 		s.questions.mu.Lock()
@@ -1948,7 +1985,11 @@ func (s *Service) Action(ctx context.Context, a Action) (ActionResult, error) {
 
 // machineByName is the machine by its id, else by its name or ssh alias (any case).
 func (s *Service) machineByName(ctx context.Context, id string) (Device, bool) {
-	devices := s.devices(ctx)
+	return machineNamed(s.devices(ctx), id)
+}
+
+// machineNamed is machineByName in a machine list already read.
+func machineNamed(devices []Device, id string) (Device, bool) {
 	for _, m := range devices {
 		if m.ID == id {
 			return m, true
@@ -2507,6 +2548,7 @@ type notifyUserArgs struct {
 	Body       string `json:"body"`
 	PushLevel  string `json:"push_level"`
 	RelatedKey string `json:"related_key"`
+	OwnerQuote string `json:"owner_quote"`
 }
 
 // parseNotifyUserArgs reads and checks a notify_user call. An empty level is passed through, not normalised to P1: with

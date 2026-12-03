@@ -299,6 +299,10 @@ type Item struct {
 	// (never its "<synthetic>" placeholder), a Codex turn's turn_context model. Absent when the transcript does not
 	// say, on other roles, and from older nodes. Clients draw a divider where the model of the replies changes.
 	Model string `json:"model,omitempty"`
+	// TextLang is the language an assistant text item is written in: "zh", "ja" or "en" (textlang.Of). Set by the
+	// hub on its way to the apps, which offer Translate under a reply only when it is not in their language (#21695).
+	// Absent when the hub can't tell, on other items, and from older hubs: the apps then offer it.
+	TextLang string `json:"text_lang,omitempty"`
 	// Usage: the tokens of the model requests this item stands for, one entry per model and speed (TokenUsage, #5426).
 	// Claude Code: a request's usage once, on the first item its lines made. Codex: the turn's total, on its
 	// turn_duration item (on its interrupted notice when the user stopped it). A finished subagent's result or

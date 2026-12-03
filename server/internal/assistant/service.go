@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -98,6 +99,9 @@ type Options struct {
 
 // Service is the assistant. It implements Handler.
 type Service struct {
+	parkWatchSweep        sync.Mutex
+	criterionObservations criterionObservationBook
+
 	toolVisibility   toolVisibilityBook
 	blockerReconcile todoBlockerReconciler
 	// modules are the feature modules loaded (modules.go); nil, none.
@@ -116,6 +120,7 @@ type Service struct {
 	machineHandoffWake chan struct{}
 	a2aWake            chan struct{}
 	a2aLogicalWrites   chan struct{}
+	a2aWakes           a2aWakeBook
 	history            conversationHistoryBook
 	notifs             notificationBook
 	branches           branchBook
@@ -168,6 +173,8 @@ type Service struct {
 	leaderStarts atomic.Int64
 	// mcpChanges wakes tool discovery when task membership or leader rights change.
 	mcpChanges mcpToolChanges
+	// toolNodeWait overrides default per-method tool node timeouts in tests (tool_node_wait.go).
+	toolNodeWait map[string]time.Duration
 	// ext is the extensions' tools in this process (extensions.go SetExtensions); nil: none (tests).
 	ext ExtensionTools
 	// trackKindsExt supplies declarative domain-space kinds from enabled extensions.
@@ -202,7 +209,9 @@ type Service struct {
 	storeApprovals storeApprovals
 	ownerWaits     ownerActionWaits
 	routineChecks  routineCheckApprovalBook
+	preparedExec   preparedExecutorBook
 
+	hubMu       sync.Mutex
 	hub         Hub
 	storeFn     atomic.Pointer[func() Store]
 	entriesDial func(context.Context, any) ([]byte, error)
@@ -259,9 +268,11 @@ type Service struct {
 	backlogHintNow func() time.Time
 	backlogHints   backlogHintBook
 	// driftCheckNow is the clock stage drift checks read (supervise_drift.go; nil: time.Now, tests set it).
-	driftCheckNow   func() time.Time
-	driftCheckModel driftChatModel // nil: resolves direct-API inbox.triage via purpose circuit; tests can override.
-	driftChecks     driftCheckBook
+	driftCheckNow    func() time.Time
+	driftCheckModel  driftChatModel // nil: resolves direct-API inbox.triage via purpose circuit; tests can override.
+	driftChecks      driftCheckBook
+	toneAdaptModel   outboundToneChatModel // nil: resolves direct-API inbox.triage via purpose circuit; tests can override.
+	toneAdaptLimiter outboundToneLimiter   // non-blocking concurrency cap (maxOutboundToneInFlight) protecting shared inbox.triage
 
 	mux            *http.ServeMux
 	routes         []string
@@ -297,7 +308,9 @@ type Service struct {
 	pubMu sync.Mutex
 	// urgentWake wakes urgentLoop (urgent_call_loop.go): a call rang.
 	urgentWake chan struct{}
-	seq        uint64
+	// calls are the calls going on now on the owner's devices (live_calls.go).
+	calls liveCalls
+	seq   uint64
 
 	startingAssistants assistantStarts // machine_privacy.go
 
@@ -327,6 +340,7 @@ type Service struct {
 	chatReplies      chatReplyBook          // chat_reply.go: what conversations that wrote as the user were told of the chats
 	wakeOns          wakeOnBook             // schedule_wake_on.go: the chats follow-ups wait on for a reply
 	undelivered      undeliveredBook        // undelivered.go: the owner's messages that could not go in
+	viewActions      viewActionWakeBook     // view_actions.go: pending card actions waiting for their conversation
 	quotes           quoteBook              // relay_quote.go: the owner's messages relays carried, verified
 	handovers        handoverBook           // relay_handover.go: the owner's words handed to and from a direction's lead
 	avail            availBook              // availability.go
@@ -404,6 +418,7 @@ type Service struct {
 	repoMirrors       repoMirrorSyncState     // repo_mirrors.go: opt-in low-frequency periodic mirror sync
 	// ownerVerifiesAll: every deployed task asks the owner to verify, not only the big ones (ownerVerifies; tests).
 	ownerVerifiesAll         bool
+	visualEvidenceRoot       string       // optional contained artifact root for local visual evidence reads (visual_evidence.go)
 	later                    laterBook    // later.go: questions that can wait for a briefing
 	reporters                reporterBook // reporters.go
 	sched                    schedule     // schedule.go
@@ -442,6 +457,7 @@ type Service struct {
 	dtree                     directionTreeBook // direction_tree.go: the direction tree the apps were last told of
 	tview                     todoViewBook      // todo_view_push.go: what the apps were told each to-do is filed under
 	trevision                 todoRevisionBook  // todo_revision.go: the pushed read's cheap validator
+	categories                todoCategoryBook  // optional to-do organization metadata
 	offers                    routeBook         // route.go: the directions offered for New chats
 	fleetUp                   atomic.Bool       // the fleet has been brought up since this process started (FleetUp): the pending cards are the real ones (lark_board.go)
 	kb                        kbState           // kb.go
@@ -457,6 +473,7 @@ type Service struct {
 	pages                     pagesRuntime                // pages_actions.go, pages_events.go: the pages' events, taps and turns (Dashboards)
 	viewMemo                  viewMemo                    // views.go: encoded cards for the feed snapshot, checked against the database
 	inlineFull                inlineFullBook              // views_inline.go: truncated replies whose full text was already scanned
+	inlineReconcile           inlineReconcileState        // views_inline.go: coalesced working-session inline-view reconciles and bounded retries
 
 	devs                 Devices // the computers (devices.go); nil: no fleet
 	mcpWaitMu            sync.Mutex
@@ -592,10 +609,12 @@ func New(o Options) *Service {
 	s.undeliveredRoutes()
 	s.standingAuthorizationRoutes()
 	s.outboundMessageRoutes()
+	s.outboundToneRoutes()
 	s.ruleSuggestionRoutes()
 	s.northStarRoutes()
 	s.selfCheckRoutes()
 	s.urgentCallRoutes() // urgent_call.go
+	s.liveCallRoutes()   // live_calls.go
 	s.attentionRoutes()  // attention.go
 	s.reporterRoutes()
 	s.directionRoutes()
@@ -1018,7 +1037,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 			}
 		}
 	}
-	cctx, cancel, bounded := toolNodeContext(ctx, method) // a model's tool waits for a silent node only so long (tool_node_wait.go)
+	cctx, cancel, bounded := s.toolNodeContext(ctx, method) // a model's tool waits for a silent node only so long (tool_node_wait.go)
 	res, err := s.callDevice(cctx, p)
 	if bounded && err != nil && ctx.Err() == nil && errors.Is(context.Cause(cctx), errNodeSilent) {
 		err = s.nodeSilent(device, method, err)
@@ -1168,13 +1187,17 @@ func (s *Service) push(ctx context.Context, n Notification) {
 // pushResult is push with the hub's answer: Held/reason say ln mode kept the notice for the briefing instead of
 // alerting the phone (notify_user shows that to the model).
 func (s *Service) pushResult(ctx context.Context, n Notification) (NotifyResult, error) {
-	n.ID, n.Kind = "ntf_"+randomHex(8), NotifyPush
+	n.Kind = NotifyPush
 	if n.CardID != "" {
 		n.ID = "card:" + n.CardID // a card's push asked for again replaces the one the phone shows (managerPushCollapseID)
+	} else if n.ID == "" {
+		n.ID = "ntf_" + randomHex(8)
 	}
 	// A track's push_cap holds the level (track_attention.go).
 	s.capTrackPush(ctx, &n)
 	s.applyTodosV2PushAttention(ctx, &n)
+	src := cardSourceOf(ctx)
+	n.GateClass = cardGateClass(src, n)
 	if n.Asked { // the conversation pushed what matters itself: its own finished push is left out (fleet_push.go)
 		s.noteAsked(n.SessionID)
 	}
@@ -1183,8 +1206,32 @@ func (s *Service) pushResult(ctx context.Context, n Notification) (NotifyResult,
 		s.logf("assistant: push: %v", err)
 	} else {
 		s.noteCardResult(ctx, "", n, res) // its source is on ctx (withCard; card_layers.go)
+		if res.Held && isDecisionGateHeldReason(res.Reason) && !n.Asked && !callerRecordsNotification(src) {
+			s.recordNotification(ctx, notificationEntry{
+				id:         n.ID,
+				kind:       assistantwire.NotificationKindNotifyUser,
+				source:     cmp.Or(src, cardUntagged),
+				title:      n.Title,
+				body:       n.Body,
+				machineID:  n.DeviceID,
+				sessionID:  n.SessionID,
+				space:      n.Track,
+				held:       true,
+				heldReason: res.Reason,
+			})
+		}
 	}
 	return res, err
+}
+
+// callerRecordsNotification reports card sources whose pushResult caller writes its own richer notification record.
+func callerRecordsNotification(src string) bool {
+	switch src {
+	case cardScheduleFailed, cardScheduleRecovered, cardScheduleSkipped, cardScheduleStreak, cardScheduleLimitRetry:
+		return true
+	default:
+		return false
+	}
 }
 
 // event tells the apps what changed (ws.broadcast: the hub sends ev to them as it is).
@@ -1207,12 +1254,19 @@ func (s *Service) conversationEvent(ctx context.Context, conversation string, ev
 	s.broadcastEvent(ctx, ev)
 }
 
+func (s *Service) currentHub() Hub {
+	s.hubMu.Lock()
+	hub := s.hub
+	s.hubMu.Unlock()
+	return hub
+}
+
 func (s *Service) broadcastEvent(ctx context.Context, ev any) {
 	raw, err := json.Marshal(ev)
 	if err != nil {
 		return
 	}
-	s.hub.Broadcast(ctx, Broadcast{Message: raw})
+	s.currentHub().Broadcast(ctx, Broadcast{Message: raw})
 }
 
 // ---- the snapshot ----
@@ -1228,7 +1282,7 @@ func (s *Service) publish(ctx context.Context) {
 		s.fleetTakeSnapshot(snap) // the lists' decoration, its own cards on the phone (fleet_snapshot.go)
 		snap.Interactions = nil
 	}
-	if _, err := s.hub.Snapshot(ctx, snap); err != nil && !errors.Is(err, ErrStaleSnapshot) {
+	if _, err := s.currentHub().Snapshot(ctx, snap); err != nil && !errors.Is(err, ErrStaleSnapshot) {
 		s.logf("assistant: snapshot: %v", err)
 	}
 	s.directionsSoon()    // a leader, its title or its tasks may have changed (directions.go)
@@ -1284,9 +1338,8 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 	}
 	directions, ok := s.directionViews(ctx)
 	snap.Partial = snap.Partial || !ok
-	leadersAt := cfg.MachineID // a leader conversation is on the assistant's machine
 	for id, d := range directions {
-		view(id, leadersAt).Direction = d
+		view(id, s.directionMachine(ctx, cfg, id)).Direction = d
 	}
 	if len(cfg.Leaders) > 0 {
 		// The same canonical name as the direction tree is the active conversation's
@@ -1297,7 +1350,7 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 				continue // this is a direction, not a conversation to decorate
 			}
 			if name != "" {
-				view(id, leadersAt).Title = name
+				view(id, s.directionMachine(ctx, cfg, id)).Title = name
 			}
 		}
 	}
@@ -1309,11 +1362,10 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 	snap.Partial = snap.Partial || snap.Profile == nil
 	snap.Channels = s.channelsReport()
 	snap.Partial = snap.Partial || snap.Channels == nil
-	here := cfg.MachineID
 	queued, ok := s.queuedRelays()
 	snap.Partial = snap.Partial || !ok
 	for id, q := range queued {
-		view(id, here).Queued = q // a conversation sent to is on the assistant's machine
+		view(id, s.directionMachine(ctx, cfg, id)).Queued = q
 	}
 	kept, ok := s.undeliveredViews(ctx)
 	snap.Partial = snap.Partial || !ok
@@ -1330,10 +1382,10 @@ func (s *Service) snapshot(ctx context.Context) Snapshot {
 		v.Undelivered = append(v.Undelivered, q...) // a logical conversation's input that has not gone in (logical_undelivered.go)
 	}
 	for _, id := range s.heldConversations() {
-		view(id, here).Supervising = true // a supervision message started its turn: not pushed (supervise_digest.go)
+		view(id, s.directionMachine(ctx, cfg, id)).Supervising = true // a supervision message started its turn: not pushed (supervise_digest.go)
 	}
 	if cfg.Main != "" { // not snap.Profile: that is left out while a settings read fails
-		view(cfg.Main, cfg.MachineID).Title = mainTitle // never its first message, a model's name or a rename (#1313)
+		view(cfg.Main, cfg.mainRouteMachine()).Title = mainTitle // never its first message, a model's name or a rename (#1313)
 	}
 	s.kernel.Snapshot(ctx, &snap) // the modules' parts (the Inbox's), before snap.Work: fleetTakeSnapshot reads both
 	snap.Work = s.workReport(ctx) // before the cards: they are read back with it
@@ -1389,6 +1441,7 @@ func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clie
 	// A meeting's turn under way is the user's from here on (meeting_turns.go).
 	s.meetingTurnUserSpoke(r.MachineID, r.SessionID)
 	s.releasePushes(ctx, r.SessionID) // the user speaks: its turns are pushed as ever (supervise_digest.go)
+	s.clearConversationReply(ctx, r.MachineID, r.SessionID)
 	s.withdrawAskUser(r.SessionID)    // a question it waits on is taken back: the user's words are not left behind its turn
 	s.askLaterSpoke(ctx, r.SessionID) // one asked without waiting stays up; that they wrote is kept (ask_later.go)
 	s.unarchiveOnSend(r.MachineID, r.SessionID)
@@ -1422,6 +1475,7 @@ func (s *Service) turnStartedObserved(ctx context.Context, r SessionRef, newTurn
 // TurnEnded: a task's agent may be done (in the background: it waits for the agents to settle), an agent's turn is
 // triaged; a new conversation is named after its first turn.
 func (s *Service) TurnEnded(ctx context.Context, r SessionRef) {
+	s.deliveryFollowupTurnEnded(r.SessionID)
 	s.a2aRecipientIdle(ctx, a2aRef{r.MachineID, r.SessionID})
 	if ctx.Value(approvalEndHandledKey{}) == nil {
 		s.approvalAnswerTurnEnded(r)
@@ -1446,7 +1500,7 @@ func (s *Service) turnEnded(ctx context.Context, r SessionRef, meeting bool) {
 		s.backgroundRoundTurnEnded(ctx, r.SessionID, time.Now())
 		s.availTurnEnded(ctx, r.MachineID, r.SessionID, time.Now()) // an assistant conversation's round (availability.go)
 		s.pageTurnEnded(r.MachineID, r.SessionID, time.Now())       // the taps on pages it took up are answered (pages_actions.go)
-		s.afterSettle(context.WithoutCancel(ctx), s.taskTurnSettled, r.MachineID, r.SessionID)
+		s.scheduleTaskTurnSettle(context.WithoutCancel(ctx), r.MachineID, r.SessionID)
 		// A review's reviewer answered (supervise_autoreview.go, agents_session_review.go).
 		go s.autoReviewTurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID)
 		go s.sessionReviewTurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID)
@@ -1460,6 +1514,7 @@ func (s *Service) turnEnded(ctx context.Context, r SessionRef, meeting bool) {
 	if !meeting {
 		// An assistant turn that failed is logged; a conversation conversation_new opened tells its parent (spawned.go).
 		s.afterSettle(context.WithoutCancel(ctx), s.assistantTurnSettled, r.MachineID, r.SessionID)
+		s.afterSettle(context.WithoutCancel(ctx), s.conversationReplySettled, r.MachineID, r.SessionID)
 		s.afterSettle(context.WithoutCancel(ctx), s.conversationTopicsTurnSettled, r.MachineID, r.SessionID)
 		s.turnSettledHooks(context.WithoutCancel(ctx), r) // the modules' (the Inbox's Agents; seam_slots.go)
 		// What the turn said is tagged with its information categories (info_tag.go).
@@ -1527,6 +1582,7 @@ func (s *Service) SessionsChanged(ctx context.Context, d DeviceSessions) {
 		s.drainRelays(d.MachineID, d.Sessions)
 	}
 	s.undeliveredSeen(d)                      // kept owner messages go once their conversation runs again (undelivered.go)
+	s.viewActionsSeen(d)                      // pending card actions retry once their conversation settles (view_actions.go)
 	s.originsChanged(d.MachineID, d.Sessions) // conversations from before origins were noted (origins.go)
 	// The conversations' spaces, before what may tell an extension of a to-do (conversation_space.go).
 	s.conversationSpacesListed(d.MachineID, d.Sessions)
