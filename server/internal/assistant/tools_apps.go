@@ -370,6 +370,9 @@ func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args j
 		return "", err
 	}
 	if ix, ok := s.pendingIx(strings.TrimSpace(a.InteractionID)); ok {
+		if in, watch := parkWatchReviewInput(ix); watch {
+			return s.answerParkWatchCard(ctx, self, ix, in, a.Machine, a.SessionID, a.Allow, a.Reason)
+		}
 		todo, routed := s.routedTo(ix.ID, self, s.isMain(ctx, self))
 		cfg := s.settings(ctx)
 		// The durable route is the reviewer's authority. activeInternalCard is the
@@ -628,7 +631,13 @@ func (s *Service) answerApprovalCard(ctx context.Context, self string, ix proto.
 		return "", errors.New("allow is required for a permission or plan card: true allows the tool (approves the plan), false denies it")
 	}
 	if *allow {
-		if why := userApproval(ix); why != "" && !(s.internalCard(ix) && s.inputCardSource(ix, false) == cardConfirmOutbound) {
+		// A watch command is checked by what it runs: the task's own words on its card (a reply it waits for) are not an
+		// action the command takes.
+		checked := ix
+		if _, ok := parkWatchReviewInput(ix); ok {
+			checked.Summary = ""
+		}
+		if why := userApproval(checked); why != "" && !(s.internalCard(ix) && s.inputCardSource(ix, false) == cardConfirmOutbound) {
 			if todo == "" {
 				return "", fmt.Errorf("interaction %s %s: only the user decides it; hand it to them with ask_escalate (interaction_id %s), with your recommendation", ix.ID, why, ix.ID)
 			}

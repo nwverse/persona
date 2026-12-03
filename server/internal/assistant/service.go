@@ -105,6 +105,7 @@ type Service struct {
 	conversationReplies sync.Map // [2]string -> time.Time
 
 	parkWatchSweep        sync.Mutex
+	parkWatchAsking       sync.Mutex // one watch approval card per computer and command (approveParkWatch)
 	criterionObservations criterionObservationBook
 
 	toolVisibility   toolVisibilityBook
