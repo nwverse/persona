@@ -257076,6 +257076,167 @@
           }
         }
       }
+    },
+    "The glasses are too hot. Let them cool down, then try again": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The glasses are too hot. Let them cool down, then try again"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メガネが熱くなりすぎています。冷めてからもう一度お試しください"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "眼镜太热了，请等它凉下来再试"
+          }
+        }
+      }
+    },
+    "The glasses' battery is too low for the camera. Charge them, then try again": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The glasses' battery is too low for the camera. Charge them, then try again"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メガネのバッテリーが少なく、カメラを使えません。充電してからもう一度お試しください"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "眼镜电量太低，无法使用相机，请充电后再试"
+          }
+        }
+      }
+    },
+    "The glasses are folded. Unfold them, then try again": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The glasses are folded. Unfold them, then try again"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メガネが折りたたまれています。開いてからもう一度お試しください"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "眼镜是折叠的，请展开后再试"
+          }
+        }
+      }
+    },
+    "The glasses are paused. Put them on and unfold them, then try again": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The glasses are paused. Put them on and unfold them, then try again"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メガネが一時停止しています。メガネを開いて装着してから、もう一度お試しください"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "眼镜已暂停，请戴上并展开眼镜后再试"
+          }
+        }
+      }
+    },
+    "Paused. Put the glasses on and unfold them to continue": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paused. Put the glasses on and unfold them to continue"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "一時停止中です。メガネを開いて装着すると再開します"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已暂停。戴上并展开眼镜即可继续"
+          }
+        }
+      }
+    },
+    "The glasses are getting warm": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The glasses are getting warm"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メガネが熱くなってきました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "眼镜有点热了"
+          }
+        }
+      }
+    },
+    "The glasses' battery is low": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The glasses' battery is low"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メガネのバッテリー残量が少なくなっています"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "眼镜电量低"
+          }
+        }
+      }
     }
   },
   "version": "1.0"
