@@ -1368,23 +1368,26 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		return nil, refusal("codex_read_only", "外部 Codex 会话只能接入原 app-server，不能用启动器恢复", nil)
 	}
-	// session.modes with a launcher (launcher_switch.go): a switch to another launcher is checked and kept here, before
-	// a runtime or a Codex app-server could take the call and change the model where the session runs; the session's
-	// own launcher only drops a switch that waits, and the rest of the request goes on as without one. from: the
-	// launcher the client saw the session on.
+	route, hasRoute := parseRouteParam(params)
+	if !hasRoute {
+		route, hasRoute = sessionRouteFrom(ctx)
+	}
+	// Runtime sessions accept their current launcher and keep their normal mode dispatch. For a terminal session,
+	// picking its current launcher drops a pending switch. Picking another launcher records a switch before dispatch.
 	if method == "session.modes" && strings.TrimSpace(p.Launcher) != "" {
 		var pick struct {
 			From string `json:"from"`
 		}
 		_ = json.Unmarshal(params, &pick)
-		handled, changed, err := n.launcherModes(ctx, p.SessionID, p.Launcher, pick.From, p.Model, p.PermissionMode, p.Effort)
-		if handled {
-			if err != nil {
-				return nil, err
-			}
+		if runtime, err := n.checkRuntimeModesLauncher(ctx, p.SessionID, p.Launcher, pick.From, route); err != nil {
+			return nil, err
+		} else if runtime {
+			// The runtime (or its assistant path) applies the mode and effort below.
+		} else if handled, changed, err := n.launcherModes(ctx, p.SessionID, p.Launcher, pick.From, p.Model, p.PermissionMode, p.Effort); err != nil {
+			return nil, err
+		} else if handled {
 			return map[string]any{"ok": true, "changed": changed}, nil
-		}
-		if changed {
+		} else if changed {
 			defer func() {
 				if resultErr != nil {
 					resultErr = partialModesErr(resultErr)
@@ -1395,10 +1398,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				}
 			}()
 		}
-	}
-	route, hasRoute := parseRouteParam(params)
-	if !hasRoute {
-		route, hasRoute = sessionRouteFrom(ctx)
 	}
 	if hasRoute {
 		if route.Kind == proto.SessionRouteAppServer {
