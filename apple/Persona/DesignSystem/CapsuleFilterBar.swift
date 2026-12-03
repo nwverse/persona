@@ -66,7 +66,7 @@ struct CapsuleFilterBar<Trailing: View>: View {
                 .frame(minHeight: Theme.Size.tapTarget)
                 .accessibilityIdentifier(scrollID)
                 // The trailing edge fades while more lies past it, the leading edge once the strip has left its start.
-                .edgeFade(clear: revealsSelection ? Theme.Space.sm : 0)
+                .edgeFade(clear: revealsSelection ? Theme.Space.m : 0)
                 .modifier(CapsuleStripScroll(on: revealsSelection, position: $position, geometry: geometry))
                 .onAppear { if revealsSelection { reveal(selection, animated: false) } }
                 .onChange(of: selection) { _, chosen in
