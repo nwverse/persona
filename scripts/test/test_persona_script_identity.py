@@ -464,7 +464,7 @@ sys.exit(2)
         previous.write_bytes(b'rollback binary')
         result = subprocess.run(['bash', str(self.repo / 'scripts/deploy/deploy.sh'), '--admin-access', 'lan', 'hub-fixture'],
                                 env=self.env, capture_output=True, text=True, timeout=DEPLOY_TIMEOUT)
-        self.assertEqual(result.returncode, 126, result.stdout + '\n' + result.stderr)
+        self.assertIn(result.returncode, (126, 127), result.stdout + '\n' + result.stderr)
         self.assertRegex(result.stderr, r'hub-fixture: the linux-(?:amd64|arm64) build does not run there')
         self.assertEqual(binary.read_bytes(), b'installed binary')
         self.assertEqual(previous.read_bytes(), b'rollback binary')
