@@ -106,6 +106,44 @@ describe("the model panel's columns", () => {
     expect(side("claude").querySelector("[data-panel-axis-reason]")?.textContent).toContain("needs a new conversation");
   });
 
+  it("says what the model picked costs under its levels, in figures, and an unknown price as unknown", async () => {
+    const priced: PanelProvider = {
+      id: "codex",
+      name: "codex",
+      engine: "codex",
+      models: [
+        { id: "gpt-5.5", name: "GPT 5.5", efforts: ["low", "high"], price: { input: 2, output: 10, cache_read: 0.2 } },
+        { id: "mystery", name: "Mystery", efforts: [] },
+      ],
+    };
+    act(() =>
+      root.render(<ModelPanel anchor={anchor} onClose={vi.fn()} providers={[priced]} state={{ current: { provider: "codex", model: "gpt-5.5" }, recommended: ["codex"] }} scope="agent" onPick={vi.fn(async () => true)} />),
+    );
+    await flush();
+    const column = document.body.querySelector("[data-panel-levels]")!;
+    expect(rows()[0].querySelector("[data-row-price] [aria-hidden]")?.textContent).toBe("$2 / $10");
+    expect(rows()[1].querySelector("[data-row-price]")).toBeNull();
+    const details = column.querySelector("[data-model-price]")!;
+    expect([...details.querySelectorAll("dt")].map((d) => d.textContent)).toEqual(["输入", "输出", "缓存读取"]);
+    expect([...details.querySelectorAll("dd")].map((d) => d.textContent)).toEqual(["$2", "$10", "$0.2"]);
+    // the price is no thinking level: it follows the levels' group rather than sit in it
+    const group = column.querySelector('[role="group"]')!;
+    expect(group.getAttribute("aria-label")).toBe(t("ui-modelpanel.effort"));
+    expect(group.querySelectorAll("[data-panel-level]")).toHaveLength(2);
+    expect(details.closest('[role="group"]')).toBeNull();
+    expect(group.nextElementSibling).toBe(details);
+    act(() => rows()[1].click());
+    await flush();
+    expect(column.querySelector("[data-model-price]")).toBeNull();
+    expect(column.querySelector("[data-price-unknown]")?.textContent).toBe("价格未知");
+  });
+
+  it("draws no price in a Persona chat's columns", async () => {
+    await open();
+    act(() => side("codex").click());
+    expect(document.body.querySelector("[data-panel-levels] [data-model-price], [data-panel-levels] [data-price-unknown]")).toBeNull();
+  });
+
   it("shows the running model's levels and picks another level's own model", async () => {
     const { onPick } = await open({ onApplyCurrent: async () => true });
     expect(levels().map((b) => b.textContent)).toEqual(["Low", "Medium", "High", "XHigh"]);

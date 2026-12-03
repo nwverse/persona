@@ -2983,10 +2983,25 @@ selector; where Persona's earlier rules differ, Cindy's wins, built from Persona
   answer without `refresh=1`, so the hub's one-minute cache absorbs repeated openings and an unsupported gateway draws
   nothing. A launcher summary shows the tightest weekly window's remaining percentage and bar and the reset
   time in its tooltip (warning at ≤ 30% left, critical at ≤ 10% or exhausted, matching `quotaTone`). An exact built-in
-  catalog entry's global, standard USD reference price (without an input-size tier) gives the model row one to three `$`
-  marks by output price (≤ 3 / ≤ 15 / > 15 per million tokens) and the flyout's "Per 1M tokens · Input · Output · Cache
-  read" line. Unknown, inherited, malformed, regional-only and input-size-tiered prices draw nothing; a reference price is
-  not a quote from the gateway and is never inherited by another model.
+  catalog entry's global, standard USD reference price (without an input-size tier) is said in figures
+  (`ui/model-panel/Price.tsx`; `knownPrice`, `priceAmount`, `priceShort` and `priceLines` in `lib/model-panel.ts`; the
+  amounts through `formatNumber`, at most two decimals, two significant digits under a cent so a small price never
+  reads $0): the model row says input / output per million tokens at its right, before the effort (**$4 / $20**, in
+  words in its tooltip and to a screen reader), and the model's details, the flyout and the columns' effort column
+  under the levels (after the levels' group, not in it), list **Per 1M tokens** with Input, Output, Cache read and
+  Cache write where the price states them (where a 1-hour cache write costs other than a 5-minute one, Cache write is
+  a heading over a list of its own, a line for each). The row's figures give way first: they take only the room the
+  name, its marks and the row's buttons leave, so a name is never cut short for them, and where they don't fit whole
+  they are not drawn at all rather than cut (New Agent's two columns, where a row also names its route, often have no
+  room for them; the effort column beside the list says them for the model picked, the flyout on a narrow screen).
+  A model with no usable price (unknown, inherited, malformed, regional-only or input-size-tiered) draws no figure on
+  its row and says **Price unknown** in its details; a provider's Default row stands for no model of its own and says
+  nothing, on its row or in its details. A reference price is not a quote from the gateway and is never inherited by
+  another model. Prices are for Agents' panels (an Agent's, New Agent's): a Persona chat's panel draws none, as a
+  Persona conversation says a cost only in plain words ("What it cost" above, super rules 0 and 4). Why figures: the
+  earlier one to three `$` marks by output price (≤ 3 / ≤ 15 / > 15) said neither what a model costs nor what the marks
+  meant. Why the row's figures give way: a row is picked by its name, and the figures, placed after the name with a
+  fixed width, cut names short in New Agent's two columns; the details always have them.
 - **Launcher-first column** (#10249): Agent, handover, Assistant and New Agent all use the same shared column.
   Panel-only color and motion values load from `web/src/ui/model-panel/ModelPanel.css`, keeping the first screen
   within its unchanged budget; Tailwind color aliases remain shared. Reduce Motion skips the opening clip entirely,
@@ -3027,14 +3042,15 @@ selector; where Persona's earlier rules differ, Cindy's wins, built from Persona
   there are any. Middle: the chosen launcher's models, one line each (no effort word, a check on the model that runs, a
   description only in the tooltip), with the family folds; a launcher that can't take a pick says why once, above its
   models, instead of a line under every such launcher. Right: the thinking efforts of the model picked here (else the one
-  that runs), the one it runs at checked and its default marked Recommended. A footer holds that model's extras: Standard /
-  Fast where it has a priority speed, Claude Code's ultracode on the model that runs where the caller offers it, then
-  Configure models. A click on a model or an effort applies at once and the panel stays open; a click outside or Esc
-  closes it, and Recent records the last setup applied. A model opens at the effort last chosen for it here, else its
-  own default: the effort running now no longer carries over to another model. The flyout keeps engines, price and
-  Reset. Narrower screens keep the single launcher-first column, where a folded launcher's reason is an ⓘ and tooltip
-  too. Why: picking a model and then its effort took several opens of the panel and a hover-only flyout, and the same
-  cross-engine sentence was repeated under every launcher (the user's ask, 2026-11-21).
+  that runs), the one it runs at checked and its default marked Recommended, then its price ("Quota and prices"). A
+  footer holds that model's extras: Standard / Fast where it has a priority speed, Claude Code's ultracode on the model
+  that runs where the caller offers it, then Configure models. A click on a model or an effort applies at once and the
+  panel stays open; a click outside or Esc closes it, and Recent records the last setup applied. A model opens at the
+  effort last chosen for it here, else its own default: the effort running now no longer carries over to another model.
+  The flyout keeps engines, price and Reset. Narrower screens keep the single launcher-first column, where a folded
+  launcher's reason is an ⓘ and tooltip too. Why: picking a model and then its effort took several opens of the panel
+  and a hover-only flyout, and the same cross-engine sentence was repeated under every launcher (the user's ask,
+  2026-11-21).
 - **Families and earlier versions** (`lib/model-families.ts`): a provider group (and Recommended, after the model that
   runs) visually groups models by **model series** in small type (`Claude`, `Gemini`, `GPT`, `DeepSeek`, `GLM`,
   `MiniMax`, `Seed`, `Qwen`, `Kimi`, `Grok`): `Orchestrator` (`gemini-pro-orchestrator*`) groups under `Gemini`,
@@ -3122,8 +3138,12 @@ selector; where Persona's earlier rules differ, Cindy's wins, built from Persona
   Fast) live in `localStorage` (`persona.modelPanel.<base>.agent.*`, apart from a Persona chat's). The hub has no store for
   such preferences, so they do not follow you to another browser: a choice for this step.
 - **Deviations from Cindy**: provider marks are the mark of the Agent each launcher runs (Persona has no model-vendor
-  logos, #5497), so launchers of one Agent share its mark and each launcher summary names its launcher; quota and price are drawn only
-  where the existing launcher answer / exact catalog entry supplies them; ↑↓ also move between rows; a pending switch to
+  logos, #5497), so launchers of one Agent share its mark and each launcher summary names its launcher; quota is drawn
+  only where the existing launcher answer supplies it; a model's price is its figures per one million tokens where the
+  exact catalog entry supplies them, in place of Cindy's price tier ("Quota and prices": a tier said neither what a
+  model costs nor what it counted), and where there is none the model's details say **Price unknown**, where the
+  panel's first prices drew nothing, so a missing price is not read as a free one or as a detail left out; ↑↓ also
+  move between rows; a pending switch to
   another launcher of the same engine names that launcher rather than the engine (it stays Claude Code), and its warning
   line speaks of a restart on that launcher rather than a handoff summary (the conversation is resumed as it is); a
   pending switch to the other engine names the engine, as Cindy does; a failed list shows Persona's warning
@@ -3178,7 +3198,7 @@ selector; where Persona's earlier rules differ, Cindy's wins, built from Persona
   feature, another engine, the pending setup and note, what a switch or its cancel sends, the pill's pending setup, which
   send refusals are the switch's), `lib/assistant-panel.test.ts` (a Persona chat's setup and where it comes from, its pill,
   its providers with the ones that can't run there, what a pick keeps), `lib/quota.test.ts` (weekly-window selection and thresholds),
-  `ui/model-panel/ModelPanel.test.tsx` (rail bars, price tiers and flyout details), `views/chat/ModelPill.test.tsx` and
+  `ui/model-panel/ModelPanel.test.tsx` (rail bars, row prices that give way and flyout price details), `views/chat/ModelPill.test.tsx` and
   `ModelPill.i18n.test.tsx` (states, widths, cached-quota wiring, a switch picked, shown and dropped), `views/chat/EngineSwitchDialog.test.tsx`
   and `lib/engine-switch-ask.test.ts` (the other engine's pick and its question, "Switching an Agent between Claude Code and
   Codex" below), `views/chat/AssistantModelPill.test.tsx` (a Persona chat's PUT,
@@ -3470,9 +3490,9 @@ and Android follow in #5117.
 - **Deviations from Cindy**: a Persona launcher is a provider and an engine at once, so another engine is another
   launcher's row of the same model, picked from the flyout, rather than an engine override kept on the model; the follow
   row and the row that runs are both drawn (Cindy's follow row lights no model, but there the effort and ultracode of
-  the default would have nowhere to be set); presets are Persona's own; Agent marks, no prices and no quota bars, as in
-  the chat.
-- **Tests**: `lib/new-agent-panel.test.ts`, `ui/model-panel/ModelPanel.new-agent.test.tsx`,
+  the default would have nowhere to be set); presets are Persona's own; Agent marks and no quota bars, as in the chat;
+  a model's reference price on its row and in its details, as in an Agent's panel ("Quota and prices").
+- **Tests**: `lib/new-agent-panel.test.ts`, `ui/model-panel/ModelPanel.new-agent.test.tsx` (its prices in the model-first view too),
   `ui/model-panel/EffortSlider.test.tsx` (no level set), `views/NewAgent.*.test.tsx`; end to end, `web/e2e/new-agent-model.mjs`
   against the mock hub with `MOCK_MODEL_DEFAULTS=1 MOCK_LAUNCHER_HEALTH=1 MOCK_CUSTOM_MODELS=1 MOCK_PROVIDERS=1
   MOCK_NEW_AGENT_PANEL=1 MOCK_ULTRACODE=1` (codex also lists glm-5.3; the Mac Studio has no codex launcher; the

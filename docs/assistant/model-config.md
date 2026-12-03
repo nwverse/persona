@@ -799,3 +799,16 @@ Server-side resolution populates additive `effective_resolved` (`ResolvedModelBi
 - **Resolved metadata (`effective_resolved`)**: reports the effective `provider`, `provider_name`, `model`, `model_name`, `effort`, `origin_kind`, `origin_label`, `origin_file`, `jump_target`, optional `warning` / `warning_target` / `ignored_model` / `suggested_model`, `model_efforts`, and `orchestrator`. Clients render concrete inherited defaults, local CLI origins (such as `~/.codex/config.toml`), jump buttons to launcher settings, and broken local config warnings without duplicating resolution logic (`docs/architecture/server-first-logic.md`).
 - **Model Settings UX structure**: Web, Apple, and Android surface a five-slot effective overview (**Main chat**, **Scheduled tasks**, **New Agents**, **Background tasks**, **Presets**), collapse secondary provider management into an Advanced section, and provide single-action reset for separately configured child overrides. Model Profile editors summarize each purpose and tier with its effective resolved target.
 - **Antigravity Orchestrator (`orchestrator`)**: when an `agy` launcher purpose, profile binding, or preset tier selects an Orchestrator model, top-level `effort` is cleared and rejected, and `orchestrator: {planner?, executor?}` specifies the thinking and execution sub-model variants (or leaves them empty to follow partial overrides -> local `agy` `settings.json` `local_default.orchestrator` -> catalog `default_planner` / `default_executor`). Recursive Orchestrator IDs, non-Orchestrator explicit models, and non-`agy` providers are rejected on save/apply; `PATCH /api/v1/model-config/purposes/{id}` clears stored overrides only when `"orchestrator": null` is sent explicitly or when switching to a non-Orchestrator model. Empty `orchestrator` objects are omitted on the wire for rolling-upgrade compatibility.
+
+## Claude API account-risk notices
+
+API purposes and provider connection previews show an account-risk notice when the model name contains `claude`
+(case-insensitive) or the endpoint is the official Anthropic API. The manager computes the notice; Web previews
+it before automatic connection checks, and model-group settings include it in approval text and set/test receipts.
+No upstream-source setting is required. A local or remote gateway key can mask subscription OAuth; a successful
+probe cannot verify upstream credentials. Renamed models on unknown gateways can evade this heuristic. Ordinary
+Claude Code client execution is excluded. Use a formal API credential or a provider supported in the user's region;
+a proxy does not remove regional restrictions.
+
+Idle prompt-cache keepalive is off by default. An explicit existing opt-in remains enabled. Keepalive may replay
+the original request authentication outside Claude Code; its settings explain this risk before enabling it.
