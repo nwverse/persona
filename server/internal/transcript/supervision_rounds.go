@@ -63,8 +63,10 @@ func supervisionRounds(items []proto.Item) [][]proto.Item {
 }
 
 // AssistantReplyDelivery finds the visible final reply to a task's exact result wake.
-// An open supervision turn can deliver an explicit result notice. Older wakes without a
-// turn ID still support that path because the notice itself names the task.
+// Any open supervision round in the same conversation can deliver an explicit result
+// notice via reason or note because the committed notice itself names the task and
+// carries its result, even when that round was woken by a sibling task or a digest
+// without a turn ID.
 func AssistantReplyDelivery(items []proto.Item, after time.Time, conversation string, turn proto.TaskResultTurnID) (messageID string, supervising bool) {
 	rounds := supervisionRounds(items)
 	for i, round := range slices.Backward(rounds) {
@@ -75,7 +77,7 @@ func AssistantReplyDelivery(items []proto.Item, after time.Time, conversation st
 		}
 		matches := turn != "" && source.TaskResultTurnID == turn && source.ConversationID == conversation
 		if !supervisionRoundClosed(round) {
-			if i == len(rounds)-1 && (source.TaskResultTurnID == "" || matches) {
+			if i == len(rounds)-1 && (source.ConversationID == "" || source.ConversationID == conversation) {
 				supervising = true
 			}
 			continue
@@ -105,6 +107,11 @@ func finalAssistantReplyID(round []proto.Item, after time.Time) string {
 		}
 	}
 	return ""
+}
+
+// IsSupervisionRoundInput reports whether items[i] opens a supervision round.
+func IsSupervisionRoundInput(items []proto.Item, i int) bool {
+	return supervisionRoundInput(items, i)
 }
 
 func supervisionRoundInput(items []proto.Item, i int) bool {

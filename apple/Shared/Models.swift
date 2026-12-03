@@ -43,6 +43,8 @@ nonisolated struct Machine: Codable, Identifiable, Hashable, Sendable {
     var engineHosts: [String]? = nil
     /// The host for a start without an explicit workspace host when the machine has a host set.
     var engineDefault: String? = nil
+    /// Its own desktop over VNC (#18142); nil unless it is a Linux computer and the hub's screen-share module is on.
+    var desktop: MachineDesktop? = nil
     /// Operating it through Cua Driver; nil while the hub's plugin cua is off or it is not a Mac.
     var computer: MachineComputer? = nil
     /// Its ego lite for the assistant; nil while the hub's plugin ego is off or it is not a Mac.
@@ -73,7 +75,7 @@ nonisolated struct Machine: Codable, Identifiable, Hashable, Sendable {
     var manager: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, name, kind, icon, online, error, hostname, os, arch, home, system, engine, engines, computer, browser, iphone, clipboard, route, trust, manager
+        case id, name, kind, icon, online, error, hostname, os, arch, home, system, engine, engines, desktop, computer, browser, iphone, clipboard, route, trust, manager
         case engineHosts = "engine_hosts", engineDefault = "engine_default"
         case errorCode = "error_code"
         case sshHost = "ssh_host", herdrVersion = "herdr_version", claudeVersion = "claude_version", lastSeen = "last_seen"
@@ -150,6 +152,7 @@ extension Machine {
         engines = try c.decodeIfPresent([DetectedEngine].self, forKey: .engines) ?? []
         engineHosts = try? c.decodeIfPresent([String].self, forKey: .engineHosts)
         engineDefault = try? c.decodeIfPresent(String.self, forKey: .engineDefault)
+        desktop = try? c.decodeIfPresent(MachineDesktop.self, forKey: .desktop)
         computer = try? c.decodeIfPresent(MachineComputer.self, forKey: .computer)
         browser = try? c.decodeIfPresent(MachineBrowser.self, forKey: .browser)
         iphone = try? c.decodeIfPresent(MachineIPhone.self, forKey: .iphone)
@@ -451,6 +454,55 @@ nonisolated struct PhoneScreenWindow: Decodable, Hashable, Sendable, Identifiabl
 
 /// A Mac the assistant may operate through Cua Driver (the hub's plugin cua, docs/extensions/computer-use.md). `enabled`: the user
 /// turned it on for this machine; the rest is what its node found when last asked, and only for an enabled one.
+/// A Linux computer's own desktop over VNC (#18142, the hub's proto.Desktop): what its node read of the RFB handshake on
+/// its loopback, before any sign-in. `vnc` says a server greeted; whether a sign-in or the first frame works is only
+/// known once the live screen connects.
+nonisolated struct MachineDesktop: Codable, Hashable, Sendable {
+    var vnc = false
+    /// The loopback port it greeted on (configurable on the computer; 5900 by default and from a hub that sends none).
+    var port: Int? = nil
+    /// Its greeting ("RFB 003.008").
+    var version: String? = nil
+    /// The RFB security types it offered (1 None, 2 VNC Authentication, 19 VeNCrypt, 30 Apple Remote Desktop…).
+    var securityTypes: [Int] = []
+
+    enum CodingKeys: String, CodingKey {
+        case vnc, port, version
+        case securityTypes = "security_types"
+    }
+
+    init(vnc: Bool = false, port: Int? = nil, version: String? = nil, securityTypes: [Int] = []) {
+        self.vnc = vnc
+        self.port = port
+        self.version = version
+        self.securityTypes = securityTypes
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        vnc = (try? c.decodeIfPresent(Bool.self, forKey: .vnc)) ?? false
+        port = try? c.decodeIfPresent(Int.self, forKey: .port)
+        version = try? c.decodeIfPresent(String.self, forKey: .version)
+        securityTypes = (try? c.decodeIfPresent([Int].self, forKey: .securityTypes)) ?? []
+    }
+
+    /// The port the live screen's relay opens (…/ports/{port}/connect): the reported one when it is a port, else 5900.
+    var vncPort: Int {
+        guard let port, (1...65535).contains(port) else { return Self.defaultPort }
+        return port
+    }
+
+    static let defaultPort = 5900
+
+    /// The RFB security types the live screen's client signs in with (the screen-share module's RFBAuth.preferred;
+    /// RFBAuthTests keeps the two the same): None, VNC Authentication, VeNCrypt's Plain, Apple Remote Desktop.
+    static let signInTypes: Set<Int> = [1, 2, 19, 30]
+
+    /// The app can sign in to it: it offered one of signInTypes, or offered none the node read (a refusal, or a server
+    /// the handshake did not get that far with), which the live screen then explains itself.
+    var signsIn: Bool { securityTypes.isEmpty || securityTypes.contains(where: Self.signInTypes.contains) }
+}
+
 nonisolated struct MachineComputer: Codable, Hashable, Sendable {
     var enabled = false
     var installed = false
@@ -1301,6 +1353,9 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
     /// conversation at the top of its tree (`root_session_id`). The Agents list folds it under that session, as the Codex
     /// App and Android do (`Session.isSubtask`, `CodexTasks`). Nil from older nodes.
     var isSubagent: Bool? = nil
+    /// Introduced by an agent (Codex, Antigravity, Claude, or Persona manager) rather than opened directly by the user.
+    var agentIntroduced: Bool? = nil
+    nonisolated var isAgentIntroduced: Bool { agentIntroduced == true || isSubagent == true }
     var parentSessionID: String? = nil
     /// The parent's computer when `parent_session_id` lives on another computer (cross-machine A2A / dispatch subagent).
     var parentMachineID: String? = nil
@@ -1845,7 +1900,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         case canFork = "can_fork"
         case sourceKind = "source_kind", sourceThreadID = "source_thread_id", sourceInstanceID = "source_instance_id",
              parentThreadID = "parent_thread_id", readOnlyReason = "read_only_reason"
-        case isSubagent = "is_subagent", parentSessionID = "parent_session_id", parentMachineID = "parent_machine_id", rootSessionID = "root_session_id"
+        case isSubagent = "is_subagent", agentIntroduced = "agent_introduced", parentSessionID = "parent_session_id", parentMachineID = "parent_machine_id", rootSessionID = "root_session_id"
         case askingParentSessionID = "asking_parent_session_id", foldedUnder = "folded_under", foldedUnderMachineID = "folded_under_machine_id", foldedAs = "folded_as"
         case a2aTaskID = "a2a_task_id", subagentOrigin = "subagent_origin"
         case children, startedAt = "started_at", foldedSide = "folded_side", parentAgentID = "parent_agent_id"
@@ -1893,6 +1948,7 @@ nonisolated struct Session: Codable, Identifiable, Hashable, Sendable {
         sourceInstanceID = try c.decodeIfPresent(String.self, forKey: .sourceInstanceID)
         parentThreadID = try c.decodeIfPresent(String.self, forKey: .parentThreadID)
         isSubagent = try c.decodeIfPresent(Bool.self, forKey: .isSubagent)
+        agentIntroduced = try c.decodeIfPresent(Bool.self, forKey: .agentIntroduced)
         parentSessionID = try c.decodeIfPresent(String.self, forKey: .parentSessionID)
         parentMachineID = Self.lenientText(c, .parentMachineID)
         rootSessionID = try c.decodeIfPresent(String.self, forKey: .rootSessionID)
@@ -3144,6 +3200,10 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     var sourceFingerprint: String? = nil
     /// The model that wrote this assistant item, including tool work after the last words. Older hubs omit it.
     var model: String? = nil
+    /// The language an assistant reply is written in, "zh", "ja" or "en" (`text_lang`, #21695): set by the hub, nil when
+    /// it can't tell and from older hubs. A reply already in the interface language gets no Translate button
+    /// (`ReplyLanguage.offersTranslation`).
+    var textLang: String? = nil
     /// kind == .toolResult: out-of-band declarative UI views (maps, routes, search pins) drawn in the chat, never shown to models.
     var toolViews: [ExtensionView]? = nil
     /// Display-only BotMux metadata; text remains the original transcript.
@@ -3160,7 +3220,7 @@ nonisolated struct Item: Codable, Identifiable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, seq, ts, role, kind, text, image, queued, from, wake, fold, task, compact, injected, source, outcome, usage, model, botmux
         case modelRefusal = "model_refusal", narration, codexHeartbeatQuiet = "codex_heartbeat_quiet"
-        case sourceFingerprint = "source_fingerprint"
+        case sourceFingerprint = "source_fingerprint", textLang = "text_lang"
         case toolUseID = "tool_use_id", toolName = "tool_name", toolInput = "tool_input", isError = "is_error", fullSize = "full_size",
              clientMsgID = "client_msg_id", supervisionUser = "supervision_user"
         case toolViews = "tool_views"
@@ -3337,6 +3397,9 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
     var questions: [Question]?
     /// Whether this question's runtime can release its waiter without an answer (`cancel` on Resolution).
     var canCancel: Bool?
+    /// Whether the hub can accept an answer before it reaches the Agent (#18270).
+    var canQueueAnswer: Bool?
+    var answerDelivery: String?
     var plan: String?
     /// The permission mode a plan-mode start goes on in after approval (#3784). Older hubs and sessions omit it.
     var planThen: String?
@@ -3501,6 +3564,7 @@ nonisolated struct Interaction: Codable, Identifiable, Hashable, Sendable {
         case id, kind, questions, plan, summary, format, screen, cwd, dialog, secret, fields, agent, reason, delegating, delegate, manager
         case mirrorOf = "mirror_of"
         case suggestion, canCancel = "can_cancel"
+        case canQueueAnswer = "can_queue_answer", answerDelivery = "answer_delivery"
         case planThen = "plan_then"
         case machineID = "machine_id", sessionID = "session_id", sessionTitle = "session_title", taskTitle = "task_title",
              createdAt = "created_at", expiresAt = "expires_at", toolName = "tool_name", toolUseID = "tool_use_id",
@@ -3535,6 +3599,8 @@ nonisolated extension Interaction {
         toolUseID = try c.decodeIfPresent(String.self, forKey: .toolUseID)
         questions = try c.decodeIfPresent([Question].self, forKey: .questions)
         canCancel = try c.decodeIfPresent(Bool.self, forKey: .canCancel)
+        canQueueAnswer = try c.decodeIfPresent(Bool.self, forKey: .canQueueAnswer)
+        answerDelivery = try c.decodeIfPresent(String.self, forKey: .answerDelivery)
         plan = try c.decodeIfPresent(String.self, forKey: .plan)
         planThen = try c.decodeIfPresent(String.self, forKey: .planThen)
         toolInput = try c.decodeIfPresent(JSONValue.self, forKey: .toolInput)
@@ -3592,6 +3658,8 @@ nonisolated extension Interaction {
         try c.encodeIfPresent(toolUseID, forKey: .toolUseID)
         try c.encodeIfPresent(questions, forKey: .questions)
         try c.encodeIfPresent(canCancel, forKey: .canCancel)
+        try c.encodeIfPresent(canQueueAnswer, forKey: .canQueueAnswer)
+        try c.encodeIfPresent(answerDelivery, forKey: .answerDelivery)
         try c.encodeIfPresent(plan, forKey: .plan)
         try c.encodeIfPresent(planThen, forKey: .planThen)
         try c.encodeIfPresent(toolInput, forKey: .toolInput)

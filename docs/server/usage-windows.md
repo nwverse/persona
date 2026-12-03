@@ -90,7 +90,9 @@ passes them to the manager on the node RPC only (`UsageNodeAccount.persona_accou
 ## Collection and merging
 
 - **node** (`server/internal/node/usagewindows.go`, `usagewindows_codex.go`, `usagewindows_claude.go`, `usagewindows_claudestream.go`): refreshes every 5 minutes (the first time 20 seconds after connecting to the hub, so the hub's `node.configure` delivers the switch first).
-  Each source (one Codex home, one Claude config directory, one `claude*.json`, one local runtime id, or the Claude conversations of one launcher and config directory choice) keeps its last sample, kept even when the source goes quiet, and dropped after 3 days. Windows whose `resets_at` has passed are dropped (those numbers belong to the previous period);
+  Each source (one Codex home, one Claude config directory, one `claude*.json`, one local runtime id, or the Claude conversations of one launcher and config directory choice) keeps its last sample, kept even when the source goes quiet, and dropped after 3 days.
+  The node saves these samples in `usage/windows.json` under its state directory and restores them after a restart within 3 days of sampling (turning off usage windows on the hub deletes the file).
+  Windows whose `resets_at` has passed are dropped (those numbers belong to the previous period);
   a source whose windows have all passed is not listed. A local runtime reports through the optional `usage.windows` event when the node advertises `usage_windows`; its runtime id replaces the same source after a companion restart, and a valid empty snapshot clears it. `usage.windows` uses the cache or local files without waiting for the Codex app-server or Claude CLI, and reconciles same-account Claude CLI readings with fresh status-line drops and stream samples.
 - **Off**: `machines[].usage_windows` in `hub.json` (`docs/operations/config.md`); with `false`, that computer's node stops collection and the manager does not ask it. Unset means on.
   If the node is older than this version (no `usage.windows`), the manager treats it as having no data.
@@ -397,3 +399,8 @@ Same rules as the web (pure functions in `apple/Packages/PersonaWire/Sources/Per
 - **A current Codex CLI may emit only the weekly window**: on one machine, all 78 rollouts and ~131k `token_count` events (2026-09 to 2026-11) had `rate_limits.secondary` set to `null`, so no 5-hour window exists in the local data and the sidebar can only draw `7d` — this is not a missed sample. The parser still reads both primary and secondary, so the 5-hour window appears automatically if the upstream starts sending it again.
 - The same events carry a `credits` object (`has_credits` / `unlimited` / `balance`): a separate credit balance, not a time window. It can remain unchanged for days while the weekly window is being consumed, so it is not drawn (per the "no readable length" rule above) and must not be used as a sample-freshness signal.
 - **The reset time is owned upstream and can re-anchor or jitter**: the weekly `resets_at` was observed re-anchoring mid-cycle (a fresh window starting early, the percentage resetting and the balance stepping), and adjacent events of one rollout can differ by one second. The displayed countdown uses the newest Codex sample's reset time.
+
+
+### Antigravity manual quota checks
+
+The model selector's Antigravity entry and Settings subscription panel offer **Check quota now**, including when an installed Antigravity launcher has no readings yet. The action uses `POST /api/v1/launchers/health/quota/check` to read native quota and test affected models, then reloads the shared readings and private details once. It is separate from the existing **Refresh now** collector round: ordinary collector refresh alone cannot force a runtime's native quota read. Duplicate presses share the server operation and wait 30 seconds before another query. Sidebar visibility preferences and automatic collection defaults are unchanged.

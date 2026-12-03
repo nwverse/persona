@@ -118,6 +118,13 @@ func (runner *runner) briefCardWithHeader(f *modapi.BriefSnapshot, label, answer
 	// non-owner tail at BriefingWaits.MaxRows; all owner rows are written here. Later optional sections yield room.
 	briefFixedDirections(c, &plain, &room, f)
 	briefFixedDisabled(c, &plain, &room, f)
+	if len(f.SourceSync) > 0 {
+		text := sourceSyncText(f)
+		md := botcard.EscapeMarkdown(text)
+		c.Markdown(md)
+		plain = append(plain, text)
+		room.bytes, room.els = room.bytes-mdCost(md), room.els-1
+	}
 	// Everything through the fixed lists is required. If those lists alone exceed the old 1500-rune phone fallback,
 	// deliver them in full and omit only the optional sections below; clipping the combined string would cut owner rows.
 	requiredPlain := len(plain)
@@ -419,14 +426,16 @@ func (b *briefBudget) section(c *botcard.Card, plain *[]string, l i18n.Lang, hea
 	}
 	body := head // the one Markdown element of a section without buttons, grown row by row
 	added := 0
-	if hasButtons {
-		if n := mdCost(head); n <= b.bytes && b.els >= 1 {
+	canAdd := false
+	if n := mdCost(head); n <= b.bytes && b.els >= 1 {
+		if hasButtons {
 			c.Markdown(head)
-			b.bytes, b.els = b.bytes-n, b.els-1
 		}
+		b.bytes, b.els = b.bytes-n, b.els-1
+		canAdd = true
 	}
 	for _, bl := range blocks {
-		if added >= RowsMax {
+		if !canAdd || added >= RowsMax {
 			break
 		}
 		if hasButtons && bl.btn == nil { // a row without one among rows with buttons (a decision with nothing recommended)
@@ -445,19 +454,19 @@ func (b *briefBudget) section(c *botcard.Card, plain *[]string, l i18n.Lang, hea
 			b.bytes, b.els = b.bytes-n, b.els-2
 			shown = append(shown, bl.todo)
 		} else {
-			n := mdCost("\n\n" + bl.md)
+			next := body + "\n\n" + bl.md
+			n := mdCost(next) - mdCost(body)
 			if n > b.bytes {
 				break
 			}
-			body += "\n\n" + bl.md
+			body = next
 			b.bytes -= n
 		}
 		*plain = append(*plain, bl.plain)
 		added++
 	}
-	if !hasButtons && b.els >= 1 {
+	if !hasButtons && canAdd {
 		c.Markdown(body)
-		b.els--
 	}
 	if more := total - added; more > 0 {
 		line := botcard.EscapeMarkdown(i18n.T(l, "assistant-feishu_cards.board_more", i18n.Args{"count": more}))

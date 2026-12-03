@@ -49,6 +49,7 @@ type codexRegistry struct {
 	remoteDiags       map[string]codexRemoteDiag // resolved endpoint → last connection failure kind
 	byPane            map[string]string
 	byPanePID         map[string]int
+	byPanePIDStart    map[string]string
 	threads           map[string]codexSource
 	appThreadsGen     map[string]codexAppThreadsCursor // home → last codexAppDB snapshot registered into threads
 	desktopAsks       map[string]codexSource
@@ -379,6 +380,7 @@ func (n *Node) discoverCodex() {
 	found := scan()
 	byPane := map[string]string{}
 	byPanePID := map[string]int{}
+	byPanePIDStart := map[string]string{}
 	for _, p := range found {
 		if n.herdrSessionBlocked(p.herdrSession) {
 			continue
@@ -410,12 +412,16 @@ func (n *Node) discoverCodex() {
 			}
 			if pidPane != "" {
 				byPanePID[pidPane] = p.pid
+				if start := procStartMarkOf(p.pid); start != "" {
+					byPanePIDStart[pidPane] = start
+				}
 			}
 		}
 	}
 	r.mu.Lock()
 	r.byPane = byPane
 	r.byPanePID = byPanePID
+	r.byPanePIDStart = byPanePIDStart
 	r.mu.Unlock()
 	claudeIDs := map[string]bool{}
 	for _, path := range n.globProjects("*", "*.jsonl") {
@@ -514,7 +520,11 @@ func (n *Node) discoverCodex() {
 	r.mu.Unlock()
 	cfg := n.codexInventory()
 	// Existing official control sockets are discoverable without starting a daemon.
+	deadline := time.Now().Add(n.codexHomeListBudget())
 	for _, home := range cfg.Homes {
+		if !n.codexHomeReadable(home, deadline) {
+			continue
+		}
 		socket := filepath.Join(home, "app-server-control", "app-server-control.sock")
 		// 0.163's socket is an alias to one in a shared private directory (codexSocketPath).
 		if p, err := codexSocketPath(socket); err != nil {
@@ -827,6 +837,9 @@ func (p *codexListPass) appState(home string) *codexAppState {
 	if p == nil {
 		return loadCodexAppState(home)
 	}
+	if p.homeUnavailable(home) {
+		return nil
+	}
 	app, ok := p.apps[home]
 	if !ok {
 		app = loadCodexAppState(home)
@@ -907,7 +920,10 @@ func (n *Node) lastCodexRow(id string) (proto.Session, bool) {
 }
 
 func (n *Node) codexSessions(seen map[string]bool) []proto.Session {
-	return n.codexSessionsIn(seen, newCodexListPass())
+	pass := newCodexListPass()
+	out := n.codexSessionsIn(seen, pass)
+	n.linkCodexSidesIn(out, pass)
+	return out
 }
 
 // codexSessionsIn lists the Codex threads as offline rows, looking up through pass (nil: each time).
@@ -957,7 +973,7 @@ func (n *Node) codexSessionsIn(seen map[string]bool, pass *codexListPass) []prot
 		if last, ok := previous[id]; ok && !seen[id] && !pass.runtimeOf(src.thread).live &&
 			(!n.agentFiltered("codex", src.path) || n.keptSessions()[id]) {
 			seen[id] = true
-			out = append(out, unavailableCodexRow(last))
+			out = append(out, n.unavailableCodexRow(last))
 			if pass.unavailable == nil {
 				pass.unavailable = make(map[string]bool)
 			}

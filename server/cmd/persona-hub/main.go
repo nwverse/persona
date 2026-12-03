@@ -55,7 +55,12 @@ const usage = `usage:
   persona-hub manager-code  a one-time code that binds the built-in manager's own service (service mode)
   persona-hub assistant-token
                            print a new bus token for an assistant run elsewhere (hub.json assistant.external)
+  persona-hub upgrade check check this build against the local Hub databases (read only)
   persona-hub version [-v]  the version; -v adds the channel and build number`
+
+func isHelpArg(a string) bool {
+	return clitext.IsHelpArg(a) || a == "-help" || a == "help"
+}
 
 func main() {
 	hubcli.Word, hubcli.Help = "", usage
@@ -63,7 +68,11 @@ func main() {
 	if len(args) > 0 && args[0] == "hub" { // persona-hub hub <command>: personad's form
 		args = args[1:]
 	}
-	if len(args) > 0 && (clitext.IsHelpArg(args[0]) || args[0] == "help") {
+	if len(args) > 0 && isHelpArg(args[0]) {
+		if len(args) > 1 {
+			finish(clitext.UsageError(usage))
+			return
+		}
 		fmt.Println(usage)
 		return
 	}
@@ -72,13 +81,26 @@ func main() {
 	var err error
 	switch {
 	case len(args) > 0 && (args[0] == "version" || args[0] == "--version" || args[0] == "-v"):
-		fmt.Println(version)
-		if len(args) > 1 && args[1] == "-v" {
+		versionUsage := "usage: persona-hub version [-v]"
+		if args[0] == "version" && len(args) == 2 && isHelpArg(args[1]) {
+			fmt.Println(versionUsage)
+			break
+		}
+		if len(args) == 1 {
+			fmt.Println(version)
+			break
+		}
+		if args[0] == "version" && len(args) == 2 && args[1] == "-v" {
+			fmt.Println(version)
 			b := buildInfo()
 			fmt.Printf("channel %s, build %d\n", b.Channel, b.Number)
+			break
 		}
+		err = clitext.UsageError(versionUsage)
 	case len(args) > 0 && args[0] == "update-watch": // the old binary watching an update come up (hub/selfupdate.go)
 		err = hubcli.UpdateWatch(ctx, args[1:])
+	case len(args) > 0 && args[0] == "upgrade":
+		err = hubcli.Upgrade(ctx, args[1:], os.Stdout)
 	default:
 		err = hubcli.Hub(ctx, buildInfo(), args)
 	}
@@ -87,6 +109,9 @@ func main() {
 
 // finish reports how a command ended: a usage mistake with exit 2, -h with 0, any other error fatally.
 func finish(err error) {
+	if errors.Is(err, hubcli.ErrUpgradeCheck) {
+		os.Exit(1) // the command already printed its verdict
+	}
 	var ue clitext.UsageError
 	if errors.As(err, &ue) {
 		fmt.Fprintln(os.Stderr, string(ue))

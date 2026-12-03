@@ -315,10 +315,21 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	if report || sess.Assistant && strings.TrimSpace(sess.TurnError) != "" {
 		long = 0 // a failed assistant turn is pushed however quick it was, as other failures are (#4669)
 	}
+	// Opt-in quiet mode for Agent-introduced sessions (#19545): silence normal finished pushes while keeping Needs you
+	// cards, unanswered questions and failures visible.
+	if sess.IsAgentIntroduced() && s.hideAgentIntroducedUnread(context.Background()) {
+		if failed, blocked := doneAlertState(sess); !failed && !blocked && !sess.AwaitsReply {
+			return
+		}
+	}
 	// The own conversation of a scheduled task that pushes only what its runs send, finished normally (#2396): its
 	// news, if any, went out with notify_user. Decided after settle, not as a push: a turn held for its background
 	// work stays followed, and the wake that ends it is judged on its own (an error there is pushed).
 	if s.quietTaskFinish(sess) || s.quietTaskOwnFinish(context.Background(), sess) || s.quietScheduledInput(context.Background(), machine, sess) {
+		return
+	}
+	// A scheduled run that ended as nothing to report (schedule_run_quiet, #20495), whatever its task's push.
+	if _, quiet := s.quietRunTurn(context.Background(), machine, sess); quiet {
 		return
 	}
 	// A session a Lark chat bridge hosts, finished normally (#8592): the bridge posted its answer in the topic it was
@@ -387,8 +398,30 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 			text += strings.Join(missing, "\n")
 		}
 	}
-	s.deliver(Notification{Kind: assistantwire.NotifyDone, DeviceID: machine, Subtitle: place, SessionID: id, Title: head,
+	notifID := "ntf_" + randomHex(8)
+	s.deliver(Notification{ID: notifID, Kind: assistantwire.NotifyDone, DeviceID: machine, Subtitle: place, SessionID: id, Title: head,
 		Body: text, TookMS: took.Milliseconds(), LongMS: long.Milliseconds()})
+	if s.taskSessionRep(machine, id) {
+		entry := notificationEntry{
+			id:        notifID,
+			kind:      assistantwire.NotificationKindRoutinePush,
+			source:    "routine_done",
+			title:     head,
+			body:      text,
+			machineID: machine,
+			sessionID: id,
+			space:     space,
+		}
+		if run, ok := s.scheduleRunForSession(bg, machine, id, start, time.Now().UTC()); ok {
+			entry.runID = run.ID
+			entry.taskID = run.RefID
+			entry.taskTitle = run.Title
+			if st := assistantwire.NotificationRunStatus(run.Status); st.Valid() {
+				entry.runStatus = st
+			}
+		}
+		s.recordNotification(bg, entry)
+	}
 	// The same finished turn's one Feishu card (#4674); the sender re-checks the pushes switch and the conversations
 	// with their own Feishu path (main, scheduled task, health).
 	go s.feishuAgentDone(machine, sess, head, text, place, redact)
@@ -504,7 +537,7 @@ func doneAlertState(sess proto.Session) (failed, blocked bool) {
 	turnErr := strings.TrimSpace(sess.TurnError)
 	turnKind := strings.TrimSpace(sess.TurnErrorKind)
 	switch {
-	case turnErr != "" && turnKind == proto.TurnErrorStopped:
+	case turnErr != "" && (turnKind == proto.TurnErrorStopped || isCleanWorkerProcessExit(sess)):
 		return false, false
 	case turnErr != "":
 		return true, false
@@ -561,8 +594,8 @@ func doneAlertIn(l i18n.Lang, sess proto.Session, redact bool) (head, text strin
 	if e := strings.TrimSpace(sess.TurnError); e != "" && sess.TurnErrorKind == proto.TurnErrorUsageLimit {
 		// Not "the model service failed": the subscription's limit, which the user goes on from after it resets.
 		head, text = "⚠️ "+title, i18n.T(l, "push.usage_limit", i18n.Args{"error": e})
-	} else if e != "" && sess.TurnErrorKind == proto.TurnErrorStopped {
-		head, text = title, e // the owner's own Stop (silent_turns.go): not news of a failure, nor of a finished turn
+	} else if e != "" && (sess.TurnErrorKind == proto.TurnErrorStopped || isCleanWorkerProcessExit(sess)) {
+		head, text = title, e // the owner's own Stop (silent_turns.go) or a clean local worker exit (#21106): not a model failure
 	} else if e != "" && sess.TurnErrorKind == proto.TurnErrorNoOutput {
 		head, text = "⚠️ "+title, e // the hub's sentence for it, in l: it says the turn had no output (silent_turns.go)
 	} else if e != "" {
@@ -604,9 +637,29 @@ func (s *Service) notifyInteraction(ix proto.Interaction, machine string, covere
 
 // notifyInteractionAt is notifyInteraction with a push level, related key, and optional escalation why_owner ("": derived).
 func (s *Service) notifyInteractionAt(ix proto.Interaction, machine string, covered bool, level, key, whyOwner string) {
+	s.notifyInteractionWithEscalation(ix, machine, covered, level != "" || key != "" || whyOwner != "", level, key, whyOwner)
+}
+
+// notifyInteractionWithEscalation pushes card ix and records that this pending occurrence was pushed so
+// follow-up reminders fire only for pushed cards and carry persisted escalation metadata when present.
+func (s *Service) notifyInteractionWithEscalation(ix proto.Interaction, machine string, covered, escalated bool, level, key, whyOwner string) {
+	s.fleet.mu.Lock()
+	if p := s.fleet.interactions[ix.ID]; p != nil && p.ix.CreatedAt.Equal(ix.CreatedAt) {
+		p.pushed = true
+	}
+	s.fleet.mu.Unlock()
+	src := s.inputCardSourceWithWhy(ix, escalated, whyOwner) // a level, key, whyOwner or persisted escalation: ask_route rang it (card_layers.go)
+	if level == "" {
+		level = cardPushLevel(ix)
+		if ix.ToolName != cardAskUser {
+			// The owner-turn source is Service ask state, not part of proto.Interaction. Keep such six-class cards P0.
+			if cat := cardCategoryOf(src); cat >= cardCatDirection && cat <= cardCatInPerson {
+				level = assistantwire.LevelP0
+			}
+		}
+	}
 	n := Notification{Kind: assistantwire.NotifyInput, DeviceID: ix.MachineID, Subtitle: machine, SessionID: ix.SessionID,
 		Interaction: &ix, Level: level, RelatedKey: key}
-	src := s.inputCardSourceWithWhy(ix, level != "" || key != "" || whyOwner != "", whyOwner) // a level, key or whyOwner: ask_route rang it (card_layers.go)
 	if !covered || s.devs == nil {
 		s.deliverCard(src, n)
 		return
@@ -633,6 +686,7 @@ func (s *Service) deliverCard(source string, n Notification) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		s.capTrackPush(ctx, &n) // a track's push_cap (track_attention.go); never a card's
+		n.GateClass = cardGateClass(source, n)
 		res, err := s.hub.NotifyRequest(ctx, NotifyRequest{Notification: n})
 		if n.Interaction != nil && n.Interaction.ToolName == proto.SecretHandoffTool {
 			s.noteHandoffPush(n.Interaction.ID, res, err) // what an expired hand-off says (secret_handoff.go)

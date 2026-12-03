@@ -18,6 +18,8 @@ enum class CardAnswer {
     Unconfirmed,
     /** The hub said no and did nothing: the card can be answered again (#1881). */
     Refused,
+    /** The hub tracks delivery on the interaction, so its updates decide when the card becomes answerable. */
+    DeliveryPending,
 }
 
 /**
@@ -37,7 +39,8 @@ data class ChatTaps(
 
     /** Whether [interaction]'s answer buttons work at [now]. */
     fun answerable(interaction: Interaction, now: Instant): Boolean =
-        busyId == null && interaction.id !in uncertain && interaction.id !in resolved &&
+        busyId == null && !interaction.answerLocked && interaction.id !in resolved &&
+            (interaction.answerDeliveryState != null || interaction.id !in uncertain) &&
             !RequestExpiry.expired(interaction.expiresAt, now)
 
     /** Whether a tap on [interaction] sends its answer: it can be answered, and it is still the card [pending] lists. */
@@ -51,7 +54,7 @@ data class ChatTaps(
     fun answered(id: String, answer: CardAnswer): ChatTaps = when (answer) {
         CardAnswer.Withdrawn -> copy(resolved = resolved + id, uncertain = uncertain - id)
         CardAnswer.Unconfirmed -> copy(uncertain = uncertain + id)
-        CardAnswer.Refused -> copy(uncertain = uncertain - id)
+        CardAnswer.Refused, CardAnswer.DeliveryPending -> copy(uncertain = uncertain - id)
     }
 
     /** The card [id] was put away on this device only. */
@@ -99,6 +102,7 @@ fun shownUndelivered(session: Session?, items: List<Item>, drawn: List<OutboxMes
     val landed = items.filter(MessageEcho::candidate).flatMap { item ->
         listOfNotNull(MessageEcho.tag(item), item.id)
     }
-    val skip = (landed + drawn.map { it.clientMessageId }).mapTo(mutableSetOf()) { it.lowercase() }
+    val skip = (landed + drawn.flatMap { listOfNotNull(it.clientMessageId, it.opId) })
+        .mapTo(mutableSetOf()) { it.lowercase() }
     return kept.filter { it.id.lowercase() !in skip }
 }

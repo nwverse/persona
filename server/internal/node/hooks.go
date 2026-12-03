@@ -267,8 +267,13 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 			}
 		}
 		// A guest's (its MCP server says so, or this node knows it is one): the hub gives it only its own tools.
-		guest := req.Guest || n.guestOf(session) != nil
-		params := mcpToolsParams(req.Input, session, assistant, guest)
+		guestTools := n.guestOf(session)
+		guest := req.Guest || guestTools != nil
+		mcpSID := session
+		if guestTools != nil {
+			mcpSID = n.guestMCPSessionID(session)
+		}
+		params := mcpToolsParams(req.Input, mcpSID, assistant, guest)
 		params.CallerCwd = n.mcpCallerCwd(c, session)
 		// A supervision round's process asks for its narrower set (assistant_round.go); a manager that does not know
 		// it gives the whole list.
@@ -284,6 +289,11 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 			visibility := discoveryVisibility(res)
 			if res.Tools != nil && rt != nil && !guest && req.ToolSet == "" && res.Error == "" {
 				res.Tools = append(res.Tools, visibility.Filter(n.gateTools(), compat.MCPToolIdentity)...)
+			}
+			if res.Tools != nil && guestTools != nil {
+				res.Tools = slices.DeleteFunc(res.Tools, func(tool proto.Tool) bool {
+					return !slices.Contains(guestTools, compat.MCPToolIdentity(tool.Name))
+				})
 			}
 			res.ToolVisibility = nil // decision metadata stays between the manager and node
 			resp = assistantwire.MCPLocalToolsReply{
@@ -327,13 +337,9 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 			if claimed == "" && !assistant && req.CodexThreadID != "" {
 				claimed = sid
 			}
-			sid, assistant = n.a2aCaller(c, req, claimed)
+			sid, assistant = n.a2aCaller(ctx, c, req, claimed)
 			if sid == "" {
-				msg := "A2A requires a verified local session"
-				if isOnePasswordReadTool(req.Name) {
-					msg = req.Name + " requires a verified local Persona session"
-				}
-				resp = proto.TextResult(msg, true)
+				resp = proto.TextResult(verifiedSessionRequiredMsg(req.Name), true)
 				break
 			}
 		}
@@ -341,7 +347,12 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 		if viewSession == "" && !assistant && req.Pane != "" {
 			viewSession = n.paneCaller(req.Pane)
 		}
-		guest := req.Guest || n.guestOf(sid) != nil
+		guestTools := n.guestOf(sid)
+		guest := req.Guest || guestTools != nil
+		if guestTools != nil && !slices.Contains(guestTools, req.Name) {
+			resp = toolVisibilityDenied()
+			break
+		}
 		if req.Name == toolMailSaveAttachment { // writes on this machine (mailattachment.go)
 			resp = n.saveMailAttachment(ctx, req.Args, sid, assistant, guest)
 			break
@@ -358,7 +369,11 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 				break
 			}
 		}
-		params := map[string]any{"name": req.Name, "args": req.Args, "session_id": sid,
+		mcpSID := sid
+		if guestTools != nil {
+			mcpSID = n.guestMCPSessionID(sid)
+		}
+		params := map[string]any{"name": req.Name, "args": req.Args, "session_id": mcpSID,
 			"assistant": assistant, "guest": guest}
 		if sid == "" && viewSession != "" {
 			params["visibility_session_id"] = viewSession
@@ -739,6 +754,13 @@ func (n *Node) handleHook(ctx context.Context, req sockRequest) (any, error) {
 		// Assistant grants live at the hub so revocation applies to the next request. File grants cover
 		// only the file's directory; terminal Agents retain Claude's own whole-tool session rules.
 		assistant := n.isAssistantSession(in.SessionID)
+		if assistant && n.assistantOrigin(in.SessionID) == originInbox {
+			_, originCwd := n.assistantOriginCwd(in.SessionID)
+			if n.isInboxSharedMemoryWrite(in.ToolName, in.ToolInput, firstNonEmpty(in.Cwd, originCwd), originCwd) {
+				n.logf("assistant %s: %s to shared auto-memory denied in Inbox conversation", short(in.SessionID), in.ToolName)
+				return permissionDecision(map[string]any{"behavior": "deny", "message": inboxMemoryWriteRefusal}), nil
+			}
+		}
 		if assistant && n.ownWorkspaceCall(in) { // its own directory, however the path spells it (assistant_workspace_allow.go)
 			n.logf("assistant %s: %s in its own directory allowed without a card", short(in.SessionID), in.ToolName)
 			var input map[string]any

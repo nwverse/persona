@@ -27,7 +27,7 @@ private val DraftSaver = Saver<TaskDraft?, Any>(
     save = { draft ->
         draft?.let {
             arrayListOf<Any>(it.title, it.prompt, it.repeat.name, it.at?.toEpochMilli() ?: -1L, it.time, it.weekdays.joinToString(","),
-                it.everyMinutes, it.enabled, it.continues, it.permissionMode, it.push, it.inbox)
+                it.everyMinutes, it.enabled, it.continues, it.permissionMode, it.push, it.inbox, it.cron)
         }
     },
     restore = { saved ->
@@ -37,7 +37,7 @@ private val DraftSaver = Saver<TaskDraft?, Any>(
                 (values[3] as Long).takeIf { it >= 0 }?.let(Instant::ofEpochMilli), values[4] as String,
                 (values[5] as String).split(",").mapNotNull { it.toIntOrNull() }, values[6] as Int, values[7] as Boolean,
                 values[8] as Boolean, values[9] as String, values.getOrNull(10) as? String ?: "",
-                values.getOrNull(11) as? String ?: "",
+                values.getOrNull(11) as? String ?: "", values.getOrNull(12) as? String ?: "",
             )
         }
     },
@@ -80,6 +80,7 @@ internal fun TaskEditorPage(
     // The task as it was when the person started changing it: only their changes are written, so what Persona
     // changed meanwhile (it can edit tasks from a conversation) stays.
     var editedFrom by rememberSaveable(stateSaver = DraftSaver) { mutableStateOf<TaskDraft?>(null) }
+    var pushTouched by rememberSaveable { mutableStateOf(false) }
     val draft = edited ?: baseline
     val dirty = edited?.let { !it.sameAs(editedFrom ?: baseline) } ?: false
     var saving by remember { mutableStateOf(false) }
@@ -97,7 +98,7 @@ internal fun TaskEditorPage(
         if (edited == null) editedFrom = baseline
         edited = next
     }
-    fun forget() { edited = null; editedFrom = null }
+    fun forget() { edited = null; editedFrom = null; pushTouched = false }
     fun close() { closing = true; onClose() }
     fun back() { if (!saving) { if (dirty) askDiscard = true else close() } }
     BackHandler(enabled = dirty || saving) { back() }
@@ -156,6 +157,7 @@ internal fun TaskEditorPage(
                         when {
                             !inTime -> stringResource(R.string.assistant_proactive_pick_time)
                             !draft.timed && draft.repeat == TaskRepeat.Daily -> stringResource(R.string.assistant_proactive_time_format)
+                            !draft.timed && draft.repeat == TaskRepeat.Cron -> stringResource(cronValidationMessage(validateCronExpression(draft.cron)))
                             !draft.timed -> stringResource(R.string.assistant_proactive_pick_time)
                             draft.repeat == TaskRepeat.Once -> stringResource(R.string.assistant_proactive_fill_in_prompt)
                             else -> stringResource(R.string.assistant_proactive_fill_in)
@@ -199,12 +201,15 @@ internal fun TaskEditorPage(
         }
         item("when-header") { JSectionHeader(stringResource(R.string.assistant_proactive_when)) }
         item("when") {
+            val hasCron = ScheduledTask.CRON_FEATURE in features || task?.repeat == TaskRepeat.Cron || draft.repeat == TaskRepeat.Cron
+            val repeats = if (hasCron) TaskRepeat.entries else listOf(TaskRepeat.Once, TaskRepeat.Daily, TaskRepeat.Interval)
             JCard {
-                val repeats = TaskRepeat.entries
                 JSegmented(
-                    listOf(JSegment(stringResource(R.string.assistant_proactive_repeat_once)), JSegment(stringResource(R.string.assistant_proactive_every_day)),
-                        JSegment(stringResource(R.string.assistant_proactive_repeat_interval))),
-                    repeats.indexOf(draft.repeat), { if (!busy) edit(draft.repeating(repeats[it], now, zone)) }, Modifier.fillMaxWidth(),
+                    repeats.map { repeat -> JSegment(stringResource(repeatLabel(repeat))) },
+                    repeats.indexOf(draft.repeat).coerceAtLeast(0),
+                    { if (!busy) edit(draft.repeating(repeats[it], now, zone, followPushDefault = isNew && !pushTouched)) },
+                    Modifier.fillMaxWidth(),
+                    compact = repeats.size > 3,
                 )
                 Spacer(Modifier.height(Tokens.Space.l))
                 when (draft.repeat) {
@@ -215,6 +220,7 @@ internal fun TaskEditorPage(
                         WeekdayPicker(draft.weekdays, { edit(draft.copy(weekdays = it)) })
                     }
                     TaskRepeat.Interval -> IntervalPicker(draft.everyMinutes, { edit(draft.copy(everyMinutes = it)) })
+                    TaskRepeat.Cron -> CronScheduleSection(draft.cron, enabled = !busy, say = say, onCronChange = { edit(draft.copy(cron = it)) })
                 }
             }
             val next = parseTime(task?.nextRun)?.takeIf { !dirty && draft.enabled && task?.enabled == true }
@@ -223,6 +229,7 @@ internal fun TaskEditorPage(
                     TaskRepeat.Once -> stringResource(R.string.assistant_proactive_once_note)
                     TaskRepeat.Daily -> stringResource(R.string.assistant_proactive_rule_note, say.sentence(draft.time, draft.weekdays))
                     TaskRepeat.Interval -> stringResource(R.string.assistant_proactive_interval_note, say.every(draft.everyMinutes))
+                    TaskRepeat.Cron -> stringResource(R.string.assistant_proactive_cron_note)
                 })
         }
         item("prompt-header") { JSectionHeader(stringResource(R.string.assistant_proactive_what)) }
@@ -233,7 +240,9 @@ internal fun TaskEditorPage(
         }
         runsWithSection(draft, isNew, task, busy, onModelConfiguration, onChooseMode = { choosingMode = true })
         // A hub without "Push when done" would not keep it; one already set on the task still shows, to be turned back.
-        if (ScheduledTask.PUSH_FEATURE in features || task?.pushesOnlyAsked == true) pushSection(draft, busy, onPush = { edit(draft.pushing(it)) })
+        if (ScheduledTask.PUSH_FEATURE in features || task?.pushesOnlyAsked == true) {
+            pushSection(draft, busy, onPush = { pushTouched = true; edit(draft.pushing(it)) })
+        }
         // The Inbox choice is independent of push; a task with an existing value can still turn it off on an older hub.
         if (ScheduledTask.INBOX_FEATURE in features || task?.inbox?.isNotEmpty() == true) {
             inboxSection(draft, busy, onInbox = { edit(draft.copy(inbox = it)) })
@@ -442,4 +451,11 @@ private fun androidx.compose.foundation.lazy.LazyListScope.conversationSection(
             else -> R.string.assistant_proactive_conversation_first_note
         }))
     }
+}
+
+private fun repeatLabel(repeat: TaskRepeat): Int = when (repeat) {
+    TaskRepeat.Once -> R.string.assistant_proactive_repeat_once
+    TaskRepeat.Daily -> R.string.assistant_proactive_every_day
+    TaskRepeat.Interval -> R.string.assistant_proactive_repeat_interval
+    TaskRepeat.Cron -> R.string.assistant_proactive_repeat_cron
 }

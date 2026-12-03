@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/osproc"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/workspacenaming"
 )
@@ -112,6 +113,17 @@ func (e *workspaceExecutor) fail(code, stage, repo, path string) taskworkspace.R
 func (e *workspaceExecutor) owned(path string) bool {
 	id, err := workspaceFileID(path)
 	return err == nil && e.journal.Identities[path] != "" && id == e.journal.Identities[path] && workspaceNoLinks(path) == nil
+}
+func (e *workspaceExecutor) ownershipProblem(path string) string {
+	if e.owned(path) {
+		return ""
+	}
+	if e.journal.Identities[path] != "" && workspaceNoLinks(filepath.Dir(path)) == nil {
+		if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+			return "workspace_drift"
+		}
+	}
+	return "identity_mismatch"
 }
 func (e *workspaceExecutor) claimDir(path string) error {
 	if e.owned(path) {
@@ -534,12 +546,14 @@ func (n *Node) taskWorkspace(ctx context.Context, method string, raw, start json
 	case devicewire.MethodStartBackendSession:
 		return e.startSession(ctx, req, start)
 	case "inspect":
-		if j.Launch != nil && j.Launch.SessionID == "" && j.Launch.ExpectedSessionID != "" {
+		if j.Launch != nil && j.Launch.SessionID == "" && (j.Launch.ExpectedSessionID != "" || j.Launch.TaskDispatch && e.owned(j.Plan.RootPath)) {
 			e.observedLaunch(ctx)
 		}
-		if j.State == "ready" && !e.owned(j.Plan.RootPath) {
-			j.Error = taskworkspace.Failure("identity_mismatch", method, j.OperationID, "", j.Plan.RootPath)
-			return j.Record, nil
+		if j.State == "ready" || req.CheckIdle {
+			if code := e.ownershipProblem(j.Plan.RootPath); code != "" {
+				j.Error = taskworkspace.Failure(code, method, j.OperationID, "", j.Plan.RootPath)
+				return j.Record, nil
+			}
 		}
 		for i := range j.Repositories {
 			r := &j.Repositories[i]
@@ -556,7 +570,12 @@ func (n *Node) taskWorkspace(ctx context.Context, method string, raw, start json
 				}
 			}
 		}
-		return j.Record, nil
+		result := j.Record
+		if req.CheckIdle && result.Error == nil {
+			result.Error = e.inspectIdleWorkspace(ctx)
+			result.IdleChecked = result.Error == nil
+		}
+		return result, nil
 	case "prepare":
 		if j.State == "removed" || j.State == "cancelled" {
 			return j.Record, nil
@@ -584,8 +603,8 @@ func (n *Node) taskWorkspace(ctx context.Context, method string, raw, start json
 		if j.State != "ready" || j.Cleanup != nil || !workspacenaming.ValidOperationID(req.UseID) {
 			return e.fail("not_ready", method, "", j.Plan.RootPath), nil
 		}
-		if !e.owned(j.Plan.RootPath) {
-			return e.fail("identity_mismatch", method, "", j.Plan.RootPath), nil
+		if code := e.ownershipProblem(j.Plan.RootPath); code != "" {
+			return e.fail(code, method, "", j.Plan.RootPath), nil
 		}
 		for i := range j.Repositories {
 			if code := e.inspect(ctx, &j.Repositories[i]); code != "" {
@@ -617,6 +636,41 @@ func (n *Node) taskWorkspace(ctx context.Context, method string, raw, start json
 	}
 	return j.Record, nil
 }
+
+// inspectIdleWorkspace checks for owners outside the managed launch receipt
+// and for files outside the repositories that Git inspection covers.
+func (e *workspaceExecutor) inspectIdleWorkspace(ctx context.Context) *taskworkspace.Problem {
+	j := &e.journal
+	root := j.Plan.RootPath
+	if e.n.agentRunsIn(root) {
+		return taskworkspace.Failure("worktree_in_use", "inspect", j.OperationID, "", root)
+	}
+	if e.n.refreshHostInventory(ctx, true) != nil {
+		return taskworkspace.Failure("operation_unknown", "inspect", j.OperationID, "", root)
+	}
+	physicalRoot := realPath(root)
+	if e.n.agentRunsIn(root) || slices.ContainsFunc(e.n.runtimes.appendSessions(nil), func(row proto.Session) bool {
+		return row.Cwd != "" && within(realPath(filepath.Clean(row.Cwd)), physicalRoot) &&
+			(row.Starting || row.Status != proto.StatusOffline || !row.Archived && row.StartError == "")
+	}) {
+		return taskworkspace.Failure("worktree_in_use", "inspect", j.OperationID, "", root)
+	}
+	if slices.ContainsFunc(j.Plan.Repositories, func(repo workspacenaming.RepositoryPlan) bool { return repo.AbsolutePath == root }) {
+		return nil
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return taskworkspace.Failure("inspection_failed", "inspect", j.OperationID, "", root)
+	}
+	for _, entry := range entries {
+		path := filepath.Join(root, entry.Name())
+		if !slices.ContainsFunc(j.Plan.Repositories, func(repo workspacenaming.RepositoryPlan) bool { return repo.AbsolutePath == path }) {
+			return taskworkspace.Failure("worktree_dirty", "inspect", j.OperationID, "", path)
+		}
+	}
+	return nil
+}
+
 func (e *workspaceExecutor) adopt(ctx context.Context, req taskworkspace.Request) error {
 	j := &e.journal
 	if j.Cleanup != nil {

@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/conversationlog"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -140,6 +141,29 @@ func frozenSegmentRead(ctx context.Context) (frozenSegmentSpec, bool) {
 	return v, ok && v.history != "" && v.end > 0
 }
 
+type historyPageMetaKey struct{}
+
+// historyPageMeta separates coverage/staleness partiality from per-item payload
+// truncation on internal durable history reads without changing the wire semantics
+// of historyPage.Partial.
+type historyPageMeta struct {
+	observed          bool
+	coveragePartial   bool
+	payloadIncomplete bool
+}
+
+func withHistoryPageMeta(ctx context.Context, meta *historyPageMeta) context.Context {
+	return context.WithValue(ctx, historyPageMetaKey{}, meta)
+}
+
+func recordHistoryPageMeta(ctx context.Context, coveragePartial, payloadIncomplete bool) {
+	if meta, ok := ctx.Value(historyPageMetaKey{}).(*historyPageMeta); ok && meta != nil {
+		meta.observed = true
+		meta.coveragePartial = coveragePartial
+		meta.payloadIncomplete = payloadIncomplete
+	}
+}
+
 func (s *Service) historyDB(ctx context.Context) conversationHistoryStore {
 	st := s.store()
 	if st == nil {
@@ -162,6 +186,30 @@ func (s *Service) historyDB(ctx context.Context) conversationHistoryStore {
 
 func (s *Service) historySource(ctx context.Context, machine, method string, params, out any) error {
 	return s.call(context.WithValue(ctx, historySourceKey{}, true), machine, method, params, out)
+}
+
+// historyGeneration reads the current source token without ingesting a page.
+func (s *Service) historyGeneration(ctx context.Context, machine, sid string, through int) (string, error) {
+	var result struct {
+		History string `json:"history"`
+	}
+	if agyCompanionIDRe.MatchString(sid) {
+		// AGY item sequences start at one. Older nodes and companions already
+		// return the current generation on this empty, exclusive older page.
+		// An after_seq page can carry hundreds of items regardless of limit.
+		err := s.historySource(ctx, machine, DeviceSessionItems, map[string]any{"session_id": sid, "before_seq": 1, "limit": 1, "lazy_images": true}, &result)
+		if err == nil && result.History != "" {
+			return result.History, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		result.History = ""
+	}
+	// Keep the existing probe for other runtimes and for an older peer
+	// that did not return a generation on the empty older page.
+	err := s.historySource(ctx, machine, DeviceSessionItems, map[string]any{"session_id": sid, "after_seq": through, "limit": 1, "lazy_images": true}, &result)
+	return result.History, err
 }
 
 func (s *Service) historySession(ctx context.Context, machine, sid string) (proto.Session, bool) {
@@ -189,27 +237,30 @@ func (s *Service) historyEligible(ctx context.Context, machine, sid string) bool
 }
 
 type historyParams struct {
-	SessionID         string   `json:"session_id"`
-	ItemID            string   `json:"item_id"`
-	Before            *int     `json:"before_seq"`
-	After             *int     `json:"after_seq"`
-	From              *int     `json:"from_seq"`
-	Through           *int     `json:"through_seq"`
-	Limit             int      `json:"limit"`
-	Turns             int      `json:"turns"`
-	LazyImages        bool     `json:"lazy_images"`
-	FoldWork          bool     `json:"fold_work"`
-	Strict            bool     `json:"strict_read"`
-	UserInputs        bool     `json:"user_inputs"`
-	MetaOnly          bool     `json:"meta_only"`
-	Highlights        bool     `json:"highlights"`
-	PendingToolUseIDs []string `json:"pending_tool_use_ids,omitempty"`
-	StarredItemIDs    []string `json:"starred_item_ids,omitempty"`
+	SessionID          string   `json:"session_id"`
+	ItemID             string   `json:"item_id"`
+	IncludeBeforeClear bool     `json:"include_before_clear"`
+	Before             *int     `json:"before_seq"`
+	After              *int     `json:"after_seq"`
+	From               *int     `json:"from_seq"`
+	Through            *int     `json:"through_seq"`
+	Limit              int      `json:"limit"`
+	Turns              int      `json:"turns"`
+	LazyImages         bool     `json:"lazy_images"`
+	SkipBackground     bool     `json:"skip_background"` // assistant.handoff: leave the background rounds out of the recent messages (prompts.BackgroundRounds)
+	FoldWork           bool     `json:"fold_work"`
+	Strict             bool     `json:"strict_read"`
+	UserInputs         bool     `json:"user_inputs"`
+	MetaOnly           bool     `json:"meta_only"`
+	Highlights         bool     `json:"highlights"`
+	PendingToolUseIDs  []string `json:"pending_tool_use_ids,omitempty"`
+	StarredItemIDs     []string `json:"starred_item_ids,omitempty"`
 }
 
 type historyPage struct {
 	Items          []proto.Item `json:"items"`
 	History        string       `json:"history"`
+	ClearFloorSeq  *int         `json:"clear_floor_seq,omitempty"`
 	FromSeq        *int         `json:"from_seq,omitempty"`
 	ToSeq          *int         `json:"to_seq,omitempty"`
 	CommittedToSeq *int         `json:"committed_to_seq,omitempty"`
@@ -268,7 +319,7 @@ func (s *Service) historyCall(ctx context.Context, machine, method string, raw j
 			return nil, false, nil
 		}
 		row, err := st.ConversationItem(ctx, machine, p.SessionID, h.History, p.ItemID)
-		if err != nil || row == nil || !row.Complete {
+		if err != nil || row == nil || !row.Complete || isIncompleteExternalToolRow(row.Item) {
 			return nil, false, nil
 		}
 		var result any = row.Item
@@ -288,7 +339,7 @@ func (s *Service) historyCall(ctx context.Context, machine, method string, raw j
 				fresh = c.Rev > 0 && c.Rev == h.Revision && !s.historyDirty(searchKey{machine, p.SessionID})
 			}
 			if fresh {
-				if out, ok := s.historyHandoff(ctx, st, h, false); ok {
+				if out, ok := s.historyHandoff(ctx, st, h, false, p.SkipBackground); ok {
 					return out, true, nil
 				}
 			}
@@ -299,7 +350,7 @@ func (s *Service) historyCall(ctx context.Context, machine, method string, raw j
 			if ctx.Err() != nil {
 				return nil, true, ctx.Err()
 			}
-			if out, ok := s.historyHandoff(ctx, st, h, true); ok {
+			if out, ok := s.historyHandoff(ctx, st, h, true, p.SkipBackground); ok {
 				if !fresh || s.historyMachineOffline(ctx, machine) {
 					var handoff mainHandoff
 					if json.Unmarshal(out, &handoff) == nil {
@@ -343,10 +394,12 @@ func (s *Service) historyCall(ctx context.Context, machine, method string, raw j
 			pageHistory = &copied
 		}
 		if pageHistory.TailSeq != nil {
-			if out, ok := s.historyPage(ctx, st, pageHistory, p, fresh || offline, offline && !frozenCovered); ok {
+			if out, coveragePartial, payloadIncomplete, ok := s.historyPage(ctx, st, pageHistory, p, fresh || offline, offline && !frozenCovered); ok {
 				if offline && !frozenCovered {
 					out = partialHistoryPage(out)
+					coveragePartial = true
 				}
+				recordHistoryPageMeta(ctx, coveragePartial, payloadIncomplete)
 				return out, true, nil
 			}
 		}
@@ -364,8 +417,9 @@ func (s *Service) historyCall(ctx context.Context, machine, method string, raw j
 			return nil, true, ctx.Err()
 		}
 		if h != nil && (fresh || offline) {
-			if out, ok := s.historyPage(ctx, st, h, p, true, true); ok {
+			if out, _, payloadIncomplete, ok := s.historyPage(ctx, st, h, p, true, true); ok {
 				out = partialHistoryPage(out)
+				recordHistoryPageMeta(ctx, true, payloadIncomplete)
 				return out, true, nil
 			}
 		}
@@ -498,8 +552,16 @@ func (s *Service) historyMachineOffline(ctx context.Context, machine string) boo
 	return false
 }
 
+func isIncompleteExternalToolRow(it proto.Item) bool {
+	return it.Kind == proto.KindToolResult && transcript.IsAntigravityExternalOutputNotice(it.Text)
+}
+
 func historyItem(row conversationlog.Item, h *db.ConversationHistory) proto.Item {
 	it := row.Item
+	if row.Complete && isIncompleteExternalToolRow(it) {
+		it.FullSize = max(it.FullSize, len(it.Text))
+		row.Complete = false
+	}
 	if !row.Complete {
 		it.Stored = &proto.StoredItem{Complete: false, SourceBytes: row.SourceBytes,
 			MachineID: h.MachineID, SessionID: h.SessionID, History: h.History, ItemID: it.ID}
@@ -507,11 +569,11 @@ func historyItem(row conversationlog.Item, h *db.ConversationHistory) proto.Item
 	return it
 }
 
-func (s *Service) historyPage(ctx context.Context, st conversationHistoryStore, h *db.ConversationHistory, p historyParams, fresh, allowPartial bool) (json.RawMessage, bool) {
+func (s *Service) historyPage(ctx context.Context, st conversationHistoryStore, h *db.ConversationHistory, p historyParams, fresh, allowPartial bool) (out json.RawMessage, coveragePartial, payloadIncomplete, ok bool) {
 	unknownTail := h.TailSeq == nil
 	if unknownTail {
 		if !fresh || len(h.Coverage) == 0 {
-			return nil, false
+			return nil, false, false, false
 		}
 		copy := *h
 		end := h.Coverage[len(h.Coverage)-1].Through
@@ -521,7 +583,7 @@ func (s *Service) historyPage(ctx context.Context, st conversationHistoryStore, 
 	// Any source change may be a rewind, even when the file grew. Verify the
 	// generation before using old ranges; offline fallback is explicitly partial.
 	if !fresh {
-		return nil, false
+		return nil, false, false, false
 	}
 	from, through, newest := 0, *h.TailSeq, p.After == nil
 	if p.After != nil {
@@ -535,7 +597,7 @@ func (s *Service) historyPage(ctx context.Context, st conversationHistoryStore, 
 		through = min(through, *p.Before-1)
 	}
 	if through < from {
-		return nil, false
+		return nil, false, false, false
 	}
 	var span *conversationlog.Range
 	for _, r := range h.Coverage {
@@ -548,7 +610,7 @@ func (s *Service) historyPage(ctx context.Context, st conversationHistoryStore, 
 		}
 	}
 	if span == nil {
-		return nil, false
+		return nil, false, false, false
 	}
 	requestedFrom, requestedThrough := from, through
 	from, through = max(from, span.From), min(through, span.Through)
@@ -569,7 +631,7 @@ func (s *Service) historyPage(ctx context.Context, st conversationHistoryStore, 
 	cancel()
 	if err != nil {
 		s.historyDurableReadFailed(ctx, read, h, "page", err)
-		return nil, false
+		return nil, false, false, false
 	}
 	windowRows := rows
 	if p.Turns > 0 && newest {
@@ -584,7 +646,7 @@ func (s *Service) historyPage(ctx context.Context, st conversationHistoryStore, 
 			start--
 		}
 		if !allowPartial && seen < min(p.Turns, 10) && len(rows) < limit && from > requestedFrom {
-			return nil, false
+			return nil, false, false, false
 		}
 		windowRows = rows[start:]
 		if start > 0 {
@@ -595,15 +657,15 @@ func (s *Service) historyPage(ctx context.Context, st conversationHistoryStore, 
 	// it from the source while online; retain partial data when the source fails.
 	if !allowPartial && len(rows) < limit && (p.Turns <= 0 || !newest) {
 		if (newest && from > requestedFrom) || (!newest && through < requestedThrough) {
-			return nil, false
+			return nil, false, false, false
 		}
 	}
 	items := make([]proto.Item, 0, len(windowRows))
-	payloadIncomplete := false
 	for _, row := range windowRows {
-		payloadIncomplete = payloadIncomplete || !row.Complete
+		incomplete := !row.Complete || isIncompleteExternalToolRow(row.Item)
+		payloadIncomplete = payloadIncomplete || incomplete
 		if !p.LazyImages && row.Item.Image != nil && !row.Complete {
-			return nil, false
+			return nil, false, false, false
 		}
 		items = append(items, historyItem(row, h))
 	}
@@ -617,8 +679,9 @@ func (s *Service) historyPage(ctx context.Context, st conversationHistoryStore, 
 		}
 	}
 	hasMore := pageFrom > 0
+	coveragePartial = unknownTail || !conversationlog.Covers(h.Coverage, 0, *h.TailSeq)
 	answer := historyPage{Items: items, History: h.History, ToSeq: &pageTo,
-		Partial: payloadIncomplete || unknownTail || !conversationlog.Covers(h.Coverage, 0, *h.TailSeq)}
+		Partial: payloadIncomplete || coveragePartial}
 	if newest {
 		answer.HasMore = &hasMore
 	} else {
@@ -639,8 +702,8 @@ func (s *Service) historyPage(ctx context.Context, st conversationHistoryStore, 
 	if p.LazyImages {
 		answer.Items = proto.WithoutImageData(answer.Items)
 	}
-	out, err := json.Marshal(answer)
-	return out, err == nil
+	out, err = json.Marshal(answer)
+	return out, coveragePartial, payloadIncomplete, err == nil
 }
 
 // historyUserInputs serves user_inputs=1 directly from durable conversation_items
@@ -830,20 +893,19 @@ func (s *Service) historyRemember(ctx context.Context, st conversationHistorySto
 		}
 		// Full source text below the storage limit is worth recovering; oversized
 		// output remains a reference and cannot turn a page into an unbounded fetch.
-		if it.FullSize > 0 && it.FullSize <= conversationlog.MaxItemBytes && upgrades < 16 && upgradeCtx.Err() == nil {
+		if (it.FullSize > 0 && it.FullSize <= conversationlog.MaxItemBytes || it.FullSize == 0 && isIncompleteExternalToolRow(*it)) && upgrades < 16 && upgradeCtx.Err() == nil {
 			upgrades++
 			var full proto.Item
-			if err := s.historySource(upgradeCtx, machine, "session.item", map[string]any{"session_id": sid, "item_id": it.ID}, &full); err == nil && full.ID == it.ID && full.Seq == it.Seq {
+			if err := s.historySource(upgradeCtx, machine, "session.item", map[string]any{"session_id": sid, "item_id": it.ID}, &full); err == nil && full.ID == it.ID && full.Seq == it.Seq && !isIncompleteExternalToolRow(full) {
 				*it = full
 			}
 		}
 	}
 	if upgrades > 0 {
-		var check historyPage
-		err := s.historySource(upgradeCtx, machine, DeviceSessionItems, map[string]any{"session_id": sid, "after_seq": through, "limit": 1, "lazy_images": true}, &check)
+		generation, err := s.historyGeneration(upgradeCtx, machine, sid, through)
 		if err != nil {
 			items = page.Items
-		} else if check.History != "" && check.History != page.History {
+		} else if generation != "" && generation != page.History {
 			return db.ErrConversationHistoryChanged
 		}
 	}
@@ -851,7 +913,9 @@ func (s *Service) historyRemember(ctx context.Context, st conversationHistorySto
 		Revision: revision, FromSeq: from, ThroughSeq: through, Tail: tail, Items: items})
 }
 
-func (s *Service) historyHandoff(ctx context.Context, st conversationHistoryStore, h *db.ConversationHistory, allowPartial bool) (json.RawMessage, bool) {
+// historyHandoff is assistant.handoff read from durable history; skipBackground leaves the background rounds out of
+// the recent messages (prompts.BackgroundRounds, assistant.main_handoff_skips_background).
+func (s *Service) historyHandoff(ctx context.Context, st conversationHistoryStore, h *db.ConversationHistory, allowPartial, skipBackground bool) (json.RawMessage, bool) {
 	if h.TailSeq == nil {
 		return nil, false
 	}
@@ -873,13 +937,18 @@ func (s *Service) historyHandoff(ctx context.Context, st conversationHistoryStor
 			afterCompact = max(afterCompact, row.Item.Seq)
 		}
 	}
+	var rounds prompts.BackgroundRounds
 	for _, row := range rows {
 		it := row.Item
+		background := rounds.In(it)
 		if !row.Complete {
 			result.Partial = true
 			if !allowPartial {
 				return nil, false
 			}
+		}
+		if skipBackground && background {
+			continue
 		}
 		if !row.Complete || it.Seq <= afterCompact || it.Kind != proto.KindText || (it.Role != "user" && it.Role != "assistant") {
 			continue
@@ -1209,14 +1278,13 @@ func (s *Service) historySync(ctx context.Context, st conversationHistoryStore, 
 				if err == nil {
 					// The summary is read through a separate runtime method. Fence a
 					// rewrite between the page and summary reads before checkpointing it.
-					var verified historyPage
 					cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-					verifyErr := s.historySource(cctx, machine, DeviceSessionItems, map[string]any{"session_id": c.SessionID, "after_seq": intValue(fresh.TailSeq), "limit": 1, "lazy_images": true}, &verified)
+					generation, verifyErr := s.historyGeneration(cctx, machine, c.SessionID, intValue(fresh.TailSeq))
 					cancel()
 					if verifyErr != nil {
 						return verifyErr
 					}
-					if verified.History != fresh.History {
+					if generation != fresh.History {
 						return db.ErrConversationHistoryChanged
 					}
 					if err := st.PutConversationSummary(ctx, machine, c.SessionID, fresh.History, fresh.Revision, clip(handoff.Summary, 12000)); err != nil {

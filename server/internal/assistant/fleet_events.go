@@ -538,12 +538,6 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 					s.recordSessionOpened(ctx, ref.MachineID, ref.SessionID)
 				}
 			}
-			for _, ref := range before {
-				if !slices.Contains(c.Viewing, ref) {
-					// Leaving a quiet page is the last owner activity, not its old transcript time.
-					s.rememberSessionActivity(ctx, ref.MachineID, ref.SessionID)
-				}
-			}
 			if c.AppOnline && !wasOnline {
 				go s.ownerAppeared(context.WithoutCancel(ctx), "app_online", "")
 			}
@@ -575,14 +569,14 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 	case assistantwire.EventSeen:
 		var p assistantwire.FleetSeen
 		if json.Unmarshal(params, &p) == nil && p.MachineID != "" && p.SessionID != "" {
-			if m, ok := s.fleetMachine(p.MachineID); ok {
-				s.markSeen(ctx, m.ID, p.SessionID)
+			if m, ok := s.fleetMachine(string(p.MachineID)); ok {
+				s.markSeen(ctx, m.ID, string(p.SessionID))
 			}
 		}
 	case assistantwire.EventInteractionSeen:
 		var p assistantwire.FleetInteractionSeen
 		if json.Unmarshal(params, &p) == nil && p.InteractionID != "" {
-			s.markInteractionSeen(ctx, p.InteractionID)
+			s.markInteractionSeen(ctx, string(p.InteractionID))
 		}
 	default:
 		return false

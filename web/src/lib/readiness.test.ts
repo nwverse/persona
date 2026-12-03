@@ -3,12 +3,13 @@
 // button says, a refused start's card, a turn's model error that the user must fix.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { getState } from "./store";
-import { ApiError } from "./api";
+import { ApiError, setToken } from "./api";
+import { chooseManager, MANAGER_HEADER, resetManagerChoice } from "./manager-choice";
 import { parseAPIError } from "./api-errors";
 import { providerName } from "./model-config";
 import { initI18n } from "../i18n";
 import {
-  actionLabel, blockingStep, claudeMissing, readinessChanged, refreshReadiness, resetReadiness, retryWhileBlocked, claudeWorks, codedFailure, helpTopic, knownAction, passesBySelf, providersPath, runAction, sendLabel, turnErrorFix, type Readiness,
+  actionLabel, blockingStep, claudeMissing, currentReadiness, readinessChanged, readinessPending, refreshReadiness, resetReadiness, retryWhileBlocked, claudeWorks, codedFailure, helpTopic, knownAction, passesBySelf, providersPath, runAction, sendLabel, turnErrorFix, type Readiness,
   type ReadinessStep,
 } from "./readiness";
 
@@ -326,6 +327,8 @@ describe("what the provider wizard reads", () => {
 describe("asking again", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+    resetManagerChoice();
+    setToken("");
     resetReadiness();
   });
 
@@ -382,5 +385,109 @@ describe("asking again", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("clears readiness on manager switch and ignores late probes or refreshes from the previous assistant", async () => {
+    Object.assign(getState(), { features: ["assistant_readiness"] });
+    const json = (r: unknown) => new Response(JSON.stringify(r), { status: 200, headers: { "Content-Type": "application/json" } });
+    const pending: Array<{ url: string; manager: string | null; resolve: (r: Response) => void }> = [];
+    vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+      if (!String(url).includes("/assistant/readiness")) return Promise.resolve(json({}));
+      return new Promise<Response>((resolve) => {
+        pending.push({ url: String(url), manager: new Headers(init?.headers).get(MANAGER_HEADER), resolve });
+      });
+    }));
+    resetReadiness();
+
+    // Start a slow probe under the default assistant, then switch to another assistant.
+    const oldProbe = refreshReadiness({ probe: true });
+    expect(pending).toHaveLength(1);
+    expect(pending[0].manager).toBeNull();
+
+    chooseManager("m-work");
+    expect(currentReadiness()).toBeNull();
+    expect(readinessPending()).toBe(true);
+
+    // The old assistant's probe finishing before the new assistant responds must not mark the new assistant tried or populate its readiness.
+    const workReq = refreshReadiness({ force: true });
+    expect(pending).toHaveLength(2);
+    expect(pending[1].manager).toBe("m-work");
+
+    // Even after the new assistant succeeds with "full", the old assistant's late probe must not overwrite it with "setup".
+    pending[1].resolve(json(ready("full", [step("computer", "ok")])));
+    await workReq;
+    expect(currentReadiness()?.mode).toBe("full");
+
+    pending[0].resolve(json(ready("setup", [step("computer", "todo", { code: "no_machine" })], "computer")));
+    await oldProbe;
+    expect(currentReadiness()?.mode).toBe("full");
+
+    // Switching again before an in-flight plain refresh finishes keeps pending=true when that old refresh settles.
+    const slowWork = refreshReadiness({ force: true });
+    expect(pending).toHaveLength(3);
+    chooseManager(null);
+    expect(currentReadiness()).toBeNull();
+    expect(readinessPending()).toBe(true);
+
+    pending[2].resolve(json(ready("setup", [step("model", "problem", { code: "auth_failed" })], "model")));
+    await slowWork;
+    expect(currentReadiness()).toBeNull();
+    expect(readinessPending()).toBe(true);
+  });
+
+  it("clears cached readiness on credential change and drops late responses from the previous credential", async () => {
+    Object.assign(getState(), { features: ["assistant_readiness"] });
+    const json = (r: unknown) => new Response(JSON.stringify(r), { status: 200, headers: { "Content-Type": "application/json" } });
+    const pending: Array<{ auth: string | null; resolve: (r: Response) => void }> = [];
+    vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+      if (!String(url).includes("/assistant/readiness")) return Promise.resolve(json({}));
+      return new Promise<Response>((resolve) => {
+        pending.push({ auth: new Headers(init?.headers).get("Authorization"), resolve });
+      });
+    }));
+    setToken("tok-a");
+    resetReadiness();
+
+    const first = refreshReadiness({ force: true });
+    pending[0].resolve(json(ready("setup", [step("computer", "todo", { code: "no_machine" })], "computer")));
+    await first;
+    expect(currentReadiness()?.mode).toBe("setup");
+
+    const staleProbe = refreshReadiness({ probe: true });
+    expect(pending).toHaveLength(2);
+
+    // Switching credentials immediately clears cached readiness so a non-forced refresh fetches for the new token.
+    setToken("tok-b");
+    expect(currentReadiness()).toBeNull();
+    expect(readinessPending()).toBe(true);
+
+    const second = refreshReadiness();
+    expect(pending).toHaveLength(3);
+    expect(pending[2].auth).toBe("Bearer tok-b");
+
+    pending[1].resolve(json(ready("setup", [step("model", "problem", { code: "auth_failed" })], "model")));
+    await staleProbe;
+    expect(currentReadiness()).toBeNull();
+    expect(readinessPending()).toBe(true);
+
+    pending[2].resolve(json(ready("full", [step("computer", "ok")])));
+    await second;
+    expect(currentReadiness()?.mode).toBe("full");
+  });
+
+  it("invalidates in-flight forced requests when resetReadiness is called", async () => {
+    Object.assign(getState(), { features: ["assistant_readiness"] });
+    const json = (r: Readiness) => new Response(JSON.stringify(r), { status: 200, headers: { "Content-Type": "application/json" } });
+    let resolve!: (r: Response) => void;
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((r) => (resolve = r))));
+    resetReadiness();
+
+    const stale = refreshReadiness({ force: true });
+    resetReadiness();
+    resolve(json(ready("setup", [step("computer", "todo", { code: "no_machine" })], "computer")));
+    await stale;
+
+    expect(currentReadiness()).toBeNull();
+    expect(readinessPending()).toBe(true);
   });
 });

@@ -48,8 +48,15 @@ type TaskPort interface {
 	SetupTold(setup *BriefSetup, at time.Time)
 }
 
-// TodoPort reads open progress to-dos, to-do titles and stale post-closure PR follow-ups from the core.
+// TodoPort is the module boundary of the shared to-do ledger.
 type TodoPort interface {
+	// InventoryLoaded reports whether the manager has loaded its to-dos, including an empty inventory.
+	InventoryLoaded() bool
+	Personal() PersonalTodoPort
+	WorkspaceBoard(ctx context.Context, query WorkspaceBoardQuery) (*WorkspaceBoard, error)
+	WorkspaceConfig() WorkspaceConfigPort
+	WorkspaceOrchestration() WorkspaceOrchestrationPort
+	WorkspaceGovernance() WorkspaceGovernancePort
 	OpenProgressTodos(ctx context.Context) []BriefTodoProgress
 	TodoTitle(id string) (string, bool)
 	StalePRFollowups(ctx context.Context, at time.Time, lang string) []BriefPRFollowup
@@ -60,6 +67,7 @@ type TodoPort interface {
 // InboxPort reads open follow-up Inbox signals for the model-only briefing sections.
 type InboxPort interface {
 	FollowingSignals(ctx context.Context) []BriefInboxSignal
+	SourceSyncFacts(ctx context.Context, now time.Time, lang string) []string
 }
 
 // LaterPort reads deferred questions and marks a question handled when its button is pressed.
@@ -105,8 +113,9 @@ type BriefCardPage struct {
 	Fallback string
 }
 
-// PromptPort renders briefing prompts, counts runes, formats board rows and stages, strips context tags and translates i18n keys.
+// PromptPort serves module tool prompts and renders the briefing's prompts and formatting.
 type PromptPort interface {
+	ToolPrompt(name string) (description string, schema ToolSchema)
 	RenderBriefFacts(BriefFacts) string
 	RenderNorthStarFacts(lines []string) string
 	BriefDayRunes(day *BriefDay) int
@@ -510,6 +519,7 @@ type BriefDeferredSupervision struct {
 // BriefSnapshot is what one run of a routine with facts on says, as it was when the run started.
 type BriefSnapshot struct {
 	DeferredSupervision []BriefDeferredSupervision
+	SourceSync          []string
 
 	Contributions     []RoutineContribution
 	At                time.Time

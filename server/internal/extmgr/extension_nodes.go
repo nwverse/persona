@@ -885,7 +885,7 @@ func (h *Manager) renewExtensionLeases(ctx context.Context) {
 
 // renewMachineLeases renews m's programs: known for a full lease, unknown for left (what is left of their grant).
 func (h *Manager) renewMachineLeases(ctx context.Context, m *Machine, known, unknown []string, left time.Duration, now time.Time) {
-	ctx, cancel := context.WithTimeout(ctx, extensionRenewTimeout)
+	renewCtx, cancel := context.WithTimeout(ctx, extensionRenewTimeout)
 	defer cancel()
 	renew := func(ids []string, lease time.Duration) bool {
 		if len(ids) == 0 {
@@ -895,7 +895,7 @@ func (h *Manager) renewMachineLeases(ctx context.Context, m *Machine, known, unk
 		for i, id := range ids {
 			typedIDs[i] = proto.PluginNodeExtensionID(id)
 		}
-		err := m.call(ctx, "plugin.node.renew", proto.PluginNodeRenew{IDs: typedIDs, LeaseSeconds: int(lease / time.Second)}, nil)
+		err := m.call(renewCtx, "plugin.node.renew", proto.PluginNodeRenew{IDs: typedIDs, LeaseSeconds: int(lease / time.Second)}, nil)
 		if err != nil && !nodeOutdated(err) {
 			h.logf("[%s] plugins' leases: %v", m.cfg.ID, err)
 			return false

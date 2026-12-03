@@ -107,6 +107,7 @@ final class WeeklyReviewViewer {
                 let r = try await api.weeklyReview(id)
                 review = r
                 error = nil
+                Self.takeCalls(for: r.meeting)
                 if r.state != .preparing { return }
             } catch is CancellationError {
                 return
@@ -133,12 +134,27 @@ final class WeeklyReviewViewer {
         #endif
         guard let api = api() else { return }
         do {
-            review = try await api.pickWeeklyReviewMeeting(id, pick)
+            let r = try await api.pickWeeklyReviewMeeting(id, pick)
+            review = r
+            Self.takeCalls(for: r.meeting, picked: pick.choice)
         } catch is CancellationError {
             return
         } catch {
             pickError = error.localizedDescription
             if let r = try? await api.weeklyReview(id) { review = r }
         }
+    }
+
+    /// The phone takes VoIP calls while a meeting is booked (#19127: Persona calls at its time), and lets go once the
+    /// owner chose the document alone or to skip the week. Any other answer leaves it as it is (an older review has no
+    /// meeting, and says nothing about this week's).
+    static func takeCalls(for meeting: WeeklyReviewMeeting?, picked: WeeklyReviewMeetingChoice? = nil) {
+        #if os(iOS)
+        if meeting?.state == .booked {
+            UrgentCallPush.shared.set(reviewMeeting: true)
+        } else if picked == .document || picked == .skip {
+            UrgentCallPush.shared.set(reviewMeeting: false)
+        }
+        #endif
     }
 }

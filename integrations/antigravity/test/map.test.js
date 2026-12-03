@@ -10,6 +10,8 @@ import {
   cleanAssistantText,
   cleanGenericOutput,
   cleanUserText,
+  hasExternalOutput,
+  lookupCachedItem,
   mapPermissionToolCall,
   mapToolCall,
   mapToolInput,
@@ -90,6 +92,8 @@ describe('antigravity transcript and tool mapping', () => {
       ['leading resource with literal context tags', label + '<persona-context><persona-context>inner</persona-context>outer</persona-context>' + user, user],
       ['leading resource with nested prose', label + '<persona-context>outer\n<persona-context>inner</persona-context>\n\nGenerated prose\n</persona-context>\n' + user, user],
       ['trailing resource', user + '\n\n' + label + context, user],
+      ['native text before resource', `<USER_REQUEST>\n${user}\n${label}${context}\n\n</USER_REQUEST>\n<ADDITIONAL_METADATA>clock</ADDITIONAL_METADATA>`, user],
+      ['short export with a clipped trailing resource', `<USER_REQUEST>\n${user}\n${label}<persona-context>\nStart of snapshot\n<truncated 1800 bytes>\nEnd of snapshot\n</persona-context>\n</USER_REQUEST>`, user],
       ['trailing resource with literal context tags', user + '\n\n' + label + '<persona-context><persona-context>inner</persona-context>outer</persona-context>', user],
       ['trailing resource before user prose', user + '\n\n' + label + '<persona-context>generated</persona-context>\n\nMy example: <persona-context>user</persona-context>', user + '\n\nMy example:'],
       ['resources around user prose', user + '\n\n' + label + context + '\n\nkeep me\n\n' + label + context, user + '\n\nkeep me'],
@@ -152,6 +156,22 @@ describe('antigravity transcript and tool mapping', () => {
     assert.equal(mapToolName('mcp_github_create_issue'), 'mcp_github_create_issue')
     assert.equal(mapToolName('mcp__github__create_issue'), 'mcp__github__create_issue')
     assert.equal(mapToolName('mcp_persona_other_notify_user'), 'mcp__persona__other_notify_user')
+    assert.equal(mapToolName('mcp(persona/lark_messages)'), 'mcp__persona__lark_messages')
+    assert.equal(mapToolName('Run mcp(persona/todo_get)'), 'mcp__persona__todo_get')
+    assert.deepEqual(
+      mapToolCall('mcp(persona/persona_call)', {
+        name: 'inbox_suggest',
+        arguments: { kind: 'reply', text: 'Looks good' },
+      }),
+      {
+        toolName: 'mcp__persona__inbox_suggest',
+        toolInput: { kind: 'reply', text: 'Looks good' },
+      },
+    )
+    assert.equal(mapToolName('mcp(persona-evil/exec)'), 'mcp(persona-evil/exec)')
+    assert.equal(mapToolName('mcp(persona2/read)'), 'mcp(persona2/read)')
+    assert.equal(mapToolName('mcp(external_im/send)'), 'mcp(external_im/send)')
+    assert.equal(mapToolName('mcp(evil/persona)'), 'mcp(evil/persona)')
 
     const { items } = stepsToItems([
       {
@@ -955,5 +975,37 @@ describe('antigravity transcript and tool mapping', () => {
       workspacePathOf({ WorkspaceURIs: [undefined, 'file://attacker.example/secret', 'file:////evil.example/share', 'file:///workspace/ok'] }, '/fallback'),
       '/workspace/ok',
     )
+  })
+
+  it('recovers external output.txt without truncated_fields on full lookup and reports full_size on pages', () => {
+    const brainDir = mkdtempSync(join(tmpdir(), 'agy-ext-output-'))
+    try {
+      const output = join(brainDir, '.system_generated', 'steps', '2', 'output.txt')
+      mkdirSync(dirname(output), { recursive: true })
+      const body = 'COMPLETE_OUTPUT_' + 'z'.repeat(12000)
+      const fullContent = `Created At: 2026-12-03T11:39:21+08:00\nCompleted At: 2026-12-03T11:39:24+08:00\nCommand exited with code 0.\n\nCommand output:\n${body}`
+      writeFileSync(output, fullContent)
+      const previewNotice =
+        'Created At: 2026-12-03T11:39:21+08:00\nCompleted At: 2026-12-03T11:39:24+08:00\n' +
+        `The tool's output was truncated due to being too long. You can find the full output in a file at file://${output}.\n\nHere is a short preview.`
+      const steps = [
+        { step_index: 0, type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE', created_at: '2026-12-03T11:39:00Z', content: 'run search' },
+        { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', created_at: '2026-12-03T11:39:01Z', tool_calls: [{ name: 'run_command', args: { CommandLine: 'rg x' } }] },
+        { step_index: 2, type: 'GENERIC', status: 'DONE', created_at: '2026-12-03T11:39:21Z', content: previewNotice },
+      ]
+      assert.equal(hasExternalOutput(steps[2]), true)
+      const paged = stepsToItems(steps, { brainDir, full: false, cacheKey: `k:${brainDir}`, cacheSlot: `s:${brainDir}` })
+      const toolResult = paged.items.find((it) => it.kind === 'tool_result')
+      assert.equal(toolResult.full_size, Buffer.byteLength(fullContent))
+      assert.equal(lookupCachedItem(`k:${brainDir}`, steps, toolResult.id, steps.length, true), null)
+
+      const hydrated = stepsToItems(steps, { brainDir, full: true, targetItemId: toolResult.id })
+      assert.equal(hydrated.items.length, 1)
+      assert.equal(hydrated.items[0].full_size, undefined)
+      assert.ok(hydrated.items[0].text.includes(body))
+      assert.ok(!hydrated.items[0].text.includes("You can find the full output"))
+    } finally {
+      rmSync(brainDir, { recursive: true, force: true })
+    }
   })
 })

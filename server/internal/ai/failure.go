@@ -53,6 +53,75 @@ func LogReason(err error) string {
 	return text
 }
 
+const gatewayErrorMessageMaxRunes = 120
+
+var (
+	gatewayBearerSecret = lazyre.New(`(?i)\bbearer\s+\S+`)
+	gatewayKeySecret    = lazyre.New(`(?i)\b(x-api-key|api[_-]?key|authorization)\s*([:=])\s*\S+`)
+	gatewaySKSecret     = lazyre.New(`\bsk-[A-Za-z0-9._-]{6,}`)
+	gatewayURLSecret    = lazyre.New(`://[^/\s:@]+:[^/\s@]+@`)
+)
+
+// GatewayErrorMessage returns a sanitized, single-line summary (at most 120 runes) of the structured JSON
+// error.message field from a failed HTTP answer. Non-JSON response bodies and errors without a structured
+// JSON envelope return "" so raw provider bodies never leak (#18514). API keys and custom header values are
+// already redacted in newHTTPError/redactError; common credential patterns are additionally scrubbed here.
+func GatewayErrorMessage(err error) string {
+	if err == nil {
+		return ""
+	}
+	var h *httpError
+	if !errors.As(err, &h) || !h.envelope {
+		return ""
+	}
+	msg := sanitizeGatewayMessage(h.message)
+	if msg == "" {
+		return ""
+	}
+	if r := []rune(msg); len(r) > gatewayErrorMessageMaxRunes {
+		return string(r[:gatewayErrorMessageMaxRunes-1]) + "…"
+	}
+	return msg
+}
+
+func sanitizeGatewayMessage(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			b.WriteByte(' ')
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	s := strings.Join(strings.Fields(b.String()), " ")
+	if s == "" {
+		return ""
+	}
+	s = gatewayBearerSecret.ReplaceAllString(s, "Bearer ***")
+	s = gatewayKeySecret.ReplaceAllString(s, "$1$2***")
+	s = gatewaySKSecret.ReplaceAllString(s, "***")
+	s = gatewayURLSecret.ReplaceAllString(s, "://***@")
+	return strings.TrimSpace(s)
+}
+
+// HTTPStatus is the HTTP status of the gateway answer err failed on: a failed HTTP answer, or a Messages error event
+// after a 200 that carries one. 0 when err holds neither (a deadline, a dropped connection, a reply's own problem).
+func HTTPStatus(err error) int {
+	var h *httpError
+	if errors.As(err, &h) {
+		return h.status
+	}
+	var f *streamFailure
+	if errors.As(err, &f) {
+		return f.status
+	}
+	return 0
+}
+
 // errorIdentifier is s when it reads as a machine identifier (ASCII letters, digits, '_', '.' or '-', at most 64
 // characters), else "": a gateway may put free text in its error code.
 func errorIdentifier(s string) string {

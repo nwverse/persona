@@ -69,8 +69,9 @@ type NodeSession struct {
 	// Guest and GuestKind: a guest conversation's tools and kind (node/assistant_guest.go), kept with the model: every
 	// process it runs in, a resume after the node started again too, has only those, and a meeting's room none of
 	// the owner's Claude Code setup.
-	Guest     []string `json:"guest,omitempty"`
-	GuestKind string   `json:"guest_kind,omitempty"`
+	Guest       []string `json:"guest,omitempty"`
+	GuestKind   string   `json:"guest_kind,omitempty"`
+	GuestRoomID string   `json:"guest_room_id,omitempty"`
 	// PendingSwitch: a switch to another launcher waiting for the next message (node/launcher_switch.go), opaque here
 	// like UltracodeProcess, kept with the model so a node restart neither loses it nor carries it out by itself.
 	PendingSwitch json.RawMessage `json:"pending_switch,omitempty"`
@@ -86,6 +87,8 @@ type NodeSession struct {
 	ModelRecovery json.RawMessage `json:"model_recovery,omitempty"`
 	// IdleCompaction is the main chat's user-idle clock, actual context and attempt latch, owned by the node.
 	IdleCompaction json.RawMessage `json:"idle_compaction,omitempty"`
+	// AutomaticCompacts is node-owned request/boundary provenance, opaque across state.put and state.load.
+	AutomaticCompacts json.RawMessage `json:"automatic_compacts,omitempty"`
 	// AgyIdleUncompactable marks an Antigravity session whose idle auto-compaction hit a permanent unreadable/missing
 	// session error, owned by the node so restarts do not re-trigger fruitless compactions until activity or reset.
 	AgyIdleUncompactable json.RawMessage `json:"agy_idle_uncompactable,omitempty"`
@@ -112,6 +115,8 @@ type NodeSession struct {
 	RemoteAgent bool `json:"remote_agent,omitempty"`
 	// RuntimeAssistant records a node-owned assistant conversation even when its working directory is a project.
 	RuntimeAssistant bool `json:"runtime_assistant,omitempty"`
+	// SegmentOperation is the immutable receipt for the operation that allocated this empty segment.
+	SegmentOperation string `json:"segment_operation,omitempty"`
 	// SegmentInputs holds bounded accepted logical client_msg_id receipts for assistant.segment.input reconciliation.
 	SegmentInputs []string `json:"segment_inputs,omitempty"`
 }
@@ -169,7 +174,8 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 			'segment_inputs', $39::jsonb, 'orca_terminal', $40::jsonb, 'runtime_assistant', $41::boolean,
 			'agy_idle_uncompactable', $42::jsonb, 'external_resume', $43::boolean, 'launch_transcript', $44::text,
 			'app_mode_at', $45::bigint, 'agy_idle_compacted', $46::jsonb, 'is_subagent', $47::boolean,
-			'parent_session_id', $48::text, 'parent_machine_id', $49::text, 'subagent_origin', $50::text), now() FROM saved
+			'parent_session_id', $48::text, 'parent_machine_id', $49::text, 'subagent_origin', $50::text,
+			'guest_room_id', $51::text, 'segment_operation', $52::text, 'automatic_compacts', $53::jsonb), now() FROM saved
 		ON CONFLICT (key) DO UPDATE SET value = (CASE
 			WHEN COALESCE((settings.value->>'stop_cause_at')::bigint, 0) > $26
 				OR (COALESCE((settings.value->>'stop_cause_at')::bigint, 0) = $26
@@ -178,6 +184,7 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 				'stop_cause_at', settings.value->'stop_cause_at')
 			ELSE EXCLUDED.value END)
 			-- ran_at only moves forward; an older node omitting a role cannot clear it.
+			-- automatic_compacts preserves an older node's omission, but accepts explicit JSON null or [].
 			|| jsonb_build_object('ran_at', GREATEST(COALESCE((settings.value->>'ran_at')::bigint, 0), $36::bigint),
 				'started_at_unknown', CASE WHEN $6::timestamptz IS NULL
 					THEN COALESCE(settings.value->'started_at_unknown', 'false'::jsonb) ELSE 'false'::jsonb END,
@@ -188,7 +195,9 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 				'is_subagent', COALESCE((settings.value->>'is_subagent')::boolean, false) OR $47::boolean,
 				'parent_session_id', COALESCE(NULLIF(settings.value->>'parent_session_id', ''), $48::text),
 				'parent_machine_id', COALESCE(NULLIF(settings.value->>'parent_machine_id', ''), $49::text),
-				'subagent_origin', COALESCE(NULLIF(settings.value->>'subagent_origin', ''), $50::text))
+				'subagent_origin', COALESCE(NULLIF(settings.value->>'subagent_origin', ''), $50::text),
+				'segment_operation', COALESCE(NULLIF(settings.value->>'segment_operation', ''), $52::text),
+				'automatic_compacts', COALESCE($53::jsonb, settings.value->'automatic_compacts'))
 			-- start_op_id is immutable once recorded: a later update carrying "" keeps the original op id.
 			|| CASE WHEN COALESCE(settings.value->>'start_op_id', '') <> '' AND $37::text = ''
 				THEN jsonb_build_object('start_op_id', settings.value->'start_op_id')
@@ -223,7 +232,7 @@ func (d *DB) PutNodeSession(ctx context.Context, machine, id string, s NodeSessi
 		modelRecovery, s.FollowsSetting, string(s.StopCause), s.StopCauseAt, s.AwaitingFirstMessage, jsonOrNil(s.IdleCompaction), s.Origin, s.OriginKnown,
 		s.EngineRuntime, jsonOrNil(s.ModelSource), s.DesktopPendingModel, s.DesktopPendingEffort, s.AppModeExplicit, s.RanAt, s.StartOpID, s.RemoteAgent,
 		jsonOrNil(segmentInputs), jsonOrNil(s.OrcaTerminal), s.RuntimeAssistant, jsonOrNil(s.AgyIdleUncompactable), s.ExternalResume, s.LaunchTranscript, s.AppModeAt,
-		jsonOrNil(s.AgyIdleCompacted), s.IsSubagent, s.ParentSessionID, s.ParentMachineID, s.SubagentOrigin)
+		jsonOrNil(s.AgyIdleCompacted), s.IsSubagent, s.ParentSessionID, s.ParentMachineID, s.SubagentOrigin, s.GuestRoomID, s.SegmentOperation, s.AutomaticCompacts)
 	return err
 }
 
@@ -260,11 +269,13 @@ type nodeModel struct {
 	LaunchTranscript     string          `json:"launch_transcript"`
 	Guest                []string        `json:"guest"`
 	GuestKind            string          `json:"guest_kind"`
+	GuestRoomID          string          `json:"guest_room_id"`
 	PendingSwitch        json.RawMessage `json:"pending_switch"`
 	EngineHistory        json.RawMessage `json:"engine_history"`
 	PendingHandoff       json.RawMessage `json:"pending_handoff"`
 	ModelRecovery        json.RawMessage `json:"model_recovery"`
 	IdleCompaction       json.RawMessage `json:"idle_compaction"`
+	AutomaticCompacts    json.RawMessage `json:"automatic_compacts"`
 	AgyIdleUncompactable json.RawMessage `json:"agy_idle_uncompactable"`
 	AgyIdleCompacted     json.RawMessage `json:"agy_idle_compacted"`
 	IsSubagent           bool            `json:"is_subagent"`
@@ -284,6 +295,7 @@ type nodeModel struct {
 	StartOpID        string          `json:"start_op_id"`
 	RemoteAgent      bool            `json:"remote_agent"`
 	RuntimeAssistant bool            `json:"runtime_assistant"`
+	SegmentOperation string          `json:"segment_operation"`
 	SegmentInputs    []string        `json:"segment_inputs"`
 	OrcaTerminal     json.RawMessage `json:"orca_terminal"`
 }
@@ -320,12 +332,13 @@ func (d *DB) NodeSessions(ctx context.Context, machine string) (map[string]NodeS
 		s.ExternalResume = m.ExternalResume
 		s.LaunchTranscript = m.LaunchTranscript
 		s.ModelSource = jsonOrNil(m.ModelSource)
-		s.Guest, s.GuestKind = m.Guest, m.GuestKind
+		s.Guest, s.GuestKind, s.GuestRoomID = m.Guest, m.GuestKind, m.GuestRoomID
 		s.ConfigDir = m.ConfigDir
 		s.UltracodeProcess, s.PendingSwitch, s.EngineHistory = jsonOrNil(m.UltracodeProcess), jsonOrNil(m.PendingSwitch), jsonOrNil(m.EngineHistory)
 		s.PendingHandoff = jsonOrNil(m.PendingHandoff)
 		s.ModelRecovery = jsonOrNil(m.ModelRecovery)
 		s.IdleCompaction = jsonOrNil(m.IdleCompaction)
+		s.AutomaticCompacts = jsonOrNil(m.AutomaticCompacts)
 		s.AgyIdleUncompactable = jsonOrNil(m.AgyIdleUncompactable)
 		s.AgyIdleCompacted = jsonOrNil(m.AgyIdleCompacted)
 		s.IsSubagent = m.IsSubagent
@@ -338,6 +351,7 @@ func (d *DB) NodeSessions(ctx context.Context, machine string) (map[string]NodeS
 		s.StartOpID = m.StartOpID
 		s.RemoteAgent = m.RemoteAgent
 		s.RuntimeAssistant = m.RuntimeAssistant
+		s.SegmentOperation = m.SegmentOperation
 		s.SegmentInputs = m.SegmentInputs
 		s.OrcaTerminal = jsonOrNil(m.OrcaTerminal)
 		s.StopCause, s.StopCauseAt = m.StopCause, m.StopCauseAt

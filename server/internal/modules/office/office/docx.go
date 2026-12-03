@@ -35,6 +35,9 @@ func Docx(src []byte, dir, title string) ([]byte, error) {
 	for _, b := range blocks {
 		body.WriteString(d.block(b))
 	}
+	if body.Len() == 0 {
+		return nil, errEmpty
+	}
 	doc := xmlHead + `<w:document ` + docxNS + `><w:body>` + body.String() +
 		`<w:sectPr><w:pgSz w:w="11906" w:h="16838"/>` +
 		`<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="708" w:footer="708" w:gutter="0"/></w:sectPr>` +
@@ -59,10 +62,15 @@ func Docx(src []byte, dir, title string) ([]byte, error) {
 	return pack(parts)
 }
 
+type orderedList struct {
+	level int
+	start int
+}
+
 type docxWriter struct {
 	rels      rels
 	media     []*picture
-	ordered   []int // the first number of each numbered list, by its num id - 2
+	ordered   []orderedList // the nesting level and first number of each numbered list, by its num id - 2
 	numOf     map[int]int
 	pageBreak bool // the next paragraph starts a page (---)
 }
@@ -81,6 +89,9 @@ func (d *docxWriter) block(b block) string {
 	case bQuote:
 		return d.para("Quote", "", b.runs)
 	case bCode:
+		if len(b.lines) == 0 {
+			return d.para("Code", "", nil)
+		}
 		var out strings.Builder
 		for _, l := range b.lines {
 			out.WriteString(d.para("Code", "", []run{{text: l}}))
@@ -109,7 +120,7 @@ func (d *docxWriter) num(b block) int {
 	if n, ok := d.numOf[b.list]; ok {
 		return n
 	}
-	d.ordered = append(d.ordered, max(b.start, 1))
+	d.ordered = append(d.ordered, orderedList{level: min(b.level, 8), start: max(b.start, 1)})
 	d.numOf[b.list] = len(d.ordered) + 1
 	return d.numOf[b.list]
 }
@@ -284,13 +295,13 @@ func (d *docxWriter) numbering() string {
 	}
 	b.WriteString(`</w:abstractNum>`)
 	// A numbered list each, starting at its own first number (a startOverride is lost on some viewers).
-	for n, start := range d.ordered {
+	for n, ol := range d.ordered {
 		fmt.Fprintf(&b, `<w:abstractNum w:abstractNumId="%d"><w:multiLevelType w:val="hybridMultilevel"/>`, n+1)
 		for i := range 9 {
 			fmtName := []string{"decimal", "lowerLetter", "lowerRoman"}[i%3]
 			first := 1
-			if i == 0 {
-				first = start
+			if i == ol.level {
+				first = ol.start
 			}
 			fmt.Fprintf(&b, `<w:lvl w:ilvl="%d"><w:start w:val="%d"/><w:numFmt w:val="%s"/><w:lvlText w:val="%%%d."/><w:lvlJc w:val="left"/>`+
 				`<w:pPr><w:ind w:left="%d" w:hanging="360"/></w:pPr></w:lvl>`, i, first, fmtName, i+1, 720*(i+1))

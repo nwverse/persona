@@ -2,17 +2,19 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { t } from "../../i18n";
+import { initI18n, t } from "../../i18n";
 import enLocale from "../../i18n/locales/en/assistant-tasks.json";
 import jaLocale from "../../i18n/locales/ja/assistant-tasks.json";
 import zhHansLocale from "../../i18n/locales/zh-Hans/assistant-tasks.json";
-import type { AssistantEntries } from "../../lib/assistant-entries";
+import { assistantEntries, type AssistantEntries } from "../../lib/assistant-entries";
 import { RUNNING_TRAY_MODE_KEY } from "../../lib/assistant-overview";
 import * as handoff from "../../lib/handoff";
-import { refreshTodos, reset, upsertSession } from "../../lib/store";
+import { putTodo, refreshTodos, reset, upsertSession } from "../../lib/store";
 import type { Todo } from "../../lib/todos";
 import type { Session } from "../../lib/types";
 import { AssistantTrayContents } from "./AssistantTrayContents";
+import { RunningModeToggle } from "./RunningOverview";
+import { taskMeterLabel } from "./TaskRows";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -83,6 +85,65 @@ describe("AssistantTrayContents Overview / Details toggle", () => {
     });
   }
 
+  it("folds personal to-dos and renders a parent row with its live child and subtask meter in Details", async () => {
+    const at = new Date().toISOString();
+    const parent = makeTodo({ id: "parent", title: "Plan a trip", created_at: at, updated_at: at });
+    const completed = makeTodo({ id: "completed", title: "Pick dates", part_of: parent.id, done_at: at, created_at: at, updated_at: at });
+    const child = makeTodo({ id: "child", title: "Compare routes", part_of: parent.id, created_at: at, updated_at: at,
+      agents: [{ machine_id: "m1", session_id: "worker", linked_at: at }] });
+    const personal = makeTodo({ id: "personal", title: "Buy groceries", created_at: at, updated_at: at });
+    const raised = makeSession({ machine_id: "m1", session_id: "worker", updated_at: at, plan: { done: 1, total: 6, current: "Check rail schedules" } });
+    const todos = [parent, completed, child, personal];
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ todos })));
+    await refreshTodos();
+    upsertSession(raised);
+    await renderRunningTray(assistantEntries({ conversation: "main", main: "main", todos, sessions: [raised], interactions: [], plans: {}, feed: [] }));
+
+    const row = (id: string) => host.querySelector(`[data-task-slot='task:${id}']`);
+    const meter = (id: string) => row(id)?.querySelector("[role=progressbar]");
+    const parentLabel = t("assistant-tasks.progress_subtasks", { value: 1, total: 2 });
+    expect(meter("parent")?.getAttribute("aria-valuetext")).toBe(parentLabel);
+    expect(meter("parent")?.getAttribute("aria-valuenow")).toBe("1");
+    expect(meter("parent")?.getAttribute("aria-valuemax")).toBe("2");
+    expect(row("parent")?.textContent).toContain(parentLabel);
+    expect(row("parent")?.textContent).toContain(t("assistant-tasks.overview_active_step", { title: child.title }));
+    expect(meter("child")?.getAttribute("aria-valuetext")).toBe(t("assistant-tasks.progress_steps", { value: 1, total: 6 }));
+
+    const footer = () => host.querySelector<HTMLButtonElement>("[data-running-not-started] button")!;
+    expect(row("personal")).toBeNull();
+    expect(footer().getAttribute("aria-expanded")).toBe("false");
+    expect(footer().textContent).toBe(t("assistant-tasks.tray_not_started", { count: 1 }));
+    act(() => footer().click());
+    expect(row("personal")?.textContent).toContain(personal.title);
+
+    await act(async () => putTodo({ ...parent, supervision: { supervisor: "main", progress: { kind: "progress", step: 2, steps: 4, text: "Reviewing options" } } }));
+    expect(meter("parent")?.getAttribute("aria-valuetext")).toBe(t("assistant-tasks.progress_steps", { value: 2, total: 4 }));
+    expect(row("parent")?.textContent).not.toContain(child.title);
+
+    act(() => host.querySelector<HTMLButtonElement>("[data-running-view=overview]")!.click());
+    expect(host.querySelector("[data-overview-summary]")?.textContent).toBe(t("assistant-tasks.overview_summary_active", { count: 1 }));
+    expect(footer().getAttribute("aria-expanded")).toBe("false");
+    expect(row("personal")).toBeNull();
+  });
+
+  it.each([
+    { lang: "en", steps: "Step 1/6", children: "Subtasks 6/8", hints: ["See tasks grouped by status.", "See each task and its live progress."] },
+    { lang: "zh-Hans", steps: "步骤 1/6", children: "子任务 6/8", hints: ["按状态分组查看待办。", "逐条查看待办和实时进度。"] },
+    { lang: "ja", steps: "ステップ 1/6", children: "サブタスク 6/8", hints: ["タスクを状態ごとに表示します。", "タスクごとの進捗をリアルタイムで表示します。"] },
+  ] as const)("uses distinct progress labels and accessible view hints in $lang", async ({ lang, steps, children, hints }) => {
+    await initI18n(lang);
+    try {
+      expect(taskMeterLabel("steps", 1, 6)).toBe(steps);
+      expect(taskMeterLabel("children", 6, 8)).toBe(children);
+      act(() => root.render(<RunningModeToggle mode="details" onChange={() => {}} />));
+      const options = [...host.querySelectorAll("[role=radio]")];
+      expect(options.map((option) => option.getAttribute("aria-description"))).toEqual(hints);
+      expect(options.map((option) => option.getAttribute("title"))).toEqual(hints);
+    } finally {
+      await initI18n("zh-Hans");
+    }
+  });
+
   it("defaults to Details, switches to Overview with localStorage persistence, expands steps, and opens Agent/Task directly", async () => {
     const openAgentSpy = vi.spyOn(handoff, "openAgent").mockImplementation(() => {});
     const openTaskSpy = vi.spyOn(handoff, "openTask").mockImplementation(() => {});
@@ -118,6 +179,7 @@ describe("AssistantTrayContents Overview / Details toggle", () => {
     const entries: AssistantEntries = {
       needsYou: [],
       verify: [],
+      runningCount: 3,
       running: [
         {
           kind: "task",
@@ -163,7 +225,7 @@ describe("AssistantTrayContents Overview / Details toggle", () => {
 
     // Top-level group shows real progress 1/2 and summary.
     const groupRow = host.querySelector("[data-overview-group=goal-1]")!;
-    expect(groupRow.querySelector("[data-overview-progress-text]")?.textContent).toBe("1/2");
+    expect(groupRow.querySelector("[data-overview-progress-text]")?.textContent).toBe(t("assistant-tasks.progress_subtasks", { value: 1, total: 2 }));
     expect(groupRow.querySelector("[data-overview-group-summary]")?.textContent).toBe("Adding toggle switch");
 
     // Expand group steps and verify direct Agent & Task navigation.
@@ -214,7 +276,7 @@ describe("AssistantTrayContents Overview / Details toggle", () => {
     upsertSession(makeSession({ machine_id: "m1", session_id: "s-e" }));
     upsertSession(makeSession({ machine_id: "m1", session_id: "s-o" }));
     const row = (todo: Todo) => ({ kind: "task" as const, key: `task:${todo.id}`, card: { id: `task:${todo.id}`, todo_id: todo.id, state: "working" as const, at: todo.updated_at, updated_at: todo.updated_at }, todo, status: "working" as const, countsOpen: true });
-    await renderRunningTray({ needsYou: [], verify: [], running: [row(elsewhere), row(own)], shelved: [], parked: [], review: [], finished: [] });
+    await renderRunningTray({ needsYou: [], verify: [], running: [row(elsewhere), row(own)], runningCount: 2, shelved: [], parked: [], review: [], finished: [] });
     const group = host.querySelector("[data-overview-group=elsewhere-1]")!;
     const [inline, narrow] = [...group.querySelectorAll<HTMLElement>("[data-task-source]")];
     expect(inline.textContent).toBe(t("assistant-tasks.source_from", { name: t("assistant-tasks.needs_group_another") }));
@@ -245,6 +307,11 @@ describe("AssistantTrayContents Overview / Details toggle", () => {
       "overview_summary_queued_one",
       "overview_summary_queued_other",
       "overview_queued_group",
+      "overview_plan_status_done",
+      "overview_plan_status_in_progress",
+      "overview_plan_status_pending",
+      "overview_plan_status_skipped",
+      "overview_plan_status_failed",
     ] as const;
 
     for (const key of requiredKeys) {
@@ -294,6 +361,7 @@ describe("AssistantTrayContents Overview / Details toggle", () => {
     const entries: AssistantEntries = {
       needsYou: [],
       verify: [],
+      runningCount: 3,
       running: [
         {
           kind: "task",
@@ -374,6 +442,7 @@ describe("AssistantTrayContents Overview / Details toggle", () => {
     const entries: AssistantEntries = {
       needsYou: [],
       verify: [],
+      runningCount: 1,
       running: [
         {
           kind: "task",
@@ -399,5 +468,163 @@ describe("AssistantTrayContents Overview / Details toggle", () => {
     expect(group.querySelector("[data-overview-queued-badge]")?.textContent).toBe(queuedLabel);
     expect(group.querySelector("[data-overview-group-summary]")).toBeNull();
     expect((group.textContent ?? "").split(queuedLabel).length - 1).toBe(1);
+  });
+
+  it("expands bound active Agent plan.items for single tasks, prioritizes part_of children, and omits empty chevron on legacy nodes", async () => {
+    localStorage.setItem(RUNNING_TRAY_MODE_KEY, "overview");
+    const openAgentSpy = vi.spyOn(handoff, "openAgent").mockImplementation(() => {});
+    const openTaskSpy = vi.spyOn(handoff, "openTask").mockImplementation(() => {});
+
+    const parentGoal = makeTodo({
+      id: "parent-with-kids",
+      title: "Multi-step release",
+      kind: "concern",
+      agents: [{ machine_id: "m1", session_id: "s-parent", linked_at: "2026-11-29T01:00:00Z" }],
+    });
+    const childTodo = makeTodo({
+      id: "kid-1",
+      title: "Build release binary",
+      part_of: "parent-with-kids",
+      agents: [{ machine_id: "m1", session_id: "s-kid", linked_at: "2026-11-29T01:01:00Z" }],
+    });
+    const soloWithItems = makeTodo({
+      id: "solo-plan-items",
+      title: "Extend PlanInfo contract",
+      agents: [{ machine_id: "m1", session_id: "s-solo-items", linked_at: "2026-11-29T01:00:00Z" }],
+    });
+    const soloLegacyNode = makeTodo({
+      id: "solo-legacy-node",
+      title: "Old node task",
+      agents: [{ machine_id: "m1", session_id: "s-solo-legacy", linked_at: "2026-11-29T01:00:00Z" }],
+    });
+
+    const parentSession = makeSession({
+      machine_id: "m1",
+      session_id: "s-parent",
+      state: "working",
+      plan: {
+        done: 1,
+        total: 2,
+        current: "Parent internal step",
+        items: [{ text: "Parent internal step", status: "in_progress" }],
+      },
+    });
+    const kidSession = makeSession({ machine_id: "m1", session_id: "s-kid", state: "working" });
+    const soloItemsSession = makeSession({
+      machine_id: "m1",
+      session_id: "s-solo-items",
+      state: "working",
+      plan: {
+        done: 1,
+        total: 5,
+        current: "Update RunningOverview",
+        at: "2026-11-29T01:05:00Z",
+        items: [
+          { text: "Update proto.PlanInfo", status: "done" },
+          { text: "Update RunningOverview", status: "in_progress" },
+          { text: "Optional migration", status: "skipped" },
+          { text: "Legacy smoke probe", status: "failed" },
+          { text: "Open upstream PR", status: "pending" },
+        ],
+      },
+    });
+    const soloLegacySession = makeSession({
+      machine_id: "m1",
+      session_id: "s-solo-legacy",
+      state: "working",
+      plan: { done: 2, total: 5, current: "Running legacy worker", at: "2026-11-29T01:05:00Z" },
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(JSON.stringify({ todos: [parentGoal, childTodo, soloWithItems, soloLegacyNode] }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          }),
+      ),
+    );
+    await refreshTodos();
+    upsertSession(parentSession);
+    upsertSession(kidSession);
+    upsertSession(soloItemsSession);
+    upsertSession(soloLegacySession);
+
+    const taskRow = (todo: Todo) => ({
+      kind: "task" as const,
+      key: `task:${todo.id}`,
+      card: { id: `task:${todo.id}`, todo_id: todo.id, state: "working" as const, at: todo.updated_at, updated_at: todo.updated_at },
+      todo,
+      status: "working" as const,
+      countsOpen: true,
+    });
+
+    await renderRunningTray({
+      needsYou: [],
+      verify: [],
+      running: [taskRow(childTodo), taskRow(soloWithItems), taskRow(soloLegacyNode)],
+      runningCount: 3,
+      shelved: [],
+      parked: [],
+      review: [],
+      finished: [],
+    });
+
+    // 1. Task with part_of children keeps prioritizing child todos over root plan.items.
+    const parentToggle = host.querySelector<HTMLButtonElement>("[data-overview-group-toggle='parent-with-kids']")!;
+    expect(parentToggle.getAttribute("aria-expanded")).toBe("false");
+    act(() => parentToggle.click());
+    const parentSteps = host.querySelector("[data-overview-steps='parent-with-kids']")!;
+    expect(parentSteps.getAttribute("data-overview-steps-source")).toBe("children");
+    expect(parentSteps.querySelectorAll("[data-overview-step]")).toHaveLength(1);
+    expect(parentSteps.querySelectorAll("[data-overview-plan-step]")).toHaveLength(0);
+
+    // 2. Single task without part_of children expands live plan.items checklist with all 5 statuses and collapses cleanly.
+    const soloGroup = host.querySelector("[data-overview-group='solo-plan-items']")!;
+    expect(soloGroup.querySelector("[data-overview-progress-text]")?.textContent).toBe(t("assistant-tasks.progress_steps", { value: 1, total: 5 }));
+    expect(soloGroup.querySelector("[data-overview-group-summary]")?.textContent).toBe("Update RunningOverview");
+    const soloToggle = soloGroup.querySelector<HTMLButtonElement>("[data-overview-group-toggle='solo-plan-items']")!;
+    expect(soloToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(soloGroup.querySelector("[data-overview-steps='solo-plan-items']")).toBeNull();
+
+    act(() => soloToggle.click());
+    expect(soloToggle.getAttribute("aria-expanded")).toBe("true");
+    const planStepsBox = soloGroup.querySelector("[data-overview-steps='solo-plan-items']")!;
+    expect(planStepsBox.getAttribute("data-overview-steps-source")).toBe("plan");
+    const rendered = [...planStepsBox.querySelectorAll<HTMLElement>("[data-overview-plan-step]")];
+    expect(rendered.map((el) => el.getAttribute("data-overview-plan-step-status"))).toEqual([
+      "done",
+      "in_progress",
+      "skipped",
+      "failed",
+      "pending",
+    ]);
+    expect(rendered[0].textContent).toContain("Update proto.PlanInfo");
+    expect(rendered[1].textContent).toContain("Update RunningOverview");
+    expect(rendered[2].querySelector("[data-overview-plan-step-badge='skipped']")?.textContent).toBe(t("assistant-tasks.overview_plan_status_skipped"));
+    expect(rendered[3].querySelector("[data-overview-plan-step-badge='failed']")?.textContent).toBe(t("assistant-tasks.overview_plan_status_failed"));
+    expect(rendered[4].textContent).toContain("Open upstream PR");
+
+    act(() => planStepsBox.querySelector<HTMLButtonElement>("[data-overview-open-task='solo-plan-items']")!.click());
+    expect(openTaskSpy).toHaveBeenCalledWith("solo-plan-items");
+    act(() => planStepsBox.querySelector<HTMLButtonElement>("[data-overview-open-agent='m1/s-solo-items']")!.click());
+    expect(openAgentSpy).toHaveBeenCalledWith("m1", "s-solo-items");
+
+    // Collapse single-task checklist.
+    act(() => soloToggle.click());
+    expect(soloToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(soloGroup.querySelector("[data-overview-steps='solo-plan-items']")).toBeNull();
+
+    // 3. Older node without plan.items keeps progress/summary without rendering an empty expand toggle.
+    const legacyGroup = host.querySelector("[data-overview-group='solo-legacy-node']")!;
+    expect(legacyGroup.querySelector("[data-overview-progress-text]")?.textContent).toBe(t("assistant-tasks.progress_steps", { value: 2, total: 5 }));
+    expect(legacyGroup.querySelector("[data-overview-group-summary]")?.textContent).toBe("Running legacy worker");
+    expect(legacyGroup.querySelector("[data-overview-group-toggle]")).toBeNull();
+    expect(legacyGroup.querySelector("[aria-expanded]")).toBeNull();
+    act(() => legacyGroup.querySelector<HTMLButtonElement>("[data-overview-open-task='solo-legacy-node']")!.click());
+    expect(openTaskSpy).toHaveBeenCalledWith("solo-legacy-node");
+    act(() => legacyGroup.querySelector<HTMLButtonElement>("[data-overview-open-agent='m1/s-solo-legacy']")!.click());
+    expect(openAgentSpy).toHaveBeenCalledWith("m1", "s-solo-legacy");
   });
 });

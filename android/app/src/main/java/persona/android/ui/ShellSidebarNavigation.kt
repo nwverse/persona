@@ -7,7 +7,7 @@ import persona.core.contracts.api.SidebarPageGroup
 import persona.core.designsystem.NavItem
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.contracts.api.canonicalSidebarPageKey
-import persona.core.domain.navigation.SIDEBAR_LOCKED_PAGE
+import persona.core.domain.navigation.SIDEBAR_SETTINGS_PAGE
 import persona.feature.settings.ExtensionSlots
 import persona.feature.settings.SettingsServices
 import persona.feature.settings.SidebarOrganizerPage
@@ -17,11 +17,15 @@ internal fun rememberShellSettingsServices(
     shellServices: SettingsServices,
     extensionSlots: ExtensionSlots?,
     session: ShellSession,
-): SettingsServices = remember(shellServices, extensionSlots, session.preferences, session.sidebarNavigation) {
+): SettingsServices = remember(
+    shellServices, extensionSlots, session.preferences, session.sidebarNavigation, session.assistant, session.assistantManagement,
+) {
     shellServices.copy(
         extensionSlots = extensionSlots,
         agentsDisplay = session.preferences,
         sidebarNavigation = session.sidebarNavigation,
+        assistant = session.assistant.takeUnless { shellServices.demo },
+        assistantManagement = session.assistantManagement.takeUnless { shellServices.demo },
     )
 }
 
@@ -30,7 +34,7 @@ internal fun SettingsServices.withSidebarOrganizerPages(pages: List<SidebarOrgan
 
 /**
  * Builds the sidebar page list shown in Settings › Organize sidebar, mirroring the sidebar's own destinations
- * using canonical `/api/v1/navigation` page keys and locking Settings in the default Pages group.
+ * using canonical `/api/v1/navigation` page keys, matching Web's single source of truth.
  */
 @Composable
 internal fun shellSidebarOrganizerPages(
@@ -40,6 +44,11 @@ internal fun shellSidebarOrganizerPages(
     showKnowledge: Boolean,
     showHealth: Boolean,
 ): List<SidebarOrganizerPage> = buildList {
+    add(SidebarOrganizerPage(
+        key = "home",
+        label = stringResource(persona.feature.assistant.R.string.assistant_overview_title),
+        icon = PersonaIcons.home,
+    ))
     add(SidebarOrganizerPage(
         key = "inbox",
         label = stringResource(persona.feature.assistant.R.string.assistant_origin_inbox),
@@ -85,9 +94,8 @@ internal fun shellSidebarOrganizerPages(
         ))
     }
     add(SidebarOrganizerPage(
-        key = SIDEBAR_LOCKED_PAGE,
+        key = SIDEBAR_SETTINGS_PAGE,
         label = stringResource(persona.feature.settings.R.string.settings_title),
         icon = PersonaIcons.settings,
-        locked = true,
     ))
 }

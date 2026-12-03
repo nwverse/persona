@@ -3,14 +3,14 @@
 // docks neatly inside the bottom of that pane (directly above the composer) with a jump-to-source action; on
 // narrow/touch viewports (~390px or coarse pointer) it docks above the visual viewport / soft keyboard. Enter or ✓
 // saves (empty note allowed), Esc cancels, and editing an existing pin offers an in-place delete button.
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type RefObject, type SyntheticEvent } from "react";
 import { createPortal } from "react-dom";
 import { base64File } from "../../lib/attachments";
 import { MAX_COMMENT_CHARS } from "../../lib/comments";
 import type { CommentImage } from "../../lib/drafts";
 import { useComposition } from "../../lib/ime";
 import { enterSends, hasFinePointer, NO_HOVER, PHONE, useMedia } from "../../lib/viewport";
-import { cx, EASE, IconButton } from "../../ui/atoms";
+import { Button, copyText, cx, EASE, IconButton } from "../../ui/atoms";
 import { AttachmentTray } from "../../ui/AttachmentTray";
 import { Icon } from "../../ui/icons";
 import { NumberDot } from "./CommentCard";
@@ -83,18 +83,31 @@ export interface CommentBarProps {
   captureEscape?: boolean;
   /** Optional single-key shortcut badge (e.g. "C") shown while the bar is dormant/unfocused so users know how to focus it. */
   shortcutHint?: string;
+  /** Exact text to copy from a text selection. Omitted for line picks and existing comments. */
+  selectionText?: string;
+  /** An available translation of this selection. Defer the request until invoked and abandon it if the preview closes. */
+  onTranslateSelection?: (active: () => boolean) => Promise<string | undefined>;
   /** Optional portal target; defaults to `document.body`. */
   portal?: Element | null;
 }
 
 const BAR_MAX_W = 340;
+const SELECTION_BAR_MAX_W = 392;
 const DOCK_MAX_W = 680;
 const FALLBACK_DOCK_MAX_W = 520;
 const EDGE = 8;
 const GAP = 8;
+const selectionButtonClass = "[@media(pointer:coarse)]:size-11!";
 
 type ActiveBar = { id: symbol; yieldControl: () => void };
 let activeBar: ActiveBar | null = null;
+
+type Translation = { kind: "loading" } | { kind: "ready"; text: string } | { kind: "failed" };
+
+// Pointer actions in the popover leave the browser's selection on the source words. Keyboard focus still works.
+function keepSelection(event: SyntheticEvent) {
+  event.preventDefault();
+}
 
 function subscribeResize(onStoreChange: () => void) {
   if (typeof window === "undefined") return () => {};
@@ -198,6 +211,8 @@ export function CommentBar({
   ignoreOutside,
   captureEscape = false,
   shortcutHint,
+  selectionText,
+  onTranslateSelection,
   portal,
 }: CommentBarProps) {
   const [body, setBody] = useState(initialValue);
@@ -256,6 +271,33 @@ export function CommentBar({
     onCancelRef.current();
   }, []);
   const [focused, setFocused] = useState(autoFocus);
+  const [translation, setTranslation] = useState<Translation>();
+  const translationRequest = useRef<symbol | undefined>(undefined);
+  const translateButton = useRef<HTMLButtonElement>(null);
+  const closeTranslation = useCallback(() => {
+    translationRequest.current = undefined;
+    setTranslation(undefined);
+  }, []);
+  useLayoutEffect(() => {
+    closeTranslation();
+    return () => { translationRequest.current = undefined; };
+  }, [selectionText, onTranslateSelection, closeTranslation]);
+
+  const showSelectionActions = !focused && body === "" && Boolean(selectionText?.trim());
+  const preview = showSelectionActions ? translation : undefined;
+  const startTranslation = async () => {
+    if (!onTranslateSelection) return;
+    const request = Symbol();
+    translationRequest.current = request;
+    const isCurrent = () => translationRequest.current === request;
+    setTranslation({ kind: "loading" });
+    try {
+      const text = await onTranslateSelection(isCurrent);
+      if (isCurrent()) setTranslation(text ? { kind: "ready", text } : undefined);
+    } catch {
+      if (isCurrent()) setTranslation({ kind: "failed" });
+    }
+  };
   const active = focused || captureEscape;
   // Keep a mounted dirty bar registered across blur until it is saved, cancelled, or yielded to another bar.
   const ownsBar = active || body !== initialValue || preparing > 0;
@@ -270,12 +312,16 @@ export function CommentBar({
   const mobileDocked = narrow;
   const paneDocked = !narrow && !anchor;
   const docked = mobileDocked || paneDocked;
+  const visibleShortcut = focused || docked ? undefined : shortcutHint;
+  // Reserve room for the selection actions without changing the width when the user starts typing.
+  const floatingWidth = selectionText ? SELECTION_BAR_MAX_W : BAR_MAX_W;
   const clampBox = effectiveBounds(viewportWidth, viewportHeight, bounds);
   const floatingMaxW = clampBox ? Math.round(Math.max(160, clampBox.right - clampBox.left - EDGE * 2)) : undefined;
+  const floatingMaxH = Math.max(0, (clampBox ? clampBox.bottom - clampBox.top : viewportHeight) - EDGE * 2);
   const paneDock = paneDocked ? placePaneDockedBar(viewportWidth, viewportHeight, bounds) : null;
 
   const [pos, setPos] = useState<{ left: number; top: number }>(() =>
-    anchor ? placeCommentBar(anchor, BAR_MAX_W, 44, viewportWidth, viewportHeight, bounds) : { left: EDGE, top: EDGE },
+    anchor ? placeCommentBar(anchor, floatingWidth, 44, viewportWidth, viewportHeight, bounds) : { left: EDGE, top: EDGE },
   );
 
   useEffect(() => {
@@ -324,7 +370,7 @@ export function CommentBar({
   useLayoutEffect(() => {
     if (docked || !anchor || !barRef.current || typeof window === "undefined") return;
     // Use unscaled layout dimensions so CSS pop-in scale transforms do not under-measure width/height.
-    const rawW = barRef.current.offsetWidth || BAR_MAX_W;
+    const rawW = barRef.current.offsetWidth || floatingWidth;
     const w = floatingMaxW ? Math.min(rawW, floatingMaxW) : rawW;
     const h = barRef.current.offsetHeight || 44;
     const nextBounds =
@@ -332,7 +378,7 @@ export function CommentBar({
         ? { left: boundsLeft, top: boundsTop, right: boundsRight, bottom: boundsBottom }
         : null;
     setPos(placeCommentBar(anchor, w, h, viewportWidth, viewportHeight, nextBounds));
-  }, [anchor, docked, floatingMaxW, boundsLeft, boundsTop, boundsRight, boundsBottom, showContextOnDesktop, context, viewportWidth, viewportHeight, body, preparing, previews.length]);
+  }, [anchor, docked, floatingWidth, floatingMaxW, boundsLeft, boundsTop, boundsRight, boundsBottom, showContextOnDesktop, context, viewportWidth, viewportHeight, body, preparing, previews.length, preview]);
 
   // Dismiss on outside click only when the note is unchanged from initialValue (raw comparison so whitespace edits are kept).
   useEffect(() => {
@@ -375,7 +421,7 @@ export function CommentBar({
       data-dock-mode={mobileDocked ? "mobile" : paneDocked ? "pane" : undefined}
       onPointerDown={(e) => e.stopPropagation()}
       onClick={(e) => {
-        if (e.target instanceof Element && e.target.closest("button, textarea, input")) return;
+        if (e.target instanceof Element && e.target.closest("button, textarea, input, [data-comment-translation]")) return;
         field.current?.focus({ preventScroll: true });
       }}
       className={cx(
@@ -385,13 +431,15 @@ export function CommentBar({
           : paneDocked
             ? "border-line bg-surface/95 shadow-overlay backdrop-blur-sm hover:border-line-strong"
             : "border-line bg-surface/95 shadow-raised hover:border-line-strong",
-        mobileDocked ? "inset-x-2 max-w-[calc(100vw-16px)]" : paneDocked ? "overflow-y-auto" : "w-[min(340px,calc(100vw-16px))]",
+        mobileDocked && "inset-x-2 max-w-[calc(100vw-16px)]",
+        (paneDocked || preview) && "overflow-y-auto",
       )}
       style={
         mobileDocked
           ? {
               // Ride above the visual viewport bottom (soft keyboard on iOS/Android) with safe-area padding.
               bottom: "calc(100dvh - var(--kb-top, 0px) - var(--kb-h, 100dvh) + env(safe-area-inset-bottom, 0px) + 8px)",
+              maxHeight: preview ? "calc(var(--kb-h, 100dvh) - env(safe-area-inset-bottom, 0px) - 16px)" : undefined,
               animation: `pop-in 140ms ${EASE} both`,
             }
           : paneDock
@@ -399,13 +447,15 @@ export function CommentBar({
                 left: paneDock.left,
                 width: paneDock.width,
                 bottom: paneDock.bottom,
-                maxHeight: paneDock.maxHeight,
+                maxHeight: preview ? Math.min(paneDock.maxHeight, floatingMaxH) : paneDock.maxHeight,
                 animation: `pop-in 140ms ${EASE} both`,
               }
             : {
                 left: pos.left,
                 top: pos.top,
+                width: `min(${floatingWidth}px, calc(100vw - ${EDGE * 2}px))`,
                 maxWidth: floatingMaxW,
+                maxHeight: preview ? floatingMaxH : undefined,
                 animation: `pop-in 140ms ${EASE} both`,
               }
       }
@@ -446,63 +496,83 @@ export function CommentBar({
           )}
         </div>
       )}
-      <div className="flex min-w-0 items-center gap-1.5">
+      <div className="flex min-w-0 shrink-0 items-center gap-1.5">
         {!showContext && number !== undefined && <NumberDot n={number} className="ml-1" />}
-        <textarea
-          ref={field}
-          rows={1}
-          value={body}
-          maxLength={MAX_COMMENT_CHARS}
-          aria-label={ariaLabel ?? t("chat-comments.placeholder")}
-          placeholder={t("chat-comments.placeholder")}
-          {...ime.handlers}
-          onFocus={() => {
-            setFocused(true);
-            onInputFocus?.();
-          }}
-          onBlur={(e) => {
-            ime.onBlur();
-            setFocused(false);
-            if (!barRef.current?.contains(e.relatedTarget)) onInputBlur?.();
-          }}
-          onChange={(e) => {
-            setBody(e.target.value);
-            onDraftChange?.(e.target.value);
-          }}
-          onPaste={onAddImages && ((e) => {
-            const files = Array.from(e.clipboardData.files ?? []).filter((file) => file.type.startsWith("image/"));
-            if (!files.length) {
-              for (const item of Array.from(e.clipboardData.items ?? [])) {
-                if (item.kind !== "file") continue;
-                const file = item.getAsFile();
-                if (file?.type.startsWith("image/")) files.push(file);
+        <div className={cx("flex min-w-0 flex-1 items-center gap-1", visibleShortcut && "border-r border-line pr-2")}>
+          <textarea
+            ref={field}
+            rows={1}
+            value={body}
+            maxLength={MAX_COMMENT_CHARS}
+            aria-label={ariaLabel ?? t("chat-comments.placeholder")}
+            aria-keyshortcuts={visibleShortcut}
+            placeholder={t("chat-comments.placeholder")}
+            {...ime.handlers}
+            onFocus={() => {
+              setFocused(true);
+              closeTranslation();
+              onInputFocus?.();
+            }}
+            onBlur={(e) => {
+              ime.onBlur();
+              setFocused(false);
+              if (!barRef.current?.contains(e.relatedTarget)) onInputBlur?.();
+            }}
+            onChange={(e) => {
+              setBody(e.target.value);
+              onDraftChange?.(e.target.value);
+            }}
+            onPaste={onAddImages && ((e) => {
+              const files = Array.from(e.clipboardData.files ?? []).filter((file) => file.type.startsWith("image/"));
+              if (!files.length) {
+                for (const item of Array.from(e.clipboardData.items ?? [])) {
+                  if (item.kind !== "file") continue;
+                  const file = item.getAsFile();
+                  if (file?.type.startsWith("image/")) files.push(file);
+                }
               }
-            }
-            if (!files.length) return;
-            e.preventDefault();
-            void addImages(files);
-          })}
-          onKeyDown={(e) => {
-            if (ime.busy(e.nativeEvent)) return;
-            if (enterSends(e, hasFinePointer())) {
+              if (!files.length) return;
               e.preventDefault();
-              submit();
-            } else if (e.key === "Escape") {
-              e.preventDefault();
-              e.stopPropagation();
-              cancel();
-            }
-          }}
-          className="max-h-24 min-h-7 min-w-0 flex-1 resize-none overflow-y-auto bg-transparent px-1.5 py-[5px] text-meta leading-[1.4] text-ink outline-none placeholder:text-ink-3"
-        />
-        {!focused && shortcutHint && !docked && (
-          <kbd
-            data-comment-shortcut
-            aria-hidden="true"
-            className="shrink-0 rounded-[5px] border border-line-strong bg-inset px-1.5 py-0.5 font-sans text-submeta leading-none font-medium text-ink-3"
-          >
-            {shortcutHint}
-          </kbd>
+              void addImages(files);
+            })}
+            onKeyDown={(e) => {
+              if (ime.busy(e.nativeEvent)) return;
+              if (enterSends(e, hasFinePointer())) {
+                e.preventDefault();
+                submit();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                cancel();
+              }
+            }}
+            className="max-h-24 min-h-7 min-w-0 flex-1 resize-none overflow-y-auto bg-transparent px-1.5 py-[5px] text-meta leading-[1.4] text-ink outline-none placeholder:text-ink-3"
+          />
+          {visibleShortcut && (
+            <kbd
+              data-comment-shortcut
+              aria-hidden="true"
+              title={t("chat-comments.focus_shortcut", { key: visibleShortcut })}
+              className="shrink-0 rounded-[5px] border border-line-strong bg-inset px-1.5 py-0.5 font-sans text-submeta leading-none font-medium text-ink-3"
+            >
+              {visibleShortcut}
+            </kbd>
+          )}
+        </div>
+        {showSelectionActions && selectionText && (
+          <div className="flex shrink-0 items-center gap-1" onPointerDown={keepSelection} onMouseDown={keepSelection}>
+            <IconButton icon="copy" label={t("chat-comments.copy_selection")} className={selectionButtonClass} onClick={() => void copyText(selectionText)} />
+            {onTranslateSelection && (
+              <IconButton
+                icon="translate"
+                label={t("chat-comments.translate_selection")}
+                pressed={Boolean(preview)}
+                buttonRef={translateButton}
+                className={selectionButtonClass}
+                onClick={() => preview ? closeTranslation() : void startTranslation()}
+              />
+            )}
+          </div>
         )}
         {onAddImages && (
           <>
@@ -543,6 +613,32 @@ export function CommentBar({
           <Icon name="check" size={14} stroke={2.4} />
         </button>
       </div>
+      {preview && (
+        <section aria-label={t("chat-comments.translation")} data-comment-translation className="flex min-h-16 flex-col rounded-control border border-line bg-inset">
+          <div className="flex shrink-0 items-center justify-between gap-1 border-b border-line px-2">
+            <span className="text-submeta font-semibold text-ink-2">{t("chat-comments.translation")}</span>
+            <div className="flex items-center gap-1" onPointerDown={keepSelection} onMouseDown={keepSelection}>
+              {preview.kind === "ready" && (
+                <IconButton icon="copy" label={t("chat-comments.copy_translation")} className={selectionButtonClass} onClick={() => void copyText(preview.text)} />
+              )}
+              <IconButton icon="x" label={t("common.close")} className={selectionButtonClass} onClick={(event) => {
+                if (event.detail === 0) translateButton.current?.focus({ preventScroll: true });
+                closeTranslation();
+              }} />
+            </div>
+          </div>
+          <div className="min-h-0 max-h-40 overflow-y-auto overscroll-contain px-2 py-1.5 text-meta">
+            {preview.kind === "loading" && <p role="status" className="text-ink-3" onMouseDown={keepSelection}>{t("chat-messageactions.translating")}</p>}
+            {preview.kind === "ready" && <p className="whitespace-pre-wrap wrap-anywhere" onMouseDown={keepSelection}>{preview.text}</p>}
+            {preview.kind === "failed" && (
+              <div className="flex flex-wrap items-center justify-between gap-1" onPointerDown={keepSelection} onMouseDown={keepSelection}>
+                <p role="alert" className="text-red">{t("chat-messageactions.translation_failed")}</p>
+                <Button tone="quiet" size="sm" onClick={() => { void startTranslation(); }}>{t("chat-chatview.retry")}</Button>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
       {preparing > 0 && <span role="status" className="px-1 text-submeta text-ink-3">{t("chat-comments.preparing_images")}</span>}
       <AttachmentTray attachments={previews} onRemove={onRemoveImage} />
     </div>

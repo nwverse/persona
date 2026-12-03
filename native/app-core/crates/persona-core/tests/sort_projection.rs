@@ -21,6 +21,25 @@ fn traecli_has_one_display_name_for_existing_identifiers() {
 }
 
 #[test]
+fn each_filter_counts_a_family_once_and_keeps_the_real_unread_id() {
+    let input: Input = serde_json::from_value(serde_json::json!({
+        "sessions": [
+            {"machine_id":"node","session_id":"first","state":"working"},
+            {"machine_id":"node","session_id":"second","state":"working"},
+            {"machine_id":"node","session_id":"third","state":"unread"}
+        ],
+        "machines":[], "pins":{}, "mutes":{},
+        "settings": {"grouping":"state","quick":"unread","inventory":true,"include_filter_counts":true,
+                     "filter_families":{"node/first":"node/parent","node/second":"node/parent","node/third":"node/parent"}}
+    }))
+    .unwrap();
+    let projection = serde_json::to_value(persona_core::sort::project(&input)).unwrap();
+    assert_eq!(projection["filter_counts"]["working"], 1);
+    assert_eq!(projection["filter_counts"]["unread"], 1);
+    assert_eq!(projection["unread_shown"], serde_json::json!(["node/third"]));
+}
+
+#[test]
 fn quick_filter_counts_match_a_single_muted_session_without_changing_summary_counts() {
     for (state, status) in [("working", "working"), ("unread", "done")] {
         let mut input: Input = serde_json::from_value(serde_json::json!({
@@ -120,6 +139,12 @@ fn fixture_manifest_has_unique_names_and_projection_shape() {
         "held_quiet_row_keeps_unread_state_section",
         "held_quiet_space_stays_active",
         "held_row_stays_out_of_quiet_idle_fold",
+        "held_set_just_finished_keeps_its_section",
+        "held_set_machine_section_shows_read_rows",
+        "held_set_quiet_space_stays_active",
+        "held_set_rows_keep_unread_section_by_status",
+        "held_set_rows_that_move_on",
+        "held_set_unread_filter_by_status",
         "hub_blocked",
         "hub_done_seen_after",
         "hub_done_seen_at_tolerance",
@@ -994,6 +1019,80 @@ fn just_finished_stays_active_but_its_muted_row_folds_with_seen() {
         serde_json::json!(["machine-a/muted"])
     );
     assert_eq!(actual["quiet_title"], serde_json::json!("空闲的空间"));
+}
+
+#[test]
+fn held_seen_works_in_five_phase_agent_view_mode_including_muted_rules() {
+    let input: Input = serde_json::from_value(serde_json::json!({
+        "sessions": [
+            {
+                "machine_id": "m1", "session_id": "read-unread", "title": "Read unread", "cwd": "/work",
+                "status": "idle", "state": "idle", "updated_at": "2026-01-01T00:00:50Z",
+                "view": { "phase": "idle", "reason": { "kind": "seen" }, "rank": 40 }
+            },
+            {
+                "machine_id": "m1", "session_id": "still-unread", "title": "Still unread", "cwd": "/work",
+                "status": "done", "state": "unread", "updated_at": "2026-01-01T00:00:40Z",
+                "view": { "phase": "done", "reason": { "kind": "unseen" }, "rank": 20 }
+            },
+            {
+                "machine_id": "m1", "session_id": "read-jf", "title": "Read JF", "cwd": "/work",
+                "status": "idle", "state": "idle", "updated_at": "2026-01-01T00:00:30Z",
+                "view": { "phase": "idle", "reason": { "kind": "seen" }, "rank": 40 }
+            },
+            {
+                "machine_id": "m1", "session_id": "muted-jf", "title": "Muted JF", "cwd": "/work",
+                "status": "idle", "state": "idle", "updated_at": "2026-01-01T00:00:25Z",
+                "view": { "phase": "idle", "reason": { "kind": "seen" }, "rank": 40 }
+            },
+            {
+                "machine_id": "m1", "session_id": "asks-seen", "title": "Seen asks", "cwd": "/work",
+                "status": "idle", "state": "idle", "updated_at": "2026-01-01T00:00:45Z",
+                "view": { "phase": "done", "reason": { "kind": "asks", "question": "Proceed?" }, "rank": 21 }
+            },
+            {
+                "machine_id": "m1", "session_id": "muted-unread", "title": "Muted unread", "cwd": "/work",
+                "status": "idle", "state": "idle", "updated_at": "2026-01-01T00:00:55Z",
+                "view": { "phase": "idle", "reason": { "kind": "seen" }, "rank": 40 }
+            }
+        ],
+        "machines": [{ "id": "m1", "name": "Node" }],
+        "pins": { "spaces": [], "sessions": [] },
+        "mutes": { "spaces": [], "sessions": ["m1/muted-jf", "m1/muted-unread"], "allowed": [] },
+        "settings": {
+            "grouping": "state", "quick": "all", "agent_view": true,
+            "held_seen": {
+                "m1/read-unread": "unread",
+                "m1/still-unread": "unread",
+                "m1/asks-seen": "unread",
+                "m1/read-jf": "just_finished",
+                "m1/muted-jf": "just_finished",
+                "m1/muted-unread": "unread"
+            }
+        }
+    }))
+    .expect("five-phase held_seen input");
+    let actual = serde_json::to_value(persona_core::sort::project(&input)).expect("projection");
+    assert_eq!(actual["counts"]["unread"], 2);
+    assert_eq!(actual["unread_shown"], serde_json::json!(["m1/still-unread"]));
+    assert_eq!(actual["groups"][0]["id"], serde_json::json!("state/done"));
+    assert_eq!(
+        actual["groups"][0]["rows"],
+        serde_json::json!([
+            "m1/read-unread",
+            "m1/asks-seen",
+            "m1/still-unread",
+            "m1/read-jf",
+            "m1/muted-unread"
+        ])
+    );
+    assert_eq!(
+        actual["groups"][0]["held_seen"],
+        serde_json::json!(["m1/read-unread", "m1/asks-seen", "m1/read-jf", "m1/muted-unread"])
+    );
+    assert_eq!(actual["groups"][1]["id"], serde_json::json!("state/idle"));
+    assert_eq!(actual["groups"][1]["rows"], serde_json::json!(["m1/muted-jf"]));
+    assert_eq!(actual["groups"][1]["held_seen"], serde_json::json!([]));
 }
 
 fn assert_projection(actual: &Value, expected: &Value, label: &str) {

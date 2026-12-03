@@ -208,12 +208,14 @@ type Device struct {
 // capabilities and heartbeat"): one per signed-in device, newest first. Platform is ios (an iPad too: its OS says
 // iPadOS) | macos | watchos | visionos | android; never the web, which the hub serves (its version is the hub's).
 type ClientApp struct {
-	Platform  string    `json:"platform"`
-	Version   string    `json:"version"`         // the marketing version (CFBundleShortVersionString, versionName)
-	Build     string    `json:"build,omitempty"` // the build number
-	OS        string    `json:"os,omitempty"`    // "iOS 26.1"
-	Simulator bool      `json:"simulator,omitempty"`
-	SeenAt    time.Time `json:"seen_at"` // its last client_hello
+	Platform       string    `json:"platform"`
+	Version        string    `json:"version"`         // the marketing version (CFBundleShortVersionString, versionName)
+	Build          string    `json:"build,omitempty"` // the build number
+	ClientProtocol int       `json:"client_protocol,omitempty"`
+	MinHubProtocol int       `json:"min_hub_protocol,omitempty"`
+	OS             string    `json:"os,omitempty"` // "iOS 26.1"
+	Simulator      bool      `json:"simulator,omitempty"`
+	SeenAt         time.Time `json:"seen_at"` // its last client_hello
 }
 
 // ErrNoDevice: the hub has no machine by the id a DeviceCall gave.
@@ -257,6 +259,12 @@ const (
 	// NotifyQuietGet: {} → {quiet}: true while any of the user's devices is inside its quiet hours (#5806), read in
 	// the hub's clock and the user's time zone. The Lark bot's nudges (#6084) wait for it to turn false.
 	NotifyQuietGet = "notify.quiet"
+
+	// AppDevices is the hub's signed-in devices: DevicesDescribeMethod (DevicesDescribe → DevicesDescribed) names the
+	// owner's devices by their credential ids, so a call going on now says which device it is on (#21320). An older hub
+	// has no such method: the device goes by its id alone.
+	AppDevices            = "devices"
+	DevicesDescribeMethod = "devices.describe"
 
 	// AppTool: {name, arguments, machine_id, session_id, call_id?} → proto.ToolResult, one of the assistant's tools that
 	// is the app's to run (persona_settings).
@@ -365,6 +373,10 @@ type Notification struct {
 	// carries it as `interaction_id`, and once the manager says the card is over (EventFleetResolved with it) the hub
 	// takes the push back from the devices it went to, as an interaction's (#4349). Older hubs drop it.
 	CardID string `json:"card_id,omitempty"`
+	// GateClass is the server-determined decision-rights class used when push grading is off (default):
+	// decision, subscribed, urgent, or silent. Older hubs drop it; newer hubs ignore it when push grading
+	// or an owner attention mode is active.
+	GateClass PushGateClass `json:"gate_class,omitempty"`
 }
 
 // Push levels a Notification may carry (hub low-distraction mode, docs/server/server.md "Push policy").
@@ -410,6 +422,8 @@ type Snapshot struct {
 	// Partial: some of the state could not be read (the database did not answer). The hub no longer reads it: it
 	// used to ask again with manager.resync.
 	Partial bool `json:"partial,omitempty"`
+	// TasksKernel is the manager's current opt-in. An omitted value means it is off.
+	TasksKernel bool `json:"tasks_kernel,omitempty"`
 	// Sessions are the assistant's conversations it has something to say about.
 	Sessions []SessionView `json:"sessions"`
 	// Interactions are the questions it asks on the phone (ask_user: headless Claude has no AskUserQuestion), and its

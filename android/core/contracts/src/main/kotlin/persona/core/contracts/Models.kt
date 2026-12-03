@@ -596,6 +596,9 @@ data class ServiceTier(
 /** Hub hello feature advertising cross-machine subagent folding, orphan filtering, and parent_machine_id queries. */
 const val SESSIONS_CROSS_MACHINE_HIERARCHY = "sessions_cross_machine_hierarchy"
 
+/** Hub hello feature advertising server-computed Agents list space order (`with_space_order=1`, #19150). */
+const val SESSIONS_SPACE_ORDER = "sessions_space_order"
+
 @KeepGeneratedSerializer
 @Serializable(with = SessionSerializer::class)
 data class Session(
@@ -641,6 +644,8 @@ data class Session(
     @SerialName("parent_machine_id") val parentMachineId: String? = null,
     @SerialName("root_session_id") val rootSessionId: String? = null,
     @SerialName("is_subagent") val isSubagent: Boolean = false,
+    /** Introduced by an agent (Codex, Antigravity, Claude, or Persona manager) rather than opened directly by the user. */
+    @SerialName("agent_introduced") val agentIntroduced: Boolean = false,
     @SerialName("asking_parent_session_id") val askingParentSessionId: String? = null,
     /** The listed ancestor whose chat owns this child (sessions_hierarchy). */
     @SerialName("folded_under") val foldedUnder: String? = null,
@@ -907,6 +912,8 @@ data class Session(
     @SerialName("service_tiers") val serviceTiers: List<ServiceTier> = emptyList(),
 ) {
     val key: SessionKey get() = SessionKey(machineId, sessionId)
+    /** True when the session was introduced by an agent or Persona manager rather than opened directly by the user. */
+    val isAgentIntroduced: Boolean get() = agentIntroduced || isSubagent
     /** The listed ancestor's key (`folded_under_machine_id` when cross-machine, else `machine_id`); null when not folded. */
     val foldedUnderKey: SessionKey?
         get() = foldedUnder?.takeIf(String::isNotBlank)?.let {
@@ -1564,9 +1571,16 @@ data class Interaction(
     @SerialName("delegate") val delegate: Delegate? = null,
     /** True when the card has no interactive computer terminal or UI to hand back to; absent/false keeps "Leave to computer". */
     @SerialName("no_hand_back") val noHandBack: Boolean = false,
-    /** The authoritative interaction whose display-only copy this is; absent on the authoritative card. Last to keep positional callers source-compatible. */
+    /** The authoritative interaction whose display-only copy this is; absent on the authoritative card. */
     @SerialName("mirror_of") val mirrorOf: String? = null,
+    /** The hub sets this for terminal Codex questions whose answers can be queued. */
+    @SerialName("can_queue_answer") val canQueueAnswer: Boolean? = null,
+    /** The delivery state of the answer to this terminal Codex question. See [AnswerDelivery] (#18270). */
+    @SerialName("answer_delivery") val answerDelivery: String? = null,
 ) {
+    val answerDeliveryState: AnswerDelivery? get() = AnswerDelivery.entries.firstOrNull { it.wire == answerDelivery }
+    val answerLocked: Boolean get() = answerDeliveryState?.locksAnswer == true
+
     val sessionKey: SessionKey get() = SessionKey(machineId, sessionId)
     /** Aggregate surfaces count the authoritative request; conversation views still show both cards. */
     val isDisplayMirror: Boolean get() = !mirrorOf.isNullOrEmpty()

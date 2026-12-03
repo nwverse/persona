@@ -75,7 +75,7 @@ func (e *env) l() i18n.Lang {
 }
 
 func unitName(id string) string     { return "persona-manager-" + id + ".service" }
-func launchdLabel(id string) string { return "com.persona.manager." + id }
+func launchdLabel(id string) string { return managerconf.LaunchdLabel(id) }
 
 func (e *env) unitPath(id string) string {
 	base := e.getenv("XDG_CONFIG_HOME")
@@ -217,10 +217,13 @@ func cmdInstall(ctx context.Context, e *env, args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := admitManagerChanges(dir, e.l()); err != nil {
+		return err
+	}
 	if err := e.checkCompatibleService(c.ID); err != nil {
 		return err
 	}
-	made, err := e.ownDatabase(ctx, dir, c)
+	made, err := e.prepareDatabase(ctx, dir, c)
 	if err != nil {
 		return err
 	}

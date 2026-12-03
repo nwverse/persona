@@ -119,8 +119,18 @@
   "supervise_description": "负责跟进并审核 Persona 派出的任务，让主对话保持畅通以随时回复你。可选用比主对话更经济或能力更强的模型。",
   "agents": "Agents",
   "usage_other": "近 7 天：{calls} 次调用 · {tokens} tokens",
-  "usage_failures_other": "失败 {failures} 次",
   "usage_detail": "近 7 天（UTC）：输入 {input}、输出 {output}、缓存写入 {cache_write}、缓存读取 {cache_read} tokens，失败 {failures} 次。显示的 tokens 数量为输入、输出与缓存写入之和，不包含缓存读取。",
+  "usage_failure_rate": "失败率 {rate}（{failures} 次）",
+  "usage_recent_clean_other": "最近 {calls} 次均成功",
+  "recent_failures": "最近 {calls} 次中失败 {failures} 次",
+  "last_failure": "最近一次失败",
+  "failure_timeout": "调用超时。",
+  "failure_truncated": "回复被截断或没有内容，可能是思考用完了输出额度。",
+  "failure_rate_limit": "请求过多被限流，或模型过载。",
+  "failure_auth": "Key 或其权限被拒绝。",
+  "failure_upstream": "供应商的服务出错，或连接中断。",
+  "failure_other": "接口返回了错误。",
+  "failure_effort_hint": "当前使用最高思考深度。调低一些回复更快，也给回答留出更多输出额度。",
   "origin": "当前来源",
   "jump_purpose": "前往来源设置",
   "jump_agent": "打开 {agent} 设置",
@@ -171,5 +181,6 @@
   "orchestrator_err_recursive": "Planner 与 Executor 不能再选择 Orchestrator 模型。",
   "orchestrator_err_model_id": "模型 ID 格式无效。",
   "search_effort_words": "思考强度 推理深度",
-  "inherited_provider_incompatible": "从 Agents 继承的 {provider} 不能用于此用途。保存后会清除单独设置并跟随 Agents；如需运行，请在这里改选其他启动器。"
+  "inherited_provider_incompatible": "从 Agents 继承的 {provider} 不能用于此用途。保存后会清除单独设置并跟随 Agents；如需运行，请在这里改选其他启动器。",
+  "claude_api_preview_unavailable": "暂时无法检查 API 使用风险。如果此连接直接使用 Claude 订阅凭证，或经中转服务使用订阅，上游账号可能受限或封禁。代理提供的 API key 不代表官方 API。建议使用官方 API key 或当地支持的其他服务。"
 }

@@ -31,7 +31,7 @@ func TestCanonicalPlacementIgnoresConflictingRuntimeFacts(t *testing.T) {
 		{stateadapt.Record{Lifecycle: "open", ExecutionState: "needs_review"}, "pending_review", "working"},
 		{stateadapt.Record{Lifecycle: "open", ExecutionState: "start_failed"}, "needs_you", "needs_you"},
 		{stateadapt.Record{Lifecycle: "someday", ExecutionState: "running"}, "someday", "someday"},
-		{stateadapt.Record{Lifecycle: "delivered", ExecutionState: "idle"}, "needs_you", "needs_you"},
+		{stateadapt.Record{Lifecycle: "delivered", ExecutionState: "idle"}, "done", "done"},
 		{stateadapt.Record{Lifecycle: "closed", CloseReason: "accepted", ExecutionState: "idle"}, "done", "done"},
 		{stateadapt.Record{Lifecycle: "cancelled", ExecutionState: "running"}, "cancelled", "done"},
 	}
@@ -56,6 +56,83 @@ func TestCanonicalPlacementIgnoresConflictingRuntimeFacts(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCanonicalUnseenCompletionAndOwnerDecision(t *testing.T) {
+	var noCompletion state.LegacyCompletion
+	var noActivity state.LegacyActivity
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	completedAt := now.Add(-time.Hour)
+	accepted, err := stateadapt.Restore(stateadapt.Record{}, state.ParseLegacyCompletion(true, "review", false, ""), noActivity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unread := stateadapt.DisplayOf(accepted)
+	canWait := false
+	askedAt := now.Add(-time.Minute)
+	askID := DecisionAskID(askedAt)
+	waiting, err := stateadapt.Restore(stateadapt.Record{Lifecycle: "open", ExecutionState: "waiting_owner", AskID: askID, CanWait: &canWait},
+		noCompletion, noActivity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decision := stateadapt.DisplayOf(waiting)
+	facts := []Facts{
+		{ID: "todo_completed", CreatedAt: completedAt, UpdatedAt: completedAt, DoneAt: &completedAt, DoneBy: "review",
+			TodosV2: true, Canonical: &unread, Supervision: &Supervision{State: reviewAccepted}},
+		{ID: "todo_decision", CreatedAt: completedAt, UpdatedAt: askedAt, TodosV2: true, Canonical: &decision,
+			Supervision: &Supervision{State: reviewNeedsUser},
+			Ask:         &Ask{AskedAt: askedAt, Outcome: outcomeDecide, Question: "Which date works?", Verdict: "Confirm the workshop date"}},
+	}
+	project := func(at time.Time) ([]assistantwire.TodoSummary, []string) {
+		views, sections := make([]assistantwire.TodoSummary, len(facts)), make([]string, len(facts))
+		VisitRows(facts, at, func(i int, v assistantwire.TodoSummary, _ *assistantwire.TodoWait, section string, _ assistantwire.TodoBlockerID) {
+			views[i], sections[i] = v, section
+		})
+		return views, sections
+	}
+	decides := func(at time.Time, views []assistantwire.TodoSummary, sections []string) {
+		t.Helper()
+		if v := views[1]; sections[1] != "needs_you" || v.Section != assistantwire.TodoListSectionNeedsYou ||
+			v.Reason != assistantwire.TodoReasonOwnerDecides || len(v.Asks) != 1 || v.Asks[0].ID != askID {
+			t.Fatalf("at %s: owner decision = %s/%+v, want needs_you/owner_decides with ask %q", at, sections[1], v, askID)
+		}
+		if got := Counts(facts, views).NeedsYou; got != 1 {
+			t.Fatalf("at %s: needs_you count = %d, want 1: only the decision waits on the owner", at, got)
+		}
+	}
+
+	views, sections := project(now)
+	if v := views[0]; sections[0] != "done" || v.Phase != assistantwire.TodoPhaseDone ||
+		v.Section != assistantwire.TodoListSectionJustFinished || v.Reason != assistantwire.TodoReasonClosedUnseen ||
+		v.Line == nil || v.Line.Key != string(assistantwire.TodoLineKeyCompleted) || v.Line.Args["by"] != "review" ||
+		v.Seen || len(v.Asks) != 0 || !v.NextChangeAt.Equal(completedAt.Add(24*time.Hour)) {
+		t.Fatalf("unseen completion = %s/%+v, want board done, list just_finished/closed_unseen until %s with no asks",
+			sections[0], v, completedAt.Add(24*time.Hour))
+	}
+	decides(now, views, sections)
+	if got := Counts(facts, views).Sections.Of(assistantwire.TodoListSectionJustFinished); got != 1 {
+		t.Fatalf("just_finished count = %d, want 1", got)
+	}
+
+	// A day after the completion, the unseen delivery is Done with how it ended, and nothing else moves.
+	later := completedAt.Add(24 * time.Hour)
+	views, sections = project(later)
+	if v := views[0]; sections[0] != "done" || v.Phase != assistantwire.TodoPhaseDone ||
+		v.Section != assistantwire.TodoListSectionDone || v.Reason != assistantwire.TodoReasonCompleted ||
+		v.Seen || !v.NextChangeAt.IsZero() {
+		t.Fatalf("day-old unseen completion = %s/%+v, want done/completed with no next change", sections[0], v)
+	}
+	decides(later, views, sections)
+
+	// Seen within the day, before the stored lifecycle catches up, it is Done at once.
+	seenAt := now.Add(-time.Minute)
+	facts[0].SeenAt = &seenAt
+	views, sections = project(now)
+	if v := views[0]; sections[0] != "done" || v.Section != assistantwire.TodoListSectionDone || !v.Seen {
+		t.Fatalf("seen completion = %s/%+v, want done and seen", sections[0], v)
+	}
+	decides(now, views, sections)
 }
 
 func TestCanonicalIdleReadsOnlyActiveBlocker(t *testing.T) {

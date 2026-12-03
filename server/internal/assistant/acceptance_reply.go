@@ -69,8 +69,9 @@ func (s *Service) conclusionQuestion(ctx context.Context, ev *botcard.MessageEve
 		supervisor = s.ownSupervisor(cfg)
 	}
 	if supervisor != "" && supervisor != cfg.Main {
-		if c, present := s.session(ctx, cfg.MachineID, supervisor); present && c.Assistant {
-			target.Kind, target.SessionID = targetPersona, supervisor
+		supMachine := s.directionMachine(ctx, cfg, supervisor)
+		if c, present := s.session(ctx, supMachine, supervisor); present && c.Assistant {
+			target.Kind, target.MachineID, target.SessionID = targetPersona, cmp.Or(c.MachineID, supMachine), supervisor
 		}
 	}
 	l := s.botLang(ctx)
@@ -117,6 +118,10 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 	}
 	if decideAsk(&ask) && (!ask.RecheckAt.IsZero() || ok && ownerDecisionReturned(t.Supervision)) {
 		s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-feishu_cards.already_handled"))
+		return true
+	}
+	if _, findingDrop := findingDropID(ask.Reason); findingDrop && ask.OutsideID == "" {
+		s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.Localize(errFindingDropOwnerRequired, l))
 		return true
 	}
 	// "OK" to a decision with nothing recommended takes nothing: it is their answer, and goes on as one.
@@ -205,25 +210,6 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 			return true
 		}
 	}
-	if _, findingDrop := findingDropID(current.Reason); findingDrop {
-		s.reviewDismissals.actions.release(id)
-		result, err := s.answerDecisionText(ctx, id, current.AskedAt.UTC().Format(timeKeyLayout), text)
-		switch {
-		case errors.Is(err, errAcceptStore):
-			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "http-status.unavailable"))
-		case err != nil:
-			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-reports.accept_not_taken",
-				i18n.Args{"error": clip(oneLine(i18n.Localize(err, l)), 120)}))
-		case !result.taken:
-			s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-feishu_cards.already_handled"))
-		default:
-			if cur, ok := s.askCopy(id); ok {
-				current = cur
-			}
-			s.chat().Note(ctx, larkhost.Target{}, messageID, withMediaDropped(l, acceptedNote(l, &current), media))
-		}
-		return true
-	}
 	if current.manualTerminalAnswer(text, t.Agents) {
 		s.reviewDismissals.actions.release(id)
 		s.chat().Note(ctx, larkhost.Target{}, messageID, i18n.T(l, "assistant-reports.manual_terminal_resume"))
@@ -262,7 +248,7 @@ func (s *Service) acceptReply(ctx context.Context, messageID, text string, media
 			s.decisionsChanged(ctx, id, at)
 		}
 	}
-	if _, err := s.relayToTask(ctx, t.Origin, id, msg, nil); err != nil {
+	if _, err := s.relayToTask(ctx, t.Origin, id, msg, text, nil); err != nil {
 		s.logf("task %s: acceptance to agent: %v", id, err)
 		why := clip(oneLine(err.Error()), 120)
 		if !decideAsk(&ask) {
@@ -409,6 +395,9 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 	}
 	if findingErr != nil && ownerCheck && !decideAsk(a) && !a.Conclusion {
 		b.mu.Unlock()
+		if !byDefault {
+			s.notifySupervisorInvestigationReviewBlocked(ctx, t, findingErr)
+		}
 		return acceptResult{}, findingErr
 	}
 	completeDismissal := func() {}
@@ -427,6 +416,18 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 	if a.manualTerminalRecommendation(t.Agents) {
 		b.mu.Unlock()
 		return acceptResult{}, i18n.Err("assistant-reports.manual_terminal_resume")
+	}
+	if findingDrop && decideAsk(a) {
+		cp := *a
+		b.mu.Unlock()
+		if !todoOK {
+			return acceptResult{}, db.ErrTodoNotFound
+		}
+		leadsTo := ""
+		if option := slices.IndexFunc(cp.Options, func(o DecisionOption) bool { return o.Label == cp.Recommend }); option >= 0 {
+			leadsTo = fullOptionLeadsTo(&cp, option)
+		}
+		return s.settleFindingDrop(ctx, t, &cp, cp.Recommend, leadsTo)
 	}
 	if ownerCheck && !resumeOwnerPass {
 		if work := s.unconfirmedTaskClose(ctx, t); work != nil {
@@ -479,6 +480,7 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 				row, err := s.commitReviewedTodo(ctx, id, close, nil, true)
 				closed = row != nil
 				if err != nil {
+					s.logf("task %s: owner verification: commit reviewed todo: %v", id, err)
 					b.mu.Lock()
 					if a := b.asks[id]; a != nil && a.AskedAt.Equal(cp.AskedAt) {
 						a.AcceptedAt = previousAcceptedAt
@@ -487,6 +489,11 @@ func (s *Service) acceptTryAsDismissalLocked(ctx context.Context, id, card strin
 					b.mu.Unlock()
 					s.askChanged(ctx)
 					if isInvestigationGuardError(err) {
+						if !byDefault {
+							if cur, ok := s.todoNow(id); ok {
+								s.notifySupervisorInvestigationReviewBlocked(ctx, cur, err)
+							}
+						}
 						return acceptResult{}, err
 					}
 					return acceptResult{}, fmt.Errorf("%w: %w", errAcceptStore, err)

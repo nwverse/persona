@@ -228,8 +228,10 @@ func TestOutboundPromptsFitExistingBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	limit := 0
-	for _, size := range baseline {
-		limit += size
+	for key, size := range baseline {
+		if !strings.HasPrefix(key, fixedPrefixKey) { // sums of the other pieces
+			limit += size
+		}
 	}
 
 	sizes := promptSizePieces(t)
@@ -243,7 +245,7 @@ func TestOutboundPromptsFitExistingBudget(t *testing.T) {
 	s.kb.dir = "<hub>/data"
 	total := len(s.claudeMD(context.Background(), "server", true))
 	for key, size := range sizes {
-		if !strings.HasPrefix(key, "assistant_claude_md.lark_cli#") {
+		if !strings.HasPrefix(key, "assistant_claude_md.lark_cli#") && !strings.HasPrefix(key, fixedPrefixKey) {
 			total += size
 		}
 	}
@@ -860,6 +862,8 @@ func TestOutboundRegistryAndLedgerPersistInDatabase(t *testing.T) {
 	ctx := context.Background()
 	database := taskRecoveryDatabase(t)
 	f := newFakeHub().withMachine()
+	f.answerApp(AppInbox, assistantwire.InboxConfigMethod, func(json.RawMessage) (any, error) { return assistantwire.InboxConfig{}, nil })
+	f.answerApp(AppInbox, assistantwire.InboxOutboundPrepare, func(json.RawMessage) (any, error) { return assistantwire.InboxOutboundPrepareResult{}, nil })
 	f.answerApp(AppInbox, assistantwire.InboxMessagePolicy, func(json.RawMessage) (any, error) { return map[string]bool{"sender_identity": true}, nil })
 	sends := 0
 	f.answerApp(AppInbox, assistantwire.InboxReply, func(raw json.RawMessage) (any, error) {

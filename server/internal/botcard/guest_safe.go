@@ -2,6 +2,7 @@ package botcard
 
 import (
 	"net"
+	"net/netip"
 	"net/url"
 	"strings"
 	"unicode"
@@ -17,21 +18,9 @@ func GuestSafeText(text string, privateHosts []string) string {
 	if text == "" {
 		return ""
 	}
-	text = guestAt.ReplaceAllString(text, "")
-	// Links first, each kept whole or replaced whole: a path inside a public link is part of that link.
-	var b strings.Builder
-	last := 0
-	for _, m := range guestURL.FindAllStringIndex(text, -1) {
-		b.WriteString(guestPath.ReplaceAllString(text[last:m[0]], "[path]"))
-		if u := text[m[0]:m[1]]; guestURLPrivate(u, privateHosts) {
-			b.WriteString("[link]")
-		} else {
-			b.WriteString(u)
-		}
-		last = m[1]
-	}
-	b.WriteString(guestPath.ReplaceAllString(text[last:], "[path]"))
-	return strings.Map(func(r rune) rune {
+	// Drop control characters first so they cannot split <at> tags, local paths, or private URLs and reconstruct
+	// them on exit.
+	text = strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\t' {
 			return r
 		}
@@ -39,7 +28,33 @@ func GuestSafeText(text string, privateHosts []string) string {
 			return -1
 		}
 		return r
-	}, b.String())
+	}, text)
+	// Strip <at> tags to a fixed point so nested tags cannot re-form a live mention tag.
+	for {
+		next := guestAt.ReplaceAllString(text, "")
+		if next == text {
+			break
+		}
+		text = next
+	}
+	// Links first, each kept whole or replaced whole: a path inside a public link is part of that link.
+	var b strings.Builder
+	last := 0
+	for _, m := range guestURL.FindAllStringIndex(text, -1) {
+		b.WriteString(guestPath.ReplaceAllString(text[last:m[0]], "[path]"))
+		raw := text[m[0]:m[1]]
+		core := strings.TrimRight(raw, ".,;:!?")
+		suffix := raw[len(core):]
+		if core != "" && guestURLPrivate(core, privateHosts) {
+			b.WriteString("[link]")
+			b.WriteString(suffix)
+		} else {
+			b.WriteString(raw)
+		}
+		last = m[1]
+	}
+	b.WriteString(guestPath.ReplaceAllString(text[last:], "[path]"))
+	return b.String()
 }
 
 // GuestSafeToolName is a tool's name as a guest may see it: lower-case letters, digits and "_", at most 40.
@@ -71,49 +86,98 @@ var guestPath = lazyre.New(`(?:~[/\\]|(?:[A-Za-z]:)?(?:\\|/)+(?:Users|home|root|
 // guestAt matches a Lark mention tag, opening or closing.
 var guestAt = lazyre.New(`(?i)<\s*/?\s*at\b[^>]*>`)
 
-// guestURL matches a URL with a scheme. Its host is checked afterwards: only the owner's own are replaced.
-var guestURL = lazyre.New(`[A-Za-z][A-Za-z0-9+.-]*://[^\s"'\])>]*`)
+// guestURL matches a URL with a scheme (including bracketed IPv6 hosts) and stops at prose delimiters.
+// Its host is checked afterwards: only the owner's own are replaced.
+// i18n-ignore: the full-width brackets and punctuation of CJK prose that end a URL; matched in messages, never shown.
+var guestURL = lazyre.New(`[A-Za-z][A-Za-z0-9+.-]*://(?:(?:[^\s"'<>()\[\]` + "`" + `/?#]*@)?\[[^\]\s"'<>]+\])?[^\s"'\[\])><` + "`" + `（）【】，。；：、！？「」『』《》]*`)
 
 // guestURLPrivate says whether the URL is one a guest must not see: the owner's hub, a machine on the local network,
 // or the app's own deep link.
 func guestURLPrivate(raw string, privateHosts []string) bool {
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" && u.Scheme == "" {
+	if err != nil {
+		// Fall back to scheme://authority so malformed paths (for example unescaped '%') cannot bypass host checks;
+		// fail closed if the authority itself cannot be parsed.
+		scheme, rest, ok := strings.Cut(raw, "://")
+		if !ok || scheme == "" {
+			return true
+		}
+		if compat.IsAppScheme(strings.ToLower(scheme)) {
+			return true
+		}
+		auth := rest
+		if i := strings.IndexAny(auth, "/?#"); i >= 0 {
+			auth = auth[:i]
+		}
+		u, err = url.Parse(scheme + "://" + auth)
+		if err != nil {
+			return true
+		}
+	}
+	if u.Host == "" && u.Scheme == "" {
 		return false
 	}
 	if compat.IsAppScheme(strings.ToLower(u.Scheme)) {
 		return true
 	}
-	host := strings.ToLower(u.Hostname())
+	host := normalizeHost(u.Hostname())
 	if host == "" {
 		return true // file:///Users/…: a link to no host is a link into a machine
 	}
 	for _, h := range privateHosts {
-		if strings.EqualFold(host, hostOnly(h)) {
+		if ph := hostOnly(h); ph != "" && strings.EqualFold(host, ph) {
 			return true
 		}
 	}
-	if strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".ts.net") || host == "localhost" {
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".ts.net") {
 		return true
 	}
-	ip := net.ParseIP(host)
-	if ip == nil {
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
 		return false
 	}
-	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || guestCGNAT.Contains(ip)
+	addr = addr.WithZone("").Unmap()
+	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+		addr.IsUnspecified() || guestCGNAT.Contains(addr)
 }
 
-// guestCGNAT is the shared address space (100.64.0.0/10) mesh VPNs hand out to machines.
-var guestCGNAT = &net.IPNet{IP: net.IPv4(100, 64, 0, 0), Mask: net.CIDRMask(10, 32)}
+// guestCGNAT is the shared address space (100.64/10) mesh VPNs hand out to machines.
+var guestCGNAT = netip.PrefixFrom(netip.AddrFrom4([4]byte{100, 64, 0, 0}), 10)
+
+func normalizeHost(h string) string {
+	h = strings.TrimRight(strings.ToLower(strings.TrimSpace(h)), ".")
+	if addr, err := netip.ParseAddr(h); err == nil {
+		return addr.WithZone("").Unmap().String()
+	}
+	return h
+}
 
 // hostOnly is a host with its port taken off, as the hub's public URL may carry one.
 func hostOnly(h string) string {
-	if u, err := url.Parse(h); err == nil && u.Hostname() != "" {
-		return u.Hostname()
+	h = strings.TrimSpace(h)
+	if h == "" {
+		return ""
 	}
-	host, _, err := net.SplitHostPort(h)
-	if err != nil {
-		return h
+	if strings.Contains(h, "://") {
+		if u, err := url.Parse(h); err == nil && u.Hostname() != "" {
+			return normalizeHost(u.Hostname())
+		}
 	}
-	return host
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		return normalizeHost(host)
+	}
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		return normalizeHost(h[1 : len(h)-1])
+	}
+	if i := strings.IndexAny(h, "/?#"); i >= 0 {
+		h = h[:i]
+		if host, _, err := net.SplitHostPort(h); err == nil {
+			return normalizeHost(host)
+		}
+		if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+			return normalizeHost(h[1 : len(h)-1])
+		}
+	}
+	return normalizeHost(h)
 }

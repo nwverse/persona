@@ -172,13 +172,24 @@ func (s *Service) spawnedTurnSettled(ctx context.Context, sess proto.Session, fa
 
 // relayOrQueue puts msg into assistant conversation to: now, or queued behind its turn (drainRelays sends it then).
 func (s *Service) relayOrQueue(ctx context.Context, to string, msg relayMsg) {
-	machine := s.settings(ctx).MachineID
+	s.relayOrQueueOn(ctx, s.directionMachine(ctx, s.settings(ctx), to), to, msg)
+}
+
+// relayOrQueueOn is relayOrQueue targeting an explicit machine (falling back to directionMachine when empty).
+func (s *Service) relayOrQueueOn(ctx context.Context, machine, to string, msg relayMsg) {
+	if machine == "" {
+		machine = s.directionMachine(ctx, s.settings(ctx), to)
+	}
 	c, ok := s.session(ctx, machine, to)
 	if !ok || c.Status == proto.StatusWorking || c.Starting || s.relayWaits(to, msg) {
 		if s.queueRelay(to, msg) > 0 {
 			s.publish(ctx) // shown waiting above its composer
-			if ok && c.Status != proto.StatusWorking && !c.Starting {
-				s.drainRelays(machine, []proto.Session{c})
+			if ok {
+				if c.Status != proto.StatusWorking && !c.Starting {
+					s.drainRelays(machine, []proto.Session{c})
+				} else {
+					s.drainIfIdle(ctx, machine, to)
+				}
 			}
 		}
 		return
@@ -190,6 +201,7 @@ func (s *Service) relayOrQueue(ctx context.Context, to string, msg relayMsg) {
 		s.logf("relay %s to %s: %v; queued", msg.Tool, short(to), err)
 		if s.queueRelay(to, msg) > 0 {
 			s.publish(ctx)
+			s.scheduleQueuedRetry(machine, to, err)
 		}
 	}
 }

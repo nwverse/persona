@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { PAGE_REPLY } from '../../runtime-sdk/index.js'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { createDshFiles } from '../lib/files.js'
 
@@ -119,7 +120,7 @@ test('pages a session from its log, read once while the file does not change', a
 test('session.items preserves full_size and avoids double-truncation on long tool outputs and messages', async (t) => {
   const { n, st, rt } = await setup(t)
   const longOutput = 'x'.repeat(10_000)
-  const longReply = 'y'.repeat(30_000)
+  const longReply = 'y'.repeat(PAGE_REPLY + 5_000)
   st.add('session-long', {}, [
     text(0, 'user', 'run it'),
     { type: 'tool/result', seq: 1, time: 0, surfaceOp: 'append', data: { message: { toolCallId: 'c1', content: [{ type: 'text', text: longOutput }], isError: false } } },
@@ -159,4 +160,21 @@ test('it stays off a node that cannot hand a send over', async (t) => {
   await new Promise((r) => setTimeout(r, 100))
   assert.equal(rt.connected, false)
   assert.equal(n.last('runtime.sessions'), undefined)
+})
+
+test('offline listing guards non-array archivedSessionIds and out-of-range timestamps', async (t) => {
+  const { n, st, rt } = await setup(t, {
+    json: {
+      [`${HOME}/storages/workspace.json`]: { global: { archivedSessionIds: { bad: true } } },
+    },
+  })
+  st.add('session-bad-mtime', { createdAt: Date.now() }, [], 1e20)
+  st.add('session-bad-all', { createdAt: 1e20 }, [], Number.NaN)
+  rt.start()
+  await n.ready
+  const { sessions } = await until('offline bad-ts inventory', () => n.last('runtime.sessions'))
+  const row = sessions.find((r) => r.session_id === 'session-bad-mtime')
+  assert.ok(row, 'session with valid createdAt should still be listed when mtime is out of range')
+  assert.ok(Number.isFinite(Date.parse(row.updated_at)))
+  assert.ok(Number.isSafeInteger(row.rev))
 })

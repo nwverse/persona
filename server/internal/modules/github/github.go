@@ -121,6 +121,7 @@ type Connector struct {
 	web       string
 	secrets   connectorwire.Secrets
 	dev       deviceLogin
+	devGen    uint64 // bumped on Reload, UseSecrets, forgetDevice, and committed device-store loads/saves
 	devLoaded bool
 	// devUnreadable: the last read of the secrets failed (the store is down, or the secret no longer opens).
 	devUnreadable bool
@@ -373,6 +374,7 @@ func (c *Connector) check(ctx context.Context) {
 	defer c.mu.Unlock()
 	if cred == c.acct.cred {
 		c.status.State, c.status.Error = c.explain(err)
+		c.status.LoginRefused = errors.Is(err, errUnauthorized)
 	}
 }
 

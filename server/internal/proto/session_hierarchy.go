@@ -131,6 +131,8 @@ type SessionHierarchy struct {
 	// PromptCacheMinTokens. Here so ordinary Session rows stay inside their 1,536-byte allocation size class; encoded as
 	// top-level "prompt_cache". Use Session.PromptCache / SetPromptCache.
 	PromptCache *PromptCache `json:"prompt_cache,omitempty"`
+	// ContextSampleAt is the runtime request/reply sample behind ContextTokens, not a session revision time.
+	ContextSampleAt time.Time `json:"context_sample_at,omitzero"`
 	// Routes lists the Persona-side routes reaching this session when more than one exists on its computer (#12604).
 	// Stored here so ordinary single-route rows stay inside Session's 1,536-byte allocation size class; encoded as
 	// the top-level "routes" key. Use Session.Routes / SetRoutes.
@@ -143,6 +145,12 @@ type SessionHierarchy struct {
 	// terminal input, #12604). Stored here so ordinary rows stay inside Session's 1,536-byte allocation size class;
 	// encoded as the top-level "external_turn" key only when true. Use Session.ExternalTurn / SetExternalTurn.
 	ExternalTurn bool `json:"external_turn,omitempty"`
+	// ArchiveSource records who or what archived the session (docs/protocol/protocol.md "Agent session archives").
+	// Stored here so ordinary rows stay inside Session's 1,536-byte allocation size class; encoded as the top-level
+	// "archive_source" key only when set. Use Session.ArchiveSource / SetArchiveSource.
+	ArchiveSource *ArchiveSource `json:"archive_source,omitempty"`
+	// AgentIntroduced marks Agent-introduced sessions (#19545); encoded as top-level "agent_introduced" when true.
+	AgentIntroduced bool `json:"agent_introduced,omitempty"`
 }
 
 // View is the session's five-phase view, nil from a hub that does not send one (FeatureAgentView) and on a row the
@@ -258,7 +266,7 @@ func (h *SessionHierarchy) empty() bool {
 		h.ParentMachineID == "" && h.A2ATaskID == "" && h.SubagentOrigin == "" &&
 		h.Children == nil && len(h.EngineHistory) == 0 && h.CompletedTodo == nil && len(h.Aliases) == 0 &&
 		len(h.BackgroundEnded) == 0 && h.ContextBreakdown == nil && h.OutputTokens == 0 && !h.Deleted && h.View == nil && !h.BotmuxExternalTrigger &&
-		h.BotmuxExternalTriggerReason == "" && h.PromptCache == nil && len(h.Routes) == 0 && h.RouteLease == nil && !h.ExternalTurn
+		h.BotmuxExternalTriggerReason == "" && h.PromptCache == nil && h.ContextSampleAt.IsZero() && len(h.Routes) == 0 && h.RouteLease == nil && !h.ExternalTurn && h.ArchiveSource == nil && !h.AgentIntroduced
 }
 
 // OutputTokensValue is the cumulative generated output recorded for the row.
@@ -353,6 +361,7 @@ func (s *Session) hierarchy() SessionHierarchy {
 	h.ContextBreakdown = h.ContextBreakdown.Clone()
 	h.Routes = slices.Clone(h.Routes)
 	h.RouteLease = h.RouteLease.Clone()
+	h.ArchiveSource = h.ArchiveSource.Clone()
 	return h
 }
 
@@ -573,6 +582,25 @@ func (s *Session) SetEngineHistory(legs []EngineLeg) {
 	s.setHierarchy(h)
 }
 
+// ConversationID is the machine-local ID used for archive and deletion records.
+// An identified Antigravity pane lists its conversation's own ID first among its aliases.
+// Other rows, including panes from older nodes without aliases, use their exact session ID.
+func (s *Session) ConversationID() string {
+	if aliases := s.Aliases(); s.Agent == "agy" && s.PaneID != "" && len(aliases) > 0 {
+		return aliases[0]
+	}
+	return s.SessionID
+}
+
+// SessionNamesID reports whether row is id or names id as another of its machine-known ids.
+// Node existence probes and manager inventory matching share this exact alias contract.
+func SessionNamesID(row Session, id string) bool {
+	if row.SessionID == id {
+		return true
+	}
+	return slices.Contains(row.Aliases(), id)
+}
+
 // Aliases are the other session ids the row's conversation is known by on its machine (SessionHierarchy.Aliases);
 // nil when none. Shared with the row's other copies: not to be changed.
 func (s *Session) Aliases() []string {
@@ -666,4 +694,44 @@ func (s *Session) FoldedState() string {
 		return StateUnread
 	}
 	return s.State
+}
+
+// ContextSampleTime is the runtime sample behind ContextTokens; zero means an older or unmeasured peer.
+func (s Session) ContextSampleTime() time.Time {
+	if s.Hierarchy == nil {
+		return time.Time{}
+	}
+	return s.Hierarchy.ContextSampleAt
+}
+
+// SetContextSampleTime replaces request sampling evidence without mutating shared row copies.
+func (s *Session) SetContextSampleTime(at time.Time) {
+	if s.ContextSampleTime().Equal(at) {
+		return
+	}
+	h := s.hierarchy()
+	h.ContextSampleAt = time.Time{}
+	if !at.IsZero() {
+		at = at.UTC()
+		h.ContextSampleAt = at
+	}
+	s.setHierarchy(h)
+}
+
+func (s *Session) AgentIntroduced() bool { return s.Hierarchy != nil && s.Hierarchy.AgentIntroduced }
+
+func (s *Session) SetAgentIntroduced(introduced bool) {
+	if s.AgentIntroduced() == introduced {
+		return
+	}
+	h := s.hierarchy()
+	h.AgentIntroduced = introduced
+	s.setHierarchy(h)
+}
+
+// IsAgentIntroduced reports explicit agent_introduced or subagent/child ancestry (#19545).
+func (s *Session) IsAgentIntroduced() bool {
+	return s != nil && (s.AgentIntroduced() || s.IsSubagent || s.IsCodexSubagent() ||
+		s.ParentSessionID != "" || s.AskingParentSessionID() != "" ||
+		s.SubagentOrigin() != "" || (s.RootSessionID != "" && s.RootSessionID != s.SessionID))
 }

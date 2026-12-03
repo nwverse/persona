@@ -46,6 +46,7 @@ Manifest fields:
 | `agent_tools` | Tools exposed to coding Agents, name globs; omitted means assistant only |
 | unlisted | Tools / writes excluded from model tool list, name globs; connector's frontend calls by name, e.g. Telegram tg CLI. Not permissions: direct calls still work, writes still gated, Agent access still `agent_tools` |
 | `confirm_always` | Optional write-name globs always requiring phone confirmation. Matching `connector_gate` allow, including *, clamped to confirm; deny unchanged. User app Send via `Registry.Run` bypasses gate, unaffected. Optional field, no version change |
+| `write_policies` | Optional promises about write actions, one per exact action: `{action, reversible?, resource_arg?, ledger?}` (`docs/extensions/connectors.md` "Write policies"). They can only make the gate ask less under the hub's own checks; an action whose name sends, pays, deletes or touches credentials is refused at load. Must equal the extension manifest's declaration. Optional field, no version change |
 | `poll_seconds` | `archive.changes` polling interval; 0 uses hub default |
 | kinds | Inbox item kinds; undeclared kind logs |
 | `meta_description` | Required iff meta declared; describes every event-meta field, inserted verbatim into association prompt, max 4000 characters |
@@ -56,7 +57,7 @@ Manifest fields:
 
 | Method | Parameters → result | Notes |
 | --- | --- | --- |
-| `status` | `{}` → `{state, account?, via?, error?, guide?, guide_url?, missing_scopes?, last_sync?, last_event?}` | Memory-only, no network; hub polls every 30 seconds (every 3 seconds while `starting`). `guide_url` is an optional page the App may open for a fix (for example an Open Platform permission page); `missing_scopes` names permissions when the connector can identify them. State `ok` / `starting` / `not_configured` / `not_signed_in` / `no_permission` / `rate_limited` / `error`; `error` carries a neutral progress or wait sentence for `starting` or `rate_limited` |
+| `status` | `{}` → `{state, account?, via?, error?, guide?, guide_url?, missing_scopes?, last_sync?, last_event?, sync_health?}` | Memory-only, no network; hub polls every 30 seconds (every 3 seconds while `starting`). `guide_url` is an optional page the App may open for a fix (for example an Open Platform permission page); `missing_scopes` names permissions when the connector can identify them. State `ok` / `starting` / `not_configured` / `not_signed_in` / `no_permission` / `rate_limited` / `error`; `error` carries a neutral progress or wait sentence for `starting` or `rate_limited` |
 | `catalog.list` | `{}` → `{sources: [...]}` | Optional `catalog`: source/tool metadata and recipes; validated without executing tools ("Source catalog" below) |
 | `catalog.call` | `{source, tool, args?}` → `{text}` | Current catalog only; non-read-only or missing tools answer `not_read_only`; args is an object, default `{}` |
 | `tools.list` | `{}` → `{tools: [{name, description, input_schema}]}` | Read-only tools, names prefixed `<id>_` |
@@ -91,6 +92,15 @@ Manifest fields:
 | `inbox.settle` | `{threads}` → `{settled: {thread: reason}}` | Settle declared; which still-open hub items are ended under current rules, e.g. older rules / no longer collected thread; hub marks done |
 | `machines.online` | `{machine}` → `{}` | Machines declared; user's computer just connected, allowing token-on-computer connector retry. Hub does not await reply |
 | `auth.get` / `auth.set` | `{}` / `{source, machine?, machine_name?}` → `{source, machine?, scopes?, scopes_known}` | User chooses auth source, hub stores (currently GitHub only: machine gh login / device-code login). `auth.set` **after each startup** and user change; program does not persist. Scopes present only if GitHub reports token permissions |
+
+The optional `sync_health` array carries the latest observations of the source's synchronization stages. Each record
+requires `stage` and `state`. An optional `subject` identifies an account or binding with an opaque identifier. The
+synchronization state can be `healthy`, `partial_failure`, `reconnect`, `disabled` or `degraded`. One binding can need
+reconnection while the connector as a whole is still `ok`. The optional `code` is a redacted reason. Use the times in
+`last_attempt_at`, `last_success_at` and `failure_since` when known. `failures` and `sustained` describe the active
+failure, and `last_p0_at` and `last_p1_at` keep notification times for cooldown. Programs that do not observe these
+stages can omit the array. See the `SyncHealth` definition in `schema/extension/connector.schema.json` for the fields
+and allowed values.
 
 An archive can attach a stable HTTP(S) `source_url` to a chat so project views can identify the same external
 source. `state` and `state_at` describe the source's delivery state. A deployment or user acceptance belongs

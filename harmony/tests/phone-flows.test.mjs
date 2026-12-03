@@ -5,7 +5,7 @@ import test from 'node:test';
 
 registerHooks({
   resolve(spec, ctx, next) {
-    if ((spec === '../core/PhoneSearchExcerpt' || spec === '../core/SessionNaming') && ctx.parentURL?.endsWith('.ets'))
+    if ((spec === '../core/PhoneSearchExcerpt' || spec === '../core/ModelLabel' || spec === '../core/SessionNaming') && ctx.parentURL?.endsWith('.ets'))
       return {url:new URL(spec+'.ts',ctx.parentURL).href,shortCircuit:true};
     if (spec.startsWith('.') && ctx.parentURL?.endsWith('.ets'))
       return {url:new URL(spec+'.ets',ctx.parentURL).href,shortCircuit:true};
@@ -136,7 +136,9 @@ test('horizontal drawer and peer gestures leave pushed pages, vertical scroll an
   assert.equal(pan(0,true,false,25,200,14,2),'open');assert.equal(pan(4,true,true,240,150,-15,2),'close');
   assert.equal(pan(0,true,false,280,200,-18,0),'agents');assert.equal(pan(1,true,false,130,210,18,0),'persona');
   assert.equal(pan(0,true,false,150,150,-18,0),'agents');
-  assert.equal(pan(1,true,false,7,150,18,0),'persona');
+  assert.equal(pan(1,true,false,7,150,18,0),'open');
+  assert.equal(pan(4,true,false,20,150,18,0),'open');
+  assert.equal(pan(1,true,false,28,150,18,0),'persona');
   assert.equal(pan(0,true,false,200,160,18,14),'open');
   for(const args of [[1,false,false,7,80,18,0],[0,true,false,280,800,-18,0],[0,true,false,280,180,-18,20]])
     assert.equal(pan(...args),'');
@@ -802,7 +804,7 @@ test('a foreground appearance change recreates just the retained session header 
 test('the phone More button follows the restored session when Files or Git returns to its parent', () => {
   const header = formSource.slice(formSource.indexOf('  @Builder compactPlaces()'),formSource.indexOf('  private parentIndexes()'));
   const button = formSource.slice(formSource.indexOf('  @Builder compactSessionMore()'),formSource.indexOf('  @Builder destinationMenus('));
-  assert.match(header,/this\.compactChatMenu\(this\.phoneTop\)[^\n]+\{\s*this\.compactSessionMore\(\)/);
+  assert.match(header,/this\.compactChatMenu\(this\.phoneTop\)[^\n]+\{(?:(?!else if)[\s\S])*?this\.compactSessionMore\(\)/);
   assert.match(button,/\.enabled\(this\.phoneChatActionsReady\)\.onClick\(\(\) => this\.showChatActions\(this\.phoneTop,this\.phoneParam\)\)/);
   assert.match(button,/\.bindMenu\(this\.chatTitleMenuVisible && this\.phoneChatActionsReady,/);
   const expression=formSource.match(/@Computed get phoneChatActionsReady\(\): boolean \{\s*return ([\s\S]+?);\s*\}/)[1];
@@ -873,4 +875,40 @@ test('clearing a compact settings query keeps the field active and dismissing st
   assert.doesNotMatch(clear,/onDismissSearch/);
   assert.match(source,/this\.field\.stopEditing\(\); this\.onDismissSearch\(\); \}\)\.id\('settings.close'\)/);
   assert.match(source,/style:this.showDismissSearch \? CancelButtonStyle.INVISIBLE : CancelButtonStyle.INPUT/);
+});
+
+test('the Codex start catalog refreshes just its owner and describes the selected model version',async()=>{
+  const paths=[];
+  const owner=makeOwner(async path=>{paths.push(path);return {agent:'codex',models:[
+    {id:'sol',name:'GPT',description:'GPT 6.2 Sol',efforts:['high']},
+    {id:'astra',name:'GPT',description:'GPT 6.2 Astra',efforts:['low']}]};});
+  const c=new AgentLaunchChoices();await c.loadModels(owner,'machine','codex',true);
+  assert.deepEqual(paths,['/api/v1/machines/machine/launchers/codex/models?purpose=agent.new&refresh=1']);
+  assert.deepEqual(c.models.map(choice=>choice.title),['GPT 6.2 Sol','GPT 6.2 Astra']);
+  c.updateEfforts('astra');assert.deepEqual(c.effortNames,['low']);
+  assert.equal(c.modelPresentation('sol','',{},true,key=>key).title,'GPT 6.2 Sol');
+});
+
+
+test('ChatExportSheet stacks card toggles cleanly without truncating Include Timestamps and locks shareCardCanvas to vp', () => {
+  const exportSrc = readFileSync(new URL('../entry/src/main/ets/components/ChatExportSheet.ets', import.meta.url), 'utf8');
+  const cardOptions = exportSrc.slice(exportSrc.indexOf("if (this.mode === 'card')"), exportSrc.indexOf('this.shareCardCanvas()'));
+  assert.match(cardOptions, /Column\(\{ space: 0 \}\)\s*\{\s*this\.optionRow\(tr\('export_include_timestamps'\)/);
+  assert.match(cardOptions, /Divider\(\)/);
+  assert.doesNotMatch(cardOptions, /\.borderRadius\(Tokens\.radiusCapsule\)\s*\.margin\(/);
+  assert.match(exportSrc, /maxLines\(2\)/);
+  const canvas = exportSrc.slice(exportSrc.indexOf('@Builder shareCardCanvas()'), exportSrc.indexOf('  build()'));
+  assert.match(canvas, /Tokens\.cappedFontVp\('secondary',\s*1,\s*false\)/);
+  assert.match(canvas, /Tokens\.typeLineHeightVp\('secondary',\s*1,\s*false\)/);
+  assert.match(canvas, /fixedType:\s*true/);
+  assert.match(canvas, /compactHeadings:\s*true/);
+  assert.match(canvas, /Tokens\.tabularNumerals/);
+
+  const ruleBar = readFileSync(new URL('../entry/src/main/ets/components/RuleSuggestionBar.ets', import.meta.url), 'utf8');
+  assert.match(ruleBar, /wrap:\s*FlexWrap\.Wrap/);
+  assert.match(ruleBar, /minHeight:\s*34/);
+
+  const talkCapsule = readFileSync(new URL('../entry/src/main/ets/components/ComposerTalkCapsule.ets', import.meta.url), 'utf8');
+  assert.match(talkCapsule, /minWidth:\s*160/);
+  assert.match(talkCapsule, /TextOverflow\.Ellipsis/);
 });

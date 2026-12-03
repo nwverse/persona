@@ -1,4 +1,5 @@
 import { isIP } from "node:net";
+import { extractLinkPairURI } from "./link-contract.cjs";
 import { isValidPin } from "./tls-pin.js";
 import type { HubPin } from "./tls-pin.js";
 import { parseHubAddress } from "./urls.js";
@@ -71,24 +72,7 @@ export function resolveHubAndPin(params: URLSearchParams): { readonly hub: HubAd
 
 /** Extract a clean `persona://link?...` or `jarvis://link?...` URI from raw input or a pasted CLI command. */
 export function extractPersonaLinkURL(raw: string): string | undefined {
-  const cleaned = stripOuterQuotes(raw.trim());
-  if (!cleaned) return undefined;
-  if (/^(?:persona|jarvis):\/\/link\?/i.test(cleaned) && !/[\s\u0000-\u001f\u007f]/.test(cleaned)) {
-    try {
-      const parsed = new URL(cleaned);
-      return (parsed.protocol === "persona:" || parsed.protocol === "jarvis:") && parsed.host === "link" && parsed.search ? parsed.href : undefined;
-    } catch {
-      return undefined;
-    }
-  }
-  const match = cleaned.match(/(?:persona|jarvis):\/\/link\?[^\s'"<>]+/i);
-  if (!match) return undefined;
-  try {
-    const parsed = new URL(match[0]);
-    return (parsed.protocol === "persona:" || parsed.protocol === "jarvis:") && parsed.host === "link" && parsed.search ? parsed.href : undefined;
-  } catch {
-    return undefined;
-  }
+  return extractLinkPairURI(raw);
 }
 
 /**
@@ -117,12 +101,15 @@ export function parseConnectInput(raw: string): ParsedConnectInput {
     };
   }
 
-  if (/^(?:persona|jarvis):\/\/pair(?:\?|$)/i.test(unquoted)) {
+  if (/^(?:persona|jarvis):\/\/pair(?:[/?#]|$)/i.test(unquoted)) {
     if (/[\u0000-\u001f\u007f\s]/.test(unquoted)) {
       throw new Error("Enter a valid pairing link.");
     }
-    const pair = new URL(unquoted);
-    if (pair.username || pair.password || pair.port || pair.hash) {
+    let pair: URL;
+    try { pair = new URL(unquoted); } catch {
+      throw new Error("Enter a valid pairing link.");
+    }
+    if ((pair.pathname && pair.pathname !== "/") || pair.username || pair.password || pair.port || pair.hash) {
       throw new Error("Enter a valid pairing link.");
     }
     const token = pair.searchParams.get("token")?.trim() ?? "";
@@ -156,19 +143,28 @@ export function parseConnectInput(raw: string): ParsedConnectInput {
       throw new Error("The Hub address cannot contain credentials.");
     }
     const hashParams = new URLSearchParams(parsedURL.hash.replace(/^#/, ""));
-    const token = (hashParams.get("token") ?? parsedURL.searchParams.get("token"))?.trim() ?? "";
+    const token = hashParams.get("token")?.trim() || parsedURL.searchParams.get("token")?.trim() || "";
     if (token && !/[\u0000-\u0020\u007f]/.test(token) && token.length <= 2048) {
       const clean = new URL(parsedURL);
       clean.search = "";
       clean.hash = "";
-      const hub = parseHubAddress(clean.href);
-      const initial = new URL(hub.url);
+      const pinParams = new URLSearchParams({ url: clean.href });
+      const tls = parsedURL.searchParams.get("tls")?.trim() || hashParams.get("tls")?.trim() || "";
+      const fp = parsedURL.searchParams.get("fp")?.trim() || hashParams.get("fp")?.trim() || "";
+      if (tls) pinParams.set("tls", tls);
+      if (fp) pinParams.set("fp", fp);
+      const resolved = resolveHubAndPin(pinParams);
+      if (!resolved) {
+        throw new Error("Enter a valid HTTP or HTTPS Hub address.");
+      }
+      const initial = new URL(resolved.hub.url);
       initial.hash = `token=${encodeURIComponent(token)}`;
       return {
         kind: "hub",
-        hub,
+        hub: resolved.hub,
         initialURL: initial.href,
         autoSignIn: true,
+        ...(resolved.pin ? { pin: resolved.pin } : {}),
       };
     }
   }

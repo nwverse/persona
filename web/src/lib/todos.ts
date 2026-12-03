@@ -1,3 +1,4 @@
+import type { TodoGoalReview } from "./criterion-evidence-wire";
 import { formatDate, t } from "../i18n";
 import { currentHeaders, noteItemManager, stampedHeaders } from "./manager-choice";
 import { acceptanceStands, decisionDismissed, linkedParkInteraction, linkedParkOwnerAsk, parkInteractionID, reviewState, type Supervision } from "./supervision";
@@ -118,7 +119,21 @@ export interface TodoCreateOptions {
 /** What the hub last read of a PR on GitHub (pr_status.go). */
 export interface PRFacts { url: string; title?: string; head_oid?: string; state: "open" | "merged" | "closed"; draft: boolean; review: "required" | "approved" | "changes_requested" | "pending"; checks: "failure" | "pending" | "success" | "none"; conflicts: boolean; checked_at: string }
 
+export interface TaskResultReport {
+  id: string;
+  state: "waiting" | "sending" | "delivered" | "retryable" | "unconfirmed";
+  conversation?: string;
+  can_send?: boolean;
+  reason?: string;
+}
+
 export interface Todo {
+  /** Server-classified goal review; null clears it after a formal scope change. Older hubs omit it. */
+  goal_review?: TodoGoalReview | null;
+  category_id?: string;
+  category_source?: "auto_rule" | "auto_ai" | "manual";
+  /** The current Agent result's reporting status, supplied by the hub. */
+  result_report?: TaskResultReport;
   /** Hub projection on list and detail reads. Older hubs omit it. */
   wait?: TodoWait | null;
   /** The manager-selected wait with its exact target identity. */
@@ -237,6 +252,28 @@ export interface Todo {
   active_blockers?: TodoActiveBlocker[];
   /** Read-only direct child progress summary on parent goals, populated only when todos_v2 === true (#16432). */
   child_summary?: TodoChildSummary;
+}
+
+/** The Web's two item types, including explicit aliases accepted on reads. */
+export function explicitTodoItemType(itemType: Todo["item_type"]): "personal" | "task" | undefined {
+  switch (itemType) {
+    case "personal":
+    case "quick":
+    case "concern":
+      return "personal";
+    case "task":
+    case "goal":
+      return "task";
+  }
+}
+
+/** The hub's item type wins, followed by its audience and the task fields sent by older hubs. */
+export function isAgentTask(todo: Pick<Todo, "item_type" | "audience" | "agents" | "supervision" | "origin" | "plan_id" | "brief" | "start_error">): boolean {
+  const explicit = explicitTodoItemType(todo.item_type);
+  if (explicit) return explicit === "task";
+  if (todo.audience === "autonomous") return true;
+  if (todo.audience === "human") return false;
+  return Boolean(todo.agents?.length || todo.supervision || todo.origin || todo.plan_id || todo.brief || todo.start_error);
 }
 
 /** Whether this closed to-do was cancelled, including the legacy supervision-only representation. */

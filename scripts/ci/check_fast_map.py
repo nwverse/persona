@@ -113,6 +113,8 @@ TABLE = (
         (("spec/fixtures/*",), ()),
         # test_gen_tokens.py and test_gen_icon_meanings.py, in the suites below.
         (("spec/tokens/*", "spec/icons/*"), ()),
+        # test_cross_client_tracking.py, in the suites below.
+        (("spec/cross-client-tracking.yaml",), ()),
         (("server/internal/*/*", "server/cmd/*/*", "server/plugins/*/*", "server/scripts/*/*"), ("go-package",)),
         # A file directly in server/plugins/ is the plugins package, which the repo-wide guards run.
         (("server/plugins/*",), ()),
@@ -311,6 +313,11 @@ TABLE = (
          ("scripts/release/test_debug_switches.py", "scripts/release/test_release_debug_guard.py",
           "scripts/test/test_apple_release_switch_names.py")),
     ),
+    # The Release binary's Swift protocol conformance guard (#17178): release.sh runs it before export/upload.
+    (
+        (("scripts/release/check_swift_conformances.py", "scripts/release/release.sh"),
+         ("scripts/release/test_check_swift_conformances.py",)),
+    ),
     # test_docker_entrypoint.py also reads the root Dockerfile.
     (
         (("deploy/docker/*", "docs/operations/docker.md", "Dockerfile"), ("scripts/test/test_docker_entrypoint.py",)),
@@ -337,6 +344,12 @@ TABLE = (
          ("scripts/test/test_counts_surfaces.py", "scripts/test/test_counts_agreement.py")),
         (("docs/plans/plan-derived-counts.md", "schema/wire/counts.schema.json", *_counts_table_files()),
          ("scripts/test/test_counts_surfaces.py",)),
+    ),
+    # Cross-client tracking matrix (#21633): validates spec/cross-client-tracking.yaml and byte-exact generation of
+    # docs/cross-client-tracking.md without binding unrelated Web files.
+    (
+        (("spec/cross-client-tracking.yaml", "docs/cross-client-tracking.md"),
+         ("scripts/ci/test_cross_client_tracking.py",)),
     ),
 )
 

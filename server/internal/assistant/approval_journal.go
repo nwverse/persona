@@ -11,12 +11,13 @@ import (
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const (
 	approvalJournalKey           = "assistant.approval_clarifications"
-	approvalRestartCancelledText = "The assistant restarted, so nothing was applied and the retained operation was cancelled without executing. Ask for a fresh approval card if the change is still wanted."
+	approvalRestartCancelledText = prompts.ApprovalRestartCancelledText
 	invalidationSummaryRunes     = 200
 	invalidationLabelRunes       = 80
 )
@@ -100,8 +101,8 @@ func (s *Service) loadApprovalJournalLocked(ctx context.Context) bool {
 	}
 	b.list, b.loaded = list, true
 	// Reconnect may load the journal before the scheduler. Gate result delivery
-	// before an owner can claim a restored command from this batch.
-	b.recovering = b.recovering || slices.ContainsFunc(list, approvalJournalEntry.unansweredDetached)
+	// before an owner can claim a restored command or durable prepared card from this batch.
+	b.recovering = b.recovering || slices.ContainsFunc(list, approvalJournalEntry.unansweredWaiting)
 	return true
 }
 
@@ -621,6 +622,7 @@ func (s *Service) deliverApprovalResult(a approvalJournalEntry) error {
 		}
 		if !pending {
 			a.Result = consumedContinuationText(a.ID)
+			a.Status = "consumed"
 		}
 	}
 	if _, deleted, err := s.deletedConversation(ctx, a.MachineID, a.SessionID); err != nil {
@@ -644,7 +646,8 @@ func (s *Service) deliverApprovalResult(a approvalJournalEntry) error {
 		title = "Question result"
 	}
 	msg := relayMsg{From: approvalResultFrom + a.ID, FromTitle: title, Tool: askAnswerTool,
-		Text: a.Result, At: a.UpdatedAt, Private: a.Private, Continuation: a.Continuation, ContinuationDigest: a.Fingerprint}
+		Text: a.Result, ApprovalResultMarker: a.resultMarker(), At: a.UpdatedAt, Private: a.Private,
+		Continuation: a.Continuation, ContinuationDigest: a.Fingerprint}
 	if msg.At.IsZero() {
 		msg.At = time.Now().UTC()
 	}
@@ -653,7 +656,7 @@ func (s *Service) deliverApprovalResult(a approvalJournalEntry) error {
 	}
 	working, placeholder := false, false
 	if c, ok := s.session(ctx, a.MachineID, a.SessionID); ok {
-		working = c.Status == proto.StatusWorking || c.Starting
+		working = c.Status == proto.StatusWorking || c.Starting || (a.Continuation && c.Status == proto.StatusBlocked)
 		placeholder = c.LogicalPlaceholder || (c.Assistant && c.Cwd == "" && c.Space == "" && s.isLogicalOfflineRow(c))
 	}
 	if !working {
@@ -670,6 +673,26 @@ func (s *Service) deliverApprovalResult(a approvalJournalEntry) error {
 		}
 	}
 	return s.queueApprovalResult(a.MachineID, a.SessionID, msg)
+}
+
+func (a approvalJournalEntry) resultMarker() string {
+	if a.Kind == proto.IxQuestion {
+		return prompts.ApprovalResultMarker(a.ID, "invalidated", "question", "")
+	}
+	status := a.Status
+	switch {
+	case status == "resolved":
+		status = "applied"
+	case status == "cancelled" && strings.HasSuffix(a.Result, approvalRestartCancelledText):
+		status = "invalidated"
+	}
+	// The original summary can be shell text or other data supplied to the card.
+	// Only the fixed tool description is safe to repeat as display metadata.
+	summary := ""
+	if a.Fingerprint != "" || a.Continuation {
+		summary = detachedApprovalResultSummary
+	}
+	return prompts.ApprovalResultMarker(a.ID, status, "approval", summary)
 }
 
 func consumedContinuationText(id string) string {
@@ -693,6 +716,7 @@ func (s *Service) tryQueuedApprovalRelay(ctx context.Context, machine, to string
 	}
 	if !pending {
 		msg.Text = consumedContinuationText(id)
+		msg.ApprovalResultMarker = prompts.ApprovalResultMarker(id, "consumed", "approval", detachedApprovalResultSummary)
 	}
 	return s.tryQueuedRelayText(ctx, machine, to, original, msg)
 }
@@ -831,6 +855,12 @@ func (a approvalJournalEntry) unansweredDetached() bool {
 	return a.Status == "" && a.Result == "" && !a.Finalized && !a.Accepted && a.Fingerprint != "" && !a.WaitingUntil.IsZero()
 }
 
+// unansweredWaiting matches either a detached command or a durable prepared card
+// retained past restart.
+func (a approvalJournalEntry) unansweredWaiting() bool {
+	return a.Status == "" && a.Result == "" && !a.Finalized && !a.Accepted && !a.WaitingUntil.IsZero()
+}
+
 // Unlike the original node hook, which may refresh its display timestamp, the
 // stored row and waiting journal carry the manager's canonical creation time.
 func (a approvalJournalEntry) matchesStored(ix proto.Interaction) bool {
@@ -906,9 +936,10 @@ func (s *Service) recoverManagerApprovalJournals() {
 	s.recoverApprovalJournals(ctx)
 }
 
-// recoverApprovalJournals leaves complete unanswered detachable cards for
-// interaction restore. An interrupted apply remains uncertain.
+// recoverApprovalJournals leaves complete unanswered detachable and durable
+// prepared cards for interaction restore. An interrupted apply remains uncertain.
 func (s *Service) recoverApprovalJournals(ctx context.Context) {
+	s.reconcileInterruptedPreparedApprovals(ctx)
 	b := &s.approvals
 	b.mu.Lock()
 	if b.recoverySeq != 0 && ctx.Err() != nil {
@@ -926,10 +957,15 @@ func (s *Service) recoverApprovalJournals(ctx context.Context) {
 	var recovered []approvalJournalEntry
 	changed := false
 	var needSummary []string
-	var candidates []approvalJournalEntry
+	var detachedCandidates []approvalJournalEntry
+	var durableCandidates []approvalJournalEntry
 	for i := range b.list {
-		if a := b.list[i]; !a.live && a.unansweredDetached() {
-			candidates = append(candidates, a)
+		if a := b.list[i]; !a.live {
+			if a.unansweredDetached() {
+				detachedCandidates = append(detachedCandidates, a)
+			} else if a.Status == "" && a.Result == "" && !a.Finalized && !a.Accepted {
+				durableCandidates = append(durableCandidates, a)
+			}
 		}
 		if b.list[i].Result == "" && !b.list[i].live && b.list[i].Summary == "" {
 			needSummary = append(needSummary, b.list[i].ID)
@@ -944,11 +980,24 @@ func (s *Service) recoverApprovalJournals(ctx context.Context) {
 		}
 	}
 
-	waiting := make(map[approvalJournalEntry]bool, len(candidates))
-	for _, a := range candidates {
+	waiting := make(map[approvalJournalEntry]bool, len(detachedCandidates)+len(durableCandidates))
+	for _, a := range detachedCandidates {
 		keep, err := s.retainDetachedWaiting(ctx, a)
 		if err != nil {
 			s.logf("read waiting detached approval %s: %v", a.ID, err)
+			b.mu.Lock()
+			if b.recoverySeq == seq {
+				s.retryApprovalRecoveryLocked()
+			}
+			b.mu.Unlock()
+			return
+		}
+		waiting[a] = keep
+	}
+	for _, a := range durableCandidates {
+		keep, err := s.retainDurableWaiting(ctx, a)
+		if err != nil {
+			s.logf("read waiting durable approval %s: %v", a.ID, err)
 			b.mu.Lock()
 			if b.recoverySeq == seq {
 				s.retryApprovalRecoveryLocked()
@@ -1059,7 +1108,7 @@ func (s *Service) finalizeRecoveredApprovals(ctx context.Context, seq uint64, re
 	b.recovering, b.recoveryDone = false, true
 	var waiting []approvalJournalEntry
 	for _, a := range b.list {
-		if !a.live && a.unansweredDetached() {
+		if !a.live && a.unansweredWaiting() {
 			waiting = append(waiting, a)
 		}
 	}
@@ -1069,7 +1118,7 @@ func (s *Service) finalizeRecoveredApprovals(ctx context.Context, seq uint64, re
 		// startup sweep and install the waiting cards before accepting answers.
 		s.restoreInteractions(ctx)
 		for _, a := range waiting {
-			if !s.ownsDetachedWaiting(a) {
+			if !s.ownsDetachedWaiting(a) && !s.ownsDurableWaiting(a) {
 				// Expiry or a transient restore failure may have left the journal
 				// without a live timer. Reconcile it, keeping delivery available.
 				b.mu.Lock()

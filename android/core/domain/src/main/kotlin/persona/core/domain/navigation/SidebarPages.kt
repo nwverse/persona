@@ -10,13 +10,19 @@ import persona.core.contracts.api.isValidSidebarGroupId
 import kotlin.random.Random
 
 /**
- * How many extension pages stay in the main sidebar list by default before later ones wait under More
+ * Everyday built-in pages that stay in the main sidebar list by default
+ * (matching `TOP_PAGES` in `web/src/lib/sidebar-pages.ts`).
+ */
+val SIDEBAR_TOP_PAGES: Set<String> = setOf("home", "inbox", "todos")
+
+/** Canonical key for the Settings sidebar page (`"settings"` in `/api/v1/navigation`). */
+const val SIDEBAR_SETTINGS_PAGE = "settings"
+
+/**
+ * How many grouped extension pages stay in the main sidebar list by default before later ones wait under More
  * (matching `EXTENSION_CAP` in `web/src/lib/sidebar-pages.ts`).
  */
 const val SIDEBAR_EXTENSION_CAP = 3
-
-/** The page that is never hidden or moved out of the default Pages group (`LOCKED` in Web). */
-const val SIDEBAR_LOCKED_PAGE = "settings"
 
 /**
  * Returns [keys] in the user's [order]. Any key absent from [order] (a newly added page or extension) is inserted
@@ -41,29 +47,57 @@ fun orderedSidebarPages(keys: List<String>, order: List<String>): List<String> {
 }
 
 /**
- * Computes which [keys] remain visible in the main sidebar list vs waiting under More (`inList` in Web):
- * Settings is always included; explicit `hidden` / `shown` choices override defaults; undecided built-in pages stay
- * shown; undecided extension pages stay shown until [SIDEBAR_EXTENSION_CAP] extension pages are in the list.
+ * Single source of truth for whether each page stays in the sidebar list rather than waiting under More
+ * (matching `inList` in `web/src/lib/sidebar-pages.ts`):
+ * - Explicit `hidden` always folds the page under More.
+ * - Explicit `shown` or assignment to a valid active group (`prefs.assign[k]` in active group ids) keeps it in the list.
+ * - Everyday built-in pages in [SIDEBAR_TOP_PAGES] (`home`, `inbox`, `todos`) stay in the list by default.
+ * - Extension pages whose manifest declares an active (non-removed) group stay in that group while fewer than
+ *   [SIDEBAR_EXTENSION_CAP] extension pages are in the list (counted in the order of [pages]).
+ * - Every other page (other built-in pages, Settings, and ungrouped extension pages) waits under More by default.
  */
-fun inSidebarList(keys: List<String>, prefs: SidebarPrefs): Set<String> {
+fun <T> inSidebarList(
+    pages: List<T>,
+    prefs: SidebarPrefs,
+    keyOf: (T) -> String,
+    groupOf: (T) -> SidebarPageGroup?,
+): Set<String> {
+    val validGroupIds = sidebarPageGroups(pages, prefs, groupOf).mapTo(LinkedHashSet()) { it.id }
     val shown = prefs.shown.toSet()
     val hidden = prefs.hidden.toSet()
-    var extensions = keys.count { isExtensionSidebarPage(it) && it in shown && it !in hidden }
+    fun placed(key: String): Boolean {
+        val moved = prefs.assign[key]
+        return moved != null && moved in validGroupIds
+    }
+    var extensions = pages.count { page ->
+        val key = keyOf(page)
+        isExtensionSidebarPage(key) && key !in hidden && (key in shown || placed(key))
+    }
     val out = LinkedHashSet<String>()
-    for (k in keys) {
-        when {
-            k == SIDEBAR_LOCKED_PAGE -> out.add(k)
-            k in hidden -> Unit
-            k in shown -> out.add(k)
-            !isExtensionSidebarPage(k) -> out.add(k)
-            extensions < SIDEBAR_EXTENSION_CAP -> {
-                out.add(k)
+    for (page in pages) {
+        val key = keyOf(page)
+        if (key in hidden) continue
+        if (key in shown || placed(key) || key in SIDEBAR_TOP_PAGES) {
+            out.add(key)
+        } else {
+            val declaredGroupId = groupOf(page)?.id
+            if (
+                isExtensionSidebarPage(key) &&
+                !declaredGroupId.isNullOrEmpty() &&
+                declaredGroupId in validGroupIds &&
+                extensions < SIDEBAR_EXTENSION_CAP
+            ) {
+                out.add(key)
                 extensions++
             }
         }
     }
     return out
 }
+
+/** Convenience overload for bare page keys (no declared extension groups), matching `inList(string[], prefs)`. */
+fun inSidebarList(keys: List<String>, prefs: SidebarPrefs): Set<String> =
+    inSidebarList(keys, prefs, keyOf = { it }, groupOf = { null })
 
 /** Split of pages into the main sidebar list and what waits under More, both in user order. */
 data class ArrangedSidebarPages<T>(
@@ -75,6 +109,7 @@ fun <T> arrangeSidebarPages(
     pages: List<T>,
     prefs: SidebarPrefs,
     keyOf: (T) -> String,
+    groupOf: (T) -> SidebarPageGroup? = { null },
 ): ArrangedSidebarPages<T> {
     val byKey = LinkedHashMap<String, T>(pages.size)
     val defaultKeys = ArrayList<String>(pages.size)
@@ -82,13 +117,12 @@ fun <T> arrangeSidebarPages(
         val key = keyOf(page)
         if (byKey.putIfAbsent(key, page) == null) defaultKeys.add(key)
     }
-    val orderedKeys = orderedSidebarPages(defaultKeys, prefs.order)
-    val listed = inSidebarList(orderedKeys, prefs)
-    val shown = ArrayList<T>(orderedKeys.size)
+    val orderedPages = orderedSidebarPages(defaultKeys, prefs.order).mapNotNull { byKey[it] }
+    val listed = inSidebarList(orderedPages, prefs, keyOf, groupOf)
+    val shown = ArrayList<T>(orderedPages.size)
     val more = ArrayList<T>()
-    for (key in orderedKeys) {
-        val page = byKey[key] ?: continue
-        if (key in listed) shown.add(page) else more.add(page)
+    for (page in orderedPages) {
+        if (keyOf(page) in listed) shown.add(page) else more.add(page)
     }
     return ArrangedSidebarPages(shown = shown, more = more)
 }
@@ -133,14 +167,13 @@ fun <T> sidebarPageGroups(
     return out
 }
 
-/** Resolves which group id owns a page (`groupOf` in `web/src/lib/sidebar-pages.ts`); Settings always stays in `""`. */
+/** Resolves which group id owns a page (`groupOf` in `web/src/lib/sidebar-pages.ts`). */
 fun sidebarGroupForPage(
     key: String,
     declaredGroupId: String?,
     prefs: SidebarPrefs,
     validGroupIds: Set<String>,
 ): String {
-    if (key == SIDEBAR_LOCKED_PAGE) return ""
     val assigned = prefs.assign[key]
     if (assigned != null && assigned in validGroupIds) return assigned
     return if (!declaredGroupId.isNullOrEmpty() && declaredGroupId in validGroupIds) declaredGroupId else ""
@@ -165,7 +198,7 @@ fun <T> arrangeSidebarSections(
     keyOf: (T) -> String,
     groupOf: (T) -> SidebarPageGroup?,
 ): ArrangedSidebarSections<T> {
-    val arranged = arrangeSidebarPages(pages, prefs, keyOf)
+    val arranged = arrangeSidebarPages(pages, prefs, keyOf, groupOf)
     val groups = sidebarPageGroups(pages, prefs, groupOf)
     val validIds = groups.mapTo(LinkedHashSet()) { it.id }
     val buckets = LinkedHashMap<String, MutableList<T>>(groups.size).apply {
@@ -195,14 +228,15 @@ fun generateSidebarUserGroupId(
     return "u:$ts$suffix"
 }
 
-/** Moves [key] between main list (`shown = true`) and More (`shown = false`). Settings is locked and ignored. */
-fun SidebarPrefs.withSidebarPageShown(key: String, shown: Boolean): SidebarPrefs {
-    if (key == SIDEBAR_LOCKED_PAGE) return this
-    return copy(
-        shown = if (shown) this.shown.filterNot { it == key } + key else this.shown.filterNot { it == key },
-        hidden = if (shown) hidden.filterNot { it == key } else hidden.filterNot { it == key } + key,
-    )
-}
+/** Moves [key] between main list (`shown = true`) and More (`shown = false`); the choice sticks over defaults. */
+fun SidebarPrefs.withSidebarPageShown(key: String, shown: Boolean): SidebarPrefs = copy(
+    shown = if (shown) this.shown.filterNot { it == key } + key else this.shown.filterNot { it == key },
+    hidden = if (shown) hidden.filterNot { it == key } else hidden.filterNot { it == key } + key,
+)
+
+/** Shows a newly turned-on optional page unless the user already placed it (`showTurnedOnPage` in Web). */
+fun SidebarPrefs.withTurnedOnSidebarPage(key: String): SidebarPrefs =
+    if (key in shown || key in hidden || key in assign) this else withSidebarPageShown(key, true)
 
 /** Writes the full page order list. */
 fun SidebarPrefs.withSidebarPageOrder(keys: List<String>): SidebarPrefs = copy(order = keys.toList())
@@ -294,8 +328,15 @@ fun SidebarPrefs.withSidebarGroupRemoved(groupId: String): SidebarPrefs {
     return copy(groups = nextGroups, assign = nextAssign, removed = nextRemoved)
 }
 
-/** Assigns page [key] to [groupId] (`""` for Pages); Settings always stays in Pages. */
-fun SidebarPrefs.withSidebarPageGroup(key: String, groupId: String): SidebarPrefs {
-    if (key == SIDEBAR_LOCKED_PAGE) return this
-    return copy(assign = assign + (key to groupId))
-}
+/** Removes any explicit group assignment for [key], returning it to its default group (`clearPageGroup` in Web). */
+fun SidebarPrefs.withSidebarPageGroupCleared(key: String): SidebarPrefs =
+    if (key !in assign) this else copy(assign = assign - key)
+
+/**
+ * Assigns page [key] to [groupId] (`""` for Pages) and clears any explicit hide so the moved page appears there
+ * (matching `setPageGroup` in `web/src/lib/sidebar-pages.ts`).
+ */
+fun SidebarPrefs.withSidebarPageGroup(key: String, groupId: String): SidebarPrefs = copy(
+    hidden = hidden.filterNot { it == key },
+    assign = assign + (key to groupId),
+)

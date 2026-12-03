@@ -16,6 +16,8 @@ export interface CallbackAction {
 
 function stringValues(value: unknown): Values {
   if (value === null || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid action values");
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) throw new Error("invalid action values");
   const entries = Object.entries(value);
   if (entries.length > 128 || entries.some(([key, item]) => key.length > 256 || typeof item !== "string" || item.length > 16384)) {
     throw new Error("invalid action values");
@@ -40,7 +42,7 @@ export type UIProps<T> = T extends Wire.Action ? NativeAction | CallbackAction
   : T extends object ? { [K in keyof T]: UIProps<T[K]> }
   : T;
 export type NativeType = Exclude<Wire.Component["type"], "html">;
-export type ComponentProps<T extends NativeType> = UIProps<Omit<Extract<Wire.Component, { type: T }>, "type" | "key" | (T extends "grid" | "carousel" ? "tiles" : never)>> & { key: string }
+export type ComponentProps<T extends NativeType> = UIProps<Omit<Extract<Wire.Component, { type: T }>, "type" | "key" | (T extends "grid" | "carousel" ? "tiles" : T extends "progress" ? "style" : never)>> & { key: string }
   & (T extends "grid" | "carousel" ? { tiles: UIProps<Wire.Tile & { key: string }>[] } : {});
 export type ViewProps = UIProps<Omit<Wire.View, "sections" | "pages" | "fallback">> & { key: string; children?: Node };
 export type SectionProps = UIProps<Omit<Wire.Section, "items" | "key">> & { key: string; children?: Node };

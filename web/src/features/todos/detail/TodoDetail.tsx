@@ -71,6 +71,8 @@ import { RAW_TODO_ID_RE, validateExternalPRUrl } from "./blocker-links";
 import { ADD_CHIP_ORDER, DetailAddChip } from "./DetailAddChip";
 import { DecisionsSection } from "./DecisionsSection";
 import { HeldForBriefing } from "./HeldForBriefing";
+import { TodoCategoryEditor } from "../categories/TodoCategoryEditor";
+import type { TodoCategoryCatalog } from "../categories/useTodoCategorySettings";
 import { TodoDetailActions } from "./TodoDetailActions";
 import { DetailAuditDisclosure, ResponsibleSection, ThreadSection } from "./TodoDetailAudit";
 import { TodoAddPRBlockerForm, TodoDetailFocusBanner } from "./TodoDetailFocusBanner";
@@ -83,10 +85,13 @@ import { TodoPlanEditor } from "./TodoPlanEditor";
 const TaskBriefPanel = lazy(() => import("../../../views/assistant/TaskBrief").then((m) => ({ default: m.TaskBriefPanel })));
 const WorkspaceNaming = lazyPage(() => import("../../../ui/WorkspaceNaming").then((m) => m.WorkspaceNaming));
 const TaskBriefHistory = lazy(() => import("../../../views/assistant/TaskBrief").then((m) => ({ default: m.TaskBriefHistory })));
+const TodoTimeline = lazy(() => import("../../../views/todos/TodoTimelineLazy").then((m) => ({ default: m.TodoTimeline })));
 // the question a failed start's tab stopped on, answered on its page (#10365): only for such a failure
 const ShellQuestion = lazy(() => import("../../../views/ShellQuestionCard"));
 export function TodoDetail({
   todo,
+  categoryCatalog,
+  categoryManager,
   owner,
   activeAgents,
   releasedAgents,
@@ -114,6 +119,8 @@ export function TodoDetail({
   mergeTrainBadge,
 }: {
   todo: Todo;
+  categoryCatalog?: TodoCategoryCatalog;
+  categoryManager?: string;
   owner: string;
   activeAgents: TodoAgent[];
   releasedAgents: TodoAgent[];
@@ -970,6 +977,7 @@ export function TodoDetail({
           {t("todos.cancelled_reason", { reason: cancellationReason(todo) })}
         </p>
       )}
+      {categoryCatalog && <TodoCategoryEditor todo={todo} owner={owner} catalog={categoryCatalog} shownManager={categoryManager} />}
       {failedStart && (
         <p className="mt-2 text-meta leading-[1.6] text-red" data-testid="todo-detail-start-failed">
           {t("todos.start_failed", { error: todo.start_error ?? "" })}
@@ -1035,6 +1043,11 @@ export function TodoDetail({
         </Suspense>
       )}
       <LatestReport todo={todo} />
+      {/* Local boundary so the timeline's on-demand chunk never suspends the route-level page fallback while the
+          detail is already open. */}
+      <Suspense fallback={null}>
+        <TodoTimeline todoId={todo.id} manager={todo.manager} updatedAt={todo.updated_at} />
+      </Suspense>
 
       {/* Code task stages from the hub. Its PR link is not drawn again here: the repository links below are the one
           place a task's issues and PRs are shown (legacy ones included). */}

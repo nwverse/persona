@@ -20,6 +20,10 @@ func (s *Service) toolRepositoryAdd(ctx context.Context, machine, self string, r
 	if err := repositoryArguments(raw, &in); err != nil {
 		return "", repositoryAddNotApplied(err)
 	}
+	return s.proposeRepositoryAdd(ctx, machine, self, "repository_add", in)
+}
+
+func (s *Service) proposeRepositoryAdd(ctx context.Context, machine, self, tool string, in repositorySaveRequest) (string, error) {
 	binding, err := s.repositorySaveBinding(withProviderBudget(ctx), in, "")
 	if err != nil {
 		return "", repositoryAddNotApplied(s.repositoryToolError(ctx, err))
@@ -49,12 +53,17 @@ func (s *Service) toolRepositoryAdd(ctx context.Context, machine, self string, r
 		summary += "\n" + i18n.T(lang, "assistant-repository_tools.agent_check", i18n.Args{"url": binding.AgentCheckURL})
 	}
 	now := time.Now().UTC()
-	outcome, err := s.waitPreparedCard(ctx, proto.Interaction{ID: "ix_" + randomHex(6), MachineID: machine, SessionID: self,
-		Kind: proto.IxPermission, ToolName: "repository_add", Summary: summary, ToolInput: repositoryAddCard(binding, in.SaveMode), SessionTitle: "Persona",
-		DecisionClass: proto.DecisionDirection, CreatedAt: now, ExpiresAt: now.Add(settingCardWait)}, approvalops.Operation{
-		Replacement: machine + "\x00" + self + "\x00repository\x00" + binding.Identity.Provider + "\x00" + binding.Identity.CanonicalURL,
-		Denied:      "The user declined the change: nothing changed.",
-		Unanswered:  prompts.RenderSettingUnanswered(),
+	card := proto.Interaction{ID: "ix_" + randomHex(6), MachineID: machine, SessionID: self,
+		Kind: proto.IxPermission, ToolName: tool, Summary: summary, ToolInput: repositoryAddCard(binding, in.SaveMode), SessionTitle: "Persona",
+		DecisionClass: proto.DecisionDirection, CreatedAt: now, ExpiresAt: now.Add(settingCardWait)}
+	replacement := machine + "\x00" + self + "\x00repository\x00" + binding.Identity.Provider + "\x00" + binding.Identity.CanonicalURL
+	deniedText := "The user declined the change: nothing changed."
+	unansweredText := prompts.RenderSettingUnanswered()
+	outcome, err := s.waitPreparedCard(ctx, card, approvalops.Operation{
+		Replacement: replacement,
+		Denied:      deniedText,
+		Unanswered:  unansweredText,
+		Durable:     buildRepositoryAddDurable(machine, self, tool, in, binding, card, replacement, deniedText, unansweredText),
 		Apply: func(ctx context.Context, _ proto.Resolution) (string, error) {
 			// A duplicate added while the owner read or discussed the card makes
 			// this proposal stale; saving the old binding is not an approval of it.

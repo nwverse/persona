@@ -113,16 +113,17 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	// with no transcript yet all have none) came out in a new order on every pass, each one a whole new list for the hub.
 	for _, id := range slices.Sorted(maps.Keys(agents)) {
 		a := agents[id]
+		cwd := n.reportedAgentCwd(ctx, id, a)
 		codexPaneHome := ""
 		if a.Agent == "codex" && n.codices != nil && !isCodexWaitID(id) {
 			codexPaneHome = n.codexHomeOf(id)
 		}
 		emitUnavailableCodex := func() {
-			base := proto.Session{SessionID: id, Agent: a.Agent, Cwd: a.Cwd, Title: a.Title}
+			base := proto.Session{SessionID: id, Agent: a.Agent, Cwd: cwd, Title: a.Title}
 			if last, ok := n.lastCodexRow(id); ok {
 				base = last
 			}
-			out = append(out, unavailableCodexRow(base))
+			out = append(out, n.unavailableCodexRow(base))
 			if pass != nil {
 				if pass.unavailable == nil {
 					pass.unavailable = map[string]bool{}
@@ -141,7 +142,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			a.AgentStatus = n.liveStatus(id, a, now)
 		}
 		s := proto.Session{
-			SessionID: id, Cwd: a.Cwd, Status: a.AgentStatus, PaneID: a.PaneID, TabID: a.TabID,
+			SessionID: id, Cwd: cwd, Status: a.AgentStatus, PaneID: a.PaneID, TabID: a.TabID,
 			WorkspaceID: a.WorkspaceID, AgentName: a.Name, Title: a.Title, Agent: a.Agent,
 			ExternalURL: a.ExternalURL, Chat: a.Chat, Topic: a.Topic, Dispatched: a.Dispatched,
 		}
@@ -257,6 +258,9 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				rolloutPath = p
 				textAt = m.lastTextAt
 				rollout = m
+				if a.Agent == "claude" {
+					rollout.turnOpen = m.claudeTurn // Claude stores its open turn separately from Codex.
+				}
 				if m.title != "" && a.Agent != "codex" && a.Agent != traexAgent {
 					s.Title = m.title
 				}
@@ -284,6 +288,9 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				n.setBackgroundWait(&s) // bgwait.go (#6045, #13744)
 				s.Loop, s.Goal, s.Plan = m.loop, m.goal, m.plan
 				s.Subagents = n.subagents(id)
+				if m.agentIntroduced {
+					s.SetAgentIntroduced(true)
+				}
 			}
 		}
 		if codexPaneHome != "" && pass.homeUnavailable(codexPaneHome) {
@@ -314,6 +321,11 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		blockedSince := n.noteBlockedAt(id, s.Status == proto.StatusBlocked, now)
 		if a.Agent == "codex" && host.ParsePane(a.PaneID).Kind != host.Botmux && s.Status == proto.StatusBlocked &&
 			n.codexRolloutWorkingOverBlocked(ctx, id, a.PaneID, rolloutPath, rollout, blockedSince, now) {
+			s.Status = proto.StatusWorking
+			s.AttentionReason = ""
+		}
+		if a.Agent == "claude" && host.ParsePane(a.PaneID).Kind != host.Botmux && s.Status == proto.StatusBlocked &&
+			n.claudeTranscriptWorkingOverBlocked(ctx, id, a.PaneID, rolloutPath, rollout, blockedSince, now) {
 			s.Status = proto.StatusWorking
 			s.AttentionReason = ""
 		}
@@ -362,6 +374,9 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 				if runtimeRow, preview, ok := n.runtimes.agyPaneRuntimeRow(runtimeID); ok {
 					hasRuntimeRow = true
 					companionPreview = preview
+					if runtimeRow.AgentIntroduced() {
+						s.SetAgentIntroduced(true)
+					}
 					if s.Model == "" {
 						s.Model = runtimeRow.Model
 					}
@@ -397,6 +412,9 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 						if !s.TurnErrorResumes {
 							s.TurnErrorResumes = runtimeRow.TurnErrorResumes
 						}
+					}
+					if s.Plan == nil && runtimeRow.Plan != nil {
+						s.Plan = runtimeRow.Plan.Clone()
 					}
 					// The companion has already applied the native rewind cut.
 					agyBackgroundTasks{running: runtimeRow.Background, ended: runtimeRow.BackgroundEnded()}.apply(&s)
@@ -447,6 +465,15 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			}
 		case otherAgent(a):
 			s.ReadOnlyReason = otherNoReader(a.Agent)
+		}
+		if !s.AgentIntroduced() && a.ForegroundPID > 0 && (a.Agent == "claude" || a.Agent == "codex" || a.Agent == agyAgent) {
+			ownID := id
+			if a.Agent == agyAgent && agyConversations[id] != "" {
+				ownID = agyConversations[id]
+			}
+			if agentIntroducedByEnv(paneEnvOfPID(a.ForegroundPID), a.Agent, ownID) {
+				s.SetAgentIntroduced(true)
+			}
 		}
 		if n.codexBlocked(id) {
 			markCodexConflict(&s)
@@ -586,6 +613,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	}
 	n.listRows.Store(int32(max(peak, len(out))))
 	// Terminal-owned Codex parents were already seen before history was added: over the whole list, before any row goes.
+	n.linkCodexSidesIn(out, pass)
 	resolveCodexHierarchy(out)
 	// A conversation that moved between Claude Code and Codex is one row, the session running it now: the sessions it
 	// ran in before are left out (engine_switch.go).
@@ -622,6 +650,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			s.WorkspaceCwd = n.sessionWorkspaceCwd(s.Cwd)
 			fillGitPlace(s)            // project, worktree and branch for the apps' tree (gitplace.go)
 			s.CanFork = n.forkable(*s) // "Branch to New Chat" (fork.go)
+			n.claudeTakeoverRow(s)
 		}
 		if j != i {
 			out[j] = *s
@@ -637,6 +666,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	out = out[:j]
 	n.nameAgyAliases(out, agyConversations) // the ids an agy conversation went by, on the row listing it (agyaliases.go)
 	n.markAgyStopped(out, agyRuntimeIDs)    // and one the user closed, stopped by them (agystopped.go)
+	n.markAgyExited(out)                    // and one whose agy CLI exited outside Persona, offline (agyexited.go)
 	// The desktop app's sessions once each: a transcript one went on from folds into its current row (#14394).
 	if folds := n.offlineFolds(); len(folds.earlier) > 0 {
 		if out = foldDesktopEarlier(out, folds, n.alwaysListed()); len(out) == 0 {
@@ -726,6 +756,9 @@ func (n *Node) decorateIn(s *proto.Session, pass *codexListPass) {
 	} else {
 		s.BypassAvailable = n.hooks.canBypass(s.SessionID)
 	}
+	if !s.AgentIntroduced() && s.IsAgentIntroduced() {
+		s.SetAgentIntroduced(true)
+	}
 	n.modeRestartRow(s) // mode_restart.go
 	n.ultracodeRow(s, pass)
 	n.wakeEffortChange(s)
@@ -753,7 +786,9 @@ func (n *Node) decorateState(s *proto.Session, managesModel bool) (sessionState,
 		if sp := identity.SpaceAt(st.Cwd); sp != "" {
 			s.Space = sp
 		}
-		if (s.Cwd == "" || s.PaneID == "" && identity.IsAssistantDir(st.Cwd)) && !n.unlistedAssistantDir(st.Cwd) {
+		// A backend Orca pane needs an observed directory, even when none is available.
+		needsObservedCwd := st.OrcaBackendWorkspace && host.ParsePane(s.PaneID).Kind == host.Orca
+		if !needsObservedCwd && (s.Cwd == "" || s.PaneID == "" && identity.IsAssistantDir(st.Cwd)) && !n.unlistedAssistantDir(st.Cwd) {
 			s.Cwd = st.Cwd
 		}
 		if st.IsSubagent && !s.Assistant {
@@ -974,6 +1009,7 @@ func (n *Node) publishChecked(list []proto.Session, checkGen bool, gen uint64) m
 		return nil
 	}
 	list = n.visibleSessions(list)
+	n.rememberSessionProbeList(list)
 	n.mu.Lock()
 	size := len(n.lastList)
 	n.mu.Unlock()
@@ -996,6 +1032,16 @@ func (n *Node) publishChecked(list []proto.Session, checkGen bool, gen uint64) m
 		n.sendRevs(revs)
 	}
 	return revs
+}
+
+// rememberSessionProbeList retains the node-built visible inventory for the
+// non-blocking sessions.exists probe. Rows and their referenced data are treated
+// as immutable after listing, as they are for the manager's own list copies.
+func (n *Node) rememberSessionProbeList(list []proto.Session) {
+	n.mu.Lock()
+	n.sessionProbeList = list
+	n.sessionProbeAt = time.Now()
+	n.mu.Unlock()
 }
 
 func (n *Node) canPublishSessionList() bool {

@@ -55,10 +55,10 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 			writeBodyErr(w, err, err)
 			return
 		}
-		res.AnsweredBy, res.Reason = "", ""     // only the assistant's interaction_answer says it answered
-		res.Remembered = false                  // only the manager's own "Always allow" answers say so
-		res.Late = false                        // only the history's record of an answer after expiry says so
-		res.Pending, res.ApprovalID = false, "" // only internal detachable-hook release sets pending/approval_id
+		res.AnsweredBy, res.Reason = "", ""                         // only the assistant's interaction_answer says it answered
+		res.Remembered = false                                      // only the manager's own "Always allow" answers say so
+		res.Late = false                                            // only the history's record of an answer after expiry says so
+		res.Pending, res.ApprovalID, res.EditedFrom = false, "", "" // only internal detachable-hook release/grant sets pending/approval_id/edited_from
 		id := r.PathValue("id")
 		expected, err := requestedInteractionOccurrence(r)
 		if err != nil {
@@ -75,6 +75,19 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 		by := db.EndedByDevice
 		if r.Header.Get(RoleHeader) == roleExtension {
 			by = db.EndedByExtension
+		}
+		if notOwnerAnswer(r) {
+			// An extension's token or a scoped credential makes no standing grant: its "Always" allows this card once
+			// (a kept grant would allow later owner-only cards unseen). It may only decline or dismiss a card the owner
+			// alone decides (owner_only_cards.go); /choose comes here as a resolve too. Refused before anything is
+			// claimed: the card stays pending for the owner.
+			res.Always = false
+			if ix, open := s.openForAnswer(id); open {
+				if card := extensionAnswerRefused(ix, res); card.ownerOnly() {
+					s.refuseOwnerOnly(w, r, ix, card, "resolve")
+					return
+				}
+			}
 		}
 		if err := s.resolveApprovedAt(db.WithEndedBy(r.Context(), by), id, res, approver, expected); err != nil {
 			switch {
@@ -418,7 +431,7 @@ func (s *Service) channelResolveAt(ctx context.Context, ch, id string, r proto.R
 	if err := s.appCall(ctx, AppInteractions, assistantwire.InteractionsOwnerAction, params, nil); err != nil {
 		return nil, err
 	}
-	r.AnsweredBy, r.Remembered, r.Pending, r.ApprovalID = "", false, false, ""
+	r.AnsweredBy, r.Remembered, r.Pending, r.ApprovalID, r.EditedFrom = "", false, false, "", ""
 	if ownerActionProposal(ix) {
 		expectation := &interactionExpectation{occurrence: &ix}
 		if err := s.resolveOwnerProposalAt(ctx, ix, r, ownerActionCardProof(ix, ch), expectation); err != nil {

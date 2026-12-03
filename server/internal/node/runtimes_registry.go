@@ -33,6 +33,8 @@ type runtimeRegistry struct {
 	lastHistory map[string]string // the history each watched cursor belongs to
 	// watchParents: the hub connection each watch belongs to, including a runtime-only watch before its transcript exists.
 	watchParents map[string]context.Context
+	// live: session id -> last non-nil SessionLive pushed to the hub by an external runtime (runtimes_live.go).
+	live map[string]runtimeLiveEntry
 	// known: session id -> the runtime that listed it or said it has it, kept after it leaves the list. A runtime
 	// lists only its recent sessions (DSH: the latest 80 of thousands), but an older one is still its own: calls
 	// about it go to that runtime, never to the terminal host as a Claude session to resume (that sent a DSH
@@ -73,6 +75,9 @@ type runtimeRegistry struct {
 	// originStarts holds single-use pending origin attestation tokens registered by assistantSendRuntime before
 	// invoking session.start or session.send on a verified built-in companion.
 	originStarts map[string]*pendingOriginStart
+	// guestStarts holds single-use pending guest isolation attestation tokens registered before starting or sending
+	// a guest/meeting.room conversation on a verified guest-isolated runtime (#20011).
+	guestStarts map[string]*pendingGuestStart
 }
 
 type pendingOriginStart struct {
@@ -81,6 +86,19 @@ type pendingOriginStart struct {
 	origin            string
 	launcher          string
 	cwd               string
+	expectedSessionID string
+	consumed          bool
+	attestedSessionID string
+}
+
+type pendingGuestStart struct {
+	host              *runtimeConn
+	token             string
+	kind              string
+	tools             []string
+	launcher          string
+	cwd               string
+	roomSessionID     string
 	expectedSessionID string
 	consumed          bool
 	attestedSessionID string
@@ -407,6 +425,16 @@ func (b *runtimeRegistry) byRuntime(rt string) *runtimeConn {
 	return best
 }
 
+// connected: a runtime that said hello as rt is connected now.
+func (b *runtimeRegistry) connected(rt string) bool {
+	if b == nil || rt == "" {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.byRuntime(rt) != nil
+}
+
 // belongs is the runtime a session belongs to: the connection listing it, else the connected runtime that listed it
 // before; known: it belongs to a runtime (connected or not), with that runtime's name. A subagent of a runtime's
 // session ("<parent>@<child>", splitRuntimeChild) belongs to the parent's runtime, which answers for it.
@@ -568,6 +596,7 @@ func (b *runtimeRegistry) resetWatches() {
 	b.watching = map[string]int{}
 	b.lastHistory = map[string]string{}
 	b.watchParents = map[string]context.Context{}
+	b.live = nil
 	for _, h := range b.conns {
 		h.mu.Lock()
 		h.watched = map[string]bool{}
@@ -884,6 +913,76 @@ func (b *runtimeRegistry) attestedSessionOf(rec *pendingOriginStart) (string, bo
 	return rec.attestedSessionID, rec.consumed && rec.attestedSessionID != ""
 }
 
+func (b *runtimeRegistry) beginGuestStart(h *runtimeConn, token, kind string, tools []string, launcher, cwd, roomSessionID, expectedSessionID string) *pendingGuestStart {
+	rec := &pendingGuestStart{
+		host:              h,
+		token:             token,
+		kind:              kind,
+		tools:             slices.Clone(tools),
+		launcher:          launcher,
+		cwd:               cwd,
+		roomSessionID:     roomSessionID,
+		expectedSessionID: expectedSessionID,
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.guestStarts == nil {
+		b.guestStarts = map[string]*pendingGuestStart{}
+	}
+	b.guestStarts[token] = rec
+	return rec
+}
+
+func (b *runtimeRegistry) endGuestStart(token string) {
+	if b == nil || token == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.guestStarts, token)
+}
+
+func (b *runtimeRegistry) consumeGuestStart(h *runtimeConn, token, kind string, tools []string, sessionID string) (*pendingGuestStart, error) {
+	if b == nil || h == nil || token == "" {
+		return nil, fmt.Errorf("invalid guest_token")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rec := b.guestStarts[token]
+	if rec == nil || rec.host != h || rec.consumed {
+		return nil, fmt.Errorf("invalid or expired guest_token")
+	}
+	if rec.kind != kind {
+		return nil, fmt.Errorf("guest kind mismatch")
+	}
+	if len(tools) > 0 && !slices.Equal(rec.tools, tools) {
+		return nil, fmt.Errorf("guest tools mismatch")
+	}
+	if rec.expectedSessionID != "" && rec.expectedSessionID != sessionID {
+		return nil, fmt.Errorf("session_id mismatch")
+	}
+	rec.consumed = true
+	return rec, nil
+}
+
+func (b *runtimeRegistry) recordGuestAttested(rec *pendingGuestStart, sessionID string) {
+	if b == nil || rec == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rec.attestedSessionID = sessionID
+}
+
+func (b *runtimeRegistry) attestedGuestSessionOf(rec *pendingGuestStart) (string, bool) {
+	if b == nil || rec == nil {
+		return "", false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return rec.attestedSessionID, rec.consumed && rec.attestedSessionID != ""
+}
+
 // bindAttestedAssistantWorker synchronously binds a session's verified worker PID (with OS process identity to
 // defeat PID reuse) on h and claims ownership of sessionID before the companion loads MCP servers, closing the
 // pre-tool startup window. When requireFresh is true, ownership/known-session conflicts are rejected atomically under b.mu.
@@ -1153,16 +1252,17 @@ func (b *runtimeRegistry) beginWatchLocked(h *runtimeConn, id string, since int)
 // yet (with the sequence and generation of each attempt), and the sessions it now runs that another runtime started
 // for the hub lately, which it has not been told of yet (runtime.driven).
 func (b *runtimeRegistry) setSessions(h *runtimeConn, list []proto.Session) (map[string]runtimeWatchAttempt, []string) {
-	return b.setSessionList(h, list, nil, nil)
+	return b.setSessionList(h, list, agyRowExtras{}, nil)
 }
 
-func (b *runtimeRegistry) setSessionList(h *runtimeConn, list []proto.Session, agyPaneBackground map[string][]proto.BackgroundTask, waits map[runtimeInputKey]runtimeInputReport) (map[string]runtimeWatchAttempt, []string) {
+func (b *runtimeRegistry) setSessionList(h *runtimeConn, list []proto.Session, agy agyRowExtras, waits map[runtimeInputKey]runtimeInputReport) (map[string]runtimeWatchAttempt, []string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	h.mu.Lock()
 	h.sessions = list
 	h.sessionsListed = true
-	h.agyPaneBackground = agyPaneBackground
+	h.agyPaneBackground = agy.background
+	h.agyNative = agy.native
 	h.inputWaits = b.reconcileInputs(h, list, waits)
 	if h.hello.Runtime == agyRuntimeID && h.daemon == "" {
 		h.agyPreviews = nextAgyPreviews(h.agyPreviews, list)
@@ -1269,6 +1369,33 @@ func (b *runtimeRegistry) ownerOf(id string) *runtimeConn {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.owner[id]
+}
+
+// agyNativeRows are the rows the Antigravity companion lists as conversations Persona neither started nor continued
+// (agy_native, agyexited.go), from the connections each such row is listed by now; nil when there are none.
+func (b *runtimeRegistry) agyNativeRows() map[string]bool {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var rows map[string]bool
+	for _, h := range b.conns {
+		h.mu.Lock()
+		if h.hello.Runtime == agyRuntimeID && h.daemon == "" {
+			for id := range h.agyNative {
+				if b.owner[id] != h {
+					continue
+				}
+				if rows == nil {
+					rows = make(map[string]bool, len(h.agyNative))
+				}
+				rows[id] = true
+			}
+		}
+		h.mu.Unlock()
+	}
+	return rows
 }
 
 // appendSessions appends every connected runtime's sessions to dst, each id once, in the order the runtimes connected:
@@ -1443,8 +1570,9 @@ func (h *runtimeConn) formLauncherLocked(l runtimeLauncher) proto.Launcher {
 	}
 	builtinCompanion := h.builtinAgy && h.daemon == "" && h.hello.Runtime == agyRuntimeID && agent == agyAgent
 	inboxPolicy := builtinCompanion && assistant && h.inboxPolicyLocked()
+	guestIsolation := builtinCompanion && assistant && h.guestIsolationLocked()
 	return proto.Launcher{Name: l.Name, Model: l.Model, Source: h.hello.Runtime, Agent: agent, QuotaScope: runtimeQuotaScope(h.hello.Runtime, l.Name), PromptOptional: l.PromptOptional,
-		Assistant: assistant, SupervisionPolicy: assistant && h.hello.Caps.SupervisionPolicy, InboxPolicy: inboxPolicy, AssistantFor: assistantFor, AutoAccept: l.AutoAccept, DisplayName: l.DisplayName, PermissionModes: modes,
+		Assistant: assistant, SupervisionPolicy: assistant && h.hello.Caps.SupervisionPolicy, InboxPolicy: inboxPolicy, GuestIsolation: guestIsolation, AssistantFor: assistantFor, AutoAccept: l.AutoAccept, DisplayName: l.DisplayName, PermissionModes: modes,
 		BuiltinCompanion: builtinCompanion}
 }
 

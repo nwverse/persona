@@ -23,6 +23,7 @@ const SECTION_TONE: Record<TriageSection, string> = {
   working: "text-orange",
   parked: "text-ink-2",
   just_done: "text-green",
+  check: "text-ink-2",
   other: "text-ink-2",
   todo: "text-ink-2",
   shelved: "text-ink-3",

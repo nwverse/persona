@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -134,6 +133,13 @@ var asrDial = func(ctx context.Context, url string, h http.Header) (*websocket.C
 // dialASR opens a session on endpoint with resource, sends the request and waits for the service's answer to it: a
 // refused key, a model not turned on or a bad request comes back here as a failure.
 func dialASR(ctx context.Context, cred credentials, resource, endpoint string, hotwords []string) (*asrSession, error) {
+	return dialASRAt(ctx, asrBase, cred, resource, endpoint, hotwords)
+}
+
+func dialASRAt(ctx context.Context, base string, cred credentials, resource, endpoint string, hotwords []string) (*asrSession, error) {
+	if base == "" {
+		base = asrBase
+	}
 	h := http.Header{}
 	cred.asrHeaders(h)
 	h.Set("X-Api-Resource-Id", resource)
@@ -142,7 +148,7 @@ func dialASR(ctx context.Context, cred credentials, resource, endpoint string, h
 	h.Set("X-Api-Connect-Id", id)
 	dctx, cancel := context.WithTimeout(ctx, asrAnswerWait)
 	defer cancel()
-	c, res, err := asrDial(dctx, asrBase+endpoint, h)
+	c, res, err := asrDial(dctx, base+endpoint, h)
 	if err != nil {
 		f := &failure{service: "asr", kind: failNetwork, err: err}
 		if res != nil {
@@ -211,9 +217,9 @@ func (s *asrSession) reader(ctx context.Context) {
 		f, err := s.read(ctx)
 		if err != nil {
 			s.mu.Lock()
-			finished := s.finished
+			closed := s.closed
 			s.mu.Unlock()
-			if !finished || !isClosed(err) {
+			if !closed {
 				s.emit(asrEvent{err: err})
 			}
 			return
@@ -251,14 +257,6 @@ func (s *asrSession) emit(ev asrEvent) bool {
 	case <-s.quit:
 		return false
 	}
-}
-
-func isClosed(err error) bool {
-	var f *failure
-	if errors.As(err, &f) && f.err != nil {
-		err = f.err
-	}
-	return websocket.CloseStatus(err) != -1 || errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "closed")
 }
 
 // send sends one packet of audio.

@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/todo/timeline"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -178,22 +179,55 @@ func (s *Service) todoItemDetail(ctx context.Context, t Todo, raw json.RawMessag
 // (todoScoped). The row is read from its JSON, as the shared cases give it, so the timeline sees exactly what the apps
 // do: an open ask's id is formed from asked_at as listed, as the view forms it. An error when the feed's items about it
 // or its decisions cannot be read.
-func (s *Service) todoTimelineOf(ctx context.Context, raw json.RawMessage, sessions []proto.Session, ext bool) (d timeline.Derived, err error) {
+func (s *Service) todoTimelineOf(ctx context.Context, raw json.RawMessage, sessions []proto.Session, ext bool) (timeline.Derived, error) {
+	d, _, err := s.readTodoHistory(ctx, raw, sessions, ext)
+	return d, err
+}
+
+func (s *Service) readTodoHistory(ctx context.Context, raw json.RawMessage, sessions []proto.Session, ext bool) (timeline.Derived, []db.TodoDecisionRow, error) {
 	in := timeline.Input{Sessions: sessions, Loc: s.location(ctx)}
 	if err := json.Unmarshal(raw, &in.Todo); err != nil {
-		return timeline.Derived{}, err
+		return timeline.Derived{}, nil, err
 	}
+	if in.Todo.Brief != nil && len(in.Todo.Brief.Log) > 0 {
+		var meta struct {
+			Brief *struct {
+				Log []struct {
+					TitleFrom string `json:"title_from,omitempty"`
+					TitleTo   string `json:"title_to,omitempty"`
+				} `json:"log"`
+			} `json:"brief"`
+		}
+		if json.Unmarshal(raw, &meta) == nil && meta.Brief != nil {
+			for i := 0; i < len(in.Todo.Brief.Log) && i < len(meta.Brief.Log); i++ {
+				m := meta.Brief.Log[i]
+				if m.TitleFrom != "" && m.TitleTo != "" {
+					rename := m.TitleFrom + " -> " + m.TitleTo
+					if in.Todo.Brief.Log[i].Change != "" {
+						in.Todo.Brief.Log[i].Change += " (" + rename + ")"
+					} else {
+						in.Todo.Brief.Log[i].Change = rename
+					}
+				}
+			}
+		}
+	}
+	var err error
 	if in.Feed, err = s.todoFeed(ctx, in.Todo.ID, ext); err != nil {
-		return timeline.Derived{}, err
+		return timeline.Derived{}, nil, err
 	}
-	if in.Decisions, err = s.todoTimelineDecisions(ctx, in.Todo.ID); err != nil {
-		return timeline.Derived{}, err
+	var decisions []db.TodoDecisionRow
+	if st := s.todoDB(); st != nil {
+		if decisions, err = st.ListTodoDecisions(ctx, in.Todo.ID, true); err != nil {
+			return timeline.Derived{}, nil, err
+		}
 	}
+	in.Decisions = todoTimelineDecisions(decisions)
 	in.Machines = s.todoMachineNames(ctx, in.Feed)
 	if len(in.Feed) < todoTimelineFeedCap {
-		return timeline.Derive(in), nil
+		return timeline.Derive(in), decisions, nil
 	}
-	return windowTimeline(in), nil
+	return windowTimeline(in), decisions, nil
 }
 
 // windowTimeline is the timeline of a to-do whose feed items in were cut at todoTimelineFeedCap: the rounds that began
@@ -266,24 +300,15 @@ func (s *Service) todoFeed(ctx context.Context, id string, ext bool) ([]timeline
 	return out, nil
 }
 
-// todoTimelineDecisions are to-do id's decisions, superseded ones included; none without the hub's database, which
-// alone keeps them.
-func (s *Service) todoTimelineDecisions(ctx context.Context, id string) ([]timeline.Decision, error) {
-	st := s.todoDB()
-	if st == nil {
-		return nil, nil
-	}
-	rows, err := st.ListTodoDecisions(ctx, id, true)
-	if err != nil {
-		return nil, err
-	}
+// todoTimelineDecisions adapts the stored decision history to the conversation rounds.
+func todoTimelineDecisions(rows []db.TodoDecisionRow) []timeline.Decision {
 	out := make([]timeline.Decision, len(rows))
 	for i, d := range rows {
 		out[i] = timeline.Decision{ID: d.ID, Question: d.Question, Choice: d.Choice, Reason: d.Reason, Source: d.Source,
 			SourceMachine: d.SourceMachine, SourceSession: d.SourceSession, SourceMessage: d.SourceMessage,
 			SupersededBy: d.SupersededBy, CreatedAt: d.CreatedAt}
 	}
-	return out, nil
+	return out
 }
 
 // todoMachineNames are the computers' names by id, which a run's receipt written before #10465 names its computer by

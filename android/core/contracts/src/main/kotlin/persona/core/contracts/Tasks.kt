@@ -16,6 +16,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
 import persona.core.contracts.generated.TodoDecisionOption
+import persona.core.contracts.generated.TodoCounts
 import persona.core.contracts.generated.TodoSummary
 import persona.core.contracts.generated.TodoWait
 
@@ -127,6 +128,30 @@ data class FeedItem(
         val line = AnsweredItem(field("question").orEmpty(), field("answer").orEmpty())
         return if (line.question.isEmpty() && line.answer.isEmpty()) emptyList() else listOf(line)
     }
+
+    /**
+     * `routed`: the hub relayed an answer of the user's to the task's agent (a decision option, a recommendation, or a
+     * reply to a card; #3804, #19825), rather than words the user typed directly to the task. Drawn as a compact
+     * expandable capsule like `answered`, never as a right-aligned user bubble.
+     */
+    val relayedAnswer: Boolean get() = kind == "routed" && field("from") != "assistant" && field("relay") == "answer"
+
+    /**
+     * Concise single-line label for a relayed answer (`routed` with `relay == "answer"`): uses the server's structured
+     * `answer` field when present, and falls back in a language-agnostic way for historical records that only carry the
+     * third-person prompt `text` (whose first non-empty line ends with `:` or full-width U+FF1A followed by the chosen
+     * option or reply).
+     */
+    fun relayedAnswerSummary(): String? {
+        field("answer")?.trim()?.takeIf(String::isNotEmpty)?.let { return it }
+        val text = field("text") ?: return null
+        val lines = text.lineSequence().map(String::trim).filter(String::isNotEmpty).take(2).toList()
+        if (lines.isEmpty()) return null
+        return if (lines.size >= 2 && (lines[0].endsWith(':') || lines[0].endsWith('\uFF1A'))) lines[1] else lines[0]
+    }
+
+    /** Full relayed prompt text shown when a relayed-answer capsule expands; null when absent or blank. */
+    fun relayedAnswerDetail(): String? = if (relayedAnswer) field("text")?.trim()?.takeIf(String::isNotEmpty) else null
 }
 
 /** One question of an answered card and what the user answered ([FeedItem.answeredItems]). */
@@ -250,8 +275,14 @@ data class Todo(
     val after: List<String> = emptyList(),
     /** Unmet prerequisite piece ids for a strict piece (`prerequisite_blockers` on the wire); null when absent. */
     @SerialName("prerequisite_blockers") val prerequisiteBlockers: List<String>? = null,
+    /** When the owner last restored this to-do from Inactive on the hub (`restored_at`); null on older hubs. */
+    @WireTime @SerialName("restored_at") val restoredAt: String? = null,
+    /** Until when the owner deferred this to-do into Someday (`someday_until`); null otherwise or on older hubs. */
+    @WireTime @SerialName("someday_until") val somedayUntil: String? = null,
     /** Server-computed view summary (`view` on GET /api/v1/todos); null from older hubs or without `todo_view`. */
     val view: TodoSummary? = null,
+    /** Private images attached when this to-do was created (`images` on GET /api/v1/todos, #11084); metadata only. */
+    val images: List<TodoImage> = emptyList(),
 ) {
     val isDone: Boolean get() = doneAt != null
     /** Closed by cancellation, including the legacy supervision-only representation; never counted as completed (#5732). */
@@ -284,6 +315,9 @@ data class Todo(
         is TodoDue.At -> copy(dueAt = due.at.toString(), dueDate = null)
         is TodoDue.Day -> copy(dueAt = null, dueDate = due.day.toString())
     }
+
+    /** The to-do with both `due_at` and `due_date` cleared, matching `PATCH /api/v1/todos/{id}` `{due_at: null}`. */
+    fun withoutDue(): Todo = copy(dueAt = null, dueDate = null)
 }
 
 /** A to-do's due date as `PATCH /api/v1/todos/{id}` sets it: a moment (`due_at`) or a day in the user's time zone (`due_date`). */
@@ -544,9 +578,13 @@ data class TodosResponse(val todos: List<Todo> = emptyList())
  * Uses the generated serializer so the whole payload is never materialized into a `JsonObject` DOM;
  * each [Todo] element still decodes through [TodoSerializer].
  */
+/** Hub hello capability announcing every manager attaches server-authoritative `view` and `counts` to to-do reads. */
+const val TODO_VIEW_FEATURE = "todo_view"
+
 @Serializable
 data class TodosPageResponse(
     val todos: List<Todo> = emptyList(),
+    val counts: TodoCounts? = null,
     @SerialName("next_cursor") val nextCursor: String? = null,
     @SerialName("has_more") val hasMore: Boolean? = null,
 )

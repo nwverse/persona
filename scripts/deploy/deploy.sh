@@ -104,7 +104,8 @@ build_web() {
   echo "built web"
 }
 
-# upload_web: the built web client (build_web) replaces the old one atomically within the hub's selected state root.
+# upload_web: the built web client (build_web) replaces the old one within the hub's selected state root, keeping the
+# previous build's hashed assets one more deploy so a page still open loads its lazy chunks (web-swap.sh, #20716).
 upload_web() {
   [ -f ../web/package.json ] || return 0
   # macOS tar packs each file's extended attributes (build output carries com.apple.provenance), useless on the hub:
@@ -113,7 +114,7 @@ upload_web() {
   local root script
   root=$(python3 ../scripts/persona_identity.py --service hub --prepare --prefix -)
   script="$root
-"'set -e; root=$PERSONA_HOME; rm -rf "$root/web.new"; mkdir -p "$root/web.new"; tar -xzf - -C "$root/web.new"; rm -rf "$root/web.old"; [ ! -d "$root/web" ] || mv "$root/web" "$root/web.old"; mv "$root/web.new" "$root/web"; rm -rf "$root/web.old"'
+$(cat ../scripts/deploy/web-swap.sh)"
   COPYFILE_DISABLE=1 tar --no-xattrs -C ../web/dist -czf - . | ssh "$PERSONA_HUB_SSH" "$script"
   echo "web: deployed to the hub state root"
 }
@@ -133,6 +134,33 @@ remote_state() {
   ssh -o ConnectTimeout=10 "$host" "$(state_prefix "$role")
 $command"
 }
+hub_program_recovery_guard='for marker in "$PERSONA_HOME/update/pending.json" "$PERSONA_HOME/update/pending.json.watch"; do
+  if [ -e "$marker" ] || [ -L "$marker" ]; then
+    echo "deploy: a Hub update is still pending. Finish its recovery before replacing programs." >&2
+    exit 1
+  fi
+done'
+# Run the candidate on the Hub machine before the database or rollback files can change.
+check_hub_upgrade() {
+  local id=$1 bin=$2 prefix result=0
+  prefix=$(python3 ../scripts/persona_identity.py --service hub --prefix -) || return 1
+  ssh -o ConnectTimeout=10 "$PERSONA_HUB_SSH" "$prefix
+set -e
+$hub_program_recovery_guard
+staging=\$(mktemp -d)
+trap 'rm -rf \"\$staging\"' EXIT
+cat > \"\$staging/personad\"
+chmod 700 \"\$staging/personad\"
+\"\$staging/personad\" upgrade check" < "$bin" || result=$?
+  case "$result" in
+    126|127) echo "$id: the ${bin##*/personad-} build does not run there" >&2 ;;
+  esac
+  return "$result"
+}
+if [ -L bin ]; then
+  echo "deploy: refusing to use symlink build output directory: bin" >&2
+  exit 1
+fi
 mkdir -p bin
 # The commit it is built from, "-dirty" after it with changes in server/ not committed: a release installs itself over
 # this build only when its code contains that commit (docs/operations/hub-update.md "No regression").
@@ -153,6 +181,54 @@ TAGS="$(cat build-tags.txt)"
 # Every platform a machine can run, the same four the release and the Docker image build (docs/operations/release.md): each
 # machine gets the one it runs (machine_platform), and the hub keeps all four for "Redeploy" (#3103).
 PLATFORMS=(linux-amd64 linux-arm64 darwin-amd64 darwin-arm64)
+WINDOWS_PLATFORMS=(windows-amd64 windows-arm64)
+# prepare_build_output <path>: clear a stale untracked regular file in bin/ before `go build -o` writes it, so an
+# interrupted or unrecognized previous output (e.g. bin/personad-windows-amd64.exe) never blocks a rebuild with
+# "already exists and is not an object file" (#18680). Refuses symlinks, non-regular files, unexpected paths, and
+# git-tracked files so deploy never removes anything it does not own.
+prepare_build_output() {
+  local out=$1
+  if [ -L bin ]; then
+    echo "deploy: refusing to use symlink build output directory: bin" >&2
+    return 1
+  fi
+  case "$out" in
+    bin/*) ;;
+    *) echo "deploy: refusing to prepare build output outside bin/: $out" >&2; return 1 ;;
+  esac
+  case "${out#bin/}" in
+    "" | */* | .* | ..) echo "deploy: refusing unexpected build output path: $out" >&2; return 1 ;;
+  esac
+  if [ -L "$out" ]; then
+    echo "deploy: refusing to overwrite symlink build output: $out" >&2
+    return 1
+  fi
+  if [ -e "$out" ] && [ ! -f "$out" ]; then
+    echo "deploy: refusing to overwrite non-regular build output: $out" >&2
+    return 1
+  fi
+  if [ -f "$out" ]; then
+    if [ -n "$(git ls-files -- "$out" 2>/dev/null || true)" ]; then
+      echo "deploy: refusing to remove git-tracked build output: $out" >&2
+      return 1
+    fi
+    rm -f -- "$out"
+  fi
+}
+prepare_build_outputs() {
+  local target prog
+  for target in "${PLATFORMS[@]}"; do
+    for prog in personad persona-node persona-manager persona-link persona-hub; do
+      prepare_build_output "bin/$prog-$target"
+    done
+  done
+  for target in "${WINDOWS_PLATFORMS[@]}"; do
+    for prog in personad persona-node; do
+      prepare_build_output "bin/$prog-$target.exe"
+    done
+  done
+}
+prepare_build_outputs
 PACKAGES=()
 # Each platform gets the programs its nodes and managers can run. The connector
 # package is available for a switch from SSH to Persona Link.
@@ -165,7 +241,6 @@ done
 # The Windows node programs, named with .exe as the release names them (publish.sh): no machine this script installs
 # runs Windows, but the hub keeps them for Redeploy. Without them the hub's version has no Windows build of its own,
 # and the one an earlier deploy or update left there is another build (#12958).
-WINDOWS_PLATFORMS=(windows-amd64 windows-arm64)
 for plat in "${WINDOWS_PLATFORMS[@]}"; do
   for p in personad persona-node; do
     GOOS=${plat%-*} GOARCH=${plat#*-} CGO_ENABLED=0 go build -tags "$TAGS" -trimpath -ldflags "$LDFLAGS" -o "bin/$p-$plat.exe" "./cmd/$p"
@@ -277,6 +352,7 @@ install_bin() {
       local previous
       previous=$(python3 ../scripts/persona_identity.py --service hub --shell) || return 1
       eval "$previous"
+      PERSONA_HOME="$root" sh -c "$hub_program_recovery_guard" || return 1
       [ ! -f "$_PERSONA_HUB_BIN" ] || cp -p "$_PERSONA_HUB_BIN" "$root/bin/personad.prev" || return 1
     fi
     { cp "$bin" "$root/bin/personad.new"; } || return 1
@@ -290,7 +366,7 @@ install_bin() {
     if [ "$role" != hub ]; then PERSONA_HOME="$root" restart_resident; fi
   else
     keep=
-    [ "$role" = hub ] && keep='{ [ ! -f "$_PERSONA_HUB_BIN" ] || cp -p "$_PERSONA_HUB_BIN" "$PERSONA_HOME/bin/personad.prev"; } && '
+    [ "$role" = hub ] && keep="$hub_program_recovery_guard"$'\n''{ [ ! -f "$_PERSONA_HUB_BIN" ] || cp -p "$_PERSONA_HUB_BIN" "$PERSONA_HOME/bin/personad.prev"; } && '
     command=$keep'mkdir -p "$PERSONA_HOME/bin" && cat > "$PERSONA_HOME/bin/personad.new" && chmod 755 "$PERSONA_HOME/bin/personad.new" && if "$PERSONA_HOME/bin/personad.new" version >/dev/null; then mv "$PERSONA_HOME/bin/personad.new" "$PERSONA_HOME/bin/personad" && persona_alias_binaries "$PERSONA_HOME/bin"; else result=$?; rm -f "$PERSONA_HOME/bin/personad.new"; exit "$result"; fi'
     if [ -n "$via" ]; then
       local vh quoted
@@ -319,10 +395,13 @@ install_program() {
   local id=$1 plat=$2 name=$3 bin keep=
   bin="bin/$name-$plat"
   if [ "$name" != persona-manager ]; then
+    if declare -F prepare_build_output >/dev/null 2>&1; then
+      prepare_build_output "$bin" || return 1
+    fi
     GOOS=${plat%-*} GOARCH=${plat#*-} CGO_ENABLED=0 go build -tags "$TAGS" -trimpath -ldflags "$LDFLAGS" -o "$bin" "./cmd/$name" || return 1
   fi
   case $name in persona-hub | persona-manager)
-    keep="{ if [ -f \"\$PERSONA_HOME/bin/$name\" ]; then cp -p \"\$PERSONA_HOME/bin/$name\" \"\$PERSONA_HOME/bin/$name.prev\"; else rm -f \"\$PERSONA_HOME/bin/$name.prev\"; fi; } && " ;;
+    keep="$hub_program_recovery_guard"$'\n'"{ if [ -f \"\$PERSONA_HOME/bin/$name\" ]; then cp -p \"\$PERSONA_HOME/bin/$name\" \"\$PERSONA_HOME/bin/$name.prev\"; else rm -f \"\$PERSONA_HOME/bin/$name.prev\"; fi; } && " ;;
   esac
   if is_here "$id"; then
     local root
@@ -400,8 +479,9 @@ hub_admin_access() {
 for t in "${TARGETS[@]}"; do
   case "$t" in
     "$HUB")
-      python3 ../scripts/persona_identity.py --service hub --prepare --prefix ../scripts/deploy/db.sh | ssh "$PERSONA_HUB_SSH" 'bash -s'
       hub_plat=$(machine_platform "$t") || exit 2
+      check_hub_upgrade "$t" "bin/personad-$hub_plat"
+      python3 ../scripts/persona_identity.py --service hub --prepare --prefix ../scripts/deploy/db.sh | ssh "$PERSONA_HUB_SSH" 'bash -s'
       install_bin "$t" "bin/personad-$hub_plat"
       for p in persona-hub persona-manager; do install_program "$t" "$hub_plat" "$p"; done
       # Use the same publisher as Hub self-update. The private staging directory

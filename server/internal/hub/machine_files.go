@@ -67,7 +67,7 @@ func (h *Hub) machineFileCallErr(w http.ResponseWriter, r *http.Request, err err
 			return
 		}
 	}
-	callErr(w, err)
+	callErr(w, r, err)
 }
 
 func (h *Hub) machineFileRoots(w http.ResponseWriter, r *http.Request, m *Machine) {
@@ -349,7 +349,7 @@ func (h *Hub) machineFileCreate(w http.ResponseWriter, r *http.Request, m *Machi
 		writeErr(w, http.StatusBadRequest, errors.New("name is required"))
 		return
 	}
-	if req.Kind != "file" && req.Kind != "dir" {
+	if req.Kind != proto.MachineFileCreateKindFile && req.Kind != proto.MachineFileCreateKindDir {
 		writeErr(w, http.StatusBadRequest, errors.New("kind must be 'file' or 'dir'"))
 		return
 	}

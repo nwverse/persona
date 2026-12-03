@@ -23,6 +23,31 @@ type langWriter struct {
 
 func (w langWriter) Lang() i18n.Lang { return w.lang }
 
+// The 499 client-close decision lives in the hub layer (callErr), which inspects the *request* context; apierr.Call
+// itself only maps the error. A bare context.Canceled error with no request-context signal therefore still follows the
+// generic 502 mapping here — the hub must not misreport hub-internal cancellations as a client close (#19729 review).
+func TestCallCanceledErrorStillMapsViaGenericPath(t *testing.T) {
+	rec := httptest.NewRecorder()
+	Call(rec, context.Canceled)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("canceled error without a request-context signal status = %d, want 502", rec.Code)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["code"] != "internal" {
+		t.Fatalf("body code = %v, want internal", body["code"])
+	}
+
+	// The hub own deadline is a server-side timeout, not a client close.
+	rec3 := httptest.NewRecorder()
+	Call(rec3, context.DeadlineExceeded)
+	if rec3.Code != http.StatusBadGateway {
+		t.Fatalf("deadline status = %d, want 502", rec3.Code)
+	}
+}
+
 // A session or file the node says is not there is 404 not_found, never the 502 internal of a failed call: a request
 // for a session id its machine has no transcript for (#9551) is the client's, and nothing is retried. The summary is
 // in the request's language, the node's words the detail; with no language they stay the error.
@@ -99,7 +124,11 @@ func TestCallNotFoundReason(t *testing.T) {
 
 // The hub localizes start refusals with no parameters for both a session's start_error and the HTTP response.
 func TestPlainStartRefusalLocalization(t *testing.T) {
-	for _, code := range []string{"readonly_unsupported", "directory_untypable", "omp_options", proto.CodeAgyCompanionOffline} {
+	for _, code := range []string{
+		"readonly_unsupported", "directory_untypable", "omp_options", proto.CodeAgyCompanionOffline,
+		proto.CodeAgyPoolFull, proto.CodeAgyUpgrading, proto.CodeAgyColdStartTimeout, proto.CodeAgyIncompatible,
+		proto.CodeWorkspaceStartInFlight, proto.CodeWorkspaceSessionActive,
+	} {
 		for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
 			want := i18n.T(lang, "rpc-errors."+code)
 			if got := Sentence(lang, code, nil); got != want || got == "" || got == "rpc-errors."+code {

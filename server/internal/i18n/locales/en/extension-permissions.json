@@ -79,10 +79,11 @@
   "scope_inbox_write": "Handle inbox items (mark done, draft and send replies, mute)",
   "scope_agents_read": "View agents and chats on your computers",
   "scope_agents_attention": "Agent alerts: know when an agent needs you or finishes (computer, session, and its title or question only; cannot open chats)",
-  "scope_agents_control": "Control agents (create, message, interrupt, answer questions, approve)",
+  "scope_agents_control": "Control agents (create, message, interrupt, answer questions, approve), except cards only you decide (payments, deletions, sending as you, forms and passwords), which it can only decline",
   "scope_agents_permission_mode": "Change the permission mode of the chats it started itself",
   "scope_machines_read": "View your computers (connectivity and load)",
   "scope_machines_pair": "Pair new computers (pending your confirmation)",
+  "scope_launchers_read": "View the launcher picker's model providers (names and models only; never keys, gateway addresses, proxy or machine details)",
   "scope_browser_run": "Run scripts in an isolated tab of your paired computer's browser",
   "scope_notify": "Send notifications to your devices",
   "scope_push_grading": "Manage its push grading layer and preview grading decisions",
@@ -90,6 +91,7 @@
   "scope_spaces": "Manage your spaces and SPACE.md, and list their chats (title and latest message)",
   "scope_assistant_read": "Read your Persona chats (your messages and its replies)",
   "scope_assistant_entries_read": "Read your saved facts, preferences, rules and decisions, including personal information",
+  "scope_assistant_entries_write": "Add, replace and withdraw rules in the managed rulebooks you set up (never other memory)",
   "event_assistant_entries_changed": "An entry was marked wrong (requires entries read access)",
   "scope_assistant_memory_read": "Read what Persona remembers about you (read-only, never the health space)",
   "scope_todos_read": "View to-dos",
@@ -157,5 +159,8 @@
   "assistant_data_detail": "Text its program writes can go into the assistant's instructions and skills, an Agent's project background or Inbox triage and drafts, within size limits. You can switch each part off in its details",
   "web_shells_title": "Provide a custom Web and Desktop interface",
   "web_shells_more_title": "Provide additional custom Web and Desktop interfaces",
-  "web_shells_detail": "Offers {names} as optional Web/Desktop UI shells on the hub origin. Nothing switches automatically on install; when selected, its scripts run on your hub origin and you can always return to the built-in interface via ?shell=builtin"
+  "web_shells_detail": "Offers {names} as optional Web/Desktop UI shells on the hub origin. Nothing switches automatically on install; when selected, its scripts run on your hub origin and you can always return to the built-in interface via ?shell=builtin",
+  "skills_agents_title": "Give skills to the Agents on all your computers",
+  "skills_agents_more_title": "Give more skills to the Agents on all your computers",
+  "skills_agents_detail": "The Agents Persona starts on each of your computers also get {names}, beside Persona's own skills. Only a package from the official marketplace does this"
 }

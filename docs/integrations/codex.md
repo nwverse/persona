@@ -480,6 +480,9 @@ The entry point is the same as Claude's (machine, directory, launcher); subseque
   "Connection" explains "Started with launcher 'X': it includes -c, so Codex runs in its own process, not the shared app-server". Version 0.153 has no daemon and also uses the terminal route.
 - **Read-only tasks**: a terminal start with `permission_mode: plan` adds `--sandbox read-only --ask-for-approval never`. Conflicting launcher permission flags are refused before creating a tab; other modes preserve launcher arguments. See [To-dos](../assistant/todos.md#read-only-planned-tasks).
 - **Creation defaults**: Codex uses launcher arguments and `~/.codex/config.toml`. An empty effort uses those defaults. An explicit effort already set by the effective config needs no override. Otherwise Persona prepares it on the shared daemon as described above.
+  For local worktree starts, Persona sends the working directory and absolute `--add-dir` paths as runtime workspace roots.
+  It checks the sandbox returned by `thread/start` before resuming the thread. If Codex cannot confirm the necessary write
+  access in the requested sandbox, the terminal fallback keeps the original launcher flags (#19996).
   On Orca, a new start of the stock `codex` launcher with no explicit Persona permission mode first reads `settings.getAgentLaunch` and inserts `agentDefaultArgs.codex` as literal argv before the normal model, effort and permission resolution. Alias and configured launchers, and every explicit Persona permission mode, keep their own launch configuration without reading those Orca defaults. Unavailable preferences, a custom Orca command or environment, incomplete quoting, newlines and shell-dependent arguments refuse the start with `codex_launch_preferences` before a terminal opens; Persona never writes Orca's launch settings on this path.
   If the daemon cannot apply the effort, or the launcher's profile, provider, or isolated hooks require a terminal process, the start keeps the launcher settings and passes `-c model_reasoning_effort=...` after them. The task card explains that approvals and questions will use the terminal before the node starts that fallback.
 - **Shell wrappers**: Persona exports `PERSONA_CODEX_START=1` before interactive shell startup for the effort probe, `personad codex-start`, and herdr restore of a Persona-started pane. An rc file that normally puts a wrapper ahead of the native CLI can check this variable while choosing its PATH. Persona preserves launcher functions and treats unrecognized scripts as opaque because they can select a different home, provider or profile.
@@ -615,10 +618,18 @@ Code: `node/archive.go` (`session.archive` / `session.unarchive`), `assistant/ag
 ## Questions and approvals (structured cards)
 
 Compatible terminal nodes let the manager accept one asynchronous question answer per occurrence (#18265). The
-manager holds it while the node reports a busy composer, a running command or context compaction. The node
-checks the current question and waits for the matching answer envelope in the rollout before reporting delivery.
+manager holds it when the node cannot safely deliver. During an active terminal turn, a recognized native queued-question
+pane can receive an answer without interrupting the turn (#19397). The node opens it with Shift+Left only from an
+empty composer with the explicit question shortcut, matches the single open question and its options, and rechecks
+the selected choice before submitting. Unknown layouts, multiple open questions and compaction retain the idle
+fallback. The node checks the current question and waits for the matching answer envelope in the rollout before reporting delivery.
+For joined app-server threads, a capable node sends the answer through `turn/steer` against the observed active turn,
+without `thread/queue/add`, terminal keys, a new turn, or interruption. It still requires the exact reply envelope receipt.
 The card stays visible during this wait. Only a refusal before typing is retried. An uncertain submission requires
-checking the conversation or terminal. The queue lives in the manager process.
+checking the conversation or terminal. The queue lives in the manager process. The manager projects the accepted-at time and the node's preflight wait
+reason. Web displays the reason and elapsed seconds. Its explicit **Interrupt and deliver** action signals the existing
+worker, keeping the first answer and occurrence; it never starts another answer worker. A node without this capability
+gets no interrupt action. After an interrupt or uncertain write, an unconfirmed delivery is never replayed.
 
 
 Since 2026-11-02, Codex / internal Codex-fork questions and approvals in Agents use the same question and permission cards as Claude, rather than generic "The terminal is asking you" interactions.
