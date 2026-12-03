@@ -22,6 +22,19 @@ nonisolated enum AnswerDelivery: String, Sendable {
 
 nonisolated extension Interaction {
     var answerDeliveryState: AnswerDelivery? { answerDelivery.flatMap(AnswerDelivery.init(rawValue:)) }
+    var answerLocked: Bool { answerDeliveryState?.blocksAnswer == true }
+}
+
+// Like Web's markCardAnswerQueued, show the receipt on the current card as soon as the hub accepts it.
+nonisolated func markInteractionAnswerQueued(_ interactions: [Interaction], answered: Interaction) -> [Interaction] {
+    interactions.map { interaction in
+        guard interaction.answerDelivery == nil, interactionRemovalMatches(interaction, resolved: answered) else {
+            return interaction
+        }
+        var queued = interaction
+        queued.answerDelivery = AnswerDelivery.queued.rawValue
+        return queued
+    }
 }
 
 nonisolated struct AnswerLine: Hashable, Sendable {

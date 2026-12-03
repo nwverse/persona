@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import PersonaWire
 @testable import Persona
 
 private final class ResolveAnswerProtocol: URLProtocol, @unchecked Sendable {
@@ -142,6 +143,35 @@ struct AnsweredTests {
         let result = try JSONDecoder().decode(ResolveResult.self, from: Data(#"{"ok":true,"status":"queued"}"#.utf8))
         #expect(result.ok == true && result.status == "queued")
         #expect(result.already == nil && result.resolution == nil)
+    }
+
+    @Test(arguments: [
+        (.queued, true), (.unconfirmed, true), (.inputDraft, false), (.dialogOpen, false), (nil, false)
+    ] as [(AnswerDelivery?, Bool)])
+    func answerLockedFollowsDeliveryState(_ delivery: AnswerDelivery?, _ expected: Bool) {
+        let ix = Interaction(id: "ix", machineID: "m", sessionID: "s", kind: .question, answerDelivery: delivery?.rawValue)
+        #expect(ix.answerLocked == expected)
+    }
+
+    @Test func markInteractionAnswerQueuedOnlyUpdatesMatchingOccurrenceWithoutDeliveryState() throws {
+        let answered = try JSON.decoder.decode(Interaction.self, from: Data(
+            #"{"id":"ix","machine_id":"m","session_id":"s","kind":"question","created_at":"2026-11-21T01:02:03Z"}"#.utf8))
+        let replacement = try JSON.decoder.decode(Interaction.self, from: Data(
+            #"{"id":"ix","machine_id":"m","session_id":"s","kind":"question","created_at":"2026-11-21T01:02:04Z"}"#.utf8))
+        var unconfirmed = answered
+        unconfirmed.answerDelivery = AnswerDelivery.unconfirmed.rawValue
+        var inputDraft = answered
+        inputDraft.answerDelivery = AnswerDelivery.inputDraft.rawValue
+        var anotherGroup = answered
+        anotherGroup.group = "work"
+        let other = Interaction(id: "other", machineID: "m", sessionID: "s", kind: .question)
+        var queued = answered
+        queued.answerDelivery = AnswerDelivery.queued.rawValue
+
+        let interactions = [replacement, unconfirmed, answered, inputDraft, anotherGroup, other]
+        #expect(markInteractionAnswerQueued(interactions, answered: answered) == [
+            replacement, unconfirmed, queued, inputDraft, anotherGroup, other
+        ])
     }
 
     @Test(arguments: [true, false, nil] as [Bool?])
