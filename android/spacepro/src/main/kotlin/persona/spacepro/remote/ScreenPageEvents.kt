@@ -21,6 +21,13 @@ enum class ScreenPhase {
      * TLS pin check failed before it loaded, or a hub older than the phase messages serves it.
      */
     val offersReconnect: Boolean get() = this == Closed || this == Blocked || this == Unknown
+
+    /**
+     * Whether typed keys can reach the computer: the page is live, or it has said nothing yet (a hub older than the
+     * phase messages, or a page still loading, which [ScreenPageScripts.keysResult] reports). While it connects or asks
+     * for a sign-in, keys would be dropped.
+     */
+    val takesKeys: Boolean get() = this == Live || this == Unknown
 }
 
 /** One message the page sends the app through `toApp` (posted to `personaScreenAndroid` as a JSON string). */

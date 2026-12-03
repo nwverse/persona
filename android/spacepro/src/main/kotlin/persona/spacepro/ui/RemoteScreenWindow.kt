@@ -94,15 +94,18 @@ fun RemoteScreenWindow(
     val page = remember { ScreenPageHandle() }
     var typing by remember { mutableStateOf(false) }
     var typed by remember { mutableStateOf("") }
-    var hubTooOld by remember { mutableStateOf(false) }
+    var keysNote by remember { mutableStateOf<ScreenPageScripts.KeysResult?>(null) }
     // The Type bar and chord buttons reach a live page only while the user has taken control.
     val canType = target != null && !target.demoMode && !target.viewOnly
+    val keysReachPage = target != null && target.phase.takesKeys
     val sendTyped: () -> Unit = {
         val text = typed
-        if (text.isNotEmpty()) {
+        if (text.isNotEmpty() && keysReachPage) {
             page.evaluate(ScreenPageScripts.sendKeys(ScreenKeysyms.ofText(text, enter = true))) { result ->
-                hubTooOld = ScreenPageScripts.isMissing(result)
-                if (!hubTooOld) typed = ""
+                val outcome = ScreenPageScripts.keysResult(result)
+                // Only keys the page took clear the field; anything else keeps the text to send again.
+                keysNote = outcome.takeIf { it != ScreenPageScripts.KeysResult.Sent }
+                if (outcome == ScreenPageScripts.KeysResult.Sent) typed = ""
             }
         }
     }
@@ -113,7 +116,7 @@ fun RemoteScreenWindow(
             intArrayOf(ScreenKeysyms.SUPER_L)
         }
         page.evaluate(ScreenPageScripts.pressKey(keysym, modifiers)) { result ->
-            hubTooOld = ScreenPageScripts.isMissing(result)
+            keysNote = ScreenPageScripts.keysResult(result).takeIf { it != ScreenPageScripts.KeysResult.Sent }
         }
     }
 
@@ -179,7 +182,7 @@ fun RemoteScreenWindow(
                         if (!target.demoMode && target.phase.offersReconnect) {
                             Button(
                                 onClick = {
-                                    hubTooOld = false
+                                    keysNote = null
                                     controller.setRemoteScreenPhase(target.machineId, ScreenPhase.Unknown)
                                     reloadNonce++
                                 },
@@ -214,7 +217,8 @@ fun RemoteScreenWindow(
         if (canType && typing) {
             RemoteScreenTypeBar(
                 typed = typed,
-                hubTooOld = hubTooOld,
+                keysNote = keysNote,
+                keysReachPage = keysReachPage,
                 onTypedChange = { typed = it },
                 onSend = sendTyped,
                 onChord = pressChord,
@@ -344,7 +348,8 @@ private fun phaseWordsRes(phase: ScreenPhase): Int? = when (phase) {
 @Composable
 private fun RemoteScreenTypeBar(
     typed: String,
-    hubTooOld: Boolean,
+    keysNote: ScreenPageScripts.KeysResult?,
+    keysReachPage: Boolean,
     onTypedChange: (String) -> Unit,
     onSend: () -> Unit,
     onChord: (Int) -> Unit,
@@ -367,7 +372,7 @@ private fun RemoteScreenTypeBar(
             )
             Button(
                 onClick = onSend,
-                enabled = typed.isNotEmpty(),
+                enabled = typed.isNotEmpty() && keysReachPage,
                 size = ButtonDefaults.Regular,
                 modifier = Modifier.spatialHitTarget(),
                 colors = ButtonDefaults.buttonColors(
@@ -383,13 +388,16 @@ private fun RemoteScreenTypeBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
         ) {
-            ChordButton(R.string.spacepro_remote_screen_key_cmd_c) { onChord('c'.code) }
-            ChordButton(R.string.spacepro_remote_screen_key_cmd_v) { onChord('v'.code) }
-            ChordButton(R.string.spacepro_key_esc) { onChord(ScreenKeysyms.ESCAPE) }
-            ChordButton(R.string.spacepro_key_tab) { onChord(ScreenKeysyms.TAB) }
-            if (hubTooOld) {
+            ChordButton(R.string.spacepro_remote_screen_key_cmd_c, keysReachPage) { onChord('c'.code) }
+            ChordButton(R.string.spacepro_remote_screen_key_cmd_v, keysReachPage) { onChord('v'.code) }
+            ChordButton(R.string.spacepro_key_esc, keysReachPage) { onChord(ScreenKeysyms.ESCAPE) }
+            ChordButton(R.string.spacepro_key_tab, keysReachPage) { onChord(ScreenKeysyms.TAB) }
+            if (keysNote != null) {
                 Text(
-                    text = stringResource(R.string.spacepro_remote_screen_hub_too_old),
+                    text = stringResource(
+                        if (keysNote == ScreenPageScripts.KeysResult.Missing) R.string.spacepro_remote_screen_hub_too_old
+                        else R.string.spacepro_remote_screen_type_not_ready,
+                    ),
                     style = spatialMetaStyle(),
                     color = SpatialAccents.AttentionAmber,
                 )
@@ -399,9 +407,10 @@ private fun RemoteScreenTypeBar(
 }
 
 @Composable
-private fun ChordButton(label: Int, onClick: () -> Unit) {
+private fun ChordButton(label: Int, enabled: Boolean, onClick: () -> Unit) {
     Button(
         onClick = onClick,
+        enabled = enabled,
         size = ButtonDefaults.Regular,
         modifier = Modifier.spatialHitTarget(),
     ) { Text(text = stringResource(label), style = spatialMetaStyle(), maxLines = 1) }
@@ -421,6 +430,12 @@ private class ScreenPageHandle {
 
     fun attach(view: WebView) {
         webView = view
+        control = null
+        forwardedKeys.clear()
+    }
+
+    /** A new page load starts with control off: the next [applyControl] must apply it again. */
+    fun reloaded() {
         control = null
         forwardedKeys.clear()
     }
@@ -480,6 +495,7 @@ private fun HubRemoteScreenWebView(
 ) {
     val loadKey = "$streamUrl::$reloadNonce"
     val currentOnPhase by rememberUpdatedState(onPhase)
+    val currentViewOnly by rememberUpdatedState(viewOnly)
     // A fresh load (a new window, Reconnect) has said nothing yet; a phase left from an earlier page would mislead.
     LaunchedEffect(loadKey) { currentOnPhase(ScreenPhase.Unknown) }
     Box(
@@ -528,7 +544,15 @@ private fun HubRemoteScreenWebView(
                     addJavascriptInterface(
                         ScreenPageBridge { event ->
                             when (event) {
-                                is ScreenPageEvent.Phase -> currentOnPhase(event.kind)
+                                is ScreenPageEvent.Phase -> {
+                                    // The page sets `personaScreen` just before it reports a phase, after onPageFinished
+                                    // has run, so the headset's Control state is applied again here, where it can land.
+                                    if (page.webView === view) {
+                                        view.evaluateJavascript(ScreenPageScripts.setControl(!currentViewOnly), null)
+                                        if (!currentViewOnly) view.evaluateJavascript(ScreenPageScripts.focus(), null)
+                                    }
+                                    currentOnPhase(event.kind)
+                                }
                                 // The headset keeps no sign-in: the page shows its own form.
                                 ScreenPageEvent.CredentialsWanted -> if (page.webView === view) {
                                     view.evaluateJavascript(ScreenPageScripts.signInWithForm(), null)
@@ -557,6 +581,7 @@ private fun HubRemoteScreenWebView(
                 )
                 if (webView.tag != loadKey) {
                     webView.tag = loadKey
+                    page.reloaded()
                     webView.loadUrl(streamUrl)
                 } else {
                     webView.evaluateJavascript(ScreenPageScripts.setControl(!viewOnly), null)

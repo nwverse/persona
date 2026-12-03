@@ -163,6 +163,8 @@ class SpatialAppController(
     fun bootstrap(context: Context) {
         val savedLang = SpatialLocale.loadSavedSelection(context)
         _state.update { it.copy(selectedLanguageTag = savedLang) }
+        val captures = File(context.cacheDir, PhotoCaptureActivity.CAPTURE_DIRECTORY)
+        scope.launch(Dispatchers.IO) { sweepPhotoCaptures(captures) }
         restoreSavedHubIfPresent(context)
     }
 
@@ -457,12 +459,15 @@ class SpatialAppController(
         onVoiceEvent(context.applicationContext, VoiceOrbEvent.Cancelled)
     }
 
-    /** Sends [prompt] to the Assistant; false when there is no Assistant conversation to send it to yet. */
+    /**
+     * Sends [prompt] to the Assistant; false when there is no Assistant conversation to send it to yet. The spoken
+     * words go on their own: a photo waiting in the composer, and the typed draft, stay where they are.
+     */
     fun dispatchVoicePrompt(prompt: String): Boolean {
         val target = _state.value.activeAssistantSession?.key ?: return false
         if (activeMessageTransport == null) return false
         _state.update { it.copy(primaryDestination = PrimaryDestination.Assistant) }
-        return submitMessage(target, prompt)
+        return submitMessage(target, prompt, withComposer = false) == SubmitResult.Sent
     }
 
     fun enterDemo(context: Context) {
@@ -666,16 +671,32 @@ class SpatialAppController(
     }
 
     /**
-     * Sends the typed words with the conversation's ready photos; false when nothing was sent (no hub, nothing to
-     * send, or a photo still on its way). The photos' paths ride in an `<attached_images>` block, as the phone writes.
+     * A quick-prompt chip: sends its fixed words on their own, leaving the composer's draft and photos untouched, so a
+     * photo still on its way neither blocks the chip nor rides along with it.
      */
-    private fun submitMessage(sessionKey: SessionKey, rawText: String): Boolean {
+    fun sendQuickPrompt(sessionKey: SessionKey, prompt: String) {
+        val _ = submitMessage(sessionKey, prompt, withComposer = false)
+    }
+
+    /** Why [submitMessage] did or did not send, so no hub is never confused with a photo still on its way. */
+    internal enum class SubmitResult { Sent, NoHub, NothingToSend, PhotosNotReady }
+
+    /**
+     * Sends the typed words with the conversation's ready photos. The photos' paths ride in an `<attached_images>`
+     * block, as the phone writes. With [withComposer] false only [rawText] goes (a voice or quick prompt): the
+     * composer's draft and photos are neither sent nor cleared.
+     */
+    internal fun submitMessage(sessionKey: SessionKey, rawText: String, withComposer: Boolean = true): SubmitResult {
         val words = rawText.trim()
-        val transport = activeMessageTransport ?: return false
-        val hubScope = activeHubScope ?: return false
+        val transport = activeMessageTransport ?: return SubmitResult.NoHub
+        val hubScope = activeHubScope ?: return SubmitResult.NoHub
         val activeScope = hubCoroutineScope ?: scope
-        val photos = _state.value.pendingPhotos[sessionKey].orEmpty()
-        if (PhotoMessage.canSend(words, photos) != SendGate.Ready) return false
+        val photos = if (withComposer) _state.value.pendingPhotos[sessionKey].orEmpty() else emptyList()
+        when (PhotoMessage.canSend(words, photos)) {
+            SendGate.Ready -> Unit
+            SendGate.Empty -> return SubmitResult.NothingToSend
+            SendGate.PhotosNotReady -> return SubmitResult.PhotosNotReady
+        }
         val sentPhotos = photos.filter { it.state is PhotoState.Ready }
         val photoPaths = sentPhotos.mapNotNull { (it.state as? PhotoState.Ready)?.remotePath }
         val text = if (photoPaths.isEmpty()) words else PhotoMessage.compose(words, photoPaths, photoOnlyWords)
@@ -702,9 +723,14 @@ class SpatialAppController(
                 .filterNot { it.clientMessageId == clientMsgId }
             val leftPhotos = current.pendingPhotos[sessionKey].orEmpty().filterNot { it.id in sentIds }
             current.copy(
-                drafts = current.drafts + (sessionKey to ""),
+                drafts = if (withComposer) current.drafts + (sessionKey to "") else current.drafts,
                 optimisticMessages = current.optimisticMessages + (sessionKey to (prevList + optimistic)),
                 pendingPhotos = current.pendingPhotos.withPhotos(sessionKey, leftPhotos),
+                // Still this message's until the hub answers: they hold the composer's photo slot meanwhile.
+                sendingPhotos = current.sendingPhotos.withPhotos(
+                    sessionKey,
+                    current.sendingPhotos[sessionKey].orEmpty() + sentPhotos,
+                ),
             )
         }
 
@@ -723,7 +749,15 @@ class SpatialAppController(
                 if (err is CancellationException) throw err
                 MessageTransportResult.HubError(error = err.message, retryable = true)
             }
-            if (activeHubScope !== hubScope) return@launch
+            if (activeHubScope !== hubScope) {
+                // The workspace was replaced while sending; its photos are of no further use.
+                sentPhotos.forEach { deleteLocalPhoto(it) }
+                return@launch
+            }
+            _state.update { current ->
+                val left = current.sendingPhotos[sessionKey].orEmpty().filterNot { it.id in sentIds }
+                current.copy(sendingPhotos = current.sendingPhotos.withPhotos(sessionKey, left))
+            }
             when (result) {
                 MessageTransportResult.Accepted, MessageTransportResult.Kept -> {
                     synchronized(terminalGridsLock) { retryOpIds.remove(sessionKey) }
@@ -760,7 +794,7 @@ class SpatialAppController(
                 }
             }
         }
-        return true
+        return SubmitResult.Sent
     }
 
     /**
@@ -812,11 +846,12 @@ class SpatialAppController(
             return null
         }
         if (activeComposerService == null || activeHubScope == null) {
-            _state.update { it.copy(photoNotice = PhotoFailure.UploadOffline) }
+            _state.update { it.copy(photoNotice = PhotoFailure.Offline) }
             return null
         }
-        val held = current.pendingPhotos[sessionKey].orEmpty()
-        if (PhotoSizingPolicy.roomFor(held.size, activeImageLimits()) <= 0) return null
+        // Photos of a message still on its way keep their slot: a failed send brings them back to the composer.
+        val held = current.pendingPhotos[sessionKey].orEmpty().size + current.sendingPhotos[sessionKey].orEmpty().size
+        if (PhotoSizingPolicy.roomFor(held, activeImageLimits()) <= 0) return null
         val photoId = "photo-${UUID.randomUUID()}"
         reducePhotos(sessionKey, PhotoEvent.CaptureStarted(photoId, "$photoId.jpg"))
         return photoId
@@ -834,6 +869,9 @@ class SpatialAppController(
             val staged = try {
                 photoStager(file, activeImageLimits())
             } catch (cancelled: CancellationException) {
+                // The workspace went away mid-staging: the stager may already have written its copy.
+                deleteFile(file)
+                deleteFile(stagedFileFor(file))
                 throw cancelled
             } catch (_: Exception) {
                 deleteFile(file)
@@ -934,6 +972,21 @@ class SpatialAppController(
 
     private fun deleteLocalPhoto(photo: PendingPhoto) {
         if (photo.localPath.isNotBlank()) deleteFile(File(photo.localPath))
+    }
+
+    /** Where [PhotoStager.stage] writes the upload copy of [source]. */
+    private fun stagedFileFor(source: File): File = File(source.parentFile, "upload-${source.nameWithoutExtension}.jpg")
+
+    /**
+     * Clears what earlier runs left in the capture [directory] (a process killed mid-send, a cancelled staging), keeping
+     * the files a photo in the composer, or one being sent, still points at.
+     */
+    internal fun sweepPhotoCaptures(directory: File) {
+        val current = _state.value
+        val kept = (current.pendingPhotos.values.flatten() + current.sendingPhotos.values.flatten())
+            .mapNotNull { photo -> photo.localPath.takeIf { it.isNotBlank() }?.let { File(it).absoluteFile } }
+            .toSet()
+        directory.listFiles()?.filter { it.isFile && it.absoluteFile !in kept }?.forEach(::deleteFile)
     }
 
     private fun deleteFile(file: File) {
@@ -1511,8 +1564,8 @@ class SpatialAppController(
         hubCoroutineScope = null
         activeDemoHub?.close()
         activeDemoHub = null
-        // The rebuilt workspace starts with an empty composer: drop the photos this one was holding.
-        _state.value.pendingPhotos.values.flatten().forEach(::deleteLocalPhoto)
+        // The rebuilt workspace starts with an empty composer: drop the photos this one was holding or sending.
+        (_state.value.pendingPhotos.values.flatten() + _state.value.sendingPhotos.values.flatten()).forEach(::deleteLocalPhoto)
         activeLiveConnection?.close()
         activeLiveConnection = null
         activeChatTransport = null

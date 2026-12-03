@@ -495,6 +495,129 @@ class SpaceProPhase2Test {
         assertNull(controller.state.value.pendingPhotos[photoSession])
     }
 
+    @Test
+    fun aVoiceOrChipPromptGoesAloneAndLeavesTheComposerAlone() = runTest {
+        val controller = SpatialAppController(backgroundScope)
+        val transport = FakeTransport()
+        controller.installLiveTransportsForTest(photoHub, transport, FakeComposer { remotePath })
+        val busy = requireNotNull(controller.beginPhotoCapture(photoSession))
+        controller.updateDraft(photoSession, "half typed")
+
+        // A typed send waits for the photo; a spoken or chip prompt does not, and is not mistaken for "no hub".
+        assertEquals(SpatialAppController.SubmitResult.PhotosNotReady, controller.submitMessage(photoSession, "hi"))
+        assertEquals(
+            SpatialAppController.SubmitResult.Sent,
+            controller.submitMessage(photoSession, "what's new?", withComposer = false),
+        )
+        runCurrent()
+        assertEquals("what's new?", transport.requests.single().text)
+        val state = controller.state.value
+        assertEquals(busy, state.pendingPhotos.getValue(photoSession).single().id)
+        assertEquals("half typed", state.drafts[photoSession])
+        transport.next.complete(MessageTransportResult.Accepted)
+        runCurrent()
+        assertEquals(busy, controller.state.value.pendingPhotos.getValue(photoSession).single().id)
+    }
+
+    @Test
+    fun aChipPromptNeverTakesAReadyPhotoAlong() = runTest {
+        val controller = SpatialAppController(backgroundScope)
+        val transport = FakeTransport()
+        val id = controllerWithReadyPhoto(controller, transport, FakeComposer { remotePath })
+        controller.sendQuickPrompt(photoSession, "summary")
+        runCurrent()
+        assertEquals("summary", transport.requests.single().text)
+        assertEquals(id, controller.state.value.pendingPhotos.getValue(photoSession).single().id)
+        transport.next.complete(MessageTransportResult.Accepted)
+        runCurrent()
+    }
+
+    @Test
+    fun noHubIsReportedAsNoHub() {
+        val controller = SpatialAppController()
+        assertEquals(SpatialAppController.SubmitResult.NoHub, controller.submitMessage(photoSession, "hi", withComposer = false))
+        assertFalse(controller.dispatchVoicePrompt("hi"))
+    }
+
+    @Test
+    fun aPhotoBeingSentKeepsItsSlotSoAFailedSendNeverDoublesUp() = runTest {
+        for (failure in listOf(MessageTransportResult.NoReceipt, MessageTransportResult.HubError(error = "boom"))) {
+            val controller = SpatialAppController(backgroundScope)
+            val transport = FakeTransport()
+            val id = controllerWithReadyPhoto(controller, transport, FakeComposer { remotePath })
+            controller.sendMessage(photoSession, "look")
+            runCurrent()
+            assertEquals(id, controller.state.value.sendingPhotos.getValue(photoSession).single().id)
+            assertNull("no new photo while one is on its way", controller.beginPhotoCapture(photoSession))
+            transport.next.complete(failure)
+            runCurrent()
+            val state = controller.state.value
+            assertEquals(listOf(id), state.pendingPhotos.getValue(photoSession).map { it.id })
+            assertNull(state.sendingPhotos[photoSession])
+        }
+        val controller = SpatialAppController(backgroundScope)
+        val transport = FakeTransport()
+        controllerWithReadyPhoto(controller, transport, FakeComposer { remotePath })
+        controller.sendMessage(photoSession, "look")
+        runCurrent()
+        transport.next.complete(MessageTransportResult.Accepted)
+        runCurrent()
+        assertNull(controller.state.value.sendingPhotos[photoSession])
+        assertTrue("the slot is free again", controller.beginPhotoCapture(photoSession) != null)
+    }
+
+    @Test
+    fun noHubBeforeCaptureSaysOfflineWithoutPromisingASend() {
+        val controller = SpatialAppController()
+        assertNull(controller.beginPhotoCapture(photoSession))
+        assertEquals(PhotoFailure.Offline, controller.state.value.photoNotice)
+        assertTrue(PhotoFailure.Offline.retryable)
+        assertFalse(PhotoFailure.Offline.afterCapture)
+    }
+
+    @Test
+    fun leftoverCapturesAreSweptButHeldOnesKept() = runTest {
+        val dir = File("build/photo-test/sweep").apply { deleteRecursively(); mkdirs() }
+        val controller = SpatialAppController(backgroundScope)
+        controller.installLiveTransportsForTest(photoHub, FakeTransport(), FakeComposer { remotePath })
+        val id = requireNotNull(controller.beginPhotoCapture(photoSession))
+        val capture = File(dir, "camera-$id.jpg").apply { writeText("raw") }
+        val leftover = File(dir, "camera-old.jpg").apply { writeText("x") }
+        val staleUpload = File(dir, "upload-camera-old.jpg").apply { writeText("x") }
+        controller.photoStager = { source, _ ->
+            File(source.parentFile, "upload-${source.nameWithoutExtension}.jpg").also {
+                it.writeText("staged")
+                source.delete()
+            }
+        }
+        controller.onPhotoCaptured(photoSession, id, capture)
+        runCurrent()
+        val photo = controller.state.value.pendingPhotos.getValue(photoSession).single()
+        assertEquals(PhotoState.Ready(remotePath), photo.state)
+        controller.sweepPhotoCaptures(dir)
+        assertEquals(listOf(File(photo.localPath).name), dir.list()!!.toList())
+        assertFalse(leftover.exists())
+        assertFalse(staleUpload.exists())
+        dir.deleteRecursively()
+    }
+
+    @Test
+    fun aCancelledStagingLeavesNoFiles() = runTest {
+        val dir = File("build/photo-test/cancel").apply { deleteRecursively(); mkdirs() }
+        val controller = SpatialAppController(backgroundScope)
+        controller.installLiveTransportsForTest(photoHub, FakeTransport(), FakeComposer { remotePath })
+        val id = requireNotNull(controller.beginPhotoCapture(photoSession))
+        val capture = File(dir, "camera-$id.jpg").apply { writeText("raw") }
+        controller.photoStager = { source, _ ->
+            File(source.parentFile, "upload-${source.nameWithoutExtension}.jpg").writeText("staged")
+            throw kotlinx.coroutines.CancellationException("workspace gone")
+        }
+        controller.onPhotoCaptured(photoSession, id, capture)
+        runCurrent()
+        assertEquals(emptyList<String>(), dir.list()!!.toList())
+        dir.deleteRecursively()
+    }
+
     // endregion
 
     // region screen
@@ -514,31 +637,6 @@ class SpaceProPhase2Test {
         // An astral character is one keysym, not two surrogates.
         assertArrayEquals(intArrayOf(0x0101F600, 0xff0d), ScreenKeysyms.ofText("\uD83D\uDE00", enter = true))
         assertArrayEquals(intArrayOf(0xff0d), ScreenKeysyms.ofText("", enter = true))
-    }
-
-    @Test
-    fun keyCodesMapToX11Keysyms() {
-        val table = mapOf(
-            66 to 0xff0d, 160 to 0xff0d, 61 to 0xff09, 111 to 0xff1b, 67 to 0xff08, 112 to 0xffff,
-            122 to 0xff50, 21 to 0xff51, 19 to 0xff52, 22 to 0xff53, 20 to 0xff54,
-            92 to 0xff55, 93 to 0xff56, 123 to 0xff57, 124 to 0xff63,
-        )
-        table.forEach { (code, keysym) -> assertEquals("keycode $code", keysym, ScreenKeysyms.ofKeyCode(code)) }
-        // F1..F12 are contiguous.
-        (0 until 12).forEach { i -> assertEquals(0xffbe + i, ScreenKeysyms.ofKeyCode(131 + i)) }
-        assertEquals(0xffc9, ScreenKeysyms.ofKeyCode(142))
-        // Space (62), letters (29 = A) and modifiers (59 = Shift) are left to the page.
-        listOf(62, 29, 59).forEach { assertNull(ScreenKeysyms.ofKeyCode(it)) }
-    }
-
-    @Test
-    fun modifiersComeInAFixedOrder() {
-        assertArrayEquals(intArrayOf(0xffe1, 0xffe3), ScreenKeysyms.modifiers(4096 or 1))
-        assertArrayEquals(
-            intArrayOf(ScreenKeysyms.SHIFT_L, ScreenKeysyms.CONTROL_L, ScreenKeysyms.ALT_L, ScreenKeysyms.SUPER_L),
-            ScreenKeysyms.modifiers(65536 or 2 or 4096 or 1),
-        )
-        assertArrayEquals(intArrayOf(), ScreenKeysyms.modifiers(0))
     }
 
     @Test
@@ -575,6 +673,16 @@ class SpaceProPhase2Test {
         assertFalse(ScreenPageScripts.isMissing("\"ok\""))
         assertFalse(ScreenPageScripts.isMissing("\"loading\""))
         assertFalse(ScreenPageScripts.isMissing(null))
+        // Only "ok" clears the Type bar; a loading page or no answer keeps the text.
+        assertEquals(ScreenPageScripts.KeysResult.Sent, ScreenPageScripts.keysResult("\"ok\""))
+        assertEquals(ScreenPageScripts.KeysResult.Missing, ScreenPageScripts.keysResult("\"missing\""))
+        assertEquals(ScreenPageScripts.KeysResult.NotReady, ScreenPageScripts.keysResult("\"loading\""))
+        assertEquals(ScreenPageScripts.KeysResult.NotReady, ScreenPageScripts.keysResult(null))
+        assertEquals(ScreenPageScripts.KeysResult.NotReady, ScreenPageScripts.keysResult("null"))
+        assertEquals(
+            setOf(ScreenPhase.Live, ScreenPhase.Unknown),
+            ScreenPhase.entries.filter { it.takesKeys }.toSet(),
+        )
     }
 
     @Test

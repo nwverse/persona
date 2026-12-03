@@ -153,6 +153,8 @@ data class SpatialUiState(
     val optimisticMessages: Map<SessionKey, List<OptimisticMessage>> = emptyMap(),
     /** Headset photos waiting in each conversation's composer (#21529). */
     val pendingPhotos: Map<SessionKey, List<PendingPhoto>> = emptyMap(),
+    /** Photos of a message the hub has not answered yet; they keep the composer's photo slot until it does. */
+    val sendingPhotos: Map<SessionKey, List<PendingPhoto>> = emptyMap(),
     /** A photo problem the notice strip explains in plain words; localized by the pane, cleared with the banner. */
     val photoNotice: PhotoFailure? = null,
     val expandedToolGroups: Set<String> = emptySet(),

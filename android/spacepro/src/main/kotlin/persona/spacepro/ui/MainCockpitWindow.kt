@@ -161,6 +161,7 @@ private fun CockpitContent(
                             onSendMessage = controller::sendMessage,
                             onToggleToolGroup = controller::toggleToolGroupExpanded,
                             photoActions = photoActions,
+                            onSendQuickPrompt = controller::sendQuickPrompt,
                         )
 
                         else -> AgentsPane(

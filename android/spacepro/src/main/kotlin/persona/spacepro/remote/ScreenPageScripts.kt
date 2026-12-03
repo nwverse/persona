@@ -28,6 +28,24 @@ object ScreenPageScripts {
     /** Whether an `evaluateJavascript` result (a JSON value) says the page lacks the method. */
     fun isMissing(result: String?): Boolean = result?.trim()?.removeSurrounding("\"") == MISSING
 
+    /** What a [sendKeys] or [pressKey] result means for the Type bar. */
+    enum class KeysResult {
+        /** The page took the keys: the typed text can go. */
+        Sent,
+
+        /** A hub older than the methods: say "update the hub", keep the text. */
+        Missing,
+
+        /** The page is still loading, or the evaluation gave no answer: nothing was sent, so keep the text. */
+        NotReady,
+    }
+
+    fun keysResult(result: String?): KeysResult = when (result?.trim()?.removeSurrounding("\"")) {
+        OK -> KeysResult.Sent
+        MISSING -> KeysResult.Missing
+        else -> KeysResult.NotReady
+    }
+
     private fun probed(method: String, args: String): String =
         "window.personaScreen" +
             "?(window.personaScreen.$method?(window.personaScreen.$method($args),\"$OK\"):\"$MISSING\")" +

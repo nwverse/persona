@@ -117,7 +117,7 @@
     <string name="spacepro_settings_hooks_launch_qr">打开 PICO 系统扫码入口</string>
     <string name="spacepro_settings_hooks_voice_orb">打开空间语音小球窗体</string>
     <string name="spacepro_settings_hooks_contract_title">入口功能（Intent 动作与 App Functions）</string>
-    <string name="spacepro_settings_hooks_appfunctions_registered">已注册为 Android App Functions。获得授权的系统助手和 adb 可以调用这些入口功能。</string>
+    <string name="spacepro_settings_hooks_appfunctions_available">此系统支持 Android App Functions。获得授权的系统助手和 adb 可以调用这些入口功能。</string>
     <string name="spacepro_settings_hooks_appfunctions_unavailable">此系统不支持 Android App Functions，请改用 Intent 动作。</string>
     <string name="spacepro_settings_about_version">版本 %1$s · PICO Spatial Compose 6.3.4</string>
     <string name="spacepro_settings_about_desc">专为 PICO Space Pro（PICO OS 6 / Android 16）打造的 Persona 自托管个人 SuperAgent 原生空间客户端。</string>
@@ -135,6 +135,7 @@
     <string name="spacepro_remote_screen_type_hint">输入文字，按回车发送</string>
     <string name="spacepro_remote_screen_send">发送</string>
     <string name="spacepro_remote_screen_hub_too_old">请更新 hub 后再从头显输入</string>
+    <string name="spacepro_remote_screen_type_not_ready">仍在连接。文字已保留，屏幕显示后再发送。</string>
     <string name="spacepro_remote_screen_phase_connecting">正在连接…</string>
     <string name="spacepro_remote_screen_phase_signin">请在屏幕上登录</string>
     <string name="spacepro_remote_screen_phase_live">实时</string>
@@ -153,7 +154,8 @@
     <string name="spacepro_photo_no_camera_app">这台头显上没有相机应用。请改用手机发送照片。</string>
     <string name="spacepro_photo_permission_denied">拍照需要相机权限。请在设置中允许，或改用手机发送照片。</string>
     <string name="spacepro_photo_capture_failed">拍照失败，请重试。</string>
-    <string name="spacepro_photo_upload_offline">正在重新连接 hub。恢复在线后会发送照片。</string>
+    <string name="spacepro_photo_upload_offline">离线时无法发送照片。恢复在线后点“重试”。</string>
+    <string name="spacepro_photo_offline">未连接到 hub。恢复在线后再试一次。</string>
     <string name="spacepro_photo_upload_too_large">照片太大，无法发送。</string>
     <string name="spacepro_photo_upload_unsupported">需要先更新 hub 或电脑上的服务才能发送照片。</string>
     <string name="spacepro_photo_upload_failed">照片发送失败。请重试，消息已保留。</string>

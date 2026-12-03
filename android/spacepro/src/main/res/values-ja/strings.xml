@@ -79,7 +79,7 @@
     <string name="spacepro_remote_screen_view_only">閲覧のみ</string>
     <string name="spacepro_remote_screen_control">操作を有効化</string>
     <string name="spacepro_remote_screen_reconnect">再接続</string>
-    <string name="spacepro_remote_screen_demo_note">デモモードのフローティング空間ディスプレイプレビューです。ハブとペアリングすると、コンピュータの画面をライブで表示できます。</string>
+    <string name="spacepro_remote_screen_demo_note">デモモードのフローティング空間ディスプレイプレビューです。ハブとペアリングすると、コンピューターの画面をライブで表示できます。</string>
     <string name="spacepro_remote_screen_pin_failed">ペアリング済みハブのTLS証明書フィンガープリントを検証できなかったため、接続をブロックしました。</string>
     <string name="spacepro_held">送信待機中</string>
     <string name="spacepro_remote_screen_empty">オンラインのコンピューターを選択すると空間リモート画面が開きます。</string>
@@ -117,7 +117,7 @@
     <string name="spacepro_settings_hooks_launch_qr">PICOシステムQRを開く</string>
     <string name="spacepro_settings_hooks_voice_orb">空間ボイスオーブを開く</string>
     <string name="spacepro_settings_hooks_contract_title">エントリー機能（インテント操作と App Functions）</string>
-    <string name="spacepro_settings_hooks_appfunctions_registered">Android App Functions として登録済みです。権限を持つシステムアシスタントと adb からこれらのエントリー機能を呼び出せます。</string>
+    <string name="spacepro_settings_hooks_appfunctions_available">このシステムでは Android App Functions を利用できます。権限を持つシステムアシスタントと adb からこれらのエントリー機能を呼び出せます。</string>
     <string name="spacepro_settings_hooks_appfunctions_unavailable">このシステムでは Android App Functions を利用できません。代わりにインテント操作を使ってください。</string>
     <string name="spacepro_settings_about_version">バージョン%1$s・PICO Spatial Compose 6.3.4</string>
     <string name="spacepro_settings_about_desc">PICO Space Pro（PICO OS 6 / Android 16）向けのPersonaセルフホスト型SuperAgentネイティブ空間クライアントです。</string>
@@ -135,6 +135,7 @@
     <string name="spacepro_remote_screen_type_hint">文字を入力して Enter</string>
     <string name="spacepro_remote_screen_send">送信</string>
     <string name="spacepro_remote_screen_hub_too_old">ヘッドセットから入力するにはハブを更新してください</string>
+    <string name="spacepro_remote_screen_type_not_ready">まだ接続中です。入力した文字は残っています。画面が表示されたらもう一度送信してください。</string>
     <string name="spacepro_remote_screen_phase_connecting">接続中…</string>
     <string name="spacepro_remote_screen_phase_signin">画面でサインインしてください</string>
     <string name="spacepro_remote_screen_phase_live">ライブ</string>
@@ -142,7 +143,7 @@
     <string name="spacepro_remote_screen_phase_blocked">利用できません</string>
     <string name="spacepro_attach_photo">写真を撮る</string>
     <string name="spacepro_photo_capturing">カメラを起動しています…</string>
-    <string name="spacepro_photo_uploading">写真をパソコンに送信しています…</string>
+    <string name="spacepro_photo_uploading">写真をコンピューターに送信しています…</string>
     <string name="spacepro_photo_ready">送信できます</string>
     <string name="spacepro_photo_remove">写真を削除</string>
     <plurals name="spacepro_photo_count">
@@ -153,9 +154,10 @@
     <string name="spacepro_photo_no_camera_app">このヘッドセットにはカメラアプリがありません。写真はスマートフォンから送ってください。</string>
     <string name="spacepro_photo_permission_denied">写真を撮るにはカメラへのアクセスが必要です。設定で許可するか、スマートフォンから送ってください。</string>
     <string name="spacepro_photo_capture_failed">写真を撮れませんでした。もう一度お試しください。</string>
-    <string name="spacepro_photo_upload_offline">ハブに再接続しています。オンラインに戻ったら写真を送信します。</string>
+    <string name="spacepro_photo_upload_offline">オフラインのため写真を送信できませんでした。オンラインに戻ったら「再試行」をタップしてください。</string>
+    <string name="spacepro_photo_offline">ハブに接続していません。オンラインに戻ってからもう一度お試しください。</string>
     <string name="spacepro_photo_upload_too_large">写真が大きすぎて送信できません。</string>
-    <string name="spacepro_photo_upload_unsupported">写真を送るには、ハブまたはパソコンのサービスを更新してください。</string>
+    <string name="spacepro_photo_upload_unsupported">写真を送るには、ハブまたはコンピューターのサービスを更新してください。</string>
     <string name="spacepro_photo_upload_failed">写真を送信できませんでした。もう一度お試しください。メッセージは保存されています。</string>
-    <string name="spacepro_photo_demo_unavailable">写真を送るにはハブへの接続が必要です。ハブのパソコンとペアリングしてください。</string>
+    <string name="spacepro_photo_demo_unavailable">写真を送るにはハブへの接続が必要です。ハブのコンピューターとペアリングしてください。</string>
 </resources>

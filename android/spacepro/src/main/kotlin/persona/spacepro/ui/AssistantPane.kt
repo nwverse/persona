@@ -63,6 +63,7 @@ fun AssistantPane(
     onSendMessage: (SessionKey, String) -> Unit,
     onToggleToolGroup: (String) -> Unit,
     photoActions: PhotoComposerActions? = null,
+    onSendQuickPrompt: (SessionKey, String) -> Unit = onSendMessage,
 ) {
     if (state.workspaceMode == WorkspaceMode.Unpaired) {
         UnpairedWelcomeCard(
@@ -94,6 +95,7 @@ fun AssistantPane(
         onSendMessage = onSendMessage,
         onToggleToolGroup = onToggleToolGroup,
         photoActions = photoActions,
+        onSendQuickPrompt = onSendQuickPrompt,
     )
 }
 
@@ -114,6 +116,7 @@ fun photoFailureTextRes(reason: PhotoFailure): Int = when (reason) {
     PhotoFailure.NoCameraApp -> R.string.spacepro_photo_no_camera_app
     PhotoFailure.PermissionDenied -> R.string.spacepro_photo_permission_denied
     PhotoFailure.Cancelled, PhotoFailure.CaptureFailed -> R.string.spacepro_photo_capture_failed
+    PhotoFailure.Offline -> R.string.spacepro_photo_offline
     PhotoFailure.UploadOffline -> R.string.spacepro_photo_upload_offline
     PhotoFailure.UploadTooLarge -> R.string.spacepro_photo_upload_too_large
     PhotoFailure.UploadUnsupported -> R.string.spacepro_photo_upload_unsupported
@@ -197,12 +200,15 @@ fun ConversationPane(
     onSendMessage: (SessionKey, String) -> Unit,
     onToggleToolGroup: (String) -> Unit,
     photoActions: PhotoComposerActions? = null,
+    /** Quick-prompt chips send their words alone, without the composer's draft or photos. */
+    onSendQuickPrompt: (SessionKey, String) -> Unit = onSendMessage,
 ) {
     val rawItems = state.itemsBySession[session.key].orEmpty()
     val optimistic = state.optimisticMessages[session.key].orEmpty()
     val rows = remember(rawItems, optimistic) { projectTranscriptRows(rawItems, optimistic) }
     val draft = state.drafts[session.key].orEmpty()
     val photos = state.pendingPhotos[session.key].orEmpty()
+    val photosSending = state.sendingPhotos[session.key].orEmpty().size
     val sendGate = PhotoMessage.canSend(draft, photos)
     // Demo mode has no computer to send a photo to: no camera button there.
     val camera = photoActions?.takeIf { state.workspaceMode is WorkspaceMode.Live }
@@ -251,14 +257,14 @@ fun ConversationPane(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Button(
-                    onClick = { onSendMessage(session.key, statusPrompt) },
+                    onClick = { onSendQuickPrompt(session.key, statusPrompt) },
                     size = ButtonDefaults.Regular,
                     modifier = Modifier.spatialHitTarget(),
                 ) {
                     Text(text = statusPrompt, style = spatialMetaStyle(), maxLines = 1)
                 }
                 Button(
-                    onClick = { onSendMessage(session.key, summaryPrompt) },
+                    onClick = { onSendQuickPrompt(session.key, summaryPrompt) },
                     size = ButtonDefaults.Regular,
                     modifier = Modifier.spatialHitTarget(),
                 ) {
@@ -287,7 +293,7 @@ fun ConversationPane(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
         ) {
-            if (camera != null && photos.size < PhotoSizingPolicy.MAX_PHOTOS_PER_MESSAGE) {
+            if (camera != null && photos.size + photosSending < PhotoSizingPolicy.MAX_PHOTOS_PER_MESSAGE) {
                 Button(
                     onClick = { camera.onAttach(session.key) },
                     size = ButtonDefaults.Regular,

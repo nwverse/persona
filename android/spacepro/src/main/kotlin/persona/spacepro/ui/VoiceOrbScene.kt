@@ -104,6 +104,10 @@ class VoiceOrbScene {
     fun apply(visual: OrbVisual) {
         val root = root ?: return
         if (visual == applied) return
+        // Stopping a tween leaves its last value in place: stop first, then set every base value the tweens touch
+        // (the root's scale and rotation, the shell's colours), so equal visuals look the same whatever came before.
+        stopTweens()
+        root.components.set(TransformComponent(Vector3(0f, 0f, 0f), Quat.identity(), unit()))
         coreMaterial?.setBaseColor(visual.coreColor.toColor4())
         shellMaterial?.let {
             it.setBaseColor(visual.shellColor.toColor4())
@@ -120,7 +124,6 @@ class VoiceOrbScene {
             light?.components?.set(component)
         }
 
-        stopTweens()
         try {
             for (tween in visual.tweens) {
                 // Transform tweens drive the root; material tweens must play on the entity that owns the material.

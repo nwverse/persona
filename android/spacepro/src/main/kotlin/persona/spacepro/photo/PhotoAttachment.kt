@@ -9,6 +9,9 @@ enum class PhotoFailure {
     PermissionDenied,
     Cancelled,
     CaptureFailed,
+
+    /** No hub to send a photo to, so none was taken; only the notice strip says so. */
+    Offline,
     UploadOffline,
     UploadTooLarge,
     UploadUnsupported,

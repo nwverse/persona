@@ -20,8 +20,10 @@ import persona.spacepro.platform.LaunchActivity
  * The result of a Persona navigation function.
  *
  * @property functionId The Persona entry function that ran, for example persona.open_assistant.
- * @property accepted True when Persona accepted the request to show the destination.
- * @property detail A short note: "requested", or "open Persona first" when Persona could not come to the front.
+ * @property accepted True when Android received the request to show the destination. While Persona is in the
+ *   background Android may still keep it from showing without saying so; false only when Android refused the start.
+ * @property detail A short note: "requested" (the screen may not be showing yet), or "open Persona first" when Android
+ *   refused to start Persona.
  */
 @AppFunctionSerializable(isDescribedByKDoc = true)
 data class HookResult(val functionId: String, val accepted: Boolean, val detail: String)

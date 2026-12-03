@@ -28,7 +28,7 @@ internal fun AppFunctionsStatusLine() {
     Text(
         text = stringResource(
             if (known) {
-                R.string.spacepro_settings_hooks_appfunctions_registered
+                R.string.spacepro_settings_hooks_appfunctions_available
             } else {
                 R.string.spacepro_settings_hooks_appfunctions_unavailable
             },

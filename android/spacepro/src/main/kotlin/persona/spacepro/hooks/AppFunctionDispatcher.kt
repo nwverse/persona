@@ -12,7 +12,10 @@ object AppFunctionDispatcher {
     /** Fully qualified name of the KSP entry point; part of every public function identifier. */
     const val ENTRY_POINT_CLASS = "persona.spacepro.hooks.BasePersonaAppFunctionService"
 
-    /** Detail sent back when the cockpit could not be brought forward (for example a blocked background start). */
+    /**
+     * Detail sent back when Android refused to start the cockpit outright (no such activity, or a security refusal). A
+     * blocked background start is not reported, so it gets [DETAIL_SHOWN] instead.
+     */
     const val DETAIL_NOT_SHOWN = "open Persona first"
 
     /**
