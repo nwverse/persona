@@ -9,53 +9,68 @@ Start here, then use the linked guides for the authoritative details. In
 particular, the [server architecture](../server/architecture.md) explains domain
 boundaries, the [protocol](../protocol/protocol.md) defines wire contracts, and
 the [evolution guide](evolution-guide.md) explains constraints on future changes.
-Paths in diagrams are repository paths. Every diagram uses ASCII and fits within
-80 columns. A box groups responsibilities; it need not be a separate process.
+Diagrams show responsibilities first; the tables below them map each role to
+repository sources. Every diagram uses ASCII and fits within 80 columns. Double
+lines (`==>` or `||` / `VV`) mark the main flow; single lines mark supporting or
+return paths. A box is a logical responsibility, not necessarily another process.
 
 ## 1. System map
 
 <!-- diagram:overview -->
 ```text
-+--------------------------------------------------------------------------+
-| Clients: apple/ | android/ | harmony/ | web/ | desktop/                    |
-+--------------------------------------------------------------------------+
-                         | shared product API / events / decisions
-                         v
-+--------------------------------------------------------------------------+
-| server/internal/hub/ -> assistant/ | devices/ | extmgr/                    |
-| Transport and routing    server/internal/ managers: business authority    |
-+--------------------------------------------------------------------------+
-       | nodeclient/ + devices/             | server/internal/db/ (SQL)
-       | placement_queue.go                 | server/internal/kb/ (files)
-       | modules/execution-pools/ (optional) |
-       v
-+--------------------------------------------------------------------------+
-| Execution machine: dev VM / physical computer / container                 |
-| server/internal/node/ + server/internal/link/ (Persona Link)              |
-| machine identity, capabilities, session and engine translation            |
-|                                                                          |
-| +--------------------------------+ +-----------------------------------+ |
-| | Session host: internal/host/    | | Headless: internal/node/          | |
-| | herdr panes; local takeover    | | assistant.go / assistant_codex.go | |
-| | node/hostherdr.go               | | runtimehost.go: runtime.sock      | |
-| +--------------------------------+ +-----------------------------------+ |
-|                 |                                   |                    |
-| +----------------------------------------------------------------------+ |
-| | Agent engines: node/ + integrations/                                  | |
-| | interactive Claude Code / Codex; headless Claude / Codex app-server;    | |
-| | capability-declared runtime drivers                                  | |
-| +----------------------------------------------------------------------+ |
-|                 |                                   |                    |
-| +----------------------------------------------------------------------+ |
-| | Local native history: server/internal/transcript/                     | |
-| | Claude records / Codex threads; runtime-owned history and workspaces  | |
-| +----------------------------------------------------------------------+ |
-+--------------------------------------------------------------------------+
-                         | node/hooks.go + internal/mcpserver/
-                         | items / previews / interactions / scoped tools
-                         +----> managers / hub ----> clients
++----------------------------------------------------------------------+
+| ENTRYPOINTS                                                          |
+| People send messages and answer requests in apps or the web.         |
++----------------------------------------------------------------------+
+                                  ||
+                                  VV
++----------------------------------------------------------------------+
+| HUB CONTROL PLANE                                                    |
+| The hub routes; owning managers authorize and coordinate work.       |
++----------------------------------------------------------------------+
+                                  ||
+                                  VV
++----------------------------------------------------------------------+
+| MACHINE / NODE                                                       |
+| One computer runs sessions and reports its capabilities and state.   |
++----------------------------------------------------------------------+
+                                  ||
+                                  VV
++----------------------------------------------------------------------+
+| SESSION HOSTING                                                      |
+| Terminal panes or headless runtimes provide an execution home.       |
++----------------------------------------------------------------------+
+                                  ||
+                                  VV
++----------------------------------------------------------------------+
+| AGENT ENGINE                                                         |
+| Claude Code, Codex or another runtime runs the Agent loop.           |
++----------------------------------------------------------------------+
+                                  ||
+                                  VV
++----------------------------------------------------------------------+
+| MODELS / TOOLS                                                       |
+| Models generate replies; owning services gate Persona tool actions.  |
++----------------------------------------------------------------------+
 ```
 <!-- /diagram:overview -->
+
+The main flow runs downward; replies, items and decisions return through the
+same node/manager/hub boundary. "Hub control plane" groups the hub and owning
+managers for orientation: the hub handles transport, while managers own business
+authority. Session hosting has two alternatives, terminal and headless; it does
+not require an extra daemon between every node and engine. Models and tools are
+logical dependencies, not a claim that every external tool is already mediated.
+
+| Layer | Where to look in the repository |
+| --- | --- |
+| Entrypoints | [`apple/`](../../apple/), [`android/`](../../android/), [`harmony/`](../../harmony/), [`web/`](../../web/), [`desktop/`](../../desktop/) |
+| Hub control plane | [`hub/`](../../server/internal/hub/) for transport; [`assistant/`](../../server/internal/assistant/), [`devices/`](../../server/internal/devices/), [`extmgr/`](../../server/internal/extmgr/) for business domains |
+| Machine / node | [`node/`](../../server/internal/node/), [`link/`](../../server/internal/link/), [`nodeclient/`](../../server/internal/nodeclient/) |
+| Session hosting | [`host/`](../../server/internal/host/), [`node/hostherdr.go`](../../server/internal/node/hostherdr.go); headless paths in [`node/assistant.go`](../../server/internal/node/assistant.go), [`node/assistant_codex.go`](../../server/internal/node/assistant_codex.go), [`node/runtimehost.go`](../../server/internal/node/runtimehost.go) |
+| Agent engine | Node adapters above and [`integrations/`](../../integrations/); engine selection follows the [launcher contract](../integrations/launchers.md) |
+| Models / tools | [`node/launcherenv.go`](../../server/internal/node/launcherenv.go), [`node/gateproxy.go`](../../server/internal/node/gateproxy.go), [`node/assistant_mcp.go`](../../server/internal/node/assistant_mcp.go), [`mcpserver/`](../../server/internal/mcpserver/) |
+
 
 The four `personad` modes are selected in
 [`server/cmd/personad/main.go`](../../server/cmd/personad/main.go):
@@ -100,9 +115,7 @@ interactive Claude Code or Codex process inside them. A person at that computer
 can take over the same terminal. See
 [`host/host.go`](../../server/internal/host/host.go),
 [`node/hostherdr.go`](../../server/internal/node/hostherdr.go) and
-[the host layer](../integrations/engines.md). In this overview, paths beginning
-`internal/`, `node/`, `assistant/` or `modules/` inside the system map are relative
-to `server/` or `server/internal/` as indicated by the enclosing box. The actual
+[the host layer](../integrations/engines.md). The actual
 headless implementations are node-managed Claude subprocesses, Codex app-server
 and registered runtime drivers; a generic SDK host is not implied.
 
@@ -149,33 +162,34 @@ Sources: [`host/host.go`](../../server/internal/host/host.go),
 [`node/task_workspace.go`](../../server/internal/node/task_workspace.go).
 
 ```text
-+--------------------------------------------------------------------------+
-| One execution machine: server/internal/node/                              |
-| Many sessions; shared hosts/runtimes, inventory and local resources        |
-|                                                                          |
-| +----------------------+ +----------------------+ +--------------------+ |
-| | Session A            | | Session B            | | Session C          | |
-| | node/hostherdr.go     | | node/hostherdr.go     | | node/runtimehost.go| |
-| | pane -> Claude Code  | | pane -> Codex        | | runtime.sock       | |
-| | native session ID    | | native thread ID     | | runtime session ID | |
-| +----------------------+ +----------------------+ +--------------------+ |
-|              |                     |                       |             |
-| +----------------------------------------------------------------------+ |
-| | Local state: transcript/ + node/task_workspace*.go                    | |
-| | Native history; optional managed worktrees and workspace locks       | |
-| +----------------------------------------------------------------------+ |
-+--------------------------------------------------------------------------+
-             | metrics / sessions / usage / scoped reports
-             v
-+--------------------------------------------------------------------------+
-| server/internal/assistant/admission.go + placement_queue.go               |
-| resource_queue.go + server/internal/resourcequeue/                        |
-| Manager admission, placement and configured shared-resource leases       |
-+--------------------------------------------------------------------------+
++----------------------------------------------------------------------+
+| ONE MACHINE / ONE RESIDENT NODE                                      |
+|                                                                      |
+| +--------------------+ +--------------------+ +--------------------+ |
+| | Session A          | | Session B          | | Session C          | |
+| | herdr pane         | | herdr pane         | | headless runtime   | |
+| | Claude Code        | | Codex              | | runtime engine     | |
+| | native session ID  | | native thread ID   | | runtime session ID | |
+| +--------------------+ +--------------------+ +--------------------+ |
+|                                                                      |
+| Shared hosts and resources; separate logical execution identities    |
+| Local native history; optional managed worktrees and workspace locks |
++----------------------------------------------------------------------+
+                                  || inventory / metrics / usage
+                                  VV
++----------------------------------------------------------------------+
+| MANAGER SCHEDULING                                                   |
+| Admission + placement + optional pools + configured resource leases  |
++----------------------------------------------------------------------+
 ```
 
-In this small diagram, `node/` and `transcript/` are relative to
-`server/internal/`; `task_workspace*.go` denotes that node file family.
+| Role in the diagram | Source |
+| --- | --- |
+| Node and session identities | [`node/node.go`](../../server/internal/node/node.go), [`node/runtimes.go`](../../server/internal/node/runtimes.go) |
+| Terminal sessions | [`host/`](../../server/internal/host/), [`node/hostherdr.go`](../../server/internal/node/hostherdr.go) |
+| Headless runtime sessions | [`node/runtimehost.go`](../../server/internal/node/runtimehost.go), [`integrations/`](../../integrations/) |
+| Local history and workspaces | [`transcript/`](../../server/internal/transcript/), [`node/task_workspace.go`](../../server/internal/node/task_workspace.go), [`node/task_workspace_session.go`](../../server/internal/node/task_workspace_session.go) |
+| Manager scheduling | [`assistant/admission.go`](../../server/internal/assistant/admission.go), [`assistant/placement_queue.go`](../../server/internal/assistant/placement_queue.go), [`assistant/resource_queue.go`](../../server/internal/assistant/resource_queue.go) |
 
 **Capacity is already checked, but admission is not a universal node slot
 allocator.** The devices manager supplies resource snapshots; manager admission
@@ -324,28 +338,34 @@ The following is a proposed mapping of existing components, not a new API or
 claim that a general profile issuer/broker has shipped:
 
 ```text
-+--------------------------------------------------------------------------+
-| Owning managers: server/internal/assistant/ + devices/ + extmgr/            |
-| Proposed: encrypted owner credentials, task grants, signed profiles, audit |
-+--------------------------------------------------------------------------+
-                  | verified task profile / scoped grants
-                  v
-+--------------------------------------------------------------------------+
-| server/internal/node/ + server/internal/extension/sandbox/                 |
-| Proposed: render private config, select isolation, proxy scoped sockets   |
-| Third-party MCP outside Agent sandbox: separate confinement and grants    |
-+--------------------------------------------------------------------------+
-                  | read-only config + narrow tool/model sockets
-                  v
-+--------------------------------------------------------------------------+
-| Agent via node/managed.go or node/runtimehost.go                           |
-| Proposed: isolated task HOME/worktree; approved skills/hooks; no raw keys |
-+--------------------------------------------------------------------------+
++----------------------------------------------------------------------+
+| PROPOSED: OWNING CONTROL-PLANE SERVICES                              |
+| Store encrypted credentials; sign task profiles and narrow grants.   |
++----------------------------------------------------------------------+
+                                  ||
+                                  VV
++----------------------------------------------------------------------+
+| PROPOSED: NODE AND OUTSIDE-SANDBOX PROXIES                           |
+| Verify profiles, select isolation and expose scoped sockets.         |
++----------------------------------------------------------------------+
+                                  ||
+                                  VV
++----------------------------------------------------------------------+
+| PROPOSED: PER-TASK AGENT SANDBOX                                     |
+| Use approved config/skills/hooks, private state and no raw keys.     |
++----------------------------------------------------------------------+
+
+Third-party MCP stays outside the Agent sandbox, with its own confinement.
 ```
 
-Paths `devices/`, `extmgr/` and `node/` in this diagram are relative to
-`server/internal/`. The isolation tiers below are **suggested profiles**, not
-existing selectable sandbox levels:
+| Proposed responsibility | Existing source boundary to extend |
+| --- | --- |
+| Owning control-plane services | [`assistant/`](../../server/internal/assistant/), [`devices/`](../../server/internal/devices/), [`extmgr/`](../../server/internal/extmgr/) |
+| Node and sandbox | [`node/managed.go`](../../server/internal/node/managed.go), [`node/runtimehost.go`](../../server/internal/node/runtimehost.go), [`extension/sandbox/`](../../server/internal/extension/sandbox/) |
+| Scoped proxies and tool processes | [`node/gateproxy.go`](../../server/internal/node/gateproxy.go), [`node/assistant_mcp.go`](../../server/internal/node/assistant_mcp.go), [`mcpserver/`](../../server/internal/mcpserver/) |
+
+The isolation tiers below are **suggested profiles**, not existing selectable
+sandbox levels:
 
 | Tier | Intended work and required boundary |
 | --- | --- |
@@ -373,29 +393,30 @@ other clients use the same hub boundary. The names below refer to the real
 components in the system map; their source links follow the diagram.
 
 ```text
-apple/           hub/            assistant/        node/       Agent
-  |                |                  |              |           |
-  | local draft / immediate feedback |              |           |
-  |-- message ---->|                  |              |           |
-  |<-- receipt ----|-- route --------->|              |           |
-  |                |                  | persist / queue / context |
-  |                |                  |-- node RPC ->|           |
-  |                |                  |              |-- input ->|
-  |                |                  |              |<-- events-|
-  |                |                  |              |           |
-  |                |                  |      hooks / MCP / RPC    |
-  |                |<---- question / permission ------|           |
-  |<-- interaction-|                  |              |           |
-  |-- answer ----->|---- owning service / node ------>|           |
-  |                |                  |              |-- resolve->|
-  |                |                  |              |           |
-  |<------- live preview / persisted items / final turn ----------|
-  |                |                  |              |           |
+Phone           Hub             Manager           Node          Engine
+  |              |                 |                |              |
+  | local draft / immediate feedback                |              |
+  |== message ==>|                 |                |              |
+  |<-- receipt --|== route =======>|                |              |
+  |              |                 | persist / queue / context      |
+  |              |                 |== execute ====>|== input ====>|
+  |              |                 |                |<-- events ---|
+  |              |                 |                |              |
+  |<-- interaction via hub/manager -- question / permission --------|
+  |== answer ===>|== owning service ===============>|== resolve ==>|
+  |              |                 |                |              |
+  |<-- preview / persisted items / final via node, manager and hub --|
 ```
 
-Here `hub/`, `assistant/` and `node/` abbreviate the corresponding
-`server/internal/` packages. The last line is a logical return path through the
-node, manager and hub, not a direct Agent-to-phone connection.
+| Participant | Source |
+| --- | --- |
+| Phone / other client | [`apple/`](../../apple/), [`web/`](../../web/); other clients use the same hub boundary |
+| Hub | [`hub/session_routes.go`](../../server/internal/hub/session_routes.go) |
+| Manager | [`assistant/service.go`](../../server/internal/assistant/service.go) |
+| Node / engine adapter | [`node/assistant.go`](../../server/internal/node/assistant.go), [`node/assistant_codex.go`](../../server/internal/node/assistant_codex.go), [`node/hooks.go`](../../server/internal/node/hooks.go) |
+
+The final line is a logical return path through node, manager and hub, not a
+direct Agent-to-phone connection.
 
 1. **Receipt is not execution.** Clients give immediate local feedback. The hub
    confirms receipt separately from the message reaching a node or the Agent
@@ -433,19 +454,26 @@ node, manager and hub, not a direct Agent-to-phone connection.
 For a terminal-free runtime, the local leg is explicit:
 
 ```text
-server/internal/assistant/ -> server/internal/node/
-                                  |
-                                  | session.start / send / interrupt
-                                  v
-                       node/runtimehost.go: runtime.sock
-                                  |
-                                  v
-                    integrations/runtime-sdk/ -> runtime driver
-                                  |
-                                  +-- session.items / delta / interactions
+Manager == start / send / interrupt ==> Node session adapter
+                                              ||
+                                              VV
+                                      Runtime connection
+                                    (local runtime.sock)
+                                              ||
+                                              VV
+                                        Runtime driver
+                                              |
+        items / preview / interactions <------+
+              back through node, manager and hub
 ```
 
-`node/runtimehost.go` above is relative to `server/internal/`. The runtime first
+| Role | Source |
+| --- | --- |
+| Manager | [`assistant/`](../../server/internal/assistant/) |
+| Node session adapter / runtime connection | [`node/runtimehost.go`](../../server/internal/node/runtimehost.go), [`node/runtimes.go`](../../server/internal/node/runtimes.go) |
+| Runtime driver | [`integrations/runtime-sdk/`](../../integrations/runtime-sdk/), [runtime integration](../integrations/runtimes.md) |
+
+The runtime first
 advertises capabilities and sessions; the node routes only supported operations
 to the session owner. `client_msg_id` identifies an input across retries;
 `queued` does not mean applied, and an interrupt is confirmed only when settled.
@@ -487,31 +515,31 @@ request, a trusted scope or owner confirmation; it is not a universal extra
 confirmation for every task.
 
 ```text
-server/internal/assistant/tasks.go + task_spawn.go
-  | plan / task admission / workspace and session ownership
-  v
-server/internal/node/ + server/internal/host/ or runtime driver
-  | start / send -> Agent session
-  v
-server/internal/mcpserver/ -> assistant/agent_control.go
-  | report_to_supervisor: progress / question / blocked / done
-  v
-server/internal/assistant/supervise.go
-  | persisted task contract + current run / review signals
-  v
-supervisor conversation -> task_review
-  |
-  +-- accepted -> current evidence / decision / delivery checks
-  |                 |
-  |                 +-- personal user_check -> owner verification
-  |                 +-- otherwise -> accepted task closeout
-  +-- rework ------> current Agent receives gaps / bounded retry
-  +-- needs_user --> owner decision
-  +-- parked ------> external condition / date
+Task plan ==> Admission + workspace/session binding ==> Agent session
+                                                            ||
+                                             scoped reports ||
+                                                            VV
+                                                      Supervisor
+                                              task contract + evidence
+                                                            |
+                           +--------------------------------+
+                           |
+                           +-- accepted --> delivery / decision checks
+                           |                    |
+                           |                    +-- user_check --> owner
+                           |                    +-- otherwise --> closeout
+                           +-- rework ----> same Agent gets gaps / retry
+                           +-- needs_user -> owner decision
+                           +-- parked ----> external condition / date
 ```
 
-The abbreviated `assistant/agent_control.go` is
-[`server/internal/assistant/agent_control.go`](../../server/internal/assistant/agent_control.go).
+| Stage | Source |
+| --- | --- |
+| Plan and bind | [`assistant/tasks.go`](../../server/internal/assistant/tasks.go), [`assistant/task_spawn.go`](../../server/internal/assistant/task_spawn.go) |
+| Start / send | [`node/`](../../server/internal/node/), [`host/`](../../server/internal/host/) and the selected runtime |
+| Scoped reports | [`mcpserver/`](../../server/internal/mcpserver/), [`assistant/agent_control.go`](../../server/internal/assistant/agent_control.go) |
+| Supervision / review | [`assistant/supervise.go`](../../server/internal/assistant/supervise.go), [`assistant/supervise_accept_guard.go`](../../server/internal/assistant/supervise_accept_guard.go) |
+| Personal acceptance / closeout | [`assistant/acceptance_supervisor.go`](../../server/internal/assistant/acceptance_supervisor.go), [`assistant/task_result_reporting.go`](../../server/internal/assistant/task_result_reporting.go) |
 Reports are scoped to the calling Agent and task relationship. A supervised task
 is not closed by the ordinary finished-turn judge. Its supervisor uses the task's
 `done_when` contract and criterion evidence, while the code enforces current-task
@@ -534,19 +562,28 @@ must not silently pass it.
 Permissions follow a related but separate chain:
 
 ```text
-node/hooks.go or node/assistant_codex.go or runtime interaction
-  | exact session + operation / question
-  v
-server/internal/assistant/ + owning gate/service
-  | persisted interaction / task decision as applicable
-  v
-server/internal/hub/ -> client decision -> owning service
-  | verify current request / resolve or cancel
-  v
-server/internal/node/ -> original Agent operation
+Engine hook / app-server request / runtime interaction
+                           || exact session + pending operation
+                           VV
+                 Owning service checks the request
+                           ||
+                           VV
+                  Hub ==> Client decision
+                           ||
+                           VV
+              Owning service revalidates and resolves
+                           ||
+                           VV
+                  Node ==> Original Agent operation
 ```
 
-The abbreviated node files are under `server/internal/node/`. A permission
+| Role | Source |
+| --- | --- |
+| Engine interaction adapter | [`node/hooks.go`](../../server/internal/node/hooks.go), [`node/assistant_codex.go`](../../server/internal/node/assistant_codex.go), [`node/runtimehost.go`](../../server/internal/node/runtimehost.go) |
+| Owning service / gate | [`assistant/`](../../server/internal/assistant/), [`node/gateproxy.go`](../../server/internal/node/gateproxy.go) |
+| Client decision routing | [`hub/`](../../server/internal/hub/), [interaction protocol](../protocol/protocol.md) |
+
+A permission
 response does not itself establish that the external action succeeded. Connector
 writes have their own describe/confirm/execute and outcome contracts; task
 acceptance has its own evidence and delivery checks. See
@@ -557,18 +594,13 @@ acceptance has its own evidence and delivery checks. See
 ## 4. State and storage
 
 ```text
-server/internal/hub/ ---- hub migration set -----+
-                                                 v
-                                       server/internal/db/
-                                       PostgreSQL databases
-                                                 ^
-server/internal/assistant/                       |
-server/internal/devices/ --- manager sets --------+
-server/internal/extmgr/
+Hub transport state ---------> PostgreSQL: hub migration set
+Manager business state ------> PostgreSQL: manager migration sets
 
-server/internal/kb/ -------- files first; database/search indexes
-server/internal/transcript/ <- local Agent transcript sources
-server/internal/node/ ----- local execution/config/session resources
+Knowledge content -----------> Durable files + rebuildable search indexes
+Execution history -----------> Machine/runtime native transcripts
+Execution resources ---------> Machine workspaces, processes and config
+Client presentation ---------> Local drafts and caches, reconciled to server
 ```
 
 The arrows describe ownership, not one database shared by every installation or
@@ -638,23 +670,17 @@ a durable reconciliation ledger. Sources:
 ## 5. Extension, connector and runtime entry points
 
 ```text
-schema/ + sdk/                     declared contracts / contributions
-      |
-      v
-server/internal/extension/host/ -> server/internal/extmgr/
-      |                              |
-      | declared extension points    +-> managers / scoped services
-      v
-server/internal/connector/        data sources / tools / gated actions
+Feature module ========> Owning manager: declared optional features
 
-integrations/runtime-sdk/ -> server/internal/node/runtimehost.go
-                              sessions / items / controls / interactions
+Extension/plugin ======> Extension host ======> Owning manager
+Connector/channel =====> Owning service ======> Input / tools / gated actions
 
-schema/module.schema.json -> server/internal/modules/
-                              optional built-in feature contributions
+Agent runtime <========> Node session adapter: items / controls / interactions
+Claude hooks / MCP ====> Scoped Persona services: signals / decisions / tools
 ```
 
-These are different extension seams, not three ways to grant unrestricted
+The following table maps the diagram to sources. These are different extension
+seams, not three ways to grant unrestricted
 execution:
 
 | Seam | What plugs in | Contract and code |
