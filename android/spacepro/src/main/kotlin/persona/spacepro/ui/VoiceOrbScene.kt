@@ -27,10 +27,13 @@ import com.pico.spatial.core.math.EulerAngles
 import com.pico.spatial.core.math.Quat
 import com.pico.spatial.core.math.Vector3
 import persona.spacepro.voice.OrbColor
+import persona.spacepro.voice.OrbPart
 import persona.spacepro.voice.OrbRepeat
 import persona.spacepro.voice.OrbTargetKind
+import persona.spacepro.voice.OrbTrack
 import persona.spacepro.voice.OrbTween
 import persona.spacepro.voice.OrbVisual
+import persona.spacepro.voice.VoiceOrbVisuals
 
 /**
  * Engine side of the volumetric voice orb: a root entity holding an unlit core sphere, a translucent PBR shell and a
@@ -80,7 +83,9 @@ class VoiceOrbScene {
                 LIGHT_RADIUS_M,
             ).also { lightComponent = it }
             val light = Entity().also { light = it }
-            light.components.set(TransformComponent(Vector3(0f, LIGHT_OFFSET_M, LIGHT_OFFSET_M), Quat.identity(), unit()))
+            // Outside the back-culled shell, or the light reaches none of its drawn faces.
+            val lightOffset = VoiceOrbVisuals.lightOffsetMeters(initial.shellRadiusMeters)
+            light.components.set(TransformComponent(Vector3(0f, lightOffset, lightOffset), Quat.identity(), unit()))
             light.components.set(lightComponent)
 
             val opacity = OpacityControllerComponent(initial.rootOpacity).also { opacityComponent = it }
@@ -125,12 +130,15 @@ class VoiceOrbScene {
         }
 
         try {
-            for (tween in visual.tweens) {
-                // Transform tweens drive the root; material tweens must play on the entity that owns the material.
-                val target = if (tween.kind == OrbTargetKind.Scale) root else shell ?: continue
-                play(target, tween.toTween())
+            // One play per entity: transform tracks drive the root; material tweens must play on the entity that
+            // owns the material. A second playAnimation on an entity would replace the first, so tracks are grouped.
+            for ((part, tracks) in VoiceOrbVisuals.tracksByPart(visual)) {
+                val target = when (part) {
+                    OrbPart.Root -> root
+                    OrbPart.Shell -> shell ?: continue
+                }
+                play(target, tracks.map { it.toAnimation() })
             }
-            if (visual.spinDegreesPerSecond > 0f) play(root, spin(visual.spinDegreesPerSecond))
         } catch (e: ResourceLoadingException) {
             // The engine refused an animation: keep the orb static in the right colours rather than failing.
             stopTweens()
@@ -160,9 +168,10 @@ class VoiceOrbScene {
         applied = null
     }
 
-    private fun play(target: Entity, animation: TweenAnimation) {
-        val resource = AnimationResource.generate(animation)
-        val _ = resources.add(resource)
+    private fun play(target: Entity, animations: List<TweenAnimation>) {
+        if (animations.isEmpty()) return
+        val parts = animations.map { animation -> AnimationResource.generate(animation).also { val _ = resources.add(it) } }
+        val resource = parts.singleOrNull() ?: AnimationResource.group(parts).also { val _ = resources.add(it) }
         val _ = controllers.add(target.playAnimation(resource))
     }
 
@@ -178,7 +187,6 @@ class VoiceOrbScene {
     private companion object {
         const val SHELL_ROUGHNESS = 0.15f
         const val LIGHT_RADIUS_M = 0.6f
-        const val LIGHT_OFFSET_M = 0.05f
         const val FULL_TURN_RADIANS = (2.0 * Math.PI).toFloat()
         const val DEGREES_PER_TURN = 360f
 
@@ -201,6 +209,11 @@ class VoiceOrbScene {
             repeat == OrbRepeat.None -> 0
             repeatCount == OrbTween.INFINITE -> SpatialAnimation.INFINITE
             else -> repeatCount
+        }
+
+        fun OrbTrack.toAnimation(): TweenAnimation = when (this) {
+            is OrbTrack.Tween -> tween.toTween()
+            is OrbTrack.Spin -> spin(degreesPerSecond)
         }
 
         fun OrbTween.ease(): EaseType = if (easeInOut) EaseType.EASE_INOUT else EaseType.LINEAR

@@ -50,6 +50,22 @@ data class OrbTween(
     }
 }
 
+/** The entity an animation plays on: transform tweens and the spin drive the root, material tweens the shell. */
+enum class OrbPart { Root, Shell }
+
+/** One animation track the scene plays: a [OrbTween] or the root's endless spin. */
+sealed interface OrbTrack {
+    val part: OrbPart
+
+    data class Tween(val tween: OrbTween) : OrbTrack {
+        override val part: OrbPart get() = if (tween.kind == OrbTargetKind.Scale) OrbPart.Root else OrbPart.Shell
+    }
+
+    data class Spin(val degreesPerSecond: Float) : OrbTrack {
+        override val part: OrbPart get() = OrbPart.Root
+    }
+}
+
 /** Everything the 3D orb needs to draw one [VoiceOrbState]; equal states give equal visuals. */
 data class OrbVisual(
     val coreRadiusMeters: Float,
@@ -89,6 +105,24 @@ object VoiceOrbVisuals {
     /** Shell radius that fits a volume whose smallest side is [volumeMinSideMeters] (metres in, metres out). */
     fun shellRadius(volumeMinSideMeters: Float): Float =
         minOf(SHELL_RADIUS_M, volumeMinSideMeters.coerceAtLeast(0f) * 0.5f * STAGE_FILL)
+
+    /**
+     * How far the point light sits from the orb's centre on each of the up and forward axes. It must be outside the
+     * shell at its largest breath: the shell culls back faces, so a light inside it lights nothing, and an off-axis
+     * light is what makes the dispatch spin visible as a moving highlight.
+     */
+    fun lightOffsetMeters(shellRadiusMeters: Float): Float = shellRadiusMeters * LIGHT_OFFSET_FACTOR
+
+    /**
+     * The animation tracks of [visual], grouped by the entity they play on. The scene plays each group as one
+     * resource (`AnimationResource.group`): a second `playAnimation` on the same entity would replace the first, so
+     * Dispatching's one-shot shrink would be lost under its spin.
+     */
+    fun tracksByPart(visual: OrbVisual): Map<OrbPart, List<OrbTrack>> {
+        val tracks = visual.tweens.map { OrbTrack.Tween(it) } +
+            listOfNotNull(visual.spinDegreesPerSecond.takeIf { it > 0f }?.let { OrbTrack.Spin(it) })
+        return tracks.groupBy { it.part }
+    }
 
     /** Visual for [state]; [level] (0..1) widens the listening breath and is reserved for a live microphone level. */
     fun of(state: VoiceOrbState, level: Float = 0f): OrbVisual = when (state) {
@@ -181,6 +215,9 @@ object VoiceOrbVisuals {
 
     private const val FULL_TURN = 360f
     private const val DISPATCH_SPIN_DPS = 90f
+
+    /** Per axis; with two axes the light is about 2.1 shell radii out, past the largest breath (about 1.15). */
+    private const val LIGHT_OFFSET_FACTOR = 1.5f
 
     private fun breathe(low: Float, high: Float, seconds: Float) = OrbTween(
         kind = OrbTargetKind.Scale,

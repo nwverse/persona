@@ -25,6 +25,7 @@ import kotlinx.serialization.json.put
 import persona.core.contracts.Endpoint
 import persona.core.contracts.HubScope
 import persona.core.contracts.ImageLimits
+import persona.core.contracts.ImageLimitsTable
 import persona.core.contracts.Interaction
 import persona.core.contracts.InteractionEvent
 import persona.core.contracts.InteractionResolvedEvent
@@ -103,8 +104,8 @@ class SpatialAppController(
     private var activeMessageTransport: MessageTransport? = null
     /** Uploads headset photos to the session's computer; live hubs only (Demo has no upload path). */
     private var activeComposerService: ChatComposerService? = null
-    /** The hub's hello `image_limits`, which size a photo before it goes up. */
-    private var activeImageLimits: () -> ImageLimits = { ImageLimits.Standard }
+    /** The hub's hello `image_limits` table; [imageLimitsFor] picks the session agent's row, as the phone does. */
+    private var activeImageLimits: () -> ImageLimitsTable = { ImageLimitsTable.Standard }
     /** Photo-only stand-in words in the app's language, refreshed whenever a photo is attached. */
     @Volatile private var photoOnlyWords: String = PhotoMessage.ENGLISH_PHOTO_ONLY
     /** Turns a capture into the JPEG that goes up; replaced in tests, which cannot decode images. */
@@ -854,13 +855,17 @@ class SpatialAppController(
         }
         // Photos of a message still on its way keep their slot: a failed send brings them back to the composer.
         val held = current.pendingPhotos[sessionKey].orEmpty().size + current.sendingPhotos[sessionKey].orEmpty().size
-        if (PhotoSizingPolicy.roomFor(held, activeImageLimits()) <= 0) return null
+        if (PhotoSizingPolicy.roomFor(held, imageLimitsFor(sessionKey)) <= 0) return null
         val photoId = "photo-${UUID.randomUUID()}"
         reducePhotos(sessionKey, PhotoEvent.CaptureStarted(photoId, "$photoId.jpg"))
         // A new attempt replaces an earlier camera notice; a failure sets it again.
         _state.update { it.copy(photoNotice = null) }
         return photoId
     }
+
+    /** The image limits for [sessionKey]'s agent: its own row of the hub's table, else the top level (phone: `forAgent`). */
+    private fun imageLimitsFor(sessionKey: SessionKey): ImageLimits =
+        activeImageLimits().forAgent(_state.value.sessions.firstOrNull { it.key == sessionKey }?.agent)
 
     /** The camera wrote [file] for [photoId]: stage it as a JPEG and send it to the session's computer. */
     fun onPhotoCaptured(sessionKey: SessionKey, photoId: String, file: File) {
@@ -872,9 +877,10 @@ class SpatialAppController(
         }
         val hubScope = activeHubScope
         val activeScope = hubCoroutineScope ?: scope
+        val limits = imageLimitsFor(sessionKey)
         activeScope.launch {
             val staged = try {
-                photoStager(file, activeImageLimits())
+                photoStager(file, limits)
             } catch (cancelled: CancellationException) {
                 // The workspace went away mid-staging: the stager may already have written its copy.
                 deleteFile(file)
@@ -1006,11 +1012,14 @@ class SpatialAppController(
         transport: MessageTransport,
         composer: ChatComposerService?,
         workspaceMode: WorkspaceMode = WorkspaceMode.Live("https://hub.example.com", hubScope.hubId, ConnectionState.Online),
+        imageLimits: ImageLimitsTable = ImageLimitsTable.Standard,
+        sessions: List<Session> = emptyList(),
     ) {
         activeHubScope = hubScope
         activeMessageTransport = transport
         activeComposerService = composer
-        _state.update { it.copy(workspaceMode = workspaceMode) }
+        activeImageLimits = { imageLimits }
+        _state.update { it.copy(workspaceMode = workspaceMode, sessions = sessions) }
     }
 
     fun resolveInteraction(
@@ -1140,18 +1149,15 @@ class SpatialAppController(
             }
             is PicoOsHooks.ResolvedIntentCommand.OpenRemoteScreen -> {
                 val requestedId = command.machineId?.trim()?.takeIf(String::isNotEmpty)
-                val machine = if (requestedId != null) {
-                    // Never fall back to opening a different machine when an explicit machineId is unknown.
-                    _state.value.machines.firstOrNull { it.id == requestedId }
-                } else {
-                    _state.value.machines.firstOrNull { it.online }
-                        ?: _state.value.machines.firstOrNull()
-                }
+                // Never falls back to a different machine when an explicit machineId is unknown; without one, the
+                // computer already chosen comes first.
+                val machine = RemoteScreenTargets.machineForRequest(_state.value, requestedId)
+                val boundId = requestedId ?: _state.value.activeRemoteScreenMachineId
                 when {
                     machine != null -> openRemoteScreenWindow(context, machine)
                     // Cold start: the hub reconnect has not delivered machines yet. Open the window bound to the
-                    // requested machine; it hydrates its target once that machine appears (#21529).
-                    requestedId != null -> PicoOsHooks.openDetachedRemoteScreenWindow(context, requestedId)
+                    // requested (or already chosen) machine; it hydrates its target once that machine appears (#21529).
+                    boundId != null -> PicoOsHooks.openDetachedRemoteScreenWindow(context, boundId)
                 }
             }
         }
@@ -1429,7 +1435,7 @@ class SpatialAppController(
         activeChatTransport = chatTransport
         activeMessageTransport = messageTransport
         activeComposerService = composerService
-        activeImageLimits = { connection.imageLimits.value.topLevel }
+        activeImageLimits = { connection.imageLimits.value }
         activeTerminalTransport = terminalTransport
         activeHubScope = hubScope
         activeHubUrl = address
@@ -1578,7 +1584,7 @@ class SpatialAppController(
         activeChatTransport = null
         activeMessageTransport = null
         activeComposerService = null
-        activeImageLimits = { ImageLimits.Standard }
+        activeImageLimits = { ImageLimitsTable.Standard }
         activeTerminalTransport = null
         activeHubScope = null
         activeHubUrl = null

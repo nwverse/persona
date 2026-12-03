@@ -10,7 +10,7 @@ import persona.spacepro.REMOTE_SCREEN_WINDOW_ID
 import persona.spacepro.VOICE_ORB_WINDOW_ID
 
 /**
- * Safe, read-only and UI-navigation hooks bridging Persona with PICO OS 6 system intents,
+ * Navigation hooks bridging Persona with PICO OS 6 system intents,
  * system QR controls and spatial multi-window routing. [declaredFunctions] is the public entry contract: each id has
  * an intent action on `LaunchActivity` (adb `am start`) and an Android App Function on
  * [BasePersonaAppFunctionService] (identifier `<entry point>#<methodName>`, routed by [AppFunctionDispatcher]).
@@ -39,7 +39,11 @@ object PicoOsHooks {
         val methodName: String = AppFunctionDispatcher.methodNames.getValue(id),
     )
 
-    /** Declared non-destructive App Functions exposed by Persona Space Pro. */
+    /**
+     * Declared App Functions exposed by Persona Space Pro. All only open a screen, except `persona.enter_demo`, which
+     * replaces the workspace (disconnecting the hub and dropping the unsent draft and photos) and is refused while
+     * connected to a hub.
+     */
     val declaredFunctions: List<AppFunctionSpec> = listOf(
         AppFunctionSpec("persona.open_assistant", ACTION_OPEN_ASSISTANT, "navigation"),
         AppFunctionSpec("persona.open_agents", ACTION_OPEN_AGENTS, "navigation"),

@@ -113,7 +113,7 @@
     <string name="spacepro_settings_replace_hub_title">受信したペアリングリンクで現在のハブ接続を置き換えますか？</string>
     <string name="spacepro_settings_replace_hub_confirm">ハブを置き換える</string>
     <string name="spacepro_settings_replace_hub_cancel">現在の接続を維持</string>
-    <string name="spacepro_settings_hooks_desc">PICO OS 6 のインテント、システムQRスキャナー、空間ウィンドウ切り替え向けの安全な参照・ナビゲーションフックです。</string>
+    <string name="spacepro_settings_hooks_desc">PICO OS 6 のインテント、システムQRスキャナー、空間ウィンドウから Persona の画面を開く入口です。デモを試すと、表示中の内容がサンプルデータに置き換わります。</string>
     <string name="spacepro_settings_hooks_launch_qr">PICOシステムQRを開く</string>
     <string name="spacepro_settings_hooks_voice_orb">空間ボイスオーブを開く</string>
     <string name="spacepro_settings_hooks_contract_title">エントリー機能（インテント操作と App Functions）</string>

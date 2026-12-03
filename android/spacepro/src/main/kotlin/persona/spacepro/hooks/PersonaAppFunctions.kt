@@ -71,7 +71,7 @@ abstract class BasePersonaAppFunctionService : AppFunctionService() {
     /**
      * Opens the remote screen of one of the person's computers, view only until the person takes control.
      *
-     * @param machineId The computer to show; leave it out to use the one already chosen.
+     * @param machineId The computer to show; leave it out to use the one already chosen, or else an online computer.
      */
     @AppFunctionDeclaration(isDescribedByKDoc = true)
     suspend fun openRemoteScreen(machineId: String? = null): HookResult = run("persona.open_remote_screen", machineId)

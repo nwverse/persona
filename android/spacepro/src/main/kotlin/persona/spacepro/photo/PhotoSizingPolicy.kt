@@ -6,7 +6,7 @@ import kotlin.math.roundToInt
 /**
  * How a headset photo is sized before it goes to the computer: the same JPEG ladder as the phone's composer
  * (quality 75 at the hub's `max_side`, then 60, then 60 with the long side at most 1280), driven by the hub's
- * hello `image_limits`. Plain Kotlin so it is tested on the JVM; [PhotoStager] does the decoding.
+ * hello `image_limits` for the session's agent (`forAgent`, as the phone does). Plain Kotlin so it is tested on the JVM; [PhotoStager] does the decoding.
  */
 object PhotoSizingPolicy {
     data class Step(val maxSide: Int, val quality: Int)

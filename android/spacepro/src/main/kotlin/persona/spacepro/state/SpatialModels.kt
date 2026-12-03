@@ -221,6 +221,24 @@ data class SpatialUiState(
 }
 
 /**
+ * How many photos the user's text item at [index] of [sorted] carried. The `<attached_images>` paths count, `path:`
+ * lines included (what a Claude Code transcript keeps). When an agent dropped every path line but the block is still
+ * there, the pictures it turned into `image` items next to the text (before or after it) count instead.
+ */
+private fun userPhotoCount(sorted: List<Item>, index: Int): Int {
+    val raw = sorted[index].text.orEmpty()
+    val paths = PhotoMessage.echoedPaths(raw)
+    if (paths.isNotEmpty() || !PhotoMessage.hasImageBlock(raw)) return paths.size
+    fun isUserImage(i: Int) = sorted.getOrNull(i)?.let { it.role == "user" && it.kind == "image" } == true
+    var count = 0
+    var before = index - 1
+    while (isUserImage(before)) { count++; before-- }
+    var after = index + 1
+    while (isUserImage(after)) { count++; after++ }
+    return count
+}
+
+/**
  * Projects raw wire items + optimistic local bubbles into UI rows while enforcing Super Rule 2:
  * tool calls, thinking, and folded runs collapse into a single summary row by default.
  */
@@ -238,7 +256,8 @@ fun projectTranscriptRows(
         pendingSteps.clear()
     }
 
-    for (item in items.sortedBy { it.seq }) {
+    val sorted = items.sortedBy { it.seq }
+    for ((index, item) in sorted.withIndex()) {
         when (item.kind) {
             "tool_use", "tool_result", "thinking", "fold" -> {
                 val count = item.fold?.let { maxOf(1, it.tools + it.thoughts + it.items) } ?: 1
@@ -267,7 +286,7 @@ fun projectTranscriptRows(
                 // A user's message carries its photos as an `<attached_images>` block: count them, never draw the XML.
                 val shown = if (isUser && item.kind == "text") PhotoMessage.shown(item.text.orEmpty()) else null
                 val body = (shown?.text ?: item.text)?.trim().orEmpty()
-                val imageCount = shown?.images?.size ?: 0
+                val imageCount = if (shown != null) userPhotoCount(sorted, index) else 0
                 if (body.isEmpty() && imageCount == 0) continue
                 flushTools()
                 rows += TranscriptRow.MessageRow(

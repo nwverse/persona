@@ -113,7 +113,7 @@
     <string name="spacepro_settings_replace_hub_title">确认使用新收到的配对链接替换当前已连接的 hub？</string>
     <string name="spacepro_settings_replace_hub_confirm">替换 hub</string>
     <string name="spacepro_settings_replace_hub_cancel">保留当前连接</string>
-    <string name="spacepro_settings_hooks_desc">面向 PICO OS 6 系统 Intent、系统扫码与空间窗口路由的安全只读与导航联动钩子。</string>
+    <string name="spacepro_settings_hooks_desc">从 PICO OS 6 系统 Intent、系统扫码和空间窗口打开 Persona 页面的入口。体验演示会用示例数据替换当前画面。</string>
     <string name="spacepro_settings_hooks_launch_qr">打开 PICO 系统扫码入口</string>
     <string name="spacepro_settings_hooks_voice_orb">打开空间语音小球窗体</string>
     <string name="spacepro_settings_hooks_contract_title">入口功能（Intent 动作与 App Functions）</string>

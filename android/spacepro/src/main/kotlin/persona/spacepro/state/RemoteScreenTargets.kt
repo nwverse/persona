@@ -66,6 +66,18 @@ object RemoteScreenTargets {
             ?: machines.firstOrNull { it.online }
             ?: machines.firstOrNull()
 
+    /**
+     * The computer an "open Remote Screen" request shows. An explicit [requestedId] names it, and an unknown one never
+     * falls back to another computer. Without one: the computer already chosen, then [defaultMachine].
+     */
+    fun machineForRequest(state: SpatialUiState, requestedId: String?): Machine? =
+        if (requestedId != null) {
+            state.machines.firstOrNull { it.id == requestedId }
+        } else {
+            state.activeRemoteScreenMachineId?.let { id -> state.machines.firstOrNull { it.id == id } }
+                ?: defaultMachine(state.machines)
+        }
+
     /** A hub without a pinned fingerprint, or reached on an origin the system trusts, needs no SPKI preflight. */
     fun systemTrusted(fingerprint: String?, liveUrl: String?, systemOrigins: Set<String>): Boolean =
         fingerprint == null || (liveUrl?.let(HubScreenPage::originKey)?.let { it in systemOrigins } == true)

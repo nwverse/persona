@@ -16,9 +16,12 @@ import org.junit.Test
 import persona.core.contracts.CoreText
 import persona.core.contracts.HubScope
 import persona.core.contracts.ImageLimits
+import persona.core.contracts.ImageLimitsTable
+import persona.core.contracts.Item
 import persona.core.contracts.Machine
 import persona.core.contracts.MachineComputer
 import persona.core.contracts.MachineSystem
+import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.ChatComposerService
 import persona.core.contracts.api.ComputerOs
@@ -45,17 +48,22 @@ import persona.spacepro.remote.ScreenPageEvent
 import persona.spacepro.remote.ScreenPageEvents
 import persona.spacepro.remote.ScreenPageScripts
 import persona.spacepro.remote.ScreenPhase
+import persona.spacepro.state.OptimisticMessage
 import persona.spacepro.state.OptimisticStatus
 import persona.spacepro.state.RemoteScreenCredentials
 import persona.spacepro.state.RemoteScreenTarget
 import persona.spacepro.state.RemoteScreenTargets
 import persona.spacepro.state.SpatialAppController
 import persona.spacepro.state.SpatialUiState
+import persona.spacepro.state.TranscriptRow
+import persona.spacepro.state.projectTranscriptRows
 import persona.spacepro.state.WorkspaceMode
 import persona.spacepro.ui.SpatialAccents
 import persona.spacepro.voice.OrbColor
+import persona.spacepro.voice.OrbPart
 import persona.spacepro.voice.OrbRepeat
 import persona.spacepro.voice.OrbTargetKind
+import persona.spacepro.voice.OrbTrack
 import persona.spacepro.voice.OrbTween
 import persona.spacepro.voice.OrbVisual
 import persona.spacepro.voice.VoiceOrbState
@@ -216,6 +224,39 @@ class SpaceProPhase2Test {
         assertEquals(OrbColor(0.5f, 0f, 0f, 0.5f), OrbColor(1f, 0f, 0f, 0.5f).scaled(0.5f))
     }
 
+    @Test
+    fun theLightSitsOutsideTheShellAtItsLargestBreath() {
+        for (state in allOrbStates) {
+            val visual = VoiceOrbVisuals.of(state)
+            val offset = VoiceOrbVisuals.lightOffsetMeters(visual.shellRadiusMeters)
+            val distance = kotlin.math.sqrt(2f * offset * offset)
+            val largest = visual.tweens.filter { it.kind == OrbTargetKind.Scale }
+                .flatMap { listOfNotNull(it.fromScalar, it.toScalar) }.maxOrNull() ?: 1f
+            // The light is a child of the root, so the root's scale moves it out along with the shell.
+            assertTrue("$state", distance > visual.shellRadiusMeters * largest)
+        }
+    }
+
+    @Test
+    fun eachOrbEntityPlaysItsTracksAsOneGroup() {
+        val dispatching = VoiceOrbVisuals.tracksByPart(VoiceOrbVisuals.of(VoiceOrbState.Dispatching("x")))
+        // The one-shot shrink and the spin share the root: one grouped play keeps the shrink.
+        val root = dispatching.getValue(OrbPart.Root)
+        assertEquals(2, root.size)
+        assertEquals(1, root.count { it is OrbTrack.Spin })
+        assertEquals(0.9f, (root.filterIsInstance<OrbTrack.Tween>().single().tween.toScalar)!!, 0f)
+        assertNull(dispatching[OrbPart.Shell])
+        val speaking = VoiceOrbVisuals.tracksByPart(VoiceOrbVisuals.of(VoiceOrbState.Listening("hi")))
+        assertEquals(1, speaking.getValue(OrbPart.Root).size)
+        assertEquals(OrbTargetKind.EmissiveColor, (speaking.getValue(OrbPart.Shell).single() as OrbTrack.Tween).tween.kind)
+        assertTrue(VoiceOrbVisuals.tracksByPart(VoiceOrbVisuals.of(VoiceOrbState.Unavailable(VoiceOrbState.Reason.NotConnected))).isEmpty())
+        for (state in allOrbStates) {
+            val visual = VoiceOrbVisuals.of(state)
+            val tracks = VoiceOrbVisuals.tracksByPart(visual).values.flatten()
+            assertEquals("$state", visual.tweens.size + if (visual.spinDegreesPerSecond > 0f) 1 else 0, tracks.size)
+        }
+    }
+
     // endregion
 
     // region photo
@@ -316,6 +357,49 @@ class SpaceProPhase2Test {
         val photoOnly = PhotoMessage.compose("  ", listOf(remotePath), "请看图片") // i18n-ignore: wire data
         assertTrue(photoOnly.startsWith("请看图片\n\n<attached_images>")) // i18n-ignore: wire data
         assertEquals("look", PhotoMessage.compose("look", emptyList(), "unused"))
+    }
+
+    @Test
+    fun anEchoedClaudeCodeMessageKeepsItsPhotoCount() {
+        val second = "/Users/me/uploads/2026-12-03/photo-2.jpg"
+        // What the node sends Claude Code (keepImagePaths), and what its transcript keeps once the bare lines became pictures.
+        val sent = "look\n\n<attached_images>\n$remotePath\npath:$remotePath\n$second\npath:$second\n</attached_images>"
+        val echoed = "look\n\n<attached_images>\npath:$remotePath\npath:$second\n</attached_images>"
+        assertEquals(listOf(remotePath, second), PhotoMessage.echoedPaths(sent))
+        assertEquals(listOf(remotePath, second), PhotoMessage.echoedPaths(echoed))
+        assertEquals(emptyList<String>(), PhotoMessage.echoedPaths("no photos"))
+
+        val optimistic = listOf(OptimisticMessage("cid-1", "look", OptimisticStatus.Processing, photoPaths = listOf(remotePath, second)))
+        val echoItems = listOf(
+            Item(id = "img-1", seq = 1, role = "user", kind = "image"),
+            Item(id = "img-2", seq = 2, role = "user", kind = "image"),
+            Item(id = "u1", seq = 3, role = "user", kind = "text", text = echoed, clientMsgId = "cid-1"),
+        )
+        val row = projectTranscriptRows(echoItems, optimistic).single() as TranscriptRow.MessageRow
+        assertEquals("u1", row.stableId)
+        assertEquals("look", row.text)
+        assertEquals(2, row.imageCount)
+
+        // An older Claude Code dropped the path: lines too: the pictures next to the text count instead.
+        val emptied = "请看图片\n\n<attached_images>\n</attached_images>" // i18n-ignore: wire data
+        val bare = projectTranscriptRows(
+            listOf(
+                Item(id = "u2", seq = 1, role = "user", kind = "text", text = emptied),
+                Item(id = "img-3", seq = 2, role = "user", kind = "image"),
+                Item(id = "a1", seq = 3, role = "assistant", kind = "image"),
+            ),
+            emptyList(),
+        ).single() as TranscriptRow.MessageRow
+        assertEquals(1, bare.imageCount)
+        // A message without a photo block never borrows a neighbour's pictures.
+        val plain = projectTranscriptRows(
+            listOf(
+                Item(id = "img-4", seq = 1, role = "user", kind = "image"),
+                Item(id = "u3", seq = 2, role = "user", kind = "text", text = "hello"),
+            ),
+            emptyList(),
+        ).single() as TranscriptRow.MessageRow
+        assertEquals(0, plain.imageCount)
     }
 
     /** Literal copies of `ChatComposerState.composerPhotoStandIns`: wire data the phone and web match, not interface copy. */
@@ -697,6 +781,39 @@ class SpaceProPhase2Test {
         dir.deleteRecursively()
     }
 
+    @Test
+    fun photosAreSizedForTheSessionAgent() = runTest {
+        val codexLimits = ImageLimits(imageBytes = 900_000, maxSide = 900)
+        val table = ImageLimitsTable(maxSide = 1600, imageBytes = 3_750_000, agents = mapOf("codex" to codexLimits))
+        val codexSession = SessionKey("mac-a", "codex-1")
+        val sessions = listOf(
+            Session(machineId = "mac-a", sessionId = "codex-1", agent = "codex"),
+            Session(machineId = photoSession.machineId, sessionId = photoSession.sessionId, agent = "claude"),
+        )
+        val controller = SpatialAppController(backgroundScope)
+        controller.installLiveTransportsForTest(photoHub, FakeTransport(), FakeComposer { remotePath }, imageLimits = table, sessions = sessions)
+        val seen = mutableListOf<ImageLimits>()
+        controller.photoStager = { _, limits ->
+            seen += limits
+            error("only the limits matter here")
+        }
+        for (key in listOf(codexSession, photoSession)) {
+            val id = requireNotNull(controller.beginPhotoCapture(key))
+            controller.onPhotoCaptured(key, id, File("build/photo-test/missing-$id.jpg"))
+            runCurrent()
+        }
+        assertEquals(listOf(codexLimits, table.topLevel), seen)
+
+        // An agent whose row allows no photo gets no capture, while another session still can.
+        val none = SpatialAppController(backgroundScope)
+        none.installLiveTransportsForTest(
+            photoHub, FakeTransport(), FakeComposer { remotePath },
+            imageLimits = ImageLimitsTable(agents = mapOf("codex" to ImageLimits(perMessage = 0))), sessions = sessions,
+        )
+        assertNull(none.beginPhotoCapture(codexSession))
+        assertTrue(none.beginPhotoCapture(photoSession) != null)
+    }
+
     // endregion
 
     // region screen
@@ -848,6 +965,21 @@ class SpaceProPhase2Test {
         assertEquals("linux", RemoteScreenTargets.defaultMachine(listOf(offline, linux, macOff))?.id)
         assertEquals("off", RemoteScreenTargets.defaultMachine(listOf(offline))?.id)
         assertNull(RemoteScreenTargets.defaultMachine(emptyList()))
+    }
+
+    @Test
+    fun aRemoteScreenRequestWithoutAnIdKeepsTheComputerAlreadyChosen() {
+        val a = Machine(id = "a", online = true)
+        val b = Machine(id = "b", online = true)
+        val state = SpatialUiState(machines = listOf(a, b), activeRemoteScreenMachineId = "b")
+        assertEquals("b", RemoteScreenTargets.machineForRequest(state, null)?.id)
+        assertEquals("a", RemoteScreenTargets.machineForRequest(state, "a")?.id)
+        // An unknown explicit id never opens another computer.
+        assertNull(RemoteScreenTargets.machineForRequest(state, "gone"))
+        // Nothing chosen yet, or the chosen one left the list: the toolbar's default.
+        assertEquals("a", RemoteScreenTargets.machineForRequest(state.copy(activeRemoteScreenMachineId = null), null)?.id)
+        assertEquals("a", RemoteScreenTargets.machineForRequest(state.copy(activeRemoteScreenMachineId = "gone"), null)?.id)
+        assertNull(RemoteScreenTargets.machineForRequest(SpatialUiState(activeRemoteScreenMachineId = "b"), null))
     }
 
     // endregion

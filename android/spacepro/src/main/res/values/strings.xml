@@ -123,7 +123,7 @@
     <string name="spacepro_settings_replace_hub_title">Replace active hub connection with the incoming pairing link?</string>
     <string name="spacepro_settings_replace_hub_confirm">Replace hub</string>
     <string name="spacepro_settings_replace_hub_cancel">Keep current</string>
-    <string name="spacepro_settings_hooks_desc">Safe read-only and navigation hooks for PICO OS 6 intents, the system QR scanner, and spatial window routing.</string>
+    <string name="spacepro_settings_hooks_desc">Entry points that open a screen of Persona from PICO OS 6 intents, the system QR scanner and spatial windows. Try the demo replaces what is on screen with sample data.</string>
     <string name="spacepro_settings_hooks_launch_qr">Open PICO system QR center</string>
     <string name="spacepro_settings_hooks_voice_orb">Open Spatial Voice Orb window</string>
     <string name="spacepro_settings_hooks_contract_title">Entry functions (intent actions and App Functions)</string>
