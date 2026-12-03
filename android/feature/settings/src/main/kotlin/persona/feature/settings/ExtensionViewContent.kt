@@ -325,7 +325,7 @@ internal fun GroupedItem(item: ExtensionViewItem, state: ExtensionViewState, han
 private fun ExtensionRow(item: ExtensionViewItem, state: ExtensionViewState, handle: ExtensionViewHandle) {
     val enabled = !state.busy
     val palette = PersonaTheme.palette
-    val action = item.action?.takeIf { it.id.isNotEmpty() || it.push != null || !it.open.isNullOrEmpty() }
+    val action = item.action?.takeIf { it.hasTarget() }
     val badge = item.badge?.takeIf { it.text.isNotBlank() }
     val control = item.drawnControl()
     val actions = ExtensionViewText.rowActions(item.actions)
@@ -445,7 +445,7 @@ internal fun StandaloneItem(item: ExtensionViewItem, state: ExtensionViewState, 
         "table" -> ItemPanel(top) { ExtensionTable(item, Modifier.padding(horizontal = rowPadding, vertical = Tokens.Space.m), local = handle.nativeLocal) }
         "empty" -> JEmptyState(item.title.orEmpty(), item.detail.orEmpty(), top, icon = item.icon?.takeIf { it.isNotBlank() }?.let(ExtensionIcons::of),
             iconHue = ExtensionViewText.hue(item.iconColor),
-            action = item.button?.takeIf { it.title.isNotBlank() && (it.action.id.isNotEmpty() || it.action.push != null || !it.action.open.isNullOrEmpty()) }?.let { b ->
+            action = item.button?.takeIf { it.title.isNotBlank() && it.action.hasTarget() }?.let { b ->
                 { JButton(b.title, { handle.press(item, b.action) }, kind = JButtonKind.Secondary, loading = state.acting == b.action.id,
                     enabled = !state.busy) }
             })

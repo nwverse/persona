@@ -86,12 +86,25 @@ extension AppModel {
         let resolvedGroup = group.isEmpty ? (hub?.group ?? "") : group
         switch target {
         case .session(let machine, let session):
+            pendingLinkSheet = nil
             openLinked(linkedSession(resolvedGroup, machine: machine, session: session), item: nil)
         case .task(let id):
             if !resolvedGroup.isEmpty, resolvedGroup != hub?.group { selectHub(resolvedGroup) }
-            shellSettings = false
-            linkSheet = .todo(id)
+            if shellSettings {
+                pendingLinkSheet = .todo(id)
+                shellSettings = false
+            } else {
+                pendingLinkSheet = nil
+                linkSheet = .todo(id)
+            }
         }
+    }
+
+    /// Presents any root `HubLinkSheet` queued behind `shellSettings` dismissal.
+    func consumePendingLinkSheet() {
+        guard !shellSettings, let sheet = pendingLinkSheet else { return }
+        pendingLinkSheet = nil
+        linkSheet = sheet
     }
 }
 

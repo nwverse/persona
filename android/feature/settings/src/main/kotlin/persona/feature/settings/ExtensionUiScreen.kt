@@ -122,7 +122,6 @@ fun ExtensionUiPage(extensions: ExtensionManagement?, extensionId: String, uiId:
                     onCompose: ((String, String?) -> Unit)? = null,
                     onSettings: ((String, String?) -> Unit)? = null,
                     onConversation: ((String, String) -> Unit)? = null,
-                    onOpenSession: ((String, String) -> Unit)? = null,
                     onOpenTask: ((String) -> Unit)? = null,
                     notificationActionToken: String? = null,
                     notificationIntent: Intent? = null,
@@ -199,7 +198,7 @@ fun ExtensionUiPage(extensions: ExtensionManagement?, extensionId: String, uiId:
     }
     val routeOpenTarget: (AssistantOpenTarget) -> Unit = { target ->
         when (target) {
-            is AssistantOpenTarget.Session -> (onOpenSession ?: onConversation)?.invoke(target.machine, target.session)
+            is AssistantOpenTarget.Session -> onConversation?.invoke(target.machine, target.session)
             is AssistantOpenTarget.Task -> onOpenTask?.invoke(target.id)
             else -> Unit
         }

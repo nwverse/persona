@@ -50,6 +50,9 @@ import org.intellij.markdown.parser.MarkdownParser
 // An extension's declarative UI (docs/extensions/extensions.md "Declarative UI"): drawing a view, its fields' values, its buttons. The
 // renderer is in ExtensionViewContent.kt; the pages that hold one are in ExtensionUiScreen.kt.
 
+/** Whether [ExtensionViewAction] triggers a server callback, a pushed page, or a validated local open target. */
+internal fun ExtensionViewAction.hasTarget(): Boolean = id.isNotEmpty() || push != null || !open.isNullOrEmpty()
+
 internal object ExtensionViewText {
     /** The four tones an extension may give, as the app's role colours; anything else is neutral. */
     fun tone(tone: String?): Tone = when (tone) {
@@ -287,7 +290,7 @@ internal object ExtensionViewText {
 
     /** A row's or tile's extra actions (UI version 6) that can be sent, at most four. */
     fun rowActions(actions: List<persona.core.contracts.api.ExtensionRowAction>?): List<persona.core.contracts.api.ExtensionRowAction> =
-        actions.orEmpty().filter { it.title.isNotBlank() && (it.action.id.isNotEmpty() || it.action.push != null || !it.action.open.isNullOrEmpty()) }.take(4)
+        actions.orEmpty().filter { it.title.isNotBlank() && it.action.hasTarget() }.take(4)
 
     /** A date field's value read (`YYYY-MM-DD`). */
     fun date(value: String?): java.time.LocalDate? = runCatching { java.time.LocalDate.parse(value?.take(10) ?: return null) }.getOrNull()
@@ -335,7 +338,7 @@ internal object ExtensionViewText {
         "markdown" -> !item.text.isNullOrBlank()
         "table" -> !item.columns.isNullOrEmpty()
         "empty" -> !item.title.isNullOrBlank()
-        "button" -> item.action?.let { it.id.isNotEmpty() || it.push != null || !it.open.isNullOrEmpty() } == true
+        "button" -> item.action?.hasTarget() == true
         "link" -> isHttps(item.url)
         "field" -> !item.name.isNullOrEmpty() && item.kind in FieldKinds
         "chart" -> chart(item) != null

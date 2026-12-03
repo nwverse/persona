@@ -146,24 +146,15 @@ nonisolated enum ExtensionOpenTarget: Equatable, Hashable, Sendable {
     case task(id: String)
 
     /// Parses `raw` with the same structural rules as `sdk/go/wire/assistantview.go:CheckExtensionOpen`,
-    /// reusing `AssistantViewLink.allowed` and restricting to `session` (2 segments) and `task` (1 segment)
-    /// without query, fragment, credentials, port, `%2F`, backslashes, control characters, or `.`/`..` segments.
+    /// reusing `AssistantViewLink.parseInternal` with case-sensitive host matching (`session` with 2 segments,
+    /// `task` with 1 segment).
     static func parse(_ raw: String) -> ExtensionOpenTarget? {
-        guard !raw.contains("?"), !raw.contains("#"), AssistantViewLink.allowed(raw),
-              let components = URLComponents(string: raw),
-              let scheme = components.scheme?.lowercased(),
-              scheme == "persona" || scheme == LegacyNames.urlScheme,
-              let host = components.host?.lowercased() else { return nil }
-        let segments = components.percentEncodedPath.split(separator: "/", omittingEmptySubsequences: false)
-        guard segments.first == "" else { return nil }
-        let parts = segments.dropFirst().compactMap { String($0).removingPercentEncoding }
-        guard parts.count == segments.count - 1,
-              parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("/") && !$0.contains("\\") }) else { return nil }
-        switch host {
-        case "session" where parts.count == 2:
-            return .session(machine: parts[0], session: parts[1])
-        case "task" where parts.count == 1:
-            return .task(id: parts[0])
+        guard let parsed = AssistantViewLink.parseInternal(raw, caseSensitiveHost: true) else { return nil }
+        switch parsed.host {
+        case "session" where parsed.parts.count == 2:
+            return .session(machine: parsed.parts[0], session: parsed.parts[1])
+        case "task" where parsed.parts.count == 1:
+            return .task(id: parsed.parts[0])
         default:
             return nil
         }
