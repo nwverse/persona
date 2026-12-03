@@ -265,3 +265,15 @@ fun projectTranscriptRows(
     }
     return rows
 }
+
+/** Keep a visible review on its current request, or advance after the hub removes it. */
+internal fun SpatialUiState.withPendingInteractions(pending: List<Interaction>): SpatialUiState {
+    val next = copy(pendingInteractions = pending)
+    val reviewer = subwindowMode as? SubwindowMode.NeedsYouReviewer ?: return next
+    val actionable = next.actionableInteractions
+    val current = actionable.firstOrNull { it.id == reviewer.interactionId } ?: actionable.firstOrNull()
+    return next.copy(
+        subwindowMode = SubwindowMode.NeedsYouReviewer(current?.id),
+        selectedAgentSessionKey = current?.sessionKey ?: selectedAgentSessionKey,
+    )
+}

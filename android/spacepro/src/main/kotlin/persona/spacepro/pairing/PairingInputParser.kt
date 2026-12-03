@@ -1,5 +1,6 @@
 package persona.spacepro.pairing
 
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import persona.core.contracts.api.PairingRequest
 import persona.core.domain.Pairing
 import persona.core.hub.HubPairingClient
@@ -65,22 +66,36 @@ object PairingInputParser {
             else -> "https://$candidate"
         }
         val uri = runCatching { URI(withScheme) }.getOrNull() ?: return null
-        val scheme = uri.scheme?.lowercase() ?: return null
-        if (scheme != "https" && scheme != "http") return null
-        val host = uri.host?.takeIf(String::isNotBlank) ?: return null
-        if (scheme == "http" && !isPrivateOrLoopbackHost(host)) return null
-        return withScheme
+        return normalizedHubTransport(uri)
     }
 
-    internal fun isPrivateOrLoopbackHost(host: String): Boolean {
-        val lower = host.lowercase().trim('[', ']')
-        if (lower == "localhost" || lower == "::1" || lower.endsWith(".local")) return true
-        val parts = lower.split('.').mapNotNull { it.toIntOrNull() }
-        if (parts.size != 4 || parts.any { it !in 0..255 }) return false
-        return parts[0] == 127 ||
-            parts[0] == 10 ||
-            (parts[0] == 172 && parts[1] in 16..31) ||
-            (parts[0] == 192 && parts[1] == 168) ||
-            (parts[0] == 100 && parts[1] in 64..127)
+    /** Pairing, restored endpoints and WebViews share Android's loopback-only cleartext policy. */
+    internal fun normalizedHubTransport(uri: URI): String? {
+        val host = uri.host ?: return null
+        if (uri.rawUserInfo != null || '%' in host || hasAmbiguousNumericHost(host)) return null
+        val parsed = uri.toString().toHttpUrlOrNull() ?: return null
+        if (parsed.isHttps) return uri.toString()
+
+        // Use a spelling present in the OS cleartext allowlist even for expanded or mapped loopback.
+        val loopback = when (parsed.host) {
+            "localhost", "127.0.0.1" -> parsed.host
+            "::1" -> "[::1]"
+            "::ffff:7f00:1" -> "127.0.0.1"
+            else -> return null
+        }
+        return uri.toString().replaceFirst(host, loopback)
+    }
+
+    private val numericLabel = Regex("(?i)(?:[0-9]+|0x[0-9a-f]+)")
+
+    private fun hasAmbiguousNumericHost(host: String): Boolean {
+        val bare = host.removeSurrounding("[", "]").removeSuffix(".")
+        if (':' in bare && '.' !in bare) return false
+        val parts = bare.substringAfterLast(':').split('.')
+        if (parts.any { !numericLabel.matches(it) }) return false
+        return parts.size != 4 || parts.any { part ->
+            val octet = part.toIntOrNull()
+            octet == null || octet !in 0..255 || part != octet.toString()
+        }
     }
 }
