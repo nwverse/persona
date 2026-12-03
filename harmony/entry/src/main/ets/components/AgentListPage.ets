@@ -843,12 +843,12 @@ export struct AgentListPage {
   @Builder needsYouHeader(binding:BoundAgentGroup) {
     Button({type:ButtonType.Normal}) {
       Row({space:6}) {
-        Text(this.groupTitle(binding.value)).fontSize(Tokens.typeSize('cardTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontWeight(600)
+        Text(this.groupTitle(binding.value)).fontSize(Tokens.typeSize('sectionHeader', this.isCompact)).minFontScale(Tokens.typeMinScale('sectionHeader')).maxFontScale(Tokens.typeMaxScale('sectionHeader')).fontWeight(600)
           .fontColor(Colors.systemControls && Colors.styleID==='glass' ? $r('app.color.phone_agent_section_ink') : Colors.secondary)
           .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
         if (binding.value.totalRowCount>0) {
-          Text(binding.value.totalRowCount>99?'99+':String(binding.value.totalRowCount)).fontSize(Tokens.typeSize('caption', this.isCompact))
-            .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontWeight(FontWeight.Bold).textAlign(TextAlign.Center)
+          Text(binding.value.totalRowCount>99?'99+':String(binding.value.totalRowCount)).fontSize(Tokens.typeSize('label', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontFeature(Tokens.tabularNumerals).fontWeight(FontWeight.Bold).textAlign(TextAlign.Center)
             .fontColor(Colors.systemControls && Colors.styleID==='glass' ? $r('app.color.phone_agent_count_ink') : Colors.needs)
             .padding({left:6,right:6,top:2,bottom:2})
             .constraintSize({minWidth:PhoneStyle.formSize(20.33,23.67,this.environment.fontScale),minHeight:PhoneStyle.formSize(18.33,25.67,this.environment.fontScale)})
@@ -1119,11 +1119,11 @@ export struct AgentListPage {
               Button({type:ButtonType.Normal}) {
                 Row({space:8}) {
                   AgentNeedsYouMark({kind:card.request.kind,fontScale:this.environment.fontScale,surface:Colors.surface})
-                  Column({space:2}) {
+                  Column({space:3}) {
                     Text(this.cardTitle(card,binding)).fontSize(Tokens.typeSize('cardTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontWeight(600)
                       .lineHeight(PhoneStyle.settingsExampleLineHeight(20.33,27.67,this.environment.fontScale)).maxLines(2).fontColor(Colors.ink)
                     if (!index) Text([this.rowTitle(binding),this.model.machineName(card.machine)].filter((v:string)=>!!v).join(' · '))
-                      .fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).lineHeight(PhoneStyle.settingsExampleLineHeight(14.33,21.67,this.environment.fontScale))
+                      .fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).lineHeight(Tokens.typeLineHeightVp('label', this.environment.fontScale, this.isCompact))
                       .fontColor(Colors.secondary).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
                     if (this.cardWaitLine(card, binding.presentation).text) {
                       Text(this.cardWaitLine(card, binding.presentation).text)
@@ -1142,9 +1142,12 @@ export struct AgentListPage {
               }.width('100%').constraintSize({minHeight:0}).padding(0).backgroundColor(Color.Transparent)
                 .responseRegion([{x:0,y:-12,width:'100%',height:44},{x:0,y:0,width:'100%',height:'100%'}])
                 .onClick(() => this.openRow(binding.bound.value)).id('agents.request.'+card.request.id)
-              if (card.preview) Text(this.decisionPreview(card)).fontSize(17).maxFontScale(Tokens.interfaceFontMaxScale).minFontScale(Tokens.typeMinScale('bodyUi')).fontColor(Colors.ink)
-                .lineSpacing(LengthMetrics.vp(PhoneStyle.sidebarMetric(17*(1.45-1.19),this.environment.fontScale)),{onlyBetweenLines:true})
-                .lineHeight(PhoneStyle.settingsExampleLineHeight(20.33,27.67,this.environment.fontScale)).maxLines(3).textAlign(TextAlign.Start)
+              if (card.preview) Text(this.decisionPreview(card))
+                .fontSize(Tokens.typeSize('secondary', this.isCompact))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.isCompact))
+                .fontColor(Colors.ink).maxLines(3).textAlign(TextAlign.Start)
                 .width('100%').onClick(() => this.openRow(binding.bound.value)).id('agents.preview.'+card.request.id)
               if (card.quickOptions().length) this.decisionChoices(card,binding)
             }.width('100%').alignItems(HorizontalAlign.Start).padding({left:20,right:20,top:index===0?19:20})
@@ -1921,9 +1924,13 @@ export struct AgentListPage {
                   if (key !== 'all' && key !== 'feishu' && key !== 'terminal') Circle().width(5).height(5)
                     .fill(key === 'needsYou' ? Colors.needs : key === 'unread' ? Colors.unread : key === 'working' ? Colors.working : Colors.secondary)
                   Text(tr(QUICK_LABELS[key])).fontSize(Tokens.interfaceFontVp(this.compactRoot ? 14 : 15, this.environment.fontScale))
-                    .fontWeight(FontWeight.Medium).fontColor(this.workspace.quickFilter === key ? Colors.link : Colors.ink).maxLines(1)
+                    .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+                    .fontWeight(this.workspace.quickFilter === key ? 600 : FontWeight.Medium)
+                    .fontColor(this.workspace.quickFilter === key ? Colors.link : Colors.ink).maxLines(1)
                   if (key !== 'all' && typeof this.workspace.filterCounts[key] === 'number') Text(String(Wire.number(this.workspace.filterCounts,key)))
-                    .fontSize(Tokens.interfaceFontVp(this.compactRoot ? 14 : 15, this.environment.fontScale)).fontWeight(FontWeight.Medium).fontFeature(Tokens.tabularNumerals)
+                    .fontSize(Tokens.interfaceFontVp(this.compactRoot ? 14 : 15, this.environment.fontScale))
+                    .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+                    .fontFeature(Tokens.tabularNumerals).fontWeight(this.workspace.quickFilter === key ? 600 : FontWeight.Medium)
                     .fontColor(this.workspace.quickFilter === key ? Colors.link : Colors.secondary)
                 }
                 .backgroundColor(this.workspace.quickFilter === key ? Colors.selection : this.compactRoot ? Colors.surface : Colors.control)
