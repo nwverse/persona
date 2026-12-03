@@ -960,21 +960,21 @@ export struct ImageAnnotationEditor {
     } else {
       Row({ space: Tokens.spaceS }) {
         Scroll() {
-          Row({ space: Tokens.spaceS }) {
+          Row({ space: Tokens.spaceXs }) {
             ForEach([0, 1, 2, 3, 4, 5], (idx: number) => {
               Button({ type: ButtonType.Circle }) {
                 Circle()
-                  .width(26)
-                  .height(26)
+                  .width(22)
+                  .height(22)
                   .fill(ANNOTATION_INKS[idx])
                   .stroke(this.inkIndex === idx ? ANNOTATION_WHITE : ANNOTATION_SWATCH_IDLE_BORDER)
-                  .strokeWidth(this.inkIndex === idx ? 3 : 1)
+                  .strokeWidth(this.inkIndex === idx ? 2.5 : 1)
               }
-              .width(34)
-              .height(34)
+              .width(26)
+              .height(26)
               .padding(0)
               .backgroundColor(Color.Transparent)
-              .responseRegion(ButtonStyles.touchRegion(34))
+              .responseRegion(ButtonStyles.touchRegion(26))
               .accessibilityText(tr('image_editor_ink_' + String(idx)))
               .onClick(() => {
                 this.inkIndex = idx;
@@ -992,15 +992,15 @@ export struct ImageAnnotationEditor {
           ForEach([0, 1, 2], (wIdx: number) => {
             Button({ type: ButtonType.Circle }) {
               Circle()
-                .width(wIdx === 0 ? 6 : wIdx === 1 ? 10 : 15)
-                .height(wIdx === 0 ? 6 : wIdx === 1 ? 10 : 15)
+                .width(wIdx === 0 ? 5 : wIdx === 1 ? 9 : 13)
+                .height(wIdx === 0 ? 5 : wIdx === 1 ? 9 : 13)
                 .fill(ANNOTATION_WHITE)
             }
-            .width(34)
-            .height(34)
+            .width(28)
+            .height(28)
             .padding(0)
             .backgroundColor(this.widthIndex === wIdx ? ANNOTATION_ACTIVE_PILL_BG : ANNOTATION_IDLE_PILL_BG)
-            .responseRegion(ButtonStyles.touchRegion(34))
+            .responseRegion(ButtonStyles.touchRegion(28))
             .accessibilityText(tr('image_editor_width_' + String(wIdx)))
             .onClick(() => {
               this.widthIndex = wIdx;

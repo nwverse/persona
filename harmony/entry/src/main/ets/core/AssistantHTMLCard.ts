@@ -188,7 +188,7 @@ export function buildSandboxedHTMLDocument(html: string, instance: string, dark:
     '<html><head><meta charset="utf-8">',
     '<meta name="viewport" content="width=device-width,initial-scale=1">',
     '<meta http-equiv="Content-Security-Policy" content="' + csp + '">',
-    '<style>:root{color-scheme:' + colorScheme + ';}html,body{margin:0;padding:8px;background:' + bgColor +
+    '<style>:root{color-scheme:' + colorScheme + ';}html,body{margin:0;padding:8px;box-sizing:border-box;width:100%;overflow-x:hidden;background:' + bgColor +
       ';color:' + textColor + ';font-family:system-ui,-apple-system,sans-serif;}</style>',
     '<script>' + bridgeScript + '</script>',
     '</head><body>',
