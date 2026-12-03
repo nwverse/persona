@@ -22,6 +22,7 @@ func TestPushDeliveryFailedLogsAndMarksNotificationRecord(t *testing.T) {
 	hub.sessions = map[string][]proto.Session{
 		"mac": {{MachineID: "mac", SessionID: "chat-1", Title: "Deploy check", Assistant: true}},
 	}
+	hub.known["chat-1"] = true
 
 	var logMu sync.Mutex
 	var logs []string
@@ -72,6 +73,7 @@ func TestPushDeliveryFailedLogsAndMarksNotificationRecord(t *testing.T) {
 	if err := bh.event(ctx, busEvent{name: "push.delivery_failed", params: payload}); err != nil {
 		t.Fatalf("BusHub.event(push.delivery_failed): %v", err)
 	}
+	s.waitPushDeliveryFailed()
 
 	// Verify manager logged the delivery failure.
 	logMu.Lock()
@@ -135,6 +137,7 @@ func TestPushDeliveryFailedBeforeRecordNotification(t *testing.T) {
 	if err := bh.event(ctx, busEvent{name: "push.delivery_failed", params: payload}); err != nil {
 		t.Fatalf("BusHub.event: %v", err)
 	}
+	s.waitPushDeliveryFailed()
 
 	s.recordNotification(ctx, notificationEntry{
 		id:        "ntf_early_race",
@@ -145,6 +148,7 @@ func TestPushDeliveryFailedBeforeRecordNotification(t *testing.T) {
 		machineID: "mac",
 		sessionID: "chat-1",
 	})
+	s.waitPushDeliveryFailed()
 
 	rec := httptest.NewRecorder()
 	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/assistant/notifications", nil))

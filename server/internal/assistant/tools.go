@@ -329,6 +329,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// it to its track's push_cap (track_attention.go), and the track tells immersive mode where it is from.
 		decision := s.classifyNotifyAlert(ctx, machine, self, a.PushLevel, a.OwnerQuote, cardNotifyUser, time.Now())
 		notifID := "ntf_" + randomHex(8)
+		suppressWake := s.inDeliveryFollowupTurn(self)
 		res, err := s.pushResult(withCard(ctx, decision.CardSource), Notification{ID: notifID, Subtitle: "Persona", DeviceID: machine, SessionID: self, Title: a.Title, Body: a.Body,
 			Asked: true, Level: a.PushLevel, RelatedKey: clip(strings.TrimSpace(a.RelatedKey), 200), Track: space, GateClass: decision.GateClass})
 		if err != nil {
@@ -348,22 +349,25 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if res.Held {
 			s.logf("assistant: notify_user held (%s): no copy to the chat channels", res.Reason)
 		} else {
-			copies = s.channelsCopied(machine, self, a.Title, a.Body)
+			copies = s.channelsCopiedFor(notifID, machine, self, a.Title, a.Body)
 		}
+		copied := copies.wait(notifyCopyWait)
 		s.recordNotify(ctx, machine, self, notifyMissed(res)) // an interruption when a device took it (north_star.go)
 		s.recordNotification(ctx, notificationEntry{
-			id:         notifID,
-			kind:       assistantwire.NotificationKindNotifyUser,
-			source:     decision.CardSource,
-			title:      a.Title,
-			body:       a.Body,
-			machineID:  machine,
-			sessionID:  self,
-			space:      space,
-			held:       res.Held,
-			heldReason: res.Reason,
+			id:                   notifID,
+			pushLevel:            a.PushLevel,
+			kind:                 assistantwire.NotificationKindNotifyUser,
+			source:               decision.CardSource,
+			title:                a.Title,
+			body:                 a.Body,
+			machineID:            machine,
+			sessionID:            self,
+			space:                space,
+			held:                 res.Held,
+			heldReason:           res.Reason,
+			deliverySuppressWake: suppressWake,
 		})
-		return notifyAnswerText(s.lang(ctx), res, copies.wait(notifyCopyWait)), nil
+		return notifyAnswerText(s.lang(ctx), res, copied), nil
 	case "urgent_call":
 		return s.toolUrgentCall(ctx, machine, self, args) // urgent_call_tool.go
 	case "conversations_list":

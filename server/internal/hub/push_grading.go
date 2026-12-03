@@ -431,6 +431,11 @@ func (p *Pusher) applyPushGrading(policy pushPolicy) (allow bool, reason string)
 }
 
 func (p *Pusher) applyPushGradingID(policy pushPolicy) (allow bool, reason, pushID string) {
+	allow, reason, pushID, _ = p.applyPushGradingMeta(policy)
+	return allow, reason, pushID
+}
+
+func (p *Pusher) applyPushGradingMeta(policy pushPolicy) (allow bool, reason, pushID, effectiveLevel string) {
 	level := policy.level
 	if level == "" {
 		level = assistantwire.LevelP1
@@ -452,13 +457,13 @@ func (p *Pusher) applyPushGradingID(policy pushPolicy) (allow bool, reason, push
 	if !attn.Active() && !cfg.Enabled {
 		if reason := policy.decisionGateHeldReason(); reason != "" {
 			p.gradingMu.Unlock()
-			return false, reason, ""
+			return false, reason, "", level
 		}
 		// Grading is off for this manager and no attention mode is in force:
 		// allowed pushes go out and the delivery counts still remember them.
 		pushID = p.addSentLocked(pushSent{At: now.UTC(), Level: level, RelatedKey: key, Manager: policy.manager})
 		p.gradingMu.Unlock()
-		return true, "", pushID
+		return true, "", pushID, level
 	}
 	eval := evaluatePushGradingDecision(now, cfg, baseCfg, attn, p.gradingLastAlert[mgr], policy)
 	if eval.Allow {
@@ -467,14 +472,14 @@ func (p *Pusher) applyPushGradingID(policy pushPolicy) (allow bool, reason, push
 		}
 		pushID = p.addSentLocked(pushSent{At: now.UTC(), Level: eval.EffectiveLevel, RelatedKey: key, Manager: policy.manager})
 		p.gradingMu.Unlock()
-		return true, "", pushID
+		return true, "", pushID, eval.EffectiveLevel
 	}
 	in.Level = eval.EffectiveLevel
 	in.Reason = eval.LiveReason
 	merge := cfg.MergeHeld && !eval.AttentionHeld && eval.LiveReason == interceptReasonP1 && eval.EffectiveLevel == assistantwire.LevelP1
 	p.addInterceptLocked(in, merge)
 	p.gradingMu.Unlock()
-	return false, eval.LiveReason, ""
+	return false, eval.LiveReason, "", eval.EffectiveLevel
 }
 
 // noteKeyPushedLocked remembers that key alerted on manager at now, and forgets keys older than

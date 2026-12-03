@@ -43,6 +43,9 @@ type pendingDeliveryFailure struct {
 	pushID  assistantwire.PushID
 	outcome assistantwire.PushDeliveryOutcome
 	reason  string
+	level   string
+	title   string
+	body    string
 	at      time.Time
 }
 
@@ -52,34 +55,40 @@ type persistedNotifications struct {
 }
 
 type notificationBook struct {
-	mu              sync.Mutex
-	loaded          bool
-	items           []assistantwire.NotificationRecord
-	ackedRuns       map[string]time.Time
-	pendingFailures map[string]pendingDeliveryFailure
-	quotesLoaded    bool
-	ownerQuotes     []consumedOwnerQuote
+	mu                sync.Mutex
+	loaded            bool
+	items             []assistantwire.NotificationRecord
+	ackedRuns         map[string]time.Time
+	pendingFailures   map[string]pendingDeliveryFailure
+	quotesLoaded      bool
+	ownerQuotes       []consumedOwnerQuote
+	followupTurns     map[string]*deliveryFollowupTurn
+	feishuCopied      map[string]time.Time
+	p0FallbackClaimed map[string]time.Time
+	deliveryWG        sync.WaitGroup
 }
 
 type notificationEntry struct {
-	id                string
-	pushID            assistantwire.PushID
-	kind              assistantwire.NotificationKind
-	source            string
-	title             string
-	body              string
-	at                time.Time
-	machineID         string
-	sessionID         string
-	conversationTitle string
-	todoID            string
-	taskID            string
-	taskTitle         string
-	runID             string
-	runStatus         assistantwire.NotificationRunStatus
-	space             string
-	held              bool
-	heldReason        string
+	id                   string
+	pushID               assistantwire.PushID
+	pushLevel            string
+	kind                 assistantwire.NotificationKind
+	source               string
+	title                string
+	body                 string
+	at                   time.Time
+	machineID            string
+	sessionID            string
+	conversationTitle    string
+	todoID               string
+	taskID               string
+	taskTitle            string
+	runID                string
+	runStatus            assistantwire.NotificationRunStatus
+	space                string
+	held                 bool
+	heldReason           string
+	deliverySuppressWake bool
 }
 
 func (s *Service) notificationRoutes() {
@@ -276,27 +285,30 @@ func (s *Service) recordNotification(ctx context.Context, in notificationEntry) 
 	}
 
 	rec := assistantwire.NotificationRecord{
-		ID:                assistantwire.NotificationID(id),
-		Kind:              in.kind,
-		Source:            in.source,
-		Title:             title,
-		Body:              body,
-		At:                at,
-		MachineID:         wireids.MachineID(in.machineID),
-		SessionID:         wireids.SessionID(in.sessionID),
-		ConversationTitle: convTitle,
-		TodoID:            wireids.TodoID(todoID),
-		TaskID:            assistantwire.ScheduledTaskID(taskID),
-		TaskTitle:         clip(strings.TrimSpace(taskTitle), maxNotificationTitleRunes),
-		RunID:             assistantwire.ScheduleRunID(runID),
-		RunStatus:         runStatus,
-		Space:             in.space,
-		Held:              in.held,
-		HeldReason:        in.heldReason,
-		PushID:            in.pushID,
-		Ack:               assistantwire.UnhandledNotificationAck(),
+		ID:                   assistantwire.NotificationID(id),
+		Kind:                 in.kind,
+		Source:               in.source,
+		Title:                title,
+		Body:                 body,
+		At:                   at,
+		MachineID:            wireids.MachineID(in.machineID),
+		SessionID:            wireids.SessionID(in.sessionID),
+		ConversationTitle:    convTitle,
+		TodoID:               wireids.TodoID(todoID),
+		TaskID:               assistantwire.ScheduledTaskID(taskID),
+		TaskTitle:            clip(strings.TrimSpace(taskTitle), maxNotificationTitleRunes),
+		RunID:                assistantwire.ScheduleRunID(runID),
+		RunStatus:            runStatus,
+		Space:                in.space,
+		Held:                 in.held,
+		HeldReason:           in.heldReason,
+		PushID:               in.pushID,
+		PushLevel:            in.pushLevel,
+		DeliverySuppressWake: in.deliverySuppressWake,
+		Ack:                  assistantwire.UnhandledNotificationAck(),
 	}
 
+	var triggerFollowup bool
 	s.notifs.mu.Lock()
 	if err := s.loadNotificationsLocked(ctx); err != nil {
 		s.notifs.mu.Unlock()
@@ -307,9 +319,13 @@ func (s *Service) recordNotification(ctx context.Context, in notificationEntry) 
 		if pending.pushID != "" {
 			rec.PushID = pending.pushID
 		}
+		if rec.PushLevel == "" && pending.level != "" {
+			rec.PushLevel = pending.level
+		}
 		rec.DeliveryFailed = true
 		rec.DeliveryOutcome = pending.outcome
 		rec.DeliveryReason = pending.reason
+		triggerFollowup = true
 	}
 	if idx := slices.IndexFunc(s.notifs.items, func(x assistantwire.NotificationRecord) bool { return x.ID == rec.ID }); idx >= 0 {
 		existing := s.notifs.items[idx]
@@ -324,6 +340,25 @@ func (s *Service) recordNotification(ctx context.Context, in notificationEntry) 
 		if rec.PushID == "" && existing.PushID != "" {
 			rec.PushID = existing.PushID
 		}
+		if rec.PushLevel == "" && existing.PushLevel != "" {
+			rec.PushLevel = existing.PushLevel
+		}
+		if existing.DeliveryFollowupSent {
+			rec.DeliveryFollowupSent = true
+		}
+		if existing.DeliverySuppressWake {
+			rec.DeliverySuppressWake = true
+		}
+		if rec.FallbackChannel == "" && existing.FallbackChannel != "" {
+			rec.FallbackChannel = existing.FallbackChannel
+		}
+		if rec.FallbackStatus == "" && existing.FallbackStatus != "" {
+			rec.FallbackStatus = existing.FallbackStatus
+			rec.FallbackReason = existing.FallbackReason
+		}
+		if rec.DeliveryFailed && (!rec.DeliveryFollowupSent || (rec.PushLevel == assistantwire.LevelP0 && rec.FallbackStatus == "")) {
+			triggerFollowup = true
+		}
 		s.notifs.items[idx] = rec
 	} else {
 		s.notifs.items = append(s.notifs.items, rec)
@@ -333,6 +368,9 @@ func (s *Service) recordNotification(ctx context.Context, in notificationEntry) 
 	}
 	s.notifs.mu.Unlock()
 	s.broadcastEvent(ctx, assistantwire.NotificationsChangedEvent{Type: assistantwire.EventNotificationsChanged})
+	if triggerFollowup {
+		s.dispatchDeliveryFailureFollowupAsync(ctx, rec.ID)
+	}
 }
 
 func pendingFailureKey(prefix, value string) string { return prefix + ":" + value }
@@ -387,24 +425,26 @@ func (s *Service) takePendingFailureLocked(id assistantwire.NotificationID, push
 	return pendingDeliveryFailure{}, false
 }
 
-// PushDeliveryFailed handles the hub's asynchronous push.delivery_failed event: it logs the failure and marks any
-// matching durable notification record as delivery failed without triggering retries or chat channel fallbacks.
+// PushDeliveryFailed handles the hub's asynchronous push.delivery_failed event: it logs the failure, marks the
+// matching durable notification record as delivery failed, runs the one-shot P0 Feishu bot DM fallback when
+// applicable, and follows up in the originating conversation once (respecting anti-loop rules).
 func (s *Service) PushDeliveryFailed(ctx context.Context, ev PushDeliveryFailed) {
 	reason := clip(strings.TrimSpace(ev.Reason), maxNotificationBodyRunes)
 	outcome := ev.Outcome
 	if !outcome.Valid() {
 		outcome = assistantwire.PushDeliveryOutcomeUnknown
 	}
-	s.logf("assistant: push delivery failed (push_id=%s notification_id=%s related_key=%s outcome=%s refused=%d unknown=%d reason=%s)",
-		ev.PushID, ev.NotificationID, ev.RelatedKey, outcome, ev.RefusedCount, ev.UnknownCount, reason)
+	s.logf("assistant: push delivery failed (push_id=%s notification_id=%s related_key=%s level=%s outcome=%s refused=%d unknown=%d reason=%s)",
+		ev.PushID, ev.NotificationID, ev.RelatedKey, ev.Level, outcome, ev.RefusedCount, ev.UnknownCount, reason)
 
 	if ev.NotificationID == "" && ev.PushID == "" {
 		return
 	}
-	wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	wctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	now := time.Now().UTC()
 
+	var matchedID assistantwire.NotificationID
 	s.notifs.mu.Lock()
 	if err := s.loadNotificationsLocked(wctx); err != nil {
 		s.notifs.mu.Unlock()
@@ -419,6 +459,32 @@ func (s *Service) PushDeliveryFailed(ctx context.Context, ev PushDeliveryFailed)
 		idx = slices.IndexFunc(s.notifs.items, func(x assistantwire.NotificationRecord) bool { return x.PushID == ev.PushID })
 	}
 	if idx < 0 {
+		if ev.NotificationID == "" && ev.Level == assistantwire.LevelP0 && (strings.TrimSpace(ev.Title) != "" || strings.TrimSpace(ev.Body) != "") {
+			id := assistantwire.NotificationID("ntf_push_" + string(ev.PushID))
+			rec := assistantwire.NotificationRecord{
+				ID:              id,
+				Kind:            assistantwire.NotificationKindNotifyUser,
+				Source:          "p0_push",
+				Title:           clip(strings.TrimSpace(ev.Title), maxNotificationTitleRunes),
+				Body:            clip(strings.TrimSpace(ev.Body), maxNotificationBodyRunes),
+				At:              now,
+				PushID:          ev.PushID,
+				PushLevel:       assistantwire.LevelP0,
+				DeliveryFailed:  true,
+				DeliveryOutcome: outcome,
+				DeliveryReason:  reason,
+				Ack:             assistantwire.UnhandledNotificationAck(),
+			}
+			s.notifs.items = append(s.notifs.items, rec)
+			matchedID = id
+			if err := s.saveNotificationsLocked(wctx, now); err != nil {
+				s.logf("assistant: save synthesized P0 notification after delivery failure: %v", err)
+			}
+			s.notifs.mu.Unlock()
+			s.broadcastEvent(wctx, assistantwire.NotificationsChangedEvent{Type: assistantwire.EventNotificationsChanged})
+			s.processNotificationDeliveryFailure(wctx, matchedID)
+			return
+		}
 		if s.notifs.pendingFailures == nil {
 			s.notifs.pendingFailures = map[string]pendingDeliveryFailure{}
 		}
@@ -426,6 +492,9 @@ func (s *Service) PushDeliveryFailed(ctx context.Context, ev PushDeliveryFailed)
 			pushID:  ev.PushID,
 			outcome: outcome,
 			reason:  reason,
+			level:   ev.Level,
+			title:   ev.Title,
+			body:    ev.Body,
 			at:      now,
 		}
 		if ev.NotificationID != "" {
@@ -441,14 +510,19 @@ func (s *Service) PushDeliveryFailed(ctx context.Context, ev PushDeliveryFailed)
 	if ev.PushID != "" {
 		s.notifs.items[idx].PushID = ev.PushID
 	}
+	if ev.Level != "" && s.notifs.items[idx].PushLevel == "" {
+		s.notifs.items[idx].PushLevel = ev.Level
+	}
 	s.notifs.items[idx].DeliveryFailed = true
 	s.notifs.items[idx].DeliveryOutcome = outcome
 	s.notifs.items[idx].DeliveryReason = reason
+	matchedID = s.notifs.items[idx].ID
 	if err := s.saveNotificationsLocked(wctx, now); err != nil {
 		s.logf("assistant: save notifications after delivery failure: %v", err)
 	}
 	s.notifs.mu.Unlock()
 	s.broadcastEvent(wctx, assistantwire.NotificationsChangedEvent{Type: assistantwire.EventNotificationsChanged})
+	s.processNotificationDeliveryFailure(wctx, matchedID)
 }
 
 func sessionRunBounds(runs []ScheduleRun, target ScheduleRun) (prevAt, nextAt time.Time) {

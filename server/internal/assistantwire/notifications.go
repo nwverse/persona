@@ -82,6 +82,26 @@ func (o PushDeliveryOutcome) Valid() bool {
 	}
 }
 
+// PushFallbackStatus classifies the outcome of an automatic fallback delivery (such as a P0 Feishu bot DM)
+// triggered after zero devices accepted a push. Unknown values keep their raw string and report Valid() == false.
+type PushFallbackStatus string
+
+const (
+	PushFallbackSent          PushFallbackStatus = "sent"
+	PushFallbackFailed        PushFallbackStatus = "failed"
+	PushFallbackNotConfigured PushFallbackStatus = "not_configured"
+)
+
+// Valid reports whether s is a known push fallback status.
+func (s PushFallbackStatus) Valid() bool {
+	switch s {
+	case PushFallbackSent, PushFallbackFailed, PushFallbackNotConfigured:
+		return true
+	default:
+		return false
+	}
+}
+
 // PushDeliveryFailed is push.delivery_failed's params: sent asynchronously by the hub to the originating manager when
 // every targeted APNs/relay device for an alert push finished refused or unknown and no live WebSocket or Web Push
 // delivery took it.
@@ -89,6 +109,9 @@ type PushDeliveryFailed struct {
 	PushID         PushID              `json:"push_id"`
 	NotificationID NotificationID      `json:"notification_id,omitempty"`
 	RelatedKey     string              `json:"related_key,omitempty"`
+	Level          string              `json:"level,omitempty"`
+	Title          string              `json:"title,omitempty"`
+	Body           string              `json:"body,omitempty"`
 	Outcome        PushDeliveryOutcome `json:"outcome"`
 	Reason         string              `json:"reason,omitempty"`
 	RefusedCount   int                 `json:"refused_count,omitempty"`
@@ -183,28 +206,34 @@ func HandledNotificationAck(at time.Time) NotificationAck {
 // NotificationRecord is one persisted notify_user or scheduled-task push record returned by
 // GET /api/v1/assistant/notifications.
 type NotificationRecord struct {
-	ID                NotificationID        `json:"id"`
-	Kind              NotificationKind      `json:"kind"`
-	Source            string                `json:"source,omitempty"`
-	Title             string                `json:"title"`
-	Body              string                `json:"body,omitempty"`
-	At                time.Time             `json:"at"`
-	MachineID         wireids.MachineID     `json:"machine_id,omitempty"`
-	SessionID         wireids.SessionID     `json:"session_id,omitempty"`
-	ConversationTitle string                `json:"conversation_title,omitempty"`
-	TodoID            wireids.TodoID        `json:"todo_id,omitempty"`
-	TaskID            ScheduledTaskID       `json:"task_id,omitempty"`
-	TaskTitle         string                `json:"task_title,omitempty"`
-	RunID             ScheduleRunID         `json:"run_id,omitempty"`
-	RunStatus         NotificationRunStatus `json:"run_status,omitempty"`
-	Space             string                `json:"space,omitempty"`
-	Held              bool                  `json:"held,omitempty"`
-	HeldReason        string                `json:"held_reason,omitempty"`
-	PushID            PushID                `json:"push_id,omitempty"`
-	DeliveryFailed    bool                  `json:"delivery_failed,omitempty"`
-	DeliveryOutcome   PushDeliveryOutcome   `json:"delivery_outcome,omitempty"`
-	DeliveryReason    string                `json:"delivery_reason,omitempty"`
-	Ack               NotificationAck       `json:"ack"`
+	ID                   NotificationID        `json:"id"`
+	Kind                 NotificationKind      `json:"kind"`
+	Source               string                `json:"source,omitempty"`
+	Title                string                `json:"title"`
+	Body                 string                `json:"body,omitempty"`
+	At                   time.Time             `json:"at"`
+	MachineID            wireids.MachineID     `json:"machine_id,omitempty"`
+	SessionID            wireids.SessionID     `json:"session_id,omitempty"`
+	ConversationTitle    string                `json:"conversation_title,omitempty"`
+	TodoID               wireids.TodoID        `json:"todo_id,omitempty"`
+	TaskID               ScheduledTaskID       `json:"task_id,omitempty"`
+	TaskTitle            string                `json:"task_title,omitempty"`
+	RunID                ScheduleRunID         `json:"run_id,omitempty"`
+	RunStatus            NotificationRunStatus `json:"run_status,omitempty"`
+	Space                string                `json:"space,omitempty"`
+	Held                 bool                  `json:"held,omitempty"`
+	HeldReason           string                `json:"held_reason,omitempty"`
+	PushID               PushID                `json:"push_id,omitempty"`
+	PushLevel            string                `json:"push_level,omitempty"`
+	DeliveryFailed       bool                  `json:"delivery_failed,omitempty"`
+	DeliveryOutcome      PushDeliveryOutcome   `json:"delivery_outcome,omitempty"`
+	DeliveryReason       string                `json:"delivery_reason,omitempty"`
+	DeliveryFollowupSent bool                  `json:"delivery_followup_sent,omitempty"`
+	DeliverySuppressWake bool                  `json:"delivery_suppress_wake,omitempty"`
+	FallbackChannel      string                `json:"fallback_channel,omitempty"`
+	FallbackStatus       PushFallbackStatus    `json:"fallback_status,omitempty"`
+	FallbackReason       string                `json:"fallback_reason,omitempty"`
+	Ack                  NotificationAck       `json:"ack"`
 }
 
 // NotificationsResponse answers GET /api/v1/assistant/notifications, newest first.

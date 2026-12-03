@@ -38,10 +38,10 @@ func notifyMissed(res NotifyResult) string {
 	return missedNoDevice
 }
 
-// notifyAnswerText is notify_user's result for the model, in the user's language l: sent to how many devices, held by
-// push grading or attention mode (not re-pushed or auto-added to briefings), kept until a device or the hub is back, or
-// received by nothing, and then where its copies to the chat channels went (copies, channels_copies.go). A hub that
-// does not report devices keeps the old answer.
+// notifyAnswerText is notify_user's result for the model, in the user's language l: dispatched to how many devices
+// (asynchronous delivery not yet confirmed), held by push grading or attention mode (not re-pushed or auto-added to
+// briefings), kept until a device or the hub is back, or received by nothing, and then where its copies to the chat
+// channels went (copies, channels_copies.go).
 func notifyAnswerText(l i18n.Lang, res NotifyResult, copies []pushCopy) string {
 	copies = slices.DeleteFunc(slices.Clone(copies), func(c pushCopy) bool { return c.state == copySkipped }) // a channel this hub does not have is not mentioned
 	if len(copies) == 0 {
@@ -97,7 +97,7 @@ func notifyDevicesText(l i18n.Lang, res NotifyResult) string {
 		// believe the user was alerted.
 		return i18n.T(l, "assistant-notify.ln_held_notice")
 	case res.Devices == nil:
-		return "Notification sent."
+		return i18n.T(l, "assistant-notify.dispatched_notice")
 	case *res.Devices > 0:
 		return i18n.T(l, "assistant-notify.sent_notice", i18n.Args{"count": *res.Devices})
 	case res.Kept > 0:
