@@ -55,20 +55,20 @@ type placeholderFailKey struct {
 	Todo, Machine, Session, Key string
 }
 
-type placeholderOutcome int
+type placeholderOutcome struct{ kind uint8 }
 
-const (
-	placeholderFallthrough placeholderOutcome = iota
-	placeholderTaken
-	placeholderDefer
+var (
+	placeholderFallthrough = placeholderOutcome{kind: 0}
+	placeholderTaken       = placeholderOutcome{kind: 1}
+	placeholderDefer       = placeholderOutcome{kind: 2}
 )
 
-type placeholderSendResult int
+type placeholderSendResult struct{ kind uint8 }
 
-const (
-	placeholderSendOK placeholderSendResult = iota
-	placeholderSendTransient
-	placeholderSendRefused
+var (
+	placeholderSendOK        = placeholderSendResult{kind: 0}
+	placeholderSendTransient = placeholderSendResult{kind: 1}
+	placeholderSendRefused   = placeholderSendResult{kind: 2}
 )
 
 // placeholderEligibleTodo reports whether task t is in an open supervised state where a placeholder-only turn
