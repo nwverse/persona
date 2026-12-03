@@ -203,6 +203,7 @@ type Node struct {
 	agyCompactions     map[string]*agyCompactionCursor
 	projectGlobs       atomic.Int64          // counts project lookups (globProjects)
 	projectDirectories projectDirectoryCache // directory entries shared by session discovery and the usage sweep
+	dirProbes          dirProbeIndex         // bounded availability probes for Claude and Antigravity directories
 	// liveClaudeScans counts liveClaudes calls, each a glob+stat+proc scan of every sessions/*.json directory.
 	liveClaudeScans atomic.Int64
 	listPush        listPush // the list pushes sends ask for, one build at a time (notifySessionsSoon)
@@ -1140,8 +1141,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		TaskInput        bool                          `json:"task_input"`
 		TaskExecution    bool                          `json:"task_execution"`
 		ResumeOnly       bool                          `json:"resume_only"`
+		CompactOrigin    string                        `json:"compact_origin,omitempty"`
 		OnlyRunning      bool                          `json:"only_running"` // assistant.compact: refuse not_running rather than start the process
 		IsMain           bool                          `json:"is_main"`
+		SkipBackground   bool                          `json:"skip_background"`     // assistant.handoff: leave the background rounds out of the recent messages
 		MainCompact      int                           `json:"main_compact_window"` // assistant.send, session.send, assistant.warm: the main or a leader conversation's (model_config.go)
 		FollowsSetting   bool                          `json:"follows_setting"`
 		Interject        bool                          `json:"interject_background"`
@@ -1398,10 +1401,14 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		route, hasRoute = sessionRouteFrom(ctx)
 	}
 	if hasRoute {
-		ctx = withSessionRoute(ctx, route)
 		if route.Kind == proto.SessionRouteAppServer {
-			p.SessionID = n.codexSessionIDForRoute(p.SessionID, route)
+			if terminal := n.codexTerminalControlRoute(method, p.SessionID); terminal.Valid() {
+				route = terminal
+			} else {
+				p.SessionID = n.codexSessionIDForRoute(p.SessionID, route)
+			}
 		}
+		ctx = withSessionRoute(ctx, route)
 	}
 	// A session a connected runtime lists is the runtime's, also when its thread is in this machine's own Codex inventory
 	// (a Codex CLI process the runtime hosts): its calls go on to the runtime below, unless a manager-leased route
@@ -2494,9 +2501,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		return answer, nil
 	case "assistant.compact": // the user compacting an assistant conversation, or the hub a meeting's room (assistant_compact.go)
-		return ok(n.assistantCompact(i18n.With(ctx, i18n.Lang(p.Lang)), p.SessionID, p.OnlyRunning))
+		return ok(n.assistantCompact(i18n.With(ctx, i18n.Lang(p.Lang)), p.SessionID, p.OnlyRunning, p.CompactOrigin))
 	case "assistant.handoff": // what a new main conversation is told about the old one
-		return n.assistantHandoff(ctx, p.SessionID)
+		return n.assistantHandoff(ctx, p.SessionID, p.SkipBackground)
 	case "assistant.warm":
 		return ok(n.assistantWarm(p.Cwd, p.Launcher, (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, Model: p.Model, Effort: p.Effort, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, ConfigDir: p.ConfigDir, IsMain: p.IsMain, MainCompactWindow: p.MainCompact, Interactive: p.Interactive}).withExec(p.Exec).withSupervision(p.SupervisionInstructions)))
 	case "assistant.memory":
@@ -2712,12 +2719,13 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			ID            string           `json:"id"`
 			CreatedAt     time.Time        `json:"created_at"`
 			WaitUntilIdle bool             `json:"wait_until_idle"`
+			AllowNative   bool             `json:"allow_native_question"`
 			Resolution    proto.Resolution `json:"resolution"`
 		}
 		if err := json.Unmarshal(params, &a); err != nil {
 			return nil, err
 		}
-		return ok(n.codexAnswerAtMode(ctx, p.SessionID, a.ID, a.CreatedAt, a.Resolution, a.WaitUntilIdle))
+		return ok(n.codexAnswerAtDelivery(ctx, p.SessionID, a.ID, a.CreatedAt, a.Resolution, a.WaitUntilIdle, a.AllowNative))
 	case "assistant.permissions.reset":
 		restart, err := n.resetAssistantPermissions(ctx, p.SessionID)
 		return map[string]any{"ok": err == nil, "restart_required": restart}, err

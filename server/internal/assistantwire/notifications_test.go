@@ -52,6 +52,28 @@ func TestNotificationEnumsValid(t *testing.T) {
 	if PushDeliveryOutcome("future_outcome").Valid() || PushDeliveryOutcome("").Valid() {
 		t.Fatal("unknown or empty push delivery outcome must not be valid")
 	}
+
+	for _, gc := range []PushGateClass{
+		PushGateDecision, PushGateSubscribed, PushGateUrgent, PushGateSilent,
+	} {
+		if !gc.Valid() {
+			t.Fatalf("known push gate class %q must be valid", gc)
+		}
+	}
+	if PushGateClass("future_class").Valid() || PushGateClass("").Valid() {
+		t.Fatal("unknown or empty push gate class must not be valid")
+	}
+
+	for _, status := range []PushFallbackStatus{
+		PushFallbackSent, PushFallbackFailed, PushFallbackNotConfigured,
+	} {
+		if !status.Valid() {
+			t.Fatalf("known push fallback status %q must be valid", status)
+		}
+	}
+	if PushFallbackStatus("future_fallback").Valid() || PushFallbackStatus("").Valid() {
+		t.Fatal("unknown or empty push fallback status must not be valid")
+	}
 }
 
 func TestNotificationAckAndEventJSON(t *testing.T) {

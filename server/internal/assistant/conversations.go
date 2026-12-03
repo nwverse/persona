@@ -102,25 +102,33 @@ func (s *Service) archivedLocked(ctx context.Context) bool {
 	return true
 }
 
-// archivedSet is the archived conversations' machines by id; false while the set could not be read.
-func (s *Service) archivedSet() (map[string]string, bool) {
+// archiveSnapshot returns a read-only snapshot. Archive writers replace the map under prefs.change.
+func (s *Service) archiveSnapshot(ctx context.Context) (map[string]*convArchived, error) {
 	b := &s.archived
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !s.archivedLocked(context.Background()) {
+	if !s.archivedLocked(ctx) {
+		return nil, errors.New("archived conversations could not be read")
+	}
+	return b.m, nil
+}
+
+// archivedSet is the archived conversations' machines by id; false while the set could not be read.
+func (s *Service) archivedSet() (map[string]string, bool) {
+	rows, err := s.archiveSnapshot(context.Background())
+	if err != nil {
 		return nil, false
 	}
-	out := make(map[string]string, len(b.m))
-	for id, a := range b.m {
+	out := make(map[string]string, len(rows))
+	for id, a := range rows {
 		out[id] = a.MachineID
 	}
 	return out, true
 }
 
 func (s *Service) isArchived(id string) bool {
-	set, _ := s.archivedSet()
-	_, ok := set[id]
-	return ok
+	rows, _ := s.archiveSnapshot(context.Background())
+	return rows[id] != nil
 }
 
 var errArchiveMain = i18n.Err("assistant-conversations.archive_main")
@@ -133,49 +141,82 @@ func (s *Service) setArchived(ctx context.Context, machine, id string, on bool, 
 	if err := s.conversationAvailable(ctx, machine, id); err != nil {
 		return false, err
 	}
+	// Preserve the main chat protection even if a fresh settings read fails.
 	if on && s.settings(ctx).Main == id {
 		return false, errArchiveMain
 	}
-	if on && s.isBackground(ctx, id) {
-		return false, errArchiveBackground
-	}
-	st := s.store()
-	if st == nil {
-		return false, errors.New("no database")
-	}
-	b := &s.archived
-	b.mu.Lock()
-	if !s.archivedLocked(ctx) {
-		b.mu.Unlock()
-		return false, errors.New("archived conversations could not be read")
-	}
-	_, was := b.m[id]
-	if was == on {
-		b.mu.Unlock()
-		return false, nil
-	}
-	if on {
-		b.m[id] = &convArchived{MachineID: machine, At: time.Now().UTC(), By: by}
-	} else {
-		delete(b.m, id)
-	}
-	err := st.PutSetting(ctx, archivedKey, b.m)
-	if err != nil { // keep memory as the database has it
-		if on {
-			delete(b.m, id)
-		} else {
-			b.m[id] = &convArchived{MachineID: machine, At: time.Now().UTC(), By: by}
+	var changed, ended bool
+	var before []string
+	var next map[string]*convArchived
+	_, err := s.updateSettingsSave(ctx, func(v *Settings) error {
+		if on && v.Main == id {
+			return errArchiveMain
 		}
-	}
-	b.mu.Unlock()
+		if on && v.BackgroundSupervisor == id {
+			return errArchiveBackground
+		}
+		rows, err := s.archiveSnapshot(ctx)
+		if err != nil {
+			return err
+		}
+		_, was := rows[id]
+		changed = was != on
+		next = rows
+		if changed {
+			next = maps.Clone(rows)
+			if on {
+				next[id] = &convArchived{MachineID: machine, At: time.Now().UTC(), By: by}
+			} else {
+				delete(next, id)
+			}
+		}
+		// An old archive restored for the first time must also come back unpinned.
+		ended = (on || was) && slices.Contains(v.Leaders, id)
+		if ended {
+			d, _, loaded := s.directionSnapshot(ctx, id)
+			if !loaded || d.Outside != nil {
+				return errDirectionUnavailable
+			}
+			before = v.Leaders
+			v.Leaders = slices.DeleteFunc(slices.Clone(before), func(l string) bool { return l == id })
+		}
+		return nil
+	}, func(ctx context.Context, st Store, v Settings) error {
+		if ended {
+			batch, ok := st.(interface {
+				PutSettings(context.Context, map[string]any) error
+			})
+			if !ok {
+				return errors.New("archiving a direction needs atomic settings storage")
+			}
+			s.directionRolesChanged(ctx, before, v.Leaders)
+			if err := batch.PutSettings(ctx, map[string]any{settingsKey: v, archivedKey: next}); err != nil {
+				return err
+			}
+		} else if changed {
+			if err := st.PutSetting(ctx, archivedKey, next); err != nil {
+				return err
+			}
+		}
+		s.archived.mu.Lock()
+		s.archived.m = next
+		s.archived.mu.Unlock()
+		return nil
+	})
 	if err != nil {
 		return false, err
 	}
-	if on {
-		s.afterConversationArchived(ctx, machine, id)
+	if ended {
+		s.finishEndedDirection(context.WithoutCancel(ctx), id)
+		s.settingsChanged(ctx)
 	}
-	s.publish(ctx) // the apps get the list with the flag now
-	return true, nil
+	if changed {
+		if on {
+			s.afterConversationArchived(ctx, machine, id)
+		}
+		s.publish(ctx)
+	}
+	return changed, nil
 }
 
 func (s *Service) afterConversationArchived(ctx context.Context, machine, id string) {
@@ -1054,7 +1095,7 @@ func (s *Service) queuedRelays() (map[string][]string, bool) {
 			if msg.Internal {
 				continue
 			}
-			if msg.standalonePermission() || msg.Tool == noticeTool || msg.Tool == askAnswerTool || msg.Tool == spawnNoticeTool || msg.Tool == taskEndTool || msg.Tool == prFollowupTool || msg.Tool == relayRefusedTool { // a quiet task's notice (quiet.go), a question's answer (ask_todo.go): its title is enough
+			if msg.standalonePermission() || msg.Tool == noticeTool || msg.Tool == askAnswerTool || msg.Tool == spawnNoticeTool || msg.Tool == taskEndTool || msg.Tool == prFollowupTool || msg.Tool == relayRefusedTool || msg.Tool == pushDeliveryFailedTool { // a quiet task's notice (quiet.go), a question's answer (ask_todo.go): its title is enough
 				out[id] = append(out[id], msg.FromTitle+"的通知")
 				continue
 			}
@@ -1097,7 +1138,7 @@ func (msg relayMsg) source() *proto.MessageSource {
 		return &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: msg.From, Title: msg.FromTitle}
 	case superviseTool:
 		return &proto.MessageSource{Kind: proto.SourceSupervision}
-	case prFollowupTool, taskEndTool, relayRefusedTool, spawnNoticeTool, chatReplyTool, cardAgentPermission:
+	case prFollowupTool, taskEndTool, relayRefusedTool, pushDeliveryFailedTool, spawnNoticeTool, chatReplyTool, cardAgentPermission:
 		return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Persona"}
 	case extensionEventTool:
 		return &proto.MessageSource{Kind: proto.SourceExtension, Title: msg.FromTitle}
@@ -1210,7 +1251,16 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	// Background, scheduled, supervision, and extension-event turns do not originate from a user's device;
 	// clear any previous human turn's origin device so it never leaks into this turn's connector calls.
 	s.clearConversationOriginDevice(to)
+	rollbackFollowup := func() {}
+	if msg.Tool == pushDeliveryFailedTool {
+		rollbackFollowup = s.deliveryFollowupTurnSent(to)
+	} else {
+		s.clearDeliveryFollowupTurn(to)
+	}
 	if err := s.call(ctx, machine, DeviceAssistantSend, params, &res); err != nil {
+		if !relayInDoubt(err) {
+			rollbackFollowup()
+		}
 		if msg.Tool == superviseTool && !relayInDoubt(err) { // in doubt, drainRelays lets go once it knows it did not go in
 			s.releasePushes(ctx, to)
 		}
@@ -1230,7 +1280,7 @@ func relayDeliveryText(msg relayMsg) string {
 		return msg.ApprovalResultMarker + "\n" + msg.Text
 	}
 	if msg.CardRetried || msg.standalonePermission() || msg.Tool == noticeTool || msg.Tool == superviseTool || msg.Tool == askAnswerTool || msg.Tool == spawnNoticeTool || msg.Tool == taskEndTool || msg.Tool == prFollowupTool ||
-		msg.Tool == chatReplyTool || msg.Tool == relayRefusedTool || msg.Tool == extensionEventTool {
+		msg.Tool == chatReplyTool || msg.Tool == relayRefusedTool || msg.Tool == pushDeliveryFailedTool || msg.Tool == extensionEventTool {
 		return msg.Text
 	}
 	return relayText(msg)
@@ -1264,7 +1314,7 @@ func (s *Service) relayDelivered(ctx context.Context, to string, msg relayMsg) {
 		}
 		return
 	}
-	if msg.Tool == taskEndTool || msg.Tool == prFollowupTool || msg.Tool == relayRefusedTool {
+	if msg.Tool == taskEndTool || msg.Tool == prFollowupTool || msg.Tool == relayRefusedTool || msg.Tool == pushDeliveryFailedTool {
 		return // a record for the conversation that planned the task (or a closed task's PR follow-up): no hop of any chain, no push of its own
 	}
 	if msg.Tool == chatReplyTool {

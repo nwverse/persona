@@ -112,6 +112,8 @@ func (s *Service) tool(ctx context.Context, call ToolCall) proto.ToolResult {
 		return s.toolPersonaSettings(ctx, call, args) // settings_tool.go
 	case externalSourcesReadTool, externalSourcesWriteTool:
 		return s.toolExternalSources(ctx, call, args)
+	case watchSourceTool:
+		return s.toolWatchSource(ctx, call, args)
 	case "task_plan", "agent_start", "conversation_new":
 		// The optional dispatch policy is checked first: it can refuse a model's call where the task-agent refusal
 		// below still lets a scheduled conversation through. The hub's own starts (an inbox hand-off) come through
@@ -327,36 +329,47 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		// Asked for explicitly: every device, the Feishu bot too, and no separate push when this turn ends. pushResult holds
 		// it to its track's push_cap (track_attention.go), and the track tells immersive mode where it is from.
+		decision := s.classifyNotifyAlert(ctx, machine, self, a.PushLevel, a.OwnerQuote, cardNotifyUser, time.Now())
 		notifID := "ntf_" + randomHex(8)
-		res, err := s.pushResult(withCard(ctx, cardNotifyUser), Notification{ID: notifID, Subtitle: "Persona", DeviceID: machine, SessionID: self, Title: a.Title, Body: a.Body,
-			Asked: true, Level: a.PushLevel, RelatedKey: clip(strings.TrimSpace(a.RelatedKey), 200), Track: space})
+		suppressWake := s.inDeliveryFollowupTurn(self)
+		res, err := s.pushResult(withCard(ctx, decision.CardSource), Notification{ID: notifID, Subtitle: "Persona", DeviceID: machine, SessionID: self, Title: a.Title, Body: a.Body,
+			Asked: true, Level: a.PushLevel, RelatedKey: clip(strings.TrimSpace(a.RelatedKey), 200), Track: space, GateClass: decision.GateClass})
 		if err != nil {
 			return "", err
 		}
-		// The Feishu bot and the channels with pushes on (channels_copies.go), unless the hub's low-distraction mode held
-		// the notice for the briefing (a P1 one, or a repeat of a related key within 12 hours): a copy there would
-		// interrupt where the phone does not, as a conclusion's card would (push_quiet.go). A held notice marks no
-		// channel pushed, so a turn-end mirror goes as it would without it (#8268).
+		if res.Held && res.Reason == assistantwire.PushHeldDecisionGate && decision.HeldReason != "" {
+			res.Reason = decision.HeldReason
+		}
+		if !res.Held && decision.ConsumeQuoteKey != "" {
+			s.consumeOwnerNotifyQuote(ctx, decision.ConsumeQuoteKey, time.Now())
+		}
+		// The Feishu bot and the channels with pushes on (channels_copies.go), unless the hub's low-distraction mode or
+		// default decision-rights gate held the notice off the phone: a copy there would interrupt where the phone does
+		// not, as a conclusion's card would (push_quiet.go). A held notice marks no channel pushed, so a turn-end mirror
+		// goes as it would without it (#8268).
 		var copies *copyReport
 		if res.Held {
-			s.logf("assistant: notify_user held by low-distraction mode (%s): no copy to the chat channels", res.Reason)
+			s.logf("assistant: notify_user held (%s): no copy to the chat channels", res.Reason)
 		} else {
-			copies = s.channelsCopied(machine, self, a.Title, a.Body)
+			copies = s.channelsCopiedFor(notifID, machine, self, a.Title, a.Body)
 		}
+		copied := copies.wait(notifyCopyWait)
 		s.recordNotify(ctx, machine, self, notifyMissed(res)) // an interruption when a device took it (north_star.go)
 		s.recordNotification(ctx, notificationEntry{
-			id:         notifID,
-			kind:       assistantwire.NotificationKindNotifyUser,
-			source:     cardNotifyUser,
-			title:      a.Title,
-			body:       a.Body,
-			machineID:  machine,
-			sessionID:  self,
-			space:      space,
-			held:       res.Held,
-			heldReason: res.Reason,
+			id:                   notifID,
+			pushLevel:            a.PushLevel,
+			kind:                 assistantwire.NotificationKindNotifyUser,
+			source:               decision.CardSource,
+			title:                a.Title,
+			body:                 a.Body,
+			machineID:            machine,
+			sessionID:            self,
+			space:                space,
+			held:                 res.Held,
+			heldReason:           res.Reason,
+			deliverySuppressWake: suppressWake,
 		})
-		return notifyAnswerText(s.lang(ctx), res, copies.wait(notifyCopyWait)), nil
+		return notifyAnswerText(s.lang(ctx), res, copied), nil
 	case "urgent_call":
 		return s.toolUrgentCall(ctx, machine, self, args) // urgent_call_tool.go
 	case "conversations_list":
@@ -1972,7 +1985,11 @@ func (s *Service) Action(ctx context.Context, a Action) (ActionResult, error) {
 
 // machineByName is the machine by its id, else by its name or ssh alias (any case).
 func (s *Service) machineByName(ctx context.Context, id string) (Device, bool) {
-	devices := s.devices(ctx)
+	return machineNamed(s.devices(ctx), id)
+}
+
+// machineNamed is machineByName in a machine list already read.
+func machineNamed(devices []Device, id string) (Device, bool) {
 	for _, m := range devices {
 		if m.ID == id {
 			return m, true
@@ -2531,6 +2548,7 @@ type notifyUserArgs struct {
 	Body       string `json:"body"`
 	PushLevel  string `json:"push_level"`
 	RelatedKey string `json:"related_key"`
+	OwnerQuote string `json:"owner_quote"`
 }
 
 // parseNotifyUserArgs reads and checks a notify_user call. An empty level is passed through, not normalised to P1: with
