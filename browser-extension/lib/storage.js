@@ -8,7 +8,12 @@ export const STORAGE_KEYS = Object.freeze({
   deviceId: "persona.deviceId",
   unrevokedDeviceId: "persona.unrevokedDeviceId",
   showSelectionButton: "persona.showSelectionButton",
+  pendingPairing: "persona.pendingPairing",
+  urlRulesMode: "persona.urlRulesMode",
+  urlRulesList: "persona.urlRulesList",
 });
+
+export const URL_RULES_MODES = Object.freeze({ blacklist: "blacklist", whitelist: "whitelist" });
 
 function defaultArea() {
   if (typeof chrome !== "undefined" && chrome.storage?.local) {
@@ -27,6 +32,8 @@ export async function readState(area = defaultArea()) {
     deviceId: typeof raw[STORAGE_KEYS.deviceId] === "string" ? raw[STORAGE_KEYS.deviceId] : "",
     unrevokedDeviceId: typeof raw[STORAGE_KEYS.unrevokedDeviceId] === "string" ? raw[STORAGE_KEYS.unrevokedDeviceId] : "",
     showSelectionButton: raw[STORAGE_KEYS.showSelectionButton] !== false,
+    urlRulesMode: raw[STORAGE_KEYS.urlRulesMode] === URL_RULES_MODES.whitelist ? URL_RULES_MODES.whitelist : URL_RULES_MODES.blacklist,
+    urlRules: typeof raw[STORAGE_KEYS.urlRulesList] === "string" ? raw[STORAGE_KEYS.urlRulesList] : "",
   };
 }
 
@@ -41,11 +48,11 @@ export async function savePairing({ hubUrl, hubName = "", token, deviceId }, are
     [STORAGE_KEYS.token]: token,
     [STORAGE_KEYS.deviceId]: deviceId,
   });
-  await area.remove([STORAGE_KEYS.unrevokedDeviceId]);
+  await area.remove([STORAGE_KEYS.unrevokedDeviceId, STORAGE_KEYS.pendingPairing]);
 }
 
 export async function clearPairing({ unrevokedDeviceId = "" } = {}, area = defaultArea()) {
-  await area.remove([STORAGE_KEYS.token, STORAGE_KEYS.deviceId]);
+  await area.remove([STORAGE_KEYS.token, STORAGE_KEYS.deviceId, STORAGE_KEYS.pendingPairing]);
   if (unrevokedDeviceId) {
     await area.set({ [STORAGE_KEYS.unrevokedDeviceId]: unrevokedDeviceId });
   } else {
@@ -53,6 +60,56 @@ export async function clearPairing({ unrevokedDeviceId = "" } = {}, area = defau
   }
 }
 
+export async function savePendingPairing(
+  { hubUrl, hubName = "", id, secret, qr = null, expiresAt = "" },
+  area = defaultArea(),
+) {
+  await area.set({
+    [STORAGE_KEYS.pendingPairing]: { hubUrl, hubName, id, secret, qr, expiresAt },
+  });
+}
+
+export async function readPendingPairing(area = defaultArea(), nowMs = Date.now()) {
+  const raw = await area.get([STORAGE_KEYS.pendingPairing]);
+  const pending = raw[STORAGE_KEYS.pendingPairing];
+  if (!pending || typeof pending !== "object") return null;
+  if (typeof pending.hubUrl !== "string" || !pending.hubUrl || typeof pending.id !== "string" || !pending.id || typeof pending.secret !== "string" || !pending.secret) {
+    return null;
+  }
+  if (typeof pending.expiresAt === "string" && pending.expiresAt) {
+    const exp = Date.parse(pending.expiresAt);
+    if (Number.isFinite(exp) && nowMs >= exp) {
+      await clearPendingPairing(area);
+      return null;
+    }
+  }
+  return {
+    hubUrl: pending.hubUrl,
+    hubName: typeof pending.hubName === "string" ? pending.hubName : "",
+    id: pending.id,
+    secret: pending.secret,
+    qr: pending.qr && Array.isArray(pending.qr.rows) ? pending.qr : null,
+    expiresAt: typeof pending.expiresAt === "string" ? pending.expiresAt : "",
+  };
+}
+
+export async function clearPendingPairing(area = defaultArea()) {
+  await area.remove([STORAGE_KEYS.pendingPairing]);
+}
+
 export async function saveShowSelectionButton(enabled, area = defaultArea()) {
   await area.set({ [STORAGE_KEYS.showSelectionButton]: Boolean(enabled) });
+}
+
+export async function saveUrlRules({ mode, rulesText }, area = defaultArea()) {
+  const patch = {};
+  if (mode !== undefined) {
+    patch[STORAGE_KEYS.urlRulesMode] = mode === URL_RULES_MODES.whitelist
+      ? URL_RULES_MODES.whitelist
+      : URL_RULES_MODES.blacklist;
+  }
+  if (rulesText !== undefined) {
+    patch[STORAGE_KEYS.urlRulesList] = String(rulesText ?? "");
+  }
+  await area.set(patch);
 }

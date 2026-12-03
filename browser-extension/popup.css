@@ -259,6 +259,14 @@ body {
   color: #ffffff;
 }
 
+.btn-full {
+  width: 100%;
+}
+
+#view-qr .btn-full {
+  margin-bottom: 8px;
+}
+
 .hub-summary {
   padding: 10px;
   border-radius: 10px;
@@ -308,6 +316,50 @@ body {
   height: 18px;
   accent-color: var(--accent);
   flex-shrink: 0;
+}
+
+.url-rules {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.url-rules-select {
+  height: 34px;
+  cursor: pointer;
+}
+
+.url-rules-text-label {
+  margin-top: 4px;
+}
+
+.url-rules-textarea {
+  height: auto;
+  min-height: 76px;
+  padding: 8px 10px;
+  line-height: 1.5;
+  resize: vertical;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11.5px;
+}
+
+.url-rules-hint {
+  margin: 0;
+  line-height: 1.5;
+}
+
+.url-rules-saved {
+  margin: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #15803d;
+}
+
+@media (prefers-color-scheme: dark) {
+  .url-rules-saved {
+    color: #4ade80;
+  }
 }
 
 .confirm-box {

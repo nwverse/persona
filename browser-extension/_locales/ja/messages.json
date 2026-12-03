@@ -73,6 +73,12 @@
   "popupConnectButton": {
     "message": "QRコードで接続"
   },
+  "popupWebAuthButton": {
+    "message": "ログイン済みの Persona Web で承認"
+  },
+  "popupWebAuthWaiting": {
+    "message": "Persona Web タブで「承認する」をクリックし、表示された2桁の数字を入力してください。"
+  },
   "popupConnecting": {
     "message": "接続中…"
   },
@@ -83,10 +89,10 @@
     "message": "スマホのPersonaで「設定 › デバイス › ブラウザのサインインコードをスキャン」を開きます。"
   },
   "popupQrScanned": {
-    "message": "スキャン済み — スマホで「許可」をタップしてください。"
+    "message": "読み取り済み — 続行するには承認してください。"
   },
   "popupQrNumberLabel": {
-    "message": "スマホに表示された2桁の数字を入力"
+    "message": "Persona Web またはスマホに表示された2桁の数字を入力"
   },
   "popupQrConfirm": {
     "message": "確認"
@@ -117,6 +123,24 @@
   },
   "popupToggleSelectionHint": {
     "message": "オフにしても右クリックメニューからいつでも送信できます。"
+  },
+  "popupUrlRulesModeLabel": {
+    "message": "「Persona に質問」ボタンの表示範囲"
+  },
+  "popupUrlRulesModeBlacklist": {
+    "message": "ブロックしたサイト以外のすべてのページ"
+  },
+  "popupUrlRulesModeWhitelist": {
+    "message": "許可したサイトでのみ表示"
+  },
+  "popupUrlRulesListLabel": {
+    "message": "1 行につき 1 件のドメインまたはワイルドカード"
+  },
+  "popupUrlRulesHint": {
+    "message": "例: example.com、*.example.com/*、https://news.site.org/article/*。連携中の Persona アドレスは常にブロックされます。Persona Web には独自の選択コメントがあり、2 つの吹き出しが重なるのを防ぐためです。"
+  },
+  "popupUrlRulesSaved": {
+    "message": "保存しました"
   },
   "popupOpenPersona": {
     "message": "Personaを開く"

@@ -2,10 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   clearPairing,
+  clearPendingPairing,
+  readPendingPairing,
   readState,
   saveHubUrl,
   savePairing,
+  savePendingPairing,
   saveShowSelectionButton,
+  saveUrlRules,
 } from "../lib/storage.js";
 
 function memoryArea() {
@@ -36,6 +40,8 @@ test("storage defaults, pairing persistence, unrevoked tracking, and toggle pref
     deviceId: "",
     unrevokedDeviceId: "",
     showSelectionButton: true,
+    urlRulesMode: "blacklist",
+    urlRules: "",
   });
 
   await saveHubUrl("https://hub.example.com", area);
@@ -64,4 +70,64 @@ test("storage defaults, pairing persistence, unrevoked tracking, and toggle pref
   state = await readState(area);
   assert.equal(state.unrevokedDeviceId, "");
   assert.equal(state.token, "tok2");
+});
+
+test("pending pairing persistence, expiration cleanup, and clearing on completion", async () => {
+  const area = memoryArea();
+  assert.equal(await readPendingPairing(area), null);
+
+  await savePendingPairing(
+    {
+      hubUrl: "https://hub.example.com",
+      hubName: "Home",
+      id: "req-1",
+      secret: "sec-1",
+      qr: { size: 2, rows: ["10", "01"] },
+      expiresAt: "2026-12-03T18:00:00.000Z",
+    },
+    area,
+  );
+
+  const active = await readPendingPairing(area, Date.parse("2026-12-03T17:58:00.000Z"));
+  assert.deepEqual(active, {
+    hubUrl: "https://hub.example.com",
+    hubName: "Home",
+    id: "req-1",
+    secret: "sec-1",
+    qr: { size: 2, rows: ["10", "01"] },
+    expiresAt: "2026-12-03T18:00:00.000Z",
+  });
+
+  // Expired challenge is automatically cleared and ignored.
+  assert.equal(await readPendingPairing(area, Date.parse("2026-12-03T18:00:01.000Z")), null);
+  assert.equal(await readPendingPairing(area, Date.parse("2026-12-03T17:58:00.000Z")), null);
+
+  await savePendingPairing({ hubUrl: "https://hub.example.com", id: "req-2", secret: "sec-2" }, area);
+  assert.equal((await readPendingPairing(area))?.id, "req-2");
+  await clearPendingPairing(area);
+  assert.equal(await readPendingPairing(area), null);
+
+  await savePendingPairing({ hubUrl: "https://hub.example.com", id: "req-3", secret: "sec-3" }, area);
+  await savePairing({ hubUrl: "https://hub.example.com", hubName: "Home", token: "tok3", deviceId: "dev3" }, area);
+  assert.equal(await readPendingPairing(area), null);
+});
+
+test("url rules default to blacklist and persist mode plus raw rule text", async () => {
+  const area = memoryArea();
+  assert.equal((await readState(area)).urlRulesMode, "blacklist");
+  assert.equal((await readState(area)).urlRules, "");
+
+  await saveUrlRules({ mode: "whitelist", rulesText: "docs.example.com/*\n*.allowed.org" }, area);
+  let state = await readState(area);
+  assert.equal(state.urlRulesMode, "whitelist");
+  assert.equal(state.urlRules, "docs.example.com/*\n*.allowed.org");
+
+  // Partial updates and invalid mode fall back to blacklist.
+  await saveUrlRules({ rulesText: "only-rules.example" }, area);
+  state = await readState(area);
+  assert.equal(state.urlRulesMode, "whitelist");
+  assert.equal(state.urlRules, "only-rules.example");
+
+  await saveUrlRules({ mode: "sideways" }, area);
+  assert.equal((await readState(area)).urlRulesMode, "blacklist");
 });

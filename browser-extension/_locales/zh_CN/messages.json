@@ -73,6 +73,12 @@
   "popupConnectButton": {
     "message": "扫码连接"
   },
+  "popupWebAuthButton": {
+    "message": "用已登录的 Persona 网页授权"
+  },
+  "popupWebAuthWaiting": {
+    "message": "请在打开的 Persona 网页中点击「授权」，再输入网页显示的 2 位数字。"
+  },
   "popupConnecting": {
     "message": "连接中…"
   },
@@ -83,10 +89,10 @@
     "message": "在手机上打开 Persona，前往「设置 › 设备 › 扫描浏览器登录码」。"
   },
   "popupQrScanned": {
-    "message": "已扫码 — 请在手机上点击「允许」继续。"
+    "message": "已读取请求 — 请允许授权以继续。"
   },
   "popupQrNumberLabel": {
-    "message": "输入手机上显示的 2 位数字"
+    "message": "输入 Persona 网页或手机上显示的 2 位数字"
   },
   "popupQrConfirm": {
     "message": "确认"
@@ -117,6 +123,24 @@
   },
   "popupToggleSelectionHint": {
     "message": "关闭后仍可通过选中文字后右键菜单发送到 Persona。"
+  },
+  "popupUrlRulesModeLabel": {
+    "message": "「询问 Persona」按钮的显示范围"
+  },
+  "popupUrlRulesModeBlacklist": {
+    "message": "除屏蔽网站外，所有网页都显示"
+  },
+  "popupUrlRulesModeWhitelist": {
+    "message": "仅在允许的网站上显示"
+  },
+  "popupUrlRulesListLabel": {
+    "message": "每行一条域名或通配符规则"
+  },
+  "popupUrlRulesHint": {
+    "message": "示例：example.com、*.example.com/*、https://news.site.org/article/*。你已连接的 Persona 地址始终默认屏蔽，因为 Persona 网页本身已提供划词评论，避免两个气泡重叠。"
+  },
+  "popupUrlRulesSaved": {
+    "message": "已保存"
   },
   "popupOpenPersona": {
     "message": "打开 Persona"

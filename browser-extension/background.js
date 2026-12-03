@@ -123,11 +123,21 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         sendResponse({
           connected: Boolean(state.hubUrl && state.token),
           hubName: state.hubName,
+          hubUrl: state.hubUrl,
           showSelectionButton: state.showSelectionButton,
+          urlRulesMode: state.urlRulesMode,
+          urlRules: state.urlRules,
         });
       })
       .catch(() => {
-        sendResponse({ connected: false, hubName: "", showSelectionButton: true });
+        sendResponse({
+          connected: false,
+          hubName: "",
+          hubUrl: "",
+          showSelectionButton: true,
+          urlRulesMode: "blacklist",
+          urlRules: "",
+        });
       });
     return true;
   }

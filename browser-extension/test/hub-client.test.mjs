@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  buildAuthorizeBrowserUrl,
   checkHubHealth,
   confirmBrowserLogin,
   HubRequestError,
@@ -197,4 +198,13 @@ test("revokeDeviceCredential treats 200, 401, 404 as revoked and surfaces 500/ne
   });
   assert.equal(failed.ok, false);
   assert.match(failed.error, /offline/);
+});
+
+test("buildAuthorizeBrowserUrl formats fragment route with only the public request id", () => {
+  assert.equal(
+    buildAuthorizeBrowserUrl("https://hub.example.com/", "req/a+b"),
+    "https://hub.example.com/#/authorize-browser?request=req%2Fa%2Bb",
+  );
+  assert.equal(buildAuthorizeBrowserUrl("ftp://invalid", "req-1"), "");
+  assert.equal(buildAuthorizeBrowserUrl("https://hub.example.com", " "), "");
 });

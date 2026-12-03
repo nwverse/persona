@@ -102,6 +102,14 @@ export async function startBrowserLogin(hubUrl, { name = "Persona Browser Extens
   });
 }
 
+/** Builds the Persona Web authorization URL carrying only the public request id (never the extension secret). */
+export function buildAuthorizeBrowserUrl(hubUrl, requestId) {
+  const base = normalizeHubUrl(hubUrl);
+  const id = String(requestId ?? "").trim();
+  if (!base || !id) return "";
+  return `${base}/#/authorize-browser?request=${encodeURIComponent(id)}`;
+}
+
 export async function pollBrowserLogin(hubUrl, { id, secret }, { fetchFn = fetch, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
   const base = normalizeHubUrl(hubUrl);
   return fetchJson(`${base}/api/v1/auth/browser-login/poll`, {

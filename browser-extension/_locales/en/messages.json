@@ -73,6 +73,12 @@
   "popupConnectButton": {
     "message": "Connect with QR code"
   },
+  "popupWebAuthButton": {
+    "message": "Authorize in Persona Web"
+  },
+  "popupWebAuthWaiting": {
+    "message": "Approve the request in Persona Web, then enter the 2-digit number shown there."
+  },
   "popupConnecting": {
     "message": "Connecting…"
   },
@@ -83,10 +89,10 @@
     "message": "Open Persona on your phone, go to Settings › Devices › Scan browser sign-in code."
   },
   "popupQrScanned": {
-    "message": "Scanned — tap Allow on your phone to continue."
+    "message": "Scanned — allow it to continue."
   },
   "popupQrNumberLabel": {
-    "message": "Enter the 2-digit number shown on your phone"
+    "message": "Enter the 2-digit number shown in Persona Web or on your phone"
   },
   "popupQrConfirm": {
     "message": "Confirm"
@@ -117,6 +123,24 @@
   },
   "popupToggleSelectionHint": {
     "message": "You can always right-click selected text to comment to Persona."
+  },
+  "popupUrlRulesModeLabel": {
+    "message": "Show the Ask Persona button"
+  },
+  "popupUrlRulesModeBlacklist": {
+    "message": "Everywhere except blocked sites"
+  },
+  "popupUrlRulesModeWhitelist": {
+    "message": "Only on allowed sites"
+  },
+  "popupUrlRulesListLabel": {
+    "message": "One domain or wildcard rule per line"
+  },
+  "popupUrlRulesHint": {
+    "message": "Examples: example.com, *.example.com/*, https://news.site.org/article/*. Your connected Persona address is always blocked because Persona Web already shows its own selection comments there."
+  },
+  "popupUrlRulesSaved": {
+    "message": "Saved"
   },
   "popupOpenPersona": {
     "message": "Open Persona"

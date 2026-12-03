@@ -1,4 +1,5 @@
 import {
+  buildAuthorizeBrowserUrl,
   checkHubHealth,
   confirmBrowserLogin,
   HubRequestError,
@@ -10,10 +11,14 @@ import {
 import { renderQrSvg } from "./lib/qr-render.js";
 import {
   clearPairing,
+  clearPendingPairing,
+  readPendingPairing,
   readState,
   saveHubUrl,
   savePairing,
+  savePendingPairing,
   saveShowSelectionButton,
+  saveUrlRules,
 } from "./lib/storage.js";
 
 function msg(key, substitutions) {
@@ -41,6 +46,7 @@ const connectedBadge = document.getElementById("connected-badge");
 const connectForm = document.getElementById("connect-form");
 const hubUrlInput = document.getElementById("hub-url-input");
 const setupError = document.getElementById("setup-error");
+const webAuthSetupBtn = document.getElementById("web-auth-setup-btn");
 const connectBtn = document.getElementById("connect-btn");
 
 const qrBox = document.getElementById("qr-box");
@@ -49,12 +55,16 @@ const confirmNumber = document.getElementById("confirm-number");
 const confirmBtn = document.getElementById("confirm-btn");
 const qrStatus = document.getElementById("qr-status");
 const qrError = document.getElementById("qr-error");
+const qrWebAuthBtn = document.getElementById("qr-web-auth-btn");
 const qrBackBtn = document.getElementById("qr-back-btn");
 const qrRefreshBtn = document.getElementById("qr-refresh-btn");
 
 const hubNameEl = document.getElementById("hub-name");
 const hubUrlDisplay = document.getElementById("hub-url-display");
 const toggleSelectionBtn = document.getElementById("toggle-selection-btn");
+const urlRulesMode = document.getElementById("url-rules-mode");
+const urlRulesList = document.getElementById("url-rules-list");
+const urlRulesSaved = document.getElementById("url-rules-saved");
 const openPersonaBtn = document.getElementById("open-persona-btn");
 const signOutBtn = document.getElementById("signout-btn");
 const connectedActions = document.getElementById("connected-actions");
@@ -92,16 +102,44 @@ function showQrError(text) {
   qrError.hidden = !text;
 }
 
+function setSetupBusy(busy, mode = "qr") {
+  connectBtn.disabled = busy;
+  webAuthSetupBtn.disabled = busy;
+  connectBtn.textContent = busy && mode === "qr" ? msg("popupConnecting") : msg("popupConnectButton");
+  webAuthSetupBtn.textContent = busy && mode === "web" ? msg("popupConnecting") : msg("popupWebAuthButton");
+}
+
 function renderConnected(current) {
   stopPolling();
   state = current;
   hubNameEl.textContent = current.hubName || current.hubUrl;
   hubUrlDisplay.textContent = current.hubUrl;
   toggleSelectionBtn.checked = current.showSelectionButton;
+  urlRulesMode.value = current.urlRulesMode === "whitelist" ? "whitelist" : "blacklist";
+  if (document.activeElement !== urlRulesList) {
+    urlRulesList.value = current.urlRules || "";
+  }
   forceLocalSignOut = false;
   signOutConfirm.hidden = true;
   connectedActions.hidden = false;
   showView("connected");
+}
+
+function prefillFromActivePersonaTab(current) {
+  if (current.hubUrl || typeof chrome === "undefined" || !chrome.tabs?.query) return;
+  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+    if (chrome.runtime?.lastError || hubUrlInput.value.trim()) return;
+    const tab = tabs?.[0];
+    if (!tab?.url || !/Persona/i.test(tab.title || "")) return;
+    try {
+      const u = new URL(tab.url);
+      if (u.protocol === "http:" || u.protocol === "https:") {
+        hubUrlInput.value = u.origin;
+      }
+    } catch {
+      // ignore invalid active tab URLs
+    }
+  });
 }
 
 function renderSetup(current) {
@@ -109,9 +147,36 @@ function renderSetup(current) {
   state = current;
   hubUrlInput.value = current.hubUrl || "";
   showSetupError("");
-  connectBtn.disabled = false;
-  connectBtn.textContent = msg("popupConnectButton");
+  setSetupBusy(false);
   showView("setup");
+  prefillFromActivePersonaTab(current);
+}
+
+function renderChallengeView(challenge, { statusText = msg("popupQrHint") } = {}) {
+  const rows = challenge?.qr?.rows || [];
+  if (rows.length > 0) {
+    qrBox.innerHTML = renderQrSvg(rows, {
+      size: 184,
+      label: msg("popupQrTitle"),
+    });
+    qrBox.hidden = false;
+  } else {
+    qrBox.hidden = true;
+  }
+  confirmForm.hidden = true;
+  confirmNumber.value = "";
+  confirmBtn.disabled = true;
+  confirmBtn.textContent = msg("popupQrConfirm");
+  qrWebAuthBtn.hidden = false;
+  qrStatus.textContent = statusText;
+  showQrError("");
+  showView("qr");
+}
+
+function openWebAuthTab(hubUrl, requestId) {
+  const authUrl = buildAuthorizeBrowserUrl(hubUrl, requestId);
+  if (!authUrl || typeof chrome === "undefined" || !chrome.tabs?.create) return;
+  chrome.tabs.create({ url: authUrl });
 }
 
 async function completeSignIn(credential) {
@@ -129,7 +194,76 @@ async function completeSignIn(credential) {
   renderConnected(updated);
 }
 
-async function beginQrFlow(rawUrl) {
+async function pollOnce(seq) {
+  if (seq !== flowSeq || !activeChallenge || !activeHubMeta) return;
+  try {
+    const res = await pollBrowserLogin(activeHubMeta.hubUrl, {
+      id: activeChallenge.id,
+      secret: activeChallenge.secret,
+    });
+    if (seq !== flowSeq) return;
+
+    if (res.state === "approved" && res.token && res.id) {
+      await completeSignIn(res);
+      return;
+    }
+    if (res.state === "scanned") {
+      qrStatus.textContent = msg("popupQrScanned");
+      schedulePoll(seq);
+      return;
+    }
+    if (res.state === "confirm") {
+      qrBox.hidden = true;
+      qrWebAuthBtn.hidden = true;
+      confirmForm.hidden = false;
+      qrStatus.textContent = "";
+      confirmNumber.focus();
+      schedulePoll(seq);
+      return;
+    }
+    if (res.state === "denied") {
+      await clearPendingPairing();
+      qrBox.hidden = true;
+      qrWebAuthBtn.hidden = true;
+      confirmForm.hidden = true;
+      qrStatus.textContent = "";
+      showQrError(msg("popupQrDenied"));
+      return;
+    }
+    if (res.state === "voided") {
+      await clearPendingPairing();
+      qrBox.hidden = true;
+      qrWebAuthBtn.hidden = true;
+      confirmForm.hidden = true;
+      qrStatus.textContent = "";
+      showQrError(msg("popupQrVoided"));
+      return;
+    }
+    schedulePoll(seq);
+  } catch (err) {
+    if (seq !== flowSeq) return;
+    if (err instanceof HubRequestError && err.status === 410) {
+      await clearPendingPairing();
+      qrBox.hidden = true;
+      qrWebAuthBtn.hidden = true;
+      confirmForm.hidden = true;
+      qrStatus.textContent = "";
+      showQrError(msg("popupQrExpired"));
+      return;
+    }
+    // Transient network hiccup: keep polling until expiry or user cancels.
+    schedulePoll(seq);
+  }
+}
+
+function schedulePoll(seq) {
+  stopPolling();
+  pollTimer = setTimeout(() => {
+    void pollOnce(seq);
+  }, 1500);
+}
+
+async function beginAuthFlow(rawUrl, { openWebAuth = false } = {}) {
   const normalized = normalizeHubUrl(rawUrl);
   if (!normalized) {
     showSetupError(msg("popupErrorBadUrl"));
@@ -139,15 +273,13 @@ async function beginQrFlow(rawUrl) {
   const seq = ++flowSeq;
   stopPolling();
   showSetupError("");
-  connectBtn.disabled = true;
-  connectBtn.textContent = msg("popupConnecting");
+  setSetupBusy(true, openWebAuth ? "web" : "qr");
 
   try {
     const health = await checkHubHealth(normalized);
     if (seq !== flowSeq) return;
     if (!health.supportsBrowserQrLogin) {
-      connectBtn.disabled = false;
-      connectBtn.textContent = msg("popupConnectButton");
+      setSetupBusy(false);
       showSetupError(msg("popupErrorNoQrSupport"));
       return;
     }
@@ -162,100 +294,57 @@ async function beginQrFlow(rawUrl) {
     if (seq !== flowSeq) return;
 
     activeChallenge = challenge;
-    qrBox.innerHTML = renderQrSvg(challenge.qr?.rows || [], {
-      size: 184,
-      label: msg("popupQrTitle"),
+    // Keep secret exclusively inside extension storage; only the public request id goes into the Web URL.
+    await savePendingPairing({
+      hubUrl: health.hubUrl,
+      hubName: health.hubName,
+      id: challenge.id,
+      secret: challenge.secret,
+      qr: challenge.qr || null,
+      expiresAt: challenge.expires_at || "",
     });
-    qrBox.hidden = false;
-    confirmForm.hidden = true;
-    confirmNumber.value = "";
-    confirmBtn.disabled = true;
-    confirmBtn.textContent = msg("popupQrConfirm");
-    qrStatus.textContent = msg("popupQrHint");
-    showQrError("");
-    showView("qr");
+    if (seq !== flowSeq) return;
 
+    setSetupBusy(false);
+    renderChallengeView(challenge, {
+      statusText: openWebAuth ? msg("popupWebAuthWaiting") : msg("popupQrHint"),
+    });
     schedulePoll(seq);
+    if (openWebAuth) {
+      openWebAuthTab(health.hubUrl, challenge.id);
+    }
   } catch (err) {
     if (seq !== flowSeq) return;
-    connectBtn.disabled = false;
-    connectBtn.textContent = msg("popupConnectButton");
+    setSetupBusy(false);
     showSetupError(err?.message || "Connection failed");
   }
 }
 
-function schedulePoll(seq) {
-  stopPolling();
-  pollTimer = setTimeout(async () => {
-    if (seq !== flowSeq || !activeChallenge || !activeHubMeta) return;
-    try {
-      const res = await pollBrowserLogin(activeHubMeta.hubUrl, {
-        id: activeChallenge.id,
-        secret: activeChallenge.secret,
-      });
-      if (seq !== flowSeq) return;
-
-      if (res.state === "approved" && res.token && res.id) {
-        await completeSignIn(res);
-        return;
-      }
-      if (res.state === "scanned") {
-        qrStatus.textContent = msg("popupQrScanned");
-        schedulePoll(seq);
-        return;
-      }
-      if (res.state === "confirm") {
-        qrBox.hidden = true;
-        confirmForm.hidden = false;
-        qrStatus.textContent = "";
-        confirmNumber.focus();
-        schedulePoll(seq);
-        return;
-      }
-      if (res.state === "denied") {
-        qrBox.hidden = true;
-        confirmForm.hidden = true;
-        qrStatus.textContent = "";
-        showQrError(msg("popupQrDenied"));
-        return;
-      }
-      if (res.state === "voided") {
-        qrBox.hidden = true;
-        confirmForm.hidden = true;
-        qrStatus.textContent = "";
-        showQrError(msg("popupQrVoided"));
-        return;
-      }
-      schedulePoll(seq);
-    } catch (err) {
-      if (seq !== flowSeq) return;
-      if (err instanceof HubRequestError && err.status === 410) {
-        qrBox.hidden = true;
-        confirmForm.hidden = true;
-        qrStatus.textContent = "";
-        showQrError(msg("popupQrExpired"));
-        return;
-      }
-      // Transient network hiccup: keep polling until expiry or user cancels.
-      schedulePoll(seq);
-    }
-  }, 1500);
-}
-
 connectForm.addEventListener("submit", (e) => {
   e.preventDefault();
-  void beginQrFlow(hubUrlInput.value);
+  void beginAuthFlow(hubUrlInput.value, { openWebAuth: false });
+});
+
+webAuthSetupBtn.addEventListener("click", () => {
+  void beginAuthFlow(hubUrlInput.value, { openWebAuth: true });
+});
+
+qrWebAuthBtn.addEventListener("click", () => {
+  if (!activeChallenge || !activeHubMeta) return;
+  qrStatus.textContent = msg("popupWebAuthWaiting");
+  openWebAuthTab(activeHubMeta.hubUrl, activeChallenge.id);
 });
 
 qrBackBtn.addEventListener("click", async () => {
   flowSeq++;
   stopPolling();
   activeChallenge = null;
+  await clearPendingPairing();
   renderSetup(await readState());
 });
 
 qrRefreshBtn.addEventListener("click", () => {
-  void beginQrFlow(activeHubMeta?.hubUrl || hubUrlInput.value);
+  void beginAuthFlow(activeHubMeta?.hubUrl || hubUrlInput.value, { openWebAuth: false });
 });
 
 confirmNumber.addEventListener("input", () => {
@@ -289,13 +378,17 @@ confirmForm.addEventListener("submit", async (e) => {
     confirmBtn.textContent = msg("popupQrConfirm");
     if (err instanceof HubRequestError && err.state === "voided") {
       stopPolling();
+      await clearPendingPairing();
       confirmForm.hidden = true;
+      qrWebAuthBtn.hidden = true;
       showQrError(msg("popupQrVoided"));
       return;
     }
     if (err instanceof HubRequestError && err.status === 410) {
       stopPolling();
+      await clearPendingPairing();
       confirmForm.hidden = true;
+      qrWebAuthBtn.hidden = true;
       showQrError(msg("popupQrExpired"));
       return;
     }
@@ -305,6 +398,29 @@ confirmForm.addEventListener("submit", async (e) => {
 
 toggleSelectionBtn.addEventListener("change", async () => {
   await saveShowSelectionButton(toggleSelectionBtn.checked);
+});
+
+let urlRulesSaveTimer = null;
+function flashUrlRulesSaved() {
+  if (!urlRulesSaved) return;
+  urlRulesSaved.hidden = false;
+  clearTimeout(urlRulesSaveTimer);
+  urlRulesSaveTimer = setTimeout(() => {
+    urlRulesSaved.hidden = true;
+  }, 1400);
+}
+
+urlRulesMode.addEventListener("change", async () => {
+  await saveUrlRules({ mode: urlRulesMode.value });
+  flashUrlRulesSaved();
+});
+
+urlRulesList.addEventListener("input", () => {
+  clearTimeout(urlRulesSaveTimer);
+  urlRulesSaveTimer = setTimeout(async () => {
+    await saveUrlRules({ rulesText: urlRulesList.value });
+    flashUrlRulesSaved();
+  }, 350);
 });
 
 openPersonaBtn.addEventListener("click", () => {
@@ -353,10 +469,26 @@ window.addEventListener("unload", () => {
 });
 
 applyI18n();
-readState().then((current) => {
+readState().then(async (current) => {
   if (current.hubUrl && current.token) {
     renderConnected(current);
-  } else {
-    renderSetup(current);
+    return;
   }
+  const pending = await readPendingPairing();
+  if (pending) {
+    state = current;
+    hubUrlInput.value = pending.hubUrl;
+    activeHubMeta = { hubUrl: pending.hubUrl, hubName: pending.hubName || pending.hubUrl };
+    activeChallenge = {
+      id: pending.id,
+      secret: pending.secret,
+      qr: pending.qr,
+      expires_at: pending.expiresAt,
+    };
+    const seq = ++flowSeq;
+    renderChallengeView(activeChallenge, { statusText: msg("popupWebAuthWaiting") });
+    void pollOnce(seq);
+    return;
+  }
+  renderSetup(current);
 });

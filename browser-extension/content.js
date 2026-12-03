@@ -361,6 +361,9 @@
   const MARK_SVG = `<svg class="mark" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="currentColor" opacity="0.12"/><path d="M8.5 16.5V7.5h4.3c2.1 0 3.5 1.2 3.5 3.1 0 1.9-1.4 3.1-3.5 3.1h-2.3v2.8H8.5Zm2-4.6h2.1c1 0 1.7-.5 1.7-1.3s-.7-1.3-1.7-1.3h-2.1v2.6Z" fill="currentColor"/></svg>`;
 
   let showSelectionButton = true;
+  let urlRulesMode = "blacklist";
+  let urlRulesText = "";
+  let connectedHubUrl = "";
   let hostEl = null;
   let shadow = null;
   let floatingBtn = null;
@@ -646,10 +649,20 @@
     }
   }
 
+  function urlAllowedOnPage(pageUrl = location.href) {
+    const rules = globalThis.PersonaUrlRules;
+    if (!rules || typeof rules.isSelectionButtonAllowed !== "function") return true;
+    return rules.isSelectionButtonAllowed(pageUrl, {
+      mode: urlRulesMode,
+      rules: urlRulesText,
+      hubUrl: connectedHubUrl,
+    });
+  }
+
   function scheduleSelectionCheck() {
     clearTimeout(selectionTimer);
     selectionTimer = setTimeout(() => {
-      if (!showSelectionButton) {
+      if (!showSelectionButton || !urlAllowedOnPage()) {
         hideFloatingButton();
         return;
       }
@@ -720,12 +733,37 @@
       if (res && typeof res.showSelectionButton === "boolean") {
         showSelectionButton = res.showSelectionButton;
       }
+      if (res && (res.urlRulesMode === "blacklist" || res.urlRulesMode === "whitelist")) {
+        urlRulesMode = res.urlRulesMode;
+      }
+      if (res && typeof res.urlRules === "string") {
+        urlRulesText = res.urlRules;
+      }
+      if (res && typeof res.hubUrl === "string") {
+        connectedHubUrl = res.hubUrl;
+      }
     });
     chrome.storage?.onChanged?.addListener((changes, areaName) => {
       if (areaName !== "local") return;
       if (changes["persona.showSelectionButton"]) {
         showSelectionButton = changes["persona.showSelectionButton"].newValue !== false;
         if (!showSelectionButton) hideFloatingButton();
+      }
+      if (changes["persona.urlRulesMode"]) {
+        urlRulesMode = changes["persona.urlRulesMode"].newValue === "whitelist" ? "whitelist" : "blacklist";
+        if (!urlAllowedOnPage()) hideFloatingButton();
+      }
+      if (changes["persona.urlRulesList"]) {
+        urlRulesText = typeof changes["persona.urlRulesList"].newValue === "string"
+          ? changes["persona.urlRulesList"].newValue
+          : "";
+        if (!urlAllowedOnPage()) hideFloatingButton();
+      }
+      if (changes["persona.hubUrl"]) {
+        connectedHubUrl = typeof changes["persona.hubUrl"].newValue === "string"
+          ? changes["persona.hubUrl"].newValue
+          : "";
+        if (!urlAllowedOnPage()) hideFloatingButton();
       }
     });
   } catch {
