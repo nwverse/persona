@@ -1471,6 +1471,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		}
 	} else if s.planRequestGate(t) != "" {
 		s.logf("task %s: prerequisites changed before dispatch; make a new plan", t.TodoID)
+		s.rejectPlannedHandoff(ctx, &t, i18n.Err("assistant-tasks.request_new_plan"))
 		return
 	}
 	if err := s.queuePlanTodo(ctx, &t); err != nil {
@@ -1702,6 +1703,9 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 	}
 	if t.startWithoutReplay() {
 		if launched || taskStartUnconfirmed(err) {
+			if t.launchAttempted != nil {
+				t.launchAttempted.Store(true)
+			}
 			if t.HandoffID != "" {
 				hctx, hcancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 				_, _ = s.recordTodoHandoffDelivery(hctx, t.HandoffID, t.Machine, "", "", handoffDeliveryUnknown, err.Error())

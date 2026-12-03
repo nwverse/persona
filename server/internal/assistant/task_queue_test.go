@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1211,4 +1212,596 @@ func TestAdmissionQueueEarlyReturnReleasesClaim(t *testing.T) {
 	if q := loadedQueue(t, s, p.ID); q != nil {
 		t.Fatalf("queue must clear after recovered retry starts: %+v", q)
 	}
+}
+
+// admissionQueueRestartStore combines heldRestartStore's durable in-memory to-dos/agents with task-plan storage so
+// hub restarts can be exercised deterministically across fresh Service instances without Postgres.
+type admissionQueueRestartStore struct {
+	*heldRestartStore
+	planMu sync.Mutex
+	plans  map[string]db.TaskPlanRow
+}
+
+func newAdmissionQueueRestartStore() *admissionQueueRestartStore {
+	return &admissionQueueRestartStore{
+		heldRestartStore: newHeldRestartStore(),
+		plans:            map[string]db.TaskPlanRow{},
+	}
+}
+
+func (st *admissionQueueRestartStore) CreateTaskPlan(_ context.Context, p db.TaskPlanRow) error {
+	st.planMu.Lock()
+	defer st.planMu.Unlock()
+	p.Tasks = slices.Clone(p.Tasks)
+	st.plans[p.ID] = p
+	return nil
+}
+
+func (st *admissionQueueRestartStore) TaskPlan(_ context.Context, id string) (*db.TaskPlanRow, error) {
+	st.planMu.Lock()
+	defer st.planMu.Unlock()
+	p, ok := st.plans[id]
+	if !ok {
+		return nil, db.ErrTaskPlanNotFound
+	}
+	p.Tasks = slices.Clone(p.Tasks)
+	return &p, nil
+}
+
+func (st *admissionQueueRestartStore) UpdateTaskPlan(_ context.Context, id, from, to string, tasks json.RawMessage, at time.Time) (bool, error) {
+	st.planMu.Lock()
+	defer st.planMu.Unlock()
+	p, ok := st.plans[id]
+	if !ok || p.State != from {
+		return false, nil
+	}
+	p.State, p.Tasks, p.UpdatedAt = to, slices.Clone(tasks), at
+	st.plans[id] = p
+	return true, nil
+}
+
+func (st *admissionQueueRestartStore) TaskPlans(_ context.Context, conversation string) ([]db.TaskPlanRow, error) {
+	st.planMu.Lock()
+	defer st.planMu.Unlock()
+	var out []db.TaskPlanRow
+	for _, row := range st.plans {
+		if row.Conversation != conversation {
+			continue
+		}
+		row.Tasks = slices.Clone(row.Tasks)
+		out = append(out, row)
+	}
+	return out, nil
+}
+
+func (st *admissionQueueRestartStore) TaskPlansQueued(_ context.Context, _ time.Time) ([]db.TaskPlanRow, error) {
+	st.planMu.Lock()
+	defer st.planMu.Unlock()
+	out := make([]db.TaskPlanRow, 0, len(st.plans))
+	for _, row := range st.plans {
+		row.Tasks = slices.Clone(row.Tasks)
+		out = append(out, row)
+	}
+	return out, nil
+}
+
+func (*admissionQueueRestartStore) AppendFeed(context.Context, db.FeedRow) error { return nil }
+
+func (st *admissionQueueRestartStore) FailTodo(_ context.Context, id, startError string, at time.Time, _ ...*db.TodoRun) (*db.TodoRow, error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	r, ok := st.todos[id]
+	if !ok {
+		return nil, nil
+	}
+	r.DoneAt = &at
+	r.StartError = startError
+	r.UpdatedAt = at
+	st.todos[id] = r
+	cp := r
+	return &cp, nil
+}
+
+// A persisted Claimed=true admission-queue entry left behind when a hub restarts must be unclaimed by startup
+// recovery so the new process resumes retrying per NextAt instead of stranding the task forever, while no-replay
+// and specialized queue claims stay untouched across restarts.
+func TestAdmissionQueueRecoversStaleClaimAfterRestart(t *testing.T) {
+	t.Run("unclaims_stale_claim_and_starts_when_gate_opens", func(t *testing.T) {
+		ctx := context.Background()
+		st := newAdmissionQueueRestartStore()
+		old, _, d1 := admissionHubWithStore(t, st)
+		busyOverloaded(d1)
+
+		todo, err := old.createTodo(ctx, "Queued task", "Do work", "conv1", "plan_restart_claim")
+		if err != nil {
+			t.Fatal(err)
+		}
+		task := admissionPlanTask("busy", machineFixed)
+		task.TodoID = todo.ID
+		p := &TaskPlan{
+			ID:           "plan_restart_claim",
+			Conversation: "conv1",
+			State:        planStarted,
+			Tasks:        []PlanTask{*task},
+			CreatedAt:    time.Now().UTC().Add(-2 * time.Minute),
+			UpdatedAt:    time.Now().UTC().Add(-2 * time.Minute),
+		}
+		if err := old.savePlan(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+		old.startPlanTask(p.ID, p.Conversation, 0, *task, false)
+		if q := loadedQueue(t, old, p.ID); q == nil || q.Key != "assistant-tasks.admission_load" || q.Claimed {
+			t.Fatalf("precondition: parked unclaimed on load line: %+v", q)
+		}
+
+		// Persist a stale Claimed=true entry with NextAt pushed out by admissionQueueMaxWait, matching a crash
+		// mid-retryQueuedStart in the previous hub process.
+		if err := old.patchPlanTask(ctx, p.ID, 0, func(pt *PlanTask) {
+			pt.Queue.Claimed = true
+			pt.Queue.NextAt = time.Now().UTC().Add(admissionQueueMaxWait)
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Construct a new Service on the same store to simulate a hub restart.
+		restarted, f2, d2 := admissionHubWithStore(t, st)
+		busyHealthy(d2)
+
+		if err := restarted.recoverTaskStarts(ctx, restarted.tasks.recoverBefore); err != nil {
+			t.Fatal(err)
+		}
+		q := loadedQueue(t, restarted, p.ID)
+		if q == nil || q.Claimed || q.Attempt != 1 {
+			t.Fatalf("startup recovery must unclaim stale admission-queue entry: %+v", q)
+		}
+		if q.NextAt.After(time.Now().UTC()) {
+			t.Fatalf("stale max-wait NextAt must be pulled back so recovery resumes promptly: %v", q.NextAt)
+		}
+		if got := taskStartMachines(f2); len(got) != 0 {
+			t.Fatalf("recovery itself must not launch before the queue sweep: %v", got)
+		}
+
+		restarted.sweepAdmissionQueue(ctx)
+		queueSettle(t, restarted)
+
+		if got := taskStartMachines(f2); len(got) != 1 || got[0] != "busy" {
+			t.Fatalf("recovered entry must start once on sweep: %v", got)
+		}
+		if q := loadedQueue(t, restarted, p.ID); q != nil {
+			t.Fatalf("queue must clear after recovered start succeeds: %+v", q)
+		}
+		if got := todoNow(restarted, todo.ID); got.DoneAt != nil || got.StartError != "" || len(got.Agents) != 1 {
+			t.Fatalf("recovered todo must stay open with one linked agent: %+v", got)
+		}
+	})
+
+	t.Run("unclaims_future_next_at_and_resumes_when_due", func(t *testing.T) {
+		ctx := context.Background()
+		st := newAdmissionQueueRestartStore()
+		old, _, d1 := admissionHubWithStore(t, st)
+		busyOverloaded(d1)
+
+		todo, err := old.createTodo(ctx, "Queued due task", "Do work", "conv1", "plan_restart_due")
+		if err != nil {
+			t.Fatal(err)
+		}
+		task := admissionPlanTask("busy", machineFixed)
+		task.TodoID = todo.ID
+		nextAt := time.Now().UTC().Add(30 * time.Second)
+		task.Queue = &TaskQueue{
+			Reason:   "Machine busy",
+			Key:      "assistant-tasks.admission_load",
+			Attempt:  1,
+			QueuedAt: time.Now().UTC().Add(-time.Minute),
+			NextAt:   nextAt,
+			Claimed:  true,
+		}
+		p := &TaskPlan{
+			ID:           "plan_restart_due",
+			Conversation: "conv1",
+			State:        planStarted,
+			Tasks:        []PlanTask{*task},
+			CreatedAt:    time.Now().UTC().Add(-time.Minute),
+			UpdatedAt:    time.Now().UTC().Add(-time.Second),
+		}
+		if err := old.savePlan(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+
+		restarted, f2, d2 := admissionHubWithStore(t, st)
+		busyOverloaded(d2)
+
+		if err := restarted.recoverTaskStarts(ctx, restarted.tasks.recoverBefore); err != nil {
+			t.Fatal(err)
+		}
+		q := loadedQueue(t, restarted, p.ID)
+		if q == nil || q.Claimed || !q.NextAt.Equal(nextAt) {
+			t.Fatalf("startup recovery must unclaim while preserving in-interval NextAt: %+v", q)
+		}
+
+		// Still overloaded and NextAt still in the future: sweep waits without churning.
+		restarted.sweepAdmissionQueue(ctx)
+		queueSettle(t, restarted)
+		if got := taskStartMachines(f2); len(got) != 0 {
+			t.Fatalf("shut gate before NextAt must not start: %v", got)
+		}
+
+		// Once NextAt arrives and the gate opens, the task starts normally.
+		if err := restarted.patchPlanTask(ctx, p.ID, 0, func(pt *PlanTask) {
+			pt.Queue.NextAt = time.Now().UTC().Add(-time.Second)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		busyHealthy(d2)
+		restarted.sweepAdmissionQueue(ctx)
+		queueSettle(t, restarted)
+
+		if got := taskStartMachines(f2); len(got) != 1 || got[0] != "busy" {
+			t.Fatalf("due recovered entry must start once: %v", got)
+		}
+		if q := loadedQueue(t, restarted, p.ID); q != nil {
+			t.Fatalf("queue must clear once started: %+v", q)
+		}
+	})
+
+	t.Run("preserves_no_replay_and_specialized_claims_across_restart", func(t *testing.T) {
+		ctx := context.Background()
+		st := newAdmissionQueueRestartStore()
+		old, _, _ := admissionHubWithStore(t, st)
+		now := time.Now().UTC()
+
+		cases := []struct {
+			name string
+			plan string
+			make func(*PlanTask)
+		}{
+			{
+				name: "handoff",
+				plan: "plan_restart_handoff",
+				make: func(pt *PlanTask) {
+					pt.HandoffID = "handoff_restart_no_replay"
+					pt.Queue = &TaskQueue{
+						Reason:   "Machine busy",
+						Key:      "assistant-tasks.admission_load",
+						Attempt:  1,
+						QueuedAt: now.Add(-time.Minute),
+						NextAt:   now.Add(-time.Second),
+						Claimed:  true,
+					}
+				},
+			},
+			{
+				name: "gateway_quota",
+				plan: "plan_restart_gateway",
+				make: func(pt *PlanTask) {
+					pt.Queue = &TaskQueue{
+						Reason:   "Quota wait",
+						Key:      gatewayQuotaWaitKey,
+						Attempt:  1,
+						QueuedAt: now.Add(-time.Minute),
+						NextAt:   now.Add(-time.Second),
+						Claimed:  true,
+						Gateway: &taskGatewayWait{
+							Pool:     GatewayQuotaPool{Source: "gw1", Provider: "claude"},
+							Launcher: "work",
+							Since:    now.Add(-time.Minute),
+							Deadline: now.Add(time.Hour),
+						},
+					}
+				},
+			},
+			{
+				name: "workspace_queue",
+				plan: "plan_restart_workspace",
+				make: func(pt *PlanTask) {
+					pt.Queue = &TaskQueue{
+						Reason:   "Workspace busy",
+						Key:      workspaceQueueKey,
+						Attempt:  1,
+						QueuedAt: now.Add(-time.Minute),
+						NextAt:   now.Add(-time.Second),
+						Claimed:  true,
+						Workspace: &taskWorkspaceWait{
+							Machine: "busy",
+							Path:    "/home/me/code/app",
+							OwnerID: "todo_owner",
+						},
+					}
+				},
+			},
+			{
+				name: "request_gate",
+				plan: "plan_restart_request_gate",
+				make: func(pt *PlanTask) {
+					pt.RequestGate = "todo_req_root"
+					pt.Queue = &TaskQueue{
+						Reason:   "Request unconfirmed",
+						Key:      requestGateKey,
+						Attempt:  1,
+						QueuedAt: now.Add(-time.Minute),
+						NextAt:   now.Add(-time.Second),
+						Claimed:  true,
+					}
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			todo, err := old.createTodo(ctx, "No-replay "+tc.name, "Do work", "conv1", tc.plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			task := admissionPlanTask("busy", machineFixed)
+			task.TodoID = todo.ID
+			tc.make(task)
+			p := &TaskPlan{
+				ID:           tc.plan,
+				Conversation: "conv1",
+				State:        planStarted,
+				Tasks:        []PlanTask{*task},
+				CreatedAt:    now.Add(-time.Minute),
+				UpdatedAt:    now.Add(-time.Second),
+			}
+			if err := old.savePlan(ctx, p); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		restarted, f2, d2 := admissionHubWithStore(t, st)
+		busyHealthy(d2)
+
+		if err := restarted.recoverTaskStarts(ctx, restarted.tasks.recoverBefore); err != nil {
+			t.Fatal(err)
+		}
+		restarted.sweepAdmissionQueue(ctx)
+		queueSettle(t, restarted)
+
+		if got := taskStartMachines(f2); len(got) != 0 {
+			t.Fatalf("no-replay claims must not be replayed across restart: %v", got)
+		}
+		for _, tc := range cases {
+			q := loadedQueue(t, restarted, tc.plan)
+			if q == nil || !q.Claimed {
+				t.Fatalf("%s claim must stay Claimed=true across restart: %+v", tc.name, q)
+			}
+		}
+	})
+
+	t.Run("clears_stale_claim_for_already_linked_todo_on_restart", func(t *testing.T) {
+		ctx := context.Background()
+		st := newAdmissionQueueRestartStore()
+		old, _, _ := admissionHubWithStore(t, st)
+		now := time.Now().UTC()
+
+		todo, err := old.createTodo(ctx, "Already linked", "Do work", "conv1", "plan_restart_linked")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := old.linkTodoAgent(ctx, todo.ID, "busy", "existing-agent", todo.Title, "/home/me/code/app", "claude"); err != nil {
+			t.Fatal(err)
+		}
+		task := admissionPlanTask("busy", machineFixed)
+		task.TodoID = todo.ID
+		task.Queue = &TaskQueue{
+			Reason:   "Machine busy",
+			Key:      "assistant-tasks.admission_load",
+			Attempt:  1,
+			QueuedAt: now.Add(-time.Minute),
+			NextAt:   now.Add(-time.Second),
+			Claimed:  true,
+		}
+		p := &TaskPlan{
+			ID:           "plan_restart_linked",
+			Conversation: "conv1",
+			State:        planStarted,
+			Tasks:        []PlanTask{*task},
+			CreatedAt:    now.Add(-time.Minute),
+			UpdatedAt:    now.Add(-time.Second),
+		}
+		if err := old.savePlan(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+
+		restarted, f2, d2 := admissionHubWithStore(t, st)
+		busyHealthy(d2)
+
+		if err := restarted.recoverTaskStarts(ctx, restarted.tasks.recoverBefore); err != nil {
+			t.Fatal(err)
+		}
+		restarted.sweepAdmissionQueue(ctx)
+		queueSettle(t, restarted)
+
+		if got := taskStartMachines(f2); len(got) != 0 {
+			t.Fatalf("already-linked todo must not launch a duplicate start: %v", got)
+		}
+		if q := loadedQueue(t, restarted, p.ID); q != nil {
+			t.Fatalf("stale claim for already-linked todo must be cleared: %+v", q)
+		}
+	})
+}
+
+// queuedHandoffStart persists a pending TodoContextHandoff and parks its handoff PlanTask on busy's load line.
+func queuedHandoffStart(t *testing.T, s *Service, d *resourceDevs, planID string, mutate func(*PlanTask, Todo)) (*TaskPlan, Todo, TodoContextHandoff) {
+	t.Helper()
+	ctx := context.Background()
+	busyOverloaded(d)
+	todo, err := s.createTodo(ctx, "Handoff queued task", "Continue work", "conv1", planID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.superviseTodo(ctx, todo.ID, "conv1", nil, 0, "")
+	saved, created, err := s.persistTodoContextHandoff(ctx, TodoContextHandoff{
+		ID:             "handoff_" + planID,
+		OperationID:    "op_" + planID,
+		TodoID:         todo.ID,
+		Summary:        "Carry forward prior findings.",
+		DeliveryStatus: handoffDeliveryPending,
+		CreatedAt:      time.Now().UTC(),
+		UpdatedAt:      time.Now().UTC(),
+	})
+	if err != nil || !created {
+		t.Fatalf("persist handoff: created=%v err=%v", created, err)
+	}
+	task := admissionPlanTask("busy", machineFixed)
+	task.TodoID = todo.ID
+	task.HandoffID = saved.ID
+	task.HandoffOperationID = saved.OperationID
+	if mutate != nil {
+		mutate(task, todo)
+	}
+	p := &TaskPlan{
+		ID:           planID,
+		Conversation: "conv1",
+		State:        planStarted,
+		Tasks:        []PlanTask{*task},
+		CreatedAt:    time.Now().UTC(),
+		UpdatedAt:    time.Now().UTC(),
+	}
+	if err := s.savePlan(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	s.startPlanTask(p.ID, p.Conversation, 0, *task, false)
+	loaded, err := s.loadPlan(ctx, p.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := loaded.Tasks[0].Queue
+	if q == nil || q.Key != "assistant-tasks.admission_load" || q.Claimed {
+		t.Fatalf("precondition: handoff task parked unclaimed on load line: %+v", q)
+	}
+	if !loaded.Tasks[0].startWithoutReplay() {
+		t.Fatal("precondition: handoff task must have startWithoutReplay=true")
+	}
+	return loaded, todoNow(s, todo.ID), saved
+}
+
+// A no-replay handoff task whose queued retry returns early BEFORE any node launch is attempted (such as a transient
+// QueueTodoRun error or a newly enabled request gate) must release or clear its claim instead of wedging forever,
+// while an actual unconfirmed node launch must keep Claimed=true and never replay.
+func TestAdmissionQueueHandoffEarlyReturnReleasesClaim(t *testing.T) {
+	t.Run("transient_queue_todo_run_error_unclaims_and_retries", func(t *testing.T) {
+		ctx := context.Background()
+		st := &failingTodoRunStore{admissionQueueTestStore: newAdmissionQueueTestStore()}
+		s, f, d := admissionHubWithStore(t, st)
+		p, _, handoff := queuedHandoffStart(t, s, d, "plan_handoff_run_err", nil)
+
+		// Arm a transient QueueTodoRun error before launch, then open the admission gate.
+		st.failQueueOnce.Store(true)
+		busyHealthy(d)
+		s.sweepAdmissionQueue(ctx)
+		queueSettle(t, s)
+
+		if got := taskStartMachines(f); len(got) != 0 {
+			t.Fatalf("pre-launch QueueTodoRun failure must not reach node: %v", got)
+		}
+		q := loadedQueue(t, s, p.ID)
+		if q == nil || q.Claimed || q.Attempt != 1 {
+			t.Fatalf("handoff pre-launch failure must unclaim so next sweep retries: %+v", q)
+		}
+		gotHandoff, err := s.getTodoContextHandoff(ctx, handoff.ID)
+		if err != nil || gotHandoff == nil || gotHandoff.DeliveryStatus != handoffDeliveryPending {
+			t.Fatalf("pre-launch failure must keep handoff pending: %+v err=%v", gotHandoff, err)
+		}
+
+		// Next sweep succeeds once the transient store error has passed.
+		s.sweepAdmissionQueue(ctx)
+		queueSettle(t, s)
+
+		if got := taskStartMachines(f); len(got) != 1 || got[0] != "busy" {
+			t.Fatalf("unclaimed handoff retry must start once on next sweep: %v", got)
+		}
+		if q := loadedQueue(t, s, p.ID); q != nil {
+			t.Fatalf("queue must clear after handoff retry succeeds: %+v", q)
+		}
+		gotHandoff, err = s.getTodoContextHandoff(ctx, handoff.ID)
+		if err != nil || gotHandoff == nil || gotHandoff.DeliveryStatus != handoffDeliveryAccepted {
+			t.Fatalf("successful handoff retry must record accepted delivery: %+v err=%v", gotHandoff, err)
+		}
+	})
+
+	t.Run("request_gate_before_dispatch_clears_claim_and_rejects_handoff", func(t *testing.T) {
+		ctx := context.Background()
+		st := newAdmissionQueueTestStore()
+		s, f, d := admissionHubWithStore(t, st)
+
+		root, err := s.createTodo(ctx, "Request root", "Root work", "conv1", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		prereq, err := s.createTodo(ctx, "Prereq piece", "First step", "conv1", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := true
+		if _, err := s.editTodo(ctx, prereq.ID, db.TodoEdit{Done: &done}); err != nil {
+			t.Fatal(err)
+		}
+
+		p, _, handoff := queuedHandoffStart(t, s, d, "plan_handoff_req_gate", func(pt *PlanTask, _ Todo) {
+			pt.PartOf = root.ID
+			pt.After = []string{prereq.ID}
+		})
+
+		// Enable RequireAcceptedAfter on the request root after the plan was already queued, so
+		// runPlanTaskStart hits the pre-dispatch planRequestGate guard without attempting a node launch.
+		s.todos.mu.Lock()
+		s.todos.todos[root.ID].RequireAcceptedAfter = true
+		s.todos.mu.Unlock()
+
+		busyHealthy(d)
+		s.sweepAdmissionQueue(ctx)
+		queueSettle(t, s)
+
+		if got := taskStartMachines(f); len(got) != 0 {
+			t.Fatalf("request-gated handoff must not reach node: %v", got)
+		}
+		if q := loadedQueue(t, s, p.ID); q != nil {
+			t.Fatalf("request-gated handoff must clear its queue claim instead of wedging: %+v", q)
+		}
+		gotHandoff, err := s.getTodoContextHandoff(ctx, handoff.ID)
+		if err != nil || gotHandoff == nil || gotHandoff.DeliveryStatus != handoffDeliveryRejected {
+			t.Fatalf("request-gated handoff must record rejected delivery: %+v err=%v", gotHandoff, err)
+		}
+	})
+
+	t.Run("unconfirmed_node_launch_keeps_claim_and_never_replays", func(t *testing.T) {
+		ctx := context.Background()
+		st := newAdmissionQueueTestStore()
+		s, f, d := admissionHubWithStore(t, st)
+		p, _, handoff := queuedHandoffStart(t, s, d, "plan_handoff_unconfirmed", nil)
+
+		f.mu.Lock()
+		f.failStart = context.DeadlineExceeded
+		f.mu.Unlock()
+		busyHealthy(d)
+
+		s.sweepAdmissionQueue(ctx)
+		queueSettle(t, s)
+
+		if got := taskStartMachines(f); len(got) != 1 || got[0] != "busy" {
+			t.Fatalf("expected exactly one launch attempt on node: %v", got)
+		}
+		q := loadedQueue(t, s, p.ID)
+		if q == nil || !q.Claimed {
+			t.Fatalf("unconfirmed handoff launch must keep Claimed=true: %+v", q)
+		}
+		gotHandoff, err := s.getTodoContextHandoff(ctx, handoff.ID)
+		if err != nil || gotHandoff == nil || gotHandoff.DeliveryStatus != handoffDeliveryUnknown {
+			t.Fatalf("unconfirmed handoff launch must record unknown delivery: %+v err=%v", gotHandoff, err)
+		}
+
+		// Even after clearing the failure, subsequent sweeps must never replay the unconfirmed handoff.
+		f.mu.Lock()
+		f.failStart = nil
+		f.mu.Unlock()
+		s.sweepAdmissionQueue(ctx)
+		queueSettle(t, s)
+
+		if got := taskStartMachines(f); len(got) != 1 {
+			t.Fatalf("unconfirmed handoff launch must never replay: %v", got)
+		}
+		if q := loadedQueue(t, s, p.ID); q == nil || !q.Claimed {
+			t.Fatalf("unconfirmed handoff launch must stay Claimed=true: %+v", q)
+		}
+	})
 }
