@@ -1516,7 +1516,7 @@ func (s *Service) reportNowSignal(ctx context.Context, t Todo, machine, session,
 	if !s.deliverReportingReport(ctx, t, g) {
 		s.signal(g)
 	}
-	progress := TaskProgress{Kind: effectiveKind, Step: step, Steps: steps, Text: clip(oneLine(text), 200), At: now.UTC(),
+	progress := TaskProgress{Evidence: append([]string(nil), evidence...), Kind: effectiveKind, Step: step, Steps: steps, Text: clip(oneLine(text), 200), At: now.UTC(),
 		machine: s.canonical(machine), session: session}
 	if text != progress.Text {
 		progress.Detail = text

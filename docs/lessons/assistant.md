@@ -1374,3 +1374,12 @@ The web then left it out of its attention count (#20264), and the badge stopped 
 reads as closed and unseen (`spec/fixtures/todo-view/README.md`, `closed_unseen`): Just finished for its first 24
 hours, then Done. Before a state goes into a section, check that every client offers the action that moves it out
 there, or that time moves it out.
+
+## Re-parking must compare readings across Agent turns (#21609)
+
+An Agent checking the same queue is activity, not progress. Persist the wait fingerprint in review history and compare
+with the previous park even after an Agent turn or restart. Ignore report timestamps and repeated artifact receipts;
+retain known artifacts when an in-memory report disappears. The second identical reading requires a different review
+reason and carries a no-progress warning; the third requires an owner decision. Explicit PR events, merge reviews
+and person replies only remind: they must not force a decision merely because an external actor has not responded.
+Pre-upgrade active parks lack a comparable snapshot and retain their old budget until they end.

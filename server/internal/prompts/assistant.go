@@ -975,8 +975,10 @@ func RenderInboxToAgent(d InboxToAgent) string { return render("assistant/inbox_
 // what kind of thing it waits on, until when (local), how many times in a row it was parked with no agent turn in
 // between, and how many more times it can be.
 type SuperviseParked struct {
-	Reason, WaitingOn, Until string
-	Count, Left              int
+	// Fingerprinted counts unchanged readings across turns; ReminderOnly has no hard parking cap.
+	Fingerprinted, ReminderOnly bool
+	Reason, WaitingOn, Until    string
+	Count, Left                 int
 	// Resent: a parked_due told again because no task_review followed the earlier reminder; 1 is the first resend.
 	Resent int
 }
