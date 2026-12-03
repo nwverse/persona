@@ -65,7 +65,7 @@ abstract class BasePersonaAppFunctionService : AppFunctionService() {
      * @param sessionId The agent conversation to open. Give it together with machineId, or leave both out.
      */
     @AppFunctionDeclaration(isDescribedByKDoc = true)
-    suspend fun openAgentWindow(machineId: String?, sessionId: String?): HookResult =
+    suspend fun openAgentWindow(machineId: String? = null, sessionId: String? = null): HookResult =
         run("persona.open_agent_window", machineId, sessionId)
 
     /**
@@ -74,7 +74,7 @@ abstract class BasePersonaAppFunctionService : AppFunctionService() {
      * @param machineId The computer to show; leave it out to use the one already chosen.
      */
     @AppFunctionDeclaration(isDescribedByKDoc = true)
-    suspend fun openRemoteScreen(machineId: String?): HookResult = run("persona.open_remote_screen", machineId)
+    suspend fun openRemoteScreen(machineId: String? = null): HookResult = run("persona.open_remote_screen", machineId)
 
     /** Opens the QR scanner that pairs the headset with a Persona hub. The person scans and confirms. */
     @AppFunctionDeclaration(isDescribedByKDoc = true)

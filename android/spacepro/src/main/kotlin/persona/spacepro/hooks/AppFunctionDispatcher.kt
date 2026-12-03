@@ -63,8 +63,9 @@ object AppFunctionDispatcher {
     fun identifier(functionId: String): String? = methodNames[functionId]?.let { "$ENTRY_POINT_CLASS#$it" }
 
     /**
-     * Maps one call to a command. The App Functions runtime ignores Kotlin defaults, so omitted optionals arrive
-     * null or empty: blank strings count as absent. An agent window needs both ids or neither; an external caller
+     * Maps one call to a command. The entry functions give their optional ids `= null` defaults, which the App
+     * Functions compiler publishes as not required, so a caller can leave them out; they arrive null, and blank
+     * strings count as absent too. An agent window needs both ids or neither; an external caller
      * never gets the controller's "first session" fallback for a half-specified target.
      *
      * enterDemo is refused while [connectedToHub]: switching would drop the hub connection and the unsent draft and

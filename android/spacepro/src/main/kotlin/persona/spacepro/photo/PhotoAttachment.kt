@@ -19,9 +19,12 @@ enum class PhotoFailure {
     DemoMode,
     ;
 
-    /** Whether trying again can help: a missing camera, a photo that is too large, or Demo mode cannot. */
+    /**
+     * Whether trying again can help: a missing camera, a photo that is too large, a hub or computer that needs an
+     * update, or Demo mode cannot.
+     */
     val retryable: Boolean
-        get() = this !in setOf(NoCamera, NoCameraApp, UploadTooLarge, DemoMode)
+        get() = this !in setOf(NoCamera, NoCameraApp, UploadTooLarge, UploadUnsupported, DemoMode)
 
     /** Failures that happen after the photo was taken: a retry sends the kept file again instead of reopening the camera. */
     val afterCapture: Boolean

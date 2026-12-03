@@ -52,6 +52,7 @@ import kotlinx.coroutines.withContext
 import persona.spacepro.R
 import persona.spacepro.remote.HubScreenPage
 import persona.spacepro.remote.HubTlsPin
+import persona.spacepro.remote.ScreenKeyForwarding
 import persona.spacepro.remote.ScreenKeysyms
 import persona.spacepro.remote.ScreenPageEvent
 import persona.spacepro.remote.ScreenPageEvents
@@ -509,17 +510,25 @@ private fun HubRemoteScreenWebView(
             .clip(RoundedCornerShape(SpatialTokens.CardRadius))
             // A key typed while Compose holds focus (the window just opened, a title bar button was used) still reaches
             // the page: its press moves focus into the WebView, and from then on keys go there directly, never twice.
+            // System keys and controller buttons are never taken: Back and volume keep working.
             .onPreviewKeyEvent { event ->
                 val webView = page.webView ?: return@onPreviewKeyEvent false
                 val native = event.nativeKeyEvent
                 when (event.type) {
-                    KeyEventType.KeyDown -> if (viewOnly || webView.isFocused) {
-                        false
-                    } else {
+                    KeyEventType.KeyDown -> if (
+                        ScreenKeyForwarding.forwards(
+                            viewOnly = viewOnly,
+                            pageFocused = webView.isFocused,
+                            systemKey = native.isSystem,
+                            gamepadButton = android.view.KeyEvent.isGamepadButton(native.keyCode),
+                        )
+                    ) {
                         page.forwardedKeys += native.keyCode
                         webView.requestFocus()
                         webView.dispatchKeyEvent(native)
                         true
+                    } else {
+                        false
                     }
 
                     KeyEventType.KeyUp -> if (page.forwardedKeys.remove(native.keyCode)) {

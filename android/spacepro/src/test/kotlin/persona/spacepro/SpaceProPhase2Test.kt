@@ -39,6 +39,7 @@ import persona.spacepro.photo.PhotoMessage
 import persona.spacepro.photo.PhotoSizingPolicy
 import persona.spacepro.photo.PhotoState
 import persona.spacepro.photo.SendGate
+import persona.spacepro.remote.ScreenKeyForwarding
 import persona.spacepro.remote.ScreenKeysyms
 import persona.spacepro.remote.ScreenPageEvent
 import persona.spacepro.remote.ScreenPageEvents
@@ -262,6 +263,15 @@ class SpaceProPhase2Test {
         assertEquals(PhotoState.Failed(PhotoFailure.UploadTooLarge, false), tooLarge.single().state)
         assertEquals(tooLarge, PhotoAttachmentReducer.reduce(tooLarge, PhotoEvent.RetryRequested("p")))
         assertFalse(PhotoFailure.UploadTooLarge.retryable)
+
+        // An outdated hub or computer fails the same way on every retry: the tile offers no Retry and keeps its state.
+        assertFalse(PhotoFailure.UploadUnsupported.retryable)
+        val unsupported = PhotoAttachmentReducer.reduce(
+            uploading,
+            PhotoEvent.UploadFailed("p", PhotoFailure.UploadUnsupported, PhotoFailure.UploadUnsupported.retryable),
+        )
+        assertEquals(PhotoState.Failed(PhotoFailure.UploadUnsupported, false), unsupported.single().state)
+        assertEquals(unsupported, PhotoAttachmentReducer.reduce(unsupported, PhotoEvent.RetryRequested("p")))
 
         val failed = PhotoAttachmentReducer.reduce(uploading, PhotoEvent.UploadFailed("p", PhotoFailure.UploadFailed, true))
         assertEquals(PhotoState.Uploading, PhotoAttachmentReducer.reduce(failed, PhotoEvent.RetryRequested("p")).single().state)
@@ -916,6 +926,34 @@ class SpaceProPhase2Test {
         )
         // Navigation is never refused for being connected.
         assertTrue(AppFunctionDispatcher.resolve("persona.open_agents", connectedToHub = true) is AppFunctionDispatcher.Outcome.Dispatch)
+    }
+
+    @Test
+    fun appFunctionOptionalIdsArePublishedAsNotRequired() {
+        // The compiler marks a parameter without a Kotlin default required, and androidx's request builder then refuses
+        // a call that leaves it out; the ids the descriptions say may be left out must stay optional.
+        val xml = File("build/generated/ksp/debug/resources/assets/persona_app_functions.xml")
+        assertTrue("generated App Functions XML is missing: ${xml.path}", xml.isFile)
+        val parameters = DocumentBuilderFactory.newInstance().newDocumentBuilder().parse(xml)
+            .getElementsByTagName("parameters")
+        val ids = (0 until parameters.length).map { parameters.item(it) as org.w3c.dom.Element }
+            .filter { it.childText("name") in setOf("machineId", "sessionId") }
+        assertEquals("openAgentWindow's two ids and openRemoteScreen's machineId", 3, ids.size)
+        ids.forEach { assertNotEquals("${it.childText("name")} is published as required", "true", it.childText("isRequired")) }
+    }
+
+    private fun org.w3c.dom.Element.childText(tag: String): String? =
+        (0 until childNodes.length).map { childNodes.item(it) }.firstOrNull { it.nodeName == tag }?.textContent?.trim()
+
+    @Test
+    fun remoteScreenForwardsOnlyTypingKeys() {
+        assertTrue(ScreenKeyForwarding.forwards(viewOnly = false, pageFocused = false, systemKey = false, gamepadButton = false))
+        // Back, volume and media keys, and controller buttons, stay with the system.
+        assertFalse(ScreenKeyForwarding.forwards(viewOnly = false, pageFocused = false, systemKey = true, gamepadButton = false))
+        assertFalse(ScreenKeyForwarding.forwards(viewOnly = false, pageFocused = false, systemKey = false, gamepadButton = true))
+        // View only never types, and a focused page already gets its keys directly.
+        assertFalse(ScreenKeyForwarding.forwards(viewOnly = true, pageFocused = false, systemKey = false, gamepadButton = false))
+        assertFalse(ScreenKeyForwarding.forwards(viewOnly = false, pageFocused = true, systemKey = false, gamepadButton = false))
     }
 
     @Test
