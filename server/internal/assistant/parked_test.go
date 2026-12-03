@@ -603,7 +603,7 @@ func TestGoldenParked(t *testing.T) {
 // Queue admission records DueAt before the relay drains. That receipt must not
 // invalidate the exact reminder which is still waiting to reach its supervisor.
 func TestParkedDueQueueReceiptKeepsReminderDeliverable(t *testing.T) {
-	s, _, todo := newSupervisedService(t)
+	s, f, todo := newSupervisedService(t)
 	ctx := t.Context()
 	args := waitingPark()
 	args["until"] = "2h"
@@ -637,8 +637,13 @@ func TestParkedDueQueueReceiptKeepsReminderDeliverable(t *testing.T) {
 	if entry, ok := s.digestEntry(ctx, due, ""); !ok || entry.Parked.Resent != 0 {
 		t.Fatalf("initial reminder changed resend number: %+v, ok=%v", entry, ok)
 	}
-	s.parkedDueDelivered(ctx, []superviseSignal{due})
-	if p := todoNow(s, todo.ID).Supervision.parking(); p == nil || p.DueDeliveredAt.IsZero() {
+	before := len(f.noticesTo("conv1"))
+	drainQueuedDigest(t, s, f)
+	notices := f.noticesTo("conv1")
+	if len(notices) != before+1 || !strings.Contains(notices[before], "signal=parked_due") {
+		t.Fatalf("initial due reminder did not reach the supervisor: %q", notices[before:])
+	}
+	if p := todoNow(s, todo.ID).Supervision.parking(); p == nil || p.DueDeliveredAt.IsZero() || p.DueResends != 0 {
 		t.Fatalf("delivery was not recorded: %+v", p)
 	}
 	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.parking().DueAt = time.Now().Add(-2 * time.Hour); return true }); err != nil {
