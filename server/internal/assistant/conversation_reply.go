@@ -6,8 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -15,7 +13,7 @@ import (
 const conversationReplyBy = "conversation_reply"
 
 // conversationReplyQuestion deliberately recognizes direct offers only. It is a
-// visibility safety net, never an authorization or a guessed set of choices.
+// best-effort assistant reminder, never user-facing pending work or authorization.
 func conversationReplyQuestion(reply string) string {
 	var fence string
 	for _, raw := range strings.Split(reply, "\n") {
@@ -29,7 +27,9 @@ func conversationReplyQuestion(reply string) string {
 			}
 			continue
 		}
-		if fence != "" || strings.HasPrefix(line, ">") || strings.HasPrefix(raw, "    ") || strings.HasPrefix(raw, "\t") {
+		if fence != "" || strings.HasPrefix(line, "#") ||
+			(strings.HasPrefix(line, "**") && strings.HasSuffix(line, "**")) ||
+			(strings.HasPrefix(line, "__") && strings.HasSuffix(line, "__")) || strings.HasPrefix(line, ">") || strings.HasPrefix(raw, "    ") || strings.HasPrefix(raw, "\t") {
 			continue
 		}
 		// Inline examples and quoted statements are evidence, not the assistant asking.
@@ -52,7 +52,7 @@ func conversationReplyQuestion(reply string) string {
 }
 
 // decisionCardInTurn checks successful tool results, not tool names mentioned in
-// prose. A rejected tool call cannot make an otherwise invisible question safe.
+// prose. A rejected question tool still leaves optional guidance useful.
 func decisionCardInTurn(items []proto.Item) bool {
 	calls := map[string]bool{}
 	for _, it := range items {
@@ -77,90 +77,28 @@ func decisionCardInTurn(items []proto.Item) bool {
 	return false
 }
 
-// conversationReplySettled uses the completed transcript, then rechecks the turn
-// under the work generation lock so a late read cannot resurrect a replied ask.
+// conversationReplySettled remembers optional guidance only. It never creates
+// work, interactions, notifications, or a turn-completion requirement.
 func (s *Service) conversationReplySettled(ctx context.Context, machine, sid string) {
 	c, ok := s.session(ctx, machine, sid)
 	if !ok || !c.Assistant || c.Archived || c.Starting || c.TurnError != "" ||
-		c.Status != proto.StatusDone && c.Status != proto.StatusIdle || !s.loadWork(ctx) {
-		return
-	}
-	k := [2]string{machine, sid}
-	s.work.mu.Lock()
-	s.work.init()
-	generation := s.work.generation[k]
-	old := s.work.entries[k]
-	done := old != nil && sameTurn(c, old.TurnAt) && old.Work.By == conversationReplyBy
-	s.work.mu.Unlock()
-	if done {
+		c.Status != proto.StatusDone && c.Status != proto.StatusIdle {
 		return
 	}
 	_, reply, items, err := s.lastTurnRead(ctx, machine, sid)
-	if err != nil || reply == "" || decisionCardInTurn(items) {
-		return
-	}
-	question := conversationReplyQuestion(reply)
-	if question == "" {
+	if err != nil {
 		return
 	}
 	now, ok := s.session(ctx, machine, sid)
-	if !ok || now.Starting || now.Status != proto.StatusDone && now.Status != proto.StatusIdle || !sameTurn(now, c.UpdatedAt) || now.PendingInteractions > 0 || len(now.Queued) > 0 {
+	if !ok || now.Starting || now.Status != proto.StatusDone && now.Status != proto.StatusIdle || !sameTurn(now, c.UpdatedAt) {
 		return
 	}
-	w := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, By: conversationReplyBy,
-		TurnAt: c.UpdatedAt, At: time.Now().UTC(), Line: workT(s.lang(ctx), "conversation_reply"),
-		Questions: []proto.Question{{Question: workT(s.lang(ctx), "conversation_reply_question", i18n.Args{"question": question})}}}
-	ix := workCard(machine, c, w, workCardPrefix+randomHex(6))
-	w.InteractionID = ix.ID
-	e := db.SessionWork{MachineID: machine, SessionID: sid, TurnAt: c.UpdatedAt, Work: w, InteractionID: ix.ID, UpdatedAt: w.At}
-	s.work.mu.Lock()
-	if s.work.generation[k] != generation {
-		s.work.mu.Unlock()
+	key := [2]string{machine, sid}
+	if conversationReplyQuestion(reply) == "" || decisionCardInTurn(items) {
+		s.conversationReplies.Delete(key)
 		return
 	}
-	if current := s.work.entries[k]; current != nil && (current.InteractionID != "" || current.TurnAt.After(e.TurnAt) || current.Work.By == conversationReplyBy && sameTurn(c, current.TurnAt)) {
-		s.work.mu.Unlock()
-		return
-	}
-	s.work.entries[k], s.work.cards[ix.ID] = &e, ix
-	s.work.mu.Unlock()
-	s.saveWork(e)
-	s.publishSoon()
-}
-
-// clearConversationReply is only a withdrawal of the inferred fallback. It never
-// records an answer or authorizes the operation described in the conversation.
-func (s *Service) clearConversationReply(ctx context.Context, machine, sid string) {
-	if !s.loadWork(ctx) {
-		return
-	}
-	var changed []db.SessionWork
-	s.work.mu.Lock()
-	s.work.init()
-	if machine != "" {
-		s.work.generation[[2]string{machine, sid}]++
-	}
-	for k, current := range s.work.entries {
-		if k[1] != sid || machine != "" && k[0] != machine {
-			continue
-		}
-		s.work.generation[k]++ // invalidate a transcript read already in flight
-		if current.Work.By != conversationReplyBy || current.InteractionID == "" {
-			continue
-		}
-		delete(s.work.cards, current.InteractionID)
-		current.InteractionID, current.Work.InteractionID = "", ""
-		current.Work.Deferred = true
-		current.UpdatedAt = time.Now().UTC()
-		changed = append(changed, *current)
-	}
-	s.work.mu.Unlock()
-	for _, e := range changed {
-		s.saveWork(e)
-	}
-	if len(changed) > 0 {
-		s.publishSoon()
-	}
+	s.conversationReplies.Store(key, time.Now())
 }
 
 // conversationReplyUnquoted drops examples while retaining an offer outside the
@@ -191,9 +129,16 @@ func conversationReplyUnquoted(line string) string {
 	return out.String()
 }
 
+// Guidance is transient: losing it on restart is harmless, unlike restoring an
+// inferred user obligation. A later settled reply replaces or clears it.
 func (s *Service) conversationReplyReminder(machine, sid, language string) string {
-	e, ok := s.workEntry([2]string{machine, sid})
-	if !ok || e.Work.By != conversationReplyBy || e.InteractionID == "" || e.Work.Deferred {
+	key := [2]string{machine, sid}
+	at, ok := s.conversationReplies.Load(key)
+	if !ok {
+		return ""
+	}
+	if time.Since(at.(time.Time)) > workCardTTL {
+		s.conversationReplies.Delete(key)
 		return ""
 	}
 	return prompts.RenderConversationReplyReminder(language)

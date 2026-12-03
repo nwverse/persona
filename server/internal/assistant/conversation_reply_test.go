@@ -3,9 +3,12 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -18,6 +21,9 @@ func TestConversationReplyQuestion(t *testing.T) {
 		{"!42 要不要上线，回『上线』我就按顺序做", true},
 		{"Would you like me to publish the update?", true},
 		{"Shall I proceed?", true},
+		{"# Decision\nShall I proceed?", true},
+		{"**Decision**\nShall I proceed?", true},
+		{"Would you like me to **publish**?", true},
 		{"続けましょうか？", true},
 		{"> Shall I proceed?", false},
 		{"```text\nShall I proceed?\n```", false},
@@ -54,237 +60,165 @@ func conversationReplyRig(t *testing.T, extra ...proto.Item) (*Service, *fakeHub
 	return s, f
 }
 
-func TestConversationReplyFallbackLifecycle(t *testing.T) {
-	s, _ := conversationReplyRig(t)
-	ctx := context.Background()
-	s.conversationReplySettled(ctx, "box", "lead")
-	cards := s.workCards()
-	if len(cards) != 1 || cards[0].Summary == "" || len(cards[0].Questions) != 1 || len(cards[0].Questions[0].Options) != 0 {
-		t.Fatalf("fallback missing or invented choices: %+v", cards)
+func assertNoConversationReplyWork(t *testing.T, s *Service) {
+	t.Helper()
+	if cards := s.workCards(); len(cards) != 0 {
+		t.Fatalf("unexpected cards: %+v", cards)
 	}
-	if !cards[0].Private || s.internalCard(cards[0]) {
-		t.Fatal("inferred ask can be delegated")
+	if asks := s.pendingQuestions(); len(asks) != 0 {
+		t.Fatalf("unexpected questions: %+v", asks)
 	}
-	s.conversationReplySettled(ctx, "box", "lead")
-	if len(s.workCards()) != 1 {
-		t.Fatal("duplicate fallback")
+	snap := s.snapshot(context.Background())
+	if len(snap.Interactions) != 0 {
+		t.Fatalf("snapshot interactions: %+v", snap.Interactions)
 	}
-	if s.conversationReplyReminder("box", "lead", "en") == "" {
-		t.Fatal("assistant was not reminded")
-	}
-	s.UserSpoke(ctx, SessionRef{MachineID: "box", SessionID: "lead"})
-	if len(s.workCards()) != 0 {
-		t.Fatal("user reply did not withdraw fallback")
-	}
-	if got := s.conversationReplyReminder("box", "lead", "en"); got != "" {
-		t.Fatalf("answered fallback still prompts for a card: %s", got)
-	}
-	s.conversationReplySettled(ctx, "box", "lead")
-	if len(s.workCards()) != 0 {
-		t.Fatal("old transcript resurrected a replied question")
+	if report := s.workReport(context.Background()); len(report.Sessions) != 0 {
+		t.Fatalf("pending work: %+v", report.Sessions)
 	}
 }
 
-func TestConversationReplyStructuredCardSuppressesFallback(t *testing.T) {
+func TestConversationReplyReminderOnly(t *testing.T) {
+	_, f := conversationReplyRig(t)
+	st := &workMemStore{}
+	s := newServiceOn(t, f, st)
+	ctx := context.Background()
+	s.conversationReplySettled(ctx, "box", "lead")
+	s.conversationReplySettled(ctx, "box", "lead")
+	assertNoConversationReplyWork(t, s)
+	st.wmu.Lock()
+	persisted := len(st.rows)
+	st.wmu.Unlock()
+	if persisted != 0 {
+		t.Fatalf("prose created %d persisted work entries", persisted)
+	}
+	// A native new message must not erase guidance before the next context is assembled.
+	s.UserSpoke(ctx, SessionRef{MachineID: "box", SessionID: "lead"})
+	s.TurnStarted(ctx, SessionRef{MachineID: "box", SessionID: "lead"})
+	out := s.contextResult(ctx, ContextParams{MachineID: "box", SessionID: "lead"}, "Live snapshot", "", true)
+	if !strings.Contains(out.Text, prompts.RenderConversationReplyReminder(string(s.lang(ctx)))) || !strings.Contains(out.Text, "ask_user") {
+		t.Fatalf("next live context has no reminder: %s", out.Text)
+	}
+	assertNoConversationReplyWork(t, s)
+	if got := f.pushed(); len(got) != 0 {
+		t.Fatalf("prose reminder pushed to user: %v", got)
+	}
+	if got := f.sentToAgents(); len(got) != 0 {
+		t.Fatalf("reminder woke an agent: %v", got)
+	}
+}
+
+func TestConversationReplyStructuredCardSuppressesReminder(t *testing.T) {
 	for _, name := range []string{"ask_user", "task_review"} {
 		for _, failed := range []bool{false, true} {
-			t.Run(name+map[bool]string{true: " rejected", false: " accepted"}[failed], func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s/failed=%v", name, failed), func(t *testing.T) {
 				s, _ := conversationReplyRig(t,
 					proto.Item{Kind: "tool_use", ToolName: name, ToolUseID: "call", ToolInput: json.RawMessage(`{"verdict":"needs_user"}`)},
 					proto.Item{Kind: "tool_result", ToolUseID: "call", IsError: failed})
 				s.conversationReplySettled(context.Background(), "box", "lead")
-				if got := len(s.workCards()); (got == 1) != failed {
-					t.Fatalf("cards=%d failed=%v", got, failed)
+				assertNoConversationReplyWork(t, s)
+				if got := s.conversationReplyReminder("box", "lead", "en"); (got != "") != failed {
+					t.Fatalf("reminder=%q failed=%v", got, failed)
 				}
 			})
 		}
 	}
 }
 
-func TestConversationReplyReplacementAndRestart(t *testing.T) {
+func TestConversationReplyTurnEnded(t *testing.T) {
+	s, _ := conversationReplyRig(t)
+	s.TurnEnded(context.Background(), SessionRef{MachineID: "box", SessionID: "lead"})
+	waitFor(t, "optional prose reminder", func() bool { return s.conversationReplyReminder("box", "lead", "en") != "" })
+	assertNoConversationReplyWork(t, s)
+}
+
+func TestConversationReplyHeadingsDoNotRemind(t *testing.T) {
+	for _, text := range []string{"# Shall I proceed?", "## 要不要上线", "**根上要不要修**", "__Shall I proceed?__"} {
+		t.Run(text, func(t *testing.T) {
+			s, f := conversationReplyRig(t)
+			f.answerNode(DeviceSessionItems, func(string, json.RawMessage) (any, error) {
+				return map[string]any{"items": []proto.Item{{Role: "assistant", Kind: proto.KindText, Text: text}}}, nil
+			})
+			s.conversationReplySettled(context.Background(), "box", "lead")
+			if got := s.conversationReplyReminder("box", "lead", "en"); got != "" {
+				t.Fatalf("heading triggered reminder: %s", got)
+			}
+			assertNoConversationReplyWork(t, s)
+		})
+	}
+}
+
+func TestConversationReplyNextSettledAnswerClearsReminder(t *testing.T) {
 	s, f := conversationReplyRig(t)
 	ctx := context.Background()
 	s.conversationReplySettled(ctx, "box", "lead")
-	e := entryOf(t, s, "lead")
-	// Restoring the durable work entry uses the same card ID and owner boundary.
-	ix, keep := s.cardBack(s.newWorkView(ctx), e, time.Now())
-	if !keep || ix == nil || ix.ID != e.InteractionID || !ix.Private {
-		t.Fatalf("restored=%+v keep=%v", ix, keep)
+	f.answerNode(DeviceSessionItems, func(string, json.RawMessage) (any, error) {
+		return map[string]any{"items": []proto.Item{{Role: "assistant", Kind: proto.KindText, Text: "The update remains local."}}}, nil
+	})
+	s.conversationReplySettled(ctx, "box", "lead")
+	if got := s.conversationReplyReminder("box", "lead", "en"); got != "" {
+		t.Fatalf("obsolete reminder: %s", got)
 	}
+}
+
+func TestConversationReplyLegacyCardsRetiredAfterUpgrade(t *testing.T) {
+	for _, alreadyUp := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hub_card=%v", alreadyUp), func(t *testing.T) {
+			_, f := conversationReplyRig(t)
+			ctx := context.Background()
+			st := &workMemStore{}
+			now := time.Now().UTC()
+			w := proto.WorkState{By: conversationReplyBy, Phase: proto.WorkBlocked, On: proto.WaitUser, TurnAt: now, InteractionID: "legacy-prose", Questions: []proto.Question{{Question: "Shall I proceed?"}}}
+			e := db.SessionWork{MachineID: "box", SessionID: "lead", TurnAt: now, UpdatedAt: now, InteractionID: w.InteractionID, Work: w}
+			if err := st.PutSessionWork(ctx, e); err != nil {
+				t.Fatal(err)
+			}
+			if alreadyUp {
+				f.mu.Lock()
+				f.hubCards = []proto.Interaction{workCard("box", stopped("lead", ""), w, e.InteractionID)}
+				f.mu.Unlock()
+			}
+			s := newServiceOn(t, f, st)
+			if !s.loadWork(ctx) {
+				t.Fatal("load failed")
+			}
+			assertNoConversationReplyWork(t, s)
+			restored := entryOf(t, s, "lead")
+			if restored.InteractionID != "" || restored.Work.Phase != "" || restored.WakeAt != nil {
+				t.Fatalf("legacy pending state retained: %+v", restored)
+			}
+			if ix, keep := s.cardBack(s.newWorkView(ctx), e, now); ix != nil || keep {
+				t.Fatalf("legacy card can return: %+v %v", ix, keep)
+			}
+			restarted := newServiceOn(t, f, st)
+			if !restarted.loadWork(ctx) {
+				t.Fatal("reload failed")
+			}
+			assertNoConversationReplyWork(t, restarted)
+		})
+	}
+}
+
+func TestConversationReplyExplicitReplacementStillWorks(t *testing.T) {
+	s, _ := conversationReplyRig(t)
+	ctx := context.Background()
+	s.conversationReplySettled(ctx, "box", "lead")
 	_, err := s.toolAskUser(ctx, "box", "lead", json.RawMessage(`{"questions":[{"question":"Publish the update?"}],"why_owner":"irreversible","wait":false}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(s.workCards()) != 0 {
-		t.Fatal("replacement ask_user did not remove fallback")
+	if len(s.pendingQuestions()) != 1 {
+		t.Fatal("explicit question missing")
 	}
 	if got := s.conversationReplyReminder("box", "lead", "en"); got != "" {
-		t.Fatalf("replaced fallback still prompts for a card: %s", got)
+		t.Fatalf("structured replacement retained reminder: %s", got)
 	}
-	if len(s.pendingQuestions()) != 1 {
-		t.Fatal("replacement card missing")
+	if len(s.workCards()) != 0 {
+		t.Fatal("explicit ask generated inferred work")
 	}
-	_ = f
 }
 
 func TestGoldenConversationReplyReminder(t *testing.T) {
 	for _, lang := range []string{"en", "zh-Hans", "ja"} {
 		golden(t, "conversation_reply."+lang, prompts.RenderConversationReplyReminder(lang))
-	}
-}
-
-func TestConversationReplyTurnEnded(t *testing.T) {
-	s, _ := conversationReplyRig(t)
-	s.TurnEnded(context.Background(), SessionRef{MachineID: "box", SessionID: "lead"})
-	waitFor(t, "prose-only question after turn ended", func() bool { return len(s.workCards()) == 1 })
-}
-
-func TestConversationReplyBackgroundTurnDoesNotAnswer(t *testing.T) {
-	s, f := conversationReplyRig(t)
-	ctx := context.Background()
-	s.conversationReplySettled(ctx, "box", "lead")
-	s.workStarted(ctx, "box", "lead", time.Now())
-	if len(s.workCards()) != 1 {
-		t.Fatal("background turn withdrew unanswered question")
-	}
-	f.mu.Lock()
-	f.sessions["box"][0].UpdatedAt = time.Now().Add(time.Minute)
-	f.mu.Unlock()
-	s.cardTick(ctx, s.newWorkView(ctx), [2]string{"box", "lead"}, time.Now())
-	if len(s.workCards()) != 1 {
-		t.Fatal("background completion withdrew unanswered question")
-	}
-}
-
-func TestConversationReplyPersistsAndDelivers(t *testing.T) {
-	_, f := conversationReplyRig(t)
-	st := &workMemStore{}
-	s := newServiceOn(t, f, st)
-	ctx := context.Background()
-	if err := st.PutSetting(ctx, settingsKey, map[string]any{"main": "main", "machine_id": "server", "main_machine_id": "server"}); err != nil {
-		t.Fatal(err)
-	}
-	s.conversationReplySettled(ctx, "box", "lead")
-	cards := s.workCards()
-	if len(cards) != 1 {
-		t.Fatalf("cards=%+v", cards)
-	}
-	id := cards[0].ID
-	restarted := newServiceOn(t, f, st)
-	snap := restarted.snapshot(ctx)
-	found := false
-	for _, ix := range snap.Interactions {
-		if ix.ID == id {
-			found = true
-			if !ix.Private {
-				t.Fatal("lost owner boundary after restart")
-			}
-			if ix.FoldedUnder != "main" || ix.FoldedUnderMachineID != "server" || ix.SessionID != "lead" || ix.MachineID != "box" {
-				t.Fatalf("request home or answer target lost: %+v", ix)
-			}
-		}
-	}
-	if !found {
-		t.Fatal("fallback not restored into the App snapshot")
-	}
-	answerCard(t, restarted, id, proto.Resolution{Answers: map[string]string{cards[0].Questions[0].Question: "Please keep it local."}})
-	if len(restarted.workCards()) != 0 {
-		t.Fatal("answered fallback still pending")
-	}
-	if got := f.sentToAgents(); len(got) != 1 {
-		t.Fatalf("answer delivered %d times: %v", len(got), got)
-	}
-}
-
-func TestConversationReplyLateReadCannotResurrect(t *testing.T) {
-	s, f := conversationReplyRig(t)
-	f.answerNode(DeviceSessionItems, func(string, json.RawMessage) (any, error) {
-		s.clearConversationReply(context.Background(), "box", "lead")
-		return map[string]any{"items": []proto.Item{{Role: "assistant", Kind: proto.KindText, Text: "Shall I proceed?"}}}, nil
-	})
-	s.conversationReplySettled(context.Background(), "box", "lead")
-	if len(s.workCards()) != 0 {
-		t.Fatal("late transcript read resurrected a replied ask")
-	}
-}
-
-// Identical words delivered by another conversation are not the owner's reply.
-// Exercise the real relay transport and turn-start hook before the native spoke.
-func TestConversationReplyRelayPreservesButNativeUserClears(t *testing.T) {
-	s, f := conversationReplyRig(t)
-	ctx := context.Background()
-	ref := SessionRef{MachineID: "box", SessionID: "lead"}
-	s.conversationReplySettled(ctx, ref.MachineID, ref.SessionID)
-	cards := s.workCards()
-	if len(cards) != 1 {
-		t.Fatalf("setup cards = %+v", cards)
-	}
-	id := cards[0].ID
-	var source proto.MessageSource
-	var tiedToUser bool
-	f.mu.Lock()
-	f.known[ref.SessionID] = true
-	f.onAssistantSend = func(_ *fakeHub, params map[string]any) {
-		raw, err := json.Marshal(params["message_source"])
-		if err == nil {
-			_ = json.Unmarshal(raw, &source)
-		}
-		_, tiedToUser = params["client_msg_id"]
-	}
-	f.mu.Unlock()
-	_, _, err := s.sendRelay(ctx, ref.MachineID, ref.SessionID, relayMsg{
-		From: "other-conversation", FromTitle: "Planning", Tool: "conversation_send", Text: "No", At: time.Now().UTC(),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if source.Kind != proto.SourceConversation || source.ConversationID != "other-conversation" || tiedToUser {
-		t.Fatalf("relay lost its non-user provenance: source=%+v tiedToUser=%v", source, tiedToUser)
-	}
-	s.TurnStarted(ctx, ref)
-	if got := s.workCards(); len(got) != 1 || got[0].ID != id {
-		t.Fatalf("relayed No withdrew or replaced the fallback: %+v", got)
-	}
-	// UserSpoke is the hub event for native app/browser input, never relay delivery.
-	s.UserSpoke(ctx, ref)
-	if got := s.workCards(); len(got) != 0 {
-		t.Fatalf("native user input did not withdraw the fallback: %+v", got)
-	}
-	if e := entryOf(t, s, ref.SessionID); e.InteractionID != "" || !e.Work.Deferred {
-		t.Fatalf("native withdrawal was not recorded: %+v", e)
-	}
-}
-
-func TestConversationReplyReminderRequiresActiveFallbackAfterRestart(t *testing.T) {
-	for _, withdrawn := range []string{"answered", "missing interaction", "deferred"} {
-		t.Run(withdrawn, func(t *testing.T) {
-			_, f := conversationReplyRig(t)
-			st := &workMemStore{}
-			s := newServiceOn(t, f, st)
-			ctx := context.Background()
-			s.conversationReplySettled(ctx, "box", "lead")
-			if s.conversationReplyReminder("box", "lead", "en") == "" {
-				t.Fatal("active fallback has no reminder")
-			}
-			switch withdrawn {
-			case "answered":
-				s.UserSpoke(ctx, SessionRef{MachineID: "box", SessionID: "lead"})
-			default:
-				e := entryOf(t, s, "lead")
-				if withdrawn == "missing interaction" {
-					e.InteractionID = ""
-				} else {
-					e.Work.Deferred = true
-				}
-				s.putWork(ctx, e)
-			}
-			restarted := newServiceOn(t, f, st)
-			if !restarted.loadWork(ctx) {
-				t.Fatal("work did not reload")
-			}
-			if got := restarted.conversationReplyReminder("box", "lead", "en"); got != "" {
-				t.Fatalf("withdrawn fallback reminder survived restart: %s", got)
-			}
-		})
 	}
 }

@@ -903,8 +903,13 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		if held && escalates {
 			conclusion.RaisedBy = self // told when it is pushed, whoever the task's ledger names by then
 		}
+		s.conversationReplies.Range(func(key, _ any) bool {
+			if key.([2]string)[1] == self {
+				s.conversationReplies.Delete(key)
+			}
+			return true
+		})
 		carded := s.askConclusion(ctx, t, conclusion)
-		s.clearConversationReply(ctx, "", self)
 		if held && !s.waitsForBriefing(t.ID) { // the ask was not kept as held: nothing would push it later
 			held, notHeld = false, waitNotKept
 		}
