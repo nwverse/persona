@@ -1239,6 +1239,7 @@ func (s *Service) view(ctx context.Context, withArchived bool, space ...string) 
 }
 
 func (s *Service) viewWithSettings(ctx context.Context, v Settings, withArchived bool, space ...string) assistantView {
+	v.Leaders = s.listedDirectionLeaders(ctx, v.Leaders)
 	sp := ""
 	if len(space) > 0 {
 		sp = space[0]

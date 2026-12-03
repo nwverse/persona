@@ -541,7 +541,7 @@ func TestDuplicateHints(t *testing.T) {
 		{MachineID: "mac", SessionID: "zzz", Cwd: "/code/app", Title: "无关的事", State: proto.StateWorking},
 		{MachineID: "mac", SessionID: "yyy", Cwd: "/code/app", Title: "侧边栏扩展页面", State: proto.StateIdle},
 	}
-	got := strings.Join(duplicateHints(task, todos, sessions), "\n")
+	got := strings.Join(duplicateHints(task, todos, sessions, nil), "\n")
 	for _, want := range []string{"任务「iPad 侧边栏」（t1）也提到 #2813", "任务「iOS 侧边栏显示扩展的页面」（t2）标题相近", "Agent「侧边栏扩展页面」"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("lacks %q:\n%s", want, got)

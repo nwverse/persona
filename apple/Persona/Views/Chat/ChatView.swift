@@ -965,8 +965,26 @@ struct ChatView: View {
         let items = branchView?.visibleItems ?? store.items
         // Frozen: the items up to the snapshot (they are in transcript order); what comes after waits.
         let cut = branchView != nil ? items.count : (frozen.map { f in Self.prefixCount(items) { ($0.seq, $0.part) <= (f.seq, f.part) } } ?? items.count)
-        let allFeed = branchView?.visibleFeed ?? (style == .assistant ? ChatLines.drawnFeed(TasksStore.shared.feed(shownKey.sessionID, includeBeforeClear: store.showingEarlierHistory)) : [])
-        let feedEarliest = style == .assistant && branchView?.viewingHistory != true && store.hasMore ? ChatLines.loadedFrom(items.prefix(cut)) : nil
+        let visibleItems = items.prefix(cut)
+        let feedWindow = ChatLines.feedWindow(
+            assistant: style == .assistant,
+            viewingBranchHistory: branchView?.viewingHistory == true,
+            loadedOnce: store.loadedOnce,
+            hasMore: store.hasMore,
+            reloadingHistory: store.isReloadingHistory,
+            items: visibleItems
+        )
+        let allFeed: [FeedItem]
+        if feedWindow.holdUnanchored {
+            allFeed = []
+        } else if let branchFeed = branchView?.visibleFeed {
+            allFeed = branchFeed
+        } else if style == .assistant {
+            allFeed = ChatLines.drawnFeed(TasksStore.shared.feed(shownKey.sessionID, includeBeforeClear: store.showingEarlierHistory))
+        } else {
+            allFeed = []
+        }
+        let feedEarliest = feedWindow.earliest
         let kids = model.childRows(shownKey)
         scratch.childRows = kids
         let modes = branchView?.viewingHistory == true ? [] : shownModes(until: frozen == nil ? nil : items[..<cut].last(where: { $0.ts != nil })?.ts ?? .distantPast)
@@ -975,6 +993,7 @@ struct ChatView: View {
         let key = ChatScratch.LinesKey(store: "\(shownKey.machineID)/\(shownKey.sessionID)", version: frozen == nil ? store.version : cut,
                                        first: items.first?.id, live: branchView?.viewingHistory == true ? nil : (frozen == nil ? liveTurnID : frozen?.live), open: openWork,
                                        runs: openRuns, frozen: branchView != nil ? nil : frozen, feed: ChatLines.feedKey(allFeed), feedEarliest: feedEarliest,
+                                       holdUnanchoredFeed: feedWindow.holdUnanchored,
                                        streaming: branchView?.viewingHistory == true ? false : (drawsLive && (frozen.map { !$0.text.isEmpty } ?? liveShown)),
                                        quietAgents: quietSubagents, workflowCalls: workflowCalls,
                                        day: style == .assistant ? Calendar.current.startOfDay(for: .now) : nil,
@@ -8867,6 +8886,8 @@ final class ChatScratch {
         var feed: [String] = []
         /// Earliest loaded transcript timestamp while `hasMore` is true (clips historical feed cards).
         var feedEarliest: Date? = nil
+        /// Withholds unanchored historical feed cards during cold load or unanchored reloads.
+        var holdUnanchoredFeed = false
         /// The running turn's next words are streaming (`ChatLines.lines`).
         var streaming = false
         /// Subagent status affects the running summary even when all cards are folded.

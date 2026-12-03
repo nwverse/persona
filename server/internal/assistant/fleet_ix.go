@@ -2006,6 +2006,7 @@ func (s *Service) takePending(expected *pending) *pending {
 		return nil
 	}
 	delete(s.fleet.interactions, expected.ix.ID)
+	s.notePreparedEndedLocked(p)
 	if p.orphaned != nil {
 		p.orphaned.Stop()
 	}
@@ -2030,6 +2031,7 @@ func (s *Service) finishInteraction(id string) {
 	p, ok := s.fleet.interactions[id]
 	delete(s.fleet.interactions, id)
 	if ok {
+		s.notePreparedEndedLocked(p)
 		if p.orphaned != nil {
 			p.orphaned.Stop()
 		}
