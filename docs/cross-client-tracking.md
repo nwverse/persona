@@ -48,7 +48,7 @@
 2. **Impact**: Without cross-client adoption, users enabling the Task Kernel experiment on Web cannot inspect or act on Core Tasks and split Personal To-dos consistently from mobile clients, stalling migration off the monolithic to-dos surface.
 3. **Rollout**: Assistant-scoped Labs switch `tasks_kernel` (default off) with optimistic locking; older hubs omitting `tasks_kernel` remain on the standard `/todos` flow with lossless rollback.
 4. **Client status**:
-   - **Server** (`experiment`): Core Tasks contracts, Personal To-dos, and modular task workspace routes are gated behind assistant-scoped `tasks_kernel` (default off) and roster capability flags.
+   - **Server** (`experiment`): Core Tasks contracts, Personal To-dos, and modular task workspace routes are gated behind assistant-scoped `tasks_kernel` (default off) and roster capability flags. Task Workspace returns Core summaries for immediate relatives and offers an opt-in board read for the direction tree.
    - **Web** (`experiment`): Labs toggle `tasks_kernel` (default off) activates `/tasks` (`TasksBasicPage`) and split Personal To-dos views via `tasks_contracts_v1` capability discovery.
    - **iOS** (`gap`): No Core Tasks `/tasks` view or `tasks_kernel` Labs capability handling; remains on the existing To-dos surface.
    - **Android** (`gap`): No Core Tasks `/tasks` view or `tasks_kernel` capability routing; remains on the existing To-dos surface.

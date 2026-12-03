@@ -201,6 +201,48 @@ func (s *Store) ClaimExternalWatchHit(ctx context.Context, id assistantwire.Exte
 	return out, claimed, err
 }
 
+// ReleaseExternalWatchHit rolls back a previously claimed trigger of (watch_id, event_key)
+// when downstream delivery fails with a definite error, allowing a subsequent worker retry
+// to re-claim the hit. For one-shot watches that completed on claim, it restores active status
+// and re-enables the paired binding without overriding a manual pause.
+func (s *Store) ReleaseExternalWatchHit(ctx context.Context, id assistantwire.ExternalWatchID, eventKey string, now time.Time) error {
+	now = now.UTC()
+	return s.database.Transaction(ctx, func(tx pgx.Tx) error {
+		cur, err := scanWatch(tx.QueryRow(ctx, `SELECT `+watchSelectColumns+` FROM assistant_external_watches WHERE id = $1 FOR UPDATE`, id))
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `
+			DELETE FROM assistant_external_watch_hits
+			WHERE watch_id = $1 AND event_key = $2`, id, eventKey)
+		if err != nil || tag.RowsAffected() == 0 {
+			return err
+		}
+		nextStatus := cur.Status
+		reopen := cur.OneShot && cur.Status == assistantwire.ExternalWatchCompleted
+		if reopen {
+			nextStatus = assistantwire.ExternalWatchActive
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE assistant_external_watches
+			SET trigger_count = GREATEST(trigger_count - 1, 0), updated_at = $2, status = $3
+			WHERE id = $1`, id, now, nextStatus); err != nil {
+			return err
+		}
+		if reopen {
+			_, err = tx.Exec(ctx, `
+				UPDATE assistant_external_bindings
+				SET policy = jsonb_set(policy, '{mode}', '"realtime"'::jsonb)
+				WHERE target_kind = 'watch' AND target_id = $1`, id)
+			return err
+		}
+		return nil
+	})
+}
+
 // activeWatchesForPath loads all active watch rules bound to any reference in path.
 func activeWatchesForPath(ctx context.Context, tx pgx.Tx, path []assistantwire.ExternalRef) ([]assistantwire.ExternalWatch, error) {
 	rows, err := tx.Query(ctx, `

@@ -1286,7 +1286,7 @@ func (s *Service) todoRoutes() {
 				if !paged {
 					// The board is the same complete projection as Counts. The closed_limit option bounds the rows a list
 					// client has to parse; it does not silently create a second, smaller set of board totals.
-					board = s.todoBoardOf(ctx, list, p, directions, prefs.FoldChildren, counts)
+					board = s.todoBoardOf(ctx, list, p, directions, todoBoardOptions{foldChildren: prefs.FoldChildren, listCounts: &counts})
 					if revision.rows == s.trevision.writes.Load() {
 						countRevision = s.todoCountRevision(revision.rows, cfg, board.Counts)
 					}
