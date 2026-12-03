@@ -25,6 +25,145 @@
       },
       "extractionState": "manual"
     },
+    "Accept %lld tasks?": {
+      "comment": "Accept All's confirmation title: how many tasks one press accepts.",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Accept %lld task?"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Accept %lld tasks?"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld件のタスクを承認しますか？"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通过这 %lld 项任务？"
+          }
+        }
+      }
+    },
+    "Accept All %lld": {
+      "comment": "Accept All in the main conversation's Needs You tray: the count of finished tasks waiting only for the owner's check.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Accept All %lld"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すべて承認 %lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部通过 %lld"
+          }
+        }
+      }
+    },
+    "Accept All [Accept All Confirm]": {
+      "comment": "Accept All's confirmation button.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Accept All"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すべて承認"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部通过"
+          }
+        }
+      }
+    },
+    "Accepted %lld tasks": {
+      "comment": "Accept All's result when every task was taken.",
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Accepted %lld task"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Accepted %lld tasks"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld件を承認しました"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已通过 %lld 项任务"
+          }
+        }
+      }
+    },
+    "Accepted %lld · %lld left to look at one by one": {
+      "comment": "Accept All's result when some tasks were not taken: accepted, then left for the owner.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Accepted %1$lld · %2$lld left to look at one by one"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$lld件を承認 · 残り%2$lld件は1件ずつ確認してください"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已通过 %1$lld 项 · 还有 %2$lld 项需逐项查看"
+          }
+        }
+      }
+    },
     "Fill Passwords Into an App?": {
       "comment": "The hand-off card's title when computer_run fills a sign-in into an app on a Mac (#20352).",
       "localizations": {
@@ -48,6 +187,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Only finished tasks waiting for your check are accepted. Decisions, questions and approvals stay here for you to answer one by one.": {
+      "comment": "Accept All's confirmation message.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only finished tasks waiting for your check are accepted. Decisions, questions and approvals stay here for you to answer one by one."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完了して確認待ちのタスクだけを承認します。判断・質問・承認依頼はここに残り、1件ずつ対応します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只会通过已完成、等你验收的任务。需要你拍板的决定、提问和审批仍留在这里，逐项处理。"
+          }
+        }
+      }
     },
     "Start Fresh (/clear)": {
       "extractionState": "manual",

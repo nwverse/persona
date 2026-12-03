@@ -570,6 +570,9 @@ struct AssistantActionBar: View {
     /// The open tray's rows, measured: the tray is as tall as they are, up to its cap.
     @State private var listHeight: CGFloat = 0
     @State private var removing: TodoItem?
+    /// Accept All's question, open while it asks (`AcceptAllRequest`), and whether its press is on its way (#21863).
+    @State private var acceptAllPending: AcceptAllRequest?
+    @State private var acceptingAll = false
     /// Needs You's rows opened in place into their answerable card (`Row.id`), and the ones whose card was drawn once:
     /// a card stays in the tree (folded to nothing) after it closes, so a PlanCard's remember choice and a MessageCard's
     /// edit are still there when the row opens again.
@@ -679,6 +682,14 @@ struct AssistantActionBar: View {
         }
         #endif
         .confirmTaskRemoval($removing)
+        .accessibleConfirmationDialog(acceptAllPending.map { String(localized: "Accept \($0.items.count) tasks?") } ?? "",
+                                      isPresented: Binding(get: { acceptAllPending != nil }, set: { if !$0 { acceptAllPending = nil } }),
+                                      titleVisibility: .visible, hasCancel: true, presenting: acceptAllPending) { request in
+            Button("Accept All [Accept All Confirm]") { Task { await acceptAll(request) } }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("Only finished tasks waiting for your check are accepted. Decisions, questions and approvals stay here for you to answer one by one.")
+        }
         .tabActiveTask {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(60)) } catch { return }
@@ -687,6 +698,54 @@ struct AssistantActionBar: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("action-bar")
+    }
+
+    /// The main conversation's id when `conversation` is it (the web's `directWaiting`): only there is Accept All offered.
+    static func mainConversation(_ conversation: String) -> String? {
+        let model = AppModel.shared
+        guard let main = model.assistantMain?.sessionID, !main.isEmpty, main == conversation, model.api != nil else { return nil }
+        return main
+    }
+
+    /// What Accept All sends for the tray's task rows: their to-dos that are plain verifications with no question of
+    /// their own Agents waiting (`AcceptAllVerifications`).
+    static func acceptAllItems(_ rows: [ActionTrayContent.Row]) -> [AcceptAllVerifications.Item] {
+        let ids = rows.compactMap { row -> String? in
+            if case .entry(.task(let id, _, _)) = row { return id }
+            return nil
+        }
+        guard ids.count >= AcceptAllVerifications.minimum else { return [] }
+        let store = TasksStore.shared
+        let interactions = AppModel.shared.aggregatePendingInteractions
+        return AcceptAllVerifications.items(ids, todo: { store.todos[$0] }, liveAsks: { todo in
+            let agents = Set(todo.activeAgents.map { "\($0.machineID)/\($0.sessionID)" })
+            return interactions.filter { agents.contains("\($0.machineID)/\($0.sessionID)") && $0.delegating != true }.count
+        })
+    }
+
+    /// Sends Accept All and says what became of it: all taken, some left for one by one, or why nothing was.
+    private func acceptAll(_ request: AcceptAllRequest) async {
+        guard !acceptingAll else { return }
+        guard let api = AppModel.shared.api else {
+            AppModel.shared.toast = Toast(String(localized: "Couldn't accept: \(String(localized: "Not connected to a hub [Todo Store 04f822]"))"), style: .error)
+            return
+        }
+        acceptingAll = true
+        defer {
+            acceptingAll = false
+            store.reloadTodos()
+        }
+        do {
+            let reply = try await api.acceptVerifications(conversation: request.conversation, items: request.items)
+            if reply.left == 0 {
+                AppModel.shared.toast = Toast(String(localized: "Accepted \(reply.done) tasks"), style: .success)
+            } else {
+                AppModel.shared.toast = Toast(String(localized: "Accepted \(reply.done) · \(reply.left) left to look at one by one"),
+                                              style: reply.done > 0 ? .info : .error)
+            }
+        } catch {
+            AppModel.shared.toast = Toast(String(localized: "Couldn't accept: \(error.localizedDescription)"), style: .error)
+        }
     }
 
     static func content(_ conversation: String, key: SessionKey? = nil) -> ActionTrayContent {
@@ -771,6 +830,28 @@ struct AssistantActionBar: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("action-tray.finished-link")
+                }
+                // Accept All beside All in the main conversation's Needs You (#21863): only with two or more plain
+                // verifications; it asks once, naming the count, and the hub accepts each one it still finds one.
+                if tray == .needsYou, let main = Self.mainConversation(conversation) {
+                    let items = Self.acceptAllItems(rows)
+                    if items.count >= AcceptAllVerifications.minimum {
+                        Button {
+                            Haptics.tap()
+                            acceptAllPending = AcceptAllRequest(conversation: main, items: items)
+                        } label: {
+                            HStack(spacing: Theme.Space.xs) {
+                                if acceptingAll { ProgressView().controlSize(.mini) }
+                                Text("Accept All \(items.count)")
+                            }
+                            .dockCapsule(.selected).fixedSize()
+                            .tapTargetHeight()
+                            .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(acceptingAll)
+                        .accessibilityIdentifier("action-tray.accept-all")
+                    }
                 }
                 // The board has everything; of what finished, the trays list only the last 24 hours' (Finished).
                 Button {
@@ -1315,4 +1396,10 @@ struct AssistantTrayActivityLine: View {
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("action-tray.activity")
     }
+}
+
+/// Accept All's question while it is open: the main conversation and what the press sends (#21863).
+struct AcceptAllRequest: Equatable {
+    var conversation: String
+    var items: [AcceptAllVerifications.Item]
 }
