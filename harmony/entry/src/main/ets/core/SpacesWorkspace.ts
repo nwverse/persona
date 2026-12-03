@@ -500,3 +500,141 @@ export function buildSaveSpaceMdPayload(content: string, baseDigest: string): Re
   payload['base_digest'] = baseDigest;
   return payload;
 }
+
+// ---------------------------------------------------------------------------
+// Conversation Information Categories & ExtensionTrust (#13500, Wave 27D)
+// ---------------------------------------------------------------------------
+
+export interface ConversationCategories {
+  readonly categories: string[];
+  readonly floor: string[];
+  readonly removed: string[];
+}
+
+export type ExtensionTrustLevel = 'owner' | 'third_party';
+export type ExtensionGrantAction = 'grant' | 'revoke';
+
+export interface ExtensionTrust {
+  readonly extension: string;
+  readonly trust: ExtensionTrustLevel;
+  readonly categories: string[];
+  readonly revision: string;
+}
+
+export interface ExtensionTrustListResponse {
+  readonly items: ExtensionTrust[];
+  readonly default_revision: string;
+  readonly supports_grant_patch: boolean;
+}
+
+export function conversationCategoriesPath(sessionId: string): string {
+  return '/api/v1/assistant/conversations/' + encodeURIComponent((sessionId || '').trim()) + '/categories';
+}
+
+export function parseConversationCategories(raw: Record<string, Object> | undefined | null): ConversationCategories {
+  const rec = asRecord(raw);
+  return {
+    categories: strArray(rec, 'categories'),
+    floor: strArray(rec, 'floor'),
+    removed: strArray(rec, 'removed')
+  };
+}
+
+export function isCategoryRemovable(cats: ConversationCategories | null | undefined, category: string): boolean {
+  if (!cats) return false;
+  return !cats.floor.includes(category);
+}
+
+export function buildConversationCategoriesPayload(
+  add: readonly string[] = [],
+  remove: readonly string[] = []
+): Record<string, Object> {
+  const payload: Record<string, Object> = {};
+  if (add.length > 0) payload['add'] = add.slice() as Object;
+  if (remove.length > 0) payload['remove'] = remove.slice() as Object;
+  return payload;
+}
+
+export function extensionTrustListPath(): string {
+  return '/api/v1/assistant/extension-trust';
+}
+
+export function extensionTrustPath(extensionId: string): string {
+  return '/api/v1/assistant/extension-trust/' + encodeURIComponent((extensionId || '').trim());
+}
+
+export function parseExtensionTrust(raw: Object | undefined | null): ExtensionTrust {
+  const rec = asRecord(raw);
+  const rawTrust = str(rec, 'trust');
+  return {
+    extension: str(rec, 'extension'),
+    trust: rawTrust === 'owner' ? 'owner' : 'third_party',
+    categories: strArray(rec, 'categories'),
+    revision: str(rec, 'revision')
+  };
+}
+
+export function parseExtensionTrustList(raw: Record<string, Object> | undefined | null): ExtensionTrustListResponse {
+  const rec = asRecord(raw);
+  const listRaw = Array.isArray(rec['items']) ? (rec['items'] as Object[]) : [];
+  const items: ExtensionTrust[] = [];
+  for (const item of listRaw) {
+    items.push(parseExtensionTrust(item));
+  }
+  return {
+    items,
+    default_revision: str(rec, 'default_revision'),
+    supports_grant_patch: bool(rec, 'supports_grant_patch', false)
+  };
+}
+
+export function trustForExtension(
+  items: readonly ExtensionTrust[],
+  extensionId: string,
+  defaultRevision: string = ''
+): ExtensionTrust {
+  const found = items.find((item: ExtensionTrust): boolean => item.extension === extensionId);
+  if (found) return found;
+  return {
+    extension: extensionId,
+    trust: 'third_party',
+    categories: [],
+    revision: defaultRevision
+  };
+}
+
+export function isExtensionTrustEditable(readOnly: boolean, pluginSource: string): boolean {
+  if (readOnly) return false;
+  return !['dev', 'hub.json', 'manager.json'].includes((pluginSource || '').trim());
+}
+
+export function buildExtensionTrustPutPayload(
+  trust: ExtensionTrustLevel,
+  categories: readonly string[],
+  expectedRevision?: string
+): Record<string, Object> {
+  const cats = INFO_CATEGORIES.filter((c: string): boolean => categories.includes(c));
+  const payload: Record<string, Object> = {
+    trust,
+    categories: cats as Object
+  };
+  if (expectedRevision !== undefined && expectedRevision !== '') {
+    payload['expected_revision'] = expectedRevision;
+  }
+  return payload;
+}
+
+export function buildExtensionTrustPatchPayload(
+  category: string,
+  action: ExtensionGrantAction
+): Record<string, Object> {
+  return {
+    category,
+    action
+  };
+}
+
+export function isExtensionTrustMovedConflict(status: number, code: string = ''): boolean {
+  return status === 409 && (!code || code === 'extension_trust_moved');
+}
+

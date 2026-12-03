@@ -38,7 +38,8 @@ import { BoundRow, reconcileBoundRows } from '../models/RowBinding';
 import { MarkdownText } from './MarkdownText';
 import { Tokens } from '../design/Tokens';
 import { DeviceLook, deviceLook } from '../models/DeviceLook';
-import { tr } from '../design/Strings';
+import { tr, trError } from '../design/Strings';
+import { KBConfirmedFactsCard, KBCorrectionsSection, KBTrashSheet } from './KBCorrectionsViews';
 import { common } from '@kit.AbilityKit';
 import { nativeMeetingServices } from '../platform/NativeMeetingServices';
 import { MeetingOccurrence } from '../models/MeetingCalendarReminders';
@@ -222,6 +223,7 @@ export struct KnowledgeWorkspacePage {
   @Param editRevision: number = 0;
   @Param phoneRecordingDetail: boolean = false;
   @Local metadataSheet: boolean = false;
+  @Local trashSheetOpen: boolean = false;
   @Local localMeetings: boolean = false;
   @Param meetingMenu:PhoneMeetingOptions|undefined=undefined;
   @Local fallbackMeetingMenu:PhoneMeetingOptions=new PhoneMeetingOptions();
@@ -797,6 +799,16 @@ export struct KnowledgeWorkspacePage {
             .responseRegion(ButtonStyles.touchRegion(38))
             .bindMenu(this.knowledgeFilters).id('knowledge.filters')
         if (this.initialKind !== 'recordings') {
+          if (this.workspace.kind === 'projects') {
+            Button({ type: ButtonType.Circle }) {
+              SymbolGlyph($r('sys.symbol.trash')).fontSize('16vp').fontColor([Colors.link])
+            }
+            .width(38).height(38).padding(0).backgroundColor(Colors.surface)
+            .responseRegion(ButtonStyles.touchRegion(38))
+            .accessibilityText(tr('kb_trash_title'))
+            .onClick(() => { Haptics.tap(); this.trashSheetOpen = true; })
+            .id('knowledge.trash.open')
+          }
           Button({type:ButtonType.Capsule}) {
             Row({space:4}) {
               SymbolGlyph($r('sys.symbol.book')).fontSize('14vp').fontColor([Colors.link]).accessibilityLevel('no')
@@ -884,6 +896,13 @@ export struct KnowledgeWorkspacePage {
       }.cachedCount(5).width('100%').height('100%') }.onRefreshing(() => {
         this.workspace.refresh().finally(() => { this.refreshing=false; });
       }).layoutWeight(1).width('100%').id('knowledge.entries')
+      Column() {}
+        .width(0).height(0)
+        .bindSheet($$this.trashSheetOpen, this.trashSheetBuilder(), {
+          height: SheetSize.LARGE,
+          showClose: false,
+          backgroundColor: Colors.sheetBackground
+        })
     }.width('100%').height('100%').padding({left:this.knowledgeSidePadding(),right:this.knowledgeSidePadding(),top:this.landingMenu ? 4 : 6,bottom:8}).backgroundColor(Colors.grouped)
       .onAreaChange((_:Area,area:Area)=>{ const w=Number(area.width); if (Number.isFinite(w) && w>0 && Math.abs(w-this.rootWidth)>0.5) this.rootWidth=w; })
   }
@@ -1137,6 +1156,45 @@ export struct KnowledgeWorkspacePage {
 
   private askPersona(): void {
     this.workspace.askPersona().then((row: ResourceRow | undefined) => { if (row) this.onChat(row); }).catch(() => undefined);
+  }
+
+  @Builder trashSheetBuilder() {
+    KBTrashSheet({
+      workspace: this.workspace,
+      onRestored: () => { void this.workspace.refresh(); },
+      onClose: () => { this.trashSheetOpen = false; }
+    })
+  }
+
+  private confirmDeleteProject(): void {
+    if (!this.workspace.canDeleteProject()) return;
+    const title = this.workspace.selected.title || this.workspace.selected.id;
+    const generation = this.model.connectionGeneration(), scope = this.model.scope(), target = this.workspace.selected.key();
+    this.getUIContext().showAlertDialog({
+      title: tr('kb_project_delete'),
+      message: tr('kb_project_delete_confirm') + '\n' + title,
+      primaryButton: { value: tr('cancel'), action: () => {} },
+      secondaryButton: {
+        value: tr('delete'),
+        action: () => {
+          if (!this.model.owns(generation, scope) || this.workspace.selected.key() !== target) return;
+          void this.runDeleteProject();
+        }
+      }
+    });
+  }
+
+  private async runDeleteProject(): Promise<void> {
+    const trashed = await this.workspace.deleteProject();
+    if (!trashed) {
+      if (this.workspace.error) toastCenter.error(trError(this.workspace.error));
+      return;
+    }
+    Haptics.success();
+    const id = trashed.id;
+    toastCenter.success(tr('kb_project_deleted_toast').replace('{name}', trashed.name || trashed.slug), tr('undo'), () => {
+      void this.workspace.restoreTrashedProject(id);
+    });
   }
 
   private confirmDeleteRecording(): void {
@@ -1714,10 +1772,25 @@ export struct KnowledgeWorkspacePage {
           }.width('100%').alignItems(HorizontalAlign.Start)
         }
         this.relatedEntries(UIUtils.makeBinding((): Record<string, Object> => this.workspace.detail))
+        if (this.workspace.selected.path !== 'recordings') {
+          KBConfirmedFactsCard({ workspace: this.workspace, compact: this.listCompact() })
+        }
+        KBCorrectionsSection({
+          workspace: this.workspace,
+          compact: this.listCompact(),
+          onOpenLink: (item: Record<string, Object>) => this.openRelated(item)
+        })
         if (Wire.text(Wire.object(this.workspace.detail, 'meta'), 'url')) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('knowledge_open_link')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('knowledge_open_link', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('knowledge_open_link')).bindTips(tr('knowledge_open_link')).onClick(() => this.openSafeLink(Wire.text(Wire.object(this.workspace.detail, 'meta'), 'url')))
         if (Wire.text(this.workspace.detail, 'path')) Text(Wire.text(this.workspace.detail, 'path'))
           .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor($r('sys.color.font_secondary')).width('100%')
+        if (this.workspace.selected.path === 'projects') {
+          Button(tr('kb_project_delete')).attributeModifier(ButtonStyles.quiet)
+            .fontColor(Colors.danger)
+            .enabled(this.workspace.canDeleteProject())
+            .onClick(() => this.confirmDeleteProject())
+            .id('knowledge.project.delete')
+        }
         if (this.workspace.selected.path === 'recordings') Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('knowledge_forget_recording')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('knowledge_forget_recording', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('knowledge_forget_recording')).bindTips(tr('knowledge_forget_recording')).enabled(this.workspace.canDeleteRecording()).onClick(() => this.confirmDeleteRecording()).id('knowledge.recording.delete')
       }.padding(Tokens.page).width('100%').alignItems(HorizontalAlign.Start)
     }.align(Alignment.TopStart).scrollable(ScrollDirection.Vertical).scrollBar(BarState.Auto).width('100%').height('100%')

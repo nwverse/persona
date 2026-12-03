@@ -128,6 +128,14 @@ import { nativeReadAloud, NativeReadAloudController } from '../platform/NativeRe
 import { buildTextSharedData, nativeHarmonyShare } from '../platform/NativeHarmonyShare';
 import { buildConversationSharePayload } from '../core/HarmonySharePayload';
 import { NativeVisionTools } from '../platform/NativeVisionTools';
+import type { ConversationCategories } from '../core/SpacesWorkspace';
+import {
+  buildConversationCategoriesPayload,
+  conversationCategoriesPath,
+  infoCategoryLabelKey,
+  isCategoryRemovable,
+  parseConversationCategories
+} from '../core/SpacesWorkspace';
 
 const EMPTY_AGENT_EVENT: AgentEventDisplay = { label: '', title: '', body: '', meta: '', tone: 'normal' };
 
@@ -1447,6 +1455,10 @@ export struct Conversation {
   @Local agentComposerHeight: number = 0;
   @Local private assistantFooterHeight: number = 0;
   @Local private assistantDockVisible: boolean = false;
+  @Local private spaceCats: ConversationCategories | null = null;
+  @Local private spaceCatsTarget: string = '';
+  @Local private spaceCatsBusy: boolean = false;
+  private spaceCatsSeq: number = 0;
   private mainDockSpace():number {
     const row=this.model.selected, env=this.environment, ui=this.getUIContext();
     if (!this.model.mainId || row.kind!=='conversation' || row.id!==this.model.mainId ||
@@ -2779,6 +2791,7 @@ export struct Conversation {
     this.syncReading(); this.syncFeed(); this.syncAttachments(); this.syncRevision(); this.syncTimeline(); this.primaryStopChanged();
     this.syncHarmonyShare();
     this.syncWork();
+    this.syncSpaceCategories();
   }
   aboutToDisappear(): void {
     this.releaseInlineLayout();
@@ -2800,7 +2813,119 @@ export struct Conversation {
     this.attachmentKey = ''; this.attachments.close(); this.invalidateRevisionMenuContext(); this.revisionContextKey = '';
     this.revisions.hide(); this.revisionKey = '';
   }
-  @Monitor('model', 'model.selected', 'model.profile') workContextChanged(): void { if (this.mounted) this.syncWork(); }
+  @Monitor('model', 'model.selected', 'model.profile', 'model.connected') workContextChanged(): void {
+    if (this.mounted) {
+      this.syncWork();
+      this.syncSpaceCategories();
+    }
+  }
+  private syncSpaceCategories(): void {
+    const space = Wire.text(this.model.selected.data(), 'space');
+    const convId = this.model.selected.session || this.model.selected.id;
+    if (!this.mounted || this.model.selected.kind !== 'conversation' || !space || !convId) {
+      this.spaceCats = null;
+      this.spaceCatsTarget = '';
+      return;
+    }
+    if (!this.model.connected && !this.model.demo) return;
+    const scopeKey = this.model.scope() + '|' + convId;
+    if (this.spaceCatsTarget === scopeKey && this.spaceCats !== null) return;
+    this.spaceCatsTarget = scopeKey;
+    const seq = ++this.spaceCatsSeq;
+    const owner = this.model, gen = owner.connectionGeneration(), scope = owner.scope();
+    owner.repo().call(conversationCategoriesPath(convId)).then((raw: Record<string, Object>) => {
+      if (this.mounted && seq === this.spaceCatsSeq && this.model === owner && owner.owns(gen, scope)) {
+        this.spaceCats = parseConversationCategories(raw);
+      }
+    }).catch(() => {});
+  }
+  private async mutateSpaceCategory(add: string[], remove: string[]): Promise<void> {
+    if (this.spaceCatsBusy) return;
+    const convId = this.model.selected.session || this.model.selected.id;
+    if (!convId || (!this.model.connected && !this.model.demo)) return;
+    this.spaceCatsBusy = true;
+    try {
+      const raw = await this.model.repo().call(
+        conversationCategoriesPath(convId),
+        'POST',
+        buildConversationCategoriesPayload(add, remove)
+      );
+      this.spaceCats = parseConversationCategories(raw);
+      Haptics.selection();
+    } catch (_) {
+    } finally {
+      this.spaceCatsBusy = false;
+    }
+  }
+  @Builder restoreSpaceCategoryMenu() {
+    Menu() {
+      if (this.spaceCats) {
+        ForEach(this.spaceCats.removed, (cat: string) => {
+          MenuItem({ content: tr(infoCategoryLabelKey(cat) || cat) || cat })
+            .onClick(() => { void this.mutateSpaceCategory([cat], []); })
+            .id('chat.space.cat.restore.' + cat)
+        }, (cat: string) => cat)
+      }
+    }
+  }
+  @Builder spaceCategoriesStrip() {
+    if (this.model.selected.kind === 'conversation' && Wire.text(this.model.selected.data(), 'space') &&
+      this.spaceCats && (this.spaceCats.categories.length > 0 || this.spaceCats.removed.length > 0)) {
+      Scroll() {
+        Row({ space: Tokens.spaceXs }) {
+          ForEach(this.spaceCats.categories, (cat: string) => {
+            Row({ space: Tokens.spaceXxs }) {
+              Text(tr(infoCategoryLabelKey(cat) || cat) || cat)
+                .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.ink)
+                .maxLines(1)
+              if (!isCategoryRemovable(this.spaceCats, cat)) {
+                SymbolGlyph($r('sys.symbol.lock')).fontSize('11vp').fontColor([Colors.secondary])
+                  .accessibilityText(tr('space_cat_locked'))
+              } else {
+                Button({ type: ButtonType.Circle }) {
+                  SymbolGlyph($r('sys.symbol.xmark')).fontSize('10vp').fontColor([Colors.secondary])
+                }
+                .width(Tokens.controlCompact)
+                .height(Tokens.controlCompact)
+                .padding(0)
+                .backgroundColor(Color.Transparent)
+                .responseRegion(ButtonStyles.touchRegion(Tokens.controlCompact))
+                .accessibilityText(tr('space_cat_remove'))
+                .enabled(!this.spaceCatsBusy)
+                .onClick(() => { void this.mutateSpaceCategory([], [cat]); })
+                .id('chat.space.cat.remove.' + cat)
+              }
+            }
+            .padding({ left: Tokens.spaceS, right: isCategoryRemovable(this.spaceCats, cat) ? Tokens.spaceXxs : Tokens.spaceS, top: Tokens.spaceXxs, bottom: Tokens.spaceXxs })
+            .backgroundColor(Colors.control)
+            .borderRadius(Tokens.radiusCapsule)
+            .id('chat.space.cat.' + cat)
+          }, (cat: string) => cat)
+          if (this.spaceCats.removed.length > 0) {
+            Button({ type: ButtonType.Circle }) {
+              SymbolGlyph(Symbols.plus).fontSize('13vp').fontColor([Colors.link])
+            }
+            .width(Tokens.controlBar)
+            .height(Tokens.controlBar)
+            .padding(0)
+            .backgroundColor(Colors.control)
+            .responseRegion(ButtonStyles.touchRegion(Tokens.controlBar))
+            .accessibilityText(tr('space_cat_restore'))
+            .bindMenu(this.restoreSpaceCategoryMenu)
+            .id('chat.space.cat.restore')
+          }
+        }
+        .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .width('100%')
+      .id('chat.space.categories')
+    }
+  }
   private async syncWork(): Promise<void> {
     const target = this.model.target();
     if (this.workTarget === target && this.workView?.valid()) return;
@@ -4255,6 +4380,7 @@ export struct Conversation {
   @Builder readingContent() {
     Column() {
       this.branchHistoryBanner()
+      this.spaceCategoriesStrip()
       if (Wire.bool(this.model.selected.data(), 'archived')) {
         Row({ space: Tokens.spaceS }) {
           SymbolGlyph($r('sys.symbol.archivebox')).fontSize('14vp').fontColor([Colors.secondary])
@@ -5448,12 +5574,21 @@ export struct Conversation {
         else Column() { this.interactionContent() }.width('100%')
           .height(Math.max(1, Math.min(this.controlsHeight, this.maxControlsHeight())))
       }
+      Column() {}
+        .width(0)
+        .height(0)
+        .bindSheet($$this.attachmentSheet, this.attachmentContent(), { title: { title: tr(this.contextKind === 'knowledge' ? 'knowledge' : this.contextKind === 'todo' ? 'todos' : this.contextKind === 'inbox' ? 'inbox' : 'attach') }, height: SheetSize.LARGE, showClose: true, onAppear: () => { this.attachmentLayoutReady = true; this.measureAttachment(); }, onDisappear: () => this.attachmentLayoutReady = false })
+      Column() {}
+        .width(0)
+        .height(0)
+        .bindSheet($$this.docScannerSheet, this.docScannerContent(), { title: { title: tr('vision_scan_document') }, height: SheetSize.LARGE, showClose: true, onDisappear: () => { this.docScannerSheet = false; } })
+      Column() {}
+        .width(0)
+        .height(0)
+        .bindSheet($$this.branchPickerOpen, this.branchHistorySheetContent(), { height: SheetSize.MEDIUM, showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground, onDisappear: () => { this.branchPickerOpen = false; this.branchPickerGroup = undefined; } })
     }.width('100%').height('100%')
       .backgroundColor(this.legacyInterface || Colors.stylePage ? Colors.canvas : this.environment.dark ? Color.Black : Color.White)
       .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
-      .bindSheet($$this.attachmentSheet, this.attachmentContent(), { title: { title: tr(this.contextKind === 'knowledge' ? 'knowledge' : this.contextKind === 'todo' ? 'todos' : this.contextKind === 'inbox' ? 'inbox' : 'attach') }, height: SheetSize.LARGE, showClose: true, onAppear: () => { this.attachmentLayoutReady = true; this.measureAttachment(); }, onDisappear: () => this.attachmentLayoutReady = false })
-      .bindSheet($$this.docScannerSheet, this.docScannerContent(), { title: { title: tr('vision_scan_document') }, height: SheetSize.LARGE, showClose: true, onDisappear: () => { this.docScannerSheet = false; } })
-      .bindSheet($$this.branchPickerOpen, this.branchHistorySheetContent(), { height: SheetSize.MEDIUM, showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground, onDisappear: () => { this.branchPickerOpen = false; this.branchPickerGroup = undefined; } })
       .onAreaChange((_before: Area, area: Area): void => {
       const height = Number(area.height);
       const width = Number(area.width);

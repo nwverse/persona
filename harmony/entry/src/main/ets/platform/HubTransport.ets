@@ -71,8 +71,9 @@ export class HttpFailure extends Error {
   readonly todoId: string;
   readonly todoTitle: string;
   readonly todoUrl: string;
+  readonly rawBody: string;
   constructor(status: number, code: string, resultUnknown: boolean = false, resultPending: boolean = false, userMessage: string = '', requestId: string = '',
-    todoId: string = '', todoTitle: string = '', todoUrl: string = '') {
+    todoId: string = '', todoTitle: string = '', todoUrl: string = '', rawBody: string = '') {
     super(code || 'request_failed');
     this.name = 'HttpFailure';
     this.status = status;
@@ -84,6 +85,7 @@ export class HttpFailure extends Error {
     this.todoId = todoId;
     this.todoTitle = todoTitle;
     this.todoUrl = todoUrl;
+    this.rawBody = rawBody;
   }
 }
 
@@ -467,12 +469,12 @@ export class HubTransport {
         const overlap = planOverlapRef(verb, path, response.statusCode, text);
         throw new HttpFailure(response.statusCode, errorCode(text, path, verb, response.statusCode),
           !['GET', 'HEAD'].includes(verb) && writeResultUnknown(response.statusCode, text, pullRequest), false, userMessage, requestId,
-          overlap?.todoId || '', overlap?.todoTitle || '', overlap?.todoUrl || '');
+          overlap?.todoId || '', overlap?.todoTitle || '', overlap?.todoUrl || '', text);
       }
       const responseType = response.headers['content-type'] || response.headers['Content-Type'];
       return { data: toArrayBuffer(bytes), contentType: typeof responseType === 'string' ? responseType : '' };
     } catch (error) {
-      if (error instanceof HttpFailure) throw new HttpFailure(error.status, error.code, error.resultUnknown || (dispatched && !['GET', 'HEAD'].includes(verb) && (error.status === 0 || error.status >= 300 && error.status < 400)), error.resultPending, error.userMessage, error.requestId, error.todoId, error.todoTitle, error.todoUrl);
+      if (error instanceof HttpFailure) throw new HttpFailure(error.status, error.code, error.resultUnknown || (dispatched && !['GET', 'HEAD'].includes(verb) && (error.status === 0 || error.status >= 300 && error.status < 400)), error.resultPending, error.userMessage, error.requestId, error.todoId, error.todoTitle, error.todoUrl, error.rawBody);
       const fields = error as Object as Record<string, Object>, code = fields ? fields['code'] : undefined;
       const diagnostic = overLimit ? 'response_too_large' : (code === 2300060 || code === 1007900060) && this.pin ? 'tls_' + this.pinValidation : typeof code === 'number' ? 'transport_failed_' + code : 'transport_failed';
       throw new HttpFailure(0, diagnostic, dispatched && !['GET', 'HEAD'].includes(verb));
