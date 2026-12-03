@@ -15,8 +15,18 @@ import { tr } from '../design/Strings';
 import { AssistantFeedModel } from '../models/AssistantFeed';
 import { BriefOpenButton, BriefRowActions } from './BriefRowActions';
 import { ClientModel } from '../models/ClientModel';
+import { toastCenter } from '../models/ToastCenter';
 import { ResourceRow, Wire } from '../models/Wire';
+import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import {
+  AcceptVerificationItem,
+  acceptAllItems,
+  acceptVerificationErrorKey,
+  isAcceptAllEligibleCount,
+  summarizeAcceptVerificationCounts,
+  VerificationCandidate
+} from '../core/AcceptVerifications';
 
 const STAGES: string[] = ['plan', 'develop', 'review', 'merge', 'deploy', 'verify'];
 
@@ -192,6 +202,72 @@ export struct AssistantBriefCard {
       .replace('{step}', String(index + 1)).replace('{total}', String(STAGES.length));
   }
 
+  private briefAcceptAllCandidates(): AcceptVerificationItem[] {
+    if (!this.owned() || !this.model.mainId || this.feed.conversationId !== this.model.mainId) return [];
+    const candidates: VerificationCandidate[] = [];
+    for (const row of this.rows('accept')) {
+      if (this.feed.briefOutcome('accept', row) === 'completed') continue;
+      const id = Wire.text(row, 'id');
+      const rawTodo = this.feed.directoryTodos.find((t: Record<string, Object>) => Wire.text(t, 'id') === id);
+      if (rawTodo) {
+        candidates.push({ todo: rawTodo, asks: 0 });
+      }
+    }
+    return acceptAllItems(candidates);
+  }
+
+  private promptBriefAcceptAll(items: AcceptVerificationItem[]): void {
+    if (!this.owned() || !items.length || this.feed.acceptingVerifications) return;
+    Haptics.tap();
+    const count = items.length;
+    const titleKey = count === 1 ? 'accept_all_title_one' : 'accept_all_title_other';
+    this.getUIContext().showAlertDialog({
+      title: tr(titleKey).replace('{count}', String(count)),
+      message: tr('accept_all_message'),
+      primaryButton: { value: tr('cancel'), action: () => {} },
+      secondaryButton: {
+        value: tr('accept_all_confirm'),
+        action: () => {
+          void this.executeBriefAcceptAll(items);
+        }
+      }
+    });
+  }
+
+  private async executeBriefAcceptAll(items: AcceptVerificationItem[]): Promise<void> {
+    try {
+      const reply = await this.feed.acceptVerifications(items);
+      if (!reply) return;
+      const summary = summarizeAcceptVerificationCounts(
+        reply.accepted,
+        reply.handled,
+        reply.skipped,
+        reply.failed,
+        reply.detailCode || ''
+      );
+      if (summary.kind === 'success') {
+        Haptics.success();
+        toastCenter.success(tr(summary.messageKey).replace('{count}', String(summary.acceptedCount)));
+      } else if (summary.kind === 'partial') {
+        Haptics.warning();
+        toastCenter.info(
+          tr(summary.messageKey)
+            .replace('{count}', String(summary.acceptedCount))
+            .replace('{left}', String(summary.leftCount))
+        );
+      } else {
+        Haptics.error();
+        toastCenter.error(tr(summary.messageKey));
+      }
+    } catch (error) {
+      Haptics.error();
+      const rec = error as Object as Record<string, Object>;
+      const status = typeof rec['status'] === 'number' ? rec['status'] as number : 0;
+      const code = typeof rec['code'] === 'string' ? rec['code'] as string : '';
+      toastCenter.error(tr(acceptVerificationErrorKey(status, code)));
+    }
+  }
+
   @Builder note(value: string) {
     Text(value)
       .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
@@ -345,7 +421,26 @@ export struct AssistantBriefCard {
 
   @Builder section(section: string, icon: Resource, tint: ResourceColor) {
     Column({ space: 4 }) {
-      this.heading(tr('session_brief_' + section + '_count').replace('{count}', String(this.count(section))), icon, tint)
+      Row({ space: 8 }) {
+        this.heading(tr('session_brief_' + section + '_count').replace('{count}', String(this.count(section))), icon, tint)
+        Blank()
+        if (section === 'accept' && isAcceptAllEligibleCount(this.briefAcceptAllCandidates().length)) {
+          Button(tr('accept_all_button').replace('{count}', String(this.briefAcceptAllCandidates().length)), { type: ButtonType.Capsule })
+            .constraintSize({ minHeight: 32 })
+            .responseRegion({ x: 0, y: -6, width: '100%', height: Tokens.controlBar })
+            .padding({ left: 10, right: 10 })
+            .backgroundColor(Colors.action)
+            .fontColor(Colors.onAction)
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .enabled(!this.feed.acceptingVerifications && this.model.connected)
+            .onClick(() => { this.promptBriefAcceptAll(this.briefAcceptAllCandidates()); })
+            .id('assistant.brief.accept_all')
+        }
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
       if (!this.rows(section).length && (section === 'waiting' || section === 'accept')) this.note(tr('session_brief_empty'))
       ForEach(this.rows(section), (row: Record<string, Object>) => {
         if (section !== 'accept' || this.feed.briefOutcome(section, row) !== 'completed') this.itemRow(section, row)

@@ -26,7 +26,18 @@ export class NativeNotifications {
     catch (_) { this.granted = false; }
   }
   features(enabled: boolean): string[] {
-    const features: string[] = ['managers', 'extension_operations', 'extension_ui_stream_v1', 'elicitation', 'file_transfer'];
+    const features: string[] = [
+      'managers',
+      'extension_operations',
+      'extension_ui_stream_v1',
+      'elicitation',
+      'file_transfer',
+      'todo_view',
+      'todo_places',
+      'todo_timeline',
+      'todo_asks',
+      'todo_seen'
+    ];
     if (enabled && this.granted) features.push('ws_notify');
     return features;
   }
