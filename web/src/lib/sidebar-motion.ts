@@ -4,7 +4,6 @@
 // opens or closes as a wipe (its layer slid under the column's edge and its contents back by as much, so they stand
 // still), the rail cross-fades with it or slides in and out from nothing, and the page's parts slide along.
 import { CLOSE_EASE, drawnShift, followersOf, OPEN_EASE, PANEL_CLOSE_MS, PANEL_OPEN_MS, type Follower } from "../ui/follow";
-import { relayout } from "../ui/relayout";
 import type { SidebarMode } from "./sidebar-transition";
 
 /** A sidebar motion in transforms (moveSidebar): what it runs, and the page's parts it moves. */
@@ -99,16 +98,13 @@ export function moveSidebar(o: {
         for (const a of anims) a.cancel();
         done();
       };
-      // unfolded, the page narrows now: cross-faded, so its lines' new wrap fades in (ui/relayout.ts)
-      if (opening && !prev) relayout(main, [column], commit);
-      else commit();
+      // no cross-fade here (ui/relayout.ts): its pictures of the column and of a page whose left edge moves were drawn
+      // stretched five times and twice over (the owner, 2026-12-03); a chat column at most as wide as the page beside
+      // a sidebar only slides, its lines keep their wrap
+      commit();
     }, () => {});
   };
-  // folding from rest, the page widens at the start, cross-faded from its picture with the sidebar unfolded
-  if (!opening && !prev) {
-    setW(fromW);
-    relayout(main, [column], start);
-  } else start();
+  start();
   return moving;
 }
 
