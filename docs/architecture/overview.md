@@ -17,47 +17,43 @@ Paths in diagrams are repository paths. Every diagram uses ASCII and fits within
 <!-- diagram:overview -->
 ```text
 +--------------------------------------------------------------------------+
-| Clients: apple/ | android/ | harmony/ | web/ | desktop/                  |
+| Clients: apple/ | android/ | harmony/ | web/ | desktop/                    |
 +--------------------------------------------------------------------------+
-                                     | authenticated HTTP / WebSocket
-                                     v
+                         | shared product API / events / decisions
+                         v
 +--------------------------------------------------------------------------+
-| server/internal/hub/                                                     |
-| pairing, connections, routing, event fan-out, push delivery              |
+| server/internal/hub/ -> assistant/ | devices/ | extmgr/                    |
+| Transport and routing    server/internal/ managers: business authority    |
 +--------------------------------------------------------------------------+
-                                     | typed manager contracts
-                                     v
+       | nodeclient/ + devices/             | server/internal/db/ (SQL)
+       | placement_queue.go                 | server/internal/kb/ (files)
+       | modules/execution-pools/ (optional) |
+       v
 +--------------------------------------------------------------------------+
-| server/internal/assistant/ | server/internal/devices/                    |
-| server/internal/extmgr/: conversations, tasks, tools, grants             |
+| Execution machine: dev VM / physical computer / container                 |
+| server/internal/node/ + server/internal/link/ (Persona Link)              |
+| machine identity, capabilities, session and engine translation            |
+|                                                                          |
+| +--------------------------------+ +-----------------------------------+ |
+| | Session host: internal/host/    | | Headless: internal/node/          | |
+| | herdr panes; local takeover    | | assistant.go / assistant_codex.go | |
+| | node/hostherdr.go               | | runtimehost.go: runtime.sock      | |
+| +--------------------------------+ +-----------------------------------+ |
+|                 |                                   |                    |
+| +----------------------------------------------------------------------+ |
+| | Agent engines: node/ + integrations/                                  | |
+| | interactive Claude Code / Codex; headless Claude / Codex app-server;    | |
+| | capability-declared runtime drivers                                  | |
+| +----------------------------------------------------------------------+ |
+|                 |                                   |                    |
+| +----------------------------------------------------------------------+ |
+| | Local native history: server/internal/transcript/                     | |
+| | Claude records / Codex threads; runtime-owned history and workspaces  | |
+| +----------------------------------------------------------------------+ |
 +--------------------------------------------------------------------------+
-                   |                                    |
-                   | nodeclient / RPC                  | stores
-                   v                                    v
-+--------------------------------------+ +---------------------------------+
-| server/internal/node/                | | server/internal/db/             |
-| local processes, sessions, gates     | | PostgreSQL migrations           |
-|                                      | | server/internal/kb/ files       |
-+--------------------------------------+ +---------------------------------+
-         |
-         +---------------------------+
-         v                           v
-+-----------------------------+ +------------------------------------------+
-| server/internal/host/       | | server/internal/node/assistant.go        |
-| server/internal/transcript/ | | server/internal/node/assistant_codex.go  |
-| Terminal Agent sessions     | | server/internal/node/runtimehost.go      |
-|                             | | integrations/                            |
-|                             | | Headless Agents and runtime.sock         |
-+-----------------------------+ +------------------------------------------+
-              +----------------------+-----------+
-                                     |
-+--------------------------------------------------------------------------+
-| server/internal/node/hooks.go                                            |
-| server/internal/mcpserver/                                               |
-| questions, permissions, scoped tool calls                                |
-+--------------------------------------------------------------------------+
-                                     |
-        back through managers/hub to clients or tools
+                         | node/hooks.go + internal/mcpserver/
+                         | items / previews / interactions / scoped tools
+                         +----> managers / hub ----> clients
 ```
 <!-- /diagram:overview -->
 
@@ -95,6 +91,48 @@ The node supports both:
   [`runtimes.go`](../../server/internal/node/runtimes.go) and
   [`integrations/`](../../integrations/). DSH is an example of this terminal-free
   integration, rather than another terminal host.
+
+### Machines, placement and session hosts
+
+**Herdr is a machine-side session host, not an Agent brain or business control
+plane.** The node opens panes through the host interface and starts an
+interactive Claude Code or Codex process inside them. A person at that computer
+can take over the same terminal. See
+[`host/host.go`](../../server/internal/host/host.go),
+[`node/hostherdr.go`](../../server/internal/node/hostherdr.go) and
+[the host layer](../integrations/engines.md). In this overview, paths beginning
+`internal/`, `node/`, `assistant/` or `modules/` inside the system map are relative
+to `server/` or `server/internal/` as indicated by the enclosing box. The actual
+headless implementations are node-managed Claude subprocesses, Codex app-server
+and registered runtime drivers; a generic SDK host is not implied.
+
+A development VM, an all-in-one VM, a physical computer and a cloud container can
+serve the same logical **execution-machine** role if they run the required node
+and runtime dependencies. This is a deployment mapping, not a claim that Persona
+provisions each environment or that every host works inside a container. The
+normal Persona Link client initiates a connection to the hub and announces its
+machine ID. The devices manager then reaches the node over available paths;
+this is not exclusively a node-initiated hub WebSocket in every installation.
+Node inventory reports capabilities separately from the Link hello. Sources:
+[`link/client_link.go`](../../server/internal/link/client_link.go),
+[`devices/link.go`](../../server/internal/devices/link.go),
+[`devices/machine.go`](../../server/internal/devices/machine.go) and
+[`node/node.go`](../../server/internal/node/node.go).
+
+Placement already exists. The manager enforces candidate-machine, OS and known
+capability constraints, admission and launcher readiness; task `machine_policy`
+distinguishes fixed from flexible placement. Unknown capability tags are passed
+through for extension inventory, so an arbitrary label is not proof that the
+kernel checked a capability. The optional, opt-in execution-pools module provides
+saved `node` pools with explicit members or automatic matching, ordered execution
+candidates and concurrency caps. It also supports stateless `api` pools, which
+have no machine-session affinity. Pools are not mandatory for every start.
+Sources: [`placement_queue.go`](../../server/internal/assistant/placement_queue.go),
+[`execpool_layer.go`](../../server/internal/assistant/execpool_layer.go),
+[`modules/execution-pools/`](../../server/internal/modules/execution-pools/),
+[`proto/execpool.go`](../../server/internal/proto/execpool.go),
+[execution pools](../assistant/execution-pools.md) and
+[placement and launcher health](../server/launcher-health.md).
 
 The detailed [runtime integration guide](../integrations/runtimes.md) covers
 capabilities, session ownership, local sockets, daemon connections and admission.
@@ -188,6 +226,31 @@ to the session owner. `client_msg_id` identifies an input across retries;
 A runtime with no terminal does not acquire terminal screen/key capabilities.
 The daemon variant uses the same runtime semantics with a different transport.
 Do not substitute a second invented state or event vocabulary for this contract.
+
+### Shared client API, capability-specific execution
+
+Web and native apps cross the same hub product boundary. Interaction cards are
+presentations of requests owned by that boundary, not independent Agent engines.
+The useful conceptual API is machines, sessions, turns, items and interactions:
+list, start, send, interrupt, resume, answer and catch-up/subscribe. These are
+**concepts, not a new set of literal endpoint names**. Existing HTTP session
+routes include list/start, messages, items, interrupt and continue-in-new-chat;
+WebSocket `subscribe` uses `since_seq` for item replay (with bounded pages and
+`more_after`), not a literal `subscribe from_seq` operation. Structured decisions
+follow the interaction protocol. Resume is
+mapped by the node to the selected host/runtime and native session identity, not
+a universal engine-independent snapshot restore endpoint. `from_seq` is an item
+span/catch-up cursor where specified, not a global event-log cursor shared by all
+streams. Sources: [`hub/session_routes.go`](../../server/internal/hub/session_routes.go),
+[`node/node.go`](../../server/internal/node/node.go),
+[`node/runtimes.go`](../../server/internal/node/runtimes.go) and
+[the protocol](../protocol/protocol.md).
+
+Engine-specific translation belongs in node adapters: clients should not issue
+Claude CLI flags or Codex app-server methods. Common operations still depend on
+advertised capabilities; terminal keys/screens, rewind and runtime controls are
+not supported uniformly. This preserves one product boundary without pretending
+that every engine offers identical controls or turn semantics.
 
 ## 3. Dispatch, supervision and acceptance
 
@@ -303,6 +366,48 @@ state, and the five-phase server projection are also distinct. `done` in a
 runtime inventory does not mean an accepted to-do. Backup and restore scope is
 specified in [runtime layout](../operations/runtime-layout.md); a stored source
 reference is not a guarantee that an offline source still has its full payload.
+
+### Two history layers and three recovery levels
+
+**Native execution state stays with the execution machine or runtime.** Claude
+records and Codex thread/rollout state can support native resume when the same
+engine, files, credentials and working environment remain available. The node
+uses Claude resume flags and Codex thread resume; a machine ID alone does not
+guarantee lossless recovery. Sources:
+[`node/assistant.go`](../../server/internal/node/assistant.go),
+[`node/assistant_codex.go`](../../server/internal/node/assistant_codex.go) and
+[`sessionhistory/sessionhistory.go`](../../server/internal/sessionhistory/sessionhistory.go).
+
+**Normalized items travel through managers and the hub.** They carry source
+identity and sequence spans for display and catch-up; manager conversation-history
+persistence supports offline reads and recovery. This is not an assertion that
+the hub stores a complete, immutable audit log of every engine event or that
+items reproduce the engine's private state. Session-history listing also queries
+and merges node/runtime sources and reports unavailable sources. Sources:
+[`assistant/conversation_history.go`](../../server/internal/assistant/conversation_history.go),
+[`db/conversation_history.go`](../../server/internal/db/conversation_history.go),
+[`hub/sessions_history.go`](../../server/internal/hub/sessions_history.go) and
+[the runtime content contract](../integrations/runtimes.md).
+
+| Recovery level | Current support and boundary |
+| --- | --- |
+| Same machine, native resume | Existing native engine paths can continue an available session. Preserve engine identity and local working state; check runtime capabilities and actual history availability. |
+| Lost machine or changed engine: reconstruct from items and summary | Treat this as a new execution context with explicit gaps, rather than native resume. Persisted items/history are building blocks, but this overview does not claim a universal cross-engine migration or lossless reconstruction workflow exists. A general portable reconstruction contract is a design direction. |
+| Same engine, different machine: restore native state | Optional object-storage backup of native history is a possible future recovery layer, not a verified automatic placement/resume feature. Existing installation backup scope is separately documented; restoring history alone does not restore files, credentials or external side effects. |
+
+For retries, preserve logical input/turn identity and reconcile ambiguous outcomes
+before sending again. Existing relay code reuses `once_id`, checks transcripts
+and bounds retries; its node deduplication window is finite and lost on restart.
+Runtime `client_msg_id` also distinguishes queued from applied input. These are
+not a global exactly-once guarantee for tools. **Recovery must reconcile already
+executed writes against their authoritative result before considering a repeat**;
+item replay or reconstructed context must not blindly re-execute side effects.
+This is a recovery requirement, not a claim that every external tool already has
+a durable reconciliation ledger. Sources:
+[`assistant/relay_once.go`](../../server/internal/assistant/relay_once.go),
+[write outcomes](../protocol/connector-protocol.md),
+[runtime input admission](../integrations/runtimes.md) and
+[backup scope](../operations/runtime-layout.md).
 
 ## 5. Extension, connector and runtime entry points
 
