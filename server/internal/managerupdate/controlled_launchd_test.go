@@ -117,7 +117,10 @@ func TestLaunchdManagerCutoverRollbackVerdict(t *testing.T) {
 						if err != nil {
 							t.Fatal(err)
 						}
-						targets := func(part string) (backup.Target, error) { return backup.ControlledTarget(part, url) }
+						target, err := backup.ControlledTarget(db.ManagerMigrationTrack().String(), url)
+						if err != nil {
+							t.Fatal(err)
+						}
 						var atCommit func()
 						if phase == "may_commit" {
 							atCommit = func() {
@@ -129,7 +132,7 @@ func TestLaunchdManagerCutoverRollbackVerdict(t *testing.T) {
 								}
 							}
 						}
-						if err := state.ExecuteCutover(ctx, status.AttemptID(), referenceManagerRegistry("complete"), referenceManagerCompatibility, targets, archive, []update.Swapped{{Target: p.Binary, Prev: filepath.Join(txDir(p), "previous")}}, nil, atCommit, nil); err != nil {
+						if err := state.ExecuteCutover(ctx, status.AttemptID(), referenceManagerRegistry("complete"), referenceManagerCompatibility, []backup.Target{target}, archive, []update.Swapped{{Target: p.Binary, Prev: filepath.Join(txDir(p), "previous")}}, nil, atCommit, nil); err != nil {
 							t.Fatal(err)
 						}
 						loaded = true

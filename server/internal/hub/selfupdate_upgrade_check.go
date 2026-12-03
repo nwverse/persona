@@ -86,37 +86,12 @@ func inspectUpgrade(ctx context.Context, home string, declaration func() (json.R
 			return unknownStart, i18n.Err("upgrade-recovery.check_hub_database")
 		}
 	}
-	hubGen, managerGen := databases.startupGenerations()
-	for _, active := range []struct {
-		track      db.MigrationTrack
-		ledger     db.MigrationLedger
-		generation int64
-		unreadable string
-	}{
-		{db.HubMigrationTrack(), databases.hub, hubGen, "upgrade-recovery.check_hub_database"},
-		{db.ManagerMigrationTrack(), databases.manager, managerGen, "upgrade-recovery.check_manager_database"},
-	} {
-		if active.generation == 0 {
-			continue
+	for _, active := range databases.startupTracks() {
+		result, err := active.ledger.ClassifyAt(compatibility(active.track), active.generation)
+		if err != nil {
+			return unknownStart, i18n.Err("upgrade-recovery.check_declaration")
 		}
-		p := compatibility(active.track)
-		writable := p.SupportsWritesAt(active.generation)
-		if active.generation == active.ledger.Generation(active.track) {
-			result, err := active.ledger.Classify(p)
-			if err != nil {
-				return unknownStart, i18n.Err("upgrade-recovery.check_declaration")
-			}
-			writable = result.Writable
-			if !writable && active.track == db.ManagerMigrationTrack() && databases.managerShared && result.Status.String() == "untracked" {
-				// The built-in Manager can initialize its own database if no shared Manager data exists.
-				hasData, err := hub.HasManagerData(ctx)
-				if err != nil {
-					return unknownStart, i18n.Err(active.unreadable)
-				}
-				writable = !hasData
-			}
-		}
-		if !writable {
+		if !result.Writable {
 			return incompatibleStart, i18n.Err("upgrade-recovery.check_write_window", i18n.Args{
 				"track": active.track.String(), "generation": active.generation,
 			})

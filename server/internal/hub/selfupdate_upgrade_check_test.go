@@ -37,6 +37,7 @@ func TestUpgradeCheckUsesExpectedStartupGenerations(t *testing.T) {
 	if err := os.WriteFile(path, config, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	var requiredTrack db.MigrationTrack
 	before, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
@@ -51,7 +52,11 @@ func TestUpgradeCheckUsesExpectedStartupGenerations(t *testing.T) {
 				generation = manager
 			}
 			window := db.GenerationRange{Min: generation, Max: generation}
-			return db.CompatibilityPolicy{Track: track, Read: window, Write: window}
+			policy := db.CompatibilityPolicy{Track: track, Read: window, Write: window}
+			if track == requiredTrack {
+				policy.RequiredMigrations = []string{"9999_required_startup_milestone.sql"}
+			}
+			return policy
 		}
 		got, err := inspectUpgrade(t.Context(), home, rules, compatibility)
 		if got != want || (err == nil) != (want == directStart) {
@@ -65,6 +70,11 @@ func TestUpgradeCheckUsesExpectedStartupGenerations(t *testing.T) {
 	check(managerCutover, 1, 1, incompatibleStart) // supports the live Manager generation but misses the target
 	check(managerCutover, 2, 2, incompatibleStart) // selected Manager fits, unselected Hub does not
 	check(`{"format":1,"hub_from_generation":1,"manager_from_generation":1}`, 2, 2, controlledUpdate)
+	requiredTrack = db.ManagerMigrationTrack()
+	check(managerCutover, 1, 2, incompatibleStart)
+	requiredTrack = db.HubMigrationTrack()
+	check(managerCutover, 1, 2, incompatibleStart)
+	requiredTrack = db.MigrationTrack{}
 
 	manager, err := db.Attach(t.Context(), managerURL, db.ManagerSet)
 	if err != nil {
@@ -133,11 +143,12 @@ func TestUpgradeCheckLeavesFreshDatabaseEmpty(t *testing.T) {
 func TestOptInBaselineReleaseMustAttestDatabaseWindows(t *testing.T) {
 	h := newTestHub(t)
 	releaseAdmissionDatabases(t, h, db.MigrationTrack{})
+	h.cfg.Assistant.External = true
 	path := filepath.Join(t.TempDir(), "candidate")
 	// The response is valid except for the missing write-window attestation.
 	const script = `#!/bin/sh
 read -r request || :
-case "$request" in *'"database_generations":{"hub":1,"manager":1}'*) ;; *) exit 2 ;; esac
+case "$request" in *'"database_generations":{"hub":1}'*) ;; *) exit 2 ;; esac
 printf '%s\n' '{"format":1,"checks":[]}'
 `
 	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
