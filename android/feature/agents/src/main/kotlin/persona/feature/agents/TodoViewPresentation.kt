@@ -74,6 +74,7 @@ import persona.core.designsystem.icons.PersonaIcons
 import persona.core.designsystem.swipeActionSemantics
 import persona.core.domain.modelShortName
 import persona.core.domain.tasks.TasksStore
+import persona.core.domain.tasks.TriageSection
 import persona.core.domain.tasks.TodoListFilter
 import persona.core.domain.tasks.TodoListSort
 import persona.core.domain.tasks.TodoProjectedRow
@@ -251,6 +252,18 @@ internal val TodoListSection.headerStatus: Status?
         else -> null
     }
 
+// The hub puts finished_seen in To do. Give active rows their own heading after Just finished, as on the web (#19378).
+private val todoViewSectionOrder = TodoListSection.ALL.flatMap { section ->
+    if (section == TodoListSection.JustFinished) listOf(section to false, TodoListSection.Todo to true)
+    else listOf(section to false)
+}
+
+private val TodoProjectedRow.awaitsClose: Boolean
+    get() = !closed && !inactive && (
+        if (byView) view?.let { it.reason == TodoReason.FinishedSeen && it.inactive.isNullOrEmpty() } == true
+        else legacyTriage[todo.id]?.section == TriageSection.Check
+    )
+
 /** Emits server-authoritative `todo_view` sections (and optional Direction grouping) into [LazyColumn]. */
 internal fun LazyListScope.todoViewListSections(
     projection: TodoViewProjection,
@@ -273,7 +286,7 @@ internal fun LazyListScope.todoViewListSections(
     onDone: (Todo, Boolean) -> Unit,
     onSwipeDone: (Todo, Boolean) -> Unit,
     onRestore: (String) -> Unit,
-    onSeen: (Todo, Long) -> Unit,
+    onSeen: (Todo, Long, Boolean) -> Unit,
     bulk: TodoBulkState? = null,
 ) {
     val directionRows = if (tree == null) emptyList() else {
@@ -326,7 +339,7 @@ internal fun LazyListScope.todoViewListSections(
                     onSwipeDone = onSwipeDone,
                     onRestore = { onRestore(row.todo.id) },
                     onSeen = if (seenOn && row.section == TodoListSection.JustFinished && !row.seen && row.todo.seenCanFile) {
-                        { onSeen(row.todo, row.last) }
+                        { onSeen(row.todo, row.last, row.byView) }
                     } else null,
                     bulk = bulk,
                 )
@@ -335,21 +348,26 @@ internal fun LazyListScope.todoViewListSections(
     }
 
     val rest = projection.without(directionRows.flatMap { (_, rows) -> rows.flatMap { r -> r.members.map { it.id } } }.toSet())
-    for (section in TodoListSection.ALL) {
-        val rows = sortedProjectedRows(rest.rows(section), listSort, zone)
+    for ((section, check) in todoViewSectionOrder) {
+        val sectionRows = rest.rows(section)
+        val rows = sortedProjectedRows(
+            if (section == TodoListSection.Todo) sectionRows.filter { it.awaitsClose == check } else sectionRows,
+            listSort,
+            zone,
+        )
         if (rows.isEmpty()) continue
-        val foldKey = section.foldKey()
+        val foldKey = if (check) "view:check" else section.foldKey()
         val folded = !forceOpenSections && (section.startsFolded() != (foldKey in toggled))
         val awaitingOnly = section == TodoListSection.JustFinished && rows.all { row ->
             row.view?.reason == TodoReason.FinishedUnseen && !row.closed && row.todo.delivery?.state == "live"
         }
         val sectionIds = rows.map { it.todo.id }
-        item(key = "view-section:${section.raw}") {
-            val sectionTitle = section.sectionLabel(awaitingOnly)
+        item(key = if (check) "view-section:check" else "view-section:${section.raw}") {
+            val sectionTitle = if (check) stringResource(R.string.agents_todos_section_check) else section.sectionLabel(awaitingOnly)
             JSectionHeader(
                 sectionTitle,
-                Modifier.testTag(section.sectionTestTag()),
-                count = rest.listed(section),
+                Modifier.testTag(if (check) "todos-section-check" else section.sectionTestTag()),
+                count = rows.sumOf { it.members.size },
                 status = section.headerStatus,
                 countTone = section.headerStatus ?: Status.Idle,
                 onClick = { onToggleSection(foldKey) },
@@ -357,7 +375,7 @@ internal fun LazyListScope.todoViewListSections(
                 open = !folded,
                 action = {
                     if (bulk != null && bulk.selecting) {
-                        TodoBulkSectionToggle(section.raw, sectionTitle, sectionIds, bulk)
+                        TodoBulkSectionToggle(if (check) "check" else section.raw, sectionTitle, sectionIds, bulk)
                     }
                     JIcon(
                         if (folded) PersonaIcons.expand else PersonaIcons.collapse,
@@ -388,7 +406,7 @@ internal fun LazyListScope.todoViewListSections(
                     onSwipeDone = onSwipeDone,
                     onRestore = { onRestore(row.todo.id) },
                     onSeen = if (seenOn && section == TodoListSection.JustFinished && !row.seen && row.todo.seenCanFile) {
-                        { onSeen(row.todo, row.last) }
+                        { onSeen(row.todo, row.last, row.byView) }
                     } else null,
                     bulk = bulk,
                 )
