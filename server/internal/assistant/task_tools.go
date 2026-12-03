@@ -96,7 +96,7 @@ func (s *Service) toolTaskList(ctx context.Context, args json.RawMessage) (strin
 	result := assistantwire.TaskList{Tasks: make([]assistantwire.TaskSummary, 0, len(rows))}
 	query := strings.ToLower(strings.TrimSpace(in.Query))
 	for _, row := range rows {
-		summary := s.taskSummary(row)
+		summary := *row.taskSummary
 		taskview.Count(&result.Counts, summary.Phase)
 		if !page.Matches(summary.Phase) {
 			continue

@@ -364,7 +364,7 @@ kb.read              GET /api/v1/kb/moments/{id}
 -                    GET /api/v1/kb/stats
 kb.read              GET /api/v1/kb/{kind}
 kb.read              GET /api/v1/kb/{kind}/{id}
--                    GET /api/v1/launchers
+launchers.read       GET /api/v1/launchers
 -                    GET /api/v1/launchers/health
 -                    GET /api/v1/launchers/import
 -                    GET /api/v1/launchers/presets

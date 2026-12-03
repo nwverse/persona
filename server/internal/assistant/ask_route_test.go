@@ -1148,6 +1148,97 @@ func TestAskWithoutLeadersRoutesSupervisedAsksToMain(t *testing.T) {
 	}
 }
 
+func unroutedAgentPlan(id, session string) proto.Interaction {
+	now := time.Now().UTC()
+	return proto.Interaction{
+		ID: id, MachineID: "mac", SessionID: session, Kind: proto.IxPlan,
+		ToolName: "ExitPlanMode", Plan: "Run the routine checks and report the result.",
+		CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+	}
+}
+
+// A task that itself waits for the user cannot put an unrouted non-six-class Agent plan back through an owner push.
+// The card stays visible in the app and records that no internal route could hold it.
+func TestNeedsUserTaskKeepsUnroutedAgentPlanInApp(t *testing.T) {
+	e := newRouteEnv(t, nil, true)
+	ctx := context.Background()
+	if _, _, err := e.s.updateSupervision(ctx, e.todo.ID, func(v *Supervision) bool {
+		v.State = reviewNeedsUser
+		return true
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ix := unroutedAgentPlan("ix_needs_user_plan", "worker-1")
+	if _, _, _, ok := e.s.askLadder(ctx, ix); ok {
+		t.Fatal("askLadder routed a plan on a task waiting for the user")
+	}
+	done := e.raise(ix)
+	waitFor(t, "route-unavailable work event", func() bool {
+		return len(workEventsOf(e.s, "ask_internal_unavailable")) == 1
+	})
+	if e.pushesOf(ix.ID) != 0 {
+		t.Fatal("an unrouted Agent plan pushed to the owner")
+	}
+	if got := e.lastShown(ix.ID); got.Delegating {
+		t.Fatal("the unrouted plan still looks held by a supervisor")
+	}
+	if _, pending := e.s.pendingIx(ix.ID); !pending {
+		t.Fatal("the unrouted plan disappeared from the app")
+	}
+	if err := e.s.resolve(ix.ID, proto.Resolution{Dismiss: true}); err != nil {
+		t.Fatal(err)
+	}
+	answerOf(t, done)
+}
+
+// An Agent-supervised worker has no screen-card supervisor ladder for other card kinds. Its non-six-class plan also
+// must not reach the owner when the ladder is unavailable.
+func TestAgentSupervisedPlanStaysInAppWithoutOwnerPush(t *testing.T) {
+	e := newRouteEnv(t, nil, true)
+	ctx := context.Background()
+	leaderTodo, err := e.s.createTodo(ctx, "Leader task", "", "conv1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.superviseTodo(ctx, leaderTodo.ID, "conv1", nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.linkTodoAgentWithSource(ctx, leaderTodo.ID, "mac", "task-leader-1", "Leader", "/code/app", "claude", "", sourceLeader, ""); err != nil {
+		t.Fatal(err)
+	}
+	workerTodo, err := e.s.createTodo(ctx, "Worker task", "", leaderRef("mac", "task-leader-1"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.superviseTodo(ctx, workerTodo.ID, leaderRef("mac", "task-leader-1"), nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.linkTodoAgent(ctx, workerTodo.ID, "mac", "sub-worker-1", "Worker", "/code/app", "claude"); err != nil {
+		t.Fatal(err)
+	}
+	ix := unroutedAgentPlan("ix_agent_supervised_plan", "sub-worker-1")
+	if _, _, _, ok := e.s.askLadder(ctx, ix); ok {
+		t.Fatal("askLadder routed a non-screen card for an Agent-supervised worker")
+	}
+	done := e.raise(ix)
+	waitFor(t, "route-unavailable work event", func() bool {
+		return len(workEventsOf(e.s, "ask_internal_unavailable")) == 1
+	})
+	if e.pushesOf(ix.ID) != 0 {
+		t.Fatal("an Agent-supervised worker's unrouted plan pushed to the owner")
+	}
+	if got := e.lastShown(ix.ID); got.Delegating {
+		t.Fatal("the unrouted plan still looks held by a supervisor")
+	}
+	if _, pending := e.s.pendingIx(ix.ID); !pending {
+		t.Fatal("the unrouted plan disappeared from the app")
+	}
+	if err := e.s.resolve(ix.ID, proto.Resolution{Dismiss: true}); err != nil {
+		t.Fatal(err)
+	}
+	answerOf(t, done)
+}
+
 // What a leader reads of the cards handed to it, and what the main conversation reads of the leader's escalation.
 func TestGoldenSuperviseAsk(t *testing.T) {
 	got := prompts.RenderSupervise(prompts.Supervise{Leader: true, Asked: true, AskMinutes: 5,

@@ -406,9 +406,7 @@ internal fun AgentsScreen(
         val todoSpace = terminal?.todoSpaceName?.takeIf { model.tasks?.spacesSupported == true }
         val linked = todoSpace?.let { todos.forSpace(session.machineId, it) }
         // An Orca space is its worktree: New worktree… from it, as the web's space menu (#17054).
-        val worktreeAction = worktrees?.let { w ->
-            w.targetOf(space.members.map { it.session }.filter { it.projectGroupId() != null })?.let { w.newWorktreeAction(it) }
-        }
+        val worktreeAction = worktrees?.let { w -> w.targetOf(space.members.map { it.session }.filter { it.projectGroupId() != null })?.let { w.newWorktreeAction(it) } }
         AgentSpaceMenu(session, space.preferenceKey in page.preferences.pins.spaces, space.preferenceKey in page.preferences.mutes.spaces,
             operations.busy, onPin = { model.spacePin(session) }, onMute = { model.spaceMute(session) },
             onRename = { operationDialog = AgentOperationDialog.RenameSpace(session) },
@@ -754,8 +752,7 @@ internal fun AgentsScreen(
                     }
                     is TreeGroupEntry -> item(entry.key, contentType = if (entry.space) "space" else "section") {
                         val group = entry.group
-                        LaunchedEffect(entry.key, page.pagination.counts.revision, page.settings.query, page.settings.quick,
-                            page.settings.grouping, group.projectCountGroupId) {
+                        LaunchedEffect(entry.key, page.pagination.counts.revision, page.settings.query, page.settings.quick, page.settings.grouping, group.projectCountGroupId) {
                             model.countGroup(group)
                         }
                         val space = spacesById[group.id]
