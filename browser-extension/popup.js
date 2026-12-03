@@ -9,7 +9,10 @@ import {
   startBrowserLogin,
 } from "./lib/hub-client.js";
 import { renderQrSvg } from "./lib/qr-render.js";
-import { appendRule, hostRuleForUrl, parseRules, removeRule } from "./lib/url-rules.js";
+// Side-effect module: installs globalThis.PersonaUrlRules (classic + ESM shared).
+import "./lib/url-rules.js";
+
+const { appendRule, hostRuleForUrl, parseRules, removeRule } = globalThis.PersonaUrlRules;
 import {
   clearPairing,
   clearPendingPairing,

@@ -55,6 +55,8 @@
       ],
       "js": [
         "lib/url-rules.js",
+        "lib/annotation-logic.js",
+        "annotation-mode.js",
         "content.js"
       ],
       "run_at": "document_idle"

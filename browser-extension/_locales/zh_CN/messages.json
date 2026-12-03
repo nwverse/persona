@@ -212,5 +212,26 @@
   },
   "popupShortcutHint": {
     "message": "快速开启或关闭 Persona。点击可在 Chrome 快捷键设置中修改。"
+  },
+  "annotationBarHint": {
+    "message": "点击元素或拖动框选区域 · 按住空格可临时操作网页 · Esc 退出"
+  },
+  "annotationCancel": {
+    "message": "退出"
+  },
+  "annotationCancel2": {
+    "message": "取消"
+  },
+  "annotationComposerTitle": {
+    "message": "把标注发送到 Persona"
+  },
+  "annotationPlaceholder": {
+    "message": "为这个标注补充说明…"
+  },
+  "annotationSend": {
+    "message": "发送"
+  },
+  "annotationSendFailed": {
+    "message": "标注发送失败"
   }
 }

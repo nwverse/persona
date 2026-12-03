@@ -212,5 +212,26 @@
   },
   "popupShortcutHint": {
     "message": "Persona をすばやくオン/オフ。クリックして Chrome のショートカット設定で変更できます。"
+  },
+  "annotationBarHint": {
+    "message": "要素をクリックまたは領域をドラッグ · Space 長押しでページを操作 · Esc で終了"
+  },
+  "annotationCancel": {
+    "message": "終了"
+  },
+  "annotationCancel2": {
+    "message": "キャンセル"
+  },
+  "annotationComposerTitle": {
+    "message": "注釈を Persona に送信"
+  },
+  "annotationPlaceholder": {
+    "message": "この注釈にメモを追加…"
+  },
+  "annotationSend": {
+    "message": "送信"
+  },
+  "annotationSendFailed": {
+    "message": "注釈を送信できませんでした"
   }
 }

@@ -856,6 +856,11 @@
     hideFloatingButton();
   }, { passive: true });
 
+  // annotation-mode.js dispatches this after a successful send through background.
+  window.addEventListener("persona:annotation-sent", () => {
+    showToast(msg("popoverSentToast"));
+  });
+
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!message || typeof message.type !== "string") return false;
 

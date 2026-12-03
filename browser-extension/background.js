@@ -1,7 +1,11 @@
 import { formatSelectionMessage } from "./lib/context-xml.js";
 import { createClientMsgId, HubRequestError, sendToMainConversation } from "./lib/hub-client.js";
-import { appendRule, hostRuleForUrl } from "./lib/url-rules.js";
+// url-rules.js installs globalThis.PersonaUrlRules (no ESM exports) so the same
+// file also runs as a classic content script; import it for its side effect.
+import "./lib/url-rules.js";
 import { saveUrlRules, readState, toggleShowSelectionButton, clearPairing } from "./lib/storage.js";
+
+const { appendRule, hostRuleForUrl } = globalThis.PersonaUrlRules;
 
 const CONTEXT_MENU_ID = "persona-comment-selection";
 const DISABLE_SITE_MENU_ID = "persona-disable-site";
@@ -108,34 +112,49 @@ async function handleSendComment(payload) {
     };
   }
 
-  let formatted;
-  try {
-    formatted = formatSelectionMessage({
-      title: payload.title || "",
-      url: payload.url || "",
-      selection: payload.selection || "",
-      comment: payload.comment || "",
-      defaultComment: msg("popoverDefaultComment"),
-    });
-  } catch {
-    return {
-      ok: false,
-      needsAuth: false,
-      preserveOpId: false,
-      error: msg("errorNoSelection"),
-    };
+  // Annotation requests already carry a complete formatted block as payload.text
+  // and may have no selection; only selection comments need formatSelectionMessage.
+  let formatted = "";
+  if (typeof payload.text !== "string" || !payload.text) {
+    try {
+      formatted = formatSelectionMessage({
+        title: payload.title || "",
+        url: payload.url || "",
+        selection: payload.selection || "",
+        comment: payload.comment || "",
+        defaultComment: msg("popoverDefaultComment"),
+      });
+    } catch {
+      return {
+        ok: false,
+        needsAuth: false,
+        preserveOpId: false,
+        error: msg("errorNoSelection"),
+      };
+    }
   }
 
   const clientMsgId = typeof payload.clientMsgId === "string" && payload.clientMsgId.trim()
     ? payload.clientMsgId.trim()
     : createClientMsgId();
 
+  // Annotation messages already carry a formatted <persona-context kind="annotation">
+  // block as payload.text; selection comments go through formatSelectionMessage above.
+  const finalText = typeof payload.text === "string" && payload.text ? payload.text : formatted;
+  const images = Array.isArray(payload.images)
+    ? payload.images
+        .filter((im) => im && typeof im.data === "string" && im.data)
+        .slice(0, 4)
+        .map((im) => ({ mime: im.mime || "image/png", data: im.data }))
+    : undefined;
+
   try {
     const result = await sendToMainConversation({
       hubUrl: state.hubUrl,
       token: state.token,
-      text: formatted,
+      text: finalText,
       clientMsgId,
+      images,
     });
     return {
       ok: true,
@@ -188,6 +207,19 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           urlRules: "",
         });
       });
+    return true;
+  }
+
+  if (message.type === "persona.captureScreenshot") {
+    // dataUrl of the visible viewport; the content script crops it to the annotated
+    // region/element. Requires activeTab/<all_urls> host permission (manifest).
+    chrome.tabs.captureVisibleTab(undefined, { format: "png" }, (dataUrl) => {
+      if (chrome.runtime.lastError || !dataUrl) {
+        sendResponse({ ok: false, error: chrome.runtime.lastError?.message || "capture failed" });
+      } else {
+        sendResponse({ ok: true, dataUrl });
+      }
+    });
     return true;
   }
 

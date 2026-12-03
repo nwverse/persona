@@ -188,6 +188,7 @@ export async function sendToMainConversation({
   token,
   text,
   clientMsgId,
+  images,
   fetchFn = fetch,
   timeoutMs = REQUEST_TIMEOUT_MS,
 }) {
@@ -215,6 +216,10 @@ export async function sendToMainConversation({
     ...authHeaders,
     "X-Persona-Op-Id": opId,
   };
+  // Hub message contract: images: [{ mime, data(base64) }] (server/internal/hub/http.go).
+  const imagePayload = Array.isArray(images) && images.length
+    ? { images: images.slice(0, 4).map((im) => ({ mime: im.mime || "image/png", data: im.data })) }
+    : {};
 
   if (machineId && mainSessionId) {
     const res = await fetchJson(
@@ -222,7 +227,7 @@ export async function sendToMainConversation({
       {
         method: "POST",
         headers: writeHeaders,
-        body: { text, client_msg_id: opId },
+        body: { text, client_msg_id: opId, ...imagePayload },
         fetchFn,
         timeoutMs,
       },
@@ -233,7 +238,7 @@ export async function sendToMainConversation({
   const created = await fetchJson(`${base}/api/v1/assistant/conversations`, {
     method: "POST",
     headers: writeHeaders,
-    body: { prompt: text, main: true },
+    body: { prompt: text, main: true, ...imagePayload },
     fetchFn,
     timeoutMs,
   });

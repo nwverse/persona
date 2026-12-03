@@ -212,5 +212,26 @@
   },
   "popupShortcutHint": {
     "message": "Quickly turn Persona on or off. Click to change keys in Chrome shortcuts."
+  },
+  "annotationBarHint": {
+    "message": "Click an element or drag a region · hold Space to use the page · Esc to exit"
+  },
+  "annotationCancel": {
+    "message": "Exit"
+  },
+  "annotationCancel2": {
+    "message": "Cancel"
+  },
+  "annotationComposerTitle": {
+    "message": "Send annotation to Persona"
+  },
+  "annotationPlaceholder": {
+    "message": "Add a note about this annotation…"
+  },
+  "annotationSend": {
+    "message": "Send"
+  },
+  "annotationSendFailed": {
+    "message": "Couldn't send annotation"
   }
 }
