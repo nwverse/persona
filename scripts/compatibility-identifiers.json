@@ -1673,6 +1673,14 @@
       ],
       "path_tokens": [],
       "external_refs": []
+    },
+    "harmony/entry/src/main/ets/core/ProviderWizard.ts": {
+      "reason": "Harmony ProviderWizard recognizes sessions launched by the previous product runtime source alongside the current one.",
+      "tokens": [
+        "jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
     }
   }
 }

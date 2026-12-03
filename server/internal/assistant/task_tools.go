@@ -83,20 +83,15 @@ func (s *Service) toolTaskList(ctx context.Context, args json.RawMessage) (strin
 	}
 
 	cfg, _ := s.settingsLastGood(ctx)
-	rows, err := s.collectTodoReadRows(ctx, false, false, nil, zoneOf(cfg.Timezone))
+	rows, _, err := s.readTaskListProjection(ctx, cfg)
 	if err != nil {
 		return "", err
 	}
-	p := s.projectTodoReads(ctx, rows, s.todoViewNow(), nil, cfg, false, false)
-	if p.err != nil {
-		return "", p.err
-	}
-	applyTodoProjection(rows, p)
 
 	result := assistantwire.TaskList{Tasks: make([]assistantwire.TaskSummary, 0, len(rows))}
 	query := strings.ToLower(strings.TrimSpace(in.Query))
 	for _, row := range rows {
-		summary := s.taskSummary(row)
+		summary := *row.taskSummary
 		taskview.Count(&result.Counts, summary.Phase)
 		if !page.Matches(summary.Phase) {
 			continue
@@ -122,10 +117,19 @@ func (s *Service) toolTaskGet(ctx context.Context, args json.RawMessage) (string
 	if !found {
 		return "", db.ErrTodoNotFound
 	}
+	outward := isOutwardReader(ctx)
+	var links []assistantwire.TaskLinkRecord
+	if !outward {
+		links, err = s.listTaskLinks(ctx, t.ID)
+		if err != nil {
+			return "", err
+		}
+	}
 	return taskToolJSON(struct {
-		Task     taskDetailRow    `json:"task"`
-		Criteria []BriefCriterion `json:"criteria"`
-	}{taskDetailOf(t, isOutwardReader(ctx)), taskCriteria(t.Todo)}, nil)
+		Task     taskDetailRow                  `json:"task"`
+		Criteria []BriefCriterion               `json:"criteria"`
+		Links    []assistantwire.TaskLinkRecord `json:"links,omitempty"`
+	}{taskDetailOf(t, outward), taskCriteria(t.Todo), links}, nil)
 }
 
 func (s *Service) toolTaskCreate(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {

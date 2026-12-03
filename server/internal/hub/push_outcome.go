@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"net/url"
-	"regexp"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -14,15 +13,20 @@ import (
 	"github.com/nwverse/persona/server/internal/apns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 // pushErrorSummaryMax bounds the sanitized error summary stored in hub_push_sent.last_error and forwarded to managers.
-const pushErrorSummaryMax = 160
+const (
+	pushErrorSummaryMax = 160
+	pushTitleSummaryMax = 160
+	pushBodySummaryMax  = 400
+)
 
 var (
-	pushErrorURLPattern    = regexp.MustCompile(`https?://\S+`)
-	pushErrorBearerPattern = regexp.MustCompile(`(?i)\bBearer\s+\S+`)
-	pushErrorTokenPattern  = regexp.MustCompile(`\b[0-9a-fA-F]{32,}\b`)
+	pushErrorURLPattern    = lazyre.New(`https?://\S+`)
+	pushErrorBearerPattern = lazyre.New(`(?i)\bBearer\s+\S+`)
+	pushErrorTokenPattern  = lazyre.New(`\b[0-9a-fA-F]{32,}\b`)
 )
 
 // pushTrackMeta binds one alert push's logical hub_push_sent.push_id to its transport outcome aggregation and optional
@@ -32,6 +36,9 @@ type pushTrackMeta struct {
 	notificationID string
 	manager        string
 	relatedKey     string
+	level          string
+	title          string
+	body           string
 	// waitLive is true when the caller will invoke setLiveDelivered after notifyWSFrom finishes, so the
 	// zero-acceptance manager event does not fire before live WebSocket / Web Push reach is known.
 	waitLive       bool
@@ -173,6 +180,9 @@ func (t *pushDeliveryTracker) emitZeroAccepted(out db.PushSentOutcome) {
 		PushID:         assistantwire.PushID(t.meta.pushID),
 		NotificationID: assistantwire.NotificationID(t.meta.notificationID),
 		RelatedKey:     t.meta.relatedKey,
+		Level:          t.meta.level,
+		Title:          t.meta.title,
+		Body:           t.meta.body,
 		Outcome:        assistantwire.PushDeliveryOutcome(out.Outcome),
 		Reason:         out.LastErrorSummary,
 		RefusedCount:   out.RefusedCount,
@@ -260,10 +270,15 @@ func scrubPushErrorText(s string) string {
 }
 
 func clipPushError(s string) string {
-	if len(s) <= pushErrorSummaryMax {
+	return clipPushText(s, pushErrorSummaryMax)
+}
+
+func clipPushText(s string, maxBytes int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= maxBytes {
 		return s
 	}
-	cut := pushErrorSummaryMax
+	cut := maxBytes
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}

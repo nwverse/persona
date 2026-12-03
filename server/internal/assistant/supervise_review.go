@@ -482,6 +482,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	over, overSafetyCap, overCount := false, false, 0
 	refused, refusedSafetyCap, refusedCount := false, false, 0
 	parks := 0
+	var waitReading *parkWaitReading
+	var waitProgressErr error
 	var waiting *OwnerWait // accepted while the work stopped on the owner's decision: refused, nothing written (#1277)
 	judgedDone := false    // it was waiting for review: the judge had found it done
 	wasNeedsUser := false  // transitioning out of (or updating) a pending needs_user decision (#13112)
@@ -509,8 +511,12 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	withdrawGone := false // withdraw_needs_user, but the task stopped waiting for the user meanwhile: nothing is written
 	var cancelCheckedAgents []TodoAgent
 	cancelWorkersGone := false
+	var staleCheckedAgents []TodoAgent
+	staleWorkersGone := false
 	if ledger && verdict == reviewCancelled {
 		cancelCheckedAgents, cancelWorkersGone = s.checkStaleInvestigationCancelWorkers(ctx, t)
+	} else if ledger && verdict == reviewAccepted && t.DoneAt == nil {
+		staleCheckedAgents, staleWorkersGone = s.probeConfirmedStaleWorkers(ctx, t)
 	}
 	if ownerDelivery != nil && ownerDelivery.notice != nil {
 		// Persist the promotion before closing. A later supervision_finish cannot fold this wake.
@@ -557,7 +563,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 					return false
 				}
 				if !(verdict == reviewCancelled && (currentInvestigationCancelAllowed(cur) || staleInvestigationCancelAllowed(cur, cancelCheckedAgents, cancelWorkersGone))) {
-					findingErr = s.investigationTransitionError(ctx, cur, cur.Supervision, park.Evidence)
+					findingErr = s.investigationTransitionErrorWithProbe(ctx, cur, cur.Supervision, park.Evidence, staleCheckedAgents, staleWorkersGone)
 				}
 				if findingErr == nil && verdict != reviewParked {
 					var acceptedChecks []ReviewCheck
@@ -615,14 +621,20 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				}
 			}
 			if verdict == reviewParked {
-				// Parked again while it still is (its agent's turn would have ended that): one more in a row.
-				park.Count = 1
-				if prev := v.parking(); prev != nil {
+				// An active pre-upgrade park has no comparable reading. Keep its old
+				// budget until it ends; the next park establishes the first fingerprint.
+				if prev := v.parking(); prev != nil && prev.WaitReading == nil && !reminderOnlyPark(park.Evidence) {
 					if prev.Parks > reparkLimitForPolicy(modelLed) {
-						parks = prev.Parks // refused: nothing is written
+						parks = prev.Parks
 						return false
 					}
 					park.Count = max(1, prev.Parks) + 1
+				} else {
+					waitReading, waitProgressErr = v.nextParkReading(park, checks)
+					if waitProgressErr != nil {
+						return false
+					}
+					park.Count, park.waitReading = waitReading.Count, waitReading
 				}
 			}
 			r := TaskReview{At: time.Now().UTC(), Verdict: verdict, Checks: checks, Note: note, UserCheck: a.UserCheck,
@@ -655,6 +667,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			}
 			if verdict == reviewParked {
 				r.Reason, r.Until, r.WaitingOn, r.Parks = park.Reason, park.Until, park.WaitingOn, park.Count
+				r.WaitReading = waitReading
 				r.Evidence = park.Evidence.clone()
 				r.Evidence.RecordedBy = self
 			}
@@ -703,6 +716,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	}
 	if refused {
 		return "", reworkCapError(t.ID, refusedSafetyCap, refusedCount, reworkCap)
+	}
+	if waitProgressErr != nil {
+		return "", waitProgressErr
 	}
 	if parks > 0 {
 		return "", reparkError(t.ID, parks)
@@ -904,7 +920,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			conclusion.RaisedBy = self // told when it is pushed, whoever the task's ledger names by then
 		}
 		carded := s.askConclusion(ctx, t, conclusion)
-		s.clearConversationReply(ctx, "", self)
+		s.noteFormalAsk(ctx, "", self)
 		if held && !s.waitsForBriefing(t.ID) { // the ask was not kept as held: nothing would push it later
 			held, notHeld = false, waitNotKept
 		}
@@ -1007,7 +1023,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			s.startParkWatchSweep(context.WithoutCancel(ctx), time.Now().UTC())
 		}
 		ans := parkedAnswerForPolicy(t.ID, park, s.location(ctx), modelLed)
-		if modelLed && park.Count > maxReparks {
+		if waitReading == nil && modelLed && park.Count > maxReparks {
 			left := max(0, 1+reparkLimitForPolicy(true)-park.Count)
 			if left > 0 {
 				ans += fmt.Sprintf(" Note: this task has been parked %d times in a row (re-parked %d time(s)) without an agent turn; %d re-park(s) remain before the hard safety limit of %d consecutive re-parks.", park.Count, park.Count-1, left, maxReparksModelLed)
@@ -1196,9 +1212,19 @@ func (s *Service) commitReviewedTodo(ctx context.Context, id string, close *task
 		s.loadSeen(ctx)
 		_ = s.loadTaskActivity(ctx)
 	}
+	allowStaleCancel := ledger == nil && !close.accepted
+	var cancelChecked, staleChecked []TodoAgent
+	var cancelGone, staleGone bool
+	if pre, ok := s.todoNow(id); ok && pre.DoneAt == nil {
+		if allowStaleCancel {
+			cancelChecked, cancelGone = s.checkStaleInvestigationCancelWorkers(ctx, pre)
+		} else {
+			staleChecked, staleGone = s.probeConfirmedStaleWorkers(ctx, pre)
+		}
+	}
 	s.todos.writing.Lock()
 	if current, ok := s.todoNow(id); ok && current.DoneAt == nil {
-		if err := s.reviewInvestigationCloseError(ctx, current, ledger == nil && !close.accepted); err != nil {
+		if err := s.reviewInvestigationCloseErrorLocked(ctx, current, allowStaleCancel, cancelChecked, cancelGone, staleChecked, staleGone); err != nil {
 			s.todos.writing.Unlock()
 			return nil, err
 		}
@@ -1211,14 +1237,13 @@ func (s *Service) commitReviewedTodo(ctx context.Context, id string, close *task
 	return row, err
 }
 
-func (s *Service) reviewInvestigationCloseError(ctx context.Context, t Todo, allowStaleCancellation bool) error {
+func (s *Service) reviewInvestigationCloseErrorLocked(ctx context.Context, t Todo, allowStaleCancellation bool, cancelChecked []TodoAgent, cancelGone bool, staleChecked []TodoAgent, staleGone bool) error {
 	if allowStaleCancellation {
-		checked, gone := s.checkStaleInvestigationCancelWorkers(ctx, t)
-		if t.Supervision == nil || t.Supervision.Investigation == nil || currentInvestigationCancelAllowed(t) || staleInvestigationCancelAllowed(t, checked, gone) {
+		if t.Supervision == nil || t.Supervision.Investigation == nil || currentInvestigationCancelAllowed(t) || staleInvestigationCancelAllowed(t, cancelChecked, cancelGone) {
 			return s.receivedFindingsCancelError(ctx, t)
 		}
 	}
-	return s.investigationCloseError(ctx, t)
+	return s.investigationCloseErrorWithProbe(ctx, t, staleChecked, staleGone)
 }
 
 // reviewDoneTodoLocked commits the closure while todos.writing is held and returns its post-commit effects.
@@ -1434,11 +1459,18 @@ func (s *Service) sendTaskInput(ctx context.Context, t Todo, text string, wait b
 	if len(live) > 0 {
 		c = pickTaskAgent(live)
 	}
+	if resumeStopped {
+		if _, ok := s.device(ctx, c.MachineID); !ok {
+			return "", errors.New("its machine is offline")
+		}
+		return s.resumeStoppedTaskAgent(ctx, t, c, text)
+	}
+	return s.sendTaskInputTo(ctx, t, c, text, wait, event, beforeSend)
+}
+
+func (s *Service) sendTaskInputTo(ctx context.Context, t Todo, c proto.Session, text string, wait bool, event *taskInboxEvent, beforeSend func(context.Context) error) (string, error) {
 	if _, ok := s.device(ctx, c.MachineID); !ok {
 		return "", errors.New("its machine is offline")
-	}
-	if resumeStopped {
-		return s.resumeStoppedTaskAgent(ctx, t, c, text)
 	}
 	send := func(ctx context.Context) error {
 		// The user may complete or reopen the task during session lookup or before an offline send starts.

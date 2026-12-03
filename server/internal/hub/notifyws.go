@@ -155,7 +155,7 @@ func (h *Hub) notifyReplyKeyed(owner, machineID, machine, sessionID, title, text
 func (h *Hub) notifyReplyFor(owner, notificationID, machineID, machine, sessionID, title, text, key string) string {
 	build := func(l i18n.Lang) map[string]any { return donePayloadIn(l, machineID, machine, sessionID, title, text) }
 	wants := pushWants{Kind: "input"}
-	policy := pushPolicy{kind: assistantwire.NotifyReply, level: assistantwire.LevelP0, relatedKey: replyKey(sessionID, text, key), notificationID: notificationID, title: title, body: text}
+	policy := pushPolicy{kind: assistantwire.NotifyReply, level: assistantwire.LevelP0, relatedKey: replyKey(sessionID, text, key), notificationID: notificationID, title: title, body: text, gateClass: assistantwire.PushGateUrgent}
 	_, _, heldReason, tracker := h.push.sendFromPolicyTracked(owner, policy, build, "", wants.fn(), wants.quiet(), nil, nil, true, h.pushZeroAccepted)
 	if heldReason == "" {
 		ws := h.notifyWSFrom(owner, "reply", build, wants.fn(), wants.quiet())
@@ -228,7 +228,7 @@ func (h *Hub) notifyDecideFor(owner, notificationID, machineID, machine, session
 	}
 	wants := pushWants{Kind: "input"}
 	sum := sha256.Sum256([]byte("todo_decide\x00" + todo.ID))
-	policy := pushPolicy{kind: assistantwire.NotifyDecide, level: assistantwire.LevelP0, relatedKey: key, notificationID: notificationID, title: title, body: text}
+	policy := pushPolicy{kind: assistantwire.NotifyDecide, level: assistantwire.LevelP0, relatedKey: key, notificationID: notificationID, title: title, body: text, gateClass: assistantwire.PushGateDecision}
 	_, _, heldReason, tracker := h.push.sendFromPolicyTracked(owner, policy, build, "td_"+hex.EncodeToString(sum[:12]), wants.fn(), wants.quiet(), nil, sent, true, h.pushZeroAccepted)
 	if heldReason == "" {
 		ws := h.notifyWSFrom(owner, "assistant", build, wants.fn(), wants.quiet())
@@ -255,10 +255,10 @@ func (h *Hub) notifyInteractionAt(owner string, ix proto.Interaction, machine st
 // where the card's push went: the devices it was handed to (push routes and ws_notify connections), the ones that could
 // take it, the offline ones that keep it, or the reason it was held.
 func (h *Hub) notifyInteractionHinted(owner string, ix proto.Interaction, machine string, linkCovered bool, level, key, depth, track string) pushOutcome {
-	return h.notifyInteractionFor(owner, "", ix, machine, linkCovered, level, key, depth, track)
+	return h.notifyInteractionFor(owner, "", ix, machine, linkCovered, level, key, depth, track, "")
 }
 
-func (h *Hub) notifyInteractionFor(owner, notificationID string, ix proto.Interaction, machine string, linkCovered bool, level, key, depth, track string) pushOutcome {
+func (h *Hub) notifyInteractionFor(owner, notificationID string, ix proto.Interaction, machine string, linkCovered bool, level, key, depth, track string, gateClass assistantwire.PushGateClass) pushOutcome {
 	switch level {
 	case assistantwire.LevelP0, assistantwire.LevelP1, assistantwire.LevelP2:
 	default:
@@ -289,7 +289,7 @@ func (h *Hub) notifyInteractionFor(owner, notificationID string, ix proto.Intera
 	if ix.Kind == proto.IxElicitation {
 		// Only what can show an MCP form or link: the phones that registered for one (#2433; a tap opens the card,
 		// the push has no buttons) and the connections that declared it.
-		policy := pushPolicy{kind: assistantwire.NotifyInput, level: level, relatedKey: key, notificationID: notificationID, title: summary, depth: depth, track: track}
+		policy := pushPolicy{kind: assistantwire.NotifyInput, level: level, relatedKey: key, notificationID: notificationID, title: summary, depth: depth, track: track, gateClass: gateClass}
 		selected, reachable, heldReason, tracker = h.push.sendCardTracked(owner, policy, build, ix.ID, wants.fn(), wants.quiet(), takesElicitation, true, h.pushZeroAccepted)
 		if heldReason == "" {
 			ws = h.notifyWSFrom(owner, "interaction", build, wants.fn(), wants.quiet(), "elicitation")
@@ -300,7 +300,7 @@ func (h *Hub) notifyInteractionFor(owner, notificationID string, ix proto.Intera
 		// desktops is there too (desktops.go); which cards those are is owner's to say. The desktop app's online check
 		// follows in sendCard and notifyWSFrom.
 		fn := alertWanted(wants.fn(), linkCovered && h.linkDesktopOnline(owner))
-		policy := pushPolicy{kind: assistantwire.NotifyInput, level: level, relatedKey: key, notificationID: notificationID, title: summary, depth: depth, track: track}
+		policy := pushPolicy{kind: assistantwire.NotifyInput, level: level, relatedKey: key, notificationID: notificationID, title: summary, depth: depth, track: track, gateClass: gateClass}
 		selected, reachable, heldReason, tracker = h.push.sendCardTracked(owner, policy, build, ix.ID, fn, wants.quiet(), nil, true, h.pushZeroAccepted)
 		if heldReason == "" {
 			ws = h.notifyWSFrom(owner, "interaction", build, fn, wants.quiet())
