@@ -157,8 +157,14 @@ async _start(startupSignal) {
     for (let retry = 0; retry < 2; retry++) {
       if (signal?.aborted) throw abortError(signal);
       const sentAt = Date.now();
-      try { return await this._rawCall(method, params, timeoutMs, opts?.keepPendingOnAbort ? undefined : signal); }
-      catch (error) {
+      try {
+        const result = await this._rawCall(method, params, timeoutMs, opts?.keepPendingOnAbort ? undefined : signal);
+        // #21466: a completed session/prompt reached the model, which means agy's own quiet token refresh
+        // succeeded on this pool even if our interactive oauth-personal attempt had paused. That is explicit
+        // resume evidence for the once-per-outage pause (session/list and other non-model calls do not resume).
+        if (method === "session/prompt" && this.authRecovery?.resume) this.authRecovery.resume("prompt-completed");
+        return result;
+      } catch (error) {
         if (signal?.aborted) throw abortError(signal);
         if (!isAuthenticationRequired(error) || !this._canRefreshAuth() || !method.startsWith("session/")) {
           if (params?.sessionId && /session[ _-]?not[ _-]?found|invalid[ _-]?session|failed to read session|load it with session\/load/i.test(`${error.code ?? ""} ${error.message} ${JSON.stringify(error.data ?? "")}`)) {

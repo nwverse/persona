@@ -108,15 +108,15 @@ function sourceTextBetween(start, end) {
 class Frame {constructor(action){this.action=action;}onFrame(){this.action();}}
 const Reading = new Function('ConversationMarkdownCache', 'ConversationFrame', 'Edge', 'ScrollAlign', 'LengthMetrics',
   'return ' + stripTypeScriptTypes('class Reading {' + ['readingPrefix', 'retirePhoto', 'finishPhoto', 'syncReading',
-    'followReading', 'jumpToLatest', 'visibleReadingAnchor', 'loadEarlier', 'feedContextChanged'].map(method).join('\n') + '}')
+    'relatedReadingPosition', 'restoreRelationAnchor', 'reachedLatest', 'followReading', 'jumpToLatest', 'visibleReadingAnchor', 'loadEarlier', 'feedContextChanged'].map(method).join('\n') + '}')
 )(class Cache {}, Frame, { Bottom: 1 }, { START: 1 }, { vp: value => value });
 function fixture() {
   const v = new Reading(), frames = [], scrolls = [], readKeys = [];
-  Object.assign(v, { active: true, hiddenProcessAnchors: new Map(), readingKey: '', readingEpoch: 0,
+  Object.assign(v, { takeReturnAnchor:()=>undefined, active: true, hiddenProcessAnchors: new Map(), readingKey: '', readingEpoch: 0,
     readingMotion: 0, inspectionRevision: 0, followEpoch: -1, lines: [], feed: { error: '', nextCursor: '' },
     model: { selected: { kind: 'session' }, scope: () => 'owner', target: () => 'chat', hasMoreMessages: false,
       connected: true, captureView: key => { readKeys.push(key); return {read: async () => '', valid: () => true}; } },
-    scroller: { scrollEdge: () => scrolls.push('bottom') },
+    scroller: { scrollEdge: () => scrolls.push('bottom'), scrollBy: () => {} },
     getUIContext: () => ({ postFrameCallback: frame => frames.push(frame) }) });
   Object.assign(v,{saveReading(){},readingCursors:new Set()}); return {v, scrolls, readKeys, flush: async () => { while (frames.length) frames.shift().onFrame(); await Promise.resolve(); }};
 }
@@ -430,6 +430,104 @@ test('unchanged cursor stops the pager and leaves a retryable status',async()=>{
   await v.loadEarlier();await flush();assert.equal(calls,1);assert.equal(v.earlierFailed,true);
 });
 
+test('returning from a linked chat restores the stable message and viewport offset after paging', async () => {
+  const {v, calls, flush} = manualFixture();
+  v.model.transcriptHistoryReady = true;
+  v.model.oldestTranscriptSeq = 40;
+  v.scroller.isAtEnd = () => true;
+  v.relationAnchor = {id:'message20', offset:-18};
+  const page = v.model.loadOlder;
+  v.model.loadOlder = async () => { await page(); v.model.oldestTranscriptSeq = 20; return true; };
+  v.syncTimeline = () => v.restoreRelationAnchor();
+  v.restoreRelationAnchor();
+  v.reachedLatest();
+  assert.equal(v.atEnd, false);
+  await new Promise(resolve => setImmediate(resolve));
+  await flush();
+  assert.deepEqual(calls, [[2,false,1,{extraOffset:18}]]);
+  assert.equal(v.relationAnchor, undefined);
+  assert.equal(v.atEnd, false);
+});
+
+test('tapping latest supersedes a queued return to a related-chat reading anchor', async () => {
+  const {v,calls,scrolls,flush} = manualFixture();
+  v.model.transcriptHistoryReady = true;
+  v.relationAnchor = {id:'message40', offset:-8};
+  v.restoreRelationAnchor();
+  v.jumpToLatest();
+  await flush();
+  assert.deepEqual(calls, []);
+  assert.equal(v.atEnd, true);
+  assert.equal(scrolls.at(-1), 'bottom');
+});
+
+test('returning to an expanded process restores its tool line and offset without paging through history', async () => {
+  const {v,calls,flush,scrolls}=manualFixture();
+  const result={id:'result',itemId:'result',processIds:['tool'],leadIds:['tool']};
+  const rows=[{readingId:'message:tool',message:{id:'tool',itemId:'tool',work:{}}},
+    {readingId:'message:result',message:result}];
+  const Project=new Function('ConversationLine','return '+stripTypeScriptTypes('class Project {'+method('processLines')+'}'))(
+    class { constructor(id){ this.id=id; this.readingId=id; } });
+  const project=()=>Project.prototype.processLines.call(v,rows);
+  v.model.messages=rows.map(row=>row.message);
+  v.model.transcriptHistoryReady=true;
+  v.model.loadOlder=async()=>assert.fail('the tool message is already loaded');
+  v.openProcesses=['result']; v.expanded=['tool']; v.closedSoloGroups=[]; v.atEnd=false;
+  v.lines=project(); v.firstVisibleIndex=v.readingPrefix()+v.lines.findIndex(row=>row.readingId==='message:tool');
+  v.scroller.getItemRect=()=>({y:-17,height:100});
+  const saved=v.relatedReadingPosition();
+  v.openProcesses.length=0; v.expanded.length=0;
+  v.readingKey=''; v.takeReturnAnchor=()=>saved;
+  v.syncReading();
+  v.lines=project();
+  v.restoreRelationAnchor();
+  await flush();
+  assert.deepEqual(v.openProcesses,['result']);
+  assert.deepEqual(v.expanded,['tool']);
+  assert.deepEqual(calls, [[v.readingPrefix()+1,false,1,{extraOffset:17}]]);
+  assert.deepEqual(scrolls,[]);
+});
+
+test('a tool line now folded into a process restores its visible header without loading more history', async () => {
+  const {v,calls,flush}=manualFixture();
+  v.model.transcriptHistoryReady=true;
+  v.model.loadOlder=async()=>assert.fail('the header is already visible');
+  v.hiddenProcessAnchors.set('message:tool','process:finished');
+  v.lines=[{id:'process:finished',readingId:'process:finished'}];
+  v.relationAnchor={id:'message:tool',offset:-90};
+  v.restoreRelationAnchor(); await flush();
+  assert.deepEqual(calls,[[v.readingPrefix(),false,1,{extraOffset:0}]]);
+  assert.equal(v.atEnd,false);
+});
+
+
+test('a related return waits for history and corrects the measured drift after virtual rows are laid out', async () => {
+  const {v,calls,flush}=manualFixture(), adjustments=[];
+  v.model.transcriptHistoryReady=true;
+  v.model.chatHistoryLoading=true;
+  v.relationAnchor={id:'message40',offset:-80};
+  v.scroller.getItemRect=()=>({height:460,y:-48});
+  v.scroller.scrollBy=(x,y)=>adjustments.push([x,y]);
+  v.restoreRelationAnchor(); await flush();
+  assert.deepEqual(calls,[]);
+  v.model.chatHistoryLoading=false;
+  v.restoreRelationAnchor(); await flush();
+  assert.equal(calls.length,1);
+  assert.deepEqual(adjustments,[[0,32]]);
+  assert.equal(v.relationAnchor,undefined);
+});
+
+test('a user motion between the initial lookup and the layout correction cancels the correction', async () => {
+  const {v,flush}=manualFixture(), adjustments=[];
+  v.model.transcriptHistoryReady=true;
+  v.relationAnchor={id:'message40',offset:-45};
+  v.scroller.scrollToIndex=()=>v.jumpToLatest();
+  v.scroller.scrollBy=(x,y)=>adjustments.push([x,y]);
+  v.restoreRelationAnchor(); await flush();
+  assert.deepEqual(adjustments,[]);
+  assert.equal(v.atEnd,true);
+});
+
 test('the leading rows keep their count when a notice or Load more comes and goes',()=>{
  const {v}=fixture();
  for(const [more,error,cursor] of [[false,'',''],[true,'failed','next'],[true,'','']]){
@@ -448,6 +546,7 @@ test('rows added above keep the reader on the same row, and the latest is pinned
    model:{selected:{kind:'session'}},lines:[{readingId:'a'},{readingId:'b'}],
    scroller:{getItemRect:()=>({y:-40,height:300}),scrollToIndex:(...args)=>scrolls.push(args),scrollEdge:edge=>scrolls.push(['edge',edge])}});
  const place=v.readingPlace();assert.deepEqual(place,{id:'b',offset:-40,atEnd:false});
+ v.relationAnchor={id:'b',offset:0};assert.equal(v.readingPlace(),undefined,'a linked-chat return keeps its own anchor');v.relationAnchor=undefined;
  v.lines.unshift({readingId:'older1'},{readingId:'older2'});
  v.keepReadingPlace(place,1);assert.deepEqual(scrolls,[[5,false,1,{extraOffset:40}]]);
  v.keepReadingPlace(place,3);assert.equal(scrolls.length,1,'a row that did not move is left alone');

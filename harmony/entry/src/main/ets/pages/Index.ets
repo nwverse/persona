@@ -72,15 +72,14 @@ import type { StarredSnapshot } from '../core/StarredMessages';
 import { starredStore } from '../models/StarredStore';
 import { LinkReader } from '../components/LinkReader';
 import { readerLink, readerHost } from '../platform/ReaderLink';
-import { common } from '@kit.AbilityKit';
+import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { DevicePage } from '../components/DevicePage';
 import { deviceFeatures } from '../models/DeviceFeatures';
 import { SessionTools } from '../components/SessionTools';
 import { SessionWorkspace } from '../models/SessionWorkspace';
 import { sessionModeAvailable } from '../models/SessionModes';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { ComposeListItemV2, ContentItemV2, KeyboardAvoidMode, TextModifier, SymbolGlyphModifier, CapsuleSegmentButtonV2, SegmentButtonV2Items, ColorMetrics, LengthMetrics, uiMaterial, window } from '@kit.ArkUI';
-import { ConfigurationConstant } from '@kit.AbilityKit';
+import { ComposeListItemV2, ContentItemV2, KeyboardAvoidMode, TextModifier, SymbolGlyphModifier, CapsuleSegmentButtonV2, SegmentButtonV2Items, ColorMetrics, LengthMetrics, uiMaterial, window, IconTypeV2 } from '@kit.ArkUI';
 import { ClientModel, client } from '../models/ClientModel';
 import { ResourceRow, HubProfile, Wire } from '../models/Wire';
 import { BoundRow, reconcileBoundRows } from '../models/RowBinding';
@@ -98,10 +97,10 @@ import { DeviceLook, deviceLook } from '../models/DeviceLook';
 import { nativeLookTheme } from '../design/LookTheme';
 import { deviceLookInterfaceTint, deviceLookSelectedFilterInk, deviceLookSurface, usesSystemStyleColors } from '../core/DeviceLook';
 import { phoneInterfaceStyleID } from '../core/PhoneInterfaceStyle';
-import { IconTypeV2 } from '@kit.ArkUI';
 import { Tokens } from '../design/Tokens';
 import { Colors } from '../design/Colors';
 import { Symbols } from '../design/Symbols';
+import type { RelatedReadingPosition } from '../core/ConversationReading';
 import { ButtonStyles } from '../design/Controls';
 import { AgentWorkspace } from '../models/AgentWorkspace';
 import { AgentTaskGrouping } from '../models/AgentTaskGrouping';
@@ -2309,7 +2308,7 @@ struct Index {
   private openRow(row: ResourceRow, root: boolean = true): void {
     const name = NavigationContext.destination(row);
     this.chatReady = false; this.detailRoute = '';
-    if (row.kind === 'session') { this.stack.clear(); this.tool = 0; }
+    if (row.kind === 'session') { this.relatedAnchors.clear(); this.stack.clear(); this.tool = 0; }
     const target = this.routeTarget(row, root || !this.stack.size()), data = target.data();
     const handoff = target.kind === 'inbox' && Wire.bool(data, 'open_handoff');
     if (Wire.has(data, 'open_handoff')) { data['open_handoff'] = false; target.raw = JSON.stringify(data); }
@@ -2349,7 +2348,7 @@ struct Index {
   private async openLinkedResource(row: ResourceRow, beforePush?: (destination:string) => boolean): Promise<void> {
     const generation = this.model.connectionGeneration(), scope = this.model.scope(), source = this.activeChild;
     try {
-      if (!['inbox', 'todo', 'knowledge', 'file', 'todo_source', 'todo_thread'].includes(row.kind)) await this.model.viewFor(row);
+      if (!['inbox', 'todo', 'knowledge', 'file', 'todo_source', 'todo_thread'].includes(row.kind)) await this.model.viewFor(row, row.kind === 'session');
       if (!this.model.owns(generation, scope) || this.activeChild !== source) return;
       const target = this.routeTarget(row, false), name = NavigationContext.destination(target), data = target.data();
       if (beforePush && !beforePush(name)) return;
@@ -2360,6 +2359,25 @@ struct Index {
       if (handoff) this.pendingInboxHandoff = this.childKey(name, param);
       this.stack.pushPath({ name: name, param: param }); this.savePath();
     } catch (error) { if (this.model.owns(generation, scope) && this.activeChild === source) this.model.reportError(error as Error); }
+  }
+  private relatedAnchors = new Map<string,RelatedReadingPosition>();
+  private takeRelatedAnchor(name: string, param: Object): RelatedReadingPosition | undefined {
+    const key = this.childKey(name,param), anchor = this.relatedAnchors.get(key);
+    this.relatedAnchors.delete(key); return anchor;
+  }
+  private openRelated(name: string, param: Object, row: ResourceRow, anchor?: RelatedReadingPosition): void {
+    const key = this.childKey(name,param);
+    if (this.activeChild !== key || !this.targetReady(name,param)) return;
+    const current = this.detailModel.selected;
+    if (row.machine !== current.machine || row.manager !== this.detailModel.profile.manager || row.group !== this.detailModel.profile.id) return;
+    const routes = this.stack.getAllPathName();
+    for (let i=routes.length-2;i>=0;i--) {
+      if (routes[i] === 'session' && this.routeRow(this.stack.getParamByIndex(i) as string).key() === row.key()) {
+        this.stack.popToIndex(i); this.savePath(); return;
+      }
+    }
+    if (anchor) this.relatedAnchors.set(key,anchor);
+    this.openLinkedResource(row);
   }
   private openFrom(name: string, param: Object, row: ResourceRow): void {
     if (this.activeChild === this.childKey(name, param)) { if (!row.group) row.group = NavigationContext.from(name, param as string).row.group || this.model.profile.id; this.openLinkedResource(row); }
@@ -3521,7 +3539,7 @@ struct Index {
     AgentListPage({ projectCatalog:this.projectCatalog,
       onRepositoryOpen:(kind:string,key:string) => this.openAgentRepositoryRoute(kind,key),
       onRepositoryChanged:(tree:ProjectWorktree,change:WorktreeChange) => { this.worktreeChanged(tree,change,'agent_repositories',():boolean => this.model.section === 1 && this.agentWorkspace.groupingMode === 'repo' && (this.wide() || !this.stack.size())).catch((err:Error) => this.model.reportError(err)); },
-      onOpenTodo:(row:ResourceRow) => this.openLinkedResource(row), onSearchMode:(editing:boolean)=>{this.agentSearching=editing;}, dismissSearchRevision: this.dismissSearchRevision, closeSpaceDismissRevision: this.closeSpaceDismissRevision, onCloseSpaceOpenChange: (open: boolean) => { this.closeSpaceSheetOpen = open; }, compactRoot:!this.wide() && !this.rail(), model: this.model, workspace: this.agentWorkspace, retainWorkspace: true, active: this.model.section === 1, selectedRow: this.detailModel.selected, selectionVisible: this.chatSelectionShown('session'), rail: this.rail(), readingDetail: this.readingAgentDetail(),
+      onOpenTodo:(row:ResourceRow) => this.openLinkedResource(row), onSearchMode:(editing:boolean)=>{this.agentSearching=editing;}, dismissSearchRevision: this.dismissSearchRevision, closeSpaceDismissRevision: this.closeSpaceDismissRevision, onCloseSpaceOpenChange: (open: boolean) => { this.closeSpaceSheetOpen = open; }, compactRoot:!this.wide() && !this.rail(), model: this.model, workspace: this.agentWorkspace, retainWorkspace: true, active: this.model.section === 1 && (this.wide() || this.rail() || !this.phoneTop), selectedRow: this.detailModel.selected, selectionVisible: this.chatSelectionShown('session'), rail: this.rail(), readingDetail: this.readingAgentDetail(),
       onOpen: (row: ResourceRow) => this.openRow(row), onVisible: (row: ResourceRow, ratio: number) => {
         this.rowVisibility.set(this.model.scope() + row.key(), ratio); if (row.key() === this.detailModel.selected.key()) this.visibilityEpoch++;
       } })
@@ -4747,7 +4765,7 @@ struct Index {
     const keepContent = this.targetReady(name, param);
     if (!keepContent) { this.chatReady = false; this.detailRoute = ''; }
     try {
-      let row = descriptor.row; const view = await this.model.viewFor(row);
+      let row = descriptor.row; const view = await this.model.viewFor(row, name === 'session');
       if (['session', 'conversation'].includes(row.kind) && !row.machine) {
         let resolved = view.conversations.concat(view.sessions).find((item: ResourceRow) => item.id === row.id || item.session === row.session && !!row.session);
         if (!resolved && view.connected) { await view.refresh(); resolved = view.conversations.concat(view.sessions).find((item: ResourceRow) => item.id === row.id || item.session === row.session && !!row.session); }
@@ -4867,7 +4885,7 @@ struct Index {
       if (['projects','project','project_tree','machine_projects'].includes(name)) {
         this.projectPage(name, param as string)
       } else if (name === 'session' || name === 'conversation') {
-        if (this.targetReady(name, param)) Conversation({ onOpenComputer:(row:ResourceRow) => {
+        if (this.targetReady(name, param)) Conversation({ onRelated:(row:ResourceRow,anchor?:RelatedReadingPosition) => this.openRelated(name,param,row,anchor), takeReturnAnchor:() => this.takeRelatedAnchor(name,param), onOpenComputer:(row:ResourceRow) => {
           if (this.activeChild === this.childKey(name,param) && this.targetReady(name,param) && this.selectedComputer()?.key() === row.key()) this.openComputer(row);
         }, readingHeader:this.agentReadingHeader,headerOwner:this.activeChild===this.childKey(name,param) ? this.readingHeaderOwner : '', onOpenTriage: () => { if (this.activeChild === this.childKey(name, param)) this.openSettings('triage', true); }, liftHost:this.messageLift, forwardState:this.chatForward, onForwardOrigin:(row:ResourceRow,item:string):void => this.openPickedChat(row,item), searchPresented:this.chatSearchShown, searchHitId:this.searchHitFor(param), decisionTool:this.decisionToolFor(param), model: this.detailModel, onPlace: (kind: string) => { if (this.activeChild === this.childKey(name, param)) this.openSpace(kind); }, admission: (): boolean => this.activeChild === this.childKey(name, param) && this.targetReady(name, param), onOpenFile: (path: string) => this.openTools(path), active: this.activeChild === this.childKey(name, param), onOpenResource: (row: ResourceRow) => this.openFrom(name, param, row), onLink: (address: string) => this.openReader(address), showContextMenu: this.mainDestination(name, param) || this.hideChatTitle(name, param), onOpenCard: (itemId: string, kind: string) => { if (this.activeChild === this.childKey(name, param) && this.targetReady(name, param)) this.openAssistantCard(itemId, kind); }, onLongDraftHeader: (floating: boolean) => {
           const child = this.childKey(name, param);

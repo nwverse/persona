@@ -43,6 +43,8 @@ import { util } from '@kit.ArkTS';
 import { HubTransport, EndpointConfig, HttpFailure } from '../platform/HubTransport';
 import { CredentialVault } from '../platform/CredentialVault';
 import { LocalStore } from '../platform/LocalStore';
+import { sessionRelations, SessionRelations, unavailableSessionSources } from './SessionRelations';
+import { SessionArchive } from './SessionArchive';
 import { HubRepository, segment } from './HubRepository';
 import { groupUserImages } from '../core/MessageImageGallery';
 import { Wire, ResourceRow, ChatMessage, Decision, HubProfile, HeldAgentMessage, ImageLimits } from './Wire';
@@ -265,6 +267,7 @@ export class ClientModel {
   @Trace private attentionCards: AgentAttentionCard[] = [];
   @Trace private attentionOwner: string = '';
   private attentionReadRevision: number = 0;
+  @Trace archives: SessionArchive = new SessionArchive();
   @Trace conversations: ResourceRow[] = [];
   @Trace namingAgentKeys: string[] = [];
   @Trace machines: ResourceRow[] = [];
@@ -441,14 +444,16 @@ export class ClientModel {
   private viewTasks: Map<string, Promise<ClientModel>> = new Map();
 
   // A detail context retains its paired Hub and manager without changing the workspace selection.
-  async viewFor(row: ResourceRow): Promise<ClientModel> {
+  async viewFor(row: ResourceRow, allowCachedSession: boolean = false): Promise<ClientModel> {
     const group = row.group || this.profile.id;
     if (group === this.profile.id && (!row.manager || row.manager === this.profile.manager)) return this;
     if (this.retired || !this.profile.id || this.demo || this.forgettingProfiles.has(group) || this.cleanupProfiles.has(group)) throw new Error('request_updated');
     const source = group === this.profile.id ? this.profile : this.profiles.find((profile: HubProfile) => profile.id === group);
     if (!source) throw new Error('request_updated');
     const manager = row.manager || source.manager, key = JSON.stringify([group, manager]), existing = this.views.get(key);
-    if (existing && !existing.retired && existing.connected) return existing;
+    const cached = allowCachedSession && row.kind === 'session' && row.state === 'offline' &&
+      existing?.profile.id === group && existing.profile.manager === manager;
+    if (existing && !existing.retired && (existing.connected || cached)) return existing;
     const taskKey = JSON.stringify([this.generation, key]), pending = this.viewTasks.get(taskKey); if (pending) return pending;
     const generation = this.generation, scope = this.scope();
     const task = this.connectView(manager, key, generation, scope, source);
@@ -953,7 +958,7 @@ export class ClientModel {
     this.local.allowHub(profile.id); ChatAttachments.allowHub(profile.hubId || profile.id);
     this.ssh.stop(); this.stopReconnect(); this.cancelDraftTimer(); this.clearPendingSeen(); const keep = preserve && profile.id === this.profile.id && profile.manager === this.profile.manager;
     this.reconnectPaused = false; this.pairingRequired = false;
-    if (!keep) this.reconnectAttempt = 0;
+    if (!keep) { this.reconnectAttempt = 0; this.archives = new SessionArchive(); }
     if (!keep) { this.pendingContinuationDraft = undefined; }
     const saved = this.persistDraft(); const flushed = this.flushBackgroundCallbacks();
     const generation = ++this.generation; this.selectionGeneration++; const selection = this.selected;
@@ -1138,6 +1143,7 @@ export class ClientModel {
       this.stopReconnect(); this.cancelDraftTimer(); this.clearPendingSeen(); this.closeTranscript(); this.releaseTerminal();
       this.repository?.close(); this.repository = undefined; this.generation++; this.selectionGeneration++;
       this.profile = new HubProfile(); this.connected = false; this.selected = new ResourceRow();
+    this.archives = new SessionArchive();
       this.sendAttempts.clear(); this.feedbackChanged();
       this.sessionsReady = false; this.sessions = []; this.conversations = []; this.machines = []; this.managers = []; this.todos = []; this.knowledge = []; this.inbox = [];
       this.clearPendingDecisions();
@@ -1300,10 +1306,14 @@ export class ClientModel {
       if (!this.detached) nativeLiveView.syncFromModel(this).catch(() => {});
       const beforeSelection = this.selected, beforeRaw = beforeSelection.raw, beforeState = beforeSelection.state;
       if (this.selected.kind === 'session') {
-        const selected = this.sessions.find((item: ResourceRow) => item.id === this.selected.id && item.machine === this.selected.machine);
+        const archived = Wire.bool(this.selected.data(), 'archived');
+        const selected = this.sessions.find((item: ResourceRow) => item.id === this.selected.id && item.machine === this.selected.machine) ||
+          (archived || this.selected.session.includes('@') ? this.sessionFamily(this.selected).find(this.selected) : undefined);
         if (selected) {
           if (!this.selected.matches(selected)) this.selected = selected;
-        } else { this.selected.raw = JSON.stringify(Wire.payload(['read_only'], [true])); this.selected.state = 'unknown'; this.clearPendingDecisions(); }
+        }
+        else if (archived) this.clearPendingDecisions();
+        else { this.selected.raw = JSON.stringify(Wire.payload(['read_only'], [true])); this.selected.state = 'unknown'; this.clearPendingDecisions(); }
         this.reconcileMessageCopies();
       }
       this.acceptSidebarConfig(assistant);
@@ -2102,12 +2112,21 @@ export class ClientModel {
     finally { this.seenPending.delete(key); }
   }
 
+  sessionFamily(row: ResourceRow): SessionRelations {
+    return sessionRelations(Wire.bool(row.data(), 'archived') ? this.archives.rows : this.sessions, unavailableSessionSources([this]));
+  }
+
   async loadChat(row: ResourceRow): Promise<void> {
     if (this.demo && this.demoRepository) { this.publishTranscript(this.demoRepository.historyItems(row) as Object as TranscriptItem[], this.turnWorking(), true); this.hasMoreMessages = false; this.transcriptHistoryReady = true; void this.acknowledgeVisibleSession(row); await this.refreshDecisions(); return; }
     const generation = this.generation, scope = this.scope(), target = this.target(row);
     if (!this.connected) { await this.cachedChat(row); return; }
     const visibility = this.chatVisibilityRevision;
     const current = (): boolean => this.owns(generation, scope) && this.target() === target && this.chatVisibilityRevision === visibility;
+    // A restored archive route may open before the history list has been visited.
+    if (Wire.bool(row.data(), 'archived') && this.features.includes('agent_session_archives') && !this.archives.has(row.machine)) {
+      void this.archives.read(path => this.repo().call(path), this.profile.id, this.profile.manager, row.machine, current)
+        .catch((error: Error) => { if (current()) this.failure(error); });
+    }
     if (!current()) return;
     const sequence = ++this.decisionRefreshSequence;
     const decisions = this.readInteractionSnapshot().then((interactions: Record<string,Object>[]) => {
@@ -2138,7 +2157,9 @@ export class ClientModel {
   }
   private projectMessages(items: readonly TranscriptItem[], running: boolean, historical: boolean = false): ChatMessage[] {
     const target = this.target();
-    const messages = projectTranscriptRows(items, !historical && (running || !!this.transcript?.liveActive), historical ? undefined : this.transcript?.liveTools, Wire.text(this.sessionRow().data(), 'agent'),
+    const session = this.sessionRow().data();
+    const delegated = Wire.text(session, 'source_kind') === 'subagent_transcript';
+    const messages = projectTranscriptRows(items, !historical && (running || !!this.transcript?.liveActive), historical ? undefined : this.transcript?.liveTools, Wire.text(session, 'agent'),
       (action: string): string => tr('next_step_' + action),
       (): number => !historical && this.connected ? this.transcript?.turnStartedBefore(items[0]?.seq ?? 0) ?? 0 : 0).map((row): ChatMessage => {
       if (row.kind === 'work') {
@@ -2166,8 +2187,9 @@ export class ClientModel {
       } else if (row.kind === 'event' || (row.kind === 'input' && isAgentInput(item))) {
         message.role = 'event'; message.event = item;
       } else if (row.kind === 'input') {
+        message.taskBrief = delegated;
         message.userTextClipped = Number(item.full_size) > 0 || item.question_replies_cut === true;
-        const display = messageDisplay(item.text || ''), content = parseMessageContent(display.text, message.userTextClipped);
+        const display = messageDisplay(item.text || ''), content = parseMessageContent(display.text, message.userTextClipped, !delegated);
         message.role = 'user'; message.text = content.text; message.source = display.sources;
         const expanded = !historical && message.userTextClipped ? this.expandedAttachments.get(item.id) : undefined;
         const same = expanded && expanded.history === (this.transcript?.historyKey || '') && expanded.seq === item.seq &&
@@ -2256,7 +2278,7 @@ export class ClientModel {
     const data = await repo.call(path, 'GET', {}, '', admitted);
     const item = data as Object as TranscriptItem;
     if (!admitted() || item.id !== message.itemId || item.role !== 'user' || item.kind !== 'text' || !item.text) throw new Error('request_updated');
-    const content = parseMessageContent(messageDisplay(displayQuestionReply(item).text || '').text);
+    const content = parseMessageContent(messageDisplay(displayQuestionReply(item).text || '').text, false, !message.taskBrief);
     if (partial && (content.images.length || content.files.length)) {
       this.expandedAttachments.set(partial.id, { attachmentOnly:!content.text, history, seq:partial.seq, at:message.at, preview:displayQuestionReply(partial).text || '',
         images:content.images, files:content.files });
@@ -2839,6 +2861,8 @@ export class ClientModel {
     const source = Wire.text(data, 'source_kind'), status = Wire.text(data, 'status', row.state);
     if ((!source || source === 'codex_history') && ['offline', 'interrupted'].includes(status) &&
       Wire.bool(caps, 'read') && Wire.bool(caps, 'terminal') && !Wire.bool(caps, 'send')) return 'agent_stopped';
+    if (source === 'subagent_transcript') return 'relation_transcript_notice';
+    if (Wire.bool(data, 'archived')) return 'read_only';
     if (Wire.bool(data, 'deleted') || this.coldHeldPlaceholder(row, data) || !snapshot.capabilities.canSend ||
       (Wire.has(data, 'capabilities') && !Wire.bool(caps, 'send'))) return 'read_only';
     const machine = this.inputMachine(row.machine);
@@ -3167,6 +3191,7 @@ export class ClientModel {
   }
   useDemo(): void {
     this.ssh.stop(); this.stopReconnect(); this.cancelDraftTimer(); this.flushBackgroundCallbacks().catch(() => {}); this.closeTranscript(); this.releaseTerminal(); this.retireViews(); this.repository?.close(); this.generation++; this.selectionGeneration++;
+    this.archives = new SessionArchive();
     this.publishedImageLimits = {};
     this.namingAgentKeys = [];
     this.demo = true; this.pairingRequired = false; this.connected = true; this.profile = new HubProfile('demo', tr('local_demo')); this.profile.hubId = 'demo'; this.profile.manager = 'demo';

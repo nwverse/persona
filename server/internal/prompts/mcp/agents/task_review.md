@@ -1,4 +1,4 @@
-Record a supervision verdict. accepted closes after the delivery gate; user_check holds it open until the owner's Pass. For accepted (outcome=done) list each done_when once in checks with evidence or artifacts. For uncovered scope use needs_user or deferred_scope + open linked follow_up_todo_id. Confirm findings via verdict=findings before acceptance. needs_user needs headline, recommend, why_owner, options and cost_of_waiting; parked needs reason, waiting_on and evidence. Non-main reviewers of another supervisor's task may only accept/cancel. Field rules per verdict: persona-work references/task-review.md.{{template "shared/mcp_language" .}}
+Record a supervision verdict. accepted closes after delivery gate; user_check waits for owner Pass. accepted(done): list each done_when in checks (evidence/artifacts). Uncovered scope: needs_user or deferred_scope + follow_up_todo_id. Confirm findings(verdict=findings) first. needs_user: headline, recommend, why_owner, options, cost_of_waiting; parked: reason, waiting_on, evidence. Non-main reviewers: accept/cancel only. Rules: persona-work references/task-review.md.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -15,11 +15,11 @@ Record a supervision verdict. accepted closes after the delivery gate; user_chec
     },
     "owner_cancel_decision_id": {
       "type":"string",
-      "description":"cancelled: owner decision id; needs note"
+      "description":"cancel decision id"
     },
     "findings_review": {
       "type": "object",
-      "description": "omit to read; version confirms",
+      "description": "read or confirm findings",
       "required": ["version"],
       "properties": {
         "version": {"type":"integer","minimum":1},
@@ -30,12 +30,12 @@ Record a supervision verdict. accepted closes after the delivery gate; user_chec
             "required":["id"],
             "properties": {
               "id":{"type":"string"},
-              "follow_up_todo_id":{"type":"string","description":"legacy single follow-up"},
-              "follow_up_todo_ids":{"type":"array","items":{"type":"string"},"description":"next-action to-dos"},
-              "needs_user_todo_id":{"type":"string","description":"child to-do in needs_user"},
-              "wait_target":{"type":"string","description":"park evidence target"},
-              "done_evidence":{"type":"string","description":"resolution proof"},
-              "owner_drop_decision_id":{"type":"string","description":"owner drop decision id"}
+              "follow_up_todo_id":{"type":"string","description":"follow-up id"},
+              "follow_up_todo_ids":{"type":"array","items":{"type":"string"},"description":"follow-up ids"},
+              "needs_user_todo_id":{"type":"string","description":"needs_user child"},
+              "wait_target":{"type":"string","description":"park target"},
+              "done_evidence":{"type":"string","description":"proof"},
+              "owner_drop_decision_id":{"type":"string","description":"drop decision id"}
             }
           }
         }
@@ -44,7 +44,7 @@ Record a supervision verdict. accepted closes after the delivery gate; user_chec
     "rework_kind": {
       "type": "string",
       "enum": ["external_input", "substantive_new", "repeated_error", "low_roi_edge"],
-      "description": "rework only; default repeated_error"
+      "description": "rework kind"
     },
     "checks": {
       "type": "array",
@@ -55,7 +55,7 @@ Record a supervision verdict. accepted closes after the delivery gate; user_chec
           "criterion": {"type": "string", "description": "done_when entry"},
           "met": {"type": "boolean"},
           "evidence": {"type": "string", "description": "proof or gap"},
-          "artifacts": {"type":"array","maxItems":8,"description":"Checked PR head_oid/deploy build; omit live fields.","items":{"type":"object","required":["kind"],"properties":{"kind":{"type":"string","enum":["pr","file","image","url","deploy"]},"url":{"type":"string"},"machine_id":{"type":"string"},"path":{"type":"string"},"label":{"type":"string"},"head_oid":{"type":"string"},"build":{"type":"string"}}}}
+          "artifacts": {"type":"array","maxItems":8,"description":"checked artifacts","items":{"type":"object","required":["kind"],"properties":{"kind":{"type":"string","enum":["pr","file","image","url","deploy"]},"url":{"type":"string"},"machine_id":{"type":"string"},"path":{"type":"string"},"label":{"type":"string"},"head_oid":{"type":"string"},"build":{"type":"string"}}}}
         }
       },
       "description": "per-criterion evidence"
@@ -72,16 +72,25 @@ Record a supervision verdict. accepted closes after the delivery gate; user_chec
     "headline": {
       "type": "string",
       "maxLength": 120,
-      "description": "needs_user core question"
+      "description": "core question"
     },
     "reason": {
       "type": "string",
-      "description": "one sentence, owner's language"
+      "description": "one sentence"
     },
     "evidence_detail": {
       "type": "string",
       "maxLength": 2000,
       "description": "collapsed detail"
+    },
+    "visual_evidence": {
+      "type": "object",
+      "description": "collapsed visual proof",
+      "properties": {
+        "screenshots": {"type": "array", "maxItems": 4, "items": {"type": "object"}},
+        "metrics": {"type": "array", "maxItems": 8, "items": {"type": "object"}},
+        "links": {"type": "array", "maxItems": 4, "items": {"type": "object"}}
+      }
     },
     "waiting_on": {
       "type": "string",
@@ -90,7 +99,7 @@ Record a supervision verdict. accepted closes after the delivery gate; user_chec
     },
     "until": {
       "type": "string",
-      "description": "duration or RFC 3339; default 24h"
+      "description": "duration/RFC3339"
     },
     "link": {
       "type": "string",
@@ -98,12 +107,12 @@ Record a supervision verdict. accepted closes after the delivery gate; user_chec
     },
     "recommend": {
       "type": "string",
-      "description": "recommended option label"
+      "description": "recommended option"
     },
     "why_owner": {
       "type": "string",
       "enum": ["irreversible", "visible_to_others", "priority", "acceptance", "only_owner_knows"],
-      "description": "why only the owner can decide"
+      "description": "owner reason"
     },
     "options": {
       "type": "array",
@@ -205,7 +214,7 @@ Record a supervision verdict. accepted closes after the delivery gate; user_chec
             "exit_code": {"type": "integer", "enum": [0, 1]},
             "match": {"type": "string", "maxLength": 2048}
           },
-          "description": "watch only: changed starts with baseline; match is literal; hit requests review"
+          "description": "command watch"
         },
         "deploy_contains": {
           "type": "object",

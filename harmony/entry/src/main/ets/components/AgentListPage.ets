@@ -7,6 +7,7 @@ import { ClientModel } from '../models/ClientModel';
 import { AgentDecisionCard, AgentDecisionQueue } from '../models/AgentDecisionQueue';
 import { AgentWorkspace, AgentWorkspaceGroup, agentGroupingLabels, NEEDS_GROUP } from '../models/AgentWorkspace';
 import { ProjectAgent, ProjectCatalog, ProjectWorktree } from '../models/ProjectCatalog';
+import { AgentFamilyLine, FamilyDisclosureButton } from './AgentFamilyLine';
 import { AgentDirectoryRowContent } from './AgentDirectoryRowContent';
 import { AgentNeedsYouMark } from './AgentNeedsYouMark';
 import { NeedsYouPulseDot, SessionWorkingDot } from './StatusMotionMarks';
@@ -19,15 +20,17 @@ import { AgentRepositoryRows } from './AgentRepositoryRows';
 import { AgentTaskGrouping, agentTaskSectionsFor } from '../models/AgentTaskGrouping';
 import { AgentTaskSection } from '../models/AgentTaskSections';
 import { AgentTaskGroupRows } from './AgentTaskGroupRows';
-import { agentRowPreview, runningSubagents } from '../core/AgentRowPreview';
+import { agentFamilySummary, agentRowPreview, runningSubagents } from '../core/AgentRowPreview';
 import { ResourceRow, Wire } from '../models/Wire';
-import { displayView, viewPhase, viewReason, viewStatusKey } from '../models/AgentViews';
+import { viewPhase, viewReason, viewStatusKey } from '../models/AgentViews';
+import { unavailableSessionSources } from '../models/SessionRelations';
 import { BoundRow, reconcileBoundRows } from '../models/RowBinding';
 import { Tokens } from '../design/Tokens';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { Colors } from '../design/Colors';
 import { ButtonStyles, SelectStyles } from '../design/Controls';
 import { Symbols } from '../design/Symbols';
+import { ToolGlyph } from '../design/ToolGlyph';
 import { tr, trError } from '../design/Strings';
 import { nativeEnvironment, NativeEnvironment } from '../platform/NativeEnvironment';
 import { nativeSheetInset } from '../platform/NativeInsets';
@@ -64,12 +67,18 @@ const STATE_LABELS: Record<string, string> = {'pinned': 'agent_group_pinned', 'n
   'state/unread': 'agent_group_unread', 'state/awaiting': 'agent_group_awaiting', 'state/working': 'working',
   'state/background': 'agent_group_background', 'state/just_finished': 'agent_group_just_finished',
   'state/waiting': 'agent_group_waiting', 'state/muted': 'agent_group_muted',
-  'state/idle': 'agent_group_idle', 'state/error': 'agent_group_error', 'state/done': 'agent_group_done'};
+  'state/idle': 'agent_group_idle', 'state/offline': 'offline', 'state/error': 'agent_group_error', 'state/done': 'agent_group_done'};
 
 @ObservedV2
 class AgentRowPresentation {
   @Trace raw: string = '';
   @Trace lastText: string = '';
+  @Trace rootTitle: string = '';
+  @Trace relativeKind: string = '';
+  @Trace familyKind: string = 'relation_task';
+  @Trace familyCount: number = 0;
+  @Trace familySummary: string = '';
+  @Trace indented: boolean = false;
   @Trace rawStatus: string = '';
   @Trace updatedAt: number = Number.NaN;
   @Trace worktree: string = '';
@@ -147,6 +156,15 @@ class SpaceListLine {
   }
 }
 
+class BoundAgentFamily {
+  readonly group: BoundAgentGroup;
+  readonly parent: BoundAgentRow;
+  shown: number;
+  constructor(group: BoundAgentGroup, parent: BoundAgentRow, shown: number) {
+    this.group = group; this.parent = parent; this.shown = shown;
+  }
+}
+
 /** The state mark on an Agent's avatar: Needs you breathes unless Reduce Motion is on. */
 @ComponentV2
 struct AgentStateMark {
@@ -206,6 +224,8 @@ export struct AgentListPage {
   @Param projectCatalog: ProjectCatalog = new ProjectCatalog();
   @Param taskGrouping: AgentTaskGrouping = new AgentTaskGrouping();
   @Param externalSearchControls:boolean = false;
+  private boundFamilies: Set<string> = new Set<string>();
+  private familyGroups: Map<string, BoundAgentFamily[]> = new Map();
   @Local taskRowsByKey: Map<string,BoundAgentRow> = new Map();
   @Local look: DeviceLook = deviceLook;
   @Computed get displayedAgentStyle():string {
@@ -320,9 +340,10 @@ export struct AgentListPage {
   @Monitor('selectedRow') externalSelectionChanged(): void { this.workspace.selectExternal(this.selectedRow); }
   @Monitor('model.directorySessions', 'model.directoryReady') directoryChanged(): void { if (this.active && !this.listMoving) this.reloadDecisions(); }
   @Computed get machineRosterKey(): string {
-    // Metrics and last_seen change frequently. The Agent sorter only consumes the scoped machine IDs and labels.
+    // Ignore metrics and last_seen updates. A reachability change also invalidates cached child activity.
     const machines = this.model.directoryReady ? this.model.directoryMachines : this.model.machines;
-    return JSON.stringify(machines.map((row: ResourceRow) => [row.group, row.manager, row.id, row.title, row.state]));
+    return JSON.stringify([machines.map((row: ResourceRow) => [row.group, row.manager, row.id, row.title, row.state]),
+      unavailableSessionSources(this.model.directoryOwners())]);
   }
   @Monitor('model.directorySessions', 'model.directoryReady', 'model.sessionsReady', 'model.sessions', 'machineRosterKey')
   catalogChanged(): void {
@@ -428,9 +449,51 @@ export struct AgentListPage {
     }).catch(() => undefined);
   }
 
+  // A disclosure changes membership inside existing groups. Directory/owner changes still use the full bind.
+  @Monitor('workspace.expandedFamilies') familyDisclosureChanged(): void { if (this.active) this.syncFamilyBindings(); }
+  private syncFamilyBindings(): void {
+    const open = this.workspace.expandedFamilies;
+    const changed: string[] = [];
+    for (const key of open) if (!this.boundFamilies.has(key)) changed.push(key);
+    for (const key of this.boundFamilies) if (!open.has(key)) changed.push(key);
+    this.boundFamilies = open;
+    let changedGroup = false;
+    const scope = this.rowBindingScope;
+    const newTaskRows: ResourceRow[] = [];
+    for (const key of changed) {
+      for (const family of this.familyGroups.get(key) || []) {
+        const group = family.group, parent = family.parent, index = group.rows.indexOf(parent);
+        if (index < 0) continue;
+        const children = this.workspace.expandedChildren(parent.bound.value);
+        const bound = reconcileBoundRows([], children, (row: ResourceRow) => row.key(), undefined, this.model, '', scope);
+        const added = this.bindAgentRows([], bound, true);
+        const atEnd = index + 1 + family.shown === group.rows.length;
+        parent.last = atEnd && !added.length;
+        added.forEach((item: BoundAgentRow, i: number) => {
+          item.first = false; item.last = atEnd && i === added.length - 1;
+        });
+        group.rows = group.rows.slice(0,index + 1).concat(added,group.rows.slice(index + 1 + family.shown));
+        family.shown = added.length;
+        changedGroup = true;
+      }
+      const task = this.taskRowsByKey.get(key);
+      if (task && open.has(key)) {
+        for (const child of this.workspace.expandedChildren(task.bound.value)) {
+          if (!this.taskRowsByKey.has(child.key())) newTaskRows.push(child);
+        }
+      }
+    }
+    if (newTaskRows.length) {
+      const rows = reconcileBoundRows([], newTaskRows, (row: ResourceRow) => row.key(), this.model, this.model, scope, scope);
+      for (const item of this.bindAgentRows([], rows, true)) this.taskRowsByKey.set(item.bound.value.key(), item);
+    }
+    if (changedGroup && this.rail) this.syncRailBindings();
+  }
+
   private syncRowBindings(): void {
-    this.mixedMachines = new Set(this.workspace.visibleRows().map((row: ResourceRow) => JSON.stringify([row.group, row.manager, row.machine]))).size > 1;
-    this.mixedHubs = new Set(this.workspace.visibleRows().map((row: ResourceRow) => row.group)).size > 1;
+    const visible = this.workspace.visibleRows();
+    this.mixedMachines = new Set(visible.map((row: ResourceRow) => JSON.stringify([row.group, row.manager, row.machine]))).size > 1;
+    this.mixedHubs = new Set(visible.map((row: ResourceRow) => row.group)).size > 1;
     const scope = JSON.stringify([this.model.scope(), this.model.profile.id, this.model.profile.manager]);
     const sameOwnerScope = this.rowBindingOwner === this.model && this.rowBindingScope === scope;
     const previous = sameOwnerScope ? this.groupBindings : [];
@@ -442,6 +505,7 @@ export struct AgentListPage {
     });
     const occurrences = new Map<string, number>(), next: BoundAgentGroup[] = [];
     this.workspace.groups.forEach((group: AgentWorkspaceGroup) => {
+      const displayed = this.workspace.displayRows(group);
       const occurrence = occurrences.get(group.id) || 0;
       occurrences.set(group.id, occurrence + 1);
       const identity = JSON.stringify([group.id, occurrence]);
@@ -450,21 +514,35 @@ export struct AgentListPage {
       let binding: BoundAgentGroup;
       if (existing) {
         binding = existing; binding.value = group;
-        const groupRows = reconcileBoundRows(binding.rows.map((rowBinding: BoundAgentRow) => rowBinding.bound), group.rows,
+        const groupRows = reconcileBoundRows(binding.rows.map((rowBinding: BoundAgentRow) => rowBinding.bound), displayed,
           (row: ResourceRow) => row.key(), this.model, this.model, scope, scope);
         binding.rows = this.bindAgentRows(binding.rows, groupRows, true);
       } else {
         this.groupBindingSequence++;
         binding = new BoundAgentGroup(identity, 'agent-group-binding.' + String(this.groupBindingSequence), group);
-        const groupRows = reconcileBoundRows([], group.rows, (row: ResourceRow) => row.key(), undefined, this.model, '', scope);
+        const groupRows = reconcileBoundRows([], displayed, (row: ResourceRow) => row.key(), undefined, this.model, '', scope);
         binding.rows = this.bindAgentRows([], groupRows, true);
       }
       next.push(binding);
     });
+    this.familyGroups = new Map();
+    for (const group of next) {
+      if (group.value.id === 'state/needs' && this.workspace.groupingMode !== 'state') continue;
+      for (const item of group.rows) {
+        if (!item.presentation.familySummary) continue;
+        const key = item.bound.value.key();
+        const matches = this.familyGroups.get(key);
+        const family = new BoundAgentFamily(group, item, this.workspace.expandedChildren(item.bound.value).length);
+        if (matches) matches.push(family);
+        else this.familyGroups.set(key, [family]);
+      }
+    }
+    this.boundFamilies = this.workspace.expandedFamilies;
     this.groupBindings = next;
     if (this.workspace.groupingMode === 'todo' || this.workspace.groupingMode === 'direction') {
       const prior = sameOwnerScope ? Array.from(this.taskRowsByKey.values()) : [];
-      const taskRows = reconcileBoundRows(prior.map((binding:BoundAgentRow)=>binding.bound),this.workspace.unpinnedRows,
+      const sessions = this.workspace.unpinnedRows.flatMap((row: ResourceRow): ResourceRow[] => [row, ...this.workspace.expandedChildren(row)]);
+      const taskRows = reconcileBoundRows(prior.map((binding:BoundAgentRow)=>binding.bound),sessions,
         (row:ResourceRow)=>row.key(),sameOwnerScope ? this.model : undefined,this.model,scope,scope);
       const mapped = new Map<string,BoundAgentRow>();
       for (const binding of this.bindAgentRows(prior,taskRows,true)) mapped.set(binding.bound.value.key(),binding);
@@ -514,7 +592,21 @@ export struct AgentListPage {
       presentation.herdrTabName = herdrTabName(data);
       presentation.waitTimeModel = sessionNeedsYouTime(data);
     }
-    const view = displayView(row);
+    const root = this.workspace.relations.root(row), kids = this.workspace.foldedChildren(row);
+    presentation.rootTitle = root ? ((this.model.directoryOwnerFor(root)?.useHerdrTabName ?? this.model.useHerdrTabName) ? herdrTabName(root.data()) : '') || root.title || tr('agent_untitled') : '';
+    presentation.relativeKind = root ? this.workspace.relations.kind(row) : '';
+    presentation.indented = !!root && !this.workspace.isPinned(row);
+    presentation.familySummary = '';
+    presentation.familyCount = kids.length;
+    if (kids.length) {
+      const sides = kids.filter(child => this.workspace.relations.kind(child) === 'side').length;
+      presentation.familyKind = !sides ? 'relation_task' : sides === kids.length ? 'relation_side' : 'relation_related';
+      const needs = kids.filter(child => viewPhase(this.workspace.sessionDisplayView(child)) === 'needs_you').length;
+      const running = kids.filter(child => viewPhase(this.workspace.sessionDisplayView(child)) === 'working').length;
+      presentation.familySummary = agentFamilySummary(sides, kids.length - sides, needs, running, tr);
+    }
+    // A folded family also shows the state of its children, as the core sorts it and the Needs you section lists it.
+    const view = this.workspace.familyView(row);
     const phase = viewPhase(view);
     const state = viewStatusKey(view);
     if (this.compactRoot && !this.rail || this.workspace?.groupingMode === 'app' || this.workspace?.groupingMode === 'recent') {
@@ -1113,46 +1205,8 @@ export struct AgentListPage {
   @Builder needsYouCards(binding:BoundAgentRow) {
     ListItem() {
       Column() {
-        Column() {
-          ForEach(this.decisions.forSession(this.model,binding.bound.value),(card:AgentDecisionCard,index:number) => {
-            Column({space:12}) {
-              Button({type:ButtonType.Normal}) {
-                Row({space:8}) {
-                  AgentNeedsYouMark({kind:card.request.kind,fontScale:this.environment.fontScale,surface:Colors.surface})
-                  Column({space:3}) {
-                    Text(this.cardTitle(card,binding)).fontSize(Tokens.typeSize('cardTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontWeight(600)
-                      .lineHeight(PhoneStyle.settingsExampleLineHeight(20.33,27.67,this.environment.fontScale)).maxLines(2).fontColor(Colors.ink)
-                    if (!index) Text([this.rowTitle(binding),this.model.machineName(card.machine)].filter((v:string)=>!!v).join(' · '))
-                      .fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).lineHeight(Tokens.typeLineHeightVp('label', this.environment.fontScale, this.isCompact))
-                      .fontColor(Colors.secondary).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
-                    if (this.cardWaitLine(card, binding.presentation).text) {
-                      Text(this.cardWaitLine(card, binding.presentation).text)
-                        .fontSize(Tokens.typeSize('label', this.isCompact))
-                        .minFontScale(Tokens.typeMinScale('label'))
-                        .maxFontScale(Tokens.typeMaxScale('label'))
-                        .fontFeature(Tokens.tabularNumerals)
-                        .fontColor(this.waitTint(this.cardWaitLine(card, binding.presentation).tone))
-                        .maxLines(1)
-                        .textOverflow({ overflow: TextOverflow.Ellipsis })
-                        .id('agents.needs.time.' + card.request.id)
-                    }
-                  }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-                  SymbolGlyph(Symbols.expand).fontSize(Tokens.interfaceFontVp(12,this.environment.fontScale)).fontWeight(600).fontColor([Colors.tertiary])
-                }.width('100%')
-              }.width('100%').constraintSize({minHeight:0}).padding(0).backgroundColor(Color.Transparent)
-                .responseRegion([{x:0,y:-12,width:'100%',height:44},{x:0,y:0,width:'100%',height:'100%'}])
-                .onClick(() => this.openRow(binding.bound.value)).id('agents.request.'+card.request.id)
-              if (card.preview) Text(this.decisionPreview(card))
-                .fontSize(Tokens.typeSize('secondary', this.isCompact))
-                .minFontScale(Tokens.typeMinScale('secondary'))
-                .maxFontScale(Tokens.typeMaxScale('secondary'))
-                .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.isCompact))
-                .fontColor(Colors.ink).maxLines(3).textAlign(TextAlign.Start)
-                .width('100%').onClick(() => this.openRow(binding.bound.value)).id('agents.preview.'+card.request.id)
-              if (card.quickOptions().length) this.decisionChoices(card,binding)
-            }.width('100%').alignItems(HorizontalAlign.Start).padding({left:20,right:20,top:index===0?19:20})
-          },(card:AgentDecisionCard) => card.key + ':' + card.request.revision + ':' + card.request.status + ':' + fastTextHash(card.request.raw))
-        }.width('100%').padding({bottom:19})
+        AgentFamilyLine({workspace:this.workspace,row:binding.bound.value,preferTab:this.model.directoryOwnerFor(binding.bound.value)?.useHerdrTabName ?? this.model.useHerdrTabName,inset:20,expandable:this.workspace.groupingMode==='state',
+          open:() => this.openRow(binding.bound.value),content:() => { this.decisionContent(binding) }})
         if (!this.detachedDecisionRows && !this.endsSurface(binding,'state/needs')) {
           Divider().strokeWidth(1).color(Colors.systemControls && Colors.styleID==='glass' ?
             $r('app.color.phone_agent_session_separator') : Colors.divider).margin({left:20,right:20})
@@ -1171,11 +1225,59 @@ export struct AgentListPage {
       .id('agent.'+binding.bound.value.group+'.'+binding.bound.value.manager+'.'+binding.bound.value.machine+'.'+binding.bound.value.id)
   }
 
+  @Builder decisionContent(binding:BoundAgentRow) {
+    Column() {
+      ForEach(this.decisions.forSession(this.model,binding.bound.value),(card:AgentDecisionCard,index:number) => {
+        Column({space:12}) {
+          Button({type:ButtonType.Normal}) {
+            Row({space:8}) {
+              AgentNeedsYouMark({kind:card.request.kind,fontScale:this.environment.fontScale,surface:Colors.surface})
+              Column({space:3}) {
+                Text(this.cardTitle(card,binding)).fontSize(Tokens.typeSize('cardTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontWeight(600)
+                  .lineHeight(PhoneStyle.settingsExampleLineHeight(20.33,27.67,this.environment.fontScale)).maxLines(2).fontColor(Colors.ink)
+                if (!index) Text([this.rowTitle(binding),this.model.machineName(card.machine)].filter((v:string)=>!!v).join(' · '))
+                  .fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).lineHeight(Tokens.typeLineHeightVp('label', this.environment.fontScale, this.isCompact))
+                  .fontColor(Colors.secondary).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+                if (this.cardWaitLine(card, binding.presentation).text) {
+                  Text(this.cardWaitLine(card, binding.presentation).text)
+                    .fontSize(Tokens.typeSize('label', this.isCompact))
+                    .minFontScale(Tokens.typeMinScale('label'))
+                    .maxFontScale(Tokens.typeMaxScale('label'))
+                    .fontFeature(Tokens.tabularNumerals)
+                    .fontColor(this.waitTint(this.cardWaitLine(card, binding.presentation).tone))
+                    .maxLines(1)
+                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    .id('agents.needs.time.' + card.request.id)
+                }
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              SymbolGlyph(Symbols.expand).fontSize(Tokens.interfaceFontVp(12,this.environment.fontScale)).fontWeight(600).fontColor([Colors.tertiary])
+            }.width('100%')
+          }.width('100%').constraintSize({minHeight:0}).padding(0).backgroundColor(Color.Transparent)
+            .responseRegion([{x:0,y:-12,width:'100%',height:44},{x:0,y:0,width:'100%',height:'100%'}])
+            .onClick(() => this.openRow(binding.bound.value)).id('agents.request.'+card.request.id)
+          if (card.preview) Text(this.decisionPreview(card))
+            .fontSize(Tokens.typeSize('secondary', this.isCompact))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.isCompact))
+            .fontColor(Colors.ink).maxLines(3).textAlign(TextAlign.Start)
+            .width('100%').onClick(() => this.openRow(binding.bound.value)).id('agents.preview.'+card.request.id)
+          if (card.quickOptions().length) this.decisionChoices(card,binding)
+        }.width('100%').alignItems(HorizontalAlign.Start).padding({left:20,right:20,top:index===0?19:20})
+      },(card:AgentDecisionCard) => card.key + ':' + card.request.revision + ':' + card.request.status + ':' + fastTextHash(card.request.raw))
+    }.width('100%').padding({bottom:19})
+  }
+
+  private familySortRow(binding: BoundAgentRow): ResourceRow {
+    const row = binding.bound.value;
+    return binding.presentation.indented ? this.workspace.relations.root(row) || row : row;
+  }
+
   @Computed get orderedNeedsRows():BoundAgentRow[] {
     const group=this.groupBindings.find((item:BoundAgentGroup):boolean=>item.value.id==='state/needs');
     if (!group) return [];
     return group.rows.slice().sort((a:BoundAgentRow,b:BoundAgentRow) =>
-      this.decisions.waitingSince(this.model,a.bound.value)-this.decisions.waitingSince(this.model,b.bound.value));
+      this.decisions.waitingSince(this.model,this.familySortRow(a))-this.decisions.waitingSince(this.model,this.familySortRow(b)));
   }
   @Computed get detachedDecisionRows():boolean { return this.floatingStatusCards || this.displayedAgentStyle==='beautiful'; }
   private displayRows(group:BoundAgentGroup):BoundAgentRow[] {
@@ -1205,23 +1307,41 @@ export struct AgentListPage {
     const place=[value.spaceName,agent.tab !== value.spaceName ? agent.tab : ''].filter((part:string)=>!!part).join(' › ');
     return [place,this.mixedMachines ? value.metadata[1] : ''].filter((part:string)=>!!part).join(' · ');
   }
+  @Builder activitySession(binding:BoundAgentRow,groupId:string,depth:number,hasDisclosure:boolean) {
+    Column() {
+      AgentDirectoryRowContent({agent:binding.presentation.activity!,display:this.displayedAgentStyle,hasFamilyControl:hasDisclosure,muted:binding.presentation.muted,
+        hideState:groupId.startsWith('state/') && groupId!=='state/muted',age:this.rowTime(binding.presentation),place:this.activityPlace(binding,groupId),
+        showsSource:!!binding.presentation.activitySource,sourceTitle:binding.presentation.activitySource ? tr(binding.presentation.activitySource) : '',
+        narrow:this.listWidth>0 && this.listWidth<296,leftInset:(groupId.includes('/project/') ? 36 : 20)+16*Math.max(depth,binding.presentation.indented ? 1 : 0),
+        controlScale:Math.max(1,Math.min(this.environment.fontScale,67/51)),fontScale:this.environment.fontScale,
+        tint:this.rowStatusColor(binding.presentation),activityList:true,active:this.active,nestedSession:binding.presentation.indented,renaming:!!(this.model.namingAgentKeys && this.model.namingAgentKeys.length > 0 && this.model.isAutoRenamingRow(binding.bound.value)),useHerdrTabName:this.model.directoryOwnerFor(binding.bound.value)?.useHerdrTabName ?? this.model.useHerdrTabName})
+    }.width('100%').accessibilityGroup(true)
+      .accessibilityText([binding.presentation.provider,this.rowStatus(binding.presentation),this.rowTitle(binding),binding.presentation.rootTitle,
+        this.rowTime(binding.presentation),binding.presentation.recentContent,binding.presentation.activitySource ? tr(binding.presentation.activitySource) : '',
+        this.activityPlace(binding,groupId),binding.presentation.activity?.model || '',binding.presentation.activity?.todoTitle || ''].filter((part:string)=>!!part).join(' · '))
+      .onClick(()=>this.openRow(binding.bound.value)).bindContextMenu(this.rowMenu(binding),ResponseType.LongPress)
+      .id('agent.'+binding.bound.value.group+'.'+binding.bound.value.manager+'.'+binding.bound.value.machine+'.'+binding.bound.value.id)
+  }
+
   @Builder activityRow(binding:BoundAgentRow,groupId:string,endOfSurface:boolean,depth:number=0,underProject:boolean=false) {
     ListItem() {
       Column() {
-        AgentDirectoryRowContent({agent:binding.presentation.activity!,display:this.displayedAgentStyle,muted:this.workspace.isMuted(binding.bound.value),
-          hideState:groupId.startsWith('state/') && groupId!=='state/muted',age:this.rowTime(binding.presentation),place:this.activityPlace(binding,groupId),
-          showsSource:!!binding.presentation.activitySource,sourceTitle:binding.presentation.activitySource ? tr(binding.presentation.activitySource) : '',
-          narrow:this.listWidth>0 && this.listWidth<296,leftInset:(groupId.includes('/project/') ? 36 : 20)+16*depth,
-          controlScale:Math.max(1,Math.min(this.environment.fontScale,67/51)),fontScale:this.environment.fontScale,
-          tint:this.rowStatusColor(binding.presentation),activityList:true,useHerdrTabName:this.model.directoryOwnerFor(binding.bound.value)?.useHerdrTabName ?? this.model.useHerdrTabName,
-          renaming:!!(this.model.namingAgentKeys && this.model.namingAgentKeys.length > 0 && this.model.isAutoRenamingRow(binding.bound.value))})
+        if (binding.presentation.familySummary || binding.presentation.rootTitle || binding.presentation.subagents > 0) {
+          AgentFamilyLine({ workspace:this.workspace, row:binding.bound.value,
+            preferTab:this.model.directoryOwnerFor(binding.bound.value)?.useHerdrTabName ?? this.model.useHerdrTabName,
+            inset:(groupId.includes('/project/') ? 36 : 20) + 16*Math.max(depth,binding.presentation.indented ? 1 : 0),
+            expandable:groupId!=='state/needs' || this.workspace.groupingMode==='state',open:() => this.openRow(binding.bound.value),
+            accessoryTime:this.displayedAgentStyle==='avatar' ? this.rowTime(binding.presentation) : '',
+            content:(shown:boolean) => { this.activitySession(binding,groupId,depth,shown) } })
+        } else {
+          this.activitySession(binding,groupId,depth,false)
+        }
       }.width('100%').backgroundColor(this.isRowSelected(binding) ? Colors.selection : this.displayedAgentStyle==='cards'?Colors.grouped:Colors.surface)
        .borderRadius({topLeft:!underProject && this.startsSurface(binding,groupId) && !groupId.includes('/project/') ? 26:0,topRight:!underProject && this.startsSurface(binding,groupId) && !groupId.includes('/project/') ? 26:0,
          bottomLeft:this.endsSurface(binding,groupId) && endOfSurface ? 26:0,bottomRight:this.endsSurface(binding,groupId) && endOfSurface ? 26:0})
     }.margin({left:this.floatingStatusCards && !underProject ? 0 : 4,right:this.floatingStatusCards && !underProject ? 0 : 4}).selectable(true).selected(this.isRowSelected(binding))
       .onVisibleAreaChange([0,1],(visible:boolean,ratio:number)=>this.onVisible(binding.bound.value,visible ? ratio : 0))
-      .onDisAppear(()=>this.onVisible(binding.bound.value,0)).bindContextMenu(this.rowMenu(binding),ResponseType.LongPress)
-      .id('agent.'+binding.bound.value.group+'.'+binding.bound.value.manager+'.'+binding.bound.value.machine+'.'+binding.bound.value.id)
+      .onDisAppear(()=>this.onVisible(binding.bound.value,0))
   }
 
   @Builder taskRow(row:ResourceRow,depth:number) {
@@ -1282,13 +1402,15 @@ export struct AgentListPage {
 
   private rowSpoken(binding: BoundAgentRow): string {
     const presentation = binding.presentation;
-    return [this.rowTitle(binding), presentation.recentContent, presentation.metadata.slice(0, 2).filter((value: string) => !!value).join(' · '),
-      this.rowStatus(presentation), presentation.muted ? tr('agent_group_muted') : '', this.subagentLine(presentation)]
+    const relation = presentation.rootTitle ? tr(presentation.relativeKind === 'side' ? 'relation_side' : 'relation_task') + ' · ' +
+      tr('relation_root') + ' · ' + presentation.rootTitle : '';
+    return [this.rowTitle(binding), relation, presentation.recentContent, presentation.metadata.slice(0, 2).filter((value: string) => !!value).join(' · '),
+      this.rowStatus(presentation), presentation.muted ? tr('agent_group_muted') : '', presentation.familySummary || this.subagentLine(presentation)]
       .filter((value: string) => !!value).join(' · ');
   }
 
   private subagentLine(presentation: AgentRowPresentation): string {
-    return presentation.subagents > 0 ? tr('agent_subagents_running').replace('{count}', String(presentation.subagents)) : '';
+    return presentation.subagents > 0 && !presentation.familySummary ? tr('agent_subagents_running').replace('{count}', String(presentation.subagents)) : '';
   }
 
   @Builder agentRow(binding: BoundAgentRow, groupId: string, depth:number=0,underProject:boolean=false,endOfSurface:boolean=true) {
@@ -1334,6 +1456,14 @@ export struct AgentListPage {
               Text(tr('needs_you')).fontSize(Tokens.typeSize('badge', this.isCompact)).minFontScale(Tokens.typeMinScale('badge')).maxFontScale(Tokens.typeMaxScale('badge')).fontWeight(FontWeight.Medium).fontColor(Colors.needs)
                 .padding({ left: 6, right: 6, top: 2, bottom: 2 }).backgroundColor(Colors.selection).borderRadius(Tokens.radiusBadge).maxLines(1)
             }
+          if (binding.presentation.rootTitle) {
+            Row({space:Tokens.fine}) {
+              if (binding.presentation.relativeKind === 'subtask') ToolGlyph({name:'agent', glyphSize:Tokens.meta, ink:Colors.teal})
+              Text(tr('agent_family_owner').replace('{kind}',tr(binding.presentation.relativeKind === 'side' ? 'relation_side' : 'relation_task'))
+                .replace('{parent}',binding.presentation.rootTitle))
+                .fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontColor(Colors.secondary).layoutWeight(1).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
+            }.width('100%')
+          }
             this.rowContext(binding.presentation.place || this.rowPlace(binding.presentation), this.needsStatusLabel(groupId) ? this.rowStatus(binding.presentation) : '',
               this.rowStatusColor(binding.presentation))
             if (this.rowWaitLine(binding.presentation).text) {
@@ -1350,11 +1480,17 @@ export struct AgentListPage {
               Text(this.rowTime(binding.presentation)).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
             }
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary])
-        }.width('100%').alignItems(VerticalAlign.Center).justifyContent(FlexAlign.Start)
-          .padding({ left: 14, right: 12,
-            top: this.look.density === 'compact' ? 9 : 12, bottom: this.look.density === 'compact' ? 9 : 12 })
-        if (!this.endsSurface(binding,groupId)) Divider().strokeWidth(0.5).color(Colors.divider).margin({ left: 62, right: 12 })
+          if (!this.rail && binding.presentation.familySummary) {
+            Column() {
+              FamilyDisclosureButton({ label:tr(binding.presentation.familyKind), count:binding.presentation.familyCount, summary:binding.presentation.familySummary, expanded:this.workspace.familyExpanded(binding.bound.value),
+                identity:binding.bound.value.key(), owner:this.rowTitle(binding), toggle:() => { Haptics.tap(); this.workspace.toggleFamily(binding.bound.value); } })
+            }.constraintSize({maxWidth:'36%'})
+          } else if (!this.rail) SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.tertiary])
+        }.width('100%').alignItems(VerticalAlign.Center).justifyContent(this.rail ? FlexAlign.Center : FlexAlign.Start)
+          .padding({ left: this.rail ? 5 : binding.presentation.indented ? 13 + Tokens.section : 13, right: this.rail ? 5 : 11,
+            top: this.look.density === 'compact' ? 7 : 10, bottom: this.look.density === 'compact' ? 7 : 10 })
+
+        if (!this.endsSurface(binding,groupId) && !this.rail) Divider().strokeWidth(0.5).color(Colors.divider).margin({ left: 57 })
       }.width('100%')
     }.accessibilityGroup(true).accessibilityText(this.rowSpoken(binding))
       .selectable(true).selected(this.isRowSelected(binding)).padding({left:18*Math.min(3,Math.max(0,depth))})

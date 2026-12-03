@@ -34,7 +34,7 @@ const source = readFileSync(new URL('../entry/src/main/ets/components/AgentListP
 const rowBindingSource = readFileSync(new URL('../entry/src/main/ets/models/RowBinding.ets', import.meta.url), 'utf8');
 const rowBindingCode = stripTypeScriptTypes(rowBindingSource.replace(/@ObservedV2\s*/g, '').replace(/@Trace\s*/g, '').replace(/\bexport\s+/g, ''));
 const { reconcileBoundRows } = new Function(rowBindingCode + '\nreturn { reconcileBoundRows };')();
-const { agentRowPreview, agentRowTone, runningSubagents } = await import('../entry/src/main/ets/core/AgentRowPreview.ts');
+const { agentFamilySummary, agentRowPreview, agentRowTone, runningSubagents } = await import('../entry/src/main/ets/core/AgentRowPreview.ts');
 
 function block(start, name) {
   const body = source.indexOf('{', start);
@@ -71,13 +71,15 @@ const BoundAgentRow = new Function('AgentRowPresentation', 'return ' + stripType
 const BoundAgentGroup = new Function('return ' + stripTypeScriptTypes(classCode('BoundAgentGroup')) + ';')();
 
 function pageClass(wire, translate) {
-  return new Function('BoundAgentRow', 'AgentRowPresentation', 'BoundAgentGroup', 'Wire', 'tr', 'Colors', 'reconcileBoundRows', 'sessionNeedsYouTime',
-    'agentRowPreview', 'agentRowTone', 'runningSubagents', 'herdrTabName', 'displayView', 'viewPhase', 'viewReason', 'viewStatusKey',
-    stripTypeScriptTypes('class Page {\n' + ['isRowSelected','syncRowBindings', 'bindAgentRows', 'updateAgentRowPresentation', 'rowTime', 'rowStatus', 'rowStatusColor', 'needsStatusLabel', 'rowPlace', 'rowTitle']
+  const familyClass = stripTypeScriptTypes(block(source.indexOf('class BoundAgentFamily {'), 'BoundAgentFamily'));
+  const BoundAgentFamily = new Function('return ' + familyClass)();
+  return new Function('BoundAgentRow', 'AgentRowPresentation', 'BoundAgentGroup', 'BoundAgentFamily', 'Wire', 'tr', 'Colors', 'reconcileBoundRows', 'sessionNeedsYouTime',
+    'agentRowPreview', 'agentRowTone', 'runningSubagents', 'herdrTabName', 'agentFamilySummary', 'viewPhase', 'viewReason', 'viewStatusKey',
+    stripTypeScriptTypes('class Page {\n' + ['isRowSelected','syncRowBindings','syncFamilyBindings', 'bindAgentRows', 'updateAgentRowPresentation', 'rowTime', 'rowStatus', 'rowStatusColor', 'needsStatusLabel', 'rowPlace','rowSpoken','subagentLine','rowTitle']
       .map(methodCode).join('\n') + '\n}\n') + '\nreturn Page;')(
-        BoundAgentRow, AgentRowPresentation, BoundAgentGroup, wire, translate,
+        BoundAgentRow, AgentRowPresentation, BoundAgentGroup, BoundAgentFamily, wire, translate,
         { needs: 'needs', working: 'working', unread: 'unread', danger: 'danger', secondary: 'secondary' }, reconcileBoundRows, sessionNeedsYouTime,
-        agentRowPreview, agentRowTone, runningSubagents, herdrTabName, displayView, viewPhase, viewReason, viewStatusKey);
+        agentRowPreview, agentRowTone, runningSubagents, herdrTabName, agentFamilySummary, viewPhase, viewReason, viewStatusKey);
 }
 
 function methodsClass(names, globals) {
@@ -91,6 +93,10 @@ function row(raw, fields = {}) {
   return value;
 }
 
+const family = {
+  sessionDisplayView:displayView, familyView:displayView, relations: {root:()=>undefined,children:()=>[]},
+  foldFamilies:()=>true, foldedChildren:()=>[], isPinned:()=>false, familyExpanded:()=>false, displayRows:group=>group.rows, familyState:row=>row.state
+};
 function fixture() {
   let parseCount = 0;
   const translations = { language: 'en', en: { just: 'just now', minute: 'm', hour: 'h', day: 'd' }, zh: { just: '现在', minute: '分', hour: '时', day: '天' } };
@@ -104,7 +110,7 @@ function fixture() {
       key === 'agent_time_hour_suffix' ? words.hour : key === 'agent_time_day_suffix' ? words.day : key;
   };
   const page = new (pageClass(wire, translate))();
-  page.workspace = { isMuted: () => false };
+  page.workspace = { ...family, isMuted: () => false };
   page.mixedHubs = false;
   page.model = {
     directoryOwnerFor: () => ({ machineName: id => 'Computer ' + id }),
@@ -120,7 +126,7 @@ test('identity changes refresh selection without decoding an unchanged payload',
   const bound = { identity: 'retained-binding', key: 'retained-key', value };
   const bindings = page.bindAgentRows([], [bound], true), binding = bindings[0];
   page.selectionVisible = true;
-  page.workspace = { isMuted: () => false, selectedKey: binding.presentation.selectionKey };
+  page.workspace = { ...family, isMuted: () => false, selectedKey: binding.presentation.selectionKey };
   assert.equal(page.isRowSelected(binding), true);
   for (const [field, replacement] of [['group', 'other-hub'], ['kind', 'conversation'],
     ['manager', 'other-manager'], ['machine', 'other-machine'], ['session', 'other-session']]) {
@@ -145,7 +151,7 @@ test('same-key session changes move the native highlight through iOS group recon
  for(const groupingMode of ['state','machine','space']){
   const context=fixture(),{page}=context;
   const value=row({machine_id:'m1',session_id:'s1',last_text:'Same payload'},{machine:'m1',session:'s1'});
-  const group={id:'machines',rows:[value]},workspace={isMuted:()=>false,groupingMode,selectedKey:JSON.stringify(['hub','session','work','m1','s1']),
+  const group={id:'machines',rows:[value]},workspace={...family,isMuted:()=>false,groupingMode,selectedKey:JSON.stringify(['hub','session','work','m1','s1']),
    groups:[group],visibleRows(){return this.groups.flatMap(item=>item.rows);}};
   Object.assign(page,{workspace,selectionVisible:true,groupBindings:[],rowBindingOwner:undefined,rowBindingScope:'',groupBindingSequence:0});
   page.model.profile={id:'hub',manager:'work'};page.model.scope=()=> 'hub/work';
@@ -210,7 +216,7 @@ test('full row binding decodes missing machine and session once and updates acro
   const context = fixture(), { page } = context;
   const initialRow = row({ machine_id: 'm1', session_id: 's1', status: 'working', last_text: 'Current' });
   const group = { id: 'machines', rows: [initialRow] };
-  const workspace = {
+  const workspace = { ...family,
     isMuted: () => false, groupingMode: 'state', selectedKey: JSON.stringify(['hub', 'session', 'work', 'm1', 's1']),
     groups: [group], visibleRows() { return this.groups.flatMap(item => item.rows); }
   };
@@ -279,10 +285,10 @@ test('row rendering reads the projection instead of parsing ResourceRow data or 
 });
 
 test('idle status uses the same localized words for the row and its spoken label',()=>{
- for(const [locale,label] of [['base','Idle'],['en_US','Idle'],['zh_CN','待机'],['ja_JP','待機']]){
+ for(const [locale,label] of [['base','Seen'],['en_US','Seen'],['zh_CN','已看'],['ja_JP','確認済み']]){
   const catalog=JSON.parse(readFileSync(new URL('../entry/src/main/resources/'+locale+'/element/string.json',import.meta.url),'utf8'));
   const labels=new Map(catalog.string.map(item=>[item.name,item.value]));const Page=pageClass({},key=>labels.get(key)||key);const page=new Page();
-  assert.equal(page.rowStatus({status:'idle'}),label);
+  assert.equal(page.rowStatus({status:'agent_group_idle'}),label);
  }
 });
 
@@ -382,7 +388,7 @@ test('row times read the page clock and a row newer than the last tick reads jus
 test('a muted row keeps Needs you but drops other marks and the bold unread title', () => {
   const context = fixture(), { page } = context;
   let muted = false;
-  page.workspace = { isMuted: () => muted };
+  page.workspace = { ...family, isMuted: () => muted };
   const bound = { identity: 's1', key: 'k', value: row({ status: 'unread', last_text: 'Done.' }, { state: 'unread' }) };
   const binding = page.bindAgentRows([], [bound], true)[0];
   assert.equal(binding.presentation.tone, 'done');
@@ -456,6 +462,23 @@ test('group headers count what folds hide, in the Needs color, and Needs you nev
   assert.match(header,/this\.workspace\.toggleFold\(binding\.value\.id\)/);
 });
 
+test('a parent row shows its family state and running count once, and a child says whose it is', () => {
+  const context = fixture(), { page } = context;
+  const parent = row({ status: 'idle', session_id: 'p', subagents: [{ id: 'a', running: true }] }, { state: 'idle', id: 'p' });
+  const kids = [row({ status: 'working' }, { state: 'working', id: 'k1' }), row({ status: 'needs_you' }, { state: 'needs_you', id: 'k2' })];
+  page.workspace = { ...family, isMuted: () => false, foldedChildren: (r) => r === parent ? kids : [],
+    relations: { root: (r) => kids.includes(r) ? parent : undefined, children: () => kids, kind: (r) => r === kids[1] ? 'side' : 'subtask' },
+    familyView: (r) => r === parent ? displayView(kids[1]) : displayView(r) };
+  const binding = page.bindAgentRows([], [{ identity: 'p', key: 'p', value: parent }], true)[0];
+  assert.equal(binding.presentation.status, 'needs_you');
+  assert.equal(binding.presentation.tone, 'needs_you');
+  assert.equal(binding.presentation.familySummary, 'relation_side_count · relation_task_count · relation_needs_count · relation_running_count');
+  assert.equal(page.subagentLine(binding.presentation), '', 'the family line already counts what runs');
+  assert.match(page.rowSpoken(binding), /relation_running_count/);
+  const child = page.bindAgentRows([], [{ identity: 'k2', key: 'k2', value: kids[1] }], true)[0];
+  assert.match(page.rowSpoken(child), /relation_side · relation_root/);
+});
+
 test('Agents keeps its horizontal filter buttons keyed by status during a cold start', () => {
   const render = block(source.indexOf('  @Builder filters('), 'filters');
   assert.match(render, /ForEach\(this.shownQuickFilters/);
@@ -495,9 +518,9 @@ test('choosing an Agents filter fades its fill and reveals the actual chip by th
 
 test('Needs You surfaces follow the visible oldest-first order as the decisions change', () => {
   const getter=block(source.indexOf('  @Computed get orderedNeedsRows'), 'orderedNeedsRows').replace('@Computed ', '');
-  const methods=['displayRows','startsSurface','endsSurface'].map(methodCode).join('\n');
+  const methods=['displayRows','startsSurface','endsSurface','familySortRow'].map(methodCode).join('\n');
   const Page=new Function('return '+stripTypeScriptTypes('class Page {\n'+getter+'\n'+methods+'\n}'))();
-  const page=new Page(), a={first:true,last:false,bound:{value:{waiting:20}}}, b={first:false,last:true,bound:{value:{waiting:10}}};
+  const page=new Page(), a={first:true,last:false,presentation:{indented:false},bound:{value:{waiting:20}}}, b={first:false,last:true,presentation:{indented:false},bound:{value:{waiting:10}}};
   const group={value:{id:'state/needs'},rows:[a,b]};
   page.groupBindings=[group];page.compactRoot=true;page.rail=false;
   page.decisions={waitingSince:(_,row)=>row.waiting};
@@ -570,6 +593,40 @@ test('herdrTabName is projected once per raw update and rowTitle toggles cleanly
   assert.match(railBlock, /this\.rowTitle\(binding\)/);
   assert.doesNotMatch(railBlock, /binding\.bound\.value\.title/);
 });
+
+
+test('disclosing one family projects only its new children and preserves unrelated group bindings', () => {
+  const { page } = fixture();
+  const sessions = Array.from({length: 1200}, (_, i) => row({title: 'Session ' + i}, {id: String(i)}));
+  const parent = sessions[0], child = row({title: 'Child'}, {id:'child'});
+  const groups = [{id:'space/a', rows:sessions.slice(0,600)}, {id:'space/b', rows:sessions.slice(600)}];
+  const workspace = { ...family, groups, expandedFamilies:new Set(), isMuted:()=>false, visibleRows:()=>sessions,
+    groupingMode:'space', expandedChildren(r) { return this.expandedFamilies.has(r.key()) ? this.foldedChildren(r) : []; },
+    foldedChildren:r=>r===parent ? [child] : [], relations:{root:r=>r===child ? parent : undefined, kind:()=> 'subtask'},
+    displayRows(group) { return group===groups[0] && this.expandedFamilies.has(parent.key())
+      ? [parent,child,...group.rows.slice(1)] : group.rows; } };
+  page.workspace=workspace;
+  Object.assign(page.model,{scope:()=> 'test',profile:{id:'test',manager:'local'}});
+  page.groupBindings=[]; page.groupBindingSequence=0; page.taskRowsByKey=new Map();
+  const projected=[];
+  const project=page.updateAgentRowPresentation.bind(page);
+  page.updateAgentRowPresentation=(view,r)=>{projected.push(r);project(view,r);};
+  page.syncRowBindings();
+  const [affected,unrelated]=page.groupBindings, originalParent=affected.rows[0], stableRows=unrelated.rows;
+  projected.length=0;
+  workspace.expandedFamilies=new Set([parent.key()]);
+  page.syncFamilyBindings();
+  assert.deepEqual(projected,[child]);
+  assert.equal(affected.rows[0],originalParent);
+  assert.equal(affected.rows[1].bound.value,child);
+  projected.length=0;
+  workspace.expandedFamilies=new Set();
+  page.syncFamilyBindings();
+  assert.deepEqual(projected,[]);
+  assert.equal(affected.rows.length,600);
+  assert.equal(unrelated.rows,stableRows);
+});
+
 
 test('the computer filter shows the live or remembered name while its roster loads',()=>{
   const Page=methodsClass(['machineLabel'],{tr:key=>key});

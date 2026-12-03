@@ -40,7 +40,7 @@ registerHooks({
       if ([
         '../core/BackgroundActivity', '../core/ChatForwardWire', '../core/ChatSendFeedback',
         '../core/DictationLanguage', '../core/Markdown', '../core/PhoneInterfaceStyle',
-        './Wire', './AgentAttention', './AssistantView', './DemoRepository', './NavigationContext',
+        './Wire', './AgentAttention', './SessionArchive', './SessionRelations', './AssistantView', './DemoRepository', './NavigationContext',
         './ChatDraftStore', './HubRepository', './MutationStore', './Compatibility',
         './InteractionDecision', '../core/ClientLocale', '../core/WorkPresentation', '../core/Domain', '../core/HubModules',
         '../core/ScopePolicy', '../core/StorageOwnership', '../core/MessageContent',

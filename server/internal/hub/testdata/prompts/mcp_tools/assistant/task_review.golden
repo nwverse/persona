@@ -1,6 +1,6 @@
 {
   "name": "task_review",
-  "description": "Record a supervision verdict. accepted closes after the delivery gate; user_check holds it open until the owner's Pass. For accepted (outcome=done) list each done_when once in checks with evidence or artifacts. For uncovered scope use needs_user or deferred_scope + open linked follow_up_todo_id. Confirm findings via verdict=findings before acceptance. needs_user needs headline, recommend, why_owner, options and cost_of_waiting; parked needs reason, waiting_on and evidence. Non-main reviewers of another supervisor's task may only accept/cancel. Field rules per verdict: persona-work references/task-review.md.",
+  "description": "Record a supervision verdict. accepted closes after delivery gate; user_check waits for owner Pass. accepted(done): list each done_when in checks (evidence/artifacts). Uncovered scope: needs_user or deferred_scope + follow_up_todo_id. Confirm findings(verdict=findings) first. needs_user: headline, recommend, why_owner, options, cost_of_waiting; parked: reason, waiting_on, evidence. Non-main reviewers: accept/cancel only. Rules: persona-work references/task-review.md.",
   "input_schema": {
     "type": "object",
     "required": [
@@ -25,11 +25,11 @@
       },
       "owner_cancel_decision_id": {
         "type": "string",
-        "description": "cancelled: owner decision id; needs note"
+        "description": "cancel decision id"
       },
       "findings_review": {
         "type": "object",
-        "description": "omit to read; version confirms",
+        "description": "read or confirm findings",
         "required": [
           "version"
         ],
@@ -51,30 +51,30 @@
                 },
                 "follow_up_todo_id": {
                   "type": "string",
-                  "description": "legacy single follow-up"
+                  "description": "follow-up id"
                 },
                 "follow_up_todo_ids": {
                   "type": "array",
                   "items": {
                     "type": "string"
                   },
-                  "description": "next-action to-dos"
+                  "description": "follow-up ids"
                 },
                 "needs_user_todo_id": {
                   "type": "string",
-                  "description": "child to-do in needs_user"
+                  "description": "needs_user child"
                 },
                 "wait_target": {
                   "type": "string",
-                  "description": "park evidence target"
+                  "description": "park target"
                 },
                 "done_evidence": {
                   "type": "string",
-                  "description": "resolution proof"
+                  "description": "proof"
                 },
                 "owner_drop_decision_id": {
                   "type": "string",
-                  "description": "owner drop decision id"
+                  "description": "drop decision id"
                 }
               }
             }
@@ -89,7 +89,7 @@
           "repeated_error",
           "low_roi_edge"
         ],
-        "description": "rework only; default repeated_error"
+        "description": "rework kind"
       },
       "checks": {
         "type": "array",
@@ -114,7 +114,7 @@
             "artifacts": {
               "type": "array",
               "maxItems": 8,
-              "description": "Checked PR head_oid/deploy build; omit live fields.",
+              "description": "checked artifacts",
               "items": {
                 "type": "object",
                 "required": [
@@ -171,16 +171,43 @@
       "headline": {
         "type": "string",
         "maxLength": 120,
-        "description": "needs_user core question"
+        "description": "core question"
       },
       "reason": {
         "type": "string",
-        "description": "one sentence, owner's language"
+        "description": "one sentence"
       },
       "evidence_detail": {
         "type": "string",
         "maxLength": 2000,
         "description": "collapsed detail"
+      },
+      "visual_evidence": {
+        "type": "object",
+        "description": "collapsed visual proof",
+        "properties": {
+          "screenshots": {
+            "type": "array",
+            "maxItems": 4,
+            "items": {
+              "type": "object"
+            }
+          },
+          "metrics": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+              "type": "object"
+            }
+          },
+          "links": {
+            "type": "array",
+            "maxItems": 4,
+            "items": {
+              "type": "object"
+            }
+          }
+        }
       },
       "waiting_on": {
         "type": "string",
@@ -193,7 +220,7 @@
       },
       "until": {
         "type": "string",
-        "description": "duration or RFC 3339; default 24h"
+        "description": "duration/RFC3339"
       },
       "link": {
         "type": "string",
@@ -201,7 +228,7 @@
       },
       "recommend": {
         "type": "string",
-        "description": "recommended option label"
+        "description": "recommended option"
       },
       "why_owner": {
         "type": "string",
@@ -212,7 +239,7 @@
           "acceptance",
           "only_owner_knows"
         ],
-        "description": "why only the owner can decide"
+        "description": "owner reason"
       },
       "options": {
         "type": "array",
@@ -417,7 +444,7 @@
                 "maxLength": 2048
               }
             },
-            "description": "watch only: changed starts with baseline; match is literal; hit requests review"
+            "description": "command watch"
           },
           "deploy_contains": {
             "type": "object",

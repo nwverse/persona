@@ -892,7 +892,7 @@ func TestQuietNoticeKeptWhenRelayUnreadable(t *testing.T) {
 	idle := busy
 	idle.Status = proto.StatusIdle
 	f.setSessions("server", idle)
-	s.drainRelays("server", []proto.Session{idle})
+	drainRelayTest(t, s, idle)
 	waitFor(t, "the notice", func() bool { return len(f.notices()) == 1 })
 	if n := f.notices()[0]; !strings.Contains(n, "任务「甲」") || !strings.Contains(n, "修好了") {
 		t.Fatalf("notice:\n%s", n)

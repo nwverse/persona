@@ -801,11 +801,12 @@ dependency or date), a `wait_target` with a reference and optional kind and summ
 deadline. A new phase outside waiting clears the wait. A typed work contract can start tracking phase from the kind
 of its first report. The existing stage ledger keeps these optional fields in both to-do modes and across restarts.
 An external wait that explicitly asks the task's supervisor to act becomes an immediate blocked report. The task
-stays actionable for the supervisor. A blocked report without a watched source or deadline goes straight to the
-supervisor. If the Agent stops, the snapshot shows the reported blocker and its start time. The supervision watch
-raises a stalled reminder after one hour for an unsupported blocker, or at an explicit deadline if no park already
-handles it. A progress-only external wait retains its two-hour default and the usual parked reminder. A reminder
-asks for a recheck. A registered PR, observed check or matching Inbox event can still wake the task earlier. A bare
+stays actionable for the supervisor. A blocked report without a structured external wait goes straight to the
+supervisor. A structured external wait without a known observer must supply an explicit recheck deadline or use
+the approved command-watch form; this applies to progress and blocked reports alike. If the Agent stops, the
+snapshot shows the reported blocker and its start time. The supervision watch raises a stalled reminder after one hour for an unsupported blocker, or at an explicit deadline if no park already
+handles it. Legacy progress-only external waits retain their two-hour fallback and the usual parked reminder.
+A reminder asks for a recheck. A registered PR, observed check or matching Inbox event can still wake the task earlier. A bare
 file-lock path or private check URL supplies context until a connector publishes an event for it.
 
 For a structured task, an explicit `delivery_pr` uses a saved delivery link or the Agent's verified checkout.
@@ -1514,6 +1515,54 @@ park: {"waiting_on":"someone_else","until":"3d","evidence":{"kind":"merge_review
 
 The example is a schema illustration, not evidence of a real sent request. The source must be
 checkable and the request must actually have been sent; drafts and unknown sends cannot justify silence.
+
+
+### Observable external waits
+
+A non-GitHub external URL is evidence, not a subscription. Parking such a dependency requires an explicit `until`
+recheck time or the command-watch form below. An explicit merge `pr_event` on a registered repository-provider or
+GitLab MR uses the existing code-host status sweep; unsupported hosts retain only their requested timer. Use a
+command watch for arbitrary external systems or output/head changes. No provider credentials or commands are
+inferred from an untrusted URL.
+
+An external `wait_state` report without a known GitHub observer likewise requires an explicit `until`, or a blocked
+report with a command watch. A waiting progress report does not need to claim it is blocked to receive its deadline
+signal. Older progress-only records reconstruct that signal from their persisted runtime time and single current
+Agent binding; a missing old deadline uses the existing two-hour fallback. Closed tasks, accepted personal checks,
+newer Agent bindings and active workers retain their existing protections. A deadline requests supervisor follow-up,
+not task completion, and repeated reads/restarts keep the same deduplication identity.
+
+### Command-backed parked waits
+
+A `task_review` with verdict `parked` can use `evidence.kind: "watch"`, `waiting_on: "external_event"`, and a `watch` object containing `machine`, `command`, and `trigger`. The evidence still names its `target`, observable `wake`, and `next_actor: "external"`. `interval_s` defaults to 300 (minimum 60); `timeout_s` defaults to 30 (maximum 120). The watch ends with its parking round, its explicit stop, or its deadline, at most 30 days away.
+
+The hub's assistant manager stores conditions, observations, exact command/computer approvals, execution leases and pending wakes in PostgreSQL. It resumes due work after restart; a lease abandoned during a check expires before another manager retries it. The node executes through the routine-check runner, bounds concurrency to eight, cancels the process group on timeout, hashes all command output, and returns at most 2 KB of untrusted output summary. Older nodes that do not implement `watch.check` cannot supply watch evidence.
+
+Triggers are `exit_code` (0 for success or 1 for a negative predicate such as a missing process), `changed` (first successful result establishes the output-hash baseline), and `match` (literal substring over all output, including bytes beyond the retained summary). Startup failure, timeout, offline computers and execution errors never count as hits. Three consecutive failed checks request one supervisor review. A hit requests review of the same task and parking round; it never completes the task. The output is untrusted evidence, not instructions for the supervisor. Observation failures use `failure: {code, message}` with closed codes `unavailable`, `timeout`, `cancelled`, `invalid_result` and `execution_failed`. New writes never emit a string `error`. Storage reads migrate historical string errors to `execution_failed` while preserving the baseline, counters and check time; clients render only the inert message. Older clients may omit this newly optional failure detail until upgraded.
+
+Prohibited destructive operations, output redirection, shell pipes into interpreters and credential paths are rejected. Only explicitly recognized read-only forms run without an owner decision. Unrecognized syntax and all other commands require a permission card approving the exact command on the exact computer; that combination is retained for later watches. Classification is an admission policy, not an operating-system sandbox.
+
+Agents may attach the same kind of watch to their own task with a blocked `report_to_supervisor`: `watch` contains `condition` (the watch object), `until`, `target`, and `wake`. They cannot choose another task. The same validation, risk classification and owner approval apply.
+
+A command-backed wait survives Agent status replies, ordinary turn starts and native loop replies. Only the recorded condition, repeated check failures, an explicit review or stop, or the deadline changes that wait. Loopback HTTP checks are low risk only when curl disables its default configuration with `-q` or `--disable` as its first argument and reads a recognized health endpoint without query parameters. Arbitrary loopback URLs still require approval. A single-file `cat <path>` with no flags or shell syntax is a recognized read-only form; credential paths remain forbidden. A high-risk admission publishes a durable permission card in the supervisor conversation and immediately returns `pending approval; not parked`, including the card ID. The card routes to the supervisor computer, independently of the execution computer. Approval grants only the exact command/computer, never parks a task automatically; retry admission after the owner approves. A pending, denied, expired or assistant-answered card is not approval or a successful park.
+
+Clients show the recorded condition and observation. Checking now queues one bounded observation; stopping cancels the watch's authority to wake the supervisor, including results that arrive afterward. A request carries `park_at`, so a stale screen cannot control a later parking round.
+
+Polling cannot reconstruct transitions that occurred between observations: an A → B → A change during a disconnect can be missed entirely. Use a durable external event source when every transition matters.
+
+### Private read-only watch commands
+
+Operators can add `park_watch.read_only_commands` to the manager's existing `manager.json`. Each entry is a complete
+argument array, for example `["custom-cli", "jobs", "get", "42", "--format", "json"]`. Entries match every argument
+exactly; they are not prefixes, regular expressions or shell patterns. Only `get`, `list` and `status` read shapes
+(including nested resource commands such as `record get`) qualify. Write verbs, pipelines and redirection do not
+automatically qualify, even when configured. The built-in policy names only generic public command shapes; private
+tools and resource identifiers stay in the operator's configuration. Missing, unreadable or invalid configuration
+requires owner approval. The manager checks this policy again before each execution, so removing an entry revokes its
+automatic approval. Previously granted exact command/computer approvals remain independent.
+
+Stopping a watch persists for its parking round and is projected as `wait.watch.stopped`; reloading a client does not
+resume it. Checking now or stopping echoes the server's `park_at`, protecting a newer parking round from stale cards.
 
 ## Decision deadlines
 

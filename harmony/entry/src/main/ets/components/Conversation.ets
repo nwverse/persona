@@ -35,6 +35,7 @@ import { AgentEventLine } from './AgentEventLine';
 import { agentEventDisplay, AgentEventDisplay, eventClock, recordedDuration, sessionIssueDisplay } from '../core/AgentEvents';
 import { transcriptRecord } from '../core/Domain';
 import type { JsonObject, ToolInspectionStep, TranscriptItem, ToolTurnProjection, WorkInspectionStep } from '../core/Domain';
+import { SessionLinks } from './SessionLinks';
 import { NextStepCard } from './NextStepCard';
 import { ConversationPlanCard } from './ConversationPlanCard';
 import { onlyPlanUpdates, planPinned, planPosition } from '../core/ConversationPlan';
@@ -76,7 +77,7 @@ import { nativeSheetInset } from '../platform/NativeInsets';
 import { ContextPicker } from './ContextPicker';
 import type { ClientViewLease } from '../models/ClientModel';
 import { measuredReadingBoundary, parseReadingAnchor, readingAnchorIndex, readingSizeClassChanges } from '../core/ConversationReading';
-import type { ReadingAnchor, ReadingBoundary } from '../core/ConversationReading';
+import type { ReadingAnchor, ReadingBoundary, RelatedReadingPosition } from '../core/ConversationReading';
 import { workingTurnLabel } from '../core/PhoneDate';
 import { Motion } from '../design/Motion';
 import { MotionTokens } from '../core/MotionTokens';
@@ -331,6 +332,10 @@ export struct Conversation {
   @Event onPrimaryStop: (shown: boolean) => void = () => {};
   @Event onOpenFile: (path: string) => void = () => {};
   @Event onLink: (address: string) => void = () => {};
+  @Event onRelated: (row: ResourceRow, anchor?: RelatedReadingPosition) => void = () => {};
+  @Event takeReturnAnchor: () => RelatedReadingPosition | undefined = () => undefined;
+  private relationAnchor: ReadingAnchor | undefined;
+  private relationLoading: boolean = false;
   @Event onOpenResource: (row: ResourceRow) => void = () => {};
   @Local feed: AssistantFeedModel = new AssistantFeedModel();
   @Local look: DeviceLook = deviceLook;
@@ -566,7 +571,13 @@ export struct Conversation {
     this.readingKey = key;
     this.inspectionRevision++; this.inspectingWork = false; this.readingPlan = ''; this.beforePlan = '';
     this.followEpoch = -1; this.userScrolling = false; this.scrollingByHand = false; this.unseenLatest = false; this.tailMarker = '';
-    this.openProcesses = []; this.closedSoloGroups = []; this.hiddenProcessAnchors.clear();
+    const position = this.takeReturnAnchor();
+    this.relationAnchor = position;
+    this.relationLoading = false;
+    this.openProcesses = position?.openProcesses || [];
+    this.expanded = position?.expandedTools || [];
+    this.closedSoloGroups = position?.closedSoloGroups || [];
+    this.hiddenProcessAnchors.clear();
     this.autoPageCursor = -1; this.earlierFailed = false; this.readingLoading = false; this.revealOlder = false;
     this.retirePhoto();
     this.timeMessageId = '';
@@ -599,6 +610,7 @@ export struct Conversation {
         if (this.searchHitId || this.decisionTool !== undefined) this.scheduleReading();
       });
     } else if (this.searchHitId || this.decisionTool !== undefined) this.scheduleReading();
+    else if (this.relationAnchor) this.atEnd = false;
     else this.followReading();
   }
   private scheduleReading(): void {
@@ -636,6 +648,65 @@ export struct Conversation {
       const after = this.readingProgress();
       if (before === after || results.some((ok: boolean) => ok === false)) this.readingFailed = true;
     } finally { if (epoch === this.readingEpoch) { this.readingFetching = false; if (!this.readingFailed) this.scheduleReading(); } }
+  }
+  @Monitor('model.chatHistoryLoading') chatHistoryLoaded(): void {
+    if (!this.model.chatHistoryLoading) this.restoreRelationAnchor();
+  }
+  private restoreRelationAnchor(): void {
+    const anchor = this.relationAnchor;
+    if (!anchor || !this.active || this.relationLoading || this.model.chatHistoryLoading) return;
+    const epoch = this.readingEpoch;
+    this.atEnd = false;
+    const current = (): boolean => this.active && epoch === this.readingEpoch && this.relationAnchor === anchor;
+    const visibleId = this.hiddenProcessAnchors.get(anchor.id) || anchor.id;
+    const found = this.lines.some(line => line.readingId === visibleId);
+    if (!found && !this.model.transcriptHistoryReady) return;
+    if (!found && this.model.connected && this.model.hasMoreMessages) {
+      const before = this.model.oldestTranscriptSeq;
+      this.relationLoading = true;
+      this.model.loadOlder().then((ok: boolean) => {
+        if (!current()) return;
+        if (!ok || before === this.model.oldestTranscriptSeq) this.jumpToLatest();
+      }).finally(() => {
+        if (epoch !== this.readingEpoch) return;
+        this.relationLoading = false;
+        if (current()) this.syncTimeline();
+      });
+      return;
+    }
+    if (!found) { this.jumpToLatest(); return; }
+    this.relationLoading = true;
+    this.getUIContext().postFrameCallback(new ConversationFrame(() => {
+      if (epoch !== this.readingEpoch) return;
+      if (!current()) { this.relationLoading = false; return; }
+      const targetId = this.hiddenProcessAnchors.get(anchor.id) || anchor.id;
+      const target = this.lines.findIndex(line => line.readingId === targetId);
+      if (target < 0) { this.relationLoading = false; this.restoreRelationAnchor(); return; }
+      const wantedY = targetId === anchor.id ? anchor.offset : 0;
+      this.scroller.scrollToIndex(target + this.readingPrefix(), false, ScrollAlign.START,
+        {extraOffset:LengthMetrics.vp(targetId === anchor.id ? -anchor.offset : 0)});
+      // Virtual rows before the target can still have estimated heights at scrollToIndex.
+      // Once it is laid out, correct its measured position without overriding a new gesture.
+      this.getUIContext().postFrameCallback(new ConversationFrame(() => {
+        if (epoch !== this.readingEpoch) return;
+        this.relationLoading = false;
+        if (!current()) return;
+        this.relationAnchor = undefined;
+        const index = this.lines.findIndex(line => line.readingId === targetId);
+        if (index < 0) return;
+        try {
+          const rect = this.scroller.getItemRect(index + this.readingPrefix());
+          const delta = rect.y - wantedY;
+          if (rect.height > 0 && Number.isFinite(delta) && Math.abs(delta) > 0.5) this.scroller.scrollBy(0, delta);
+        } catch (_) { /* The list may have detached before the layout callback. */ }
+      }));
+    }));
+  }
+  private relatedReadingPosition(): RelatedReadingPosition | undefined {
+    const anchor = this.atEnd ? undefined : this.visibleReadingAnchor();
+    if (!anchor) return undefined;
+    return {id:anchor.id, offset:anchor.offset, atEnd:anchor.atEnd, openProcesses:this.openProcesses.slice(),
+      expandedTools:this.expanded.slice(), closedSoloGroups:this.closedSoloGroups.slice()};
   }
   private readingProgress(): string { return JSON.stringify([this.model.transcriptItems().map((item) => item.id), this.model.hasMoreMessages, this.feed.nextCursor]); }
   private visibleReadingAnchor(): ReadingAnchor | undefined {
@@ -1085,14 +1156,16 @@ export struct Conversation {
       ScrollSource.SCROLL_BAR, ScrollSource.SCROLL_BAR_FLING].includes(source)) return;
     this.trackScrollMotion(offset, source);
     this.userScrolling = true;
+    this.relationAnchor = undefined;
     if (offset < 0) this.atEnd = false;
     if (!this.atEnd && !this.resumeHistory) this.trackHistoryRendering(this.lastVisibleIndex);
   }
   private reachedLatest(): void {
-    if (!this.active || this.photoOpen || !this.scroller.isAtEnd()) return;
+    if (!this.active || this.relationAnchor || this.photoOpen || !this.scroller.isAtEnd()) return;
     this.atEnd = true; this.unseenLatest = false;
   }
   private jumpToLatest(): void {
+    this.relationAnchor = undefined;
     if (this.readingHeader && this.headerOwner) this.readingHeader.overlay(this.headerOwner,'jump',false);
     this.readingMotion++; this.inspectionRevision++; this.inspectingWork = false; this.userScrolling = false;
     this.tailPosition = undefined; this.scrollingByHand = false; this.lastManualAnchor = undefined; this.jumpAvailable = false;
@@ -1673,7 +1746,7 @@ export struct Conversation {
     }));
   }
   private followReading(): void {
-    if (!this.active || !this.atEnd || this.userScrolling || this.inspectingWork || this.photoOpen || this.followEpoch === this.readingEpoch) return;
+    if (this.relationAnchor || !this.active || !this.atEnd || this.userScrolling || this.inspectingWork || this.photoOpen || this.followEpoch === this.readingEpoch) return;
     const epoch = this.readingEpoch, inspection = this.inspectionRevision;
     this.followEpoch = epoch;
     this.getUIContext().postFrameCallback(new ConversationFrame(() => {
@@ -1978,6 +2051,7 @@ export struct Conversation {
     copy.thoughtCount = source.thoughtCount;
     copy.imageId = source.imageId;
     copy.imageIds = source.imageIds;
+    copy.taskBrief = source.taskBrief;
     copy.userTextClipped = source.userTextClipped;
     copy.narration = source.narration;
     copy.queued = source.queued;
@@ -2305,13 +2379,14 @@ export struct Conversation {
     const display = this.virtualWorkLines(this.processLines(visible, plan));
     const place = this.readingPlace(), placed = place ? this.lines.findIndex(line => line.readingId === place.id) : -1;
     reconcileTimelineRows(this.lines, display, ConversationLine.same);
+    this.restoreRelationAnchor();
     this.keepReadingPlace(place, placed);
     this.pinLatest();
     this.followReading();
   }
-  /** The row the reader is on, unless the view follows the latest. Work disclosure keeps its own anchor. */
+  /** The row the reader is on, unless the view follows the latest. Work disclosure and a linked-chat return keep their own anchors. */
   private readingPlace(): ReadingAnchor | undefined {
-    return this.active && !this.atEnd && !this.inspectingWork ? this.visibleReadingAnchor() : undefined;
+    return this.active && !this.atEnd && !this.inspectingWork && !this.relationAnchor ? this.visibleReadingAnchor() : undefined;
   }
   /** Rows added or removed above the reader leave that row where it was, in the same layout pass. */
   private keepReadingPlace(place: ReadingAnchor | undefined, before: number): void {
@@ -3173,6 +3248,20 @@ export struct Conversation {
     } catch (_) {}
   }
 
+  @Builder taskInstructions(entry: RepeatItem<ConversationLine>) {
+    Column({ space: Tokens.spaceS }) {
+      Text(tr('relation_task_instructions')).fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption)).fontWeight(FontWeight.Medium)
+        .fontColor(Colors.secondary).id('chat.task.instructions.'+entry.item.message!.itemId)
+      MarkdownText({ documents:this.documents, text:entry.item.message!.text, transcript:true, agentTranscript:true, ownMessage:true,
+        ownWidth:Math.max(1,Math.min(Tokens.readingMax,this.availableWidth - 2 * Tokens.page) - 2 * Tokens.inset),
+        messageId:entry.item.message!.id, clipped:entry.item.message!.userTextClipped, messageInk:Colors.ink,
+        readOriginal:() => this.model.readFullUserText(entry.item.message!), hold:(change: () => void) => this.holdWorkReading(change),
+        onBodyTap:() => this.toggleMessageTime(entry.item.message!), workspaceRoot:this.markdownWorkspace,
+        onOpenFile:(path: string) => this.onOpenFile(path), onLink:(address: string) => this.onLink(address) })
+    }.width('100%').constraintSize({ maxWidth: Tokens.readingMax }).alignItems(HorizontalAlign.Start)
+      .padding(Tokens.inset).backgroundColor(this.environment.dark ? Colors.surface : Colors.grouped)
+      .borderRadius(Tokens.card).id('chat.lift.source.'+entry.item.id)
+  }
 
   @Builder inlineEditBubble() {
     Column({ space: Tokens.spaceS }) {
@@ -3446,6 +3535,7 @@ export struct Conversation {
             .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontColor($r('sys.color.font_secondary')).width('100%')
       }
+      if (entry.item.message!.taskBrief && entry.item.message!.text) this.taskInstructions(entry)
       if (entry.item.message!.role === 'user') {
         if (entry.item.message!.ownerTarget === this.model.target()) this.userImages(entry.item.message!, messageAttachmentImages(entry.item.message!, this.model.target()))
       } else if (entry.item.message!.ownerTarget === this.model.target()) {
@@ -3467,7 +3557,7 @@ export struct Conversation {
       } else if (this.revisions.editState === 'editing' && !this.viewingHistory && entry.item.message!.role === 'user' &&
         entry.item.message!.itemId && entry.item.message!.itemId === this.revisions.editItemId) {
         this.inlineEditBubble()
-      } else if (entry.item.message!.text && entry.item.message!.id !== this.issueEchoId) {
+      } else if (!entry.item.message!.taskBrief && entry.item.message!.text && entry.item.message!.id !== this.issueEchoId) {
         WithTheme({ colorMode: this.environment.dark ? ThemeColorMode.DARK : ThemeColorMode.LIGHT, theme: nativeMessageTheme(this.look, this.model.style, entry.item.message!.role === 'user', this.environment.dark) }) {
         MessageSurface({ sourceId:'chat.lift.source.'+entry.item.id, agentTranscript:this.model.selected.kind === 'session', personaReply:entry.item.message!.role === 'assistant' && this.model.selected.kind === 'conversation', own: entry.item.message!.role === 'user', structured: entry.item.message!.role === 'user' && structuredBubble(entry.item.message!.text), text:entry.item.message!.text, maximum: entry.item.message!.role === 'user' ? this.messageMaximum(entry.item.message!) : Tokens.readingMax,
           timeHint:this.timeHint(entry.item.message!), onTime:() => this.toggleMessageTime(entry.item.message!) }) {
@@ -3581,7 +3671,7 @@ export struct Conversation {
         .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
       if (entry.item.message!.localOperation && this.model.canCheckLocalMessage(entry.item.message!.localOperation)) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('checked')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('checked', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('checked')).bindTips(tr('checked')).onClick(() => this.confirmChecked(entry.item.message!.localOperation))
       if (entry.item.message!.localOperation && this.model.canRestoreMessage(entry.item.message!.localOperation)) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('restore_draft')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('restore_draft', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('restore_draft')).bindTips(tr('restore_draft')).onClick(() => this.restoreDraft(entry.item.message!))
-    }.width('100%').alignItems(entry.item.message!.role === 'user' ? HorizontalAlign.End : HorizontalAlign.Start)
+    }.width('100%').alignItems(entry.item.message!.role === 'user' && !entry.item.message!.taskBrief ? HorizontalAlign.End : HorizontalAlign.Start)
       .padding({ left: Tokens.page, right: Tokens.page, top: entry.item.message!.work ? 0 : Tokens.fine, bottom: entry.item.message!.work ? 0 : Tokens.fine })
   }
   @Builder actionsMenu() {
@@ -4851,6 +4941,8 @@ export struct Conversation {
 
   build() {
     Column() {
+      if (this.active && this.model.selected.kind === 'session') SessionLinks({model:this.model,active:this.active,
+        navigate:(row: ResourceRow) => { if (this.sendCurrent()) this.onRelated(row,this.relatedReadingPosition()); }})
       if (this.useNativeHover) {
       FoldSplitContainer({ primary: (): void => this.readingContent(), secondary: (): void => this.interactionContent(),
         expandedLayoutOptions: { verticalSplitRatio: this.ordinarySplitRatio() },

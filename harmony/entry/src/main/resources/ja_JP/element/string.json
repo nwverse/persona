@@ -13289,6 +13289,42 @@
       "value": "{line}（{when}）"
     },
     {
+      "name": "relation_transcript_notice",
+      "value": "読み取り専用のサブタスク記録 · メインチャットが管理"
+    },
+    {
+      "name": "relation_side",
+      "value": "サイドチャット"
+    },
+    {
+      "name": "relation_task",
+      "value": "サブタスク"
+    },
+    {
+      "name": "relation_root",
+      "value": "元のチャット"
+    },
+    {
+      "name": "relation_chats",
+      "value": "関連チャット"
+    },
+    {
+      "name": "relation_side_count",
+      "value": "サイドチャット {n} 件"
+    },
+    {
+      "name": "relation_task_count",
+      "value": "サブタスク {n} 件"
+    },
+    {
+      "name": "relation_needs_count",
+      "value": "{n} 件が入力待ち"
+    },
+    {
+      "name": "relation_running_count",
+      "value": "{n} 件が実行中"
+    },
+    {
       "name": "plan_before_last_message",
       "value": "最新のメッセージより前の計画"
     },
@@ -13315,6 +13351,18 @@
     {
       "name": "session_tools_terminal_unavailable",
       "value": "ターミナルを利用できません"
+    },
+    {
+      "name": "relation_task_instructions",
+      "value": "タスクの指示"
+    },
+    {
+      "name": "relation_related",
+      "value": "関連"
+    },
+    {
+      "name": "agent_family_owner",
+      "value": "{kind} · 親の会話「{parent}」"
     }
   ]
 }

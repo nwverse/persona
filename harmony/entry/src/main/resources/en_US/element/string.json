@@ -13289,6 +13289,42 @@
       "value": "{line} ({when})"
     },
     {
+      "name": "relation_transcript_notice",
+      "value": "Read-only subtask transcript · Managed by the main chat"
+    },
+    {
+      "name": "relation_side",
+      "value": "Side chats"
+    },
+    {
+      "name": "relation_task",
+      "value": "Subtasks"
+    },
+    {
+      "name": "relation_root",
+      "value": "Main chat"
+    },
+    {
+      "name": "relation_chats",
+      "value": "Related chats"
+    },
+    {
+      "name": "relation_side_count",
+      "value": "Side chats: {n}"
+    },
+    {
+      "name": "relation_task_count",
+      "value": "Subtasks: {n}"
+    },
+    {
+      "name": "relation_needs_count",
+      "value": "{n} need input"
+    },
+    {
+      "name": "relation_running_count",
+      "value": "{n} running"
+    },
+    {
       "name": "plan_before_last_message",
       "value": "Plan from before your last message"
     },
@@ -13315,6 +13351,18 @@
     {
       "name": "session_tools_terminal_unavailable",
       "value": "Terminal unavailable"
+    },
+    {
+      "name": "relation_task_instructions",
+      "value": "Task instructions"
+    },
+    {
+      "name": "relation_related",
+      "value": "Related"
+    },
+    {
+      "name": "agent_family_owner",
+      "value": "{kind} from {parent}"
     }
   ]
 }

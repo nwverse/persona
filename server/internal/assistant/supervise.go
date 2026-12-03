@@ -166,6 +166,7 @@ type TaskReview struct {
 	Headline       string           `json:"headline,omitempty"`
 	Reason         string           `json:"reason,omitempty"`
 	EvidenceDetail string           `json:"evidence_detail,omitempty"`
+	VisualEvidence *visualEvidence  `json:"visual_evidence,omitempty"`
 	Recommend      string           `json:"recommend,omitempty"`
 	Options        []DecisionOption `json:"options,omitempty"`
 	CostOfWaiting  string           `json:"cost_of_waiting,omitempty"`
@@ -275,6 +276,7 @@ func (v *Supervision) clone() *Supervision {
 			out.Reviews[i].Checks[j].Artifacts = slices.Clone(r.Checks[j].Artifacts)
 		}
 		out.Reviews[i].Options = slices.Clone(r.Options)
+		out.Reviews[i].VisualEvidence = r.VisualEvidence.Clone()
 		out.Reviews[i].Evidence = r.Evidence.clone()
 		if r.Automatic != nil {
 			a := *r.Automatic
