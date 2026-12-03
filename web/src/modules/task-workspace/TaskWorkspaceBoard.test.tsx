@@ -1740,13 +1740,20 @@ describe("TaskWorkspaceDetailContext", () => {
     // 7. Collapse and expand left rail for full-width Kanban view
     const railToggle = host.querySelector<HTMLButtonElement>('[data-testid="tw-toggle-rail"]')!;
     expect(railToggle).not.toBeNull();
-    expect(host.querySelector(".tw-board-pane")?.getAttribute("data-collapsed")).toBe("false");
+    const boardPane = host.querySelector<HTMLElement>(".tw-board-pane")!;
+    expect(boardPane.getAttribute("data-collapsed")).toBe("false");
+    expect(boardPane.hasAttribute("inert")).toBe(false);
+    expect(boardPane.getAttribute("aria-hidden")).toBeNull();
     act(() => railToggle.click());
     await flush();
-    expect(host.querySelector(".tw-board-pane")?.getAttribute("data-collapsed")).toBe("true");
+    expect(boardPane.getAttribute("data-collapsed")).toBe("true");
+    expect(boardPane.hasAttribute("inert")).toBe(true);
+    expect(boardPane.getAttribute("aria-hidden")).toBe("true");
     expect(host.querySelector('[data-testid="tw-workspace-canvas"]')?.getAttribute("data-rail-collapsed")).toBe("true");
     act(() => railToggle.click());
     await flush();
-    expect(host.querySelector(".tw-board-pane")?.getAttribute("data-collapsed")).toBe("false");
+    expect(boardPane.getAttribute("data-collapsed")).toBe("false");
+    expect(boardPane.hasAttribute("inert")).toBe(false);
+    expect(boardPane.getAttribute("aria-hidden")).toBeNull();
   });
 });

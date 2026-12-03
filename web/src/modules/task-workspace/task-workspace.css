@@ -34,6 +34,12 @@
   min-height: 0;
   flex: 1 1 auto;
   background: var(--page);
+  overflow: hidden;
+  transition:
+    flex-basis 200ms var(--ease-out-strong),
+    width 200ms var(--ease-out-strong),
+    opacity 160ms var(--ease-out-strong),
+    border-color 160ms var(--ease-out-strong);
 }
 
 @container (min-width: 900px) {
@@ -42,22 +48,16 @@
     width: 380px;
     max-width: 420px;
     border-right: 1px solid var(--line);
-    overflow: hidden;
-    transition:
-      flex-basis 200ms var(--ease-out-strong),
-      width 200ms var(--ease-out-strong),
-      opacity 160ms var(--ease-out-strong),
-      border-color 160ms var(--ease-out-strong);
   }
+}
 
-  .tw-board-pane[data-collapsed="true"] {
-    flex-basis: 0px;
-    width: 0px;
-    min-width: 0px;
-    border-right-color: transparent;
-    opacity: 0;
-    pointer-events: none;
-  }
+.tw-board-pane[data-collapsed="true"] {
+  flex: 0 0 0px;
+  width: 0px;
+  min-width: 0px;
+  border-right-color: transparent;
+  opacity: 0;
+  pointer-events: none;
 }
 
 @keyframes tw-pane-enter {

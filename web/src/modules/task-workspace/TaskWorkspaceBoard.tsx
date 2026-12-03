@@ -1020,6 +1020,7 @@ export function TaskWorkspaceBoard({
             className="tw-board-pane"
             data-collapsed={isRailCollapsed ? "true" : "false"}
             aria-hidden={isRailCollapsed || undefined}
+            inert={isRailCollapsed || undefined}
             aria-label={t("task-workspace.title")}
           >
             <header className="tw-header">
