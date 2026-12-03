@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -273,5 +274,48 @@ func TestParkWatchClosedTaskDropsLateWake(t *testing.T) {
 	s.wakeParkWatch(t.Context(), db.ParkWatchRow{TodoID: task.ID, ParkAt: now}, parkWatchObservation{Hit: true})
 	if todoNow(s, task.ID).Supervision.State != reviewParked {
 		t.Fatal("late watch result revived a closed task")
+	}
+}
+
+func TestParkWatchTypedFailureAndLegacyStorage(t *testing.T) {
+	for _, raw := range []string{`{"error":"old failure","baseline":"keep","failures":2}`, `{"failure":{"code":"timeout","message":"new failure"},"error":"ignored","baseline":"keep","failures":2}`} {
+		var o parkWatchObservation
+		if err := json.Unmarshal([]byte(raw), &o); err != nil {
+			t.Fatal(err)
+		}
+		if o.Failure == nil || !o.Failure.Code.Valid() || o.Baseline != "keep" || o.Failures != 2 {
+			t.Fatalf("migration lost state: %+v", o)
+		}
+		encoded, err := json.Marshal(o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(encoded), `"error"`) {
+			t.Fatal("legacy string escaped into new storage")
+		}
+		var again parkWatchObservation
+		if err := json.Unmarshal(encoded, &again); err != nil || again.Failure.Message != o.Failure.Message {
+			t.Fatal("typed restart failed", err)
+		}
+	}
+	for _, tc := range []struct {
+		err  error
+		code assistantwire.TodoWaitWatchFailureCode
+	}{
+		{context.DeadlineExceeded, assistantwire.TodoWaitWatchFailureCodeTimeout},
+		{context.Canceled, assistantwire.TodoWaitWatchFailureCodeCancelled},
+		{errWatchUnavailable, assistantwire.TodoWaitWatchFailureCodeUnavailable},
+		{errInvalidWatchResult, assistantwire.TodoWaitWatchFailureCodeInvalidResult},
+		{errors.New("runner failed"), assistantwire.TodoWaitWatchFailureCodeExecutionFailed},
+	} {
+		prev := parkWatchObservation{Baseline: strings.Repeat("a", 64)}
+		o := observeParkWatch(parkWatch{Trigger: "changed"}, prev, proto.RoutineCheckResult{}, tc.err, time.Now())
+		if o.Failure == nil || o.Failure.Code != tc.code || o.Hit || o.Baseline != prev.Baseline {
+			t.Fatalf("typed failure: %+v", o)
+		}
+		ok := observeParkWatch(parkWatch{Trigger: "changed"}, o, proto.RoutineCheckResult{OutputHash: prev.Baseline}, nil, time.Now())
+		if ok.Failure != nil {
+			t.Fatal("successful result retained stale failure")
+		}
 	}
 }

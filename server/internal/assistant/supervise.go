@@ -260,6 +260,10 @@ func (v *Supervision) clone() *Supervision {
 		out.Reviews[i] = r
 		if r.WatchObservation != nil {
 			o := *r.WatchObservation
+			if o.Failure != nil {
+				failure := *o.Failure
+				o.Failure = &failure
+			}
 			out.Reviews[i].WatchObservation = &o
 		}
 		if r.Handoff != nil {

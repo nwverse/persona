@@ -1,5 +1,4 @@
 import type { TodoWaitWatch, TodoWaitWatchObservation } from "./todo-wait-wire";
-
 import type { CriterionArtifact, CriterionReview } from "./criterion-evidence-wire";
 import { formatDate, t } from "../i18n";
 import { isLegacyCodexRouteNotice } from "./compatibility";

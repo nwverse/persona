@@ -202,14 +202,14 @@
         "result": {
           "$ref": "#/$defs/TodoWaitWatchResult"
         },
-        "error": {
-          "type": "string"
-        },
         "failures": {
           "type": "integer"
         },
         "hit": {
           "type": "boolean"
+        },
+        "failure": {
+          "$ref": "#/$defs/TodoWaitWatchFailure"
         }
       }
     },
@@ -284,6 +284,34 @@
         "high",
         "forbidden"
       ]
+    },
+    "TodoWaitWatchFailureCode": {
+      "type": "string",
+      "x-enum": "closed",
+      "x-unknown": "count",
+      "enum": [
+        "unavailable",
+        "timeout",
+        "cancelled",
+        "invalid_result",
+        "execution_failed"
+      ]
+    },
+    "TodoWaitWatchFailure": {
+      "type": "object",
+      "x-decode": "strict",
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/TodoWaitWatchFailureCode"
+        },
+        "message": {
+          "type": "string"
+        }
+      }
     }
   }
 }

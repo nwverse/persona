@@ -225,9 +225,9 @@ export interface TodoWaitWatchResult {
 export interface TodoWaitWatchObservation {
   checked_at?: string;
   result?: TodoWaitWatchResult;
-  error?: string;
   failures?: number;
   hit?: boolean;
+  failure?: TodoWaitWatchFailure;
 }
 
 /**
@@ -291,4 +291,31 @@ export function parseTodoWaitWatchRisk(raw: string): TodoWaitWatchRisk | Unknown
   }
   const unknown: UnknownTodoWaitWatchRisk = { unknown: raw };
   return unknown;
+}
+
+export type TodoWaitWatchFailureCode = "unavailable" | "timeout" | "cancelled" | "invalid_result" | "execution_failed";
+export const TODO_WAIT_WATCH_FAILURE_CODES: readonly TodoWaitWatchFailureCode[] = ["unavailable", "timeout", "cancelled", "invalid_result", "execution_failed"];
+
+/** A TodoWaitWatchFailureCode this app does not know, kept as it came. */
+export interface UnknownTodoWaitWatchFailureCode {
+  unknown: string;
+}
+
+/** A raw TodoWaitWatchFailureCode: one this app knows, or UnknownTodoWaitWatchFailureCode with the raw value. */
+export function parseTodoWaitWatchFailureCode(raw: string): TodoWaitWatchFailureCode | UnknownTodoWaitWatchFailureCode {
+  const known = TODO_WAIT_WATCH_FAILURE_CODES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const hook = TodoWaitWireDefects.unknownEnum;
+  if (hook !== null) {
+    hook("TodoWaitWatchFailureCode", raw);
+  }
+  const unknown: UnknownTodoWaitWatchFailureCode = { unknown: raw };
+  return unknown;
+}
+
+export interface TodoWaitWatchFailure {
+  code: TodoWaitWatchFailureCode;
+  message: string;
 }

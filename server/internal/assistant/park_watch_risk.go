@@ -238,6 +238,10 @@ func parkWatchArgs(args []string, values map[string]string, flags []string) bool
 }
 
 func parkWatchCurl(args []string) bool {
+	// curl reads its default configuration unless disabling it is the first argument.
+	if len(args) == 0 || args[0] != "-q" && args[0] != "--disable" {
+		return false
+	}
 	seenURL := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -259,6 +263,14 @@ func parkWatchCurl(args []string) bool {
 		}
 		u, err := url.Parse(a)
 		if seenURL || err != nil || u.Scheme != "http" && u.Scheme != "https" || u.Hostname() != "127.0.0.1" || u.User != nil || u.Fragment != "" || strings.ContainsAny(a, "{}[]\\") {
+			return false
+		}
+		if u.RawQuery != "" || u.ForceQuery || u.RawPath != "" {
+			return false
+		}
+		switch u.Path {
+		case "/health", "/healthz", "/ready", "/readyz", "/livez", "/api/v1/health":
+		default:
 			return false
 		}
 		seenURL = true

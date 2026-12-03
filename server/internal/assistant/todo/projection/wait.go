@@ -33,6 +33,10 @@ func cloneWait(w *assistantwire.TodoWait) *assistantwire.TodoWait {
 				result := *observation.Result
 				observation.Result = &result
 			}
+			if observation.Failure != nil {
+				failure := *observation.Failure
+				observation.Failure = &failure
+			}
 			watch.Observation = &observation
 		}
 		out.Watch = &watch

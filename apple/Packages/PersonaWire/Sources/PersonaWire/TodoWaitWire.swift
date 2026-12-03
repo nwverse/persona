@@ -478,33 +478,33 @@ public nonisolated struct TodoWaitWatchResult: Codable, Hashable, Sendable {
 public nonisolated struct TodoWaitWatchObservation: Codable, Hashable, Sendable {
     public var checkedAt: String?
     public var result: TodoWaitWatchResult?
-    public var error: String?
     public var failures: Int?
     public var hit: Bool?
+    public var failure: TodoWaitWatchFailure?
 
-    public init(checkedAt: String? = nil, result: TodoWaitWatchResult? = nil, error: String? = nil, failures: Int? = nil, hit: Bool? = nil) {
+    public init(checkedAt: String? = nil, result: TodoWaitWatchResult? = nil, failures: Int? = nil, hit: Bool? = nil, failure: TodoWaitWatchFailure? = nil) {
         self.checkedAt = checkedAt
         self.result = result
-        self.error = error
         self.failures = failures
         self.hit = hit
+        self.failure = failure
     }
 
     enum CodingKeys: String, CodingKey {
         case checkedAt = "checked_at"
         case result
-        case error
         case failures
         case hit
+        case failure
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.checkedAt = try c.decodeIfPresent(String.self, forKey: .checkedAt)
         self.result = try c.decodeIfPresent(TodoWaitWatchResult.self, forKey: .result)
-        self.error = try c.decodeIfPresent(String.self, forKey: .error)
         self.failures = try c.decodeIfPresent(Int.self, forKey: .failures)
         self.hit = try c.decodeIfPresent(Bool.self, forKey: .hit)
+        self.failure = try c.decodeIfPresent(TodoWaitWatchFailure.self, forKey: .failure)
     }
 }
 
@@ -647,5 +647,73 @@ public nonisolated enum TodoWaitWatchRisk: Codable, Hashable, Sendable {
     public func encode(to encoder: Encoder) throws {
         var c = encoder.singleValueContainer()
         try c.encode(rawValue)
+    }
+}
+
+/// TodoWaitWatchFailureCode: a closed set of values.
+/// A value this app does not know decodes to .unknown with the raw value, and encodes back as it came.
+public nonisolated enum TodoWaitWatchFailureCode: Codable, Hashable, Sendable {
+    case unavailable
+    case timeout
+    case cancelled
+    case invalidResult
+    case executionFailed
+    /// A value this app does not know, kept as it came.
+    case unknown(String)
+
+    public static let all: [TodoWaitWatchFailureCode] = [.unavailable, .timeout, .cancelled, .invalidResult, .executionFailed]
+
+    public init(rawValue: String) {
+        switch rawValue {
+        case "unavailable": self = .unavailable
+        case "timeout": self = .timeout
+        case "cancelled": self = .cancelled
+        case "invalid_result": self = .invalidResult
+        case "execution_failed": self = .executionFailed
+        default: self = .unknown(rawValue)
+        }
+    }
+
+    public var rawValue: String {
+        switch self {
+        case .unavailable: "unavailable"
+        case .timeout: "timeout"
+        case .cancelled: "cancelled"
+        case .invalidResult: "invalid_result"
+        case .executionFailed: "execution_failed"
+        case .unknown(let raw): raw
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self.init(rawValue: raw)
+        if case .unknown = self { TodoWaitWireDefects.unknownEnum?("TodoWaitWatchFailureCode", raw) }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+public nonisolated struct TodoWaitWatchFailure: Codable, Hashable, Sendable {
+    public var code: TodoWaitWatchFailureCode
+    public var message: String
+
+    public init(code: TodoWaitWatchFailureCode = .unknown(""), message: String = "") {
+        self.code = code
+        self.message = message
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case code
+        case message
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.code = try c.decode(TodoWaitWatchFailureCode.self, forKey: .code)
+        self.message = try c.decode(String.self, forKey: .message)
     }
 }

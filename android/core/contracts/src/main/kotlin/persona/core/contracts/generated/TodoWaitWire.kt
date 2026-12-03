@@ -360,9 +360,9 @@ data class TodoWaitWatchResult(
 data class TodoWaitWatchObservation(
     @SerialName("checked_at") val checkedAt: String? = null,
     val result: TodoWaitWatchResult? = null,
-    val error: String? = null,
     val failures: Int? = null,
     val hit: Boolean? = null,
+    val failure: TodoWaitWatchFailure? = null,
 )
 
 /**
@@ -470,3 +470,55 @@ object TodoWaitWatchRiskSerializer : KSerializer<TodoWaitWatchRisk> {
         encoder.encodeString(value.raw)
     }
 }
+
+/**
+ * TodoWaitWatchFailureCode: a closed set of values. A value this app does not know decodes to Unknown with the raw
+ * value, and encodes back as it came.
+ */
+@Serializable(with = TodoWaitWatchFailureCodeSerializer::class)
+sealed interface TodoWaitWatchFailureCode {
+    val raw: String
+
+    data object Unavailable : TodoWaitWatchFailureCode { override val raw: String = "unavailable" }
+    data object Timeout : TodoWaitWatchFailureCode { override val raw: String = "timeout" }
+    data object Cancelled : TodoWaitWatchFailureCode { override val raw: String = "cancelled" }
+    data object InvalidResult : TodoWaitWatchFailureCode { override val raw: String = "invalid_result" }
+    data object ExecutionFailed : TodoWaitWatchFailureCode { override val raw: String = "execution_failed" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : TodoWaitWatchFailureCode
+
+    companion object {
+        val ALL: List<TodoWaitWatchFailureCode> = listOf(TodoWaitWatchFailureCode.Unavailable, TodoWaitWatchFailureCode.Timeout, TodoWaitWatchFailureCode.Cancelled, TodoWaitWatchFailureCode.InvalidResult, TodoWaitWatchFailureCode.ExecutionFailed)
+
+        fun of(raw: String): TodoWaitWatchFailureCode = when (raw) {
+            "unavailable" -> TodoWaitWatchFailureCode.Unavailable
+            "timeout" -> TodoWaitWatchFailureCode.Timeout
+            "cancelled" -> TodoWaitWatchFailureCode.Cancelled
+            "invalid_result" -> TodoWaitWatchFailureCode.InvalidResult
+            "execution_failed" -> TodoWaitWatchFailureCode.ExecutionFailed
+            else -> TodoWaitWatchFailureCode.Unknown(raw)
+        }
+    }
+}
+
+object TodoWaitWatchFailureCodeSerializer : KSerializer<TodoWaitWatchFailureCode> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.TodoWaitWatchFailureCode", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): TodoWaitWatchFailureCode {
+        val raw = decoder.decodeString()
+        val value = TodoWaitWatchFailureCode.of(raw)
+        if (value is TodoWaitWatchFailureCode.Unknown) TodoWaitWireDefects.unknownEnum?.invoke("TodoWaitWatchFailureCode", raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: TodoWaitWatchFailureCode) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+@Serializable
+data class TodoWaitWatchFailure(
+    val code: TodoWaitWatchFailureCode,
+    val message: String,
+)

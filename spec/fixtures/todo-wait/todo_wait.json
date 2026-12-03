@@ -613,7 +613,10 @@
                   "matched": true
                 },
                 "failures": 2,
-                "error": "Connection unavailable"
+                "failure": {
+                  "code": "unavailable",
+                  "message": "Connection unavailable"
+                }
               }
             }
           }
@@ -645,7 +648,10 @@
                 "matched": true
               },
               "failures": 2,
-              "error": "Connection unavailable"
+              "failure": {
+                "code": "unavailable",
+                "message": "Connection unavailable"
+              }
             }
           }
         }
