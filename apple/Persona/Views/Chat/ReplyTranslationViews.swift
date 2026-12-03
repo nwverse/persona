@@ -33,7 +33,7 @@ struct ReplyTranslationSwitch<Shown: View, Original: View>: View {
     @ViewBuilder let original: () -> Original
 
     var body: some View {
-        if let entry = row.entry, entry.visible, entry.target == ReplyTranslations.target, entry.text == text {
+        if let entry = row.shown(for: text) {
             shown(entry).replyTranslationAttached(entry)
         } else {
             original()
