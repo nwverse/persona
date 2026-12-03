@@ -264,6 +264,7 @@ type Node struct {
 	allowed             allowWatches                      // session -> its pane, followed after an allow (allowwatch.go)
 	firstWait           sync.WaitGroup                    // first messages being checked (firstprompt.go)
 	engLists            sync.WaitGroup                    // new engines' session lists being built in the background (useEngine)
+	resumeWait          sync.WaitGroup                    // herdr resume reports running in the background (herdrresume.go, hooksplugin.go)
 	lostFirst           lostPrompts                       // session id -> why its first message did not go in (firstprompt.go)
 	workSent            workSent                          // Cursor / agy pane -> when a message last went in (worksent.go)
 	agyQueues           agyQueues                         // busy agy pane -> queued follow-up prompts and screen previews (agyqueue.go)
