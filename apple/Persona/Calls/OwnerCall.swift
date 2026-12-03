@@ -25,11 +25,19 @@ extension PersonaCalls {
         await call(key, group: key.group, origin: .app, endingCall: endingCall)
     }
 
+    /// What resolving the hub route before placing an owner call came to.
+    enum OwnerCallRoute {
+        case ready(group: String, api: APIClient)
+        case noHub
+        case unreachable(String)
+    }
+
     /// Places a call to `target` (nil: the main conversation of `group`'s hub, found here). Refused with the page's note
     /// (and the page goes); when the system will not place the call, a voice chat in the app on the same conversation
     /// instead, with a line that says why.
-    private func call(_ target: SessionKey?, group: String?, origin: CallOrigin, endingCall: Bool = false) async {
-        let model = AppModel.shared
+    func call(_ target: SessionKey?, group: String?, origin: CallOrigin, endingCall: Bool = false,
+              model: AppModel = .shared, routeTimeout: Duration = VoiceConversation.routeTimeout,
+              micPermission: (@MainActor () async -> Bool)? = nil) async {
         // Whatever page or sheet the app was left on stays: the call screen comes over it in its own window
         // (`CallWindow`), and Minimize goes back to it.
         if let live = ownerCall, live.phase.isLive {
@@ -49,11 +57,24 @@ extension PersonaCalls {
         if let target { call.conversation = CallConversation.make(target, model: model) }
         presented = true
         Self.log.notice("call \(call.id.uuidString, privacy: .public): calling \(target == nil ? "Persona" : call.conversation == nil ? "the main conversation" : "another conversation", privacy: .public) (\(origin.rawValue, privacy: .public))")
-        // From Recents or Siri the app may have just launched: its hubs come first.
-        if origin != .app { await Self.waitForHub(group) }
+        // Load the hub registry if needed and await route selection (bounded by `routeTimeout`) before issuing any hub
+        // HTTP calls or opening the voice WebSocket, so a cold launch from Recents/Siri or an in-flight member failover
+        // dials the selected member hub rather than an unreachable primary hub.
+        let resolved: (group: String, api: APIClient)
+        switch await Self.resolveRoute(group: target?.group ?? group, model: model, timeout: routeTimeout) {
+        case .ready(let group, let api):
+            resolved = (group, api)
+        case .noHub:
+            guard call.phase.isLive else { return }
+            return refuse(call, note: Self.noHubNote)
+        case .unreachable(let reason):
+            guard call.phase.isLive else { return }
+            Self.log.notice("call \(call.id.uuidString, privacy: .public): hub route: \(reason, privacy: .public)")
+            return refuse(call, note: Self.unreachableNote)
+        }
         guard call.phase.isLive else { return }
         if let note = admission() { return refuse(call, note: note) }
-        guard let group = target?.group ?? group ?? model.hub?.group, let api = model.api(group) else { return refuse(call, note: Self.noHubNote) }
+        let (group, api) = resolved
 
         // Who the call is with is decided with its conversation (#9887 review): the look, the name the main conversation's
         // top bar says and whose main conversation it is (the hub and the assistant picked there), read before the main
@@ -74,6 +95,7 @@ extension PersonaCalls {
                 return refuse(call, note: Self.unreachableNote)
             }
         }
+        guard call.phase.isLive else { return }
         call.assistant.retake(who.look, name: who.name, owner: who.owner)
         // The same checks as the voice chat's, so the reasons and Open Settings match (`VoiceEntry`): read-only, a
         // meeting's room, no voice extension or one not set up. It waits for the group's probe even when the chat's page
@@ -87,12 +109,16 @@ extension PersonaCalls {
                           ?? Self.unreachableNote)
         }
         // The microphone asked for here, in the app: a locked phone mid-call cannot show the prompt.
-        switch AVAudioApplication.shared.recordPermission {
-        case .granted: break
-        case .undetermined:
-            guard await AVAudioApplication.requestRecordPermission() else { return refuse(call, note: Self.microphoneNote) }
-        default:
-            return refuse(call, note: Self.microphoneNote)
+        if let micPermission {
+            guard await micPermission() else { return refuse(call, note: Self.microphoneNote) }
+        } else {
+            switch AVAudioApplication.shared.recordPermission {
+            case .granted: break
+            case .undetermined:
+                guard await AVAudioApplication.requestRecordPermission() else { return refuse(call, note: Self.microphoneNote) }
+            default:
+                return refuse(call, note: Self.microphoneNote)
+            }
         }
         guard call.phase.isLive else { return }
         // An urgent call or a recording may have come while the hub, the extension or the microphone prompt were asked.
@@ -211,12 +237,29 @@ extension PersonaCalls {
 
     // MARK: Waiting
 
-    /// A launch from Recents: the hubs read and the main conversation known (at most 8 s), so the call goes to them.
-    private static func waitForHub(_ group: String?) async {
-        let model = AppModel.shared
-        for _ in 0..<32 {
-            if let g = group ?? model.hub?.group, model.api(g) != nil, model.assistantMain != nil { return }
-            try? await Task.sleep(for: .milliseconds(250))
+    /// Loads the hub registry if unreadable at launch and waits for the group's route selection (`ensureRoute`) within
+    /// `timeout` (no fixed polling sleep).
+    static func resolveRoute(group: String?, model: AppModel = .shared,
+                             timeout: Duration = VoiceConversation.routeTimeout) async -> OwnerCallRoute {
+        model.retryRegistry()
+        let resolvedGroup: String?
+        if let group {
+            resolvedGroup = group
+        } else if let hubGroup = model.hub?.group {
+            resolvedGroup = hubGroup
+        } else {
+            #if DEBUG
+            resolvedGroup = model.apiForTests?.group
+            #else
+            resolvedGroup = nil
+            #endif
+        }
+        guard let targetGroup = resolvedGroup else { return .noHub }
+        do {
+            guard let api = try await model.ensureRoute(for: targetGroup, timeout: timeout) else { return .noHub }
+            return .ready(group: targetGroup, api: api)
+        } catch {
+            return .unreachable(error.localizedDescription)
         }
     }
 
