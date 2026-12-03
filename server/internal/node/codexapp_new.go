@@ -69,13 +69,17 @@ var (
 	// bundledCodexCLI is the Codex CLI a desktop app bundles on a Mac, "" when there is none (a variable: tests use
 	// their own). Its base name is codex, so herdr, codex-start and codexEffortInherited take it for plain codex.
 	bundledCodexCLI = func() string {
-		if runtime.GOOS != "darwin" {
-			return ""
-		}
-		if paths := codexMacCLIs(os.Stat); len(paths) > 0 {
+		if paths := bundledCodexCLIs(); len(paths) > 0 {
 			return paths[0]
 		}
 		return ""
+	}
+
+	bundledCodexCLIs = func() []string {
+		if runtime.GOOS != "darwin" {
+			return nil
+		}
+		return codexMacCLIs(os.Stat)
 	}
 
 	// seedCodexAppChat starts a chat named title in dir with codex in home, and returns its thread id (a variable:
@@ -84,7 +88,7 @@ var (
 	seedCodexAppChatInProject = startCodexAppChatInProject
 )
 
-// Use the same bundle/PATH priority for chat creation and queue delivery, without shell startup on list passes.
+// Find the chat creation CLI without running shell startup files.
 func codexAppCLIOnDisk() string {
 	if runtime.GOOS == "windows" {
 		if p := bundledCodexAppCLI(); p != "" {

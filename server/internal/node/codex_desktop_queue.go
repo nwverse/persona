@@ -4,12 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"os/exec"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -36,22 +36,23 @@ var (
 	codexDesktopStartGrace = 20 * time.Second
 )
 
+const codexDesktopDeliveryUnknownKey = "apierr-apierr.computer_delivery_unknown_here"
+
 type codexDesktopMessage struct {
 	text     string
 	paths    []string // the pictures, saved on this computer
 	clientID string   // stable clientUserMessageId carried across held/native-queue fallback
+	lang     i18n.Lang
 }
 
 // codexDesktopThread is the node's side of one App thread: what waits for its turn to end, and the last turn it started.
 type codexDesktopThread struct {
-	send        sync.Mutex // one decision and start at a time for the thread
-	src         codexSource
-	held        []codexDesktopMessage
-	waiting     bool      // a goroutine delivers held once the turn ends
-	startedAt   time.Time // the last turn the node started here
-	startMark   string    // the thread's turn state when it did
-	deliveryErr error
-	failedIDs   []string
+	send      sync.Mutex // one decision and start at a time for the thread
+	src       codexSource
+	held      []codexDesktopMessage
+	waiting   bool      // a goroutine delivers held once the turn ends
+	startedAt time.Time // the last turn the node started here
+	startMark string    // the thread's turn state when it did
 }
 
 type codexDesktopThreads struct {
@@ -97,15 +98,6 @@ func (n *Node) sendOrHoldCodexDesktop(ctx context.Context, src codexSource, m co
 	t.send.Lock()
 	defer t.send.Unlock()
 	t.src = src
-	if t.deliveryErr != nil {
-		err, ids := t.deliveryErr, t.failedIDs
-		t.deliveryErr, t.failedIDs = nil, nil
-		delivery := deliveredNone
-		if maybeDelivered(err) {
-			delivery = deliveredUnknown
-		}
-		return refusal("codex_read_only", fmt.Sprintf("Earlier queued Codex messages could not complete delivery: %v. Check the conversation before retrying them; this message was not sent.", err), map[string]any{"failed_client_user_message_ids": ids, "queued_delivery": delivery})
-	}
 	if m.clientID == "" {
 		if id, _ := ctx.Value(sendTraceKey{}).(string); id != "" {
 			m.clientID = id
@@ -122,30 +114,21 @@ func (n *Node) sendOrHoldCodexDesktop(ctx context.Context, src codexSource, m co
 		if dialErr == nil {
 			conn.Close()
 		} else {
+			n.logf("codex app %s: follower bus unavailable: %v", src.thread, dialErr)
 			if cli := codexDesktopQueueCLI(src.home); cli != "" {
 				enqueueCtx := context.WithValue(ctx, sendTraceKey{}, m.clientID)
-				if err := n.enqueueCodexDesktop(enqueueCtx, cli, src, codexDesktopInput([]codexDesktopMessage{m})); err != nil {
-					message := fmt.Sprintf("Could not connect to the Codex desktop bus: %v; queue delivery failed: %v", dialErr, err)
-					if maybeDelivered(err) {
-						return uncertain(errors.New(message))
-					}
-					return refusal("codex_read_only", message, nil)
-				}
-				return nil
+				return n.enqueueCodexDesktop(enqueueCtx, cli, src, codexDesktopInput([]codexDesktopMessage{m}))
 			}
-			return refusal("codex_read_only", fmt.Sprintf("Could not connect to the Codex desktop app; reopen it before sending: %v", dialErr), nil)
+			return codexDesktopUnavailable(ctx)
 		}
 	}
 	working, mark := n.codexDesktopTurnState(src)
 	if len(t.held) > 0 || working || t.recentlyStarted(mark) {
+		m.lang = i18n.From(ctx)
 		t.held = append(t.held, m)
 		if !t.waiting {
 			t.waiting = true
-			go func() {
-				if err := n.deliverHeldCodexDesktop(t); err != nil {
-					log.Printf("codex app %s: held message delivery failed: %v", src.thread, err)
-				}
-			}()
+			go n.deliverHeldCodexDesktop(t)
 		}
 		markSendQueued(ctx)
 		return nil
@@ -187,7 +170,7 @@ func codexDesktopInput(msgs []codexDesktopMessage) []map[string]any {
 	return input
 }
 
-// deliverHeldCodexDesktop waits for the turn to end. Failures remain visible to later sends and retry receipts.
+// deliverHeldCodexDesktop waits for the turn to end and records failures on the original sends.
 func (n *Node) deliverHeldCodexDesktop(t *codexDesktopThread) error {
 	deadline := time.Now().Add(codexDesktopHoldMax)
 	tick := time.NewTicker(codexDesktopHoldPoll)
@@ -209,10 +192,7 @@ func (n *Node) deliverHeldCodexDesktop(t *codexDesktopThread) error {
 		msgs := t.held
 		t.held, t.waiting = nil, false
 		if len(msgs) > 0 {
-			deliverCtx := context.Background()
-			if msgs[0].clientID != "" {
-				deliverCtx = context.WithValue(deliverCtx, sendTraceKey{}, msgs[0].clientID)
-			}
+			deliverCtx := context.WithValue(i18n.With(context.Background(), msgs[0].lang), sendTraceKey{}, msgs[0].clientID)
 			if err := t.start(deliverCtx, n, msgs, mark); err != nil {
 				err = uncertain(err)
 				n.recordCodexHeldFailure(t, msgs, err)
@@ -228,27 +208,35 @@ func (n *Node) deliverHeldCodexDesktop(t *codexDesktopThread) error {
 
 // t.send is held. Replace immutable cached receipts instead of mutating a completed sendRecord's error.
 func (n *Node) recordCodexHeldFailure(t *codexDesktopThread, msgs []codexDesktopMessage, err error) {
-	t.deliveryErr, t.failedIDs = err, nil
-	receipt := &sendRecord{at: time.Now(), done: make(chan struct{}), err: err}
-	close(receipt.done)
+	id := n.codexPublicID(t.src.home, t.src.thread)
 	for _, m := range msgs {
-		t.failedIDs = append(t.failedIDs, m.clientID)
-		n.sends.mu.Lock()
-		if n.sends.sent[m.clientID] != nil {
-			if maybeDelivered(err) {
-				n.sends.sent[m.clientID] = receipt
-			} else {
-				delete(n.sends.sent, m.clientID)
-			}
+		n.logf("codex app %s: held message %s delivery failed: %v", id, m.clientID, err)
+		if m.clientID == "" {
+			continue
 		}
+		ctx := i18n.With(context.Background(), m.lang)
+		receipt := &sendRecord{at: time.Now(), done: make(chan struct{}), err: codexDesktopDeliveryError(ctx, err)}
+		close(receipt.done)
+		n.sends.mu.Lock()
+		if n.sends.sent == nil {
+			n.sends.sent = make(map[string]*sendRecord)
+		}
+		n.sends.sent[m.clientID] = receipt
 		n.sends.mu.Unlock()
 		if !maybeDelivered(err) {
-			id := n.codexPublicID(t.src.home, t.src.thread)
 			if _, ok := n.echoes.record(id, m.clientID); ok {
 				n.echoes.forget(id, m.clientID)
 			}
 		}
 	}
+	n.notifyCodex()
+}
+
+func codexDesktopDeliveryError(ctx context.Context, err error) error {
+	if maybeDelivered(err) {
+		return uncertain(errors.New(i18n.T(i18n.From(ctx), codexDesktopDeliveryUnknownKey)))
+	}
+	return codexDesktopUnavailable(ctx)
 }
 
 // codexDesktopTurnState: whether the App runs a turn in src's thread now, and a mark that changes whenever the App

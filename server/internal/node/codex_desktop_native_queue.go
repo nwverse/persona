@@ -3,6 +3,7 @@ package node
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -20,37 +21,72 @@ func missingCodexDesktopBus(err error) bool {
 	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED)
 }
 
-// Queue capabilities are checked for the selected executable and profile, once per installed build.
+const codexQueueProbeTimeout = 3 * time.Second
+const codexQueueFailedProbeTTL = 15 * time.Second
+
+// A successful probe lasts for the installed build. Failed probes are retried after a short interval.
 var queueBuild struct {
 	sync.Mutex
 	byHome map[string]codexQueueProbe
 }
 
 type codexQueueProbe struct {
-	info os.FileInfo
-	help string
-	err  error
+	info    os.FileInfo
+	help    string
+	err     error
+	retryAt time.Time
 }
 
 var codexDesktopQueueCLI = func(home string) string {
-	if home == "" {
+	// Windows sends through the follower pipe. Listing must use the same transport as sending.
+	if home == "" || runtime.GOOS == "windows" {
 		return ""
 	}
-	cli := codexAppCLIOnDisk()
-	if cli == "" {
+	userHome, err := os.UserHomeDir()
+	if err != nil {
 		return ""
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	if _, err := codexQueueHelp(ctx, cli, home); err != nil {
+	defaultHome := canonicalCodexHome(filepath.Join(userHome, ".codex"), userHome)
+	// A bundle can open the default profile. A different profile needs a live desktop route of its own.
+	live := false
+	if canonicalCodexHome(home, userHome) != defaultHome {
+		live = codexDesktopQueueProfileLive(home, defaultHome, userHome)
+		if !live {
+			return ""
+		}
+	}
+	ctx := context.Background()
+	for _, cli := range bundledCodexCLIs() {
+		if _, err := codexQueueHelp(ctx, cli, home); err == nil {
+			return cli
+		}
+	}
+	if !live && !codexDesktopQueueProfileLive(home, defaultHome, userHome) {
 		return ""
 	}
-	return cli
+	// A PATH CLI cannot open the desktop app. Use it only with a live route for this home.
+	if cli := agentExecutableOnDisk("codex"); cli != "" {
+		if _, err := codexQueueHelp(ctx, cli, home); err == nil {
+			return cli
+		}
+	}
+	return ""
+}
+
+func codexDesktopQueueProfileLive(home, defaultHome, userHome string) bool {
+	if codexDesktopBusAvailable(home) {
+		return true
+	}
+	target := canonicalCodexHome(home, userHome)
+	for _, p := range scanCodexProcesses() {
+		if p.desktop && canonicalCodexHome(firstNonEmpty(p.home, defaultHome), userHome) == target && codexQueueDesktopProcess(p.pid, "") {
+			return true
+		}
+	}
+	return false
 }
 
 func codexQueueHelp(ctx context.Context, cli, home string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
 	info, err := os.Stat(cli)
 	if err != nil {
 		return "", err
@@ -59,29 +95,32 @@ func codexQueueHelp(ctx context.Context, cli, home string) (string, error) {
 	defer queueBuild.Unlock()
 	key := cli + "\x00" + home
 	if last := queueBuild.byHome[key]; last.info != nil && os.SameFile(last.info, info) && last.info.ModTime() == info.ModTime() && last.info.Size() == info.Size() {
-		return last.help, last.err
+		if last.err == nil || time.Now().Before(last.retryAt) {
+			return last.help, last.err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	if queueBuild.byHome == nil {
 		queueBuild.byHome = map[string]codexQueueProbe{}
 	}
-	cmd, err := codexQueueCommand(ctx, cli, home, "queue", "--help")
-	if err != nil {
-		return "", err
-	}
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		failure := fmt.Errorf("codex queue --help failed: %w: %s", err, strings.TrimSpace(string(out)))
-		var exited *exec.ExitError
-		if errors.As(err, &exited) && exited.ExitCode() == 2 {
-			queueBuild.byHome[key] = codexQueueProbe{info: info, err: failure}
-		}
-		return "", failure
+	probeCtx, cancel := context.WithTimeout(ctx, codexQueueProbeTimeout)
+	defer cancel()
+	cmd, err := codexQueueCommand(probeCtx, cli, home, "queue", "--help")
+	var out []byte
+	if err == nil {
+		out, err = cmd.CombinedOutput()
 	}
 	help := string(out)
-	if !codexQueueHasFlag(help, "--resume") && !(codexQueueHasFlag(help, "--thread") && codexQueueHasFlag(help, "--message")) {
+	if err != nil {
+		err = fmt.Errorf("codex queue --help failed: %w: %s", err, strings.TrimSpace(help))
+	} else if !codexQueueHasFlag(help, "--resume") && !(codexQueueHasFlag(help, "--thread") && codexQueueHasFlag(help, "--message")) {
 		err = errors.New("this Codex CLI does not support queue delivery; update Codex or reopen the desktop app")
 	}
-	queueBuild.byHome[key] = codexQueueProbe{info: info, help: help, err: err}
+	if ctx.Err() == nil { // A canceled send does not establish a CLI capability.
+		queueBuild.byHome[key] = codexQueueProbe{info: info, help: help, err: err, retryAt: time.Now().Add(codexQueueFailedProbeTTL)}
+	}
 	return help, err
 }
 
@@ -121,6 +160,51 @@ func codexQueueApp(cli string) string {
 	return ""
 }
 
+// A bundled app-server launched by Persona is not a desktop owner. Verify the GUI process or its ancestry.
+func codexQueueDesktopProcess(pid int, app string) bool {
+	for pid > 1 && pid != os.Getpid() {
+		path, err := processExecPath(pid)
+		if err != nil {
+			return false
+		}
+		if runtime.GOOS == "darwin" {
+			bundle := codexQueueApp(path)
+			if (app == "" || app == bundle) && (filepath.Base(bundle) == "Codex.app" || filepath.Base(bundle) == "ChatGPT.app") &&
+				(path == filepath.Join(bundle, "Contents/MacOS/ChatGPT") || path == filepath.Join(bundle, "Contents/MacOS/Codex")) {
+				return true
+			}
+		} else if codexDesktopAppGUI(path) {
+			return true
+		}
+		parent, err := parentPID(pid)
+		if err != nil || parent == pid {
+			return false
+		}
+		pid = parent
+	}
+	return false
+}
+
+func codexQueueDesktopWriter(ctx context.Context, app string, src codexSource) bool {
+	if runtime.GOOS != "darwin" {
+		return false
+	}
+	lock := filepath.Join(src.home, "thread-writer-locks", src.thread+".lock")
+	if _, err := os.Stat(lock); err != nil {
+		return false
+	}
+	probe, stop := context.WithTimeout(ctx, 2*time.Second)
+	defer stop()
+	out, _ := exec.CommandContext(probe, "/usr/sbin/lsof", "-nP", "-t", "--", lock).Output()
+	for _, field := range strings.Fields(string(out)) {
+		pid, _ := strconv.Atoi(field)
+		if codexQueueDesktopProcess(pid, app) {
+			return true
+		}
+	}
+	return false
+}
+
 // Target the same bundle as the sender CLI even when a second app handles codex:// links.
 var openCodexQueueThread = func(ctx context.Context, cli string, src codexSource) error {
 	app := codexQueueApp(cli)
@@ -130,28 +214,8 @@ var openCodexQueueThread = func(ctx context.Context, cli string, src codexSource
 	}
 	// A loaded thread already has an owner to drain the queue. Only open a window
 	// when necessary, so a phone send to another loaded chat leaves the Mac's focus alone.
-	lock := filepath.Join(src.home, "thread-writer-locks", src.thread+".lock")
-	if _, err := os.Stat(lock); err == nil {
-		probe, stop := context.WithTimeout(ctx, 2*time.Second)
-		out, _ := exec.CommandContext(probe, "/usr/sbin/lsof", "-nP", "-t", "--", lock).Output()
-		stop()
-		for _, field := range strings.Fields(string(out)) {
-			pid, _ := strconv.Atoi(field)
-			for pid > 1 {
-				path, err := processExecPath(pid)
-				if err != nil {
-					break
-				}
-				if path == filepath.Join(app, "Contents/MacOS/ChatGPT") || path == filepath.Join(app, "Contents/MacOS/Codex") {
-					return nil
-				}
-				parent, err := parentPID(pid)
-				if err != nil || parent == pid {
-					break
-				}
-				pid = parent
-			}
-		}
+	if codexQueueDesktopWriter(ctx, app, src) {
+		return nil
 	}
 	userHome, err := os.UserHomeDir()
 	if err != nil {
@@ -166,7 +230,13 @@ var openCodexQueueThread = func(ctx context.Context, cli string, src codexSource
 	return exec.CommandContext(ctx, "/usr/bin/open", "-a", app, "codex://threads/"+src.thread).Run()
 }
 
-func (n *Node) enqueueCodexDesktop(ctx context.Context, cli string, src codexSource, input []map[string]any) error {
+func (n *Node) enqueueCodexDesktop(ctx context.Context, cli string, src codexSource, input []map[string]any) (deliveryErr error) {
+	defer func() {
+		if deliveryErr != nil {
+			n.logf("codex app %s: native queue delivery failed: %v", src.thread, deliveryErr)
+			deliveryErr = codexDesktopDeliveryError(ctx, deliveryErr)
+		}
+	}()
 	ctx, cancel := context.WithTimeout(ctx, codexDesktopTimeout)
 	defer cancel()
 	if src.home == "" || !filepath.IsAbs(src.home) {
@@ -244,13 +314,17 @@ func (n *Node) enqueueCodexDesktopCLI(ctx context.Context, cli string, src codex
 	if err != nil {
 		return refusal("codex_read_only", err.Error(), nil)
 	}
+	id, _ := ctx.Value(sendTraceKey{}).(string)
+	if id != "" && !codexQueueHasFlag(help, "--client-user-message-id") {
+		return refusal("codex_read_only", "This Codex queue CLI cannot preserve the message ID", nil)
+	}
 	args := []string{"queue"}
 	if codexQueueHasFlag(help, "--thread") {
 		args = append(args, "--thread", src.thread)
-		if codexQueueHasFlag(help, "--resume") {
-			args = append(args, "--resume") // In this form resume is a switch, not the thread ID option.
-		}
 	} else {
+		if !codexQueueLegacyOwner(ctx, cli, src) {
+			return refusal("codex_read_only", "Legacy Codex queue requires a verified desktop thread owner", nil)
+		}
 		args = append(args, "--resume", src.thread)
 	}
 	var texts []string
@@ -272,7 +346,7 @@ func (n *Node) enqueueCodexDesktopCLI(ctx context.Context, cli string, src codex
 			return refusal("codex_read_only", "This Codex queue CLI cannot deliver this input type", nil)
 		}
 	}
-	if id, _ := ctx.Value(sendTraceKey{}).(string); id != "" && codexQueueHasFlag(help, "--client-user-message-id") {
+	if id != "" {
 		args = append(args, "--client-user-message-id", id)
 	}
 	text := strings.Join(texts, "\n\n")
@@ -285,13 +359,13 @@ func (n *Node) enqueueCodexDesktopCLI(ctx context.Context, cli string, src codex
 	if err != nil {
 		return refusal("codex_read_only", err.Error(), nil)
 	}
-	var output bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &output, &output
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Start(); err != nil {
 		return refusal("codex_read_only", fmt.Sprintf("Could not start codex queue: %v", err), nil)
 	}
 	err = cmd.Wait()
-	diagnostic := strings.TrimSpace(output.String())
+	diagnostic := strings.TrimSpace(stderr.String() + "\n" + stdout.String())
 	lower := strings.ToLower(diagnostic)
 	parserFailure := strings.HasPrefix(lower, "usage:") || strings.HasPrefix(lower, "error: unexpected argument") || strings.HasPrefix(lower, "error: unrecognized subcommand")
 	if parserFailure || strings.HasPrefix(lower, "error:") {
@@ -305,9 +379,53 @@ func (n *Node) enqueueCodexDesktopCLI(ctx context.Context, cli string, src codex
 		// Any failure after startup can follow persistence. Exit code alone is not a receipt.
 		return uncertain(fmt.Errorf("codex queue delivery failed: %w: %s", err, diagnostic))
 	}
+	if !codexQueueReceipt(strings.TrimSpace(stdout.String()), src.thread, id) {
+		return uncertain(fmt.Errorf("Codex queue returned no matching message receipt: %s", diagnostic))
+	}
 	markSendQueued(ctx)
 	n.notifyCodex()
 	return nil
+}
+
+func codexQueueLegacyOwner(ctx context.Context, cli string, src codexSource) bool {
+	if codexQueueDesktopWriter(ctx, codexQueueApp(cli), src) {
+		return true
+	}
+	probe, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	c, err := dialCodexDesktop(probe, src.home)
+	if err != nil {
+		return false
+	}
+	defer c.close()
+	_, err = c.owner(src.thread)
+	return err == nil
+}
+
+func codexQueueReceipt(output, thread, clientID string) bool {
+	type receipt struct {
+		ID       string `json:"id"`
+		Thread   string `json:"threadId"`
+		ClientID string `json:"clientUserMessageId"`
+	}
+	var ack struct {
+		QueuedSubmission receipt `json:"queuedSubmission"`
+		Result           struct {
+			QueuedSubmission receipt `json:"queuedSubmission"`
+		} `json:"result"`
+	}
+	if json.Unmarshal([]byte(output), &ack) == nil {
+		r := ack.QueuedSubmission
+		if r.ID == "" {
+			r = ack.Result.QueuedSubmission
+		}
+		return r.ID != "" && (r.Thread == "" || r.Thread == thread) && (clientID == "" || r.ClientID == clientID)
+	}
+	switch strings.ToLower(output) {
+	case "queued", "message queued", "message queued.":
+		return true
+	}
+	return strings.EqualFold(output, "Queued message for thread "+thread)
 }
 
 func codexSubmissionPending(ctx context.Context, s *codexStdio, thread, id string) (bool, error) {

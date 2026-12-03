@@ -80,6 +80,27 @@ func TestCodexDesktopAvailableRequiresAListener(t *testing.T) {
 	}
 }
 
+func TestCodexDesktopPATHQueueKeepsOfflineRecovery(t *testing.T) {
+	n, _, _, _ := codexAppRecoveryNode(t, true)
+	otherHome, _ := startFakeCodexBus(t, "other-thread")
+	cli := fakeCodexQueueFallbackCLI(t, otherHome, "", "", codexThreadQueueHelp, 0, "queued")
+	withBundledCodexQueues(t)
+	t.Setenv("PATH", filepath.Dir(cli)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if got := codexDesktopQueueCLI(otherHome); got != cli {
+		t.Fatalf("live profile queue CLI = %q, want %q", got, cli)
+	}
+	if codexDesktopAvailable(n.codexHome()) {
+		t.Fatal("a PATH CLI advertised Send for a different, offline profile")
+	}
+	if _, err := os.Stat(filepath.Join(n.codexHome(), "help-probes")); !os.IsNotExist(err) {
+		t.Fatalf("PATH CLI was probed against the offline profile: %v", err)
+	}
+	row, ok := byID(listSessions(t, n))[startThread]
+	if !ok || row.Capabilities == nil || row.Capabilities.Send || !row.Capabilities.Terminal || row.Capabilities.Takeover == nil || !row.Capabilities.Takeover.CanResume {
+		t.Fatalf("offline chat lost recovery controls: %+v", row.Capabilities)
+	}
+}
+
 func TestCodexDesktopUnavailableKeepsChatsViewOnly(t *testing.T) {
 	noFakeCodexBus(t)
 	for _, transport := range []string{"missing", "stale"} {

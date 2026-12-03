@@ -4,8 +4,11 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // A Codex App chat's rollout, with lines appended as the App writes them.
@@ -91,20 +94,35 @@ func TestSendCodexDesktopWhileWorkingDeliversOnceAfterTheTurn(t *testing.T) {
 
 func TestSendCodexDesktopUnavailableNeverHoldsSilently(t *testing.T) {
 	noFakeCodexBus(t)
-	oldCLI := codexDesktopQueueCLI
-	codexDesktopQueueCLI = func(string) string { return "" }
-	t.Cleanup(func() { codexDesktopQueueCLI = oldCLI })
 	path, _ := appRollout(t, turnStarted)
 	src := codexSource{home: t.TempDir(), thread: newUUID(), path: path}
-	ctx, queued := withSendQueued(t.Context())
+	lang := i18n.Lang("ja")
+	ctx, queued := withSendQueued(i18n.With(t.Context(), lang))
 	err := (&Node{}).sendOrHoldCodexDesktop(ctx, src, codexDesktopMessage{text: "hello"})
 	code, data := refusalOf(t, err)
 	if *queued || code != "codex_read_only" || data["delivered"] != deliveredNone {
 		t.Fatalf("unavailable delivery silently held: queued=%t err=%v data=%v", *queued, err, data)
 	}
+	if want := i18n.T(lang, codexDesktopUnavailableKey); err.Error() != want {
+		t.Fatalf("delivery refusal = %q, want %q", err, want)
+	}
 	thread := codexDesktopQueue.thread(src)
 	if len(thread.held) != 0 {
 		t.Fatal("an unavailable delivery retained a message as accepted")
+	}
+}
+
+func TestCodexDesktopWindowsQueueRequiresFollowerPipe(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows uses a follower pipe")
+	}
+	noFakeCodexBus(t)
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, ".codex-global-state.json"), []byte(`{}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if newCodexListPass().desktopAvailable(home) || codexDesktopAvailable(home) {
+		t.Fatal("listing or sending advertised desktop delivery without the follower pipe")
 	}
 }
 
