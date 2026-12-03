@@ -60,8 +60,7 @@ type pending struct {
 	// codex: a card a node listed for a Codex TUI; it lasts as long as the node lists it.
 	codex bool
 	// answerDelivery is guarded by fleet.mu and projected onto copies of ix.
-	answerDelivery           string
-	answerQueuedAt           time.Time
+	answerDelivery           proto.AnswerDelivery
 	answerWaitReason         string
 	answerInterrupt          chan struct{}
 	answerInterruptRequested bool
@@ -1744,7 +1743,7 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 		}
 		p = nil // answered a moment ago: the first answer is the one the hook and the history get
 	}
-	if p != nil && p.answerDelivery == proto.AnswerQueued {
+	if p != nil && p.answerDelivery.IsQueued() {
 		if r.Action == "interrupt_and_deliver" && r.AnsweredBy == "" && authorization == nil && p.ix.CanInterruptAnswer && !p.answerInterruptRequested {
 			p.answerInterruptRequested = true
 			select {
@@ -1755,7 +1754,7 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 		s.fleet.mu.Unlock()
 		return errCodexAnswerQueued
 	}
-	if p != nil && p.answerDelivery == proto.AnswerUnconfirmed && !r.Dismiss {
+	if p != nil && p.answerDelivery.IsUnconfirmed() && !r.Dismiss {
 		s.fleet.mu.Unlock()
 		return errCodexAnswerUnconfirmed
 	}
@@ -1768,8 +1767,7 @@ func (s *Service) resolveActiveAnswer(ctx context.Context, id string, r proto.Re
 			s.fleet.mu.Unlock()
 			return err
 		}
-		p.answerDelivery = proto.AnswerQueued
-		p.answerQueuedAt = time.Now()
+		p.answerDelivery = proto.QueueAnswer(time.Now())
 		p.answerWaitReason = "checking"
 		p.answerInterrupt = make(chan struct{}, 1)
 		p.answerInterruptRequested = false
@@ -2053,7 +2051,7 @@ func (s *Service) finished(p *pending) {
 	s.taskPlanApproval()
 	s.fleet.mu.Lock()
 	ix := p.ix
-	done := assistantwire.FleetResolved{ID: ix.ID, CreatedAt: ix.CreatedAt, AnsweredBy: p.answeredBy, AnswerDelivery: p.answerDelivery}
+	done := assistantwire.FleetResolved{ID: ix.ID, CreatedAt: ix.CreatedAt, AnsweredBy: p.answeredBy, AnswerDelivery: p.answerDelivery.Code()}
 	if done.AnswerDelivery == proto.AnswerQueued {
 		done.AnswerDelivery = proto.CodexAnswerGone
 	}

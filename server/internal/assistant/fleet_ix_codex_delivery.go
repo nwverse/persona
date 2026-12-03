@@ -23,13 +23,9 @@ const codexAnswerRetry = time.Second
 
 func (p *pending) displayInteraction() proto.Interaction {
 	ix := p.ix
-	ix.AnswerDelivery = p.answerDelivery
-	if !p.answerQueuedAt.IsZero() {
-		at := p.answerQueuedAt
-		ix.AnswerQueuedAt = &at
-	}
+	ix.AnswerState = p.answerDelivery
 	ix.AnswerWaitReason = p.answerWaitReason
-	ix.CanInterruptAnswer = ix.CanInterruptAnswer && p.answerDelivery == proto.AnswerQueued && !p.answerInterruptRequested
+	ix.CanInterruptAnswer = ix.CanInterruptAnswer && p.answerDelivery.IsQueued() && !p.answerInterruptRequested
 	return ix
 }
 
@@ -122,7 +118,7 @@ func (s *Service) deliverCodexAnswer(ctx context.Context, p *pending, r proto.Re
 			}
 			s.fleet.mu.Lock()
 			if s.fleet.interactions[ix.ID] == p {
-				p.answerDelivery = code
+				p.answerDelivery = p.answerDelivery.AfterAttempt(code)
 			}
 			s.fleet.mu.Unlock()
 			s.showCodexAnswer(p)
@@ -149,7 +145,7 @@ func (s *Service) finishCodexAnswer(p *pending, r proto.Resolution, by, failure 
 		return
 	}
 	delete(s.fleet.interactions, ix.ID)
-	p.answerDelivery = failure
+	p.answerDelivery = p.answerDelivery.AfterAttempt(failure)
 	status := "failed"
 	var kept *proto.Resolution
 	if failure == "" {

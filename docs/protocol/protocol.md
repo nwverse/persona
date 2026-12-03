@@ -8356,6 +8356,13 @@ fallback for unknown phases. Capability production and Runner retirement are sep
 
 ### Queued question delivery feedback (#19397)
 
+The manager models answer delivery as a closed phase with its accepted-at timestamp. Its adapter retains the
+published flat `answer_delivery` string and `answer_queued_at` RFC 3339 string: no client must adopt a nested value.
+An unanswered occurrence omits both fields. Older queued records without a timestamp (including a null timestamp)
+remain queued without an invented elapsed duration. Unknown future delivery values decode as unconfirmed, preventing
+an unsafe retry. The Web keeps its generic queued line and omits interrupt recovery when older managers omit it.
+
+
 A manager may add `answer_queued_at` (RFC 3339), `answer_wait_reason` (a stable preflight reason code), and
 `can_interrupt_answer` to a pending interaction. Clients render elapsed time from the manager timestamp, localize known
 reasons, and retain a generic fallback for unknown codes. They do not infer delivery from a missing card.

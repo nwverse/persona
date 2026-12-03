@@ -44,7 +44,7 @@ func TestTerminalCodexAnswerQueue(t *testing.T) {
 				defer node.mu.Unlock()
 				return len(node.answers) >= 1
 			})
-			if current, ok := s.pendingIx(ix.ID); !ok || current.AnswerDelivery != proto.AnswerQueued || current.AnswerQueuedAt == nil {
+			if current, ok := s.pendingIx(ix.ID); !ok || !current.AnswerState.IsQueued() || current.AnswerState.QueuedAt().IsZero() {
 				t.Fatalf("question should remain pending: %+v", current)
 			}
 			listCodex(s) // the inventory withdrawal can race the answer receipt
@@ -78,7 +78,7 @@ func TestTerminalCodexAnswerQueue(t *testing.T) {
 			waitForCondition(t, 4*time.Second, "the queued answer delivery result", func() bool {
 				current, ok := s.pendingIx(ix.ID)
 				if finish == "unconfirmed" {
-					return ok && current.AnswerDelivery == proto.AnswerUnconfirmed
+					return ok && current.AnswerState.IsUnconfirmed()
 				}
 				return !ok
 			})
@@ -146,7 +146,7 @@ func TestCodexRequeuedAnswerRestoresInterruptRecovery(t *testing.T) {
 			node.err = &rpc.Error{Code: parked}
 			post("interrupt_and_deliver")
 			node.mu.Unlock()
-			waitForCondition(t, 4*time.Second, "parked interrupt", func() bool { current, ok := s.pendingIx(ix.ID); return ok && current.AnswerDelivery == parked })
+			waitForCondition(t, 4*time.Second, "parked interrupt", func() bool { current, ok := s.pendingIx(ix.ID); return ok && current.AnswerState.Code() == parked })
 			node.mu.Lock()
 			node.err = &rpc.Error{Code: proto.CodexAnswerBusy}
 			node.mu.Unlock()

@@ -130,6 +130,18 @@ describe("an answer on its way", () => {
     } finally { now.mockRestore(); }
   });
 
+  it("reads an older manager queued card without a timestamp or recovery capability", () => {
+    const question = {
+      id: "q_legacy", machine_id: "m", session_id: "s", kind: "question", tool_name: "request_user_input_async",
+      answer_delivery: "queued",
+      questions: [{ question: "Which?", multi_select: false, options: [{ label: "One" }] }],
+    } as Interaction;
+    act(() => root.render(<InteractionCard ix={question} />));
+    expect(host.querySelector("[data-card-pending]")?.textContent).toBe(t("chat-interactions.answer_queued"));
+    expect(host.textContent).not.toContain(t("chat-interactions.interrupt_deliver"));
+    expect(host.querySelector("fieldset[disabled]")).toBeTruthy();
+  });
+
   it("blocks QuestionCard global digit shortcuts across a remount while an offline answer is pending", async () => {
     const question = {
       id: "q_pending", machine_id: "m", session_id: "s", kind: "question", tool_name: "AskUserQuestion",

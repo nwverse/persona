@@ -122,11 +122,10 @@ type Interaction struct {
 	CanQueueAnswer bool `json:"can_queue_answer,omitempty"`
 	// CanAnswerWorking advertises native question or protocol in-turn delivery.
 	CanAnswerWorking bool `json:"can_answer_working,omitempty"`
-	// AnswerDelivery is set by the manager while an accepted answer is queued or its delivery is unconfirmed.
-	AnswerDelivery     string     `json:"answer_delivery,omitempty"`
-	AnswerQueuedAt     *time.Time `json:"answer_queued_at,omitempty"`
-	AnswerWaitReason   string     `json:"answer_wait_reason,omitempty"`
-	CanInterruptAnswer bool       `json:"can_interrupt_answer,omitempty"`
+	// AnswerState owns the delivery phase and its accepted-at timestamp. Its wire adapter preserves the legacy fields.
+	AnswerState        AnswerDelivery `json:"-"`
+	AnswerWaitReason   string         `json:"answer_wait_reason,omitempty"`
+	CanInterruptAnswer bool           `json:"can_interrupt_answer,omitempty"`
 	// Manager is the manager it belongs to (docs/assistant/managers.md, "Ownership"); the hub stamps it on what it sends the apps.
 	Manager string `json:"manager,omitempty"`
 	// Private: a Just me turn raised it (docs/assistant/meeting-minutes.md "Just me"): its push and the Fleet Live

@@ -2138,6 +2138,9 @@ passing once capacity is available.
 - When a preflight draft or dialog refusal parks an interrupt attempt, a newly queued answer gets a new interrupt
   channel and a cleared request flag. Otherwise the replacement delivery silently loses its recovery action.
 
+- Keep the delivery phase and accepted-at time in one closed value. Preserve legacy flat JSON through an adapter;
+  old undated queued records stay undated, and unknown phases must never reopen an uncertain answer.
+
 ### In-turn delivery must cover app-server sessions as well as terminals (#19397)
 
 A terminal-only native-question test missed joined Codex sessions: their async cards still entered the idle guard
