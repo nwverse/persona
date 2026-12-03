@@ -9,18 +9,19 @@ import { InteractionCard } from "../chat/Interactions";
 import { DecisionCardContext } from "../chat/decision-card";
 import type { Pager } from "./decision-dock";
 
-export function DecisionPager({ pager, id, openSource, items = [], inCall = false }: {
-  pager: Pager; id: string; inCall?: boolean; items?: readonly Item[]; openSource: (card: DecisionCard, target?: string) => void;
+export function DecisionPager({ pager, id, openSource, items = [], inCall = false, conversation }: {
+  pager: Pager; id: string; inCall?: boolean; items?: readonly Item[]; conversation?: string; openSource: (card: DecisionCard, target?: string) => void;
 }) {
   const start = useRef<{ x: number; y: number; id: number } | null>(null);
   const card = pager.card;
   if (!card) return null;
   const task = card.taskTitle !== undefined;
-  const target = task ? undefined : decisionSource(card.interaction, items, false);
+  const otherConversation = Boolean(conversation && card.interaction.session_id && card.interaction.session_id !== conversation);
+  const target = task || otherConversation ? undefined : decisionSource(card.interaction, items, false);
   const blocked = blockedDecisionSkip(card.interaction);
   const skipHint = blocked && t(`chat-interactions.decision_skip_${blocked}`);
   const navigation = <>
-    {(task || target) && <button type="button" onClick={() => openSource(card, target)} className="touch-hit hover:text-ink">{t("chat-interactions.decision_view_source")}</button>}
+    {(task || target || otherConversation) && <button type="button" onClick={() => openSource(card, target)} className="touch-hit hover:text-ink">{t("chat-interactions.decision_view_source")}</button>}
     {!inCall && <button type="button" onClick={pager.collapse} className="touch-hit hover:text-ink">{t("chat-interactions.decision_collapse")}</button>}
   </>;
   return (

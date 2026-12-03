@@ -171,6 +171,7 @@ import { sessionAgentName } from "../../lib/agent-kind";
 import { AssistantActionBar, DayLine, FeedLineView, QuickResultCard, RouteChip } from "../assistant/Tasks";
 import { groupAssistantLines, HandoffFeedRun, HandoffGroupStateContext, InboxForwardFeedRun } from "../assistant/Handoff";
 import { decisionKey, taskDecisionCards, type DecisionCard } from "../../lib/decision-pager";
+import { isConversationReplyCard } from "../../lib/decision-details";
 import { t } from "../../i18n";
 import { lazyDialog, lazyOverlay } from "../LazyOverlay";
 import { AssistantUpdateSlot } from "./AssistantUpdateSlot";
@@ -2907,12 +2908,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     }, () => { if (current()) toast(t("chat-chatview.search_not_found")); });
   }, [mid, sid, messageView, loadForSearch, landRow, lightRow]);
   const openDecisionSource = useCallback((card: DecisionCard, target?: string) => {
-    if (card.taskTitle !== undefined) {
+    if (card.taskTitle !== undefined || (card.interaction.session_id !== "" && (card.interaction.session_id !== sid || card.interaction.machine_id !== mid))) {
       setDecisionDrill(card.interaction);
       return;
     }
     if (target) landTarget(target, false, beginNavigation());
-  }, [beginNavigation, landTarget]);
+  }, [beginNavigation, landTarget, mid, sid]);
   const visitCommentMessage = useCallback<NonNullable<ComponentProps<typeof CommentMarksComponent>["visitMessage"]>>((anchor, flash, active, quote) => {
     const current = beginNavigation();
     landTarget(anchor?.item ?? "", true, () => current() && active(), { anchor, quote, flash });
@@ -3262,7 +3263,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const mine = interactions.filter((ix) => !elsewhere(ix));
     if (embedded) return mine.map((ix) => (ix.machine_id === mid && ix.session_id === sid && ix.folded_under ? asOwnCard(ix) : ix));
     if (isMain) return mine.map((ix) => (isBackgroundSupervisorInteraction(assistantInfo, ix, skillManager) ? asBackgroundSupervisorCard(ix, sid, mid) : ix));
-    return mine;
+    return mine.map((ix) => (ix.machine_id === mid && ix.session_id === sid && ix.folded_under && isConversationReplyCard(ix) ? asOwnCard(ix) : ix));
   }, [interactions, elsewhere, embedded, isMain, assistantInfo, skillManager, mid, sid]);
   // A card belongs to the visible child pane, To Decide, or the stack. A task request must not appear in two places.
   const turnSplit = useMemo(() => (assistant ? splitTurnAsks(docked, mid, sid) : { turn: [], rest: docked }), [assistant, docked, mid, sid]);

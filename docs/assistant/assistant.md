@@ -626,16 +626,21 @@ With over ten Agents running, most mid-task questions concern internal choices t
 ### Prose-only decision fallback (#21083)
 
 Who this serves: Assistant users who need to see a question without searching a conversation's final reply.
-After an Assistant turn settles, the manager reads its final reply and successful question-tool results. A narrow
-rule recognizes direct offers in English, Simplified Chinese and Japanese; quoted text, fenced or indented code,
-inline examples and explicit rhetorical forms are excluded. This is a conservative safety net, not a general
-question classifier. A read failure leaves the turn unchanged.
+After an Assistant turn settles, the manager reads its final reply and checks both its own formal-ask state and the
+turn's tool results. A conservative block-level rule recognizes only replies directly waiting for the user's answer in
+English, Simplified Chinese and Japanese; relays, status reports, declarative summaries ending in a period, standalone
+headings, bare truncated list titles, self-directed plans, courtesy closers, quoted text, fenced or indented code,
+inline examples and explicit rhetorical forms are excluded. This is a conservative safety net ("prefer fewer cards"),
+not a general question classifier. A read failure leaves the turn unchanged.
 
-Without a successful `ask_user` or `task_review needs_user` in that turn, or an existing pending interaction, a
-recognized offer gets one persisted work-question entry, **Waiting for your reply in the conversation**, containing
-the original question and no invented options. It uses the existing Needs you question surface and reply delivery. Its per-interaction request home is Main,
-while its original conversation remains the reply target,
-is private to the user, and cannot delegate a decision to a supervisor. It carries no default or authorization.
+Without a formal `ask_user`, `task_review needs_user`, or native question tool in that turn (including canonical,
+legacy and single-underscore MCP names, clipped `task_review` inputs, rework-cap escalations, and active manager-owned
+questions), or an existing pending interaction, a recognized prompt gets one persisted work-question entry,
+**Waiting for your reply in the conversation**, containing the full question paragraph and any attached options, plus
+the originating conversation in `Question.Header` and `SessionTitle`, with no invented choices. It uses the existing
+Needs you question surface and reply delivery. Its per-interaction request home is Main, while its original
+conversation remains the reply target and is reachable via **View in Chat**, is private to the user, and cannot
+delegate a decision to a supervisor. It carries no default or authorization.
 The next context reminds the assistant to read any new answer first and send a structured card only if still needed;
 turn completion is never refused.
 
