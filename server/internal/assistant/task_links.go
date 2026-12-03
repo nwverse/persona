@@ -56,24 +56,50 @@ func taskLinkRecord(l db.TaskLinkRow) assistantwire.TaskLinkRecord {
 	}
 }
 
-func listTaskLinkRecords(ctx context.Context, st db.TaskLinkStore, id string) ([]assistantwire.TaskLinkRecord, error) {
-	rows, err := st.ListForTask(ctx, id, nil)
-	if err != nil {
-		return nil, err
+func (s *Service) listTaskLinks(ctx context.Context, id string) ([]assistantwire.TaskLinkRecord, error) {
+	links := []assistantwire.TaskLinkRecord{}
+	seen := map[string]bool{}
+	appendLink := func(link assistantwire.TaskLinkRecord) {
+		if key := taskLinkURLKey(link.URL); key != "" {
+			if seen[key] {
+				return
+			}
+			seen[key] = true
+		}
+		links = append(links, link)
 	}
-	links := make([]assistantwire.TaskLinkRecord, 0, len(rows))
-	for _, row := range rows {
-		links = append(links, taskLinkRecord(row))
+	if st, ok := s.store().(todoRepositoryStore); ok {
+		set, err := st.TodoRepositories(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if len(set.Repositories) > 0 {
+			todo, _ := s.todoNow(id)
+			for _, row := range set.Repositories {
+				for _, link := range row.Links {
+					appendLink(repositoryTaskLinkRecord(row, link, todo))
+				}
+			}
+		}
+	}
+	if st, ok := s.taskLinkStore(); ok {
+		rows, err := st.ListForTask(ctx, id, nil)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range rows {
+			appendLink(taskLinkRecord(row))
+		}
 	}
 	return links, nil
 }
 
 func (s *Service) getTaskLinks(w http.ResponseWriter, r *http.Request) {
-	st, id, ok := s.taskLinksForRequest(w, r)
+	id, ok := s.ownerTaskID(w, r)
 	if !ok {
 		return
 	}
-	links, err := listTaskLinkRecords(r.Context(), st, id)
+	links, err := s.listTaskLinks(r.Context(), id)
 	if err != nil {
 		apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
 		return

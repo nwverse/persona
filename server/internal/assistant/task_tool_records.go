@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 func (s *Service) toolTaskGates(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
@@ -69,17 +70,20 @@ func (s *Service) toolTaskLinks(ctx context.Context, machine, self string, args 
 	if err != nil {
 		return "", err
 	}
-	st, ok := s.taskLinkStore()
-	if !ok {
-		return "", errTodosUnavailable
-	}
 	switch in.Action {
 	case "list":
-		links, err := listTaskLinkRecords(ctx, st, task.ID)
+		if isOutwardReader(ctx) {
+			return "", i18n.Err("http-status.forbidden")
+		}
+		links, err := s.listTaskLinks(ctx, task.ID)
 		return taskToolJSON(assistantwire.TaskLinksReply{Links: links}, err)
 	case "add", "update", "remove":
 	default:
 		return "", errors.New("action must be list, add, update or remove")
+	}
+	st, ok := s.taskLinkStore()
+	if !ok {
+		return "", errTodosUnavailable
 	}
 	if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "task_links", string(args), task.Title, args); err != nil || !ok {
 		return todoNotAllowed(outcome, err)
