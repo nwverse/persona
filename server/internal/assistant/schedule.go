@@ -3032,7 +3032,6 @@ func (s *Service) startScheduledRunTracked(run ScheduleRun, t Task, m *Device, d
 
 func (s *Service) watchScheduledRun(run ScheduleRun, t Task, m Device, opts ...scheduledRunWatch) {
 	defer s.takeTaskStateDraft(t.stateRunKey)
-	defer s.endRound(m.ID, run.SessionID, t.ID)
 	s.registerFailureNoticeRun(t, run) // a directly watched run (tests, an older path) is ordered too
 	var watch scheduledRunWatch
 	if len(opts) > 0 {
@@ -3057,10 +3056,12 @@ func (s *Service) watchScheduledRun(run ScheduleRun, t Task, m Device, opts ...s
 	ended, ran := s.waitTurnEndTracked(ctx, m.ID, run.SessionID, nil, watch.rebuilt)
 	if !ended {
 		if baseCtx.Err() != nil {
+			s.endRound(m.ID, run.SessionID, t.ID)
 			return // manager is shutting down: keep the watching record in delayed_waits for the next manager
 		}
 		s.abandonFailureNoticeRun(t, run) // the existing 30-minute bound is not a success
 		finishWatch()
+		s.endRound(m.ID, run.SessionID, t.ID)
 		return
 	}
 	text := s.lastTurnAPIError(ctx, m.ID, run.SessionID)
@@ -3103,6 +3104,7 @@ func (s *Service) watchScheduledRun(run ScheduleRun, t Task, m Device, opts ...s
 			}
 		}
 		finishWatch()
+		s.endRound(m.ID, run.SessionID, t.ID)
 		return
 	}
 	// Its turn failed: end the live round before any retry delay, so a later turn is not taken for this round.
