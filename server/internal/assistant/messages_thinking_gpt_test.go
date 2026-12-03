@@ -93,14 +93,14 @@ func TestGPTMessagesDisableThinkingSucceedsForAgentTitleAndConversationTopics(t 
 	const unsupportedNone = `{"type":"error","error":{"type":"invalid_request_error","message":"Unsupported value: 'none' is not supported with the 'gpt-6-astra' model. Supported values are: 'low', 'medium', 'high', 'xhigh', and 'max'."}}`
 
 	for _, tc := range []struct {
-		name               string
-		model              string
-		models             []proto.ProviderModel
-		rejectThinking     bool
-		wantRequests       int
-		wantFirstThinking  bool
-		wantLaterThinking  bool
-		wantEffortSent     string // expected output_config.effort, or "" if omitted
+		name              string
+		model             string
+		models            []proto.ProviderModel
+		rejectThinking    bool
+		wantRequests      int
+		wantFirstThinking bool
+		wantLaterThinking bool
+		wantEffortSent    string // expected output_config.effort, or "" if omitted
 	}{
 		{
 			name:  "with catalog efforts uses lowest supported effort",

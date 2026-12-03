@@ -37,6 +37,7 @@ import { LiveViewSettingsCard } from './LiveViewSettingsCard';
 import { TriageExampleCard } from './TriageExampleCard';
 import type { TriageExampleKind } from './TriageExampleCard';
 import { UrgentCallSettingsPage } from './UrgentCallSettingsPage';
+import { ModelProfilesSection } from './ModelProfilesSection';
 import { Haptics } from '../platform/Haptics';
 import { toastCenter } from '../models/ToastCenter';
 import { common } from '@kit.AbilityKit';
@@ -689,6 +690,14 @@ export struct SettingsPage {
   }
   @Builder modelCatalogPage() {
     List({space:8}) {
+      ListItem() {
+        ModelProfilesSection({
+          model: this.model,
+          purposes: this.management.catalogPurposes,
+          providers: this.management.providers,
+          onCatalogChanged: () => { this.loadSettingsPage(); }
+        })
+      }
       if (this.management.loading) ListItem() { LoadingProgress().height(30).width(30) }
       if (this.management.error) ListItem() { Column({space:6}) {
         Text(trError(this.management.error))

@@ -19,6 +19,7 @@ import { tr, trError } from '../design/Strings';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { MemoryDreamingCard } from './MemoryDreamingCard';
+import { ModelLaunchersDirectory } from './ModelLaunchersDirectory';
 
 const LAUNCHER_KINDS: string[] = ['api', 'launcher'];
 const LAUNCHER_APIS: string[] = ['messages', 'responses', 'chat'];
@@ -1377,6 +1378,12 @@ export struct AdminWorkspacePage {
 
   @Builder private launcherContent() {
     Column({ space: Tokens.section }) {
+      ModelLaunchersDirectory({
+        model: this.model,
+        workspace: this.workspace,
+        onRefresh: () => { this.workspace.refresh().catch(() => undefined); }
+      })
+
       Column({ space: Tokens.gap }) {
         if (this.workspace.launchers.length) Select(this.options(this.launcherLabels())).attributeModifier(SelectStyles.inline).selected(this.launcherIndex())
           .value(this.selectedOptionValue(this.launcherLabels(), this.launcherIndex()))

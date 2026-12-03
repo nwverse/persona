@@ -113,8 +113,10 @@ export class AdminWorkspace {
   @Trace selectedMoveMachine: string = '';
   @Trace selectedMoveDestination: string = '';
   @Trace launchers: Record<string, Object>[] = [];
+  @Trace launchersSync: Record<string, Object>[] = [];
   @Trace selectedLauncher: string = '';
   @Trace launcherDetail: Record<string, Object> = {};
+  @Trace launcherQuota: Record<string, Object> = {};
   @Trace launcherEditor: boolean = false;
   @Trace launcherNew: boolean = false;
   @Trace launcherSecretDraft: string = '';
@@ -172,7 +174,7 @@ export class AdminWorkspace {
       this.assistantData = {}; this.memoryRows = []; this.memoryCards = [];
       this.memoryDreamingSupported = false; this.memoryDreaming = false; this.memoryDreamingSaving = false;
       this.dreamingWriteRevision++; this.memoryDreamingManager = ''; this.memoryDreamingError = '';
-      this.managers = []; this.launchers = []; this.launcherDetail = {};
+      this.managers = []; this.launchers = []; this.launchersSync = []; this.launcherDetail = {}; this.launcherQuota = {};
       this.presets = []; this.importer = {}; this.healthRecords = []; this.healthResult = {}; this.hubUpdate = {};
       this.updateHistory = []; this.updateHistoryUnsupported = false; this.machineData = {}; this.engineError = '';
       this.machineRows = this.buildMachineRows(model, row); this.managerMachineRows = []; this.managerMachineManager = '';
@@ -297,7 +299,7 @@ export class AdminWorkspace {
 
   selectLauncher(name: string): void {
     if (name === this.selectedLauncher) return;
-    this.revision++; this.selectedLauncher = name; this.launcherDetail = {};
+    this.revision++; this.selectedLauncher = name; this.launcherDetail = {}; this.launcherQuota = {};
     this.launcherEditor = false; this.launcherNew = false; this.launcherSecretDraft = ''; this.launcherSecretRevision++;
   }
 
@@ -570,6 +572,7 @@ export class AdminWorkspace {
   private async refreshLaunchers(snapshot: AdminSnapshot): Promise<void> {
     const result = await this.read(snapshot, '/api/v1/launchers'); if (!result || !this.admits(snapshot)) return;
     this.launchers = Wire.rows(result, 'launchers');
+    this.launchersSync = Wire.rows(result, 'sync');
     let currentSnapshot = snapshot;
     if (!this.launcherNew && !this.launchers.some((item: Record<string, Object>) => Wire.text(item, 'name') === this.selectedLauncher)) {
       const previous = this.selectedLauncher;
@@ -1003,6 +1006,113 @@ export class AdminWorkspace {
     if (!result) return false;
     if (this.admits(snapshot)) this.healthRecords = Wire.rows(result, 'records');
     return true;
+  }
+
+  async restoreLauncher(snapshot: AdminSnapshot, name: string): Promise<boolean> {
+    const path = '/api/v1/launchers/' + segment(name) + '/restore';
+    const result = await this.write(snapshot, path, 'POST', {});
+    if (!result) return false;
+    try { await this.refreshLaunchers(this.capture()); } catch (_) { if (this.visible) { this.refreshFailed = true; this.error = 'admin_refresh_failed'; } }
+    return true;
+  }
+
+  async testLauncherProbe(snapshot: AdminSnapshot, probe: Record<string, Object>): Promise<Record<string, Object> | undefined> {
+    const model = this.root;
+    if (!model || !this.admits(snapshot)) return undefined;
+    const generation = model.connectionGeneration(), scope = model.scope();
+    try {
+      const result = await model.repo().call('/api/v1/launchers/test', 'POST', probe, '',
+        (): boolean => this.admits(snapshot) && model.owns(generation, scope));
+      return this.admits(snapshot) && model.owns(generation, scope) ? result : undefined;
+    } catch (failure) {
+      if (!this.admits(snapshot) || !model.owns(generation, scope)) return undefined;
+      const err = failure as Error;
+      const msg = err instanceof HttpFailure ? (err.userMessage || err.code || err.message) : err.message;
+      return Wire.payload(['ok', 'error'], [false, msg || 'failed']);
+    }
+  }
+
+  async discoverLauncherModels(snapshot: AdminSnapshot, probe: Record<string, Object>): Promise<Record<string, Object> | undefined> {
+    const model = this.root;
+    if (!model || !this.admits(snapshot)) return undefined;
+    const generation = model.connectionGeneration(), scope = model.scope();
+    try {
+      const result = await model.repo().call('/api/v1/launchers/discover', 'POST', probe, '',
+        (): boolean => this.admits(snapshot) && model.owns(generation, scope));
+      return this.admits(snapshot) && model.owns(generation, scope) ? result : undefined;
+    } catch (failure) {
+      if (!this.admits(snapshot) || !model.owns(generation, scope)) return undefined;
+      const err = failure as Error;
+      const msg = err instanceof HttpFailure ? (err.userMessage || err.code || err.message) : err.message;
+      return Wire.payload(['models', 'error'], [[], msg || 'failed']);
+    }
+  }
+
+  async loadLauncherQuota(snapshot: AdminSnapshot, name: string, refresh: boolean = false): Promise<Record<string, Object> | undefined> {
+    const model = this.root;
+    if (!model || !name || !this.admits(snapshot)) return undefined;
+    const generation = model.connectionGeneration(), scope = model.scope();
+    const queryParts: string[] = [];
+    if (this.selectedMachine) queryParts.push('machine=' + segment(this.selectedMachine));
+    if (refresh) queryParts.push('refresh=1');
+    const path = '/api/v1/launchers/' + segment(name) + '/quota' + (queryParts.length ? '?' + queryParts.join('&') : '');
+    try {
+      const result = await model.repo().call(path, 'GET', {}, '',
+        (): boolean => this.admits(snapshot) && model.owns(generation, scope));
+      if (!this.admits(snapshot) || !model.owns(generation, scope)) return undefined;
+      this.launcherQuota = result;
+      return result;
+    } catch (failure) {
+      if (!this.admits(snapshot) || !model.owns(generation, scope)) return undefined;
+      if (failure instanceof HttpFailure && failure.status === 404) {
+        const unsupported = Wire.payload(['unsupported'], [true]);
+        this.launcherQuota = unsupported;
+        return unsupported;
+      }
+      const err = failure as Error;
+      const msg = err instanceof HttpFailure ? (err.userMessage || err.code || err.message) : err.message;
+      const failed = Wire.payload(['error'], [msg || 'failed']);
+      this.launcherQuota = failed;
+      return failed;
+    }
+  }
+
+  async saveLauncherWizard(snapshot: AdminSnapshot, payload: Record<string, Object>, isNew: boolean, targetName: string = ''): Promise<Record<string, Object> | undefined> {
+    const path = isNew ? '/api/v1/launchers' : '/api/v1/launchers/' + segment(targetName);
+    const result = await this.write(snapshot, path, isNew ? 'POST' : 'PUT', payload);
+    if (!result) return undefined;
+    const savedName = Wire.text(Wire.object(result, 'launcher'), 'name', Wire.text(payload, 'name', targetName));
+    if (this.admits(snapshot) && savedName && this.selectedLauncher !== savedName) {
+      this.selectedLauncher = savedName;
+      this.revision++;
+    }
+    try { await this.refreshLaunchers(this.capture()); } catch (_) { if (this.visible) { this.refreshFailed = true; this.error = 'admin_refresh_failed'; } }
+    return result;
+  }
+
+  async checkAssistantReadiness(snapshot: AdminSnapshot, probe: boolean = true): Promise<Record<string, Object> | undefined> {
+    const model = this.root;
+    if (!model || !this.admits(snapshot)) return undefined;
+    const generation = model.connectionGeneration(), scope = model.scope();
+    const path = '/api/v1/assistant/readiness' + (probe ? '?probe=1' : '');
+    try {
+      const result = await model.repo().call(path, 'GET', {}, '',
+        (): boolean => this.admits(snapshot) && model.owns(generation, scope));
+      return this.admits(snapshot) && model.owns(generation, scope) ? result : undefined;
+    } catch (failure) {
+      if (!this.admits(snapshot) || !model.owns(generation, scope)) return undefined;
+      if (failure instanceof HttpFailure && failure.status === 404) {
+        return Wire.payload(['unsupported'], [true]);
+      }
+      const err = failure as Error;
+      const msg = err instanceof HttpFailure ? (err.userMessage || err.code || err.message) : err.message;
+      return Wire.payload(['error'], [msg || 'failed']);
+    }
+  }
+
+  async reloadLauncherDetail(name: string): Promise<void> {
+    if (!name) return;
+    await this.loadLauncherDetail(this.capture(), name);
   }
 
   async saveEngine(snapshot: AdminSnapshot, engine: string): Promise<boolean> {
