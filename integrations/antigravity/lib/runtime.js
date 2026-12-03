@@ -712,7 +712,9 @@ function coldHistoryContext(rawId) {
   if (!version?.settled || version.size < MIN_COLD_HISTORY_BYTES) return null;
   const native = nativeStateOf(rawId);
   if (nativeWorking(native) || summaryReadFailure.count > 0) return null;
-  const key = JSON.stringify([version.key, nativeHistoryKey(native), turnCompletionKey(rawId),
+  // A completed native check can add a turn-duration item without changing the file or summary.
+  const verifiedSteps = noCutChecks.get(rawId)?.verifiedSteps ?? 0;
+  const key = JSON.stringify([version.key, nativeHistoryKey(native), verifiedSteps, turnCompletionKey(rawId),
     projections.get(rawId)?.token || "", sentMsgVersionOf(rawId)]);
   return { version, native, key };
 }
