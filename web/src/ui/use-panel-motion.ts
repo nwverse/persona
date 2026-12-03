@@ -50,10 +50,15 @@ export function usePanelMotion<T>(value: T | null, options: PanelMotionOptions):
   const current = useRef(options);
   current.current = options;
   const motion = useRef<{ el: HTMLElement; motion: PanelMotion } | null>(null);
+  // the element an opening has run for (or that is at rest in its place without one): a panel already in its place
+  // does not open again when its motion is turned back on (the overview hidden while a detail it opened takes the side
+  // panel, then shown again), which would float it over a page laid out with it and slide nothing
+  const opened = useRef<HTMLElement | null>(null);
   useLayoutEffect(() => {
     if (shown == null || !el || !moves) {
       motion.current?.motion.stop();
       motion.current = null;
+      opened.current = shown != null && el && !leaving ? el : null;
       return;
     }
     const o = current.current;
@@ -65,6 +70,7 @@ export function usePanelMotion<T>(value: T | null, options: PanelMotionOptions):
         if (o.push) o.float(el, false);
         setFloating(false);
       }
+      opened.current = leaving ? null : el;
       return;
     }
     if (motion.current?.el !== el) {
@@ -82,8 +88,13 @@ export function usePanelMotion<T>(value: T | null, options: PanelMotionOptions):
         }),
       };
     }
-    if (leaving) motion.current.motion.close(() => setHeld(null));
-    else motion.current.motion.open(current.current.ready?.(el));
+    if (leaving) {
+      opened.current = null; // opened again while it goes: it turns back
+      motion.current.motion.close(() => setHeld(null));
+    } else if (opened.current !== el) {
+      opened.current = el;
+      motion.current.motion.open(current.current.ready?.(el));
+    }
     // a motion per opening and closing (and per element), not per value shown
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [shown != null, leaving, el, moves]);
