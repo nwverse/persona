@@ -602,7 +602,7 @@ func TestWorkGuidePrunesUnavailableReferences(t *testing.T) {
 			}{
 				{tc.features.PersonalTodos, []string{"personal_todo_list", "personal_todo_create", "personal_todo_update", "personal_todo_complete", "personal_todo_delegate"}},
 				{tc.features.TaskWorkspace, []string{"workspace_hierarchy_get", "workspace_task_trace"}},
-				{tc.features.TasksKernel, []string{"task_create", "task_update", "task_get", "task_gates", "task_links", "task_decisions", "task_external_run"}},
+				{tc.features.TasksKernel, []string{"task_create", "task_update", "task_list", "task_get", "task_gates", "task_links", "task_decisions", "task_external_run"}},
 				{true, []string{"todo_create", "todo_update", "todo_complete", "task_scope", "task_decided", "task_retry", "todo_repositories_set", "todo_repository_links_add", "leader_progress"}},
 			} {
 				for _, tool := range family.tools {

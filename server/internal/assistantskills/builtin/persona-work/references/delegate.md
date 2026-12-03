@@ -1,6 +1,8 @@
 # Delegating work
 
-Use Persona's `task_plan` for delegation, including new requests. Keep starts within Persona's approval and supervision flow. If planning is unavailable or refused, report the blocker and keep the request pending. Find existing items with `todo_get(id)` or `todo_list(query?)`, omitting `with_agents` when looking for items that may be unassigned.
+Use Persona's `task_plan` for delegation, including new requests. Keep starts within Persona's approval and supervision flow. If planning is unavailable or refused, report the blocker and keep the request pending.
+
+{{if .TasksKernel}}Find tasks with `task_list(query?)` and check the matching ID with `task_get`. {{end}}For legacy to-dos, use `todo_get(id)` or `todo_list(query?)`, omitting `with_agents` when looking for unassigned items.
 
 - Pass an eligible task's ID as `todo_id` to plan on the item this conversation opened or supervises.
 {{if .PersonalTodos}}- For an owner-requested handoff from the personal checklist, call `personal_todo_delegate(id)`. Check the returned `task_id` before planning on it. A newly linked task leaves the checklist item's completion status independent.
