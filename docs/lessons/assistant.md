@@ -678,6 +678,10 @@ still counts, so it reads them all. The To-dos view's pushes (`todo_view_push.go
 copy: their recheck and clock read only the to-dos they are about and take supersession from each to-do's title, PR,
 plan and close alone (`projection.Superseded`).
 
+Core Tasks shares the view cache with legacy To-dos (#19908). A legacy list read or a clock recheck can replace an
+entry after a Core list read. Decide task membership in the shared projection so each path fingerprints the same set
+for `/api/v1/tasks/revision`. Keep the legacy view and its wake deadline for every row.
+
 ## Disable ToolSearch per server, not for the whole assistant process (#5838)
 
 Setting `ENABLE_TOOL_SEARCH=false` for Persona's assistant also forced every claude.ai connector's tools into each request (one connector alone was hundreds of tools and most of the context), causing repeated compaction. Never set it to false on Anthropic's own API (behind a gateway it is the right value: #10365, below). `personad mcp` marks only Persona tools with `_meta: {"anthropic/alwaysLoad": true}` when `PERSONA_ASSISTANT=1` (since #7317 only those the manager did not defer), and other servers keep Claude Code's normal deferred loading. The assistant's processes carry `ENABLE_TOOL_SEARCH=true` instead (#7317, below), which keeps that deferral. A regression test checks both the metadata and the process environment.

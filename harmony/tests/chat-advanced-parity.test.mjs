@@ -713,6 +713,9 @@ test('UI files contain zero hardcoded hex literals and preserve all required Wav
   assert.match(conv, /ContextUsagePill\(/);
   assert.match(conv, /InPlaceEditBubble\(/);
   assert.match(conv, /HistoryBranchBanner\(/);
+  assert.doesNotMatch(conv, /this\.tailDisclosure!\.count/, 'RewoundTailRow must not force-unwrap nullable tailDisclosure during @ComponentV2 VSync teardown');
+  assert.match(conv, /count:\s*this\.tailDisclosure\?\.count\s*\?\?\s*0/);
+  assert.doesNotMatch(conv, /this\.sessionIssue!\.label/, 'AgentEventLine identity must not force-unwrap nullable sessionIssue');
   assert.match(conv, /fontColor:\s*restore\s*===\s*'code_and_conversation'\s*\?\s*Colors\.danger\s*:\s*undefined/);
   assert.match(conv, /id\('chat\.diagnostics\.context'\)/);
   assert.doesNotMatch(conv, /tr\('untitled'\)/);

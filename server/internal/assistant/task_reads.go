@@ -22,6 +22,7 @@ import (
 type taskReadProjection struct {
 	summary      assistantwire.TaskSummary
 	nextChangeAt time.Time
+	listed       bool
 }
 
 func (s *Service) taskReadRoutes() {
@@ -37,6 +38,28 @@ func (s *Service) taskManagerID() assistantwire.TaskManagerID {
 	return assistantwire.TaskManagerID(cmp.Or(s.id, assistantwire.AssistantID))
 }
 
+func (s *Service) readTaskListProjection(ctx context.Context, cfg Settings) ([]listedTodo, todoProjection, error) {
+	rows, err := s.collectTodoReadRows(ctx, false, false, nil, zoneOf(cfg.Timezone))
+	if err != nil {
+		return nil, todoProjection{}, err
+	}
+	p := s.projectTodoReads(ctx, rows, s.todoViewNow(), nil, cfg, false, false)
+	if p.err != nil {
+		return nil, todoProjection{}, p.err
+	}
+	if p.taskListErr != nil {
+		return nil, todoProjection{}, p.taskListErr
+	}
+	applyTodoProjection(rows, p)
+	tasks := rows[:0]
+	for i, row := range rows {
+		if p.tasks[i].listed {
+			tasks = append(tasks, row)
+		}
+	}
+	return tasks, p, nil
+}
+
 func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 	page, err := assistantwire.ReadTaskPage(r.URL.Query())
 	if err != nil {
@@ -46,17 +69,11 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	cfg, _ := s.settingsLastGood(ctx)
 	gen, writes := s.todoViewGen(), s.trevision.writes.Load()
-	rows, err := s.collectTodoReadRows(ctx, false, false, nil, zoneOf(cfg.Timezone))
+	rows, p, err := s.readTaskListProjection(ctx, cfg)
 	if err != nil {
 		apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
 		return
 	}
-	p := s.projectTodoReads(ctx, rows, s.todoViewNow(), nil, cfg, false, false)
-	if p.err != nil {
-		apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
-		return
-	}
-	applyTodoProjection(rows, p)
 	var revision string
 	if r.Header.Get(RoleHeader) == roleExtension {
 		var partial bool
@@ -152,6 +169,9 @@ func (s *Service) currentTaskRevision(cfg Settings) string {
 	stale := b.listed == nil || len(b.machines) != 0 || b.rechecking
 	now := b.clock()
 	for _, row := range b.listed {
+		if row.task == ([32]byte{}) {
+			continue
+		}
 		views = append(views, row.task)
 		if !row.taskNextChangeAt.IsZero() && !now.Before(row.taskNextChangeAt) {
 			stale = true
@@ -165,9 +185,11 @@ func (s *Service) taskListRevision(cfg Settings, p todoProjection, writes uint64
 	if writes != s.trevision.writes.Load() {
 		return ""
 	}
-	views := make([][32]byte, len(p.tasks))
-	for i, task := range p.tasks {
-		views[i] = taskFingerprint(task.summary)
+	views := make([][32]byte, 0, len(p.tasks))
+	for _, task := range p.tasks {
+		if task.listed {
+			views = append(views, taskFingerprint(task.summary))
+		}
 	}
 	tag := s.taskRevision(cfg, writes, views, false)
 	if tag == s.currentTaskRevision(cfg) && writes == s.trevision.writes.Load() {

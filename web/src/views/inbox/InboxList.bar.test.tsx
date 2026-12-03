@@ -28,7 +28,8 @@ vi.mock("../../lib/store", async (orig) => {
 
 import { InboxList } from "./InboxList";
 import { barFade } from "./InboxBar";
-import { reloadInbox, resetInboxForTests, type InboxItem } from "../../lib/inbox";
+import { t } from "../../i18n";
+import { reloadInbox, resetInboxForTests, type InboxChannelKind, type InboxItem } from "../../lib/inbox";
 import { resetMailForTests } from "../../lib/mail";
 import { edgeMask } from "../chat/edge-fade";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -301,6 +302,51 @@ describe("the Inbox's section bar (#9053)", () => {
     await show();
     expect(choice("action").querySelector("[data-count-badge]")?.textContent).toBe("99+");
     expect(choice("action").getAttribute("aria-label")).toBe("需要你，121");
+  });
+});
+
+// docs/assistant/inbox.md "Channels and scopes" (#21259): By channel is a grouping the menu offers once some item names its
+// connector's channel; kept on this device as the others, and drawn as By source while no item has one.
+describe("By channel in the grouping menu", () => {
+  const conn = (id: string, channel?: { id: string; kind: InboxChannelKind; name?: string }) =>
+    item(id, { source: "examplechat", account: "examplechat", account_name: "Example chat", lark: undefined, connector: { thread: id, ...(channel && { channel }) } });
+  const grouping = () => host.querySelector<HTMLButtonElement>(`[data-inbox-bar] button[aria-label="${t("inbox-inboxlist.grouping")}"]`)!;
+  const radios = () => [...document.querySelectorAll<HTMLElement>('[role="menuitemradio"]')];
+  const options = () => radios().map((el) => [el.textContent, el.getAttribute("aria-checked")]);
+  const groups = () => [...host.querySelectorAll<HTMLElement>('[data-section="action"] [data-group]')].map((g) => g.dataset.group!.split("|")[2]);
+  const [bySource, byChannel, byTime] = [t("inbox-inboxlist.by_source"), t("inbox-inboxlist.by_channel"), t("inbox-inboxlist.by_time")];
+
+  beforeEach(() => {
+    hub.waiting = false;
+  });
+
+  it("is not offered while no item names a channel", async () => {
+    hub.items = [item("l1"), conn("g1")];
+    await show();
+    act(() => grouping().click());
+    expect(options()).toEqual([[bySource, "true"], [byTime, "false"]]);
+  });
+
+  it("is offered once one does, groups a connector's items by channel, and is kept on this device", async () => {
+    hub.items = [item("l1"), conn("c1", { id: "oc_a", kind: "group", name: "Room A" }), conn("c2", { id: "oc_b", kind: "group", name: "Room B" })];
+    await show();
+    expect(groups()).toEqual(["lark", "c:examplechat"]);
+    act(() => grouping().click());
+    expect(options()).toEqual([[bySource, "true"], [byChannel, "false"], [byTime, "false"]]);
+    await act(async () => radios().find((el) => el.textContent === byChannel)!.click());
+    await flush();
+    expect(localStorage.getItem("inbox.grouping")).toBe("channel");
+    expect(groups()).toEqual(["lark", "ch:examplechat:oc_a", "ch:examplechat:oc_b"]);
+    expect(host.querySelector('[data-group="|action|ch:examplechat:oc_a"]')?.textContent).toContain("Room A");
+  });
+
+  it("stays in the menu while chosen, and draws as By source with no channel", async () => {
+    localStorage.setItem("inbox.grouping", "channel");
+    hub.items = [item("l1"), conn("g1")];
+    await show();
+    expect(groups()).toEqual(["lark", "c:examplechat"]);
+    act(() => grouping().click());
+    expect(options()).toEqual([[bySource, "false"], [byChannel, "true"], [byTime, "false"]]);
   });
 });
 

@@ -1458,6 +1458,9 @@ export interface UndeliveredMessage {
   error?: string;
   /** A failed message that can only be deleted. */
   delete_only?: boolean;
+  /** True when a waiting kept message is queued behind active conversation work (busy, compacting, or earlier queued
+   *  messages) rather than delayed by an offline computer or startup failure. */
+  queued?: boolean;
   /** Held for an Agent while its computer was away (#10661): that computer's name. `error` is then the whole line to
    *  show under the bubble, and Retry / Delete go to the session's held routes (lib/undelivered-actions.ts). */
   computer?: string;

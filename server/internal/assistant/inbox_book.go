@@ -25,6 +25,7 @@ type inboxBook struct {
 	saving                sync.Mutex              // snapshots and writes in the same order
 	needsYouMu            sync.Mutex              // guards needsYou
 	needsYou              inboxTeller             // the "Needs you" count's teller (tellInboxNeedsYou)
+	scopes                inboxScopeCache         // the extensions' scopes and what each covers, as last read (inbox_scope.go)
 	mark                  map[string]uint64       // bumped on each user parent/done mutation of an id, under mu: a rollback's identity check
 	filing                map[string]*inboxFiling // pending filing ownership, independent of an unrelated parent change
 	epoch                 string                  // the hub's run and its last round applied (InboxRound.Epoch, Seq), under running

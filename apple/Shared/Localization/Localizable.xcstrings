@@ -258265,6 +258265,29 @@
           }
         }
       }
+    },
+    "Queued — will send when the current work finishes": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Queued — will send when the current work finishes"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "順番待ち中 — 現在の作業が終わると自動で送信されます"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "排队中，等当前工作结束后自动发送"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

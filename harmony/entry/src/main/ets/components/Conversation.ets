@@ -3373,7 +3373,7 @@ export struct Conversation {
           }).key((line: ConversationLine) => line.id).virtualScroll({ totalCount: this.lines.length, reusable: true })
       if (!this.viewingHistory && this.tailDisclosure !== null && this.tailDisclosure.count > 0) ListItem() {
         RewoundTailRow({
-          count: this.tailDisclosure!.count,
+          count: this.tailDisclosure?.count ?? 0,
           enabledState: !this.revisions.branchLoading && this.revisions.editState === 'idle',
           rowId: 'chat.branch.tail_disclosure',
           onOpen: () => {
@@ -3381,7 +3381,8 @@ export struct Conversation {
               this.branchPickerGroup = undefined;
               this.branchPickerOpen = true;
             } else {
-              void this.revisions.openTailBranch(this.tailDisclosure!.branch_ids[0]);
+              const firstBranchId = this.tailDisclosure?.branch_ids?.[0];
+              if (firstBranchId) void this.revisions.openTailBranch(firstBranchId);
             }
           }
         })
@@ -3391,7 +3392,7 @@ export struct Conversation {
         else ChatSendStatus({phase:this.model.sendFeedbackPhase(),reduced:this.environment.reduceMotion})
       }
           if (!this.viewingHistory && this.sessionIssue && !this.issueEchoId) ListItem() {
-            AgentEventLine({ event: this.sessionIssue!, identity: this.model.target() + this.sessionIssue!.label })
+            AgentEventLine({ event: this.sessionIssue!, identity: this.model.target() + (this.sessionIssue?.label ?? '') })
           }.padding({ left: Tokens.page, right: Tokens.page }).id('chat.turn.issue')
         }.cachedCount(6).contentEndOffset(this.transcriptEndInset()).width('100%').height('100%').id('chat.transcript')
           .onAreaChange((_old: Area, area: Area) => this.transcriptViewportChanged(Number(area.height)))

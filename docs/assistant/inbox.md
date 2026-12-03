@@ -1170,13 +1170,14 @@ Who it serves: everyone using the Inbox on the Assistant side; it adds no settin
 
 The same rules on the web (`web/src/lib/inbox-groups.ts`) and iOS / iPad (`Persona/Views/Inbox/InboxGroups.swift`); Android follows in #2576. The retired native Mac app kept its earlier list behavior ([mac.md](../archive/apple/mac.md)).
 
-- **Groups**: Needs you, FYI and Collapsed group by source (default) or by time, switched in the section bar's grouping menu ("Section bar") and kept on this device
+- **Groups**: Needs you, FYI and Collapsed group by source (default), by channel (web) or by time, switched in the section bar's grouping menu ("Section bar") and kept on this device
   (web `localStorage` `inbox.grouping`, Apple `@StoredValue("inbox.grouping")`). Done always groups by when it was done. Working is never grouped.
   A section that would have one group shows no group titles. Waiting Agents get their own group first in Needs you ("Agents waiting on you"); they are counted but can't be picked.
 - **Time groups** are calendar days in local time, not 24-hour windows: Just now (within the hour, Done only, so a slip is easy to find and undo), Today, Yesterday,
   each of the 2 to 6 days before by its date (the last week, not the calendar week), 7+ days ago (7 to 29 days) and 1+ month ago (30 days or more, or no time).
   A moment in the future counts as today. Open items use their last activity (`updated_at`), Done items `done_at`; newest group first.
 - **Source groups** follow the filter chips' order: Lark, each mail account, each connector (by its account), then sources the chips don't name in the order they first show up.
+- **Channel groups** (web, #21259; "Channels and scopes"): By channel is offered once an item names its connector's channel and keeps the source groups' order. Inside a source there is one group per channel id, its items without a channel stay in the source's own group as By source draws it, and these groups go by their newest item. A group is titled by the channel's name (its id without one); when two groups of a section share a title, the source's name follows it ("Release room · Example chat"). A By channel kept on this device draws as By source while no item names a channel.
 - **Filter chips (web)**: sources (Lark, which also holds lark-cli's items; each mail account; each other connector), then kinds: @me (mentions, plus document and Moments mentions), Direct, Group, Bot (a bot's own chat, no longer under Group), Doc comments, Mail, Agent.
 - **Module availability and stored sources (#17399)**: an existing Lark source entry or Lark mention in empty-state copy is hidden only when the hub offers neither the Lark extension capability nor `module.lark`, **and** `stored_sources.lark` is false. If either is present, the current entry and wording stay; a missing or `null` `stored_sources` is unknown and keeps today's behavior. The same rule applies independently to mail through `module.mail` and `stored_sources.mail`. Android keeps its record-derived source options rather than gaining an always-visible chip. Stored items remain listed and readable whatever the hub offers. Generic @Me / Direct / Group filters are unchanged because they match item kinds across sources, not Lark alone. Shared cases: `spec/fixtures/inbox-sources/presence.json`; wire compatibility: `docs/protocol/protocol.md` ("Inbox API").
 - **Folding**: every group folds to its title and count; folds are kept on this device per manager, section and group (web `inbox.folds`, Apple `@StoredValue("inbox.folds")`).
@@ -1212,6 +1213,56 @@ The same rules on the web (`web/src/lib/inbox-groups.ts`) and iOS / iPad (`Perso
 - DEBUG (iOS): `-showInboxSection action|working|fyi|done|all` (the section bar on that choice; without it `-showInboxDone` and `-showInboxJump` choose Done and `-showInboxPickGroups` All, and `-showInboxPickedDone` shows Done after marking), `-showInboxPicked <n>`, `-showInboxPickedDone YES`, `-showInboxDone YES` (Done and its newest group open), `-showInboxPickGroups YES`, `-showInboxDue YES` / `-showInboxMerge YES` / `-showInboxTodo YES` (the first two rows picked and the due sheet open / merged / added to to-dos for today, #6480; `MOCK_INBOX_TODO=1|time` puts a to-do suggestion on the mock's design-review mail),
   `-showInboxJump <group>` (Done jumped to that group, `week` or `month`, its first page loaded). Mock hub: `MOCK_INBOX_HISTORY=busy` (36 done a day for two months), `MOCK_INBOX_DAYS=none`.
 - Tests: web `lib/inbox-groups.test.ts`, `views/inbox/Inbox.groups.test.tsx`, `views/inbox/Inbox.select.test.tsx`; Apple `InboxGroupsTests`, `InboxBulkTests`, `InboxFilteredEmptyTests`, and for the section bar `InboxBarFixtureTests` (the three shared files), `InboxBarTests` and `InboxSectionBarUITests`.
+
+## Channels and scopes
+
+Two opt-in extension points for setups where one connector fronts several conversations and several Agents each handle
+some of them. Who it serves: people on the Agents side and advanced setups. With no extension using them the Inbox has no
+new control and its list is the same bytes as before.
+
+- **Channel**: a connector's thing may say which of its conversations it came from, `channel: {id, kind, name?}`
+  (`docs/protocol/connector-protocol.md`, "Hub calls the program"). `id` is stable within the connector (1 to 128 bytes),
+  `kind` one of `direct`, `group`, `topic`, `mail`, `webhook`, `schedule`, `repo`, `doc`, `other` (a kind the hub does
+  not know is kept as `other`) and `name` what people read (at most 80 characters). The item keeps it on its connector
+  block and lists it as `connector.channel`; the newest move's wins, and a move without one clears it. A channel that
+  does not hold is left out and the thing is still taken. Two connectors may use the same id: a channel is its item's
+  `source` and the id together.
+- **By channel** is a grouping the apps may offer beside By source and By time ("Grouping and selection"): one group per
+  `source` and `connector.channel.id`, titled by the channel's name (its id without one). Items without a channel stay in
+  their source's group as By source draws them.
+- **Scopes**: an extension contributes `inbox_scopes` (`docs/extensions/extensions.md`, "Inbox scopes") and offers named
+  sets of channels, such as what one Agent handles. `GET /api/v1/inbox/scopes` lists them (`{scopes: [{id, name, provider,
+  provider_id, session?}], unavailable?: [{provider_id, provider}]}`; `id` is opaque, `provider` the contribution's name,
+  `provider_id` what tells two providers of one name apart, `session` the Agent session a scope stands for), and
+  `GET /api/v1/inbox?scope=<id>` answers the list narrowed to the scope, with `scope: {id, name, channels}` beside it.
+  No scopes, or an older hub's 404, means no switcher.
+- **The filter is the server's** (`server/internal/assistant/inbox_scope.go`). The provider says which channels a scope
+  covers, `{source, id?}` each; without an id it is every item of that source. It is never handed an item. An item
+  matches through its own channel or a whole-source entry, so built-in sources match only the second way.
+- **Failure is explicit** (principle 7). A scope nobody offers any more is `404 not_found`: the apps go back to
+  everything and read the scopes again. A provider that is off, restarting or slower than 2 seconds is
+  `503 scope_unavailable` with no list: the apps keep the rows they show and offer Retry and everything. Neither is ever
+  answered as an empty or an unfiltered list. A provider that fails is named under `unavailable` in `/inbox/scopes` and the others still list, so the apps keep a
+  picked scope of its rather than take it for gone; only the scoped list's 404 says a scope is gone.
+- **Kept briefly**: the scopes and each asked scope's channels are kept 15 seconds, so a list polled every few seconds
+  asks the provider once in that time. A failure is not kept.
+- **What is not scoped**: `?since` (a scoped list is always whole and carries no cursor), Done's history and day counts,
+  folders, bulk actions and the sidebar's count. With several managers the scopes are the default manager's (or the one
+  the request names) and a scope's id is that manager's own, so with several the apps name the manager on both requests.
+  A request that names none is merged as the list always is: a manager that does not know the scope is left out. A
+  manager from before scopes ignores `?scope` and answers the whole list without `scope`: the apps take that as "cannot
+  scope" and show everything. Waiting-Agent rows are the apps' own, not list items: under a scope with a `session` they
+  show that session's and no others. `triage` in a scoped answer is the whole Inbox's.
+- Tests: `server/internal/assistant/inbox_scope_test.go`, `server/internal/extmgr/inbox_scopes_test.go`,
+  `server/internal/connectorwire/inbox_channel_test.go`.
+- **Web** (#21259, `web/src/lib/inbox-scopes.ts`, `web/src/views/inbox/InboxScopes.tsx`; `docs/web/web.md` "Pages"): the
+  switcher sits beside the Inbox title and By channel in the grouping menu, each only when there is something to show. The
+  page keeps the shared list and draws the rows whose ids the scoped answer lists, so nothing that reads the list changes;
+  with several managers it names the current one on both requests. It drops a pick only on a 404 (`not_found`, or the
+  hub's `no_manager`) or an answer without `scope`, never because `/inbox/scopes` leaves it out or answers 404 / 405, and
+  keeps the rows shown on any other failure; until the first answer is in it narrows nothing and holds bulk actions. A scope with a `session` shows that Agent session's waiting rows; any other scope shows none.
+  Tests: `web/src/lib/inbox-scopes.test.ts`, `web/src/views/inbox/InboxList.scopes.test.tsx`; mock `MOCK_INBOX_SCOPES`
+  (`scripts/mock/inbox_scopes_mock.py`).
 
 ## Group titles (2026-11-18, #10422)
 
