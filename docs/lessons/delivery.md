@@ -162,3 +162,8 @@ a rune limit can exceed that limit in CJK text, and an ellipsis can add bytes ev
 Stopped-turn recovery must keep the same byte limits as report admission even when it writes runtime state
 directly. Reserve the bytes of a deployment annotation before clipping its prose, then append the complete
 commit annotation; clipping the combined result can silently remove the observed SHA.
+
+A deployment wait reason is also a persisted observer binding. After byte clipping, reparse it and check that
+the authorized environment, repository and commit still round-trip. Reserve a complete wait-and-commit
+annotation when prose loses that binding; if the cut creates a partial repository token, retain only the
+authorized annotation. Display summaries and generic blocker reasons do not replace the typed observer.

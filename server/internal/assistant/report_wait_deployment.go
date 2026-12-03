@@ -102,5 +102,6 @@ func reportedTaskDeploymentWait(t Todo, text string, now time.Time) *parkDeploym
 			return nil // A different full commit makes the declaration ambiguous.
 		}
 	}
-	return &parkDeployment{Environment: "local_hub", Repository: "nwverse/persona", Commit: commit}
+	// Recheck the complete declaration with the resolved SHA before clipping its prose.
+	return reportedDeploymentWait(text + " [local_hub nwverse/persona contains commit " + commit + "]")
 }

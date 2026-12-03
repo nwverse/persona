@@ -310,8 +310,9 @@ func TestProgressThenDatedCloseoutKeepsOriginalInstant(t *testing.T) {
 }
 
 func TestRecoveredWaitReasonUsesByteLimitAndKeepsDeploymentSHA(t *testing.T) {
-	for _, deployment := range []bool{false, true} {
-		t.Run(map[bool]string{false: "date", true: "deployment"}[deployment], func(t *testing.T) {
+	for _, scenario := range []string{"date", "deployment", "late deployment intent"} {
+		deployment := scenario != "date"
+		t.Run(scenario, func(t *testing.T) {
 			s, f, task, c, now := runtimeWaitFixture(t)
 			stopped := now.Add(-time.Minute)
 			deadline := stopped.Add(10 * time.Minute)
@@ -332,6 +333,9 @@ func TestRecoveredWaitReasonUsesByteLimitAndKeepsDeploymentSHA(t *testing.T) {
 			waiting := "Wait until " + deadline.Format(time.RFC3339) + " " + strings.Repeat("\U00020000", 160)
 			if deployment {
 				waiting = "Wait for deployment batch 20300101T120000-123456 " + padding + ", PR head " + commit[:10]
+				if scenario == "late deployment intent" {
+					waiting = padding + " Wait for deployment batch 20300101T120000-123456, PR head " + commit[:10]
+				}
 				s.todos.mu.Lock()
 				s.todos.todos[task.ID].PRStatus = &TodoPRStatus{URL: "https://github.com/nwverse/persona/pull/42", State: "open", HeadOID: commit, CheckedAt: now}
 				s.todos.mu.Unlock()
@@ -355,7 +359,7 @@ func TestRecoveredWaitReasonUsesByteLimitAndKeepsDeploymentSHA(t *testing.T) {
 				t.Fatalf("recovered wait violates admission: %v", err)
 			}
 			if deployment {
-				suffix := " [local_hub nwverse/persona contains commit " + commit + "]"
+				suffix := commit + "]"
 				if !strings.HasSuffix(w.Reason, suffix) || w.Target.Ref != commit || runtimeDeploymentWait(w) == nil {
 					t.Fatalf("deployment SHA or observer lost: %+v", w)
 				}
