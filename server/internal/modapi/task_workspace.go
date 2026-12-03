@@ -20,9 +20,11 @@ type WorkspaceDirectionID = wireids.ConversationID
 type WorkspaceRepositoryID = assistantwire.TodoRepositoryID
 
 // WorkspaceBoardQuery selects the matching tasks and the board's child presentation.
+// The repository filter matches the union of Repository and Repositories.
 type WorkspaceBoardQuery struct {
 	Direction           WorkspaceDirectionID
 	Repository          WorkspaceRepositoryID
+	Repositories        []WorkspaceRepositoryID
 	StaleAfter          time.Duration
 	IncludeOpenChildren bool
 }
