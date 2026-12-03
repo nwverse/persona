@@ -1590,7 +1590,9 @@ With Automatic translation enabled, content not in the target language (Simplifi
   **Original and Translation** draws the reply with an empty link `[](persona-tr:<id>)` at each block's end and the theme `personaBilingual`, whose paragraphs (list items' and quotes' too), headings and table cells draw
   that block's translation under them (`ReplyTranslationSlotView`: `Theme.Reply.translationSize` em, `Theme.Reply.secondaryInk`, no rule beside it), a quiet bar (`ReplyTranslationPlaceholder`) while it is still to come;
   **Translation Only** draws the reply's Markdown with each block's words replaced, growing as a streamed reply does. A long answer drawn in parts (`AnswerParts`) is cut where the original is.
-  Copy on the long press copies what shows (`ReplyTranslations.copied`). Mock: `MOCK_REPLY_TRANSLATE=1|stall|old` (`scripts/mock/reply_translation_mock.py`); DEBUG `-showReplyTranslation bilingual|translation`
+  Copy on the long press copies what shows (`ReplyTranslations.copied`); Select Text selects what shows (#21598): the text view over the lifted reply lays out the translated Markdown,
+  or the original with each block's translation on its own lines under it (`ReplyTranslationText.selectableBilingual`: in the translation's size and ink, where the block's words start, a quote's in its card,
+  the room of one still to come; a table cell's after `<br>` in the table's copied Markdown), so its lines go on the chat's; a long answer's lifted copy shows the translation too. Mock: `MOCK_REPLY_TRANSLATE=1|stall|old` (`scripts/mock/reply_translation_mock.py`); DEBUG `-showReplyTranslation bilingual|translation`
   translates a reply in another language as its footer appears. Unit tests `ReplyTranslationTests`, UI tests `ReplyTranslationUITests`.
 - Screenshots / tests: `mock_hub.py` mail 504 is English; the Design review (f2) chat has English messages; `/api/v1/translate` returns "【译】原文" ("[Translated] original text");
   UI tests `TranslationTests`; DEBUG `-openTranslationSettings YES` opens Settings.

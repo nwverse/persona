@@ -20,12 +20,13 @@ final class ReplyTranslationUITests: XCTestCase {
     }
 
     /// The Agents chat whose last reply is the English one, as it loads (`showing`: words of it that show then). No
-    /// draft kept from an earlier run: Select Text's test pastes into the box.
+    /// draft kept from an earlier run: Select Text's test pastes into the box. Shown first as Original and Translation:
+    /// a test that picks Translation Only from the menu makes it the default, which the simulator keeps.
     @MainActor private func open(_ extra: [String] = [], showing: String = "Set up the release checklist") {
         app = XCUIApplication()
         let pair = "persona://pair?url=" + hub.addingPercentEncoding(withAllowedCharacters: .alphanumerics)! + "&token=mock"
         app.launchArguments = ["-pairURL", pair, "-tab", "dev", "-openSession", "macbook/a1f3c2d4-0000-4000-8000-000000020662",
-                               "-openChatsFresh", "YES", "-openDraftsFresh", "YES"] + extra
+                               "-openChatsFresh", "YES", "-openDraftsFresh", "YES", "-translate.replyMode", "bilingual"] + extra
         app.launchPinned()
         XCTAssertTrue(words(showing).waitForExistence(timeout: 20), "the reply did not show:\n\(app.debugDescription)")
     }
@@ -102,7 +103,8 @@ final class ReplyTranslationUITests: XCTestCase {
 extension ReplyTranslationUITests {
     /// Select Text on a reply whose translation shows: the words selected are those that show. Original and
     /// Translation: the original and each block's translation, every line of the text view over them on the lifted
-    /// reply's (`-showLiftLines`); Translation Only: the translated words, none of the original's. Copy copies them.
+    /// reply's (`-showLiftLines`); Translation Only: the translated words, none of the original's. A double tap on the
+    /// translated item picks a word of it; Copy copies what was picked, and all of it.
     @MainActor func testSelectTextSelectsTheWordsThatShow() throws {
         continueAfterFailure = ProcessInfo.processInfo.environment["PERSONA_KEEP_GOING"] == "1"
         for mode in ["bilingual", "translation"] {
@@ -123,14 +125,28 @@ extension ReplyTranslationUITests {
                 XCTAssertFalse(all.contains("Set up the release checklist") || all.contains("Check that"), "\(mode): the original's words: \(all)")
             }
             linesAreTheReplys(mode)
+            // A word of the item's translation, where it shows: its paragraph is the text view's element at its words.
+            let item = "确认分支上所有测试都通过。"
+            let line = try XCTUnwrap(page.textViews.matching(NSPredicate(format: "label CONTAINS %@", item)).allElementsBoundByIndex.first,
+                                     "\(mode): no \(item) in the text view:\n\(page.debugDescription)").frame
+            app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: line.maxX - 40, dy: line.midY)).doubleTap()
+            XCTAssertTrue(menuItem("拷贝").waitForExistence(timeout: 3), "\(mode): no edit menu after a double tap:\n\(app.debugDescription)")
+            sleep(1)
+            shot("word-\(mode)")
             menuItem("拷贝").tap()
             XCTAssertTrue(page.waitForNonExistence(timeout: 3), "\(mode): 拷贝 did not put the reply back")
+            let word = pasted()
+            XCTAssertTrue(!word.isEmpty && item.contains(word), "\(mode): the double tap picked \(word), not a word of \(item)")
+            // All of it, after the word in the box.
+            let again = selectAll(at: "确认分支上", mode, shot: false)
+            menuItem("拷贝").tap()
+            XCTAssertTrue(again.waitForNonExistence(timeout: 3), "\(mode): 拷贝 did not put the reply back")
             let copied = pasted()
             if mode == "bilingual" {
-                XCTAssertTrue(copied.hasPrefix("Set up the release checklist\n设置发布检查清单\n"), "\(mode): copied \(copied)")
+                XCTAssertTrue(copied.contains("Set up the release checklist\n设置发布检查清单\n"), "\(mode): copied \(copied)")
                 XCTAssertTrue(copied.contains("| Step<br>步骤 | Owner<br>负责人 |"), "\(mode): the table: \(copied)")
             } else {
-                XCTAssertTrue(copied.hasPrefix("设置发布检查清单"), "\(mode): copied \(copied)")
+                XCTAssertTrue(copied.contains("设置发布检查清单\n"), "\(mode): copied \(copied)")
                 XCTAssertFalse(copied.contains("Set up the release checklist"), "\(mode): copied \(copied)")
             }
         }
@@ -138,7 +154,7 @@ extension ReplyTranslationUITests {
 
     /// Long-presses the reply on the words starting with `words` (in the part of them on screen, clear of the bars: a
     /// press under the top bar goes to its Back), then Select Text: all of the reply selected where it is.
-    @MainActor private func selectAll(at words: String, _ mode: String) -> XCUIElement {
+    @MainActor private func selectAll(at words: String, _ mode: String, shot shoots: Bool = true) -> XCUIElement {
         let text = self.words(words)
         XCTAssertTrue(text.waitForExistence(timeout: 10), "\(mode): no \(words):\n\(app.debugDescription)")
         sleep(2) // the chat settles at its newest
@@ -156,7 +172,7 @@ extension ReplyTranslationUITests {
         XCTAssertTrue(page.waitForExistence(timeout: 5), "\(mode): 选择文本 did not select in place:\n\(app.debugDescription)")
         XCTAssertTrue(menuItem("拷贝").waitForExistence(timeout: 3), "\(mode): no edit menu over the words")
         sleep(1)
-        shot("select-\(mode)")
+        if shoots { shot("select-\(mode)") }
         return page
     }
 
@@ -184,11 +200,12 @@ extension ReplyTranslationUITests {
         let lift = lines(parts["lift"]), select = lines(parts["select"]), edge = Double(parts["edge"] ?? "") ?? 0
         XCTAssertFalse(lift.isEmpty, "\(mode): no lines in the lifted reply: \(now)")
         XCTAssertEqual(lift.count, select.count, "\(mode): the text view has \(select.count) lines over the reply's \(lift.count):\n lift \(lift)\n select \(select)")
-        for (n, (a, b)) in zip(lift, select).enumerated() {
-            let end = edge > 0 ? min(a[3], edge) : a[3]
-            let off = [abs(a[1] - b[1]), abs(a[2] - b[2]), min(abs(end - b[3]), abs(end - b[4]))].max()!
-            XCTAssertTrue(off <= 0.5 && abs(a[0] - b[0]) <= 1, "\(mode): line \(n + 1) is \(a) in the reply, \(b) in the text view")
+        let off = zip(lift, select).enumerated().compactMap { n, pair -> String? in
+            let (a, b) = pair, end = edge > 0 ? min(a[3], edge) : a[3]
+            let most = [abs(a[1] - b[1]), abs(a[2] - b[2]), min(abs(end - b[3]), abs(end - b[4]))].max()!
+            return most <= 0.5 && abs(a[0] - b[0]) <= 1 ? nil : "line \(n + 1): \(a) in the reply, \(b) in the text view"
         }
+        XCTAssertTrue(off.isEmpty, "\(mode): the text view's lines are off the reply's:\n" + off.joined(separator: "\n"))
     }
 
     /// What the app put on the pasteboard, pasted into the box from its edit menu (the runner reading the app's copy
