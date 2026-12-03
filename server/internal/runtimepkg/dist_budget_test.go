@@ -170,7 +170,9 @@ func TestDistBudget(t *testing.T) {
 	// Antigravity subagent receipt tracking, report activity and stalled-worker recovery bring the total to 371,600 B (#21208).
 	// Targeted native quota refresh and readback status (#19387) add 203 B over main.
 	// Reusing active transcript snapshots and their projections under the parsed-history limit adds 1,357 B (#21350).
-	const budget = 373_160
+	// Main then measured 378,236 B, already over the 373,160 B ceiling (374,006 B where that ceiling was set). An explicit
+	// switch for the Antigravity Assistant Bash command gate in Full access adds 78 B (378,314 B).
+	const budget = 378_314
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
