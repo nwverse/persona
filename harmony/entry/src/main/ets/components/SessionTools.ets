@@ -30,6 +30,7 @@ import { readerLink } from '../platform/ReaderLink';
 import { relativeActivityDate } from '../core/PhoneDate';
 import { gitMarkBadgeLabel, summarizeUnifiedDiff } from '../core/WorkPresentation';
 import { FileInfoSheet } from './FileInfoSheet';
+import { RichFileContentView } from './RichFileContentView';
 
 const TRANSFER_LIMIT: number = 32 * 1024 * 1024;
 
@@ -1049,7 +1050,7 @@ export struct SessionTools {
               .responseRegion({ x: -3, y: 0, width: Tokens.controlBar, height: '100%' })
               .accessibilityText(tr('clear')).onClick(() => { this.fileQuery=''; this.fileSearchField.stopEditing(); }).id('session.files.query.clear')
           }
-        }.constraintSize({minHeight:Math.max(34,20*Math.min(this.env.fontScale,Tokens.interfaceScaleFor(15))+9)})
+        }.height(Math.max(40, 20 * Math.min(this.env.fontScale, Tokens.interfaceScaleFor(15)) + 12))
           .layoutWeight(1).backgroundColor(Colors.tertiaryFill).borderRadius(Tokens.radiusPanel)
         else Blank().layoutWeight(1)
         if (!this.isCompactPane) {
@@ -1272,21 +1273,24 @@ export struct SessionTools {
       if (this.workspace.fileError) Text(trError(this.workspace.fileError)).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact)).fontColor(Colors.danger)
       if (this.transferError) Text(this.transferError).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact)).fontColor(Colors.danger)
       if (this.workspace.fileReadBusy) LoadingProgress().layoutWeight(1).width(Tokens.touch).height(Tokens.touch)
-      else if (this.workspace.selectedFileIsText) {
-        Scroll() {
-          Text(this.workspace.selectedFileText).fontFamily('monospace').fontSize(Tokens.typeSize('codeBlock', this.isCompact)).minFontScale(Tokens.typeMinScale('codeBlock')).maxFontScale(Tokens.typeMaxScale('inlineCode')).lineHeight(Tokens.typeLineHeightVp('codeBlock', this.env.fontScale, this.isCompact)).fontColor(Colors.ink).copyOption(CopyOptions.LocalDevice)
-            .width('100%').textAlign(TextAlign.Start).padding(14)
-        }.layoutWeight(1).width('100%').align(Alignment.TopStart)
-          .backgroundColor(Colors.codeCanvas).borderRadius(Tokens.radiusCard).clip(true)
-          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.cardRim(), radius: Tokens.radiusCard })
-          .shadow(PhoneStyle.cardElevation(this.env.dark))
-        if (this.workspace.fileHasMore) Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('load_more')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('load_more', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('load_more')).bindTips(tr('load_more')).onClick(() => { Haptics.tap(); this.workspace.loadMoreText(); })
-        if (this.workspace.fileTruncated && !this.workspace.fileHasMore) Text(tr('session_tools_truncated')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
-      } else {
-        Column({ space: Tokens.gap }) {
-          Text(tr('session_tools_binary_file')).fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
-          Text(this.workspace.selectedFileMime).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary)
-        }.layoutWeight(1).justifyContent(FlexAlign.Center)
+      else {
+        RichFileContentView({
+          fileName: this.workspace.selectedFileName || this.workspace.selectedFile.split('/').pop() || 'file',
+          filePath: this.workspace.selectedFile,
+          mime: this.workspace.selectedFileMime,
+          text: this.workspace.selectedFileText,
+          isText: this.workspace.selectedFileIsText,
+          bytes: this.workspace.selectedFileBytes,
+          loadingBytes: this.workspace.selectedFileBytesBusy,
+          hasMoreText: this.workspace.fileHasMore,
+          truncatedText: this.workspace.fileTruncated,
+          fetchResource: (path: string): Promise<Uint8Array | undefined> => this.workspace.fetchFileBytesForPath(path),
+          onLoadMoreText: (): void => {
+            Haptics.tap();
+            this.workspace.loadMoreText();
+          },
+          onOpenLink: (address: string): void => this.onOpenLink(address)
+        })
       }
     }.padding(Tokens.page).width('100%').height('100%')
   }

@@ -66,8 +66,14 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	if err != nil {
 		return err
 	}
-	params["developerInstructions"] = prompts.RenderCodexInstructions(codexMemoryPrompt(c.memDir),
-		joinInstructionRemainderAndPolicy(remainder, c.p.model.SupervisionInstructions))
+	memoryPrompt := ""
+	if c.p.origin != originInbox && n.assistantOrigin(id) != originInbox {
+		memoryPrompt = codexMemoryPrompt(c.memDir)
+	}
+	if dev := prompts.RenderCodexInstructions(memoryPrompt,
+		joinInstructionRemainderAndPolicy(remainder, c.p.model.SupervisionInstructions)); dev != "" {
+		params["developerInstructions"] = dev
+	}
 	var res struct {
 		Model          string          `json:"model"`
 		ServiceTier    json.RawMessage `json:"serviceTier"`

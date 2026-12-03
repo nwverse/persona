@@ -233,7 +233,9 @@ export struct QuickCommandSheet {
     }
     if (entry.actionId === 'open_saved_prompts') {
       this.searchFieldController.stopEditing();
-      this.savedPromptsOpen = true;
+      Motion.run(this.getUIContext(), Motion.sharedElement(this.env.reduceMotion), () => {
+        this.savedPromptsOpen = true;
+      });
       return;
     }
     this.onSelectEntry(entry);
@@ -329,18 +331,25 @@ export struct QuickCommandSheet {
 
   build() {
     if (this.savedPromptsOpen) {
-      SavedPromptsSheet({
-        model: this.model,
-        leadingMark: 'navigationBack',
-        canInsertToChat: this.model.isChat(),
-        onInsertPrompt: () => {
-          this.savedPromptsOpen = false;
-          this.onClose();
-        },
-        onClose: () => {
-          this.savedPromptsOpen = false;
-        }
-      })
+      Column() {
+        SavedPromptsSheet({
+          model: this.model,
+          leadingMark: 'navigationBack',
+          canInsertToChat: this.model.isChat(),
+          onInsertPrompt: () => {
+            this.savedPromptsOpen = false;
+            this.onClose();
+          },
+          onClose: () => {
+            Motion.run(this.getUIContext(), Motion.sharedElement(this.env.reduceMotion), () => {
+              this.savedPromptsOpen = false;
+            });
+          }
+        })
+      }
+      .width('100%')
+      .height('100%')
+      .geometryTransition(Motion.geometryId('quick.saved_prompts', 'surface', this.env.reduceMotion))
     } else {
       Column({ space: Tokens.spaceM }) {
       PersonaSheetHeader({
@@ -457,6 +466,7 @@ export struct QuickCommandSheet {
     .width('100%')
     .height('100%')
     .backgroundColor(Colors.sheetBackground)
+    .geometryTransition(Motion.geometryId('quick.saved_prompts', 'surface', this.env.reduceMotion))
     .id('quick.palette.sheet')
     }
   }
