@@ -113,7 +113,7 @@
     <string name="spacepro_settings_replace_hub_title">确认使用新收到的配对链接替换当前已连接的 hub？</string>
     <string name="spacepro_settings_replace_hub_confirm">替换 hub</string>
     <string name="spacepro_settings_replace_hub_cancel">保留当前连接</string>
-    <string name="spacepro_settings_hooks_desc">从 PICO OS 6 系统 Intent、系统扫码和空间窗口打开 Persona 页面的入口。体验演示会用示例数据替换当前画面。</string>
+    <string name="spacepro_settings_hooks_desc">从 PICO OS 6 系统 Intent、系统扫码和空间窗口打开 Persona 页面的入口。打开演示会断开 hub，并清除尚未发送的消息和照片；之后可以重新连接。</string>
     <string name="spacepro_settings_hooks_launch_qr">打开 PICO 系统扫码入口</string>
     <string name="spacepro_settings_hooks_voice_orb">打开空间语音小球窗体</string>
     <string name="spacepro_settings_hooks_contract_title">入口功能（Intent 动作与 App Functions）</string>
@@ -136,6 +136,7 @@
     <string name="spacepro_remote_screen_send">发送</string>
     <string name="spacepro_remote_screen_hub_too_old">请更新 hub 后再从头显输入</string>
     <string name="spacepro_remote_screen_type_not_ready">仍在连接。文字已保留，屏幕显示后再发送。</string>
+    <string name="spacepro_remote_screen_keys_not_ready">仍在连接。屏幕显示后再试一次。</string>
     <string name="spacepro_remote_screen_phase_connecting">正在连接…</string>
     <string name="spacepro_remote_screen_phase_signin">请在屏幕上登录</string>
     <string name="spacepro_remote_screen_phase_live">实时</string>

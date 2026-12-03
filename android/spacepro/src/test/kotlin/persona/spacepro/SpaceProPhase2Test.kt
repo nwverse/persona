@@ -42,7 +42,6 @@ import persona.spacepro.photo.PhotoMessage
 import persona.spacepro.photo.PhotoSizingPolicy
 import persona.spacepro.photo.PhotoState
 import persona.spacepro.photo.SendGate
-import persona.spacepro.remote.ScreenKeyForwarding
 import persona.spacepro.remote.ScreenKeysyms
 import persona.spacepro.remote.ScreenPageEvent
 import persona.spacepro.remote.ScreenPageEvents
@@ -556,6 +555,37 @@ class SpaceProPhase2Test {
     }
 
     @Test
+    fun aQuickPromptKeepsTheRestoredDraftsRetryId() = runTest {
+        val controller = SpatialAppController(backgroundScope)
+        val transport = FakeTransport()
+        controllerWithReadyPhoto(controller, transport, FakeComposer { remotePath })
+        controller.sendMessage(photoSession, "look")
+        runCurrent()
+        transport.next.complete(MessageTransportResult.NoReceipt)
+        runCurrent()
+
+        // A quick prompt that gets through in between must neither take nor clear the draft's saved id.
+        transport.next = CompletableDeferred()
+        assertEquals(
+            SpatialAppController.SubmitResult.Sent,
+            controller.submitMessage(photoSession, "what's new?", withComposer = false),
+        )
+        runCurrent()
+        transport.next.complete(MessageTransportResult.Accepted)
+        runCurrent()
+
+        transport.next = CompletableDeferred()
+        controller.sendMessage(photoSession, "look")
+        runCurrent()
+        val (first, prompt, resend) = transport.requests
+        assertEquals(first.text, resend.text)
+        assertEquals(first.clientMessageId, resend.clientMessageId)
+        assertNotEquals(first.clientMessageId, prompt.clientMessageId)
+        transport.next.complete(MessageTransportResult.Accepted)
+        runCurrent()
+    }
+
+    @Test
     fun aPhotoStillUploadingHoldsTheMessage() = runTest {
         val controller = SpatialAppController(backgroundScope)
         val transport = FakeTransport()
@@ -757,10 +787,27 @@ class SpaceProPhase2Test {
         runCurrent()
         val photo = controller.state.value.pendingPhotos.getValue(photoSession).single()
         assertEquals(PhotoState.Ready(remotePath), photo.state)
+        // Just written: the camera may still be writing for a capture that outlived the process.
         controller.sweepPhotoCaptures(dir)
+        assertTrue(leftover.exists())
+        controller.sweepPhotoCaptures(dir, sweptBefore = Long.MAX_VALUE)
         assertEquals(listOf(File(photo.localPath).name), dir.list()!!.toList())
         assertFalse(leftover.exists())
         assertFalse(staleUpload.exists())
+        dir.deleteRecursively()
+    }
+
+    @Test
+    fun aPhotoNoTileWaitsForSaysItWasLost() = runTest {
+        val dir = File("build/photo-test/orphan").apply { deleteRecursively(); mkdirs() }
+        val controller = SpatialAppController(backgroundScope)
+        controller.installLiveTransportsForTest(photoHub, FakeTransport(), FakeComposer { remotePath })
+        // As after Android ended the app while the camera was open: the photo comes back for a tile no longer there.
+        val orphan = File(dir, "camera-photo-gone.jpg").apply { writeText("raw") }
+        controller.onPhotoCaptured(photoSession, "photo-gone", orphan)
+        assertFalse(orphan.exists())
+        assertNull(controller.state.value.pendingPhotos[photoSession])
+        assertEquals(PhotoFailure.CaptureFailed, controller.state.value.photoNotice)
         dir.deleteRecursively()
     }
 
@@ -1076,17 +1123,6 @@ class SpaceProPhase2Test {
 
     private fun org.w3c.dom.Element.childText(tag: String): String? =
         (0 until childNodes.length).map { childNodes.item(it) }.firstOrNull { it.nodeName == tag }?.textContent?.trim()
-
-    @Test
-    fun remoteScreenForwardsOnlyTypingKeys() {
-        assertTrue(ScreenKeyForwarding.forwards(viewOnly = false, pageFocused = false, systemKey = false, gamepadButton = false))
-        // Back, volume and media keys, and controller buttons, stay with the system.
-        assertFalse(ScreenKeyForwarding.forwards(viewOnly = false, pageFocused = false, systemKey = true, gamepadButton = false))
-        assertFalse(ScreenKeyForwarding.forwards(viewOnly = false, pageFocused = false, systemKey = false, gamepadButton = true))
-        // View only never types, and a focused page already gets its keys directly.
-        assertFalse(ScreenKeyForwarding.forwards(viewOnly = true, pageFocused = false, systemKey = false, gamepadButton = false))
-        assertFalse(ScreenKeyForwarding.forwards(viewOnly = false, pageFocused = true, systemKey = false, gamepadButton = false))
-    }
 
     @Test
     fun appFunctionUnknownIdIsRejected() {

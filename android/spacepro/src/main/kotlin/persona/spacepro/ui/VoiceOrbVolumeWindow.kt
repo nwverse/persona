@@ -3,11 +3,13 @@ package persona.spacepro.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
@@ -72,7 +74,9 @@ fun VoiceOrbVolumeWindow(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
         ) {
-            VoiceOrb3D(orb = state.voiceOrb)
+            // Weighted, so the Column measures the title, status and buttons first and the stage takes what is left:
+            // a long status line shrinks the orb instead of squashing Listen/Stop or the quick prompts.
+            VoiceOrb3D(orb = state.voiceOrb, modifier = Modifier.weight(1f, fill = false))
 
             Text(
                 text = stringResource(R.string.spacepro_voice_orb_title),
@@ -161,7 +165,8 @@ private fun VoiceOrb3D(orb: VoiceOrbState, modifier: Modifier = Modifier) {
     val description = stringResource(R.string.spacepro_voice_orb_title)
     SpatialView(
         modifier = modifier
-            .size(SpatialTokens.OrbStage)
+            .sizeIn(maxWidth = SpatialTokens.OrbStage, maxHeight = SpatialTokens.OrbStage)
+            .aspectRatio(1f, matchHeightConstraintsFirst = true)
             .requiredDepth(SpatialTokens.OrbStage)
             .semantics { contentDescription = description },
         update = { _, _ -> if (!sceneFailed) scene.apply(visual) },

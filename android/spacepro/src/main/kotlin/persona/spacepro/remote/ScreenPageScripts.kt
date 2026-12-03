@@ -46,6 +46,29 @@ object ScreenPageScripts {
         else -> KeysResult.NotReady
     }
 
+    /** The note the Type bar shows after keys did not reach the page. */
+    enum class KeysNote {
+        /** "Update the hub": the page lacks the methods. */
+        HubTooOld,
+
+        /** Typed text did not go: it stays in the field to send again. */
+        TextKept,
+
+        /** A chord did not go: there is no text to keep, only something to try again. */
+        TryAgain,
+    }
+
+    /** The note for a [sendKeys] ([typedText]) or [pressKey] result; none once the keys went. */
+    fun keysNote(result: KeysResult, typedText: Boolean): KeysNote? = when (result) {
+        KeysResult.Sent -> null
+        KeysResult.Missing -> KeysNote.HubTooOld
+        KeysResult.NotReady -> if (typedText) KeysNote.TextKept else KeysNote.TryAgain
+    }
+
+    /** A "still connecting" note is stale once the page says it is live; "update the hub" still holds. */
+    fun keysNoteAfterPhase(note: KeysNote?, phase: ScreenPhase): KeysNote? =
+        if (phase == ScreenPhase.Live && note != KeysNote.HubTooOld) null else note
+
     private fun probed(method: String, args: String): String =
         "window.personaScreen" +
             "?(window.personaScreen.$method?(window.personaScreen.$method($args),\"$OK\"):\"$MISSING\")" +

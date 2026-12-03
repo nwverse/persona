@@ -113,7 +113,7 @@
     <string name="spacepro_settings_replace_hub_title">受信したペアリングリンクで現在のハブ接続を置き換えますか？</string>
     <string name="spacepro_settings_replace_hub_confirm">ハブを置き換える</string>
     <string name="spacepro_settings_replace_hub_cancel">現在の接続を維持</string>
-    <string name="spacepro_settings_hooks_desc">PICO OS 6 のインテント、システムQRスキャナー、空間ウィンドウから Persona の画面を開く入口です。デモを試すと、表示中の内容がサンプルデータに置き換わります。</string>
+    <string name="spacepro_settings_hooks_desc">PICO OS 6 のインテント、システムQRスキャナー、空間ウィンドウから Persona の画面を開く入口です。デモを開くとハブとの接続が切れ、未送信のメッセージと写真は消去されます。後で接続し直せます。</string>
     <string name="spacepro_settings_hooks_launch_qr">PICOシステムQRを開く</string>
     <string name="spacepro_settings_hooks_voice_orb">空間ボイスオーブを開く</string>
     <string name="spacepro_settings_hooks_contract_title">エントリー機能（インテント操作と App Functions）</string>
@@ -136,6 +136,7 @@
     <string name="spacepro_remote_screen_send">送信</string>
     <string name="spacepro_remote_screen_hub_too_old">ヘッドセットから入力するにはハブを更新してください</string>
     <string name="spacepro_remote_screen_type_not_ready">まだ接続中です。入力した文字は残っています。画面が表示されたらもう一度送信してください。</string>
+    <string name="spacepro_remote_screen_keys_not_ready">まだ接続中です。画面が表示されたらもう一度お試しください。</string>
     <string name="spacepro_remote_screen_phase_connecting">接続中…</string>
     <string name="spacepro_remote_screen_phase_signin">画面でサインインしてください</string>
     <string name="spacepro_remote_screen_phase_live">ライブ</string>

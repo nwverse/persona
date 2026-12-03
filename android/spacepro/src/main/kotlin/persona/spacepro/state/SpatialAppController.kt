@@ -705,9 +705,11 @@ class SpatialAppController(
         val photoPaths = sentPhotos.mapNotNull { (it.state as? PhotoState.Ready)?.remotePath }
         val text = if (photoPaths.isEmpty()) words else PhotoMessage.compose(words, photoPaths, photoOnlyWords)
 
-        // Reuse the same opId/clientMessageId when retrying an identical restored draft after NoReceipt.
+        // Reuse the same opId/clientMessageId when retrying an identical restored draft after NoReceipt. Only the
+        // composer's own sends read or write the saved id: a voice or quick prompt neither reuses nor overwrites it,
+        // so resending the restored draft after one still goes out under its original id.
         val clientMsgId = synchronized(terminalGridsLock) {
-            val saved = retryOpIds[sessionKey]
+            val saved = if (withComposer) retryOpIds[sessionKey] else null
             if (saved != null && saved.first == text) {
                 saved.second
             } else {
@@ -764,7 +766,7 @@ class SpatialAppController(
             }
             when (result) {
                 MessageTransportResult.Accepted, MessageTransportResult.Kept -> {
-                    synchronized(terminalGridsLock) { retryOpIds.remove(sessionKey) }
+                    forgetRetryOpId(sessionKey, withComposer)
                     sentPhotos.forEach { deleteLocalPhoto(it) }
                     _state.update { current ->
                         val updated = current.optimisticMessages[sessionKey].orEmpty().map {
@@ -775,7 +777,7 @@ class SpatialAppController(
                     loadSessionItems(sessionKey)
                 }
                 MessageTransportResult.Held -> {
-                    synchronized(terminalGridsLock) { retryOpIds.remove(sessionKey) }
+                    forgetRetryOpId(sessionKey, withComposer)
                     sentPhotos.forEach { deleteLocalPhoto(it) }
                     _state.update { current ->
                         val updated = current.optimisticMessages[sessionKey].orEmpty().map {
@@ -787,18 +789,22 @@ class SpatialAppController(
                 }
                 MessageTransportResult.NoReceipt, MessageTransportResult.NotSent -> {
                     // Preserve retryOpIds on both NoReceipt and offline NotSent so retries stay idempotent.
-                    synchronized(terminalGridsLock) { retryOpIds[sessionKey] = text to clientMsgId }
+                    if (withComposer) synchronized(terminalGridsLock) { retryOpIds[sessionKey] = text to clientMsgId }
                     val code = if (result == MessageTransportResult.NoReceipt) "no_receipt" else "not_sent"
                     restoreUnsent(sessionKey, clientMsgId, code, words, sentPhotos)
                 }
                 else -> {
-                    synchronized(terminalGridsLock) { retryOpIds.remove(sessionKey) }
+                    forgetRetryOpId(sessionKey, withComposer)
                     val reason = (result as? MessageTransportResult.HubError)?.error
                     restoreUnsent(sessionKey, clientMsgId, reason, words, sentPhotos)
                 }
             }
         }
         return SubmitResult.Sent
+    }
+
+    private fun forgetRetryOpId(sessionKey: SessionKey, withComposer: Boolean) {
+        if (withComposer) synchronized(terminalGridsLock) { val _ = retryOpIds.remove(sessionKey) }
     }
 
     /**
@@ -872,7 +878,10 @@ class SpatialAppController(
         // The camera worked (for example after a Retry that allowed it): an earlier camera notice is no longer true.
         _state.update { it.copy(photoNotice = null) }
         if (!reducePhotos(sessionKey, PhotoEvent.Captured(photoId, file.absolutePath))) {
+            // No tile waits for this photo any more, typically because Android ended Persona while the camera was
+            // open. It cannot be matched to a message, so say so instead of dropping it silently.
             deleteFile(file)
+            _state.update { it.copy(photoNotice = PhotoFailure.CaptureFailed) }
             return
         }
         val hubScope = activeHubScope
@@ -992,14 +1001,20 @@ class SpatialAppController(
 
     /**
      * Clears what earlier runs left in the capture [directory] (a process killed mid-send, a cancelled staging), keeping
-     * the files a photo in the composer, or one being sent, still points at.
+     * the files a photo in the composer, or one being sent, still points at. Files written since [sweptBefore] stay too:
+     * the camera may still be writing one for a capture that outlived the app's process.
      */
-    internal fun sweepPhotoCaptures(directory: File) {
+    internal fun sweepPhotoCaptures(
+        directory: File,
+        sweptBefore: Long = System.currentTimeMillis() - CAPTURE_SWEEP_GRACE_MILLIS,
+    ) {
         val current = _state.value
         val kept = (current.pendingPhotos.values.flatten() + current.sendingPhotos.values.flatten())
             .mapNotNull { photo -> photo.localPath.takeIf { it.isNotBlank() }?.let { File(it).absoluteFile } }
             .toSet()
-        directory.listFiles()?.filter { it.isFile && it.absoluteFile !in kept }?.forEach(::deleteFile)
+        directory.listFiles()
+            ?.filter { it.isFile && it.absoluteFile !in kept && it.lastModified() < sweptBefore }
+            ?.forEach(::deleteFile)
     }
 
     private fun deleteFile(file: File) {
@@ -1643,6 +1658,8 @@ class SpatialAppController(
         private const val MAX_TERMINAL_DIM = 1000
         /** How long a photo upload waits for the connection to catch up after the camera (the phone waits as long). */
         private const val UPLOAD_READY_WAIT_MILLIS = 15_000L
+        /** How old a capture file must be before the start-up sweep may delete it. */
+        private const val CAPTURE_SWEEP_GRACE_MILLIS = 10 * 60 * 1000L
         val shared: SpatialAppController = SpatialAppController()
     }
 }

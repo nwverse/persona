@@ -10,7 +10,6 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.background
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,9 +33,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
@@ -52,7 +48,6 @@ import kotlinx.coroutines.withContext
 import persona.spacepro.R
 import persona.spacepro.remote.HubScreenPage
 import persona.spacepro.remote.HubTlsPin
-import persona.spacepro.remote.ScreenKeyForwarding
 import persona.spacepro.remote.ScreenKeysyms
 import persona.spacepro.remote.ScreenPageEvent
 import persona.spacepro.remote.ScreenPageEvents
@@ -95,7 +90,12 @@ fun RemoteScreenWindow(
     val page = remember { ScreenPageHandle() }
     var typing by remember { mutableStateOf(false) }
     var typed by remember { mutableStateOf("") }
-    var keysNote by remember { mutableStateOf<ScreenPageScripts.KeysResult?>(null) }
+    var keysNote by remember { mutableStateOf<ScreenPageScripts.KeysNote?>(null) }
+    // A "still connecting" note goes once the page reports it is live.
+    val screenPhase = target?.phase
+    LaunchedEffect(screenPhase) {
+        if (screenPhase != null) keysNote = ScreenPageScripts.keysNoteAfterPhase(keysNote, screenPhase)
+    }
     // The Type bar and chord buttons reach a live page only while the user has taken control.
     val canType = target != null && !target.demoMode && !target.viewOnly
     val keysReachPage = target != null && target.phase.takesKeys
@@ -105,7 +105,7 @@ fun RemoteScreenWindow(
             page.evaluate(ScreenPageScripts.sendKeys(ScreenKeysyms.ofText(text, enter = true))) { result ->
                 val outcome = ScreenPageScripts.keysResult(result)
                 // Only keys the page took clear the field; anything else keeps the text to send again.
-                keysNote = outcome.takeIf { it != ScreenPageScripts.KeysResult.Sent }
+                keysNote = ScreenPageScripts.keysNote(outcome, typedText = true)
                 if (outcome == ScreenPageScripts.KeysResult.Sent) typed = ""
             }
         }
@@ -117,7 +117,7 @@ fun RemoteScreenWindow(
             intArrayOf(ScreenKeysyms.shortcutModifier(target?.os))
         }
         page.evaluate(ScreenPageScripts.pressKey(keysym, modifiers)) { result ->
-            keysNote = ScreenPageScripts.keysResult(result).takeIf { it != ScreenPageScripts.KeysResult.Sent }
+            keysNote = ScreenPageScripts.keysNote(ScreenPageScripts.keysResult(result), typedText = false)
         }
     }
 
@@ -154,7 +154,11 @@ fun RemoteScreenWindow(
                         }
                         if (canType) {
                             Button(
-                                onClick = { typing = !typing },
+                                onClick = {
+                                    typing = !typing
+                                    // Closing the Type bar hands the keyboard back to the page.
+                                    if (!typing) page.refocus()
+                                },
                                 size = ButtonDefaults.Regular,
                                 modifier = Modifier.spatialHitTarget(),
                                 leadingIcon = { SpatialLeadingIcon(R.drawable.ic_spacepro_keyboard) },
@@ -352,7 +356,7 @@ private fun phaseWordsRes(phase: ScreenPhase): Int? = when (phase) {
 @Composable
 private fun RemoteScreenTypeBar(
     typed: String,
-    keysNote: ScreenPageScripts.KeysResult?,
+    keysNote: ScreenPageScripts.KeysNote?,
     keysReachPage: Boolean,
     onTypedChange: (String) -> Unit,
     onSend: () -> Unit,
@@ -402,8 +406,11 @@ private fun RemoteScreenTypeBar(
             if (keysNote != null) {
                 Text(
                     text = stringResource(
-                        if (keysNote == ScreenPageScripts.KeysResult.Missing) R.string.spacepro_remote_screen_hub_too_old
-                        else R.string.spacepro_remote_screen_type_not_ready,
+                        when (keysNote) {
+                            ScreenPageScripts.KeysNote.HubTooOld -> R.string.spacepro_remote_screen_hub_too_old
+                            ScreenPageScripts.KeysNote.TextKept -> R.string.spacepro_remote_screen_type_not_ready
+                            ScreenPageScripts.KeysNote.TryAgain -> R.string.spacepro_remote_screen_keys_not_ready
+                        },
                     ),
                     style = spatialMetaStyle(),
                     color = SpatialAccents.AttentionAmber,
@@ -426,30 +433,28 @@ private fun ChordButton(label: Int, enabled: Boolean, onClick: () -> Unit) {
 /**
  * The live page's WebView, for the Type bar and chord buttons, and the control state last applied to it. Main thread
  * only (Compose and the bridge's posted events).
+ *
+ * A hardware keyboard types into the page because the WebView itself holds focus while the person has control:
+ * [applyControl] focuses it when control is taken and again after every new load (a new window, Reconnect), and
+ * [refocus] gives focus back when the Type bar closes. Nothing forwards keys from Compose.
  */
 private class ScreenPageHandle {
     var webView: WebView? = null
         private set
     private var control: Boolean? = null
 
-    /** Keys whose press Compose handed to the page, so their release goes there too and no key sticks down. */
-    val forwardedKeys: MutableSet<Int> = mutableSetOf()
-
     fun attach(view: WebView) {
         webView = view
         control = null
-        forwardedKeys.clear()
     }
 
-    /** A new page load starts with control off: the next [applyControl] must apply it again. */
+    /** A new page load starts with control off: the next [applyControl] must apply it again, focus included. */
     fun reloaded() {
         control = null
-        forwardedKeys.clear()
     }
 
     fun detach(view: WebView) {
         if (webView === view) webView = null
-        forwardedKeys.clear()
     }
 
     /** Taking control focuses the page so a hardware keyboard types there; View only lets go of the keys. */
@@ -460,9 +465,16 @@ private class ScreenPageHandle {
             view.evaluateJavascript(ScreenPageScripts.focus(), null)
             view.requestFocus()
         } else {
-            forwardedKeys.clear()
             view.clearFocus()
         }
+    }
+
+    /** Gives the keyboard back to the page after something else in the window took focus, while control is on. */
+    fun refocus() {
+        val view = webView ?: return
+        if (control != true) return
+        view.evaluateJavascript(ScreenPageScripts.focus(), null)
+        view.requestFocus()
     }
 
     fun evaluate(script: String, onResult: (String?) -> Unit) {
@@ -507,41 +519,7 @@ private fun HubRemoteScreenWebView(
     LaunchedEffect(loadKey) { currentOnPhase(ScreenPhase.Unknown) }
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(SpatialTokens.CardRadius))
-            // A key typed while Compose holds focus (the window just opened, a title bar button was used) still reaches
-            // the page: its press moves focus into the WebView, and from then on keys go there directly, never twice.
-            // System keys and controller buttons are never taken: Back and volume keep working.
-            .onPreviewKeyEvent { event ->
-                val webView = page.webView ?: return@onPreviewKeyEvent false
-                val native = event.nativeKeyEvent
-                when (event.type) {
-                    KeyEventType.KeyDown -> if (
-                        ScreenKeyForwarding.forwards(
-                            viewOnly = viewOnly,
-                            pageFocused = webView.isFocused,
-                            systemKey = native.isSystem,
-                            gamepadButton = android.view.KeyEvent.isGamepadButton(native.keyCode),
-                        )
-                    ) {
-                        page.forwardedKeys += native.keyCode
-                        webView.requestFocus()
-                        webView.dispatchKeyEvent(native)
-                        true
-                    } else {
-                        false
-                    }
-
-                    KeyEventType.KeyUp -> if (page.forwardedKeys.remove(native.keyCode)) {
-                        webView.dispatchKeyEvent(native)
-                        true
-                    } else {
-                        false
-                    }
-
-                    else -> false
-                }
-            }
-            .focusable(),
+            .clip(RoundedCornerShape(SpatialTokens.CardRadius)),
     ) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),

@@ -21,7 +21,7 @@
     <uses-feature
         android:name="android.hardware.camera.autofocus"
         android:required="false" />
-    <!-- The QR scanner library declares camera.any as required; a headset without one must still install the app. -->
+    <!-- Defensive: no dependency asks for camera.any today, but the app must stay installable on a headset without one. -->
     <uses-feature
         android:name="android.hardware.camera.any"
         android:required="false" />
