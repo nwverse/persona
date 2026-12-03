@@ -151,7 +151,10 @@ type Task struct {
 	// no tool sets or widens it, and a change of the prompt or of where it runs drops it.
 	StartGrant *StartGrant `json:"start_grant,omitempty"`
 	// CreatedBy is "assistant" for tasks Persona set up from a conversation.
-	CreatedBy string    `json:"created_by,omitempty"`
+	CreatedBy string `json:"created_by,omitempty"`
+	// Internal marks tasks created by non-owner internal conversations (Inbox AI twin or background
+	// supervisor), so they do not qualify as owner-subscribed reminders under the default push gate.
+	Internal  bool      `json:"internal,omitempty"`
 	CreatedAt time.Time `json:"created_at,omitempty"`
 	// Set by the hub. DisabledAt is when Enabled last became false (or when a routine was created disabled). Zero on a
 	// routine saved before this transition was recorded: briefings say the disable time was not recorded, never LastRun.
@@ -495,6 +498,8 @@ type schedule struct {
 	waitTold map[string]string
 	// rounds: by machine NUL conversation, the rounds the hub is sending there (schedule_grant.go noteRound); in memory only.
 	rounds map[string][]schedRound
+	// endedRounds: when the last scheduled round ended per machine NUL conversation (in memory only).
+	endedRounds map[string]time.Time
 	// clean: by conversation, the scheduled task whose clean round it is (schedule_grant.go noteCleanRound).
 	clean map[string]string
 	// deletedBy: by deleted task, the conversation whose cancel_followup / delete_routine deleted it, and when
@@ -1012,7 +1017,7 @@ func (s *Service) toolScheduleFollowup(ctx context.Context, machine, sessionID s
 	}
 	space, _ := s.selfSpace(ctx, sessionID) // not listed: the assistant's own, as before the health space
 	t := Task{ID: "fu_" + randomHex(4), Title: strings.TrimSpace(a.Title), Prompt: prompt, Repeat: repeatOnce, At: at.UTC(), Enabled: true,
-		MachineID: machine, Space: space, Delivery: delivery, CreatedBy: "assistant", CreatedAt: now.UTC(), WakeOn: wakeOn}
+		MachineID: machine, Space: space, Delivery: delivery, CreatedBy: "assistant", Internal: s.isInternalScheduleCaller(ctx, machine, sessionID), CreatedAt: now.UTC(), WakeOn: wakeOn}
 	var end time.Time
 	var hasUntil, clearUntil bool
 	if every > 0 || rule.spec != nil {
@@ -1886,7 +1891,7 @@ func (s *Service) toolScheduleRoutine(ctx context.Context, machine, self string,
 		}
 	} else {
 		newID = "rt_" + randomHex(4)
-		base := Task{ID: newID, Repeat: repeatDaily, Enabled: true, Space: space, CreatedBy: "assistant", CreatedAt: now.UTC()}
+		base := Task{ID: newID, Repeat: repeatDaily, Enabled: true, Space: space, CreatedBy: "assistant", Internal: s.isInternalScheduleCaller(ctx, machine, self), CreatedAt: now.UTC()}
 		if pageTarget != nil {
 			base.PageID = pageTarget.ID
 		}
@@ -3287,21 +3292,25 @@ func (s *Service) tellWaitingSkip(ctx context.Context, t Task, m Device) {
 	skipTitle := i18n.T(l, "assistant-schedule.waiting_skipped", i18n.Args{"name": name})
 	skipBody := i18n.T(l, "assistant-schedule.waiting_skipped_body")
 	notifID := "ntf_" + randomHex(8)
-	s.push(withCard(ctx, cardScheduleSkipped), Notification{ID: notifID, Subtitle: m.Name, DeviceID: m.ID, SessionID: t.RunSessionID,
+	res, err := s.pushResult(withCard(ctx, cardScheduleSkipped), Notification{ID: notifID, Subtitle: m.Name, DeviceID: m.ID, SessionID: t.RunSessionID,
 		Title: skipTitle, Body: skipBody})
-	s.recordNotification(ctx, notificationEntry{
-		id:        notifID,
-		kind:      assistantwire.NotificationKindRoutinePush,
-		source:    cardScheduleSkipped,
-		title:     skipTitle,
-		body:      skipBody,
-		machineID: m.ID,
-		sessionID: t.RunSessionID,
-		taskID:    t.ID,
-		taskTitle: name,
-		runStatus: assistantwire.NotificationRunStatusSkipped,
-		space:     t.Space,
-	})
+	if err == nil {
+		s.recordNotification(ctx, notificationEntry{
+			id:         notifID,
+			kind:       assistantwire.NotificationKindRoutinePush,
+			source:     cardScheduleSkipped,
+			title:      skipTitle,
+			body:       skipBody,
+			machineID:  m.ID,
+			sessionID:  t.RunSessionID,
+			taskID:     t.ID,
+			taskTitle:  name,
+			runStatus:  assistantwire.NotificationRunStatusSkipped,
+			space:      t.Space,
+			held:       res.Held,
+			heldReason: res.Reason,
+		})
+	}
 }
 
 // waitKey names the wait session is in: the cards it waits on (their ids), else when it entered the state it is in.
