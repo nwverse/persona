@@ -9,7 +9,7 @@ import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { createAgyRuntime } from '../lib/runtime.js'
 import {
   REMOTE_DISPLAY_NAME, REMOTE_LAUNCHER, REMOTE_PREFIX, REMOTE_RUNTIME,
-  helpFlags, probeRemoteAgent, remoteAcpArgs, remoteInstanceOptions, remoteProject,
+  defaultAgyBin, helpFlags, probeRemoteAgent, remoteAcpArgs, remoteInstanceOptions, remoteProject,
 } from '../lib/remote-agent.js'
 
 const FAKE_POLICY = fileURLToPath(new URL('./fake-acp-policy.mjs', import.meta.url))
@@ -107,14 +107,28 @@ test('remoteAcpArgs and remoteProject', () => {
   assert.throws(() => remoteAcpArgs({ project: 'p1', projectFlag: false }), /no --project/)
   assert.deepEqual(remoteAcpArgs({ project: '', projectFlag: false }), ['acp', '--remote-agent'])
   assert.equal(remoteProject(undefined), '')
+  assert.throws(() => remoteProject(true), /--remote-project needs a value/, 'a bare --remote-project parses as true')
   assert.throws(() => remoteProject('--dangerously-skip-permissions'), /Unsupported Antigravity remote project/)
   assert.throws(() => remoteProject('a;rm -rf /'), /Unsupported Antigravity remote project/)
 })
 
-test('remoteInstanceOptions defaults to its own runtime and never takes the shared agy id', () => {
-  assert.deepEqual(remoteInstanceOptions(), {
+test('remoteInstanceOptions defaults to its own runtime, launcher, prefix and config directory', () => {
+  const env = { home: '/home/u', env: {} }
+  assert.deepEqual(remoteInstanceOptions({}, env), {
     remoteAgent: true, runtime: REMOTE_RUNTIME, launcher: REMOTE_LAUNCHER, displayName: REMOTE_DISPLAY_NAME, prefix: REMOTE_PREFIX,
+    agyDir: '/home/u/.gemini/antigravity-cli-remote',
   })
+  assert.equal(remoteInstanceOptions({ agyDir: '/srv/agy-remote' }, env).agyDir, '/srv/agy-remote')
+  assert.throws(() => remoteInstanceOptions({ launcher: 'agy' }, env), /own launcher/)
+  for (const prefix of ['agy-', 'agy-x-', 'agy', 'a']) {
+    assert.throws(() => remoteInstanceOptions({ prefix }, env), /own session prefix/, prefix)
+  }
+  assert.throws(() => remoteInstanceOptions({ agyDir: '/home/u/.gemini/antigravity-cli/' }, env), /own agy config directory/)
+  assert.throws(() => remoteInstanceOptions({ agyDir: '/srv/shared' }, { home: '/home/u', env: { ANTIGRAVITY_CLI_CONFIG_DIR: '/srv/shared' } }),
+    /own agy config directory/, 'the directory the local companion takes from its environment')
+  assert.throws(() => createAgyRuntime({ remoteAgent: true, runtime: 'agy-remote', launcher: 'agy' }), /own launcher and session prefix/)
+  assert.throws(() => createAgyRuntime({ remoteAgent: true, runtime: 'agy-remote', prefix: 'agy-' }), /own launcher and session prefix/)
+  assert.equal(defaultAgyBin('/home/u'), '/home/u/.local/bin/agy')
   assert.ok(!REMOTE_PREFIX.startsWith('agy-'), 'remote session ids must not look like local agy- ids')
   assert.equal(remoteInstanceOptions({ runtime: 'agy-remote-2', prefix: ' r2- ' }).prefix, 'r2-')
   assert.throws(() => remoteInstanceOptions({ runtime: 'agy' }), /own runtime id/)
@@ -133,8 +147,8 @@ test('a remote-agent instance declares remote_agent and drops the local-only cap
   const bin = fakeAgy(home, HELP_WITH_REMOTE, argsLog, recordPath)
   const node = await startFakeNode(t, { features: ['assistant_pids', 'remote_agent', 'memory_tools'] })
   const runtime = createAgyRuntime({
-    home, agyDir, agyBin: bin, personadBin: bin, socketPath: node.path, log: () => {},
-    ...remoteInstanceOptions(), agyArgs: remoteAcpArgs({ project: 'p1' }),
+    home, agyBin: bin, personadBin: bin, socketPath: node.path, log: () => {},
+    ...remoteInstanceOptions({ agyDir }, { home, env: {} }), agyArgs: remoteAcpArgs({ project: 'p1' }),
   })
   t.after(async () => {
     await runtime.stop()
@@ -184,8 +198,8 @@ test('a remote-agent instance does not connect to a node without remote_agent', 
   const node = await startFakeNode(t, { features: ['assistant_pids'] })
   const logs = []
   const runtime = createAgyRuntime({
-    home, agyDir: join(home, 'agy'), agyBin: join(home, 'none'), socketPath: node.path, log: (m) => logs.push(String(m)),
-    ...remoteInstanceOptions(),
+    home, agyBin: join(home, 'none'), socketPath: node.path, log: (m) => logs.push(String(m)),
+    ...remoteInstanceOptions({ agyDir: join(home, 'agy') }, { home, env: {} }),
   })
   t.after(async () => {
     await runtime.stop()
@@ -194,11 +208,12 @@ test('a remote-agent instance does not connect to a node without remote_agent', 
   runtime.start()
   await node.ready
   await until('the runtime refuses the old node', () => logs.some((m) => m.includes('lacks remote_agent')))
+  await assert.rejects(node.peer.call('session.start', { cwd: home, assistant: true }), 'the runtime hung up: nothing can start')
 })
 
 function runCompanion(t, home, flags) {
   const stderr = []
-  const child = spawn(process.execPath, [COMPANION, ...flags, '--no-media-guard', '--no-update'], {
+  const child = spawn(process.execPath, [COMPANION, '--no-media-guard', '--no-update', ...flags], {
     env: { ...process.env, HOME: home }, stdio: ['ignore', 'pipe', 'pipe'],
   })
   child.stderr.on('data', (c) => stderr.push(String(c)))
@@ -242,6 +257,10 @@ for (const [name, flags, help, message] of [
   ['the shared agy runtime id', ['--remote-agent', '--runtime', 'agy'], HELP_WITH_REMOTE, /own runtime id/],
   ['an invalid remote project', ['--remote-agent', '--remote-project', '--sandbox'], HELP_WITH_REMOTE, /Unsupported Antigravity remote project/],
   ['--remote-project without --remote-agent', ['--remote-project', 'p1'], HELP_WITH_REMOTE, /--remote-project needs --remote-agent/],
+  ['a bare --remote-project', ['--remote-agent', '--remote-project'], HELP_WITH_REMOTE, /--remote-project needs a value/],
+  ['the local session prefix', ['--remote-agent', '--prefix', 'agy-'], HELP_WITH_REMOTE, /own session prefix/],
+  ['the local launcher', ['--remote-agent', '--launcher', 'agy'], HELP_WITH_REMOTE, /own launcher/],
+  ['the local agy config directory', ['--remote-agent', '--agy-dir', '<HOME>/.gemini/antigravity-cli'], HELP_WITH_REMOTE, /own agy config directory/],
 ]) {
   test(`companion.mjs fails closed and never says hello for ${name}`, async (t) => {
     const home = mkdtempSync(join(tmpdir(), 'agy-remote-refuse-'))
@@ -250,7 +269,7 @@ for (const [name, flags, help, message] of [
     writeFileSync(argsLog, '')
     const bin = fakeAgy(home, help, argsLog, join(home, 'rec.jsonl'))
     const node = await startFakeNode(t, { features: ['remote_agent'] })
-    const { stderr, exited } = runCompanion(t, home, [...flags, '--socket', node.path, '--agy-bin', bin, '--agy-dir', join(home, 'agy')])
+    const { stderr, exited } = runCompanion(t, home, ['--agy-dir', join(home, 'agy'), '--socket', node.path, '--agy-bin', bin, ...flags.map((f) => f.replace('<HOME>', home))])
     assert.equal(await exited, 2)
     assert.match(stderr.join(''), message)
     assert.equal(node.hello, undefined, 'nothing registered with the node')

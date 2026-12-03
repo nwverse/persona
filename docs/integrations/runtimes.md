@@ -1087,13 +1087,17 @@ last second bypass the cache because rapid same-size writes can share a filesyst
 computer. The companion supports it as a **separate instance**, never inside the local one:
 `companion.mjs --remote-agent [--remote-project <id or name>]` (code: `integrations/antigravity/lib/remote-agent.js`).
 
-- The instance has its own runtime id, launcher and session prefix (`agy-remote`, `agy-remote`, `agyr-`; `--runtime`,
-  `--launcher` and `--prefix` override them, but never with the shared `agy` id) and declares `remoteAgent: true`.
+- The instance has its own runtime id, launcher, session prefix and agy config directory (`agy-remote`, `agy-remote`,
+  `agyr-`, `~/.gemini/antigravity-cli-remote`, signed in on its own; `--runtime`, `--launcher`, `--prefix` and `--agy-dir`
+  override them, but never with the local companion's `agy` id or launcher, a prefix overlapping `agy-`, or its config
+  directory, since both instances would then list the same conversations under different postures) and declares
+  `remoteAgent: true`.
   `caps.remote_agent` is per connection and the node latches it on every session the connection lists, so one
   connection carries one posture: the remote instance gets the remote posture (no `assistant_environment`, no
   `inbox_policy` or `guest_isolation`, `memory_read` / `memory_write`, writes always confirmed, no always-allow keys)
   while the local `agy` companion keeps its local one. The instance requires the node's `remote_agent` feature.
-- It starts only when the installed agy's ACP server lists `--remote-agent` in `agy acp --help`, and then runs
+- It starts only when the agy it would run (`--agy-bin`, else `~/.local/bin/agy`, the runtime's default) lists
+  `--remote-agent` in `agy acp --help`, and then runs
   `agy acp --remote-agent [--project <p>]`; when the flag is missing or the probe cannot run it exits with status 2
   before it says hello. Up to at least agy 1.5.22 the flag exists only on the interactive top-level command
   (`agy acp` rejects it, and `agy --remote-agent -p` answers "does not support --print yet"), so on those versions the

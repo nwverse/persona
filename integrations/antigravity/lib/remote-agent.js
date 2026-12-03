@@ -9,12 +9,20 @@
 // starts only when probeRemoteAgent proves the installed agy's ACP server lists the flag, and fails closed otherwise.
 // docs/integrations/runtimes.md "Antigravity remote agents".
 import { spawn } from "node:child_process";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 
 export const REMOTE_RUNTIME = "agy-remote";
 export const REMOTE_LAUNCHER = "agy-remote";
 export const REMOTE_DISPLAY_NAME = "Antigravity Remote";
 export const REMOTE_PREFIX = "agyr-";
 export const REMOTE_FLAG = "--remote-agent";
+// What the local companion owns: its runtime id, launcher and session prefix, and the agy config directory it lists.
+const LOCAL_RUNTIME = "agy";
+const LOCAL_LAUNCHER = "agy";
+const LOCAL_PREFIX = "agy-";
+const LOCAL_AGY_DIR = [".gemini", "antigravity-cli"];
+const REMOTE_AGY_DIR = [".gemini", "antigravity-cli-remote"];
 const PROJECT_FLAG = "--project";
 // A project id or name: letters, digits and the separators Google Cloud project ids and display names use; never a flag.
 const PROJECT_RE = /^[A-Za-z0-9][A-Za-z0-9 _.:-]{0,127}$/;
@@ -61,6 +69,7 @@ export async function probeRemoteAgent(opts = {}) {
 
 /** Normalizes a remote project id or name; "" means the account's default remote project. Throws on anything else. */
 export function remoteProject(value) {
+  if (value !== undefined && typeof value !== "string") throw new Error("--remote-project needs a value");
   const project = typeof value === "string" ? value.trim() : "";
   if (project && !PROJECT_RE.test(project)) throw new Error("Unsupported Antigravity remote project");
   return project;
@@ -73,17 +82,40 @@ export function remoteAcpArgs({ project = "", projectFlag = true } = {}) {
   return ["acp", REMOTE_FLAG, ...(p ? [PROJECT_FLAG, p] : [])];
 }
 
-/** createAgyRuntime options for a remote-agent instance; explicit values (from the command line) win. */
-export function remoteInstanceOptions(explicit = {}) {
+/** The agy binary the runtime starts when none is given (createAgyRuntime's default), so the probe checks that one. */
+export function defaultAgyBin(home = homedir()) {
+  return join(home, ".local", "bin", "agy");
+}
+
+/**
+ * createAgyRuntime options for a remote-agent instance; explicit values (from the command line) win. The node latches
+ * the remote posture by session id on everything the instance lists, so the instance must never share anything the
+ * local companion lists: not its runtime id or launcher, not a session prefix that overlaps `agy-`, and not its agy
+ * config directory (both would list the same conversations, one under each posture). A remote instance therefore keeps
+ * its own config directory, signed in on its own.
+ */
+export function remoteInstanceOptions(explicit = {}, { home = homedir(), env = process.env } = {}) {
   const pick = (v, d) => (typeof v === "string" && v.trim() ? v.trim() : d);
   const runtime = pick(explicit.runtime, REMOTE_RUNTIME);
-  if (runtime === "agy") throw new Error("An Antigravity remote agent needs its own runtime id, never the shared agy one");
+  if (runtime === LOCAL_RUNTIME) throw new Error("An Antigravity remote agent needs its own runtime id, never the shared agy one");
+  const launcher = pick(explicit.launcher, REMOTE_LAUNCHER);
+  if (launcher === LOCAL_LAUNCHER) throw new Error("An Antigravity remote agent needs its own launcher, never the shared agy one");
+  const prefix = pick(explicit.prefix, REMOTE_PREFIX);
+  if (prefix.startsWith(LOCAL_PREFIX) || LOCAL_PREFIX.startsWith(prefix)) {
+    throw new Error("An Antigravity remote agent needs its own session prefix, never one overlapping agy-");
+  }
+  const agyDir = resolve(pick(explicit.agyDir, join(home, ...REMOTE_AGY_DIR)));
+  const localDirs = [join(home, ...LOCAL_AGY_DIR), env.ANTIGRAVITY_CLI_CONFIG_DIR].filter(Boolean).map((d) => resolve(d));
+  if (localDirs.includes(agyDir)) {
+    throw new Error("An Antigravity remote agent needs its own agy config directory, never the local companion's");
+  }
   return {
     remoteAgent: true,
     runtime,
-    launcher: pick(explicit.launcher, REMOTE_LAUNCHER),
+    launcher,
     displayName: pick(explicit.displayName, REMOTE_DISPLAY_NAME),
-    prefix: pick(explicit.prefix, REMOTE_PREFIX),
+    prefix,
+    agyDir,
   };
 }
 
