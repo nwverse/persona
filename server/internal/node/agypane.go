@@ -791,6 +791,28 @@ func agyLightItems(items []proto.Item) []proto.Item {
 	return out
 }
 
+func (h agyHistory) withOutputFullSizes(root *os.Root, items []proto.Item) {
+	if root == nil || len(h.outputs) == 0 {
+		return
+	}
+	for i := range items {
+		it := &items[i]
+		if it.Kind != proto.KindToolResult {
+			continue
+		}
+		step, ok := h.outputs[it.ID]
+		if !ok {
+			continue
+		}
+		path := filepath.Join(".system_generated", "steps", fmt.Sprint(step), "output.txt")
+		if info, err := root.Stat(path); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+			if size := int(info.Size()); size > it.FullSize {
+				it.FullSize = size
+			}
+		}
+	}
+}
+
 func agyIndex(items []proto.Item, seq int) int {
 	return sort.Search(len(items), func(i int) bool { return items[i].Seq >= seq })
 }
@@ -836,6 +858,10 @@ func (h agyHistory) page(p agyPageParams) any {
 }
 
 func (h agyHistory) pageWith(p agyPageParams, id string, tv *toolViewTracker) any {
+	return h.pageWithRoot(nil, p, id, tv)
+}
+
+func (h agyHistory) pageWithRoot(root *os.Root, p agyPageParams, id string, tv *toolViewTracker) any {
 	if p.UserInputs {
 		items := h.items
 		if p.BeforeSeq > 0 {
@@ -865,6 +891,7 @@ func (h agyHistory) pageWith(p agyPageParams, id string, tv *toolViewTracker) an
 			items = items[:end]
 		}
 		light := agyLightItems(items)
+		h.withOutputFullSizes(root, light)
 		tv.attachWithUses(id, light, false, uses)
 		spanFrom := max(0, p.FromSeq-1)
 		spanTo := min(h.seq, p.ThroughSeq)
@@ -881,6 +908,7 @@ func (h agyHistory) pageWith(p agyPageParams, id string, tv *toolViewTracker) an
 	}
 	if p.AfterSeq != nil {
 		page, span, more := h.after(*p.AfterSeq)
+		h.withOutputFullSizes(root, page)
 		tv.attachWithUses(id, page, true, uses)
 		return withSpan(map[string]any{"items": page, "has_more": false, "more_after": more}, span, true)
 	}
@@ -916,6 +944,7 @@ func (h agyHistory) pageWith(p agyPageParams, id string, tv *toolViewTracker) an
 		start = agyIndex(items, items[start].Seq)
 	}
 	items = agyLightItems(items[start:])
+	h.withOutputFullSizes(root, items)
 	tv.attachWithUses(id, items, p.BeforeSeq == 0, uses)
 	if p.FoldWork && p.BeforeSeq == 0 {
 		items = transcript.FoldWorkLatest(items)
@@ -985,6 +1014,7 @@ func (n *Node) agyPaneCall(ctx context.Context, method, id, pane string, raw jso
 		return okResult(nil), nil, true
 	}
 
+	var brainRoot *os.Root
 	h := agyNotice(id)
 	conversation := n.agyConversation(id, pane)
 	if conversation != "" {
@@ -992,6 +1022,7 @@ func (n *Node) agyPaneCall(ctx context.Context, method, id, pane string, raw jso
 		dir := n.agyRootFor(conversation)
 		root, err := agyBrain(dir, conversation)
 		if err == nil {
+			brainRoot = root
 			defer root.Close()
 			h, _, err = n.agyRead(root, filepath.Join(dir, conversation), conversation, nil)
 		}
@@ -1046,7 +1077,7 @@ func (n *Node) agyPaneCall(ctx context.Context, method, id, pane string, raw jso
 	if method == "session.items" && conversation != "" && p.BeforeSeq == 0 && p.AfterSeq == nil && p.ThroughSeq == 0 && !p.UserInputs && len(h.stepHashes) > 0 {
 		n.agyRecordWatchBaseline(id, h.token, agyCopyStepHashes(h.stepHashes, h.seq), false)
 	}
-	return h.pageWith(p, id, &n.toolViews), nil, true
+	return h.pageWithRoot(brainRoot, p, id, &n.toolViews), nil, true
 }
 
 func (n *Node) agyPaneSessionInfo(id, pane string) map[string]any {
@@ -1160,11 +1191,13 @@ func (n *Node) pollAgyPane(w *watch) {
 	h := agyNotice(w.id)
 	conversation := n.agyConversation(w.id, a.pane)
 	var info *agyPaneFiles
+	var brainRoot *os.Root
 	if conversation != "" {
 		h = agyStepsHistory(conversation)
 		dir := n.agyRootFor(conversation)
 		root, err := agyBrain(dir, conversation)
 		if err == nil {
+			brainRoot = root
 			defer root.Close()
 			var previous *agyPaneFiles
 			if a.conversation == conversation {
@@ -1204,6 +1237,7 @@ func (n *Node) pollAgyPane(w *watch) {
 			// push its initial items once so echo-tagged first prompts land immediately.
 			if n.peer != nil {
 				items := agyLightItems(h.items)
+				h.withOutputFullSizes(brainRoot, items)
 				span := transcript.Span{History: h.token, From: 0, To: h.seq}
 				n.toolViews.attachWithUses(w.id, items, true, h.toolUses())
 				err := n.peer.NotifyContext(w.ctx, "session.items", withSpan(map[string]any{"session_id": w.id, "items": nonNil(items)}, span, true))
@@ -1259,6 +1293,7 @@ func (n *Node) pollAgyPane(w *watch) {
 			if n.peer != nil {
 				span := transcript.Span{History: h.token, From: since, To: since}
 				light := agyLightItems(updated)
+				h.withOutputFullSizes(brainRoot, light)
 				n.toolViews.attachWithUses(w.id, light, true, h.toolUses())
 				err := n.peer.NotifyContext(w.ctx, "session.items", withSpan(map[string]any{"session_id": w.id, "items": light}, span, true))
 				if err != nil {
@@ -1269,6 +1304,7 @@ func (n *Node) pollAgyPane(w *watch) {
 	}
 	for since < h.seq {
 		items, span, more := h.after(since)
+		h.withOutputFullSizes(brainRoot, items)
 		if n.agyConversation(w.id, a.pane) != conversation {
 			return
 		}
