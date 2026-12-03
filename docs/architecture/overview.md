@@ -134,6 +134,127 @@ Sources: [`placement_queue.go`](../../server/internal/assistant/placement_queue.
 [execution pools](../assistant/execution-pools.md) and
 [placement and launcher health](../server/launcher-health.md).
 
+### One machine, multiple sessions
+
+A normal resident-node deployment has one node per execution machine and many
+sessions beneath it. A session is a logical execution identity, **not an
+exclusive copy of every machine resource**. Several sessions can share one herdr
+server or runtime connection; terminal sessions have separate panes, while
+headless sessions need no pane. A session keeps its selected engine/native ID
+and working-directory association, but a dedicated worktree, sandbox, OS user
+and credential set are not mandatory for every observed or started session.
+Sources: [`host/host.go`](../../server/internal/host/host.go),
+[`node/node.go`](../../server/internal/node/node.go),
+[`node/runtimes.go`](../../server/internal/node/runtimes.go) and
+[`node/task_workspace.go`](../../server/internal/node/task_workspace.go).
+
+```text
++--------------------------------------------------------------------------+
+| One execution machine: server/internal/node/                              |
+| Many sessions; shared hosts/runtimes, inventory and local resources        |
+|                                                                          |
+| +----------------------+ +----------------------+ +--------------------+ |
+| | Session A            | | Session B            | | Session C          | |
+| | node/hostherdr.go     | | node/hostherdr.go     | | node/runtimehost.go| |
+| | pane -> Claude Code  | | pane -> Codex        | | runtime.sock       | |
+| | native session ID    | | native thread ID     | | runtime session ID | |
+| +----------------------+ +----------------------+ +--------------------+ |
+|              |                     |                       |             |
+| +----------------------------------------------------------------------+ |
+| | Local state: transcript/ + node/task_workspace*.go                    | |
+| | Native history; optional managed worktrees and workspace locks       | |
+| +----------------------------------------------------------------------+ |
++--------------------------------------------------------------------------+
+             | metrics / sessions / usage / scoped reports
+             v
++--------------------------------------------------------------------------+
+| server/internal/assistant/admission.go + placement_queue.go               |
+| resource_queue.go + server/internal/resourcequeue/                        |
+| Manager admission, placement and configured shared-resource leases       |
++--------------------------------------------------------------------------+
+```
+
+In this small diagram, `node/` and `transcript/` are relative to
+`server/internal/`; `task_workspace*.go` denotes that node file family.
+
+**Capacity is already checked, but admission is not a universal node slot
+allocator.** The devices manager supplies resource snapshots; manager admission
+checks load, memory/swap and configured machine, direction and launcher-group
+limits, and atomically claims admission capacity for the applicable starts.
+Working-session/task accounting and reservations are not simply the number of
+open panes. Pool readiness and available slots are derived views. Some pinned
+starts record resource readings without claiming an admission slot. See
+[`assistant/admission.go`](../../server/internal/assistant/admission.go),
+[`assistant/placement_queue.go`](../../server/internal/assistant/placement_queue.go)
+and [launcher health](../server/launcher-health.md).
+
+**Resource coordination has real but specific mechanisms.** Managed task
+workspaces use local operation/physical-workspace locks and usage receipts.
+Configured shared resources have manager-persisted leases, capacity, heartbeat
+and outcome state, with a node adapter that reads an external runner's queue and
+results. Lease expiry does not mean an external job was killed. These mechanisms
+do not establish an automatic placement transaction covering every repository
+cache, build slot, port, simulator and browser. A general resource inventory,
+lock-aware placement and a confirmed-stop zombie reaper are **suggested
+extensions**, not capabilities promised for every session today. Reuse existing
+leases/locks where applicable rather than adding a second queue. Sources:
+[`node/task_workspace_session.go`](../../server/internal/node/task_workspace_session.go),
+[`assistant/resource_queue.go`](../../server/internal/assistant/resource_queue.go),
+[`resourcequeue/types.go`](../../server/internal/resourcequeue/types.go),
+[`resourcequeue/book.go`](../../server/internal/resourcequeue/book.go) and
+[`node/resource_queue.go`](../../server/internal/node/resource_queue.go).
+
+Engine-created subagents remain engine-owned work associated with their parent;
+they may appear as child records, but are not automatically separate Persona
+tasks with independent admission slots. In contrast, Persona task supervisors
+and spawned workers use distinct managed sessions and scoped manager-mediated
+reports/relays. Their coordination follows the manager/hub boundary (including
+same-machine deployments), not an assumed peer-to-peer session channel. This is
+the Persona coordination path, not an OS firewall preventing arbitrary local
+process communication. Sources:
+[`assistant/task_spawn.go`](../../server/internal/assistant/task_spawn.go),
+[`assistant/supervise.go`](../../server/internal/assistant/supervise.go),
+[`assistant/relay_once.go`](../../server/internal/assistant/relay_once.go) and
+[background subagent state](../protocol/agent-states.md).
+
+### Session lifecycle, authority and resource accounting
+
+The existing unified client projection must stay authoritative. It is not the
+proposed seven-value lifecycle enum:
+
+| Concern | Existing implementation and suggested additions |
+| --- | --- |
+| Common state | Manager-owned `Session.view` has five phases: `needs_you`, `error`, `working`, `done`, `idle`. Older `state`/`status` fields retain their documented meanings. Starting is separate startup metadata; stopped/offline and interrupted are not one new `stopped` phase. Background work/waiting is a reason under `working`. Task parking/waiting on an external actor is separate business state, not a universal `waiting_external` session phase. If a lifecycle view using starting/working/needs_you/idle/stopped is needed, map it explicitly without replacing this contract or losing errors, unread results and background reasons. |
+| Owner, task and permissions | Managed task sessions are bound to their task/caller relationship; scoped MCP calls carry session identity and pass owning-service gates. Not every discovered local session belongs to a task. Neither a session ID nor a permission mode proves dedicated OS isolation or uniquely issued model credentials. Extension MCP commands can read their own credential configuration. For mutually untrusted users sharing a machine, separate OS users or containers/VMs and narrowly scoped credentials are a deployment requirement/recommendation, not an isolation guarantee supplied by the current node. |
+| Tokens, time, model and cost | Transcript items can carry model/token usage; runtime-only usage reports are session-scoped inputs. Machine usage is persisted in minute buckets by model, launcher, agent and directory; direct model calls also have purpose-based accounting. These are useful attribution inputs, not a complete per-task monetary billing ledger. A unified session/task cost record should join session/task/turn identity, model, tokens, elapsed execution and price basis, with explicit unknowns and no double counting of engine subagent usage. This complete accounting view is a suggested extension. |
+| Human takeover | Existing terminal sending checks dialogs and local input drafts and can refuse input. Native Claude/Codex takeover paths check live writers before continuing a session. These protections do not prove that merely focusing any herdr pane globally pauses queued automation. An explicit, acknowledged human-control lease that pauses automatic input until release is a suggested extension; reuse current send guards and recheck before resuming. |
+| Finish and cleanup | A turn ending, a task being accepted, an admission claim being released, a process stopping, history retention and workspace deletion are different events. Managed workspaces keep receipts and check live uses/stop evidence; a disconnected runtime or empty inventory alone cannot release a checkout. Preserve uncommitted work and recoverable native history. A uniform finalizer that releases all session resources, applies safe workspace retention and verifies event archival before deletion is suggested, not an existing unconditional done hook. |
+
+Implementation references for the table:
+
+- State: [`assistant/agentview/`](../../server/internal/assistant/agentview/),
+  [`schema/wire/agent-view.schema.json`](../../schema/wire/agent-view.schema.json)
+  and [Agent states](../protocol/agent-states.md).
+- Authority and sandbox boundaries:
+  [`mcpserver/mcpserver.go`](../../server/internal/mcpserver/mcpserver.go),
+  [`node/assistant_mcp.go`](../../server/internal/node/assistant_mcp.go),
+  [`assistant/task_spawn.go`](../../server/internal/assistant/task_spawn.go) and
+  [Agent sandbox](../server/agent-sandbox.md). The existing sandbox protects
+  selected secrets; it is not comprehensive isolation between users or sessions.
+- Usage: [`transcript/item_usage.go`](../../server/internal/transcript/item_usage.go),
+  [`node/runtime_usage.go`](../../server/internal/node/runtime_usage.go),
+  [`proto/usage.go`](../../server/internal/proto/usage.go),
+  [`devices/usage.go`](../../server/internal/devices/usage.go) and
+  [`assistant/model_usage.go`](../../server/internal/assistant/model_usage.go).
+- Takeover: [`node/sendsafe.go`](../../server/internal/node/sendsafe.go),
+  [`node/send.go`](../../server/internal/node/send.go),
+  [`node/claude_takeover.go`](../../server/internal/node/claude_takeover.go) and
+  [`node/codex_takeover.go`](../../server/internal/node/codex_takeover.go).
+- Cleanup: [`assistant/admission.go`](../../server/internal/assistant/admission.go),
+  [`node/task_workspace_launch.go`](../../server/internal/node/task_workspace_launch.go),
+  [`node/task_workspace_delete_guard.go`](../../server/internal/node/task_workspace_delete_guard.go)
+  and [storage/recovery boundaries below](#4-state-and-storage).
+
 The detailed [runtime integration guide](../integrations/runtimes.md) covers
 capabilities, session ownership, local sockets, daemon connections and admission.
 The [launcher guide](../integrations/launchers.md) covers how an Agent program,
