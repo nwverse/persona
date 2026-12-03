@@ -542,14 +542,16 @@ func (s *Service) parkedSession(machine, session string) bool {
 // parkedEntry is park r as a parked_due signal's entry carries it.
 func (s *Service) parkedEntry(ctx context.Context, r *TaskReview) *prompts.SuperviseParked {
 	limit := reparkLimitForPolicy(s.modelLedOrchestration(ctx))
-	left := max(0, 1+limit-max(1, r.Parks))
+	count := max(1, r.Parks)
+	left := max(0, 1+limit-count)
 	if r.WaitReading != nil {
+		count = max(1, r.WaitReading.Count)
 		left = max(0, 2-r.WaitReading.Count)
 		if reminderOnlyPark(r.Evidence) {
 			left = 1 // the existing prompt's remaining-budget hint must not imply refusal
 		}
 	}
-	return &prompts.SuperviseParked{Reason: r.Reason + parkProgressWarning(r), WaitingOn: r.WaitingOn, Count: max(1, r.Parks),
+	return &prompts.SuperviseParked{Fingerprinted: r.WaitReading != nil, ReminderOnly: reminderOnlyPark(r.Evidence), Reason: r.Reason + parkProgressWarning(r), WaitingOn: r.WaitingOn, Count: count,
 		Until: r.Until.In(s.location(ctx)).Format(toolTimeLayout), Left: left}
 }
 
