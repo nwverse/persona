@@ -45,7 +45,7 @@ import { conversationKey, pickedLauncher, pickedModel, usePickedLauncher } from 
 import { splitSkillDraft } from "../../lib/skill-mentions";
 import { openAsk, unlinkAgentFromTodo, waitsForOwner } from "../../lib/todos";
 import { sendDraft, type CommentImagePicker } from "../../lib/drafts";
-import { chatLines, freshWords, isUserInput, openRecap, parseUserText, segments, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../lib/turns";
+import { backgroundSource, chatLines, freshWords, isUserInput, openRecap, parseUserText, segments, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../lib/turns";
 import { foldsBackgroundRounds, relayNeedsAttention } from "../../lib/background-fold";
 import type { BackgroundTask, BranchRef, Interaction, Item, Session, Subagent } from "../../lib/types";
 import { REVIEW_FEATURE, SESSION_REVIEW_FEATURE } from "../../lib/types";
@@ -2133,9 +2133,14 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // (#7341). A message of yours on its way, streaming, or an answer being written is a turn again.
   const backgroundState = backgroundTurn(session, subagents, { streaming, outgoing: outgoing > 0, awaiting });
   const backgroundOnly = backgroundState !== null;
+  // Assistant-injected rounds are background model turns, not runtime background commands. Reuse the
+  // transcript's source contract even while that round streams; a new owner input takes foreground control.
+  const roundInput = segs.findLast((seg) => seg.user)?.user;
+  const backgroundRound = Boolean((assistant || session?.assistant) && outgoing === 0 && !awaiting &&
+    (roundInput?.source?.kind === "supervision" || roundInput?.rawInput?.some((item) => backgroundSource(item))));
   // Also cover runtime background agents/workflows where backgroundTurn returns null while the hub still reports background-only state.
   const backgroundEnded =
-    backgroundOnly ||
+    backgroundRound || backgroundOnly ||
     Boolean(!streaming && outgoing === 0 && !awaiting && session && (session.background_working || session.background_waiting || viewOf(session).reason?.kind === "background"));
   const foregroundWorking = (state === "working" && !backgroundEnded) || awaiting;
   const canStopForeground = !backgroundEnded && sessionCan(session, "interrupt");
