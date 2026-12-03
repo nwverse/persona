@@ -44,9 +44,8 @@ func UpgradeCheck(ctx context.Context, out io.Writer) (bool, error) {
 
 func inspectUpgrade(ctx context.Context, home string, declaration func() (json.RawMessage, error),
 	compatibility func(db.MigrationTrack) db.CompatibilityPolicy) (upgradeVerdict, error) {
-	state := installupgrade.InstallStateAt(home)
-	if status, err := state.Inspect(); err != nil || status.Phase() != installupgrade.NoAttempt() {
-		return blockedRecovery, i18n.Err("upgrade-recovery.check_journal", i18n.Args{"path": state.DiagnosticPath()})
+	if path := unfinishedInstall(filepath.Join(home, "update")); path != "" {
+		return blockedRecovery, i18n.Err("upgrade-recovery.check_journal", i18n.Args{"path": path})
 	}
 	var cfg Config
 	raw, err := managerconf.ReadFile(filepath.Join(home, "hub.json"))

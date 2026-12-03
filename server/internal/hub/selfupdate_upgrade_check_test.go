@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
+	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/update"
@@ -103,6 +104,45 @@ func TestUpgradeCheckUsesExpectedStartupGenerations(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(managerCutover, 1, 2, unknownStart)
+}
+
+func TestUpgradeCheckAndDirectSwitchShareUnfinishedAdoptionFence(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("PERSONA_HOME", home)
+	t.Setenv("PERSONA_DATABASE_URL", "")
+	dir := filepath.Join(home, "update")
+	adoption := update.DevelopmentAdoptionPath(dir)
+	var out bytes.Buffer
+	ok, err := UpgradeCheck(t.Context(), &out)
+	if err != nil || !ok || strings.TrimSpace(out.String()) != directStart.code {
+		t.Fatalf("empty installation check = %q, %t, %v", &out, ok, err)
+	}
+	receipt := update.Pending{ToBuild: 2, InstallComplete: true, Development: &update.DevelopmentCandidate{}}
+	if err := update.Save(adoption, receipt); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(adoption)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	ok, err = UpgradeCheck(t.Context(), &out)
+	if err != nil || ok || !strings.HasPrefix(out.String(), blockedRecovery.code) || !strings.Contains(out.String(), adoption) {
+		t.Fatalf("deploy candidate check = %q, %t, %v", &out, ok, err)
+	}
+	binary := filepath.Join(home, "candidate")
+	for _, err := range []error{
+		AdmitDirectSwitch(t.Context(), binary),
+		admitEdgeSwitch(t.Context(), dir, hubedge.Msg{Kind: hubedge.KindDeploy, Binary: binary}),
+	} {
+		if err == nil || !strings.HasPrefix(err.Error(), blockedRecovery.code) || !strings.Contains(err.Error(), adoption) {
+			t.Fatalf("switch attempted to run a candidate while adoption was unfinished: %v", err)
+		}
+	}
+	after, err := os.ReadFile(adoption)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("admission changed the adoption receipt: %v", err)
+	}
 }
 
 func TestUpgradeCheckLeavesFreshDatabaseEmpty(t *testing.T) {
