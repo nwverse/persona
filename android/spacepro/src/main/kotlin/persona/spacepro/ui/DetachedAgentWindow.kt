@@ -71,7 +71,7 @@ fun DetachedAgentWindow(
             }
         }
 
-        Column(modifier = modifier.fillMaxSize().glassCardSurface(fill = SpatialAccents.WindowGlass, radius = SpatialTokens.WindowRadius)) {
+        Column(modifier = modifier.fillMaxSize().glassCardSurface(SpatialGlass.Window, SpatialTokens.WindowRadius)) {
             TitleBar(
                 title = {
                     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -157,7 +157,7 @@ fun DetachedAgentWindow(
 
             val pendingForSession = state.actionableInteractions.filter { it.sessionKey == session.key }
             Row(
-                modifier = Modifier.weight(1f).fillMaxWidth(),
+                modifier = Modifier.weight(1f).fillMaxWidth().padding(SpatialTokens.CardInset).readingSurface(),
                 horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
             ) {
                 Column(modifier = Modifier.weight(1f).fillMaxHeight()) {

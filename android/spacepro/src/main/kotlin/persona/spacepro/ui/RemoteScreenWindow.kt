@@ -79,7 +79,7 @@ fun RemoteScreenWindow(
         var reloadNonce by remember { mutableIntStateOf(0) }
 
         Column(
-            modifier = modifier.fillMaxSize(),
+            modifier = modifier.fillMaxSize().glassCardSurface(SpatialGlass.Window, SpatialTokens.WindowRadius),
             verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
         ) {
             TitleBar(
@@ -198,7 +198,7 @@ fun RemoteScreenWindow(
                         PinPreflightState.Checking -> Box(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .glassCardSurface(radius = SpatialTokens.CardRadius)
+                                .readingSurface()
                                 .padding(24.dp),
                             contentAlignment = Alignment.Center,
                         ) {
@@ -344,11 +344,7 @@ private fun DemoRemoteScreenCanvas(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .glassCardSurface(
-                fill = SpatialAccents.TerminalSurface,
-                border = SpatialAccents.GlassBorderSubtle,
-                radius = SpatialTokens.WindowRadius,
-            )
+            .readingSurface(fill = SpatialAccents.TerminalSurface, radius = SpatialTokens.WindowRadius)
             .padding(SpatialTokens.CardInset),
         verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
@@ -357,7 +353,7 @@ private fun DemoRemoteScreenCanvas(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .glassCardSurface(radius = SpatialTokens.CardRadius)
+                .readingSurface()
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
         ) {

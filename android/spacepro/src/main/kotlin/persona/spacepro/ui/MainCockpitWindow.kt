@@ -36,6 +36,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
@@ -131,7 +132,7 @@ private fun CockpitContent(
     }
 
     Box(modifier = modifier.fillMaxSize().glassCardSurface(
-        fill = SpatialAccents.WindowGlass, radius = SpatialTokens.WindowRadius,
+        SpatialGlass.Window, radius = SpatialTokens.WindowRadius,
     )) {
         Row(modifier = Modifier.fillMaxSize()) {
             if (state.workspaceMode != WorkspaceMode.Unpaired) CockpitContextPane(
@@ -140,7 +141,10 @@ private fun CockpitContent(
                 onOpenRemoteScreen = { machine -> controller.openRemoteScreenWindow(context, machine) },
             )
 
-            Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+            Column(
+                modifier = Modifier.weight(1f).fillMaxHeight()
+                    .padding(SpatialTokens.CardInset).readingSurface(),
+            ) {
                 if (activeSlot != MainContentSlot.Session && activeSlot != MainContentSlot.Connect) CockpitTitleBar(
                     state = state,
                     activeSlot = activeSlot,
@@ -353,11 +357,7 @@ private fun CockpitContextPane(
             .fillMaxHeight()
             .width(284.dp)
             .padding(start = SpatialTokens.CardInset, top = SpatialTokens.CardInset, bottom = SpatialTokens.CardInset)
-            .glassCardSurface(
-                fill = SpatialAccents.SidebarGlass,
-                border = SpatialAccents.GlassBorderSubtle,
-                radius = SpatialTokens.CardRadius,
-            )
+            .glassCardSurface(SpatialGlass.Sidebar)
             .padding(SpatialTokens.GapCozy),
         verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
     ) {
@@ -645,7 +645,8 @@ private fun ContextPaneRow(
             .fillMaxWidth()
             .defaultMinSize(minHeight = SpatialTokens.CompactHitMin)
             .clip(RoundedCornerShape(SpatialTokens.ControlRadius))
-            .background(if (selected) SpatialAccents.SelectedSurface else SpatialAccents.NeutralSurfaceSoft)
+            .background(if (selected) SpatialAccents.SelectedSurface else Color.Transparent)
+            .spatialControlFocus()
             .spatialHoverEffect()
             .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 10.dp),
@@ -747,7 +748,7 @@ private fun NoticeStrip(notice: String, onDismiss: () -> Unit) {
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 24.dp, vertical = 6.dp)
-            .glassCardSurface(radius = SpatialTokens.CardRadius)
+            .glassCardSurface(SpatialGlass.Floating)
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
@@ -808,8 +809,7 @@ private fun VisionNeedsYouOrnament(
         ) {
             Row(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(SpatialTokens.PillRadius))
-                    .background(SpatialAccents.OrnamentGlassSurface)
+                    .glassCardSurface(SpatialGlass.Floating, radius = SpatialTokens.PillRadius)
                     .padding(start = 18.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(14.dp),

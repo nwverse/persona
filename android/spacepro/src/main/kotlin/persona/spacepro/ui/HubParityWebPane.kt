@@ -136,10 +136,7 @@ fun HubParityWebPane(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .glassCardSurface(
-                    fill = SpatialAccents.NeutralSurfaceSoft,
-                    radius = SpatialTokens.ControlRadius,
-                )
+                .glassCardSurface(radius = SpatialTokens.ControlRadius)
                 .padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
@@ -201,11 +198,7 @@ fun HubParityWebPane(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .glassCardSurface(
-                    fill = SpatialAccents.NeutralSurfaceSoft,
-                    border = SpatialAccents.GlassBorderElevated,
-                    radius = SpatialTokens.CardRadius,
-                ),
+                .readingSurface(),
         ) {
             VerifiedHubParityWebView(
                 access = access,
@@ -227,7 +220,7 @@ private fun TokenUsageSummaryStrip(usage: TokenUsageSummary) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .glassCardSurface(fill = SpatialAccents.NeutralSurface, radius = SpatialTokens.CardRadius)
+            .readingSurface(fill = SpatialAccents.ReadingInset)
             .padding(horizontal = 20.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(24.dp),
@@ -245,7 +238,7 @@ private fun TokenUsageSummaryStrip(usage: TokenUsageSummary) {
         UsageMetricPill(
             label = stringResource(R.string.spacepro_web_token_30d),
             value = formatCompactTokens(usage.last30DaysTokens),
-            accent = SpatialAccents.OrbIndigo,
+            accent = PicoTheme.colorScheme.labelSecondary,
         )
         Spacer(modifier = Modifier.weight(1f))
         if (usage.recentDays.isNotEmpty()) {
@@ -266,7 +259,7 @@ private fun TokenUsageSummaryStrip(usage: TokenUsageSummary) {
                             .clip(RoundedCornerShape(4.dp))
                             .background(
                                 if (total > 0L) SpatialAccents.WorkingGreen.copy(alpha = 0.45f + 0.55f * frac)
-                                else SpatialAccents.NeutralSurface,
+                                else SpatialAccents.ReadingSurface,
                             ),
                     )
                 }
@@ -309,7 +302,7 @@ private fun OfflineHubParityCard(
         Column(
             modifier = Modifier
                 .widthIn(max = 520.dp)
-                .glassCardSurface(radius = SpatialTokens.WindowRadius)
+                .readingSurface(radius = SpatialTokens.WindowRadius)
                 .padding(32.dp),
             verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
         ) {

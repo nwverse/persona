@@ -153,7 +153,7 @@ fun AgentsPane(
 private fun AgentSessionRow(session: Session, machineName: String?, onOpen: () -> Unit) {
     Row(
         modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(SpatialTokens.ControlRadius))
-            .spatialHoverEffect().clickable(role = Role.Button, onClick = onOpen)
+            .spatialControlFocus().spatialHoverEffect().clickable(role = Role.Button, onClick = onOpen)
             .padding(horizontal = SpatialTokens.GapCozy, vertical = SpatialTokens.GapMin),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
@@ -221,7 +221,7 @@ private fun LauncherPicker(
             else -> items(available, key = { it.name }) { launcher ->
                 Row(
                     modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(SpatialTokens.ControlRadius))
-                        .spatialHoverEffect().clickable(role = Role.Button) { onSelect(launcher) }
+                        .spatialControlFocus().spatialHoverEffect().clickable(role = Role.Button) { onSelect(launcher) }
                         .padding(SpatialTokens.GapRelaxed),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {

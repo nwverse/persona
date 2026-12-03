@@ -249,13 +249,14 @@ private fun SessionComposer(
     Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         Column(
             modifier = Modifier.widthIn(max = SpatialTokens.ReadingWidth).fillMaxWidth()
-                .glassCardSurface(fill = SpatialAccents.NeutralSurface, radius = SpatialTokens.WindowRadius)
+                .glassCardSurface(SpatialGlass.Floating, radius = SpatialTokens.WindowRadius)
                 .padding(horizontal = SpatialTokens.GapMin, vertical = SpatialTokens.ComposerInset),
         ) {
             BasicTextField(
                 value = value,
                 onValueChange = onChange,
                 modifier = Modifier.fillMaxWidth().heightIn(min = SpatialTokens.CompactHitMin)
+                    .spatialControlFocus()
                     .semantics { contentDescription = placeholder },
                 textStyle = spatialBodyStyle().copy(color = ink),
                 cursorBrush = SolidColor(ink),
@@ -285,6 +286,7 @@ private fun SessionComposer(
                 Box(
                     modifier = Modifier.spatialIconTarget().clip(CircleShape)
                         .background(if (hasText) PicoTheme.colorScheme.fillPrimary else PicoTheme.colorScheme.fillSecondary)
+                        .spatialControlFocus(SpatialTokens.PillRadius)
                         .spatialHoverEffect()
                         .clickable(enabled = enabled, role = Role.Button, onClick = action)
                         .semantics { contentDescription = description },
@@ -312,11 +314,7 @@ private fun ChatBubbleRow(row: TranscriptRow.MessageRow) {
         Column(
             modifier = Modifier
                 .widthIn(max = 680.dp)
-                .glassCardSurface(
-                    fill = surfaceColor,
-                    border = Color.Transparent,
-                    radius = SpatialTokens.CardRadius,
-                )
+                .readingSurface(fill = surfaceColor)
                 .padding(horizontal = 18.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -359,11 +357,8 @@ private fun CollapsedToolsRow(
         modifier = Modifier
             .fillMaxWidth()
             .defaultMinSize(minHeight = SpatialTokens.CompactHitMin)
-            .glassCardSurface(
-                fill = PicoTheme.colorScheme.fillTertiary,
-                border = SpatialAccents.GlassBorderSubtle,
-                radius = SpatialTokens.CardRadius,
-            )
+            .readingSurface(fill = SpatialAccents.ReadingInset)
+            .spatialControlFocus()
             .spatialHoverEffect()
             .clickable(onClick = onToggle)
             .padding(horizontal = 18.dp, vertical = 14.dp),

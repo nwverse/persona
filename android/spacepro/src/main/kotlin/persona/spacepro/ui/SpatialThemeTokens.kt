@@ -27,6 +27,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -45,7 +53,10 @@ import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.platform.HandController
 import com.pico.spatial.ui.platform.HandControllerHapticType
 import com.pico.spatial.ui.platform.LocalHandControllerHaptic
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import persona.core.contracts.AgentState
 import persona.spacepro.R
 
@@ -117,14 +128,73 @@ fun Modifier.spatialCompactHitTarget(): Modifier =
 fun Modifier.spatialIconTarget(): Modifier =
     size(SpatialTokens.HitMin)
 
-/** Subtle translucent glass card border for crisp micro-OLED layer separation without visual noise. */
-fun Modifier.glassCardSurface(
-    fill: Color = SpatialAccents.NeutralSurface,
-    border: Color = SpatialAccents.GlassBorderSubtle,
+/** Native window material supplies the background blur. Only chrome carries a reflected edge. */
+internal enum class SpatialGlass(val fill: Color, val reflection: Float, val elevation: Dp) {
+    Window(Color(0xC7E9EEF1), .76f, 0.dp),
+    Sidebar(Color(0xB9EAF0F2), .64f, 0.dp),
+    Control(Color(0xDCE9EEF0), .75f, 0.dp),
+    Floating(Color(0xEAEDF2F3), .96f, 4.dp),
+}
+
+/** A diagonal light expressed in surface coordinates keeps the lower edge clear on tall and wide panels. */
+internal fun reflectionEnd(size: Size): Offset {
+    val x = .55f / size.width
+    val y = 1f / size.height
+    val lengthSquared = x * x + y * y
+    return Offset(x / lengthSquared, y / lengthSquared)
+}
+
+internal const val ReflectionFade = .82f
+
+internal fun Modifier.glassCardSurface(
+    layer: SpatialGlass = SpatialGlass.Control,
     radius: Dp = SpatialTokens.CardRadius,
-): Modifier = clip(RoundedCornerShape(radius))
-    .background(fill)
-    .border(width = 1.dp, color = border, shape = RoundedCornerShape(radius))
+): Modifier {
+    val shape = RoundedCornerShape(radius)
+    val lifted = if (layer.elevation > 0.dp) shadow(
+        elevation = layer.elevation, shape = shape, clip = false,
+        ambientColor = Color(0x332A363C), spotColor = Color(0x382A363C),
+    ) else this
+    return lifted.clip(shape).background(layer.fill).drawWithCache {
+        val stroke = 1.5.dp.toPx().coerceAtMost(size.minDimension)
+        if (stroke <= 0f) return@drawWithCache onDrawBehind {}
+        val radiusPx = radius.toPx().coerceAtMost(size.minDimension / 2f)
+        val inset = stroke / 2f
+        val lightEnd = reflectionEnd(size)
+        val edge = Brush.linearGradient(
+            0f to Color.White.copy(alpha = layer.reflection),
+            .32f to Color.White.copy(alpha = layer.reflection * .65f),
+            ReflectionFade to Color.White.copy(alpha = 0f),
+            start = Offset.Zero, end = lightEnd,
+        )
+        val wash = Brush.linearGradient(
+            colors = listOf(Color.White.copy(alpha = layer.reflection * .24f), Color.White.copy(alpha = 0f)),
+            start = Offset.Zero, end = lightEnd * .6f,
+        )
+        onDrawBehind {
+            drawRect(wash)
+            drawRoundRect(
+                brush = edge, topLeft = Offset(inset, inset),
+                size = Size(size.width - stroke, size.height - stroke),
+                cornerRadius = CornerRadius((radiusPx - inset).coerceAtLeast(0f)),
+                style = Stroke(stroke),
+            )
+        }
+    }
+}
+
+internal fun Modifier.readingSurface(fill: Color = SpatialAccents.ReadingSurface, radius: Dp = SpatialTokens.CardRadius): Modifier {
+    val shape = RoundedCornerShape(radius)
+    return clip(shape).background(fill)
+}
+
+/** PICO owns the gaze hover. Hardware-keyboard focus stays visible independently. */
+@Composable
+internal fun Modifier.spatialControlFocus(radius: Dp = SpatialTokens.ControlRadius): Modifier {
+    var focused by remember { mutableStateOf(false) }
+    return onFocusChanged { focused = it.isFocused }
+        .then(if (focused) Modifier.border(2.dp, SpatialAccents.FocusInk, RoundedCornerShape(radius)) else Modifier)
+}
 
 @Composable
 fun SpatialLeadingIcon(
@@ -182,30 +252,27 @@ fun spatialHeroTitleStyle(): TextStyle = PicoTheme.typography.titleLarge.copy(
 
 /** The native window supplies the blur. A white tint stabilizes text over changing surroundings. */
 object SpatialAccents {
-    val WindowGlass = Color(0xD9FFFFFF)
-    val SidebarGlass = Color(0x75EDEEF0)
-    val NeutralSurface = Color(0x8CFFFFFF)
-    val NeutralSurfaceSoft = Color.Transparent
+    val ReadingSurface = Color.White
+    val ReadingInset = Color(0xFFF3F5F6)
+    val FocusInk = Color(0xFF315F72)
+    val TabIndicator = Color(0xFF41454B)
     val SelectedSurface = Color(0xDEFFFFFF)
-    val GlassBorderSubtle = Color(0x171A1C20)
-    val GlassBorderElevated = Color(0x331A1C20)
+    val DividerInk = Color(0x171A1C20)
     val UserBubbleSurface = Color(0xFFDDE7F1)
     val AttentionAmber = Color(0xFF80500A)
-    val AttentionAmberContainer = Color(0x1E9B660B)
-    val AttentionAmberBorder = Color(0x509B660B)
+    val AttentionAmberContainer = Color(0xFFFFF5E3)
     val WorkingGreen = Color(0xFF23634C)
     val WorkingGreenContainer = Color(0x1623634C)
     val ConnectedEmeraldText = WorkingGreen
     val UnreadBlue = Color(0xFF285885)
     val UnreadBlueContainer = Color(0x16285885)
-    val OrbIndigo = Color(0xFF818CF8)
-    val OrbCyan = Color(0xFF38BDF8)
-    val OrnamentGlassSurface = Color(0xF2FFFFFF)
+    val SpeechTeal = Color(0xFF24695F)
+    val FrostedGlass = Color(0xFFB7C7CC)
     val TerminalSurface = Color(0xFFF1F2F3)
     val TerminalText = Color(0xFF20242A)
     val TerminalPrompt = Color(0xFF245D50)
     val DangerRed = Color(0xFFA33332)
-    val DangerContainer = Color(0x18A33332)
+    val DangerContainer = Color(0xFFFFEEEE)
 }
 
 internal val spatialWindowColors = defaultColorScheme(
@@ -217,7 +284,7 @@ internal val spatialWindowColors = defaultColorScheme(
     fillPrimary = Color(0xFF26292D),
     fillSecondary = Color(0x14000000),
     fillTertiary = Color(0x0C000000),
-    dividerLine = SpatialAccents.GlassBorderSubtle,
+    dividerLine = SpatialAccents.DividerInk,
 )
 
 /** Pair color with the adjacent status label, without animating each visible row. */
@@ -242,15 +309,23 @@ fun SpatialSegment(label: String, selected: Boolean, onClick: () -> Unit) {
     Box(
         modifier = Modifier.spatialCompactHitTarget()
             .clip(RoundedCornerShape(SpatialTokens.PillRadius))
-            .background(if (selected) PicoTheme.colorScheme.fillPrimary else Color.Transparent)
+            .background(if (selected) SpatialAccents.ReadingSurface else Color.Transparent)
+            .spatialControlFocus(SpatialTokens.PillRadius)
             .spatialHoverEffect()
             .selectable(selected = selected, role = Role.Tab, onClick = onClick)
             .padding(horizontal = SpatialTokens.GapMin),
         contentAlignment = Alignment.Center,
     ) {
         Text(label, style = spatialMetaStyle(),
-            color = if (selected) PicoTheme.colorScheme.labelPrimaryLight else PicoTheme.colorScheme.labelSecondary,
+            color = if (selected) PicoTheme.colorScheme.labelPrimary else PicoTheme.colorScheme.labelSecondary,
             maxLines = 1)
+        if (selected) {
+            Box(
+                Modifier.align(Alignment.BottomCenter).padding(bottom = 6.dp)
+                    .size(width = 16.dp, height = 3.dp)
+                    .background(SpatialAccents.TabIndicator, CircleShape),
+            )
+        }
     }
 }
 

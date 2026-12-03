@@ -67,7 +67,7 @@ fun personaSpatialApp(scope: SpatialAppScope) = with(scope) {
         enableMaterialBackground = true,
     ) {
         val boundMachineId = bundle?.getString(PicoOsHooks.EXTRA_MACHINE_ID)?.takeIf(String::isNotBlank)
-        PicoTheme {
+        PicoTheme(colorScheme = spatialWindowColors) {
             RemoteScreenWindow(
                 controller = controller,
                 boundMachineId = boundMachineId,
@@ -84,7 +84,7 @@ fun personaSpatialApp(scope: SpatialAppScope) = with(scope) {
         worldScale = WorldScale.Fixed,
         enableMaterialBackground = false,
     ) {
-        PicoTheme {
+        PicoTheme(colorScheme = spatialWindowColors) {
             VoiceOrbVolumeWindow(
                 controller = controller,
                 modifier = Modifier.windowConstraints(width = 540.dp, height = 520.dp, depth = 360.dp),

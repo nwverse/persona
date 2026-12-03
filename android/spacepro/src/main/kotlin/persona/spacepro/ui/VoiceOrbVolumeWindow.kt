@@ -2,14 +2,7 @@ package persona.spacepro.ui
 
 import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
@@ -44,8 +37,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -76,18 +67,9 @@ import persona.spacepro.state.SpatialAppController
 import persona.spacepro.state.VoiceCaptureStatus
 import persona.spacepro.state.VoiceOrbState
 import persona.spacepro.voice.VoiceOrbState as RecognitionState
-import kotlin.math.PI
-import kotlin.math.cos
 import kotlin.math.roundToInt
-import kotlin.math.sin
 
-/**
- * Volumetric Spatial 3D Voice Orb container (`Form.Volumetric`, `persona_voice_orb_window`).
- * Pulses live with `SpaceProVoiceEngine`'s real 16kHz PCM `AudioRecord` RMS amplitude & 16-band spectrum,
- * renders a true Z-layered 3D volumetric orb (real PICO `SpatialView` sphere core + multi-plane
- * `Box3D` luminous halo), displays the live speech transcript ribbon, and provides 1-pinch
- * Listen / Send / Interrupt controls with crisp 6DoF tactile confirmation.
- */
+/** A spatial microphone shows the live input spectrum and the transcript received from the voice engine. */
 @Composable
 fun VoiceOrbVolumeWindow(
     controller: SpatialAppController,
@@ -130,11 +112,7 @@ fun VoiceOrbVolumeWindow(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .glassCardSurface(
-                        fill = SpatialAccents.OrnamentGlassSurface,
-                        border = if (voice.isListening) SpatialAccents.OrbCyan.copy(alpha = 0.5f) else SpatialAccents.GlassBorderElevated,
-                        radius = SpatialTokens.WindowRadius,
-                    )
+                    .glassCardSurface(SpatialGlass.Floating, radius = SpatialTokens.WindowRadius)
                     .padding(horizontal = 24.dp, vertical = 22.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -167,7 +145,7 @@ fun VoiceOrbVolumeWindow(
                         text = statusTitle,
                         style = spatialTitleStyle(),
                         color = when (voice.status) {
-                            VoiceCaptureStatus.Listening -> SpatialAccents.OrbCyan
+                            VoiceCaptureStatus.Listening -> SpatialAccents.SpeechTeal
                             VoiceCaptureStatus.Processing -> SpatialAccents.AttentionAmber
                             VoiceCaptureStatus.Error -> SpatialAccents.DangerRed
                             else -> PicoTheme.colorScheme.labelPrimary
@@ -213,7 +191,7 @@ fun VoiceOrbVolumeWindow(
                     isSpeechDetected = voice.isSpeechDetected,
                 )
 
-                // Live Transcript Glass Ribbon
+                // Keep live transcription on an opaque reading surface.
                 val transcript = voice.activeTranscript
                 AnimatedVisibility(
                     visible = transcript.isNotBlank(),
@@ -223,11 +201,7 @@ fun VoiceOrbVolumeWindow(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .glassCardSurface(
-                                fill = SpatialAccents.NeutralSurface,
-                                border = SpatialAccents.GlassBorderSubtle,
-                                radius = SpatialTokens.CardRadius,
-                            )
+                            .readingSurface()
                             .padding(horizontal = 16.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -378,38 +352,14 @@ private fun VolumetricAudioOrb(
     smoothRms: Float,
     onTapOrb: () -> Unit,
 ) {
-    val infinite = rememberInfiniteTransition(label = "voice_orb_motion")
-    val phaseRad by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = (2.0 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 4800, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "orb_phase",
-    )
-    val idleBreath by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2200, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "orb_breath",
-    )
-
-    val coreColor = when {
+    val tint = when {
         voice.status == VoiceCaptureStatus.Error -> SpatialAccents.DangerRed
         voice.status == VoiceCaptureStatus.Processing -> SpatialAccents.AttentionAmber
-        voice.isListening && voice.isSpeechDetected -> SpatialAccents.OrbCyan
+        voice.isListening && voice.isSpeechDetected -> SpatialAccents.SpeechTeal
         voice.isListening -> SpatialAccents.WorkingGreen
-        else -> SpatialAccents.OrbIndigo
+        else -> SpatialAccents.FrostedGlass
     }
-    val secondaryColor = when {
-        voice.isListening -> SpatialAccents.OrbIndigo
-        else -> SpatialAccents.UnreadBlue
-    }
-    val orbScale = 1f + if (voice.isListening) smoothRms * 0.28f else idleBreath * 0.05f
+    val orbScale = 1f + if (voice.isListening) smoothRms * .15f else 0f
 
     val isPicoDevice = remember {
         Build.MANUFACTURER.contains("pico", ignoreCase = true) ||
@@ -418,7 +368,8 @@ private fun VolumetricAudioOrb(
 
     Box3D(
         modifier = Modifier
-            .size(168.dp)
+            .size(144.dp)
+            .spatialControlFocus(SpatialTokens.PillRadius)
             .spatialHoverEffect()
             .clickable(role = Role.Button, onClick = onTapOrb),
         depthAlignment = DepthAlignment.DepthCenter,
@@ -427,95 +378,39 @@ private fun VolumetricAudioOrb(
         if (isPicoDevice) {
             SpatialOrb3DCore(
                 scale = orbScale,
-                isListening = voice.isListening,
-                isSpeechDetected = voice.isSpeechDetected,
-                modifier = Modifier.size(144.dp),
+                tint = tint,
+                modifier = Modifier.size(132.dp),
             )
         }
 
-        // Back Z-depth volumetric glow plane (-24dp Z)
         Canvas(
-            modifier = Modifier
-                .size(168.dp)
-                .offset(z = (-24).dp)
-                .scale3D(orbScale),
+            modifier = Modifier.size(132.dp).scale3D(orbScale),
         ) {
-            val center = Offset(size.width / 2f, size.height / 2f)
-            val maxR = size.minDimension / 2f
+            val radius = size.minDimension * .41f
+            val highlight = center - Offset(radius * .33f, radius * .46f)
             drawCircle(
                 brush = Brush.radialGradient(
-                    colors = listOf(
-                        coreColor.copy(alpha = 0.42f + smoothRms * 0.34f),
-                        secondaryColor.copy(alpha = 0.22f + smoothRms * 0.22f),
-                        Color.Transparent,
-                    ),
-                    center = center,
-                    radius = maxR,
+                    colors = listOf(Color.White, SpatialGlass.Floating.fill, tint.copy(alpha = .53f)),
+                    center = highlight, radius = radius * 1.7f,
                 ),
-                radius = maxR,
-                center = center,
+                center = center, radius = radius,
             )
         }
 
-        // Mid Z-depth harmonic orbital rings & glowing crystalline sphere (0dp Z)
-        Canvas(
-            modifier = Modifier
-                .size(152.dp)
-                .scale3D(orbScale),
-        ) {
-            val center = Offset(size.width / 2f, size.height / 2f)
-            val baseR = size.minDimension * 0.31f
-            val dynamicR = baseR * (1f + smoothRms * 0.24f)
-
-            // Outer harmonic energy rings modulated by phase + real RMS
-            for (ringIdx in 0..2) {
-                val ringOffset = phaseRad + ringIdx * 2.1f
-                val wobble = sin(ringOffset) * (2.5f + smoothRms * 8f)
-                val ringRadius = dynamicR + 12.dp.toPx() + ringIdx * 8.dp.toPx() + wobble
-                val alpha = (0.36f - ringIdx * 0.09f + smoothRms * 0.28f).coerceIn(0.08f, 0.72f)
-                drawCircle(
-                    color = if (ringIdx % 2 == 0) coreColor.copy(alpha = alpha) else secondaryColor.copy(alpha = alpha),
-                    radius = ringRadius.coerceAtMost(size.minDimension * 0.48f),
-                    center = center,
-                    style = Stroke(width = (2.2f - ringIdx * 0.4f).dp.toPx(), cap = StrokeCap.Round),
-                )
-            }
-
-            // Luminous inner volumetric sphere with off-center specular highlight
-            val highlightOffset = Offset(
-                x = center.x - dynamicR * 0.28f + cos(phaseRad) * 4f,
-                y = center.y - dynamicR * 0.30f + sin(phaseRad) * 4f,
-            )
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        Color.White.copy(alpha = 0.85f),
-                        coreColor.copy(alpha = 0.90f),
-                        secondaryColor.copy(alpha = 0.72f),
-                        Color(0x55121826),
-                    ),
-                    center = highlightOffset,
-                    radius = dynamicR * 1.35f,
-                ),
-                radius = dynamicR,
-                center = center,
-            )
-        }
-
-        // Front Z-depth floating tactile mic emblem (+22dp Z)
+        // Place the tap target in front of the sphere.
         Box(
             modifier = Modifier
                 .size(64.dp)
                 .offset(z = 22.dp)
                 .clip(CircleShape)
-                .background(Color(0x360A0F1A)),
+                .background(Color.White.copy(alpha = .68f)),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 painter = painterResource(R.drawable.ic_spacepro_voice),
                 contentDescription = stringResource(R.string.spacepro_voice_orb_title),
                 modifier = Modifier.size(28.dp),
-                tint = Color.White,
+                tint = PicoTheme.colorScheme.labelPrimary,
             )
         }
     }
@@ -528,8 +423,7 @@ private fun VolumetricAudioOrb(
 @Composable
 private fun SpatialOrb3DCore(
     scale: Float,
-    isListening: Boolean,
-    isSpeechDetected: Boolean,
+    tint: Color,
     modifier: Modifier = Modifier,
 ) {
     var coreEntity by remember { mutableStateOf<ModelEntity?>(null) }
@@ -545,13 +439,7 @@ private fun SpatialOrb3DCore(
                     entity.components.get(TransformComponent::class.java)?.setScaleVector(
                         Vector3(clamped, clamped, clamped),
                     )
-                    coreMaterial?.setBaseColor(
-                        when {
-                            isListening && isSpeechDetected -> Color4(0.22f, 0.74f, 0.97f, 0.78f)
-                            isListening -> Color4(0.20f, 0.83f, 0.60f, 0.72f)
-                            else -> Color4(0.51f, 0.55f, 0.97f, 0.56f)
-                        },
-                    )
+                    coreMaterial?.setBaseColor(Color4(tint.red, tint.green, tint.blue, .54f))
                 }
             } catch (_: Throwable) {
                 // Keep 2D/3D Compose volumetric layers animating cleanly if ECS is unavailable.
@@ -561,7 +449,7 @@ private fun SpatialOrb3DCore(
             try {
                 val mesh = MeshResource.createSphere(0.048f)
                 val mat = UnlitMaterial.create(BlendingMode.TRANSPARENT).apply {
-                    setBaseColor(Color4(0.51f, 0.55f, 0.97f, 0.56f))
+                    setBaseColor(Color4(tint.red, tint.green, tint.blue, .54f))
                     setOpacity(0.72f)
                 }
                 val entity = ModelEntity(mesh, mat).apply {
@@ -586,7 +474,7 @@ private fun LiveSpeechWaveformRibbon(
 ) {
     val barCount = 16
     val barColor = when {
-        isListening && isSpeechDetected -> SpatialAccents.OrbCyan
+        isListening && isSpeechDetected -> SpatialAccents.SpeechTeal
         isListening -> SpatialAccents.WorkingGreen
         else -> PicoTheme.colorScheme.labelTertiary
     }
@@ -595,11 +483,7 @@ private fun LiveSpeechWaveformRibbon(
         modifier = Modifier
             .fillMaxWidth()
             .height(44.dp)
-            .glassCardSurface(
-                fill = SpatialAccents.NeutralSurfaceSoft,
-                border = SpatialAccents.GlassBorderSubtle,
-                radius = SpatialTokens.ControlRadius,
-            )
+            .readingSurface(fill = SpatialAccents.ReadingInset, radius = SpatialTokens.ControlRadius)
             .padding(horizontal = 18.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,

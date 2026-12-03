@@ -155,7 +155,7 @@ private fun ConnectionSettingsCard(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .glassCardSurface(radius = SpatialTokens.CardRadius)
+            .readingSurface()
             .padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
@@ -164,11 +164,7 @@ private fun ConnectionSettingsCard(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .glassCardSurface(
-                            fill = SpatialAccents.AttentionAmberContainer,
-                            border = SpatialAccents.AttentionAmberBorder,
-                            radius = SpatialTokens.ControlRadius,
-                        )
+                        .readingSurface(fill = SpatialAccents.AttentionAmberContainer, radius = SpatialTokens.ControlRadius)
                         .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
                 ) {
@@ -380,7 +376,7 @@ private fun LanguageSettingsCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .glassCardSurface(radius = SpatialTokens.CardRadius)
+            .readingSurface()
             .padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
@@ -411,7 +407,7 @@ private fun AboutAndSpatialCard(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .glassCardSurface(radius = SpatialTokens.CardRadius)
+            .readingSurface()
             .padding(24.dp),
         verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {

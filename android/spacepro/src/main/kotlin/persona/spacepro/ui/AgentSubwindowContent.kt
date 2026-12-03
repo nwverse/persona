@@ -97,7 +97,7 @@ fun CompanionSubwindowContent(
     onOpenVoiceOrb: () -> Unit,
 ) {
     Column(
-        modifier = Modifier.fillMaxSize().background(SpatialAccents.WindowGlass),
+        modifier = Modifier.fillMaxSize().readingSurface(),
         verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
         if (mode == SubwindowMode.None) return
@@ -333,11 +333,8 @@ fun LiveTerminalPanel(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .glassCardSurface(
-                    fill = SpatialAccents.TerminalSurface,
-                    border = SpatialAccents.GlassBorderSubtle,
-                    radius = SpatialTokens.CardRadius,
-                )
+                .readingSurface(fill = SpatialAccents.TerminalSurface)
+                .spatialControlFocus()
                 .onSizeChanged { px ->
                     val inner = TerminalPanelPadding.value * 2
                     val cell = TerminalGeometry.estimateCell(
@@ -538,11 +535,7 @@ private fun ApprovalCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .glassCardSurface(
-                fill = SpatialAccents.NeutralSurface,
-                border = if (isPrimaryCard) SpatialAccents.AttentionAmberBorder else SpatialAccents.GlassBorderSubtle,
-                radius = SpatialTokens.CardRadius,
-            )
+            .readingSurface(fill = if (isPrimaryCard) SpatialAccents.AttentionAmberContainer else SpatialAccents.ReadingInset)
             .padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
@@ -586,7 +579,7 @@ private fun ApprovalCard(
                     .fillMaxWidth()
                     .heightIn(max = 260.dp)
                     .clip(RoundedCornerShape(SpatialTokens.ControlRadius))
-                    .background(SpatialAccents.TerminalSurface.copy(alpha = 0.25f))
+                    .background(SpatialAccents.TerminalSurface)
                     .padding(14.dp)
                     .verticalScroll(rememberScrollState()),
             ) {
@@ -803,7 +796,7 @@ private fun PicoHooksSubwindow(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .glassCardSurface(radius = SpatialTokens.CardRadius)
+                    .readingSurface(fill = SpatialAccents.ReadingInset)
                     .padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
