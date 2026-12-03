@@ -30,6 +30,15 @@ The `task_plan` receipt can suggest an idle Agent in the chosen directory or wor
 closed. It gives the machine and full session ID for an explicit `agent_send` with `text`, plus `task` for new
 supervised work. The caller checks whether the context and permissions fit. Normal dispatch and Start rules still apply.
 
+A host directory is no shared working directory (`assistant/host_dirs.go`): the machine's home (`~`, also through its
+link), `/`, `/home`, `/Users`, `/root`, `/tmp`, `/var/tmp`, a home under `/home` or `/Users`, a Windows drive's or
+share's root, `C:\Users` and a home under it. Unrelated work starts there, so it is not the project of every folder
+below it. Two tasks in one get no same-directory duplicate hint (with its lower title threshold), no active or idle
+reuse hint, and, with the same title, a suspected overlap for the owner instead of a confirmed one that dismisses the
+plan; a repository rooted at one (a home kept in Git) counts the same. A shared issue or PR number, a very similar
+title and the dispatch check's refusal of a repeated title still apply there. The active-Agent reuse hint also requires
+the task's machine: the same path on another computer is another directory.
+
 ## Permission of a planned task
 
 A writable task that `task_plan` leaves without a `permission` gets one on the hub before the plan is saved, so the
