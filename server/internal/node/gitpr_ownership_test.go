@@ -144,3 +144,28 @@ func TestExplicitDeliveryURLDoesNotReadCheckout(t *testing.T) {
 		})
 	}
 }
+
+func TestExplicitDeliveryURLUsesGitHubHostname(t *testing.T) {
+	for _, address := range []string{
+		"https://ghe.example.test/acme/web/pull/42",
+		"http://ghe.example.test/acme/web/pull/42",
+		"https://ghe.example.test:8443/acme/web/pull/42",
+		"http://ghe.example.test:8080/acme/web/pull/42",
+	} {
+		t.Run(address, func(t *testing.T) {
+			f := newPullFixture(t)
+			calls := fakePRGh(t, "", fmt.Sprintf(`{"url":%q,"author":{"login":"contributor"},"headRefName":"fix/login","headRefOid":"abc","headRepository":{"name":"web"},"headRepositoryOwner":{"login":"contributor"}}`, address))
+			args, _ := json.Marshal(map[string]any{"cwd": t.TempDir(), "ownership": true, "url_only": true, "pr_url": address})
+			if _, err := f.node.gitWrite(t.Context(), methodGitPR, args); err != nil {
+				t.Fatal(err)
+			}
+			got := calls()
+			// gh selects credentials/API configuration by hostname, as its PR
+			// lookup does. Its --hostname validator rejects schemes and ports.
+			if len(got) != 2 || !strings.Contains(got[0], "pr view "+address+" --json") ||
+				got[1] != "api user --hostname ghe.example.test --jq .login" {
+				t.Fatalf("PR URL or authenticated-host selection changed: %v", got)
+			}
+		})
+	}
+}

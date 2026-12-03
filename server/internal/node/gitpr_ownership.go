@@ -107,6 +107,10 @@ func (n *Node) gitPRURLIdentity(ctx context.Context, requested string) (map[stri
 	if err != nil || id.Provider != "github" || link.Kind != "pull_request" {
 		return nil, fmt.Errorf("invalid GitHub pull request URL")
 	}
+	instance, err := url.Parse(id.InstanceURL)
+	if err != nil || instance.Hostname() == "" {
+		return nil, fmt.Errorf("invalid GitHub instance URL")
+	}
 	raw, err := ghRun(ctx, n.home, 15*time.Second, "pr", "view", link.CanonicalURL, "--json", "url,author,headRefName,headRefOid,headRepository,headRepositoryOwner")
 	if err != nil {
 		return nil, err
@@ -131,7 +135,7 @@ func (n *Node) gitPRURLIdentity(ctx context.Context, requested string) (map[stri
 	if pr.URL != link.CanonicalURL || pr.Head == "" || pr.OID == "" || pr.Repository.Name == "" || pr.Owner.Login == "" {
 		return nil, fmt.Errorf("GitHub did not return the requested pull request's complete identity")
 	}
-	viewer, err := ghRun(ctx, n.home, 15*time.Second, "api", "user", "--hostname", strings.TrimPrefix(id.InstanceURL, "https://"), "--jq", ".login")
+	viewer, err := ghRun(ctx, n.home, 15*time.Second, "api", "user", "--hostname", instance.Hostname(), "--jq", ".login")
 	if err != nil {
 		return nil, err
 	}
