@@ -487,7 +487,7 @@ export type AssistantTray = "needs" | "verify" | "running" | "parked" | "review"
 /** Each entry's mark: Needs you waits on the user, In progress is work under way; To verify (`user_check`) is calm
  *  orange apart from red Needs you; Persona reviewing is neutral, since nothing in it is the user's (#8678); Finished
  *  is the green of a finished row's check (#10922). */
-const TRAY_DOT: Record<AssistantTray, string> = { needs: "bg-attention", verify: "bg-orange", running: "bg-accent", parked: "bg-ink-3", review: "bg-ink-3", finished: "bg-green" };
+const TRAY_DOT: Record<AssistantTray, string> = { needs: "bg-status-needs", verify: "bg-orange", running: "bg-accent", parked: "bg-ink-3", review: "bg-ink-3", finished: "bg-green" };
 const EMPTY_FEED: FeedItem[] = [];
 const EMPTY_CARDS: TaskCardMetadata[] = [];
 

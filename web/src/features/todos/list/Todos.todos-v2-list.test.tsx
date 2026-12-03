@@ -870,16 +870,16 @@ describe("TodosView left-list density, direction header & readable shared blocke
       conversations: [{ machine_id: "m1", session_id: dir, title: "Core Platform" }],
     });
 
-    // Header needs-you pill and Decision Queue strip use neutral bg-field text-attention shadow-hairline (never bg-orange-tint)
+    // Header needs-you pill and Decision Queue strip use neutral bg-field text-status-needs-ink shadow-hairline (never bg-orange-tint)
     const headerPill = host.querySelector<HTMLElement>("[data-testid=todos-header-attention]")!;
     expect(headerPill.className).toContain("bg-field");
-    expect(headerPill.className).toContain("text-attention");
+    expect(headerPill.className).toContain("text-status-needs-ink");
     expect(headerPill.className).toContain("shadow-hairline");
     expect(headerPill.className).not.toContain("bg-orange-tint");
 
     const dqBtn = host.querySelector<HTMLElement>("[data-testid=todos-decision-queue-open]")!;
     expect(dqBtn.className).toContain("bg-field");
-    expect(dqBtn.className).toContain("text-attention");
+    expect(dqBtn.className).toContain("text-status-needs-ink");
     expect(dqBtn.className).toContain("shadow-hairline");
     expect(dqBtn.className).not.toContain("bg-orange-tint");
 

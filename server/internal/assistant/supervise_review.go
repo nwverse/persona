@@ -482,6 +482,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	over, overSafetyCap, overCount := false, false, 0
 	refused, refusedSafetyCap, refusedCount := false, false, 0
 	parks := 0
+	var waitReading *parkWaitReading
+	var waitProgressErr error
 	var waiting *OwnerWait // accepted while the work stopped on the owner's decision: refused, nothing written (#1277)
 	judgedDone := false    // it was waiting for review: the judge had found it done
 	wasNeedsUser := false  // transitioning out of (or updating) a pending needs_user decision (#13112)
@@ -619,14 +621,20 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				}
 			}
 			if verdict == reviewParked {
-				// Parked again while it still is (its agent's turn would have ended that): one more in a row.
-				park.Count = 1
-				if prev := v.parking(); prev != nil {
+				// An active pre-upgrade park has no comparable reading. Keep its old
+				// budget until it ends; the next park establishes the first fingerprint.
+				if prev := v.parking(); prev != nil && prev.WaitReading == nil && !reminderOnlyPark(park.Evidence) {
 					if prev.Parks > reparkLimitForPolicy(modelLed) {
-						parks = prev.Parks // refused: nothing is written
+						parks = prev.Parks
 						return false
 					}
 					park.Count = max(1, prev.Parks) + 1
+				} else {
+					waitReading, waitProgressErr = v.nextParkReading(park, checks)
+					if waitProgressErr != nil {
+						return false
+					}
+					park.Count, park.waitReading = waitReading.Count, waitReading
 				}
 			}
 			r := TaskReview{At: time.Now().UTC(), Verdict: verdict, Checks: checks, Note: note, UserCheck: a.UserCheck,
@@ -659,6 +667,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			}
 			if verdict == reviewParked {
 				r.Reason, r.Until, r.WaitingOn, r.Parks = park.Reason, park.Until, park.WaitingOn, park.Count
+				r.WaitReading = waitReading
 				r.Evidence = park.Evidence.clone()
 				r.Evidence.RecordedBy = self
 			}
@@ -707,6 +716,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	}
 	if refused {
 		return "", reworkCapError(t.ID, refusedSafetyCap, refusedCount, reworkCap)
+	}
+	if waitProgressErr != nil {
+		return "", waitProgressErr
 	}
 	if parks > 0 {
 		return "", reparkError(t.ID, parks)
@@ -1011,7 +1023,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			s.startParkWatchSweep(context.WithoutCancel(ctx), time.Now().UTC())
 		}
 		ans := parkedAnswerForPolicy(t.ID, park, s.location(ctx), modelLed)
-		if modelLed && park.Count > maxReparks {
+		if waitReading == nil && modelLed && park.Count > maxReparks {
 			left := max(0, 1+reparkLimitForPolicy(true)-park.Count)
 			if left > 0 {
 				ans += fmt.Sprintf(" Note: this task has been parked %d times in a row (re-parked %d time(s)) without an agent turn; %d re-park(s) remain before the hard safety limit of %d consecutive re-parks.", park.Count, park.Count-1, left, maxReparksModelLed)

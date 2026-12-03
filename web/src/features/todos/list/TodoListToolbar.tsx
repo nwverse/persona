@@ -288,8 +288,8 @@ function TodoListControls({
 /** What waits on the user outside the active filters, over the sections: Needs you is filtered too, never silently. */
 export function HiddenWaitingLine({ count, filterLabelText, onShowAll }: { count: number; filterLabelText: string; onShowAll: () => void }) {
   return (
-    <div data-testid="todos-hidden-waiting" className="mx-1 mb-1 flex items-center gap-2 rounded-control bg-attention/10 px-2.5 py-2 text-[12px] text-ink-2">
-      <span className="size-1.5 shrink-0 rounded-full bg-attention" aria-hidden />
+    <div data-testid="todos-hidden-waiting" className="mx-1 mb-1 flex items-center gap-2 rounded-control bg-status-needs/10 px-2.5 py-2 text-[12px] text-ink-2">
+      <span className="size-1.5 shrink-0 rounded-full bg-status-needs" aria-hidden />
       <span className="min-w-0 flex-1">{t("todos.filter_hidden_waiting", { count, filter: filterLabelText })}</span>
       <button type="button" onClick={onShowAll} className="shrink-0 font-medium whitespace-nowrap text-accent-ink hover:underline">
         {t("todos.filter_show_all")}

@@ -352,11 +352,14 @@ func TestParkedDueComesOnceAtItsTimeAndAfterARestart(t *testing.T) {
 	s.superviseWatch(ctx, due.Add(time.Minute))
 	waitFor(t, "the parked_due message", func() bool { return len(f.notices()) > before })
 	n := f.notices()[before]
-	for _, want := range []string{"搁置到期了", "The design team has to pick the icon set first", "等别人", "已经连续搁置 1 次", "剩余搁置次数 3",
+	for _, want := range []string{"搁置到期了", "The design team has to pick the icon set first", "等别人", "identical wait readings 1", "reminder only, no hard re-park limit",
 		"signal=parked_due"} {
 		if !strings.Contains(n, want) {
 			t.Errorf("the message lacks %q:\n%s", want, n)
 		}
+	}
+	if strings.Contains(n, "剩余搁置次数") || strings.Contains(n, "remaining identical readings") { // i18n-ignore: legacy supervision prompt
+		t.Fatalf("external reply wait still advertises a hard re-park budget: %s", n)
 	}
 	waitFor(t, "the mark on the review", func() bool {
 		r := todoNow(s, todo.ID).Supervision.parking()
@@ -463,41 +466,23 @@ func TestUnansweredParkedDueIsResentAndCapped(t *testing.T) {
 	}
 }
 
-// Parked again and again with no agent turn in between is the old habit under a new name: three re-parks are taken,
-// the fourth is refused with the count; an agent turn starts the count again.
-func TestFourthReparkIsRefused(t *testing.T) {
+// Typed external replies are reminders, never a reason to forbid waiting.
+func TestExternalReplyReparksOnlyRemind(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
-	for n := 1; n <= 1+maxReparks; n++ {
-		args := waitingPark()
-		args["reason"] = "Still waiting for the design team, round " + string(rune('0'+n))
-		if _, err := reviewErr(s, todo.ID, args); err != nil {
+	for n := 1; n <= 6; n++ {
+		if _, err := reviewErr(s, todo.ID, waitingPark()); err != nil {
 			t.Fatalf("park %d: %v", n, err)
 		}
 		if p := todoNow(s, todo.ID).Supervision.Parked; p == nil || p.Count != n {
-			t.Fatalf("park %d: parked = %+v", n, p)
+			t.Fatalf("park %d: %+v", n, p)
 		}
 	}
-	before := todoNow(s, todo.ID).Supervision
-	_, err := reviewErr(s, todo.ID, waitingPark())
-	if err == nil {
-		t.Fatal("the fourth re-park was taken")
-	}
-	for _, want := range []string{"parked 4 times in a row (re-parked 3 times)", "its agent did not work in between", "Close it", "needs_user"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("the refusal lacks %q: %v", want, err)
-		}
-	}
-	if v := todoNow(s, todo.ID).Supervision; len(v.Reviews) != len(before.Reviews) || v.Parked.Count != 4 ||
-		v.Parked.Reason != before.Parked.Reason {
-		t.Fatalf("the refused park changed the ledger: %+v", v)
-	}
-	// Its agent works again: the task is parked no longer, and a park after that is the first of a new row.
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	if _, err := reviewErr(s, todo.ID, waitingPark()); err != nil {
 		t.Fatal(err)
 	}
-	if p := todoNow(s, todo.ID).Supervision.Parked; p == nil || p.Count != 1 {
-		t.Fatalf("parked after an agent turn = %+v", p)
+	if p := todoNow(s, todo.ID).Supervision.Parked; p == nil || p.Count != 7 {
+		t.Fatalf("Agent turn reset event reading: %+v", p)
 	}
 }
 

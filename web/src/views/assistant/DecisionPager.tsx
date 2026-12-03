@@ -73,7 +73,7 @@ export function DecisionEntry({ pager, expanded, controls, capsule, onToggle }: 
   return (
     <button type="button" data-decision-entry aria-expanded={expanded} aria-controls={expanded ? controls : undefined} onClick={onToggle}
       className={cx(capsule, "gap-2 font-medium", expanded ? "bg-ink text-surface" : "bg-field text-ink hover:bg-hover")}>
-      <Icon name="hand" size={14} className={expanded ? "text-surface" : "text-attention"} />
+      <Icon name="hand" size={14} className={expanded ? "text-surface" : "text-status-needs-ink"} />
       <span>{t("assistant-tasks.to_decide")}</span>
       <span className="tabular-nums">{pager.count}</span>
       {pager.arrived > 0 && <span className="tabular-nums">+{pager.arrived}</span>}

@@ -550,7 +550,7 @@ describe("todos_v2 DecisionRow integration and HeldForBriefing dismissal (#18345
     });
     const panel = host.querySelector<HTMLElement>("[data-testid=todo-ask-panel]")!;
     expect(panel.className).toContain("bg-inset");
-    expect(panel.className).toContain("ring-attention/40");
+    expect(panel.className).toContain("ring-status-needs/40");
     const row = panel.querySelector<HTMLElement>("[data-decision-row=irreversible]")!;
     expect(row.querySelector('[data-decision-question]')?.textContent).toBe(richAsk.question);
     expect(row.querySelector('[data-decision-background]')?.textContent).toBe(richAsk.background);
