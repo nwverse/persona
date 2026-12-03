@@ -3,7 +3,6 @@ package persona.spacepro.state
 import android.content.Context
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -117,7 +116,7 @@ class SpatialAppController(
     private var appContext: Context? = null
 
     private var activeDemoHub: DemoHub? = null
-    private var activeLiveConnection: OkHttpHubConnection? = null
+    @Volatile private var activeLiveConnection: OkHttpHubConnection? = null
     private var activeChatTransport: ChatTransport? = null
     private var activeMessageTransport: MessageTransport? = null
     private var activeTerminalTransport: HubTerminalTransport? = null
@@ -126,7 +125,7 @@ class SpatialAppController(
     private var activeExtensionManagement: HttpExtensionManagement? = null
     private var activeMachineManagement: HttpMachineManagement? = null
     private var activeSessionFiles: HubSessionFiles? = null
-    private var activeHubScope: HubScope? = null
+    @Volatile private var activeHubScope: HubScope? = null
     private var activeHubId: String? = null
     private var activeHubUrl: String? = null
     private var activeCandidates: List<String> = emptyList()
@@ -135,7 +134,6 @@ class SpatialAppController(
     private var activeSystemOrigins: Set<String> = emptySet()
     private var hubJob: Job? = null
     private var hubCoroutineScope: CoroutineScope? = null
-    private var pairingJob: Job? = null
     private var pendingExternalPairing: ParsedPairingInput? = null
     private var localProbeJob: Job? = null
     private var paritySyncJob: Job? = null
@@ -145,6 +143,7 @@ class SpatialAppController(
     private var routeStateJob: Job? = null
     private val terminalGridsLock = Any()
     private val hubStorageLock = Any()
+    private val pairing = PairingJobs(hubStorageLock)
     // Monotonic hub-lifecycle generation guarded by hubStorageLock (lock order: hubStorageLock -> terminalGridsLock).
     private var lifecycleGen: Long = 0L
     private val terminalGrids = mutableMapOf<SessionKey, ScrollbackGrid>()
@@ -429,63 +428,9 @@ class SpatialAppController(
             _state.update { it.copy(pairingStatus = PairingStatus.Failed("invalid_https_address")) }
             return
         }
-        val job = synchronized(hubStorageLock) {
-            dismissPendingPairLink()
-            pairingJob?.cancel()
-            val expectedGen = lifecycleGen
-            val launched = scope.launch(start = CoroutineStart.LAZY) {
-                val thisJob = coroutineContext[Job]
-                synchronized(hubStorageLock) {
-                    if (!isActive || pairingJob !== thisJob || lifecycleGen != expectedGen) return@launch
-                    _state.update {
-                        it.copy(
-                            passwordLoginInProgress = true,
-                            pairingStatus = PairingStatus.Connecting("password_login"),
-                            pendingPairLinkConfirmation = null,
-                        )
-                    }
-                }
-                try {
-                    val parsed = SpaceProPasswordLogin.login(app, hubAddress)
-                    val stillOwner = synchronized(hubStorageLock) {
-                        isActive && pairingJob === thisJob && lifecycleGen == expectedGen
-                    }
-                    if (!stillOwner) return@launch
-                    completePairingWithParsed(
-                        context = app,
-                        parsed = parsed,
-                        thisJob = thisJob,
-                        expectedGen = expectedGen,
-                        isAutoPair = false,
-                    )
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    synchronized(hubStorageLock) {
-                        if (isActive && pairingJob === thisJob && lifecycleGen == expectedGen) {
-                            _state.update {
-                                it.copy(
-                                    passwordLoginInProgress = false,
-                                    pairingStatus = PairingStatus.Failed(
-                                        formatPairingFailure(error, it.selectedLanguageTag),
-                                    ),
-                                )
-                            }
-                        }
-                    }
-                } finally {
-                    synchronized(hubStorageLock) {
-                        if (pairingJob === thisJob) {
-                            pairingJob = null
-                        }
-                        _state.update { it.copy(passwordLoginInProgress = false) }
-                    }
-                }
-            }
-            pairingJob = launched
-            launched
+        startPairing(app, isAutoPair = false, passwordLogin = true) {
+            SpaceProPasswordLogin.login(app, hubAddress)
         }
-        job.start()
     }
 
     fun selectAssistantSession(sessionKey: SessionKey) {
@@ -1382,69 +1327,57 @@ class SpatialAppController(
         parsed: ParsedPairingInput,
         isAutoPair: Boolean,
     ) {
-        val job = synchronized(hubStorageLock) {
+        startPairing(context, isAutoPair, passwordLogin = false) { parsed }
+    }
+
+    private fun startPairing(
+        context: Context,
+        isAutoPair: Boolean,
+        passwordLogin: Boolean,
+        resolveInput: suspend () -> ParsedPairingInput,
+    ) {
+        val stage = when {
+            passwordLogin -> "password_login"
+            isAutoPair -> "auto_pair"
+            else -> "probe"
+        }
+        synchronized(hubStorageLock) {
             dismissPendingPairLink()
-            pairingJob?.cancel()
-            val expectedGen = lifecycleGen
-            val launched = scope.launch(start = CoroutineStart.LAZY) {
-                val thisJob = coroutineContext[Job]
-                synchronized(hubStorageLock) {
-                    if (!isActive || pairingJob !== thisJob || lifecycleGen != expectedGen) return@launch
+            pairing.start(scope) { attempt ->
+                pairing.whileCurrent(attempt) {
                     _state.update {
                         it.copy(
+                            passwordLoginInProgress = passwordLogin,
                             autoPairingInProgress = isAutoPair,
                             settingsOpen = if (isAutoPair) false else it.settingsOpen,
                             activeWebDestination = if (isAutoPair) null else it.activeWebDestination,
-                            pairingStatus = PairingStatus.Connecting(if (isAutoPair) "auto_pair" else "probe"),
-                            pendingPairLinkConfirmation = null,
+                            pairingStatus = PairingStatus.Connecting(stage),
                         )
                     }
-                }
+                } ?: return@start
                 try {
-                    completePairingWithParsed(
-                        context = context,
-                        parsed = parsed,
-                        thisJob = thisJob,
-                        expectedGen = expectedGen,
-                        isAutoPair = isAutoPair,
-                    )
+                    val parsed = resolveInput()
+                    currentCoroutineContext().ensureActive()
+                    completePairingWithParsed(context, parsed, attempt, isAutoPair)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
-                    synchronized(hubStorageLock) {
-                        if (isActive && pairingJob === thisJob && lifecycleGen == expectedGen) {
-                            _state.update {
-                                it.copy(
-                                    autoPairingInProgress = false,
-                                    pairingStatus = PairingStatus.Failed(
-                                        formatPairingFailure(error, it.selectedLanguageTag),
-                                    ),
-                                )
-                            }
-                        }
+                    pairing.whileCurrent(attempt) {
+                        _state.update { it.copy(pairingStatus = PairingStatus.Failed(formatPairingFailure(error, it.selectedLanguageTag))) }
                     }
                 } finally {
-                    synchronized(hubStorageLock) {
-                        if (pairingJob === thisJob) {
-                            pairingJob = null
-                        }
-                        if (isAutoPair) {
-                            _state.update { it.copy(autoPairingInProgress = false) }
-                        }
+                    pairing.whileCurrent(attempt) {
+                        _state.update { it.copy(passwordLoginInProgress = false, autoPairingInProgress = false) }
                     }
                 }
             }
-            pairingJob = launched
-            launched
         }
-        job.start()
     }
 
     private suspend fun completePairingWithParsed(
         context: Context,
         parsed: ParsedPairingInput,
-        thisJob: Job?,
-        expectedGen: Long,
+        attempt: Job,
         isAutoPair: Boolean,
     ) {
         val addresses = listOf(parsed.url) + parsed.alternates
@@ -1463,17 +1396,11 @@ class SpatialAppController(
                 deviceName = "PICO Space Pro",
                 deviceId = parsed.deviceId,
             ) { progress ->
-                synchronized(hubStorageLock) {
-                    if (pairingJob === thisJob && lifecycleGen == expectedGen) {
-                        _state.update { it.copy(pairingStatus = PairingStatus.Connecting(progress.stage.name)) }
-                    }
+                pairing.whileCurrent(attempt) {
+                    _state.update { it.copy(pairingStatus = PairingStatus.Connecting(progress.stage.name)) }
                 }
             }
-            // Atomically verify cancellation/lifecycle fence, validate/persist endpoints, and activate the live hub.
-            val activation = synchronized(hubStorageLock) {
-                if (pairingJob !== thisJob || lifecycleGen != expectedGen) {
-                    return
-                }
+            val activation = pairing.whileCurrent(attempt) {
                 val rawAllowed = filterAllowedHubUrls(paired.address, paired.candidates)
                 val allowedUrls = if (isLoopbackInitiated) {
                     prioritizeLoopbackUrls(rawAllowed + addresses.mapNotNull(PairingInputParser::normalizeUrl))
@@ -1487,7 +1414,7 @@ class SpatialAppController(
                             pairingStatus = PairingStatus.Failed("invalid_hub_endpoint"),
                         )
                     }
-                    return
+                    return@whileCurrent null
                 }
                 val primaryAddress = allowedUrls.first()
                 val filteredCandidates = allowedUrls.drop(1)
@@ -1508,9 +1435,8 @@ class SpatialAppController(
                             pairingStatus = PairingStatus.Failed("secure_storage_unavailable"),
                         )
                     }
-                    return
+                    return@whileCurrent null
                 }
-                pairingJob = null
                 connectLiveHubLocked(
                     hubId = paired.hubId,
                     address = primaryAddress,
@@ -1520,8 +1446,8 @@ class SpatialAppController(
                     candidates = filteredCandidates,
                     systemOrigins = paired.systemOrigins,
                     landOnAssistant = isAutoPair,
-                ) ?: return
-            }
+                )
+            } ?: return
             cancelVoiceListening()
             activation.previousResources.first?.close()
             activation.previousResources.second?.close()
@@ -1537,8 +1463,8 @@ class SpatialAppController(
         val app = context.applicationContext
         appContext = app
         val previousResources = synchronized(hubStorageLock) {
-            clearPersistedHub(app)
             val resources = teardownActiveHubLocked(cancelPairing = true)
+            clearPersistedHub(app)
             _state.update {
                 SpatialUiState(
                     selectedLanguageTag = it.selectedLanguageTag,
@@ -1701,7 +1627,7 @@ class SpatialAppController(
                 transport.resolveOccurrence(interaction, resolution)
             }.onSuccess { outcome ->
                 if (outcome.queued) return@onSuccess
-                handleInteractionRemoved(
+                updatePendingInteraction(
                     interactionId = interaction.id,
                     fallbackSessionKey = interaction.sessionKey,
                     expectedHubGen = hubGen,
@@ -2078,8 +2004,9 @@ class SpatialAppController(
         }
     }
 
-    private fun handleInteractionRemoved(
+    private fun updatePendingInteraction(
         interactionId: String,
+        replacement: Interaction? = null,
         fallbackSessionKey: SessionKey? = null,
         expectedHubGen: Long? = null,
         expectedHubScope: HubScope? = null,
@@ -2100,37 +2027,11 @@ class SpatialAppController(
                 removedSessionKey = current.pendingInteractions.firstOrNull { it.id == interactionId }?.sessionKey
                 previousSubwindowKey = subwindowSessionKey(current)
                 val remaining = current.pendingInteractions.filterNot { it.id == interactionId }
-                val nextSubwindow = when (val mode = current.subwindowMode) {
-                    is SubwindowMode.NeedsYouReviewer -> {
-                        val stale = mode.interactionId == interactionId ||
-                            (mode.interactionId != null && remaining.none { it.id == mode.interactionId })
-                        if (stale) {
-                            val nextActionable = current.copy(pendingInteractions = remaining)
-                                .actionableInteractions
-                                .firstOrNull()
-                            reviewerAdvanced = true
-                            SubwindowMode.NeedsYouReviewer(nextActionable?.id)
-                        } else {
-                            reviewerAdvanced = false
-                            mode
-                        }
-                    }
-                    else -> {
-                        reviewerAdvanced = false
-                        mode
-                    }
-                }
-                val updated = current.copy(
-                    pendingInteractions = remaining,
-                    subwindowMode = nextSubwindow,
-                    selectedAgentSessionKey = if (reviewerAdvanced) {
-                        val nextId = (nextSubwindow as? SubwindowMode.NeedsYouReviewer)?.interactionId
-                        remaining.firstOrNull { it.id == nextId }?.sessionKey ?: current.selectedAgentSessionKey
-                    } else {
-                        current.selectedAgentSessionKey
-                    },
-                )
+                val pending = if (replacement == null) remaining else remaining + replacement
+                val updated = current.withPendingInteractions(pending)
                 nextSubwindowKey = subwindowSessionKey(updated)
+                reviewerAdvanced = current.subwindowMode is SubwindowMode.NeedsYouReviewer &&
+                    (updated.subwindowMode != current.subwindowMode || previousSubwindowKey != nextSubwindowKey)
                 updated
             }
             val departedKeys = buildSet {
@@ -2371,7 +2272,10 @@ class SpatialAppController(
         landOnAssistant: Boolean = false,
     ): LiveHubActivation? {
         val allowedUrls = filterAllowedHubUrls(address, candidates)
-        if (allowedUrls.isEmpty()) return null
+        if (allowedUrls.isEmpty()) {
+            _state.update { it.copy(pairingStatus = PairingStatus.Failed("invalid_hub_endpoint")) }
+            return null
+        }
         val activeAddress = allowedUrls.first()
         val previousResources = teardownActiveHubLocked(cancelPairing = false)
         val hubGen = lifecycleGen
@@ -2499,6 +2403,7 @@ class SpatialAppController(
 
     private data class SnapshotReconcileResult(
         val newlySelectedAssistant: SessionKey?,
+        val departedSubscriptions: SubscriptionWireDelta?,
         val reviewerChanged: Boolean,
         val nextReviewerKey: SessionKey?,
         val sessionsToSubscribe: List<SessionKey>,
@@ -2516,74 +2421,27 @@ class SpatialAppController(
         var nextReviewerKey: SessionKey? = null
         var reviewerChanged = false
         val effectiveMainId = mainAssistantId?.takeIf(String::isNotBlank) ?: _state.value.mainAssistantSessionId
-        val initialAssistant = sessions?.let { list ->
-            effectiveMainId?.let { id -> list.firstOrNull { it.assistant && it.sessionId == id } }
-                ?: list.firstOrNull { it.assistant }
-        }
+        val initialAssistant = sessions?.firstOrNull { it.assistant && it.sessionId == effectiveMainId }
+            ?: sessions?.firstOrNull { it.assistant }
         _state.update { current ->
-            newlySelectedAssistant = if (sessions != null && current.selectedAssistantSessionKey == null) {
-                initialAssistant?.key
-            } else {
-                null
-            }
-            val previousReviewerKey = subwindowSessionKey(current)
-            val nextSubwindow = if (interactions != null) {
-                when (val mode = current.subwindowMode) {
-                    is SubwindowMode.NeedsYouReviewer -> {
-                        val stale = mode.interactionId != null && interactions.none { it.id == mode.interactionId }
-                        if (stale) {
-                            val nextActionable = current.copy(pendingInteractions = interactions)
-                                .actionableInteractions
-                                .firstOrNull()
-                            reviewerChanged = true
-                            SubwindowMode.NeedsYouReviewer(nextActionable?.id)
-                        } else {
-                            reviewerChanged = false
-                            mode
-                        }
-                    }
-                    else -> {
-                        reviewerChanged = false
-                        mode
-                    }
-                }
-            } else {
-                reviewerChanged = false
-                current.subwindowMode
-            }
-            val updatedPending = interactions ?: current.pendingInteractions
-            val updated = current.copy(
+            val selected = current.selectedAssistantSessionKey ?: initialAssistant?.key
+            newlySelectedAssistant = selected.takeIf { current.selectedAssistantSessionKey == null }
+            val refreshed = current.copy(
                 machines = machines ?: current.machines,
                 sessions = sessions ?: current.sessions,
                 mainAssistantSessionId = mainAssistantId?.takeIf(String::isNotBlank) ?: current.mainAssistantSessionId,
-                selectedAssistantSessionKey = current.selectedAssistantSessionKey ?: if (sessions != null) initialAssistant?.key else null,
-                pendingInteractions = updatedPending,
-                subwindowMode = nextSubwindow,
-                selectedAgentSessionKey = if (reviewerChanged) {
-                    val nextId = (nextSubwindow as? SubwindowMode.NeedsYouReviewer)?.interactionId
-                    updatedPending.firstOrNull { it.id == nextId }?.sessionKey ?: current.selectedAgentSessionKey
-                } else {
-                    current.selectedAgentSessionKey
-                },
+                selectedAssistantSessionKey = selected,
             )
+            val updated = if (interactions == null) refreshed else refreshed.withPendingInteractions(interactions)
+            val previousKey = subwindowSessionKey(current)
             nextReviewerKey = subwindowSessionKey(updated)
-            departedReviewerKey = if (interactions != null && reviewerChanged && previousReviewerKey != nextReviewerKey) {
-                previousReviewerKey
-            } else {
-                null
-            }
+            reviewerChanged = interactions != null && current.subwindowMode is SubwindowMode.NeedsYouReviewer &&
+                (updated.subwindowMode != current.subwindowMode || previousKey != nextReviewerKey)
+            departedReviewerKey = previousKey?.takeIf { reviewerChanged && it != nextReviewerKey }
             updated
         }
-        val currentAfter = _state.value
+        val departed = departedReviewerKey?.let { buildCleanupDeltaLocked(listOf(it)) }
         val subPair = synchronized(terminalGridsLock) {
-            departedReviewerKey?.let { departed ->
-                if (!isTerminalInUseLocked(currentAfter, departed)) {
-                    activeTerminalSessions.remove(departed)
-                }
-                if (!isSessionInUseLocked(currentAfter, departed)) {
-                    subscribedSessions.remove(departed)
-                }
-            }
             newlySelectedAssistant?.let { subscribedSessions += it }
             if (reviewerChanged) {
                 nextReviewerKey?.let { subscribedSessions += it }
@@ -2592,6 +2450,7 @@ class SpatialAppController(
         }
         return SnapshotReconcileResult(
             newlySelectedAssistant = newlySelectedAssistant,
+            departedSubscriptions = departed,
             reviewerChanged = reviewerChanged,
             nextReviewerKey = nextReviewerKey,
             sessionsToSubscribe = subPair.first,
@@ -2649,6 +2508,7 @@ class SpatialAppController(
         }
         if (!isCurrentLiveConnection(hubGen, connection)) return
         messageTransport.onReady()
+        reconciled.departedSubscriptions?.let(::dispatchWireDelta)
         reconciled.newlySelectedAssistant?.let { key ->
             loadSessionItemsFor(
                 sessionKey = key,
@@ -2807,14 +2667,15 @@ class SpatialAppController(
                             current.copy(itemsBySession = current.itemsBySession + (key to merged))
                         }
                     }
-                    is InteractionEvent -> synchronized(hubStorageLock) {
-                        if (lifecycleGen != hubGen) return@collect
-                        _state.update { current ->
-                            val others = current.pendingInteractions.filterNot { it.id == event.interaction.id }
-                            current.copy(pendingInteractions = others + event.interaction)
-                        }
-                    }
-                    is InteractionResolvedEvent -> handleInteractionRemoved(
+                    is InteractionEvent -> updatePendingInteraction(
+                        interactionId = event.interaction.id,
+                        replacement = event.interaction,
+                        expectedHubGen = hubGen,
+                        expectedHubScope = hubScope,
+                        chatTransport = chatTransport,
+                        childScope = activeScope,
+                    )
+                    is InteractionResolvedEvent -> updatePendingInteraction(
                         interactionId = event.id,
                         expectedHubGen = hubGen,
                         expectedHubScope = hubScope,
@@ -2832,10 +2693,7 @@ class SpatialAppController(
     private fun teardownActiveHubLocked(cancelPairing: Boolean = true): Pair<DemoHub?, OkHttpHubConnection?> {
         pendingExternalPairing = null
         lifecycleGen += 1
-        if (cancelPairing) {
-            pairingJob?.cancel()
-            pairingJob = null
-        }
+        if (cancelPairing) pairing.cancel()
         localProbeJob?.cancel()
         localProbeJob = null
         paritySyncJob?.cancel()
@@ -2910,7 +2768,7 @@ class SpatialAppController(
 
     private fun restoreSavedHubIfPresent(context: Context): Boolean {
         val activation = synchronized(hubStorageLock) {
-            if (activeLiveConnection != null || activeDemoHub != null || pairingJob != null) return activeLiveConnection != null
+            if (activeLiveConnection != null || activeDemoHub != null || pairing.hasAttempt) return activeLiveConnection != null
             val stored = SecureHubStore.load(context) ?: return false
             connectLiveHubLocked(
                 hubId = stored.hubId,
@@ -2957,7 +2815,7 @@ class SpatialAppController(
     }
 
     internal fun applyInteractionResolvedForTest(interactionId: String) {
-        handleInteractionRemoved(interactionId = interactionId)
+        updatePendingInteraction(interactionId = interactionId)
     }
 
     internal fun reconcileLiveSnapshotForTest(

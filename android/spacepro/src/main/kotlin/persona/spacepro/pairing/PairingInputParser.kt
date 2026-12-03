@@ -1,5 +1,7 @@
 package persona.spacepro.pairing
 
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import persona.core.contracts.api.PairingRequest
 import persona.core.domain.Pairing
 import persona.core.hub.HubPairingClient
@@ -67,45 +69,28 @@ object PairingInputParser {
         )
     }
 
-    /**
-     * Returns true when a parsed pairing link targets local loopback (`127.0.0.1`, `localhost`, or `[::1]`)
-     * on the local Persona Hub ports (`18660` / `18662`), enabling zero-friction silent auto-pair over adb reverse.
-     */
-    fun isLoopbackPairing(parsed: ParsedPairingInput): Boolean {
-        val uri = runCatching { URI(parsed.url) }.getOrNull() ?: return false
-        val host = uri.host?.takeIf(String::isNotBlank) ?: return false
-        if (!isLoopbackHost(host)) return false
-        val port = uri.port
-        return port in AUTO_PAIR_LOOPBACK_PORTS
+    fun isLoopbackPairing(parsed: ParsedPairingInput): Boolean =
+        loopbackEndpoint(parsed.url)?.port in AUTO_PAIR_LOOPBACK_PORTS
+
+    fun isLoopbackUrl(rawUrl: String): Boolean = loopbackEndpoint(rawUrl) != null
+
+    /** A private ADB handoff can also select a nonstandard port on the local tunnel. */
+    fun isSilentAutoPairAllowed(parsed: ParsedPairingInput, explicitAutoPair: Boolean): Boolean {
+        val endpoint = loopbackEndpoint(parsed.url) ?: return false
+        return explicitAutoPair || endpoint.port in AUTO_PAIR_LOOPBACK_PORTS
     }
 
-    /** True when [rawUrl] is an HTTP(S) URL targeting strict local loopback (`127.0.0.1`, `localhost`, `[::1]`). */
-    fun isLoopbackUrl(rawUrl: String): Boolean {
-        val normalized = normalizeUrl(rawUrl) ?: return false
-        val uri = runCatching { URI(normalized) }.getOrNull() ?: return false
-        val host = uri.host?.takeIf(String::isNotBlank) ?: return false
-        return isLoopbackHost(host)
+    private fun loopbackEndpoint(rawUrl: String): HttpUrl? {
+        val endpoint = normalizeUrl(rawUrl)?.toHttpUrlOrNull() ?: return null
+        return endpoint.takeIf { canonicalLoopbackHost(it.host) != null }
     }
 
-    /**
-     * Authoritative guard for silent auto-pairing without user confirmation:
-     * only strict local loopback targets may ever bypass replacement confirmation (ports 18660/18662 by default,
-     * or any loopback port when an explicit ADB provisioning extra is present). Remote URLs always require confirmation.
-     */
-    fun isSilentAutoPairAllowed(parsed: ParsedPairingInput, explicitAutoPair: Boolean): Boolean =
-        isLoopbackPairing(parsed) || (explicitAutoPair && isLoopbackUrl(parsed.url))
-
-    internal fun isLoopbackHost(host: String): Boolean = canonicalLoopbackHost(host) != null
-
-    private fun canonicalLoopbackHost(host: String): String? {
-        val bare = host.lowercase().trim('[', ']')
-        if (bare == "localhost" || bare == "127.0.0.1") return bare
-        val bytes = parseIpv6Bytes(bare) ?: return null
-        return when (canonicalizeIpv6(bytes)) {
-            "::1" -> "[::1]"
-            "::ffff:7f00:1" -> "127.0.0.1"
-            else -> null
-        }
+    // OkHttp canonicalizes expanded IPv6 addresses before this lookup.
+    private fun canonicalLoopbackHost(parsedHost: String): String? = when (parsedHost) {
+        "localhost", "127.0.0.1" -> parsedHost
+        "::1" -> "[::1]"
+        "::ffff:7f00:1" -> "127.0.0.1"
+        else -> null
     }
 
     /**
@@ -175,147 +160,25 @@ object PairingInputParser {
     /** Pairing, restored endpoints and WebViews share Android's loopback-only cleartext policy. */
     internal fun normalizedHubTransport(uri: URI): String? {
         val host = uri.host ?: return null
-        if (uri.rawUserInfo != null) return null
-        val url = uri.toString()
-        return when (uri.scheme?.lowercase()) {
-            "https" -> url.takeIf { isSafeHostLiteralOrName(host) }
-            // An IPv4-mapped loopback still reaches IPv4. Use its permitted host spelling on every transport.
-            "http" -> canonicalLoopbackHost(host)?.let { url.replaceFirst(host, it) }
-            else -> null
-        }
+        if (uri.rawUserInfo != null || '%' in host || hasAmbiguousNumericHost(host)) return null
+        val parsed = uri.toString().toHttpUrlOrNull() ?: return null
+        if (parsed.isHttps) return uri.toString()
+
+        // Use a spelling present in the OS cleartext allowlist even for expanded or mapped loopback.
+        val loopback = canonicalLoopbackHost(parsed.host) ?: return null
+        return uri.toString().replaceFirst(host, loopback)
     }
 
-    /** Rejects malformed IPv6 literals and non-canonical numeric/octal/hex IPv4 literals on any scheme. */
-    internal fun isSafeHostLiteralOrName(host: String): Boolean {
-        val bare = host.trim().lowercase().trim('[', ']')
-        if (bare.isEmpty()) return false
-        if (':' in bare) {
-            return parseIpv6Bytes(bare) != null
-        }
-        val stripped = bare.removeSuffix(".")
-        if (stripped.isEmpty()) return false
-        val labels = stripped.split('.')
-        val allNumeric = labels.all { label ->
-            label.isNotEmpty() && (
-                label.all { ch -> ch in '0'..'9' } ||
-                    (label.startsWith("0x") && label.length > 2 && label.drop(2).all { ch -> ch in '0'..'9' || ch in 'a'..'f' })
-                )
-        }
-        if (allNumeric) {
-            return parseIpv4Bytes(stripped) != null
-        }
-        return true
-    }
+    private val numericLabel = Regex("(?i)(?:[0-9]+|0x[0-9a-f]+)")
 
-    /** Four decimal octets 0..255 without leading zeros (`010.0.0.1` is octal in Chromium/WHATWG URL). */
-    internal fun parseIpv4Bytes(raw: String): ByteArray? {
-        val labels = raw.split('.')
-        if (
-            labels.size != 4 ||
-            labels.any { label ->
-                label.isEmpty() ||
-                    label.length > 3 ||
-                    (label.length > 1 && label[0] == '0') ||
-                    !label.all { ch -> ch in '0'..'9' }
-            }
-        ) {
-            return null
+    private fun hasAmbiguousNumericHost(host: String): Boolean {
+        val bare = host.removeSurrounding("[", "]").removeSuffix(".")
+        if (':' in bare && '.' !in bare) return false
+        val parts = bare.substringAfterLast(':').split('.')
+        if (parts.any { !numericLabel.matches(it) }) return false
+        return parts.size != 4 || parts.any { part ->
+            val octet = part.toIntOrNull()
+            octet == null || octet !in 0..255 || part != octet.toString()
         }
-        val out = ByteArray(4)
-        for (i in 0 until 4) {
-            val v = labels[i].toIntOrNull() ?: return null
-            if (v !in 0..255) return null
-            out[i] = v.toByte()
-        }
-        return out
-    }
-
-    /** Parses a literal IPv6 address (with optional `::` and IPv4 tail) to 16 raw bytes with zero DNS lookups. */
-    internal fun parseIpv6Bytes(raw: String): ByteArray? {
-        val bare = raw.trim().lowercase().trim('[', ']')
-        if (bare.isEmpty() || !bare.contains(':') || bare.contains('%')) return null
-        val doubleColonIdx = bare.indexOf("::")
-        if (doubleColonIdx >= 0 && bare.indexOf("::", doubleColonIdx + 2) >= 0) return null
-
-        val leftStr = if (doubleColonIdx >= 0) bare.substring(0, doubleColonIdx) else bare
-        val rightStr = if (doubleColonIdx >= 0) bare.substring(doubleColonIdx + 2) else ""
-
-        fun parseSegmentGroup(part: String, allowIpv4Tail: Boolean): List<Int>? {
-            if (part.isEmpty()) return emptyList()
-            val tokens = part.split(':')
-            val hextets = mutableListOf<Int>()
-            for ((idx, tok) in tokens.withIndex()) {
-                if (tok.isEmpty()) return null
-                if (tok.contains('.')) {
-                    if (!allowIpv4Tail || idx != tokens.lastIndex) return null
-                    val v4 = parseIpv4Bytes(tok) ?: return null
-                    hextets += ((v4[0].toInt() and 0xFF) shl 8) or (v4[1].toInt() and 0xFF)
-                    hextets += ((v4[2].toInt() and 0xFF) shl 8) or (v4[3].toInt() and 0xFF)
-                } else {
-                    if (tok.length > 4 || !tok.all { it in '0'..'9' || it in 'a'..'f' }) return null
-                    hextets += tok.toInt(16)
-                }
-            }
-            return hextets
-        }
-
-        val left = parseSegmentGroup(leftStr, allowIpv4Tail = doubleColonIdx < 0) ?: return null
-        val right = if (doubleColonIdx >= 0) parseSegmentGroup(rightStr, allowIpv4Tail = true) ?: return null else emptyList()
-
-        val total = left.size + right.size
-        val hextets = if (doubleColonIdx >= 0) {
-            if (total >= 8) return null
-            left + List(8 - total) { 0 } + right
-        } else {
-            if (total != 8) return null
-            left
-        }
-
-        val out = ByteArray(16)
-        for (i in 0 until 8) {
-            out[i * 2] = ((hextets[i] ushr 8) and 0xFF).toByte()
-            out[i * 2 + 1] = (hextets[i] and 0xFF).toByte()
-        }
-        return out
-    }
-
-    /** Formats a 16-byte IPv6 address into RFC 5952 canonical compressed lowercase hex form. */
-    internal fun canonicalizeIpv6(bytes: ByteArray): String {
-        val hextets = IntArray(8) { i ->
-            ((bytes[i * 2].toInt() and 0xFF) shl 8) or (bytes[i * 2 + 1].toInt() and 0xFF)
-        }
-        var bestStart = -1
-        var bestLen = 0
-        var runStart = -1
-        var runLen = 0
-        for (i in 0 until 8) {
-            if (hextets[i] == 0) {
-                if (runStart < 0) runStart = i
-                runLen++
-                if (runLen > bestLen) {
-                    bestStart = runStart
-                    bestLen = runLen
-                }
-            } else {
-                runStart = -1
-                runLen = 0
-            }
-        }
-        if (bestLen < 2) {
-            return hextets.joinToString(":") { it.toString(16) }
-        }
-        val sb = StringBuilder()
-        var i = 0
-        while (i < 8) {
-            if (i == bestStart) {
-                sb.append("::")
-                i += bestLen
-            } else {
-                if (sb.isNotEmpty() && !sb.endsWith(":")) sb.append(':')
-                sb.append(hextets[i].toString(16))
-                i++
-            }
-        }
-        return sb.toString()
     }
 }

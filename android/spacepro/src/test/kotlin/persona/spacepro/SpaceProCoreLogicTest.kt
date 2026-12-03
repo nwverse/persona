@@ -1,5 +1,12 @@
 package persona.spacepro
 
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
+import persona.spacepro.state.PairingJobs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -27,13 +34,14 @@ import persona.spacepro.pairing.SpaceProPasswordLogin
 import persona.spacepro.remote.RfbProtocol
 import persona.spacepro.state.HubWebAccess
 import persona.spacepro.state.HubWebDestination
+import persona.spacepro.state.SubwindowMode
+import persona.spacepro.state.withPendingInteractions
 import persona.spacepro.state.OptimisticMessage
 import persona.spacepro.state.OptimisticStatus
 import persona.spacepro.state.RemoteScreenTarget
 import persona.spacepro.state.SecureHubStore
 import persona.spacepro.state.SpatialAppController
 import persona.spacepro.state.SpatialUiState
-import persona.spacepro.state.SubwindowMode
 import persona.spacepro.state.SubwindowTab
 import persona.spacepro.state.TranscriptRow
 import persona.spacepro.state.VoiceCaptureStatus
@@ -242,6 +250,48 @@ class SpaceProCoreLogicTest {
     }
 
     @Test
+    fun immediateAndSupersededPairingCallbacksHonorTheRegisteredJob() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val pairing = PairingJobs(Any())
+        val attempts = mutableListOf<Job>()
+        val committed = mutableListOf<Int>()
+        try {
+            repeat(2) { index ->
+                pairing.start(scope) { attempt ->
+                    attempts += attempt
+                    pairing.whileCurrent(attempt) { committed += index }
+                    awaitCancellation()
+                }
+            }
+            assertTrue(attempts.first().isCancelled)
+            pairing.whileCurrent(attempts.first()) { committed += 10 }
+            pairing.whileCurrent(attempts.last()) { committed += 2 }
+            pairing.cancel()
+            assertTrue(attempts.last().isCancelled)
+            pairing.whileCurrent(attempts.last()) { committed += 20 }
+            assertEquals(listOf(0, 1, 2), committed)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun reviewerPreservesCurrentRequestThenAdvancesToOldestRemainingSession() {
+        val first = Interaction(id = "first", machineId = "one", sessionId = "a", kind = "permission", createdAt = "2026-12-02T00:00:00Z")
+        val second = first.copy(id = "second", sessionId = "b", createdAt = "2026-12-02T01:00:00Z")
+        val state = SpatialUiState(
+            pendingInteractions = listOf(second, first),
+            selectedAgentSessionKey = second.sessionKey,
+            subwindowMode = SubwindowMode.NeedsYouReviewer(second.id),
+        )
+        assertEquals(SubwindowMode.NeedsYouReviewer(second.id), state.withPendingInteractions(listOf(first, second)).subwindowMode)
+        val advanced = state.withPendingInteractions(listOf(first))
+        assertEquals(SubwindowMode.NeedsYouReviewer(first.id), advanced.subwindowMode)
+        assertEquals(first.sessionKey, advanced.selectedAgentSessionKey)
+        assertEquals(SubwindowMode.NeedsYouReviewer(null), advanced.withPendingInteractions(emptyList()).subwindowMode)
+    }
+
+    @Test
     fun picoOsHooksExposeOnlySafeNavigationAndLocalDemoFunctions() {
         val ids = PicoOsHooks.declaredFunctions.map { it.id }
         assertTrue("persona.open_assistant" in ids)
@@ -361,6 +411,16 @@ class SpaceProCoreLogicTest {
         val beforeGen = controller.currentLifecycleGenForTest()
         controller.exitDemo()
         assertTrue(controller.currentLifecycleGenForTest() > beforeGen)
+    }
+
+    @Test
+    fun reconnectKeepsCachedMainAssistantWhenInboxIsUnavailable() {
+        val controller = SpatialAppController()
+        val secondary = Session(machineId = "desktop", sessionId = "secondary", assistant = true)
+        val main = secondary.copy(sessionId = "main")
+        controller.reconcileLiveSnapshotForTest(mainAssistantId = main.sessionId)
+        controller.reconcileLiveSnapshotForTest(sessions = listOf(secondary, main))
+        assertEquals(main.key, controller.state.value.selectedAssistantSessionKey)
     }
 
     @Test
