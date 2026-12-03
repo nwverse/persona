@@ -701,7 +701,9 @@ export class AgentWorkspace {
   }
   readOnly(row: ResourceRow): boolean {
     const data = row.data();
-    return !!Wire.text(data, 'read_only_reason') || Wire.bool(data, 'read_only') || Wire.text(data, 'source_kind') === 'codex_history';
+    const sid = row.session || row.id;
+    return !!Wire.text(data, 'read_only_reason') || Wire.bool(data, 'read_only') || Wire.text(data, 'source_kind') === 'codex_history' ||
+      sid.includes('@') || Wire.bool(data, 'is_subagent') || Wire.text(data, 'source_kind') === 'subagent_transcript';
   }
 
   async togglePin(row: ResourceRow, space: boolean = false): Promise<boolean> {

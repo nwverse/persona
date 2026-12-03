@@ -1,6 +1,7 @@
 import { EndpointConfig, HttpFailure } from '../platform/HubTransport';
 import { LocalStore } from '../platform/LocalStore';
 import { Wire, ChatMessage, ResourceRow } from './Wire';
+import type { BotmuxAttachmentMeta, BotmuxMessage } from '../core/BotmuxPresentation';
 import { TODO_LIST_SECTIONS } from './TodoViewWire';
 import { HubRepository } from './HubRepository';
 import { DemoTransport } from './DemoTransport';
@@ -121,6 +122,7 @@ const MAX_CACHED_OPERATIONS: number = 128;
 interface DemoPath {
   parts: string[];
   query: Record<string, string>;
+  paths: string[];
 }
 
 interface DemoTranslationJob {
@@ -207,16 +209,19 @@ function parsePath(path: string): DemoPath {
     return value;
   });
   const query: Record<string, string> = {};
+  const repeatedPaths: string[] = [];
+  const allowMultiPath = decoded[0] === 'machines' && decoded[2] === 'git' && decoded[3] === 'review';
   if (queryAt >= 0 && queryAt < path.length - 1) {
     for (const component of path.slice(queryAt + 1).split('&')) {
       if (!component) continue;
       const equals = component.indexOf('='), key = queryDecode(equals < 0 ? component : component.slice(0, equals));
       const value = queryDecode(equals < 0 ? '' : component.slice(equals + 1));
-      if (!key || Object.keys(query).includes(key)) throw new HttpFailure(400, 'demo_invalid_path');
+      if (!key || (!(allowMultiPath && key === 'path') && Object.keys(query).includes(key))) throw new HttpFailure(400, 'demo_invalid_path');
       query[key] = value;
+      if (allowMultiPath && key === 'path' && value) repeatedPaths.push(value);
     }
   }
-  return { parts: decoded, query: query };
+  return { parts: decoded, query: query, paths: repeatedPaths };
 }
 
 function rowFrom(data: DemoRecord, kind: string): ResourceRow {
@@ -247,6 +252,8 @@ export class DemoRepository extends HubRepository {
     'assistant_views',
     'assistant_html_bridge',
     'file_download',
+    'git_review',
+    'closeout.markdown.v1',
     'builtin_presets',
     'launcher_scope',
     'todo_view',
@@ -484,8 +491,33 @@ export class DemoRepository extends HubRepository {
         cloneRecord(capabilities), 'demo:pane-' + id, title, launcher, model, lastText, false, false, false, true, '2026-11-27T09:00:00Z']);
     const changelog = session('demo-agent-changelog', 'Prepare the changelog', 'working', 'working', '/demo/ReleaseDesk', 'docs', 'codex', 'gpt-5.3-codex', 'Drafting v2.4 changelog & verifying diffs...');
     const coverageId = 'demo-agent-changelog@coverage';
-    changelog['subagents'] = [demoRecord(['id', 'session_id', 'description', 'running', 'status', 'last_text'],
-      ['coverage', coverageId, 'Check release-note coverage', false, 'done', 'Each change has a release note.'])];
+    const wfAgentOneId = 'demo-agent-changelog@wf-a1';
+    const wfAgentTwoId = 'demo-agent-changelog@wf-a2';
+    changelog['subagents'] = [demoRecord(['id', 'session_id', 'type', 'description', 'tool_use_id', 'running', 'status', 'steps', 'model', 'tokens', 'last_text', 'last_tool'],
+      ['coverage', coverageId, 'audit', 'Check release-note coverage', 'demo-changelog-coverage', false, 'done', 4, 'claude-sonnet-4-6', 12400, 'Each change has a release note.', demoRecord(['id', 'name', 'summary'], ['demo-cov-tool', 'Read', 'CHANGELOG.md'])])];
+    changelog['workflows'] = [
+      demoRecord(
+        ['task_id', 'run_id', 'name', 'summary', 'status', 'running', 'phases', 'phase', 'phase_index', 'phase_count', 'tool_use_id', 'phase_stats', 'agents_started', 'agents_done', 'agents_failed', 'agents_running', 'tokens', 'calls', 'started_at', 'updated_at', 'agents'],
+        [
+          'demo-wf-parity', 'demo-wf-run-1', 'Release verification', 'Auditing changes and building host suite', 'running', true,
+          ['Audit', 'Build', 'Review'], 'Build', 2, 3, 'demo-changelog-wf',
+          [
+            demoRecord(['title', 'started', 'done', 'running', 'failed'], ['Audit', 1, 1, 0, 0]),
+            demoRecord(['title', 'started', 'done', 'running', 'failed'], ['Build', 1, 0, 1, 0]),
+            demoRecord(['title', 'started', 'done', 'running', 'failed'], ['Review', 0, 0, 0, 0])
+          ],
+          2, 1, 0, 1, 24800, 12, '2026-11-27T08:52:00Z', '2026-11-27T09:00:00Z',
+          [
+            demoRecord(['id', 'session_id', 'label', 'phase', 'running', 'status', 'model', 'tokens', 'calls', 'last_text', 'latest_tool'], [
+              'wf-a1', wfAgentOneId, 'Diff Auditor', 'Audit', false, 'done', 'gpt-5.3-codex', 11200, 6, 'Verified ReleaseDesk diffs.', demoRecord(['name', 'summary'], ['Read', 'src/release.ts'])
+            ]),
+            demoRecord(['id', 'session_id', 'label', 'phase', 'running', 'status', 'model', 'tokens', 'calls', 'last_text', 'latest_tool'], [
+              'wf-a2', wfAgentTwoId, 'Host Test Runner', 'Build', true, 'running', 'gpt-5.3-codex', 13600, 6, 'Running release-gate verification...', demoRecord(['name', 'summary'], ['Bash', 'npm test -- release-gate'])
+            ])
+          ]
+        ]
+      )
+    ];
     const changelogCaps = Wire.object(changelog, 'capabilities');
     changelogCaps['queue_send_now'] = true;
     changelogCaps['modes'] = true;
@@ -504,6 +536,40 @@ export class DemoRepository extends HubRepository {
     const archivedAgent = session('demo-agent-archived', 'Audit Q4 release tags', 'idle', 'offline', '/demo/ReleaseDesk', 'release/q4', 'claude', 'claude-sonnet-4-6', 'Archived release audit session from last week.');
     archivedAgent['archived'] = true;
     archivedAgent['updated_at'] = '2026-11-24T17:15:00Z';
+    const botmuxAgent = session('demo-agent-botmux', 'Release room Lark bridge', 'idle', 'done', '/demo/ReleaseDesk', 'main', 'claude', 'claude-sonnet-4-6', 'Replied in Release room thread.');
+    botmuxAgent['archived'] = true;
+    botmuxAgent['host'] = 'botmux';
+    botmuxAgent['host_kind'] = 'botmux';
+    botmuxAgent['botmux_external_trigger'] = true;
+    botmuxAgent['botmux_external_trigger_reason'] = 'Lark webhook relay handles external triggers';
+    botmuxAgent['updated_at'] = '2026-11-26T14:20:00Z';
+    const notesAgent = session('demo-agent-notes', 'Organize project notes', 'unread', 'done', '/demo/Notes', 'main', 'claude', 'claude-opus-4-6', 'Grouped 14 architecture notes by milestone.');
+    notesAgent['work'] = demoRecord(
+      ['kind', 'closeout', 'artifacts'],
+      [
+        'work',
+        demoRecord(
+          ['status', 'delivery', 'unblock', 'did', 'merged', 'deployed', 'verified', 'next', 'missing', 'checked'],
+          [
+            'done',
+            'notes-v2.4-summary',
+            'Release owner approves staging deploy window',
+            ['Grouped 14 architecture notes by milestone.', 'Verified offline KaTeX formulas and Mermaid workflow diagrams.'],
+            'yes',
+            'no',
+            '42/42 host suites green; offline bundle assets verified.',
+            'Tag release branch after design sign-off.',
+            'Staging deployment awaiting owner window.',
+            demoRecord(['merged', 'deployed', 'local_deployment'], ['yes', 'no', true])
+          ]
+        ),
+        [
+          demoRecord(['kind', 'ref'], ['pr', 'https://github.com/nwverse/persona/pull/22043']),
+          demoRecord(['kind', 'commit'], ['9faede56d']),
+          demoRecord(['kind', 'branch'], ['feat/harmony-wave27c-code-diagrams-closeout'])
+        ]
+      ]
+    );
     const reviewAgent = session('demo-agent-review', 'Review release checks', 'needs_you', 'idle', '/demo/ReleaseDesk', 'main', 'claude', 'claude-sonnet-4-6', 'Release audit ready · Awaiting plan approval');
     reviewAgent['context_tokens'] = 64000;
     reviewAgent['context_window'] = 200000;
@@ -513,8 +579,9 @@ export class DemoRepository extends HubRepository {
     this.sessionsData = [
       reviewAgent,
       changelog,
-      session('demo-agent-notes', 'Organize project notes', 'unread', 'done', '/demo/Notes', 'main', 'claude', 'claude-opus-4-6', 'Grouped 14 architecture notes by milestone.'),
-      archivedAgent
+      notesAgent,
+      archivedAgent,
+      botmuxAgent
     ];
     const mainSuggestions: DemoRecord[] = [
       demoRecord(['text', 'risky'], ['Summarize open release blockers', false]),
@@ -847,6 +914,21 @@ export class DemoRepository extends HubRepository {
         'export function verifyReleaseGate(checks: CheckResult[]): boolean {\n  return checks.every((item) => item.passed && !item.skipped);\n}'
       ])),
       this.toolResultItem('demo-changelog-edit', 'Updated /demo/ReleaseDesk/src/release.ts (+1/-1)'),
+      this.toolUseItem('Edit', 'demo-changelog-edit-md', demoRecord(['file_path', 'old_string', 'new_string'], [
+        '/demo/ReleaseDesk/CHANGELOG.md',
+        '# Changelog\n',
+        '# Changelog\n\n## v2.4.0\n- Foldable 3-column Live Workbench & Next Unread relay\n'
+      ])),
+      this.toolResultItem('demo-changelog-edit-md', 'Updated /demo/ReleaseDesk/CHANGELOG.md (+3/-0)'),
+      this.toolUseItem('Write', 'demo-changelog-write-notes', demoRecord(['file_path', 'content'], [
+        '/demo/ReleaseDesk/src/review-notes.ts',
+        'export const releaseReviewChecklist: string[] = [\n  \'Verify ReleaseGate\',\n  \'Inspect multi-file diffs\'\n];\n'
+      ])),
+      this.toolResultItem('demo-changelog-write-notes', 'Created /demo/ReleaseDesk/src/review-notes.ts (+4/-0)'),
+      this.toolUseItem('Workflow', 'demo-changelog-wf', demoRecord(['name', 'phases'], ['Release verification', ['Audit', 'Build', 'Review']])),
+      this.toolResultItem('demo-changelog-wf', 'Workflow Release verification running in Build phase'),
+      this.toolUseItem('Agent', 'demo-changelog-coverage', demoRecord(['description', 'subagent_type'], ['Check release-note coverage', 'audit'])),
+      this.toolResultItem('demo-changelog-coverage', 'Each change has a release note.'),
       this.toolUseItem('Bash', 'demo-changelog-test', demoRecord(['command', 'description'], ['npm test -- release-gate', 'Run release-gate checks'])),
       this.toolResultItem('demo-changelog-test', '42 passed, 0 failed (1.4s)'),
       this.item('assistant', 'The local draft groups the sample changes by feature and fix.\n\n### Highlights\n- **Foldable Workbench**: side-by-side Pulse, Code, and Machines panes\n- **Liquid Glass**: borderless inset-grouped cards across light & dark schemes\n\n### Fixes\n- Normalized per-core load labels (`Load 2.4 · 0.2/core`)\n- Prevented duplicate row subtitles on narrow screens\n\n```typescript\nexport interface ReleaseGateCheck {\n  readonly suite: string;\n  readonly passed: number;\n  readonly skipped: number;\n}\n\nexport function verifyReleaseGate(checks: readonly ReleaseGateCheck[]): boolean {\n  return checks.length > 0 && checks.every((item) => item.passed > 0 && item.skipped === 0);\n}\n```')
@@ -855,9 +937,45 @@ export class DemoRepository extends HubRepository {
       this.item('user', 'Compare /demo/ReleaseDesk/CHANGELOG.md with the release checklist and list any missing entries.'),
       this.item('assistant', 'Checked the changelog against the release checklist. Each change has a release note.')
     ]);
+    this.transcripts.set(this.transcriptKey(DEMO_MACHINE, wfAgentOneId), [
+      this.item('user', 'Audit the ReleaseDesk diff hunks in phase 1.'),
+      this.item('assistant', 'Diff Auditor inspected `src/release.ts`, `CHANGELOG.md`, and `src/review-notes.ts`. No regressions found.')
+    ]);
+    this.transcripts.set(this.transcriptKey(DEMO_MACHINE, wfAgentTwoId), [
+      this.item('user', 'Run the host verification suite in phase 2.'),
+      this.item('assistant', 'Running `npm test -- release-gate` across all modules...')
+    ]);
     this.transcripts.set(this.transcriptKey(DEMO_MACHINE, 'demo-agent-notes'), [
-      this.item('user', 'Summarize the architectural notes in `/demo/Notes`.'),
-      this.item('assistant', 'The sample notes are organized. This session is complete.\n\n- **Navigation**: 3-column tri-fold layout scales cleanly from 360vp to 1060vp+\n- **Offline Safety**: Demo data stays strictly in memory on-device')
+      this.item('user', 'Summarize the architectural notes in `/demo/Notes` with math and architecture diagrams.'),
+      this.item('assistant', 'The sample notes are organized. Energy invariant $E = mc^2$ and normalized weights:\n\n$$\n\\sum_{i=1}^{n} w_i = 1, \\quad \\Delta_{\\text{latency}} \\le 16\\text{ms}\n$$\n\n```mermaid\nflowchart TD\n  Notes["Architecture Notes"] --> Closeout["Closeout Card"]\n  Closeout --> Verify["42/42 Suites Green"]\n```\n\n```python\ndef weighted_score(weights: list[float], scores: list[float]) -> float:\n    return sum(w * s for w, s in zip(weights, scores))\n```\n\n### Persona work report\n- Status: done\n- Merged: yes\n- Deployed: no\n- Delivery: notes-v2.4-summary\n- Did: Grouped 14 architecture notes by milestone.\n- Verified: 42/42 host suites green\n---')
+    ]);
+    const botmuxInbound = this.item('user', '[Lark] Mina Example in Release room: Please verify the wave 27 closeout card.');
+    botmuxInbound['botmux'] = demoRecord(
+      ['kind', 'text', 'sender', 'sender_type', 'quoted', 'topic_context', 'thread', 'attachments', 'mentions', 'source'],
+      ['message', 'Please verify the wave 27 **closeout card** before tagging.', 'Mina Example', 'user', true, false, true, 1, ['ReleaseBot'], 'Lark']
+    );
+    const botmuxSentinel = this.item('assistant', 'BOTMUX_NOTHING_TO_SEND');
+    const botmuxTrigger = this.item('user', '[Trigger] Webhook follow-up on release card.');
+    botmuxTrigger['botmux'] = demoRecord(
+      ['kind', 'text', 'sender', 'sender_type', 'thread', 'source', 'voice'],
+      ['trigger', 'Can we deploy after staging checks finish?', 'Alex Example', 'user', true, 'Lark', true]
+    );
+    const botmuxReply = this.item('assistant', 'Closeout card verified: all 42 host suites pass; staging deployment awaits owner confirmation.');
+    botmuxReply['botmux'] = demoRecord(
+      ['kind', 'text', 'sender', 'sender_type', 'final', 'thread', 'source'],
+      ['reply', 'Closeout card verified: all **42** host suites pass; staging deployment awaits owner confirmation.', 'ReleaseBot', 'bot', true, true, 'Lark']
+    );
+    const botmuxCardOnly = this.item('assistant', '');
+    botmuxCardOnly['botmux'] = demoRecord(
+      ['kind', 'text', 'sender', 'sender_type', 'final', 'attachments', 'source'],
+      ['reply', '', 'ReleaseBot', 'bot', true, 0, 'Lark']
+    );
+    this.transcripts.set(this.transcriptKey(DEMO_MACHINE, 'demo-agent-botmux'), [
+      botmuxInbound,
+      botmuxSentinel,
+      botmuxTrigger,
+      botmuxReply,
+      botmuxCardOnly
     ]);
     this.transcripts.set(this.transcriptKey(DEMO_MACHINE, 'demo-archived-notes'), [
       this.item('user', 'Capture the Q4 design system alignment decisions.'),
@@ -1097,6 +1215,40 @@ export class DemoRepository extends HubRepository {
       const message = new ChatMessage(Wire.text(item, 'id'), Wire.text(item, 'role', 'assistant'), Wire.text(item, 'text'));
       message.at = Date.parse(Wire.text(item, 'ts')) || 0; message.itemId = message.id;
       message.textLang = Wire.text(item, 'text_lang');
+      if (item['botmux'] && typeof item['botmux'] === 'object') {
+        const bm = Wire.record(item['botmux']);
+        const bKind = Wire.text(bm, 'kind').trim();
+        if (bKind) {
+          const meta: BotmuxAttachmentMeta[] = [];
+          for (const m of Wire.rows(bm, 'attachment_meta')) {
+            const mk = Wire.text(m, 'kind').trim();
+            if (mk) {
+              meta.push({
+                kind: mk,
+                name: Wire.text(m, 'name').trim() || undefined,
+                mime_type: Wire.text(m, 'mime_type').trim() || undefined
+              });
+            }
+          }
+          const botmuxMsg: BotmuxMessage = {
+            kind: bKind,
+            text: Wire.text(bm, 'text'),
+            sender: Wire.text(bm, 'sender').trim() || undefined,
+            sender_type: Wire.text(bm, 'sender_type').trim() || undefined,
+            quoted: Wire.bool(bm, 'quoted'),
+            topic_context: Wire.bool(bm, 'topic_context'),
+            thread: Wire.bool(bm, 'thread'),
+            attachments: Math.max(0, Math.trunc(Wire.number(bm, 'attachments', 0))),
+            attachment_meta: meta,
+            mentions: Wire.strings(bm, 'mentions'),
+            source: Wire.text(bm, 'source').trim() || undefined,
+            final: Wire.bool(bm, 'final'),
+            voice: Wire.bool(bm, 'voice'),
+            truncated: Wire.bool(bm, 'truncated')
+          };
+          message.botmux = botmuxMsg;
+        }
+      }
       return message;
     });
   }
@@ -1119,6 +1271,9 @@ export class DemoRepository extends HubRepository {
 
   /** Add a user message and a clearly synthetic reply to this demo chat only. */
   sendLocal(row: ResourceRow, text: string): ChatMessage[] {
+    if ((row.session || row.id).includes('@') || Wire.bool(row.data(), 'is_subagent')) {
+      throw new HttpFailure(409, 'subagent_read_only');
+    }
     const value = nonEmpty(text, MAX_TEXT_BYTES);
     const session = this.chatTarget(row);
     this.appendChat(Wire.text(session, 'machine_id'), Wire.text(session, 'session_id'), value, 'local-send-' + (++this.counter));
@@ -1163,7 +1318,7 @@ export class DemoRepository extends HubRepository {
     if (resource === 'push') return this.pushRoute(parts, verb, input);
     if (resource === 'managers') return this.managers(parts, verb);
     if (resource === 'workspaces') return this.workspacesRoute(parts, verb);
-    if (resource === 'machines') return this.machinesRoute(parts, query, verb, input);
+    if (resource === 'machines') return this.machinesRoute(parts, query, verb, input, request.paths);
     if (resource === 'connectors') return this.connectorsRoute(parts, query, verb, input);
     if (resource === 'metrics') return this.allMetricsRoute(verb);
     if (resource === 'usage') return this.usageRoute(parts, query, verb);
@@ -2152,7 +2307,7 @@ export class DemoRepository extends HubRepository {
     return demoRecord(['default', 'managers'], [DEMO_MANAGER, rows]);
   }
 
-  private machinesRoute(parts: string[], query: Record<string, string>, method: string, body: DemoRecord): DemoRecord {
+  private machinesRoute(parts: string[], query: Record<string, string>, method: string, body: DemoRecord, multiPaths: string[] = []): DemoRecord {
     if (parts.length === 1 && method === 'GET') return demoRecord(['machines'], [[this.machineData()]]);
     if (parts.length === 5 && parts[1] === DEMO_MACHINE && parts[2] === 'launchers' && parts[4] === 'models' && method === 'GET') {
       const names = parts[3] === 'claude' ? ['sonnet','opus'] : parts[3] === 'codex' ? ['codex-demo'] : [];
@@ -2181,6 +2336,7 @@ export class DemoRepository extends HubRepository {
             'release-chime.wav',
             'preview-card.png',
             'src/release.ts',
+            'src/review-notes.ts',
             'tests/release.test.ts'
           ], false]
         );
@@ -2189,6 +2345,7 @@ export class DemoRepository extends HubRepository {
       if (parts.length === 3 && parts[2] === 'stat') return this.demoFileStat(query['path'] || '');
       if (parts.length === 4 && parts[2] === 'git' && parts[3] === 'status') return this.demoGitStatus();
       if (parts.length === 4 && parts[2] === 'git' && parts[3] === 'diff') return this.demoGitDiff(query['path'] || '');
+      if (parts.length === 4 && parts[2] === 'git' && parts[3] === 'review') return this.demoGitReview(query['cwd'] || '/demo/ReleaseDesk', multiPaths);
       if (parts.length === 4 && parts[2] === 'storage' && parts[3] === 'usage') return this.demoStorageUsage(query['path'] || '', query['rescan'] === '1');
     }
     if (parts.length === 3 && parts[1] === DEMO_MACHINE && parts[2] === 'spaces' && method === 'GET') {
@@ -2682,6 +2839,7 @@ export class DemoRepository extends HubRepository {
     const bodies: Record<string, string> = {
       'CHANGELOG.md': '# v2.4.0\n\n## Highlights\n- Foldable 3-column Live Workbench for tri-fold & tablet layouts\n- iOS 26 borderless Liquid Glass card hierarchy\n\n## Fixes\n- Per-core machine load formatting (`Load 2.4 · 0.2/core`)\n',
       'release.ts': 'export interface CheckResult {\n  name: string;\n  passed: boolean;\n  skipped?: boolean;\n}\n\nexport function verifyReleaseGate(checks: CheckResult[]): boolean {\n  return checks.every((item) => item.passed && !item.skipped);\n}\n',
+      'review-notes.ts': 'export const releaseReviewChecklist: string[] = [\n  \'Verify ReleaseGate\',\n  \'Inspect multi-file diffs\'\n];\n',
       'README.md': '# ReleaseDesk\n\nSynthetic sample workspace for offline Persona preview.\n\n1. Inspect files & diffs safely on-device.\n2. Review release checklist tasks and approval gates.\n',
       'metrics.csv': DEMO_METRICS_CSV,
       'benchmarks.tsv': DEMO_BENCHMARKS_TSV,
@@ -2731,6 +2889,84 @@ export class DemoRepository extends HubRepository {
     return demoRecord(['diff', 'truncated'], [diff, false]);
   }
 
+  private demoGitReview(cwd: string, paths: string[]): DemoRecord {
+    const cleanRoot = cwd.trim() || '/demo/ReleaseDesk';
+    const hunk = (header: string, oldStart: number, newStart: number, lines: string[]): DemoRecord =>
+      demoRecord(['header', 'old_start', 'new_start', 'lines'], [header, oldStart, newStart, lines]);
+    const file = (path: string, status: string, untracked: boolean, added: number, deleted: number, hunks: DemoRecord[]): DemoRecord =>
+      demoRecord(['path', 'status', 'untracked', 'added', 'deleted', 'binary', 'generated', 'refused', 'big', 'hunks'],
+        [path, status, untracked, added, deleted, false, false, false, false, hunks]);
+    const allFiles: DemoRecord[] = [
+      file('src/release.ts', 'modified', false, 2, 1, [
+        hunk('function verifyReleaseGate', 1, 1, [
+          ' export interface CheckResult {',
+          '   name: string;',
+          '   passed: boolean;',
+          '+  skipped?: boolean;',
+          ' }',
+          ' ',
+          ' export function verifyReleaseGate(checks: CheckResult[]): boolean {',
+          '-  return checks.every((item) => item.passed);',
+          '+  return checks.every((item) => item.passed && !item.skipped);',
+          ' }'
+        ])
+      ]),
+      file('CHANGELOG.md', 'modified', false, 3, 0, [
+        hunk('', 1, 1, [
+          ' # Changelog',
+          '+',
+          '+## v2.4.0',
+          '+- Foldable 3-column Live Workbench & Next Unread relay'
+        ])
+      ]),
+      file('src/review-notes.ts', 'added', true, 4, 0, [
+        hunk('', 0, 1, [
+          '+export const releaseReviewChecklist: string[] = [',
+          "+  'Verify ReleaseGate',",
+          "+  'Inspect multi-file diffs'",
+          '+];'
+        ])
+      ])
+    ];
+    const requested = paths.filter((p: string) => !!p.trim());
+    const filtered = requested.length > 0
+      ? allFiles.filter((f: DemoRecord) => requested.includes(Wire.text(f, 'path')))
+      : allFiles;
+    return demoRecord(['root', 'scope', 'truncated', 'files'], [cleanRoot, 'branch', false, filtered]);
+  }
+
+  private resolveDemoSubagentRecord(sessionId: string): DemoRecord | undefined {
+    const at = sessionId.indexOf('@');
+    if (at <= 0) return undefined;
+    const parentId = sessionId.slice(0, at);
+    const agentId = sessionId.slice(at + 1);
+    const parent = this.sessionsData.find((item: DemoRecord) => Wire.text(item, 'session_id') === parentId);
+    if (!parent) return undefined;
+    const archived = Wire.bool(parent, 'archived');
+    const makeRow = (agent: DemoRecord): DemoRecord => {
+      const running = Wire.bool(agent, 'running');
+      const title = Wire.text(agent, 'description') || Wire.text(agent, 'label') || Wire.text(agent, 'type') || agentId;
+      const caps = demoRecord(['read', 'send', 'interrupt', 'approve', 'terminal', 'attach', 'fork', 'rewind', 'rewind_code', 'edit_in_place', 'modes'],
+        [true, false, false, false, false, false, false, false, false, false, false]);
+      return demoRecord(
+        ['id', 'session_id', 'machine_id', 'manager', 'cwd', 'agent', 'title', 'last_text', 'updated_at', 'model', 'state', 'status', 'archived', 'parent_session_id', 'is_subagent', 'source_kind', 'read_only', 'can_fork', 'capabilities'],
+        [sessionId, sessionId, DEMO_MACHINE, DEMO_MANAGER, Wire.text(parent, 'cwd'), Wire.text(parent, 'launcher', 'claude'), title,
+          Wire.text(agent, 'last_text'), Wire.text(agent, 'updated_at'), Wire.text(agent, 'model'),
+          archived ? 'offline' : running ? 'working' : 'idle', archived ? 'offline' : running ? 'working' : Wire.text(agent, 'status', 'done'),
+          archived, parentId, true, 'subagent_transcript', true, false, caps]
+      );
+    };
+    for (const sub of Wire.rows(parent, 'subagents')) {
+      if (Wire.text(sub, 'id') === agentId || Wire.text(sub, 'session_id') === sessionId) return makeRow(sub);
+    }
+    for (const flow of Wire.rows(parent, 'workflows')) {
+      for (const agent of Wire.rows(flow, 'agents')) {
+        if (Wire.text(agent, 'id') === agentId || Wire.text(agent, 'session_id') === sessionId) return makeRow(agent);
+      }
+    }
+    return undefined;
+  }
+
   private sessionsRoute(parts: string[], method: string, body: DemoRecord, operationId: string): DemoRecord {
     if (parts.length === 1 && method === 'GET') return demoRecord(['sessions'], [cloneRecords(this.activeSessions())]);
     if (parts.length === 2 && parts[1] === 'archived' && method === 'GET')
@@ -2738,7 +2974,11 @@ export class DemoRepository extends HubRepository {
     if (parts.length === 1 && method === 'POST') return this.createAgentRecord(body);
     if (parts.length < 3 || parts[1] !== DEMO_MACHINE) throw new HttpFailure(404, 'demo_session_not_found');
     const sessionId = parts[2], action = parts[3] || '';
-    const session = this.sessionsData.find((item: DemoRecord) => Wire.text(item, 'machine_id') === parts[1] && Wire.text(item, 'session_id') === sessionId);
+    if (sessionId.includes('@') && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+      throw new HttpFailure(409, 'subagent_read_only');
+    }
+    const session = this.sessionsData.find((item: DemoRecord) => Wire.text(item, 'machine_id') === parts[1] && Wire.text(item, 'session_id') === sessionId) ||
+      this.resolveDemoSubagentRecord(sessionId);
     const record = session || this.conversationsData.find((item: DemoRecord) =>
       Wire.text(item, 'machine_id') === parts[1] && (Wire.text(item, 'session_id') || Wire.text(item, 'id')) === sessionId);
     if (!record) throw new HttpFailure(404, 'demo_session_not_found');

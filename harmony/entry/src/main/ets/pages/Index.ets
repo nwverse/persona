@@ -162,6 +162,7 @@ import type { StagedAgentFile, StagedAgentPhoto } from '../models/NewAgentAttach
 import { NavigationOrderSheet } from '../components/NavigationOrderSheet';
 import { sessionDisplayTitle } from '../core/SessionNaming';
 import { formatSharedDraftText } from '../core/XiaoYiRoutes';
+import { MarkdownRenderHost } from '../components/MarkdownRenderHost';
 
 type ChatMenuGroup = 'workspace' | 'controls' | 'chat';
 
@@ -6102,6 +6103,7 @@ struct Index {
       detentSelection:this.chatForward.expanded ? SheetSize.LARGE : forwardRestingDetent,
       preferType:SheetType.BOTTOM,dragBar:true,showClose:false,
       onDisappear:():void => { if (this.chatForward.isChoosing(this.detailModel)) this.chatForward.cancelPicker(); }})
+    MarkdownRenderHost()
     if (this.messageLift.current) {
       WithTheme({theme:nativeLookTheme(this.look,this.model.style,this.environment.dark),colorMode:this.environment.dark ? ThemeColorMode.DARK : ThemeColorMode.LIGHT}) {
         PhoneMessageLiftHostLayer({content:this.messageLift.current!.content})

@@ -4,6 +4,7 @@ import type { NextStepProposal, ToolTurnProjection, TranscriptItem } from '../co
 // Decode untrusted JSON at the transport boundary. Unknown keys never become executable actions.
 import type { BranchGroupMeta } from '../core/RewindEdit';
 import type { ReplyTokenUsage } from '../core/ChatDiagnostics';
+import type { BotmuxMessage } from '../core/BotmuxPresentation';
 
 export class Wire {
   static readonly legacyStartedBy: string = 'started_by_jarvis';
@@ -251,6 +252,7 @@ export interface ConversationRecapItem {
 
 export class ChatMessage {
   turnChanges?: TurnChangeSet;
+  botmux?: BotmuxMessage;
   id: string = '';
   role: string = 'assistant';
   recaps: ConversationRecapItem[] = [];
