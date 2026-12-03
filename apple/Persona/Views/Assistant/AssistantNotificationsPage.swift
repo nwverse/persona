@@ -122,6 +122,9 @@ struct AssistantNotificationsPage: View {
         .pageTitle(String(localized: "Notifications"))
         .refreshable { await store.load() }
         .task { await store.load() }
+        .onChange(of: TasksStore.shared.todos.count) { _, _ in
+            store.refreshDestinations()
+        }
         .accessibilityIdentifier("notifications-page")
     }
 
@@ -177,6 +180,8 @@ struct AssistantNotificationsPage: View {
 
 private struct AssistantNotificationRow: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.openLink) private var openLink
+    @Environment(\.pushInboxChat) private var pushChat
     let entry: AssistantNotificationEntry
     let busy: Bool
     let onToggleAck: () -> Void
@@ -200,54 +205,58 @@ private struct AssistantNotificationRow: View {
                 cardContent(hasDestination: false)
             }
 
-            HStack(spacing: Theme.Space.s) {
-                if let destination = entry.destination {
-                    Button {
-                        Haptics.tap()
-                        open(destination)
-                    } label: {
-                        HStack(spacing: Theme.Space.xs) {
-                            Text(openLabel(for: destination))
-                                .lineLimit(1)
-                            ThemedIcon(Theme.Icon.open)
-                                .font(Theme.Font.label)
-                                .accessibilityHidden(true)
+            if entry.destination != nil || entry.canAck {
+                HStack(spacing: Theme.Space.s) {
+                    if let destination = entry.destination {
+                        Button {
+                            Haptics.tap()
+                            open(destination)
+                        } label: {
+                            HStack(spacing: Theme.Space.xs) {
+                                Text(openLabel(for: destination))
+                                    .lineLimit(1)
+                                ThemedIcon(Theme.Icon.open)
+                                    .font(Theme.Font.label)
+                                    .accessibilityHidden(true)
+                            }
+                            .font(Theme.Font.labelStrong)
+                            .foregroundStyle(Color.primary)
+                            .padding(.horizontal, Theme.Space.m)
+                            .padding(.vertical, Theme.Space.sm)
+                            .background(Theme.Fill.well, in: .capsule)
                         }
-                        .font(Theme.Font.labelStrong)
-                        .foregroundStyle(Color.primary)
-                        .padding(.horizontal, Theme.Space.m)
-                        .padding(.vertical, Theme.Space.sm)
-                        .background(Theme.Fill.well, in: .capsule)
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("notifications.row.source.\(entry.id)")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("notifications.row.source.\(entry.id)")
-                }
 
-                Button {
-                    Haptics.tap()
-                    onToggleAck()
-                } label: {
-                    HStack(spacing: Theme.Space.xs) {
-                        if busy {
-                            ProgressView()
-                                .controlSize(.mini)
+                    if entry.canAck {
+                        Button {
+                            Haptics.tap()
+                            onToggleAck()
+                        } label: {
+                            HStack(spacing: Theme.Space.xs) {
+                                if busy {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                }
+                                Text(entry.isHandled
+                                     ? String(localized: "Reopen [Notifications]")
+                                     : String(localized: "Mark Handled [Notifications]"))
+                                    .lineLimit(1)
+                            }
+                            .font(Theme.Font.labelStrong)
+                            .foregroundStyle(entry.isHandled ? Color.secondary : Color.primary)
+                            .padding(.horizontal, Theme.Space.m)
+                            .padding(.vertical, Theme.Space.sm)
+                            .background(Theme.Fill.chip, in: .capsule)
                         }
-                        Text(entry.isHandled
-                             ? String(localized: "Reopen [Notifications]")
-                             : String(localized: "Mark Handled [Notifications]"))
-                            .lineLimit(1)
+                        .buttonStyle(.plain)
+                        .disabled(busy)
+                        .accessibilityIdentifier("notifications.row.ack.\(entry.id)")
                     }
-                    .font(Theme.Font.labelStrong)
-                    .foregroundStyle(entry.isHandled ? Color.secondary : Color.primary)
-                    .padding(.horizontal, Theme.Space.m)
-                    .padding(.vertical, Theme.Space.sm)
-                    .background(Theme.Fill.chip, in: .capsule)
-                }
-                .buttonStyle(.plain)
-                .disabled(busy)
-                .accessibilityIdentifier("notifications.row.ack.\(entry.id)")
 
-                Spacer(minLength: Theme.Space.flush)
+                    Spacer(minLength: Theme.Space.flush)
+                }
             }
         }
         .padding(Theme.Space.m)
@@ -299,6 +308,14 @@ private struct AssistantNotificationRow: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            ForEach(Array(entry.extraLines.enumerated()), id: \.offset) { _, line in
+                Text(line)
+                    .font(Theme.Font.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             if let reason = entry.heldReason {
                 HStack(alignment: .top, spacing: Theme.Space.xs) {
                     ThemedIcon(Theme.Icon.muted)
@@ -321,23 +338,29 @@ private struct AssistantNotificationRow: View {
 
     private func openLabel(for destination: AssistantNotificationDestination) -> String {
         switch destination {
-        case .conversation: String(localized: "Open Chat [Notifications]")
+        case .conversation, .session: String(localized: "Open Chat [Notifications]")
         case .todo: String(localized: "Open To-do [Notifications]")
+        case .url: String(localized: "Open Link [Notifications]")
         }
     }
 
     private func open(_ destination: AssistantNotificationDestination) {
-        let group = model.hub?.group ?? ""
+        let defaultGroup = model.hub?.group ?? ""
         switch destination {
         case .conversation(let machineID, let sessionID):
-            let key = SessionKey(group: group, machineID: machineID, sessionID: sessionID)
+            let key = SessionKey(group: defaultGroup, machineID: machineID, sessionID: sessionID)
             if model.session(key)?.assistant == false {
-                model.open(key)
+                model.openInPage(key, push: conversationAgentPush(pushChat))
             } else {
                 model.openAssistantConversation(key)
             }
+        case .session(let group, let machineID, let sessionID):
+            let key = SessionKey(group: group.isEmpty ? defaultGroup : group, machineID: machineID, sessionID: sessionID)
+            model.openInPage(key, push: conversationAgentPush(pushChat))
         case .todo(let todoID):
             TasksStore.shared.detailTask = todoID
+        case .url(let url):
+            openLink?(url)
         }
     }
 }
@@ -349,23 +372,28 @@ struct AssistantNotificationsActionBarEntry: View {
 
     var body: some View {
         let count = store.unhandledCount
-        if store.state != .unsupported, count > 0 {
-            Button {
-                Haptics.tap()
-                AppModel.shared.showShellPage(.notifications)
-            } label: {
-                HStack(spacing: Theme.Space.xs) {
-                    ThemedIcon(Theme.Icon.notification).accessibilityHidden(true)
-                    Text("Notifications").lineLimit(1)
-                    if let text = CountBadge.text(count) { Text(text).monospacedDigit() }
+        Group {
+            if store.state != .unsupported, count > 0 {
+                Button {
+                    Haptics.tap()
+                    AppModel.shared.showShellPage(.notifications)
+                } label: {
+                    HStack(spacing: Theme.Space.xs) {
+                        ThemedIcon(Theme.Icon.notification).accessibilityHidden(true)
+                        Text("Notifications").lineLimit(1)
+                        if let text = CountBadge.text(count) { Text(text).monospacedDigit() }
+                    }
+                    .dockCapsule(.plain)
+                    .background(Theme.pageBackground, in: .capsule)
+                    .fixedSize()
                 }
-                .dockCapsule(.plain)
-                .background(Theme.pageBackground, in: .capsule)
-                .fixedSize()
+                .buttonStyle(.plain)
+                .accessibilityLabel(String(localized: "Notifications, \(count) unhandled [Notifications]"))
+                .accessibilityIdentifier("action-bar.notifications")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(String(localized: "Notifications, \(count) unhandled [Notifications]"))
-            .accessibilityIdentifier("action-bar.notifications")
+        }
+        .tabActiveTask(id: store.lowDistractionEnabled) {
+            await store.pollWhileLowDistraction()
         }
     }
 }

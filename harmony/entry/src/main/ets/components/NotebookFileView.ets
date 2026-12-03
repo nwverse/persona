@@ -1,6 +1,7 @@
 import { image } from '@kit.ImageKit';
 import { util } from '@kit.ArkTS';
 import { webview } from '@kit.ArkWeb';
+import { encodeHtmlUtf8Base64, isSandboxInitialLoadUrl } from '../core/AssistantHTMLCard';
 import {
   buildNotebookHtmlSnippet,
   foldNotebookOutputLines,
@@ -102,6 +103,7 @@ struct NotebookHtmlOutput {
   private controller: webview.WebviewController = new webview.WebviewController();
   private attached: boolean = false;
   private allowBlankLoad: boolean = true;
+  private docPending: boolean = false;
 
   aboutToDisappear(): void {
     this.attached = false;
@@ -120,9 +122,10 @@ struct NotebookHtmlOutput {
   private loadSnippet(): void {
     if (!this.attached) return;
     this.allowBlankLoad = true;
+    this.docPending = true;
     try {
       const doc = buildNotebookHtmlSnippet(this.html, this.dark);
-      this.controller.loadData(doc, 'text/html', 'UTF-8', 'about:blank', 'about:blank');
+      this.controller.loadData(encodeHtmlUtf8Base64(doc), 'text/html', 'base64');
     } catch (_) {
       this.showText = true;
     }
@@ -161,11 +164,16 @@ struct NotebookHtmlOutput {
             this.loadSnippet();
           })
           .onLoadIntercept((event): boolean => {
-            if (event.data.isMainFrame() && event.data.getRequestUrl() === 'about:blank' && this.allowBlankLoad) {
-              this.allowBlankLoad = false;
+            if (event.data.isMainFrame() && this.allowBlankLoad && isSandboxInitialLoadUrl(event.data.getRequestUrl())) {
               return false;
             }
             return true;
+          })
+          .onPageEnd((): void => {
+            if (this.docPending) {
+              this.docPending = false;
+              this.allowBlankLoad = false;
+            }
           })
           .onErrorReceive((event): void => {
             if (event.request.isMainFrame()) {

@@ -307,4 +307,21 @@ test('DemoRichMediaFixtures, DemoRepository, RemoteDocument, and 4 locales are c
       assert.ok(src.includes(id), `missing ${id} in ${file}`);
     }
   }
+
+  const toolsSrc = readFileSync(new URL('../entry/src/main/ets/components/SessionTools.ets', import.meta.url), 'utf8');
+  assert.doesNotMatch(toolsSrc, /\.constraintSize\(\{minHeight:Math\.max\(34,20\*Math\.min\(this\.env\.fontScale/);
+  assert.ok(toolsSrc.includes('.height(Math.max(40, 20 * Math.min(this.env.fontScale, Tokens.interfaceScaleFor(15)) + 12))'));
+
+  const findRes = await repo.call('/api/v1/machines/demo-mac/fs/find?cwd=%2Fdemo%2FReleaseDesk');
+  assert.ok(findRes.files.includes('metrics.csv'));
+  assert.ok(findRes.files.includes('release-analysis.ipynb'));
+  assert.ok(findRes.files.includes('release-report.html'));
+  assert.ok(findRes.files.includes('release-chime.wav'));
+
+  for (const viewer of ['HTMLFileView.ets', 'NotebookFileView.ets']) {
+    const vSrc = readFileSync(new URL(`../entry/src/main/ets/components/${viewer}`, import.meta.url), 'utf8');
+    assert.ok(vSrc.includes("loadData(encodeHtmlUtf8Base64(doc), 'text/html', 'base64')"), `${viewer} uses base64 loadData`);
+    assert.ok(vSrc.includes('isSandboxInitialLoadUrl'), `${viewer} checks isSandboxInitialLoadUrl`);
+    assert.ok(vSrc.includes('.onPageEnd('), `${viewer} clears doc latch in onPageEnd`);
+  }
 });

@@ -1985,7 +1985,11 @@ func (s *Service) Action(ctx context.Context, a Action) (ActionResult, error) {
 
 // machineByName is the machine by its id, else by its name or ssh alias (any case).
 func (s *Service) machineByName(ctx context.Context, id string) (Device, bool) {
-	devices := s.devices(ctx)
+	return machineNamed(s.devices(ctx), id)
+}
+
+// machineNamed is machineByName in a machine list already read.
+func machineNamed(devices []Device, id string) (Device, bool) {
 	for _, m := range devices {
 		if m.ID == id {
 			return m, true

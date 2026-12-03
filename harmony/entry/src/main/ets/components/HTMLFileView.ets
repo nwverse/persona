@@ -1,5 +1,9 @@
 import { webview } from '@kit.ArkWeb';
-import { isAllowedSandboxSubresourceUrl } from '../core/AssistantHTMLCard';
+import {
+  encodeHtmlUtf8Base64,
+  isAllowedSandboxSubresourceUrl,
+  isSandboxInitialLoadUrl
+} from '../core/AssistantHTMLCard';
 import {
   HTMLInlineResult,
   HTMLResourceFetcher,
@@ -28,6 +32,7 @@ export struct HTMLFileView {
   private controller: webview.WebviewController = new webview.WebviewController();
   private attached: boolean = false;
   private allowBlankLoad: boolean = true;
+  private docPending: boolean = false;
   private ticket: number = 0;
 
   aboutToAppear(): void {
@@ -73,9 +78,10 @@ export struct HTMLFileView {
   private loadDocument(): void {
     if (!this.attached || !this.inlined) return;
     this.allowBlankLoad = true;
+    this.docPending = true;
     const doc = wrapIsolatedHTMLFile(this.inlined.html, this.scriptsEnabled, this.networkEnabled, this.env.dark);
     try {
-      this.controller.loadData(doc, 'text/html', 'UTF-8', 'about:blank', 'about:blank');
+      this.controller.loadData(encodeHtmlUtf8Base64(doc), 'text/html', 'base64');
     } catch (_) {}
   }
 
@@ -114,8 +120,7 @@ export struct HTMLFileView {
   }
 
   private handleLoadIntercept(reqUrl: string, isMainFrame: boolean): boolean {
-    if (isMainFrame && reqUrl === 'about:blank' && this.allowBlankLoad) {
-      this.allowBlankLoad = false;
+    if (isMainFrame && this.allowBlankLoad && isSandboxInitialLoadUrl(reqUrl)) {
       return false;
     }
     const lower = reqUrl.toLowerCase();
@@ -195,6 +200,12 @@ export struct HTMLFileView {
             })
             .onLoadIntercept((event): boolean => {
               return this.handleLoadIntercept(event.data.getRequestUrl(), event.data.isMainFrame());
+            })
+            .onPageEnd((): void => {
+              if (this.docPending) {
+                this.docPending = false;
+                this.allowBlankLoad = false;
+              }
             })
             .onInterceptRequest((event): WebResourceResponse => {
               return this.handleInterceptRequest(event.request.getRequestUrl());

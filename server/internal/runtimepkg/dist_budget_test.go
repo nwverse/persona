@@ -179,7 +179,8 @@ func TestDistBudget(t *testing.T) {
 	// recording the ones it continues (`.persona-driven`, #21257), adds 175 B (382,035 B).
 	// Assistant 48 KiB reply paging threshold, external output.txt detection without truncated_fields, and desktop :compact history suffix add 309 B (382,035 B -> 382,344 B).
 	// Acknowledging cancellations before native session creation adds 106 B.
-	const budget = 382_450
+	// Antigravity bounded sign-in grace replacement, auth-generation worker cutover, stale-process token reversion guard, and darwin active-file Keychain bypass add 2,501 B (382,450 B -> 384,951 B).
+	const budget = 384_951
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

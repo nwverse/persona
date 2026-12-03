@@ -137,3 +137,43 @@ func TestExternalWatchOnlyEventAllowsLegacyForwardClaim(t *testing.T) {
 		t.Fatalf("original legacy owner retry after watch completion = (%t, %v), want (true, nil)", ok, err)
 	}
 }
+
+func TestExternalWatchReleaseRestoresOneShotAndAllowsRetry(t *testing.T) {
+	d := open(t)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	mailRef := ref{Provider: "mail", Channel: "work"}
+	oneShot, err := d.CreateExternalWatch(ctx, "watch_release_once", w.ExternalWatchInput{
+		Title:       "Retry one-shot",
+		ExternalRef: mailRef,
+		OnMatch:     w.ExternalWatchActionNotify,
+		OneShot:     true,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, ok, err := d.ClaimExternalWatchHit(ctx, oneShot.ID, "ev-1", now)
+	if err != nil || !ok || claimed.Status != w.ExternalWatchCompleted || claimed.TriggerCount != 1 {
+		t.Fatalf("initial claim: %+v ok=%v err=%v", claimed, ok, err)
+	}
+	if err := d.ReleaseExternalWatchHit(ctx, oneShot.ID, "ev-1", now.Add(time.Second)); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	// Releasing an already-released key must be an idempotent no-op.
+	if err := d.ReleaseExternalWatchHit(ctx, oneShot.ID, "ev-1", now.Add(2*time.Second)); err != nil {
+		t.Fatalf("second release: %v", err)
+	}
+	restored, found, err := d.ExternalWatch(ctx, oneShot.ID)
+	if err != nil || !found || restored.Status != w.ExternalWatchActive || restored.TriggerCount != 0 {
+		t.Fatalf("restored watch = %+v found=%v err=%v", restored, found, err)
+	}
+	_, watched, err := d.ExternalInboxCaptureRefs(ctx, []ref{mailRef})
+	if err != nil || len(watched) != 1 || watched[0] != mailRef {
+		t.Fatalf("binding not re-enabled after release: %+v err=%v", watched, err)
+	}
+	retried, ok, err := d.ClaimExternalWatchHit(ctx, oneShot.ID, "ev-1", now.Add(3*time.Second))
+	if err != nil || !ok || retried.Status != w.ExternalWatchCompleted || retried.TriggerCount != 1 {
+		t.Fatalf("retry claim failed: %+v ok=%v err=%v", retried, ok, err)
+	}
+}

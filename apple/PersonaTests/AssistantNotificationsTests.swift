@@ -221,4 +221,147 @@ struct AssistantNotificationsTests {
         #expect(switched)
         #expect(store.unhandledCount == 0)
     }
+
+    @Test func mergesHubOnlyPushInterceptsWhenLowDistractionIsOnAndResolvesDestinations() async throws {
+        let now = try #require(JSON.parseDate("2026-12-03T10:00:00Z"))
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+
+        let hub = FakeHub()
+        hub.on("GET", listPath, json: #"{"notifications":[]}"#)
+        hub.on("GET", "/api/v1/push/ln-mode", json: #"{"enabled":true}"#)
+        hub.on("GET", "/api/v1/push/intercepts", json: #"""
+        {"intercepts":[
+          {"at":"2026-12-03T09:50:00Z","level":"P1","reason":"ln_p1_held","title":"Please verify fix","body":"Investigated slow /orders query","todo_id":"todo_orders","manager":"assistant"},
+          {"at":"2026-12-03T09:40:00Z","level":"P2","reason":"ln_p2_silent","title":"Agent finished","body":"Unit checks completed","machine_id":"mac-1","session_id":"agent-9","manager":"assistant"},
+          {"at":"2026-12-03T09:30:00Z","level":"P0","reason":"ln_dedup_12h","title":"PR follow-up","related_key":"https://example.com/pull/42","manager":"assistant"},
+          {"at":"2026-12-02T09:30:00Z","level":"P1","reason":"ln_p1_held","title":"Yesterday intercept should stay hidden"}
+        ]}
+        """#)
+
+        let store = AssistantNotificationsStore(
+            deps: .init(api: { hub.client }, report: { _ in }, toast: { _ in }, open: { _ in }),
+            knownTodoIDs: { ["todo_orders"] },
+            now: { now },
+            calendar: utc
+        )
+        store.configure(group: "g1", manager: "assistant", defaultManager: "assistant")
+        await store.load()
+
+        #expect(store.lowDistractionEnabled)
+        #expect(store.unhandledCount == 3)
+        #expect(store.entries.count == 3)
+        #expect(store.entries.allSatisfy { !$0.canAck })
+
+        #expect(store.entries[0].title == "Please verify fix")
+        #expect(store.entries[0].heldReason == .briefing)
+        #expect(store.entries[0].destination == .todo("todo_orders"))
+
+        #expect(store.entries[1].title == "Agent finished")
+        #expect(store.entries[1].heldReason == .silent)
+        #expect(store.entries[1].destination == .session(group: "", machineID: "mac-1", sessionID: "agent-9"))
+
+        #expect(store.entries[2].title == "PR follow-up")
+        #expect(store.entries[2].heldReason == .dedup12h)
+        #expect(store.entries[2].destination == .url(URL(string: "https://example.com/pull/42")!))
+    }
+
+    @Test func deduplicatesSameNotificationAcrossAssistantNotificationsAndPushIntercepts() async throws {
+        let now = try #require(JSON.parseDate("2026-12-03T10:00:00Z"))
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+
+        let hub = FakeHub()
+        hub.on("GET", listPath, json: #"""
+        {"notifications":[
+          {"id":"ntf_ln_1","kind":"notify_user","title":"Deploy ready","body":"Release candidate passed staging.","at":"2026-12-03T09:55:02Z","machine_id":"server","session_id":"s1","held":true,"held_reason":"ln_p1_held","ack":{"state":"unhandled"}},
+          {"id":"ntf_ln_done","kind":"notify_user","title":"Build retried","body":"Second run succeeded.","at":"2026-12-03T09:30:01Z","machine_id":"server","session_id":"s2","held":true,"held_reason":"ln_dedup_12h","ack":{"state":"handled","at":"2026-12-03T09:31:00Z"}}
+        ]}
+        """#)
+        hub.on("GET", "/api/v1/push/ln-mode", json: #"{"enabled":true}"#)
+        hub.on("GET", "/api/v1/push/intercepts", json: #"""
+        {"intercepts":[
+          {"at":"2026-12-03T09:55:00Z","level":"P1","reason":"ln_p1_held","title":"Deploy ready","body":"Release candidate passed staging.","machine_id":"server","session_id":"s1","manager":"assistant"},
+          {"at":"2026-12-03T09:30:00Z","level":"P1","reason":"ln_dedup_12h","title":"Build retried","body":"Second run succeeded.","machine_id":"server","session_id":"s2","manager":"assistant"},
+          {"at":"2026-12-03T09:55:10Z","level":"P1","reason":"ln_p1_held","title":"Deploy ready","also":["Verification pending"],"manager":"assistant"},
+          {"at":"2026-12-03T09:50:00Z","level":"P2","reason":"ln_p2_silent","title":"Agent finished: tests","body":"All green","machine_id":"mac-1","session_id":"agent-2","manager":"assistant"}
+        ]}
+        """#)
+        hub.on("POST", "/api/v1/assistant/notifications/ntf_ln_1/ack") { _ in
+            Data(#"""
+            {"notification":{"id":"ntf_ln_1","kind":"notify_user","title":"Deploy ready","body":"Release candidate passed staging.","at":"2026-12-03T09:55:02Z","machine_id":"server","session_id":"s1","held":true,"held_reason":"ln_p1_held","ack":{"state":"handled","at":"2026-12-03T09:56:00Z"}}}
+            """#.utf8)
+        }
+
+        let store = AssistantNotificationsStore(
+            deps: .init(api: { hub.client }, report: { _ in }, toast: { _ in }, open: { _ in }),
+            knownTodoIDs: { [] },
+            now: { now },
+            calendar: utc
+        )
+        store.configure(group: "g1", manager: "assistant", defaultManager: "assistant")
+        await store.load()
+
+        // Deploy ready appears once (from assistant/notifications, ackable); Build retried stays only in Handled;
+        // merged also strips Deploy ready and keeps Verification pending; hub-only Agent finished appears once.
+        let deployMatches = store.entries.filter { $0.title == "Deploy ready" }
+        #expect(deployMatches.count == 1)
+        #expect(deployMatches.first?.id == "ntf_ln_1")
+        #expect(deployMatches.first?.canAck == true)
+
+        #expect(store.unhandledEntries.map(\.title) == ["Verification pending", "Deploy ready", "Agent finished: tests"])
+        #expect(store.handledEntries.map(\.id) == ["ntf_ln_done"])
+        #expect(store.unhandledCount == 3)
+        #expect(store.handledCount == 1)
+
+        // Marking ntf_ln_1 handled moves it to Handled without resurrecting its duplicate push intercept.
+        await store.setAck(id: "ntf_ln_1", handled: true)
+        #expect(store.unhandledEntries.map(\.title) == ["Verification pending", "Agent finished: tests"])
+        #expect(store.handledEntries.map(\.id) == ["ntf_ln_1", "ntf_ln_done"])
+    }
+
+    @Test func hidesPushInterceptsWhenLowDistractionIsOffAndReactsToPushGradingEvent() async throws {
+        let rawOn = Data(#"{"type":"push_grading","enabled":true}"#.utf8)
+        guard case .pushGrading(let enabledOn) = ServerEvent.decode(rawOn) else {
+            Issue.record("expected .pushGrading(enabled: true)")
+            return
+        }
+        #expect(enabledOn)
+
+        let now = try #require(JSON.parseDate("2026-12-03T10:00:00Z"))
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+
+        var lnEnabled = false
+        let hub = FakeHub()
+        hub.on("GET", listPath, json: #"{"notifications":[]}"#)
+        hub.on("GET", "/api/v1/push/ln-mode") { _ in
+            Data("{\"enabled\":\(lnEnabled ? "true" : "false")}".utf8)
+        }
+        hub.on("GET", "/api/v1/push/intercepts", json: #"""
+        {"intercepts":[{"at":"2026-12-03T09:50:00Z","level":"P2","reason":"ln_p2_silent","title":"Agent finished","machine_id":"mac-1","session_id":"agent-9"}]}
+        """#)
+
+        let store = AssistantNotificationsStore(
+            deps: .init(api: { hub.client }, report: { _ in }, toast: { _ in }, open: { _ in }),
+            knownTodoIDs: { [] },
+            now: { now },
+            calendar: utc
+        )
+        store.configure(group: "g1")
+        await store.load()
+        #expect(!store.lowDistractionEnabled)
+        #expect(store.entries.isEmpty)
+        #expect(hub.sent("GET", "/api/v1/push/intercepts").isEmpty)
+
+        lnEnabled = true
+        await store.handlePushGradingChangedAndWait(enabled: true)
+        #expect(store.lowDistractionEnabled)
+        #expect(store.entries.map(\.title) == ["Agent finished"])
+
+        lnEnabled = false
+        await store.handlePushGradingChangedAndWait(enabled: false)
+        #expect(!store.lowDistractionEnabled)
+        #expect(store.entries.isEmpty)
+    }
 }

@@ -235,7 +235,9 @@ private fun PersonaRootContent(
                         ) {
                             SavedPromptsHost(displayed.savedPromptsConnection) {
                                 StarredMessagesHost(displayed.savedPromptsConnection) {
-                                    PersonaShell(displayed, openNavigation, services.copy(connection = displayed.connection, sessions = displayed.sessions, demo = displayed.demo != null), remember(shell) { AppShellHost(shell) })
+                                    OverviewPreferencesHost(displayed.savedPromptsConnection, displayed.identity) {
+                                        PersonaShell(displayed, openNavigation, services.copy(connection = displayed.connection, sessions = displayed.sessions, demo = displayed.demo != null), remember(shell) { AppShellHost(shell) })
+                                    }
                                 }
                             }
                         }
@@ -1001,7 +1003,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
                             settingsSheetStack.add(SettingsRoute)
                             settingsOpened = true
                         },
-                        onInbox = { sidebarDestination(InboxRoute) },
+                        onInbox = { sidebarDestination(InboxRoute) }, onOverview = { sidebarDestination(persona.android.navigation.OverviewRoute) }, overviewDot = needsYou.total > 0,
                         onKnowledge = { sidebarDestination(KnowledgeRoute) },
                         onTodos = { sidebarDestination(TodosRoute) }, todoCount = uncompletedTodosCount, showTodos = todosSupported,
                         inboxCount = inboxUnread, settingsCount = slotBadge.count, settingsDot = slotBadge.dot, settingsBadge = demoBadge,
@@ -1211,18 +1213,7 @@ internal fun PersonaShell(session: ShellSession, openNavigation: MutableState<((
             agentsEntries(navigator, agents, machine, { machine = it },
                 terminalPanes = terminalsAvailable, listNavigator = agentsListNavigator, listOwner = agentsListOwner,
                 listReplacement = if (merged) ({ AgentsEmptyPage(null) }) else null)
-            entry<SidebarScheduleRoute> {
-                AssistantAppHost(navigator) {
-                    val management = LocalAssistantHost.current?.management
-                    val scoped = remember(management, currentAssistant.id) { management?.forManager(currentAssistant.id) }
-                    AssistantProactiveScreen(
-                        onBack = navigator::back,
-                        onOpenConversation = { key -> navigator.navigate(ChatRoute(key.machineId, key.sessionId, ConversationKind.Assistant)) },
-                        onModelConfiguration = { purpose -> navigator.navigate(ModelPurposeRoute(purpose, currentAssistant.id)) },
-                        management = scoped,
-                    )
-                }
-            }
+            shellOverviewAndScheduleEntries(navigator, session, services, currentAssistant, sessions, todos, pending, shellNeedsYou, preferences.mutes, extensionSlots, ::showAssistantHome, ::sidebarDestination) { openWithCard(it, fromPage = true) }
             spaceEntries(navigator, agents)
             machineSpacesEntries(navigator, agents)
             chatEntries(navigator) {

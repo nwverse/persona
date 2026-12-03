@@ -509,8 +509,12 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	withdrawGone := false // withdraw_needs_user, but the task stopped waiting for the user meanwhile: nothing is written
 	var cancelCheckedAgents []TodoAgent
 	cancelWorkersGone := false
+	var staleCheckedAgents []TodoAgent
+	staleWorkersGone := false
 	if ledger && verdict == reviewCancelled {
 		cancelCheckedAgents, cancelWorkersGone = s.checkStaleInvestigationCancelWorkers(ctx, t)
+	} else if ledger && verdict == reviewAccepted && t.DoneAt == nil {
+		staleCheckedAgents, staleWorkersGone = s.probeConfirmedStaleWorkers(ctx, t)
 	}
 	if ownerDelivery != nil && ownerDelivery.notice != nil {
 		// Persist the promotion before closing. A later supervision_finish cannot fold this wake.
@@ -557,7 +561,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 					return false
 				}
 				if !(verdict == reviewCancelled && (currentInvestigationCancelAllowed(cur) || staleInvestigationCancelAllowed(cur, cancelCheckedAgents, cancelWorkersGone))) {
-					findingErr = s.investigationTransitionError(ctx, cur, cur.Supervision, park.Evidence)
+					findingErr = s.investigationTransitionErrorWithProbe(ctx, cur, cur.Supervision, park.Evidence, staleCheckedAgents, staleWorkersGone)
 				}
 				if findingErr == nil && verdict != reviewParked {
 					var acceptedChecks []ReviewCheck
@@ -1196,9 +1200,19 @@ func (s *Service) commitReviewedTodo(ctx context.Context, id string, close *task
 		s.loadSeen(ctx)
 		_ = s.loadTaskActivity(ctx)
 	}
+	allowStaleCancel := ledger == nil && !close.accepted
+	var cancelChecked, staleChecked []TodoAgent
+	var cancelGone, staleGone bool
+	if pre, ok := s.todoNow(id); ok && pre.DoneAt == nil {
+		if allowStaleCancel {
+			cancelChecked, cancelGone = s.checkStaleInvestigationCancelWorkers(ctx, pre)
+		} else {
+			staleChecked, staleGone = s.probeConfirmedStaleWorkers(ctx, pre)
+		}
+	}
 	s.todos.writing.Lock()
 	if current, ok := s.todoNow(id); ok && current.DoneAt == nil {
-		if err := s.reviewInvestigationCloseError(ctx, current, ledger == nil && !close.accepted); err != nil {
+		if err := s.reviewInvestigationCloseErrorLocked(ctx, current, allowStaleCancel, cancelChecked, cancelGone, staleChecked, staleGone); err != nil {
 			s.todos.writing.Unlock()
 			return nil, err
 		}
@@ -1211,14 +1225,13 @@ func (s *Service) commitReviewedTodo(ctx context.Context, id string, close *task
 	return row, err
 }
 
-func (s *Service) reviewInvestigationCloseError(ctx context.Context, t Todo, allowStaleCancellation bool) error {
+func (s *Service) reviewInvestigationCloseErrorLocked(ctx context.Context, t Todo, allowStaleCancellation bool, cancelChecked []TodoAgent, cancelGone bool, staleChecked []TodoAgent, staleGone bool) error {
 	if allowStaleCancellation {
-		checked, gone := s.checkStaleInvestigationCancelWorkers(ctx, t)
-		if t.Supervision == nil || t.Supervision.Investigation == nil || currentInvestigationCancelAllowed(t) || staleInvestigationCancelAllowed(t, checked, gone) {
+		if t.Supervision == nil || t.Supervision.Investigation == nil || currentInvestigationCancelAllowed(t) || staleInvestigationCancelAllowed(t, cancelChecked, cancelGone) {
 			return s.receivedFindingsCancelError(ctx, t)
 		}
 	}
-	return s.investigationCloseError(ctx, t)
+	return s.investigationCloseErrorWithProbe(ctx, t, staleChecked, staleGone)
 }
 
 // reviewDoneTodoLocked commits the closure while todos.writing is held and returns its post-commit effects.

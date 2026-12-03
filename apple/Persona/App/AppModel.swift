@@ -4146,6 +4146,10 @@ final class AppModel {
             #if os(iOS)
             if isHub { AssistantNotificationsStore.shared.invalidate(manager: manager) }
             #endif
+        case .pushGrading(let enabled):
+            #if os(iOS)
+            if isHub { AssistantNotificationsStore.shared.handlePushGradingChanged(enabled: enabled) }
+            #endif
         case .conversationTopics(let conversation, let version):
             ConversationTopicsStore.shared.invalidate(
                 conversation: conversation,
@@ -4388,6 +4392,7 @@ final class AppModel {
         case .savedPrompts: "assistant_saved_prompts"
         case .starredMessages: "assistant_starred"
         case .assistantNotifications: "assistant_notifications"
+        case .pushGrading: "push_grading"
         case .conversationTopics: "conversation_topics"
         case .assistantSettings: "assistant_settings"
         case .textLookupChanged: "text_lookup_changed"

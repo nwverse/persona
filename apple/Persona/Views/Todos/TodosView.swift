@@ -39,7 +39,8 @@ struct TodosView: View {
     /// the first.
     @StoredValue("todos.grouping") private var grouping = TodosGrouping.status
     @State private var calendarAnchor = Date.now
-    @State private var quickAdd: TodoCalendarSlot?
+    /// The "+" taps in the calendar: the calendar opens New To-Do, over a day's card when one is up (#21698).
+    @State private var calendarAdds = 0
     /// The to-do whose Delete To-Do asks first (the row's menu).
     @State private var deleting: TodoItem?
     @Environment(\.tabIsActive) private var inFront
@@ -68,7 +69,8 @@ struct TodosView: View {
             }
             if viewMode == .calendar {
                 TodoCalendarView(todos: store.scopedTodos, mode: $calendarMode, anchor: $calendarAnchor,
-                                 open: { openDetail(TodoDetailRoute(id: $0)) }, showList: { viewMode = .list })
+                                 open: { openDetail(TodoDetailRoute(id: $0)) }, showList: { viewMode = .list },
+                                 newToDo: calendarAdds)
             } else {
                 list
             }
@@ -80,7 +82,7 @@ struct TodosView: View {
             ToolbarItem(placement: .primaryAction) {
                 Button {
                     if viewMode == .calendar {
-                        quickAdd = TodoCalendarSlot(day: calendarAnchor, time: nil)
+                        calendarAdds += 1
                     } else {
                         creatingTitle = ""
                         creatingNotes = ""
@@ -94,9 +96,6 @@ struct TodosView: View {
         }
         .sheet(isPresented: $showCreate) {
             createSheet
-        }
-        .sheet(item: $quickAdd) { slot in
-            TodoQuickAddSheet(slot: slot)
         }
         .task {
             await store.refresh()
@@ -112,7 +111,6 @@ struct TodosView: View {
         // Another assistant is current: the list is its to-dos now, and one being written is the one before's.
         .onChange(of: model.assistantSwitches) {
             showCreate = false
-            quickAdd = nil
             openedGroups = []
         }
         // read when the page opens, and for the assistant made current (a project made meanwhile shows up)

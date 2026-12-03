@@ -1050,7 +1050,7 @@ export struct SessionTools {
               .responseRegion({ x: -3, y: 0, width: Tokens.controlBar, height: '100%' })
               .accessibilityText(tr('clear')).onClick(() => { this.fileQuery=''; this.fileSearchField.stopEditing(); }).id('session.files.query.clear')
           }
-        }.constraintSize({minHeight:Math.max(34,20*Math.min(this.env.fontScale,Tokens.interfaceScaleFor(15))+9)})
+        }.height(Math.max(40, 20 * Math.min(this.env.fontScale, Tokens.interfaceScaleFor(15)) + 12))
           .layoutWeight(1).backgroundColor(Colors.tertiaryFill).borderRadius(Tokens.radiusPanel)
         else Blank().layoutWeight(1)
         if (!this.isCompactPane) {
