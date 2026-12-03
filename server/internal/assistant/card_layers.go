@@ -3,6 +3,7 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"sort"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -216,6 +218,36 @@ var cardCategories = map[string]int{
 // cardCategoryOf is source's kind, 0 for none of the six or a source the table does not know.
 func cardCategoryOf(source string) int { return cardCategories[source] }
 
+// cardPushLevel derives a card's push level from its existing ledger category and ask_user decision rights.
+// Owner decisions interrupt, except a priority question, which can wait. Subscribed alerts and non-owner cards are P1.
+// Explicit escalation levels are handled by notifyInteractionAt, before this helper is called.
+func cardPushLevel(ix proto.Interaction) string {
+	return cardPushLevelForSource(inputCardSourceWithWhy(ix, false, ""), ix)
+}
+
+// cardPushLevelForSource is the pure level rule, kept apart from the source table so every category shares one switch.
+func cardPushLevelForSource(source string, ix proto.Interaction) string {
+	if ix.ToolName == cardAskUser {
+		if source == cardDecisionDirection {
+			var rights struct {
+				WhyOwner string `json:"why_owner"`
+			}
+			_ = json.Unmarshal(ix.ToolInput, &rights)
+			if strings.TrimSpace(rights.WhyOwner) == whyPriority {
+				return assistantwire.LevelP1
+			}
+		}
+		if source == cardAskUser && ix.DecisionClass == "" {
+			return assistantwire.LevelP1
+		}
+		return assistantwire.LevelP0
+	}
+	if cat := cardCategoryOf(source); cat >= cardCatDirection && cat <= cardCatInPerson {
+		return assistantwire.LevelP0
+	}
+	return assistantwire.LevelP1
+}
+
 // decisionCardSource maps a decision's why_owner to its fixed ledger source constant.
 // Empty or unknown why_owner falls back to legacy cardDecision (kind 1).
 func decisionCardSource(whyOwner string) string {
@@ -379,11 +411,18 @@ func (s *Service) inputCardSource(ix proto.Interaction, escalated bool) string {
 	return s.inputCardSourceWithWhy(ix, escalated, "")
 }
 
-// inputCardSourceWithWhy is inputCardSource with an escalation's why_owner when known.
+// inputCardSourceWithWhy is inputCardSource with an escalation's why_owner when known. It first checks the ask cache
+// that stores owner-turn sources only visible to the running Service.
 func (s *Service) inputCardSourceWithWhy(ix proto.Interaction, escalated bool, whyOwner string) string {
 	if v, ok := s.cardAsks.Load(ix.ID); ok {
 		return v.(string)
 	}
+	return inputCardSourceWithWhy(ix, escalated, whyOwner)
+}
+
+// inputCardSourceWithWhy derives the source without Service-owned ask state. It remains the single classification path
+// shared by the ledger and push level.
+func inputCardSourceWithWhy(ix proto.Interaction, escalated bool, whyOwner string) string {
 	if ix.ToolName == "ask_user" { // ask_user with wait false (ask_later.go) does not go through ask
 		if src := questionOwnerSource(ix); src != "" {
 			return src
