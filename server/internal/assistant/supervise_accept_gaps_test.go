@@ -176,6 +176,43 @@ func TestAcceptanceGapsIgnoreTurnsFromOtherRequests(t *testing.T) {
 	}
 }
 
+func TestAcceptanceGapsARKGenericPendingAndJoins(t *testing.T) {
+	// ARK review on 536e6b8: plain "<noun> pending" / "still pending" evidence and
+	// negation joined through and/while must also gate at the real task_review entry.
+	for _, tc := range []struct {
+		name, evidence string
+		gap            bool
+	}{
+		{"generic noun pending", "deployment pending", true},
+		{"still pending with be verb", "checks are still pending", true},
+		{"negation and-join", "Nothing failed and verification is pending", true},
+		{"negation while-join", "No blockers while CI pending", true},
+		{"directly negated pending", "It is not pending", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, todo := acceptanceGapTask(t, "The available work is complete.")
+			setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationModelLed })
+			checks := metChecks()
+			checks[0].Evidence = tc.evidence
+			before := len(todoNow(s, todo.ID).Supervision.Reviews)
+			_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{
+				"verdict": reviewAccepted, "note": "All work is finished", "checks": checks,
+			}))
+			current := todoNow(s, todo.ID)
+			if tc.gap {
+				if err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap") {
+					t.Fatalf("gap evidence was accepted: %v", err)
+				}
+				if current.DoneAt != nil || len(current.Supervision.Reviews) != before {
+					t.Fatal("refusal mutated task or audit")
+				}
+			} else if err != nil || current.DoneAt == nil {
+				t.Fatalf("negated pending should accept and close: err=%v done=%v", err, current.DoneAt != nil)
+			}
+		})
+	}
+}
+
 func TestAcceptanceGapsARKNegationClauseAndCopulaLessCompletion(t *testing.T) {
 	// ARK review on 69da60a: a leading negation must not exempt a later contrast
 	// clause carrying a real gap, while copula-less pending-completion wording
@@ -263,6 +300,24 @@ func TestAcceptanceGapEvidenceBoundaries(t *testing.T) {
 		{"No tests failed however CI pending", true},
 		// Copula-less completions are still completions, not pending gaps.
 		{"Pending checks complete", false}, {"Pending items resolved", false}, {"Pending tests finished", false},
+		// ARK review on 536e6b8: any explicit "<noun> pending" / "still pending",
+		// not only the ci/checks/verification nouns.
+		{"deployment pending", true}, {"screenshots pending", true},
+		{"CI is still pending", true}, {"checks are still pending", true}, {"The build is still pending", true},
+		// ...but negated or completed pending wording stays safe.
+		{"No deployment pending", false}, {"Nothing is pending", false}, {"All reviews are complete", false},
+		// Mid-sentence direct negation of the pending tail must not be generic gaps.
+		{"It is not pending", false}, {"Deployment is not still pending", false},
+		// The negation scope hole also applies to and/yet/while joins (ARK on 536e6b8).
+		{"Nothing failed and verification is pending", true},
+		{"Nothing failed while verification is pending", true},
+		{"No blockers, yet CI pending", true},
+		// "not yet" must keep matching after teaching the splitter about "yet".
+		{"Tests are not yet complete", true}, {"not yet done", true},
+		// Splitting on and/while must not turn a completed second clause into a gap.
+		{"No errors and all checks pass", false},
+		{"Nothing failed and deployment is complete", false},
+		{"No blockers while the release is live", false},
 	} {
 		if got := acceptanceEvidenceHasGap(tc.text); got != tc.gap {
 			t.Errorf("%q: gap=%v want %v", tc.text, got, tc.gap)
