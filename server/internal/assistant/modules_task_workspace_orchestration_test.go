@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 func workspaceOrchestrationPostgres(t *testing.T) (*todoEnv, *repositorystore.Store) {
@@ -82,13 +83,21 @@ func TestTaskWorkspaceHierarchySummariesPostgres(t *testing.T) {
 	}
 	parent := e.create("Prepare the release")
 	target := piece("Publish the package", parent.ID)
+	sibling := piece("Prepare the release notes", parent.ID)
+	idleChild := piece("Assemble the archive", target.ID)
+	grandchild := piece("Verify the archive checksum", idleChild.ID)
 	review := piece("Review release notes", target.ID)
 	verify := piece("Verify the package", target.ID)
 	delivered := piece("Run the smoke tests", target.ID)
 	cancelled := piece("Publish the old package", target.ID)
 	waiting := piece("Verify after sign-off", target.ID)
 	prerequisite := e.create("Approve the release")
-	piece("Check the wording", review.ID)
+	e.sessions("server", proto.Session{SessionID: "release-worker", Status: proto.StatusWorking, State: proto.StateWorking})
+	e.must(http.MethodPut, "/api/v1/todos/"+sibling.ID+"/agents/server/release-worker", "")
+	storeTodoViewState(t, st.DB, sibling.ID, db.TodoStateRecord{Lifecycle: "open", ExecutionState: "running"})
+	for _, id := range []string{parent.ID, idleChild.ID, grandchild.ID} {
+		storeTodoViewState(t, st.DB, id, db.TodoStateRecord{Lifecycle: "open", ExecutionState: "idle"})
+	}
 	for _, phase := range []struct{ id, state string }{{review.ID, reviewPending}, {verify.ID, reviewUserCheck}} {
 		_, _, err := e.s.updateSupervision(ctx, phase.id, func(v *Supervision) bool {
 			v.State = phase.state
@@ -102,12 +111,14 @@ func TestTaskWorkspaceHierarchySummariesPostgres(t *testing.T) {
 			t.Fatalf("close %s: %t, %v", id, closed, err)
 		}
 	}
-	_, err := e.s.AddTodoBlocker(ctx, waiting.ID, todoBlockerKindTodoDone, prerequisite.ID, "")
-	mustDo(t, err)
+	for _, id := range []string{waiting.ID, grandchild.ID} {
+		_, err := e.s.AddTodoBlocker(ctx, id, todoBlockerKindTodoDone, prerequisite.ID, "")
+		mustDo(t, err)
+	}
 	wantPhases := map[assistantwire.TaskID]assistantwire.CoreTaskPhase{
 		assistantwire.TaskID(review.ID): assistantwire.CoreTaskPhaseWorking, assistantwire.TaskID(verify.ID): assistantwire.CoreTaskPhasePendingReview,
 		assistantwire.TaskID(delivered.ID): assistantwire.CoreTaskPhaseDone, assistantwire.TaskID(cancelled.ID): assistantwire.CoreTaskPhaseCancelled,
-		assistantwire.TaskID(waiting.ID): assistantwire.CoreTaskPhaseWaiting,
+		assistantwire.TaskID(waiting.ID): assistantwire.CoreTaskPhaseWaiting, assistantwire.TaskID(idleChild.ID): assistantwire.CoreTaskPhaseIdle,
 	}
 	ids := make([]assistantwire.TaskID, 0, len(wantPhases))
 	for id := range wantPhases {
@@ -122,6 +133,18 @@ func TestTaskWorkspaceHierarchySummariesPostgres(t *testing.T) {
 			byID := make(map[assistantwire.TaskID]assistantwire.TaskSummary, len(core.Tasks))
 			for _, row := range core.Tasks {
 				byID[row.ID] = row
+			}
+			if item := byID[assistantwire.TaskID(sibling.ID)]; item.Phase != assistantwire.CoreTaskPhaseWorking {
+				t.Fatalf("active sibling = %+v, want working", item)
+			}
+			if item := byID[assistantwire.TaskID(grandchild.ID)]; item.Phase != assistantwire.CoreTaskPhaseWaiting ||
+				item.Wait == nil || item.Wait.Kind != assistantwire.TaskWaitKindDependency {
+				t.Fatalf("active grandchild = %+v, want a dependency wait", item)
+			}
+			for _, id := range []string{parent.ID, idleChild.ID} {
+				if item := byID[assistantwire.TaskID(id)]; item.Phase != assistantwire.CoreTaskPhaseIdle || item.Wait != nil {
+					t.Fatalf("Core summary %s = %+v, want its own idle phase without a wait", id, item)
+				}
 			}
 			st.mu.Lock()
 			st.full, st.displays = 0, nil
@@ -150,6 +173,14 @@ func TestTaskWorkspaceHierarchySummariesPostgres(t *testing.T) {
 			slices.Sort(wantScope)
 			if v2 && (len(displays) != 1 || !slices.Equal(slices.Sorted(slices.Values(displays[0])), wantScope)) {
 				t.Errorf("projected state scope = %v, want one batch of %v", displays, wantScope)
+			}
+			tool := repositoryAddCall(t.Context(), e.s, "workspace_hierarchy_get", fmt.Sprintf(`{"task_id":%q}`, target.ID))
+			if tool.IsError || len(tool.Content) != 1 {
+				t.Fatalf("workspace_hierarchy_get: %+v", tool)
+			}
+			fromTool := pureCoreJSON[assistantwire.WorkspaceHierarchy](t, []byte(tool.Content[0].Text))
+			if !reflect.DeepEqual(fromTool, got) {
+				t.Errorf("MCP hierarchy = %+v, want the HTTP hierarchy %+v", fromTool, got)
 			}
 		})
 	}
