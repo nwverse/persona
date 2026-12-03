@@ -97,7 +97,7 @@ func TestParkWaitReadingPersistenceAndProgress(t *testing.T) {
 			}
 		})
 	}
-	restarted.Progress = &TaskProgress{Text: "Still queued, checked again", Evidence: []string{"https://example.com/build/1"}, At: time.Now().Add(time.Hour)}
+	restarted.Progress = &TaskProgress{Text: "Still queued, checked again", Evidence: []string{"https://example.com/build/1", "Still queued; checked again at a later time"}, At: time.Now().Add(time.Hour)}
 	got, err := restarted.nextParkReading(p, nil)
 	if err != nil || got.Count != 2 {
 		t.Fatalf("repeated report or clock reset count: %+v %v", got, err)
