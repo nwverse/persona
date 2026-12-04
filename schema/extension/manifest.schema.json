@@ -419,6 +419,7 @@
         "api": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/APIItem"}},
         "assistant": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/AssistantItem"}},
         "mcp_servers": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/MCPServerItem"}},
+        "mcp_tools": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"$ref": "#/$defs/MCPToolItem"}},
         "ui": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/UIItem"}},
         "track_kinds": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/TrackKindItem"}},
         "agent_sources": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/AgentSourceItem"}},
@@ -1151,6 +1152,34 @@
         "deny": {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"}, "description": "Tools never callable. Any other tool goes by the conversation's permission mode."}
       },
       "required": ["id", "command"]
+    },
+    "MCPToolName": {
+      "type": "string",
+      "x-id": "MCPToolName",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$",
+      "description": "The tool's name, starting with the extension id without '-' and then '_' (example-notes: examplenotes_find); a letter first, a-z0-9_ only, at most 64 characters."
+    },
+    "MCPToolAccess": {
+      "type": "string",
+      "enum": ["read", "write"],
+      "description": "What an assistant tool does: read only reads; write acts on the user's behalf (sends, changes, deletes)."
+    },
+    "MCPToolInputSchema": {
+      "description": "The tool's parameters as a JSON Schema object (type object), at most 16 KB, with no enum the stricter model APIs refuse.",
+      "x-opaque": "A JSON Schema shown to the model; the hub checks its shape at install and never reads its values."
+    },
+    "MCPToolItem": {
+      "description": "A tool the extension gives the assistant, declared in the manifest so the hub reads and checks it at install (docs/extensions/extensions.md \"Assistant tools (`mcp_tools`, #13401)\"). Its id is the tool's name; the program speaks the protocol. Serving the tools comes in later #13401 PRs.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {"$ref": "#/$defs/MCPToolName"},
+        "description": {"type": "string", "minLength": 1, "maxLength": 2000, "description": "What the tool does, for the model; translated in l10n's mcp_tools.<name>.description."},
+        "input_schema": {"$ref": "#/$defs/MCPToolInputSchema"},
+        "access": {"$ref": "#/$defs/MCPToolAccess"},
+        "agents": {"type": "boolean", "description": "The coding Agents Persona starts get the tool too; honoured only for a package from the official marketplace or one under extension dev. Without it only the assistant's conversations get it."}
+      },
+      "required": ["id", "description", "input_schema", "access"]
     },
     "UIItem": {
       "description": "A place in the apps the extension draws (docs \"UI slots\").",
