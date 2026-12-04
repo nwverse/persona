@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/utterance/utteranceadapt"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -31,13 +32,18 @@ const (
 	atItem = "at:"
 )
 
-// Host is what the queue reads of the manager that holds it.
+// Host is what the queue reads of the manager that holds it: two of platform.Base's abilities, so the manager's
+// service is its host as it is.
 type Host interface {
-	// Store is the manager's database; nil without one, and then the queue keeps nothing.
-	Store() Store
+	// Store is the manager's database; nil without one, and then the queue keeps nothing. The queue reads it through
+	// its own interface (Store), which the database answers.
+	Store() platform.Store
 	// Logf writes a line to the manager's log. The queue never passes it the owner's words.
 	Logf(format string, args ...any)
 }
+
+// storeTimeout bounds a deletion the manager waits for (DropConversation).
+const storeTimeout = 30 * time.Second
 
 // Store is owner_utterances (db/owner_utterances.go): only the manager reads and writes it.
 type Store interface {
@@ -61,7 +67,8 @@ func (w Words) store() Store {
 	if w.host == nil {
 		return nil
 	}
-	return w.host.Store()
+	st, _ := w.host.Store().(Store)
+	return st
 }
 
 // OwnerWordsLine is the owner's words in a user line the chat search index kept (its body, chatsearch.IndexText), as
@@ -185,12 +192,14 @@ func agentSendItem(clientMsgID string, at time.Time) string {
 	return atItem + at.UTC().Format(time.RFC3339Nano)
 }
 
-// DropConversation deletes the lines kept from a conversation the owner deleted.
+// DropConversation deletes the lines kept from a conversation the owner deleted, waiting at most storeTimeout.
 func (w Words) DropConversation(ctx context.Context, machine, session string) error {
 	st := w.store()
 	if st == nil {
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, storeTimeout)
+	defer cancel()
 	return st.DropOwnerUtterances(ctx, machine, session)
 }
 

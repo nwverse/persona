@@ -35,17 +35,18 @@ import (
 // backfillMax is the most lines read from each store in one run: a window holding more says so.
 const backfillMax = 200_000
 
-// BackfillStore is what the backfill reads, and writes without --dry-run.
+// BackfillStore is what the backfill reads, and writes without --dry-run (Tables: whether it has the queue's table).
 type BackfillStore interface {
 	SearchUserItemsBetween(ctx context.Context, from, to time.Time, limit int) ([]db.SearchHitRow, error)
 	OwnerInputEventsBetween(ctx context.Context, kind string, from, to time.Time) ([]db.WorkEvent, error)
 	PutOwnerUtterance(ctx context.Context, r db.OwnerUtteranceRow) (bool, error)
+	Tables(ctx context.Context) ([]string, error)
 }
 
 var _ BackfillStore = (*db.DB)(nil)
 
-// Open opens the manager's database for the backfill: read-only for a dry run, else for writing (and then it says so
-// when the database has no owner_utterances yet). Its close lets it go.
+// Open opens the manager's database for the backfill: read-only for a dry run (which needs no owner_utterances table
+// yet), else for writing. Its close lets it go.
 type Open func(ctx context.Context, dryRun bool) (st BackfillStore, close func(), err error)
 
 // Command is `assistant owner-utterances backfill --since T --until T [--dry-run] [--sample N]`, on the database open
@@ -85,6 +86,15 @@ func Command(ctx context.Context, args []string, stdout, stderr io.Writer, open 
 		return err
 	}
 	defer closeStore()
+	if !*dryRun {
+		tables, err := st.Tables(ctx)
+		if err == nil && !slices.Contains(tables, "owner_utterances") {
+			err = errors.New("it has no owner_utterances yet: run a build with the queue first")
+		}
+		if err != nil {
+			return fmt.Errorf("the manager's database: %w", err)
+		}
+	}
 	return Backfill(ctx, st, since.UTC(), until.UTC(), *dryRun, *sample, stdout)
 }
 

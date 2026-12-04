@@ -121,10 +121,10 @@ func (p weeklyReviewPort) OwnerAgentWords(ctx context.Context, from, to time.Tim
 	}
 	var out []modapi.WeeklyReviewAgentWords
 	for _, e := range events {
-		if e.Kind != ownerAgentInputEvent || e.At.Before(from) || !e.At.Before(to) {
+		if e.Kind != ownerwords.OwnerInputEvent || e.At.Before(from) || !e.At.Before(to) {
 			continue
 		}
-		text := ownerAgentInputText(e.Detail)
+		text := ownerwords.OwnerInputText(e.Detail)
 		if text == "" {
 			continue
 		}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
@@ -15,21 +14,9 @@ import (
 )
 
 // The wiring of the queue of the owner's own words (internal/assistant/ownerwords, docs/assistant/owner-utterances.md):
-// the service hands it its database and log (ownerWordsHost) and calls it where the manager learns of the owner's
-// lines, deletes a conversation, prunes its work events, serves module ports and runs `assistant owner-utterances`.
-
-// ownerWordsHost is what the queue reads of the service.
-type ownerWordsHost struct{ s *Service }
-
-func (h ownerWordsHost) Store() ownerwords.Store {
-	st, _ := h.s.store().(ownerwords.Store)
-	return st
-}
-
-func (h ownerWordsHost) Logf(format string, args ...any) { h.s.logf(format, args...) }
-
-// ownerWords is the queue over this service; it holds no state of its own.
-func (s *Service) ownerWords() ownerwords.Words { return ownerwords.New(ownerWordsHost{s: s}) }
+// the service is its host, and the hooks where the manager learns of the owner's lines, deletes a conversation, prunes
+// its work events and serves module ports call it. It holds no state, so the service has no field for it.
+func (s *Service) ownerWords() ownerwords.Words { return ownerwords.New(s) }
 
 // noteOwnerConversationLines keeps the owner's lines of a page the chat search index just stored for the conversation
 // c (searchRead, under its write fence), named as the weekly review names it, within the work events' retention.
@@ -38,9 +25,9 @@ func (s *Service) noteOwnerConversationLines(ctx context.Context, c proto.Sessio
 	s.ownerWords().ConversationLines(ctx, c, title, rows, items, now.Add(-workKeep))
 }
 
-// noteOwnerAgentUtterance keeps a message the owner's app sent the Agent ref, as noteOwnerAgentInput recorded it, in a
-// counted background write like the work event beside it. A session of the health space is left out; the Agent's tab,
-// directory and title are read off its node's list when it is there.
+// noteOwnerAgentUtterance keeps a message the owner's app sent the Agent ref (noteOwnerAgentInput) in a counted
+// background write like the work event beside it, with the Agent's tab, directory and title when its node lists it;
+// never one to a session of the health space.
 func (s *Service) noteOwnerAgentUtterance(ref SessionRef, text, clientMsgID string, at time.Time) {
 	send := utteranceadapt.Record{At: at, Machine: ref.MachineID, Session: ref.SessionID, Text: text}
 	if c, ok := s.nodeSession(ref.MachineID, ref.SessionID); ok {
@@ -57,24 +44,10 @@ func (s *Service) noteOwnerAgentUtterance(ref SessionRef, text, clientMsgID stri
 	})
 }
 
-// dropOwnerUtterances deletes the lines the queue kept from a conversation the owner deleted.
-func (s *Service) dropOwnerUtterances(ctx context.Context, machine, session string) error {
-	ctx, cancel := context.WithTimeout(ctx, searchCallTimeout)
-	defer cancel()
-	return s.ownerWords().DropConversation(ctx, machine, session)
-}
-
-// pruneOwnerUtterances deletes the lines older than the work events' retention, in the same pass.
-func (s *Service) pruneOwnerUtterances(ctx context.Context, now time.Time) {
-	s.ownerWords().Prune(ctx, now.Add(-workKeep))
-}
-
-// OwnerUtterancesCommand is `personad assistant owner-utterances backfill --since T --until T [--dry-run] [--sample
-// N]` (ownerwords.Command) against the built-in manager's database, found as the other assistant commands find it:
-// read-only for a dry run (which needs no owner_utterances table yet), else for writing into the table a build with the
-// queue made.
+// OwnerUtterancesCommand is `assistant owner-utterances backfill …` (ownerwords.Command) on the built-in manager's
+// database, found as the other assistant commands find it, and opened read-only for a dry run.
 func OwnerUtterancesCommand(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	open := func(ctx context.Context, dryRun bool) (ownerwords.BackfillStore, func(), error) {
+	return ownerwords.Command(ctx, args, stdout, stderr, func(ctx context.Context, dryRun bool) (ownerwords.BackfillStore, func(), error) {
 		cfg, err := readHubConfig()
 		if err != nil {
 			return nil, nil, err
@@ -92,17 +65,6 @@ func OwnerUtterancesCommand(ctx context.Context, args []string, stdout, stderr i
 		if err != nil {
 			return nil, nil, fmt.Errorf("the built-in manager's database %s: %w", db.DatabaseName(url), err)
 		}
-		if !dryRun {
-			tables, err := d.Tables(ctx)
-			if err == nil && !slices.Contains(tables, "owner_utterances") {
-				err = fmt.Errorf("it has no owner_utterances yet: run a build with the queue first")
-			}
-			if err != nil {
-				d.Close()
-				return nil, nil, fmt.Errorf("the built-in manager's database %s: %w", db.DatabaseName(url), err)
-			}
-		}
 		return d, d.Close, nil
-	}
-	return ownerwords.Command(ctx, args, stdout, stderr, open)
+	})
 }

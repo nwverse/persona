@@ -13,17 +13,20 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
 // Store is owner_utterances in memory, and what the backfill reads (Lines: the chat search index's user lines; Events:
-// session_work_events). Its zero value is an empty database.
+// session_work_events; NoTable: a database from before the queue). Its zero value is an empty database.
 type Store struct {
-	mu     sync.Mutex
-	rows   []db.OwnerUtteranceRow
-	next   int64
-	Lines  []db.SearchHitRow
-	Events []db.WorkEvent
+	mu      sync.Mutex
+	rows    []db.OwnerUtteranceRow
+	next    int64
+	Lines   []db.SearchHitRow
+	Events  []db.WorkEvent
+	NoTable bool
 }
 
 var (
@@ -139,18 +142,32 @@ func (s *Store) Correct(id int64, corrected string) {
 	}
 }
 
+// Tables names the queue's table unless NoTable says this database was made before it.
+func (s *Store) Tables(context.Context) ([]string, error) {
+	if s.NoTable {
+		return nil, nil
+	}
+	return []string{"owner_utterances"}, nil
+}
+
 // Host is a queue's host over Database (none: a manager without a database), logging to Log when it is set.
 type Host struct {
 	Database *Store
 	Log      func(format string, args ...any)
 }
 
+// database is the manager's database as a host hands it over: Database beside settings in memory.
+type database struct {
+	*platformtest.MemStore
+	*Store
+}
+
 // Store is Database, or none.
-func (h Host) Store() ownerwords.Store {
+func (h Host) Store() platform.Store {
 	if h.Database == nil {
 		return nil
 	}
-	return h.Database
+	return database{MemStore: &platformtest.MemStore{}, Store: h.Database}
 }
 
 // Logf logs to Log.

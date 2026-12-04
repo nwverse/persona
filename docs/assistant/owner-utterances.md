@@ -60,9 +60,11 @@ a channel, a source and words; a triage needs a verdict (a task id for `task` an
 prompt version, and `not_owner` moves the line to that state; a reader names both ends of its window. Its adapter
 `utteranceadapt` converts between the core, the rows and the port.
 
-The package `ownerwords` (application layer) holds the writers, the port and the backfill behind a small `Host` (the
-manager's database and log); the manager's root package only wires it (`owner_utterances_wire.go`), adding no field to its
-service. `ownerwords/ownerwordstest` is its fake host and in-memory database for tests.
+The package `ownerwords` (application layer) holds the writers, the port, the backfill and the owner-input record's
+rule (`OwnerInput`) behind a small `Host`: two of `platform.Base`'s abilities (`Store`, `Logf`), so the manager's
+service is its host as it is. The manager's root package only wires it (`owner_utterances_wire.go`, the name the root
+package ratchet's allowance rows grant #22402) and calls it from the existing hooks, adding no field to its service.
+`ownerwords/ownerwordstest` is its fake host and in-memory database for tests.
 
 ## Masking
 

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -61,7 +62,7 @@ func TestWeeklyReviewDigestReading(t *testing.T) {
 		return db.WorkEvent{At: when, MachineID: machine, SessionID: session, Kind: "triaged", Detail: map[string]any{"line": line}}
 	}
 	told := func(machine, session string, when time.Time, text string) db.WorkEvent {
-		return db.WorkEvent{At: when, MachineID: machine, SessionID: session, Kind: ownerAgentInputEvent, Detail: map[string]any{"text": text}}
+		return db.WorkEvent{At: when, MachineID: machine, SessionID: session, Kind: ownerwords.OwnerInputEvent, Detail: map[string]any{"text": text}}
 	}
 	st := &weeklyReviewDigestStore{memStore: &memStore{},
 		hits: []db.SearchHitRow{
