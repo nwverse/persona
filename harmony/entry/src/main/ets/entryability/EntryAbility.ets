@@ -23,7 +23,11 @@ import { LIVE_VIEW_BACKGROUND_GRACE_MS } from '../core/FleetLiveState';
 import { Wire } from '../models/Wire';
 import { AgentViewCore } from '../models/AgentViews';
 import { clearAgentListSortCaches, nativeAgentViews } from '../core/AgentListAdapter';
-import { clearNativeCoreCaches, registerNativeCoreProjections } from '../platform/NativeCore';
+import {
+  clearNativeCoreCaches,
+  registerNativeCoreContinuity,
+  registerNativeCoreProjections
+} from '../platform/NativeCore';
 import { registerNativeScreenVideoDecoder } from '../platform/NativeScreenVideoAdapter';
 import { nativeMemoryOptimizer } from '../platform/NativeMemoryOptimizer';
 import { KnowledgeRecording } from '../models/KnowledgeRecording';
@@ -88,12 +92,15 @@ export default class EntryAbility extends UIAbility {
   private pendingXiaoYiRoute: string = '';
   private drainingWidgetToggles: boolean = false;
   private reconcilingBackgroundFlag: boolean = false;
+  private lastColdStartMs: number = 0;
   private unsubscribeNet: (() => void) | undefined;
   private unsubscribeTaskCancel: (() => void) | undefined;
+  coldStartElapsedMs(): number { return this.lastColdStartMs; }
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     // Sessions from an older manager get their five-phase view from the shared core (#15397).
     AgentViewCore.fallback = nativeAgentViews;
     registerNativeCoreProjections();
+    registerNativeCoreContinuity();
     registerNativeScreenVideoDecoder();
     TranscriptModel.snapshotPacker = packTranscriptSnapshot;
     ClientModel.registerMemoryTrimHook((_level: number): void => {
@@ -184,6 +191,9 @@ export default class EntryAbility extends UIAbility {
     this.receiveContinuation(want, launchParam);
     if (want.action === NOTIFICATION_ACTION || want.action === LIVE_VIEW_ACTION) this.pendingNotification = Wire.record(want.parameters);
     client.initialize(this.context).then(() => {
+      if (client.bootstrapMetrics) {
+        this.lastColdStartMs = client.bootstrapMetrics.totalMs;
+      }
       if (client.demo) {
         nativeWorkScheduler.cancelPeriodicRefresh(this.context);
       } else if (client.profile.id) {
