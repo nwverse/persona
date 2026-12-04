@@ -80,20 +80,6 @@ func (f *Facts) ResolveConversation(main, conversation string) outcome.Of[custod
 	})
 }
 
-// ClassName is c as the wire and the work events name it: "return", "decision" or "notice".
-func ClassName(c custody.Class) string {
-	var w className
-	c.Accept(&w)
-	return w.name
-}
-
-// className writes the class it is told as its name.
-type className struct{ name string }
-
-func (w *className) VisitReturn()   { w.name = "return" }
-func (w *className) VisitDecision() { w.name = "decision" }
-func (w *className) VisitNotice()   { w.name = "notice" }
-
 // Party is a conversation (kind conversation, named by its session alone) or an agent session (kind agent) as a
 // custody party. Any other kind is read as an agent only when it names a machine, so an unknown kind from a newer
 // manager never makes a conversation answer for an agent it did not start.

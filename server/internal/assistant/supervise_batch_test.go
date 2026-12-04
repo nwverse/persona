@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
+	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -71,12 +71,21 @@ func TestSupervisionSignalCustodyClasses(t *testing.T) {
 		{superviseSignal{Kind: sigCheck, Report: checkNoProgressReport}, "notice"},
 		{superviseSignal{Kind: sigInbox}, "notice"},
 	} {
-		got := custodyadapt.ClassName(tc.g.custodyClass())
+		got := "notice"
+		switch tc.g.custodyClass() {
+		case custody.ClassReturn():
+			got = "return"
+		case custody.ClassDecision():
+			got = "decision"
+		}
 		if got != tc.want {
 			t.Errorf("%s/%s: class %s, want %s", tc.g.Kind, tc.g.Report, got, tc.want)
 		}
-		if tc.g.immediate() != (tc.want != "notice") || tc.g.waitsOnDecision() != tc.g.immediate() {
-			t.Errorf("%s/%s: immediate %v, waits on decision %v", tc.g.Kind, tc.g.Report, tc.g.immediate(), tc.g.waitsOnDecision())
+		if tc.g.immediate() != (tc.want != "notice") {
+			t.Errorf("%s/%s: immediate %v", tc.g.Kind, tc.g.Report, tc.g.immediate())
+		}
+		if tc.want != "notice" && tc.g.handoffKind() != tc.want {
+			t.Errorf("%s/%s: hand-off kind %s, want %s", tc.g.Kind, tc.g.Report, tc.g.handoffKind(), tc.want)
 		}
 	}
 }
@@ -222,6 +231,8 @@ func TestSupervisionBatchImmediateReleasesWholeRecipientDigest(t *testing.T) {
 	}
 }
 
+// An idle wake goes out with the next digest (a Return signal, #22427), which looks at its session again when it goes:
+// a wakeup the Agent scheduled meanwhile keeps the idle back, an expired or stopped one does not.
 func TestSupervisionBatchImmediateRescreensReleasedIdleWake(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -237,26 +248,25 @@ func TestSupervisionBatchImmediateRescreensReleasedIdleWake(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, f, todo := newSupervisedService(t)
-			shortSupervise(t, s)
-			s.superviseTimes.cooldown = time.Hour
+			superviseTimed(t, s, heldSuperviseTimings())
 			sid := todo.Agents[0].SessionID
 			now := time.Now()
-			s.toldRecipient("conv1", now)
 			sess := proto.Session{SessionID: sid, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusDone,
 				State: proto.StateUnread, LastText: "synthetic turn complete", UpdatedAt: now.Add(-time.Minute)}
 			f.setSessions("box", sess)
 			idle := superviseSignal{Todo: todo.ID, Kind: sigIdle, Key: "turn-wake", Detail: "synthetic idle", At: now.Add(-time.Minute)}
 			s.queueSignal(idle)
-			waitFor(t, "the idle signal to be held", func() bool {
+			waitFor(t, "the idle signal to be pending", func() bool {
 				s.supervise.mu.Lock()
 				defer s.supervise.mu.Unlock()
-				return !s.supervise.pending[idle.id()].batchUntil.IsZero()
+				_, ok := s.supervise.pending[idle.id()]
+				return ok
 			})
 			if got := len(assistantSendsTo(f, "conv1")); got != 0 {
-				t.Fatalf("idle signal was not batched: %d sends", got)
+				t.Fatalf("idle signal went out while gathering: %d sends", got)
 			}
 
-			// The wake is scheduled after the idle was held, as happens while a digest waits for its recipient's deadline.
+			// The wake is scheduled after the idle was gathered, before the digest that carries it goes.
 			sess.Loop = &proto.LoopInfo{Kind: "wakeup", NextAt: now.Add(time.Hour)}
 			if tc.next != 0 {
 				sess.Loop.NextAt = now.Add(tc.next)
@@ -276,6 +286,7 @@ func TestSupervisionBatchImmediateRescreensReleasedIdleWake(t *testing.T) {
 			}
 			f.setSessions("box", sess)
 			s.queueSignal(immediate)
+			rearmDigest(s)
 			waitFor(t, "the immediate digest", func() bool { return len(assistantSendsTo(f, "conv1")) == 1 })
 			text, _ := lastSendTo(f, "conv1")["text"].(string)
 			if !strings.Contains(text, "signal="+immediate.Kind) && !strings.Contains(text, "+"+immediate.Kind) { // a report joins its turn's stop (joinTurnReports)
@@ -335,7 +346,7 @@ func TestSupervisionBatchRealRecipientsDoNotHoldEachOther(t *testing.T) {
 	now := time.Now()
 	wakeRound(s,
 		superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "main-due", To: "conv1", At: now.Add(-2 * time.Minute), Minutes: 50},
-		superviseSignal{Todo: todo.ID, Kind: sigNoProgress, Key: "background-later", To: bg, At: now.Add(-58 * time.Second)},
+		superviseSignal{Todo: todo.ID, Kind: sigUnjudged, JudgeDown: true, Key: "background-later", Detail: "the judge is down", To: bg, At: now.Add(-58 * time.Second)},
 	)
 	if got := len(assistantSendsTo(f, "conv1")); got != 1 {
 		t.Fatalf("due main recipient got %d messages, want 1", got)
@@ -356,7 +367,7 @@ func TestSupervisionBatchDueDigestsUseExistingBusyQueue(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.SupervisionBatchMinutes = ptr(1) })
 	listRound(f, bg, proto.StatusWorking, false)
 	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "batch-one", To: bg, At: time.Now().Add(-2 * time.Minute), Minutes: 50})
-	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigNoProgress, Key: "batch-two", To: bg, At: time.Now().Add(-2 * time.Minute)})
+	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigUnjudged, JudgeDown: true, Key: "batch-two", Detail: "the judge is down", To: bg, At: time.Now().Add(-2 * time.Minute)})
 	if n := s.queuedFor(bg); n != 1 || len(assistantSendsTo(f, bg)) != 0 {
 		t.Fatalf("two due batches made %d queued messages and %d sends; want one queued, no sends", n, len(assistantSendsTo(f, bg)))
 	}
@@ -365,7 +376,7 @@ func TestSupervisionBatchDueDigestsUseExistingBusyQueue(t *testing.T) {
 	settleService(t, s)
 	send := lastSendTo(f, bg)
 	text, _ := send["text"].(string)
-	for _, want := range []string{"signal=" + sigStalled, "signal=" + sigInterrupted} {
+	for _, want := range []string{"signal=" + sigStalled, "signal=" + sigUnjudged} {
 		if !strings.Contains(text, want) {
 			t.Errorf("merged queued digest lacks %q:\n%s", want, text)
 		}

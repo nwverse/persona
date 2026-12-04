@@ -2031,8 +2031,9 @@ other conversations) goes through one per-conversation queue (`assistant.relay`,
 - **Nothing hangs.** A message that waits on a decision is held for a present owner at most 5 minutes from when it queued
   (`relayDecisionMax`, the time a card stays on one rung, `askHoldFor`), however long the owner keeps talking. These are a
   late `ask_user` answer, a supervision message carrying a signal somebody waits on (the queued message's `urgent`,
-  `waitsOnDecision`: the signals supervision sends in its 2-minute gap, `docs/assistant/unified-entry.md` "Supervision",
-  except `started` and a `report` that is neither a question nor blocked, which are told soon but wait on nobody), and a
+  `waitsOnDecision`: the Return and Decision signals supervision sends at once, `docs/assistant/unified-entry.md`
+  "Supervision", except work handed back with its result (`review`, `started`, `agent_send_replies` and a `report` that
+  is neither a question nor blocked), which is told at once but waits on nobody), and a
   task notice of state `needs`, `interrupted` or `failed`.
 - **What ends the hold.** A timer per conversation drains its queue when the first hold ends. The supervision tick (30
   seconds) rechecks queued conversations even when a hold timer still exists: the timer may reflect an owner turn

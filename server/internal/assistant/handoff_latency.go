@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
+	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -76,12 +76,20 @@ func (s *Service) handoffDelivered(to string, msg relayMsg) {
 		}
 		for _, g := range signals {
 			if g.immediate() {
-				s.handoffTaken(to, custodyadapt.ClassName(g.custodyClass()), g.At)
+				s.handoffTaken(to, g.handoffKind(), g.At)
 			}
 		}
 	case msg.Tool == "conversation_send" && msg.From != "":
 		s.handoffTaken(to, handoffSend, msg.At)
 	}
+}
+
+// handoffKind is the hand-off kind of an immediate signal: "return" for its Return class, else "decision".
+func (g superviseSignal) handoffKind() string {
+	if g.custodyClass() == custody.ClassReturn() {
+		return handoffReturn
+	}
+	return handoffDecision
 }
 
 // handoffPending is one hand-off still waiting: its kind and when it was handed off.
@@ -98,7 +106,7 @@ func (s *Service) handoffsPending(ctx context.Context) []handoffPending {
 	b.mu.Lock()
 	for _, g := range b.pending {
 		if g.Kind != "" && g.immediate() {
-			out = append(out, handoffPending{kind: custodyadapt.ClassName(g.custodyClass()), at: g.At})
+			out = append(out, handoffPending{kind: g.handoffKind(), at: g.At})
 		}
 	}
 	b.mu.Unlock()

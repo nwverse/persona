@@ -4,7 +4,6 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
 	"github.com/nwverse/persona/server/internal/domainkit/domaintest"
 	"github.com/nwverse/persona/server/internal/domainkit/outcome"
@@ -97,13 +96,5 @@ func TestResolveConversationClimbsFromTheConversation(t *testing.T) {
 	}
 	if got, want := domaintest.Fails(t, world().ResolveConversation("main", "")), "invalid custody.conversation.empty conversation"; got != want {
 		t.Errorf("no conversation: got %q, want %q", got, want)
-	}
-}
-
-func TestClassNameNamesEachClass(t *testing.T) {
-	for want, c := range map[string]custody.Class{"return": custody.ClassReturn(), "decision": custody.ClassDecision(), "notice": custody.ClassNotice()} {
-		if got := custodyadapt.ClassName(c); got != want {
-			t.Errorf("ClassName = %q, want %q", got, want)
-		}
 	}
 }
