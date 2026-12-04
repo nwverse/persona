@@ -63,6 +63,9 @@ struct ShareSheetPage {
   private bridge: ShareLaunchBridge | undefined = undefined;
   private hostContext: common.UIExtensionContext | undefined = undefined;
   private alive: boolean = true;
+  private preFillSeq: number = 0;
+  private userEditedDraft: boolean = false;
+  private lastProgrammaticDraft: string = '';
 
   aboutToAppear(): void {
     this.alive = true;
@@ -121,7 +124,10 @@ struct ShareSheetPage {
 
   aboutToDisappear(): void {
     this.alive = false;
+    this.preFillSeq++;
     this.bridge?.unsubscribe();
+    this.bridge = undefined;
+    this.session = undefined;
   }
 
   private applyPayloadJson(rawJson: string): void {
@@ -140,28 +146,54 @@ struct ShareSheetPage {
       records.push(mediaRecord);
     }
     const payload = normalizeShareExtensionPayload(records, url);
-    this.shareState = createInitialShareExtensionState(
+    const prevMode = this.shareState.mode;
+    const prevTargetId = this.shareState.selectedTargetId;
+    const prevArmed = this.shareState.confirmSendArmed;
+    const nextState = createInitialShareExtensionState(
       payload,
       this.shareState.targets,
       undefined,
       ShareExtensionPreFill.isOcrAvailable()
     );
-    this.draftInput = this.shareState.draftText;
-    void this.runPreFill(false);
+    this.shareState = {
+      payload: nextState.payload,
+      mode: prevMode,
+      targets: nextState.targets,
+      selectedTargetId: prevTargetId || nextState.selectedTargetId,
+      draftText: this.userEditedDraft ? this.draftInput : nextState.draftText,
+      todoTitle: nextState.todoTitle,
+      dueDate: nextState.dueDate,
+      dueAt: nextState.dueAt,
+      location: nextState.location,
+      urls: nextState.urls,
+      emails: nextState.emails,
+      ocrText: nextState.ocrText,
+      ocrApplied: nextState.ocrApplied,
+      ocrSupported: nextState.ocrSupported,
+      confirmSendArmed: prevMode === 'send' ? prevArmed : false,
+      autoSend: false
+    };
+    if (!this.userEditedDraft) {
+      this.lastProgrammaticDraft = nextState.draftText;
+      this.draftInput = nextState.draftText;
+    }
+    void this.runPreFill(false, true);
   }
 
-  private async runPreFill(runOcr: boolean): Promise<void> {
-    if (this.extracting) return;
+  private async runPreFill(runOcr: boolean, forceRestart: boolean = false): Promise<void> {
+    if (this.extracting && !runOcr && !forceRestart) return;
+    const seq = ++this.preFillSeq;
+    const payloadSnapshot = this.shareState.payload;
     this.extracting = true;
     this.statusMessage = '';
     this.statusIsWarning = false;
     try {
-      const res = await ShareExtensionPreFill.extractTextAndEntities(this.shareState.payload, runOcr);
-      if (!this.alive) return;
-      const merged = mergeSharePrefill(this.shareState.payload, res.ocrText, res.prefill);
-      const nextDraft = merged.draftText || this.draftInput;
+      const res = await ShareExtensionPreFill.extractTextAndEntities(payloadSnapshot, runOcr);
+      if (!this.alive || seq !== this.preFillSeq) return;
+      const merged = mergeSharePrefill(payloadSnapshot, res.ocrText, res.prefill);
+      const nextDraft = this.userEditedDraft ? this.draftInput : (merged.draftText || this.draftInput);
       this.shareState = {
-        payload: this.shareState.payload,
+        payload: payloadSnapshot,
         mode: this.shareState.mode,
         targets: this.shareState.targets,
         selectedTargetId: this.shareState.selectedTargetId,
@@ -178,19 +210,22 @@ struct ShareSheetPage {
         confirmSendArmed: this.shareState.confirmSendArmed,
         autoSend: false
       };
-      this.draftInput = nextDraft;
+      if (!this.userEditedDraft) {
+        this.lastProgrammaticDraft = nextDraft;
+        this.draftInput = nextDraft;
+      }
       if (runOcr) {
         if (!res.ocrSupported) {
           this.statusMessage = tr('share_ext_ocr_unsupported');
           this.statusIsWarning = true;
         } else if (merged.ocrText.length > 0) {
           this.statusMessage = tr('share_ext_ocr_done_chars').replace('{count}', String(merged.ocrText.length));
-        } else if (this.shareState.payload.mediaItems.length > 0) {
+        } else if (payloadSnapshot.mediaItems.length > 0) {
           this.statusMessage = tr('share_ext_ocr_done_no_text');
         }
       }
     } finally {
-      if (this.alive) this.extracting = false;
+      if (this.alive && seq === this.preFillSeq) this.extracting = false;
     }
   }
 
@@ -411,8 +446,26 @@ struct ShareSheetPage {
 
   private primaryButtonEnabled(): boolean {
     if (this.submitting) return false;
-    if (this.shareState.mode === 'send' && !this.shareState.confirmSendArmed) {
-      return false;
+    if (this.shareState.mode === 'send') {
+      const candidate: ShareExtensionState = {
+        payload: this.shareState.payload,
+        mode: this.shareState.mode,
+        targets: this.shareState.targets,
+        selectedTargetId: this.shareState.selectedTargetId,
+        draftText: this.draftInput,
+        todoTitle: this.shareState.todoTitle,
+        dueDate: this.shareState.dueDate,
+        dueAt: this.shareState.dueAt,
+        location: this.shareState.location,
+        urls: this.shareState.urls,
+        emails: this.shareState.emails,
+        ocrText: this.shareState.ocrText,
+        ocrApplied: this.shareState.ocrApplied,
+        ocrSupported: this.shareState.ocrSupported,
+        confirmSendArmed: this.shareState.confirmSendArmed,
+        autoSend: false
+      };
+      return canDispatchConfirmedSend(candidate, true);
     }
     return this.draftInput.trim().length > 0 || this.shareState.payload.hasContent;
   }
@@ -610,6 +663,9 @@ struct ShareSheetPage {
             .borderRadius(Tokens.radiusCard)
             .padding(Tokens.spaceM)
             .onChange((val: string): void => {
+              if (val !== this.lastProgrammaticDraft) {
+                this.userEditedDraft = true;
+              }
               this.draftInput = val;
               this.shareState.draftText = val;
             })

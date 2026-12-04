@@ -70,7 +70,7 @@ import { nativeDesktopStatusBar } from '../platform/NativeDesktopStatusBar';
 import { nativeFloatWindow } from '../platform/NativeFloatWindow';
 import type { DesktopQuickMenuActionId } from '../core/MultiWindowState';
 import { extractShareHandoffTokenFromWant } from '../core/ShareExtensionFlow';
-import { consumePendingShareHandoff } from '../platform/ShareHandoffStore';
+import { consumePendingShareHandoff, purgeShareHandoffsForHub } from '../platform/ShareHandoffStore';
 
 class WidgetCallParcelable implements rpc.Parcelable {
   marshalling(_dataOut: rpc.MessageSequence): boolean { return true; }
@@ -94,6 +94,7 @@ export default class EntryAbility extends UIAbility {
   private pendingXiaoYiRoute: string = '';
   private pendingShareHandoffToken: string = '';
   private consumingShareHandoff: boolean = false;
+  private pendingShareHandoffRecheck: boolean = false;
   private drainingWidgetToggles: boolean = false;
   private reconcilingBackgroundFlag: boolean = false;
   private lastColdStartMs: number = 0;
@@ -155,6 +156,9 @@ export default class EntryAbility extends UIAbility {
       await cancelWorkSchedulerOnForget(hubId, context, shouldCancelWork);
       await nativeDesktopStatusBar.forgetProfile(hubId, activeId);
       await nativeFloatWindow.forgetProfile(hubId);
+      if (typeof purgeShareHandoffsForHub === 'function') {
+        await purgeShareHandoffsForHub(context, hubId, shouldCancelWork);
+      }
     });
     ClientModel.registerModelSyncHook((model: ClientModel, context: common.Context): void => {
       syncHomeShortcutsFromModel(model, context);
@@ -351,20 +355,26 @@ export default class EntryAbility extends UIAbility {
     client.openXiaoYiRoute(route);
   }
   private consumeShareHandoffOnResume(): void {
-    if (this.destroyed || !this.visible || !client.ready || this.consumingShareHandoff) return;
+    if (this.destroyed || !this.visible || !client.ready) return;
+    if (this.consumingShareHandoff) {
+      this.pendingShareHandoffRecheck = true;
+      return;
+    }
     if (typeof consumePendingShareHandoff !== 'function') return;
     this.consumingShareHandoff = true;
     const expected = this.pendingShareHandoffToken;
+    this.pendingShareHandoffToken = '';
     consumePendingShareHandoff(this.context, expected).then((envelope): void => {
       if (this.destroyed) return;
-      if (envelope) {
-        this.pendingShareHandoffToken = '';
-        if (typeof client.receiveShareHandoff === 'function') {
-          client.receiveShareHandoff(envelope);
-        }
+      if (envelope && typeof client.receiveShareHandoff === 'function') {
+        client.receiveShareHandoff(envelope);
       }
     }).catch(() => {}).finally((): void => {
       this.consumingShareHandoff = false;
+      if (this.pendingShareHandoffRecheck) {
+        this.pendingShareHandoffRecheck = false;
+        this.consumeShareHandoffOnResume();
+      }
     });
   }
   onWindowStageCreate(stage: window.WindowStage): void {
@@ -619,6 +629,8 @@ export default class EntryAbility extends UIAbility {
     this.lifecycle++;
     this.pendingNotification = undefined;
     this.pendingXiaoYiRoute = '';
+    this.pendingShareHandoffToken = '';
+    this.pendingShareHandoffRecheck = false;
     deviceLook.bind(undefined).catch(() => {});
     KnowledgeRecording.backgroundAll().catch(() => {});
     deviceFeatures.background().catch(() => {});

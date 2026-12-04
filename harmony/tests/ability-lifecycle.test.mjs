@@ -41,6 +41,7 @@ registerHooks({
    export const nativeHarmonyShare={suspend(){s.harmonyShareSuspended=(s.harmonyShareSuspended||0)+1;},resume(){s.harmonyShareResumed=(s.harmonyShareResumed||0)+1;},unregisterAll(){s.harmonyShareUnregistered=(s.harmonyShareUnregistered||0)+1;}};
    export const refreshWidgetFromModelNow=async()=>{s.widgetRefreshes=(s.widgetRefreshes||0)+1;};export const drainPendingWidgetTodoToggles=async()=>0;export const prunePendingWidgetTogglesForHub=async()=>{};
    export const consumePendingShareHandoff=async()=>undefined;
+   export const purgeShareHandoffsForHub=async()=>{};
    export const clipboardOfferWatcher={onBackground(){},async onForeground(){}};
    export const documentScanBridge={cancelActive(){}};
    export const ShareReceiver={isShareWant(w){return w?.action==='ohos.want.action.sendData';},async parseWant(w){const t=w?.parameters?.text||'';return t?{hasContent:true,title:'',text:t,url:'',draftText:t,route:{dest:'share',profile:'',manager:'',machine:'',session:'',autoStart:false,text:t,title:'',url:''}}:{hasContent:false,title:'',text:'',url:'',draftText:''};}};

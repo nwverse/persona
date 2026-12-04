@@ -131,7 +131,7 @@ export interface ShareHandoffConsumeDecision {
 }
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|heic|heif|bmp|gif|tif|tiff)(?:[?#].*)?$/i;
-const CREDENTIALED_URL_RE = /^[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@/i;
+const AUTHORITY_AT_RE = /^[a-z][a-z0-9+.-]*:\/\/[^/?#\s]*@/i;
 const FORBIDDEN_SYSTEM_PATH_RE = /(?:^|\/)(?:etc|proc|sys|dev|root|system|vendor)(?:\/|$)|\/data\/(?:local|system)(?:\/|$)/i;
 
 function cleanBoundedText(raw: string, maxChars: number): string {
@@ -151,12 +151,12 @@ function cleanSingleLineId(raw: string): string {
   return trimmed;
 }
 
-/** Validate an HTTP(S) share URL, rejecting control characters, whitespace, and embedded credentials. */
+/** Validate an HTTP(S) share URL, rejecting control characters, whitespace, and any `@` in authority. */
 export function isSafeShareHttpUrl(raw: string): boolean {
   const trimmed = (raw || '').trim();
   if (!trimmed || trimmed.length > MAX_SHARE_EXT_URL) return false;
   if (/[\u0000-\u001f\u007f\s]/.test(trimmed)) return false;
-  if (CREDENTIALED_URL_RE.test(trimmed)) return false;
+  if (AUTHORITY_AT_RE.test(trimmed)) return false;
   return /^https?:\/\/[^/?#]+/i.test(trimmed);
 }
 
@@ -165,27 +165,40 @@ export function sanitizeShareHttpUrl(raw: string): string {
   return isSafeShareHttpUrl(trimmed) ? trimmed : '';
 }
 
+function decodeUriRepeatedly(raw: string): string | undefined {
+  let current = raw;
+  for (let pass = 0; pass < 4; pass++) {
+    let next = current;
+    try {
+      next = decodeURIComponent(current);
+    } catch (_) {
+      return undefined;
+    }
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+
 /**
  * Validate a shared local media/file/fd URI.
- * Allows HarmonyOS media library, DataShare, sandbox file, content, and fd URIs while rejecting
- * traversal, embedded credentials, script schemes, and sensitive system paths such as file:///etc/.
+ * Allows HarmonyOS media library, DataShare, sandbox storage, content, and fd URIs while rejecting
+ * traversal (including double-encoded `%252e%252e`), authority `@`, host-based `file://<host>/...`,
+ * script schemes, and sensitive system paths such as `file:///etc/`.
  */
 export function isSafeSharedMediaUri(raw: string): boolean {
   const uri = (raw || '').trim();
   if (!uri || uri.length > MAX_SHARE_EXT_URI) return false;
   if (/[\u0000-\u001f\u007f]/.test(uri)) return false;
   if (uri.includes('..') || uri.includes('\\')) return false;
-  if (CREDENTIALED_URL_RE.test(uri)) return false;
+  if (AUTHORITY_AT_RE.test(uri)) return false;
 
-  let decoded = uri;
-  try {
-    decoded = decodeURIComponent(uri);
-  } catch (_) {
-    return false;
-  }
+  const decoded = decodeUriRepeatedly(uri);
+  if (decoded === undefined) return false;
   if (decoded.includes('..') || decoded.includes('\\') || /[\u0000-\u001f\u007f]/.test(decoded)) {
     return false;
   }
+  if (AUTHORITY_AT_RE.test(decoded)) return false;
 
   const lower = decoded.toLowerCase();
   if (/^(javascript|data|vbscript|about|blob|ftp|ftps|smb|ssh|tel|mailto|http|https):/i.test(lower)) {
@@ -200,8 +213,8 @@ export function isSafeSharedMediaUri(raw: string): boolean {
   if (lower.startsWith('datashare:///media/')) return true;
   if (lower.startsWith('file://docs/')) return true;
   if (lower.startsWith('content://')) return true;
-  if (lower.startsWith('file:///data/storage/')) return true;
-  if (/^file:\/\/[a-z0-9][a-z0-9._-]{1,127}\/.+/i.test(decoded)) return true;
+  if (/^file:\/\/\/data\/storage\/el[1-5](?:\/|$)/i.test(lower)) return true;
+  if (/^file:\/\/[a-z0-9][a-z0-9._-]{1,127}\/data\/storage\/el[1-5](?:\/|$)/i.test(decoded)) return true;
   return false;
 }
 
@@ -283,6 +296,13 @@ export function normalizeShareExtensionPayload(
   const rejectedUris: string[] = [];
   const seenMedia = new Set<string>();
 
+  const recordRejectedUri = (raw: string): void => {
+    const clipped = cleanBoundedText(raw, MAX_SHARE_EXT_URI);
+    if (clipped && !rejectedUris.includes(clipped) && rejectedUris.length < MAX_SHARE_EXT_RECORDS) {
+      rejectedUris.push(clipped);
+    }
+  };
+
   const considerUri = (rawUri: string, rawUtd: string, rawTitle: string): void => {
     const trimmed = (rawUri || '').trim();
     if (!trimmed) return;
@@ -304,9 +324,7 @@ export function normalizeShareExtensionPayload(
       }
       return;
     }
-    if (!rejectedUris.includes(trimmed) && rejectedUris.length < MAX_SHARE_EXT_RECORDS) {
-      rejectedUris.push(cleanBoundedText(trimmed, MAX_SHARE_EXT_URI));
-    }
+    recordRejectedUri(trimmed);
   };
 
   const capped = records.slice(0, MAX_SHARE_EXT_RECORDS);
@@ -326,9 +344,7 @@ export function normalizeShareExtensionPayload(
       if (isSafeShareHttpUrl(recContent)) {
         if (!url) url = recContent;
       } else if (/^(javascript|data|vbscript):/i.test(recContent)) {
-        if (!rejectedUris.includes(recContent) && rejectedUris.length < MAX_SHARE_EXT_RECORDS) {
-          rejectedUris.push(cleanBoundedText(recContent, MAX_SHARE_EXT_URI));
-        }
+        recordRejectedUri(recContent);
       } else if (!textParts.includes(recContent)) {
         textParts.push(recContent);
       }
@@ -358,9 +374,7 @@ export function normalizeShareExtensionPayload(
       if (isSafeShareHttpUrl(paramText)) {
         if (!url) url = paramText;
       } else if (/^(javascript|data|vbscript):/i.test(paramText)) {
-        if (!rejectedUris.includes(paramText) && rejectedUris.length < MAX_SHARE_EXT_RECORDS) {
-          rejectedUris.push(cleanBoundedText(paramText, MAX_SHARE_EXT_URI));
-        }
+        recordRejectedUri(paramText);
       } else {
         textParts.push(paramText);
       }
@@ -885,6 +899,24 @@ export function consumeShareHandoffFromStoreState(
     nextEnvelopeRaw: '',
     nextConsumedRaw: serializeConsumedHandoffTokens(nextConsumed)
   };
+}
+
+/**
+ * Determine whether a WAL-staged share handoff envelope belongs to a forgotten Hub and should be purged.
+ */
+export function shouldPurgeShareHandoffForHub(
+  currentEnvelopeRaw: string,
+  hubId: string,
+  clearUnscoped: boolean = false,
+  nowMs: number = Date.now()
+): boolean {
+  if (!currentEnvelopeRaw || !currentEnvelopeRaw.trim()) return false;
+  const envelope = parseShareHandoffEnvelope(currentEnvelopeRaw, nowMs);
+  if (!envelope) return true; // Expired or corrupt WAL entries are always safe to purge.
+  const cleanHub = cleanSingleLineId(hubId);
+  if (cleanHub && envelope.targetProfileId === cleanHub) return true;
+  if (clearUnscoped && !envelope.targetProfileId) return true;
+  return false;
 }
 
 export function extractShareHandoffTokenFromWant(uri: string = '', parameters?: Record<string, Object>): string {

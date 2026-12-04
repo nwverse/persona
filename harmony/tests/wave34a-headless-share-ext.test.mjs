@@ -266,6 +266,7 @@ const { ShareExtensionPreFill } = await import('../entry/src/main/ets/platform/S
 const {
   consumePendingShareHandoff,
   loadShareTargetsFromLocalStore,
+  purgeShareHandoffsForHub,
   stageShareHandoff
 } = await import('../entry/src/main/ets/platform/ShareHandoffStore.ets');
 const { widgetSharedStore } = await import('../entry/src/main/ets/platform/WidgetSharedStore.ets');
@@ -612,4 +613,94 @@ test('6. Manifest, main_pages, EntryAbility, ClientModel, Index, ShareSheetPage,
   }
   assert.ok(baseKeys.includes('share_extension_ability_label'));
   assert.ok(baseKeys.includes('share_extension_ability_desc'));
+});
+
+test('7. Review regressions: authority-@ / double-encoded traversal / host-file rejection, WAL forget purge, atomic select() share draft, preFillSeq/userEditedDraft, and EntryAbility recheck', async () => {
+  // Finding 4: Authority-@, double-encoded traversal, and arbitrary host-based file:// rejection
+  assert.equal(flow.isSafeShareHttpUrl('https://secret-token@example.com/private'), false);
+  assert.equal(flow.isSafeShareHttpUrl('https://user:@example.com/private'), false);
+  assert.equal(flow.isSafeShareHttpUrl('https://example.com/@alice/post?email=a@b.com'), true);
+
+  assert.equal(flow.isSafeSharedMediaUri('file://localhost/Users/secret.txt'), false);
+  assert.equal(flow.isSafeSharedMediaUri('file://evil-host/share/photo.png'), false);
+  assert.equal(flow.isSafeSharedMediaUri('file://com.example.app/etc/passwd'), false);
+  assert.equal(flow.isSafeSharedMediaUri('file://media/Photo/%252e%252e/etc/passwd'), false);
+  assert.equal(flow.isSafeSharedMediaUri('file://docs/%252e%252e/secret.txt'), false);
+  assert.equal(flow.isSafeSharedMediaUri('file://com.example.app/data/storage/el2/base/haps/a.png'), true);
+  assert.equal(flow.isSafeSharedMediaUri('file:///data/storage/el2/distributedfiles/doc.pdf'), true);
+
+  // Minor: rejectedUris deduplicates after clipping
+  const longBad = 'javascript:' + 'a'.repeat(flow.MAX_SHARE_EXT_URI + 50);
+  const dupRejected = flow.normalizeShareExtensionPayload([{ uri: longBad + '1' }, { uri: longBad + '2' }]);
+  assert.equal(dupRejected.rejectedUris.length, 1);
+
+  // Finding 2: purgeShareHandoffsForHub purges WAL entries scoped to forgotten Hub (and unscoped on last Hub)
+  resetRuntime();
+  const ctx = {};
+  const payload = flow.normalizeShareExtensionPayload([{ title: 'Hub B note', content: 'Draft for Hub B' }]);
+  const stateHubB = flow.createInitialShareExtensionState(
+    payload,
+    flow.buildDefaultShareTargets('hub-b', 'Hub B', 'personal')
+  );
+  const envHubB = flow.buildShareHandoffEnvelope(stateHubB, 'tok-hub-b', Date.now());
+  await stageShareHandoff(ctx, envHubB);
+
+  // Purging hub-a preserves hub-b WAL envelope
+  await purgeShareHandoffsForHub(ctx, 'hub-a', false);
+  const stillThere = await consumePendingShareHandoff(ctx, 'tok-hub-b');
+  assert.ok(stillThere);
+  assert.equal(stillThere.targetProfileId, 'hub-b');
+
+  // Re-stage with fresh token and purge hub-b -> envelope is immediately purged
+  const envHubB2 = flow.buildShareHandoffEnvelope(stateHubB, 'tok-hub-b-2', Date.now());
+  await stageShareHandoff(ctx, envHubB2);
+  await purgeShareHandoffsForHub(ctx, 'hub-b', false);
+  assert.equal(await consumePendingShareHandoff(ctx, 'tok-hub-b-2'), undefined);
+
+  // Unscoped envelope purged when clearUnscoped=true (last Hub deleted)
+  const unscopedState = flow.createInitialShareExtensionState(payload, flow.buildDefaultShareTargets());
+  const unscopedEnv = flow.buildShareHandoffEnvelope(unscopedState, 'tok-unscoped', Date.now());
+  await stageShareHandoff(ctx, unscopedEnv);
+  await purgeShareHandoffsForHub(ctx, 'hub-b', true);
+  assert.equal(await consumePendingShareHandoff(ctx, 'tok-unscoped'), undefined);
+
+  // Findings 1, 2, 3, 5 structural guarantees in ClientModel, Index, EntryAbility, and ShareSheetPage
+  const readEts = (rel) => readFileSync(resolve(etsRoot, rel), 'utf8');
+  const clientSrc = readEts('models/ClientModel.ets');
+  assert.match(clientSrc, /setPendingShareDraft\(/);
+  assert.match(clientSrc, /consumePendingShareDraftNow\(/);
+  assert.match(clientSrc, /setPendingShareTodo\(/);
+  assert.match(clientSrc, /flushPendingShareTodo\(/);
+  assert.match(clientSrc, /prepareShareHandoffTarget\(/);
+  // Atomic application inside select() right after ChatDraftStore.read()
+  assert.match(clientSrc, /if \(this\.pendingShareDraft\)\s*\{[\s\S]*this\.pendingShareDraft = undefined;[\s\S]*continuationApplied = true;/);
+  // forgetProfile clears share handoff state
+  const forgetStart = clientSrc.indexOf('async forgetProfile(');
+  const forgetEnd = clientSrc.indexOf('this.publishDirectory()', forgetStart);
+  const forgetBlock = clientSrc.slice(forgetStart, forgetEnd);
+  assert.match(forgetBlock, /this\.pendingShareHandoff = undefined/);
+  assert.match(forgetBlock, /this\.pendingShareDraft = undefined/);
+  assert.match(forgetBlock, /this\.pendingShareTodo = undefined/);
+  assert.match(forgetBlock, /this\.consumedShareHandoffTokens\.clear\(\)/);
+
+  const indexSrc = readEts('pages/Index.ets');
+  assert.match(indexSrc, /prepareShareHandoffTarget\(/);
+  assert.match(indexSrc, /setPendingShareDraft\(/);
+  assert.match(indexSrc, /setPendingShareTodo\(/);
+  assert.match(indexSrc, /flushPendingShareTodo\(/);
+
+  const entrySrc = readEts('entryability/EntryAbility.ets');
+  assert.match(entrySrc, /purgeShareHandoffsForHub\(/);
+  assert.match(entrySrc, /pendingShareHandoffRecheck/);
+  // pendingShareHandoffToken cleared before async lookup so expired/missing tokens cannot stick
+  assert.match(entrySrc, /const expected = this\.pendingShareHandoffToken;\s*this\.pendingShareHandoffToken = '';/);
+
+  const sheetSrc = readEts('pages/ShareSheetPage.ets');
+  assert.match(sheetSrc, /preFillSeq/);
+  assert.match(sheetSrc, /userEditedDraft/);
+  assert.match(sheetSrc, /lastProgrammaticDraft/);
+  assert.match(sheetSrc, /seq !== this\.preFillSeq/);
+  assert.match(sheetSrc, /runPreFill\(false, true\)/);
+  assert.match(sheetSrc, /this\.bridge = undefined;\s*this\.session = undefined;/);
+  assert.match(sheetSrc, /canDispatchConfirmedSend\(candidate, true\)/);
 });

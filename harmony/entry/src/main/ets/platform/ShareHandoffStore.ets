@@ -11,7 +11,8 @@ import {
   SHARE_HANDOFF_WAL_KEY,
   buildDefaultShareTargets,
   consumeShareHandoffFromStoreState,
-  serializeShareHandoffEnvelope
+  serializeShareHandoffEnvelope,
+  shouldPurgeShareHandoffForHub
 } from '../core/ShareExtensionFlow';
 import { Wire } from '../models/Wire';
 import { LocalStore } from './LocalStore';
@@ -79,6 +80,35 @@ export async function consumePendingShareHandoff(
   } catch (_) {
     return undefined;
   }
+}
+
+/**
+ * Purge any WAL-staged share handoff envelope belonging to a deleted/forgotten Hub.
+ */
+export async function purgeShareHandoffsForHub(
+  context: common.Context,
+  hubId: string,
+  clearUnscoped: boolean = false
+): Promise<void> {
+  if (!context) return;
+  try {
+    await widgetSharedStore.update<void>(
+      context,
+      [SHARE_HANDOFF_WAL_KEY, SHARE_HANDOFF_CONSUMED_KEY],
+      (current: Record<string, string>): WidgetStoreMutation<void> => {
+        const raw = current[SHARE_HANDOFF_WAL_KEY] || '';
+        const writes: Record<string, string> = {};
+        if (shouldPurgeShareHandoffForHub(raw, hubId, clearUnscoped, Date.now())) {
+          writes[SHARE_HANDOFF_WAL_KEY] = '';
+        }
+        if (clearUnscoped && current[SHARE_HANDOFF_CONSUMED_KEY]) {
+          writes[SHARE_HANDOFF_CONSUMED_KEY] = '';
+        }
+        return { writes: writes, result: undefined };
+      },
+      SHARE_HANDOFF_PREFS_NAME
+    );
+  } catch (_) {}
 }
 
 /**
