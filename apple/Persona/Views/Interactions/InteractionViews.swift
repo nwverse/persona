@@ -2553,7 +2553,7 @@ struct BUIPermissionForm: View {
         }
     }
 
-    private var standardBody: some View {
+    @ViewBuilder private var standardBody: some View {
         let choices = choices
         let tool = interaction.toolDisplayName ?? String(localized: "this tool")
         let ask = interaction.agentName == nil ? String(localized: "Allow \(tool)?") : String(localized: "Approve \(tool)?")
