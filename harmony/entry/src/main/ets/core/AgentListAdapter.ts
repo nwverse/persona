@@ -1,20 +1,57 @@
 import native from 'libpersona_core_ohos.so';
-import type { AgentListInput, CoreAgentListProjection, CoreSortInput } from './AgentListProjection';
+import type { AgentListInput, AgentListRow, CoreAgentListProjection, CoreSortInput } from './AgentListProjection';
 
 
 export interface AgentListAdapter {
   project(input: AgentListInput): CoreAgentListProjection;
 }
 
+export interface AgentListSortCacheStats {
+  readonly hits: number;
+  readonly misses: number;
+  readonly size: number;
+  readonly rowSerializations: number;
+  readonly internalPassReuses: number;
+}
+
+interface SortCacheEntry {
+  readonly len: number;
+  readonly head: string;
+  readonly tail: string;
+  readonly rawResult: string;
+}
+
 const MAX_SORT_CACHE_ENTRIES: number = 32;
-const MAX_TRACKED_ADAPTER_CACHES: number = 16;
-const trackedSortCaches: Map<string, string>[] = [];
+const MAX_TRACKED_ADAPTERS: number = 16;
+const BOUNDARY_SLICE_LEN: number = 48;
+const trackedAdapters: Set<CoreAgentListAdapter> = new Set<CoreAgentListAdapter>();
+
+/** Fast 96-bit content digest + exact byte length for compact sort-cache keys. */
+export function sortPayloadDigest(value: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  let h3 = 0x85ebca6b;
+  const len = value.length;
+  for (let i = 0; i < len; i++) {
+    const c = value.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 = (Math.imul(h2, 33) ^ c) >>> 0;
+    h3 = (Math.imul(h3 ^ (c + (i & 0xff)), 0x27d4eb2d)) >>> 0;
+  }
+  return h1.toString(36) + ':' + h2.toString(36) + ':' + h3.toString(36) + ':' + String(len);
+}
 
 /** Clears disposable sort caches across active `CoreAgentListAdapter` instances on memory pressure. */
 export function clearAgentListSortCaches(): void {
-  for (let i = 0; i < trackedSortCaches.length; i++) {
-    trackedSortCaches[i].clear();
-  }
+  trackedAdapters.forEach((adapter: CoreAgentListAdapter): void => {
+    adapter.clearCache();
+  });
+}
+
+/** Number of currently tracked live `CoreAgentListAdapter` instances (for lifecycle/leak assertions). */
+export function activeAgentListAdapterCount(): number {
+  return trackedAdapters.size;
 }
 
 function emptyQuickBucketFrom(base: CoreAgentListProjection): CoreAgentListProjection {
@@ -34,19 +71,65 @@ function emptyQuickBucketFrom(base: CoreAgentListProjection): CoreAgentListProje
 
 /** The production adapter has one sorter: the shared Rust core. */
 export class CoreAgentListAdapter implements AgentListAdapter {
-  private readonly sortCache = new Map<string, string>();
+  private readonly sortCache: Map<string, SortCacheEntry> = new Map<string, SortCacheEntry>();
+  private cacheHits: number = 0;
+  private cacheMisses: number = 0;
+  private rowSerializationCount: number = 0;
+  private internalPassReuseCount: number = 0;
 
   constructor() {
-    if (trackedSortCaches.length >= MAX_TRACKED_ADAPTER_CACHES) trackedSortCaches.shift();
-    trackedSortCaches.push(this.sortCache);
+    if (trackedAdapters.size >= MAX_TRACKED_ADAPTERS) {
+      const oldest = trackedAdapters.values().next().value;
+      if (oldest !== undefined) trackedAdapters.delete(oldest);
+    }
+    trackedAdapters.add(this);
   }
 
   clearCache(): void {
     this.sortCache.clear();
   }
 
+  /** Releases caches and unregisters this instance from global memory-trim tracking (zero retained references). */
+  dispose(): void {
+    this.clearCache();
+    trackedAdapters.delete(this);
+  }
+
+  cacheStats(): AgentListSortCacheStats {
+    return {
+      hits: this.cacheHits,
+      misses: this.cacheMisses,
+      size: this.sortCache.size,
+      rowSerializations: this.rowSerializationCount,
+      internalPassReuses: this.internalPassReuseCount
+    };
+  }
+
+  private serializeRowsOnce(rows: AgentListRow[]): string[] {
+    const rowRawJson: string[] = new Array<string>(rows.length);
+    for (let i = 0; i < rows.length; i++) {
+      rowRawJson[i] = JSON.stringify(rows[i].raw);
+      this.rowSerializationCount++;
+    }
+    return rowRawJson;
+  }
+
   project(input: AgentListInput): CoreAgentListProjection {
-    if (!input.includeSourceFilters) return this.sort(coreAgentSortInput(input));
+    if (!input.includeSourceFilters) {
+      const coreInput = coreAgentSortInput(input);
+      const rowRawJson = this.serializeRowsOnce(input.rows);
+      const encoded =
+        '{"sessions":[' + rowRawJson.join(',') + ']' +
+        ',"machines":' + JSON.stringify(coreInput.machines) +
+        ',"pins":' + JSON.stringify(coreInput.pins) +
+        ',"mutes":' + JSON.stringify(coreInput.mutes) +
+        ',"hub_preferences":' + JSON.stringify(coreInput.hub_preferences) +
+        ',"manager_preferences":' + JSON.stringify(coreInput.manager_preferences) +
+        ',"interactions":' + JSON.stringify(coreInput.interactions || []) +
+        ',"settings":' + JSON.stringify(coreInput.settings) + '}';
+      return this.sortEncoded(encoded);
+    }
+
     const sourceFilter = input.quick === 'feishu' || input.quick === 'terminal';
     // The companion phone layouts consume the core's same filtered, unpinned inventory.
     const grouping = ['repo','todo','direction','app','recent'].includes(input.grouping) ? 'state' : input.grouping;
@@ -59,15 +142,17 @@ export class CoreAgentListAdapter implements AgentListAdapter {
     baseInput.settings['quick'] = 'all';
     baseInput.settings['inventory'] = true;
 
-    // Pre-serialize invariant sections once per projection pass to avoid redundant JSON work.
+    // Serialize rows, machines, preferences, and interactions freshly ONCE per `project()` call,
+    // and reuse those serialized fragments across all internal filter/family/attention passes.
+    const rowRawJson = this.serializeRowsOnce(input.rows);
+    const baseSessionsJson = '[' + rowRawJson.join(',') + ']';
     const sharedTail =
       ',"machines":' + JSON.stringify(baseInput.machines) +
       ',"pins":' + JSON.stringify(baseInput.pins) +
       ',"mutes":' + JSON.stringify(baseInput.mutes) +
       ',"hub_preferences":' + JSON.stringify(baseInput.hub_preferences) +
       ',"manager_preferences":' + JSON.stringify(baseInput.manager_preferences) +
-      ',"interactions":' + JSON.stringify(baseInput.interactions);
-    const baseSessionsJson = JSON.stringify(baseInput.sessions);
+      ',"interactions":' + JSON.stringify(baseInput.interactions || []);
 
     const base = this.sortEncoded('{"sessions":' + baseSessionsJson + sharedTail + ',"settings":' + JSON.stringify(baseInput.settings) + '}');
     if (!base.filtered) throw new Error('missing_core_inventory');
@@ -75,11 +160,16 @@ export class CoreAgentListAdapter implements AgentListAdapter {
     const counts: Record<string, Object> = { ...base.filter_counts, feishu: 0, terminal: 0 };
     const paneOwners: Record<string, Set<string>> = { feishu: new Set<string>(), terminal: new Set<string>() };
     const selected: Record<string, Object>[] = [];
-    for (const row of input.rows) {
+    const selectedJson: string[] = [];
+    for (let i = 0; i < input.rows.length; i++) {
+      const row = input.rows[i];
       if (!included.has(row.id)) continue;
       const origin = agentPaneSource(rowText(row.raw, 'pane_id'));
       if (origin && (row.familyRoot || row.raw['nested_subtask'] !== true)) paneOwners[origin].add(row.familyRoot || row.id);
-      if (sourceFilter && (origin === input.quick || kept.has(row.id))) selected.push(row.raw);
+      if (sourceFilter && (origin === input.quick || kept.has(row.id))) {
+        selected.push(row.raw);
+        selectedJson.push(rowRawJson[i]);
+      }
     }
     counts['feishu'] = paneOwners.feishu.size;
     counts['terminal'] = paneOwners.terminal.size;
@@ -90,7 +180,8 @@ export class CoreAgentListAdapter implements AgentListAdapter {
       if (selected.length === input.rows.length && base.filtered.length === input.rows.length) {
         shown = base;
       } else {
-        shownSessionsJson = JSON.stringify(selected);
+        this.internalPassReuseCount++;
+        shownSessionsJson = '[' + selectedJson.join(',') + ']';
         shown = this.sortEncoded('{"sessions":' + shownSessionsJson + sharedTail + ',"settings":' + JSON.stringify(baseInput.settings) + '}');
       }
     } else if (input.quick !== 'all') {
@@ -99,6 +190,7 @@ export class CoreAgentListAdapter implements AgentListAdapter {
       if (base.filtered.length === 0 || (quickBucketCount === 0 && input.kept.length === 0)) {
         shown = emptyQuickBucketFrom(base);
       } else {
+        this.internalPassReuseCount++;
         shown = this.sortEncoded('{"sessions":' + baseSessionsJson + sharedTail + ',"settings":' + JSON.stringify(baseInput.settings) + '}');
       }
     }
@@ -115,14 +207,31 @@ export class CoreAgentListAdapter implements AgentListAdapter {
         owners.add(row.familyRoot || row.id);
         members.push(row.id);
       }
-      const roots = input.rows.filter(row => !row.familyRoot && owners.has(row.id));
-      // Group matches using their parents' own project, pin and timestamp.
-      const sessions = roots.map(row => row.familyView ? { ...row.raw, view: row.familyView } : row.familyState ? { ...row.raw, state: row.familyState } : row.raw);
+      const sessions: Record<string, Object>[] = [];
+      const rootSessionsJson: string[] = [];
+      for (let i = 0; i < input.rows.length; i++) {
+        const row = input.rows[i];
+        if (row.familyRoot || !owners.has(row.id)) continue;
+        // Group matches using their parents' own project, pin and timestamp.
+        if (row.familyView) {
+          const updated: Record<string, Object> = { ...row.raw, view: row.familyView };
+          sessions.push(updated);
+          rootSessionsJson.push(JSON.stringify(updated));
+        } else if (row.familyState) {
+          const updated: Record<string, Object> = { ...row.raw, state: row.familyState };
+          sessions.push(updated);
+          rootSessionsJson.push(JSON.stringify(updated));
+        } else {
+          sessions.push(row.raw);
+          rootSessionsJson.push(rowRawJson[i]);
+        }
+      }
       const settings: Record<string,Object> = { ...baseInput.settings, query: '', include_filter_counts: false,
         kept: baseInput.settings['quick'] === 'all' ? [] : Array.from(owners) };
       delete settings['filter_families'];
       groupedInput = { ...baseInput, sessions, settings };
-      groupedSessionsJson = JSON.stringify(sessions);
+      groupedSessionsJson = '[' + rootSessionsJson.join(',') + ']';
+      this.internalPassReuseCount++;
       const grouped = this.sortEncoded('{"sessions":' + groupedSessionsJson + sharedTail + ',"settings":' + JSON.stringify(settings) + '}');
       grouped.unread_shown = shown.unread_shown;
       grouped.matchedMembers = members;
@@ -130,6 +239,7 @@ export class CoreAgentListAdapter implements AgentListAdapter {
     }
     if ((input.grouping === 'machine' || input.grouping === 'space') && !input.query &&
         (input.quick === 'all' || input.quick === 'needsYou') && Number(counts['needsYou']) > 0) {
+      this.internalPassReuseCount++;
       const attentionSettings = { ...groupedInput.settings, grouping: 'state', quick: 'needsYou', kept: [] };
       const attention = this.sortEncoded('{"sessions":' + groupedSessionsJson + sharedTail + ',"settings":' + JSON.stringify(attentionSettings) + '}')
         .groups.find((group) => group.id === 'state/needs');
@@ -140,26 +250,35 @@ export class CoreAgentListAdapter implements AgentListAdapter {
     return shown;
   }
 
-  private sort(input: CoreSortInput): CoreAgentListProjection {
-    return this.sortEncoded(JSON.stringify(input));
-  }
-
   private sortEncoded(encoded: string): CoreAgentListProjection {
-    const cachedRaw = this.sortCache.get(encoded);
-    if (cachedRaw !== undefined) {
+    const digest = sortPayloadDigest(encoded);
+    const cached = this.sortCache.get(digest);
+    if (cached !== undefined &&
+        cached.len === encoded.length &&
+        encoded.startsWith(cached.head) &&
+        encoded.endsWith(cached.tail)) {
+      this.cacheHits++;
       // Refresh LRU position without re-crossing the NAPI boundary.
-      this.sortCache.delete(encoded);
-      this.sortCache.set(encoded, cachedRaw);
-      return JSON.parse(cachedRaw) as CoreAgentListProjection;
+      this.sortCache.delete(digest);
+      this.sortCache.set(digest, cached);
+      return JSON.parse(cached.rawResult) as CoreAgentListProjection;
     }
+    this.cacheMisses++;
     const rawResult = native.coreProjectSort(encoded);
     const projected = JSON.parse(rawResult) as CoreAgentListProjection;
-    if (!projected || !Array.isArray(projected.groups) || !Array.isArray(projected.unread_shown) || !projected.counts) throw new Error('invalid_core_projection');
+    if (!projected || !Array.isArray(projected.groups) || !Array.isArray(projected.unread_shown) || !projected.counts) {
+      throw new Error('invalid_core_projection');
+    }
     if (this.sortCache.size >= MAX_SORT_CACHE_ENTRIES) {
       const oldest = this.sortCache.keys().next().value;
       if (oldest !== undefined) this.sortCache.delete(oldest);
     }
-    this.sortCache.set(encoded, rawResult);
+    this.sortCache.set(digest, {
+      len: encoded.length,
+      head: encoded.slice(0, BOUNDARY_SLICE_LEN),
+      tail: encoded.length > BOUNDARY_SLICE_LEN ? encoded.slice(encoded.length - BOUNDARY_SLICE_LEN) : encoded,
+      rawResult
+    });
     return projected;
   }
 }

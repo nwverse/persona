@@ -165,8 +165,9 @@ WEB = {
             # Off, /health is not a removed page: #15704 (2026-11-26) makes it the default panel's read-only Health
             # archive (#13430), so existing conversations, reports and memory stay readable and none of the module's
             # write entries is on it. The same page a core-only build shows.
+            # The sidebar folds Health under More (SidebarPageList.tsx, collapsed by default), so the gate opens it.
             {"name": "sidebar entry", "hubs": ["test", "mock"], "page": "/", "ready": {"selector": "a[href='/inbox']"},
-             "selector": "a[href='/health']", "sidebar": True, "opens": {"url": r"/health"},
+             "selector": "a[href='/health']", "sidebar": True, "fold": "more", "opens": {"url": r"/health"},
              "off_stays": {"path": "/health",
                            "shows": [{"name": "the read-only line", "selector": "[data-testid='health-readonly-note']"},
                                      {"name": "reports", "selector": "[data-testid='health-readonly-reports']"},
@@ -207,7 +208,9 @@ WEB = {
                       "shows": [{"name": "its stored text", "selector": "[data-mail-stored-text]:has-text('Lucy')"},
                                 {"name": "the line saying mail is off", "selector": "[data-mail-off-notice]"}]},
                  ],
-                 "hides": [{"name": "reply", "selector": "button:has-text('Reply')"},
+                 # exact labels: has-text is a substring match, and the core's "Summarize & suggest reply" (hand to
+                 # Main chat) is not one of the module's controls
+                 "hides": [{"name": "reply", "selector": "button:text-is('Reply'), button:text-is('Reply all')"},
                            {"name": "AI draft reply", "selector": "button:has-text('AI draft reply')"},
                            {"name": "attachment", "selector": "a[download]"},
                            {"name": "error where the mail should be", "text": r"HTTP 404|not set up"}],
@@ -230,10 +233,11 @@ WEB = {
     },
     "lark": {
         "entries": [
-            # the Settings › Connectors › Lark shortcut row pointing to Settings › Messages (Messages itself is a
-            # first-class surface independent of module.lark)
-            {"name": "Settings › Connectors › Lark row", "hubs": ["mock"], "page": "/settings?tab=connectors",
-             "ready": {"selector": "main"}, "text": r"^Messages tab settings$"},
+            # the shortcut row pointing to Settings › Messages (Messages itself is a first-class surface independent of
+            # module.lark). Integrations v2 (#18129) draws the module's `connectors.lark` row on Lark's own detail page.
+            {"name": "Settings › Integrations › Lark row", "hubs": ["mock"],
+             "page": "/settings?tab=integrations&integration=builtin%3Alark",
+             "ready": {"selector": "[data-integration-id='lark']"}, "text": r"^Messages tab settings$"},
         ],
         "chunks": [r"/assets/(lark-code|LarkHomeSwitch)-[\w-]+\.js", r"/src/modules/lark/"],
         "chunk_when_on": ["mock"],  # the row is the module's code, loaded when the section draws
