@@ -264,7 +264,8 @@ export struct AgentListPage {
   @Local private shiftHeld: boolean = false;
   @Local private focusedRowIndex: number = -1;
   private searchInputFocused: boolean = false;
-  private renameInputFocused: boolean = false;
+  private renameTitleInputFocused: boolean = false;
+  private renameTabInputFocused: boolean = false;
   private boundFamilies: Set<string> = new Set<string>();
   private familyGroups: Map<string, BoundAgentFamily[]> = new Map();
   @Local taskRowsByKey: Map<string,BoundAgentRow> = new Map();
@@ -377,16 +378,17 @@ export struct AgentListPage {
       this.needsTickTimer = setInterval(() => { this.needsTimeNow = Date.now(); }, 60000);
     }
   }
-  private setAgentInputFocus(kind: 'search' | 'rename', focused: boolean): void {
-    const prev = kind === 'search' ? this.searchInputFocused : this.renameInputFocused;
+  private setAgentInputFocus(kind: 'search' | 'rename_title' | 'rename_tab', focused: boolean): void {
+    const prev = kind === 'search' ? this.searchInputFocused : kind === 'rename_title' ? this.renameTitleInputFocused : this.renameTabInputFocused;
     if (prev === focused) return;
     if (kind === 'search') this.searchInputFocused = focused;
-    else this.renameInputFocused = focused;
+    else if (kind === 'rename_title') this.renameTitleInputFocused = focused;
+    else this.renameTabInputFocused = focused;
     if (focused) this.environment.enterTextInput();
     else this.environment.leaveTextInput();
   }
 
-  aboutToDisappear(): void { this.setAgentInputFocus('search', false); this.setAgentInputFocus('rename', false); this.shiftHeld = false; if (this.needsTickTimer !== -1) { clearInterval(this.needsTickTimer); this.needsTickTimer = -1; } this.listMoving = false; this.directoryPending = false; this.bindingsPending = false; this.stopClock(); if (!this.externalSearchControls) this.taskGrouping.clear(); this.stopDecisionEvents?.(); this.retireDecisions(); this.resetSearchReveal(); this.editorOpen = false; this.filterSheetOpen = false; this.personalAgentsSheetOpen = false; this.closeSpaceOpen = false; this.closeSpaceTarget = null; this.closeSpacePreview = null; this.closeSpaceEpoch++; this.editingAdmission = undefined; this.workspace.revokeRowActions(); if (!this.retainWorkspace) this.workspace.hide(); }
+  aboutToDisappear(): void { this.setAgentInputFocus('search', false); this.setAgentInputFocus('rename_title', false); this.setAgentInputFocus('rename_tab', false); this.shiftHeld = false; if (this.needsTickTimer !== -1) { clearInterval(this.needsTickTimer); this.needsTickTimer = -1; } this.listMoving = false; this.directoryPending = false; this.bindingsPending = false; this.stopClock(); if (!this.externalSearchControls) this.taskGrouping.clear(); this.stopDecisionEvents?.(); this.retireDecisions(); this.resetSearchReveal(); this.editorOpen = false; this.filterSheetOpen = false; this.personalAgentsSheetOpen = false; this.closeSpaceOpen = false; this.closeSpaceTarget = null; this.closeSpacePreview = null; this.closeSpaceEpoch++; this.editingAdmission = undefined; this.workspace.revokeRowActions(); if (!this.retainWorkspace) this.workspace.hide(); }
 
   private startClock(): void {
     this.clock = Date.now();
@@ -1507,7 +1509,7 @@ export struct AgentListPage {
         ctrlOrMeta = false;
       }
     }
-    if (ctrlOrMeta && event.keyCode === KeyCode.KEYCODE_A && !this.rail && !this.environment.hasActiveTextInput && !this.searchInputFocused && !this.renameInputFocused) {
+    if (ctrlOrMeta && event.keyCode === KeyCode.KEYCODE_A && !this.rail && !this.environment.hasActiveTextInput && !this.searchInputFocused && !this.renameTitleInputFocused && !this.renameTabInputFocused) {
       this.batchSelection = selectAllBatchItems(this.visibleAgentIds());
       Haptics.selection();
       event.stopPropagation();
@@ -2929,14 +2931,14 @@ export struct AgentListPage {
   @Builder renameForm() {
     Column({ space: Tokens.gap }) {
       TextInput({ text: this.renameTitle, placeholder: tr('agent_title') }).onChange((value: string) => this.renameTitle = value)
-        .onFocus(() => this.setAgentInputFocus('rename', true))
-        .onBlur(() => this.setAgentInputFocus('rename', false))
+        .onFocus(() => this.setAgentInputFocus('rename_title', true))
+        .onBlur(() => this.setAgentInputFocus('rename_title', false))
         .fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
         .constraintSize({ minHeight: Tokens.controlBar })
         .id('agents.rename_title')
       TextInput({ text: this.renameTab, placeholder: tr('agent_tab_name') }).onChange((value: string) => this.renameTab = value)
-        .onFocus(() => this.setAgentInputFocus('rename', true))
-        .onBlur(() => this.setAgentInputFocus('rename', false))
+        .onFocus(() => this.setAgentInputFocus('rename_tab', true))
+        .onBlur(() => this.setAgentInputFocus('rename_tab', false))
         .fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
         .constraintSize({ minHeight: Tokens.controlBar })
         .id('agents.rename_tab')

@@ -617,10 +617,14 @@ test('Wave 29B review regressions B1-B7 & P1-P8: text focus guard, hover safety,
   assert.match(agents, /dnd_drop_hint_agent/);
   assert.match(agents, /!this\.environment\.hasActiveTextInput && !this\.searchInputFocused/);
 
-  const batchHandoffFn = index.slice(index.indexOf('private handleBatchHandoffPrompt('), index.indexOf('@Monitor(\'detailModel\''));
-  assert.match(batchHandoffFn, /this\.detailModel\.canSend\(\)/);
+  const batchHandoffFn = index.slice(index.indexOf('private handleBatchHandoffPrompt('), index.indexOf('@Monitor(\'environment\.foldStatus\''));
+  assert.match(batchHandoffFn, /this\.detailModel\.canCompose\(\)/);
+  assert.doesNotMatch(batchHandoffFn, /this\.detailModel\.canSend\(\)/);
   assert.match(batchHandoffFn, /this\.shownName !== 'resources'/);
   assert.match(batchHandoffFn, /this\.ensureMainDestination\(\)/);
+  assert.match(index, /scopeChanged\(\): void \{[^\n]*this\.pendingDropTargetKey = ''; this\.pendingDropSnippet = ''; this\.pendingDropNotice = '';/);
+  assert.match(agents, /setAgentInputFocus\('rename_title'/);
+  assert.match(agents, /setAgentInputFocus\('rename_tab'/);
 
   // P2, P5, P8: chat focus ring fixed master spacer, IME guard in QuickCommandSheet, real @Trace fields in hover @Monitor
   assert.match(index, /\.width\(this\.effectiveMasterWidthVp\(\)\)\s*\n\s*\.height\(2\)\s*\n\s*\.backgroundColor\(this\.focusedPane === 'master' \? Colors\.link : Color\.Transparent\)/);
