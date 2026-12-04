@@ -577,7 +577,6 @@ private class ChatLinkDirectVideoState(target: String, native: LarkNativeLink?) 
 private class ChatLinkViewBindings {
     var picked: (ChatLinkPick, ChatLinkContext) -> Unit = { _, _ -> }
     var forwarded: String? = null
-    var onExternal: (String) -> Unit = {}
 }
 
 @Composable
@@ -636,7 +635,6 @@ private fun ChatLinkWebEffects(
         val downloadJob = SupervisorJob(scope.coroutineContext[Job])
         val downloadScope = CoroutineScope(scope.coroutineContext + downloadJob)
         view.onPick = { kind, selected -> bindings.picked(kind, selected) }
-        view.onExternal = { bindings.onExternal(it) }
         view.onDownload = { request ->
             val key = view.downloadGuard.tryStart(request.url)
             if (key != null) {

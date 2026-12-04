@@ -380,10 +380,9 @@ private fun LarkDocumentWebView(url: String, modifier: Modifier) {
             settings.allowContentAccess = false
             settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
             webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                    if (larkWebUrl(request.url.toString()) == null) return true
-                    return false
-                }
+                // Feishu's sign-in hands over to its app (lark://, intent://, AppLinks): those go to the system; pages load here.
+                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+                    view.handOff(request) != WebHandoff.Load
                 override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
                     if (request.isForMainFrame) failed = true
                 }

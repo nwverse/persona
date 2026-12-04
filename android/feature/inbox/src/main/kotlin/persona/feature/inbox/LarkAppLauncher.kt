@@ -30,5 +30,5 @@ fun launchLarkApp(context: Context, url: String): Boolean =
 fun canLaunchLarkApp(context: Context, url: String): Boolean = larkAppIntents(url, context.packageManager::hasLarkApp).isNotEmpty()
 
 // Seen on Android 11+ through the <queries> in this module's manifest.
-private fun PackageManager.hasLarkApp(packageName: String): Boolean =
+internal fun PackageManager.hasLarkApp(packageName: String): Boolean =
     runCatching { getPackageInfo(packageName, 0) }.isSuccess

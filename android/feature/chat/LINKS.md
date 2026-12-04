@@ -10,7 +10,7 @@
 - `persona://session/<机器>/<会话>`、`persona://tab/persona|agents|inbox`（`assistant` 当 persona）、`persona://assistant`、`persona://inbox`：只做跳转（打开那个对话 / 切 tab，开着的卡片先收起），由外壳经 `LocalChatAppLinks` 接到导航。`persona://pair`、`persona://open` 在对话里点了不认（外部打开时才配对 / 直达）。
 - `mailto:`、`tel:`、其他 App 的协议、`intent:`：先确认（「写邮件？」「拨打电话？」「用其他 App 打开？」），再交给系统；`intent:` 去掉 component、selector、clip data 和所有 URI 授权标志，数据是 `persona:` / `intent:` / `content:` / `file:` 等或目标是本 App 的一律丢掉（`externalIntent`）。没有能打开的 App 时提示。
 - `content:` `file:` `javascript:` `data:` `about:` `blob:` `vbscript:`：不打开，弹「无法打开链接」。
-- 网页里的非 http 跳转：只有用户真点了、页面在屏幕上时才走上面的确认（预加载的页面和脚本拉不起 App），`persona:` 链接不从网页进来。
+- 网页里的跳转（`feature/inbox` 的 `WebAppHandoff.kt`，卡片和收件箱的飞书网页共用）：http(s) 照旧在网页里加载；`applink.feishu.cn` / `applink.larksuite.com` 交给已安装的飞书 / Lark App，没有就照旧在网页里加载；`lark://`、`feishu://`、`intent://`、`mailto:` 等其他 App 的链接直接交给系统（飞书登录页的「飞书授权」就是这样拉起飞书的），`intent:` 去掉 component、selector、clip data 和所有 URI 授权标志并加 `CATEGORY_BROWSABLE`，没有 App 接时加载它的 `browser_fallback_url`（仅 http(s)），否则留在原页。只有用户在屏幕上的页面里真点了（或点击引发的重定向）才拉起 App，预加载的页面和脚本拉不起；`javascript:`、`file:`、`content:`、`data:` 等和 `persona:` 链接从不从网页打开。授权后能否带着登录态回到 App 内，要真机验证。
 
 ## 选中文字
 
