@@ -279,6 +279,7 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	if !ok || s.isInboxAgent(id) || s.channelAnsweredPush(id) || s.quietSession(machine, id) || s.isAside(context.Background(), id) {
 		// Background work still running: the turn its reports start is this one's end (as settle holds it).
 		if !ok || sess.Status != proto.StatusWorking && !backgroundRunning(sess) {
+			s.clearAutopullQuietTurn(machine, id)
 			if start, dropped := s.turnsBook().drop(machine+"/"+id, gen); dropped {
 				s.reportTurn(id, start) // used up, as by a turn settle drops
 			}
@@ -306,6 +307,11 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	// used up by this turn whether it is pushed or dropped (notify_user, seen, muted): left over, the user's own next
 	// turn took it.
 	report := s.reportTurn(id, start)
+	// A turn woken by internal idle-direction autopull during quiet hours suppresses every non-P0
+	// turn-end push and chat copy (normal finish, unconfirmed relay hold, or failed/cut-off turn).
+	if s.consumeAutopullQuietTurn(machine, id) {
+		return
+	}
 	if verdict != finishPush {
 		if completionChild(sess) {
 			s.logf("assistant: completion suppressed for child %s/%s (parent=%s root=%s)", machine, id, sess.ParentSessionID, sess.RootSessionID)
@@ -692,6 +698,12 @@ func (s *Service) deliverCard(source string, n Notification) { s.deliverCardThen
 // deliverCardThen is deliverCard that calls after, off the caller's way too, with the hub's answer to the push request
 // (or the error that says there was none) once it is in: for a caller that records the push with what became of it.
 func (s *Service) deliverCardThen(source string, n Notification, after func(ctx context.Context, res NotifyResult, err error)) {
+	if !cardPush(n) && n.CardID == "" && n.Interaction == nil && n.Level != assistantwire.LevelP0 && s.autopullQuietTurnActive(n.DeviceID, n.SessionID) {
+		if after != nil {
+			after(context.Background(), NotifyResult{Held: true, Reason: autopullQuietHeldReason}, nil)
+		}
+		return
+	}
 	if n.ID == "" {
 		n.ID = "ntf_" + randomHex(8)
 	}

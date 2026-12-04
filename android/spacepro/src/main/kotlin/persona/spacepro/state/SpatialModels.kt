@@ -4,6 +4,7 @@ import persona.core.contracts.AgentState
 import persona.core.contracts.Interaction
 import persona.core.contracts.Item
 import persona.core.contracts.Machine
+import persona.core.contracts.MetricSample
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.Todo
@@ -212,6 +213,8 @@ data class HubParitySnapshot(
     val directions: List<DirectionSummary> = emptyList(),
     val tokenUsage: TokenUsageSummary = TokenUsageSummary(),
     val extensions: List<HubExtension> = emptyList(),
+    /** Each computer's latest load sample by machine id (`/metrics`, the web Overview's Computers section); empty from a hub without it. */
+    val machineLoads: Map<String, MetricSample> = emptyMap(),
     val loading: Boolean = false,
     val lastSyncedAtMs: Long = 0L,
 ) {
@@ -352,6 +355,8 @@ data class SpatialUiState(
     val pairingStatus: PairingStatus = PairingStatus.Idle,
     val pendingPairLinkConfirmation: String? = null,
     val bannerNotice: String? = null,
+    /** Whether the Overview glance window is open now; the cockpit's button then brings it back in front instead (#21529). */
+    val overviewWindowOpen: Boolean = false,
 ) {
     /** The state after the notice strip's dismiss: only the notice on screen goes ([bannerNotice] first, as the strip shows it). */
     fun withShownNoticeDismissed(): SpatialUiState =

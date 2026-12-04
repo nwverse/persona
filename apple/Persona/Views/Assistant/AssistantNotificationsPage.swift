@@ -197,12 +197,12 @@ private struct AssistantNotificationRow: View {
                     Haptics.tap()
                     open(destination)
                 } label: {
-                    cardContent(hasDestination: true)
+                    cardContent
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("notifications.row.open.\(entry.id)")
             } else {
-                cardContent(hasDestination: false)
+                cardContent
             }
 
             if entry.destination != nil || entry.canAck {
@@ -265,14 +265,14 @@ private struct AssistantNotificationRow: View {
         .accessibilityIdentifier("notifications.row.\(entry.id)")
     }
 
-    private func cardContent(hasDestination: Bool) -> some View {
+    private var cardContent: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
             HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
                 ThemedIcon(entry.isRoutine ? Theme.Icon.schedule : Theme.Icon.notification)
                     .font(Theme.Font.label)
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
-                if let source = entry.sourceLabel {
+                if let source = entry.sourceLabel ?? (entry.isRoutine ? String(localized: "Scheduled Tasks") : nil) {
                     Text(source)
                         .font(Theme.Font.captionStrong)
                         .foregroundStyle(.secondary)
@@ -285,12 +285,6 @@ private struct AssistantNotificationRow: View {
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                         .lineLimit(1)
-                }
-                if hasDestination {
-                    ThemedIcon(Theme.Icon.open)
-                        .font(Theme.Font.label)
-                        .foregroundStyle(.tertiary)
-                        .accessibilityHidden(true)
                 }
             }
 
