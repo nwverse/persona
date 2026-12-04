@@ -18,10 +18,12 @@ Bulk approval must first list the exact affected tasks for confirmation. Waiting
 
 ## Directions to compare
 
-- A: a single evidence-led vertical card, centered on Web and adapted to mobile. Lowest learning cost.
-- B: an evidence workspace with a task list, larger evidence pane and concise decision area on Web; sequential evidence-first layout on mobile. Better for multiple reviews, with higher desktop density.
+- A: a single evidence-led vertical card, centered on Web and adapted to mobile. Lowest learning cost and the smaller change to the existing review card. The Web evidence area is less expansive than direction B.
+- B: an evidence workspace with a task list, larger evidence pane and concise decision area on Web; sequential evidence-first layout on mobile. Better for multiple reviews, with higher desktop density and a larger layout change. Navigation in the generated images is contextual placeholder content, not approval to replace existing application navigation.
 
-Inspire reference search and Google Stitch prototypes are pending. Prototype content is illustrative, not deployment evidence. The original supplied screenshot is unavailable in the current filesystem.
+Inspire reference search returned eight matches. Two Google Stitch directions now have mobile and Web review images, with a separate bulk-confirmation state. Images and source references are delivered privately for owner selection, not committed to this public repository. Prototype content is illustrative, not deployment evidence. The original supplied screenshot is unavailable in the current filesystem.
+
+The separate confirmation image lists three illustrative tasks by name and requires an explicit confirmation. Fullscreen, collapsible criteria and the decision dock are design affordances only: their functional behavior has not been implemented or tested. Dark mode and live before/after comparison remain deferred.
 
 ## Attachment investigation
 
