@@ -36,3 +36,28 @@ func TestCallTimeoutSentinelDistinguishesProgramTimeoutCode(t *testing.T) {
 		t.Fatalf("the program message must survive intact: %q", programErr.Error())
 	}
 }
+
+// TestNonTimeoutCallFailureDoesNotCarryTimeoutSentinel holds the precision of the sentinel wiring: the shared
+// callFailure wrapper is also used for host-side failures that are not deadlines (Proc.notRunningErr wraps
+// ErrNotRunning). Such an error must not match ErrCallTimeout, or the extmgr mcp_tools mapping would report a stopped
+// extension program as the fixed two-minute deadline. Only newCallTimeout marks its callFailure as a timeout.
+func TestNonTimeoutCallFailureDoesNotCarryTimeoutSentinel(t *testing.T) {
+	notRunning := &callFailure{
+		message: errors.New("extension program is not running"),
+		cause:   ErrNotRunning,
+	}
+	if IsCallTimeout(notRunning) {
+		t.Fatal("a not-running callFailure must not be classified as a host call timeout")
+	}
+	if errors.Is(notRunning, ErrCallTimeout) {
+		t.Fatal("a non-timeout callFailure must not wrap ErrCallTimeout")
+	}
+	if !errors.Is(notRunning, ErrNotRunning) {
+		t.Fatal("the generic callFailure must still wrap its original cause (ErrNotRunning)")
+	}
+
+	timeout := newCallTimeout("mcptest", "mcp_tools.call", 2*time.Minute)
+	if !IsCallTimeout(timeout) {
+		t.Fatal("the timeout callFailure must still carry ErrCallTimeout")
+	}
+}
