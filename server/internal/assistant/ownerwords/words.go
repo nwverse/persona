@@ -169,8 +169,8 @@ func (w Words) ConversationLines(ctx context.Context, c proto.Session, title fun
 	}
 }
 
-// AgentSend keeps a message the owner's app sent an Agent, as the owner-input record kept it (source.OwnerInput, WithClientMsgID):
-// send holds the Agent (Machine, Session), the hub's time (At), the words (Text) and, when the manager knows the Agent,
+// AgentSend keeps a message the owner's app sent an Agent, as the owner-input record kept it (source.OwnerInput), within
+// db.BackgroundWriteTimeout: send holds the Agent (Machine, Session), the hub's time (At), the words (Text) and, when the manager knows the Agent,
 // its TabTitle, Directory and ConversationTitle. The client message id names the line (the transcript line it becomes
 // does not exist yet), else the hub's time does.
 func (w Words) AgentSend(ctx context.Context, send utteranceadapt.Record, clientMsgID string) {
@@ -178,6 +178,8 @@ func (w Words) AgentSend(ctx context.Context, send utteranceadapt.Record, client
 	if st == nil {
 		return
 	}
+	ctx, cancel := context.WithTimeout(ctx, db.BackgroundWriteTimeout)
+	defer cancel()
 	send.Channel, send.Source = string(modapi.OwnerUtteranceChannelPersona), string(modapi.OwnerUtteranceSourceOwnerApp)
 	send.Item = agentSendItem(clientMsgID, send.At)
 	w.put(ctx, st, send, modapi.OwnerUtteranceEvidence{Rule: modapi.OwnerUtteranceRuleOwnerInput,

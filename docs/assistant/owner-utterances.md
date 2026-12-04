@@ -10,12 +10,12 @@ progress conversation that come next (steps 4 and 5).
 ## What counts as the owner's words
 
 The queue does not decide who wrote a line. Its two writers keep exactly what rules already on main keep as the owner's,
-and nothing else (`server/internal/assistant/ownerwords`, wired by `server/internal/assistant/owner_utterances_wire.go`):
+and nothing else (`server/internal/assistant/ownerwords`, wired in `server/internal/assistant/owner_agent_words.go`):
 
 | Writer | When | The rule it reuses | Channel, source |
 | --- | --- | --- | --- |
-| A user line of a Persona conversation | when the chat search index reads it (`searchRead`, within seconds of the line for a working conversation), right after the index stores the page and under the same write fence | `chatsearch.IndexText`: not another session's (`From`), not a message Persona wrote for the model (`prompts.ParseInjected`), not one it delivered for someone else (`prompts.ItemSource`, `prompts.DeliveredSource`; #22046, #22100); then `ownerwords.OwnerWordsLine`, which the weekly review's `OwnerWords` uses too: no command, nothing injected | `persona`, `owner_app` |
-| A message the owner's app sent an Agent | when the hub reports it (`session.user_spoke`), before it is delivered | `noteOwnerAgentInput` (#22076): the app's own message route from one of the owner's paired devices (`OwnerInputApp`), no command, nothing carrying someone else's provenance | `persona`, `owner_app` |
+| A user line of a Persona conversation | when the chat search index reads it (`searchRead`, within seconds of the line for a working conversation), right after the index stores the page and under the same write fence | `chatsearch.IndexText`: not another session's (`From`), not a message Persona wrote for the model (`prompts.ParseInjected`), not one it delivered for someone else (`prompts.ItemSource`, `prompts.DeliveredSource`; #22046, #22100); then `source.NotOwnerWords` (`ownerwords/source`), which the weekly review's `OwnerWords` and `owner_messages` use too: no command, nothing injected | `persona`, `owner_app` |
+| A message the owner's app sent an Agent | when the hub reports it (`session.user_spoke`), before it is delivered | `noteOwnerAgentInput` with `source.OwnerInput` (#22076): the app's own message route from one of the owner's paired devices (`OwnerInputApp`), no command, nothing carrying someone else's provenance | `persona`, `owner_app` |
 
 Lines left out:
 
@@ -60,10 +60,11 @@ a channel, a source and words; a triage needs a verdict (a task id for `task` an
 prompt version, and `not_owner` moves the line to that state; a reader names both ends of its window. Its adapter
 `utteranceadapt` converts between the core, the rows and the port.
 
-The package `ownerwords` (application layer) holds the writers, the port, the backfill and the owner-input record's
-rule (`OwnerInput`) behind a small `Host`: two of `platform.Base`'s abilities (`Store`, `Logf`), so the manager's
-service is its host as it is. The manager's root package only wires it (`owner_utterances_wire.go`, the name the root
-package ratchet's allowance rows grant #22402) and calls it from the existing hooks, adding no field to its service.
+The package `ownerwords` (application layer) holds the writers, the port and the backfill behind a small `Host`: two of
+`platform.Base`'s abilities (`Store`, `Logf`), so the manager's service is its host as it is. Which lines are the
+owner's words is `ownerwords/source`'s rule (`NotOwnerWords`, `OwnerInput`), the one `owner_messages` and the weekly
+review read too. The manager's root package only wires it, in `owner_agent_words.go` beside the owner-input record,
+and calls it from the existing hooks, adding no file and no field to its service.
 `ownerwords/ownerwordstest` is its fake host and in-memory database for tests.
 
 ## Masking
@@ -105,8 +106,8 @@ personad assistant owner-utterances backfill --since 2026-11-20T00:00:00Z --unti
 
 (`persona-manager assistant owner-utterances …` runs the same code.) It reads the built-in manager's database as the
 other `assistant` commands do and fills the queue for the window from what the manager already stores: the chat search
-index's user lines (`assistant_search_items`, through `ownerwords.OwnerWordsLine`) and the owner-input record
-(`session_work_events` of kind `owner_input`, `ownerwords.OwnerInputEvent`). Every line goes through the same masking and core checks as at arrival,
+index's user lines (`assistant_search_items`, through `source.NotOwnerWords`) and the owner-input record
+(`session_work_events` of kind `owner_input`, `source.OwnerInputEvent`). Every line goes through the same masking and core checks as at arrival,
 and its evidence says `backfill`. Lines the stores never had are not found: a conversation the index has not read, an
 app send from before #22076. The index keeps no client message id or conversation title, so a backfilled
 conversation line has neither.

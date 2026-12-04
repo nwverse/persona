@@ -13,7 +13,7 @@
 // The text is masked for likely secrets (transcript.SanitizeShareText, the sharing scrubber) and clipped before it is
 // stored. The rows stay in the manager's database: they are never pushed, never part of an event the apps receive,
 // and no extension reads them; built-in modules read them through modapi.OwnerUtterancePort (Words.Port). The
-// manager's root package only wires it (assistant/owner_utterances_wire.go): Host is all this package reads of it.
+// manager's root package only wires it (assistant/owner_agent_words.go): Host is all this package reads of it.
 //
 //persona:layer application
 package ownerwords

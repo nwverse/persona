@@ -375,8 +375,7 @@ func (s *Service) searchRead(ctx context.Context, st searchStore, c proto.Sessio
 		err = s.conversationAvailable(ctx, c.MachineID, c.SessionID)
 		if err == nil {
 			writeCtx, cancel := context.WithTimeout(ctx, searchCallTimeout)
-			err = st.PutSearchItems(writeCtx, c.MachineID, c.SessionID, history, after, rows, reset)
-			if err == nil { // the owner's lines join the queue of their words under the same fence (owner_utterances_wire.go)
+			if err = st.PutSearchItems(writeCtx, c.MachineID, c.SessionID, history, after, rows, reset); err == nil { // the owner's lines join their queue under the same fence
 				s.ownerWords().ConversationLines(writeCtx, c, func() string { return conversationName(c, s.settings(writeCtx).Main) }, rows, page.Items, time.Now().Add(-workKeep))
 			}
 			cancel()
