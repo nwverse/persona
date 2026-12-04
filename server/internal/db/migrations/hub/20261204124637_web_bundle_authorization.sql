@@ -5,9 +5,9 @@ CREATE TABLE web_bundle_pages (
     page_id text NOT NULL,
     activation_id text NOT NULL UNIQUE,
     page_revision text NOT NULL,
-    snapshot jsonb NOT NULL,
-    contents jsonb NOT NULL,
-    review_job jsonb,
+    snapshot jsonb NOT NULL CHECK (jsonb_typeof(snapshot) = 'object'),
+    contents jsonb NOT NULL CHECK (jsonb_typeof(contents) = 'object'),
+    review_job jsonb CHECK (jsonb_typeof(review_job) = 'object'),
     PRIMARY KEY (owner, manager, extension_id, page_id)
 );
 
@@ -21,7 +21,7 @@ CREATE TABLE web_bundle_reviews (
     activation_id text NOT NULL,
     digest_d text NOT NULL,
     tier text NOT NULL CHECK (tier IN ('static', 'privileged')),
-    action_contract jsonb NOT NULL,
+    action_contract jsonb NOT NULL CHECK (jsonb_typeof(action_contract) IN ('object', 'array', 'null')),
     backend_artifact_digest text NOT NULL,
     job_id text NOT NULL UNIQUE,
     machine_id text NOT NULL,
@@ -29,7 +29,7 @@ CREATE TABLE web_bundle_reviews (
     run_id text NOT NULL,
     verdict text NOT NULL CHECK (verdict IN ('PASS', 'HIGH_RISK', 'INCOMPLETE')),
     summary text NOT NULL,
-    findings jsonb NOT NULL,
+    findings jsonb NOT NULL CHECK (jsonb_typeof(findings) = 'array'),
     failure text NOT NULL,
     created_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );

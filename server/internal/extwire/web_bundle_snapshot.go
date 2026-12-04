@@ -1,6 +1,7 @@
 package extwire
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -89,10 +90,12 @@ type PageSnapshot struct {
 }
 
 func (s PageSnapshot) Valid() bool {
+	actions := bytes.TrimSpace(s.ActionContract)
+	validActions := json.Valid(actions) && (actions[0] == '{' || actions[0] == '[' || s.Tier == WebBundleStatic && bytes.Equal(actions, []byte("null")))
 	return s.Identity.PageSnapshotRef.Valid() && s.Identity.InstallID != "" && len(s.Identity.InstallID) <= 256 &&
 		s.Digest.Valid() && (s.Tier == WebBundleStatic && s.BackendArtifactDigest == "" ||
 		s.Tier == WebBundlePrivileged && s.BackendArtifactDigest.Valid()) &&
-		json.Valid(s.ActionContract) && (len(s.Permissions) == 0 || json.Valid(s.Permissions))
+		validActions && (len(s.Permissions) == 0 || json.Valid(s.Permissions))
 }
 
 // CompleteFiles checks that every manifest entry is available byte-for-byte to
