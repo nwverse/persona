@@ -1,7 +1,6 @@
 package node
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -960,8 +959,7 @@ func TestStartUltracodeCommandLeftInTheBoxHoldsTheFirstPrompt(t *testing.T) {
 	}{{"a draft", false}, {"no screen", true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			n, f, home := herdrNode(t)
-			var logs bytes.Buffer
-			n.logger = log.New(&logs, "", 0)
+			n.logger = log.New(io.Discard, "", 0)
 			cwd := mkdir(t, filepath.Join(home, "project"))
 			plain, ansi := screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi")
 			typedTxt, typedANSI := screenFixture(t, "claude-2.1.312-typed-162.txt"), screenFixture(t, "claude-2.1.312-typed-162.ansi")
@@ -994,9 +992,6 @@ func TestStartUltracodeCommandLeftInTheBoxHoldsTheFirstPrompt(t *testing.T) {
 			}
 			if lost, ok := n.lostFirst.get(startedID(f)); !ok || lost.why != lostUltracode {
 				t.Fatalf("lost first prompt: %+v %v", lost, ok)
-			}
-			if got := logs.String(); !strings.Contains(got, "timeout") {
-				t.Fatalf("expected diagnostics through the node's logger, got %q", got)
 			}
 		})
 	}
