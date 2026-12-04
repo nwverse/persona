@@ -34,13 +34,12 @@ export type Route =
   | { name: "persona"; sid?: string; mid?: string; manager?: string; at?: string }
   // "All chats"; `origin` filters it (lib/conversation-origins.ts): the sidebar's "Automatic" rows open it so
   | { name: "history"; origin?: string }
-  // a feature module's page (core/module-host.ts, docs/web/web.md "Modules"): `/<base>/<path…>`, only while the module is
-  // enabled; the module reads `path` itself
+  // A feature module's page or its unavailable notice (core/module-host.ts). The enabled module reads `path` itself.
   | { name: "module"; module: string; base: string; path: string[] }
   // a domain space (docs/web/web.md "Domain spaces", #13500): `/tracks/<slug>` opens its latest conversation, `/tracks/<slug>/new`
   // its home (its conversations, SPACE.md, a box to start one), `/tracks/<slug>/<id>` one of them. A space a module
-  // has its own page for (the health module's `/tracks/health…`) opens that page
-  | { name: "track"; slug: string; sid?: string; fresh?: boolean }
+  // has its own page for (the health module's `/tracks/health…`) opens that page. `at` lands on one message.
+  | { name: "track"; slug: string; sid?: string; fresh?: boolean; at?: string }
   // the new space form (`/tracks/new`)
   | { name: "track-new" }
   | { name: "profile" }
@@ -72,6 +71,8 @@ export type Route =
   // view=calendar: the to-dos' calendar (#2029), its mode and the day it shows ("YYYY-MM-DD"); view=board: the read-only
   // progress board (#12713). Either view keeps the open to-do beside it.
   | { name: "todos"; id?: string; direction?: string; manager?: string; view?: "list" | "calendar" | "board"; mode?: "day" | "week" | "month" | "year"; date?: string }
+  // Core Task Kernel flat list and independent (manager, id) cold-read detail (#19908).
+  | { name: "tasks"; id?: string; manager?: string }
   | { name: "extension"; extension: string; ui: string; state?: string }
   // the source subscription pages (#2041), their first state in ?state=
   | { name: "subscriptions" }
@@ -120,10 +121,11 @@ export function parse(path: string, search = ""): Route {
   if (p[0] === "overview") return { name: "home" };
   if (p[0] === "lark-oauth" && !p[1]) return { name: "lark-oauth" };
   if (p[0] === "history") return p[1] ? { name: "history", origin: p[1] } : { name: "history" };
+  const trackAt = new URLSearchParams(search).get("at") ?? undefined;
   const module = moduleRouteAt(p);
   // Existing Health data has a default-panel read-only route both when its module is switched off and when a
   // core-only build has no descriptor for it. Other absent modules keep their not-found behavior.
-  const healthArchive = healthReadOnlyRoute(p);
+  const healthArchive = healthReadOnlyRoute(p, trackAt);
   if (healthArchive) return healthArchive;
   if (module === "absent") return notFound(path, search);
   if (module) return module;
@@ -169,6 +171,12 @@ export function parse(path: string, search = ""): Route {
     if (moduleExtensionAt(p[1]) === "absent") return notFound(path, search);
     const state = new URLSearchParams(search).get("state");
     return state ? { name: "extension", extension: p[1], ui: p[2], state } : { name: "extension", extension: p[1], ui: p[2] };
+  }
+  if (p[0] === "tasks") {
+    const q = new URLSearchParams(search);
+    const id = p[1] || q.get("id") || undefined;
+    const manager = q.get("manager") || undefined;
+    return { name: "tasks", ...(id && { id }), ...(manager && { manager }) };
   }
   if (p[0] === "todos") {
     // the link's own query (#9930): reading the page's made routeAt() on a /todos?id= link open the to-do on screen
@@ -243,7 +251,8 @@ export function routePath(r: Route): string {
       return "/tracks/new";
     case "track": {
       const base = `/tracks/${encodeURIComponent(r.slug)}`;
-      return r.sid ? `${base}/${encodeURIComponent(r.sid)}` : r.fresh ? `${base}/new` : base;
+      const path = r.sid ? `${base}/${encodeURIComponent(r.sid)}` : r.fresh ? `${base}/new` : base;
+      return r.at ? `${path}?at=${encodeURIComponent(r.at)}` : path;
     }
     case "profile":
       return "/assistant";
@@ -281,6 +290,10 @@ export function routePath(r: Route): string {
       return "/agents/archived";
     case "compare":
       return `/compare/${encodeURIComponent(r.id)}`;
+    case "tasks": {
+      const query = r.manager ? `?manager=${encodeURIComponent(r.manager)}` : "";
+      return r.id ? `/tasks/${encodeURIComponent(r.id)}${query}` : `/tasks${query}`;
+    }
     case "todos": {
       const q = new URLSearchParams();
       if (r.view) q.set("view", r.view);
@@ -363,6 +376,16 @@ export function replaceReturnedEntry(url: string, state: unknown) {
   returnedTo = location.pathname + location.search;
 }
 
+/** Notifies route subscribers after an out-of-band `history.replaceState` (such as consuming `?at=`). */
+export function syncRouteAfterReplace() {
+  routeChanged();
+}
+
+/** Whether this address was reached by Back / Forward, without taking it (the page that restores its spot does). */
+export function peekReturn(): boolean {
+  return returnedTo !== "" && returnedTo === location.pathname + location.search;
+}
+
 /** Whether the page now at the address was reached by Back / Forward (once: the next call says no). */
 export function takeReturn(): boolean {
   const back = returnedTo !== "" && returnedTo === location.pathname + location.search;
@@ -376,7 +399,13 @@ export function navigate(r: Route | string, replace = false, state: Record<strin
   const to = typeof r === "string" ? BASE + r : href(r);
   // the query is part of the address (/s/…?view=term): the same page with another view is somewhere else.
   // A replace still applies at the same address: reselecting a drill-down as a root clears its entry state (#12055).
-  if (to === location.pathname + location.search && !replace) return;
+  if (to === location.pathname + location.search && !replace) {
+    if (state && typeof state.card === "string") {
+      history.replaceState({ ...(history.state && typeof history.state === "object" ? history.state : null), ...state }, "", to);
+      routeChanged();
+    }
+    return;
+  }
   if (!replace && typeof r !== "string" && r.name === "machine") state = { ...state, machineBack: location.pathname + location.search };
   returnedTo = "";
   // From inside an open overlay (a drawer's link, a sheet's action): the new page takes the overlay's entry, so Back

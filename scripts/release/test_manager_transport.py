@@ -1,6 +1,7 @@
 """Offline regression for the original publisher's explicit manager transport."""
 import datetime as dt
 import ast
+import http.client
 import io
 import json
 import hashlib
@@ -9,6 +10,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 
 import manager_target as target_module
 import promote_manager_release as promoter
@@ -177,6 +179,30 @@ class ScopedHealthTests(unittest.TestCase):
         with self.assertRaises(ValueError) as refused:
             self.snapshot()
         self.assertNotIsInstance(refused.exception, promoter.SnapshotPending)
+
+    def test_snapshot_api_classifies_transient_http_and_connection_errors_as_pending(self):
+        transient_errors = (
+            HTTPError('http://127.0.0.1/api/v1/managers', 503, 'Service Unavailable', {}, io.BytesIO(b'')),
+            URLError('refused'),
+            TimeoutError('timed out'),
+            ConnectionResetError('peer reset'),
+            http.client.IncompleteRead(b'{"managers":'),
+            http.client.BadStatusLine(''),
+            http.client.RemoteDisconnected('closed without response'),
+            json.JSONDecodeError('truncated', '{', 1),
+        )
+        for error in transient_errors:
+            with self.subTest(error=type(error).__name__), \
+                    patch.object(promoter, 'api', side_effect=error):
+                with self.assertRaises(promoter.SnapshotPending):
+                    promoter.snapshot_api(Path('/fixture'), 'managers')
+        for status in (401, 403, 404, 500):
+            error = HTTPError('http://127.0.0.1/api/v1/managers', status, 'err', {}, io.BytesIO(b''))
+            with self.subTest(status=status), \
+                    patch.object(promoter, 'api', side_effect=error):
+                with self.assertRaises(HTTPError) as caught:
+                    promoter.snapshot_api(Path('/fixture'), 'managers')
+                self.assertEqual(caught.exception.code, status)
 
 
 
@@ -387,6 +413,15 @@ class PublisherTransactionTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'rolled back'):
             promoter.promote(self.payload)
 
+    def test_controller_reports_recovery_after_the_ordinary_startup_deadline(self):
+        self.statuses = iter([{'phase': 'applied', 'controlled': True},
+                              {'phase': 'recovery_blocked', 'error': 'fixture recovery checklist'}])
+        promoter.time.monotonic.side_effect = [0, 1, 241]
+        with self.assertRaisesRegex(RuntimeError, 'local recovery: fixture recovery checklist'):
+            promoter.promote(self.payload)
+        self.assertNotIn('rollback', self.commands)
+        self.assertNotIn('confirm', self.commands)
+
     def test_original_publication_lock_excludes_manager_activation(self):
         import fcntl
         with (self.root / 'releases/hub/.publish.lock').open('r+') as lock:
@@ -432,6 +467,91 @@ class PublisherTransactionTests(unittest.TestCase):
         with patch('builtins.ExceptionGroup', None):
             with self.assertRaisesRegex(RuntimeError, 'rollback'):
                 promoter.promote(self.payload)
+
+    def test_ready_transient_http_errors_in_snapshot_and_nodes_retry_then_confirm(self):
+        before_nodes = {'box': {'version': 'old', 'deploying': False}}
+        post_apply_snapshot_calls = [0]
+
+        def api(root, path):
+            if path == 'managers':
+                post_apply_snapshot_calls[0] += 1
+                # Four pre-apply snapshot() calls perform 8 managers reads (2 per collect);
+                # reads 9..11 are the first three post-apply reconnect probes.
+                if post_apply_snapshot_calls[0] == 9:
+                    raise http.client.IncompleteRead(b'partial')
+                if post_apply_snapshot_calls[0] == 10:
+                    raise ConnectionResetError('connection reset during hub reload')
+                if post_apply_snapshot_calls[0] == 11:
+                    raise json.JSONDecodeError('truncated', '{', 1)
+                return {'managers': [dict(id='m-fixture', online=True,
+                                         deploy='service', version=self.manifest['version'])]}
+            if path == 'assistant?manager=m-fixture&archived=true':
+                return dict(manager='m-fixture', main='main', machine_id='box',
+                            conversations=[idle_row('main')],
+                            update_inventory=dict(schema=1, complete=True, revision='r1',
+                                                  observed_at=dt.datetime.now(dt.timezone.utc).isoformat()))
+            if path == 'machines':
+                return {'machines': [dict(id='box', manager='m-fixture', online=True, machine_uid='uid')]}
+            if path == 'sessions?machine_id=box':
+                return dict(sessions=[idle_row('main')],
+                            update_inventory=dict(schema=1, complete=True, revision='r1',
+                                                  observed_at=dt.datetime.now(dt.timezone.utc).isoformat()))
+            raise AssertionError(path)
+
+        promoter.nodes.side_effect = [
+            before_nodes,
+            HTTPError('http://127.0.0.1/api/v1/machines', 503, 'Service Unavailable', {}, io.BytesIO(b'')),
+            http.client.BadStatusLine(''),
+            before_nodes,
+        ]
+        self.statuses = iter([{'phase': 'applied', 'ready': {'pid': 42}}] * 6 + [{'phase': 'confirmed'}])
+        with patch.object(promoter, 'snapshot', wraps=snapshot_impl), patch.object(promoter, 'api', side_effect=api):
+            receipt = promoter.promote(self.payload)
+        self.assertEqual(receipt['phase'], 'confirmed')
+        self.assertNotIn('rollback', self.commands)
+        self.assertEqual(self.commands.count('confirm'), 1)
+
+    def test_ready_non_transient_nodes_error_rolls_back_without_retry(self):
+        before_nodes = {'box': {'version': 'old', 'deploying': False}}
+        promoter.nodes.side_effect = [
+            before_nodes,
+            HTTPError('http://127.0.0.1/api/v1/machines', 401, 'Unauthorized', {}, io.BytesIO(b'')),
+        ]
+        with self.assertRaises(HTTPError) as caught:
+            promoter.promote(self.payload)
+        self.assertEqual(caught.exception.code, 401)
+        self.assertEqual(promoter.nodes.call_count, 2)
+        self.assertIn('rollback', self.commands)
+        self.assertNotIn('confirm', self.commands)
+
+    def test_ready_persistent_nodes_transient_error_times_out_and_rolls_back(self):
+        before_nodes = {'box': {'version': 'old', 'deploying': False}}
+        promoter.nodes.side_effect = [
+            before_nodes,
+            http.client.RemoteDisconnected('closed'),
+        ]
+        promoter.time.monotonic.side_effect = [0, 0, 1, 61]
+        with self.assertRaisesRegex(TimeoutError, '60 seconds'):
+            promoter.promote(self.payload)
+        self.assertIn('rollback', self.commands)
+        self.assertNotIn('confirm', self.commands)
+
+
+class ManagerDigestCompatibilityTests(unittest.TestCase):
+    # #20478: manager_target runs on managed Macs whose system Python may be
+    # 3.9/3.10 without hashlib.file_digest; digest() must be chunked and match
+    # the standard SHA-256 vector.
+    def test_digest_matches_sha256_without_file_digest(self):
+        # Larger than digest()'s 1 MiB read chunk so the multi-chunk loop and
+        # the b'' sentinel are exercised (ARK P3 on #20481).
+        payload = bytes((i * 53 + 7) % 256 for i in range(2_500_000))
+        expected = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'candidate'
+            path.write_bytes(payload)
+            with patch.object(hashlib, 'file_digest', create=True,
+                               side_effect=AssertionError('Python 3.11+ file_digest used')):
+                self.assertEqual(target_module.digest(path), expected)
 
 
 if __name__ == '__main__':

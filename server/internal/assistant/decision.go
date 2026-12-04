@@ -147,6 +147,7 @@ type reviewDecision struct {
 	Options                                                                                 []DecisionOption
 	OptionLeadsFull                                                                         []string
 	OptionFollowUps                                                                         []*compositeBotMessage
+	VisualEvidence                                                                          *visualEvidence
 }
 
 // decisionSpec holds the raw fields of a needs_user decision before validation and splitting.
@@ -159,6 +160,7 @@ type decisionSpec struct {
 	CostOfWaiting   string
 	Options         []DecisionOption
 	OptionFollowUps []*compositeBotMessage
+	VisualEvidence  *visualEvidence
 }
 
 // decisionPushLevel is the push level of a decision the owner is asked, by why it is theirs. Choosing what comes
@@ -328,6 +330,13 @@ func readDecisionSpec(in decisionSpec, modelLed bool) (reviewDecision, error) {
 	if anyFollowUp {
 		d.OptionFollowUps = optionFollowUps
 	}
+	if in.VisualEvidence != nil {
+		validVisual, err := validateVisualEvidence(in.VisualEvidence)
+		if err != nil {
+			return reviewDecision{}, fmt.Errorf("needs_user is refused: %w", err)
+		}
+		d.VisualEvidence = validVisual
+	}
 	d.EvidenceDetail = appendDecisionDetail(detailParts...)
 	if modelLed && d.Recommend == "" && len(d.Options) >= 2 && d.Options[0].Label != "" {
 		d.Recommend = d.Options[0].Label
@@ -405,9 +414,11 @@ func (s *Service) decisionBackground(ctx context.Context, t Todo) (*askFrom, str
 	here := s.settings(ctx)
 	if t.Origin != "" && t.Origin == here.Main {
 		from.Main = true
-	} else if c, ok := s.session(ctx, here.MachineID, t.Origin); ok && t.Origin != "" {
-		if name := conversationName(c, ""); name != "" && strings.TrimSpace(c.Title) == name {
-			from.Title = clip(oneLine(name), 60)
+	} else if t.Origin != "" {
+		if c, ok := s.session(ctx, s.directionMachine(ctx, here, t.Origin), t.Origin); ok {
+			if name := conversationName(c, ""); name != "" && strings.TrimSpace(c.Title) == name {
+				from.Title = clip(oneLine(name), 60)
+			}
 		}
 	}
 	// The task's brief (task_brief.go) froze the owner's message that led to the work when it was handed out: that is
@@ -561,6 +572,11 @@ func decisionLines(l i18n.Lang, loc *time.Location, a *acceptAsk) []string {
 	}
 	if (neverDefault(a.WhyOwner) || optionFollowUpMessage(a, 0) != nil || a.OutsideID != "" && !a.DefaultAllowed) && a.Deadline.IsZero() {
 		out = append(out, i18n.T(l, "assistant-reports.decision_never_default"))
+	}
+	if a.VisualEvidence.HasAny() {
+		if plain := formatVisualEvidencePlain(l, a.VisualEvidence); plain != "" {
+			out = append(out, plain)
+		}
 	}
 	return out
 }
@@ -750,7 +766,8 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 		at, dec := decisionNow(), "dec_"+randomHex(8)
 		if ok, err := s.insertDecision(ctx, st, db.TodoDecisionRow{ID: dec, TodoID: id,
 			Question: cmp.Or(a.Reason, i18n.T(l, "assistant-reports.verdict_decide")), Choice: decisionText(label),
-			Source: db.DecisionManual, SourceMachine: relayedDecisionRef(ctx).MachineID, SourceSession: relayedDecisionRef(ctx).SessionID, CreatedAt: at}); err != nil {
+			Source: db.DecisionManual, SourceMachine: relayedDecisionRef(ctx).MachineID, SourceSession: relayedDecisionRef(ctx).SessionID,
+			Reason: ownerChatDecisionProof(ctx).Reason, SourceMessage: ownerChatDecisionProof(ctx).SourceMessage, CreatedAt: at}); err != nil {
 			s.logf("task %s: decision: %v", id, err)
 		} else if ok {
 			decisionID = dec

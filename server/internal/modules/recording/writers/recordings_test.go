@@ -33,6 +33,12 @@ func TestRecordingIdempotentAndOrdered(t *testing.T) {
 	if len(indexed) == 0 || !strings.HasPrefix(indexed[0], "recordings/"+recID+" 录音 2026-11-05 11:00") {
 		t.Fatalf("indexed %v", indexed)
 	}
+	// a meeting recorded on the web or the desktop app
+	computer := recUpload(3, start, false, "第一段")
+	computer.Device = "computer"
+	if st, err := e.PutRecording(recID, computer, now); err != nil || st.Status != RecordingStored {
+		t.Fatalf("a computer's upload: %v %v", st, err)
+	}
 	for _, bad := range []struct {
 		id string
 		u  RecordingUpload

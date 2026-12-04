@@ -119,6 +119,10 @@ func (p briefTaskPort) NorthStar(ctx context.Context, now time.Time, loc *time.L
 	lines := ns.lines(i18n.Lang(lang))
 	b := ns.body(lines)
 	_, hasStore := p.s.store().(northStarStore)
+	today := ns.Today
+	attention := ns.Unknown || !ns.yesterdayOK || today.Interruptions.Total != 0 || ns.Yesterday.Interruptions.Total != 0 ||
+		today.Interruptions.RepeatedItems != 0 || today.Interruptions.PendingAuthorization.Count != 0 ||
+		len(today.Availability.Failures) != 0 || today.ProactiveSync != nil && today.ProactiveSync.Directions > 0
 	return modapi.BriefNorthStar{
 		Lines:                  b.Lines,
 		Interruptions:          b.Interruptions,
@@ -129,6 +133,7 @@ func (p briefTaskPort) NorthStar(ctx context.Context, now time.Time, loc *time.L
 		Attempts:               b.Attempts,
 		OK:                     b.OK,
 		HasStore:               hasStore,
+		Attention:              attention,
 	}
 }
 
@@ -322,6 +327,10 @@ func (p briefInboxPort) FollowingSignals(ctx context.Context) []modapi.BriefInbo
 	return toBriefInboxSignals(p.s.followingInboxItems(ctx))
 }
 
+func (p briefInboxPort) SourceSyncFacts(ctx context.Context, now time.Time, lang string) []string {
+	return p.s.sourceSyncFacts(ctx, now, i18n.Lang(lang), true)
+}
+
 func toBriefInboxSignals(items []InboxItem) []modapi.BriefInboxSignal {
 	out := make([]modapi.BriefInboxSignal, len(items))
 	for i, it := range items {
@@ -360,7 +369,7 @@ func (p briefLaterPort) Rows(ctx context.Context, lang, web string, now time.Tim
 type briefDayRecapPort struct{ s *Service }
 
 func (p briefDayRecapPort) TodaysRecordings(ctx context.Context, now time.Time, loc *time.Location) []modapi.BriefDayRecording {
-	e, err := p.s.kbGet(ctx)
+	e, err := p.s.knowledge.Get(ctx)
 	if err != nil {
 		return nil
 	}
@@ -440,15 +449,51 @@ func (p briefSchedulePort) ClaimFallbackReceipt(ctx context.Context, key string)
 	if _, ok := sc.briefFallbacks[key]; ok {
 		return false
 	}
+	now := time.Now().UTC()
 	next := maps.Clone(sc.briefFallbacks)
 	if next == nil {
 		next = map[string]time.Time{}
 	}
-	next[key] = time.Now().UTC()
+	next[key] = now
 	if st := s.store(); st != nil {
 		wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
+		if cas, ok := st.(settingRevisionCAS); ok {
+			cur := next
+			for range maxSettingCASAttempts {
+				newRev, saved, err := cas.CompareSettingRevision(wctx, briefFallbacksKey, sc.fallbacksRev, cur)
+				if err != nil {
+					s.observeStoreWriteErr(err)
+					s.logf("briefing fallback receipt %s: %v", key, err)
+					return false
+				}
+				if saved {
+					sc.fallbacksRev = newRev
+					sc.briefFallbacks = cur
+					return true
+				}
+				var fresh map[string]time.Time
+				freshRev, _, err := cas.SettingWithRevision(wctx, briefFallbacksKey, &fresh)
+				if err != nil {
+					s.logf("reload briefing fallback receipts after conflict: %v", err)
+					return false
+				}
+				if fresh == nil {
+					fresh = map[string]time.Time{}
+				}
+				sc.fallbacksRev = freshRev
+				if _, exists := fresh[key]; exists {
+					sc.briefFallbacks = fresh
+					return false
+				}
+				cur = maps.Clone(fresh)
+				cur[key] = now
+			}
+			s.logf("briefing fallback receipt %s: %v", key, errScheduleCASConflict)
+			return false
+		}
 		if err := st.PutSetting(wctx, briefFallbacksKey, next); err != nil {
+			s.observeStoreWriteErr(err)
 			s.logf("briefing fallback receipt %s: %v", key, err)
 			return false
 		}
@@ -557,27 +602,38 @@ func (p briefDeliveryPort) SendFallback(ctx context.Context, req modapi.BriefFal
 
 	// deliver preserves this stable notification ID (push/pushResult would replace it with a random one).
 	s.noteAsked(req.Run.SessionID)
-	s.deliverCard(cardBriefFallback, Notification{
-		ID:        "ntf_brief_fallback_" + req.ID,
+	space, spaceKnown := s.scheduledTaskSpace(ctx, req.Run.RefID)
+	entry := notificationEntry{
+		id:         "ntf_brief_fallback_" + req.ID,
+		kind:       assistantwire.NotificationKindRoutinePush,
+		source:     cardBriefFallback,
+		title:      req.Label,
+		body:       plain,
+		at:         time.Now(),
+		machineID:  req.Device.ID,
+		sessionID:  req.Run.SessionID,
+		taskID:     req.Run.RefID,
+		taskTitle:  req.Label,
+		runID:      req.Run.ID,
+		runStatus:  assistantwire.NotificationRunStatusFailed,
+		space:      space,
+		spaceKnown: spaceKnown,
+	}
+	// Recorded with what the hub answered: a push it refused or never got told nobody (see deliverCardThen).
+	s.deliverCardThen(cardBriefFallback, Notification{
+		ID:        entry.id,
 		Kind:      assistantwire.NotifyDone,
 		DeviceID:  req.Device.ID,
 		Subtitle:  req.Device.Name,
 		SessionID: req.Run.SessionID,
 		Title:     req.Label,
 		Body:      plain,
-	})
-	s.recordNotification(ctx, notificationEntry{
-		id:        "ntf_brief_fallback_" + req.ID,
-		kind:      assistantwire.NotificationKindRoutinePush,
-		source:    cardBriefFallback,
-		title:     req.Label,
-		body:      plain,
-		machineID: req.Device.ID,
-		sessionID: req.Run.SessionID,
-		taskID:    req.Run.RefID,
-		taskTitle: req.Label,
-		runID:     req.Run.ID,
-		runStatus: assistantwire.NotificationRunStatusFailed,
+	}, func(ctx context.Context, res NotifyResult, err error) {
+		entry.held, entry.heldReason = res.Held, res.Reason
+		if err != nil {
+			entry.deliveryFailed, entry.deliveryReason = true, err.Error()
+		}
+		s.recordNotification(ctx, entry)
 	})
 	s.briefListed(req.Facts)
 }
@@ -622,4 +678,17 @@ func (briefPromptPort) Translate(lang, key string, args map[string]any) string {
 		return i18n.T(i18n.Lang(lang), key)
 	}
 	return i18n.T(i18n.Lang(lang), key, i18n.Args(args))
+}
+
+// scheduledTaskSpace is the space of scheduled task id ("" the main one) and whether the task is known.
+func (s *Service) scheduledTaskSpace(ctx context.Context, id string) (string, bool) {
+	sc, err := s.lockedSchedule(ctx)
+	if err != nil {
+		return "", false
+	}
+	defer sc.mu.Unlock()
+	if i := sc.indexLocked(id); i >= 0 {
+		return sc.tasks[i].Space, true
+	}
+	return "", false
 }

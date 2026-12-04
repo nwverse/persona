@@ -1,5 +1,25 @@
 # Lessons: hub / node and networking
 
+## The usage poller shares the extension manager's startup (2026-12-02, #19908)
+
+The devices usage poller starts alongside the extension manager. Gate its discovery read on the extension manager's
+`Started` channel, which publishes the registry once initialization is complete. The Hub child restart test exercises
+the startup and shutdown concurrently under the race detector.
+
+## A manager's answer reaches the app whole; streaming it means polling (2026-12-02, #20453)
+
+- A route the assistant manager serves goes to it as one `http.request` on the bus and comes back as one answer: a handler
+  that flushes is buffered, so the app sees nothing until it returns. The WebSocket is no way round it either: a manager's
+  `ws.broadcast` goes to every app and into the hub's replay log (2000 events, 15 minutes), a new type needs the hub's
+  `managerMessageTypes`, and a client whose queue (512) fills is disconnected. A reply's translation streams by polling
+  the same route instead: start, then `{id, after}` held by the manager until there is more. Keep the hold under the hub's
+  slow-request log line (2 s): a longer one writes a log line per poll.
+- A cancelled request is only seen by a Go server that has read its body to the end: Go starts watching the connection after
+  the body. A test's fake model that decodes the request with `json.NewDecoder(r.Body)` never sees the client go;
+  `io.ReadAll(r.Body)` first.
+- The hub sets `X-Persona-Device-ID` under that spelling, and `r.Header.Get` looks it up as `X-Persona-Device-Id`: the
+  manager reads the exact key first (`requestDevice`), or it never sees the hub's value and does see one an app sent.
+
 ## A systemd unit stops as a whole on one OOM kill (2026-12-01, #18675)
 
 - systemd's default `OOMPolicy=stop` stops a whole service unit when the kernel OOM-kills any process in it. Agents that
@@ -1160,7 +1180,7 @@ On macOS the first lookup through libSystem opens `com.apple.netsrc`, an `AF_SYS
 
 ## A fixed name in the temp folder is shared on Linux (2026-11-07, #66)
 
-`os.TempDir()` is the per-user `$TMPDIR` on macOS but the shared `/tmp` on Linux, so a fixed name there (`persona-herdr-server.log`, `persona-orca-images`) looks private on a Mac and is not on a Linux node. Another local user can create the name first: a symlink makes the next `O_CREATE|O_TRUNC` open empty and write into a file of the node's user, and a world-writable folder receives every file written into it, since `MkdirAll` succeeds on an existing folder whatever its owner or mode. Keep such files under `privateCacheDir` (`internal/node/cachedir.go`: the user's cache folder, checked to be a private folder of this user; a per-process `os.MkdirTemp` folder when there is none).
+`os.TempDir()` is the per-user `$TMPDIR` on macOS but the shared `/tmp` on Linux, so a fixed name there (`persona-herdr-server.log`, `persona-orca-images`) looks private on a Mac and is not on a Linux node. Another local user can create the name first: a symlink makes the next `O_CREATE|O_TRUNC` open empty and write into a file of the node's user, and a world-writable folder receives every file written into it, since `MkdirAll` succeeds on an existing folder whatever its owner or mode. Use `privateCacheDir` (`internal/node/cachedir.go`) or `os.MkdirTemp`; `TestNoFixedNamesUnderTempDir` (`internal/archguard`) rejects new fixed names and lists the remaining ones.
 
 ## An expiry written by one clock and checked by another (2026-11-07, #6543, #6553)
 
@@ -1294,6 +1314,13 @@ Splitting a registry at its first colon reads `[::1]:5000` as `[`, selecting HTT
 - Such a write has to check that its version is still the installed one, under the same lock as the cleanup (`keepNodeState`, `nodePackage`). A check made before taking the lock, like the old `reg.Get(id) != nil` in front of `set`, still leaves a gap. With the check under the lock, a write either lands before the cleanup, which then removes it, or is refused.
 - A test that asserts the cleanup on disk first has to wait for the work in flight. A refused sync can still create a file and remove it a moment later, and a glob can catch it in between. Running a sync first does the waiting, because syncs share a lock per machine.
 - Keep a test that reaches the check that decides. An early check of the same condition outside the lock (here, before building the package) refused every stale snapshot first. With the locked check deleted, the test still passed 1,000 of 1,000. Without the early check, deleting the locked one fails the test 1,000 of 1,000. An optimisation for a rare race is not worth hiding the check that matters.
+
+## Batch answers bind to the question the owner saw (#19908)
+
+Copy both the ask ID and the time it was asked into each answer. A replacement question can offer the same options.
+Use the single-task answer path for each item so the round is checked under the existing action lock and against the
+durable ask. Exercise the gap between a persisted replacement and its publication to the Manager as well as callbacks
+with stale inputs.
 
 ## Shared bot identities across managers (2026-11-06, #5826)
 
@@ -2528,6 +2555,15 @@ Go's `http.Client` follows a 301, 302 or 303 as a GET for any method but GET and
 
 `pgxpool.Pool.Close` waits until every acquired connection is released. A test that holds one (an advisory lock on a connection of its own, `KeyRotationLock`) and then fails with `t.Fatal` runs its deferred `Close` before anything releases the connection, and hangs until the 10-minute test timeout, with no output. Release a held connection in a `defer` registered after the pool's `Close` (deferred calls run last-in first-out), and wait for the backends of a closed pool to leave `pg_stat_activity` by polling, not with a fixed sleep. Also, the hub and manager migration sets share a table (`sent_messages`, created in both before the split): "does this database have the hub's tables" must test the hub set minus the manager set (`db.hubOnlyTables`), or every manager database looks like the hub's.
 
+## Take the cutover snapshot after the last shutdown write (#19841)
+
+- Stopping HTTP and manager admission does not stop the Hub's final event-log handoff. Use a writer acknowledgement
+  after the final writes and the pool close. Require it again in the candidate, since the Edge can time out and kill
+  the previous slot. The disposable PostgreSQL drill restores the event log and a Manager row written on shutdown.
+- A standalone Manager cannot follow a package until the Hub confirms it. Waiting for that Manager's machines
+  before clearing the Hub's pending marker can deadlock the switch. The Hub's controlled confirmation retains
+  its built-in dependencies. Each standalone Manager supervises its own stopped database and confirms afterward.
+
 ## Read the migration receipt after waiting for the lock (#19841)
 
 A repeatable-read transaction can take its snapshot while waiting in `pg_advisory_xact_lock` and miss the previous installer's commit. Controlled migrations use explicit `READ COMMITTED` and read the ledger in a separate statement after acquiring the lock. The waiting installer then sees the committed receipt and returns it before running the transform.
@@ -2536,8 +2572,14 @@ A repeatable-read transaction can take its snapshot while waiting in `pg_advisor
 
 A watchdog can read a pre-commit attempt just as the candidate is about to commit. The two paths take the same
 install journal lock and persist either the rollback claim or `may_commit` before acting. A subsequent process
-can resume the winning transition by attempt ID. Keep the local recovery checklist beside the journal so the
-operator still has the backup and program locations if the journal cannot be read.
+can resume the winning transition by attempt ID. Record the local recovery instructions in the same atomic write
+as the rollback fence. Inspection can then report the last durable phase without touching the journal.
+
+## Preserve the confirmation record across resolution (#21947)
+
+A controlled Hub restart can come between the database commit and the built-in Manager's ready handshake.
+Keep the matching candidate's pending record while it waits. Claim it by renaming it to the adoption receipt
+before resolving the attempt, so a restart during finalization can still publish the packages and record history.
 
 ## Notification choices must bind to complete, current options (#5113)
 
@@ -3175,6 +3217,23 @@ must not reach branch -D merely because the checkout is gone. Test a real first 
 second removal failure, refusal of the non-force retry with the local commit still referenced, and
 successful explicit force. A branch already deleted before its receipt is a separate recovery case.
 
+## A deployment handover ack dropped during the hub switch is not "waiting until idle" (#21400)
+
+- `personad hub sync-local-node` runs after the new hub slot is up and sends one SIGHUP. The resident
+  asks the hub to acknowledge the handover while that slot is still accepting the node connection, so
+  the ack fails with the wire message `rpc: connection closed`. The node logs `handover was not
+  acknowledged; keeping the current node` and used to return to its loop. The reload receipt then
+  records that inode pair, so a second sync of the same files does not signal again. The hub only
+  logged that an update is offered. The process keeps the previous executable (`(deleted)` on its
+  path). An operator note that the node switches once no conversation is busy does not describe this:
+  the attempt was abandoned.
+- A node with the retry waits until the connection has served `node.configure` or `sessions.list` and
+  runs the same idle drain again. A node still on the older executable gets another request from the
+  hub slot, throttled (10 seconds, then 30, then 5 minutes), while its executable inode differs. The
+  hub log says the handover was not taken and the time of the next request. `sync-local-node` stays
+  one signal so the deploy is not held open. Busy conversations still wait inside Prepare. Windows
+  has no resident SIGHUP.
+
 
 When compressed tool guidance meets a changed continuation contract, retain the upstream effective
 criteria, owner-authorized scope changes and stale scope-revision check. Regenerate tool snapshots
@@ -3247,6 +3306,12 @@ wrapped network errors, which carry addresses, stream query parameters and certi
   (`docker rm --force`) after the client exits or is killed; then check with `docker container inspect` that it is gone.
 - `backup verify` passing says nothing about tasks, approvals or outboxes: the drill's `--checks verify-only` passes a
   restore whose approval was resolved afterwards, which the read-only acceptance fails.
+
+## Keep a controlled cutover backup with its programs (#21497)
+
+An ordinary update can replace a completed cutover's `.prev` files. Archive the predecessor executables and their
+restore targets alongside the database dumps, and verify recovery after a real same-generation update. A Manager
+snapshot also records an absent package selection so recovery clears a selection written by the newer launcher.
 
 ## A new screenshot is not an old resolved exchange (#9124)
 

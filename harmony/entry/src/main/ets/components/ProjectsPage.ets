@@ -14,9 +14,10 @@ import { ProjectSearchResult, projectQuickFilters, projectQuickLabels, projectSe
 import { machineAgents } from '../models/MachineDashboard';
 import { ProjectCatalog, PersonaProject, ProjectAgent, ProjectWorktree, ProjectBrowserState } from '../models/ProjectCatalog';
 import { ResourceRow, Wire } from '../models/Wire';
-import { ProjectLine, ProjectHost, projectOutline, projectHosts, projectSearchAgents, worktreeSpaceCards } from '../models/ProjectOutline';
+import { expandProjectSessions, ProjectLine, ProjectHost, projectOutline, projectHosts, projectSearchAgents, worktreeSpaceCards } from '../models/ProjectOutline';
 import { WorktreeActions, WorktreeChange } from '../models/WorktreeActions';
 import { WorktreeSheet } from './WorktreeSheet';
+import { AgentFamilyLine } from './AgentFamilyLine';
 import { AgentDirectoryRowContent } from './AgentDirectoryRowContent';
 import { deviceLook } from '../models/DeviceLook';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
@@ -29,6 +30,7 @@ import { Haptics } from '../platform/Haptics';
 export struct ProjectsPage {
   @Require @Param model: ClientModel;
   @Require @Param catalog: ProjectCatalog;
+  @Param familyWorkspace: AgentWorkspace | undefined = undefined;
   @Param agentRepositories: PersonaProject[] | undefined = undefined;
   @Param agentFilterActive: boolean = false;
   @Param searchWorkspace: AgentWorkspace | undefined = undefined;
@@ -211,11 +213,18 @@ export struct ProjectsPage {
     if (!tree) return [];
     return worktreeSpaceCards(this.catalog.projects, tree);
   }
-  @Computed get lines(): ProjectLine[] {
+  @Computed get baseLines(): ProjectLine[] {
     return projectOutline(this.outlineProjects,this.outlineBrowser,this.page === 'project' ? this.target : '',
       this.page === 'machine_projects' ? this.target : '',this.page === 'projects' ? this.quick : '',(agent:ProjectAgent) => this.isMuted(agent.row),
       !!this.agentRepositories,this.agentFilterActive,
       this.page === 'projects' && this.searchMode && this.filteringText() ? this.queryResult.rows : undefined);
+  }
+  @Computed get lines(): ProjectLine[] {
+    const lines = this.baseLines;
+    const families = this.familyWorkspace;
+    if (!families?.hasExpandedFamilies()) return lines;
+    return expandProjectSessions(lines, (parent: ProjectAgent): ProjectAgent[] =>
+      families.expandedChildren(parent.row).map((row: ResourceRow) => new ProjectAgent(row, row.data())));
   }
   @Computed get tabRows(): Map<string, ProjectLine> {
     const result = new Map<string, ProjectLine>();
@@ -651,14 +660,22 @@ export struct ProjectsPage {
   private displayAgentTitle(agent: ProjectAgent): string {
     return (this.useHerdrTabFor(agent) && agent.herdrTabName ? agent.herdrTabName : agent.row.title) || tr('agent_untitled');
   }
-  @Builder agentCell(agent:ProjectAgent, treeKey:string, level:number, paneName:string = '', starter:boolean = false) {
+  private familyIndent(row: ResourceRow): number {
+    const family = this.familyWorkspace;
+    return family && family.relations.root(row) && !family.isPinned(row) ? Tokens.inset : 0;
+  }
+  private familyInset(line: ProjectLine): number {
+    const avatar = this.model.style !== 'beautiful' && deviceLook.agentDisplay === 'avatar';
+    return this.treeInset(line.level) + 6 + this.familyIndent(line.agent!.row) + (avatar ? 36 * this.outlineControlScale() + 12 : 16);
+  }
+  @Builder agentCell(agent:ProjectAgent, treeKey:string, level:number, paneName:string = '', starter:boolean = false, hasDisclosure:boolean = false) {
     Row() {
-      AgentDirectoryRowContent({agent:agent,display:this.agentRepositories?
+      AgentDirectoryRowContent({agent:agent,hasFamilyControl:hasDisclosure,display:this.agentRepositories?
         (deviceLook.agentDisplay==='list'?'list':this.model.style==='beautiful'?'beautiful':deviceLook.agentDisplay):'avatar',
-        activityList:!!this.agentRepositories,muted:this.agentRepositories?this.isMuted(agent.row):false, age:this.age(agent),
-        place:deduplicateAgentPlace(this.displayAgentTitle(agent), paneName || agent.tab), showsSource:!!(agent.tab || agent.runtime),
+        activityList:!!this.agentRepositories,nestedSession:this.familyIndent(agent.row)>0,muted:this.agentRepositories?this.isMuted(agent.row):false, age:this.age(agent),
+        place:deduplicateAgentPlace(this.displayAgentTitle(agent), paneName || agent.tab), showsSource:!!(agent.tab || agent.runtime) && agent.sourceKind!=='subagent_transcript',
         starter:starter,narrow:this.narrowOutline(),
-        leftInset:this.agentRepositories && deviceLook.agentDisplay==='list' ? PhoneStyle.inset+6+18*this.outlineControlScale()*Math.min(level,3) : this.treeInset(level)+6,
+        leftInset:this.familyIndent(agent.row) + (this.agentRepositories && deviceLook.agentDisplay==='list' ? PhoneStyle.inset+6+18*this.outlineControlScale()*Math.min(level,3) : this.treeInset(level)+6),
         controlScale:this.outlineControlScale(),
         fontScale:nativeEnvironment.fontScale,tint:this.tint(agent),useHerdrTabName:this.useHerdrTabFor(agent),subordinate:true})
     }.width('100%')
@@ -713,7 +730,7 @@ export struct ProjectsPage {
   @Builder headerLine(line:ProjectLine) {
     Row({space:8}) {
       if (line.kind === 'host') {
-        Stack() { SymbolGlyph(Symbols.device).fontSize('17vp').fontColor([Colors.ink]) }.width(29).height(29).backgroundColor(Colors.surface).borderRadius(Tokens.radiusControl)
+        Stack() { SymbolGlyph(Symbols.machine).fontSize('17vp').fontColor([Colors.ink]) }.width(29).height(29).backgroundColor(Colors.surface).borderRadius(Tokens.radiusControl)
         Column({ space: 3 }) {
           Text(line.project.machine).fontSize(Tokens.typeSize('cardTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontWeight(FontWeight.Medium).fontColor(Colors.ink)
             .maxLines(2).textOverflow({overflow:TextOverflow.Ellipsis}).id('projects.host_name')
@@ -721,7 +738,7 @@ export struct ProjectsPage {
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
         if (!this.narrowOutline()) this.counts(line.project.hostKey)
       } else {
-        SymbolGlyph(Symbols.folder).fontSize('17vp').fontColor([Colors.secondary]).width(18)
+        SymbolGlyph(Symbols.folder).fontSize('16vp').fontColor([Colors.secondary]).width(18)
         Text(line.project.title).fontSize(Tokens.typeSize('cardTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontWeight(FontWeight.Bold)
           .fontColor(Colors.ink).layoutWeight(1).maxLines(this.narrowOutline() ? 3 : 1).textOverflow({overflow:TextOverflow.Ellipsis})
       }
@@ -748,22 +765,23 @@ export struct ProjectsPage {
       Row({space:6}) {
         Stack() {
           if (line.tree!.main) SymbolGlyph($r('sys.symbol.house')).fontSize('14vp').fontColor([Colors.secondary])
+          else if (line.level === 0) SymbolGlyph(Symbols.folder).fontSize('16vp').fontColor([Colors.secondary])
         }.width(18)
         if (this.narrowOutline()) {
           Column({space:3}) {
             Row({space:5}) {
-              Text(line.tree!.title).fontSize(Tokens.typeSize('cardTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontWeight(600).fontColor(line.tree!.online && line.tree!.activeCount ? Colors.ink : Colors.secondary).layoutWeight(1)
+              Text(line.tree!.title).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontWeight(FontWeight.Medium).fontColor(line.tree!.online && line.tree!.activeCount ? Colors.ink : Colors.secondary).layoutWeight(1)
               if (line.tree!.pinnedAt > 0) SymbolGlyph($r('sys.symbol.pin')).fontSize('12vp').fontColor([Colors.link])
             }.width('100%')
             if (this.treeSummary(line)) Text(this.treeSummary(line)).fontSize(Tokens.typeSize('label', this.isCompact)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary).maxLines(4)
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
         } else {
-          Text(line.tree!.title).fontSize(Tokens.typeSize('cardTitle', this.isCompact)).minFontScale(Tokens.typeMinScale('cardTitle')).maxFontScale(Tokens.typeMaxScale('cardTitle')).fontWeight(600).fontColor(line.tree!.online && line.tree!.activeCount ? Colors.ink : Colors.secondary)
+          Text(line.tree!.title).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontWeight(FontWeight.Medium).fontColor(line.tree!.online && line.tree!.activeCount ? Colors.ink : Colors.secondary)
             .constraintSize({maxWidth:this.treeDetail(line.tree!) ? '56%' : '74%'}).maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis})
           if (line.tree!.pinnedAt > 0) SymbolGlyph($r('sys.symbol.pin')).fontSize('12vp').fontColor([Colors.link])
           if (line.tree!.main) Text(tr('project_checkout_primary')).fontSize(Tokens.typeSize('badge', this.isCompact)).minFontScale(Tokens.typeMinScale('badge')).maxFontScale(Tokens.typeMaxScale('badge'))
-            .fontWeight(FontWeight.Medium).fontColor(Colors.link)
-            .backgroundColor(Colors.selection).borderRadius(Tokens.radiusBadge).padding({left:6,right:6,top:2,bottom:2}).maxLines(1)
+            .fontWeight(FontWeight.Medium).fontColor(Colors.secondary)
+            .backgroundColor(Colors.control).borderRadius(Tokens.radiusBadge).padding({left:6,right:6,top:2,bottom:2}).maxLines(1)
           if (this.treeDetail(line.tree!)) {
             Row() {
               Text(this.treeDetail(line.tree!)).fontSize(Tokens.typeSize('badge', this.isCompact)).minFontScale(Tokens.typeMinScale('badge')).maxFontScale(Tokens.typeMaxScale('badge'))
@@ -814,7 +832,12 @@ export struct ProjectsPage {
     else if (line.kind === 'project') Row() { this.headerLine(line) }.width('100%').bindContextMenu(this.projectMenu(line.project.key),ResponseType.LongPress)
     else if (line.kind === 'tree') this.treeLine(line)
     else if (line.kind === 'tab') this.tabLine(line.key)
-    else if (line.kind === 'session') this.agentCell(line.agent!,line.tree!.key,line.level,line.paneName,line.starter)
+    else if (line.kind === 'session' && this.familyWorkspace) {
+      AgentFamilyLine({ workspace:this.familyWorkspace, row:line.agent!.row, preferTab:this.useHerdrTabFor(line.agent!), inset:this.familyInset(line),
+        open:() => this.chooseAgent(line.agent!),
+        accessoryTime:this.model.style!=='beautiful' && deviceLook.agentDisplay==='avatar' ? this.age(line.agent!) : '',
+        content:(shown:boolean) => { this.agentCell(line.agent!,line.tree!.key,line.level,line.paneName,line.starter,shown) } })
+    } else if (line.kind === 'session') this.agentCell(line.agent!,line.tree!.key,line.level,line.paneName,line.starter)
     else this.subsidiaryLine(line)
   }
   private outlineItemNeedsDivider(entry: RepeatItem<ProjectLine>): boolean {
@@ -864,7 +887,7 @@ export struct ProjectsPage {
             bottomLeft:entry.item.last ? PhoneStyle.cardRadius : 0,bottomRight:entry.item.last ? PhoneStyle.cardRadius : 0})
           .shadow(entry.item.last && entry.item.kind !== 'host' && entry.item.kind !== 'idle-projects' && !this.floatingAgentCards ?
             PhoneStyle.cardElevation(nativeEnvironment.dark) : { radius: 0, color: Color.Transparent })
-          .margin({bottom:entry.item.last && this.lines[entry.index+1]?.kind !== 'host' ? 12 : 0})
+          .margin({bottom:entry.item.last && this.lines[entry.index+1]?.kind !== 'host' ? 10 : 0})
       }
     }).key((line:ProjectLine) => line.key).virtualScroll({totalCount:this.lines.length,reusable:false})
   }
@@ -907,7 +930,7 @@ export struct ProjectsPage {
         Flex({wrap:FlexWrap.Wrap,alignItems:ItemAlign.Center,alignContent:FlexAlign.Center,space:{main:LengthMetrics.vp(8),cross:LengthMetrics.vp(5)}}) {
           Button({type:ButtonType.Capsule}) {
             Row({space:6}) {
-              SymbolGlyph(Symbols.device).fontSize(String(19*this.spaceCaptionScale(13))+'vp').fontColor([Colors.link])
+              SymbolGlyph(Symbols.machine).fontSize(String(19*this.spaceCaptionScale(13))+'vp').fontColor([Colors.link])
                 .width(22.5*this.spaceCaptionScale(13)).height(15.5*this.spaceCaptionScale(13))
               Text(tree.machineTitle).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontWeight(600).fontColor(Colors.link).maxLines(2)
               SymbolGlyph(Symbols.expand).fontSize(String(11*this.spaceCaptionScale(12))+'vp').fontColor([Colors.link])

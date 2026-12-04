@@ -269,15 +269,17 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	if ok && !sess.Assistant && sess.Status != proto.StatusWorking {
 		s.kbAgentDone(machine, sess)
 	}
-	if ok && sess.Work != nil && sess.Work.Phase == proto.WorkBlocked && (sess.Work.WakeAt != nil || sess.Work.InteractionID != "") {
+	if ok && sess.Work != nil && sess.Work.Phase == proto.WorkBlocked && (!sess.Work.WakeAt.IsZero() || sess.Work.InteractionID != "") {
 		return // the Agents business goes on with it ("Continue", a wake), or its card already rang
 	}
 	// An inbox agent's result is the draft in the inbox; a turn asked for through the bot is answered there; a quiet
 	// task's is told in the main conversation (taskTurnEnded, #1731).
 	// The turn is over all the same: its start and its report mark are not the next turn's (#4133).
-	if !ok || s.isInboxAgent(id) || s.channelAnsweredPush(id) || s.quietSession(machine, id) {
+	// A side chat's answer is read in the panel it was asked in, beside its conversation: never pushed (aside.go).
+	if !ok || s.isInboxAgent(id) || s.channelAnsweredPush(id) || s.quietSession(machine, id) || s.isAside(context.Background(), id) {
 		// Background work still running: the turn its reports start is this one's end (as settle holds it).
 		if !ok || sess.Status != proto.StatusWorking && !backgroundRunning(sess) {
+			s.clearAutopullQuietTurn(machine, id)
 			if start, dropped := s.turnsBook().drop(machine+"/"+id, gen); dropped {
 				s.reportTurn(id, start) // used up, as by a turn settle drops
 			}
@@ -305,6 +307,11 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	// used up by this turn whether it is pushed or dropped (notify_user, seen, muted): left over, the user's own next
 	// turn took it.
 	report := s.reportTurn(id, start)
+	// A turn woken by internal idle-direction autopull during quiet hours suppresses every non-P0
+	// turn-end push and chat copy (normal finish, unconfirmed relay hold, or failed/cut-off turn).
+	if s.consumeAutopullQuietTurn(machine, id) {
+		return
+	}
 	if verdict != finishPush {
 		if completionChild(sess) {
 			s.logf("assistant: completion suppressed for child %s/%s (parent=%s root=%s)", machine, id, sess.ParentSessionID, sess.RootSessionID)
@@ -326,6 +333,10 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	// news, if any, went out with notify_user. Decided after settle, not as a push: a turn held for its background
 	// work stays followed, and the wake that ends it is judged on its own (an error there is pushed).
 	if s.quietTaskFinish(sess) || s.quietTaskOwnFinish(context.Background(), sess) || s.quietScheduledInput(context.Background(), machine, sess) {
+		return
+	}
+	// A scheduled run that ended as nothing to report (schedule_run_quiet, #20495), whatever its task's push.
+	if _, quiet := s.quietRunTurn(context.Background(), machine, sess); quiet {
 		return
 	}
 	// A session a Lark chat bridge hosts, finished normally (#8592): the bridge posted its answer in the topic it was
@@ -359,6 +370,8 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 	// Decided once on the words the push would carry (exitPolicy), for the push and its Feishu card alike.
 	bg, l, space := context.Background(), s.lang(context.Background()), spaceOf(sess)
 	head, text := doneAlertIn(l, sess, false)
+	// Marked before a redaction rewrites the words: a question, a cut-off (⚠️) or a blocked (⏳) turn is the owner's.
+	needsOwner := sess.AwaitsReply || sess.State == proto.StateNeedsYou || strings.HasPrefix(head, "⚠️") || strings.HasPrefix(head, "⏳")
 	if report && strings.HasPrefix(head, "⚠️") && s.briefOf(id) != nil && !s.trackPolicy(bg, space).Redact {
 		return // the scheduled-run watcher sends the one fixed-facts fallback, not this model error
 	}
@@ -394,17 +407,21 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 			text += strings.Join(missing, "\n")
 		}
 	}
-	s.deliver(Notification{Kind: assistantwire.NotifyDone, DeviceID: machine, Subtitle: place, SessionID: id, Title: head,
-		Body: text, TookMS: took.Milliseconds(), LongMS: long.Milliseconds()})
+	notifID := "ntf_" + randomHex(8)
+	var recorded func(ctx context.Context, res NotifyResult, err error) // set for a scheduled task's conversation
 	if s.taskSessionRep(machine, id) {
 		entry := notificationEntry{
-			kind:      assistantwire.NotificationKindRoutinePush,
-			source:    "routine_done",
-			title:     head,
-			body:      text,
-			machineID: machine,
-			sessionID: id,
-			space:     space,
+			id:         notifID,
+			kind:       assistantwire.NotificationKindRoutinePush,
+			source:     "routine_done",
+			title:      head,
+			body:       text,
+			machineID:  machine,
+			sessionID:  id,
+			space:      space,
+			spaceKnown: true, // the conversation is listed: its space is told
+			at:         time.Now(),
+			needsOwner: needsOwner,
 		}
 		if run, ok := s.scheduleRunForSession(bg, machine, id, start, time.Now().UTC()); ok {
 			entry.runID = run.ID
@@ -414,8 +431,18 @@ func (s *Service) notifyFinishedNow(machine, id string, gen int, t fleetTimings,
 				entry.runStatus = st
 			}
 		}
-		s.recordNotification(bg, entry)
+		// Recorded when the hub has answered, with its answer: a push the hub refused or never got is no notification
+		// the owner was sent, and a quiet hold shows as held (what the recently notified line and the list say).
+		recorded = func(ctx context.Context, res NotifyResult, err error) {
+			entry.held, entry.heldReason = res.Held, res.Reason
+			if err != nil {
+				entry.deliveryFailed, entry.deliveryReason = true, err.Error()
+			}
+			s.recordNotification(ctx, entry)
+		}
 	}
+	s.deliverCardThen("", Notification{ID: notifID, Kind: assistantwire.NotifyDone, DeviceID: machine, Subtitle: place, SessionID: id, Title: head,
+		Body: text, TookMS: took.Milliseconds(), LongMS: long.Milliseconds()}, recorded)
 	// The same finished turn's one Feishu card (#4674); the sender re-checks the pushes switch and the conversations
 	// with their own Feishu path (main, scheduled task, health).
 	go s.feishuAgentDone(machine, sess, head, text, place, redact)
@@ -531,7 +558,7 @@ func doneAlertState(sess proto.Session) (failed, blocked bool) {
 	turnErr := strings.TrimSpace(sess.TurnError)
 	turnKind := strings.TrimSpace(sess.TurnErrorKind)
 	switch {
-	case turnErr != "" && turnKind == proto.TurnErrorStopped:
+	case turnErr != "" && (turnKind == proto.TurnErrorStopped || isCleanWorkerProcessExit(sess)):
 		return false, false
 	case turnErr != "":
 		return true, false
@@ -588,8 +615,8 @@ func doneAlertIn(l i18n.Lang, sess proto.Session, redact bool) (head, text strin
 	if e := strings.TrimSpace(sess.TurnError); e != "" && sess.TurnErrorKind == proto.TurnErrorUsageLimit {
 		// Not "the model service failed": the subscription's limit, which the user goes on from after it resets.
 		head, text = "⚠️ "+title, i18n.T(l, "push.usage_limit", i18n.Args{"error": e})
-	} else if e != "" && sess.TurnErrorKind == proto.TurnErrorStopped {
-		head, text = title, e // the owner's own Stop (silent_turns.go): not news of a failure, nor of a finished turn
+	} else if e != "" && (sess.TurnErrorKind == proto.TurnErrorStopped || isCleanWorkerProcessExit(sess)) {
+		head, text = title, e // the owner's own Stop (silent_turns.go) or a clean local worker exit (#21106): not a model failure
 	} else if e != "" && sess.TurnErrorKind == proto.TurnErrorNoOutput {
 		head, text = "⚠️ "+title, e // the hub's sentence for it, in l: it says the turn had no output (silent_turns.go)
 	} else if e != "" {
@@ -612,7 +639,7 @@ func (s *Service) kbAgentDone(machine string, sess proto.Session) {
 	if strings.TrimSpace(sess.LastText) == "" {
 		return
 	}
-	s.kbAgentTurn(context.Background(), assistantwire.KBAgentTurn{MachineID: machine, SessionID: sess.SessionID, Cwd: sess.Cwd,
+	s.knowledge.AgentTurn(context.Background(), assistantwire.KBAgentTurn{MachineID: machine, SessionID: sess.SessionID, Cwd: sess.Cwd,
 		Title: sess.Title, Line: workLogLine(sess)})
 }
 
@@ -631,9 +658,29 @@ func (s *Service) notifyInteraction(ix proto.Interaction, machine string, covere
 
 // notifyInteractionAt is notifyInteraction with a push level, related key, and optional escalation why_owner ("": derived).
 func (s *Service) notifyInteractionAt(ix proto.Interaction, machine string, covered bool, level, key, whyOwner string) {
+	s.notifyInteractionWithEscalation(ix, machine, covered, level != "" || key != "" || whyOwner != "", level, key, whyOwner)
+}
+
+// notifyInteractionWithEscalation pushes card ix and records that this pending occurrence was pushed so
+// follow-up reminders fire only for pushed cards and carry persisted escalation metadata when present.
+func (s *Service) notifyInteractionWithEscalation(ix proto.Interaction, machine string, covered, escalated bool, level, key, whyOwner string) {
+	s.fleet.mu.Lock()
+	if p := s.fleet.interactions[ix.ID]; p != nil && p.ix.CreatedAt.Equal(ix.CreatedAt) {
+		p.pushed = true
+	}
+	s.fleet.mu.Unlock()
+	src := s.inputCardSourceWithWhy(ix, escalated, whyOwner) // a level, key, whyOwner or persisted escalation: ask_route rang it (card_layers.go)
+	if level == "" {
+		level = cardPushLevel(ix)
+		if ix.ToolName != cardAskUser {
+			// The owner-turn source is Service ask state, not part of proto.Interaction. Keep such six-class cards P0.
+			if cat := cardCategoryOf(src); cat >= cardCatDirection && cat <= cardCatInPerson {
+				level = assistantwire.LevelP0
+			}
+		}
+	}
 	n := Notification{Kind: assistantwire.NotifyInput, DeviceID: ix.MachineID, Subtitle: machine, SessionID: ix.SessionID,
 		Interaction: &ix, Level: level, RelatedKey: key}
-	src := s.inputCardSourceWithWhy(ix, level != "" || key != "" || whyOwner != "", whyOwner) // a level, key or whyOwner: ask_route rang it (card_layers.go)
 	if !covered || s.devs == nil {
 		s.deliverCard(src, n)
 		return
@@ -649,7 +696,17 @@ func (s *Service) deliver(n Notification) { s.deliverCard("", n) }
 
 // deliverCard is deliver of a push made at source (card_layers.go); "" counts a finished turn's push as agent_done
 // and any other as untagged.
-func (s *Service) deliverCard(source string, n Notification) {
+func (s *Service) deliverCard(source string, n Notification) { s.deliverCardThen(source, n, nil) }
+
+// deliverCardThen is deliverCard that calls after, off the caller's way too, with the hub's answer to the push request
+// (or the error that says there was none) once it is in: for a caller that records the push with what became of it.
+func (s *Service) deliverCardThen(source string, n Notification, after func(ctx context.Context, res NotifyResult, err error)) {
+	if !cardPush(n) && n.CardID == "" && n.Interaction == nil && n.Level != assistantwire.LevelP0 && s.autopullQuietTurnActive(n.DeviceID, n.SessionID) {
+		if after != nil {
+			after(context.Background(), NotifyResult{Held: true, Reason: autopullQuietHeldReason}, nil)
+		}
+		return
+	}
 	if n.ID == "" {
 		n.ID = "ntf_" + randomHex(8)
 	}
@@ -660,16 +717,20 @@ func (s *Service) deliverCard(source string, n Notification) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		s.capTrackPush(ctx, &n) // a track's push_cap (track_attention.go); never a card's
+		n.GateClass = cardGateClass(source, n)
 		res, err := s.hub.NotifyRequest(ctx, NotifyRequest{Notification: n})
 		if n.Interaction != nil && n.Interaction.ToolName == proto.SecretHandoffTool {
 			s.noteHandoffPush(n.Interaction.ID, res, err) // what an expired hand-off says (secret_handoff.go)
 		}
 		if err != nil {
 			s.logf("assistant: push: %v", err)
-			return
+		} else {
+			// Off the caller's way, no lock of theirs is held: the owner may be read from the to-dos.
+			s.noteCardOwnerResult(ctx, source, s.supervisingOwner(ctx, n), res)
 		}
-		// Off the caller's way, no lock of theirs is held: the owner may be read from the to-dos.
-		s.noteCardOwnerResult(ctx, source, s.supervisingOwner(ctx, n), res)
+		if after != nil {
+			after(ctx, res, err)
+		}
 	}()
 }
 

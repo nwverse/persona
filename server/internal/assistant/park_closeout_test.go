@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -16,18 +18,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func automaticCloseout(waiting, artifact string, evidence map[string]any) string {
-	body := "<closeout status=\"blocked\" merged=\"no\" deployed=\"no\">\nwaiting: " + waiting + "\n"
-	if artifact != "" {
-		body += "artifact: " + artifact + "\n"
-	}
-	if evidence != nil {
-		raw, _ := json.Marshal(evidence)
-		body += "park: " + string(raw) + "\n"
-	}
-	return body + "</closeout>"
-}
-
 // parkEvidenceWithoutNextActor is a park line written without evidence.next_actor.
 func parkEvidenceWithoutNextActor(kind string) map[string]any {
 	a := parkEvidenceArgs(kind)
@@ -35,21 +25,11 @@ func parkEvidenceWithoutNextActor(kind string) map[string]any {
 	return a
 }
 
-func automaticFixture(t *testing.T, reply string) (*Service, *fakeHub, Todo, proto.Session, time.Time) {
-	t.Helper()
-	s, f, task, c, _ := mechanicalFixture(t)
-	holdDigest(s)
-	now := time.Now().UTC().Truncate(time.Second)
-	c.UpdatedAt, c.LastText = now.Add(-time.Hour), reply
-	f.setSessions("box", c)
-	task.Delivery = nil
-	task.Origin, task.PRURL = "conv1", ""
-	task.Supervision.UpdatedAt = now.Add(-2 * time.Hour)
-	s.todos.mu.Lock()
-	copy := copyTodoLocked(&task)
-	s.todos.todos[task.ID] = &copy
-	s.todos.mu.Unlock()
-	return s, f, task, c, now
+// parkEvidenceWithoutUntil is an explicit park line omitting until, which readPark refuses for unobserved external URLs (#21277).
+func parkEvidenceWithoutUntil(kind string) map[string]any {
+	a := parkEvidenceArgs(kind)
+	delete(a, "until")
+	return a
 }
 
 // These tests use existing entry points and serialized metadata, so baseline production still compiles.
@@ -89,6 +69,7 @@ func TestAutomaticCloseoutParkingAdmission(t *testing.T) {
 		{"bad explicit evidence cannot fall back", automaticCloseout("deployment rollout-42", "build https://example.org/deployments/rollout-42", map[string]any{"waiting_on": "external_event"}), false},
 		// Only evidence derived from the closeout gets next_actor; what an Agent or an older receipt states keeps its own.
 		{"explicit evidence without next actor", automaticCloseout("reviewer-a replies in the sent thread", "", parkEvidenceWithoutNextActor("person_reply")), false},
+		{"explicit external evidence without until", automaticCloseout("upstream check run 42 completes", "", parkEvidenceWithoutUntil("external_event")), false},
 		{"recorded review without next actor", automaticCloseout("等上游复审", "pr https://github.com/example/project/pull/42", nil), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -138,26 +119,6 @@ func TestAutomaticCloseoutParkingAdmission(t *testing.T) {
 			}
 		})
 	}
-}
-
-func automaticMetadata(t *testing.T, v *Supervision) map[string]any {
-	t.Helper()
-	if v == nil || len(v.Reviews) == 0 {
-		t.Fatal("automatic parking did not persist a review")
-	}
-	raw, err := json.Marshal(v.Reviews[len(v.Reviews)-1])
-	if err != nil {
-		t.Fatal(err)
-	}
-	var r map[string]any
-	if err := json.Unmarshal(raw, &r); err != nil {
-		t.Fatal(err)
-	}
-	a, ok := r["automatic"].(map[string]any)
-	if !ok {
-		t.Fatalf("no durable automatic metadata: %s", raw)
-	}
-	return a
 }
 
 func TestAutomaticCloseoutThirdAttemptEscalatesAcrossReload(t *testing.T) {

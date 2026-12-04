@@ -239,6 +239,40 @@ func TestCallNowRefused(t *testing.T) {
 	}
 }
 
+// TestCallNowAfterEndedBeforeClockTick: when an active meeting call has ended before meetingClock ticks,
+// Call me now reconciles the ended call, finishes the meeting's to-do, and refuses with errNotBooked
+// instead of placing a second call for the completed meeting.
+func TestCallNowAfterEndedBeforeClockTick(t *testing.T) {
+	ctx := context.Background()
+	s, port, at := bookedWeek(t)
+
+	at(5, 10, 0)
+	s.meetingClock(ctx)
+	if len(port.callAsks) != 1 {
+		t.Fatalf("initial ring: asked %d", len(port.callAsks))
+	}
+	port.setCall("call_1", assistantwire.WeeklyReviewMeetingCallAnswered)
+	at(5, 10, 1)
+	s.meetingClock(ctx)
+
+	// The call ends, and Call me now arrives before the next meetingClock tick.
+	port.setCall("call_1", assistantwire.WeeklyReviewMeetingCallEnded)
+	_, err := s.pick(ctx, "2026-W49", assistantwire.WeeklyReviewMeetingPick{Choice: assistantwire.WeeklyReviewMeetingChoiceCall})
+	if !errors.Is(err, errNotBooked) {
+		t.Fatalf("callNow after ended call: got %v, want %v", err, errNotBooked)
+	}
+	if len(port.callAsks) != 1 {
+		t.Fatalf("expected no second call after ended meeting, got %d calls", len(port.callAsks))
+	}
+	todo := read(t, s, "2026-W49").Meeting.TodoID
+	if done, _ := port.todo(todo); done.State != modapi.WeeklyReviewTodoDone || len(port.finished) != 1 {
+		t.Fatalf("expected meeting to-do finished once: todo=%+v finished=%v", done, port.finished)
+	}
+	if got := callOf(t, s); got != assistantwire.WeeklyReviewMeetingCallEnded {
+		t.Fatalf("expected stored call state ended, got %q", got)
+	}
+}
+
 // TestMeetingBrief keeps the call conversation's first message, in each language (UPDATE_GOLDEN=1 writes them): the
 // review's pages, their scripts and lines, as the call walks them.
 func TestMeetingBrief(t *testing.T) {

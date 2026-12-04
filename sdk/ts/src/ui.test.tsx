@@ -339,6 +339,32 @@ describe("server hook effects and visibility", () => {
     session.render(<Page key="page" url="https://example.com/b" />); results[0].reject(new Error("aborted")); results[1].resolve(new Response("no", { status: 503 })); await settle(); expect(text(session)).toBe("error"); session.dispose();
   });
 
+  test("useFetch cancels response bodies abandoned on non-OK status or post-abort resolution", async () => {
+    let abortedCancelled = false;
+    let nonOkCancelled = false;
+    const makeStream = (onCancel: () => void) => new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new Uint8Array([120])); },
+      cancel() { onCancel(); },
+    });
+    const results = [deferred<Response>(), deferred<Response>()];
+    let index = 0;
+    function Page({ url }: { url: string }) {
+      const result = useFetch(url);
+      return <View key="root"><Section key="main"><Text key="value" text={result.error ? "error" : result.data ? "ok" : "pending"} /></Section></View>;
+    }
+    const session = mount(<Page key="page" url="https://example.com/first" />, { ...allow, fetch: () => results[index++].promise });
+    session.render(<Page key="page" url="https://example.com/second" />);
+    // First fetch resolves after its effect was already aborted by URL replacement.
+    results[0].resolve(new Response(makeStream(() => { abortedCancelled = true; }), { status: 200 }));
+    // Second fetch resolves with a non-OK status.
+    results[1].resolve(new Response(makeStream(() => { nonOkCancelled = true; }), { status: 502 }));
+    await settle();
+    expect(text(session)).toBe("error");
+    expect(abortedCancelled).toBe(true);
+    expect(nonOkCancelled).toBe(true);
+    session.dispose();
+  });
+
   test("intervals keep their latest callback, pause completely while hidden, and resume without backlog", async () => {
     const clock = new Clock();
     function Page() { const [n, set] = useState(0); useInterval(() => set(n + 1), 100); return <View key="root"><Section key="main"><Text key="value" text={String(n)} /></Section></View>; }

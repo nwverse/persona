@@ -28,12 +28,17 @@ import (
 // Programs name the programs it carries for this machine's platform, each at ProgramFile in Files (#16265); a skill
 // with programs has a ProgramSkillDigest and is kept only when its Files hash to it. A hub before them sends none, and
 // a node before them ignores the field and keeps the files as they come (bin/ is executable either way).
+//
+// Granted: the manager grants this skill a built-in's place (skillgrants.go); the node takes it only for the extension
+// and programs its own table names. A manager before it sends none, and a node before it ignores the field and keeps
+// the built-in.
 type PluginSkill struct {
 	Name     string            `json:"name"`
 	Plugin   string            `json:"plugin"`
 	Digest   string            `json:"digest"`
 	Files    map[string][]byte `json:"files,omitempty"`
 	Programs []string          `json:"programs,omitempty"`
+	Granted  bool              `json:"granted,omitempty"`
 }
 
 // SkillDigest is the digest of a plugin skill without programs, as the hub has always computed it: its files' names
@@ -123,9 +128,10 @@ func checkProgramNames(s PluginSkill) error {
 
 // checkProgramFiles holds the files of a skill with programs to what the hub sent: every program at its ProgramFile
 // for goos and the files hashing to the skill's ProgramSkillDigest, so a skill whose bytes changed on the way is not
-// kept. A digest of another form (a SkillDigest) is refused: it cannot vouch for the bytes.
-func checkProgramFiles(s PluginSkill, goos string) error {
-	if len(s.Programs) == 0 || s.Files == nil {
+// kept. A digest of another form (a SkillDigest) is refused: it cannot vouch for the bytes. every holds a skill
+// without programs to the same (the Agents' skills, ApplyAgentSkills, are all checked).
+func checkProgramFiles(s PluginSkill, goos string, every bool) error {
+	if (len(s.Programs) == 0 && !every) || s.Files == nil {
 		return nil
 	}
 	if !strings.HasPrefix(s.Digest, programDigestPrefix) {
@@ -266,6 +272,15 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	return nil
 }
 
+// writeFileMode writes data to path and applies mode explicitly so a restrictive process umask (for example 0077)
+// does not strip requested permissions from staged skill files and executables.
+func writeFileMode(path string, data []byte, mode os.FileMode) error {
+	if err := os.WriteFile(path, data, mode); err != nil {
+		return err
+	}
+	return os.Chmod(path, mode)
+}
+
 func validatePluginSkillFiles(s PluginSkill) (map[string][]byte, error) {
 	type entry struct {
 		spelling string
@@ -322,11 +337,11 @@ func stagePluginSkill(dir string, s PluginSkill, files map[string][]byte) error 
 		if strings.HasSuffix(name, ".sh") || strings.HasPrefix(name, "scripts/") || strings.HasPrefix(name, "bin/") {
 			mode = 0o755
 		}
-		if err := os.WriteFile(out, b, mode); err != nil {
+		if err := writeFileMode(out, b, mode); err != nil {
 			return err
 		}
 	}
-	if err := os.WriteFile(filepath.Join(tmp, pluginStamp), []byte(s.Plugin+" "+s.Digest+"\n"), 0o644); err != nil {
+	if err := writeFileMode(filepath.Join(tmp, pluginStamp), []byte(s.Plugin+" "+s.Digest+"\n"), 0o644); err != nil {
 		return err
 	}
 	_ = os.RemoveAll(at)
@@ -344,38 +359,9 @@ func stagePluginSkill(dir string, s PluginSkill, files map[string][]byte) error 
 func ApplyPlugins(dir string, skills []PluginSkill) (need []string, err error) {
 	// Validate every skill and file path before creating or mutating PluginDir so invalid input
 	// has zero side effects and cannot partially modify or destroy existing plugin skills.
-	seenNames := make(map[string]bool, len(skills))
-	validatedFiles := make([]map[string][]byte, len(skills))
-	skip := make([]bool, len(skills))
-	var skipped []error
-	for idx, s := range skills {
-		if !validPluginSkillName(s.Name) {
-			return nil, fmt.Errorf("plugin skill %q: not a name", s.Name)
-		}
-		if !validStampField(s.Plugin) || !validStampField(s.Digest) {
-			return nil, fmt.Errorf("plugin skill %q: invalid metadata", s.Name)
-		}
-		key := foldPathKey(s.Name)
-		if seenNames[key] {
-			return nil, fmt.Errorf("plugin skill %q: duplicate name", s.Name)
-		}
-		seenNames[key] = true
-		if err := checkProgramNames(s); err != nil {
-			return nil, err
-		}
-		if err := checkProgramFiles(s, runtime.GOOS); err != nil {
-			// Only this skill is left as it is here (the copy kept, nothing written); the others go on.
-			skipped = append(skipped, err)
-			skip[idx] = true
-			continue
-		}
-		if s.Files != nil {
-			files, err := validatePluginSkillFiles(s)
-			if err != nil {
-				return nil, err
-			}
-			validatedFiles[idx] = files
-		}
+	validatedFiles, skip, skipped, err := checkPluginSet(skills, false)
+	if err != nil {
+		return nil, err
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
@@ -407,6 +393,57 @@ func ApplyPlugins(dir string, skills []PluginSkill) (need []string, err error) {
 			keepInfos = append(keepInfos, info)
 		}
 	}
+	removeUnlisted(dir, keepNames, keepInfos)
+	if err := writeGrants(dir, skills); err != nil {
+		return need, err
+	}
+	return need, skipped
+}
+
+// checkPluginSet checks a set of plugin skills before anything is changed: every name a name, once (case and Unicode
+// form folded), its stamp fields and program names valid, and the paths of the files sent. err refuses the whole set.
+// A skill whose files do not check against its digest (checkProgramFiles; every: every skill, not only those with
+// programs) is marked in skip and named in skipped: only it is left as it is. files are the validated files by index.
+func checkPluginSet(skills []PluginSkill, every bool) (files []map[string][]byte, skip []bool, skipped, err error) {
+	seenNames := make(map[string]bool, len(skills))
+	files = make([]map[string][]byte, len(skills))
+	skip = make([]bool, len(skills))
+	var skippedErrs []error
+	for idx, s := range skills {
+		if !validPluginSkillName(s.Name) {
+			return nil, nil, nil, fmt.Errorf("plugin skill %q: not a name", s.Name)
+		}
+		if !validStampField(s.Plugin) || !validStampField(s.Digest) {
+			return nil, nil, nil, fmt.Errorf("plugin skill %q: invalid metadata", s.Name)
+		}
+		key := foldPathKey(s.Name)
+		if seenNames[key] {
+			return nil, nil, nil, fmt.Errorf("plugin skill %q: duplicate name", s.Name)
+		}
+		seenNames[key] = true
+		if err := checkProgramNames(s); err != nil {
+			return nil, nil, nil, err
+		}
+		if err := checkProgramFiles(s, runtime.GOOS, every); err != nil {
+			// Only this skill is left as it is here (the copy kept, nothing written); the others go on.
+			skippedErrs = append(skippedErrs, err)
+			skip[idx] = true
+			continue
+		}
+		if s.Files != nil {
+			validated, err := validatePluginSkillFiles(s)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			files[idx] = validated
+		}
+	}
+	return files, skip, errors.Join(skippedErrs...), nil
+}
+
+// removeUnlisted removes every skill directory in dir that is not one of keepNames, nor the same directory as one kept
+// (keepInfos: a hard link or a case variant of its name).
+func removeUnlisted(dir string, keepNames map[string]bool, keepInfos []os.FileInfo) {
 	entries, _ := os.ReadDir(dir)
 	for _, e := range entries {
 		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") || keepNames[e.Name()] {
@@ -426,7 +463,6 @@ func ApplyPlugins(dir string, skills []PluginSkill) (need []string, err error) {
 			_ = os.RemoveAll(at)
 		}
 	}
-	return need, errors.Join(skipped...)
 }
 
 // pluginNames lists the plugin skills kept here.
@@ -467,7 +503,8 @@ func installPlugins(dir, plugins string, mine []string) error {
 	wantKeys := make(map[string]bool)
 	for _, n := range pluginNames(plugins) {
 		key := foldPathKey(n)
-		if containsFolded(mine, n) || (!yieldsToExtension(n) && containsFolded(builtins, n)) {
+		// The granted extension's skill takes a built-in's place, whatever the user has of the name (skillgrants.go).
+		if !grantedPlugin(plugins, n) && (containsFolded(mine, n) || (!yieldsToExtension(n) && containsFolded(builtins, n))) {
 			continue
 		}
 		if wantKeys[key] {
@@ -488,7 +525,7 @@ func installPlugins(dir, plugins string, mine []string) error {
 	if (stampErr != nil || stampStat.Mode().IsRegular()) && strings.TrimSpace(string(old)) == line && slices.IndexFunc(want, func(w string) bool {
 		n, _, _ := strings.Cut(w, "=")
 		return !isCopy(filepath.Join(dir, n))
-	}) < 0 {
+	}) < 0 && assistantGrantedCopiesHold(dir, plugins) { // a granted copy changed here is copied in again
 		return nil
 	}
 	for _, entry := range strings.Split(strings.TrimSpace(string(old)), ",") {
@@ -559,7 +596,7 @@ func copyDir(from, to string) error {
 		if err != nil {
 			return err
 		}
-		return os.WriteFile(out, b, info.Mode().Perm())
+		return writeFileMode(out, b, info.Mode().Perm())
 	})
 	if err != nil {
 		return err

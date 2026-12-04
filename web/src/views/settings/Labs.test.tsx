@@ -11,7 +11,8 @@ import { t } from "../../i18n";
 import { allTypes } from "../../lib/configuration/fixtures/shared";
 import type { ConfigurationUpdate } from "../../lib/configuration/contract";
 import { resetTasksKernelStateForTest } from "../../lib/labs-tasks-kernel";
-import { chooseManager, MANAGER_HEADER } from "../../lib/manager-choice";
+import { chooseManager, MANAGER_HEADER, resetManagerChoice } from "../../lib/manager-choice";
+import { resetRoster } from "../../lib/managers";
 import { resetTodosV2StateForTest } from "../../lib/labs-todos-v2";
 import { getState, reset as resetStore, subscribe } from "../../lib/store";
 import { LabsDialog, LabsSettings, type LabsModule } from "./Labs";
@@ -36,10 +37,20 @@ afterEach(() => {
   resetTodosV2StateForTest();
   resetTasksKernelStateForTest();
   resetStore();
+  resetRoster();
+  resetManagerChoice();
   resetModulesForTest();
   forgetModuleSwitches();
   localStorage.clear();
 });
+
+const EXAMPLE_ROSTER = {
+  default: "assistant",
+  managers: [
+    { id: "assistant", name: "Personal", online: true },
+    { id: "example", name: "Example", online: true },
+  ],
+};
 
 const settle = async () => {
   for (let i = 0; i < 4; i++) await act(async () => {});
@@ -109,6 +120,23 @@ describe("Settings › Labs", () => {
     expect(chosen()).toBe(t("settings-labs.terminal_renderer_standard"));
   });
 
+  it("offers the main chat's task disclosure as an opt-in browser setting", async () => {
+    await render();
+    const row = host.querySelector('[data-configuration="sidebar-main-tasks"] [data-configuration-field="main_tasks"]');
+    const toggle = row?.querySelector<HTMLButtonElement>('[role="switch"]');
+    expect(row).not.toBeNull();
+    expect(row!.textContent).toContain(t("settings-labs.sidebar_main_tasks_title"));
+    expect([...row!.querySelectorAll("dd")].map((d) => d.textContent)).toEqual([
+      t("settings-labs.scope_browser"),
+      t("settings-labs.sidebar_main_tasks_activation"),
+      t("settings-labs.sidebar_main_tasks_rollback"),
+    ]);
+    expect(toggle?.getAttribute("aria-checked")).toBe("false");
+    await click(toggle!);
+    expect(toggle?.getAttribute("aria-checked")).toBe("true");
+    expect(localStorage.getItem("persona.labs.sidebar_main_tasks")).toBe("1");
+  });
+
   it("shows WebGL for the WebGL switch saved before Labs", async () => {
     localStorage.setItem(KEY, "1");
     await render();
@@ -160,6 +188,7 @@ describe("Settings › Labs", () => {
     const writes: unknown[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/v1/managers")) return Response.json(EXAMPLE_ROSTER);
       if (!url.endsWith("/api/v1/assistant")) return new Response("{}", { status: 404 });
       if (init?.method === "PUT") {
         const body = JSON.parse(String(init.body)) as { todos_v2: boolean };
@@ -202,6 +231,7 @@ describe("Settings › Labs", () => {
   it("shows Unified Integrations & Extensions on by default and saves an opt-out for the chosen manager", async () => {
     const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/v1/managers")) return Response.json(EXAMPLE_ROSTER);
       if (url.endsWith("/api/v1/assistant")) {
         if (init?.method === "PUT") {
           const body = JSON.parse(String(init.body ?? "{}")) as { integrations_v2?: boolean };
@@ -246,6 +276,7 @@ describe("Settings › Labs", () => {
   it("keeps unified integrations and other assistant trials read-only when an older manager omits their flags", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/v1/managers")) return Response.json(EXAMPLE_ROSTER);
       if (url.endsWith("/api/v1/assistant")) {
         return new Response(JSON.stringify({ manager: "example" }), {
           status: 200,
@@ -280,6 +311,7 @@ describe("Settings › Labs", () => {
     const writes: unknown[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/v1/managers")) return Response.json(EXAMPLE_ROSTER);
       if (!url.endsWith("/api/v1/assistant")) return new Response("{}", { status: 404 });
       if (init?.method === "PUT") {
         const body = JSON.parse(String(init.body ?? "{}")) as { timeline_highlights?: boolean };
@@ -323,6 +355,7 @@ describe("Settings › Labs", () => {
     const writes: unknown[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/v1/managers")) return Response.json(EXAMPLE_ROSTER);
       if (!url.endsWith("/api/v1/assistant")) return new Response("{}", { status: 404 });
       if (init?.method === "PUT") {
         const body = JSON.parse(String(init.body)) as { agents_highlights: boolean };
@@ -356,6 +389,7 @@ describe("Settings › Labs", () => {
   it("hides todos_v2 attention preferences when todos_v2 is false and expands them on toggle", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/v1/managers")) return Response.json(EXAMPLE_ROSTER);
       if (url.endsWith("/api/v1/assistant")) {
         if (init?.method === "PUT") {
           const body = JSON.parse(String(init.body ?? "{}")) as { todos_v2?: boolean };
@@ -414,6 +448,7 @@ describe("Settings › Labs", () => {
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/v1/managers")) return Response.json(EXAMPLE_ROSTER);
       if (url.endsWith("/api/v1/assistant")) {
         if (init?.method === "PUT") {
           const body = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
@@ -489,6 +524,7 @@ describe("Settings › Labs", () => {
   it("shows an error alert and preserves the previous preference value when saving fails", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/v1/managers")) return Response.json(EXAMPLE_ROSTER);
       if (url.endsWith("/api/v1/assistant")) {
         if (init?.method === "PUT") {
           return new Response(JSON.stringify({ error: "hub unavailable" }), {
@@ -535,6 +571,7 @@ describe("Settings › Labs", () => {
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/v1/managers")) return Response.json(EXAMPLE_ROSTER);
       if (!url.endsWith("/api/v1/assistant")) return new Response("{}", { status: 404 });
       if (init?.method === "PUT") {
         const body = JSON.parse(String(init.body ?? "{}")) as { tasks_kernel?: boolean };
@@ -588,6 +625,116 @@ describe("Settings › Labs", () => {
       await click(activeSubSwitch);
       expect(moduleSwitchedOff("personal-todos")).toBe(false);
       expect(activeSubSwitch.getAttribute("aria-checked")).toBe("true");
+    } finally {
+      act(() => chooseManager(null));
+    }
+  });
+
+  it("mounts subordinate task-workspace under tasks_kernel: greyed when off, restart hint until Manager loads it, and interactive toggle without touching todos_v2", async () => {
+    let tasksKernel = false;
+    connectModuleHub(getState, subscribe);
+    Object.assign(getState(), { loaded: true, features: [MODULES_FEATURE] });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/v1/managers")) return Response.json(EXAMPLE_ROSTER);
+      if (!url.endsWith("/api/v1/assistant")) return new Response("{}", { status: 404 });
+      if (init?.method === "PUT") {
+        const body = JSON.parse(String(init.body ?? "{}")) as { tasks_kernel?: boolean };
+        if (typeof body.tasks_kernel === "boolean") tasksKernel = body.tasks_kernel;
+      }
+      return Response.json({ manager: "example", todos_v2: true, tasks_kernel: tasksKernel });
+    });
+
+    chooseManager("example");
+    try {
+      await render();
+      // Existing todos_v2 remains default-on and untouched
+      const todosToggle = host.querySelector<HTMLButtonElement>('[data-configuration-field="todos_v2"] [role="switch"]')!;
+      expect(todosToggle.getAttribute("aria-checked")).toBe("true");
+
+      const kernelForm = host.querySelector<HTMLElement>('[data-configuration="assistant-tasks-kernel"]')!;
+      const kernelToggle = kernelForm.querySelector<HTMLButtonElement>('[data-configuration-field="tasks_kernel"] [role="switch"]')!;
+      const twRow = kernelForm.querySelector<HTMLElement>('[data-tasks-kernel-module="task-workspace"]')!;
+      expect(twRow.getAttribute("data-subordinate-disabled")).toBe("true");
+      const twSwitch = twRow.querySelector<HTMLButtonElement>('[role="switch"]')!;
+      expect(twSwitch.disabled).toBe(true);
+      expect(twRow.textContent).toContain(t("settings-labs.task_workspace_requires_kernel"));
+
+      // Turn tasks_kernel on -> explains Manager restart is required while hub lacks module.task-workspace
+      await click(kernelToggle);
+      expect(twRow.getAttribute("data-subordinate-disabled")).toBeNull();
+      expect(twRow.textContent).toContain(t("settings-labs.task_workspace_pending_restart"));
+      expect(twSwitch.disabled).toBe(true);
+
+      // Once hub advertises module.task-workspace, the subordinate switch becomes interactive
+      Object.assign(getState(), { loaded: true, features: [MODULES_FEATURE, "module.task-workspace"] });
+      await render();
+      const activeTwRow = host.querySelector<HTMLElement>('[data-tasks-kernel-module="task-workspace"]')!;
+      const activeTwSwitch = activeTwRow.querySelector<HTMLButtonElement>('[role="switch"]')!;
+      expect(activeTwSwitch.disabled).toBe(false);
+      expect(activeTwSwitch.getAttribute("aria-checked")).toBe("true");
+      expect(activeTwRow.textContent).toContain(t("settings-labs.task_workspace_restart_note"));
+
+      await click(activeTwSwitch);
+      expect(moduleSwitchedOff("task-workspace")).toBe(true);
+      expect(activeTwSwitch.getAttribute("aria-checked")).toBe("false");
+
+      await click(activeTwSwitch);
+      expect(moduleSwitchedOff("task-workspace")).toBe(false);
+      expect(activeTwSwitch.getAttribute("aria-checked")).toBe("true");
+      expect(todosToggle.getAttribute("aria-checked")).toBe("true");
+    } finally {
+      act(() => chooseManager(null));
+    }
+  });
+
+  it("converges TodosV2AttentionPrefs into a Task Workspace link when tasks_kernel and task-workspace are ON, and restores inline controls when OFF", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith("/api/v1/managers")) return Response.json(EXAMPLE_ROSTER);
+      if (url.endsWith("/api/v1/assistant")) {
+        return Response.json({
+          manager: "example",
+          todos_v2: true,
+          tasks_kernel: true,
+          todos_v2_auto_seen: "all_autonomous",
+          todos_v2_digest_window_minutes: 30,
+        });
+      }
+      return new Response("{}", { status: 404 });
+    });
+
+    connectModuleHub(getState, subscribe);
+    registerModule({
+      id: "task-workspace",
+      feature: "module.task-workspace",
+      title: () => "Task Workspace",
+      description: () => "Task Workspace",
+      load: async () => ({}),
+    });
+    chooseManager("example");
+
+    try {
+      // Module OFF -> inline TodosV2AttentionPrefs stays rendered
+      Object.assign(getState(), { loaded: true, features: [MODULES_FEATURE] });
+      await render();
+      expect(host.querySelector("[data-todos-v2-attention-prefs]")).not.toBeNull();
+      expect(host.querySelector("[data-todos-v2-attention-moved]")).toBeNull();
+
+      // Module ON + tasks_kernel ON -> converges to lightweight link pointing to Task Workspace #attention-prefs
+      Object.assign(getState(), { loaded: true, features: [MODULES_FEATURE, "module.task-workspace"] });
+      await render();
+      expect(host.querySelector("[data-todos-v2-attention-prefs]")).toBeNull();
+      const movedLink = host.querySelector<HTMLAnchorElement>("[data-todos-v2-attention-moved] a");
+      expect(movedLink).not.toBeNull();
+      expect(movedLink?.getAttribute("href")).toBe("/settings?tab=task-workspace#attention-prefs");
+
+      // Switching task-workspace off in browser restores inline TodosV2AttentionPrefs
+      const twSwitch = host.querySelector<HTMLButtonElement>('[data-tasks-kernel-module="task-workspace"] [role="switch"]')!;
+      await click(twSwitch);
+      expect(host.querySelector("[data-todos-v2-attention-prefs]")).not.toBeNull();
+      expect(host.querySelector("[data-todos-v2-attention-moved]")).toBeNull();
     } finally {
       act(() => chooseManager(null));
     }

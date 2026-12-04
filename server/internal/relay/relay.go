@@ -593,35 +593,52 @@ func expand(p, def string) (string, error) {
 func loadSecret(path string) ([]byte, error) {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		b = make([]byte, 32)
-		if _, err := rand.Read(b); err != nil {
-			return nil, fmt.Errorf("relay secret: %w", err)
-		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return nil, fmt.Errorf("relay secret: %w", err)
-		}
-		f, openErr := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		switch {
-		case errors.Is(openErr, os.ErrExist):
-			b, err = os.ReadFile(path)
-		case openErr != nil:
-			return nil, fmt.Errorf("relay secret: %w", openErr)
-		default:
-			_, werr := f.Write(b)
-			cerr := f.Close()
-			if joinErr := errors.Join(werr, cerr); joinErr != nil {
-				_ = os.Remove(path)
-				return nil, fmt.Errorf("relay secret: %w", joinErr)
-			}
+		b, err = createSecret(path)
+		if err == nil {
 			log.Printf("relay: created %s; losing it makes every phone register again", path)
 			return b, nil
 		}
+		if !errors.Is(err, os.ErrExist) {
+			return nil, err
+		}
+		b, err = os.ReadFile(path) // another first run linked its secret first, whole
 	}
 	if err != nil {
 		return nil, fmt.Errorf("relay secret: %w", err)
 	}
 	if len(b) != 32 {
 		return nil, fmt.Errorf("relay secret %s: want 32 bytes, got %d", path, len(b))
+	}
+	return b, nil
+}
+
+// createSecret makes a new secret at path. It writes and syncs a temporary file beside path, then hard-links it into
+// place, which fails if path exists: path never names a partly written secret, so a first run racing another one
+// reads the whole secret the winner linked rather than an empty file. An error that wraps os.ErrExist means another
+// run created path first.
+func createSecret(path string) ([]byte, error) {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return nil, fmt.Errorf("relay secret: %w", err)
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("relay secret: %w", err)
+	}
+	f, err := os.CreateTemp(dir, ".relay-secret-*") // 0600
+	if err != nil {
+		return nil, fmt.Errorf("relay secret: %w", err)
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	_, werr := f.Write(b)
+	serr := f.Sync()
+	cerr := f.Close()
+	if err := errors.Join(werr, serr, cerr); err != nil {
+		return nil, fmt.Errorf("relay secret: %w", err)
+	}
+	if err := os.Link(tmp, path); err != nil {
+		return nil, fmt.Errorf("relay secret: %w", err)
 	}
 	return b, nil
 }

@@ -1,8 +1,9 @@
 // Quota answers for the unified model panel's rail (SessionModelPanel, AssistantModelPanel): each provider's gateway
 // quota from GET /api/v1/launchers/{name}/quota, falling back to the live local subscription window (useUsageWindows)
 // for plain local `codex` / `claude` launchers so the rail matches the sidebar's subscription bars.
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api, enc, pastHub } from "./api";
+import { isExecutionProviderId } from "./execution-id";
 import type { LauncherQuotaAnswer } from "./quota";
 import { useStore } from "./store";
 import { liveAccounts, useUsageWindows, type UsageAccount } from "./usage-windows";
@@ -12,6 +13,30 @@ export interface QuotaLauncher {
   agent?: string;
   agent_type?: string;
   base_url?: string;
+  /** Where the launcher comes from ("zshrc" | "path" | "persona" | "builtin" | "orca" | "external" | …). */
+  source?: string;
+  /** "api" for a Persona-managed direct API provider. */
+  kind?: string;
+}
+
+/**
+ * Launcher sources whose quota the core endpoint cannot infer a gateway+key for: runtime/bridge launchers (Orca's
+ * orca-* synthesized by the Orca bridge), the built-in default Claude, external adapters and the desktop-app
+ * launchers. The rail skips these requests and uses the local subscription-window fallback (localSubscriptionQuota).
+ * A known plain `claude` entry without one of those sources is still queried: its machine snapshot or shell wrapper
+ * may provide cached quota, and the manager answers 200 `{unsupported:true}` when no gateway exists. Before the
+ * launcher list is available, plain `claude` is the common built-in default, so the speculative poll is skipped.
+ * A launcher that advertises a base_url is always queried: it has a gateway the node can read.
+ */
+const GATEWAYLESS_QUOTA_SOURCES = new Set(["orca", "builtin", "external", "claude_desktop", "codex_app"]);
+
+/** True when the panel should not poll GET /launchers/{name}/quota for this provider's known gatewayless state. */
+export function quotaFetchSkipped(name: string, launcher?: QuotaLauncher | null): boolean {
+  if (!name || isExecutionProviderId(name)) return true;
+  if (launcher?.base_url) return false;
+  if (launcher?.source && GATEWAYLESS_QUOTA_SOURCES.has(launcher.source)) return true;
+  if (name === "claude" && !launcher) return true;
+  return false;
 }
 
 /** Provider name for matching a local subscription account ("codex" | "claude"), matching unconnectedUsageProviders. */
@@ -51,12 +76,18 @@ export function usePanelQuotas(mid: string, providers: readonly { id: string }[]
   const usage = useUsageWindows();
   const machineName = useStore((s) => s.machines.find((m) => m.id === mid)?.name);
   const providerIDs = JSON.stringify(providers.map((p) => p.id));
+  // The effect's identity stays on the provider ids (a launcher-list refresh must not refetch every quota); the
+  // latest launcher metadata is read through the ref to decide which providers have no inferable gateway.
+  const launchersRef = useRef(launchers);
+  launchersRef.current = launchers;
 
   useEffect(() => {
     if (!mid) return;
     let dead = false;
     setFetched({});
     for (const name of JSON.parse(providerIDs) as string[]) {
+      const launcher = launchersRef.current?.find((x) => x.name === name);
+      if (quotaFetchSkipped(name, launcher)) continue; // unsupported source: the local subscription fallback draws the rail
       // No refresh=1: the hub's one-minute answer is the cheap read; unsupported gateways simply draw no bar.
       api<LauncherQuotaAnswer>(`/launchers/${enc(name)}/quota?machine=${enc(mid)}`, { timeout: pastHub(45_000) })
         .then((answer) => {
@@ -75,7 +106,7 @@ export function usePanelQuotas(mid: string, providers: readonly { id: string }[]
     if (!live.length) return fetched;
     const out: Record<string, LauncherQuotaAnswer> = { ...fetched };
     for (const { id } of providers) {
-      if (out[id]?.quota) continue;
+      if (!id || isExecutionProviderId(id) || out[id]?.quota) continue;
       const l = launchers?.find((x) => x.name === id);
       if (l?.base_url) continue;
       const local = localSubscriptionQuota(live, localLauncherProvider(id, l), machineName);

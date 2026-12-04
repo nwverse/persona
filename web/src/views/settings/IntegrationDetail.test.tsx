@@ -20,9 +20,12 @@ import { applyCompleteSessions, getState, subscribe } from "../../lib/store";
 import type { ExtensionTrust } from "../../lib/tracks";
 import { FEATURES } from "./FeishuBot";
 import { Extensions } from "./Extensions";
-import { IntegrationDetail, isIntegrationsV2Active, partitionExtensionFields } from "./IntegrationDetail";
+import { IntegrationDetail as DetailView, isIntegrationsV2Active, partitionExtensionFields } from "./IntegrationDetail";
+import { IntegrationDetail } from "../../test/legacy-integration-detail";
+import { projectedDetailModel } from "./integrations/projectedDetail";
 import { Integrations } from "./Integrations";
-import { decodeIntegrationsRoute, integrationHref, readIntegrationsAddress, type IntegrationsRoute } from "./integrations-route";
+import { integrationHref, integrationManager, type IntegrationsRoute } from "../../lib/settings-href";
+import { decodeIntegrationsRoute, readIntegrationsAddress } from "./integrations/compat/legacy-routes";
 
 const hubEvents = vi.hoisted(() => ({
   listeners: new Map<string, Set<(msg: Record<string, unknown>) => void>>(),
@@ -289,6 +292,7 @@ beforeEach(() => {
       return result instanceof Response ? result : ok(result);
     }
     if (url.endsWith("/managers")) return ok(servedRoster);
+    if (url.endsWith("/auth/tokens")) return ok({ current: "", tokens: [] });
     if (url.endsWith("/assistant/extension-trust")) {
       const grant = grants[manager ?? "assistant"];
       return grant ? ok({ items: [grant] }) : notFound();
@@ -398,8 +402,8 @@ afterEach(() => {
 describe("IntegrationDetail pure helpers & lazy import", () => {
   it("can be loaded via dynamic import() with both named and default exports", async () => {
     const mod = await import("./IntegrationDetail");
-    expect(mod.IntegrationDetail).toBe(IntegrationDetail);
-    expect(mod.default).toBe(IntegrationDetail);
+    expect(mod.IntegrationDetail).toBe(DetailView);
+    expect(mod.default).toBe(DetailView);
   });
 
   it("partitions fields by section and preserves legacy/unknown fields in general", () => {
@@ -485,6 +489,48 @@ describe("Integrations server detail", () => {
     return { items: [item], counts: { all: 1, channels: 1, data: 0, tools: 1 }, availability: [] };
   }
 
+  it("drops the edit form after the same projected detail is authoritatively refused", async () => {
+    announceProjection();
+    let status = 200;
+    projectionRead = ({ url }) => {
+      const item = row("work");
+      if (url === endpoint) return catalog(item);
+      if (status !== 200) return Response.json({ error: "Projection read failed" }, { status });
+      return { item, availability: [], sections: [
+        { kind: "extension_configuration", ref: item.ref, availability: available, edit: "settings", configuration_groups: ["general"] },
+      ] };
+    };
+    await open("ext:larkx", "work");
+    const field = () => host.querySelector('[data-field="display_alias"] input');
+    expect(field()).not.toBeNull();
+    const refresh = host.querySelector<HTMLButtonElement>(`button[aria-label="${t("settings-integrations.refresh")}"]`)!;
+    status = 503;
+    await act(async () => refresh.click());
+    expect(host.querySelector('[role="alert"]')).not.toBeNull();
+    expect(field()).not.toBeNull();
+    status = 403;
+    await act(async () => refresh.click());
+    expect(field()).toBeNull();
+    expect(host.querySelector('[data-integration-detail="larkx"]')).toBeNull();
+    expect(requests.some(({ url }) => url === "/api/v1/extensions" || url === "/api/v1/plugins")).toBe(false);
+  });
+
+  it("keeps legacy controls unavailable when the owning device cannot confirm full access", async () => {
+    const original = fetch;
+    const owners: (string | null)[] = [];
+    vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+      if (url.endsWith("/auth/tokens")) {
+        owners.push(new Headers(init?.headers).get("X-Persona-Manager"));
+        return Promise.resolve(Response.json({ error: "Forbidden" }, { status: 403 }));
+      }
+      return original(url, init);
+    });
+    await open("ext:larkx", "work");
+    expect(host.querySelector('[data-integration-detail="larkx"]')).not.toBeNull();
+    expect(host.querySelector('[data-field="display_alias"] input')).toBeNull();
+    expect(owners).toEqual(["work"]);
+  });
+
   it("opens the second projected channel from the extension and uses its exact route for changes", async () => {
     announceProjection();
     currentChannels.larkx_alerts = { ...COMPOSITE_CHANNEL, id: "larkx_alerts", name: "Channel for alerts" };
@@ -500,7 +546,7 @@ describe("Integrations server detail", () => {
     };
     const render = (route: IntegrationsRoute) => root.render(
       <Integrations route={route} twoCol onBack={() => {}} onOpen={(next) => {
-        history.replaceState(null, "", integrationHref(next));
+        history.replaceState(null, "", integrationHref(next.view, integrationManager(next.scope), next.filter));
         render(next);
       }} />,
     );
@@ -1319,8 +1365,8 @@ describe("manager-owned integration links", () => {
       },
       refresh: vi.fn(), loading: false,
     } as const;
-    await act(async () => root.render(<IntegrationDetail integrationsV2
-      target={{ kind: "builtin", id: "feishu-bot", manager: "work" }} projection={projection as never} />));
+    await act(async () => root.render(<DetailView integrationsV2
+      target={{ kind: "builtin", id: "feishu-bot", manager: "work" }} model={projectedDetailModel(projection.detail as never, projection.refresh, projection.loading)} />));
     const button = (label: string) => [...document.body.querySelectorAll<HTMLButtonElement>("button")]
       .find((b) => b.textContent?.trim() === t(label))!;
     // Custom credentials live in L4 DisclosureRow.
@@ -1367,8 +1413,8 @@ describe("manager-owned integration links", () => {
       },
       refresh: vi.fn(), loading: false,
     };
-    await act(async () => root.render(<IntegrationDetail integrationsV2
-      target={{ kind: "builtin", id: "feishu-bot", manager: "work" }} projection={projection as never} />));
+    await act(async () => root.render(<DetailView integrationsV2
+      target={{ kind: "builtin", id: "feishu-bot", manager: "work" }} model={projectedDetailModel(projection.detail as never, projection.refresh, projection.loading)} />));
     expect(host.querySelector("[data-integration-readonly-banner]")?.textContent).toContain(t("settings-integrations.projection_read_only"));
     expect(section("connection")).toBeNull();
     expect(host.querySelector('[role="switch"]')).toBeNull();
@@ -1484,6 +1530,19 @@ describe("manager-owned integration links", () => {
     act(() => host.querySelector<HTMLButtonElement>(`[data-settings-row="${row}"]`)!.click());
     expect(onSettings).toHaveBeenCalledWith(destination, "work");
     expect(chosenManager()).toBeNull();
+  });
+
+  it("keeps /assistant/repositories count accurate regardless of whether task-workspace is active", async () => {
+    currentRepositories = [
+      { id: "repo_1", provider: "github" },
+      { id: "repo_2", provider: "gitlab" },
+    ];
+    await act(async () => root.render(<IntegrationDetail integrationsV2 target={{ kind: "builtin", id: "github", manager: "assistant" }} />));
+    await flush();
+    const row = host.querySelector<HTMLElement>('[data-settings-row="saved-repositories-shortcut"]')!;
+    expect(row).not.toBeNull();
+    expect(requests).toContainEqual(expect.objectContaining({ url: "/api/v1/assistant/repositories", manager: "assistant" }));
+    expect(row.textContent).toContain(t("settings-integrations.saved_repositories_count", { count: 2 }));
   });
 });
 
@@ -2411,9 +2470,9 @@ describe("unified capability detail shell (#17762)", () => {
 
     act(() => root.render(null));
     await act(async () => root.render(
-      <IntegrationDetail
+      <DetailView
         target={{ kind: "builtin", id: "feishu-bot", channelId: "feishu", connectorId: "larkcli", manager: "assistant" }}
-        projection={projection as never}
+        model={projectedDetailModel(projection.detail as never, projection.refresh, projection.loading)}
       />,
     ));
     await flush();
@@ -2483,9 +2542,9 @@ describe("unified capability detail shell (#17762)", () => {
     currentChannels.voice = { ...FEISHU_CHANNEL, id: "voice", name: "Voice", kind: "voice", read_only: true };
     act(() => root.render(null));
     await act(async () => root.render(
-      <IntegrationDetail
+      <DetailView
         target={{ kind: "builtin", id: "voice", channelId: "voice", connectorId: null, manager: "assistant" }}
-        projection={standaloneChannelProjection as never}
+        model={projectedDetailModel(standaloneChannelProjection.detail as never, standaloneChannelProjection.refresh, standaloneChannelProjection.loading)}
       />,
     ));
     await flush();

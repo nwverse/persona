@@ -1,5 +1,9 @@
 # Lessons: testing and validation
 
+- When a JSONL diagnostic reports a physical line number (#21886), test invalid bytes as well as invalid JSON.
+  A text reader can decode several lines at once and raise before handing the bad line to the parser. Decode UTF-8
+  inside the numbered row loop so both failures identify the damaged line without an incomplete report.
+
 - A manager route's response contract is also asserted by hub relay tests (#13234). When making a closed plan's
   dismiss response idempotent, update both the manager's route test and the hub's end-to-end plan lifecycle test;
   verify the returned state and persisted state, rather than only replacing the expected HTTP status.
@@ -191,6 +195,7 @@ Pitfalls, odd behavior, and the tradeoffs made at the time (originally in `CLAUD
 - A fake's one-shot hook keyed only by machine runs for whoever lists that machine next, a background goroutine included (2026-11-18, #10331). `TestACardMessageReopensOnlyItsOwnTask` armed `fakeHub.afterList["box"]` for the card message's own look at the task's agents. The acceptance before it had started the todo-token sync (`syncTodoTokens`), which lists the same machine; on a busy machine that list was still out when the hook was armed, took it and ran it in the background, so the card message never did (6 of 1000 runs at `-cpu 4`). Tie such a hook to the call under test (a context value the test sets, `listHooked`), not to whichever call comes next. To find who took one, print `debug.Stack()` where the hook fires and run until it fails.
 
 - The assistant bus writes `m.sessions` and `h.clients`; tests modifying them need the same lock (2026-11-06, #4822). `takeFleetSessions` writes `fleet.sessions` under `m.mu`. Direct test assignment to `n.m.sessions` produces DATA RACE with `-race -count=30` and can be overwritten by an old list still in transit. Use `editSessions` (first `settleAssistant`, then edit under `m.mu`) and `appClient(h)`, not direct assignment.
+- Once an assistant test's service may be at work, the fake hub's hello changes only through `setHello` / `setLocale` (2026-12-04, #22414). A fixture that starts a task (`newOutageSupervisedService`) returns while goroutines it started still read the hello: the plan task's async start and the agent's tab naming (`nameAgentTabLater` resolves the `agent.title` model, which reads the locale). Five outage tests then wrote `f.hello.Locale = "en"` without `f.mu`. In a whole-package run the tab naming read half of that write, a string with a nil pointer and length 2, and `i18n.Valid` crashed with SIGSEGV inside a map lookup: a torn string, not an empty map. A single `-race` pass over those tests reported nothing, because in most schedules the test took `f.mu` between the read and the write; `-race -count=20 -cpu 1,4` reported it once in 200 runs.
 
 - When multiple goroutines independently generate and send the same state, generation and sending need one lock (2026-11-06, #4822). On assistant connection, `FleetUp` sends each machine's list, while `Resync` snapshots also resend lists. Previously each called `decorated()` before leaving its lock, then `Tell` afterward; a stale list lacking the snapshot's "Persona" title sometimes reached hub last and stayed, failing `TestTheMainConversationIsAlwaysPersona` about 3% of the time. `publishList` now generates, deduplicates, and sends under `sentMu`. Waiting in tests for "the new list arrived" is insufficient: it may be that stale list.
 
@@ -310,7 +315,8 @@ Pitfalls, odd behavior, and the tradeoffs made at the time (originally in `CLAUD
   A pristine screenshot after such mutations needs a fresh app container, not just another mock reset. An empty XCUI composer can also return its placeholder as `value`; when checking that automatic stand-in words were not restored, assert their absence (or the model's empty draft), not `value == ""`.
 - All UI tests launch with `app.launchPinned()` (`UITestStyle`). The app remembers prior test styles; BeautifulUI looks different, so unspecified tests inherit someone else's appearance
   (LongSessionTests failed after BeautifulStyleTests). Default is Liquid Glass; `TEST_RUNNER_PERSONA_UI_STYLE=beautiful` runs the whole suite in BeautifulUI.
-  Style-specific tests pass `-ui.style` themselves. It launches through `launchPersona()`, which only performs a clean Demo Mode start and never overrides navigation. `UITestStyleTests` scans source (`launch()` and `launchPersona()` both count as omissions).
+  Style-specific tests pass `-ui.style` themselves. `launchPersona()` only performs a clean Demo Mode start and never overrides navigation or pins a style.
+  `scripts/test/test_apple_design_rules.py` enforces this without a Mac: an unpinned `launch()` / `launchPersona()` in a file that does not pass `-ui.style` fails, and `.launchPersona(` calls are a per-file count that may only fall (PersonaTests' `UITestStyleTests` runs the same unpinned-launch scan on a Mac).
 - On compact screens, SwiftUI can inherit `assistant-sidebar` onto the drawer footer buttons, replacing their individual identifiers in XCUITest even though they remain visible. Query the actual exported tree: the shared test helpers first try the individual identifier, then the drawer-container identifier plus the exact localized label. Do not weaken the visibility or tap assertions, or use an app-wide Settings label that can match a hidden page.
 - Drawer-close swipes start on the visible pushed-aside page, not a fixed screen fraction: conversation rows deliberately own left swipes for Archive, and sidebar sizing can move a row under that fraction. Intersect the close surface with the window before choosing the start point; its full frame can extend offscreen. Keep the real swipe and the closed-drawer assertion.
 - A shell place root's ☰ is not Back (#8221): a generic `back()` there opens the drawer, while Assistant remains the drawn strip page underneath. Do not use `assistantDrawn()` alone to decide the next action: with the drawer open, choose `sidebar-main` to return to the main conversation, or the requested place directly instead of opening the drawer again (#9603).
@@ -503,6 +509,7 @@ The `scripts/ci/` lanes are written for the hosted runners; on a Mac developer m
 - `TRUNCATE` gives every table it names new files, whether it had a row or not, so clearing two dozen mostly empty tables before each test cost more than many of the tests. Check the tables the cascade reaches in one statement and truncate only those with a row (`db.truncateNonEmpty`). Don't replace it with `DELETE`: it does not cascade, and `devices` has a `BEFORE DELETE` trigger (`devices_guarded_delete`, hub 0435) that refuses an unguarded delete with "push retirement requires a guarded writer".
 - A database copied with `CREATE DATABASE ... TEMPLATE` keeps none of its template's `ALTER DATABASE ... SET` settings: set `synchronous_commit` on every copy (`dbtest.create`). Nothing may be connected to the template; Postgres waits up to 5 s on its own for backends that are closing, so no sleep after `Close` is needed. Use `STRATEGY wal_log`: `file_copy` checkpoints the whole server twice.
 - Since Postgres 15, every `DROP DATABASE` forces a checkpoint of the whole server, which writes whatever other tests left dirty. On a loaded machine, one drop took 0.07-3.8 s. Count that before giving more tests a database of their own.
+- pgx cancels a statement whose context ends: it sends Postgres a cancel request over a new connection, then closes the old one. A cleanup that must return by a deadline should stop waiting there, not cancel. A cancelled `DROP DATABASE` that was waiting on a checkpoint is lost, while Postgres finishes a statement whose client has gone (`client_connection_check_interval` 0). Until #20956, 9 of 11 run databases a hub deploy left behind were drops cancelled at the 30 s deadline (`dbtest.dropAll`).
 
 ## An edit a watcher must see once is written whole (2026-11-13, #2174)
 
@@ -620,6 +627,15 @@ Ordinary `go test` and CI do not include `//go:build herdrlive`, so a node helpe
 ## Keep service proxy routing out of server fixtures (2026-11-08, #1175)
 
 - Server test children must not inherit service proxy routing (#1175). An ambient HTTPS proxy redirected a local Git clone and synthetic voice DNS fixtures, and remained visible outside an extension sandbox. A local rejecting proxy reproduced all four failures; isolating only the test child's upper/lowercase HTTP, HTTPS, ALL and NO proxy variables made the unchanged fixtures pass. `server_test_env.clean_environment` removes that routing at launch; explicit fixture proxy setup still works. Preserve the parent's route for toolchain resolution, dependency preparation and publishing, rather than changing production proxy settings or increasing test deadlines.
+
+## Keep the Manager's cutover declaration in the package manifest (#21005)
+
+The Hub's local package index records the verified program identities and hashes. It omits the release's
+`hub_preflight` declaration. A standalone Manager that reads that index can stage the new executable without
+learning its predecessor generation, then fail its database compatibility check. The
+[isolated cutover drill](../operations/testing.md#controlled-upgrade-cutover-drill) uses the immutable package
+directory supported by the private release publisher. It makes the complete release manifest and the matching
+program visible through that directory after the Hub confirms.
 
 ## A shell proxy sends the mock suites' loopback calls away (2026-11-18, #10465)
 
@@ -788,7 +804,6 @@ first, and the old copy's state goes its own way.
   `ConnectionTests.testWaitingMessageAfterRelaunch` then fails consistently (no "Send automatically when connected" after reopen, zero hub receipts), while the `waiting` message remains in `Library/Caches/state/outbox.json`,
   looking like an outbox-restoration bug and costing multiple people half a day. Default simulator signing (`sim.sh`, or `xcodebuild build-for-testing` without signing overrides)
   passed on both iOS 27.2 and 26.0. If pairing, outbox, and chat lists all fail to restore, check build mode first: no output from `otool -l <App>/<executable> | grep __entitlements` means unsigned.
-- Always launch with `app.launchPinned()` (pinning style), not `launchPersona()`; `UITestStyleTests` scans source to enforce this.
 - In zsh, `for v in "dark shell" …; do set -- $v` does not split on spaces (no default word splitting); `$1` is the whole string and `$2` empty, breaking appearance/layout arguments
   while tests stay green. Run such loops in `bash -c '…'`.
 - When new clients move model selection to a separate API, legacy-feature save requests omit model fields to avoid stale drafts overwriting selections. But old-hub PUT may interpret omission as clearing, so first verify unified-config capability and retain original fields for old hubs. FakeHub tests cover both protocols, not only the new endpoint.
@@ -1183,7 +1198,7 @@ The test binary does not recognize `voice`, reruns the whole package recursively
 - Symptom: `npx playwright install chromium` on Debian 11 says "does not support chromium on debian11-x64"; ubuntu20.04 packages also fail. Playwright MCP looks for `/opt/google/chrome/chrome` and cannot launch either.
 - Download Chrome for Testing `chrome-headless-shell-linux64.zip` (version from `last-known-good-versions.json`), inspect missing libraries with `ldd`. Without sudo, `apt-get download` their debs, `dpkg-deb -x` into your own directory, and set `LD_LIBRARY_PATH` when launching.
   Extract Chinese fonts (such as Noto Sans CJK) likewise, add the font directory in `fonts.conf`, and set `FONTCONFIG_FILE`, or Chinese renders as boxes. Use installed `playwright-core`: `chromium.launch({ executablePath, env })`. Put each download in a new directory, outside the repository.
-- Waiting: pages maintain WebSockets, so `waitUntil: "networkidle"` may never settle. Use `load`, then wait for specific page text. After fake-hub login with `/?token=mock`, wait for the sidebar before navigating to the screenshot target, or capture the login page instead.
+- Waiting: pages hold WebSockets open, so wait for `load` and then page text, never `networkidle` (`scripts/ci/web_e2e_wait_ratchet.py`). After fake-hub login with `/?token=mock`, wait for the sidebar before navigating to the screenshot target, or capture the login page instead.
 
 ## Local iOS unit tests: xcodebuild waits ten more minutes after failures (2026-11-06, #3507)
 

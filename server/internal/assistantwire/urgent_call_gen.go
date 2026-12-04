@@ -9,8 +9,8 @@ type UrgentCallID string
 // String returns the ID as it is on the wire.
 func (v UrgentCallID) String() string { return string(v) }
 
-// CallRingFailureReason: why call.ring rang no phone: no_phone means none is registered for calls; refused means
-// every push was refused or failed.
+// CallRingFailureReason: why call.ring rang no device: no_phone means none can ring (no phone registered for calls,
+// and no computer that rings when the computers ring too); refused means every push was refused or failed.
 // A value this side does not know keeps its raw string and is not Valid.
 type CallRingFailureReason string
 

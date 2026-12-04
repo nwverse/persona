@@ -17,7 +17,9 @@ export const voice: ModuleDescriptor = {
   // the composer's button, the call's captions after the thread, its bar in the composer's place (and the row after a
   // call ended by itself), and "Asking by voice" on the card the call asks about
   chatSlots: ["composer.trailingAction", "chat.tail", "chat.bar", "interaction.asked"],
+  // a call goes on while its conversation's page is away: the shell's live strip shows it on every page (#20622)
+  shellSlots: ["shell.live"],
   i18nNamespaces: ["voice"],
   locales: byLanguage(import.meta.glob<CatalogModule>("../../i18n/locales/*/_meta.json", { query: "?catalog=module-voice" })),
-  load: () => import("./chat/slots").then((m) => ({ chat: m.chat })),
+  load: () => import("./chat/slots").then((m) => ({ chat: m.chat, shell: m.shell })),
 };

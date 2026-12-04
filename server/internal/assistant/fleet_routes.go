@@ -55,10 +55,10 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 			writeBodyErr(w, err, err)
 			return
 		}
-		res.AnsweredBy, res.Reason = "", ""     // only the assistant's interaction_answer says it answered
-		res.Remembered = false                  // only the manager's own "Always allow" answers say so
-		res.Late = false                        // only the history's record of an answer after expiry says so
-		res.Pending, res.ApprovalID = false, "" // only internal detachable-hook release sets pending/approval_id
+		res.AnsweredBy, res.Reason = "", ""                         // only the assistant's interaction_answer says it answered
+		res.Remembered = false                                      // only the manager's own "Always allow" answers say so
+		res.Late = false                                            // only the history's record of an answer after expiry says so
+		res.Pending, res.ApprovalID, res.EditedFrom = false, "", "" // only internal detachable-hook release/grant sets pending/approval_id/edited_from
 		id := r.PathValue("id")
 		expected, err := requestedInteractionOccurrence(r)
 		if err != nil {
@@ -299,20 +299,8 @@ func (s *Service) localFleetDeviceCall(ctx context.Context, p DeviceCall) (json.
 		if err := json.Unmarshal(p.Params, &a); err != nil {
 			return nil, true, err
 		}
-		sess, ok := s.nodeSession(m.ID, a.SessionID)
+		sess, ok := s.fleetSessionRow(ctx, m, a.SessionID)
 		if ok {
-			if !sess.LogicalPlaceholder {
-				sess.Assistant = m.isAssistant(sess)
-			}
-			if sess.Assistant && sess.Space == "" {
-				if sess.LogicalPlaceholder {
-					if sp, known := s.logicalRowSpace(ctx, sess); known {
-						sess.Space = sp
-					}
-				} else {
-					sess.Space = identity.SpaceOf(sess.Cwd)
-				}
-			}
 			s.nameAgentRow(m.ID, &sess)
 			// The node fills in no unified state: the callers that ask whether it works or waits for the user
 			// (sessionBusy, waitTurnEnd, a repair's end) read the manager's, as the lists have it.
@@ -325,6 +313,31 @@ func (s *Service) localFleetDeviceCall(ctx context.Context, p DeviceCall) (json.
 		return out, true, err
 	}
 	return nil, false, nil
+}
+
+// fleetSessionRow is session id on followed machine m as session.get starts it: the row its node listed, with the
+// assistant flag and the space this manager gives it, read from memory. It carries none of the unified state
+// session.get adds after (decoratedSession reads the deletion and archive ledgers and the snapshot's quiet marks), so a
+// caller that needs only where the session runs (its directory, space and hidden flag) reads this instead and waits on
+// neither the database nor a publishing snapshot.
+func (s *Service) fleetSessionRow(ctx context.Context, m fleetMachine, id string) (proto.Session, bool) {
+	sess, ok := s.nodeSession(m.ID, id)
+	if !ok {
+		return proto.Session{}, false
+	}
+	if !sess.LogicalPlaceholder {
+		sess.Assistant = m.isAssistant(sess)
+	}
+	if sess.Assistant && sess.Space == "" {
+		if sess.LogicalPlaceholder {
+			if sp, known := s.logicalRowSpace(ctx, sess); known {
+				sess.Space = sp
+			}
+		} else {
+			sess.Space = identity.SpaceOf(sess.Cwd)
+		}
+	}
+	return sess, true
 }
 
 // localFleetAppCall answers the interaction queue's app methods (interactions.get, interactions.answer,
@@ -431,7 +444,7 @@ func (s *Service) channelResolveAt(ctx context.Context, ch, id string, r proto.R
 	if err := s.appCall(ctx, AppInteractions, assistantwire.InteractionsOwnerAction, params, nil); err != nil {
 		return nil, err
 	}
-	r.AnsweredBy, r.Remembered, r.Pending, r.ApprovalID = "", false, false, ""
+	r.AnsweredBy, r.Remembered, r.Pending, r.ApprovalID, r.EditedFrom = "", false, false, "", ""
 	if ownerActionProposal(ix) {
 		expectation := &interactionExpectation{occurrence: &ix}
 		if err := s.resolveOwnerProposalAt(ctx, ix, r, ownerActionCardProof(ix, ch), expectation); err != nil {

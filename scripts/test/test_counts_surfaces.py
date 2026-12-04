@@ -500,7 +500,7 @@ class RealTableTests(unittest.TestCase):
                        "ShellCounts.agentRows", "agentNeedsYouRows", "inboxUnreadCount", "ShellCounts.todos",
                        "ShellCounts.waiting", "assistantRequests", "stateCounts", "useScopedCounts", "badgeCount",
                        "ownerBadge", "waitingAgents", "setBadge", "islandState", "AgentsNeedsYou", "linkAttention",
-                       "tellInboxNeedsYou", "Counts", "treeCounts", "counts"):
+                       "tellInboxNeedsYou", "Counts", "treeCounts", "project_impl"):
             self.assertIn(symbol, symbols)
 
 

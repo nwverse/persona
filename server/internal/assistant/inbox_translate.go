@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -277,50 +276,28 @@ func translateWaitingOut[T any](ctx context.Context, s *Service, route string, r
 // so the hub's request log never says why it failed: this line does. It holds the error's words, never the text to
 // translate.
 func (s *Service) writeTranslateError(w http.ResponseWriter, route string, err error) {
-	var failure interface {
-		error
-		Code() string
-		HTTPStatus() int
-	}
-	var quota *modelQuotaError
-	paused, pausedQuota := modelPaused(err)
-	busy := busyPause(err)
-	switch {
-	case errors.As(err, &failure):
-		s.logf("translate: %s: %s: %v", route, failure.Code(), err)
-		apierr.WriteCode(w, failure.HTTPStatus(), failure.Code(), failure)
-	case errors.Is(err, ai.ErrRefused):
-		s.logf("translate: %s: %s: %v", route, assistantwire.CodeModelRefused, err)
-		apierr.WriteCode(w, http.StatusUnprocessableEntity, assistantwire.CodeModelRefused, i18n.ErrEnglish("inbox-errors.translation_refused"))
-	case errors.As(err, &quota): // a launcher's CLI: the sentence names it, its computer and when the quota resets
-		s.logf("translate: %s: %s: %v", route, codeModelQuota, err)
-		apierr.WriteCode(w, http.StatusTooManyRequests, codeModelQuota, quota)
-	case paused && pausedQuota:
-		s.logf("translate: %s: %s: %v", route, codeModelQuota, err)
-		apierr.WriteCode(w, http.StatusTooManyRequests, codeModelQuota, i18n.ErrEnglish("inbox-errors.translation_quota"))
-	case busy != nil: // still busy after translateWaitingOut: when to ask again, not a gateway error
-		s.logf("translate: %s: %s: %v", route, codeModelBusy, err)
-		left := time.Until(busy.Until)
-		w.Header().Set("Retry-After", strconv.Itoa(max(1, int(math.Ceil(left.Seconds())))))
-		words := i18n.ErrEnglish("inbox-errors.translation_busy")
-		if left > time.Minute {
-			words = i18n.ErrEnglish("inbox-errors.translation_busy_minutes", i18n.Args{"minutes": int(math.Ceil(left.Minutes()))})
-		}
-		apierr.WriteCode(w, http.StatusTooManyRequests, codeModelBusy, words)
-	default:
+	f := translateFailureOf(err)
+	if f.gateway {
 		s.logf("translate: %s: %v", route, err)
 		apierr.Write(w, http.StatusBadGateway, err)
+		return
 	}
+	s.logf("translate: %s: %s: %v", route, f.code, err)
+	if f.retryAfter > 0 { // still busy after translateWaitingOut: when to ask again, not a gateway error
+		w.Header().Set("Retry-After", strconv.Itoa(f.retryAfter))
+	}
+	apierr.WriteCode(w, f.status, f.code, f.words)
 }
 
 // translateRoutes are the translation's routes (InboxRoutes).
 func (s *Service) translateRoutes() {
 	s.handle("POST /api/v1/translate/message", func(w http.ResponseWriter, r *http.Request) {
-		var in struct {
-			Text   string `json:"text"`
-			Target string `json:"target"`
+		var in translateRequest
+		err := json.NewDecoder(r.Body).Decode(&in)
+		if err == nil && s.serveTranslateStream(w, r, in) { // block by block (inbox_translate_stream.go)
+			return
 		}
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || strings.TrimSpace(in.Text) == "" || utf8.RuneCountInString(in.Text) > translateMessageText {
+		if err != nil || strings.TrimSpace(in.Text) == "" || utf8.RuneCountInString(in.Text) > translateMessageText {
 			apierr.Write(w, http.StatusBadRequest, i18n.ErrEnglish("inbox-errors.translation_message_size", i18n.Args{"max": translateMessageText}))
 			return
 		}

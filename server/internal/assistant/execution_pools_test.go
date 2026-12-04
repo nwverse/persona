@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -15,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/execpoolhost"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func testResolvePoolBus(t *testing.T, s *Service, req proto.ExecutionPoolResolveRequest) (proto.ExecutionPoolResolveResult, error) {
@@ -656,6 +659,65 @@ func TestExecutionPoolResolveMixedHeadroom(t *testing.T) {
 		res := resolvePool(t, s, `{"pool":"coding"}`)
 		if res.Machine != "c" {
 			t.Errorf("order %v: winner %q, checks %+v", machines, res.Machine, res.Checks)
+		}
+	}
+}
+
+func TestExecutionPoolResolveLocalSubscriptionHeadroomPerMachine(t *testing.T) {
+	needsPoolsModule(t)
+	s, f, _ := modelService(t)
+	d := newFleetDevs()
+	s.devs = d
+	now := time.Now().UTC()
+
+	f.devices = append(f.devices,
+		Device{ID: "machine-a", Name: "Machine A", Online: true},
+		Device{ID: "machine-b", Name: "Machine B", Online: true},
+	)
+	f.sessions["machine-a"] = nil
+	f.sessions["machine-b"] = nil
+	d.add("machine-a", "Machine A")
+	d.add("machine-b", "Machine B")
+	putRcLaunchers(t, s, map[string][]proto.Launcher{
+		"machine-a": {{Name: "agy", Source: "agy", Agent: "agy"}},
+		"machine-b": {{Name: "agy", Source: "agy", Agent: "agy"}},
+	})
+
+	// Distinct local antigravity accounts: machine-a has 86% used (14% remaining), machine-b has 4% used (96% remaining).
+	d.accounts = []proto.UsageAccount{
+		{
+			ID: "agy-a", Provider: "antigravity", Local: true, Origin: "machine-a/0",
+			Machines: []string{"Machine A"}, MachineIDs: []wireids.MachineID{"machine-a"}, SampledAt: now,
+			Windows: []proto.UsageWindow{paceAt(now, "5h", 300, 3*time.Hour, 86, "Gemini models")},
+		},
+		{
+			ID: "agy-b", Provider: "antigravity", Local: true, Origin: "machine-b/0",
+			Machines: []string{"Machine B"}, MachineIDs: []wireids.MachineID{"machine-b"}, SampledAt: now,
+			Windows: []proto.UsageWindow{paceAt(now, "5h", 300, 3*time.Hour, 4, "Gemini models")},
+		},
+	}
+
+	for _, machines := range [][]string{{"machine-a", "machine-b"}, {"machine-b", "machine-a"}} {
+		rawCfg, _ := json.Marshal(proto.ExecutionPoolConfig{
+			Machines: machines, MemberMode: proto.PoolMembersExplicit,
+			Spec: proto.ExecutionSpec{Runtime: "agy", Channel: "native:agy", Model: "gemini"},
+		})
+		if code, body := launcherCall(t, s, "PUT", "/api/v1/execution/pools/agy-local", string(rawCfg)); code != 200 {
+			t.Fatalf("save agy-local: %d %s", code, body)
+		}
+		res := resolvePool(t, s, `{"pool":"agy-local"}`)
+		if res.Machine != "machine-b" {
+			t.Fatalf("order %v: winner = %q, want machine-b (checks=%+v)", machines, res.Machine, res.Checks)
+		}
+		perMachine := map[string]proto.ExecutionPoolCandidateCheck{}
+		for _, chk := range res.Checks {
+			perMachine[chk.Machine] = chk
+		}
+		if !perMachine["machine-a"].HeadroomKnown || !perMachine["machine-b"].HeadroomKnown {
+			t.Fatalf("order %v: expected known headroom for both machines: %+v", machines, res.Checks)
+		}
+		if perMachine["machine-b"].HeadroomPercent <= perMachine["machine-a"].HeadroomPercent {
+			t.Fatalf("order %v: machine-b headroom (%v) <= machine-a (%v)", machines, perMachine["machine-b"].HeadroomPercent, perMachine["machine-a"].HeadroomPercent)
 		}
 	}
 }

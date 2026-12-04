@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/deeplink"
@@ -47,6 +48,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		if returnErr == nil && len(schedulerWarnings) > 0 {
 			raw, _ := json.Marshal(map[string]any{"warnings": schedulerWarnings})
 			result += "\n" + string(raw)
+		}
+		if returnErr != nil && scope == nil {
+			s.noteRoundOverlap(ctx, machine, sessionID, returnErr)
 		}
 	}()
 	wait, err := agentWaitDuration(args)
@@ -132,7 +136,8 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		t.WaitInputID = ""
 		t.BackendStartDigest = ""
 		t.WorkspaceError = nil
-		asked := strings.TrimSpace(t.Permission) // the caller's own, before read-only replaces it
+		requestedPermission := strings.TrimSpace(t.Permission)
+		asked := requestedPermission // the caller's own, before read-only replaces it
 		if t.Readonly {
 			asked = ""
 		}
@@ -142,7 +147,8 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		t.StartPermission = ""
 		t.RetryFromAgent, t.RetryFromAllowAll = "", false // a new plan cannot import another retry's provenance
 		t.normalizeReadonlyPermission(readonlyModeOf(s.settings(ctx)))
-		t.TodoID, t.Error, t.ErrorCode, t.ErrorArgs, t.RetryWith = "", "", "", nil, nil
+		t.TodoID, t.StartOpID, t.Error, t.ErrorCode, t.ErrorArgs, t.RetryWith = "", "", "", "", nil, nil
+		t.CoveredBy, t.Skipped = nil, false
 		t.HandoffID, t.HandoffOperationID, t.handoffLauncherSwitch = "", "", false
 		t.WorkspaceResolved, t.ReservedTodoID, t.WorkspaceInferred = nil, "", false
 		t.OwnerStarted = false // the hub's: only the owner's Start on the card sets it (startPlan)
@@ -165,6 +171,27 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		t.Model = strings.TrimSpace(t.Model)
 		t.Speed = strings.TrimSpace(t.Speed)
 		t.Permission = strings.TrimSpace(t.Permission)
+		if t.AgyMode != nil {
+			v := strings.TrimSpace(*t.AgyMode)
+			if !agentprompt.ValidAgyMode(v) {
+				return "", fmt.Errorf("task %d: agy_mode %q must be empty, %q, %q or %q", i+1, *t.AgyMode, agentprompt.AgyModeBoost, agentprompt.AgyModeGoal, agentprompt.AgyModeTeamwork)
+			}
+			if v != "" {
+				var extra []string
+				if scope == nil {
+					extra = append(extra, sessionID)
+				} else {
+					extra = append(extra, scope.task.Origin)
+					if scope.task.Supervision != nil {
+						extra = append(extra, scope.task.Supervision.Supervisor)
+					}
+				}
+				if origin, guest := s.taskOriginAndGuestFor(ctx, t, extra...); guest || origin == OriginInbox {
+					return "", fmt.Errorf("task %d: agy_mode is not allowed in %s conversations", i+1, agyRestrictionLabel(origin, guest))
+				}
+			}
+			t.AgyMode = &v
+		}
 		if t.Pool = strings.TrimSpace(t.Pool); t.Pool != "" {
 			if err := s.applyTaskPool(ctx, t); err != nil {
 				return "", fmt.Errorf("task %d: %w", i+1, err)
@@ -378,7 +405,16 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 				if providerSwitch {
 					if pred, ok := s.todoPredecessor(ctx, prevTodo); ok {
 						srcPerm := cmp.Or(pred.permission(), "default")
-						if asked == "" && (!t.Readonly || srcPerm == "plan") {
+						// A plan predecessor is always the read-only ceiling, even in prompt mode where
+						// normalizeReadonlyPermission already replaced an explicit input with default.
+						// A bypass predecessor keeps bypass only when no explicit mode was named and the
+						// target runs allow-all; every other read-only source stays narrowed.
+						inherit := asked == ""
+						if t.Readonly {
+							inherit = srcPerm == "plan" ||
+								requestedPermission == "" && srcPerm == "bypassPermissions" && fitOK && fit.allowAll()
+						}
+						if inherit {
 							t.Permission = srcPerm
 							cp := t.Permission
 							t.CallerPermission = &cp
@@ -643,6 +679,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	if !automatic {
 		showPlan(ctx, p)
 		s.broadcastEvent(ctx, assistantwire.TaskPlanEvent[*TaskPlan]{Type: assistantwire.TaskPlanChanged, Plan: s.planWithSpace(ctx, s.planWithSuggestion(ctx, p, s.lang(ctx)))})
+		s.scheduleOpenPlanSuspectedRefresh(p.Conversation)
 		var b strings.Builder
 		fmt.Fprintf(&b, "Plan %s needs the user's Start on its card; nothing has started through this call.\n", p.ID)
 		for _, t := range p.Tasks {
@@ -779,7 +816,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 // A supervisor can release a revised brief for the same work that was waiting for the owner or failed automatic
 // admission. Keep that plan's card and use the newly authorized prompt.
 func (s *Service) pendingPlanForRelease(ctx context.Context, release *TaskPlan) *TaskPlan {
-	if len(release.Tasks) != 1 || !canReusePendingCard(release.Tasks[0]) {
+	if len(release.Tasks) == 0 || slices.ContainsFunc(release.Tasks, func(t PlanTask) bool { return !canReusePendingCard(t) }) {
 		return nil
 	}
 	plans, err := s.automaticReleasePlans(ctx, release.Conversation)
@@ -788,8 +825,9 @@ func (s *Service) pendingPlanForRelease(ctx context.Context, release *TaskPlan) 
 	}
 	var pending *TaskPlan
 	for _, plan := range plans {
-		if len(plan.Tasks) != 1 || (plan.State != planOpen && !failedAutomaticRelease(plan)) ||
-			!samePendingWork(plan.Tasks[0], release.Tasks[0]) {
+		// A batch waiting for the owner's Start keeps its own controls.
+		singleOpen := plan.State == planOpen && len(plan.Tasks) == 1
+		if (!singleOpen && !failedAutomaticRelease(plan)) || !slices.EqualFunc(plan.Tasks, release.Tasks, samePendingWork) {
 			continue
 		}
 		if pending != nil {
@@ -801,7 +839,9 @@ func (s *Service) pendingPlanForRelease(ctx context.Context, release *TaskPlan) 
 }
 
 func failedAutomaticRelease(plan *TaskPlan) bool {
-	return plan.State == planStarted && len(plan.Tasks) == 1 && plan.Tasks[0].automaticStartFailed && plan.Tasks[0].TodoID == ""
+	return plan.State == planStarted && len(plan.Tasks) > 0 && !slices.ContainsFunc(plan.Tasks, func(t PlanTask) bool {
+		return !t.automaticStartFailed || t.TodoID != "" || t.Skipped || t.CoveredBy != nil
+	})
 }
 
 func canReusePendingCard(t PlanTask) bool {
@@ -837,6 +877,7 @@ func samePendingWork(pending, release PlanTask) bool {
 		pending.Supervisor == release.Supervisor && pending.Role == release.Role && pending.PartOf == release.PartOf &&
 		pending.Launcher == release.Launcher && pending.Model == release.Model && pending.Tier == release.Tier &&
 		pending.Effort == release.Effort && pending.Speed == release.Speed && reflect.DeepEqual(pending.Ultracode, release.Ultracode) &&
+		reflect.DeepEqual(pending.AgyMode, release.AgyMode) &&
 		slices.Equal(pending.After, release.After) && reflect.DeepEqual(pending.BlockedByPR, release.BlockedByPR) &&
 		reflect.DeepEqual(pending.Workspace, release.Workspace)
 }
@@ -921,17 +962,67 @@ func applyPlanEdit(t *PlanTask, e PlanTask) {
 	if e.Ultracode != nil {
 		t.Ultracode = e.Ultracode
 	}
+	if e.AgyMode != nil {
+		t.AgyMode = copyString(e.AgyMode)
+	}
+}
+
+func agyRestrictionLabel(origin string, guest bool) string {
+	if guest {
+		return "guest"
+	}
+	if origin == OriginInbox {
+		return "origin:inbox"
+	}
+	return "restricted"
 }
 
 func (s *Service) writePlanStartErr(w http.ResponseWriter, r *http.Request, err error) {
+	var multi *planOverlapConflictsError
+	if errors.As(err, &multi) && len(multi.conflicts) > 0 {
+		first := multi.conflicts[0]
+		title := strings.TrimSpace(first.todoTitle)
+		var msg error
+		if len(multi.conflicts) > 1 {
+			msg = i18n.Err("assistant-tasks.plan_start_overlap_multi", i18n.Args{"count": len(multi.conflicts)})
+		} else if title != "" {
+			msg = i18n.Err("assistant-tasks.plan_start_overlap_suspected", i18n.Args{"title": title})
+		} else {
+			msg = i18n.Err("assistant-tasks.plan_start_overlap_suspected_untitled")
+		}
+		body := apierr.LocalizedBody(http.StatusConflict, "plan_overlap", msg, s.requestLang(r))
+		body["retryable"] = false
+		if first.todo != "" {
+			id := string(first.todo)
+			body["todo_id"] = id
+			if first.todoURL != "" {
+				body["todo_url"] = first.todoURL
+			} else if u := todoLink(s.webBase(r.Context()), id); u != "" {
+				body["todo_url"] = u
+			} else if path := deeplink.Todo(id); path != "" {
+				body["todo_url"] = path
+			}
+		}
+		if title != "" {
+			body["todo_title"] = title
+		}
+		if conflicts := s.planConflictsToOverlaps(r.Context(), multi.conflicts); len(conflicts) > 0 {
+			body["conflicts"] = conflicts
+		}
+		if multi.plan != nil {
+			body["plan"] = multi.plan
+		}
+		apierr.WriteBody(w, http.StatusConflict, body)
+		return
+	}
 	var overlap dispatchOverlap
 	if errors.As(err, &overlap) {
 		title := strings.TrimSpace(overlap.todoTitle)
 		var msg error
 		if title != "" {
-			msg = i18n.Err("assistant-tasks.plan_start_overlap", i18n.Args{"title": title})
+			msg = i18n.Err("assistant-tasks.plan_start_overlap_suspected", i18n.Args{"title": title})
 		} else {
-			msg = i18n.Err("assistant-tasks.plan_start_overlap_untitled")
+			msg = i18n.Err("assistant-tasks.plan_start_overlap_suspected_untitled")
 		}
 		body := apierr.LocalizedBody(http.StatusConflict, "plan_overlap", msg, s.requestLang(r))
 		body["retryable"] = false

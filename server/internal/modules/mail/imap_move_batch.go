@@ -537,7 +537,7 @@ func (s *Service) moveMessagesChecked(ctx context.Context, accountID string, req
 			done <- chunkOutcome{mapping: mapping, err: err}
 		}()
 		var (
-			mapping copyUIDMapping
+			mapping  copyUIDMapping
 			chunkErr error
 			timed    bool
 		)

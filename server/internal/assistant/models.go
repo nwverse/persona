@@ -92,6 +92,7 @@ type ModelPurpose struct {
 	EffectivePermission  *ResolvedPermission `json:"effective_permission,omitempty"`
 	Revision             int64               `json:"revision"`
 	InheritedFrom        string              `json:"inherited_from,omitempty"`
+	APIWarning           string              `json:"api_warning,omitempty"`
 	Status               string              `json:"status,omitempty"`
 	ProviderIncompatible bool                `json:"provider_incompatible,omitempty"`
 	Limit                *ai.Pause           `json:"limit,omitempty"` // the connection is held: quota used up or busy (ai/limit.go)
@@ -162,6 +163,9 @@ var modelPurposes = []ModelPurpose{
 	// Sorting a quick capture into a track and tagging it, in one call (capture_sort.go, #13502): Sorting's model
 	// until it is given its own.
 	{ID: purposeCaptureSort, Group: "group_triage", Kind: "api", Parent: "inbox.triage"},
+	// Judging which conversation turns set direction or reach a conclusion for timeline highlights
+	// (timeline_importance.go, #18813): short calls with no tools, always on Sorting's model.
+	{ID: purposeTimelineImportance, Group: "group_triage", Kind: "api", Parent: "inbox.triage"},
 	{ID: "inbox.draft", Group: "group_processing", Kind: "api", Parent: "kb"},
 	{ID: "kb.compress", Group: "group_processing", Kind: "api", Parent: "kb"},
 	{ID: "kb.project", Group: "group_processing", Kind: "api", Parent: "kb"},

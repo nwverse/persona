@@ -107,7 +107,10 @@ async function fetchFresh(env) {
     headers: { accept: "application/json", "user-agent": "persona-site" },
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
-  if (!r.ok) throw new Error(`catalog: HTTP ${r.status}`);
+  if (!r.ok) {
+    await r.body?.cancel?.().catch(() => {});
+    throw new Error(`catalog: HTTP ${r.status}`);
+  }
   return { ...slim(await r.json()), fetched_at: new Date().toISOString() };
 }
 
@@ -153,6 +156,39 @@ export async function serveCatalog(request, env, ctx) {
   return request.method === "HEAD" ? new Response(null, { headers: r.headers }) : r;
 }
 
+async function readBounded(stream, maxBytes) {
+  if (!stream) return new Uint8Array(0);
+  const reader = stream.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = value instanceof Uint8Array
+        ? value
+        : ArrayBuffer.isView(value)
+          ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+          : new Uint8Array(value);
+      total += chunk.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(chunk);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
 export async function serveIcon(request, env, ctx, id) {
   const refused = onlyRead(request);
   if (refused) return refused;
@@ -181,11 +217,11 @@ export async function serveIcon(request, env, ctx, id) {
   }
   let body;
   try {
-    body = await upstream.arrayBuffer();
+    body = await readBounded(upstream.body, ICON_MAX_BYTES);
   } catch {
     return new Response("icon unavailable", { status: 502 });
   }
-  if (body.byteLength > ICON_MAX_BYTES) return new Response("icon too large", { status: 502 });
+  if (body === null) return new Response("icon too large", { status: 502 });
   const headers = {
     "content-type": type,
     "cache-control": "public, max-age=86400",

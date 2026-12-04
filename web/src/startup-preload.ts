@@ -909,7 +909,11 @@ export function firstScreenOverBudget(bytes: [string, number][], budget = FIRST_
 // And +124 B in the core-only build (#18508): zero idle-tier source changes (normal build sends 46,186 B <= 46,206 B),
 // while PERSONA_WEB_MODULES=none splits modules-standalone's shared imports across idle chunks, measuring 46,330 B;
 // 31 B of room on top of the measured 46,330 B.
-export const IDLE_TIER_BUDGET = 46_361;
+// And +54 B normal / +204 B core-only chunk-hash gzip drift (#20483): zero idle-tier source changes (overlap UI and
+// copy live strictly in intent-loaded AssistantPlanCard/PlanEdit and lazy assistant-tasks locales), while lazy chunk
+// updates shifted shared chunk hashes imported by idle chunks, measuring 46,415 B (normal) and 46,565 B (core-only);
+// 31 B of room on top of the measured 46,565 B.
+export const IDLE_TIER_BUDGET = 46_596;
 
 const gzip = promisify(gzipCompress);
 

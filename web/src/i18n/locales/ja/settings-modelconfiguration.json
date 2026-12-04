@@ -119,8 +119,18 @@
   "supervise_description": "Persona が任せたタスクをフォローして検収し、メインチャットがいつでも返信できるようにします。メインチャットより安価なモデルや高性能なモデルも選べます。",
   "agents": "Agents",
   "usage_other": "過去 7 日間：{calls} 回の呼び出し · {tokens} トークン",
-  "usage_failures_other": "{failures} 回失敗",
   "usage_detail": "過去 7 日間（UTC）：入力 {input}、出力 {output}、キャッシュ書き込み {cache_write}、キャッシュ読み取り {cache_read} トークン、失敗 {failures} 回。表示しているトークンは入力 + 出力 + キャッシュ書き込みで、キャッシュ読み取りは含みません。",
+  "usage_failure_rate": "失敗率 {rate}（{failures} 回）",
+  "usage_recent_clean_other": "直近 {calls} 回は成功",
+  "recent_failures": "直近 {calls} 回中 {failures} 回失敗",
+  "last_failure": "直近の失敗",
+  "failure_timeout": "呼び出しが時間切れになりました。",
+  "failure_truncated": "応答が途中で切れたか空でした。思考で出力枠を使い切った可能性があります。",
+  "failure_rate_limit": "リクエストが多すぎるか、モデルが過負荷でした。",
+  "failure_auth": "キーまたはその権限が拒否されました。",
+  "failure_upstream": "プロバイダーのサーバーエラー、または接続が切れました。",
+  "failure_other": "API がエラーを返しました。",
+  "failure_effort_hint": "最高の思考レベルで動いています。レベルを下げると応答が早くなり、回答に使える出力も増えます。",
   "origin": "解決元",
   "jump_purpose": "元の設定を開く",
   "jump_agent": "{agent} 設定を開く",
@@ -171,5 +181,6 @@
   "orchestrator_err_recursive": "Planner と Executor に Orchestrator モデルは指定できません。",
   "orchestrator_err_model_id": "無効なモデル ID です。",
   "search_effort_words": "思考強度 推論の深さ",
-  "inherited_provider_incompatible": "Agents から引き継ぐ {provider} はこの用途で使えません。保存すると個別設定を解除して Agents に従います。実行するにはここで別のランチャーを選んでください。"
+  "inherited_provider_incompatible": "Agents から引き継ぐ {provider} はこの用途で使えません。保存すると個別設定を解除して Agents に従います。実行するにはここで別のランチャーを選んでください。",
+  "claude_api_preview_unavailable": "API のリスク確認が利用できません。この接続が Claude サブスクリプションの認証情報を直接または中継経由で使う場合、上流アカウントが制限・停止される可能性があります。中継サービスの API キーは公式 API の利用を保証しません。公式 API キーか、お住まいの地域で利用できるサービスを選んでください。"
 }

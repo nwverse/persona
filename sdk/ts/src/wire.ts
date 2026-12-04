@@ -409,6 +409,7 @@ export interface Contributes {
   api?: APIItem[];
   assistant?: AssistantItem[];
   mcp_servers?: MCPServerItem[];
+  mcp_tools?: MCPToolItem[];
   ui?: UIItem[];
   track_kinds?: TrackKindItem[];
   agent_sources?: AgentSourceItem[];
@@ -423,6 +424,7 @@ export interface Contributes {
   agent_filters?: AgentFilterItem[];
   tunnels?: TunnelItem[];
   routine_facts?: RoutineFactsItem[];
+  inbox_scopes?: InboxScopeItem[];
   error_reports?: ErrorReportsItem[];
   auth_relay?: AuthRelayItem[];
   secret_providers?: SecretProviderItem[];
@@ -432,6 +434,7 @@ export interface Contributes {
   disk_offload?: DiskOffloadItem[];
   web_shells?: WebShellItem[];
   cloud_hosts?: CloudHostItem[];
+  code_intelligence?: CodeIntelligenceItem[];
   messaging?: MessagingItem[];
   /** Extra keys are opaque JSON; declared properties keep their own types. */
   [key: string]: unknown;
@@ -456,6 +459,13 @@ export interface SkillItem {
    * (bin/<name>.exe on Windows). At most 2; not with source data. Hubs before them refuse the manifest.
    */
   programs?: Record<string, Record<string, string>>;
+  /**
+   * The Agents Persona starts on every computer get the skill too, in their plugin beside the built-in skills (docs
+   * "Skills for Agents on every computer", #16265); without it, only the assistant does. Part of what the owner
+   * agrees to. Takes effect only for a package from the official market or one under extension dev. Not with source
+   * data. Hubs before it refuse the manifest.
+   */
+  agents?: boolean;
 }
 
 /**
@@ -727,6 +737,58 @@ export interface TextLookupItem {
 }
 
 /**
+ * Identifies one code_intelligence provider within its extension.
+ */
+export type CodeIntelligenceContributionID = string & { readonly __brand: "CodeIntelligenceContributionID" };
+/** A CodeIntelligenceContributionID from its raw string. */
+export function codeIntelligenceContributionID(raw: string): CodeIntelligenceContributionID {
+  return raw as CodeIntelligenceContributionID;
+}
+
+/**
+ * A question a code_intelligence provider answers about a file the built-in file viewer shows: definition,
+ * implementation, references, hover, symbols (the file's outline). workspace_symbols and call_hierarchy are reserved:
+ * a manifest may name them, the manager does not ask for them yet.
+ */
+export type CodeIntelCapability = "definition" | "implementation" | "references" | "hover" | "symbols" | "workspace_symbols" | "call_hierarchy";
+export const CODE_INTEL_CAPABILITIES: readonly CodeIntelCapability[] = ["definition", "implementation", "references", "hover", "symbols", "workspace_symbols", "call_hierarchy"];
+
+/** A CodeIntelCapability this app does not know, kept as it came. */
+export interface UnknownCodeIntelCapability {
+  unknown: string;
+}
+
+/** A raw CodeIntelCapability: one this app knows, or UnknownCodeIntelCapability with the raw value. */
+export function parseCodeIntelCapability(raw: string): CodeIntelCapability | UnknownCodeIntelCapability {
+  const known = CODE_INTEL_CAPABILITIES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCodeIntelCapability = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A provider of code intelligence for the built-in file viewer (docs/extensions/extensions.md "Code intelligence for
+ * the file viewer"): where a name is defined or implemented, where it is used, what it is, and a file's outline, on a
+ * computer's files. The manager asks the program (code_intel.status, code_intel.definition,
+ * code_intel.implementation, code_intel.references, code_intel.hover, code_intel.symbols;
+ * code_intelligence.schema.json). Needs the program to speak the protocol.
+ */
+export interface CodeIntelligenceItem {
+  id: CodeIntelligenceContributionID;
+  /** What the provider is called, in a few words. */
+  name?: string;
+  /** The questions it answers, each once. */
+  capabilities: CodeIntelCapability[];
+  /**
+   * The language ids it knows (go, typescript, python, rust…), as the Language Server Protocol names them. Omitted
+   * says nothing.
+   */
+  languages?: string[];
+}
+
+/**
  * A provider that moves items from a computer to storage elsewhere, lists what it already holds and brings items back
  * (docs/server/machine-usage-map.md "Extension point disk_offload"): the disk usage map draws its inventory beside
  * the computer's disk and offers Offload; the manager asks the program (offload.inventory, offload.run, offload.job,
@@ -863,6 +925,24 @@ export interface RoutineFactsItem {
 }
 
 /**
+ * Identifies one Inbox scope provider within its extension.
+ */
+export type InboxScopeContributionID = string & { readonly __brand: "InboxScopeContributionID" };
+/** A InboxScopeContributionID from its raw string. */
+export function inboxScopeContributionID(raw: string): InboxScopeContributionID {
+  return raw as InboxScopeContributionID;
+}
+
+/**
+ * A provider of Inbox scopes (inbox_scope.list, inbox_scope.channels): named sets of connector channels the user can
+ * narrow the Inbox to. Requires an RPC runtime.
+ */
+export interface InboxScopeItem {
+  id: InboxScopeContributionID;
+  name: string;
+}
+
+/**
  * It is given the error and crash reports of the hub and the user's devices (error_reports.deliver): needs the
  * program to speak the protocol, on_startup and permissions.error_reports.
  */
@@ -912,6 +992,20 @@ export interface AgentFilterItem {
 }
 
 /**
+ * One write action's policy (docs/extensions/connectors.md "Write policies").
+ */
+export interface ConnectorWritePolicy {
+  /** The exact action name, the connector's id and _ first. */
+  action: string;
+  /** What it does can be undone afterwards. */
+  reversible?: boolean;
+  /** The top-level string argument naming the resource it writes to. */
+  resource_arg?: string;
+  /** Its only effect is this hub-guarded ledger (needs reversible and resource_arg). */
+  ledger?: string;
+}
+
+/**
  * The connector protocol's manifest (docs/protocol/connector-protocol.md).
  */
 export interface ConnectorItem {
@@ -922,6 +1016,16 @@ export interface ConnectorItem {
   agent_tools?: string[];
   unlisted?: string[];
   confirm_always?: string[];
+  /**
+   * Promises about some write actions (docs/extensions/connectors.md "Write policies"): each exact action at most
+   * once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the
+   * same resource in one conversation for a short while; resource_arg: the top-level string argument naming that
+   * resource; ledger "rulebook": its only effect is the managed rulebook named by resource_arg, written through
+   * assistant.entries.write / withdraw, which the hub authorizes itself, so it runs without a card for a conversation
+   * among the rulebook's writers. A connector_gate rule, confirm_always and the hub's own checks still win, and an
+   * action whose name sends, pays, deletes or touches credentials is refused.
+   */
+  write_policies?: ConnectorWritePolicy[];
   poll_seconds?: number;
   kinds?: string[];
   kind_descriptions?: Record<string, string>;
@@ -1118,6 +1222,47 @@ export interface MCPServerItem {
   allow?: string[];
   /** Tools never callable. Any other tool goes by the conversation's permission mode. */
   deny?: string[];
+}
+
+/**
+ * The tool's name, starting with the extension id without '-' and then '_' (example-notes: examplenotes_find); a
+ * letter first, a-z0-9_ only, at most 64 characters.
+ */
+export type MCPToolName = string & { readonly __brand: "MCPToolName" };
+/** A MCPToolName from its raw string. */
+export function mCPToolName(raw: string): MCPToolName {
+  return raw as MCPToolName;
+}
+
+/**
+ * What an assistant tool does: read only reads; write acts on the user's behalf (sends, changes, deletes).
+ */
+export type MCPToolAccess = "read" | "write" | (string & {});
+export const MCPTOOL_ACCESSES = ["read", "write"] as const;
+
+/**
+ * The tool's parameters as a JSON Schema object (type object), at most 16 KB, with no enum the stricter model APIs
+ * refuse. Opaque JSON: A JSON Schema shown to the model; the hub checks its shape at install and never reads its
+ * values.
+ */
+export type MCPToolInputSchema = unknown;
+
+/**
+ * A tool the extension gives the assistant, declared in the manifest so the hub reads and checks it at install
+ * (docs/extensions/extensions.md "Assistant tools (`mcp_tools`, #13401)"). Its id is the tool's name; the program
+ * speaks the protocol. Serving the tools comes in later #13401 PRs.
+ */
+export interface MCPToolItem {
+  id: MCPToolName;
+  /** What the tool does, for the model; translated in l10n's mcp_tools.<name>.description. */
+  description: string;
+  input_schema: MCPToolInputSchema;
+  access: MCPToolAccess;
+  /**
+   * The coding Agents Persona starts get the tool too; honoured only for a package from the official marketplace or
+   * one under extension dev. Without it only the assistant's conversations get it.
+   */
+  agents?: boolean;
 }
 
 /**
@@ -1920,8 +2065,9 @@ export interface TextLookupSavedResult {
 
 /**
  * What a secret value is resolved for: kind extension (an extension's secret, id its id), launcher (a launcher's or
- * model provider's key, id its name, machine the computer it goes to) or agent_run (handed to one Agent run after the
- * user approved it on the phone, id the variable's name, machine and session the Agent's).
+ * model provider's key, id its name, machine the computer it goes to), agent_run (handed to one Agent run after the
+ * user approved it on the phone, id the variable's name, machine and session the Agent's) or fill (filled into a page
+ * in the browser after the user approved it on the phone, id the site's host, machine the computer).
  */
 export interface SecretPurpose {
   kind: string;
@@ -1939,11 +2085,42 @@ export interface SecretsDescribeParams {
 }
 
 /**
- * What secrets.describe answers: words for people (the item and field), never a value.
+ * What secrets.describe answers: words for people (the item and field), never a value. A provider whose items keep
+ * websites says them too, with the field's kind: a fill in the browser goes only to a page on one of the item's
+ * websites, and only into a field that fits its kind.
  */
 export interface SecretsDescribeResult {
   title: string;
   detail?: string;
+  /**
+   * The item's websites, scheme, host and path only (never a user name, password, query or fragment); none for an
+   * item without any.
+   */
+  websites?: string[];
+  kind?: SecretFieldKind;
+}
+
+/**
+ * A referenced field's kind, which fields a browser fill may put its value into: concealed (a password: a password
+ * field only), otp (a one-time password's secret: the current code goes in, never the secret) or text (anything
+ * else).
+ */
+export type SecretFieldKind = "concealed" | "otp" | "text";
+export const SECRET_FIELD_KINDS: readonly SecretFieldKind[] = ["concealed", "otp", "text"];
+
+/** A SecretFieldKind this app does not know, kept as it came. */
+export interface UnknownSecretFieldKind {
+  unknown: string;
+}
+
+/** A raw SecretFieldKind: one this app knows, or UnknownSecretFieldKind with the raw value. */
+export function parseSecretFieldKind(raw: string): SecretFieldKind | UnknownSecretFieldKind {
+  const known = SECRET_FIELD_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownSecretFieldKind = { unknown: raw };
+  return unknown;
 }
 
 /**
@@ -4497,6 +4674,16 @@ export interface ConnectorManifest {
   agent_tools?: string[];
   unlisted?: string[];
   confirm_always?: string[];
+  /**
+   * Promises about some write actions (docs/extensions/connectors.md "Write policies"): each exact action at most
+   * once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the
+   * same resource in one conversation for a short while; resource_arg: the top-level string argument naming that
+   * resource; ledger "rulebook": its only effect is the managed rulebook named by resource_arg, written through
+   * assistant.entries.write / withdraw, which the hub authorizes itself, so it runs without a card for a conversation
+   * among the rulebook's writers. A connector_gate rule, confirm_always and the hub's own checks still win, and an
+   * action whose name sends, pays, deletes or touches credentials is refused.
+   */
+  write_policies?: ConnectorWritePolicy[];
   poll_seconds?: number;
   kinds?: string[];
   archive_sources?: string[];
@@ -4535,6 +4722,101 @@ export interface ConnectorStatus {
   missing_scopes?: string[];
   last_sync?: string;
   last_event?: string;
+  /** Latest observations of individual synchronization stages. */
+  sync_health?: SyncHealth[];
+}
+
+/**
+ * Synchronization outcome for one stage.
+ */
+export type SyncState = "healthy" | "partial_failure" | "reconnect" | "disabled" | "degraded";
+export const SYNC_STATES: readonly SyncState[] = ["healthy", "partial_failure", "reconnect", "disabled", "degraded"];
+
+/** A SyncState this app does not know, kept as it came. */
+export interface UnknownSyncState {
+  unknown: string;
+}
+
+/** A raw SyncState: one this app knows, or UnknownSyncState with the raw value. */
+export function parseSyncState(raw: string): SyncState | UnknownSyncState {
+  const known = SYNC_STATES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownSyncState = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Independently observed stage of a source's synchronization.
+ */
+export type SyncStage = "inbox_accounts" | "inbox_account" | "inbox_folders" | "inbox_summaries" | "inbox_body" | "archive_accounts" | "archive_account" | "archive_folders" | "archive_summaries" | "archive_gap" | "archive_body" | "full" | "incremental" | "subscription";
+export const SYNC_STAGES: readonly SyncStage[] = ["inbox_accounts", "inbox_account", "inbox_folders", "inbox_summaries", "inbox_body", "archive_accounts", "archive_account", "archive_folders", "archive_summaries", "archive_gap", "archive_body", "full", "incremental", "subscription"];
+
+/** A SyncStage this app does not know, kept as it came. */
+export interface UnknownSyncStage {
+  unknown: string;
+}
+
+/** A raw SyncStage: one this app knows, or UnknownSyncStage with the raw value. */
+export function parseSyncStage(raw: string): SyncStage | UnknownSyncStage {
+  const known = SYNC_STAGES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownSyncStage = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Redacted reason for a synchronization outcome.
+ */
+export type SyncReadCode = "failed" | "timeout" | "rate_limited" | "login_refused" | "body_unavailable";
+export const SYNC_READ_CODES: readonly SyncReadCode[] = ["failed", "timeout", "rate_limited", "login_refused", "body_unavailable"];
+
+/** A SyncReadCode this app does not know, kept as it came. */
+export interface UnknownSyncReadCode {
+  unknown: string;
+}
+
+/** A raw SyncReadCode: one this app knows, or UnknownSyncReadCode with the raw value. */
+export function parseSyncReadCode(raw: string): SyncReadCode | UnknownSyncReadCode {
+  const known = SYNC_READ_CODES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownSyncReadCode = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Opaque account or binding identifier. It carries neither a display name nor an address.
+ */
+export type SyncSubject = string & { readonly __brand: "SyncSubject" };
+/** A SyncSubject from its raw string. */
+export function syncSubject(raw: string): SyncSubject {
+  return raw as SyncSubject;
+}
+
+/**
+ * Latest synchronization outcome for one stage of a source or one of its accounts or bindings.
+ */
+export interface SyncHealth {
+  subject?: SyncSubject;
+  stage: SyncStage;
+  state: SyncState;
+  code?: SyncReadCode;
+  last_attempt_at?: string;
+  last_success_at?: string;
+  failure_since?: string;
+  /** Consecutive blocking failures. A source can cap the count at its threshold. */
+  failures?: number;
+  /** The stage has an active sustained outage or needs reconnection. */
+  sustained?: boolean;
+  /** Latest P0 notification, if any. */
+  last_p0_at?: string;
+  /** Latest P1 notification, if any. */
+  last_p1_at?: string;
 }
 
 /**
@@ -4933,6 +5215,10 @@ export interface ConnectorOutboundPrepareResult {
    * re-probe peer connectors in a second prepare phase.
    */
   canonical_target?: string;
+  /**
+   * Optional concise single-line preview of the replied-to message when reply_to was verified in this conversation.
+   */
+  reply_preview?: string;
 }
 
 /**
@@ -5137,6 +5423,7 @@ export interface ConnectorInboxThing {
   label?: string;
   title?: string;
   sender?: string;
+  preview_media?: ConnectorThreadMedia[];
   preview?: string;
   /** The thread as text, for triage, drafting and the AI twin. */
   context?: string;
@@ -5178,6 +5465,52 @@ export interface ConnectorInboxThing {
   meta?: unknown;
   parent?: ConnectorThingParent;
   owner_promise?: ConnectorOwnerPromise;
+  owner_response?: ConnectorOwnerResponse;
+  channel?: ConnectorThingChannel;
+}
+
+/**
+ * A connector's own id of one of its conversations: stable for it, compared only with ids of the same connector.
+ */
+export type ConnectorChannelID = string & { readonly __brand: "ConnectorChannelID" };
+/** A ConnectorChannelID from its raw string. */
+export function connectorChannelID(raw: string): ConnectorChannelID {
+  return raw as ConnectorChannelID;
+}
+
+/**
+ * What a channel is. A kind the hub does not know is kept as other.
+ */
+export type ConnectorChannelKind = "direct" | "group" | "topic" | "mail" | "webhook" | "schedule" | "repo" | "doc" | "other";
+export const CONNECTOR_CHANNEL_KINDS: readonly ConnectorChannelKind[] = ["direct", "group", "topic", "mail", "webhook", "schedule", "repo", "doc", "other"];
+
+/** A ConnectorChannelKind this app does not know, kept as it came. */
+export interface UnknownConnectorChannelKind {
+  unknown: string;
+}
+
+/** A raw ConnectorChannelKind: one this app knows, or UnknownConnectorChannelKind with the raw value. */
+export function parseConnectorChannelKind(raw: string): ConnectorChannelKind | UnknownConnectorChannelKind {
+  const known = CONNECTOR_CHANNEL_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownConnectorChannelKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * The conversation of the connector a thing came from (a chat, a mailbox, a webhook), when one connector fronts
+ * several. The item keeps and lists it: the apps may group by it and an Inbox scope names it by id (docs "Channels
+ * and scopes"). One that does not hold (an id past 128 bytes, a name past 80 characters) is left out; the thing is
+ * still taken.
+ */
+export interface ConnectorThingChannel {
+  /** Stable for the conversation within this connector. */
+  id: ConnectorChannelID;
+  kind: ConnectorChannelKind;
+  /** What people read; the apps show the id without one. */
+  name?: string;
 }
 
 /**
@@ -5200,6 +5533,50 @@ export interface ConnectorOwnerPromise {
    * thing's context), whether it is one.
    */
   model?: boolean;
+}
+
+/**
+ * What the owner did in the source after the thread's newest incoming messages, as evidence (docs/assistant/inbox.md
+ * "Handled elsewhere"): a reply (with done replied) or a reaction (on an ordinary thing, no done). The hub asks the
+ * Inbox triage model what it means for an open Needs you item instead of filing it on the report; a hub that does not
+ * know the field ignores it.
+ */
+export interface ConnectorOwnerResponse {
+  kind: ConnectorOwnerResponseKind;
+  /** The owner's reply text, for a reply; the hub keeps the first 1000 characters. */
+  text?: string;
+  /** The reaction type, for a reaction (for example OK). */
+  reaction?: string;
+  /** The message the reply answers or the reaction is on, when known. */
+  on?: string;
+  /** When the owner responded, when known. */
+  at?: string;
+  /**
+   * A stable mark of this response: the hub records it once it files the item, so moving the item back is never
+   * undone by the same response.
+   */
+  position: string;
+}
+
+/**
+ * What the owner did: reply (wrote in the thread) or reaction (reacted to a message).
+ */
+export type ConnectorOwnerResponseKind = "reply" | "reaction";
+export const CONNECTOR_OWNER_RESPONSE_KINDS: readonly ConnectorOwnerResponseKind[] = ["reply", "reaction"];
+
+/** A ConnectorOwnerResponseKind this app does not know, kept as it came. */
+export interface UnknownConnectorOwnerResponseKind {
+  unknown: string;
+}
+
+/** A raw ConnectorOwnerResponseKind: one this app knows, or UnknownConnectorOwnerResponseKind with the raw value. */
+export function parseConnectorOwnerResponseKind(raw: string): ConnectorOwnerResponseKind | UnknownConnectorOwnerResponseKind {
+  const known = CONNECTOR_OWNER_RESPONSE_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownConnectorOwnerResponseKind = { unknown: raw };
+  return unknown;
 }
 
 /**
@@ -6094,11 +6471,11 @@ export interface ChannelMessage {
   chat?: string;
   /** The topic or thread within chat, when the request came from one. */
   topic?: string;
-  /** Opaque chat or group identifier for conversation routing when integrations_v2 is enabled. */
+  /** Opaque chat or group identifier for conversation routing. */
   chat_id?: string;
   /** Kind of chat the message came from (direct, group, or topic), when known. */
   chat_kind?: ChannelChatKind;
-  /** Opaque topic or thread identifier within chat_id for conversation routing when integrations_v2 is enabled. */
+  /** Opaque topic or thread identifier within chat_id for conversation routing. */
   topic_id?: string;
   /**
    * Context the extension gathered for this request, such as nearby chat history. It is data, not owner-authored
@@ -6808,6 +7185,11 @@ export interface KBUpdateParams {
    * breaking a rule is invalid_params and nothing is written.
    */
   profile?: KBPersonProfile;
+  /**
+   * Chats and people only: concise, bounded note on how the owner communicates with this contact or conversation; an
+   * empty string clears it.
+   */
+  communication_style?: string;
   /** Kept as the provenance of the fields this write holds. */
   evidence?: KBEvidence[];
   /** Fields this extension holds, handed back to the built-in pipeline; unlocking pinned clears it. */
@@ -7135,6 +7517,31 @@ export interface TodoEventExternalRun {
   summary?: string;
   url?: string;
   updated_at: string;
+}
+
+/**
+ * The rows in each section of the To-dos list, every section named, 0 when empty.
+ */
+export interface TodoListSectionCounts {
+  needs_you: number;
+  can_wait: number;
+  working: number;
+  waiting: number;
+  todo: number;
+  just_finished: number;
+  someday: number;
+  done: number;
+}
+
+/**
+ * The numbers of the To-dos list that GET /api/v1/todos answers with (counts): open to-dos except Someday, those that
+ * need the owner, those in progress (Working and Waiting), and the rows per section.
+ */
+export interface TodoListCounts {
+  open: number;
+  needs_you: number;
+  in_progress: number;
+  sections: TodoListSectionCounts;
 }
 
 /**
@@ -7718,6 +8125,11 @@ export interface AssistantEntriesParams {
   status?: string;
   scope?: AssistantEntryScopeFilter;
   tag?: string;
+  /**
+   * Optional project name for extension memory recall filtering and boosting in decisions_query; ignored by
+   * ledger-only listing.
+   */
+  project?: string;
   type?: string;
 }
 
@@ -7773,11 +8185,50 @@ export interface AssistantRulebookWriters {
 }
 
 /**
+ * An entry of the assistant's unified ledger, as assistant.entries.list and assistant.entries.write name it.
+ */
+export type AssistantLedgerEntryID = string & { readonly __brand: "AssistantLedgerEntryID" };
+/** A AssistantLedgerEntryID from its raw string. */
+export function assistantLedgerEntryID(raw: string): AssistantLedgerEntryID {
+  return raw as AssistantLedgerEntryID;
+}
+
+/**
+ * The machine id of a computer a managed rulebook names.
+ */
+export type AssistantRulebookComputerID = string & { readonly __brand: "AssistantRulebookComputerID" };
+/** A AssistantRulebookComputerID from its raw string. */
+export function assistantRulebookComputerID(raw: string): AssistantRulebookComputerID {
+  return raw as AssistantRulebookComputerID;
+}
+
+/**
+ * What assistant.entries.withdraw makes of an active rule: superseded retires it, wrong marks it wrong.
+ */
+export type AssistantEntryWithdrawStatus = "superseded" | "wrong";
+export const ASSISTANT_ENTRY_WITHDRAW_STATUSES: readonly AssistantEntryWithdrawStatus[] = ["superseded", "wrong"];
+
+/** A AssistantEntryWithdrawStatus this app does not know, kept as it came. */
+export interface UnknownAssistantEntryWithdrawStatus {
+  unknown: string;
+}
+
+/** A raw AssistantEntryWithdrawStatus: one this app knows, or UnknownAssistantEntryWithdrawStatus with the raw value. */
+export function parseAssistantEntryWithdrawStatus(raw: string): AssistantEntryWithdrawStatus | UnknownAssistantEntryWithdrawStatus {
+  const known = ASSISTANT_ENTRY_WITHDRAW_STATUSES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownAssistantEntryWithdrawStatus = { unknown: raw };
+  return unknown;
+}
+
+/**
  * An optional read-only copy on one computer, named by slug only (never a path).
  */
 export interface AssistantRulebookMaterialize {
   enabled?: boolean;
-  machine_id?: string;
+  machine_id?: AssistantRulebookComputerID;
   target_slug?: string;
 }
 
@@ -7818,16 +8269,16 @@ export interface AssistantEntriesWriteParams {
   entry: AssistantLedgerEntry;
   owner_ui_token?: string;
   caller_session?: string;
-  replace_ids?: string[];
-  expected_head_id?: string;
+  replace_ids?: AssistantLedgerEntryID[];
+  expected_head_id?: AssistantLedgerEntryID;
   idempotency_key?: string;
 }
 
 export interface AssistantEntriesWriteResult {
   entry: AssistantLedgerEntry;
-  id: string;
-  head_id: string;
-  replaced_ids?: string[];
+  id: AssistantLedgerEntryID;
+  head_id: AssistantLedgerEntryID;
+  replaced_ids?: AssistantLedgerEntryID[];
   deduplicated?: boolean;
 }
 
@@ -7836,19 +8287,19 @@ export interface AssistantEntriesWriteResult {
  * registered rulebook, with a reason.
  */
 export interface AssistantEntriesWithdrawParams {
-  id: string;
-  status: string;
+  id: AssistantLedgerEntryID;
+  status: AssistantEntryWithdrawStatus;
   reason: string;
   owner_ui_token?: string;
   caller_session?: string;
-  expected_head_id?: string;
+  expected_head_id?: AssistantLedgerEntryID;
   idempotency_key?: string;
 }
 
 export interface AssistantEntriesWithdrawResult {
   entry: AssistantLedgerEntry;
-  id: string;
-  head_id: string;
+  id: AssistantLedgerEntryID;
+  head_id: AssistantLedgerEntryID;
 }
 
 export interface AssistantEntriesChangedEvent {
@@ -9782,6 +10233,286 @@ export interface CloudError {
   machine_id?: CloudMachineID;
 }
 
+/**
+ * A computer's id at the hub.
+ */
+export type CodeIntelMachineID = string & { readonly __brand: "CodeIntelMachineID" };
+/** A CodeIntelMachineID from its raw string. */
+export function codeIntelMachineID(raw: string): CodeIntelMachineID {
+  return raw as CodeIntelMachineID;
+}
+
+/**
+ * What a symbol is, in the provider's own word (function, method, struct, class, interface, variable, constant,
+ * field…): a label to show and pick an icon by, not a closed set. Free text, not a closed set.
+ */
+export type CodeIntelSymbolKind = string;
+
+/**
+ * Whether a language's server is there on the computer: ok, missing (its program is not installed: binary names it)
+ * or disabled (the user switched it off).
+ */
+export type CodeIntelLanguageStatus = "ok" | "missing" | "disabled";
+export const CODE_INTEL_LANGUAGE_STATUSES: readonly CodeIntelLanguageStatus[] = ["ok", "missing", "disabled"];
+
+/** A CodeIntelLanguageStatus this app does not know, kept as it came. */
+export interface UnknownCodeIntelLanguageStatus {
+  unknown: string;
+}
+
+/** A raw CodeIntelLanguageStatus: one this app knows, or UnknownCodeIntelLanguageStatus with the raw value. */
+export function parseCodeIntelLanguageStatus(raw: string): CodeIntelLanguageStatus | UnknownCodeIntelLanguageStatus {
+  const known = CODE_INTEL_LANGUAGE_STATUSES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCodeIntelLanguageStatus = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Why a provider did not answer, as its program returns it in the error's code: invalid (the question is malformed,
+ * or a file outside every repository came without repo), not_found (no such file), forbidden (the provider does not
+ * read this path: outside the repositories it was set up with, or a secret), unsupported (no language it knows has
+ * this file), stale (the file changed since the viewer read it: data is CodeIntelStaleData), machine_offline (the
+ * computer is not connected), unavailable (anything else that may pass).
+ */
+export type CodeIntelErrorCode = "invalid" | "not_found" | "forbidden" | "unsupported" | "stale" | "machine_offline" | "unavailable";
+export const CODE_INTEL_ERROR_CODES: readonly CodeIntelErrorCode[] = ["invalid", "not_found", "forbidden", "unsupported", "stale", "machine_offline", "unavailable"];
+
+/** A CodeIntelErrorCode this app does not know, kept as it came. */
+export interface UnknownCodeIntelErrorCode {
+  unknown: string;
+}
+
+/** A raw CodeIntelErrorCode: one this app knows, or UnknownCodeIntelErrorCode with the raw value. */
+export function parseCodeIntelErrorCode(raw: string): CodeIntelErrorCode | UnknownCodeIntelErrorCode {
+  const known = CODE_INTEL_ERROR_CODES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCodeIntelErrorCode = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A stale error's data: the file's revision now, for the viewer to read it again.
+ */
+export interface CodeIntelStaleData {
+  revision: string;
+}
+
+/**
+ * One language a provider knows on a computer, and whether its server is there.
+ */
+export interface CodeIntelLanguage {
+  lang: string;
+  status: CodeIntelLanguageStatus;
+  /** The server program it runs, or would run once installed. */
+  binary?: string;
+}
+
+/**
+ * code_intel.status's parameters: whether the provider works on this computer.
+ */
+export interface CodeIntelStatusParams {
+  contribution: CodeIntelligenceContributionID;
+  machine: CodeIntelMachineID;
+  ui_lang?: string;
+}
+
+/**
+ * code_intel.status's answer: available false says the provider does not work on this computer now; languages are the
+ * ones it knows there, roots the folders it reads.
+ */
+export interface CodeIntelStatusResult {
+  available: boolean;
+  languages?: CodeIntelLanguage[];
+  roots?: string[];
+}
+
+/**
+ * The parameters of code_intel.definition, implementation, references and hover: a place in a file. path is absolute;
+ * repo is the repository it belongs to when the provider cannot tell from path (a file of a toolchain reached by an
+ * earlier answer: send that answer's repo back); revision the viewer's FileContent.revision.
+ */
+export interface CodeIntelPositionParams {
+  contribution: CodeIntelligenceContributionID;
+  machine: CodeIntelMachineID;
+  path: string;
+  repo?: string;
+  line: number;
+  col: number;
+  revision?: string;
+  ui_lang?: string;
+}
+
+/**
+ * code_intel.symbols's parameters: a whole file, with repo and revision as in CodeIntelPositionParams.
+ */
+export interface CodeIntelFileParams {
+  contribution: CodeIntelligenceContributionID;
+  machine: CodeIntelMachineID;
+  path: string;
+  repo?: string;
+  revision?: string;
+  ui_lang?: string;
+}
+
+/**
+ * A place an answer points at: path absolute; repo the repository it is in (empty outside every repository, such as a
+ * toolchain's sources); rel the path within repo; preview the line's text, at most 300 characters.
+ */
+export interface CodeIntelLocation {
+  path: string;
+  repo?: string;
+  rel?: string;
+  line: number;
+  col: number;
+  preview?: string;
+}
+
+/**
+ * The answer of code_intel.definition, implementation and references: at most 200 places; word the name asked about;
+ * no_server the language whose server is not installed (not an error: the viewer offers to install it); warming true
+ * when the language's server just started and may not know the answer yet (the viewer asks once more a moment later).
+ */
+export interface CodeIntelLocationsResult {
+  locations: CodeIntelLocation[];
+  word?: string;
+  no_server?: string;
+  warming?: boolean;
+}
+
+/**
+ * code_intel.hover's answer: text says what the name is (at most 16 000 characters), Markdown when markdown is true;
+ * word, no_server and warming as in CodeIntelLocationsResult. An empty text says nothing is known.
+ */
+export interface CodeIntelHoverResult {
+  text: string;
+  markdown?: boolean;
+  word?: string;
+  no_server?: string;
+  warming?: boolean;
+}
+
+/**
+ * One entry of a file's outline: depth 0 is top level, 1 inside it and so on; container the enclosing symbol's name.
+ */
+export interface CodeIntelSymbol {
+  name: string;
+  kind: CodeIntelSymbolKind;
+  detail?: string;
+  container?: string;
+  line: number;
+  col: number;
+  depth: number;
+}
+
+/**
+ * code_intel.symbols's answer: at most 500 symbols in the file's order; no_server and warming as in
+ * CodeIntelLocationsResult.
+ */
+export interface CodeIntelSymbolsResult {
+  symbols: CodeIntelSymbol[];
+  no_server?: string;
+  warming?: boolean;
+}
+
+/**
+ * Why GET /api/v1/machines/{mid}/code-intel/status answered available false: no_provider (no code_intelligence
+ * provider is on), not_on_machine (the provider's program does not run on this computer), offline (the computer is
+ * not connected), failed (the provider did not answer).
+ */
+export type CodeIntelUnavailableReason = "no_provider" | "not_on_machine" | "offline" | "failed";
+export const CODE_INTEL_UNAVAILABLE_REASONS: readonly CodeIntelUnavailableReason[] = ["no_provider", "not_on_machine", "offline", "failed"];
+
+/** A CodeIntelUnavailableReason this app does not know, kept as it came. */
+export interface UnknownCodeIntelUnavailableReason {
+  unknown: string;
+}
+
+/** A raw CodeIntelUnavailableReason: one this app knows, or UnknownCodeIntelUnavailableReason with the raw value. */
+export function parseCodeIntelUnavailableReason(raw: string): CodeIntelUnavailableReason | UnknownCodeIntelUnavailableReason {
+  const known = CODE_INTEL_UNAVAILABLE_REASONS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCodeIntelUnavailableReason = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * What GET /api/v1/machines/{mid}/code-intel/status answers, always with 200: whether the file viewer offers code
+ * intelligence for this computer's files, from which provider, what it answers (capabilities), the languages it knows
+ * there and the folders it reads. available false carries reason.
+ */
+export interface CodeIntelState {
+  available: boolean;
+  reason?: CodeIntelUnavailableReason;
+  extension?: string;
+  contribution?: CodeIntelligenceContributionID;
+  name?: string;
+  capabilities?: CodeIntelCapability[];
+  languages?: CodeIntelLanguage[];
+  roots?: string[];
+}
+
+/**
+ * The body of POST /api/v1/machines/{mid}/code-intel/definition, implementation, references and hover: a place in a
+ * file, as in CodeIntelPositionParams.
+ */
+export interface CodeIntelQuery {
+  path: string;
+  repo?: string;
+  line: number;
+  col: number;
+  revision?: string;
+}
+
+/**
+ * The body of POST /api/v1/machines/{mid}/code-intel/symbols: a whole file, as in CodeIntelFileParams.
+ */
+export interface CodeIntelFileQuery {
+  path: string;
+  repo?: string;
+  revision?: string;
+}
+
+/**
+ * The code of a code-intel route's error: invalid (400), code_intel_unavailable (404: no provider is on or ready),
+ * code_intel_not_on_machine (404), code_intel_machine_offline (409), code_intel_forbidden (403: the provider does not
+ * read this path; the viewer quietly offers nothing), code_intel_not_found (404), code_intel_unsupported (422),
+ * code_intel_stale (409: revision is the file's now), code_intel_timeout (504), code_intel_failed (502).
+ */
+export type CodeIntelRouteErrorCode = "invalid" | "code_intel_unavailable" | "code_intel_not_on_machine" | "code_intel_machine_offline" | "code_intel_forbidden" | "code_intel_not_found" | "code_intel_unsupported" | "code_intel_stale" | "code_intel_timeout" | "code_intel_failed";
+export const CODE_INTEL_ROUTE_ERROR_CODES: readonly CodeIntelRouteErrorCode[] = ["invalid", "code_intel_unavailable", "code_intel_not_on_machine", "code_intel_machine_offline", "code_intel_forbidden", "code_intel_not_found", "code_intel_unsupported", "code_intel_stale", "code_intel_timeout", "code_intel_failed"];
+
+/** A CodeIntelRouteErrorCode this app does not know, kept as it came. */
+export interface UnknownCodeIntelRouteErrorCode {
+  unknown: string;
+}
+
+/** A raw CodeIntelRouteErrorCode: one this app knows, or UnknownCodeIntelRouteErrorCode with the raw value. */
+export function parseCodeIntelRouteErrorCode(raw: string): CodeIntelRouteErrorCode | UnknownCodeIntelRouteErrorCode {
+  const known = CODE_INTEL_ROUTE_ERROR_CODES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownCodeIntelRouteErrorCode = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A code-intel route's error body: message is one line for people, code what the app acts on, revision the file's
+ * current revision with code_intel_stale.
+ */
+export interface CodeIntelError {
+  message: string;
+  code: CodeIntelRouteErrorCode;
+  revision?: string;
+}
+
 export interface RoutineFactsParams {
   contribution: RoutineContributionID;
   /** Calendar date in the routine's time zone. */
@@ -9801,6 +10532,90 @@ export interface RoutineReportSection {
 export interface RoutineFactsResult {
   facts?: string[];
   sections?: RoutineReportSection[];
+}
+
+/**
+ * A provider's own id of one of its scopes.
+ */
+export type InboxScopeLocalID = string & { readonly __brand: "InboxScopeLocalID" };
+/** A InboxScopeLocalID from its raw string. */
+export function inboxScopeLocalID(raw: string): InboxScopeLocalID {
+  return raw as InboxScopeLocalID;
+}
+
+/**
+ * The id of the computer an Agent session runs on.
+ */
+export type InboxScopeMachineID = string & { readonly __brand: "InboxScopeMachineID" };
+/** A InboxScopeMachineID from its raw string. */
+export function inboxScopeMachineID(raw: string): InboxScopeMachineID {
+  return raw as InboxScopeMachineID;
+}
+
+/**
+ * An Agent session's id on its computer.
+ */
+export type InboxScopeSessionID = string & { readonly __brand: "InboxScopeSessionID" };
+/** A InboxScopeSessionID from its raw string. */
+export function inboxScopeSessionID(raw: string): InboxScopeSessionID {
+  return raw as InboxScopeSessionID;
+}
+
+/**
+ * A connector's own id of one of its conversations, as its Inbox things carry it.
+ */
+export type InboxScopeChannelID = string & { readonly __brand: "InboxScopeChannelID" };
+/** A InboxScopeChannelID from its raw string. */
+export function inboxScopeChannelID(raw: string): InboxScopeChannelID {
+  return raw as InboxScopeChannelID;
+}
+
+export interface InboxScopeListParams {
+  contribution: InboxScopeContributionID;
+}
+
+/**
+ * The Agent session a scope stands for, so an app that has the session selected can choose its scope.
+ */
+export interface InboxScopeSession {
+  machine_id: InboxScopeMachineID;
+  session_id: InboxScopeSessionID;
+}
+
+export interface InboxScope {
+  /** The provider's own id of the scope, without a slash. */
+  id: InboxScopeLocalID;
+  name: string;
+  session?: InboxScopeSession;
+}
+
+/**
+ * The scopes the provider offers now. An empty object when it has none.
+ */
+export interface InboxScopeListResult {
+  scopes?: InboxScope[];
+}
+
+export interface InboxScopeChannelsParams {
+  contribution: InboxScopeContributionID;
+  scope: InboxScopeLocalID;
+}
+
+/**
+ * Items of one connector the scope covers: one channel of it (the id its things carry), or all of it without an id.
+ */
+export interface InboxScopeChannel {
+  /** The connector's id, as the Inbox item's source. */
+  source: string;
+  /** The channel's id. Omitted: every item of the source. */
+  id?: InboxScopeChannelID;
+}
+
+/**
+ * What the scope covers now. An unknown scope is the error not_found.
+ */
+export interface InboxScopeChannelsResult {
+  channels?: InboxScopeChannel[];
 }
 
 /** One call or event of an extension point's protocol: who sends it, and the definitions its params and
@@ -9935,5 +10750,13 @@ export const CALLS: Record<string, Call> = {
   "cloud.instance": { from: "hub", params: "CloudInstanceParams", result: "CloudInstance" },
   "cloud.action": { from: "hub", params: "CloudActionParams", result: "CloudActionResult" },
   "cloud.snapshots": { from: "hub", params: "CloudSnapshotsParams", result: "CloudSnapshotList" },
+  "code_intel.status": { from: "hub", params: "CodeIntelStatusParams", result: "CodeIntelStatusResult" },
+  "code_intel.definition": { from: "hub", params: "CodeIntelPositionParams", result: "CodeIntelLocationsResult" },
+  "code_intel.implementation": { from: "hub", params: "CodeIntelPositionParams", result: "CodeIntelLocationsResult" },
+  "code_intel.references": { from: "hub", params: "CodeIntelPositionParams", result: "CodeIntelLocationsResult" },
+  "code_intel.hover": { from: "hub", params: "CodeIntelPositionParams", result: "CodeIntelHoverResult" },
+  "code_intel.symbols": { from: "hub", params: "CodeIntelFileParams", result: "CodeIntelSymbolsResult" },
   "routine_facts.collect": { from: "hub", params: "RoutineFactsParams", result: "RoutineFactsResult" },
+  "inbox_scope.list": { from: "hub", params: "InboxScopeListParams", result: "InboxScopeListResult" },
+  "inbox_scope.channels": { from: "hub", params: "InboxScopeChannelsParams", result: "InboxScopeChannelsResult" },
 };

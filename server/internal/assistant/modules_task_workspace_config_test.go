@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -29,7 +30,7 @@ func enableTaskWorkspaceConfig(t *testing.T, st Store) {
 	}
 }
 
-func TestTaskWorkspaceConfigScopes(t *testing.T) {
+func TestTaskWorkspaceRouteScopes(t *testing.T) {
 	st := &memStore{}
 	off := taskWorkspaceEnv(t, st)
 	enableTaskWorkspaceConfig(t, st)
@@ -41,7 +42,7 @@ func TestTaskWorkspaceConfigScopes(t *testing.T) {
 			continue
 		}
 		t.Run(pattern, func(t *testing.T) {
-			path := strings.ReplaceAll(path, "{id}", "example")
+			path := strings.NewReplacer("{id}", "example", "{task_id}", "example").Replace(path)
 			check := func(e *todoEnv, role, target, query string, want int) {
 				t.Helper()
 				r := httptest.NewRequest(method, path+query, strings.NewReader("{}"))
@@ -89,8 +90,8 @@ func TestTaskWorkspaceConfigUsesTheExistingStoresPostgres(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.hello.KB = &KBSettings{}
 	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t),
-		KB: &KBOptions{Dir: t.TempDir()}, ModulesOff: ReadModuleSwitch(t.Context(), st, t.Logf)}))
-	t.Cleanup(s.kbEnd)
+		KB: &knowledge.Options{Dir: t.TempDir()}, ModulesOff: ReadModuleSwitch(t.Context(), st, t.Logf)}))
+	t.Cleanup(s.knowledge.End)
 	e := &todoEnv{t: t, s: s, f: f}
 	const target = "?manager=assistant"
 

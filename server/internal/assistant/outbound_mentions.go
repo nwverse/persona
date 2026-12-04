@@ -14,10 +14,11 @@ import (
 )
 
 const (
-	maxOutboundMessageBytes     = 16000
-	maxOutboundMentions         = 50
-	maxOutboundMentionNameRunes = 80
-	maxOutboundChatTitleRunes   = 120
+	maxOutboundMessageBytes      = 16000
+	maxOutboundMentions          = 50
+	maxOutboundMentionNameRunes  = 80
+	maxOutboundChatTitleRunes    = 120
+	maxOutboundReplyPreviewRunes = 160
 )
 
 // outboundMention is an optional structured @mention entry supplied to message_send.
@@ -65,9 +66,9 @@ func isUnsafeOutboundBidiRune(r rune) bool {
 }
 
 // stripUnsafeOutboundDisplay removes ANSI/CSI/OSC escape sequences, C0/C1
-// control characters, Unicode BiDi controls, and invalid UTF-8 from untrusted
-// remote read-only metadata (such as chat titles) or owner deny notes. Never
-// call this on outgoing user-approved message text.
+// control characters, Unicode Cf format/BiDi/zero-width controls, and invalid
+// UTF-8 from untrusted remote read-only metadata (such as chat titles) or owner
+// deny notes. Never call this on outgoing user-approved message text.
 func stripUnsafeOutboundDisplay(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
@@ -118,7 +119,7 @@ func stripUnsafeOutboundDisplay(s string) string {
 			b.WriteByte(' ')
 			continue
 		}
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || isUnsafeOutboundBidiRune(r) {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || unicode.Is(unicode.Cf, r) {
 			continue
 		}
 		b.WriteRune(r)

@@ -9,6 +9,7 @@ import {
   DEFAULT_INPUT_RATE, DEFAULT_OUTPUT_RATE, runOpen, SPEECH_GATE_FEATURE,
   type VoiceFailure, type VoiceFrame, type VoiceLine, type VoiceLink, type VoiceReady, type VoiceRun, type VoiceStart, type VoiceTargetInfo,
 } from "./wire";
+import { ownedSub } from "../../lib/manager-choice";
 import type { Session } from "../../lib/types";
 import type { VoiceCue } from "./cues";
 
@@ -178,6 +179,7 @@ export class VoiceConversation {
   readonly mid: string;
   readonly sid: string;
   readonly extensionID: string;
+  readonly manager?: string;
   private snap: VoiceSnapshot = {
     phase: { kind: "connecting" }, link: "live", captions: [], runs: [], askingID: null, features: [], notice: null, tools: [],
     muted: false, dismissed: [], resendable: [], mustTapToInterrupt: false,
@@ -200,19 +202,22 @@ export class VoiceConversation {
   private hearing = false;
   private hearingTick = 0;
   private resolved = false;
+  private started = false;
+  private voiceChosen = false;
   private format: { inputRate: number; outputRate: number };
   private lastActivity: number;
   /** Bumped by every start and end: an await that comes back after it does nothing. */
   private epoch = 0;
   private timers = new Map<string, unknown>();
 
-  constructor(o: { mid: string; sid: string; extensionID: string; recent?: VoiceLine[]; deps: VoiceDeps }) {
+  constructor(o: { mid: string; sid: string; extensionID: string; manager?: string; recent?: VoiceLine[]; deps: VoiceDeps }) {
     this.mid = o.mid;
     this.sid = o.sid;
     this.extensionID = o.extensionID;
+    this.manager = o.manager;
     this.recent = o.recent ?? [];
     this.deps = o.deps;
-    this.format = formats.get(o.extensionID) ?? { inputRate: DEFAULT_INPUT_RATE, outputRate: DEFAULT_OUTPUT_RATE };
+    this.format = formats.get(ownedSub(o.extensionID, o.manager)) ?? { inputRate: DEFAULT_INPUT_RATE, outputRate: DEFAULT_OUTPUT_RATE };
     this.lastActivity = o.deps.now();
   }
 
@@ -247,6 +252,8 @@ export class VoiceConversation {
    *  Settles once the socket is being opened, or the call ended. */
   async begin(): Promise<void> {
     const epoch = ++this.epoch;
+    this.generation++;
+    this.started = false;
     this.attempt = 0;
     this.ready = false;
     this.everReady = false;
@@ -274,9 +281,10 @@ export class VoiceConversation {
       const pick = await this.deps.resolveModel();
       if (!this.current(epoch)) return;
       if (!pick.ok) return this.end({ kind: "modelUnavailable", why: pick.why });
-      this.set({ model: pick.model, voice: this.deps.voice() });
+      this.set({ model: pick.model, ...(this.voiceChosen ? {} : { voice: this.deps.voice() }) });
       this.resolved = true;
     }
+    this.started = true;
     this.watchIdle(epoch);
     this.connect();
   }
@@ -291,6 +299,8 @@ export class VoiceConversation {
   end(reason: VoiceEnd): void {
     if (this.over) return;
     this.epoch++;
+    this.generation++;
+    this.started = false;
     for (const id of this.timers.values()) this.deps.clearTimer(id);
     this.timers.clear();
     this.closeSocket();
@@ -360,6 +370,7 @@ export class VoiceConversation {
 
   /** Another voice: a new connection that picks the call up where it was. */
   changeVoice(voice: string | undefined): void {
+    this.voiceChosen = true;
     if (voice === this.snap.voice) return;
     this.set({ voice });
     this.reopen();
@@ -385,6 +396,7 @@ export class VoiceConversation {
   private connect(): void {
     const url = this.deps.socketURL();
     if (!url) return this.end({ kind: "signedOut" });
+    this.closeSocket();
     const generation = ++this.generation;
     this.ready = false;
     // A new connection is a new conversation with the extension, which reports again what still holds.
@@ -413,7 +425,7 @@ export class VoiceConversation {
 
   /** A new connection now, not counted as a reconnect (another voice). */
   private reopen(): void {
-    if (this.over || !this.audio) return;
+    if (this.over || !this.started) return;
     this.cancel("ready");
     this.cancel("retry");
     this.closeSocket();
@@ -531,7 +543,7 @@ export class VoiceConversation {
     this.cancel("ready");
     if (r.inputRate !== this.format.inputRate) this.audio?.setInputRate(r.inputRate);
     this.format = { inputRate: r.inputRate, outputRate: r.outputRate };
-    formats.set(this.extensionID, this.format);
+    formats.set(ownedSub(this.extensionID, this.manager), this.format);
     this.ready = true;
     this.everReady = true;
     this.attempt = 0;
@@ -556,6 +568,8 @@ export class VoiceConversation {
           this.hearing = false;
           this.refreshPhase();
         });
+      } else {
+        this.cancel("hearing");
       }
     }
     if (captions !== this.snap.captions) this.set({ captions });

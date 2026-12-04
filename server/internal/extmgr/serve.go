@@ -76,6 +76,10 @@ func (h *Manager) Run(ctx context.Context) error {
 	h.sendReport()
 	go h.inboxManagerConnected() // the assistant is here: its inbox gets a full round now, as when it connected to the hub
 	<-ctx.Done()
+	h.stopIPhoneFollowups()
+	if h.extensions != nil {
+		h.extensions.agentSkillsState.stop() // no round tried again by a manager that is going (agent_skills.go)
+	}
 	h.pageDropExtension("")
 	h.stopExtensions()
 	h.pageStopDelivery()
@@ -128,6 +132,7 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 	h.adminExtensionRoutes(api) // with the old /api/v1/admin/plugins paths
 	h.subscriptionRoutes(api)
 	h.avatarRoutes(api)
+	h.mapTileRoutes(api)
 	api.HandleFunc("POST /api/v1/error-reports", h.postErrorReports)
 	// The assistant's WebSocket routes, relayed like the extensions' (a relay stream), are the assistant's to answer.
 	for _, pattern := range assistantwire.SocketRoutes {
@@ -163,6 +168,7 @@ func (h *Manager) registerRoutes(api *http.ServeMux) {
 	api.HandleFunc("PUT /api/v1/machines/{mid}/iphone", withMachine(h.putIPhone))
 	api.HandleFunc("POST /api/v1/machines/{mid}/iphone/{action}", withMachine(h.postIPhoneJob))
 	h.cloudMachineRoutes(api)
+	h.codeIntelRoutes(api)
 	api.HandleFunc("GET /api/v1/iphone", h.getIPhoneList)
 	api.HandleFunc("PUT /api/v1/iphone/consent", h.putIPhoneConsent)
 	api.HandleFunc("POST /api/v1/iphone/try", h.postIPhoneTry)
@@ -344,7 +350,15 @@ func (h *Manager) Hello(res json.RawMessage) {
 		return
 	}
 	was := h.isMember()
+	var before []string
+	if old := h.hello.Load(); old != nil {
+		before = old.Assistant.Machines
+	}
 	h.hello.Store(&hl)
+	if !slices.Equal(before, hl.Assistant.Machines) && h.extensions != nil {
+		// A computer just confirmed gets the skills for its Agents (agent_skills.go); the others' sets did not change.
+		go h.syncAgentSkillsEverywhere(h.extensions.runtimeContext(nil))
+	}
 	h.isMemberNow.Store(hl.Assistant.Standby)
 	if was != hl.Assistant.Standby && h.extensions != nil {
 		go h.extensions.roleChanged(h.extensions.runtimeContext(nil)) // a member's center runs what runs once (mesh_group.go)
@@ -682,7 +696,8 @@ func (h *Manager) sendReport() {
 // report is what the hub shows of the extensions now.
 func (h *Manager) report() extwire.Report {
 	r := extwire.Report{Features: h.features(), Machines: map[string]extwire.MachineExtras{}, BotIdentities: h.botIdentities(),
-		EventsDeclared: true}
+		EventsDeclared: true, InboxAgentPrefixesDeclared: true}
+	r.InboxAgentPrefixes, r.InboxAgentPrefixesUnreadable = h.inboxAgentPrefixes()
 	if h.extensions != nil {
 		r.ScreenKeepAwake = h.cua().awake()
 		r.Looks = h.extensionLooks()
@@ -842,6 +857,7 @@ func (h *Manager) ConnectorTool(name string) bool {
 }
 
 // InboxVisibilityPreflight reports the provider's explicit visibility-enforcement declaration without running the tool.
+// The assistant uses it for both the provider preflight and the independent post-result filtering boundary.
 func (h *Manager) InboxVisibilityPreflight(name string) bool {
 	return h.connectors != nil && h.connectors.InboxVisibilityPreflight(name)
 }

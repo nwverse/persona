@@ -37,7 +37,43 @@ const (
 	egoName                 = "ego lite"
 	egoMinMacOS             = "13.0"
 	egoUnsupportedOSMessage = "当前 macOS %s 低于 ego lite 要求的 %s，无法运行" // i18n-ignore: canonical node text localized by hub-browser.rpc_unsupported_os
+	// egoBootstrapFailure is ego-browser's line when it could not reach ego lite's browser service. The note it adds
+	// speaks of an agent sandbox and Full Access, which the node never runs it in: the node says what it found instead
+	// (egoUnreachable).
+	egoBootstrapFailure    = "Failed to connect to ego_cli bootstrap"
+	egoTouchIDMessage      = "ego lite 起不来：这台 Mac 的触控 ID 系统服务（biometrickitd）没有响应，ego lite 启动时要等它。重启这台 Mac（或在终端运行 sudo killall biometrickitd）后再试" // i18n-ignore: canonical node text localized by hub-browser.rpc_ego_touch_id
+	egoNotAnsweringMessage = "ego lite 没有响应：它在运行，但它的浏览器服务一直没起来。在这台 Mac 上退出 ego lite（不响应就强制退出）再试；还不行就重启这台 Mac"                                    // i18n-ignore: canonical node text localized by hub-browser.rpc_ego_not_answering
+	// touchIDWait is how long bioutil may take to read the Touch ID settings before the service counts as stuck.
+	touchIDWait = 5 * time.Second
 )
+
+// egoUnreachable is what the node says instead of ego-browser's out when ego-browser could not reach ego lite (its
+// line egoBootstrapFailure, or, timedOut, nothing at all before the caller's deadline); "" for any other failure.
+// While it starts, ego lite asks macOS on its main thread whether passkeys are set up, and that waits on the Touch ID
+// service: one that stopped answering leaves ego lite running with no browser service, which only a restart of that
+// service or of the Mac brings back. Otherwise ego lite itself is stuck, and quitting it is the first thing to try.
+func egoUnreachable(ctx context.Context, out string, timedOut bool) string {
+	if !timedOut && !strings.Contains(out, egoBootstrapFailure) {
+		return ""
+	}
+	if touchIDStuck(ctx) {
+		return egoTouchIDMessage
+	}
+	return egoNotAnsweringMessage
+}
+
+// touchIDStuck says whether macOS's Touch ID service does not answer: bioutil, which reads this user's Touch ID
+// settings from it, has not finished after touchIDWait. No bioutil, or one that answers (even with an error): false.
+var touchIDStuck = func(ctx context.Context) bool {
+	const bioutil = "/usr/bin/bioutil"
+	if _, err := os.Stat(bioutil); err != nil {
+		return false
+	}
+	tctx, cancel := context.WithTimeout(ctx, touchIDWait)
+	defer cancel()
+	_ = exec.CommandContext(tctx, bioutil, "-r").Run() // its output is the user's settings: not kept
+	return errors.Is(tctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+}
 
 var macOSProductVersion = func(ctx context.Context) string {
 	out, err := exec.CommandContext(ctx, "/usr/bin/sw_vers", "-productVersion").Output()
@@ -324,6 +360,10 @@ func probeEgo(ctx context.Context) (bool, string) {
 	egoProbe.at, egoProbe.ok, egoProbe.note = time.Now(), err == nil && bytes.Contains(out, []byte("ready ")), ""
 	if !egoProbe.ok {
 		egoProbe.note = "ego-browser 没跑通：" + oneLine(string(out), 2)
+		timedOut := errors.Is(pctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil && strings.TrimSpace(string(out)) == ""
+		if why := egoUnreachable(ctx, string(out), timedOut); why != "" {
+			egoProbe.note = why
+		}
 	}
 	return egoProbe.ok, egoProbe.note
 }
@@ -528,6 +568,11 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 		// AllowedSites are canonical exact HTTPS origins. They are internal to browser.call; browser.run does not
 		// expose them to an extension.
 		AllowedSites []string `json:"allowed_sites"`
+		// Probe answers the page's address and title only: the site a fill's card names (browser_fill.go).
+		Probe bool `json:"probe"`
+		// Secrets are the call's fills, staged after the user approved them (browser_fill.go); a node without
+		// nodeproto.BrowserSecretFill is never sent them.
+		Secrets *proto.BrowserSecretFill `json:"secrets"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, err
@@ -536,8 +581,11 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 	if bin == "" {
 		return nil, errors.New("ego-browser 不在：先装 ego lite 并做完首次设置")
 	}
-	if p.Session == "" || (!p.Look && strings.TrimSpace(p.Script) == "") {
+	if p.Session == "" || (!p.Look && !p.Probe && strings.TrimSpace(p.Script) == "") {
 		return nil, errors.New("browser.call: need a session and a script")
+	}
+	if p.Secrets != nil && (p.Look || p.Probe) {
+		return nil, errors.New("browser.call: secrets go with a script")
 	}
 	switch p.SitePolicy {
 	case "", "legacy":
@@ -574,7 +622,41 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 	}
 	defer os.RemoveAll(dir)
 	shot := filepath.Join(dir, "page.png")
-	wrapped := browserScript(p.Session, p.Script, p.Look, p.Full, p.Screenshot || p.Look, shot, dlDir, p.SitePolicy, p.AllowedSites)
+	mode := scriptMode{probe: p.Probe}
+	// Fields an earlier call of this conversation filled and could not clear: cleared before anything else runs, and
+	// until they are, a script runs restricted (browser_fill.go).
+	var clearNote string
+	if browserFillMemory.isUnclear(p.Session) {
+		if _, err := clearFills(ctx, bin, p.Session, ""); err == nil {
+			browserFillMemory.setUnclear(p.Session, false)
+		} else {
+			clearNote = "fields a secret was filled into by an earlier call could not be cleared yet (" + err.Error() + ")"
+			if !p.Look && !p.Probe {
+				mode.secret = secretModeJS("", nil)
+			}
+		}
+	}
+	var fill *browserFill
+	if p.Secrets != nil {
+		fill, err = startBrowserFill(bin, dir, p.Session, *p.Secrets)
+		if err != nil {
+			var gone *fillGone
+			if errors.As(err, &gone) {
+				return nil, &rpc.Error{Code: proto.CodeSecretEnvGone, Message: err.Error()}
+			}
+			return nil, err
+		}
+		go fill.serve(ctx)
+		defer fill.stop()
+		refs := make([]string, 0, len(p.Secrets.Items))
+		for _, it := range p.Secrets.Items {
+			refs = append(refs, it.Ref)
+		}
+		mode.secret = secretModeJS(fill.sock, refs)
+	}
+	// With secrets, the node takes the screenshot itself once the fields are emptied (clearScript).
+	wrapped := browserScriptMode(p.Session, p.Script, p.Look, p.Full, (p.Screenshot || p.Look) && fill == nil && !p.Probe, shot, dlDir,
+		p.SitePolicy, p.AllowedSites, mode)
 	timeout := time.Duration(p.TimeoutMS) * time.Millisecond
 	if timeout <= 0 || timeout > 2*time.Minute {
 		timeout = time.Minute
@@ -587,12 +669,22 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 	out := &keptOutput{headMost: browserHeadMost, tailMost: browserTailMost}
 	cmd.Stdout, cmd.Stderr = out, out // the same writer: exec calls its Write from one goroutine at a time
 	runErr := cmd.Run()
-	text, result := splitBrowserOutput(out.String())
+	var cleared int
+	var clearErr error
+	if fill != nil { // whatever the script did, the fields it filled are emptied before anything goes back
+		cleared, clearErr = clearFills(context.WithoutCancel(ctx), bin, p.Session, shotIf(p.Screenshot, shot))
+		browserFillMemory.setUnclear(p.Session, clearErr != nil)
+	}
+	scrub := browserFillMemory.scrubber(p.Session)
+	text, result := splitBrowserOutput(scrubText(scrub, out.String()))
 	if result == nil {
 		if cctx.Err() != nil {
 			return nil, fmt.Errorf("超时（%s）", timeout)
 		}
 		if runErr != nil {
+			if why := egoUnreachable(ctx, text, false); why != "" {
+				return nil, errors.New(why)
+			}
 			return nil, fmt.Errorf("ego-browser：%s", oneLine(text, 4))
 		}
 		return nil, errors.New("ego-browser 没有给出结果")
@@ -600,15 +692,35 @@ func browserCall(ctx context.Context, params json.RawMessage) (*proto.ComputerRe
 	if text != "" {
 		result["console"] = clipOutput(text, browserMost/4)
 	}
+	if fill != nil {
+		result["secret_fills"], result["secret_fields_cleared"] = fill.count(), cleared
+		if clearErr != nil {
+			result["secret_clear_error"] = "the filled fields could not all be cleared (" + clearErr.Error() + "); the next call clears them first"
+		}
+	}
+	if clearNote != "" {
+		result["secret_clear_error"] = clearNote
+	}
 	if result["code"] == extension.CodeBrowserSiteDenied {
 		origin, _ := result["origin"].(string)
 		data, _ := json.Marshal(map[string]string{"origin": origin})
 		return nil, &rpc.Error{Code: extension.CodeBrowserSiteDenied, Message: "browser_site_denied: " + origin, Data: data}
 	}
 	raw, _ := json.Marshal(result)
+	if scrub != nil { // the values hidden before anything is cut, so no part of one is left at the cut
+		raw = scrub.line(raw)
+	}
 	res := &proto.ComputerResult{Output: json.RawMessage(clipJSON(raw))}
 	res.Image = screenshotImage(shot)
 	return res, nil
+}
+
+// shotIf is path when a screenshot was asked for.
+func shotIf(want bool, path string) string {
+	if want {
+		return path
+	}
+	return ""
 }
 
 // What of a script's output is kept while it runs: the start of what it printed (the model gets a quarter of
@@ -1117,6 +1229,17 @@ function __personaBrowserSiteInit(policy, sites, session) {
 // function, and one last line with what it returned (or threw), the page's address and title, and the snapshot when
 // it is a look.
 func browserScript(session, script string, look, full, screenshot bool, shot, dlDir, sitePolicy string, allowedSites []string) string {
+	return browserScriptMode(session, script, look, full, screenshot, shot, dlDir, sitePolicy, allowedSites, scriptMode{})
+}
+
+// scriptMode is what else a wrapped script does: a probe reads the page's address and title only; secret is
+// secretModeJS, the restricted page and fills of a call with secrets (browser_fill.go).
+type scriptMode struct {
+	probe  bool
+	secret string
+}
+
+func browserScriptMode(session, script string, look, full, screenshot bool, shot, dlDir, sitePolicy string, allowedSites []string, mode scriptMode) string {
 	var b strings.Builder
 	sitesJSON, _ := json.Marshal(allowedSites)
 	if allowedSites == nil {
@@ -1128,7 +1251,14 @@ func browserScript(session, script string, look, full, screenshot bool, shot, dl
 	b.WriteString("const __personaStringify = JSON.stringify;\n")
 	b.WriteString("const __personaLog = console.log.bind(console);\n")
 	b.WriteString("const __personaTaskSpace = (...__args) => __personaSite.openTaskSpace(__personaRawTaskSpace, ...__args);\n")
-	b.WriteString("try { globalThis.taskSpace = __personaTaskSpace; } catch (e) {}\n")
+	scriptSpace := "__personaTaskSpace"
+	if mode.secret != "" {
+		b.WriteString(browserSecretModeJS)
+		b.WriteString(mode.secret)
+		b.WriteString("const __personaSecretSpace = __personaSecret.taskSpace(__personaTaskSpace);\n")
+		scriptSpace = "__personaSecretSpace"
+	}
+	b.WriteString("try { globalThis.taskSpace = " + scriptSpace + "; } catch (e) {}\n")
 	b.WriteString("const task = await __personaTaskSpace(" + jsString(session) + ");\n")
 	b.WriteString("const page = task.page(\"p1\");\n")
 	if !look && dlDir != "" {
@@ -1152,20 +1282,25 @@ try {
 `)
 	}
 	b.WriteString("const __r = {};\n")
-	if !look {
+	run := !look && !mode.probe
+	if run {
 		b.WriteString("const __personaRun = new (Object.getPrototypeOf(async function () {}).constructor)(" +
 			jsString("task") + ", " + jsString("page") + ", " + jsString("taskSpace") + ", " +
 			jsString("\"use strict\";\n"+script) + ");\n")
 	}
 	b.WriteString("try {\n")
 	b.WriteString("  await page.url();\n")
-	if look {
+	switch {
+	case look:
 		scope := `"only_within_viewport"`
 		if full {
 			scope = `"full_page"`
 		}
 		b.WriteString("  __r.snapshot = await page.snapshot({ scope: " + scope + " });\n")
-	} else {
+	case mode.probe:
+	case mode.secret != "":
+		b.WriteString("  __r.value = await __personaRun(__personaSecret.task(task), __personaSecret.page(page), __personaSecretSpace) ?? null;\n")
+	default:
 		b.WriteString("  __r.value = await __personaRun(task, page, __personaTaskSpace) ?? null;\n")
 	}
 	b.WriteString("} catch (e) { __r.error = String(e && e.message || e); __r.code = e && e.code; }\n")

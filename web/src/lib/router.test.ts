@@ -1,7 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 // the feature modules (the health page is one: docs/web/web.md "Modules")
 import { MODULES } from "../modules";
-import { parse, showsSession } from "./router";
+import { clearAtQuery } from "./chat-scroll-fsm";
+import { cardState, focusedCard, focusedCardKey } from "./card-focus";
+import { navigate, parse, showsSession, subscribeRoute, syncRouteAfterReplace } from "./router";
 // the health module, when this run has it (the core-only lane, #13932, runs with no module)
 const HEALTH = MODULES.some((m) => m.id === "health");
 
@@ -28,6 +30,68 @@ describe("a Persona chat opened at a message (#6283)", () => {
     expect(r).toEqual({ name: "persona", sid: "c1", mid: "server", at: "i1#0" });
     expect(href(r)).toBe("/persona/c1?machine=server&at=i1%230");
     expect(parse("/persona/c1", "")).toEqual({ name: "persona", sid: "c1" });
+  });
+
+  it("notifies subscribeRoute listeners when clearAtQuery runs with syncRouteAfterReplace", () => {
+    let url = "https://example.test/persona/c1?at=u1%230";
+    const fakeWin = {
+      location: { get href() { return url; } } as Location,
+      history: {
+        state: null,
+        replaceState(_s: unknown, _t: string, next: string) {
+          url = new URL(next, "https://example.test").href;
+        },
+      } as unknown as History,
+    };
+    const listener = vi.fn();
+    const unsub = subscribeRoute(listener);
+    try {
+      expect(clearAtQuery(fakeWin, "other#0", syncRouteAfterReplace)).toBe(false);
+      expect(listener).not.toHaveBeenCalled();
+
+      expect(clearAtQuery(fakeWin, "u1#0", syncRouteAfterReplace)).toBe(true);
+      expect(url).toBe("https://example.test/persona/c1");
+      expect(listener).toHaveBeenCalledTimes(1);
+    } finally {
+      unsub();
+    }
+  });
+
+  it("updates history.state and notifies listeners when navigate targets a card on the current route", () => {
+    let state: unknown = { personaInboxSteps: 2 };
+    const replaceState = vi.fn((next: unknown) => { state = next; });
+    const pushState = vi.fn((next: unknown) => { state = next; });
+    vi.stubGlobal("location", { pathname: "/persona/c1", search: "" });
+    vi.stubGlobal("history", { get state() { return state; }, replaceState, pushState });
+    const listener = vi.fn();
+    const unsub = subscribeRoute(listener);
+    try {
+      // Non-card state on the same URL stays a no-op so Back step markers are not re-notified.
+      navigate({ name: "persona", sid: "c1" }, false, { personaInboxSteps: 3 });
+      expect(replaceState).not.toHaveBeenCalled();
+      expect(pushState).not.toHaveBeenCalled();
+      expect(listener).not.toHaveBeenCalled();
+
+      // Same-URL card targeting updates history.state (preserving other fields) and notifies route subscribers.
+      const first = cardState("ix-2");
+      navigate({ name: "persona", sid: "c1" }, false, first);
+      expect(pushState).not.toHaveBeenCalled();
+      expect(replaceState).toHaveBeenCalledTimes(1);
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(focusedCard(state)).toBe("ix-2");
+      expect((state as Record<string, unknown>).personaInboxSteps).toBe(2);
+      const firstKey = focusedCardKey(state);
+
+      // Re-clicking even the same card produces a new focus key so the carousel can snap back.
+      const second = cardState("ix-2");
+      navigate({ name: "persona", sid: "c1" }, false, second);
+      expect(replaceState).toHaveBeenCalledTimes(2);
+      expect(listener).toHaveBeenCalledTimes(2);
+      expect(focusedCardKey(state)).not.toBe(firstKey);
+    } finally {
+      unsub();
+      vi.unstubAllGlobals();
+    }
   });
 });
 

@@ -3,6 +3,7 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"sort"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -62,6 +64,7 @@ const (
 	cardTodoRemind         = "todo_remind"          // todo_plan.go: a reminder the owner set
 	cardHealthWater        = "health_water"         // health_water.go: the water reminders the owner switched on
 	cardPageAlert          = "page_alert"           // pages_alert.go: a watch page's alert rule newly tripped
+	cardExternalWatch      = "external_watch"       // inbox_external_watch.go: a deterministic external watch rule matched
 	cardMinutesReady       = "minutes_ready"        // kb_minutes.go: a recording's minutes
 	cardWeeklyReview       = "weekly_review"        // modules_weekly_review_meeting.go: the scheduled review is ready
 	cardDayRecap           = "day_recap"            // kb_day.go: the day's recap
@@ -87,7 +90,10 @@ const (
 	cardSubscriptionSave   = "subscription_save"    // extmgr subscription_tools.go
 	cardDeviceControl      = "device_control"       // extmgr: iPhone, computer or browser control asked on the phone
 	cardExtensionApproval  = "extension_approval"   // extmgr: any other approval of an extension in this process
+	cardParkWatchApproval  = "park_watch_approval"  // park_watch_route.go: a watch command a task's internal reviewer checks first
 	cardNotifyUser         = "notify_user"          // tools.go: notify_user
+	cardNotifyScheduled    = "notify_scheduled"     // tools.go: notify_user from an owner-subscribed scheduled or watch task
+	cardNotifyOwnerAsked   = "notify_owner_asked"   // tools.go: notify_user verified by a one-time owner_quote in the conversation
 	cardUrgentCall         = "urgent_call"          // urgent_call_tool.go
 	cardDecisionDeadline   = "decision_deadline"    // decision_deadline.go: an ask_user decision past its deadline
 	cardScheduleFailed     = "schedule_failed"      // schedule.go: a scheduled run failed
@@ -124,6 +130,7 @@ const (
 	cardOwnerIrreversible    = "owner_irreversible"    // trusted server-produced owner decision card: irreversible, never said
 	cardOwnerInPerson        = "owner_in_person"       // trusted server-produced owner decision card: only the owner in person
 	cardOwnerTurnQuestion    = "owner_turn_question"   // an Agent's question in a turn the owner started, with no task supervising the session
+	cardAgentCardsToOwner    = "agent_cards_to_owner"  // ask_owner.go: owner switched on "Agents' cards come straight to me" (#20354)
 )
 
 // cardCategories is each source's kind: 1-6 for owner decisions, 7 for owner-subscribed alerts/reminders,
@@ -170,14 +177,18 @@ var cardCategories = map[string]int{
 	cardOwnerDirection:        cardCatDirection,
 
 	// 7, owner-subscribed alerts and reminders: neither one of the six decisions nor a platform defect.
-	cardTodoRemind:    cardCatSubscribed, // a reminder the owner set
-	cardHealthWater:   cardCatSubscribed, // a reminder the owner switched on
-	cardPageAlert:     cardCatSubscribed, // a watch page alert the owner switched on
-	cardMinutesReady:  cardCatSubscribed, // the minutes of a recording the owner made
-	cardWeeklyReview:  cardCatSubscribed, // the weekly review the owner scheduled
-	cardDayRecap:      cardCatSubscribed, // the recap the owner subscribed to
-	cardBriefFallback: cardCatSubscribed, // the briefing the owner subscribed to, when its run failed
-	cardAgentDone:     cardCatSubscribed, // the owner's own "done" pushes setting
+	cardTodoRemind:        cardCatSubscribed, // a reminder the owner set
+	cardHealthWater:       cardCatSubscribed, // a reminder the owner switched on
+	cardPageAlert:         cardCatSubscribed, // a watch page alert the owner switched on
+	cardExternalWatch:     cardCatSubscribed, // an external source watch rule the owner created
+	cardMinutesReady:      cardCatSubscribed, // the minutes of a recording the owner made
+	cardWeeklyReview:      cardCatSubscribed, // the weekly review the owner scheduled
+	cardDayRecap:          cardCatSubscribed, // the recap the owner subscribed to
+	cardBriefFallback:     cardCatSubscribed, // the briefing the owner subscribed to, when its run failed
+	cardAgentDone:         cardCatSubscribed, // the owner's own "done" pushes setting
+	cardAgentCardsToOwner: cardCatSubscribed, // the owner's own "Agents' cards come straight to me" setting (#20354)
+	cardNotifyScheduled:   cardCatSubscribed, // an owner-subscribed scheduled or watch task's notify_user
+	cardNotifyOwnerAsked:  cardCatSubscribed, // a one-time notify_user verified against the owner's own request in chat
 
 	// 0, none of the six: a bug each time it reaches the owner.
 	cardConfirmOutbound:    cardCatNone, // work handed to another Agent: nobody outside sees it, the owner's identity is not used
@@ -197,6 +208,7 @@ var cardCategories = map[string]int{
 	cardSubscriptionSave:   cardCatNone, // saving a subscription the owner asked for: asking again is not theirs
 	cardDeviceControl:      cardCatNone, // the agent drives the owner's device: execution, not one of the six
 	cardExtensionApproval:  cardCatNone, // another extension approval: not by kind
+	cardParkWatchApproval:  cardCatNone, // a watch command: its internal reviewer's, the owner's only when escalated
 	cardNotifyUser:         cardCatNone, // the conversation chose to push: results go in the briefing
 	cardUrgentCall:         cardCatNone, // an urgent call: the conversation's call, not by kind
 	cardDecisionDeadline:   cardCatNone, // an ask_user decision past its deadline: as ask_user
@@ -213,6 +225,61 @@ var cardCategories = map[string]int{
 
 // cardCategoryOf is source's kind, 0 for none of the six or a source the table does not know.
 func cardCategoryOf(source string) int { return cardCategories[source] }
+
+// cardGateClass derives the default decision-rights gate class from a server-assigned card source
+// and notification metadata (never from untrusted model self-report).
+func cardGateClass(source string, n Notification) assistantwire.PushGateClass {
+	if n.GateClass.Valid() {
+		return n.GateClass
+	}
+	cat := cardCategoryOf(source)
+	if cat >= cardCatDirection && cat <= cardCatInPerson {
+		return assistantwire.PushGateDecision
+	}
+	if source == cardAskUser || n.Kind == assistantwire.NotifyDecide {
+		return assistantwire.PushGateDecision
+	}
+	if n.Kind == assistantwire.NotifyInput && n.Interaction != nil && n.Interaction.ToolName == cardAskUser {
+		return assistantwire.PushGateDecision
+	}
+	if cat == cardCatSubscribed || n.Kind == assistantwire.NotifyDone || n.Kind == assistantwire.NotifyHealthWater {
+		return assistantwire.PushGateSubscribed
+	}
+	if n.Level == assistantwire.LevelP0 || n.Kind == assistantwire.NotifyReply {
+		return assistantwire.PushGateUrgent
+	}
+	return assistantwire.PushGateSilent
+}
+
+// cardPushLevel derives a card's push level from its existing ledger category and ask_user decision rights.
+// Owner decisions interrupt, except a priority question, which can wait. Subscribed alerts and non-owner cards are P1.
+// Explicit escalation levels are handled by notifyInteractionAt, before this helper is called.
+func cardPushLevel(ix proto.Interaction) string {
+	return cardPushLevelForSource(inputCardSourceWithWhy(ix, false, ""), ix)
+}
+
+// cardPushLevelForSource is the pure level rule, kept apart from the source table so every category shares one switch.
+func cardPushLevelForSource(source string, ix proto.Interaction) string {
+	if ix.ToolName == cardAskUser {
+		if source == cardDecisionDirection {
+			var rights struct {
+				WhyOwner string `json:"why_owner"`
+			}
+			_ = json.Unmarshal(ix.ToolInput, &rights)
+			if strings.TrimSpace(rights.WhyOwner) == whyPriority {
+				return assistantwire.LevelP1
+			}
+		}
+		if source == cardAskUser && ix.DecisionClass == "" {
+			return assistantwire.LevelP1
+		}
+		return assistantwire.LevelP0
+	}
+	if cat := cardCategoryOf(source); cat >= cardCatDirection && cat <= cardCatInPerson {
+		return assistantwire.LevelP0
+	}
+	return assistantwire.LevelP1
+}
 
 // decisionCardSource maps a decision's why_owner to its fixed ledger source constant.
 // Empty or unknown why_owner falls back to legacy cardDecision (kind 1).
@@ -352,6 +419,8 @@ func hubCardSource(ix proto.Interaction) string {
 		}
 	}
 	switch ix.ToolName {
+	case "park_watch":
+		return cardParkWatchApproval
 	case "repository_add":
 		return cardRepositoryAdd
 	case "subscription_save":
@@ -377,11 +446,18 @@ func (s *Service) inputCardSource(ix proto.Interaction, escalated bool) string {
 	return s.inputCardSourceWithWhy(ix, escalated, "")
 }
 
-// inputCardSourceWithWhy is inputCardSource with an escalation's why_owner when known.
+// inputCardSourceWithWhy is inputCardSource with an escalation's why_owner when known. It first checks the ask cache
+// that stores owner-turn sources only visible to the running Service.
 func (s *Service) inputCardSourceWithWhy(ix proto.Interaction, escalated bool, whyOwner string) string {
 	if v, ok := s.cardAsks.Load(ix.ID); ok {
 		return v.(string)
 	}
+	return inputCardSourceWithWhy(ix, escalated, whyOwner)
+}
+
+// inputCardSourceWithWhy derives the source without Service-owned ask state. It remains the single classification path
+// shared by the ledger and push level.
+func inputCardSourceWithWhy(ix proto.Interaction, escalated bool, whyOwner string) string {
 	if ix.ToolName == "ask_user" { // ask_user with wait false (ask_later.go) does not go through ask
 		if src := questionOwnerSource(ix); src != "" {
 			return src

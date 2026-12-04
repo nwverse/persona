@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -57,12 +58,14 @@ func (s *Service) gmailSearch(ctx context.Context, a *MailAccount, mailbox, quer
 		}
 		for _, tok := range strings.Fields(line)[2:] {
 			n, err := strconv.ParseUint(tok, 10, 32)
-			if err != nil {
+			if err != nil || n == 0 {
 				continue
 			}
 			uids = append(uids, imap.UID(n))
 		}
 	}
+	slices.Sort(uids)
+	uids = slices.Compact(uids)
 	return uids, nil
 }
 

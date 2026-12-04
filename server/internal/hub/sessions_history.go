@@ -173,9 +173,7 @@ func (h *Hub) machineHistory(ctx context.Context, m *Machine, q sessionhistory.Q
 		if err := m.call(cctx, "sessions.history", sub.Params(), &ans); err != nil {
 			return sessionhistory.Page[sessionhistory.Row]{}, err
 		}
-		if sources == nil {
-			sources = ans.Sources
-		}
+		sources = mergeHistorySources(sources, ans.Sources)
 		page := sessionhistory.Page[sessionhistory.Row]{NextCursor: ans.NextCursor, Complete: ans.Complete}
 		if k, err := sessionhistory.DecodeCursor(ans.NextCursor); err == nil && k != nil {
 			// The node read up to its cursor, rows it left out included (a blocked folder's): an empty page of it
@@ -206,12 +204,40 @@ func (h *Hub) machineHistory(ctx context.Context, m *Machine, q sessionhistory.Q
 		return sessionhistory.Part[sessionhistory.Row]{}, []sessionhistory.SourceState{{Machine: id, Reason: reason}}
 	}
 	out := make([]sessionhistory.SourceState, 0, len(sources))
+	allComplete := true
 	for _, s := range sources {
 		s.Machine = id
+		allComplete = allComplete && s.Honored && s.Complete
 		out = append(out, s)
 	}
 	if len(out) == 0 { // a node that names no source: what it gave is all it has
 		out = append(out, sessionhistory.SourceState{Machine: id, Honored: true, Complete: complete})
+	} else if !complete && allComplete {
+		for i := range out {
+			out[i].Complete = false
+		}
 	}
 	return part, out
+}
+
+func mergeHistorySources(acc, next []sessionhistory.SourceState) []sessionhistory.SourceState {
+	for _, s := range next {
+		idx := -1
+		for i := range acc {
+			if acc[i].Source == s.Source && acc[i].Runtime == s.Runtime {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			acc = append(acc, s)
+			continue
+		}
+		acc[idx].Honored = acc[idx].Honored && s.Honored
+		acc[idx].Complete = acc[idx].Complete && s.Complete
+		if acc[idx].Reason == "" && s.Reason != "" {
+			acc[idx].Reason = s.Reason
+		}
+	}
+	return acc
 }

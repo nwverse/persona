@@ -5,9 +5,9 @@
 // sidebar entries, its titles), never a module's code.
 //
 // A module is present only while it is enabled: the hub serves it (the hub flag rule below) and this browser has not
-// switched it off (Settings › General › Optional features, core/module-switch.ts). A module that is not enabled
-// is absent: no sidebar entry, its addresses resolve as unknown ones, and neither its code chunk nor its strings are
-// requested. Its code and its strings load on first use (loadModule), never at start.
+// switched it off (Settings › General › Optional features, core/module-switch.ts). An off module has no sidebar
+// entry and does not load its code or strings. Its page can show a Settings link when the current assistant has it off.
+// Its code and strings load on first use (loadModule), never at start.
 // General owns the permanent browser switches. Labs admits only reversible trials with a stable default and a tracked exit.
 //
 // Field names follow the module contract of #13430 section 4 (`id`, `api`, `needs`, `wants`, `feature`, `shell_places`,
@@ -21,7 +21,8 @@
 // shell_places), standalonePages (a page drawn without the app shell, served by main.tsx; also shell_places),
 // settingsRows (rows in a core Settings page's section, SETTINGS_ROW_PLACES; also `settings`), navItems' `shown`,
 // i18nNamespaces / locales, chatSlots (#13846: ChatView,
-// Composer and Interactions draw what a module's code fills, ChatSlotOutlet), settingsTabs (Settings draws the module's
+// Composer and Interactions draw what a module's code fills, ChatSlotOutlet), shellSlots (#20622: the sidebar, the rail and
+// a narrow screen's page draw what a module keeps live away from its page, core/ShellSlots.tsx; also shell_places), settingsTabs (Settings draws the module's
 // page under its own category) and cardRenderers (a pending card of a kind the core has no card for). Declared but not
 // yet served: wants. registerModule refuses a descriptor that fills it, or that names a slot, a tab or a card kind the
 // shell does not have or keeps for itself, so nothing is silently dropped; loadModule refuses code that does not fill
@@ -29,8 +30,8 @@
 // The other contract fields (hub_routes, mcp_tools, prompt_sections, background_jobs, …) belong to the server.
 //
 // The hub flag rule (agreed for every client on #13844): a module's `feature` is `module.<id>` (moduleFeature). A hub
-// that publishes module flags also announces the marker MODULES_FEATURE. A module with a `feature` is off only when the
-// hello has the marker and lacks the module's flag: an older hub (no marker) or a hub never heard from leaves it on, so
+// that publishes module flags also announces the marker MODULES_FEATURE. The current online assistant's list takes
+// precedence over the hello. A marked list without the module's flag turns it off. With no marker the host leaves it on, so
 // defaults never change and nothing waits on the hello to draw. Each hub's last module flags are remembered per hub
 // (origin and reverse-proxy subpath, #14431) and used on reload until the new hello arrives, so an off module is neither
 // drawn nor fetched while waiting for the hello.
@@ -47,6 +48,7 @@ import type { KBDetail, KBEntry } from "../lib/kb";
 import type { AgentLaunch } from "../lib/new-agent";
 import type { State } from "../lib/store";
 import type { Interaction, Item, Session } from "../lib/types";
+import type { TaskDetailsResponse, TaskSummary } from "../features/tasks/types";
 import { moduleSwitchedOff, subscribeModuleSwitches } from "./module-switch";
 import { readHubModules, rememberHubModules } from "./module-hub-storage";
 
@@ -59,6 +61,37 @@ export { MODULES_FEATURE, moduleFeature } from "./module-flags";
  *  where the comment on ChatSlotComponents says. */
 export type ChatSlot = "composer.trailingAction" | "chat.tail" | "chat.bar" | "interaction.asked";
 export const CHAT_SLOTS: readonly ChatSlot[] = "composer.trailingAction chat.tail chat.bar interaction.asked".split(" ") as ChatSlot[];
+
+/** The typed shell slots a module may fill: what it keeps going outside the page that started it (a voice call, #20622),
+ *  drawn by the shell on every page. A shell slot never loads a module: only code already in draws (a chat page loaded
+ *  it to start what is live), so a first screen without anything live draws and loads nothing. What is live outlives
+ *  the module's switch (#22594): a module turned off while its code is in still draws its live part, since something it
+ *  started (a meeting recording, a call) keeps going and must stay in reach until it ends; the part draws nothing once
+ *  nothing is live. */
+export type ShellSlot = "shell.live";
+export const SHELL_SLOTS: readonly ShellSlot[] = ["shell.live"];
+
+/** A call this device answered (the hub's urgent calls, docs/assistant/urgent-call.md) that a module may take on by its
+ *  `kind` (#19127: the weekly review's meeting walks the review): the call's id and kind, its conversation, and the rest
+ *  of the hub's `GET /api/v1/assistant/calls/{id}` for the module to read what its kind adds. The core names no kind. */
+export interface AnsweredCall {
+  id: string;
+  kind: string;
+  machineId?: string;
+  conversationId?: string;
+  /** The hub's call as read, for the fields the kind adds. */
+  info: Readonly<Record<string, unknown>>;
+}
+
+/** Where the shell draws `shell.live`: the sidebar's foot (a wide screen's column and a narrow screen's drawer), the
+ *  folded rail, and a strip over a narrow screen's page. */
+export type ShellLivePlace = "sidebar" | "rail" | "top";
+
+/** The components a module's code gives for the shell slots its descriptor names: `shell.live` with its place, drawing
+ *  nothing while nothing of the module is live away from its own page. */
+export interface ShellSlotComponents {
+  "shell.live"?: ComponentType<{ place: ShellLivePlace }>;
+}
 
 /** What a chat page hands every chat slot: which conversation it shows, and what of it a slot may read or do. */
 export interface ChatPageProps {
@@ -210,6 +243,61 @@ export interface NewAgentSlotComponents {
   "advanced.options"?: ComponentType<NewAgentSlotProps>;
 }
 
+/** The typed slots a module may fill in Core `/tasks` and `/tasks/:id` (#19908). */
+export type TasksSlot = "tasks.page" | "tasks.detail";
+export const TASKS_SLOTS: readonly TasksSlot[] = ["tasks.page", "tasks.detail"];
+
+/** What Core `/tasks` hands a `tasks.page` slot filler. */
+export interface TasksPageSlotProps {
+  selectedId?: string;
+  /** Scoped manager target for list/board headers (`undefined` follows active hub scope). */
+  manager?: string;
+  /** Effective manager for the open task detail pane. */
+  detailManager: string;
+  /** Core task summaries already loaded by `/tasks` to enrich board rows without redundant reads. */
+  tasks: readonly TaskSummary[];
+  /** Whether the owning manager supports Core task writes. */
+  canWrite: boolean;
+  /** Narrow single-pane viewport. */
+  narrow: boolean;
+  /** Monotonically increments on manual refresh or task mutations. */
+  refreshTick: number;
+  /** Opens a task in Core `/tasks/:id`. */
+  onSelectTask: (id: string, manager?: string) => void;
+  /** Switches back to Core's minimalist flat list view. */
+  onSwitchToBasic: () => void;
+  /** Requests a Core list/board refresh. */
+  onRefresh: () => void;
+  /** Opens Core's quick-create form when writing is supported. */
+  onNewTask?: () => void;
+  /** Optional mobile sidebar toggle. */
+  onToggleSidebar?: () => void;
+  /** Core quick-create form when currently open. */
+  composerSlot?: ReactNode;
+  /** Core detail pane (`TaskDetailView` or empty placeholder). */
+  detailPane: ReactNode;
+}
+
+/** What Core `/tasks/:id` (`TaskDetailView`) hands a `tasks.detail` slot filler. */
+export interface TaskDetailSlotProps {
+  taskId: string;
+  /** Effective owning manager ID. */
+  manager: string;
+  /** Loaded Core task detail envelope. */
+  detail: TaskDetailsResponse;
+  /** Whether the owning manager supports writes. */
+  canWrite: boolean;
+  /** Opens another task in Core `/tasks/:id`. */
+  onOpenTask: (id: string, manager?: string) => void;
+  /** Triggers a Core detail reload after a module-side update. */
+  onMutated: () => void;
+}
+
+export interface TasksSlotComponents {
+  "tasks.page"?: ComponentType<TasksPageSlotProps>;
+  "tasks.detail"?: ComponentType<TaskDetailSlotProps>;
+}
+
 /** A Settings category of the module (#13430 `settings`), in one of Settings' groups. Its words are read before the
  *  module's strings are in (the Settings sidebar, its search), so its keys live in the shell's namespaces. */
 export interface ModuleSettingsTab {
@@ -223,9 +311,11 @@ export interface ModuleSettingsTab {
   group: "assistant" | "device" | "hub" | "labs";
 }
 
-/** What a module's Settings page receives: which of its categories is open. */
+/** What a module's Settings page receives: which of its categories is open, and an optional deep-linked manager. */
 export interface ModuleSettingsProps {
   tab: string;
+  /** Explicit owning manager from a deep link (`?manager=`); omitted follows the current assistant. */
+  manager?: string;
 }
 
 /** What a module's card renderer receives: the pending card (its `kind` is one the module names in `cardRenderers`). */
@@ -327,6 +417,11 @@ export interface ModuleCode {
   KBDetail?: ComponentType<ModuleKBDetailProps>;
   /** What it draws in the chat slots its descriptor names (`chatSlots`). */
   chat?: ChatSlotComponents;
+  /** What it draws in the shell slots its descriptor names (`shellSlots`). */
+  shell?: ShellSlotComponents;
+  /** Takes on an answered call of each kind its descriptor names (`callKinds`): true once it has (it opens its own page
+   *  for the call), false to leave the call to the shell's own voice. */
+  calls?: Readonly<Record<string, (call: AnsweredCall) => boolean>>;
   /** Its Settings pages, by `settingsTabs` key. */
   settings?: Readonly<Record<string, ComponentType<ModuleSettingsProps>>>;
   /** Its Settings › Models sub-pages, by `modelsPages` key. */
@@ -337,6 +432,8 @@ export interface ModuleCode {
   settingsRows?: Partial<Readonly<Record<SettingsRowPlace, ComponentType>>>;
   /** What it draws in the New Agent slots its descriptor names (`newAgentSlots`). */
   newAgent?: NewAgentSlotComponents;
+  /** What it draws in the Tasks slots its descriptor names (`tasksSlots`). */
+  tasks?: TasksSlotComponents;
   /** The page its `standalonePages` open (main.tsx draws what it returns as the whole page, with no app shell), given
    *  the page's address. It takes from the address what must not stay there (a token in the fragment) before App
    *  could read it; null when the address is not one of its pages after all, and the app opens instead. */
@@ -389,8 +486,15 @@ export interface ModuleDescriptor {
   settingsRows?: readonly SettingsRowPlace[];
   /** The New Agent slots it fills; its code's `newAgent` draws each. */
   newAgentSlots?: readonly NewAgentSlot[];
+  /** The Tasks slots it fills; its code's `tasks` draws each. */
+  tasksSlots?: readonly TasksSlot[];
   /** The chat slots it fills; its code's `chat` draws each. */
   chatSlots?: readonly ChatSlot[];
+  /** The shell slots it fills; its code's `shell` draws each, once a page loaded that code. */
+  shellSlots?: readonly ShellSlot[];
+  /** The kinds of answered calls it takes on (a hub call's `kind`, e.g. `review`), handed to its code's `calls`; its code
+   *  loads only once such a call is answered. */
+  callKinds?: readonly string[];
   /** The pending-card kinds it renders, none the core has a card for; its code's `cards` draws each. */
   cardRenderers?: readonly string[];
   /** Its namespaces (`<id>` or `<id>-…`), loaded with its code from the shared or module-local locale directory. */
@@ -409,24 +513,40 @@ export type ModuleState = "on" | "off";
  *  connects the store (connectModuleHub, App.tsx); the router imports this file, so it does not import the store itself.
  *  Until a hello arrives, any remembered module flags for this hub apply; an unseen hub has every module on. */
 type HubState = Pick<State, "features" | "loaded"> & Partial<Pick<State, "conn">>;
+type ManagerModules = {
+  read: () => readonly string[] | undefined;
+  subscribe: (l: () => void) => () => void;
+};
 const NO_HUB: HubState = { features: [], loaded: false };
 let hubState: () => HubState = () => NO_HUB;
+let managerFeatures: readonly string[] | undefined;
 let offHubConn: (() => void) | undefined;
 
 const hasLiveHello = (s: Pick<State, "features"> & Partial<Pick<State, "loaded" | "conn">>) =>
   Boolean(s.features.length || s.loaded || s.conn === "online");
 
-export function connectModuleHub(get: () => HubState, subscribe: (l: () => void) => () => void): void {
+export function connectModuleHub(get: () => HubState, subscribe: (l: () => void) => () => void, manager?: ManagerModules): void {
   offHubConn?.();
   hubState = get;
+  const readManager = () => {
+    const features = manager?.read();
+    managerFeatures = features?.includes(MODULES_FEATURE) ? features : undefined;
+  };
+  const refresh = () => { if (enabledKey() !== lastEnabled) changed(); };
+  readManager();
   // Both hello and reset() replace state.features with a new array reference, so watching reference changes persists
   // every hello's module flags and forgets them on reset() even before a hello has flushed.
   let lastFeatures: readonly string[] = get().features;
-  offHubConn = subscribe(() => {
+  const offHello = subscribe(() => {
     const s = get();
     if (s.features !== lastFeatures) rememberHubModules((lastFeatures = s.features));
-    if (enabledKey() !== lastEnabled) changed();
+    refresh();
   });
+  const offManager = manager?.subscribe(() => {
+    readManager();
+    refresh();
+  });
+  offHubConn = () => { offHello(); offManager?.(); };
   changed();
 }
 
@@ -444,7 +564,7 @@ export const CORE_CARD_KINDS: ReadonlySet<string> = new Set("question plan permi
 export const CORE_PATHS: ReadonlySet<string> = new Set([
   "s", "t", "persona", "j", "workspace-board", "requests", "overview", "history", "tracks", "assistant", "inbox", "messages",
   "starred", "notifications", "routines", "kb", "space", "machines", "terminal", "a", "agents", "compare", "settings", "subscriptions",
-  "extension", "plugin", "todos", "lark-oauth", "api", "login", "share", "admin", "assets",
+  "extension", "plugin", "todos", "tasks", "lark-oauth", "api", "login", "share", "admin", "assets",
 ]);
 /** Core addresses whose deeper paths a module may take as an alias: `/tracks/<slug>` of a space it has its own page for. */
 const ALIASABLE: ReadonlySet<string> = new Set(["tracks"]);
@@ -481,11 +601,17 @@ export function registerModule(d: ModuleDescriptor): void {
   for (const slot of d.chatSlots ?? []) {
     if (!CHAT_SLOTS.includes(slot)) fail(`fills the chat slot "${slot}", which the web shell does not have`);
   }
+  for (const slot of d.shellSlots ?? []) {
+    if (!SHELL_SLOTS.includes(slot)) fail(`fills the shell slot "${slot}", which the web shell does not have`);
+  }
   for (const place of d.settingsRows ?? []) {
     if (!SETTINGS_ROW_PLACES.includes(place)) throw new Error(`module "${d.id}" adds rows to the Settings place "${place}", which the web shell does not have`);
   }
   for (const slot of d.newAgentSlots ?? []) {
     if (!NEW_AGENT_SLOTS.includes(slot)) fail(`fills the New Agent slot "${slot}", which the web shell does not have`);
+  }
+  for (const slot of d.tasksSlots ?? []) {
+    if (!TASKS_SLOTS.includes(slot)) fail(`fills the Tasks slot "${slot}", which the web shell does not have`);
   }
   const ownModelsPages = new Set<string>();
   for (const page of d.modelsPages ?? []) {
@@ -508,6 +634,8 @@ export function registerModule(d: ModuleDescriptor): void {
     if (CORE_CARD_KINDS.has(kind)) fail(`renders the card kind "${kind}", which the core draws`);
   }
   checkUnique(d.cardRenderers, "renders the card kind", (m) => m.cardRenderers);
+  for (const kind of d.callKinds ?? []) if (!/^[a-z][a-z0-9_]*$/.test(kind)) fail(`takes the call kind "${kind}", which is not a call kind`);
+  checkUnique(d.callKinds, "takes the call kind", (m) => m.callKinds);
   const standaloneOwner = (base: string) => [...registry.values()].find((m) => m.standalonePages?.includes(base));
   for (const r of d.routes ?? []) {
     for (const path of routePaths(r)) {
@@ -549,16 +677,23 @@ export function moduleById(id: string): ModuleDescriptor | undefined {
   return registry.get(id);
 }
 
-/** Whether the hub serves a module with this `feature` (the hub flag rule): it names none, the live hello (or before it,
- *  this hub's remembered answer) publishes no module flags, or it includes `feature`. */
+const managerServes = (feature: string | undefined) =>
+  managerFeatures && feature?.startsWith("module.") ? managerFeatures.includes(feature) : undefined;
+
+/** Whether the selected assistant explicitly advertises a module list that leaves this module off. */
+export const moduleDisabledForManager = (d: ModuleDescriptor) => managerServes(d.feature) === false;
+
+/** Module flags follow the selected assistant's publication, with the live or remembered hello as fallback. */
 export function hubServes(feature: string | undefined, s: Pick<State, "features"> & Partial<Pick<State, "loaded" | "conn">> = hubState()): boolean {
   if (!feature) return true;
+  const offered = managerServes(feature);
+  if (offered !== undefined) return offered;
   if (hasLiveHello(s)) return !s.features.includes(MODULES_FEATURE) || s.features.includes(feature);
   const kept = readHubModules();
   return !kept || kept.includes(feature);
 }
 
-/** Whether `d` is there given the hub's hello features (or remembered flags before hello) and this browser's switch. */
+/** Whether `d` is offered and its switch is on in this browser. */
 export function moduleState(d: ModuleDescriptor, s: HubState = hubState()): ModuleState {
   if (moduleSwitchedOff(d.id)) return "off";
   return hubServes(d.feature, s) ? "on" : "off";
@@ -574,14 +709,13 @@ export function enabledModules(s?: HubState): ModuleDescriptor[] {
   return [...registry.values()].filter((d) => moduleState(d, s) === "on");
 }
 
-/** The route a path's segments open when they are an enabled module's page; "absent" when they are the
- *  address of a module that is not there (the router answers it as an unknown address); null when no module has it. */
+/** A module page or its assistant-specific unavailable notice, "absent" for other disabled pages, null when unclaimed. */
 export function moduleRouteAt(segments: readonly string[]): Extract<Route, { name: "module" }> | "absent" | null {
   for (const d of registry.values()) {
     for (const r of d.routes ?? []) {
       const prefix = routePaths(r).find((p) => p.length <= segments.length && p.every((x, i) => segments[i] === x));
       if (!prefix) continue;
-      if (moduleState(d) === "off") return "absent";
+      if (moduleState(d) === "off" && !moduleDisabledForManager(d)) return "absent";
       return { name: "module", module: d.id, base: r.base, path: segments.slice(prefix.length) };
     }
   }
@@ -669,7 +803,9 @@ export function subscribeModules(l: () => void): () => void {
 }
 
 const shownKey = (d: ModuleDescriptor) => (d.navItems ?? []).map((n) => (n.shown && !n.shown.get() ? "-" : "+")).join("");
-const enabledKey = () => [...registry.values()].map((d) => `${d.id}:${moduleState(d)}${shownKey(d)}`).join(",");
+const enabledKey = () => [...registry.values()]
+  .map((d) => `${d.id}:${moduleDisabledForManager(d) ? "unavailable" : moduleState(d)}${shownKey(d)}`)
+  .join(",");
 const snapshot = () => `${revision}|${enabledKey()}`;
 
 /** Re-renders the caller when the enabled modules change; returns a key of their states. */
@@ -688,11 +824,14 @@ function checkCode(d: ModuleDescriptor, code: ModuleCode): ModuleCode {
   const missing = [
     ...(d.mailbox && !code.mailbox ? ["the mailbox"] : []),
     ...miss(d.chatSlots, code.chat as Readonly<Record<string, unknown>> | undefined, "chat slot"),
+    ...miss(d.shellSlots, code.shell as Readonly<Record<string, unknown>> | undefined, "shell slot"),
+    ...miss(d.callKinds, code.calls, "call kind"),
     ...(d.filePreviews?.length && !code.FilePreview ? ["the file preview"] : []),
     ...miss(d.settingsTabs?.map((x) => x.key), code.settings, "Settings category"),
     ...miss(d.modelsPages?.map((x) => x.key), code.modelsPages, "Models page"),
     ...miss(d.settingsRows, code.settingsRows, "Settings rows"),
     ...miss(d.newAgentSlots, code.newAgent as Readonly<Record<string, unknown>> | undefined, "New Agent slot"),
+    ...miss(d.tasksSlots, code.tasks as Readonly<Record<string, unknown>> | undefined, "Tasks slot"),
     ...miss(d.cardRenderers, code.cards, "card kind"),
     ...(d.kbKinds?.length && !code.KBDetail ? [`the knowledge kind "${d.kbKinds[0]}"`] : []),
     ...(d.standalonePages?.length && !code.Standalone ? [`the page of its own /${d.standalonePages[0]}`] : []),
@@ -741,6 +880,31 @@ export function chatSlotFillers<S extends ChatSlot>(slot: S, s?: Pick<State, "fe
     .map((d) => ({ id: d.id, Component: loaded.get(d.id)?.chat?.[slot] as NonNullable<ChatSlotComponents[S]> | undefined }));
 }
 
+/** The modules whose code is in and draws a shell slot (a shell slot never asks for a module's code), on or off: what a
+ *  module keeps live outlives its switch (ShellSlot). */
+export function shellSlotFillers<S extends ShellSlot>(slot: S): { id: string; Component: NonNullable<ShellSlotComponents[S]> }[] {
+  return [...registry.values()]
+    .filter((d) => d.shellSlots?.includes(slot))
+    .flatMap((d) => {
+      const Component = loaded.get(d.id)?.shell?.[slot] as NonNullable<ShellSlotComponents[S]> | undefined;
+      return Component ? [{ id: d.id, Component }] : [];
+    });
+}
+
+/** Hands `call`, just answered here, to the enabled module that takes its kind, loading its code: false when none does,
+ *  it declines, or its code cannot load, and the call goes on as the shell's own (#19127, as the iPhone's core hands a
+ *  review call to the module's ReviewMeetingCall). */
+export async function takeAnsweredCall(call: AnsweredCall, s?: Pick<State, "features" | "loaded">): Promise<boolean> {
+  const d = enabledModules(s).find((m) => m.callKinds?.includes(call.kind));
+  if (!d) return false;
+  try {
+    const code = await loadModule(d.id);
+    return code.calls?.[call.kind]?.(call) ?? false;
+  } catch {
+    return false;
+  }
+}
+
 export { enabledSettingsTabs } from "./module-settings";
 
 /** The enabled modules' Settings › Models sub-pages. */
@@ -784,6 +948,16 @@ export function newAgentSlotFillers<S extends NewAgentSlot>(
   return enabledModules(s)
     .filter((d) => d.newAgentSlots?.includes(slot))
     .map((d) => ({ id: d.id, Component: loaded.get(d.id)?.newAgent?.[slot] as NonNullable<NewAgentSlotComponents[S]> | undefined }));
+}
+
+/** The enabled modules that fill a Tasks slot, each with what its code draws there once it is in. */
+export function tasksSlotFillers<S extends TasksSlot>(
+  slot: S,
+  s?: Pick<State, "features" | "loaded">,
+): { id: string; Component: NonNullable<TasksSlotComponents[S]> | undefined }[] {
+  return enabledModules(s)
+    .filter((d) => d.tasksSlots?.includes(slot))
+    .map((d) => ({ id: d.id, Component: loaded.get(d.id)?.tasks?.[slot] as NonNullable<TasksSlotComponents[S]> | undefined }));
 }
 
 /** The enabled module that renders a card kind. */

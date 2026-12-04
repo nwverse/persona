@@ -78,52 +78,92 @@ func (u *updater) carryPreflightLocked(r *update.Published) {
 	}
 }
 
-// candidatePreflight reads live facts only for explicitly selected checks. bin is the verified Hub program actually
-// being adopted. A release check can temporarily stage it when the release opts in to candidate-side checks.
+// candidatePreflight checks the active database generations independently of the install journal. A release check
+// can temporarily stage the verified Hub program. Development preview has no pinned program to test yet.
 func (u *updater) candidatePreflight(ctx context.Context, r *update.Published, bin string) ([]proto.HubUpgradeCheck, string) {
+	checks, problem, _ := u.preflightCandidate(ctx, r, bin)
+	return checks, problem
+}
+
+func (u *updater) preflightCandidate(ctx context.Context, r *update.Published, bin string) (findings []proto.HubUpgradeCheck, problem string, plan installupgrade.CutoverPlan) {
+	unavailable := func(err error) ([]proto.HubUpgradeCheck, string, installupgrade.CutoverPlan) {
+		findings, reason := u.preflightUnavailable(err)
+		return findings, reason, installupgrade.CutoverPlan{}
+	}
 	m := r.Manifest
 	appFloor := m.MinAppBuild
 	if appFloor <= proto.MinAppBuild {
 		appFloor = 0
 	}
-	if len(m.HubPreflight) == 0 && appFloor == 0 && m.MinClientProtocol <= 0 {
-		return nil, ""
+	var activeHub *db.DB
+	if u.h != nil && (bin != "" || r.Development == nil) {
+		// A running Hub already has its active pool. Use its actual database for the generation check.
+		activeHub, _ = u.h.store.(*db.DB)
+	}
+	if activeHub == nil && len(m.HubPreflight) == 0 && appFloor == 0 && m.MinClientProtocol <= 0 {
+		return nil, "", plan
 	}
 	policy, err := installupgrade.ParseHubPolicy(m.HubPreflight)
 	if err != nil {
-		return u.preflightUnavailable(err)
+		return unavailable(err)
 	}
 	candidateCommand := !policy.Empty()
 	policy = policy.WithClientFloors(appFloor, m.MinClientProtocol)
-	if policy.Empty() {
-		return nil, ""
-	}
 	ctx, cancel := context.WithTimeout(ctx, updateRequestLimit)
 	defer cancel()
-	matches, reason := u.breakingTopology(ctx, policy)
-	if reason != "" {
-		return []proto.HubUpgradeCheck{topologyFinding(reason)}, reason
-	}
-	// PR 3 can evaluate a controlled transition. Admitting such a switch also needs a stopped, verified backup.
-	if matches {
-		return []proto.HubUpgradeCheck{topologyFinding("upgrade_controlled_runner")}, "upgrade_controlled_runner"
-	}
 	snapshot := policy.NewSnapshot(m.Build, m.Protocol)
+	hubFrom, managerFrom := policy.MigrationGenerations()
+	if activeHub == nil && (hubFrom != 0 || managerFrom != 0) {
+		if u.h.cfg == nil {
+			return []proto.HubUpgradeCheck{topologyFinding("upgrade_database")}, "upgrade_database", plan
+		}
+		activeHub, err = db.Attach(ctx, u.h.cfg.DatabaseURL, db.HubSet)
+		if err != nil {
+			return []proto.HubUpgradeCheck{topologyFinding("upgrade_database")}, "upgrade_database", plan
+		}
+		defer activeHub.Close()
+	}
+	if activeHub != nil {
+		databases, err := inspectHubDatabases(ctx, u.h.cfg, activeHub, policy)
+		if err != nil {
+			u.h.logf("update: cannot select active databases: %v", err)
+			return []proto.HubUpgradeCheck{topologyFinding("upgrade_database")}, "upgrade_database", plan
+		}
+		plan = databases.plan
+		if reason := u.breakingTopology(ctx, plan, databases.split); reason != "" {
+			return []proto.HubUpgradeCheck{topologyFinding(reason)}, reason, plan
+		}
+		for _, active := range databases.startupTracks() {
+			snapshot.RequireDatabaseStartup(active.track, active.generation, active.ledger.CompatibilitySnapshot(active.track))
+		}
+		// Undeclared releases retain the baseline contract. A candidate declaring preflight must attest
+		// to its write windows even on a generation-one installation.
+		if !policy.Declared() {
+			if checks := snapshot.BaselineDatabaseWriteChecks(); len(checks) != 0 {
+				return checks, "upgrade_database", plan
+			}
+		} else {
+			candidateCommand = true
+		}
+	}
+	if policy.Empty() && !candidateCommand {
+		return nil, "", plan
+	}
 	if policy.ReadsClients() {
 		if err := u.collectUpgradeClients(ctx, &snapshot); err != nil {
-			return u.preflightUnavailable(err)
+			return unavailable(err)
 		}
 	}
 	if policy.ReadsHubConfig() {
 		raw, err := os.ReadFile(filepath.Join(u.h.cfg.dir, "hub.json"))
 		if err != nil || !json.Valid(raw) {
-			return u.preflightUnavailable(errors.New("cannot read Hub configuration for the declared check"))
+			return unavailable(errors.New("cannot read Hub configuration for the declared check"))
 		}
 		policy.ReadHubConfig(&snapshot, raw)
 	}
 	if policy.ReadsExtensions() {
 		if err := u.collectUpgradeExtensions(ctx, policy, &snapshot); err != nil {
-			return u.preflightUnavailable(err)
+			return unavailable(err)
 		}
 	}
 	var checks []proto.HubUpgradeCheck
@@ -131,24 +171,24 @@ func (u *updater) candidatePreflight(ctx context.Context, r *update.Published, b
 		if bin == "" {
 			dir, err := os.MkdirTemp("", "persona-hub-preflight-")
 			if err != nil {
-				return u.preflightUnavailable(err)
+				return unavailable(err)
 			}
 			defer os.RemoveAll(dir)
 			bin, err = u.stageHubPreflight(ctx, r, dir)
 			if err != nil {
-				return u.preflightUnavailable(err)
+				return unavailable(err)
 			}
 		}
 		checks, err = installupgrade.RunHubPreflight(ctx, bin, policy, snapshot)
 	} else {
 		// A release may raise a client floor without opting in to the command. Development
 		// preview can only evaluate known requirements until the pinned programs are built.
-		checks, err = policy.Evaluate(ctx, snapshot)
+		checks = policy.Evaluate(snapshot)
 	}
 	if err != nil {
-		return u.preflightUnavailable(err)
+		return unavailable(err)
 	}
-	return checks, ""
+	return checks, "", plan
 }
 
 func (u *updater) preflightUnavailable(err error) ([]proto.HubUpgradeCheck, string) {

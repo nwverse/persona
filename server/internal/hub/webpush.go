@@ -669,7 +669,7 @@ func todoID(v any) string {
 
 // webPushTag is the tag the service worker shows msg under, the one the page gives the same event (web
 // lib/attention-signals.ts notify): `<machine>/<session>#needs` or `#finished`, `card:<id>#needs` for a card no session
-// has, `todo:<id>`, `alert:<id>`; "" for one that replaces nothing. The Topic is made from it, so pushes waiting at the
+// has, `todo:<id>`, `call:<id>` for an urgent call's ring (urgent_call_web.go), `alert:<id>`; "" for one that replaces nothing. The Topic is made from it, so pushes waiting at the
 // push service replace each other the way the notifications do; one with no tag goes without a Topic (TopicFor).
 func webPushTag(msg map[string]any) string {
 	str := func(k string) string { s, _ := msg[k].(string); return s }
@@ -690,6 +690,10 @@ func webPushTag(msg map[string]any) string {
 		if t := str("todo_id"); t != "" {
 			return "todo:" + t
 		}
+	case "call":
+		if id := str("id"); id != "" {
+			return "call:" + id
+		}
 	}
 	if id := str("id"); id != "" {
 		return "alert:" + id
@@ -700,7 +704,7 @@ func webPushTag(msg map[string]any) string {
 // webPushUrgency: something waiting on the user goes at once, even to a browser saving battery.
 func webPushUrgency(kind string) string {
 	switch kind {
-	case "interaction", "reply", "assistant":
+	case "interaction", "reply", "assistant", "call":
 		return webpush.UrgencyHigh
 	}
 	return webpush.UrgencyNormal

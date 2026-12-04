@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"net/url"
 	"path"
 	"regexp"
@@ -53,8 +54,11 @@ type ConnectorItem struct {
 	// connector_gate rule allow: the user confirms them on the phone whatever the rules say (a deny rule still denies).
 	// The user's own sends in the app are not gated, so not affected.
 	ConfirmAlways []string `json:"confirm_always,omitempty"`
-	PollSeconds   int      `json:"poll_seconds,omitempty"`
-	Kinds         []string `json:"kinds,omitempty"`
+	// WritePolicies are the connector's promises about some of its write actions (connector.Manifest.WritePolicies,
+	// docs/extensions/connectors.md "Write policies"): reversible, the resource argument and a hub-guarded ledger.
+	WritePolicies []connectorwire.WritePolicy `json:"write_policies,omitempty"`
+	PollSeconds   int                         `json:"poll_seconds,omitempty"`
+	Kinds         []string                    `json:"kinds,omitempty"`
 	// KindDescriptions tell the models what each kind of its inbox things is (the "kind: ..." line in the inbox's prompts), by
 	// kind: a plugin's connector says it itself (a built-in one has prompts/inbox/kinds/<id>.md).
 	KindDescriptions map[string]string `json:"kind_descriptions,omitempty"`
@@ -568,6 +572,9 @@ var Points = map[string]Point{
 				return c.ID, fmt.Errorf("connector %s: confirm_always pattern %q is not a valid action pattern (path.Match)", c.ID, p)
 			}
 		}
+		if err := connectorwire.CheckWritePolicies(c.ID, c.WritePolicies, connectorwire.KeptVerb); err != nil {
+			return c.ID, fmt.Errorf("connector %s: %w", c.ID, err)
+		}
 		if len(c.ArchiveSources) > 4 {
 			return c.ID, errors.New("connector " + c.ID + ": more than 4 archive_sources")
 		}
@@ -988,6 +995,16 @@ var Points = map[string]Point{
 			return id, fmt.Errorf("text_lookup %s: languages only \"en\" for now", id)
 		}
 		return id, nil
+	}},
+	// code_intelligence: a provider the built-in file viewer asks where a name is defined, implemented and used, what it
+	// is and what a file holds (code_intel.status / definition / implementation / references / hover / symbols,
+	// code_intelligence.schema.json; docs/extensions/extensions.md "Code intelligence for the file viewer").
+	"code_intelligence": {Name: "code_intelligence", Namespace: "code_intel", Version: 1, NeedsRPC: true, Item: func(raw json.RawMessage) (string, error) {
+		var a CodeIntelligenceItem
+		if err := strict(raw, &a); err != nil {
+			return "", err
+		}
+		return a.ID.String(), checkCodeIntelligence(a)
 	}},
 	"voice": {Name: "voice", Namespace: "voice", Version: 1, NeedsHTTP: true, Item: func(raw json.RawMessage) (string, error) {
 		var v VoiceItem

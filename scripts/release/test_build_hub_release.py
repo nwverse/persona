@@ -124,7 +124,8 @@ class ManagerPackageScopeTests(unittest.TestCase):
             'ALL_PROXY', 'all_proxy', 'NO_PROXY', 'no_proxy')}
         _, calls, _ = self.build(parent_environment=proxies)
         tests = [env for args, env in calls if args[:2] == ['go', 'test'] and args[2:3] != ['-list']]
-        self.assertEqual(len(tests), 8)  # the other packages, three assistant and three node partitions, the race run
+        # the other packages, three assistant and three node partitions, the race run, the release checks
+        self.assertEqual(len(tests), 9)
         for environment in tests:
             self.assertFalse(set(proxies) & set(environment))
         # Network preparation and production artifact construction retain the
@@ -154,6 +155,16 @@ class ManagerPackageScopeTests(unittest.TestCase):
         listings = [args for args, _ in calls if args[:3] == ['go', 'test', '-list']]
         self.assertEqual(len(listings), 2)
         self.assertEqual(environments[0]['GOFLAGS'], '-trimpath')
+
+    def test_every_server_test_run_includes_the_slow_tests(self):
+        _, calls, _ = self.build()
+        tests = [env for args, env in calls if args[:2] == ['go', 'test'] and args[2:3] != ['-list']]
+        self.assertEqual(len(tests), 9)
+        for environment in tests:
+            self.assertEqual(environment['PERSONA_SLOW_TESTS'], '1')
+        builds = [env for args, env in calls if args[:2] == ['go', 'build']]
+        self.assertTrue(builds)
+        self.assertFalse([env for env in builds if 'PERSONA_SLOW_TESTS' in env])
 
     def test_partition_listing_and_runs_share_trimpath_and_existing_goflags(self):
         _, calls, _ = self.build(parent_environment={'GOFLAGS': '-mod=readonly'})
@@ -187,6 +198,21 @@ class ManagerPackageScopeTests(unittest.TestCase):
         generate = args.index(['go', 'generate', './internal/runtimepkg'])
         self.assertEqual(args.count(['go', 'generate', './internal/runtimepkg']), 1)
         self.assertLess(generate, next(i for i, a in enumerate(args) if a[:2] == ['go', 'test']))
+
+    def test_release_checks_run_the_runtime_package_budget(self):
+        # TestDistBudget builds only with the releasecheck tag: `go test ./...` leaves it out, and the release runs it,
+        # here and in publish.sh. go test -run matches nothing, silently, once the test or its tag is renamed.
+        _, calls, _ = self.build()
+        command = ['go', 'test', '-tags', 'releasecheck', '-count=1', '-run', '^TestDistBudget$', '-v',
+                   './internal/runtimepkg']
+        self.assertIn(command, [args for args, _ in calls])
+        repo = Path(__file__).resolve().parents[2]
+        source = (repo / 'server/internal/runtimepkg/dist_budget_test.go').read_text()
+        self.assertTrue(source.startswith('//go:build releasecheck\n'))
+        self.assertIn('\nfunc TestDistBudget(t *testing.T) {\n', source)
+        publish = (repo / 'scripts/release/publish.sh').read_text()
+        self.assertIn("(cd server && go test -tags releasecheck -count=1 -run '^TestDistBudget$' -v ./internal/runtimepkg)",
+                      publish)
 
     def test_web_client_is_scanned_as_built_then_precompressed_before_go_build(self):
         out, calls, _ = self.build()
@@ -350,6 +376,71 @@ class ManagerPackageScopeTests(unittest.TestCase):
                 builder.main()
             self.assertEqual([p.name for p in webdist.iterdir()], ['README.md'])
             self.assertTrue(kept.exists())
+
+    def test_python_suite_discovery_skips_non_unittest_cli_scripts(self):
+        with tempfile.TemporaryDirectory() as repo_dir:
+            root = Path(repo_dir)
+            webdist = root / 'server/internal/hub/webdist'
+            webdist.mkdir(parents=True)
+            (webdist / 'README.md').write_text('fixture')
+            (root / 'server/build-tags.txt').write_text('public\n')
+            (root / 'scripts/test').mkdir(parents=True)
+            (root / 'scripts/test/test_real_suite.py').write_text(
+                'import unittest\nclass Sample(unittest.TestCase):\n    pass\n', encoding='utf-8')
+            (root / 'scripts/test/test_cli_verifier.py').write_text(
+                '#!/usr/bin/env python3\nimport argparse\n', encoding='utf-8')
+            (root / 'scripts/node_modules').mkdir(parents=True)
+            (root / 'scripts/node_modules/test_ignored.py').write_text(
+                'import unittest\n', encoding='utf-8')
+
+            calls = []
+            with patch('sys.argv', ['builder', '--out', str(root / 'out'),
+                                    '--build', '202611070001', '--update-url', 'https://example.invalid/dl']), \
+                    patch.dict('sys.modules', self._fake_test_modules()), \
+                    patch.object(builder, '__file__', str(root / 'scripts/release/build_hub_release.py')), \
+                    patch.object(builder.shutil, 'copytree'), \
+                    patch.object(builder.subprocess, 'check_output',
+                                 side_effect=lambda args, **kw: (
+                                     json.dumps({'GOCACHE': '/c', 'GOMODCACHE': '/m', 'GOPATH': '/g', 'GOFLAGS': ''}).encode()
+                                     if args[:2] == ['go', 'env']
+                                     else ('example/server/internal/kb\n' if args[:2] == ['go', 'list']
+                                           else ('a' * 40 if args[1] == 'rev-parse' else b''))
+                                 )), \
+                    patch.object(builder, 'run', side_effect=lambda args, cwd, env=None: calls.append(args)), \
+                    patch.object(builder, 'run_together', lambda *a, **kw: None), \
+                    patch.object(builder, 'package_release', return_value={
+                        'version': 'master-' + 'a' * 12 + '-202611070001',
+                        'build': 202611070001, 'commit': 'a' * 40, 'files': {'linux-amd64': {}},
+                    }):
+                builder.main()
+
+            unittest_stems = [args[-1] for args in calls if '-m' in args and 'unittest' in args]
+            self.assertEqual(unittest_stems, ['test_real_suite'])
+
+    def test_write_json_fsyncs_replaces_atomically_and_cleans_temp_on_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory)
+            target = out / 'latest.json'
+            target.write_text('{"build": 1}\n', encoding='utf-8')
+
+            with patch.object(builder.os, 'replace', side_effect=OSError('simulated replace failure')):
+                with self.assertRaises(OSError):
+                    builder.write_json(target, {'build': 2})
+            self.assertEqual(json.loads(target.read_text(encoding='utf-8')), {'build': 1})
+            self.assertEqual([p.name for p in out.iterdir()], ['latest.json'])
+
+            fsync_calls = []
+            real_fsync = builder.os.fsync
+
+            def record_fsync(fd):
+                fsync_calls.append(fd)
+                return real_fsync(fd)
+
+            with patch.object(builder.os, 'fsync', side_effect=record_fsync):
+                builder.write_json(target, {'build': 2})
+            self.assertEqual(len(fsync_calls), 1)
+            self.assertEqual(json.loads(target.read_text(encoding='utf-8')), {'build': 2})
+            self.assertEqual([p.name for p in out.iterdir()], ['latest.json'])
 
 
 if __name__ == '__main__':

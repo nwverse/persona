@@ -1,8 +1,9 @@
 // Calendar projection for Personal To-dos (GET /api/v1/modules/personal-todos/calendar).
 // Supports Month and Day views with civil-date grouping, armed reminder indicators, and schedule-only task links.
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatDate, t } from "../../i18n";
 import { errorText } from "../../lib/api";
+import { useShownManager } from "../../lib/manager-choice";
 import {
   addDays,
   calendarDays,
@@ -43,16 +44,20 @@ function formatDayHeading(ms: number): string {
 }
 
 export function PersonalCalendarView({
+  manager,
   refreshSeq,
   onSelectEntry,
   onToggleEntryDone,
   onAddForDay,
 }: {
+  manager?: string;
   refreshSeq: number;
   onSelectEntry: (entry: PersonalCalendarEntry) => void;
   onToggleEntryDone: (entry: PersonalCalendarEntry) => void;
   onAddForDay: (day: string) => void;
 }) {
+  const shown = useShownManager();
+  const activeManager = manager ?? shown;
   const phone = useMedia(PHONE);
   const now = useNow(60_000);
   const first = useMemo(() => weekStartDay(), []);
@@ -64,35 +69,47 @@ export function PersonalCalendarView({
   const [timeZone, setTimeZone] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const loadSeq = useRef(0);
+  const loadAbort = useRef<AbortController | null>(null);
 
   const days = useMemo(() => calendarDays(mode, anchor, first), [mode, anchor, first]);
   const fromDay = dayKey(days[0]!);
   const toDay = dayKey(addDays(days[days.length - 1]!, 1));
 
-  const load = useCallback(
-    async (signal?: AbortSignal) => {
-      setLoading(true);
-      setError("");
-      try {
-        const res = await fetchPersonalCalendar(fromDay, toDay, showDone, signal);
-        if (signal?.aborted) return;
-        setEntries(res.entries);
-        setTimeZone(res.time_zone);
-      } catch (e) {
-        if (signal?.aborted) return;
-        setError(errorText(e));
-      } finally {
-        if (!signal?.aborted) setLoading(false);
-      }
-    },
-    [fromDay, toDay, showDone],
-  );
+  const load = useCallback(async () => {
+    loadAbort.current?.abort();
+    const controller = new AbortController();
+    loadAbort.current = controller;
+    const seq = ++loadSeq.current;
+    setLoading(true);
+    setError("");
+    try {
+      const res = await fetchPersonalCalendar(fromDay, toDay, showDone, controller.signal);
+      if (seq !== loadSeq.current || controller.signal.aborted) return;
+      setEntries(res.entries);
+      setTimeZone(res.time_zone);
+    } catch (e) {
+      if (seq !== loadSeq.current || controller.signal.aborted) return;
+      setError(errorText(e));
+    } finally {
+      if (seq === loadSeq.current && !controller.signal.aborted) setLoading(false);
+    }
+  }, [fromDay, toDay, showDone]);
 
   useEffect(() => {
-    const controller = new AbortController();
-    void load(controller.signal);
-    return () => controller.abort();
-  }, [load, refreshSeq]);
+    setEntries([]);
+    setTimeZone("");
+    setError("");
+  }, [activeManager]);
+
+  useEffect(() => {
+    void load();
+    return () => {
+      loadSeq.current++;
+      loadAbort.current?.abort();
+      loadAbort.current = null;
+    };
+  }, [load, refreshSeq, activeManager]);
 
   const byDay = useMemo(() => {
     const map = new Map<string, PersonalCalendarEntry[]>();
@@ -334,6 +351,7 @@ export function PersonalCalendarView({
                       <CalendarAgendaRow
                         key={entry.id}
                         entry={entry}
+                        manager={activeManager}
                         onSelect={onSelectEntry}
                         onToggleDone={onToggleEntryDone}
                       />
@@ -350,6 +368,7 @@ export function PersonalCalendarView({
                       <CalendarAgendaRow
                         key={entry.id}
                         entry={entry}
+                        manager={activeManager}
                         onSelect={onSelectEntry}
                         onToggleDone={onToggleEntryDone}
                       />
@@ -367,10 +386,12 @@ export function PersonalCalendarView({
 
 function CalendarAgendaRow({
   entry,
+  manager,
   onSelect,
   onToggleDone,
 }: {
   entry: PersonalCalendarEntry;
+  manager?: string;
   onSelect: (entry: PersonalCalendarEntry) => void;
   onToggleDone: (entry: PersonalCalendarEntry) => void;
 }) {
@@ -381,7 +402,7 @@ function CalendarAgendaRow({
         const ms = parseDayKey(entry.day);
         return ms !== undefined && ms + 86_400_000 - 1 < Date.now();
       })()));
-  const taskRoute = entry.schedule_only ? delegatedTaskRoute(entry.id) : null;
+  const taskRoute = entry.schedule_only ? delegatedTaskRoute(entry.id, manager) : null;
 
   return (
     <div

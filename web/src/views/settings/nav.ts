@@ -7,16 +7,11 @@ import { enabledSettingsTabs } from "../../core/module-settings";
 import { t } from "../../i18n";
 import { settingsTab } from "../../lib/channels";
 import type { IconName } from "../../ui/icons";
-import { AGENT_KINDS, SUB } from "../../lib/settings-href";
+import { AGENT_KINDS, SUB, integrationManager, type IntegrationsRoute } from "../../lib/settings-href";
+import { isLegacyIntegrationTab, parseSettingsPath } from "../../lib/deep-links";
 import type { AgentTab, CoreTab, SettingsSection, Tab } from "../../lib/settings-href";
 import { INTEGRATIONS_SETTINGS_REGISTRATION } from "./integrations-registration";
-import {
-  integrationManager,
-  isLegacyIntegrationTab,
-  parseSettingsPath,
-  readIntegrationsAddress,
-  type IntegrationsRoute,
-} from "./integrations-route";
+import { readIntegrationsAddress } from "./integrations/compat/legacy-routes";
 
 export { AGENT_KINDS, settingsHref } from "../../lib/settings-href";
 export type { AgentTab, CoreTab, ModuleTab, SettingsSection, Tab } from "../../lib/settings-href";
@@ -115,6 +110,10 @@ export const isCoreTab = (k: string): k is CoreTab => (TABS as string[]).include
 /** Whether a key is an enabled module's category. */
 export const isModuleTab = (k: string): boolean => !isCoreTab(k) && enabledSettingsTabs().some((m) => m.key === k);
 
+/** Whether a key is an enabled module's assistant-scoped Settings category. */
+export const isAssistantModuleTab = (k: string): boolean =>
+  !isCoreTab(k) && enabledSettingsTabs().some((m) => m.key === k && m.group === "assistant");
+
 /** A category's words and icon: the core's own, or what its module's descriptor says (read even while the module is
  *  off, for a page left open as it goes). */
 export function tabInfo(k: Tab): { label: string; icon: IconName; hint: string } {
@@ -142,6 +141,9 @@ export function navGroups(integrationsV2 = false): { key: NavGroup; tabs: Tab[] 
  *  pick changes (an item is one assistant's). */
 export const ASSISTANT_TABS: ReadonlySet<Tab> = new Set<Tab>(NAV_GROUPS[0].tabs);
 
+/** Core assistant-group tabs plus any enabled module tab registered under group `"assistant"`. */
+export const isAssistantGroupTab = (k: Tab): boolean => ASSISTANT_TABS.has(k) || isAssistantModuleTab(k);
+
 /** The category and item a URL's query names; `tab` is null when it names none (the phone's list). */
 export function settingsAt(search: string, hash = ""): { tab: Tab | null; sub: string | null; section: SettingsSection | null } {
   const q = new URLSearchParams(search);
@@ -168,7 +170,7 @@ export function redirectLegacySettings(
   hash: string,
   path = "/settings",
   integrationsV2: boolean | "loading" = false,
-  integration = readIntegrationsAddress(search, path),
+  integration = readIntegrationsAddress(search, path, hash),
 ): string | null {
   if (integration?.route.view.kind === "unavailable") return null;
   const redirected = INTEGRATIONS_SETTINGS_REGISTRATION.redirectAddress(search, hash, path, integrationsV2, integration);
@@ -186,6 +188,9 @@ export function redirectLegacySettings(
     if (pathRoute.manager && !q.get("manager")) {
       q.set("manager", pathRoute.manager);
     }
+  } else if (path === "/settings/persona" || path === "/settings/persona/") {
+    changed = true;
+    q.set("tab", "persona");
   }
 
   const old = settingsTab(q.get("tab"));

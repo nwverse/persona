@@ -11,6 +11,7 @@ import { chosenManager, onManagerChoice, shownManager, stampedHeaders } from "..
 import {
   buildUnifiedNotifications,
   filterUnifiedNotifications,
+  notificationHeldReasonKey,
   runsToFallbackNotifications,
   type AssistantNotification,
   type InteractionHistoryRecord,
@@ -20,6 +21,7 @@ import {
   type UnifiedNotificationTypeFilter,
 } from "../lib/notifications-timeline";
 import { isResumed } from "../lib/reconnect";
+import { cardState } from "../lib/card-focus";
 import { href, onLinkClick } from "../lib/router";
 import type { Run } from "../lib/routines";
 import { onHubEvent, useStore } from "../lib/store";
@@ -134,6 +136,7 @@ function NotificationRow({
   const badge = itemTypeBadge(item);
   const title = itemTitle(item);
   const summary = routineSummaryFallback(item);
+  const heldReasonKey = notificationHeldReasonKey(item.held, item.heldReason);
   const outcome = item.status === "replied" ? itemOutcomeText(item) : undefined;
   const parsedAt = item.at ? Date.parse(item.at) : NaN;
   const timeText = Number.isNaN(parsedAt) ? "" : ago(item.at, nowMs);
@@ -165,6 +168,11 @@ function NotificationRow({
             {item.held && (
               <span className="inline-flex h-5 shrink-0 items-center rounded-full bg-field px-1.5 text-submeta font-medium text-ink-3">
                 {t("notifications.badge_held")}
+              </span>
+            )}
+            {heldReasonKey && (
+              <span data-notification-held-reason className="min-w-0 break-words text-submeta text-ink-3">
+                {t(`notifications.${heldReasonKey}`)}
               </span>
             )}
             {item.runStatus === "failed" && (
@@ -199,7 +207,13 @@ function NotificationRow({
             <a
               data-notification-primary-link
               href={href(item.primaryLink.route)}
-              onClick={(e) => onLinkClick(e, item.primaryLink!.route)}
+              onClick={(e) => onLinkClick(
+                e,
+                item.primaryLink!.route,
+                isUnhandled && item.kind === "interaction" && item.id.startsWith("ix:") && item.primaryLink!.route.name !== "request"
+                  ? cardState(item.id.slice(3))
+                  : null,
+              )}
               className="inline-flex h-7 items-center gap-1 rounded-control bg-field px-2.5 text-label font-medium text-ink transition-colors hover:bg-hover"
             >
               <span>{linkLabel(item.primaryLink)}</span>
@@ -443,7 +457,7 @@ function NotificationsPage({ scope, onToggleSidebar }: { scope: number; onToggle
 
   return (
     <div className="flex h-full flex-col" data-notifications-page>
-      <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-5">
+      <header className="flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4">
         <IconButton icon="sidebar" label={t("home.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
         <Icon name="bell" size={16} stroke={2.1} className="shrink-0 text-ink-2" />
         <h1 className="min-w-0 truncate text-base font-semibold text-ink">{t("notifications.title")}</h1>

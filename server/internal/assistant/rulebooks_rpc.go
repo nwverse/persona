@@ -22,6 +22,33 @@ import (
 // only type rule entries of a rulebook the owner set up (no other memory), the writer (the owner on the extension's
 // app screen, or a conversation of the rulebook's writer roles) and the atomic ledger write.
 
+// entriesWriteRawEntry carries an entry's wire bytes untouched until the
+// write boundary decodes them through AssistantEntry.UnmarshalJSONStrict.
+// It is a named opaque type instead of a json.RawMessage struct field, which
+// the wire-type ratchet counts as a raw-json weak type.
+type entriesWriteRawEntry json.RawMessage
+
+// UnmarshalJSON keeps the entry's bytes verbatim for the separate strict pass.
+func (e *entriesWriteRawEntry) UnmarshalJSON(data []byte) error {
+	*e = entriesWriteRawEntry(append([]byte(nil), data...))
+	return nil
+}
+
+// entriesWriteRawParams is the strict-decoding shape of the entries.write
+// envelope: Entry stays raw so AssistantEntry.UnmarshalJSONStrict can vet it on
+// its own, because the outer decoder's DisallowUnknownFields cannot cross the
+// custom UnmarshalJSON.
+//
+// keep in sync with assistantwire.EntriesWriteParams
+type entriesWriteRawParams struct {
+	Entry          entriesWriteRawEntry          `json:"entry"`
+	OwnerUIToken   string                        `json:"owner_ui_token,omitempty"`
+	CallerSession  string                        `json:"caller_session,omitempty"`
+	ReplaceIDs     []assistantwire.LedgerEntryID `json:"replace_ids,omitempty"`
+	ExpectedHeadID assistantwire.LedgerEntryID   `json:"expected_head_id,omitempty"`
+	IdempotencyKey string                        `json:"idempotency_key,omitempty"`
+}
+
 // rulebooksRequest answers the managed rulebook calls; false for any other method.
 func (s *Service) rulebooksRequest(ctx context.Context, method string, params json.RawMessage) (any, bool, error) {
 	switch method {
@@ -37,9 +64,25 @@ func (s *Service) rulebooksRequest(ctx context.Context, method string, params js
 		}
 		return assistantwire.RulebooksListResult{Rulebooks: s.LoadRulebooks(ctx)}, true, nil
 	case assistantwire.MethodAssistantEntriesWrite:
-		var p assistantwire.EntriesWriteParams
-		if err := strictParams(method, params, &p); err != nil {
+		// The entry bytes are decoded apart from the envelope: the outer
+		// decoder's DisallowUnknownFields cannot cross AssistantEntry's custom
+		// UnmarshalJSON, so the entry gets its own strict decode and an unknown
+		// field inside it fails the write instead of being silently dropped.
+		var raw entriesWriteRawParams
+		if err := strictParams(method, params, &raw); err != nil {
 			return nil, true, err
+		}
+		p := assistantwire.EntriesWriteParams{
+			OwnerUIToken:   raw.OwnerUIToken,
+			CallerSession:  raw.CallerSession,
+			ReplaceIDs:     raw.ReplaceIDs,
+			ExpectedHeadID: raw.ExpectedHeadID,
+			IdempotencyKey: raw.IdempotencyKey,
+		}
+		if len(raw.Entry) > 0 {
+			if err := p.Entry.UnmarshalJSONStrict([]byte(raw.Entry)); err != nil {
+				return nil, true, conversationsInvalid(method, err.Error())
+			}
 		}
 		out, err := s.writeRulebookEntry(ctx, p, time.Now())
 		return out, true, err
@@ -64,10 +107,12 @@ func (s *Service) ruleEntriesDB() ruleEntriesStore {
 	return st
 }
 
-// rulebookWriter is who makes a managed write: the extension, and whether the owner made it on its app screen.
+// rulebookWriter is who makes a managed write: the extension, and whether the owner made it on its app screen, or the
+// conversation whose writer role the hub checked (session).
 type rulebookWriter struct {
 	extension string
 	owner     bool
+	session   string
 }
 
 // rulebookWriterFor checks that the write may be made to cfg: by the owner on the extension's app screen (the
@@ -82,7 +127,7 @@ func (s *Service) rulebookWriterFor(ctx context.Context, method string, cfg assi
 		return rulebookWriter{extension: ext, owner: true}, nil
 	}
 	if s.rulebookWriterRole(ctx, cfg, callerSession) {
-		return rulebookWriter{extension: ext}, nil
+		return rulebookWriter{extension: ext, session: strings.TrimSpace(callerSession)}, nil
 	}
 	return rulebookWriter{}, &rpc.Error{Code: "permission_denied", Message: method + ": rulebook " + cfg.Slug + " takes this write only from the owner on the app screen or a conversation of its writer roles"}
 }
@@ -122,6 +167,19 @@ func (s *Service) rulebookWriterRole(ctx context.Context, cfg assistantwire.Rule
 	return false
 }
 
+// rulebookWriterCheck says whether conversation holds one of the writer roles of the rulebook slug names, which the
+// owner set up (assistantwire.MethodRulebookWriterCheck). The extension manager's write gate asks it before letting a
+// connector action whose only effect is that rulebook's ledger run without a card; the write itself is checked again
+// when the extension relays it (rulebookWriterFor). Fails closed.
+func (s *Service) rulebookWriterCheck(ctx context.Context, slug, conversation string) bool {
+	slug, conversation = strings.TrimSpace(slug), strings.TrimSpace(conversation)
+	if slug == "" || conversation == "" {
+		return false
+	}
+	cfg, ok := s.rulebook(ctx, slug)
+	return ok && s.rulebookWriterRole(ctx, cfg, conversation)
+}
+
 // managedRule is the rulebook e belongs to, when it is a rule of a rulebook the owner set up (E8: the write scope
 // reaches no other entry).
 func (s *Service) managedRule(ctx context.Context, method string, e proto.AssistantEntry) (assistantwire.RulebookConfig, error) {
@@ -142,7 +200,7 @@ func (s *Service) writeRulebookEntry(ctx context.Context, p assistantwire.Entrie
 		return assistantwire.EntriesWriteResult{}, errors.New("entries require the manager database")
 	}
 	e := p.Entry
-	e.Type = strings.TrimSpace(e.Type)
+	e.Type = proto.AssistantEntryType(strings.TrimSpace(string(e.Type)))
 	e.Text = strings.TrimSpace(e.Text)
 	if e.Rule != nil {
 		rule := *e.Rule
@@ -166,7 +224,7 @@ func (s *Service) writeRulebookEntry(ctx context.Context, p assistantwire.Entrie
 	if e.Decision != nil {
 		return assistantwire.EntriesWriteResult{}, conversationsInvalid(method, "a rule has no decision fields")
 	}
-	if e.ExpiresAt != nil && !e.ExpiresAt.After(now) {
+	if !e.ExpiresAt.IsZero() && !e.ExpiresAt.After(now) {
 		return assistantwire.EntriesWriteResult{}, conversationsInvalid(method, "expires_at is in the past")
 	}
 	personal := false
@@ -187,7 +245,7 @@ func (s *Service) writeRulebookEntry(ctx context.Context, p assistantwire.Entrie
 		}
 		personal = personal || id == e.Supersedes && old.Scope.Personal // a personal rule's successor stays personal
 	}
-	e.ID = rulebookRecordID("write", w.extension, p.IdempotencyKey)
+	e.ID = proto.AssistantEntryID(rulebookRecordID("write", w.extension, p.IdempotencyKey))
 	e.At = time.Time{}
 	e.Scope = rulebookScope(cfg, e.Scope)
 	e.Scope.Personal = e.Scope.Personal || personal
@@ -203,9 +261,9 @@ func (s *Service) writeRulebookEntry(ctx context.Context, p assistantwire.Entrie
 		return assistantwire.EntriesWriteResult{}, &rpc.Error{Code: assistantwire.CodeConflict, Message: method + ": idempotency_key was used for another rulebook"}
 	}
 	if !out.Deduplicated {
-		s.rulebookChanged(out.Entry.ID, out.Entry.ID, "active", cfg.Slug, out.Entry.Scope.Personal)
+		s.rulebookChanged(string(out.Entry.ID), string(out.Entry.ID), "active", cfg.Slug, out.Entry.Scope.Personal)
 		for _, id := range out.ReplacedIDs {
-			s.rulebookChanged(id, db.RetirementID(out.Entry.ID, id), "superseded", cfg.Slug, out.Entry.Scope.Personal)
+			s.rulebookChanged(id, db.RetirementID(string(out.Entry.ID), id), "superseded", cfg.Slug, out.Entry.Scope.Personal)
 		}
 	}
 	id := assistantwire.LedgerEntryID(out.Entry.ID)
@@ -219,8 +277,8 @@ func (s *Service) withdrawRulebookEntry(ctx context.Context, p assistantwire.Ent
 		return assistantwire.EntriesWithdrawResult{}, errors.New("entries require the manager database")
 	}
 	id := strings.TrimSpace(string(p.ID))
-	p.Status, p.Reason = strings.TrimSpace(p.Status), strings.TrimSpace(p.Reason)
-	if id == "" || p.Reason == "" || !slices.Contains([]string{"superseded", "wrong"}, p.Status) {
+	p.Status, p.Reason = assistantwire.EntryWithdrawStatus(strings.TrimSpace(string(p.Status))), strings.TrimSpace(p.Reason)
+	if id == "" || p.Reason == "" || !p.Status.Valid() {
 		return assistantwire.EntriesWithdrawResult{}, conversationsInvalid(method, "id, reason and status superseded or wrong are required")
 	}
 	target, err := st.AssistantEntry(ctx, id)
@@ -242,11 +300,11 @@ func (s *Service) withdrawRulebookEntry(ctx context.Context, p assistantwire.Ent
 	rule.SupersedeNote = p.Reason
 	rec := target
 	rec.Rule = &rule
-	rec.ID = rulebookRecordID("withdraw", w.extension, p.IdempotencyKey)
-	rec.Supersedes = target.ID
-	rec.Status = p.Status
+	rec.ID = proto.AssistantEntryID(rulebookRecordID("withdraw", w.extension, p.IdempotencyKey))
+	rec.Supersedes = string(target.ID)
+	rec.Status = proto.AssistantEntryStatus(p.Status)
 	rec.At = time.Time{}
-	rec.ExpiresAt = nil
+	rec.ExpiresAt = time.Time{}
 	rec.ExtID = ""
 	s.stampRulebookWriter(&rec, w, p.Reason)
 	if err := validRuleEntry(rec); err != nil {
@@ -256,11 +314,11 @@ func (s *Service) withdrawRulebookEntry(ctx context.Context, p assistantwire.Ent
 	if err != nil {
 		return assistantwire.EntriesWithdrawResult{}, rulebookWriteErr(method, err)
 	}
-	if out.Deduplicated && out.Entry.Supersedes != target.ID {
+	if out.Deduplicated && out.Entry.Supersedes != string(target.ID) {
 		return assistantwire.EntriesWithdrawResult{}, &rpc.Error{Code: assistantwire.CodeConflict, Message: method + ": idempotency_key was used for another entry"}
 	}
 	if !out.Deduplicated {
-		s.rulebookChanged(target.ID, out.Entry.ID, p.Status, cfg.Slug, out.Entry.Scope.Personal)
+		s.rulebookChanged(string(target.ID), string(out.Entry.ID), string(p.Status), cfg.Slug, out.Entry.Scope.Personal)
 	}
 	rid := assistantwire.LedgerEntryID(out.Entry.ID)
 	return assistantwire.EntriesWithdrawResult{Entry: out.Entry, ID: rid, HeadID: rid}, nil
@@ -278,6 +336,9 @@ func (s *Service) stampRulebookWriter(e *proto.AssistantEntry, w rulebookWriter,
 	}
 	e.By, e.Trust = "enkeep", "agent"
 	e.Source.UI = ""
+	if w.session != "" { // the conversation whose writer role the hub checked: who wrote it, kept with the entry
+		e.Source.Session = w.session
+	}
 }
 
 // rulebookScope is the scope a rulebook's entry is stored with: the entry's own where it names one, else the rulebook's,

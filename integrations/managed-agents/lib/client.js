@@ -42,6 +42,7 @@ export function createClient(profile, secrets, { fetch: doFetch = globalThis.fet
   async function request(method, path, { query, body, model = false, signal } = {}) {
     const h = await headers(body === undefined ? { Accept: 'application/json' } : { Accept: 'application/json', 'Content-Type': 'application/json' }, { model })
     let res
+    let text
     try {
       res = await doFetch(url(path, query), {
         method,
@@ -50,10 +51,10 @@ export function createClient(profile, secrets, { fetch: doFetch = globalThis.fet
         redirect: 'error', // a redirect would carry the key to another address
         signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]) : AbortSignal.timeout(TIMEOUT_MS),
       })
+      text = await res.text()
     } catch (err) {
       throw new ApiError(secrets.redact(`${profile.id}: ${method} ${path}: ${networkDetail(err)}`), 0, 'network')
     }
-    const text = await res.text()
     let json
     try {
       json = text ? JSON.parse(text) : {}
@@ -127,6 +128,7 @@ export function createClient(profile, secrets, { fetch: doFetch = globalThis.fet
       }
       if (!res.ok || !res.body) {
         if (res.status === 401 || res.status === 403) secrets.forget()
+        await res.body?.cancel().catch(() => {})
         throw new ApiError(`${profile.id}: stream: ${res.status}`, res.status, httpErrorCode(res.status))
       }
       const dispatchFrame = (frame) => {

@@ -106,14 +106,14 @@ type sessionRetireParams struct {
 	ExpectedPane      string            `json:"expected_pane_id,omitempty"`
 }
 
-func isUnknownRetireMethod(err error, method string) bool {
+func isUnknownNodeMethod(err error, method string) bool {
 	if err == nil {
 		return false
 	}
 	var re *rpc.Error
 	if errors.As(err, &re) {
 		msg := strings.ToLower(re.Message)
-		if re.Code == "unknown_method" || strings.Contains(msg, "unknown method") || strings.Contains(msg, "method_not_found") {
+		if re.Code == "unknown_method" || re.Code == "method_not_found" || strings.Contains(msg, "unknown method") || strings.Contains(msg, "method_not_found") {
 			return true
 		}
 	}
@@ -183,7 +183,7 @@ func (svc *Service) retireArchived(ctx context.Context, row proto.Session, guard
 		return agentArchiveCloseResult{Outcome: archiveCloseRefused, ReasonKey: retireRefusalKey(why), Detail: why}
 	case errors.Is(err, ErrNoDevice) || apierr.NodeCode(err) == "node_unreachable":
 		return agentArchiveCloseResult{Outcome: archiveCloseOffline, ReasonKey: "hub-agent_archives.close_offline"}
-	case isUnknownRetireMethod(err, method):
+	case isUnknownNodeMethod(err, method):
 		detail := err.Error()
 		if errors.As(err, &re) && strings.TrimSpace(re.Message) != "" {
 			detail = re.Message

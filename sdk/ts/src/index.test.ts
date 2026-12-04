@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
-import { connect, decodeState, encodeState, ExtError, image, isWidget, open, values, type Program } from "./index.ts";
+import { componentPage, connect, decodeState, encodeState, ExtError, image, isWidget, open, values, type Program } from "./index.ts";
+import { View } from "./components.ts";
+import { inboxScopeChannelID, inboxScopeLocalID, inboxScopeMachineID, inboxScopeSessionID } from "./wire.ts";
 
 // A hub's end of connect(): send a request, wait for its answer.
 function harness(prog: Program) {
@@ -594,4 +596,76 @@ test("image() clamps non-finite maxAge to 0 and routine_facts.collect resolves p
     expect(res.error.code).toBe("no_contribution");
     expect(res.error.message).not.toContain("undefined");
   }
+});
+
+test("connect() does not emit an unhandled rejection when write() throws", async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const failing = connect({ id: "example", version: "1.0.0" }, () => {
+      throw new Error("stdout pipe closed");
+    });
+    failing.line(JSON.stringify({ id: "w1", method: "initialize", params: initParams }));
+    await expect(failing.drain()).rejects.toThrow("stdout pipe closed");
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(unhandled).toEqual([]);
+  } finally {
+    process.removeListener("unhandledRejection", onUnhandled);
+  }
+});
+
+test("connect().shutdown() aborts queued pageCalls waiting behind initialize", async () => {
+  let releaseInit!: () => void;
+  const initGate = new Promise<void>((resolve) => { releaseInit = resolve; });
+  let rootCalls = 0;
+  const written: any[] = [];
+  const conn = connect(
+    {
+      id: "example",
+      version: "1.0.0",
+      init: async () => { await initGate; },
+      ui: {
+        home: componentPage(() => {
+          rootCalls++;
+          return View({ key: "root" });
+        }),
+      },
+    },
+    (line) => { written.push(JSON.parse(line)); },
+  );
+  conn.line(JSON.stringify({ id: "i1", method: "initialize", params: initParams }));
+  conn.line(JSON.stringify({ id: "m1", method: "ui.page.mount", params: { session: "sess-1", params: { contribution: "home" } } }));
+  await Promise.resolve();
+
+  const shuttingDown = conn.shutdown();
+  releaseInit();
+  await shuttingDown;
+
+  expect(rootCalls).toBe(0);
+  const mountReply = written.find((msg) => msg.id === "m1");
+  expect(mountReply?.error?.message).toBe("page operation canceled");
+});
+
+test("inbox scopes", async () => {
+  const { call } = harness({
+    id: "example", version: "1.0.0",
+    inboxScopes: {
+      agents: {
+        list: () => ({ scopes: [{ id: inboxScopeLocalID("reviewer"), name: "Reviewer", session: { machine_id: inboxScopeMachineID("m1"), session_id: inboxScopeSessionID("s1") } }] }),
+        channels: ({ scope }) => ({ channels: [{ source: "example", id: inboxScopeChannelID(scope) }, { source: "mail" }] }),
+      },
+    },
+  });
+  await call("initialize", { protocol: 1, hub: { build: 0 }, granted: {} });
+  expect((await call("inbox_scope.list", { contribution: "agents" })).result).toEqual({
+    scopes: [{ id: "reviewer", name: "Reviewer", session: { machine_id: "m1", session_id: "s1" } }],
+  });
+  expect((await call("inbox_scope.channels", { contribution: "agents", scope: "reviewer" })).result).toEqual({
+    channels: [{ source: "example", id: "reviewer" }, { source: "mail" }],
+  });
+  for (const contribution of ["missing", "toString"]) {
+    expect((await call("inbox_scope.list", { contribution })).error.code).toBe("no_contribution");
+  }
+  expect((await call("inbox_scope.items", { contribution: "agents" })).error.code).toBe("unknown_method");
 });

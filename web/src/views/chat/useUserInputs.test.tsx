@@ -10,6 +10,15 @@ import { resetPullGatesForTests } from "../../lib/pull-gate";
 import { useInputPreviews } from "./useInputPreviews";
 
 const pending = vi.hoisted(() => [] as { path: string; resolve: (value: unknown) => void; signal?: AbortSignal }[]);
+const hubEvents = vi.hoisted(() => new Map<string, Set<(msg: Record<string, unknown>) => void>>());
+vi.mock("../../lib/store", () => ({
+  onHubEvent: (type: string, fn: (msg: Record<string, unknown>) => void) => {
+    const set = hubEvents.get(type) ?? new Set();
+    set.add(fn);
+    hubEvents.set(type, set);
+    return () => { set.delete(fn); };
+  },
+}));
 vi.mock("../../lib/api", async (importOriginal) => ({
   ...await importOriginal<typeof import("../../lib/api")>(),
   sessionPath: (mid: string, sid: string) => `/sessions/${mid}/${sid}`,
@@ -17,7 +26,7 @@ vi.mock("../../lib/api", async (importOriginal) => ({
 }));
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let destroy: (() => void) | undefined;
-afterEach(() => { destroy?.(); destroy = undefined; pending.length = 0; resetPullGatesForTests(); vi.useRealTimers(); });
+afterEach(() => { destroy?.(); destroy = undefined; pending.length = 0; hubEvents.clear(); resetPullGatesForTests(); vi.useRealTimers(); });
 const answer = (history: string, total = 2): UserInputIndex => ({ total, history, inputs: Array.from({ length: total }, (_, i) => ({ id: `input-${i}#0`, seq: i + 1 })) });
 
 describe("independent user-input metadata", () => {
@@ -196,5 +205,74 @@ describe("input previews", () => {
     expect(preview(50)?.excerpt).toBeUndefined();
     pick(50);
     expect(pending).toHaveLength(3);
+  });
+
+  it("refreshes highlights=1 index on matching timeline_highlights event and exposes highlights_pending", async () => {
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    let got: UserInputIndex | null = null;
+    const read = (): UserInputIndex | null => got;
+    function Probe() { got = useUserInputs("example", "chat-a", "h1", "u1#0", true, undefined, undefined, true).index; return null; }
+    act(() => root.render(<Probe />));
+    destroy = () => act(() => root.unmount());
+    expect(pending[0].path).toContain("highlights=1");
+    await act(async () => pending[0].resolve({ ...answer("h1", 2), highlights_pending: true }));
+    expect(read()?.highlights_pending).toBe(true);
+
+    // Event for a different conversation must not trigger a refresh.
+    act(() => { hubEvents.get("timeline_highlights")?.forEach((fn) => fn({ type: "timeline_highlights", conversation: "chat-b" })); });
+    expect(pending).toHaveLength(1);
+
+    // Event for this conversation refreshes the index.
+    act(() => { hubEvents.get("timeline_highlights")?.forEach((fn) => fn({ type: "timeline_highlights", conversation: "chat-a" })); });
+    expect(pending).toHaveLength(2);
+    await act(async () => pending[1].resolve({ ...answer("h1", 2), highlights_pending: false }));
+    expect(read()?.highlights_pending).toBe(false);
+  });
+
+  it("keeps scope and current index stable across soft timeline_highlights and assistant_starred refreshes", async () => {
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    let got!: ReturnType<typeof useUserInputs>;
+    function Probe() {
+      got = useUserInputs("example", "chat-stable", "h1", "u1#0", true, undefined, undefined, true);
+      return null;
+    }
+    act(() => root.render(<Probe />));
+    destroy = () => act(() => root.unmount());
+
+    const initial = { ...answer("h1", 4), highlights_pending: true };
+    await act(async () => pending[0].resolve(initial));
+    const scope0 = got.scope;
+    const index0 = got.index;
+    expect(index0).toEqual(initial);
+
+    // Trigger soft refresh via timeline_highlights event: while in flight, scope AND index must stay intact (no null drop / no NavRail reset).
+    act(() => { hubEvents.get("timeline_highlights")?.forEach((fn) => fn({ type: "timeline_highlights", conversation: "chat-stable" })); });
+    expect(pending).toHaveLength(2);
+    expect(got.scope).toBe(scope0);
+    expect(got.index).toBe(index0);
+
+    // Resolving with structurally identical data preserves object identity (zero extra render churn).
+    await act(async () => pending[1].resolve({ ...answer("h1", 4), highlights_pending: true }));
+    expect(got.scope).toBe(scope0);
+    expect(got.index).toBe(index0);
+
+    // Soft refresh via assistant_starred also preserves scope and updates marks smoothly in place.
+    act(() => { hubEvents.get("assistant_starred")?.forEach((fn) => fn({ type: "assistant_starred" })); });
+    expect(pending).toHaveLength(3);
+    expect(got.scope).toBe(scope0);
+    expect(got.index).toBe(index0);
+    const updated = answer("h1", 4);
+    updated.inputs[1].marks = ["starred"];
+    await act(async () => pending[2].resolve({ ...updated, highlights_pending: false }));
+    expect(got.scope).toBe(scope0);
+    expect(got.index?.inputs[1].marks).toEqual(["starred"]);
+    expect(got.index?.highlights_pending).toBe(false);
+
+    // Genuine history rewrite via historyChanged still bumps scope and clears stale index.
+    act(() => { got.historyChanged(); });
+    expect(got.scope).not.toBe(scope0);
+    expect(got.index).toBeNull();
   });
 });

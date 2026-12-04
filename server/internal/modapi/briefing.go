@@ -55,6 +55,8 @@ type TodoPort interface {
 	Personal() PersonalTodoPort
 	WorkspaceBoard(ctx context.Context, query WorkspaceBoardQuery) (*WorkspaceBoard, error)
 	WorkspaceConfig() WorkspaceConfigPort
+	WorkspaceOrchestration() WorkspaceOrchestrationPort
+	WorkspaceGovernance() WorkspaceGovernancePort
 	OpenProgressTodos(ctx context.Context) []BriefTodoProgress
 	TodoTitle(id string) (string, bool)
 	StalePRFollowups(ctx context.Context, at time.Time, lang string) []BriefPRFollowup
@@ -65,6 +67,7 @@ type TodoPort interface {
 // InboxPort reads open follow-up Inbox signals for the model-only briefing sections.
 type InboxPort interface {
 	FollowingSignals(ctx context.Context) []BriefInboxSignal
+	SourceSyncFacts(ctx context.Context, now time.Time, lang string) []string
 }
 
 // LaterPort reads deferred questions and marks a question handled when its button is pressed.
@@ -155,6 +158,13 @@ type ScheduleFactsRunner interface {
 	SetSessionRun(session string, run *BriefRun)
 	SetTaskRun(taskID string, run *BriefRun)
 	TaskRunCount() int
+}
+
+// ScheduleFactsPreflight is the optional briefing capability for a scheduled run that may be quiet. It calls
+// skip only after gathering the run's facts and finding no reportable signal. A true result from skip means
+// the scheduler recorded the skip. In that case no briefing or digest checkpoint is retained.
+type ScheduleFactsPreflight interface {
+	StartUnlessQuiet(ctx context.Context, task BriefTaskInfo, now time.Time, skip func() bool) (text string, skipped bool)
 }
 
 // ---- Neutral briefing prompt types (aliased by internal/prompts/assistant.go) ----
@@ -377,6 +387,7 @@ type BriefNorthStar struct {
 	Attempts               int      `json:"attempts"`
 	OK                     int      `json:"ok"`
 	HasStore               bool     `json:"-"`
+	Attention              bool     `json:"-"` // unreadable metrics or meaningful annotations outside the headline counts
 }
 
 // BriefConfirmationCount matches db.ConfirmationCount on the wire.
@@ -516,6 +527,7 @@ type BriefDeferredSupervision struct {
 // BriefSnapshot is what one run of a routine with facts on says, as it was when the run started.
 type BriefSnapshot struct {
 	DeferredSupervision []BriefDeferredSupervision
+	SourceSync          []string
 
 	Contributions     []RoutineContribution
 	At                time.Time

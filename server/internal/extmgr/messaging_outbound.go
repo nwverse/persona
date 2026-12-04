@@ -351,7 +351,7 @@ func sanitizeMessagingMentions(raw []connectorwire.OutboundMention) ([]validated
 
 func hasUnsafeMessagingMentionName(s string) bool {
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == 0x2028 || r == 0x2029 || isUnsafeOutboundBidi(r) || unicode.Is(unicode.Cf, r) {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == 0x2028 || r == 0x2029 || unicode.Is(unicode.Cf, r) {
 			return true
 		}
 	}

@@ -264,10 +264,16 @@ func (s *Service) urgentFallback(ctx context.Context, machine, self string, a ur
 	if err != nil {
 		return "", err
 	}
-	if !res.Held {
+	if notifySuppressesCopies(res) {
+		s.logf("assistant: urgent_call fallback suppressed (%s): no copy to the chat channels", res.Reason)
+	} else {
 		s.channelsCopied(machine, self, a.Title, body)
 	}
 	s.recordNotify(ctx, machine, self, notifyMissed(res))
+	if notifySuppressesCopies(res) {
+		return fmt.Sprintf("Did not ring the owner's phone (%s: %s). %s",
+			reason, skipReasonText(reason), notifyDevicesText(i18n.En, res)), nil
+	}
 	return fmt.Sprintf("Did not ring the owner's phone (%s: %s). Sent it as a P0 notification instead; don't send it again.",
 		reason, skipReasonText(reason)), nil
 }
@@ -320,15 +326,18 @@ func (s *Service) ringNew(ctx context.Context, st urgentStore, c *db.UrgentCall,
 	return res, nil
 }
 
-// ring has the hub ring the owner's phones once for c.
+// ring has the hub ring the owner's phones once for c, and the computers unless the owner turned that off. A ring that
+// reached a device is told to the apps (urgent_call, state ringing): an open page that rings shows the call from it.
 func (s *Service) ring(ctx context.Context, c db.UrgentCall) assistantwire.CallRingResult {
 	r, ok := s.hub.(callRinger)
 	if !ok {
 		return assistantwire.CallRingResult{Reason: assistantwire.CallNoPhone}
 	}
+	set, _ := s.urgentSettings(ctx)
 	ring := assistantwire.CallRing{
 		ID: assistantwire.UrgentCallID(c.ID), Title: c.Title,
 		ConversationID: wireids.ConversationID(c.Conversation), Attempt: c.Attempt, TTL: urgentRingTTL,
+		Computers: set.ringsComputers(),
 	}
 	if c.Why == urgentWhyReview {
 		ring.Kind = assistantwire.UrgentCallKindReview
@@ -337,6 +346,9 @@ func (s *Service) ring(ctx context.Context, c db.UrgentCall) assistantwire.CallR
 	if err != nil {
 		s.logf("assistant: urgent call %s: ring: %v", c.ID, err)
 		return assistantwire.CallRingResult{Reason: assistantwire.CallRefused}
+	}
+	if res.Devices > 0 {
+		s.urgentBroadcast(ctx, c)
 	}
 	return res
 }

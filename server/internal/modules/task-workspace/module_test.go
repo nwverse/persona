@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -30,6 +31,12 @@ type testTodoPort struct {
 func (p *testTodoPort) InventoryLoaded() bool { return p.loaded }
 func (p *testTodoPort) WorkspaceConfig() modapi.WorkspaceConfigPort {
 	return nil // Probe and role tests never enter the configuration handlers.
+}
+func (p *testTodoPort) WorkspaceOrchestration() modapi.WorkspaceOrchestrationPort {
+	return nil
+}
+func (p *testTodoPort) WorkspaceGovernance() modapi.WorkspaceGovernancePort {
+	return nil
 }
 func (p *testTodoPort) WorkspaceBoard(_ context.Context, q modapi.WorkspaceBoardQuery) (*modapi.WorkspaceBoard, error) {
 	return p.board(q)
@@ -64,7 +71,21 @@ func TestTaskWorkspaceBoardQuery(t *testing.T) {
 	}{
 		{name: "unfiltered", status: http.StatusOK},
 		{name: "filters", params: "?direction=dir_release&repository=repo_web&stale=true",
-			query: modapi.WorkspaceBoardQuery{Direction: "dir_release", Repository: "repo_web", StaleAfter: 72 * time.Hour}, status: http.StatusOK},
+			query: modapi.WorkspaceBoardQuery{Direction: "dir_release", Repository: "repo_web",
+				Repositories: []modapi.WorkspaceRepositoryID{"repo_web"}, StaleAfter: 72 * time.Hour}, status: http.StatusOK},
+		{name: "repeated repositories", params: "?repository=repo_web&repository=repo_api",
+			query: modapi.WorkspaceBoardQuery{Repositories: []modapi.WorkspaceRepositoryID{"repo_web", "repo_api"}}, status: http.StatusOK},
+		{name: "comma-separated repositories", params: "?repository=repo_web,repo_api",
+			query: modapi.WorkspaceBoardQuery{Repositories: []modapi.WorkspaceRepositoryID{"repo_web", "repo_api"}}, status: http.StatusOK},
+		{name: "mixed repositories with spaces and duplicates", params: "?repository=&repository=+repo_api+,%20,,repo_web&repository=repo_api,repo_docs&repository=repo_web",
+			query: modapi.WorkspaceBoardQuery{Repositories: []modapi.WorkspaceRepositoryID{"repo_api", "repo_web", "repo_docs"}}, status: http.StatusOK},
+		{name: "deduplicated single repository", params: "?repository=+repo_web+,&repository=repo_web",
+			query: modapi.WorkspaceBoardQuery{Repository: "repo_web", Repositories: []modapi.WorkspaceRepositoryID{"repo_web"}}, status: http.StatusOK},
+		{name: "blank repositories", params: "?repository=+,,&repository=%20", status: http.StatusOK},
+		{name: "direction tree", params: "?direction=dir_release&include_open_children=true",
+			query: modapi.WorkspaceBoardQuery{Direction: "dir_release", IncludeOpenChildren: true}, status: http.StatusOK},
+		{name: "default folding", params: "?include_open_children=false", status: http.StatusOK},
+		{name: "invalid child option", params: "?include_open_children=perhaps", status: http.StatusBadRequest},
 		{name: "custom age in hours", params: "?stale_hours=0.5",
 			query: modapi.WorkspaceBoardQuery{StaleAfter: 30 * time.Minute}, status: http.StatusOK},
 		{name: "explicitly include fresh work", params: "?stale=false&stale_hours=12", status: http.StatusOK},
@@ -77,7 +98,7 @@ func TestTaskWorkspaceBoardQuery(t *testing.T) {
 			called := false
 			h.todos.board = func(query modapi.WorkspaceBoardQuery) (*modapi.WorkspaceBoard, error) {
 				called = true
-				if query != tc.query {
+				if !reflect.DeepEqual(query, tc.query) {
 					t.Errorf("query = %+v, want %+v", query, tc.query)
 				}
 				return &modapi.WorkspaceBoard{}, tc.readErr
@@ -111,7 +132,7 @@ func TestTaskWorkspaceProbes(t *testing.T) {
 	}
 	for _, pattern := range m.Info().HubRoutes {
 		method, path, _ := strings.Cut(pattern, " ")
-		path = strings.ReplaceAll(path, "{id}", "example")
+		path = strings.NewReplacer("{id}", "example", "{task_id}", "example").Replace(path)
 		for _, role := range []string{"answer", "extension"} {
 			r := httptest.NewRequest(method, path, nil)
 			r.Header.Set("X-Persona-Role", role)

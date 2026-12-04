@@ -156,7 +156,13 @@ func TestFreshEachRunOnRescheduleUsesFinalRepeat(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.toolScheduleFollowup(t.Context(), "server", origin, args); err != nil {
+			if tc.want != repeatOnce {
+				if _, err := withConsentApproved(t, s, func() (string, error) {
+					return s.toolScheduleFollowup(t.Context(), "server", origin, args)
+				}); err != nil {
+					t.Fatal(err)
+				}
+			} else if _, err := s.toolScheduleFollowup(t.Context(), "server", origin, args); err != nil {
 				t.Fatal(err)
 			}
 			task, _ := taskByID(s, "followup")
@@ -1029,7 +1035,7 @@ func TestDailyRunHintNamesTheKnowledgeDir(t *testing.T) {
 	n := newFakeHub().withMachine()
 	n.hello.KB = &KBSettings{}
 	h := newKBService(t, n)
-	dir := h.kb.dir
+	dir := h.knowledge.Dir()
 	if dir == "" || strings.Contains(dir, ".persona") {
 		t.Fatalf("the test needs a custom knowledge directory: %q", dir)
 	}

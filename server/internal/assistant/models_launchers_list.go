@@ -225,7 +225,8 @@ func (s *Service) launcherViewsFrom(ctx context.Context, zshrc []zshrcLaunchers,
 				v.builtinCompanion = true
 			}
 			agent := viewAgent(LauncherView{Name: l.Name, Agent: l.Agent})
-			if modelRunSourceSupported(l.Source, agent, l.BuiltinCompanion) && !slices.Contains(v.modelRunMachines, m.MachineID) {
+			// agy on remote agents runs only in a terminal pane; the node refuses model requests through it.
+			if modelRunSourceSupported(l.Source, agent, l.BuiltinCompanion) && !l.RemoteAgent && !slices.Contains(v.modelRunMachines, m.MachineID) {
 				v.modelRunMachines = append(v.modelRunMachines, m.MachineID)
 			}
 			if l.Assistant && !slices.Contains(v.assistantMachines, m.MachineID) {
@@ -314,11 +315,21 @@ func withLauncherRefresh(ctx context.Context) context.Context {
 	return context.WithValue(ctx, launcherRefreshKey{}, true)
 }
 
+type launcherStartReadKey struct{}
+
+// withLauncherStartRead marks the launcher reads of a start's fit (fitLauncher): a read failure the cache remembers
+// (launcherListFailureTTL) is not taken as the list, so a computer that answers again by the start is asked (#22385).
+// Views keep the remembered failure and do not wait on a failing computer.
+func withLauncherStartRead(ctx context.Context) context.Context {
+	return context.WithValue(ctx, launcherStartReadKey{}, true)
+}
+
 // known distinguishes an explicit node list (including []) from a missing/null catalog on an older node.
 func (s *Service) machineLaunchersOn(ctx context.Context, machine, host string) (list []proto.Launcher, hostRuntime, known bool, err error) {
 	var res machineLauncherListing
 	refresh, _ := ctx.Value(launcherRefreshKey{}).(bool)
-	if err := s.cachedLauncherList(ctx, machine, launcherListReadOpts{host: host, refresh: refresh}, &res); err != nil {
+	start, _ := ctx.Value(launcherStartReadKey{}).(bool)
+	if err := s.readMachineLauncherListing(ctx, machine, launcherListReadOpts{host: host, refresh: refresh, retryFailed: start}, &res); err != nil {
 		return nil, false, false, err
 	}
 	list, hostRuntime = s.machineLaunchersFrom(ctx, machine, res, true)
@@ -403,6 +414,23 @@ func (s *Service) pickerLaunchersOn(ctx context.Context, machine, host string) (
 }
 
 func (s *Service) pickerLaunchersKnown(ctx context.Context, machine, host string) ([]ConfiguredLauncher, bool, error) {
+	if memo := taskViewMemoFrom(ctx); memo != nil && ctx.Value(launcherRefreshKey{}) != true {
+		picker := memo.pickers.read(taskViewCatalogKeyFor(ctx, machine, host), func() *taskViewPicker {
+			list, known, err := s.readPickerLaunchers(ctx, machine, host)
+			if err != nil {
+				return nil
+			}
+			return &taskViewPicker{list: list, known: known}
+		})
+		if picker == nil {
+			return nil, false, errTaskViewCatalogUnavailable
+		}
+		return picker.list, picker.known, nil
+	}
+	return s.readPickerLaunchers(ctx, machine, host)
+}
+
+func (s *Service) readPickerLaunchers(ctx context.Context, machine, host string) ([]ConfiguredLauncher, bool, error) {
 	ls, _, known, err := s.machineLaunchersOn(ctx, machine, host)
 	if err != nil {
 		return nil, false, err
@@ -724,6 +752,7 @@ func (s *Service) askLauncherModels(ctx context.Context, machine, name string, r
 		return res, err
 	}
 	res = s.oneRowPerModel(ctx, name, s.presetModels(ctx, machine, name, res))
+	res = s.applyChannelModelEdges(ctx, name, res)
 	claude := res.Agent == "" || res.Agent == "claude"
 	var saved map[string]proto.ProviderModel
 	if claude && !proto.IsExternalLauncher(name) {
@@ -820,4 +849,107 @@ func (s *Service) launcherModelRows(ctx context.Context, machine, name string, r
 		res.Models = []proto.AgentModel{}
 	}
 	return res, nil
+}
+
+// applyChannelModelEdges filters a managed channel alias's model rows against the channel's declared protocol edges
+// for the launcher's runtime (or direct API protocol) and stamps bridged rows with their EdgeTier. Models whose
+// declared edges share no protocol with the runtime cannot run on that combination and are dropped; default and
+// user-typed custom entries are always preserved.
+func (s *Service) applyChannelModelEdges(ctx context.Context, name string, res proto.LauncherModels) proto.LauncherModels {
+	if proto.IsExternalLauncher(name) || len(res.Models) == 0 {
+		return res
+	}
+	l, ok := s.managedNamed(ctx, name)
+	if !ok || l.channelAlias == "" {
+		return res
+	}
+	channels, ok := s.channelCatalog(ctx)
+	if !ok {
+		return res
+	}
+	idx := slices.IndexFunc(channels, func(c storedChannel) bool { return c.Name == l.channelAlias })
+	if idx < 0 || len(channels[idx].Models) == 0 {
+		return res
+	}
+	caps := s.runtimeCaps(ctx)
+	var rc proto.RuntimeCapability
+	if l.Kind == "api" {
+		p := managedProtocol(l.ManagedLauncher, caps)
+		if p == "" {
+			return res
+		}
+		rc = proto.RuntimeCapability{Protocols: []proto.WireProtocol{p}}
+		if fam := protocolNativeFamily(p); fam != "" {
+			rc.Families = []string{fam}
+		}
+	} else {
+		var found bool
+		rc, found = caps[l.AgentType()]
+		if !found || len(rc.Protocols) == 0 {
+			return res
+		}
+	}
+	ch := channels[idx].upgradeLegacy(caps).supply()
+	out := make([]proto.AgentModel, 0, len(res.Models))
+	for _, m := range res.Models {
+		if m.Default || m.Custom || m.ID == "" || strings.EqualFold(m.ID, "default") {
+			out = append(out, m)
+			continue
+		}
+		cm, listed := findListedChannelModel(ch, m)
+		if !listed {
+			if len(rc.Families) > 0 {
+				if fam := proto.ModelFamily(proto.ChannelModel{}, cmp.Or(m.Resolved, m.ID)); fam != "" && !slices.Contains(rc.Families, fam) {
+					m.EdgeTier = proto.EdgeBridgedExperimental
+				}
+			}
+			out = append(out, m)
+			continue
+		}
+		edge, ok := bestEdge(rc, ch, cm)
+		if !ok {
+			continue
+		}
+		tier := edge.Tier
+		if len(cm.Edges) == 0 && len(rc.Families) > 0 && tier.Rank() < proto.EdgeBridgedExperimental.Rank() {
+			if fam := proto.ModelFamily(cm, cm.Canonical); fam != "" && !slices.Contains(rc.Families, fam) {
+				tier = proto.EdgeBridgedExperimental
+			}
+		}
+		if tier == proto.EdgeBridgedStable || tier == proto.EdgeBridgedExperimental {
+			m.EdgeTier = tier
+		}
+		out = append(out, m)
+	}
+	res.Models = out
+	return res
+}
+
+func findListedChannelModel(ch proto.ChannelSupply, m proto.AgentModel) (proto.ChannelModel, bool) {
+	check := func(raw string) (proto.ChannelModel, bool) {
+		if raw == "" {
+			return proto.ChannelModel{}, false
+		}
+		if cm, _, ok := findModel(ch, raw); ok {
+			return cm, true
+		}
+		if base, cut := strings.CutSuffix(raw, "[1m]"); cut && base != "" {
+			if cm, _, ok := findModel(ch, base); ok {
+				return cm, true
+			}
+		}
+		return proto.ChannelModel{}, false
+	}
+	if cm, ok := check(m.Resolved); ok {
+		return cm, true
+	}
+	if cm, ok := check(m.ID); ok {
+		return cm, true
+	}
+	for _, a := range m.Aliases {
+		if cm, ok := check(a); ok {
+			return cm, true
+		}
+	}
+	return proto.ChannelModel{}, false
 }

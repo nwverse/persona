@@ -194,8 +194,11 @@ func Digest(m *Manifest) string {
 		// WebShells: rendering a custom Web/Desktop UI on the Hub origin is agreed to like a permission
 		// (empty for any other extension, so their digests are what they were).
 		WebShells []string `json:"web_shells,omitempty"`
+		// AgentSkills: skills the Agents on every computer get too (skills[].agents, #16265) are agreed to like a
+		// permission (empty for any other extension, so their digests are what they were).
+		AgentSkills []string `json:"agent_skills,omitempty"`
 	}{m.Runtime != nil, m.Permissions.normalized(), m.Topics(), m.Surfaces(), m.NodeProgram().consent(), m.ToolsConsent(), sendsAsUserIDs(m), outboundSenderIDs(m),
-		hostIntegrationConsent(m), sortedSchemes(m), sortedRepositoryHosts(m), sortedWebShellIDs(m)})
+		hostIntegrationConsent(m), sortedSchemes(m), sortedRepositoryHosts(m), sortedWebShellIDs(m), agentSkillIDs(m)})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
@@ -236,6 +239,47 @@ func sortedWebShellIDs(m *Manifest) []string {
 	}
 	slices.Sort(out)
 	return out
+}
+
+// agentSkillIDs are the ids of m's skills the Agents on every computer get too (Manifest.AgentSkills), sorted: what the
+// digest holds of them.
+func agentSkillIDs(m *Manifest) []string {
+	var out []string
+	for _, s := range m.AgentSkills() {
+		out = append(out, s.ID)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// newAgentSkills are m's skills for the Agents on every computer that old did not give them (old nil: all of them): a
+// skill that only the assistant had, or a new one.
+func newAgentSkills(old, m *Manifest) []SkillItem {
+	var had []string
+	if old != nil {
+		had = agentSkillIDs(old)
+	}
+	var out []SkillItem
+	for _, s := range m.AgentSkills() {
+		if !slices.Contains(had, s.ID) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// agentSkillsLine is the line for skills the Agents on every computer get, each by its title (its id without one).
+func agentSkillsLine(l i18n.Lang, title string, list []SkillItem) PermissionLine {
+	names := make([]string, 0, len(list))
+	for _, s := range list {
+		name := s.Title
+		if name == "" {
+			name = s.ID
+		}
+		names = append(names, name)
+	}
+	return PermissionLine{Key: "skills_agents", Title: title,
+		Detail: permissionText(l, "skills_agents_detail", i18n.Args{"names": strings.Join(names, permissionText(l, "list_separator"))})}
 }
 
 // newWebShells are m's web_shells whose consent identity ("id:dir") old did not declare (old nil: all of them).
@@ -653,6 +697,9 @@ func ExplainWith(l i18n.Lang, m *Manifest, config json.RawMessage) []PermissionL
 	if shells := m.WebShells(); len(shells) > 0 {
 		out = append(out, webShellsLine(l, permissionText(l, "web_shells_title"), shells))
 	}
+	if skills := m.AgentSkills(); len(skills) > 0 {
+		out = append(out, agentSkillsLine(l, permissionText(l, "skills_agents_title"), skills))
+	}
 	if len(m.Secrets) > 0 {
 		names := make([]string, 0, len(m.Secrets))
 		for _, s := range m.Secrets {
@@ -816,6 +863,9 @@ func AddedWith(l i18n.Lang, old, m *Manifest, config json.RawMessage) []Permissi
 	}
 	if shells := newWebShells(old, m); len(shells) > 0 {
 		out = append(out, webShellsLine(l, permissionText(l, "web_shells_more_title"), shells))
+	}
+	if skills := newAgentSkills(old, m); len(skills) > 0 {
+		out = append(out, agentSkillsLine(l, permissionText(l, "skills_agents_more_title"), skills))
 	}
 	var names []string
 	for _, s := range newSecrets(old, m) {

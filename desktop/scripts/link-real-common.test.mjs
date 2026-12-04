@@ -13,6 +13,7 @@ import {
   redactPaths,
   readProvenance,
   receiptVerdict,
+  renameReplacing,
   runCaptured,
   sanitize,
   sanitizeJSON,
@@ -555,4 +556,57 @@ test("sanitize redacts fragment tokens, lowercase bearer, compound *_TOKEN assig
   const entries = await readdir(root);
   assert.equal(entries.some(name => name.endsWith(".tmp")), false);
   succeed();
+});
+
+// A rename onto a file another writer is replacing fails on Windows with EPERM / EACCES / EBUSY (#20567).
+function renameFakes({ failures, code = "EPERM", directory = false, system = "win32" }) {
+  const calls = [];
+  const waits = [];
+  let clock = 0;
+  return {
+    calls,
+    waits,
+    options: {
+      system,
+      move: async (from, to) => {
+        calls.push([from, to]);
+        if (calls.length <= failures) throw Object.assign(new Error(`${code}: rename`), { code });
+      },
+      look: async () => ({ isDirectory: () => directory }),
+      wait: async ms => {
+        waits.push(ms);
+        clock += ms;
+      },
+      now: () => clock,
+      limitMs: 300,
+    },
+  };
+}
+
+test("renameReplacing retries a busy target on Windows until the rename goes through", async () => {
+  for (const code of ["EPERM", "EACCES", "EBUSY"]) {
+    const fake = renameFakes({ failures: 3, code });
+    await renameReplacing("a.tmp", "a.json", fake.options);
+    assert.equal(fake.calls.length, 4, code);
+    assert.deepEqual(fake.waits, [5, 10, 20], code);
+  }
+});
+
+test("renameReplacing gives up at its deadline with the rename's own error", async () => {
+  const fake = renameFakes({ failures: Infinity });
+  await assert.rejects(renameReplacing("a.tmp", "a.json", fake.options), { code: "EPERM" });
+  assert.equal(fake.waits.reduce((sum, ms) => sum + ms, 0) >= 300, true);
+  assert.equal(fake.waits.every(ms => ms <= 100), true);
+});
+
+test("renameReplacing fails at once on a directory target, another error, or another system", async () => {
+  for (const [label, fake] of [
+    ["directory", renameFakes({ failures: 1, directory: true })],
+    ["missing source", renameFakes({ failures: 1, code: "ENOENT" })],
+    ["linux", renameFakes({ failures: 1, system: "linux" })],
+  ]) {
+    await assert.rejects(renameReplacing("a.tmp", "a.json", fake.options), label);
+    assert.equal(fake.calls.length, 1, label);
+    assert.deepEqual(fake.waits, [], label);
+  }
 });

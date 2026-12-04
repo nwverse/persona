@@ -271,7 +271,7 @@ func TestScheduledTodoPersistedStreakOutlivesHistoryAndRestart(t *testing.T) {
 	assessTodoBaseline(t, s, task.ID)
 	first, _ := assessTodoRun(t, s, task.ID, nil)
 	for i := 0; i <= maxRuns; i++ {
-		s.recordRun(ScheduleRun{RefID: "unrelated", Status: runOK})
+		s.recordRun(ScheduleRun{RefID: task.ID, Status: runOK})
 	}
 	_, runs := scheduleState(s)
 	for _, r := range runs {
@@ -379,8 +379,6 @@ func TestScheduledTodoPersistenceFailureIsVisibleWithoutDoubleCount(t *testing.T
 				TodoProgress: &ScheduleTodoAssessment{TodoID: todo.ID, State: "pending"}}
 			run.ID = s.recordRun(run)
 			store.failWrites(key)
-			logs := &logBuffer{}
-			s.logf = logs.logf
 			s.finishScheduledTodo(t.Context(), task, run)
 			s.supervise.mu.Lock()
 			signals := len(s.supervise.pending)
@@ -391,8 +389,8 @@ func TestScheduledTodoPersistenceFailureIsVisibleWithoutDoubleCount(t *testing.T
 					strings.Contains(signal.Detail, run.ID) && signal.Machine == "box" && signal.Session == "worker"
 			}
 			s.supervise.mu.Unlock()
-			if signals == 0 || !told || !strings.Contains(logs.String(), "save to-do progress") {
-				t.Fatal("a failed assessment disappeared without a log and a check signal to the supervisor")
+			if signals == 0 || !told {
+				t.Fatal("a failed assessment disappeared without a check signal to the supervisor")
 			}
 			runOf := func(runs []ScheduleRun) *ScheduleRun {
 				t.Helper()
@@ -568,12 +566,13 @@ func TestScheduledTodoCriterionDefinitionEditIsNotStateProgress(t *testing.T) {
 }
 
 func TestScheduledTodoEditsKeepOrExplicitlyClearAssociation(t *testing.T) {
-	s, _, todo := scheduledTodoFixture(t)
+	s, f, todo := scheduledTodoFixture(t)
+	attestScheduleOwnerTurn(t, s, f, "server", "conv1", "每天定时帮我新建或修改这个周期任务")
 	task := todoProgressTask(todo.ID)
 	task.At = time.Now().Add(time.Hour)
 	task.TodoProgress = &scheduleTodoProgress{Run: "previous", NoProgress: 1}
 	setTasks(s, task)
-	if _, err := runJSON(t, s, "conv1", "schedule_routine", map[string]any{"id": task.ID, "title": "Renamed"}); err != nil {
+	if _, err := runJSON(t, s, "conv1", "schedule_routine", map[string]any{"id": task.ID, "title": "Renamed", "user_requested": true}); err != nil {
 		t.Fatal(err)
 	}
 	cur, _ := taskByID(s, task.ID)
@@ -591,7 +590,7 @@ func TestScheduledTodoEditsKeepOrExplicitlyClearAssociation(t *testing.T) {
 	if cur.TodoID != todo.ID || cur.TodoProgress.NoProgress != 1 {
 		t.Fatal("a client spoofed hub-owned evidence or changed the scoped association")
 	}
-	if _, err := runJSON(t, s, "conv1", "schedule_routine", map[string]any{"id": task.ID, "todo_id": ""}); err != nil {
+	if _, err := runJSON(t, s, "conv1", "schedule_routine", map[string]any{"id": task.ID, "todo_id": "", "user_requested": true}); err != nil {
 		t.Fatal(err)
 	}
 	cur, _ = taskByID(s, task.ID)

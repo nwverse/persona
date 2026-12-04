@@ -38,7 +38,7 @@ export function TodoListSections({
     globalNeedsYouTodos, jumpToNeedsYou,
     statusSectionOrder, displayTriaged, hasOlderClosed, boardStatus, views, goalFold, onRestore, closedHistory,
     listSort, directionSections, directionRest, directionUnlisted, completedCountByDirection, reviewDirectionCompleted,
-    projectGroups, sectionViews,
+    groupSections, sectionViews,
   } = model;
   const { serverBoard, fromView, tick, todosById, mergeTrainByTodo, sectionOf, foldChildren, directionLabel } = projection;
   const forceOpen = hasSearch || listFilter === "stale";
@@ -90,8 +90,8 @@ export function TodoListSections({
           className="mb-1 flex flex-col gap-1 rounded-card bg-field px-2 py-2 shadow-hairline"
         >
           <div className="flex items-center gap-1.5 px-1">
-            <span className="size-1.5 shrink-0 rounded-full bg-attention" aria-hidden />
-            <span className="min-w-0 flex-1 truncate text-submeta font-semibold text-attention">
+            <span className="size-1.5 shrink-0 rounded-full bg-status-needs" aria-hidden />
+            <span className="min-w-0 flex-1 truncate text-submeta font-semibold text-status-needs-ink">
               {stateName("needs_you")}
             </span>
             <span className="shrink-0 text-submeta text-ink-3 tabular-nums">{globalNeedsYouTodos.length}</span>
@@ -200,10 +200,11 @@ export function TodoListSections({
             />
           ))}
         </>
-      ) : projectGroups.map((g) => (
+      ) : groupSections.map((g) => (
         <TodoProjectSection
           key={g.key}
           group={g}
+          category={grouping === "category"}
           views={sectionViews.get(g.key)!}
           allTodosById={todosV2 ? todosById : undefined}
           sectionOf={todosV2 ? sectionOf : undefined}

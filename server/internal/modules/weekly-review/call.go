@@ -291,6 +291,9 @@ func (s *service) callNow(ctx context.Context, id assistantwire.WeeklyReviewID) 
 			return errCallOn
 		}
 	}
+	if rec.State == assistantwire.WeeklyReviewMeetingCallEnded {
+		return errNotBooked
+	}
 	res, err := s.call(ctx, r)
 	switch {
 	case err != nil:

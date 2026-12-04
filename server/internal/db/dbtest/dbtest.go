@@ -123,9 +123,8 @@ func Own(ctx context.Context, base string) (string, func(), error) {
 			return // the run's databases stay until a later run's sweep
 		}
 		// The tests' own and the templates first, the assistant's second database last: in parallel when slots are free
-		// (drops.go), and in this order as far as one connection goes.
+		// (drops.go), and in this order as far as one connection goes. The drops still waiting at the deadline go on.
 		dropAll(ctx, base, admin, runDatabases(ctx, admin, name))
-		_ = admin.Close(context.WithoutCancel(ctx))
 	}, nil
 }
 

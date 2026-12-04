@@ -14,13 +14,25 @@ package hubedge
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"io"
 	"sync"
+	"time"
 )
 
 // Proto is the edge protocol this build speaks: what slots and `hub switch` say in hello / status. A slot speaks
 // every protocol up to its own; an edge older than a binary's Proto is restarted by the deploy instead of switched.
 const Proto = 1
+
+// CutoverProto versions the controlled activation contract independently of ordinary slot handover.
+// Version 2 fences rollback before stopping the candidate and keeps a committed slot serving through timeout.
+const CutoverProto = 2
+
+// ControlledActivateWait includes the stopped PostgreSQL backup and the candidate's startup.
+const ControlledActivateWait = 10 * time.Minute
+
+// ErrUpdateCommitted reports that the requested update crossed its commit fence and cannot be rolled back.
+var ErrUpdateCommitted = errors.New("the controlled update has committed")
 
 // Message types between the edge and a slot (one JSON object per line, over two pipes the edge gives the slot), and
 // between `personad hub switch` and the edge (over the control socket).
@@ -66,6 +78,8 @@ type Msg struct {
 	Phase        string `json:"phase,omitempty"`
 	Edge         string `json:"edge,omitempty"`          // status: the edge's own version (Version and Build are the serving slot's)
 	RecoveryGate bool   `json:"recovery_gate,omitempty"` // status: the resident Edge enforces the install journal
+	Controlled   bool   `json:"controlled,omitempty"`    // activation includes a stopped database backup
+	CutoverProto int    `json:"cutover_proto,omitempty"` // status: controlled activation contract, zero for older Edges
 	OK           bool   `json:"ok,omitempty"`
 	Reason       string `json:"reason,omitempty"`
 }

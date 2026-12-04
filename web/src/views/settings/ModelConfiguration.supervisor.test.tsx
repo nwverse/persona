@@ -157,8 +157,9 @@ describe("a purpose's model usage (#10498)", () => {
     await render();
     const [mainRow, superviseRow, agentsRow] = rows();
     const line = mainRow.querySelector<HTMLElement>('[data-testid="purpose-usage"]')!;
-    expect(line.textContent).toBe("Last 7 days: 1,234 calls · 5.64M tokens · 12 failed");
-    expect(line.querySelector('[data-testid="purpose-usage-failures"]')!.className).toContain("text-red");
+    expect(line.textContent).toBe("Last 7 days: 1,234 calls · 5.64M tokens · 1% failed (12)");
+    // 12 of 1,234 is under 2%: said, not shown in red (#20353)
+    expect(line.querySelector('[data-testid="purpose-usage-failures"]')!.className).toBe("");
     expect(line.title).toContain("24.7M cache read");
     expect(line.title).toContain("cache reads are left out");
     expect(line.title).toContain("failed calls: 12");

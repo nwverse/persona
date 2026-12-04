@@ -105,3 +105,84 @@ func TestBriefCardQuotesItsAnswerAsMarkdown(t *testing.T) {
 		t.Errorf("the chart is not drawn as numbers: %q", chart[max(0, len(chart)-200):])
 	}
 }
+
+func TestBriefBudgetSectionRespectsElementAndByteBudget(t *testing.T) {
+	blocks := []briefBlock{
+		{md: "Task alpha", plain: "Task alpha"},
+		{md: "Task beta", plain: "Task beta"},
+		{md: "Task gamma", plain: "Task gamma"},
+	}
+	wantMore := botcard.EscapeMarkdown(i18n.T(i18n.En, "assistant-feishu_cards.board_more", i18n.Args{"count": 3}))
+
+	t.Run("exhausted element budget", func(t *testing.T) {
+		c := botcard.NewCard("Brief", botcard.Blue, "")
+		var plain []string
+		room := briefBudget{bytes: 4000, els: 0}
+		room.section(c, &plain, i18n.En, "In progress", blocks, len(blocks))
+		rendered := briefCardElementText(c, "")
+		if !strings.Contains(rendered, wantMore) {
+			t.Fatalf("exhausted element budget dropped %q from card: %q", wantMore, rendered)
+		}
+		if room.bytes != 4000 {
+			t.Fatalf("exhausted element budget burned bytes: left=%d, want 4000", room.bytes)
+		}
+		if strings.Contains(strings.Join(plain, "\n"), "Task alpha") {
+			t.Fatalf("exhausted element budget listed unrendered rows in plain: %v", plain)
+		}
+	})
+
+	t.Run("insufficient byte budget", func(t *testing.T) {
+		c := botcard.NewCard("Brief", botcard.Blue, "")
+		var plain []string
+		room := briefBudget{bytes: 10, els: 1}
+		room.section(c, &plain, i18n.En, "In progress", blocks, len(blocks))
+		if room.bytes != 10 || room.els != 1 {
+			t.Fatalf("insufficient byte budget modified room: %+v, want {bytes:10 els:1}", room)
+		}
+		rendered := briefCardElementText(c, "")
+		if strings.Contains(rendered, "In progress") || !strings.Contains(rendered, wantMore) {
+			t.Fatalf("insufficient byte budget rendered %q, want only %q", rendered, wantMore)
+		}
+	})
+
+	t.Run("end-to-end briefing card", func(t *testing.T) {
+		// Button-heavy Accept + Later sections exhaust room.els before Progress runs.
+		// Progress rows must never vanish silently without either appearing or reporting "and N more".
+		f := &modapi.BriefSnapshot{
+			Lang:           string(i18n.En),
+			Loc:            time.UTC,
+			At:             time.Date(2026, 12, 2, 8, 0, 0, 0, time.UTC),
+			Web:            "https://example.com",
+			NorthStarLines: []string{"Availability 99%"},
+			Directions: []modapi.BriefDirection{{
+				Name:  "Core",
+				Open:  1,
+				Waits: []modapi.BriefWait{{Kind: "needs_user", TodoID: "d1", Line: "Check release"}},
+			}},
+			DisabledRoutines: []modapi.BriefDisabledRoutine{{Line: "Nightly paused"}},
+			ProgressTotal:    4,
+		}
+		for i := range 10 {
+			id := fmt.Sprintf("acc-%d", i)
+			f.Accept = append(f.Accept, modapi.BriefBoardRow{ID: id, Summary: fmt.Sprintf("Accept item %d", i)})
+		}
+		f.LaterTotal = 10
+		for i := range 10 {
+			id := fmt.Sprintf("lat-%d", i)
+			f.Later = append(f.Later, modapi.BriefBoardRow{ID: id, Summary: fmt.Sprintf("Later item %d", i)})
+		}
+		for i := range 4 {
+			f.Progress = append(f.Progress, modapi.BriefTaskProgress{
+				ID:        fmt.Sprintf("prog-%d", i),
+				Title:     fmt.Sprintf("Working task %d", i),
+				StageKind: "general",
+			})
+		}
+		wantProgressMore := botcard.EscapeMarkdown(i18n.T(i18n.En, "assistant-feishu_cards.board_more", i18n.Args{"count": 4}))
+		card, _, _ := (&runner{prompts: fakePrompts{}}).briefCardWithHeader(f, "Morning brief", "Summary line", "")
+		cardText := briefCardElementText(card, "")
+		if !strings.Contains(cardText, "Working task 0") && !strings.Contains(cardText, wantProgressMore) {
+			t.Fatalf("Progress section silently vanished from briefing card (neither rows nor %q): %q", wantProgressMore, cardText)
+		}
+	})
+}

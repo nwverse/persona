@@ -81,6 +81,8 @@ type sessionState struct {
 
 	// OrcaTerminal records the original terminal receipt for a Persona-opened Agent tab.
 	OrcaTerminal *orcaTerminalOwner `json:"orca_terminal,omitempty"`
+	// OrcaBackendWorkspace is restored from the node's durable backend session index.
+	OrcaBackendWorkspace bool `json:"-"`
 	// RanAt: when a node last saw the Agent run (unix seconds, written at most every ranAtEvery). A session whose agent
 	// ran until shortly before this node started and is gone now was stopped by the restart (interrupted.go, #11441).
 	RanAt int64 `json:"ran_at,omitempty"`
@@ -112,6 +114,8 @@ type sessionState struct {
 	AppModeAt       int64  `json:"app_mode_at,omitempty"`
 	AutoDegraded    bool   `json:"auto_degraded,omitempty"`
 	AppEffort       string `json:"app_effort,omitempty"`
+	// DesktopImportPlan requires a plan-mode transcript before a pending Claude Desktop import.
+	DesktopImportPlan bool `json:"desktop_import_plan,omitempty"`
 	// DesktopPendingModel / DesktopPendingEffort: requested initial Codex App settings still awaiting the owning
 	// window's readback. They survive partial creation/restarts and must be confirmed before its first message.
 	DesktopPendingModel  string `json:"desktop_pending_model,omitempty"`
@@ -120,6 +124,9 @@ type sessionState struct {
 	Tasks []string `json:"tasks,omitempty"`
 	// Compaction: the latest reported manual or idle compaction (assistant_compact.go).
 	Compaction *proto.Compaction `json:"compaction,omitempty"`
+	// AutomaticCompacts binds Persona requests to exact transcript boundary IDs.
+	// Emit null when cleared; omission belongs to older nodes and preserves persisted provenance.
+	AutomaticCompacts []automaticCompact `json:"automatic_compacts"`
 	// RecoveryPending survives restarts until an input carrying this checkpoint is delivered.
 	RecoveryPending     string `json:"recovery_pending,omitempty"`
 	RecoveryHookPending bool   `json:"recovery_hook_pending,omitempty"`
@@ -233,11 +240,15 @@ func (s *stateFile) merge(m map[string]sessionState) {
 			s.Sessions[id] = v
 		} else {
 			cur.keepLaunchMetadata(v)
+			cur.SegmentOperation = cmp.Or(cur.SegmentOperation, v.SegmentOperation)
 			if len(v.SegmentInputs) > 0 {
 				cur.SegmentInputs = mergeSegmentInputs(v.SegmentInputs, cur.SegmentInputs)
 			}
 			if cur.LaunchTranscript == "" {
 				cur.LaunchTranscript = v.LaunchTranscript
+			}
+			if v.RuntimeAssistant && cur.Pane == "" {
+				cur.RuntimeAssistant = true
 			}
 			s.Sessions[id] = cur
 		}
@@ -420,25 +431,47 @@ func (s *stateFile) adoptSwitch(id string, v sessionState) {
 // update changes session id's record with change under the lock and writes it through when change says it changed;
 // false when the session has no record: nothing is written for it.
 func (s *stateFile) update(id string, change func(v *sessionState) bool) bool {
+	return s.change(id, nil, change)
+}
+
+func (s *stateFile) updateOrCreate(id string, initial sessionState, change func(v *sessionState) bool) {
+	s.change(id, &initial, change)
+}
+
+func (s *stateFile) change(id string, initial *sessionState, change func(v *sessionState) bool) bool {
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
-	s.mu.Lock()
-	v, ok := s.Sessions[id]
-	if !ok {
-		s.mu.Unlock()
-		return false
-	}
-	if !change(&v) {
-		s.mu.Unlock()
-		return true
-	}
-	s.Sessions[id] = v
-	persist := s.persist
-	s.mu.Unlock()
+	return s.updateRecordPersistLocked(id, initial, change)
+}
+
+func (s *stateFile) updatePersistLocked(id string, change func(v *sessionState) bool) bool {
+	return s.updateRecordPersistLocked(id, nil, change)
+}
+
+func (s *stateFile) updateRecordPersistLocked(id string, initial *sessionState, change func(v *sessionState) bool) bool {
+	v, persist, exists := s.updateRecordLocked(id, initial, change)
 	if persist != nil {
 		persist(id, v)
 	}
-	return true
+	return exists
+}
+
+// updateRecordLocked changes the local record under persistMu and returns its pending write.
+func (s *stateFile) updateRecordLocked(id string, initial *sessionState, change func(v *sessionState) bool) (sessionState, func(string, sessionState), bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.Sessions[id]
+	if !ok {
+		if initial == nil {
+			return sessionState{}, nil, false
+		}
+		v = *initial
+	}
+	if !change(&v) {
+		return sessionState{}, nil, true
+	}
+	s.Sessions[id] = v
+	return v, s.persist, true
 }
 
 // putBack puts session id's record back as it was (prev) before a start that did not come up wrote over it: a switch
@@ -664,6 +697,7 @@ func (s *stateFile) put(id string, v sessionState) bool {
 		// Owned by state.update: older process snapshots cannot replace the
 		// idle clock, the latest compaction result, or the compaction latches.
 		v.IdleCompaction, v.Compaction = old.IdleCompaction, old.Compaction
+		v.AutomaticCompacts = old.AutomaticCompacts
 		v.AgyIdleUncompactable = old.AgyIdleUncompactable
 		v.AgyIdleCompacted = old.AgyIdleCompacted
 		if old.IsSubagent && !v.IsSubagent {
@@ -674,6 +708,9 @@ func (s *stateFile) put(id string, v sessionState) bool {
 		}
 		if v.OrcaTerminal == nil && v.Pane == old.Pane {
 			v.OrcaTerminal = old.OrcaTerminal
+		}
+		if v.Pane == old.Pane {
+			v.OrcaBackendWorkspace = v.OrcaBackendWorkspace || old.OrcaBackendWorkspace
 		}
 		if old.CreationID != "" {
 			v.CreationID, v.Incarnation = old.CreationID, old.Incarnation
@@ -690,6 +727,9 @@ func (s *stateFile) put(id string, v sessionState) bool {
 		}
 		if old.RemoteAgent {
 			v.RemoteAgent = true // latch-only security posture: never cleared by later writes
+		}
+		if old.RuntimeAssistant && v.Pane == "" {
+			v.RuntimeAssistant = true // latch-only runtime assistant identity unless replaced by a terminal pane
 		}
 		if len(old.Guest) > 0 {
 			v.Guest = slices.Clone(old.Guest) // latch-only security posture: never cleared by later writes

@@ -25,8 +25,17 @@ type trReplayWin struct {
 	aside    bool  // given more sessions, chosen as without a reference: too short to check against, too few agreed
 	sessions []*trSession
 	opening  int
+	firstErr error
 	state    int
 	doneAt   time.Time // every session had its audio
+}
+
+// hasUsable reports whether rw still has a started session that is alive or
+// already finished writing the window's audio before closing.
+func (rw *trReplayWin) hasUsable() bool {
+	return slices.ContainsFunc(rw.sessions, func(x *trSession) bool {
+		return x.started && (!x.lost || x.written.Load())
+	})
 }
 
 const (
@@ -242,11 +251,15 @@ func (j *trJob) replayUp(u trUp) {
 	if u.err != nil {
 		j.logf("session %d (replay window %d) did not start: %s", s.no, rw.n, failure(u.err))
 		s.lost = true
-		if j.firstErr == nil {
-			j.firstErr = u.err
+		if rw.firstErr == nil {
+			rw.firstErr = u.err
 		}
-		if rw.opening == 0 && !slices.ContainsFunc(rw.sessions, func(x *trSession) bool { return x.started }) {
-			j.fatalErr(j.firstErr)
+		if rw.opening == 0 {
+			if !rw.hasUsable() {
+				j.fatalErr(rw.firstErr)
+				return
+			}
+			j.replayStep()
 		}
 		return
 	}
@@ -284,12 +297,7 @@ func (j *trJob) replayLost(s *trSession) {
 	if s.written.Load() {
 		return
 	}
-	for _, x := range rw.sessions {
-		if x.started && !x.lost {
-			return
-		}
-	}
-	if rw.opening == 0 {
+	if rw.opening == 0 && !rw.hasUsable() {
 		j.fatal(codeUpstreamFailed, "the transcription sessions dropped")
 	}
 }
@@ -368,6 +376,12 @@ func (j *trJob) replayPick(rw *trReplayWin) bool {
 			return false
 		}
 		kept = k
+		j.refUse[use]++
+		for _, early := range stopped {
+			if early {
+				j.stoppedEarly++
+			}
+		}
 		if pick >= 0 {
 			sentences = spreadSentences(pieces[pick], speech, trSeconds(rw.from), trSeconds(rw.to))
 			how = fmt.Sprintf("sent session %d's text", rw.sessions[pick].no)

@@ -32,11 +32,21 @@ type relayLaterSend struct {
 // clears once consumed.
 
 const (
+	// externalQuietTool marks a quiet bookkeeping note posted through the external HTTP API or local node CLI
+	// (quiet_messages.go). It shares relayState.Later with a dedicated sub-quota and strict external provenance.
+	externalQuietTool = "external_quiet_note"
 	// relayLaterMax bounds what one conversation keeps; past it the oldest goes.
 	relayLaterMax = 20
+	// relayLaterExternalMax bounds how many externalQuietTool notes one conversation keeps inside relayLaterMax,
+	// so external callers never crowd out internal conversation_send or DeferredWake messages.
+	relayLaterExternalMax = 10
 	// relayLaterKeep is how long a kept message (and manager assistant.send once_id reservations) waits for a delivery
 	// to go with; a conversation that got nothing in that long (deleted, abandoned) lets it go.
 	relayLaterKeep = 7 * 24 * time.Hour
+	// externalQuietConsumedKeep and externalQuietConsumedMax bound the in-memory short-window deduplication cache
+	// for recently consumed external quiet notes that carried an idempotency_key.
+	externalQuietConsumedKeep = 10 * time.Minute
+	externalQuietConsumedMax  = 512
 	// ownerLaterKeep is how long an unsettled owner client_msg_id carry reservation waits before expiring. Confirmed
 	// deliveries delete their owner: reservation immediately; 24 hours matches undeliveredGiveUp so kept undelivered
 	// messages retain their carry reservation across automatic retries without lingering for a week.
@@ -75,6 +85,7 @@ func buildRelayLaterSend(queued []relayMsg, loc *time.Location, language string)
 			FromTitle: m.FromTitle,
 			At:        m.At.In(loc).Format("01-02 15:04"),
 			Text:      m.Text,
+			External:  m.Tool == externalQuietTool,
 		})
 	}
 	if len(items) > 0 {
@@ -86,32 +97,153 @@ func buildRelayLaterSend(queued []relayMsg, loc *time.Location, language string)
 // keepRelayLater keeps msg for conversation to, answering how many wait there now; false when the relay state could not
 // be read (nothing was kept).
 func (s *Service) keepRelayLater(to string, msg relayMsg) (int, bool) {
+	n, _, _, err := s.keepRelayLaterWithStatus(to, msg, time.Now().UTC())
+	return n, err == nil
+}
+
+var (
+	errRelayLaterUnavailable = errors.New("quiet-message relay state unavailable")
+	errRelayLaterQueueFull   = errors.New("quiet-message queue is full with internal relays")
+)
+
+// keepRelayLaterWithStatus appends msg into relayState.Later[to] while enforcing external sub-quota isolation,
+// idempotency deduplication, and total capacity. External notes (externalQuietTool) are capped at
+// relayLaterExternalMax and evict only the oldest external note; they never evict internal conversation_send or
+// DeferredWake entries. When total entries exceed relayLaterMax after an internal append, the oldest external note is
+// evicted before falling back to FIFO.
+func (s *Service) keepRelayLaterWithStatus(to string, msg relayMsg, now time.Time) (int, time.Time, bool, error) {
 	b := &s.relays
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !s.relayLocked(context.Background()) {
-		return 0, false
+		return 0, time.Time{}, false, errRelayLaterUnavailable
 	}
+	now = now.UTC()
+	s.pruneRelayLaterLocked(now)
+	s.pruneQuietConsumedLocked(now)
 	if b.st.Later == nil {
 		b.st.Later = map[string][]relayMsg{}
 	}
-	q := b.st.Later[to]
+	q := slices.Clone(b.st.Later[to])
 	if msg.Tool == prFollowupTool && msg.OnceID != "" && slices.ContainsFunc(q, func(old relayMsg) bool {
 		return old.Tool == msg.Tool && old.OnceID == msg.OnceID
 	}) {
-		return len(q), true
+		return len(q), now.Add(relayLaterKeep), true, nil
 	}
-	msg.QueuedAt = time.Now().UTC()
-	q = append(q, msg)
-	if len(q) > relayLaterMax {
-		q = slices.Clone(q[len(q)-relayLaterMax:])
+	if msg.Tool == externalQuietTool && msg.OnceID != "" {
+		if idx := slices.IndexFunc(q, func(old relayMsg) bool {
+			return old.Tool == externalQuietTool && old.OnceID == msg.OnceID
+		}); idx >= 0 {
+			exp := q[idx].QueuedAt.Add(relayLaterKeep)
+			if q[idx].QueuedAt.IsZero() {
+				exp = now.Add(relayLaterKeep)
+			}
+			return len(q), exp, true, nil
+		}
+		if at, ok := b.quietConsumed[[2]string{to, msg.OnceID}]; ok && now.Sub(at) < externalQuietConsumedKeep {
+			return len(q), time.Time{}, true, nil
+		}
+	}
+	msg.QueuedAt = now
+	if msg.Tool == externalQuietTool {
+		extCount := 0
+		for _, old := range q {
+			if old.Tool == externalQuietTool {
+				extCount++
+			}
+		}
+		for extCount >= relayLaterExternalMax || (len(q) >= relayLaterMax && extCount > 0) {
+			idx := slices.IndexFunc(q, func(old relayMsg) bool { return old.Tool == externalQuietTool })
+			if idx < 0 {
+				break
+			}
+			q = slices.Delete(q, idx, idx+1)
+			extCount--
+		}
+		if len(q) >= relayLaterMax {
+			// All relayLaterMax slots are occupied by internal relays; refuse honestly rather than evicting them.
+			return len(q), time.Time{}, false, errRelayLaterQueueFull
+		}
+		q = append(q, msg)
+	} else {
+		q = append(q, msg)
+		for len(q) > relayLaterMax {
+			if idx := slices.IndexFunc(q, func(old relayMsg) bool { return old.Tool == externalQuietTool }); idx >= 0 {
+				q = slices.Delete(q, idx, idx+1)
+				continue
+			}
+			q = q[1:]
+		}
+		q = slices.Clone(q)
 	}
 	b.st.Later[to] = q
 	if err := s.saveRelayLocked(); err != nil {
 		b.loaded = false // reload durable state before another send or retry
-		return 0, false
+		return 0, time.Time{}, false, errRelayLaterUnavailable
 	}
-	return len(q), true
+	return len(q), msg.QueuedAt.Add(relayLaterKeep), false, nil
+}
+
+// isExternalQuietDuplicate reports whether an external quiet note with onceID for conversation to is already queued
+// in relayState.Later or was consumed within externalQuietConsumedKeep.
+func (s *Service) isExternalQuietDuplicate(to, onceID string, now time.Time) (int, time.Time, bool, bool) {
+	if onceID == "" {
+		return 0, time.Time{}, false, true
+	}
+	b := &s.relays
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !s.relayLocked(context.Background()) {
+		return 0, time.Time{}, false, false
+	}
+	now = now.UTC()
+	s.pruneRelayLaterLocked(now)
+	s.pruneQuietConsumedLocked(now)
+	q := b.st.Later[to]
+	if idx := slices.IndexFunc(q, func(old relayMsg) bool {
+		return old.Tool == externalQuietTool && old.OnceID == onceID
+	}); idx >= 0 {
+		exp := q[idx].QueuedAt.Add(relayLaterKeep)
+		if q[idx].QueuedAt.IsZero() {
+			exp = now.Add(relayLaterKeep)
+		}
+		return len(q), exp, true, true
+	}
+	if at, ok := b.quietConsumed[[2]string{to, onceID}]; ok && now.Sub(at) < externalQuietConsumedKeep {
+		return len(q), time.Time{}, true, true
+	}
+	return len(q), time.Time{}, false, true
+}
+
+func (s *Service) pruneQuietConsumedLocked(now time.Time) {
+	for k, at := range s.relays.quietConsumed {
+		if now.Sub(at) >= externalQuietConsumedKeep {
+			delete(s.relays.quietConsumed, k)
+		}
+	}
+}
+
+func (s *Service) markQuietConsumedLocked(to, onceID string, now time.Time) {
+	if to == "" || onceID == "" {
+		return
+	}
+	b := &s.relays
+	s.pruneQuietConsumedLocked(now)
+	if b.quietConsumed == nil {
+		b.quietConsumed = map[[2]string]time.Time{}
+	}
+	k := [2]string{to, onceID}
+	if _, exists := b.quietConsumed[k]; !exists && len(b.quietConsumed) >= externalQuietConsumedMax {
+		var oldestKey [2]string
+		var oldestAt time.Time
+		for dk, at := range b.quietConsumed {
+			if oldestAt.IsZero() || at.Before(oldestAt) {
+				oldestKey, oldestAt = dk, at
+			}
+		}
+		delete(b.quietConsumed, oldestKey)
+	}
+	b.quietConsumed[k] = now
 }
 
 // relayLaterFor renders what is kept for conversation to ("" when nothing), and a done that drops exactly those once
@@ -234,6 +366,12 @@ func (s *Service) settleRelayLaterLocked(to, dropKey string, items []relayMsg) (
 				delete(b.st.Later, to)
 			} else {
 				b.st.Later[to] = rest
+			}
+			now := time.Now().UTC()
+			for _, m := range q {
+				if m.Tool == externalQuietTool && m.OnceID != "" && slices.Contains(items, m) {
+					s.markQuietConsumedLocked(to, m.OnceID, now)
+				}
 			}
 			seen := map[string]bool{}
 			for _, m := range items {
@@ -394,6 +532,12 @@ func (s *Service) withOwnerRelayLater(ctx context.Context, machine, sid, clientM
 	if err != nil || later == "" {
 		return done, err
 	}
+	later, err = s.budgetQuietRelays(ctx, machine, sid, relayLaterOwnerOnce(clientMsgID), later)
+	if err != nil {
+		// Keep the relays queued. A storage outage must not hold the owner's input.
+		done(false)
+		return func(bool) {}, nil
+	}
 	if text, _ := p["text"].(string); text != "" {
 		p["text"] = later + "\n" + text
 	} else {
@@ -524,7 +668,7 @@ func (s *Service) relayLaterOwnerOutcome(ctx context.Context, sid, clientMsgID s
 // withRelayLater puts what is kept for the receiver of an assistant.send in front of its text (params p), answering
 // what to call with whether the send was taken. A meeting's batch and a command (a text starting with "/") carry
 // nothing: neither is a turn that reads messages.
-func (s *Service) withRelayLater(ctx context.Context, p map[string]any) (func(taken bool), error) {
+func (s *Service) withRelayLater(ctx context.Context, machine string, p map[string]any) (func(taken bool), error) {
 	id, _ := p["session_id"].(string)
 	text, ok := p["text"].(string)
 	if id == "" || !ok || meetingSource(p) || strings.HasPrefix(strings.TrimSpace(text), "/") {
@@ -535,8 +679,28 @@ func (s *Service) withRelayLater(ctx context.Context, p map[string]any) (func(ta
 	if err != nil || later == "" {
 		return done, err
 	}
+	later, err = s.budgetQuietRelays(ctx, machine, id, once, later)
+	if err != nil {
+		return done, err
+	}
 	p["text"] = later + "\n" + text
 	return done, nil
+}
+
+func (s *Service) budgetQuietRelays(ctx context.Context, machine, session, once, text string) (string, error) {
+	if len(text) <= eventFYIBytes {
+		return text, nil
+	}
+	head, rest, _ := strings.Cut(text, "\n")
+	instruction, excerpt, _ := strings.Cut(rest, "\n")
+	body, err := s.budgetSystemEvent(ctx, machine, session, systemEvent{
+		budget: eventFYIBytes, key: once, title: "Quiet conversation relays", source: "conversations",
+		status: "fyi", payload: text, excerpt: excerpt,
+	})
+	if err != nil {
+		return "", err
+	}
+	return head + "\n" + instruction + "\n" + body + "\n</persona-context>", nil
 }
 
 // pruneRelayLaterLocked lets go of expired carry reservations (ownerLaterKeep for owner: client_msg_id entries,

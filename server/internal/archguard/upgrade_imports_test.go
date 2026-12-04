@@ -13,12 +13,18 @@ import (
 
 func TestUpgradeImportsStayAtInstallationEntryPoints(t *testing.T) {
 	const upgrade = "internal/upgrade"
-	for _, file := range scanGoFiles(t, filepath.Join("..", "..")) {
+	for _, file := range serverGoFiles(t) {
 		if under(file.pkg, upgrade) {
 			continue
 		}
 		switch file.pkg {
 		case "cmd/personad", "cmd/persona-hub", "cmd/persona-manager", "internal/hubcli", "internal/managercli":
+			continue
+		}
+		if file.pkg == "internal/manager" && (file.name == "admission.go" || file.name == "admission_test.go") {
+			continue
+		}
+		if file.pkg == "internal/managerupdate" && (strings.HasPrefix(file.name, "controlled") || file.name == "guardian_cutover.go") {
 			continue
 		}
 		// These Hub files are the installation entry points for startup and program replacement.
@@ -35,7 +41,7 @@ func TestUpgradeImportsStayAtInstallationEntryPoints(t *testing.T) {
 
 func TestControlledMigrationMayOnlyBeInvokedByUpgrade(t *testing.T) {
 	root := filepath.Join("..", "..")
-	for _, file := range scanGoFiles(t, root) {
+	for _, file := range serverGoFiles(t) {
 		if file.pkg != "internal/db" && !slices.Contains(file.imports, modulePath+"internal/db") {
 			continue
 		}

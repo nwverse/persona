@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"math"
@@ -9,10 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 )
 
@@ -459,4 +462,105 @@ func TestTrimTo16kAndSynthesizeSilentRetry(t *testing.T) {
 			t.Fatalf("speak calls = %d, want 2 (retry after silent first attempt)", got)
 		}
 	})
+}
+
+func TestRunAudioSocketRaceAndDuplicateReady(t *testing.T) {
+	kbDir := t.TempDir()
+	outDir := t.TempDir()
+
+	wsDone := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/assistant":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"meeting_transcription_default":"hub","meeting_transcription_ready":true}`))
+		case r.Method == http.MethodPut && r.URL.Path == "/api/v1/assistant":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/api/v1/recordings/"):
+			id := strings.TrimPrefix(r.URL.Path, "/api/v1/recordings/")
+			recDir := filepath.Join(kbDir, "recordings", id)
+			if err := os.MkdirAll(recDir, 0o700); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			_ = os.WriteFile(filepath.Join(recDir, "meta.json"), []byte(`{"minutes_state":"ready"}`), 0o600)
+			_ = os.WriteFile(filepath.Join(recDir, "minutes.md"), []byte("# Minutes\nhello\n"), 0o600)
+			_ = os.WriteFile(filepath.Join(recDir, "hub_segments.json"),
+				[]byte(`{"pass":"final","segments":[{"start":0,"end":0.1,"text":"hello"}]}`), 0o600)
+			_ = os.WriteFile(filepath.Join(recDir, "meeting.json"),
+				[]byte(`{"transcription":{"usage_seconds":0.1}}`), 0o600)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"transcription":"hub","room":{"attendance":"listener"}}`))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/audio"):
+			defer close(wsDone)
+			ws, err := websocket.Accept(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer ws.CloseNow()
+			ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+			defer cancel()
+			// Read start and role frames.
+			for range 2 {
+				if _, _, err := ws.Read(ctx); err != nil {
+					return
+				}
+			}
+			// Send initial ready, then immediately stream interim frames to race t0,
+			// followed by two duplicate ready frames that fill and block an unguarded channel.
+			if err := ws.Write(ctx, websocket.MessageText, []byte(`{"type":"ready"}`)); err != nil {
+				return
+			}
+			for range 20 {
+				if err := ws.Write(ctx, websocket.MessageText, []byte(`{"type":"interim","start":0,"text":"hello"}`)); err != nil {
+					return
+				}
+			}
+			for range 2 {
+				if err := ws.Write(ctx, websocket.MessageText, []byte(`{"type":"ready"}`)); err != nil {
+					return
+				}
+			}
+			for {
+				typ, b, err := ws.Read(ctx)
+				if err != nil {
+					return
+				}
+				if typ == websocket.MessageText {
+					var msg map[string]any
+					if json.Unmarshal(b, &msg) == nil && msg["type"] == "end" {
+						break
+					}
+				}
+			}
+			_ = ws.Write(ctx, websocket.MessageText, []byte(`{"type":"line","n":1,"start":0,"end":0.1,"text":"hello"}`))
+			_ = ws.Close(websocket.StatusNormalClosure, "done")
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/live"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"transcription":{"state":"final"}}`))
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/kb/recordings/"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v1/recordings/"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := &client{base: srv.URL, token: "tok", http: srv.Client()}
+	m := meeting{
+		Title: "Race Test",
+		Lines: []line{{Voice: "F", Lang: "en", Text: "hello", Start: 0, End: 0.1}},
+	}
+	report, _ := run(c, &m, make([]byte, 3200), "en-US", "listener", kbDir, outDir, false)
+	<-wsDone
+
+	liveLines, ok := report["live_lines"].([]map[string]any)
+	if !ok || len(liveLines) != 1 || liveLines[0]["text"] != "hello" {
+		t.Fatalf("live_lines = %#v, want 1 line with text \"hello\"", report["live_lines"])
+	}
 }

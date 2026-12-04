@@ -35,15 +35,16 @@ type modelProbeTestResult struct {
 }
 
 type modelProbeTestOutput struct {
-	Provider  string                 `json:"provider"`
-	API       string                 `json:"api"`
-	Model     string                 `json:"model"`
-	Effort    string                 `json:"effort"`
-	Results   []modelProbeTestResult `json:"results"`
-	Total     int                    `json:"total"`
-	Succeeded int                    `json:"succeeded"`
-	Failed    int                    `json:"failed"`
-	TotalMS   int64                  `json:"total_ms"`
+	Provider              string                 `json:"provider"`
+	API                   string                 `json:"api"`
+	Model                 string                 `json:"model"`
+	Effort                string                 `json:"effort"`
+	RuntimeEffortEncoding string                 `json:"runtime_effort_encoding"`
+	Results               []modelProbeTestResult `json:"results"`
+	Total                 int                    `json:"total"`
+	Succeeded             int                    `json:"succeeded"`
+	Failed                int                    `json:"failed"`
+	TotalMS               int64                  `json:"total_ms"`
 }
 
 func modelProbeTestService(t *testing.T, api, baseURL string) (*Service, http.Handler) {

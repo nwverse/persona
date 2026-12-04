@@ -14,21 +14,22 @@ import (
 // meshStore is an in-memory Store with the peers table (peerStore), for hubs in the mesh tests: everything a hub
 // keeps, as maps.
 type meshStore struct {
-	mu         sync.Mutex
-	settings   map[string][]byte
-	tokens     map[string]db.DeviceToken // hash -> token
-	pairs      map[string]db.PairToken   // hash -> pair token
-	revoked    map[string]bool
-	applyFails int // ApplyRevokedTokens fails this many times more
-	devices    map[string]db.Device
-	ixs        map[string]*db.InteractionRecord
-	seen       map[[2]string]time.Time
-	nodeSess   map[string]map[string]db.NodeSession
-	peers      map[string]db.Peer
-	codes      map[string]time.Time // hash -> expiry
-	usedCodes  map[string]bool
-	group      *meshGroup
-	connectors map[string]db.ConnectorCredential
+	mu          sync.Mutex
+	settings    map[string][]byte
+	tokens      map[string]db.DeviceToken // hash -> token
+	pairs       map[string]db.PairToken   // hash -> pair token
+	revoked     map[string]bool
+	applyFails  int // ApplyRevokedTokens fails this many times more
+	devices     map[string]db.Device
+	ixs         map[string]*db.InteractionRecord
+	seen        map[[2]string]time.Time
+	nodeSess    map[string]map[string]db.NodeSession
+	peers       map[string]db.Peer
+	savePeerErr error
+	codes       map[string]time.Time // hash -> expiry
+	usedCodes   map[string]bool
+	group       *meshGroup
+	connectors  map[string]db.ConnectorCredential
 }
 
 func newMeshStore() *meshStore {
@@ -370,6 +371,9 @@ func (s *meshStore) Peers(context.Context) ([]db.Peer, error) {
 func (s *meshStore) SavePeer(_ context.Context, p db.Peer) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.savePeerErr != nil {
+		return s.savePeerErr
+	}
 	s.peers[p.HubID] = p
 	return nil
 }

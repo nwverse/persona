@@ -35,12 +35,13 @@ export function modelPlaceholder(planned?: string, tier?: string): string {
 /** `ultracode`: each task's choice on the card, where "Edit" starts from: kept while its computer can't (the switch is
  *  drawn off, and what Start sends turns it off there), so moving the task to one that can turns it back on.
  *  Keep the submit-only normalization here, off the first screen, and compare against the unedited plan. */
-export function PlanEditDialog({ plan, original, ultracode, onClose, onStart }: { plan: TaskPlan; original: TaskPlan; ultracode?: readonly boolean[]; onClose: () => void; onStart: (edits: Partial<PlanTask>[]) => void }) {
+export function PlanEditDialog({ plan, original, coveredIndices, ultracode, onClose, onStart }: { plan: TaskPlan; original: TaskPlan; coveredIndices?: ReadonlySet<number>; ultracode?: readonly boolean[]; onClose: () => void; onStart: (edits: Partial<PlanTask>[]) => void }) {
   const machines = useStore((s) => s.machines);
   const features = useStore((s) => s.features);
   const ultracodeOffered = hubHas(features, ULTRACODE_FEATURE);
   const [before] = useState<PlanTaskEdit[]>(() => planEditsOf(plan, ultracode));
   const [tasks, setTasks] = useState<PlanTaskEdit[]>(before);
+  const isCoveredRow = (i: number) => Boolean(original.tasks[i]?.skipped || coveredIndices?.has(i));
   const firstPrompt = useRef<HTMLTextAreaElement>(null);
   useEffect(() => firstPrompt.current?.focus({ preventScroll: true }), []);
   const set = (i: number, patch: Partial<PlanTaskEdit>) => setTasks((list) => list.map((x, j) => (j === i ? { ...x, ...patch } : x)));
@@ -48,7 +49,8 @@ export function PlanEditDialog({ plan, original, ultracode, onClose, onStart }: 
     if (!planEditsChanged(before, tasks)) return onClose();
     void askConfirm({ title: t("assistant-taskeditor.plan_edit_discard"), message: t("assistant-taskeditor.plan_edit_discard_body"), confirmLabel: t("assistant-taskeditor.plan_edit_discard_action"), destructive: true }).then((ok) => ok && onClose());
   };
-  const ready = tasks.every((x) => x.title.trim() && x.cwd.trim() && x.prompt.trim());
+  const ready = tasks.every((x, i) => isCoveredRow(i) || (x.title.trim() && x.cwd.trim() && x.prompt.trim()));
+  const firstEditableIndex = tasks.findIndex((_, i) => !isCoveredRow(i));
   return (
     <Dialog
       open
@@ -66,6 +68,17 @@ export function PlanEditDialog({ plan, original, ultracode, onClose, onStart }: 
     >
       <div className="flex flex-col gap-5" data-testid="plan-edit">
         {tasks.map((task, i) => {
+          if (isCoveredRow(i)) {
+            const origTask = original.tasks[i];
+            return (
+              <div key={i} className="flex items-center justify-between gap-2 rounded-control bg-inset px-3 py-2 text-meta text-ink-2">
+                <span className="truncate font-medium line-through decoration-ink-3/50">{task.title}</span>
+                <span className="shrink-0 whitespace-nowrap rounded-full bg-field px-2 py-0.5 text-submeta">
+                  {origTask?.covered_by ? t("assistant-tasks.plan_covered_running") : t("assistant-tasks.plan_overlap_skipped_label")}
+                </span>
+              </div>
+            );
+          }
           const id = `plan-${plan.id}-${i}`;
           const known = machines.some((m) => m.id === task.machine);
           const advancedSummary = [
@@ -79,7 +92,7 @@ export function PlanEditDialog({ plan, original, ultracode, onClose, onStart }: 
               <legend className="mb-2 text-[12px] font-semibold text-ink-3">{tasks.length > 1 ? t("assistant-taskeditor.plan_edit_task_n", { n: i + 1 }) : t("assistant-taskeditor.plan_edit_task")}</legend>
               <div>
                 <label htmlFor={`${id}-prompt`} className={LABEL}>{t("assistant-taskeditor.plan_edit_prompt")}</label>
-                <textarea ref={i === 0 ? firstPrompt : undefined} autoFocus={i === 0} id={`${id}-prompt`} rows={4} value={task.prompt} placeholder={t("assistant-taskeditor.plan_edit_prompt")} onChange={(e) => set(i, { prompt: e.target.value })} className={`${FIELD} resize-y leading-relaxed`} />
+                <textarea ref={i === firstEditableIndex ? firstPrompt : undefined} autoFocus={i === firstEditableIndex} id={`${id}-prompt`} rows={4} value={task.prompt} placeholder={t("assistant-taskeditor.plan_edit_prompt")} onChange={(e) => set(i, { prompt: e.target.value })} className={`${FIELD} resize-y leading-relaxed`} />
               </div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>

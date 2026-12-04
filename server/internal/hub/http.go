@@ -38,6 +38,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/sessionlist"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/transcript"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -67,6 +68,7 @@ func (h *Hub) routes() http.Handler {
 	}
 	h.recoveryRoutes(api)
 	h.machineRoutes(api)
+	h.machineSSHRoutes(api)
 	// Confirm / reject / rename a computer (machine_trust.go, machine_rename.go).
 	h.machineTrustRoutes(api)
 	h.machineRenameRoutes(api)
@@ -140,7 +142,9 @@ func (h *Hub) routes() http.Handler {
 	h.runtimeCLIRoutes(api)
 	// What the center serves: its own apps' requests and those the members pass on (peer_http.go), whose source the
 	// member judged (no gate here for them). A member passes everything but its own few routes on (memberForward).
-	centerAPI := h.centerSharing(h.auth(h.quiesceGate(h.extensionAPIs(jsonRouteErrors(api), api))))
+	authedAPI := h.quiesceGate(h.extensionAPIs(jsonRouteErrors(api), api))
+	h.mesh.localAuthedAPI.Store(authedAPI)
+	centerAPI := h.centerSharing(h.auth(authedAPI))
 	h.mesh.centerAPI.Store(centerAPI)
 	appAPI := h.gate(h.memberForward(centerAPI))
 	h.busRoutes(mux)
@@ -264,7 +268,9 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 		}
 		var p principal
 		var ok, sure bool
-		if ext {
+		if forwardedLocal(r) {
+			p, ok = principal{Role: roleFull}, true
+		} else if ext {
 			p, ok, p.extOpens, p.extScope, sure = h.authorizeExtension(r.Context(), tok, r)
 		} else {
 			var err error
@@ -373,6 +379,7 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 		if refuseMessagingWrite(w, r, p) {
 			return
 		}
+		notePeerAuth(r.Context(), p)
 		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, p))
 		if p.PairHash != "" && r.URL.Path == "/api/v1/ws" {
 			ctx, cancel := h.pairContext(r.Context(), p)
@@ -698,6 +705,9 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 		return
 	}
 	params := map[string]any{"session_id": r.PathValue("sid")}
+	if q.Get("include_before_clear") == "1" {
+		params["include_before_clear"] = true
+	}
 	strict := q.Get("strict") == "1"
 	if strict {
 		params["strict_read"] = true
@@ -738,6 +748,7 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
+	defer h.enterForegroundRead(m)()
 	if userInputs {
 		var index proto.UserInputIndex
 		if err := m.call(ctx, "session.items", params, &index); err != nil {
@@ -779,7 +790,8 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 		return
 	}
 	if !strict {
-		h.noteInlineViewPage(m.cfg.ID, r.PathValue("sid"), res.Items)
+		hasNewer := res.MoreAfter || res.More || atoi(q.Get("before_seq")) > 0 || atoi(q.Get("through_seq")) > 0
+		h.noteInlineViewPage(m.cfg.ID, r.PathValue("sid"), res.Items, res.History, hasNewer)
 	}
 	res.Items = clientItemsCompat(h.requestLang(r), h.requestWants(r, featureCardRing), h.requestWants(r, featureMarkdownCloseout), h.requestWants(r, proto.FeatureToolViews), localizedItems(h.requestLang(r), h.withInjected(res.Items)))
 	// Allow binding a pending live Hub TTFT on latest-page / incremental reads while keeping historical pages read-only.
@@ -792,9 +804,12 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 }
 
 // Pass only potential cards from the trusted node response, before compatibility rewrites for the client.
-func (h *Hub) noteInlineViewPage(machine, sid string, items []proto.Item) {
+func (h *Hub) noteInlineViewPage(machine, sid string, items []proto.Item, history string, hasNewer bool) {
+	settled := transcript.SettledTurnMask(items)
 	var cards []proto.Item
-	for _, it := range items {
+	settledCount := 0
+	allSettledSoFar := true
+	for i, it := range items {
 		if it.ID == "" || it.Role != "assistant" || it.Kind != proto.KindText || (it.FullSize == 0 && !wire.HasAssistantView(it.Text)) {
 			continue
 		}
@@ -802,11 +817,20 @@ func (h *Hub) noteInlineViewPage(machine, sid string, items []proto.Item) {
 		if it.FullSize > 0 {
 			text = "" // the manager must read and validate the complete item
 		}
-		cards = append(cards, proto.Item{ID: it.ID, Role: it.Role, Kind: it.Kind, Text: text, TS: it.TS, FullSize: it.FullSize})
+		cards = append(cards, proto.Item{
+			ID: it.ID, Seq: it.Seq, Role: it.Role, Kind: it.Kind,
+			Text: text, TS: it.TS, FullSize: it.FullSize, RetiredSegment: it.RetiredSegment,
+		})
+		if allSettledSoFar && settled[i] {
+			settledCount++
+		} else {
+			allSettledSoFar = false
+		}
 	}
 	if len(cards) > 0 {
 		h.asstOf(h.sessionOwner(machine, sid)).notify(assistantwire.EventInlineViewPage, assistantwire.SessionItems{
 			MachineID: machine, SessionID: sid, Items: cards,
+			History: history, SettledCount: settledCount, HasNewer: hasNewer,
 		})
 	}
 }
@@ -816,6 +840,7 @@ func (h *Hub) noteInlineViewPage(machine, sid string, items []proto.Item) {
 func (h *Hub) sessionItemFull(w http.ResponseWriter, r *http.Request, m *Machine) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
+	defer h.enterForegroundRead(m)()
 	params := map[string]any{"session_id": r.PathValue("sid"), "item_id": r.PathValue("iid")}
 	strict := r.URL.Query().Get("strict") == "1"
 	if strict {
@@ -848,6 +873,7 @@ func (h *Hub) sessionItemFull(w http.ResponseWriter, r *http.Request, m *Machine
 func (h *Hub) sessionImage(w http.ResponseWriter, r *http.Request, m *Machine) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
+	defer h.enterForegroundRead(m)()
 	var img proto.Image
 	if err := m.call(ctx, "session.image", map[string]any{"session_id": r.PathValue("sid"), "item_id": r.PathValue("iid")}, &img); err != nil {
 		callErr(w, r, err)
@@ -1973,14 +1999,23 @@ func (h *Hub) itemsToSubscribers(machineID, sessionID string, items []proto.Item
 	if items == nil {
 		items = []proto.Item{}
 	}
+	loggedDowngrade := false
 	buildFrames := func(items []proto.Item) [][]byte {
-		frames, _ := marshalItemsFrames(itemsFrameOpts{
+		frames, downgraded, _ := marshalItemsFramesWithLimits(itemsFrameOpts{
 			machineID: machineID,
 			sessionID: sessionID,
 			items:     items,
 			span:      span,
 			moreAfter: moreAfter,
-		})
+		}, wsItemsFrameBudgetBytes, wsRewriteBroadcastMaxBytes, wsRewriteBroadcastMaxFrames)
+		if downgraded && !loggedDowngrade && h.logger != nil {
+			loggedDowngrade = true
+			to := 0
+			if span.ToSeq != nil {
+				to = *span.ToSeq
+			}
+			h.logf("warn: downgraded oversized rewrite items broadcast machine_id=%q session_id=%q items=%d to_seq=%d", machineID, sessionID, len(items), to)
+		}
 		return frames
 	}
 	// One message per language and image mode: the node's Chinese lines read in each connection's (transcript_text.go).
@@ -2435,6 +2470,7 @@ const backlogPages = 8
 func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string, since int) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	defer h.enterForegroundRead(m)()
 	c.mu.Lock()
 	lazy, fold := c.lazy, c.fold
 	c.mu.Unlock()
@@ -2465,6 +2501,7 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 			c.sendJSON(failure)
 			return
 		}
+		h.noteInlineViewPage(m.cfg.ID, sid, res.Items, res.History, res.MoreAfter)
 		res.Items = clientItemsCompat(c.lang(), c.has(featureCardRing), c.has(featureMarkdownCloseout), c.has(proto.FeatureToolViews), localizedItems(c.lang(), h.withInjected(res.Items)))
 		if lazy {
 			res.Items = proto.WithoutImageData(res.Items)
@@ -2518,9 +2555,10 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 // the batch continues from (only for batches that continue: catch-up, live pushes, after_seq), to_seq the last line it
 // accounts for. Older nodes send none of it.
 type itemSpan struct {
-	History string `json:"history,omitempty"`
-	FromSeq *int   `json:"from_seq,omitempty"`
-	ToSeq   *int   `json:"to_seq,omitempty"`
+	History       string `json:"history,omitempty"`
+	FromSeq       *int   `json:"from_seq,omitempty"`
+	ToSeq         *int   `json:"to_seq,omitempty"`
+	ClearFloorSeq *int   `json:"clear_floor_seq,omitempty"`
 }
 
 func (sp itemSpan) into(m map[string]any) map[string]any {
@@ -2532,6 +2570,9 @@ func (sp itemSpan) into(m map[string]any) map[string]any {
 	}
 	if sp.ToSeq != nil {
 		m["to_seq"] = *sp.ToSeq
+	}
+	if sp.ClearFloorSeq != nil {
+		m["clear_floor_seq"] = *sp.ClearFloorSeq
 	}
 	return m
 }

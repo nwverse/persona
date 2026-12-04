@@ -47,7 +47,9 @@ Each source has its own switch in the settings, all on by default:
 - `assistant`: when the owner wrote to one of Persona's conversations, from the reply-wait events
   ([availability](north-star.md)); times only, never the conversation or the text. Those events are kept 30 days.
 - `conversations`: what the owner wrote to Persona's conversations, from the chat search index; slash commands, a
-  conversation hidden from extensions (a health one among them) and the Health space are left out.
+  conversation hidden from extensions (a health one among them) and the Health space are left out, and so is what
+  Persona delivered there for someone else (another conversation, a notice, A2A, an extension; the index keeps none of
+  it, #22046).
 - `agents`: the one line the triage writes at the end of each Agent turn (`session_work_events`, kept 30 days), with the
   Agent's name and directory; the assistant's own conversations and every space's sessions are left out.
 - `chats`: the knowledge base's chats and mail threads with messages on the window's dates.
@@ -157,11 +159,61 @@ looks only at the newest review's booked meeting, at the time its to-do says now
   review, where **Call me now** rings again at once, another time can be picked, or just the document kept. The to-do
   stays: moving it books a new call at the new time.
 - **Held**: once the call ends, the meeting's to-do is done.
+- **On another device**: while the call is on, it is among the calls going on now (#21320,
+  [voice.md](voice.md) "Calls going on now"): its `answered` report lists it on the device that sent it, and `ended`
+  (or 11 minutes) takes it off, so another device shows it and can ask it to hang up.
 - **What came of it** is the meeting's `call`, for the time booked now only: `ringing`, `answered`, `missed` (or
   declined, or it could not ring), `ended`, or `notified` (a push instead of a ring). Moving the to-do starts afresh.
 - **Call me now** (`choice: "call"`) rings at once for the booked meeting, before its time too, unless a call about it
   rings or is on (409); inside quiet hours it is refused with 409, and with no iPhone to take it, 503. A meeting that is
   not booked, or whose to-do is done, is refused with 409.
+
+### On the iPhone
+
+The call rings as the meeting's, never as an urgent one: the call and the Lock Screen say "Weekly review meeting" (the
+app's own words while Lock Screen details are off), with nothing of the review. The phone takes calls (PushKit) while
+a meeting is booked, as it does while urgent calls are on, and lets go when the owner keeps just the document or skips
+the week. Missed, it adds no "missed" notice of its own: the hub's push is the one.
+
+Answered, the weekly-review module walks the review (`WeeklyReviewCallWalk`, through the core's `ReviewMeetingCall`) on
+the urgent call's voice, one turn at a time:
+
+- Persona says what the meeting is and how to steer it, then reads each page's script (its title and lead when it has
+  none) and pauses three seconds. Silence turns to the next page; "next", "back", "again" and "stop" (in the app's
+  three languages, short phrases only) do what they say.
+- Anything longer is a question: it goes to the call's conversation as the owner's message, and the conversation's
+  answer is read out once it stops growing (at most 45 seconds; else Persona says the answer will be in the
+  conversation and goes on).
+- After the last page Persona asks once more for questions, then says goodbye and hangs up.
+- The call's page shows the page Persona is on, turning with it; a swipe or the arrows turn it too, cutting what is
+  being said, and Persona goes on from there. Under the page, the last line said and the call's controls.
+- At `max_seconds` (ten minutes) Persona stops wherever it is, says the time is up, and hangs up.
+
+Without the module (or when the review cannot be read) the call talks as an urgent one, on the urgent call page.
+
+On the review's page the meeting bar shows what came of the booked time's call ("You missed Persona's call at …") and
+**Call Me Now** while nothing rings; Settings › Weekly Review › Review Meeting offers Persona Calls You or Notification
+Only, only when the hub's settings carry `call`.
+
+### On the web
+
+A review call rings the browser too where the owner lets urgent calls ring computers (`docs/assistant/urgent-call.md`
+"Who rings"; the incoming call card, `docs/web/web.md` "Incoming calls"), named for the meeting. Answered there, the
+core hands it to the weekly-review module (`callKinds: ["review"]`, `takeAnsweredCall`, as the iPhone's core hands it
+to `ReviewMeetingCall`), which opens `/reviews/<id>/call/<call id>` and walks the review as the iPhone does
+(`web/src/modules/weekly-review/call-walk.ts`, the same lines, pause, commands and limits):
+
+- Persona speaks with the browser's own speech (`speechSynthesis`, in the interface language, a sentence at a time); the
+  owner is heard through the hub's dictation in the pauses only, so Persona's own voice is never taken for theirs.
+- A question goes to the call's conversation as the owner's message (`queueToSession`), and the answer is read from its
+  new items (`after_seq`) once it stops growing, at most 45 seconds.
+- The page is the presenter on the page Persona is on; the arrows, the dots and the keys turn it, cutting what is being
+  said. Under it, the call's bar: its name and clock, the last line Persona said, Mute (the owner is not heard) and
+  Hang Up.
+- The call ends when the walk does, on Hang Up, on leaving the page, or at `max_seconds` (Persona says the time is up):
+  `POST /api/v1/assistant/calls/{id}/state` `ended` with its seconds and the transcript ("Persona: …" and the owner's
+  lines), and the review shows again with the meeting held. A reload loses the call (the page then shows the review);
+  without the module the call goes on as an urgent one, in its conversation with a voice call.
 
 ## Settings
 
@@ -198,7 +250,11 @@ Without the module the manager answers 404 and the hello has no `module.weekly-r
 - **Web** (`web/src/modules/weekly-review`, gated on `module.weekly-review`): Settings › Weekly review holds the switch,
   the day and time, the source switches, Review my week and the kept reviews; `/reviews/<id>` presents one review a page
   at a time ("Presenting a weekly review" in `docs/design/DESIGN_SYSTEM.md`), and `/reviews` opens the Settings category.
-  It has no sidebar entry.
+  It has no sidebar entry. The meeting bar under the pages says what came of the booked time's call (Persona calling,
+  on the call, missed with a time to pick, held) and offers **Call Me Now** while no call rings or is on, reading the
+  review again every 5 seconds while one does; Settings › Weekly review › Review Meeting offers Persona Calls You or
+  Notification Only only when the hub's settings carry `call` (#19127). A review call rings the web too where the
+  owner lets urgent calls ring computers (`docs/assistant/urgent-call.md` "Who rings").
 - **iPhone and iPad** (`apple/Modules/WeeklyReview`, gated on `module.weekly-review`): Settings › Advanced › Weekly
   Review holds the same switches, Review My Week and the kept reviews; a review opens full screen, swiped a page at a
   time, its title, week and page in the header. `docs/apple/ios.md` "Modules".

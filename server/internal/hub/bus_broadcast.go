@@ -44,12 +44,15 @@ var managerMessageTypes = map[string]bool{
 	"assistant_view_block": true, "agents.triage": true, "direction_offer": true, "directions": true, "interaction_reanswered": true, "kb_selection": true, "launcher_health": true,
 	"model_profile": true, "navigation": true, "task_plan": true, "todos": true, "workspace_board": true, "workspace_board_settings": true, "conversation_topics": true,
 	"resources": true, "meeting_live": true, "urgent_call": true, "health_intake": true, "health_strength": true,
-	"health_items": true, "assistant_pages": true, "assistant_labs_seen": true, "assistant_settings": true, "assistant_notifications": true,
+	"health_items": true, "assistant_pages": true, "assistant_labs_seen": true, "assistant_settings": true, "assistant_notifications": true, "assistant_watches": true,
+	"timeline_highlights": true,
+	"live_calls":          true, // the calls going on now changed (assistant live_calls.go, #21320)
 	// its extensions' manager
 	"agents": true, "agents.prefs": true, "inbox": true, "mail_accounts": true, "messaging": true,
 	"extension_auth": true, "extension_operation": true, "extension_ui": true, "plugin_ui": true,
 	"extension_upgrade": true, "plugin_upgrade": true, "subscription": true,
-	"text_lookup_changed": true,
+	"text_lookup_changed":       true,
+	"code_intelligence_changed": true,
 	// its devices
 	"file_transfer":          true,
 	"held_start":             true,

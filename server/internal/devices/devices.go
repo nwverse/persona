@@ -220,8 +220,9 @@ type Devices struct {
 	usageBal    usageBalances   // the launchers' prepaid balances that add accounts to it (usagebalance.go, #11825)
 
 	// reqPrefix and reqSeq make the nodes' requests' keys for the hub (devices.request), unique across managers.
-	reqPrefix string
-	reqSeq    atomic.Uint64
+	reqPrefix    string
+	reqSeq       atomic.Uint64
+	backfillGate readPriorityGate // yields bulk history backfills to foreground reads/watches (read_priority.go)
 }
 
 // New makes the manager's devices; Run connects them once the hub handed over its config.
@@ -727,6 +728,9 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 	if strings.HasPrefix(p.Method, "session.codex.takeover.") {
 		return nil, &rpc.Error{Code: "user_confirmation_required", Message: i18n.Err("codex-takeover.user_only").Error()}
 	}
+	if strings.HasPrefix(p.Method, "session.claude.takeover.") {
+		return nil, &rpc.Error{Code: "user_confirmation_required", Message: i18n.Err("claude-takeover.user_only").Error()}
+	}
 	if strings.HasPrefix(p.Method, "net.") {
 		return nil, errReservedNetMethod
 	}
@@ -801,6 +805,15 @@ func (d *Devices) callNode(ctx context.Context, p devicewire.NodeCall) (json.Raw
 	var err error
 	var routeMeta routeWriteMeta
 	invoked := false
+	if p.Method == "session.items" && isBackfillItemsParams(params) {
+		release, acqErr := d.acquireBackfillRead(ctx, m)
+		if acqErr != nil {
+			return nil, acqErr
+		}
+		defer release()
+	} else if isForegroundRelayMethod(p.Method, params) {
+		defer d.enterForegroundRead(m)()
+	}
 	if p.Method == devicewire.MethodPortDial {
 		var dial devicewire.PortDial
 		if err := json.Unmarshal(params, &dial); err != nil {
@@ -934,7 +947,7 @@ func (d *Devices) Notify(p devicewire.NodeEvent) {
 			return // correlation is optional, but an invalid id must never consume the machine's note budget
 		}
 	}
-	if strings.HasPrefix(p.Event, "session.codex.takeover.") {
+	if strings.HasPrefix(p.Event, "session.codex.takeover.") || strings.HasPrefix(p.Event, "session.claude.takeover.") {
 		return
 	}
 	if hubEventBlocked(p.Event, p.Params) {
@@ -993,7 +1006,8 @@ func (d *Devices) summaryOf(m *Machine) Summary {
 	m.mu.Lock()
 	s := Summary{ID: m.cfg.ID, Name: m.name(), Kind: m.cfg.Kind, SSHHost: m.cfg.SSHHost, Home: m.info.Home,
 		HomeReal: m.info.HomeReal, DataDir: m.info.DataDir, Executable: m.info.Executable,
-		Online: m.online || m.warmLocked(time.Now())}
+		Online:       m.online || m.warmLocked(time.Now()),
+		RepoAdapters: m.online && m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.RepoAdapters)}
 	m.mu.Unlock()
 	s.Reachable = m.reachable()
 	return s
@@ -1099,6 +1113,7 @@ type Summary struct {
 	// the Agents there without asking the node again (assistant/task_handoff.go, nodeExecutable).
 	Executable        string
 	Online, Reachable bool
+	RepoAdapters      bool // the online node advertised a local repository adapter
 }
 
 // Shown is how a machine's sessions are shown now, for a reader that takes them as the computer's word (the assistant's
@@ -1200,6 +1215,15 @@ func (d *Devices) CallNode(ctx context.Context, id, method string, params json.R
 	}
 	actor := devicewire.ModeActorOf(ctx)
 	sid, from, to, record := m.modeSetFrom(devicewire.NodeCall{Method: method, Actor: actor}, params)
+	if method == "session.items" && isBackfillItemsParams(params) {
+		release, err := d.acquireBackfillRead(ctx, m)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+	} else if isForegroundCallNodeRead(method, params) {
+		defer d.enterForegroundRead(m)()
+	}
 	var out json.RawMessage
 	_, routeMeta, err := m.callWithSessionLane(ctx, method, params, func(callParams json.RawMessage) error {
 		out = nil

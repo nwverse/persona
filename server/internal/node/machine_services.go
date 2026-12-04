@@ -700,14 +700,23 @@ func (r *machineServiceRunner) dockerAction(ctx context.Context, id proto.Servic
 	rawID := id.String()
 	// Resolve the container name before acting so Persona's own containers
 	// (e.g. persona-postgres) cannot be controlled by passing a container ID.
+	// Fail closed if the container name cannot be resolved.
 	inspectCtx, inspectCancel := context.WithTimeout(ctx, serviceListTimeout)
 	inspectOut, _, inspectErr := r.run(inspectCtx, 4096, "docker", "inspect", "--format", "{{.Name}}", "--", rawID)
+	inspectCtxErr := inspectCtx.Err()
 	inspectCancel()
-	if inspectErr == nil {
-		resolvedName := strings.TrimPrefix(strings.TrimSpace(string(inspectOut)), "/")
-		if protected, note := isProtectedService(proto.ServiceKindDocker, id, resolvedName); protected {
-			return proto.MachineServiceActionResult{}, &rpc.Error{Code: proto.CodeServiceProtected, Message: note}
+	if inspectErr != nil {
+		if inspectCtxErr != nil {
+			return proto.MachineServiceActionResult{}, &rpc.Error{Code: "timeout", Message: "docker inspect timed out"}
 		}
+		return proto.MachineServiceActionResult{}, errors.New(firstErrorLine(inspectOut, inspectErr))
+	}
+	resolvedName := strings.TrimPrefix(strings.TrimSpace(string(inspectOut)), "/")
+	if resolvedName == "" {
+		return proto.MachineServiceActionResult{}, errors.New("unable to resolve docker container name")
+	}
+	if protected, note := isProtectedService(proto.ServiceKindDocker, id, resolvedName); protected {
+		return proto.MachineServiceActionResult{}, &rpc.Error{Code: proto.CodeServiceProtected, Message: note}
 	}
 
 	cctx, cancel := context.WithTimeout(ctx, serviceActionTimeout)

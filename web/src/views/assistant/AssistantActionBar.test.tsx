@@ -17,6 +17,7 @@ import { ago } from "../../lib/format";
 import { usageLimitLabel } from "../../lib/usage-limit";
 import type { Interaction, Session } from "../../lib/types";
 import { Toasts } from "../../ui/atoms";
+import { resetClearedFinishedCache } from "../../lib/finished-cleared";
 import { SOURCE_INLINE, SOURCE_NARROW } from "../../lib/task-source";
 import { AssistantActionBar, DOCK_CAPSULE, FeedLineView } from "./Tasks";
 import { TaskDock } from "./TaskRows";
@@ -483,7 +484,7 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(status().dataset.taskWait).toBe("external");
     expect(status().textContent).toBe(t("lib-state-labels.waits_external"));
     expect(status().className).toContain("text-ink-2");
-    expect(status().className).not.toContain("text-attention");
+    expect(status().className).not.toContain("text-status-needs-ink");
     act(() => upsertSession({ ...worker, work: { phase: "blocked", on: "agent", wait: "the other Agent's merge", line: "Wait for the other Agent" } }));
     expect(status().textContent).toBe(t("lib-state-labels.waits_prerequisite"));
   });
@@ -575,14 +576,19 @@ describe("Assistant Needs you / In progress trays", () => {
     }
   });
 
-  it("says Not started on the owner's own to-do in the main conversation's In progress (#7552)", async () => {
+  it("keeps an untouched personal to-do out of the In progress count and under Not started", async () => {
     mainChat = conversation;
     moreTodos = [{ id: "owner-todo", title: "Book the dentist", created_at: at, updated_at: at, agents: [] }];
     await act(async () => {
       await refresh();
       await refreshTodos();
     });
+    expect(entry("running").textContent).toBe(`${label.running}1`);
     act(() => entry("running").click());
+    expect(trayRow("Book the dentist")).toBeUndefined();
+    const disclosure = host.querySelector<HTMLButtonElement>("[data-running-not-started] button")!;
+    expect(disclosure.getAttribute("aria-expanded")).toBe("false");
+    act(() => disclosure.click());
     const row = trayRow("Book the dentist")!;
     expect(row.querySelector("[data-task-status]")!.textContent).toBe(stateName("not_started"));
     expect(row.querySelector(".status-mark")!.getAttribute("data-state")).not.toBe("working");
@@ -841,6 +847,47 @@ describe("Assistant Needs you / In progress trays", () => {
     expect(rows().map((row) => row.dataset.taskSlot)).toEqual(["task:f-new", "task:f-seen"]);
     expect(rows().map((row) => row.querySelector("[data-task-status]")!.getAttribute("data-task-status"))).toEqual(["done", "done"]);
     expect(entry("finished").textContent).toBe(`${label.finished}2`);
+  });
+
+  it("takes a Finished row off the list with its ×, without touching the to-do, and Undo brings it back (#20873)", async () => {
+    const done = (id: string, title: string, doneAt: string): Todo => ({ id, title, origin: conversation, created_at: "2026-11-09T07:00:00Z", updated_at: doneAt, done_at: doneAt, agents: [] });
+    moreTodos = [done("f-a", "Fix the export button", "2026-11-10T08:10:00Z"), done("f-b", "Rename the settings tab", "2026-11-10T08:30:00Z")];
+    await act(async () => refreshTodos());
+    const toastsHost = document.createElement("div");
+    document.body.append(toastsHost);
+    const toastsRoot = createRoot(toastsHost);
+    act(() => toastsRoot.render(<Toasts />));
+    try {
+      act(() => entry("finished").click());
+      const rows = () => [...host.querySelectorAll<HTMLButtonElement>("[data-tray-finished] [data-task-slot]")].map((row) => row.dataset.taskSlot);
+      await vi.waitFor(() => expect(rows()).toEqual(["task:f-b", "task:f-a"]));
+      const remove = host.querySelector<HTMLButtonElement>('[data-tray-finished] [data-finished-remove="f-b"]')!;
+      expect(remove.tagName).toBe("BUTTON");
+      expect(remove.getAttribute("aria-label")).toBe(t("assistant-finishedtaskrows.remove", { title: "Rename the settings tab" }));
+      // revealed on hover or keyboard focus, always where there is no hover
+      expect(remove.className).toContain("group-hover/finished:opacity-100");
+      expect(remove.className).toContain("focus-visible:opacity-100");
+      expect(remove.className).toContain("[@media(hover:none)]:opacity-100");
+      remove.focus();
+      act(() => remove.click());
+      expect(rows()).toEqual(["task:f-a"]);
+      expect(entry("finished").textContent).toBe(`${label.finished}1`);
+      // nothing is written to the hub: the to-do keeps its state, Agents and records
+      expect(writes).toEqual([]);
+      expect(getState().todos.find((x) => x.id === "f-b")?.done_at).toBe("2026-11-10T08:30:00Z");
+      expect(document.body.textContent).toContain(t("assistant-finishedtaskrows.removed", { title: "Rename the settings tab" }));
+      const undo = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === t("assistant-finishedtaskrows.undo"));
+      expect(undo).toBeDefined();
+      act(() => undo!.click());
+      expect(rows()).toEqual(["task:f-b", "task:f-a"]);
+      expect(entry("finished").textContent).toBe(`${label.finished}2`);
+      expect(writes).toEqual([]);
+    } finally {
+      act(() => toastsRoot.unmount());
+      toastsHost.remove();
+      localStorage.clear();
+      resetClearedFinishedCache();
+    }
   });
 
   it("shows the final Codex reply instead of startup progress, ignores legacy startup progress while active, and keeps newer real progress ahead of stale replies", async () => {
@@ -1520,7 +1567,7 @@ describe("Assistant Needs you / In progress trays", () => {
     try {
       expect(entries().map((button) => button.getAttribute("data-tray-entry"))).toEqual(["needs", "running"]);
       expect(entry("needs").textContent).toBe(`${label.needs}1`);
-      expect(entry("needs").querySelector("[aria-hidden]")?.classList).toContain("bg-attention");
+      expect(entry("needs").querySelector("[aria-hidden]")?.classList).toContain("bg-status-needs");
       // In progress counts what the To-dos page counts (#3331): the plan's tasks are no to-dos yet
       expect(entry("running").textContent).toBe(`${label.running}1`);
       act(() => entry("running").click());

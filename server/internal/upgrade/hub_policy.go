@@ -6,17 +6,23 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
 )
 
 //go:embed hub-preflight.json
 var publishedHubPolicy []byte
 
-// PublishedHubPolicy is the release's explicit requirements. An empty declaration is omitted from the manifest.
+// PublishedHubPolicy is the release's explicit requirements. A format-only declaration also opts in to
+// proving write compatibility after a database cutover without declaring another migration.
 func PublishedHubPolicy() (json.RawMessage, error) {
 	p, err := ParseHubPolicy(publishedHubPolicy)
-	if err != nil || p.Empty() {
+	if err != nil || !p.Declared() {
+		return nil, err
+	}
+	if err := p.checkMigrations(HubMigrationRegistry()); err != nil {
 		return nil, err
 	}
 	return bytes.TrimSpace(publishedHubPolicy), nil
@@ -92,6 +98,9 @@ func ParseHubPolicy(raw []byte) (HubPolicy, error) {
 	return p, nil
 }
 
+// Declared reports whether the release opted in to the candidate preflight protocol.
+func (p HubPolicy) Declared() bool { return p.rules.Format == preflightFormat }
+
 func (p HubPolicy) Empty() bool {
 	return p.rules.HubFrom == 0 && p.rules.ManagerFrom == 0 && !p.ReadsExtensions() && !p.ReadsClients() && len(p.rules.Retired) == 0 && len(p.rules.Config) == 0
 }
@@ -104,6 +113,24 @@ func (p HubPolicy) WithClientFloors(app, protocol int) HubPolicy {
 
 func (p HubPolicy) MigrationGenerations() (hubFrom, managerFrom int64) {
 	return p.rules.HubFrom, p.rules.ManagerFrom
+}
+
+// HubMigrationRegistry is the release composition point for Hub and built-in Manager migrations. Each new unit
+// also declares its predecessor in hub-preflight.json and its supported generations in db.CurrentCompatibility.
+func HubMigrationRegistry() Registry { return Registry{} }
+
+func (p HubPolicy) checkMigrations(registry Registry) error {
+	for _, ref := range []struct {
+		track db.MigrationTrack
+		from  int64
+	}{{db.HubMigrationTrack(), p.rules.HubFrom}, {db.ManagerMigrationTrack(), p.rules.ManagerFrom}} {
+		if ref.from != 0 && !slices.ContainsFunc(registry.units, func(u MigrationUnit) bool {
+			return u.migration.Track == ref.track && u.migration.FromGeneration == ref.from && u.RequiresStoppedBackup()
+		}) {
+			return errors.New("candidate declares a database migration it cannot execute")
+		}
+	}
+	return nil
 }
 
 func (p HubPolicy) ReadsClients() bool { return p.rules.Client != (clientRule{}) }

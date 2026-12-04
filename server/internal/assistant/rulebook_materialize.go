@@ -250,7 +250,7 @@ func (s *Service) sendRulebookView(ctx context.Context, cfg assistantwire.Rulebo
 		s.logf("rulebooks: view of %s had been edited by hand; the edit was kept as %s", slug, res.BackupPath)
 	}
 	if res.GitError != "" {
-		s.logf("rulebooks: view of %s written, not committed: %s", slug, res.GitError)
+		s.logf("rulebooks: view of %s written, not committed (%s): %s", slug, res.GitError, res.GitErrorMessage)
 	}
 }
 

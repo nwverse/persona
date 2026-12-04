@@ -79,12 +79,33 @@ export function sanitize(value, run, paths = []) {
 
 let atomicWriteSequence = 0;
 
+const renameBusyCodes = new Set(["EPERM", "EACCES", "EBUSY"]);
+
+/**
+ * rename(from, to) that replaces `to`. On Windows, a rename onto a file that another writer is replacing at that moment
+ * (or that a scanner briefly holds open) fails with EPERM, EACCES or EBUSY instead of replacing it; retry for a short,
+ * bounded time, as graceful-fs does (#20567). A directory at `to` is a real failure and fails at once. Elsewhere a rename
+ * replaces atomically and is never retried. The options exist for tests.
+ */
+export async function renameReplacing(from, to, { system = process.platform, move = rename, look = stat, wait = ms => new Promise(resolve => setTimeout(resolve, ms)), now = Date.now, limitMs = 5000 } = {}) {
+  const deadline = now() + limitMs;
+  for (let delay = 5; ; delay = Math.min(delay * 2, 100)) {
+    try {
+      return await move(from, to);
+    } catch (error) {
+      if (system !== "win32" || !renameBusyCodes.has(error?.code) || now() >= deadline) throw error;
+      if ((await look(to).catch(() => undefined))?.isDirectory()) throw error;
+      await wait(delay);
+    }
+  }
+}
+
 export async function atomicWriteJSON(file, value) {
   await mkdir(dirname(file), { recursive: true });
   const temporary = `${file}.${process.pid}.${++atomicWriteSequence}.tmp`;
   try {
     await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
-    await rename(temporary, file);
+    await renameReplacing(temporary, file);
   } finally {
     await unlink(temporary).catch(() => {});
   }

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -132,13 +134,13 @@ func TestTaskCloseWorkSignals(t *testing.T) {
 	expired, future := now.Add(-time.Second), now.Add(time.Hour)
 	row.Loop = &proto.LoopInfo{Kind: "wakeup", NextAt: expired}
 	row.Background = []proto.BackgroundTask{{Kind: "monitor", ExpiresAt: &expired}}
-	row.Work = &proto.WorkState{WakeAt: &expired}
+	row.Work = &proto.WorkState{WakeAt: expired}
 	ft.d.setSessions("mac", []proto.Session{row})
 	if got := ft.s.taskCloseWorkSnapshot(todo, now); got != nil {
 		t.Fatalf("expired work blocked closure: %+v", got)
 	}
 	row.Background = append(row.Background, proto.BackgroundTask{Kind: "monitor", ExpiresAt: &future}, proto.BackgroundTask{Kind: "shell"})
-	row.Work.WakeAt = &future
+	row.Work.WakeAt = future
 	ft.d.setSessions("mac", []proto.Session{row})
 	if got := ft.s.taskCloseWorkSnapshot(todo, now); got == nil || got.items != "background work, monitor, scheduled wake" {
 		t.Fatalf("active work: %+v", got)
@@ -235,16 +237,15 @@ func TestTaskCloseWorkRefusesWithdrawal(t *testing.T) {
 }
 
 func TestTaskCloseWorkRefusesLeaderAndRehome(t *testing.T) {
-	s, f := newQuietService(t)
+	d := newFleetDevs()
+	d.add("box", "Box")
+	s, f := newQuietServiceWithOpts(t, nil, shortSuperviseTimings, Options{Devices: d})
 	ctx := t.Context()
 	lead := startTaskLeader(t, s, f)
 	worker := planWorker(t, s, f, nil)
-	d := newFleetDevs()
-	d.add("box", "Box")
 	row := proto.Session{MachineID: "box", SessionID: worker.Agents[0].SessionID, Status: proto.StatusIdle,
 		Loop: closeTestLoop(t, time.Now(), "cron")}
 	d.setSessions("box", []proto.Session{row})
-	s.devs = d
 	for _, verdict := range []string{reviewAccepted, reviewCancelled} {
 		raw, _ := json.Marshal(map[string]any{"todo_id": worker.ID, "verdict": verdict})
 		if _, err := s.leaderReview(ctx, lead.Agents[0], raw); err == nil || !strings.Contains(err.Error(), "loop (cron)") ||

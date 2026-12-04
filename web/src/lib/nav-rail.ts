@@ -31,12 +31,10 @@ export interface NavRailTick {
   answerExcerpt?: string;
   /** A compact position whose excerpt can be requested on demand. */
   loadPreview?: boolean;
-  /** Optional additive highlight marks from highlights=1 server index (P0–P4). */
+  /** Optional additive highlight marks from highlights=1 server index (needs_you, starred, decision, conclusion). */
   marks?: string[];
-  /** Optional non-user visible turn origin ("supervision", "scheduled", "relay", "extension", "system"). */
+  /** Optional non-user visible turn origin ("supervision", "scheduled_task", "conversation", "extension", "system"). */
   origin?: string;
-  /** Optional distinct changed file count for delivered turns. */
-  changedFiles?: number;
 }
 
 /** Even a single loaded input is a useful position and selection target. */
@@ -324,7 +322,6 @@ export function withInputPreview(tick: NavRailTick, input?: UserInputPosition): 
     answerExcerpt: tick.answerExcerpt || navRailExcerpt(input.answer ?? "") || undefined,
     marks: tick.marks ?? input.marks,
     origin: tick.origin ?? input.origin,
-    changedFiles: tick.changedFiles ?? input.changed_files,
   };
 }
 
@@ -368,7 +365,6 @@ export function indexedNavTicks(index: UserInputIndex, lines: ChatLine[], items:
       answerExcerpt: tick?.answerExcerpt,
       ...(input.marks?.length ? { marks: input.marks } : {}),
       ...(input.origin ? { origin: input.origin } : {}),
-      ...(input.changed_files ? { changedFiles: input.changed_files } : {}),
     }, hasInputExcerpt(input) ? input : undefined);
   });
 }

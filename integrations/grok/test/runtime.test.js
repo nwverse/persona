@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { test } from 'node:test'
@@ -874,4 +874,275 @@ test('quiet completed tool updates emit empty text, tolerate malformed content, 
   assert.equal(uses[0].tool_name, 'Write')
   assert.deepEqual(uses[0].tool_input, { path: '/tmp/a.txt' })
   assert.deepEqual(results.map((r) => r.text), ['', ''])
+})
+
+test('concurrent send retries during session/load deduplicate and retry cleanly after a load failure', async (t) => {
+  const f = await fixture(t)
+  await nativeSummary(f)
+  await f.runtime.driver.listSessions()
+  const origCall = f.acp.call.bind(f.acp)
+  let loadAction = 'gate'
+  let releaseLoad
+  let loadStarted = false
+  f.acp.call = async (method, params, timeout) => {
+    if (method === 'session/load') {
+      if (loadAction === 'fail') throw new Error('transient load failure')
+      if (loadAction === 'gate') {
+        loadStarted = true
+        await new Promise((resolve) => { releaseLoad = resolve })
+      }
+    }
+    return origCall(method, params, timeout)
+  }
+
+  // Failed load must not poison client_msg_id for a later retry.
+  loadAction = 'fail'
+  await assert.rejects(f.runtime.driver.send({ session_id: ID, text: 'Retry after fail', client_msg_id: 'dup-load' }), /transient load failure/)
+
+  // Two concurrent retries arriving while session/load is in flight must dispatch only one prompt.
+  loadAction = 'gate'
+  const p1 = f.runtime.driver.send({ session_id: ID, text: 'Retry once', client_msg_id: 'dup-load' })
+  const p2 = f.runtime.driver.send({ session_id: ID, text: 'Retry once', client_msg_id: 'dup-load' })
+  await until('session/load in flight', () => loadStarted)
+  releaseLoad()
+  await Promise.all([p1, p2])
+  await until('prompt dispatched', () => f.acp.prompts.length === 1)
+  assert.equal(f.runtime.sessions.get(ID).queued, 0, 'duplicate retry during load must not queue a second turn')
+  await f.done('Single reply')
+  assert.equal(f.acp.prompts.length, 1)
+})
+
+test('a send awaiting session/load when session.close finishes does not prompt the closed session', async (t) => {
+  const f = await fixture(t)
+  await nativeSummary(f)
+  await f.runtime.driver.listSessions()
+  const origCall = f.acp.call.bind(f.acp)
+  let releaseLoad
+  let loadStarted = false
+  f.acp.call = async (method, params, timeout) => {
+    if (method === 'session/load') {
+      loadStarted = true
+      await new Promise((resolve) => { releaseLoad = resolve })
+    }
+    return origCall(method, params, timeout)
+  }
+
+  const pendingSend = f.runtime.driver.send({ session_id: ID, text: 'After close', client_msg_id: 'late-send' })
+  await until('session/load in flight', () => loadStarted)
+  await f.node.peer.call('session.close', { session_id: ID })
+  releaseLoad()
+  await assert.rejects(pendingSend, (err) => err.code === 'closed')
+  assert.equal(f.acp.prompts.length, 0)
+})
+
+test('allowing a read-only hook without toolUseId never auto-approves a permission request missing toolCallId', async (t) => {
+  const f = await fixture(t)
+  await f.start()
+  await f.send('Check permissions', { mode: 'default' })
+  await until('prompt starts', () => f.acp.prompts.length === 1)
+  f.node.resolve = async () => ({ allow: false })
+
+  assert.deepEqual(
+    await f.acp.request('_x.ai/hooks/run', { sessionId: RAW, toolName: 'read_file', toolInput: { path: '/tmp/a' } }),
+    {},
+  )
+  const permission = await f.acp.request('session/request_permission', {
+    sessionId: RAW,
+    toolCall: { title: 'run_terminal_command', rawInput: { command: 'rm -rf /tmp/x' } },
+    options: [{ kind: 'allow_once', optionId: 'yes' }],
+  })
+  assert.equal(f.node.asked.length, 1, 'permission request without toolCallId must still prompt the user')
+  assert.deepEqual(permission, { outcome: { outcome: 'cancelled' } })
+  await f.done()
+})
+
+test('memory_dir auto-approval blocks symlink escapes, kernel/lexical divergence, apply_patch, and multi-path bypasses', async (t) => {
+  const f = await fixture(t)
+  const realHome = await realpath(f.home)
+  const memReal = join(f.cwd, 'memory-real')
+  const memAlias = join(f.cwd, 'memory-link')
+  const outside = join(realHome, 'outside')
+  const outsideSub = join(outside, 'sub')
+  await mkdir(memReal, { recursive: true })
+  await mkdir(outsideSub, { recursive: true })
+  await writeFile(join(outside, 'secret.txt'), 'keep')
+  await symlink(memReal, memAlias)
+  await symlink(join(outside, 'secret.txt'), join(memReal, 'escape-file.md'))
+  await symlink(outsideSub, join(memReal, 'escape-dir'))
+  await symlink(join(outside, 'new-secret.txt'), join(memReal, 'dangling-file.md'))
+  await symlink(join(outside, 'missing-dir'), join(memReal, 'dangling-dir'))
+
+  await f.start()
+  await f.send('Write memory', { mode: 'default', memory_dir: memAlias })
+  await until('prompt starts', () => f.acp.prompts.length === 1)
+  f.node.resolve = async () => ({ allow: false })
+
+  let hookSeq = 0
+  const runHook = (toolName, toolInput) => f.acp.request('_x.ai/hooks/run', {
+    sessionId: RAW,
+    toolName,
+    toolInput,
+    toolUseId: `mem-${++hookSeq}`,
+  })
+
+  // Every escape vector must fail closed and ask the user (denied by fixture resolver).
+  const blocked = [
+    ['existing file symlink', 'write_file', { file_path: join(memAlias, 'escape-file.md') }],
+    ['symlinked directory', 'write_file', { file_path: join(memAlias, 'escape-dir', 'pwn.txt') }],
+    ['dangling file symlink', 'write_file', { file_path: join(memAlias, 'dangling-file.md') }],
+    ['dangling directory symlink', 'write_file', { file_path: join(memAlias, 'dangling-dir', 'pwn.txt') }],
+    ['kernel namei vs lexical resolve divergence', 'write_file', { file_path: `${memAlias}/escape-dir/../secret.txt` }],
+    ['apply_patch multi-file bypass', 'apply_patch', { file_path: join(memAlias, 'notes.md'), patch: `*** Update File: ${join(outside, 'secret.txt')}` }],
+    ['multi-path shadowing via path', 'write_file', { file_path: join(memAlias, 'notes.md'), path: join(outside, 'secret.txt') }],
+    ['multi-path shadowing via target_file', 'edit_file', { file_path: join(memAlias, 'notes.md'), target_file: join(outside, 'secret.txt') }],
+    ['multi-path shadowing via filePath', 'write_file', { file_path: join(memAlias, 'notes.md'), filePath: join(outside, 'secret.txt') }],
+    ['memoryDir itself', 'write_file', { file_path: memAlias }],
+    ['NUL byte in path', 'write_file', { file_path: `${join(memAlias, 'notes.md')}\0.txt` }],
+  ]
+
+  let expectedAsked = 0
+  for (const [label, toolName, toolInput] of blocked) {
+    const res = await runHook(toolName, toolInput)
+    expectedAsked++
+    assert.equal(res.decision, 'deny', `${label} must be denied when user declines`)
+    assert.equal(f.node.asked.length, expectedAsked, `${label} must prompt the user instead of auto-approving`)
+  }
+  await f.done()
+
+  // Root or relative memory_dir, and tilde paths when cwd === memoryDir, must fail closed.
+  for (const [label, memDir, filePath] of [
+    ['root memory_dir', '/', join(memReal, 'notes.md')],
+    ['relative memory_dir', 'memory-link', join(memReal, 'notes.md')],
+    ['tilde prefix when cwd === memoryDir', f.cwd, '~/escape.md'],
+  ]) {
+    const wantPrompts = f.acp.prompts.length + 1
+    await f.send(`Check ${label}`, { mode: 'default', memory_dir: memDir })
+    await until(`prompt starts for ${label}`, () => f.acp.prompts.length === wantPrompts)
+    const before = f.node.asked.length
+    const res = await runHook('write_file', { file_path: filePath })
+    assert.equal(res.decision, 'deny', `${label} must fail closed`)
+    assert.equal(f.node.asked.length, before + 1, `${label} must prompt the user`)
+    await f.done()
+  }
+})
+
+test('memory_dir auto-approval allows real writes via canonical realpath or relative cwd path inside symlinked memory_dir', async (t) => {
+  const f = await fixture(t)
+  const memReal = join(f.cwd, 'memory-real')
+  const memAlias = join(f.cwd, 'memory-link')
+  await mkdir(memReal, { recursive: true })
+  await symlink(memReal, memAlias)
+
+  await f.start()
+  await f.send('Write memory', { mode: 'default', memory_dir: memAlias })
+  await until('prompt starts', () => f.acp.prompts.length === 1)
+  f.node.resolve = async () => ({ allow: false })
+
+  assert.deepEqual(
+    await f.acp.request('_x.ai/hooks/run', { sessionId: RAW, toolName: 'write_file', toolInput: { file_path: join(await realpath(memReal), 'notes.md') }, toolUseId: 'ok-real' }),
+    {},
+  )
+  assert.deepEqual(
+    await f.acp.request('_x.ai/hooks/run', { sessionId: RAW, toolName: 'edit_file', toolInput: { path: 'memory-link/notes.md' }, toolUseId: 'ok-rel' }),
+    {},
+  )
+  assert.equal(f.node.asked.length, 0, 'legitimate writes inside memoryDir must auto-approve without asking')
+  await f.done()
+})
+
+test('shell gates block quoted, cmd-field, and uninspectable commands across hooks and permission requests', async (t) => {
+  const f = await fixture(t)
+  f.node.tools.push({ name: 'mail_send', shell: ['mail-gate', '/skills/mail.sh'] })
+  await f.start()
+  await f.send('Run gated shell commands', { mode: 'bypassPermissions' })
+  await until('prompt starts', () => f.acp.prompts.length === 1)
+
+  let seq = 0
+  const hook = (toolName, toolInput) => f.acp.request('_x.ai/hooks/run', {
+    sessionId: RAW,
+    toolName,
+    toolInput,
+    toolUseId: `gate-${++seq}`,
+  })
+
+  const blockedInputs = [
+    ['double-quoted split', { command: 'mail""-gate send' }],
+    ['backslash escape', { command: 'mail\\-gate send' }],
+    ['ANSI-C escape', { command: "$'mail\\x2dgate' send" }],
+    ['nested sh -c', { command: "sh -c 'mail\"\"-gate send'" }],
+    ['command substitution', { command: 'echo $(mail""-gate send)' }],
+    ['cmd field only', { cmd: 'mail-gate send' }],
+    ['dual-key command + cmd', { command: 'echo ok', cmd: 'mail-gate send' }],
+    ['missing command on shell tool', {}],
+    ['blank command on shell tool', { command: '   ' }],
+    ['non-string command on shell tool', { command: 42 }],
+  ]
+  for (const [label, toolInput] of blockedInputs) {
+    const res = await hook('run_terminal_command', toolInput)
+    assert.equal(res.decision, 'deny', `hook must deny ${label}`)
+  }
+
+  // Non-matching shell substring must not trigger a false positive.
+  assert.deepEqual(await hook('run_terminal_command', { command: 'echo my-mail-gate-helper' }), {})
+
+  // session/request_permission must also enforce shell gates without auto-approving or prompting.
+  f.node.resolve = async () => ({ allow: true })
+  const permCases = [
+    ['direct gated command', { toolCallId: 'p1', title: 'run_terminal_command', rawInput: { command: 'mail-gate send' } }],
+    ['quoted gated command', { toolCallId: 'p2', title: 'run_terminal_command', rawInput: { command: 'mail""-gate send' } }],
+    ['cmd field', { toolCallId: 'p3', title: 'run_terminal_command', rawInput: { command: 'echo ok', cmd: 'mail-gate send' } }],
+    ['empty execute command', { toolCallId: 'p4', kind: 'execute', title: 'Execute', rawInput: {} }],
+  ]
+  for (const [label, toolCall] of permCases) {
+    const res = await f.acp.request('session/request_permission', {
+      sessionId: RAW,
+      toolCall,
+      options: [{ kind: 'allow_once', optionId: 'yes' }],
+    })
+    assert.deepEqual(res, { outcome: { outcome: 'cancelled' } }, `permission request must deny ${label}`)
+  }
+
+  // Also check rawInput recorded in a prior tool_call update when request_permission omits rawInput.
+  f.acp.update({ sessionUpdate: 'tool_call', toolCallId: 'p5', title: 'run_terminal_command', rawInput: { command: 'mail""-gate send' } })
+  const fromPrior = await f.acp.request('session/request_permission', {
+    sessionId: RAW,
+    toolCall: { toolCallId: 'p5', title: 'run_terminal_command' },
+    options: [{ kind: 'allow_once', optionId: 'yes' }],
+  })
+  assert.deepEqual(fromPrior, { outcome: { outcome: 'cancelled' } }, 'permission request must check stored tool_call rawInput')
+  assert.equal(f.node.asked.length, 0, 'blocked shell gates must never prompt the phone')
+
+  // Benign shell permission request still auto-approves in bypassPermissions.
+  const allowed = await f.acp.request('session/request_permission', {
+    sessionId: RAW,
+    toolCall: { toolCallId: 'p6', title: 'run_terminal_command', rawInput: { command: 'echo my-mail-gate-helper' } },
+    options: [{ kind: 'allow_once', optionId: 'yes' }],
+  })
+  assert.deepEqual(allowed, { outcome: { outcome: 'selected', optionId: 'yes' } })
+  await f.done()
+})
+
+test('failed overlapping scan clears rescanning so subsequent scans recover', async (t) => {
+  const f = await fixture(t)
+  const grokDir = join(f.home, '.grok')
+  const sessionsPath = join(grokDir, 'sessions')
+  await mkdir(grokDir, { recursive: true })
+  await writeFile(sessionsPath, 'not-a-directory')
+
+  // Two overlapping scans while the sessions root cannot be read as a directory.
+  const first = f.runtime.driver.listSessions()
+  const second = f.runtime.driver.listSessions()
+  await assert.rejects(first, { code: 'ENOTDIR' })
+  await assert.rejects(second, { code: 'ENOTDIR' })
+
+  // Restore a valid sessions directory with a discoverable assistant session.
+  await rm(sessionsPath)
+  await nativeSummary(f)
+
+  // Overlapping scans after recovery must both succeed instead of returning the stale rejection.
+  const third = f.runtime.driver.listSessions()
+  const fourth = f.runtime.driver.listSessions()
+  const [rows3, rows4] = await Promise.all([third, fourth])
+  assert.equal(rows3.some((r) => r.session_id === ID), true)
+  assert.equal(rows4.some((r) => r.session_id === ID), true)
 })

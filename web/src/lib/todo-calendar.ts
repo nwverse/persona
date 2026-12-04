@@ -150,15 +150,18 @@ export function regionWeekStart(region: string | undefined): number {
 }
 
 export function startOfWeek(ms: number, first: number): number {
-  const day = startOfDay(ms);
-  const back = (new Date(day).getDay() - first + 7) % 7;
-  return addDays(day, -back);
+  const d = new Date(ms);
+  const back = (d.getDay() - first + 7) % 7;
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() - back).getTime();
 }
 
 /** The days a mode shows around anchor: the day; its week; the weeks its month touches, whole; its year's days. */
 export function calendarDays(mode: CalendarMode, anchor: number, first: number): number[] {
   const day = startOfDay(anchor);
-  const run = (from: number, n: number) => Array.from({ length: n }, (_, i) => addDays(from, i));
+  const run = (from: number, n: number) => {
+    const s = new Date(from);
+    return Array.from({ length: n }, (_, i) => new Date(s.getFullYear(), s.getMonth(), s.getDate() + i).getTime());
+  };
   if (mode === "day") return [day];
   if (mode === "week") return run(startOfWeek(day, first), 7);
   const d = new Date(day);
@@ -337,7 +340,7 @@ export function firstHour(days: readonly number[], timed: readonly CalendarEntry
     hours.push(sameDay(back, now) ? new Date(back).getHours() : 0);
   }
   const shown = timed.filter((e) => days.some((d) => sameDay(e.start, d)));
-  if (shown.length) hours.push(Math.max(0, new Date(Math.min(...shown.map((e) => e.start))).getHours() - 1));
+  if (shown.length) hours.push(Math.max(0, Math.min(...shown.map((e) => new Date(e.start).getHours())) - 1));
   return hours.length ? Math.min(...hours) : MORNING;
 }
 

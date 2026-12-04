@@ -80,6 +80,13 @@ func (n *Node) codexArgv(launcher string) ([]string, bool) {
 // codexLauncher is codexArgv for a start: the node reads its launcher list first when it has not since it started
 // (the app keeps the list it got across a node restart, so a start can come before any launchers.list).
 func (n *Node) codexLauncher(ctx context.Context, launcher string) ([]string, bool) {
+	if nativeHerdrCoreHost(n.startKind(ctx)) {
+		words, ok := n.codexArgv(launcher)
+		if !ok && n.startAgentType(launcher, "") == "codex" {
+			return []string{launcher}, true
+		}
+		return words, ok // Windows program starts never load POSIX rc files
+	}
 	launcherCache.Lock()
 	loaded := !launcherCache.at.IsZero()
 	launcherCache.Unlock()
@@ -94,6 +101,9 @@ func (n *Node) codexLauncher(ctx context.Context, launcher string) ([]string, bo
 // shell; as a Claude it would only fail. nil for any other launcher. probe false: only what an earlier probe found
 // (a probe sources ~/.zshrc, and startAsync answers at once; the start after it probes).
 func (n *Node) codexFunctionLauncher(ctx context.Context, launcher string, probe bool) error {
+	if runtime.GOOS == "windows" && n.startKind(ctx) == host.HerdrCore {
+		return nil // profile launchers run through PowerShell with literal arguments
+	}
 	if launcher == "claude" {
 		return nil
 	}
@@ -296,7 +306,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	dedicatedInstructions := execution.TaskInstructions != "" && slices.Contains(argv, codexTaskConfig(execution.TaskInstructions))
 	if execution.CodexEffortFallback == proto.CodexFallbackAnnounced {
 		runs.Effort = execution.Effort
-	} else if runs.Effort != "" {
+	} else if shouldPrepareCodexThread(argv, cwd, runs, dedicatedInstructions) {
 		var err error
 		prepared, err = n.prepareCodexEffort(ctx, launch, argv, cwd, execution)
 		if err != nil {
@@ -308,7 +318,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 			}
 			return nil, err
 		}
-		if prepared == nil && execution.CodexEffortFallback == proto.CodexFallbackNotify && !codexOnRemote(argv) {
+		if prepared == nil && runs.Effort != "" && execution.CodexEffortFallback == proto.CodexFallbackNotify && !codexOnRemote(argv) {
 			return nil, refusal(proto.CodeCodexEffortTerminal, i18n.T(i18n.From(ctx), "assistant-tasks.codex_effort_terminal"), nil)
 		}
 	}
@@ -333,7 +343,8 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	} else {
 		argv = codexExecutionArgs(argv, runs)
 		if n.codexOnSharedDaemon(argv) {
-			if err := codexDaemonSocketGone(n.codexHome()); err != nil {
+			home, _ := n.codexConfigHomeForArgv(argv)
+			if err := n.healCodexDaemonSocket(ctx, firstNonEmpty(home, n.codexHome())); err != nil {
 				return nil, err // a new tab would only show Codex failing to connect after the startup wait
 			}
 		}
@@ -352,6 +363,10 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	isolateHooks := owner != nil && owner.Kind() == host.Orca
 	b, _ := json.Marshal(codexStartFile{Source: execution.Source, SourceHosts: sourceHostsFor(execution.Source), Argv: argv, Prompt: filePrompt, Agent: herdrAgentFor(launch, "codex"), IsolateHooks: isolateHooks, Dir: cwd})
 	if err := os.WriteFile(file, b, 0o600); err != nil {
+		return nil, err
+	}
+	ctx, err = n.prepareHerdrCoreProgram(ctx, launch, shellQuote(n.bin)+" codex-start "+shellQuote(file), "")
+	if err != nil {
 		return nil, err
 	}
 	created, err := n.newTab(ctx, launch, cwd, ws, tabName, "") // retire.go
@@ -376,14 +391,14 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	}
 	shells := n.startPaneShells(ctx, launch, created)
 	cmd := n.agentStartCommand(shellQuote(n.bin)+" codex-start "+shellQuote(file), shellQuote, shells...) // agentenv.go
-	done, err := n.runAgentCommand(ctx, launch, created, ws, "", cmd, shells...)                          // typedstart.go
+	typed, err := n.runAgentCommand(ctx, launch, created, ws, "", cmd, shells...)                         // typedstart.go
 	if err != nil {
 		if adoptedPane(ctx) != nil && filePrompt != "" && n.codexMessageMayHaveGone(ctx, pane, file) {
 			return nil, unconfirmedStart(err) // a switch's message may be in it (engine_switch.go)
 		}
 		return nil, err
 	}
-	defer done()
+	defer typed.done()
 	exited := paneStartExit{file: file}
 	var id string
 	if prepared != nil {
@@ -405,6 +420,17 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		if strings.TrimSpace(shown) == "" { // a screen Codex draws from the top of a tall pane: the bottom rows are blank
 			shown, _ = n.readPane(ctx, pane, "visible", 30)
 		}
+		// Preserve the self-deleting start script and the pane at the failure before cleanup can close it (#21297).
+		scriptName, scriptContent := typed.preserveScript()
+		var failCode string
+		var coded0 *rpc.Error
+		if errors.As(err, &coded0) {
+			failCode = coded0.Code
+		}
+		n.saveStartEvidence(startEvidenceRecord{
+			Engine: "Codex", Pane: pane, Workspace: ws, Cwd: cwd, Launcher: launcher,
+			Code: failCode, Error: err.Error(),
+		}, scriptName, scriptContent, shown)
 		if adoptedPane(ctx) != nil && filePrompt != "" && n.codexMessageMayHaveGone(ctx, pane, file) {
 			// A switch's message (engine_switch.go) may be in the Codex the line started: no other start may get it too.
 			return nil, unconfirmedStart(fmt.Errorf("%v\n%s", err, lastLines(shown, 12)))
@@ -461,8 +487,8 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	if dedicatedInstructions {
 		st.TaskInstructionChannel = "codex"
 	}
-	if mode == "plan" {
-		st.AppMode = mode
+	if codexModeIsReadOnly(mode) {
+		st.AppMode, st.PlanThen = proto.ModePlan, proto.PlanAfterMode(execution.PlanThen)
 	}
 	if legs, ok := engineHistoryOf(ctx); ok { // a switch from Claude Code starts it (engine_switch.go)
 		st.EngineHistory = legs
@@ -472,16 +498,24 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	n.joinCodexPanes(ctx)
 	if prepared != nil {
 		keep = true
+		// This route can still withhold the first message if the terminal is in
+		// the wrong directory. Creation itself already produced a native thread.
+		if b := backendLaunchFrom(ctx); b != nil && host.ParsePane(pane).Kind == host.Orca {
+			a := n.codexStartAgent(ctx, id, pane, cwd, proto.StatusWorking)
+			if n.backendAgentCwd(ctx, a, true) != b.executor.journal.Plan.RootPath {
+				if err := b.executor.recordLaunchSession(id); err != nil {
+					return nil, err
+				}
+				return nil, b.cwdMismatch()
+			}
+		}
 		if prompt != "" {
 			if err := n.sendCodex(ctx, id, prompt, nil); err != nil {
 				return nil, err
 			}
 		}
 	}
-	a, ok := n.agent(id)
-	if !ok {
-		a = host.Agent{Agent: "codex", PaneID: pane, Cwd: cwd, AgentStatus: proto.StatusWorking}
-	}
+	a := n.codexStartAgent(ctx, id, pane, cwd, proto.StatusWorking)
 	s := n.sessionFor(id, a)
 	s.Agent = "codex"
 	if host.ParsePane(pane).Kind != host.Botmux {
@@ -489,6 +523,20 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		n.codexPaneControls(s, n.metaOf(id))
 	}
 	return s, nil
+}
+
+func (n *Node) codexStartAgent(ctx context.Context, id, pane, cwd, status string) host.Agent {
+	backendOrca := backendLaunchFrom(ctx) != nil && host.ParsePane(pane).Kind == host.Orca
+	if a, ok := n.agent(id); ok && (!backendOrca || a.PaneID == pane) {
+		return a
+	}
+	if backendOrca {
+		if a, err := n.paneAgent(ctx, pane); err == nil && a != nil && a.Agent == "codex" {
+			return *a
+		}
+		cwd = "" // A requested directory cannot verify an unobserved backend launch.
+	}
+	return host.Agent{Agent: "codex", PaneID: pane, Cwd: cwd, AgentStatus: status}
 }
 
 // codexOnRemote: the launcher attaches to an app-server of its own (--remote).
@@ -824,6 +872,10 @@ func runStartFile(f codexStartFile, codex bool) error {
 		explicit = append(explicit, opGuardBinCarrierEnv+"="+opGuardBinDir(nodeDir))
 	}
 	path, err := exec.LookPath(words[0])
+	if os.Getenv("PERSONA_HERDR_NATIVE") == "1" {
+		path = herdrCoreNativeExecutable(words[0])
+		err = nil // unresolved profile launchers are passed to PowerShell below
+	}
 	if err != nil && words[0] == "codex" && runtime.GOOS != "windows" {
 		// A native launcher may exist only as an rc function or on the rc-provided PATH.
 		if _, shellErr := exec.LookPath(codexStartShellProgram()); shellErr == nil {
@@ -868,6 +920,13 @@ func runStartFile(f codexStartFile, codex bool) error {
 	path, argv, env, _ = codexStartExec(path, argv, env, explicit)
 	if err := codexStartCommandLine(argv); err != nil {
 		return fmt.Errorf("%s %w", codexStartError, err)
+	}
+	if os.Getenv("PERSONA_HERDR_NATIVE") == "1" {
+		argv, err = herdrCoreFallbackArgv(path, argv)
+		if err != nil {
+			return err
+		}
+		path = argv[0]
 	}
 	return osproc.Exec(path, argv, env)
 }

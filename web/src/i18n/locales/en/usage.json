@@ -95,5 +95,6 @@
   "refresh_loading": "Refreshing…",
   "refresh_success": "Refreshed",
   "refresh_error": "Couldn't refresh. Showing the last numbers.",
-  "details_unavailable": "Account details aren't available. Usage is still shown."
+  "details_unavailable": "Account details aren't available. Usage is still shown.",
+  "view_in_resources": "View in Resources"
 }

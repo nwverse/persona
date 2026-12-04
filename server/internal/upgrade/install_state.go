@@ -17,10 +17,10 @@ import (
 )
 
 const (
-	installStateDir = "controlled-upgrade"
-	attemptFile     = "attempt.json"
-	diagnosticFile  = "recovery.json"
-	installFormat   = 1
+	installStateDir    = "controlled-upgrade"
+	attemptFile        = "attempt.json"
+	legacyRecoveryFile = "recovery.json"
+	installFormat      = 1
 )
 
 // CandidateID identifies one selected artifact from one update source. Allocate a new one when either changes.
@@ -59,6 +59,7 @@ type InstallPhase struct{ name string }
 const (
 	noAttempt       = ""
 	prepared        = "prepared"
+	quiesced        = "quiesced"
 	rollingBack     = "rolling_back"
 	mayCommit       = "may_commit"
 	committed       = "committed"
@@ -69,6 +70,7 @@ const (
 
 func NoAttempt() InstallPhase         { return InstallPhase{noAttempt} }
 func Prepared() InstallPhase          { return InstallPhase{prepared} }
+func Quiesced() InstallPhase          { return InstallPhase{quiesced} }
 func RollingBack() InstallPhase       { return InstallPhase{rollingBack} }
 func MayCommit() InstallPhase         { return InstallPhase{mayCommit} }
 func Committed() InstallPhase         { return InstallPhase{committed} }
@@ -89,7 +91,7 @@ type SwitchIntent struct {
 }
 
 func NewSwitchIntent(candidate CandidateID, backup string, databases, previousPrograms []string) (SwitchIntent, error) {
-	m := installMaterial{candidate.id, backup, slices.Clone(databases), slices.Clone(previousPrograms)}
+	m := installMaterial{Candidate: candidate.id, Backup: backup, Databases: slices.Clone(databases), PreviousPrograms: slices.Clone(previousPrograms)}
 	if err := m.validate(); err != nil {
 		return SwitchIntent{}, err
 	}
@@ -98,16 +100,31 @@ func NewSwitchIntent(candidate CandidateID, backup string, databases, previousPr
 
 func (i SwitchIntent) CandidateID() CandidateID { return CandidateID{i.material.Candidate} }
 
+// WithCutover binds the old process's database selection to the one candidate that may carry it out.
+func (i SwitchIntent) WithCutover(plan CutoverPlan, build int64) SwitchIntent {
+	i.material.Changes, i.material.Build = slices.Clone(plan.changes), build
+	return i
+}
+
+func (i SwitchIntent) Cutover() CutoverPlan { return CutoverPlan{slices.Clone(i.material.Changes)} }
+
+func (i SwitchIntent) IsCutoverBuild(build int64) bool {
+	return i.material.Build > 0 && i.material.Build == build
+}
+
 // RecoveryMaterial is the local backup location, affected database labels and saved previous program paths.
 func (i SwitchIntent) RecoveryMaterial() (string, []string, []string) {
 	return i.material.Backup, slices.Clone(i.material.Databases), slices.Clone(i.material.PreviousPrograms)
 }
 
 type installMaterial struct {
-	Candidate        string   `json:"candidate_id"`
-	Backup           string   `json:"backup"`
-	Databases        []string `json:"databases"`
-	PreviousPrograms []string `json:"previous_programs"`
+	Candidate        string           `json:"candidate_id"`
+	Backup           string           `json:"backup"`
+	Databases        []string         `json:"databases"`
+	PreviousPrograms []string         `json:"previous_programs"`
+	Changes          []databaseChange `json:"cutover,omitempty"`
+	Build            int64            `json:"candidate_build,omitempty"`
+	Manager          *managerProgram  `json:"standalone_manager,omitempty"`
 }
 
 func (m installMaterial) validate() error {
@@ -124,6 +141,12 @@ func (m installMaterial) validate() error {
 			return errors.New("switch intent requires absolute previous program paths")
 		}
 	}
+	if len(m.Changes) != 0 && m.Build <= 0 {
+		return errors.New("a database cutover must name the candidate build")
+	}
+	if m.Manager != nil && (len(m.Changes) != 1 || m.Changes[0].Part != "manager" || !m.Manager.valid()) {
+		return errors.New("invalid standalone Manager cutover")
+	}
 	return nil
 }
 
@@ -132,15 +155,39 @@ type installRecord struct {
 	AttemptID string `json:"attempt_id"`
 	Phase     string `json:"phase"`
 	installMaterial
+	Reason    string   `json:"block_reason,omitempty"`
+	NextSteps []string `json:"next_steps,omitempty"`
+}
+
+func (r installRecord) rollbackVerdict() RollbackVerdict {
+	switch r.Phase {
+	case noAttempt, resolved:
+		return OrdinaryRollback()
+	case prepared, quiesced, rollingBack:
+		return PreviousProgramRollback()
+	default:
+		return RollbackBlocked()
+	}
 }
 
 // InstallStatus is a snapshot for startup and inspection. ClaimRollback reserves the right to actually roll back.
-type InstallStatus struct{ record installRecord }
+type InstallStatus struct {
+	record          installRecord
+	resolvedAttempt AttemptID
+}
 
 func (s InstallStatus) AttemptID() AttemptID     { return AttemptID{s.record.AttemptID} }
 func (s InstallStatus) CandidateID() CandidateID { return CandidateID{s.record.Candidate} }
 func (s InstallStatus) Phase() InstallPhase      { return InstallPhase{s.record.Phase} }
 func (s InstallStatus) Intent() SwitchIntent     { return SwitchIntent{s.record.installMaterial} }
+
+// BlocksRollback reports whether the recorded phase denies a program rollback. A caller still needs a claim.
+func (s InstallStatus) BlocksRollback() bool { return s.record.rollbackVerdict() == RollbackBlocked() }
+
+// Resolved identifies the retired attempt without treating it as active.
+func (s InstallStatus) Resolved(id AttemptID) bool {
+	return id != (AttemptID{}) && s.resolvedAttempt == id
+}
 
 // InstallState is the pre-database-open journal for one installation. Hub and its built-in Manager use the
 // same install home. A standalone Manager uses its own. Every writer takes the same on-disk directory lock.
@@ -164,38 +211,65 @@ func (s InstallState) InLanguage(lang i18n.Lang) InstallState {
 
 func (s InstallState) path(name string) string { return filepath.Join(s.dir, name) }
 
-// DiagnosticPath names the private recovery checklist on the hub or manager machine.
-func (s InstallState) DiagnosticPath() string { return s.path(diagnosticFile) }
+// DiagnosticPath names the private attempt record or an orphaned checklist from an earlier installer.
+func (s InstallState) DiagnosticPath() string {
+	path := s.path(attemptFile)
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		legacy := s.path(legacyRecoveryFile)
+		if _, err := os.Lstat(legacy); err == nil {
+			return legacy
+		}
+	}
+	return path
+}
 
 var (
 	ErrInstallState      = errors.New("controlled upgrade requires local recovery")
 	ErrInstallTransition = errors.New("controlled upgrade attempt or phase no longer matches")
 )
 
-// Inspect reconstructs the attempt from disk. If the record is unreadable, the phase is RecoveryBlocked
-// and the error provides the local diagnosis.
+// Inspect reads the atomically replaced journal without acquiring a writer's lock or changing any files.
 func (s InstallState) Inspect() (InstallStatus, error) {
-	unlock, err := s.lock(false)
+	exists, err := s.journalExists()
 	if err != nil {
-		return blockedInstallStatus(), err
+		return InstallStatus{record: installRecord{Phase: recoveryBlocked}}, err
 	}
-	if unlock == nil {
+	if !exists {
 		return InstallStatus{}, nil
 	}
-	defer unlock()
-	r, err := s.loadLocked()
+	r, err := s.loadAttempt()
 	if err != nil {
-		return blockedInstallStatus(), err
+		r.Phase = recoveryBlocked
+		return InstallStatus{record: r}, err
 	}
-	return InstallStatus{r}, nil
+	if r.Phase == resolved {
+		return InstallStatus{resolvedAttempt: AttemptID{r.AttemptID}}, nil
+	}
+	return InstallStatus{record: r}, nil
 }
 
-func blockedInstallStatus() InstallStatus {
-	return InstallStatus{installRecord{Phase: recoveryBlocked}}
+// CheckRollback reads the current verdict before a supervisor claims its pending record.
+// RollbackPrograms must still claim the attempt because the verdict may change after this read.
+func (s InstallState) CheckRollback(expected string) error {
+	status, err := s.Inspect()
+	if err != nil || status.AttemptID().String() != expected || status.BlocksRollback() {
+		return errors.Join(ErrInstallState, err)
+	}
+	return nil
 }
 
-// Begin records the completed backup and intended switch before any candidate can acquire commit permission.
+// Begin records the intended switch before any candidate can acquire commit permission.
 func (s InstallState) Begin(intent SwitchIntent) (AttemptID, error) {
+	return s.begin(intent, nil)
+}
+
+// BeginCutover binds the supervisor's pending record before publishing the switch intent. The installer may
+// replace its programs only after this succeeds. A crash before the intent leaves the previous programs in place.
+func (s InstallState) BeginCutover(intent SwitchIntent, savePending func(AttemptID) error) (AttemptID, error) {
+	return s.begin(intent, savePending)
+}
+
+func (s InstallState) begin(intent SwitchIntent, savePending func(AttemptID) error) (AttemptID, error) {
 	if err := intent.material.validate(); err != nil {
 		return AttemptID{}, err
 	}
@@ -204,17 +278,19 @@ func (s InstallState) Begin(intent SwitchIntent) (AttemptID, error) {
 		return AttemptID{}, err
 	}
 	defer unlock()
-	if r, err := s.loadLocked(); err != nil {
+	if r, err := s.loadAttempt(); err != nil {
 		return AttemptID{}, err
-	} else if r.Phase != noAttempt {
+	} else if r.Phase != noAttempt && r.Phase != resolved {
 		return AttemptID{}, ErrInstallTransition
 	}
-	r := installRecord{installFormat, newInstallID(), prepared, intent.material}
-	// Keep the recovery material independently, so a damaged attempt still has a readable backup inventory.
-	if err := s.saveDiagnostic(r, ""); err != nil {
-		return AttemptID{}, err
+	r := installRecord{Version: installFormat, AttemptID: newInstallID(), installMaterial: intent.material}
+	if savePending != nil {
+		if err := savePending(AttemptID{r.AttemptID}); err != nil {
+			return AttemptID{}, err
+		}
 	}
-	if err := s.saveAttempt(r); err != nil {
+	// A cut before the intent leaves no attempt.
+	if err := s.savePhase(r, prepared); err != nil {
 		return AttemptID{}, err
 	}
 	return AttemptID{r.AttemptID}, nil
@@ -223,34 +299,54 @@ func (s InstallState) Begin(intent SwitchIntent) (AttemptID, error) {
 // ClaimRollback durably excludes commit for this attempt before the caller restores the previous program.
 // Repeating the same claim resumes pre-commit rollback after a crash. A caller holding a stale ID gets no grant.
 func (s InstallState) ClaimRollback(expected AttemptID) (RollbackVerdict, error) {
+	return s.claimRollback(expected, nil)
+}
+
+func (s InstallState) claimRollback(expected AttemptID, restore func() error) (RollbackVerdict, error) {
 	unlock, err := s.lock(false)
 	if err != nil {
 		return RollbackBlocked(), err
 	}
 	var r installRecord
 	if unlock != nil {
-		defer unlock()
-		if r, err = s.loadLocked(); err != nil {
+		defer func() {
+			if unlock != nil {
+				unlock()
+			}
+		}()
+		if r, err = s.loadAttempt(); err != nil {
 			return RollbackBlocked(), err
+		}
+		if r.Phase == resolved {
+			r = installRecord{}
 		}
 	}
 	if expected.id != r.AttemptID {
 		return RollbackBlocked(), ErrInstallTransition
 	}
-	switch r.Phase {
-	case noAttempt:
-		return OrdinaryRollback(), nil
-	case prepared:
-		r.Phase = rollingBack
-		if err := s.saveAttempt(r); err != nil {
+	verdict := r.rollbackVerdict()
+	if verdict == RollbackBlocked() {
+		return verdict, nil
+	}
+	if r.Phase == prepared || r.Phase == quiesced {
+		if err := s.savePhase(r, rollingBack); err != nil {
 			return RollbackBlocked(), err
 		}
-		return PreviousProgramRollback(), nil
-	case rollingBack:
-		return PreviousProgramRollback(), nil
-	default:
-		return RollbackBlocked(), nil
 	}
+	if restore == nil {
+		return verdict, nil
+	}
+	if verdict == OrdinaryRollback() && unlock != nil {
+		unlock()
+		unlock = nil
+	}
+	if err := restore(); err != nil {
+		return verdict, err
+	}
+	if verdict == PreviousProgramRollback() {
+		return verdict, s.savePhase(r, resolved)
+	}
+	return verdict, nil
 }
 
 // RollbackPrograms claims the rollback before replacing any program. A failed restore keeps the claim and
@@ -264,26 +360,28 @@ func (s InstallState) RollbackPrograms(expected string, restore func() error) er
 			return ErrInstallState
 		}
 	}
-	verdict, err := s.ClaimRollback(id)
-	if err != nil {
+	// Keep the claim locked until the programs have been restored. Concurrent supervisors can never rewrite
+	// the same program preimages or retire the same attempt underneath each other.
+	verdict, err := s.claimRollback(id, restore)
+	if verdict == RollbackBlocked() {
 		return errors.Join(ErrInstallState, err)
 	}
-	if verdict == RollbackBlocked() {
-		return ErrInstallState
-	}
-	if err := restore(); err != nil {
-		return err
-	}
-	if verdict == PreviousProgramRollback() {
-		return s.Resolve(id)
-	}
-	return nil
+	return err
 }
 
-// MarkMayCommit grants commit permission exactly once, after the marker and its recovery checklist are durable.
+// MarkMayCommit grants commit permission exactly once, after the attempt and its recovery details are durable.
 // Every error means the caller must refrain from starting the database transaction.
 func (s InstallState) MarkMayCommit(id AttemptID) error {
 	return s.transition(id, mayCommit, prepared)
+}
+
+// MarkQuiesced records that the previous process finished its shutdown writes and closed its database.
+func (s InstallState) MarkQuiesced(id AttemptID) error {
+	return s.transition(id, quiesced, prepared)
+}
+
+func (s InstallState) markCutoverMayCommit(id AttemptID) error {
+	return s.transition(id, mayCommit, quiesced)
 }
 
 // RecordCommitted records proof that the controlled database work committed.
@@ -294,6 +392,11 @@ func (s InstallState) RecordCommitted(id AttemptID) error {
 // RecordCommitUnknown retains the rollback fence when the database outcome could not be proved.
 func (s InstallState) RecordCommitUnknown(id AttemptID) error {
 	return s.transition(id, commitUnknown, mayCommit, commitUnknown)
+}
+
+// RecordManagerStartupFailure retains a committed Manager attempt that could not be confirmed by its supervisor.
+func (s InstallState) RecordManagerStartupFailure(id AttemptID) error {
+	return s.transition(id, recoveryBlocked, committed)
 }
 
 // Resolve retires an attempt after the installer confirms that the compatible program is serving, or after it
@@ -311,28 +414,43 @@ func (s InstallState) transition(id AttemptID, next string, allowed ...string) e
 		return ErrInstallTransition
 	}
 	defer unlock()
-	r, err := s.loadLocked()
+	r, err := s.loadAttempt()
 	if err != nil {
 		return err
 	}
 	if id.id == "" || id.id != r.AttemptID || !slices.Contains(allowed, r.Phase) {
 		return ErrInstallTransition
 	}
-	r.Phase = next
-	if err := s.saveAttempt(r); err != nil {
-		return err
+	if (next == quiesced && len(r.Changes) == 0) || (next == mayCommit && len(r.Changes) != 0 && r.Phase != quiesced) {
+		return ErrInstallTransition
 	}
-	return s.saveDiagnostic(r, recoveryReason(next))
+	if next == recoveryBlocked && r.Manager == nil {
+		return ErrInstallTransition
+	}
+	return s.savePhase(r, next)
+}
+
+func (s InstallState) savePhase(r installRecord, next string) error {
+	r.Phase = next
+	r.Reason = recoveryReason(next)
+	r.NextSteps = nil
+	if r.Reason != "" {
+		r.NextSteps = []string{
+			i18n.T(s.lang, "upgrade-recovery.preserve"),
+			i18n.T(s.lang, "upgrade-recovery.verify"),
+			i18n.T(s.lang, "upgrade-recovery.restore"),
+			i18n.T(s.lang, "upgrade-recovery.locate"),
+		}
+	}
+	return writeInstallJSON(s.path(attemptFile), r)
 }
 
 func recoveryReason(phase string) string {
 	switch phase {
-	case mayCommit:
-		return "may_commit"
-	case committed:
-		return "committed"
-	case commitUnknown:
-		return "commit_unknown"
+	case mayCommit, committed, commitUnknown:
+		return phase
+	case recoveryBlocked:
+		return "manager_startup_failed"
 	default:
 		return ""
 	}
@@ -348,12 +466,12 @@ func (s InstallState) lock(create bool) (func(), error) {
 			return nil, err
 		}
 	}
-	info, err := os.Lstat(s.dir)
-	if !create && errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+	exists, err := s.journalExists()
+	if err == nil && !exists && create {
+		err = ErrInstallState
 	}
-	if err != nil || !info.IsDir() {
-		return nil, fmt.Errorf("%w: cannot open journal directory %q: %v", ErrInstallState, s.dir, err)
+	if err != nil || !exists {
+		return nil, err
 	}
 	unlock, err := managerconf.LockDir(s.dir)
 	if err != nil {
@@ -362,63 +480,47 @@ func (s InstallState) lock(create bool) (func(), error) {
 	return unlock, nil
 }
 
-func (s InstallState) loadLocked() (installRecord, error) {
+func (s InstallState) journalExists() (bool, error) {
+	info, err := os.Lstat(s.dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil || !info.IsDir() {
+		return false, fmt.Errorf("%w: cannot open journal directory %q: %v", ErrInstallState, s.dir, err)
+	}
+	return true, nil
+}
+
+func (s InstallState) loadAttempt() (installRecord, error) {
 	var r installRecord
-	err := readInstallJSON(s.path(attemptFile), &r)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		if _, err := os.Lstat(s.DiagnosticPath()); errors.Is(err, os.ErrNotExist) {
-			return installRecord{}, nil
-		}
-	case err == nil:
-		if r.Version == installFormat && validInstallID(r.AttemptID) && r.installMaterial.validate() == nil {
-			switch r.Phase {
-			case resolved:
-				return installRecord{}, nil
-			case prepared, rollingBack:
-				return r, nil
-			case mayCommit, committed, commitUnknown:
-				// The process may have stopped after writing the authoritative phase and before updating the checklist.
-				var d installDiagnostic
-				reason := recoveryReason(r.Phase)
-				if err := readInstallJSON(s.DiagnosticPath(), &d); err == nil && d.Version == r.Version &&
-					d.AttemptID == r.AttemptID && d.Phase == r.Phase && d.Reason == reason &&
-					d.installMaterial.validate() == nil && len(d.NextSteps) != 0 {
-					return r, nil
-				}
-				return r, s.saveDiagnostic(r, reason)
-			}
+	path := s.path(attemptFile)
+	err := readInstallJSON(path, &r)
+	if err == nil {
+		if r.Version == installFormat && validInstallID(r.AttemptID) && r.installMaterial.validate() == nil &&
+			r.Phase != noAttempt && (r.rollbackVerdict() != RollbackBlocked() || recoveryReason(r.Phase) != "") {
+			return r, nil
 		}
 		err = errors.New("unknown or invalid attempt format")
 	}
-	// Preserve the material from the separately written checklist when only the attempt record is unreadable.
-	var previous installDiagnostic
-	_ = readInstallJSON(s.DiagnosticPath(), &previous)
-	previous.Version, previous.Phase = installFormat, recoveryBlocked
-	return installRecord{}, errors.Join(
-		fmt.Errorf("%w: %s: %v (see %s)", ErrInstallState, s.path(attemptFile), err, s.DiagnosticPath()),
-		s.saveDiagnostic(previous.installRecord, "invalid_attempt"),
-	)
-}
-
-func (s InstallState) saveAttempt(r installRecord) error {
-	return writeInstallJSON(s.path(attemptFile), r)
-}
-
-type installDiagnostic struct {
-	installRecord
-	Reason    string   `json:"block_reason,omitempty"`
-	NextSteps []string `json:"next_steps"`
-}
-
-func (s InstallState) saveDiagnostic(r installRecord, reason string) error {
-	d := installDiagnostic{r, reason, []string{
-		i18n.T(s.lang, "upgrade-recovery.preserve"),
-		i18n.T(s.lang, "upgrade-recovery.verify"),
-		i18n.T(s.lang, "upgrade-recovery.restore"),
-		i18n.T(s.lang, "upgrade-recovery.locate"),
-	}}
-	return writeInstallJSON(s.DiagnosticPath(), d)
+	// A legacy checklist still fences rollback if its authoritative attempt was lost or damaged.
+	legacy := s.path(legacyRecoveryFile)
+	var record installRecord
+	legacyErr := readInstallJSON(legacy, &record)
+	if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(legacyErr, os.ErrNotExist) {
+			return installRecord{}, nil
+		}
+		if legacyErr != nil {
+			return installRecord{}, fmt.Errorf("%w: %s: %v", ErrInstallState, legacy, legacyErr)
+		}
+	}
+	if legacyErr == nil {
+		if record.Version != installFormat || !validInstallID(record.AttemptID) || record.installMaterial.validate() != nil {
+			record = installRecord{}
+		}
+		return record, fmt.Errorf("%w: %s: %v (see %s)", ErrInstallState, path, err, legacy)
+	}
+	return installRecord{}, fmt.Errorf("%w: %s: %v", ErrInstallState, path, err)
 }
 
 func readInstallJSON(path string, v any) error {

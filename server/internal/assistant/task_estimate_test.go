@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -34,21 +36,6 @@ func briefEventsOf(b TaskBrief, kind string) []BriefEvent {
 		}
 	}
 	return out
-}
-
-func startEstimateTask(t *testing.T, st Store, over map[string]any) (*Service, *fakeHub, Todo, TaskBrief) {
-	t.Helper()
-	s, f, _ := briefServiceOn(t, st, "please fix the login crash before Friday")
-	if got, isErr := tool(t, s, "task_plan", briefTask(over)); isErr {
-		t.Fatalf("task_plan: %s", got)
-	}
-	waitFor(t, "the agent", func() bool { return len(onlyTodo(s).Agents) == 1 })
-	todo := onlyTodo(s)
-	brief, ok := s.briefOfTodo(todo.ID)
-	if !ok {
-		t.Fatal("the started task has no brief")
-	}
-	return s, f, todo, brief
 }
 
 func TestTaskPlanAutomaticEstimateSource(t *testing.T) {
@@ -344,7 +331,9 @@ func TestEstimateDuePromptLanguages(t *testing.T) {
 		{locale: "ja", want: "自動見積もりのレビュー時点"},
 	} {
 		t.Run(tc.locale, func(t *testing.T) {
+			f.mu.Lock()
 			f.hello.Locale = tc.locale
+			f.mu.Unlock()
 			e, ok := s.digestEntry(ctx, g, "")
 			if !ok {
 				t.Fatal("estimate_due did not render")
@@ -365,9 +354,9 @@ func TestBriefEstimateHistorySurvivesPostgresReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(database.Close)
-	s, _, todo, brief := startEstimateTask(t, database, map[string]any{"expect_minutes": nil})
+	s, _, todo, brief := startEstimateTask(t, database, map[string]any{"expect_minutes": 30})
 	ctx := t.Context()
-	g := superviseSignal{Todo: todo.ID, Kind: sigEstimateDue, Key: estimateDueKey(brief), At: brief.EstimateDueAt, Minutes: defaultTaskEstimateMinutes}
+	g := superviseSignal{Todo: todo.ID, Kind: sigEstimateDue, Key: estimateDueKey(brief), At: brief.EstimateDueAt, Minutes: 30}
 	s.briefClock(ctx, todo, brief.EstimateDueAt)
 	if _, ok := s.supervise.pending[todo.ID+"|"+sigEstimateDue]; !ok {
 		t.Fatal("the estimate cue did not enter pending")
@@ -393,7 +382,7 @@ func TestBriefEstimateHistorySurvivesPostgresReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	reloaded, ok := s.briefOfTodo(todo.ID)
-	if !ok || reloaded.EstimateSourceNow != briefEstimateSystemDefault || reloaded.EstimateDueToldAt == nil || reloaded.ActualMinutes != 15 {
+	if !ok || reloaded.EstimateSourceNow != briefEstimateOverride || reloaded.EstimateDueToldAt == nil || reloaded.ActualMinutes != 15 {
 		t.Fatalf("reloaded brief = %+v ok=%v", reloaded, ok)
 	}
 	if got := briefEventsOf(reloaded, briefEventDispatch); len(got) != 1 {

@@ -14,10 +14,13 @@ import (
 	"github.com/anmitsu/go-shlex"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hubedge"
+	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/operations/backup"
 	"github.com/nwverse/persona/server/internal/proto"
 	installupgrade "github.com/nwverse/persona/server/internal/upgrade"
 )
+
+const requiredCutoverProto = 2
 
 type topologyProbes struct {
 	split     func() bool
@@ -65,100 +68,73 @@ func topologyFinding(reason string) proto.HubUpgradeCheck {
 		Code: code, NextStep: action, Affected: []proto.HubUpgradeAffected{proto.HubUpgradeAffectedHubDatabase}}
 }
 
-func (u *updater) breakingTopology(ctx context.Context, policy installupgrade.HubPolicy) (matches bool, reason string) {
-	hubFrom, managerFrom := policy.MigrationGenerations()
-	if hubFrom == 0 && managerFrom == 0 {
-		return false, ""
-	}
-	cfg := u.h.cfg
-	if cfg == nil {
-		return false, "upgrade_database"
-	}
-	hubDB, managerDB, shared, err := backup.DiscoverDevelopment(backup.Options{Home: cfg.dir, DatabaseURL: cfg.DatabaseURL})
-	if err != nil {
-		return false, "upgrade_database"
-	}
-	targets := []backup.Target{hubDB}
-	if !shared {
-		targets = append(targets, managerDB)
-	} else {
-		managerDB = hubDB // the legacy manager's active ledger is still in the Hub database
-	}
-	for _, check := range []struct {
-		from   int64
-		target backup.Target
-		track  db.MigrationTrack
-	}{
-		{hubFrom, hubDB, db.HubMigrationTrack()}, {managerFrom, managerDB, db.ManagerMigrationTrack()},
-	} {
-		if check.from == 0 {
-			continue
-		}
-		generation, err := installedGeneration(ctx, check.target.URL, check.track)
-		if err != nil || generation < check.from {
-			return false, "upgrade_database"
-		}
-		matches = matches || generation == check.from
-	}
+func (u *updater) breakingTopology(ctx context.Context, plan installupgrade.CutoverPlan, split bool) string {
 	var budget int64
-	return matches, checkControlledTopology(matches, topologyProbes{
-		split: func() bool {
-			if !shared {
-				return true
-			}
-			if !cfg.Assistant.External || managerFrom != 0 {
-				return false
-			}
-			// An externally hosted assistant may leave the Hub with no local manager data.
-			hasData, err := db.HasManagerData(ctx, hubDB.URL)
-			if err != nil || !hasData {
-				return err == nil
-			}
-			moved, err := db.ManagerMovedOut(ctx, hubDB.URL)
-			return err == nil && moved
-		},
+	return checkControlledTopology(!plan.Empty(), topologyProbes{
+		split: func() bool { return split },
 		edge: func() bool {
 			if u.h.slot == nil {
 				return true
 			}
 			status, err := hubedge.Status(ControlPath())
-			return err == nil && status.RecoveryGate
+			return err == nil && status.CutoverProto >= requiredCutoverProto
 		},
 		exclusive: func() bool {
-			target, err := u.target()
-			return err == nil && exclusiveHubProgram(ctx, u.services, target)
+			binary, err := u.target()
+			return err == nil && exclusiveHubProgram(ctx, u.services, binary)
 		},
 		dump: func() bool {
 			_, err := exec.LookPath("pg_dump")
 			return err == nil
 		},
 		restore: func() bool {
-			if _, err := exec.LookPath("pg_restore"); err != nil {
+			if backup.CheckControlledClients() != nil {
 				return false
 			}
+			var targets []backup.Target
+			for _, part := range plan.Parts() {
+				database, err := controlledDatabaseTarget(u.h.cfg, part)
+				if err != nil {
+					return false
+				}
+				targets = append(targets, database)
+			}
+			var err error
 			budget, err = backup.ControlledRestoreBudget(ctx, targets...)
 			return err == nil
 		},
 		space: func() bool {
-			u.mu.Lock()
-			destination := u.developmentBackupConfigLocked().Directory
-			u.mu.Unlock()
-			return backup.ControlledBackupSpace(destination, budget)
+			return backup.ControlledBackupSpace(installState(u.dir).BackupRoot(), budget)
 		},
 	})
 }
 
-func installedGeneration(ctx context.Context, url string, track db.MigrationTrack) (int64, error) {
-	d, err := db.Attach(ctx, url, db.HubSet)
-	if err != nil {
-		return 0, err
+func controlledDatabaseTarget(cfg *Config, part string) (backup.Target, error) {
+	switch part {
+	case "hub":
+		return backup.ControlledTarget(part, cfg.DatabaseURL)
+	case "manager":
+		own := managerconf.ReadOwnDatabase(cfg.dir)
+		if own.Moved.IsZero() {
+			return backup.Target{}, errors.New("the built-in manager has no active database of its own")
+		}
+		database, err := ownManagerDatabaseURL(cfg.DatabaseURL, own)
+		if err != nil {
+			return backup.Target{}, err
+		}
+		return backup.ControlledTarget(part, database)
 	}
-	defer d.Close()
-	ledger, err := db.ReadMigrationLedger(ctx, d)
-	if err != nil {
-		return 0, err
+	return backup.Target{}, errors.New("unknown controlled database track")
+}
+
+func ownManagerDatabaseURL(hubURL string, own managerconf.OwnDatabase) (string, error) {
+	if own.Name != "" {
+		return db.WithDatabase(hubURL, own.Name)
 	}
-	return ledger.Generation(track), nil
+	if own.URL == "" {
+		return "", errors.New("the built-in manager database address is missing")
+	}
+	return own.URL, nil
 }
 
 func exclusiveHubProgram(ctx context.Context, services serviceFinder, target string) bool {

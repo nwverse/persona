@@ -13,6 +13,7 @@ export interface Manager {
   id: string;
   name: string;
   online: boolean;
+  module_features?: string[];
   default?: boolean;
   /** The assistant the hub runs itself. */
   builtin?: boolean;
@@ -47,6 +48,10 @@ export interface Manager {
   extension_info_access_scoped?: boolean;
   /** The connected assistant advertises the read-only Integrations settings projection. */
   integrations_projection_v1?: boolean;
+  /** The connected assistant advertises the Core Task Kernel read contract (#19908). */
+  tasks_contracts_v1?: boolean;
+  /** The connected assistant advertises the Core Task Kernel write routes (#19908). */
+  tasks_write_routes_v1?: boolean;
 }
 
 export interface ManagerList {
@@ -301,10 +306,15 @@ export function watchRoster() {
   void loadRoster();
 }
 
-export function subscribeRoster(l: () => void) {
-  watchRoster();
+/** Observes roster updates without starting a read. */
+export function onRoster(l: () => void) {
   rosterListeners.add(l);
   return () => void rosterListeners.delete(l);
+}
+
+export function subscribeRoster(l: () => void) {
+  watchRoster();
+  return onRoster(l);
 }
 
 /** The roster, or null until (and unless) the hub has one. */

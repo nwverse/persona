@@ -94,17 +94,62 @@ func (b *revokedPermitBook) lookup(runID collabwire.GroupRunID) (*collabwire.Tur
 	return &cp, true
 }
 
+func (b *revokedPermitBook) load(entries map[collabwire.GroupRunID]*collabwire.TurnPermit, order []collabwire.GroupRunID) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(entries) == 0 {
+		return
+	}
+	b.entries = make(map[collabwire.GroupRunID]*collabwire.TurnPermit, len(entries))
+	b.order = make([]collabwire.GroupRunID, 0, len(entries))
+	seen := make(map[collabwire.GroupRunID]bool, len(entries))
+	for _, runID := range order {
+		permit, ok := entries[runID]
+		if !ok || seen[runID] {
+			continue
+		}
+		seen[runID] = true
+		b.order = append(b.order, runID)
+		if permit == nil {
+			b.entries[runID] = nil
+		} else {
+			cp := *permit
+			b.entries[runID] = &cp
+		}
+	}
+	for runID, permit := range entries {
+		if seen[runID] {
+			continue
+		}
+		b.order = append(b.order, runID)
+		if permit == nil {
+			b.entries[runID] = nil
+		} else {
+			cp := *permit
+			b.entries[runID] = &cp
+		}
+	}
+}
+
+type revokedPermitStore interface {
+	RecordRevokedPermit(ctx context.Context, runID collabwire.GroupRunID, permit *collabwire.TurnPermit) error
+	LoadRevokedPermits(ctx context.Context) (map[collabwire.GroupRunID]*collabwire.TurnPermit, []collabwire.GroupRunID, error)
+}
+
 // Engine coordinates virtual collaboration groups, Run.policy state machines (linear and roundtable), single-turn
 // TurnPermit tokens, owner takeover epochs, and the formal OrgNode / ReportingEdge / OKR graph.
 type Engine struct {
-	mu             sync.RWMutex
-	store          Store
-	clock          func() time.Time
-	seq            atomic.Uint64
-	policies       map[collabwire.RunPolicyMode]PolicyKernel
-	revokedPermits revokedPermitBook
-	listeners      []EventListener
-	messagingSinks []MessagingChangedSink
+	mu               sync.RWMutex
+	store            Store
+	clock            func() time.Time
+	seq              atomic.Uint64
+	policies         map[collabwire.RunPolicyMode]PolicyKernel
+	revokedPermits   revokedPermitBook
+	listeners        []EventListener
+	messagingSinks   []MessagingChangedSink
+	pendingEvents    []collabwire.CollabEvent
+	pendingMessaging []wire.MessagingChanged
+	reviewRunner     ReviewRunner
 }
 
 // NewEngine constructs an Engine backed by store, seeding its ID sequence from any persisted state in store.
@@ -119,6 +164,11 @@ func NewEngine(store Store, opts ...EngineOption) *Engine {
 	}
 	if seed := seedStoreSeq(store); seed > 0 {
 		e.seq.Store(seed)
+	}
+	if rs, ok := store.(revokedPermitStore); ok {
+		if entries, order, err := rs.LoadRevokedPermits(context.Background()); err == nil {
+			e.revokedPermits.load(entries, order)
+		}
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -157,19 +207,50 @@ func (e *Engine) nextID(prefix string) string {
 	return fmt.Sprintf("%s_%06d", prefix, n)
 }
 
+func (e *Engine) lock() func() {
+	e.mu.Lock()
+	return func() {
+		events := e.pendingEvents
+		messaging := e.pendingMessaging
+		e.pendingEvents = nil
+		e.pendingMessaging = nil
+		var listeners []EventListener
+		var sinks []MessagingChangedSink
+		if len(events) > 0 {
+			listeners = slices.Clone(e.listeners)
+		}
+		if len(events) > 0 || len(messaging) > 0 {
+			sinks = slices.Clone(e.messagingSinks)
+		}
+		e.mu.Unlock()
+		for _, ev := range events {
+			for _, fn := range listeners {
+				fn(ev)
+			}
+			if ev.GroupID != "" {
+				changed := wire.MessagingChanged{
+					Source:        collabwire.MessagingSourceID,
+					Conversations: []string{string(ev.GroupID)},
+				}
+				for _, sink := range sinks {
+					sink(changed)
+				}
+			}
+		}
+		for _, changed := range messaging {
+			for _, sink := range sinks {
+				sink(changed)
+			}
+		}
+	}
+}
+
 func (e *Engine) emit(ev collabwire.CollabEvent) {
-	for _, fn := range e.listeners {
-		fn(ev)
-	}
-	if ev.GroupID != "" {
-		changed := wire.MessagingChanged{
-			Source:        collabwire.MessagingSourceID,
-			Conversations: []string{string(ev.GroupID)},
-		}
-		for _, sink := range e.messagingSinks {
-			sink(changed)
-		}
-	}
+	e.pendingEvents = append(e.pendingEvents, ev)
+}
+
+func (e *Engine) emitMessagingChanged(changed wire.MessagingChanged) {
+	e.pendingMessaging = append(e.pendingMessaging, changed)
 }
 
 // RegisterPolicyKernel installs or overrides a PolicyKernel implementation for its mode.
@@ -190,8 +271,7 @@ func (e *Engine) policyKernel(mode collabwire.RunPolicyMode) PolicyKernel {
 
 // CreateGroup initializes a new virtual collaboration group with Epoch=1 and normalized DefaultPolicy.
 func (e *Engine) CreateGroup(ctx context.Context, req collabwire.CreateGroupRequest) (collabwire.Group, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	defer e.lock()()
 
 	name := strings.TrimSpace(req.Name)
 	if name == "" {
@@ -262,8 +342,7 @@ func (e *Engine) ListGroups(ctx context.Context) ([]collabwire.Group, error) {
 
 // SetGroupPinned updates the pinned flag of a collaboration group and notifies Messages tab subscribers.
 func (e *Engine) SetGroupPinned(ctx context.Context, groupID collabwire.GroupID, pinned bool) (collabwire.Group, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	defer e.lock()()
 
 	g, ok, err := e.store.GetGroup(ctx, groupID)
 	if err != nil {
@@ -277,20 +356,16 @@ func (e *Engine) SetGroupPinned(ctx context.Context, groupID collabwire.GroupID,
 	if err := e.store.PutGroup(ctx, g); err != nil {
 		return collabwire.Group{}, err
 	}
-	changed := wire.MessagingChanged{
+	e.emitMessagingChanged(wire.MessagingChanged{
 		Source:        collabwire.MessagingSourceID,
 		Conversations: []string{string(groupID)},
-	}
-	for _, sink := range e.messagingSinks {
-		sink(changed)
-	}
+	})
 	return g, nil
 }
 
 // AddMember registers or updates a human, Persona agent, coding agent, direction leader, or personal agent in a group.
 func (e *Engine) AddMember(ctx context.Context, req collabwire.AddMemberRequest) (collabwire.GroupMember, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	defer e.lock()()
 
 	if req.GroupID == "" || req.ParticipantID == "" || strings.TrimSpace(req.DisplayName) == "" {
 		return collabwire.GroupMember{}, fmt.Errorf("%w: group_id, participant_id, and display_name are required", ErrInvalidInput)
@@ -388,8 +463,7 @@ func (e *Engine) GetRun(ctx context.Context, runID collabwire.GroupRunID) (colla
 //     time), while personal agents lacking safe structured reply/non-impersonating send degrade to owner-confirmed
 //     relay_draft entries.
 func (e *Engine) PostMessage(ctx context.Context, req collabwire.PostMessageRequest) (collabwire.PostMessageResult, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	defer e.lock()()
 
 	g, ok, err := e.store.GetGroup(ctx, req.GroupID)
 	if err != nil {
@@ -617,27 +691,31 @@ func (e *Engine) reconcileLinearMentionLocked(
 			changed = true
 		}
 	}
+	var issuedPermit *collabwire.TurnPermit
 	if run.ActiveTurn == nil && len(run.PendingQueue) > 0 {
 		nextSpeaker := run.PendingQueue[0]
 		run.PendingQueue = slices.Clone(run.PendingQueue[1:])
 		permit := e.issuePermitLocked(g.ID, run.ID, run.Epoch, nextSpeaker, run.CurrentRound, now, run.DeadlineAt)
 		run.ActiveTurn = &permit
+		issuedPermit = &permit
 		changed = true
-		e.emit(collabwire.CollabEvent{
-			Kind:    collabwire.CollabEventKindTurnIssued,
-			GroupID: g.ID,
-			RunID:   run.ID,
-			TurnID:  permit.TurnID,
-			Epoch:   permit.Epoch,
-			Detail:  "issued linear turn to " + string(nextSpeaker),
-			At:      now,
-		})
 	}
 	if changed {
 		run.UpdatedAt = now
 		if err := e.store.PutRun(ctx, *run); err != nil {
 			return collabwire.PostMessageResult{}, err
 		}
+	}
+	if issuedPermit != nil {
+		e.emit(collabwire.CollabEvent{
+			Kind:    collabwire.CollabEventKindTurnIssued,
+			GroupID: g.ID,
+			RunID:   run.ID,
+			TurnID:  issuedPermit.TurnID,
+			Epoch:   issuedPermit.Epoch,
+			Detail:  "issued linear turn to " + string(issuedPermit.SpeakerID),
+			At:      now,
+		})
 	}
 	return collabwire.PostMessageResult{
 		Message:     stored,
@@ -653,8 +731,7 @@ func (e *Engine) reconcileLinearMentionLocked(
 //     advance the run (0 post-takeover advances).
 //   - Linear handoffs enforce max_auto_handoffs, max_ping_pong_per_pair, and max_wall_clock_ms guardrails.
 func (e *Engine) SubmitTurn(ctx context.Context, req collabwire.SubmitTurnRequest) (collabwire.SubmitTurnResult, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	defer e.lock()()
 
 	p := req.Permit
 	if p.GroupID == "" || p.RunID == "" || p.TurnID == "" || p.SpeakerID == "" {
@@ -703,16 +780,15 @@ func (e *Engine) SubmitTurn(ctx context.Context, req collabwire.SubmitTurnReques
 	// Post-takeover / stale-epoch quarantine (#18605 section 2.1): late remote replies land in the collapsed
 	// "returned after takeover" area without advancing the run.
 	if run.StopReason == collabwire.RunStopReasonOwnerTakeover && p.Epoch > 0 && p.Epoch < run.Epoch {
-		if revoked, tracked := e.revokedPermits.lookup(run.ID); tracked {
-			if revoked == nil {
-				return collabwire.SubmitTurnResult{}, ErrStaleTurnPermit
+		revoked, tracked := e.revokedPermits.lookup(run.ID)
+		if !tracked || revoked == nil {
+			return collabwire.SubmitTurnResult{}, ErrStaleTurnPermit
+		}
+		if !collabwire.PermitMatches(*revoked, p) {
+			if revoked.SpeakerID != p.SpeakerID {
+				return collabwire.SubmitTurnResult{}, ErrUnauthorizedSpeaker
 			}
-			if !collabwire.PermitMatches(*revoked, p) {
-				if revoked.SpeakerID != p.SpeakerID {
-					return collabwire.SubmitTurnResult{}, ErrUnauthorizedSpeaker
-				}
-				return collabwire.SubmitTurnResult{}, ErrStaleTurnPermit
-			}
+			return collabwire.SubmitTurnResult{}, ErrStaleTurnPermit
 		}
 		lateMsg := collabwire.GroupMessage{
 			ID:                    collabwire.GroupMessageID(e.nextID("msg")),
@@ -1021,8 +1097,7 @@ func (e *Engine) stopRunWithReasonLocked(ctx context.Context, g *collabwire.Grou
 // StartRoundtable creates a chaired roundtable GroupRun in draft_agenda state (or advances immediately to confirmed ->
 // statements when AutoConfirm is true).
 func (e *Engine) StartRoundtable(ctx context.Context, req collabwire.StartRoundtableRequest) (collabwire.GroupRun, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	defer e.lock()()
 
 	g, ok, err := e.store.GetGroup(ctx, req.GroupID)
 	if err != nil {
@@ -1110,8 +1185,7 @@ func (e *Engine) StartRoundtable(ctx context.Context, req collabwire.StartRoundt
 // ConfirmRoundtableAgenda transitions a roundtable run from draft_agenda -> confirmed -> statements and issues Round 1's
 // first single-turn TurnPermit.
 func (e *Engine) ConfirmRoundtableAgenda(ctx context.Context, groupID collabwire.GroupID, runID collabwire.GroupRunID, actorID collabwire.ParticipantID, agenda []string) (collabwire.GroupRun, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	defer e.lock()()
 
 	g, ok, err := e.store.GetGroup(ctx, groupID)
 	if err != nil {
@@ -1173,16 +1247,6 @@ func (e *Engine) confirmRoundtableLocked(ctx context.Context, g *collabwire.Grou
 	if len(order) == 0 {
 		return fmt.Errorf("%w: roundtable requires at least one eligible non-observer speaker", ErrInvalidPolicy)
 	}
-	run.RoundtablePhase = collabwire.RoundtablePhaseConfirmed
-	e.emit(collabwire.CollabEvent{
-		Kind:    collabwire.CollabEventKindPhaseChanged,
-		GroupID: g.ID,
-		RunID:   run.ID,
-		Epoch:   run.Epoch,
-		Detail:  string(collabwire.RoundtablePhaseConfirmed),
-		At:      now,
-	})
-
 	run.Status = collabwire.GroupRunStatusRunning
 	run.RoundtablePhase = collabwire.RoundtablePhaseStatements
 	run.CurrentRound = 1
@@ -1199,6 +1263,14 @@ func (e *Engine) confirmRoundtableLocked(ctx context.Context, g *collabwire.Grou
 	if err := e.store.PutGroup(ctx, *g); err != nil {
 		return err
 	}
+	e.emit(collabwire.CollabEvent{
+		Kind:    collabwire.CollabEventKindPhaseChanged,
+		GroupID: g.ID,
+		RunID:   run.ID,
+		Epoch:   run.Epoch,
+		Detail:  string(collabwire.RoundtablePhaseConfirmed),
+		At:      now,
+	})
 	e.emit(collabwire.CollabEvent{
 		Kind:    collabwire.CollabEventKindPhaseChanged,
 		GroupID: g.ID,
@@ -1272,8 +1344,7 @@ func (e *Engine) advanceRoundtableAfterStatementLocked(ctx context.Context, g *c
 //   - Stops boundedly on convergence, max_rounds, two consecutive rounds with no new evidence, or timeout, distinguishing
 //     recommendation (closed) from waiting_decision (owner-reserved decision boundary).
 func (e *Engine) ChairEvaluate(ctx context.Context, req collabwire.ChairDecisionRequest) (collabwire.GroupRun, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	defer e.lock()()
 
 	g, ok, err := e.store.GetGroup(ctx, req.GroupID)
 	if err != nil {
@@ -1319,16 +1390,6 @@ func (e *Engine) ChairEvaluate(ctx context.Context, req collabwire.ChairDecision
 		return run, fmt.Errorf("%w: %s", ErrGuardrailTripped, collabwire.RunStopReasonTimeoutGuardrail)
 	}
 
-	run.RoundtablePhase = collabwire.RoundtablePhaseChairEval
-	e.emit(collabwire.CollabEvent{
-		Kind:    collabwire.CollabEventKindPhaseChanged,
-		GroupID: g.ID,
-		RunID:   run.ID,
-		Epoch:   run.Epoch,
-		Detail:  string(collabwire.RoundtablePhaseChairEval),
-		At:      now,
-	})
-
 	runMsgs, err := e.listRunMessagesLocked(ctx, g.ID, run.ID)
 	if err != nil {
 		return collabwire.GroupRun{}, err
@@ -1341,6 +1402,32 @@ func (e *Engine) ChairEvaluate(ctx context.Context, req collabwire.ChairDecision
 	}
 	minorityObjections := collectMinorityObjections(runMsgs)
 
+	shouldForceStop := false
+	var forcedReason collabwire.RunStopReason
+	if !req.Converged {
+		if run.Policy.MaxRounds > 0 && run.CurrentRound >= run.Policy.MaxRounds {
+			shouldForceStop = true
+			forcedReason = collabwire.RunStopReasonMaxRoundsReached
+		} else if run.Policy.MaxNoEvidenceRounds > 0 && run.ConsecutiveNoEvidenceRounds >= run.Policy.MaxNoEvidenceRounds {
+			shouldForceStop = true
+			forcedReason = collabwire.RunStopReasonNoNewEvidence
+		}
+	}
+
+	var nextOrder []collabwire.ParticipantID
+	if !req.Converged && !shouldForceStop {
+		members, err := e.store.ListMembers(ctx, g.ID)
+		if err != nil {
+			return collabwire.GroupRun{}, err
+		}
+		kernel := e.policies[collabwire.RunPolicyModeRoundtable]
+		nextOrder = kernel.Schedule(run, members, req.NextSpeakerOrder)
+		if len(nextOrder) == 0 {
+			return collabwire.GroupRun{}, fmt.Errorf("%w: no eligible speakers for next round", ErrInvalidPolicy)
+		}
+	}
+
+	var chairMsgID collabwire.GroupMessageID
 	if strings.TrimSpace(req.Summary) != "" {
 		chairMsg := collabwire.GroupMessage{
 			ID:         collabwire.GroupMessageID(e.nextID("msg")),
@@ -1356,42 +1443,14 @@ func (e *Engine) ChairEvaluate(ctx context.Context, req collabwire.ChairDecision
 			Text:       strings.TrimSpace(req.Summary),
 			CreatedAt:  now,
 		}
-		if _, _, err := e.store.AppendMessage(ctx, chairMsg); err != nil {
+		storedChairMsg, _, err := e.store.AppendMessage(ctx, chairMsg)
+		if err != nil {
 			return collabwire.GroupRun{}, err
 		}
-		e.emit(collabwire.CollabEvent{
-			Kind:      collabwire.CollabEventKindMessageAppended,
-			GroupID:   g.ID,
-			RunID:     run.ID,
-			MessageID: chairMsg.ID,
-			Epoch:     run.Epoch,
-			At:        now,
-		})
-	}
-
-	shouldForceStop := false
-	var forcedReason collabwire.RunStopReason
-	if !req.Converged {
-		if run.Policy.MaxRounds > 0 && run.CurrentRound >= run.Policy.MaxRounds {
-			shouldForceStop = true
-			forcedReason = collabwire.RunStopReasonMaxRoundsReached
-		} else if run.Policy.MaxNoEvidenceRounds > 0 && run.ConsecutiveNoEvidenceRounds >= run.Policy.MaxNoEvidenceRounds {
-			shouldForceStop = true
-			forcedReason = collabwire.RunStopReasonNoNewEvidence
-		}
+		chairMsgID = storedChairMsg.ID
 	}
 
 	if req.Converged || shouldForceStop {
-		run.RoundtablePhase = collabwire.RoundtablePhaseSynthesize
-		e.emit(collabwire.CollabEvent{
-			Kind:    collabwire.CollabEventKindPhaseChanged,
-			GroupID: g.ID,
-			RunID:   run.ID,
-			Epoch:   run.Epoch,
-			Detail:  string(collabwire.RoundtablePhaseSynthesize),
-			At:      now,
-		})
-
 		summaryText := strings.TrimSpace(req.Summary)
 		if summaryText == "" {
 			summaryText = fmt.Sprintf("Roundtable concluded at round %d.", run.CurrentRound)
@@ -1433,6 +1492,32 @@ func (e *Engine) ChairEvaluate(ctx context.Context, req collabwire.ChairDecision
 			return collabwire.GroupRun{}, err
 		}
 		e.emit(collabwire.CollabEvent{
+			Kind:    collabwire.CollabEventKindPhaseChanged,
+			GroupID: g.ID,
+			RunID:   run.ID,
+			Epoch:   run.Epoch,
+			Detail:  string(collabwire.RoundtablePhaseChairEval),
+			At:      now,
+		})
+		if chairMsgID != "" {
+			e.emit(collabwire.CollabEvent{
+				Kind:      collabwire.CollabEventKindMessageAppended,
+				GroupID:   g.ID,
+				RunID:     run.ID,
+				MessageID: chairMsgID,
+				Epoch:     run.Epoch,
+				At:        now,
+			})
+		}
+		e.emit(collabwire.CollabEvent{
+			Kind:    collabwire.CollabEventKindPhaseChanged,
+			GroupID: g.ID,
+			RunID:   run.ID,
+			Epoch:   run.Epoch,
+			Detail:  string(collabwire.RoundtablePhaseSynthesize),
+			At:      now,
+		})
+		e.emit(collabwire.CollabEvent{
 			Kind:    collabwire.CollabEventKindRunStopped,
 			GroupID: g.ID,
 			RunID:   run.ID,
@@ -1444,26 +1529,6 @@ func (e *Engine) ChairEvaluate(ctx context.Context, req collabwire.ChairDecision
 	}
 
 	// Advance to next_round -> statements with divergence-driven speaker ordering.
-	members, err := e.store.ListMembers(ctx, g.ID)
-	if err != nil {
-		return collabwire.GroupRun{}, err
-	}
-	kernel := e.policies[collabwire.RunPolicyModeRoundtable]
-	nextOrder := kernel.Schedule(run, members, req.NextSpeakerOrder)
-	if len(nextOrder) == 0 {
-		return collabwire.GroupRun{}, fmt.Errorf("%w: no eligible speakers for next round", ErrInvalidPolicy)
-	}
-
-	run.RoundtablePhase = collabwire.RoundtablePhaseNextRound
-	e.emit(collabwire.CollabEvent{
-		Kind:    collabwire.CollabEventKindPhaseChanged,
-		GroupID: g.ID,
-		RunID:   run.ID,
-		Epoch:   run.Epoch,
-		Detail:  string(collabwire.RoundtablePhaseNextRound),
-		At:      now,
-	})
-
 	run.CurrentRound++
 	run.RoundtablePhase = collabwire.RoundtablePhaseStatements
 	first := nextOrder[0]
@@ -1478,6 +1543,32 @@ func (e *Engine) ChairEvaluate(ctx context.Context, req collabwire.ChairDecision
 	if err := e.store.PutGroup(ctx, g); err != nil {
 		return collabwire.GroupRun{}, err
 	}
+	e.emit(collabwire.CollabEvent{
+		Kind:    collabwire.CollabEventKindPhaseChanged,
+		GroupID: g.ID,
+		RunID:   run.ID,
+		Epoch:   run.Epoch,
+		Detail:  string(collabwire.RoundtablePhaseChairEval),
+		At:      now,
+	})
+	if chairMsgID != "" {
+		e.emit(collabwire.CollabEvent{
+			Kind:      collabwire.CollabEventKindMessageAppended,
+			GroupID:   g.ID,
+			RunID:     run.ID,
+			MessageID: chairMsgID,
+			Epoch:     run.Epoch,
+			At:        now,
+		})
+	}
+	e.emit(collabwire.CollabEvent{
+		Kind:    collabwire.CollabEventKindPhaseChanged,
+		GroupID: g.ID,
+		RunID:   run.ID,
+		Epoch:   run.Epoch,
+		Detail:  string(collabwire.RoundtablePhaseNextRound),
+		At:      now,
+	})
 	e.emit(collabwire.CollabEvent{
 		Kind:    collabwire.CollabEventKindPhaseChanged,
 		GroupID: g.ID,
@@ -1501,8 +1592,7 @@ func (e *Engine) ChairEvaluate(ctx context.Context, req collabwire.ChairDecision
 // Takeover immediately increments the group's epoch, revokes any active TurnPermit and queued handoffs, and pauses the
 // active run (#18605 section 2.1). Subsequent late replies from the old epoch are quarantined without advancing state.
 func (e *Engine) Takeover(ctx context.Context, groupID collabwire.GroupID, actorID collabwire.ParticipantID, reason string) (collabwire.Group, *collabwire.GroupRun, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	defer e.lock()()
 
 	g, ok, err := e.store.GetGroup(ctx, groupID)
 	if err != nil {
@@ -1521,10 +1611,24 @@ func (e *Engine) Takeover(ctx context.Context, groupID collabwire.GroupID, actor
 
 	now := e.now()
 	g.Epoch++
-	var pausedRun *collabwire.GroupRun
+	var (
+		pausedRun     *collabwire.GroupRun
+		revokedRunID  collabwire.GroupRunID
+		revokedPermit *collabwire.TurnPermit
+		hasRevokedRun bool
+	)
 	if g.ActiveRunID != "" {
-		if r, found, err := e.store.GetRun(ctx, g.ActiveRunID); err == nil && found {
-			e.revokedPermits.record(r.ID, r.ActiveTurn)
+		r, found, err := e.store.GetRun(ctx, g.ActiveRunID)
+		if err != nil {
+			return collabwire.Group{}, nil, err
+		}
+		if found {
+			if r.ActiveTurn != nil {
+				cp := *r.ActiveTurn
+				revokedPermit = &cp
+			}
+			revokedRunID = r.ID
+			hasRevokedRun = true
 			r.Epoch = g.Epoch
 			r.ActiveTurn = nil
 			r.PendingQueue = nil
@@ -1537,6 +1641,14 @@ func (e *Engine) Takeover(ctx context.Context, groupID collabwire.GroupID, actor
 			pausedRun = &r
 		}
 		g.ActiveRunID = ""
+	}
+	if hasRevokedRun {
+		if rs, ok := e.store.(revokedPermitStore); ok {
+			if err := rs.RecordRevokedPermit(ctx, revokedRunID, revokedPermit); err != nil {
+				return collabwire.Group{}, nil, err
+			}
+		}
+		e.revokedPermits.record(revokedRunID, revokedPermit)
 	}
 	g.UpdatedAt = now
 	if err := e.store.PutGroup(ctx, g); err != nil {
@@ -1582,8 +1694,7 @@ func (e *Engine) Takeover(ctx context.Context, groupID collabwire.GroupID, actor
 // EditMessage updates a message's text. Substantive text edits increment Revision and snapshot the prior text into
 // EditHistory so reactions pinned to earlier revisions never migrate silently across edits (#18605 section 2.2).
 func (e *Engine) EditMessage(ctx context.Context, req collabwire.EditMessageRequest) (collabwire.GroupMessage, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	defer e.lock()()
 
 	m, ok, err := e.store.GetMessage(ctx, req.GroupID, req.MessageID)
 	if err != nil {
@@ -1623,8 +1734,7 @@ func (e *Engine) EditMessage(ctx context.Context, req collabwire.EditMessageRequ
 
 // ToggleReaction adds or removes a revision-pinned reaction on m.Revision without waking any agent or issuing a turn.
 func (e *Engine) ToggleReaction(ctx context.Context, req collabwire.ToggleReactionRequest) (collabwire.GroupMessage, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	defer e.lock()()
 
 	if strings.TrimSpace(req.Key) == "" {
 		return collabwire.GroupMessage{}, fmt.Errorf("%w: reaction key is required", ErrInvalidInput)
@@ -1675,8 +1785,7 @@ func (e *Engine) ToggleReaction(ctx context.Context, req collabwire.ToggleReacti
 // AddAnnotation attaches a revision-anchored inline annotation (comment, critique, evidence, objection) to a message
 // without waking agents in linear mode.
 func (e *Engine) AddAnnotation(ctx context.Context, req collabwire.AddAnnotationRequest) (collabwire.GroupMessage, error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	defer e.lock()()
 
 	if strings.TrimSpace(req.Text) == "" || !req.Kind.Valid() {
 		return collabwire.GroupMessage{}, fmt.Errorf("%w: valid annotation kind and text are required", ErrInvalidInput)

@@ -12,6 +12,7 @@ const (
 	MethodTerminalUnwatch = "terminal.unwatch"
 	MethodPing            = "ping"
 	MethodSessionsList    = "sessions.list"
+	MethodSessionsExists  = "sessions.exists"
 	MethodSessionWatch    = "session.watch"
 )
 
@@ -22,6 +23,8 @@ var (
 	PingMethod = buswire.Method[buswire.None, buswire.None]{Name: MethodPing}
 	// SessionsListMethod asks the node for all its sessions with an empty request.
 	SessionsListMethod = buswire.Method[buswire.None, SessionsListReply]{Name: MethodSessionsList}
+	// SessionsExistsMethod asks whether one session id or alias is in the node's fresh visible inventory.
+	SessionsExistsMethod = buswire.Method[SessionsExistsParams, SessionsExistsReply]{Name: MethodSessionsExists}
 	// SessionWatchMethod asks the node to stream a session's items after a sequence number.
 	SessionWatchMethod = buswire.Method[SessionWatchParams, buswire.None]{Name: MethodSessionWatch}
 )
@@ -29,6 +32,17 @@ var (
 // SessionsListReply is a node's answer to sessions.list. Fields a newer node adds are ignored.
 type SessionsListReply struct {
 	Sessions []proto.Session `json:"sessions"`
+}
+
+// SessionsExistsParams names the session id or alias to find in the node's current visible inventory.
+type SessionsExistsParams struct {
+	SessionID wireids.SessionID `json:"session_id"`
+}
+
+// SessionsExistsReply reports an authoritative match from a fresh node-built inventory.
+// The RPC returns an error instead of Exists=false when that inventory is unavailable or stale.
+type SessionsExistsReply struct {
+	Exists bool `json:"exists"`
 }
 
 // SessionWatchParams names the session to watch and the highest item sequence already seen (0 for all).

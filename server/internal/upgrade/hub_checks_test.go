@@ -12,9 +12,99 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/upgrade"
 )
+
+func TestCandidatePreflightChecksProjectedMilestones(t *testing.T) {
+	const snapshot = `"build":10,"protocol":1,"database_generations":{"hub":2,"manager":1}`
+	const ledgers = `,"database_ledgers":{
+		"hub":{"generation":1,"latest_migration":419,"unified_versions":[419]},
+		"manager":{"generation":1,"latest_migration":419,"unified_versions":[419]}}`
+	compatibility := func(track db.MigrationTrack) db.CompatibilityPolicy {
+		p := db.CurrentCompatibility(track)
+		if track == db.HubMigrationTrack() {
+			p.Read, p.Write = db.GenerationRange{Min: 2, Max: 2}, db.GenerationRange{Min: 2, Max: 2}
+			p.RequiredMigrations = []string{"0428_manager_moved.sql"}
+		} else {
+			p.RequiredMigrations = []string{"0045_manager_settings.sql"}
+		}
+		return p
+	}
+	for _, tc := range []struct {
+		name, facts string
+		want        []proto.HubUpgradeAffected
+	}{
+		{"missing on both tracks", ledgers, []proto.HubUpgradeAffected{
+			proto.HubUpgradeAffectedHubDatabase, proto.HubUpgradeAffectedManagerDatabase,
+		}},
+		{"Hub milestone present", strings.Replace(ledgers, `"hub":{"generation":1,`, `"hub":{"generation":1,"migrations":["0428_manager_moved.sql"],`, 1),
+			[]proto.HubUpgradeAffected{proto.HubUpgradeAffectedManagerDatabase}},
+		{"legacy generation-only caller", "", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := `{"format":1,"policy":{"format":1},"snapshot":{` + snapshot + tc.facts + `}}`
+			var out bytes.Buffer
+			err := upgrade.ServeHubPreflightWithRegistry(t.Context(), strings.NewReader(request), &out, 10, upgrade.Registry{}, compatibility)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var reply struct {
+				Checks []proto.HubUpgradeCheck `json:"checks"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &reply); err != nil || len(reply.Checks) != len(tc.want) {
+				t.Fatalf("reply %s, want blocking checks for %v: %v", &out, tc.want, err)
+			}
+			for i, check := range reply.Checks {
+				if check.Code != proto.HubUpgradeCodeDatabaseIncompatible || check.Severity != proto.HubUpgradeSeverityBlocking ||
+					len(check.Affected) != 1 || check.Affected[0] != tc.want[i] {
+					t.Errorf("check %+v, want database incompatibility for %s", check, tc.want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestCandidatePreflightNegotiatesLegacyLedgerRequest(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell candidate fixture")
+	}
+	policy := hubPolicy(t, `{"format":1}`)
+	snapshot := policy.NewSnapshot(10, 1)
+	snapshot.RequireDatabaseStartup(db.HubMigrationTrack(), 2,
+		db.MigrationCompatibilitySnapshot{Generation: 1, LatestMigration: 419})
+	for _, tc := range []struct {
+		name, ledgerExit string
+		accepted         bool
+	}{
+		{"old CLI", "2", true},
+		{"ledger evaluation failed", "1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := filepath.Join(t.TempDir(), "candidate")
+			script := `#!/bin/sh
+if [ "$#" -eq 3 ] && [ "$3" = "--database-ledger" ]; then
+	exit ` + tc.ledgerExit + `
+fi
+read -r request || :
+case "$request" in
+	*'"database_ledgers"'*) exit 1 ;;
+	*'"database_generations":{"hub":2}'*) ;;
+	*) exit 1 ;;
+esac
+printf '%s\n' '{"format":1,"checks":[],"checked_database_writes":true}'
+`
+			if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			_, err := upgrade.RunHubPreflight(t.Context(), bin, policy, snapshot)
+			if (err == nil) != tc.accepted {
+				t.Fatalf("candidate accepted=%t, want %t: %v", err == nil, tc.accepted, err)
+			}
+		})
+	}
+}
 
 func hubPolicy(t *testing.T, declaration string) upgrade.HubPolicy {
 	t.Helper()
@@ -29,14 +119,13 @@ func TestReferenceHubChecksAreOptIn(t *testing.T) {
 	policy := hubPolicy(t, "{}")
 	snapshot := policy.NewSnapshot(202612011300, 1)
 	snapshot.AddClient(1, 1, 500, true, true)
-	ctx := t.Context()
 	if policy.ReadsClients() || policy.ReadsExtensions() || policy.ReadsHubConfig() {
 		t.Fatal("empty declaration requested an inventory")
 	}
-	if checks, err := policy.Evaluate(ctx, snapshot); len(checks) != 0 || err != nil {
-		t.Fatalf("ordinary candidate: %v, %v", checks, err)
+	if checks := policy.Evaluate(snapshot); len(checks) != 0 {
+		t.Fatalf("ordinary candidate: %v", checks)
 	}
-	if n := testing.AllocsPerRun(100, func() { _, _ = policy.Evaluate(ctx, snapshot) }); n != 0 {
+	if n := testing.AllocsPerRun(100, func() { _ = policy.Evaluate(snapshot) }); n != 0 {
 		t.Fatalf("empty declaration used %g allocations", n)
 	}
 }
@@ -113,9 +202,9 @@ type expectedCheck struct {
 
 func assertHubChecks(t *testing.T, policy upgrade.HubPolicy, snapshot upgrade.HubSnapshot, want ...expectedCheck) {
 	t.Helper()
-	checks, err := policy.Evaluate(t.Context(), snapshot)
-	if len(checks) != len(want) || err != nil {
-		t.Fatalf("findings = %+v, error = %v", checks, err)
+	checks := policy.Evaluate(snapshot)
+	if len(checks) != len(want) {
+		t.Fatalf("findings = %+v", checks)
 	}
 	for i, check := range checks {
 		if check.Code != want[i].code || check.Severity != want[i].severity || len(check.Affected) != 1 ||
@@ -169,6 +258,52 @@ printf '%s' '{"format":1,"checks":[]}'`, true, false},
 			if (err == nil) != tc.ok || errors.Is(err, context.DeadlineExceeded) != tc.timeout ||
 				err != nil && strings.Contains(err.Error(), "fixture-private-output") {
 				t.Fatalf("candidate verdict: %v", err)
+			}
+		})
+	}
+}
+
+func TestCandidatePreflightChecksActiveDatabaseWrites(t *testing.T) {
+	const payload = `{"format":1,"policy":{"format":1},"snapshot":{"build":10,"protocol":1,
+		"database_generations":{"hub":1,"manager":2}}}`
+	var out bytes.Buffer
+	if err := upgrade.ServeHubPreflight(t.Context(), strings.NewReader(payload), &out, 10); err != nil {
+		t.Fatal(err)
+	}
+	var response struct {
+		Checked bool                    `json:"checked_database_writes"`
+		Checks  []proto.HubUpgradeCheck `json:"checks"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if !response.Checked || len(response.Checks) != 1 ||
+		response.Checks[0].Code != proto.HubUpgradeCodeDatabaseIncompatible ||
+		response.Checks[0].Severity != proto.HubUpgradeSeverityBlocking ||
+		len(response.Checks[0].Affected) != 1 || response.Checks[0].Affected[0] != proto.HubUpgradeAffectedManagerDatabase {
+		t.Fatalf("wrong generation verdict: %s", &out)
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	policy := hubPolicy(t, `{"format":1}`)
+	snapshot := policy.NewSnapshot(10, 1)
+	snapshot.RequireDatabaseStartup(db.HubMigrationTrack(), 1, db.MigrationCompatibilitySnapshot{Generation: 1})
+	snapshot.RequireDatabaseStartup(db.ManagerMigrationTrack(), 2, db.MigrationCompatibilitySnapshot{Generation: 2})
+	for _, tc := range []struct {
+		name, reply string
+		accepted    bool
+	}{
+		{"old protocol reply", `{"format":1,"checks":[]}`, false},
+		{"write compatibility verified", `{"format":1,"checks":[],"checked_database_writes":true}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := filepath.Join(t.TempDir(), "candidate")
+			if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf '%s' '"+tc.reply+"'\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := upgrade.RunHubPreflight(t.Context(), bin, policy, snapshot); (err == nil) != tc.accepted {
+				t.Fatalf("candidate accepted=%t, error=%v", err == nil, err)
 			}
 		})
 	}

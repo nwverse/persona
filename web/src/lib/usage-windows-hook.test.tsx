@@ -21,7 +21,7 @@ vi.mock("./api", async (original) => ({
 
 import { refreshUsageWindows } from "./usage-refresh";
 import { usageCanRefresh, useHiddenUsageProviders, useUsageWindows, useUsageWindowsReady } from "./usage-windows";
-import { ApiError } from "./api";
+import { ApiError, setPairedToken, setToken } from "./api";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -201,5 +201,66 @@ describe("useUsageWindows", () => {
     visibility = "hidden";
     backToFront();
     expect(calls).toHaveLength(1);
+  });
+
+  it("clears usage state on sign-out and ignores stale poll responses from the previous credential", async () => {
+    try {
+      act(() => setToken("session-a"));
+      backToFront();
+      await settle(() => calls[calls.length - 1].resolve({ accounts: [account("A")], hidden_providers: ["claude"], can_refresh: true }));
+      expect(host.textContent).toBe("A");
+      expect(host.querySelector("p")?.getAttribute("data-hidden")).toBe("claude");
+      expect(host.querySelector("p")?.getAttribute("data-ready")).toBe("true");
+      expect(usageCanRefresh()).toBe(true);
+
+      backToFront();
+      const staleCall = calls[calls.length - 1];
+      const countBeforeSignOut = calls.length;
+      act(() => setToken(""));
+
+      expect(host.textContent).toBe("");
+      expect(host.querySelector("p")?.getAttribute("data-hidden")).toBe("");
+      expect(host.querySelector("p")?.getAttribute("data-ready")).toBe("false");
+      expect(usageCanRefresh()).toBe(false);
+      expect(calls).toHaveLength(countBeforeSignOut);
+
+      await settle(() => staleCall.resolve({ accounts: [account("stale-A")], hidden_providers: ["codex"], can_refresh: true }));
+      expect(host.textContent).toBe("");
+      expect(host.querySelector("p")?.getAttribute("data-hidden")).toBe("");
+      expect(host.querySelector("p")?.getAttribute("data-ready")).toBe("false");
+      expect(usageCanRefresh()).toBe(false);
+    } finally {
+      act(() => setToken(""));
+    }
+  });
+
+  it("clears previous account state, re-fetches, and ignores stale polls when credentials switch", async () => {
+    try {
+      act(() => setPairedToken("session-1"));
+      await settle(() => calls[calls.length - 1].resolve({ accounts: [account("acct-1")], hidden_providers: ["claude"], can_refresh: true }));
+      expect(host.textContent).toBe("acct-1");
+
+      backToFront();
+      const staleAcct1Poll = calls[calls.length - 1];
+      const beforeSwitch = calls.length;
+
+      act(() => setPairedToken("session-2"));
+      expect(host.textContent).toBe("");
+      expect(host.querySelector("p")?.getAttribute("data-ready")).toBe("false");
+      expect(calls).toHaveLength(beforeSwitch + 1);
+
+      const acct2Poll = calls[calls.length - 1];
+      await settle(() => acct2Poll.resolve({ accounts: [account("acct-2")], hidden_providers: ["codex"], can_refresh: false }));
+      expect(host.textContent).toBe("acct-2");
+      expect(host.querySelector("p")?.getAttribute("data-hidden")).toBe("codex");
+      expect(usageCanRefresh()).toBe(false);
+
+      await settle(() => staleAcct1Poll.resolve({ accounts: [account("acct-1-stale")], hidden_providers: ["claude"], can_refresh: true }));
+      expect(host.textContent).toBe("acct-2");
+      expect(host.querySelector("p")?.getAttribute("data-hidden")).toBe("codex");
+      expect(usageCanRefresh()).toBe(false);
+    } finally {
+      act(() => setToken(""));
+    }
   });
 });

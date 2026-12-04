@@ -97,4 +97,24 @@ class HubNoticeTest {
         val dismissedNotice = HubNotice.of(availableStatus, HubCompat.Ok, dismissed = setOf("build:110"))
         assertNull(dismissedNotice)
     }
+
+    @Test
+    fun developmentWorkingStatesResolveToLocalizedCoreTextKeys() {
+        val base = HubUpdateStatus(version = "1.50.0", build = 50, canUpdate = true)
+        val expected = mapOf(
+            "resolving" to CoreText.Key.HubChecking,
+            "building" to CoreText.Key.HubBuilding,
+            "backing_up" to CoreText.Key.HubBackingUp,
+            "applying_backup" to CoreText.Key.HubApplyingBackup,
+            "installing" to CoreText.Key.HubRestarting,
+        )
+        for ((state, key) in expected) {
+            val notice = HubNotice.of(base.copy(state = state))
+            assertEquals(
+                "Expected localized CoreText.Key for state=$state",
+                HubNotice.Updating(CoreText.of(key)),
+                notice,
+            )
+        }
+    }
 }

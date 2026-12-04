@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -312,9 +313,10 @@ func (n *Node) runtimeAssistantChat(h *runtimeConn, session string) bool {
 }
 
 type assistantPrepareState struct {
-	connectors []string
-	workGuide  bool
-	clis       map[string]string // command name → connector id
+	connectors        []string
+	workGuide         bool
+	workGuideFeatures nodeproto.WorkGuideFeatures
+	clis              map[string]string // command name → connector id
 	// trackKind is the kind of the directory's track as the manager last said it (assistant.prepare track_kind):
 	// its processes' PERSONA_TRACK_KIND; "" from a manager that does not say it.
 	trackKind string
@@ -359,7 +361,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 			// worker can never spoof another pane or Codex thread via request parameters. Non-A2A agent
 			// callerTools (task_plan, todo_decisions, …) stay unrouted here so they hit the assistant
 			// refusal below (#12096) instead of borrowing a forged pane.
-			if assistantwire.IsA2ATool(req.Name) || req.Name == "secret_store" || isOnePasswordReadTool(req.Name) || strings.HasPrefix(req.Name, "resource_") {
+			if assistantwire.IsA2ATool(req.Name) || req.Name == assistantwire.ExpandEventTool || req.Name == "secret_store" || isOnePasswordReadTool(req.Name) || strings.HasPrefix(req.Name, "resource_") {
 				session, assistant = n.a2aCaller(ctx, c, req, "")
 				if session == "" {
 					return proto.ErrorResult(proto.ToolErrorUnavailable, verifiedSessionRequiredMsg(req.Name), 0)
@@ -367,7 +369,7 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 			}
 		} else {
 			session = n.cliAgentCaller(req)
-			if assistantwire.IsA2ATool(req.Name) || req.Name == "secret_store" || isOnePasswordReadTool(req.Name) || strings.HasPrefix(req.Name, "resource_") {
+			if assistantwire.IsA2ATool(req.Name) || req.Name == assistantwire.ExpandEventTool || req.Name == "secret_store" || isOnePasswordReadTool(req.Name) || strings.HasPrefix(req.Name, "resource_") {
 				claimed := req.SessionID
 				if claimed == "" && req.CodexThreadID != "" {
 					claimed = session
@@ -397,6 +399,9 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 			}
 			params := map[string]any{"name": req.Name, "args": req.Args, "session_id": mcpSID,
 				"assistant": assistant, "guest": guestTools != nil}
+			if req.Name == assistantwire.ExpandEventTool {
+				params["verified_event_caller"] = true
+			}
 			n.putMCPCallerCwd(c, params, session)
 			n.putSourcePermission(c, params, session, req.Name, req.Args)
 			if origin := n.assistantOrigin(session); origin != "" {
@@ -419,6 +424,9 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 		return proto.ErrorResult(proto.ToolErrorUnavailable, "这个命令只能在助手的对话里用：这个进程不是 Persona 为助手起的", 0)
 	}
 	session := boundAsst
+	if n.guestOf(session) != nil {
+		return toolVisibilityDenied()
+	}
 	n.mu.Lock()
 	cwd := ""
 	p := n.procs[session]
@@ -466,7 +474,7 @@ func (n *Node) a2aCaller(ctx context.Context, c net.Conn, req sockRequest, claim
 		p := n.procs[id]
 		round := p != nil && p.toolSet == roundToolSet
 		n.mu.Unlock()
-		if round {
+		if round && req.Name != assistantwire.ExpandEventTool {
 			return "", false
 		}
 		return id, true
@@ -888,7 +896,7 @@ func (n *Node) skillSelection(cwd string) assistantskills.Selection {
 		// Only Persona's own installation stamp can carry the guide across it.
 		state.workGuide = assistantskills.WorkGuideInstalled(filepath.Join(cwd, ".claude", "skills"))
 	}
-	return assistantskills.Selection{Connectors: slices.Clone(state.connectors), WorkGuide: state.workGuide}
+	return assistantskills.Selection{Connectors: slices.Clone(state.connectors), WorkGuide: state.workGuide, WorkGuideFeatures: state.workGuideFeatures}
 }
 
 // syncRuntimeSkillDir refreshes one runtime's native skills when an Assistant starts.

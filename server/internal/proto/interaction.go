@@ -126,8 +126,12 @@ type GatedCommandSummary struct {
 type Interaction struct {
 	// CanQueueAnswer is advertised by a node that can defer a terminal question without typing.
 	CanQueueAnswer bool `json:"can_queue_answer,omitempty"`
-	// AnswerDelivery is set by the manager while an accepted answer is queued or its delivery is unconfirmed.
-	AnswerDelivery string `json:"answer_delivery,omitempty"`
+	// CanAnswerWorking advertises native question or protocol in-turn delivery.
+	CanAnswerWorking bool `json:"can_answer_working,omitempty"`
+	// AnswerState owns the delivery phase and its accepted-at timestamp. Its wire adapter preserves the legacy fields.
+	AnswerState        AnswerDelivery `json:"-"`
+	AnswerWaitReason   string         `json:"answer_wait_reason,omitempty"`
+	CanInterruptAnswer bool           `json:"can_interrupt_answer,omitempty"`
 	// Manager is the manager it belongs to (docs/assistant/managers.md, "Ownership"); the hub stamps it on what it sends the apps.
 	Manager string `json:"manager,omitempty"`
 	// Private: a Just me turn raised it (docs/assistant/meeting-minutes.md "Just me"): its push and the Fleet Live
@@ -207,6 +211,8 @@ type Interaction struct {
 	// honors it only for a permission in one of its assistant conversations with complete input and ExecutionCwd;
 	// a later Allow creates a one-time grant for the exact original call rather than executing it in another process.
 	Detachable bool `json:"detachable,omitempty"`
+	// ContinueApprovalID restricts a fresh command request to the exact one-time grant of this original card.
+	ContinueApprovalID ApprovalID `json:"continue_approval_id,omitempty"`
 	// WriteOperation is the node command gate's classification for display routing:
 	// true only for a known write, never for a GET/HEAD or an unknown command. It
 	// does not authorize execution; the ordinary approval path remains the gate.
@@ -375,6 +381,12 @@ func PlanAfterMode(mode string) string {
 	return mode
 }
 
+// ReasonDetachedApproved marks an original replay with a separately claimable continuation.
+const ReasonDetachedApproved = "detached_approved"
+
+// ApprovalID identifies an approval card for detached grant continuation.
+type ApprovalID string
+
 type Resolution struct {
 	// ModeActor is manager-authenticated display provenance for a plan mode change; callers cannot set it.
 	ModeActor *ModeActor `json:"mode_actor,omitempty"`
@@ -392,6 +404,10 @@ type Resolution struct {
 	// EditedText is the replacement body text on a plain Allow of an editable_text card, and nothing else in the
 	// answer: no route, target, recipients, tool or other arguments can be changed from the card.
 	EditedText string `json:"edited_text,omitempty"`
+	// EditedFrom carries the card's original editable_text when a detached one-shot continuation grant is consumed by
+	// an already-substituted retry input, so the node can preserve audit metadata without double-applying the edit.
+	// Only the manager sets it; external answer routes clear it.
+	EditedFrom string `json:"edited_from,omitempty"`
 	// SelectedSender names the SenderOption.Key chosen by the owner when allowing a card with SenderOptions.
 	SelectedSender SenderKey `json:"selected_sender,omitempty"`
 	Keys           []string  `json:"keys,omitempty"`

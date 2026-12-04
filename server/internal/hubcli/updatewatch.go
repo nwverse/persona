@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hubedge"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/update"
 	"github.com/nwverse/persona/server/internal/upgrade"
@@ -30,12 +31,17 @@ func runUpdateWatch(ctx context.Context, args []string) error {
 		}
 		return err // nothing under way
 	}
-	return watchHubUpdate(ctx, p, args[0], time.Now().Add(3*time.Minute), func() error { return restartHub(p) })
+	wait := 3 * time.Minute
+	if p.ControlledReady {
+		wait += hubedge.ControlledActivateWait
+	}
+	return watchHubUpdate(ctx, p, args[0], time.Now().Add(wait), func() error { return restartHub(p) })
 }
 
 func watchHubUpdate(ctx context.Context, p update.Pending, pendingPath string, deadline time.Time, restart func() error) error {
 	journal := upgrade.InstallStateAt(filepath.Dir(filepath.Dir(pendingPath)))
 	return update.Watch(ctx, &http.Client{Timeout: 5 * time.Second}, p, pendingPath, deadline, 3*time.Second,
+		func() error { return journal.CheckRollback(p.ControlledAttempt) },
 		func() error {
 			return journal.RollbackPrograms(p.ControlledAttempt, func() error { return update.RestoreAll(p) })
 		},

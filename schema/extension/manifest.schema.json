@@ -359,7 +359,7 @@
         "network": {"type": "array", "items": {"$ref": "#/$defs/NetworkEntry"}},
         "hub_api": {"type": "boolean", "description": "The old way: the hub's full token. With hub scopes, the scopes win."},
         "hub": {"type": "array", "description": "The scopes of the hub's API it calls: its token opens their routes only.",
-          "items": {"type": "string", "pattern": "^(kb\\.read|kb\\.write|kb\\.import_status|sent\\.read|inbox\\.read|inbox\\.write|agents\\.read|agents\\.attention|agents\\.control|agents\\.archive_idle|agents\\.permission_mode|machines\\.read|machines\\.pair|browser\\.run|notify|push\\.grading|assistant\\.ask|spaces|assistant\\.read|assistant\\.memory\\.read|assistant\\.entries\\.read|assistant\\.entries\\.write|todos\\.read|todos\\.write|tasks\\.schedule|decisions\\.raise|bots\\.feishu\\.identity|bots\\.feishu\\.handoff|leaders\\.read|leaders\\.write|assistant\\.dispatch_policy|assistant\\.start_defaults|dispatch.guard|models|transcription|market\\.refresh_own|assistant\\.events|lark\\.messages\\.read|health\\.archive\\.read|extensions\\.call:[a-z0-9][a-z0-9_-]{0,31})$"}},
+          "items": {"type": "string", "pattern": "^(kb\\.read|kb\\.write|kb\\.import_status|sent\\.read|inbox\\.read|inbox\\.write|agents\\.read|agents\\.attention|agents\\.control|agents\\.archive_idle|agents\\.permission_mode|machines\\.read|machines\\.pair|launchers\\.read|browser\\.run|notify|push\\.grading|assistant\\.ask|spaces|assistant\\.read|assistant\\.memory\\.read|assistant\\.entries\\.read|assistant\\.entries\\.write|todos\\.read|todos\\.write|tasks\\.schedule|decisions\\.raise|bots\\.feishu\\.identity|bots\\.feishu\\.handoff|leaders\\.read|leaders\\.write|assistant\\.dispatch_policy|assistant\\.start_defaults|dispatch.guard|models|transcription|market\\.refresh_own|assistant\\.events|conversations\\.quiet_write|lark\\.messages\\.read|health\\.archive\\.read|extensions\\.call:[a-z0-9][a-z0-9_-]{0,31})$"}},
         "launcher_keys": {"type": "boolean"},
         "gh_login": {"type": "boolean", "description": "It asks the hub for the GitHub token of a computer's gh login (the one the user picks for the GitHub connector), held in its memory only."},
         "usage_gateways": {"type": "boolean", "description": "It reads the account list of the account-pool gateways in the hub's usage sources (usage.gateway_accounts): accounts, status and quota windows, never a key."},
@@ -419,6 +419,7 @@
         "api": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/APIItem"}},
         "assistant": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/AssistantItem"}},
         "mcp_servers": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/MCPServerItem"}},
+        "mcp_tools": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"$ref": "#/$defs/MCPToolItem"}},
         "ui": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/UIItem"}},
         "track_kinds": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/TrackKindItem"}},
         "agent_sources": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/AgentSourceItem"}},
@@ -433,6 +434,7 @@
         "agent_filters": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/AgentFilterItem"}},
         "tunnels": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/TunnelItem"}},
         "routine_facts": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/RoutineFactsItem"}},
+        "inbox_scopes": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/InboxScopeItem"}},
         "error_reports": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/ErrorReportsItem"}},
         "auth_relay": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/AuthRelayItem"}},
         "secret_providers": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/SecretProviderItem"}},
@@ -442,6 +444,7 @@
         "disk_offload": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/DiskOffloadItem"}},
         "web_shells": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/WebShellItem"}},
         "cloud_hosts": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/CloudHostItem"}},
+        "code_intelligence": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/CodeIntelligenceItem"}},
         "messaging": {"type": "array", "minItems": 1, "items": {"$ref": "messaging.schema.json#/$defs/MessagingItem"}}
       }
     },
@@ -464,12 +467,20 @@
             "description": "One program's builds: a package path per platform, not the hub's own binary."
           },
           "description": "Programs the skill runs, by name (docs \"Programs in a skill\", #16265): each one package path per darwin-<arch>, linux-<arch> or windows-<arch>. The assistant's computer gets only its own platform's, at bin/<name> in the skill (bin/<name>.exe on Windows). At most 2; not with source data. Hubs before them refuse the manifest."
+        },
+        "agents": {
+          "type": "boolean",
+          "description": "The Agents Persona starts on every computer get the skill too, in their plugin beside the built-in skills (docs \"Skills for Agents on every computer\", #16265); without it, only the assistant does. Part of what the owner agrees to. Takes effect only for a package from the official market or one under extension dev. Not with source data. Hubs before it refuse the manifest."
         }
       },
       "required": ["id", "dir"],
       "allOf": [
         {"description": "programs: not for a skill from the data directory.", "anyOf": [
           {"not": {"required": ["programs"]}},
+          {"not": {"required": ["source"], "properties": {"source": {"const": "data"}}}}
+        ]},
+        {"description": "agents: not for a skill from the data directory.", "anyOf": [
+          {"not": {"required": ["agents"], "properties": {"agents": {"const": true}}}},
           {"not": {"required": ["source"], "properties": {"source": {"const": "data"}}}}
         ]}
       ]
@@ -716,6 +727,33 @@
       },
       "required": ["id"]
     },
+    "CodeIntelligenceContributionID": {
+      "type": "string",
+      "x-id": "CodeIntelligenceContributionID",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+      "description": "Identifies one code_intelligence provider within its extension."
+    },
+    "CodeIntelCapability": {
+      "description": "A question a code_intelligence provider answers about a file the built-in file viewer shows: definition, implementation, references, hover, symbols (the file's outline). workspace_symbols and call_hierarchy are reserved: a manifest may name them, the manager does not ask for them yet.",
+      "type": "string",
+      "enum": ["definition", "implementation", "references", "hover", "symbols", "workspace_symbols", "call_hierarchy"],
+      "x-enum": "closed"
+    },
+    "CodeIntelligenceItem": {
+      "description": "A provider of code intelligence for the built-in file viewer (docs/extensions/extensions.md \"Code intelligence for the file viewer\"): where a name is defined or implemented, where it is used, what it is, and a file's outline, on a computer's files. The manager asks the program (code_intel.status, code_intel.definition, code_intel.implementation, code_intel.references, code_intel.hover, code_intel.symbols; code_intelligence.schema.json). Needs the program to speak the protocol.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {"$ref": "#/$defs/CodeIntelligenceContributionID"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 80, "description": "What the provider is called, in a few words."},
+        "capabilities": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/$defs/CodeIntelCapability"},
+          "description": "The questions it answers, each once."},
+        "languages": {"type": "array", "minItems": 1, "maxItems": 64, "uniqueItems": true,
+          "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_+.-]{0,31}$"},
+          "description": "The language ids it knows (go, typescript, python, rust…), as the Language Server Protocol names them. Omitted says nothing."}
+      },
+      "required": ["id", "capabilities"]
+    },
     "DiskOffloadItem": {
       "description": "A provider that moves items from a computer to storage elsewhere, lists what it already holds and brings items back (docs/server/machine-usage-map.md \"Extension point disk_offload\"): the disk usage map draws its inventory beside the computer's disk and offers Offload; the manager asks the program (offload.inventory, offload.run, offload.job, offload.cancel; offload.schema.json) after the user confirmed. Needs the program to speak the protocol.",
       "type": "object",
@@ -821,6 +859,22 @@
       },
       "required": ["id", "title"]
     },
+    "InboxScopeContributionID": {
+      "type": "string",
+      "x-id": "InboxScopeContributionID",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "Identifies one Inbox scope provider within its extension."
+    },
+    "InboxScopeItem": {
+      "description": "A provider of Inbox scopes (inbox_scope.list, inbox_scope.channels): named sets of connector channels the user can narrow the Inbox to. Requires an RPC runtime.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {"$ref": "#/$defs/InboxScopeContributionID"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 40}
+      },
+      "required": ["id", "name"]
+    },
     "ErrorReportsItem": {
       "description": "It is given the error and crash reports of the hub and the user's devices (error_reports.deliver): needs the program to speak the protocol, on_startup and permissions.error_reports.",
       "type": "object",
@@ -857,6 +911,18 @@
       },
       "required": ["id"]
     },
+    "ConnectorWritePolicy": {
+      "description": "One write action's policy (docs/extensions/connectors.md \"Write policies\").",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "action": {"type": "string", "minLength": 1, "description": "The exact action name, the connector's id and _ first."},
+        "reversible": {"type": "boolean", "description": "What it does can be undone afterwards."},
+        "resource_arg": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$", "description": "The top-level string argument naming the resource it writes to."},
+        "ledger": {"type": "string", "enum": ["rulebook"], "description": "Its only effect is this hub-guarded ledger (needs reversible and resource_arg)."}
+      },
+      "required": ["action"]
+    },
     "ConnectorItem": {
       "description": "The connector protocol's manifest (docs/protocol/connector-protocol.md).",
       "type": "object",
@@ -869,6 +935,7 @@
         "agent_tools": {"type": "array", "items": {"type": "string"}},
         "unlisted": {"type": "array", "items": {"type": "string"}},
         "confirm_always": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "write_policies": {"type": "array", "maxItems": 64, "description": "Promises about some write actions (docs/extensions/connectors.md \"Write policies\"): each exact action at most once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the same resource in one conversation for a short while; resource_arg: the top-level string argument naming that resource; ledger \"rulebook\": its only effect is the managed rulebook named by resource_arg, written through assistant.entries.write / withdraw, which the hub authorizes itself, so it runs without a card for a conversation among the rulebook's writers. A connector_gate rule, confirm_always and the hub's own checks still win, and an action whose name sends, pays, deletes or touches credentials is refused.", "items": {"$ref": "#/$defs/ConnectorWritePolicy"}},
         "poll_seconds": {"type": "integer", "minimum": 0},
         "kinds": {"type": "array", "items": {"type": "string"}},
         "kind_descriptions": {"type": "object", "additionalProperties": {"type": "string"}},
@@ -1085,6 +1152,34 @@
         "deny": {"type": "array", "items": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"}, "description": "Tools never callable. Any other tool goes by the conversation's permission mode."}
       },
       "required": ["id", "command"]
+    },
+    "MCPToolName": {
+      "type": "string",
+      "x-id": "MCPToolName",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$",
+      "description": "The tool's name, starting with the extension id without '-' and then '_' (example-notes: examplenotes_find); a letter first, a-z0-9_ only, at most 64 characters."
+    },
+    "MCPToolAccess": {
+      "type": "string",
+      "enum": ["read", "write"],
+      "description": "What an assistant tool does: read only reads; write acts on the user's behalf (sends, changes, deletes)."
+    },
+    "MCPToolInputSchema": {
+      "description": "The tool's parameters as a JSON Schema object (type object), at most 16 KB, with no enum the stricter model APIs refuse.",
+      "x-opaque": "A JSON Schema shown to the model; the hub checks its shape at install and never reads its values."
+    },
+    "MCPToolItem": {
+      "description": "A tool the extension gives the assistant, declared in the manifest so the hub reads and checks it at install (docs/extensions/extensions.md \"Assistant tools (`mcp_tools`, #13401)\"). Its id is the tool's name; the program speaks the protocol. Serving the tools comes in later #13401 PRs.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {"$ref": "#/$defs/MCPToolName"},
+        "description": {"type": "string", "minLength": 1, "maxLength": 2000, "description": "What the tool does, for the model; translated in l10n's mcp_tools.<name>.description."},
+        "input_schema": {"$ref": "#/$defs/MCPToolInputSchema"},
+        "access": {"$ref": "#/$defs/MCPToolAccess"},
+        "agents": {"type": "boolean", "description": "The coding Agents Persona starts get the tool too; honoured only for a package from the official marketplace or one under extension dev. Without it only the assistant's conversations get it."}
+      },
+      "required": ["id", "description", "input_schema", "access"]
     },
     "UIItem": {
       "description": "A place in the apps the extension draws (docs \"UI slots\").",

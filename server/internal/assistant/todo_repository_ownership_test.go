@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -14,20 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func artifactNodeProof(f *fakeHub, url, author, viewer, branch, head, oid, localOID string) {
-	f.answerNode("git.pr", func(_ string, args json.RawMessage) (any, error) {
-		var in struct {
-			Cwd       string `json:"cwd"`
-			Ownership bool   `json:"ownership"`
-		}
-		if json.Unmarshal(args, &in) != nil || in.Cwd == "" || !in.Ownership {
-			return nil, errors.New("ownership must use the actual session checkout")
-		}
-		return map[string]any{"branch": branch, "head_oid": localOID, "viewer": viewer,
-			"pr": map[string]string{"url": url, "author": author, "head": head, "head_oid": oid}}, nil
-	})
-}
 
 func TestTaskRepositoryOwnershipDeploymentReportCannotClaimOthersPRs(t *testing.T) {
 	for _, entry := range []string{"progress report", "closeout", "model artifacts"} {
@@ -100,6 +88,87 @@ func TestTaskRepositoryOwnershipPreservesExplicitReference(t *testing.T) {
 	}
 	if pr, err := s.reportedRuntimeDeliveryPR(ctx, todo, a.MachineID, a.SessionID, explicitPR); err != nil || pr != explicitPR {
 		t.Errorf("explicit delivery binding was not accepted: PR=%q err=%v", pr, err)
+	}
+}
+
+func TestReportedRuntimeDeliveryPRAcceptsMultiHostAndExtensionLinks(t *testing.T) {
+	ctx := t.Context()
+	st := repositorystore.New(todoTestDB(t))
+	s, f := newQuietServiceOn(t, st)
+	todo := agentTask(t, s, f)
+	a := todo.Agents[0]
+
+	const (
+		genericDelivery = "https://git.example.com/team/app/merge_requests/2466"
+		genericRef      = "https://git.example.com/team/app/merge_requests/881"
+		gitlabDelivery  = "https://gitlab.example.com/group/sub/app/-/merge_requests/42"
+		giteaDelivery   = "https://codeberg.org/team/app/pulls/17"
+		bbDelivery      = "https://bitbucket.org/workspace/app/pull-requests/9"
+		extDelivery     = "https://code.acme.test/team/app/reviews/12"
+		extRef          = "https://code.acme.test/team/app/reviews/13"
+	)
+	extIdentity := repository.Identity{
+		Provider:     "ext:acme-code/acme",
+		InstanceURL:  "https://code.acme.test",
+		Path:         "team/app",
+		CanonicalURL: "https://code.acme.test/team/app",
+	}
+	extSource := repository.SourceSnapshot{Identity: extIdentity, CloneURL: extIdentity.CanonicalURL, ProviderName: "Acme Code"}
+	if _, _, err := st.ImportTodoRepositoryLinkDetails(ctx, todo.ID, []repository.LinkInput{
+		{URL: genericDelivery, Role: repository.LinkRoleDelivery},
+		{URL: genericRef, Role: repository.LinkRoleReference},
+		{URL: gitlabDelivery, Role: repository.LinkRoleDelivery},
+		{URL: giteaDelivery, Role: repository.LinkRoleDelivery},
+		{URL: bbDelivery, Role: repository.LinkRoleDelivery},
+		{
+			URL:  extDelivery,
+			Role: repository.LinkRoleDelivery,
+			Resolved: &repository.ResolvedLink{
+				Source: extSource,
+				Link:   repository.TaskLink{Kind: "pull_request", Number: "12", CanonicalURL: extDelivery},
+			},
+		},
+		{
+			URL:  extRef,
+			Role: repository.LinkRoleReference,
+			Resolved: &repository.ResolvedLink{
+				Source: extSource,
+				Link:   repository.TaskLink{Kind: "pull_request", Number: "13", CanonicalURL: extRef},
+			},
+		},
+	}, "explicit"); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{genericDelivery, genericDelivery},
+		{"https://Git.Example.com/Team/App/merge_requests/2466", genericDelivery},
+		{gitlabDelivery, gitlabDelivery},
+		{giteaDelivery, giteaDelivery},
+		{bbDelivery, bbDelivery},
+		{extDelivery, extDelivery},
+	} {
+		got, err := s.reportedRuntimeDeliveryPR(ctx, todo, a.MachineID, a.SessionID, tc.raw)
+		if err != nil || got != tc.want {
+			t.Errorf("reportedRuntimeDeliveryPR(%q) = (%q, %v), want (%q, nil)", tc.raw, got, err, tc.want)
+		}
+	}
+	for _, refURL := range []string{genericRef, extRef} {
+		if _, err := s.reportedRuntimeDeliveryPR(ctx, todo, a.MachineID, a.SessionID, refURL); err == nil || !strings.Contains(err.Error(), "reference") {
+			t.Errorf("reportedRuntimeDeliveryPR(%q) = %v, want reference refusal", refURL, err)
+		}
+	}
+	for _, bad := range []string{
+		"not-a-url",
+		"https://git.example.com/team/app/issues/1",
+		"https://git.example.com/team/app/merge_requests/2466?token=secret",
+	} {
+		if _, err := s.reportedRuntimeDeliveryPR(ctx, todo, a.MachineID, a.SessionID, bad); err == nil || !strings.Contains(err.Error(), "full pull request URL") {
+			t.Errorf("reportedRuntimeDeliveryPR(%q) = %v, want full pull request URL error", bad, err)
+		}
 	}
 }
 
@@ -433,7 +502,7 @@ func TestRejectedDeliveryPRIsVisibleToSupervisor(t *testing.T) {
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 	a := todo.Agents[0]
 	f.answerNode("git.pr", func(string, json.RawMessage) (any, error) {
-		return nil, errors.New("no pull requests found for branch fix/parser")
+		return map[string]any{}, nil
 	})
 	raw, _ := json.Marshal(map[string]any{"kind": "progress", "text": "Ready for review", "delivery_pr": artifactPR})
 	if res := s.agentTool(t.Context(), a.MachineID, a.SessionID, "report_to_supervisor", raw); !res.IsError {
@@ -534,7 +603,7 @@ func TestTaskRepositoryOwnershipContinuesAfterCandidateFailure(t *testing.T) {
 				inputs = append(inputs, repository.LinkInput{URL: u})
 			}
 			a := todo.Agents[0]
-			owned, err := s.ownedTaskRepositoryLinkInputs(t.Context(), todo, a.MachineID, a.SessionID, inputs, "", time.Time{})
+			owned, err := s.ownedTaskRepositoryLinkInputs(t.Context(), todo, a.MachineID, a.SessionID, inputs, "", "", time.Time{})
 			if !slices.Equal(called, urls) {
 				t.Fatalf("did not inspect every candidate: called=%v want=%v err=%v", called, urls, err)
 			}
@@ -553,5 +622,72 @@ func TestTaskRepositoryOwnershipContinuesAfterCandidateFailure(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestExplicitDeliveryURLReportWithoutGitCwd(t *testing.T) {
+	for _, tc := range []struct {
+		name, author, address, head string
+		verified, want              bool
+	}{
+		{"fork URL", "contributor", artifactPR, "abc", true, true},
+		{"different author", "other", artifactPR, "abc", true, false},
+		{"different review", "contributor", "https://github.com/example/project/pull/999", "abc", true, false},
+		{"incomplete head", "contributor", artifactPR, "", true, false},
+		{"old node lacks URL proof", "contributor", artifactPR, "abc", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := repositorystore.New(todoTestDB(t))
+			s, f := newQuietServiceOn(t, st)
+			todo := artifactTask(t, s, f)
+			f.answerNode("git.pr", func(_ string, args json.RawMessage) (any, error) {
+				var in struct {
+					URL     string `json:"pr_url"`
+					URLOnly bool   `json:"url_only"`
+				}
+				if err := json.Unmarshal(args, &in); err != nil {
+					return nil, err
+				}
+				if !in.URLOnly || in.URL != artifactPR {
+					return nil, errors.New("git symbolic-ref: not a git repository")
+				}
+				return map[string]any{"url_verified": tc.verified, "viewer": "contributor", "pr": map[string]string{"url": tc.address, "author": tc.author, "head": "fork/topic", "head_oid": tc.head}}, nil
+			})
+			a := todo.Agents[0]
+			raw, _ := json.Marshal(map[string]any{"kind": "progress", "text": "Fork delivery from child checkout", "delivery_pr": artifactPR})
+			receipt, err := s.reportToSupervisor(t.Context(), a.MachineID, a.SessionID, raw, time.Now())
+			if tc.want {
+				if err != nil || !strings.Contains(receipt, `"delivery_pr":"`+artifactPR+`"`) {
+					t.Fatalf("explicit URL report rejected: receipt=%q err=%v", receipt, err)
+				}
+			} else if err == nil {
+				t.Fatalf("unverified URL accepted: %q", receipt)
+			}
+			_, saved := savedArtifactURLs(t, st, todo.ID)
+			if slices.Contains(saved, artifactPR) != tc.want {
+				t.Fatalf("unexpected delivery links: %v", saved)
+			}
+		})
+	}
+}
+
+func TestAutomaticDeliveryDiscoveryRejectsURLOnlyProof(t *testing.T) {
+	st := repositorystore.New(todoTestDB(t))
+	s, f := newQuietServiceOn(t, st)
+	todo := artifactTask(t, s, f)
+	f.answerNode("git.pr", func(_ string, args json.RawMessage) (any, error) {
+		var in struct {
+			URLOnly bool `json:"url_only"`
+		}
+		_ = json.Unmarshal(args, &in)
+		if in.URLOnly {
+			t.Error("automatic report discovery requested explicit URL ownership")
+		}
+		return map[string]any{"url_verified": true, "viewer": "contributor", "pr": map[string]string{"url": artifactPR, "author": "contributor", "head": "another/task", "head_oid": "abc"}}, nil
+	})
+	a := todo.Agents[0]
+	owned, err := s.ownedTaskRepositoryLinkInputs(t.Context(), todo, a.MachineID, a.SessionID, []repository.LinkInput{{URL: artifactPR}}, "", "", time.Time{})
+	if err != nil || len(owned) != 0 {
+		t.Fatalf("automatic mention claimed another PR: %v %v", owned, err)
 	}
 }

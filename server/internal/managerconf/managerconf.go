@@ -485,6 +485,7 @@ func Only(o *Object, keys []string) []byte {
 }
 
 // Without is o without the keys in keys (a dotted one: that key of the section), compact.
+// A nested object that becomes empty because all of its keys were removed is omitted.
 func Without(o *Object, keys []string) []byte {
 	out := &Object{vals: map[string]json.RawMessage{}}
 	for _, k := range o.keys {
@@ -498,7 +499,13 @@ func Without(o *Object, keys []string) []byte {
 			}
 		}
 		if nested, err := o.Object(k); err == nil && len(sub) > 0 {
-			out.SetRaw(k, Without(nested, sub))
+			if len(nested.keys) == 0 {
+				out.SetRaw(k, o.vals[k])
+				continue
+			}
+			if part, _ := ParseObject(Without(nested, sub)); len(part.keys) > 0 {
+				out.SetRaw(k, part.Marshal())
+			}
 			continue
 		}
 		out.SetRaw(k, o.vals[k])

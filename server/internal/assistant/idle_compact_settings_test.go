@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -69,7 +71,7 @@ func TestIdleCompactSettingsToolApprovalAndValidation(t *testing.T) {
 		}
 		allowed := true
 		answer, _ := json.Marshal(proto.Resolution{Allow: &allowed})
-		if q.Summary != card {
+		if cardChange(q.Summary) != card {
 			t.Errorf("approval card: %q want %q", q.Summary, card)
 		}
 		if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: q.ID, Answer: answer}); err != nil {

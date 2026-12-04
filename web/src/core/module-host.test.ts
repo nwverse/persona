@@ -7,7 +7,7 @@ import { parse } from "../lib/router";
 import { getState, reset, subscribe } from "../lib/store";
 
 const setState = (patch: Partial<ReturnType<typeof getState>>) => Object.assign(getState(), patch);
-import { cardRendererOf, CHAT_SLOTS, chatSlotFillers, connectModuleHub, CORE_CARD_KINDS, enabledSettingsTabs, hubServes, loadedModule, MODULE_API, MODULES_FEATURE, moduleFeature, enabledNavItems, moduleExtensionAt, moduleKBKindAt, loadModule, moduleNavKey, moduleRouteAt, moduleState, moduleTitle, registeredModules, registerModule, resetModulesForTest, settingsRowFillers, standaloneAt, standaloneOn, subscribeModules, type ModuleDescriptor } from "./module-host";
+import { cardRendererOf, CHAT_SLOTS, chatSlotFillers, SHELL_SLOTS, shellSlotFillers, connectModuleHub, CORE_CARD_KINDS, enabledSettingsTabs, hubServes, loadedModule, MODULE_API, MODULES_FEATURE, moduleFeature, enabledNavItems, moduleExtensionAt, moduleKBKindAt, loadModule, moduleNavKey, moduleRouteAt, moduleState, moduleTitle, registeredModules, registerModule, resetModulesForTest, settingsRowFillers, standaloneAt, standaloneOn, subscribeModules, takeAnsweredCall, TASKS_SLOTS, tasksSlotFillers, type ModuleDescriptor } from "./module-host";
 import { forgetModuleSwitches, moduleSwitchedOff, setModuleSwitchedOff } from "./module-switch";
 
 const code = vi.fn(async () => ({ Page: () => null }));
@@ -347,6 +347,50 @@ describe("chat slots, Settings categories and card renderers", () => {
     for (const slot of CHAT_SLOTS) expect(chatSlotFillers(slot)).toEqual([]);
   });
 
+  // #20622: what a module keeps live away from its page; the shell draws it but never asks for the module's code
+  it("serves a shell slot only from code already in, never loads it, and refuses a slot the shell does not have", async () => {
+    expect(() => registerModule(garden({ shellSlots: ["shell.footer" as never] }))).toThrow(/shell slot "shell.footer"/);
+    code.mockImplementationOnce(async () => ({ Page: () => null, shell: { "shell.live": Part } }) as never);
+    registerModule(garden({ feature: undefined, shellSlots: [...SHELL_SLOTS] }));
+    for (const slot of SHELL_SLOTS) expect(shellSlotFillers(slot)).toEqual([]);
+    expect(code).not.toHaveBeenCalled();
+    await loadModule("garden");
+    for (const slot of SHELL_SLOTS) expect(shellSlotFillers(slot)).toEqual([{ id: "garden", Component: Part }]);
+    // #22594: what it keeps live outlives its switch (a meeting recording the module's page started)
+    setModuleSwitchedOff("garden", true);
+    for (const slot of SHELL_SLOTS) expect(shellSlotFillers(slot)).toEqual([{ id: "garden", Component: Part }]);
+    setModuleSwitchedOff("garden", false);
+    resetModulesForTest();
+    code.mockImplementationOnce(async () => ({}) as never);
+    registerModule(garden({ feature: undefined, shellSlots: ["shell.live"] }));
+    await expect(loadModule("garden")).rejects.toThrow(/the shell slot "shell.live", which its code does not draw/);
+  });
+
+  // #19127: a call answered here goes to the module that takes its kind, which loads its code only then
+  it("hands an answered call to the module that takes its kind, else leaves it to the shell", async () => {
+    const call = { id: "call_1", kind: "review", machineId: "m1", conversationId: "c1", info: { review: "2026-W49" } };
+    expect(await takeAnsweredCall(call)).toBe(false); // no module takes it
+    const take = vi.fn(() => true);
+    code.mockImplementationOnce(async () => ({ Page: () => null, calls: { review: take } }) as never);
+    registerModule(garden({ feature: undefined, callKinds: ["review"] }));
+    expect(code).not.toHaveBeenCalled();
+    expect(await takeAnsweredCall({ ...call, kind: "urgent" })).toBe(false);
+    expect(await takeAnsweredCall(call)).toBe(true);
+    expect(take).toHaveBeenCalledWith(call);
+    take.mockReturnValueOnce(false);
+    expect(await takeAnsweredCall(call)).toBe(false); // it declined
+    setModuleSwitchedOff("garden", true);
+    expect(await takeAnsweredCall(call)).toBe(false);
+    setModuleSwitchedOff("garden", false);
+    expect(() => registerModule(garden({ id: "orchard", routes: [], navItems: [], i18nNamespaces: [], callKinds: ["review"] }))).toThrow(/takes the call kind "review", which "garden" has/);
+    expect(() => registerModule(garden({ id: "meadow", routes: [], navItems: [], i18nNamespaces: [], callKinds: ["Review!"] }))).toThrow(/not a call kind/);
+    resetModulesForTest();
+    code.mockImplementationOnce(async () => ({ Page: () => null }) as never);
+    registerModule(garden({ feature: undefined, callKinds: ["review"] }));
+    expect(await takeAnsweredCall(call)).toBe(false); // its code takes no call: refused, and the shell keeps the call
+    await expect(loadModule("garden")).rejects.toThrow(/the call kind "review", which its code does not draw/);
+  });
+
   it("refuses code that leaves out a slot, a category or a card kind its descriptor names, naming it", async () => {
     code.mockImplementationOnce(async () => ({ chat: { "chat.tail": Part } }) as never);
     registerModule(garden({ feature: undefined, chatSlots: ["chat.tail", "chat.bar"] }));
@@ -380,5 +424,30 @@ describe("chat slots, Settings categories and card renderers", () => {
     const line = types.split("\n").find((l) => /^\s*kind: "question" \|/.test(l))!;
     const kinds = [...line.matchAll(/"([a-z_]+)"/g)].map((m) => m[1]!);
     expect([...CORE_CARD_KINDS].sort()).toEqual(kinds.sort());
+  });
+
+  it("validates tasksSlots on registration and load, and serves them only while the module is on", async () => {
+    expect(() => registerModule(garden({ tasksSlots: ["tasks.footer" as never] }))).toThrow(/Tasks slot "tasks\.footer"/);
+    const PageSlot = () => null;
+    const DetailSlot = () => null;
+    code.mockImplementationOnce(async () => ({ Page: () => null, tasks: { "tasks.page": PageSlot, "tasks.detail": DetailSlot } }) as never);
+    registerModule(garden({ feature: "module.garden", tasksSlots: [...TASKS_SLOTS] }));
+    setState({ loaded: true, features: [MODULES_FEATURE] });
+    for (const slot of TASKS_SLOTS) expect(tasksSlotFillers(slot)).toEqual([]);
+
+    setState({ loaded: true, features: [MODULES_FEATURE, "module.garden"] });
+    for (const slot of TASKS_SLOTS) expect(tasksSlotFillers(slot)).toEqual([{ id: "garden", Component: undefined }]);
+    await loadModule("garden");
+    expect(tasksSlotFillers("tasks.page")).toEqual([{ id: "garden", Component: PageSlot }]);
+    expect(tasksSlotFillers("tasks.detail")).toEqual([{ id: "garden", Component: DetailSlot }]);
+
+    setModuleSwitchedOff("garden", true);
+    for (const slot of TASKS_SLOTS) expect(tasksSlotFillers(slot)).toEqual([]);
+    setModuleSwitchedOff("garden", false);
+
+    resetModulesForTest();
+    code.mockImplementationOnce(async () => ({ tasks: { "tasks.page": PageSlot } }) as never);
+    registerModule(garden({ feature: undefined, tasksSlots: ["tasks.page", "tasks.detail"] }));
+    await expect(loadModule("garden")).rejects.toThrow(/the Tasks slot "tasks\.detail", which its code does not draw/);
   });
 });

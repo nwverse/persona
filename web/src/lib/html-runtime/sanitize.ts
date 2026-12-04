@@ -101,7 +101,11 @@ export function drawnAttr(tag: string, ns: string, name: string, value: string):
   if (ns === "svg") {
     if (!SVG_ATTRS.has(name)) return isAria(name) || isData(name) ? value : null;
     if (name === "style") return safeCss(value, true);
-    return hasUrl(value.replace(LOCAL_URL, "")) ? null : value;
+    if (name === "attributeName") {
+      const target = value.trim();
+      return SVG_ATTRS.has(target) && target !== "style" && target !== "attributeName" ? target : null;
+    }
+    return hasUrl(value.replace(LOCAL_URL, "")) || hasUrl(plainCss(value).replace(LOCAL_URL, "")) ? null : value;
   }
   const n = name.toLowerCase();
   if (n.startsWith("on") || n === "href" || n === "srcset" || n === "action" || n === "formaction" || n === "poster" || n === "background") return null;
@@ -146,12 +150,13 @@ function plainCss(css: string): string {
  */
 export function safeCss(css: string, inline: boolean): string {
   let out = plainCss(css);
+  if (inline) out = out.replace(/[{}]/g, "");
   out = out.replace(/@import[^;{}]*(;|$)/gi, "").replace(/@font-face\s*\{[^}]*\}?/gi, "").replace(/@namespace[^;{}]*(;|$)/gi, "");
   out = out.replace(/-webkit-text-security\s*:[^;}]*/gi, "");
   out = out.replace(/url\s*\(\s*(['"]?)(?!#[\w-]+\1\s*\))[^)]*\)?/gi, "none");
   out = out.replace(/(?:-webkit-)?image-set\s*\(|cross-fade\s*\(|element\s*\(|image\s*\(|\bsrc\s*\(/gi, "none(");
-  if (hasUrl(out.replace(LOCAL_URL, "")) || /@import|@font-face|text-security|behavior\s*:|-moz-binding/i.test(out)) return "";
-  return inline ? out.replace(/[{}]/g, "") : out;
+  if (hasUrl(out.replace(LOCAL_URL, "")) || /@import|@font-face|@namespace|text-security|behavior\s*:|-moz-binding/i.test(out)) return "";
+  return out;
 }
 
 export class LimitError extends Error {}

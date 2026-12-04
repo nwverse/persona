@@ -15,8 +15,8 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-func (s *Service) todoBoardOf(ctx context.Context, rows []listedTodo, p todoProjection, directions map[string]string, foldChildren bool, counts assistantwire.TodoCounts) *assistantwire.TodoBoardProjection {
-	board := buildTodoBoardProjectionWithOptions(rows, directions, foldChildren, counts)
+func (s *Service) todoBoardOf(ctx context.Context, rows []listedTodo, p todoProjection, directions map[string]string, options todoBoardOptions) *assistantwire.TodoBoardProjection {
+	board := projectTodoBoard(rows, directions, options)
 	board.ProjectGroups = boardProjectGroups(rows, p.repos, s.todoProjectTitles(ctx, p.facts))
 	board.PendingDecisions = s.pendingBoardDecisions(ctx, rows)
 	return board
@@ -106,6 +106,9 @@ func (s *Service) pendingBoardDecisions(ctx context.Context, rows []listedTodo) 
 			continue
 		}
 		round, err := s.askRound(ctx, row.ID, row.Ask.AskedAt.Format(timeKeyLayout))
+		if err != nil {
+			rejectTodoListCache(ctx)
+		}
 		if err != nil || round == nil {
 			continue
 		}

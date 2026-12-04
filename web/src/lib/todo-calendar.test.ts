@@ -163,8 +163,11 @@ describe("to-dos on the calendar (#2029)", () => {
     // today's 10:00 to-do comes into sight before the moment's hour and a half
     expect(firstHour([at(9, 0)], [entry("x", at(9, 10))], now)).toBe(9);
     expect(firstHour([at(10, 0)], [entry("x", at(10, 9, 30))], now)).toBe(8);
-    // a week: its first timed to-do on any of its days; one on a day not shown does not count
-    expect(firstHour(calendarDays("week", at(11, 0), MON), [entry("x", at(12, 7)), entry("y", at(20, 3))], at(1, 9))).toBe(6);
+    // a week: its earliest hour of day across any shown day; an evening item on Monday does not hide a morning item later in the week
+    const week = calendarDays("week", at(11, 0), MON);
+    expect(firstHour(week, [entry("x", at(12, 7)), entry("y", at(20, 3))], at(1, 9))).toBe(6);
+    expect(firstHour(week, [entry("mon", at(9, 18)), entry("thu", at(12, 7))], at(1, 9))).toBe(6);
+    expect(firstHour(week, [entry("mon", at(9, 18)), entry("thu", at(12, 7))], now)).toBe(6);
     expect(firstHour([at(11, 0)], [], now)).toBe(MORNING);
   });
 
@@ -268,5 +271,20 @@ describe("calendar ranges across a midnight DST jump", () => {
     expect(calendarRange("day", +jump, SUN)).toEqual([+jump, next]);
     expect(calendarRange("week", +jump, MON)).toEqual([+new Date(2026, 7, 31), next]);
     expect(calendarRange("week", +jump, SUN)).toEqual([+jump, +new Date(2026, 8, 13)]);
+  });
+
+  it("keeps startOfWeek and calendarDays at local midnight instead of leaking 01:00 to other days", () => {
+    const jump = new Date(2026, 8, 6);
+    expect(jump.getHours()).toBe(1);
+    expect(startOfWeek(+jump, MON)).toBe(new Date(2026, 7, 31).getTime());
+
+    const monWeek = calendarDays("week", +jump, MON);
+    expect(monWeek[0]).toBe(new Date(2026, 7, 31).getTime());
+    expect(monWeek[5]).toBe(new Date(2026, 8, 5).getTime());
+
+    const sunWeek = calendarDays("week", +jump, SUN);
+    expect(sunWeek[1]).toBe(new Date(2026, 8, 7).getTime());
+    expect(sunWeek[6]).toBe(new Date(2026, 8, 12).getTime());
+    expect(openDays([entry("mon", new Date(2026, 8, 7, 9, 0).getTime())]).has(sunWeek[1])).toBe(true);
   });
 });

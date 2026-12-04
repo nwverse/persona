@@ -197,8 +197,12 @@ func (p *assistantProc) registered() bool {
 	return o.keeper.procs[p.id] == p
 }
 
+// residentHandoverSupported mirrors ResidentHandoverSupported so tests on Unix can verify non-handover platforms.
+var residentHandoverSupported = ResidentHandoverSupported
+
 // runnerHandoverPossible: this process hands runner-hosted conversations over on a hot exit.
-func runnerHandoverPossible() bool { return runnerHostingEnabled() }
+// Only where the update execs in place (ResidentHandoverSupported), matching announcesHotUpdate.
+func runnerHandoverPossible() bool { return runnerHostingEnabled() && residentHandoverSupported }
 
 // snapshot is p's record now, with cursor as its applied sequence.
 func (p *assistantProc) snapshot(cursor uint64, gp *gateProxy) runnerRecord {
@@ -456,10 +460,11 @@ type runnerAdoption struct {
 }
 
 // AdoptOrReclaimRunners runs once when a resident node starts, before it serves anything and while it owns no runner
-// (nodecmd runResident). With runner hosting on, every handover record whose runner still runs is kept for the first
-// connection's Node to adopt; everything else under the runner directory is reclaimed as before (#19899), records
-// naming dead runners are removed. With the switch off every runner is reclaimed and every record dropped. version is
-// this image's: a hot update's transaction is reported only by the image it targeted.
+// (nodecmd runResident). With runner hosting on and resident handover supported, every handover record whose runner
+// still runs is kept for the first connection's Node to adopt; everything else under the runner directory is reclaimed
+// as before (#19899), records naming dead runners are removed. With the switch off or without resident handover
+// support, every runner is reclaimed and every record dropped. version is this image's: a hot update's transaction is
+// reported only by the image it targeted.
 func AdoptOrReclaimRunners(ctx context.Context, version string, logf func(string, ...any)) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -501,7 +506,7 @@ func adoptOrReclaimRunnersIn(ctx context.Context, dataDir, version string, logf 
 			_ = os.Remove(path)
 			continue
 		}
-		if !runnerHostingEnabled() {
+		if !runnerHandoverPossible() {
 			_ = os.Remove(path)
 			continue
 		}
@@ -523,7 +528,7 @@ func adoptOrReclaimRunnersIn(ctx context.Context, dataDir, version string, logf 
 	}
 	var tx *runnerTx
 	if t, err := readRunnerTx(dataDir); err == nil {
-		if runnerHostingEnabled() && t.Target == version && version != "" {
+		if runnerHandoverPossible() && t.Target == version && version != "" {
 			tx = t
 			tx.adopted = map[string]bool{}
 		} else {
@@ -627,13 +632,15 @@ func (n *Node) adoptRunner(ctx context.Context, a runnerAdoption) (*assistantPro
 	}
 	runner.attach(client, meta, rec.LastSeq)
 	cmd := &exec.Cmd{Dir: rec.Cwd}
-	cmd.Process, _ = os.FindProcess(meta.ChildPID)
+	if meta.ChildPID > 1 && (meta.ChildStartTime != "" || procStartMark(os.Getpid()) == "") {
+		cmd.Process, _ = os.FindProcess(meta.ChildPID)
+	}
 	var cacheProxy assistantCacheProxy
 	if rec.CacheBase != "" {
 		cacheProxy = &runnerCache{process: runner, base: rec.CacheBase}
 	}
 	p := &assistantProc{runner: runner, cacheProxy: cacheProxy, id: id, agent: "claude", launcher: rec.Launcher, cwd: rec.Cwd, cmd: cmd, stdin: runner,
-		exited: make(chan struct{}), ready: make(chan struct{}), stderrDone: make(chan struct{}), born: rec.Born, lastActive: rec.LastActive,
+		exited: make(chan struct{}), exitDone: make(chan struct{}), ready: make(chan struct{}), stderrDone: make(chan struct{}), born: rec.Born, lastActive: rec.LastActive,
 		mode: rec.Mode, effort: rec.Effort, canBypass: rec.CanBypass, model: rec.Model, fingerprint: rec.Fingerprint, procKey: rec.ProcKey,
 		instructions: rec.Instructions, personaMCPOnly: rec.PersonaMCPOnly, categories: sessionCategoriesState{value: rec.Categories, known: rec.CategoriesSet},
 		guest: rec.Guest, origin: rec.Origin, compactIdleAt: rec.CompactIdleAt, declaredWindow: rec.DeclaredWindow, endpoint: rec.Endpoint, tui: rec.TUI,
@@ -750,7 +757,7 @@ func (n *Node) announcesRunners() bool { return n.keeper != nil && runnerHosting
 // announcesHotUpdate: such a node that can take updates and hands its runners over at the exec (node_hot_update_v1).
 // Only where the update execs in place: a supervisor restart (Windows) is not verified to keep runners alive.
 func (n *Node) announcesHotUpdate() bool {
-	if !n.announcesRunners() || !ResidentHandoverSupported || n.updater == nil {
+	if !n.announcesRunners() || !residentHandoverSupported || n.updater == nil {
 		return false
 	}
 	ok, _ := n.updater.Capability()

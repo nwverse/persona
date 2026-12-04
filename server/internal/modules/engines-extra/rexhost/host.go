@@ -38,11 +38,13 @@ const PaneEnv = "REX_BLOCK"
 type Host struct {
 	c *rexcli.Client
 
-	mu       sync.Mutex
-	failedAt time.Time // when the last look failed (failErr), for Agents right after a failed Snapshot
-	failErr  error
-	view     *rexView // the last look, reused for a moment (rexViewReuse) and for resolving session ids
-	viewAt   time.Time
+	mu         sync.Mutex
+	gen        uint64    // bumped by remember so an older in-flight look cannot overwrite newer mappings or cache a stale view
+	failedAt   time.Time // when the last look failed (failErr), for Agents right after a failed Snapshot
+	failErr    error
+	view       *rexView // the last look (immutable once published), reused for a moment (rexViewReuse) and for resolving session ids
+	viewAt     time.Time
+	remembered map[string]string // newly created window/block -> session mappings, guarded by mu
 }
 
 var (
@@ -160,18 +162,21 @@ func (h *Host) look(ctx context.Context, fresh bool) (*rexView, error) {
 		h.mu.Unlock()
 		return nil, err
 	}
-	if !fresh && h.view != nil && time.Since(h.viewAt) < rexViewReuse {
+	if !fresh && h.view != nil && !h.viewAt.IsZero() && time.Since(h.viewAt) < rexViewReuse {
 		v := h.view
 		h.mu.Unlock()
 		return v, nil
 	}
+	gen := h.gen
 	h.mu.Unlock()
 
 	refs, err := h.c.Sessions(ctx)
 	if err != nil {
 		err = rexErr(err)
 		h.mu.Lock()
-		h.failedAt, h.failErr = time.Now(), err
+		if h.gen == gen {
+			h.failedAt, h.failErr = time.Now(), err
+		}
 		h.mu.Unlock()
 		return nil, err
 	}
@@ -188,7 +193,9 @@ func (h *Host) look(ctx context.Context, fresh bool) (*rexView, error) {
 			if errors.Is(err, rexcli.ErrNotRunning) || errors.Is(err, rexcli.ErrNotInstalled) {
 				err = rexErr(err)
 				h.mu.Lock()
-				h.failedAt, h.failErr = time.Now(), err
+				if h.gen == gen {
+					h.failedAt, h.failErr = time.Now(), err
+				}
 				h.mu.Unlock()
 				return nil, err
 			}
@@ -202,7 +209,12 @@ func (h *Host) look(ctx context.Context, fresh bool) (*rexView, error) {
 	v := h.build(ctx, views)
 	h.mu.Lock()
 	h.failErr = nil
-	h.view, h.viewAt = v, time.Now()
+	if h.gen == gen {
+		h.view, h.viewAt = v, time.Now()
+		h.remembered = nil
+	} else if h.view == nil {
+		h.view = v
+	}
 	h.mu.Unlock()
 	return v, nil
 }
@@ -387,6 +399,10 @@ func rexAgent(sessionID, windowID, blockID, rawTitle string, p *rexcli.Process) 
 // sessionOf returns the session ID owning a window or block ID, refreshing the view once if unknown.
 func (h *Host) sessionOf(ctx context.Context, id string) (string, error) {
 	h.mu.Lock()
+	if sid := h.remembered[id]; sid != "" {
+		h.mu.Unlock()
+		return sid, nil
+	}
 	if h.view != nil {
 		if sid := h.view.session[id]; sid != "" {
 			h.mu.Unlock()
@@ -399,6 +415,12 @@ func (h *Host) sessionOf(ctx context.Context, id string) (string, error) {
 		return "", err
 	}
 	if sid := v.session[id]; sid != "" {
+		return sid, nil
+	}
+	h.mu.Lock()
+	sid := h.remembered[id]
+	h.mu.Unlock()
+	if sid != "" {
 		return sid, nil
 	}
 	return "", host.Mark(fmt.Errorf("rex: no session for %s", id), rexcli.ErrNotFound)
@@ -685,15 +707,18 @@ func (h *Host) remember(sessionID, windowID, blockID string) {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.view == nil {
-		h.view = &rexView{layout: &host.Layout{}, session: map[string]string{}, views: map[string]*rexcli.SessionView{}}
+	if h.remembered == nil {
+		h.remembered = map[string]string{}
 	}
 	if windowID != "" {
-		h.view.session[windowID] = sessionID
+		h.remembered[windowID] = sessionID
 	}
 	if blockID != "" {
-		h.view.session[blockID] = sessionID
+		h.remembered[blockID] = sessionID
 	}
+	h.gen++
+	h.viewAt = time.Time{}
+	h.failErr = nil
 }
 
 // Run types command into a block and presses enter.

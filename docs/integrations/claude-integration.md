@@ -113,7 +113,9 @@ model, else nothing, and Claude Code uses its own ID (#10365). A `--model <alias
 environment gives that tier (`opusplan` the Opus tier's), or is left out so the provider's default runs (a typed
 `/model` then types `/model default`, which puts the session back on it); `personad launch` maps or drops one that
 reaches it anyway, with a line on stderr. An alias asked for with `[1m]` keeps it on the model it maps to, as Claude
-Code's own resolution does (`opus[1m]` runs the Opus tier's model with the 1M window, declared or not). Plain `claude`,
+Code's own resolution does (`opus[1m]` runs the Opus tier's model with the 1M window, declared or not), except on a
+provider with `disable_one_million_suffix: true`, where tier-alias resolution, per-start gateway settings and
+`personad launch` keep the bare gateway IDs too (`withMarkerFor`, `resolveTierFor`). Plain `claude`,
 shell launchers and providers on Anthropic's own API keep the alias (`TestProviderEnvNeverWritesTierAlias`,
 `TestProviderModelArg`, `TestManagedAliasModelArg`, `TestHerdrSetModelMapsATierAliasOnAGatewayProvider`).
 
@@ -419,7 +421,11 @@ running Agent to another provider".
   and herdr reports the agent blocked. A launcher switch about to be carried out (a message with `apply_switch` or
   `switch_now`, or `session.switch`) answers it with the first choice when that one is selected, waits up to 10 s for the
   question to go and the agent to be idle, and goes on; it never picks the credits or the wait in the terminal. Any other
-  dialog, or the question with another choice selected, still makes the switch wait (`switch_busy`).
+  dialog, or the question with another choice selected, still makes the switch wait (`switch_busy`). The assistant
+  makes a screen card of the question; its approval guard on `agent_switch` and `agents_switch` (queued switches
+  included) lets the switch through to the node only when that card, with stop and wait selected, is all the agent
+  waits on, and it is then switched with `agents/limit_continue` (#21797). Any other card, alone or beside it, still
+  refuses the switch. Node and assistant read the screen with the same matcher (`screen.LimitQuestionStopSelected`).
 - **Many at once** (`agents_switch`, #6008): when the user asks, the assistant moves a list of agents, or every running
   Claude Code agent on a computer and/or launcher, with one confirmation. One a usage limit stopped is switched with the
   continuation (`switch_now`); an idle one is switched with no message (node `session.switch`, capability
@@ -846,8 +852,8 @@ installs and updates it.
 - **Managed settings can keep the classic hooks away**: on a computer whose device management installs a Claude Code
   `managed-settings.json`, the built-in `cc-plugin-sec-default@builtin` guard can seat itself in the `prepend` tier and
   pass every `classic.*` event over user-tier plugins to the `append` tier. Persona cannot and does not work around that
-  organization policy. After a main-loop turn uses tools but no `classic.PreToolUse` reaches the plugin, the plugin adds
-  `classic_passed_over: true` to `/poll`; the node stops authorizing plugin permissions for that session, refuses a
+  organization policy. After two consecutive main-loop turns use hook-eligible tools without a `classic.PreToolUse`,
+  the plugin adds `classic_passed_over: true` to `/poll`. The node stops authorizing plugin permissions, refuses a
   direct `/permission` call with `passthrough`, withdraws any active plugin permission card, and does not set
   `capabilities.approve` from the plugin alone. A blocked row says the request must be approved on the computer or the
   session started from Persona in a terminal engine (herdr, Orca, and the rest) to approve from the phone, in `en`,
@@ -981,7 +987,8 @@ Before, its status file's `idle` was listed `idle`, which the hub takes as seen:
 - **The old way:** when the link cannot be opened at all (no app handles it), nothing was started, and the session is resumed as before. So is any session the index does not list.
 - **macOS only** (`claudeDesktopOpens`): on Windows the index is read for the list alone; the app is never asked to open a session, and a send is handled as it was before the index was read there (a session nothing runs is a stopped agent).
 - **Launcher and model:** the app resumes the session with its own settings. A launcher or model picked on the phone for resuming does not apply to it.
-- Tests: `node/claudedesktop_open_test.go`.
+- **Capabilities while resting:** `decorateClaudeDesktop` (`node/desktop_workspaces.go`) gives resting `claude_desktop` rows explicit `capabilities` (`read: true`, `modes: false`, `queue_edit: false`, `queue_send_now: false`) without overwriting live `outsideCapabilities`, setting `send: true` only when `claudeDesktopOpens` is enabled and the session can be woken through `sendThroughDesktopApp` (indexed `local` id or active pending `claude-desktop` import) or `desktopWentOn` (unarchived successor). `newDesktopSession` and `resumeDesktopSession` (`node/claudedesktop_new.go`) return matching capabilities.
+- Tests: `node/claudedesktop_open_test.go`, `node/claudedesktop_offline_caps_test.go`.
 
 ### New sessions in the desktop app
 
@@ -1105,7 +1112,7 @@ below; [rolling-upgrade-compatibility.md](../protocol/rolling-upgrade-compatibil
 | --- | --- | --- |
 | `node.sock` | File exists and `{"kind":"ping"}` receives a response through real `serveSock` | Missing / unreachable: fail |
 | `runtime.sock` | File exists and connects | Missing: warn (ignore if runtimes unused); unreachable: fail |
-| `claude-settings.json`, `claude-hooks` (with `claude-live-replies/`), `assistant-settings.json`, `assistant-hooks`, `mcp.json`, `agent-plugin` | Byte-for-byte compare with **what this binary would generate now**: current / stale (different or plugin files missing, identified in items) / missing | stale: warn; missing hooks / settings / MCP: fail; missing `agent-plugin`: warn (only persona-office skill absent). `agent-plugin` compares its current version directory, `agent-plugin/<version>/`; the unversioned plugin of a node before #16265 is stale with the item `unversioned` |
+| `claude-settings.json`, `claude-hooks` (with `claude-live-replies/`), `assistant-settings.json`, `assistant-hooks`, `mcp.json`, `agent-plugin` | Byte-for-byte compare with **what this binary would generate now**: current / stale (different or plugin files missing, identified in items) / missing | stale: warn; missing hooks / settings / MCP: fail; missing `agent-plugin`: warn (only persona-office skill absent). `agent-plugin` compares its current version directory, `agent-plugin/<version>/`, as built from the built-ins and the extension skills the node keeps in `agent-plugin/extension-skills`; another version recorded as current is stale with the item `not current <version>`; the unversioned plugin of a node before #16265 is stale with the item `unversioned` |
 | `command-paths` | Hook / MCP commands in those files (first word parsed following `shellQuote` syntax) point to existing executable programs | Unusable: fail |
 | `claude-version` | Local Claude version ≥ `pluginMinVersion`, supporting `--plugin-dir` | Unreadable / too old: warn (`--settings` fallback still works); read nothing although the shell found claude: warn with state `unanswered`, which readiness treats as unknown rather than missing |
 | `herdr` | Herdr API socket connects | Unreachable: warn; engine selected by hub on connection, not stored locally; ignore for other engines |
@@ -1114,7 +1121,7 @@ below; [rolling-upgrade-compatibility.md](../protocol/rolling-upgrade-compatibil
 | `launchd-process-type` (Mac only) | The resident node's installed LaunchAgent in `~/Library/LaunchAgents` has `ProcessType=Interactive`, and launchd runs it that way (`launchctl print`: `spawn type = interactive`). When both supported definitions exist, inspect the one launchd has loaded (docs/server/server.md "Scheduling and privacy on the Mac") | Missing / other value / loaded from an older plist: warn; no agent: ok |
 | `path-access` (not on Windows) | Reads what a claude start reads (Claude Code's directory, `settings.json`, `settings.local.json`, `CLAUDE.md`, the symlinks in `skills`, `commands`, `agents`; each working directory and its `.claude/` ones) in a child that is killed after a 3 s stall (a whole run: at most 15 s); asked of the running node when there is one | Blocked in Claude Code's directory: fail; only in a working directory: warn |
 
-- Comparison and `--fix` share `generatedFiles`; startup `writeClaudeConfig` and fix use `writeGeneratedConfig`, so current means what node restart would write. `agent-plugin` comparison lives in `assistantskills.PluginIssues`; `WritePlugin` now skips only when no differences are reported (previous stamp-only check never repaired deleted files if the stamp remained).
+- Comparison and `--fix` share `generatedFiles`; startup `writeClaudeConfig` and fix use `writeGeneratedConfig`, so current means what node restart would write. `agent-plugin` comparison lives in `assistantskills.PluginIssues`, which compares against the store of extension skills for Agents too, so `--fix` rebuilds the version with them rather than with the built-ins alone; `WritePlugin` now skips only when no differences are reported (previous stamp-only check never repaired deleted files if the stamp remained).
 - Fix rewrites only Persona-generated files, only when stale / missing, and reports fixed. On a Mac, the command line's `--fix` also writes `ProcessType=Interactive` into the resident node's LaunchAgent and reloads it (the node restarts; the checks after it wait up to 15 s for the node's sockets to answer again); `node.doctor.fix` and a doctor running under that agent leave it alone and say so (docs/server/server.md "Scheduling and privacy on the Mac"). Does not touch global user settings or rebuild node sockets; restart node for that. **Use the binary actually running node**: generated files contain the current binary path; another binary's fix redirects hooks to itself.
 - JSON: `{"ok", "dir", "checks": [{"name", "status", "state", "detail", "hint", "items"}], "fixed": []}`. Fields always present, lists never null, check names and order fixed (`TestDoctorJSONIsStable`). `personad node doctor --json` is machine output and keeps the original zh-Hans human fields byte for byte under every terminal language.
 - Web machine page “What This Computer Can Do” (#2429) receives the same report shape via `node.doctor` / `node.doctor.fix` (`node/doctor_rpc.go`), full-role devices only. The RPC's optional `locale` words the human fields for a current page; without it the report remains canonical zh-Hans for old hubs, old readers and readiness. The hub forwards only an explicit `Accept-Language`, and an old node's report passes through unchanged. Capability grouping rules: `docs/server/machines.md` (“Doctor: what this computer can do”).
@@ -1592,3 +1599,18 @@ Claude Code has Allow All (`bypassPermissions`) in its Shift+Tab cycle only when
   (herdr), on a launcher Persona can tell, in a folder it can tell. Runtimes, Antigravity, Codex and sessions outside
   Persona's terminals keep the refusal. The restart is kept in the node's memory (shared by a resident node's Nodes), so
   a node restart forgets it rather than restarting the agent later without the user knowing.
+
+## Follow-ups inside a running terminal turn (#19397)
+
+Persona reuses Claude Code's native Send now for a message just submitted to a working terminal Agent. It presses
+only a verified native binding (`ctrl+enter` or `ctrl+x ctrl+s`) that the current screen advertises, and only when the transcript queue contains exactly that one message. A fresh colored screen must show that message and an empty input box; drafts and dialogs refuse automatic keys.
+It never uses the peer inbox's `priority: now`, Escape, a new prompt or a custom hook injection to force delivery.
+
+Success requires the exact message's `queue-operation remove` with `reason: "absorbed_mid_turn"`, not just a missing
+screen hint. Unknown hints, another queued message or missing identity keep the normal queue; an uncertain key/write
+is never replayed. Native AskUserQuestion cards still answer the original waiting PermissionRequest hook directly.
+
+Measured on Claude Code2.1.332 in an isolated terminal: ctrl+enter absorbed the follow-up mid-turn while the original
+60-second foreground command continued in the background and completed normally. Model consumption is separate from
+queue acceptance and is verified with an explicit marker before that original command finishes. The peer inbox's
+`next` can also be absorbed at a later tool boundary; its `now` cuts the current turn and is not equivalent to TUI Send now.

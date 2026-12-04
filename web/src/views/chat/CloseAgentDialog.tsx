@@ -154,6 +154,9 @@ function CloseAgentDialogView({
     const activeFeatures = featuresControlled ? resolvedFeatures : getState().features;
     const now = current && closing(current, session, activeFeatures, refused);
     if (!current || !now || now.offer === "no" || now.offer === "busy") {
+      // never a press that does nothing: it says why nothing was sent
+      if (!current) notify(t("close-agent.already_closed"), "info");
+      else if (now?.offer === "no") notify(t("close-agent.nothing_to_close"), "info");
       onClose();
       return;
     }
@@ -210,7 +213,7 @@ function CloseAgentDialogView({
           <Button tone="quiet" onClick={onClose}>
             {t("common.cancel")}
           </Button>
-          {shown.offer !== "busy" && (
+          {shown.offer !== "busy" && shown.offer !== "no" && (
             <Button tone="danger" busy={pending} disabled={!cleanupReady(wt, cleanup)} onClick={go}>
               {shown.why ? t("close-agent.close_anyway") : shown.offer === "archive" ? t("close-agent.archive_close") : t("close-agent.close_agent")}
             </Button>
@@ -219,8 +222,8 @@ function CloseAgentDialogView({
       }
     >
       {shown.why && <p className="text-meta leading-relaxed font-medium text-red" data-close-busy={shown.why}>{closeBusyText(shown.why)}</p>}
-      <p className={cx("text-meta leading-relaxed text-ink-2", shown.why && "mt-2")}>{shown.offer === "busy" ? t("agentmenus.close_busy") : detail}</p>
-      {wt && shown.offer !== "busy" && <WorktreeCleanup st={wt} value={cleanup} onChange={setCleanup} />}
+      <p className={cx("text-meta leading-relaxed text-ink-2", shown.why && "mt-2")} data-close-offer={shown.offer}>{shown.offer === "busy" ? t("agentmenus.close_busy") : shown.offer === "no" ? t("close-agent.nothing_to_close") : detail}</p>
+      {wt && shown.offer !== "busy" && shown.offer !== "no" && <WorktreeCleanup st={wt} value={cleanup} onChange={setCleanup} />}
     </Dialog>
   );
 }

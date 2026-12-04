@@ -3,20 +3,26 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 var taskWorkspaceTools = []string{
 	"workspace_directions", "workspace_repositories", "workspace_profiles", "workspace_attention_prefs",
+	"workspace_hierarchy_get", "workspace_hierarchy_set", "workspace_split", "workspace_merge",
+	"workspace_write_conflicts", "workspace_merge_train",
+	"workspace_decision_groups", "workspace_decisions_batch", "workspace_reorganize", "workspace_retitle", "workspace_task_trace",
 }
 
-func TestTaskWorkspaceConfigToolsStayDeferred(t *testing.T) {
+func TestTaskWorkspaceToolsStayDeferred(t *testing.T) {
 	st := &memStore{}
 	if err := st.PutSetting(t.Context(), settingsKey, map[string]bool{"tasks_kernel": true}); err != nil {
 		t.Fatal(err)
@@ -37,6 +43,11 @@ func TestTaskWorkspaceConfigToolsStayDeferred(t *testing.T) {
 		if !ok || len(tools) == 0 {
 			t.Fatal("assistant discovery list is empty")
 		}
+		for _, name := range []string{"todo_split", "todo_merge"} {
+			if !slices.ContainsFunc(tools, func(tool proto.Tool) bool { return tool.Name == name }) {
+				t.Errorf("legacy tool %s missing from discovery", name)
+			}
+		}
 		var found, resident []string
 		for _, tool := range tools {
 			if slices.Contains(taskWorkspaceTools, tool.Name) {
@@ -54,7 +65,7 @@ func TestTaskWorkspaceConfigToolsStayDeferred(t *testing.T) {
 			want = nil
 		}
 		if !slices.Equal(found, want) {
-			t.Errorf("configuration tools = %v, want %v", found, want)
+			t.Errorf("workspace tools = %v, want %v", found, want)
 		}
 		return resident
 	}
@@ -76,6 +87,116 @@ func TestTaskWorkspaceConfigToolsStayDeferred(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(taskWorkspaceEnv(t, st), true, false)
+}
+
+func TestTaskWorkspaceOrchestrationToolsPostgres(t *testing.T) {
+	e, _ := workspaceOrchestrationPostgres(t)
+	source, target := e.create("Original plan"), e.create("Revised plan")
+	call := func(name, args string) []byte {
+		t.Helper()
+		out := repositoryAddCall(t.Context(), e.s, name, args)
+		if out.IsError || len(out.Content) != 1 {
+			t.Fatalf("%s: %+v", name, out)
+		}
+		return []byte(out.Content[0].Text)
+	}
+	split := pureCoreJSON[assistantwire.WorkspaceSplitResult](t,
+		call("workspace_split", fmt.Sprintf(`{"id":%q,"children":[{"title":"Prepare the release"}]}`, source.ID)))
+	if len(split.Children) != 1 {
+		t.Fatalf("workspace_split: %+v", split)
+	}
+	child := split.Children[0].ID
+	set := pureCoreJSON[assistantwire.WorkspaceHierarchyLink](t,
+		call("workspace_hierarchy_set", fmt.Sprintf(`{"task_id":%q,"part_of":""}`, child)))
+	if set.TaskID != child || set.PartOf != "" {
+		t.Fatalf("workspace_hierarchy_set: %+v", set)
+	}
+	call("workspace_hierarchy_set", fmt.Sprintf(`{"task_id":%q,"part_of":%q}`, child, source.ID))
+	childTree := pureCoreJSON[assistantwire.WorkspaceHierarchy](t,
+		call("workspace_hierarchy_get", fmt.Sprintf(`{"task_id":%q}`, child)))
+	if childTree.Parent == nil || childTree.Parent.ID.String() != source.ID || childTree.Parent.Title != assistantwire.TaskTitle(source.Title) {
+		t.Fatalf("tool parent summary = %+v", childTree.Parent)
+	}
+	merge := pureCoreJSON[assistantwire.WorkspaceMergeResult](t,
+		call("workspace_merge", fmt.Sprintf(`{"target_id":%q,"source_id":%q}`, target.ID, source.ID)))
+	if !slices.Equal(merge.ReparentedChildren, []assistantwire.TaskID{child}) {
+		t.Fatalf("workspace_merge: %+v", merge)
+	}
+	httpTree := e.must(http.MethodGet, taskWorkspacePrefix+"/hierarchy/"+target.ID, "").Body.String()
+	toolTree := call("workspace_hierarchy_get", fmt.Sprintf(`{"task_id":%q}`, target.ID))
+	if string(toolTree) != strings.TrimSpace(httpTree) {
+		t.Fatalf("tool hierarchy differs from HTTP: %s, HTTP %s", toolTree, httpTree)
+	}
+	if got := pureCoreJSON[assistantwire.WorkspaceHierarchy](t, toolTree); len(got.ChildItems) != 1 ||
+		got.ChildItems[0].ID != child || got.ChildItems[0].Title != "Prepare the release" {
+		t.Fatalf("tool child summary = %+v", got.ChildItems)
+	}
+}
+
+func TestTaskWorkspaceGovernanceToolsPostgres(t *testing.T) {
+	e, st := workspaceOrchestrationPostgres(t)
+	setSettings(t, e.s, func(v *Settings) { v.Main = "c1" })
+	task := e.create("Publish the package")
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	call := func(name, args string) proto.ToolResult { return repositoryAddCall(ctx, e.s, name, args) }
+	text := func(out proto.ToolResult) string {
+		t.Helper()
+		if out.IsError || len(out.Content) != 1 {
+			t.Fatalf("tool result: %+v", out)
+		}
+		return out.Content[0].Text
+	}
+	assertDirection := func(want string) {
+		t.Helper()
+		row, err := st.GetTodo(ctx, task.ID)
+		mustDo(t, err)
+		if row.DirectionID != want {
+			t.Fatalf("direction = %q, want %q", row.DirectionID, want)
+		}
+	}
+	confirm := func(name, args string, allow bool, before func()) proto.ToolResult {
+		t.Helper()
+		done := make(chan proto.ToolResult, 1)
+		go func() { done <- call(name, args) }()
+		card, ok := awaitCard(e.s)
+		if !ok || !card.OwnerProposal || card.ToolName != name || card.SessionID != "c1" || len(card.ToolInput) == 0 {
+			t.Fatalf("%s did not present a request for owner confirmation: %+v", name, card)
+		}
+		before()
+		answerCard(t, e.s, card.ID, proto.Resolution{Allow: &allow})
+		select {
+		case out := <-done:
+			return out
+		case <-ctx.Done():
+			t.Fatalf("%s still waiting: %v", name, ctx.Err())
+			return proto.ToolResult{}
+		}
+	}
+	for _, read := range []struct{ tool, args, method, path string }{
+		{"workspace_decision_groups", `{}`, http.MethodGet, "/decisions/groups"},
+		{"workspace_task_trace", fmt.Sprintf(`{"task_id":%q}`, task.ID), http.MethodGet, "/tasks/" + task.ID + "/trace"},
+		{"workspace_retitle", `{"dry_run":true}`, http.MethodPost, "/retitle?manager=assistant&dry_run=1"},
+	} {
+		want := e.must(read.method, taskWorkspacePrefix+read.path, "").Body.String()
+		if got := text(call(read.tool, read.args)); got != strings.TrimSpace(want) {
+			t.Errorf("%s = %s, HTTP = %s", read.tool, got, want)
+		}
+	}
+	organize := fmt.Sprintf(`{"ids":[%q],"direction_id":"dir_release"}`, task.ID)
+	if out := confirm("workspace_reorganize", organize, false, func() { assertDirection("") }); !out.IsError {
+		t.Fatalf("declined reorganization = %+v", out)
+	}
+	assertDirection("")
+	text(confirm("workspace_reorganize", organize, true, func() { assertDirection("") }))
+	assertDirection("dir_release")
+	batch := fmt.Sprintf(`{"items":[{"task_id":%q,"option":"Wait","expected_ask_id":"decision@2026-11-26T10:01:00Z","expected_asked_at":"2026-11-26T10:01:00Z"}]}`, task.ID)
+	out := confirm("workspace_decisions_batch", batch, true, func() { assertDirection("dir_release") })
+	receipt := pureCoreJSON[assistantwire.WorkspaceDecisionReceipt](t, []byte(text(out)))
+	if receipt.Succeeded != 0 || receipt.Failed != 1 || len(receipt.Results) != 1 ||
+		receipt.Results[0].Error == nil || receipt.Results[0].Error.Code != assistantwire.WorkspaceDecisionAskStale {
+		t.Fatalf("workspace_decisions_batch did not use the same round checks: %+v", receipt)
+	}
 }
 
 func TestTaskWorkspaceConfigToolWritesAwaitTheOwnerPostgres(t *testing.T) {

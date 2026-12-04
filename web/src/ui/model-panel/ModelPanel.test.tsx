@@ -116,6 +116,7 @@ interface Opts {
   quotas?: Readonly<Record<string, LauncherQuotaAnswer>>;
   header?: React.ReactNode;
   held?: boolean;
+  scope?: "agent" | "assistant";
 }
 
 async function open(o: Opts = {}) {
@@ -129,7 +130,7 @@ async function open(o: Opts = {}) {
         onClose={onClose}
         providers={extra.providers ?? o.providers ?? [claude(), codex()]}
         state={extra.state ?? o.state ?? baseState}
-        scope="agent"
+        scope={o.scope ?? "agent"}
         onPick={onPick}
         onApplyCurrent={onApplyCurrent}
         onReload={o.onReload}
@@ -252,16 +253,16 @@ describe("the model panel", () => {
     expect(document.body.querySelector('[data-panel-launcher="claude"] [data-weekly-remaining]')?.className).toContain("bg-accent");
   });
 
-  it("shows a known model's price tier and per-million flyout details, with nothing when price is unknown", async () => {
+  it("says a known model's input / output price on its row and every figure in its flyout, and an unknown one as unknown", async () => {
     const priced = claude({
       models: [
         {
           id: "opus",
           name: "Opus 5.5",
           efforts: EFFORTS,
-          price: { input: 4, output: 20, cache_read: 0.2 },
+          price: { input: 4, output: 20, cache_read: 0.2, cache_write: 5, cache_write_1h: 8 },
         },
-        { id: "unknown", name: "Unknown", efforts: [] },
+        { id: "unknown", name: "Unknown", efforts: EFFORTS },
       ],
     });
     await open({
@@ -269,14 +270,52 @@ describe("the model panel", () => {
       state: { current: null, recommended: ["claude"] },
     });
     act(() => launcher("claude").click());
-    expect(row("Opus").querySelector("[data-price-tier]")?.getAttribute("data-price-tier")).toBe("3");
-    expect(row("Unknown").querySelector("[data-price-tier]")).toBeNull();
+    const figure = row("Opus").querySelector("[data-row-price]")!;
+    expect(figure.querySelector("[aria-hidden]")?.textContent).toBe("$4 / $20");
+    expect(figure.getAttribute("title")).toBe("每 1M token：输入 $4，输出 $20");
+    expect(figure.querySelector(".sr-only")?.textContent).toBe("每 1M token：输入 $4，输出 $20");
+    expect(row("Opus").querySelector("[data-price-tier]")).toBeNull();
+    // the price gives way first (layout jsdom can't measure): its box comes after the name and the row's buttons, before
+    // the setup, starts at no width and takes only the room left, and is one line that hides the figures rather than cut
+    // them when they don't fit there
+    const room = figure.closest<HTMLElement>("[data-row-price-room]")!;
+    const line = [...room.parentElement!.children];
+    expect(line.indexOf(room)).toBeGreaterThan(line.indexOf(row("Opus").querySelector("[data-row-customize]")!));
+    expect(line.indexOf(room)).toBe(line.indexOf(row("Opus").querySelector("[data-row-setup]")!.parentElement!) - 1);
+    expect(room.className.split(" ")).toEqual(expect.arrayContaining(["flex-1", "min-w-0", "h-5", "flex-wrap", "overflow-hidden"]));
+    expect(figure.className).toContain("shrink-0");
+    expect(figure.className).not.toContain("truncate");
+    // no figure is made up for a model without a price
+    expect(row("Unknown").querySelector("[data-row-price], [data-row-price-room]")).toBeNull();
     act(() => row("Opus").querySelector<HTMLButtonElement>("[data-row-customize]")!.click());
     await flush();
-    expect(flyout()!.textContent).toContain("每 1M token");
-    expect(flyout()!.textContent).toContain("输入 $4");
-    expect(flyout()!.textContent).toContain("输出 $20");
-    expect(flyout()!.textContent).toContain("缓存读取 $0.2");
+    const details = flyout()!.querySelector("[data-model-price]")!;
+    expect(details.textContent).toContain("每 1M token");
+    expect([...details.querySelectorAll("dt")].map((d) => d.textContent)).toEqual(["输入", "输出", "缓存读取", "5 分钟", "1 小时"]);
+    expect([...details.querySelectorAll("dd")].map((d) => d.textContent)).toEqual(["$4", "$20", "$0.2", "$5", "$8"]);
+    // the two cache writes under one heading, as they cost differently: a heading outside the lists, no term without a
+    // figure, the two durations a list of their own after it
+    const heading = details.querySelector("[data-price-heading]")!;
+    expect(heading.textContent).toBe("缓存写入");
+    expect(heading.closest("dl")).toBeNull();
+    expect(heading.nextElementSibling?.tagName).toBe("DL");
+    expect([...heading.nextElementSibling!.querySelectorAll("dt")].map((d) => d.textContent)).toEqual(["5 分钟", "1 小时"]);
+    for (const dl of details.querySelectorAll("dl")) expect(dl.querySelectorAll("dt").length).toBe(dl.querySelectorAll("dd").length);
+    act(() => row("Unknown").querySelector<HTMLButtonElement>("[data-row-customize]")!.click());
+    await flush();
+    expect(flyout()!.querySelector("[data-model-price]")).toBeNull();
+    expect(flyout()!.querySelector("[data-price-unknown]")?.textContent).toBe("价格未知");
+  });
+
+  it("draws no price in a Persona chat's panel, not even an unknown one", async () => {
+    const priced = claude({ models: [{ id: "opus", name: "Opus 5.5", efforts: EFFORTS, price: { input: 4, output: 20 } }] });
+    await open({ providers: [priced], state: { current: null, recommended: ["claude"] }, scope: "assistant" });
+    act(() => launcher("claude").click());
+    expect(row("Opus").querySelector("[data-row-price]")).toBeNull();
+    act(() => row("Opus").querySelector<HTMLButtonElement>("[data-row-customize]")!.click());
+    await flush();
+    expect(flyout()).not.toBeNull();
+    expect(flyout()!.querySelector("[data-model-price], [data-price-unknown]")).toBeNull();
   });
 
   it("a pick waits for the chat: applied, it goes into Recent and the panel closes", async () => {
@@ -642,13 +681,49 @@ describe("launcher-first acceptance #10249", () => {
       if (header.dataset.panelLauncher === "account-2") {
         expect(header.textContent).toContain("当前");
         expect(header.textContent).not.toContain("Opus 5.5");
-      } else expect(header.textContent).toContain("Claude Code · Opus 5.5 · 3 个模型");
+      } else expect(header.textContent).toContain("Opus 5.5 · 3 个模型");
     }
+    // four-dimension picker: on a narrow screen the launchers sit under their engine's heading, each named by its channel
+    const group = document.body.querySelector<HTMLElement>('[data-panel-axis-group="claude"]')!;
+    expect(group.getAttribute("aria-label")).toBe("Claude Code");
+    expect(group.querySelectorAll("[data-panel-launcher]")).toHaveLength(7);
     act(() => launcher("account-4").click());
     const wanted = document.body.querySelector<HTMLElement>('[data-panel-row="model:account-4\\a sonnet"]')!;
     act(() => wanted.click());
     await flush();
     expect(onPick).toHaveBeenCalledWith({ provider: "account-4", model: "sonnet" });
+  });
+
+  it("groups a gateway's launcher and the hub's route for it as one row under each engine, its direct API apart", async () => {
+    const providers: PanelProvider[] = [
+      claude(),
+      claude({ id: "relaygate", name: "RelayGate" }),
+      claude({ id: "relaygate_api", name: "RelayGate" }),
+      claude({ id: "execution:relaygate:claude", name: "RelayGate · Claude Code", runtime: "claude", channel: "relaygate" }),
+      codex({ id: "relaygate-codex", name: "RelayGate Codex", unavailable: undefined }),
+      codex({ id: "execution:relaygate:codex", name: "RelayGate · Codex", runtime: "codex", channel: "relaygate", unavailable: undefined }),
+      codex({ id: "execution:relaygate:omp", name: "RelayGate · Oh My Pi", engine: "omp", runtime: "omp", channel: "relaygate", unavailable: undefined }),
+    ];
+    await open({ providers, state: { current: null, recommended: [] } });
+    const ids = (runtime: string) => [...document.body.querySelectorAll<HTMLElement>(`[data-panel-axis-group="${runtime}"] [data-panel-launcher]`)].map((el) => el.dataset.panelLauncher);
+    expect(ids("claude")).toEqual(["claude", "relaygate", "relaygate_api"]);
+    expect(ids("codex")).toEqual(["relaygate-codex"]);
+    expect(ids("omp")).toEqual(["execution:relaygate:omp"]);
+    for (const runtime of ["claude", "codex", "omp"]) {
+      const names = [...document.body.querySelectorAll<HTMLElement>(`[data-panel-axis-group="${runtime}"] [data-panel-launcher] .truncate`)].map((el) => el.textContent);
+      expect(new Set(names).size).toBe(names.length);
+      expect(names.some((n) => / · (Claude Code|Codex|Oh My Pi)$/.test(n ?? ""))).toBe(false);
+    }
+  });
+
+  it("keeps the hub's route as the gateway's row when it is the one that runs", async () => {
+    const providers: PanelProvider[] = [
+      claude({ id: "relaygate", name: "RelayGate" }),
+      claude({ id: "execution:relaygate:claude", name: "RelayGate · Claude Code", runtime: "claude", channel: "relaygate" }),
+    ];
+    await open({ providers, state: { current: { provider: "execution:relaygate:claude", model: "opus" }, recommended: [] } });
+    const ids = [...document.body.querySelectorAll<HTMLElement>('[data-panel-axis-group="claude"] [data-panel-launcher]')].map((el) => el.dataset.panelLauncher);
+    expect(ids).toEqual(["execution:relaygate:claude"]);
   });
 
   it("without a current launcher starts all twelve collapsed, never hiding a launcher in another bucket", async () => {
@@ -848,16 +923,16 @@ describe("model families", () => {
     });
     act(() => launcher("claude-max").click());
     expect([...document.body.querySelectorAll("[data-panel-family]")].map((f) => f.getAttribute("aria-label"))).toEqual(["Claude"]);
-    expect(names()).toEqual(["Default (recommended)", "Fable 5.2", "Opus 5.5"]);
+    expect(names()).toEqual([t("ui-modelpanel.default_recommended"), "Fable 5.2", "Opus 5.5"]);
     expect(row("Opus 5.5").querySelector("[data-row-latest]")?.textContent).toBe("最新");
-    expect(row("Default (recommended)").querySelector("[data-row-latest]")).toBeNull();
+    expect(row(t("ui-modelpanel.default_recommended")).querySelector("[data-row-latest]")).toBeNull();
 
     const claudeFold = fold("claude");
     expect(claudeFold.textContent).toBe("更早版本 · 3");
     expect(claudeFold.getAttribute("aria-label")).toBe("Claude：显示 3 个更早版本");
     expect(claudeFold.getAttribute("aria-expanded")).toBe("false");
     act(() => claudeFold.click());
-    expect(names()).toEqual(["Default (recommended)", "Fable 5.2", "Fable 5", "Opus 5.5", "Opus 4.8", "Opus 4.7"]);
+    expect(names()).toEqual([t("ui-modelpanel.default_recommended"), "Fable 5.2", "Fable 5", "Opus 5.5", "Opus 4.8", "Opus 4.7"]);
     expect(fold("claude").getAttribute("aria-expanded")).toBe("true");
     expect(fold("claude").textContent).toBe("收起更早版本");
     act(() => fold("claude").click());
@@ -877,7 +952,7 @@ describe("model families", () => {
         starting: true,
       },
     });
-    expect(names()).toEqual(["Default (recommended)", "Fable 5.2", "Opus 5.5", "Opus 4.7"]);
+    expect(names()).toEqual([t("ui-modelpanel.default_recommended"), "Fable 5.2", "Opus 5.5", "Opus 4.7"]);
     expect(fold("claude").textContent).toBe("更早版本 · 2");
     const now = row("Opus 4.7");
     expect(now.hasAttribute("data-current")).toBe(true);
@@ -926,7 +1001,7 @@ describe("model families", () => {
       "Acme Custom 1",
       "vendor/model-x",
     ]);
-    expect(row("Default (recommended)").closest("[data-panel-family]")).toBeNull();
+    expect(row(t("ui-modelpanel.default_recommended")).closest("[data-panel-family]")).toBeNull();
 
     const glmRow = row("GLM 5.3");
     act(() => glmRow.focus());
@@ -934,5 +1009,39 @@ describe("model families", () => {
     expect(document.activeElement).toBe(row("Acme Custom 1"));
     await key(row("Acme Custom 1"), "ArrowUp");
     expect(document.activeElement).toBe(glmRow);
+  });
+
+  it("aligns the hover glide highlight relative to the scroll container even inside positioned quick-pick groups (#22232)", async () => {
+    localStorage.setItem(panelStoreKey("agent", "favorites"), JSON.stringify([{ uid: "f1", provider: "claude", model: "opus" }]));
+    act(() => {
+      root.render(
+        <ModelPanel
+          anchor={anchor}
+          onClose={vi.fn()}
+          providers={[claude(), codex()]}
+          state={{ current: { provider: "claude", model: "opus" }, recommended: ["claude"] }}
+          scope="agent"
+          follow={{ active: true, label: "Follow model settings", detail: "Claude Code · Opus 5.5", onFollow: () => true }}
+          onPick={vi.fn(async () => true)}
+        />,
+      );
+    });
+    await flush();
+    const list = document.body.querySelector<HTMLElement>('[role="group"][aria-label]')!;
+    const glide = list.querySelector<HTMLElement>("[aria-hidden].pointer-events-none")!;
+    const quickRow = document.body.querySelector<HTMLElement>("[data-panel-quick] [data-panel-row]")!;
+    expect(quickRow).not.toBeNull();
+    // Simulate real browser geometry where data-panel-quick is positioned below FollowRow
+    list.scrollTop = 12;
+    vi.spyOn(list, "getBoundingClientRect").mockReturnValue(new DOMRect(100, 200, 320, 400));
+    vi.spyOn(quickRow, "getBoundingClientRect").mockReturnValue(new DOMRect(108, 276, 304, 36));
+
+    act(() => {
+      quickRow.dispatchEvent(new PointerEvent("pointermove", { bubbles: true }));
+    });
+    expect(glide.style.opacity).toBe("1");
+    expect(glide.style.transform).toBe("translate(8px, 88px)");
+    expect(glide.style.width).toBe("304px");
+    expect(glide.style.height).toBe("36px");
   });
 });

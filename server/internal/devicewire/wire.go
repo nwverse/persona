@@ -293,7 +293,9 @@ type Config struct {
 	NodePackagesProxy string             `json:"node_packages_proxy,omitempty"`
 	DevelopmentTarget *DevelopmentTarget `json:"development_target,omitempty"`
 	PublishedTarget   *DevelopmentTarget `json:"published_target,omitempty"`
-	DevelopmentHold   bool               `json:"development_hold,omitempty"`
+	// ManagerFromGeneration asks independent Managers to follow a verified package for this Hub build.
+	ManagerFromGeneration int64 `json:"manager_from_generation,omitempty"`
+	DevelopmentHold       bool  `json:"development_hold,omitempty"`
 	// LinkPingMS / LinkPingTimeoutMS: the heartbeats of the links and streams, hub.json's link section (0: the
 	// protocol's, link.PingEvery / PingTimeout; tests shorten them). The manager tells Persona Link them too.
 	LinkPingMS        int `json:"link_ping_ms,omitempty"`
@@ -574,6 +576,8 @@ var Routes = []string{
 	"DELETE /api/v1/sessions/{mid}/{sid}/held/{msg}",
 	"GET /api/v1/machines/{mid}/codex/{sid}/takeover",
 	"POST /api/v1/machines/{mid}/codex/{sid}/takeover",
+	"GET /api/v1/machines/{mid}/claude/{sid}/takeover",
+	"POST /api/v1/machines/{mid}/claude/{sid}/takeover",
 	"POST /api/v1/machines/{mid}/reconnect",
 	"PUT /api/v1/machines/{mid}/engine",
 	"GET /api/v1/machines/{mid}/herdr",

@@ -63,7 +63,7 @@ struct SettingsView: View {
             }
             .accessibilityIdentifier("settings-list")
             .themedPage()
-            .pageSearchable(text: $search, placement: .navigationBarDrawer(displayMode: .always), prompt: String(localized: "Search Settings"))
+            .modifier(SettingsSearchable(text: $search, prompt: String(localized: "Search Settings")))
             .onChange(of: search) { searchResults = SettingsCatalog.search(search, for: model) }
             .onChange(of: model.assistantManagerID) {
                 model.settingsPath = NavigationPath()
@@ -107,6 +107,15 @@ struct SettingsView: View {
                 .navigationBarTitleDisplayMode(.large)
                 #endif
         }
+    }
+
+    /// Under vertical side bars (iPhone Duo outer display / open landscape, including `PadRoutes` compact cover), use
+    /// automatic placement instead of forcing `.navigationBarDrawer(displayMode: .always)`: forcing an always-pinned
+    /// drawer search bar inside vertical side bars makes UIKit's `_UISearchBarVisualProviderIOS` re-enter safe-area
+    /// layout during interactive back-swipe parallax transitions (#12777). Horizontal bars keep `.always` so Settings
+    /// search stays immediately visible on standard iPhones and iPads.
+    static func searchPlacement(verticalBars: Bool) -> SearchFieldPlacement? {
+        verticalBars ? nil : .navigationBarDrawer(displayMode: .always)
     }
 
     // MARK: Settings home's rows: the registry's core entries only (#13395, `SettingsRegistryTests`)
@@ -531,7 +540,7 @@ private struct SettingsDestinations: ViewModifier {
         case .phoneData: PhoneDataView()
         case .iphoneSetup:
             #if os(iOS)
-            IPhoneSetupView()
+            IPhoneSetupGate { IPhoneSetupView() }
             #else
             EmptyView()
             #endif
@@ -603,8 +612,8 @@ struct PhoneDataView: View {
         List {
             #if os(iOS)
             // Being operated by the assistant through a computer (docs/extensions/iphone.md): the guided setup, first,
-            // always offered on an iPhone (#8199).
-            IPhoneSetupEntry()
+            // offered on an iPhone (#8199) while the hub's phone-extra module is on (#13431).
+            if PhoneExtraModule.controlEntry.isOffered { IPhoneSetupEntry() }
             #endif
             Section {
                 ForEach(PhoneDataSource.onThisDevice) { s in
@@ -921,9 +930,15 @@ struct WelcomeView: View {
     @State private var pair: PairView.Start?
     @State private var guide: LinkTarget?
     @State private var showHelp = false
+    #if os(visionOS)
+    private static let pairTitle = String(localized: "Paste Pairing Link")
+    private static let pairIcon = Theme.Icon.pairing
+    fileprivate static let pairHint = String(localized: "Copy the pairing link from hub setup or from Devices › Connect a new device on a connected device.")
+    #else
     private static let pairTitle = String(localized: "Scan to connect a hub")
     private static let pairIcon = Theme.Icon.scanCode
     private static let pairHint = String(localized: "Setting up the hub shows a QR code; or, on a device that's already connected, open Devices in Settings (under Advanced › Devices & Pairing on Apple, or Advanced on Web) and choose Connect a new device.")
+    #endif
 
     var body: some View {
         GeometryReader { bounds in
@@ -1025,7 +1040,12 @@ struct PairView: View {
     @State private var connecting = false
     @State private var passwordMode: Bool
     @State private var error: String?
+    #if os(visionOS)
+    @State private var pairingLink = ""
+    @State private var linkError: String?
+    #else
     @State private var scanning = DataScannerViewController.isSupported && DataScannerViewController.isAvailable
+    #endif
     /// The code was refused as expired or used (401 invalid_token): say so, and offer to scan again.
     @State private var expired = false
     @State private var showOther = false
@@ -1039,7 +1059,15 @@ struct PairView: View {
     @State private var readingPhoto = false
     #endif
 
-    init(start: Start = .password) {
+    init() {
+        #if os(visionOS)
+        self.init(start: .scan)
+        #else
+        self.init(start: .password)
+        #endif
+    }
+
+    init(start: Start) {
         self.start = start
         _passwordMode = State(initialValue: start == .password)
     }
@@ -1052,30 +1080,44 @@ struct PairView: View {
                 Section {
                     Picker("Connection method", selection: $passwordMode) {
                         Text("Password sign-in").tag(true)
+                        #if os(visionOS)
+                        Text("Persona pairing link").tag(false)
+                        #else
                         Text("Scan or token").tag(false)
+                        #endif
                     }.pickerStyle(.segmented)
                 }
                 if passwordMode {
                     Section("Password sign-in") {
                         TextField("HTTPS hub address", text: $url).autocorrectionDisabled()
+                        #if os(visionOS)
+                        Text("Enter the connection password set by your administrator in the system sign-in window. Use a pairing link for self-signed certificates.")
+                            .font(Theme.Font.caption).foregroundStyle(.secondary)
+                        #else
                         Text("Enter the connection password set by your administrator in the system sign-in window. Use QR pairing for self-signed certificates.")
                             .font(Theme.Font.caption).foregroundStyle(.secondary)
+                        #endif
                     }
                 }
                 if !passwordMode && expired {
                     Section {
                         Label("This code has expired or was already used; get a new one", systemImage: Theme.Icon.error)
                             .font(Theme.Font.secondaryStrong).foregroundStyle(Theme.danger)
+                        #if !os(visionOS)
                         Button {
                             expired = false
                             error = nil
                             scanning = DataScannerViewController.isSupported && DataScannerViewController.isAvailable
                         } label: { Label("Scan again", systemImage: Theme.Icon.scanCode).lineLimit(1) }
                         .accessibilityIdentifier("pair.rescan")
+                        #endif
                     } footer: {
                         Text("Get a new code from setting up the hub, or on a connected device under Devices › Connect a new device in Settings (under Advanced › Devices & Pairing on Apple, or Advanced on Web).")
                     }
                 }
+                #if os(visionOS)
+                if !passwordMode && !other { linkSection }
+                #elseif os(iOS)
                 if !passwordMode && scanning && !other {
                     Section {
                         QRScanner { code in accept(code) }
@@ -1086,7 +1128,6 @@ struct PairView: View {
                         Text("Scan the QR code shown when the hub was set up, or the one from Devices › Connect a new device in Settings on a connected device (under Advanced › Devices & Pairing on Apple, or Advanced on Web).")
                     }
                 }
-                #if os(iOS)
                 if !passwordMode && !other && confirming == nil {
                     Section {
                         PhotosPicker(selection: $pickedPhoto, matching: .images) {
@@ -1138,6 +1179,45 @@ struct PairView: View {
             .modifier(PairSheetChrome(url: $url, token: $token, passwordMode: $passwordMode, connecting: connecting, connect: { await connect() }))
         }
     }
+
+    #if os(visionOS)
+    private var linkSection: some View {
+        Section {
+            TextField("Persona pairing link", text: $pairingLink)
+                .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                .privacySensitive()
+                .accessibilityIdentifier("pair.link")
+                .onChange(of: pairingLink) { _, _ in linkError = nil }
+            Button("Continue") { reviewLink() }
+                .disabled(pairingLink.isEmpty || connecting)
+                .accessibilityIdentifier("pair.link.confirm")
+            if let linkError {
+                Text(linkError).foregroundStyle(Theme.danger).font(Theme.Font.caption)
+            }
+        } footer: { Text(WelcomeView.pairHint) }
+    }
+
+    private func reviewLink() {
+        let link = pairingLink.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let url = URL(string: link), ServerConfig.isComputerLink(url) {
+            linkError = String(localized: "Open this link on the computer you're adding")
+            return
+        }
+        guard ServerConfig.isPairLink(link) else {
+            linkError = String(localized: "Invalid link")
+            return
+        }
+        guard let parsed = PairingLink(link: link),
+              let scheme = parsed.config.url.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = parsed.config.url.host(), !host.isEmpty else {
+            linkError = String(localized: "The pairing link is incomplete. Copy it again.")
+            return
+        }
+        error = nil
+        expired = false
+        confirming = PairConfirmation(parsed, paired: model.registry.hubs)
+    }
+    #endif
 
     /// Other ways: the address and the one-time code typed in, an SSH tunnel, and how the hub prints a code on its machine.
     @ViewBuilder private var otherWays: some View {
@@ -1232,6 +1312,7 @@ extension AppModel {
 }
 
 extension PairView {
+    #if os(iOS)
     /// Camera and a picked photo use the same confirmation and connection path (#11057).
     private func accept(_ code: String) {
         guard let link = PairingLink(link: code) else { return }
@@ -1243,7 +1324,6 @@ extension PairView {
         confirming = PairConfirmation(link, paired: model.registry.hubs)
     }
 
-    #if os(iOS)
     private func choosePhoto(_ item: PhotosPickerItem?) {
         guard let item, !readingPhoto else { return }
         pickedPhoto = nil
@@ -1272,8 +1352,8 @@ extension PairView {
     fileprivate func connect(link: PairingLink? = nil) async {
         if passwordMode { await passwordLogin(); return }
         let trimmedURL = url.trimmingCharacters(in: .whitespaces)
-        let trimmedToken = token.trimmingCharacters(in: .whitespaces)
-        guard let u = URL(string: trimmedURL) else { return }
+        let trimmedToken = link?.config.token ?? token.trimmingCharacters(in: .whitespaces)
+        guard let u = link?.config.url ?? URL(string: trimmedURL) else { return }
         let config = ServerConfig(url: u, token: trimmedToken, access: HubAccess(clientID: accessID, clientSecret: accessSecret))
         let effective: PairingLink
         if var given = link {
@@ -1305,7 +1385,9 @@ extension PairView {
             } else {
             if !error.isCancellation { self.error = String(localized: "Couldn't connect: \(error.localizedDescription). Make sure your phone can reach the address (for example, on the same network or VPN), or connect through an SSH tunnel.") }
             }
+            #if os(iOS)
             if !expired { scanning = DataScannerViewController.isSupported && DataScannerViewController.isAvailable } // scan again
+            #endif
             Haptics.error()
         }
     }
@@ -1587,4 +1669,40 @@ struct SettingsButtonLook: ViewModifier {
 extension EnvironmentValues {
     /// Settings is a sheet of its own (the iPad's, docs/apple/ios.md「iPad」): its × closes it, as over the shell.
     @Entry var settingsSheet = false
+}
+
+/// Applies Settings' `.pageSearchable` with `.automatic` placement under vertical side bars (iPhone Duo) to prevent
+/// UIKit's collapsible drawer search bar from entering a safe-area layout loop during interactive back-swipes (#12777).
+private struct SettingsSearchable: ViewModifier {
+    @Binding var text: String
+    let prompt: String
+
+    #if compiler(>=6.4) && os(iOS)
+    @available(iOS 27.1, *)
+    private struct VerticalEdgeAware: ViewModifier {
+        @Environment(\.toolbarVerticalEdge) private var edge
+        @Binding var text: String
+        let prompt: String
+
+        func body(content: Content) -> some View {
+            content.pageSearchable(
+                text: $text,
+                placement: SettingsView.searchPlacement(verticalBars: edge != nil),
+                prompt: prompt
+            )
+        }
+    }
+    #endif
+
+    func body(content: Content) -> some View {
+        #if compiler(>=6.4) && os(iOS)
+        if #available(iOS 27.1, *) {
+            content.modifier(VerticalEdgeAware(text: $text, prompt: prompt))
+        } else {
+            content.pageSearchable(text: $text, placement: SettingsView.searchPlacement(verticalBars: false), prompt: prompt)
+        }
+        #else
+        content.pageSearchable(text: $text, placement: SettingsView.searchPlacement(verticalBars: false), prompt: prompt)
+        #endif
+    }
 }

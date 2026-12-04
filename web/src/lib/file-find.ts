@@ -1,24 +1,18 @@
 // ⌘K's file search (docs/web/web.md "Command palette", views/palette/FilesSection.tsx): the files under a conversation's (or a
 // terminal pane's) directory, listed by the node (`/machines/{mid}/fs/find`, one request) and matched here as the
 // user types. No DOM: the matcher, the loader and the walk for an older node are tested in file-find.test.ts.
+// FilesSection imports this module only when the palette first opens somewhere it can search, off the idle tier; what
+// it draws and acts on without searching is in lib/file-hits.ts (#20587).
 import { api, ApiError, enc } from "./api";
+import type { FileContext, FileHit } from "./file-hits";
 import { joinPath, type FsListing } from "./files";
-import type { Route } from "./router";
-import { paneCwd } from "./terminals";
-import type { TermSpace } from "./terminals";
+
+export { fileContext, highlightRuns, hitPath, mentionOf, type FileContext, type FileHit, type Run } from "./file-hits";
 
 // ── the matcher ──────────────────────────────────────────
 
 /** The most files one search lists. */
 export const MAX_FILE_HITS = 50;
-
-export interface FileHit {
-  /** The path as the node listed it: relative to the directory, with `/`. */
-  path: string;
-  score: number;
-  /** Indexes into `path` of the characters that matched (ascending), to draw them. */
-  matched: number[];
-}
 
 // What a character matched is worth. A match at the start of a word (after / . - _ space) or at a camelCase hump says
 // more than one in the middle of a word; characters that follow each other beat scattered ones; the file's own name
@@ -223,63 +217,6 @@ export function createFileSearch(files: readonly string[]): FileSearch {
       return max > 0 ? hits.slice(0, max).map((h) => scorePath(h.path, terms, true) ?? h) : [];
     },
   };
-}
-
-/** A stretch of text to draw, matched or not. */
-export interface Run {
-  text: string;
-  hit: boolean;
-}
-
-/** `text` (the part of a hit's path starting at `offset`) cut into runs, the characters the hit matched apart. */
-export function highlightRuns(text: string, offset: number, matched: readonly number[]): Run[] {
-  const at = new Set(matched);
-  const runs: Run[] = [];
-  for (let i = 0; i < text.length; i++) {
-    const hit = at.has(offset + i);
-    const last = runs[runs.length - 1];
-    if (last && last.hit === hit) last.text += text[i];
-    else runs.push({ text: text[i], hit });
-  }
-  return runs;
-}
-
-/** What Mod+Enter copies: the path as the agent's input takes a file, `@path`. */
-export const mentionOf = (hit: Pick<FileHit, "path">) => `@${hit.path}`;
-
-// ── what the search is over ──────────────────────────────
-
-/** Where the user is, as far as files go: a computer and a directory on it. */
-export interface FileContext {
-  mid: string;
-  cwd: string;
-}
-
-/**
- * The directory to search: the conversation's (a session, or the pane a tab opens on), or the working directory of
- * the terminal pane the /terminal page has open. null elsewhere: there is nothing to search in.
- */
-export function fileContext(
-  route: Route,
-  pane: { mid: string; sid: string } | undefined,
-  sessionCwd: (mid: string, sid: string) => string | undefined,
-  spacesOf: (mid: string) => readonly TermSpace[] | undefined,
-): FileContext | null {
-  if (pane) {
-    const cwd = sessionCwd(pane.mid, pane.sid)?.trim();
-    return cwd ? { mid: pane.mid, cwd } : null;
-  }
-  if (route.name === "terminal" && route.mid && route.id) {
-    const spaces = spacesOf(route.mid);
-    const cwd = spaces ? paneCwd(spaces, route.id).trim() : "";
-    return cwd ? { mid: route.mid, cwd } : null;
-  }
-  return null;
-}
-
-/** The path the file viewer opens for a hit. */
-export function hitPath(ctx: FileContext, hit: Pick<FileHit, "path">): string {
-  return joinPath(ctx.cwd, hit.path);
 }
 
 // ── the index ────────────────────────────────────────────
