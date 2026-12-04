@@ -78,6 +78,11 @@ func (b *inboxBook) merge(items []*InboxItem, now time.Time) (*InboxItem, []*Inb
 			sv = it
 		}
 	}
+	return b.mergeReleaseMembers(items, now, sv)
+}
+
+// mergeReleaseMembers uses the ordinary merge machinery with a stable survivor.
+func (b *inboxBook) mergeReleaseMembers(items []*InboxItem, now time.Time, sv *InboxItem) (*InboxItem, []*InboxItem) {
 	var took []*InboxItem
 	var entries []InboxChainEntry
 	if sv.ReplyInstruction == nil {
@@ -278,9 +283,13 @@ func (b *inboxBook) followMerged(changed []*InboxItem, now time.Time) []*InboxIt
 		if it.UpdatedAt.After(sv.UpdatedAt) {
 			sv.UpdatedAt, sv.Preview, sv.Sender = it.UpdatedAt, it.Preview, it.Sender
 		}
-		sv.Read = false
+		if sv.DoneAt == nil {
+			sv.Read = false
+		}
 		sv.Count++
-		sv.DoneAt, sv.DoneBy = nil, ""
+		if sv.Connector == nil || sv.Connector.ReleaseEntity.Key() == "" {
+			sv.DoneAt, sv.DoneBy = nil, ""
+		}
 		if tierRank(it.Tier) > tierRank(sv.Tier) {
 			sv.Tier, sv.Reason = it.Tier, it.Reason
 		}

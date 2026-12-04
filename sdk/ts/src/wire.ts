@@ -5422,6 +5422,12 @@ export interface ConnectorInboxThing {
   /** An event's own state, kept and handed back by the hub as it is. */
   meta?: unknown;
   parent?: ConnectorThingParent;
+  release_entity?: ConnectorReleaseEntity;
+  /**
+   * Previous threads of this same connector, explicitly migrated to this release entity without replaying delivery
+   * ledgers.
+   */
+  release_legacy_threads?: string[];
   owner_promise?: ConnectorOwnerPromise;
   owner_response?: ConnectorOwnerResponse;
   channel?: ConnectorThingChannel;
@@ -5595,6 +5601,17 @@ export interface ConnectorThingExtra {
 export interface ConnectorThingGroup {
   batch: string;
   new: string[];
+}
+
+/**
+ * A verified release identity. All four nonempty strings participate in identity; scope is the provider namespace,
+ * workspace or service. Omit when unverified or ambiguous. Older hosts ignore it.
+ */
+export interface ConnectorReleaseEntity {
+  platform: string;
+  site: string;
+  scope: string;
+  id: string;
 }
 
 /**
