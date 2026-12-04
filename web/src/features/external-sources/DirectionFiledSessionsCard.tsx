@@ -295,7 +295,7 @@ export function DirectionFiledSessionsCard({
                       {s.source === "leader" && (
                         <span
                           data-filed-source="leader"
-                          className="shrink-0 rounded-full bg-field px-1.5 py-0.5 text-[10.5px] font-medium text-ink-3"
+                          className="shrink-0 rounded-full bg-field px-1.5 py-0.5 text-submeta font-medium text-ink-3"
                         >
                           {t("direction-sessions.source_leader")}
                         </span>

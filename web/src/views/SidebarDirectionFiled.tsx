@@ -78,12 +78,12 @@ export const SidebarDirectionFiled = memo(function SidebarDirectionFiled({
                 onMouseEnter={() => hover(rowK)}
                 data-direction-filed={key}
                 aria-label={word ? `${title}, ${word}` : title}
-                className="relative z-10 flex min-h-[var(--sidebar-row)] items-center gap-2 rounded-[7px] px-2 py-1 text-[12.5px] text-ink transition-colors focus-visible:outline-2 focus-visible:outline-accent"
+                className="relative z-10 flex min-h-[var(--sidebar-row)] items-center gap-2 rounded-[7px] px-2 py-1 text-tree-row text-ink transition-colors focus-visible:outline-2 focus-visible:outline-accent"
               >
                 <StatusMark state={standing.dot} size="sm" label={false} />
                 <span className="min-w-0 flex-1 truncate">{title}</span>
                 {word && (
-                  <span className={cx("shrink-0 text-[11px] font-medium whitespace-nowrap", tone)}>
+                  <span className={cx("shrink-0 text-submeta font-medium whitespace-nowrap", tone)}>
                     {word}
                   </span>
                 )}
@@ -99,7 +99,7 @@ export const SidebarDirectionFiled = memo(function SidebarDirectionFiled({
         onMouseEnter={() => hover(viewAllKey)}
         data-direction-view-all={directionId}
         aria-label={t("direction-sessions.view_all_named", { name: directionName })}
-        className="relative z-10 flex min-h-[var(--sidebar-row)] items-center gap-1 rounded-[7px] px-2 py-1 text-[12px] font-medium text-ink-3 transition-colors hover:text-ink-2 focus-visible:outline-2 focus-visible:outline-accent"
+        className="relative z-10 flex min-h-[var(--sidebar-row)] items-center gap-1 rounded-[7px] px-2 py-1 text-label font-medium text-ink-3 transition-colors hover:text-ink-2 focus-visible:outline-2 focus-visible:outline-accent"
       >
         <span className="truncate">{t("direction-sessions.view_all")}</span>
         <Icon name="chevronRight" size={11} stroke={2.2} className="shrink-0" />

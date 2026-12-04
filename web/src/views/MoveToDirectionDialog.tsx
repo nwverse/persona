@@ -179,12 +179,12 @@ function MoveToDirectionDialogView({
     <Dialog open={open && Boolean(session)} onClose={busy ? () => {} : onClose} title={t("direction-sessions.move_title")} width={400}>
       <div className="flex flex-col gap-2">
         {label && (
-          <p className="truncate text-[12.5px] text-ink-2" title={label}>
+          <p className="truncate text-label text-ink-2" title={label}>
             {label}
           </p>
         )}
         {directions.length === 0 ? (
-          <p className="py-3 text-[12.5px] text-ink-3">{t("direction-sessions.no_directions")}</p>
+          <p className="py-3 text-label text-ink-3">{t("direction-sessions.no_directions")}</p>
         ) : (
           <div role="list" className="flex max-h-[260px] flex-col gap-0.5 overflow-y-auto py-0.5">
             {directions.map((d) => {
@@ -200,7 +200,7 @@ function MoveToDirectionDialogView({
                   aria-current={isCurrent ? "true" : undefined}
                   onClick={() => void pick(d.id, name)}
                   className={cx(
-                    "flex min-h-10 w-full items-center gap-2 rounded-control px-2.5 py-2 text-left text-[13px] transition-colors focus-visible:outline-2 focus-visible:outline-accent",
+                    "flex min-h-10 w-full items-center gap-2 rounded-control px-2.5 py-2 text-left text-meta transition-colors focus-visible:outline-2 focus-visible:outline-accent",
                     isCurrent ? "bg-hover font-medium text-ink" : "text-ink hover:bg-hover",
                     busy && "opacity-60",
                   )}
@@ -221,7 +221,7 @@ function MoveToDirectionDialogView({
             data-direction-choice=""
             onClick={() => void pick("")}
             className={cx(
-              "flex min-h-10 w-full items-center gap-2 rounded-control px-2.5 py-2 text-left text-[13px] text-ink-2 transition-colors hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent",
+              "flex min-h-10 w-full items-center gap-2 rounded-control px-2.5 py-2 text-left text-meta text-ink-2 transition-colors hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent",
               busy && "opacity-60",
             )}
           >
