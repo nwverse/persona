@@ -11,6 +11,7 @@ import {
   hasPermissionDecision,
   homeDir,
   isToolCompleted,
+  legacySocketPath,
   markToolCompleted,
   mergeOverride,
   nextBackoff,
@@ -20,6 +21,7 @@ import {
   readPoll,
   recordPreTool,
   socketPath,
+  socketPaths,
   takePreTool,
   verdict,
 } from '../hooks/bridge'
@@ -570,7 +572,7 @@ describe('persona plugin', () => {
     const w = world(on, [], { USERPROFILE: 'C:\\Users\\me', HOME: '/c/Users/me', PERSONA_HOME: 'persona-data' })
     await $.session.start(start)
     await w.clock.settle()
-    expect(w.requests[0]?.socketPath).toBe('C:\\Users\\me\\persona-data\\node.sock')
+    expect(w.requests[0]?.socketPath).toBe('C:\\Users\\me\\persona-data\\run\\sock\\node.sock')
   })
 
   test('passes PermissionRequest straight through with zero HTTP calls when unauthorized', async ($, on) => {
@@ -1171,8 +1173,16 @@ describe('protocol helpers', () => {
     expect(socketPath('/home/me', '~')).toBe('/home/me/node.sock')
     expect(socketPath('/home/me', '~/state')).toBe('/home/me/state/node.sock')
     expect(socketPath('/home/me', '/srv/persona')).toBe('/srv/persona/node.sock')
-    expect(socketPath('C:\\Users\\me', undefined)).toBe('C:\\Users\\me\\.persona\\node.sock')
-    expect(socketPath('C:\\Users\\me', 'D:\\persona')).toBe('D:\\persona\\node.sock')
+    expect(socketPath('C:\\Users\\me', undefined)).toBe('C:\\Users\\me\\.persona\\run\\sock\\node.sock')
+    expect(socketPath('C:\\Users\\me', 'D:\\persona')).toBe('D:\\persona\\run\\sock\\node.sock')
+    expect(legacySocketPath('/home/me', undefined)).toBe(undefined)
+    expect(legacySocketPath('C:\\Users\\me', undefined)).toBe('C:\\Users\\me\\.persona\\node.sock')
+    expect(legacySocketPath('C:\\Users\\me', 'D:\\persona')).toBe('D:\\persona\\node.sock')
+    expect(socketPaths('/home/me', undefined)).toEqual(['/home/me/.persona/node.sock'])
+    expect(socketPaths('C:\\Users\\me', undefined)).toEqual([
+      'C:\\Users\\me\\.persona\\run\\sock\\node.sock',
+      'C:\\Users\\me\\.persona\\node.sock',
+    ])
     expect(socketPath(undefined, '/srv/persona')).toBe(undefined)
     expect(homeDir('C:\\Users\\me', '/c/Users/me')).toBe('C:\\Users\\me')
     expect(homeDir(undefined, '/Users/me')).toBe('/Users/me')
