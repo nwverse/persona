@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -535,14 +534,7 @@ func (n *Node) agyLanguageServer(ctx context.Context, pane string) (agyLS, error
 // readAgyProcEnv reads the two variables from pid's environment as it was started: /proc/<pid>/environ on Linux,
 // ps -E on macOS (as readPaneEnv does).
 func readAgyProcEnv(pid int) map[string]string {
-	var env []byte
-	if runtime.GOOS == "linux" {
-		env, _ = os.ReadFile("/proc/" + strconv.Itoa(pid) + "/environ")
-	} else {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		env, _ = exec.CommandContext(ctx, "ps", "-E", "-ww", "-o", "command=", "-p", strconv.Itoa(pid)).Output()
-		cancel()
-	}
+	env := procEnviron(context.Background(), pid)
 	if len(env) == 0 {
 		return nil
 	}
