@@ -3560,3 +3560,39 @@ those tests. No gateway changes or deployment are part of this feature.
 
 Provider references: [prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
 and [manual thinking constraints](https://platform.claude.com/docs/en/build-with-claude/extended-thinking).
+
+## Scoped Agent communication grants
+
+Who this serves: owners delegating an ongoing conversation to one coding Agent. The built-in
+`assistant.agent_communication` setting defaults to **false**. Enabling it does not create a grant.
+
+A standing message grant may carry `messages.delegation`: exact `machine_id` and `session_id`, optional
+`todo_id`, nonempty exact `recipients`, a one-sentence `topic`, `expires_at` within the next 24 hours,
+`allow_groups` and `allow_everyone` (both false by default). The message scope supplies `channel`,
+`identity` (`user` or `bot`), `scenario: assistant_message` and an empty legacy `target`. The outer grant
+allows only reversible `send`, with no computer/directory actions or unverified conditions. Existing grant IDs
+cannot be edited; changed scope receives a new ID and requires another owner approval.
+
+Only the main conversation may propose the complete scope through `persona_settings`. Alternatively,
+`agent_send.communication_scope` creates a durable phone permission card for that exact Agent and returns
+`pending_owner_approval` without dispatching. After the owner confirms, retry `agent_send` without the scope,
+optionally naming `communication_authorization_id`. An Agent cannot approve that card or issue itself a grant.
+
+`agent_communication` lists the caller's active grants, sends a scoped message, or reads the newest page of
+messages since approval. The authenticated caller supplies its identity; arguments cannot impersonate another
+session. Every operation checks the default-off switch, grant existence, exact session, deadline, recipient
+and optional task completion. Unknown grants, revocation, expiry and out-of-scope recipients fail with a reason;
+there is no fallback to per-message confirmation. Reads verify the destination and recheck revocation before
+returning data. Groups and everyone mentions need explicit permission; unknown chat types fail closed.
+
+Sending uses the existing identity-aware connector prepare/send protocol, visibility and privacy checks,
+idempotency claim and durable sent-as-user audit. Every attempt is recorded before transport, with authorization,
+Agent, recipient, identity, content and outcome; database time records when it happened. Audit failure prevents
+delivery. Final authorization checks and delivery serialize with revocation. The topic describes the owner's
+purpose; it is not a semantic classifier or a guarantee that arbitrary model text stays on topic. The grant
+exposes only message sending and reading, never spending, deletion or approval actions.
+
+The planned Web surfaces reuse Outward messages and Standing authorizations, with applicable scopes and
+revocation on task and Agent pages. Those separately supervised UI changes are pending integration. The existing phone permission card confirms the complete scope. Other native settings
+surfaces do not yet have the new toggle or scope panel; the phone can still answer the existing approval card.
+Tests use fake recipients and transports; local test evidence does not establish deployed delivery.

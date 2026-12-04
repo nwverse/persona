@@ -45,15 +45,19 @@ var (
 // MessageAuthorization is deliberately separate from a computer/directory grant:
 // a repository's "send" permission must never authorize an unrelated chat message.
 type MessageAuthorization struct {
-	Channel  string `json:"channel"`
-	Target   string `json:"target"` // empty explicitly means every chat in this channel
-	Scenario string `json:"scenario"`
-	Identity string `json:"identity"`
+	Channel    string                   `json:"channel"`
+	Target     string                   `json:"target"` // empty explicitly means every chat in this channel
+	Scenario   string                   `json:"scenario"`
+	Identity   string                   `json:"identity"`
+	Delegation *agentCommunicationScope `json:"delegation,omitempty"`
 }
 
 func validMessageIdentity(identity string) bool { return identity == "bot" || identity == "user" }
 
 func messageScopeText(l i18n.Lang, scope MessageAuthorization) string {
+	if d := scope.Delegation; d != nil {
+		return i18n.T(l, "assistant-agent_communication.scope", i18n.Args{"agent": d.MachineID + "/" + d.SessionID, "task": d.TodoID, "recipients": strings.Join(d.Recipients, ", "), "topic": d.Topic, "deadline": d.ExpiresAt.UTC().Format(time.RFC3339), "identity": scope.Identity, "groups": fmt.Sprint(d.AllowGroups), "everyone": fmt.Sprint(d.AllowEveryone)})
+	}
 	target := scope.Target
 	if target == "" {
 		target = i18n.T(l, "assistant-outbound.all_chats")
@@ -67,6 +71,9 @@ func messageScopeText(l i18n.Lang, scope MessageAuthorization) string {
 
 func checkMessageAuthorization(g StandingAuthorization) error {
 	m := g.Messages
+	if m.Delegation != nil {
+		return checkAgentCommunicationAuthorization(g)
+	}
 	if m.Channel != "larkcli" || !validMessageIdentity(m.Identity) ||
 		!slices.Contains([]string{"inbox_reply", "assistant_message"}, m.Scenario) ||
 		(m.Target != "" && !validMessageChat(m.Target)) {
@@ -204,7 +211,7 @@ func (s *Service) messageGrant(ctx context.Context, channel, target, scenario, i
 	}
 	for _, g := range list.Authorizations {
 		m := g.Messages
-		if m != nil && g.ID != "" && !g.GrantedAt.IsZero() && checkStandingGrant(g) == nil && m.Channel == channel && m.Scenario == scenario &&
+		if m != nil && m.Delegation == nil && g.ID != "" && !g.GrantedAt.IsZero() && checkStandingGrant(g) == nil && m.Channel == channel && m.Scenario == scenario &&
 			m.Identity == "bot" && m.Identity == identity && (m.Target == "" || m.Target == target) {
 			return &g, nil
 		}

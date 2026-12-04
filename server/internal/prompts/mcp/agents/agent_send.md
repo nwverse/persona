@@ -1,3 +1,5 @@
+Main may attach `communication_scope` to request one owner confirmation before dispatch (no message is dispatched yet); after approval retry without the scope. Its delegation must name this exact machine/session, recipients, topic and deadline within 24 hours. A confirmed `communication_authorization_id` may be attached on retry; the Agent lists its grants with `agent_communication`. Never invent owner consent.
+
 Send the user's request; busy Agents may queue it. Resume stopped Agents with resume and resume_why, including unknown stops; user/exit stops need the owner's Resume. Give task unless it has your open task. Full contexts compact first. Use agent_start for unrelated work; ask_user if unsure. Unused branches start on first send. /exit or /quit stops and keeps the tab. Only the owner closes other chats' Agents.
 
 For dialog_open, retry with dismiss_notice only when Enter alone closes the notice. For permissions and pickers, tell the user or use interaction_answer.
@@ -13,6 +15,8 @@ Use `handoff` for your stopped to-do. A node ack starts its result wait. Resume 
   "type": "object",
   "required": ["machine", "session_id", "text"],
   "properties": {
+    "communication_scope": {"type":"object","description":"Exact owner-confirmed message scope with delegation; see assistant.standing_authorizations"},
+    "communication_authorization_id": {"type":"string"},
     "wait_seconds": {
       "type": "integer",
       "minimum": 0,

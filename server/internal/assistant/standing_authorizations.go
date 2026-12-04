@@ -154,6 +154,12 @@ func prepareStandingChange(before StandingAuthorizations, in StandingAuthorizati
 			grant.Conditions = []string{}
 		}
 		if grant.ID == "" {
+			if grant.Messages != nil && grant.Messages.Delegation != nil {
+				deadline := grant.Messages.Delegation.ExpiresAt
+				if !deadline.After(now) || deadline.After(now.Add(24*time.Hour)) {
+					return StandingAuthorizations{}, errors.New("communication deadline must be in the next 24 hours")
+				}
+			}
 			grant.ID, grant.GrantedAt = "sa_"+randomHex(12), now.UTC()
 		} else {
 			i := slices.IndexFunc(before.Authorizations, func(old StandingAuthorization) bool { return old.ID == grant.ID })
