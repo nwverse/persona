@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -563,6 +564,19 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 			}
 		}
 		return json.Marshal(map[string]any{"ok": false})
+	case devicewire.MethodSessionsExists:
+		if f.offline[p.Device] || f.down[p.Device] {
+			return nil, fmt.Errorf("%s: %w", p.Device, apierr.ErrOffline)
+		}
+		sid, _ := a["session_id"].(string)
+		exists := false
+		for _, s := range list {
+			if sessionNamesID(s, sid) {
+				exists = true
+				break
+			}
+		}
+		return json.Marshal(map[string]any{"exists": exists})
 	case DeviceSessionItems:
 		if after, ok := a["after_seq"].(float64); ok && f.itemsPage > 0 {
 			page := []proto.Item{}

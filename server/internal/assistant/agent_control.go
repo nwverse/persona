@@ -351,8 +351,14 @@ func (s *Service) interruptRefusal(ctx context.Context, self string, am Device, 
 }
 
 func (s *Service) ownedInterruptTarget(ctx context.Context, machine, self string, am Device, c proto.Session) (proto.Session, error) {
-	current, known := s.session(ctx, am.ID, c.SessionID)
-	if !known || current.Assistant || current.HiddenByDirectory() || current.IsDeleted() || runSpace(current) != runSpace(c) ||
+	current, presence, err := s.sessionState(ctx, am.ID, c.SessionID)
+	if presence == sessionPresenceUnknown {
+		if err != nil {
+			return proto.Session{}, agentListUnavailableErr(am.Name, c.SessionID, err)
+		}
+		return proto.Session{}, agentStateUnknownErr(am.Name, c.SessionID)
+	}
+	if presence != sessionPresencePresent || current.Assistant || current.HiddenByDirectory() || current.IsDeleted() || runSpace(current) != runSpace(c) ||
 		!s.ownedAgentFollowUp(ctx, machine, self, am, current) {
 		return proto.Session{}, errors.New("the Agent's supervision or privacy space changed; nothing was sent")
 	}
@@ -360,11 +366,12 @@ func (s *Service) ownedInterruptTarget(ctx context.Context, machine, self string
 }
 
 // interruptLanded waits up to interruptSettleWait for the agent's session to stop reading as working, after it was asked
-// to stop: true once it does (or the session is gone), false when it still works at the end.
+// to stop: true once it does (or is confirmed missing on a listed node), false when it still works or its state is unknown.
 func (s *Service) interruptLanded(ctx context.Context, machine, id string) bool {
 	deadline := time.Now().Add(interruptSettleWait)
 	for {
-		if c, ok := s.session(ctx, machine, id); !ok || c.Status != proto.StatusWorking {
+		c, presence, _ := s.sessionState(ctx, machine, id)
+		if presence == sessionPresenceMissing || (presence == sessionPresencePresent && c.Status != proto.StatusWorking) {
 			return true
 		}
 		if time.Now().After(deadline) {
