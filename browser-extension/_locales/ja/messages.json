@@ -213,6 +213,30 @@
   "popupPickElementCtaHint": {
     "message": "ホバーで強調、矢印キーで DOM ツリーを移動してメモを追加"
   },
+  "popupPickElementReloadRetry": {
+    "message": "ページを再読み込みして再試行"
+  },
+  "popupPickElementStaleHint": {
+    "message": "Persona を起動するには、このページを一度再読み込みしてください。"
+  },
+  "popupPickElementBlockedSite": {
+    "message": "このサイトでは Persona がオフになっています。"
+  },
+  "popupPickElementDisabledHint": {
+    "message": "先に下の「要素ピッカーと注釈」をオンにしてください。"
+  },
+  "popupPickElementNoTab": {
+    "message": "アクティブな Web ページが見つかりません。"
+  },
+  "popupPickElementUnsupportedPage": {
+    "message": "通常の http(s) の Web ページでお試しください。"
+  },
+  "annotationBlockedSiteToast": {
+    "message": "このサイトでは Persona がオフです"
+  },
+  "annotationUnavailableToast": {
+    "message": "要素ピッカーを起動できませんでした。ページを再読み込みして再試行してください"
+  },
   "popupToggleAnnotate": {
     "message": "要素ピッカーと注釈"
   },
@@ -220,7 +244,7 @@
     "message": "オフにするとピッカーの入口を消し、このプロファイルではショートカットも無視します。"
   },
   "popupInPageHotkeysHint": {
-    "message": "Dia などでキーが割り当てられない場合、Web ページ上で ⌘/Ctrl+Shift+P（オン/オフ）と ⌘/Ctrl+Shift+E（要素ピッカー）を直接検出します。サイトと衝突する場合はオフにしてください。"
+    "message": "Dia などのブラウザがショートカットを配信しない場合に、上のキーを Web ページ上でも検出します。実際の割り当てに追従し、初期値はピッカーが ⌘/Ctrl+Shift+E です。サイトと衝突する場合はオフにしてください。"
   },
   "popoverPickElement": {
     "message": "代わりに要素を選択"

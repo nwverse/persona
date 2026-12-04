@@ -892,23 +892,25 @@
     }
 
     if (message.type === "persona.startAnnotation") {
-      // Annotation has its own switch and also obeys the global switch + URL rules:
-      // a blacklisted site (including the hub origin/markers) starts nothing.
-      if (!annotationAllowedOnPage()) {
-        sendResponse({ ok: false, blocked: true, annotateEnabled, showSelectionButton });
+      // The picker has its own switch and obeys URL rules: a blacklisted site
+      // (including the hub origin/markers) starts nothing. It is independent of
+      // the text-selection floating-button switch.
+      const gate = annotationGateState();
+      if (!gate.allowed) {
+        sendResponse({ ok: false, blocked: true, reason: gate.reason, annotateEnabled });
         return false;
       }
       if (typeof globalThis.__personaStartAnnotation === "function") {
         globalThis.__personaStartAnnotation();
         sendResponse({ ok: true });
       } else {
-        sendResponse({ ok: false });
+        sendResponse({ ok: false, reason: "unavailable" });
       }
       return false;
     }
 
     if (message.type === "persona.startAnnotationFromPopup") {
-      sendResponse({ ok: startAnnotationFromPage() });
+      sendResponse(requestStartAnnotation());
       return false;
     }
 
@@ -952,20 +954,43 @@
   }
 
   // Shared gate for every annotation entry point (command, popup button, popover button).
-  function annotationAllowedOnPage() {
-    return annotateEnabled && showSelectionButton !== false && urlAllowedOnPage();
+  // The picker is gated only by its own switch and URL rules — NOT by the
+  // text-selection floating-button switch (a genuinely separate control).
+  function annotationGateState() {
+    const gate = globalThis.PersonaAnnotationLogic?.annotationGate;
+    const urlAllowed = urlAllowedOnPage();
+    if (typeof gate === "function") return gate({ annotateEnabled, urlAllowed });
+    if (annotateEnabled === false) return { allowed: false, reason: "disabled" };
+    if (!urlAllowed) return { allowed: false, reason: "url-blocked" };
+    return { allowed: true, reason: null };
   }
 
-  function startAnnotationFromPage() {
-    if (!annotationAllowedOnPage()) {
-      showToast(msg("annotationDisabledToast", "Element picker is off for this site"));
-      return false;
+  function annotationAllowedOnPage() {
+    return annotationGateState().allowed;
+  }
+
+  // Structured result so the popup can show an actionable error instead of
+  // closing and leaving the user with nothing (notably a stale content script
+  // after the extension was reloaded, where sendMessage hits lastError).
+  function requestStartAnnotation() {
+    const gate = annotationGateState();
+    if (!gate.allowed) {
+      showToast(gate.reason === "url-blocked"
+        ? msg("annotationBlockedSiteToast", "Persona is turned off for this site")
+        : msg("annotationDisabledToast", "Element picker is turned off — enable it in the Persona popup"));
+      return { ok: false, blocked: true, reason: gate.reason };
     }
     if (typeof globalThis.__personaStartAnnotation === "function") {
       globalThis.__personaStartAnnotation();
-      return true;
+      return { ok: true };
     }
-    return false;
+    // Content script present but the annotator failed to install (packaging error).
+    showToast(msg("annotationUnavailableToast", "Could not start the element picker — reload this page and try again"));
+    return { ok: false, reason: "unavailable" };
+  }
+
+  function startAnnotationFromPage() {
+    return requestStartAnnotation().ok;
   }
 
   // Effective chords for the in-page fallback: the real chrome.commands binding

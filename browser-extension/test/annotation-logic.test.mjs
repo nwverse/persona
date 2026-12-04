@@ -182,3 +182,19 @@ test("describeElement returns null for non-elements and reads basic fields", () 
   assert.equal(info.text, "Hello");
   assert.deepEqual(info.rect, { x: 0, y: 0, width: 10, height: 10 });
 });
+
+test("annotationGate stays allowed when only the text-selection button is off (independent switch)", () => {
+  // Regression for the Dia report: with "Show button when selecting text" OFF,
+  // the popup CTA silently did nothing because the picker was wrongly coupled
+  // to that separate switch. The pure gate has no showSelectionButton input.
+  assert.deepEqual(A.annotationGate({ annotateEnabled: true, urlAllowed: true }), { allowed: true, reason: null });
+  // Defaults are permissive.
+  assert.deepEqual(A.annotationGate(), { allowed: true, reason: null });
+});
+
+test("annotationGate blocks only on its own switch or URL rules, with a reason", () => {
+  assert.deepEqual(A.annotationGate({ annotateEnabled: false, urlAllowed: true }), { allowed: false, reason: "disabled" });
+  assert.deepEqual(A.annotationGate({ annotateEnabled: true, urlAllowed: false }), { allowed: false, reason: "url-blocked" });
+  // URL block wins only when the annotate switch itself is on.
+  assert.equal(A.annotationGate({ annotateEnabled: false, urlAllowed: false }).reason, "disabled");
+});

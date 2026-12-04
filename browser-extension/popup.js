@@ -80,6 +80,9 @@ const shortcutsSettingsBtn = document.getElementById("shortcuts-settings-btn");
 const toggleAnnotateBtn = document.getElementById("toggle-annotate-btn");
 const toggleInPageHotkeys = document.getElementById("toggle-inpage-hotkeys");
 const pickElementBtn = document.getElementById("pick-element-btn");
+const pickElementStatus = document.getElementById("pick-element-status");
+const pickElementStatusText = document.getElementById("pick-element-status-text");
+const pickElementRetry = document.getElementById("pick-element-retry");
 const openPersonaBtn = document.getElementById("open-persona-btn");
 const signOutBtn = document.getElementById("signout-btn");
 const connectedActions = document.getElementById("connected-actions");
@@ -523,21 +526,100 @@ if (toggleInPageHotkeys) {
 }
 
 // Primary no-shortcut entry: tell the active tab to open the tree picker.
+// Failures must stay visible: closing the popup on an undelivered message (a
+// tab whose content script lost context after reload, chrome:// pages, a gate)
+// produced the "button closes the popup and nothing happens" report on Dia.
+let pickerTargetTabId = null;
+
+function showPickerStatus(messageKey, fallback, { retry = false } = {}) {
+  if (!pickElementStatus || !pickElementStatusText) return;
+  pickElementStatusText.textContent = msg(messageKey, fallback);
+  pickElementStatus.hidden = false;
+  if (pickElementRetry) pickElementRetry.hidden = !retry;
+}
+
+function hidePickerStatus() {
+  if (pickElementStatus) pickElementStatus.hidden = true;
+  if (pickElementRetry) pickElementRetry.hidden = true;
+}
+
+function sendPickerStart(tabId, attempt = 0) {
+  chrome.tabs.sendMessage(tabId, { type: "persona.startAnnotationFromPopup" }, (res) => {
+    const err = chrome.runtime?.lastError;
+    if (err || !res) {
+      // Right after a reload the content script is not listening yet; retry briefly.
+      if (attempt < 12) {
+        setTimeout(() => sendPickerStart(tabId, attempt + 1), 250);
+        return;
+      }
+      showPickerStatus(
+        "popupPickElementStaleHint",
+        "This page needs a refresh before Persona can start. Reload it and try again.",
+        { retry: true },
+      );
+      return;
+    }
+    if (res.ok) {
+      hidePickerStatus();
+      window.close();
+      return;
+    }
+    if (res.reason === "url-blocked") {
+      showPickerStatus("popupPickElementBlockedSite", "Persona is turned off on this site.");
+    } else if (res.reason === "disabled") {
+      showPickerStatus("popupPickElementDisabledHint", "Turn on “Element picker & annotation” below first.");
+    } else {
+      showPickerStatus(
+        "popupPickElementStaleHint",
+        "This page needs a refresh before Persona can start. Reload it and try again.",
+        { retry: true },
+      );
+    }
+  });
+}
+
+function launchPickerForActiveTab() {
+  if (pickElementBtn?.disabled) return;
+  hidePickerStatus();
+  try {
+    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+      const tab = tabs?.[0];
+      if (!tab?.id) {
+        showPickerStatus("popupPickElementNoTab", "No active web page found.");
+        return;
+      }
+      if (!/^https?:/i.test(tab.url || "")) {
+        showPickerStatus("popupPickElementUnsupportedPage", "Open the picker on a normal http(s) web page.");
+        return;
+      }
+      pickerTargetTabId = tab.id;
+      sendPickerStart(tab.id);
+    });
+  } catch {
+    showPickerStatus("popupPickElementStaleHint", "Could not reach this page. Reload it and try again.", { retry: true });
+  }
+}
+
 if (pickElementBtn) {
-  pickElementBtn.addEventListener("click", () => {
-    if (pickElementBtn.disabled) return;
+  pickElementBtn.addEventListener("click", launchPickerForActiveTab);
+}
+
+if (pickElementRetry) {
+  pickElementRetry.addEventListener("click", () => {
+    const tabId = pickerTargetTabId;
+    if (!tabId) return;
+    hidePickerStatus();
     try {
-      chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-        const tab = tabs?.[0];
-        if (!tab?.id || !/^https?:/i.test(tab.url || "")) return;
-        chrome.tabs.sendMessage(tab.id, { type: "persona.startAnnotationFromPopup" }, () => {
-          // lastError on e.g. chrome:// pages is expected; popup still closes.
-          void chrome.runtime?.lastError;
-          window.close();
-        });
+      chrome.tabs.reload(tabId, () => {
+        if (chrome.runtime?.lastError) {
+          showPickerStatus("popupPickElementStaleHint", "Could not reload this page. Reload it manually and try again.", { retry: true });
+          return;
+        }
+        // Give the reloaded document time to reach document_idle, then poll.
+        setTimeout(() => sendPickerStart(tabId), 700);
       });
     } catch {
-      window.close();
+      showPickerStatus("popupPickElementStaleHint", "Could not reload this page. Reload it manually and try again.", { retry: true });
     }
   });
 }

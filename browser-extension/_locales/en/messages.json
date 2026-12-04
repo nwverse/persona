@@ -213,6 +213,30 @@
   "popupPickElementCtaHint": {
     "message": "Hover to highlight, arrow keys to move the DOM tree, then add a note"
   },
+  "popupPickElementReloadRetry": {
+    "message": "Reload page & retry"
+  },
+  "popupPickElementStaleHint": {
+    "message": "This page needs a refresh before Persona can start. Reload it and try again."
+  },
+  "popupPickElementBlockedSite": {
+    "message": "Persona is turned off on this site."
+  },
+  "popupPickElementDisabledHint": {
+    "message": "Turn on “Element picker & annotation” below first."
+  },
+  "popupPickElementNoTab": {
+    "message": "No active web page found."
+  },
+  "popupPickElementUnsupportedPage": {
+    "message": "Open the picker on a normal http(s) web page."
+  },
+  "annotationBlockedSiteToast": {
+    "message": "Persona is turned off for this site"
+  },
+  "annotationUnavailableToast": {
+    "message": "Could not start the element picker — reload this page and try again"
+  },
   "popupToggleAnnotate": {
     "message": "Element picker & annotation"
   },
@@ -220,7 +244,7 @@
     "message": "Turn off to remove the picker entry points and ignore its shortcut on this profile."
   },
   "popupInPageHotkeysHint": {
-    "message": "If the browser does not bind the keys (e.g. Dia), also listen for ⌘/Ctrl+Shift+P (on/off) and ⌘/Ctrl+Shift+E (element picker) directly on web pages. Turn off if they clash with a site."
+    "message": "Also catch the shortcuts above directly on web pages when the browser does not deliver them (some shells such as Dia). It follows your real binding; the factory default is ⌘/Ctrl+Shift+E for the picker. Turn off if a chord clashes with a site."
   },
   "popoverPickElement": {
     "message": "Pick an element instead"

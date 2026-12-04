@@ -213,6 +213,30 @@
   "popupPickElementCtaHint": {
     "message": "悬停高亮，方向键沿 DOM 树调整，然后写评论"
   },
+  "popupPickElementReloadRetry": {
+    "message": "刷新页面并重试"
+  },
+  "popupPickElementStaleHint": {
+    "message": "当前页面需要先刷新，Persona 才能启动选择器；请刷新后再试。"
+  },
+  "popupPickElementBlockedSite": {
+    "message": "已在此网站关闭 Persona。"
+  },
+  "popupPickElementDisabledHint": {
+    "message": "请先打开下方的「元素选择与标注」开关。"
+  },
+  "popupPickElementNoTab": {
+    "message": "没有找到活动网页标签。"
+  },
+  "popupPickElementUnsupportedPage": {
+    "message": "请在普通的 http(s) 网页上使用元素选择。"
+  },
+  "annotationBlockedSiteToast": {
+    "message": "已在此网站关闭 Persona"
+  },
+  "annotationUnavailableToast": {
+    "message": "无法启动元素选择器——请刷新页面后重试"
+  },
   "popupToggleAnnotate": {
     "message": "元素选择与标注"
   },
@@ -220,7 +244,7 @@
     "message": "关闭后移除元素选择入口，并忽略其快捷键（本浏览器配置）。"
   },
   "popupInPageHotkeysHint": {
-    "message": "如果浏览器（如 Dia）没有绑定快捷键，可在网页内直接监听 ⌘/Ctrl+Shift+P（开关）和 ⌘/Ctrl+Shift+E（元素选择）；与网站冲突时可关闭。"
+    "message": "当浏览器（如 Dia）不下发快捷键时，也在网页内直接响应上方按键；会自动跟随你的实际绑定，出厂默认为 ⌘/Ctrl+Shift+E（元素选择）。与网站冲突时可关闭。"
   },
   "popoverPickElement": {
     "message": "改为选择页面元素"

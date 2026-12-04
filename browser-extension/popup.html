@@ -99,6 +99,10 @@
             <span class="pick-element-hint" data-i18n="popupPickElementCtaHint">Hover to highlight, arrow keys to move the DOM tree, then add a note</span>
           </span>
         </button>
+        <div id="pick-element-status" class="pick-element-status" role="status" hidden>
+          <span id="pick-element-status-text" class="pick-element-status-text"></span>
+          <button id="pick-element-retry" class="pick-element-retry" type="button" hidden data-i18n="popupPickElementReloadRetry">Reload page &amp; retry</button>
+        </div>
 
         <label class="toggle-row" for="toggle-annotate-btn">
           <span class="toggle-copy">
@@ -125,7 +129,7 @@
           </div>
           <label class="hotkey-fallback-row" for="toggle-inpage-hotkeys">
             <input id="toggle-inpage-hotkeys" class="toggle-input" type="checkbox" checked />
-            <span class="toggle-hint" data-i18n="popupInPageHotkeysHint">If the browser does not bind the keys (e.g. Dia), also listen for ⌘/Ctrl+Shift+P/A directly on web pages. Turn off if they clash with a site.</span>
+            <span class="toggle-hint" data-i18n="popupInPageHotkeysHint">Also catch the shortcuts above directly on web pages when the browser does not deliver them. It follows your real binding; the factory default is ⌘/Ctrl+Shift+E for the picker.</span>
           </label>
           <p class="shortcuts-hint" data-i18n="popupShortcutHint">Click “Change shortcuts” to open chrome://extensions/shortcuts. On Mac use ⌘ instead of Ctrl.</p>
         </div>

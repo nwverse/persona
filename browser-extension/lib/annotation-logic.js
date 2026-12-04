@@ -270,7 +270,22 @@
     return body ? `${lines.join("\n")}\n\n${body}` : lines.join("\n");
   }
 
+  /**
+   * Pure gate for starting the element/annotation picker.
+   * The picker has its OWN switch (annotateEnabled) and obeys URL rules. It is
+   * deliberately independent of showSelectionButton, which only controls the
+   * text-selection floating button: turning that button off must not silently
+   * break the popup "Select an element" CTA or the picker shortcut.
+   * Returns { allowed, reason } with reason "disabled" | "url-blocked" | null.
+   */
+  function annotationGate({ annotateEnabled = true, urlAllowed = true } = {}) {
+    if (annotateEnabled === false) return { allowed: false, reason: "disabled" };
+    if (!urlAllowed) return { allowed: false, reason: "url-blocked" };
+    return { allowed: true, reason: null };
+  }
+
   root.PersonaAnnotationLogic = {
+    annotationGate,
     normalizeRect,
     isUsefulRect,
     cleanText,
