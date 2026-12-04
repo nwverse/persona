@@ -67,6 +67,7 @@ func (h *Manager) Run(ctx context.Context) error {
 	h.startSubscriptions(ctx)   // after the connectors it pulls from
 	go h.extensionUpgradeLoop(ctx)
 	go h.extensionMetricsLoop(ctx)
+	go h.scheduleLoop(ctx) // arm/pause extension jobs with the registry (#13402); waits for h.started itself
 	go h.pageLoop(ctx)
 	go h.sentLedgerLoop(ctx)
 	go h.larkSyncLoop(ctx) // the Lark user sync's daily runs (larksync_host.go)
@@ -875,7 +876,13 @@ func (h *Manager) CallTool(ctx context.Context, machine, session, name string, a
 		if !h.extensionCallAllowed(ctx, assistant) {
 			return proto.TextResult(name+" is not offered in this conversation", true), true
 		}
-		return h.callMCPTool(ctx, asker{machine, session}, t, args, assistant), true
+		by := asker{machine, session}
+		if t.item.Access == wire.MCPToolAccessWrite {
+			// A write tool always goes through describe → the owner's card → one-shot do (assistant main space only;
+			// offered never resolves a write for an Agent caller).
+			return h.callMCPWrite(ctx, by, t, args), true
+		}
+		return h.callMCPTool(ctx, by, t, args, assistant), true
 	}
 	switch {
 	case assistant && name == larkImageTool:
