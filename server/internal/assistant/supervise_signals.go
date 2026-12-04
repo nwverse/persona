@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/custody"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -362,6 +363,33 @@ func (g superviseSignal) todoV2Wake() bool {
 	}
 	return false
 }
+
+// custodyClass is g's custody class (#22427; docs/assistant/unified-entry.md "Custody classes"): Return hands the work,
+// or what became of it, back, Decision asks for one, and every other signal is a Notice, told on the routine spacing.
+func (g superviseSignal) custodyClass() custody.Class {
+	switch g.Kind {
+	case sigReview, sigIdle, sigAllStopped, sigTimedOut, sigInterrupted, sigFailed, sigStarted, sigOrphaned, sigRecovered,
+		sigAgentSendReplies, sigHandoffResult, sigPRMerged, sigParentCloseout, sigPREvent:
+		return custody.ClassReturn()
+	case sigNeedsYou, sigAsk, sigEscalated, sigDecide, sigDecisionReply, sigParkDecided, sigOwnerCannot, sigRecheck,
+		sigUndecidable, sigDeliveryHold, sigAdmissionWait, sigCardlessWait, sigStuck, sigStuckEscalated, sigParkedDue,
+		sigParkContactDue, sigParkPRReviewDue, sigTodoReady, sigNeedsUserExternalInfo, sigOutageRecovery, sigOwnerPresent,
+		sigTopicFollowup, sigPRConflict, sigEstimateDue:
+		return custody.ClassDecision()
+	}
+	switch {
+	case g.Kind == sigUnjudged && !g.JudgeDown, g.Kind == sigReport && g.Report == upReportDone, g.inboxForwardFailed():
+		return custody.ClassReturn() // stops the judge could not read because it is down are told together, as notices
+	case g.Kind == sigReport && (g.Report == upReportQuestion || g.Report == upReportBlocked), g.todoV2Wake(),
+		g.Kind == sigStalled && g.reportedBlock(), g.Kind == sigCheck && g.Report == checkDecidedReport:
+		return custody.ClassDecision()
+	}
+	return custody.ClassNotice()
+}
+
+// immediate: g goes out as soon as it is gathered (Return and Decision), past the shared spacing, the routine cooldown
+// and an optional per-recipient batch, and its recipient's whole digest goes with it.
+func (g superviseSignal) immediate() bool { return g.custodyClass().AtOnce() }
 
 type superviseBook struct {
 	routingMu   sync.RWMutex // moves and card creation exclude routing/delivery; ordinary deliveries may run concurrently
@@ -1505,7 +1533,7 @@ func (s *Service) superviseLoop(ctx context.Context) {
 		s.backgroundStranded(ctx)      // what waits for a background supervisor that is gone is told again (supervise_background.go)
 		s.superviseWatch(ctx, time.Now())
 		s.drainHeldRelays(ctx, time.Now()) // nothing held for the owner is left behind (relay_presence.go)
-		s.sweepKeptRelays(ctx, time.Now()) // kept messages unread past their look-by, or gone unread, are told (relay_look_by.go)
+		s.sweepKeptRelays(ctx, time.Now()) // kept messages unread past their look-by, or gone unread, are told (keptwatch)
 	}
 }
 

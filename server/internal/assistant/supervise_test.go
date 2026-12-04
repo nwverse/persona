@@ -22,7 +22,6 @@ func TestDigestWait(t *testing.T) {
 	now := time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)
 	stalled := superviseSignal{Kind: sigStalled, At: now}
 	review := superviseSignal{Kind: sigReview, At: now}
-	done := superviseSignal{Kind: sigReport, Report: upReportDone, At: now}
 	needs := superviseSignal{Kind: sigNeedsYou, At: now}
 	for _, c := range []struct {
 		name    string
@@ -36,7 +35,7 @@ func TestDigestWait(t *testing.T) {
 		{"gathered", time.Time{}, []superviseSignal{{Kind: sigStalled, At: now.Add(-time.Minute)}}, 0, true},
 		{"notice after a message", now.Add(-time.Minute), []superviseSignal{stalled}, superviseEvery - time.Minute, true},
 		{"review after a message", now.Add(-time.Minute), []superviseSignal{review}, superviseGather, true},
-		{"done report after a message", now.Add(-time.Minute), []superviseSignal{done}, superviseGather, true},
+		{"done report after a message", now.Add(-time.Minute), []superviseSignal{{Kind: sigReport, Report: upReportDone, At: now}}, superviseGather, true},
 		{"decision after a message", now.Add(-time.Minute), []superviseSignal{needs}, superviseGather, true},
 		{"the soonest of them", now.Add(-time.Minute), []superviseSignal{stalled, needs}, superviseGather, true},
 		{"long after", now.Add(-time.Hour), []superviseSignal{stalled}, superviseGather, true},

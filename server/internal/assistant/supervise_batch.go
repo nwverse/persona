@@ -28,7 +28,7 @@ func (b *superviseBook) syncBatchInterval(interval time.Duration) {
 // superviseRoutineCooldown is how long notices for a conversation wait after a supervision message went to it, so that
 // several tasks' progress, no-progress and routine signals arriving one after another make one wake, not one each
 // (#11614). Every wake re-reads the supervisor's whole context, which is what costs. Work handed back and decisions
-// (custodyClass: Return and Decision, supervise_custody_class.go) never wait for it and take the held notices with
+// (custodyClass: Return and Decision) never wait for it and take the held notices with
 // them (#22427).
 var superviseRoutineCooldown = 10 * time.Minute
 

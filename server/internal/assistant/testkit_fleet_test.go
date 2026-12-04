@@ -4669,9 +4669,7 @@ func parkFor(t *testing.T, s *Service, id, what, on, until string) {
 	}
 }
 
-// holdDigest keeps the next supervision message back, as after any message that just went: a notice raised waits. A
-// signal that hands work back or waits on a decision goes at once all the same (custodyClass, #22427); quietDigest
-// keeps those in too.
+// holdDigest keeps the next supervision message back, as after any message that just went: a notice raised waits.
 func holdDigest(s *Service) {
 	s.supervise.mu.Lock()
 	s.supervise.init()

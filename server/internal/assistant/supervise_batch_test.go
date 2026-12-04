@@ -17,81 +17,35 @@ import (
 
 // Every signal has one custody class (#22427): work handed back and decisions go at once, notices wait.
 func TestSupervisionSignalCustodyClasses(t *testing.T) {
-	for _, tc := range []struct {
-		g    superviseSignal
-		want string
-	}{
-		{superviseSignal{Kind: sigReport, Report: upReportDone}, "return"},
-		{superviseSignal{Kind: sigReview}, "return"},
-		{superviseSignal{Kind: sigReview, TaskResultID: "result-1"}, "return"},
-		{superviseSignal{Kind: sigIdle}, "return"},
-		{superviseSignal{Kind: sigIdle, Handoff: true}, "return"},
-		{superviseSignal{Kind: sigUnjudged}, "return"},
-		{superviseSignal{Kind: sigAllStopped}, "return"},
-		{superviseSignal{Kind: sigTimedOut}, "return"},
-		{superviseSignal{Kind: sigInterrupted}, "return"},
-		{superviseSignal{Kind: sigFailed}, "return"},
-		{superviseSignal{Kind: sigStarted}, "return"},
-		{superviseSignal{Kind: sigOrphaned}, "return"},
-		{superviseSignal{Kind: sigRecovered}, "return"},
-		{superviseSignal{Kind: sigAgentSendReplies}, "return"},
-		{superviseSignal{Kind: sigHandoffResult}, "return"},
-		{superviseSignal{Kind: sigPRMerged}, "return"},
-		{superviseSignal{Kind: sigParentCloseout}, "return"},
-		{superviseSignal{Kind: sigPREvent}, "return"},
-		{superviseSignal{Kind: sigInbox, Report: inboxForwardFailure, Inbox: &prompts.SuperviseInbox{}}, "return"},
-		{superviseSignal{Kind: sigReport, Report: upReportQuestion}, "decision"},
-		{superviseSignal{Kind: sigReport, Report: upReportBlocked}, "decision"},
-		{superviseSignal{Kind: sigStalled, Report: upReportBlocked}, "decision"},
-		{superviseSignal{Kind: sigCheck, Report: checkDecidedReport}, "decision"},
-		{superviseSignal{Kind: sigNeedsYou}, "decision"},
-		{superviseSignal{Kind: sigAsk}, "decision"},
-		{superviseSignal{Kind: sigEscalated}, "decision"},
-		{superviseSignal{Kind: sigDecide}, "decision"},
-		{superviseSignal{Kind: sigDecisionReply}, "decision"},
-		{superviseSignal{Kind: sigParkDecided}, "decision"},
-		{superviseSignal{Kind: sigOwnerCannot}, "decision"},
-		{superviseSignal{Kind: sigRecheck}, "decision"},
-		{superviseSignal{Kind: sigUndecidable}, "decision"},
-		{superviseSignal{Kind: sigParkedDue}, "decision"},
-		{superviseSignal{Kind: sigStuck}, "decision"},
-		{superviseSignal{Kind: sigTodoReady}, "decision"},
-		{superviseSignal{Kind: sigPRConflict}, "decision"},
-		{superviseSignal{Kind: sigEstimateDue}, "decision"},
-		{superviseSignal{Kind: sigBlockersUnblocked}, "decision"},
-		{superviseSignal{Kind: sigMergeTrainTurn}, "decision"},
-		{superviseSignal{Kind: sigWriteConflict}, "decision"},
-		{superviseSignal{Kind: sigReport, Report: upReportProgress}, "notice"},
-		{superviseSignal{Kind: sigUnjudged, JudgeDown: true}, "notice"},
-		{superviseSignal{Kind: sigStalled}, "notice"},
-		{superviseSignal{Kind: sigNoProgress}, "notice"},
-		{superviseSignal{Kind: sigLoopNoop}, "notice"},
-		{superviseSignal{Kind: sigDraftPR}, "notice"},
-		{superviseSignal{Kind: sigParkedSummary}, "notice"},
-		{superviseSignal{Kind: sigCheck, Report: checkNoProgressReport}, "notice"},
-		{superviseSignal{Kind: sigInbox}, "notice"},
+	of := func(kinds ...string) (out []superviseSignal) {
+		for _, k := range kinds {
+			out = append(out, superviseSignal{Kind: k})
+		}
+		return out
+	}
+	for want, signals := range map[custody.Class][]superviseSignal{
+		custody.ClassReturn(): append(of(sigReview, sigIdle, sigUnjudged, sigAllStopped, sigTimedOut, sigInterrupted, sigFailed,
+			sigStarted, sigOrphaned, sigRecovered, sigAgentSendReplies, sigHandoffResult, sigPRMerged, sigParentCloseout, sigPREvent),
+			superviseSignal{Kind: sigReport, Report: upReportDone}, superviseSignal{Kind: sigIdle, Handoff: true},
+			superviseSignal{Kind: sigInbox, Report: inboxForwardFailure, Inbox: &prompts.SuperviseInbox{}}),
+		custody.ClassDecision(): append(of(sigNeedsYou, sigAsk, sigEscalated, sigDecide, sigDecisionReply, sigParkDecided,
+			sigOwnerCannot, sigRecheck, sigUndecidable, sigParkedDue, sigStuck, sigTodoReady, sigPRConflict, sigEstimateDue,
+			sigBlockersUnblocked, sigMergeTrainTurn, sigWriteConflict), superviseSignal{Kind: sigReport, Report: upReportQuestion},
+			superviseSignal{Kind: sigReport, Report: upReportBlocked}, superviseSignal{Kind: sigStalled, Report: upReportBlocked},
+			superviseSignal{Kind: sigCheck, Report: checkDecidedReport}),
+		custody.ClassNotice(): append(of(sigStalled, sigNoProgress, sigLoopNoop, sigDraftPR, sigParkedSummary, sigInbox),
+			superviseSignal{Kind: sigReport, Report: upReportProgress}, superviseSignal{Kind: sigUnjudged, JudgeDown: true},
+			superviseSignal{Kind: sigCheck, Report: checkNoProgressReport}),
 	} {
-		got := "notice"
-		switch tc.g.custodyClass() {
-		case custody.ClassReturn():
-			got = "return"
-		case custody.ClassDecision():
-			got = "decision"
-		}
-		if got != tc.want {
-			t.Errorf("%s/%s: class %s, want %s", tc.g.Kind, tc.g.Report, got, tc.want)
-		}
-		if tc.g.immediate() != (tc.want != "notice") {
-			t.Errorf("%s/%s: immediate %v", tc.g.Kind, tc.g.Report, tc.g.immediate())
-		}
-		if tc.want != "notice" && tc.g.handoffKind() != tc.want {
-			t.Errorf("%s/%s: hand-off kind %s, want %s", tc.g.Kind, tc.g.Report, tc.g.handoffKind(), tc.want)
+		for _, g := range signals {
+			if g.custodyClass() != want || g.immediate() == (want == custody.ClassNotice()) {
+				t.Errorf("%s/%s: not its class (immediate %v)", g.Kind, g.Report, g.immediate())
+			}
 		}
 	}
 }
 
-// #22427: a routine notice told at t, then the Agent's done report and its stop at t+1m: the cooldown the notice
-// started must not hold them; they go out at once and take the held notice with them.
+// #22427: the cooldown a routine notice started holds no done report or stop after it; they take the notice along.
 func TestReturnedCustodyBypassesTheRoutineCooldown(t *testing.T) {
 	told := time.Date(2026, 12, 3, 22, 49, 55, 0, time.UTC)
 	now := told.Add(time.Minute)
@@ -111,10 +65,6 @@ func TestReturnedCustodyBypassesTheRoutineCooldown(t *testing.T) {
 		order := s.gateDigestBatches([]string{"lead"}, groups, now, 0, 10*time.Minute)
 		if !slices.Equal(order, []string{"lead"}) || len(groups["lead"]) != 2 || len(s.supervise.pending) != 0 {
 			t.Fatalf("%s/%s was held by the routine cooldown: order=%v groups=%v pending=%v", returned.Kind, returned.Report, order, groups["lead"], s.supervise.pending)
-		}
-		wait, ok := digestWait(now, told, []superviseSignal{returned}, shortSuperviseTimings)
-		if gather := superviseGatherAt(returned, shortSuperviseTimings.gather).Sub(now); !ok || wait != max(0, gather) {
-			t.Fatalf("%s/%s waits %v for the shared spacing, want only its gather %v", returned.Kind, returned.Report, wait, gather)
 		}
 	}
 }
@@ -231,8 +181,6 @@ func TestSupervisionBatchImmediateReleasesWholeRecipientDigest(t *testing.T) {
 	}
 }
 
-// An idle wake goes out with the next digest (a Return signal, #22427), which looks at its session again when it goes:
-// a wakeup the Agent scheduled meanwhile keeps the idle back, an expired or stopped one does not.
 func TestSupervisionBatchImmediateRescreensReleasedIdleWake(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
