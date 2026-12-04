@@ -286,6 +286,19 @@ async function scenario(browser, width, theme) {
     await noOverflow(page);
 
     await legacyPages(page, `${width}-${theme}`);
+    await page.goto("/settings?tab=persona");
+    const forwarding = page.locator('a[data-settings-row="inbox-todo-forward"]');
+    await forwarding.scrollIntoViewIfNeeded();
+    if (shots) await page.screenshot({ path: join(shots, `forwarding-${width}-${theme}.png`) });
+    await forwarding.click();
+    await page.waitForURL(u => u.searchParams.get("tab") === "integrations"
+      && u.searchParams.get("manager") === "assistant" && u.searchParams.get("flow") === "rules" && u.hash === "#inbox-todo-forward");
+    await expect(page.locator('[data-flow-panel="rules"] [data-settings-group="inbox-todo-forward"]')).toBeVisible();
+    await page.goto("/assistant");
+    await forwarding.scrollIntoViewIfNeeded();
+    if (shots) await page.screenshot({ path: join(shots, `assistant-profile-${width}-${theme}.png`) });
+    await page.goto("/subscriptions");
+    await expect(page.locator('[data-settings-group="inbox-sources"]')).toBeVisible();
     await larkReturn(page, `${width}-${theme}`);
     for (const test of mixed) {
       await scopedRouting(page, context, requests, test, shots && !test.enabled && test.projection
