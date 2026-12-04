@@ -1,12 +1,12 @@
 # 会话内链接
 
-`ChatScreen` 已接入 `ChatLinkHost`。网页从底部铺满，拖动标题栏或把手可停在六成，再下拉关闭；右侧按钮也能切换档位。六成时给会话和输入框留出空间，无遮罩，网页内容区保留自己的滚动手势。标题栏是设计系统的件：返回（网页后退，到头了就关闭）、标题和网址、收起 / 铺满、⋯（复制链接、重新加载、在浏览器打开、分享）、关闭。
+`ChatScreen` 已接入 `ChatLinkHost`。网页从底部铺满，拖动标题栏或把手可停在六成，再下拉关闭；右侧按钮也能切换档位。六成时给会话和输入框留出空间，无遮罩，网页内容区保留自己的滚动手势。标题栏是设计系统的件：返回（网页后退，到头了就关闭）、标题和网址、收起 / 铺满、⋯（复制链接、重新加载、在飞书中打开、在浏览器打开、分享）、关闭。「在飞书中打开」只在显示的是飞书链接（打开的链接，否则网页当前所在的页面）且手机上有能接的飞书 / Lark App 时出现，原生阅读器、公司圈帖子和网页都有；拉起失败时提示「没有能打开这个链接的 App」。
 
 裸链接、Markdown、用户消息、工具代码和交互正文统一使用 App 内入口。链接按项目约定在中文、空白处结束，去掉尾部标点和不成对的括号。网页新窗口回到当前 WebView。长按（或大屏右键）对话里的 Markdown 链接与普通网址会弹出锚定下拉菜单（`ChatLinkMenu` / `JPointerMenu`），提供在 Persona 中打开、在浏览器打开、复制链接、分享（端口转发与非网页链接仅保留适用项），不与消息长按菜单或文字选择冲突。
 
 ## 链接协议（2026-11-02 按主线旧 App 补齐，`ChatLinks.kind`）
 
-- `http(s)`：在卡片里打开。
+- `http(s)`：在卡片里打开。飞书链接（`feishu.cn`、`larksuite.com`、`larkoffice.com` 及子域，`isLarkUrl`）例外：卡片里的网页没有飞书登录态，飞书会弹安全校验，所以没有原生视图的飞书链接直接拉起已安装的飞书 / Lark App（`launchLarkApp`，`feature/inbox` 的 `LarkAppLauncher.kt`）；原生文档阅读器和公司圈帖子本该切到网页时（「切换网页」、读取失败、没有阅读源）也改为拉起 App 并收起卡片。没装 App 或 App 都不接时照旧在卡片里开网页。候选顺序和回退见 `docs/android/android.md`「Lark through extensions」。
 - `persona://session/<机器>/<会话>`、`persona://tab/persona|agents|inbox`（`assistant` 当 persona）、`persona://assistant`、`persona://inbox`：只做跳转（打开那个对话 / 切 tab，开着的卡片先收起），由外壳经 `LocalChatAppLinks` 接到导航。`persona://pair`、`persona://open` 在对话里点了不认（外部打开时才配对 / 直达）。
 - `mailto:`、`tel:`、其他 App 的协议、`intent:`：先确认（「写邮件？」「拨打电话？」「用其他 App 打开？」），再交给系统；`intent:` 去掉 component、selector、clip data 和所有 URI 授权标志，数据是 `persona:` / `intent:` / `content:` / `file:` 等或目标是本 App 的一律丢掉（`externalIntent`）。没有能打开的 App 时提示。
 - `content:` `file:` `javascript:` `data:` `about:` `blob:` `vbscript:`：不打开，弹「无法打开链接」。
@@ -30,7 +30,7 @@
 
 ## 验证与边界
 
-`ChatLinksTest` 覆盖中文链接边界、Markdown 保护、和 iOS 逐字对照的标签与默认文字、读回旧格式、预加载的新鲜度和主机、协议分类、`persona://` 解析（含拒绝 pair / open）、外跳确认文案和 intent 目标的拒绝规则。
+`ChatLarkAppLinkTest` 用真实卡片覆盖飞书链接拉起 App、没装 App 时照旧开网页、原生阅读器 ⋯ 的「在飞书中打开」和切网页时改拉起 App。`ChatLinksTest` 覆盖中文链接边界、Markdown 保护、和 iOS 逐字对照的标签与默认文字、读回旧格式、预加载的新鲜度和主机、协议分类、`persona://` 解析（含拒绝 pair / open）、外跳确认文案和 intent 目标的拒绝规则。
 
 网页登录状态来自 WebView，不注入 hub 凭据。限制内嵌登录的 OAuth 站点需用户从菜单打开浏览器，尚未接 Custom Tabs。选中菜单的实际顺序、渲染进程崩溃后的恢复要在真机 / 模拟器上确认（Chromium 每个版本填菜单的方式可能不同）；跨 iframe 的选区、性能未实测。
 

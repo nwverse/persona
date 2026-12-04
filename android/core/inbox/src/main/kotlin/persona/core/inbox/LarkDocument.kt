@@ -9,12 +9,46 @@ fun larkWebUrl(value: String): String? = runCatching {
     value.trim().takeIf { uri.scheme?.lowercase() in setOf("http", "https") && !uri.host.isNullOrBlank() && uri.rawUserInfo == null }
 }.getOrNull()
 
+private val larkDomains = listOf("feishu.cn", "larksuite.com", "larkoffice.com")
+
+private fun larkDomain(value: String): String? = runCatching {
+    val host = URI(larkWebUrl(value) ?: return null).host.lowercase()
+    larkDomains.firstOrNull { host == it || host.endsWith(".$it") }
+}.getOrNull()
+
+/** An http(s) link on a Feishu / Lark domain (feishu.cn, larksuite.com, larkoffice.com or a subdomain). */
+fun isLarkUrl(value: String): Boolean = larkDomain(value) != null
+
 fun isLarkDocumentUrl(value: String): Boolean = runCatching {
-    val uri = URI(larkWebUrl(value) ?: return false)
-    val host = uri.host.lowercase()
-    listOf("feishu.cn", "larksuite.com", "larkoffice.com").any { host == it || host.endsWith(".$it") } &&
-        Regex("^/(docx|docs|doc|wiki|sheets|base|mindnotes|slides)/[^/]+").containsMatchIn(uri.path)
+    isLarkUrl(value) && Regex("^/(docx|docs|doc|wiki|sheets|base|mindnotes|slides)/[^/]+").containsMatchIn(URI(value.trim()).path)
 }.getOrDefault(false)
+
+/** The Feishu app (mainland) and the Lark app (international), by their Android package names. */
+object LarkApps {
+    const val FEISHU = "com.ss.android.lark"
+    const val LARK = "com.larksuite.suite"
+}
+
+/** One way to open a link in the Feishu / Lark app: [uri] viewed by the app [packageName]. */
+data class LarkAppLink(val packageName: String, val uri: String)
+
+/**
+ * The ways [url] may open in the Feishu / Lark app, in the order to try them; empty for a link that is not Feishu's.
+ * The app of the link's own brand comes first (larksuite.com: Lark; feishu.cn, larkoffice.com: Feishu), then the other.
+ * Each app gets the link itself, then the same link through its AppLink `client/web_url/open`, which the app opens in its
+ * own signed-in browser should it not claim the link's address.
+ */
+fun larkAppLinks(url: String): List<LarkAppLink> {
+    val domain = larkDomain(url) ?: return emptyList()
+    val link = url.trim()
+    val apps = if (domain == "larksuite.com") listOf(LarkApps.LARK, LarkApps.FEISHU) else listOf(LarkApps.FEISHU, LarkApps.LARK)
+    return apps.flatMap { app ->
+        val applinkHost = if (app == LarkApps.LARK) "applink.larksuite.com" else "applink.feishu.cn"
+        val wrapped = "https://$applinkHost/client/web_url/open?url=" + java.net.URLEncoder.encode(link, "UTF-8")
+        val applink = runCatching { URI(link).host.equals(applinkHost, ignoreCase = true) }.getOrDefault(false)
+        listOfNotNull(LarkAppLink(app, link), LarkAppLink(app, wrapped).takeUnless { applink })
+    }
+}
 
 /** A Feishu link that opens in a native view rather than as a web page. */
 sealed interface LarkNativeLink {

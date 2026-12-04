@@ -58,14 +58,16 @@ internal fun LarkLinkHost(repository: InboxRepository, manager: String? = null, 
     val parentOccluded = LocalLarkReadOccluded.current
     val scope = rememberCoroutineScope()
     val lark = LocalLarkFeatures.current
+    val context = LocalContext.current
     // A web page over the page: no glass may sample its WebView, here or in the page around it (LocalWebSheets).
     WebSheetShown(target != null || momentPostId != null)
     CompositionLocalProvider(LocalLarkLinkOpener provides { url, source ->
-        // Native views only while the hub has them (the Lark extension's features, #1530); else a web page.
+        // Native views only while the hub has them (the Lark extension's features, #1530); else the Feishu app for a
+        // Feishu link (its web page has no Feishu sign-in), and a web page when that app is missing or refuses it.
         when (val native = larkNativeLink(url, lark)) {
             is LarkNativeLink.MomentsPost -> { momentPostId = native.postId; momentLink = url }
             is LarkNativeLink.Document -> larkWebUrl(url)?.let { target = LarkLink(it, source?.forManager(manager)) }
-            null -> larkWebUrl(url)?.let { target = LarkLink(it, null) }
+            null -> if (!launchLarkApp(context, url)) larkWebUrl(url)?.let { target = LarkLink(it, null) }
         }
     }, LocalLarkReadOccluded provides (parentOccluded || target != null || momentPostId != null)) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -341,9 +343,10 @@ private fun LarkDocumentFooter(url: String) {
     }
 }
 
-/** The Feishu app (or a browser) for [url]; nothing happens when no app takes it. */
+/** The installed Feishu / Lark app for [url], else any app (or a browser) that takes it; nothing happens when none does. */
 internal fun openInLark(context: android.content.Context, url: String) {
     val link = larkWebUrl(url) ?: return
+    if (launchLarkApp(context, link)) return
     val _ = runCatching {
         context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(link))
             .addCategory(android.content.Intent.CATEGORY_BROWSABLE).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))

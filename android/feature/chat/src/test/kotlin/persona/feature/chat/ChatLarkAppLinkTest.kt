@@ -1,0 +1,151 @@
+package persona.feature.chat
+
+import android.app.Application
+import android.content.Intent
+import android.content.pm.PackageInfo
+import android.view.View
+import android.view.ViewGroup
+import androidx.compose.foundation.clickable
+import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onFirst
+import androidx.compose.ui.test.onLast
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.test.core.app.ApplicationProvider
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import persona.core.contracts.api.AssistantManagerChoice
+import persona.core.designsystem.PersonaTheme
+import persona.core.inbox.LarkApps
+import persona.feature.inbox.LocalInboxRepository
+
+/**
+ * Feishu links in the real link host: the Feishu app opens those with no native view and those a native view would show
+ * as a web page, its "Open in Lark" sits in the card's menu, and without that app everything opens as before.
+ */
+@RunWith(AndroidJUnit4::class)
+@Config(sdk = [35], qualifiers = "en-w400dp-h900dp-mdpi")
+class ChatLarkAppLinkTest {
+    @get:Rule val rule = createComposeRule()
+
+    private val app get() = ApplicationProvider.getApplicationContext<Application>()
+    private val minutes = "https://example.feishu.cn/minutes/obcnExampleMinutes"
+    private val document = "https://example.feishu.cn/docx/LarkAppDocument"
+    private lateinit var composeView: View
+
+    @Before fun choose() = AssistantManagerChoice.choose(null, null, "assistant")
+    @After fun reset() = AssistantManagerChoice.reset()
+
+    @Test fun aFeishuLinkWithoutANativeViewOpensInTheFeishuApp() {
+        installFeishu()
+        setHost(minutes)
+        openLink()
+        assertStarted(minutes)
+        rule.onNodeWithTag("chat_link_card").assertDoesNotExist()
+        assertTrue(rule.runOnIdle { webViews().isEmpty() })
+    }
+
+    @Test fun withoutTheAppTheLinkOpensInTheCardAsBefore() {
+        setHost(minutes)
+        openLink()
+        assertNull(shadowOf(app).nextStartedActivity)
+        rule.onNodeWithTag("chat_link_card").assertExists()
+        assertEquals(minutes, rule.runOnIdle { shadowOf(webViews().single()).lastLoadedUrl })
+        rule.onNodeWithContentDescription("Page actions").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Open in browser").assertExists()
+        rule.onNodeWithText("Open in Lark").assertDoesNotExist()
+    }
+
+    @Test fun aNativeDocumentStaysInTheReaderWithOpenInLarkInItsMenu() {
+        installFeishu()
+        setHost(document)
+        openLink()
+        rule.waitUntil(5_000) { rule.onAllNodesWithText("Native document body").fetchSemanticsNodes().isNotEmpty() }
+        assertNull(shadowOf(app).nextStartedActivity)
+
+        // The reader's own button at the end of the text now goes to the app as well.
+        rule.onNodeWithText("Open in Lark").performClick()
+        rule.waitForIdle()
+        assertStarted(document)
+
+        rule.onNodeWithContentDescription("Page actions").performClick()
+        rule.waitForIdle()
+        rule.onAllNodesWithText("Open in Lark").assertCountEquals(2)
+        rule.onAllNodesWithText("Open in Lark").onLast().performClick()
+        rule.waitForIdle()
+        assertStarted(document)
+        rule.onNodeWithTag("chat_link_card").assertExists()
+    }
+
+    @Test fun whereTheReaderWouldShowTheWebPageTheFeishuAppOpensAndTheCardCloses() {
+        installFeishu()
+        setHost(document)
+        openLink()
+        rule.waitUntil(5_000) { rule.onAllNodesWithText("Native document body").fetchSemanticsNodes().isNotEmpty() }
+
+        rule.onAllNodesWithText("Open as web page").onFirst().performClick()
+        rule.waitForIdle()
+        assertStarted(document)
+        rule.onNodeWithTag("chat_link_card").assertDoesNotExist()
+        assertTrue(rule.runOnIdle { webViews().isEmpty() })
+    }
+
+    private fun installFeishu() =
+        shadowOf(app.packageManager).installPackage(PackageInfo().apply { packageName = LarkApps.FEISHU })
+
+    private fun assertStarted(url: String) {
+        val started = requireNotNull(shadowOf(app).nextStartedActivity) { "nothing started" }
+        assertEquals(Intent.ACTION_VIEW, started.action)
+        assertEquals(LarkApps.FEISHU, started.`package`)
+        assertEquals(url, started.dataString)
+    }
+
+    private fun setHost(target: String) {
+        rule.setContent {
+            composeView = LocalView.current
+            PersonaTheme(reduceMotion = true) {
+                CompositionLocalProvider(LocalInboxRepository provides ChatLinkReopenTest.LinkRepository(),
+                    LocalChatWebFeatures provides NoWebFeatures) {
+                    ChatLinkHost(onContext = {}) { _ ->
+                        val uri = LocalUriHandler.current
+                        Text("Open test link", Modifier.clickable { uri.openUri(target) })
+                    }
+                }
+            }
+        }
+    }
+
+    private fun openLink() {
+        rule.onNodeWithText("Open test link").performClick()
+        rule.waitForIdle()
+    }
+
+    private fun webViews(): List<ChatSelectionWebView> {
+        val found = mutableListOf<ChatSelectionWebView>()
+        fun visit(view: View) {
+            if (view is ChatSelectionWebView) found += view
+            if (view is ViewGroup) repeat(view.childCount) { index -> visit(view.getChildAt(index)) }
+        }
+        visit(composeView)
+        return found
+    }
+}

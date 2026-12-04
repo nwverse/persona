@@ -43,6 +43,9 @@ import persona.feature.inbox.LarkMomentsLink
 import persona.core.inbox.LarkNativeLink
 import persona.feature.inbox.LarkTextPick
 import persona.feature.inbox.ManagerUriHandler
+import persona.feature.inbox.canLaunchLarkApp
+import persona.feature.inbox.launchLarkApp
+import persona.core.inbox.isLarkUrl
 import persona.core.inbox.larkNativeLink
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -93,6 +96,7 @@ fun ChatLinkHost(
     val appLinks by rememberUpdatedState(LocalChatAppLinks.current)
     val hubLinks by rememberUpdatedState(LocalChatHubLinks.current)
     val lark = LocalLarkFeatures.current
+    val currentLark by rememberUpdatedState(lark)
     val card = remember { ChatLinkCardState() }
     var url by card::url
     var linkManager by card::manager
@@ -125,6 +129,9 @@ fun ChatLinkHost(
                                     if (error !is kotlinx.coroutines.CancellationException) feedback?.notice(error.message ?: resources.getString(R.string.chat_link_port_failed, port.port))
                                 }
                         }
+                        // A Feishu link with no native view goes to the Feishu app, whose sign-in the sheet's page lacks;
+                        // without that app (or when it refuses the link) it opens in the sheet as before.
+                        larkNativeLink(target, currentLark) == null && launchLarkApp(context, target) -> Unit
                         else -> { url = target; linkManager = manager; forwarded = null; opening++ }
                     }
                 }
@@ -242,7 +249,11 @@ fun ChatLinkHost(
                             picked(kind, ChatLinkContext(if (kind == ChatLinkPick.Edit) "edit" else "context",
                                 nativeTitle ?: nativeFallback, target, text))
                         }
-                    }, onWebpage = { nativeWebpage = it }) { title, whole -> nativeTitle = title; nativeWhole = whole }
+                    }, onWebpage = { web ->
+                        // Where the native view would fall back to the page, the Feishu app opens the link instead and the card
+                        // closes; the page stays the fallback when that app is missing or refuses it.
+                        if (web && launchLarkApp(context, target)) closeRequest++ else nativeWebpage = web
+                    }) { title, whole -> nativeTitle = title; nativeWhole = whole }
                 }
                 val currentDownloader by rememberUpdatedState(webDownloader)
                 val currentFeedback by rememberUpdatedState(feedback)
@@ -504,6 +515,11 @@ private fun ChatLinkCardHeader(
                 JIconButton(PhIcons.DotsThree, stringResource(R.string.chat_link_actions), { onMenu(true) })
                 val copied = stringResource(R.string.chat_link_copied)
                 val noBrowser = stringResource(R.string.chat_link_no_browser)
+                val noApp = stringResource(R.string.chat_link_no_app)
+                // The Feishu link shown (the one opened, else the page it led to), while the Feishu app could take it.
+                val larkLink = remember(menu, target) {
+                    if (!menu) null else listOf(target, page()).firstOrNull { isLarkUrl(it) && canLaunchLarkApp(context, it) }
+                }
                 // A forwarded port's address is the phone's own loopback: no other app could open it.
                 JMenu(menu, { onMenu(false) }, listOfNotNull(
                     JAction(stringResource(R.string.chat_link_copy), PhIcons.LinkSimple) {
@@ -518,6 +534,11 @@ private fun ChatLinkCardHeader(
                     },
                     startDirectVideoDownload?.let { download ->
                         JAction(stringResource(R.string.chat_link_download), PersonaIcons.down) { download() }
+                    },
+                    larkLink?.takeIf { forwarded == null }?.let { link ->
+                        JAction(stringResource(R.string.chat_link_lark_app), PersonaIcons.byApp) {
+                            if (!launchLarkApp(context, link)) feedback?.notice(noApp)
+                        }
                     },
                     if (forwarded != null) null else JAction(stringResource(R.string.chat_link_open_browser), PhIcons.ArrowSquareOut) {
                         val opened = runCatching {
