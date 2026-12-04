@@ -55,9 +55,8 @@ func TestChildReportReachesTheParentAtItsNextToolCallInTheTurn(t *testing.T) {
 	if got := task.Events[a2aEventIndex(task, seq)].Delivery; got != a2aDelivered {
 		t.Fatalf("report delivery %q after the tool call showed it, want delivered", got)
 	}
-	// Once: the next tool call has nothing more, and the delivery after the turn sends nothing.
 	if again := s.a2aAttachInTurn(ctx, parent.Session, proto.TextResult("again", false)); len(again.Content) != 1 {
-		t.Fatalf("the report was shown twice: %+v", again.Content)
+		t.Fatalf("the report was shown twice: %+v", again.Content) // once, and not sent again after the turn
 	}
 	h.mu.Lock()
 	h.sessions[parent.Machine][0].Status = proto.StatusDone

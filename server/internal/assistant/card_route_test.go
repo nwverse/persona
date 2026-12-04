@@ -124,7 +124,6 @@ func TestRoutedToFollowsTheCustodyChain(t *testing.T) {
 			t.Errorf("routedTo(%s, %s) = %v, want %v", tc.card, tc.self, ok, tc.want)
 		}
 	}
-	// A rung below main that hands the card on (ask_escalate) sends it one rung up, not to the owner.
 	s.fleet.mu.Lock()
 	if text, handled, err := s.escalateChainAskLocked(context.Background(), p, "research", escalation{}); !handled || err != nil ||
 		!strings.Contains(text, "lead") {
@@ -164,12 +163,10 @@ func TestOwnersOwnCardsStayOffTheChain(t *testing.T) {
 	if s.releaseWithinCustody(ctx, archive("by-main")) {
 		t.Fatal("closing an agent outside the asker's custody is not covered")
 	}
-	// The supervision scope governs only agents no party started: a dispatched agent's card is not the owner's.
-	if s.ownerKeepsAgentCard(ctx, plain) {
+	if s.ownerKeepsAgentCard(ctx, plain) { // the scope governs only agents no party started
 		t.Fatal("main_only kept a dispatched agent's card for the owner")
 	}
-	// The owner's own switch "Agents' cards to me" still hands every card to them.
-	setSettings(t, s, func(v *Settings) { v.AgentCardSupervision = agentCardSupervisionOff })
+	setSettings(t, s, func(v *Settings) { v.AgentCardSupervision = agentCardSupervisionOff }) // the owner's own switch
 	if s.chainCard(ctx, plain) {
 		t.Fatal(`with "Agents' cards to me" on, a card must go to the owner`)
 	}
