@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       build_release:
-        description: 'Build unsigned Release HAP in addition to Debug HAP'
+        description: 'Build unsigned Release HAP in addition to Debug and ohosTest HAPs'
         type: boolean
         default: false
       run_emulators:
@@ -42,7 +42,7 @@ jobs:
           if [ "${RUN_EMULATORS:-false}" = "true" ]; then
             args+=(--emulators)
           fi
-          bash scripts/ci/harmony-native.sh "${args[@]}" 2>&1 | tee "$HARMONY_CI_LOG_DIR/harmony-native.log"
+          bash scripts/ci/harmony-native.sh ${args[@]+"${args[@]}"} 2>&1 | tee "$HARMONY_CI_LOG_DIR/harmony-native.log"
       - name: Collect HarmonyOS failure logs
         if: failure()
         env:
@@ -51,6 +51,9 @@ jobs:
           mkdir -p "$HARMONY_CI_LOG_DIR"
           if [ -d harmony/.hvigor/outputs/logs ]; then
             cp -R harmony/.hvigor/outputs/logs "$HARMONY_CI_LOG_DIR/hvigor-logs" || true
+          fi
+          if [ -d harmony/.hvigor/outputs/build-logs ]; then
+            cp -R harmony/.hvigor/outputs/build-logs "$HARMONY_CI_LOG_DIR/hvigor-build-logs" || true
           fi
           if [ -d harmony/entry/.cxx ]; then
             find harmony/entry/.cxx -name '*.log' -o -name 'CMakeOutput.log' -o -name 'CMakeError.log' | while IFS= read -r file; do

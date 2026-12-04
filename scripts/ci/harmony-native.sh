@@ -9,6 +9,7 @@ WITH_RUST="auto"
 BUILD_RELEASE=0
 SKIP_HAP=0
 RUN_EMULATORS=0
+REFRESH_DEPS=0
 DRY_RUN=0
 
 usage() {
@@ -17,11 +18,12 @@ Usage: scripts/ci/harmony-native.sh [options]
 
 Options:
   --host-only      Run host Node, domain, Python, and privacy checks without HAP builds
-  --with-rust      Ensure native/app-core host_replay binary if PERSONA_CORE_HOST_REPLAY is unset
-  --without-rust   Skip Rust host_replay build even when cargo is installed
+  --with-rust      Ensure native/app-core host_replay and OHOS .so artifacts if unset/missing
+  --without-rust   Skip Rust builds (requires prebuilt host_replay and OHOS .so libraries)
   --skip-rust      Alias for --without-rust
   --release        Also build unsigned Release HAP via hvigorw
   --skip-hap       Skip hvigorw HAP builds (useful on Linux or non-DevEco hosts)
+  --refresh-deps   Force ohpm install even when oh_modules directories already exist
   --emulators      Run optional emulator tri-device smoke hook on a Studio runner
   --dry-run        Print planned stages and discovered toolchains without executing heavy steps
   -h, --help       Show this help message
@@ -46,6 +48,9 @@ while [ "$#" -gt 0 ]; do
     --skip-hap)
       SKIP_HAP=1
       ;;
+    --refresh-deps)
+      REFRESH_DEPS=1
+      ;;
     --emulators)
       RUN_EMULATORS=1
       ;;
@@ -65,9 +70,17 @@ while [ "$#" -gt 0 ]; do
   shift
 done
 
-if [ "$HOST_ONLY" -eq 1 ]; then
-  SKIP_HAP=1
-  RUN_EMULATORS=0
+if [ "$HOST_ONLY" -eq 1 ] && [ "$RUN_EMULATORS" -eq 1 ]; then
+  printf 'harmony-native: FAIL conflicting options: --host-only cannot be combined with --emulators\n' >&2
+  exit 2
+fi
+if [ "$HOST_ONLY" -eq 1 ] && [ "$BUILD_RELEASE" -eq 1 ]; then
+  printf 'harmony-native: FAIL conflicting options: --host-only cannot be combined with --release\n' >&2
+  exit 2
+fi
+if [ "$SKIP_HAP" -eq 1 ] && [ "$BUILD_RELEASE" -eq 1 ]; then
+  printf 'harmony-native: FAIL conflicting options: --skip-hap cannot be combined with --release\n' >&2
+  exit 2
 fi
 
 prepend_path_if_dir() {
@@ -101,6 +114,20 @@ discover_deveco_toolchain() {
   export PATH
 }
 
+resolve_abs_path() {
+  local base="$1"
+  local raw="$2"
+  python3 -c 'import os, sys; print(os.path.abspath(os.path.join(sys.argv[1], sys.argv[2])))' "$base" "$raw"
+}
+
+display_path() {
+  local value="$1"
+  case "$value" in
+    "$CI_ROOT"/*) printf '%s\n' "${value#"$CI_ROOT"/}" ;;
+    *) printf '%s\n' "$value" ;;
+  esac
+}
+
 run_step() {
   local label="$1"
   local timeout_sec="$2"
@@ -108,13 +135,13 @@ run_step() {
   if [ "$DRY_RUN" -eq 1 ]; then
     printf '[dry-run] %s (%ss):' "$label" "$timeout_sec"
     local arg
-    for arg in "$@"; do
-      printf ' %q' "${arg#$CI_ROOT/}"
+    for arg in ${@+"$@"}; do
+      printf ' %q' "$(display_path "$arg")"
     done
     printf '\n'
     return 0
   fi
-  ci_run "$label" "$timeout_sec" "$@"
+  ci_run "$label" "$timeout_sec" ${@+"$@"}
 }
 
 run_in_dir_step() {
@@ -123,17 +150,17 @@ run_in_dir_step() {
   local timeout_sec="$3"
   shift 3
   if [ "$DRY_RUN" -eq 1 ]; then
-    printf '[dry-run] %s (%ss, cwd=%s):' "$label" "$timeout_sec" "${dir#$CI_ROOT/}"
+    printf '[dry-run] %s (%ss, cwd=%s):' "$label" "$timeout_sec" "$(display_path "$dir")"
     local arg
-    for arg in "$@"; do
-      printf ' %q' "${arg#$CI_ROOT/}"
+    for arg in ${@+"$@"}; do
+      printf ' %q' "$(display_path "$arg")"
     done
     printf '\n'
     return 0
   fi
   (
     cd "$dir"
-    ci_run "$label" "$timeout_sec" "$@"
+    ci_run "$label" "$timeout_sec" ${@+"$@"}
   )
 }
 
@@ -157,10 +184,18 @@ ensure_host_replay() {
       return 1
     fi
     if [ "$DRY_RUN" -eq 1 ]; then
-      printf '[dry-run] Using prebuilt PERSONA_CORE_HOST_REPLAY=%s\n' "$PERSONA_CORE_HOST_REPLAY"
+      printf '[dry-run] Using prebuilt PERSONA_CORE_HOST_REPLAY=%s\n' "$(display_path "$PERSONA_CORE_HOST_REPLAY")"
     fi
     return 0
   fi
+
+  local target_dir
+  if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+    target_dir="$(resolve_abs_path "$CI_ROOT/native/app-core" "$CARGO_TARGET_DIR")"
+  else
+    target_dir="$CI_ROOT/native/app-core/target"
+  fi
+  local default_replay="$target_dir/debug/examples/host_replay"
 
   local want_rust="$WITH_RUST"
   if [ "$want_rust" = "auto" ]; then
@@ -181,43 +216,164 @@ ensure_host_replay() {
     fi
     run_in_dir_step "$CI_ROOT/native/app-core" 'ArkTS host replay helper' 600 \
       cargo build --locked -p persona-core-ohos --example host_replay
-    local target_dir="${CARGO_TARGET_DIR:-$CI_ROOT/native/app-core/target}"
-    export PERSONA_CORE_HOST_REPLAY="$target_dir/debug/examples/host_replay"
+    export PERSONA_CORE_HOST_REPLAY="$default_replay"
     if [ "$DRY_RUN" -eq 1 ]; then
-      printf '[dry-run] Export PERSONA_CORE_HOST_REPLAY=%s\n' "${PERSONA_CORE_HOST_REPLAY#$CI_ROOT/}"
+      printf '[dry-run] Export PERSONA_CORE_HOST_REPLAY=%s\n' "$(display_path "$PERSONA_CORE_HOST_REPLAY")"
+    elif [ ! -x "$PERSONA_CORE_HOST_REPLAY" ]; then
+      printf 'harmony-native: FAIL built host_replay is missing or not executable: %s\n' "$PERSONA_CORE_HOST_REPLAY" >&2
+      return 1
+    fi
+  elif [ -x "$default_replay" ]; then
+    export PERSONA_CORE_HOST_REPLAY="$default_replay"
+    if [ "$DRY_RUN" -eq 1 ]; then
+      printf '[dry-run] Using existing host_replay binary: %s\n' "$(display_path "$PERSONA_CORE_HOST_REPLAY")"
+    else
+      printf 'harmony-native: reusing existing host_replay binary: %s\n' "$(display_path "$PERSONA_CORE_HOST_REPLAY")"
     fi
   else
     if [ "$DRY_RUN" -eq 1 ]; then
-      printf '[dry-run] Skipping Rust host_replay build (cargo absent or disabled)\n'
-    else
-      printf 'harmony-native: note: PERSONA_CORE_HOST_REPLAY unset and Rust helper skipped\n'
+      printf '[dry-run] Note: host_replay build skipped; PERSONA_CORE_HOST_REPLAY must be executable at runtime\n'
+      return 0
     fi
+    if [ "$WITH_RUST" = "0" ]; then
+      printf 'harmony-native: FAIL PERSONA_CORE_HOST_REPLAY is required when --without-rust is set and %s is missing\n' \
+        "$default_replay" >&2
+    else
+      printf 'harmony-native: FAIL PERSONA_CORE_HOST_REPLAY is unset and cargo was not found to build %s\n' \
+        "$default_replay" >&2
+    fi
+    return 1
   fi
 }
 
-run_hvigor_build() {
-  local mode="$1"
-  local label="$2"
+ensure_ohos_native_lib() {
+  local env_name="$1"
+  local env_value="$2"
+  local default_path="$3"
+  local build_dir="$4"
+  local build_script="$5"
+  local label="$6"
+
+  if [ -n "$env_value" ]; then
+    if [ "$DRY_RUN" -eq 0 ] && [ ! -f "$env_value" ]; then
+      printf 'harmony-native: FAIL %s does not exist: %s\n' "$env_name" "$env_value" >&2
+      return 1
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+      printf '[dry-run] Using %s=%s\n' "$env_name" "$(display_path "$env_value")"
+    fi
+    return 0
+  fi
+
+  if [ -f "$default_path" ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+      printf '[dry-run] Using existing %s=%s\n' "$env_name" "$(display_path "$default_path")"
+    fi
+    return 0
+  fi
+
+  if [ "$WITH_RUST" = "0" ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+      printf '[dry-run] Note: %s unset and --without-rust set; %s required at runtime\n' \
+        "$env_name" "$(display_path "$default_path")"
+      return 0
+    fi
+    printf 'harmony-native: FAIL %s is missing and --without-rust is set (set %s or build via %s)\n' \
+      "$default_path" "$env_name" "$(display_path "$build_dir/$build_script")" >&2
+    return 1
+  fi
+
+  if [ "$DRY_RUN" -eq 0 ]; then
+    if [ -z "${OHOS_SDK_NATIVE:-}" ] || [ ! -d "$OHOS_SDK_NATIVE" ]; then
+      printf 'harmony-native: FAIL %s missing and OHOS_SDK_NATIVE is not configured to build it\n' "$default_path" >&2
+      return 1
+    fi
+    if ! command -v rustup >/dev/null 2>&1; then
+      printf 'harmony-native: FAIL %s missing and rustup was not found to build it\n' "$default_path" >&2
+      return 1
+    fi
+  fi
+
+  run_in_dir_step "$build_dir" "$label" 900 sh "$build_script"
+
+  if [ "$DRY_RUN" -eq 0 ] && [ ! -f "$default_path" ]; then
+    printf 'harmony-native: FAIL %s did not produce %s\n' "$(display_path "$build_dir/$build_script")" "$default_path" >&2
+    return 1
+  fi
+}
+
+ensure_ohos_native_libs() {
+  ensure_ohos_native_lib \
+    'PERSONA_SSH_LIBRARY' \
+    "${PERSONA_SSH_LIBRARY:-}" \
+    "$CI_ROOT/harmony/native/ssh/target/aarch64-unknown-linux-ohos/release/libpersona_ssh_core.so" \
+    "$CI_ROOT/harmony/native/ssh" \
+    'build-ohos.sh' \
+    'HarmonyOS SSH Rust core'
+
+  ensure_ohos_native_lib \
+    'PERSONA_CORE_LIBRARY' \
+    "${PERSONA_CORE_LIBRARY:-}" \
+    "$CI_ROOT/native/app-core/target/aarch64-unknown-linux-ohos/release/libpersona_core_ohos.so" \
+    "$CI_ROOT/native/app-core" \
+    'scripts/build-ohos.sh' \
+    'HarmonyOS shared Rust core'
+}
+
+ensure_ohpm_deps() {
+  if [ "$REFRESH_DEPS" -eq 0 ] && [ -d "$CI_ROOT/harmony/oh_modules" ] && [ -d "$CI_ROOT/harmony/entry/oh_modules" ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+      printf '[dry-run] Reuse existing harmony/oh_modules and harmony/entry/oh_modules (pass --refresh-deps to reinstall)\n'
+    else
+      printf 'harmony-native: reusing existing oh_modules (pass --refresh-deps to reinstall)\n'
+    fi
+    return 0
+  fi
+
+  if [ "$DRY_RUN" -eq 0 ] && ! command -v ohpm >/dev/null 2>&1; then
+    printf 'harmony-native: FAIL oh_modules missing and ohpm was not found on PATH\n' >&2
+    return 1
+  fi
+
+  run_in_dir_step "$CI_ROOT/harmony" 'HarmonyOS OHPM install' 300 ohpm install
+  run_in_dir_step "$CI_ROOT/harmony/entry" 'HarmonyOS entry OHPM install' 300 ohpm install
+}
+
+clean_cxx_cache() {
   local cxx_dir="$CI_ROOT/harmony/entry/.cxx"
   if [ "$DRY_RUN" -eq 1 ]; then
     printf '[dry-run] Clean CMake cache: rm -rf harmony/entry/.cxx\n'
   else
     rm -rf "$cxx_dir"
   fi
-  run_in_dir_step "$CI_ROOT/harmony" "$label" 1200 \
-    hvigorw --no-daemon assembleHap -p product=default -p "buildMode=$mode" --no-parallel
 }
 
-ensure_ohpm_deps() {
+assert_hap_exists() {
+  local hap_path="$1"
   if [ "$DRY_RUN" -eq 1 ]; then
-    printf '[dry-run] HarmonyOS OHPM install (cwd=harmony): ohpm install\n'
-    printf '[dry-run] HarmonyOS entry OHPM install (cwd=harmony/entry): ohpm install\n'
+    printf '[dry-run] Verify HAP artifact exists: %s\n' "$(display_path "$hap_path")"
     return 0
   fi
-  if command -v ohpm >/dev/null 2>&1; then
-    run_in_dir_step "$CI_ROOT/harmony" 'HarmonyOS OHPM install' 300 ohpm install
-    run_in_dir_step "$CI_ROOT/harmony/entry" 'HarmonyOS entry OHPM install' 300 ohpm install
+  if [ ! -f "$hap_path" ]; then
+    printf 'harmony-native: FAIL expected HAP output missing: %s\n' "$hap_path" >&2
+    return 1
   fi
+}
+
+run_hvigor_product_build() {
+  local mode="$1"
+  local label="$2"
+  clean_cxx_cache
+  run_in_dir_step "$CI_ROOT/harmony" "$label" 1200 \
+    hvigorw --no-daemon assembleHap -p product=default -p "buildMode=$mode" --no-parallel
+  assert_hap_exists "$CI_ROOT/harmony/entry/build/default/outputs/default/entry-default-unsigned.hap"
+}
+
+run_hvigor_ohostest_build() {
+  clean_cxx_cache
+  run_in_dir_step "$CI_ROOT/harmony" 'HarmonyOS entry@ohosTest HAP build' 1200 \
+    hvigorw --no-daemon --mode module -p module=entry@ohosTest assembleHap --no-parallel
+  assert_hap_exists "$CI_ROOT/harmony/entry/build/default/outputs/ohosTest/entry-ohosTest-unsigned.hap"
 }
 
 run_emulator_smoke() {
@@ -252,10 +408,11 @@ run_emulator_smoke() {
 discover_deveco_toolchain
 
 if [ "$DRY_RUN" -eq 1 ]; then
-  printf '[dry-run] Mode: host_only=%s skip_hap=%s release=%s emulators=%s with_rust=%s\n' \
-    "$HOST_ONLY" "$SKIP_HAP" "$BUILD_RELEASE" "$RUN_EMULATORS" "$WITH_RUST"
+  printf '[dry-run] Mode: host_only=%s skip_hap=%s release=%s refresh_deps=%s emulators=%s with_rust=%s\n' \
+    "$HOST_ONLY" "$SKIP_HAP" "$BUILD_RELEASE" "$REFRESH_DEPS" "$RUN_EMULATORS" "$WITH_RUST"
   printf '[dry-run] DEVECO_SDK_HOME=%s\n' "${DEVECO_SDK_HOME:-<unset>}"
   printf '[dry-run] JAVA_HOME=%s\n' "${JAVA_HOME:-<unset>}"
+  printf '[dry-run] OHOS_SDK_NATIVE=%s\n' "${OHOS_SDK_NATIVE:-<unset>}"
   printf '[dry-run] node=%s\n' "$(command -v node 2>/dev/null || echo '<unset>')"
   if [ "$SKIP_HAP" -eq 0 ]; then
     printf '[dry-run] hvigorw=%s\n' "$(command -v hvigorw 2>/dev/null || echo '<unset>')"
@@ -325,11 +482,13 @@ if [ "$SKIP_HAP" -eq 0 ]; then
     fi
   fi
 
+  ensure_ohos_native_libs
   ensure_ohpm_deps
-  run_hvigor_build debug 'HarmonyOS Debug HAP build'
+  run_hvigor_product_build debug 'HarmonyOS Debug HAP build'
+  run_hvigor_ohostest_build
 
   if [ "$BUILD_RELEASE" -eq 1 ]; then
-    run_hvigor_build release 'HarmonyOS unsigned Release HAP build'
+    run_hvigor_product_build release 'HarmonyOS unsigned Release HAP build'
   fi
 fi
 
