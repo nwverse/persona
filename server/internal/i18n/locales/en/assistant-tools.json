@@ -1,6 +1,5 @@
 {
   "new_worktree": " · new worktree: {branch}",
-  "archive_close_card": "Archive {agent} · {machine} and close it on the computer (its transcript stays; a message resumes it)",
   "archive_close_not_yours_card": "Archive {agent} · {machine} and close it on the computer (this is not an Agent you dispatched; its transcript stays and a message resumes it)",
   "archive_force_close_not_yours_card": "Force-close {agent} · {machine} and reject its pending confirmations (this is not an Agent you dispatched; its transcript stays)",
   "agent_modes_card": "Change modes for {agent} · {machine}: {changes}",

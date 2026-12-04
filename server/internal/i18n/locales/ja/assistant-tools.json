@@ -1,6 +1,5 @@
 {
   "new_worktree": " · 新しい worktree：{branch}",
-  "archive_close_card": "{agent} · {machine} をアーカイブして、コンピュータ上で閉じる（記録は残り、次のメッセージで再開します）",
   "archive_close_not_yours_card": "{agent} · {machine} をアーカイブしてコンピュータ上で閉じる（あなたが起動した Agent ではありません。記録は残り、次のメッセージで再開します）",
   "archive_force_close_not_yours_card": "{agent} · {machine} を強制終了し、保留中の確認を拒否する（あなたが起動した Agent ではありません。記録は残ります）",
   "agent_modes_card": "{agent} · {machine} のセッション設定を変更：{changes}",

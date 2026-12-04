@@ -1,6 +1,5 @@
 {
   "new_worktree": " · 新 worktree：{branch}",
-  "archive_close_card": "归档 {agent} · {machine}，并在电脑上关闭它（对话记录保留，再发消息会接着这个会话）",
   "archive_close_not_yours_card": "归档 {agent} · {machine} 并在电脑上关闭它（这不是你派的 Agent；对话记录保留，再发消息会接着这个会话）",
   "archive_force_close_not_yours_card": "强制关闭 {agent} · {machine} 并拒绝其待处理确认（这不是你派的 Agent；对话记录保留）",
   "agent_modes_card": "修改 {agent} · {machine} 的会话设置：{changes}",

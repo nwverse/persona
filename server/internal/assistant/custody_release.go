@@ -23,7 +23,7 @@ type custodyReleaseRequest struct {
 	CallerSession string
 	Target        Device
 	Session       proto.Session
-	Mode          custody.ReleaseMode
+	Mode          custody.Release
 	Tool          string
 	Args          json.RawMessage
 	SystemAuto    bool
@@ -277,7 +277,7 @@ func (s *Service) closeDoneA2ASubagents(ctx context.Context, refused taskCloseRe
 		if err != nil || t == nil || !a2aTerminal(t.State) {
 			continue
 		}
-		doneAt := t.UpdatedAt
+		doneAt := t.Created
 		if n := len(t.Events); n > 0 && !t.Events[n-1].At.IsZero() {
 			doneAt = t.Events[n-1].At
 		}

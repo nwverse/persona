@@ -155,7 +155,7 @@ func TestSpaceTaskPlanTimeoutAndCapabilityCeilingAutoStart(t *testing.T) {
 	}
 
 	// 3. Space lead whose attested ceiling is prompting (workspace) cannot auto-start a bypassPermissions plan.
-	promptingCtx := devicewire.WithSourcePermission(ctx, devicewire.SourcePermission{
+	promptingCtx := devicewire.WithSourcePermission(ctx, proto.SourcePermission{
 		Session:  "space-lead",
 		Class:    "prompting",
 		IssuedAt: time.Now().UTC(),

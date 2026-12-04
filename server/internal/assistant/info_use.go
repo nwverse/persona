@@ -115,8 +115,8 @@ func (s *Service) exitUse(ctx context.Context, text, sid, space string) infoUse 
 	return info
 }
 
-// exitUseTagged is exitUse together with whether text tagging timed out or failed (privacy.TagState).
-func (s *Service) exitUseTagged(ctx context.Context, text, sid, space string) (infoUse, privacy.TagState) {
+// exitUseTagged is exitUse together with whether text tagging timed out or failed (privacy.Tag).
+func (s *Service) exitUseTagged(ctx context.Context, text, sid, space string) (infoUse, privacy.Tag) {
 	floor, known := s.trackFloor(ctx, space)
 	info := infoUse{Categories: floor, Known: known, SourceTrack: space, Rules: s.trackRules(ctx, space)}
 	text = strings.TrimSpace(text)

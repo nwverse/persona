@@ -2,108 +2,108 @@ package privacy
 
 import "github.com/nwverse/persona/server/internal/domainkit/defect"
 
-// TrackKnown says whether the source space is registered in the track registry. The zero TrackKnown is invalid; only
+// Track says whether the source space is registered in the track registry. The zero Track is invalid; only
 // its constructors make one, and every method raises a defect on it.
-type TrackKnown struct{ trackKnown uint8 }
+type Track struct{ track uint8 }
 
 // TrackRegistered is a space known to the track registry (including the main space).
-func TrackRegistered() TrackKnown { return TrackKnown{trackKnown: 1} }
+func TrackRegistered() Track { return Track{track: 1} }
 
 // TrackUnknown is a space absent from the track registry; it always requires owner confirmation.
-func TrackUnknown() TrackKnown { return TrackKnown{trackKnown: 2} }
+func TrackUnknown() Track { return Track{track: 2} }
 
-// TrackKnownVisitor is told whether the source space is registered.
-type TrackKnownVisitor interface {
+// TrackVisitor is told whether the source space is registered.
+type TrackVisitor interface {
 	VisitRegistered()
 	VisitUnknown()
 }
 
-// Accept tells v whether x is registered; the zero TrackKnown is a defect.
-func (x TrackKnown) Accept(v TrackKnownVisitor) {
-	switch x.trackKnown {
+// Accept tells v whether x is registered; the zero Track is a defect.
+func (x Track) Accept(v TrackVisitor) {
+	switch x.track {
 	case 1:
 		v.VisitRegistered()
 	case 2:
 		v.VisitUnknown()
 	default:
-		defect.Raise("privacy.TrackKnown.Accept", "the zero TrackKnown")
+		defect.Raise("privacy.Track.Accept", "the zero Track")
 	}
 }
 
-func (x TrackKnown) known(where string) {
-	var zero TrackKnown
+func (x Track) known(where string) {
+	var zero Track
 	if x == zero {
-		defect.Raise(where, "the zero TrackKnown")
+		defect.Raise(where, "the zero Track")
 	}
 }
 
-// ConfirmRule says whether a set of categories and rules requires outbound confirmation. The zero ConfirmRule is
+// Confirm says whether a set of categories and rules requires outbound confirmation. The zero Confirm is
 // invalid; only its constructors make one, and every method raises a defect on it.
-type ConfirmRule struct{ confirmRule uint8 }
+type Confirm struct{ confirm uint8 }
 
 // ConfirmNone says the categories do not require outbound confirmation.
-func ConfirmNone() ConfirmRule { return ConfirmRule{confirmRule: 1} }
+func ConfirmNone() Confirm { return Confirm{confirm: 1} }
 
 // ConfirmRequired says the categories require outbound confirmation.
-func ConfirmRequired() ConfirmRule { return ConfirmRule{confirmRule: 2} }
+func ConfirmRequired() Confirm { return Confirm{confirm: 2} }
 
-// ConfirmRuleVisitor is told whether outbound confirmation is required.
-type ConfirmRuleVisitor interface {
+// ConfirmVisitor is told whether outbound confirmation is required.
+type ConfirmVisitor interface {
 	VisitConfirmNone()
 	VisitConfirmRequired()
 }
 
-// Accept tells v whether x requires confirmation; the zero ConfirmRule is a defect.
-func (x ConfirmRule) Accept(v ConfirmRuleVisitor) {
-	switch x.confirmRule {
+// Accept tells v whether x requires confirmation; the zero Confirm is a defect.
+func (x Confirm) Accept(v ConfirmVisitor) {
+	switch x.confirm {
 	case 1:
 		v.VisitConfirmNone()
 	case 2:
 		v.VisitConfirmRequired()
 	default:
-		defect.Raise("privacy.ConfirmRule.Accept", "the zero ConfirmRule")
+		defect.Raise("privacy.Confirm.Accept", "the zero Confirm")
 	}
 }
 
-func (x ConfirmRule) known(where string) {
-	var zero ConfirmRule
+func (x Confirm) known(where string) {
+	var zero Confirm
 	if x == zero {
-		defect.Raise(where, "the zero ConfirmRule")
+		defect.Raise(where, "the zero Confirm")
 	}
 }
 
-// TagState says whether text tagging completed or timed out. The zero TagState is invalid; only its constructors make
+// Tag says whether text tagging completed or timed out. The zero Tag is invalid; only its constructors make
 // one, and every method raises a defect on it.
-type TagState struct{ tagState uint8 }
+type Tag struct{ tag uint8 }
 
 // TagTagged says the text was classified (or needed no model call).
-func TagTagged() TagState { return TagState{tagState: 1} }
+func TagTagged() Tag { return Tag{tag: 1} }
 
 // TagTimedOut says tagging timed out or failed, so only the source space's default categories apply.
-func TagTimedOut() TagState { return TagState{tagState: 2} }
+func TagTimedOut() Tag { return Tag{tag: 2} }
 
-// TagStateVisitor is told whether tagging completed or timed out.
-type TagStateVisitor interface {
+// TagVisitor is told whether tagging completed or timed out.
+type TagVisitor interface {
 	VisitTagged()
 	VisitTimedOut()
 }
 
-// Accept tells v the tagging state; the zero TagState is a defect.
-func (x TagState) Accept(v TagStateVisitor) {
-	switch x.tagState {
+// Accept tells v the tagging state; the zero Tag is a defect.
+func (x Tag) Accept(v TagVisitor) {
+	switch x.tag {
 	case 1:
 		v.VisitTagged()
 	case 2:
 		v.VisitTimedOut()
 	default:
-		defect.Raise("privacy.TagState.Accept", "the zero TagState")
+		defect.Raise("privacy.Tag.Accept", "the zero Tag")
 	}
 }
 
-func (x TagState) known(where string) {
-	var zero TagState
+func (x Tag) known(where string) {
+	var zero Tag
 	if x == zero {
-		defect.Raise(where, "the zero TagState")
+		defect.Raise(where, "the zero Tag")
 	}
 }
 

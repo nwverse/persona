@@ -6,26 +6,26 @@ import "github.com/nwverse/persona/server/internal/domainkit/defect"
 // already require outbound confirmation. The zero Source is invalid; NewSource never makes one, and Decide raises a
 // defect on it.
 type Source struct {
-	trackKnown  TrackKnown
-	confirmRule ConfirmRule
+	track   Track
+	confirm Confirm
 }
 
 // NewSource is the source space described by known and defaultConfirm. A zero argument is a defect.
-func NewSource(known TrackKnown, defaultConfirm ConfirmRule) Source {
+func NewSource(known Track, defaultConfirm Confirm) Source {
 	known.known("privacy.NewSource")
 	defaultConfirm.known("privacy.NewSource")
-	return Source{trackKnown: known, confirmRule: defaultConfirm}
+	return Source{track: known, confirm: defaultConfirm}
 }
 
 // SourceVisitor is told the source space's registration state and default confirmation rule.
 type SourceVisitor interface {
-	VisitSource(TrackKnown, ConfirmRule)
+	VisitSource(Track, Confirm)
 }
 
 // Accept tells v the source space's registration state and default confirmation rule; the zero Source is a defect.
 func (s Source) Accept(v SourceVisitor) {
 	s.known("privacy.Source.Accept")
-	v.VisitSource(s.trackKnown, s.confirmRule)
+	v.VisitSource(s.track, s.confirm)
 }
 
 func (s Source) known(where string) {
@@ -38,26 +38,26 @@ func (s Source) known(where string) {
 // Text describes the outbound text itself: whether tagging completed or timed out, and whether its own tags require
 // outbound confirmation. The zero Text is invalid; NewText never makes one, and Decide raises a defect on it.
 type Text struct {
-	tagState    TagState
-	confirmRule ConfirmRule
+	tag     Tag
+	confirm Confirm
 }
 
 // NewText is the outbound text described by state and tagConfirm. A zero argument is a defect.
-func NewText(state TagState, tagConfirm ConfirmRule) Text {
+func NewText(state Tag, tagConfirm Confirm) Text {
 	state.known("privacy.NewText")
 	tagConfirm.known("privacy.NewText")
-	return Text{tagState: state, confirmRule: tagConfirm}
+	return Text{tag: state, confirm: tagConfirm}
 }
 
 // TextVisitor is told the text's tagging state and confirmation rule.
 type TextVisitor interface {
-	VisitText(TagState, ConfirmRule)
+	VisitText(Tag, Confirm)
 }
 
 // Accept tells v the text's tagging state and confirmation rule; the zero Text is a defect.
 func (t Text) Accept(v TextVisitor) {
 	t.known("privacy.Text.Accept")
-	v.VisitText(t.tagState, t.confirmRule)
+	v.VisitText(t.tag, t.confirm)
 }
 
 func (t Text) known(where string) {
@@ -79,16 +79,16 @@ func Decide(text Text, source Source, boundary Boundary) Verdict {
 	text.known("privacy.Decide")
 	source.known("privacy.Decide")
 	boundary.known("privacy.Decide")
-	if source.trackKnown == TrackUnknown() {
+	if source.track == TrackUnknown() {
 		return VerdictConfirmOwner()
 	}
-	if source.confirmRule == ConfirmRequired() {
+	if source.confirm == ConfirmRequired() {
 		return VerdictConfirmOwner()
 	}
-	if text.tagState == TagTimedOut() {
+	if text.tag == TagTimedOut() {
 		return VerdictAllow()
 	}
-	if text.confirmRule == ConfirmRequired() && boundary == BoundaryOutside() {
+	if text.confirm == ConfirmRequired() && boundary == BoundaryOutside() {
 		return VerdictConfirmOwner()
 	}
 	return VerdictAllow()

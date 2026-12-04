@@ -87,7 +87,7 @@ func (s *Service) checkDispatchReuseAt(ctx context.Context, self, excludePlanID 
 		if sameTitle && todo.DoneAt == nil && sameOriginOrDirection(self, task, todo) && s.effectiveScopeMatches(ctx, self, task, todo) {
 			certainty = assistantwire.PlanOverlapCertaintyConfirmed
 		}
-		if err := s.checkMatchedDispatchReuseAt(ctx, taskIndex, task, todo, false, certainty, false); err != nil {
+		if err := s.checkMatchedDispatchReuseAt(ctx, self, taskIndex, task, todo, false, certainty, false); err != nil {
 			return err
 		}
 	}
@@ -164,10 +164,10 @@ func (s *Service) checkDispatchReuseAt(ctx context.Context, self, excludePlanID 
 		}
 		similar = true
 	}
-	return s.checkMatchedDispatchReuseAt(ctx, taskIndex, task, todo, similar, certainty, hardIdentity)
+	return s.checkMatchedDispatchReuseAt(ctx, self, taskIndex, task, todo, similar, certainty, hardIdentity)
 }
 
-func (s *Service) checkMatchedDispatchReuseAt(ctx context.Context, taskIndex int, task PlanTask, todo Todo, similar bool, certainty assistantwire.PlanOverlapCertainty, hardIdentity bool) error {
+func (s *Service) checkMatchedDispatchReuseAt(ctx context.Context, caller string, taskIndex int, task PlanTask, todo Todo, similar bool, certainty assistantwire.PlanOverlapCertainty, hardIdentity bool) error {
 	for _, reason := range task.DistinctFrom {
 		if strings.TrimSpace(reason.TodoID) == todo.ID && strings.TrimSpace(reason.Reason) != "" {
 			if (ownerStarts(ctx) && strings.TrimSpace(reason.Reason) == ownerOverlapOverrideReason) ||
@@ -181,7 +181,7 @@ func (s *Service) checkMatchedDispatchReuseAt(ctx context.Context, taskIndex int
 			break
 		}
 	}
-	target, canSend := s.overlapAuthorizedAgentSendTarget(ctx, conversation, todo)
+	target, canSend := s.overlapAuthorizedAgentSendTarget(ctx, caller, todo)
 	match := "matches this request"
 	if similar {
 		match = "has high overlap with this dispatch"

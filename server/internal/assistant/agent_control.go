@@ -417,7 +417,7 @@ func (s *Service) toolAgentSupervise(ctx context.Context, self string, args json
 	if a.Role != "" && a.Role != roleLeader {
 		return "", errors.New(`role must be "leader" or omitted for a worker`)
 	}
-	am, c, err := s.findAgentFor(ctx, machine, self, a.Machine, a.SessionID, custody.ActionSupervise())
+	am, c, err := s.findAgentFor(ctx, "", self, a.Machine, a.SessionID, custody.ActionSupervise())
 	if err != nil {
 		return "", err
 	}

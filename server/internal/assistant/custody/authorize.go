@@ -143,30 +143,30 @@ func (x Access) known(where string) {
 	}
 }
 
-// ReleaseMode is how a caller releases a dispatched agent: stop its turn, archive and close it, or force-close it
-// while rejecting pending confirmations (design section 3.3.4). The zero ReleaseMode is invalid; only its constructors
+// Release is how a caller releases a dispatched agent: stop its turn, archive and close it, or force-close it
+// while rejecting pending confirmations (design section 3.3.4). The zero Release is invalid; only its constructors
 // make one, and every method raises a defect on it.
-type ReleaseMode struct{ releaseMode uint8 }
+type Release struct{ release uint8 }
 
 // ReleaseStop stops the current turn (working or waiting for permission) while keeping the session open.
-func ReleaseStop() ReleaseMode { return ReleaseMode{releaseMode: 1} }
+func ReleaseStop() Release { return Release{release: 1} }
 
 // ReleaseClose archives and closes an idle agent session on its computer.
-func ReleaseClose() ReleaseMode { return ReleaseMode{releaseMode: 2} }
+func ReleaseClose() Release { return Release{release: 2} }
 
 // ReleaseForceClose closes a confirmation-blocked agent and rejects its pending confirmations.
-func ReleaseForceClose() ReleaseMode { return ReleaseMode{releaseMode: 3} }
+func ReleaseForceClose() Release { return Release{release: 3} }
 
-// ReleaseModeVisitor is told which release mode was requested.
-type ReleaseModeVisitor interface {
+// ReleaseVisitor is told which release mode was requested.
+type ReleaseVisitor interface {
 	VisitStop()
 	VisitClose()
 	VisitForceClose()
 }
 
-// Accept tells v which mode x is; the zero ReleaseMode is a defect.
-func (x ReleaseMode) Accept(v ReleaseModeVisitor) {
-	switch x.releaseMode {
+// Accept tells v which mode x is; the zero Release is a defect.
+func (x Release) Accept(v ReleaseVisitor) {
+	switch x.release {
 	case 1:
 		v.VisitStop()
 	case 2:
@@ -174,13 +174,13 @@ func (x ReleaseMode) Accept(v ReleaseModeVisitor) {
 	case 3:
 		v.VisitForceClose()
 	default:
-		defect.Raise("custody.ReleaseMode.Accept", "the zero ReleaseMode")
+		defect.Raise("custody.Release.Accept", "the zero Release")
 	}
 }
 
 // ReleaseAction is the Action that Authorize checks for release mode m.
-func ReleaseAction(m ReleaseMode) Action {
-	switch m.releaseMode {
+func ReleaseAction(m Release) Action {
+	switch m.release {
 	case 1:
 		return ActionInterrupt()
 	case 2:
@@ -188,7 +188,7 @@ func ReleaseAction(m ReleaseMode) Action {
 	case 3:
 		return ActionForceClose()
 	default:
-		defect.Raise("custody.ReleaseAction", "the zero ReleaseMode")
+		defect.Raise("custody.ReleaseAction", "the zero Release")
 		return Action{}
 	}
 }

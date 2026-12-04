@@ -29,10 +29,10 @@ func TestCustodyReleaseStopCloseAndForceClose(t *testing.T) {
 			s.IsSubagent = true
 		})
 		ft.d.add("server", "Server")
-		ft.d.setSessions("server",
-			proto.Session{MachineID: "server", SessionID: "main-conv", Assistant: true, Status: proto.StatusIdle},
-			proto.Session{MachineID: "server", SessionID: "space-conv", Assistant: true, Space: "qa-notes", Status: proto.StatusIdle},
-		)
+		ft.d.setSessions("server", []proto.Session{
+			{MachineID: "server", SessionID: "main-conv", Assistant: true, Status: proto.StatusIdle},
+			{MachineID: "server", SessionID: "space-conv", Assistant: true, Space: "qa-notes", Status: proto.StatusIdle},
+		})
 		setSettings(t, ft.s, func(v *Settings) { v.MachineID, v.Main = "server", "main-conv" })
 		ft.s.recordSubagentLink("mac", row.SessionID, "server", "space-conv", proto.SubagentOriginA2A)
 
@@ -67,10 +67,10 @@ func TestCustodyReleaseStopCloseAndForceClose(t *testing.T) {
 	t.Run("space conversation closes 6 finished subagents with zero cards", func(t *testing.T) {
 		ft, _ := closeTestService(t, nil)
 		ft.d.add("server", "Server")
-		ft.d.setSessions("server",
-			proto.Session{MachineID: "server", SessionID: "main-conv", Assistant: true, Status: proto.StatusIdle},
-			proto.Session{MachineID: "server", SessionID: "space-conv", Assistant: true, Space: "qa-notes", Status: proto.StatusIdle},
-		)
+		ft.d.setSessions("server", []proto.Session{
+			{MachineID: "server", SessionID: "main-conv", Assistant: true, Status: proto.StatusIdle},
+			{MachineID: "server", SessionID: "space-conv", Assistant: true, Space: "qa-notes", Status: proto.StatusIdle},
+		})
 		setSettings(t, ft.s, func(v *Settings) { v.MachineID, v.Main = "server", "main-conv" })
 
 		var rows []proto.Session
@@ -84,7 +84,7 @@ func TestCustodyReleaseStopCloseAndForceClose(t *testing.T) {
 			})
 			ft.s.recordSubagentLink("mac", sid, "server", "space-conv", proto.SubagentOriginA2A)
 		}
-		ft.d.setSessions("mac", rows...)
+		ft.d.setSessions("mac", rows)
 
 		for _, r := range rows {
 			res, err := runJSON(t, ft.s, "space-conv", "agent_archive", map[string]any{
@@ -109,10 +109,10 @@ func TestCustodyReleaseStopCloseAndForceClose(t *testing.T) {
 		})
 		ft.f.hello.Locale = "en"
 		ft.d.add("server", "Server")
-		ft.d.setSessions("server",
-			proto.Session{MachineID: "server", SessionID: "main-conv", Assistant: true, Status: proto.StatusIdle},
-			proto.Session{MachineID: "server", SessionID: "other-conv", Assistant: true, Status: proto.StatusIdle},
-		)
+		ft.d.setSessions("server", []proto.Session{
+			{MachineID: "server", SessionID: "main-conv", Assistant: true, Status: proto.StatusIdle},
+			{MachineID: "server", SessionID: "other-conv", Assistant: true, Status: proto.StatusIdle},
+		})
 		setSettings(t, ft.s, func(v *Settings) { v.MachineID, v.Main = "server", "main-conv" })
 		shown := make(chan proto.Interaction, 1)
 		go answerArchiveCard(t, ft.s, false, shown)
@@ -202,7 +202,7 @@ func TestCustodyReleaseStopCloseAndForceClose(t *testing.T) {
 			Cwd: "/tmp/a2a-child", PaneID: "w1:p9", Status: proto.StatusIdle, State: proto.StateIdle,
 			StartedByPersona: true, IsSubagent: true, UpdatedAt: doneAt,
 		}
-		ft.d.setSessions("mac", row)
+		ft.d.setSessions("mac", []proto.Session{row})
 		body, _ := json.Marshal(a2aBody{
 			Events: []a2aEvent{{Seq: 1, ID: "m1", Kind: "status", State: a2aComplete, At: doneAt}},
 			Launch: &a2aLaunch{CWD: "/tmp/a2a-child", Subagent: true},
@@ -211,7 +211,7 @@ func TestCustodyReleaseStopCloseAndForceClose(t *testing.T) {
 			ID: "a2a_done_1", Owner: "session:server/space-conv", Request: "req1",
 			SourceMachine: "server", SourceSession: "space-conv",
 			TargetMachine: "mac", TargetSession: row.SessionID,
-			State: a2aComplete, Body: body, UpdatedAt: doneAt,
+			State: a2aComplete, Body: body, Created: doneAt,
 		}); err != nil {
 			t.Fatal(err)
 		}

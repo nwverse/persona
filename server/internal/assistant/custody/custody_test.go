@@ -293,7 +293,7 @@ func TestAuthorizeCoversChainSpaceLeadAndMain(t *testing.T) {
 	if got := custody.Authorize(ledger, custody.PartyConversation(writing), targetHelper, custody.ActionList()); !got.UsesSpaceDefault() {
 		t.Errorf("sibling list = %v, want SpaceDefault", got)
 	}
-	for _, mode := range []custody.ReleaseMode{custody.ReleaseStop(), custody.ReleaseClose(), custody.ReleaseForceClose()} {
+	for _, mode := range []custody.Release{custody.ReleaseStop(), custody.ReleaseClose(), custody.ReleaseForceClose()} {
 		if got := custody.Authorize(ledger, custody.PartyConversation(writing), targetHelper, custody.ReleaseAction(mode)); !got.NeedsConfirm() {
 			t.Errorf("sibling release %v = %v, want Confirm", mode, got)
 		}

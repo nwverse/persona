@@ -2478,14 +2478,15 @@ func (s *Service) describeAgentsFor(ctx context.Context, callerMachine, self, st
 		}
 		rowKey := [2]string{r.m.ID, c.SessionID}
 		seenCards := map[string]bool{}
-		for _, p := range pendingOwn[rowKey] {
-			if !seenCards[p.id] {
-				seenCards[p.id] = true
-				fmt.Fprintf(&b, "    等你：%s\n", p.text)
+		cards := make([]pendingCard, 0, len(pendingOwn[rowKey])+len(pendingFolded[rowKey]))
+		cards = append(cards, pendingOwn[rowKey]...)
+		for _, p := range pendingFolded[rowKey] {
+			if (!p.folded || folded[p.source]) && !listedSet[p.source] {
+				cards = append(cards, p)
 			}
 		}
-		for _, p := range pendingFolded[rowKey] {
-			if (!p.folded || folded[p.source]) && !listedSet[p.source] && !seenCards[p.id] {
+		for _, p := range cards {
+			if !seenCards[p.id] {
 				seenCards[p.id] = true
 				fmt.Fprintf(&b, "    等你：%s\n", p.text)
 			}
