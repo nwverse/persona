@@ -144,6 +144,7 @@ import {
   serializeSidebarPagesForWire
 } from '../core/SidebarNavigation';
 import type { NavigationPatchOptions, NavigationSyncStatus, SidebarPagesConfig } from '../core/SidebarNavigation';
+import { assistantWatchesEventMatchesManager } from '../core/AssistantWatches';
 
 const CLIENT_CLOSEOUT_MARKDOWN_FEATURE: string = 'closeout.markdown.v1';
 
@@ -589,6 +590,8 @@ export class ClientModel {
   @Trace rosterDefaultId: string = '';
   @Trace features: string[] = [];
   @Trace starredRevision: number = 0;
+  @Trace assistantWatchesRevision: number = 0;
+  @Trace assistantWatchesEventManager: string = '';
   @Trace private publishedImageLimits: Record<string, Object> = {};
   private helloHub: string = '';
   private helloScope: string = '';
@@ -985,6 +988,7 @@ export class ClientModel {
   transcriptItems(): readonly TranscriptItem[] { return this.revisionItems.slice(); }
   transcriptHistory(): string { return this.revisionHistory; }
   hasLocalSendInFlight(): boolean { return this.operationState === 'pending' || this.activeMessages.size > 0; }
+  hasCompactionInFlight(): boolean { return this.transcript?.liveCompacting === true; }
   revisionSessionRow(row: ResourceRow = this.selected): ResourceRow { return this.sessionRow(row); }
   revisionConversationRow(row: ResourceRow = this.selected): ResourceRow | undefined {
     const sid = row.session || row.id;
@@ -2167,6 +2171,12 @@ export class ClientModel {
           this.terminalText = (this.terminalText + Wire.text(data, 'data')).slice(-200000);
       } else if (type === 'assistant_starred') {
         this.starredRevision++;
+      } else if (type === 'assistant_watches') {
+        const eventManager = Wire.text(data, 'manager');
+        if (assistantWatchesEventMatchesManager(eventManager, this.profile.manager, this.rosterDefaultId)) {
+          this.assistantWatchesEventManager = eventManager;
+          this.assistantWatchesRevision++;
+        }
       } else if (type === 'assistant_settings') {
         const eventManager = Wire.text(data, 'manager');
         if (!eventManager || eventManager === this.profile.manager) {

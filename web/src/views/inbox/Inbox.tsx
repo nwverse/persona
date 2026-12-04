@@ -7,6 +7,7 @@
 // own (Notifications) before.
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import { TodoDialogHost } from "./InboxTodoDialog";
+import { InboxTaskDialogsHost } from "./InboxTaskDialogsHost";
 import { useInbox, refreshInbox, loadRoutedItem, type InboxItem } from "../../lib/inbox";
 import { useScope } from "../../lib/current-assistant";
 import { ItemManager, otherManager, sameManager } from "../../lib/manager-choice";
@@ -222,6 +223,7 @@ export function Inbox({ id, manager, view: tab, focus, onToggleSidebar }: { id?:
       <PolicyDialogHost />
       <FolderDialogHost />
       <TodoDialogHost />
+      <InboxTaskDialogsHost />
       <InboxShortcutsHost showTodo={showTodoShortcut} />
       {mailbox && composing && (
         <ItemManager.Provider value={composer}>
