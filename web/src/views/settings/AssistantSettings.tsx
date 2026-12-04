@@ -816,6 +816,12 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
         >
           {tasks !== null && <span>{on === 0 ? t("settings-assistantsettings.routines_off") : t("settings-assistantsettings.routines_on", { count: on })}</span>}
         </Row>
+        <Row
+          anchor="watches"
+          label={t("assistant-watches.title")}
+          hint={t("assistant-watches.settings_hint")}
+          onClick={() => navigate("/routines#watches")}
+        />
       </Group>
 
       <Group title={t("settings-assistantsettings.notifications_title")} footer={t("settings-assistantsettings.notifications_footer")}>

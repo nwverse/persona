@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -169,13 +170,20 @@ type directionRefusal struct {
 	call   error
 }
 
-// serveDirectionFiling is the owner's write. It asks the session's computer and the directions first, then decides
-// and saves under the book's lock, from the book as it is then (fileDirectionSession). Taking an entry out (null)
-// asks nothing of the session, so an entry whose session its computer no longer lists, or whose computer left, can
-// always go. Such a session can still be set on its own, with every check that needs no row; moving it to a direction
-// needs its row (its space), unless the move is the Undo of the session's last write.
+// fileDirectionSessionInput is one filing request shared by PUT /api/v1/assistant/sessions/{mid}/{sid}/direction and
+// the local direction.file node RPC (#22440). Target is a direction id, "" for explicitly on its own, or nil to remove
+// the session's entry. Extension enforces protected-space isolation for scoped HTTP tokens.
+type fileDirectionSessionInput struct {
+	Machine   string
+	Session   string
+	Target    *string
+	Extension bool
+}
+
+// serveDirectionFiling is the owner's or leaders.write extension's write. It delegates to fileDirectionSessionInput so
+// the HTTP route and the local direction.file node RPC share one validation, lock and publish path.
 func (s *Service) serveDirectionFiling(w http.ResponseWriter, r *http.Request) {
-	if !fullRole(r) {
+	if !todoWriter(r) {
 		directionFilingRefusal(w, r, http.StatusForbidden, "full_access_required", errDirectionRole)
 		return
 	}
@@ -191,14 +199,36 @@ func (s *Service) serveDirectionFiling(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, err)
 		return
 	}
-	ctx := r.Context()
-	machine, sid := s.canonical(r.PathValue("mid")), r.PathValue("sid")
-	if machine == "" || !validSessionID(sid) {
-		directionFilingRefusal(w, r, http.StatusNotFound, "session_not_found", errDirectionSessionNotFound)
-		return
+	out, refusal, err := s.fileDirectionSessionInput(r.Context(), fileDirectionSessionInput{
+		Machine:   r.PathValue("mid"),
+		Session:   r.PathValue("sid"),
+		Target:    target,
+		Extension: r.Header.Get(RoleHeader) == roleExtension,
+	})
+	switch {
+	case refusal != nil && refusal.call != nil:
+		apierr.Call(w, refusal.call)
+	case refusal != nil:
+		directionFilingRefusal(w, r, refusal.status, refusal.code, refusal.err)
+	default:
+		s.answerDirectionFiling(w, r, out, err)
 	}
-	ask := directionAsk{key: [2]string{machine, sid}, target: target, parents: map[string]string{}, spaceOK: true}
-	if target != nil {
+}
+
+// fileDirectionSessionInput asks the session's computer and the directions first, then decides and saves under the
+// book's lock (fileDirectionSession) and publishes when changed. Taking an entry out (null) asks nothing of the
+// session for full credentials, so an entry whose session its computer no longer lists, or whose computer left, can
+// always go. Scoped extension callers cannot read or modify sessions or directions in spaces hidden from extensions
+// (returning 404). Filing never invokes a model or wakes any conversation.
+func (s *Service) fileDirectionSessionInput(ctx context.Context, in fileDirectionSessionInput) (directionFilingResult, *directionRefusal, error) {
+	machine, sid := s.canonical(strings.TrimSpace(in.Machine)), strings.TrimSpace(in.Session)
+	if machine == "" || !validSessionID(sid) {
+		return directionFilingResult{}, &directionRefusal{
+			status: http.StatusNotFound, code: "session_not_found", err: errDirectionSessionNotFound,
+		}, nil
+	}
+	ask := directionAsk{key: [2]string{machine, sid}, target: in.Target, parents: map[string]string{}, spaceOK: true}
+	if in.Target != nil {
 		list, listErr := s.sessions(ctx, machine)
 		ask.listErr = listErr
 		for _, c := range list {
@@ -210,36 +240,176 @@ func (s *Service) serveDirectionFiling(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if err := s.ensureTodosLoaded(ctx); err != nil {
-			directionFilingRefusal(w, r, http.StatusServiceUnavailable, "direction_unavailable", errDirectionUnavailable)
-			return
+			return directionFilingResult{}, &directionRefusal{
+				status: http.StatusServiceUnavailable, code: "direction_unavailable", err: errDirectionUnavailable,
+			}, nil
 		}
 		cfg := s.settings(ctx)
+		var err error
 		if ask.rules, err = s.directionRulesNow(ctx, cfg); err != nil {
-			directionFilingRefusal(w, r, http.StatusServiceUnavailable, "direction_unavailable", errDirectionUnavailable)
-			return
+			return directionFilingResult{}, &directionRefusal{
+				status: http.StatusServiceUnavailable, code: "direction_unavailable", err: errDirectionUnavailable,
+			}, nil
 		}
-		if *target != "" && (*target == cfg.Main || !slices.Contains(cfg.Leaders, *target)) {
-			_, known, ok := s.directionSnapshot(ctx, *target)
+		if *in.Target != "" {
+			rec, known, ok := s.directionSnapshot(ctx, *in.Target)
 			if !ok {
-				directionFilingRefusal(w, r, http.StatusServiceUnavailable, "direction_unavailable", errDirectionUnavailable)
-				return
+				return directionFilingResult{}, &directionRefusal{
+					status: http.StatusServiceUnavailable, code: "direction_unavailable", err: errDirectionUnavailable,
+				}, nil
 			}
-			ask.dir = cond(known, directionEndedState, directionUnknown)
+			if in.Extension && s.directionHiddenFromExtension(ctx, *in.Target, rec, known) {
+				return directionFilingResult{}, &directionRefusal{
+					status: http.StatusNotFound, code: "direction_not_found", err: errDirectionNotFound,
+				}, nil
+			}
+			if *in.Target == cfg.Main || !slices.Contains(cfg.Leaders, *in.Target) {
+				ask.dir = cond(known, directionEndedState, directionUnknown)
+			}
 		}
-		if *target != "" && ask.listed {
-			if space, known := s.conversationSpace(ctx, *target); known && spaceOf(ask.row) != space {
+		if *in.Target != "" && ask.listed {
+			if space, known := s.conversationSpace(ctx, *in.Target); known && spaceOf(ask.row) != space {
 				ask.spaceOK = false
 			}
 		}
 	}
+	if in.Extension {
+		if refusal := s.directionFilingExtensionGuard(ctx, machine, sid, ask.listed, ask.row); refusal != nil {
+			return directionFilingResult{}, refusal, nil
+		}
+	}
 	out, refusal, err := s.fileDirectionSession(ctx, ask)
+	if err == nil && refusal == nil && out.Changed {
+		// The snapshot's keep follows the book at once (#11515), and publishing builds the tree again. Never under the
+		// book's lock: fileDirectionSession has let it go, and the snapshot reads the book.
+		s.publish(ctx)
+	}
+	return out, refusal, err
+}
+
+// directionFilingExtensionGuard enforces protected-space isolation for extension writes: an extension cannot file,
+// move, mark on its own, or remove a session that runs in a hidden space or is currently filed under a hidden
+// direction. Both cases return 404 session_not_found so hidden spaces are never revealed.
+func (s *Service) directionFilingExtensionGuard(ctx context.Context, machine, sid string, listed bool, row proto.Session) *directionRefusal {
+	var live *proto.Session
+	if listed {
+		live = &row
+	} else if c, ok := s.session(ctx, machine, sid); ok && !c.IsDeleted() {
+		live = &c
+	}
+	if s.directionSessionHiddenFromExtension(ctx, machine, sid, live) {
+		return &directionRefusal{status: http.StatusNotFound, code: "session_not_found", err: errDirectionSessionNotFound}
+	}
+	records, err := s.directionSessionRecords(ctx)
+	if err != nil {
+		return &directionRefusal{status: http.StatusServiceUnavailable, code: "direction_unavailable", err: errDirectionUnavailable}
+	}
+	if entry, ok := s.directionEntries(records)[[2]string{machine, sid}]; ok && entry.live() && entry.Direction != "" {
+		rec, known, ok := s.directionSnapshot(ctx, entry.Direction)
+		if !ok {
+			return &directionRefusal{status: http.StatusServiceUnavailable, code: "direction_unavailable", err: errDirectionUnavailable}
+		}
+		if s.directionHiddenFromExtension(ctx, entry.Direction, rec, known) {
+			return &directionRefusal{status: http.StatusNotFound, code: "session_not_found", err: errDirectionSessionNotFound}
+		}
+	}
+	return nil
+}
+
+// directionHiddenFromExtension reports whether direction id is in a space hidden from extensions (or, for a
+// conversation-backed direction, whether its space cannot be determined). Outside directions without a hidden coding
+// Agent live in the default space and remain visible.
+func (s *Service) directionHiddenFromExtension(ctx context.Context, id string, record direction, known bool) bool {
+	if known && record.Outside != nil {
+		if record.Outside.MachineID != "" && record.Outside.SessionID != "" {
+			if sp := s.notedSpaces(ctx, []string{record.Outside.SessionID})[record.Outside.SessionID]; sp != "" && s.trackPolicy(ctx, sp).HideFromExtensions {
+				return true
+			}
+			if c, ok := s.session(ctx, record.Outside.MachineID, record.Outside.SessionID); ok {
+				if s.trackPolicy(ctx, runSpace(c)).HideFromExtensions {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if sp := s.notedSpaces(ctx, []string{id})[id]; sp != "" && s.trackPolicy(ctx, sp).HideFromExtensions {
+		return true
+	}
+	if m := cmp.Or(s.conversationMachine(ctx, id, ""), record.MachineID, s.settings(ctx).MachineID); m != "" {
+		if c, ok := s.session(ctx, m, id); ok {
+			if s.trackPolicy(ctx, runSpace(c)).HideFromExtensions {
+				return true
+			}
+			if s.isLogicalOfflineRow(c) {
+				sp, spKnown := s.logicalRowSpace(ctx, c)
+				return !spKnown || s.trackPolicy(ctx, sp).HideFromExtensions
+			}
+			return false
+		}
+	}
+	space, spKnown := s.conversationSpace(ctx, id)
+	return !spKnown || s.trackPolicy(ctx, space).HideFromExtensions
+}
+
+// directionSessionHiddenFromExtension reports whether session (machine, sid) belongs to a space hidden from
+// extensions. When live is non-nil it checks the live session's space/directory first; otherwise it falls back to
+// noted spaces and known conversation spaces.
+func (s *Service) directionSessionHiddenFromExtension(ctx context.Context, machine, sid string, live *proto.Session) bool {
+	if sp := s.notedSpaces(ctx, []string{sid})[sid]; sp != "" && s.trackPolicy(ctx, sp).HideFromExtensions {
+		return true
+	}
+	if live != nil {
+		if s.trackPolicy(ctx, runSpace(*live)).HideFromExtensions {
+			return true
+		}
+		if s.isLogicalOfflineRow(*live) {
+			sp, spKnown := s.logicalRowSpace(ctx, *live)
+			if !spKnown || s.trackPolicy(ctx, sp).HideFromExtensions {
+				return true
+			}
+		}
+		if live.Assistant && s.extensionHidesConversation(ctx, *live) {
+			return true
+		}
+		return false
+	}
+	if space, spKnown := s.conversationSpace(ctx, sid); spKnown && s.trackPolicy(ctx, space).HideFromExtensions {
+		return true
+	}
+	return false
+}
+
+// directionFileNodeReply formats the outcome of a local direction.file node RPC.
+func directionFileNodeReply(out directionFilingResult, refusal *directionRefusal, err error) map[string]any {
 	switch {
 	case refusal != nil && refusal.call != nil:
-		apierr.Call(w, refusal.call)
+		return map[string]any{"status": "unavailable", "error": refusal.call.Error()}
 	case refusal != nil:
-		directionFilingRefusal(w, r, refusal.status, refusal.code, refusal.err)
+		status := "failed"
+		if refusal.status == http.StatusBadRequest {
+			status = "invalid"
+		} else if refusal.status >= 500 {
+			status = "unavailable"
+		}
+		reply := map[string]any{"status": status, "error": i18n.Localize(refusal.err, i18n.En)}
+		if refusal.code != "" {
+			reply["code"] = refusal.code
+		}
+		return reply
+	case err != nil:
+		status := "unavailable"
+		if errors.Is(err, errDirectionInvalid) {
+			status = "invalid"
+		}
+		return map[string]any{"status": status, "error": err.Error()}
 	default:
-		s.answerDirectionFiling(w, r, out, err)
+		return map[string]any{
+			"status":    "ok",
+			"direction": out.Direction,
+			"previous":  out.Previous,
+			"changed":   out.Changed,
+		}
 	}
 }
 
@@ -320,11 +490,6 @@ func (s *Service) answerDirectionFiling(w http.ResponseWriter, r *http.Request, 
 	if err != nil {
 		directionFilingRefusal(w, r, http.StatusServiceUnavailable, "direction_unavailable", errDirectionUnavailable)
 		return
-	}
-	if out.Changed {
-		// The snapshot's keep follows the book at once (#11515), and publishing builds the tree again. Never under the
-		// book's lock: fileDirectionSession has let it go, and the snapshot reads the book.
-		s.publish(r.Context())
 	}
 	apierr.WriteJSON(w, out)
 }

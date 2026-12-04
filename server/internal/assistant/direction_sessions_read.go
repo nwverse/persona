@@ -103,6 +103,11 @@ func (s *Service) serveDirectionRead(w http.ResponseWriter, r *http.Request) {
 		directionFilingRefusal(w, r, http.StatusNotFound, "direction_not_found", errDirectionNotFound)
 		return
 	}
+	ext := r.Header.Get(RoleHeader) == roleExtension
+	if ext && s.directionHiddenFromExtension(ctx, id, record, known) {
+		directionFilingRefusal(w, r, http.StatusNotFound, "direction_not_found", errDirectionNotFound)
+		return
+	}
 	titles, titlesOK := s.conversationTitles()
 	if !titlesOK {
 		directionFilingRefusal(w, r, http.StatusServiceUnavailable, "direction_unavailable", errDirectionUnavailable)
@@ -121,6 +126,14 @@ func (s *Service) serveDirectionRead(w http.ResponseWriter, r *http.Request) {
 		limit = directionEndedTasksPage
 	}
 	all := s.treeTodos()
+	if ext && len(all) > 0 {
+		ids := make([]string, len(all))
+		for i := range all {
+			ids[i] = all[i].ID
+		}
+		hidden := s.todosHidden(ctx, ids, nil)
+		all = slices.DeleteFunc(slices.Clone(all), func(t listedTodo) bool { return hidden[t.ID] })
+	}
 	tb := s.directionOwners(all)
 	tb.todosV2 = cfg.todosV2On()
 	if tb.todosV2 {
@@ -132,7 +145,7 @@ func (s *Service) serveDirectionRead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out.EndedTasks, out.More = tasks, more
-	if sessions, err := s.directionReadSessions(ctx, cfg, id); err != nil {
+	if sessions, err := s.directionReadSessions(ctx, cfg, id, ext); err != nil {
 		s.logf("direction %s sessions: %v", id, err)
 		out.SessionsUnavailable = true
 	} else if sessions != nil {
@@ -142,8 +155,8 @@ func (s *Service) serveDirectionRead(w http.ResponseWriter, r *http.Request) {
 }
 
 // directionReadSessions are direction id's sessions, quiet ones included: only its own are placed, and only their
-// computers are asked.
-func (s *Service) directionReadSessions(ctx context.Context, cfg Settings, id string) ([]directionSession, error) {
+// computers are asked. When ext is true, sessions belonging to spaces hidden from extensions are left out.
+func (s *Service) directionReadSessions(ctx context.Context, cfg Settings, id string, ext bool) ([]directionSession, error) {
 	rules, err := s.directionRulesNow(ctx, cfg)
 	if err != nil {
 		return nil, err
@@ -157,7 +170,22 @@ func (s *Service) directionReadSessions(ctx context.Context, cfg Settings, id st
 	if err != nil {
 		return nil, err
 	}
-	return look.sessionRows(ctx, placed)[id], nil
+	rows := look.sessionRows(ctx, placed)[id]
+	if !ext || len(rows) == 0 {
+		return rows, nil
+	}
+	visible := rows[:0]
+	for _, row := range rows {
+		var live *proto.Session
+		if c, ok := look.rows[[2]string{row.MachineID, row.SessionID}]; ok {
+			live = &c
+		}
+		if s.directionSessionHiddenFromExtension(ctx, row.MachineID, row.SessionID, live) {
+			continue
+		}
+		visible = append(visible, row)
+	}
+	return visible, nil
 }
 
 // directionSessionGroups are the current directions' sessions, placed as the read places them, on the computers this
