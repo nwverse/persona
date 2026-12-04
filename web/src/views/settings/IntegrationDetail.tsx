@@ -36,10 +36,10 @@ import { AuthGroup, SignInDialog } from "./ExtensionAuth";
 import { ExtensionInfoAccess } from "./ExtensionInfoAccess";
 import { useIMessageSettings } from "./HubConnector";
 import { PackMemberRow, UninstallDialog, useInstalledNames } from "./ExtensionMarket";
+import { Permissions, SandboxGroup, StopImpliedEventsDialog } from "./integrations/ExtensionAccess";
 import {
-  FieldRow, hasLauncherField, Permissions, SandboxGroup, SecretDialog, SecretProviderGroups,
-  StopImpliedEventsDialog, useFormLaunchers, type FieldProps,
-} from "./Extensions";
+  FieldRow, hasLauncherField, SecretDialog, SecretProviderGroups, useFormLaunchers, type FieldProps,
+} from "./integrations/ExtensionConfiguration";
 import {
   enableFooter, Information as ExtensionInformationGroup, lifecycleReason,
   Updates as ExtensionUpdatesGroup,
@@ -1679,7 +1679,7 @@ function ExtensionCapabilityResource({
             tone={sandboxWarning ? "caution" : sandbox.active ? "positive" : "default"}
             autoOpen={sandboxWarning}
           >
-            <SandboxGroup s={sandbox} id={p.id} name={p.name} assistantId={binding.client.managerId} embedded />
+            <SandboxGroup s={sandbox} id={p.id} name={p.name} client={binding.client} />
           </DisclosureRow>
         )}
 
@@ -1708,7 +1708,6 @@ function ExtensionCapabilityResource({
               onToggle={(on) => void toggleAutoUpgrade(on)}
               onUpgrade={(m, extId) => onUpgrade?.(m, extId, manager)}
               onChecked={reload}
-              embedded
               onUpgradeDetected={setDetectedUpgrade}
             />
           </DisclosureRow>
@@ -1796,7 +1795,6 @@ function ExtensionCapabilityResource({
               rules={p.handoff_rules}
               editable={editableLifecycle}
               mutate={mutate}
-              embedded
             />
           </DisclosureRow>
         )}
@@ -1808,7 +1806,7 @@ function ExtensionCapabilityResource({
           summary={aboutSummary || undefined}
         >
           <div className="divide-y divide-line">
-            <ExtensionInformationGroup d={p} embedded builtinUpdateNote={isBuiltinExtension} />
+            <ExtensionInformationGroup d={p} />
             {!p.contributions?.length && p.contributes && Object.keys(p.contributes).length > 0 && (
               <div className="divide-y divide-line">
                 <div className="px-4 pt-2.5 pb-1 text-label font-medium text-ink-3">{t("settings-extensions.provides_title")}</div>
@@ -1822,7 +1820,6 @@ function ExtensionCapabilityResource({
             {!!p.permissions?.length && (
               <Permissions
                 permissions={p.permissions}
-                embedded
                 onStopImpliedEvents={editableLifecycle ? () => setConfirmStopImpliedEvents(true) : undefined}
                 stoppingImpliedEvents={stoppingImpliedEvents}
                 stopDisabled={toggling || stoppingImpliedEvents || offline}

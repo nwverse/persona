@@ -18,7 +18,7 @@ vi.mock("../../lib/extensions", async (original) => ({
   },
 }));
 vi.mock("../../ui/atoms", async (original) => ({ ...(await original<typeof import("../../ui/atoms")>()), toast: vi.fn() }));
-import { Extensions } from "./Extensions";
+import { IntegrationDetail } from "../../test/legacy-integration-detail";
 import { enableFooter } from "./ExtensionSettingsPage";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -33,7 +33,7 @@ const pack = (over: Partial<HubExtensionDetail> = {}): HubExtensionDetail => ({
   extension_pack: [{ id: "base" }, { id: "addon" }, { id: "gone" }], pack_members_follow: true,
   pack_on: [{ id: "base", name: "基础" }, { id: "addon", name: "附加" }], ...over,
 });
-const enabledSwitch = () => document.querySelector<HTMLButtonElement>('[data-extension-section="enabled"] [role=switch]')!;
+const enabledSwitch = () => document.querySelector<HTMLButtonElement>('[role=switch][aria-label="启用"]')!;
 const button = (text: string) => [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === text);
 
 beforeEach(() => {
@@ -47,12 +47,12 @@ afterEach(() => {
   host.remove();
 });
 
-describe("合集的启用开关", () => {
+describe("The pack Enabled switch", () => {
   it("names the members and switches nothing until confirmed", async () => {
     hub.detail = pack();
-    act(() => root.render(<Extensions open="group" onOpen={() => {}} />));
+    act(() => root.render(<IntegrationDetail target={{ kind: "extension", id: "group", manager: "assistant" }} />));
     await flush();
-    expect(host.textContent).toContain("停用合集时会一并停用其成员");
+    expect(enabledSwitch().getAttribute("title")).toContain("停用合集时会一并停用其成员");
     act(() => enabledSwitch().click());
     expect(document.body.textContent).toContain("停用「示例合集」及其成员？");
     expect(document.body.textContent).toContain("其成员也会一并停用：基础、附加。");
@@ -66,7 +66,7 @@ describe("合集的启用开关", () => {
 
   it("names the pack's members, with the id beside, and keeps the id of one not installed (#4122)", async () => {
     hub.detail = pack({ extension_pack: [{ id: "base", market: "m1", version: "1.0.0" }, { id: "addon" }, { id: "gone" }] });
-    act(() => root.render(<Extensions open="group" onOpen={() => {}} />));
+    act(() => root.render(<IntegrationDetail target={{ kind: "extension", id: "group", manager: "assistant" }} />));
     await flush();
     const text = host.textContent ?? "";
     expect(text).toContain("基础base · m11.0.0");
@@ -77,7 +77,7 @@ describe("合集的启用开关", () => {
 
   it("cancelling leaves everything as it was", async () => {
     hub.detail = pack();
-    act(() => root.render(<Extensions open="group" onOpen={() => {}} />));
+    act(() => root.render(<IntegrationDetail target={{ kind: "extension", id: "group", manager: "assistant" }} />));
     await flush();
     act(() => enabledSwitch().click());
     act(() => button("取消")!.click());
@@ -87,9 +87,9 @@ describe("合集的启用开关", () => {
 
   it("switches at once on a hub that switches the pack alone, and says the members are switched on their own", async () => {
     hub.detail = pack({ pack_members_follow: undefined });
-    act(() => root.render(<Extensions open="group" onOpen={() => {}} />));
+    act(() => root.render(<IntegrationDetail target={{ kind: "extension", id: "group", manager: "assistant" }} />));
     await flush();
-    expect(host.textContent).toContain("停用合集仅会停用合集本身");
+    expect(enabledSwitch().getAttribute("title")).toContain("停用合集仅会停用合集本身");
     act(() => enabledSwitch().click());
     await flush();
     expect(hub.enabled).toHaveBeenCalledWith("group", false, false, expect.objectContaining({ managerId: "assistant" }));
@@ -97,7 +97,7 @@ describe("合集的启用开关", () => {
 
   it("switches at once when no installed member is on, with nothing to name", async () => {
     hub.detail = pack({ pack_on: undefined });
-    act(() => root.render(<Extensions open="group" onOpen={() => {}} />));
+    act(() => root.render(<IntegrationDetail target={{ kind: "extension", id: "group", manager: "assistant" }} />));
     await flush();
     act(() => enabledSwitch().click());
     expect(document.body.textContent).not.toContain("停用「示例合集」及其成员？");
