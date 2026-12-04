@@ -296,6 +296,10 @@ export interface Session {
   worktree?: string;
   branch?: string;
   machine_id: string;
+  /** Physical computer running a logical conversation's active segment when it differs from `machine_id`
+   *  (cross-machine switch or automatic failover). Omitted when running on `machine_id`; URLs, routes and
+   *  store keys keep using `machine_id`. */
+  execution_machine_id?: string;
   session_id: string;
   /** The manager it belongs to (docs/protocol/protocol.md "Per-manager routing"); none: the default one. */
   manager?: string;

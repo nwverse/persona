@@ -3367,7 +3367,11 @@ that overlaps deletion discards its response before returning it.
 ## Logical assistant conversations
 
 A conversation keeps its public machine/session identity, task origins and supervision role while its execution
-moves between engines. The manager stores physical segments, source generations and frozen physical line ranges in
+moves between engines or computers. When the active segment runs on a different physical computer than the logical
+`machine_id`, the session projection sets the optional sparse field `execution_machine_id` to that active segment's
+computer while leaving `machine_id` and `session_id` unchanged for routing, URLs, A2A and permissions (omitted when
+running on `machine_id`). Clients display `execution_machine_id || machine_id` as the active computer in conversation
+lists, chat headers, session info and the model/computer switcher. The manager stores physical segments, source generations and frozen physical line ranges in
 Postgres. Integer transcript cursors compose those ranges; only later segments namespace item IDs. Reads, full/image
 references, live events, subscriptions, reconnect backlog, inventory and the derived search index use that same
 logical projection. Retired tails remain physical history and never shift later offsets.

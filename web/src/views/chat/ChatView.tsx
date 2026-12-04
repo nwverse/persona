@@ -17,7 +17,7 @@ import { resumeInTerminal, terminalResume } from "../../lib/agent-resume";
 import { openLink } from "../../lib/links";
 import { closePanel, getPanel, openPanel, togglePanel, usePanel, useSidePanelBack, type Panel } from "../../lib/panel";
 import { backgroundPanelOf, isWorkflowsCommand, latestWorkflowRun, openBackgroundPanel, provideBackgroundChat, WORKFLOWS_COMMAND } from "../../lib/background-panel";
-import { machineWithHub } from "../../lib/mesh";
+import { executionMachineId, isSwitchedMachine, machineWithHub } from "../../lib/mesh";
 import { sidebarRail, sidebarShown, useLayout } from "../../lib/layout";
 import { hasModes, isMuted, listedModesOf, toggleMute } from "../../lib/session-actions";
 import { canMarkAgentSeen, flipPin, interruptAgent } from "../../lib/agent-actions";
@@ -515,7 +515,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const lastSubagents = useRef<Subagent[] | undefined>(undefined);
   const subagents = stableSubagents(lastSubagents.current, listed);
   lastSubagents.current = subagents;
-  const machineName = useStore((s) => machineWithHub(mid, s.machines));
+  const displayMachineId = session ? executionMachineId(session) : mid;
+  const machineName = useStore((s) => machineWithHub(displayMachineId, s.machines));
   // An Agent's computer away, on a hub that holds what is sent meanwhile (#10661): the box stays open and says the
   // messages go once it is back, in words from the held bubbles' chunk, off the first screen (UndeliveredBubbles).
   const computerAway = useStore((s) => !assistant && hubHas(s.features, AGENT_MESSAGE_HOLD_FEATURE) && s.machines.find((m) => m.id === mid)?.online === false);
@@ -4518,6 +4519,8 @@ export const Header = memo(function Header({
       ? moreHiddenOnWide ? "hidden sm:block lg:hidden" : "hidden sm:block"
       : null;
   const menuAlign = assistantTitleMenu && !(topCenter && mediaMatches(NARROW)) ? "left" : "right";
+  const switchedMachine = Boolean(assistant && session && isSwitchedMachine(session) && machineName);
+  const switchedMachineOffline = useStore((s) => Boolean(switchedMachine && session && s.machines.find((m) => m.id === executionMachineId(session))?.online === false));
   const titleClass = "min-w-0 text-[14px] font-medium text-ink";
   const sideLabel = sides ? [t("chat-chatview.side_sessions_count", { count: sides.count }), sides.needs ? t("chat-chatview.side_sessions_needs_you") : ""].filter(Boolean).join(" · ") : "";
 
@@ -4563,6 +4566,20 @@ export const Header = memo(function Header({
           </h1>
         )}
         {!editing && chrome?.beside}
+        {!editing && switchedMachine && session && (
+          <span
+            data-assistant-execution-machine={session.execution_machine_id}
+            title={t(switchedMachineOffline ? "chat-chatview.running_on_computer_offline" : "chat-chatview.running_on_computer", { computer: machineName })}
+            aria-label={t(switchedMachineOffline ? "chat-chatview.running_on_computer_offline" : "chat-chatview.running_on_computer", { computer: machineName })}
+            className={cx(
+              "ml-1.5 inline-flex max-w-44 shrink-0 items-center gap-1 rounded-full bg-field px-2 py-0.5 text-label font-medium text-ink-2",
+              switchedMachineOffline && "opacity-75",
+            )}
+          >
+            <Icon name="machine" size={11} stroke={2} className="shrink-0 text-ink-3" />
+            <span className="truncate">{machineName}</span>
+          </span>
+        )}
         {!editing && session && !assistant && <BackgroundStallHint session={session} className="ml-1.5 max-w-56 shrink rounded-full px-1.5 py-0.5 text-label @max-[800px]:hidden" />}
       </div>
       {topCenter && <div className="flex min-w-0 flex-1 justify-center lg:hidden">{topCenter}</div>}
@@ -4683,7 +4700,7 @@ export const Header = memo(function Header({
  *  Agent always runs on one of your computers, never in this page), "Agent runs on {computer}" on hover. While that
  *  computer is offline the mark dims and the hover says it goes on once the computer is back. */
 export function AgentDeviceMark({ session, machineName }: { session: Session; machineName: string }) {
-  const offline = useStore((s) => s.machines.find((m) => m.id === session.machine_id)?.online === false);
+  const offline = useStore((s) => s.machines.find((m) => m.id === executionMachineId(session))?.online === false);
   const where = t(offline ? "chat-chatview.agent_device_offline" : "chat-chatview.agent_device", { device: machineName });
   // the engine's name comes with the avatar's tables (ui/CodingAgentAvatar.tsx avatarParts); until then the Agent's own
   const parts = avatarParts.useModule();

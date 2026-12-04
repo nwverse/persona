@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentviewwire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // IsCodexSubagent identifies delegated tasks from source metadata, even when
@@ -151,6 +152,11 @@ type SessionHierarchy struct {
 	ArchiveSource *ArchiveSource `json:"archive_source,omitempty"`
 	// AgentIntroduced marks Agent-introduced sessions (#19545); encoded as top-level "agent_introduced" when true.
 	AgentIntroduced bool `json:"agent_introduced,omitempty"`
+	// ExecutionMachineID is the physical computer running a logical conversation's active segment when it differs from
+	// MachineID (cross-machine switch or automatic failover). Empty when running on MachineID or not a switched logical
+	// conversation. Stored here so ordinary Session rows stay inside their 1,536-byte allocation size class; encoded as
+	// top-level "execution_machine_id" only when set. Use Session.ExecutionMachineID / SetExecutionMachineID.
+	ExecutionMachineID wireids.MachineID `json:"execution_machine_id,omitempty"`
 }
 
 // View is the session's five-phase view, nil from a hub that does not send one (FeatureAgentView) and on a row the
@@ -266,7 +272,7 @@ func (h *SessionHierarchy) empty() bool {
 		h.ParentMachineID == "" && h.A2ATaskID == "" && h.SubagentOrigin == "" &&
 		h.Children == nil && len(h.EngineHistory) == 0 && h.CompletedTodo == nil && len(h.Aliases) == 0 &&
 		len(h.BackgroundEnded) == 0 && h.ContextBreakdown == nil && h.OutputTokens == 0 && !h.Deleted && h.View == nil && !h.BotmuxExternalTrigger &&
-		h.BotmuxExternalTriggerReason == "" && h.PromptCache == nil && h.ContextSampleAt.IsZero() && len(h.Routes) == 0 && h.RouteLease == nil && !h.ExternalTurn && h.ArchiveSource == nil && !h.AgentIntroduced
+		h.BotmuxExternalTriggerReason == "" && h.PromptCache == nil && h.ContextSampleAt.IsZero() && len(h.Routes) == 0 && h.RouteLease == nil && !h.ExternalTurn && h.ArchiveSource == nil && !h.AgentIntroduced && h.ExecutionMachineID == ""
 }
 
 // OutputTokensValue is the cumulative generated output recorded for the row.
@@ -734,4 +740,24 @@ func (s *Session) IsAgentIntroduced() bool {
 	return s != nil && (s.AgentIntroduced() || s.IsSubagent || s.IsCodexSubagent() ||
 		s.ParentSessionID != "" || s.AskingParentSessionID() != "" ||
 		s.SubagentOrigin() != "" || (s.RootSessionID != "" && s.RootSessionID != s.SessionID))
+}
+
+// ExecutionMachineID is the physical computer running a logical conversation's active segment when it differs from
+// MachineID (SessionHierarchy.ExecutionMachineID); "" when running on MachineID or not switched across computers.
+func (s *Session) ExecutionMachineID() wireids.MachineID {
+	if s.Hierarchy == nil {
+		return ""
+	}
+	return s.Hierarchy.ExecutionMachineID
+}
+
+// SetExecutionMachineID records the active segment's physical computer when it differs from MachineID ("" to clear),
+// using copy-on-write so shared Session copies are never mutated in place.
+func (s *Session) SetExecutionMachineID(id wireids.MachineID) {
+	if s.ExecutionMachineID() == id {
+		return
+	}
+	h := s.hierarchy()
+	h.ExecutionMachineID = id
+	s.setHierarchy(h)
 }

@@ -872,6 +872,72 @@ describe("AssistantModelPanel default fallback compatibility", () => {
     expectNoDefaultSingletons();
   });
 
+  it("shows execution_machine_id as the current computer and lets a switched conversation move back to its logical machine", async () => {
+    const twoMachines: Machine[] = [
+      { id: "example-machine", name: "Main Mac", online: true },
+      { id: "second-machine", name: "Studio Mac", online: true },
+    ];
+    const switched = makeSession({ machine_id: "example-machine", execution_machine_id: "second-machine" });
+    const request: ConversationSwitchRequest = {
+      operation_id: "op-back-1",
+      expected_epoch: 2,
+      source_machine_id: "example-machine",
+      machine_id: "example-machine",
+      launcher: "claude",
+      model: "opus",
+      effort: "high",
+    };
+    const onPrepareSwitch = vi.fn(async () => request);
+    const onSubmitSwitch = vi.fn(async () => {});
+    const onRefreshAssistant = vi.fn();
+
+    await mount({
+      chat: makeChat({ session: switched }),
+      mid: "second-machine",
+      canSwitch: true,
+      typed: true,
+      startServiceTier: false,
+      launchersInfo,
+      getModelList: controlledListOf,
+      setup: { provider: "claude", model: "opus", effort: "high", source: "default" },
+      supervisionRequired: false,
+      quotas: {},
+      getLatestSession: () => switched,
+      machines: twoMachines,
+      onPrepareSwitch,
+      onSubmitSwitch,
+      onRefreshAssistant,
+      onNotice: vi.fn(),
+    });
+
+    const select = host.querySelector<HTMLSelectElement>("[data-testid=panel-computer-select]")!;
+    expect(select.value).toBe("second-machine");
+    const labels = [...select.options].map((o) => o.textContent);
+    expect(labels).toContain(t("chat-modelpanel.switch_computer_current", { name: "Studio Mac" }));
+    expect(labels).toContain("Main Mac");
+
+    // Switching back to the original logical machine must work instead of being treated as a no-op.
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!;
+      setter.call(select, "example-machine");
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(document.body.querySelector("[role=dialog]")?.textContent).toContain("Main Mac");
+
+    await act(async () => {
+      dialogButton(t("chat-modelpanel.switch_confirm")).click();
+    });
+    await flush();
+
+    expect(onPrepareSwitch).toHaveBeenCalledWith(
+      switched,
+      { launcher: "claude", model: "opus", effort: "high" },
+      "example-machine",
+    );
+    expect(onSubmitSwitch).toHaveBeenCalledWith(switched, request);
+    expectNoDefaultSingletons();
+  });
+
   it("shows a computer picker for new side conversations only when multiple computers exist", async () => {
     const oneMachine: Machine[] = [{ id: "example-machine", name: "Main Mac", online: true }];
     const twoMachines: Machine[] = [

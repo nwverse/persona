@@ -16,6 +16,7 @@ import type { PanelConfig, PanelOverride } from "../../lib/model-panel";
 import { usePanelQuotas } from "../../lib/panel-quotas";
 import { TYPED_MODELS_FEATURE } from "../../lib/model-id";
 import { providerTitle } from "../../lib/provider-names";
+import { executionMachineId } from "../../lib/mesh";
 import type { LauncherQuotaAnswer } from "../../lib/quota";
 import { speedOptions, startSpeedTier } from "../../lib/session-speed";
 import { speedStep } from "../../lib/session-panel";
@@ -289,9 +290,10 @@ function AssistantModelPanelView({
 }: ResolvedCatalogProps) {
   // the four dimensions' catalog: read with the panel unless the caller controls the launcher catalog (or gives one)
   const exec = useExecutionCatalog(mid, launchersInfo === undefined, execution, "assistant");
+  const runningMachineId = chat.session ? executionMachineId(chat.session) : mid;
   const [switchPick, setSwitchPick] = useState<ModelPick | null>(null);
   const [switchLabel, setSwitchLabel] = useState("");
-  const [targetMachineId, setTargetMachineId] = useState<string>(() => chat.session?.machine_id ?? mid);
+  const [targetMachineId, setTargetMachineId] = useState<string>(() => runningMachineId);
   const [switchError, setSwitchError] = useState("");
   const [switching, setSwitching] = useState(false);
   const [switchUncertain, setSwitchUncertain] = useState(false);
@@ -327,12 +329,12 @@ function AssistantModelPanelView({
   const tiers = chat.session?.service_tiers;
   const switchingMode = Boolean(canSwitch && chat.kept && chat.session);
   const eligibleMachines = useMemo(() => {
-    const currentId = chat.session?.machine_id ?? mid;
-    const currentMachine = machines.find((m) => m.id === currentId);
+    const currentId = runningMachineId;
+    const currentMachine = machines.find((m) => m.id === currentId) ?? machines.find((m) => m.id === chat.session?.machine_id);
     const manager = currentMachine?.manager ?? "";
     const filtered = machines.filter((m) => (m.manager ?? "") === manager);
     return filtered.length > 0 ? filtered : machines;
-  }, [machines, chat.session?.machine_id, mid]);
+  }, [machines, runningMachineId, chat.session?.machine_id]);
   const canChooseMachine = Boolean(switchingMode && chat.session && !chat.session.guest && eligibleMachines.length > 1);
   const canChooseStartMachine = Boolean(!chat.session && !chat.isMain && eligibleMachines.length > 1);
   const handlePickStartMachine = (nextId: string) => {
@@ -345,8 +347,8 @@ function AssistantModelPanelView({
     pickStartMachine(chosen);
   };
   useEffect(() => {
-    setTargetMachineId(chat.session?.machine_id ?? mid);
-  }, [chat.session?.machine_id, chat.session?.session_id, mid]);
+    setTargetMachineId(runningMachineId);
+  }, [runningMachineId, chat.session?.session_id]);
   const startingMode = !chat.session && startServiceTier;
   const { providers, state } = useMemo(
     () => {
@@ -435,7 +437,7 @@ function AssistantModelPanelView({
         switchTarget.launcher;
       setSwitchPick(switchTarget);
       setSwitchLabel(destination);
-      setTargetMachineId(s.machine_id);
+      setTargetMachineId(executionMachineId(s));
       switchRequest.current = null;
       setSwitchError("");
       setSwitchUncertain(false);
@@ -553,7 +555,8 @@ function AssistantModelPanelView({
     setSwitchError("");
     let submitted = false;
     try {
-      const destinationMachine = targetMachineId && targetMachineId !== session.machine_id ? targetMachineId : undefined;
+      const currentMachine = executionMachineId(session);
+      const destinationMachine = targetMachineId && targetMachineId !== currentMachine ? targetMachineId : undefined;
       switchRequest.current ??= destinationMachine
         ? await (onPrepareSwitch ?? prepareConversationSwitch)(session, switchPick, destinationMachine)
         : await (onPrepareSwitch ?? prepareConversationSwitch)(session, switchPick);
@@ -561,7 +564,7 @@ function AssistantModelPanelView({
       await (onSubmitSwitch ?? submitConversationSwitch)(session, switchRequest.current);
       setSwitchPick(null);
       setSwitchLabel("");
-      setTargetMachineId(session.machine_id);
+      setTargetMachineId(currentMachine);
       switchRequest.current = null;
       notify(t("chat-modelpanel.switch_requested"));
       try {
@@ -581,13 +584,13 @@ function AssistantModelPanelView({
     if (!switchFlight.current) {
       setSwitchPick(null);
       setSwitchLabel("");
-      setTargetMachineId(chat.session?.machine_id ?? mid);
+      setTargetMachineId(runningMachineId);
       switchRequest.current = null;
     }
   };
   const startMachineSwitch = (nextMachineId: string) => {
     const s = latest();
-    if (!s || !nextMachineId || nextMachineId === s.machine_id) return;
+    if (!s || !nextMachineId || nextMachineId === executionMachineId(s)) return;
     const pick: ModelPick = {
       launcher: s.model_pick?.launcher || launcher?.name || s.launcher || setup.provider || "claude",
       ...(s.model_pick?.runtime ? { runtime: s.model_pick.runtime } : {}),
@@ -606,10 +609,10 @@ function AssistantModelPanelView({
   };
   const targetMachine = eligibleMachines.find((m) => m.id === targetMachineId);
   const targetMachineName = targetMachine?.name || targetMachineId;
-  const crossMachineSwitch = Boolean(chat.session && targetMachineId && targetMachineId !== chat.session.machine_id);
+  const crossMachineSwitch = Boolean(chat.session && targetMachineId && targetMachineId !== runningMachineId);
   const machineOptionLabel = (m: Machine) => {
     const label = m.name || m.id;
-    if (chat.session && m.id === chat.session.machine_id) return t("chat-modelpanel.switch_computer_current", { name: label });
+    if (chat.session && m.id === runningMachineId) return t("chat-modelpanel.switch_computer_current", { name: label });
     if (!m.online) return t("chat-modelpanel.switch_computer_offline", { name: label });
     return label;
   };
@@ -755,12 +758,12 @@ function AssistantModelPanelView({
             <select
               id="assistant-panel-computer"
               data-testid="panel-computer-select"
-              value={chat.session.machine_id}
+              value={runningMachineId}
               onChange={(e) => startMachineSwitch(e.target.value)}
               className="min-w-0 max-w-[65%] truncate rounded border border-line bg-surface px-2 py-0.5 text-xs text-ink"
             >
               {eligibleMachines.map((m) => (
-                <option key={m.id} value={m.id} disabled={!m.online && m.id !== chat.session?.machine_id}>
+                <option key={m.id} value={m.id} disabled={!m.online && m.id !== runningMachineId}>
                   {machineOptionLabel(m)}
                 </option>
               ))}
@@ -823,7 +826,7 @@ function AssistantModelPanelView({
             className="min-w-0 flex-1 rounded border border-line bg-surface px-2.5 py-1.5 text-sm text-ink"
           >
             {eligibleMachines.map((m) => (
-              <option key={m.id} value={m.id} disabled={!m.online && m.id !== chat.session?.machine_id}>
+              <option key={m.id} value={m.id} disabled={!m.online && m.id !== runningMachineId}>
                 {machineOptionLabel(m)}
               </option>
             ))}
