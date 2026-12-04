@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -108,6 +109,7 @@ type fixture struct {
 	execd    string // the last exec's program and arguments
 	binds    []string
 	bindErrs []error // what the next binds answer (nil after)
+	pauses   map[string][]time.Duration
 }
 
 func newFixture(t *testing.T, hubJSON string) *fixture {
@@ -128,8 +130,13 @@ func newFixture(t *testing.T, hubJSON string) *fixture {
 			t.Fatal(err)
 		}
 	}
-	f := &fixture{dir: dir, out: &syncBuffer{}}
+	f := &fixture{dir: dir, out: &syncBuffer{}, pauses: map[string][]time.Duration{}}
 	f.e = &env{self: os.Args[0], home: home, out: f.out,
+		paused: func(name string, d time.Duration) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.pauses[name] = append(f.pauses[name], d)
+		},
 		environ: append(os.Environ(), "SUPERVISE_TEST_DIR="+dir),
 		execHub: func(bin string, args, _ []string) error {
 			f.mu.Lock()
@@ -150,6 +157,13 @@ func newFixture(t *testing.T, hubJSON string) *fixture {
 			return nil
 		}}
 	return f
+}
+
+// paused is the pauses program name made so far, in order.
+func (f *fixture) paused(name string) []time.Duration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.pauses[name])
 }
 
 // starts are the starts of role: pid and PERSONA_ASSISTANT_DEPLOY each.
@@ -348,14 +362,9 @@ func TestBackoffGrows(t *testing.T) {
 	}
 	waitFor(t, "the manager again", func() bool { return len(f.starts("assistant")) == 5 })
 	_ = stop()
-	log := f.out.String()
-	for _, want := range []string{"again in 10ms", "again in 20ms", "again in 40ms;"} {
-		if !strings.Contains(log, want) {
-			t.Fatalf("no %q in:\n%s", want, log)
-		}
-	}
-	if strings.Contains(log, "again in 80ms") {
-		t.Fatalf("past backoffMost:\n%s", log)
+	ms := time.Millisecond
+	if got, want := f.paused("manager"), []time.Duration{10 * ms, 20 * ms, 40 * ms, 40 * ms}; !slices.Equal(got, want) {
+		t.Fatalf("pauses %v, want %v (doubling up to backoffMost)", got, want)
 	}
 }
 
@@ -477,11 +486,9 @@ func TestBindRetryGrows(t *testing.T) {
 	stop := running(t, f.e.hubContainer)
 	waitFor(t, "the manager", func() bool { return len(f.starts("assistant")) == 1 })
 	_ = stop()
-	log := f.out.String()
-	for _, want := range []string{"e1; trying again in 20ms", "e2; trying again in 40ms", "e3; trying again in 80ms"} {
-		if !strings.Contains(log, want) {
-			t.Fatalf("no %q in:\n%s", want, log)
-		}
+	ms := time.Millisecond
+	if got, want := f.paused("manager"), []time.Duration{20 * ms, 40 * ms, 80 * ms}; !slices.Equal(got, want) {
+		t.Fatalf("pauses %v, want %v (bindRetry, doubling)", got, want)
 	}
 }
 
@@ -497,8 +504,8 @@ func TestBackoffResetsAfterASteadyRun(t *testing.T) {
 	f.stop(t, "assistant", 1)
 	waitFor(t, "the manager a third time", func() bool { return len(f.starts("assistant")) == 3 })
 	_ = stop()
-	if log := f.out.String(); strings.Count(log, "starting it again in 10ms") != 2 || strings.Contains(log, "again in 20ms") {
-		t.Fatalf("log:\n%s", log)
+	if got, want := f.paused("manager"), []time.Duration{backoffFirst, backoffFirst}; !slices.Equal(got, want) {
+		t.Fatalf("pauses %v, want %v (the first pause again after a steady run)", got, want)
 	}
 }
 
