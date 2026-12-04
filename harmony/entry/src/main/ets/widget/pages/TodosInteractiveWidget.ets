@@ -120,15 +120,24 @@ struct TodosInteractiveWidget {
           .borderRadius(999)
           .backgroundColor($r('app.color.persona_needs_wash'))
         if (this.pendingToggleCount > 0) {
-          Text(String(this.pendingToggleCount))
-            .fontSize(Tokens.cappedFontVp('badge', 1, true))
-            .fontFeature(Tokens.tabularNumerals)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('app.color.persona_working'))
-            .maxLines(1)
-            .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-            .borderRadius(999)
-            .backgroundColor($r('app.color.persona_working_wash'))
+          Row({ space: 3 }) {
+            Text(String(this.pendingToggleCount))
+              .fontSize(Tokens.cappedFontVp('badge', 1, true))
+              .fontFeature(Tokens.tabularNumerals)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.persona_working'))
+              .maxLines(1)
+            Text($r('app.string.widget_todos_pending_sync'))
+              .fontSize(Tokens.cappedFontVp('badge', 1, true))
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('app.color.persona_working'))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+          .borderRadius(999)
+          .backgroundColor($r('app.color.persona_working_wash'))
+          .accessibilityText($r('app.string.widget_todos_pending_sync'))
         }
       }
       .layoutWeight(1)

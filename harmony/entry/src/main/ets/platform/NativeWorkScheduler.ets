@@ -1,11 +1,11 @@
 import { common } from '@kit.AbilityKit';
-import { preferences } from '@kit.ArkData';
 import { workScheduler } from '@kit.BackgroundTasksKit';
 import {
   WIDGET_STORE_LAST_BG_REFRESH_KEY,
   WIDGET_STORE_NAME,
   WIDGET_STORE_RECONCILE_FLAG_KEY
 } from '../core/WidgetCards';
+import { widgetSharedStore } from './WidgetSharedStore';
 
 export const WIDGET_REFRESH_WORK_ID: number = 2901;
 export const WORK_SCHEDULER_ABILITY_NAME: string = 'PersonaWorkSchedulerAbility';
@@ -26,6 +26,29 @@ function resolveBundleName(context: common.Context | undefined): string {
     }
   } catch (_) {}
   return 'com.example.persona.harmony';
+}
+
+function parseReconcileFlag(raw: string): ReconcileResumeFlag | undefined {
+  if (!raw || !raw.trim()) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as Object;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const rec = parsed as Record<string, Object>;
+    const pendingCount = typeof rec['pendingCount'] === 'number' && Number.isFinite(rec['pendingCount'])
+      ? Math.max(0, Math.floor(rec['pendingCount']))
+      : 0;
+    const flaggedAt = typeof rec['flaggedAt'] === 'number' && Number.isFinite(rec['flaggedAt'])
+      ? Math.max(0, Math.floor(rec['flaggedAt']))
+      : 0;
+    const reason = typeof rec['reason'] === 'string' ? rec['reason'] : 'work_scheduler';
+    return {
+      pendingCount: pendingCount,
+      flaggedAt: flaggedAt,
+      reason: reason
+    };
+  } catch (_) {
+    return undefined;
+  }
 }
 
 export function isWorkSchedulerSupported(): boolean {
@@ -57,6 +80,7 @@ export function buildWidgetRefreshWorkInfo(
 /**
  * Guarded wrapper around `@kit.BackgroundTasksKit` `workScheduler` for periodic widget
  * snapshot refresh and stale `'unknown'` mutation flagging across background suspensions.
+ * Persists flags via multi-process-safe SQLite WAL (`widgetSharedStore`).
  */
 export class NativeWorkSchedulerController {
   private scheduled: boolean = false;
@@ -104,57 +128,68 @@ export class NativeWorkSchedulerController {
   ): Promise<void> {
     const safeCount = Number.isFinite(pendingCount) ? Math.max(0, Math.floor(pendingCount)) : 0;
     try {
-      const store = await preferences.getPreferences(context, WIDGET_STORE_NAME);
       const payload: ReconcileResumeFlag = {
         pendingCount: safeCount,
         flaggedAt: Date.now(),
         reason: reason
       };
-      await store.put(WIDGET_STORE_RECONCILE_FLAG_KEY, JSON.stringify(payload));
-      await store.put(WIDGET_STORE_LAST_BG_REFRESH_KEY, String(payload.flaggedAt));
-      await store.flush();
+      const writes: Record<string, string> = {};
+      writes[WIDGET_STORE_RECONCILE_FLAG_KEY] = JSON.stringify(payload);
+      writes[WIDGET_STORE_LAST_BG_REFRESH_KEY] = String(payload.flaggedAt);
+      await widgetSharedStore.putMany(context, writes, WIDGET_STORE_NAME);
     } catch (_) {}
   }
 
-  async consumeReconcileNeededOnResume(context: common.Context): Promise<ReconcileResumeFlag | undefined> {
+  /**
+   * Peeks the background reconcile flag WITHOUT clearing it so callers can wait until
+   * `client.ready && client.connected` before actually running `reconcileWrites()`.
+   */
+  async peekReconcileNeededOnResume(context: common.Context): Promise<ReconcileResumeFlag | undefined> {
     try {
-      const store = await preferences.getPreferences(context, WIDGET_STORE_NAME);
-      const raw = store.getSync(WIDGET_STORE_RECONCILE_FLAG_KEY, '') as string;
-      if (!raw) return undefined;
-      await store.put(WIDGET_STORE_RECONCILE_FLAG_KEY, '');
-      await store.flush();
-      const parsed = JSON.parse(raw) as Object;
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
-      const rec = parsed as Record<string, Object>;
-      const pendingCount = typeof rec['pendingCount'] === 'number' && Number.isFinite(rec['pendingCount'])
-        ? Math.max(0, Math.floor(rec['pendingCount']))
-        : 0;
-      const flaggedAt = typeof rec['flaggedAt'] === 'number' && Number.isFinite(rec['flaggedAt'])
-        ? Math.max(0, Math.floor(rec['flaggedAt']))
-        : 0;
-      const reason = typeof rec['reason'] === 'string' ? rec['reason'] : 'work_scheduler';
-      return {
-        pendingCount: pendingCount,
-        flaggedAt: flaggedAt,
-        reason: reason
-      };
+      const raw = await widgetSharedStore.get(context, WIDGET_STORE_RECONCILE_FLAG_KEY, WIDGET_STORE_NAME);
+      return parseReconcileFlag(raw);
     } catch (_) {
       return undefined;
     }
   }
 
-  async clearOnForget(_hubId: string, context: common.Context): Promise<void> {
-    this.cancelPeriodicRefresh(context);
+  async clearReconcileNeededOnResume(context: common.Context): Promise<void> {
     try {
-      const store = await preferences.getPreferences(context, WIDGET_STORE_NAME);
-      await store.put(WIDGET_STORE_RECONCILE_FLAG_KEY, '');
-      await store.flush();
+      const writes: Record<string, string> = {};
+      writes[WIDGET_STORE_RECONCILE_FLAG_KEY] = '';
+      await widgetSharedStore.putMany(context, writes, WIDGET_STORE_NAME);
     } catch (_) {}
+  }
+
+  async consumeReconcileNeededOnResume(context: common.Context): Promise<ReconcileResumeFlag | undefined> {
+    const flag = await this.peekReconcileNeededOnResume(context);
+    if (!flag) return undefined;
+    await this.clearReconcileNeededOnResume(context);
+    return flag;
+  }
+
+  /**
+   * Cancels WorkScheduler & clears reconcile flag ONLY when forgetting the active or last
+   * remaining paired Hub (`shouldCancel === true`). Forgetting an inactive secondary Hub
+   * leaves background widget refresh intact for the active Hub.
+   */
+  async clearOnForget(
+    _hubId: string,
+    context: common.Context,
+    shouldCancel: boolean = true
+  ): Promise<void> {
+    if (!shouldCancel) return;
+    this.cancelPeriodicRefresh(context);
+    await this.clearReconcileNeededOnResume(context);
   }
 }
 
 export const nativeWorkScheduler: NativeWorkSchedulerController = new NativeWorkSchedulerController();
 
-export function cancelWorkSchedulerOnForget(hubId: string, context: common.Context): Promise<void> {
-  return nativeWorkScheduler.clearOnForget(hubId, context);
+export function cancelWorkSchedulerOnForget(
+  hubId: string,
+  context: common.Context,
+  shouldCancel: boolean = true
+): Promise<void> {
+  return nativeWorkScheduler.clearOnForget(hubId, context, shouldCancel);
 }

@@ -37,17 +37,25 @@ import { deviceLook } from '../models/DeviceLook';
 import { NativeDictation } from '../platform/NativeDictation';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
 import { parseShortcutWant, resolveShortcutRoute } from '../core/NativeShortcuts';
-import { encodeHomeShortcutRoute, parseHomeLaunchWant } from '../core/HomeShortcuts';
-import { clearShortcutsOnForget, syncShortcutsOnStatus } from '../platform/NativeShortcutsSync';
+import {
+  SHORTCUT_ACTION_OPEN_CHAT,
+  encodeHomeShortcutRoute,
+  parseHomeLaunchWant
+} from '../core/HomeShortcuts';
 import {
   clearHomeShortcutsOnForget,
+  nativeHomeShortcuts,
   readCachedRecentChatShortcutsSync,
   syncHomeShortcutsFromModel
 } from '../platform/NativeHomeShortcuts';
 import { nativeHandPreference } from '../platform/NativeHandPreference';
 import { nativeReadAloud } from '../platform/NativeReadAloud';
 import { nativeHarmonyShare } from '../platform/NativeHarmonyShare';
-import { drainPendingWidgetTodoToggles, refreshWidgetFromModelNow } from '../platform/NativeFormSync';
+import {
+  drainPendingWidgetTodoToggles,
+  prunePendingWidgetTogglesForHub,
+  refreshWidgetFromModelNow
+} from '../platform/NativeFormSync';
 import { cancelWorkSchedulerOnForget, nativeWorkScheduler } from '../platform/NativeWorkScheduler';
 import { clipboardOfferWatcher } from '../platform/NativeClipboardOffer';
 import { documentScanBridge } from '../platform/NativeVisionTools';
@@ -72,6 +80,8 @@ export default class EntryAbility extends UIAbility {
   private visible: boolean = true;
   private pendingNotification: Record<string, Object> | undefined;
   private pendingXiaoYiRoute: string = '';
+  private drainingWidgetToggles: boolean = false;
+  private reconcilingBackgroundFlag: boolean = false;
   private unsubscribeNet: (() => void) | undefined;
   private unsubscribeTaskCancel: (() => void) | undefined;
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
@@ -111,11 +121,27 @@ export default class EntryAbility extends UIAbility {
     XiaoYiRuntimeContext.bind(this.context);
     ClientModel.registerForgetHook(clearXiaoYiSuggestionsOnForget);
     ClientModel.registerStatusHook(syncXiaoYiSuggestionsOnStatus);
-    ClientModel.registerForgetHook(clearShortcutsOnForget);
-    ClientModel.registerStatusHook(syncShortcutsOnStatus);
-    ClientModel.registerForgetHook(clearHomeShortcutsOnForget);
-    ClientModel.registerForgetHook(cancelWorkSchedulerOnForget);
-    ClientModel.registerModelSyncHook(syncHomeShortcutsFromModel);
+    // Single authoritative forget/sync registration: scoped per-Hub shortcut cleanup, widget toggle pruning & WorkScheduler lifecycle.
+    ClientModel.registerForgetHook(async (hubId: string, context: common.Context): Promise<void> => {
+      const activeId = client.profile?.id || '';
+      const remainingOtherHubs = Array.isArray(client.profiles)
+        ? client.profiles.filter((p) => p.id !== hubId).length
+        : 0;
+      const shouldCancelWork = !activeId || activeId === hubId || remainingOtherHubs === 0;
+      await clearHomeShortcutsOnForget(hubId, context, activeId);
+      await prunePendingWidgetTogglesForHub(context, hubId);
+      await cancelWorkSchedulerOnForget(hubId, context, shouldCancelWork);
+    });
+    ClientModel.registerModelSyncHook((model: ClientModel, context: common.Context): void => {
+      syncHomeShortcutsFromModel(model, context);
+      if (model.demo) {
+        nativeWorkScheduler.cancelPeriodicRefresh(context);
+      }
+      if (model.ready && (model.connected || model.demo)) {
+        this.reconcileBackgroundWorkOnResume();
+      }
+    });
+    nativeHomeShortcuts.loadRecentChats(this.context).catch(() => {});
     phoneTextSize.attach(this.context);
     nativeHandPreference.attach(this.context).catch(() => {});
     try {
@@ -131,7 +157,9 @@ export default class EntryAbility extends UIAbility {
     this.receiveContinuation(want, launchParam);
     if (want.action === NOTIFICATION_ACTION || want.action === LIVE_VIEW_ACTION) this.pendingNotification = Wire.record(want.parameters);
     client.initialize(this.context).then(() => {
-      if (!client.demo && client.profile.id) {
+      if (client.demo) {
+        nativeWorkScheduler.cancelPeriodicRefresh(this.context);
+      } else if (client.profile.id) {
         nativeWorkScheduler.schedulePeriodicRefresh(this.context);
       }
       this.reconcileBackgroundWorkOnResume();
@@ -144,12 +172,24 @@ export default class EntryAbility extends UIAbility {
     }).catch(() => { client.error = 'failed'; client.ready = true; });
   }
   private reconcileBackgroundWorkOnResume(): void {
-    nativeWorkScheduler.consumeReconcileNeededOnResume(this.context).then((flag) => {
-      if (flag && flag.pendingCount > 0 && client.ready && client.connected) {
-        client.reconcileWrites().catch(() => {});
-      }
-    }).catch(() => {});
-    drainPendingWidgetTodoToggles(this.context, client).catch(() => {});
+    if (!client.ready) return;
+    if (client.connected && !this.reconcilingBackgroundFlag) {
+      this.reconcilingBackgroundFlag = true;
+      nativeWorkScheduler.peekReconcileNeededOnResume(this.context).then(async (flag): Promise<void> => {
+        if (flag && flag.pendingCount > 0 && client.ready && client.connected) {
+          await client.reconcileWrites();
+          await nativeWorkScheduler.clearReconcileNeededOnResume(this.context);
+        }
+      }).catch(() => {}).finally((): void => {
+        this.reconcilingBackgroundFlag = false;
+      });
+    }
+    if ((client.connected || client.demo) && !this.drainingWidgetToggles) {
+      this.drainingWidgetToggles = true;
+      drainPendingWidgetTodoToggles(this.context, client).catch(() => {}).finally((): void => {
+        this.drainingWidgetToggles = false;
+      });
+    }
   }
   private receiveWant(want: Want): void {
     const params = Wire.record(want.parameters);
@@ -175,7 +215,25 @@ export default class EntryAbility extends UIAbility {
         this.pendingXiaoYiRoute = JSON.stringify(Wire.payload(['dest'], [decided.dest]));
         return;
       }
-      const homeRoute = parseHomeLaunchWant(want.action, params, readCachedRecentChatShortcutsSync(this.context));
+      const cachedRecents = readCachedRecentChatShortcutsSync(this.context);
+      const rawShortcutAction = Wire.text(params, 'personaShortcutAction') || (want.action || '');
+      if (
+        rawShortcutAction === SHORTCUT_ACTION_OPEN_CHAT &&
+        !Wire.text(params, 'machine') &&
+        cachedRecents.length === 0
+      ) {
+        const gen = ++this.shareGeneration;
+        nativeHomeShortcuts.loadRecentChats(this.context).then((loaded) => {
+          if (gen !== this.shareGeneration || this.destroyed) return;
+          const resolved = parseHomeLaunchWant(want.action, params, loaded);
+          if (resolved) {
+            this.pendingXiaoYiRoute = encodeHomeShortcutRoute(resolved);
+            this.dispatchXiaoYiRoute();
+          }
+        }).catch(() => {});
+        return;
+      }
+      const homeRoute = parseHomeLaunchWant(want.action, params, cachedRecents);
       if (homeRoute) {
         this.pendingXiaoYiRoute = encodeHomeShortcutRoute(homeRoute);
         return;

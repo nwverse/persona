@@ -60,7 +60,9 @@ import {
   PalmRejectionFilter,
   PenStrokeSession,
   classifyInputSource,
+  findArrowTipPoint,
   hitTestMarksForEraser,
+  normalizeEventTimestampMs,
   normalizePenPressure,
   recognizeInstantShape,
   shouldTriggerShapeHold
@@ -130,6 +132,7 @@ export struct ImageAnnotationEditor {
   private eraseBeforeState: ImageAnnotationState | undefined = undefined;
   private erasedAnyInStroke: boolean = false;
   private shapeHoldTimer: number = -1;
+  private holdAnchorWallMs: number = 0;
   private statusClearTimer: number = -1;
   private activeStrokeSnapped: boolean = false;
   private canvasSettings: RenderingContextSettings = new RenderingContextSettings(true);
@@ -171,6 +174,7 @@ export struct ImageAnnotationEditor {
 
   aboutToDisappear(): void {
     this.mounted = false;
+    this.commitPendingEraseHistory();
     this.clearShapeHoldTimer();
     this.clearStatusTimer();
     this.penkit?.release();
@@ -280,8 +284,20 @@ export struct ImageAnnotationEditor {
     this.redraw();
   }
 
+  private commitPendingEraseHistory(): void {
+    if (this.erasedAnyInStroke && this.eraseBeforeState) {
+      this.history.record(this.eraseBeforeState);
+      this.syncHistoryFlags();
+    }
+    this.eraseBeforeState = undefined;
+    this.erasedAnyInStroke = false;
+    this.eraserCursor = undefined;
+  }
+
   private undoAction(): void {
-    if (!this.history.canUndo || this.exporting) return;
+    if (this.exporting) return;
+    this.commitPendingEraseHistory();
+    if (!this.history.canUndo) return;
     const prev = this.history.undo(this.state);
     if (!prev) return;
     this.state = prev;
@@ -302,15 +318,13 @@ export struct ImageAnnotationEditor {
 
   private selectTool(nextTool: AnnotationTool): void {
     if (this.tool === nextTool) return;
+    this.commitPendingEraseHistory();
     this.tool = nextTool;
     this.barrelSwitch.syncExternalTool(nextTool);
     this.clearShapeHoldTimer();
     this.strokeSession.reset();
     this.draftMark = undefined;
     this.predictedTail = undefined;
-    this.eraserCursor = undefined;
-    this.eraseBeforeState = undefined;
-    this.erasedAnyInStroke = false;
     this.activeStrokeSnapped = false;
     this.cropDrag = undefined;
     if (nextTool !== 'text') {
@@ -362,6 +376,7 @@ export struct ImageAnnotationEditor {
     this.stylusDetected = true;
     const switched = this.barrelSwitch.handleDoubleTap(timestampMs);
     if (!switched.switched) return;
+    this.commitPendingEraseHistory();
     const nextTool: AnnotationTool = switched.nextMode === 'eraser'
       ? 'eraser'
       : (switched.nextTool === 'box' || switched.nextTool === 'arrow' ? switched.nextTool : 'pen');
@@ -370,7 +385,6 @@ export struct ImageAnnotationEditor {
     this.strokeSession.reset();
     this.draftMark = undefined;
     this.predictedTail = undefined;
-    this.eraserCursor = undefined;
     Haptics.tick();
     this.showPenkitStatus(tr(nextTool === 'eraser' ? 'penkit_switched_eraser' : 'penkit_switched_pen'));
     this.redraw();
@@ -457,9 +471,11 @@ export struct ImageAnnotationEditor {
       if (rawPts[i].y > maxY) maxY = rawPts[i].y;
     }
     const bounds: ShapeBounds2D = { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
-    const points: AnnotationPoint[] = event.kind === 'line' || event.kind === 'arrow'
-      ? [first, last]
-      : [{ x: minX, y: minY }, { x: maxX, y: maxY }];
+    const points: AnnotationPoint[] = event.kind === 'arrow'
+      ? [first, findArrowTipPoint(rawPts)]
+      : event.kind === 'line'
+        ? [first, last]
+        : [{ x: minX, y: minY }, { x: maxX, y: maxY }];
     this.applyRecognizedShapeToDraft(
       {
         kind: event.kind,
@@ -475,13 +491,15 @@ export struct ImageAnnotationEditor {
   private armShapeHoldTimer(): void {
     this.clearShapeHoldTimer();
     if (!this.smartShapesEnabled || this.tool !== 'pen' || this.activeStrokeSnapped) return;
+    this.holdAnchorWallMs = Date.now();
     this.shapeHoldTimer = setTimeout(() => {
       this.shapeHoldTimer = -1;
       if (!this.mounted || !this.smartShapesEnabled || !this.draftMark || this.activeStrokeSnapped) return;
       const pts: AnnotationPoint[] = this.strokeSession.smoothedPoints.map(
         (pt: StrokePoint): AnnotationPoint => ({ x: pt.x, y: pt.y })
       );
-      if (!shouldTriggerShapeHold(pts, this.strokeSession.holdDurationMs(Date.now()), DEFAULT_SHAPE_HOLD_MS)) return;
+      const wallElapsed = Math.max(0, Date.now() - this.holdAnchorWallMs);
+      if (!shouldTriggerShapeHold(pts, wallElapsed, DEFAULT_SHAPE_HOLD_MS)) return;
       const recognized = recognizeInstantShape(pts);
       if (recognized) {
         this.applyRecognizedShapeToDraft(recognized, this.currentLayout());
@@ -498,9 +516,7 @@ export struct ImageAnnotationEditor {
       typeof touch.width === 'number' && Number.isFinite(touch.width) ? touch.width : 0,
       typeof touch.height === 'number' && Number.isFinite(touch.height) ? touch.height : 0
     );
-    const tsMs = typeof event.timestamp === 'number' && Number.isFinite(event.timestamp) && event.timestamp > 0
-      ? (event.timestamp > 1e12 ? Math.floor(event.timestamp / 1e6) : Math.floor(event.timestamp))
-      : Date.now();
+    const tsMs = normalizeEventTimestampMs(event.timestamp, Date.now());
     return {
       x: touch.x,
       y: touch.y,
@@ -570,6 +586,22 @@ export struct ImageAnnotationEditor {
     const scale = Math.max(layout.scale, 1e-6);
 
     if (event.type === TouchType.Down) {
+      if (this.strokeSession.isActive) {
+        // Ignore secondary non-pen touches (e.g. resting palm) while a stroke is active.
+        if (sample.source !== 'pen' || sample.touchId === this.strokeSession.touchId) {
+          return;
+        }
+        // Finalize any prior stroke cleanly before beginning a new stylus stroke.
+        if (this.tool === 'eraser') {
+          this.commitPendingEraseHistory();
+        } else if (this.draftMark && this.draftMark.points.length >= 2) {
+          const priorNext = cloneAnnotationState(this.state);
+          priorNext.marks.push(this.draftMark);
+          this.draftMark = undefined;
+          this.commitNextState(priorNext);
+        }
+        this.strokeSession.reset();
+      }
       if (this.textInputOpen) {
         this.textInputOpen = false;
       }
@@ -606,6 +638,7 @@ export struct ImageAnnotationEditor {
 
     if (event.type === TouchType.Move) {
       if (!this.strokeSession.isActive) return;
+      if (this.strokeSession.touchId !== -1 && sample.touchId !== this.strokeSession.touchId) return;
       const nextPt = this.strokeSession.push(sample, 1.0);
       if (this.tool === 'eraser') {
         this.eraserCursor = { x: sample.x, y: sample.y };
@@ -633,23 +666,36 @@ export struct ImageAnnotationEditor {
         ? screenToImagePixel(layout, { x: predicted.x, y: predicted.y }, imgSize, this.state.turns)
         : undefined;
       if (this.smartShapesEnabled) {
-        this.armShapeHoldTimer();
+        // Inline hold-at-end check prevents 240Hz micro-jitter Move events from starving Smart Shape snapping.
+        const smoothedPts: AnnotationPoint[] = this.strokeSession.smoothedPoints.map(
+          (pt: StrokePoint): AnnotationPoint => ({ x: pt.x, y: pt.y })
+        );
+        if (shouldTriggerShapeHold(smoothedPts, this.strokeSession.holdDurationMs(sample.timestampMs), DEFAULT_SHAPE_HOLD_MS)) {
+          const recognized = recognizeInstantShape(smoothedPts);
+          if (recognized) {
+            this.clearShapeHoldTimer();
+            this.applyRecognizedShapeToDraft(recognized, layout);
+            return;
+          }
+        }
+        if (this.shapeHoldTimer === -1 || this.strokeSession.lastPushMovedHoldAnchor) {
+          this.armShapeHoldTimer();
+        }
       }
       this.redraw();
       return;
     }
 
     if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      if (!this.strokeSession.isActive) return;
+      const matchesActive = this.strokeSession.touchId === -1 || sample.touchId === this.strokeSession.touchId;
+      if (event.type === TouchType.Up && !matchesActive) return;
+      if (event.type === TouchType.Cancel && !matchesActive && event.touches && event.touches.length > 0) return;
+
       this.clearShapeHoldTimer();
       this.predictedTail = undefined;
       if (this.tool === 'eraser') {
-        this.eraserCursor = undefined;
-        if (this.erasedAnyInStroke && this.eraseBeforeState) {
-          this.history.record(this.eraseBeforeState);
-          this.syncHistoryFlags();
-        }
-        this.eraseBeforeState = undefined;
-        this.erasedAnyInStroke = false;
+        this.commitPendingEraseHistory();
         this.strokeSession.reset();
         this.redraw();
         return;
@@ -1701,7 +1747,6 @@ export struct ImageAnnotationEditor {
                 DEFAULT_SHAPE_HOLD_MS,
                 (ev: NativeRecognizedShapeEvent): void => this.handleNativeShapeRecognized(ev)
               );
-              this.penkit?.notifyCanvasAreaChange(w, h);
               this.redraw();
             }
           })

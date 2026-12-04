@@ -11,6 +11,9 @@ export const WIDGET_MAX_TODOS: number = 6;
 export const WIDGET_TODO_TITLE_MAX_LEN: number = 72;
 export const WIDGET_NAME_MAX_LEN: number = 64;
 export const WIDGET_PENDING_TOGGLES_LIMIT: number = 32;
+export const WIDGET_PENDING_TOGGLE_TTL_MS: number = 24 * 60 * 60 * 1000;
+export const FORM_ERR_NOT_EXIST_ID: number = 16501001;
+export const FORM_ERR_OPERATION_NOT_SELF: number = 16501003;
 
 export const WIDGET_STORE_NAME: string = 'persona_widget_store';
 export const WIDGET_STORE_SNAPSHOT_KEY: string = 'snapshot';
@@ -71,10 +74,21 @@ export interface WidgetPendingTodoToggle {
   todoId: string;
   done: boolean;
   queuedAt: number;
+  profileId: string;
+  managerId: string;
+  demoMode: boolean;
+}
+
+export interface WidgetPendingTogglePartition {
+  toApply: WidgetPendingTodoToggle[];
+  keepForOtherProfiles: WidgetPendingTodoToggle[];
+  droppedCount: number;
 }
 
 export interface WidgetCardsSnapshot {
   version: number;
+  profileId: string;
+  managerId: string;
   todos: WidgetTodoItem[];
   openTodos: number;
   pendingToggleCount: number;
@@ -98,6 +112,8 @@ export interface WidgetCardsSnapshot {
 }
 
 export interface WidgetCardsBuildInput {
+  profileId?: string;
+  managerId?: string;
   todos?: readonly WidgetTodoSource[];
   agents?: readonly WidgetAgentSource[];
   computers?: readonly WidgetComputerSource[];
@@ -209,6 +225,8 @@ function todoSortWeight(item: WidgetTodoItem): number {
 export function defaultWidgetCardsSnapshot(): WidgetCardsSnapshot {
   return {
     version: WIDGET_CARDS_VERSION,
+    profileId: '',
+    managerId: '',
     todos: [],
     openTodos: 0,
     pendingToggleCount: 0,
@@ -233,18 +251,55 @@ export function defaultWidgetCardsSnapshot(): WidgetCardsSnapshot {
 }
 
 /**
+ * Classifies an HTTP status returned while draining a queued desktop widget todo toggle.
+ * Permanent 4xx rejections are dropped; network/5xx/rate-limit errors stay queued for retry.
+ */
+export function classifyWidgetToggleHttpStatus(status: number): 'drop' | 'retry' {
+  if (status === 400 || status === 403 || status === 404 || status === 410 || status === 422) {
+    return 'drop';
+  }
+  return 'retry';
+}
+
+/**
+ * Returns true ONLY for permanent FormKit errors (`16501001` non-existent form, `16501003` not owned
+ * by this app) so transient IPC/service failures never prune active form registrations.
+ */
+export function isPermanentFormUpdateError(error: Object | undefined | null): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const rec = error as Record<string, Object>;
+  const rawCode = rec['code'];
+  const code = typeof rawCode === 'number' ? rawCode : Number(rawCode);
+  return code === FORM_ERR_NOT_EXIST_ID || code === FORM_ERR_OPERATION_NOT_SELF;
+}
+
+/**
  * Projects ClientModel collections into a privacy-safe multi-card snapshot.
- * Overlays any queued local widget todo toggles so optimistic checkmarks persist until Hub sync.
+ * Overlays ONLY queued local widget todo toggles scoped to the same `(profileId, managerId, demoMode)`.
  */
 export function buildWidgetCardsSnapshot(input: WidgetCardsBuildInput): WidgetCardsSnapshot {
   const nowMs = typeof input.nowMs === 'number' && Number.isFinite(input.nowMs) && input.nowMs > 0
     ? input.nowMs
     : Date.now();
+  const profileId = sanitizeWidgetId(input.profileId);
+  const managerId = sanitizeWidgetId(input.managerId);
+  const demoMode = input.demoMode === true;
   const todayKey = formatDayKey(nowMs);
-  const pendingToggles = sanitizePendingTodoToggles(input.pendingToggles || []);
+  const allPendingToggles = sanitizePendingTodoToggles(input.pendingToggles || []);
   const pendingMap = new Map<string, boolean>();
-  for (let i = 0; i < pendingToggles.length; i++) {
-    pendingMap.set(pendingToggles[i].todoId, pendingToggles[i].done);
+  let scopedPendingCount = 0;
+  for (let i = 0; i < allPendingToggles.length; i++) {
+    const entry = allPendingToggles[i];
+    if (entry.queuedAt > 0 && nowMs > entry.queuedAt && nowMs - entry.queuedAt > WIDGET_PENDING_TOGGLE_TTL_MS) {
+      continue;
+    }
+    const matchesScope = entry.demoMode === demoMode &&
+      entry.profileId === profileId &&
+      entry.managerId === managerId;
+    if (matchesScope) {
+      pendingMap.set(entry.todoId, entry.done);
+      scopedPendingCount++;
+    }
   }
 
   // 1. Todos projection
@@ -339,9 +394,11 @@ export function buildWidgetCardsSnapshot(input: WidgetCardsBuildInput): WidgetCa
 
   return {
     version: WIDGET_CARDS_VERSION,
+    profileId: profileId,
+    managerId: managerId,
     todos: visibleTodos,
     openTodos: openTodos,
-    pendingToggleCount: pendingToggles.length,
+    pendingToggleCount: scopedPendingCount,
     needsYouCount: needsYouCount,
     workingCount: workingCount,
     idleCount: idleCount,
@@ -358,27 +415,106 @@ export function buildWidgetCardsSnapshot(input: WidgetCardsBuildInput): WidgetCa
     reconcilePendingCount: clampNonNegativeInt(input.reconcilePendingCount, 0),
     updatedAt: clampNonNegativeInt(input.updatedAt, nowMs),
     lastBackgroundRefreshAt: clampNonNegativeInt(input.lastBackgroundRefreshAt, 0),
-    demoMode: input.demoMode === true
+    demoMode: demoMode
   };
 }
 
 export function sanitizePendingTodoToggles(
   items: readonly WidgetPendingTodoToggle[]
 ): WidgetPendingTodoToggle[] {
-  const byId = new Map<string, WidgetPendingTodoToggle>();
+  const byKey = new Map<string, WidgetPendingTodoToggle>();
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
     const todoId = sanitizeWidgetId(item.todoId);
     if (!todoId) continue;
-    byId.set(todoId, {
+    const profileId = sanitizeWidgetId(item.profileId);
+    const managerId = sanitizeWidgetId(item.managerId);
+    const demoMode = item.demoMode === true;
+    const dedupKey = `${profileId}\0${managerId}\0${demoMode ? '1' : '0'}\0${todoId}`;
+    byKey.set(dedupKey, {
       todoId: todoId,
       done: item.done === true,
-      queuedAt: clampNonNegativeInt(item.queuedAt, 0)
+      queuedAt: clampNonNegativeInt(item.queuedAt, 0),
+      profileId: profileId,
+      managerId: managerId,
+      demoMode: demoMode
     });
   }
-  const out = Array.from(byId.values());
+  const out = Array.from(byKey.values());
   out.sort((a: WidgetPendingTodoToggle, b: WidgetPendingTodoToggle) => a.queuedAt - b.queuedAt);
   return out.slice(-WIDGET_PENDING_TOGGLES_LIMIT);
+}
+
+/**
+ * Partitions queued desktop widget todo toggles for the active Hub/manager/demo session:
+ * - Drops entries older than 24h (`WIDGET_PENDING_TOGGLE_TTL_MS`).
+ * - Drops entries belonging to forgotten profiles (`!knownProfileIds.includes(profileId)`).
+ * - Drops entries whose `demoMode` mismatches the active mode (demo toggles never hit a live Hub,
+ *   and live toggles never mutate demo state).
+ * - Selects entries matching `(activeProfileId, activeManagerId, activeDemo)` for immediate apply.
+ * - Preserves valid entries belonging to other paired profiles/managers until that Hub is active.
+ */
+export function partitionPendingTodoToggles(
+  queue: readonly WidgetPendingTodoToggle[],
+  activeProfileId: string,
+  activeManagerId: string,
+  activeDemo: boolean,
+  knownProfileIds: readonly string[],
+  nowMs: number
+): WidgetPendingTogglePartition {
+  const clean = sanitizePendingTodoToggles(queue);
+  const activeProf = sanitizeWidgetId(activeProfileId);
+  const activeMgr = sanitizeWidgetId(activeManagerId);
+  const knownSet = new Set<string>();
+  for (let i = 0; i < knownProfileIds.length; i++) {
+    const id = sanitizeWidgetId(knownProfileIds[i]);
+    if (id) knownSet.add(id);
+  }
+  if (activeProf && !activeDemo) knownSet.add(activeProf);
+
+  const toApply: WidgetPendingTodoToggle[] = [];
+  const keepForOtherProfiles: WidgetPendingTodoToggle[] = [];
+  let droppedCount = 0;
+
+  for (let i = 0; i < clean.length; i++) {
+    const entry = clean[i];
+    if (entry.queuedAt > 0 && nowMs > entry.queuedAt && nowMs - entry.queuedAt > WIDGET_PENDING_TOGGLE_TTL_MS) {
+      droppedCount++;
+      continue;
+    }
+    if (entry.demoMode !== activeDemo) {
+      if (entry.demoMode) {
+        // Stale demo toggle while on a live Hub: discard safely.
+        droppedCount++;
+      } else if (entry.profileId && knownSet.has(entry.profileId)) {
+        // Live toggle while briefly viewing Demo: preserve for when the live Hub returns.
+        keepForOtherProfiles.push(entry);
+      } else {
+        droppedCount++;
+      }
+      continue;
+    }
+    if (activeDemo) {
+      toApply.push(entry);
+      continue;
+    }
+    // Live mode: drop toggles whose profileId is missing or no longer paired.
+    if (!entry.profileId || !knownSet.has(entry.profileId)) {
+      droppedCount++;
+      continue;
+    }
+    if (entry.profileId === activeProf && entry.managerId === activeMgr) {
+      toApply.push(entry);
+    } else {
+      keepForOtherProfiles.push(entry);
+    }
+  }
+
+  return {
+    toApply: toApply,
+    keepForOtherProfiles: keepForOtherProfiles,
+    droppedCount: droppedCount
+  };
 }
 
 export function parsePendingTodoToggles(raw: string | undefined | null): WidgetPendingTodoToggle[] {
@@ -397,7 +533,10 @@ export function parsePendingTodoToggles(raw: string | undefined | null): WidgetP
       collected.push({
         todoId: todoId,
         done: rec['done'] === true,
-        queuedAt: clampNonNegativeInt(rec['queuedAt'], 0)
+        queuedAt: clampNonNegativeInt(rec['queuedAt'], 0),
+        profileId: sanitizeWidgetId(rec['profileId']),
+        managerId: sanitizeWidgetId(rec['managerId']),
+        demoMode: rec['demoMode'] === true
       });
     }
     return sanitizePendingTodoToggles(collected);
@@ -442,6 +581,8 @@ export function parseWidgetCardsSnapshot(raw: string | undefined | null): Widget
 
     return {
       version: clampNonNegativeInt(rec['version'], WIDGET_CARDS_VERSION) || WIDGET_CARDS_VERSION,
+      profileId: sanitizeWidgetId(rec['profileId']),
+      managerId: sanitizeWidgetId(rec['managerId']),
       todos: todos,
       openTodos: clampNonNegativeInt(rec['openTodos'], 0),
       pendingToggleCount: clampNonNegativeInt(rec['pendingToggleCount'], 0),
@@ -556,13 +697,29 @@ export function applyOptimisticTodoToggle(
   }
 
   const nextQueue = sanitizePendingTodoToggles(
-    existingQueue.concat([{ todoId: cleanId, done: nextDone, queuedAt: clampNonNegativeInt(nowMs, 0) }])
+    existingQueue.concat([{
+      todoId: cleanId,
+      done: nextDone,
+      queuedAt: clampNonNegativeInt(nowMs, 0),
+      profileId: snapshot.profileId,
+      managerId: snapshot.managerId,
+      demoMode: snapshot.demoMode
+    }])
   );
+  let scopedPendingCount = 0;
+  for (let i = 0; i < nextQueue.length; i++) {
+    const q = nextQueue[i];
+    if (q.profileId === snapshot.profileId && q.managerId === snapshot.managerId && q.demoMode === snapshot.demoMode) {
+      scopedPendingCount++;
+    }
+  }
   const nextSnapshot: WidgetCardsSnapshot = {
     version: snapshot.version,
+    profileId: snapshot.profileId,
+    managerId: snapshot.managerId,
     todos: nextTodos,
     openTodos: Math.max(0, snapshot.openTodos + deltaOpen),
-    pendingToggleCount: nextQueue.length,
+    pendingToggleCount: scopedPendingCount,
     needsYouCount: snapshot.needsYouCount,
     workingCount: snapshot.workingCount,
     idleCount: snapshot.idleCount,
@@ -624,6 +781,8 @@ export function toCardFormBindingObject(
     result['topAgentState'] = snapshot.topAgentState;
     result['topAgentMachine'] = snapshot.topAgentMachine;
     result['topAgentSession'] = snapshot.topAgentSession;
+    result['topAgentProfile'] = snapshot.profileId;
+    result['topAgentManager'] = snapshot.managerId;
     return result;
   }
 

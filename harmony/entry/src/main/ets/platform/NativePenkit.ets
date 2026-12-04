@@ -8,6 +8,7 @@ import {
 import type { ShapeInfo } from '@kit.Penkit';
 import {
   DEFAULT_SHAPE_HOLD_MS,
+  isValidNativePrediction,
   mapNativeShapeType,
   predictNextPoint
 } from '../core/PenkitStroke';
@@ -139,7 +140,8 @@ export class NativePenkitSession {
 
   /**
    * Predicts the next low-latency ink tail point via native `PointPredictor.getPredictionPoint()`
-   * when available, falling back seamlessly to `PenkitStroke.predictNextPoint()`.
+   * when available and within plausible distance (`0.5..52vp` from last raw sample, rejecting `{0,0}`),
+   * falling back seamlessly to `PenkitStroke.predictNextPoint()`.
    */
   predictPoint(
     event: TouchEvent | undefined,
@@ -150,7 +152,15 @@ export class NativePenkitSession {
         const predicted = this.predictor.getPredictionPoint(event);
         const px = extractDimensionNumber(predicted?.x);
         const py = extractDimensionNumber(predicted?.y);
-        if (px !== undefined && py !== undefined) {
+        const lastRaw = fallbackSamples.length > 0 ? fallbackSamples[fallbackSamples.length - 1] : undefined;
+        if (
+          px !== undefined &&
+          py !== undefined &&
+          isValidNativePrediction(
+            { x: px, y: py },
+            lastRaw ? { x: lastRaw.x, y: lastRaw.y } : undefined
+          )
+        ) {
           return {
             x: px,
             y: py,
@@ -251,12 +261,10 @@ export class NativePenkitSession {
     this.unsubscribeBarrelEvents();
     let attached = false;
     try {
-      const doubleTapCb = (event: stylusInteraction.DoubleTapEvent): void => {
+      const doubleTapCb = (_event: stylusInteraction.DoubleTapEvent): void => {
         if (this.released) return;
-        const ts = typeof event?.timestamp === 'number' && Number.isFinite(event.timestamp)
-          ? event.timestamp
-          : Date.now();
-        onDoubleTap(ts);
+        // Normalize to wall-clock ms so hardware uptime timestamps and UI pill taps share one clock domain.
+        onDoubleTap(Date.now());
       };
       stylusInteraction.on('doubleTap', doubleTapCb);
       this.doubleTapReceiver = doubleTapCb;
@@ -266,12 +274,9 @@ export class NativePenkitSession {
     }
     if (onSqueeze) {
       try {
-        const squeezeCb = (event: stylusInteraction.SqueezeEvent): void => {
+        const squeezeCb = (_event: stylusInteraction.SqueezeEvent): void => {
           if (this.released) return;
-          const ts = typeof event?.timestamp === 'number' && Number.isFinite(event.timestamp)
-            ? event.timestamp
-            : Date.now();
-          onSqueeze(ts);
+          onSqueeze(Date.now());
         };
         stylusInteraction.on('squeeze', squeezeCb);
         this.squeezeReceiver = squeezeCb;

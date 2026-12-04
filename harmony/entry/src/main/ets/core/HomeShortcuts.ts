@@ -222,9 +222,18 @@ export function parseRecentChatShortcuts(raw: string | undefined | null): Recent
   }
 }
 
+export const MAX_LAUNCHER_VISIBLE_SHORTCUTS: number = 4;
+
 /**
- * Computes which dynamic-visibility shortcuts should be shown via public
- * `shortcutManager.setShortcutVisibleForSelf(id, visible)`.
+ * Computes which shortcuts should be visible via public `shortcutManager.setShortcutVisibleForSelf(id, visible)`.
+ * Strictly respects HarmonyOS Launcher's 4-shortcut display cap so dynamic recent chats and
+ * `pending_approvals` are NEVER clipped past slot 4:
+ * - Slots 1-2 (always visible): `ask_persona`, `voice_recording`
+ * - Slots 3-4 (dynamic priority):
+ *   1. If `pendingCount > 0` (connected, non-demo): `pending_approvals` + (`recent_chat_1` or `open_todos`)
+ *   2. Else if `recentChatsCount >= 2` (connected, non-demo): `recent_chat_1` + `recent_chat_2`
+ *   3. Else if `recentChatsCount === 1` (connected, non-demo): `recent_chat_1` + `open_todos`
+ *   4. Otherwise (offline / demo / no recents): `open_todos` + `new_chat`
  */
 export function computeShortcutVisibilityPlan(
   pendingCount: number,
@@ -234,12 +243,36 @@ export function computeShortcutVisibilityPlan(
 ): ShortcutVisibilityItem[] {
   const allowDynamic = connected && !demoMode;
   const showPending = allowDynamic && Number.isFinite(pendingCount) && pendingCount > 0;
-  const showRecent1 = allowDynamic && Number.isFinite(recentChatsCount) && recentChatsCount >= 1;
-  const showRecent2 = allowDynamic && Number.isFinite(recentChatsCount) && recentChatsCount >= 2 && !showPending;
+  const recents = allowDynamic && Number.isFinite(recentChatsCount) ? Math.max(0, Math.floor(recentChatsCount)) : 0;
+
+  let showRecent1 = false;
+  let showRecent2 = false;
+  let showTodos = false;
+  let showNewChat = false;
+
+  if (showPending) {
+    showRecent1 = recents >= 1;
+    showTodos = !showRecent1;
+  } else if (recents >= 2) {
+    showRecent1 = true;
+    showRecent2 = true;
+  } else if (recents === 1) {
+    showRecent1 = true;
+    showTodos = true;
+  } else {
+    showTodos = true;
+    showNewChat = true;
+  }
+
   return [
+    { shortcutId: 'ask_persona', visible: true },
+    { shortcutId: 'voice_recording', visible: true },
     { shortcutId: 'pending_approvals', visible: showPending },
     { shortcutId: 'recent_chat_1', visible: showRecent1 },
-    { shortcutId: 'recent_chat_2', visible: showRecent2 }
+    { shortcutId: 'recent_chat_2', visible: showRecent2 },
+    { shortcutId: 'open_todos', visible: showTodos },
+    { shortcutId: 'new_chat', visible: showNewChat },
+    { shortcutId: 'quick_search', visible: false }
   ];
 }
 

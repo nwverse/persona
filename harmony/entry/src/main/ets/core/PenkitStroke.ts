@@ -91,6 +91,8 @@ export const DEFAULT_ACTIVE_STYLUS_LOCK_MS: number = 900;
 export const DEFAULT_SHAPE_HOLD_MS: number = 420;
 export const DEFAULT_SHAPE_HOLD_RADIUS_VP: number = 6.5;
 export const BARREL_DOUBLE_TAP_DEBOUNCE_MS: number = 220;
+export const MIN_NATIVE_PREDICT_DIST_VP: number = 0.5;
+export const MAX_NATIVE_PREDICT_DIST_VP: number = 52;
 
 const MIN_PEN_WIDTH_FACTOR: number = 0.45;
 const MAX_PEN_WIDTH_FACTOR: number = 1.85;
@@ -105,6 +107,56 @@ function clamp(value: number, min: number, max: number): number {
 
 function dist(a: ShapePoint2D, b: ShapePoint2D): number {
   return Math.hypot(b.x - a.x, b.y - a.y);
+}
+
+/**
+ * Unconditionally converts ArkUI `BaseEvent.timestamp` (nanoseconds since boot) to milliseconds.
+ * Never branches on `> 1e12` so short device uptime (< 16.6 min) still converts accurately.
+ */
+export function normalizeEventTimestampMs(
+  rawTimestampNs: number | undefined,
+  fallbackNowMs: number
+): number {
+  if (typeof rawTimestampNs === 'number' && Number.isFinite(rawTimestampNs) && rawTimestampNs > 0) {
+    return Math.floor(rawTimestampNs / 1e6);
+  }
+  return Number.isFinite(fallbackNowMs) ? Math.floor(fallbackNowMs) : 0;
+}
+
+/**
+ * Validates a native `PointPredictor.getPredictionPoint()` coordinate against the latest raw
+ * touch point, rejecting `{0, 0}` sentinels and wild outliers outside `[minDistVp, maxDistVp]`.
+ */
+export function isValidNativePrediction(
+  predicted: ShapePoint2D,
+  lastRaw: ShapePoint2D | undefined,
+  minDistVp: number = MIN_NATIVE_PREDICT_DIST_VP,
+  maxDistVp: number = MAX_NATIVE_PREDICT_DIST_VP
+): boolean {
+  if (!Number.isFinite(predicted.x) || !Number.isFinite(predicted.y)) return false;
+  if (predicted.x === 0 && predicted.y === 0) return false;
+  if (!lastRaw) return true;
+  const d = Math.hypot(predicted.x - lastRaw.x, predicted.y - lastRaw.y);
+  return Number.isFinite(d) && d >= minDistVp && d <= maxDistVp;
+}
+
+/**
+ * Picks the farthest point from `points[0]` (the shaft apex) for native arrow recognition so
+ * reversal barb tail points do not distort the arrow vector.
+ */
+export function findArrowTipPoint(points: readonly ShapePoint2D[]): ShapePoint2D {
+  if (points.length === 0) return { x: 0, y: 0 };
+  const first = points[0];
+  let best = points[points.length - 1];
+  let maxDist = dist(first, best);
+  for (let i = 1; i < points.length; i++) {
+    const d = dist(first, points[i]);
+    if (d > maxDist) {
+      maxDist = d;
+      best = points[i];
+    }
+  }
+  return { x: best.x, y: best.y };
 }
 
 /**
@@ -280,6 +332,7 @@ export class PenStrokeSession {
   private holdAnchorX: number = 0;
   private holdAnchorY: number = 0;
   private holdStartMs: number = 0;
+  private lastAnchorMoved: boolean = false;
 
   get isActive(): boolean {
     return this.samples.length > 0;
@@ -291,6 +344,10 @@ export class PenStrokeSession {
 
   get source(): PenInputSource {
     return this.activeSource;
+  }
+
+  get lastPushMovedHoldAnchor(): boolean {
+    return this.lastAnchorMoved;
   }
 
   get rawSamples(): readonly PenSample[] {
@@ -308,6 +365,7 @@ export class PenStrokeSession {
     this.holdAnchorX = sample.x;
     this.holdAnchorY = sample.y;
     this.holdStartMs = sample.timestampMs;
+    this.lastAnchorMoved = true;
     const widthFactor = computeWidthFactor(sample.source, sample.pressure, 0, sample.tiltX, sample.tiltY, 1);
     const pt: StrokePoint = {
       x: sample.x,
@@ -328,12 +386,19 @@ export class PenStrokeSession {
     const dt = Math.max(1, sample.timestampMs - prevRaw.timestampMs);
     const rawDist = Math.hypot(sample.x - prevSmooth.x, sample.y - prevSmooth.y);
 
-    // Track stationary hold-at-end window for Smart Shape snapping.
+    // Track stationary hold-at-end window for Smart Shape snapping without resetting on 240Hz micro-jitter.
     const driftFromHold = Math.hypot(sample.x - this.holdAnchorX, sample.y - this.holdAnchorY);
     if (driftFromHold > DEFAULT_SHAPE_HOLD_RADIUS_VP) {
       this.holdAnchorX = sample.x;
       this.holdAnchorY = sample.y;
       this.holdStartMs = sample.timestampMs;
+      this.lastAnchorMoved = true;
+    } else {
+      this.lastAnchorMoved = false;
+      // Suppress stationary jitter micro-oscillations so 240Hz hold noise does not inflate path length.
+      if (this.points.length >= 2 && rawDist < DEFAULT_SHAPE_HOLD_RADIUS_VP * 0.6) {
+        return undefined;
+      }
     }
 
     if (rawDist < minStepVp) return undefined;
@@ -374,6 +439,7 @@ export class PenStrokeSession {
     this.holdAnchorX = 0;
     this.holdAnchorY = 0;
     this.holdStartMs = 0;
+    this.lastAnchorMoved = false;
   }
 }
 
@@ -702,7 +768,7 @@ export class BarrelToolSwitchState {
 
   handleDoubleTap(nowMs: number): BarrelSwitchEvent {
     const prev = this.mode;
-    if (this.lastSwitchMs >= 0 && nowMs - this.lastSwitchMs < this.debounceMs) {
+    if (this.lastSwitchMs >= 0 && nowMs >= this.lastSwitchMs && nowMs - this.lastSwitchMs < this.debounceMs) {
       return {
         previousMode: prev,
         nextMode: prev,

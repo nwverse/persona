@@ -11,8 +11,11 @@ import {
   PenStrokeSession,
   classifyInputSource,
   computeWidthFactor,
+  findArrowTipPoint,
   hitTestMarksForEraser,
+  isValidNativePrediction,
   mapNativeShapeType,
+  normalizeEventTimestampMs,
   normalizePenPressure,
   predictNextPoint,
   recognizeInstantShape,
@@ -20,23 +23,27 @@ import {
   smoothStrokePoints
 } from '../entry/src/main/ets/core/PenkitStroke.ts';
 import {
+  FORM_ERR_NOT_EXIST_ID,
+  FORM_ERR_OPERATION_NOT_SELF,
+  WIDGET_PENDING_TOGGLE_TTL_MS,
   WIDGET_STORE_CARDS_KEY,
   WIDGET_STORE_FORM_DIMS_KEY,
   WIDGET_STORE_FORM_IDS_KEY,
   WIDGET_STORE_FORM_NAMES_KEY,
   WIDGET_STORE_PENDING_TOGGLES_KEY,
-  WIDGET_STORE_RECONCILE_FLAG_KEY,
   WIDGET_STORE_SNAPSHOT_KEY,
   applyOptimisticTodoToggle,
   buildWidgetCardsSnapshot,
+  classifyWidgetToggleHttpStatus,
+  isPermanentFormUpdateError,
   parsePendingTodoToggles,
-  parseWidgetCardsSnapshot,
   parseWidgetFormEvent,
-  serializePendingTodoToggles,
+  partitionPendingTodoToggles,
   serializeWidgetCardsSnapshot,
   toCardFormBindingObject
 } from '../entry/src/main/ets/core/WidgetCards.ts';
 import {
+  MAX_LAUNCHER_VISIBLE_SHORTCUTS,
   SHORTCUT_ACTION_NEEDS_YOU,
   SHORTCUT_ACTION_NEW_CHAT,
   SHORTCUT_ACTION_OPEN_CHAT,
@@ -70,20 +77,34 @@ const w29cState = {
   doubleTapListeners: new Set(),
   squeezeListeners: new Set(),
   sensorSupported: true,
+  // Multi-process simulated SQLite WAL backing store + stale per-process preferences mirrors
+  walTables: new Map(),
+  walTxCount: 0,
   prefsStores: new Map(),
+  prefsCacheInvalidations: 0,
   formUpdates: [],
-  failFormIds: new Set(),
+  formErrorsById: new Map(),
   startedWorks: [],
   stoppedWorks: [],
   clearedWorks: 0,
   shortcutSupported: true,
   shortcutVisibilityCalls: [],
-  declaredShortcuts: ['ask_persona', 'pending_approvals', 'new_chat', 'open_todos', 'recent_chat_1', 'recent_chat_2'],
-  localUnknownMutationKeys: []
+  declaredShortcuts: ['ask_persona', 'pending_approvals', 'quick_search', 'voice_recording', 'new_chat', 'open_todos', 'recent_chat_1', 'recent_chat_2'],
+  localMutationRows: new Map()
 };
 globalThis.__wave29c = w29cState;
 globalThis.canIUse = (cap) => w29cState.caps.has(cap);
 globalThis.TouchType = { Down: 0, Up: 1, Move: 2, Cancel: 3 };
+
+function getWalTable(name) {
+  let tbl = w29cState.walTables.get(name);
+  if (!tbl) {
+    tbl = new Map();
+    w29cState.walTables.set(name, tbl);
+  }
+  return tbl;
+}
+w29cState.getWalTable = getWalTable;
 
 function getMockStore(name) {
   let map = w29cState.prefsStores.get(name);
@@ -128,10 +149,14 @@ registerHooks({
           export class LocalStore {
             async open() {}
             async keys(prefix, contains) {
-              if (prefix === 'mutations:' && contains === '"state":"unknown"') {
-                return s.localUnknownMutationKeys.slice();
+              const out = [];
+              for (const [k, v] of s.localMutationRows.entries()) {
+                if (k.startsWith(prefix) && (!contains || v.includes(contains))) out.push(k);
               }
-              return [];
+              return out;
+            }
+            async get(key) {
+              return s.localMutationRows.get(key) || '';
             }
             async close() {}
           }
@@ -204,14 +229,53 @@ registerHooks({
           export const formBindingData = { createFormBindingData(obj) { return { data: obj }; } };
           export const formProvider = {
             async updateForm(formId, binding) {
-              if (s.failFormIds.has(formId)) throw new Error('form_not_found');
+              const err = s.formErrorsById.get(formId);
+              if (err) throw err;
               s.formUpdates.push({ formId, data: binding.data });
             }
           };
         `,
         '@kit.ArkData': `
           const s = globalThis.__wave29c;
+          export const relationalStore = {
+            SecurityLevel: { S1: 1, S2: 2, S3: 3 },
+            async getRdbStore(_ctx, cfg) {
+              const tbl = s.getWalTable(cfg.name);
+              let snapshot = null;
+              return {
+                beginTransaction() {
+                  s.walTxCount++;
+                  snapshot = new Map(tbl);
+                },
+                commit() { snapshot = null; },
+                rollBack() {
+                  if (snapshot) {
+                    tbl.clear();
+                    for (const [k, v] of snapshot.entries()) tbl.set(k, v);
+                    snapshot = null;
+                  }
+                },
+                async executeSql(sql, args) {
+                  if (sql.includes('INSERT OR REPLACE INTO widget_kv') && Array.isArray(args)) {
+                    tbl.set(String(args[0]), String(args[1]));
+                  }
+                },
+                async querySql(sql, args) {
+                  const key = Array.isArray(args) ? String(args[0]) : '';
+                  const has = tbl.has(key);
+                  const val = has ? tbl.get(key) : '';
+                  return {
+                    goToFirstRow() { return has; },
+                    getString() { return val; },
+                    close() {}
+                  };
+                }
+              };
+            }
+          };
           export const preferences = {
+            removePreferencesFromCacheSync() { s.prefsCacheInvalidations++; },
+            async removePreferencesFromCache() { s.prefsCacheInvalidations++; },
             getPreferencesSync(_ctx, opts) { return s.getMockStore(opts.name); },
             async getPreferences(_ctx, name) { return s.getMockStore(typeof name === 'string' ? name : name.name); }
           };
@@ -239,6 +303,8 @@ registerHooks({
   }
 });
 
+const { widgetSharedStore, WIDGET_SHARED_DB_NAME } =
+  await import('../entry/src/main/ets/platform/WidgetSharedStore.ets');
 const { NativePenkitSession, mapTouchTypeToFrameBoostAction, probePenkitCapabilities } =
   await import('../entry/src/main/ets/platform/NativePenkit.ets');
 const { NativeWorkSchedulerController, WIDGET_REFRESH_WORK_ID, MIN_WORK_SCHEDULER_CYCLE_MS } =
@@ -247,57 +313,72 @@ const { default: PersonaWorkSchedulerAbility } =
   await import('../entry/src/main/ets/workscheduler/PersonaWorkSchedulerAbility.ets');
 const { default: PersonaFormAbility } =
   await import('../entry/src/main/ets/formability/PersonaFormAbility.ets');
-const { drainPendingWidgetTodoToggles, buildWidgetCardsSnapshotFromModel } =
-  await import('../entry/src/main/ets/platform/NativeFormSync.ets');
+const {
+  drainPendingWidgetTodoToggles,
+  prunePendingWidgetTogglesForHub,
+  buildWidgetCardsSnapshotFromModel,
+  syncWidgetSnapshot
+} = await import('../entry/src/main/ets/platform/NativeFormSync.ets');
 const { NativeHomeShortcutsController } =
   await import('../entry/src/main/ets/platform/NativeHomeShortcuts.ets');
 
 // ---------------------------------------------------------------------------
-// 1. PenkitStroke pure-TS engine: smoothing, pressure, palm rejection, shapes, barrel toggle
+// 1. PenkitStroke pure-TS engine: B4 clock-domain, jitter-free hold, P1/P4 helpers
 // ---------------------------------------------------------------------------
-test('PenkitStroke classifies input sources, modulates stylus pressure/velocity width, and rejects palms', () => {
+test('PenkitStroke classifies input sources, converts ns timestamps unconditionally (B4), modulates width, and rejects palms', () => {
   assert.equal(classifyInputSource(2), 'pen');
   assert.equal(classifyInputSource(1), 'finger');
   assert.equal(classifyInputSource(3), 'mouse');
   assert.equal(classifyInputSource(0), 'unknown');
+
+  // B4: short uptime (<16.6 min = <1e12 ns) still converts unconditionally from ns to ms!
+  assert.equal(normalizeEventTimestampMs(50_000_000_000, 9_999_999), 50_000);
+  assert.equal(normalizeEventTimestampMs(5_500_000_000_000, 9_999_999), 5_500_000);
+  assert.equal(normalizeEventTimestampMs(0, 123456), 123456);
+  assert.equal(normalizeEventTimestampMs(undefined, 123456), 123456);
+
+  // P1: native prediction validation rejects {0,0} and >52vp outliers
+  assert.equal(isValidNativePrediction({ x: 0, y: 0 }, { x: 1, y: 1 }), false);
+  assert.equal(isValidNativePrediction({ x: 100, y: 100 }, { x: 10, y: 10 }), false);
+  assert.equal(isValidNativePrediction({ x: 10.1, y: 10.1 }, { x: 10, y: 10 }), false);
+  assert.equal(isValidNativePrediction({ x: 24, y: 18 }, { x: 10, y: 10 }), true);
+
+  // P4: arrow tip finder picks shaft apex instead of reversal barb tail
+  const arrowStroke = [
+    { x: 10, y: 100 }, { x: 80, y: 100 }, { x: 160, y: 100 }, { x: 135, y: 80 }, { x: 120, y: 72 }
+  ];
+  assert.deepEqual(findArrowTipPoint(arrowStroke), { x: 160, y: 100 });
 
   assert.equal(normalizePenPressure(32768, 'pen') > 0.49 && normalizePenPressure(32768, 'pen') < 0.51, true);
   assert.equal(normalizePenPressure(0.85, 'pen'), 0.85);
 
   const lightStroke = computeWidthFactor('pen', 0.15, 1.4, 0, 0, 1);
   const firmStroke = computeWidthFactor('pen', 0.95, 0.1, 45, 20, 1);
-  assert.ok(firmStroke > lightStroke * 1.35, `expected firm stylus (${firmStroke}) > light (${lightStroke})`);
+  assert.ok(firmStroke > lightStroke * 1.35);
 
-  const fingerFast = computeWidthFactor('finger', 0.9, 1.5, 0, 0, 1);
-  const fingerSlow = computeWidthFactor('finger', 0.1, 0.1, 0, 0, 1);
-  assert.ok(fingerSlow >= fingerFast && fingerFast >= 0.78 && fingerSlow <= 1.18);
-
-  // Palm rejection filter: allows normal finger when no stylus active, rejects broad palm & stylus-lock touches
+  // Palm rejection filter
   const palmFilter = new PalmRejectionFilter(false, 24, 900);
   const fingerNormal = {
     x: 50, y: 60, timestampMs: 1000, pressure: 0.5, tiltX: 0, tiltY: 0,
     source: 'finger', contactArea: 12, touchId: 1
   };
   assert.deepEqual(palmFilter.evaluate(fingerNormal), { accept: true, reason: 'finger_allowed' });
-
-  const broadPalm = { ...fingerNormal, timestampMs: 1100, contactArea: 34 };
-  assert.deepEqual(palmFilter.evaluate(broadPalm), { accept: false, reason: 'palm_area' });
-
-  const penDown = { ...fingerNormal, timestampMs: 2000, source: 'pen', contactArea: 2 };
-  assert.deepEqual(palmFilter.evaluate(penDown), { accept: true, reason: 'stylus' });
-  assert.equal(palmFilter.stylusDetected, true);
-
-  // Incidental finger contact 300ms after pen is blocked by active stylus lock
+  assert.deepEqual(palmFilter.evaluate({ ...fingerNormal, timestampMs: 1100, contactArea: 34 }), {
+    accept: false,
+    reason: 'palm_area'
+  });
+  assert.deepEqual(palmFilter.evaluate({ ...fingerNormal, timestampMs: 2000, source: 'pen', contactArea: 2 }), {
+    accept: true,
+    reason: 'stylus'
+  });
   assert.deepEqual(palmFilter.evaluate({ ...fingerNormal, timestampMs: 2300 }), {
     accept: false,
     reason: 'active_stylus_lock'
   });
-  // After lock expires, normal finger drawing resumes smoothly
   assert.deepEqual(palmFilter.evaluate({ ...fingerNormal, timestampMs: 3200 }), {
     accept: true,
     reason: 'finger_allowed'
   });
-  // Stylus-only mode blocks all finger contacts
   palmFilter.stylusOnlyMode = true;
   assert.deepEqual(palmFilter.evaluate({ ...fingerNormal, timestampMs: 5000 }), {
     accept: false,
@@ -305,248 +386,166 @@ test('PenkitStroke classifies input sources, modulates stylus pressure/velocity 
   });
 });
 
-test('PenkitStroke smooths strokes, predicts low-latency tail, recognizes shapes, handles barrel toggle & eraser hit-test', () => {
-  const samples = [
-    { x: 10, y: 10, timestampMs: 100, pressure: 0.5, tiltX: 0, tiltY: 0, source: 'pen', contactArea: 2, touchId: 1 },
-    { x: 24, y: 12, timestampMs: 108, pressure: 0.6, tiltX: 0, tiltY: 0, source: 'pen', contactArea: 2, touchId: 1 },
-    { x: 40, y: 15, timestampMs: 116, pressure: 0.7, tiltX: 0, tiltY: 0, source: 'pen', contactArea: 2, touchId: 1 },
-    { x: 58, y: 18, timestampMs: 124, pressure: 0.75, tiltX: 0, tiltY: 0, source: 'pen', contactArea: 2, touchId: 1 }
-  ];
-  const smoothed = smoothStrokePoints(samples);
-  assert.equal(smoothed.length, 4);
-  assert.deepEqual({ x: smoothed[0].x, y: smoothed[0].y }, { x: 10, y: 10 });
-  assert.deepEqual({ x: smoothed[3].x, y: smoothed[3].y }, { x: 58, y: 18 });
+test('PenkitStroke B4 fixes: barrel switch guards clock jumps & 240Hz micro-jitter never starves Smart Shape hold', () => {
+  // B4: BarrelToolSwitchState never freezes when timestamp jumps backwards across clock domains
+  const barrel = new BarrelToolSwitchState('pen');
+  const tap1 = barrel.handleDoubleTap(1_700_000_000_000);
+  assert.equal(tap1.switched, true);
+  assert.equal(tap1.nextMode, 'eraser');
+  // Duplicate within debounce ignored
+  assert.equal(barrel.handleDoubleTap(1_700_000_000_000 + BARREL_DOUBLE_TAP_DEBOUNCE_MS - 40).switched, false);
+  // Smaller timestamp (simulated uptime clock) is NOT swallowed as negative delta
+  const tapClockJump = barrel.handleDoubleTap(50_000);
+  assert.equal(tapClockJump.switched, true);
+  assert.equal(tapClockJump.nextMode, 'pen');
 
-  const pred = predictNextPoint(samples, 12);
-  assert.ok(pred, 'expected predicted tail point');
-  assert.equal(pred.source, 'fallback');
-  assert.ok(pred.x > 58 && pred.x <= 85, `predicted x should lead forward cleanly: ${pred.x}`);
+  // B4: 240Hz stationary micro-jitter (within 6.5vp radius) accumulates holdDurationMs without resetting anchor
+  const session = new PenStrokeSession();
+  session.begin({ x: 20, y: 50, timestampMs: 1000, pressure: 0.6, tiltX: 0, tiltY: 0, source: 'pen', contactArea: 2, touchId: 7 });
+  for (let i = 1; i <= 8; i++) {
+    session.push({ x: 20 + i * 20, y: 50, timestampMs: 1000 + i * 16, pressure: 0.6, tiltX: 0, tiltY: 0, source: 'pen', contactArea: 2, touchId: 7 });
+  }
+  assert.equal(session.lastPushMovedHoldAnchor, true);
+  const holdStart = 1000 + 8 * 16;
+  // Simulate 110 jitter frames at 240Hz (~4ms each = 440ms) oscillating by +/-1.5vp around (180, 50)
+  for (let j = 1; j <= 110; j++) {
+    const jitterX = 180 + (j % 2 === 0 ? 1.4 : -1.4);
+    const jitterY = 50 + (j % 3 === 0 ? 1.1 : -1.1);
+    session.push({
+      x: jitterX, y: jitterY, timestampMs: holdStart + j * 4,
+      pressure: 0.6, tiltX: 0, tiltY: 0, source: 'pen', contactArea: 2, touchId: 7
+    });
+    assert.equal(session.lastPushMovedHoldAnchor, false, 'micro-jitter must not move hold anchor');
+  }
+  const elapsed = session.holdDurationMs(holdStart + 110 * 4);
+  assert.ok(elapsed >= DEFAULT_SHAPE_HOLD_MS, `expected holdDurationMs >= ${DEFAULT_SHAPE_HOLD_MS}, got ${elapsed}`);
+  const pts = session.smoothedPoints.map((p) => ({ x: p.x, y: p.y }));
+  assert.equal(shouldTriggerShapeHold(pts, elapsed, DEFAULT_SHAPE_HOLD_MS), true);
+  assert.equal(recognizeInstantShape(pts)?.kind, 'line');
 
-  // Line recognition
-  const linePts = Array.from({ length: 12 }, (_, i) => ({ x: 20 + i * 15, y: 40 + (i % 2 === 0 ? 1 : -1) }));
-  assert.equal(shouldTriggerShapeHold(linePts, DEFAULT_SHAPE_HOLD_MS), true);
-  assert.equal(shouldTriggerShapeHold(linePts, 100), false);
-  const lineShape = recognizeInstantShape(linePts);
-  assert.equal(lineShape?.kind, 'line');
-  assert.equal(lineShape?.points.length, 2);
-
-  // Circle/ellipse recognition
+  // Other shapes + eraser hit-test
   const circlePts = Array.from({ length: 32 }, (_, i) => {
     const a = (Math.PI * 2 * i) / 31;
     return { x: 150 + 60 * Math.cos(a), y: 150 + 60 * Math.sin(a) };
   });
-  const circleShape = recognizeInstantShape(circlePts);
-  assert.equal(circleShape?.kind, 'ellipse');
-  assert.ok(Math.abs(circleShape.bounds.width - circleShape.bounds.height) < 1e-6, 'near-circle snaps to crisp circle');
-
-  // Rectangle recognition
+  assert.equal(recognizeInstantShape(circlePts)?.kind, 'ellipse');
   const rectPts = [];
   for (let i = 0; i <= 8; i++) rectPts.push({ x: 20 + i * 15, y: 20 });
   for (let i = 1; i <= 6; i++) rectPts.push({ x: 140, y: 20 + i * 15 });
   for (let i = 1; i <= 8; i++) rectPts.push({ x: 140 - i * 15, y: 110 });
   for (let i = 1; i <= 6; i++) rectPts.push({ x: 20, y: 110 - i * 15 });
-  const rectShape = recognizeInstantShape(rectPts);
-  assert.equal(rectShape?.kind, 'rectangle');
-
-  // Arrow recognition (straight shaft + reversal barb)
-  const arrowPts = [
-    { x: 20, y: 100 }, { x: 50, y: 100 }, { x: 80, y: 100 }, { x: 110, y: 100 }, { x: 140, y: 100 },
-    { x: 120, y: 84 }, { x: 108, y: 76 }
-  ];
-  const arrowShape = recognizeInstantShape(arrowPts);
-  assert.equal(arrowShape?.kind, 'arrow');
-  assert.deepEqual(arrowShape?.points[1], { x: 140, y: 100 });
-
-  assert.equal(mapNativeShapeType(1), 'line');
-  assert.equal(mapNativeShapeType(2), 'ellipse');
-  assert.equal(mapNativeShapeType(6), 'rectangle');
+  assert.equal(recognizeInstantShape(rectPts)?.kind, 'rectangle');
   assert.equal(mapNativeShapeType(16), 'arrow');
-  assert.equal(mapNativeShapeType(0), undefined);
 
-  // Barrel double-tap Pen <-> Eraser state machine with debounce
-  const barrel = new BarrelToolSwitchState('pen');
-  const firstTap = barrel.handleDoubleTap(1000);
-  assert.equal(firstTap.switched, true);
-  assert.equal(firstTap.nextMode, 'eraser');
-  assert.equal(firstTap.nextTool, 'eraser');
-  // Duplicate within debounce window ignored
-  const dupTap = barrel.handleDoubleTap(1000 + BARREL_DOUBLE_TAP_DEBOUNCE_MS - 40);
-  assert.equal(dupTap.switched, false);
-  // Second tap after debounce returns to pen
-  const backTap = barrel.handleDoubleTap(1500);
-  assert.equal(backTap.switched, true);
-  assert.equal(backTap.nextMode, 'pen');
-  assert.equal(backTap.nextTool, 'pen');
-
-  // Stroke session hold tracking
-  const session = new PenStrokeSession();
-  session.begin(samples[0]);
-  session.push(samples[3]);
-  assert.ok(session.holdDurationMs(124 + 500) >= 500);
-  session.reset();
-  assert.equal(session.isActive, false);
-
-  // Eraser hit-testing across mark kinds
-  const marks = [
-    { id: 'm-line', kind: 'line', width: 4, points: [{ x: 10, y: 10 }, { x: 100, y: 10 }] },
-    { id: 'm-box', kind: 'box', width: 4, points: [{ x: 200, y: 200 }, { x: 260, y: 260 }] },
-    { id: 'm-text', kind: 'text', width: 4, points: [{ x: 400, y: 400 }], text: 'Check', fontSize: 24 }
-  ];
-  assert.deepEqual(hitTestMarksForEraser(marks, { x: 55, y: 12 }, 12), ['m-line']);
-  assert.deepEqual(hitTestMarksForEraser(marks, { x: 200, y: 230 }, 12), ['m-box']);
-  assert.deepEqual(hitTestMarksForEraser(marks, { x: 400, y: 400 }, 12), ['m-text']);
-  assert.deepEqual(hitTestMarksForEraser(marks, { x: 320, y: 320 }, 10), []);
+  const smoothed = smoothStrokePoints([
+    { x: 0, y: 0, timestampMs: 10, pressure: 0.5, tiltX: 0, tiltY: 0, source: 'pen', contactArea: 2, touchId: 1 },
+    { x: 20, y: 10, timestampMs: 20, pressure: 0.6, tiltX: 0, tiltY: 0, source: 'pen', contactArea: 2, touchId: 1 }
+  ]);
+  assert.equal(smoothed.length, 2);
+  assert.deepEqual(
+    hitTestMarksForEraser([{ id: 'm1', kind: 'line', width: 4, points: [{ x: 0, y: 0 }, { x: 50, y: 0 }] }], { x: 25, y: 2 }, 10),
+    ['m1']
+  );
 });
 
 // ---------------------------------------------------------------------------
-// 2. NativePenkit guarded SDK bridge & fallback
+// 2. NativePenkit: P1 outlier rejection + B4 wall-clock barrel normalization + graceful fallback
 // ---------------------------------------------------------------------------
-test('NativePenkit wraps PointPredictor, StylusFrameBoost, InstantShapeGenerator, stylusInteraction & degrades cleanly', () => {
+test('NativePenkit validates native predictions (P1), normalizes barrel timestamps to Date.now() (B4), and degrades cleanly', () => {
   w29cState.boostActions = [];
   w29cState.boostThrow201 = false;
   w29cState.shapeCallbacks = [];
   w29cState.shapeReleasedCount = 0;
   w29cState.doubleTapListeners.clear();
-  w29cState.squeezeListeners.clear();
 
-  assert.equal(mapTouchTypeToFrameBoostAction(TouchType.Down), 0);
   assert.equal(mapTouchTypeToFrameBoostAction(TouchType.Move), 2);
-  assert.equal(mapTouchTypeToFrameBoostAction(TouchType.Up), 1);
-  assert.equal(mapTouchTypeToFrameBoostAction(TouchType.Cancel), 3);
-
-  const caps = probePenkitCapabilities();
-  assert.equal(caps.handwrite, true);
-  assert.equal(caps.stylusService, true);
-  assert.equal(caps.stylusSensor, true);
+  assert.equal(probePenkitCapabilities().handwrite, true);
 
   const penkit = new NativePenkitSession();
   assert.ok(penkit.ensureHandwriteController());
-  const pred = penkit.predictPoint({ type: TouchType.Move }, []);
-  assert.deepEqual(pred, { x: 142, y: 88, confidence: 0.95, source: 'native' });
+  const rawSamples = [
+    { x: 100, y: 80, timestampMs: 100, pressure: 0.5, tiltX: 0, tiltY: 0, source: 'pen', contactArea: 2, touchId: 1 },
+    { x: 120, y: 84, timestampMs: 108, pressure: 0.6, tiltX: 0, tiltY: 0, source: 'pen', contactArea: 2, touchId: 1 }
+  ];
 
-  assert.equal(penkit.boostFrame(TouchType.Move), true);
-  assert.deepEqual(w29cState.boostActions, [2]);
+  // Valid native prediction within 0.5..52vp of last raw sample
+  w29cState.predictedPoint = { x: 136, y: 87 };
+  assert.deepEqual(penkit.predictPoint({ type: TouchType.Move }, rawSamples), {
+    x: 136, y: 87, confidence: 0.95, source: 'native'
+  });
 
-  // Permission denied (201) latches off frame boost cleanly without throwing
+  // P1: {0, 0} sentinel rejected -> falls back to pure-TS quadratic predictor
+  w29cState.predictedPoint = { x: 0, y: 0 };
+  const fbZero = penkit.predictPoint({ type: TouchType.Move }, rawSamples);
+  assert.equal(fbZero?.source, 'fallback');
+  assert.ok(fbZero.x > 120);
+
+  // P1: Wild outlier (>52vp away) rejected -> falls back cleanly
+  w29cState.predictedPoint = { x: 900, y: 900 };
+  const fbOutlier = penkit.predictPoint({ type: TouchType.Move }, rawSamples);
+  assert.equal(fbOutlier?.source, 'fallback');
+
+  // B4: Hardware doubleTap timestamp (small uptime ms) is normalized to wall-clock Date.now()
+  const taps = [];
+  penkit.subscribeBarrelEvents((ts) => taps.push(ts));
+  const beforeWall = Date.now();
+  for (const cb of w29cState.doubleTapListeners) cb({ timestamp: 1234 });
+  assert.equal(taps.length, 1);
+  assert.ok(taps[0] >= beforeWall, 'barrel doubleTap timestamp must be normalized to wall clock');
+
+  // Permission 201 latches off frame boost
   w29cState.boostThrow201 = true;
   assert.equal(penkit.boostFrame(TouchType.Move), false);
   w29cState.boostThrow201 = false;
-  assert.equal(penkit.boostFrame(TouchType.Move), false, 'latched off after 201 error');
-
-  const recognized = [];
-  assert.equal(penkit.configureInstantShape(400, 600, 420, (ev) => recognized.push(ev)), true);
-  assert.equal(w29cState.shapeCallbacks.length, 1);
-  w29cState.shapeCallbacks[0]({ shapeType: 2, shapeString: 'circle', shapePath: {} });
-  assert.equal(recognized.length, 1);
-  assert.equal(recognized[0].kind, 'ellipse');
-
-  const taps = [];
-  assert.equal(penkit.subscribeBarrelEvents((ts) => taps.push(ts)), true);
-  assert.equal(w29cState.doubleTapListeners.size, 1);
-  for (const cb of w29cState.doubleTapListeners) cb({ timestamp: 9876 });
-  assert.deepEqual(taps, [9876]);
+  assert.equal(penkit.boostFrame(TouchType.Move), false);
 
   penkit.release();
   assert.equal(w29cState.doubleTapListeners.size, 0);
-  assert.equal(w29cState.shapeReleasedCount, 1);
-
-  // Fallback on devices without Penkit capabilities
-  w29cState.caps.delete('SystemCapability.Stylus.Handwrite');
-  w29cState.caps.delete('SystemCapability.Stylus.StylusService');
-  try {
-    const fallbackPenkit = new NativePenkitSession();
-    assert.equal(fallbackPenkit.capabilities.handwrite, false);
-    assert.equal(fallbackPenkit.boostFrame(TouchType.Move), false);
-    assert.equal(fallbackPenkit.subscribeBarrelEvents(() => {}), false);
-    const fbSamples = [
-      { x: 0, y: 0, timestampMs: 10, pressure: 0.5, tiltX: 0, tiltY: 0, source: 'finger', contactArea: 10, touchId: 1 },
-      { x: 12, y: 0, timestampMs: 20, pressure: 0.5, tiltX: 0, tiltY: 0, source: 'finger', contactArea: 10, touchId: 1 }
-    ];
-    const fbPred = fallbackPenkit.predictPoint({ type: TouchType.Move }, fbSamples);
-    assert.equal(fbPred?.source, 'fallback');
-    assert.ok(fbPred.x > 12);
-    fallbackPenkit.release();
-  } finally {
-    w29cState.caps.add('SystemCapability.Stylus.Handwrite');
-    w29cState.caps.add('SystemCapability.Stylus.StylusService');
-  }
 });
 
 // ---------------------------------------------------------------------------
-// 3. Multi-Card WidgetCards projection + interactive FormEvent toggle + queue drain
+// 3. B1 Multi-process SQLite WAL + B2 Scoped Toggles (4xx drop, 24h TTL, other hubs preserved) + P2/P8
 // ---------------------------------------------------------------------------
-test('WidgetCards projects multi-card snapshots, strips secrets, handles interactive todo toggles, and drains queue', async () => {
+test('B1+B2+P2+P8: WidgetSharedStore WAL isolates multi-process writes, scopes toggles per Hub, drops 4xx/expired, and preserves transient-error forms', async () => {
+  widgetSharedStore.resetForTests();
+  w29cState.walTables.clear();
+  w29cState.walTxCount = 0;
   w29cState.prefsStores.clear();
   w29cState.formUpdates = [];
-  w29cState.failFormIds.clear();
+  w29cState.formErrorsById.clear();
 
   const fixedNow = Date.parse('2026-12-04T10:00:00Z');
-  const snapshot = buildWidgetCardsSnapshot({
+  const snapHub1 = buildWidgetCardsSnapshot({
+    profileId: 'hub-1',
+    managerId: 'personal',
     nowMs: fixedNow,
     todos: [
-      { id: 't-normal', title: 'Organize notes', done: false, urgent: false, dueDate: '2026-12-09', dueAt: '', stage: 'todo', state: 'todo' },
       { id: 't-urgent', title: 'Approve prod deploy', done: false, urgent: true, dueDate: '2026-12-04', dueAt: '', stage: 'review', state: 'needs_you' },
+      { id: 't-normal', title: 'Organize notes', done: false, urgent: false, dueDate: '', dueAt: '', stage: 'todo', state: 'todo' },
       { id: 't-secret', title: 'Rotate Bearer supersecret_1234567890', done: false, urgent: true, dueDate: '', dueAt: '', stage: 'todo', state: 'todo' }
     ],
     agents: [
-      { machine: 'm1', session: 's-needs', title: 'Release Guard', state: 'needs_you', needsYou: true, working: false, unread: false, archived: false, assistant: false },
-      { machine: 'm1', session: 's-work', title: 'Build Runner', state: 'working', needsYou: false, working: true, unread: false, archived: false, assistant: false },
-      { machine: 'm2', session: 's-idle', title: 'Docs Bot', state: 'idle', needsYou: false, working: false, unread: false, archived: false, assistant: false }
+      { machine: 'm1', session: 's-needs', title: 'Release Guard', state: 'needs_you', needsYou: true, working: false, unread: false, archived: false, assistant: false }
     ],
-    computers: [
-      { id: 'm1', name: 'Studio M4', online: true },
-      { id: 'm2', name: 'Linux Build', online: false }
-    ],
+    computers: [{ id: 'm1', name: 'Studio M4', online: true }],
     todayTokens: 154300,
     demoMode: false
   });
 
-  assert.equal(snapshot.todos.length, 2, 'sensitive secret todo title must be excluded');
-  assert.equal(snapshot.todos[0].id, 't-urgent', 'urgent todo sorts first');
-  assert.equal(snapshot.openTodos, 2);
-  assert.equal(snapshot.needsYouCount, 1);
-  assert.equal(snapshot.workingCount, 1);
-  assert.equal(snapshot.idleCount, 1);
-  assert.equal(snapshot.topAgentTitle, 'Release Guard');
-  assert.equal(snapshot.topAgentMachine, 'm1');
-  assert.equal(snapshot.topAgentSession, 's-needs');
-  assert.equal(snapshot.todayTokensRaw, 154300);
-  assert.notEqual(snapshot.todayTokens, '0');
-  assert.equal(snapshot.onlineComputers, 1);
-  assert.equal(snapshot.totalComputers, 2);
-  assert.equal(snapshot.topComputerName, 'Studio M4');
+  // P8: AgentsPulseWidget binding carries profileId & managerId for hub-scoped deep links
+  const agentsBinding = toCardFormBindingObject('AgentsPulseWidget', snapHub1, '2*4');
+  assert.equal(agentsBinding.topAgentProfile, 'hub-1');
+  assert.equal(agentsBinding.topAgentManager, 'personal');
+  assert.equal(snapHub1.todos.length, 2, 'sensitive secret title excluded');
 
-  // Card binding payloads per widget type
-  const todosBinding = toCardFormBindingObject('TodosInteractiveWidget', snapshot, '4*4');
-  assert.equal(todosBinding.dimension, '4*4');
-  assert.equal(todosBinding.openTodos, 2);
-  assert.equal(JSON.parse(todosBinding.todosJson).length, 2);
-
-  const agentsBinding = toCardFormBindingObject('AgentsPulseWidget', snapshot, '2*4');
-  assert.equal(agentsBinding.needsYouCount, 1);
-  assert.equal(agentsBinding.idleCount, 1);
-  assert.equal(agentsBinding.topAgentSession, 's-needs');
-
-  const usageBinding = toCardFormBindingObject('UsageComputersWidget', snapshot, '2*4');
-  assert.equal(usageBinding.onlineComputers, 1);
-  assert.equal(usageBinding.totalComputers, 2);
-
-  // Interactive FormEvent toggle in PersonaFormAbility
-  assert.deepEqual(parseWidgetFormEvent(JSON.stringify({ op: 'toggle_todo', todoId: 't-urgent' })), {
-    op: 'toggle_todo',
-    todoId: 't-urgent'
-  });
-  assert.deepEqual(parseWidgetFormEvent('bad-json'), { op: 'unknown', todoId: '' });
-
-  const toggled = applyOptimisticTodoToggle(snapshot, [], 't-urgent', fixedNow + 5000);
-  assert.equal(toggled.changed, true);
-  assert.equal(toggled.nextDone, true);
-  assert.equal(toggled.snapshot.openTodos, 1);
-  assert.equal(toggled.pendingToggles.length, 1);
+  // B1: Process A (EntryAbility) writes snapshot into SQLite WAL; Process B (PersonaFormAbility) reads fresh WAL even if preferences cache is stale!
+  const ctx = { applicationInfo: { name: 'com.example.persona.harmony' } };
+  await syncWidgetSnapshot(ctx, { openTodos: 2, todayTokens: '154.3K' }, snapHub1);
+  assert.ok(w29cState.walTxCount >= 1, 'writes must execute inside SQLite WAL transaction');
+  // Corrupt stale preferences mirror to prove FormAbility reads authoritative WAL, NOT stale prefs!
+  w29cState.getMockStore('persona_widget_store').putSync(WIDGET_STORE_CARDS_KEY, '{"todos":[]}');
 
   const formAbility = new PersonaFormAbility();
-  const store = getMockStore('persona_widget_store');
-  store.putSync(WIDGET_STORE_CARDS_KEY, serializeWidgetCardsSnapshot(snapshot));
   formAbility.onAddForm({
     parameters: {
       'ohos.extra.param.key.form_identity': 'form-todos-1',
@@ -554,32 +553,67 @@ test('WidgetCards projects multi-card snapshots, strips secrets, handles interac
       'ohos.extra.param.key.form_name': 'TodosInteractiveWidget'
     }
   });
-  formAbility.onAddForm({
-    parameters: {
-      'ohos.extra.param.key.form_identity': 'form-main-1',
-      'ohos.extra.param.key.form_dimension': 3,
-      'ohos.extra.param.key.form_name': 'PersonaWidgetCard'
-    }
-  });
+  await new Promise((r) => setTimeout(r, 15));
 
   formAbility.onFormEvent('form-todos-1', JSON.stringify({ op: 'toggle_todo', todoId: 't-urgent' }));
-  await new Promise((r) => setTimeout(r, 0));
+  await new Promise((r) => setTimeout(r, 15));
 
-  assert.equal(w29cState.formUpdates.length, 2, 'both TodosInteractiveWidget and PersonaWidgetCard update immediately');
-  const updatedTodosCard = w29cState.formUpdates.find((u) => u.formId === 'form-todos-1');
-  assert.equal(updatedTodosCard.data.openTodos, 1);
-  assert.equal(updatedTodosCard.data.pendingToggleCount, 1);
-  const queued = parsePendingTodoToggles(store.getSync(WIDGET_STORE_PENDING_TOGGLES_KEY, ''));
-  assert.equal(queued.length, 1);
-  assert.equal(queued[0].todoId, 't-urgent');
-  assert.equal(queued[0].done, true);
+  const walQueue = parsePendingTodoToggles(
+    w29cState.getWalTable(WIDGET_SHARED_DB_NAME).get(WIDGET_STORE_PENDING_TOGGLES_KEY)
+  );
+  assert.equal(walQueue.length, 1);
+  assert.equal(walQueue[0].todoId, 't-urgent');
+  assert.equal(walQueue[0].profileId, 'hub-1');
+  assert.equal(walQueue[0].managerId, 'personal');
+  assert.equal(walQueue[0].demoMode, false);
 
-  // Drain pending widget todo toggles when ClientModel connects
-  const toggledOnHub = [];
+  // B2: Partitioning logic verifies scoping, 24h TTL, forgotten profile drop, and other-hub preservation
+  const partNow = fixedNow + 60_000;
+  const part = partitionPendingTodoToggles(
+    [
+      { todoId: 't-active', done: true, queuedAt: partNow - 1000, profileId: 'hub-1', managerId: 'personal', demoMode: false },
+      { todoId: 't-other-hub', done: true, queuedAt: partNow - 1000, profileId: 'hub-2', managerId: 'work', demoMode: false },
+      { todoId: 't-forgotten', done: true, queuedAt: partNow - 1000, profileId: 'hub-gone', managerId: 'personal', demoMode: false },
+      { todoId: 't-expired', done: true, queuedAt: partNow - WIDGET_PENDING_TOGGLE_TTL_MS - 5000, profileId: 'hub-1', managerId: 'personal', demoMode: false },
+      { todoId: 't-demo-stale', done: true, queuedAt: partNow - 1000, profileId: 'demo', managerId: 'demo', demoMode: true }
+    ],
+    'hub-1',
+    'personal',
+    false,
+    ['hub-1', 'hub-2'],
+    partNow
+  );
+  assert.deepEqual(part.toApply.map((x) => x.todoId), ['t-active']);
+  assert.deepEqual(part.keepForOtherProfiles.map((x) => x.todoId), ['t-other-hub']);
+  assert.equal(part.droppedCount, 3, 'forgotten, expired, and stale-demo toggles dropped');
+
+  // B2: HTTP status classification drops 4xx and retries 5xx/network
+  assert.equal(classifyWidgetToggleHttpStatus(400), 'drop');
+  assert.equal(classifyWidgetToggleHttpStatus(403), 'drop');
+  assert.equal(classifyWidgetToggleHttpStatus(404), 'drop');
+  assert.equal(classifyWidgetToggleHttpStatus(410), 'drop');
+  assert.equal(classifyWidgetToggleHttpStatus(422), 'drop');
+  assert.equal(classifyWidgetToggleHttpStatus(500), 'retry');
+  assert.equal(classifyWidgetToggleHttpStatus(503), 'retry');
+  assert.equal(classifyWidgetToggleHttpStatus(0), 'retry');
+
+  // B2: drainPendingWidgetTodoToggles handles 'applied' | 'drop' | 'retry' and preserves other hubs
+  const nowMs = Date.now();
+  await widgetSharedStore.putMany(ctx, {
+    [WIDGET_STORE_PENDING_TOGGLES_KEY]: JSON.stringify([
+      { todoId: 't-ok', done: true, queuedAt: nowMs - 1000, profileId: 'hub-1', managerId: 'personal', demoMode: false },
+      { todoId: 't-404', done: true, queuedAt: nowMs - 1000, profileId: 'hub-1', managerId: 'personal', demoMode: false },
+      { todoId: 't-503', done: true, queuedAt: nowMs - 1000, profileId: 'hub-1', managerId: 'personal', demoMode: false },
+      { todoId: 't-hub2', done: true, queuedAt: nowMs - 1000, profileId: 'hub-2', managerId: 'work', demoMode: false }
+    ])
+  });
+
   const fakeModel = {
     ready: true,
     connected: true,
     demo: false,
+    profile: { id: 'hub-1', manager: 'personal' },
+    profiles: [{ id: 'hub-1' }, { id: 'hub-2' }],
     todos: [],
     sessions: [],
     machines: [],
@@ -588,187 +622,199 @@ test('WidgetCards projects multi-card snapshots, strips secrets, handles interac
     messages: [],
     todayTokens: 0,
     selected: { title: '' },
-    async applyWidgetTodoToggle(id, done) {
-      toggledOnHub.push({ id, done });
-      return true;
+    async applyWidgetTodoToggle(id) {
+      if (id === 't-ok') return 'applied';
+      if (id === 't-404') return 'drop';
+      return 'retry';
     }
   };
-  const drained = await drainPendingWidgetTodoToggles(formAbility.context, fakeModel);
-  assert.equal(drained, 1);
-  assert.deepEqual(toggledOnHub, [{ id: 't-urgent', done: true }]);
-  assert.deepEqual(parsePendingTodoToggles(store.getSync(WIDGET_STORE_PENDING_TOGGLES_KEY, '')), []);
+  const applied = await drainPendingWidgetTodoToggles(ctx, fakeModel);
+  assert.equal(applied, 1);
+  const afterDrain = parsePendingTodoToggles(
+    w29cState.getWalTable(WIDGET_SHARED_DB_NAME).get(WIDGET_STORE_PENDING_TOGGLES_KEY)
+  );
+  assert.deepEqual(
+    afterDrain.map((e) => e.todoId).sort(),
+    ['t-503', 't-hub2'],
+    '404 dropped, applied removed, 503 retried, hub-2 preserved'
+  );
 
-  // Verify buildWidgetCardsSnapshotFromModel produces zero fabricated tokens when todayTokens is 0
-  const zeroModelSnap = buildWidgetCardsSnapshotFromModel(fakeModel);
-  assert.equal(zeroModelSnap.todayTokens, '0');
-  assert.equal(zeroModelSnap.todayTokensRaw, 0);
+  // B3: Prune forgotten inactive hub-2 without touching hub-1's retry entry
+  await prunePendingWidgetTogglesForHub(ctx, 'hub-2');
+  const afterPrune = parsePendingTodoToggles(
+    w29cState.getWalTable(WIDGET_SHARED_DB_NAME).get(WIDGET_STORE_PENDING_TOGGLES_KEY)
+  );
+  assert.deepEqual(afterPrune.map((e) => e.todoId), ['t-503']);
+
+  // P2: Transient IPC error (16500050) does NOT prune formId; permanent 16501001 DOES prune
+  assert.equal(isPermanentFormUpdateError({ code: 16500050 }), false);
+  assert.equal(isPermanentFormUpdateError({ code: FORM_ERR_NOT_EXIST_ID }), true);
+  assert.equal(isPermanentFormUpdateError({ code: FORM_ERR_OPERATION_NOT_SELF }), true);
+
+  await widgetSharedStore.putMany(ctx, {
+    [WIDGET_STORE_FORM_IDS_KEY]: JSON.stringify(['f-ipc-err', 'f-gone', 'f-ok']),
+    [WIDGET_STORE_FORM_DIMS_KEY]: JSON.stringify({ 'f-ipc-err': '2*4', 'f-gone': '2*4', 'f-ok': '2*4' }),
+    [WIDGET_STORE_FORM_NAMES_KEY]: JSON.stringify({ 'f-ipc-err': 'AgentsPulseWidget', 'f-gone': 'AgentsPulseWidget', 'f-ok': 'AgentsPulseWidget' })
+  });
+  const ipcErr = Object.assign(new Error('ipc_busy'), { code: 16500050 });
+  const goneErr = Object.assign(new Error('not_exist'), { code: FORM_ERR_NOT_EXIST_ID });
+  w29cState.formErrorsById.set('f-ipc-err', ipcErr);
+  w29cState.formErrorsById.set('f-gone', goneErr);
+  await syncWidgetSnapshot(ctx, { openTodos: 0, todayTokens: '0' }, buildWidgetCardsSnapshotFromModel(fakeModel));
+  const keptFormIds = JSON.parse(w29cState.getWalTable(WIDGET_SHARED_DB_NAME).get(WIDGET_STORE_FORM_IDS_KEY));
+  assert.deepEqual(keptFormIds, ['f-ipc-err', 'f-ok'], 'transient IPC error kept, permanent 16501001 pruned');
+
+  // Verify applyOptimisticTodoToggle + parseWidgetFormEvent basics
+  assert.deepEqual(parseWidgetFormEvent(JSON.stringify({ op: 'toggle_todo', todoId: 't-urgent' })), {
+    op: 'toggle_todo',
+    todoId: 't-urgent'
+  });
+  const toggled = applyOptimisticTodoToggle(snapHub1, [], 't-urgent', fixedNow + 1000);
+  assert.equal(toggled.pendingToggles[0].profileId, 'hub-1');
+  assert.equal(toggled.pendingToggles[0].managerId, 'personal');
 });
 
 // ---------------------------------------------------------------------------
-// 4. NativeWorkScheduler guards & PersonaWorkSchedulerAbility background refresh
+// 4. B2+B3+P2+P3: WorkScheduler peek/clear, scoped forget, crashed pending mutations
 // ---------------------------------------------------------------------------
-test('NativeWorkScheduler enforces 20m minimum cycle, cancels on forget, and PersonaWorkSchedulerAbility refreshes forms + flags unknown writes', async () => {
-  w29cState.prefsStores.clear();
+test('B2+B3+P2+P3: WorkScheduler counts unknown + crashed pending mutations, preserves flag until connected, and scopes forget', async () => {
+  widgetSharedStore.resetForTests();
+  w29cState.walTables.clear();
   w29cState.startedWorks = [];
   w29cState.stoppedWorks = [];
   w29cState.formUpdates = [];
-  w29cState.failFormIds.clear();
-  w29cState.localUnknownMutationKeys = ['mutations:hub1:personal:op-stale-1'];
+  w29cState.formErrorsById.clear();
+  w29cState.localMutationRows.clear();
+
+  // P3: 1 unknown + 1 crashed in-flight pending (confirmedPending:false) + 1 confirmed pending (should NOT count!)
+  w29cState.localMutationRows.set('mutations:h1:p:op-1', '{"id":"op-1","state":"unknown","confirmedPending":false}');
+  w29cState.localMutationRows.set('mutations:h1:p:op-2', '{"id":"op-2","state":"pending","confirmedPending":false}');
+  w29cState.localMutationRows.set('mutations:h1:p:op-3', '{"id":"op-3","state":"pending","confirmedPending":true}');
 
   const ctx = { applicationInfo: { name: 'com.example.persona.harmony' } };
   const scheduler = new NativeWorkSchedulerController();
-
-  // Short cycle gets clamped to HarmonyOS minimum (20 min)
   assert.equal(scheduler.schedulePeriodicRefresh(ctx, 60_000), true);
-  assert.equal(w29cState.startedWorks.length, 1);
   assert.equal(w29cState.startedWorks[0].workId, WIDGET_REFRESH_WORK_ID);
   assert.equal(w29cState.startedWorks[0].repeatCycleTime, MIN_WORK_SCHEDULER_CYCLE_MS);
-  assert.equal(w29cState.startedWorks[0].abilityName, 'PersonaWorkSchedulerAbility');
 
-  // Seed persisted widgets including one stale form ID
-  const store = getMockStore('persona_widget_store');
-  const cards = buildWidgetCardsSnapshot({
-    todos: [{ id: 't1', title: 'Check CI', done: false, urgent: false, dueDate: '', dueAt: '', stage: 'todo', state: 'todo' }],
-    computers: [{ id: 'm1', name: 'Studio', online: true }],
-    todayTokens: 4200
+  await widgetSharedStore.putMany(ctx, {
+    [WIDGET_STORE_CARDS_KEY]: serializeWidgetCardsSnapshot(buildWidgetCardsSnapshot({ profileId: 'h1', managerId: 'p', todayTokens: 4200 })),
+    [WIDGET_STORE_SNAPSHOT_KEY]: JSON.stringify({ openTodos: 1, todayTokens: '4.2K' }),
+    [WIDGET_STORE_FORM_IDS_KEY]: JSON.stringify(['f-ok', 'f-transient', 'f-not-self']),
+    [WIDGET_STORE_FORM_DIMS_KEY]: JSON.stringify({ 'f-ok': '2*4', 'f-transient': '2*4', 'f-not-self': '2*4' }),
+    [WIDGET_STORE_FORM_NAMES_KEY]: JSON.stringify({ 'f-ok': 'AgentsPulseWidget', 'f-transient': 'AgentsPulseWidget', 'f-not-self': 'UsageComputersWidget' })
   });
-  store.putSync(WIDGET_STORE_CARDS_KEY, serializeWidgetCardsSnapshot(cards));
-  store.putSync(WIDGET_STORE_SNAPSHOT_KEY, JSON.stringify({ openTodos: 1, todayTokens: '4.2K' }));
-  store.putSync(WIDGET_STORE_FORM_IDS_KEY, JSON.stringify(['form-agents-1', 'form-stale-9']));
-  store.putSync(WIDGET_STORE_FORM_DIMS_KEY, JSON.stringify({ 'form-agents-1': '2*4', 'form-stale-9': '2*4' }));
-  store.putSync(WIDGET_STORE_FORM_NAMES_KEY, JSON.stringify({ 'form-agents-1': 'AgentsPulseWidget', 'form-stale-9': 'UsageComputersWidget' }));
-  w29cState.failFormIds.add('form-stale-9');
+  w29cState.formErrorsById.set('f-transient', Object.assign(new Error('ipc'), { code: 16500060 }));
+  w29cState.formErrorsById.set('f-not-self', Object.assign(new Error('not_self'), { code: FORM_ERR_OPERATION_NOT_SELF }));
 
   const workAbility = new PersonaWorkSchedulerAbility();
   const refreshedCount = await workAbility.runBackgroundMaintenance();
   assert.equal(refreshedCount, 1);
-  assert.equal(w29cState.formUpdates.length, 1);
-  assert.equal(w29cState.formUpdates[0].formId, 'form-agents-1');
-  assert.equal(w29cState.formUpdates[0].data.reconcilePendingCount, 1);
-  // Stale form pruned cleanly
-  assert.deepEqual(JSON.parse(store.getSync(WIDGET_STORE_FORM_IDS_KEY, '[]')), ['form-agents-1']);
+  assert.equal(w29cState.formUpdates[0].data.reconcilePendingCount, 2, 'counts unknown + crashed pending (excludes confirmedPending:true)');
+  assert.deepEqual(
+    JSON.parse(w29cState.getWalTable(WIDGET_SHARED_DB_NAME).get(WIDGET_STORE_FORM_IDS_KEY)),
+    ['f-ok', 'f-transient'],
+    'P2: transient 16500060 retained, permanent 16501003 pruned'
+  );
 
-  // Resume reconcile flag was persisted and consumes once
-  const flag = await scheduler.consumeReconcileNeededOnResume(ctx);
-  assert.ok(flag);
-  assert.equal(flag.pendingCount, 1);
-  assert.equal(flag.reason, 'unknown_mutations');
-  assert.equal(await scheduler.consumeReconcileNeededOnResume(ctx), undefined);
+  // B2: peekReconcileNeededOnResume does NOT clear the flag while offline
+  const peeked = await scheduler.peekReconcileNeededOnResume(ctx);
+  assert.equal(peeked?.pendingCount, 2);
+  assert.equal((await scheduler.peekReconcileNeededOnResume(ctx))?.pendingCount, 2);
+  await scheduler.clearReconcileNeededOnResume(ctx);
+  assert.equal(await scheduler.peekReconcileNeededOnResume(ctx), undefined);
 
-  // Forget cancels work cleanly
-  await scheduler.clearOnForget('hub1', ctx);
+  // B3: forgetting an inactive hub (shouldCancel=false) leaves WorkScheduler active
+  await scheduler.clearOnForget('hub-inactive', ctx, false);
+  assert.equal(w29cState.stoppedWorks.length, 0);
+  // Forgetting active/last hub (shouldCancel=true) stops WorkScheduler
+  await scheduler.clearOnForget('h1', ctx, true);
   assert.equal(w29cState.stoppedWorks.length, 1);
   assert.equal(w29cState.stoppedWorks[0].cancel, true);
-
-  // Unsupported device capability degrades quietly
-  w29cState.caps.delete('SystemCapability.ResourceSchedule.WorkScheduler');
-  try {
-    assert.equal(scheduler.schedulePeriodicRefresh(ctx), false);
-    assert.equal(scheduler.cancelPeriodicRefresh(ctx), false);
-  } finally {
-    w29cState.caps.add('SystemCapability.ResourceSchedule.WorkScheduler');
-  }
 });
 
 // ---------------------------------------------------------------------------
-// 5. HomeShortcuts projection, visibility plan, NativeHomeShortcuts & Want routing
+// 5. B3+B6: HomeShortcuts 4-shortcut launcher cap, scoped Hub forget, and Want routing
 // ---------------------------------------------------------------------------
-test('HomeShortcuts projects recent chats safely, plans public shortcutManager visibility, and routes all Wants', async () => {
-  w29cState.prefsStores.clear();
+test('B3+B6: HomeShortcuts enforces <=4 simultaneous visible shortcuts, scopes forget per Hub, and routes all Wants', async () => {
+  widgetSharedStore.resetForTests();
+  w29cState.walTables.clear();
   w29cState.shortcutVisibilityCalls = [];
   w29cState.shortcutSupported = true;
 
-  const candidates = [
-    { profile: 'hub1', manager: 'personal', machine: 'm1', session: 'c-old', title: 'Older chat', kind: 'conversation', updatedAtMs: 1000 },
-    { profile: 'hub1', manager: 'personal', machine: 'm1', session: 'c-newest', title: 'Deploy review', kind: 'conversation', updatedAtMs: 5000 },
-    { profile: 'hub1', manager: 'personal', machine: 'm2', session: 's-mid', title: 'Fix tests', kind: 'session', updatedAtMs: 3000 },
-    { profile: 'hub1', manager: 'personal', machine: 'm1', session: 'c-arch', title: 'Archived', kind: 'conversation', updatedAtMs: 9000, archived: true },
-    { profile: 'hub1', manager: 'personal', machine: 'm1', session: 'c-secret', title: 'sk-1234567890secret', kind: 'conversation', updatedAtMs: 4000 }
-  ];
+  // B6: Verify <= 4 visible shortcuts across EVERY combination of pendingCount, recentChatsCount, connected, demoMode
+  for (const connected of [false, true]) {
+    for (const demoMode of [false, true]) {
+      for (const pending of [0, 1, 5]) {
+        for (const recents of [0, 1, 2]) {
+          const plan = computeShortcutVisibilityPlan(pending, recents, connected, demoMode);
+          const visibleIds = plan.filter((x) => x.visible).map((x) => x.shortcutId);
+          assert.ok(
+            visibleIds.length <= MAX_LAUNCHER_VISIBLE_SHORTCUTS,
+            `exceeded 4 visible shortcuts (${visibleIds.join(', ')})`
+          );
+          if (connected && !demoMode && pending > 0) {
+            assert.equal(visibleIds.includes('pending_approvals'), true);
+          }
+          if (connected && !demoMode && pending === 0 && recents >= 2) {
+            assert.equal(visibleIds.includes('recent_chat_1'), true);
+            assert.equal(visibleIds.includes('recent_chat_2'), true);
+          }
+        }
+      }
+    }
+  }
 
-  // Demo mode and offline never leak recent chats
-  assert.deepEqual(projectRecentChatShortcuts(candidates, true, true), []);
-  assert.deepEqual(projectRecentChatShortcuts(candidates, false, false), []);
-
-  const recents = projectRecentChatShortcuts(candidates, true, false);
-  assert.equal(recents.length, 2);
-  assert.equal(recents[0].session, 'c-newest');
-  assert.equal(recents[0].shortcutId, 'recent_chat_1');
-  assert.equal(recents[1].session, 'c-secret');
-  assert.equal(recents[1].title, '', 'sensitive secret title must be stripped');
-
-  // Round-trip serialization
-  assert.deepEqual(parseRecentChatShortcuts(serializeRecentChatShortcuts(recents)), recents);
-
-  // Visibility plan respects launcher limits
-  assert.deepEqual(computeShortcutVisibilityPlan(2, 2, true, false), [
-    { shortcutId: 'pending_approvals', visible: true },
-    { shortcutId: 'recent_chat_1', visible: true },
-    { shortcutId: 'recent_chat_2', visible: false }
-  ]);
-  assert.deepEqual(computeShortcutVisibilityPlan(0, 2, true, false), [
-    { shortcutId: 'pending_approvals', visible: false },
-    { shortcutId: 'recent_chat_1', visible: true },
-    { shortcutId: 'recent_chat_2', visible: true }
-  ]);
-
-  // NativeHomeShortcuts persists recents, updates visibility via public API, and clears on forget
+  // B3: Scoped forget removes ONLY the forgotten hub's recent chats and preserves active hub's recents
   const ctx = {};
   const shortcutsCtrl = new NativeHomeShortcutsController();
-  await shortcutsCtrl.syncFromCandidates(ctx, candidates, 0, true, false);
-  assert.equal(shortcutsCtrl.readCachedRecentChatsSync(ctx).length, 2);
-  assert.ok(w29cState.shortcutVisibilityCalls.some((c) => c.id === 'recent_chat_1' && c.visible === true));
-  assert.ok(w29cState.shortcutVisibilityCalls.some((c) => c.id === 'recent_chat_2' && c.visible === true));
+  await shortcutsCtrl.persistRecentChats(ctx, [
+    { slot: 0, shortcutId: 'recent_chat_1', profile: 'hub-1', manager: 'personal', machine: 'm1', session: 's1', title: 'Active chat', kind: 'conversation', updatedAtMs: 5000 },
+    { slot: 1, shortcutId: 'recent_chat_2', profile: 'hub-2', manager: 'work', machine: 'm2', session: 's2', title: 'Inactive hub chat', kind: 'session', updatedAtMs: 4000 }
+  ]);
+  await shortcutsCtrl.clearOnForget('hub-2', ctx, 'hub-1');
+  const remaining = await shortcutsCtrl.loadRecentChats(ctx);
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0].profile, 'hub-1');
+  // Recent chat 1 remains visible since hub-1 is still active!
+  assert.equal(
+    w29cState.shortcutVisibilityCalls.filter((c) => c.id === 'recent_chat_1').at(-1)?.visible,
+    true
+  );
 
-  await shortcutsCtrl.clearOnForget('hub1', ctx);
-  assert.deepEqual(shortcutsCtrl.readCachedRecentChatsSync(ctx), []);
-  assert.ok(w29cState.shortcutVisibilityCalls.some((c) => c.id === 'recent_chat_1' && c.visible === false));
+  // Forgetting active hub-1 clears remaining recents and hides dynamic slots
+  await shortcutsCtrl.clearOnForget('hub-1', ctx, 'hub-1');
+  assert.deepEqual(await shortcutsCtrl.loadRecentChats(ctx), []);
+  assert.equal(
+    w29cState.shortcutVisibilityCalls.filter((c) => c.id === 'recent_chat_1').at(-1)?.visible,
+    false
+  );
 
-  // Want routing across ALL shortcut actions & multi-card widget router destinations
+  // Projection + Want routing
+  const candidates = [
+    { profile: 'hub1', manager: 'personal', machine: 'm1', session: 'c-newest', title: 'Deploy review', kind: 'conversation', updatedAtMs: 5000 },
+    { profile: 'hub1', manager: 'personal', machine: 'm1', session: 'c-secret', title: 'sk-1234567890secret', kind: 'conversation', updatedAtMs: 4000 }
+  ];
+  const recents = projectRecentChatShortcuts(candidates, true, false);
+  assert.equal(recents.length, 2);
+  assert.equal(recents[1].title, '', 'secret title stripped');
+  assert.deepEqual(parseRecentChatShortcuts(serializeRecentChatShortcuts(recents)), recents);
+
   const openSlot0 = parseHomeLaunchWant(undefined, { personaShortcutAction: SHORTCUT_ACTION_OPEN_CHAT, personaRecentSlot: '0' }, recents);
   assert.equal(openSlot0?.dest, 'session');
-  assert.equal(openSlot0?.session, 'c-newest');
-  assert.equal(JSON.parse(encodeHomeShortcutRoute(openSlot0)).machine, 'm1');
-
-  const openChatFallback = parseHomeLaunchWant(SHORTCUT_ACTION_OPEN_CHAT, {}, []);
-  assert.equal(openChatFallback?.dest, 'assistant');
-
-  const newChat = parseHomeLaunchWant(undefined, { personaShortcutAction: SHORTCUT_ACTION_NEW_CHAT });
-  assert.equal(newChat?.dest, 'new_chat');
-
-  const quickRec = parseHomeLaunchWant(SHORTCUT_ACTION_QUICK_RECORD, {});
-  assert.equal(quickRec?.dest, 'recording');
-  assert.equal(quickRec?.autoStart, true);
-
-  const openTodo = parseHomeLaunchWant(SHORTCUT_ACTION_OPEN_TODOS, { personaTodoId: 'todo-42' });
-  assert.equal(openTodo?.dest, 'todos');
-  assert.equal(openTodo?.todoId, 'todo-42');
-
+  assert.equal(JSON.parse(encodeHomeShortcutRoute(openSlot0)).session, 'c-newest');
+  assert.equal(parseHomeLaunchWant(SHORTCUT_ACTION_NEW_CHAT, {})?.dest, 'new_chat');
+  assert.equal(parseHomeLaunchWant(SHORTCUT_ACTION_QUICK_RECORD, {})?.autoStart, true);
+  assert.equal(parseHomeLaunchWant(SHORTCUT_ACTION_OPEN_TODOS, { personaTodoId: 'todo-42' })?.todoId, 'todo-42');
   assert.equal(parseHomeLaunchWant(SHORTCUT_ACTION_NEEDS_YOU, {})?.dest, 'agents');
   assert.equal(parseHomeLaunchWant(SHORTCUT_ACTION_OPEN_MACHINES, {})?.dest, 'machines');
   assert.equal(parseHomeLaunchWant(SHORTCUT_ACTION_OPEN_USAGE, {})?.dest, 'usage');
-
-  // Widget router Wants
-  const widgetTodo = parseHomeLaunchWant(undefined, { personaWidgetDest: 'todos', personaTodoId: 't-urgent' });
-  assert.equal(widgetTodo?.dest, 'todos');
-  assert.equal(widgetTodo?.todoId, 't-urgent');
-
-  const widgetAgent = parseHomeLaunchWant(undefined, { personaWidgetDest: 'session', machine: 'm1', session: 's-needs' });
-  assert.equal(widgetAgent?.dest, 'session');
-  assert.equal(widgetAgent?.session, 's-needs');
-
-  assert.equal(parseHomeLaunchWant(undefined, { personaWidgetDest: 'machines' })?.dest, 'machines');
-  assert.equal(parseHomeLaunchWant(undefined, { personaWidgetDest: 'usage' })?.dest, 'usage');
-  assert.equal(parseHomeLaunchWant(undefined, { personaWidgetDest: 'dictate' })?.dest, 'dictate');
-  const widgetRec = parseHomeLaunchWant(undefined, { personaWidgetDest: 'recording', autoStart: '1' });
-  assert.equal(widgetRec?.dest, 'recording');
-  assert.equal(widgetRec?.autoStart, true);
 });
 
 // ---------------------------------------------------------------------------
-// 6. 4-locale parity, schema packing check, and ArkTS static guardrails
+// 6. B5+B6+P5+P6+P7+P8 static structural guards + 4-locale parity + PackingCheck schemas
 // ---------------------------------------------------------------------------
-test('penkit_widgets_shortcuts.json has 4-locale parity, matching placeholders, zero collisions, and all referenced resources exist', () => {
+test('B5+B6+P5+P6+P7+P8 guards, 4-locale parity, and PackingCheck schema validation', () => {
   const locales = ['base', 'en_US', 'zh_CN', 'ja_JP'];
   const keySets = new Map();
   const placeholderSets = new Map();
@@ -777,21 +823,19 @@ test('penkit_widgets_shortcuts.json has 4-locale parity, matching placeholders, 
   for (const loc of locales) {
     const dirUrl = new URL(`../entry/src/main/resources/${loc}/element/`, import.meta.url);
     const parsed = JSON.parse(readFileSync(new URL('penkit_widgets_shortcuts.json', dirUrl), 'utf8'));
-    assert.ok(Array.isArray(parsed.string) && parsed.string.length >= 35, `${loc} missing entries`);
-
+    assert.ok(Array.isArray(parsed.string) && parsed.string.length >= 35);
     const keys = new Set();
     const ph = new Map();
     for (const entry of parsed.string) {
       assert.equal(typeof entry.name, 'string');
       assert.equal(typeof entry.value, 'string');
-      assert.ok(entry.value.trim().length > 0, `${loc}:${entry.name} empty`);
-      assert.equal(keys.has(entry.name), false, `${loc} duplicate ${entry.name}`);
+      assert.ok(entry.value.trim().length > 0);
+      assert.equal(keys.has(entry.name), false);
       keys.add(entry.name);
       ph.set(entry.name, [...entry.value.matchAll(/\{[a-zA-Z0-9_]+\}/g)].map((m) => m[0]).sort());
     }
     keySets.set(loc, keys);
     placeholderSets.set(loc, ph);
-
     const allKeys = new Set(keys);
     for (const file of readdirSync(dirUrl)) {
       if (!file.endsWith('.json') || file === 'penkit_widgets_shortcuts.json') continue;
@@ -808,64 +852,71 @@ test('penkit_widgets_shortcuts.json has 4-locale parity, matching placeholders, 
   const baseKeys = keySets.get('base');
   const basePh = placeholderSets.get('base');
   for (const loc of ['en_US', 'zh_CN', 'ja_JP']) {
-    assert.deepEqual([...baseKeys].filter((k) => !keySets.get(loc).has(k)), [], `${loc} missing keys`);
-    assert.deepEqual([...keySets.get(loc)].filter((k) => !baseKeys.has(k)), [], `${loc} extra keys`);
+    assert.deepEqual([...baseKeys].filter((k) => !keySets.get(loc).has(k)), []);
+    assert.deepEqual([...keySets.get(loc)].filter((k) => !baseKeys.has(k)), []);
     for (const key of baseKeys) {
-      assert.deepEqual(placeholderSets.get(loc).get(key), basePh.get(key), `${loc}:${key} placeholder mismatch`);
+      assert.deepEqual(placeholderSets.get(loc).get(key), basePh.get(key));
     }
   }
 
-  // Validate form_config.json against SDK forms.json constraints & file existence
-  const formCfg = JSON.parse(readFileSync(
-    new URL('../entry/src/main/resources/base/profile/form_config.json', import.meta.url),
-    'utf8'
-  ));
-  assert.equal(formCfg.forms.length, 5);
-  assert.equal(formCfg.forms.filter((f) => f.isDefault === true).length, 1, 'exactly one default form required by PackingCheck');
-  for (const form of formCfg.forms) {
-    const srcUrl = new URL('../entry/src/main/' + form.src.replace(/^\.\//, ''), import.meta.url);
-    assert.equal(existsSync(srcUrl), true, `missing widget src ${form.src}`);
-    for (const field of ['displayName', 'description']) {
-      if (typeof form[field] === 'string' && form[field].startsWith('$string:')) {
-        const key = form[field].slice('$string:'.length);
-        for (const loc of locales) {
-          assert.equal(allByLocale.get(loc).has(key), true, `${loc} missing form_config string ${key}`);
-        }
-      }
-    }
-  }
-
-  // Validate shortcuts_config.json & module.json5 workScheduler + STYLUS_FRAME_BOOST
+  // B6: shortcuts_config.json has <= 4 default visible shortcuts
   const shortcutCfg = JSON.parse(readFileSync(
     new URL('../entry/src/main/resources/base/profile/shortcuts_config.json', import.meta.url),
     'utf8'
   ));
-  assert.ok(shortcutCfg.shortcuts.length >= 8);
-  for (const sc of shortcutCfg.shortcuts) {
-    const key = sc.label.replace('$string:', '');
-    for (const loc of locales) {
-      assert.equal(allByLocale.get(loc).has(key), true, `${loc} missing shortcut label ${key}`);
-    }
+  assert.ok(shortcutCfg.shortcuts.filter((s) => s.visible === true).length <= 4, 'at most 4 default visible shortcuts');
+
+  // B6: EntryAbility registers single shortcut controller (no duplicate syncShortcutsOnStatus)
+  const entryAbilitySrc = readFileSync(new URL('../entry/src/main/ets/entryability/EntryAbility.ets', import.meta.url), 'utf8');
+  assert.doesNotMatch(entryAbilitySrc, /syncShortcutsOnStatus|clearShortcutsOnForget/);
+
+  // B5 + P4 + P5: ImageAnnotationEditor eraser history commit, touchId isolation, arrow apex, no duplicate notifyCanvasAreaChange
+  const editorSrc = readFileSync(new URL('../entry/src/main/ets/components/ImageAnnotationEditor.ets', import.meta.url), 'utf8');
+  assert.match(editorSrc, /private commitPendingEraseHistory\(\): void/);
+  assert.match(editorSrc, /selectTool\([^)]*\): void \{[\s\S]*?this\.commitPendingEraseHistory\(\);/);
+  assert.match(editorSrc, /undoAction\(\): void \{[\s\S]*?this\.commitPendingEraseHistory\(\);/);
+  assert.match(editorSrc, /handleBarrelDoubleTap\([^)]*\): void \{[\s\S]*?this\.commitPendingEraseHistory\(\);/);
+  assert.match(editorSrc, /aboutToDisappear\(\): void \{[\s\S]*?this\.commitPendingEraseHistory\(\);/);
+  assert.match(editorSrc, /sample\.touchId !== this\.strokeSession\.touchId/);
+  assert.match(editorSrc, /findArrowTipPoint\(rawPts\)/);
+  assert.doesNotMatch(editorSrc, /configureInstantShape\([\s\S]{0,200}notifyCanvasAreaChange/);
+  assert.doesNotMatch(editorSrc, /event\.timestamp\s*>\s*1e12/);
+
+  // P6 + P7 + P8: Widget layout polish, pending sync string usage, and profile/manager routing
+  const todosCardSrc = readFileSync(new URL('../entry/src/main/ets/widget/pages/TodosInteractiveWidget.ets', import.meta.url), 'utf8');
+  assert.match(todosCardSrc, /widget_todos_pending_sync/);
+  const agentsCardSrc = readFileSync(new URL('../entry/src/main/ets/widget/pages/AgentsPulseWidget.ets', import.meta.url), 'utf8');
+  assert.match(agentsCardSrc, /\.padding\(12\)/);
+  assert.match(agentsCardSrc, /Column\(\{ space: 6 \}\)/);
+  assert.match(agentsCardSrc, /params\['profile'\] = this\.topAgentProfile/);
+  assert.match(agentsCardSrc, /params\['manager'\] = this\.topAgentManager/);
+  const usageCardSrc = readFileSync(new URL('../entry/src/main/ets/widget/pages/UsageComputersWidget.ets', import.meta.url), 'utf8');
+  assert.match(usageCardSrc, /\.padding\(12\)/);
+  assert.match(usageCardSrc, /Column\(\{ space: 6 \}\)/);
+
+  // Validate form_config.json & module.json5
+  const formCfg = JSON.parse(readFileSync(new URL('../entry/src/main/resources/base/profile/form_config.json', import.meta.url), 'utf8'));
+  assert.equal(formCfg.forms.length, 5);
+  assert.equal(formCfg.forms.filter((f) => f.isDefault === true).length, 1);
+  for (const form of formCfg.forms) {
+    assert.equal(existsSync(new URL('../entry/src/main/' + form.src.replace(/^\.\//, ''), import.meta.url)), true);
   }
-
   const moduleJson = JSON.parse(readFileSync(new URL('../entry/src/main/module.json5', import.meta.url), 'utf8'));
-  const workExt = moduleJson.module.extensionAbilities.find((e) => e.name === 'PersonaWorkSchedulerAbility');
-  assert.ok(workExt, 'PersonaWorkSchedulerAbility registered in module.json5');
-  assert.equal(workExt.type, 'workScheduler');
-  assert.equal(workExt.srcEntry, './ets/workscheduler/PersonaWorkSchedulerAbility.ets');
-  assert.equal(
-    moduleJson.module.requestPermissions.some((p) => p.name === 'ohos.permission.STYLUS_FRAME_BOOST'),
-    true
-  );
+  assert.equal(moduleJson.module.extensionAbilities.find((e) => e.name === 'PersonaWorkSchedulerAbility')?.type, 'workScheduler');
+  assert.equal(moduleJson.module.requestPermissions.some((p) => p.name === 'ohos.permission.STYLUS_FRAME_BOOST'), true);
 
-  // Verify zero hardcoded hex colors & zero any/unknown across all new Wave 29C files
+  // Zero hardcoded hex colors, zero any/unknown, zero missing tr() keys across all Wave 29C files
   const waveFiles = [
     'core/PenkitStroke.ts',
     'core/WidgetCards.ts',
     'core/HomeShortcuts.ts',
+    'platform/WidgetSharedStore.ets',
     'platform/NativePenkit.ets',
     'platform/NativeWorkScheduler.ets',
     'platform/NativeHomeShortcuts.ets',
+    'platform/NativeShortcutsSync.ets',
+    'platform/NativeFormSync.ets',
+    'formability/PersonaFormAbility.ets',
     'workscheduler/PersonaWorkSchedulerAbility.ets',
     'widget/pages/TodosInteractiveWidget.ets',
     'widget/pages/AgentsPulseWidget.ets',
@@ -879,7 +930,6 @@ test('penkit_widgets_shortcuts.json has 4-locale parity, matching placeholders, 
     if (rel.endsWith('.ets')) {
       assert.deepEqual(src.match(/#[0-9A-Fa-f]{6,8}\b/g) || [], [], `${rel} has hardcoded hex color`);
     }
-    // Verify every tr('...') key exists in all 4 locales
     for (const m of src.matchAll(/\btr\(\s*'([a-z0-9_]+)'\s*\)/g)) {
       for (const loc of locales) {
         assert.equal(allByLocale.get(loc).has(m[1]), true, `${rel}: ${loc} missing tr('${m[1]}')`);

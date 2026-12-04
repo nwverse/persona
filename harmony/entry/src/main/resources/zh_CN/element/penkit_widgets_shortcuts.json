@@ -62,7 +62,7 @@
     },
     {
       "name": "widget_todos_pending_sync",
-      "value": "{count} 项待同步"
+      "value": "同步中"
     },
     {
       "name": "widget_todos_toggle_a11y",

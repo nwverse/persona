@@ -1,5 +1,4 @@
 import { common, shortcutManager } from '@kit.AbilityKit';
-import { preferences } from '@kit.ArkData';
 import type { ClientModel } from '../models/ClientModel';
 import { Wire } from '../models/Wire';
 import {
@@ -12,6 +11,8 @@ import type {
   RecentChatCandidate,
   RecentChatShortcutItem
 } from '../core/HomeShortcuts';
+import { widgetSharedStore } from './WidgetSharedStore';
+import type { WidgetStoreMutation } from './WidgetSharedStore';
 
 export const HOME_SHORTCUTS_PREFS_NAME: string = 'persona_shortcuts_store';
 export const HOME_SHORTCUTS_RECENTS_KEY: string = 'recent_chats';
@@ -24,14 +25,16 @@ function parseRowTimestampMs(raw: Record<string, Object>): number {
 }
 
 /**
- * Guarded wrapper around HarmonyOS API 26 public `shortcutManager` (`@kit.AbilityKit`).
+ * Single authoritative guarded wrapper around HarmonyOS API 26 public `shortcutManager` (`@kit.AbilityKit`).
  * Uses ONLY public third-party APIs (`isShortcutSupported`, `getAllShortcutInfoForSelf`,
- * `setShortcutVisibleForSelf`) paired with persisted recent-chat slot metadata so launcher
- * shortcuts route cleanly into active recent chats without calling any system-only API.
+ * `setShortcutVisibleForSelf`), keeps <= 4 shortcuts simultaneously visible, and persists
+ * recent-chat slot metadata in multi-process-safe SQLite WAL (`widgetSharedStore`).
  */
 export class NativeHomeShortcutsController {
   private visibilityCache: Map<string, boolean> = new Map();
   private lastRecentsSerialized: string = '';
+  private cachedRecents: RecentChatShortcutItem[] = [];
+  private lastPendingCount: number = 0;
 
   isSupported(): boolean {
     try {
@@ -62,24 +65,51 @@ export class NativeHomeShortcutsController {
     } catch (_) {}
   }
 
-  readCachedRecentChatsSync(context: common.Context): RecentChatShortcutItem[] {
-    try {
-      const store = preferences.getPreferencesSync(context, { name: HOME_SHORTCUTS_PREFS_NAME });
-      const raw = store.getSync(HOME_SHORTCUTS_RECENTS_KEY, '') as string;
-      return parseRecentChatShortcuts(raw);
-    } catch (_) {
-      return [];
+  private async applyVisibilityPlan(
+    pendingCount: number,
+    recentChatsCount: number,
+    connected: boolean,
+    demoMode: boolean
+  ): Promise<void> {
+    const plan = computeShortcutVisibilityPlan(pendingCount, recentChatsCount, connected, demoMode);
+    for (let i = 0; i < plan.length; i++) {
+      await this.setShortcutVisible(plan[i].shortcutId, plan[i].visible);
     }
+  }
+
+  async loadRecentChats(context: common.Context): Promise<RecentChatShortcutItem[]> {
+    try {
+      const raw = await widgetSharedStore.get(context, HOME_SHORTCUTS_RECENTS_KEY, HOME_SHORTCUTS_PREFS_NAME);
+      const parsed = parseRecentChatShortcuts(raw);
+      this.cachedRecents = parsed;
+      this.lastRecentsSerialized = serializeRecentChatShortcuts(parsed);
+      return parsed;
+    } catch (_) {
+      return this.cachedRecents.slice();
+    }
+  }
+
+  readCachedRecentChatsSync(context: common.Context): RecentChatShortcutItem[] {
+    if (this.cachedRecents.length > 0) {
+      return this.cachedRecents.slice();
+    }
+    const raw = widgetSharedStore.readSyncMirror(context, HOME_SHORTCUTS_RECENTS_KEY, HOME_SHORTCUTS_PREFS_NAME);
+    const parsed = parseRecentChatShortcuts(raw);
+    if (parsed.length > 0) {
+      this.cachedRecents = parsed;
+    }
+    return parsed;
   }
 
   async persistRecentChats(context: common.Context, items: readonly RecentChatShortcutItem[]): Promise<void> {
     const serialized = serializeRecentChatShortcuts(items);
+    this.cachedRecents = items.slice();
     if (serialized === this.lastRecentsSerialized) return;
     this.lastRecentsSerialized = serialized;
     try {
-      const store = await preferences.getPreferences(context, HOME_SHORTCUTS_PREFS_NAME);
-      await store.put(HOME_SHORTCUTS_RECENTS_KEY, serialized);
-      await store.flush();
+      const writes: Record<string, string> = {};
+      writes[HOME_SHORTCUTS_RECENTS_KEY] = serialized;
+      await widgetSharedStore.putMany(context, writes, HOME_SHORTCUTS_PREFS_NAME);
     } catch (_) {}
   }
 
@@ -90,32 +120,63 @@ export class NativeHomeShortcutsController {
     connected: boolean,
     demoMode: boolean
   ): Promise<RecentChatShortcutItem[]> {
+    this.lastPendingCount = Number.isFinite(pendingCount) ? Math.max(0, Math.floor(pendingCount)) : 0;
     const projected = projectRecentChatShortcuts(candidates, connected, demoMode);
     await this.persistRecentChats(context, projected);
-    const plan = computeShortcutVisibilityPlan(pendingCount, projected.length, connected, demoMode);
-    for (let i = 0; i < plan.length; i++) {
-      await this.setShortcutVisible(plan[i].shortcutId, plan[i].visible);
-    }
+    await this.applyVisibilityPlan(this.lastPendingCount, projected.length, connected, demoMode);
     return projected;
   }
 
-  async clearOnForget(_hubId: string, context: common.Context): Promise<void> {
-    this.visibilityCache.clear();
-    this.lastRecentsSerialized = '';
-    try {
-      const store = await preferences.getPreferences(context, HOME_SHORTCUTS_PREFS_NAME);
-      await store.put(HOME_SHORTCUTS_RECENTS_KEY, '[]');
-      await store.flush();
-    } catch (_) {}
-    const hiddenPlan = computeShortcutVisibilityPlan(0, 0, false, false);
-    for (let i = 0; i < hiddenPlan.length; i++) {
-      await this.setShortcutVisible(hiddenPlan[i].shortcutId, false);
+  async setPendingApprovalsCount(
+    pendingCount: number,
+    connected: boolean,
+    demoMode: boolean
+  ): Promise<void> {
+    this.lastPendingCount = Number.isFinite(pendingCount) ? Math.max(0, Math.floor(pendingCount)) : 0;
+    await this.applyVisibilityPlan(this.lastPendingCount, this.cachedRecents.length, connected, demoMode);
+  }
+
+  /**
+   * Scoped cleanup on Hub forget: removes ONLY recent-chat entries belonging to `hubId`.
+   * Hides dynamic shortcuts ONLY when `recent_chats` becomes empty or the active Hub was forgotten.
+   */
+  async clearOnForget(
+    hubId: string,
+    context: common.Context,
+    activeHubId: string = ''
+  ): Promise<void> {
+    const remaining = await widgetSharedStore.update<RecentChatShortcutItem[]>(
+      context,
+      [HOME_SHORTCUTS_RECENTS_KEY],
+      (current: Record<string, string>): WidgetStoreMutation<RecentChatShortcutItem[]> => {
+        const existing = parseRecentChatShortcuts(current[HOME_SHORTCUTS_RECENTS_KEY] || '');
+        const kept = hubId
+          ? existing.filter((item: RecentChatShortcutItem) => item.profile !== hubId)
+          : [];
+        const writes: Record<string, string> = {};
+        writes[HOME_SHORTCUTS_RECENTS_KEY] = serializeRecentChatShortcuts(kept);
+        return { writes: writes, result: kept };
+      },
+      HOME_SHORTCUTS_PREFS_NAME
+    );
+
+    this.cachedRecents = remaining;
+    this.lastRecentsSerialized = serializeRecentChatShortcuts(remaining);
+    const forgotActive = !hubId || !activeHubId || activeHubId === hubId;
+    if (remaining.length === 0 || forgotActive) {
+      this.visibilityCache.clear();
+      this.lastPendingCount = 0;
+      await this.applyVisibilityPlan(0, 0, false, false);
+    } else {
+      await this.applyVisibilityPlan(this.lastPendingCount, remaining.length, true, false);
     }
   }
 
   resetCache(): void {
     this.visibilityCache.clear();
     this.lastRecentsSerialized = '';
+    this.cachedRecents = [];
+    this.lastPendingCount = 0;
   }
 }
 
@@ -160,7 +221,10 @@ export function buildRecentChatCandidatesFromModel(model: ClientModel): RecentCh
 
 export function syncHomeShortcutsFromModel(model: ClientModel, context: common.Context): void {
   const candidates = buildRecentChatCandidatesFromModel(model);
-  const pendingCount = model.pendingDecisions.length;
+  const badgeCount = typeof model.phoneAgentBadge === 'function'
+    ? model.phoneAgentBadge((): boolean => false)
+    : 0;
+  const pendingCount = Math.max(badgeCount, model.pendingDecisions.length);
   nativeHomeShortcuts.syncFromCandidates(
     context,
     candidates,
@@ -174,6 +238,10 @@ export function readCachedRecentChatShortcutsSync(context: common.Context): Rece
   return nativeHomeShortcuts.readCachedRecentChatsSync(context);
 }
 
-export function clearHomeShortcutsOnForget(hubId: string, context: common.Context): Promise<void> {
-  return nativeHomeShortcuts.clearOnForget(hubId, context);
+export function clearHomeShortcutsOnForget(
+  hubId: string,
+  context: common.Context,
+  activeHubId: string = ''
+): Promise<void> {
+  return nativeHomeShortcuts.clearOnForget(hubId, context, activeHubId);
 }

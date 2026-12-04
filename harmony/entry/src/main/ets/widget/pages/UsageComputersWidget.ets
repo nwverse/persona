@@ -39,7 +39,7 @@ struct UsageComputersWidget {
   }
 
   build() {
-    Column({ space: 8 }) {
+    Column({ space: 6 }) {
       Row({ space: 8 }) {
         Row({ space: 6 }) {
           SymbolGlyph($r('sys.symbol.computer'))
@@ -137,7 +137,7 @@ struct UsageComputersWidget {
     }
     .width('100%')
     .height('100%')
-    .padding(14)
+    .padding(12)
     .backgroundColor($r('app.color.persona_surface'))
     .borderRadius(20)
     .border({ width: 0.5, color: $r('app.color.persona_hairline_glass'), radius: 20 })

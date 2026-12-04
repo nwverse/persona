@@ -12,6 +12,8 @@ struct AgentsPulseWidget {
   @LocalStorageProp('topAgentState') topAgentState: string = '';
   @LocalStorageProp('topAgentMachine') topAgentMachine: string = '';
   @LocalStorageProp('topAgentSession') topAgentSession: string = '';
+  @LocalStorageProp('topAgentProfile') topAgentProfile: string = '';
+  @LocalStorageProp('topAgentManager') topAgentManager: string = '';
   @LocalStorageProp('demoMode') demoMode: boolean = false;
 
   private openAgents(): void {
@@ -26,14 +28,16 @@ struct AgentsPulseWidget {
 
   private openTopAgent(): void {
     if (this.topAgentMachine && this.topAgentSession) {
+      const params: Record<string, Object> = {};
+      params['personaWidgetDest'] = 'session';
+      params['machine'] = this.topAgentMachine;
+      params['session'] = this.topAgentSession;
+      if (this.topAgentProfile) params['profile'] = this.topAgentProfile;
+      if (this.topAgentManager) params['manager'] = this.topAgentManager;
       postCardAction(this, {
         action: 'router',
         abilityName: 'EntryAbility',
-        params: {
-          personaWidgetDest: 'session',
-          machine: this.topAgentMachine,
-          session: this.topAgentSession
-        }
+        params: params
       });
       return;
     }
@@ -75,7 +79,7 @@ struct AgentsPulseWidget {
   }
 
   build() {
-    Column({ space: 8 }) {
+    Column({ space: 6 }) {
       Row({ space: 8 }) {
         Row({ space: 6 }) {
           Circle()
@@ -172,7 +176,7 @@ struct AgentsPulseWidget {
     }
     .width('100%')
     .height('100%')
-    .padding(14)
+    .padding(12)
     .backgroundColor($r('app.color.persona_surface'))
     .borderRadius(20)
     .border({ width: 0.5, color: $r('app.color.persona_hairline_glass'), radius: 20 })

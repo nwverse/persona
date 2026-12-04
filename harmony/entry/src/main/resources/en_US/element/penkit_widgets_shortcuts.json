@@ -62,7 +62,7 @@
     },
     {
       "name": "widget_todos_pending_sync",
-      "value": "{count} syncing"
+      "value": "syncing"
     },
     {
       "name": "widget_todos_toggle_a11y",
