@@ -3,6 +3,7 @@ package extension
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -96,6 +97,15 @@ func TestNotificationCategoriesPointAccepted(t *testing.T) {
 	}
 	if items[1].Priority != "" {
 		t.Errorf("omitted priority must decode as the empty value, got %q", items[1].Priority)
+	}
+	// The generic contributions list and the contribution PUT resolve ids through Manifest.Items, so the point shows
+	// up as notification_categories/<id> with the existing switch (can_disable true for installed, non-read-only
+	// packages) without any extmgr-specific wiring.
+	if got := m.Items("notification_categories"); !slices.Equal(got, []string{"reminders", "digest"}) {
+		t.Errorf("Items(notification_categories) = %v, want [reminders digest]", got)
+	}
+	if key := ContributionKey("notification_categories", items[0].ID.String()); key != "notification_categories/reminders" {
+		t.Errorf("ContributionKey = %q", key)
 	}
 	if got := NotificationCategoryPriority(items[1]); got != wire.NotificationPriorityP1 {
 		t.Errorf("default priority = %q, want P1", got)
