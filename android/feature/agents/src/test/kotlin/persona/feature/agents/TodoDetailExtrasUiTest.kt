@@ -175,9 +175,10 @@ class TodoDetailExtrasUiTest {
         // Tapping a ready thumbnail opens full-screen ImageViewer; closing returns to detail.
         rule.onNodeWithTag("todo-image-thumb-img-1").performClick()
         rule.waitForIdle()
-        // The full-screen viewer's pager indicator is composed after the image dialog opens; under a loaded
-        // module run wait for the effect instead of asserting immediately (issue #22164).
-        rule.waitUntil(5_000) {
+        // The full-screen viewer's pager indicator is composed after the image dialog opens; under the loaded
+        // lint0 module run (1100+ Robolectric tests in one JVM, ~25 min) the first frame can be starved well past
+        // the isolated-run budget, so use the repository's heavy-module wait bound (issue #22164 follow-up to #22171).
+        rule.waitUntil(20_000) {
             runCatching { rule.onNodeWithText("1 / 2").assertIsDisplayed() }.isSuccess
         }
         rule.onNodeWithText("1 / 2").assertIsDisplayed()
