@@ -58,7 +58,7 @@ func init() {
 			// one of the generated closed enum's values; P3, an empty string and null fail the manifest even though
 			// the schema enum says so.
 			if _, hasPriority := present["priority"]; hasPriority && !item.Priority.Valid() {
-				return id, fmt.Errorf("notification_categories %s: priority %q is one of %s", id, item.Priority,
+				return id, fmt.Errorf("notification_categories %s: priority %q must be one of %s", id, item.Priority,
 					strings.Join([]string{string(wire.NotificationPriorityP0), string(wire.NotificationPriorityP1), string(wire.NotificationPriorityP2)}, ", "))
 			}
 			return id, nil

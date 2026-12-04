@@ -150,6 +150,33 @@ func TestNotificationCategoriesPointRejected(t *testing.T) {
 	}
 }
 
+// An invalid present priority is an error: the message must tell the author the value is outside the allowed enum
+// ("must be one of"), not contradictorily say the rejected value "is one of" P0/P1/P2 (post-merge Round 3 minor).
+func TestNotificationCategoriesPriorityErrorWording(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"out of enum", `{"id": "bad-prio", "title": "Bad priority", "priority": "P3"}`,
+			`notification_categories bad-prio: priority "P3" must be one of P0, P1, P2`},
+		{"explicit empty", `{"id": "empty-prio", "title": "Empty priority", "priority": ""}`,
+			`notification_categories empty-prio: priority "" must be one of P0, P1, P2`},
+		{"explicit null", `{"id": "null-prio", "title": "Null priority", "priority": null}`,
+			`notification_categories null-prio: priority "" must be one of P0, P1, P2`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := notificationCategoryCheck(t, tc.raw)
+			if err == nil {
+				t.Fatal("Item validator accepted an invalid present priority")
+			}
+			if err.Error() != tc.want {
+				t.Fatalf("error = %q, want exact %q", err.Error(), tc.want)
+			}
+		})
+	}
+}
+
 // The manifest-level admission requires the notify scope (or hub_api); the exact preview refusal names the scope.
 func TestNotificationCategoriesScopeRequired(t *testing.T) {
 	cat := `{"id": "reminders", "title": "Reminders", "priority": "P2"}`
@@ -374,8 +401,8 @@ func TestNotificationCategoriesExplicitInvalidPriorityParse(t *testing.T) {
 			if err == nil {
 				t.Fatalf("Parse accepted explicit priority %s; want refusal", tc.priorityJSON)
 			}
-			if !strings.Contains(err.Error(), "priority") || !strings.Contains(err.Error(), "P0, P1, P2") {
-				t.Fatalf("Parse error %q must name the invalid priority and the allowed values", err.Error())
+			if !strings.Contains(err.Error(), "priority") || !strings.Contains(err.Error(), "must be one of") || !strings.Contains(err.Error(), "P0, P1, P2") {
+				t.Fatalf("Parse error %q must name the invalid priority with the correct 'must be one of' wording and the allowed values", err.Error())
 			}
 		})
 	}
