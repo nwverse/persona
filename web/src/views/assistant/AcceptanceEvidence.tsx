@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { formatDate, t } from "../../i18n";
-import { credentialOwner, enc, errorText, fileThumbURL } from "../../lib/api";
+import { credentialOwner, enc, errorText, fileDownloadURL } from "../../lib/api";
 import { fileName, isWindowsDrivePath } from "../../lib/files";
 import { MANAGER_HEADER } from "../../lib/manager-choice";
 import { apiOp } from "../../lib/ops";
@@ -115,5 +115,5 @@ export function AcceptanceEvidence({ todo, entry }: { todo: Todo; entry: Checkli
 /** Keep the preview action and its single caption when a thumbnail is unavailable. */
 function EvidenceThumbnail({ mid, path, label }: { mid: string; path: string; label: string }) {
   const [failed, setFailed] = useState(false);
-  return failed ? <Icon name="image" size={16} className="text-ink-3" /> : <img src={fileThumbURL(mid, path)} alt={label} loading="lazy" onError={() => setFailed(true)} className="h-24 max-w-full rounded-control object-contain" />;
+  return failed ? <Icon name="image" size={16} className="text-ink-3" /> : <img src={fileDownloadURL(mid, path, undefined, { inline: true })} alt={label} loading="eager" onError={() => setFailed(true)} className="h-auto w-auto max-h-24 max-w-full rounded-control object-contain" />;
 }

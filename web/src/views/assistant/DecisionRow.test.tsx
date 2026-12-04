@@ -18,7 +18,7 @@ import type { Todo, TodoAsk } from "../../lib/todos";
 import { DecisionRow } from "./DecisionRow";
 import { AssistantActionBar } from "./Tasks";
 import * as atoms from "../../ui/atoms";
-import { machineID, sessionID } from "../../lib/ids-wire";
+import { conversationID, machineID, sessionID } from "../../lib/ids-wire";
 
 // where a click went as a page (set to Full page, #5096); the side panel says where it went otherwise (getPanel)
 const opened = () => location.pathname + location.search;
@@ -116,6 +116,7 @@ async function mount() {
 }
 
 beforeEach(() => {
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
   setRoute(conversation, null);
   ask = decision;
   posts = [];
@@ -840,12 +841,95 @@ describe("a decision in the Needs you tray", () => {
     expect(row().querySelector("[data-decision-link]")).toBeNull();
   });
 
-  it("shows an expand/collapse toggle when question, background, or option text overflows and removes clamping when expanded", async () => {
-    const longQuestion = "Line 1: " + "a".repeat(160) + "\n\nLine 2: " + "b".repeat(160);
+  it("renders local image references as original-resolution previews and opens the original without answering", async () => {
+    ask = { ...decision, question: "Review /evidence/release.png（then choose an option）." };
+    await mount();
+    const image = row().querySelector<HTMLImageElement>("[data-decision-question] img")!;
+    expect(image).not.toBeNull();
+    expect(image.getAttribute("loading")).toBe("eager");
+    const url = new URL(image.src);
+    expect(url.pathname).toBe("/api/v1/machines/demo/file/download");
+    expect(url.searchParams.get("path")).toBe("/evidence/release.png");
+    expect(url.searchParams.get("inline")).toBe("1");
+    expect(row().textContent).not.toContain("/evidence/");
+    expect(row().textContent).toContain("release.png");
+    await act(async () => image.closest("button")!.click());
+    await vi.waitFor(() => expect(document.querySelector("[data-viewer-backdrop] img")).not.toBeNull());
+    expect((document.querySelector("[data-viewer-backdrop] img") as HTMLImageElement).src).toBe(image.src);
+    expect(posts).toHaveLength(0);
+  });
+
+  it("turns attached-image comment sources into a clear preview and readable quotation", async () => {
+    const message = "[Image attached: /evidence/source.png]\n> Comment 1\n> Selected text:\n> > Keep x > 2.\n\nPlease check the caption.";
+    ask = { ...decision, from: { conversation: conversationID("main-chat"), at, message }, background: `From the main conversation: “${message}”` };
+    await mount();
+    const background = row().querySelector("[data-decision-background]")!;
+    expect(background.textContent).toContain("Keep x > 2.");
+    expect(background.textContent).toContain("Please check the caption.");
+    expect(background.textContent).not.toMatch(/Image attached|Comment 1|Selected text|\/evidence\//);
+    expect(background.querySelector("img")).not.toBeNull();
+    expect(posts).toHaveLength(0);
+  });
+
+  it("does not fetch a source image from the executor when the source computer is unknown", async () => {
+    const message = "[Image attached: /evidence/source.png]";
+    ask = { ...decision, from: { conversation: conversationID("unknown-source"), at, message }, background: message };
+    await mount();
+    expect(row().querySelector("[data-decision-background] img")).toBeNull();
+    expect(posts).toHaveLength(0);
+  });
+
+  it("allows a failed image to retry without answering the decision", async () => {
+    ask = { ...decision, question: "Review /evidence/release.png." };
+    await mount();
+    const question = row().querySelector("[data-decision-question]")!;
+    await act(async () => question.querySelector("img")!.dispatchEvent(new Event("error")));
+    const retry = question.querySelector("button")!;
+    expect(retry.textContent).toContain(t("ui-replyimages.retry"));
+    await act(async () => retry.click());
+    expect(question.querySelector("img")!.src).toContain("retry=1");
+    expect(posts).toHaveLength(0);
+  });
+
+  it("preserves dollar replacement sequences in quoted source words", async () => {
+    const message = "> Comment 1 > Selected text: > > Keep $& and $` as written.";
+    ask = { ...decision, from: { at, message }, background: `Source: “${message}”` };
+    await mount();
+    expect(row().querySelector("[data-decision-background]")!.textContent).toBe("Source: “Keep $& and $` as written.”");
+  });
+
+  it("renders serialized provenance as readable text while preserving ordinary explanation and comparison signs", async () => {
+    const source = "> Comment 1 > Selected text: > > Keep x > 2 and confirm the result.";
+    const question = "Explain why Comment 1 and Selected text: are literal examples here.";
+    ask = { ...decision, question, from: { conversation: conversationID(conversation), at, message: source }, background: `From the main conversation: “${source}” · Now: awaiting review` };
+    await mount();
+    expect(row().querySelector("[data-decision-background]")!.textContent).toBe("From the main conversation: “Keep x > 2 and confirm the result.” · Now: awaiting review");
+    expect(row().querySelector("[data-decision-question]")!.textContent).toBe(question);
+    expect(optionButtons().map((b) => b.textContent)).toEqual(decision.options!.map((o) => o.label));
+    expect(posts).toHaveLength(0);
+  });
+
+  it("keeps ordinary multiline explanations and provenance directly readable without an expand step", async () => {
+    const question = "Should we proceed?\n\n" + "Review the screenshot and retain the existing actions. ".repeat(8);
+    ask = { ...decision, question, background: "From the main conversation · " + "The owner requested a clearer card. ".repeat(7) };
+    await mount();
+    const detail = row().querySelector<HTMLElement>("[data-decision-question]")!;
+    const background = row().querySelector<HTMLElement>("[data-decision-background]")!;
+    expect(detail.textContent).toBe(question);
+    expect(background.textContent).toBe(ask.background);
+    expect(detail.className).not.toMatch(/line-clamp/);
+    expect(background.className).not.toMatch(/line-clamp/);
+    expect(row().querySelector("[data-decision-expand]")).toBeNull();
+    expect(optionButtons().map((b) => b.textContent)).toEqual(decision.options!.map((o) => o.label));
+    expect(posts).toHaveLength(0);
+  });
+
+  it("allows exceptionally long explanations to expand and collapse without submitting a decision", async () => {
+    const longQuestion = "Detailed release context. ".repeat(150);
     ask = {
       ...decision,
       question: longQuestion,
-      background: "Long background ".repeat(20),
+      background: "Long background ".repeat(150),
       options: [
         { label: "Ship now", leads_to: "Detailed consequence ".repeat(20) },
         { label: "Hold", leads_to: "Waits for another review cycle." },
@@ -874,20 +958,20 @@ describe("a decision in the Needs you tray", () => {
       expect(toggle).not.toBeNull();
       expect(toggle.getAttribute("aria-expanded")).toBe("false");
       expect(toggle.textContent).toBe(t("assistant-decisionrow.show_more"));
-      expect(questionEl.className).toContain("line-clamp-5");
-      expect(bgEl.className).toContain("line-clamp-2");
+      expect(questionEl.className).toContain("line-clamp-[30]");
+      expect(bgEl.className).toContain("line-clamp-[30]");
       expect(leadsEl.className).toContain("line-clamp-2");
 
       act(() => toggle.click());
       expect(toggle.getAttribute("aria-expanded")).toBe("true");
       expect(toggle.textContent).toBe(t("assistant-decisionrow.show_less"));
-      expect(questionEl.className).not.toContain("line-clamp-5");
-      expect(bgEl.className).not.toContain("line-clamp-2");
+      expect(questionEl.className).not.toMatch(/line-clamp/);
+      expect(bgEl.className).not.toMatch(/line-clamp/);
       expect(leadsEl.className).not.toContain("line-clamp-2");
 
       act(() => toggle.click());
       expect(toggle.getAttribute("aria-expanded")).toBe("false");
-      expect(questionEl.className).toContain("line-clamp-5");
+      expect(questionEl.className).toContain("line-clamp-[30]");
       expect(posts).toHaveLength(0);
     } finally {
       if (origScrollHeight) Object.defineProperty(HTMLElement.prototype, "scrollHeight", origScrollHeight);

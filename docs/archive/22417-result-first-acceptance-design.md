@@ -3,7 +3,7 @@
 Refs #22417.
 
 Audience: everyday users deciding whether completed work meets their request.
-This is a design and investigation checkpoint, with no functional changes.
+This tracks the wider design investigation and the owner-selected decision-card implementation. The acceptance-layout candidates remain proposals.
 
 ## Proposed hierarchy
 
@@ -23,7 +23,7 @@ Bulk approval must first list the exact affected tasks for confirmation. Waiting
 
 The initial generated A/B directions were rejected and withdrawn because they replaced the incumbent visual identity. The current prototypes reuse real serving component output and CSS. Review images and source measurements are delivered privately, not committed to this public repository. Screenshot content comes from the requested real task; simulated re-review states are labeled rather than presented as live facts.
 
-The separate bulk-confirmation preview names the selected task and never submits an approval. Fullscreen and disclosures use local-only preview behavior; business actions are stubs. This checkpoint has no application code change or deployment. Current visual scope is the incumbent dark theme; light-mode and production before/after comparison remain deferred.
+The separate bulk-confirmation preview names the selected task and never submits an approval. Fullscreen and disclosures use local-only preview behavior; business actions are stubs. Those prototype-only captures did not include application changes or deployment. The selected decision-card implementation is described below; production before/after verification remains a deployment checkpoint.
 
 ## Attachment investigation
 
@@ -31,7 +31,7 @@ Investigate how task-bound registered artifacts interact with final-turn fallbac
 
 ## Stop conditions and later work
 
-Keep this PR Draft. Stop after delivering prototype images, reference sources and trade-offs for explicit owner selection. Only after selection: implement the approved direction, fix attachment scope, run focused tests and demonstrate removal of each fix makes its test fail. The designated deployment Agent owns deployment. Serving before/after screenshots and main-conversation acceptance are required before Ready. No merge or deployment is authorized in this checkpoint.
+Keep this PR Draft. Acceptance-layout changes still require explicit owner selection. For the selected decision-card direction, implement only the approved corrections, run focused tests and demonstrate removal of each fix makes its test fail. The designated deployment Agent owns deployment. Serving before/after screenshots and main-conversation acceptance are required before Ready. No merge or deployment is authorized in this checkpoint.
 
 ## Delivery-change refusal and supervisor re-review
 
@@ -98,4 +98,16 @@ The original incident screenshot was permanently removed by temporary-file clean
 
 The synthetic-only decision mockups are withdrawn as current visual evidence. The latest checkpoint uses one real decision from the serving main conversation and the same decision round, question, provenance and options in a complete local Persona frontend. Temporary changes to the existing DecisionRow/Brief components produce the comparison; they are saved outside the repository and removed from the delivery branch afterward. Same-viewport screenshots check button styles, typography, untruncated text, readable provenance and original-image viewing without submitting the decision.
 
-An additional Stitch model-edited version starts from the actual serving decision screenshot in the existing maintained component project. This is a model edit of an existing screen, distinct from the earlier HTML/PNG imports. Downloaded provider pixels, source/component screenshots, density-normalization metadata and visual differences are retained with the private review evidence. Model output does not imply pixel identity or approval; any remaining mismatch is reported for owner review. The shared project theme and maintained design-system assets must stay unchanged. No production implementation, deployment, Ready transition or merge is included in this checkpoint.
+An additional Stitch model-edited version starts from the actual serving decision screenshot in the existing maintained component project. This is a model edit of an existing screen, distinct from the earlier HTML/PNG imports. Downloaded provider pixels, source/component screenshots, density-normalization metadata and visual differences are retained with the private review evidence. Model output does not imply pixel identity or approval; any remaining mismatch is reported for owner review. The shared project theme and maintained design-system assets must stay unchanged. That prototype checkpoint included no production implementation, deployment, Ready transition or merge. The owner subsequently selected the real-component version described below.
+
+## Selected decision-card implementation
+
+The owner selected the real-component decision-card version after comparing serving, local-component and Stitch output. Implementation is limited to readability and original-image presentation; it does not adopt either acceptance-layout candidate or introduce acceptance/re-review state transitions. Keep this PR Draft and leave deployment to the designated deployment Agent.
+
+Ordinary questions, background and briefing detail are directly readable. Exceptionally long prose (over 2,000 characters and overflowing 30 lines) retains the existing expansion pattern. Option order, consequences, recommendations, answers and submission admission stay unchanged. This local presentation guard does not alter stored decision text.
+
+The renderer uses the existing comment/quote and path parsers. Only recognized source transport envelopes are formatted; ordinary comparison signs and literal examples remain text. Local image references become filenames and aspect-preserving original-image previews, with the existing original-image viewer and retry on failure. Source images use the known source conversation computer, never an arbitrary task executor. Missing or ambiguous computer identity keeps filenames without guessing. Source text already clipped by an older hub cannot be reconstructed by this client.
+
+Acceptance evidence also loads original image bytes rather than the default 256-pixel thumbnail, preserving its existing click target and dimensions without enlarging small originals. Original bytes avoid a thumbnail density ceiling at DPR 1 or 2; the trade-off is more transfer and decode work for large screenshots. Previews remain size-constrained. Expanded decision cards request their previews immediately: a lazy image with no intrinsic placeholder dimensions can remain zero-sized and never load.
+
+Focused tests cover ordinary and exceptional explanations, readable canonical/flattened provenance, unchanged options and answers, source computer binding, original-image viewing and retry. Verification evidence and screenshots remain outside the repository; passing local checks do not establish deployment. Independent removal checks and real Web/mobile captures are required before handing the change to the deployment Agent.

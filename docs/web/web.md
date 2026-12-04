@@ -126,6 +126,15 @@ action wins over an older read. Each open plan counts as one decision, however m
 add those decisions to their existing needs-you count, and the Persona chats heading keeps the aggregate visible even
 when recent chats or the whole section are collapsed. Managers' plans are counted separately.
 
+**Readable decision cards (#22417).** Ordinary explanations and background remain directly visible in the incumbent
+card order; exceptionally long text has an inline expansion control. Serialized source comments become readable
+quotations, and local image references become filenames and original-image previews. Source media binds to the known
+source conversation computer; an unknown computer never falls back to an unrelated task executor. Previews preserve
+aspect ratio without enlarging small originals, retry failed loads, and open the existing original-image viewer.
+Acceptance screenshot evidence also reads original bytes rather than stretching a default thumbnail. This improves
+text clarity at high display density but transfers and decodes the full source image. It changes presentation only,
+not stored source text, decision options, submission behavior or acceptance/re-review state.
+
 **The open tray's room (#4656).** An open Needs you / In progress tray follows the viewport instead of the old
 `min(20rem, 40dvh)` box: while it is open, `styles.css` lets the chat dock (`DOCK_MAX`, 55% of the visible height otherwise)
 take up to `--assistant-dock-open-max` (82% of `--kb-h`), the conversation above giving up the room, and the tray fills only
