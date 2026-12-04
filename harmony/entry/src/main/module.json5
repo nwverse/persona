@@ -22,6 +22,12 @@
         "startWindowBackground": "$color:start_window_background",
         "exported": true,
         "continuable": true,
+        "backgroundModes": [
+          "audioRecording",
+          "audioPlayback",
+          "voip",
+          "dataTransfer"
+        ],
         "supportWindowMode": [
           "fullscreen",
           "split",
@@ -70,6 +76,11 @@
                 "type": "text/uri-list"
               }
             ]
+          },
+          {
+            "actions": [
+              "action.ohos.push.listener"
+            ]
           }
         ],
         "orientation": "auto_rotation_unspecified",
@@ -114,6 +125,20 @@
             "resource": "$profile:form_config"
           }
         ]
+      },
+      {
+        "name": "PersonaLiveViewCardAbility",
+        "srcEntry": "./ets/liveview/PersonaLiveViewCardAbility.ets",
+        "type": "liveViewCard",
+        "description": "$string:live_view_card_ability_desc",
+        "exported": false
+      },
+      {
+        "name": "PersonaRemoteNotificationAbility",
+        "srcEntry": "./ets/push/PersonaRemoteNotificationAbility.ets",
+        "type": "remoteNotification",
+        "description": "$string:remote_notification_ability_desc",
+        "exported": false
       }
     ],
     "skillProfiles": [
@@ -232,6 +257,19 @@
           ],
           "when": "inuse"
         }
+      },
+      {
+        "name": "ohos.permission.READ_IMAGEVIDEO",
+        "reason": "$string:photos_reason",
+        "usedScene": {
+          "abilities": [
+            "EntryAbility"
+          ],
+          "when": "inuse"
+        }
+      },
+      {
+        "name": "ohos.permission.ACCESS_BIOMETRIC"
       }
     ],
     "metadata": [

@@ -263,7 +263,7 @@ func (s *Service) stuckStartQueued(ctx context.Context, t Todo) bool {
 	if len(t.Agents) > 0 {
 		return s.taskStartOnWay(t.ID)
 	}
-	_, waiting := s.stuckStart(ctx, t, s.planExecutionHistory)
+	_, waiting := s.stuckStart(ctx, t, nil)
 	return waiting
 }
 
@@ -507,7 +507,7 @@ func (s *Service) stuckSignalHolds(ctx context.Context, g superviseSignal) bool 
 	if len(t.Agents) != 0 {
 		return cause == stuckOverdue && !s.stuckStartQueued(ctx, t)
 	}
-	at, waiting := s.stuckStart(ctx, t, s.planExecutionHistory)
+	at, waiting := s.stuckStart(ctx, t, nil)
 	if cause == stuckOverdue {
 		return !waiting && !s.stuckParentWaiting(t, at)
 	}
