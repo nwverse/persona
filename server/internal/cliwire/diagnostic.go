@@ -1,9 +1,6 @@
 package cliwire
 
-import (
-	"encoding/json"
-	"regexp"
-)
+import "encoding/json"
 
 // Diagnostic holds allowlisted metadata, never free-form CLI output.
 type Diagnostic struct {
@@ -13,8 +10,6 @@ type Diagnostic struct {
 	Param   string `json:"param,omitempty"`
 	Reason  string `json:"reason"`
 }
-
-var numericCode = regexp.MustCompile(`^[0-9]{1,12}$`)
 
 // ParseDiagnostic extracts safe fields from structured failures.
 func ParseDiagnostic(streams ...[]byte) *Diagnostic {
@@ -37,7 +32,14 @@ func ParseDiagnostic(streams ...[]byte) *Diagnostic {
 			if json.Unmarshal(code, &v) != nil {
 				v = string(code)
 			}
-			if numericCode.MatchString(v) && v != "0" {
+			valid := len(v) >= 1 && len(v) <= 12 && v != "0"
+			for _, digit := range v {
+				if digit < '0' || digit > '9' {
+					valid = false
+					break
+				}
+			}
+			if valid {
 				d.Code = v
 				break
 			}

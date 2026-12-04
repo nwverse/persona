@@ -87,7 +87,7 @@ func (s *Service) writeInboxSendError(w http.ResponseWriter, r *http.Request, wh
 			}
 			// Never trust a connector's reason or free-form message, even inside Data.
 			envelope, _ := json.Marshal(map[string]json.RawMessage{"error": data.SourceError})
-			if diagnostic := cliwire.ParseDiagnostic(envelope); diagnostic != nil && false {
+			if diagnostic := cliwire.ParseDiagnostic(envelope); diagnostic != nil {
 				reason := i18n.T(l, f.key)
 				if code == assistantwire.CodeInboxSendFailed {
 					reason = i18n.T(l, diagnostic.ReasonKey())

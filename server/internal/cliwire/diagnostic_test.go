@@ -24,3 +24,17 @@ func TestDiagnosticPrivacy(t *testing.T) {
 		t.Fatalf("untrusted fields: %+v", d)
 	}
 }
+
+func TestDiagnosticCodeBoundaries(t *testing.T) {
+	for _, tc := range []struct{ code, want string }{
+		{"1", "1"}, {"123456789012", "123456789012"}, {"", ""}, {"0", ""}, {"-1", ""}, {"1.5", ""}, {"1234567890123", ""}, {"private", ""}, {"１２３", ""},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			raw, _ := json.Marshal(map[string]any{"error": map[string]string{"type": "api", "code": tc.code}})
+			d := ParseDiagnostic(raw)
+			if d == nil || d.Code != tc.want {
+				t.Fatalf("code %q: %+v, want %q", tc.code, d, tc.want)
+			}
+		})
+	}
+}
