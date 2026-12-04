@@ -55,8 +55,9 @@ const button = (label: string) => [...document.querySelectorAll<HTMLButtonElemen
 
 function deferred() {
   let resolve!: (value: Response) => void;
-  const promise = new Promise<Response>((yes) => { resolve = yes; });
-  return { promise, resolve };
+  let reject!: (reason: Error) => void;
+  const promise = new Promise<Response>((yes, no) => { resolve = yes; reject = no; });
+  return { promise, resolve, reject };
 }
 
 const show = (content: ReactNode) => act(async () => root.render(content));
@@ -393,6 +394,40 @@ it("searches full notes only on demand and shares the bounded read across keystr
   await act(async () => pending.resolve(Response.json({ todos: [full] })));
   expect(host.querySelector('[data-id="task-1"]')).not.toBeNull();
   expect(getState().todos[0].notes).toBeUndefined();
+});
+
+it("searches individual notes after the bounded read fails and prefers the recovered window", async () => {
+  const older = { ...row, id: "older", done_at: at };
+  const olderFull = { ...older, notes: "Review the build output\n\nCheck the earlier build." };
+  const olderURL = "/api/v1/todos/older";
+  const rows = [row, older];
+  const pending = deferred();
+  holdSearch = pending.promise;
+  const response = vi.mocked(fetch).getMockImplementation()!;
+  vi.mocked(fetch).mockImplementation((url, init) => url === olderURL
+    ? Promise.resolve(Response.json({ todo: olderFull }))
+    : response(url, init));
+  function Results() {
+    const searchNotes = useTodoSearchNotes(rows, true);
+    return <div>{rows.filter((todo) => searchNotes(todo).includes("packaging regression")).map(({ id }) => id)}</div>;
+  }
+  await show(<Results />);
+  expect(getCalls(searchURL)).toHaveLength(1);
+  expect(getCalls(detailURL)).toHaveLength(0);
+  expect(getCalls(olderURL)).toHaveLength(0);
+
+  await act(async () => pending.reject(new TypeError("Failed to fetch")));
+  expect(host.textContent).toBe(row.id);
+  expect(getCalls(detailURL)).toHaveLength(1);
+  expect(getCalls(olderURL)).toHaveLength(1);
+
+  holdSearch = Promise.resolve(Response.json({ todos: [
+    { ...full, notes: "Review the new build output" },
+    { ...olderFull, notes: "Review the earlier build output\n\nFound a packaging regression." },
+  ] }));
+  await act(refreshTodos);
+  expect(getCalls(searchURL)).toHaveLength(2);
+  expect(host.textContent).toBe(older.id);
 });
 
 it("fetches already loaded older rows outside the bounded search window from their manager", async () => {

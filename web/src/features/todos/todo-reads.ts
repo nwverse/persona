@@ -202,7 +202,7 @@ function noteKey(todo: Pick<Todo, "manager" | "id">, fallback: string) {
   return JSON.stringify([todo.manager || fallback, todo.id]);
 }
 
-/** Read the normal bounded window once for search. Only notes-bearing rows beyond it need individual reads. */
+/** Read the normal bounded window once for search, then fetch missing full notes individually. */
 export function useTodoSearchNotes(todos: readonly Todo[], searching: boolean) {
   const owner = useTodoReadOwner();
   const fallback = useKnownDefault() || defaultManager();
@@ -214,8 +214,13 @@ export function useTodoSearchNotes(todos: readonly Todo[], searching: boolean) {
     });
     return new Map((answer.todos ?? []).map((todo) => [noteKey(todo, fallback), todo.notes ?? ""]));
   }, [auth, fallback]);
-  const { data: windowNotes } = useSearchRead(projected.length ? JSON.stringify([owner, fallback]) : undefined, load);
-  const missing = useMemo(() => windowNotes ? projected.filter((todo) => !windowNotes.has(noteKey(todo, fallback))) : [], [projected, windowNotes, fallback]);
+  const { data: windowNotes, error, loading } = useSearchRead(projected.length ? JSON.stringify([owner, fallback]) : undefined, load);
+  const windowFailed = !windowNotes && !loading && error !== undefined;
+  const missing = useMemo(() => {
+    if (windowNotes) return projected.filter((todo) => !windowNotes.has(noteKey(todo, fallback)));
+    // Search beyond the previews even if the bounded read fails.
+    return windowFailed ? projected : [];
+  }, [projected, windowNotes, fallback, windowFailed]);
   const loadOlder = useCallback(async (signal: AbortSignal) => {
     const notes = new Map<string, string>();
     for (let offset = 0; offset < missing.length && !signal.aborted; offset += 4) {
