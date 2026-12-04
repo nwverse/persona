@@ -353,13 +353,6 @@ func (pl *plan) scanSet(name string) {
 			}
 			if pl.serviceMember(sel) {
 				member := sel.Obj()
-				id, isIdent := x.X.(*ast.Ident)
-				_, viaRecv := pl.receiver(id)
-				if !isIdent || !viaRecv {
-					if !pl.declaredInSet(member) || sel.Kind() == types.FieldVal {
-						pl.todof(x.Pos(), "Service.%s reached other than through the receiver", member.Name())
-					}
-				}
 				switch {
 				case sel.Kind() == types.MethodVal && !pl.declaredInSet(member):
 					count(pl.hostMethods, member.Name(), member, p, x.Pos())
@@ -382,49 +375,12 @@ func (pl *plan) scanSet(name string) {
 				return true
 			}
 			if obj == pl.svc.Obj() {
-				if !pl.inReceiverType(name, x) {
-					pl.todof(x.Pos(), "Service used as a type outside a receiver")
-				}
-				return true
+				return true // a *Service held or handed on in the set becomes a *Component (rewrite)
 			}
 			count(pl.rootObjs, obj, obj, p, x.Pos())
 		}
 		return true
 	})
-	// A receiver used other than as a selector's operand.
-	for _, d := range p.files[name].Decls {
-		fd, ok := d.(*ast.FuncDecl)
-		if !ok || fd.Body == nil {
-			continue
-		}
-		operands := map[*ast.Ident]bool{}
-		ast.Inspect(fd.Body, func(x ast.Node) bool {
-			if se, ok := x.(*ast.SelectorExpr); ok {
-				if id, ok := se.X.(*ast.Ident); ok {
-					operands[id] = true
-				}
-			}
-			return true
-		})
-		ast.Inspect(fd.Body, func(x ast.Node) bool {
-			if id, ok := x.(*ast.Ident); ok && !operands[id] {
-				if _, ok := pl.receiver(id); ok {
-					pl.todof(id.Pos(), "the receiver is used as a value (a *Service handed on)")
-				}
-			}
-			return true
-		})
-	}
-}
-
-// inReceiverType: id is the Service in a set method's receiver type.
-func (pl *plan) inReceiverType(file string, id *ast.Ident) bool {
-	for _, d := range pl.p.files[file].Decls {
-		if fd, ok := d.(*ast.FuncDecl); ok && fd.Recv != nil && fd.Recv.Pos() <= id.Pos() && id.End() <= fd.Recv.End() {
-			return true
-		}
-	}
-	return false
 }
 
 // scanRest records what one file outside the set takes from the set.

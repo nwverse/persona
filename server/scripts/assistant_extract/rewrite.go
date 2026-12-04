@@ -149,15 +149,24 @@ func (pl *plan) rewriteSet(name string) *fileEdit {
 		if !pl.serviceMember(sel) {
 			return true
 		}
-		id, ok := se.X.(*ast.Ident)
-		if !ok {
-			return true
-		}
-		fd, ok := pl.receiver(id)
-		if !ok {
-			return true
-		}
 		member := sel.Obj()
+		id, _ := se.X.(*ast.Ident)
+		fd, viaRecv := pl.receiver(id)
+		if !viaRecv {
+			// A Service reached through another expression (a field that holds it, a parameter): that expression
+			// holds the *Component now (the ident pass renames the type), so only the selector changes.
+			if (sel.Kind() == types.MethodVal && pl.declaredInSet(member)) || pl.state[member.Name()] {
+				return true
+			}
+			n, _ := pl.hostName(member.Name())
+			text := "host." + n
+			if _, isFunc := member.Type().Underlying().(*types.Signature); sel.Kind() == types.FieldVal && !isFunc {
+				text += "()"
+			}
+			pl.replace(fe, se.Sel.Pos(), se.Sel.End(), text)
+			fe.handled[se.Sel] = true
+			return true
+		}
 		r := recvName(fd)
 		var text string
 		switch {
@@ -207,6 +216,10 @@ func (pl *plan) rewriteSet(name string) *fileEdit {
 					pl.replace(fe, at, at+token.Pos(len(id.Name)), e)
 				}
 			}
+			return true
+		}
+		if obj == pl.svc.Obj() && p.info.Uses[id] != nil {
+			pl.replace(fe, id.Pos(), id.End(), "Component") // a *Service held or handed on is the component now
 			return true
 		}
 		if !pl.packageLevel(obj) || pl.declaredInSet(obj) || obj == pl.svc.Obj() || p.info.Uses[id] == nil {

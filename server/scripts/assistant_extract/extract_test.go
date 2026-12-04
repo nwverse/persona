@@ -56,11 +56,11 @@ func TestReportNamesWhatTheSetNeedsAndGives(t *testing.T) {
 	copyToy(t)
 	report := mustRun(t, "report")
 	for _, want := range []string{
-		"set: 2 source files (30 lines), 0 test files (0 lines); rest: 2 files",
+		"set: 3 source files (41 lines), 0 test files (0 lines); rest: 2 files",
 		"state (Service fields that become the component's): kb, kbMu",
 		"- method language -> Base.Lang func() string: 1 uses in kb.go",
-		"- field logf -> Base.Logf func(format string, args ...any): 1 uses in kb.go",
-		"- method recordingDays -> Host.RecordingDays func(n int) []string: 1 uses in kb.go",
+		"- field logf -> Base.Logf func(format string, args ...any): 2 uses in kb.go, kb_feed.go",
+		"- method recordingDays -> Host.RecordingDays func(n int) []string: 2 uses in kb.go, kb_feed.go",
 		"- var oneLine (service.go): 1 uses in kb.go; forwarder: textx.OneLine",
 		"- Service method kbAdd (kb.go) -> s.knowledge.Add: 1 uses in other.go",
 		"- func kbDays (kb_days.go) -> knowledge.Days: 1 uses in other.go",
@@ -89,7 +89,7 @@ func TestRewriteMovesTheSetAndTheResultBuilds(t *testing.T) {
 		}
 		return string(b)
 	}
-	for _, gone := range []string{"svc/kb.go", "svc/kb_days.go"} {
+	for _, gone := range []string{"svc/kb.go", "svc/kb_days.go", "svc/kb_feed.go"} {
 		if _, err := os.Stat(filepath.Join(dir, gone)); err == nil {
 			t.Errorf("%s is still there", gone)
 		}
@@ -103,10 +103,13 @@ func TestRewriteMovesTheSetAndTheResultBuilds(t *testing.T) {
 			"return c.host.Lang() + \": \" + strings.Join(c.kb.notes, \"; \") + \" \" + Days(c.host.RecordingDays(2))",
 		},
 		"svc/knowledge/kb_days.go": {"func Days(days []string) string", "func (s *Component) kbCount() int {"},
-		"svc/knowledge/host.go":    {"\tplatform.Base\n", "RecordingDays(n int) []string", "kb   kbState", "kbMu sync.Mutex"},
-		"svc/knowledge_wire.go":    {"var _ knowledge.Host = knowledgeHost{}", "func (h knowledgeHost) RecordingDays(n int) []string { return h.recordingDays(n) }"},
-		"svc/other.go":             {"s.knowledge.Add(note)", "knowledge.Days([]string{oneLine(\"a\\nb\")})"},
-		"svc/service.go":           {"knowledge *knowledge.Component // the knowledge component (kb, kbMu)", "s.knowledge.Summary()"},
+		// A *Service held in a set type: the field is a *Component, and what is reached through it goes through Host.
+		"svc/knowledge/kb_feed.go": {"type kbFeed struct{ s *Component }", `f.s.host.Logf("kb: feed of %d", len(f.s.kb.notes))`,
+			"return f.s.Summary() + f.s.host.RecordingDays(1)[0]", "func (c *Component) kbFeedNext() string { return kbFeed{s: c}.next() }"},
+		"svc/knowledge/host.go": {"\tplatform.Base\n", "RecordingDays(n int) []string", "kb   kbState", "kbMu sync.Mutex"},
+		"svc/knowledge_wire.go": {"var _ knowledge.Host = knowledgeHost{}", "func (h knowledgeHost) RecordingDays(n int) []string { return h.recordingDays(n) }"},
+		"svc/other.go":          {"s.knowledge.Add(note)", "knowledge.Days([]string{oneLine(\"a\\nb\")})"},
+		"svc/service.go":        {"knowledge *knowledge.Component // the knowledge component (kb, kbMu)", "s.knowledge.Summary()"},
 	} {
 		got := read(file)
 		for _, want := range wants {

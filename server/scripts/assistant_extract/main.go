@@ -33,9 +33,12 @@
 //	ident <root name> <expr> [path] a root object the set uses becomes expr, importing path
 //	export <set name> <Name>        the exported name of a set object the rest of the package uses
 //
-// What it does not do is listed as TODO lines, each with its position: a receiver used as a value, a root object with
-// no mapping, a root type in a Host signature, a state field the rest of the package still reads, a Service reached
-// other than through the receiver. Unused imports left in rewritten files are for the compiler to name.
+// A *Service the set holds or hands on (a field of a set type, a parameter) becomes a *Component, and a member reached
+// through it is rewritten as through the receiver: b.s.appCall(...) becomes b.s.host.AppCall(...).
+//
+// What it does not do is listed as TODO lines, each with its position: a root object with no mapping, a root type in a
+// Host signature, a state field the rest of the package still reads. Unused imports left in rewritten files are for
+// the compiler to name.
 //
 //persona:layer application
 package main
