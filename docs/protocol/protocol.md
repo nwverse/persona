@@ -3870,7 +3870,7 @@ Server → client:
 | `assistant_starred` | No snapshot payload. After a star is added or removed, the selected assistant’s clients re-read `GET /api/v1/assistant/starred`. The hub stamps `manager` on another manager’s update. |
 | `assistant_labs_seen` | `labs_seen` (string array): the assistant's committed set of seen Labs experiment IDs. The hub stamps `manager` on another manager's update. Clients union the array for that assistant, so a replay or concurrent receipt cannot put an unread indicator back. The normal assistant view supplies the set after a fresh connection. |
 | `assistant_settings` | `manager` identifies the assistant whose to-do Labs flag, folding or attention preferences changed. The hub stamps it for every sender, including the built-in assistant. Clients can re-read `GET /api/v1/assistant` for that manager. |
-| `assistant_notifications` | No payload: the assistant's notification log changed (a `notify_user` alert or a scheduled task's push was recorded, or one was marked handled or unhandled); clients showing Notifications re-read `GET /api/v1/assistant/notifications`. From another manager it carries `manager`, as `assistant_schedule` |
+| `assistant_notifications` | No payload: the assistant's notification log changed (a `notify_user` alert or a scheduled task's push was recorded, or one was marked handled or unhandled); clients showing the Inbox's History tab (formerly Notifications) re-read `GET /api/v1/assistant/notifications`. From another manager it carries `manager`, as `assistant_schedule` |
 | `assistant_watches` | No payload: the assistant's external watch rules changed (created, paused, resumed, deleted, or matched); clients showing watches re-read `GET /api/v1/assistant/watches`. From another manager it carries `manager`, as `assistant_schedule` |
 | `health_items` | `{revision:integer}`: the ordered health items changed. Reload GET health items and intake; the default manager also advances the widget revision. See "Health items" |
 | `health_intake` | No payload: a water or protein record was added or undone. Reload `GET /api/v1/assistant/health/intake`; the default manager's update also advances the hub's widget revision, throttled to 15 minutes without changing the fleet. See "Health intake" |
@@ -5622,6 +5622,9 @@ The manager ↔ node protocol (the `node.*`, `sessions.*`, `session.*`… RPC ov
   It may also add `socket_handover: true`: such an image also takes `node.sock`'s and `runtime.sock`'s listeners through the exec, so hooks,
   MCP calls and runtimes see no gap; an image without it is handed only the listener and run lock and binds both paths itself
   ([node-update.md](../operations/node-update.md) "Socket handover").
+  It may also add `pty_handover: true`: such an image lists herdr panes in its persona.handover/v2 snapshots and verifies them
+  when it takes a snapshot over. A hot exit writes panes only for a replacement that says so, and a node takes a snapshot's
+  panes over only when the snapshot lists some, so neither side meets an entry it has no host for.
   This resident reload path retains the existing five-second reconnect grace; it is separate from slot blue-green promotion.
 - **Node update preflight failures (#10919).** The optional node-to-manager `node.update.preflight_failed` event
   carries `{id, error}` after a committed upload fails the installed executable's resident reload check. The manager
