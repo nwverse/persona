@@ -16,6 +16,13 @@ export const groupingRadios = () => {
   return [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')].filter((b) => names.has(b.textContent?.trim() ?? ""));
 };
 
+/** The open ⋯'s order radios (Priority, Recently updated, Fixed order), picked by their own names: the grouping's
+ *  come before them since #22669. */
+export const sortRadios = () => {
+  const names = new Set(["sort_priority", "sort_updated", "sort_structural"].map((k) => t(`sidebar.${k}`)));
+  return [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')].filter((b) => names.has(b.textContent?.trim() ?? ""));
+};
+
 /** Opens the ⋯ and returns its grouping radios (none while the hub offers one grouping only). */
 export async function openGroupingMenu(root: ParentNode = document): Promise<HTMLButtonElement[]> {
   await act(async () => listMenuButton(root)!.click());
