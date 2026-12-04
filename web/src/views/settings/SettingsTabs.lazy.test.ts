@@ -59,16 +59,13 @@ describe("the Extensions and Connectors pages boundary", () => {
     expect(settings).toMatch(/const Integrations = lazyPage\(\(\) => import\("\.\/settings\/Integrations"\)\.then\(\(m\) => m\.Integrations\)\)/);
   });
 
-  it("lazily loads SourcesUI in Integrations without statically importing SourcesUI or SourcesGraph", () => {
-    const settings = readFileSync(new URL("../Settings.tsx", import.meta.url), "utf8");
-    const integrations = readFileSync(new URL("./Integrations.tsx", import.meta.url), "utf8");
-    const detail = readFileSync(new URL("./IntegrationDetail.tsx", import.meta.url), "utf8");
-    const staticSources = /^import\s+(?!type\b)[^;]*from\s+["'][^"']*subscriptions\/Sources(?:UI|Graph)["']/m;
-    expect(settings).not.toMatch(staticSources);
-    expect(integrations).not.toMatch(staticSources);
-    expect(detail).not.toMatch(staticSources);
-    expect(settings).not.toMatch(/subscriptions\/SourcesUI/);
-    expect(integrations).toMatch(/lazyPage\(\(\) => import\("\.\.\/subscriptions\/SourcesUI"\)\.then\(\(m\) => m\.SourcesUI\)\)/);
+  it("keeps the Sources renderer and graph on demand in every host", () => {
+    const loader = readFileSync(new URL("../subscriptions/lazy-sources.ts", import.meta.url), "utf8");
+    expect(loader).toMatch(/lazyPage\(\(\) => import\("\.\/SourcesUI"\)/);
+    for (const path of ["../Settings.tsx", "./Integrations.tsx", "./IntegrationDetail.tsx", "./integrations/IntegrationsFlow.tsx", "../subscriptions/SubscriptionsPage.tsx"]) {
+      const source = readFileSync(new URL(path, import.meta.url), "utf8");
+      expect(source, path).not.toMatch(/^import\s+(?!type\b)[^;]*from\s+["'][^"']*\/Sources(?:UI|Graph)["']/m);
+    }
   });
 
   it("keeps Labs and its forms off the sidebar's import path", () => {
