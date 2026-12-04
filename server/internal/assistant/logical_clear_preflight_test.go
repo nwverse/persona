@@ -83,6 +83,9 @@ func (m *memClearSwitchStore) ConversationUnresolvedInput(context.Context, strin
 func (m *memClearSwitchStore) ConversationInputPending(context.Context, string, string) (bool, error) {
 	return false, nil
 }
+func (m *memClearSwitchStore) ConversationsWithPendingInput(context.Context) (map[[2]string]bool, error) {
+	return nil, nil
+}
 func (m *memClearSwitchStore) AcceptIdleConversationSwitch(context.Context, string, string, string, int64) (bool, error) {
 	return true, nil
 }

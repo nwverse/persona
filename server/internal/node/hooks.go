@@ -198,6 +198,8 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 		}
 	case nodeclient.AgyHookKind: // an Antigravity CLI hook's report of the pane's conversation (agyhooks.go)
 		resp = n.agyHookKind(req)
+	case nodeclient.CodexHookKind:
+		resp = map[string]any{"ok": n.handleCodexHook(req)}
 	case "hook.decided": // another PermissionRequest hook answered a call (hookdecided.go)
 		var in hookInput
 		if json.Unmarshal(req.Input, &in) == nil && in.HookEventName == "PermissionRequest" && validID(in.SessionID) {
@@ -211,6 +213,9 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 		machine := n.machineID
 		n.mu.Unlock()
 		pong := map[string]any{"ok": true, "program": n.Program, "version": n.Version, "pid": pidPayload()}
+		if n.bin != "" {
+			pong["bin"] = n.bin
+		}
 		if machine != "" {
 			pong["machine_id"] = machine
 		}
@@ -228,6 +233,12 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 		resp = n.preflightIn(ctx, i18n.Resolve(req.Locale).Or(i18n.Default))
 	case "session_routes": // personad node doctor's multi-route session check (session_routes.go, #12604)
 		resp = map[string]any{"sessions": n.doctorSessionRoutesList()}
+	case "codex_hooks": // Read-only Codex observation hook health for the command-line doctor.
+		if check, ok := n.codexHooksCheckIn(ctx, i18n.Resolve(req.Locale).Or(i18n.Default)); ok {
+			resp = check
+		} else {
+			resp = map[string]any{}
+		}
 	case "ask": // personad ask (scriptcli.go)
 		if n.asideCaller(c) { // a side chat asks nobody (assistant_aside.go)
 			resp = nodeclient.AskReply{Status: nodeclient.AskUnavailable, Error: asideScriptRefusal}
@@ -253,6 +264,12 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 		} else {
 			resp = out
 		}
+	case nodeclient.DirectionFileKind: // personad file-session
+		if n.asideCaller(c) {
+			resp = map[string]any{"status": "unavailable", "error": asideScriptRefusal}
+			break
+		}
+		resp = n.handleDirectionFile(ctx, req)
 	case assistantwire.MethodDecisionRaise, assistantwire.MethodDecisionGet, assistantwire.MethodDecisionWithdraw:
 		if req.Kind != assistantwire.MethodDecisionGet && n.asideCaller(c) {
 			resp = assistantwire.OutsideDecisionReply{Code: "unavailable", Error: asideScriptRefusal}

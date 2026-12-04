@@ -351,7 +351,7 @@ func TestNodeRecoveryMovedToAnotherNode(t *testing.T) {
 		MachineID: "old-node",
 		SessionID: "s-old",
 		WakeAt:    &wakeAt,
-		Work:      proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: &wakeAt},
+		Work:      proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: wakeAt},
 	})
 
 	f.setSessions("old-node", proto.Session{
@@ -441,7 +441,7 @@ func TestNodeRecoveryMovedToAnotherNode(t *testing.T) {
 	s.work.mu.Lock()
 	we := s.work.entries[[2]string{"old-node", "s-old"}]
 	s.work.mu.Unlock()
-	if we == nil || we.WakeAt != nil || we.Work.RetiredAt == nil {
+	if we == nil || we.WakeAt != nil || we.Work.RetiredAt.IsZero() {
 		t.Fatalf("expected leftover work wait to be retired, got %+v", we)
 	}
 

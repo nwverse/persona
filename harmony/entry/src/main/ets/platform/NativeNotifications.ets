@@ -32,6 +32,9 @@ export class NativeNotifications {
       'extension_ui_stream_v1',
       'elicitation',
       'file_transfer',
+      'file_write',
+      'file_zip',
+      'terminal_panes',
       'counts_view',
       'todo_view',
       'todo_places',
@@ -54,7 +57,8 @@ export class NativeNotifications {
         if (!this.granted) { this.error = 'notifications_denied'; return; }
       }
       await model.setAlerts(enabled);
-      if (model.connected) model.repo().transport.hello(this.features(enabled));
+      const announced = typeof model.helloFeaturesList === 'function' ? model.helloFeaturesList(enabled) : this.features(enabled);
+      if (model.connected) model.repo().transport.hello(announced);
       if (!enabled) await this.clear();
     } catch (_) { this.error = 'notifications_unavailable'; }
     finally { this.changing = false; }

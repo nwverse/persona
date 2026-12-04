@@ -5,7 +5,7 @@
 // and unified bottom Completed / Cancelled folds.
 // Right pane: dual-mode canvas — Global or Direction Workspace Canvas (5 governance tabs
 // automatically scoped to the active direction) or Specific Task Mode (Core TaskDetailView).
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 import type { TasksPageSlotProps } from "../../core/module-host";
 import { getCachedTaskDetail, taskCompositeKey, type TaskSummary } from "../../features/tasks";
 import { formatDate, t } from "../../i18n";
@@ -19,6 +19,7 @@ import type { MenuItem } from "../../ui/menu-model";
 import { SearchField } from "../../ui/SearchField";
 import { StatusMark } from "../../ui/StatusMark";
 import { scrollBehavior } from "../../ui/stream/motion";
+import { TreePaneSplitter } from "../../ui/TreePaneSplitter";
 import {
   buildDirectionOptions,
   buildRepositoryOptions,
@@ -38,6 +39,7 @@ import {
   type WorkspaceRepositoryItem,
   type WorkspaceWriteConflict,
 } from "./api";
+import { useTasksSplitWidth } from "../../views/tasks/tasks-split-layout";
 import { TasksViewSwitcher } from "../../views/tasks/TasksViewSwitcher";
 import { TaskWorkspaceCanvas, type WorkspaceCanvasTab } from "./TaskWorkspaceCanvas";
 import type { WorkspaceTaskOption } from "./TaskWorkspaceGovernance";
@@ -228,6 +230,7 @@ export function TaskWorkspaceBoard({
   const [canvasTab, setCanvasTab] = useState<WorkspaceCanvasTab>("overview");
   const [narrowCanvasOpen, setNarrowCanvasOpen] = useState(false);
   const [railCollapsed, setRailCollapsed] = useState(false);
+  const [railAnimating, setRailAnimating] = useState(false);
   const [writeConflicts, setWriteConflicts] = useState<WorkspaceWriteConflict[]>([]);
   const [conflictsLoading, setConflictsLoading] = useState(false);
   const [conflictsError, setConflictsError] = useState<unknown>(null);
@@ -237,6 +240,9 @@ export function TaskWorkspaceBoard({
 
   const filterWrapRef = useRef<HTMLDivElement>(null);
   const doneFoldRef = useRef<HTMLDivElement>(null);
+  const splitContainerRef = useRef<HTMLElement | null>(null);
+  const railAnimTimerRef = useRef<number | null>(null);
+  const splitPaneId = useId();
   const groupingMenu = useMenu();
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
@@ -267,6 +273,7 @@ export function TaskWorkspaceBoard({
     setCanvasTab("overview");
     setNarrowCanvasOpen(false);
     setRailCollapsed(false);
+    setRailAnimating(false);
     setWriteConflicts([]);
     setConflictsError(null);
     setLiveDecisionCount(null);
@@ -289,13 +296,37 @@ export function TaskWorkspaceBoard({
     if (selectedId) {
       setNarrowCanvasOpen(false);
       setRailCollapsed(false);
+      setRailAnimating(false);
     }
   }, [selectedId]);
 
   // Reset desktop rail collapse on narrow single-pane viewports.
   useEffect(() => {
-    if (narrow) setRailCollapsed(false);
+    if (narrow) {
+      setRailCollapsed(false);
+      setRailAnimating(false);
+    }
   }, [narrow]);
+
+  useEffect(() => {
+    return () => {
+      if (railAnimTimerRef.current !== null) {
+        window.clearTimeout(railAnimTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleToggleRail = useCallback(() => {
+    setRailAnimating(true);
+    setRailCollapsed((v) => !v);
+    if (railAnimTimerRef.current !== null) {
+      window.clearTimeout(railAnimTimerRef.current);
+    }
+    railAnimTimerRef.current = window.setTimeout(() => {
+      railAnimTimerRef.current = null;
+      setRailAnimating(false);
+    }, 240);
+  }, []);
 
   // Dismiss filter popover on outside click or Escape.
   useEffect(() => {
@@ -856,9 +887,14 @@ export function TaskWorkspaceBoard({
             <TaskStatusIndicator bucket={task.bucket} />
             <span
               title={task.title}
+              data-testid="tw-task-title"
               className={cx(
-                "min-w-0 flex-1 truncate text-meta",
-                task.isClosed ? "font-normal text-ink-3 line-through" : "font-medium text-ink",
+                "min-w-0 flex-1 truncate text-tree-row",
+                task.isClosed
+                  ? "font-normal text-ink-3 line-through"
+                  : isSelected
+                    ? "font-medium text-ink"
+                    : "font-normal text-ink",
               )}
             >
               {task.title}
@@ -1003,6 +1039,27 @@ export function TaskWorkspaceBoard({
   const showBoardPane = !narrow || (!selectedId && !narrowCanvasOpen);
   const showRightPane = !hostRendersDetail && (!narrow || Boolean(selectedId) || narrowCanvasOpen);
   const isRailCollapsed = !narrow && !selectedId && railCollapsed;
+  const showDesktopSplitter = !narrow && showBoardPane && !isRailCollapsed;
+
+  // When hostRendersDetail is true, .tw-shell and .tw-body use display: contents so the real box
+  // owning the split geometry is the host's .tasks-core-body container.
+  const setBodyNode = useCallback(
+    (el: HTMLDivElement | null) => {
+      if (!el) {
+        splitContainerRef.current = null;
+        return;
+      }
+      splitContainerRef.current = hostRendersDetail
+        ? (el.closest<HTMLElement>(".tasks-core-body") ?? el.parentElement?.parentElement ?? el)
+        : el;
+    },
+    [hostRendersDetail],
+  );
+
+  const splitPane = useTasksSplitWidth({
+    containerRef: splitContainerRef,
+    observeKey: `${hostRendersDetail ? "host" : "self"}:${showDesktopSplitter ? "on" : "off"}`,
+  });
 
   const rightPaneElement = selectedId ? (
     <WorkspaceScopeContext.Provider value={scopeContextValue}>
@@ -1046,7 +1103,7 @@ export function TaskWorkspaceBoard({
         onBack={narrow ? () => setNarrowCanvasOpen(false) : undefined}
         onNewTask={canWrite ? onNewTask : undefined}
         railCollapsed={isRailCollapsed}
-        onToggleRail={!narrow ? () => setRailCollapsed((v) => !v) : undefined}
+        onToggleRail={!narrow ? handleToggleRail : undefined}
       />
     </WorkspaceScopeContext.Provider>
   );
@@ -1057,35 +1114,48 @@ export function TaskWorkspaceBoard({
       data-testid="task-workspace-board"
       data-host-detail={hostRendersDetail ? "true" : "false"}
     >
-      <div className="tw-body">
+      <div ref={setBodyNode} className="tw-body">
         {showBoardPane && (
           <section
+            id={splitPaneId}
             className="tw-board-pane"
+            data-split-pane={!narrow ? "true" : "false"}
             data-collapsed={isRailCollapsed ? "true" : "false"}
+            data-rail-animating={railAnimating ? "true" : "false"}
+            style={!narrow ? ({ "--tasks-split-w": `${splitPane.width}px` } as CSSProperties) : undefined}
             aria-hidden={isRailCollapsed || undefined}
             inert={isRailCollapsed || undefined}
             aria-label={t("task-workspace.title")}
           >
             <header className="tw-header">
-              <div className="flex min-w-0 items-center gap-2">
+              <div className="flex min-w-0 items-center gap-1.5">
                 {onToggleSidebar && (
                   <IconButton icon="sidebar" label={t("app.sidebar")} onClick={onToggleSidebar} className="lg:hidden" />
                 )}
-                <h1 className="truncate text-base font-semibold tracking-[-0.01em] text-ink">
+                <h1 className="truncate text-card-title font-semibold tracking-[-0.01em] text-ink">
                   {t("task-workspace.title")}
                 </h1>
               </div>
-              <div className="flex shrink-0 items-center gap-1.5">
+              <div className="flex shrink-0 items-center gap-1">
                 <TasksViewSwitcher
                   mode="workspace"
                   onChange={(next) => {
                     if (next === "basic") onSwitchToBasic();
                   }}
                 />
-                <IconButton icon="retry" label={t("task-workspace.refresh")} onClick={handleRefresh} />
+                <IconButton icon="retry" size={26} iconSize={14} label={t("task-workspace.refresh")} onClick={handleRefresh} />
                 {canWrite && onNewTask && !unavailable && (
-                  <Button tone="primary" size="sm" icon="plus" onClick={onNewTask}>
-                    {t("task-workspace.new_task")}
+                  <Button
+                    tone="primary"
+                    size="sm"
+                    icon="plus"
+                    className="tasks-header-new-btn"
+                    aria-label={t("task-workspace.new_task")}
+                    title={t("task-workspace.new_task")}
+                    testId="tw-new-btn"
+                    onClick={onNewTask}
+                  >
+                    <span className="tasks-header-new-label">{t("task-workspace.new_task_short")}</span>
                   </Button>
                 )}
               </div>
@@ -1585,11 +1655,14 @@ export function TaskWorkspaceBoard({
                             >
                               <Icon
                                 name={dir.uncategorized ? "inbox" : "target"}
-                                size={12}
+                                size={13}
                                 stroke={2}
-                                className="shrink-0 text-ink-3"
+                                className={cx("shrink-0", dir.uncategorized ? "text-ink-3" : "text-ink-2")}
                               />
-                              <span className="min-w-0 flex-1 truncate text-label font-semibold">
+                              <span
+                                data-testid="tw-direction-title"
+                                className="min-w-0 flex-1 truncate text-meta font-semibold text-ink"
+                              >
                                 {dir.label}
                               </span>
                               {isFolded && dir.hasRunning && (
@@ -1677,7 +1750,7 @@ export function TaskWorkspaceBoard({
                               style={{ transform: isFolded ? "rotate(-90deg)" : "none" }}
                             />
                             <span className="tw-bucket-dot" data-tone={tone} aria-hidden="true" />
-                            <span className="min-w-0 flex-1 truncate text-label font-semibold text-ink-2">
+                            <span className="min-w-0 flex-1 truncate text-meta font-semibold text-ink">
                               {label}
                             </span>
                             <span className="shrink-0 text-submeta text-ink-3 tabular-nums">
@@ -1728,7 +1801,7 @@ export function TaskWorkspaceBoard({
                               stroke={2}
                               className="shrink-0 text-ink-3"
                             />
-                            <span className="min-w-0 flex-1 truncate text-label font-semibold text-ink-2">
+                            <span className="min-w-0 flex-1 truncate text-meta font-semibold text-ink">
                               {proj.label}
                             </span>
                             {isFolded && proj.needsYouCount > 0 && (
@@ -1878,6 +1951,21 @@ export function TaskWorkspaceBoard({
             </div>
             </div>
           </section>
+        )}
+
+        {showDesktopSplitter && (
+          <TreePaneSplitter
+            value={splitPane.width}
+            min={splitPane.min}
+            max={splitPane.max}
+            onResize={splitPane.setWidth}
+            onCommit={splitPane.commitWidth}
+            onReset={splitPane.resetWidth}
+            label={t("task-workspace.resize_label")}
+            title={t("task-workspace.resize_title")}
+            controls={splitPaneId}
+            className="tasks-split-splitter"
+          />
         )}
 
         {showRightPane && rightPaneElement}

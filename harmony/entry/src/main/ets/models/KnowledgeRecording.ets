@@ -7,6 +7,19 @@ import type { MeetingJournal, MeetingRoomIO } from './MeetingRoom';
 import { MeetingRoom, newMeetingJournal } from './MeetingRoom';
 import { NativeRecording } from '../platform/NativeRecording';
 import type { NativeRecordingStop } from '../platform/NativeRecording';
+import {
+  appendRollingSegment,
+  createRollingRecordingState,
+  eraseTrailingRollingWindow,
+  ROLLING_ERASE_MS,
+  ROLLING_PCM_BYTES_PER_SECOND,
+  totalRollingDurationSec
+} from '../core/MeetingTapes';
+import type {
+  RollingEraseResult,
+  RollingRecordingState,
+  RollingSegment
+} from '../core/MeetingTapes';
 
 const MAX_TRANSCRIPT_BYTES: number = 4 * 1024 * 1024 - 4096;
 const MAX_DURATION_SECONDS: number = 60 * 60;
@@ -223,6 +236,14 @@ export class KnowledgeRecording {
   @Trace transcript: string = '';
   @Trace playingId: string = '';
   @Trace roomSpeechProblem:string='';
+  @Trace rollingModeEnabled: boolean = false;
+  @Trace rollingSegments: RollingSegment[] = [];
+  @Trace rollingDurationSec: number = 0;
+  @Trace rollingErasedCount: number = 0;
+  @Trace rollingLastEraseAtMs: number = 0;
+  @Trace rollingErasing: boolean = false;
+  private rollingState: RollingRecordingState = createRollingRecordingState(false, 0);
+  private rollingSegmentCounter: number = 0;
   readonly room:MeetingRoom=new MeetingRoom();
   private playbackRevision: number = 0;
 
@@ -259,9 +280,19 @@ export class KnowledgeRecording {
   }
 
   /** Stops capture and transcription even when their views remain mounted in the background. */
-  static async backgroundAll(): Promise<void> {
+  static onRecordingLiveEvent: ((active: boolean, id: string, topic: string, phase: string, startedAtMs: number, participant: boolean) => void) | undefined = undefined;
+  static onUploadLifecycle: ((active: boolean, id: string) => void) | undefined = undefined;
+
+  static hasActiveCapture(): boolean {
+    for (const model of KnowledgeRecording.liveModels) {
+      if (model.captureState === 'recording') return true;
+    }
+    return false;
+  }
+
+  static async backgroundAll(keepRecordingAlive: boolean = false): Promise<void> {
     await Promise.all(Array.from(KnowledgeRecording.liveModels).map(async (model: KnowledgeRecording): Promise<void> => {
-      try { await model.stopForBackground(); } catch (_) { }
+      try { await model.stopForBackground(keepRecordingAlive); } catch (_) { }
     }));
   }
 
@@ -629,13 +660,27 @@ export class KnowledgeRecording {
       if (entry.roomRole) this.attachRoom(entry,snapshot);
       if (invited || hub) {
         await this.platform.startRoomSpeech((from:number,to:number,text:string) => {
-          if (this.isLocalCurrent(snapshot) && this.entry?.id===entry.id) this.room.line(from,to,text).catch(() => {});
+          if (this.isLocalCurrent(snapshot) && this.entry?.id===entry.id) {
+            this.room.line(from,to,text).catch(() => {});
+            if (this.rollingModeEnabled && text.trim()) {
+              const baseMs = Number.isFinite(Date.parse(entry.startedAt)) ? Date.parse(entry.startedAt) : Date.now();
+              const segStartMs = baseMs + Math.max(0, Math.round(from * 1000));
+              const segEndMs = baseMs + Math.max(Math.round(from * 1000), Math.round(to * 1000));
+              const segBytes = Math.max(0, Math.round(Math.max(0, to - from) * ROLLING_PCM_BYTES_PER_SECOND));
+              this.recordRollingSegment(segStartMs, segEndMs, segBytes, text.trim()).catch(() => undefined);
+            }
+          }
         },() => { if (this.isLocalCurrent(snapshot) && this.entry?.id===entry.id) this.roomSpeechProblem='phone_meeting_speech_unavailable'; });
         if (task!==this.activeTask || !this.isLocalCurrent(snapshot)) { await this.platform.stop(); return false; }
       }
       await this.platform.start(context, recordingId, (reason: string) => { this.stopForCaptureFailure(reason).catch(() => undefined); },invitedRole==='participant' && invited,hub ? (samples:number):void=>this.hubAudio.captured(samples) : undefined,inputId);
       if (task !== this.activeTask || !this.isLocalCurrent(snapshot)) { await this.stopEntry(entry, true); return false; }
-      this.captureState = 'recording'; if (entry.roomRole) this.room.sync().catch(() => {}); return true;
+      this.captureState = 'recording';
+      try {
+        const startedMs = Date.parse(entry.startedAt);
+        KnowledgeRecording.onRecordingLiveEvent?.(true, entry.id, entry.title, 'recording', Number.isFinite(startedMs) ? startedMs : Date.now(), invitedRole === 'participant' && invited);
+      } catch (_) {}
+      if (entry.roomRole) this.room.sync().catch(() => {}); return true;
     } catch (failure) {
       const current = this.entry, failureFields = failure as Object as Record<string, Object>;
       let stopped = failureFields['recordingStop'] ? failureFields['recordingStop'] as Object as NativeRecordingStop : undefined;
@@ -674,9 +719,9 @@ export class KnowledgeRecording {
     return this.stopEntry(current, false);
   }
 
-  async stopForBackground(): Promise<void> {
+  async stopForBackground(keepRecordingAlive: boolean = false): Promise<void> {
     if (this.playingId) await this.stopPlayback();
-    if (this.captureState === 'recording' || this.captureState === 'requesting') {
+    if (!keepRecordingAlive && (this.captureState === 'recording' || this.captureState === 'requesting')) {
       this.activeTask++;
       if (this.captureState === 'recording') await this.stop();
       else {
@@ -705,6 +750,7 @@ export class KnowledgeRecording {
     const stopped = copyEntry(current);
     let result: NativeRecordingStop = stoppedResult || { path: '', bytes: stopped.audioBytes, duration: stopped.duration };
     if (!stoppedResult) { try { result = await this.platform.stop(); } catch (_) { } }
+    try { KnowledgeRecording.onRecordingLiveEvent?.(false, current.id, current.title, 'none', 0, false); } catch (_) {}
     stopped.audioBytes = Math.max(0, Math.min(result.bytes, 115200000));
     stopped.duration = Math.max(0, Math.min(result.duration, MAX_DURATION_SECONDS));
     stopped.endedAt = new Date().toISOString(); stopped.captureState = 'stopped'; stopped.interrupted = stale;
@@ -720,6 +766,23 @@ export class KnowledgeRecording {
       this.error = saved ? stopped.error : 'knowledge_storage_unavailable';
       if(stopped.askedTranscription==='hub')this.hubAudio.finish(Math.floor(stopped.audioBytes/2));
       if (stopped.roomRole && this.room.active) this.room.finish(stopped.endedAt).catch(() => {});
+      if (this.rollingModeEnabled && stopped.audioBytes > 0) {
+        const startedMs = Number.isFinite(Date.parse(stopped.startedAt)) ? Date.parse(stopped.startedAt) : Date.now() - Math.round(stopped.duration * 1000);
+        const endedMs = Number.isFinite(Date.parse(stopped.endedAt)) ? Date.parse(stopped.endedAt) : Date.now();
+        const existingSegs = this.rollingState.segments;
+        const lastEndMs = existingSegs.length > 0 ? existingSegs[existingSegs.length - 1].endedAtMs : 0;
+        if (lastEndMs < endedMs - 1000) {
+          this.recordRollingSegment(
+            Math.max(startedMs, lastEndMs),
+            Math.max(startedMs, endedMs),
+            stopped.audioBytes,
+            stopped.transcript || '',
+            false,
+            result.path || '',
+            endedMs
+          ).catch(() => undefined);
+        }
+      }
     }
     return stopped.audioBytes > 0 && saved;
   }
@@ -860,6 +923,7 @@ export class KnowledgeRecording {
     }
     const attempted = copyEntry(pending);
     const path = '/api/v1/recordings/' + current.id.toLowerCase();
+    try { KnowledgeRecording.onUploadLifecycle?.(true, current.id); } catch (_) {}
     try {
       // Recording PUT is documented as an idempotent full-state write, not a client_ops receipt route.
       // The manifest journals this exact body/id/revision before dispatch and records the server status after reply.
@@ -882,6 +946,8 @@ export class KnowledgeRecording {
       attempted.uploadError = status === 410 ? 'knowledge_recording_deleted' : unknown ? 'knowledge_recording_upload_unknown' : 'knowledge_recording_upload_failed';
       await this.persistLocal(attempted, local);
       return false;
+    } finally {
+      try { KnowledgeRecording.onUploadLifecycle?.(false, current.id); } catch (_) {}
     }
   }
 
@@ -978,6 +1044,134 @@ export class KnowledgeRecording {
     if (this.entry?.id === current.id) {
       this.entry = current; this.captureState = current.captureState; this.transcriptionState = current.transcriptionState;
       this.uploadState = current.uploadState; this.transcript = current.transcript;
+    }
+  }
+
+  private syncRollingTraces(): void {
+    this.rollingModeEnabled = this.rollingState.enabled;
+    this.rollingSegments = this.rollingState.segments.slice();
+    this.rollingDurationSec = totalRollingDurationSec(this.rollingState.segments);
+    this.rollingErasedCount = this.rollingState.erasedCount;
+    this.rollingLastEraseAtMs = this.rollingState.lastErasedAtMs;
+  }
+
+  setRollingMode(enabled: boolean, nowMs: number = Date.now()): void {
+    this.rollingState = {
+      enabled,
+      startedAtMs: enabled ? (this.rollingState.startedAtMs || nowMs) : 0,
+      windowMs: this.rollingState.windowMs,
+      segments: this.rollingState.segments,
+      erasedCount: this.rollingState.erasedCount,
+      lastErasedAtMs: this.rollingState.lastErasedAtMs
+    };
+    this.syncRollingTraces();
+  }
+
+  async recordRollingSegment(
+    startedAtMs: number,
+    endedAtMs: number,
+    audioBytes: number,
+    text: string = '',
+    kept: boolean = false,
+    filePath: string = '',
+    nowMs: number = Date.now()
+  ): Promise<void> {
+    const seg: RollingSegment = {
+      id: 'roll-' + String(++this.rollingSegmentCounter),
+      index: this.rollingSegmentCounter,
+      startedAtMs,
+      endedAtMs: Math.max(startedAtMs, endedAtMs),
+      audioBytes: Math.max(0, Math.trunc(audioBytes)),
+      text,
+      kept,
+      filePath
+    };
+    const appended = appendRollingSegment(this.rollingState, seg, nowMs);
+    this.rollingState = appended.state;
+    this.syncRollingTraces();
+    const expiredFiles = appended.prunedSegments
+      .map((s: RollingSegment) => s.filePath)
+      .filter((p: string) => p.length > 0);
+    if (expiredFiles.length > 0 && typeof this.platform.truncateTrailingAudio === 'function') {
+      await this.platform.truncateTrailingAudio('', 0, expiredFiles).catch(() => -1);
+    }
+  }
+
+  canEraseLastTenMinutes(): boolean {
+    if (this.rollingErasing) return false;
+    return this.rollingSegments.length > 0 || (!!this.entry && (this.entry.audioBytes > 0 || this.captureState === 'recording'));
+  }
+
+  /**
+   * Erases the trailing 10 minutes of rolling recording segments safely on-disk and in-memory,
+   * failing cleanly without false success if on-disk truncation fails, and trimming/rebuilding
+   * `updated.transcript` from surviving segments so erased speech never lingers.
+   */
+  async eraseLastTenMinutes(nowMs: number = Date.now()): Promise<RollingEraseResult> {
+    this.rollingErasing = true;
+    try {
+      const result = eraseTrailingRollingWindow(this.rollingState, nowMs, ROLLING_ERASE_MS);
+      const removedFiles = result.removedSegments
+        .map((seg: RollingSegment) => seg.filePath)
+        .filter((p: string) => p.length > 0);
+      const tenMinBytes = Math.floor((ROLLING_ERASE_MS / 1000) * ROLLING_PCM_BYTES_PER_SECOND);
+      const bytesToDrop = result.trimmedBytes > 0 ? result.trimmedBytes : tenMinBytes;
+
+      const current = this.entry;
+      const snapshot = this.local;
+      if (current) {
+        if (typeof this.platform.truncateTrailingAudio !== 'function') {
+          throw new Error('rolling_erase_failed');
+        }
+        const remainingBytes = await this.platform.truncateTrailingAudio(current.id, bytesToDrop, removedFiles);
+        if (remainingBytes < 0) {
+          throw new Error('rolling_erase_failed');
+        }
+        this.rollingState = result.state;
+        this.syncRollingTraces();
+
+        const updated = copyEntry(current);
+        const priorAudioBytes = updated.audioBytes;
+        updated.audioBytes = remainingBytes;
+        updated.duration = remainingBytes / ROLLING_PCM_BYTES_PER_SECOND;
+        const maxSec = updated.duration;
+        if (updated.uploadBody && updated.uploadBody.segments.length > 0) {
+          updated.uploadBody.segments = updated.uploadBody.segments.filter(
+            (s: KnowledgeRecordingSegment) => s.start < maxSec && s.end <= maxSec + 0.001
+          );
+          updated.uploadBody.duration = updated.duration;
+          updated.transcript = updated.uploadBody.segments
+            .map((s: KnowledgeRecordingSegment) => s.text.trim())
+            .filter((t: string) => t.length > 0)
+            .join('\n');
+        } else if (result.state.segments.some((s: RollingSegment) => s.text.trim().length > 0)) {
+          updated.transcript = result.state.segments
+            .map((s: RollingSegment) => s.text.trim())
+            .filter((t: string) => t.length > 0)
+            .join('\n');
+        } else if (updated.audioBytes === 0 || updated.audioBytes < priorAudioBytes) {
+          // Audio was truncated with no surviving timestamped segments: never retain erased speech.
+          updated.transcript = '';
+        }
+        if (snapshot && this.isLocalCurrent(snapshot)) {
+          await this.persistLocal(updated, snapshot).catch(() => undefined);
+        } else if (this.entry?.id === updated.id) {
+          this.entry = updated;
+          this.transcript = updated.transcript;
+        }
+      } else {
+        if (removedFiles.length > 0 && typeof this.platform.truncateTrailingAudio === 'function') {
+          const res = await this.platform.truncateTrailingAudio('', 0, removedFiles);
+          if (res < 0) {
+            throw new Error('rolling_erase_failed');
+          }
+        }
+        this.rollingState = result.state;
+        this.syncRollingTraces();
+      }
+      return result;
+    } finally {
+      this.rollingErasing = false;
     }
   }
 

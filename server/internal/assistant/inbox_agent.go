@@ -416,7 +416,7 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 		todoID      string
 		chat        string
 		styleTarget ownerStyleTarget
-		prompt      func(*prompts.KBContext, bool, []prompts.InboxHandoffTarget, []string) string
+		prompt      func(*prompts.KBContext, bool, []prompts.InboxHandoffTarget, ownerStyleGuidance) string
 		carried     int // the agent's told count when the first message was made: it carries the notes queued up to it
 		// Reservation fields let a per-start policy veto return this item to queued without consuming an outward start.
 		turn, previousTurn, previousState string
@@ -454,12 +454,16 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 		a.KnowledgeDir = s.kb.dir // the heading of what the knowledge base knows names where it is
 		turn := rand.Text()
 		it.Agent.ProcessingTurn = turn
-		jobs = append(jobs, job{it: it, todoID: todoID, chat: b.kbChatOf(it), styleTarget: b.ownerStyleTargetLocked(it), prompt: func(kbc *prompts.KBContext, allowKBContext bool, targets []prompts.InboxHandoffTarget, styleSamples []string) string {
+		jobs = append(jobs, job{it: it, todoID: todoID, chat: b.kbChatOf(it), styleTarget: b.ownerStyleTargetLocked(it), prompt: func(kbc *prompts.KBContext, allowKBContext bool, targets []prompts.InboxHandoffTarget, style ownerStyleGuidance) string {
 			if allowKBContext {
 				a.KnowledgeDir = s.kb.dir // the heading of what the knowledge base knows names where it is
-				if len(styleSamples) > 0 {
-					a.OwnerStyleSamples = styleSamples
-					a.OwnerStyleTag = newOwnerStyleTag(styleSamples)
+				if len(style.Samples) > 0 {
+					a.OwnerStyleSamples = style.Samples
+					a.OwnerStyleTag = newOwnerStyleTag(style.Samples, style.Profile)
+				}
+				if style.Profile != "" {
+					a.OwnerStyleProfile = style.Profile
+					a.OwnerStyleProfileTag = newOwnerStyleProfileTag(a.OwnerStyleTag, style.Samples, style.Profile)
 				}
 			}
 			a.KB = kbc
@@ -535,12 +539,16 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 				j.styleTarget = b.ownerStyleTargetLocked(j.it)
 				j.carried = a.told
 				j.contentVersion = replyPolicyContentVersion(j.it)
-				j.prompt = func(kbc *prompts.KBContext, allowKBContext bool, targets []prompts.InboxHandoffTarget, styleSamples []string) string {
+				j.prompt = func(kbc *prompts.KBContext, allowKBContext bool, targets []prompts.InboxHandoffTarget, style ownerStyleGuidance) string {
 					if allowKBContext {
 						promptAgent.KnowledgeDir = s.kb.dir
-						if len(styleSamples) > 0 {
-							promptAgent.OwnerStyleSamples = styleSamples
-							promptAgent.OwnerStyleTag = newOwnerStyleTag(styleSamples)
+						if len(style.Samples) > 0 {
+							promptAgent.OwnerStyleSamples = style.Samples
+							promptAgent.OwnerStyleTag = newOwnerStyleTag(style.Samples, style.Profile)
+						}
+						if style.Profile != "" {
+							promptAgent.OwnerStyleProfile = style.Profile
+							promptAgent.OwnerStyleProfileTag = newOwnerStyleProfileTag(promptAgent.OwnerStyleTag, style.Samples, style.Profile)
 						}
 					}
 					promptAgent.KB = kbc
@@ -564,20 +572,20 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 			continue
 		}
 		var kbc *prompts.KBContext
-		var styleSamples []string
+		var style ownerStyleGuidance
 		if allowKBContext {
 			if j.chat != "" {
 				kbc = s.kbChatContext(ctx, j.chat)
 			}
 			if !j.styleTarget.empty() {
-				styleSamples = s.ownerStyleSamplesWithVisibility(ctx, j.styleTarget, jobCfg.Visibility)
+				style = s.ownerStyleGuidanceWithVisibility(ctx, j.styleTarget, jobCfg.Visibility)
 			}
 		}
 		targets := s.inboxPromptHandoffTargets(ctx, j.todoID)
 		cctx, cancel := context.WithTimeout(ctx, inboxAgentStartWait)
 		promptCfg := cfg
 		promptCfg.ReadProfile = jobCfg.Agent.ReadProfile // the profile that actually governed this rebuilt prompt
-		machineID, sessionID, err := s.startInboxAgentAuthorized(cctx, promptCfg, j.it, j.prompt(kbc, allowKBContext, targets, styleSamples), j.contentVersion, j.turn)
+		machineID, sessionID, err := s.startInboxAgentAuthorized(cctx, promptCfg, j.it, j.prompt(kbc, allowKBContext, targets, style), j.contentVersion, j.turn)
 		cancel()
 		if errors.Is(err, errInboxStartAuthorization) {
 			// No outward session was created. Return the reservation to queued without consuming its attempt budget.

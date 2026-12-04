@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/deeplink"
@@ -135,7 +136,8 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		t.WaitInputID = ""
 		t.BackendStartDigest = ""
 		t.WorkspaceError = nil
-		asked := strings.TrimSpace(t.Permission) // the caller's own, before read-only replaces it
+		requestedPermission := strings.TrimSpace(t.Permission)
+		asked := requestedPermission // the caller's own, before read-only replaces it
 		if t.Readonly {
 			asked = ""
 		}
@@ -169,6 +171,27 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		t.Model = strings.TrimSpace(t.Model)
 		t.Speed = strings.TrimSpace(t.Speed)
 		t.Permission = strings.TrimSpace(t.Permission)
+		if t.AgyMode != nil {
+			v := strings.TrimSpace(*t.AgyMode)
+			if !agentprompt.ValidAgyMode(v) {
+				return "", fmt.Errorf("task %d: agy_mode %q must be empty, %q, %q or %q", i+1, *t.AgyMode, agentprompt.AgyModeBoost, agentprompt.AgyModeGoal, agentprompt.AgyModeTeamwork)
+			}
+			if v != "" {
+				var extra []string
+				if scope == nil {
+					extra = append(extra, sessionID)
+				} else {
+					extra = append(extra, scope.task.Origin)
+					if scope.task.Supervision != nil {
+						extra = append(extra, scope.task.Supervision.Supervisor)
+					}
+				}
+				if origin, guest := s.taskOriginAndGuestFor(ctx, t, extra...); guest || origin == OriginInbox {
+					return "", fmt.Errorf("task %d: agy_mode is not allowed in %s conversations", i+1, agyRestrictionLabel(origin, guest))
+				}
+			}
+			t.AgyMode = &v
+		}
 		if t.Pool = strings.TrimSpace(t.Pool); t.Pool != "" {
 			if err := s.applyTaskPool(ctx, t); err != nil {
 				return "", fmt.Errorf("task %d: %w", i+1, err)
@@ -382,7 +405,16 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 				if providerSwitch {
 					if pred, ok := s.todoPredecessor(ctx, prevTodo); ok {
 						srcPerm := cmp.Or(pred.permission(), "default")
-						if asked == "" && (!t.Readonly || srcPerm == "plan") {
+						// A plan predecessor is always the read-only ceiling, even in prompt mode where
+						// normalizeReadonlyPermission already replaced an explicit input with default.
+						// A bypass predecessor keeps bypass only when no explicit mode was named and the
+						// target runs allow-all; every other read-only source stays narrowed.
+						inherit := asked == ""
+						if t.Readonly {
+							inherit = srcPerm == "plan" ||
+								requestedPermission == "" && srcPerm == "bypassPermissions" && fitOK && fit.allowAll()
+						}
+						if inherit {
 							t.Permission = srcPerm
 							cp := t.Permission
 							t.CallerPermission = &cp
@@ -845,6 +877,7 @@ func samePendingWork(pending, release PlanTask) bool {
 		pending.Supervisor == release.Supervisor && pending.Role == release.Role && pending.PartOf == release.PartOf &&
 		pending.Launcher == release.Launcher && pending.Model == release.Model && pending.Tier == release.Tier &&
 		pending.Effort == release.Effort && pending.Speed == release.Speed && reflect.DeepEqual(pending.Ultracode, release.Ultracode) &&
+		reflect.DeepEqual(pending.AgyMode, release.AgyMode) &&
 		slices.Equal(pending.After, release.After) && reflect.DeepEqual(pending.BlockedByPR, release.BlockedByPR) &&
 		reflect.DeepEqual(pending.Workspace, release.Workspace)
 }
@@ -929,6 +962,19 @@ func applyPlanEdit(t *PlanTask, e PlanTask) {
 	if e.Ultracode != nil {
 		t.Ultracode = e.Ultracode
 	}
+	if e.AgyMode != nil {
+		t.AgyMode = copyString(e.AgyMode)
+	}
+}
+
+func agyRestrictionLabel(origin string, guest bool) string {
+	if guest {
+		return "guest"
+	}
+	if origin == OriginInbox {
+		return "origin:inbox"
+	}
+	return "restricted"
 }
 
 func (s *Service) writePlanStartErr(w http.ResponseWriter, r *http.Request, err error) {

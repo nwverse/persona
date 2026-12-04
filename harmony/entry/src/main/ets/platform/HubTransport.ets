@@ -7,7 +7,7 @@ import { bundleManager } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { i18n } from '@kit.LocalizationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { AGENT_MESSAGE_HOLD, isAgentMessagePost, heldReceipt202, hubUserMessage, planOverlapRef, publicMutationError, writeResultUnknown } from '../core/TransportPolicy';
+import { AGENT_MESSAGE_HOLD, CLOSEOUT_MARKDOWN_FEATURE, isAgentMessagePost, heldReceipt202, hubUserMessage, planOverlapRef, publicMutationError, writeResultUnknown } from '../core/TransportPolicy';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { cert } from '@kit.DeviceCertificateKit';
 import { connection, socket } from '@kit.NetworkKit';
@@ -71,8 +71,9 @@ export class HttpFailure extends Error {
   readonly todoId: string;
   readonly todoTitle: string;
   readonly todoUrl: string;
+  readonly rawBody: string;
   constructor(status: number, code: string, resultUnknown: boolean = false, resultPending: boolean = false, userMessage: string = '', requestId: string = '',
-    todoId: string = '', todoTitle: string = '', todoUrl: string = '') {
+    todoId: string = '', todoTitle: string = '', todoUrl: string = '', rawBody: string = '') {
     super(code || 'request_failed');
     this.name = 'HttpFailure';
     this.status = status;
@@ -84,6 +85,7 @@ export class HttpFailure extends Error {
     this.todoId = todoId;
     this.todoTitle = todoTitle;
     this.todoUrl = todoUrl;
+    this.rawBody = rawBody;
   }
 }
 
@@ -258,6 +260,25 @@ function errorCode(body: string, path: string, method: string, status: number): 
 }
 
 export class HubTransport {
+  private static sessionPathPreference: rcp.SessionPathPreference = 'auto';
+  static setSessionPathPreference(preference: rcp.SessionPathPreference): void {
+    if (preference === 'auto' || preference === 'mptcp' || preference === 'cellular-if-could') {
+      HubTransport.sessionPathPreference = preference;
+    }
+  }
+  static getSessionPathPreference(): rcp.SessionPathPreference {
+    return HubTransport.sessionPathPreference;
+  }
+  private createRcpSession(): rcp.Session {
+    const preference = HubTransport.sessionPathPreference;
+    if (!this.proxy && preference !== 'auto') {
+      try {
+        const config: rcp.SessionConfiguration = { sessionPathPreference: preference };
+        return rcp.createSession(config);
+      } catch (_) {}
+    }
+    return rcp.createSession();
+  }
   private readonly endpoint: ParsedEndpoint;
   private readonly hubId: string;
   private readonly token: string;
@@ -356,7 +377,11 @@ export class HubTransport {
   hello(features: string[]): boolean {
     const identity = JSON.parse(JSON.stringify(this.clientMetadata())) as Record<string, Object>;
     identity['type'] = 'client_hello';
-    identity['features'] = features.concat([AGENT_MESSAGE_HOLD, 'session_live', 'session_live_tools']);
+    const advertised: string[] = features.slice();
+    for (const flag of [AGENT_MESSAGE_HOLD, 'session_live', 'session_live_tools', CLOSEOUT_MARKDOWN_FEATURE]) {
+      if (!advertised.includes(flag)) advertised.push(flag);
+    }
+    identity['features'] = advertised;
     identity['locale'] = clientLocale(i18n.getSystemLanguage());
     identity['client_protocol'] = CLIENT_PROTOCOL;
     identity['min_hub_protocol'] = MIN_HUB_PROTOCOL;
@@ -421,17 +446,45 @@ export class HubTransport {
     }
     const messagePost = isAgentMessagePost(verb, path);
     if (messagePost) headers['X-Persona-Features'] = AGENT_MESSAGE_HOLD;
+    else if (verb === 'GET' && !headers['X-Persona-Features']) headers['X-Persona-Features'] = CLOSEOUT_MARKDOWN_FEATURE;
     if (body !== undefined) headers['Content-Type'] = contentType;
     if (opId) {
       if (!/^[A-Za-z0-9._:-]{1,128}$/.test(opId)) throw new Error('invalid_operation_id');
       headers['X-Persona-Op-Id'] = opId; headers[legacyOperationHeader] = opId;
     }
-    const session = rcp.createSession(); this.requests.add(session);
+    const session = this.createRcpSession(); this.requests.add(session);
     const request = new rcp.Request(target, verb as rcp.HttpMethod, headers, body);
-    // Git pull allows the Hub 90 seconds, and checkout creation/removal may wait longer on its host.
-    const worktreeRequest = verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/worktree\/(create|delete|add|remove)$/.test(path);
-    const pullRequest = verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/git\/pull$/.test(path);
-    const responseTimeout = worktreeRequest ? 165000 : pullRequest ? 100000 : transferTimeout;
+    // Long-running machine endpoints: zip/copy (10m), worktree add/create/remove/delete (165s),
+    // file write/mkdir/content (2m), git pull (100s), and close_finished (60s).
+    const pathOnly = path.split('?')[0];
+    const fileLongRequest = verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/files\/(zip|copy)$/.test(pathOnly);
+    const worktreeRequest = verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/worktree\/(create|delete|add|remove)$/.test(pathOnly);
+    const fileEditRequest = (verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/files\/(write|mkdir)$/.test(pathOnly)) ||
+      (verb === 'PUT' && /^\/api\/v1\/machines\/[^/]+\/files\/content$/.test(pathOnly));
+    const pullRequest = verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/git\/pull$/.test(pathOnly);
+    const closeFinishedRequest = verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/panes\/close_finished$/.test(pathOnly);
+    const storageLongRequest = verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/(storage\/trash\/purge|cleanup)$/.test(pathOnly);
+    const doctorFixRequest = verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/doctor\/fix$/.test(pathOnly);
+    const storageTrashRequest = verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/storage\/trash$/.test(pathOnly);
+    const offloadRunRequest = verb === 'POST' && /^\/api\/v1\/extensions\/[^/]+\/-\/offload\/[^/]+\/run$/.test(pathOnly);
+    const doctorOrPhoneScreenRequest = (verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/computer\/phone-screen$/.test(pathOnly)) ||
+      (verb === 'GET' && /^\/api\/v1\/machines\/[^/]+\/doctor$/.test(pathOnly));
+    const machineOpsMidRequest = (verb === 'GET' && /^\/api\/v1\/machines\/[^/]+\/(desktop|computer)$/.test(pathOnly)) ||
+      (verb === 'PUT' && /^\/api\/v1\/machines\/[^/]+\/(computer|engine)$/.test(pathOnly)) ||
+      (verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/(computer\/(install|grant|cancel|lock|unlocking)|storage\/trash\/undo)$/.test(pathOnly));
+    const clipboardOrInventoryRequest = ((verb === 'GET' || verb === 'PUT' || verb === 'POST') &&
+      /^\/api\/v1\/machines\/[^/]+\/(?:computer\/)?clipboard$/.test(pathOnly)) ||
+      (verb === 'GET' && /^\/api\/v1\/extensions\/[^/]+\/-\/offload\/[^/]+\/inventory$/.test(pathOnly));
+    const responseTimeout = fileLongRequest ? 600000
+      : worktreeRequest ? 165000
+      : (fileEditRequest || storageLongRequest) ? 120000
+      : pullRequest ? 100000
+      : doctorFixRequest ? 65000
+      : (closeFinishedRequest || storageTrashRequest) ? 60000
+      : (offloadRunRequest || doctorOrPhoneScreenRequest) ? 50000
+      : machineOpsMidRequest ? 35000
+      : clipboardOrInventoryRequest ? 25000
+      : transferTimeout;
     request.configuration = { transfer: { autoRedirect: false, timeout: { connectMs: REQUEST_TIMEOUT_MS, transferMs: responseTimeout, inactivityMs: responseTimeout } },
       security: { remoteValidation: this.pin ? (context: rcp.ValidationContext) => this.validateContextPin(context) : 'system' } };
     if (this.proxy) request.configuration.proxy = { url: 'http://' + this.proxy.host + ':' + this.proxy.port,
@@ -457,7 +510,7 @@ export class HubTransport {
       if (denied) throw new HttpFailure(denied.status, denied.code, !['GET','HEAD'].includes(verb) && denied.status >= 200 && denied.status < 300);
       if (response.statusCode >= 300 && response.statusCode < 400) throw new HttpFailure(response.statusCode, 'redirect_refused');
       const text = response.statusCode < 200 || response.statusCode >= 300 ? utf8String(bytes, false) : '';
-      if (response.statusCode === 202 && !['GET', 'HEAD'].includes(verb) && !acceptTransfer) {
+      if (response.statusCode === 202 && !['GET', 'HEAD'].includes(verb) && !acceptTransfer && !offloadRunRequest) {
         const state = messagePost ? heldReceipt202(utf8String(bytes, false), opId) : 'pending';
         if (state !== 'held') throw new HttpFailure(202, state === 'unknown' ? 'result_unknown' : 'pending', true, state === 'pending');
       }
@@ -467,12 +520,12 @@ export class HubTransport {
         const overlap = planOverlapRef(verb, path, response.statusCode, text);
         throw new HttpFailure(response.statusCode, errorCode(text, path, verb, response.statusCode),
           !['GET', 'HEAD'].includes(verb) && writeResultUnknown(response.statusCode, text, pullRequest), false, userMessage, requestId,
-          overlap?.todoId || '', overlap?.todoTitle || '', overlap?.todoUrl || '');
+          overlap?.todoId || '', overlap?.todoTitle || '', overlap?.todoUrl || '', text);
       }
       const responseType = response.headers['content-type'] || response.headers['Content-Type'];
       return { data: toArrayBuffer(bytes), contentType: typeof responseType === 'string' ? responseType : '' };
     } catch (error) {
-      if (error instanceof HttpFailure) throw new HttpFailure(error.status, error.code, error.resultUnknown || (dispatched && !['GET', 'HEAD'].includes(verb) && (error.status === 0 || error.status >= 300 && error.status < 400)), error.resultPending, error.userMessage, error.requestId, error.todoId, error.todoTitle, error.todoUrl);
+      if (error instanceof HttpFailure) throw new HttpFailure(error.status, error.code, error.resultUnknown || (dispatched && !['GET', 'HEAD'].includes(verb) && (error.status === 0 || error.status >= 300 && error.status < 400)), error.resultPending, error.userMessage, error.requestId, error.todoId, error.todoTitle, error.todoUrl, error.rawBody);
       const fields = error as Object as Record<string, Object>, code = fields ? fields['code'] : undefined;
       const diagnostic = overLimit ? 'response_too_large' : (code === 2300060 || code === 1007900060) && this.pin ? 'tls_' + this.pinValidation : typeof code === 'number' ? 'transport_failed_' + code : 'transport_failed';
       throw new HttpFailure(0, diagnostic, dispatched && !['GET', 'HEAD'].includes(verb));

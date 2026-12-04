@@ -53,11 +53,11 @@ func TestAgentGone(t *testing.T) {
 		}, orphanError},
 		{"hostless, interrupted, a wake is due", func(a *orphanAgent) {
 			a.c.Status, a.c.State = proto.StatusInterrupted, proto.StateUnknown
-			a.c.Work = &proto.WorkState{Phase: proto.WorkDone, WakeAt: &wake}
+			a.c.Work = &proto.WorkState{Phase: proto.WorkDone, WakeAt: wake}
 		}, ""},
 		{"hostless, interrupted, a continue is pending", func(a *orphanAgent) {
 			a.c.Status, a.c.State, a.c.TurnError = proto.StatusInterrupted, proto.StateUnknown, "overloaded"
-			a.c.Work = &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, WakeAt: &wake}
+			a.c.Work = &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, WakeAt: wake}
 		}, ""},
 		{"working", func(a *orphanAgent) { a.c.Status, a.c.State = proto.StatusWorking, proto.StateWorking }, ""},
 		{"starting", func(a *orphanAgent) { a.c.Starting = true }, ""},
@@ -65,10 +65,10 @@ func TestAgentGone(t *testing.T) {
 		{"a card waits", func(a *orphanAgent) { a.c.PendingInteractions = 1 }, ""},
 		{"needs you", func(a *orphanAgent) { a.c.State = proto.StateNeedsYou }, ""},
 		{"queued input", func(a *orphanAgent) { a.c.Queued = []string{"go on"} }, ""},
-		{"a wake is due", func(a *orphanAgent) { a.c.Work = &proto.WorkState{Phase: proto.WorkDone, WakeAt: &wake} }, ""},
+		{"a wake is due", func(a *orphanAgent) { a.c.Work = &proto.WorkState{Phase: proto.WorkDone, WakeAt: wake} }, ""},
 		{"a continue is pending", func(a *orphanAgent) {
 			a.c.TurnError = "overloaded"
-			a.c.Work = &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, WakeAt: &wake}
+			a.c.Work = &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, WakeAt: wake}
 		}, ""},
 		{"waits for CI", func(a *orphanAgent) { a.c.Work = &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal} }, ""},
 		{"waits out a usage limit", func(a *orphanAgent) {
@@ -380,8 +380,8 @@ func TestWorkOfInterrupted(t *testing.T) {
 		kept bool
 	}{
 		{"background running", proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal}, false},
-		{"its CLI goes on after a limit", proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, ResetsAt: &wake, Line: "limit resets at 10:00"}, true}, // no TurnErrorResumes: names its wait
-		{"the manager wakes it", proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: &wake}, true},
+		{"its CLI goes on after a limit", proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, ResetsAt: wake, Line: "limit resets at 10:00"}, true}, // no TurnErrorResumes: names its wait
+		{"the manager wakes it", proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, WakeAt: wake}, true},
 		{"waits for CI", proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI"}, true},
 		{"waits for the user", proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser}, true},
 		{"done", proto.WorkState{Phase: proto.WorkDone}, true},

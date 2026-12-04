@@ -44,7 +44,7 @@ import { isBackgroundSupervisor } from "../lib/background-supervisor";
 import { useRecentCount } from "../lib/sidebar-recent";
 import { useTagGroupFolds } from "../lib/use-tag-group-folds";
 import { countsLabel, directionExternal, directionHint, directionLabel, useDirectionNames, useLeaderCounts, userCheckLabel, visibleSectionCounts } from "../lib/direction-names";
-import { resolveSidebarDirections, sidebarConversations, SidebarDirectionsSection, type SidebarDirectionEntry } from "./SidebarDirections";
+import { resolveSidebarDirections, sidebarConversations, SidebarDirectionsSection, SidebarMainChatTasks, type SidebarDirectionEntry } from "./SidebarDirections";
 import { conversationPage } from "../lib/conversation-page";
 import { href, navigate, onLinkClick, showsSession, type Route } from "../lib/router";
 import { useScrollMemory } from "../lib/scroll-memory";
@@ -573,7 +573,11 @@ export function Sidebar({ route, onSearch, onNewAgent, onNavigate, workspaceActi
             folded={personaFolded}
             onToggle={togglePersona}
             // the main chat, first and pinned: never folded away with the other chats
-            pinned={!narrow && <div className="mb-1"><PersonaRow {...mainChat} row /></div>}
+            pinned={!narrow && (
+              <div className="mb-1">
+                <SidebarMainChatTasks id={assistant?.main} row={<PersonaRow {...mainChat} row />} reg={reg} hover={hover} go={go} onNavigate={onNavigate} />
+              </div>
+            )}
             // New chat lives with the chats it makes (#3231, after #2303 moved it above the main chat): the compose icon at
             // the end of the section's title, as on the phone's sidebar, folded or not
             right={

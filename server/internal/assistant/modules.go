@@ -297,21 +297,16 @@ func (s *Service) loadModules(mods []modapi.Module, off []string) {
 		mods = kernel.Builtin()
 	}
 	coreTools := reservedCoreToolNames()
-	coreRoutes := slices.Concat(s.routes, s.routeFallbacks)
-	var acceptedRoutes []string
-	check := func(routes, tools []string) error {
+	routes := &moduleRouteCheck{core: slices.Concat(s.routes, s.routeFallbacks)}
+	check := func(proposed, tools []string) error {
 		for _, name := range tools {
 			if coreTools[name] || compat.Tool(name) != name {
 				return fmt.Errorf("tool %q is a core tool's", name)
 			}
 		}
-		if err := checkModuleRoutes(coreRoutes, acceptedRoutes, routes); err != nil {
-			return err
-		}
-		// The kernel commits this module immediately after a nil result, so these routes belong to the next check's
-		// accepted set. A failed tool or route check returns before this append and reserves nothing.
-		acceptedRoutes = append(acceptedRoutes, routes...)
-		return nil
+		// The kernel commits this module immediately after a nil result, so a passed check keeps its routes for the
+		// next one. A failed tool or route check reserves nothing.
+		return routes.check(proposed)
 	}
 	s.modulesOff = slices.Clone(off)
 	s.modules = kernel.NewWithOptions(mods, kernel.LoadOptions{
@@ -344,31 +339,50 @@ func reservedCoreToolNames() map[string]bool {
 	return out
 }
 
-// checkModuleRoutes applies the real ServeMux registration rules without changing the live mux. The core and accepted
-// patterns are already valid; a proposed conflict or malformed pattern returns an error for the whole module.
-func checkModuleRoutes(core, accepted, proposed []string) error {
-	mux := http.NewServeMux()
-	register := func(pattern string) (err error) {
-		defer func() {
-			if r := recover(); r != nil {
-				err = fmt.Errorf("%v", r)
-			}
-		}()
-		mux.HandleFunc(pattern, func(http.ResponseWriter, *http.Request) {})
-		return nil
-	}
-	for _, patterns := range [][]string{core, accepted} {
-		for _, pattern := range patterns {
-			if err := register(pattern); err != nil {
-				return fmt.Errorf("existing route %q: %v", pattern, err)
+// moduleRouteCheck applies the real ServeMux registration rules to each module's routes without changing the live
+// mux. Its own mux holds the core's patterns and those of the modules accepted so far, which are valid; a proposed
+// conflict or malformed pattern refuses the whole module.
+//
+// The mux is built once per loadModules and each accepted module's patterns stay in it. Building a new one for every
+// module registered the whole core namespace again each time, about 580 patterns for each of 18 modules: 85-90% of
+// New's time, which every assistant test pays (#22060). A refused module may leave some of its patterns behind, so
+// the next check builds the mux again from the core and the accepted modules.
+type moduleRouteCheck struct {
+	core, accepted []string
+	mux            *http.ServeMux
+}
+
+func (c *moduleRouteCheck) check(proposed []string) error {
+	if c.mux == nil {
+		mux := http.NewServeMux()
+		for _, patterns := range [][]string{c.core, c.accepted} {
+			for _, pattern := range patterns {
+				if err := registerRoutePattern(mux, pattern); err != nil {
+					return fmt.Errorf("existing route %q: %v", pattern, err)
+				}
 			}
 		}
+		c.mux = mux
 	}
 	for _, pattern := range proposed {
-		if err := register(pattern); err != nil {
+		if err := registerRoutePattern(c.mux, pattern); err != nil {
+			c.mux = nil
 			return fmt.Errorf("route %q conflicts with a core or loaded module route: %v", pattern, err)
 		}
 	}
+	c.accepted = append(c.accepted, proposed...)
+	return nil
+}
+
+// registerRoutePattern adds pattern to mux, returning ServeMux's panic (a conflict or a malformed pattern) as an
+// error. A pattern that fails leaves mux as it was.
+func registerRoutePattern(mux *http.ServeMux, pattern string) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("%v", r)
+		}
+	}()
+	mux.HandleFunc(pattern, func(http.ResponseWriter, *http.Request) {})
 	return nil
 }
 

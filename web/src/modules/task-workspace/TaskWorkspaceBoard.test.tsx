@@ -8,9 +8,18 @@ import { t } from "../../i18n";
 import { credentialOwner } from "../../lib/api";
 import { MANAGER_HEADER } from "../../lib/manager-choice";
 import { reset } from "../../lib/store";
+import { RESIZE_STEP } from "../../ui/ResizeHandle";
+import {
+  TASKS_SPLIT_DEFAULT,
+  TASKS_SPLIT_MAX,
+  TASKS_SPLIT_MIN,
+  TASKS_SPLIT_WIDTH_KEY,
+} from "../../views/tasks/tasks-split-layout";
+import { TasksBasicPage } from "../../views/tasks/TasksBasicPage";
 import { clearWorkspaceCache, fetchWorkspaceBoard, getCachedWorkspaceSnapshot } from "./api";
 import { TaskWorkspaceBoard } from "./TaskWorkspaceBoard";
 import { TaskWorkspaceDetailContext } from "./TaskWorkspaceDetailContext";
+import { WorkspaceScopeContext } from "./WorkspaceScopeContext";
 import { buildSectionTaskTree } from "./workspace-tree";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -2233,5 +2242,339 @@ describe("TaskWorkspaceDetailContext", () => {
     await flush();
     expect(boardUrls.at(-1)).toBe("?repository=repo_alpha&repository=repo_beta&include_open_children=true");
     expect(host.querySelector('[data-testid="tw-scope-dir-dir_core"]')?.getAttribute("data-active")).toBe("true");
+  });
+
+  it("prioritizes clickable Direction at top of detail context, deduplicates matching or synthetic project labels, and shows distinct KB project only when explicitly bound (P4-18b)", async () => {
+    const openWorkspaceScope = vi.fn();
+
+    const makeDetail = (id: string): TaskDetailsResponse => ({
+      task: {
+        id: taskID(id),
+        manager: taskManagerID("team-mgr"),
+        title: "Structured detail context task" as never,
+        notes: "",
+        phase: "working",
+        created_at: "2026-12-01T08:00:00Z",
+        updated_at: "2026-12-01T11:00:00Z",
+        done_at: null,
+        quiet: false,
+        agents: [],
+      },
+      criteria: [],
+      rounds: [],
+      decisions: [],
+      links: [],
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = new URL(input, "http://hub.example.com");
+        if (url.pathname === "/api/v1/modules/task-workspace/board") {
+          return json({
+            ...FULL_BOARD,
+            status_groups: [
+              {
+                key: "in_progress",
+                total_count: 3,
+                visible_count: 3,
+                entries: [
+                  { todo_id: "todo_same_name" },
+                  { todo_id: "todo_no_explicit_project" },
+                  { todo_id: "todo_distinct_kb" },
+                ],
+              },
+            ],
+            direction_groups: [
+              {
+                direction_id: "dir_tasks_arch",
+                label: "Tasks Architecture Evolution",
+                counts: { needs_you: 0, in_progress: 3, pending_review: 0, waiting: 0, done: 0, total: 3 },
+                todo_ids: ["todo_same_name", "todo_no_explicit_project", "todo_distinct_kb"],
+              },
+            ],
+            project_groups: [
+              {
+                key: "dir_tasks_arch::same",
+                direction_id: "dir_tasks_arch",
+                project: "tasks-arch",
+                label: "  tasks architecture evolution  ",
+                repositories: [{ repo_id: "repo_main", label: "nwverse/persona" }],
+                todo_ids: ["todo_same_name"],
+                counts: { total: 1, open: 1, needs_you: 0 },
+              },
+              {
+                key: "dir_tasks_arch::synthetic_repo_group",
+                direction_id: "dir_tasks_arch",
+                label: "Synthetic Repo Group",
+                repositories: [{ repo_id: "repo_main", label: "nwverse/persona" }],
+                todo_ids: ["todo_no_explicit_project"],
+                counts: { total: 1, open: 1, needs_you: 0 },
+              },
+              {
+                key: "dir_tasks_arch::kb_design",
+                direction_id: "dir_tasks_arch",
+                project: "design-system",
+                label: "Design System Knowledge",
+                repositories: [{ repo_id: "repo_main", label: "nwverse/persona" }],
+                todo_ids: ["todo_distinct_kb"],
+                counts: { total: 1, open: 1, needs_you: 0 },
+              },
+            ],
+          });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/directions") {
+          return json({
+            manager: "team-mgr",
+            directions: [{ id: "dir_tasks_arch", name: "Tasks Architecture Evolution" }],
+          });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/repositories") {
+          return json({
+            manager: "team-mgr",
+            repositories: [{ id: "repo_main", name: "nwverse/persona", provider_name: "GitHub", url: "https://github.com/nwverse/persona" }],
+            catalog_revision: 1,
+          });
+        }
+        if (url.pathname.startsWith("/api/v1/modules/task-workspace/hierarchy/")) {
+          const id = url.pathname.split("/").pop()!;
+          return json({
+            task_id: id,
+            part_of: "",
+            children: ["todo_child_1"],
+            child_items: [
+              {
+                id: "todo_child_1",
+                manager: "team-mgr",
+                title: "Subtask item",
+                phase: "working",
+                updated_at: "2026-12-01T10:00:00Z",
+              },
+            ],
+          });
+        }
+        return json({});
+      }),
+    );
+
+    // Case 1: Same project label as direction (case/whitespace insensitive) -> deduplicates project row;
+    // Direction row is clickable and positioned BEFORE subtasks.
+    act(() =>
+      root.render(
+        <WorkspaceScopeContext.Provider value={{ activeDirectionId: "", openWorkspaceScope }}>
+          <TaskWorkspaceDetailContext
+            taskId="todo_same_name"
+            manager="team-mgr"
+            detail={makeDetail("todo_same_name")}
+            canWrite
+            onOpenTask={vi.fn()}
+            onMutated={vi.fn()}
+          />
+        </WorkspaceScopeContext.Provider>,
+      ),
+    );
+    await flush();
+
+    const metaSection = host.querySelector<HTMLElement>('[data-testid="tw-detail-workspace-meta"]')!;
+    const childrenSection = host.querySelector<HTMLElement>('[data-testid="tw-detail-children"]')!;
+    expect(metaSection).not.toBeNull();
+    expect(childrenSection).not.toBeNull();
+    expect(Boolean(metaSection.compareDocumentPosition(childrenSection) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+
+    const dirRow = host.querySelector('[data-testid="tw-detail-direction"]')!;
+    expect(dirRow.textContent).toContain(t("task-workspace.detail_direction"));
+    expect(dirRow.textContent).toContain("Tasks Architecture Evolution");
+    expect(host.querySelector('[data-testid="tw-detail-project"]')).toBeNull();
+
+    const dirBtn = host.querySelector<HTMLButtonElement>('[data-testid="tw-detail-direction-btn"]')!;
+    expect(dirBtn).not.toBeNull();
+    act(() => dirBtn.click());
+    expect(openWorkspaceScope).toHaveBeenCalledWith("dir_tasks_arch");
+
+    // Case 2: Synthetic project_group without explicit `pg.project` -> does NOT render project row.
+    act(() =>
+      root.render(
+        <WorkspaceScopeContext.Provider value={{ activeDirectionId: "", openWorkspaceScope }}>
+          <TaskWorkspaceDetailContext
+            taskId="todo_no_explicit_project"
+            manager="team-mgr"
+            detail={makeDetail("todo_no_explicit_project")}
+            canWrite
+            onOpenTask={vi.fn()}
+            onMutated={vi.fn()}
+          />
+        </WorkspaceScopeContext.Provider>,
+      ),
+    );
+    await flush();
+    expect(host.querySelector('[data-testid="tw-detail-direction"]')?.textContent).toContain("Tasks Architecture Evolution");
+    expect(host.querySelector('[data-testid="tw-detail-project"]')).toBeNull();
+
+    // Case 3: Distinct explicit KB project (`pg.project` set and label differs from direction) -> renders KB project row.
+    act(() =>
+      root.render(
+        <WorkspaceScopeContext.Provider value={{ activeDirectionId: "", openWorkspaceScope }}>
+          <TaskWorkspaceDetailContext
+            taskId="todo_distinct_kb"
+            manager="team-mgr"
+            detail={makeDetail("todo_distinct_kb")}
+            canWrite
+            onOpenTask={vi.fn()}
+            onMutated={vi.fn()}
+          />
+        </WorkspaceScopeContext.Provider>,
+      ),
+    );
+    await flush();
+    const projectRow = host.querySelector('[data-testid="tw-detail-project"]')!;
+    expect(projectRow).not.toBeNull();
+    expect(projectRow.textContent).toContain(t("task-workspace.detail_kb_project"));
+    expect(projectRow.textContent).toContain("Design System Knowledge");
+  });
+
+  it("supports shared 284px resizable split width, collapse hiding splitter, hostRendersDetail, and direction tree hierarchy (P4-18a)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = new URL(String(input), "http://localhost");
+        if (url.pathname === "/api/v1/modules/task-workspace/board") return json(FULL_BOARD);
+        if (url.pathname === "/api/v1/modules/task-workspace/directions") {
+          return json({ directions: [{ id: "dir_release", name: "Release" }] });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/repositories") return json({ repositories: [] });
+        if (url.pathname === "/api/v1/modules/task-workspace/conflicts") return json({ conflicts: [] });
+        if (url.pathname === "/api/v1/tasks") {
+          return json({
+            tasks: SAMPLE_TASKS.slice(0, 2),
+            counts: { open: 2, closed: 1, needs_you: 1 },
+          });
+        }
+        return json({});
+      }),
+    );
+
+    const renderBoard = (overrides: Partial<Parameters<typeof TaskWorkspaceBoard>[0]> = {}) => {
+      act(() =>
+        root.render(
+          <TaskWorkspaceBoard
+            manager="team-mgr"
+            detailManager="team-mgr"
+            tasks={SAMPLE_TASKS}
+            canWrite
+            narrow={false}
+            refreshTick={0}
+            onSelectTask={vi.fn()}
+            onSwitchToBasic={vi.fn()}
+            onRefresh={vi.fn()}
+            onNewTask={vi.fn()}
+            detailPane={<div data-testid="detail-slot" />}
+            {...overrides}
+          />,
+        ),
+      );
+    };
+
+    renderBoard();
+    await flush();
+
+    // 1. Default 284px width, concise header title & compact new button, and accessible splitter.
+    const boardPane = host.querySelector<HTMLElement>(".tw-board-pane")!;
+    const splitter = host.querySelector<HTMLElement>('[role="separator"]')!;
+    expect(boardPane.getAttribute("data-split-pane")).toBe("true");
+    expect(boardPane.style.getPropertyValue("--tasks-split-w")).toBe(`${TASKS_SPLIT_DEFAULT}px`);
+    expect(host.querySelector("header.tw-header h1")?.textContent?.trim()).toBe(t("task-workspace.title"));
+    const newBtn = host.querySelector<HTMLButtonElement>('[data-testid="tw-new-btn"]')!;
+    expect(newBtn.textContent?.trim()).toBe(t("task-workspace.new_task_short"));
+    expect(newBtn.getAttribute("aria-label")).toBe(t("task-workspace.new_task"));
+    expect(splitter.getAttribute("aria-controls")).toBe(boardPane.id);
+    expect(splitter.getAttribute("aria-valuemin")).toBe(String(TASKS_SPLIT_MIN));
+    expect(splitter.getAttribute("aria-valuemax")).toBe(String(TASKS_SPLIT_MAX));
+    expect(splitter.getAttribute("aria-valuenow")).toBe(String(TASKS_SPLIT_DEFAULT));
+
+    // 2. Direction tree hierarchy: Direction title = 13px (text-meta) semibold primary ink;
+    //    Task title = 12.5px (text-tree-row) normal weight (medium only when selected);
+    //    Subtasks nested under .tw-tree-children inside .tw-tree-group.
+    const dirTitle = host.querySelector<HTMLElement>('[data-testid="tw-direction-title"]')!;
+    expect(dirTitle.className).toContain("text-meta");
+    expect(dirTitle.className).toContain("font-semibold");
+    expect(dirTitle.className).toContain("text-ink");
+
+    const parentRow = host.querySelector<HTMLElement>('[data-tw-task="todo_release"]')!;
+    const parentTitle = parentRow.querySelector<HTMLElement>('[data-testid="tw-task-title"]')!;
+    expect(parentRow.closest(".tw-tree-group")).not.toBeNull();
+    expect(parentTitle.className).toContain("text-tree-row");
+    expect(parentTitle.className).toContain("font-normal");
+    expect(parentTitle.className).not.toContain("font-medium");
+
+    const childRow = host.querySelector<HTMLElement>('[data-tw-task="todo_verify"]')!;
+    expect(childRow.closest(".tw-tree-children")).not.toBeNull();
+
+    // Selecting a task elevates its title weight to font-medium while preserving text-tree-row,
+    // and hostRendersDetail (display: contents) keeps the splitter mounted and active.
+    renderBoard({ selectedId: "todo_release", detailPane: null });
+    await flush();
+    expect(host.querySelector('[data-testid="task-workspace-board"]')?.getAttribute("data-host-detail")).toBe("true");
+    const selectedParentTitle = host.querySelector<HTMLElement>('[data-tw-task="todo_release"] [data-testid="tw-task-title"]')!;
+    expect(selectedParentTitle.className).toContain("text-tree-row");
+    expect(selectedParentTitle.className).toContain("font-medium");
+    expect(host.querySelector('[role="separator"]')).not.toBeNull();
+
+    // Return to workspace overview and drag splitter to 356px -> persists to shared localStorage key.
+    renderBoard({ selectedId: undefined, detailPane: <div data-testid="detail-slot" /> });
+    await flush();
+    const activeSplitter = host.querySelector<HTMLElement>('[role="separator"]')!;
+    act(() => {
+      activeSplitter.dispatchEvent(new PointerEvent("pointerdown", { clientX: 284, pointerId: 2, button: 0, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new PointerEvent("pointermove", { clientX: 356, pointerId: 2, button: 0, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new PointerEvent("pointerup", { clientX: 356, pointerId: 2, button: 0, bubbles: true, cancelable: true }));
+    });
+    expect(localStorage.getItem(TASKS_SPLIT_WIDTH_KEY)).toBe("356");
+    expect(host.querySelector<HTMLElement>(".tw-board-pane")!.style.getPropertyValue("--tasks-split-w")).toBe("356px");
+
+    // 3. Switch to Direction Kanban and collapse the left rail -> hides the splitter, animates smoothly,
+    //    and preserves inert + aria-hidden; expanding restores the splitter at 356px.
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-overview-mode-board"]')!.click());
+    await flush();
+    const railToggle = host.querySelector<HTMLButtonElement>('[data-testid="tw-toggle-rail"]')!;
+    expect(railToggle).not.toBeNull();
+    act(() => railToggle.click());
+    await flush();
+    const collapsedPane = host.querySelector<HTMLElement>(".tw-board-pane")!;
+    expect(collapsedPane.getAttribute("data-collapsed")).toBe("true");
+    expect(collapsedPane.getAttribute("data-rail-animating")).toBe("true");
+    expect(collapsedPane.getAttribute("aria-hidden")).toBe("true");
+    expect(collapsedPane.hasAttribute("inert")).toBe(true);
+    expect(host.querySelector('[role="separator"]')).toBeNull();
+
+    act(() => railToggle.click());
+    await flush();
+    expect(host.querySelector<HTMLElement>(".tw-board-pane")!.getAttribute("data-collapsed")).toBe("false");
+    const restoredSplitter = host.querySelector<HTMLElement>('[role="separator"]')!;
+    expect(restoredSplitter).not.toBeNull();
+    expect(restoredSplitter.getAttribute("aria-valuenow")).toBe("356");
+
+    // Keyboard resize + double-click reset works on workspace splitter too.
+    act(() => {
+      restoredSplitter.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+    });
+    expect(localStorage.getItem(TASKS_SPLIT_WIDTH_KEY)).toBe(String(356 + RESIZE_STEP));
+
+    // Narrow mode hides the splitter cleanly.
+    renderBoard({ narrow: true });
+    await flush();
+    expect(host.querySelector('[role="separator"]')).toBeNull();
+    expect(host.querySelector<HTMLElement>(".tw-board-pane")!.getAttribute("data-split-pane")).toBe("false");
+
+    // 4. Shared width sync: mounting TasksBasicPage immediately picks up the exact same width with zero jump.
+    act(() => root.render(<TasksBasicPage />));
+    await flush();
+    const basicPane = host.querySelector<HTMLElement>(".tasks-core-list-pane")!;
+    expect(basicPane.style.getPropertyValue("--tasks-split-w")).toBe(`${356 + RESIZE_STEP}px`);
+
+    // Double-click reset in List view resets localStorage and restores 284px.
+    const basicSplitter = host.querySelector<HTMLElement>('[role="separator"]')!;
+    act(() => basicSplitter.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    expect(basicPane.style.getPropertyValue("--tasks-split-w")).toBe(`${TASKS_SPLIT_DEFAULT}px`);
+    expect(localStorage.getItem(TASKS_SPLIT_WIDTH_KEY)).toBeNull();
   });
 });

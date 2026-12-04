@@ -9,6 +9,7 @@ import { useAgentRowStyle } from "../lib/agents-display";
 import { activityOf, backgroundWaiting, baseName, externalLink, sessionDisplayTab, sessionTitle, sessionTitleDetail, shortTime, stateOf, tabLabel } from "../lib/format";
 import { useHerdrTabName } from "../lib/agents-display";
 import { firstAndCurrent } from "../lib/persona-nav";
+import { executionMachineId, isSwitchedMachine, machineWithHub } from "../lib/mesh";
 import { pickMainChat } from "../lib/handoff";
 import { href, navigate, routePath, type Route } from "../lib/router";
 import { rememberSessionRow, useStore } from "../lib/store";
@@ -63,6 +64,15 @@ import { needsYouAutoOpen } from "../lib/needs-you-auto-open";
 import type { UIColor } from "../lib/extension-ui-v6";
 import { deliverySummary } from "../lib/undelivered";
 
+function UnseenResultMark({ small = false }: { small?: boolean }) {
+  const label = t("sidebar.unseen_result");
+  return (
+    <span data-unseen-result="" role="img" aria-label={label} title={label} className="inline-flex shrink-0 text-[var(--status-unread)]">
+      <Icon name="check" size={small ? 11 : 14} stroke={2.4} />
+    </span>
+  );
+}
+
 // The main conversation is an icon at the sidebar's head: the home symbol beside the assistant's name,
 // its waiting count a badge on it, its state a mark when nothing waits. The shortcut is in its tooltip, not on the row.
 // Its menu (Copy session ID, End…: iOS's long press on the main row) opens on a right click or the menu key.
@@ -71,6 +81,11 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
   const to: Route = { name: "persona" };
   const st = main ? activityOf(main) : undefined;
   const pending = waiting ?? main?.pending_interactions ?? 0;
+  const seenMark = useStore((store) => main?.unseen_result ? store.seen[runtimeIdentity(main)] : undefined);
+  const switchedMain = Boolean(main && isSwitchedMachine(main));
+  const execMachine = useStore((store) => (switchedMain && main ? machineWithHub(executionMachineId(main), store.machines) : ""));
+  const result = pending > 0 && main?.unseen_result && heldSeen(main, seenMark, Date.now()).unseen_result;
+  const description = result ? [t("sidebar.persona_main"), t("sidebar.unseen_result")].join(" · ") : t("sidebar.persona_main");
   const onMenu = main && menuOf ? (anchor: HTMLElement, at?: MenuAt) => menuOf(main, anchor, at) : undefined;
   // words left unsent in the main conversation's box, once you are not in it (#5568): its hover card says them
   const draft = draftLine(useLeftDraft(main ? `${main.machine_id}/${main.session_id}` : null));
@@ -94,13 +109,25 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
       aria-current={active ? "page" : undefined}
       aria-keyshortcuts={chord ? ariaKeyshortcuts(chord) : undefined}
       aria-label={pendingLabel}
-      aria-description={t("sidebar.persona_main")}
+      aria-description={description}
       title={pending > 0 ? pendingLabel : chord ? `${label} ${formatChord(chord)}` : label}
       data-main-waiting={pending > 0 ? pending : undefined}
       className={cx("relative z-10 flex w-full items-center gap-2 rounded-[7px] px-2 sidebar-row transition-transform duration-150 active:scale-[0.98] [@media(pointer:coarse)]:min-h-11", active ? CURRENT_ROW : "hover:bg-hover")}
     >
-      <PersonaAvatar size={18} className="shrink-0" />
+      <span className="relative inline-flex shrink-0">
+        <PersonaAvatar size={18} />
+        {result && <span className="absolute -bottom-1 -right-1 flex rounded-full bg-canvas"><UnseenResultMark small /></span>}
+      </span>
       <span className="min-w-0 flex-1 truncate text-meta font-medium text-ink">{label}</span>
+      {switchedMain && execMachine && main && (
+        <span
+          data-execution-machine={main.execution_machine_id}
+          title={t("chat-chatview.running_on_computer", { computer: execMachine })}
+          className="max-w-24 shrink-0 truncate rounded-full bg-field px-1.5 py-0.5 text-label text-ink-3"
+        >
+          {execMachine}
+        </span>
+      )}
       {mark}
     </a>
   );
@@ -113,12 +140,13 @@ export const PersonaRow = memo(function PersonaRow({ active, go, main, chord, wa
       aria-current={active ? "page" : undefined}
       aria-keyshortcuts={chord ? ariaKeyshortcuts(chord) : undefined}
       aria-label={pendingLabel}
-      aria-description={t("sidebar.persona_main")}
+      aria-description={description}
       title={pending > 0 ? pendingLabel : chord ? `${label} ${formatChord(chord)}` : label}
       data-main-waiting={pending > 0 ? pending : undefined}
       className={cx("touch-hit relative flex size-7 shrink-0 items-center justify-center rounded-control transition-[background-color,transform] duration-150 active:scale-[0.96]", active ? "bg-hover text-ink" : "text-ink-2 hover:bg-hover hover:text-ink")}
     >
       <Icon name="home" size={16} stroke={1.8} />
+      {result && <span className="absolute -bottom-1 -left-1 flex rounded-full bg-canvas"><UnseenResultMark small /></span>}
       {pending > 0 ? (
         <span aria-hidden className="absolute -top-1 -right-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-surface px-1 text-[10.5px] font-semibold text-status-needs-ink tabular-nums shadow-hairline">{pending}</span>
       ) : st === "working" || st === "needs_you" || st === "unread" ? (
@@ -536,7 +564,15 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
   const titleMin = prefix || (hintFull && tail) ? ROW_TITLE_MIN : "min-w-0";
   // The tab's name gives way before the session title does.
   const titleFirst = tail ? "basis-auto" : undefined;
+  const heldCards = heldOnly || (s.view?.reason?.kind === "cards" && s.view.reason.held);
+  const result = pendingCount > 0 && st === "needs_you" && !heldCards && s.unseen_result;
   const stateMark = <StatusMark state={leadActive ? "working" : phase === "error" ? "error" : usageLimitLabel(s) && st === "unread" ? "idle" : st} awaiting={awaiting} finished={finished} waiting={backgroundWaiting(s)} />;
+  const pendingLabel = pendingCount > 0 ? stateCount("needs_you", pendingCount) : "";
+  const pendingBadge = pendingCount > 0 && (
+    <span title={pendingLabel} className={cx("flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-field px-1 text-[10px] font-semibold text-status-needs-ink tabular-nums", aside)}>
+      <span aria-hidden>{pendingCount}</span><span className="sr-only">{pendingLabel}</span>
+    </span>
+  );
   // an Agent's own row (not a Persona chat's): the one-line list of the phone's Compact List
   const thin = showState && !s.assistant;
   // the row style the list is drawn in (#18851): the one-line list, or the phone's other three for an Agent's row
@@ -546,6 +582,8 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
   // a Persona chat's row (the sidebar's chat mark, the same on every row): no mark before its title, its working arc or
   // unread dot at the end as an Agent row's state
   const chatRow = !showState && icon === "chat";
+  const switchedChatMachine = Boolean(chatRow && isSwitchedMachine(s));
+  const execMachine = useStore((st) => (switchedChatMachine ? machineWithHub(executionMachineId(s), st.machines) : ""));
   // a tab's name or a pane's code (#2, perf) after the title, not before it: the title is what a row is read by. A long
   // title no longer squeezes the name away (the owner, 2026-12-02): the name keeps its width up to 40% of the line,
   // truncated past that, and the title gives way
@@ -627,7 +665,7 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
       ) : chatRow ? (
         // a Persona chat's row reads as an Agent's without the brand mark: its state first (working, unread, else the
         // grey dot), the title, then when it last moved
-        <span className="flex size-3.5 shrink-0 items-center justify-center">{st === "working" || unseen || leadActive ? stateMark : <StatusMark state="idle" />}</span>
+        <span className="flex size-3.5 shrink-0 items-center justify-center">{result ? <UnseenResultMark /> : st === "working" || unseen || leadActive ? stateMark : <StatusMark state="idle" />}</span>
       ) : (
         <span className="flex size-3.5 shrink-0 items-center justify-center">{showState || st === "working" || unseen || leadActive ? stateMark : <Icon name={icon} size={12} className="text-ink-3" />}</span>
       )}
@@ -752,6 +790,15 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
         </span>
       )}
       {pinned && <Icon name="pin" size={10} stroke={2} className={cx("shrink-0 text-ink-3", aside)} />}
+      {switchedChatMachine && execMachine && (
+        <span
+          data-execution-machine={s.execution_machine_id}
+          title={t("chat-chatview.running_on_computer", { computer: execMachine })}
+          className={cx("max-w-24 shrink-0 truncate rounded-full bg-field px-1.5 py-0.5 text-label text-ink-3", aside)}
+        >
+          {execMachine}
+        </span>
+      )}
       {origin && <OriginMark origin={origin} size={16} className={aside} session={s} />}
       {/* the row's ⋯ takes the end on hover: what is there steps aside instead of showing half under it */}
       {tail && <span className={cx(hintFull ? "min-w-0 shrink-[20] truncate tabular-nums" : "max-w-[72px] min-w-6 shrink-[20] truncate", "text-[11px] text-ink-3", hintAside)}>{tail}</span>}
@@ -761,7 +808,12 @@ export const SessionRow = memo(function SessionRow({ s: row, k, reg, hover, acti
       {source && source !== "terminal" && pendingCount === 0 && <SourceTag s={s} className={aside} />}
       {thin && awaiting && pendingCount === 0 && <span className={cx("shrink-0 whitespace-nowrap text-submeta font-medium text-green", aside)}>{stateName("awaits_reply")}</span>}
       {showState && !s.assistant && pendingCount === 0 && !(thin && awaiting) && s.updated_at && <time dateTime={s.updated_at} className={cx("shrink-0 whitespace-nowrap text-submeta text-ink-3 tabular-nums", aside)}>{shortTime(s.updated_at)}</time>}
-      {pendingCount > 0 && <span title={stateCount("needs_you", pendingCount)} className={cx("flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-field px-1 text-[10px] font-semibold text-status-needs-ink tabular-nums", aside)}><span aria-hidden>{pendingCount}</span><span className="sr-only">{stateCount("needs_you", pendingCount)}</span></span>}
+      {!chatRow && result ? (
+        <span className={cx("inline-flex shrink-0 items-center gap-1", aside)}>
+          <UnseenResultMark small />
+          {pendingBadge}
+        </span>
+      ) : pendingBadge}
       {chatRow && !tail && s.updated_at && <time dateTime={s.updated_at} className={cx("shrink-0 whitespace-nowrap text-submeta text-ink-3 tabular-nums", aside)}>{shortTime(s.updated_at)}</time>}
     </RowTag>
   );

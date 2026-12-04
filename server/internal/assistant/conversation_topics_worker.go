@@ -45,10 +45,11 @@ type conversationTopicJSONModel interface {
 }
 
 type conversationTopicBackoff struct {
-	signature string
-	failures  int
-	until     time.Time
-	transient bool
+	signature   string
+	failures    int
+	until       time.Time
+	transient   bool
+	pinnedLimit bool
 }
 
 type conversationTopicWorkerBook struct {
@@ -127,6 +128,16 @@ func (b *conversationTopicWorkerBook) stopTimerLocked(jobKey string) {
 	}
 }
 
+func conversationTopicsAllUserOverridesAtLimit(topics []db.AssistantConversationTopicRow) bool {
+	overrides := 0
+	for _, row := range topics {
+		if row.DeletedAt == nil && row.UserOverride {
+			overrides++
+		}
+	}
+	return overrides >= db.AssistantConversationTopicsMost
+}
+
 func (s *Service) conversationTopicsBackoffActive(key db.AssistantConversationTopicKey, signature string, snapshot *db.AssistantConversationTopicSnapshot, force bool) bool {
 	jobKey := conversationTopicJobKey(key)
 	b := &s.conversationTopicWorkers
@@ -141,7 +152,13 @@ func (s *Service) conversationTopicsBackoffActive(key db.AssistantConversationTo
 	b.mu.Lock()
 	entry, ok := b.backoff[jobKey]
 	b.mu.Unlock()
-	if !ok || entry.failures <= 0 || entry.signature != signature || !now.Before(entry.until) {
+	if !ok || entry.failures <= 0 || !now.Before(entry.until) {
+		return false
+	}
+	if entry.pinnedLimit {
+		return snapshot != nil && snapshot.Board.Freshness == "error" && conversationTopicsAllUserOverridesAtLimit(snapshot.Topics)
+	}
+	if entry.signature != signature {
 		return false
 	}
 	if !entry.transient && (snapshot == nil || snapshot.Board.Freshness != "error") {
@@ -150,7 +167,7 @@ func (s *Service) conversationTopicsBackoffActive(key db.AssistantConversationTo
 	return true
 }
 
-func (s *Service) conversationTopicsRecordError(key db.AssistantConversationTopicKey, signature string) time.Duration {
+func (s *Service) conversationTopicsRecordError(key db.AssistantConversationTopicKey, signature string, minDelay time.Duration, pinnedLimit bool) time.Duration {
 	jobKey := conversationTopicJobKey(key)
 	now := s.conversationTopicsNow()
 	b := &s.conversationTopicWorkers
@@ -160,14 +177,20 @@ func (s *Service) conversationTopicsRecordError(key db.AssistantConversationTopi
 	}
 	b.stopTimerLocked(jobKey)
 	entry := b.backoff[jobKey]
-	if entry.signature == signature && !entry.transient {
+	if !entry.transient && (entry.signature == signature || (pinnedLimit && entry.pinnedLimit)) {
 		entry.failures++
+		entry.signature = signature
+		entry.pinnedLimit = pinnedLimit
 	} else {
 		entry.signature = signature
 		entry.failures = 1
 		entry.transient = false
+		entry.pinnedLimit = pinnedLimit
 	}
 	delay := conversationTopicBackoffDelay(entry.failures)
+	if minDelay > delay {
+		delay = minDelay
+	}
 	entry.until = now.Add(delay)
 	b.backoff[jobKey] = entry
 	b.mu.Unlock()
@@ -1004,7 +1027,13 @@ func (s *Service) commitConversationTopicFailure(ctx context.Context, resolved c
 	if code == "" {
 		code = assistantwire.ConversationTopicOrganizationFailed
 	}
-	delay := s.conversationTopicsRecordError(resolved.key, conversationTopicFailureSignature(resolved, snapshot))
+	var minDelay time.Duration
+	var pinnedLimit bool
+	if errors.Is(cause, db.ErrAssistantConversationTopicLimit) {
+		minDelay = conversationTopicErrorBackoffMax
+		pinnedLimit = snapshot != nil && conversationTopicsAllUserOverridesAtLimit(snapshot.Topics)
+	}
+	delay := s.conversationTopicsRecordError(resolved.key, conversationTopicFailureSignature(resolved, snapshot), minDelay, pinnedLimit)
 	s.logf("conversation topics: %s failed for %s (backoff %s): %v", code, short(resolved.key.LogicalConversationID), delay, cause)
 	expected := int64(0)
 	board := db.AssistantConversationTopicBoardRow{LogicalConversationID: resolved.key.LogicalConversationID,
@@ -1022,6 +1051,7 @@ func (s *Service) commitConversationTopicFailure(ctx context.Context, resolved c
 	}
 	updated, err := resolved.store.ApplyAssistantConversationTopicsAutomatic(ctx, resolved.key, expected, board, nil)
 	if errors.Is(err, db.ErrAssistantConversationTopicVersion) {
+		s.conversationTopicsClearBackoff(resolved.key)
 		s.conversationTopicsDirty(resolved.key)
 		return nil
 	}
