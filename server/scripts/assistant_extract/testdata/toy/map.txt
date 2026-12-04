@@ -1,0 +1,3 @@
+# The toy's platform.Base.
+base language Lang
+base logf Logf

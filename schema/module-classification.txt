@@ -342,6 +342,7 @@ go server/internal/wireids core
 go server/internal/workspaceboard core
 go server/internal/workspacenaming core
 go server/plugins core
+go server/scripts/assistant_extract core
 go server/scripts/fleetsoak core
 go server/scripts/pushrec core
 

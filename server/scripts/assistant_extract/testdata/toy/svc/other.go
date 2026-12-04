@@ -1,0 +1,16 @@
+package svc
+
+import "strconv"
+
+// Remember keeps a note.
+func (s *Service) Remember(note string) { s.kbAdd(note) }
+
+func (s *Service) recordingDays(n int) []string {
+	var out []string
+	for i := range n {
+		out = append(out, "day"+strconv.Itoa(i))
+	}
+	return out
+}
+
+func days() string { return kbDays([]string{oneLine("a\nb")}) }
