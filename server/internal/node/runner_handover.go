@@ -580,7 +580,7 @@ type runnerSessionHost struct {
 var (
 	_ sessionhost.Host   = runnerSessionHost{}
 	_ sessionhost.Host   = (*runnerExitHost)(nil)
-	_ sessionhost.Stream = (*runnerStream)(nil)
+	_ sessionhost.Stream = (*runnerHostStream)(nil)
 )
 
 func (h runnerSessionHost) Kind() sessionhost.Kind { return sessionhost.KindStdio }
@@ -613,7 +613,7 @@ func (h runnerSessionHost) Attach(ctx context.Context, ref sessionhost.Ref, curs
 	if err != nil {
 		return nil, err
 	}
-	return &runnerStream{client: c, meta: meta}, nil
+	return &runnerHostStream{client: c, meta: meta}, nil
 }
 
 // Detach has nothing to let go of: a stream this host attached ends with its Close, and the runner goes on.
@@ -630,14 +630,14 @@ func (h runnerSessionHost) Release(ctx context.Context, ref sessionhost.Ref, _ s
 	return err
 }
 
-// runnerStream is one attached runner as a sessionhost.Stream; a node that takes the session over reads its client
+// runnerHostStream is one attached runner as a sessionhost.Stream; a node that takes the session over reads its client
 // directly (runnerRuntime.restore).
-type runnerStream struct {
+type runnerHostStream struct {
 	client *noderunner.Client
 	meta   runnerproto.Metadata
 }
 
-func (s *runnerStream) Next(ctx context.Context) (sessionhost.Frame, error) {
+func (s *runnerHostStream) Next(ctx context.Context) (sessionhost.Frame, error) {
 	for {
 		if err := ctx.Err(); err != nil {
 			return sessionhost.Frame{}, err
@@ -657,11 +657,11 @@ func (s *runnerStream) Next(ctx context.Context) (sessionhost.Frame, error) {
 	}
 }
 
-func (s *runnerStream) Write(_ context.Context, in sessionhost.Input) error {
+func (s *runnerHostStream) Write(_ context.Context, in sessionhost.Input) error {
 	return s.client.Send(runnerproto.Request{Type: runnerproto.RequestInput, Seq: in.Seq, Data: in.Data})
 }
 
-func (s *runnerStream) Close() error { return s.client.Close() }
+func (s *runnerHostStream) Close() error { return s.client.Close() }
 
 // runnerExitHost is the stdio host as a hot exit sees it: its sessions are the handover-capable conversations this
 // process runs. Its first List lets go of each one at its exact applied cursor (runnerProcess.handOff) and asks its
@@ -804,7 +804,7 @@ type runnerRuntime interface {
 	// handOff is p's adapter state at cursor, for the snapshot of a hot exit writing to dataDir.
 	handOff(dataDir string, p *assistantProc, cursor uint64, gp *gateProxy) ([]byte, error)
 	// restore rebuilds entry's conversation in n around the stream the handover attached it through.
-	restore(ctx context.Context, n *Node, entry sessionhost.Hosted, s *runnerStream) (*assistantProc, error)
+	restore(ctx context.Context, n *Node, entry sessionhost.Hosted, s *runnerHostStream) (*assistantProc, error)
 }
 
 // runnerRuntimeClaude names a headless Claude conversation hosted in a runner (runnerProcess.runtime).
@@ -834,7 +834,7 @@ func (claudeRunner) handOff(dataDir string, p *assistantProc, cursor uint64, gp 
 
 // restore listens on the conversation's gate socket again at the same path, restores its gate addresses, and
 // rebuilds its process around the attached runner from the record.
-func (claudeRunner) restore(ctx context.Context, n *Node, entry sessionhost.Hosted, s *runnerStream) (*assistantProc, error) {
+func (claudeRunner) restore(ctx context.Context, n *Node, entry sessionhost.Hosted, s *runnerHostStream) (*assistantProc, error) {
 	var rec runnerRecord
 	if err := json.Unmarshal(entry.AdapterBlob, &rec); err != nil {
 		return nil, fmt.Errorf("adapter state: %w", err)
@@ -1229,7 +1229,7 @@ func (n *Node) restoreRunner(ctx context.Context, host sessionhost.Host, e sessi
 	conv := string(e.Conv)
 	var p *assistantProc
 	err := fmt.Errorf("no runtime %q", e.Runtime)
-	rs, ok := s.(*runnerStream)
+	rs, ok := s.(*runnerHostStream)
 	if !ok {
 		err = errors.New("not a runner stream")
 	} else if rt := runnerRuntimes[e.Runtime]; rt != nil {
