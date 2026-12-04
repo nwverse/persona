@@ -247,9 +247,9 @@ func (a repoAdapter) run(parent context.Context, dir string, req repositorywire.
 	}
 
 	var envelope struct {
-		OK    *bool                        `json:"ok"`
-		Data  json.RawMessage              `json:"data"`
-		Error *repositorywire.AdapterError `json:"error"`
+		OK    *bool                         `json:"ok"`
+		Data  repositorywire.AdapterPayload `json:"data"`
+		Error *repositorywire.AdapterError  `json:"error"`
 	}
 	if externalAdapterDecode(stdout.data, &envelope) != nil || envelope.OK == nil {
 		return failed("Repository adapter returned an invalid response.")

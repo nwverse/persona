@@ -62,7 +62,7 @@ func TestAdapterOperationCapabilities(t *testing.T) {
 func TestCheckAdapterRepoGetAnswer(t *testing.T) {
 	info := AdapterInfo{ID: "acme-code", Hosts: []string{"code.example.com"}}
 	request := AdapterCallRequest{Op: AdapterOpRepoGet}
-	raw := json.RawMessage(`{
+	raw := AdapterPayload(`{
 		"instance_url":"https://code.example.com","path":"team/app","canonical_url":"https://code.example.com/team/app",
 		"clone_url":"ssh://git@code.example.com/team/app.git","display_name":"Team\nApp","unknown":"extra"
 	}`)
@@ -81,7 +81,7 @@ func TestCheckAdapterRepoGetAnswer(t *testing.T) {
 		`{"instance_url":"https://code.example.com","path":"team/app","canonical_url":"https://code.example.com/other/app"}`,
 		`null`, `[]`,
 	} {
-		if _, err := CheckAdapterData(info, request, json.RawMessage(bad)); err == nil {
+		if _, err := CheckAdapterData(info, request, AdapterPayload(bad)); err == nil {
 			t.Errorf("accepted malformed repo.get data %s", bad)
 		}
 	}
@@ -89,28 +89,32 @@ func TestCheckAdapterRepoGetAnswer(t *testing.T) {
 
 func TestCheckAdapterLinkAnswer(t *testing.T) {
 	info := AdapterInfo{ID: "acme-code", Hosts: []string{"code.example.com"}}
-	params := json.RawMessage(`{
+	params := AdapterPayload(`{
 		"repo":{"instance_url":"https://code.example.com","path":"team/app","canonical_url":"https://code.example.com/team/app"},
 		"kind":"issue","number":"12"
 	}`)
 	request := AdapterCallRequest{Op: AdapterOpLinkResolve, Params: params}
 	valid := `{"kind":"issue","number":"12","canonical_url":"https://code.example.com/team/app/issues/12","title":"Example issue"}`
-	if _, err := CheckAdapterData(info, request, json.RawMessage(valid)); err != nil {
+	if _, err := CheckAdapterData(info, request, AdapterPayload(valid)); err != nil {
 		t.Fatal(err)
 	}
 	for _, bad := range []string{
 		strings.Replace(valid, "team/app", "another/app", 1), valid[:len(valid)-1] + `,"state":"unknown"}`,
 		strings.Replace(valid, `"number":"12"`, `"number":"13"`, 1), strings.Replace(valid, `"issue"`, `"tag"`, 1),
 	} {
-		if _, err := CheckAdapterData(info, request, json.RawMessage(bad)); err == nil {
+		if _, err := CheckAdapterData(info, request, AdapterPayload(bad)); err == nil {
 			t.Errorf("accepted malformed link.resolve data %s", bad)
 		}
+	}
+	request.Params = AdapterPayload(strings.Replace(string(params), `"kind":"issue"`, `"kind":"tag"`, 1))
+	if _, err := CheckAdapterData(info, request, AdapterPayload(valid)); err == nil {
+		t.Fatal("accepted an invalid requested link kind")
 	}
 }
 
 func TestCheckAdapterPRCommentsBoundsText(t *testing.T) {
 	raw, err := json.Marshal(AdapterPRCommentsResult{Items: []AdapterPRComment{
-		{ID: "1", Kind: "review_inline", Body: strings.Repeat("€", 2048), CreatedAt: "2026-12-04T09:30:00+03:00"},
+		{ID: "1", Kind: AdapterCommentKindReviewInline, Body: strings.Repeat("€", 2048), CreatedAt: "2026-12-04T09:30:00+03:00"},
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -129,6 +133,38 @@ func TestCheckAdapterPRCommentsBoundsText(t *testing.T) {
 	}
 }
 
+func TestCheckAdapterPRCommentResolution(t *testing.T) {
+	request := AdapterCallRequest{Op: AdapterOpPRComments}
+	for _, tc := range []struct {
+		name  string
+		field string
+		valid bool
+	}{
+		{"unspecified", "", true},
+		{"resolved", `,"resolved":"resolved"`, true},
+		{"unresolved", `,"resolved":"unresolved"`, true},
+		{"unknown value", `,"resolved":"other"`, false},
+		{"boolean", `,"resolved":false`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := AdapterPayload(`{"items":[{"id":"1","kind":"review_inline","body":"Example"` + tc.field + `}]}`)
+			result, err := CheckAdapterData(AdapterInfo{}, request, raw)
+			if tc.valid {
+				if err != nil || !strings.Contains(string(result), tc.field) ||
+					(tc.field == "" && strings.Contains(string(result), `"resolved"`)) {
+					t.Fatalf("unexpected result %s (%v)", result, err)
+				}
+			} else if err == nil {
+				t.Fatalf("accepted invalid comment resolution %s", tc.field)
+			}
+		})
+	}
+	bad := AdapterPayload(`{"items":[{"id":"1","kind":"other","body":"Example","resolved":"unresolved"}]}`)
+	if _, err := CheckAdapterData(AdapterInfo{}, request, bad); err == nil {
+		t.Fatal("accepted an invalid comment kind")
+	}
+}
+
 func TestCheckAdapterPRGetAnswer(t *testing.T) {
 	const root = "https://code.example.com/team/app"
 	params, err := json.Marshal(AdapterPRGetParams{
@@ -141,8 +177,9 @@ func TestCheckAdapterPRGetAnswer(t *testing.T) {
 	info := AdapterInfo{ID: "acme-code", Hosts: []string{"code.example.com"}}
 	request := AdapterCallRequest{Op: AdapterOpPRGet, Params: params}
 	answer := AdapterPRGetResult{
-		Number: "7", CanonicalURL: root + "/merge_requests/7", State: "open", HeadRef: "fix/worker-timeout",
-		Body: strings.Repeat("€", 4096),
+		Number: "7", CanonicalURL: root + "/merge_requests/7", State: AdapterLinkOpen, HeadRef: "fix/worker-timeout",
+		Body: strings.Repeat("€", 4096), ReviewState: AdapterReviewApproved, CIState: AdapterCIPending,
+		CIChecks: []AdapterCICheck{{Name: "unit-test", Status: AdapterCICheckSkipped}},
 	}
 	raw, err := json.Marshal(answer)
 	if err != nil {
@@ -157,8 +194,37 @@ func TestCheckAdapterPRGetAnswer(t *testing.T) {
 		len(parsed.Body) > 4096 || !utf8.ValidString(parsed.Body) {
 		t.Fatalf("bad pull request bounds: truncated=%v bytes=%d (%v)", parsed.Truncated, len(parsed.Body), err)
 	}
-	bad := strings.Replace(string(raw), "fix/worker-timeout", "fix/other", 1)
-	if _, err := CheckAdapterData(info, request, json.RawMessage(bad)); err == nil {
-		t.Fatal("accepted a pull request on a different branch")
+	if parsed.ReviewState != AdapterReviewApproved || parsed.CIState != AdapterCIPending ||
+		len(parsed.CIChecks) != 1 || parsed.CIChecks[0].Status != AdapterCICheckSkipped {
+		t.Fatalf("unexpected review %q, CI %q or checks %+v", parsed.ReviewState, parsed.CIState, parsed.CIChecks)
+	}
+	for _, tc := range []struct {
+		name, valid, invalid string
+	}{
+		{"wrong branch", `"head_ref":"fix/worker-timeout"`, `"head_ref":"fix/other"`},
+		{"unknown PR state", `"state":"open"`, `"state":"unknown"`},
+		{"unknown review state", `"review_state":"approved"`, `"review_state":"unknown"`},
+		{"unknown CI state", `"ci_state":"pending"`, `"ci_state":"unknown"`},
+		{"unknown check status", `"status":"skipped"`, `"status":"unknown"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := strings.Replace(string(raw), tc.valid, tc.invalid, 1)
+			if _, err := CheckAdapterData(info, request, AdapterPayload(bad)); err == nil {
+				t.Fatalf("accepted %s", tc.invalid)
+			}
+		})
+	}
+}
+
+func TestAdapterCallResponseKeepsRawJSONData(t *testing.T) {
+	const payload = `{"items":[{"id":"1"}]}`
+	const wire = `{"ok":true,"data":` + payload + `}`
+	var response AdapterCallResponse
+	if err := json.Unmarshal([]byte(wire), &response); err != nil || !response.OK || string(response.Data) != payload {
+		t.Fatalf("unexpected data %s (%v)", response.Data, err)
+	}
+	encoded, err := json.Marshal(response)
+	if err != nil || string(encoded) != wire {
+		t.Fatalf("encoded response %s (%v), want %s", encoded, err, wire)
 	}
 }

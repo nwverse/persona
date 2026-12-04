@@ -155,11 +155,11 @@ func TestRepoAdapterInventoryAndCalls(t *testing.T) {
 		t.Fatalf("inventory started the adapter: %v", err)
 	}
 
-	repoParams := json.RawMessage(`{"url":"https://code.example.com/team/app","check":true}`)
+	repoParams := repositorywire.AdapterPayload(`{"url":"https://code.example.com/team/app","check":true}`)
 	const repo = `"repo":{"provider":"node:acme-code","instance_url":"https://code.example.com","path":"team/app","canonical_url":"https://code.example.com/team/app"}`
-	linkParams := json.RawMessage(`{` + repo + `,"kind":"issue","number":"12"}`)
-	prParams := json.RawMessage(`{` + repo + `,"head_ref":"fix/worker-timeout"}`)
-	commentParams := json.RawMessage(`{` + repo + `,"number":"7","unresolved_only":true,"limit":30}`)
+	linkParams := repositorywire.AdapterPayload(`{` + repo + `,"kind":"issue","number":"12"}`)
+	prParams := repositorywire.AdapterPayload(`{` + repo + `,"head_ref":"fix/worker-timeout"}`)
+	commentParams := repositorywire.AdapterPayload(`{` + repo + `,"number":"7","unresolved_only":true,"limit":30}`)
 
 	for _, tc := range []struct {
 		name string
@@ -169,7 +169,7 @@ func TestRepoAdapterInventoryAndCalls(t *testing.T) {
 		{"unregistered adapter", repositorywire.AdapterCallRequest{AdapterID: "other", Op: "repo.get", Params: repoParams}, "not_found"},
 		{"unregistered operation", repositorywire.AdapterCallRequest{AdapterID: entry.ID, Op: "pr.merge", Params: prParams}, "unsupported"},
 		{"undeclared capability", repositorywire.AdapterCallRequest{AdapterID: entry.ID, Op: "branch.list", Params: prParams}, "unsupported"},
-		{"params must be an object", repositorywire.AdapterCallRequest{AdapterID: entry.ID, Op: "repo.get", Params: json.RawMessage(`[]`)}, "invalid_params"},
+		{"params must be an object", repositorywire.AdapterCallRequest{AdapterID: entry.ID, Op: "repo.get", Params: repositorywire.AdapterPayload(`[]`)}, "invalid_params"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assertRepoAdapterError(t, invokeRepoAdapter(t, n, t.Context(), tc.req), tc.code)
@@ -180,14 +180,14 @@ func TestRepoAdapterInventoryAndCalls(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		op     repositorywire.AdapterOp
-		params json.RawMessage
+		params repositorywire.AdapterPayload
 		reply  string
 		want   string
 	}{
 		{"repo.get", repoParams, `{"ok":true,"data":{"instance_url":"https://code.example.com","path":"team/app","canonical_url":"https://code.example.com/team/app","clone_url":"ssh://git@code.example.com/team/app.git"}}`, `"path":"team/app"`},
 		{"link.resolve", linkParams, `{"ok":true,"data":{"kind":"issue","number":"12","canonical_url":"https://code.example.com/team/app/issues/12","title":"Example issue","state":"open"}}`, `"number":"12"`},
 		{"pr.get", prParams, `{"ok":true,"data":{"number":"7","canonical_url":"https://code.example.com/team/app/merge_requests/7","state":"open","head_ref":"fix/worker-timeout","ci_state":"success"}}`, `"ci_state":"success"`},
-		{"pr.comments", commentParams, `{"ok":true,"data":{"items":[{"id":"1","kind":"review_inline","author":"alice","body":"Please add a test","resolved":false}]}}`, `"resolved":false`},
+		{"pr.comments", commentParams, `{"ok":true,"data":{"items":[{"id":"1","kind":"review_inline","author":"alice","body":"Please add a test","resolved":"unresolved"}]}}`, `"resolved":"unresolved"`},
 	} {
 		t.Run(string(tc.op), func(t *testing.T) {
 			writeRepoAdapterTestFile(t, statePath, repoAdapterTestExchange{tc.op, tc.params, tc.reply}, 0o600)
@@ -252,7 +252,7 @@ func TestRepoAdapterRecoversProcessGroup(t *testing.T) {
 			defer cancel()
 			replies := make(chan repositorywire.AdapterCallResponse, 1)
 			go func() {
-				replies <- reg.call(ctx, repositorywire.AdapterCallRequest{AdapterID: entry.ID, Op: "repo.get", Params: json.RawMessage(`{}`)})
+				replies <- reg.call(ctx, repositorywire.AdapterCallRequest{AdapterID: entry.ID, Op: "repo.get", Params: repositorywire.AdapterPayload(`{}`)})
 			}()
 			conn, err := listener.Accept()
 			if err != nil {
@@ -288,7 +288,7 @@ const repoAdapterHelperFlag = "-test.run=^TestRepoAdapterHelperProcess$"
 
 type repoAdapterTestExchange struct {
 	Op     repositorywire.AdapterOp
-	Params json.RawMessage
+	Params repositorywire.AdapterPayload
 	Reply  string
 }
 

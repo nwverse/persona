@@ -105,24 +105,35 @@ type AdapterInventoryResponse struct {
 	Adapters []AdapterInfo `json:"adapters"`
 }
 
+// AdapterPayload carries opaque operation-specific JSON.
+type AdapterPayload json.RawMessage
+
+func (p AdapterPayload) MarshalJSON() ([]byte, error) {
+	return json.RawMessage(p).MarshalJSON()
+}
+
+func (p *AdapterPayload) UnmarshalJSON(data []byte) error {
+	return (*json.RawMessage)(p).UnmarshalJSON(data)
+}
+
 type AdapterCallRequest struct {
-	AdapterID AdapterID       `json:"adapter_id"`
-	Op        AdapterOp       `json:"op"`
-	Params    json.RawMessage `json:"params"`
+	AdapterID AdapterID      `json:"adapter_id"`
+	Op        AdapterOp      `json:"op"`
+	Params    AdapterPayload `json:"params"`
 }
 
 // AdapterCommandRequest is the JSON sent to the local process on stdin.
 type AdapterCommandRequest struct {
-	Version int             `json:"version"`
-	Op      AdapterOp       `json:"op"`
-	Params  json.RawMessage `json:"params"`
+	Version int            `json:"version"`
+	Op      AdapterOp      `json:"op"`
+	Params  AdapterPayload `json:"params"`
 }
 
 // AdapterCallResponse carries data on success and a structured error on failure.
 type AdapterCallResponse struct {
-	OK    bool            `json:"ok"`
-	Data  json.RawMessage `json:"data,omitempty"`
-	Error *AdapterError   `json:"error,omitempty"`
+	OK    bool           `json:"ok"`
+	Data  AdapterPayload `json:"data,omitempty"`
+	Error *AdapterError  `json:"error,omitempty"`
 }
 
 type AdapterErrorCode string
@@ -166,19 +177,42 @@ type AdapterRepoGetResult struct {
 	Archived      bool   `json:"archived,omitempty"`
 }
 
+type AdapterLinkKind string
+
+const (
+	AdapterLinkIssue       AdapterLinkKind = "issue"
+	AdapterLinkPullRequest AdapterLinkKind = "pull_request"
+)
+
+func (k AdapterLinkKind) Valid() bool {
+	return k == AdapterLinkIssue || k == AdapterLinkPullRequest
+}
+
+type AdapterLinkState string
+
+const (
+	AdapterLinkOpen   AdapterLinkState = "open"
+	AdapterLinkClosed AdapterLinkState = "closed"
+	AdapterLinkMerged AdapterLinkState = "merged"
+)
+
+func (s AdapterLinkState) Valid() bool {
+	return s == AdapterLinkOpen || s == AdapterLinkClosed || s == AdapterLinkMerged
+}
+
 type AdapterLinkResolveParams struct {
-	Repo   Identity `json:"repo"`
-	URL    string   `json:"url,omitempty"`
-	Kind   string   `json:"kind,omitempty"`
-	Number string   `json:"number,omitempty"`
+	Repo   Identity        `json:"repo"`
+	URL    string          `json:"url,omitempty"`
+	Kind   AdapterLinkKind `json:"kind,omitempty"`
+	Number string          `json:"number,omitempty"`
 }
 
 type AdapterLinkResolveResult struct {
-	Kind         string `json:"kind"`
-	Number       string `json:"number"`
-	CanonicalURL string `json:"canonical_url"`
-	Title        string `json:"title,omitempty"`
-	State        string `json:"state,omitempty"`
+	Kind         AdapterLinkKind  `json:"kind"`
+	Number       string           `json:"number"`
+	CanonicalURL string           `json:"canonical_url"`
+	Title        string           `json:"title,omitempty"`
+	State        AdapterLinkState `json:"state,omitempty"`
 }
 
 type AdapterPRGetParams struct {
@@ -188,33 +222,85 @@ type AdapterPRGetParams struct {
 	HeadRef string   `json:"head_ref,omitempty"`
 }
 
+type AdapterReviewState string
+
+const (
+	AdapterReviewApproved         AdapterReviewState = "approved"
+	AdapterReviewChangesRequested AdapterReviewState = "changes_requested"
+	AdapterReviewRequired         AdapterReviewState = "required"
+	AdapterReviewPending          AdapterReviewState = "pending"
+)
+
+func (s AdapterReviewState) Valid() bool {
+	switch s {
+	case AdapterReviewApproved, AdapterReviewChangesRequested, AdapterReviewRequired, AdapterReviewPending:
+		return true
+	}
+	return false
+}
+
+// AdapterCIState summarizes the set of checks on a pull request.
+type AdapterCIState string
+
+const (
+	AdapterCINone    AdapterCIState = "none"
+	AdapterCIPending AdapterCIState = "pending"
+	AdapterCISuccess AdapterCIState = "success"
+	AdapterCIFailure AdapterCIState = "failure"
+)
+
+func (s AdapterCIState) Valid() bool {
+	switch s {
+	case AdapterCINone, AdapterCIPending, AdapterCISuccess, AdapterCIFailure:
+		return true
+	}
+	return false
+}
+
 type AdapterPRGetResult struct {
-	Number         string           `json:"number"`
-	CanonicalURL   string           `json:"canonical_url"`
-	Title          string           `json:"title,omitempty"`
-	Body           string           `json:"body,omitempty"`
-	Truncated      bool             `json:"truncated"`
-	State          string           `json:"state"`
-	Draft          bool             `json:"draft"`
-	Author         string           `json:"author,omitempty"`
-	ViewerIsAuthor bool             `json:"viewer_is_author"`
-	HeadRef        string           `json:"head_ref,omitempty"`
-	HeadSHA        string           `json:"head_sha,omitempty"`
-	BaseRef        string           `json:"base_ref,omitempty"`
-	MergeCommit    string           `json:"merge_commit,omitempty"`
-	Mergeable      string           `json:"mergeable,omitempty"`
-	ReviewState    string           `json:"review_state,omitempty"`
-	CIState        string           `json:"ci_state,omitempty"`
-	CIChecks       []AdapterCICheck `json:"ci_checks,omitempty"`
-	Stats          *AdapterPRStats  `json:"stats,omitempty"`
-	UpdatedAt      string           `json:"updated_at,omitempty"`
-	MergedAt       string           `json:"merged_at,omitempty"`
+	Number         string             `json:"number"`
+	CanonicalURL   string             `json:"canonical_url"`
+	Title          string             `json:"title,omitempty"`
+	Body           string             `json:"body,omitempty"`
+	Truncated      bool               `json:"truncated"`
+	State          AdapterLinkState   `json:"state"`
+	Draft          bool               `json:"draft"`
+	Author         string             `json:"author,omitempty"`
+	ViewerIsAuthor bool               `json:"viewer_is_author"`
+	HeadRef        string             `json:"head_ref,omitempty"`
+	HeadSHA        string             `json:"head_sha,omitempty"`
+	BaseRef        string             `json:"base_ref,omitempty"`
+	MergeCommit    string             `json:"merge_commit,omitempty"`
+	Mergeable      string             `json:"mergeable,omitempty"`
+	ReviewState    AdapterReviewState `json:"review_state,omitempty"`
+	CIState        AdapterCIState     `json:"ci_state,omitempty"`
+	CIChecks       []AdapterCICheck   `json:"ci_checks,omitempty"`
+	Stats          *AdapterPRStats    `json:"stats,omitempty"`
+	UpdatedAt      string             `json:"updated_at,omitempty"`
+	MergedAt       string             `json:"merged_at,omitempty"`
+}
+
+type AdapterCICheckStatus string
+
+const (
+	AdapterCICheckPending AdapterCICheckStatus = "pending"
+	AdapterCICheckSuccess AdapterCICheckStatus = "success"
+	AdapterCICheckFailure AdapterCICheckStatus = "failure"
+	AdapterCICheckSkipped AdapterCICheckStatus = "skipped"
+)
+
+func (s AdapterCICheckStatus) Valid() bool {
+	switch s {
+	case AdapterCICheckPending, AdapterCICheckSuccess, AdapterCICheckFailure, AdapterCICheckSkipped:
+		return true
+	}
+	return false
 }
 
 type AdapterCICheck struct {
-	Name   string `json:"name"`
-	Status string `json:"status"`
-	URL    string `json:"url,omitempty"`
+	Name   string               `json:"name"`
+	Status AdapterCICheckStatus `json:"status"`
+	URL    string               `json:"url,omitempty"`
 }
 
 type AdapterPRStats struct {
@@ -239,27 +325,51 @@ type AdapterPRCommentsResult struct {
 
 type AdapterPRCommentID string
 
+type AdapterCommentKind string
+
+const (
+	AdapterCommentKindComment      AdapterCommentKind = "comment"
+	AdapterCommentKindReview       AdapterCommentKind = "review"
+	AdapterCommentKindReviewInline AdapterCommentKind = "review_inline"
+)
+
+func (k AdapterCommentKind) Valid() bool {
+	return k == AdapterCommentKindComment || k == AdapterCommentKindReview || k == AdapterCommentKindReviewInline
+}
+
+type AdapterCommentResolution string
+
+const (
+	AdapterCommentResolutionUnspecified AdapterCommentResolution = ""
+	AdapterCommentResolved              AdapterCommentResolution = "resolved"
+	AdapterCommentUnresolved            AdapterCommentResolution = "unresolved"
+)
+
+func (r AdapterCommentResolution) Valid() bool {
+	return r == AdapterCommentResolutionUnspecified || r == AdapterCommentResolved || r == AdapterCommentUnresolved
+}
+
 type AdapterPRComment struct {
-	ID        AdapterPRCommentID `json:"id"`
-	Kind      string             `json:"kind"`
-	Author    string             `json:"author,omitempty"`
-	Body      string             `json:"body"`
-	Truncated bool               `json:"truncated"`
-	Path      string             `json:"path,omitempty"`
-	Line      int                `json:"line,omitempty"`
-	Resolved  *bool              `json:"resolved,omitempty"`
-	CreatedAt string             `json:"created_at,omitempty"`
-	URL       string             `json:"url,omitempty"`
+	ID        AdapterPRCommentID       `json:"id"`
+	Kind      AdapterCommentKind       `json:"kind"`
+	Author    string                   `json:"author,omitempty"`
+	Body      string                   `json:"body"`
+	Truncated bool                     `json:"truncated"`
+	Path      string                   `json:"path,omitempty"`
+	Line      int                      `json:"line,omitempty"`
+	Resolved  AdapterCommentResolution `json:"resolved,omitempty"`
+	CreatedAt string                   `json:"created_at,omitempty"`
+	URL       string                   `json:"url,omitempty"`
 }
 
 // AdapterObject checks the shared requirement that params and successful data are JSON objects.
-func AdapterObject(raw json.RawMessage) bool {
+func AdapterObject(raw AdapterPayload) bool {
 	raw = bytes.TrimSpace(raw)
 	return len(raw) > 0 && raw[0] == '{' && json.Valid(raw)
 }
 
 // CheckAdapterData validates and compacts the core v1 results. Reserved operations currently have an object result.
-func CheckAdapterData(info AdapterInfo, req AdapterCallRequest, data json.RawMessage) (json.RawMessage, error) {
+func CheckAdapterData(info AdapterInfo, req AdapterCallRequest, data AdapterPayload) (AdapterPayload, error) {
 	if !AdapterObject(data) {
 		return nil, &AnswerError{"data is not an object"}
 	}
@@ -288,7 +398,7 @@ func CheckAdapterData(info AdapterInfo, req AdapterCallRequest, data json.RawMes
 	}
 }
 
-func checkedAdapterData[T any](data json.RawMessage, check func(*T) error) (json.RawMessage, error) {
+func checkedAdapterData[T any](data AdapterPayload, check func(*T) error) (AdapterPayload, error) {
 	var out T
 	if err := json.Unmarshal(data, &out); err != nil {
 		return nil, &AnswerError{"invalid result fields"}
@@ -315,9 +425,9 @@ func adapterProviderInfo(info AdapterInfo) ProviderInfo {
 }
 
 func checkAdapterLink(info AdapterInfo, in AdapterLinkResolveParams, out *AdapterLinkResolveResult) error {
-	if (out.Kind != "issue" && out.Kind != "pull_request") ||
+	if !out.Kind.Valid() ||
 		(in.Kind != "" && in.Kind != out.Kind) || (in.Number != "" && in.Number != out.Number) ||
-		(out.State != "" && !adapterLinkState(out.State)) {
+		(out.State != "" && !out.State.Valid()) {
 		return &AnswerError{"invalid link kind, selector or state"}
 	}
 	if err := checkAdapterLinkAddress(info, in.Repo, out.Number, out.CanonicalURL); err != nil {
@@ -328,9 +438,17 @@ func checkAdapterLink(info AdapterInfo, in AdapterLinkResolveParams, out *Adapte
 }
 
 func checkAdapterPR(info AdapterInfo, in AdapterPRGetParams, out *AdapterPRGetResult) error {
-	if !adapterLinkState(out.State) || (in.Number != "" && in.Number != out.Number) ||
+	if !out.State.Valid() || (in.Number != "" && in.Number != out.Number) ||
 		(in.HeadRef != "" && in.HeadRef != out.HeadRef) {
 		return &AnswerError{"invalid pull request selector or state"}
+	}
+	if (out.CIState != "" && !out.CIState.Valid()) || (out.ReviewState != "" && !out.ReviewState.Valid()) {
+		return &AnswerError{"invalid pull request CI or review state"}
+	}
+	for _, check := range out.CIChecks {
+		if check.Status != "" && !check.Status.Valid() {
+			return &AnswerError{"invalid CI check status"}
+		}
 	}
 	if err := checkAdapterLinkAddress(info, in.Repo, out.Number, out.CanonicalURL); err != nil {
 		return err
@@ -351,18 +469,14 @@ func checkAdapterLinkAddress(info AdapterInfo, repo Identity, number, link strin
 	return nil
 }
 
-func adapterLinkState(state string) bool {
-	return state == "open" || state == "closed" || state == "merged"
-}
-
 func checkAdapterComments(out *AdapterPRCommentsResult) error {
 	if out.Items == nil {
 		return &AnswerError{"comments are missing"}
 	}
 	for i := range out.Items {
 		item := &out.Items[i]
-		if item.ID == "" || (item.Kind != "comment" && item.Kind != "review" && item.Kind != "review_inline") {
-			return &AnswerError{"invalid comment id or kind"}
+		if item.ID == "" || !item.Kind.Valid() || !item.Resolved.Valid() {
+			return &AnswerError{"invalid comment id, kind or resolution"}
 		}
 		item.Body = truncateAdapterBody(item.Body, 2<<10, &item.Truncated)
 		if err := normalizeAdapterTimes(&item.CreatedAt); err != nil {
