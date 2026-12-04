@@ -28,6 +28,7 @@ import {
 } from '../platform/LocalStorageScanner';
 import { Haptics } from '../platform/Haptics';
 import { LicenseNotices } from './LicenseNotices';
+import { PostPairingNetworkSheet } from './PostPairingNetworkSheet';
 
 @ComponentV2
 export struct PhoneSettingsDevicePages {
@@ -43,6 +44,8 @@ export struct PhoneSettingsDevicePages {
   @Local clearingBucket:string='';
   @Local storageError:boolean=false;
   @Local licenses:boolean=false;
+  @Local postPairingOpen:boolean=false;
+  @Local postPairingTab:'addresses' | 'cf_access' | 'connect_qr'='addresses';
   @Local renamingHub:string='';
   @Local hubDraft:string='';
   @Local hubSaving:boolean=false;
@@ -447,16 +450,34 @@ export struct PhoneSettingsDevicePages {
             if (this.model.workspaceStatus(profile)==='workspace_pair_again') this.action(tr('workspace_pair_action'),'settings.hub.repair.'+profile.id,()=>this.onPair())
             if (this.renamingHub===profile.id) this.hubRename(profile)
           },(profile:HubProfile)=>profile.id)
+          this.action(tr('net_pair_title'),'settings.hub.network_qr',()=>{ this.postPairingTab='addresses'; this.postPairingOpen=true; })
           this.action(tr('ssh_settings'),'settings.hub.ssh',()=>this.onOpen('ssh'))
           this.action(tr('diagnostics'),'settings.hub.diagnostics',()=>this.onOpen('diagnostics'))
           this.action(tr('connect'),'settings.hub.add',()=>this.onPair())
         } else if (this.page==='phone_pairing') {
+          this.action(tr('net_pair_qr_header'),'settings.pairing.connect_qr',()=>{ this.postPairingTab='connect_qr'; this.postPairingOpen=true; })
           this.action(tr('connect'),'settings.pairing.connect',()=>this.onPair())
           this.action(tr('phone_machines'),'settings.pairing.machines',()=>this.onOpen('machines'))
           this.action(tr('devices'),'settings.pairing.devices',()=>this.onOpen('devices'))
         }
       }.width('100%').backgroundColor(Colors.card(this.elevated)).borderRadius(PhoneStyle.cardRadius).clip(true) }
+      ListItem() {
+        Column().width(0).height(0)
+          .bindSheet($$this.postPairingOpen, this.postPairingBuilder(), {
+            height: SheetSize.LARGE,
+            showClose: false,
+            backgroundColor: Colors.sheetBackground
+          })
+      }
     }.width('100%').height('100%').padding({left:16,right:16,top:28,bottom:24}).backgroundColor(Colors.listGroup(this.elevated))
       .bindSheet($$this.licenses,this.notices(),{title:{title:tr('open_source_licenses')},height:SheetSize.LARGE,showClose:true})
+  }
+
+  @Builder postPairingBuilder() {
+    PostPairingNetworkSheet({
+      model: this.model,
+      initialTab: this.postPairingTab,
+      onClose: () => { this.postPairingOpen = false; }
+    })
   }
 }

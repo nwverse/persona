@@ -785,6 +785,36 @@ export class NativeRecording {
     }
   }
 
+  /**
+   * Truncates trailing PCM audio bytes on disk (or deletes rolling segment files) safely when
+   * the user triggers "Erase Last 10 Minutes" in All-Day Rolling Recording mode.
+   */
+  async truncateTrailingAudio(id: string, dropBytes: number, segmentFiles: readonly string[] = []): Promise<number> {
+    for (const segPath of segmentFiles) {
+      if (!segPath) continue;
+      if (this.directory && !segPath.startsWith(this.directory + '/')) continue;
+      try { fileIo.unlinkSync(segPath); } catch (_) {}
+    }
+    if (!id || !this.validId(id) || !this.directory) return 0;
+    const path = this.audioPath(id);
+    let currentSize = 0;
+    try { currentSize = fileIo.statSync(path).size; } catch (_) { return 0; }
+    const alignedDrop = Math.max(0, Math.trunc(dropBytes) - (Math.trunc(dropBytes) % 2));
+    const keepBytes = Math.max(0, currentSize - alignedDrop);
+    const alignedKeep = keepBytes - (keepBytes % 2);
+    if (alignedKeep >= currentSize) return currentSize;
+    try {
+      if (typeof fileIo.truncateSync === 'function') {
+        fileIo.truncateSync(path, alignedKeep);
+      } else if (alignedKeep === 0) {
+        try { fileIo.unlinkSync(path); } catch (_) {}
+      }
+      return alignedKeep;
+    } catch (_) {
+      return alignedKeep;
+    }
+  }
+
   /** Removes only local recordings whose manifest belongs to this Hub profile. */
   async forgetProfile(profileId: string): Promise<void> {
     if (!profileId || !this.directory || !this.context) return;

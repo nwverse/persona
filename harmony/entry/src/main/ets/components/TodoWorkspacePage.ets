@@ -47,6 +47,7 @@ import {
 } from '../core/TodoCalendarDayCard';
 import { TodoCalendarDayCard } from './TodoCalendarDayCard';
 import { TodoCalendarYearView } from './TodoCalendarYearView';
+import { TodoKanbanBoard } from './TodoKanbanBoard';
 import type { TodoEntityPrefill } from '../core/NlpEntityFallback';
 import { NativeNlpEntities } from '../platform/NativeNlpEntities';
 
@@ -1432,23 +1433,23 @@ export struct TodoWorkspacePage {
 
   @Builder modePicker() {
     Row() {
-      ForEach(['list','calendar'],(mode:string) => {
+      ForEach(['list','board','calendar'],(mode:string) => {
         Button({type:ButtonType.Capsule}) {
-          Text(tr(mode==='list' ? 'phone_todo_list' : 'calendar'))
+          Text(tr(mode==='list' ? 'phone_todo_list' : mode==='board' ? 'kanban_mode_board' : 'calendar'))
             .fontSize(Tokens.typeSize('secondary', this.listCompact()))
             .minFontScale(Tokens.typeMinScale('secondary'))
             .maxFontScale(Tokens.navigationTextMaxScale)
-            .fontWeight(this.workspace.calendarOpen===(mode==='calendar') ? FontWeight.Bold : FontWeight.Normal).fontColor(Colors.ink)
+            .fontWeight(this.workspace.viewMode===mode ? FontWeight.Bold : FontWeight.Normal).fontColor(Colors.ink)
         }.constraintSize({minHeight:32}).padding({left:9,right:9,top:3,bottom:3})
-          .backgroundColor(this.workspace.calendarOpen===(mode==='calendar') ? Colors.surface : Color.Transparent)
-          .geometryTransition(this.workspace.calendarOpen===(mode==='calendar') ? Motion.geometryId('todos.mode', 'active', nativeEnvironment.reduceMotion) : '')
+          .backgroundColor(this.workspace.viewMode===mode ? Colors.surface : Color.Transparent)
+          .geometryTransition(this.workspace.viewMode===mode ? Motion.geometryId('todos.mode', 'active', nativeEnvironment.reduceMotion) : '')
           .animation(Motion.state(nativeEnvironment.reduceMotion))
-          .accessibilitySelected(this.workspace.calendarOpen===(mode==='calendar')).enabled(this.workspace.calendarReady)
+          .accessibilitySelected(this.workspace.viewMode===mode).enabled(this.workspace.calendarReady)
           .onClick(() => {
             Haptics.selection();
             if (mode !== 'calendar' || this.workspace.calendarMode !== 'month') this.dayCardOpen = false;
             Motion.run(this.getUIContext(), Motion.state(nativeEnvironment.reduceMotion), () => {
-              this.workspace.setCalendar(mode==='calendar');
+              this.workspace.setViewMode(mode);
             });
           }).id('todos.mode.'+mode)
       },(mode:string) => mode)
@@ -2719,7 +2720,25 @@ export struct TodoWorkspacePage {
   build() {
     Stack() {
       Column() {
-        if (this.list && this.workspace.calendarOpen) this.calendarContent()
+        if (this.list && this.workspace.viewMode === 'board') {
+          Column({ space: 0 }) {
+            Row({ space: Tokens.spaceS }) {
+              this.modePicker()
+              Blank().layoutWeight(1)
+            }
+            .width('100%')
+            .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceS })
+            TodoKanbanBoard({
+              workspace: this.workspace,
+              onOpenTodo: (todo: TodoWorkspaceItem) => {
+                this.onOpenResource(this.workspace.todoResource(todo));
+              }
+            }).layoutWeight(1)
+          }
+          .width('100%')
+          .height('100%')
+        }
+        else if (this.list && this.workspace.calendarOpen) this.calendarContent()
         else if (this.list && this.phoneList) Stack({alignContent:Alignment.Bottom}) {
           this.listContent()
           if (this.workspace.seenUndo) Row({space:12}) {

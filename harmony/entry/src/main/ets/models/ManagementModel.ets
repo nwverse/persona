@@ -2,7 +2,12 @@ import { sessionModeAvailable, sessionModelLauncher, sessionModeSettingsPage } f
 import { ClientModel } from './ClientModel';
 import { ResourceRow, Wire } from './Wire';
 import { HttpFailure } from '../platform/HubTransport';
-import { findScheduleTemplate } from '../core/ScheduleTemplates';
+import {
+  buildScheduleTaskPayload,
+  findScheduleTemplate,
+  SCHEDULE_REPEAT_MODES,
+  validateCronExpression
+} from '../core/ScheduleTemplates';
 import { bindingPermission, purposePermissionChoices } from '../core/PhoneSettingsPermissions';
 import { buildServiceTierPayload, speedOptionsForSession, speedUnavailableReason } from '../core/ModelSpeed';
 
@@ -57,6 +62,8 @@ export class ScheduleDraft {
   @Trace time: string = '';
   @Trace weekdays: string = '';
   @Trace everyMinutes: string = '60';
+  @Trace cron: string = '';
+  @Trace cronText: string = '';
   @Trace enabled: boolean = true;
   @Trace sessionId: string = '';
   @Trace permissionMode: string = '';
@@ -66,7 +73,10 @@ export class ScheduleDraft {
     this.repeat = Wire.text(row, 'repeat', 'once'); this.at = Wire.text(row, 'at'); this.time = Wire.text(row, 'time');
     const weekdays = row['weekdays'];
     this.weekdays = Array.isArray(weekdays) ? (weekdays as Object[]).map((value: Object) => String(value)).join(',') : '';
-    this.everyMinutes = String(Wire.number(row, 'every_minutes', 60)); this.enabled = Wire.bool(row, 'enabled', true);
+    this.everyMinutes = String(Wire.number(row, 'every_minutes', 60));
+    this.cron = Wire.text(row, 'cron');
+    this.cronText = Wire.text(row, 'cron_text');
+    this.enabled = Wire.bool(row, 'enabled', true);
     this.sessionId = Wire.text(row, 'session_id');
     this.permissionMode = Wire.text(row, 'permission_mode');
     this.push = this.id || row['push'] !== undefined ? Wire.text(row, 'push') : defaultSchedulePush(this.repeat);
@@ -639,6 +649,7 @@ export class ManagementModel {
     const draft = new ScheduleDraft();
     draft.title = title; draft.prompt = prompt; draft.repeat = template.repeat; draft.at = '';
     draft.time = template.time; draft.weekdays = template.weekdays.join(','); draft.everyMinutes = String(template.everyMinutes);
+    draft.cron = template.cron || '';
     draft.push = defaultSchedulePush(template.repeat);
     this.scheduleDraft = draft; this.schedulePushTouched = false; this.scheduleOriginalPush = ''; this.selectedId = ''; this.error = '';
     return true;
@@ -656,8 +667,11 @@ export class ManagementModel {
     const draft = this.scheduleDraft;
     if (field === 'title' && typeof value === 'string') draft.title = value;
     else if (field === 'prompt' && typeof value === 'string') draft.prompt = value;
-    else if (field === 'repeat' && typeof value === 'string' && ['once', 'daily', 'interval'].includes(value)) {
+    else if (field === 'repeat' && typeof value === 'string' && (SCHEDULE_REPEAT_MODES as readonly string[]).includes(value)) {
       draft.repeat = value;
+      if (value === 'cron' && !draft.cron.trim()) {
+        draft.cron = '0 9 * * 1-5';
+      }
       if (!draft.id && !this.schedulePushTouched) {
         draft.push = defaultSchedulePush(value);
         if (draft.push === 'asked') draft.sessionId = '';
@@ -672,6 +686,7 @@ export class ManagementModel {
     else if (field === 'time' && typeof value === 'string') draft.time = value;
     else if (field === 'weekdays' && typeof value === 'string') draft.weekdays = value;
     else if (field === 'every_minutes' && typeof value === 'string') draft.everyMinutes = value;
+    else if (field === 'cron' && typeof value === 'string') draft.cron = value;
     else if (field === 'enabled' && typeof value === 'boolean') draft.enabled = value;
   }
 
@@ -687,10 +702,13 @@ export class ManagementModel {
 
   scheduleValid(): boolean {
     const draft = this.scheduleDraft;
-    if (!draft.title.trim() || !draft.prompt.trim() || !['once', 'daily', 'interval'].includes(draft.repeat)) return false;
+    if (!draft.title.trim() || !draft.prompt.trim() || !(SCHEDULE_REPEAT_MODES as readonly string[]).includes(draft.repeat)) return false;
     if (draft.id && !this.taskId(draft.id)) return false;
     if (draft.repeat === 'once' && (!draft.at.trim() || !Number.isFinite(Date.parse(draft.at)))) return false;
     if (draft.repeat === 'daily' && !/^([01]\d|2[0-3]):[0-5]\d$/.test(draft.time)) return false;
+    if (draft.repeat === 'cron') {
+      return validateCronExpression(draft.cron).valid;
+    }
     if (this.scheduleWeekdays(draft.weekdays) === undefined) return false;
     const minutes = Number(draft.everyMinutes);
     return draft.repeat !== 'interval' || Number.isInteger(minutes) && minutes >= 1 && minutes <= 10080;
@@ -707,17 +725,28 @@ export class ManagementModel {
       id && !this.taskId(id)) return false;
     if (draft.repeat === 'once' && (!draft.at.trim() || !Number.isFinite(Date.parse(draft.at)))) return false;
     if (draft.repeat === 'daily' && !/^([01]\d|2[0-3]):[0-5]\d$/.test(draft.time)) return false;
-    const weekdays = this.scheduleWeekdays(draft.weekdays);
+    if (draft.repeat === 'cron' && !validateCronExpression(draft.cron).valid) return false;
+    const weekdays = draft.repeat === 'cron' ? [] : this.scheduleWeekdays(draft.weekdays);
     if (weekdays === undefined) return false;
     const minutes = Number(draft.everyMinutes);
     if (draft.repeat === 'interval' && (!Number.isInteger(minutes) || minutes < 1 || minutes > 10080)) return false;
-    const keys = ['title', 'prompt', 'repeat', 'time', 'weekdays', 'every_minutes', 'enabled', 'session_id', 'permission_mode'];
-    const values: Object[] = [draft.title.trim(), draft.prompt, draft.repeat, draft.repeat === 'daily' ? draft.time : '', weekdays,
-      draft.repeat === 'interval' ? minutes : 0, draft.enabled, draft.sessionId, draft.permissionMode];
-    if (id) { keys.push('id'); values.push(id); }
-    if (id ? draft.push !== this.scheduleOriginalPush : draft.repeat !== 'once' || draft.push !== '') { keys.push('push'); values.push(draft.push); }
-    if (draft.repeat === 'once') { keys.push('at'); values.push(draft.at.trim()); }
-    const body = Wire.payload(keys, values);
+    const includePush = id ? draft.push !== this.scheduleOriginalPush : draft.repeat !== 'once' || draft.push !== '';
+    const body = buildScheduleTaskPayload({
+      id,
+      title: draft.title,
+      prompt: draft.prompt,
+      repeat: draft.repeat,
+      at: draft.at,
+      time: draft.time,
+      weekdays,
+      everyMinutes: minutes,
+      cron: draft.cron,
+      enabled: draft.enabled,
+      sessionId: draft.sessionId,
+      permissionMode: draft.permissionMode,
+      includePush,
+      push: draft.push
+    });
     const path = '/api/v1/assistant/tasks' + (id ? '/' + segment(id) : '');
     this.saving = true; this.error = '';
     try {

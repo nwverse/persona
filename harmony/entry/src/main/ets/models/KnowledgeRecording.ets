@@ -7,6 +7,15 @@ import type { MeetingJournal, MeetingRoomIO } from './MeetingRoom';
 import { MeetingRoom, newMeetingJournal } from './MeetingRoom';
 import { NativeRecording } from '../platform/NativeRecording';
 import type { NativeRecordingStop } from '../platform/NativeRecording';
+import type {
+  RollingEraseResult,
+  RollingRecordingState,
+  RollingSegment
+} from '../core/MeetingTapes';
+
+const ROLLING_WINDOW_24H_MS: number = 24 * 60 * 60 * 1000;
+const ROLLING_ERASE_10M_MS: number = 10 * 60 * 1000;
+const ROLLING_BYTES_PER_SEC: number = 16000 * 2;
 
 const MAX_TRANSCRIPT_BYTES: number = 4 * 1024 * 1024 - 4096;
 const MAX_DURATION_SECONDS: number = 60 * 60;
@@ -223,6 +232,21 @@ export class KnowledgeRecording {
   @Trace transcript: string = '';
   @Trace playingId: string = '';
   @Trace roomSpeechProblem:string='';
+  @Trace rollingModeEnabled: boolean = false;
+  @Trace rollingSegments: RollingSegment[] = [];
+  @Trace rollingDurationSec: number = 0;
+  @Trace rollingErasedCount: number = 0;
+  @Trace rollingLastEraseAtMs: number = 0;
+  @Trace rollingErasing: boolean = false;
+  private rollingState: RollingRecordingState = {
+    enabled: false,
+    startedAtMs: 0,
+    windowMs: ROLLING_WINDOW_24H_MS,
+    segments: [],
+    erasedCount: 0,
+    lastErasedAtMs: 0
+  };
+  private rollingSegmentCounter: number = 0;
   readonly room:MeetingRoom=new MeetingRoom();
   private playbackRevision: number = 0;
 
@@ -997,6 +1021,179 @@ export class KnowledgeRecording {
     if (this.entry?.id === current.id) {
       this.entry = current; this.captureState = current.captureState; this.transcriptionState = current.transcriptionState;
       this.uploadState = current.uploadState; this.transcript = current.transcript;
+    }
+  }
+
+  private syncRollingTraces(): void {
+    this.rollingModeEnabled = this.rollingState.enabled;
+    this.rollingSegments = this.rollingState.segments.slice();
+    let totalMs = 0;
+    for (const seg of this.rollingState.segments) totalMs += Math.max(0, seg.endedAtMs - seg.startedAtMs);
+    this.rollingDurationSec = Math.floor(totalMs / 1000);
+    this.rollingErasedCount = this.rollingState.erasedCount;
+    this.rollingLastEraseAtMs = this.rollingState.lastErasedAtMs;
+  }
+
+  setRollingMode(enabled: boolean, nowMs: number = Date.now()): void {
+    this.rollingState = {
+      enabled,
+      startedAtMs: enabled ? (this.rollingState.startedAtMs || nowMs) : 0,
+      windowMs: this.rollingState.windowMs,
+      segments: this.rollingState.segments,
+      erasedCount: this.rollingState.erasedCount,
+      lastErasedAtMs: this.rollingState.lastErasedAtMs
+    };
+    this.syncRollingTraces();
+  }
+
+  async recordRollingSegment(
+    startedAtMs: number,
+    endedAtMs: number,
+    audioBytes: number,
+    text: string = '',
+    kept: boolean = false,
+    filePath: string = '',
+    nowMs: number = Date.now()
+  ): Promise<void> {
+    const seg: RollingSegment = {
+      id: 'roll-' + String(++this.rollingSegmentCounter),
+      index: this.rollingSegmentCounter,
+      startedAtMs,
+      endedAtMs: Math.max(startedAtMs, endedAtMs),
+      audioBytes: Math.max(0, Math.trunc(audioBytes)),
+      text,
+      kept,
+      filePath
+    };
+    const cutoff = nowMs - Math.max(60000, this.rollingState.windowMs);
+    const combined = this.rollingState.segments.concat([seg]);
+    const retained: RollingSegment[] = [];
+    const pruned: RollingSegment[] = [];
+    for (const item of combined) {
+      if (!item.kept && item.endedAtMs < cutoff) pruned.push(item);
+      else retained.push(item);
+    }
+    this.rollingState = {
+      enabled: this.rollingState.enabled,
+      startedAtMs: this.rollingState.startedAtMs || seg.startedAtMs,
+      windowMs: this.rollingState.windowMs,
+      segments: retained,
+      erasedCount: this.rollingState.erasedCount,
+      lastErasedAtMs: this.rollingState.lastErasedAtMs
+    };
+    this.syncRollingTraces();
+    const expiredFiles = pruned.map((s: RollingSegment) => s.filePath).filter((p: string) => p.length > 0);
+    if (expiredFiles.length > 0 && typeof this.platform.truncateTrailingAudio === 'function') {
+      await this.platform.truncateTrailingAudio('', 0, expiredFiles).catch(() => 0);
+    }
+  }
+
+  canEraseLastTenMinutes(): boolean {
+    if (this.rollingErasing) return false;
+    return this.rollingSegments.length > 0 || (!!this.entry && (this.entry.audioBytes > 0 || this.captureState === 'recording'));
+  }
+
+  /**
+   * Erases the trailing 10 minutes of rolling recording segments safely in-memory and on-disk,
+   * updating the active entry's audio byte count, duration, and transcript segments.
+   */
+  async eraseLastTenMinutes(nowMs: number = Date.now()): Promise<RollingEraseResult> {
+    this.rollingErasing = true;
+    try {
+      const cutoffMs = nowMs - ROLLING_ERASE_10M_MS;
+      const nextSegments: RollingSegment[] = [];
+      const removedSegments: RollingSegment[] = [];
+      let trimmedBytes = 0;
+      let erasedMs = 0;
+      for (const seg of this.rollingState.segments) {
+        if (seg.endedAtMs <= cutoffMs) {
+          nextSegments.push(seg);
+          continue;
+        }
+        if (seg.startedAtMs >= cutoffMs) {
+          removedSegments.push(seg);
+          trimmedBytes += Math.max(0, seg.audioBytes);
+          erasedMs += Math.max(0, seg.endedAtMs - seg.startedAtMs);
+          continue;
+        }
+        const fullSpan = Math.max(1, seg.endedAtMs - seg.startedAtMs);
+        const keptSpan = Math.max(0, cutoffMs - seg.startedAtMs);
+        let keptBytes = Math.floor(seg.audioBytes * Math.max(0, Math.min(1, keptSpan / fullSpan)));
+        keptBytes -= keptBytes % 2;
+        trimmedBytes += Math.max(0, seg.audioBytes - keptBytes);
+        erasedMs += Math.max(0, seg.endedAtMs - cutoffMs);
+        if (keptBytes > 0 || keptSpan >= 1000) {
+          nextSegments.push({
+            id: seg.id,
+            index: seg.index,
+            startedAtMs: seg.startedAtMs,
+            endedAtMs: cutoffMs,
+            audioBytes: keptBytes,
+            text: seg.text,
+            kept: seg.kept,
+            filePath: seg.filePath
+          });
+        } else {
+          removedSegments.push(seg);
+        }
+      }
+      const nextState: RollingRecordingState = {
+        enabled: this.rollingState.enabled,
+        startedAtMs: this.rollingState.startedAtMs,
+        windowMs: this.rollingState.windowMs,
+        segments: nextSegments,
+        erasedCount: this.rollingState.erasedCount + (removedSegments.length > 0 || trimmedBytes > 0 ? 1 : 0),
+        lastErasedAtMs: nowMs
+      };
+      this.rollingState = nextState;
+      this.syncRollingTraces();
+
+      const result: RollingEraseResult = {
+        state: nextState,
+        removedSegments,
+        trimmedBytes,
+        erasedDurationSec: Math.round(erasedMs / 1000),
+        cutoffMs
+      };
+
+      const removedFiles = removedSegments
+        .map((seg: RollingSegment) => seg.filePath)
+        .filter((p: string) => p.length > 0);
+      const tenMinBytes = Math.floor((ROLLING_ERASE_10M_MS / 1000) * ROLLING_BYTES_PER_SEC);
+      const bytesToDrop = trimmedBytes > 0 ? trimmedBytes : tenMinBytes;
+
+      const current = this.entry;
+      const snapshot = this.local;
+      if (current && typeof this.platform.truncateTrailingAudio === 'function') {
+        const remainingBytes = await this.platform.truncateTrailingAudio(current.id, bytesToDrop, removedFiles).catch(() => -1);
+        const updated = copyEntry(current);
+        if (remainingBytes >= 0) {
+          updated.audioBytes = remainingBytes;
+          updated.duration = remainingBytes / ROLLING_BYTES_PER_SEC;
+        } else {
+          updated.audioBytes = Math.max(0, updated.audioBytes - bytesToDrop);
+          updated.duration = Math.max(0, updated.duration - (ROLLING_ERASE_10M_MS / 1000));
+        }
+        if (updated.uploadBody && updated.uploadBody.segments.length > 0) {
+          const maxSec = updated.duration;
+          updated.uploadBody.segments = updated.uploadBody.segments.filter((s: KnowledgeRecordingSegment) => s.start < maxSec);
+          updated.uploadBody.duration = updated.duration;
+        }
+        if (updated.audioBytes === 0) {
+          updated.transcript = '';
+        }
+        if (snapshot && this.isLocalCurrent(snapshot)) {
+          await this.persistLocal(updated, snapshot).catch(() => undefined);
+        } else if (this.entry?.id === updated.id) {
+          this.entry = updated;
+          this.transcript = updated.transcript;
+        }
+      } else if (removedFiles.length > 0 && typeof this.platform.truncateTrailingAudio === 'function') {
+        await this.platform.truncateTrailingAudio('', 0, removedFiles).catch(() => 0);
+      }
+      return result;
+    } finally {
+      this.rollingErasing = false;
     }
   }
 

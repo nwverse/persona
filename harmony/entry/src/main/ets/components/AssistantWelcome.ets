@@ -10,6 +10,7 @@ import { ClientModel } from '../models/ClientModel';
 import { Wire } from '../models/Wire';
 import { nativeEnvironment, NativeEnvironment } from '../platform/NativeEnvironment';
 import { Haptics } from '../platform/Haptics';
+import { TokenCalendarCard } from './TokenCalendarCard';
 
 class WelcomeSuggestion {
   id: string;
@@ -215,6 +216,13 @@ export struct AssistantWelcome {
             GridCol({span:1}) { this.question(item) }
           }, (item: WelcomeSuggestion) => item.id)
         }.width('100%')
+      }
+      if (this.mainConversation()) {
+        TokenCalendarCard({
+          model: this.model,
+          cardWidth: this.contentWidth,
+          onExpand: () => this.onPlace('token_usage')
+        })
       }
       Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
         ForEach(['projects','inbox','todo'], (key: string) => {

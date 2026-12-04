@@ -638,3 +638,119 @@ export function isExtensionTrustMovedConflict(status: number, code: string = '')
   return status === 409 && (!code || code === 'extension_trust_moved');
 }
 
+// ---------------------------------------------------------------------------
+// Space Home Starter Composer & Auto-Resume (#13500 / #19500, Wave 29D)
+// ---------------------------------------------------------------------------
+
+export const SPACE_AUTO_RESUME_VIEW_KEY: string = 'space-home-auto-resume';
+
+export interface SpaceFailedStart {
+  readonly slug: string;
+  readonly prompt: string;
+  readonly error: string;
+  readonly at: number;
+}
+
+export interface SpaceEntryDecision {
+  readonly kind: 'home' | 'resume';
+  readonly sessionId: string;
+  readonly machineId: string;
+  readonly conversation: Record<string, Object> | null;
+}
+
+export function startSpaceConversationPath(): string {
+  return '/api/v1/assistant/conversations';
+}
+
+export function buildStartSpaceConversationPayload(
+  slug: string,
+  prompt: string,
+  permissionMode: string = ''
+): Record<string, Object> {
+  const payload: Record<string, Object> = {};
+  payload['main'] = false;
+  payload['space'] = (slug || '').trim();
+  payload['prompt'] = (prompt || '').trim();
+  const cleanMode = (permissionMode || '').trim();
+  if (cleanMode) payload['permission_mode'] = cleanMode;
+  return payload;
+}
+
+/**
+ * Merges hub-fetched space conversations with live session updates, removing archived
+ * entries and sorting newest first (aligned with `SpaceHomeModel.merge`).
+ */
+export function mergeSpaceConversations(
+  fetched: readonly Record<string, Object>[],
+  live: readonly Record<string, Object>[],
+  slug: string
+): Record<string, Object>[] {
+  const cleanSlug = (slug || '').trim();
+  const byId = new Map<string, Record<string, Object>>();
+  const put = (item: Record<string, Object>, requireMatchingSlug: boolean): void => {
+    const id = str(item, 'session_id') || str(item, 'id');
+    if (!id) return;
+    const itemSpace = str(item, 'space');
+    if (requireMatchingSlug && itemSpace !== cleanSlug) return;
+    byId.set(id, item);
+  };
+  for (const item of fetched) put(item, false);
+  for (const item of live) put(item, true);
+
+  const open: Record<string, Object>[] = [];
+  byId.forEach((item: Record<string, Object>) => {
+    if (!bool(item, 'archived', false)) open.push(item);
+  });
+  open.sort((a: Record<string, Object>, b: Record<string, Object>) => {
+    const ta = Date.parse(str(a, 'updated_at'));
+    const tb = Date.parse(str(b, 'updated_at'));
+    const na = Number.isFinite(ta) ? ta : 0;
+    const nb = Number.isFinite(tb) ? tb : 0;
+    return nb - na;
+  });
+  return open;
+}
+
+/**
+ * Resolves where entering a space lands (`SpaceHomeModel.entry`):
+ * when `autoResume` is true and an open conversation exists, resume the latest;
+ * otherwise open Space Home cleanly.
+ */
+export function resolveSpaceEntry(
+  fetched: readonly Record<string, Object>[],
+  live: readonly Record<string, Object>[],
+  slug: string,
+  autoResume: boolean
+): SpaceEntryDecision {
+  if (!autoResume) {
+    return { kind: 'home', sessionId: '', machineId: '', conversation: null };
+  }
+  const merged = mergeSpaceConversations(fetched, live, slug);
+  if (merged.length === 0) {
+    return { kind: 'home', sessionId: '', machineId: '', conversation: null };
+  }
+  const latest = merged[0];
+  const sessionId = str(latest, 'session_id') || str(latest, 'id');
+  const machineId = str(latest, 'machine_id');
+  if (!sessionId) {
+    return { kind: 'home', sessionId: '', machineId: '', conversation: null };
+  }
+  return { kind: 'resume', sessionId, machineId, conversation: latest };
+}
+
+export function parseSpaceAutoResumePref(raw: string): boolean {
+  const clean = (raw || '').trim();
+  if (!clean) return false;
+  try {
+    const obj = JSON.parse(clean) as Record<string, Object>;
+    return obj && obj['auto_resume'] === true;
+  } catch (_) {
+    return clean === 'true' || clean === '1';
+  }
+}
+
+export function serializeSpaceAutoResumePref(enabled: boolean): string {
+  return JSON.stringify({ auto_resume: enabled === true });
+}
+
+
