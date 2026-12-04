@@ -503,15 +503,25 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 	// rest), but is neither configured nor listed nor watched: what it would answer is not known.
 	if compat.Incompatible == "" {
 		// The hub's part (Codex, managed launchers, its sends; it starts the plugins' work on the computer) with it.
-		m.configureConnectedNode(ctx, c.peer, connectedAt, true)
+		configuredOK := m.configureConnectedNode(ctx, c.peer, connectedAt, true)
 		close(launchersReady)
 		if nodeHas(info, nodeproto.NetTunnel) {
 			m.fetchNetExposed(sctx, c.peer)
 		}
 		snapshot := &sessionSnapshot{peer: c.peer, revision: m.sessionsRevision()}
-		if list, err := buswire.Call(ctx, c.peer, devicewire.SessionsListMethod, buswire.None{}); err == nil {
+		lctx, lcancel := context.WithTimeout(ctx, initialListWait)
+		list, err := buswire.Call(lctx, c.peer, devicewire.SessionsListMethod, buswire.None{})
+		lcancel()
+		listedOK := false
+		if err == nil {
 			m.acceptSessionsList(snapshot, list.Sessions, true)
+			listedOK = true
 			updates = true
+		} else if ctx.Err() == nil {
+			m.d.logf("[%s] initial sessions.list failed (will retry): %v", m.cfg.ID, err)
+		}
+		if !configuredOK || !listedOK {
+			go m.retryInitialSessionGate(sctx, c.peer, info, connectedAt, configuredOK, listedOK)
 		}
 	} else {
 		close(launchersReady)
@@ -628,7 +638,103 @@ func (m *Machine) rewatchRefused(ctx context.Context, peer *rpc.Peer, ids []stri
 var (
 	rewatchWait  = time.Second
 	rewatchTries = 8
+
+	// Bounds and backoff for the connection-opening node.configure + sessions.list handshake.
+	// Keeping initialListRetryWait longer than synchronous BusUp/Relist tests avoids racing
+	// explicit Relist checks while guaranteeing a stalled/failed connection recovers automatically.
+	initialConfigureWait   = 30 * time.Second
+	initialNodeCallWait    = 30 * time.Second
+	initialListWait        = 45 * time.Second
+	initialConfigRetryWait = 1 * time.Second
+	initialListRetryWait   = 10 * time.Second
+	initialGateMaxBackoff  = 30 * time.Second
 )
+
+// retryInitialSessionGate ensures every new compatible node connection eventually completes
+// both a gate-opening node.configure (carrying machine_id) and an initial sessions.list on peer.
+// Without this, a transient configure/list error right after manager restart could leave the
+// node's sessionListingPending gate closed and the hub stuck on a pre-restart warm snapshot.
+func (m *Machine) retryInitialSessionGate(ctx context.Context, peer *rpc.Peer, info proto.NodeInfo, connectedAt time.Time, configuredOK, listedOK bool) {
+	wait := initialListRetryWait
+	if !configuredOK {
+		wait = initialConfigRetryWait
+	}
+	updatesTriggered := listedOK
+	for {
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-peer.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+
+		m.mu.Lock()
+		samePeer := m.peer == peer
+		alreadyListed := m.sessionsListed
+		m.mu.Unlock()
+		if !samePeer {
+			return
+		}
+		if alreadyListed {
+			listedOK = true
+		}
+		if configuredOK && listedOK {
+			return
+		}
+
+		if !configuredOK {
+			if m.configureConnectedNode(ctx, peer, connectedAt, true) {
+				configuredOK = true
+				m.d.logf("[%s] retried node.configure succeeded on current connection", m.cfg.ID)
+			}
+		}
+
+		if !listedOK {
+			m.mu.Lock()
+			samePeer = m.peer == peer
+			alreadyListed = m.sessionsListed
+			m.mu.Unlock()
+			if !samePeer {
+				return
+			}
+			if alreadyListed {
+				listedOK = true
+			} else {
+				snapshot := &sessionSnapshot{peer: peer, revision: m.sessionsRevision()}
+				lctx, lcancel := context.WithTimeout(ctx, initialListWait)
+				list, err := buswire.Call(lctx, peer, devicewire.SessionsListMethod, buswire.None{})
+				lcancel()
+				if err == nil {
+					m.acceptSessionsList(snapshot, list.Sessions, true)
+					listedOK = true
+					m.d.logf("[%s] retried initial sessions.list succeeded (%d session(s))", m.cfg.ID, len(list.Sessions))
+					if !updatesTriggered {
+						updatesTriggered = true
+						go func() {
+							m.nodeUpdateConnected(ctx, peer, info)
+							m.updateOnConnect(ctx)
+						}()
+					}
+				} else if ctx.Err() == nil && peer.Err() == nil {
+					m.d.logf("[%s] retried initial sessions.list failed: %v", m.cfg.ID, err)
+				}
+			}
+		}
+
+		if configuredOK && listedOK {
+			return
+		}
+		if !configuredOK {
+			wait = min(wait*2, initialGateMaxBackoff)
+		} else {
+			wait = min(max(wait*2, initialListRetryWait), initialGateMaxBackoff)
+		}
+	}
+}
 
 // watchPaths, while c is the connection, leaves it for a clearly better path once that has stayed better long
 // enough (connecting the new one first), and lets it go when its path now reaches another computer or this machine

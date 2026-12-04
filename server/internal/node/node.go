@@ -245,6 +245,10 @@ type Node struct {
 	lastList            string                            // serialized last sessions.changed payload
 	sessionProbeList    []proto.Session                   // latest complete visible list, for sessions.exists
 	sessionProbeAt      time.Time                         // when sessionProbeList finished building
+	gateClosedSince     time.Time                         // when sessionListingPending was armed on this connection
+	gateDropLogAt       time.Time                         // last rate-limited closed-gate drop log
+	gateDropCount       int                               // suppressed publishes since last closed-gate log
+	gateLoggedDrop      bool                              // whether a closed-gate drop was logged on this connection
 	sent                sentList                          // the last sessions.changed as written, not written twice (sessions_sent.go)
 	listRows            atomic.Int32                      // rows the last sessionList gathered before its keep pass: the next one's size
 	lastRevs            map[string]int64                  // session id -> rev as last pushed (sessions.changed or sessions.revs)
@@ -653,6 +657,12 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	n.sessionConfigReady = make(chan struct{})
 	n.assistantConfigReady = make(chan struct{})
 	n.sessionListingPending.Store(true)
+	n.mu.Lock()
+	n.gateClosedSince = time.Now()
+	n.gateDropLogAt = time.Time{}
+	n.gateDropCount = 0
+	n.gateLoggedDrop = false
+	n.mu.Unlock()
 	n.peer = rpc.New("n", w)
 	n.peer.ReadLimit = nodeproto.RPCReadLimit
 	// What the node sends hides the values handed to Agent starts (secretenv.go): every line, as it goes out.
