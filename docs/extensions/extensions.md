@@ -2768,7 +2768,7 @@ manifest can ask for four things. A hub from before them refuses the manifest, s
 
 Code: `extension/configured.go`, `extension/egress` (`Target`, `dialConfigured`, `Proxy.Check`), `extmgr/extension_settings_check.go`,
 `sdk/go/ext/settings_check.go`; the Web prefill is `web/src/lib/extension-ui.ts`, `web/src/lib/settings-prefill.ts`,
-`web/src/lib/extensions.ts`, `web/src/views/settings/Extensions.tsx`; Apple's settings pages
+`web/src/lib/extensions.ts`, `web/src/views/settings/IntegrationDetail.tsx`; Apple's settings pages
 `apple/Persona/Views/Settings/ExtensionsModel.swift`, `ExtensionUIModel.swift`.
 
 ## The hub's API
@@ -2905,7 +2905,7 @@ A package declares the tools its program serves to the assistant in `contributes
 | `description` | What the tool does, for the model: 1–2000 characters and not blank. It is translated in `l10n/<language>.json` under the key `mcp_tools.<name>.description`; the usual translation chain applies and an untranslated description keeps the manifest's own text. |
 | `input_schema` | The tool's parameters as a JSON Schema object whose root `type` is `"object"`, at most 16 KB as written. It must have no empty `enum` and no enum containing an empty string (and no `required` name missing from that node's own `properties`), the rules `server/internal/toolschema` enforces because a stricter model API such as Gemini rejects a whole session over one such schema. The hub checks the shape at install and never reads the schema's values. |
 | `access` | `read` (the tool only reads) or `write` (it acts on the user's behalf: sends, changes, deletes). Required. |
-| `agents?` | `true` says the coding Agents Persona starts get the tool too; without it only the assistant's conversations get it. The rule that this is honoured only for a package from the official marketplace or one under `personad extension dev` is applied when the tools are served. |
+| `agents?` | `true` says the coding Agents Persona starts get the tool too; without it only the assistant's conversations get it. In v1 only a **read** tool reaches Agents: `agents: true` on a `write` tool is accepted and recorded in the digest, but write tools never go to coding Agents (the assistant still gets every tool and each write use asks the owner). The rule that the Agents flag is honoured only for a package from the official marketplace or one under `personad extension dev` is applied when the tools are served. |
 
 The limits are 16 tools per manifest, a 2000-character description per tool and a 16 KB `input_schema` per tool. Each item is decoded strictly, so an unknown field is refused: in particular there is no `output_schema` in v1 (Persona's MCP server answers with text and images, not structured content), and a manifest that names one does not parse.
 
@@ -2913,11 +2913,11 @@ A manifest without `mcp_tools` is unchanged: it validates and digests exactly as
 
 #### Consent at install
 
-The declared tools are part of what the owner agrees to, with the same treatment `skills[].agents` got in #20470. The install page lists every tool by its name. When the manifest declares write tools, the `mcp_tools` line's detail names both the full tool list and the write ones and says Persona asks before each use of a write tool. A second line, keyed `mcp_tools_agents`, lists the read tools marked `agents` that the coding Agents on the owner's computers get too; its detail notes that only a package from the official marketplace gives tools to Agents. The lines are server-built and localized in `server/internal/i18n/locales/*/extension-permissions.json` under the `mcp_tools_*` keys, so every client's generic permission renderer shows them without a client change.
+The declared tools are part of what the owner agrees to, with the same treatment `skills[].agents` got in #20470. The install page lists every tool by its name. When the manifest declares write tools, the `mcp_tools` line's detail names both the full tool list and the write ones and says Persona asks before each use of a write tool. A second line, keyed `mcp_tools_agents`, lists the read tools marked `agents` that the coding Agents on the owner's computers get too; its detail notes that only a package from the official marketplace gives tools to Agents. Agent eligibility is the effective rule `agents && access == read`, not the raw flag: a write tool that also sets `agents: true` stays on the `mcp_tools` line as a write tool with the per-use confirmation wording, but it is absent from the `mcp_tools_agents` line and is not offered to Agents in v1. The lines are server-built and localized in `server/internal/i18n/locales/*/extension-permissions.json` under the `mcp_tools_*` keys, so every client's generic permission renderer shows them without a client change.
 
 The permission digest (`extension.Digest`, carried by the preview and checked against the preview when the install plan commits) holds `mcp_tools: ["<name>:<access>[:agents]", …]`: each tool's name, its `read` or `write` access and the optional `:agents` flag, sorted and de-duplicated. The field is appended after `agent_skills` with `omitempty`, so every digest of a manifest without tools is byte-identical to the digest before this point existed (a unit test pins one such fixture).
 
-An upgrade asks again exactly when the tool set widens: a tool is added, a tool changes from `read` to `write`, or a tool's `agents` flag turns on. Removing a tool, changing `write` to `read`, or clearing `agents` never asks again; the `Added` permission lines and `MorePermissions` encode the same widening test.
+An upgrade asks again exactly when the tool set widens: a tool is added, a tool changes from `read` to `write`, or a tool becomes Agent-eligible under `agents && access == read` — either a read tool's `agents` flag turns on, or a `write` tool carrying `agents: true` changes to `read` with the flag still set (it then reaches Agents for the first time). Removing a tool, changing `write` to `read` without an Agents flag, or clearing `agents` never asks again; turning a read tool into a write while `agents` stays on narrows Agent eligibility and adds no Agents line (the read->write change is itself an assistant-side widening). The `Added` permission lines and `MorePermissions` encode the same widening test.
 
 The `agents` flag is honoured only for a package from the official marketplace or one run under `personad extension dev`, the same `agentSkillsAllowed` rule as `skills[].agents`. Any other package's tools reach the assistant conversations only and the ignored flag is logged. Write tools never go to coding Agents in v1.
 
@@ -2927,7 +2927,21 @@ Every tool name follows the prefix rule in the table above and matches `^[a-z][a
 
 At run time, when serving lands in a following #13401 PR, a connector tool or a built-in assistant tool with the same name wins over an extension's tool and the extension's tool is dropped and logged; the install-time reservations and family checks mean a new extension cannot claim a built-in name or family in the first place.
 
-Status: declared, checked and agreed to at install; serving lands in a following #13401 PR.
+#### Calls
+
+The program speaks the same JSON-lines extension protocol as the other plugin-side points; the contract is `schema/extension/mcp_tools.schema.json`, generated into the Go SDK (`sdk/go/wire`) and the TypeScript SDK (`sdk/ts/src/wire.ts`) only — the web, Apple and Android wire copies do not carry a plugin-side schema. The namespace is `mcp_tools`. Every call's `contribution` is the declared tool's id (`contributes.mcp_tools[].id`, the tool name), and `args` is the model's arguments as a JSON object the tool's `input_schema` describes; the hub forwards the bytes unread. The optional `categories`, `conversation_id` and `origin_device_id` carry the calling conversation's context with the same meaning as for connector calls.
+
+| Method | Params | Result | Use |
+| --- | --- | --- | --- |
+| `mcp_tools.call` | `MCPToolCallParams`: required `contribution`; optional `args`, `categories`, `conversation_id`, `origin_device_id` | `MCPToolCallResult`: required `text`; optional `images` (connector tool images) and `views` (at most 4) | Runs a `read` tool with the model's arguments. `images` and `views` are `call` only. |
+| `mcp_tools.describe` | `MCPToolCallParams` (same fields) | `MCPToolDescribeResult`: required `summary` (1–2000 characters, non-blank) | For a `write` tool: returns the card text the owner approves before anything is written. The call has no side effect; an error refuses the write before the card is shown. |
+| `mcp_tools.do` | `MCPToolDoParams`: the `MCPToolCallParams` fields plus required `request_id` (1–64 characters) | `MCPToolCallResult` (`text`; `images`/`views` are ignored on `do`) | Runs the approved `write` once, with the very arguments the card showed and the hub's `request_id`. |
+
+`mcp_tools.do` runs exactly once per `request_id`: the manager sends it only after the owner approves the `mcp_tools.describe` card, never retries a call, and never resends a `do` for the same `request_id`; an uncertain outcome is reported as uncertain instead of being retried. The three calls exist in the main assistant track only, so the schema has no `track` or `track_kind` field. Model-facing tool errors stay English code and message strings in the program, as connector errors do.
+
+Go authors prove a program answers the calls with `exttest.CheckMCPTools(t, manifest, exttest.Serve(t, program))` (`sdk/go/exttest`): it starts the in-process fake hub as `CheckConnectors` does, expects `no_contribution` from `mcp_tools.call` naming a tool the manifest does not declare (sent through `Host.Call`, so its parameters are held to the schema too), calls `mcp_tools.call` with `args` `{}` for every read tool and `mcp_tools.describe` with `{}` for every write tool, accepts a refusal with any non-empty code other than `unknown_method` and `no_contribution` (a backend that cannot run on the test machine is fine; an ordinary error that serializes to an empty code is rejected), holds every message to the generated schema via `Host.Call`, and never calls `mcp_tools.do`. The server-side method constants are `extwire.MCPToolsCallMethod`, `extwire.MCPToolsDescribeMethod` and `extwire.MCPToolsDoMethod`; the SDK namespace constant is `ext.MCPToolsNamespace`.
+
+Status: the manifest is declared, checked and agreed to at install (the consent lines, digest widening and name/family reservations above are on `main`), and the three `mcp_tools` calls plus `exttest.CheckMCPTools` are the version-1 plugin-side wire contract; the manager's listing, approval-card and `do`-once serving path land in the following #13401 PRs.
 
 ### Programs in a skill (#16265)
 
@@ -4913,7 +4927,9 @@ Views, components, actions, responses, placements and context all use schema-gen
   UI tests `ExtensionSettingsTests`, `ExtensionMarketTests` (marketplace installation, upgrade preview, marketplace management, saving extension pages, launcher section; `TEST_RUNNER_PERSONA_EXTENSIONS_HUB`),
   `ExtensionSlotsTests` (cards, entries/badges, usage-page segmented controls and chart, opening cards, machine sections),
   unit tests `ExtensionsModelTests`, `ExtensionMarketModelTests`, `ExtensionViewModelTests`, `ExtensionSlotsModelTests`.
-- Web (#1207): **Settings › Extensions**, same lists and details (`web/src/views/settings/Extensions.tsx`, `web/src/lib/extensions.ts`, `/settings?tab=extensions&extension=<id>`; old `?tab=plugins&plugin=<id>` links still open), see `docs/web/web.md` ("Settings").
+- Web (#1207, #22476): **Settings › Integrations & Extensions** (`web/src/views/settings/Integrations.tsx`,
+  `web/src/views/settings/IntegrationDetail.tsx`). Details open at `/settings?tab=integrations&integration=ext:<id>`.
+  Older Extensions and Plugins links still resolve to the same item.
   #1330 adds declarative UI (`settings/ExtensionView.tsx`, `lib/extension-ui.ts`: **Pages** in extension details, launcher-detail sections) and the extension marketplace (`settings/ExtensionMarket.tsx`, `lib/extension-market.ts`: catalog, details, marketplace management).
   #1699 adds auto-upgrade ("Auto-upgrade"): an **Upgrades** group in marketplace-extension details (switch, new-version row and **Review**, last result, `UpgradeGroup`), master switch at the top of marketplace management, same wording as the app (`upgradeDetail` etc. in `lib/extensions.ts`).
   #1895: with `auto_upgrade_paused: "market_removed"` the switch and **Check for updates** are greyed out and the group says that adding the marketplace again with the same address brings upgrades back; a marketplace's delete confirmation says how many installed extensions stop upgrading (`upgradingFrom` in `lib/extension-market.ts`, from `ExtensionView.market`; without it, only that they stop).
