@@ -175,6 +175,11 @@ class TodoDetailExtrasUiTest {
         // Tapping a ready thumbnail opens full-screen ImageViewer; closing returns to detail.
         rule.onNodeWithTag("todo-image-thumb-img-1").performClick()
         rule.waitForIdle()
+        // The full-screen viewer's pager indicator is composed after the image dialog opens; under a loaded
+        // module run wait for the effect instead of asserting immediately (issue #22164).
+        rule.waitUntil(5_000) {
+            runCatching { rule.onNodeWithText("1 / 2").assertIsDisplayed() }.isSuccess
+        }
         rule.onNodeWithText("1 / 2").assertIsDisplayed()
         rule.onNodeWithContentDescription("Close").performClick()
         rule.waitForIdle()

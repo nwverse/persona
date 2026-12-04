@@ -428,27 +428,20 @@ func TestTestExtensionHTTPHealthFailures(t *testing.T) {
 	})
 
 	t.Run("exits_early", func(t *testing.T) {
-		// The elapsed time includes go build of the extension, which a busy CI runner can take seconds over, so the
-		// bound is a health timeout far beyond any build: a probe that waited for it instead of seeing the exit
-		// fails here, and the error names the exit rather than the timeout.
-		origTimeout := testHealthTimeout
-		testHealthTimeout = 2 * time.Minute
-		t.Cleanup(func() { testHealthTimeout = origTimeout })
 		dir := writeHTTPOnlyExtension(t, "http-exit", `
 	os.Exit(2)
 `)
+		// A long probe timeout: only noticing the exit can end the probe with this error, so no wall-clock bound is needed.
+		origTimeout := testHealthTimeout
+		testHealthTimeout = time.Minute
+		t.Cleanup(func() { testHealthTimeout = origTimeout })
 		var out, errs bytes.Buffer
-		started := time.Now()
 		err := testExtension(context.Background(), dir, &out, &errs)
-		elapsed := time.Since(started)
 		if err == nil {
 			t.Fatalf("expected error when HTTP extension exits early; stdout:\n%s", out.String())
 		}
 		if !strings.Contains(err.Error(), "process exited before ready") || !strings.Contains(err.Error(), "exit status 2") {
 			t.Fatalf("unexpected error: %v", err)
-		}
-		if elapsed >= testHealthTimeout {
-			t.Fatalf("early exit took %s (expected fast fail well before %s timeout)", elapsed, testHealthTimeout)
 		}
 		assertSocketCleanedUp(t, readRecordedSocket(t, dir))
 	})
