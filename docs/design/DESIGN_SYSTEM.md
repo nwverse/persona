@@ -5388,6 +5388,12 @@ own model). The everyday answer is the first page; each later page is one step m
 
 ## Integrations & Extensions in web Settings
 
+An extension that declares supported client platforms shows them as a neutral metadata pill in the marketplace
+and extension detail. The detail adds a short note when those pages need another device. Installation and
+management controls remain in their usual positions. An unsupported deep link uses the extension page's existing
+status area. These states serve anyone browsing or managing an extension from their current device. See
+[Client support and fallback pages](../extensions/extensions.md#client-support-and-fallback-pages).
+
 People connecting a service can find its account, delivery and sync settings under one name. The selected
 assistant shows each service once by default. Turning off **Unified Integrations & Extensions** in
 **Settings › Labs** brings back the separate Connectors, Channels, Inbox Sources and Extensions pages
