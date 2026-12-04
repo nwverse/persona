@@ -66,6 +66,36 @@ func extensionScheduleRecords(t *testing.T, row ExtensionScheduleRow) []json.Raw
 	return records
 }
 
+// waitForExtensionScheduleLeaseExpiry polls the row's lease against the database clock until
+// lease_until is no longer in the future. The lease predicate in Claim/Arm compares against
+// now() inside the database transaction, so the wait observes that same clock rather than a
+// fixed wall-clock delay. The loop is bounded and paces itself with a ticker (no fixed sleep),
+// so a loaded or slow machine cannot make the expiry tests flake.
+func waitForExtensionScheduleLeaseExpiry(t *testing.T, d *DB, key ExtensionScheduleKey) {
+	t.Helper()
+	ctx := context.Background()
+	deadline := time.Now().Add(10 * time.Second)
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var dbNow, leaseUntil time.Time
+		err := d.pool.QueryRow(ctx,
+			`SELECT now(), lease_until FROM extension_schedules WHERE extension = $1 AND contribution = $2`,
+			key.Extension, key.Contribution).Scan(&dbNow, &leaseUntil)
+		if err != nil {
+			t.Fatalf("poll lease expiry for %+v: %v", key, err)
+		}
+		if !leaseUntil.IsZero() && !dbNow.Before(leaseUntil) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("lease for %+v did not expire on the database clock within 10s: dbNow=%v leaseUntil=%v",
+				key, dbNow, leaseUntil)
+		}
+		<-ticker.C
+	}
+}
+
 func extensionScheduleDispatchClaim(now time.Time, runID string, attempt int) (ExtensionScheduleClaim, bool) {
 	return ExtensionScheduleClaim{
 		Dispatch: true,
@@ -218,7 +248,8 @@ func TestExtensionScheduleArmKeepsLiveLeaseAndClearsStaleLease(t *testing.T) {
 		}); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(20 * time.Millisecond)
+	// Wait for the 1 ms lease to be stale on the database clock before Arm reconciles the row.
+	waitForExtensionScheduleLeaseExpiry(t, d, key)
 	armExtensionSchedule(t, d, key, installed, "every:30", rearmNext)
 	r = extensionScheduleRow(t, d, key)
 	if r.RunID != "" || r.LeaseToken != "" || r.Attempt != 0 || !r.LeaseUntil.IsZero() || !r.StartedAt.IsZero() {
@@ -382,8 +413,8 @@ func TestExtensionScheduleClaimAfterLeaseExpirySeesToken(t *testing.T) {
 		}); err != nil || !dispatch {
 		t.Fatalf("first claim: dispatch=%v err=%v", dispatch, err)
 	}
-	// The 1 ms lease is past; the next claim's database-clock comparison must admit the row.
-	time.Sleep(20 * time.Millisecond)
+	// The 1 ms lease is past on the database clock; the next claim's comparison must admit the row.
+	waitForExtensionScheduleLeaseExpiry(t, d, key)
 
 	var seenToken string
 	var seenLeaseUntil time.Time
