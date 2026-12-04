@@ -108,6 +108,8 @@ go server/internal/assistant/kblark core
 go server/internal/assistant/kbsent core
 go server/internal/assistant/kernel core
 go server/internal/assistant/kernel/seam core
+go server/internal/assistant/launch core
+go server/internal/assistant/launch/launchtest core
 go server/internal/assistant/repository core
 go server/internal/assistant/repositorystore core
 go server/internal/assistant/saved core
