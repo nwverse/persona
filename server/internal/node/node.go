@@ -157,6 +157,8 @@ type Node struct {
 	managed managedLaunchers
 	// external is registered only by this node's trusted local configuration.
 	external *externalAdapterRegistry
+	// repoAdapters holds the machine-local repository registrations read at startup.
+	repoAdapters *repoAdapterRegistry
 	// externalStarts contains cancelable initialization only, never the lifetime of an established conversation.
 	externalStarts externalStarts
 	// startOps tracks in-flight and completed op_ids for new-Agent starts (start_op.go, #10674).
@@ -600,6 +602,9 @@ func New(version string) (*Node, error) {
 	n.sessionScope = scope
 	if n.external, err = loadExternalAdapterRegistry(); err != nil {
 		n.logger.Printf("external adapter: configuration unavailable")
+	}
+	if n.repoAdapters, err = loadRepoAdapterRegistry(dir); err != nil {
+		n.logger.Printf("repository adapter configuration rejected: %v", err)
 	}
 	if n.uid, err = LoadMachineUID(dir); err != nil {
 		n.logger.Printf("machine uid: %v", err) // the hubs then treat this computer as theirs alone

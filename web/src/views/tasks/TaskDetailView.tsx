@@ -77,6 +77,11 @@ import {
   type TaskDetailBreadcrumbData,
   type TaskDetailHeaderBridge,
 } from "./TaskDetailHeaderContext";
+import {
+  DEFAULT_VISIBLE_DECISION_GROUPS,
+  groupTaskDecisions,
+  tokenizeDecisionText,
+} from "./task-decisions";
 
 const TaskImageViewer = lazyPage(() => import("../chat/ImageViewer").then((m) => m.ImageViewer));
 
@@ -247,6 +252,36 @@ function causeLabel(kind: string): string {
     default:
       return kind;
   }
+}
+
+function DecisionRichText({ text }: { text: string }) {
+  const segments = useMemo(() => tokenizeDecisionText(text), [text]);
+  return (
+    <>
+      {segments.map((seg, idx) => {
+        if (seg.kind !== "link") return <span key={idx}>{seg.text}</span>;
+        // Keep the trailing character paired with the external icon so the icon never orphans on its own line.
+        const head = seg.label.slice(0, -1);
+        const tail = seg.label.slice(-1);
+        return (
+          <a
+            key={`${idx}-${seg.href}`}
+            href={seg.href}
+            target="_blank"
+            rel="noopener noreferrer"
+            title={seg.href}
+            className="tasks-core-decision-link"
+          >
+            {head}
+            <span className="whitespace-nowrap">
+              {tail}
+              <Icon name="external" size={11} stroke={2} className="tasks-core-decision-link-icon" />
+            </span>
+          </a>
+        );
+      })}
+    </>
+  );
 }
 
 function TaskImagesStrip({
@@ -466,6 +501,8 @@ export function TaskDetailView({
   const [decisionQuestion, setDecisionQuestion] = useState("");
   const [decisionChoice, setDecisionChoice] = useState("");
   const [decisionReason, setDecisionReason] = useState("");
+  const [decisionsExpanded, setDecisionsExpanded] = useState(false);
+  const decisionsListId = useId();
 
   // Loop 4: Gates & Links add forms
   const [gateFormOpen, setGateFormOpen] = useState(false);
@@ -529,6 +566,7 @@ export function TaskDetailView({
     clearTimeout(titleSavedTimerRef.current);
     clearTimeout(notesSavedTimerRef.current);
     setDecisionFormOpen(false);
+    setDecisionsExpanded(false);
     setGateFormOpen(false);
     setLinkFormOpen(false);
     setExtRunFormOpen(false);
@@ -1016,6 +1054,7 @@ export function TaskDetailView({
       setDecisionChoice("");
       setDecisionReason("");
       setDecisionFormOpen(false);
+      setDecisionsExpanded(true);
       toast(t("tasks-core.decision_saved"), "ok");
       reload();
     });
@@ -1175,6 +1214,25 @@ export function TaskDetailView({
     [task?.agents],
   );
   const primaryActiveAgent = activeAgents[0];
+
+  const decisionGroups = useMemo(
+    () => groupTaskDecisions(detail?.decisions ?? []),
+    [detail?.decisions],
+  );
+  const hasMoreDecisions = decisionGroups.length > DEFAULT_VISIBLE_DECISION_GROUPS;
+  const visibleDecisionGroups =
+    hasMoreDecisions && !decisionsExpanded
+      ? decisionGroups.slice(0, DEFAULT_VISIBLE_DECISION_GROUPS)
+      : decisionGroups;
+  const hiddenDecisionCount = useMemo(
+    () =>
+      hasMoreDecisions
+        ? decisionGroups
+            .slice(DEFAULT_VISIBLE_DECISION_GROUPS)
+            .reduce((sum, group) => sum + group.entries.length, 0)
+        : 0,
+    [decisionGroups, hasMoreDecisions],
+  );
 
   // ── Error & Loading states (strict 404 vs preserved URL + Retry) ──────────
 
@@ -2086,17 +2144,17 @@ export function TaskDetailView({
                 {criteria.length > 0 && (
                   <div className="flex flex-col gap-1.5">
                     <span className="text-submeta font-medium text-ink-3">{t("tasks-core.brief_criteria")}</span>
-                    <ul className="flex flex-col gap-1.5">
+                    <ul className="tasks-core-criteria-list" data-testid="task-criteria-list">
                       {criteria.map((c, idx) => (
-                        <li key={idx} className="tasks-core-item-row flex-col items-stretch gap-1">
-                          <div className="flex flex-wrap items-start justify-between gap-2">
+                        <li key={idx} className="tasks-core-criteria-item">
+                          <div className="tasks-core-criteria-head">
                             <span className="min-w-0 flex-1 text-meta text-ink [overflow-wrap:anywhere]">{c.criterion}</span>
                             <span className="tasks-core-pill" data-tone={criterionStateTone(c.state)}>
                               {criterionStateLabel(c.state)}
                             </span>
                           </div>
                           {c.evidence && (
-                            <p className="text-label text-ink-2 [overflow-wrap:anywhere]">{c.evidence}</p>
+                            <p className="tasks-core-criteria-evidence">{c.evidence}</p>
                           )}
                         </li>
                       ))}
@@ -2311,7 +2369,14 @@ export function TaskDetailView({
             {(decisions.length > 0 || decisionFormOpen) && (
               <section className="tasks-core-section flex flex-col gap-2" data-testid="task-decisions-section">
                 <div className="tasks-core-section-heading">
-                  <span>{t("tasks-core.section_decisions")}</span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span>{t("tasks-core.section_decisions")}</span>
+                    {decisions.length > 0 && (
+                      <span className="font-normal text-ink-3 tabular-nums" data-testid="task-decisions-count">
+                        {decisions.length}
+                      </span>
+                    )}
+                  </span>
                   {canWrite && (
                     <Button tone="quiet" size="sm" icon="plus" onClick={() => setDecisionFormOpen((v) => !v)}>
                       {t("tasks-core.decision_add")}
@@ -2355,19 +2420,100 @@ export function TaskDetailView({
                   </form>
                 )}
 
-                {decisions.length > 0 && (
-                  <ul className="flex flex-col gap-1.5">
-                    {decisions.map((d) => (
-                      <li key={d.id} className="tasks-core-item-row flex-col items-stretch gap-0.5">
-                        <div className="flex flex-wrap items-baseline justify-between gap-2">
-                          <span className="text-tree-row font-medium text-ink [overflow-wrap:anywhere]">{d.question}</span>
-                          <span className="text-submeta text-ink-3 tabular-nums">{ago(d.created_at) || formatDate(d.created_at)}</span>
-                        </div>
-                        <p className="text-meta text-ink [overflow-wrap:anywhere]">{d.choice}</p>
-                        {d.reason && <p className="text-label text-ink-2 [overflow-wrap:anywhere]">{d.reason}</p>}
-                      </li>
-                    ))}
-                  </ul>
+                {decisionGroups.length > 0 && (
+                  <div className="tasks-core-decision-card">
+                    <ul id={decisionsListId} className="tasks-core-decision-list" data-testid="task-decisions-list">
+                      {visibleDecisionGroups.map((group) => {
+                        const timeLabel = ago(group.latestCreatedAt) || formatDate(group.latestCreatedAt);
+                        const fullTime = formatDate(group.latestCreatedAt, { dateStyle: "medium", timeStyle: "short" });
+                        const isGrouped = group.entries.length >= 2;
+                        return (
+                          <li
+                            key={group.key}
+                            className="tasks-core-decision-item"
+                            data-outcome={group.isOutcome ? "true" : undefined}
+                            data-grouped={isGrouped ? "true" : undefined}
+                          >
+                            <div className="tasks-core-decision-head">
+                              <span className="tasks-core-decision-title-wrap">
+                                {group.isOutcome && <span className="tasks-core-decision-dot" aria-hidden="true" />}
+                                <span className="tasks-core-decision-question">{group.question}</span>
+                                {isGrouped && (
+                                  <>
+                                    <span className="text-ink-3" aria-hidden="true">·</span>
+                                    <span
+                                      className="tasks-core-decision-count"
+                                      data-testid="task-decision-group-count"
+                                      aria-label={t("tasks-core.decision_group_count", { count: group.entries.length })}
+                                    >
+                                      {group.entries.length}
+                                    </span>
+                                  </>
+                                )}
+                              </span>
+                              {timeLabel && (
+                                <span className="tasks-core-decision-time" title={fullTime}>
+                                  {timeLabel}
+                                </span>
+                              )}
+                            </div>
+                            {isGrouped ? (
+                              <ul className="tasks-core-decision-points">
+                                {group.entries.map((entry) => (
+                                  <li key={entry.id} className="tasks-core-decision-point">
+                                    <span className="tasks-core-decision-bullet" aria-hidden="true" />
+                                    <div className="tasks-core-decision-point-body">
+                                      <p className="tasks-core-decision-choice">
+                                        <DecisionRichText text={entry.choice} />
+                                      </p>
+                                      {entry.reason && (
+                                        <p className="tasks-core-decision-reason">
+                                          <DecisionRichText text={entry.reason} />
+                                        </p>
+                                      )}
+                                    </div>
+                                  </li>
+                                ))}
+                              </ul>
+                            ) : (
+                              <>
+                                <p className="tasks-core-decision-choice">
+                                  <DecisionRichText text={group.entries[0].choice} />
+                                </p>
+                                {group.entries[0].reason && (
+                                  <p className="tasks-core-decision-reason">
+                                    <DecisionRichText text={group.entries[0].reason} />
+                                  </p>
+                                )}
+                              </>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                    {hasMoreDecisions && (
+                      <button
+                        type="button"
+                        data-testid="task-decisions-toggle"
+                        aria-expanded={decisionsExpanded}
+                        aria-controls={decisionsListId}
+                        onClick={() => setDecisionsExpanded((v) => !v)}
+                        className="tasks-core-decision-toggle"
+                      >
+                        <Icon
+                          name="chevron"
+                          size={12}
+                          stroke={2.2}
+                          className={cx("task-detail-notes-chevron", decisionsExpanded && "rotate-180")}
+                        />
+                        <span>
+                          {decisionsExpanded
+                            ? t("tasks-core.decisions_collapse")
+                            : t("tasks-core.decisions_expand", { count: hiddenDecisionCount })}
+                        </span>
+                      </button>
+                    )}
+                  </div>
                 )}
               </section>
             )}
