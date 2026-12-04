@@ -65,7 +65,7 @@ func (s *Component) kbStats(ctx context.Context, e *kb.Engine, now time.Time) (a
 // kbStatsRoutes is GET /api/v1/kb/stats, with the other knowledge-base routes' answers while it is off or not open
 // (engine). A walk that fails is logged; the answer says only that the hub could not.
 func (c *Component) kbStatsRoutes(engine func(http.ResponseWriter, *http.Request) *kb.Engine) {
-	c.host.Handle(assistantwire.KBStatsRoute, func(w http.ResponseWriter, r *http.Request) {
+	c.route(assistantwire.KBStatsRoute, func(w http.ResponseWriter, r *http.Request) {
 		e := engine(w, r)
 		if e == nil {
 			return

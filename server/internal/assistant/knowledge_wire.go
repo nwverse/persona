@@ -29,15 +29,9 @@ func newKnowledge(s *Service, o *knowledge.Options) *knowledge.Component {
 	return knowledge.New(knowledgeHost{s}, opts)
 }
 
-func (h knowledgeHost) Handle(pattern string, fn http.HandlerFunc) { h.handle(pattern, fn) }
-
 func (h knowledgeHost) HandleFallback(pattern string, fn http.HandlerFunc) {
 	h.handleFallback(pattern, fn)
 }
-
-func (h knowledgeHost) Full(r *http.Request) bool { return fullRole(r) }
-
-func (h knowledgeHost) BodyError(w http.ResponseWriter, err, bad error) { writeBodyErr(w, err, bad) }
 
 func (h knowledgeHost) Connected() bool {
 	c, ok := h.hub.(interface{ Connected() bool })
@@ -83,37 +77,8 @@ func (h knowledgeHost) ExtensionGrant(ctx context.Context, ext string) knowledge
 	return h.extensionGrantOf(ctx, ext)
 }
 
-// Hides says whether the usage rules deny an extension with grant g a sensitive document of this category
-// (knowledge.DocGrant).
-func (g extensionGrant) Hides(sensitive bool, category string) bool {
-	return usage(kbDocInfoUse(sensitive, category), sceneExtension, g) == usageDeny
-}
-
-// kbDocInfoUse is the information a document of this sensitivity and category carries, as the usage rules read it.
-func kbDocInfoUse(sensitive bool, category string) infoUse {
-	if !knowledge.DocSensitive(sensitive, category) {
-		return infoUse{Known: true}
-	}
-	if cats, ok := normalCategories([]string{category}); ok && len(cats) > 0 {
-		return infoUse{Categories: cats, Known: true}
-	}
-	// Explicitly sensitive without a known information category: only owner-trusted extensions may read.
-	return infoUse{Known: false}
-}
-
 func (h knowledgeHost) OpenTodoProjects(ctx context.Context) ([]string, error) {
-	if err := h.ensureTodosLoaded(ctx); err != nil {
-		return nil, err
-	}
-	var filed []string
-	h.todos.mu.RLock()
-	for _, t := range h.todos.todos {
-		if t.DoneAt == nil && t.Project != "" {
-			filed = append(filed, t.Project)
-		}
-	}
-	h.todos.mu.RUnlock()
-	return filed, nil
+	return h.openTodoProjects(ctx)
 }
 
 func (h knowledgeHost) InboxOfKBChat(ctx context.Context, c *kb.Chat) []knowledge.ChatInboxItem {

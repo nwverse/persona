@@ -515,12 +515,12 @@ func (s *Component) kbArchiveLane(ctx context.Context, e *kb.Engine, r *Rounds) 
 	if !ok {
 		return // read a moment ago (kbPrepare); the next round tries again
 	}
-	s.Run(ctx, func() { s.kbRezone(e.Store, loc) })
-	s.Run(ctx, func() { s.Connectors(ctx, e) }) // mail, GitHub, the plugins'…, each when it is due
+	s.guarded(ctx, func() { s.kbRezone(e.Store, loc) })
+	s.guarded(ctx, func() { s.Connectors(ctx, e) }) // mail, GitHub, the plugins'…, each when it is due
 	// The steps that look at every chat or project: at most every kbScanEvery, sooner while one stopped at its cap.
 	if now := time.Now(); r.scan.due(now) {
 		more := false
-		s.Run(ctx, func() {
+		s.guarded(ctx, func() {
 			for i, c := range e.DueForCompression(time.Now()) {
 				if i >= kbCompressMax {
 					more = e.Model != nil // without a model Compress does nothing, and the same chats stay due
@@ -537,14 +537,14 @@ func (s *Component) kbArchiveLane(ctx context.Context, e *kb.Engine, r *Rounds) 
 				}
 			}
 		})
-		s.Run(ctx, func() {
+		s.guarded(ctx, func() {
 			if e.RefreshProjects(ctx, kbRefreshProjectsMax) >= kbRefreshProjectsMax {
 				more = true
 			}
 		})
 		// Projects whose chats have all ended at their source (pull requests merged or closed) and stayed quiet are
 		// finished, without a model (#9427, kb/chat_state.go); one with an unfinished to-do filed under it stays.
-		s.Run(ctx, func() {
+		s.guarded(ctx, func() {
 			if done := e.FinishProjects(time.Now(), s.ProjectBusy(ctx, e)); len(done) > 0 {
 				s.host.Logf("kb: finished %d project(s) whose chats have all ended: %s", len(done), strings.Join(done, ", "))
 			}
@@ -555,7 +555,7 @@ func (s *Component) kbArchiveLane(ctx context.Context, e *kb.Engine, r *Rounds) 
 	// just have shortened), complete ones get their summary (their minutes are the minutes lane's). The retention is
 	// the knowledge base's own and runs without the recording module too (kb.RetentionWithoutRecordingModule); the
 	// sweeps and the summaries are the module's and do nothing without it.
-	s.Run(ctx, func() {
+	s.guarded(ctx, func() {
 		if n := e.PruneRecordings(time.Now()); n > 0 {
 			s.host.Logf("kb: pruned %d recording(s)", n)
 		}
@@ -566,7 +566,7 @@ func (s *Component) kbArchiveLane(ctx context.Context, e *kb.Engine, r *Rounds) 
 	// Same work under two names, and the Moments (company feed) posts about each project: a few model calls every half hour.
 	if time.Since(r.links) >= kbItemsPoll {
 		r.links = time.Now()
-		s.Run(ctx, func() {
+		s.guarded(ctx, func() {
 			if n := e.DedupeProjects(ctx, 4); n > 0 {
 				s.host.Logf("kb: merged %d duplicate project(s)", n)
 			}
@@ -578,27 +578,27 @@ func (s *Component) kbArchiveLane(ctx context.Context, e *kb.Engine, r *Rounds) 
 	switch {
 	case s.kbItemsDue(r.items):
 		r.items = time.Now()
-		s.Run(ctx, func() { r.tagMore = s.CollectItems(ctx, e, r.tagMore) })
+		s.guarded(ctx, func() { r.tagMore = s.CollectItems(ctx, e, r.tagMore) })
 	case r.tagMore: // untagged items left past the last run's cap
-		s.Run(ctx, func() { r.tagMore = s.kbTagItems(ctx, e, r.tagMore) })
+		s.guarded(ctx, func() { r.tagMore = s.kbTagItems(ctx, e, r.tagMore) })
 	}
 	// The owner's Lark minutes and document titles, through lark-cli (kb.lark_minutes, off by default).
-	s.Run(ctx, func() { s.LarkMinutes(ctx, e, r) })
+	s.guarded(ctx, func() { s.LarkMinutes(ctx, e, r) })
 	daily := time.Since(r.prune) >= 24*time.Hour
 	if daily {
 		r.prune = time.Now()
-		s.Run(ctx, func() {
+		s.guarded(ctx, func() {
 			if n := e.Prune(time.Now()); n > 0 {
 				s.host.Logf("kb: pruned %d day(s) and document(s)", n)
 			}
 		})
 	}
-	s.Run(ctx, func() { s.PostsUpkeep(e, daily) })
+	s.guarded(ctx, func() { s.PostsUpkeep(e, daily) })
 }
 
-// Run calls f, turning a panic into a log line with its stack: one malformed message must not stop the loop,
+// guarded calls f, turning a panic into a log line with its stack: one malformed message must not stop the loop,
 // but the part it broke must still leave a trace to debug.
-func (c *Component) Run(ctx context.Context, f func()) {
+func (c *Component) guarded(ctx context.Context, f func()) {
 	defer func() {
 		if r := recover(); r != nil {
 			c.host.Logf("kb: panic: %v\n%s", r, debug.Stack())

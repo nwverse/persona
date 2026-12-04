@@ -369,7 +369,12 @@ type Service struct {
 	tbriefs          taskBriefBook          // task_brief.go
 	handoffs         todoHandoffRecordStore // test store, used only when the manager has no database
 	search           searchIndex            // search_index.go
-	knowledge        *knowledge.Component   // the knowledge base (internal/assistant/knowledge; knowledge_wire.go)
+	// knowledge is the knowledge base (internal/assistant/knowledge; knowledge_wire.go). Only New builds one, and
+	// only through it is a Service's knowledge base reachable: a test that builds a zero-value Service{} and takes a
+	// path that reads the knowledge base (any kbGet, kbDir or kbWritable caller) wraps it in withKnowledge first
+	// (helpers_test.go). Before #22547 these were two value fields (kb, kbDisk), so a zero Service answered "off"
+	// instead.
+	knowledge *knowledge.Component
 
 	deletedConversations conversationDeleteBook // conversation_delete.go
 	convSpaces           convSpaceBook          // conversation_space.go
@@ -711,8 +716,8 @@ func New(o Options) *Service {
 	s.recOpts.now, s.recOpts.after = o.RecordingFeedNow, o.RecordingFeedAfter
 	s.lark.timings, s.lark.lists = maps.Clone(o.LarkTimings), maps.Clone(o.LarkTimingLists)
 	s.loadRecording()
-	s.loadKnowledgeUI() // the knowledge history import's module (knowledge_ui.go)
-	s.knowledge.Routes()
+	s.loadKnowledgeUI()                            // the knowledge history import's module (knowledge_ui.go)
+	reg.Register(knowledge.NewModule(s.knowledge)) // the knowledge base's routes, through its own Kernel
 	s.searchRoutes()
 	s.historyRoutes()
 	reg.Register(newInboxModule(s)) // the Inbox's routes, bus methods, hooks and snapshot part (inbox_module.go)

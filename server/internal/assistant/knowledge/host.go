@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -26,14 +27,9 @@ import (
 type Host interface {
 	platform.Base
 
-	// Handle serves one of the routes the hub relays (the root's Service.handle).
-	Handle(pattern string, fn http.HandlerFunc)
-	// HandleFallback serves an internal path-only fallback the hub does not relay.
+	// HandleFallback serves an internal path-only fallback the hub does not relay, which the kernel's Route takes
+	// no pattern for (module.go). The routes the hub relays go through the kernel instead.
 	HandleFallback(pattern string, fn http.HandlerFunc)
-	// Full says whether r came from a device that may do everything (assistantwire.RoleHeader).
-	Full(r *http.Request) bool
-	// BodyError answers a request body that could not be read: 413 for one over the limit, else 400 with bad.
-	BodyError(w http.ResponseWriter, err, bad error)
 
 	// Connected: the assistant is connected to the hub now (true for a hub that cannot tell).
 	Connected() bool
@@ -113,7 +109,10 @@ type Options struct {
 // Component is the assistant's knowledge base: its engine, loop, routes and bus methods, with the state that was the
 // Service's (kb and kbDisk).
 type Component struct {
-	host   Host
+	host Host
+	// kernel is what the assistant's kernel registered this component through (module.go): its routes go through
+	// it, and their handlers read Full and BodyError from it. nil until Module.Register runs.
+	kernel *seam.Kernel
 	kb     kbState
 	kbDisk kbDiskUse
 }

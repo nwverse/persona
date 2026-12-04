@@ -25,7 +25,7 @@ var (
 	errKBRouteNotOpen = i18n.Err("assistant-kb_routes.not_open")
 )
 
-func (s *Component) Routes() {
+func (s *Component) routes() {
 	kinds := map[string]bool{kb.KindProject: true, kb.KindChat: true, kb.KindPerson: true, kb.KindDoc: true, kb.KindMeeting: true, kb.KindEvent: true, kb.KindRecording: true, kb.KindTopic: true}
 	engine := func(w http.ResponseWriter, r *http.Request) *kb.Engine {
 		if r.Method != http.MethodGet && s.ReadOnly(r.Context()) {
@@ -47,7 +47,7 @@ func (s *Component) Routes() {
 	s.kbRecordingRoutes(engine)
 	s.kbRecordingMediaRoutes(engine)
 	s.kbStatsRoutes(engine)
-	s.host.Handle("GET /api/v1/kb/{kind}", func(w http.ResponseWriter, r *http.Request) {
+	s.route("GET /api/v1/kb/{kind}", func(w http.ResponseWriter, r *http.Request) {
 		e := engine(w, r)
 		kind := r.PathValue("kind")
 		if e == nil {
@@ -87,7 +87,7 @@ func (s *Component) Routes() {
 		apierr.WriteJSON(w, map[string]any{"items": list, "tags": kb.KindTags(all, 30)})
 	})
 	// One archived Moments post (a project's related Moments): what the crawler kept, text and comments as Markdown.
-	s.host.Handle("GET /api/v1/kb/moments/{id}", func(w http.ResponseWriter, r *http.Request) {
+	s.route("GET /api/v1/kb/moments/{id}", func(w http.ResponseWriter, r *http.Request) {
 		e := engine(w, r)
 		if e == nil {
 			return
@@ -99,7 +99,7 @@ func (s *Component) Routes() {
 		}
 		apierr.WriteJSON(w, map[string]any{"post": p, "markdown": md})
 	})
-	s.host.Handle("GET /api/v1/kb/{kind}/{id}", func(w http.ResponseWriter, r *http.Request) {
+	s.route("GET /api/v1/kb/{kind}/{id}", func(w http.ResponseWriter, r *http.Request) {
 		e := engine(w, r)
 		if e == nil {
 			return
@@ -160,7 +160,7 @@ func (s *Component) Routes() {
 			}
 		}
 		// A chat's Inbox items (kb_inbox.go), for the user's own apps: none, nothing said.
-		if d.Kind == kb.KindChat && s.host.Full(r) {
+		if d.Kind == kb.KindChat && s.full(r) {
 			if c, ok := e.Store.Chat(d.ID); ok {
 				if items := s.kbChatInbox(r.Context(), c, d.Recent, e.Store.ChatZone(c.ID)); len(items) > 0 {
 					out["inbox"] = items
@@ -171,7 +171,7 @@ func (s *Component) Routes() {
 	})
 	// What the knowledge base knows about one chat, for a prompt about it (a plugin's /agent): the chat's summary and
 	// its first three projects' (the same the inbox's AI twin starts with, kbContext). Read only.
-	s.host.Handle("GET /api/v1/kb/chats/{id}/context", func(w http.ResponseWriter, r *http.Request) {
+	s.route("GET /api/v1/kb/chats/{id}/context", func(w http.ResponseWriter, r *http.Request) {
 		e := engine(w, r)
 		if e == nil {
 			return
@@ -189,7 +189,7 @@ func (s *Component) Routes() {
 		apierr.WriteJSON(w, map[string]any{"chat_id": kc.ChatID, "chat_name": kc.ChatName, "kind": c.Kind, "summary": kc.Summary, "projects": projects})
 	})
 	// One day of a chat's archive, for reading a found message in place.
-	s.host.Handle("GET /api/v1/kb/chats/{id}/days/{day}", func(w http.ResponseWriter, r *http.Request) {
+	s.route("GET /api/v1/kb/chats/{id}/days/{day}", func(w http.ResponseWriter, r *http.Request) {
 		e := engine(w, r)
 		if e == nil {
 			return
@@ -201,7 +201,7 @@ func (s *Component) Routes() {
 		}
 		apierr.WriteJSON(w, map[string]any{"day": r.PathValue("day"), "messages": msgs, "prev": prev, "next": next})
 	})
-	s.host.Handle("PUT /api/v1/kb/{kind}/{id}", func(w http.ResponseWriter, r *http.Request) {
+	s.route("PUT /api/v1/kb/{kind}/{id}", func(w http.ResponseWriter, r *http.Request) {
 		e := engine(w, r)
 		if e == nil {
 			return
@@ -241,7 +241,7 @@ func (s *Component) Routes() {
 			apierr.WriteJSON(w, map[string]any{"id": kb.AgentPlacementID(machine, session), "projects": slugs})
 			return
 		}
-		if (u.ProjectMode != nil || u.SourceURLs != nil) && !s.host.Full(r) {
+		if (u.ProjectMode != nil || u.SourceURLs != nil) && !s.full(r) {
 			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-kb_routes.source_settings_forbidden"))
 			return
 		}
@@ -281,12 +281,12 @@ func (s *Component) Routes() {
 		apierr.WriteJSON(w, out)
 	})
 	// Controlled, idempotent periodic summary document write (kb.put_doc HTTP entry).
-	s.host.Handle("PUT /api/v1/kb/docs/{id}/content", func(w http.ResponseWriter, r *http.Request) {
+	s.route("PUT /api/v1/kb/docs/{id}/content", func(w http.ResponseWriter, r *http.Request) {
 		e := engine(w, r)
 		if e == nil {
 			return
 		}
-		isFull := s.host.Full(r)
+		isFull := s.full(r)
 		extID := ""
 		if !isFull {
 			if r.Header.Get(assistantwire.RoleHeader) != roleExtension {
@@ -333,7 +333,7 @@ func (s *Component) Routes() {
 		}
 	})
 	// A project's soft delete and its Undo (#4412, docs/assistant/knowledge.md "Deleting a project").
-	s.host.Handle("DELETE /api/v1/kb/projects/{id}", func(w http.ResponseWriter, r *http.Request) {
+	s.route("DELETE /api/v1/kb/projects/{id}", func(w http.ResponseWriter, r *http.Request) {
 		e := engine(w, r)
 		if e == nil {
 			return
@@ -348,14 +348,14 @@ func (s *Component) Routes() {
 		}
 		apierr.WriteJSON(w, entry)
 	})
-	s.host.Handle("GET /api/v1/kb-trash", func(w http.ResponseWriter, r *http.Request) {
+	s.route("GET /api/v1/kb-trash", func(w http.ResponseWriter, r *http.Request) {
 		e := engine(w, r)
 		if e == nil {
 			return
 		}
 		apierr.WriteJSON(w, map[string]any{"items": e.Trash()})
 	})
-	s.host.Handle("POST /api/v1/kb-trash/{id}/restore", func(w http.ResponseWriter, r *http.Request) {
+	s.route("POST /api/v1/kb-trash/{id}/restore", func(w http.ResponseWriter, r *http.Request) {
 		e := engine(w, r)
 		if e == nil {
 			return
@@ -372,7 +372,7 @@ func (s *Component) Routes() {
 			apierr.WriteJSON(w, entry)
 		}
 	})
-	s.host.Handle("GET /api/v1/kb-search", func(w http.ResponseWriter, r *http.Request) {
+	s.route("GET /api/v1/kb-search", func(w http.ResponseWriter, r *http.Request) {
 		e := engine(w, r)
 		if e == nil {
 			return

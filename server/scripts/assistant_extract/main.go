@@ -22,8 +22,9 @@
 //	    became the component's state are replaced by one field. It then prints the TODO list again.
 //
 // Flags: -dir is the package (default internal/assistant); -set lists file names and name prefixes (a prefix ends in
-// "_"); -stay lists files the set's names match that stay where they are (with -tests, the tests that exercise the
-// component through the Service: they are rewritten as the rest of the package is); -tests includes the package's
+// "_"); -stay, and the map's own "stay" lines, list files -set names that stay where they are (with -tests, the tests
+// that exercise the component through the Service: they are rewritten as the rest of the package is, so a map that
+// lists them describes the whole move on its own); -tests includes the package's
 // _test.go files on both sides; -to is the new package's directory; -field names
 // the Service field that holds the component (default: the new package's name); -state lists the Service fields that
 // become the component's (default: the fields only the set uses); -trim strips a name prefix when exporting (kbOn
@@ -34,6 +35,7 @@
 //	host <service member> <Name>    the Host method's name for the member (default: the member's name capitalized)
 //	ident <root name> <expr> [path] a root object the set uses becomes expr, importing path
 //	export <set name> <Name>        the exported name of a set object the rest of the package uses
+//	stay <file>                     a file -set names that stays where it is, as -stay lists it
 //
 // A *Service the set holds or hands on (a field of a set type, a parameter) becomes a *Component, and a member reached
 // through it is rewritten as through the receiver: b.s.appCall(...) becomes b.s.host.AppCall(...).
@@ -111,6 +113,7 @@ func run(o options, mode string, w io.Writer) error {
 	if err != nil {
 		return err
 	}
+	o.stay = append(o.stay, m.stay...) // the map's own "stay" lines, so it describes the whole move
 	if o.base == "" && len(m.base) > 0 {
 		path, err := importPathOf(filepath.Join(filepath.Dir(o.to), "platform"), o.tags)
 		if err != nil {
@@ -150,6 +153,7 @@ func run(o options, mode string, w io.Writer) error {
 type mapping struct {
 	base, host, export map[string]string
 	ident              map[string]identMap
+	stay               []string // "stay" lines: files -set names that stay where they are, as -stay lists them
 }
 
 type identMap struct{ expr, path string }
@@ -165,7 +169,7 @@ func readMap(files string) (mapping, error) {
 	return m, nil
 }
 
-func (m mapping) read(file string) error {
+func (m *mapping) read(file string) error {
 	b, err := os.ReadFile(file)
 	if err != nil {
 		return err
@@ -178,8 +182,11 @@ func (m mapping) read(file string) error {
 		if len(f) == 0 {
 			continue
 		}
-		bad := fmt.Errorf("%s:%d: want base|host|export <name> <Name> or ident <name> <expr> [path]", file, i+1)
+		bad := fmt.Errorf("%s:%d: want base|host|export <name> <Name>, ident <name> <expr> [path] or stay <file>",
+			file, i+1)
 		switch {
+		case f[0] == "stay" && len(f) == 2:
+			m.stay = append(m.stay, f[1])
 		case f[0] == "base" && len(f) == 3:
 			m.base[f[1]] = f[2]
 		case f[0] == "host" && len(f) == 3:

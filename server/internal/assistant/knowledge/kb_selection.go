@@ -238,10 +238,10 @@ func kbSelectionRenamed(sel *kb.Selection, names map[[2]string]string) bool {
 // ---- the routes ----
 
 func (c *Component) kbSelectionRoutes() {
-	c.host.Handle("GET /api/v1/kb/selection", c.getKBSelection)
-	c.host.Handle("PUT /api/v1/kb/selection", c.putKBSelectionRoute)
-	c.host.Handle("GET /api/v1/kb/selection/candidates", c.getKBSelectionCandidates)
-	c.host.Handle(assistantwire.RouteKBSelectionSources, c.getKBSelectionSources)
+	c.route("GET /api/v1/kb/selection", c.getKBSelection)
+	c.route("PUT /api/v1/kb/selection", c.putKBSelectionRoute)
+	c.route("GET /api/v1/kb/selection/candidates", c.getKBSelectionCandidates)
+	c.route(assistantwire.RouteKBSelectionSources, c.getKBSelectionSources)
 }
 
 func (c *Component) getKBSelection(w http.ResponseWriter, r *http.Request) {
@@ -254,13 +254,13 @@ func (c *Component) getKBSelection(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *Component) putKBSelectionRoute(w http.ResponseWriter, r *http.Request) {
-	if !c.host.Full(r) {
+	if !c.full(r) {
 		apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-kb_selection.read_only_device"))
 		return
 	}
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, kbSelectionMost))
 	if err != nil {
-		c.host.BodyError(w, err, i18n.Err("assistant-kb_selection.invalid", i18n.Args{"detail": err.Error()}))
+		c.bodyError(w, err, i18n.Err("assistant-kb_selection.invalid", i18n.Args{"detail": err.Error()}))
 		return
 	}
 	sel, err := kb.ParseSelection(raw)

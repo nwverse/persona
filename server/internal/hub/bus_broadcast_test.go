@@ -227,6 +227,9 @@ func managerSentTypes(t *testing.T) []string {
 						(sel.Sel.Name == "event" || (sel.Sel.Name == "broadcastEvent" && fn.Name.Name != "event" && fn.Name.Name != "conversationEvent")),
 						// a typed event with a conversation's content: (ctx, conversation, event)
 						pkg == "assistant" && recv != nil && recv.Name == "s" && sel.Sel.Name == "conversationEvent" && len(call.Args) == 3,
+						// the root's own exported forwarder of platform.Base's Event (platform_host.go): root code
+						// that sends through it is read here too, with the same two arguments
+						pkg == "assistant" && recv != nil && recv.Name == "s" && sel.Sel.Name == "Event" && len(call.Args) == 2,
 						// a package moved out of assistant sends through the Host's Event, with the same two arguments
 						(pkg == "assistant/saved" || pkg == "assistant/knowledge") && sel.Sel.Name == "Event" && len(call.Args) == 2,
 						// These modules send through their Host the same way (their event, as the assistant's).
@@ -235,7 +238,9 @@ func managerSentTypes(t *testing.T) []string {
 						if typ, ok := typeOf(call.Args[len(call.Args)-1], fn.Body); ok {
 							add(typ)
 						} else if fn.Name.Name != "apiBroadcast" && fn.Name.Name != "broadcastExtension" &&
-							(pkg != "assistant" || fn.Name.Name != "Event") { // platform.Base's forwarder (platform_host.go): its callers' types are read where they send
+							// platform.Base's forwarders pass on the event they were handed; the types their
+							// callers send are read at those call sites instead.
+							!(pkg == "assistant" && filepath.Base(name) == "platform_host.go") {
 							t.Errorf("%s %s: a message whose type the test cannot read: use a literal with its event type", name, fn.Name.Name)
 						}
 					}

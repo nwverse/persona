@@ -11,9 +11,11 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/domainkit/defect"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/knowledgeuihost"
@@ -132,8 +134,18 @@ func (f *fakeHub) Logf(format string, args ...any) {
 // ServeHTTP serves the routes the component registered.
 func (f *fakeHub) ServeHTTP(w http.ResponseWriter, r *http.Request) { f.mux.ServeHTTP(w, r) }
 
-func (f *fakeHub) Handle(pattern string, fn http.HandlerFunc)         { f.mux.HandleFunc(pattern, fn) }
 func (f *fakeHub) HandleFallback(pattern string, fn http.HandlerFunc) { f.mux.HandleFunc(pattern, fn) }
+
+// The ports a test registry takes (kernel/seam), so the component registers its routes the way the assistant's
+// kernel installs them: the fake serves them on its own mux, and a defect a route raises fails the test.
+func (f *fakeHub) Install(r seam.Route) { r.Accept(f) }
+func (f *fakeHub) VisitRoute(pattern string, serve http.HandlerFunc) {
+	f.mux.HandleFunc(pattern, serve)
+}
+func (f *fakeHub) Write(w http.ResponseWriter, _, bad error) { f.BodyError(w, nil, bad) }
+func (f *fakeHub) Report(r *http.Request, d defect.Defect) {
+	f.Logf("knowledge: defect on %s: %v", r.Pattern, d)
+}
 
 // Full is the root's fullRole: no role, or the full one.
 func (f *fakeHub) Full(r *http.Request) bool {
@@ -310,7 +322,9 @@ func newComponent(t *testing.T, h interface {
 	}
 	f.mu.Unlock()
 	c := New(h, o)
-	c.Routes()
+	reg := seam.NewRegistry(f, f, f, f)
+	reg.Register(NewModule(c)) // the routes, as the assistant registers them (module.go)
+	reg.Seal()
 	t.Cleanup(c.End)
 	return c
 }

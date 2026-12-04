@@ -38,7 +38,7 @@ func (c *Component) HistoryLoop(ctx context.Context) {
 	t := time.NewTicker(kbHistoryPoll)
 	defer t.Stop()
 	for {
-		c.Run(ctx, func() { c.kbHistoryRound(ctx) })
+		c.guarded(ctx, func() { c.kbHistoryRound(ctx) })
 		select {
 		case <-ctx.Done():
 			return

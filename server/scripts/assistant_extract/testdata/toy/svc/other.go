@@ -19,3 +19,6 @@ func days() string { return kbDays([]string{oneLine("a\nb")}) }
 type harness struct{ *Service }
 
 func (h harness) add() { h.kbAdd("from the harness") }
+
+// Stamp is what the rest of the package reads of the set (export kbStamp Stamp).
+func (s *Service) Stamp() string { return s.kbStamp() }

@@ -17,7 +17,7 @@ import (
 //
 //	DELETE /api/v1/kb/recordings/{id}   {"deleted": bool}; 400 for an id that is no UUID, 403 kb_read_only
 func (c *Component) kbRecordingRoutes(engine func(http.ResponseWriter, *http.Request) *kb.Engine) {
-	c.host.Handle("DELETE /api/v1/kb/recordings/{id}", func(w http.ResponseWriter, r *http.Request) {
+	c.route("DELETE /api/v1/kb/recordings/{id}", func(w http.ResponseWriter, r *http.Request) {
 		e := engine(w, r)
 		if e == nil {
 			return

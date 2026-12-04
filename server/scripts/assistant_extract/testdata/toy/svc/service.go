@@ -31,3 +31,9 @@ func (s *Service) Logf(format string, args ...any) { s.logf(format, args...) }
 
 // Summary is the notes with a count.
 func (s *Service) Summary() string { return s.kbSummary() + fmt.Sprint(s.other) }
+
+// zoneName is the Host method the map renames (host zoneName Zone).
+func (s *Service) zoneName() string { return "UTC" }
+
+// clip is a root helper the set uses, which the map sends to the text library (ident clip textx.Clip).
+func clip(s string, n int) string { return textx.Clip(s, n) }

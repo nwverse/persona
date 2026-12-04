@@ -28,8 +28,8 @@ func (c *Component) kbRecordingMediaRoutes(engine func(http.ResponseWriter, *htt
 		}
 		return engine(w, r)
 	}
-	c.host.Handle("GET /api/v1/recordings/{id}/photos", func(w http.ResponseWriter, r *http.Request) {
-		if !c.host.Full(r) {
+	c.route("GET /api/v1/recordings/{id}/photos", func(w http.ResponseWriter, r *http.Request) {
+		if !c.full(r) {
 			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-meeting.forbidden"))
 			return
 		}
@@ -51,8 +51,8 @@ func (c *Component) kbRecordingMediaRoutes(engine func(http.ResponseWriter, *htt
 		}
 		apierr.WriteJSON(w, map[string]any{"photos": photos})
 	})
-	c.host.Handle("GET /api/v1/recordings/{id}/photos/{n}", func(w http.ResponseWriter, r *http.Request) {
-		if !c.host.Full(r) {
+	c.route("GET /api/v1/recordings/{id}/photos/{n}", func(w http.ResponseWriter, r *http.Request) {
+		if !c.full(r) {
 			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-meeting.forbidden"))
 			return
 		}

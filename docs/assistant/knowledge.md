@@ -52,6 +52,22 @@ As part of moving hub business logic into managers (`docs/assistant/assistant.md
 - **Visible differences**: only those under "disconnected" above. The old connector interface the hub read one chat at a time (`connector.Chats`; no connector implements it since the Lark gateway path was removed)
   is no longer read; plugin posts never used it.
 
+### Replaying the move out of the root package (#22547)
+
+The knowledge base left `server/internal/assistant` as the first component (`docs/server/architecture.md` "The
+assistant root package"). The move was made with the codemod `server/scripts/assistant_extract`, and
+`server/scripts/assistant_extract/knowledge.map` describes all of it: the mappings, and a `stay` line for each of the
+root's integration tests that did not go along. A draft written against the old paths replays it instead of merging
+file by file:
+
+1. copy `server/scripts/assistant_extract` and `server/internal/assistant/platform` from `main` onto the branch;
+2. run the command in the header of `knowledge.map` (`rewrite` mode, from `server/`);
+3. make the hand edits that header lists (the `Host` methods for the root's settings, to-dos, hub and extension
+   grants, `module.go`, `hooks.go`, and `withKnowledge` in the root's tests);
+4. rebase on `main` and drop what the replay already did.
+
+The codemod's output is sorted, so two runs of the same command give the same tree.
+
 ## Deleting a connector's saved knowledge (#1836)
 
 The connector settings actions `DELETE /api/v1/connectors/{id}/archive` and `DELETE /api/v1/connectors/{id}/data` share the same knowledge-base cleanup.

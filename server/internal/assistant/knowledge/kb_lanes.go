@@ -249,7 +249,7 @@ func kbIndexCause(err error) string {
 func (c *Component) RunLane(ctx context.Context, e *kb.Engine, l *Lane) {
 	st := &kbLaneStats{}
 	start := time.Now()
-	c.Run(ctx, func() { l.run(context.WithValue(ctx, kbLaneStatsKey{}, st), e) })
+	c.guarded(ctx, func() { l.run(context.WithValue(ctx, kbLaneStatsKey{}, st), e) })
 	took := time.Since(start)
 	calls := st.calls.Load()
 	for _, use := range st.uses(st.unset) {
