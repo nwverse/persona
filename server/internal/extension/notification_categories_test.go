@@ -128,6 +128,10 @@ func TestNotificationCategoriesPointRejected(t *testing.T) {
 		{"title 41 characters", `{"id": "long", "title": "` + longTitle + `"}`, "title must have 1 to 40"},
 		{"bad priority", `{"id": "bad-prio", "title": "Bad priority", "priority": "P3"}`, `priority "P3"`},
 		{"lowercase priority", `{"id": "lower", "title": "Lower", "priority": "p0"}`, `priority "p0"`},
+		// The generated string type decodes both explicit "" and null to the zero value; presence is read
+		// from the raw object so these are refused like any priority outside the P0/P1/P2 enum.
+		{"empty priority", `{"id": "empty-prio", "title": "Empty priority", "priority": ""}`, `priority ""`},
+		{"null priority", `{"id": "null-prio", "title": "Null priority", "priority": null}`, `priority ""`},
 		{"bad id", `{"id": "Bad_ID", "title": "Bad id"}`, "invalid id"},
 		{"unknown field", `{"id": "extra", "title": "Extra", "unexpected": true}`, "unknown field"},
 	} {
@@ -320,5 +324,47 @@ func TestNotificationCategoriesCountLimit(t *testing.T) {
 	if !strings.Contains(err.Error(), "at most 16 categories") ||
 		!strings.Contains(err.Error(), "contributes.notification_categories") {
 		t.Fatalf("seventeen-category error must name the count and point, got: %v", err)
+	}
+}
+
+// The Parse/preview admission gate must refuse a present priority the schema enum does not allow. In particular,
+// an explicit empty string and JSON null decode to the same empty Go value as an omitted property; the raw-presence
+// check in the Item validator keeps them distinct so they are not silently defaulted to P1.
+func TestNotificationCategoriesExplicitInvalidPriorityParse(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		priorityJSON string
+	}{
+		{"empty string", `""`},
+		{"null", `null`},
+		{"out of enum", `"P3"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := `{"manifest_version": 1, "id": "cat-bad-priority", "name": "Cat Bad Priority", "version": "1.0.0",
+				"permissions": {"hub": ["notify"]},
+				"contributes": {"notification_categories": [
+					{"id": "reminders", "title": "Reminders", "priority": ` + tc.priorityJSON + `}]}}`
+			_, err := Parse([]byte(doc))
+			if err == nil {
+				t.Fatalf("Parse accepted explicit priority %s; want refusal", tc.priorityJSON)
+			}
+			if !strings.Contains(err.Error(), "priority") || !strings.Contains(err.Error(), "P0, P1, P2") {
+				t.Fatalf("Parse error %q must name the invalid priority and the allowed values", err.Error())
+			}
+		})
+	}
+
+	// The omitted property is still accepted and reads as the P1 default through the typed projection.
+	m := categoriesManifest(t, "1.0.0", `"hub": ["notify"]`,
+		`{"id": "reminders", "title": "Reminders"}`)
+	items := m.NotificationCategories()
+	if len(items) != 1 {
+		t.Fatalf("omitted-priority manifest: %d categories, want 1", len(items))
+	}
+	if items[0].Priority != "" {
+		t.Fatalf("omitted priority must decode as the empty value, got %q", items[0].Priority)
+	}
+	if got := NotificationCategoryPriority(items[0]); got != wire.NotificationPriorityP1 {
+		t.Fatalf("omitted priority default = %q, want P1", got)
 	}
 }

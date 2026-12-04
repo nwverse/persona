@@ -39,6 +39,14 @@ func init() {
 			if err := strict(raw, &item); err != nil {
 				return "", err
 			}
+			// Presence is read from the raw object: the generated NotificationPriority string decodes both an
+			// explicit `"priority": ""` and `"priority": null` to the empty zero value, indistinguishable from a
+			// property the manifest omitted. The schema enum admits only P0/P1/P2, so a present priority must be
+			// valid; an explicit empty string or null is refused instead of silently defaulting to P1.
+			var present map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &present); err != nil {
+				return "", err
+			}
 			id := item.ID.String()
 			if !ValidID(id) {
 				return id, fmt.Errorf("notification_categories: invalid id %q", item.ID)
@@ -46,9 +54,10 @@ func init() {
 			if !shortText(item.Title, NotificationCategoryTitleMost) {
 				return id, fmt.Errorf("notification_categories %s: title must have 1 to %d characters of plain text", id, NotificationCategoryTitleMost)
 			}
-			// The priority is optional and defaults to P1 (NotificationCategoryPriority). An explicit value must be one
-			// of the generated closed enum's values; P3 and friends fail the manifest even though the schema enum says so.
-			if item.Priority != "" && !item.Priority.Valid() {
+			// The priority is optional and defaults to P1 (NotificationCategoryPriority). An explicit value must be
+			// one of the generated closed enum's values; P3, an empty string and null fail the manifest even though
+			// the schema enum says so.
+			if _, hasPriority := present["priority"]; hasPriority && !item.Priority.Valid() {
 				return id, fmt.Errorf("notification_categories %s: priority %q is one of %s", id, item.Priority,
 					strings.Join([]string{string(wire.NotificationPriorityP0), string(wire.NotificationPriorityP1), string(wire.NotificationPriorityP2)}, ", "))
 			}
