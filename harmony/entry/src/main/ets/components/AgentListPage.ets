@@ -11,6 +11,8 @@ import { AgentFamilyLine, FamilyDisclosureButton } from './AgentFamilyLine';
 import { AgentDirectoryRowContent } from './AgentDirectoryRowContent';
 import { AgentNeedsYouMark } from './AgentNeedsYouMark';
 import { NeedsYouPulseDot, SessionWorkingDot } from './StatusMotionMarks';
+import { PersonaEmptyState } from './PersonaEmptyState';
+import { PersonaSkeleton } from './PersonaSkeleton';
 import { recommendedOptionTitle, interactionToolName } from '../models/InteractionDecision';
 import { agentPaneSource } from '../core/AgentListAdapter';
 import { herdrTabName } from '../core/SessionNaming';
@@ -2620,8 +2622,7 @@ export struct AgentListPage {
       List({ scroller: this.agentScroller }) {
         if (this.workspace.loading && !this.railBindings.length) {
           ListItem() {
-            Row() { LoadingProgress().width(24).height(24) }
-              .width('100%').justifyContent(FlexAlign.Center).padding({ top: 12, bottom: 12 })
+            PersonaSkeleton({ variant: 'rail_avatar', rows: 4, compact: true, identity: 'agents.rail.skeleton' })
           }
         }
         ForEach(this.railBindings, (rowBinding: BoundAgentRow) => this.railAvatar(rowBinding), (rowBinding: BoundAgentRow) => rowBinding.key)
@@ -2637,7 +2638,9 @@ export struct AgentListPage {
       List({scroller:this.agentScroller}) {
         if (!this.workspace.hasRows() && !this.workspace.loading && this.workspace.sourceProblem()) {
           ListItem() { Text(tr(this.workspace.sourceProblem())).fontSize(Tokens.meta).minFontScale(Tokens.typeMinScaleFor(Tokens.meta)).maxFontScale(Tokens.interfaceScaleFor(Tokens.meta)).fontColor(Colors.secondary).padding(Tokens.page) }.id('agents.unavailable')
-        } else if ((this.workspace.loading || this.workspace.awaitingSource()) && !this.workspace.hasRows()) ListItem() { LoadingProgress().height(Tokens.touch).width(Tokens.touch).padding(Tokens.page) }
+        } else if ((this.workspace.loading || this.workspace.awaitingSource()) && !this.workspace.hasRows()) ListItem() {
+          PersonaSkeleton({ variant: 'list_row', rows: 4, identity: 'agents.skeleton' })
+        }
         if (!this.externalSearchControls && shouldShowPersonalAgentsHeading(this.workspace.quickFilter, this.workspace.search, this.personalAgentCount)) this.personalAgentsHeadingRow()
         if (this.workspace.quickFilter === 'unread' && this.workspace.agentIntroducedUnreadCount > 0) this.agentIntroducedUnreadRow()
         if (this.workspace.quickFilter === 'unread' && this.workspace.unreadToMark().length > 0) this.markAllSeenRow()
@@ -2666,7 +2669,20 @@ export struct AgentListPage {
               rowContent:(row:ResourceRow,depth:number):void=>this.taskRow(row,depth)})
           }).key((section:AgentTaskSection)=>section.key)
         } else if (!this.workspace.hasRows() && !this.workspace.loading && !this.workspace.awaitingSource()) ListItem() {
-          Text(tr(this.workspace.search ? 'no_results' : 'empty')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).padding(Tokens.page).width('100%')
+          PersonaEmptyState({
+            symbol: this.workspace.search ? Symbols.search : Symbols.agents,
+            title: this.workspace.search ? tr('craft_empty_search_title') : tr('craft_empty_agents_title'),
+            message: this.workspace.search ? tr('craft_empty_search_hint') : tr('craft_empty_agents_hint'),
+            actionLabel: this.workspace.search ? tr('craft_empty_clear_search') : tr('refresh'),
+            identity: 'agents.empty.state',
+            onAction: () => {
+              if (this.workspace.search) {
+                this.workspace.setSearch('');
+              } else {
+                void this.workspace.refresh(this.model);
+              }
+            }
+          })
         }.id('agents.empty')
       }.cachedCount(5).width('100%').height('100%').onSizeChange((_:SizeOptions,size:SizeOptions)=>{this.listWidth=Number(size.width);}).padding({ left: this.floatingStatusCards ? 0 : 12, right: this.floatingStatusCards ? 0 : 12, bottom: Tokens.listTail }).backgroundColor(Colors.grouped)
         .onScrollStart(() => { this.listMoving = true; })

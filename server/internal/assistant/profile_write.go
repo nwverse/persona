@@ -253,6 +253,10 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		apierr.Write(w, http.StatusBadRequest, errors.New("auto_supervision_mode must be all, outcomes or off"))
 		return
 	}
+	if in.AgentCardSupervision != "" && !slices.Contains(agentCardSupervisionScopes, in.AgentCardSupervision) {
+		apierr.Write(w, http.StatusBadRequest, errors.New("agent_card_supervision must be off, main_only, supervised or all"))
+		return
+	}
 	if in.TodosV2AutoSeen != "" && !slices.Contains(todosV2AutoSeenModes, in.TodosV2AutoSeen) {
 		apierr.Write(w, http.StatusBadRequest, errors.New("todos_v2_auto_seen must be off, subtasks or all_autonomous"))
 		return
@@ -639,8 +643,16 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		if in.CloseEndedTerminals != nil {
 			v.CloseEndedTerminals = in.CloseEndedTerminals
 		}
-		if in.AgentCardsToOwner != nil {
+		if in.AgentCardSupervision != "" {
+			// The scope wins over the older switch in the same body, and keeps it in step for older readers.
+			toOwner := in.AgentCardSupervision == agentCardSupervisionOff
+			v.AgentCardSupervision, v.AgentCardsToOwner = in.AgentCardSupervision, &toOwner
+		} else if in.AgentCardsToOwner != nil {
 			v.AgentCardsToOwner = in.AgentCardsToOwner
+			v.AgentCardSupervision = agentCardSupervisionMainOnly
+			if *in.AgentCardsToOwner {
+				v.AgentCardSupervision = agentCardSupervisionOff
+			}
 		}
 		if in.AgentAutoNaming != nil {
 			v.AgentAutoNaming = in.AgentAutoNaming

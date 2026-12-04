@@ -189,6 +189,10 @@ final class AppModel {
         #if os(iOS)
         if let replySpeech { replySpeech.sessionChanged(index[replySpeech.key]) }
         #endif
+        // A row leaves the batch when seen or when the outbox finds new work (#22027).
+        if !batchSeenPending.isEmpty {
+            batchSeenPending = batchSeenPending.filter { seenOutbox.marks[$0] != nil && index[$0]?.needsSeen() == true }
+        }
         // A row the Agents list showed unseen and seen since, here or elsewhere, keeps its place (#12514).
         if !shownThisVisit.isEmpty { holdNotedSeen(Array(shownThisVisit.keys)) }
         for (key, cell) in sideCells {
@@ -689,6 +693,8 @@ final class AppModel {
     /// (`noteShownUnseen`). Not watched: a row that finishes changes nothing the list derives until it is seen, when it
     /// moves into `seenThisVisit` (`markSeen`, `holdNotedSeen`).
     @ObservationIgnored private(set) var shownThisVisit: [SessionKey: AgentListOrder.Held] = [:]
+    /// Mark All as Seen lets these rows go. The list can still show them unseen while the hub's replies arrive (#22027).
+    @ObservationIgnored private(set) var batchSeenPending: Set<SessionKey> = []
     /// Tests: a choice of their own, whatever this device's setting.
     @ObservationIgnored var seenRowsForTests: SeenRows?
     @ObservationIgnored private let seenRowsChoice = SeenRowsChoice()
@@ -5085,7 +5091,7 @@ final class AppModel {
     /// watch (`shownThisVisit`), so a row that finishes derives the list once, not again for being noted.
     func noteShownUnseen(_ rows: [SessionKey: AgentListOrder.Held]) {
         guard seenRows == .stay, !rows.isEmpty else { return }
-        shownThisVisit.merge(rows) { _, shown in shown }
+        shownThisVisit.merge(rows.lazy.filter { !self.batchSeenPending.contains($0.key) }) { _, shown in shown }
         // Seen in the meantime (the list was derived before a push said so), or a held row shown in another section again.
         holdNotedSeen(rows.keys)
     }
@@ -5124,6 +5130,7 @@ final class AppModel {
     /// changed): every row seen during the visit goes where its state puts it. `shown`: the rows the list shows as unseen
     /// now (`AgentListProjection.needsSeen`), which start the next visit.
     func releaseAllSeen(keeping shown: [SessionKey: AgentListOrder.Held] = [:]) {
+        batchSeenPending.removeAll()
         shownThisVisit = seenRows == .stay ? shown : [:]
         if !seenThisVisit.isEmpty { seenThisVisit = [:] }
     }
@@ -5131,6 +5138,7 @@ final class AppModel {
     /// Retire marks and their held row when their pairing is forgotten. Reconnecting keeps both.
     func forgetSeen(in groups: Set<String>? = nil) {
         seenOutbox.forget(groups: groups)
+        batchSeenPending = batchSeenPending.filter { !(groups?.contains($0.group) ?? true) }
         seenRevision &+= 1
         if let heldInList, groups?.contains(heldInList.group) ?? true {
             self.heldInList = nil
@@ -5184,6 +5192,7 @@ final class AppModel {
         releaseSeen(keys)
         let unread = keys.filter { key in sessionIndex[key].map { $0.needsSeen(muted: isMuted($0)) } == true }
         guard !unread.isEmpty else { return }
+        batchSeenPending.formUnion(unread)
         for key in unread { sendSeen(key) }
         seenRevision &+= 1
         Haptics.success()

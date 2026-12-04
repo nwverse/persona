@@ -486,6 +486,7 @@ type Service struct {
 	inlineReconcile           inlineReconcileState        // views_inline.go: coalesced working-session inline-view reconciles and bounded retries
 
 	devs                 Devices // the computers (devices.go); nil: no fleet
+	devicesList          devicesListCache
 	mcpWaitMu            sync.Mutex
 	mcpWaits             map[string]*mcpWaitReporter // live opted-in mcp.call requests, by their validated call id
 	agentArchives        agentArchiveBook
@@ -571,7 +572,8 @@ func New(o Options) *Service {
 	o.ModulesOff = modapi.WithImpliedOff(o.ModulesOff)
 	s := &Service{moduleSwitch: moduleswitch.Off(o.ModulesOff...), hub: o.Hub, logf: o.Logf, mux: http.NewServeMux(), epoch: randomHex(8), tasks: newTasksState(), born: time.Now(),
 		devs: o.Devices, trustSrc: o.Trust, agentDirs: o.AgentDirs, herdrSessions: o.HerdrSessions, orcaChats: o.OrcaChats, id: o.ID, build: o.Build, repositoryConfig: o.RepositoryConfig, urgentWake: make(chan struct{}, 1),
-		machineHandoffWake: make(chan struct{}, 1), a2aWake: make(chan struct{}, 1), a2aLogicalWrites: make(chan struct{}, 4)}
+		machineHandoffWake: make(chan struct{}, 1), a2aWake: make(chan struct{}, 1), a2aLogicalWrites: make(chan struct{}, 4),
+		devicesList: devicesListCache{ttl: devicesListTTL, now: time.Now}}
 	if o.SpeakerTurnsImport {
 		s.speakerTurnsImport.Store(true)
 	} else if b, ok := o.Hub.(*BusHub); ok && b.speakerTurnsImport {
@@ -1153,20 +1155,6 @@ func (s *Service) devices(ctx context.Context) []Device {
 	return devices
 }
 
-// devicesAndPhone are the user's machines, whether the phone's app is connected (phone_* tools work now) and the
-// Persona apps' versions as they last said (client_apps.go).
-func (s *Service) devicesAndPhone(ctx context.Context) ([]Device, bool, []ClientApp) {
-	var res struct {
-		Devices     []Device    `json:"devices"`
-		PhoneOnline bool        `json:"phone_online"`
-		Apps        []ClientApp `json:"apps"`
-	}
-	if err := s.call(ctx, DeviceAll, DeviceDevicesList, map[string]any{}, &res); err != nil {
-		s.logf("assistant: devices: %v", err)
-	}
-	return res.Devices, res.PhoneOnline, res.Apps
-}
-
 // device is the machine by id; false when the hub has none.
 func (s *Service) device(ctx context.Context, id string) (Device, bool) {
 	for _, d := range s.devices(ctx) {
@@ -1303,11 +1291,11 @@ func (s *Service) publish(ctx context.Context) {
 		s.fleetTakeSnapshot(snap) // the lists' decoration, its own cards on the phone (fleet_snapshot.go)
 		snap.Interactions = nil
 	}
+	s.directionTreeSoon() // invalidate before the hub can announce the snapshot (direction_tree.go)
 	if _, err := s.currentHub().Snapshot(ctx, snap); err != nil && !errors.Is(err, ErrStaleSnapshot) {
 		s.logf("assistant: snapshot: %v", err)
 	}
-	s.directionsSoon()    // a leader, its title or its tasks may have changed (directions.go)
-	s.directionTreeSoon() // and so may the direction tree (direction_tree.go)
+	s.directionsSoon() // a leader, its title or its tasks may have changed (directions.go)
 }
 
 func (s *Service) Resync(ctx context.Context) { s.publish(ctx) }

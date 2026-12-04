@@ -743,6 +743,7 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
+	defer h.enterForegroundRead(m)()
 	if userInputs {
 		var index proto.UserInputIndex
 		if err := m.call(ctx, "session.items", params, &index); err != nil {
@@ -834,6 +835,7 @@ func (h *Hub) noteInlineViewPage(machine, sid string, items []proto.Item, histor
 func (h *Hub) sessionItemFull(w http.ResponseWriter, r *http.Request, m *Machine) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
+	defer h.enterForegroundRead(m)()
 	params := map[string]any{"session_id": r.PathValue("sid"), "item_id": r.PathValue("iid")}
 	strict := r.URL.Query().Get("strict") == "1"
 	if strict {
@@ -866,6 +868,7 @@ func (h *Hub) sessionItemFull(w http.ResponseWriter, r *http.Request, m *Machine
 func (h *Hub) sessionImage(w http.ResponseWriter, r *http.Request, m *Machine) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
+	defer h.enterForegroundRead(m)()
 	var img proto.Image
 	if err := m.call(ctx, "session.image", map[string]any{"session_id": r.PathValue("sid"), "item_id": r.PathValue("iid")}, &img); err != nil {
 		callErr(w, r, err)
@@ -2462,6 +2465,7 @@ const backlogPages = 8
 func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string, since int) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	defer h.enterForegroundRead(m)()
 	c.mu.Lock()
 	lazy, fold := c.lazy, c.fold
 	c.mu.Unlock()

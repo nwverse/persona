@@ -4,9 +4,17 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearTaskCache, getCachedTaskList } from "../../features/tasks";
 import { t } from "../../i18n";
+import { SIDEBAR_DEFAULT } from "../../lib/layout";
 import { MANAGER_HEADER, resetManagerChoice } from "../../lib/manager-choice";
 import { resetRoster, setRoster } from "../../lib/managers";
 import { reset } from "../../lib/store";
+import { RESIZE_STEP } from "../../ui/ResizeHandle";
+import {
+  TASKS_SPLIT_DEFAULT,
+  TASKS_SPLIT_MAX,
+  TASKS_SPLIT_MIN,
+  TASKS_SPLIT_WIDTH_KEY,
+} from "./tasks-split-layout";
 import { TasksBasicPage } from "./TasksBasicPage";
 import { TaskDetailView } from "./TaskDetailView";
 
@@ -371,8 +379,11 @@ describe("TasksBasicPage", () => {
     expect(host.textContent).toContain("Completed migration");
     expect(host.textContent).not.toContain("Review API contract");
 
-    // Quick create task.
-    const newBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(t("tasks-core.new_task")))!;
+    // Quick create task (compact header button keeps full accessible label).
+    const newBtn = host.querySelector<HTMLButtonElement>('[data-testid="tasks-new-btn"]')!;
+    expect(newBtn).not.toBeNull();
+    expect(newBtn.textContent?.trim()).toBe(t("tasks-core.new_task_short"));
+    expect(newBtn.getAttribute("aria-label")).toBe(t("tasks-core.new_task"));
     act(() => newBtn.click());
     await flush();
     const form = host.querySelector<HTMLFormElement>('[data-testid="tasks-create-form"]')!;
@@ -1644,5 +1655,93 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     expect(shortDisplay.querySelector("strong")?.textContent).toBe("two-word");
     expect(shortDisplay.querySelector('[data-testid="task-notes-toggle"]')).toBeNull();
     expect(shortDisplay.querySelector(".task-detail-notes-fade")).toBeNull();
+  });
+
+  it("aligns default split width to 284px, resizes via pointer/keyboard, persists shared key, and resets on dblclick/Enter (P4-18a)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() =>
+        json({
+          tasks: [
+            {
+              id: "todo_split_1",
+              manager: "assistant",
+              title: "Verify resizable split",
+              phase: "working",
+              updated_at: "2026-12-01T10:00:00Z",
+            },
+          ],
+          counts: { open: 1, closed: 0, needs_you: 0 },
+        }),
+      ),
+    );
+
+    act(() => root.render(<TasksBasicPage />));
+    await flush();
+
+    const listPane = host.querySelector<HTMLElement>(".tasks-core-list-pane")!;
+    const splitter = host.querySelector<HTMLElement>('[role="separator"]')!;
+    expect(TASKS_SPLIT_DEFAULT).toBe(SIDEBAR_DEFAULT);
+    expect(TASKS_SPLIT_DEFAULT).toBe(284);
+    expect(listPane.getAttribute("data-split-pane")).toBe("true");
+    expect(listPane.style.getPropertyValue("--tasks-split-w")).toBe("284px");
+    expect(splitter).not.toBeNull();
+    expect(splitter.getAttribute("aria-controls")).toBe(listPane.id);
+    expect(splitter.getAttribute("aria-valuemin")).toBe(String(TASKS_SPLIT_MIN));
+    expect(splitter.getAttribute("aria-valuemax")).toBe(String(TASKS_SPLIT_MAX));
+    expect(splitter.getAttribute("aria-valuenow")).toBe("284");
+
+    // Pointer drag updates live width without persisting until pointerup, clamped to [260, 480].
+    act(() => {
+      splitter.dispatchEvent(new PointerEvent("pointerdown", { clientX: 284, pointerId: 1, button: 0, bubbles: true, cancelable: true }));
+    });
+    expect(splitter.hasAttribute("data-dragging")).toBe(true);
+    act(() => {
+      window.dispatchEvent(new PointerEvent("pointermove", { clientX: 364, pointerId: 1, button: 0, bubbles: true, cancelable: true }));
+    });
+    expect(listPane.style.getPropertyValue("--tasks-split-w")).toBe("364px");
+    expect(localStorage.getItem(TASKS_SPLIT_WIDTH_KEY)).toBeNull();
+
+    act(() => {
+      window.dispatchEvent(new PointerEvent("pointermove", { clientX: 900, pointerId: 1, button: 0, bubbles: true, cancelable: true }));
+    });
+    expect(listPane.style.getPropertyValue("--tasks-split-w")).toBe(`${TASKS_SPLIT_MAX}px`);
+
+    act(() => {
+      window.dispatchEvent(new PointerEvent("pointermove", { clientX: 340, pointerId: 1, button: 0, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new PointerEvent("pointerup", { clientX: 340, pointerId: 1, button: 0, bubbles: true, cancelable: true }));
+    });
+    expect(splitter.hasAttribute("data-dragging")).toBe(false);
+    expect(listPane.style.getPropertyValue("--tasks-split-w")).toBe("340px");
+    expect(localStorage.getItem(TASKS_SPLIT_WIDTH_KEY)).toBe("340");
+
+    // Keyboard ArrowRight / Home / End adjust and persist.
+    act(() => {
+      splitter.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+    });
+    expect(listPane.style.getPropertyValue("--tasks-split-w")).toBe(`${340 + RESIZE_STEP}px`);
+    expect(localStorage.getItem(TASKS_SPLIT_WIDTH_KEY)).toBe(String(340 + RESIZE_STEP));
+
+    act(() => {
+      splitter.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true, cancelable: true }));
+    });
+    expect(listPane.style.getPropertyValue("--tasks-split-w")).toBe(`${TASKS_SPLIT_MIN}px`);
+
+    // Double-click resets to 284px and clears localStorage; Enter does the same.
+    act(() => {
+      splitter.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    });
+    expect(listPane.style.getPropertyValue("--tasks-split-w")).toBe("284px");
+    expect(localStorage.getItem(TASKS_SPLIT_WIDTH_KEY)).toBeNull();
+
+    act(() => {
+      splitter.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true, cancelable: true }));
+    });
+    expect(listPane.style.getPropertyValue("--tasks-split-w")).toBe(`${TASKS_SPLIT_MAX}px`);
+    act(() => {
+      splitter.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    });
+    expect(listPane.style.getPropertyValue("--tasks-split-w")).toBe("284px");
+    expect(localStorage.getItem(TASKS_SPLIT_WIDTH_KEY)).toBeNull();
   });
 });

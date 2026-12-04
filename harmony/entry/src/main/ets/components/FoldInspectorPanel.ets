@@ -17,6 +17,8 @@ import { NativeLiveView, nativeLiveView } from '../platform/NativeLiveView';
 import { Haptics } from '../platform/Haptics';
 import { SessionTools } from './SessionTools';
 import { NeedsYouPulseDot, WorkingArcSpinner } from './StatusMotionMarks';
+import { PersonaEmptyState } from './PersonaEmptyState';
+import { PersonaSkeleton } from './PersonaSkeleton';
 
 interface FleetPulseCounts {
   needsYou: number;
@@ -66,6 +68,7 @@ export struct FoldInspectorPanel {
   @Local private machineReadings: Map<string, MachineReading> = new Map();
   @Local private usageAccounts: SubscriptionAccount[] = [];
   @Local private telemetryLoading: boolean = false;
+  @Local private pressedActionId: string = '';
   private telemetryRevision: number = 0;
 
   aboutToAppear(): void {
@@ -437,6 +440,13 @@ export struct FoldInspectorPanel {
     .borderRadius(Tokens.radiusControl)
     .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: Tokens.radiusControl })
     .shadow(PhoneStyle.cardElevation(this.env.dark))
+    .scale(ButtonStyles.springScale(this.pressedActionId === identity))
+    .animation(Motion.release(this.env.reduceMotion))
+    .onTouch((event: TouchEvent) => {
+      ButtonStyles.handlePressTouch(event, (pressed: boolean) => {
+        this.pressedActionId = pressed ? identity : '';
+      });
+    })
     .accessibilityText(tr(labelKey))
     .bindTips(tr(labelKey))
     .onClick(() => {
@@ -546,6 +556,13 @@ export struct FoldInspectorPanel {
         .fontWeight(FontWeight.Medium)
         .backgroundColor(Colors.action)
         .fontColor(Colors.onAction)
+        .scale(ButtonStyles.springScale(this.pressedActionId === 'fold.inspector.urgent.review'))
+        .animation(Motion.release(this.env.reduceMotion))
+        .onTouch((event: TouchEvent) => {
+          ButtonStyles.handlePressTouch(event, (pressed: boolean) => {
+            this.pressedActionId = pressed ? 'fold.inspector.urgent.review' : '';
+          });
+        })
         .onClick(() => {
           Haptics.selection();
           this.onOpenSession(row);
@@ -592,6 +609,13 @@ export struct FoldInspectorPanel {
       .responseRegion(ButtonStyles.touchRegion(32))
       .backgroundColor(Colors.control)
       .enabled((this.fleetCounts().needsYou + this.fleetCounts().unread + this.fleetCounts().working) > 0)
+      .scale(ButtonStyles.springScale(this.pressedActionId === 'fold.relay.prev'))
+      .animation(Motion.release(this.env.reduceMotion))
+      .onTouch((event: TouchEvent) => {
+        ButtonStyles.handlePressTouch(event, (pressed: boolean) => {
+          this.pressedActionId = pressed ? 'fold.relay.prev' : '';
+        });
+      })
       .accessibilityText(tr('fold_relay_prev'))
       .bindTips(tr('fold_relay_prev'))
       .onClick(() => {
@@ -619,6 +643,13 @@ export struct FoldInspectorPanel {
       .responseRegion({ x: 0, y: -8, width: '100%', height: Tokens.controlBar })
       .backgroundColor((this.fleetCounts().needsYou + this.fleetCounts().unread) > 0 ? Colors.needsWash : Colors.control)
       .enabled((this.fleetCounts().needsYou + this.fleetCounts().unread + this.fleetCounts().working) > 0)
+      .scale(ButtonStyles.springScale(this.pressedActionId === 'fold.relay.next'))
+      .animation(Motion.release(this.env.reduceMotion))
+      .onTouch((event: TouchEvent) => {
+        ButtonStyles.handlePressTouch(event, (pressed: boolean) => {
+          this.pressedActionId = pressed ? 'fold.relay.next' : '';
+        });
+      })
       .accessibilityText(tr('fold_relay_next'))
       .bindTips(tr('fold_relay_next'))
       .onClick(() => {
@@ -833,6 +864,13 @@ export struct FoldInspectorPanel {
     .borderRadius(Tokens.radiusCard)
     .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: Tokens.radiusCard })
     .shadow(PhoneStyle.cardElevation(this.env.dark))
+    .scale(ButtonStyles.springScale(this.pressedActionId === 'fold.workbench.token_usage'))
+    .animation(Motion.release(this.env.reduceMotion))
+    .onTouch((event: TouchEvent) => {
+      ButtonStyles.handlePressTouch(event, (pressed: boolean) => {
+        this.pressedActionId = pressed ? 'fold.workbench.token_usage' : '';
+      });
+    })
     .onClick(() => {
       Haptics.tap();
       this.onOpenTokenUsage();
@@ -1076,18 +1114,23 @@ export struct FoldInspectorPanel {
               .fontColor(Colors.ink)
               .maxLines(1)
               .layoutWeight(1)
-            if (this.telemetryLoading) {
-              LoadingProgress().width(16).height(16)
+            if (this.telemetryLoading && this.machineRows().length > 0) {
+              WorkingArcSpinner({ diameter: 14, tint: Colors.link, surface: Color.Transparent, showCoreDot: false })
             }
           }.width('100%')
 
-          if (!this.machineRows().length) {
-            Text(tr('empty'))
-              .fontSize(Tokens.typeSize('label', this.isCompactPane))
-              .minFontScale(Tokens.typeMinScale('label'))
-              .maxFontScale(Tokens.typeMaxScale('label'))
-              .fontColor(Colors.secondary)
-              .padding({ top: Tokens.spaceSm, bottom: Tokens.spaceSm })
+          if (this.telemetryLoading && !this.machineRows().length) {
+            PersonaSkeleton({ variant: 'metric_card', rows: 2, compact: true, identity: 'fold.inspector.machines.skeleton' })
+          } else if (!this.machineRows().length) {
+            PersonaEmptyState({
+              symbol: Symbols.machine,
+              title: tr('craft_empty_machines_title'),
+              message: tr('craft_empty_machines_hint'),
+              actionLabel: tr('refresh'),
+              compact: true,
+              identity: 'fold.inspector.machines.empty',
+              onAction: () => { this.refreshMachinesTelemetry(); }
+            })
           } else {
             Column({ space: Tokens.spaceS }) {
               ForEach(this.machineRows(), (machine: ResourceRow) => {

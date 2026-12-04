@@ -36,6 +36,11 @@ import {
 } from './InboxActionsViews';
 import { toastCenter } from '../models/ToastCenter';
 import { PersonaStatusPill } from '../design/NormalizedPrimitives';
+import { computeHorizontalEdgeFade } from '../core/VisualCraft';
+import type { HorizontalEdgeFadeMetrics } from '../core/VisualCraft';
+import { EdgeFadeScroller, HorizontalEdgeFadeOverlay } from './EdgeFade';
+import { PersonaEmptyState } from './PersonaEmptyState';
+import { PersonaSkeleton } from './PersonaSkeleton';
 
 const MAX_IMAGE_PIXELS: number = 40000000;
 const MAX_IMAGE_EDGE: number = 8192;
@@ -901,8 +906,40 @@ export struct InboxWorkspacePage {
     if (key !== 'action') return $r('app.color.phone_filter_neutral_count');
     return this.workspace.statusFilter === key ? $r('app.color.phone_filter_count_fill') : $r('app.color.phone_filter_idle_count_fill');
   }
+  @Local private choiceScrollX: number = 0;
+  @Local private choiceViewportW: number = 0;
+  @Local private choiceViewportH: number = 0;
+  @Local private choiceContentW: number = 0;
+  private choiceScroller: Scroller = new Scroller();
+
+  private choiceEdgeMetrics(): HorizontalEdgeFadeMetrics {
+    return computeHorizontalEdgeFade(this.choiceScrollX, this.choiceContentW, this.choiceViewportW, 24);
+  }
+  private syncChoiceScroll(): void {
+    try {
+      const off = this.choiceScroller.currentOffset();
+      if (off && Number.isFinite(off.xOffset)) {
+        const nextX = Math.max(0, off.xOffset);
+        if (Math.abs(nextX - this.choiceScrollX) > 0.5) this.choiceScrollX = nextX;
+      }
+    } catch (_) {}
+  }
+  @Builder choiceEdgeOverlay() {
+    if (this.choiceEdgeMetrics().active && this.choiceViewportH > 0) {
+      HorizontalEdgeFadeOverlay({
+        showLeading: this.choiceEdgeMetrics().showLeading,
+        showTrailing: this.choiceEdgeMetrics().showTrailing,
+        leadingOpacity: this.choiceEdgeMetrics().leadingOpacity,
+        trailingOpacity: this.choiceEdgeMetrics().trailingOpacity,
+        fadeColor: this.listFill,
+        fadeWidth: this.choiceEdgeMetrics().fadeWidthVp,
+        overlayHeight: this.choiceViewportH,
+        identity: 'inbox.status.fade'
+      })
+    }
+  }
   @Builder choiceBar() {
-    Scroll() {
+    Scroll(this.choiceScroller) {
       Row({space:4}) {
         ForEach(this.choices,(choice:InboxQuickFilter) => {
           Button({type:ButtonType.Capsule}) {
@@ -926,7 +963,20 @@ export struct InboxWorkspacePage {
             .accessibilitySelected(this.workspace.statusFilter === choice.key).onClick(() => this.pickChoice(choice.key)).id('inbox.choice.'+choice.key)
         },(choice:InboxQuickFilter) => choice.key + '/' + String(choice.count))
       }.padding({left:4,right:0})
+        .onAreaChange((_old: Area, area: Area) => {
+          const w = Number(area.width);
+          if (Number.isFinite(w) && w > 0 && Math.abs(w - this.choiceContentW) > 0.5) { this.choiceContentW = w; this.syncChoiceScroll(); }
+        })
     }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).align(Alignment.Start).width('100%').id('inbox.status')
+      .onAreaChange((_old: Area, area: Area) => {
+        const w = Number(area.width);
+        const h = Number(area.height);
+        if (Number.isFinite(w) && w > 0 && Math.abs(w - this.choiceViewportW) > 0.5) { this.choiceViewportW = w; this.syncChoiceScroll(); }
+        if (Number.isFinite(h) && h > 0 && Math.abs(h - this.choiceViewportH) > 0.5) { this.choiceViewportH = h; }
+      })
+      .onDidScroll(() => { this.syncChoiceScroll(); })
+      .onScrollStop(() => { this.syncChoiceScroll(); })
+      .overlay(this.choiceEdgeOverlay(), { align: Alignment.Center })
   }
   private chipTouchRegion(): Rectangle {
     const height = PhoneStyle.sidebarMetric(44, this.environment.fontScale);
@@ -967,7 +1017,7 @@ export struct InboxWorkspacePage {
     return account ? this.workspace.accountFilter===value : this.workspace.sourceFilter===value && this.workspace.accountFilter==='all' && (value!=='all' || !this.workspace.kindFilter);
   }
   @Builder sourceBar() {
-    Scroll() {
+    EdgeFadeScroller({ fadeColor: this.listFill, identity: 'inbox.sources' }) {
       Row({space:6}) {
         ForEach(this.workspace.channelOptions,(value:string) => {
           this.sourceChip(value,false)
@@ -985,9 +1035,8 @@ export struct InboxWorkspacePage {
             .fontColor(this.workspace.kindFilter===kind ? Colors.onAction : Colors.ink).accessibilitySelected(this.workspace.kindFilter===kind)
             .onClick(() => { Haptics.selection(); Motion.run(this.getUIContext(), Motion.state(this.environment.reduceMotion), () => { this.workspace.kindFilter=this.workspace.kindFilter===kind ? '' : kind; }); }).id('inbox.kind.'+kind)
         },(kind:string) => kind)
-      }
-    }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).width('100%').align(Alignment.Start)
-      .padding({left:this.inboxSidePadding(),right:this.inboxSidePadding()}).id('inbox.sources')
+      }.padding({left:this.inboxSidePadding(),right:this.inboxSidePadding()})
+    }
   }
 
   private rowTime(row:ResourceRow):string {
@@ -1154,7 +1203,11 @@ export struct InboxWorkspacePage {
       if (this.workspace.error) Text(tr(this.workspace.error))
         .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor($r('app.color.persona_danger')).padding({ left: this.inboxSidePadding(), right: this.inboxSidePadding() })
-      if (this.workspace.loading && !this.refreshing) LoadingProgress().width(Tokens.touch).height(Tokens.touch)
+      if (this.workspace.loading && !this.refreshing && !this.itemRowBindings.length) {
+        Column() {
+          PersonaSkeleton({ variant: 'list_row', rows: 4, identity: 'inbox.skeleton' })
+        }.width('100%').padding({ left: this.inboxSidePadding(), right: this.inboxSidePadding() })
+      }
       Refresh({ refreshing: $$this.refreshing }) {
       List({ space: 10 }) {
         ForEach(this.sections,(section:BoundInboxSection) => {
@@ -1254,9 +1307,22 @@ export struct InboxWorkspacePage {
         }
         if (!this.itemRowBindings.length && !this.workspace.loading) ListItemGroup() {
           ListItem() {
-            Text(tr(this.workspace.search.trim() ? 'no_results' : this.workspace.statusFilter === 'noise' ? 'flow_inbox_collapsed_empty' : 'flow_inbox_section_empty'))
-              .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
-              .fontColor(Colors.secondary).padding(Tokens.page).width('100%')
+            PersonaEmptyState({
+              symbol: this.workspace.search.trim() ? Symbols.search : Symbols.inbox,
+              title: this.workspace.search.trim() ? tr('craft_empty_search_title') : tr('craft_empty_inbox_title'),
+              message: this.workspace.search.trim()
+                ? tr('craft_empty_search_hint')
+                : tr(this.workspace.statusFilter === 'noise' ? 'flow_inbox_collapsed_empty' : 'craft_empty_inbox_hint'),
+              actionLabel: this.workspace.search.trim() ? tr('craft_empty_clear_search') : tr('refresh'),
+              identity: 'inbox.empty',
+              onAction: () => {
+                if (this.workspace.search.trim()) {
+                  this.workspace.setSearch('');
+                } else {
+                  void this.refreshList();
+                }
+              }
+            })
           }
         }
       }.cachedCount(5).lanes(this.inboxColumns(), workspaceGridGutter(this.inboxColumns()))

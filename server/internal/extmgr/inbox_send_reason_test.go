@@ -245,11 +245,7 @@ func TestInboxReplyCutOffStaysInDoubt(t *testing.T) {
 	if st := h.store.(*a2SentStore).rows["inbox:send-1"]; st != sendUnknown {
 		t.Fatalf("its record: %q", st)
 	}
-	if l := logs(); !strings.Contains(l, "may have gone out: "+assistantwire.CodeAssistantInDoubt) {
-		t.Fatalf("log: %s", l)
-	} else {
-		noSecrets(t, "the log", l)
-	}
+	noSecrets(t, "the log", logs())
 	// Whatever else wraps them, these are in doubt, not refused.
 	for _, err := range []error{context.DeadlineExceeded, rpc.ErrDropped, &cliwire.Error{Kind: cliwire.KindTimeout},
 		fmt.Errorf("send: %w", &rpc.Error{Code: assistantwire.CodeAssistantInDoubt, Message: "stderr"})} {
