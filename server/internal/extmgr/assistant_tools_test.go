@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	pserve "github.com/nwverse/persona/server/internal/extension/serve"
@@ -58,6 +59,10 @@ func serveMCPToolsExtensionForTest() {
 					return wire.MCPToolCallResult{Text: "found: " + args}, nil
 				case "mcptest_err":
 					return nil, &rpc.Error{Code: "example_failed", Message: "nothing here"}
+				case "mcptest_timeoutcode":
+					// A PROGRAM's own RPC error using the standard "timeout" code with its own message. The manager
+					// must preserve that message and must not map it to the host's two-minute deadline text.
+					return nil, &rpc.Error{Code: "timeout", Message: "backend queue expired"}
 				case "mcptest_slow":
 					// Outlasts a test-shortened call timeout so the manager's timeout mapping is exercised. An optional
 					// delay_ms lets the precedence test sleep past a shortened host DefaultCall but inside the raised
@@ -106,6 +111,8 @@ func installMCPToolsExtension(t *testing.T, h *Manager) string {
     {"id": "mcptest_shared", "description": "A shared read tool.", "access": "read", "agents": true,
      "input_schema": {"type": "object", "properties": {}}},
     {"id": "mcptest_err", "description": "Always fails.", "access": "read",
+     "input_schema": {"type": "object", "properties": {}}},
+    {"id": "mcptest_timeoutcode", "description": "Fails with a program timeout code.", "access": "read",
      "input_schema": {"type": "object", "properties": {}}},
     {"id": "mcptest_slow", "description": "Answers slowly, for the timeout mapping.", "access": "read",
      "input_schema": {"type": "object", "properties": {}}},
@@ -546,4 +553,171 @@ func TestMCPToolsCallConcurrentWithRegistryChanges(t *testing.T) {
 	if n := countMCPToolCalls(t, callLog, "mcptest_find"); n == 0 {
 		t.Fatal("the concurrent dispatch test expected the fixture to receive mcptest_find calls")
 	}
+}
+
+// TestMCPToolsProgramTimeoutCodeKeepsMessage holds the error-mapping fix: a plugin program's own RPC error with the
+// standard code "timeout" and its own message is a program failure and must keep that message; only the host's
+// distinguished call-timeout marker (or an elapsed deadline) maps to the fixed two-minute text.
+func TestMCPToolsProgramTimeoutCodeKeepsMessage(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	installMCPToolsExtension(t, h)
+	waitLong(t, "mcptest_timeoutcode offered", func() bool { return h.ExtensionAssistantTool("mcptest_timeoutcode") })
+
+	res, handled := h.CallTool(t.Context(), "server", "sess-timeout-code", "mcptest_timeoutcode", json.RawMessage(`{}`), true)
+	if !handled {
+		t.Fatal("CallTool did not handle mcptest_timeoutcode")
+	}
+	if !res.IsError {
+		t.Fatalf("a program timeout-code error must be an error result: %+v", res)
+	}
+	text := mcpToolResultText(res)
+	if !strings.Contains(text, "backend queue expired") {
+		t.Fatalf("the program's timeout message was lost: %q", text)
+	}
+	if strings.Contains(text, "did not answer within 2 minutes") {
+		t.Fatalf("a program code=timeout error was misreported as the host deadline: %q", text)
+	}
+
+	// The predicate itself must distinguish a bare program rpc timeout from the host marker.
+	programErr := &rpc.Error{Code: extension.CodeTimeout, Message: "backend queue expired"}
+	if host.IsCallTimeout(programErr) {
+		t.Fatal("a program-returned rpc.Error with code timeout must not be a host call timeout")
+	}
+	if isMCPToolTimeout(programErr, context.Background()) {
+		t.Fatal("isMCPToolTimeout must not classify a program code=timeout error as a deadline")
+	}
+}
+
+// TestMCPToolsNotifyDedupAtomic is the concurrency regression for the notification dedup: many concurrent
+// notifyAssistantToolsNow calls for the same current key must invoke MCPToolsChanged exactly once and leave the last
+// key equal to the computed key. The old separate atomic.Load/Store could let every goroutine observe the old (unset)
+// value and each invoke the callback; the mutex-serialized transition makes the count exact.
+func TestMCPToolsNotifyDedupAtomic(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	installMCPToolsExtension(t, h)
+	waitLong(t, "the mcptest key is non-empty", func() bool { return h.assistantToolsKey(context.Background()) != "" })
+
+	var changes atomic.Int32
+	h.opts.MCPToolsChanged = func() { changes.Add(1) }
+
+	const goroutines = 32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < goroutines; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			h.notifyAssistantToolsNow()
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if got := changes.Load(); got != 1 {
+		t.Fatalf("concurrent identical-key notifications fired the callback %d times, want exactly 1", got)
+	}
+	key := h.assistantToolsKey(context.Background())
+	h.mcpToolsNotifyMu.Lock()
+	last := h.mcpToolsLastKey
+	h.mcpToolsNotifyMu.Unlock()
+	if last != key {
+		t.Fatalf("last notified key mismatch: stored %q computed %q", last, key)
+	}
+
+	// A repeated notification for the unchanged key stays deduplicated.
+	h.notifyAssistantToolsNow()
+	if got := changes.Load(); got != 1 {
+		t.Fatalf("an unchanged-key re-notification fired %d times total, want 1", got)
+	}
+}
+
+// TestMCPToolsCallerScopeBoundary holds the atomic caller-space/guest authorization in Manager.CallTool: a resolved
+// extension offer is refused for a non-main assistant space and for a guest with the exact boundary sentence and
+// without reaching the program; a main-space owner call and a marker-less direct call still dispatch. The concurrent
+// toggle phase is the registry-change TOCTOU regression for a health-space call: even if the offer flips
+// unoffered→offered between the assistant's discovery lookup and the manager's atomic resolution, the scope policy
+// refuses the execution and the fixture receives no health/guest calls.
+func TestMCPToolsCallerScopeBoundary(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	mux := h.routes()
+	token := h.cfg.Token
+	callLog := installMCPToolsExtension(t, h)
+	waitLong(t, "mcptest_find offered before the scope test", func() bool {
+		_, ao := h.AgentTools(t.Context(), true)
+		return mcpTestHasTool(ao, "mcptest_find")
+	})
+	ctx := t.Context()
+	healthCtx := connector.WithToolCallScope(ctx, false, false) // non-main assistant space
+	guestCtx := connector.WithToolCallScope(ctx, false, true)   // guest caller
+	mainCtx := connector.WithToolCallScope(ctx, true, false)    // owner main space
+	wantRefusal := "mcptest_find is not offered in this conversation"
+
+	// A health/domain-space assistant call is refused at the manager gate and never reaches the program.
+	res, handled := h.CallTool(healthCtx, "server", "health-sess-scope", "mcptest_find", json.RawMessage(`{"query":"health"}`), true)
+	if !handled || !res.IsError || mcpToolResultText(res) != wantRefusal {
+		t.Fatalf("health-space scope call = handled=%v res=%+v, want handled error %q", handled, res, wantRefusal)
+	}
+	// A guest call is refused even though the name is currently an offered extension tool.
+	res, handled = h.CallTool(guestCtx, "server", "guest-sess-scope", "mcptest_find", json.RawMessage(`{}`), true)
+	if !handled || !res.IsError || mcpToolResultText(res) != wantRefusal {
+		t.Fatalf("guest scope call = handled=%v res=%+v, want handled error %q", handled, res, wantRefusal)
+	}
+	if n := countMCPToolCalls(t, callLog, "mcptest_find"); n != 0 {
+		t.Fatalf("refused scope calls reached the program %d time(s), want 0", n)
+	}
+
+	// A main-space owner call with the marker dispatches and reaches the fixture.
+	res, handled = h.CallTool(mainCtx, "server", "main-sess-scope", "mcptest_find", json.RawMessage(`{"query":"main"}`), true)
+	if !handled || res.IsError || mcpToolResultText(res) != `found: {"query":"main"}` {
+		t.Fatalf("main-space scope call = handled=%v res=%+v", handled, res)
+	}
+	// A marker-less direct manager call keeps the offer-level assistant eligibility (the package/direct path).
+	res, handled = h.CallTool(ctx, "server", "direct-sess-scope", "mcptest_find", json.RawMessage(`{"query":"direct"}`), true)
+	if !handled || res.IsError || mcpToolResultText(res) != `found: {"query":"direct"}` {
+		t.Fatalf("marker-less direct call = handled=%v res=%+v", handled, res)
+	}
+	if n := countMCPToolCalls(t, callLog, "mcptest_find"); n != 2 {
+		t.Fatalf("authorized calls logged %d mcptest_find calls, want 2", n)
+	}
+
+	// Concurrent health-space calls against contribution toggles: every call is either the scope refusal or a clean
+	// miss while the tool is switched off; none may execute the extension. The fixture call count must stay at the
+	// two authorized calls.
+	var callers sync.WaitGroup
+	var badResults atomic.Int32
+	for i := 0; i < 8; i++ {
+		callers.Add(1)
+		go func() {
+			defer callers.Done()
+			for j := 0; j < 60; j++ {
+				r, ok := h.CallTool(healthCtx, "server", "health-sess-race", "mcptest_find", json.RawMessage(`{"query":"race"}`), true)
+				if ok && (!r.IsError || mcpToolResultText(r) != wantRefusal) {
+					badResults.Add(1)
+				}
+				if !ok && r.IsError {
+					badResults.Add(1)
+				}
+			}
+		}()
+	}
+	for i := 0; i < 40; i++ {
+		enabled := i%2 == 1
+		code, out := call(t, mux, "PUT", "/api/v1/extensions/mcptest/-/contributions/mcp_tools/mcptest_find", token,
+			fmt.Sprintf(`{"enabled":%t}`, enabled))
+		if code != 200 {
+			t.Fatalf("toggle mcptest_find enabled=%v: HTTP %d %v", enabled, code, out)
+		}
+	}
+	callers.Wait()
+	if badResults.Load() != 0 {
+		t.Fatalf("health-space race produced %d dispatched/non-refusal results", badResults.Load())
+	}
+	if n := countMCPToolCalls(t, callLog, "mcptest_find"); n != 2 {
+		t.Fatalf("the health-space toggle race executed mcptest_find %d time(s), want the count to stay 2", n)
+	}
+	if code, out := call(t, mux, "PUT", "/api/v1/extensions/mcptest/-/contributions/mcp_tools/mcptest_find", token, `{"enabled":true}`); code != 200 {
+		t.Fatalf("re-enable mcptest_find: HTTP %d %v", code, out)
+	}
+	waitLong(t, "mcptest_find offered again after the scope race", func() bool { return h.ExtensionAssistantTool("mcptest_find") })
 }

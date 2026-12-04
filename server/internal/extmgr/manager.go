@@ -153,8 +153,14 @@ type Manager struct {
 	// serving: the requests the hub relayed to the extensions being served now, a WebSocket (a voice call, an
 	// extension's live view) for as long as it is open (Serving).
 	serving atomic.Int64
-	// mcpToolsKey is the last offered extensions' assistant-tools key (assistant_tools.go); an atomic.Value of string.
-	mcpToolsKey atomic.Value
+	// mcpToolsNotifyMu serializes the offered-key compute/compare/update in notifyAssistantToolsNow so concurrent
+	// deferred-startup and inline notifications cannot both observe the old key, both fire the callback, or let a
+	// stale computation overwrite a newer key (assistant_tools.go). mcpToolsLastKey is the last key whose change was
+	// notified and mcpToolsKeyKnown says whether any key has been committed (the initial key may be the empty set,
+	// which must still fire the first notification); the mutex guards both.
+	mcpToolsNotifyMu sync.Mutex
+	mcpToolsLastKey  string
+	mcpToolsKeyKnown bool
 
 	opts          Options
 	cfg           *Config
