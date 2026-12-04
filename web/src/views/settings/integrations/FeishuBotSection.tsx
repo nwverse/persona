@@ -34,7 +34,8 @@ import { Button, copyText, cx, Dialog, Spinner, toast } from "../../../ui/atoms"
 import { Icon } from "../../../ui/icons";
 import { scrollBehavior } from "../../../ui/stream/motion";
 import { BindSteps, ChannelTargetControls } from "../Channels";
-import { LarkCLIDocuments, LarkCLITriage, SignInSteps, useActions } from "../HubConnector";
+import { LarkCLIDocuments, LarkCLITriage, useActions } from "./ConnectorControls";
+import { SignInSteps } from "./ConnectorSignIn";
 import { LarkSyncSection } from "../LarkSyncSection";
 import { Group, Row, settingsInputClass, SettingsHint, Switch } from "../SettingsParts";
 import { useChannelController } from "./ChannelSection";
@@ -302,7 +303,7 @@ function FeishuReadCard({
   reload: () => Promise<void>;
   onSaved: (next: HubConnector) => void;
 }) {
-  const actions = useActions(connector.id, reload, client);
+  const actions = useActions(reload, client);
   const [rechecking, setRechecking] = useState(false);
   const [switching, setSwitching] = useState(false);
 
@@ -522,7 +523,7 @@ export function FeishuBotDetail({
   const bindingSummary = useExternalBindingSummary(manager, "lark");
   const machines = useStore((s) => s.machines);
   const fullReplyDetail = useId();
-  const larkcliActions = useActions("larkcli", () => loadLarkcli({ fresh: true }), client);
+  const larkcliActions = useActions(() => loadLarkcli({ fresh: true }), client);
 
   const [scanStarted, setScanStarted] = useState(false);
   const [hasLarkSync, setHasLarkSync] = useState(false);

@@ -38,7 +38,7 @@ export function TopicGroups({ status, saving, save, title, prependRows }: {
   status: FeishuBotStatus;
   saving: boolean;
   save: (groups: BotTopicChat[]) => Promise<boolean>;
-  title?: string;
+  title: string;
   prependRows?: React.ReactNode;
 }) {
   const groups = status.topic_chats ?? [];
@@ -55,7 +55,7 @@ export function TopicGroups({ status, saving, save, title, prependRows }: {
     }
   };
   return (
-    <Group title={title ?? t("settings-feishubot.topic_groups")} footer={t("settings-feishubot.topic_policy_footer")} anchor="topic-groups">
+    <Group title={title} footer={t("settings-feishubot.topic_policy_footer")} anchor="topic-groups">
       {prependRows}
       <Row label={t("settings-feishubot.topic_home")} hint={t("settings-feishubot.topic_home_hint")} wrapHint stackOnNarrow>
         <select aria-label={t("settings-feishubot.topic_home")} className={settingsInputClass} disabled={saving || !groups.length} value={groups.find((g) => g.home)?.chat_id ?? ""}

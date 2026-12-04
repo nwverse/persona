@@ -20,7 +20,6 @@ import { decodeIntegrationsRoute } from "./integrations/compat/legacy-routes";
 import { integrationManager, integrationScope } from "../../lib/settings-href";
 import { IntegrationDetail } from "../../test/legacy-integration-detail";
 import { Integrations } from "./Integrations";
-import { ConnectorList } from "./HubConnector";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -280,51 +279,6 @@ describe("a page opened by an address that names no assistant, or another one", 
   });
 });
 
-describe("Settings › Connectors' rows", () => {
-  const rows = () => [...host.querySelectorAll<HTMLButtonElement>("button")].filter((b) => b.textContent?.includes("微信"));
-
-  it("lists the current assistant's copy only, with no assistant's name over it, and a row opens that copy", async () => {
-    setRoster(ROSTER);
-    const onOpen = vi.fn();
-    act(() => root.render(<ConnectorList onOpen={onOpen} />));
-    await flush();
-    expect(rows()).toHaveLength(1);
-    expect(host.textContent).not.toContain("助手");
-    act(() => rows()[0].click());
-    expect(onOpen).toHaveBeenLastCalledWith("wechat");
-    // 工作 made current: the same unqualified route opens its copy.
-    act(() => chooseManager("m-1"));
-    await flush();
-    expect(rows()).toHaveLength(1);
-    expect(host.textContent).not.toContain("工作");
-    act(() => rows()[0].click());
-    expect(onOpen).toHaveBeenLastCalledWith("wechat");
-  });
-
-  it("says the current assistant is offline rather than listing nothing", async () => {
-    setRoster({ ...ROSTER, managers: [...ROSTER.managers, { id: "m-2", name: "家里", online: false }] });
-    act(() => chooseManager("m-2"));
-    act(() => root.render(<ConnectorList onOpen={() => {}} />));
-    await flush();
-    expect(rows()).toHaveLength(0);
-    expect(host.querySelector('[data-assistant-offline="m-2"]')?.textContent).toContain(t("settings-managers.offline_page_title", { name: "家里" }));
-    // an online one: its list, no offline state
-    act(() => chooseManager("m-1"));
-    await flush();
-    expect(host.querySelector("[data-assistant-offline]")).toBeNull();
-  });
-
-  it("one manager: no headings, a row opens by id", async () => {
-    setRoster({ default: "assistant", managers: [ROSTER.managers[0]] });
-    const onOpen = vi.fn();
-    act(() => root.render(<ConnectorList onOpen={onOpen} />));
-    await flush();
-    expect(host.textContent).not.toContain("助手");
-    act(() => rows()[0].click());
-    expect(onOpen).toHaveBeenLastCalledWith("wechat");
-  });
-});
-
 describe("Settings › Integrations extension rows", () => {
   it("says the current assistant is offline rather than that nothing is installed", async () => {
     servedRoster = { ...ROSTER, managers: [...ROSTER.managers, { id: "m-2", name: "家里", online: false }] };
@@ -361,18 +315,12 @@ it.each(["assistant", "m-1"])("keeps an explicit list owner only when it differs
   setRoster(ROSTER);
   chooseManager("m-1");
   const openExtension = vi.fn();
-  const openConnector = vi.fn();
-  await act(async () => root.render(<>
-    <Integrations route={{ scope: integrationScope(manager), view: { kind: "list" }, filter: "all" }} onOpen={openExtension} onBack={() => {}} />
-    <ConnectorList manager={manager} onOpen={openConnector} />
-  </>));
+  await act(async () => root.render(<Integrations route={{ scope: integrationScope(manager), view: { kind: "list" }, filter: "all" }} onOpen={openExtension} onBack={() => {}} />));
   await flush();
   const suffix = manager === "m-1" ? "" : "@assistant";
   await act(async () => {
     host.querySelector<HTMLButtonElement>('[data-integration-id="example-wechat"]')!.click();
-    host.querySelector<HTMLButtonElement>('[data-connector-row="wechat"]')!.click();
   });
   expect(openExtension.mock.lastCall?.[0].view).toEqual({ kind: "extension", id: DETAIL.id });
   expect(integrationManager(openExtension.mock.lastCall![0].scope)).toBe(suffix ? "assistant" : undefined);
-  expect(openConnector).toHaveBeenCalledWith(`wechat${suffix}`);
 });

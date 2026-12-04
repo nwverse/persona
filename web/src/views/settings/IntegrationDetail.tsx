@@ -34,7 +34,6 @@ import { countsOf, useSubscriptionSummary } from "../../lib/subscriptions";
 import { ChannelLink } from "./Channels";
 import { AuthGroup, SignInDialog } from "./ExtensionAuth";
 import { ExtensionInfoAccess } from "./ExtensionInfoAccess";
-import { useIMessageSettings } from "./HubConnector";
 import { PackMemberRow, UninstallDialog, useInstalledNames } from "./integrations/ExtensionPack";
 import { Permissions, SandboxGroup, StopImpliedEventsDialog } from "./integrations/ExtensionAccess";
 import {
@@ -48,6 +47,7 @@ import { ExtensionSetupGuideDialog, hasSetupGuideSteps, SetupGuideButton } from 
 import { Group, Row, SettingsHint, Switch } from "./SettingsParts";
 import { useExtensionBinding, useExtensionConfiguration, type ExtensionBinding } from "./integrations/extensionDrafts";
 import { useDetailConnectors } from "./integrations/useDetailConnectors";
+import { useIMessageSettings } from "./integrations/useIMessageSettings";
 import { useScopedAssistant } from "./integrations/useScopedAssistant";
 import {
   GitHubBuiltinDetail, IMessageBuiltinDetail, IMessageDangerZone, IMessageSettingsRow, LarkCLIIntegratedBanner, LarkGatewayDetail,
@@ -570,7 +570,7 @@ function BuiltinCapabilityDetail({
     inbox: showInboxSection ? (
       <>
         {connector && connectorHasInbox(connector) && editConnectorInbox && (
-          <ConnectorInboxBlock manager={manager} connector={connector} reload={loadConnector} onSaved={onSaved} hideDelete />
+          <ConnectorInboxBlock manager={manager} connector={connector} reload={loadConnector} onSaved={onSaved} />
         )}
         {connectorId && subscriptions && (
           <IntegrationSubscriptions
@@ -1490,7 +1490,6 @@ function ExtensionCapabilityResource({
             connector={c}
             reload={loadConnectors}
             onSaved={onSaved}
-            hideDelete
           />
         ))}
         {showSubscriptions && (

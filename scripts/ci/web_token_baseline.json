@@ -244,7 +244,6 @@
   "web/src/views/settings/ExtensionOperation.tsx": 1,
   "web/src/views/settings/ExtensionView.tsx": 1,
   "web/src/views/settings/HubBackupExplorer.tsx": 2,
-  "web/src/views/settings/HubConnector.tsx": 2,
   "web/src/views/settings/LoginSteps.tsx": 1,
   "web/src/views/settings/LookSettings.tsx": 3,
   "web/src/views/settings/MessagesSettings.tsx": 1,
@@ -345,7 +344,6 @@
   "web/src/views/settings/ExtensionAuth.tsx": 1,
   "web/src/views/settings/ExtensionView.tsx": 1,
   "web/src/views/settings/HubBackupExplorer.tsx": 1,
-  "web/src/views/settings/HubConnector.tsx": 1,
   "web/src/views/settings/HubSettings.tsx": 1,
   "web/src/views/settings/LanguageRow.tsx": 1,
   "web/src/views/settings/LarkSyncSection.tsx": 1,
@@ -362,6 +360,7 @@
   "web/src/views/settings/SidebarPages.tsx": 2,
   "web/src/views/settings/TranslationSettings.tsx": 3,
   "web/src/views/settings/WebShellPicker.tsx": 1,
+  "web/src/views/settings/integrations/ConnectorSignIn.tsx": 1,
   "web/src/views/settings/integrations/ExtensionConfiguration.tsx": 3,
   "web/src/views/subscriptions/SourcesGraph.tsx": 1
  },
