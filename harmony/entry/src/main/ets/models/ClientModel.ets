@@ -4907,6 +4907,7 @@ export class ClientModel {
     if (key === 'forwardTargets') return 'view:'+scopeKey({groupId:this.profile.id,managerId:''})+':forwardTargets';
     if (key === 'agent-hub-mode') return 'device:agent-hub-mode';
     if (key === 'usage.hiddenProviders') return 'device:usage.hiddenProviders';
+    if (key === 'workstation.layout') return 'device:workstation.layout';
     return key === 'ssh-tunnel' ? this.sshViewKey(this.profile.id) : 'view:' + this.scope() + ':' + key;
   }
   viewRevision(key: string): number { return this.local.revision(this.viewKey(key)); }
