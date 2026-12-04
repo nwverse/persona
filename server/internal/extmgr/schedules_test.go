@@ -418,6 +418,56 @@ func TestScheduleReconcileReinstallResetsHistory(t *testing.T) {
 	}
 }
 
+// A fresh install stamps Record.InstalledAt at nanosecond precision (extension plan uses the registry clock), while
+// PostgreSQL timestamptz and pgx's binary encoding keep only microseconds. The scheduler must normalize InstalledAt
+// to microseconds before comparing/storing; otherwise the row read back never equals the raw registry value and every
+// reconcile is mistaken for a reinstall, re-arming next_due from the current instant so a fresh job never becomes
+// due. This regression drives two reconciles with the clock advanced between them and the mem store applying the
+// same microsecond truncation as the database round-trip (#22929).
+func TestScheduleReconcileSubMicrosecondInstalledAtKeepsNextDue(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	s, mem, clk := newTestScheduleScheduler(t, h)
+	const id = "sched-precision"
+	installScheduleForTest(t, h, id, `[{"id":"job","title":"Job","every_minutes":5}]`)
+	ctx := context.Background()
+	key := scheduleKey(id, "job")
+
+	// The fresh install's InstalledAt carries sub-microsecond nanos, exactly what time.Now produces on Linux.
+	installedNanos := time.Date(2026, 12, 5, 9, 0, 0, 123456789, time.UTC)
+	p := h.extensions.reg.Get(id)
+	if p == nil {
+		t.Fatal("extension missing from registry")
+	}
+	p.Record.InstalledAt = installedNanos
+
+	s.reconcile(ctx)
+	first := memScheduleRow(t, mem, key)
+	wantInstalled := installedNanos.Truncate(time.Microsecond)
+	if !first.InstalledAt.Equal(wantInstalled) {
+		t.Fatalf("armed installed_at = %v, want microsecond-normalized %v", first.InstalledAt, wantInstalled)
+	}
+	firstDue := first.NextDue
+	if want := clk.now().Add(5 * time.Minute); !firstDue.Equal(want) {
+		t.Fatalf("first next_due = %v, want %v", firstDue, want)
+	}
+
+	// Time passes (as it does between the loop's reconciles): a spurious reinstall re-arm would move next_due to
+	// the new clock + 5m instead of keeping the first occurrence.
+	clk.advance(30 * time.Second)
+	s.reconcile(ctx)
+	second := memScheduleRow(t, mem, key)
+	if !second.NextDue.Equal(firstDue) {
+		t.Fatalf("second reconcile moved next_due from %v to %v: the sub-microsecond InstalledAt mismatch made "+
+			"every reconcile look like a reinstall", firstDue, second.NextDue)
+	}
+	if !second.InstalledAt.Equal(wantInstalled) {
+		t.Fatalf("second installed_at = %v, want %v", second.InstalledAt, wantInstalled)
+	}
+	if second.PausedAt.IsZero() == false {
+		t.Fatalf("the stable job must stay armed, paused_at = %v", second.PausedAt)
+	}
+}
+
 // Uninstalling deletes the extension's schedule rows through the registry change hook.
 func TestScheduleReconcileUninstallDeletesRows(t *testing.T) {
 	h, _ := extensionTestHub(t)
@@ -679,7 +729,8 @@ func (scheduleRaceStore) PutSetting(context.Context, string, any) error      { r
 // scheduler starts with no injected store and publishes the resolved store while registry-change handling
 // (deleteExtensionSchedules and schedulesChanged, as an uninstall/rename would drive them) and other accessors read
 // it concurrently. The store interface must be published through the scheduler's mutex, not a bare field write
-// (#22929).
+// (#22929). The overlap is synchronized with the polling helper and bounded iteration groups, never a fixed sleep
+// (the sleep ratchet holds this file at zero time.Sleep calls).
 func TestScheduleLoopStoreResolutionRace(t *testing.T) {
 	h := newTestManager(t) // h.started is already closed.
 	race := scheduleRaceStore{memScheduleStore: newMemScheduleStore(time.Now)}
@@ -688,19 +739,28 @@ func TestScheduleLoopStoreResolutionRace(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
-	stop := make(chan struct{})
+	loopDone := make(chan struct{})
+	go func() {
+		h.scheduleLoop(ctx)
+		close(loopDone)
+	}()
+
+	// Wait until the loop's startup resolution has published the Manager's schedule store through the same
+	// accessor the hammer uses; this is the publication point the race detector watches.
+	waitLong(t, "the schedule loop resolved the schedule store", func() bool {
+		_, ok := h.schedules.storeFor(h).(scheduleRaceStore)
+		return ok
+	})
+
+	// The two paths a registry change takes, driven for a bounded number of iterations from eight goroutines so
+	// the test ends by WaitGroup synchronization rather than a wall-clock sleep.
+	const hammerIters = 2000
 	var hammer sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		hammer.Add(1)
 		go func() {
 			defer hammer.Done()
-			for {
-				select {
-				case <-stop:
-					return
-				default:
-				}
-				// The two paths a registry change takes: delete the extension's rows and kick the loop.
+			for j := 0; j < hammerIters; j++ {
 				h.deleteExtensionSchedules(context.Background(), "race-ext")
 				h.schedulesChanged()
 				// Every reader goes through the same synchronized accessor.
@@ -709,15 +769,6 @@ func TestScheduleLoopStoreResolutionRace(t *testing.T) {
 			}
 		}()
 	}
-
-	loopDone := make(chan struct{})
-	go func() {
-		h.scheduleLoop(ctx)
-		close(loopDone)
-	}()
-
-	time.Sleep(300 * time.Millisecond)
-	close(stop)
 	hammer.Wait()
 	cancel()
 	select {
@@ -729,6 +780,103 @@ func TestScheduleLoopStoreResolutionRace(t *testing.T) {
 		t.Fatal("the loop did not resolve the Manager's schedule store")
 	} else if _, ok := got.(scheduleRaceStore); !ok {
 		t.Fatalf("resolved store = %T, want scheduleRaceStore", got)
+	}
+}
+
+// TestScheduleReconcileConcurrentRegistryMutationsRace runs reconcile continuously while the registry's own
+// locked mutation paths switch the extension on/off (writing Record.Enabled) and toggle one schedule contribution
+// (replacing the effective Manifest). It uses a bare registry with no Manager change fan-out or program host, so the
+// scheduler's walk is the only concurrent reader of the extension state. The walk must use Registry.Snapshots: with
+// List() the race detector flags the unlocked reads of Record.Enabled and the Manifest against the registry's
+// locked writes (#22929). The test is synchronization-driven (a stop channel plus WaitGroups), with no fixed sleep.
+func TestScheduleReconcileConcurrentRegistryMutationsRace(t *testing.T) {
+	h := newTestManager(t) // h.started is already closed; only the scheduler and its helpers are used.
+	ps := newExtensionsWith(t.TempDir(), nil, h.logf, h.modules())
+	h.extensions = ps
+	reg := ps.reg
+
+	const id = "sched-registry-race"
+	manifestJSON := fmt.Sprintf(`{"manifest_version":1,"id":%q,"name":"Schedule race","version":"1.0.0",
+		"engines":{"extension_protocol":1},
+		"runtime":{"command":{%q:"schedule"}},
+		"contributes":{"schedules":[
+			{"id":"water","title":"Water","every_minutes":5},
+			{"id":"other","title":"Other","every_minutes":10}]}}`,
+		id, runtime.GOOS+"-"+runtime.GOARCH)
+	m, err := extension.Parse([]byte(manifestJSON))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// AddBuiltin gives the entry a mutable record (AddHubJSON entries are read-only and refuse SetEnabled); the
+	// scheduler only reads the registry, so no program or Manager change hook is involved.
+	if err := reg.AddBuiltin(m, "", true); err != nil {
+		t.Fatal(err)
+	}
+	if p := reg.Get(id); p != nil {
+		p.Record.InstalledAt = time.Date(2026, 12, 5, 9, 0, 0, 123456000, time.UTC)
+	}
+
+	s, mem, _ := newTestScheduleScheduler(t, h)
+	ctx := context.Background()
+	keyWater := scheduleKey(id, "water")
+	keyOther := scheduleKey(id, "other")
+
+	// The first reconcile arms both jobs from the stable registry before the hammer starts.
+	s.reconcile(ctx)
+	if rows := scheduleRowMap(t, mem); len(rows) != 2 {
+		t.Fatalf("initial reconcile armed %d rows, want 2", len(rows))
+	}
+
+	var recWg, mutWg sync.WaitGroup
+	stop := make(chan struct{})
+	recWg.Add(1)
+	go func() {
+		defer recWg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			s.reconcile(ctx)
+			runtime.Gosched()
+		}
+	}()
+
+	// One mutator alternates the whole-extension switch and the contribution switch so registry operations stay
+	// serialized by the registry's own operation lock; 24 steps end with the extension enabled and water on.
+	mutWg.Add(1)
+	go func() {
+		defer mutWg.Done()
+		for i := 0; i < 24; i++ {
+			switch {
+			case i%2 == 0:
+				on := (i/2)%2 == 1 // i=0 disables; i=2 enables; ... i=22 enables
+				if err := reg.SetEnabled(ctx, id, on, "race"); err != nil {
+					t.Errorf("SetEnabled(%v): %v", on, err)
+					return
+				}
+			default:
+				on := ((i-1)/2)%2 == 1 // i=1 switches water off; i=3 on; ... i=23 on
+				if err := reg.SetContribution(ctx, id, "schedules", "water", on, "race"); err != nil {
+					t.Errorf("SetContribution(water,%v): %v", on, err)
+					return
+				}
+			}
+		}
+	}()
+
+	mutWg.Wait()
+	close(stop)
+	recWg.Wait()
+
+	// The registry is back to its fully on state; a final reconcile must arm both rows and leave none paused.
+	s.reconcile(ctx)
+	for _, key := range []db.ExtensionScheduleKey{keyWater, keyOther} {
+		row := memScheduleRow(t, mem, key)
+		if !row.PausedAt.IsZero() {
+			t.Fatalf("final row %+v is paused at %v after the mutations ended on", key, row.PausedAt)
+		}
 	}
 }
 

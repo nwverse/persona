@@ -234,7 +234,11 @@ func (s *scheduler) reconcile(ctx context.Context) {
 
 	jobs := make(map[db.ExtensionScheduleKey]scheduleJob)
 	wanted := make(map[db.ExtensionScheduleKey]struct{})
-	for _, p := range ps.reg.List() {
+	// Snapshots, not List: List returns the live *Extension pointers after releasing the registry lock, and the
+	// loop reads Record.Enabled/Record.InstalledAt and the Manifest while SetEnabled/SetContribution mutate them
+	// under that lock (the same reason the assistant-tools walk uses Snapshots). A snapshot is a private copy of
+	// the mutable record with the immutable shared manifest, so this walk is race-free (#22929).
+	for _, p := range ps.reg.Snapshots() {
 		// Runnable per design 7.1: listed by the registry, enabled, without a compatibility/package problem, fully
 		// set up, and speaking the process protocol. Setup readiness is Registry.Missing — the same answer the
 		// extension list shows as extensionNeedsSetup: a required secret or setting without a value, an upgrade
@@ -258,7 +262,14 @@ func (s *scheduler) reconcile(ctx context.Context) {
 				continue
 			}
 			key := db.ExtensionScheduleKey{Extension: extID, Contribution: item.ID.String()}
-			jobs[key] = scheduleJob{trigger: trigger, installedAt: p.Record.InstalledAt, ext: extID, item: item}
+			// Normalize InstalledAt to PostgreSQL timestamptz precision (microseconds) before storing and
+			// comparing: a fresh install stamps time.Now at nanosecond precision (extension plan builds the Record
+			// with r.now()), while pgx's binary codec truncates the fractional part to microseconds and the column
+			// keeps microsecond precision. Without this the row read back never Equal the raw registry value, so
+			// every reconcile looked like a reinstall and re-armed next_due forward forever (#22929). Truncate is
+			// exactly pgx's encoding (Nanosecond()/1000), so the normalized value equals the scanned row.
+			installedAt := p.Record.InstalledAt.Truncate(time.Microsecond)
+			jobs[key] = scheduleJob{trigger: trigger, installedAt: installedAt, ext: extID, item: item}
 			wanted[key] = struct{}{}
 		}
 	}

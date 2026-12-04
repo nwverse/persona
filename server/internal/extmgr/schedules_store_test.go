@@ -65,6 +65,17 @@ func (m *memScheduleStore) ArmExtensionSchedule(_ context.Context, row db.Extens
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	key := row.ExtensionScheduleKey
+	// Mirror the database's timestamp precision: pgx's binary codec encodes time.Time as whole microseconds
+	// (truncating the sub-microsecond nanos) and `timestamptz` stores microsecond precision, so a value read
+	// back from PostgreSQL is truncated. The scheduler normalizes InstalledAt the same way; applying the loss in
+	// the double lets the sub-microsecond reinstall regression prove the compare without a Postgres container
+	// (#22929). Zero times stay zero (Truncate on the year-one zero time is not meaningful).
+	if !row.InstalledAt.IsZero() {
+		row.InstalledAt = row.InstalledAt.Truncate(time.Microsecond)
+	}
+	if !row.NextDue.IsZero() {
+		row.NextDue = row.NextDue.Truncate(time.Microsecond)
+	}
 	now := m.now()
 	existing, ok := m.rows[key]
 	if !ok {
