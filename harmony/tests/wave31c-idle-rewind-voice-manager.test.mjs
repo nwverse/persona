@@ -7,6 +7,7 @@ import {
 import { testFixture } from './support/test-resources.mjs';
 
 const { DeviceFeatures } = await import('../entry/src/main/ets/models/DeviceFeatures.ets');
+const { ManagementModel } = await import('../entry/src/main/ets/models/ManagementModel.ets');
 const { HttpFailure } = await import('persona-device:hub-transport');
 const createDevice = testFixture(DeviceFeatures, (device) => device.background());
 
@@ -16,6 +17,7 @@ const {
   extensionStreamManagerOverride,
   resolveVoiceExtensionManager,
   resolveVoiceExtensionManagerFromRow,
+  voiceDiscoveryHeaders,
   voiceExtensionHeaders,
   voiceExtensionSubKey,
   voiceIdentityKey,
@@ -57,6 +59,11 @@ test('VoiceManagerRouting resolves default, unstamped, and non-default managers 
   assert.equal(resolveVoiceExtensionManagerFromRow({ id: 'voice' }, ''), '');
 
   // HTTP headers & WS paths
+  assert.deepEqual(voiceDiscoveryHeaders('assistant'), { 'X-Persona-Manager': '' });
+  assert.deepEqual(voiceDiscoveryHeaders('m-1'), { 'X-Persona-Manager': '' });
+  assert.equal(voiceDiscoveryHeaders(''), undefined);
+  assert.equal(voiceDiscoveryHeaders(undefined), undefined);
+
   assert.deepEqual(voiceExtensionHeaders('m-2', 'assistant', 'assistant'), { 'X-Persona-Manager': 'm-2' });
   assert.equal(voiceExtensionHeaders('', 'assistant', 'assistant'), undefined);
   assert.equal(voiceExtensionHeaders('', '', ''), undefined);
@@ -108,15 +115,22 @@ function installManagerAwareHub(fixture, { ownerManager, rosterDefault = 'assist
   fixture.model.repo = () => ({
     transport: fixture.state.transport,
     async call(path, method = 'GET', body = {}, _op = '', _admit = undefined, _ack = false, _fn = undefined, _empty = false, _bytes = undefined, extraHeaders = undefined) {
+      // Simulate real HubTransport + mergedAsk: unless extraHeaders explicitly overrides X-Persona-Manager,
+      // HubTransport attaches profile.manager, and mergedAsk only merges all managers when X-Persona-Manager is empty.
       const sentManager = extraHeaders && Object.prototype.hasOwnProperty.call(extraHeaders, 'X-Persona-Manager')
         ? extraHeaders['X-Persona-Manager']
-        : (fixture.model.profile.manager === rosterDefault || !fixture.model.profile.manager ? '' : fixture.model.profile.manager);
+        : (fixture.model.profile.manager || '');
       calls.push({ path, method, extraHeaders, effectiveManager: sentManager });
       if (path === '/api/v1/extensions') {
+        if (sentManager) {
+          return {
+            extensions: (native.extensionList.extensions || []).filter((item) => (item.manager || rosterDefault || 'assistant') === sentManager)
+          };
+        }
         return native.extensionList;
       }
       const expectedHeader = ownerManager === (rosterDefault || 'assistant') || !ownerManager ? '' : ownerManager;
-      const actualHeader = extraHeaders?.['X-Persona-Manager'] || '';
+      const actualHeader = sentManager === (rosterDefault || 'assistant') ? '' : sentManager;
       if (actualHeader !== expectedHeader) {
         throw new HttpFailure(404, 'extension_not_found');
       }
@@ -152,6 +166,11 @@ test('DeviceFeatures routes /info, /voices, model-config/purposes/plugin.<id>, a
   assert.equal(device.voiceExtensionId, 'voice');
   assert.equal(device.voiceExtensionManager, 'm-2');
   assert.equal(device.voiceStatus, 'voice_ready');
+  assert.deepEqual(
+    calls.find((c) => c.path === '/api/v1/extensions')?.extraHeaders,
+    { 'X-Persona-Manager': '' },
+    'GET /api/v1/extensions suppresses active profile manager so Hub mergedAsk returns all managers'
+  );
   assert.deepEqual(
     calls.find((c) => c.path === '/api/v1/extensions/voice/info')?.extraHeaders,
     { 'X-Persona-Manager': 'm-2' }
@@ -323,11 +342,121 @@ test('HarmonyOS UI wiring connects VoiceBar and DevicePage voice Settings links 
 
   assert.match(voiceBarSrc, /voicebar\.notice\.settings/);
   assert.match(voiceBarSrc, /voiceSettingsDestination/);
+  assert.match(voiceBarSrc, /barTouchRegion\(34\)/);
   assert.match(devicePageSrc, /voice\.open_settings/);
   assert.match(devicePageSrc, /voiceSettingsDestination/);
   assert.match(conversationSrc, /onOpenVoiceSettings/);
   assert.match(indexSrc, /onOpenVoiceSettings/);
   assert.match(transportSrc, /extensionStreamManagerOverride/);
+});
+
+test('DeviceFeatures discovery finds non-default and default voice across active profile managers and clears stale notices on bind/switch', async () => {
+  native.reset();
+  // Active profile is 'm-1', rosterDefaultId is 'assistant', voice runs on 'assistant' (merged list returns both managers only when X-Persona-Manager is suppressed)
+  native.extensionList = {
+    extensions: [{ id: 'voice', name: 'Voice', kind: 'voice', status: 'running', manager: 'assistant' }]
+  };
+  native.extensionInfo = { protocol: 2, features: ['resume', 'speech_gate'] };
+  const first = makeClient({ manager: 'm-1', rosterDefaultId: 'assistant' });
+  const firstCalls = installManagerAwareHub(first, { ownerManager: 'assistant', rosterDefault: 'assistant' });
+
+  const device = createDevice();
+  device.bind(first.model, context, () => {});
+  await device.refreshVoice();
+  assert.equal(device.voiceExtensionId, 'voice');
+  assert.equal(device.voiceExtensionManager, '');
+  assert.equal(device.voiceStatus, 'voice_ready');
+  assert.deepEqual(firstCalls.find((c) => c.path === '/api/v1/extensions')?.extraHeaders, { 'X-Persona-Manager': '' });
+  assert.deepEqual(firstCalls.find((c) => c.path === '/api/v1/extensions/voice/info')?.extraHeaders, { 'X-Persona-Manager': '' });
+
+  // Simulate stale notice before binding to a different ClientModel -> bind() clears voiceNotice/voiceNoticeCode/voiceExtensionManager synchronously
+  device.voiceNotice = 'Upstream key missing';
+  device.voiceNoticeCode = 'no_upstream';
+  const second = makeClient({ manager: 'assistant', rosterDefaultId: 'assistant' });
+  installManagerAwareHub(second, { ownerManager: 'm-2', rosterDefault: 'assistant' });
+  native.extensionList = {
+    extensions: [{ id: 'voice', name: 'Voice', kind: 'voice', status: 'running', manager: 'm-2' }]
+  };
+  device.bind(second.model, context, () => {});
+  assert.equal(device.voiceExtensionId, '');
+  assert.equal(device.voiceExtensionManager, '');
+  assert.equal(device.voiceNotice, '');
+  assert.equal(device.voiceNoticeCode, '');
+
+  await device.refreshVoice();
+  assert.equal(device.voiceExtensionId, 'voice');
+  assert.equal(device.voiceExtensionManager, 'm-2');
+  assert.equal(device.voiceStatus, 'voice_ready');
+
+  // Switching to needs_setup clears any active notice as well
+  device.voiceNotice = 'Old error';
+  device.voiceNoticeCode = 'upstream_error';
+  native.extensionList = {
+    extensions: [{ id: 'voice', name: 'Voice', kind: 'voice', status: 'needs_setup', manager: 'm-2' }]
+  };
+  await device.refreshVoice();
+  assert.equal(device.voiceStatus, 'voice_needs_setup');
+  assert.equal(device.voiceNotice, '');
+  assert.equal(device.voiceNoticeCode, '');
+
+  await device.endVoice();
+});
+
+test('ManagementModel.load("model_purpose", ..., "plugin.<id>") loads plugin purpose omitted from /api/v1/model-config and maps 404 to no_capability', async () => {
+  const seenCalls = [];
+  const createMgmtModel = ({ purposeFound = true } = {}) => ({
+    connected: true,
+    demo: false,
+    features: [],
+    rosterDefaultId: 'assistant',
+    profile: { id: 'hub-1', manager: 'm-2', baseUrl: 'https://hub.example.com' },
+    selected: { id: 'plugin.voice', title: 'plugin.voice', kind: 'settings_detail', data: () => ({}) },
+    scope: () => 'hub:m-2',
+    target: () => 'settings:plugin.voice',
+    connectionGeneration: () => 1,
+    owns: (gen, sc) => gen === 1 && sc === 'hub:m-2',
+    repo: () => ({
+      async call(path, method = 'GET', body = {}, _op = '', _admit = undefined, _ack = false, _fn = undefined, _empty = false, _bytes = undefined, extraHeaders = undefined) {
+        seenCalls.push({ path, method, extraHeaders });
+        if (path === '/api/v1/model-config') {
+          // Hub omits plugin.<id> from the top-level /api/v1/model-config catalog
+          return { purposes: [{ id: 'assistant', name: 'Assistant', fields: ['provider', 'model'] }], providers: [{ id: 'openai', kind: 'api' }] };
+        }
+        if (path === '/api/v1/model-config/purposes/plugin.voice') {
+          if (!purposeFound) throw new HttpFailure(404, 'not_found');
+          return {
+            purpose: {
+              id: 'plugin.voice',
+              name: 'Voice',
+              kind: 'plugin',
+              fields: ['provider', 'model'],
+              override: { provider: 'openai', model: 'gpt-realtime' },
+              effective: { provider: 'openai', model: 'gpt-realtime' }
+            },
+            providers: [{ id: 'openai', name: 'OpenAI', kind: 'api' }]
+          };
+        }
+        return {};
+      }
+    })
+  });
+
+  const mgmt = new ManagementModel();
+  await mgmt.load('model_purpose', createMgmtModel({ purposeFound: true }), 'plugin.voice');
+  assert.equal(mgmt.error, '');
+  assert.equal(mgmt.selectedId, 'plugin.voice');
+  assert.equal(mgmt.purpose.id, 'plugin.voice');
+  assert.equal(mgmt.purposeDraft.provider, 'openai');
+  assert.equal(mgmt.purposeDraft.model, 'gpt-realtime');
+  assert.deepEqual(
+    seenCalls.find((c) => c.path === '/api/v1/model-config/purposes/plugin.voice')?.extraHeaders,
+    { 'X-Persona-Manager': 'm-2' }
+  );
+
+  // 404 on direct purpose fetch maps cleanly to no_capability
+  const mgmtMissing = new ManagementModel();
+  await mgmtMissing.load('model_purpose', createMgmtModel({ purposeFound: false }), 'plugin.voice');
+  assert.equal(mgmtMissing.error, 'no_capability');
 });
 
 test('RewindEdit and assistant-offline overlay fixture handle idle/offline Assistant vs Agent sessions (#22490)', () => {

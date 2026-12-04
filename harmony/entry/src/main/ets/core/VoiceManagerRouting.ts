@@ -79,6 +79,21 @@ export function voiceExtensionHeaders(
   return undefined;
 }
 
+/**
+ * Builds `extraHeaders` for `GET /api/v1/extensions` discovery: Hub `mergedAsk` only returns
+ * the cross-manager merged list when `X-Persona-Manager` is omitted, so any truthy active
+ * profile manager must be suppressed with `{ 'X-Persona-Manager': '' }`.
+ */
+export function voiceDiscoveryHeaders(
+  activeProfileManager?: string | undefined | null,
+): Record<string, string> | undefined {
+  const cleanProfile = trimmed(activeProfileManager);
+  if (!cleanProfile) return undefined;
+  const headers: Record<string, string> = {};
+  headers[VOICE_MANAGER_HEADER] = '';
+  return headers;
+}
+
 export function voiceInfoPath(extensionId: string): string {
   return '/api/v1/extensions/' + encodeURIComponent(extensionId) + '/info';
 }

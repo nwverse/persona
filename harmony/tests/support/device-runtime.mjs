@@ -739,13 +739,15 @@ export function makeClient({manager = 'personal', rosterDefaultId = '', machine 
 registerHooks({
   resolve(specifier, context, next) {
     if (kitSources[specifier]) return {url: 'persona-device:' + specifier, shortCircuit: true};
-    if (specifier === './ClientModel' && context.parentURL?.endsWith('/DeviceFeatures.ets'))
+    if (specifier === './ClientModel' &&
+      (context.parentURL?.endsWith('/DeviceFeatures.ets') || context.parentURL?.endsWith('/ManagementModel.ets')))
       return {url: 'persona-device:client-model', shortCircuit: true};
     if (specifier === '../models/ClientModel' && context.parentURL?.endsWith('/NativeClipboardOffer.ets'))
       return {url: 'persona-device:client-model', shortCircuit: true};
     if (specifier === './Compatibility' && context.parentURL?.endsWith('/DeviceFeatures.ets'))
       return {url: 'persona-device:compatibility', shortCircuit: true};
-    if (specifier.endsWith('/platform/HubTransport') && context.parentURL?.endsWith('/DeviceFeatures.ets'))
+    if (specifier.endsWith('/platform/HubTransport') &&
+      (context.parentURL?.endsWith('/DeviceFeatures.ets') || context.parentURL?.endsWith('/ManagementModel.ets')))
       return {url: 'persona-device:hub-transport', shortCircuit: true};
     if (specifier.endsWith('.ets') || specifier.endsWith('.ts')) {
       return {url: new URL(specifier, context.parentURL).href, shortCircuit: true};

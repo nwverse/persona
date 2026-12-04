@@ -591,8 +591,9 @@ export struct VoiceBar {
             .id('voicebar.notice')
           if (this.device.voiceSettingsDestination()) {
             Button(tr('open_settings'), { type: ButtonType.Capsule })
-              .constraintSize({ minHeight: 30 })
-              .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: 4, bottom: 4 })
+              .constraintSize({ minHeight: 34 })
+              .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: 6, bottom: 6 })
+              .responseRegion(ButtonStyles.barTouchRegion(34))
               .backgroundColor(Colors.selection)
               .fontColor(Colors.link)
               .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))

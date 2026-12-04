@@ -16,6 +16,7 @@ import { messageDisplay } from './Compatibility';
 import { HubTransport, HttpFailure } from '../platform/HubTransport';
 import {
   resolveVoiceExtensionManagerFromRow,
+  voiceDiscoveryHeaders,
   voiceExtensionHeaders,
   voiceIdentityKey,
   voiceInfoPath,
@@ -394,9 +395,16 @@ export class DeviceFeatures {
       this.healthStoreBacking = model.healthSnapshotBacking();
     }
     model.setDeviceEvents((payload: string): void => this.receive(payload, model));
-    this.scopeKey = model.scope(); this.targetKey = model.target();
-    if (previousModel && previousModel !== model) this.stopVoice('voice_ready', true).catch(() => undefined);
-    if (previousScope && previousScope !== this.scopeKey) this.cancelAll('scope_changed');
+    const nextScope = model.scope();
+    this.scopeKey = nextScope; this.targetKey = model.target();
+    if (previousModel && previousModel !== model) {
+      this.stopVoice('voice_ready', true).catch(() => undefined);
+      this.resetVoiceExtensionState('voice_unavailable');
+    } else if (previousScope && previousScope !== nextScope) {
+      this.cancelAll('scope_changed');
+      this.stopVoice('voice_ready', true).catch(() => undefined);
+      this.resetVoiceExtensionState('voice_unavailable');
+    }
     this.refreshPermissions();
     this.context();
   }
@@ -1329,6 +1337,8 @@ export class DeviceFeatures {
     this.voiceExtensionManager = '';
     this.voiceFeatures = [];
     this.voiceResumeAvailable = false;
+    this.voiceNotice = '';
+    this.voiceNoticeCode = '';
     this.resetVoiceExtensionCache();
     this.voiceStatus = status;
   }
@@ -1391,7 +1401,10 @@ export class DeviceFeatures {
     }
     try {
       const repo = model.repo();
-      const response = await repo.call('/api/v1/extensions');
+      const listHeaders = voiceDiscoveryHeaders(model.profile?.manager);
+      const response = listHeaders
+        ? await repo.call('/api/v1/extensions', 'GET', {}, '', undefined, false, undefined, false, undefined, listHeaders)
+        : await repo.call('/api/v1/extensions');
       if (this.voiceActive || this.voiceStarting || discovery !== this.voiceDiscoveryGeneration || this.model !== model || !model.connected || model.demo ||
         model.scope() !== scope || model.target() !== target) return;
       const rows = Wire.rows(response, 'extensions');
@@ -1411,6 +1424,8 @@ export class DeviceFeatures {
       }
       const manager = resolveVoiceExtensionManagerFromRow(picked, model.rosterDefaultId);
       if (this.voiceExtensionId !== id || this.voiceExtensionManager !== manager) {
+        this.voiceNotice = '';
+        this.voiceNoticeCode = '';
         this.resetVoiceExtensionCache();
       }
       this.voiceExtensionId = id;
@@ -1418,6 +1433,8 @@ export class DeviceFeatures {
       if (!voice) {
         this.voiceFeatures = [];
         this.voiceResumeAvailable = false;
+        this.voiceNotice = '';
+        this.voiceNoticeCode = '';
         await this.loadVoicePreferences(model, id, manager);
         if (this.voiceActive || this.voiceStarting || discovery !== this.voiceDiscoveryGeneration || this.model !== model || !model.connected || model.demo ||
           model.scope() !== scope || model.target() !== target) return;
@@ -1446,7 +1463,12 @@ export class DeviceFeatures {
       await this.loadVoicePreferences(model, id, manager);
       if (this.voiceActive || this.voiceStarting || discovery !== this.voiceDiscoveryGeneration || this.model !== model || !model.connected || model.demo ||
         model.scope() !== scope || model.target() !== target) return;
-      if (Wire.bool(info, 'needs_setup') || Wire.text(info, 'setup') === 'required') { this.voiceStatus = 'voice_needs_setup'; return; }
+      if (Wire.bool(info, 'needs_setup') || Wire.text(info, 'setup') === 'required') {
+        this.voiceNotice = '';
+        this.voiceNoticeCode = '';
+        this.voiceStatus = 'voice_needs_setup';
+        return;
+      }
       this.voiceStatus = this.voiceTarget() ? 'voice_ready' : this.voiceProtocol === 1 ? 'voice_main_only' : 'voice_target_unavailable';
     } catch (_) {
       if (discovery === this.voiceDiscoveryGeneration && this.model === model && model.scope() === scope && model.target() === target) {
