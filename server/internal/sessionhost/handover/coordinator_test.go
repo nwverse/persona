@@ -227,7 +227,8 @@ func TestRunRollsBackWhenSpawnFails(t *testing.T) {
 	if len(r.spawner.rollbacks) != 1 || r.spawner.snaps[0].Generation != 1 {
 		t.Errorf("rollback hook got %d calls, want one with generation 1", len(r.spawner.rollbacks))
 	}
-	// The next handover is the generation after the one taken back.
+	// The next handover, with the new node starting, is the generation after the one taken back.
+	r.spawner.spawn = nil
 	report, _, err = r.c.Run(context.Background(), "update-2")
 	if err != nil || report.Generation != 2 || !report.Committed() {
 		t.Errorf("next Run = %+v, %v; want generation 2 committed", report, err)
