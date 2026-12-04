@@ -412,7 +412,11 @@ func TestASecondHandoverWaitsForTheFirst(t *testing.T) {
 		t.Errorf("stage while spawning = %q", got)
 	}
 	second := runAsync(r, "update-2")
-	time.Sleep(50 * time.Millisecond) // let the second one queue
+	select {
+	case early := <-second:
+		t.Fatalf("the second handover finished while the first held its turn: %+v", early)
+	default:
+	}
 	close(release)
 	a, b := <-first, <-second
 	if a.err != nil || b.err != nil {
