@@ -448,6 +448,27 @@ later without sending.
   server restart). Besides deferring `agy models` refreshes while a turn runs, the companion never cold-starts a worker just to
   read quota while any conversation is natively running or a turn is busy; it reads quota from a live worker or waits.
 
+### Placeholder-only turns of a supervised task (#18675)
+
+- A runtime can end a turn with nothing but a whole-reply stand-in (`transcript.ReplyPlaceholder`: "No response requested.",
+  "[no content]", "(no content)" and the like), typically after an interrupted tool call or session process interruption.
+  On a supervised to-do that is still open, judging such a turn left the task `unjudged` with its Agent idle.
+- `settleTurnReporting` (`server/internal/assistant/tasks_follow.go`) recognises it before the receipt and the judgment
+  (`placeholderTurn`, `server/internal/assistant/supervise_placeholder_resume.go`): the to-do is supervised and open, not
+  waiting for review, the owner, `user_check`, a declared wait or a park, not cut off or carrying a model error, its Agent
+  did not report done, blocked or a question, at least one criterion is not met, the turn is neither a native schedule nor a
+  side conversation, and its final written reply is a whole-reply placeholder (not clipped and not prose mentioning the
+  phrase). All non-superseded sibling Agents must be settled and the target must not be `working`, `needs_you` or queued.
+- Up to `placeholderResumeMost` (2) automatic resumes per streak of consecutive placeholder turns send
+  `agents/placeholder_reply_resume` once per turn (`session.send_once`, marked `auto-continue`) for live targets, or go
+  through the guarded `resumeAllowed` + `resumeAndSend` path for stopped targets. Transient delivery failures defer without
+  consuming the resume budget (and still escalate after bounded retries); refused stopped-session resumes advance the count
+  and escalate immediately so the task never stalls.
+- Once the budget is spent or recovery cannot proceed, the turn is recorded as exhausted on the turn ledger (`placeholder`)
+  and the supervisor is woken once with `interrupted` and the cause (`assistant-tasks.placeholder_reply_stall` /
+  `assistant-tasks.placeholder_reply_unresumable`). Any substantive turn in between, another session, closing, cancelling,
+  accepting or reopening the to-do clears/invalidates the streak, and `pruneTurns` removes closed tasks' entries.
+
 ### Usage limits: continue at the reset
 
 A subscription's usage limit gets no backoff "Continue" (each would be refused at once): Persona continues the work about a minute after the limit resets, unless the CLI goes on by itself ("Usage limits" below).

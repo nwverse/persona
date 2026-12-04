@@ -190,6 +190,12 @@ func TestMain(m *testing.M) {
 	}
 	// The official market (#2351) is added only by the tests about it: the others' markets are their own.
 	extension.Official = extension.OfficialMarket{}
+	// The Lark user sync's tests here run the module's real sync against a fake open platform; its request rates
+	// (about one a second for searches) only made them wait. The rates have tests of their own in the module
+	// (internal/modules/lark/larksync, unthrottledEnv), which these tests cannot import.
+	if err := os.Setenv("PERSONA_TEST_LARKSYNC_UNTHROTTLED", "1"); err != nil {
+		log.Fatal(err)
+	}
 	os.Exit(dbtest.Main(m))
 }
 
