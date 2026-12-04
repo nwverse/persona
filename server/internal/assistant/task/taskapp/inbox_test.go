@@ -141,13 +141,20 @@ func TestInboxTaskRoutes(t *testing.T) {
 	if link := linked.Links[2]; link.Kind != "inbox_item" || link.ExternalRef != "inbox:local-note" {
 		t.Fatalf("local note should have an Inbox reference: %+v", link)
 	}
-	show := func(id string) assistant.InboxItem {
-		return request[assistant.InboxItem](t, svc, "GET", "/api/v1/inbox/"+id, "full", nil, 200)
+	type inboxDetail struct {
+		assistant.InboxItem
+		w.InboxItemProjection
+	}
+	show := func(id string) inboxDetail {
+		return request[inboxDetail](t, svc, "GET", "/api/v1/inbox/"+id, "full", nil, 200)
 	}
 	item := show("review-one")
 	e := item.Chain[len(item.Chain)-1]
 	if item.DoneAt == nil || item.DoneBy != "task" || e.Link == nil || e.Link.ID != "todo_parent" {
 		t.Fatalf("task archive did not record its source: %+v", item.Chain)
+	}
+	if tasks := item.LinkedTasks; len(tasks) != 1 || tasks[0].ID != "todo_parent" || tasks[0].Via != w.InboxTaskViaLink {
+		t.Fatalf("Inbox detail did not show the manual link: %+v", tasks)
 	}
 	repeated := request[w.TaskInboxLinkReply](t, svc, "POST", linkPath, "full", selection, 200)
 	if !reflect.DeepEqual(linked.Links, repeated.Links) || !reflect.DeepEqual(linked.Undo, repeated.Undo) {
@@ -170,6 +177,9 @@ func TestInboxTaskRoutes(t *testing.T) {
 	left := request[w.TaskLinksReply](t, svc, "GET", taskPath+"/links", "full", nil, 200)
 	if len(left.Links) != 2 {
 		t.Fatalf("unlink removed more than its one association: %+v", left)
+	}
+	if tasks := show("review-two").LinkedTasks; len(tasks) != 0 {
+		t.Fatalf("Inbox detail still shows the removed link: %+v", tasks)
 	}
 
 	make := w.TaskFromInboxInput{Items: []w.TaskInboxSelection{{ID: "review-one"}, {ID: "local-note"}},
