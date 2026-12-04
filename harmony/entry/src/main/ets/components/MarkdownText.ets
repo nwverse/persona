@@ -290,7 +290,7 @@ struct MarkdownTable {
                 .padding({ left: col === 0 ? 0 : 9, right: col === this.widths.length - 1 ? 0 : 9,
                   top: Tokens.gap, bottom: Tokens.gap })
                 .id('markdown.table.cell.' + rowIndex + '.' + col)
-            }, (_cell: MarkdownInline[], col: number) => String(col))
+            }, (cell: MarkdownInline[], col: number) => String(col) + ':' + markdownTableCellKey(cell) + ':' + (row.cellSlotIds ? (row.cellSlotIds[col] || '') : ''))
           }.width(this.total)
         }, (row: MarkdownTableRow, index: number) => String(index) + ':' + JSON.stringify(row.cells) + ':' + (row.cellSlotIds ? row.cellSlotIds.join(',') : ''))
       }.width(this.total).alignItems(HorizontalAlign.Start)
@@ -1017,16 +1017,23 @@ export struct MarkdownText {
 
   private copyCode(text: string, key: string): void {
     try {
-      pasteboard.getSystemPasteboard().setDataSync(pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, trimCodeForCopy(text)));
-      if (this.disposed) return;
-      Haptics.selection();
-      this.copiedCodeKey = key;
-      if (this.copyResetTimer !== -1) clearTimeout(this.copyResetTimer);
-      this.copyResetTimer = setTimeout(() => {
-        if (!this.disposed && this.copiedCodeKey === key) this.copiedCodeKey = '';
-        this.copyResetTimer = -1;
-      }, 1600);
-      toastCenter.show(tr('copied'));
+      const board = pasteboard.getSystemPasteboard();
+      const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, trimCodeForCopy(text));
+      void board.setData(data).then(() => {
+        if (this.disposed) return;
+        Haptics.selection();
+        this.copiedCodeKey = key;
+        if (this.copyResetTimer !== -1) clearTimeout(this.copyResetTimer);
+        this.copyResetTimer = setTimeout(() => {
+          if (!this.disposed && this.copiedCodeKey === key) this.copiedCodeKey = '';
+          this.copyResetTimer = -1;
+        }, 1600);
+        toastCenter.show(tr('copied'));
+      }, () => {
+        if (this.disposed) return;
+        Haptics.error();
+        toastCenter.error(tr('failed'));
+      });
     } catch (_) {
       if (this.disposed) return;
       Haptics.error();
@@ -1556,7 +1563,7 @@ export struct MarkdownText {
     } else if (block.kind === 'quote') {
       Column({ space: Tokens.gap }) {
         ForEach(block.children, (child: MarkdownBlock, i: number) => this.blockView(child, path + '.q' + i),
-          (child: MarkdownBlock, index: number) => 'quote.' + String(index))
+          (child: MarkdownBlock, index: number) => 'quote.' + String(index) + '.' + markdownBlockContentKey(child))
       }
         .padding(Tokens.inset).width('100%').alignItems(HorizontalAlign.Start)
         .backgroundColor(this.transcript ? Color.Transparent : this.codeFill)
@@ -1564,7 +1571,7 @@ export struct MarkdownText {
     } else if (block.kind === 'list') {
       Column({ space: this.replyProse ? Tokens.fine : Tokens.gap }) {
         ForEach(block.items, (item: MarkdownBlock, i: number) => this.listItem(item, path + '.l' + i),
-          (item: MarkdownBlock, index: number) => 'list.' + String(index))
+          (item: MarkdownBlock, index: number) => 'list.' + String(index) + '.' + markdownBlockContentKey(item))
       }.width('100%').alignItems(HorizontalAlign.Start)
         .padding({top:this.dockPlan && path !== '0' ? Math.max(0,this.readingPoints(Tokens.body)*0.2-6) : 0})
     } else if (block.kind === 'table') {
@@ -1578,7 +1585,7 @@ export struct MarkdownText {
       Text(item.marker).fontSize(this.proseSize).minFontScale(Tokens.typeMinScaleFor(this.proseSize)).maxFontScale(Tokens.interfaceScaleFor(this.proseSize)).fontColor(this.secondary)
       Column({ space: Tokens.gap }) {
         ForEach(item.children, (child: MarkdownBlock, i: number) => this.blockView(child, path + '.i' + i),
-          (child: MarkdownBlock, index: number) => 'item.' + String(index))
+          (child: MarkdownBlock, index: number) => 'item.' + String(index) + '.' + markdownBlockContentKey(child))
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
     }.width('100%').alignItems(VerticalAlign.Top).padding({left:this.dockPlan ? this.readingPoints(Tokens.body)*0.65 : 0})
   }

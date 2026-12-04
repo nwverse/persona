@@ -76,6 +76,7 @@ function extractCardInput(decision: Decision | undefined): UrgentCallCardInput |
 
 @ObservedV2
 export class UrgentCallCenter {
+  static onUrgentCallLifecycle: ((active: boolean, title?: string) => void) | undefined = undefined;
   @Trace activeCall: UrgentCallInfo | undefined = undefined;
   @Trace phase: UrgentCallPhase = 'idle';
   @Trace overlayVisible: boolean = false;
@@ -319,6 +320,7 @@ export class UrgentCallCenter {
       : (info.title ? tr('urgent_call_ring_prefix').replace('{title}', info.title) : tr('urgent_call_default_caller'));
     const nativeResult = await nativeVoipCall.reportIncomingCall(this.abilityContext, info.id, callerTitle);
     this.systemCallUiActive = nativeResult.systemCallUiShown;
+    try { UrgentCallCenter.onUrgentCallLifecycle?.(true, callerTitle); } catch (_) {}
     // Always show the in-app overlay so emulator / non-CallUI devices and active app sessions can answer immediately.
     this.overlayVisible = true;
 
@@ -649,6 +651,7 @@ export class UrgentCallCenter {
   }
 
   private resetCallState(): void {
+    const wasActive = !!this.activeCall;
     this.clearTimers();
     this.stopDictation();
     this.activeCall = undefined;
@@ -664,6 +667,9 @@ export class UrgentCallCenter {
     this.systemCallUiActive = false;
     this.activeReviewId = '';
     this.activeReviewCallId = '';
+    if (wasActive) {
+      try { UrgentCallCenter.onUrgentCallLifecycle?.(false); } catch (_) {}
+    }
   }
 }
 

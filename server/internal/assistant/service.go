@@ -1143,6 +1143,12 @@ func (s *Service) session(ctx context.Context, machine, id string) (proto.Sessio
 
 // devices are the user's machines.
 func (s *Service) devices(ctx context.Context) []Device {
+	if memo := taskViewMemoFrom(ctx); memo != nil {
+		memo.deviceOnce.Do(func() {
+			memo.devices, _, _ = s.devicesAndPhone(ctx)
+		})
+		return memo.devices
+	}
 	devices, _, _ := s.devicesAndPhone(ctx)
 	return devices
 }

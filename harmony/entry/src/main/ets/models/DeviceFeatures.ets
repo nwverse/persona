@@ -235,6 +235,7 @@ interface RunningCall {
 /** Native phone tools and the lifecycle boundary for an optional foreground voice call. */
 @ObservedV2
 export class DeviceFeatures {
+  static onVoiceLifecycle: ((active: boolean) => void) | undefined = undefined;
   @Trace status: string = 'offline';
   @Trace toolCount: number = 0;
   @Trace voiceStatus: string = 'voice_unavailable';
@@ -307,6 +308,7 @@ export class DeviceFeatures {
   private voiceTools: Map<string, string> = new Map();
   private voiceStarting: boolean = false;
   private voiceStartVisit: number = 0;
+  private backgroundVoiceKept: boolean = false;
   private voiceCallProtocol: number = 0;
   private alarmAccess:boolean=false;
   private registeredTransport: HubTransport | undefined;
@@ -453,13 +455,33 @@ export class DeviceFeatures {
   }
 
   async foreground(): Promise<void> {
-    this.foregrounded = true; this.refreshPermissions(); await this.sync(); await this.refreshVoice();
+    this.foregrounded = true; this.backgroundVoiceKept = false; this.refreshPermissions(); await this.sync(); await this.refreshVoice();
   }
 
-  async background(): Promise<void> {
-    this.foregrounded = false; this.cancelAll('background'); await this.stopVoice('voice_ready', true);
+  async background(keepVoiceAlive: boolean = false): Promise<void> {
+    this.foregrounded = false;
+    const preserveVoice = keepVoiceAlive && this.voiceActive;
+    this.cancelAll('background', preserveVoice);
+    if (preserveVoice) {
+      this.backgroundVoiceKept = true;
+      return;
+    }
+    this.backgroundVoiceKept = false;
+    await this.stopVoice('voice_ready', true);
     if (this.foregrounded) return;
     this.refreshPermissions(); await this.sync();
+  }
+
+  /** Stops a voice call that was intentionally kept alive in background when OS cancels the VOIP task. */
+  async stopBackgroundVoiceIfCancelled(): Promise<void> {
+    if (!this.foregrounded && (this.backgroundVoiceKept || this.voiceActive)) {
+      this.backgroundVoiceKept = false;
+      await this.stopVoice('voice_ready', true);
+      if (!this.foregrounded) {
+        this.refreshPermissions();
+        await this.sync().catch(() => {});
+      }
+    }
   }
 
   hide(): void {
@@ -643,6 +665,7 @@ export class DeviceFeatures {
     this.voiceNoticeCode = '';
     this.voiceStatus = 'voice_connecting';
     this.voiceSessionHooks?.onStart(context, this.voiceBoundTitle, false);
+    try { DeviceFeatures.onVoiceLifecycle?.(true); } catch (_) {}
     await this.openVoiceConnection(generation, identity, target, false);
     } finally { if (startVisit === this.voiceStartVisit) this.voiceStarting = false; }
   }
@@ -778,7 +801,7 @@ export class DeviceFeatures {
   private voiceCallCurrent(generation: number, identity: string): boolean {
     const model = this.model;
     if (generation !== this.voiceCallGeneration || !this.voiceActive || !model || model !== this.voiceOwnerModel ||
-      model.scope() !== this.scopeKey || identity !== this.voiceIdentity || !this.foregrounded) {
+      model.scope() !== this.scopeKey || identity !== this.voiceIdentity || !(this.foregrounded || this.backgroundVoiceKept)) {
       return false;
     }
     const boundKey = this.voiceEverReady ? this.voiceBoundTargetKey : model.target();
@@ -939,10 +962,15 @@ export class DeviceFeatures {
     this.voiceAudioStarting = false;
     this.voiceAudioStarted = false;
     this.voiceAskingId = '';
+    const wasVoiceActive = this.voiceActive;
     const stream = this.voiceTransport;
     this.voiceTransport = undefined;
     this.voiceActive = false;
+    this.backgroundVoiceKept = false;
     this.voiceMuted = false;
+    if (wasVoiceActive) {
+      try { DeviceFeatures.onVoiceLifecycle?.(false); } catch (_) {}
+    }
     if (this.voiceExtensionId) this.voiceStatus = status;
     else this.voiceStatus = 'voice_unavailable';
     this.voiceAudio.setLevelListener(undefined);
@@ -1580,11 +1608,11 @@ export class DeviceFeatures {
     }
   }
 
-  private cancelAll(_reason: string): void {
+  private cancelAll(_reason: string, preserveVoice: boolean = false): void {
     this.callState.forEach((call: RunningCall) => {
       call.cancelled = true; call.confirmCancel?.(); call.cancel?.();
     });
-    this.stopVoice('voice_ready');
+    if (!preserveVoice) this.stopVoice('voice_ready');
   }
 }
 

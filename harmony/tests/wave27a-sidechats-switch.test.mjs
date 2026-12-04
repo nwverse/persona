@@ -184,6 +184,7 @@ const sideChat = await import('../entry/src/main/ets/core/SideChat.ts');
 const sideFold = await import('../entry/src/main/ets/core/SideFold.ts');
 const modelSwitchLogic = await import('../entry/src/main/ets/core/AssistantModelSwitchLogic.ts');
 const engineSwitch = await import('../entry/src/main/ets/core/EngineSwitch.ts');
+const { legacyProduct, legacyContextTag } = await import('../entry/src/main/ets/core/WireCompatibility.ts');
 const { ResourceRow, SessionLauncher, Wire } = await import('../entry/src/main/ets/models/Wire.ets');
 const { DemoRepository } = await import('../entry/src/main/ets/models/DemoRepository.ets');
 const { messageDisplay } = await import('../entry/src/main/ets/models/Compatibility.ets');
@@ -1004,11 +1005,11 @@ test('Review regressions (Blocking #1-#6 & Hygiene #7-#9): logical switch runtim
   const indexSrc = readFileSync(new URL('../entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8');
   assert.ok(indexSrc.includes('this.model.viewFor(resolvedParent)') && indexSrc.includes('if (sameActiveOwner)'), 'openUnreadSideSession must resolve viewFor(parent) and skip duplicate push');
 
-  // #7: No literal jarvis / jarvis-context in Track 27A core files
+  // #7: No legacy wire literals in Track 27A core files
   const switchLogicSrc = readFileSync(new URL('../entry/src/main/ets/core/AssistantModelSwitchLogic.ts', import.meta.url), 'utf8');
   const engineSwitchSrc = readFileSync(new URL('../entry/src/main/ets/core/EngineSwitch.ts', import.meta.url), 'utf8');
-  assert.equal(/['"]jarvis(?:-context)?['"]/.test(switchLogicSrc), false);
-  assert.equal(/jarvis-context/.test(engineSwitchSrc), false);
+  assert.equal(new RegExp(`['"](?:${legacyProduct}|${legacyContextTag})['"]`).test(switchLogicSrc), false);
+  assert.equal(engineSwitchSrc.includes(legacyContextTag), false);
   assert.ok(switchLogicSrc.includes('i18n-ignore'));
 
   // #8: A -> B -> A single-matching-leg splitStretches must NOT leak untimed live-stretch items into leg 0

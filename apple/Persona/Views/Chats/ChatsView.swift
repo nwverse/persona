@@ -381,6 +381,8 @@ struct ChatsView: View {
     private var newSession: Binding<Bool> { hostedNewSession ?? $showNew }
     @Environment(\.shownTree) private var shownTree
     @Environment(\.builtTree) private var builtTree
+    @Environment(\.foldNavigation) private var foldNav
+    @Environment(\.agentConsoleMode) private var agentConsoleMode
     /// This page's tree is not the one the window shows: one built before, on its way out after a fold or an unfold (or a
     /// new look), which lives on a moment (#2836). The chats asked for are the shown tree's page's to open, and what the
     /// app remembers is left alone: this page took the chat the new one opened again, and opened it where no one saw it.
@@ -712,6 +714,9 @@ struct ChatsView: View {
         #if os(iOS)
         // A phone's drawer: the page under it was replaced, the drawer goes (#6332).
         if let unified, widthClass != .regular, root.value != nil { unified.drawer.close() }
+        if !leaving, unified?.part == .whole {
+            foldNav?.recordSidebarAgent(root.value?.base as? SessionKey, tree: builtTree, shown: shownTree)
+        }
         #endif
         // Back at the conversation or a place: no Agent's page in front, the next launch starts at the conversation.
         if path.isEmpty, !agentsRootInFront, !leaving, takesAgents { AppModel.rememberChat(nil); model.chatSwitched = [:] }
@@ -772,11 +777,13 @@ struct ChatsView: View {
         // Still the same chat a turn later: going back runs onAppear before onChange(path) forgets it (#1868).
         // Not over a personal agent's conversation asked for (#4519): that one is what the app came up for.
         if takesAgents, path.isEmpty, model.openChat == nil, model.openPersonalAgent == nil, model.selectedTab == .chats,
+           (!rootsMode || unified?.root == .conversation),
            let v = AppModel.rememberedChat {
             let request = model.agentsNavigationRevision
             DispatchQueue.main.async {
                 if path.isEmpty, model.openChat == nil, model.openPersonalAgent == nil,
-                   model.selectedTab == .chats, model.agentsNavigationRevision == request,
+                   model.selectedTab == .chats, (!rootsMode || unified?.root == .conversation),
+                   model.agentsNavigationRevision == request,
                    AppModel.rememberedChat == v, !leaving {
                     model.openChat = SessionKey(path: v)
                 }
@@ -819,6 +826,11 @@ struct ChatsView: View {
                 .toolbarVisibility(.hidden, for: .navigationBar)
         } else if ownsTop, listWaits {
             AgentsListPending { listBuilt = true }
+        } else if let agentConsoleMode {
+            VStack(spacing: 0) {
+                AgentConsoleModePicker(mode: agentConsoleMode)
+                agentsList(rows: nil).onAppear { listBuilt = true }
+            }
         } else {
             agentsList(rows: nil).onAppear { listBuilt = true }
         }
@@ -4915,7 +4927,7 @@ struct StateCounts: View {
     @Environment(\.compactList) private var compact
 
     /// "3 need you, 12 working, 35 unread, 4 idle" for VoiceOver (and the UI tests).
-    static func spoken(_ group: SpaceGroup) -> String {
+    nonisolated static func spoken(_ group: SpaceGroup) -> String {
         let waiting = group.waitingInBackground
         let idle = group.count(.idle) + group.count(.unknown) - waiting
         return ([AgentState.needsYou, .working, .unread].compactMap { st in group.count(st) > 0 ? String(localized: "\(group.count(st)) \(st.label)") : nil }
