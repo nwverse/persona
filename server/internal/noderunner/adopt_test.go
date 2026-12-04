@@ -38,8 +38,10 @@ func TestAdoptResumesAfterAppliedSequence(t *testing.T) {
 	if err != nil || located.PID != m.PID {
 		t.Fatalf("locate: %+v %v", located, err)
 	}
-	// Output produced while nobody controls the runner lands in its journal.
-	gap := dial(t, m, 2)
+	// Output produced while nobody controls the runner lands in its journal. The gap controller resumes from seq 1,
+	// the last one this test has seen journaled: "two" may still be on its way into the journal, and a cursor past
+	// the journal's last sequence is refused as a replay gap.
+	gap := dial(t, m, 1)
 	send(t, gap, runnerproto.Request{Type: runnerproto.RequestInput, Data: []byte("three\n")})
 	gap.Close()
 	time.Sleep(100 * time.Millisecond) // sleep-ok: bounded wait for detached gap output to flush into the journal before Adopt
