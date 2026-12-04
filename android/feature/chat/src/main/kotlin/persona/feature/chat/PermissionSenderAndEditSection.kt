@@ -19,7 +19,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -36,6 +35,7 @@ import persona.core.designsystem.JTextField
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.Tokens
 import persona.core.designsystem.icons.PersonaIcons
+import persona.core.designsystem.stableAlpha
 import persona.core.domain.answer.AnswerDraft
 import persona.core.domain.answer.OutboundSenderRules
 import persona.core.domain.answer.OutboundSenderState
@@ -164,7 +164,7 @@ private fun PermissionSenderOptionRow(
             .clip(shape)
             .background(bgColor)
             .border(Tokens.Size.hairline, borderColor, shape)
-            .alpha(if (option.disabled) 0.6f else 1f)
+            .stableAlpha(if (option.disabled) 0.6f else 1f)
             .semantics { this.selected = selected }
             .selectable(selected = selected, enabled = enabled, role = Role.RadioButton, onClick = onSelect)
             .padding(horizontal = Tokens.Space.m, vertical = Tokens.Space.s)
