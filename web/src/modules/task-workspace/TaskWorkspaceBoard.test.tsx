@@ -3056,4 +3056,308 @@ describe("TaskWorkspaceDetailContext", () => {
       movedMidCard.querySelector('[data-testid="tw-kanban-subtask-row"][data-task-id="arch_g1"]'),
     ).not.toBeNull();
   });
+
+  it("provides umbrella header bar quick menu for View details and full-subtree cross-direction move with rollback (P4-19b)", async () => {
+    localStorage.clear();
+    const reorganizeCalls: Array<{ ids: string[]; direction_id?: string; include_children?: boolean }> = [];
+    let failNextReorganize = false;
+    let failBoardRefresh = false;
+
+    const UMBRELLA_TASKS: TaskSummary[] = [
+      {
+        id: taskID("umb_arch"),
+        manager: taskManagerID("team-mgr"),
+        title: "Tasks Architecture Long-Term Evolution" as never,
+        phase: "working",
+        updated_at: "2026-12-04T09:00:00Z",
+      },
+      {
+        id: taskID("arch_c1"),
+        manager: taskManagerID("team-mgr"),
+        title: "P4-19b Flatten umbrella shell" as never,
+        phase: "needs_you",
+        updated_at: "2026-12-04T09:40:00Z",
+      },
+      {
+        id: taskID("arch_c2"),
+        manager: taskManagerID("team-mgr"),
+        title: "P4-18c Decisions polish" as never,
+        phase: "working",
+        updated_at: "2026-12-04T09:20:00Z",
+      },
+      {
+        id: taskID("arch_g1"),
+        manager: taskManagerID("team-mgr"),
+        title: "Verify receipt scroll" as never,
+        phase: "working",
+        updated_at: "2026-12-04T09:15:00Z",
+      },
+    ];
+
+    const UMBRELLA_BOARD = {
+      status_groups: [
+        {
+          key: "needs_you",
+          total_count: 1,
+          visible_count: 1,
+          entries: [
+            {
+              todo_id: "arch_c1",
+              part_of: "umb_arch",
+              parent_title: "Tasks Architecture Long-Term Evolution",
+            },
+          ],
+        },
+        {
+          key: "in_progress",
+          total_count: 3,
+          visible_count: 3,
+          entries: [
+            {
+              todo_id: "umb_arch",
+              child_summary: { total: 86, open: 3, needs_you: 1, working: 2, done: 78 },
+            },
+            {
+              todo_id: "arch_c2",
+              part_of: "umb_arch",
+              parent_title: "Tasks Architecture Long-Term Evolution",
+              child_summary: { total: 2, open: 1, needs_you: 0, working: 1, done: 1 },
+            },
+            {
+              todo_id: "arch_g1",
+              part_of: "arch_c2",
+              parent_title: "P4-18c Decisions polish",
+            },
+          ],
+        },
+      ],
+      direction_groups: [
+        {
+          direction_id: "dir_arch",
+          label: "Tasks Architecture",
+          counts: { needs_you: 1, in_progress: 3, pending_review: 0, waiting: 0, done: 78, total: 82 },
+          todo_ids: ["umb_arch", "arch_c1", "arch_c2", "arch_g1"],
+        },
+        {
+          direction_id: "dir_staging",
+          label: "Staging",
+          counts: { needs_you: 0, in_progress: 0, pending_review: 0, waiting: 0, done: 0, total: 0 },
+          todo_ids: [],
+        },
+      ],
+      project_groups: [],
+      pending_decisions: [],
+      sidebar_tree: [],
+      counts: {
+        needs_you: 1,
+        can_wait: 0,
+        in_progress: 3,
+        pending_review: 0,
+        waiting: 0,
+        todo: 0,
+        someday: 0,
+        done: 78,
+        cancelled: 0,
+        open_total: 4,
+      },
+    };
+
+    let boardRequests = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string, init?: RequestInit) => {
+        const url = new URL(input, "http://hub.example.com");
+        const method = init?.method ?? "GET";
+        if (url.pathname === "/api/v1/modules/task-workspace/board") {
+          boardRequests += 1;
+          if (failBoardRefresh && boardRequests > 1) {
+            return Promise.resolve(
+              new Response(JSON.stringify({ error: "temporary unavailable" }), {
+                status: 503,
+                headers: { "Content-Type": "application/json" },
+              }),
+            );
+          }
+          return json(UMBRELLA_BOARD);
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/directions") {
+          return json({
+            directions: [
+              { id: "dir_arch", name: "Tasks Architecture" },
+              { id: "dir_staging", name: "Staging" },
+            ],
+          });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/repositories") return json({ repositories: [] });
+        if (url.pathname === "/api/v1/modules/task-workspace/write-conflicts") return json({ conflicts: [] });
+        if (url.pathname === "/api/v1/modules/task-workspace/reorganize" && method === "POST") {
+          const body = JSON.parse(String(init?.body ?? "{}")) as {
+            ids: string[];
+            direction_id?: string;
+            include_children?: boolean;
+          };
+          reorganizeCalls.push(body);
+          if (failNextReorganize) {
+            failNextReorganize = false;
+            return Promise.resolve(
+              new Response(JSON.stringify({ error: "reorganize failed" }), {
+                status: 500,
+                headers: { "Content-Type": "application/json" },
+              }),
+            );
+          }
+          const targetDir = body.direction_id ?? "";
+          return json({
+            updated: ["umb_arch", "arch_c1", "arch_c2", "arch_g1"].map((id) => ({
+              id,
+              title: id,
+              part_of: "",
+              direction_id: targetDir,
+            })),
+          });
+        }
+        if (url.pathname === "/api/v1/tasks/umb_arch") {
+          return json({
+            task: {
+              id: "umb_arch",
+              manager: "team-mgr",
+              title: "Tasks Architecture Long-Term Evolution",
+              notes: "",
+              phase: "working",
+              created_at: "2026-11-01T08:00:00Z",
+              updated_at: "2026-12-04T09:00:00Z",
+              done_at: null,
+              quiet: false,
+              agents: [],
+            },
+            criteria: [],
+            rounds: [],
+            decisions: [],
+            links: [],
+          });
+        }
+        if (url.pathname === "/api/v1/tasks/umb_arch/timeline") {
+          return json({ id: "umb_arch", manager: "team-mgr", events: [] });
+        }
+        if (url.pathname.startsWith("/api/v1/modules/task-workspace/hierarchy/")) {
+          return json({ task_id: "umb_arch", part_of: "", children: [], child_items: [] });
+        }
+        return json({});
+      }),
+    );
+
+    const renderBoard = (canWrite: boolean) => {
+      act(() =>
+        root.render(
+          <TaskWorkspaceBoard
+            manager="team-mgr"
+            detailManager="team-mgr"
+            tasks={UMBRELLA_TASKS}
+            canWrite={canWrite}
+            narrow={false}
+            refreshTick={0}
+            onSelectTask={vi.fn()}
+            onSwitchToBasic={vi.fn()}
+            onRefresh={vi.fn()}
+            detailPane={<div data-testid="detail-slot" />}
+          />,
+        ),
+      );
+    };
+
+    renderBoard(true);
+    await flush();
+
+    // Open Direction Kanban (default "auto" mode lifts umb_arch into header bar)
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-overview-mode-board"]')!.click());
+    await flush();
+
+    const menuBtn = host.querySelector<HTMLButtonElement>('[data-testid="tw-kanban-umbrella-menu-btn-umb_arch"]')!;
+    expect(menuBtn).not.toBeNull();
+    expect(menuBtn.getAttribute("draggable")).toBe("false");
+
+    // 1. Clicking the umbrella ⋯ button opens the quick menu without opening the drawer
+    act(() => menuBtn.click());
+    await flush();
+    expect(host.querySelector('[data-testid="tw-kanban-drawer"]')).toBeNull();
+
+    const viewDetailsItem = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes(t("task-workspace.kanban_view_details")),
+    )!;
+    expect(viewDetailsItem).toBeDefined();
+
+    const radioItems = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')];
+    expect(radioItems.map((el) => el.textContent?.trim())).toEqual([
+      t("task-workspace.uncategorized_direction"),
+      "Tasks Architecture",
+      "Staging",
+    ]);
+    const currentDirRadio = radioItems.find((el) => el.textContent?.includes("Tasks Architecture"))!;
+    expect(currentDirRadio.getAttribute("aria-checked")).toBe("true");
+    expect(currentDirRadio.disabled).toBe(true);
+
+    // 2. Selecting "View details" from the umbrella menu opens the Quick-Peek Drawer to umb_arch
+    act(() => viewDetailsItem.click());
+    await flush();
+    expect(host.querySelector('[data-testid="tw-kanban-drawer"]')?.getAttribute("data-task-id")).toBe("umb_arch");
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-kanban-drawer-close"]')!.click());
+    await flush();
+
+    // 3. Selecting "Staging" moves the lifted umbrella AND its entire subtree (include_children: true)
+    //    optimistically even if the post-move board refresh fails (503).
+    failBoardRefresh = true;
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-kanban-umbrella-menu-btn-umb_arch"]')!.click());
+    await flush();
+    const stagingRadio = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')].find((el) =>
+      el.textContent?.includes("Staging"),
+    )!;
+    act(() => stagingRadio.click());
+    await flush();
+
+    expect(reorganizeCalls[0]).toEqual({ ids: ["umb_arch"], direction_id: "dir_staging", include_children: true });
+    let visibleCols = [...host.querySelectorAll<HTMLElement>('[data-testid="tw-kanban-column"]')];
+    expect(visibleCols.map((c) => c.getAttribute("data-direction-id"))).toEqual(["dir_staging"]);
+    const stagingCol = visibleCols[0]!;
+    expect(stagingCol.getAttribute("data-flattened")).toBe("true");
+    expect(stagingCol.querySelector('[data-testid="tw-kanban-col-active-count"]')?.textContent).toBe("4");
+    expect(stagingCol.querySelector('[data-testid="tw-kanban-umbrella-bar"]')?.getAttribute("data-task-id")).toBe(
+      "umb_arch",
+    );
+    expect(
+      [...stagingCol.querySelectorAll<HTMLElement>('[data-testid="tw-kanban-card"]')].map((c) =>
+        c.getAttribute("data-task-id"),
+      ),
+    ).toEqual(["arch_c1", "arch_c2"]);
+    expect(
+      stagingCol.querySelector('[data-testid="tw-kanban-subtask-row"][data-task-id="arch_g1"]'),
+    ).not.toBeNull();
+
+    // 4. A failing umbrella move back to "Tasks Architecture" rolls back all 4 subtree tasks cleanly to "Staging"
+    failNextReorganize = true;
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-kanban-umbrella-menu-btn-umb_arch"]')!.click());
+    await flush();
+    const archRadio = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')].find((el) =>
+      el.textContent?.includes("Tasks Architecture"),
+    )!;
+    expect(archRadio.disabled).toBe(false);
+    act(() => archRadio.click());
+    await flush();
+
+    expect(reorganizeCalls[1]).toEqual({ ids: ["umb_arch"], direction_id: "dir_arch", include_children: true });
+    visibleCols = [...host.querySelectorAll<HTMLElement>('[data-testid="tw-kanban-column"]')];
+    expect(visibleCols.map((c) => c.getAttribute("data-direction-id"))).toEqual(["dir_staging"]);
+    expect(visibleCols[0]!.querySelector('[data-testid="tw-kanban-col-active-count"]')?.textContent).toBe("4");
+
+    // 5. In read-only mode (canWrite=false), the umbrella quick menu still offers View details and omits Move options
+    renderBoard(false);
+    await flush();
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-kanban-umbrella-menu-btn-umb_arch"]')!.click());
+    await flush();
+    expect(
+      [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].some((el) =>
+        el.textContent?.includes(t("task-workspace.kanban_view_details")),
+      ),
+    ).toBe(true);
+    expect(document.querySelectorAll('[role="menuitemradio"]').length).toBe(0);
+  });
 });
