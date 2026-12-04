@@ -11,7 +11,10 @@ import (
 )
 
 func TestSessionHostFeatureAndNodeInfoHandoverWire(t *testing.T) {
-	if FeatureSessionHost != nodeproto.SessionHost || FeatureSessionHost != "session_host_v1" {
+	if FeatureSessionHost != nodeproto.SessionHost {
+		t.Fatalf("FeatureSessionHost = %q, want %q", FeatureSessionHost, nodeproto.SessionHost)
+	}
+	if FeatureSessionHost != "session_host_v1" {
 		t.Fatalf("FeatureSessionHost = %q, want session_host_v1", FeatureSessionHost)
 	}
 	if !slices.Contains(Features, FeatureSessionHost) {
