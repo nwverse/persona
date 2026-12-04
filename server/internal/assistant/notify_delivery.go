@@ -32,10 +32,12 @@ func notifyMissed(res NotifyResult) string {
 	switch {
 	case res.Queued:
 		return missedHubAway
-	case res.Devices == nil || *res.Devices > 0:
+	case res.Devices != nil && *res.Devices > 0:
 		return ""
 	case res.Reason == notifyReasonMuted || res.Reason == notifyReasonNotifyCooldown:
 		return res.Reason
+	case res.Devices == nil:
+		return ""
 	case res.Held:
 		return missedHeld
 	case res.Kept > 0:

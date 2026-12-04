@@ -29,6 +29,8 @@ func TestNotifyUserSaysWhereTheNoticeWent(t *testing.T) {
 		{"held by a hub that does not report devices", NotifyResult{OK: true, Held: true, Reason: "ln_p1_held"}, "assistant-notify.ln_held_notice", nil, ""},
 		{"muted is not grading held", NotifyResult{OK: true, Reason: notifyReasonMuted, Devices: devices(0)}, "assistant-notify.muted_notice", nil, notifyReasonMuted},
 		{"keyless cooldown is not grading held", NotifyResult{OK: true, Reason: notifyReasonNotifyCooldown, Devices: devices(0)}, "assistant-notify.cooldown_notice", nil, notifyReasonNotifyCooldown},
+		{"muted without device count is still missed", NotifyResult{OK: true, Reason: notifyReasonMuted}, "assistant-notify.muted_notice", nil, notifyReasonMuted},
+		{"cooldown without device count is still missed", NotifyResult{OK: true, Reason: notifyReasonNotifyCooldown}, "assistant-notify.cooldown_notice", nil, notifyReasonNotifyCooldown},
 		{"legacy muted flag still gets mute copy", NotifyResult{OK: true, Held: true, Reason: notifyReasonMuted, Devices: devices(0)}, "assistant-notify.muted_notice", nil, notifyReasonMuted},
 		{"legacy cooldown flag still gets cooldown copy", NotifyResult{OK: true, Held: true, Reason: notifyReasonNotifyCooldown, Devices: devices(0)}, "assistant-notify.cooldown_notice", nil, notifyReasonNotifyCooldown},
 	}
