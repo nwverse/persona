@@ -361,6 +361,7 @@ function EndedMeeting({ rec }: { rec: Recording }) {
   return (
     <section data-testid="meeting-ended" className="flex flex-col gap-3 rounded-card bg-surface p-4 shadow-card">
       <div className="text-card-title font-semibold text-ink">{rec.title || t("recording.meet_meeting_now")}</div>
+      {rec.endedElsewhere && <p className="text-meta text-ink-2">{t("recording.meet_ended_elsewhere")}</p>}
       <ol className="flex flex-col gap-2 text-meta">
         <li className={cx("flex items-center gap-2", done ? "text-green" : "text-orange")}>
           <Icon name={done ? "check" : "clock"} size={14} stroke={2.2} />
