@@ -3,13 +3,14 @@
 // tree, lib/direction-tree.ts, the counts come from too), each task in its state word and opening its to-do, each task
 // folding open to its agents, each agent to its own. Folded (the default, kept per leader on this device) the row is
 // #4610's own. A leader the tree does not list (an older hub, a leader made a moment ago) keeps the plain row.
-import { lazy, memo, Suspense, useMemo } from "react";
+import { lazy, memo, Suspense, useMemo, useSyncExternalStore } from "react";
 import { t } from "../i18n";
 import { availableConversation } from "../lib/conversation-deleted";
 import { isAside } from "../lib/conversation-origins";
 import { useDirectionSessionsOn } from "../lib/direction-sessions";
 import { useDirectionTree, type Direction, type DirectionTree, type ExternalDirection } from "../lib/direction-tree";
 import { directionTaskNode } from "../lib/direction-agent-tree";
+import { sidebarMainTasks, subscribeSidebarMainTasks } from "../lib/labs";
 import { sameManager } from "../lib/manager-choice";
 import { useAgentSessions } from "../lib/sessions";
 import type { Session } from "../lib/types";
@@ -139,6 +140,22 @@ function SidebarDirectionRowInner({ id, row, directionTree, agentSessions, ...p 
   return <DirectionTasks key={id} id={id} row={row} node={node} agentSessions={agentSessions} {...p} />;
 }
 
+type MainChatTasksProps = Pick<Props, "row" | "reg" | "hover" | "go" | "onNavigate">;
+
+/** The wide sidebar's main chat can fold open its secretary tasks in Labs (#22401). */
+export function SidebarMainChatTasks({ id, ...p }: MainChatTasksProps & { id?: string }) {
+  const enabled = useSyncExternalStore(subscribeSidebarMainTasks, sidebarMainTasks, sidebarMainTasks);
+  if (!enabled || !id) return <>{p.row}</>;
+  return <MainChatDirectionTasks id={id} {...p} />;
+}
+
+function MainChatDirectionTasks({ id, ...p }: MainChatTasksProps & { id: string }) {
+  const tree = useDirectionTree();
+  const node = tree?.directions.find((d) => d.secretary && d.id === id);
+  if (!node?.tasks?.length) return <>{p.row}</>;
+  return <DirectionTasks key={node.id} id={node.id} name={t("sidebar.main_chat")} node={node} {...p} />;
+}
+
 export type SidebarDirectionsSectionProps = {
   directions: readonly SidebarDirectionEntry[];
   label?: string;
@@ -211,7 +228,8 @@ const DirectionTasksView = memo(function DirectionTasksView({ id, name, row, nod
   // only the saved fold (or folded): an open agent under it does not unfold it. Its rows are copies of the Agents list's,
   // which owns the open row (highlight, scroll to it): these register under their own keys and are never the open one
   const [folded, toggle] = useFolded(`direction:${id}`, true);
-  const canFile = useDirectionSessionsOn(features);
+  const sessionsEnabled = useDirectionSessionsOn(features);
+  const canFile = !node.secretary && sessionsEnabled;
   const todos = useMemo(() => {
     const sessions = new Map(agentSessions.map((s) => [`${s.machine_id}/${s.session_id}`, s]));
     const placed = new Set<string>();
