@@ -524,8 +524,9 @@ func (b *inboxBook) correlateReleases(changed []*InboxItem, now time.Time) []*In
 				return 1
 			}
 			if b.batch != nil {
-				_, aNew := b.batch.items[a.ID]
-				_, cNew := b.batch.items[c.ID]
+				aWrite, cWrite := b.batch.writes[a.ID], b.batch.writes[c.ID]
+				aNew := aWrite != nil && aWrite.prev == nil
+				cNew := cWrite != nil && cWrite.prev == nil
 				if aNew != cNew {
 					if !aNew {
 						return -1

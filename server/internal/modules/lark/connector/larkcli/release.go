@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/cliwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	adapter "github.com/nwverse/persona/server/internal/modules/lark/larkcli"
 )
 
@@ -29,7 +30,7 @@ func releaseRulePathRE(r ReleaseCardRule) (*regexp.Regexp, error) {
 	return regexp.Compile("^" + pattern + "$")
 }
 
-var releaseLinks = regexp.MustCompile(`https://[^\s<>\[\]()"']+`)
+var releaseLinks = lazyre.New(`https://[^\s<>\[\]()"']+`)
 
 func releaseFromMessage(m adapter.Message, rules []ReleaseCardRule) *connectorwire.ReleaseEntity {
 	if m.Deleted || m.ChatType != "p2p" || m.MsgType != "interactive" || (!senderIsBot(m.Sender) || m.Sender.SenderType != "app") {
