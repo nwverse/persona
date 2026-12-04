@@ -5671,8 +5671,9 @@ unreviewed, including when the package was added with the development command.
 An enrolled owner device can query `GET /api/v1/extensions/{id}/-/web-bundles/{page}` on the manager that owns the
 installation. The response includes a plain-text report, the verified publisher or `unsigned`, the file manifest,
 the upgrade diff, and the static scan findings. `POST` to `/review`, `/authorize`, or `/revoke` below that page with
-its `page_revision` and `digest`. The Hub gives the selected manager a one-use proof for that exact request. It locks
-the device enrollment and the page while applying the decision. A review returns the job ID as soon as it is accepted.
+the opaque string `page_revision` and `digest` from the status. Each operation returns the current status, including
+`review_job_id` while a review runs. The Hub gives the selected manager a one-use proof for that exact request and
+locks the device enrollment and page while applying the decision.
 Duplicate authorization returns the active grant. Revocation invalidates the grant and advances the revision so a
 delayed authorization click needs a fresh owner decision.
 

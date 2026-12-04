@@ -41,6 +41,7 @@ func (h *Manager) webBundleOwner(w http.ResponseWriter, r *http.Request, op extw
 	}
 	var run func(context.Context, extwire.WebBundleReviewRun) extwire.WebBundleReviewResult
 	var out extwire.WebBundleOwnerReply
+	lang := h.requestLang(r)
 	err := h.extensions.reg.WithWebBundleExtension(r.PathValue("id"), func(ext *extension.Extension) error {
 		p.Current = ext.WebBundleReviewSnapshot(h.webBundleManagerID(), r.PathValue("page"))
 		if p.Current != nil && op == extwire.WebBundleReview {
@@ -57,6 +58,15 @@ func (h *Manager) webBundleOwner(w http.ResponseWriter, r *http.Request, op extw
 		}
 		var err error
 		out, err = buswire.Call(r.Context(), h.opts.Hub, extwire.WebBundleOwnerMethod, p)
+		if err == nil && p.Current != nil {
+			out.Status.ExtensionName = ext.L10n.Name(lang, ext.Full.Name)
+			for _, item := range ext.Full.WebBundleItems() {
+				if item.ID == r.PathValue("page") {
+					out.Status.PageTitle = ext.L10n.UITitle(lang, item.ID, item.Title)
+					break
+				}
+			}
+		}
 		return err
 	})
 	if err != nil {
@@ -69,7 +79,7 @@ func (h *Manager) webBundleOwner(w http.ResponseWriter, r *http.Request, op extw
 	if out.Run != nil && run != nil {
 		go h.runWebBundleReview(*out.Run, run)
 	}
-	out.Status.RiskReport = webBundleRiskReport(out.Status, h.requestLang(r))
+	out.Status.RiskReport = webBundleRiskReport(out.Status, lang)
 	if op == extwire.WebBundleReview && out.Status.ReviewJobID != "" {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusAccepted)

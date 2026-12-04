@@ -53,6 +53,8 @@
   backend binding are unchanged.
 - A full credential may belong to a Hub token or an unenrolled device. Verify live owner enrollment at the Hub and
   carry a one-use proof bound to the exact page decision across the manager relay.
+- Send the Hub status's opaque revision and digest with every decision. The receipt stays bound to its page
+  activation when owner revocation advances the revision. A client can still show the verified report after revoke.
 
 ## Settings recovery and connector identity
 

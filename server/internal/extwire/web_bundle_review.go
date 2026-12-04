@@ -158,6 +158,10 @@ type WebBundleGrant struct {
 type WebBundleStatus struct {
 	Identity PageSnapshotIdentity `json:"identity"`
 	WebBundleIntent
+	ActivationID          WebBundleActivationID `json:"activation_id"`
+	Entry                 string                `json:"entry"`
+	ExtensionName         string                `json:"extension_name,omitempty"`
+	PageTitle             string                `json:"page_title,omitempty"`
 	Tier                  WebBundleTier         `json:"tier"`
 	State                 WebBundleAvailability `json:"state"`
 	Publisher             string                `json:"publisher"`

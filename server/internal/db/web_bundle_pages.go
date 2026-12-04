@@ -131,6 +131,7 @@ func (p webBundlePage) status(ctx context.Context, tx pgx.Tx) (extwire.WebBundle
 	s := p.snapshot
 	out := extwire.WebBundleStatus{
 		Identity: s.Identity, WebBundleIntent: extwire.WebBundleIntent{PageRevision: p.PageRevision, Digest: s.Digest},
+		ActivationID: p.ActivationID, Entry: s.Entry,
 		Tier: s.Tier, Publisher: extwire.PlainWebBundleText(s.Publisher), Files: s.Files, UpgradeDiff: s.UpgradeDiff,
 		StaticScanSummary: s.StaticScanSummary, ActionContract: s.ActionContract, BackendArtifactDigest: s.BackendArtifactDigest,
 		UpgradeActions: s.UpgradeActions,

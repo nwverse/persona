@@ -199,6 +199,7 @@ func TestWebBundleOwnerAPIRequiresAuthenticDeviceAndReview(t *testing.T) {
 	code, body := request(http.MethodGet, "", ownerToken, assistantwire.AssistantID, nil)
 	var initial extwire.WebBundleStatus
 	if code != http.StatusOK || json.Unmarshal([]byte(body), &initial) != nil || initial.State != extwire.WebBundleUnreviewed ||
+		initial.ActivationID == "" || initial.Entry != "index.html" || initial.ExtensionName != "Fixture extension" || initial.PageTitle != "Example page" ||
 		initial.Publisher != "unsigned" || len(initial.Files) != 1 || len(initial.UpgradeDiff) != 1 ||
 		!strings.Contains(body, "script_element") || strings.Contains(body, `"contents"`) {
 		t.Fatalf("page status: %d %s", code, body)
