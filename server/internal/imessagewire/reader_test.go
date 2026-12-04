@@ -2,6 +2,12 @@ package imessagewire
 
 import (
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -28,9 +34,6 @@ func TestValidChat(t *testing.T) {
 	}
 }
 
-// fixedUTC is the same instant in every golden: the shapes carry time.Time and the wire format is RFC 3339 UTC.
-var fixedUTC = time.Date(2026, 10, 30, 8, 0, 0, 0, time.UTC)
-
 func mustMarshal(t *testing.T, v any) string {
 	t.Helper()
 	raw, err := json.Marshal(v)
@@ -41,6 +44,9 @@ func mustMarshal(t *testing.T, v any) string {
 }
 
 func TestReaderJSONGolden(t *testing.T) {
+	// fixedUTC is the same instant in every golden: the shapes carry time.Time and the wire format is RFC 3339 UTC.
+	// It stays local to this test: the reader contract adds no package-level variable (slice acceptance).
+	fixedUTC := time.Date(2026, 10, 30, 8, 0, 0, 0, time.UTC)
 	chatsPage := ChatsPage{
 		Chats: []Chat{{
 			ID:       "imessage-0123456789ab",
@@ -201,6 +207,40 @@ func TestZeroValuesOmitOmitempty(t *testing.T) {
 	for _, tc := range cases {
 		if got := mustMarshal(t, tc.v); got != tc.want {
 			t.Errorf("%s zero JSON:\n got %s\nwant %s", tc.name, got, tc.want)
+		}
+	}
+}
+
+// TestReaderContractAddsNoPackageLevelState holds the slice acceptance for the reader contract's own files: they add
+// no package-level variable (mutable package state) and no regexp/lazyre. The fixed golden instant is local to
+// TestReaderJSONGolden, and ValidChat checks its hex alphabet with a strings loop. Package-level constants and types
+// are the contract's intended shape; the pre-existing error sentinels in imessagewire.go predate this slice and are
+// not scanned here.
+func TestReaderContractAddsNoPackageLevelState(t *testing.T) {
+	_, thisFile, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("runtime.Caller(0) did not resolve this test file")
+	}
+	dir := filepath.Dir(thisFile)
+	fset := token.NewFileSet()
+	for _, name := range []string{"reader.go", "reader_test.go"} {
+		file, err := parser.ParseFile(fset, filepath.Join(dir, name), nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", name, err)
+		}
+		for _, imp := range file.Imports {
+			path := strings.Trim(imp.Path.Value, `"`)
+			if path == "regexp" || strings.HasSuffix(path, "/internal/lazyre") {
+				t.Errorf("%s imports %s; the reader contract validates ids with a strings loop, not regexp/lazyre", name, path)
+			}
+		}
+		for _, decl := range file.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || gen.Tok != token.VAR {
+				continue
+			}
+			t.Errorf("%s declares a package-level var at %s; keep reader state local to its test/function or use a const",
+				name, fset.Position(gen.Pos()))
 		}
 	}
 }
