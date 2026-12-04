@@ -80,7 +80,7 @@ func (f *Facts) AddChannel(ch proto.ChannelSupply) {
 	if nf != nil {
 		return
 	}
-	b := launch.NewChannelDeclBuilder(name, toChannelKind(ch.Kind), toModelPolicy(proto.EffectiveModelPolicy(ch.ModelPolicy, ch.Models)))
+	b := launch.NewChannelDeclBuilder(name, toChannelKind(ch.Kind), toModelPolicy(ch.ModelPolicy, ch.Models))
 	if label, lf := outcome.Unpack(launch.ParseLabelText(ch.DisplayName)); lf == nil {
 		b = b.WithDisplayName(label)
 	}
@@ -233,7 +233,8 @@ func ProjectCatalog(facts launch.LaunchFacts, machine string) launch.CatalogView
 	}
 	id, mf := outcome.Unpack(agentref.ParseMachineID(trimmed))
 	if mf != nil {
-		return launch.CatalogView{}
+		var empty launch.CatalogView
+		return empty
 	}
 	return launch.ProjectCatalog(facts, opt.Some(id))
 }
@@ -329,15 +330,14 @@ func toChannelKind(k proto.ChannelKind) launch.ChannelKind {
 	}
 }
 
-func toModelPolicy(p proto.ModelPolicyMode) launch.ModelPolicy {
-	switch p {
-	case proto.ModelPolicyFixed:
-		return launch.ModelPolicyFixed()
-	case proto.ModelPolicyDiscover:
+func toModelPolicy(p *proto.ModelPolicy, models []proto.ChannelModel) launch.ModelPolicy {
+	if p != nil && p.Discover != nil {
 		return launch.ModelPolicyDiscover()
-	default:
-		return launch.ModelPolicyPassthrough()
 	}
+	if proto.EffectiveModelPolicy(p, models) == proto.ModelPolicyFixed {
+		return launch.ModelPolicyFixed()
+	}
+	return launch.ModelPolicyPassthrough()
 }
 
 func toEdgeTier(t proto.EdgeTier) launch.EdgeTier {
@@ -680,7 +680,7 @@ type modelPolicyWord struct{ p proto.ModelPolicyMode }
 
 func (w *modelPolicyWord) VisitModelPolicyFixed()       { w.p = proto.ModelPolicyFixed }
 func (w *modelPolicyWord) VisitModelPolicyPassthrough() { w.p = proto.ModelPolicyPassthrough }
-func (w *modelPolicyWord) VisitModelPolicyDiscover()    { w.p = proto.ModelPolicyDiscover }
+func (w *modelPolicyWord) VisitModelPolicyDiscover()    { w.p = proto.ModelPolicyFixed }
 
 func readModelPolicy(p launch.ModelPolicy) proto.ModelPolicyMode {
 	var w modelPolicyWord
