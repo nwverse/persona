@@ -9,6 +9,7 @@ import { ApiError, api, enc } from "./api";
 import { BASE, stripBase } from "./base";
 import type { ConnectorPrompt } from "./connectors";
 import { safeWebURL } from "./format";
+import { integrationHref } from "./settings-href";
 import { MANAGER_HEADER, managerHeaderFor } from "./manager-choice";
 
 /** What a bot's app may read as the owner (larksyncwire TierDocs / TierFull). */
@@ -274,8 +275,8 @@ export function oauthReturn(search: string): { code: string; state: string; erro
 // Where the return page goes back to, and which manager the authorization began on: kept in this tab's session storage
 // across the trip to the open platform (another tab, or none kept, goes to the Lark settings on the default manager).
 const RETURN_KEY = `persona.larkSyncReturn${BASE ? `:${BASE}` : ""}`;
-/** The Lark settings, on either settings layout (nav.ts redirects the legacy address to the integration page). */
-export const LARK_SETTINGS_PATH = "/settings?tab=connectors&connector=feishu-bot";
+/** The Lark settings on either Settings layout. */
+export const LARK_SETTINGS_PATH = integrationHref({ kind: "builtin", id: "feishu-bot" });
 
 export function rememberReturn(back = stripBase(location.pathname) + location.search, manager = managerHeaderFor(SYNC)) {
   try {
@@ -296,7 +297,8 @@ export function readReturn(): { back: string; manager?: string } {
   }
   try {
     const v = raw ? (JSON.parse(raw) as { back?: unknown; manager?: unknown }) : {};
-    const back = typeof v.back === "string" && v.back.startsWith("/") && !v.back.startsWith("//") ? v.back : LARK_SETTINGS_PATH;
+    const back = typeof v.back === "string" && v.back.startsWith("/") && !v.back.startsWith("//") && !/[\\\t\r\n]/.test(v.back)
+      ? v.back : LARK_SETTINGS_PATH;
     return typeof v.manager === "string" && v.manager ? { back, manager: v.manager } : { back };
   } catch {
     return { back: LARK_SETTINGS_PATH };

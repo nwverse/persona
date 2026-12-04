@@ -82,7 +82,9 @@ import { builtinRows, loadLaunchers, rcFilesOf, rcGroups, syncStateText, type La
 import { TerminalModeRow } from "./settings/TerminalModeSetting";
 import { AgentOpenRow } from "./settings/AgentOpenSetting";
 import { ADVANCED_HUB_TABS, AGENT_KINDS, categoryState, FROM_LIST, INTEGRATIONS_SETTINGS_REGISTRATION, integrationChildState, integrationParent, isAdvancedHubTab, isAssistantGroupTab, isAssistantModuleTab, isCoreTab, isModuleTab, itemIsPage, itemState, navGroups, openedFromSub, redirectLegacySettings, settingsAt, settingsHref, SENT_SUB, stepsToList, tabInfo, TAB_INFO, type AgentTab, type SettingsSection, type Tab } from "./settings/nav";
-import { decodeIntegrationsRoute, integrationHref, integrationManager, integrationScope, isIntegrationDetailRoute, isIntegrationTab, isLegacyIntegrationTab, readIntegrationsAddress, type IntegrationsRoute, type IntegrationView } from "./settings/integrations-route";
+import { integrationManager, integrationScope, isIntegrationDetailRoute, type IntegrationsRoute, type IntegrationView } from "../lib/settings-href";
+import { isLegacyIntegrationTab } from "../lib/deep-links";
+import { decodeIntegrationsRoute, integrationDisplayQuery, isIntegrationTab, legacyIntegrationTarget, readIntegrationsAddress, readIntegrationsLink } from "./settings/integrations/compat/legacy-routes";
 import { useOtherIntegrationsMode } from "./settings/integrations-mode";
 import { useOtherManagerTasksKernel } from "./settings/use-manager-tasks-kernel";
 import { clearLastSettingsPage, lastSettingsHref, readLastSettingsPage, writeLastSettingsPage } from "./settings/last-page";
@@ -217,7 +219,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const restored = restoreHref ? new URL(restoreHref, location.origin) : null;
   const path = restored?.pathname ?? address.path;
   const searchAt = restored?.search ?? address.search;
-  const integrationAddress = useMemo(() => readIntegrationsAddress(searchAt, path), [searchAt, path]);
+  const integrationAddress = useMemo(() => readIntegrationsAddress(searchAt, path, address.hash), [searchAt, path, address.hash]);
   const integration = integrationAddress?.route;
   const namedManager = integration && integrationManager(integration.scope);
   const other = namedManager && namedManager !== targetManager ? namedManager : undefined;
@@ -242,7 +244,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const shown = (k: Tab) => tabIsVisible(k, tab, integrationsV2);
   const modePending = !!integrationAddress && mode === "loading";
   const offered = !unavailable && tabIsVisible(tab, null, mode === true);
-  const legacyTab = integrationAddress?.tab;
+  const legacyTab = integration && integration.view.kind !== "list" ? legacyIntegrationTarget(integration).tab : integrationAddress?.tab;
   const legacyAvailable = !isLegacyIntegrationTab(legacyTab) || tabIsVisible(legacyTab, null, false);
   const replacement = restoreHref ? (at.tab && offered && legacyAvailable ? redirect ?? restoreHref : null) : redirect;
   useLayoutEffect(() => {
@@ -374,10 +376,10 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   useEffect(() => {
     const validRawHash = rawHashAnchor && /^[A-Za-z0-9_-]+$/.test(rawHashAnchor) ? rawHashAnchor : null;
     const targetAnchor = at.section ?? validRawHash;
-    if (!targetAnchor || listed) return;
+    if (!targetAnchor || listed || unavailable) return;
     const section = at.section ? document.getElementById(`settings-${at.section}`) : null;
     if (!section) {
-      setScrollAnchor(targetAnchor);
+      setScrollAnchor(tab === "integrations" && targetAnchor === "lark" ? "lark-display" : targetAnchor);
       return;
     }
     section.scrollIntoView?.({ block: "start" });
@@ -387,7 +389,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     if (scroller.current) observer.observe(scroller.current);
     const timer = setTimeout(() => observer.disconnect(), 500);
     return () => { clearTimeout(timer); observer.disconnect(); };
-  }, [tab, at.section, rawHashAnchor, listed]);
+  }, [tab, at.section, rawHashAnchor, canonical.search, listed, unavailable]);
   const contentId = useId();
   const configurationOwner = useRef<string | null>(new URLSearchParams(location.search).get("manager"));
   const openIntegration = (
@@ -399,7 +401,8 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     const owner = integrationManager(next.scope);
     const nextMode = !owner || owner === targetManager ? integrationsMode : owner === namedManager ? mode : "loading";
     const useUnified = typeof nextMode === "boolean" ? nextMode : tab === "integrations" || !legacyHref;
-    let to = useUnified || !legacyHref ? integrationHref(next, useUnified) : legacyHref;
+    let to = legacyHref && (!useUnified || next.view.kind === "unavailable")
+      ? legacyHref : `/settings?${integrationDisplayQuery(next, useUnified)}`;
     if (anchor) to += `#${anchor}`;
     const state: unknown = history.state;
     if (action !== "root" && to === stripBase(location.pathname) + location.search + location.hash) return;
@@ -417,7 +420,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     configurationOwner.current = new URLSearchParams(location.search).get("manager") ?? configurationOwner.current;
     if (isIntegrationTab(k)) {
       if (k === tab && !id && parent?.view.kind === "list" && parent.scope.kind === "current") return popSettingsItem();
-      return openIntegration(decodeIntegrationsRoute(k, id), id ? "push" : "root", settingsHref(k, id, phone), options?.anchor);
+      return openIntegration(decodeIntegrationsRoute(k, id), id ? "push" : "root", isLegacyIntegrationTab(k) ? settingsHref(k, id, phone) : undefined, options?.anchor);
     }
     const state: unknown = history.state;
     // on one long page the category is the section being read
@@ -501,7 +504,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   // Settings search: filters the sidebar categories, and jumps to a group or a setting's row inside a page (scroll +
   // brief highlight).
   const [query, setQuery] = useState("");
-  const hasWebShells = useWebShells().length > 0;
+  const hasWebShells = useWebShells(!unavailable).length > 0;
   const search = searchSettings(query, integrationsV2, undefined, hasWebShells);
   // Inbox Sources' relationship view (#5741) takes the wide page while it is shown; the list keeps its width.
   const [sourcesGraph, setSourcesGraph] = useState(false);
@@ -571,18 +574,27 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     setScrollAnchor(g.anchor);
   };
   const openSettingsUrl = (url: string, manager?: string) => {
-    const target = settingsTarget(url);
-    if (!target || !(isCoreTab(target.tab) || isModuleTab(target.tab))) return;
     const owner = manager ?? namedManager;
-    if (owner && isIntegrationTab(target.tab)) {
-      const next = decodeIntegrationsRoute(target.tab, target.sub);
-      if (next.scope.kind === "current" && owner !== targetManager) next.scope = integrationScope(owner);
-      if (integration) next.filter = integration.filter;
-      openIntegration(next, "push", undefined, target.anchor);
-    } else {
-      pick(target.tab as Tab, target.sub, undefined, { anchor: target.anchor, manager: owner });
+    const link = readIntegrationsLink(url, owner);
+    if (link) {
+      const { route, path, search, hash } = link;
+      const query = new URLSearchParams(search);
+      const anchor = hash.slice(1) || undefined;
+      if (route.view.kind === "unavailable") {
+        // Keep the action owner in the address so reloads reject the same conflict.
+        const inherited = owner && !query.getAll("manager").includes(owner)
+          ? `${search ? "&" : "?"}manager=${encodeURIComponent(owner)}` : "";
+        return openIntegration(route, "push", path + search + inherited, anchor);
+      }
+      if (route.scope.kind === "current" && owner !== targetManager) route.scope = integrationScope(owner);
+      if (integration && !query.has("filter")) route.filter = integration.filter;
+      return openIntegration(route, "push", undefined, anchor);
     }
-    if (target.anchor) setScrollAnchor(target.anchor);
+    const target = settingsTarget(url);
+    if (target && (isCoreTab(target.tab) || isModuleTab(target.tab))) {
+      pick(target.tab, target.sub, undefined, { anchor: target.anchor, manager: owner });
+      if (target.anchor) setScrollAnchor(target.anchor);
+    }
   };
   const onExtensionPage = view?.kind === "page";
   const integrationsSplit =
@@ -634,7 +646,7 @@ export function Settings({ onToggleSidebar }: { onToggleSidebar: () => void }) {
               {k === "persona" && <AssistantProfile manager={linkedManager} revealAnchor={scrollAnchor} onTriageModel={() => pick("models", "agent.triage", "model-config")} />}
               {k === "avatar" && (
                 <Group title={t("settings.avatar")} footer={t("settings.avatar_footer")} anchor="avatar">
-                  <PersonaPicker onExtensions={() => pick("extensions")} />
+                  <PersonaPicker onExtensions={() => pick("integrations")} />
                 </Group>
               )}
               {k === "notifications" && <NotificationSettings />}

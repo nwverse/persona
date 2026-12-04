@@ -22,7 +22,8 @@ import { FEATURES } from "./FeishuBot";
 import { Extensions } from "./Extensions";
 import { IntegrationDetail, isIntegrationsV2Active, partitionExtensionFields } from "./IntegrationDetail";
 import { Integrations } from "./Integrations";
-import { decodeIntegrationsRoute, integrationHref, readIntegrationsAddress, type IntegrationsRoute } from "./integrations-route";
+import { integrationHref, integrationManager, type IntegrationsRoute } from "../../lib/settings-href";
+import { decodeIntegrationsRoute, readIntegrationsAddress } from "./integrations/compat/legacy-routes";
 
 const hubEvents = vi.hoisted(() => ({
   listeners: new Map<string, Set<(msg: Record<string, unknown>) => void>>(),
@@ -500,7 +501,7 @@ describe("Integrations server detail", () => {
     };
     const render = (route: IntegrationsRoute) => root.render(
       <Integrations route={route} twoCol onBack={() => {}} onOpen={(next) => {
-        history.replaceState(null, "", integrationHref(next));
+        history.replaceState(null, "", integrationHref(next.view, integrationManager(next.scope), next.filter));
         render(next);
       }} />,
     );

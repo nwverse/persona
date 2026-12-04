@@ -10,6 +10,7 @@ import { finishSyncOAuth, forgetReturn, OAUTH_RETURN_PATH, oauthReturn, readRetu
 import { navigate } from "../../lib/router";
 import { Button, IconButton, Spinner } from "../../ui/atoms";
 import { Empty } from "../session/files/parts";
+import { normalizeIntegrationHref } from "./integrations/compat/legacy-routes";
 
 type Outcome = { state: "working" } | { state: "done" } | { state: "declined" } | { state: "missing" } | { state: "failed"; error: string };
 
@@ -23,8 +24,6 @@ export function handOver(state: string, code: string, manager?: string): Promise
   if (!p) {
     p = finishSyncOAuth(state, code, manager);
     handed.set(state, p);
-    // a failure may be tried again from the start (a new authorization), not by reusing this one
-    p.catch(() => handed.delete(state));
   }
   return p;
 }
@@ -55,7 +54,7 @@ export function LarkOAuthReturn({ onToggleSidebar }: { onToggleSidebar: () => vo
   }, [query, back.manager]);
 
   const toSettings = (
-    <Button tone={outcome.state === "done" ? "accent" : "secondary"} icon="gear" onClick={() => navigate(back.back, true)}>
+    <Button tone={outcome.state === "done" ? "accent" : "secondary"} icon="gear" onClick={() => navigate(normalizeIntegrationHref(back.back), true)}>
       {t("settings-larksync.return_back")}
     </Button>
   );

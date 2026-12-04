@@ -4,20 +4,16 @@
 // component boundary so Settings host registry adoption can plug in without duplicating heuristics.
 // Strictly leaves Devices & Pairing and Assistant Managers navigation to #13395 / #17716.
 import { t } from "../../i18n";
-import type { LegacyIntegrationTab } from "../../lib/deep-links";
+import { isLegacyIntegrationTab, type LegacyIntegrationTab } from "../../lib/deep-links";
 import type { IconName } from "../../ui/icons";
+import { integrationHref, isIntegrationDetailRoute, type IntegrationsRoute, type IntegrationView } from "../../lib/settings-href";
 import {
   decodeIntegrationsRoute,
-  integrationHref,
-  integrationQuery,
-  isIntegrationDetailRoute,
+  integrationDisplayQuery,
   isIntegrationTab,
-  isLegacyIntegrationTab,
   legacyIntegrationTarget,
   readIntegrationsAddress,
-  type IntegrationsRoute,
-  type IntegrationView,
-} from "./integrations-route";
+} from "./integrations/compat/legacy-routes";
 
 export const LEGACY_INTEGRATION_TABS: readonly LegacyIntegrationTab[] = [
   "channels",
@@ -61,7 +57,7 @@ export interface IntegrationsSettingsRegistration {
   decodeRoute: typeof decodeIntegrationsRoute;
   resolveLegacyTarget: typeof legacyIntegrationTarget;
   buildHref: typeof integrationHref;
-  buildQuery: typeof integrationQuery;
+  buildQuery: typeof integrationDisplayQuery;
   isDetailView: typeof isIntegrationDetailRoute;
   /** Bidirectional redirect between unified `integrations` and legacy 4 tabs based on Labs mode. */
   redirectAddress: (
@@ -109,8 +105,8 @@ function buildIntegrationSearchGroups(v2: boolean): IntegrationsSearchEntry[] {
   const bot = v2 ? "builtin:feishu-bot" : "feishu-bot";
   return [
     { tab: connectors, group: t("settings-connectors.mail"), anchor: "mail", sub: v2 ? "builtin:mail" : undefined },
-    { tab: connectors, group: t("settings-connectors.lark"), anchor: "lark", sub: v2 ? "builtin:lark" : undefined },
-    { tab: connectors, group: t("settings-larkdisplay.title"), hint: joinWords(t("settings-larkdisplay.anti_recall"), t("settings-larkdisplay.edit_history")), anchor: "lark", sub: v2 ? "builtin:lark" : undefined },
+    { tab: connectors, group: t("settings-connectors.lark"), anchor: v2 ? "lark-display" : "lark", sub: v2 ? "builtin:lark" : undefined },
+    { tab: connectors, group: t("settings-larkdisplay.title"), hint: joinWords(t("settings-larkdisplay.anti_recall"), t("settings-larkdisplay.edit_history")), anchor: v2 ? "lark-display" : "lark", sub: v2 ? "builtin:lark" : undefined },
     { tab: connectors, group: t("settings-feishubot.title"), hint: t("settings-integrations.feishu_bot_description"), anchor: "", sub: bot },
     { tab: connectors, group: t("settings-larksync.title"), hint: joinWords(t("settings-larksync.add"), t("settings-larksync.schedule_label")), anchor: "", sub: bot },
     { tab: connectors, group: t("settings-sent.entry_label"), hint: t("settings-sent.hint"), anchor: "sent", sub: v2 ? "-sent" : undefined },
@@ -157,14 +153,14 @@ export const INTEGRATIONS_SETTINGS_REGISTRATION: IntegrationsSettingsRegistratio
   decodeRoute: decodeIntegrationsRoute,
   resolveLegacyTarget: legacyIntegrationTarget,
   buildHref: integrationHref,
-  buildQuery: integrationQuery,
+  buildQuery: integrationDisplayQuery,
   isDetailView: isIntegrationDetailRoute,
   redirectAddress: (search, hash, path, integrationsV2, address = readIntegrationsAddress(search, path)) => {
     if (!address || address.route.view.kind === "unavailable" || integrationsV2 === "loading") return null;
-    if (integrationsV2 === (address.tab === "integrations")) return null;
+    if (!address.anchoredItem && integrationsV2 === (address.tab === "integrations")) return null;
     const q = new URLSearchParams(search);
     for (const key of INTEGRATION_QUERY_KEYS) q.delete(key);
-    integrationQuery(address.route, integrationsV2).forEach((value, key) => q.set(key, value));
+    integrationDisplayQuery(address.route, integrationsV2).forEach((value, key) => q.set(key, value));
     return `/settings?${q.toString()}${hash}`;
   },
   load: () => import("./Integrations").then((m) => m.Integrations),
