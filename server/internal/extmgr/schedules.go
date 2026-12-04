@@ -58,6 +58,14 @@ type scheduler struct {
 	// now is the clock for arming and pause stamps (time.Now in production; tests inject a fixed clock).
 	now func() time.Time
 
+	// opMu serializes one reconcile's row decision/arm/pause phase with the uninstall/rename delete in
+	// Manager.deleteExtensionSchedules. The registry walk snapshots before this phase, so without the lock
+	// (and the revalidation before each arm) an in-flight reconcile could arm a stale snapshot after the
+	// change hook deleted the rows and resurrect a row the uninstall/rename transition removed (#22929).
+	// It is never held while calling back into the registry change machinery, so the OnChange hook that
+	// takes it cannot deadlock against a reconcile.
+	opMu sync.Mutex
+
 	mu   sync.Mutex
 	jobs map[db.ExtensionScheduleKey]scheduleJob
 }
@@ -206,6 +214,11 @@ func (h *Manager) schedulesChanged() {
 // scheduler's injected store in tests and otherwise the Manager's database store; a store without the table is a
 // no-op. The delete is manager-owned bookkeeping from a registry change, so its context carries the background pool
 // role rather than a request role. A failure is logged with ids only, never the row contents.
+//
+// The delete takes the scheduler's opMu, the same lock reconcile holds across its arm/pause decision phase, so an
+// in-flight reconcile cannot write a stale snapshot after this delete. The registry entry is already gone when the
+// Change hook runs (OnChange fires after the registry lock and the mutation), and reconcile revalidates the live
+// registry before arming, so the two orderings both end with the rows deleted.
 func (h *Manager) deleteExtensionSchedules(ctx context.Context, id string) {
 	s := h.schedules
 	if s == nil {
@@ -215,6 +228,8 @@ func (h *Manager) deleteExtensionSchedules(ctx context.Context, id string) {
 	if ss == nil {
 		return
 	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	if err := ss.DeleteExtensionSchedules(db.Background(ctx), id); err != nil {
 		h.logf("extension schedules: delete rows for extension %q: %v", id, err)
 	}
@@ -284,22 +299,42 @@ func (s *scheduler) reconcile(ctx context.Context) {
 		byKey[row.ExtensionScheduleKey] = row
 	}
 
+	// The arm/pause decision phase is serialized with uninstall/rename deletion on opMu. The job set above
+	// comes from a snapshot taken before the row list, so it can be stale: an uninstall or rename can remove the
+	// id and run its delete in the gap. Each arm therefore revalidates the live registry under the same gates as
+	// the walk; the lock closes the TOCTOU between that recheck and the write because the delete takes opMu too.
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
 	for key, job := range jobs {
 		row, exists := byKey[key]
+		needsArm := false
 		switch {
 		case !exists:
 			// No row: arm with the first occurrence after now.
-			s.arm(ctx, store, key, job, now, loc)
+			needsArm = true
 		case !row.InstalledAt.Equal(job.installedAt):
 			// A reinstall under the same id: Arm resets the run history because installed_at changed.
-			s.arm(ctx, store, key, job, now, loc)
+			needsArm = true
 		case row.Trigger != job.trigger.canonical():
 			// The timing rule changed: re-arm from now; Arm keeps the history (installed_at unchanged).
-			s.arm(ctx, store, key, job, now, loc)
+			needsArm = true
 		case !row.PausedAt.IsZero():
 			// The job was paused and is runnable again: re-arm from now with no catch-up.
-			s.arm(ctx, store, key, job, now, loc)
+			needsArm = true
 		}
+		if !needsArm {
+			continue
+		}
+		if !s.scheduleExtensionRunnable(ctx, key.Extension) {
+			// The registry moved on after the snapshot (uninstall/rename, disable, a new Problem or setup
+			// state). Arming the stale job would recreate rows the delete transition owns; the change hook's
+			// delete or the next reconcile's pause is the authoritative transition.
+			s.h.logf("extension schedules: %s job %q not re-armed: the extension is no longer runnable",
+				key.Extension, key.Contribution)
+			continue
+		}
+		s.arm(ctx, store, key, job, now, loc)
 	}
 
 	for _, row := range rows {
@@ -318,6 +353,29 @@ func (s *scheduler) reconcile(ctx context.Context) {
 	s.mu.Lock()
 	s.jobs = jobs
 	s.mu.Unlock()
+}
+
+// scheduleExtensionRunnable re-checks the live registry for one extension id at the arm decision point. It
+// applies the same runnable gates as reconcile's snapshot walk (enabled, no compatibility/package Problem, a
+// manifest that speaks the process protocol and setup complete) and returns false when the id is gone — the
+// uninstall/rename case where the Change hook has deleted or is about to delete the rows. It reads a stable
+// snapshot under the registry lock, so it is safe against concurrent Record/Manifest mutations.
+func (s *scheduler) scheduleExtensionRunnable(ctx context.Context, extID string) bool {
+	ps := s.h.extensions
+	if ps == nil || ps.reg == nil {
+		return false
+	}
+	p := ps.reg.Snapshot(extID)
+	if p == nil {
+		return false
+	}
+	if !p.Record.Enabled || p.Problem != "" || p.Manifest == nil || !p.Manifest.Runtime.SpeaksRPC() {
+		return false
+	}
+	if missing := ps.reg.Missing(ctx, p); len(missing) > 0 {
+		return false
+	}
+	return true
 }
 
 // arm writes the row for a wanted job with its trigger identity and first due time. The store's Arm is an upsert
