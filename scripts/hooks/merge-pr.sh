@@ -8,7 +8,8 @@
 # (scripts/ci/changed_ratchets.py, #7977): CI runs those on main only on a schedule. A PR that changes Persona Core gets
 # strict Core review instead of a required label (scripts/hooks/core-change-check.py, advisory since #17195), and one that
 # adds a weak type to the contract packages or the hub's handlers is refused, counted on the merge result
-# (scripts/ci/merge_wire_types.py).
+# (scripts/ci/merge_wire_types.py). It refuses a description that links no issue and a title or description that is not
+# English (scripts/hooks/pr_text_check.py, #22564), and a merge that raises any ratchet baseline (changed_ratchets.py).
 set -euo pipefail
 expect_head="${PR_WATCH_EXPECT_HEAD:-}"
 expect_base="${PR_WATCH_EXPECT_BASE:-}"
@@ -64,7 +65,7 @@ trap 'rm -rf "$tmp"' EXIT
 # The snapshot and all later writes run while holding persona-pr-merge.lock.
 # One snapshot, so every field comes from the same moment. The squash message is passed to the merge instead of being
 # left to GitHub, which would take the title and body as they are when it merges, edits after the scan included.
-gh pr view "$pr" --json headRefOid,headRefName,isCrossRepository,baseRefName,title,body,labels > "$tmp/pr.json"
+gh pr view "$pr" --json headRefOid,headRefName,isCrossRepository,baseRefName,title,body,labels,author > "$tmp/pr.json"
 # Every read of the snapshot goes through this one step, with the directory as an argument: Git Bash converts an MSYS
 # path in a program's arguments, never inside a `python3 -c` string, and the file is read as UTF-8 whatever the locale.
 # A failed read stops the merge here; an empty title would have skipped the release gate below (#20658).
@@ -78,13 +79,15 @@ if not (all(isinstance(r, str) and re.fullmatch(r"\S+", r) for r in (head, branc
     sys.exit("merge-pr: unexpected PR fields from gh pr view")
 subject = "%s (#%s)" % (title, pr)
 same_repo = "" if v["isCrossRepository"] else "yes"
-files = {"fields": "".join(line + "\n" for line in (head, branch, same_repo, base)), "subject": subject, "body": body,
+author = v.get("author") or {}
+bot = "yes" if author.get("is_bot") or str(author.get("login") or "").endswith("[bot]") else ""
+files = {"fields": "".join(line + "\n" for line in (head, branch, same_repo, base, bot)), "subject": subject, "body": body,
          "message": subject + "\n\n" + body, "title": title}  # what the squash commit records; the release check
 for name, text in files.items():
     with open(tmp + "/" + name, "w", encoding="utf-8", newline="") as out:
         out.write(text)
 PY
-{ IFS= read -r head; IFS= read -r branch; IFS= read -r same_repo; IFS= read -r base; } < "$tmp/fields"
+{ IFS= read -r head; IFS= read -r branch; IFS= read -r same_repo; IFS= read -r base; IFS= read -r bot; } < "$tmp/fields"
 subject="$(<"$tmp/subject")"
 title="$(<"$tmp/title")"
 [ -z "$expect_head" ] || [ "$head" = "$expect_head" ] || { echo "merge-pr: the PR head differs from the reviewed head" >&2; exit 1; }
@@ -105,6 +108,13 @@ git -C "$root" fetch -q origin "+pull/$pr/head:$head_ref"
 [ "$(git -C "$root" rev-parse "$head_ref")" = "$head" ] || { echo "merge-pr: the PR moved while fetching; run it again" >&2; exit 1; }
 python3 "$root/scripts/privacy_check.py" --range "$base_sha..$head" --message "$tmp/message" \
   || { echo "merge-pr: #$pr not merged: fix the hits above in the PR first" >&2; exit 1; }
+# The description links an issue and title and description are English (docs/operations/development-workflow.md, step 6).
+repo="$(gh repo view --json nameWithOwner -q .nameWithOwner)"
+text_flags=()
+[ -z "$bot" ] || text_flags+=(--bot)
+[[ "$title" != release:* ]] || text_flags+=(--release)
+python3 "$root/scripts/hooks/pr_text_check.py" --repo "$repo" --title-file "$tmp/title" --body-file "$tmp/body" ${text_flags[@]+"${text_flags[@]}"} \
+  || { echo "merge-pr: #$pr not merged: edit the PR title or description as above first" >&2; exit 1; }
 # Only the files the PR changes, as the merge leaves them: a file main already fails is left to its own fix.
 python3 "$root/scripts/ci/changed_ratchets.py" --root "$root" --base "$base_sha" --head "$head" \
   || { echo "merge-pr: #$pr not merged: fix the ratchet failures above in the PR first" >&2; exit 1; }
@@ -145,7 +155,6 @@ python3 "$root/scripts/ci/merge_wire_types.py" --root "$root" --base "$base_sha"
 # From outside the repository, by name: gh then only merges on GitHub. (--delete-branch inside a worktree also checks
 # out the base branch locally and fails when another worktree holds it; and it fails when GitHub already deleted the
 # branch on merge.) The branch is deleted here instead, if it is still there.
-repo="$(gh repo view --json nameWithOwner -q .nameWithOwner)"
 (cd / && gh pr merge "$pr" --repo "$repo" --squash --match-head-commit "$head" \
   --subject "$subject" --body-file "$tmp/body")
 if [ -n "$same_repo" ] && gh api "repos/$repo/git/ref/heads/$branch" >/dev/null 2>&1; then

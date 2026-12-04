@@ -775,7 +775,7 @@ The supervision feed's `body.evidence` is a separate array, not part of `body.te
 ## Cards in a scrolling flex box: `shrink-0`, and `overflow-clip` for sticky (#2017)
 
 - A flex child with `overflow-hidden` has a `min-height:auto` of 0, so flex squeezes it below its content when the box above the input is full. The card's footer (the answer buttons) then sits below the fold, and a receipt can be squeezed to a fraction of its content. Give every card in that box `shrink-0`, not only the one that was reported (`Card`, `AnsweredCard`, `DelegatedCard`).
-- An `overflow-hidden` ancestor makes itself the scroll container that `position: sticky` refers to, so a sticky footer inside it never sticks to the outer scroller. Use `overflow-clip`: it clips to the rounded corners the same way but is not a scroll container. The sticky offset also has to cancel the scroller's padding (`-bottom-1` for the dock's `p-1`), or the body shows under the footer.
+- An `overflow-hidden` ancestor is the scroll container a sticky footer sticks to; clip with `overflow-clip` instead (`scripts/ci/web_token_ratchet.py` refuses both in one class list). The sticky offset also has to cancel the scroller's padding (`-bottom-1` for the dock's `p-1`), or the body shows under the footer.
 - jsdom has no layout; check it in a browser with `scripts/test/web_card_actions_e2e.py`, which asserts the button row's box is inside the viewport and the dock's visible area.
 - The assistant's Pending tray is itself the scroller, so cards inside it must not open a second scroll box (`PendingCards narrow`): the sticky answer row then sticks to the inner box and sits below the tray's fold. The action bar holding the tray also has to `shrink` with the dock (`min-h-0`), or on a short window it stands taller than the dock and the card's answer row ends up under the composer (#3083). Check with `web/e2e/ask-card-dock.mjs`.
 
@@ -1049,8 +1049,7 @@ A successful new sign-in is a new generation even when the token is identical. A
 ### Dependencies and development environment
 
 - `npm ci` rebuilds `node_modules`; stop only your own Vite port first, then restart and capture screenshots after installation, avoiding stale modules or screenshots covered by the Vite error overlay. Screenshot scripts must check not only page exceptions but also absence of `vite-error-overlay`: an existing visible title does not prove the screen is unobscured (2026-11-06, #3595).
-- This development machine defaults to an internal npm mirror: `npm i` writes its internal domain into `resolved` in `package-lock.json` (which privacy checks must reject). Always add dependencies with
-  `--registry=https://registry.npmjs.org/`; afterwards, `grep -o '"resolved": "https://[^/]*' web/package-lock.json | sort | uniq -c` must show only registry.npmjs.org.
+- Add dependencies with `--registry=https://registry.npmjs.org/`: a mirror's host in `package-lock.json` `resolved` fails `scripts/privacy_check.py` (`npm_lock_problems`).
 - Running production preview outside the repository with `npm --prefix <web> exec -- vite preview` does not change cwd to the web root (2026-11-05, #2196): the port starts, but `/settings` returns 404. Pass Vite's root explicitly (`node <web>/node_modules/vite/bin/vite.js preview <web> …`) and check the actual page over HTTP, not just a listening port.
 - xterm is dynamically imported only when Terminal opens. On first encounter, Vite dev prebundles dependencies and reloads the page, leaving that panel at "Connecting to terminal." Prebundle it with `optimizeDeps.include` in `vite.config.ts` (dev only; production bundles are fine).
 
@@ -1422,8 +1421,7 @@ Nothing may float under a page's header assuming its height: the connection-stat
 
 ## Service workers and pages must not share modules with runtime values (2026-11-06, #4464)
 
-- `sw.js` is a `vite.config.ts` entry registered as a classic script. If a page imports runtime values (constants, functions) from a module also used by `sw.ts`, Rollup extracts a shared chunk, and `sw.js` starts with `import … from "./assets/…"`. The classic worker fails with a syntax error, preventing the whole service worker from installing (offline shell and notification clicks stop working); `tsc` and unit tests do not catch this.
-  Duplicate page-needed constants locally (unit-test that both copies agree), with only `import type` shared. `npm run build` checks this (`classic-worker` in `vite.config.ts`, #5070): an import in `sw.js` fails the build with an explanation.
+- `sw.js` is a classic-script entry: a runtime value shared between a page and `sw.ts` becomes a Rollup chunk that `sw.js` imports, and the worker never installs. `npm run build` fails on it and says how to fix it (`classic-worker` in `vite.config.ts`, `web/src/sw-entry-check.ts`, #5070).
 
 ## Catalog keys must not end in plural suffixes (2026-11-05)
 
@@ -1807,6 +1805,10 @@ The roster advertises capabilities for connected assistants. A missing projectio
 requires checking that assistant again before choosing legacy reads. Authentication changes replace a projected
 connector read for the same assistant. Its existing waiters follow the replacement read, so a pre-sign-in
 response cannot set the connection status after the refresh.
+
+Validate the URL's assistant claims together with the one supplied by the Settings action before probing any assistant.
+Apply the remembered-page allowlist before writing a canonical route. The legacy Sources query key is also used by OAuth,
+so verify that the saved source state describes a source even when an earlier navigation already rewrote its URL (#22476).
 
 ## A cached first screen is not evidence of an outcome (#16286)
 

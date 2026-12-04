@@ -456,6 +456,18 @@ their entries in `board.status_groups` and `board.sidebar_tree`, even when `clos
 When the hub merges several managers' lists, `boards_by_manager` maps the IDs of managers that supplied a board to
 their complete board objects. A request scoped to one manager can use its existing `board` field.
 
+The manager reuses the serialized `GET /api/v1/todos` response across full-access clients with the same
+effective filters, paging or closed-row limit, field selection, and language. The default full response
+and `fields=list` use separate entries. After a change, one reader rebuilds an entry while overlapping
+readers of that variant wait. This is an internal optimization, separate from the client revision endpoint;
+scoped readers, including extensions, and the assistant's `todo_list` tool do not use it.
+
+Reuse requires both the to-do and view revisions and the underlying projection inputs to remain current.
+Supervision, decisions, blockers, settings, labels, and live Agent state can change what the list shows even
+without a to-do edit, and time alone can change a row's placement. The manager checks these dependencies
+before reuse and does not keep an incomplete read. When changing the list projection, account for any new
+input or time boundary in `server/internal/assistant/todo_list_cache.go`, or do not cache the affected response.
+
 Dependency readiness uses to-do completion, required acceptance, bound PR observations, and explicit blocker resolution.
 Legacy `unlock_stage`, `unlock_contracts`, and stage-blocker conditions remain readable as context. An approved `after`
 edge still names its prerequisite after a Labs rollback. The `GET /api/v1/todos/mergetrain` read endpoint retains its

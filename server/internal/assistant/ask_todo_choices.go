@@ -48,6 +48,7 @@ func (s *Service) addExpiredQuestionAsks(ctx context.Context, ids map[string]boo
 	b.mu.Lock()
 	if !s.loadAskTodosLocked(ctx) {
 		b.mu.Unlock()
+		rejectTodoListCache(ctx)
 		return
 	}
 	var records []askTodo

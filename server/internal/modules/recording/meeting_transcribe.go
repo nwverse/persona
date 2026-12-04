@@ -196,7 +196,7 @@ func (s *Recordings) hubRunFor(e *kb.Engine, id string) *hubRun {
 // the phone's text filled, the standing problem. Nil when it has no live pass.
 func newHubRun(s *Recordings, e *kb.Engine, id string) *hubRun {
 	l, rec, err := writersOf(e).LiveRead(id)
-	if err != nil || !rec.HubTranscribed() || rec.Trimmed() {
+	if err != nil || !rec.HubTranscribed() || rec.Trimmed() || rec.Stopped() { // the hub ended it: no more live audio
 		return nil
 	}
 	t := rec.Conv.Transcription

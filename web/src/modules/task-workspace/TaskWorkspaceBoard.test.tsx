@@ -18,6 +18,7 @@ import {
 import { TasksBasicPage } from "../../views/tasks/TasksBasicPage";
 import { clearWorkspaceCache, fetchWorkspaceBoard, getCachedWorkspaceSnapshot } from "./api";
 import { TaskWorkspaceBoard } from "./TaskWorkspaceBoard";
+import { TaskDetailHeaderContext, type TaskDetailBoundRepository } from "../../views/tasks/TaskDetailHeaderContext";
 import { TaskWorkspaceDetailContext } from "./TaskWorkspaceDetailContext";
 import { KANBAN_NESTING_MODE_STORAGE_KEY } from "./TaskWorkspaceDirectionKanban";
 import { WorkspaceScopeContext } from "./WorkspaceScopeContext";
@@ -620,16 +621,24 @@ describe("TaskWorkspaceDetailContext", () => {
     };
 
     const onOpenTask = vi.fn();
+    const publishedRepos: TaskDetailBoundRepository[][] = [];
     act(() =>
       root.render(
-        <TaskWorkspaceDetailContext
-          taskId="todo_verify"
-          manager="team-mgr"
-          detail={detail}
-          canWrite
-          onOpenTask={onOpenTask}
-          onMutated={vi.fn()}
-        />,
+        <TaskDetailHeaderContext.Provider
+          value={{
+            setBreadcrumb: vi.fn(),
+            setRepositories: (repos) => publishedRepos.push([...repos]),
+          }}
+        >
+          <TaskWorkspaceDetailContext
+            taskId="todo_verify"
+            manager="team-mgr"
+            detail={detail}
+            canWrite
+            onOpenTask={onOpenTask}
+            onMutated={vi.fn()}
+          />
+        </TaskDetailHeaderContext.Provider>,
       ),
     );
     await flush();
@@ -637,8 +646,14 @@ describe("TaskWorkspaceDetailContext", () => {
     const card = host.querySelector('[data-testid="task-workspace-detail-context"]')!;
     expect(card).not.toBeNull();
     expect(card.getAttribute("data-workspace-detail-anchor")).toBe("p4-7");
+    // Unified bottom Relations & Orchestration module defaults to active Hierarchy tab with no isolated repos row.
+    expect(host.querySelector('[data-testid="tw-orch-btn-hierarchy"]')?.getAttribute("aria-selected")).toBe("true");
+    expect(host.querySelector('[data-testid="tw-hierarchy-panel"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="tw-detail-direction"]')?.textContent).toContain("Release");
-    expect(host.querySelector('[data-testid="tw-detail-repos"]')?.textContent).toContain("example/api");
+    expect(host.querySelector('[data-testid="tw-detail-repos"]')).toBeNull();
+    expect(host.querySelector('[data-testid="tw-detail-workspace-meta"]')).toBeNull();
+    // Bound repositories are bridged to Tier 2 External Sources via TaskDetailHeaderContext.
+    expect(publishedRepos.at(-1)?.map((r) => r.label)).toEqual(["example/api"]);
     // Delivery links are owned exclusively by Core TaskDetailView's Links section (no duplicate row here).
     expect(host.querySelector('[data-testid="tw-detail-delivery"]')).toBeNull();
 
@@ -648,9 +663,23 @@ describe("TaskWorkspaceDetailContext", () => {
 
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-detail-children"] button')!.click());
     expect(onOpenTask).toHaveBeenCalledWith("todo_sub_1", "team-mgr");
+
+    // Switching to Split / Merge / Trace tabs works seamlessly on the same tab strip
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-orch-btn-split"]')!.click());
+    await flush();
+    expect(host.querySelector('[data-testid="tw-split-panel"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="tw-hierarchy-panel"]')).toBeNull();
+
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-orch-btn-merge"]')!.click());
+    await flush();
+    expect(host.querySelector('[data-testid="tw-merge-panel"]')).not.toBeNull();
+
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-orch-btn-hierarchy"]')!.click());
+    await flush();
+    expect(host.querySelector('[data-testid="tw-hierarchy-panel"]')).not.toBeNull();
   });
 
-  it("renders non-link chips instead of anchors for unsafe repository and delivery URLs", async () => {
+  it("bridges repositories to Tier 2 without rendering isolated repo anchors in slot (P4-19c)", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn((input: string) => {
@@ -745,27 +774,32 @@ describe("TaskWorkspaceDetailContext", () => {
       ],
     };
 
+    const bridgedRepos: TaskDetailBoundRepository[][] = [];
     act(() =>
       root.render(
-        <TaskWorkspaceDetailContext
-          taskId="todo_verify"
-          manager="team-mgr"
-          detail={detail}
-          canWrite
-          onOpenTask={vi.fn()}
-          onMutated={vi.fn()}
-        />,
+        <TaskDetailHeaderContext.Provider
+          value={{
+            setBreadcrumb: vi.fn(),
+            setRepositories: (repos) => bridgedRepos.push([...repos]),
+          }}
+        >
+          <TaskWorkspaceDetailContext
+            taskId="todo_verify"
+            manager="team-mgr"
+            detail={detail}
+            canWrite
+            onOpenTask={vi.fn()}
+            onMutated={vi.fn()}
+          />
+        </TaskDetailHeaderContext.Provider>,
       ),
     );
     await flush();
 
-    const reposEl = host.querySelector('[data-testid="tw-detail-repos"]')!;
-    expect(reposEl.textContent).toContain("bad/js");
-    expect(reposEl.textContent).toContain("bad/userinfo");
-    expect([...reposEl.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual([
-      "https://github.com/example/safe",
-    ]);
+    expect(host.querySelector('[data-testid="tw-detail-repos"]')).toBeNull();
     expect(host.querySelector('[data-testid="tw-detail-delivery"]')).toBeNull();
+    expect(host.querySelectorAll("a")).toHaveLength(0);
+    expect(bridgedRepos.at(-1)?.map((r) => r.label)).toEqual(["bad/js", "bad/userinfo", "example/safe"]);
   });
 
   it("renders dual-mode right workspace canvas, moves 5 governance tabs out of left rail, and filters all tabs by direction scope (P4-14b)", async () => {
@@ -2380,14 +2414,16 @@ describe("TaskWorkspaceDetailContext", () => {
     );
     await flush();
 
-    const metaSection = host.querySelector<HTMLElement>('[data-testid="tw-detail-workspace-meta"]')!;
+    // Unified bottom Hierarchy tab shows clickable Direction above subtasks without redundant workspace-meta box.
+    expect(host.querySelector('[data-testid="tw-detail-workspace-meta"]')).toBeNull();
+    const hierarchyPanel = host.querySelector<HTMLElement>('[data-testid="tw-hierarchy-panel"]')!;
     const childrenSection = host.querySelector<HTMLElement>('[data-testid="tw-detail-children"]')!;
-    expect(metaSection).not.toBeNull();
+    expect(hierarchyPanel).not.toBeNull();
     expect(childrenSection).not.toBeNull();
-    expect(Boolean(metaSection.compareDocumentPosition(childrenSection) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
 
-    const dirRow = host.querySelector('[data-testid="tw-detail-direction"]')!;
-    expect(dirRow.textContent).toContain(t("task-workspace.detail_direction"));
+    const dirRow = host.querySelector<HTMLElement>('[data-testid="tw-detail-direction"]')!;
+    expect(dirRow).not.toBeNull();
+    expect(Boolean(dirRow.compareDocumentPosition(childrenSection) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
     expect(dirRow.textContent).toContain("Tasks Architecture Evolution");
     expect(host.querySelector('[data-testid="tw-detail-project"]')).toBeNull();
 
