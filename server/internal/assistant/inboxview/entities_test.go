@@ -31,12 +31,13 @@ func TestBindableExternalEntities(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			projected, err := inboxview.Project(t.Context(), i18n.En, []inboxview.Item{inboxview.NewItem("one", path, "", "")},
+			hints := inboxview.Hints{"one": inboxview.NewItem(path, "", "")}
+			projected, err := inboxview.Project(t.Context(), i18n.En, []string{"one"}, hints,
 				func(context.Context, []string) ([]db.InboxTodoLink, error) { return nil, nil }, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			options := projected[0].ExternalEntities
+			options := projected["one"].ExternalEntities
 			route := w.InboxEntitySupervisorFirst
 			if tc.code {
 				route = w.InboxEntityAgentIfLive

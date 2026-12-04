@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -18,12 +19,21 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-func (s *Service) inboxTodoLinks(ctx context.Context, ids []string) ([]db.InboxTodoLink, error) {
-	if store, ok := s.store().(interface {
-		InboxTodoLinks(context.Context, []string) ([]db.InboxTodoLink, error)
-	}); ok {
-		return store.InboxTodoLinks(ctx, ids)
+func (s *Service) inboxTodoLinkReader() func(context.Context, []string) ([]db.InboxTodoLink, error) {
+	if store, ok := s.store().(inboxview.TodoLinkStore); ok {
+		return store.InboxTodoLinks
 	}
+	backed := s.todoDB() != nil
+	s.todos.mu.RLock()
+	hasTodos := len(s.todos.todos) > 0 || !s.todos.loaded && backed
+	s.todos.mu.RUnlock()
+	if hasTodos {
+		return s.inboxTodoBacklinks
+	}
+	return nil
+}
+
+func (s *Service) inboxTodoBacklinks(ctx context.Context, ids []string) ([]db.InboxTodoLink, error) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return nil, err
 	}

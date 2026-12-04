@@ -12,32 +12,57 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-// Item snapshots the inputs needed to project one Inbox response.
+// Item snapshots the source and historical pointers carried by an Inbox row.
 type Item struct {
-	id      string
 	path    []assistantwire.ExternalRef
 	forward string
 	agent   string
 }
 
-func NewItem(id string, path []assistantwire.ExternalRef, forward, agent string) Item {
-	return Item{id: id, path: path, forward: forward, agent: agent}
+func NewItem(path []assistantwire.ExternalRef, forward, agent string) Item {
+	return Item{path: path, forward: forward, agent: agent}
+}
+
+// Hints holds only rows that carry a source path or a historical task pointer.
+type Hints map[string]Item
+
+func (h *Hints) Capture(id string, item Item) {
+	if len(item.path) == 0 && item.forward == "" && item.agent == "" {
+		return
+	}
+	if *h == nil {
+		*h = make(Hints)
+	}
+	(*h)[id] = item
+}
+
+type TodoLinkStore interface {
+	InboxTodoLinks(context.Context, []string) ([]db.InboxTodoLink, error)
 }
 
 // Project resolves one batch of item links, one batch of external bindings, and one batch of task summaries.
-func Project(ctx context.Context, lang i18n.Lang, items []Item,
+func Project(ctx context.Context, lang i18n.Lang, ids []string, hints Hints,
 	links func(context.Context, []string) ([]db.InboxTodoLink, error),
 	bindings func(context.Context, []assistantwire.ExternalRef) ([]assistantwire.ExternalBindingMatch, error),
 	summaries func(context.Context, map[string]bool, map[string]bool) (map[string]assistantwire.TaskSummary, map[string]assistantwire.InboxLinkedPersonalTodo, error),
-) ([]assistantwire.InboxItemProjection, error) {
-	if len(items) == 0 {
+) (map[string]assistantwire.InboxItemProjection, error) {
+	if len(ids) == 0 || len(hints) == 0 && links == nil {
 		return nil, nil
 	}
-	ids := make([]string, len(items))
+	var rows []db.InboxTodoLink
+	var err error
+	if links != nil {
+		rows, err = links(ctx, ids)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if len(rows) == 0 && len(hints) == 0 {
+		return nil, nil
+	}
 	refs := make(map[assistantwire.ExternalRef]struct{})
 	todoIDs := make(map[string]bool)
-	for i, item := range items {
-		ids[i] = item.id
+	for _, item := range hints {
 		for _, ref := range item.path {
 			refs[ref] = struct{}{}
 		}
@@ -46,10 +71,6 @@ func Project(ctx context.Context, lang i18n.Lang, items []Item,
 				todoIDs[id] = true
 			}
 		}
-	}
-	rows, err := links(ctx, ids)
-	if err != nil {
-		return nil, err
 	}
 	byInbox := make(map[string][]db.InboxTodoLink)
 	backlinks := make(map[string]bool)
@@ -79,9 +100,19 @@ func Project(ctx context.Context, lang i18n.Lang, items []Item,
 			return nil, err
 		}
 	}
-	result := make([]assistantwire.InboxItemProjection, len(items))
-	for i, item := range items {
-		result[i] = projectItem(lang, item, byInbox[item.id], byRef, tasks, personal)
+	result := make(map[string]assistantwire.InboxItemProjection)
+	for id, item := range hints {
+		projection := projectItem(lang, item, byInbox[id], byRef, tasks, personal)
+		if !empty(projection) {
+			result[id] = projection
+		}
+		delete(byInbox, id)
+	}
+	for id, links := range byInbox {
+		projection := projectItem(lang, Item{}, links, byRef, tasks, personal)
+		if !empty(projection) {
+			result[id] = projection
+		}
 	}
 	return result, nil
 }
@@ -134,9 +165,13 @@ func projectItem(lang i18n.Lang, item Item, links []db.InboxTodoLink,
 
 // AppendJSON attaches the projection to a freshly written or memoized Inbox JSON object.
 func AppendJSON(raw []byte, projection assistantwire.InboxItemProjection) []byte {
-	if len(projection.LinkedTasks) == 0 && len(projection.LinkedPersonalTodos) == 0 && len(projection.ExternalEntities) == 0 {
+	if empty(projection) {
 		return raw
 	}
 	fields, _ := json.Marshal(projection) // The projection contains only strings, bools, and their records and slices.
 	return slices.Concat(raw[:len(raw)-1], []byte{','}, fields[1:])
+}
+
+func empty(projection assistantwire.InboxItemProjection) bool {
+	return len(projection.LinkedTasks) == 0 && len(projection.LinkedPersonalTodos) == 0 && len(projection.ExternalEntities) == 0
 }

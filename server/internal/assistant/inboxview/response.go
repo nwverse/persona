@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -56,6 +57,22 @@ func WriteList(w http.ResponseWriter, items [][]byte, asOf time.Time, triage jso
 }
 
 var comma = []byte{','}
+
+// Difference returns changed items in list order and the sorted IDs that left the list.
+func Difference(before, current map[string]uint64, ids []string, raws [][]byte) (changed [][]byte, removed []string) {
+	for i, id := range ids {
+		if sum, ok := before[id]; !ok || sum != current[id] {
+			changed = append(changed, raws[i])
+		}
+	}
+	for id := range before {
+		if _, ok := current[id]; !ok {
+			removed = append(removed, id)
+		}
+	}
+	slices.Sort(removed)
+	return changed, removed
+}
 
 // WriteSince writes a list answered for `since`, its keys ordered as encoding/json orders the response: as_of,
 // cursor, delta (a delta only), items, removed (a delta only: {"id"} objects, so the hub stamps their manager as it

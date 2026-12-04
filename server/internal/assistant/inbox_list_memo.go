@@ -87,12 +87,11 @@ func (b *inboxBook) forgetListed(changed []*InboxItem) {
 
 // inboxListRow is one listed item of a GET: its bytes, or the copy to encode once b.mu is let go.
 type inboxListRow struct {
-	it    *InboxItem
-	at    time.Time
-	raw   []byte
-	c     *InboxItem
-	tok   uint64
-	input inboxview.Item
+	it  *InboxItem
+	at  time.Time
+	raw []byte
+	c   *InboxItem
+	tok uint64
 }
 
 // inboxListRaw is inboxListAt as GET /api/v1/inbox writes it: each item's JSON, newest first, and as_of. Only the
@@ -103,7 +102,7 @@ func (s *Service) inboxListRaw(all bool) ([][]byte, time.Time, bool) {
 }
 
 // inboxListBytes returns the base JSON. Projection inputs, when requested, are captured under the same lock.
-func (s *Service) inboxListBytes(shape inboxShape, withIDs bool, inputs *[]inboxview.Item) ([][]byte, []string, time.Time, bool) {
+func (s *Service) inboxListBytes(shape inboxShape, withIDs bool, hints *inboxview.Hints) ([][]byte, []string, time.Time, bool) {
 	all := shape.all
 	b := &s.inbox
 	m := &b.listMemo
@@ -124,7 +123,7 @@ func (s *Service) inboxListBytes(shape inboxShape, withIDs bool, inputs *[]inbox
 		it.arrived(now)
 		row := inboxListRow{it: it, at: it.UpdatedAt}
 		if shape.owner {
-			row.input = inboxViewItem(it)
+			hints.Capture(it.ID, inboxViewItem(it))
 		}
 		if _, linked := duplicates.related[it.ID]; linked {
 			// This copy depends on another row. Keep the ordinary memo item-local.
@@ -163,18 +162,13 @@ func (s *Service) inboxListBytes(shape inboxShape, withIDs bool, inputs *[]inbox
 		encoded = make([]inboxListed, 0, misses)
 	}
 	var ids []string
+	withIDs = withIDs || shape.owner && len(*hints) > 0
 	if withIDs {
 		ids = make([]string, len(rows))
-	}
-	if shape.owner {
-		*inputs = make([]inboxview.Item, len(rows))
 	}
 	for i := range rows {
 		if withIDs {
 			ids[i] = rows[i].it.ID
-		}
-		if shape.owner {
-			(*inputs)[i] = rows[i].input
 		}
 		if rows[i].c != nil {
 			raw, err := json.Marshal(rows[i].c) // by pointer, as an element of the []InboxItem it was encoded in
@@ -229,9 +223,10 @@ func (s *Service) writeInboxList(w http.ResponseWriter, r *http.Request, all boo
 		presence = &stored
 	}
 	if inboxListMemoOn {
-		var inputs []inboxview.Item
-		if items, _, asOf, ok := s.inboxListBytes(inboxShape{all: all, owner: fullRole(r)}, false, &inputs); ok {
-			if !s.projectInboxBytes(w, r, inputs, items) || inboxview.WriteList(w, items, asOf, s.inboxTriageJSON(), presence) {
+		var hints inboxview.Hints
+		owner := fullRole(r)
+		if items, ids, asOf, ok := s.inboxListBytes(inboxShape{all: all, owner: owner}, owner && s.inboxTodoLinkReader() != nil, &hints); ok {
+			if !s.projectInboxBytes(w, r, ids, hints, items) || inboxview.WriteList(w, items, asOf, s.inboxTriageJSON(), presence) {
 				return
 			}
 		}
@@ -247,10 +242,17 @@ func (s *Service) inboxTriageJSON() json.RawMessage {
 	return raw
 }
 
-func (s *Service) projectInboxBytes(w http.ResponseWriter, r *http.Request, inputs []inboxview.Item, raws [][]byte) bool {
-	projected, ok := s.readInboxProjection(w, r, inputs)
-	for i, projection := range projected {
-		raws[i] = inboxview.AppendJSON(raws[i], projection)
+func (s *Service) projectInboxBytes(w http.ResponseWriter, r *http.Request, ids []string, hints inboxview.Hints, raws [][]byte) bool {
+	if len(ids) == 0 || !fullRole(r) {
+		return true
+	}
+	projected, ok := s.readInboxProjection(w, r, ids, hints)
+	if len(projected) > 0 {
+		for i, id := range ids {
+			if projection, found := projected[id]; found {
+				raws[i] = inboxview.AppendJSON(raws[i], projection)
+			}
+		}
 	}
 	return ok
 }

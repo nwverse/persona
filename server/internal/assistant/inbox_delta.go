@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"hash/maphash"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -145,13 +144,13 @@ func (k *inboxSnapshots) expire(now time.Time) {
 // chain whole).
 func (s *Service) writeInboxSince(w http.ResponseWriter, r *http.Request, shape inboxShape, since string) {
 	shape.owner = fullRole(r)
-	var inputs []inboxview.Item
-	raws, ids, asOf, ok := s.inboxListBytes(shape, true, &inputs)
+	var hints inboxview.Hints
+	raws, ids, asOf, ok := s.inboxListBytes(shape, true, &hints)
 	if !inboxListMemoOn || !ok {
 		s.writeInboxList(w, r, shape.all)
 		return
 	}
-	if !s.projectInboxBytes(w, r, inputs, raws) {
+	if !s.projectInboxBytes(w, r, ids, hints, raws) {
 		return
 	}
 	stored, known := s.inboxStoredSources(r.Context())
@@ -167,23 +166,6 @@ func (s *Service) writeInboxSince(w http.ResponseWriter, r *http.Request, shape 
 		inboxview.WriteSince(w, raws, nil, cursor, false, asOf, s.inboxTriageJSON(), presence)
 		return
 	}
-	changed, removed := inboxDelta(old, now, ids, raws)
+	changed, removed := inboxview.Difference(old.items, now.items, ids, raws)
 	inboxview.WriteSince(w, changed, removed, cursor, true, asOf, s.inboxTriageJSON(), presence)
-}
-
-// inboxDelta is the list now (ids and their bytes in order, with its snapshot) against the one then: the bytes of the
-// items new or changed, in the list's order, and the ids gone, sorted.
-func inboxDelta(then, now *inboxSnapshot, ids []string, raws [][]byte) (changed [][]byte, removed []string) {
-	for i, id := range ids {
-		if sum, ok := then.items[id]; !ok || sum != now.items[id] {
-			changed = append(changed, raws[i])
-		}
-	}
-	for id := range then.items {
-		if _, ok := now.items[id]; !ok {
-			removed = append(removed, id)
-		}
-	}
-	slices.Sort(removed)
-	return changed, removed
 }

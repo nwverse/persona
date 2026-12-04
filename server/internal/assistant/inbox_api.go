@@ -334,17 +334,17 @@ func inboxViewItem(it *InboxItem) inboxview.Item {
 	if it.Agent != nil {
 		agent = it.Agent.TodoID
 	}
-	return inboxview.NewItem(it.ID, it.ExternalPath, forward, agent)
+	return inboxview.NewItem(it.ExternalPath, forward, agent)
 }
 
-func (s *Service) readInboxProjection(w http.ResponseWriter, r *http.Request, items []inboxview.Item) ([]assistantwire.InboxItemProjection, bool) {
+func (s *Service) readInboxProjection(w http.ResponseWriter, r *http.Request, ids []string, hints inboxview.Hints) (map[string]assistantwire.InboxItemProjection, bool) {
 	var bindings func(context.Context, []assistantwire.ExternalRef) ([]assistantwire.ExternalBindingMatch, error)
 	if store, ok := s.store().(interface {
 		InboxTodoBindings(context.Context, []assistantwire.ExternalRef) ([]assistantwire.ExternalBindingMatch, error)
 	}); ok {
 		bindings = store.InboxTodoBindings
 	}
-	projected, err := inboxview.Project(r.Context(), inboxResponseLang(w, r), items, s.inboxTodoLinks, bindings, s.inboxTodoSummaries)
+	projected, err := inboxview.Project(r.Context(), inboxResponseLang(w, r), ids, hints, s.inboxTodoLinkReader(), bindings, s.inboxTodoSummaries)
 	if err != nil {
 		s.logf("inbox: read item associations: %v", err)
 		apierr.WriteCode(w, http.StatusServiceUnavailable, assistantwire.CodeInboxUnavailable, errInboxUnavailable)
@@ -356,22 +356,27 @@ func (s *Service) projectInboxItems(w http.ResponseWriter, r *http.Request, item
 	if !fullRole(r) || len(items)+len(others) == 0 {
 		return true
 	}
-	inputs := make([]inboxview.Item, 0, len(items)+len(others))
+	ids := make([]string, 0, len(items)+len(others))
+	var hints inboxview.Hints
+	capture := func(item *InboxItem) {
+		ids = append(ids, item.ID)
+		hints.Capture(item.ID, inboxViewItem(item))
+	}
 	for i := range items {
-		inputs = append(inputs, inboxViewItem(&items[i]))
+		capture(&items[i])
 	}
 	for _, item := range others {
-		inputs = append(inputs, inboxViewItem(item))
+		capture(item)
 	}
-	projected, ok := s.readInboxProjection(w, r, inputs)
+	projected, ok := s.readInboxProjection(w, r, ids, hints)
 	if !ok {
 		return false
 	}
 	for i := range items {
-		items[i].InboxItemProjection = projected[i]
+		items[i].InboxItemProjection = projected[items[i].ID]
 	}
-	for i, item := range others {
-		item.InboxItemProjection = projected[len(items)+i]
+	for _, item := range others {
+		item.InboxItemProjection = projected[item.ID]
 	}
 	return true
 }
