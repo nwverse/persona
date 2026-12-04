@@ -5,24 +5,24 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Narrow authored follow-up only: questions, examples and conditional offers are not promises.
-var promisePattern = regexp.MustCompile(`(?i)^(?:我会(?:跟进|继续跟进|盯|安排|处理)|我来(?:跟进|盯|安排|处理)|下一步我(?:去|会)|之后我会|i(?: will|'ll|’ll) (?:follow up|keep (?:watching|tracking)|monitor|take care of|schedule|create a (?:task|to-do)|implement)\b)[^。！？.!?\n]*`) // i18n-ignore: matching source prose
+var promisePattern = lazyre.New(`(?i)^(?:我会(?:跟进|继续跟进|盯|安排|处理)|我来(?:跟进|盯|安排|处理)|下一步我(?:去|会)|之后我会|i(?: will|'ll|’ll) (?:follow up|keep (?:watching|tracking)|monitor|take care of|schedule|create a (?:task|to-do)|implement)\b)[^。！？.!?\n]*`) // i18n-ignore: matching source prose
 
 // Time-prefixed owner updates and concrete later arrangements also commit to future work.
-var deferredPromisePattern = regexp.MustCompile(`^(?:白天|明早|之后)[，, ]*(?:(?:我把|我来)[^。！？.!?\n]{0,120}(?:发给你|告诉你)[^。！？.!?\n]*|(?:我)?再安排[^。！？.!?\n]{1,120})`) // i18n-ignore: matching source prose
+var deferredPromisePattern = lazyre.New(`^(?:白天|明早|之后)[，, ]*(?:(?:我把|我来)[^。！？.!?\n]{0,120}(?:发给你|告诉你)[^。！？.!?\n]*|(?:我)?再安排[^。！？.!?\n]{1,120})`) // i18n-ignore: matching source prose
 
 // A specific day/deadline plus a review verb is narrower than an open-ended promise to report results.
-var timedReviewPromisePattern = regexp.MustCompile(`^(?:最晚)?(?:明天(?:早上|上午|中午|下午|晚上)?(?:[0-9零一二三四五六七八九十两]{1,3}点(?:半)?)?|今天(?:早上|上午|中午|下午|晚上)?[0-9零一二三四五六七八九十两]{1,3}点(?:半)?)[，, ]*我(?:会|再)(?:复查|查一次|看一下)[^。！？.!?\n]*`) // i18n-ignore: matching source prose
+var timedReviewPromisePattern = lazyre.New(`^(?:最晚)?(?:明天(?:早上|上午|中午|下午|晚上)?(?:[0-9零一二三四五六七八九十两]{1,3}点(?:半)?)?|今天(?:早上|上午|中午|下午|晚上)?[0-9零一二三四五六七八九十两]{1,3}点(?:半)?)[，, ]*我(?:会|再)(?:复查|查一次|看一下)[^。！？.!?\n]*`) // i18n-ignore: matching source prose
 
 func untrackedPromises(reply string) []string {
 	var found []string

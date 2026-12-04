@@ -1412,3 +1412,6 @@ Pre-upgrade active parks lack a comparable snapshot and retain their old budget 
 
 - A successful dated `task_review` parking is durable follow-up work. Count its paired result with other recorded
   actions; matching a specific review promise without counting that parking creates a needless reminder.
+
+- Package-level promise patterns use `lazyre.New`, including later additions: eager `regexp.MustCompile` also runs
+  in short-lived hook commands. Run the lazyre package guard alongside promise semantics when adding a pattern.
