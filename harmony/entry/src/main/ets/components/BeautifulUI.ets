@@ -1053,7 +1053,7 @@ export struct BeautifulApprovalCard {
   @Builder footerBar() {
     Flex({
       wrap: FlexWrap.Wrap,
-      justifyContent: FlexAlign.SpaceBetween,
+      justifyContent: this.questions.length > 1 ? FlexAlign.SpaceBetween : FlexAlign.End,
       alignItems: ItemAlign.Center,
       alignContent: FlexAlign.Center,
       space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceXs) }
