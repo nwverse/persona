@@ -100,8 +100,12 @@ func TestAgentNameFailureLogsStaticReason(t *testing.T) {
 			s.agentNames.mu.Lock()
 			rec := s.agentNames.records[agentNameKey("server", "s1")]
 			s.agentNames.mu.Unlock()
-			if rec.Failures != 1 || rec.LastFailure != tc.reason || rec.Changes != 0 {
-				t.Fatalf("failure reason not retained: %+v", rec)
+			wantFailures := 1
+			if tc.noDialogue {
+				wantFailures = 0
+			}
+			if rec.Failures != wantFailures || rec.LastFailure != tc.reason || rec.Changes != 0 {
+				t.Fatalf("failure reason not retained: got %+v, want failures=%d reason=%q", rec, wantFailures, tc.reason)
 			}
 			t.Log(log)
 		})

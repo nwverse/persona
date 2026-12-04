@@ -277,6 +277,10 @@ export class ClientModel {
   static registerStatusHook(hook: (pendingCount: number, workingCount: number, context: common.Context) => void): void {
     ClientModel.statusHooks.add(hook);
   }
+  private static memoryTrimHooks: Set<(level: number) => void> = new Set();
+  static registerMemoryTrimHook(hook: (level: number) => void): void {
+    ClientModel.memoryTrimHooks.add(hook);
+  }
   private notifyStatusHooks(): void {
     if (this.context && !this.detached && this.ready) {
       scheduleWidgetSnapshotSync(this.context, this);
@@ -504,11 +508,18 @@ export class ClientModel {
   }
   /**
    * Whether this device has a registered Hub background push route (#16783, PushHealth).
-   * HarmonyOS currently uses foreground `ws_notify` without Push Kit registration yet,
-   * so non-demo sessions return `false` and end active LiveViews on background instead of leaving them frozen.
+   * Returns `true` for Demo mode or when Push Kit token registration succeeded on this device;
+   * safely falls back to `false` on unsigned/emulator builds so LiveViews don't freeze stale.
    */
+  @Trace pushRegistered: boolean = false;
+  @Trace networkOnline: boolean = true;
+  @Trace networkBearer: string = '';
+  setPushRouteRegistered(registered: boolean): void {
+    this.pushRegistered = registered;
+    for (const view of this.views.values()) view.setPushRouteRegistered(registered);
+  }
   hasPushRoute(): boolean {
-    return this.demo || hasRegisteredPushRoute(false);
+    return this.demo || hasRegisteredPushRoute(this.pushRegistered);
   }
   @Trace forgottenProfile: string = '';
   @Trace forgottenEpoch: number = 0;
@@ -1228,6 +1239,47 @@ export class ClientModel {
     this.reconnectTimer = setTimeout(() => { this.reconnectTimer = -1;
       if (this.foreground && this.owns(generation, scope) && !this.connected) this.selectProfile(this.profile, true).catch((error: Error) => this.failure(error));
     }, delay);
+  }
+  /**
+   * Reacts immediately to OS network reachability (`netAvailable` / `netCapabilitiesChange`) and
+   * NetworkBoostKit handover transitions instead of waiting out 30s backoff or 120s SSH direct polls.
+   */
+  handleNetworkResilienceEvent(kind: string, online: boolean, shouldReconnect: boolean, shouldProbeDirect: boolean, bearer: string = ''): void {
+    this.networkOnline = online;
+    if (bearer) this.networkBearer = bearer;
+    if (!online) return;
+    if (this.retired || !this.foreground || this.demo || !this.profile.id) return;
+    if (shouldProbeDirect) {
+      if (typeof this.ssh?.probeDirectNow === 'function') {
+        this.ssh.probeDirectNow().catch(() => false);
+      }
+    }
+    if (shouldReconnect && !this.reconnectPaused && !this.pairingRequired &&
+      this.error !== 'cloudflare_access_required' && this.error !== 'cloudflare_access_rejected' &&
+      !this.cleanupProfiles.has(this.profile.id) && this.pairingProfiles.size === 0) {
+      this.reconnectAttempt = 0;
+      this.stopReconnect();
+      if (!this.connected) {
+        this.selectProfile(this.profile, true).catch((error: Error) => this.failure(error));
+      } else if (kind === 'handover_complete') {
+        this.queueRefresh();
+      }
+    }
+    for (const view of this.views.values()) {
+      view.handleNetworkResilienceEvent(kind, online, shouldReconnect, shouldProbeDirect, bearer);
+    }
+  }
+  /** Trims truly disposable in-memory caches in response to `UIAbility.onMemoryLevel` without touching authoritative send/echo state. */
+  trimMemory(level: number): void {
+    if (!this.detached) {
+      for (const hook of ClientModel.memoryTrimHooks) {
+        try { hook(level); } catch (_) {}
+      }
+    }
+    if (level >= 1 && !this.chatVisible && this.context && (this.profile.hubId || this.profile.id)) {
+      try { clearImagePreviews(this.context, this.profile.hubId || this.profile.id); } catch (_) {}
+    }
+    for (const view of this.views.values()) view.trimMemory(level);
   }
   private connectionFailure(error: Error): void {
     const code = error instanceof HttpFailure ? error.code : error.message;
@@ -3554,7 +3606,22 @@ export class ClientModel {
     const value = item['ts']; const parsed = typeof value === 'string' ? Date.parse(value) : 0;
     return Number.isFinite(parsed) ? parsed : 0;
   }
-  private closeTranscript(): void { this.expandedAttachments.clear();this.transcriptHistoryReady = false; this.transcript?.close(); this.liveTranscriptText = ''; this.transcript = undefined; this.transcriptKey = ''; this.planReplay = undefined; this.publishedSource = undefined; this.publishedBranchSource = undefined; this.revisionHistory = ''; this.tailBranches = []; this.revisionItems = []; this.revisionItemsVersion++; }
+  private closeTranscript(): Promise<void> {
+    this.expandedAttachments.clear();
+    this.transcriptHistoryReady = false;
+    const closing = this.transcript ? Promise.resolve(this.transcript.close()).catch(() => {}) : Promise.resolve();
+    this.liveTranscriptText = '';
+    this.transcript = undefined;
+    this.transcriptKey = '';
+    this.planReplay = undefined;
+    this.publishedSource = undefined;
+    this.publishedBranchSource = undefined;
+    this.revisionHistory = '';
+    this.tailBranches = [];
+    this.revisionItems = [];
+    this.revisionItemsVersion++;
+    return closing;
+  }
   showConversation(row: ResourceRow): Promise<void> {
     this.chatVisible = true; this.feedbackChanged(); this.chatHistoryLoading = true;
     void this.acknowledgeVisibleSession(row);
@@ -4920,15 +4987,27 @@ export class ClientModel {
     this.knowledgeKind = 'projects'; this.refreshDemo(); this.error = ''; this.section = 0;
   }
   releaseTerminal(): void { this.workspace?.hide(); this.terminalControl = false; }
-  async background(): Promise<void> {
-    this.foreground = false; if (!this.detached) { nativeLiveView.setForeground(false, this.hasPushRoute(), this.demo); replyTranslationStore.pauseAll(); } this.ssh.stop(); this.stopReconnect(); this.cancelDraftTimer();
-    const transcriptFlush = this.transcript ? this.transcript.flush().catch(() => {}) : Promise.resolve();
+  async background(keepTransportAlive: boolean = false): Promise<void> {
+    this.foreground = false;
+    if (!this.detached) { nativeLiveView.setForeground(false, this.hasPushRoute(), this.demo); replyTranslationStore.pauseAll(); }
+    if (!keepTransportAlive) { this.ssh.stop(); this.stopReconnect(); }
+    this.cancelDraftTimer();
     const flushes = this.flushBackgroundCallbacks();
-    this.closeTranscript(); this.clearPendingDecisions(); this.releaseTerminal();
+    const transcriptFlush = this.closeTranscript();
+    this.clearPendingDecisions(); this.releaseTerminal();
     this.feedbackChanged();
-    const repository = this.repository; repository?.close();
-    const children = Array.from(this.views.values()).map((view: ClientModel): Promise<void> => view.background());
+    if (!keepTransportAlive) { const repository = this.repository; repository?.close(); }
+    const children = Array.from(this.views.values()).map((view: ClientModel): Promise<void> => view.background(keepTransportAlive));
     await Promise.all([transcriptFlush, this.persistDraft(), flushes, ...children]);
+  }
+  /** Tears down background SSH/WS transport once a background VOIP continuous task ends or is cancelled. */
+  suspendBackgroundTransport(): void {
+    if (this.foreground) return;
+    this.ssh.stop();
+    this.stopReconnect();
+    const repository = this.repository;
+    repository?.close();
+    for (const view of this.views.values()) view.suspendBackgroundTransport();
   }
   activateForeground(): void { this.foreground = true; if (!this.detached) { nativeLiveView.setForeground(true); replyTranslationStore.resumeAll(); } this.feedbackChanged(); for (const view of this.views.values()) view.activateForeground(); }
   async foregrounded(): Promise<void> { if (this.retired) return; this.activateForeground(); await this.retryCleanup(); if (this.retired || !this.foreground) return; if (this.profile.id && !this.demo) await this.selectProfile(this.profile, true); await this.flushNotification(); }

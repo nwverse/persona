@@ -20,10 +20,11 @@ registerHooks({
   if(url.startsWith('ability-test:'))return {format:'module',shortCircuit:true,source:`const s=globalThis.__personaAbilityTest;
    export const phoneTextSize={attach(){},refresh(scale){s.fontScale=scale;},detach(){}};
    export const phonePasswordLogin={receive(uri){if(!s.expectPasswordReturn || uri!==s.expectPasswordReturn)return false;s.receivedPasswordReturn=uri;return true;}};
-   export const AbilityConstant={},ConfigurationConstant={ColorMode:{COLOR_MODE_LIGHT:1,COLOR_MODE_DARK:2,COLOR_MODE_NOT_SET:0}},Want={},common={};
+   export const AbilityConstant={MemoryLevel:{MEMORY_LEVEL_MODERATE:0,MEMORY_LEVEL_LOW:1,MEMORY_LEVEL_CRITICAL:2}},ConfigurationConstant={ColorMode:{COLOR_MODE_LIGHT:1,COLOR_MODE_DARK:2,COLOR_MODE_NOT_SET:0}},Want={},common={};
+   export const appMemoryOptimizer={async evictFilePages(files){s.evictedPages=(s.evictedPages||[]).concat(files);}};
    export const rpc={};
    export class UIAbility {context={config:{fontSizeScale:1},resourceManager:{},getApplicationContext:()=>({setColorMode(){}})};callee={on(m,cb){s.callees=s.callees||{};s.callees[m]=cb;},off(m){if(s.callees)delete s.callees[m];}};}
-   export const window={};export const Strings={bind(){},refresh(){}};
+   export const window={};export const Strings={bind(){},refresh(){}};export const tr=(k)=>k;
    export const XiaoYiRuntimeContext={bind(){s.contextBound=(s.contextBound||0)+1;}};
    export const IntentSuggestionsService={async clearAll(){s.suggestionsCleared=(s.suggestionsCleared||0)+1;},scheduleStatusShare(ctx,p,w){s.scheduledSuggestions=s.scheduledSuggestions||[];s.scheduledSuggestions.push({ctx,p,w});},resetSchedule(){s.suggestionsScheduleReset=(s.suggestionsScheduleReset||0)+1;}};
    export const clearShortcutsOnForget=async()=>{};export const syncShortcutsOnStatus=()=>{};
@@ -35,15 +36,24 @@ registerHooks({
    export const nativeMeetingServices={async initialize(){s.meetingRefreshes=(s.meetingRefreshes||0)+1},setRecordingEvent(){},
      receive(parameters){if(parameters.personaMeetingType==='persona.meeting.reminder' && parameters.occurrence)s.meetingOpens=(s.meetingOpens||0)+1}};
    export const NOTIFICATION_ACTION='persona.notification.OPEN';export const nativeNotifications={refresh:()=>s.query};
-   export const LIVE_VIEW_ACTION='persona.liveview.OPEN';export const nativeLiveView={async stopNow(){}};
-   export const deviceFeatures={async background(){},async foreground(){}};
+   export const LIVE_VIEW_ACTION='persona.liveview.OPEN';export const LIVE_VIEW_BACKGROUND_GRACE_MS=15000;
+   export const nativeLiveView={setBackgroundGraceMs(){},async startOrUpdateRecording(){},async stopRecording(){},async receiveFleetEvent(){},async stopNow(){}};
+   export const DeviceFeatures={onVoiceLifecycle:undefined};
+   export const deviceFeatures={voiceActive:false,async background(){},async foreground(){},async stopBackgroundVoiceIfCancelled(){}};
    export const NativeDictation={cancelActive(){s.dictationStops++;}};
-   export const KnowledgeRecording={async backgroundAll(){s.recordingStops++;}};
+   export const KnowledgeRecording={onRecordingLiveEvent:undefined,onUploadLifecycle:undefined,hasActiveCapture(){return false;},async backgroundAll(){s.recordingStops++;}};
+   export const NativeRecording={onCaptureLifecycle:undefined,onPlaybackLifecycle:undefined};
+   export const TranscriptModel={snapshotPacker:undefined};
+   export const packTranscriptSnapshot=async()=>'{}';
+   export const HubTransport={setSessionPathPreference(){}};
+   export const nativeNetResilience={subscribe(){return()=>{};},start(){},stop(){}};
+   export const nativeBackgroundContinuity={initialize(){},onTaskCancelled(){return()=>{};},hasActiveMode(){return false;},async acquireContinuousTask(){return false;},async releaseContinuousTask(){},async runWithSuspendDelay(_r,fn){s.suspendDelays=(s.suspendDelays||0)+1;await fn();},async stopAll(){}};
+   export const nativePushKit={async initialize(){return false;},shutdown(){}};
    export const deviceLook={async initialize(){},async bind(owner){if(owner===undefined)s.lookUnbinds++;}};
    export const nativeEnvironment={update(){},bindWindow(){},unbindWindow(){}};
-   export const AgentViewCore={fallback:null};export function nativeAgentViews(input){return input;}
-   export const ClientModel={registerForgetHook(fn){s.forgetHooks=s.forgetHooks||[];s.forgetHooks.push(fn);s.forgetHook=async(id,ctx)=>{for(const h of s.forgetHooks)await h(id,ctx);};},registerStatusHook(fn){s.statusHooks=s.statusHooks||[];s.statusHooks.push(fn);s.statusHook=(p,w,ctx)=>{for(const h of s.statusHooks)h(p,w,ctx);};}};
-   export const client={get ready(){return s.ready;},set ready(value){s.ready=value;},appearance:0,get language(){return s.language;},announceLanguage(){s.localeAnnouncements++;},error:'',initialize:()=>s.init,activateForeground(){s.activated++;},async foregrounded(){s.foregrounded++;},async background(){s.background++;},async shutdown(){s.background++;},async openNotification(target){s.notifications.push(target);},openXiaoYiRoute(route){s.xiaoYiRoutes.push(route);},queueContinuation(){}};
+   export const AgentViewCore={fallback:null};export function nativeAgentViews(input){return input;}export function clearAgentListSortCaches(){}
+   export const ClientModel={registerForgetHook(fn){s.forgetHooks=s.forgetHooks||[];s.forgetHooks.push(fn);s.forgetHook=async(id,ctx)=>{for(const h of s.forgetHooks)await h(id,ctx);};},registerStatusHook(fn){s.statusHooks=s.statusHooks||[];s.statusHooks.push(fn);s.statusHook=(p,w,ctx)=>{for(const h of s.statusHooks)h(p,w,ctx);};},registerMemoryTrimHook(fn){s.memoryTrimHooks=s.memoryTrimHooks||[];s.memoryTrimHooks.push(fn);}};
+   export const client={get ready(){return s.ready;},set ready(value){s.ready=value;},appearance:0,get language(){return s.language;},announceLanguage(){s.localeAnnouncements++;},error:'',profile:{id:'',manager:''},initialize:()=>s.init,activateForeground(){s.activated++;},async foregrounded(){s.foregrounded++;},async background(){s.background++;},suspendBackgroundTransport(){},async shutdown(){s.background++;},async openNotification(target){s.notifications.push(target);},openXiaoYiRoute(route){s.xiaoYiRoutes.push(route);},queueContinuation(){},setPushRouteRegistered(){},handleNetworkResilienceEvent(){},trimMemory(level){s.trimmedMemory=(s.trimmedMemory||[]);s.trimmedMemory.push(level);}};
   `};
   if(url.endsWith('.ets')||url.endsWith('.ts'))return {format:'module',shortCircuit:true,source:stripTypeScriptTypes(readFileSync(new URL(url),'utf8').replace(/@ObservedV2\s*/g,'').replace(/@Trace\s+/g,''))};
   return next(url,context);
@@ -163,8 +173,22 @@ test('EntryAbility suspends HarmonyShare onBackground, resumes onForeground, and
  ability.onBackground();
  assert.equal(state.harmonyShareSuspended, 1);
  assert.equal(state.harmonyShareUnregistered, 0);
+ assert.equal(state.suspendDelays >= 1, true);
  ability.onForeground();
  assert.equal(state.harmonyShareResumed, 1);
  ability.onDestroy();
  assert.equal(state.harmonyShareUnregistered, 1);
+});
+
+test('EntryAbility.onMemoryLevel trims ClientModel caches and evicts native file pages under low/critical pressure', () => {
+ reset();
+ state.trimmedMemory = [];
+ state.evictedPages = [];
+ const ability = new EntryAbility();
+ ability.onMemoryLevel(0);
+ assert.deepEqual(state.trimmedMemory, [0]);
+ assert.deepEqual(state.evictedPages, []);
+ ability.onMemoryLevel(1);
+ assert.deepEqual(state.trimmedMemory, [0, 1]);
+ assert.deepEqual(state.evictedPages, ['libpersona_core_ohos.so', 'libpersona_ssh.so', 'libpersona_ssh_core.so']);
 });
