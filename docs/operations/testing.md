@@ -25,8 +25,8 @@ and scheduled post-merge CI are both required operational checks, not substitute
 `main-verify-fix-loop` (`docs/operations/main-verification.md`) also checks new main commits for Go build/vet and repository-rule
 failures and opens a bounded repair PR; the PR semantic-review/merge watcher does not repeat those full checks or own main repairs.
 
-`ci.yml` accepts only `workflow_dispatch`. Its `full` boolean defaults to **true**, so a plain dispatch runs all seven required
-platform lanes plus the independently reported Mac lane even on unchanged `main`; path filtering cannot silently turn a default run
+`ci.yml` accepts only `workflow_dispatch`. Its `full` boolean defaults to **true**, so a plain dispatch runs every platform lane
+even on unchanged `main`; path filtering cannot silently turn a default run
 into a collection of skipped jobs. Set `full=false` to use `lanes`: `all`, `auto` (diff against `origin/main`), or comma-separated
 `server,web,android,apple,core,runtimes,scripts`. `base` overrides the comparison for `auto`. Unknown lane names fail.
 Inspect selection locally with `python3 scripts/ci/paths.py --all` or `python3 scripts/ci/paths.py --base origin/main`.
@@ -42,10 +42,8 @@ gh workflow run apple-test.yml --ref main -f lane=macos
 gh workflow run pr-needs-issue.yml --ref main -f pr_number=<number>  # metadata enforcement
 ```
 
-The seven required lanes have independent reusable workflows. **CI required** rejects failed, cancelled, missing or unexpectedly skipped
-selected jobs, and any run whose path selection or guards did not succeed; it reads only the jobs' results, so it checks out one
-commit, not the whole history. iOS/Watch contributes to that aggregate; **Mac (non-blocking)** reports its actual independent result without
-`continue-on-error` and is not part of the aggregate. An unselected lane is never claimed as tested.
+Each lane has its own reusable workflow. **CI required** is `scripts/ci/required.py` (tests in `scripts/ci/test_ci.py`): it fails
+unless path selection and guards succeeded, every selected lane succeeded and every unselected one was skipped.
 All workflows except the image publisher accept only `workflow_dispatch` and, for reusable platform workflows, `workflow_call`.
 The image and Release publisher additionally retains `push` for **`v*` release tags**: Docker installations use its version and `latest` images, and the same tag gets a GitHub Release.
 No branch push or PR starts it. The issue-link Action also requires explicit dispatch from the default branch with a PR number.
@@ -70,12 +68,8 @@ A new file is named by the UTC second it is written, `YYYYMMDDHHMMSS_<name>.sql`
 a real time from 2026-11-18 00:00:00 UTC to a day after the check runs; a numbered `NNNN_<name>.sql` outside the frozen numbered
 files (up to `0561`) fails, whatever the base. Of two files of one set that share a version on the base, one may be renamed
 (`docs/server/server.md`, "Migrations").
-Each `_test.go` file under `server/` and `sdk/go/` has a committed count of `time.Sleep` calls (`scripts/ci/sleep_baseline.json`). The
-count may stay the same or go down, never up, and a new file starts at zero. Comments, string literals and a line carrying
-`// sleep-ok: <reason>` (the reason must be non-empty) do not count. `python3 scripts/ci/sleep_ratchet.py --update` only lowers
-the baseline; it refuses to raise a count or to add a file that still sleeps. See `docs/lessons/testing.md`.
-Each file under `web/src` has a committed count of hard-coded pixel font sizes (`text-[13px]`, `text-[length:13px]`, inline `fontSize: 13`, CSS `font-size: 13px`; tests excluded) in `scripts/ci/web_font_baseline.json`. `python3 scripts/ci/web_font_ratchet.py` (in `scripts/ci/guards.sh`) fails when a count rises or a new file has one; `--update` only lowers the baseline. Use the named sizes (`text-xs`, `text-sm`, the `--chat-*` variables) instead; the role table is `docs/design/task-cards.md` section 4.1.
-Both are count ratchets: only a rise fails, and lowering a baseline is tidying ("Count ratchets" below).
+The sleep (`scripts/ci/sleep_ratchet.py`; escape `// sleep-ok: <reason>`) and web font (`scripts/ci/web_font_ratchet.py`; use the
+named sizes of `docs/design/task-cards.md` section 4.1) ratchets are in "Count ratchets" below; their docstrings say what counts.
 Both ratchets also run when a PR merges (#7977): `scripts/hooks/merge-pr.sh` runs `scripts/ci/changed_ratchets.py --base <base sha> --head <head sha>`.
 It reads only the Go test files and `web/src` sources the PR changes and the baseline entries it edits, from Git objects and as the
 squash merge leaves them (`git merge-file` where `main` changed a file too), without a checkout. Each ratchet's own counting and
@@ -324,6 +318,8 @@ repair worker may not edit baselines (`docs/operations/main-verification.md`), s
 | --- | --- | --- | --- | --- |
 | Fixed sleeps | `time.Sleep` calls per Go test file under `server/` and `sdk/go/` | `scripts/ci/sleep_baseline.json` | `scripts/ci/sleep_ratchet.py` (guards, check-fast, merge) | `--update` |
 | Web font sizes | hard-coded px font sizes per `web/src` file | `scripts/ci/web_font_baseline.json` | `scripts/ci/web_font_ratchet.py` (guards, merge) | `--update` |
+| Web design tokens | per `web/src` file and kind (token files exempt): hex colors, `rounded-[…]`, `shadow-[…]`, `duration-` / `delay-` / `ease-` / `animate-[…]`, and `sticky` beside `overflow-hidden` in one class list | `scripts/ci/web_token_baseline.json` | `scripts/ci/web_token_ratchet.py` (guards) | `--update` |
+| Web e2e waits | `networkidle` per browser end-to-end script (`scripts/test/*_e2e.py`, `web/e2e/`) | `scripts/ci/web_e2e_wait_baseline.json` | `scripts/ci/web_e2e_wait_ratchet.py` (guards) | `--update` |
 | Prompt language | CJK prompt templates without language handling | `scripts/ci/prompt_language_baseline.json` | `scripts/ci/prompt_language_ratchet.py` (guards) | `--update` |
 | Migration enums | columns the migrations leave unchecked, named `table.column` per set: a text column named `*status`, `*kind`, `*state`, `*role`, `*phase` or `*outcome` with no CHECK on it (one a later migration adds, `NOT VALID` included, counts), and a `json` / `jsonb` column with neither a CHECK on it nor an `opaque: <reason>` comment on its line, the lines just before it or `COMMENT ON COLUMN`; replayed from the SQL with no database, generated columns left out, no ignore marker (`docs/plans/plan-typed-core.md`, step P9) | `scripts/ci/migration_enum_baseline.json` | `scripts/ci/migration_enum_check.py` (guards) | `--update` |
 | Hub hard-coded text | CJK string literals per hub and command-line file | `server/internal/i18n/hardcoded-baseline.json`, `server/internal/i18n/hardcoded-terminal-baseline.json` | `TestHardcodedChineseBaseline`, `TestHardcodedTerminalBaseline` (server lane) | `UPDATE_I18N_BASELINE=1` |
@@ -2192,15 +2188,8 @@ Without the variable the tests skip. Safety:
 
 ## New-user copy guard (`scripts/test/test_onboarding_copy.py`, #287)
 
-Onboarding copy (guide cards, main-chat errors, login, add computer, model wizard, empty states) must not mention hub.json, token (pairing code allowed), jq, personad, TLS, node, herdr,
-launcher, localhost, `~/.` ([onboarding.md](../assistant/onboarding.md) 8.1). `SCOPES` at file top: web/hub i18n in three languages, Android prefixed keys in `values` / `values-zh` / `values-ja`,
-Chinese literals in some iOS/Mac Swift files (Apple has no catalog yet). Placeholders like `{name}`, `%1$s` excluded.
-
-- Legitimate advanced/details wording goes in `ALLOW`, with location/reason.
-- Known issues being fixed go in `PENDING`, issue/design work item (Android #4032, iOS M2–M4). Fixed entries trigger Remove from PENDING; no new violations added.
-- Add new onboarding catalogs/key prefixes to `SCOPES`.
-
-CI Scripts tests includes it; local `cd scripts/test && python3 -m unittest -v test_onboarding_copy`.
+Beginner-facing copy may not name setup internals ([onboarding.md](../assistant/onboarding.md) 8.1). The banned words and
+`SCOPES` / `ALLOW` / `PENDING` are in the test's docstring; run `cd scripts/test && python3 -m unittest -v test_onboarding_copy`.
 
 ## Privacy scan
 

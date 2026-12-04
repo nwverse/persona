@@ -344,7 +344,9 @@ extension MeetingSpeaker.Deps {
 
     func realtimeRoute(api: APIClient, group: String, probe: VoiceSupport.Probe, now: Date = .now) async -> MeetingVoiceRoute? {
         guard let voice = VoiceAvailability.pick(probe.extensions), case .info(let info)? = probe.info, Self.speaks(info) else { return nil }
-        let key = group + "\u{0}" + voice.id
+        // The extension's manager: its use, its models and `speak` name it (none for the default's).
+        let api = api.voiceManager(probe.manager)
+        let key = group + "\u{0}" + (probe.manager ?? "") + "\u{0}" + voice.id
         let model: String?
         if let kept = models[key], now.timeIntervalSince(kept.at) < Self.ttl {
             model = kept.model
