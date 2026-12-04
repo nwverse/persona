@@ -618,12 +618,16 @@ func TestTimedOutDefaultSendIsStillRecorded(t *testing.T) {
 	if rows, err := database.ListTodoDecisions(context.Background(), todo.ID, true); err != nil || len(rows) != 1 || rows[0].Source != db.DecisionAgent {
 		t.Fatalf("decisions after the timed-out send: %+v, %v", rows, err)
 	}
+	// A restarted service reads the question as answered, so no sweep claims its default again (a claim is saved before
+	// its send goes out, so a second one would show here whatever the delivery's timing).
 	again := newAskTodoEnv(t, database)
-	if a, ok := again.s.askTodoOf(context.Background(), todo.ID); !ok || a.AnsweredAt.IsZero() {
-		t.Fatalf("stored after the timed-out send: %+v (found %v)", a, ok)
+	later := time.Now().Add(8 * time.Hour)
+	stored, ok := again.s.askTodoOf(context.Background(), todo.ID)
+	if !ok || stored.AnsweredAt.IsZero() || askTodoDeadlineDue(stored, later) {
+		t.Fatalf("stored after the timed-out send: %+v (found %v)", stored, ok)
 	}
-	again.s.sweepAskDeadlines(time.Now().Add(8 * time.Hour))
-	if got := again.told("c1x1x1"); len(got) != 0 {
-		t.Fatalf("the default was sent again after a restart: %q", got)
+	again.s.sweepAskDeadlines(later)
+	if a, _ := again.s.askTodoOf(context.Background(), todo.ID); !a.ClaimedAt.IsZero() || !a.DueAt.Equal(stored.DueAt) {
+		t.Fatalf("the default was claimed again after a restart: %+v", a)
 	}
 }
