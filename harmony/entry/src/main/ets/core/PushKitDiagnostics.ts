@@ -65,7 +65,7 @@ export function normalizePushKitStatus(
   registered: boolean,
   hasToken: boolean
 ): PushKitDiagnosticsStatus {
-  if (hasToken && (registered || status === 'registered')) return 'registered';
+  if (hasToken && registered) return 'registered';
   if (hasToken) return 'token_ready';
   if (status === 'unavailable') return 'unavailable';
   return 'idle';

@@ -121,20 +121,34 @@ export class NativePushKit {
       const raw = await pushService.getToken();
       const next = typeof raw === 'string' ? raw.trim() : '';
       if (!next) {
-        this.token = '';
-        this.registered = false;
-        this.status = 'unavailable';
+        if (!this.token && !this.registered) {
+          this.token = '';
+          this.registered = false;
+          this.status = 'unavailable';
+        } else {
+          this.status = this.registered ? 'registered' : 'token_ready';
+        }
       } else if (next !== this.token) {
+        const wasRegistered = this.registered;
         this.token = next;
         this.registered = false;
         this.status = 'token_ready';
+        if (wasRegistered) {
+          try {
+            this.callbacks?.onRegistrationChange?.(false, next);
+          } catch (_) {}
+        }
       } else {
         this.status = this.registered ? 'registered' : 'token_ready';
       }
     } catch (_) {
-      this.token = '';
-      this.registered = false;
-      this.status = 'unavailable';
+      if (!this.token && !this.registered) {
+        this.token = '';
+        this.registered = false;
+        this.status = 'unavailable';
+      } else {
+        this.status = this.registered ? 'registered' : 'token_ready';
+      }
     }
     return this.diagnosticsSnapshot();
   }

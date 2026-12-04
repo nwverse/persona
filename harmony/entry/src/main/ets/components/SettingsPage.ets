@@ -208,7 +208,6 @@ export struct SettingsPage {
   @Local private postPairingNetworkOpen: boolean = false;
   @Local private meetingTapesOpen: boolean = false;
   @Local private pushKitInspectBusy: boolean = false;
-  @Local private pushKitSnapshot: PushKitDiagnosticsSnapshot | null = null;
   private extensionTrustSeq: number = 0;
   private mailSettingsSeq: number = 0;
   private feishuSettingsSeq: number = 0;
@@ -268,7 +267,6 @@ export struct SettingsPage {
   private basePage(): string { return this.page==='models' ? 'models_catalog' : this.page === 'extension_detail' || this.page === 'extension_catalog' ? 'extensions' : this.page === 'connector_detail' ? 'connectors' : this.page === 'channel_detail' ? 'channels' : this.page; }
   private async loadSettingsPage(): Promise<void> {
     if (!this.mounted || !this.active) return;
-    this.pushKitSnapshot = null;
     if (this.page === 'notifications') this.notificationsStore.configure(this.model);
     if (this.page === 'integrations' || this.page === 'assistant_watches') return;
     if (this.page === 'machines') { await this.loadMachineDirectory(); return; }
@@ -4013,7 +4011,7 @@ export struct SettingsPage {
 
   @Builder candidateAddressesHeader() { PhoneSectionTitle({ text: tr('candidate_addresses') }) }
   private pushKitSnapshotView(): PushKitDiagnosticsSnapshot {
-    return this.pushKitSnapshot ?? this.model.pushKitDiagnosticsSnapshot();
+    return this.model.pushKitDiagnosticsSnapshot();
   }
   private pushKitStatusLabelKey(status: string): string {
     if (status === 'registered') return 'pushkit_diag_status_registered';
@@ -4031,10 +4029,7 @@ export struct SettingsPage {
     Haptics.selection();
     this.pushKitInspectBusy = true;
     try {
-      const snap = await this.model.inspectPushKitToken();
-      if (this.mounted) {
-        this.pushKitSnapshot = snap;
-      }
+      await this.model.inspectPushKitToken();
     } finally {
       if (this.mounted) {
         this.pushKitInspectBusy = false;
@@ -4201,7 +4196,7 @@ export struct SettingsPage {
                 .minFontScale(Tokens.typeMinScale('buttonSecondary'))
                 .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
                 .enabled(!this.pushKitInspectBusy)
-                .accessibilityText(tr('pushkit_diag_inspect_button'))
+                .accessibilityText(this.pushKitInspectBusy ? tr('pushkit_diag_inspecting_button') : tr('pushkit_diag_inspect_button'))
                 .onClick(() => { void this.inspectPushKitDiagnostics(); })
                 .id('settings.diagnostics.pushkit.inspect')
               Button(tr('pushkit_diag_copy_button'))

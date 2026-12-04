@@ -89,7 +89,8 @@ globalThis.__w35aSdk = sdkMock;
 const {
   buildPushKitDiagnosticsSnapshot,
   computePushKitTokenFingerprint,
-  maskPushKitToken
+  maskPushKitToken,
+  normalizePushKitStatus
 } = await import('../entry/src/main/ets/core/PushKitDiagnostics.ts');
 
 const { NativePushKit } = await import('../entry/src/main/ets/platform/NativePushKit.ets');
@@ -137,16 +138,35 @@ test('1. PushKitDiagnostics pure core masks tokens and builds non-reversible FNV
   });
   assert.equal(regSnap.status, 'registered');
   assert.equal(regSnap.registered, true);
+
+  assert.equal(normalizePushKitStatus('registered', false, true), 'token_ready');
+  const mismatchedSnap = buildPushKitDiagnosticsSnapshot({
+    status: 'registered',
+    registered: false,
+    token: 'A1B2C3MNO9W9X0'
+  });
+  assert.equal(mismatchedSnap.status, 'token_ready');
+  assert.equal(mismatchedSnap.registered, false);
 });
 
-test('2. NativePushKit.inspectToken() reads locally on-demand without calling Hub registerToken or logging raw tokens', async () => {
+test('2. NativePushKit.inspectToken() reads locally on-demand, preserves registered state on transient offline failure, and syncs rotation', async () => {
   sdkMock.token = 'A1B2C3D4E5F6G7H8I9J0W9X0';
   sdkMock.shouldThrow = false;
   sdkMock.getTokenCalls = 0;
   sdkMock.hilogCalls = [];
 
+  // Cold empty inspectToken() failure -> unavailable
+  const coldPush = new NativePushKit();
+  sdkMock.shouldThrow = true;
+  const coldUnavailable = await coldPush.inspectToken();
+  assert.equal(coldUnavailable.status, 'unavailable');
+  assert.equal(coldUnavailable.hasToken, false);
+  assert.equal(coldUnavailable.registered, false);
+  assert.equal(coldPush.getTokenForCopy(), '');
+  sdkMock.shouldThrow = false;
+
   let hubRegisterCalls = 0;
-  let registrationCallbackCalls = 0;
+  const registrationEvents = [];
   const push = new NativePushKit();
   await push.registerWithHub(async () => {
     hubRegisterCalls++;
@@ -156,9 +176,8 @@ test('2. NativePushKit.inspectToken() reads locally on-demand without calling Hu
 
   const beforeSnap = push.diagnosticsSnapshot();
   assert.equal(beforeSnap.status, 'idle');
-  assert.equal(sdkMock.getTokenCalls, 0);
 
-  // Bind callbacks manually via initialize() first, then swap token and inspectToken()
+  // Bind callbacks via initialize(), then swap token and inspectToken()
   await push.initialize(
     {},
     {
@@ -166,31 +185,30 @@ test('2. NativePushKit.inspectToken() reads locally on-demand without calling Hu
         hubRegisterCalls++;
         return true;
       },
-      onRegistrationChange: () => {
-        registrationCallbackCalls++;
+      onRegistrationChange: (registered, token) => {
+        registrationEvents.push({ registered, token });
       }
     }
   );
   assert.equal(hubRegisterCalls, 1);
-  assert.equal(registrationCallbackCalls, 1);
+  assert.equal(registrationEvents.length, 1);
   assert.equal(push.registered, true);
 
-  // Now simulate a rotated token on device and invoke on-demand inspectToken()
+  // Rotated token on device during inspectToken() notifies onRegistrationChange(false, next) without calling registerToken
   sdkMock.token = 'Z9Y8X7W6V5U4T3S2R1Q0K9L0';
   const callsBeforeInspect = hubRegisterCalls;
-  const regEventsBeforeInspect = registrationCallbackCalls;
   const inspected = await push.inspectToken();
 
   assert.equal(hubRegisterCalls, callsBeforeInspect, 'inspectToken must NEVER send token to Hub');
-  assert.equal(registrationCallbackCalls, regEventsBeforeInspect, 'inspectToken must NEVER trigger Hub registration');
   assert.equal(sdkMock.hilogCalls.length, 0, 'inspectToken must NEVER log raw tokens to hilog');
   assert.equal(inspected.hasToken, true);
   assert.equal(inspected.maskedToken, 'Z9Y8X7...K9L0');
   assert.equal(inspected.status, 'token_ready');
   assert.equal(inspected.registered, false);
+  assert.deepEqual(registrationEvents.at(-1), { registered: false, token: 'Z9Y8X7W6V5U4T3S2R1Q0K9L0' });
   assert.equal(push.getTokenForCopy(), 'Z9Y8X7W6V5U4T3S2R1Q0K9L0');
 
-  // Same token while already registered preserves registered state
+  // Re-register with Hub, then verify same token preserves registered state
   await push.registerWithHub(async () => {
     hubRegisterCalls++;
     return true;
@@ -199,13 +217,24 @@ test('2. NativePushKit.inspectToken() reads locally on-demand without calling Hu
   assert.equal(reInspected.status, 'registered');
   assert.equal(reInspected.registered, true);
 
-  // Unavailable fallback clears token safely
+  // Offline/transient failure while already registered preserves token & registered === true
+  const eventsBeforeOffline = registrationEvents.length;
   sdkMock.shouldThrow = true;
-  const unavailable = await push.inspectToken();
-  assert.equal(unavailable.status, 'unavailable');
-  assert.equal(unavailable.hasToken, false);
-  assert.equal(unavailable.maskedToken, '');
-  assert.equal(push.getTokenForCopy(), '');
+  const offlineThrowSnap = await push.inspectToken();
+  assert.equal(offlineThrowSnap.status, 'registered');
+  assert.equal(offlineThrowSnap.registered, true);
+  assert.equal(offlineThrowSnap.hasToken, true);
+  assert.equal(offlineThrowSnap.maskedToken, 'Z9Y8X7...K9L0');
+  assert.equal(push.getTokenForCopy(), 'Z9Y8X7W6V5U4T3S2R1Q0K9L0');
+  assert.equal(registrationEvents.length, eventsBeforeOffline);
+
+  sdkMock.shouldThrow = false;
+  sdkMock.token = '';
+  const offlineEmptySnap = await push.inspectToken();
+  assert.equal(offlineEmptySnap.status, 'registered');
+  assert.equal(offlineEmptySnap.registered, true);
+  assert.equal(push.getTokenForCopy(), 'Z9Y8X7W6V5U4T3S2R1Q0K9L0');
+  assert.equal(registrationEvents.length, eventsBeforeOffline);
 });
 
 test('3. SettingsPage & ClientModel PushKit Diagnostics obey privacy, a11y >=44vp, FlexWrap, and 4-Morph invariants', () => {
@@ -220,9 +249,11 @@ test('3. SettingsPage & ClientModel PushKit Diagnostics obey privacy, a11y >=44v
   assert.match(settingsSrc, /\.id\('settings\.diagnostics\.pushkit\.copy'\)/);
   assert.match(settingsSrc, /Tokens\.controlBar/);
   assert.match(settingsSrc, /Flex\(\{\s*wrap:\s*FlexWrap\.Wrap/);
-  assert.match(settingsSrc, /accessibilityText\(tr\('pushkit_diag_inspect_button'\)\)/);
+  assert.match(settingsSrc, /accessibilityText\(this\.pushKitInspectBusy \? tr\('pushkit_diag_inspecting_button'\) : tr\('pushkit_diag_inspect_button'\)\)/);
   assert.match(settingsSrc, /accessibilityText\(tr\('pushkit_diag_copy_button'\)\)/);
   assert.match(settingsSrc, /pasteboard\.getSystemPasteboard\(\)/);
+  assert.doesNotMatch(settingsSrc, /@Local\s+private\s+pushKitSnapshot/);
+  assert.match(settingsSrc, /private pushKitSnapshotView\(\):\s*PushKitDiagnosticsSnapshot\s*\{\s*return this\.model\.pushKitDiagnosticsSnapshot\(\);/);
 
   // Must not auto-inspect on appear or page load
   const appearSlice = settingsSrc.slice(settingsSrc.indexOf('aboutToAppear():'), settingsSrc.indexOf('private async loadLook()'));
