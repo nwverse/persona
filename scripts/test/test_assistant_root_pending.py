@@ -32,21 +32,64 @@ class AddedFilesTests(unittest.TestCase):
 
 class RowsTests(unittest.TestCase):
     def test_rows_read_sorted_and_problems_named(self):
-        rows, problems = arp.read_rows("# lead\nsrc_files 12 b.go\nservice_fields issue-9 owned  # reserved\n"
-                                       "test_files 3 a_test.go\nsrc_files pr-1 c.go\n")
+        rows, cutoff, problems = arp.read_rows("# lead\ncutoff 22570\nsrc_files 12 b.go\n"
+                                               "service_fields issue-9 owned  # reserved\ntest_files 3 a_test.go\n"
+                                               "src_files pr-1 c.go\ncutoff 9\nservice_fields 4 kb.sent\n")
         self.assertEqual(rows, [("src_files", "12", "b.go"), ("service_fields", "issue-9", "owned"),
-                                ("test_files", "3", "a_test.go")])
-        self.assertEqual(len(problems), 1)
-        self.assertIn("line 5", problems[0])
-        self.assertEqual(arp.compose(["# lead"], rows + [("src_files", "4", "b.go"), ("src_files", "12", "b.go")]),
-                         "# lead\nsrc_files 12 b.go\nsrc_files 4 b.go\ntest_files 3 a_test.go\n"
-                         "service_fields issue-9 owned\n")
+                                ("test_files", "3", "a_test.go"), ("service_fields", "4", "kb.sent")])
+        self.assertEqual(cutoff, 22570)
+        self.assertEqual(len(problems), 2)
+        self.assertIn("line 6", problems[0])
+        self.assertIn("line 7", problems[1])
+        self.assertEqual(arp.compose(["# lead"], 22570, rows + [("src_files", "4", "b.go"), ("src_files", "12", "b.go")]),
+                         "# lead\ncutoff 22570\nsrc_files 12 b.go\nsrc_files 4 b.go\ntest_files 3 a_test.go\n"
+                         "service_fields 4 kb.sent\nservice_fields issue-9 owned\n")
 
     def test_the_committed_file_reads_and_reserves_the_owner_words_wiring(self):
-        rows, problems = arp.read_rows((ROOT / arp.PENDING).read_text())
+        rows, cutoff, problems = arp.read_rows((ROOT / arp.PENDING).read_text())
         self.assertEqual(problems, [])
+        self.assertGreater(cutoff, 22545)
         self.assertIn(("src_files", "issue-22393", "ownerwords_wire.go"), rows)
+        self.assertIn(("service_fields", "issue-22393", "ownerwords"), rows)
         self.assertEqual(rows, arp.sort_rows(rows))
+
+    def test_changed_sources_are_the_root_non_test_files_still_there(self):
+        status = "\n".join([
+            "M\tserver/internal/assistant/kb.go",
+            "A\tserver/internal/assistant/new.go",
+            "M\tserver/internal/assistant/kb_test.go",
+            "D\tserver/internal/assistant/gone.go",
+            "M\tserver/internal/assistant/knowledge/digest.go",
+            "R090\tserver/internal/assistant/old.go\tserver/internal/assistant/moved.go",
+        ])
+        self.assertEqual(arp.changed_sources(status), [arp.ROOT_PKG + n for n in ("kb.go", "new.go", "moved.go")])
+
+
+class WriteRefusesADriftedCheckoutTests(unittest.TestCase):
+    """pending --write sets the baseline from the checkout and the rows from --base: a checkout whose root package is
+    not --base's (here a base with a test file the checkout lacks) is refused before anything is read from GitHub."""
+
+    def test_refused(self):
+        calls = []
+
+        def run(args, timeout, tries=1, cwd=None):
+            calls.append(args)
+            if args[:2] == ["git", "rev-parse"]:
+                return "0123abc\n"
+            if args[:2] == ["git", "diff"]:
+                return "server/internal/assistant/inbox_agent_prefix_test.go\nserver/internal/assistant/sub/x.go\n"
+            if args[:2] == ["git", "ls-files"]:
+                return ""
+            raise AssertionError("ran %r" % (args,))
+
+        saved = (arp.name_freezes.run, arp.name_freezes.on_base)
+        arp.name_freezes.run, arp.name_freezes.on_base = run, lambda base, path: False
+        try:
+            self.assertEqual(arp.root_drift("0123abc"), ["inbox_agent_prefix_test.go"])
+            self.assertEqual(arp.main(["pending", "--write", "--base", "0123abc"]), 1)
+        finally:
+            arp.name_freezes.run, arp.name_freezes.on_base = saved
+        self.assertFalse(any(args[0] == "gh" for args in calls))
 
     def test_the_baseline_is_set_in_place(self):
         text = "# h\nsrc_files        1055\nsrc_lines        412665  # printed\n"

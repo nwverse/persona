@@ -9,19 +9,24 @@ assistant_root_pending.txt beside it: one row "<key> <ref> <name>" per file (src
 one only while its name is in the tree. Rows only come off:
 
     python3 scripts/test/assistant_root_pending.py pending           # the rows the open PRs need now (gh, git, go)
-    python3 scripts/test/assistant_root_pending.py pending --write   # the day the ratchet lands: both files rewritten
+    python3 scripts/test/assistant_root_pending.py pending --write   # the day the ratchet lands, on --base: both files
     python3 scripts/test/assistant_root_pending.py fold              # what fold --write would change (gh, go)
     python3 scripts/test/assistant_root_pending.py fold --write      # on a checkout of main: rows whose refs closed off
 
 `pending` reads each open PR's head, fetched from origin by its commit (objects only), as name_freezes.py does, and a
 draft whose head commit is more than --idle-days old is left out. A PR's files are the root .go files git finds added
 between its merge base with --base and its head, or renamed or copied there from outside the root, that --base lacks.
-Its fields are the names of Service's fields at its head that neither its merge base nor --base has; the archguard test
-reads them (-assistant-root-names), so they are the names the ratchet counts. --write is for the day the ratchet lands
-(--base lacks the pending file): it writes the rows found, keeps the issue-N rows, and sets the baseline to the tree's
-counts. Once the file is on --base, `pending` only reports: a later PR gets no row.
+Its fields are the Service fields (Service's own and the unexported fields of the root structs it holds, "<field>.<sub>")
+its head has that neither its merge base nor --base has. The archguard test reads them (-assistant-root-names) from the
+root files the PR changed, at its head and at its merge base, with the types they lack read from this checkout, so
+they are the names the ratchet counts. --write is for the day the ratchet lands (--base lacks the pending file) and
+needs the checkout's root package to be --base's: it writes the rows found, keeps the issue-N rows, sets the cutoff to
+the highest issue or PR number now, and sets the baseline to the checkout's counts. Run it right before the ratchet
+merges: a root file that lands on --base in between is in neither the baseline nor a row, and fails main. Once the
+file is on --base, `pending` only reports: a later PR gets a row only on request (#7891), if numbered at most the
+cutoff.
 
-`fold` looks at each row's ref: a PR or issue still open keeps the row. Once every ref of a name has closed, the name's
+`fold` keeps the cutoff and looks at each row's ref: a PR or issue still open keeps the row. Once every ref of a name has closed, the name's
 rows come off, and if the tree has the name (its PR merged) the baseline takes it in: one more in the baseline, one row
 less, so the limit stays. A name the tree lacks just comes off. Run it on an up-to-date checkout of main and send the
 result as a PR of its own. scripts/ci/lower_baselines.py --only assistant-root lowers the numbers afterwards.
@@ -51,10 +56,13 @@ HEADER = """\
 # Allowances of the assistant root ratchet (docs/server/architecture.md "The assistant root package"): one row
 # "<key> <ref> <name>" per file or Service field a PR open the day the ratchet landed adds to server/internal/assistant
 # (ref its number), or that an issue reserved (issue-N). A row raises its key's limit by one only while its name is in
-# the tree. Rows only come off: python3 scripts/test/assistant_root_pending.py fold --write. Written by
-# `pending --write` on {day}; drafts idle more than {idle} days left out."""
+# the tree. Rows come off: python3 scripts/test/assistant_root_pending.py fold --write. The only row added later is one
+# a PR numbered at most the cutoff (the highest number the day the ratchet landed) was granted on request in #7891.
+# Written by `pending --write` on {day}; drafts idle more than {idle} days left out."""
 
 ROW = re.compile(r"^(src_files|test_files|service_fields)\s+([1-9][0-9]*|issue-[1-9][0-9]*)\s+(\S+)\s*(?:#.*)?$")
+CUTOFF = re.compile(r"^cutoff\s+([1-9][0-9]*)\s*(?:#.*)?$")
+LATEST = "repos/{owner}/{repo}/issues?state=all&sort=created&direction=desc&per_page=1"  # PRs are issues too
 COUNT = re.compile(r"(?m)^([a-z_]+)([ \t]+)([0-9]+)")
 
 
@@ -85,27 +93,30 @@ def file_key(name):
 
 
 def read_rows(text):
-    """(rows, problems): the pending file's rows as (key, ref, name) and the lines that are not rows."""
-    rows, problems = [], []
+    """(rows, cutoff, problems): the pending file's rows as (key, ref, name), its cutoff (0 without one) and the lines
+    that are neither."""
+    rows, cutoff, problems = [], 0, []
     for number, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        match = ROW.match(line)
-        if match is None:
-            problems.append("line %d is not \"<key> <ref> <name>\": %r" % (number, raw))
+        match, cut = ROW.match(line), CUTOFF.match(line)
+        if cut is not None and not cutoff:
+            cutoff = int(cut.group(1))
+        elif match is None:
+            problems.append("line %d is not \"<key> <ref> <name>\" or the one \"cutoff <N>\": %r" % (number, raw))
         else:
             rows.append(match.groups())
-    return rows, problems
+    return rows, cutoff, problems
 
 
 def sort_rows(rows):
     return sorted(set(rows), key=lambda r: (NAMED.index(r[0]), r[2], r[1]))
 
 
-def compose(lead, rows):
-    """The pending file's text: its leading comment, then the rows, sorted by key, name and ref."""
-    body = ["%s %s %s" % row for row in sort_rows(rows)]
+def compose(lead, cutoff, rows):
+    """The pending file's text: its leading comment, the cutoff, then the rows, sorted by key, name and ref."""
+    body = (["cutoff %d" % cutoff] if cutoff else []) + ["%s %s %s" % row for row in sort_rows(rows)]
     return "\n".join(list(lead) + body) + "\n"
 
 
@@ -178,8 +189,29 @@ def go_names(work, trees):
     return names, counts
 
 
+def changed_sources(name_status):
+    """The paths of the root's non-test .go files `git diff --name-status` output has at the diff's new side."""
+    out = []
+    for line in name_status.splitlines():
+        path = line.split("\t")[-1]
+        if line[:1] != "D" and in_root(path) and not path.endswith("_test.go"):
+            out.append(path)
+    return out
+
+
+def tree_at(revision, paths):
+    """{file name: text} of the paths at revision (one it lacks is left out), with service.go always there."""
+    files = {}
+    for path in sorted(set(paths) | {SERVICE}):
+        text = name_freezes.show(revision, path)
+        if text is not None:
+            files[in_root(path)] = text
+    return files
+
+
 def pending_rows(base, prs, idle_days, work, log=sys.stderr):
-    """(rows, counts): the rows the counted open PRs need against base, and this checkout's counts."""
+    """(rows, counts): the rows the counted open PRs need against base, and this checkout's counts (this checkout's
+    root package is base's: root_drift)."""
     counted = name_freezes.counted(prs, ROOT_PKG, idle_days, log=log)
     name_freezes.fetch(counted)
     at_base = set(name_freezes.run(["git", "ls-tree", "--name-only", base, ROOT_PKG], 60).split())
@@ -190,21 +222,34 @@ def pending_rows(base, prs, idle_days, work, log=sys.stderr):
         status = name_freezes.run(["git", "diff", "--name-status", "--find-renames", mb, pr.head, "--", ROOT_PKG], 120)
         files = [n for n in added_files(status) if n not in at_base]
         rows += [(file_key(n), str(pr.number), n) for n in files]
-        if any(line.split("\t")[-1] == SERVICE for line in status.splitlines()):
-            head, old = name_freezes.show(pr.head, SERVICE), name_freezes.show(mb, SERVICE)
-            if head is not None:
-                trees["%d-head" % pr.number] = {"service.go": head}
-                trees["%d-base" % pr.number] = {"service.go": old or "package assistant\n"}
-                touched.append(pr.number)
-        print("#%d: %d root file(s) added%s" % (pr.number, len(files), ", touches service.go" if pr.number in touched
-                                                 else ""), file=log)
-    trees["base"] = {"service.go": name_freezes.show(base, SERVICE) or "package assistant\n"}
+        sources = changed_sources(status)
+        if sources:
+            # Only the files the PR changed; the archguard test reads the types they lack from this checkout.
+            trees["%d-head" % pr.number] = tree_at(pr.head, sources)
+            trees["%d-base" % pr.number] = tree_at(mb, sources) or {"service.go": "package assistant\n"}
+            touched.append(pr.number)
+        print("#%d: %d root file(s) added, %d source file(s) changed" % (pr.number, len(files), len(sources)),
+              file=log)
     names, counts = go_names(work, trees)
     fields = lambda tree: {n for k, n in names.get(tree) or () if k == "service_fields"}  # noqa: E731
     for number in touched:
-        added = fields("%d-head" % number) - fields("%d-base" % number) - fields("base")
+        added = fields("%d-head" % number) - fields("%d-base" % number) - fields("self")
         rows += [("service_fields", str(number), n) for n in sorted(added)]
     return sort_rows(rows), counts
+
+
+def root_drift(base):
+    """The root .go files this checkout's working tree has other than base has them: changed, added, gone, or not
+    tracked. `pending --write` sets the baseline from the checkout and the rows from base, so they must be one tree."""
+    changed = name_freezes.run(["git", "diff", "--name-only", "--no-renames", base, "--", ROOT_PKG], 120).split()
+    loose = name_freezes.run(["git", "ls-files", "--others", "--exclude-standard", "--full-name", "--", ROOT_PKG],
+                             60).split()
+    return sorted({in_root(p) for p in changed + loose if in_root(p)})
+
+
+def latest_number():
+    """The highest issue or PR number now."""
+    return int(name_freezes.run(["gh", "api", LATEST, "--jq", ".[0].number"], 60, tries=3).strip())
 
 
 def issue_open(number):
@@ -225,7 +270,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     baseline_path, pending_path = ROOT / BASELINE, ROOT / PENDING
     text = pending_path.read_text() if pending_path.exists() else ""
-    listed, problems = read_rows(text)
+    listed, cutoff, problems = read_rows(text)
     if problems:
         print("fix %s first:\n%s" % (PENDING, "\n".join(problems)), file=sys.stderr)
         return 1
@@ -233,6 +278,13 @@ def main(argv=None):
         if args.command == "pending":
             base = name_freezes.run(["git", "rev-parse", "--verify", args.base + "^{commit}"], 60).strip()
             landed = name_freezes.on_base(base, PENDING)
+            drift = root_drift(base) if args.write else []
+            if drift:
+                print("pending --write sets the baseline from this checkout and the rows from %s, but the checkout's "
+                      "root package differs from it in %d file(s) (%s): rebase onto %s first" % (
+                          args.base, len(drift), ", ".join(drift[:5]) + (" ..." if len(drift) > 5 else ""),
+                          args.base), file=sys.stderr)
+                return 1
             prs = name_freezes.open_prs([ROOT_PKG])
             rows, counts = pending_rows(base, prs, args.idle_days, os.path.join(work, "trees"))
             reserved = [r for r in listed if r[1].startswith("issue-")]
@@ -248,10 +300,11 @@ def main(argv=None):
                 print("%s is on %s already: rows only come off now (fold --write); a later PR gets none" % (
                     PENDING, args.base), file=sys.stderr)
                 return 1
+            cutoff = latest_number()
             pending_path.write_text(compose(HEADER.format(day=date.today().isoformat(), idle=args.idle_days)
-                                            .splitlines(), rows))
+                                            .splitlines(), cutoff, rows))
             baseline_path.write_text(set_baseline(baseline_path.read_text(), counts))
-            print("%s: %d rows; %s set to the counts now: %s" % (PENDING, len(rows), BASELINE, " ".join(
+            print("%s: %d rows, cutoff %d; %s set to the counts now: %s" % (PENDING, len(rows), cutoff, BASELINE, " ".join(
                 "%s %d" % kv for kv in sorted(counts.items()))), file=sys.stderr)
             return 0
         if args.write and name_freezes.run(["git", "rev-parse", "HEAD"], 60).strip() != name_freezes.run(
@@ -277,7 +330,7 @@ def main(argv=None):
         print("== %d rows kept, %d off" % (len(rows), len(listed) - len(rows)))
         if not args.write or rows == sort_rows(listed):
             return 0
-        pending_path.write_text(compose(lead_of(text), rows))
+        pending_path.write_text(compose(lead_of(text), cutoff, rows))
         baseline_path.write_text(set_baseline(baseline_text, baseline))
         print("rewrote %s and %s" % (PENDING, BASELINE), file=sys.stderr)
         return 0

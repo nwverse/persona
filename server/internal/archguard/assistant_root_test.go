@@ -27,8 +27,9 @@ import (
 // The PRs open the day the ratchet landed keep their room: testdata/assistant_root_pending.txt has a row
 // "<key> <ref> <name>" for each file or Service field one adds (ref a PR number, or issue-N for room an issue reserved).
 // A row adds one to its key's limit only while its file or field is in the tree, so the room is that PR's alone. Rows
-// only come off: python3 scripts/test/assistant_root_pending.py fold takes a landed one into the baseline (one row
-// less, one more in the baseline: the limit stays) and drops one whose PR closed without it.
+// come off: python3 scripts/test/assistant_root_pending.py fold takes a landed one into the baseline (one row less, one
+// more in the baseline: the limit stays) and drops one whose PR closed without it. The only row added later is one a
+// PR numbered at most the file's cutoff (opened before the ratchet landed) was granted on request in #7891.
 
 const (
 	assistantRootPkg      = "internal/assistant"
@@ -39,7 +40,10 @@ const (
 	// (python3 scripts/ci/lower_baselines.py --only assistant-root runs it).
 	assistantRootUpdate = "ASSISTANT_ROOT_UPDATE"
 	assistantRootLower  = "python3 scripts/ci/lower_baselines.py --only assistant-root"
-	assistantRootWhy    = "the root package compiles as one test binary of about 1.07M lines (about a minute and " +
+	// assistantRootIssue is where a PR opened before the ratchet landed asks for a row (the package split's tracking
+	// issue, which stays open).
+	assistantRootIssue = 7891
+	assistantRootWhy   = "the root package compiles as one test binary of about 1.07M lines (about a minute and " +
 		"17 GiB per compile), and every change in it pays for all of it"
 )
 
@@ -73,7 +77,8 @@ var assistantRootKeys = []assistantRootKey{
 		"server/internal/assistant/kbsent/sent_test.go"},
 	{"service_fields", hardLimit, "assistant-root-fields", "Service fields",
 		"keep the state in its component package internal/assistant/<component>, which owns it and declares the Host " +
-			"interface it needs from the rest",
+			"interface it needs from the rest (an unexported field of a root struct Service holds, kbState or a book, " +
+			"counts as a Service field, named <field>.<sub>)",
 		"server/internal/assistant/kbsent/sent.go (kbSentStore)"},
 	{"service_methods", printedOnly, "assistant-root-methods", "Service methods",
 		"give the behaviour to its component package internal/assistant/<component> or a module",
@@ -112,7 +117,26 @@ type assistantRootTree struct {
 // measureAssistantRoot counts the root package's files, by base name (only *.go; a subdirectory is another package).
 // Every file counts, whatever its build constraints, and the methods are every build variant's.
 func measureAssistantRoot(files map[string][]byte) (assistantRootTree, error) {
+	tree, _, err := measureAssistantRootWith(files, nil)
+	return tree, err
+}
+
+// assistantRootTypes are the root package's type declarations in its non-test files: each name's declared types, one
+// per build variant.
+type assistantRootTypes map[string][]ast.Expr
+
+// measureAssistantRootWith is measureAssistantRoot, a type the files lack read from fallback (another tree's
+// declarations: scripts/test/assistant_root_pending.py gives the ratchet only the files a PR touched), and the files'
+// own declarations.
+//
+// The Service fields are Service's own and, recursively, the unexported fields of each root-package struct it holds by
+// value or by pointer (kbState, tasksState, the books), named "<field>.<sub>": state added to one of those is state
+// added to Service. An exported field there is a record's shape (a setting, a JSON body), not state, and is not counted;
+// a field of a slice, a map, a channel or another package's type is one field.
+func measureAssistantRootWith(files map[string][]byte, fallback assistantRootTypes) (assistantRootTree,
+	assistantRootTypes, error) {
 	tree := assistantRootTree{counts: map[string]int{}, names: map[string][]string{}}
+	types := assistantRootTypes{}
 	for _, name := range slices.Sorted(maps.Keys(files)) {
 		if !strings.HasSuffix(name, ".go") {
 			continue
@@ -131,12 +155,12 @@ func measureAssistantRoot(files map[string][]byte) (assistantRootTree, error) {
 		tree.counts["src_files"]++
 		tree.counts["src_lines"] += lines
 		tree.names["src_files"] = append(tree.names["src_files"], name)
-		if !bytes.Contains(src, []byte("Service")) {
+		if !bytes.Contains(src, []byte("Service")) && !bytes.Contains(src, []byte("type ")) {
 			continue
 		}
 		f, err := parser.ParseFile(token.NewFileSet(), name, src, parser.SkipObjectResolution)
 		if err != nil {
-			return tree, err
+			return tree, types, err
 		}
 		for _, d := range f.Decls {
 			switch d := d.(type) {
@@ -146,26 +170,94 @@ func measureAssistantRoot(files map[string][]byte) (assistantRootTree, error) {
 				}
 			case *ast.GenDecl:
 				for _, s := range d.Specs {
-					ts, ok := s.(*ast.TypeSpec)
-					if !ok || ts.Name.Name != "Service" {
-						continue
-					}
-					st, ok := ts.Type.(*ast.StructType)
-					if !ok {
-						continue
-					}
-					for _, field := range st.Fields.List {
-						for _, n := range fieldNames(field) {
-							tree.counts["service_fields"]++
-							tree.names["service_fields"] = append(tree.names["service_fields"], n)
-						}
+					if ts, ok := s.(*ast.TypeSpec); ok {
+						types[ts.Name.Name] = append(types[ts.Name.Name], ts.Type)
 					}
 				}
 			}
 		}
 	}
-	slices.Sort(tree.names["service_fields"])
-	return tree, nil
+	lookup := func(name string) []ast.Expr {
+		if decls, ok := types[name]; ok {
+			return decls
+		}
+		return fallback[name]
+	}
+	tree.names["service_fields"] = serviceFieldNames(lookup)
+	tree.counts["service_fields"] = len(tree.names["service_fields"])
+	return tree, types, nil
+}
+
+// serviceFieldNames are Service's fields and, recursively, those of the root structs it holds (measureAssistantRootWith),
+// sorted, each once.
+func serviceFieldNames(lookup func(string) []ast.Expr) []string {
+	seen := map[string]bool{}
+	var walk func(prefix string, st *ast.StructType, stack []string)
+	walk = func(prefix string, st *ast.StructType, stack []string) {
+		for _, field := range st.Fields.List {
+			for _, n := range fieldNames(field) {
+				if prefix != "" && ast.IsExported(n) {
+					continue // a record's shape (settings, a JSON body), not state of Service's
+				}
+				seen[prefix+n] = true
+				for _, held := range heldStructs(field.Type, lookup, stack) {
+					walk(prefix+n+".", held.st, append(slices.Clip(stack), held.name))
+				}
+			}
+		}
+	}
+	for _, st := range heldStructs(ast.NewIdent("Service"), lookup, nil) {
+		walk("", st.st, []string{"Service"})
+	}
+	return slices.Sorted(maps.Keys(seen))
+}
+
+type heldStruct struct {
+	name string // the root type's name, "" for a struct literal
+	st   *ast.StructType
+}
+
+// heldStructs are the struct types a field of type e holds in place: e itself as a struct literal, or the root type it
+// names (through pointers, type arguments and defined types), each build variant's. A type already on stack is not
+// taken again.
+func heldStructs(e ast.Expr, lookup func(string) []ast.Expr, stack []string) []heldStruct {
+	for {
+		switch x := e.(type) {
+		case *ast.StarExpr:
+			e = x.X
+			continue
+		case *ast.ParenExpr:
+			e = x.X
+			continue
+		case *ast.IndexExpr:
+			e = x.X
+			continue
+		case *ast.IndexListExpr:
+			e = x.X
+			continue
+		case *ast.StructType:
+			return []heldStruct{{"", x}}
+		case *ast.Ident:
+			if slices.Contains(stack, x.Name) {
+				return nil
+			}
+			var out []heldStruct
+			for _, decl := range lookup(x.Name) {
+				if st, ok := decl.(*ast.StructType); ok {
+					out = append(out, heldStruct{x.Name, st})
+					continue
+				}
+				for _, h := range heldStructs(decl, lookup, append(slices.Clip(stack), x.Name)) {
+					if h.name == "" {
+						h.name = x.Name
+					}
+					out = append(out, h)
+				}
+			}
+			return out
+		}
+		return nil
+	}
 }
 
 // isServiceType says whether a receiver's type is Service or *Service.
@@ -233,16 +325,18 @@ type assistantRootRow struct{ key, ref, name string }
 
 func (r assistantRootRow) String() string { return r.key + " " + r.ref + " " + r.name }
 
-// assistantRootLists are the baseline's numbers and the allowance rows.
+// assistantRootLists are the baseline's numbers, the allowance rows and the pending file's cutoff: the highest PR
+// number there was the day the ratchet landed (0 when it has none), so a PR at or below it was open before then.
 type assistantRootLists struct {
 	baseline map[string]int
 	rows     []assistantRootRow
+	cutoff   int
 }
 
 var (
 	assistantRootRef   = regexp.MustCompile(`^(?:[1-9][0-9]*|issue-[1-9][0-9]*)$`)
 	assistantRootFile  = regexp.MustCompile(`^[A-Za-z0-9_.-]+\.go$`)
-	assistantRootIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	assistantRootIdent = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$`)
 )
 
 // parseAssistantRootLists reads the baseline's and the pending file's texts; problems are the lines that are not what
@@ -269,8 +363,19 @@ func parseAssistantRootLists(baselineText, pendingText string) (assistantRootLis
 		}
 	}
 	seen := map[assistantRootRow]bool{}
+	cutoffs := 0
 	for _, line := range listLines(pendingText) {
 		f := strings.Fields(line)
+		if f[0] == "cutoff" {
+			n, err := strconv.Atoi(f[len(f)-1])
+			if cutoffs++; len(f) != 2 || err != nil || n <= 0 || cutoffs > 1 {
+				problems = append(problems, fmt.Sprintf("testdata/%s: %q is not the one \"cutoff <PR number>\" line",
+					assistantRootPending, line))
+				continue
+			}
+			lists.cutoff = n
+			continue
+		}
 		ok := len(f) == 3 && slices.Contains(assistantRootNamed, f[0]) && assistantRootRef.MatchString(f[1])
 		if ok {
 			switch f[0] {
@@ -327,9 +432,6 @@ func (l assistantRootLists) limit(key string, tree assistantRootTree) (limit, ad
 	return l.baseline[key] + admitted, admitted
 }
 
-// fullLimit is what the lists allow key at most: its baseline and every row.
-func (l assistantRootLists) fullLimit(key string) int { return l.baseline[key] + len(l.rowNames(key)) }
-
 // An assistantRootBase is the merge base with CI_BASE_SHA: its tree (the tree now with the files the change touched
 // put back as they were there) and its lists, nil when it has none yet (the change that adds them).
 type assistantRootBase struct {
@@ -343,8 +445,10 @@ type assistantRootVerdict struct {
 }
 
 // judgeAssistantRoot holds now to lists, and with a base to the merge base too: a hard count may not rise above its
-// limit, nor above its count at the merge base plus the rows its new names took up; the limits the lists give
-// (baseline plus every row) may not rise above the merge base's, and no row may be one the merge base lacks.
+// limit, nor above its count at the merge base plus the rows its new names took up. With the merge base's lists, a
+// named baseline rises only by the landed rows that came off (a fold), another hard one not above the merge base's
+// baseline or count, the cutoff stays, and a new row is only for a PR at or below the cutoff and a name the merge base
+// lacks (granted on request in #7891).
 func judgeAssistantRoot(now assistantRootTree, lists assistantRootLists, base *assistantRootBase) assistantRootVerdict {
 	var v assistantRootVerdict
 	for _, k := range assistantRootKeys {
@@ -418,27 +522,60 @@ func judgeAssistantRoot(now assistantRootTree, lists assistantRootLists, base *a
 	if base == nil || base.lists == nil {
 		return v
 	}
-	for _, key := range assistantRootNamed {
-		k, _ := assistantRootKeyOf(key)
+	if lists.cutoff != base.lists.cutoff {
+		v.failures = append(v.failures, assistantRootMessage(assistantRootKeys[0], fmt.Sprintf("testdata/%s moves its "+
+			"cutoff from %d to %d: it is the day the ratchet landed and stays", assistantRootPending, base.lists.cutoff,
+			lists.cutoff)))
+	}
+	for _, k := range assistantRootKeys {
 		if k.mode != hardLimit {
 			continue
 		}
-		// A key that was printed only at the merge base may have stood above its baseline there: turning it hard
-		// may set the baseline up to that count, no further.
-		allowed := max(base.lists.fullLimit(key), base.tree.counts[key])
-		if full := lists.fullLimit(key); full > allowed {
-			v.failures = append(v.failures, assistantRootMessage(k, fmt.Sprintf("testdata/%s and %s let %s reach %d, "+
-				"above the %d they allow at the merge base: the baseline and the allowances only go down (a fold "+
-				"moves a landed row into the baseline and keeps the sum)", assistantRootBaseline, assistantRootPending,
-				key, full, allowed)))
+		cur, was := lists.baseline[k.key], base.lists.baseline[k.key]
+		if !slices.Contains(assistantRootNamed, k.key) {
+			// A count printed only at the merge base may have stood above its baseline there: turning it hard may set
+			// the baseline up to that count, no further.
+			if allowed := max(was, base.tree.counts[k.key]); cur > allowed {
+				v.failures = append(v.failures, assistantRootMessage(k, fmt.Sprintf("testdata/%s raises %s to %d, "+
+					"above the %d the merge base allows: the baseline only goes down", assistantRootBaseline, k.key, cur,
+					allowed)))
+			}
+			continue
+		}
+		// A named baseline takes in only an allowance that landed: one more for each name whose rows all came off
+		// and that the tree has (a fold).
+		var folded []string
+		rowNames := lists.rowNames(k.key)
+		for _, n := range base.lists.rowNames(k.key) {
+			if !slices.Contains(rowNames, n) && slices.Contains(now.names[k.key], n) {
+				folded = append(folded, n)
+			}
+		}
+		if cur-was > len(folded) {
+			v.failures = append(v.failures, assistantRootMessage(k, fmt.Sprintf("testdata/%s raises %s from %d to %d, "+
+				"but only %d allowances that landed came off testdata/%s (%s): the baseline only goes down, and takes "+
+				"in a row only once its name is in the tree (python3 scripts/test/assistant_root_pending.py fold --write)",
+				assistantRootBaseline, k.key, was, cur, len(folded), assistantRootPending, strings.Join(folded, ", "))))
 		}
 	}
 	for _, r := range lists.rows {
-		if !slices.Contains(base.lists.rows, r) {
-			k, _ := assistantRootKeyOf(r.key)
+		if slices.Contains(base.lists.rows, r) {
+			continue
+		}
+		k, _ := assistantRootKeyOf(r.key)
+		pr, err := strconv.Atoi(r.ref)
+		switch {
+		case err != nil || lists.cutoff == 0 || pr > lists.cutoff:
 			v.failures = append(v.failures, assistantRootMessage(k, fmt.Sprintf("testdata/%s adds the allowance %q, "+
-				"which the merge base lacks: rows were written for the PRs open the day the ratchet landed, and only "+
-				"come off (a PR opened before then asks on #22545)", assistantRootPending, r.String())))
+				"which the merge base lacks: only a PR opened before the ratchet landed (numbered at most the cutoff %d) "+
+				"may get a row, on request in #%d", assistantRootPending, r.String(), lists.cutoff, assistantRootIssue)))
+		case slices.Contains(base.tree.names[r.key], r.name):
+			v.failures = append(v.failures, assistantRootMessage(k, fmt.Sprintf("testdata/%s adds the allowance %q for "+
+				"a name the merge base already has: a row is room for a name a PR adds", assistantRootPending,
+				r.String())))
+		default:
+			v.notices = append(v.notices, fmt.Sprintf("new allowance %s: PR %s is at or below the cutoff %d; its "+
+				"grant must be a comment on #%d, linked from the change", r, r.ref, lists.cutoff, assistantRootIssue))
 		}
 	}
 	return v
@@ -579,7 +716,8 @@ func assistantRootAt(t *testing.T, mergeBase, dir string) *assistantRootBase {
 // trees (an open PR's head and its merge base) read exactly as the ratchet reads them. Given a directory,
 // TestAssistantRootNames reads each directory under it as the root package's files and writes the names to
 // <dir>/<name>.names, "<key> <name>" per line, the server's own to <dir>/self.names, and the server's counts to
-// <dir>/self.counts, "<key> <count>" per line. It checks nothing; without the flag it is skipped.
+// <dir>/self.counts, "<key> <count>" per line. A type a tree's files lack is read from the server's own root package,
+// so a tree may be only the files a PR touched. It checks nothing; without the flag it is skipped.
 var assistantRootNames = flag.String("assistant-root-names", "",
 	"write the names the assistant root ratchet counts in each tree under this directory (scripts/test/assistant_root_pending.py)")
 
@@ -600,6 +738,11 @@ func TestAssistantRootNames(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	self, selfTypes, err := measureAssistantRootWith(readAssistantRoot(t, filepath.Join(serverDir,
+		filepath.FromSlash(assistantRootPkg))), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -608,16 +751,12 @@ func TestAssistantRootNames(t *testing.T) {
 		if !e.IsDir() {
 			continue
 		}
-		tree, err := measureAssistantRoot(readAssistantRoot(t, filepath.Join(dir, e.Name())))
+		tree, _, err := measureAssistantRootWith(readAssistantRoot(t, filepath.Join(dir, e.Name())), selfTypes)
 		if err != nil {
 			t.Logf("%s: %v", e.Name(), err)
 			continue
 		}
 		write(e.Name(), tree)
-	}
-	self, err := measureAssistantRoot(readAssistantRoot(t, filepath.Join(serverDir, filepath.FromSlash(assistantRootPkg))))
-	if err != nil {
-		t.Fatal(err)
 	}
 	write("self", self)
 	var counts strings.Builder

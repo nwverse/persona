@@ -141,7 +141,7 @@ func TestAssistantRootPassesALossWithTheHint(t *testing.T) {
 }
 
 func TestAssistantRootAllowanceAdmitsExactlyItsFile(t *testing.T) {
-	pending := "src_files 4512 allowed.go\nservice_fields issue-9 owned  # reserved\n"
+	pending := "cutoff 4600\nsrc_files 4512 allowed.go\nservice_fields issue-9 owned  # reserved\n"
 	lists := plantedLists(t, plantedBaseline, pending)
 	base := &assistantRootBase{tree: plantedTree(t, plantedRoot()), lists: &lists}
 	// Its own file passes, and the tree says the row can fold.
@@ -182,40 +182,128 @@ func TestAssistantRootPrintsLinesAndMethods(t *testing.T) {
 }
 
 func TestAssistantRootListsOnlyGoDown(t *testing.T) {
-	pending := "src_files 4512 allowed.go\ntest_files 4513 allowed_test.go\n"
+	pending := "cutoff 4600\nsrc_files 4512 allowed.go\ntest_files 4513 allowed_test.go\n"
 	baseLists := plantedLists(t, plantedBaseline, pending)
 	baseTree := plantedTree(t, plantedRoot())
 	base := &assistantRootBase{tree: baseTree, lists: &baseLists}
-	judge := func(baseline, pending string) assistantRootVerdict {
-		return judgeAssistantRoot(baseTree, plantedLists(t, baseline, pending), base)
+	landed := plantedTree(t, with(plantedRoot(), map[string]string{"allowed.go": ""}))
+	judge := func(tree assistantRootTree, baseline, pending string) assistantRootVerdict {
+		return judgeAssistantRoot(tree, plantedLists(t, baseline, pending), base)
 	}
-	// Dropping a row and a fold (a row off, one more in the baseline) pass.
-	failuresWith(t, judge(plantedBaseline, "src_files 4512 allowed.go\n"))
-	failuresWith(t, judge(strings.Replace(plantedBaseline, "src_files 2", "src_files 3", 1), "test_files 4513 allowed_test.go\n"))
-	// A raise, a new row, or a row that swaps its file does not.
-	failuresWith(t, judge(strings.Replace(plantedBaseline, "src_files 2", "src_files 3", 1), pending),
-		"RULE assistant-root-files testdata/assistant_root.txt and assistant_root_pending.txt let src_files reach 4, above the 3")
-	failuresWith(t, judge(plantedBaseline, pending+"src_files 4514 later.go\n"),
-		"let src_files reach 4, above the 3", `adds the allowance "src_files 4514 later.go", which the merge base lacks`)
-	failuresWith(t, judge(plantedBaseline, "src_files 4512 swapped.go\ntest_files 4513 allowed_test.go\n"),
-		`adds the allowance "src_files 4512 swapped.go"`)
-	// A count the merge base held above its lists (it was printed only there) may become the baseline, no more.
+	raised := strings.Replace(plantedBaseline, "src_files 2", "src_files 3", 1)
+	// Dropping a row passes, and so does a fold: the row of a name in the tree off, one more in the baseline.
+	failuresWith(t, judge(baseTree, plantedBaseline, "cutoff 4600\nsrc_files 4512 allowed.go\n"))
+	foldBase := &assistantRootBase{tree: landed, lists: &baseLists} // on main, after allowed.go's PR merged
+	failuresWith(t, judgeAssistantRoot(landed, plantedLists(t, raised, "cutoff 4600\ntest_files 4513 allowed_test.go\n"), foldBase))
+	// A raise, or a "fold" of a row whose file has not landed (a named room turned into an unnamed one), does not.
+	failuresWith(t, judge(baseTree, raised, pending),
+		"RULE assistant-root-files testdata/assistant_root.txt raises src_files from 2 to 3, but only 0 allowances "+
+			"that landed came off")
+	failuresWith(t, judge(baseTree, raised, "cutoff 4600\ntest_files 4513 allowed_test.go\n"),
+		"raises src_files from 2 to 3, but only 0 allowances that landed came off")
+	// That "fold" would have let an unnamed file in with no merge base to name it.
+	cheat := plantedLists(t, raised, "cutoff 4600\ntest_files 4513 allowed_test.go\n")
+	failuresWith(t, judgeAssistantRoot(plantedTree(t, with(plantedRoot(), map[string]string{"cheat.go": ""})), cheat, nil))
+	// A new row for a later PR or an issue, or a moved cutoff, does not pass.
+	failuresWith(t, judge(baseTree, plantedBaseline, pending+"src_files 4601 later.go\n"),
+		`adds the allowance "src_files 4601 later.go", which the merge base lacks: only a PR opened before the `+
+			"ratchet landed (numbered at most the cutoff 4600) may get a row, on request in #7891")
+	failuresWith(t, judge(baseTree, plantedBaseline, "cutoff 4600\nsrc_files 4601 swapped.go\ntest_files 4513 allowed_test.go\n"),
+		`adds the allowance "src_files 4601 swapped.go"`)
+	failuresWith(t, judge(baseTree, plantedBaseline, pending+"src_files issue-9 reserved.go\n"),
+		`adds the allowance "src_files issue-9 reserved.go"`)
+	failuresWith(t, judge(baseTree, plantedBaseline, strings.Replace(pending, "cutoff 4600", "cutoff 4700", 1)+
+		"src_files 4650 later.go\n"), "moves its cutoff from 4600 to 4700")
+	// A non-hard named count is not a case; a hard unnamed one turned hard may take the merge base's count, no more.
 	bare := plantedLists(t, plantedBaseline, "")
-	grownBase := &assistantRootBase{tree: plantedTree(t, with(plantedRoot(), map[string]string{"x.go": ""})), lists: &bare}
-	failuresWith(t, judgeAssistantRoot(grownBase.tree,
-		plantedLists(t, strings.Replace(plantedBaseline, "src_files 2", "src_files 3", 1), ""), grownBase))
-	failuresWith(t, judgeAssistantRoot(grownBase.tree,
-		plantedLists(t, strings.Replace(plantedBaseline, "src_files 2", "src_files 4", 1), ""), grownBase),
-		"let src_files reach 4, above the 3")
+	longer := plantedRoot()
+	longer["service.go"] = append(longer["service.go"], "// x\n// y\n// z\n"...)
+	grownBase := &assistantRootBase{tree: plantedTree(t, longer), lists: &bare}
+	more := func(n string) assistantRootLists {
+		return plantedLists(t, strings.Replace(plantedBaseline, "src_lines 15", "src_lines "+n, 1), "")
+	}
+	hardLines := func(v func() assistantRootVerdict) assistantRootVerdict {
+		i := slices.IndexFunc(assistantRootKeys, func(k assistantRootKey) bool { return k.key == "src_lines" })
+		was := assistantRootKeys[i].mode
+		assistantRootKeys[i].mode = hardLimit
+		defer func() { assistantRootKeys[i].mode = was }()
+		return v()
+	}
+	failuresWith(t, hardLines(func() assistantRootVerdict { return judgeAssistantRoot(grownBase.tree, more("18"), grownBase) }))
+	failuresWith(t, hardLines(func() assistantRootVerdict { return judgeAssistantRoot(grownBase.tree, more("19"), grownBase) }),
+		"raises src_lines to 19, above the 18 the merge base allows")
+}
+
+// A PR opened before the ratchet landed (numbered at most the cutoff) may be granted a row afterwards: its change adds
+// the row and its file together, and the file passes.
+func TestAssistantRootGrantsARowToAnEarlierPR(t *testing.T) {
+	pending := "cutoff 4600\nsrc_files 4512 allowed.go\n"
+	baseLists := plantedLists(t, plantedBaseline, pending)
+	base := &assistantRootBase{tree: plantedTree(t, plantedRoot()), lists: &baseLists}
+	tree := plantedTree(t, with(plantedRoot(), map[string]string{"granted.go": ""}))
+	v := judgeAssistantRoot(tree, plantedLists(t, plantedBaseline, pending+"src_files 4590 granted.go\n"), base)
+	failuresWith(t, v)
+	if !slices.ContainsFunc(v.notices, func(n string) bool { return strings.HasPrefix(n, "new allowance src_files 4590 granted.go") }) {
+		t.Errorf("no grant notice in %q", v.notices)
+	}
+	// Not for a name the merge base already has: that row would be room for an unnamed file.
+	failuresWith(t, judgeAssistantRoot(base.tree, plantedLists(t, plantedBaseline, pending+"src_files 4590 service.go\n"), base),
+		`adds the allowance "src_files 4590 service.go" for a name the merge base already has`)
+	// Without a cutoff (the lists before it), no grant.
+	noCutoff := plantedLists(t, plantedBaseline, "src_files 4512 allowed.go\n")
+	failuresWith(t, judgeAssistantRoot(tree, plantedLists(t, plantedBaseline, "src_files 4512 allowed.go\nsrc_files 4590 granted.go\n"),
+		&assistantRootBase{tree: base.tree, lists: &noCutoff}), "numbered at most the cutoff 0")
+}
+
+// Service's fields are its own and the unexported fields of the root structs it holds in place, by value or pointer.
+func TestAssistantRootCountsTheStateServiceHolds(t *testing.T) {
+	files := map[string][]byte{
+		"service.go": []byte("package assistant\n\ntype Service struct {\n\tkb kbState\n\tpages *pageBook\n" +
+			"\tlist []item\n\tbyID map[string]item\n\tinline struct{ n int }\n\tprefs settingsBook\n\tbook\n" +
+			"\tgen boxed[int]\n}\n"),
+		"kb.go": []byte("package assistant\n\ntype kbState struct {\n\tsent, seen int\n\tdisk kbDisk\n}\n\n" +
+			"type kbDisk struct{ path string; owner *Service }\n"),
+		"pages.go": []byte("package assistant\n\ntype pageBook pageState\n\ntype pageState struct{ open bool; again *pageBook }\n" +
+			"\ntype item struct{ id string }\n"),
+		"prefs.go": []byte("package assistant\n\ntype settingsBook struct{ cached Settings }\n\n" +
+			"type Settings struct{ Theme string; Lang string }\n\ntype book struct{ n int }\n\ntype boxed[T any] struct{ v T }\n"),
+		"kb_test.go": []byte("package assistant\n\ntype kbState struct{ fromATest int }\n"),
+	}
+	tree := plantedTree(t, files)
+	want := []string{"book", "book.n", "byID", "gen", "gen.v", "inline", "inline.n", "kb", "kb.disk", "kb.disk.owner",
+		"kb.disk.path", "kb.seen", "kb.sent", "list", "pages", "pages.again", "pages.open", "prefs", "prefs.cached"}
+	if got := tree.names["service_fields"]; !slices.Equal(got, want) {
+		t.Errorf("fields\n got %q\nwant %q", got, want)
+	}
+	if tree.counts["service_fields"] != len(want) {
+		t.Errorf("count %d, want %d", tree.counts["service_fields"], len(want))
+	}
+	// A tree of only the files a PR touched reads the rest of the types from another tree's.
+	_, types, err := measureAssistantRootWith(files, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	touched := map[string][]byte{"kb.go": []byte("package assistant\n\ntype kbState struct{ sent, seen, added int; disk kbDisk }\n\n" +
+		"type kbDisk struct{ path string }\n"), "service.go": files["service.go"]}
+	part, _, err := measureAssistantRootWith(touched, types)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := part.names["service_fields"]; !slices.Contains(got, "kb.added") || !slices.Contains(got, "pages.open") ||
+		slices.Contains(got, "kb.disk.owner") {
+		t.Errorf("overlaid fields %q", got)
+	}
 }
 
 func TestAssistantRootListProblems(t *testing.T) {
 	_, problems := parseAssistantRootLists("src_files 2\nsrc_files 3\nbogus 1\ntest_files x\n",
-		"src_files 1 a_test.go\ntest_files 1 a.go\nservice_methods 1 Run\nsrc_files pr-1 a.go\nsrc_files 1 a.go\nsrc_files 1 a.go\n")
+		"src_files 1 a_test.go\ntest_files 1 a.go\nservice_methods 1 Run\nsrc_files pr-1 a.go\nsrc_files 1 a.go\nsrc_files 1 a.go\n"+
+			"cutoff 10\ncutoff 11\ncutoff x\nservice_fields 1 kb.sent\nservice_fields 1 kb..sent\n")
 	want := []string{"src_files is there twice", `"bogus 1" is not`, `"test_files x" is not`, "no test_files line",
 		"no service_fields line", "no service_methods line", "no src_lines line", "no test_lines line",
 		`"src_files 1 a_test.go" is not`, `"test_files 1 a.go" is not`, `"service_methods 1 Run" is not`,
-		`"src_files pr-1 a.go" is not`, `lists "src_files 1 a.go" twice`}
+		`"src_files pr-1 a.go" is not`, `lists "src_files 1 a.go" twice`, `"cutoff 11" is not the one`,
+		`"cutoff x" is not the one`, `"service_fields 1 kb..sent" is not`}
 	if len(problems) != len(want) {
 		t.Fatalf("%d problems, want %d:\n%s", len(problems), len(want), strings.Join(problems, "\n"))
 	}
