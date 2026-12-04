@@ -101,6 +101,10 @@
       "value": "「{title}」を再開"
     },
     {
+      "name": "assistant_watches_watch_again_label",
+      "value": "「{title}」をもう一度見守る"
+    },
+    {
       "name": "assistant_watches_delete_label",
       "value": "「{title}」を削除"
     },

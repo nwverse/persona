@@ -156,6 +156,18 @@ registerHooks({
           `
         };
       }
+      if (spec === '@kit.LocalizationKit') {
+        return {
+          format: 'module',
+          shortCircuit: true,
+          source: `
+            export const i18n = {
+              getSystemLanguage: () => globalThis.__w31aSysLang || 'en-US',
+              System: { setAppPreferredLanguage() {} }
+            };
+          `
+        };
+      }
       return { format: 'module', shortCircuit: true, source: 'export default {};' };
     }
     if (url.endsWith('.ets')) {
@@ -169,6 +181,7 @@ registerHooks({
 });
 
 const watchesCore = await import('../entry/src/main/ets/core/AssistantWatches.ts');
+const { setClientLanguage } = await import('../entry/src/main/ets/core/ClientLocale.ts');
 const { AssistantWatchesModel } = await import('../entry/src/main/ets/models/AssistantWatchesModel.ets');
 const { DemoRepository } = await import('../entry/src/main/ets/models/DemoRepository.ets');
 const { phoneSettingsRows, phoneSettingsSearchCatalog, phoneSettingsLink } = await import('../entry/src/main/ets/core/PhoneSettingsNavigation.ts');
@@ -657,4 +670,124 @@ test('7. Placements, ClientModel WS hook, and 4-locale assistant_watches.json pa
   assert.equal(byLocale.zh_CN.get('assistant_watches_title'), '正在帮你盯的事');
   assert.equal(byLocale.ja_JP.get('assistant_watches_title'), '見守っていること');
   assert.equal(byLocale.base.get('assistant_watches_already_completed'), 'This one-time watch has already triggered.');
+  assert.equal(byLocale.base.get('assistant_watches_watch_again_label'), 'Watch “{title}” again');
+  assert.equal(byLocale.zh_CN.get('assistant_watches_watch_again_label'), '再次盯住「{title}」');
+  assert.equal(byLocale.ja_JP.get('assistant_watches_watch_again_label'), '「{title}」をもう一度見守る');
+});
+
+test('8. Regressions: stale in-flight GET discarded across setWatching/deleteWatch, Demo locale fallback, ClientModel filter, and Page invariants', async () => {
+  // 8a. Stale in-flight GET started before setWatching() / deleteWatch() must be discarded upon arrival
+  let resolveStaleGet;
+  let getCallCount = 0;
+  const raceModel = makeFakeModel({
+    callHandler: async (path, method) => {
+      if (path === '/api/v1/assistant/watches' && method === 'GET') {
+        getCallCount++;
+        if (getCallCount === 1) {
+          return {
+            watches: [
+              { id: 'w1', title: 'Mail', source: 'mail', status: 'active' },
+              { id: 'w2', title: 'Feed', source: 'subscription', status: 'paused' }
+            ],
+            counts: { active: 1, paused: 1, completed: 0, total: 2 }
+          };
+        }
+        return new Promise((resolve) => { resolveStaleGet = resolve; });
+      }
+      if (path === '/api/v1/assistant/watches/w1/pause' && method === 'POST') {
+        return { watch: { id: 'w1', title: 'Mail', source: 'mail', status: 'paused', status_label: 'Paused' } };
+      }
+      if (path === '/api/v1/assistant/watches/w2' && method === 'DELETE') {
+        return {};
+      }
+      throw new Error('unexpected ' + method + ' ' + path);
+    }
+  });
+
+  const vm = new AssistantWatchesModel();
+  await vm.load(raceModel);
+  assert.equal(vm.watches.length, 2);
+
+  // Start an overlapping background GET before mutating
+  const staleGetPromise = vm.load(raceModel, undefined, true);
+  assert.equal(typeof resolveStaleGet, 'function');
+
+  // Mutate via setWatching -> increments readSeq so stale GET is invalidated
+  const toggled = await vm.setWatching(vm.watches[0], false);
+  assert.equal(toggled, true);
+  assert.equal(vm.watches[0].status, 'paused');
+
+  // Stale GET resolves with old active w1 -> must NOT overwrite paused w1
+  resolveStaleGet({
+    watches: [
+      { id: 'w1', title: 'Mail', source: 'mail', status: 'active', status_label: 'Watching' },
+      { id: 'w2', title: 'Feed', source: 'subscription', status: 'paused' }
+    ],
+    counts: { active: 1, paused: 1, completed: 0, total: 2 }
+  });
+  await staleGetPromise;
+  assert.equal(vm.watches[0].status, 'paused');
+
+  // Start another stale GET before deleteWatch
+  const staleGet2 = vm.load(raceModel, undefined, true);
+  const removed = await vm.deleteWatch(vm.watches[1]);
+  assert.equal(removed, true);
+  assert.equal(vm.watches.length, 1);
+
+  // Stale GET resolves with deleted w2 -> must NOT resurrect w2
+  resolveStaleGet({
+    watches: [
+      { id: 'w1', title: 'Mail', source: 'mail', status: 'paused' },
+      { id: 'w2', title: 'Feed', source: 'subscription', status: 'paused' }
+    ],
+    counts: { active: 0, paused: 2, completed: 0, total: 2 }
+  });
+  await staleGet2;
+  assert.equal(vm.watches.length, 1);
+  assert.equal(vm.watches[0].id, 'w1');
+  vm.dispose();
+
+  // 8b. Demo mode Accept-Language forwarding & DemoRepository clientLocale fallback
+  const demoRepo = new DemoRepository();
+  setClientLanguage('zh-CN');
+  try {
+    const zhFallback = await demoRepo.call('/api/v1/assistant/watches', 'GET');
+    assert.equal(zhFallback.watches[0].status_label, '正在盯');
+    setClientLanguage('ja-JP');
+    const jaFallback = await demoRepo.call('/api/v1/assistant/watches', 'GET');
+    assert.equal(jaFallback.watches[0].status_label, '見守り中');
+  } finally {
+    setClientLanguage('default');
+  }
+
+  const demoModel = makeFakeModel({
+    hubId: 'demo',
+    manager: 'demo',
+    rosterDefaultId: 'demo',
+    demo: true,
+    callHandler: async (path, method, body, headers) => demoRepo.call(path, method, body, '', undefined, false, undefined, false, undefined, headers)
+  });
+  demoModel.language = 'ja-JP';
+  const demoVm = new AssistantWatchesModel();
+  await demoVm.load(demoModel);
+  assert.equal(demoModel.repoCalls[0].headers?.['Accept-Language'], 'ja');
+  assert.equal(demoVm.watches[0].status_label, '見守り中');
+  demoVm.dispose();
+
+  // 8c. ClientModel WS assistant_watches filter uses assistantWatchesEventMatchesManager(eventManager, profile.manager, rosterDefaultId)
+  const clientSrc = readEts('models/ClientModel.ets');
+  assert.match(clientSrc, /assistantWatchesEventMatchesManager\(eventManager,\s*this\.profile\.manager,\s*this\.rosterDefaultId\)/);
+
+  // 8d. AssistantWatchesPage invariants (watchRowKey completeness, || confirmDelete guard, watch_again_label, title fallback, last-matched lineHeight)
+  const pageSrc = readEts('components/AssistantWatchesPage.ets');
+  assert.match(pageSrc, /private watchRowKey\(watch: HarmonyAssistantWatch\): string/);
+  assert.match(pageSrc, /this\.watchesModel\.isBusy\(watch\.id\)/);
+  assert.match(pageSrc, /watch\.senders\.join\(/);
+  assert.match(pageSrc, /watch\.keywords\.join\(/);
+  assert.match(pageSrc, /watch\.mentions\.join\(/);
+  assert.match(pageSrc, /\(watch: HarmonyAssistantWatch\) => this\.watchRowKey\(watch\)/);
+  assert.match(pageSrc, /this\.watchesModel\.stickyManager\(\)\s*!==\s*stickyManager\s*\|\|\s*this\.scopeKeyOf\(this\.model\)\s*!==\s*scopeKey/);
+  assert.match(pageSrc, /assistant_watches_watch_again_label/);
+  assert.match(pageSrc, /private watchDisplayTitle\(watch: HarmonyAssistantWatch\): string/);
+  assert.match(pageSrc, /formatWatchLastMatchedLine[\s\S]*?\.lineHeight\(Tokens\.typeLineHeightVp\('caption'/);
 });

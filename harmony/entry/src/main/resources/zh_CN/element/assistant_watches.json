@@ -101,6 +101,10 @@
       "value": "恢复「{title}」"
     },
     {
+      "name": "assistant_watches_watch_again_label",
+      "value": "再次盯住「{title}」"
+    },
+    {
       "name": "assistant_watches_delete_label",
       "value": "删除「{title}」"
     },

@@ -7,8 +7,8 @@ import {
   formatWatchLastMatchedLine,
   formatWatchLifecycleLabel,
   formatWatchMatchLine,
-  formatWatchStatusLabel,
-  watchSwitchActionText
+  formatWatchSourceLabel,
+  formatWatchStatusLabel
 } from '../core/AssistantWatches';
 import { clientLocale } from '../core/ClientLocale';
 import { Colors } from '../design/Colors';
@@ -124,23 +124,29 @@ export struct AssistantWatchesPage {
     return Colors.control;
   }
 
+  private watchDisplayTitle(watch: HarmonyAssistantWatch): string {
+    return watch.title || formatWatchSourceLabel(watch, this.translateFn()) || tr('assistant_watches_title');
+  }
+
   private toggleAccessibilityText(watch: HarmonyAssistantWatch): string {
+    const title = this.watchDisplayTitle(watch);
     if (watch.status === 'active') {
-      return tr('assistant_watches_pause_label').replace('{title}', watch.title);
+      return tr('assistant_watches_pause_label').replace('{title}', title);
     }
     if (watch.status === 'completed') {
-      return watchSwitchActionText(watch, this.translateFn()) + ': ' + watch.title;
+      return tr('assistant_watches_watch_again_label').replace('{title}', title);
     }
-    return tr('assistant_watches_resume_label').replace('{title}', watch.title);
+    return tr('assistant_watches_resume_label').replace('{title}', title);
   }
 
   private confirmDelete(watch: HarmonyAssistantWatch): void {
     const owner = this.model;
     const scopeKey = this.scopeKeyOf(owner);
     const stickyManager = this.watchesModel.stickyManager();
+    const title = this.watchDisplayTitle(watch);
     this.getUIContext().showAlertDialog({
       title: tr('assistant_watches_delete_title'),
-      message: tr('assistant_watches_delete_body').replace('{title}', watch.title),
+      message: tr('assistant_watches_delete_body').replace('{title}', title),
       autoCancel: true,
       alignment: DialogAlignment.Center,
       primaryButton: { value: tr('cancel'), action: () => {} },
@@ -149,11 +155,37 @@ export struct AssistantWatchesPage {
         fontColor: Colors.danger,
         action: () => {
           if (!this.mounted) return;
-          if (this.watchesModel.stickyManager() !== stickyManager && this.scopeKeyOf(this.model) !== scopeKey) return;
+          if (this.watchesModel.stickyManager() !== stickyManager || this.scopeKeyOf(this.model) !== scopeKey) return;
           void this.watchesModel.deleteWatch(watch);
         }
       }
     });
+  }
+
+  private watchRowKey(watch: HarmonyAssistantWatch): string {
+    const busyFlag = this.watchesModel.isBusy(watch.id) ? '1' : '0';
+    return [
+      watch.id,
+      watch.status,
+      watch.status_label,
+      watch.title,
+      watch.source,
+      watch.source_label,
+      watch.match_summary,
+      watch.on_match,
+      watch.on_match_label,
+      watch.instruction,
+      watch.one_shot ? '1' : '0',
+      watch.lifecycle_label,
+      watch.space_label,
+      watch.last_triggered_at,
+      watch.updated_at,
+      String(watch.trigger_count),
+      watch.senders.join(','),
+      watch.keywords.join(','),
+      watch.mentions.join(','),
+      busyFlag
+    ].join('\u001f');
   }
 
   private cardBackground(): ResourceColor {
@@ -182,7 +214,7 @@ export struct AssistantWatchesPage {
         .opacity(watch.status === 'paused' ? 0.65 : 1)
 
         Column({ space: Tokens.spaceXs }) {
-          Text(watch.title)
+          Text(this.watchDisplayTitle(watch))
             .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('cardTitle'))
             .maxFontScale(Tokens.typeMaxScale('cardTitle'))
@@ -253,6 +285,7 @@ export struct AssistantWatchesPage {
             .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('caption'))
             .maxFontScale(Tokens.typeMaxScale('caption'))
+            .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
             .fontFeature(Tokens.tabularNumerals)
             .fontColor(Colors.secondary)
             .width('100%')
@@ -291,7 +324,7 @@ export struct AssistantWatchesPage {
           .backgroundColor(Colors.dangerWash)
           .responseRegion(ButtonStyles.touchRegion(34))
           .enabled(!this.watchesModel.isBusy(watch.id))
-          .accessibilityText(tr('assistant_watches_delete_label').replace('{title}', watch.title))
+          .accessibilityText(tr('assistant_watches_delete_label').replace('{title}', this.watchDisplayTitle(watch)))
           .onClick(() => {
             Haptics.tap();
             this.confirmDelete(watch);
@@ -393,8 +426,7 @@ export struct AssistantWatchesPage {
                 this.watchCard(watch)
               }
             },
-            (watch: HarmonyAssistantWatch) =>
-              watch.id + ':' + watch.status + ':' + watch.status_label + ':' + watch.updated_at + ':' + String(watch.trigger_count)
+            (watch: HarmonyAssistantWatch) => this.watchRowKey(watch)
           )
 
           ListItem() {

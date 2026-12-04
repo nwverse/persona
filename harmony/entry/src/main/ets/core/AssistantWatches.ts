@@ -4,7 +4,7 @@
  * Zero ArkUI dependencies so host Node test suites can import directly.
  */
 
-import { relativeActivityDate } from './PhoneDate';
+import { relativeActivityDate } from './PhoneDate.ts';
 
 export type HarmonyWatchStatus = 'active' | 'paused' | 'completed' | string;
 export type HarmonyWatchAction = 'notify' | 'wake' | string;

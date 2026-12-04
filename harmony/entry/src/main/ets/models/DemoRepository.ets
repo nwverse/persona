@@ -6,6 +6,7 @@ import type { BotmuxAttachmentMeta, BotmuxMessage } from '../core/BotmuxPresenta
 import { TODO_LIST_SECTIONS } from './TodoViewWire';
 import { HubRepository } from './HubRepository';
 import { DemoTransport } from './DemoTransport';
+import { clientLocale } from '../core/ClientLocale';
 import {
   DEMO_BENCHMARKS_TSV,
   DEMO_DIAGRAM_SVG,
@@ -3487,7 +3488,8 @@ export class DemoRepository extends HubRepository {
     const first = raw.split(',')[0].trim().toLowerCase();
     if (first.startsWith('zh')) return 'zh-Hans';
     if (first.startsWith('ja')) return 'ja';
-    return 'en';
+    if (first) return 'en';
+    return clientLocale('');
   }
 
   private demoWatchWords(lang: string): Record<string, string> {

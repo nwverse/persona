@@ -144,6 +144,7 @@ import {
   serializeSidebarPagesForWire
 } from '../core/SidebarNavigation';
 import type { NavigationPatchOptions, NavigationSyncStatus, SidebarPagesConfig } from '../core/SidebarNavigation';
+import { assistantWatchesEventMatchesManager } from '../core/AssistantWatches';
 
 const CLIENT_CLOSEOUT_MARKDOWN_FEATURE: string = 'closeout.markdown.v1';
 
@@ -2171,7 +2172,7 @@ export class ClientModel {
         this.starredRevision++;
       } else if (type === 'assistant_watches') {
         const eventManager = Wire.text(data, 'manager');
-        if (!eventManager || eventManager === this.profile.manager) {
+        if (assistantWatchesEventMatchesManager(eventManager, this.profile.manager, this.rosterDefaultId)) {
           this.assistantWatchesEventManager = eventManager;
           this.assistantWatchesRevision++;
         }

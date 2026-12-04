@@ -1,3 +1,4 @@
+import { i18n } from '@kit.LocalizationKit';
 import type {
   HarmonyAssistantWatch,
   HarmonyWatchCounts,
@@ -18,6 +19,7 @@ import {
   reconcileWatchesWithPending,
   withWatchStatus
 } from '../core/AssistantWatches';
+import { clientLocale } from '../core/ClientLocale';
 import { tr, trError } from '../design/Strings';
 import type { ClientModel } from './ClientModel';
 import type { HubRepository } from './HubRepository';
@@ -123,6 +125,17 @@ export class AssistantWatchesModel {
     this.toggleRevision++;
   }
 
+  private buildRequestHeaders(manager: string): Record<string, string> | undefined {
+    const base = assistantWatchesManagerHeaders(manager);
+    if (!this.boundDemo) return base;
+    const headers: Record<string, string> = base ? { 'X-Persona-Manager': base['X-Persona-Manager'] } : {};
+    const ownerLang = this.boundModel?.language || 'default';
+    headers['Accept-Language'] = ownerLang && ownerLang !== 'default'
+      ? clientLocale(ownerLang)
+      : clientLocale(i18n.getSystemLanguage());
+    return headers;
+  }
+
   private captureBinding(owner: ClientModel): void {
     const firstCapture = !this.boundRepo || this.boundModel !== owner || this.boundHub !== owner.profile.id;
     this.boundModel = owner;
@@ -206,7 +219,7 @@ export class AssistantWatchesModel {
     this.errorMessage = '';
 
     try {
-      const headers = assistantWatchesManagerHeaders(manager);
+      const headers = this.buildRequestHeaders(manager);
       const raw = await repo.call(
         assistantWatchesPath(filter),
         'GET',
@@ -273,9 +286,10 @@ export class AssistantWatchesModel {
 
     const epoch = this.scopeEpoch;
     const manager = this.boundManager;
-    const headers = assistantWatchesManagerHeaders(manager);
+    const headers = this.buildRequestHeaders(manager);
     const optimistic = withWatchStatus(before, watching ? 'active' : 'paused', '');
 
+    this.readSeq++;
     this.busyIds = this.busyIds.concat([watch.id]);
     this.pendingById.set(watch.id, optimistic);
     this.replaceWatch(optimistic);
@@ -336,8 +350,9 @@ export class AssistantWatchesModel {
     const before = list[index];
     const epoch = this.scopeEpoch;
     const manager = this.boundManager;
-    const headers = assistantWatchesManagerHeaders(manager);
+    const headers = this.buildRequestHeaders(manager);
 
+    this.readSeq++;
     this.deletedIds.add(watch.id);
     this.removeWatch(watch.id);
 

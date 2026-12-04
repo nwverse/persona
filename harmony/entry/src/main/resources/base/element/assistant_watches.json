@@ -101,6 +101,10 @@
       "value": "Resume “{title}”"
     },
     {
+      "name": "assistant_watches_watch_again_label",
+      "value": "Watch “{title}” again"
+    },
+    {
       "name": "assistant_watches_delete_label",
       "value": "Delete “{title}”"
     },
