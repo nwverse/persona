@@ -27,7 +27,6 @@ import { ownedAssistant } from "../../../lib/scoped-assistant-api";
 import { countsOf, useSubscriptionSummary } from "../../../lib/subscriptions";
 import { Button, cx, Dialog, Loading, Spinner, toast } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
-import { Feishu, LARK_USES_COUNT, LarkUsesRows, Mail, MailInboxSwitch, type LarkGatewaySnapshot } from "../Connectors";
 import { GitHubInbox, SignInSteps, useActions, useIMessageSettings } from "../HubConnector";
 import { Group, Row, SettingsHint, Switch } from "../SettingsParts";
 import { useChannelController } from "./ChannelSection";
@@ -40,6 +39,8 @@ import {
 import type { IntegrationTarget } from "./model";
 import { DangerZone, DisclosureRow, SectionHeading } from "./primitives";
 import { withChannelAccess, type IntegrationDetailModel } from "./detailModel";
+import { LARK_USES_COUNT, LarkGatewaySettings, LarkUsesRows, type LarkGatewaySnapshot } from "./LarkGatewaySettings";
+import { Mail, MailInboxSwitch } from "./MailBridge";
 import { useDetailConnectors } from "./useDetailConnectors";
 import { useScopedAssistant } from "./useScopedAssistant";
 
@@ -945,13 +946,7 @@ export function LarkGatewayDetail({
 
   const slots: IntegrationDetailSlots = {
     connection: editService ? (
-      <Feishu
-        manager={manager}
-        reloadKey={reloadKey}
-        hideExternalSources
-        embeddedInV2
-        onSnapshot={setSnapshot}
-      />
+      <LarkGatewaySettings manager={manager} reloadKey={reloadKey} onSnapshot={setSnapshot} />
     ) : undefined,
 
     inbox: showInboxSection ? (

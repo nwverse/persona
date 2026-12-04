@@ -22,7 +22,7 @@ import { resetManagerChoice } from "../../../lib/manager-choice";
 import { setRoster } from "../../../lib/managers";
 import { applyCompleteSessions } from "../../../lib/store";
 import { AuthGroup } from "../ExtensionAuth";
-import { FEATURES, TopicGroups } from "../FeishuBot";
+import { FEATURES, TopicGroups } from "./FeishuBotControls";
 import { DataGroup, FeedsGroup, IMessageGroups } from "../HubConnector";
 import { IntegrationDetail } from "../../../test/legacy-integration-detail";
 import { LarkSyncSection } from "../LarkSyncSection";
