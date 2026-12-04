@@ -16,14 +16,14 @@ This is a design and investigation checkpoint, with no functional changes.
 
 Bulk approval must first list the exact affected tasks for confirmation. Waiting copy must describe a verified impact or explicitly say that the impact is unknown.
 
-## Directions to compare
+## Current directions to compare
 
-- A: a single evidence-led vertical card, centered on Web and adapted to mobile. Lowest learning cost and the smaller change to the existing review card. The Web evidence area is less expansive than direction B.
-- B: an evidence workspace with a task list, larger evidence pane and concise decision area on Web; sequential evidence-first layout on mobile. Better for multiple reviews, with higher desktop density and a larger layout change. Navigation in the generated images is contextual placeholder content, not approval to replace existing application navigation.
+- C: keep one vertical card, with the result followed by larger evidence and collapsed criteria/details.
+- D: use the same incumbent components; on Web only, place collapsed criteria/details beside the evidence inside the same card. Mobile keeps the same vertical hierarchy as C.
 
-Inspire reference search returned eight matches. Two Google Stitch directions now have mobile and Web review images, with a separate bulk-confirmation state. Images and source references are delivered privately for owner selection, not committed to this public repository. Prototype content is illustrative, not deployment evidence. The original supplied screenshot is unavailable in the current filesystem.
+The initial generated A/B directions were rejected and withdrawn because they replaced the incumbent visual identity. The current prototypes reuse real serving component output and CSS. Review images and source measurements are delivered privately, not committed to this public repository. Screenshot content comes from the requested real task; simulated re-review states are labeled rather than presented as live facts.
 
-The separate confirmation image lists three illustrative tasks by name and requires an explicit confirmation. Fullscreen, collapsible criteria and the decision dock are design affordances only: their functional behavior has not been implemented or tested. Dark mode and live before/after comparison remain deferred.
+The separate bulk-confirmation preview names the selected task and never submits an approval. Fullscreen and disclosures use local-only preview behavior; business actions are stubs. This checkpoint has no application code change or deployment. Current visual scope is the incumbent dark theme; light-mode and production before/after comparison remain deferred.
 
 ## Attachment investigation
 
@@ -47,4 +47,14 @@ Source trace at `b72b125ab7f1c680f2c6fd94a06067c6dba5b189`:
 
 The response currently does not carry an old/new delivery diff. Prototypes must label example changes as illustrative; implementation must derive specific changes from authoritative old/current records, never infer them from the translated error string. Existing supervisor routing (`server/internal/assistant/supervise_leader.go:265` and `server/internal/assistant/supervise_queue.go:202`) distinguishes task supervisors and legacy routes; do not hard-code Main chat as the destination.
 
-Prototype additions: returned-for-review and review-restored states in both A/B directions, mobile and Web. Request submission, confirmed delivery, and failed delivery must remain distinct. Durable pending state, deduplication for repeated Pass/reload, route failures, and current-revision review before unlocking are implementation acceptance criteria, not implemented behavior in this documentation-only PR.
+Prototype additions: returned-for-review and review-restored states in both current directions, mobile and Web. Request submission, confirmed delivery, and failed delivery must remain distinct. Durable pending state, deduplication for repeated Pass/reload, route failures, and current-revision review before unlocking are implementation acceptance criteria, not implemented behavior in this documentation-only PR.
+
+## Current direction: preserve the existing Persona appearance
+
+The owner rejected both initial directions because they replaced the incumbent visual language. Those images are withdrawn and are not approval to implement either layout.
+
+The revised prototype uses a read-only snapshot of the actual serving Needs you list and the requested acceptance card, with its real text and stored screenshot. It reuses the exact serving CSS, font assets and rendered Button markup. Only the card's information order changes: result first, larger screenshot with inspection guidance, collapsed criteria and technical details, grouped footer actions, and the returned/re-reviewed states. No fictional conversation or replacement navigation is introduced.
+
+Measured incumbent tokens: page `#111113`, surface `#161618`, field `#1b1b1e`, primary text `#f5f5f7`, secondary text `#a3a3ab`, link accent `#3d9aff`; card radius 14px and control radius 8px. Existing small Button is 28px high, with 12.5px type and normal weight on this card. Font stack starts with Inter and uses the existing system CJK fallbacks. These are captured values, not a new theme.
+
+The static preview lives outside the repository and has no task API, message delivery, approval persistence or production route. Simulated re-review states are explicitly labeled; an unavailable change diff is shown as unavailable rather than invented. Desktop and mobile current-versus-proposed captures, style measurements and remaining limitations accompany the private review package. Keep this PR Draft and wait for explicit owner selection before functional implementation.
