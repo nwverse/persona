@@ -1,7 +1,5 @@
 // Settings URL and category types shared by the headless client and the view. Keeping this pure module in lib/
 // lets scoped Assistant clients build links without importing the default panel.
-import type { IntegrationFilterCapability } from "./integrations-projection-wire";
-
 export type CoreTab = "general" | "appearance" | "messaging" | "persona" | "prompts" | "notifications" | "models" | "agents" | "integrations" | "channels" | "connectors" | "sources" | "extensions" | "shortcuts" | "advanced" | "devices" | "hub" | "managers" | "knowledge" | "avatar" | "labs";
 /** A feature module's category (core/module-host.ts `settingsTabs`): its key, never a core one. */
 export type ModuleTab = string & { readonly moduleTab?: never };
@@ -27,7 +25,7 @@ export function settingsHref(tab: Tab, id: string | null, phone: boolean, manage
   return `${tab === "general" && !phone ? "/settings" : query}${section ? `#settings-${section}` : ""}`;
 }
 
-export type IntegrationFilter = "all" | IntegrationFilterCapability;
+export type IntegrationFilter = "all" | import("./integrations-projection-wire").IntegrationFilterCapability;
 export type DataFlowTab = "overview" | "rules" | "sources";
 export type IntegrationScope = { kind: "current" } | { kind: "owned"; manager: string };
 

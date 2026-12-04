@@ -9,7 +9,6 @@ import { ApiError, api, enc } from "./api";
 import { BASE, stripBase } from "./base";
 import type { ConnectorPrompt } from "./connectors";
 import { safeWebURL } from "./format";
-import { integrationHref } from "./settings-href";
 import { MANAGER_HEADER, managerHeaderFor } from "./manager-choice";
 
 /** What a bot's app may read as the owner (larksyncwire TierDocs / TierFull). */
@@ -275,9 +274,6 @@ export function oauthReturn(search: string): { code: string; state: string; erro
 // Where the return page goes back to, and which manager the authorization began on: kept in this tab's session storage
 // across the trip to the open platform (another tab, or none kept, goes to the Lark settings on the default manager).
 const RETURN_KEY = `persona.larkSyncReturn${BASE ? `:${BASE}` : ""}`;
-/** The Lark settings on either Settings layout. */
-export const LARK_SETTINGS_PATH = integrationHref({ kind: "builtin", id: "feishu-bot" });
-
 export function rememberReturn(back = stripBase(location.pathname) + location.search, manager = managerHeaderFor(SYNC)) {
   try {
     sessionStorage.setItem(RETURN_KEY, JSON.stringify({ back, manager: manager ?? "" }));
@@ -288,7 +284,7 @@ export function rememberReturn(back = stripBase(location.pathname) + location.se
 
 /** What rememberReturn kept: the page to go back to (an app path, never another origin) and the manager. Reading
  *  leaves it in place (a page may draw twice); forgetReturn drops it once the authorization is through. */
-export function readReturn(): { back: string; manager?: string } {
+export function readReturn(): { back?: string; manager?: string } {
   let raw: string | null = null;
   try {
     raw = sessionStorage.getItem(RETURN_KEY);
@@ -298,10 +294,10 @@ export function readReturn(): { back: string; manager?: string } {
   try {
     const v = raw ? (JSON.parse(raw) as { back?: unknown; manager?: unknown }) : {};
     const back = typeof v.back === "string" && v.back.startsWith("/") && !v.back.startsWith("//") && !/[\\\t\r\n]/.test(v.back)
-      ? v.back : LARK_SETTINGS_PATH;
-    return typeof v.manager === "string" && v.manager ? { back, manager: v.manager } : { back };
+      ? v.back : undefined;
+    return { back, manager: typeof v.manager === "string" && v.manager ? v.manager : undefined };
   } catch {
-    return { back: LARK_SETTINGS_PATH };
+    return {};
   }
 }
 

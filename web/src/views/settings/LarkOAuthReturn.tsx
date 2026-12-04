@@ -10,7 +10,6 @@ import { finishSyncOAuth, forgetReturn, OAUTH_RETURN_PATH, oauthReturn, readRetu
 import { navigate } from "../../lib/router";
 import { Button, IconButton, Spinner } from "../../ui/atoms";
 import { Empty } from "../session/files/parts";
-import { normalizeIntegrationHref } from "./integrations/compat/legacy-routes";
 
 type Outcome = { state: "working" } | { state: "done" } | { state: "declined" } | { state: "missing" } | { state: "failed"; error: string };
 
@@ -53,8 +52,12 @@ export function LarkOAuthReturn({ onToggleSidebar }: { onToggleSidebar: () => vo
     return () => void (live = false);
   }, [query, back.manager]);
 
+  const goBack = async () => {
+    const { larkSettingsBackHref } = await import("./integrations/compat/legacy-routes");
+    navigate(larkSettingsBackHref(back.back), true);
+  };
   const toSettings = (
-    <Button tone={outcome.state === "done" ? "accent" : "secondary"} icon="gear" onClick={() => navigate(normalizeIntegrationHref(back.back), true)}>
+    <Button tone={outcome.state === "done" ? "accent" : "secondary"} icon="gear" onClick={goBack}>
       {t("settings-larksync.return_back")}
     </Button>
   );

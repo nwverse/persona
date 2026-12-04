@@ -1,7 +1,6 @@
 // Inbound integration bookmarks and the temporary return path to the legacy Settings pages.
 import { isLegacyIntegrationTab, parseSettingsPath, splitSettingsOwner, type LegacyIntegrationTab } from "../../../../lib/deep-links";
 import { decodeURIComponentSafe } from "../../../../lib/uri";
-import { INTEGRATION_FILTER_CAPABILITIES } from "../../../../lib/integrations-projection-wire";
 import {
   SUB, integrationHref, integrationManager, integrationQuery, integrationScope, unifiedSub, withOwner,
   type DataFlowTab, type IntegrationFilter, type IntegrationsRoute, type IntegrationView,
@@ -13,13 +12,11 @@ type ViewAddress = { view: IntegrationView; owner?: string };
 const BUILTIN_IDS = new Set(["mail", "feishu-bot", "lark", "imessage", "github", "larkcli"]);
 const BUILTIN_CHANNEL_IDS = new Set(["apps", "voice", "feishu-mention", "feishu"]);
 const CONNECTOR_ANCHORS = new Map([["#lark", "lark"], ["#sent", "-sent"]]);
+// Keep the URL vocabulary exhaustive without adding the projection decoder to Settings preloads.
+const URL_FILTERS = { all: true, channels: true, data: true, tools: true } satisfies Record<IntegrationFilter, true>;
 
 export function isIntegrationTab(tab: string | null): tab is IntegrationTab {
   return tab === "integrations" || isLegacyIntegrationTab(tab);
-}
-
-export function normalizeIntegrationFilter(value: string | null | undefined): IntegrationFilter {
-  return INTEGRATION_FILTER_CAPABILITIES.find((capability) => capability === value) ?? "all";
 }
 
 export function normalizeDataFlowTab(value: string | null | undefined): DataFlowTab | undefined {
@@ -125,7 +122,9 @@ export function decodeIntegrationsRoute(
   const view: IntegrationView = rawView.kind === "data-flow" && !rawView.tab && queryFlow
     ? { ...rawView, tab: queryFlow }
     : rawView;
-  const filter = query.has("filter") ? normalizeIntegrationFilter(query.get("filter")) : defaultFilter(tab, view);
+  const requestedFilter = query.get("filter");
+  const filter = requestedFilter === null ? defaultFilter(tab, view)
+    : Object.hasOwn(URL_FILTERS, requestedFilter) ? requestedFilter as IntegrationFilter : "all";
   const owners = new Set([...query.getAll("manager"), pathOwner, parsed.owner, useHint ? hint!.owner : undefined].filter(Boolean));
   const [owner] = owners;
   // The action owner is a claim too, even when its successful destination would follow the current assistant.
@@ -169,7 +168,8 @@ export function readIntegrationsLink(href: string, actionOwner?: string) {
   return address && { ...address, path, search, hash };
 }
 
-export function normalizeIntegrationHref(href: string): string {
+export function larkSettingsBackHref(href?: string): string {
+  if (!href) return integrationHref({ kind: "builtin", id: "feishu-bot" });
   const link = readIntegrationsLink(href);
   if (!link || link.route.view.kind === "unavailable") return href;
   const { scope, view, filter } = link.route;

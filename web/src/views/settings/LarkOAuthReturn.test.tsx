@@ -21,6 +21,10 @@ let root: Root;
 const text = () => host.textContent ?? "";
 const at = (address: string) => history.replaceState(null, "", address);
 const draw = () => act(async () => root.render(<LarkOAuthReturn onToggleSidebar={() => {}} />));
+const goBack = () => act(async () => {
+  [...host.querySelectorAll("button")].find((b) => b.textContent === t("settings-larksync.return_back"))!.click();
+  await vi.dynamicImportSettled();
+});
 
 beforeEach(() => {
   finish.mockReset();
@@ -51,7 +55,7 @@ describe("Lark authorization return page", () => {
     expect(text()).toContain(t("settings-larksync.return_done_title"));
     // through: the kept return is dropped
     expect(readReturn().manager).toBeUndefined();
-    await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent === t("settings-larksync.return_back"))!.click());
+    await goBack();
     expect(location.pathname + location.search + location.hash).toBe("/settings?tab=integrations&manager=work&integration=builtin%3Afeishu-bot%40work#lark-sync");
 
     // drawn again (a remount): the same state is not handed over a second time
@@ -61,7 +65,7 @@ describe("Lark authorization return page", () => {
     await draw();
     expect(finish).toHaveBeenCalledTimes(1);
 
-    await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent === t("settings-larksync.return_back"))!.click());
+    await goBack();
     expect(location.pathname + location.search).toBe("/settings?tab=integrations&integration=builtin%3Afeishu-bot");
   });
 
