@@ -1,6 +1,6 @@
 {
   "name": "task_review",
-  "description": "Review per persona-work references/task-review.md. accepted: delivery + done_when checks; user_check: Pass. Confirm findings. Uncovered scope: needs_user/deferred_scope+follow_up_todo_id. needs_user/parked: decision/wait evidence. Queryable status: read-only evidence.watch; otherwise short timer. Non-main accepts/cancels.",
+  "description": "Review done_when; user_check: Pass. Confirm findings. Uncovered: needs_user/deferred_scope+follow_up_todo_id. Queryable waits: read-only evidence.watch; else short timer. Non-main: accept/cancel.",
   "input_schema": {
     "type": "object",
     "required": [
@@ -28,8 +28,7 @@
         }
       },
       "todo_id": {
-        "type": "string",
-        "description": "task todo id"
+        "type": "string"
       },
       "verdict": {
         "type": "string",

@@ -1,4 +1,4 @@
-Review per persona-work references/task-review.md. accepted: delivery + done_when checks; user_check: Pass. Confirm findings. Uncovered scope: needs_user/deferred_scope+follow_up_todo_id. needs_user/parked: decision/wait evidence. Queryable status: read-only evidence.watch; otherwise short timer. Non-main accepts/cancels.{{template "shared/mcp_language" .}}
+Review done_when; user_check: Pass. Confirm findings. Uncovered: needs_user/deferred_scope+follow_up_todo_id. Queryable waits: read-only evidence.watch; else short timer. Non-main: accept/cancel.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -25,8 +25,7 @@ Review per persona-work references/task-review.md. accepted: delivery + done_whe
       }
     },
     "todo_id": {
-      "type": "string",
-      "description": "task todo id"
+      "type": "string"
     },
     "verdict": {
       "type": "string",

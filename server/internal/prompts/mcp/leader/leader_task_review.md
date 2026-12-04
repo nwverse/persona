@@ -12,7 +12,6 @@ Review only your direct task_plan workers. accepted closes after evidence checks
     "links": {
       "type": "array",
       "maxItems": 4,
-      "description": "Labeled deliverable links retained with the worker review.",
       "items": {
         "type": "object",
         "required": [
@@ -29,7 +28,7 @@ Review only your direct task_plan workers. accepted closes after evidence checks
         }
       }
     },
-    "link": {"type":"string", "description":"Legacy single deliverable URL"},
+    "link": {"type":"string"},
     "todo_id": {
       "type": "string",
       "description": "the worker's task id, as the supervision message and task_plan's answer give it"
