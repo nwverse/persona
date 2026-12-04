@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -80,11 +81,17 @@ const connDeadline = 30 * time.Second
 func newFakeHerdr(t *testing.T, concurrent ...bool) *fakeHerdr {
 	t.Helper()
 	// Under /tmp, not $TMPDIR: macOS limits unix socket paths to 104 bytes.
-	dir, err := os.MkdirTemp("/tmp", "hf")
-	if err != nil {
-		t.Fatal(err)
+	var dir string
+	if runtime.GOOS == "windows" {
+		dir = t.TempDir()
+	} else {
+		var err error
+		dir, err = os.MkdirTemp("/tmp", "hf")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(dir) })
 	}
-	t.Cleanup(func() { os.RemoveAll(dir) })
 	f := &fakeHerdr{sock: filepath.Join(dir, "h.sock"), on: map[string]func(map[string]any) any{},
 		screen: map[string]string{}, ansi: map[string]string{}}
 	ln, err := herdr.Listen(f.sock)

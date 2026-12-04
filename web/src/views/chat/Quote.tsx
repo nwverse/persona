@@ -9,7 +9,7 @@ import { Markdown } from "../../ui/Markdown";
 import { lazyPage } from "../../lib/lazy-page";
 import { t } from "../../i18n";
 
-const SentQuoteComments = lazyPage(() => import("./SentQuoteComments").then((m) => m.SentQuoteComments), { idle: true });
+const SentQuoteComments = lazyPage(() => import("./SentQuoteComments").then((m) => m.SentQuoteComments));
 
 /** A sent message's leading quote blocks (splitQuotes): the quote card, and one "N comments" chip where its comments
  *  begin, whose card shows each in full (SentCommentsChip). `mid`/`sid` let a file or code comment open its source again. */

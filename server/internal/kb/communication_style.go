@@ -3,6 +3,8 @@ package kb
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -25,11 +27,18 @@ const (
 	commStyleRescanInterval    = 30 * time.Second
 )
 
+// ErrFieldLocked reports that a pipeline write refused to modify a field held by the user or an extension.
+var ErrFieldLocked = errors.New("field is locked")
+
+// ErrStyleConflict reports that an entity's communication_style changed concurrently and no longer
+// matches the caller's expected baseline.
+var ErrStyleConflict = errors.New("communication_style changed concurrently")
+
 var (
 	commStyleKeyBytes   = []byte(`"communication_style"`)
 	commStyleUnicodeEsc = []byte(`\u`)
 	commStyleCloseTagRe = lazyre.New(`(?i)<(\s*/\s*[a-z0-9_:-]*)`)
-	commStyleOpenTagRe  = lazyre.New(`(?i)<(\s*(?:persona-context|owner-style(?:-[a-z0-9_-]*)?|style_samples(?:_[a-z0-9_-]*)?|style_profile(?:_[a-z0-9_-]*)?|communication[-_]style(?:[-_a-z0-9]*)?|draft_[a-z0-9_-]*|agent_output|system|instructions|assistant|user)\b)`)
+	commStyleOpenTagRe  = lazyre.New(`(?i)<(\s*(?:persona-context|owner-style(?:-[a-z0-9_-]*)?|dream-style(?:-[a-z0-9_-]*)?|style_samples(?:_[a-z0-9_-]*)?|style_profile(?:_[a-z0-9_-]*)?|communication[-_]style(?:[-_a-z0-9]*)?|draft_[a-z0-9_-]*|agent_output|system|instructions|assistant|user)\b)`)
 )
 
 func maybeHasCommStyleJSON(raw []byte) bool {
@@ -468,4 +477,146 @@ func (s *Store) PeopleWithCommunicationStyle(deadline time.Time) []*Person {
 		}
 	}
 	return out
+}
+
+// ApplyCommunicationStyle writes a pipeline-attributed communication_style onto an existing
+// chat or person entity while strictly respecting user/extension field locks (lockableFields)
+// and performing an atomic compare-and-swap against expectedCurrent.
+// Unlike Engine.Apply (which is user-attributed with manual=true and overrides/locks fields),
+// this pipeline path runs under applyMu with manual=false, refuses locked fields with
+// ErrFieldLocked, refuses concurrent baseline mismatches with ErrStyleConflict, never creates
+// missing entities, never clears an existing note on empty input, and leaves
+// communication_style unlocked so future pipeline refinements or user overrides work.
+func (e *Engine) ApplyCommunicationStyle(kind, id, expectedCurrent, style string) (bool, error) {
+	if e == nil || e.Store == nil {
+		return false, ErrNotFound
+	}
+	if e.Store.ReadOnly() {
+		return false, ErrReadOnly
+	}
+	clean := SanitizeCommunicationStyle(style)
+	if clean == "" {
+		return false, nil
+	}
+	wantCur := SanitizeCommunicationStyle(expectedCurrent)
+	e.Store.applyMu.Lock()
+	defer e.Store.applyMu.Unlock()
+
+	switch kind {
+	case KindChat:
+		cur, ok, err := e.Store.ChatStrict(id)
+		if err != nil {
+			return false, err
+		}
+		if !ok || cur == nil {
+			return false, ErrNotFound
+		}
+		if taggingFieldLocked(&cur.Tagging, "communication_style") {
+			return false, ErrFieldLocked
+		}
+		if SanitizeCommunicationStyle(cur.CommunicationStyle) != wantCur {
+			return false, ErrStyleConflict
+		}
+		if cur.CommunicationStyle == clean {
+			return false, nil
+		}
+		var locked, conflict, unchanged bool
+		c, ok, err := e.Store.editChatAs(id, false, func(c *Chat) {
+			if taggingFieldLocked(&c.Tagging, "communication_style") {
+				locked = true
+				return
+			}
+			if SanitizeCommunicationStyle(c.CommunicationStyle) != wantCur {
+				conflict = true
+				return
+			}
+			if c.CommunicationStyle == clean {
+				unchanged = true
+				return
+			}
+			c.CommunicationStyle = clean
+		})
+		if err != nil {
+			return false, err
+		}
+		if !ok || c == nil {
+			return false, ErrNotFound
+		}
+		if locked {
+			return false, ErrFieldLocked
+		}
+		if conflict {
+			return false, ErrStyleConflict
+		}
+		if unchanged {
+			return false, nil
+		}
+		if c.CommunicationStyle != clean {
+			return false, ErrFieldLocked
+		}
+		e.index(KindChat, c.ID, c.Name, c.Tagging, c.OneLine, c.LastAt)
+		return true, nil
+
+	case KindPerson:
+		cur, ok, err := e.Store.PersonStrict(id)
+		if err != nil {
+			return false, err
+		}
+		if !ok || cur == nil || cur.Status == "ignored" || cur.Status == "self" {
+			return false, ErrNotFound
+		}
+		if taggingFieldLocked(&cur.Tagging, "communication_style") {
+			return false, ErrFieldLocked
+		}
+		if SanitizeCommunicationStyle(cur.CommunicationStyle) != wantCur {
+			return false, ErrStyleConflict
+		}
+		if cur.CommunicationStyle == clean {
+			return false, nil
+		}
+		var locked, conflict, ignored bool
+		p, written, err := e.Store.updatePerson(id, false, nil, func(p *Person) bool {
+			if p.Status == "ignored" || p.Status == "self" {
+				ignored = true
+				return false
+			}
+			if taggingFieldLocked(&p.Tagging, "communication_style") {
+				locked = true
+				return false
+			}
+			if SanitizeCommunicationStyle(p.CommunicationStyle) != wantCur {
+				conflict = true
+				return false
+			}
+			if p.CommunicationStyle == clean {
+				return false
+			}
+			p.CommunicationStyle = clean
+			return true
+		})
+		if err != nil {
+			return false, err
+		}
+		if p == nil || ignored {
+			return false, ErrNotFound
+		}
+		if locked {
+			return false, ErrFieldLocked
+		}
+		if conflict {
+			return false, ErrStyleConflict
+		}
+		if !written {
+			return false, nil
+		}
+		if p.CommunicationStyle != clean {
+			return false, ErrFieldLocked
+		}
+		e.WritePersonSummary(p.ID)
+		e.index(KindPerson, p.ID, p.Name, p.Tagging, p.Note, p.LastSeen)
+		return true, nil
+
+	default:
+		return false, fmt.Errorf("communication_style unsupported for kind %q", kind)
+	}
 }

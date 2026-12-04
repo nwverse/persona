@@ -144,23 +144,7 @@ func (s *Service) remedyOf(ctx context.Context, id string) (Todo, *TaskPlan, int
 	if !ok {
 		return Todo{}, nil, 0, db.ErrTodoNotFound
 	}
-	p, i, err := s.currentPlanAssignmentIn(ctx, todo, func(ctx context.Context) ([]*TaskPlan, error) {
-		store, ok := s.store().(interface {
-			StartedTaskPlansForTodo(context.Context, string) ([]db.TaskPlanRow, error)
-		})
-		if !ok {
-			return s.planExecutionHistory(ctx)
-		}
-		rows, err := store.StartedTaskPlansForTodo(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-		plans := make([]*TaskPlan, 0, len(rows))
-		for _, row := range rows {
-			plans = append(plans, planFromRow(row))
-		}
-		return plans, nil
-	})
+	p, i, err := s.currentPlanAssignment(ctx, todo)
 	if err != nil {
 		return todo, nil, 0, err
 	}
