@@ -341,12 +341,326 @@ export function firstBlockingDecision(requests: Decision[], selectedKind: string
     !isPersonaAskUserQuestion(request, selectedKind) && !['resolved', 'closed', 'dismissed', 'expired', 'cancelled', 'ended'].includes(request.status));
 }
 
+export interface DisplayAnswerOption {
+  text: string;
+  recommended: boolean;
+}
+
+export interface QuestionAnswerOptionInput {
+  label: string;
+}
+
+export interface QuestionAnswerItemInput {
+  question: string;
+  multi_select?: boolean;
+  options?: QuestionAnswerOptionInput[];
+}
+
+export interface QuestionAnswerInteractionInput {
+  kind: string;
+  questions: QuestionAnswerItemInput[];
+}
+
+export interface QuestionAnswerOperationInput {
+  action: 'pick_option' | 'advance' | 'submit';
+  page: number;
+  picks: Record<string, string[]>;
+  other: Record<string, string>;
+  sending: boolean;
+  option_index?: number;
+}
+
+export interface QuestionAnswerInput {
+  interaction: QuestionAnswerInteractionInput;
+  operation: QuestionAnswerOperationInput;
+}
+
+export interface QuestionAnswerResolution {
+  answers: Record<string, string>;
+}
+
+export interface QuestionAnswerTransition {
+  allowed: boolean;
+  page: number;
+  picks: Record<string, string[]>;
+  other: Record<string, string>;
+  resolution: QuestionAnswerResolution | null;
+}
+
+export interface InteractionAnswerCoreHooks {
+  projectAnswer?: (input: string) => string;
+  displayAnswer?: (label: string) => string;
+}
+
+const MAX_DISPLAY_OPTION_CACHE: number = 128;
+const displayOptionCache: Map<string, DisplayAnswerOption> = new Map<string, DisplayAnswerOption>();
+let interactionAnswerCoreHooks: InteractionAnswerCoreHooks = {};
+
+/** Binds optional native Rust projection hooks (`libpersona_core_ohos.so`) into `InteractionDecision`. */
+export function bindInteractionAnswerCoreHooks(hooks: InteractionAnswerCoreHooks): void {
+  const next: InteractionAnswerCoreHooks = {};
+  if (hooks.projectAnswer) next.projectAnswer = hooks.projectAnswer;
+  if (hooks.displayAnswer) next.displayAnswer = hooks.displayAnswer;
+  interactionAnswerCoreHooks = next;
+  displayOptionCache.clear();
+}
+
+/** Clears disposable option-label display cache on memory pressure. */
+export function clearInteractionDecisionCaches(): void {
+  displayOptionCache.clear();
+}
+
+function isAppleDisplayWhitespace(code: number): boolean {
+  return (
+    code === 0x20 ||
+    code === 0x09 ||
+    code === 0x00a0 ||
+    code === 0x1680 ||
+    (code >= 0x2000 && code <= 0x200b) ||
+    code === 0x202f ||
+    code === 0x205f ||
+    code === 0x3000
+  );
+}
+
+function isAppleAnswerWhitespace(code: number): boolean {
+  return (
+    isAppleDisplayWhitespace(code) ||
+    code === 0x0a ||
+    code === 0x0b ||
+    code === 0x0c ||
+    code === 0x0d ||
+    code === 0x0085 ||
+    code === 0x2028 ||
+    code === 0x2029
+  );
+}
+
+function trimDisplayLabel(text: string): string {
+  let start = 0;
+  let end = text.length;
+  while (start < end && isAppleDisplayWhitespace(text.charCodeAt(start))) start++;
+  while (end > start && isAppleDisplayWhitespace(text.charCodeAt(end - 1))) end--;
+  return text.slice(start, end);
+}
+
+function trimAnswerText(text: string): string {
+  let start = 0;
+  let end = text.length;
+  while (start < end && isAppleAnswerWhitespace(text.charCodeAt(start))) start++;
+  while (end > start && isAppleAnswerWhitespace(text.charCodeAt(end - 1))) end--;
+  return text.slice(start, end);
+}
+
+function displayAnswerOptionFallback(label: string): DisplayAnswerOption {
+  const suffixes: string[] = [' (Recommended)', '(Recommended)', '（推荐）', '(推荐)'];
+  for (let i = 0; i < suffixes.length; i++) {
+    const suffix = suffixes[i];
+    if (label.endsWith(suffix)) {
+      return { text: trimDisplayLabel(label.slice(0, label.length - suffix.length)), recommended: true };
+    }
+  }
+  return { text: label, recommended: false };
+}
+
+/**
+ * Display-only suffix removal matching `persona_core::answer::display`.
+ * Delegates to `libpersona_core_ohos.so` (`coreDisplayAnswer`) when registered.
+ */
+export function displayAnswerOption(label: string): DisplayAnswerOption {
+  const cached = displayOptionCache.get(label);
+  if (cached !== undefined) {
+    return { text: cached.text, recommended: cached.recommended };
+  }
+  const hook = interactionAnswerCoreHooks.displayAnswer;
+  let resolved: DisplayAnswerOption | undefined;
+  if (hook) {
+    try {
+      const parsed = JSON.parse(hook(label)) as Record<string, Object>;
+      if (typeof parsed?.['text'] === 'string' && typeof parsed?.['recommended'] === 'boolean') {
+        resolved = { text: parsed['text'] as string, recommended: parsed['recommended'] as boolean };
+      }
+    } catch (_) {}
+  }
+  const entry = resolved ?? displayAnswerOptionFallback(label);
+  if (displayOptionCache.size >= MAX_DISPLAY_OPTION_CACHE) {
+    const oldest: string | undefined = displayOptionCache.keys().next().value;
+    if (oldest !== undefined) displayOptionCache.delete(oldest);
+  }
+  displayOptionCache.set(label, entry);
+  return { text: entry.text, recommended: entry.recommended };
+}
+
 /** Display only. The original label is the answer sent to the asking agent. */
 export function recommendedOptionTitle(value: string): string | undefined {
-  for (const suffix of ['(Recommended)', '（推荐）', '(推荐)']) {
-    if (value.endsWith(suffix)) return value.slice(0, value.length - suffix.length).trim();
+  const display = displayAnswerOption(value);
+  return display.recommended ? display.text : undefined;
+}
+
+function clonePicksRecord(source: Record<string, string[]>): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  const keys = Object.keys(source);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const values = source[key];
+    if (Array.isArray(values)) {
+      const unique: string[] = [];
+      for (let j = 0; j < values.length; j++) {
+        if (!unique.includes(values[j])) unique.push(values[j]);
+      }
+      unique.sort();
+      out[key] = unique;
+    }
   }
-  return undefined;
+  return out;
+}
+
+function cloneStringRecord(source: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  const keys = Object.keys(source);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    out[key] = source[key];
+  }
+  return out;
+}
+
+function resolveQuestionAnswerFallback(
+  question: QuestionAnswerItemInput,
+  picks: Record<string, string[]>,
+  other: Record<string, string>
+): string | undefined {
+  const rawOther = other[question.question];
+  if (typeof rawOther === 'string') {
+    const custom = trimAnswerText(rawOther);
+    if (custom.length > 0) return custom;
+  }
+  const picked = picks[question.question];
+  if (!picked || picked.length === 0) return undefined;
+  const options = question.options || [];
+  const ordered: string[] = [];
+  for (let i = 0; i < options.length; i++) {
+    const label = options[i].label;
+    if (picked.includes(label)) ordered.push(label);
+  }
+  return ordered.join(', ');
+}
+
+function projectQuestionAnswerFallback(input: QuestionAnswerInput): QuestionAnswerTransition | undefined {
+  if (input.interaction.kind !== 'question') return undefined;
+  const questions = input.interaction.questions || [];
+  const op = input.operation;
+  const next: QuestionAnswerTransition = {
+    allowed: false,
+    page: op.page,
+    picks: clonePicksRecord(op.picks || {}),
+    other: cloneStringRecord(op.other || {}),
+    resolution: null
+  };
+  if (op.sending) return next;
+  if (op.action === 'pick_option') {
+    if (op.page < 0 || op.page >= questions.length) return undefined;
+    const question = questions[op.page];
+    const options = question.options || [];
+    if (op.option_index === undefined || op.option_index < 0 || op.option_index >= options.length) return undefined;
+    const label = options[op.option_index].label;
+    next.allowed = true;
+    const current = next.picks[question.question] ? next.picks[question.question].slice() : [];
+    if (question.multi_select === true) {
+      const idx = current.indexOf(label);
+      if (idx >= 0) current.splice(idx, 1);
+      else current.push(label);
+      current.sort();
+      next.picks[question.question] = current;
+      return next;
+    }
+    next.picks[question.question] = [label];
+    next.other[question.question] = '';
+    if (questions.length > 1) {
+      next.page = Math.min(op.page + 1, questions.length - 1);
+      return next;
+    }
+  } else {
+    if (op.page < 0 || op.page >= questions.length) return undefined;
+    const question = questions[op.page];
+    if (resolveQuestionAnswerFallback(question, next.picks, next.other) === undefined) return next;
+    next.allowed = true;
+    let allAnswered = true;
+    for (let i = 0; i < questions.length; i++) {
+      if (resolveQuestionAnswerFallback(questions[i], next.picks, next.other) === undefined) {
+        allAnswered = false;
+        break;
+      }
+    }
+    if (op.action === 'advance' && op.page + 1 < questions.length && !allAnswered) {
+      next.page = op.page + 1;
+      return next;
+    }
+  }
+  for (let i = 0; i < questions.length; i++) {
+    if (resolveQuestionAnswerFallback(questions[i], next.picks, next.other) === undefined) {
+      next.page = i;
+      return next;
+    }
+  }
+  const answers: Record<string, string> = {};
+  for (let i = 0; i < questions.length; i++) {
+    const resolved = resolveQuestionAnswerFallback(questions[i], next.picks, next.other);
+    if (resolved === undefined) return undefined;
+    answers[questions[i].question] = resolved;
+  }
+  next.resolution = { answers };
+  return next;
+}
+
+function isPlainJsonObject(value: Object | undefined | null): boolean {
+  return value !== undefined && value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Pure question-answer state transition matching `persona_core::answer::project`.
+ * Delegates to `libpersona_core_ohos.so` (`coreProjectAnswer`) when registered.
+ * Returns `undefined` when the core reports a semantic no-transition error; falls back to TS on bridge errors.
+ */
+export function projectQuestionAnswer(input: QuestionAnswerInput): QuestionAnswerTransition | undefined {
+  const hook = interactionAnswerCoreHooks.projectAnswer;
+  if (hook) {
+    try {
+      const parsed = JSON.parse(hook(JSON.stringify(input))) as Record<string, Object>;
+      if (parsed &&
+          typeof parsed['allowed'] === 'boolean' &&
+          typeof parsed['page'] === 'number' &&
+          isPlainJsonObject(parsed['picks']) &&
+          isPlainJsonObject(parsed['other'])) {
+        return parsed as Object as QuestionAnswerTransition;
+      }
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (msg.includes('no transition')) return undefined;
+    }
+  }
+  return projectQuestionAnswerFallback(input);
+}
+
+/** Projects one question-form action on a `Decision` via `coreProjectAnswer`. */
+export function projectDecisionQuestionStep(
+  request: Decision,
+  operation: QuestionAnswerOperationInput
+): QuestionAnswerTransition | undefined {
+  const data = rawInteraction(request);
+  const questions: QuestionAnswerItemInput[] = Wire.rows(data, 'questions').map(
+    (question: Record<string, Object>): QuestionAnswerItemInput => ({
+      question: Wire.text(question, 'question'),
+      multi_select: Wire.bool(question, 'multi_select'),
+      options: Wire.rows(question, 'options').map(
+        (opt: Record<string, Object>): QuestionAnswerOptionInput => ({ label: Wire.text(opt, 'label') })
+      )
+    })
+  );
+  return projectQuestionAnswer({
+    interaction: { kind: request.kind, questions },
+    operation
+  });
 }
 
 function decisionField(key: string, title: string, required: boolean, kind: string, choices: string[] = []): DecisionField {
@@ -717,12 +1031,35 @@ export function interactionResolution(request: Decision, action: string, values:
       if (!Wire.bool(data, 'can_cancel')) throw new Error('unsupported');
       return Wire.payload(['cancel'], [true]);
     }
-    const answers = Wire.payload([], []);
     const questions = Wire.rows(data, 'questions');
     if (questions.length === 0) throw new Error('request_updated');
+    const other: Record<string, string> = {};
+    const mappedQuestions: QuestionAnswerItemInput[] = questions.map(
+      (question: Record<string, Object>): QuestionAnswerItemInput => {
+        const key = Wire.text(question, 'question');
+        if (hasValue(values, key)) other[key] = String(values[key]);
+        return {
+          question: key,
+          multi_select: Wire.bool(question, 'multi_select'),
+          options: Wire.rows(question, 'options').map(
+            (opt: Record<string, Object>): QuestionAnswerOptionInput => ({ label: Wire.text(opt, 'label') })
+          )
+        };
+      }
+    );
+    const transition = projectQuestionAnswer({
+      interaction: { kind: 'question', questions: mappedQuestions },
+      operation: { action: 'submit', page: 0, picks: {}, other, sending: false }
+    });
+    const projectedAnswers = transition?.allowed ? transition.resolution?.answers : undefined;
+    if (!projectedAnswers || Object.keys(projectedAnswers).length !== questions.length) {
+      throw new Error('required');
+    }
+    const answers = Wire.payload([], []);
     questions.forEach((question: Record<string, Object>) => {
       const key = Wire.text(question, 'question');
-      if (hasValue(values, key) && String(values[key]).trim()) answers[key] = String(values[key]).trim();
+      const resolved = projectedAnswers[key];
+      if (typeof resolved === 'string' && resolved.length > 0) answers[key] = resolved;
     });
     if (Object.keys(answers).length !== questions.length) throw new Error('required');
     return Wire.payload(['answers'], [answers]);

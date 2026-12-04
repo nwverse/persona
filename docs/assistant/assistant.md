@@ -426,6 +426,7 @@ handshakes, reports a full snapshot, then starts scheduled tasks. On disconnect 
 
 - **Other managers** (2026-11-06): managers created in the App run the same program as `personad manager run --dir <its directory>`. Identity, hub address, and token live in `manager.json` in that directory;
   the knowledge base, `secret.key`, and extensions also live there, with its own database (a Postgres of its own that install makes in Docker, never the hub's). The handshake reports its own id. Installation, directories, database, and revocation: [managers.md](managers.md) ("A second manager").
+- **Single-writer epoch lease, CAS replay, and bounded shutdown drain** (#22437): before starting background loops or writing state, a manager acquires `assistant.writer_lease` in its Postgres `settings` table with a strictly monotonic `epoch` and Postgres-clock TTL (15 seconds, renewed every 5 seconds; the row stays on release so `epoch` never resets). While active, every manager setting write checks the held `(holder, token, epoch)` under a `FOR SHARE` row lock inside the write transaction, fencing any superseded or expired manager with `db.ErrWriterLeaseLost` and stopping its run loop. Schedule and relay settings (`assistant.tasks`, `assistant.runs`, `assistant.relay`, `assistant.failure_notices`, `assistant.brief_fallbacks`) also use row-revision compare-and-set (`settings.revision`, migration `server/internal/db/migrations/manager/20261204081500_settings_revision.sql`), re-reading and replaying per-entity deltas on revision conflict instead of blindly overwriting the whole JSON document. On `SIGTERM` / cancellation, the manager stops admitting new scheduled runs and relay drains, cancels pending relay hold timers, and waits up to 5 seconds (inside the 9–10 second hub/Docker stop budget) for in-flight scheduled dispatches and relay handlers to finish while keeping device connections, extensions, the writer lease, and the database open, logging any remaining counts honestly on timeout before releasing the writer lease and closing the database.
 
 ## Lark: skill supplied by the Lark extension
 
@@ -1549,6 +1550,15 @@ A recurring check-in sent back to a direction's lead conversation includes up to
 - The chat is read through the connector's conversation page (`inbox.thread_page`, the read the apps' chat view uses), never from the Inbox item: a larkx chat is one Inbox item showing only its newest message, so a reply someone else talked over seconds later would be lost there. It is read after an Inbox round brings something new in that chat, and every two minutes in any case: a muted group or a lark-cli group without a mention never reaches the Inbox, and a restart misses rounds.
 - Reading changes nothing in the Inbox. A waited chat is triaged, handled by the AI twin and routed as before; an external source binding, by contrast, holds its chat out of those.
 - Only a one-off waits. `every` or `cron` with `wake_on` is refused, a run rescheduling itself without `wake_on` stops waiting (and may become a repeat, as before), and an app edit into a repeat drops it. A standing watch on a chat is an external source binding (`external_sources_write`, [protocol.md](../protocol/protocol.md) "External source bindings"), which delivers each new message with its own routing, digests and filters; a repeating task woken by each message would run a model turn per message without them.
+
+**Watching for updates (#21459, #21594).** Requests like "tell me when Alice emails me" or "let me know if someone
+mentions billing in this chat" create deterministic server watch rules (`watch_source`, `assistant_external_watches`)
+instead of polling on a timer. Each rule specifies what to match (source plus optional senders, keywords, or
+`@mentions`), what to do on match (`notify` for a zero-model direct push or `wake` to ask Persona to read and follow
+up), and whether it stays active until turned off (`one_shot: false`, the default) or triggers once (`one_shot: true`).
+Everyday app UIs list, pause, resume, and delete watches through the plain-language `/api/v1/assistant/watches` routes
+and reload live on `assistant_watches` events (`server/internal/assistant/external_watches_routes.go`,
+[Everyday watch rules API](../protocol/protocol.md#everyday-watch-rules-api-21594)).
 
 **Skip one occurrence (#12075).** In Web Scheduled tasks, open the actions for an active daily, interval or
 cron task and choose **Skip next run**. The row shows the scheduled time you selected. **Cancel skip**
