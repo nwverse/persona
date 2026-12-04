@@ -332,8 +332,10 @@ func TestSchedulePlanClaimCrashedNonDurable(t *testing.T) {
 	}
 	// A crash record must not turn the outage length into an execution duration: the discovery
 	// clock is not the run's finish time. The record keeps the stamped start and start delay but
-	// omits finished/duration_ms, so a multi-week outage cannot overflow the 32-bit duration_ms
-	// field the current Android and Swift clients decode as Int.
+	// omits finished/duration_ms, so a multi-week outage cannot emit the 2,160,000,000 ms value
+	// that overflows the Android generated 32-bit `durationMs: Int?` field. The Swift `Int?` field
+	// is 64-bit on every supported Apple target and its `try?` decoder would only null the field,
+	// not fail the response; the demonstrated decode failure is Android's 32-bit width.
 	if rec.DurationMs != nil {
 		t.Fatalf("crash record duration_ms = %d, want omitted", *rec.DurationMs)
 	}
@@ -552,15 +554,18 @@ func TestSchedulePlanClaimDurableTurnedOffDuringPendingRetry(t *testing.T) {
 // TestSchedulePlanClaimCrashLongOutageRecordIsWireSafe is the regression for the post-merge
 // verifier finding on compatibility and data safety. A crashed run discovered 25 days after its
 // start used to pass the discovery clock as `finished`, so duration_ms was
-// 25*86400*1000 = 2,160,000,000 ms, above the Int32 maximum 2,147,483,647. The generated
-// Android ExtensionScheduleRun.durationMs is `Int?` (and the Swift field is Int), so decoding
-// the schedule response with that number fails for current clients. Crash records now omit the
-// unknowable finish and duration; this test decodes the record through an Int32-shaped field
-// exactly like the Android generated model.
+// 25*86400*1000 = 2,160,000,000 ms, above the Int32 maximum 2,147,483,647. The generated Android
+// ExtensionScheduleRun.durationMs is `Int?` (Kotlin 32-bit Int), so a response carrying that
+// number fails when that field is decoded; the int32-shaped struct below reproduces that exact
+// overflow. The generated Swift durationMs is `Int?`, which is 64-bit on every supported Apple
+// target, and the generated decoder uses `try?`, so the value decodes there and even an overflow
+// would only null that one optional field rather than fail the response; the demonstrated decode
+// failure is Android's 32-bit width. Crash records now omit the unknowable finish and duration.
 func TestSchedulePlanClaimCrashLongOutageRecordIsWireSafe(t *testing.T) {
 	started := time.Date(2026, 11, 9, 10, 0, 0, 0, time.UTC)
 	now := started.Add(25 * 24 * time.Hour)
-	if outageMS := now.Sub(started).Milliseconds(); outageMS <= 1<<31-1 {
+	outageMS := now.Sub(started).Milliseconds()
+	if outageMS <= 1<<31-1 {
 		t.Fatalf("test setup: outage %d ms must exceed the Int32 maximum", outageMS)
 	}
 	row := db.ExtensionScheduleRow{
@@ -577,7 +582,7 @@ func TestSchedulePlanClaimCrashLongOutageRecordIsWireSafe(t *testing.T) {
 	}
 	raw := claim.Closed[0]
 
-	// Model the Android generated contract: duration_ms decodes into a nullable 32-bit Int.
+	// Model the Android generated contract: duration_ms decodes into a nullable 32-bit Kotlin Int.
 	var androidShape struct {
 		DurationMs   *int32 `json:"duration_ms"`
 		StartDelayMs *int64 `json:"start_delay_ms"`
@@ -590,6 +595,42 @@ func TestSchedulePlanClaimCrashLongOutageRecordIsWireSafe(t *testing.T) {
 	}
 	if androidShape.StartDelayMs == nil || *androidShape.StartDelayMs != 2000 {
 		t.Fatalf("start_delay_ms = %v, want 2000", androidShape.StartDelayMs)
+	}
+
+	// Model the Swift generated contract on a supported 64-bit Apple target: durationMs is `Int?`.
+	var swiftShape struct {
+		DurationMs *int64 `json:"duration_ms"`
+	}
+	if err := json.Unmarshal(raw, &swiftShape); err != nil {
+		t.Fatalf("crash record must decode with the Swift Int? duration shape: %v", err)
+	}
+	if swiftShape.DurationMs != nil {
+		t.Fatalf("duration_ms must be omitted for a crash record under the Swift shape, decoded %d", *swiftShape.DurationMs)
+	}
+
+	// The pre-fix producer wrote the discovery-clock outage length as duration_ms. Pin the exact
+	// cross-client width result: 2,160,000,000 overflows the Android 32-bit Int decode (the
+	// demonstrated failure), while a 64-bit Int/Int64 reads it unchanged, as Swift does on every
+	// supported Apple target and as the Go int64 start_delay_ms field does.
+	legacy, err := json.Marshal(map[string]int64{"duration_ms": outageMS})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var androidLegacy struct {
+		DurationMs *int32 `json:"duration_ms"`
+	}
+	if err := json.Unmarshal(legacy, &androidLegacy); err == nil {
+		t.Fatalf("legacy outage duration %d must fail the Android 32-bit Int decode, decoded %+v",
+			outageMS, androidLegacy.DurationMs)
+	}
+	var swiftLegacy struct {
+		DurationMs *int64 `json:"duration_ms"`
+	}
+	if err := json.Unmarshal(legacy, &swiftLegacy); err != nil {
+		t.Fatalf("legacy outage duration %d must decode under a 64-bit Int: %v", outageMS, err)
+	}
+	if swiftLegacy.DurationMs == nil || *swiftLegacy.DurationMs != outageMS {
+		t.Fatalf("64-bit duration = %v, want %d", swiftLegacy.DurationMs, outageMS)
 	}
 
 	// The canonical Go wire type decodes the same record with no duration and no finish stamp.

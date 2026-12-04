@@ -180,10 +180,13 @@ func planClaim(t scheduleTrigger, loc *time.Location, newRun func(time.Time) str
 				// The lease ran out without a finish: the attempt died with the process or manager. The
 				// record keeps the attempt that was running and its stamped start. The real end instant and
 				// execution duration are unknowable: `now` is the discovery clock of the next claim, not the
-				// run's finish. Passing it as finished would measure the whole outage, and a multi-week outage
-				// produces a duration_ms above the 32-bit range that the current Android and Swift generated
-				// clients decode as Int (their schedule response then fails to decode). Omit finished and
-				// duration_ms, exactly as for a record whose run never started.
+				// run's finish. Passing it as finished would measure the whole outage: a 25-day outage is
+				// 2,160,000,000 ms, above the Android generated `durationMs: Int?` (Kotlin 32-bit Int) range,
+				// so that client cannot decode the field (the wire-safe regression reproduces the overflow
+				// with an int32 shape). The Swift generated field is `Int?`, 64-bit on every supported Apple
+				// target, and its decoder uses `try?`, so the same number decodes there; the demonstrated
+				// decode failure is the Android 32-bit width. Omit finished and duration_ms, exactly as for
+				// a record whose run never started.
 				closed = append(closed, scheduleRecord(
 					row.RunID, row.RunDue, row.StartedAt, time.Time{},
 					extwire.ExtensionScheduleRunStatusInterrupted, row.Attempt, "", ""))
