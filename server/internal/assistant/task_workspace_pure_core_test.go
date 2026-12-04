@@ -264,21 +264,22 @@ func testPureCoreWorkspace(t *testing.T) {
 }
 
 func testPureCoreLarkInbox(t *testing.T) {
+	const targetID, chat, thread = "todo_topic", "oc_release", "omt_release"
 	ctx := t.Context()
 	st := pureCoreStore(t)
 	e := pureCoreEnv(t, st, nil)
 	in := newFakeInbox()
 	in.svc = e.s
+	in.model = fakeModel(t, fmt.Sprintf(`{"results":[{"disposition":"assign","action_owner":{"kind":"todo","id":%q}}]}`, targetID))
 	e.f.mu.Lock()
 	e.f.inbox = in
 	e.f.mu.Unlock()
 	f := externalRoutingFixture{Service: e.s, store: st, hub: e.f}
-	target := f.todo(t, "todo_topic", "topic_agent")
+	target := f.todo(t, targetID, "topic_agent")
 	other := e.create("Other work")
 	peer := pureCoreEnv(t, st, e.f)
 	// Cache the rows before the first binding, so PostgreSQL must reject the duplicate.
 	peer.must(http.MethodGet, "/api/v1/todos/"+other.ID, "")
-	const chat, thread = "oc_release", "omt_release"
 	body := fmt.Sprintf(`{"channel":"feishu","chat_id":%q,"thread_id":%q}`, chat, thread)
 	e.must(http.MethodPut, "/api/v1/todos/"+string(target.ID)+"/thread", body)
 	if w := peer.do(http.MethodPut, "/api/v1/todos/"+other.ID+"/thread", body); w.Code != http.StatusConflict {
@@ -290,17 +291,16 @@ func testPureCoreLarkInbox(t *testing.T) {
 		t.Fatalf("Lark topic maps to %q, want %s", found, target.ID)
 	}
 	ref := assistantwire.ExternalRef{Provider: "lark", Container: externalNode("chat", chat), Item: externalNode("thread", thread)}
-	f.policy(t, ref, externalRealtime())
-	f.bind(t, ref, target, assistantwire.ExternalPolicy{})
+	f.bind(t, ref, target, externalRealtime())
 	source := assistantwire.InboxSource{ID: "larkcli", Things: []connector.InboxThing{{
 		Thread: "larkcli:chat:" + chat + ":thread:" + thread, Last: "om_release_update",
-		Title: "Release update", Preview: "Tests passed", At: time.Now(),
+		Title: "Release update", Preview: "The release needs a decision", At: time.Now(),
 		Tags: []connector.Tag{{Key: connector.TagSender, Value: "ou_reviewer"}},
 	}}}
 	f.sweep(t, f.collect(t, source))
 	owners, err := st.RecentExternalInboxOwners(ctx, ref, "")
 	mustDo(t, err)
-	if len(owners) != 1 || !owners[0].Delivered || owners[0].Target.ID != target.ID {
+	if len(owners) != 1 || !owners[0].Delivered || owners[0].Target.ID != target.ID || owners[0].Session != "conv1" {
 		t.Fatalf("Inbox delivery receipt = %+v", owners)
 	}
 	e = pureCoreEnv(t, st, e.f)
@@ -311,7 +311,7 @@ func testPureCoreLarkInbox(t *testing.T) {
 	}
 	f.Service = e.s
 	f.sweep(t, f.collect(t, source))
-	if sent := f.sent(); !slices.Equal(sent, []string{"topic_agent"}) || len(f.feed(t, target)) != 1 {
+	if sent := f.sent(); !slices.Equal(sent, []string{"conv1"}) || len(f.feed(t, target)) != 1 {
 		t.Fatalf("replayed Inbox event did not keep one delivery and one receipt: sends %v, feed %+v", sent, f.feed(t, target))
 	}
 }
