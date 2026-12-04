@@ -133,6 +133,7 @@ push.grading         DELETE /api/v1/push/grading/layer
 todos.write          DELETE /api/v1/tasks/{id}/agents/{mid}/{sid}
 todos.write          DELETE /api/v1/tasks/{id}/external-run
 -                    DELETE /api/v1/tasks/{id}/gates/{gid}
+-                    DELETE /api/v1/tasks/{id}/inbox-items/{inbox_id}
 -                    DELETE /api/v1/tasks/{id}/links
 -                    DELETE /api/v1/tasks/{id}/seen
 -                    DELETE /api/v1/text-lookup/words/{word}
@@ -985,6 +986,7 @@ agents.control       POST /api/v1/sessions/{mid}/{sid}/seen
 -                    POST /api/v1/task-plans/{id}/start
 -                    POST /api/v1/task-plans/{id}/workspace-preview
 todos.write          POST /api/v1/tasks
+-                    POST /api/v1/tasks/from-inbox
 -                    POST /api/v1/tasks/{id}/accept
 -                    POST /api/v1/tasks/{id}/asks/{ask}/answer
 -                    POST /api/v1/tasks/{id}/decision-dismiss
@@ -994,6 +996,9 @@ todos.write          POST /api/v1/tasks/{id}/decisions
 -                    POST /api/v1/tasks/{id}/gates
 -                    POST /api/v1/tasks/{id}/gates/{gid}/satisfy
 -                    POST /api/v1/tasks/{id}/handoffs
+-                    POST /api/v1/tasks/{id}/inbox-entity-binding
+-                    POST /api/v1/tasks/{id}/inbox-items
+-                    POST /api/v1/tasks/{id}/inbox-items/undo
 -                    POST /api/v1/tasks/{id}/links
 -                    POST /api/v1/tasks/{id}/retry
 -                    POST /api/v1/tasks/{id}/start/answer
