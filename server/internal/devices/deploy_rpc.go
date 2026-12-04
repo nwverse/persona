@@ -135,22 +135,22 @@ func isPostCommitPhase(phase string) bool {
 	}
 }
 
-// switchingWaiter is one queued session.send waiting for a machine's switching
-// handover window to finish.
+// switchingWaiter is one queued session.send or assistant.send waiting for a machine's
+// switching handover window to finish.
 type switchingWaiter struct {
 	ready chan struct{}
 	done  bool
 }
 
-// switchingQueue holds bounded per-machine session.send waiters during the
-// switching window of a node handover. Guarded by Machine.mu.
+// switchingQueue holds bounded per-machine session.send and assistant.send waiters during
+// the switching window of a node handover. Guarded by Machine.mu.
 type switchingQueue struct {
 	active  bool
 	waiters []*switchingWaiter
 }
 
 func isSwitchingQueuedMethod(method string) bool {
-	return method == "session.send"
+	return method == "session.send" || method == "assistant.send"
 }
 
 func (m *Machine) isSwitchingLocked() bool {
@@ -205,9 +205,9 @@ func (m *Machine) cancelSwitchingWaiter(w *switchingWaiter) bool {
 	return true
 }
 
-// waitSwitchingSend queues a session.send call while m is in its switching handover window,
-// bounded by switchingSendMaxWait (60s) and switchingSendQueueMax. When switching finishes,
-// queued callers wake immediately in FIFO order and resume sending to the node.
+// waitSwitchingSend queues a session.send or assistant.send call while m is in its switching
+// handover window, bounded by switchingSendMaxWait (60s) and switchingSendQueueMax. When
+// switching finishes, queued callers wake immediately in FIFO order and resume sending to the node.
 func (m *Machine) waitSwitchingSend(ctx context.Context, deadline *time.Time) error {
 	m.mu.Lock()
 	if !m.isSwitchingLocked() {
@@ -443,10 +443,7 @@ func (m *Machine) startRPCDeploymentRun(pkg nodePackage, saved *nodeDeployRecord
 	}
 	var prevGen, expectedGen uint64
 	if sessionHost {
-		if m.info.Handover != nil {
-			prevGen = m.info.Handover.Generation
-		}
-		expectedGen = prevGen + 1
+		prevGen, expectedGen = observedHandoverGeneration(m.info)
 	}
 	run := m.beginDeployLocked(initialPhase)
 	if initialPhase == "switching" {
@@ -695,12 +692,7 @@ func (m *Machine) transferAndCommitSessionHostUpdate(ctx context.Context, bin st
 		record.SessionHost = true
 		record.HotUpdate = false
 		record.RunnersBefore = 0
-		var prevGen uint64
-		if m.info.Handover != nil {
-			prevGen = m.info.Handover.Generation
-		}
-		record.PreviousGeneration = prevGen
-		record.ExpectedGeneration = prevGen + 1
+		record.PreviousGeneration, record.ExpectedGeneration = observedHandoverGeneration(m.info)
 	})
 	if err != nil {
 		return sessionHostCommitOutcome{}, err
@@ -795,9 +787,10 @@ func (m *Machine) confirmSessionHostDeployment(
 		m.mu.Lock()
 		peer, online, info := m.peer, m.online, m.info
 		m.mu.Unlock()
-		// Reattachment and verification may finish shortly after reconnect. Refresh node.info
-		// instead of waiting on the initial handshake snapshot until the watchdog fires.
-		if online && peer != nil && (info.Version == record.Target || (commitPeer != nil && peer != commitPeer)) && verifySessionHostHandover(info, record) != nil {
+		// Reattachment, verification, or an in-place failure/rollback (before process replacement)
+		// may update node.info after commit. Refresh node.info on every poll while handover is not
+		// yet verified so both completion and same-peer failures surface immediately.
+		if online && peer != nil && verifySessionHostHandover(info, record) != nil {
 			query, qcancel := context.WithTimeout(deadline, 10*time.Second)
 			refreshed, err := buswire.Call(query, peer, devicewire.NodeInfoMethod, nodeproto.NodeInfoQuery{})
 			qcancel()
@@ -1059,10 +1052,7 @@ func (m *Machine) queueOfflineNodeUpdate(ctx context.Context) error {
 	var prevGen, expectedGen uint64
 	if sessionHost {
 		phase = "transferring"
-		if info.Handover != nil {
-			prevGen = info.Handover.Generation
-		}
-		expectedGen = prevGen + 1
+		prevGen, expectedGen = observedHandoverGeneration(info)
 	}
 	record := nodeDeployRecord{
 		Development:        pkg.development,
@@ -1120,6 +1110,17 @@ func isSessionHostDeploy(info proto.NodeInfo, record *nodeDeployRecord) bool {
 	return nodeHas(info, nodeproto.SessionHost) || (record != nil && record.SessionHost)
 }
 
+// observedHandoverGeneration derives the strict +1 generation expectation only when a prior
+// handover generation was actually observed on the running node. After a cold start (or before
+// the first handover), node.info.handover is absent and the disk store may already be at N > 0,
+// so expectedGen stays 0 and verification binds to generation >= 1 + matching update_id instead.
+func observedHandoverGeneration(info proto.NodeInfo) (prevGen, expectedGen uint64) {
+	if info.Handover != nil && info.Handover.Generation > 0 && info.Handover.Outcome != sessionhost.OutcomeRollbackFailed {
+		return info.Handover.Generation, info.Handover.Generation + 1
+	}
+	return 0, 0
+}
+
 func expectedHandoverGeneration(record *nodeDeployRecord) uint64 {
 	if record == nil || !record.SessionHost {
 		return 0
@@ -1127,7 +1128,10 @@ func expectedHandoverGeneration(record *nodeDeployRecord) uint64 {
 	if record.ExpectedGeneration > 0 {
 		return record.ExpectedGeneration
 	}
-	return record.PreviousGeneration + 1
+	if record.PreviousGeneration > 0 {
+		return record.PreviousGeneration + 1
+	}
+	return 0
 }
 
 func samePreviousInstance(info proto.NodeInfo, record nodeDeployRecord) bool {
@@ -1224,7 +1228,7 @@ func verifySessionHostHandover(info proto.NodeInfo, record *nodeDeployRecord) *h
 		if r.Cause == "" && fallbackCause != "" {
 			r.Cause = fallbackCause
 		}
-		if r.Update == "" && record != nil && record.TransactionID != "" {
+		if r.Update == "" && code != "update_id_mismatch" && record != nil && record.TransactionID != "" {
 			r.Update = sessionhost.UpdateID(record.TransactionID)
 		}
 		return &handoverDeployError{
@@ -1260,7 +1264,7 @@ func verifySessionHostHandover(info proto.NodeInfo, record *nodeDeployRecord) *h
 	}
 
 	if record != nil && record.TransactionID != "" && rep.Update != "" && string(rep.Update) != record.TransactionID {
-		if rep.Generation <= record.PreviousGeneration {
+		if record.PreviousGeneration > 0 && rep.Generation <= record.PreviousGeneration {
 			return makeErr("generation_mismatch", false, fmt.Sprintf("waiting for generation %d (still seeing previous update %q at generation %d)", expectedGen, rep.Update, rep.Generation))
 		}
 		return makeErr("update_id_mismatch", true, fmt.Sprintf("handover update_id %q does not match transaction %q", rep.Update, record.TransactionID))
@@ -1282,8 +1286,13 @@ func verifySessionHostHandover(info proto.NodeInfo, record *nodeDeployRecord) *h
 			terminal := rep.Generation > expectedGen || rep.Generation == 0 || txMatches
 			return makeErr("generation_mismatch", terminal, fmt.Sprintf("handover generation %d != expected %d", rep.Generation, expectedGen))
 		}
-	} else if rep.Generation == 0 {
-		return makeErr("generation_mismatch", true, "handover generation must be >= 1")
+	} else {
+		if rep.Generation == 0 {
+			return makeErr("generation_mismatch", true, "handover generation must be >= 1")
+		}
+		if record != nil && record.TransactionID != "" && string(rep.Update) != record.TransactionID {
+			return makeErr("update_id_mismatch", true, fmt.Sprintf("handover update_id %q does not match transaction %q", rep.Update, record.TransactionID))
+		}
 	}
 
 	if rep.DigestBefore == "" || rep.DigestAfter == "" {

@@ -161,7 +161,37 @@ func TestVerifySessionHostHandoverMatrix(t *testing.T) {
 		t.Fatal("replacementProcessReady rejected valid session_host_v1 handover")
 	}
 
-	// Passing case: zero sessions (0 == 0 + 0) at generation 1 (0 -> 1).
+	// Passing case: expectedHandoverGeneration never fabricates generation 1 when no prior
+	// generation was observed (first deploy or post-cold-start).
+	if got := expectedHandoverGeneration(nil); got != 0 {
+		t.Fatalf("expectedHandoverGeneration(nil) = %d, want 0", got)
+	}
+	if got := expectedHandoverGeneration(&nodeDeployRecord{SessionHost: false, PreviousGeneration: 3}); got != 0 {
+		t.Fatalf("expectedHandoverGeneration(non-sessionhost) = %d, want 0", got)
+	}
+	if got := expectedHandoverGeneration(&nodeDeployRecord{SessionHost: true}); got != 0 {
+		t.Fatalf("expectedHandoverGeneration(cold start) = %d, want 0", got)
+	}
+	if got := expectedHandoverGeneration(&nodeDeployRecord{SessionHost: true, PreviousGeneration: 3}); got != 4 {
+		t.Fatalf("expectedHandoverGeneration(prev=3) = %d, want 4", got)
+	}
+	if got := expectedHandoverGeneration(&nodeDeployRecord{SessionHost: true, PreviousGeneration: 3, ExpectedGeneration: 4}); got != 4 {
+		t.Fatalf("expectedHandoverGeneration(expected=4) = %d, want 4", got)
+	}
+	if p, e := observedHandoverGeneration(proto.NodeInfo{}); p != 0 || e != 0 {
+		t.Fatalf("observedHandoverGeneration(nil) = (%d,%d), want (0,0)", p, e)
+	}
+	if p, e := observedHandoverGeneration(proto.NodeInfo{Handover: &sessionhost.Report{Generation: 0}}); p != 0 || e != 0 {
+		t.Fatalf("observedHandoverGeneration(gen=0) = (%d,%d), want (0,0)", p, e)
+	}
+	if p, e := observedHandoverGeneration(proto.NodeInfo{Handover: &sessionhost.Report{Generation: 3, Outcome: sessionhost.OutcomeCommitted}}); p != 3 || e != 4 {
+		t.Fatalf("observedHandoverGeneration(committed gen=3) = (%d,%d), want (3,4)", p, e)
+	}
+	if p, e := observedHandoverGeneration(proto.NodeInfo{Handover: &sessionhost.Report{Generation: 3, Outcome: sessionhost.OutcomeRollbackFailed}}); p != 0 || e != 0 {
+		t.Fatalf("observedHandoverGeneration(rollback_failed gen=3) = (%d,%d), want (0,0)", p, e)
+	}
+
+	// Passing case: zero sessions (0 == 0 + 0) on first handover (cold start, no prior generation).
 	zeroInfo := baseInfo()
 	zeroInfo.Handover = &sessionhost.Report{
 		Update:       "tx-0",
@@ -174,15 +204,41 @@ func TestVerifySessionHostHandoverMatrix(t *testing.T) {
 		Outcome:      sessionhost.OutcomeCommitted,
 	}
 	zeroRecord := &nodeDeployRecord{
-		Target:             "v2",
-		TransactionID:      "tx-0",
-		SessionHost:        true,
-		PreviousInstance:   "inst-old",
-		PreviousGeneration: 0,
-		ExpectedGeneration: 1,
+		Target:           "v2",
+		TransactionID:    "tx-0",
+		SessionHost:      true,
+		PreviousInstance: "inst-old",
 	}
 	if verr := verifySessionHostHandover(zeroInfo, zeroRecord); verr != nil {
 		t.Fatalf("zero-session handover rejected: %v", verr)
+	}
+
+	// Passing case: cold start after N=3 prior committed handovers on disk (pre-deploy
+	// node.info.handover == nil, so ExpectedGeneration == 0), replacement reports Generation=4
+	// bound to the active TransactionID.
+	d4 := sampleHandoverDigest(4, "c1", "c2")
+	coldInfo := baseInfo()
+	coldInfo.Handover = &sessionhost.Report{
+		Update:       "tx-cold",
+		Generation:   4,
+		Before:       2,
+		Reattached:   2,
+		Finished:     0,
+		DigestBefore: d4,
+		DigestAfter:  d4,
+		Outcome:      sessionhost.OutcomeCommitted,
+	}
+	coldRecord := &nodeDeployRecord{
+		Target:           "v2",
+		TransactionID:    "tx-cold",
+		SessionHost:      true,
+		PreviousInstance: "inst-old",
+	}
+	if verr := verifySessionHostHandover(coldInfo, coldRecord); verr != nil {
+		t.Fatalf("cold-start generation 4 handover rejected: %v", verr)
+	}
+	if !replacementProcessReady(coldInfo, coldRecord, nil, nil, "v1") {
+		t.Fatal("replacementProcessReady rejected valid cold-start generation 4 handover")
 	}
 
 	cases := []struct {
@@ -385,6 +441,53 @@ func TestVerifySessionHostHandoverMatrix(t *testing.T) {
 			wantCode: "outcome_not_committed",
 			terminal: true,
 		},
+		{
+			name: "cold start with generation zero is rejected",
+			mutate: func(info *proto.NodeInfo, rec *nodeDeployRecord) {
+				rec.PreviousGeneration = 0
+				rec.ExpectedGeneration = 0
+				info.Handover.Generation = 0
+			},
+			wantCode: "generation_mismatch",
+			terminal: true,
+			check: func(t *testing.T, p handoverErrorPayload) {
+				if p.ExpectedGeneration != 0 || p.Generation != 0 {
+					t.Fatalf("expected (gen=0, expected=0), got (%d, %d)", p.Generation, p.ExpectedGeneration)
+				}
+			},
+		},
+		{
+			name: "cold start with mismatched update_id is rejected",
+			mutate: func(info *proto.NodeInfo, rec *nodeDeployRecord) {
+				rec.PreviousGeneration = 0
+				rec.ExpectedGeneration = 0
+				info.Handover.Generation = 4
+				info.Handover.Update = "tx-stale"
+			},
+			wantCode: "update_id_mismatch",
+			terminal: true,
+			check: func(t *testing.T, p handoverErrorPayload) {
+				if p.ExpectedGeneration != 0 || p.UpdateID != "tx-stale" {
+					t.Fatalf("unexpected cold-start mismatch payload: %+v", p)
+				}
+			},
+		},
+		{
+			name: "cold start with empty update_id is rejected",
+			mutate: func(info *proto.NodeInfo, rec *nodeDeployRecord) {
+				rec.PreviousGeneration = 0
+				rec.ExpectedGeneration = 0
+				info.Handover.Generation = 4
+				info.Handover.Update = ""
+			},
+			wantCode: "update_id_mismatch",
+			terminal: true,
+			check: func(t *testing.T, p handoverErrorPayload) {
+				if p.ExpectedGeneration != 0 || p.UpdateID != "" {
+					t.Fatalf("unexpected cold-start empty-update payload: %+v", p)
+				}
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -528,6 +631,208 @@ func TestSessionHostDeployEventuallyReattachesViaNodeInfoPoll(t *testing.T) {
 	defer n.mu.Unlock()
 	if n.infoCalls == 0 || n.confirms != 1 {
 		t.Fatalf("infoCalls=%d confirms=%d", n.infoCalls, n.confirms)
+	}
+	if record.PreviousGeneration != 0 || record.ExpectedGeneration != 0 {
+		t.Fatalf("cold-start deploy should not invent expected generation: prev=%d expected=%d", record.PreviousGeneration, record.ExpectedGeneration)
+	}
+}
+
+func TestSessionHostDeployAfterColdStartAcceptsHigherGeneration(t *testing.T) {
+	t.Run("accepts_generation_4_with_matching_transaction", func(t *testing.T) {
+		withShortDrainTimers(t, time.Second, 10*time.Millisecond, time.Second, time.Second)
+		h, m, n, bin := linkedDeployFixture(t, kindLink)
+		h.opts.Store = newMemStore()
+		// Node cold-started after 3 prior committed handovers on disk: pre-deploy Handover is nil.
+		makeSessionHostNode(m, "inst-old", 0)
+		n.sessionErr = errors.New("sessions.list must not be called")
+
+		d4 := sampleHandoverDigest(4, "c1", "c2")
+		n.hotCommit = func() {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			m.info.Instance = &proto.NodeInstance{ID: "inst-new", PID: 100, StartedAt: time.Now().UTC()}
+			m.info.Handover = &sessionhost.Report{
+				Update:       "update-one",
+				Generation:   4,
+				Before:       2,
+				Reattached:   2,
+				Finished:     0,
+				DigestBefore: d4,
+				DigestAfter:  d4,
+				Outcome:      sessionhost.OutcomeCommitted,
+			}
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		record := nodeDeployRecord{Target: h.hubVersion(), State: "queued"}
+		m.runRPCDeployment(ctx, nodePackage{Version: record.Target, path: bin}, record)
+
+		if s := m.snapshot(); s.Deploying || s.DeployError != "" || s.DeployPhase != "" {
+			t.Fatalf("unexpected final snapshot after cold-start handover: %+v", s)
+		}
+		var saved nodeDeployRecord
+		found, err := h.opts.Store.Setting(ctx, m.deployRecordKey(), &saved)
+		if err != nil || !found || saved.State != "succeeded" || !saved.SessionHost || saved.PreviousGeneration != 0 || saved.ExpectedGeneration != 0 {
+			t.Fatalf("saved record = %+v found=%v err=%v", saved, found, err)
+		}
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if n.confirms != 1 {
+			t.Fatalf("confirms = %d, want 1", n.confirms)
+		}
+	})
+
+	t.Run("rejects_stale_update_id_and_zero_generation", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			gen      uint64
+			updateID sessionhost.UpdateID
+			wantCode string
+		}{
+			{name: "stale_update_id", gen: 4, updateID: "update-old", wantCode: "update_id_mismatch"},
+			{name: "empty_update_id", gen: 4, updateID: "", wantCode: "update_id_mismatch"},
+			{name: "zero_generation", gen: 0, updateID: "update-one", wantCode: "generation_mismatch"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				withShortDrainTimers(t, 2*time.Second, 10*time.Millisecond, time.Second, time.Second)
+				h, m, n, bin := linkedDeployFixture(t, kindLink)
+				h.opts.Store = newMemStore()
+				makeSessionHostNode(m, "inst-old", 0)
+				n.sessionErr = errors.New("sessions.list must not be called")
+
+				d4 := sampleHandoverDigest(4, "c1")
+				n.hotCommit = func() {
+					m.mu.Lock()
+					defer m.mu.Unlock()
+					m.info.Instance = &proto.NodeInstance{ID: "inst-new", PID: 100, StartedAt: time.Now().UTC()}
+					m.info.Handover = &sessionhost.Report{
+						Update:       tc.updateID,
+						Generation:   tc.gen,
+						Before:       1,
+						Reattached:   1,
+						Finished:     0,
+						DigestBefore: d4,
+						DigestAfter:  d4,
+						Outcome:      sessionhost.OutcomeCommitted,
+					}
+				}
+
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				record := nodeDeployRecord{Target: h.hubVersion(), State: "queued"}
+				m.runRPCDeployment(ctx, nodePackage{Version: record.Target, path: bin}, record)
+
+				var saved nodeDeployRecord
+				found, err := h.opts.Store.Setting(ctx, m.deployRecordKey(), &saved)
+				if err != nil || !found || saved.State != "failed" {
+					t.Fatalf("saved = %+v found=%v err=%v", saved, found, err)
+				}
+				payload := parseStructuredDeployError(t, saved.Error)
+				if payload.Code != tc.wantCode {
+					t.Fatalf("code = %q, want %q (raw=%q)", payload.Code, tc.wantCode, saved.Error)
+				}
+				n.mu.Lock()
+				confirms := n.confirms
+				n.mu.Unlock()
+				if confirms != 0 {
+					t.Fatalf("confirms = %d, want 0", confirms)
+				}
+			})
+		}
+	})
+}
+
+func TestSessionHostDeploySurfacesInPlaceFailureViaNodeInfoPoll(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		report  sessionhost.Report
+		outcome sessionhost.Outcome
+		stage   sessionhost.Stage
+	}{
+		{
+			name: "freeze_refused_same_peer_old_version",
+			report: sessionhost.Report{
+				Update:      "update-one",
+				Generation:  0,
+				Outcome:     sessionhost.OutcomeRefused,
+				FailedStage: sessionhost.StageFreeze,
+				Cause:       "freeze timed out",
+			},
+			outcome: sessionhost.OutcomeRefused,
+			stage:   sessionhost.StageFreeze,
+		},
+		{
+			name: "spawn_rolled_back_same_peer_old_version",
+			report: sessionhost.Report{
+				Update:       "update-one",
+				Generation:   2,
+				Before:       1,
+				Reattached:   1,
+				Finished:     0,
+				DigestBefore: sampleHandoverDigest(2, "c1"),
+				DigestAfter:  sampleHandoverDigest(2, "c1"),
+				Outcome:      sessionhost.OutcomeRolledBack,
+				FailedStage:  sessionhost.StageSpawn,
+				Cause:        "spawn exited with status 1",
+			},
+			outcome: sessionhost.OutcomeRolledBack,
+			stage:   sessionhost.StageSpawn,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Long confirm timeout (10s) vs shorter ctx (2s): proves fast-path returns via
+			// same-peer node.info refresh instead of waiting for confirmation timeout.
+			withShortDrainTimers(t, 10*time.Second, 10*time.Millisecond, time.Second, time.Second)
+			h, m, n, bin := linkedDeployFixture(t, kindLink)
+			h.opts.Store = newMemStore()
+			makeSessionHostNode(m, "inst-old", 1)
+			n.sessionErr = errors.New("sessions.list must not be called")
+			n.stayOld = true // Old process never switches peer or version.
+
+			var polls atomic.Int32
+			rep := tc.report
+			n.hotInfo = func() {
+				if polls.Add(1) < 2 {
+					return
+				}
+				m.mu.Lock()
+				defer m.mu.Unlock()
+				cp := rep
+				m.info.Handover = &cp
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			record := nodeDeployRecord{Target: h.hubVersion(), State: "queued"}
+			m.runRPCDeployment(ctx, nodePackage{Version: record.Target, path: bin}, record)
+			if ctx.Err() != nil {
+				t.Fatalf("deploy did not fail fast on same-peer node.info report: %v", ctx.Err())
+			}
+
+			var saved nodeDeployRecord
+			found, err := h.opts.Store.Setting(t.Context(), m.deployRecordKey(), &saved)
+			if err != nil || !found || saved.State != "failed" {
+				t.Fatalf("saved = %+v found=%v err=%v", saved, found, err)
+			}
+			payload := parseStructuredDeployError(t, saved.Error)
+			if payload.Code != "outcome_not_committed" || payload.Outcome != tc.outcome || payload.FailedStage != tc.stage {
+				t.Fatalf("payload = %+v, want outcome_not_committed / %s / %s", payload, tc.outcome, tc.stage)
+			}
+			snap := m.snapshot()
+			if snap.Deploying || snap.DeployError != saved.Error {
+				t.Fatalf("snapshot = %+v, want DeployError=%q", snap, saved.Error)
+			}
+			if m.isSwitching() {
+				t.Fatal("failed in-place handover left switching queue active")
+			}
+			n.mu.Lock()
+			infoCalls, confirms := n.infoCalls, n.confirms
+			n.mu.Unlock()
+			if infoCalls < 2 || confirms != 0 {
+				t.Fatalf("infoCalls=%d confirms=%d, want >=2 / 0", infoCalls, confirms)
+			}
+		})
 	}
 }
 
@@ -923,15 +1228,15 @@ func TestSessionSendQueuesDuringSwitchingAndResumesSeamlessly(t *testing.T) {
 	makeSessionHostNode(m, "inst-old", 1)
 	n.sessionErr = errors.New("sessions.list must not be called")
 
-	// Track session.send calls arriving on the replacement node.
+	// Track session.send and assistant.send calls arriving on the replacement node.
 	var deliveredMu sync.Mutex
 	var delivered []string
 	var oldPeerSends atomic.Int32
 	origHandle := n.peer.OnRequest
 	n.peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
-		if method == "session.send" {
+		if method == "session.send" || method == "assistant.send" {
 			oldPeerSends.Add(1)
-			return nil, errors.New("old peer received session.send during switching")
+			return nil, errors.New("old peer received " + method + " during switching")
 		}
 		return origHandle(ctx, method, params)
 	}
@@ -962,37 +1267,40 @@ func TestSessionSendQueuesDuringSwitchingAndResumesSeamlessly(t *testing.T) {
 		t.Fatalf("commit did not enter switching: %v", ctx.Err())
 	}
 
-	// Fire 3 session.send requests while m is in switching and disconnected.
+	// Fire both session.send and assistant.send requests while m is in switching and disconnected.
 	type sendOutcome struct {
-		text string
-		err  error
+		label string
+		err   error
 	}
-	sendCh := make(chan sendOutcome, 3)
-	for _, msg := range []struct{ sid, text string }{
-		{"s1", "hello-1"},
-		{"s2", "hello-2"},
-		{"s3", "hello-3"},
-	} {
-		go func(sid, text string) {
+	requests := []struct{ method, sid, text string }{
+		{"session.send", "s1", "hello-1"},
+		{"session.send", "s2", "hello-2"},
+		{"session.send", "s3", "hello-3"},
+		{"assistant.send", "main", "hello-main"},
+		{"assistant.send", "director", "hello-dir"},
+	}
+	sendCh := make(chan sendOutcome, len(requests))
+	for _, msg := range requests {
+		go func(method, sid, text string) {
 			params, _ := json.Marshal(map[string]any{"session_id": sid, "text": text})
 			_, callErr := h.Call(ctx, devicewire.NodeCall{
 				MachineID: m.cfg.ID,
-				Method:    "session.send",
+				Method:    method,
 				Params:    params,
 			})
-			sendCh <- sendOutcome{text: text, err: callErr}
-		}(msg.sid, msg.text)
+			sendCh <- sendOutcome{label: method + ":" + sid + ":" + text, err: callErr}
+		}(msg.method, msg.sid, msg.text)
 	}
 
-	// Wait until all 3 session.send requests are queued in the switching queue.
-	eventually(t, 2*time.Second, "3 session.send waiters queued", func() bool {
+	// Wait until all 5 session.send / assistant.send requests are queued in the switching queue.
+	eventually(t, 2*time.Second, "5 send waiters queued", func() bool {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		return len(m.switching.waiters) == 3
+		return len(m.switching.waiters) == len(requests)
 	})
 	select {
 	case out := <-sendCh:
-		t.Fatalf("session.send returned prematurely during switching: %+v", out)
+		t.Fatalf("send returned prematurely during switching: %+v", out)
 	default:
 	}
 
@@ -1004,14 +1312,14 @@ func TestSessionSendQueuesDuringSwitchingAndResumesSeamlessly(t *testing.T) {
 	newNodePeer := rpc.New("node-new", hubIn)
 	newHubPeer.OnEvent = m.onEvent
 	newNodePeer.OnRequest = func(rctx context.Context, method string, params json.RawMessage) (any, error) {
-		if method == "session.send" {
+		if method == "session.send" || method == "assistant.send" {
 			var p struct {
 				SessionID string `json:"session_id"`
 				Text      string `json:"text"`
 			}
 			_ = json.Unmarshal(params, &p)
 			deliveredMu.Lock()
-			delivered = append(delivered, p.SessionID+":"+p.Text)
+			delivered = append(delivered, method+":"+p.SessionID+":"+p.Text)
 			deliveredMu.Unlock()
 			return map[string]any{"ok": true}, nil
 		}
@@ -1041,14 +1349,14 @@ func TestSessionSendQueuesDuringSwitchingAndResumesSeamlessly(t *testing.T) {
 	if err := <-deployDone; err != nil {
 		t.Fatalf("session_host_v1 deploy failed: %v", err)
 	}
-	for range 3 {
+	for range len(requests) {
 		select {
 		case out := <-sendCh:
 			if out.err != nil {
-				t.Fatalf("queued session.send %q failed after handover: %v", out.text, out.err)
+				t.Fatalf("queued %s failed after handover: %v", out.label, out.err)
 			}
 		case <-ctx.Done():
-			t.Fatalf("queued session.send did not resume: %v", ctx.Err())
+			t.Fatalf("queued send did not resume: %v", ctx.Err())
 		}
 	}
 	if oldPeerSends.Load() != 0 {
@@ -1058,163 +1366,173 @@ func TestSessionSendQueuesDuringSwitchingAndResumesSeamlessly(t *testing.T) {
 	slices.Sort(delivered)
 	got := slices.Clone(delivered)
 	deliveredMu.Unlock()
-	want := []string{"s1:hello-1", "s2:hello-2", "s3:hello-3"}
+	want := []string{
+		"assistant.send:director:hello-dir",
+		"assistant.send:main:hello-main",
+		"session.send:s1:hello-1",
+		"session.send:s2:hello-2",
+		"session.send:s3:hello-3",
+	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("delivered = %v, want %v", got, want)
 	}
 }
 
 func TestSessionSendSwitchingQueueBoundsWaitAndCapacity(t *testing.T) {
-	t.Run("bounded_wait_timeout", func(t *testing.T) {
-		withSwitchingQueueBounds(t, 60*time.Millisecond, 8)
-		h, m, _, _ := linkedDeployFixture(t, kindLink)
-		m.enterSwitching()
-		defer m.exitSwitching()
-
-		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-		defer cancel()
-		_, rawErr := h.callNode(ctx, devicewire.NodeCall{
-			MachineID: m.cfg.ID,
-			Method:    "session.send",
-			Params:    json.RawMessage(`{"session_id":"s1","text":"hi"}`),
-		})
-		if !errors.Is(rawErr, rpc.ErrNotSent) || !errors.Is(rawErr, apierr.ErrReconnecting) || !errors.Is(rawErr, context.DeadlineExceeded) {
-			t.Fatalf("rawErr = %v, want reconnectingNotSent(DeadlineExceeded)", rawErr)
-		}
-		var wired *rpc.Error
-		if !errors.As(wireError(rawErr), &wired) || wired.Code != devicewire.CodeNodeReconnecting {
-			t.Fatalf("wireError = %v, want %s", wireError(rawErr), devicewire.CodeNodeReconnecting)
-		}
-	})
-
-	t.Run("bounded_queue_capacity", func(t *testing.T) {
-		withSwitchingQueueBounds(t, 5*time.Second, 2)
-		h, m, n, _ := linkedDeployFixture(t, kindLink)
-		var sent atomic.Int32
-		orig := n.peer.OnRequest
-		n.peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
-			if method == "session.send" {
-				sent.Add(1)
-				return map[string]any{"ok": true}, nil
-			}
-			return orig(ctx, method, params)
-		}
-		m.enterSwitching()
-
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-		queuedErrs := make(chan error, 2)
-		for _, sid := range []string{"s1", "s2"} {
-			go func(id string) {
-				_, err := h.callNode(ctx, devicewire.NodeCall{
-					MachineID: m.cfg.ID,
-					Method:    "session.send",
-					Params:    json.RawMessage(`{"session_id":"` + id + `","text":"queued"}`),
-				})
-				queuedErrs <- err
-			}(sid)
-		}
-		eventually(t, 2*time.Second, "switching queue full", func() bool {
-			m.mu.Lock()
-			defer m.mu.Unlock()
-			return len(m.switching.waiters) == 2
-		})
-
-		// Third request exceeds switchingSendQueueMax=2 and fails fast without blocking.
-		_, overflowErr := h.callNode(ctx, devicewire.NodeCall{
-			MachineID: m.cfg.ID,
-			Method:    "session.send",
-			Params:    json.RawMessage(`{"session_id":"s3","text":"overflow"}`),
-		})
-		if !errors.Is(overflowErr, rpc.ErrNotSent) || !errors.Is(overflowErr, apierr.ErrReconnecting) || !errors.Is(overflowErr, errSwitchingQueueFull) {
-			t.Fatalf("overflowErr = %v, want reconnectingNotSent(errSwitchingQueueFull)", overflowErr)
-		}
-
-		// Releasing switching lets the 2 queued sends complete cleanly.
-		m.exitSwitching()
-		for range 2 {
-			if err := <-queuedErrs; err != nil {
-				t.Fatalf("queued send failed after exitSwitching: %v", err)
-			}
-		}
-		if sent.Load() != 2 {
-			t.Fatalf("sent = %d, want 2", sent.Load())
-		}
-	})
-
-	t.Run("caller_cancel_removes_waiter", func(t *testing.T) {
-		withSwitchingQueueBounds(t, 5*time.Second, 8)
-		h, m, _, _ := linkedDeployFixture(t, kindLink)
-		m.enterSwitching()
-		defer m.exitSwitching()
-
-		reqCtx, reqCancel := context.WithCancel(t.Context())
-		done := make(chan error, 1)
-		go func() {
-			_, err := h.callNode(reqCtx, devicewire.NodeCall{
-				MachineID: m.cfg.ID,
-				Method:    "session.send",
-				Params:    json.RawMessage(`{"session_id":"s1","text":"cancel-me"}`),
-			})
-			done <- err
-		}()
-		eventually(t, 2*time.Second, "waiter enqueued", func() bool {
-			m.mu.Lock()
-			defer m.mu.Unlock()
-			return len(m.switching.waiters) == 1
-		})
-		reqCancel()
-		err := <-done
-		if !errors.Is(err, rpc.ErrNotSent) || !errors.Is(err, context.Canceled) {
-			t.Fatalf("canceled err = %v, want NotSent(Canceled)", err)
-		}
-		m.mu.Lock()
-		remaining := len(m.switching.waiters)
-		m.mu.Unlock()
-		if remaining != 0 {
-			t.Fatalf("canceled waiter leaked in switching queue: %d", remaining)
-		}
-	})
-
-	t.Run("ambiguous_drop_never_replayed_during_switching", func(t *testing.T) {
-		withSwitchingQueueBounds(t, 2*time.Second, 8)
-		d := newTestDevices(t)
-		m := newMachine(d, MachineConfig{ID: "example-node", Name: "Example node", Kind: kindLink})
-		var attempts atomic.Int32
-		a, b := net.Pipe()
-		t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
-		hubPeer := rpc.New("hub", a)
-		nodePeer := rpc.New("node", b)
-		nodePeer.OnRequest = func(_ context.Context, method string, _ json.RawMessage) (any, error) {
-			if method == "session.send" {
-				attempts.Add(1)
-				// Transition to switching and drop the connection mid-flight: ambiguous delivery must not replay.
+	for _, method := range []string{"session.send", "assistant.send"} {
+		t.Run(method, func(t *testing.T) {
+			t.Run("bounded_wait_timeout", func(t *testing.T) {
+				withSwitchingQueueBounds(t, 60*time.Millisecond, 8)
+				h, m, _, _ := linkedDeployFixture(t, kindLink)
 				m.enterSwitching()
-				_ = b.Close()
-				return nil, rpc.ErrClosed
-			}
-			return map[string]any{"ok": true}, nil
-		}
-		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-		defer cancel()
-		go hubPeer.Serve(ctx, a)
-		go nodePeer.Serve(ctx, b)
-		m.mu.Lock()
-		m.peer = hubPeer
-		m.online = true
-		m.info = proto.NodeInfo{Version: "v1"}
-		m.mu.Unlock()
-		d.addEntry(m)
-		defer m.exitSwitching()
+				defer m.exitSwitching()
 
-		_, err := d.Call(ctx, devicewire.NodeCall{
-			MachineID: m.cfg.ID,
-			Method:    "session.send",
-			Params:    json.RawMessage(`{"session_id":"s1","text":"once"}`),
+				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+				defer cancel()
+				_, rawErr := h.callNode(ctx, devicewire.NodeCall{
+					MachineID: m.cfg.ID,
+					Method:    method,
+					Params:    json.RawMessage(`{"session_id":"s1","text":"hi"}`),
+				})
+				if !errors.Is(rawErr, rpc.ErrNotSent) || !errors.Is(rawErr, apierr.ErrReconnecting) || !errors.Is(rawErr, context.DeadlineExceeded) {
+					t.Fatalf("rawErr = %v, want reconnectingNotSent(DeadlineExceeded)", rawErr)
+				}
+				var wired *rpc.Error
+				if !errors.As(wireError(rawErr), &wired) || wired.Code != devicewire.CodeNodeReconnecting {
+					t.Fatalf("wireError = %v, want %s", wireError(rawErr), devicewire.CodeNodeReconnecting)
+				}
+			})
+
+			t.Run("bounded_queue_capacity", func(t *testing.T) {
+				withSwitchingQueueBounds(t, 5*time.Second, 2)
+				h, m, n, _ := linkedDeployFixture(t, kindLink)
+				var sent atomic.Int32
+				orig := n.peer.OnRequest
+				n.peer.OnRequest = func(ctx context.Context, reqMethod string, params json.RawMessage) (any, error) {
+					if reqMethod == method {
+						sent.Add(1)
+						return map[string]any{"ok": true}, nil
+					}
+					return orig(ctx, reqMethod, params)
+				}
+				m.enterSwitching()
+
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				queuedErrs := make(chan error, 2)
+				for _, sid := range []string{"s1", "s2"} {
+					go func(id string) {
+						_, err := h.callNode(ctx, devicewire.NodeCall{
+							MachineID: m.cfg.ID,
+							Method:    method,
+							Params:    json.RawMessage(`{"session_id":"` + id + `","text":"queued"}`),
+						})
+						queuedErrs <- err
+					}(sid)
+				}
+				eventually(t, 2*time.Second, "switching queue full", func() bool {
+					m.mu.Lock()
+					defer m.mu.Unlock()
+					return len(m.switching.waiters) == 2
+				})
+
+				// Third request exceeds switchingSendQueueMax=2 and fails fast without blocking.
+				_, overflowErr := h.callNode(ctx, devicewire.NodeCall{
+					MachineID: m.cfg.ID,
+					Method:    method,
+					Params:    json.RawMessage(`{"session_id":"s3","text":"overflow"}`),
+				})
+				if !errors.Is(overflowErr, rpc.ErrNotSent) || !errors.Is(overflowErr, apierr.ErrReconnecting) || !errors.Is(overflowErr, errSwitchingQueueFull) {
+					t.Fatalf("overflowErr = %v, want reconnectingNotSent(errSwitchingQueueFull)", overflowErr)
+				}
+
+				// Releasing switching lets the 2 queued sends complete cleanly.
+				m.exitSwitching()
+				for range 2 {
+					if err := <-queuedErrs; err != nil {
+						t.Fatalf("queued send failed after exitSwitching: %v", err)
+					}
+				}
+				if sent.Load() != 2 {
+					t.Fatalf("sent = %d, want 2", sent.Load())
+				}
+			})
+
+			t.Run("caller_cancel_removes_waiter", func(t *testing.T) {
+				withSwitchingQueueBounds(t, 5*time.Second, 8)
+				h, m, _, _ := linkedDeployFixture(t, kindLink)
+				m.enterSwitching()
+				defer m.exitSwitching()
+
+				reqCtx, reqCancel := context.WithCancel(t.Context())
+				done := make(chan error, 1)
+				go func() {
+					_, err := h.callNode(reqCtx, devicewire.NodeCall{
+						MachineID: m.cfg.ID,
+						Method:    method,
+						Params:    json.RawMessage(`{"session_id":"s1","text":"cancel-me"}`),
+					})
+					done <- err
+				}()
+				eventually(t, 2*time.Second, "waiter enqueued", func() bool {
+					m.mu.Lock()
+					defer m.mu.Unlock()
+					return len(m.switching.waiters) == 1
+				})
+				reqCancel()
+				err := <-done
+				if !errors.Is(err, rpc.ErrNotSent) || !errors.Is(err, context.Canceled) {
+					t.Fatalf("canceled err = %v, want NotSent(Canceled)", err)
+				}
+				m.mu.Lock()
+				remaining := len(m.switching.waiters)
+				m.mu.Unlock()
+				if remaining != 0 {
+					t.Fatalf("canceled waiter leaked in switching queue: %d", remaining)
+				}
+			})
+
+			t.Run("ambiguous_drop_never_replayed_during_switching", func(t *testing.T) {
+				withSwitchingQueueBounds(t, 2*time.Second, 8)
+				d := newTestDevices(t)
+				m := newMachine(d, MachineConfig{ID: "example-node", Name: "Example node", Kind: kindLink})
+				var attempts atomic.Int32
+				a, b := net.Pipe()
+				t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
+				hubPeer := rpc.New("hub", a)
+				nodePeer := rpc.New("node", b)
+				nodePeer.OnRequest = func(_ context.Context, reqMethod string, _ json.RawMessage) (any, error) {
+					if reqMethod == method {
+						attempts.Add(1)
+						// Transition to switching and drop the connection mid-flight: ambiguous delivery must not replay.
+						m.enterSwitching()
+						_ = b.Close()
+						return nil, rpc.ErrClosed
+					}
+					return map[string]any{"ok": true}, nil
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+				defer cancel()
+				go hubPeer.Serve(ctx, a)
+				go nodePeer.Serve(ctx, b)
+				m.mu.Lock()
+				m.peer = hubPeer
+				m.online = true
+				m.info = proto.NodeInfo{Version: "v1"}
+				m.mu.Unlock()
+				d.addEntry(m)
+				defer m.exitSwitching()
+
+				_, err := d.Call(ctx, devicewire.NodeCall{
+					MachineID: m.cfg.ID,
+					Method:    method,
+					Params:    json.RawMessage(`{"session_id":"s1","text":"once"}`),
+				})
+				var wired *rpc.Error
+				if !errors.As(err, &wired) || wired.Code != devicewire.CodeNodeClosed || attempts.Load() != 1 {
+					t.Fatalf("ambiguous drop err=%v attempts=%d, want %s and 1 attempt", err, attempts.Load(), devicewire.CodeNodeClosed)
+				}
+			})
 		})
-		var wired *rpc.Error
-		if !errors.As(err, &wired) || wired.Code != devicewire.CodeNodeClosed || attempts.Load() != 1 {
-			t.Fatalf("ambiguous drop err=%v attempts=%d, want %s and 1 attempt", err, attempts.Load(), devicewire.CodeNodeClosed)
-		}
-	})
+	}
 }
