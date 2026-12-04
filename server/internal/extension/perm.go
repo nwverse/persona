@@ -197,15 +197,15 @@ func Digest(m *Manifest) string {
 		// AgentSkills: skills the Agents on every computer get too (skills[].agents, #16265) are agreed to like a
 		// permission (empty for any other extension, so their digests are what they were).
 		AgentSkills []string `json:"agent_skills,omitempty"`
-	// MCPTools: each assistant tool's name, access (read/write) and whether coding Agents get it
-	// (contributes.mcp_tools, #13401) are agreed to like a permission (empty for an extension without tools, so
-	// every other digest is what it was).
-	MCPTools []string `json:"mcp_tools,omitempty"`
-	// Schedules: the ids of the declared scheduled jobs (contributes.schedules, #13402) are agreed to like a
-	// permission (nil when there are none, so every other digest stays byte-identical).
-	Schedules []string `json:"schedules,omitempty"`
-}{m.Runtime != nil, m.Permissions.normalized(), m.Topics(), m.Surfaces(), m.NodeProgram().consent(), m.ToolsConsent(), sendsAsUserIDs(m), outboundSenderIDs(m),
-	hostIntegrationConsent(m), sortedSchemes(m), sortedRepositoryHosts(m), sortedWebShellIDs(m), agentSkillIDs(m), mcpToolConsent(m), scheduleIDs(m)})
+		// MCPTools: each assistant tool's name, access (read/write) and whether coding Agents get it
+		// (contributes.mcp_tools, #13401) are agreed to like a permission (empty for an extension without tools, so
+		// every other digest is what it was).
+		MCPTools []string `json:"mcp_tools,omitempty"`
+		// Schedules: the ids of the declared scheduled jobs (contributes.schedules, #13402) are agreed to like a
+		// permission (nil when there are none, so every other digest stays byte-identical).
+		Schedules []string `json:"schedules,omitempty"`
+	}{m.Runtime != nil, m.Permissions.normalized(), m.Topics(), m.Surfaces(), m.NodeProgram().consent(), m.ToolsConsent(), sendsAsUserIDs(m), outboundSenderIDs(m),
+		hostIntegrationConsent(m), sortedSchemes(m), sortedRepositoryHosts(m), sortedWebShellIDs(m), agentSkillIDs(m), mcpToolConsent(m), scheduleIDs(m)})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
@@ -591,6 +591,17 @@ func ExplainIn(l i18n.Lang, m *Manifest) []PermissionLine { return ExplainWith(l
 // ExplainWith is ExplainIn naming the address an installed extension's settings hold now (config, nil when not
 // installed yet) for each "config:" entry of permissions.network.
 func ExplainWith(l i18n.Lang, m *Manifest, config json.RawMessage) []PermissionLine {
+	return explainWith(l, m, config, nil)
+}
+
+// ExplainWithTranslations is ExplainWith with the package's l10n translations applied to extension-authored
+// contribution titles (the schedules job titles). The translations only localize the presentation lines; the
+// manifest and the consent digest are not changed.
+func ExplainWithTranslations(l i18n.Lang, m *Manifest, config json.RawMessage, ts Translations) []PermissionLine {
+	return explainWith(l, m, config, ts)
+}
+
+func explainWith(l i18n.Lang, m *Manifest, config json.RawMessage, ts Translations) []PermissionLine {
 	out := []PermissionLine{} // never null on the wire: nothing to agree to is an empty list
 	if m.Runtime != nil {
 		out = append(out, permissionLine(l, "runs_code"))
@@ -715,7 +726,7 @@ func ExplainWith(l i18n.Lang, m *Manifest, config json.RawMessage) []PermissionL
 	}
 	out = append(out, mcpToolLines(l, m.MCPTools(), agentMCPTools, false)...)
 	if jobs := m.Schedules(); len(jobs) > 0 {
-		out = append(out, schedulesLine(l, permissionText(l, "schedules_title"), jobs))
+		out = append(out, schedulesLine(l, ts, permissionText(l, "schedules_title"), jobs))
 	}
 	if len(m.Secrets) > 0 {
 		names := make([]string, 0, len(m.Secrets))
@@ -753,6 +764,16 @@ func AddedIn(l i18n.Lang, old, m *Manifest) []PermissionLine { return AddedWith(
 // AddedWith is AddedIn naming, for each "config:" entry it adds, the address the installed extension's saved settings
 // hold (config, nil when there are none), as ExplainWith does.
 func AddedWith(l i18n.Lang, old, m *Manifest, config json.RawMessage) []PermissionLine {
+	return addedWith(l, old, m, config, nil)
+}
+
+// AddedWithTranslations is AddedWith with the new package's l10n translations applied to the added jobs' titles.
+// It only localizes the presentation lines; the manifests and the consent digest are not changed.
+func AddedWithTranslations(l i18n.Lang, old, m *Manifest, config json.RawMessage, ts Translations) []PermissionLine {
+	return addedWith(l, old, m, config, ts)
+}
+
+func addedWith(l i18n.Lang, old, m *Manifest, config json.RawMessage, ts Translations) []PermissionLine {
 	var out []PermissionLine
 	if m.Runtime != nil && old.Runtime == nil {
 		out = append(out, permissionLine(l, "runs_code"))
@@ -887,7 +908,7 @@ func AddedWith(l i18n.Lang, old, m *Manifest, config json.RawMessage) []Permissi
 	}
 	out = append(out, mcpToolLines(l, newMCPTools(old, m), newAgentMCPTools(old, m), true)...)
 	if jobs := newSchedules(old, m); len(jobs) > 0 {
-		out = append(out, schedulesLine(l, permissionText(l, "schedules_more_title"), jobs))
+		out = append(out, schedulesLine(l, ts, permissionText(l, "schedules_more_title"), jobs))
 	}
 	var names []string
 	for _, s := range newSecrets(old, m) {

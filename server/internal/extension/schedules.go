@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/cronrule"
@@ -25,6 +26,11 @@ const (
 	ScheduleMaxMinutes = 10080
 	// ScheduleItemsMost is the largest number of jobs one manifest may declare (manifest.schema.json maxItems).
 	ScheduleItemsMost = 8
+	// ScheduleCronMinRunes and ScheduleCronMostRunes bound the raw cron string (manifest.schema.json cron minLength /
+	// maxLength). The length is checked on the bytes the manifest wrote, before cronrule normalizes whitespace, so a
+	// long expression padded with spaces cannot slip past the schema's character limit.
+	ScheduleCronMinRunes  = 1
+	ScheduleCronMostRunes = 120
 )
 
 func init() {
@@ -35,6 +41,13 @@ func init() {
 			if err := strict(raw, &item); err != nil {
 				return "", err
 			}
+			// Presence is read from the raw object: the wire struct's zero values cannot tell an explicit
+			// `every_minutes: 0` (or `-1`, or `cron: ""`) from a property the manifest omitted. The schema's
+			// exactly-one rule and the numeric/string ranges must hold for what was actually written.
+			var present map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &present); err != nil {
+				return "", err
+			}
 			id := item.ID.String()
 			if !ValidID(id) {
 				return id, fmt.Errorf("schedules: invalid id %q", item.ID)
@@ -42,16 +55,23 @@ func init() {
 			if !shortText(item.Title, 80) {
 				return id, fmt.Errorf("schedules %s: title must have 1 to 80 characters of plain text", id)
 			}
+			_, hasInterval := present["every_minutes"]
+			_, hasCron := present["cron"]
 			switch {
-			case item.EveryMinutes == 0 && item.Cron == "":
+			case !hasInterval && !hasCron:
 				return id, fmt.Errorf("schedules %s: give every_minutes or cron", id)
-			case item.EveryMinutes > 0 && item.Cron != "":
+			case hasInterval && hasCron:
 				return id, fmt.Errorf("schedules %s: give every_minutes or cron, not both", id)
-			case item.EveryMinutes > 0:
+			case hasInterval:
+				// Range-check the decoded value even when it is the zero value: an explicit 0 or a negative number
+				// is a present interval that violates the schema's minimum of 5.
 				if item.EveryMinutes < ScheduleMinMinutes || item.EveryMinutes > ScheduleMaxMinutes {
 					return id, fmt.Errorf("schedules %s: every_minutes is %d to %d", id, ScheduleMinMinutes, ScheduleMaxMinutes)
 				}
-			default:
+			default: // hasCron
+				if n := utf8.RuneCountInString(item.Cron); n < ScheduleCronMinRunes || n > ScheduleCronMostRunes {
+					return id, fmt.Errorf("schedules %s: cron must be %d to %d characters", id, ScheduleCronMinRunes, ScheduleCronMostRunes)
+				}
 				if _, err := cronrule.Parse(item.Cron, ScheduleMinMinutes); err != nil {
 					return id, fmt.Errorf("schedules %s: %w", id, err)
 				}
@@ -104,12 +124,18 @@ func newSchedules(old, m *Manifest) []wire.ScheduleItem {
 }
 
 // schedulesLine is the install/upgrade disclosure for scheduled jobs: one "title (rule words)" per job, joined with
-// the catalog's list separator.
-func schedulesLine(l i18n.Lang, title string, items []wire.ScheduleItem) PermissionLine {
+// the catalog's list separator. ts carries the package's l10n translations for the request language; when it is nil
+// (or has no schedules.<id> text) the manifest's own title is used. The translation only changes the presentation
+// copy: the manifest and the consent digest are never rewritten.
+func schedulesLine(l i18n.Lang, ts Translations, title string, items []wire.ScheduleItem) PermissionLine {
 	parts := make([]string, 0, len(items))
 	for _, item := range items {
+		name := item.Title
+		if ts != nil {
+			name = ts.ScheduleTitle(l, item.ID.String(), item.Title)
+		}
 		parts = append(parts, permissionText(l, "schedule_item", i18n.Args{
-			"title": item.Title,
+			"title": name,
 			"rule":  ScheduleRuleText(l, item),
 		}))
 	}

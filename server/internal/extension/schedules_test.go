@@ -2,6 +2,7 @@ package extension
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -176,5 +177,88 @@ func TestScheduleTitleTranslation(t *testing.T) {
 	ja := Translations{i18n.Ja: &Translation{Schedules: map[string]string{"water": "水やり"}}}
 	if got := ja.ScheduleTitle(i18n.Ja, "water", "Water reminders"); got != "水やり" {
 		t.Fatalf("ja title = %q", got)
+	}
+}
+
+// The host enforces the schema's exactly-one timing property from the raw property presence, range-checks a present
+// every_minutes even when it decodes to zero or negative, and bounds the raw cron string to 1..120 runes before
+// cronrule normalizes whitespace. The probes the GPT verifier used to slip past the old zero-value proxy are refused.
+func TestSchedulesTimingPresenceAndLength(t *testing.T) {
+	// A valid five-field rule padded with enough spaces to exceed the 120-character schema limit; cronrule's
+	// Fields/Join normalization would reduce it to "0 9 * * 1-5", so the raw length must be checked first.
+	longPaddedCron := "0" + strings.Repeat(" ", 120) + "9 * * 1-5"
+	if len(longPaddedCron) <= ScheduleCronMostRunes {
+		t.Fatalf("fixture is %d bytes, want more than %d", len(longPaddedCron), ScheduleCronMostRunes)
+	}
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{"explicit zero interval with cron", `{"id": "z0c", "title": "Zero with cron", "every_minutes": 0, "cron": "0 9 * * *"}`, "not both"},
+		{"negative interval with cron", `{"id": "znc", "title": "Negative with cron", "every_minutes": -1, "cron": "0 9 * * *"}`, "not both"},
+		{"explicit zero interval alone", `{"id": "z0", "title": "Zero", "every_minutes": 0}`, "every_minutes is 5 to 10080"},
+		{"explicit negative interval alone", `{"id": "zn", "title": "Negative", "every_minutes": -1}`, "every_minutes is 5 to 10080"},
+		{"empty cron string", `{"id": "cempty", "title": "Empty cron", "cron": ""}`, "cron must be 1 to 120"},
+		{"cron over 120 raw characters", `{"id": "clong", "title": "Long cron", "cron": "` + longPaddedCron + `"}`, "cron must be 1 to 120"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			id, err := scheduleItemCheck(t, tc.raw)
+			if err == nil {
+				t.Fatalf("invalid timing accepted (id=%q): %s", id, tc.raw)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error %q does not contain %q", err.Error(), tc.want)
+			}
+			if !strings.Contains(err.Error(), "schedules") {
+				t.Fatalf("error does not name the schedules point/item: %q", err.Error())
+			}
+		})
+	}
+
+	// The same malformed timing values are refused through Parse (the preview admission path).
+	for _, job := range []string{
+		`{"id": "z0c", "title": "Zero with cron", "every_minutes": 0, "cron": "0 9 * * *"}`,
+		`{"id": "clong", "title": "Long cron", "cron": "` + longPaddedCron + `"}`,
+	} {
+		doc := `{"manifest_version": 1, "id": "sched-timing", "name": "Sched Timing", "version": "1.0.0",
+			"runtime": {"command": {"linux-amd64": "bin/app"}},
+			"contributes": {"schedules": [` + job + `]}}`
+		if _, err := Parse([]byte(doc)); err == nil || !strings.Contains(err.Error(), "contributes.schedules") {
+			t.Fatalf("Parse must refuse %s under contributes.schedules, got %v", job, err)
+		}
+	}
+}
+
+// The manifest admits at most ScheduleItemsMost jobs: eight unique valid jobs parse, nine are refused even though
+// every item passes its own validator (the count lives on the list, not the item).
+func TestSchedulesJobCountLimit(t *testing.T) {
+	if ScheduleItemsMost != 8 {
+		t.Fatalf("ScheduleItemsMost = %d, want 8 (manifest.schema.json maxItems)", ScheduleItemsMost)
+	}
+	jobs := func(n int) []string {
+		out := make([]string, n)
+		for i := 0; i < n; i++ {
+			out[i] = fmt.Sprintf(`{"id": "job%d", "title": "Job %d", "every_minutes": 5}`, i, i)
+		}
+		return out
+	}
+
+	eight := schedulesManifest(t, "1.0.0", jobs(ScheduleItemsMost)...)
+	if got := len(eight.Schedules()); got != ScheduleItemsMost {
+		t.Fatalf("eight jobs: Schedules() = %d, want %d", got, ScheduleItemsMost)
+	}
+
+	nine := strings.Join(jobs(ScheduleItemsMost+1), ", ")
+	doc := `{"manifest_version": 1, "id": "sched-count", "name": "Sched Count", "version": "1.0.0",
+		"engines": {"plugin_protocol": 1}, "runtime": {"command": {"linux-amd64": "bin/app"}},
+		"contributes": {"schedules": [` + nine + `]}}`
+	_, err := Parse([]byte(doc))
+	if err == nil {
+		t.Fatal("nine unique valid jobs must be refused by the job-count limit")
+	}
+	if !strings.Contains(err.Error(), "at most 8 jobs") || !strings.Contains(err.Error(), "contributes.schedules") {
+		t.Fatalf("nine-job error must name the count and contributes.schedules, got: %v", err)
 	}
 }
