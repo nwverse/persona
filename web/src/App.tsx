@@ -10,6 +10,7 @@ import { PageBoundary } from "./views/PageBoundary";
 import { PerAssistant } from "./views/PerAssistant";
 import { lazyDialog, OverlayBoundary, useOpened } from "./views/LazyOverlay";
 import { navigationCrumb } from "./lib/error-reports";
+import { openFirstScreenGate, openFirstScreenGateForRoute } from "./lib/first-screen-gate";
 import { lazyPage, preloadPages } from "./lib/lazy-page";
 import type { ToastLiftProps } from "./ui/toast-lift";
 import { drawerA11y, focusBack, useDrawerDrag } from "./lib/drawer";
@@ -83,8 +84,8 @@ import { connectModuleHub, moduleExtensionAt, moduleTitle, useModuleStates } fro
 import { ModuleExtensionPage, ModulePage } from "./core/ModulePage";
 
 connectModuleHub(getState, subscribe, {
-  read: () => {
-    const manager = managerOf(currentRoster(), shownManager());
+  read: (id = shownManager()) => {
+    const manager = managerOf(currentRoster(), id);
     return manager?.online ? manager.module_features : undefined;
   },
   subscribe: (listener) => {
@@ -663,6 +664,10 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   // never reached the hub: say so with a way to try again, instead of pages loading forever (kept through a retry); the
   // Agents list reads the same flag, so the two always agree
   const offline = useHubUnreachable();
+  useEffect(() => {
+    if (offline) openFirstScreenGate();
+    else openFirstScreenGateForRoute(route);
+  }, [offline, route]);
   let main: React.ReactNode;
   if (offline) main = <Offline onToggleSidebar={toggle} trying={conn === "connecting"} />;
   else switch (route.name) {

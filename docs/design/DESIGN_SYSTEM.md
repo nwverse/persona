@@ -789,8 +789,9 @@ on-demand model panel, not the everyday Assistant home (#6887).
   `--ink-2` lines; under the text from its start, above it when the chat has no room below; 250 ms into a hover, held
   on the card, gone 220 ms after the pointer leaves, pinned by a click, Esc or a press elsewhere closes it, the bar
   stays while it is open), or without a cost "23.4k tokens" with their lines in the dark tooltip (`--tooltip-bg`,
-  13 px, at most 420 px, 500 ms into a hover, never pinned by a pointer). A Persona conversation shows only "≈ $0.12"
-  and one plain line, and nothing without a cost (super rules 0 and 4). On touch screens the text ends the copy + ⋯
+  13 px, at most 420 px, 500 ms into a hover, never pinned by a pointer). A Persona conversation's bar says "≈ $0.12"
+  and nothing without a cost; its card is the Agent's, the value marked "Estimated at list prices" (#22903, the
+  owner, 2026-12-05: one card in both chats; the token detail is in the card, opened only on demand, super rule 4). On touch screens the text ends the copy + ⋯
   row: a tap holds the card or the tooltip, and a second tap on the text or a press elsewhere closes it.
   Translate (#8650) loads a hub-paged reply's full text before requesting its translation: the original and its
   full-text loading/retry control stay visible until the complete translation succeeds. Show original restores
@@ -3117,6 +3118,8 @@ Web: `web/src/sharing/`, `web/public-share/`; Android: `AgentShareSheet`; server
 **Close Space** serves people managing their Agents and terminal workspaces. Use the same space action in the heading's More and context menus and in the menu for a single workspace. Use the shared `Dialog` (a sheet at phone widths), `Button` and action toast. Start with a loading state, keep the confirmation in the footer, and disable it when the hub blocks the preview. Name each session by its title and list what will happen to open shells and uncommitted files. Show the actual result and any partial failure. Undo restores the sessions to the list. The closed workspace and terminals stay closed. See `docs/web/web.md`.
 
 In Agents' repository tree, the workspace title and its leading disclosure button toggle the same remembered fold at every depth. A title also selects the exact workspace, including an empty one; opening an Agent uses that Agent’s own row, never the workspace title or a descendant chosen by proximity. A visible overflow button offers the same actions as the context menu, including on touch devices. The desktop sidebar and phone Agents page share these rows and actions rather than adding a management destination.
+
+**Code projects** (web Labs, #22416) is an optional presentation of those same repository rows plus ungrouped Assistant conversations. A conversation enters a repository only through an existing current origin-task relation whose linked Agents all resolve to one machine-qualified repository; otherwise it stays under **Other conversations**. Text, cwd, KB directories and an earlier dispatched Agent are not evidence. Main chats, directions, pinned tags, background supervisors and All chats keep their existing places. Conversation counts say **loaded**; unread conversation tallies stay separate from Agent state counts, and a fold holding the open conversation stays open. The lens changes no route, row action, pin, archive, task or workspace state and is immediately reversible.
 
 The existing `Dialog`, `Button`, `Menu`, `Collapse` and status components carry workspace management. Creation shows its source and starting branch, keeps additional choices in the advanced group, and starts no Agent automatically. An optional Agent start names the exact existing workspace. Creation acknowledgment shows the actual resulting path and branch; an interrupted request offers reconciliation of that same intent.
 
