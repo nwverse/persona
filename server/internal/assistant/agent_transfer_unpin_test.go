@@ -61,7 +61,12 @@ func newUnpinEnv(t *testing.T) *unpinEnv {
 	f.known["lead1"], f.known["lead2"] = true, true
 	e := &unpinEnv{t: t, s: s, f: f, database: database}
 	e.conversations(proto.StatusIdle)
-	setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1", "lead2"} })
+	// A lead holds its Agents' cards only when card supervision reaches past the main conversation's tasks: main_only,
+	// the default since #22356, sends them straight to the owner, and there is then no held card to hand to main.
+	setSettings(t, s, func(v *Settings) {
+		v.Leaders = []string{"lead1", "lead2"}
+		v.AgentCardSupervision = agentCardSupervisionSupervised
+	})
 	ctx := t.Context()
 
 	e.planned = planTitled(t, s, "lead1", "Planned by the lead")
