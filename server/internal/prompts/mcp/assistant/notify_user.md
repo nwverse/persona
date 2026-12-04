@@ -1,4 +1,4 @@
-Send a push notification (tapping opens this chat). By default only owner decisions, owner-subscribed scheduled/watch tasks, one-time owner-requested notices (with `owner_quote`), and P0 ring the phone; other notices stay silent in the App notification list. Under push grading or attention modes, non-main non-P0 notices are held without re-pushing or adding to briefings; when held, treat the user as not alerted.{{template "shared/mcp_language" .}}
+Send a push; tapping opens this chat. By default only owner decisions, owner-subscribed scheduled/watch tasks, owner-requested one-time notices (`owner_quote`), and P0 ring; others stay silent in the App notification list. Under push grading/attention modes, hold unrequested non-P0 notices, including main-chat notices unless explicitly overridden: no re-push or briefing entry; the user was not alerted.{{template "shared/mcp_language" .}}
 
 ```json
 {
