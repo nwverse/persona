@@ -45,13 +45,8 @@ structured delivery; test failed results separately. When removing a persisted f
 hub-card and database restoration, and verify that neither interactions nor pending-work projections retain it.
 
 Cancelling durable history alone does not remove a card already restored into the fleet's pending set (#21622).
-Retire that live occurrence too, then verify the decorated session state and `sessionBusy` before running the next
+Retire that live occurrence too, then verify the decorated session state and pending count before running the next
 `fresh_each_run` repetition. Preserve genuine approvals: fresh sessions must not bypass their busy guard.
-
-A question the manager opens about a stopped conversation (`managerOwnedQuestion`) is not that conversation waiting
-(#22136). Read as busy, a work card on a scheduled task's own conversation skipped every round until it expired: only
-a new turn takes it down, and the busy guard kept that turn from starting. Busy checks count a running turn, a terminal
-dialog and the conversation's own cards; keep a control where its own question still blocks the round.
 
 ## A socket blip must not drop a Claude pane the process still names (#20471)
 

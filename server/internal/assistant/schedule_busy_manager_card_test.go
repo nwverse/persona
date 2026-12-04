@@ -71,23 +71,50 @@ func newManagerCardRun(t *testing.T) *managerCardRun {
 }
 
 // openWorkCard opens the manager's work card about the relay turn's stop as the live hub's fallback did (kind
-// question, tool persona_triage, a day to live) and publishes it.
+// question, tool persona_triage, a day to live, its turn's work entry) and publishes it.
 func (r *managerCardRun) openWorkCard(t *testing.T) string {
 	t.Helper()
 	if !r.s.loadWork(t.Context()) {
 		t.Fatal("work not loaded")
 	}
-	w := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, By: "conversation_reply", TurnAt: r.stopped.UpdatedAt,
-		At: time.Now().UTC(), Line: "Waiting for your reply in the conversation", Questions: []proto.Question{{Question: relayStatement}}}
+	w := r.workState()
 	id := r.s.openCard("server", r.stopped, w)
 	w.InteractionID = id
 	r.s.work.mu.Lock()
 	r.s.work.entries[[2]string{"server", r.stopped.SessionID}] = &db.SessionWork{MachineID: "server", SessionID: r.stopped.SessionID,
 		TurnAt: r.stopped.UpdatedAt, UpdatedAt: w.At, InteractionID: id, Work: w}
 	r.s.work.mu.Unlock()
+	r.publish(t, id)
+	return id
+}
+
+// openManagerCard puts up a managerOwnedQuestion of tool about the stop through the snapshot, as the manager's own
+// cards go out.
+func (r *managerCardRun) openManagerCard(t *testing.T, tool string) string {
+	t.Helper()
+	if tool == workCardTool {
+		return r.openWorkCard(t)
+	}
+	ix := workCard("server", r.stopped, r.workState(), tool+"_card")
+	ix.ToolName = tool
+	r.s.work.mu.Lock()
+	r.s.work.init()
+	r.s.work.cards[ix.ID] = ix
+	r.s.work.mu.Unlock()
+	r.publish(t, ix.ID)
+	return ix.ID
+}
+
+func (r *managerCardRun) workState() proto.WorkState {
+	return proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, By: "conversation_reply", TurnAt: r.stopped.UpdatedAt,
+		At: time.Now().UTC(), Line: "Waiting for your reply in the conversation", Questions: []proto.Question{{Question: relayStatement}}}
+}
+
+// publish sends the snapshot and waits for card id among the fleet's pending cards (askOnPhone registers it).
+func (r *managerCardRun) publish(t *testing.T, id string) {
+	t.Helper()
 	r.s.publish(t.Context())
 	waitFor(t, "the manager's card among the pending cards", func() bool { _, ok := r.s.pendingIx(id); return ok })
-	return id
 }
 
 // show has the node list the conversation as row.
@@ -134,22 +161,27 @@ func TestScheduledRoundGoesInPastManagerCardOnRelayTurn(t *testing.T) {
 func TestScheduledRoundStillSkipsAConversationThatWaits(t *testing.T) {
 	cases := []struct {
 		name string
-		wait func(t *testing.T, r *managerCardRun, ctx context.Context)
+		wait func(ctx context.Context, t *testing.T, r *managerCardRun)
 	}{
-		{"still on a turn", func(t *testing.T, r *managerCardRun, _ context.Context) {
+		{"still on a turn", func(_ context.Context, _ *testing.T, r *managerCardRun) {
 			row := r.stopped
 			row.Status = proto.StatusWorking
 			r.show(row)
 		}},
-		{"a terminal dialog", func(t *testing.T, r *managerCardRun, _ context.Context) {
+		{"a terminal dialog", func(_ context.Context, _ *testing.T, r *managerCardRun) {
 			row := r.stopped
 			row.Status = proto.StatusBlocked
 			r.show(row)
 		}},
-		{"its own question", func(t *testing.T, r *managerCardRun, ctx context.Context) {
+		{"its own question", func(ctx context.Context, t *testing.T, r *managerCardRun) {
 			ix := proto.Interaction{ID: "own-question", MachineID: "server", SessionID: r.stopped.SessionID, Kind: proto.IxQuestion,
 				ToolName: "AskUserQuestion", Questions: []proto.Question{{Question: "Redo the work now?"}}, ExpiresAt: time.Now().Add(time.Minute)}
-			go func() { _, _ = r.s.waitInteraction(ctx, ix) }()
+			ended := make(chan struct{})
+			go func() {
+				defer close(ended)
+				_, _ = r.s.waitInteraction(ctx, ix)
+			}()
+			t.Cleanup(func() { <-ended }) // after the subtest's cancel
 			waitFor(t, "the conversation's own question", func() bool { _, ok := r.s.pendingIx(ix.ID); return ok })
 			r.s.publish(t.Context())
 		}},
@@ -160,13 +192,42 @@ func TestScheduledRoundStillSkipsAConversationThatWaits(t *testing.T) {
 			r.openWorkCard(t)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			c.wait(t, r, ctx)
+			c.wait(ctx, t, r)
 			sends := r.f.sent()
 			if _, err := runNow(t, r.s, r.task.ID); !errors.Is(err, errTaskBusy) {
 				t.Fatalf("err = %v, want the round skipped as busy", err)
 			}
 			if r.f.sent() != sends {
 				t.Fatal("something was typed into a conversation that waits")
+			}
+		})
+	}
+}
+
+// Every question the manager opens about a stopped conversation (managerOwnedQuestion) is read alike: alone it does not
+// make the conversation busy, and beside the owner's message that has not gone in yet (a logical conversation's
+// delivery queue, which needs_you would otherwise hide) the conversation is busy again.
+func TestSessionBusyLeavesOutOnlyManagerCards(t *testing.T) {
+	for _, tool := range []string{workCardTool, toolLoopCardTool, sessionReviewTool} {
+		t.Run(tool, func(t *testing.T) {
+			r := newManagerCardRun(t)
+			sid := r.stopped.SessionID
+			r.openManagerCard(t, tool)
+			if row := listed(t, r.s, "server", sid); row.State != proto.StateNeedsYou || row.PendingInteractions != 1 {
+				t.Fatalf("the card leaves the conversation needs_you with one card: %+v", row)
+			}
+			if r.s.sessionBusy(t.Context(), "server", sid) {
+				t.Fatal("busy for the manager's card alone")
+			}
+			// The owner's message waits for its receipt; the snapshot carries the cards on as they are.
+			r.s.fleetTakeSnapshot(Snapshot{Sessions: []SessionView{{MachineID: "server", SessionID: sid,
+				Undelivered: []proto.UndeliveredMessage{{ID: "m1", Text: "Redo it.", At: time.Now(), Reason: proto.UndeliveredAwaitingReceipt}}}},
+				Interactions: r.s.workCards()})
+			if row := listed(t, r.s, "server", sid); row.State != proto.StateNeedsYou || row.PendingInteractions != 1 {
+				t.Fatalf("still needs_you with the card: %+v", row)
+			}
+			if !r.s.sessionBusy(t.Context(), "server", sid) {
+				t.Fatal("not busy while the owner's message has not gone in")
 			}
 		})
 	}
