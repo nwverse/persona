@@ -163,9 +163,10 @@ private fun CockpitContent(
                     },
                 )
 
-                // Hub notices first; a photo problem (#21529) shows in the same strip when nothing else is up.
+                // Hub notices first; a photo problem (#21529) or permission receipt shows in the same strip.
                 val photoNoticeText = state.photoNotice?.let { stringResource(photoFailureTextRes(it)) }
-                val notice = state.bannerNotice?.let { localizedNotice(it) } ?: photoNoticeText
+                val receiptNoticeText = state.approvalReceipt?.let { formatApprovalReceipt(it) }
+                val notice = state.bannerNotice?.let { localizedNotice(it) } ?: photoNoticeText ?: receiptNoticeText
                 AnimatedVisibility(visible = notice != null) {
                     notice?.let {
                         NoticeStrip(notice = it, onDismiss = controller::dismissBannerNotice)
@@ -231,6 +232,7 @@ private fun CockpitContent(
                                 onUpdateDraft = controller::updateDraft,
                                 onSendMessage = controller::sendMessage,
                                 onToggleToolGroup = controller::toggleToolGroupExpanded,
+                                onRetryItems = controller::retrySessionItems,
                                 photoActions = photoActions,
                             )
 
@@ -341,6 +343,7 @@ private fun CockpitDetail(
         photoActions = photoActions,
         onMarkPlanRead = controller::markPlanReviewed,
         onResolveInteraction = controller::resolveInteraction,
+        onRetryItems = controller::retrySessionItems,
         onLaunchSystemQr = {
             if (!PicoOsHooks.launchPicoSystemQrCenter(context)) {
                 QrPairingScanActivity.launch(context)
@@ -783,7 +786,7 @@ private fun OverviewWindowButton(open: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-private fun NoticeStrip(notice: String, onDismiss: () -> Unit) {
+internal fun NoticeStrip(notice: String, onDismiss: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
