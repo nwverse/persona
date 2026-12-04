@@ -49,7 +49,6 @@
   "load_error_title": "无法加载工作台看板",
   "retry": "重试",
   "switch_to_basic": "切回极简列表",
-  "detail_direction": "方向",
   "detail_kb_project": "知识库项目",
   "detail_repositories": "关联仓库",
   "detail_parent": "父任务",
@@ -298,5 +297,8 @@
   "kanban_show_empty_directions": "显示空方向 ({count})",
   "kanban_hide_empty_directions": "隐藏空方向 ({count})",
   "kanban_subtasks_more": "+{count} 项更多",
-  "kanban_subtasks_less": "收起"
+  "kanban_subtasks_less": "收起",
+  "detail_relations_heading": "关系与编排",
+  "hierarchy_set_parent": "设置父任务",
+  "hierarchy_edit_parent": "更换 / 解绑"
 }
