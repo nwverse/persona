@@ -461,7 +461,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			}
 		}
 		if park.Evidence != nil && park.Evidence.Watch != nil {
-			if err := s.approveParkWatch(ctx, self, park.Evidence.Watch); err != nil {
+			ask := parkWatchAsk{Todo: t, Session: self, Target: park.Evidence.Target, Wake: park.Evidence.Wake, Reason: park.Reason}
+			if err := s.approveParkWatch(ctx, ask, park.Evidence.Watch); err != nil {
 				return "", err
 			}
 		}
@@ -833,6 +834,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			s.dropDecision(ctx, t.ID)
 			s.sendsAccepted(ctx, t.ID, time.Now())
 			s.clearDriftCheck(t.ID)
+			s.clearPlaceholderState(ctx, t.ID, false)
 			if cur, ok := s.todoNow(t.ID); ok {
 				ag := lastAgent(cur)
 				s.askAcceptanceRound(cur, ag.MachineID, ag.SessionID, reviewReply(note, checks), true)
@@ -874,6 +876,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			s.sendsAccepted(ctx, t.ID, time.Now()) // what was sent its agent before is answered: closed already, too (#7539)
 		}
 		s.clearDriftCheck(t.ID)
+		s.clearPlaceholderState(ctx, t.ID, true)
 		backlogHint := s.supervisorBacklogHint(ctx, self, t.ID)
 		if verdict == reviewCancelled {
 			s.revokeCompositeOneShotsForTodo(t.ID)
@@ -947,7 +950,6 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			conclusion.RaisedBy = self // told when it is pushed, whoever the task's ledger names by then
 		}
 		carded := s.askConclusion(ctx, t, conclusion)
-		s.noteFormalAsk(ctx, "", self)
 		if held && !s.waitsForBriefing(t.ID) { // the ask was not kept as held: nothing would push it later
 			held, notHeld = false, waitNotKept
 		}

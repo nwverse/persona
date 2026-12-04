@@ -264,6 +264,8 @@
   "change_orchestration_policy": "Task orchestration: {before} -> {after}. guided keeps step-by-step workflow rules and strict ceremony checks. model_led keeps all safety, approval, ownership, delivery-gate, and anti-runaway guardrails while replacing tactical scripts with concise principles and surfacing unstarted backlog after closeout. Switch back to guided to restore the default.",
   "title_max_rework_rounds": "Maximum rework rounds",
   "change_max_rework_rounds": "Maximum rework rounds: {before} -> {after} (overall safety cap remains {max}). Applies to subsequent task reviews.",
+  "title_autopull_idle_directions": "Idle direction autopull",
+  "change_autopull_idle_directions": "Idle direction autopull: {before} -> {after}. Active only under model_led: periodically and quietly wakes idle direction leaders with open capacity and unattended-eligible ready to-dos, without bypassing any P0 approval gate.",
   "card_context_setting": "Setting: {title} ({key})",
   "card_context_reason": "Why: {reason}",
   "card_context_quote": "Your words, as the assistant quotes them: “{quote}”",

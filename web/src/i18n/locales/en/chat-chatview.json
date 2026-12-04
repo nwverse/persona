@@ -96,6 +96,8 @@
   "loop_mark": "Loop",
   "agent_device": "Agent runs on {device}",
   "agent_device_offline": "Agent runs on {device}, which is offline. It continues once that computer is back",
+  "running_on_computer": "Running on {computer}",
+  "running_on_computer_offline": "Running on {computer} (offline)",
   "background_running": "Background tasks, {count} running",
   "rename_title": "Rename",
   "agent_device_label": "{agent}. {where}",

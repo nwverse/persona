@@ -185,7 +185,7 @@ func TestWatchSignalsSettledAgents(t *testing.T) {
 		work proto.WorkState
 	}{
 		{"blocked", proto.WorkState{Phase: proto.WorkBlocked, TurnAt: old}},
-		{"missed wake", proto.WorkState{Phase: proto.WorkDone, TurnAt: old, WakeAt: &old}},
+		{"missed wake", proto.WorkState{Phase: proto.WorkDone, TurnAt: old, WakeAt: old}},
 		{"work interaction", proto.WorkState{Phase: proto.WorkDone, TurnAt: old, InteractionID: "question"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

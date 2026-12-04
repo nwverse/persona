@@ -49,6 +49,30 @@
       },
       "extractionState": "manual"
     },
+    "Fixed Order": {
+      "comment": "Agents list Sort menu: rows in the fixed layout of computers, spaces, tabs and panes (the web's and Android's Fixed Order).",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fixed Order"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "固定順"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "固定顺序"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Start Fresh (/clear)": {
       "extractionState": "manual",
       "localizations": {
@@ -149456,6 +149480,29 @@
         }
       }
     },
+    "Phone control is turned off on the hub machine, so your computers can't operate this iPhone. Your phone data settings stay as they are.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Phone control is turned off on the hub machine, so your computers can't operate this iPhone. Your phone data settings stay as they are."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ハブのマシンで電話操作機能がオフになっているため、お使いのコンピュータからこの iPhone を操作することはできません。電話のデータの設定はそのまま残ります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "hub 所在的机器上已关闭手机操控功能，所以你的电脑无法操作这台 iPhone。手机数据的设置保持不变。"
+          }
+        }
+      }
+    },
     "Photo": {
       "localizations": {
         "en": {
@@ -229769,6 +229816,29 @@
         }
       },
       "extractionState": "manual"
+    },
+    "Voice chats with Persona aren't available in the car right now. They're turned off on the hub machine or not part of this app.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voice chats with Persona aren't available in the car right now. They're turned off on the hub machine or not part of this app."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "車内での Persona との音声チャットは現在ご利用いただけません。ハブのマシンでオフになっているか、このアプリに含まれていません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "现在无法在车上和 Persona 语音聊天：hub 所在的机器上已关闭，或这个 App 不包含此功能。"
+          }
+        }
+      }
     },
     "Voice chats on this device speak with this voice. You can also change it during a chat, under ⋯.": {
       "comment": "Footer under the Voice row on the voice extension's settings page",

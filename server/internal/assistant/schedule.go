@@ -2317,6 +2317,7 @@ func (s *Service) Run(ctx context.Context) {
 	go s.taskCloseLoop(ctx)                // the agents of finished tasks (tasks_close.go)
 	go s.projectReviewLoop(ctx)            // owner input and task events to the configured review session (project_review.go)
 	go s.superviseLoop(ctx)                // the tasks the main conversation follows up (supervise_signals.go)
+	go s.autopullIdleDirectionsLoop(ctx)   // opt-in model_led idle direction autopull (orchestration_autopull.go)
 	go s.workLoop(ctx)                     // due wakes and retries, cards past their day, missed turns (agents_work_tick.go)
 	go s.replyLoop(ctx)                    // questions the user looked at and left unanswered (agents_reply.go)
 	go s.nudgeLoop(ctx)                    // the Lark bot's cards left unanswered (the lark module's nudge.go)
@@ -2344,8 +2345,9 @@ func (s *Service) Run(ctx context.Context) {
 	go s.searchLoop(ctx)         // the chat search index (search_index.go)
 	go s.historyLoop(ctx)        // durable assistant history, on by default
 	go s.machineHandoffsLoop(ctx)
-	go s.undeliveredLoop(ctx) // the owner's messages that could not go in (undelivered.go)
-	go s.captureLoop(ctx)     // sorting and filing quick captures (capture_sort.go)
+	go s.interactiveTurnsLoop(ctx) // accepted app starts and Inbox handoffs
+	go s.undeliveredLoop(ctx)      // the owner's messages that could not go in (undelivered.go)
+	go s.captureLoop(ctx)          // sorting and filing quick captures (capture_sort.go)
 	go s.healthTellLoop(ctx)
 	go s.failureNoticeLoop(ctx) // retrying scheduled failure/recovery notices (schedule_failure_notices.go)
 	go s.wakeOnLoop(ctx)        // follow-ups that wait for a reply in a chat (schedule_wake_on.go)
@@ -2982,7 +2984,21 @@ func (s *Service) runTaskTracked(t Task, due, now time.Time, manual, retried boo
 		}
 		run.ConversationReason = "source_unavailable"
 	}
-	ex, err := s.taskExecution(ctx, t, true, model.effective)
+	machine := s.taskMachine(ctx, t)
+	binding := model.effective
+	if machine != "" && machine == s.settings(ctx).MachineID && t.SessionID == "" && t.Tier == "" && model.override == (ModelBinding{}) {
+		// Recover only an inherited launcher at dispatch, not when reading settings or continuing a source chat.
+		resolved, err := s.recoverTaskLauncher(ctx, machine, binding)
+		if err != nil {
+			return s.failTaskRun(ctx, t, run, err, false)
+		}
+		if resolved.Provider != binding.Provider {
+			// A substitute is temporary and must not use the grant or legacy compatibility of the usual route.
+			clean, legacyExecution, t.runGrantBasis = false, false, ""
+		}
+		binding = resolved
+	}
+	ex, err := s.taskExecutionOn(ctx, t, machine, true, binding)
 	run.Execution = &ex
 	if err != nil {
 		return s.failTaskRun(ctx, t, run, err, false)
@@ -3253,10 +3269,76 @@ func (s *Service) oneOffNotStarted(ctx context.Context, t Task, run ScheduleRun,
 	}()
 }
 
-// sessionBusy: the conversation is on a turn or waiting for the user (an approval, a question).
+// sessionBusy: the conversation is on a turn, or it stopped waiting for the user on something it raised itself (a
+// terminal dialog, its own question, permission or plan), as ownSession reads it.
 func (s *Service) sessionBusy(ctx context.Context, machine, id string) bool {
-	c, ok := s.session(ctx, machine, id)
+	c, ok := s.ownSession(ctx, machine, id)
 	return ok && (c.Status == proto.StatusWorking || c.State == proto.StateWorking || c.State == proto.StateNeedsYou)
+}
+
+// ownSession is session as the conversation's own: a needs_you that only questions the manager opened about it make
+// (managerOwnedQuestion: the triage's work card, a session review's result, a tool-loop check) is left out, and the row
+// reads the state it would have without them, with none pending. Such a card holds no turn of the conversation: a new
+// turn takes a triage or tool-loop card down (workStartedObserved) and a review's card stays answerable beside it. Read
+// as a wait, such a card skipped a scheduled task's conversation at every round until it expired, since the round
+// that would end it never started, and a round that went in past one was ended at its first poll (#22136). What asks
+// whether a conversation is on a turn or waits on the user reads this: sessionBusy and the watch of a sent turn.
+func (s *Service) ownSession(ctx context.Context, machine, id string) (proto.Session, bool) {
+	c, ok := s.session(ctx, machine, id)
+	if ok && c.State == proto.StateNeedsYou {
+		if state, only := s.stateWithoutManagerCards(machine, id); only {
+			c.State, c.PendingInteractions = state, 0
+		}
+	}
+	return c, ok
+}
+
+// stateWithoutManagerCards is the state the session's row would read without the questions the manager opened about
+// it. only is false unless every card counted on its row is a managerOwnedQuestion and no card of the conversation's
+// own is on its way to the fleet; a count that does not match (the main conversation's cards the row leaves out) is
+// false too. The state is derived again (agentState, stateWithBackground, logicalDeliveryState), so a terminal dialog,
+// background work and the owner's input that has not gone in still read needs_you or working.
+func (s *Service) stateWithoutManagerCards(machine, id string) (state string, only bool) {
+	d, ok := s.decoratedSession(machine, id)
+	if !ok || d.PendingInteractions <= 0 || s.ownQuestionOut(machine, id) {
+		return "", false
+	}
+	if n, only := s.managerCardsOf(machine, id); !only || n != d.PendingInteractions {
+		return "", false
+	}
+	d.PendingInteractions = 0
+	d.State, _ = stateWithBackground(agentState(d, d.SeenAt), d)
+	return logicalDeliveryState(d), true
+}
+
+// managerCardsOf is how many cards the fleet holds for machine's session id; only is false when one of them is not a
+// managerOwnedQuestion.
+func (s *Service) managerCardsOf(machine, id string) (n int, only bool) {
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
+	for _, p := range s.fleet.interactions {
+		if p.ix.MachineID != machine || p.ix.SessionID != id {
+			continue
+		}
+		if !managerOwnedQuestion(p.ix) {
+			return 0, false
+		}
+		n++
+	}
+	return n, true
+}
+
+// ownQuestionOut: a card the conversation raised through the manager's own tools (ask_user, a confirmation) is out.
+// The snapshot puts it among the fleet's cards a moment later; one listed there already reads busy all the same.
+func (s *Service) ownQuestionOut(machine, id string) bool {
+	s.questions.mu.Lock()
+	defer s.questions.mu.Unlock()
+	for _, q := range s.questions.m {
+		if q != nil && q.ix.SessionID == id && (q.ix.MachineID == "" || q.ix.MachineID == machine) {
+			return true
+		}
+	}
+	return false
 }
 
 // tellWaitingSkip pushes that t's run was skipped because its last run waits on the user (an approval, a question):
@@ -3433,7 +3515,7 @@ func (s *Service) watchScheduledRun(run ScheduleRun, t Task, m Device, opts ...s
 		return
 	}
 	text := s.lastTurnAPIError(ctx, m.ID, run.SessionID)
-	failedSession, hasSession := s.session(ctx, m.ID, run.SessionID)
+	failedSession, hasSession := s.ownSession(ctx, m.ID, run.SessionID)
 	if text == "" && hasSession {
 		text = failedSession.TurnError
 	}
@@ -3650,7 +3732,7 @@ func (s *Service) hasPendingTransientWake(machine, sid string) bool {
 		return false
 	}
 	e, exists := s.workEntry([2]string{machine, sid})
-	return exists && e.WakeAt != nil && e.Work.On == proto.WaitTransient && e.Work.RetiredAt == nil
+	return exists && e.WakeAt != nil && e.Work.On == proto.WaitTransient && e.Work.RetiredAt.IsZero()
 }
 
 // limitRetryWait is how long the retry of a run a usage limit stopped waits: until a minute or so after the reset
@@ -3815,12 +3897,12 @@ func (s *Service) waitTurnEndTracked(ctx context.Context, machine, sid string, o
 			return false, ran
 		case <-time.After(poll):
 		}
-		c, ok := s.session(ctx, machine, sid)
+		c, ok := s.ownSession(ctx, machine, sid)
 		if !ok {
 			continue // not read: no sight of idle (and the debounce does not count it)
 		}
 		if c.Status != proto.StatusOffline && c.Assistant && turnErrorTransient(c) && s.triageSwitches(ctx).transientOn() {
-			if e, exists := s.workEntry([2]string{machine, sid}); !exists || e.WakeAt != nil && e.Work.On == proto.WaitTransient && e.Work.RetiredAt == nil {
+			if e, exists := s.workEntry([2]string{machine, sid}); !exists || e.WakeAt != nil && e.Work.On == proto.WaitTransient && e.Work.RetiredAt.IsZero() {
 				// Recovery continues this conversation. Never let the schedule
 				// watcher replay the task prompt while a model retry is pending.
 				ran, idle = true, 0
@@ -4086,6 +4168,7 @@ func (s *Service) taskViews(ctx context.Context) []TaskView {
 // check scheduleReadable first.
 func (s *Service) tasksView(ctx context.Context, keep func(Task) bool) []Task {
 	sc := s.loadSchedule(ctx)
+	ctx = withTaskViewMemo(ctx)
 	loc, lang := s.location(ctx), s.requestCtxLang(ctx)
 	machine := s.settings(ctx).MachineID
 	now := time.Now()
@@ -4138,10 +4221,9 @@ func (s *Service) tasksView(ctx context.Context, keep func(Task) bool) []Task {
 }
 
 func (s *Service) taskView(ctx context.Context, id string) (Task, bool) {
-	for _, t := range s.tasksView(ctx, nil) {
-		if t.ID == id {
-			return t, true
-		}
+	tasks := s.tasksView(ctx, func(t Task) bool { return t.ID == id })
+	if len(tasks) > 0 {
+		return tasks[0], true
 	}
 	return Task{}, false
 }

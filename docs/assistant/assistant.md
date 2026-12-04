@@ -613,7 +613,7 @@ Threat model and limits:
 With over ten Agents running, most mid-task questions concern internal choices the user can't answer (technical approach, default definitions, reruns, branch choice). Agent questions therefore reach the assistant first: answer what it can, send only red-line and goal decisions to the user. `agents.delegate` in the manager's `manager.json` (**off by default**, enable with `enabled: true`; examples in `docs/operations/config.md`).
 
 - **Eligible questions**: `kind: question`, including hook AskUserQuestion, Codex questions, and triage "Your decision" cards (`persona_triage`, also `waitInteraction` → `announce`). Permissions, plan approvals, terminal dialogs, forms, assistant `ask_user`, and questions within assistant chats go directly to users; triage cards requiring authorization links or risky actions such as push / deployment aren't answered either. Don't wait if assistant disconnected.
-- **Answer only real questions, once per question** (2026-11-06): Agent requests (AskUserQuestion, Codex) already await input; triage cards are inferred from stopped-turn text. Delegate only if a question contains `?` / `？` or at least two Agent-authored options (not manager defaults like "Okay, do as you said" / "Leave it for now") (`asksForInput`). Declarative stops ("Waiting for runner recovery and 0.14.0 release") get only fallback choices; formerly the assistant selected "Okay", the Agent repeated itself, another card appeared, and delegation repeated—one board Agent answered three times in a minute. Remember delegated questions per session (compare after removing spaces / punctuation, or bigram similarity ≥ 0.8; `delegated` in `session_work_events`, reloaded on restart): the same Agent repeating within 24 hours goes to the user, recording `delegate_repeat`.
+- **Answer only real questions, once per question** (2026-11-06): Agent requests (AskUserQuestion, Codex) already await input; triage cards come from the manager's rules about a stop. Delegate only if a question contains `?` / `？` or at least two Agent-authored options (not manager defaults like "Okay, do as you said" / "Leave it for now") (`asksForInput`). Declarative stops ("Waiting for runner recovery and 0.14.0 release") get only fallback choices; formerly the assistant selected "Okay", the Agent repeated itself, another card appeared, and delegation repeated—one board Agent answered three times in a minute. Remember delegated questions per session (compare after removing spaces / punctuation, or bigram similarity ≥ 0.8; `delegated` in `session_work_events`, reloaded on restart): the same Agent repeating within 24 hours goes to the user, recording `delegate_repeat`.
 - **Flow** (`assistant/fleet_delegate.go`; queue in manager since 2026-11-05, #3246): manager `announce` first reports the card to hub with `delegating: true` (visible / answerable in the App, no push or bot card), then evaluates in the background for up to `timeout_seconds` (default 3 minutes). Assistant answer → same `interaction_answer` path (`answerQuestion` → `resolve`, `answered_by: "assistant"` + `reason`), with reason / answers in history and `interaction_resolved`. User handoff, failure, or timeout → remove `delegating`, attach `delegate` context, and use the normal push / bot / channel / quiet-task path; hub appends "Assistant suggests: X" to push body (`hub/push_payload.go`). If the user answers during evaluation, first answer wins and the assistant result is discarded.
 - **Decision** (`assistant/delegate.go`, prompt `prompts/agents/delegate.md`, separate model-config category "Question delegation", `agent.delegate`: before selection uses the information-filtering provider and Opus 5.5; change on that Settings › Model Configuration page, `docs/assistant/model-config.md`): one model call reads user messages / final Agent text from the latest three turns, its to-do (title, notes, decisions), cwd project, question, and choices. Prompt rules: answer internal choices with a short reason; send irreversible actions (deploy, release, merge, delete data, force-push, external messages), socially visible actions (MR comments, reviewers, approvals / tickets, contacting people, creating groups, touching others' MRs), and goal changes to the user, supplying "what this is, why ask now, recommended answer, cost of not choosing, why you must decide". Default deadline 24 hours, or earlier card expiry. Two hard checks follow: every question answered using listed choices (same `interaction_answer`, no free text; the model sometimes copies an option's whole `label：description` line from the input, which counts as that label, while its own words after a label or text that reads as two options go to the user, #3929); selected labels / descriptions containing `riskyWords` (push, deploy, merge, send messages…) are handed to the user as recommendations, except short "don't do it" choices such as "Don't merge yet" / "Don't send". User `rules` can broaden internal choices but never red lines.
 - **Why one model call, not a persistent Claude chat**: handle questions from over ten Agents concurrently within 3 minutes; headless chat startup alone takes a minute or two and its tools create permission cards. Single-call input / output is easier to test and inspect in goldens. Insufficient context goes to the user (uncertainty handoff is a prompt rule).
@@ -623,20 +623,22 @@ With over ten Agents running, most mid-task questions concern internal choices t
 - **Manager restart while deciding** (#2587): `delegating` and the background decision live in the manager's memory, and a restored card comes back with neither (`restoreInteractions` does not know whether it rang). So `delegate` records `delegate_start` (the card id) in `session_work_events`, and `delegateNow` records `delegate_end` once it has decided: after the assistant's answer, and before the user is told on a hand-over, so a restart right after does not push twice. No migration. As the next manager starts, `resumeDelegations` takes the restored cards whose latest mark is `delegate_start` (within 24 hours) and that do not find a supervisor route again (`restoreRoute`, "Asks go to the supervisor first" in `docs/assistant/unified-entry.md`); a hook that claims its card before the hub's handshake gets the same, from `waitInteraction`. within `timeout_seconds` of that start the assistant decides again for the time left (the card is `delegating` in the hub's first full list); past it, or when delegation is now off or the question repeats, the card goes to the user through the usual push / bot / channel path (`escalate`), recording `delegate_failed` with reason `restart` when it was the time. Restored cards without an open start were told before the restart and are not told again. Only resumable hook cards (Claude Code) are restored this way; a Codex card a node lists again after a restart goes through `announce` again (`codexAnnounced` starts empty), so it is delegated anew.
 - **Client UI**: web has "Assistant is looking", the `delegate` context and "Change answer", plus the delegated answers in **Session info** (#544, `docs/web/web.md` "Pages"); iOS / Mac have the same (`docs/apple/ios.md`, "Information architecture"). Android has the same pending-card looking/context presentation (#544, `docs/android/android.md` "Session controls, session origin and capabilities") and already has Change Answer.
 
-### Optional prose-question reminder (#21623)
+### Cards come only from structured asks (#22121)
 
-Who this serves: everyday Assistant users, whose ordinary conversations should not create inferred obligations.
-After an Assistant turn settles, a narrow rule recognizes direct offers in English, Simplified Chinese and Japanese.
-It excludes quoted text, code, rhetorical forms, Markdown headings starting with `#`, and whole-line bold headings.
-Successful `ask_user` or `task_review needs_user` results suppress the reminder.
+Who this serves: everyday Assistant users and anyone running Agents, whose ordinary replies should never turn into
+an obligation the app invents. A card that asks the user (Needs you, a pending question, its push) comes only from a
+structured ask: the assistant's `ask_user` or `task_review needs_user`, an Agent's own question (AskUserQuestion, a
+Codex question, a terminal dialog), a permission or approval request, or a rule the manager applies to a stop it can
+name (a model error, a usage limit, a closeout; [agent-work.md](agent-work.md) "User decisions: cards"). No reply's
+prose is read into a card, a pending entry, a push or a next-context nudge, whatever it says: a question mark, "do
+you want…", or a statement that quotes a question.
 
-Only the assistant's next live context receives guidance: read the new reply first, and use `ask_user` or
-`task_review needs_user` if a decision is still needed. Turn completion remains allowed. No inferred interaction,
-Needs you entry, pending work or push is created. A later settled answer replaces or clears this transient guidance;
-a manager restart discards it. Read failures leave the turn unchanged.
-
-On upgrade, legacy `conversation_reply` work records are retired before either hub-card or database restoration.
-Their pending cards and work states no longer appear in snapshots. Explicit structured decisions are unaffected.
+Two older paths did, and are gone: the Assistant's `conversation_reply` fallback (#21098, which raised "Waiting for
+your reply in the conversation" from phrases such as "要不要", then a next-context reminder after #21630), and the
+triage model's `questions` copied off an Agent's plain-text reply. On upgrade, work records either one left
+(`by: conversation_reply`, or `by: model` with a card or questions) are retired before hub-card or database
+restoration (`retiredInferredCard`): their cards end as cancelled and are not restored, and a model's wait on the
+user is cleared. Explicit structured asks are unaffected.
 
 ## Asking without holding the turn (#4928)
 
@@ -2963,13 +2965,14 @@ machine and session exactly; ordinary Agent start parameters are untouched.
 
 What a task Agent starts with beyond what its caller named can come from an optional start-defaults policy
 (`internal/assistant/start_defaults.go`): rules matched by the kind of work, each saying which Agent presets to try,
-which thinking effort, whether ultracode is on, whether a goal is set from the task's acceptance criteria, and whether
+which thinking effort, whether ultracode is on, which Antigravity execution mode (`agy_mode`) to apply, whether a goal
+is set from the task's acceptance criteria, and whether
 the prompt asks the Agent to plan first. With no policy stored, one past its expiry, or no rule that fits a task, the
 task starts exactly as it would without the feature, except for one built-in default: a new Codex task Agent whose task
 has acceptance criteria starts with them as its goal (below, "The goal"). A policy's values belong to the one start they
 were applied to: every try of a task starts again from what the task named itself, whichever rule fits it now, and for
 whatever a policy filled in (a preset's launcher, model, effort, tier and the permission mode its agent sets; the
-policy's effort or ultracode) the task's plan keeps the task's own value (its why names a preset the policy picked), so
+policy's effort, ultracode or `agy_mode`) the task's plan keeps the task's own value (its why names a preset or `agy_mode` the policy picked), so
 a remedy, a queued start, a retry from the card or a manager restart, which read the task back from its plan, never take
 an expired policy's values for the task's own, and the card does not show them as asked for. A rule that fits but fills
 nothing in leaves the start and what the plan keeps exactly as without the feature. The Agent's session shows what it
@@ -2988,8 +2991,10 @@ without doing any of it: the rule that fits (an omitted `task.role` is `worker`)
 candidates and the passed-over reasons (each with the agent its own launcher runs), the extras, and which of them the
 caller's own values win where the rule actually offers them. The illustrative start uses the same read-only
 resolve → machine fit → speed validation as a real plan edit, including explicit-hidden launcher metadata and machine
-fallback, never a free-form agent input; goal, effort and ultracode follow the fitted agent: effort and ultracode only
-for Claude Code, the goal through `startGoalSource` (so a rule's goal with no criteria sets nothing, and a new Codex
+fallback, never a free-form agent input; goal, effort, ultracode and `agy_mode` follow the fitted agent: effort and
+ultracode only for Claude Code, `agy_mode` only for Antigravity (`agy`, reporting `agy_mode_ignored_reason` when blocked
+by engine isolation or a safety guardrail), the goal through `startGoalSource` (so a rule's goal with no criteria sets
+nothing, and a new Codex
 start takes the default goal exactly when no rule names one and `defaultGoalRefusedOn` does not exclude that launcher).
 `caller.effort` is checked against the fitted agent's vocabulary, so Codex's `minimal` and `ultra` remain valid; a
 launcher whose agent the hub cannot tell (no live list, nothing last seen) is not assumed to be Claude Code and takes
@@ -3018,9 +3023,20 @@ a real start and writes nothing — a draft policy in the body is only validated
   first preset whose launcher the computer has and that is not at its usage limit (weights share starts inside that
   group, rolled from `crypto/rand`; an omitted priority is 0, so a list without priorities behaves exactly as the old
   ordered list did, and a group that cannot run falls through to the next); a preset passed over is named in the
-  task's why. Then the effort, ultracode on Claude Code only, and the goal on Claude Code and Codex. A caller's own
-  effort, ultracode choice, tier, model or launcher is never replaced, and an effort the caller's tier gives wins over
-  the policy's.
+  task's why. Then the effort, ultracode on Claude Code only, `agy_mode` on Antigravity (`agy`) only, and the goal on
+  Claude Code and Codex. A caller's own
+  effort, ultracode choice, `agy_mode` choice (including explicit `""` to opt out), tier, model or launcher is never
+  replaced, and an effort the caller's tier gives wins over the policy's.
+- **Antigravity execution mode (`agy_mode`)**: `""`, `boost`, `goal`, or `teamwork`, available both in `start_defaults`
+  rules (`then.agy_mode`) and per task on `task_plan` / Plan card edits / `agent_start`. Effective only when the
+  resolved agent is `agy`: the first prompt receives `/boost `, `/goal `, or `/teamwork ` at byte 0 while preserving
+  multiline content, indentation, and code blocks intact; non-`agy` starts, empty prompts, and prompts already starting
+  with a slash command receive no prefix (`agentprompt.ApplyAgyMode`). Safety guardrails are fail-closed:
+  `origin:inbox` and guest conversations never allow `agy_mode` (neither via `start_defaults` nor via explicit task
+  parameters), and `start_defaults` rules never auto-enable `teamwork` on read-only tasks (`readonly: true`,
+  `permission: "plan"`, `work_mode: "research"`) or lightweight tasks (`workload: "light"`). Explicit caller choices on
+  non-inbox, non-guest tasks still override `start_defaults`, and `boost` / `goal` remain eligible for read-only
+  research tasks outside `origin:inbox` and guest sessions.
 - **The goal** is the task's `done_when` as one checkable sentence (`prompts/assistant/task_goal.md`), set by the node
   after the first message is in the transcript, as Claude Code's `/goal` or Codex's own `/goal`
   ([agent-goal.md](../integrations/agent-goal.md), "A goal set at the start"). When Codex's `/goal` cannot be set
@@ -3288,7 +3304,7 @@ Settled turns schedule one idempotent pass per logical conversation, with one tr
 
 The three states are `needs_action`, `handed_off` and `resolved`. A resolution is required for the last. Handoff requires an existing valid to-do or live destination-transcript evidence for the original `conversation_send`; queued, Later, deferred and in-doubt sends are not handed off. The read reuses the canonical to-do projection. Owner writes are synchronous and authoritative: `user_override` and `deleted_at` are checked in the merge and again in PostgreSQL, inside the same expected-version transaction as the board and topic changes. A late model write cannot replace a correction or revive a tombstone.
 
-The four routes and the one-second-coalesced `conversation_topics` invalidation are in `docs/protocol/protocol.md`. Older managers and unready stores are explicitly unavailable, not empty. Source links are projected only after exact public-item validation. Phase 1 adds no turn-context injection and no prompt-size baseline increase.
+The four routes and the one-second-coalesced `conversation_topics` invalidation are in `docs/protocol/protocol.md`. Older managers and unready stores are explicitly unavailable, not empty. Source links are projected only after exact public-item validation. For conversation-list discovery (#18847 Phase 2, #22180), `GET /api/v1/assistant` attaches an optional `topic_summary` (`needs_action`, `handed_off`, `resolved`, `total`, `freshness`, `version`) in one batched database read only when a durable board exists for the non-deleted logical conversation in that machine and space; conversations without a board, extension-role reads, and unavailable stores omit `topic_summary` rather than fabricating zero counts. `GET /api/v1/assistant?topics=needs_action` filters to conversations with `needs_action > 0` and fails closed with 503 when topic summaries are unavailable. Turn-context prompt injection remains absent.
 
 ## Durable assistant history (#11936, phase 1)
 
@@ -3351,7 +3367,11 @@ that overlaps deletion discards its response before returning it.
 ## Logical assistant conversations
 
 A conversation keeps its public machine/session identity, task origins and supervision role while its execution
-moves between engines. The manager stores physical segments, source generations and frozen physical line ranges in
+moves between engines or computers. When the active segment runs on a different physical computer than the logical
+`machine_id`, the session projection sets the optional sparse field `execution_machine_id` to that active segment's
+computer while leaving `machine_id` and `session_id` unchanged for routing, URLs, A2A and permissions (omitted when
+running on `machine_id`). Clients display `execution_machine_id || machine_id` as the active computer in conversation
+lists, chat headers, session info and the model/computer switcher. The manager stores physical segments, source generations and frozen physical line ranges in
 Postgres. Integer transcript cursors compose those ranges; only later segments namespace item IDs. Reads, full/image
 references, live events, subscriptions, reconnect backlog, inventory and the derived search index use that same
 logical projection. Retired tails remain physical history and never shift later offsets.
@@ -3420,7 +3440,9 @@ A switch that has not activated its target (`preparing`, `prepared`, or a prepar
 after the operation started (`logicalSwitchPrepareLimit`, counted from its creation, so retries and restarts do not
 extend it) the sweep rejects it through the ordinary `rejected` outcome, and writes one notice into the main
 conversation (and into the switched conversation when that is another one) saying the switch was rolled back and the
-conversation takes messages again (`logicalSwitchExpiredNotice`). Thirty minutes, the earlier limit, let a stuck switch
+conversation takes messages again (`logicalSwitchExpiredNotice`). Non-timeout deterministic rejections — preparation
+refused/unavailable (`ResolveConversationPreparation` with `"rejected"`) and terminal first-turn delivery rejections —
+write one equivalent idempotent notice per operation (`logicalSwitchRejectedNotice`) so failed switches never stay silent. Thirty minutes, the earlier limit, let a stuck switch
 keep a conversation unreachable with nobody told. The source stays active at the same epoch, a
 prepared target is abandoned and closed, the source's node is told it is not retired, and a batch item waiting on it
 becomes `refused` with a reason naming the phase and the last error. The cancel shares the conversation's row lock and
@@ -3428,7 +3450,10 @@ epoch fence with activation, so an activation that wins is left alone. Activated
 ambiguous input delivery are never timed out.
 
 The batch response distinguishes queued, switching, switched and refused items; one refusal does not cancel independent
-items. A forward request with `fresh_segment: true` explicitly selects the handoff path even when every execution
+items. Each report also carries read-only `settled` (`true` once no item is `ready`, `queued` or `switching`) and an
+optional `note`, and each non-preview item exposes read-only `phase` projected from the underlying switch operation
+(`preparing`, `prepared`, `active`, `accepted`, `rejected`, `in_doubt`, or `accepted`/`rejected` for synchronously
+settled items). A forward request with `fresh_segment: true` explicitly selects the handoff path even when every execution
 dimension is unchanged, including on `agy`. It prepares an empty new segment under the same public conversation. A fresh
 item requires strict idleness: active or starting work, a blocked turn, background work, queued input, running
 compaction or a pending interaction returns `refused` with `code: "busy"` instead of entering the ordinary busy queue.

@@ -151,6 +151,10 @@ func (s *Service) relayArrived(machine, to string, msg relayMsg) (bool, error) {
 				continue
 			}
 		}
+		if strings.Contains(it.Text, `"expand_event":{"id":"`+eventIDPrefix) &&
+			prompts.RelayMessageID(it.Text) == relayMsgID(to, msg) {
+			return true, nil // An event summary carries the original delivery identity.
+		}
 		if want == "" {
 			if id := prompts.RelayMessageID(it.Text); id != "" {
 				if id == onceID && it.ClientMsgID == "" {

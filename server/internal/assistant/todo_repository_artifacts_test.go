@@ -186,7 +186,7 @@ func TestTaskRepositoryArtifactsStayOnCurrentTask(t *testing.T) {
 			case "older turn":
 				work.TurnAt = todo.Agents[0].LinkedAt.Add(-time.Second)
 			case "retired":
-				work.Work.RetiredAt = &now
+				work.Work.RetiredAt = now
 			default:
 				s.todos.mu.Lock()
 				row := s.todos.todos[todo.ID]

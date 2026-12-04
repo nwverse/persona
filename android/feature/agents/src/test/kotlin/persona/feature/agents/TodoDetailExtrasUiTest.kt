@@ -175,6 +175,12 @@ class TodoDetailExtrasUiTest {
         // Tapping a ready thumbnail opens full-screen ImageViewer; closing returns to detail.
         rule.onNodeWithTag("todo-image-thumb-img-1").performClick()
         rule.waitForIdle()
+        // The full-screen viewer's pager indicator is composed after the image dialog opens; under the loaded
+        // lint0 module run (1100+ Robolectric tests in one JVM, ~25 min) the first frame can be starved well past
+        // the isolated-run budget, so use the repository's heavy-module wait bound (issue #22164 follow-up to #22171).
+        rule.waitUntil(20_000) {
+            runCatching { rule.onNodeWithText("1 / 2").assertIsDisplayed() }.isSuccess
+        }
         rule.onNodeWithText("1 / 2").assertIsDisplayed()
         rule.onNodeWithContentDescription("Close").performClick()
         rule.waitForIdle()
@@ -297,6 +303,11 @@ class TodoDetailExtrasUiTest {
         rule.onAllNodes(hasSetTextAction() and hasAnyAncestor(isDialog())).onFirst().performTextInput("Design review")
         rule.onNodeWithTag("new-todo-create").performClick()
         rule.waitForIdle()
+        // The submit runs in a coroutine through the fake source; on a loaded lint0 JVM
+        // (1100+ Robolectric tests, 35+ min) waitForIdle can return before the source's
+        // suspend createTodoWithImages increments the counter. Bound the effect instead of
+        // asserting the bare count immediately (r91/r94 full chains failed at this line).
+        rule.waitUntil(20_000) { submittedCount == 1 }
         assertEquals(1, submittedCount)
         assertTrue(!dismissed)
         rule.onNodeWithTag("new-todo-image-error").assertIsDisplayed()
@@ -305,6 +316,7 @@ class TodoDetailExtrasUiTest {
         failSubmit = false
         rule.onNodeWithTag("new-todo-create").performClick()
         rule.waitForIdle()
+        rule.waitUntil(20_000) { submittedCount == 2 }
         assertEquals(2, submittedCount)
         assertTrue(dismissed)
     }

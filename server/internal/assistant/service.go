@@ -101,10 +101,8 @@ type Options struct {
 
 // Service is the assistant. It implements Handler.
 type Service struct {
-	// conversationReplies holds optional prose-question guidance, never persisted work.
-	conversationReplies sync.Map // [2]string -> time.Time
-
 	parkWatchSweep        sync.Mutex
+	parkWatchAsking       sync.Mutex // one watch approval card per computer and command (approveParkWatch)
 	criterionObservations criterionObservationBook
 
 	toolVisibility   toolVisibilityBook
@@ -272,6 +270,7 @@ type Service struct {
 	// backlogHintNow is the clock wait-state backlog hint dedup reads (orchestration_policy.go; nil: time.Now, tests set it).
 	backlogHintNow func() time.Time
 	backlogHints   backlogHintBook
+	autopull       autopullBook // orchestration_autopull.go: opt-in model_led idle direction autopull
 	// driftCheckNow is the clock stage drift checks read (supervise_drift.go; nil: time.Now, tests set it).
 	driftCheckNow    func() time.Time
 	driftCheckModel  driftChatModel // nil: resolves direct-API inbox.triage via purpose circuit; tests can override.
@@ -343,6 +342,7 @@ type Service struct {
 	origins          originBook             // origins.go
 	guests           guestBook              // guest.go
 	relays           relayBook              // conversations.go
+	eventLaunches    sync.Map               // event ID to systemEventLaunchWait
 	chatReplies      chatReplyBook          // chat_reply.go: what conversations that wrote as the user were told of the chats
 	wakeOns          wakeOnBook             // schedule_wake_on.go: the chats follow-ups wait on for a reply
 	undelivered      undeliveredBook        // undelivered.go: the owner's messages that could not go in
@@ -374,6 +374,7 @@ type Service struct {
 	outcomeLines         outcomeLines   // todo_outcome.go
 	workerOutcomes       workerOutcomes // worker_memory.go
 	conversationWrites   sync.RWMutex
+	interactiveTurnWake  chan struct{}
 	conversationsOut     conversationInflight // conversation_inflight.go
 
 	modelPicks modelPickBook // model_pick.go
@@ -652,6 +653,7 @@ func New(o Options) *Service {
 	s.skillImportRoutes()
 	s.readinessRoutes()
 	s.availabilityRoutes()
+	s.interactiveTurnWake = make(chan struct{}, 2)
 	s.startRoutes()
 	s.skillRoutes()
 	s.workoutRoutes()
@@ -935,7 +937,7 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 	if p, ok := params.(map[string]any); ok && method == DeviceAssistantSend {
 		// What conversation_send with wake: false kept for this conversation goes in with this message (relay_later.go).
 		var err error
-		laterTaken, err = s.withRelayLater(ctx, p)
+		laterTaken, err = s.withRelayLater(ctx, device, p)
 		if err != nil {
 			return beforeNodeWrite(method, err)
 		}
@@ -1141,6 +1143,12 @@ func (s *Service) session(ctx context.Context, machine, id string) (proto.Sessio
 
 // devices are the user's machines.
 func (s *Service) devices(ctx context.Context) []Device {
+	if memo := taskViewMemoFrom(ctx); memo != nil {
+		memo.deviceOnce.Do(func() {
+			memo.devices, _, _ = s.devicesAndPhone(ctx)
+		})
+		return memo.devices
+	}
 	devices, _, _ := s.devicesAndPhone(ctx)
 	return devices
 }
@@ -1453,13 +1461,8 @@ func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clie
 	s.progressMade(r.MachineID, r.SessionID, time.Now()) // told something: a new stretch (supervise_progress.go)
 	// A meeting's turn under way is the user's from here on (meeting_turns.go).
 	s.meetingTurnUserSpoke(r.MachineID, r.SessionID)
+	s.clearAutopullQuietTurn(r.MachineID, r.SessionID)
 	s.releasePushes(ctx, r.SessionID) // the user speaks: its turns are pushed as ever (supervise_digest.go)
-	// A native user turn resets formal-ask deduplication, while preserving the
-	// optional prose reminder for this turn's live context.
-	s.work.mu.Lock()
-	delete(s.work.formalAsk, [2]string{r.MachineID, r.SessionID})
-	delete(s.work.formalAsk, [2]string{"", r.SessionID})
-	s.work.mu.Unlock()
 	s.withdrawAskUser(r.SessionID)    // a question it waits on is taken back: the user's words are not left behind its turn
 	s.askLaterSpoke(ctx, r.SessionID) // one asked without waiting stays up; that they wrote is kept (ask_later.go)
 	s.unarchiveOnSend(r.MachineID, r.SessionID)
@@ -1532,7 +1535,6 @@ func (s *Service) turnEnded(ctx context.Context, r SessionRef, meeting bool) {
 	if !meeting {
 		// An assistant turn that failed is logged; a conversation conversation_new opened tells its parent (spawned.go).
 		s.afterSettle(context.WithoutCancel(ctx), s.assistantTurnSettled, r.MachineID, r.SessionID)
-		s.afterSettle(context.WithoutCancel(ctx), s.conversationReplySettled, r.MachineID, r.SessionID)
 		s.afterSettle(context.WithoutCancel(ctx), s.conversationTopicsTurnSettled, r.MachineID, r.SessionID)
 		s.turnSettledHooks(context.WithoutCancel(ctx), r) // the modules' (the Inbox's Agents; seam_slots.go)
 		// What the turn said is tagged with its information categories (info_tag.go).

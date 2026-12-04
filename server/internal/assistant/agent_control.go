@@ -1229,7 +1229,8 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		return "", err
 	}
 	a.PR = strings.TrimSpace(a.PR)
-	text := clip(strings.TrimSpace(a.Text), 2000)
+	fullReport := strings.TrimSpace(a.Text)
+	text := clip(fullReport, 2000)
 	if text == "" {
 		return "", fmt.Errorf("text is empty")
 	}
@@ -1298,7 +1299,8 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 			return "", err
 		}
 		if version > 0 {
-			text = fmt.Sprintf("Investigation findings version %d; review the list on the to-do before parking or closing.\n%s", version, clip(text, 1850))
+			fullReport = fmt.Sprintf("Investigation findings version %d; review the list on the to-do before parking or closing.\n%s", version, fullReport)
+			text = clip(fullReport, 2000)
 		}
 	}
 	if err := s.recordCriterionReports(ctx, t, machine, session, reports, now.UTC()); err != nil {
@@ -1310,6 +1312,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	supervisorWait := waitsForSupervisor(t, a.Wait)
 	if supervisorWait {
 		if text != a.Wait.Reason {
+			fullReport = a.Wait.Reason + "\n" + fullReport
 			text = clip(a.Wait.Reason+"\n"+text, 2000)
 		}
 		a.Kind, phase, a.Wait = upReportBlocked, assistantwire.TaskPhaseWorking, nil
@@ -1348,9 +1351,9 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	}
 	// No observable wait or deadline: the supervisor is asked to own it. The ask goes to the supervisor only; the
 	// Progress row, the feed and the report line keep the Agent's own words.
-	signalText := text
+	signalText := fullReport
 	if a.Wait == nil && !supervisorWait && (a.Kind == upReportBlocked || a.Kind == upReportDone && reportedWaitIntent(text)) {
-		signalText = prompts.RenderAgentWaitUnscheduled(prompts.AgentWaitUnscheduled{Lang: string(s.botLang(ctx)), Text: clip(text, 1700)})
+		signalText = prompts.RenderAgentWaitUnscheduled(prompts.AgentWaitUnscheduled{Lang: string(s.botLang(ctx)), Text: fullReport})
 	}
 
 	receipt := ""
@@ -1590,7 +1593,7 @@ func (s *Service) deliverReportingReport(ctx context.Context, t Todo, g supervis
 		return true
 	}
 	msg := relayMsg{From: t.ID, FromTitle: i18n.T(s.lang(ctx), "assistant-conversations.supervision_source"), Tool: noticeTool, At: g.At.UTC(),
-		Text: s.renderQueuedDigest(ctx, t.Origin, []prompts.SuperviseEntry{entry})}
+		Title: t.Title, ReportKind: g.Report, Text: s.renderQueuedDigest(ctx, t.Origin, []prompts.SuperviseEntry{entry})}
 	if g.DeliveryAssociationPR != "" {
 		msg.Signals = encodeDigestSignals([]superviseSignal{g})
 	}

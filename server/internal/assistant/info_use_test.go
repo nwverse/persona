@@ -101,6 +101,61 @@ func TestExitUse(t *testing.T) {
 	}
 }
 
+// In the main space when info.tag uses a CLI launcher (route=cli), exitUse skips the 3-second
+// synchronous model.run call and returns the same fallback as on timeout, while non-main tracks
+// and direct-API routes keep synchronous exit tagging.
+func TestExitUseSkipsCLIInMainSpace(t *testing.T) {
+	ctx := context.Background()
+	st := &infoCategoryMemStore{trackRegistryStore: &trackRegistryStore{memStore: &memStore{}, rows: []db.Track{
+		{Slug: "qa-plain", Kind: trackKindSpace, Template: trackTemplateSpace},
+	}}}
+	f := newFakeHub().withMachine()
+	f.ownModels = true
+	s := newServiceOn(t, f, st)
+	s.noInfoTag = false
+	setSettings(t, s, func(v *Settings) { v.MachineID = "server" })
+	s.noteConversationSpaces(ctx, []db.ConversationSpace{
+		{MachineID: "server", SessionID: "qa-main", Space: ""},
+		{MachineID: "server", SessionID: "qa-plain-1", Space: "qa-plain"},
+	})
+	devs := &runDevs{text: `{"categories":["finance"]}`}
+	s.devs = devs
+
+	if err := s.saveModelRecord(ctx, "inbox.triage", 0, ModelBinding{Provider: "launcher.claude", Model: "m-cli"}); err != nil {
+		t.Fatal(err)
+	}
+	if !s.infoTagConfigured(ctx) {
+		t.Fatal("info.tag must be configured on launcher.claude")
+	}
+	if err := s.tagConversation(ctx, "qa-main", []string{categoryFinance}, infoTaggedByModel, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Main-space conversation on CLI route: skips model.run and returns general default.
+	if got := s.exitPolicy(ctx, "qa: passport or invoice", "qa-main", ""); got != (TrackPolicy{}) {
+		t.Fatalf("main space on CLI = %+v, want all off (general)", got)
+	}
+	if len(devs.saw) != 0 {
+		t.Fatalf("main space on CLI made %d model.run calls, want 0", len(devs.saw))
+	}
+
+	// Main space without conversation id on CLI route: skips model.run and stays strict (matches timeout).
+	if got := s.exitPolicy(ctx, "qa: unplaced text", "", ""); got != strictPolicy {
+		t.Fatalf("main space without sid on CLI = %+v, want strict", got)
+	}
+	if len(devs.saw) != 0 {
+		t.Fatalf("main space without sid on CLI made %d model.run calls, want 0", len(devs.saw))
+	}
+
+	// Non-main track on CLI route still invokes synchronous exit tagging.
+	if got := s.exitPolicy(ctx, "qa: track text", "qa-plain-1", "qa-plain"); got != strictPolicy {
+		t.Fatalf("non-main track on CLI = %+v, want strict", got)
+	}
+	if len(devs.saw) != 1 {
+		t.Fatalf("non-main track on CLI made %d model.run calls, want 1", len(devs.saw))
+	}
+}
+
 // A conversation as a whole (scenes 6 and 2) carries its accumulated categories: its track's floor and its tags; while
 // a turn of it waits to be tagged they are not known.
 func TestConversationUse(t *testing.T) {

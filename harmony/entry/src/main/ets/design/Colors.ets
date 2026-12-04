@@ -156,6 +156,14 @@ class NativeColors {
   readonly exportCardDarkSelection: ResourceColor = $r('app.color.export_card_dark_selection');
   readonly exportCardDarkPositive: ResourceColor = $r('app.color.export_card_dark_positive');
   readonly exportCardDarkPositiveWash: ResourceColor = $r('app.color.export_card_dark_positive_wash');
+  readonly exportCardLightDanger: ResourceColor = $r('app.color.export_card_light_danger');
+  readonly exportCardLightCodeKeyword: ResourceColor = $r('app.color.export_card_light_code_keyword');
+  readonly exportCardLightCodeString: ResourceColor = $r('app.color.export_card_light_code_string');
+  readonly exportCardLightCodeLiteral: ResourceColor = $r('app.color.export_card_light_code_literal');
+  readonly exportCardDarkDanger: ResourceColor = $r('app.color.export_card_dark_danger');
+  readonly exportCardDarkCodeKeyword: ResourceColor = $r('app.color.export_card_dark_code_keyword');
+  readonly exportCardDarkCodeString: ResourceColor = $r('app.color.export_card_dark_code_string');
+  readonly exportCardDarkCodeLiteral: ResourceColor = $r('app.color.export_card_dark_code_literal');
   readonly messageSurfaceOwn: ResourceColor = $r('app.color.persona_message_surface_own');
   readonly beautifulRoundInk: ResourceColor = $r('app.color.persona_beautiful_round_ink');
   readonly composerRoundInk: ResourceColor = $r('app.color.persona_composer_round_ink');

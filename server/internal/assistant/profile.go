@@ -126,6 +126,11 @@ type Settings struct {
 	// escalating to needs_user (and the model_led rework ROI reminder threshold).
 	// Nil / <= 0 defaults to maxReworkRounds (2). Always bounded by [1, maxTotalReworkRounds].
 	MaxReworkRounds *int `json:"max_rework_rounds,omitempty"`
+	// AutopullIdleDirections is opt-in (nil/false by default): only when
+	// orchestration_policy == "model_led" and this flag is true, Persona periodically
+	// scans active directions with open capacity and quietly wakes idle direction
+	// leaders that have unattended-eligible ready to-dos.
+	AutopullIdleDirections *bool `json:"autopull_idle_directions,omitempty"`
 	// RecordingDays is the old single retention of recordings (#3235): read as RecordingAudioDays while that is unset,
 	// and a write of it sets RecordingAudioDays (#16412).
 	RecordingDays *int `json:"recording_days,omitempty"`
@@ -1143,6 +1148,7 @@ type assistantView struct {
 	ReadonlyMode            string `json:"readonly_mode"`
 	OrchestrationPolicy     string `json:"orchestration_policy"`
 	MaxReworkRounds         int    `json:"max_rework_rounds"`
+	AutopullIdleDirections  bool   `json:"autopull_idle_directions"`
 	// RecordingDays, DeliveryGate and DoneNeedsDelivery are in effect, like MainTasksQuiet. RecordingDays is the old
 	// name of RecordingAudioDays, for clients from before #16412 (0: forever).
 	RecordingDays      int    `json:"recording_days"`
@@ -1239,6 +1245,11 @@ func (s *Service) view(ctx context.Context, withArchived bool, space ...string) 
 }
 
 func (s *Service) viewWithSettings(ctx context.Context, v Settings, withArchived bool, space ...string) assistantView {
+	out, _, _ := s.viewWithSettingsAndTopics(ctx, v, withArchived, true, space...)
+	return out
+}
+
+func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, withArchived, includeTopicSummaries bool, space ...string) (assistantView, bool, error) {
 	v.Leaders = s.listedDirectionLeaders(ctx, v.Leaders)
 	sp := ""
 	if len(space) > 0 {
@@ -1277,6 +1288,7 @@ func (s *Service) viewWithSettings(ctx context.Context, v Settings, withArchived
 		ReadonlyMode:                 readonlyModeOf(v),
 		OrchestrationPolicy:          orchestrationPolicyOf(v),
 		MaxReworkRounds:              maxReworkRoundsOf(v),
+		AutopullIdleDirections:       autopullIdleDirectionsOf(v),
 		MainBackgroundFolded:         quietOn(v.MainBackgroundFolded),
 		FoldRoutineRelayReplies:      v.foldRoutineRelayReplies(),
 		WorkGuide:                    v.workGuideOn(),
@@ -1344,7 +1356,17 @@ func (s *Service) viewWithSettings(ctx context.Context, v Settings, withArchived
 	if sp == "" && s.hasExtraViewMachines(ctx, v) {
 		out.Conversations = s.appendExtraViewConversations(ctx, v, withArchived, out.Conversations)
 	}
-	return out
+	var (
+		topicsAvailable bool
+		topicsErr       error
+	)
+	if includeTopicSummaries {
+		topicsAvailable, topicsErr = s.attachConversationTopicSummaries(ctx, v.MachineID, sp, out.Conversations)
+		if topicsErr != nil {
+			s.logf("conversation topics: list summary projection failed: %v", topicsErr)
+		}
+	}
+	return out, topicsAvailable, topicsErr
 }
 
 func (s *Service) viewMachineConversations(ctx context.Context, d Device) []proto.Session {
@@ -1422,11 +1444,30 @@ func (s *Service) profileRoutes() {
 			apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
 			return
 		}
-		out := s.viewWithSettings(r.Context(), s.effective(r.Context(), cfg), archived == "1" || archived == "true", space)
+		isExt := r.Header.Get(RoleHeader) == roleExtension
+		topicsFilter := strings.TrimSpace(r.URL.Query().Get("topics"))
+		if topicsFilter != "" {
+			if isExt {
+				apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-model_pick.err_role"))
+				return
+			}
+			if topicsFilter != conversationTopicsFilterNeedsAction {
+				writeConversationTopicError(w, errors.New("invalid conversation topics filter"))
+				return
+			}
+		}
+		out, topicsAvailable, topicsErr := s.viewWithSettingsAndTopics(r.Context(), s.effective(r.Context(), cfg), archived == "1" || archived == "true", !isExt, space)
+		if topicsFilter != "" {
+			if !topicsAvailable || topicsErr != nil {
+				writeConversationTopicError(w, errConversationTopicsUnavailable)
+				return
+			}
+			out.Conversations = filterConversationsByTopics(out.Conversations, topicsFilter)
+		}
 		if tag := strings.TrimSpace(r.URL.Query().Get("tag")); tag != "" {
 			out.Conversations = slices.DeleteFunc(out.Conversations, func(c proto.Session) bool { return !hasTag(c, tag) })
 		}
-		if r.Header.Get(RoleHeader) == roleExtension {
+		if isExt {
 			out.StartDefaults = nil // read with its own scope (GET /api/v1/assistant/start-defaults), not assistant.ask
 			out.Conversations = s.extensionViewConversations(r.Context(), out.Conversations)
 		}

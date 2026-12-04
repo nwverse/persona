@@ -548,6 +548,25 @@ describe("the columns after a switch (live defects)", () => {
     expect(auto.textContent).toContain("Codex · 原生登录 · GPT 5.5 · Medium");
   });
 
+  it("previews the recommended route and submits its exact model and effort from the retained alias row", async () => {
+    const model = "claude-opus-5-5";
+    const native = { ...claude, unavailable: undefined, isDefault: true, models: [{ id: "opus", resolved: model, name: "Opus 5.5", efforts: ["low", "high"] }] };
+    const managed = { id: "relay", name: "Relay Claude", engine: "claude", models: [{ id: model, name: "Opus 5.5", efforts: ["low", "high"] }] };
+    const spec = { runtime: "claude", channel: "relay", model, effort: "high" };
+    const onPick = vi.fn(async () => true);
+    act(() => root.render(
+      <ModelPanel anchor={anchor} onClose={() => {}} providers={[native, managed]} state={{ current: null, recommended: [] }}
+        scope="assistant" onPick={onPick} initialView="models" routeChannelLabel={() => "Team Gateway"}
+        recommended={[{ model, effort: "high", spec, verdict: { spec, level: "allowed", recommended: true } }]} />,
+    ));
+    await flush();
+    expect(document.body.querySelector("[data-panel-auto-route]")?.textContent).toContain("Claude Code · Team Gateway · Opus 5.5 · High");
+    expect(rows()[0].dataset.panelRow).toBe("model:claude\nopus");
+    act(() => rows()[0].click());
+    await flush();
+    expect(onPick).toHaveBeenCalledWith({ provider: "claude", ...spec });
+  });
+
   it("renders compatibility bridge badges for bridged_stable and bridged_experimental models and localizes CLI copy", async () => {
     const bridgedProviders: PanelProvider[] = [
       {
