@@ -221,8 +221,22 @@ function NotificationRow({
 
           <h2 className="mt-1 break-words text-meta font-medium text-ink">{title}</h2>
           {summary && <p className="mt-0.5 line-clamp-3 break-words text-label text-ink-2">{summary}</p>}
-          {outcome && <p data-notification-outcome className="mt-1 text-submeta font-medium text-green">{outcome}</p>}
-          {answeredVia && <p data-notification-answered-via className="mt-0.5 text-submeta text-ink-2">{answeredVia}</p>}
+          {outcome && (
+            // The outcome and where it was answered share a line; a decline is not a success, so it is not green.
+            <p data-notification-outcome className="mt-1 text-submeta">
+              <span className={`font-medium ${item.outcomeKind === "declined" ? "text-ink-2" : "text-green"}`}>{outcome}</span>
+              {answeredVia && (
+                <>
+                  <span className="text-ink-2" aria-hidden="true">
+                    {" · "}
+                  </span>
+                  <span data-notification-answered-via className="text-ink-2">
+                    {answeredVia}
+                  </span>
+                </>
+              )}
+            </p>
+          )}
         </div>
       </div>
 
