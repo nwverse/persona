@@ -859,7 +859,7 @@ func (s *Service) addTodoRowLocked(row db.TodoRow) Todo {
 	t.setPlan(row)
 	s.todos.todos[id] = t
 	s.todos.indexTodoLocked(t, true)
-	return formatTodo(copyTodoLocked(t))
+	return formatOwnedTodo(copyTodoLocked(t))
 }
 
 func copyTodoLocked(t *Todo) Todo {
@@ -933,6 +933,15 @@ func copyTodoLocked(t *Todo) Todo {
 // formatTodo is a todo as the apps get it: no dismissed agents, the active ones first (newest link first), then those
 // that worked for it (latest released first).
 func formatTodo(t Todo) Todo {
+	return formatTodoWithSupervision(t, t.Supervision.clone())
+}
+
+// formatOwnedTodo formats a snapshot from copyTodoLocked, taking ownership of its supervision ledger.
+func formatOwnedTodo(t Todo) Todo {
+	return formatTodoWithSupervision(t, t.Supervision)
+}
+
+func formatTodoWithSupervision(t Todo, supervision *Supervision) Todo {
 	out := t
 	out.Delivery = currentDelivery(t)
 	out.StageDone = stageDone(t) // before the wire's done_by hides a cancellation
@@ -989,14 +998,10 @@ func formatTodo(t Todo) Todo {
 	})
 	out.Agents = append(out.Agents, curr...)
 	out.Agents = append(out.Agents, past...)
-	if out.Supervision != nil && isCodexRouteProgress(out.Supervision.Progress) {
-		out.Supervision = out.Supervision.clone()
-	}
+	out.Supervision = supervision
 	if out.Supervision != nil && out.Supervision.State == reviewNeedsUser && triageReviewState(out) != reviewNeedsUser {
-		out.Supervision = out.Supervision.clone()
 		out.Supervision.State = "" // its old review stays in history; only a fresh review may ask the owner again
 	}
-	out.Supervision = out.Supervision.clone()
 	projectCriterionReviews(&out)
 	return out
 }
@@ -1060,7 +1065,7 @@ func (s *Service) todoView(ctx context.Context, id string) (json.RawMessage, err
 	if !ok {
 		return nil, db.ErrTodoNotFound
 	}
-	return json.Marshal(s.withBrief(formatTodo(t)))
+	return json.Marshal(s.withBrief(formatOwnedTodo(t)))
 }
 
 // taskOf is the task (a todo opened from an assistant conversation, still open) the agent mid/sid works for.
@@ -2080,7 +2085,7 @@ func (s *Service) setTodoRowLocked(id string, row db.TodoRow, guard func(*Todo) 
 			}
 		}
 	}
-	out := formatTodo(copyTodoLocked(t))
+	out := formatOwnedTodo(copyTodoLocked(t))
 	closing := threadClosing(becameDone, t.StartError, t.DoneReason)
 	if !reopened && !becameDone && closing == nil {
 		return out, doneKeys, nil, true

@@ -165,6 +165,33 @@ func TestAgentSessionArchiveActivityPermanentlyRestores(t *testing.T) {
 	}
 }
 
+func TestFleetReadsPersistArchiveActivityRestore(t *testing.T) {
+	for name, read := range map[string]func(*Service){
+		"publish": func(s *Service) { s.publishList("mac") },
+		"live":    func(s *Service) { s.fleetInputsForRound(map[string][]proto.Session{}, nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			ft, rows := archiveTestService(t)
+			if resp := archiveRequest(ft.s, "mac", "codex-session", roleFull, true); resp.Code != http.StatusOK {
+				t.Fatal(resp.Body)
+			}
+			read(ft.s)
+			if got := archiveRows(t, ft.s); len(got) != 1 {
+				t.Fatalf("quiet session did not stay archived: %v", got)
+			}
+			rows[1].Status = proto.StatusWorking
+			ft.d.setSessions("mac", rows)
+			read(ft.s)
+			restarted, _ := archiveTestService(t)
+			restarted.s.setStore(func() Store { return ft.st })
+			restarted.d.setSessions("mac", nil)
+			if got := archiveRows(t, restarted.s); len(got) != 0 {
+				t.Fatalf("activity restore was not persisted by %s: %v", name, got)
+			}
+		})
+	}
+}
+
 func TestAgentSessionArchiveValidation(t *testing.T) {
 	ft, _ := archiveTestService(t)
 	for _, role := range []string{"answer", "extension", "link"} {
