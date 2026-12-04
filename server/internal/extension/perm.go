@@ -711,6 +711,11 @@ func ExplainWith(l i18n.Lang, m *Manifest, config json.RawMessage) []PermissionL
 		}
 	}
 	out = append(out, mcpToolLines(l, m.MCPTools(), agentMCPTools, false)...)
+	if sections := m.PromptSections(); len(sections) > 0 {
+		out = append(out, PermissionLine{Key: "prompt_sections",
+			Title:  permissionText(l, "prompt_sections_title"),
+			Detail: permissionText(l, "prompt_sections_detail")})
+	}
 	if len(m.Secrets) > 0 {
 		names := make([]string, 0, len(m.Secrets))
 		for _, s := range m.Secrets {
