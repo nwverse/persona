@@ -846,39 +846,52 @@ export function parameterSetsToAnnexB(parameterSets: readonly Uint8Array[]): Uin
 }
 
 /** Converts length-prefixed AVCC/HVCC NAL units into Annex-B (`00 00 00 01` start codes). */
-export function avccSampleToAnnexB(sample: Uint8Array, nalLengthSize: number = 4): Uint8Array {
+export function avccSampleToAnnexB(
+  sample: Uint8Array,
+  nalLengthSize: number = 4,
+  forceAvcc: boolean = false
+): Uint8Array {
   if (sample.length === 0) return new Uint8Array(0);
   const lenSize = nalLengthSize === 2 ? 2 : 4;
-  // Pass through if already Annex-B.
-  if (sample.length >= 4 && sample[0] === 0 && sample[1] === 0 && ((sample[2] === 0 && sample[3] === 1) || sample[2] === 1)) {
-    return sample.slice();
-  }
+  // Validate strict AVCC length framing FIRST so 256..511 byte NALUs (`00 00 01 xx`)
+  // and 1-byte NALUs (`00 00 00 01`) are never misclassified as Annex-B.
   const slices: Uint8Array[] = [];
   let at = 0;
   let total = 0;
-  while (at + lenSize <= sample.length) {
+  let validAvcc = true;
+  while (at < sample.length) {
+    if (at + lenSize > sample.length) {
+      validAvcc = false;
+      break;
+    }
     const nalLen = lenSize === 2 ? readU16BE(sample, at) : readU32BE(sample, at);
     at += lenSize;
     if (nalLen <= 0 || at + nalLen > sample.length) {
-      return sample.slice();
+      validAvcc = false;
+      break;
     }
     const nal = sample.subarray(at, at + nalLen);
     slices.push(nal);
     total += 4 + nal.length;
     at += nalLen;
   }
-  if (slices.length === 0) return sample.slice();
-  const out = new Uint8Array(total);
-  let pos = 0;
-  for (const nal of slices) {
-    out[pos] = 0;
-    out[pos + 1] = 0;
-    out[pos + 2] = 0;
-    out[pos + 3] = 1;
-    out.set(nal, pos + 4);
-    pos += 4 + nal.length;
+  if (validAvcc && at === sample.length && slices.length > 0) {
+    const out = new Uint8Array(total);
+    let pos = 0;
+    for (const nal of slices) {
+      out[pos] = 0;
+      out[pos + 1] = 0;
+      out[pos + 2] = 0;
+      out[pos + 3] = 1;
+      out.set(nal, pos + 4);
+      pos += 4 + nal.length;
+    }
+    return out;
   }
-  return out;
+  if (forceAvcc) {
+    return new Uint8Array(0);
+  }
+  return sample.slice();
 }
 
 /** Prepends Annex-B parameter sets (VPS/SPS/PPS) ahead of an Annex-B converted sample. */
@@ -888,7 +901,7 @@ export function combineFormatAndSampleToAnnexB(
   nalLengthSize: number = 4
 ): Uint8Array {
   const prefix = parameterSetsToAnnexB(parameterSets);
-  const body = avccSampleToAnnexB(sample, nalLengthSize);
+  const body = avccSampleToAnnexB(sample, nalLengthSize, true);
   if (prefix.length === 0) return body;
   if (body.length === 0) return prefix;
   const out = new Uint8Array(prefix.length + body.length);

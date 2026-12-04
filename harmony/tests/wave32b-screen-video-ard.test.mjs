@@ -246,6 +246,7 @@ const { ResourceRow } = await import('../entry/src/main/ets/models/Wire.ets');
 const { DemoRepository } = await import('../entry/src/main/ets/models/DemoRepository.ets');
 const { setNativeScreenVideoBackendForTest } = await import('../entry/src/main/ets/platform/NativeScreenVideo.ets');
 const { NativeScreenVideoSurfaceDecoder, registerNativeScreenVideoDecoder } = await import('../entry/src/main/ets/platform/NativeScreenVideoAdapter.ets');
+const nativeContract = await import('../entry/src/main/ets/core/ScreenVideoNativeContract.ts');
 
 const unhex = (s) => Uint8Array.from(Buffer.from(s, 'hex'));
 const hex = (bytes) => Buffer.from(bytes).toString('hex');
@@ -1109,4 +1110,185 @@ test('NativeScreenVideoAdapter bridges Wave 32A OH_VideoDecoder cleanly with hos
     setNativeScreenVideoBackendForTest(undefined);
     proto.registerScreenVideoDecoderFactory(() => undefined);
   }
+});
+
+test('Regression: AVCC 256-511 byte and 1-byte NALUs convert cleanly without Annex-B misdetection', () => {
+  // 256-511 byte AVCC P-frame (`00 00 01 40` = 320 bytes length prefix)
+  const payload320 = new Uint8Array(320).fill(0xab);
+  payload320[0] = 0x41; // AVC non-IDR slice
+  const avcc320 = new Uint8Array(4 + 320);
+  avcc320[0] = 0x00; avcc320[1] = 0x00; avcc320[2] = 0x01; avcc320[3] = 0x40; // 320 BE
+  avcc320.set(payload320, 4);
+
+  const annexB320 = proto.avccSampleToAnnexB(avcc320, 4, true);
+  assert.equal(annexB320.length, 4 + 320);
+  assert.deepEqual([...annexB320.subarray(0, 5)], [0, 0, 0, 1, 0x41]);
+  assert.equal(annexB320[annexB320.length - 1], 0xab);
+
+  // 1-byte AVCC NALU (`00 00 00 01`) followed by 2-byte NALU (`00 00 00 02`)
+  const twoNalus = Uint8Array.from([0, 0, 0, 1, 0x09, 0, 0, 0, 2, 0x41, 0x9a]);
+  const annexBTwo = proto.avccSampleToAnnexB(twoNalus, 4, true);
+  assert.equal(hex(annexBTwo), '000000010900000001419a');
+
+  // NativeScreenVideoAdapter also converts 256-511 byte AVCC frame cleanly
+  const fed = [];
+  setNativeScreenVideoBackendForTest({
+    probeHardwareCodecs: () => ({ hevc: true, avc: true, hevcName: 'hevc', avcName: 'avc' }),
+    createDecoder: () => 88,
+    feedAccessUnit: (_h, data, ptsUs, flags) => { fed.push({ bytes: new Uint8Array(data), ptsUs, flags }); return true; },
+    flushDecoder: () => true,
+    destroyDecoder: () => true,
+    getDecoderStats: () => ({ active: true, codecName: 'avc', mime: 'video/avc', width: 1280, height: 720, queuedInputBuffers: 0, framesSubmitted: 1, framesRendered: 1, bytesSubmitted: 324, droppedFrames: 0, decodeErrors: 0, eosCount: 0, streamChanges: 0, lastError: 0 }),
+    xorMaskInPlace: () => {}
+  });
+  try {
+    const adapter = new NativeScreenVideoSurfaceDecoder();
+    assert.equal(adapter.openSurface('avc', 1280, 720, '12345'), true);
+    assert.equal(adapter.feedFrame(avcc320, 50, 0), true);
+    assert.deepEqual([...fed[0].bytes.subarray(0, 5)], [0, 0, 0, 1, 0x41]);
+    assert.equal(fed[0].bytes.length, 324);
+    adapter.close();
+  } finally {
+    setNativeScreenVideoBackendForTest(undefined);
+  }
+
+  // HEVC BLA (NAL type 16..18) classified as SYNC_FRAME
+  const hevcBla = Uint8Array.from([0, 0, 0, 1, (16 << 1), 0x01, 0xaf]);
+  assert.equal(nativeContract.classifyAnnexBFlags(hevcBla, 'hevc'), nativeContract.SCREEN_VIDEO_BUFFER_FLAG_SYNC_FRAME);
+});
+
+test('Regression: ScreenVideoLink close codes, HTTP upgrade rejections, second hello reset, and surface destroy/restore', async () => {
+  // 1) HTTP 429 onState cause and HTTP 503 connect rejection (with getCloseCode() === 0)
+  const link1 = new ScreenVideoLink(() => makeFakeDecoder(), 500, 300, 1000, 4000, 60000);
+  link1.setSurfaceId('1001');
+  let mode = 'http429';
+  link1.rfb({
+    machineId: 'mac-1',
+    pairToken: '00112233445566778899aabbccddeeff',
+    createTransport: () => ({
+      async connect(_m, onState) {
+        if (mode === 'http429') {
+          const err = new Error('upgrade_rejected');
+          err.status = 429;
+          onState('offline', err);
+          return;
+        }
+        const err = new Error('video_unavailable');
+        err.status = 503;
+        throw err;
+      },
+      sendBinary: () => true,
+      close: () => {},
+      getCloseCode: () => 0,
+      getCloseReason: () => ''
+    })
+  });
+  link1.want({ displayId: 1, codecs: ['hevc'] });
+  await waitFor(() => link1.fallback === 'busy');
+  mode = 'http503';
+  link1.retryNow();
+  await waitFor(() => link1.fallback === 'unavailable');
+  link1.close();
+
+  // 2) Second hello resets open decoder cleanly + setSurfaceId('') stops stream & releases RFB updates + new surfaceId restarts
+  const decoders = [];
+  const streams = [];
+  const link2 = new ScreenVideoLink(() => {
+    const d = makeFakeDecoder();
+    decoders.push(d);
+    return d;
+  }, 500, 300, 1000, 4000, 60000);
+  const showingEvents = [];
+  link2.onShowing = (on) => showingEvents.push(on);
+  link2.setSurfaceId('2001');
+  link2.rfb({
+    machineId: 'mac-1',
+    pairToken: '00112233445566778899aabbccddeeff',
+    createTransport: () => {
+      const t = new MockTransport();
+      streams.push(t);
+      return t;
+    }
+  });
+  link2.want({ displayId: 1, codecs: ['hevc', 'h264'] });
+
+  await waitFor(() => streams.length === 1);
+  streams[0].receive(proto.encodeHelloMessage({ version: 1, codec: 'hevc', display: 1, width: 1280, height: 720 }));
+  streams[0].receive(proto.encodeFrameMessage({ number: 1, captureMicros: 1000, flags: 1, sample: Uint8Array.from([0, 0, 0, 2, 0x26, 0x01]) }));
+  await waitFor(() => link2.showing === true);
+
+  // Second hello with new codec & size closes first decoder and opens a fresh one
+  streams[0].receive(proto.encodeHelloMessage({ version: 1, codec: 'h264', display: 2, width: 1920, height: 1080 }));
+  await waitFor(() => decoders.length >= 2 && decoders[1].calls.some((c) => c.op === 'openSurface' && c.codec === 'h264'));
+  assert.ok(decoders[0].calls.some((c) => c.op === 'close'));
+
+  // Surface destroyed -> stopStream + show(false) unfreezes RFB while keeping want/ready
+  link2.setSurfaceId('');
+  assert.equal(link2.showing, false);
+  assert.equal(showingEvents.at(-1), false);
+  assert.ok(streams[0].closed);
+
+  // New surfaceId -> restarts stream cleanly
+  link2.setSurfaceId('2002');
+  await waitFor(() => streams.length === 2);
+  link2.close();
+});
+
+test('Regression: retryVideoMode refreshes /computer status when permission flips to granted, and ComputerScreenPage polish guards hold', async () => {
+  let perm = 'missing';
+  const streams = new Map();
+  const requests = [];
+  const machine = ResourceRow.from({
+    id: 'mac-perm', manager: 'work', name: 'Mac', online: true, trust: 'confirmed', os: 'mac', machine_uid: 'uid-perm',
+    computer: { screen_video: { version: 1, codecs: ['hevc'], permission: 'missing', asked: false } }
+  }, 'machine');
+  const repo = {
+    transport: {
+      stream(path) { const t = new MockTransport(); streams.set(path, t); requests.push(path); return t; },
+      async request() { return '{}'; }
+    },
+    async call() {
+      return {
+        screen_sharing: true,
+        screen_video: { version: 1, codecs: ['hevc'], permission: perm, asked: true }
+      };
+    }
+  };
+  const owner = {
+    demo: false, connected: true,
+    profile: { id: 'hub-1', hubId: 'hub-1', manager: 'work', baseUrl: 'https://hub.example' },
+    machines: [machine],
+    async viewFor() { return this; },
+    connectionGeneration() { return 1; },
+    scope() { return 'hub:work'; },
+    owns() { return true; },
+    repo() { return repo; }
+  };
+
+  const screen = new ComputerScreen();
+  screen.setVideoDecoderFactory(() => makeFakeDecoder());
+  screen.setVideoSurfaceId('3001');
+  const opening = screen.open(owner, machine);
+  try {
+    await waitFor(() => requests.some((p) => p.includes('/ports/5900/connect')));
+    streams.get(requests[0]).receive(serverRfbHandshake(1280, 800));
+    await waitFor(() => screen.isLive());
+    assert.equal(screen.screenVideoReady, false);
+
+    // Mac grants Screen Recording permission; user taps Video / Retry -> refreshes /computer and connects video!
+    perm = 'granted';
+    await screen.retryVideoMode();
+    assert.equal(screen.screenVideoReady, true);
+    await waitFor(() => requests.some((p) => p.includes('/screen/video/connect')));
+  } finally {
+    screen.close();
+    await opening;
+  }
+
+  const pageSrc = readFileSync(new URL('../entry/src/main/ets/components/ComputerScreenPage.ets', import.meta.url), 'utf8');
+  assert.match(pageSrc, /this\.loadedSurfaceId = id/);
+  assert.match(pageSrc, /@Monitor\('screen\.phase', 'screen\.hasFrame', 'framePixels'/);
+  assert.match(pageSrc, /holdVideo\('background', !this\.env\.foreground\)/);
+  assert.match(pageSrc, /this\.inputMode === 'trackpad' \|\| this\.screen\.pointerActive/);
+  assert.match(pageSrc, /!\(this\.screen\.switchingDisplay && this\.framePixels\)/);
 });

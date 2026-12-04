@@ -562,10 +562,37 @@ export class ComputerScreen {
     this.syncVideoLink(true);
   }
 
-  retryVideoMode(): void {
+  async retryVideoMode(): Promise<void> {
     if (!this.screenVideoAdvertised) return;
+    const attempt = this.attempt;
     this.screenVideoPreferred = true;
     this.saveVideoPreference('video');
+    if (!this.screenVideoReady && !this.isLinuxDesktop && this.repository && this.row) {
+      try {
+        const owner = this.owner;
+        const fresh = owner && typeof owner.prefetchComputerStatus === 'function'
+          ? await owner.prefetchComputerStatus(this.row, true)
+          : await this.repository.call(machineComputerPath(this.row.id));
+        if (!this.isCurrent(attempt) || !fresh) return;
+        const comp = parseMachineComputer(fresh);
+        const adv = comp.screen_video;
+        this.screenVideoAdvertised = adv.version >= 1;
+        this.screenVideoReady = isScreenVideoReady(adv);
+        this.screenVideoPermission = adv.permission;
+        this.screenVideoAsked = adv.asked;
+        this.screenVideoCodecs = adv.codecs.slice();
+      } catch (_) { /* Keep current readiness if refresh fails. */ }
+      if (!this.isCurrent(attempt)) return;
+      if (!this.screenVideoReady) {
+        this.videoFallback = 'not_allowed';
+        this.videoFallbackMessageKey = this.screenVideoAsked
+          ? 'screen_video_fallback_permission'
+          : 'screen_video_fallback_permission_asking';
+        return;
+      }
+      this.videoFallback = 'none';
+      this.videoFallbackMessageKey = '';
+    }
     this.videoLink.retryNow();
     this.syncVideoLink(true);
   }

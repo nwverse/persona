@@ -413,6 +413,7 @@ export class RFBClient {
     const serverKey: Uint8Array = await this.reader.bytes(length);
     // Start native async DH key exchange immediately while waiting for user credentials (#7858).
     const exchangePromise: Promise<ARDExchangeState> = RFBAuth.beginARDExchange(generator, prime, serverKey);
+    exchangePromise.catch((): void => {});
     let credentials: RFBCredentials;
     try {
       credentials = await this.askForCredentials();

@@ -93,6 +93,7 @@ export struct ComputerScreenPage {
   private needsFrame: boolean = false;
   private presenter: ScreenPresenter = new ScreenPresenter();
   private videoSurfaceController: XComponentController = new XComponentController();
+  private loadedSurfaceId: string = '';
   private loadingDelayTimer: number = -1;
   private loadingDotTimer: number = -1;
   private lockedViewingW: number = 0;
@@ -208,13 +209,14 @@ export struct ComputerScreenPage {
     this.syncLoadingOverlay();
   }
 
-  @Monitor('screen.phase', 'screen.hasFrame', 'screen.switchingDisplay', 'env.reduceMotion', 'env.foreground')
+  @Monitor('screen.phase', 'screen.hasFrame', 'framePixels', 'screen.switchingDisplay', 'env.reduceMotion', 'env.foreground')
   loadingStateChanged(): void {
     if (!this.screen.isLive()) {
       this.lockedInlineHeight = 0;
       this.lockedViewingW = 0;
       this.lockedViewingH = 0;
     }
+    this.screen.holdVideo('background', !this.env.foreground);
     this.syncLoadingOverlay();
   }
 
@@ -222,7 +224,7 @@ export struct ComputerScreenPage {
     const waiting = this.isVisible() &&
       ['live', 'authenticating', 'connecting', 'checking'].includes(this.screen.phase) &&
       (!this.screen.hasFrame || (!this.framePixels && !this.screen.videoShowing)) &&
-      !this.screen.switchingDisplay;
+      !(this.screen.switchingDisplay && this.framePixels);
     if (!waiting) {
       this.stopLoadingOverlay();
       return;
@@ -249,6 +251,11 @@ export struct ComputerScreenPage {
     }
     if (this.loadingDotTimer === -1) {
       this.loadingDotTimer = setInterval((): void => {
+        if (!this.mounted || !this.loadingOverlayShown || !this.isVisible() ||
+          (this.screen.hasFrame && (!!this.framePixels || this.screen.videoShowing))) {
+          this.syncLoadingOverlay();
+          return;
+        }
         this.loadingDotIndex = (this.loadingDotIndex + 1) % 3;
       }, 450);
     }
@@ -312,6 +319,8 @@ export struct ComputerScreenPage {
     const resumed = computerScreenPip.takeScreen(this.row.key());
     if (resumed) {
       this.screen = resumed;
+      if (this.loadedSurfaceId) this.screen.setVideoSurfaceId(this.loadedSurfaceId);
+      this.screen.holdVideo('background', !this.env.foreground);
       this.screen.holdVideo('pip', false);
       if (this.screen.phoneScreenPhase === 'on') this.inputMode = 'phone';
       if (this.screen.isLive() && this.screen.hasFrame) this.decodeFrame();
@@ -321,6 +330,8 @@ export struct ComputerScreenPage {
       return;
     }
     this.inputMode = 'mouse';
+    if (this.loadedSurfaceId) this.screen.setVideoSurfaceId(this.loadedSurfaceId);
+    this.screen.holdVideo('background', !this.env.foreground);
     this.screen.open(this.model, this.row, false, this.autoUnlock).catch((): void => {});
   }
 
@@ -926,7 +937,7 @@ export struct ComputerScreenPage {
         .fontColor(Colors.onAction)
         .backgroundColor(Colors.action)
         .id('screen.video.retry')
-        .onClick((): void => { Haptics.tap(); this.screen.retryVideoMode(); })
+        .onClick((): void => { Haptics.tap(); void this.screen.retryVideoMode(); })
       Button(tr('screen_video_stop'), { type: ButtonType.Capsule })
         .constraintSize({ minHeight: Tokens.controlCompact })
         .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
@@ -1413,9 +1424,11 @@ export struct ComputerScreenPage {
           })
             .onLoad((): void => {
               const id = this.videoSurfaceController.getXComponentSurfaceId();
+              this.loadedSurfaceId = id;
               this.screen.setVideoSurfaceId(id);
             })
             .onDestroy((): void => {
+              this.loadedSurfaceId = '';
               this.screen.setVideoSurfaceId('');
             })
             .width(Math.max(1, this.viewport.displayed.width))
@@ -1433,7 +1446,9 @@ export struct ComputerScreenPage {
               .opacity(this.screen.switchingDisplay ? 0.45 : 1)
               .contentTransition(ContentTransitionEffect.IDENTITY).draggable(false).hitTestBehavior(HitTestMode.None)
           }
-          if (this.screen.isLive() && this.screen.controlAllowed() && ((this.screen.hasFrame && this.framePixels) || this.screen.videoShowing)) {
+          if (this.screen.isLive() && this.screen.controlAllowed() &&
+            (this.inputMode === 'trackpad' || this.screen.pointerActive) &&
+            ((this.screen.hasFrame && this.framePixels) || this.screen.videoShowing)) {
             Circle()
               .width(14).height(14)
               .fill(Colors.action)
@@ -1466,7 +1481,7 @@ export struct ComputerScreenPage {
           .position({ top: Tokens.spaceS, left: Tokens.spaceS, right: Tokens.spaceS })
           .id('screen.phone.status')
         }
-        if ((!this.screen.hasFrame || (!this.framePixels && !this.screen.videoShowing)) && !this.screen.switchingDisplay) {
+        if ((!this.screen.hasFrame || (!this.framePixels && !this.screen.videoShowing)) && !(this.screen.switchingDisplay && this.framePixels)) {
           if (['live', 'authenticating', 'connecting', 'checking'].includes(this.screen.phase)) {
             if (this.loadingOverlayShown) {
               Column({ space: Tokens.spaceS }) {

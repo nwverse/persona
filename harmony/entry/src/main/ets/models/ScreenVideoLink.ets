@@ -171,8 +171,7 @@ export class ScreenVideoLink {
     if (clean === this.surfaceId) return;
     this.surfaceId = clean;
     if (!clean) {
-      this.closeDecoder();
-      this.reconsider();
+      this.stopStream();
       return;
     }
     if (this.pendingHello && this.decoder && !this.decoderOpen && !this.decoderOpening) {
@@ -308,9 +307,13 @@ export class ScreenVideoLink {
       (state: string, cause?: Error): void => {
         if (gen !== this.generation) return;
         if (state === 'offline' || state === 'closed') {
-          const code = transport.getCloseCode ? transport.getCloseCode() : 0;
-          const reason = transport.getCloseReason ? transport.getCloseReason() : '';
-          if (code > 0 || reason) {
+          const closeCode = transport.getCloseCode ? transport.getCloseCode() : 0;
+          const closeReason = transport.getCloseReason ? transport.getCloseReason() : '';
+          const causeFields = cause as Object as Record<string, Object>;
+          const causeStatus = cause && typeof causeFields['status'] === 'number' ? (causeFields['status'] as number) : 0;
+          const code = closeCode > 0 ? closeCode : causeStatus;
+          const reason = closeReason || (cause?.message || '');
+          if (code > 0 || closeReason) {
             const mapped = mapScreenVideoCloseCode(code, reason);
             this.handleFailure(gen, mapped.fallback, '', mapped.retryable);
           } else {
@@ -341,15 +344,24 @@ export class ScreenVideoLink {
         codecs: want.codecs.length > 0 ? want.codecs : ['hevc', 'h264']
       });
       if (!this.sendWire(startBytes)) {
-        this.handleFailure(gen, 'lost', '', true);
+        const closeCode = transport.getCloseCode ? transport.getCloseCode() : 0;
+        const closeReason = transport.getCloseReason ? transport.getCloseReason() : '';
+        if (closeCode > 0 || closeReason) {
+          const mapped = mapScreenVideoCloseCode(closeCode, closeReason);
+          this.handleFailure(gen, mapped.fallback, '', mapped.retryable);
+        } else {
+          this.handleFailure(gen, 'lost', '', true);
+        }
       }
     }).catch((err: Error): void => {
       if (gen !== this.generation) return;
       const fields = err as Object as Record<string, Object>;
       const status = typeof fields['status'] === 'number' ? (fields['status'] as number) : 0;
-      const code = transport.getCloseCode ? transport.getCloseCode() : status;
-      const reason = transport.getCloseReason ? transport.getCloseReason() : (err.message || '');
-      if (code > 0) {
+      const closeCode = transport.getCloseCode ? transport.getCloseCode() : 0;
+      const closeReason = transport.getCloseReason ? transport.getCloseReason() : '';
+      const code = closeCode > 0 ? closeCode : status;
+      const reason = closeReason || (err.message || '');
+      if (code > 0 || closeReason) {
         const mapped = mapScreenVideoCloseCode(code, reason);
         this.handleFailure(gen, mapped.fallback, '', mapped.retryable);
       } else {
@@ -382,6 +394,14 @@ export class ScreenVideoLink {
     switch (msg.kind) {
       case 'hello': {
         this.markHeard(false);
+        if (this.decoderOpen || this.decoderOpening) {
+          this.closeDecoder();
+          this.decoder = this.decoderFactory();
+        }
+        if (!this.decoder || !this.decoder.isSupported()) {
+          this.handleFailure(gen, 'unavailable', '', false);
+          return;
+        }
         this.pendingHello = msg.hello;
         this.codec = msg.hello.codec.toLowerCase() === 'h264' ? 'H.264' : 'HEVC';
         this.width = msg.hello.width;
@@ -487,7 +507,7 @@ export class ScreenVideoLink {
     const includeFormat = this.latestFormat !== undefined && (isKeyframe || this.needsFormatPrefix);
     const annexB = includeFormat
       ? combineFormatAndSampleToAnnexB(this.latestFormat!.parameterSets, frame.sample)
-      : avccSampleToAnnexB(frame.sample);
+      : avccSampleToAnnexB(frame.sample, 4, true);
     if (includeFormat) this.needsFormatPrefix = false;
 
     const ptsMs = Math.floor(frame.captureMicros / 1000);
@@ -593,6 +613,7 @@ export class ScreenVideoLink {
       try { d.flush(); } catch (_) {}
       try { d.close(); } catch (_) {}
     }
+    this.show(false);
   }
 
   private handleFailure(gen: number, kind: ScreenVideoFallbackKind, detail: string, retryable: boolean): void {

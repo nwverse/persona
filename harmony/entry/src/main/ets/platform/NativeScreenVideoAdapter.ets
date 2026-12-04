@@ -69,7 +69,10 @@ export class NativeScreenVideoSurfaceDecoder implements ScreenVideoSurfaceDecode
     if (!this.session || !this.session.isOpen() || !bytes || bytes.length === 0) {
       return false;
     }
-    const annexB = isAnnexBAccessUnitValid(bytes, this.activeCodec) ? bytes : avccSampleToAnnexB(bytes);
+    const converted = avccSampleToAnnexB(bytes, 4, true);
+    const annexB = (converted.length > 0 && isAnnexBAccessUnitValid(converted, this.activeCodec))
+      ? converted
+      : bytes;
     if (!isAnnexBAccessUnitValid(annexB, this.activeCodec)) {
       return false;
     }
