@@ -559,16 +559,21 @@ document choices use the existing Knowledge list/detail routes. Rule meanings ar
   finds its level by its first rule's name after reloads, never by a stale index. Rule rows keep the same custom
   accessibility actions, removed when editing is unavailable.
 - **Rules, items and pickers**: days accept 1–36500 and context 0–200; blank days use the hub default. Item overrides
-  can skip, follow rules or store everything with optional days, and can be removed with Undo. Candidates use their
-  returned `source` + `id`, show plain chat-kind names, effective read and any estimate, and label cached results;
-  candidate 404 means no picker. Documents use `detail.meta.source` + `meta.id`, never a KB filename or title.
+  can skip, follow rules or store everything with optional days, and can be removed with Undo. The chat source list
+  comes from `GET /api/v1/kb/selection/sources` (K2b of #16266): the manager advertises exactly the connectors whose
+  history import can read chats, and `available=false` shows the no-sources notice; an older hub answers 404 (or the
+  read fails) and `KnowledgeChatSources.selectKnowledgeChatSources` keeps the previous rule — current-manager connectors
+  declaring the `history` capability. Candidates use their returned `source` + `id`, show plain chat-kind names, effective
+  read and any estimate, and label cached results; candidate 404 means no picker. Documents use `detail.meta.source` +
+  `meta.id`, never a KB filename or title.
 - **Lossless immediate saves**: raw-JSON edits retain unknown fields/rules, explicit nulls, optional spellings and
   history. Every edit is optimistic, then reapplied by identity to a fresh GET and written whole on one pinned hub
   connection; the returned document replaces the display and failure restores the exact original. Stale sheets apply
   only fields changed from their opening values. `kb_selection` reloads only while idle and is deferred while busy.
   Fresh read–apply–PUT is not compare-and-swap: a write between GET and PUT can still be overwritten.
 - **Code**: `KnowledgeSelectionDocument.kt` holds pure edits, `KnowledgeSelectionModel` owns state behind the API,
-  and `KnowledgeSelectionPage.kt` builds the page from existing Android design-system components.
+  `KnowledgeChatSources.kt` is the pure source-list decision, and `KnowledgeSelectionPage.kt` builds the page from
+  existing Android design-system components.
 
 ## Notifications (no push service)
 

@@ -507,7 +507,10 @@ func TestRoundToolSet(t *testing.T) {
 		t.Fatalf("the round's tools %v, want %v", round, want)
 	}
 	for _, n := range roundToolNames {
-		if !slices.Contains(roundConnectorTools, n) && !slices.Contains(round, n) { // they come with their extension or connector, not here
+		// The connector tools come with their extension or connector, not here. expand_event is listed only with a store
+		// that keeps system event payloads, and this manager has none: TestExpandEventRoundTripAfterRestart checks the
+		// round lists it on the database.
+		if !slices.Contains(roundConnectorTools, n) && n != expandEventTool && !slices.Contains(round, n) {
 			t.Errorf("the round lacks %s", n)
 		}
 	}

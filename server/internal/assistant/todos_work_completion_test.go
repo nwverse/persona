@@ -200,8 +200,7 @@ func TestCompletedTodoDropsLiveAndRestoredCards(t *testing.T) {
 			c := stopped("s1", "Which test should I run?")
 			c.UpdatedAt = time.Now()
 			f.setSessions("box", c)
-			f.triage = `{"phase":"blocked","on":"user","line":"Choose a test","questions":[{"question":"Which test should I run?","options":[{"label":"Unit tests"},{"label":"Integration tests"}]}]}`
-			triage(t, s, "s1")
+			ruleCard(t, s, "s1", "Choose a test", choice("Which test should I run?", "Unit tests", "Integration tests"))
 			cardID := entryOf(t, s, "s1").InteractionID
 			if cardID == "" {
 				t.Fatal("triage did not create a card")

@@ -75,6 +75,8 @@ import { DecisionPager } from '../models/DecisionPager';
 import { QuestionWorkspace, QuestionSheet, questionPrompt } from '../models/QuestionWorkspace';
 import { InteractionDecisionForm } from './InteractionDecisionForm';
 import { AgentPendingCards } from './AgentPendingCards';
+import { DelegatedCard, ReanswerSheet } from './DelegateViews';
+import type { DelegatedAnswer } from '../core/DelegateDecisions';
 import { AssistantFeedModel } from '../models/AssistantFeed';
 import { ChatAttachments, ChatAttachment } from '../models/ChatAttachments';
 import { AttachmentStrip } from './AttachmentStrip';
@@ -100,6 +102,17 @@ import { MotionTokens } from '../core/MotionTokens';
 import { Haptics } from '../platform/Haptics';
 import { WorkingArcSpinner } from './StatusMotionMarks';
 import { TurnChangesCard } from './WorkStepsCard';
+import { CloseoutCard } from './CloseoutCard';
+import { shownSessionCloseout, stripCloseoutBlock } from '../core/Closeout';
+import { WorkflowCallCard, WorkflowSection, SubagentCard } from './WorkflowSubagentCards';
+import { buildSubagentPayload, parseSessionSubagents, parseSessionWorkflows, shownWorkflows, workflowRunId } from '../core/WorkflowCards';
+import type { SubagentItem, WorkflowRun } from '../core/WorkflowCards';
+import { BotmuxExternalTriggerBanner, BotmuxMessagesView, BotmuxModeBar } from './BotmuxMessagesView';
+import { extractBotmuxRepliesFromWork, hidesBotmuxSentinel, isBotmuxSessionData, parseBotmuxExternalTrigger } from '../core/BotmuxPresentation';
+import type { BotmuxDisplayMode, BotmuxExternalTrigger, BotmuxSyntheticReply } from '../core/BotmuxPresentation';
+import { TurnReviewSheet } from './TurnReviewSheet';
+import { canReviewTurnChanges, routeTurnReview } from '../core/TurnChanges';
+import type { TurnChangedFile, TurnChangeSet } from '../core/WorkPresentation';
 import { evaluateBubbleFold } from '../core/BubbleFold';
 import type { BubbleFoldDecision } from '../core/BubbleFold';
 import { buildEdgeScrubMarks } from '../core/EdgeScrub';
@@ -357,6 +370,7 @@ export struct Conversation {
   @Event onLongDraftHeader: (floating: boolean) => void = () => {};
   @Event onPrimaryStop: (shown: boolean) => void = () => {};
   @Event onOpenFile: (path: string) => void = () => {};
+  @Event onOpenTerminal: () => void = () => {};
   @Event onLink: (address: string) => void = () => {};
   @Event onRelated: (row: ResourceRow, anchor?: RelatedReadingPosition) => void = () => {};
   @Event takeReturnAnchor: () => RelatedReadingPosition | undefined = () => undefined;
@@ -416,6 +430,10 @@ export struct Conversation {
   private feedTimer: number = -1;
   @Local expanded: string[] = [];
   @Local private unfoldedBubbles: string[] = [];
+  @Local private botmuxMode: BotmuxDisplayMode = 'decode';
+  @Local private turnReviewOpen: boolean = false;
+  @Local private turnReviewChanges: TurnChangeSet | undefined = undefined;
+  @Local private turnReviewTargetPath: string = '';
   @Local timeMessageId: string = '';
   @Local workReady: boolean = false;
   private workTarget: string = '';
@@ -1320,6 +1338,10 @@ export struct Conversation {
   @Local decisionPager: DecisionPager = new DecisionPager();
   @Local questions: QuestionWorkspace = new QuestionWorkspace();
   @Local questionInset: number = 0;
+  @Local private reanswerOpen: boolean = false;
+  @Local private reanswerTarget: DelegatedAnswer | undefined = undefined;
+  @Local private reanswerBusy: boolean = false;
+  @Local private reanswerError: string = '';
   private questionNodeId: string = 'chat.question.' + util.generateRandomUUID();
   private questionLayoutReady: boolean = false;
   private presentedQuestion: QuestionSheet | undefined;
@@ -1744,6 +1766,10 @@ export struct Conversation {
   }
   @Monitor('feed.items', 'feed.hasLoaded', 'feed.feedUnavailable') feedChanged(): void { this.syncTimeline(); this.timelinePositionChanged(); }
   @Monitor('active', 'model.selected', 'model.connected') feedContextChanged(): void {
+    this.turnReviewOpen = false;
+    this.turnReviewChanges = undefined;
+    this.turnReviewTargetPath = '';
+    this.botmuxMode = 'decode';
     if (this.active) this.syncReading();
     else {
       this.readingMotion++; this.readingEpoch++; this.readingKey = '';
@@ -2298,6 +2324,9 @@ export struct Conversation {
     const entry = this.translationEntry(message);
     if (entry && entry.visible) {
       return entry.inPlace ? entry.translatedMarkdown() : entry.bilingualMarkdown();
+    }
+    if (this.showsCloseoutCard && message.role === 'assistant' && !message.narration && message.id === this.lastAssistantLineId) {
+      return stripCloseoutBlock(message.text);
     }
     return message.text;
   }
@@ -3231,6 +3260,126 @@ export struct Conversation {
       (item.session || item.id) === (this.model.selected.session || this.model.selected.id)) || this.model.selected;
     return row.data() as Object as JsonObject;
   }
+  @Computed get sessionWorkflows(): WorkflowRun[] {
+    return parseSessionWorkflows(this.currentSessionData as Object as Record<string, Object> | undefined);
+  }
+  @Computed get visibleHeaderWorkflows(): WorkflowRun[] {
+    return shownWorkflows(this.sessionWorkflows);
+  }
+  @Computed get sessionSubagents(): SubagentItem[] {
+    return parseSessionSubagents(this.currentSessionData as Object as Record<string, Object> | undefined);
+  }
+  @Computed get showsCloseoutCard(): boolean {
+    if (this.model.selected.kind !== 'session' || this.model.turnWorking()) return false;
+    return !!shownSessionCloseout(this.currentSessionData as Object as Record<string, Object> | undefined);
+  }
+  @Computed get lastAssistantLineId(): string {
+    for (let i = this.lines.length - 1; i >= 0; i--) {
+      const candidate = this.lines[i]?.message;
+      if (!candidate) continue;
+      if (candidate.role === 'user' || candidate.event?.supervision_user === true) break;
+      if (candidate.role === 'assistant' && !candidate.narration) return candidate.id;
+    }
+    return '';
+  }
+  @Computed get isBotmuxSession(): boolean {
+    if (this.model.selected.kind !== 'session') return false;
+    return isBotmuxSessionData(this.currentSessionData as Object as Record<string, Object> | undefined) ||
+      this.model.messages.some((m: ChatMessage) => !!m.botmux);
+  }
+  @Computed get botmuxExternalTrigger(): BotmuxExternalTrigger | undefined {
+    return parseBotmuxExternalTrigger(this.currentSessionData as Object as Record<string, Object> | undefined);
+  }
+  @Computed get canReviewTurnChanges(): boolean {
+    return canReviewTurnChanges(this.model.features, this.markdownWorkspace);
+  }
+  private workflowsForWork(work: ToolTurnProjection): WorkflowRun[] {
+    const toolIds = new Set<string>();
+    for (const step of work.inspectionSteps) {
+      if (step.kind === 'tool') {
+        const tid = step.use.tool_use_id || step.use.toolUseId || step.id;
+        if (tid) toolIds.add(tid);
+      }
+    }
+    const matched = this.sessionWorkflows.filter((run: WorkflowRun) => !!run.tool_use_id && toolIds.has(run.tool_use_id));
+    if (matched.length > 0) return matched;
+    if (work.latestExchange) {
+      return this.sessionWorkflows.filter((run: WorkflowRun) => !run.tool_use_id && run.running);
+    }
+    return [];
+  }
+  private subagentsForWork(work: ToolTurnProjection): SubagentItem[] {
+    const toolIds = new Set<string>();
+    for (const step of work.inspectionSteps) {
+      if (step.kind === 'tool') {
+        const tid = step.use.tool_use_id || step.use.toolUseId || step.id;
+        if (tid) toolIds.add(tid);
+      }
+    }
+    return this.sessionSubagents.filter((sub: SubagentItem) => !!sub.tool_use_id && toolIds.has(sub.tool_use_id));
+  }
+  private openSubagentSession(sessionId: string): void {
+    if (!sessionId || !this.active || !this.sendCurrent()) return;
+    const subject = this.model.selected.group ? this.model.selected : this.model.selected.copy(this.model.profile.id);
+    const existing = this.model.sessionFamily(subject).rows.find((r: ResourceRow) =>
+      r.machine === this.model.selected.machine && (r.session || r.id) === sessionId);
+    if (existing) {
+      this.onRelated(existing, this.relatedReadingPosition());
+      return;
+    }
+    const parentData = (this.currentSessionData as Object as Record<string, Object> | undefined) || this.model.selected.data();
+    const matchedSub = this.sessionSubagents.find((s: SubagentItem) => s.session_id === sessionId || s.id === sessionId);
+    const matchedWf = this.sessionWorkflows.flatMap((w: WorkflowRun) => w.agents)
+      .find((a) => a.session_id === sessionId || a.id === sessionId);
+    const agentInfo = matchedSub ?? matchedWf;
+    if (!agentInfo) return;
+    const payload = buildSubagentPayload(parentData, agentInfo);
+    const row = ResourceRow.from(payload, 'session');
+    row.group = this.model.profile.id;
+    row.machine = this.model.selected.machine;
+    row.manager = this.model.selected.manager || this.model.profile.manager;
+    this.onRelated(row, this.relatedReadingPosition());
+  }
+  private handleTurnReview(changes: TurnChangeSet): void {
+    if (!changes.files.length) return;
+    if (!this.canReviewTurnChanges && changes.files.length === 1) {
+      this.onOpenFile(changes.files[0].path);
+      return;
+    }
+    this.turnReviewChanges = changes;
+    this.turnReviewTargetPath = '';
+    this.turnReviewOpen = true;
+  }
+  private handleTurnReviewFile(file: TurnChangedFile, changes: TurnChangeSet): void {
+    const action = routeTurnReview(file.path, this.canReviewTurnChanges, this.markdownWorkspace);
+    if (action.kind === 'review') {
+      this.turnReviewChanges = changes;
+      this.turnReviewTargetPath = file.path;
+      this.turnReviewOpen = true;
+    } else if (action.kind === 'file') {
+      this.onOpenFile(action.path);
+    }
+  }
+  @Builder turnReviewSheetContent() {
+    if (this.turnReviewChanges) {
+      TurnReviewSheet({
+        model: this.model,
+        changes: this.turnReviewChanges!,
+        machineId: this.model.selected.machine,
+        cwd: this.markdownWorkspace,
+        canReview: this.canReviewTurnChanges,
+        initialTargetPath: this.turnReviewTargetPath,
+        onOpenFile: (path: string): void => {
+          this.turnReviewOpen = false;
+          this.onOpenFile(path);
+        },
+        onClose: (): void => {
+          this.turnReviewOpen = false;
+          this.turnReviewTargetPath = '';
+        }
+      })
+    }
+  }
   @Computed get desktopWait(): boolean {
     if (!this.active || !this.model.connected || this.model.demo || this.model.decision || this.model.personaQuestions.length) return false;
     const row = this.model.selected;
@@ -3672,6 +3821,22 @@ export struct Conversation {
         if (this.model.style === 'beautiful') BeautifulSendStatus({phase:this.model.sendFeedbackPhase(),workHeader:this.model.sendFeedbackWorkHeader()})
         else ChatSendStatus({phase:this.model.sendFeedbackPhase(),reduced:this.environment.reduceMotion})
       }
+          if (!this.viewingHistory && this.model.delegatedForSelected().length > 0) {
+            ForEach(this.model.delegatedForSelected(), (answer: DelegatedAnswer) => {
+              ListItem() {
+                DelegatedCard({
+                  answer: answer,
+                  reanswered: this.model.reansweredFor(answer.id),
+                  onChangeAnswer: () => {
+                    this.reanswerTarget = answer;
+                    this.reanswerError = '';
+                    this.reanswerOpen = true;
+                  },
+                  onDismiss: () => { this.model.dropDelegated(answer.id); }
+                }).padding({ left: Tokens.page, right: Tokens.page, top: 4, bottom: 4 })
+              }.id('chat.delegated.' + answer.interactionId)
+            }, (answer: DelegatedAnswer) => answer.id + ':' + String(this.model.delegatedRevision))
+          }
           if (!this.viewingHistory && this.sessionIssue && !this.issueEchoId) ListItem() {
             AgentEventLine({ event: this.sessionIssue ?? EMPTY_AGENT_EVENT, identity: this.model.target() + (this.sessionIssue?.label ?? '') })
           }.padding({ left: Tokens.page, right: Tokens.page }).id('chat.turn.issue')
@@ -3849,9 +4014,43 @@ export struct Conversation {
         }.id('chat.work.' + entry.item.message!.id)
       } else if (entry.item.message!.work) {
         this.workBody(entry)
+        Repeat<WorkflowRun>(this.workflowsForWork(entry.item.message!.work!))
+          .each((wf: RepeatItem<WorkflowRun>) => {
+            WorkflowCallCard({
+              run: wf.item,
+              onOpenAgent: (sessionId: string): void => this.openSubagentSession(sessionId)
+            })
+          })
+          .key((run: WorkflowRun) => workflowRunId(run))
+        Repeat<SubagentItem>(this.subagentsForWork(entry.item.message!.work!))
+          .each((sub: RepeatItem<SubagentItem>) => {
+            SubagentCard({
+              subagent: sub.item,
+              onOpenAgent: (sessionId: string): void => this.openSubagentSession(sessionId)
+            })
+          })
+          .key((subagent: SubagentItem) => subagent.id)
+        if (this.botmuxMode === 'decode') {
+          ForEach(extractBotmuxRepliesFromWork(entry.item.message!.work!), (reply: BotmuxSyntheticReply) => {
+            BotmuxMessagesView({
+              itemId: reply.itemId,
+              role: 'assistant',
+              rawText: reply.botmux.text,
+              botmux: reply.botmux,
+              workspaceRoot: this.markdownWorkspace,
+              onOpenFile: (path: string): void => this.onOpenFile(path),
+              onLink: (address: string): void => this.onLink(address)
+            })
+          }, (reply: BotmuxSyntheticReply) => reply.id)
+        }
         if (entry.item.message!.turnChanges && (entry.item.soleProcessGroup ?
           !this.closedSoloGroups.includes(entry.item.message!.id) : this.expanded.includes(entry.item.message!.id))) {
-          TurnChangesCard({ changes: entry.item.message!.turnChanges!, onOpenFile: (path: string) => this.onOpenFile(path) })
+          TurnChangesCard({
+            changes: entry.item.message!.turnChanges!,
+            onOpenFile: (path: string) => this.onOpenFile(path),
+            onReview: (changes: TurnChangeSet) => this.handleTurnReview(changes),
+            onReviewFile: (file: TurnChangedFile, changes: TurnChangeSet) => this.handleTurnReviewFile(file, changes)
+          })
         }
       }
       if (entry.item.message!.id === this.issueEchoId && this.sessionIssue) {
@@ -3907,9 +4106,25 @@ export struct Conversation {
       } else if (this.revisions.editState === 'editing' && !this.viewingHistory && entry.item.message!.role === 'user' &&
         entry.item.message!.itemId && entry.item.message!.itemId === this.revisions.editItemId) {
         this.inlineEditBubble()
-      } else if (!entry.item.message!.taskBrief && entry.item.message!.text && entry.item.message!.id !== this.issueEchoId) {
+      } else if (hidesBotmuxSentinel(entry.item.message!.text, entry.item.message!.role, this.botmuxMode)) {
+        // Hidden in Decoded BotMux mode when assistant returns BOTMUX_NOTHING_TO_SEND.
+      } else if (this.botmuxMode === 'decode' && entry.item.message!.botmux) {
+        BotmuxMessagesView({
+          itemId: entry.item.message!.id,
+          role: entry.item.message!.role,
+          rawText: entry.item.message!.text,
+          botmux: entry.item.message!.botmux!,
+          clipped: entry.item.message!.userTextClipped,
+          workspaceRoot: this.markdownWorkspace,
+          onReadOriginal: () => this.model.readFullUserText(entry.item.message!),
+          onOpenFile: (path: string): void => this.onOpenFile(path),
+          onLink: (address: string): void => this.onLink(address)
+        })
+      } else if (!entry.item.message!.taskBrief && (entry.item.message!.role === 'assistant'
+        ? this.renderedMessageText(entry.item.message!).trim().length > 0
+        : entry.item.message!.text.length > 0) && entry.item.message!.id !== this.issueEchoId) {
         WithTheme({ colorMode: this.environment.dark ? ThemeColorMode.DARK : ThemeColorMode.LIGHT, theme: nativeMessageTheme(this.look, this.model.style, entry.item.message!.role === 'user', this.environment.dark) }) {
-        MessageSurface({ sourceId:'chat.lift.source.'+entry.item.id, agentTranscript:this.model.selected.kind === 'session', personaReply:entry.item.message!.role === 'assistant' && this.model.selected.kind === 'conversation', own: entry.item.message!.role === 'user', structured: entry.item.message!.role === 'user' && structuredBubble(entry.item.message!.text), text:entry.item.message!.text, maximum: entry.item.message!.role === 'user' ? this.messageMaximum(entry.item.message!) : Tokens.readingMax,
+        MessageSurface({ sourceId:'chat.lift.source.'+entry.item.id, agentTranscript:this.model.selected.kind === 'session', personaReply:entry.item.message!.role === 'assistant' && this.model.selected.kind === 'conversation', own: entry.item.message!.role === 'user', structured: entry.item.message!.role === 'user' && structuredBubble(entry.item.message!.text), text: entry.item.message!.role === 'assistant' ? this.renderedMessageText(entry.item.message!) : entry.item.message!.text, maximum: entry.item.message!.role === 'user' ? this.messageMaximum(entry.item.message!) : Tokens.readingMax,
           timeHint:this.timeHint(entry.item.message!), onTime:() => this.toggleMessageTime(entry.item.message!) }) {
           if (entry.item.message!.role === 'assistant' && this.model.selected.kind === 'conversation') AssistantMessage({ streaming:this.isStreamingMessage(entry.item.message!), model: this.model, documents:this.documents, feed: this.feed, message: entry.item.message!, translation:this.translationEntry(entry.item.message!), translationVersion:this.translationEntry(entry.item.message!)?.version ?? 0, active: this.active, workspaceRoot:this.markdownWorkspace, mediaWidth:Math.min(Tokens.readingMax,this.availableWidth - 2 * Tokens.page), onPreview:(request: ConversationPhotoRequest) => this.showPhoto(request), onEditImage:(image: LoadedMessageImage) => this.editReceivedImage(image), onOpenFile:(path: string) => this.onOpenFile(path), onLink: (address: string) => this.onLink(address), onOpenResource: (row: ResourceRow) => this.onOpenResource(row), onQuoteSelection: (text: string) => this.quoteSelectionFromMessage(entry.item.message!, text), onCreateTodoSelection: (text: string) => { void this.createTodoFromSelection(text); },
             onReadAloudSelection: (text: string) => { void this.readAloudText(text, this.model.selected.title || tr('persona'), (entry.item.message!.itemId || entry.item.message!.id) + ':sel'); } })
@@ -4000,7 +4215,8 @@ export struct Conversation {
         .id('chat.starred.badge.' + (entry.item.message!.itemId || entry.item.message!.id))
       }
       if (entry.item.message!.role === 'user' && entry.item.message!.at > 0) this.messageTime(entry.item.message!)
-      if (this.isTranslationCandidate(entry.item.message!) || (entry.item.message!.role === 'assistant' && entry.item.message!.replyUsage !== null)) {
+      if (!hidesBotmuxSentinel(entry.item.message!.text, entry.item.message!.role, this.botmuxMode) &&
+        (this.isTranslationCandidate(entry.item.message!) || (entry.item.message!.role === 'assistant' && entry.item.message!.replyUsage !== null))) {
         this.assistantFooterBar(entry.item.message!, this.translationEntry(entry.item.message!))
       }
       if (entry.item.message!.held) this.heldStatus(entry.item.message!)
@@ -4399,6 +4615,36 @@ export struct Conversation {
         .id('chat.archived.banner')
       }
       this.readingDiagnosticsStrip()
+      if (!this.viewingHistory && this.isBotmuxSession) {
+        Column({ space: Tokens.spaceXs }) {
+          if (this.botmuxExternalTrigger) {
+            BotmuxExternalTriggerBanner({ trigger: this.botmuxExternalTrigger! })
+          }
+          BotmuxModeBar({
+            mode: this.botmuxMode,
+            onChangeMode: (next: BotmuxDisplayMode): void => { this.botmuxMode = next; }
+          })
+        }.width('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+      }
+      if (!this.viewingHistory && this.model.selected.kind === 'session' && this.visibleHeaderWorkflows.length > 0) {
+        Column() {
+          WorkflowSection({
+            runs: this.visibleHeaderWorkflows,
+            onOpenAgent: (sessionId: string): void => this.openSubagentSession(sessionId)
+          })
+        }.width('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+      }
+      if (!this.viewingHistory && this.showsCloseoutCard && this.currentSessionData) {
+        Column() {
+          CloseoutCard({
+            sessionData: this.currentSessionData!,
+            startsOpen: this.visibleHeaderWorkflows.length === 0,
+            maxHeight: 280,
+            onOpenLink: (url: string): void => this.onLink(url),
+            onNeedDetail: (): void => { void this.model.refreshSessionDetail(this.model.selected); }
+          })
+        }.width('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+      }
       if (this.revisions.forkState === 'branching' || (this.revisions.rewindState === 'rewinding' && this.revisions.editState === 'idle')) LoadingProgress().width(Tokens.touch).height(Tokens.touch)
       if (this.revisionResult || this.revisions.forkError || (this.revisions.rewindError && this.revisions.editState === 'idle')) Text(trError(this.revisions.forkError || (this.revisions.editState === 'idle' ? this.revisions.rewindError : '') || this.revisionResult))
         .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
@@ -4509,16 +4755,47 @@ export struct Conversation {
       Button({ type: ButtonType.Circle }) { if (IconActions.busy(entry.item.decision!.status === 'open' ? 'interaction_question_reopen' : entry.item.decision!.status === 'unknown' ? 'result_unknown' : 'pending')) LoadingProgress().width(Tokens.symbol).height(Tokens.symbol).color(Colors.link); else SymbolGlyph(IconActions.symbol(entry.item.decision!.status === 'open' ? 'interaction_question_reopen' : entry.item.decision!.status === 'unknown' ? 'result_unknown' : 'pending')).fontSize(Tokens.symbolFont).fontColor([IconActions.color(entry.item.decision!.status === 'open' ? 'interaction_question_reopen' : entry.item.decision!.status === 'unknown' ? 'result_unknown' : 'pending', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr(entry.item.decision!.status === 'open' ? 'interaction_question_reopen' : entry.item.decision!.status === 'unknown' ? 'result_unknown' : 'pending')).bindTips(tr(entry.item.decision!.status === 'open' ? 'interaction_question_reopen' : entry.item.decision!.status === 'unknown' ? 'result_unknown' : 'pending'))
         .enabled(this.active && this.model.canApprove() && entry.item.decision!.status === 'open').onClick(() => this.openQuestion(entry.item.decision!)).id('interaction.open.' + entry.item.decision!.id)
     }.width('100%').padding(Tokens.page).alignItems(VerticalAlign.Center).backgroundColor(Colors.question).borderRadius(Tokens.card)
-    else InteractionDecisionForm({ model: this.model, request: entry.item.decision!, readOnly: true, onLink: (address: string) => this.onLink(address) })
+    else InteractionDecisionForm({ model: this.model, request: entry.item.decision!, readOnly: true, onLink: (address: string) => this.onLink(address), onViewTerminal: () => this.onOpenTerminal() })
   }
   @Builder questionContent() {
     Column() {
       if (this.questions.sheet) ForEach([this.questions.sheet], (sheet: QuestionSheet) => {
         InteractionDecisionForm({ model: this.model, request: sheet.request, pinFooter: true, draft: sheet.draft, draftSession: sheet.id, admission: this.questions.ticket(sheet),
-          onLater: () => this.questions.close(sheet), onResolved: () => this.questions.close(sheet), onLink: this.questionLink(sheet) })
+          onLater: () => this.questions.close(sheet), onResolved: () => this.questions.close(sheet), onLink: this.questionLink(sheet),
+          onViewTerminal: () => { this.questions.close(sheet); this.onOpenTerminal(); } })
       }, (sheet: QuestionSheet) => sheet.id)
     }.width('100%').height('100%').padding({ bottom: this.questionInset + Tokens.page }).id(this.questionNodeId)
       .onAreaChange(() => this.measureQuestion())
+  }
+
+  private async submitReanswer(changed: Record<string, string>): Promise<void> {
+    if (!this.reanswerTarget || this.reanswerBusy) return;
+    this.reanswerBusy = true;
+    this.reanswerError = '';
+    const err = await this.model.reanswerDelegated(this.reanswerTarget, changed);
+    this.reanswerBusy = false;
+    if (err) {
+      this.reanswerError = err;
+      return;
+    }
+    this.reanswerOpen = false;
+    this.reanswerTarget = undefined;
+    try {
+      this.getUIContext().getPromptAction().showToast({ message: tr('delegate_sent_toast') });
+    } catch (_) {}
+  }
+
+  @Builder reanswerSheetContent() {
+    if (this.reanswerTarget) {
+      ReanswerSheet({
+        answer: this.reanswerTarget,
+        reanswered: this.model.reansweredFor(this.reanswerTarget.id),
+        busy: this.reanswerBusy,
+        errorKey: this.reanswerError,
+        onSubmit: (changed: Record<string, string>) => { void this.submitReanswer(changed); },
+        onCancel: () => { this.reanswerOpen = false; }
+      })
+    }
   }
 
   // Shell ComposerRoundButton uses its own ink/canvas pair in every style.
@@ -5484,7 +5761,7 @@ export struct Conversation {
     Column({ space: Tokens.gap }) {
       if (this.model.selected.kind === 'session') {
         AgentPendingCards({ model: this.model, room: this.agentCardsRoom(), keyboard: this.environment.keyboardHeightPx > 0,
-          onCountHeight:(height:number) => { if (Math.abs(height-this.agentCountHeight)>.5) this.agentCountHeight=height; }, admission: () => this.sendCurrent(), onLink: (address: string) => this.onLink(address) })
+          onCountHeight:(height:number) => { if (Math.abs(height-this.agentCountHeight)>.5) this.agentCountHeight=height; }, admission: () => this.sendCurrent(), onLink: (address: string) => this.onLink(address), onViewTerminal: () => this.onOpenTerminal() })
           .padding({ left: 12, right: 12 })
         if (this.viewingHistory) Column() { this.branchReadOnlyComposer() }.width('100%').padding(this.controlsPadding()).animation(Motion.keyboard(this.environment))
         else if (this.composerAvailable()) Column() { this.composer() }.width('100%').padding(this.controlsPadding()).animation(Motion.keyboard(this.environment))
@@ -5586,6 +5863,28 @@ export struct Conversation {
         .width(0)
         .height(0)
         .bindSheet($$this.branchPickerOpen, this.branchHistorySheetContent(), { height: SheetSize.MEDIUM, showClose: false, dragBar: true, backgroundColor: Colors.sheetBackground, onDisappear: () => { this.branchPickerOpen = false; this.branchPickerGroup = undefined; } })
+      Column().width(0).height(0)
+        .bindSheet($$this.reanswerOpen, this.reanswerSheetContent(), {
+          title: { title: tr('delegate_change_answer') },
+          height: SheetSize.LARGE,
+          showClose: true,
+          onDisappear: () => {
+            this.reanswerTarget = undefined;
+            this.reanswerError = '';
+            this.reanswerBusy = false;
+          }
+        })
+      Column().width(0).height(0).bindSheet($$this.turnReviewOpen, this.turnReviewSheetContent(), {
+        height: SheetSize.LARGE,
+        preferType: this.availableWidth >= 600 ? SheetType.CENTER : SheetType.BOTTOM,
+        dragBar: true,
+        showClose: false,
+        backgroundColor: Colors.sheetBackground,
+        onDisappear: (): void => {
+          this.turnReviewOpen = false;
+          this.turnReviewTargetPath = '';
+        }
+      })
     }.width('100%').height('100%')
       .backgroundColor(this.legacyInterface || Colors.stylePage ? Colors.canvas : this.environment.dark ? Color.Black : Color.White)
       .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])

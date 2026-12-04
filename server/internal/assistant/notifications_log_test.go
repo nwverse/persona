@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -453,5 +454,50 @@ func TestNotificationsLogDeduplicatesLongRoutineRuns(t *testing.T) {
 	}
 	if !sawLongDone || !sawLegacyDone || !sawLegacy2 {
 		t.Fatalf("unexpected notification set (long=%v legacy=%v legacy2=%v): %+v", sawLongDone, sawLegacyDone, sawLegacy2, list.Notifications)
+	}
+}
+
+// TestNotificationsLogNamesConversationsForTheOwner: the main conversation is called by that name in the reader's
+// language (also on records written before, which carry the node's title), and a conversation not named yet gives no
+// title rather than the directory's name.
+func TestNotificationsLogNamesConversationsForTheOwner(t *testing.T) {
+	hub := newFakeHub()
+	hub.sessions = map[string][]proto.Session{
+		"mac": {
+			{MachineID: "mac", SessionID: "conv-main", Title: "assistant", Cwd: "/home/me/.persona/assistant", Assistant: true},
+			{MachineID: "mac", SessionID: "conv-new", Title: "assistant", Cwd: "/home/me/.persona/assistant", Assistant: true},
+			{MachineID: "mac", SessionID: "conv-trip", Title: "Trip to Osaka", Cwd: "/home/me/.persona/assistant", Assistant: true},
+		},
+	}
+	s := newTestService(t, hub)
+	setSettings(t, s, func(v *Settings) { v.Main = "conv-main" })
+	ctx := context.Background()
+	at := time.Now().UTC().Add(-time.Hour)
+
+	s.recordNotification(ctx, notificationEntry{id: "ntf_main", kind: assistantwire.NotificationKindNotifyUser, title: "Leave now", machineID: "mac", sessionID: "conv-main", at: at})
+	s.recordNotification(ctx, notificationEntry{id: "ntf_new", kind: assistantwire.NotificationKindNotifyUser, title: "Draft ready", machineID: "mac", sessionID: "conv-new", at: at})
+	s.recordNotification(ctx, notificationEntry{id: "ntf_trip", kind: assistantwire.NotificationKindNotifyUser, title: "Hotel booked", machineID: "mac", sessionID: "conv-trip", at: at})
+	// A record written before this rule kept the node's title.
+	s.recordNotification(ctx, notificationEntry{id: "ntf_old", kind: assistantwire.NotificationKindNotifyUser, title: "Flight check-in", machineID: "mac", sessionID: "conv-main", conversationTitle: "assistant", at: at})
+
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/assistant/notifications", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET notifications status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var list assistantwire.NotificationsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode list: %v", err)
+	}
+	titles := map[string]string{}
+	for _, n := range list.Notifications {
+		titles[string(n.ID)] = n.ConversationTitle
+	}
+	mainName := i18n.T(s.lang(ctx), "assistant-feishu_cards.main_chat")
+	want := map[string]string{"ntf_main": mainName, "ntf_old": mainName, "ntf_new": "", "ntf_trip": "Trip to Osaka"}
+	for id, w := range want {
+		if got, ok := titles[id]; !ok || got != w {
+			t.Errorf("%s conversation_title = %q (listed %v), want %q", id, got, ok, w)
+		}
 	}
 }

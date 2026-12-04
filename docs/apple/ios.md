@@ -2017,10 +2017,15 @@ every platform are described from #13430; this section is the Apple side.
   page (`VoiceTimbreSection`) and the DEBUG switches `-showVoiceSample` / `-openVoice`. It provides `ConversationVoice`
   (`apple/Persona/App/ConversationVoice.swift`), which the chat, the meeting page's follow-up, the question cards and
   Settings ask for through `AppModel.voice`; without it the page offers no call, no Voice Chat row, no bar and no
-  captions, and the composer's microphone (dictation, core) is all there is. What a call runs on stays in the core for
-  now, because system calls, CarPlay and recording share it: the engine (`VoiceCalls`, `VoiceConversation`, the audio,
-  the socket; `apple/Persona/Voice`), the starts and refusals (`VoiceEntry`), the call screens (`apple/Persona/Calls`,
-  `apple/Persona/CarPlay`) and the call intents. `-openVoice silent`'s audio (`SilentVoiceAudio`) is core, since a call to
+  captions, and the composer's microphone (dictation, core) is all there is. CarPlay's voice screen and Siri's Talk to
+  Persona in the car are the module's too (`apple/Modules/Voice/CarPlay`): it provides `CarVoice`
+  (`apple/Persona/App/CarVoice.swift`). The core keeps what the signed app must name itself, `CarPlaySceneDelegate`
+  (Info.plist instantiates it by name) and `TalkToPersonaIntent` (`PersonaShortcuts` lists it), and they hand on to
+  `CarVoiceEntry`; without the module the car's screen shows one line and Talk to Persona calls Persona on the phone,
+  as it does with no car. The module declares the engine's `voice.conversation` lease on `AudioSessionBroker`
+  (`ModuleSlot.audioLeases`). What a call runs on stays in the core for now, because system calls and recording share
+  it: the engine (`VoiceCalls`, `VoiceConversation`, the audio, the socket; `apple/Persona/Voice`), the starts and
+  refusals (`VoiceEntry`), the call screens (`apple/Persona/Calls`) and the call intents. `-openVoice silent`'s audio (`SilentVoiceAudio`) is core, since a call to
   Persona takes it too. The ratchet counts `apple/Modules/Voice` (and `apple/PersonaCallIntents`); the voice directories
   still in `apple/Persona` count as the core until they move (`guarded_dirs` in `scripts/test/test_apple_module_refs.py`).
 - **`weekly-review`** (`apple/Modules/WeeklyReview/`, #19125, `feature` = `module.weekly-review`;
@@ -2062,6 +2067,13 @@ every platform are described from #13430; this section is the Apple side.
   `/api/v1/mail`: no message, no flags (opening marks nothing read), no translation of the live body. Hand to AI, Done,
   mute and folders are the Inbox's own and stay. The Inbox keeps naming its mail groups and filters from the accounts
   it cached before.
+- **`phone-extra`, the same kind of flag** (#13431): the hub's phone-extra module is what runs the `iphone` program
+  on your computers, so the guided setup of phone control follows `module.phone-extra`. `PhoneExtraModule.controlEntry`
+  (`apple/Persona/App/PhoneExtraModule.swift`) answers the closed `IPhoneControlEntry` (`offered`, `moduleOff`) from the
+  registry's hub answer with the descriptor id `phone-extra`. With the module off the setup's entry leaves Settings ›
+  Connectors › This iPhone (its status is not read), and a link or saved place that lands on the setup's page
+  (`persona://iphone/setup`) shows the page's title and one line (`ModuleOffPage`) without asking the hub anything. The
+  phone data switches on the same page are the app's own (phone_* tools) and stay; nothing the hub stored is removed.
 - **Adding a module.** Give its sources a directory of their own, classify that directory with the module id in
   `schema/module-classification.txt` (`docs/architecture/core-and-modules.md`, "Classification") and add the id to
   `GUARDED` in the ratchet; write a type

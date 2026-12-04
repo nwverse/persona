@@ -29,11 +29,17 @@ export function validComposerModelID(id:string):boolean {
 }
 function liveRow(client:ClientModel):ResourceRow|undefined {
   const selected=client.selected, manager=client.profile.manager, group=client.profile.id;
+  if (!selected) return undefined;
+  const selectedId = selected.session || selected.id || '';
+  const selectedData: Fields = typeof selected.data === 'function' ? selected.data() : Wire.record(null);
+  if (selectedId.includes('@') || Wire.bool(selectedData, 'is_subagent') || Wire.text(selectedData, 'source_kind') === 'subagent_transcript') {
+    return undefined;
+  }
   if (!client.connected || !client.canCompose() || !['session','conversation'].includes(selected.kind) ||
     selected.manager && selected.manager!==manager || selected.group && selected.group!==group) return undefined;
   const pool = (client.sessions || []).concat(client.conversations || []);
   return pool.find((s:ResourceRow) => s.manager===manager && (!s.group || s.group===group) && s.machine===selected.machine &&
-    (s.session || s.id)===(selected.session || selected.id));
+    (s.session || s.id)===selectedId);
 }
 function claude(data:Fields):boolean { const agent=Wire.text(data,'agent');return (!agent || agent==='claude') && Wire.text(data,'launcher')!=='codex'; }
 function modelCapable(data:Fields):boolean {

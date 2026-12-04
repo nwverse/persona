@@ -16,8 +16,8 @@ func transientService(t *testing.T) (*Service, *fakeHub) {
 	t.Helper()
 	s, f := workService(t)
 	s.work.switches = &TriageSwitches{}
-	// Any model call would make the turn the user's: none may happen with the triage off.
-	f.triage = `{"phase":"blocked","on":"user","line":"选哪个","questions":[{"question":"A 还是 B？","options":[{"label":"A"},{"label":"B"}]}]}`
+	// Any model call would settle the turn as the model read it: none may happen with the triage off.
+	f.triage = `{"phase":"blocked","on":"user","line":"选哪个"}`
 	return s, f
 }
 

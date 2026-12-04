@@ -387,6 +387,9 @@ describe("a Persona chat's model panel", () => {
       runtime: "claude",
       channel: "native:claude",
       model: "opus",
+      // #22187 carries the canonical model's default effort on the switch payload;
+      // the Opus catalog in this fixture declares default_effort "high".
+      effort: "high",
     });
     expect(onSubmitSwitch).toHaveBeenCalledTimes(1);
     expect(onKeepPick).not.toHaveBeenCalled();
