@@ -94,6 +94,7 @@ go server/internal/assistant/archiverecovery core
 go server/internal/assistant/capability core
 go server/internal/assistant/capability/capabilityadapt core
 go server/internal/assistant/cardanswer core
+go server/internal/assistant/cardpolicy core
 go server/internal/assistant/chatsearch core
 go server/internal/assistant/commandgate core
 go server/internal/assistant/conversationtopics core
@@ -191,6 +192,7 @@ go server/internal/db core
 go server/internal/db/dbtest core
 go server/internal/deeplink core
 go server/internal/depguard core
+go server/internal/devicecontrol core
 go server/internal/devices core
 go server/internal/devicewire core
 go server/internal/dialogwire core
