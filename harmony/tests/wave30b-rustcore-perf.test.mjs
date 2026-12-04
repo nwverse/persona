@@ -387,6 +387,29 @@ test('InteractionDecision answer & display projections match Rust host_replay ac
       const resolved = interactionResolution(req, 'answer', { 'Deploy mode?': '  Safe (Recommended)  ' });
       assert.deepEqual(resolved, { answers: { 'Deploy mode?': 'Safe (Recommended)' } });
       assert.throws(() => interactionResolution(req, 'answer', { 'Deploy mode?': '   ' }), /required/);
+
+      // B1 regressions: throwing/malformed coreProjectAnswer falls back cleanly to TS,
+      // while Rust's semantic "no transition" sentinel returns undefined.
+      const sampleInput = {
+        interaction: questionDoc.cases[0].input.interaction,
+        operation: questionDoc.cases[0].input.operation
+      };
+      const expectedFirst = nativeTransitions[0];
+
+      registerCoreProjections({
+        coreProjectAnswer: () => { throw new Error('napi_transient_failure'); }
+      });
+      assert.deepEqual(projectQuestionAnswer(sampleInput), expectedFirst, 'non-semantic NAPI exception must fall back to TS');
+
+      registerCoreProjections({
+        coreProjectAnswer: () => JSON.stringify({ allowed: true, page: 0, picks: null, other: [] })
+      });
+      assert.deepEqual(projectQuestionAnswer(sampleInput), expectedFirst, 'malformed picks/other payload must fall back to TS');
+
+      registerCoreProjections({
+        coreProjectAnswer: () => { throw new Error('answer: operation has no transition'); }
+      });
+      assert.equal(projectQuestionAnswer(sampleInput), undefined, 'semantic no-transition error must return undefined');
     } finally {
       resetCoreProjections();
     }
@@ -477,6 +500,7 @@ test('Recents projections match Rust host_replay across all 21 fixtures and unwr
       }, 'conversation'));
       const sidebar = assistantSidebarChats(convRows, 'c6', '', {}, new ScheduledChatOrigins([], []), '', '');
       assert.deepEqual(sidebar.recent.map((r) => r.id), ['c5', 'c4', 'c3', 'c2', 'c1']);
+      assert.equal(directHits, 0, 'P5: assistantSidebarChats avoids double-serializing already-filtered rows across NAPI');
 
       const s1 = Object.assign(new RecentAgentSetup(), { machine: 'm1', cwd: '/a', tree: 't1', launcher: 'claude', model: 'opus', effort: 'high', preset: 'p1' });
       const s2 = Object.assign(new RecentAgentSetup(), { machine: 'm1', cwd: '/b', tree: 't2', launcher: 'codex', model: '', effort: '', preset: 'p2' });
@@ -484,7 +508,7 @@ test('Recents projections match Rust host_replay across all 21 fixtures and unwr
       assert.deepEqual(updatedSetups, [s1, s2]);
       assert.strictEqual(updatedSetups[0], s1);
       assert.strictEqual(updatedSetups[1], s2);
-      assert.equal(directHits, 2);
+      assert.equal(directHits, 1);
 
       // 3) Pure-TS fallback parity across all 21 fixtures
       resetCoreProjections();
@@ -571,6 +595,34 @@ test('ViewedImages, Turns and TaskIndex projections match Rust host_replay and T
       taskSamples.forEach((c, idx) => {
         assert.deepEqual(projectCoreTaskIndex(c.input.items), nativeTaskOutputs[idx], `task_index parity: ${c.name}`);
       });
+
+      // P1 regression: empty string from coreProjectViewedImages falls back to TS while 'null' returns undefined.
+      registerCoreProjections({
+        coreProjectViewedImages: () => ''
+      });
+      assert.deepEqual(projectViewedImagesLine(ordinaryImg.input.items), rustOrdinaryImg, 'empty viewed_images result must fall back to TS');
+      registerCoreProjections({
+        coreProjectViewedImages: () => 'null'
+      });
+      assert.equal(projectViewedImagesLine(ordinaryImg.input.items), undefined, 'explicit JSON null must return undefined');
+
+      // P2 regression: malformed coreProjectTaskIndex fields fall back cleanly to TS.
+      registerCoreProjections({
+        coreProjectTaskIndex: () => JSON.stringify({ started: [], calls: null, descriptions: [], started_at: {}, statuses: {} })
+      });
+      assert.deepEqual(projectCoreTaskIndex(taskSamples[0].input.items), nativeTaskOutputs[0], 'malformed task_index must fall back to TS');
+
+      // P3 regression: null task/detail fields in TS fallbacks match undefined handling.
+      const nullTaskTurn = projectCoreTurns([
+        { id: '1#0', seq: 1, role: 'user', kind: 'text', text: 'Run check' },
+        { id: '2#0', seq: 2, role: 'system', kind: 'notice', text: '已中断', task: null }
+      ]);
+      assert.deepEqual(nullTaskTurn[0].trailing_ids, ['2#0'], 'null task field must still classify interrupt notice into trailing_ids');
+      const nullDetailTaskIdx = projectCoreTaskIndex([
+        { id: '1#0', seq: 1, role: 'assistant', kind: 'tool_use', tool_use_id: 'call-null-det', tool_name: 'Agent', tool_input: { description: 'bg' } },
+        { id: '2#0', seq: 2, role: 'user', kind: 'tool_result', tool_use_id: 'call-null-det', text: 'Async agent launched successfully agentId: t99', task: { kind: 'agent', status: 'running', detail: null } }
+      ]);
+      assert.deepEqual(nullDetailTaskIdx.started, ['call-null-det'], 'null task.detail must be accepted as background receipt');
     } finally {
       resetCoreProjections();
     }
@@ -578,25 +630,36 @@ test('ViewedImages, Turns and TaskIndex projections match Rust host_replay and T
 });
 
 // ---------------------------------------------------------------------------
-// 5. CoreAgentListAdapter: single-serialization, same-tick reuse, digest cache & dispose()
+// 5. CoreAgentListAdapter: per-pass single-serialization, digest cache, mutation safety & dispose()
 // ---------------------------------------------------------------------------
-test('CoreAgentListAdapter eliminates redundant row serialization, reuses same-tick payloads, uses compact digest keys, and disposes cleanly', () => {
+test('CoreAgentListAdapter reuses serialized fragments across internal passes, caches by content digest, never returns stale data on in-place mutations, and disposes cleanly', () => {
   const baselineAdapters = activeAgentListAdapterCount();
   let coreCalls = 0;
+  let lastCoreRequest = null;
   state.coreSort = (raw) => {
     coreCalls++;
     const req = JSON.parse(raw);
-    const ids = req.sessions.map((s) => s.session_id);
-    const working = req.sessions.filter((s) => s.state === 'working').length;
-    const needs = req.sessions.filter((s) => s.state === 'needs_you').length;
+    lastCoreRequest = req;
+    const active = req.sessions.filter((s) => s.archived !== true);
+    const ids = active.map((s) => s.session_id);
+    const working = active.filter((s) => s.state === 'working').length;
+    const needs = active.filter((s) => s.state === 'needs_you').length;
+    const unread = active.filter((s) => s.unread === true).length;
     const filtered = req.settings.quick === 'needsYou'
-      ? req.sessions.filter((s) => s.state === 'needs_you').map((s) => s.session_id)
+      ? active.filter((s) => s.state === 'needs_you').map((s) => s.session_id)
       : req.settings.quick === 'working'
-        ? req.sessions.filter((s) => s.state === 'working').map((s) => s.session_id)
+        ? active.filter((s) => s.state === 'working').map((s) => s.session_id)
         : ids;
     return JSON.stringify({
-      counts: { needsYou: needs, working, unread: 0, agentIntroducedUnread: 0 },
-      filter_counts: { needsYou: needs, working, unread: 0, backgroundWaiting: 0 },
+      counts: {
+        needsYou: needs,
+        working,
+        unread,
+        agentIntroducedUnread: 0,
+        machineCount: req.machines.length,
+        interactionCount: (req.interactions || []).length
+      },
+      filter_counts: { needsYou: needs, working, unread, backgroundWaiting: 0 },
       groups: filtered.length ? [{ id: 'state/working', title: 'Working', rows: filtered, visible_rows: filtered, folded: false }] : [],
       rows: filtered.map((id) => ({ id })),
       quiet_title: filtered.length ? 'Quiet' : null,
@@ -610,6 +673,9 @@ test('CoreAgentListAdapter eliminates redundant row serialization, reuses same-t
       session_id: 's' + i,
       machine_id: 'm1',
       state: i % 5 === 0 ? 'needs_you' : 'working',
+      archived: false,
+      unread: false,
+      view: { phase: 'working', rank: 20 },
       pane_id: i % 2 === 0 ? 'herdr:p' + i : 'botmux:p' + i,
       title: 'Session ' + i,
       updated_at: '2026-06-01T00:00:00Z'
@@ -618,11 +684,11 @@ test('CoreAgentListAdapter eliminates redundant row serialization, reuses same-t
   });
   const machines = [{ id: 'm1', name: 'Studio' }];
   const interactions = [];
-  const makeInput = (quick) => ({
+  const makeInput = (quick, grouping = 'state') => ({
     includeSourceFilters: true,
     rows,
     history: false,
-    grouping: 'state',
+    grouping,
     quick,
     machineFilter: '',
     query: '',
@@ -640,38 +706,57 @@ test('CoreAgentListAdapter eliminates redundant row serialization, reuses same-t
   assert.equal(activeAgentListAdapterCount(), baselineAdapters + 1);
 
   try {
-    // 1) Initial project('all') serializes each row exactly once (100 total) and crosses NAPI once
-    const pAll = adapter.project(makeInput('all'));
-    assert.equal(pAll.filtered.length, 100);
-    assert.equal(coreCalls, 1);
-    assert.equal(adapter.cacheStats().rowSerializations, 100);
+    // 1) Initial project('terminal') performs 2 core passes (base + terminal) while serializing each row ONCE (100 total, not 150)
+    const pTerm1 = adapter.project(makeInput('terminal'));
+    assert.equal(pTerm1.filtered.length, 50);
+    assert.equal(coreCalls, 2);
+    assert.equal(adapter.cacheStats().rowSerializations, 100, 'multi-pass project() must serialize each row only once');
+    assert.equal(adapter.cacheStats().internalPassReuses, 1);
 
-    // 2) Same-tick secondary filter switches ('terminal', 'feishu', 'needsYou') perform ZERO extra row serializations!
-    const pTerm = adapter.project(makeInput('terminal'));
+    // 2) Repeat identical call hits compact content-digest LRU cache with mutation isolation and zero new core calls
+    pTerm1.groups.push({ id: 'mutated', title: '', rows: [], visible_rows: [], folded: false });
+    const pTerm2 = adapter.project(makeInput('terminal'));
+    assert.equal(coreCalls, 2, 'digest LRU hit must not cross NAPI');
+    assert.equal(pTerm2.groups.length, 1, 'cached projection must isolate caller mutations');
+
+    // 3) Secondary filter switch ('feishu') hits cached base pass -> only 1 new core call
     const pFeishu = adapter.project(makeInput('feishu'));
-    const pNeeds = adapter.project(makeInput('needsYou'));
-    assert.equal(pTerm.filtered.length, 50);
     assert.equal(pFeishu.filtered.length, 50);
-    assert.equal(pNeeds.filtered.length, 20);
-    assert.equal(adapter.cacheStats().rowSerializations, 100, 'same-tick filter switches must reuse serialized row JSON');
-    assert.equal(adapter.cacheStats().tickPayloadReuses, 3);
-    assert.equal(coreCalls, 4, 'base cached across all 3 secondary switches -> only 3 new secondary core calls');
+    assert.equal(coreCalls, 3);
 
-    // 3) Repeat call hits compact content-digest LRU cache with mutation isolation
-    pTerm.groups.push({ id: 'mutated', title: '', rows: [], visible_rows: [], folded: false });
-    const pTermAgain = adapter.project(makeInput('terminal'));
-    assert.equal(coreCalls, 4, 'digest LRU hit must not cross NAPI');
-    assert.equal(pTermAgain.groups.length, 1, 'cached projection must isolate caller mutations');
+    // 4) B3 NEGATIVE REGRESSION: same-tick in-place mutations to row.raw (archived, unread, view),
+    // machines, and interactions MUST immediately produce fresh results (never stale cached payloads)!
+    rows[0].raw.archived = true;
+    const pArchived = adapter.project(makeInput('all'));
+    assert.equal(pArchived.filtered.length, 99, 'in-place row.raw.archived mutation must invalidate immediately');
+
+    rows[1].raw.unread = true;
+    const pUnread = adapter.project(makeInput('all'));
+    assert.equal(pUnread.counts.unread, 1, 'in-place row.raw.unread mutation must invalidate immediately');
+
+    rows[2].raw.view = { phase: 'needs_you', rank: 1 };
+    const beforeViewCalls = coreCalls;
+    adapter.project(makeInput('all'));
+    assert.equal(coreCalls, beforeViewCalls + 1, 'in-place row.raw.view mutation must miss LRU cache');
+    assert.deepEqual(lastCoreRequest.sessions[2].view, { phase: 'needs_you', rank: 1 });
+
+    machines.push({ id: 'm2', name: 'Laptop' });
+    const pMachines = adapter.project(makeInput('all'));
+    assert.equal(pMachines.counts.machineCount, 2, 'in-place machines array mutation must reflect immediately');
+
+    interactions.push({ id: 'ix-1', machine_id: 'm1', session_id: 's1', kind: 'permission' });
+    const pInteractions = adapter.project(makeInput('all'));
+    assert.equal(pInteractions.counts.interactionCount, 1, 'in-place interactions array mutation must reflect immediately');
 
     // Digest differentiates single-character changes cleanly
     assert.notEqual(sortPayloadDigest('{"sessions":[{"id":"a"}]}'), sortPayloadDigest('{"sessions":[{"id":"b"}]}'));
 
-    // 4) clearAgentListSortCaches() invalidates both LRU and tick caches
+    // 5) clearAgentListSortCaches() invalidates LRU cache
+    const callsBeforeClear = coreCalls;
     clearAgentListSortCaches();
     assert.equal(adapter.cacheStats().size, 0);
     adapter.project(makeInput('all'));
-    assert.equal(coreCalls, 5);
-    assert.equal(adapter.cacheStats().rowSerializations, 200);
+    assert.equal(coreCalls, callsBeforeClear + 1);
   } finally {
     adapter.dispose();
   }
@@ -821,6 +906,23 @@ test('Production wiring and ohosTest benchmark registration maintain all archite
   assert.ok(entrySrc.includes('nativeMemoryOptimizer.handleMemoryLevel('));
   assert.ok(entrySrc.includes('appMemoryOptimizer.evictFilePages('));
   assert.ok(entrySrc.includes('appMemoryOptimizer.evictModuleFilePages('));
+  // P4: onMemoryLevel delegates cache trimming to client.trimMemory(level) without duplicate calls
+  const memLevelIdx = entrySrc.indexOf('onMemoryLevel(');
+  const memLevelBody = entrySrc.slice(memLevelIdx, entrySrc.indexOf('\n  }', memLevelIdx) + 4);
+  assert.equal(memLevelBody.includes('clearAgentListSortCaches()'), false, 'onMemoryLevel must not duplicate trim-hook cache clears');
+  assert.equal(memLevelBody.includes('clearNativeCoreCaches()'), false, 'onMemoryLevel must not duplicate trim-hook cache clears');
+
+  // B4: memory_optimizer.json rawfile config present with valid .so entries
+  const memOptJson = JSON.parse(readFileSync(new URL('../entry/src/main/resources/rawfile/memory_optimizer.json', import.meta.url), 'utf8'));
+  assert.ok(Array.isArray(memOptJson.evictFilePages) && memOptJson.evictFilePages.length >= 3);
+  for (const name of memOptJson.evictFilePages) {
+    assert.equal(isValidEvictableFileName(name), true, `invalid memory_optimizer.json entry: ${name}`);
+  }
+
+  // P7: NativeMemoryOptimizer checks typeof appMemoryOptimizer?.evictFilePages / evictModuleFilePages
+  const memOptSrc = readEts('main/ets/platform/NativeMemoryOptimizer.ets');
+  assert.ok(memOptSrc.includes("typeof appMemoryOptimizer?.evictFilePages === 'function'"));
+  assert.ok(memOptSrc.includes("typeof appMemoryOptimizer?.evictModuleFilePages === 'function'"));
 
   const convSrc = readEts('main/ets/components/Conversation.ets');
   for (const tpl of ["'message'", "'message_user'", "'message_work'", "'message_event'", "'message_engine_switch'"]) {
@@ -828,19 +930,27 @@ test('Production wiring and ohosTest benchmark registration maintain all archite
   }
   assert.ok(convSrc.includes('RepeatMemOptStrategy.ENABLE_AUTO_CACHE_OPTIMIZATION'));
 
+  // B2: Outer Repeat<AgentTaskSection> stays non-virtual with Wave 29B taskSectionKey + hasSessionRow;
+  // inner AgentTaskGroupRows filters visibleTaskLines via hasSessionRow and virtualizes ListItems 1:1.
   const agentListSrc = readEts('main/ets/components/AgentListPage.ets');
   assert.ok(agentListSrc.includes('this.taskSectionKey(section)'), 'Wave 29B taskSectionKey must be preserved');
-  assert.ok(agentListSrc.includes('totalCount: this.taskSections.length'), 'todo/direction sections must use virtualScroll');
+  assert.ok(agentListSrc.includes('hasSessionRow:(key:string):boolean=>this.taskRowsByKey.has(key)'), 'AgentListPage must pass hasSessionRow');
+  assert.equal(agentListSrc.includes('totalCount: this.taskSections.length'), false, 'outer Repeat<AgentTaskSection> must not use virtualScroll');
   assert.ok(agentListSrc.includes('RepeatMemOptStrategy.ENABLE_AUTO_CACHE_OPTIMIZATION'));
 
   const taskGroupSrc = readEts('main/ets/components/AgentTaskGroupRows.ets');
   assert.ok(taskGroupSrc.includes('visibleTaskLines'));
+  assert.ok(taskGroupSrc.includes('hasSessionRow'));
+  assert.ok(taskGroupSrc.includes('totalCount: this.visibleTaskLines.length'));
   assert.ok(taskGroupSrc.includes('RepeatMemOptStrategy.ENABLE_AUTO_CACHE_OPTIMIZATION'));
 
   const perfTestSrc = readEts('ohosTest/ets/test/PerformanceAndLeaks.test.ets');
   assert.ok(perfTestSrc.includes('jsLeakWatcher'));
   assert.ok(perfTestSrc.includes('hidebug'));
   assert.ok(perfTestSrc.includes('libpersona_core_ohos.so'));
+  assert.ok(perfTestSrc.includes('sort_500_warm_hit'));
+  assert.ok(perfTestSrc.includes('sort_500_secondary_filter'));
+  assert.ok(perfTestSrc.includes('console.info('));
 
   const listTestSrc = readEts('ohosTest/ets/test/List.test.ets');
   assert.ok(listTestSrc.includes('performanceAndLeaksTests'));
@@ -848,6 +958,11 @@ test('Production wiring and ohosTest benchmark registration maintain all archite
   const testAbilitySrc = readEts('ohosTest/ets/testability/TestAbility.ets');
   assert.ok(testAbilitySrc.includes("fixtureArgument('perfBench')"));
   assert.ok(testAbilitySrc.includes('performanceAndLeaksTests()'));
+
+  // P6: CoreProjections has no unused invokeCore* wrappers or duplicate displayAnswerCache
+  const projSrc = readEts('main/ets/core/CoreProjections.ts');
+  assert.equal(projSrc.includes('invokeCore'), false, 'unused invokeCore* wrappers must be pruned');
+  assert.equal(projSrc.includes('displayAnswerCache'), false, 'duplicate displayAnswerCache must be pruned');
 
   // CoreProjections clean reset sanity
   clearCoreProjectionCaches();

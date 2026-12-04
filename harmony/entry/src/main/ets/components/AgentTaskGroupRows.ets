@@ -30,6 +30,7 @@ export struct AgentTaskGroupRows {
   @Param phone: boolean = false;
   @Event onOpen: (row: ResourceRow) => void = () => {};
   @Event onOpenTodo: (row: ResourceRow) => void = () => {};
+  @Param hasSessionRow: ((key: string) => boolean) | undefined = undefined;
   @BuilderParam rowContent: (row: ResourceRow, depth: number) => void;
   @Local tip: string = '';
   @Local environment: NativeEnvironment = nativeEnvironment;
@@ -122,11 +123,17 @@ export struct AgentTaskGroupRows {
     for (let i = 0; i < this.section.lines.length; i++) {
       const line = this.section.lines[i];
       if (line.kind === 'session') {
-        out.push(new RenderedTaskLine('session:' + line.row.key(), true, line.row, line.depth, line));
+        const parentKey = line.row.key();
+        if (!this.hasSessionRow || this.hasSessionRow(parentKey)) {
+          out.push(new RenderedTaskLine('session:' + parentKey, true, line.row, line.depth, line));
+        }
         const children = this.workspace.expandedChildren(line.row);
         for (let c = 0; c < children.length; c++) {
           const child = children[c];
-          out.push(new RenderedTaskLine('child:' + line.row.key() + ':' + child.key(), true, child, line.depth + 1));
+          const childKey = child.key();
+          if (!this.hasSessionRow || this.hasSessionRow(childKey)) {
+            out.push(new RenderedTaskLine('child:' + parentKey + ':' + childKey, true, child, line.depth + 1));
+          }
         }
       } else {
         out.push(new RenderedTaskLine(line.kind + ':' + line.row.key(), false, line.row, line.depth, line));

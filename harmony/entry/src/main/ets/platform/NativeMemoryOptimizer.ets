@@ -55,11 +55,27 @@ function defaultCanUseCapability(syscap: string): boolean {
   return true;
 }
 
+function buildDefaultBackend(): MemoryOptimizerBackend {
+  const backend: MemoryOptimizerBackend = {
+    canUseCapability: defaultCanUseCapability
+  };
+  try {
+    if (typeof appMemoryOptimizer?.evictFilePages === 'function') {
+      backend.evictFilePages = (fileNames: string[]): Promise<void> => appMemoryOptimizer.evictFilePages(fileNames);
+    }
+    if (typeof appMemoryOptimizer?.evictModuleFilePages === 'function') {
+      backend.evictModuleFilePages = (moduleNames: string[]): Promise<void> => appMemoryOptimizer.evictModuleFilePages(moduleNames);
+    }
+  } catch (_) {}
+  return backend;
+}
+
 /**
  * Guarded API 26 `appMemoryOptimizer` wrapper for `UIAbility.onMemoryLevel`.
  * - Moderate (`MEMORY_LEVEL_MODERATE = 0`): runs disposable JS cache trim listeners.
  * - Low (`MEMORY_LEVEL_LOW = 1`): trims caches + requests `evictFilePages` for native `.so` libraries.
- * - Critical (`MEMORY_LEVEL_CRITICAL = 2`): trims caches + `evictFilePages` + guarded `evictModuleFilePages`.
+ * - Critical (`MEMORY_LEVEL_CRITICAL = 2`): trims caches + `evictFilePages` + guarded `evictModuleFilePages`
+ *   backed by `resources/rawfile/memory_optimizer.json`.
  */
 export class NativeMemoryOptimizer {
   private readonly backend: MemoryOptimizerBackend;
@@ -74,11 +90,7 @@ export class NativeMemoryOptimizer {
     files: readonly string[] = NATIVE_EVICTABLE_LIBRARIES,
     modules: readonly string[] = NATIVE_EVICTABLE_MODULES
   ) {
-    this.backend = backend ?? {
-      canUseCapability: defaultCanUseCapability,
-      evictFilePages: (fileNames: string[]): Promise<void> => appMemoryOptimizer.evictFilePages(fileNames),
-      evictModuleFilePages: (moduleNames: string[]): Promise<void> => appMemoryOptimizer.evictModuleFilePages(moduleNames)
-    };
+    this.backend = backend ?? buildDefaultBackend();
     this.evictableFiles = filterValidEvictableFiles(files);
     this.evictableModules = modules.filter((name: string): boolean => !!(name && name.trim()));
   }

@@ -3174,13 +3174,9 @@ export struct AgentListPage {
           Repeat<AgentTaskSection>(this.taskSections).each((entry:RepeatItem<AgentTaskSection>) => {
             AgentTaskGroupRows({section:entry.item,workspace:this.workspace,phone:this.compactRoot && !this.rail,onOpen:(row:ResourceRow)=>this.openRow(row),
               onOpenTodo:(row:ResourceRow)=>this.onOpenTodo(row),
+              hasSessionRow:(key:string):boolean=>this.taskRowsByKey.has(key),
               rowContent:(row:ResourceRow,depth:number):void=>this.taskRow(row,depth)})
           }).key((section:AgentTaskSection)=>this.taskSectionKey(section))
-            .virtualScroll({
-              totalCount: this.taskSections.length,
-              reusable: false,
-              memoryOptimizationStrategy: RepeatMemOptStrategy.ENABLE_AUTO_CACHE_OPTIMIZATION
-            })
         } else if (!this.workspace.hasRows() && !this.workspace.loading && !this.workspace.awaitingSource()) ListItem() {
           PersonaEmptyState({
             symbol: this.workspace.search ? Symbols.search : Symbols.agents,

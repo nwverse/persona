@@ -196,18 +196,20 @@ export function projectViewedImagesLine(items: readonly TranscriptItem[], lineId
       const payload: Record<string, Object> = { items: Array.from(items) as Object };
       if (lineId !== undefined) payload['line_id'] = lineId;
       const raw = hook(JSON.stringify(payload));
-      if (!raw || raw === 'null') return undefined;
-      const parsed = JSON.parse(raw) as Object | null;
-      if (parsed === null) return undefined;
-      if (typeof parsed === 'object' && !Array.isArray(parsed)) {
-        const rec = parsed as Record<string, Object>;
-        if (typeof rec['id'] === 'string' && Array.isArray(rec['image_ids']) && rec['type'] === 'viewed') {
-          return {
-            id: rec['id'] as string,
-            image_ids: (rec['image_ids'] as Object[]).map((v: Object): string => String(v)),
-            is_input: rec['is_input'] === true,
-            type: 'viewed'
-          };
+      if (raw === 'null') return undefined;
+      if (raw) {
+        const parsed = JSON.parse(raw) as Object | null;
+        if (parsed === null) return undefined;
+        if (typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const rec = parsed as Record<string, Object>;
+          if (typeof rec['id'] === 'string' && Array.isArray(rec['image_ids']) && rec['type'] === 'viewed') {
+            return {
+              id: rec['id'] as string,
+              image_ids: (rec['image_ids'] as Object[]).map((v: Object): string => String(v)),
+              is_input: rec['is_input'] === true,
+              type: 'viewed'
+            };
+          }
         }
       }
     } catch (error) {

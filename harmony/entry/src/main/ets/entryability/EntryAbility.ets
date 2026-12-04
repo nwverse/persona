@@ -381,13 +381,16 @@ export default class EntryAbility extends UIAbility {
     }
   }
   onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
+    // client.trimMemory(level) invokes the registered memory trim hook (clearAgentListSortCaches + clearNativeCoreCaches).
     client.trimMemory(level);
-    clearAgentListSortCaches();
-    clearNativeCoreCaches();
     nativeMemoryOptimizer.handleMemoryLevel(
       level,
-      (files: string[]): Promise<void> => appMemoryOptimizer.evictFilePages(files),
-      (modules: string[]): Promise<void> => appMemoryOptimizer.evictModuleFilePages(modules)
+      typeof appMemoryOptimizer?.evictFilePages === 'function'
+        ? (files: string[]): Promise<void> => appMemoryOptimizer.evictFilePages(files)
+        : undefined,
+      typeof appMemoryOptimizer?.evictModuleFilePages === 'function'
+        ? (modules: string[]): Promise<void> => appMemoryOptimizer.evictModuleFilePages(modules)
+        : undefined
     );
   }
   onWindowStageDestroy(): void { nativeEnvironment.unbindWindow(); }

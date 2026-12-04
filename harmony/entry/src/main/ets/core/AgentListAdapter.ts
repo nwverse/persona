@@ -11,7 +11,7 @@ export interface AgentListSortCacheStats {
   readonly misses: number;
   readonly size: number;
   readonly rowSerializations: number;
-  readonly tickPayloadReuses: number;
+  readonly internalPassReuses: number;
 }
 
 interface SortCacheEntry {
@@ -19,19 +19,6 @@ interface SortCacheEntry {
   readonly head: string;
   readonly tail: string;
   readonly rawResult: string;
-}
-
-interface TickPayloadCache {
-  readonly rowsRef: AgentListRow[];
-  readonly rowRawRefs: Record<string, Object>[];
-  readonly rowSourceRaws: string[];
-  readonly rowFingerprints: string[];
-  readonly rowRawJson: string[];
-  readonly baseSessionsJson: string;
-  readonly machinesRef: Record<string, Object>[];
-  readonly machinesJson: string;
-  readonly interactionsRef: Record<string, Object>[] | undefined;
-  readonly interactionsJson: string;
 }
 
 const MAX_SORT_CACHE_ENTRIES: number = 32;
@@ -55,7 +42,7 @@ export function sortPayloadDigest(value: string): string {
   return h1.toString(36) + ':' + h2.toString(36) + ':' + h3.toString(36) + ':' + String(len);
 }
 
-/** Clears disposable sort and tick-serialization caches across active `CoreAgentListAdapter` instances on memory pressure. */
+/** Clears disposable sort caches across active `CoreAgentListAdapter` instances on memory pressure. */
 export function clearAgentListSortCaches(): void {
   trackedAdapters.forEach((adapter: CoreAgentListAdapter): void => {
     adapter.clearCache();
@@ -82,33 +69,13 @@ function emptyQuickBucketFrom(base: CoreAgentListProjection): CoreAgentListProje
   return next;
 }
 
-function rowSourceRawString(row: AgentListRow): string {
-  const src = row.source as Record<string, Object> | undefined;
-  return src && typeof src['raw'] === 'string' ? (src['raw'] as string) : '';
-}
-
-function rowFastFingerprint(row: AgentListRow): string {
-  const raw = row.raw;
-  return (
-    row.id + '|' +
-    rowText(raw, 'state') + '|' +
-    rowText(raw, 'updated_at') + '|' +
-    rowText(raw, 'pane_id') + '|' +
-    rowText(raw, 'title') + '|' +
-    (row.familyRoot || '') + '|' +
-    (row.familyState || '')
-  );
-}
-
 /** The production adapter has one sorter: the shared Rust core. */
 export class CoreAgentListAdapter implements AgentListAdapter {
   private readonly sortCache: Map<string, SortCacheEntry> = new Map<string, SortCacheEntry>();
-  private tickCache: TickPayloadCache | undefined = undefined;
-  private tickFlushScheduled: boolean = false;
   private cacheHits: number = 0;
   private cacheMisses: number = 0;
   private rowSerializationCount: number = 0;
-  private tickReuseCount: number = 0;
+  private internalPassReuseCount: number = 0;
 
   constructor() {
     if (trackedAdapters.size >= MAX_TRACKED_ADAPTERS) {
@@ -120,7 +87,6 @@ export class CoreAgentListAdapter implements AgentListAdapter {
 
   clearCache(): void {
     this.sortCache.clear();
-    this.tickCache = undefined;
   }
 
   /** Releases caches and unregisters this instance from global memory-trim tracking (zero retained references). */
@@ -135,89 +101,31 @@ export class CoreAgentListAdapter implements AgentListAdapter {
       misses: this.cacheMisses,
       size: this.sortCache.size,
       rowSerializations: this.rowSerializationCount,
-      tickPayloadReuses: this.tickReuseCount
+      internalPassReuses: this.internalPassReuseCount
     };
   }
 
-  private scheduleTickReset(): void {
-    if (this.tickFlushScheduled) return;
-    this.tickFlushScheduled = true;
-    Promise.resolve().then((): void => {
-      this.tickFlushScheduled = false;
-      this.tickCache = undefined;
-    });
-  }
-
-  private resolveTickPayload(
-    rows: AgentListRow[],
-    machines: Record<string, Object>[],
-    interactions: Record<string, Object>[] | undefined
-  ): TickPayloadCache {
-    const cached = this.tickCache;
-    if (cached && cached.rowsRef === rows && cached.rowRawRefs.length === rows.length &&
-        cached.machinesRef === machines && cached.interactionsRef === interactions) {
-      let unchanged = true;
-      for (let i = 0; i < rows.length; i++) {
-        const row = rows[i];
-        if (cached.rowRawRefs[i] !== row.raw ||
-            cached.rowSourceRaws[i] !== rowSourceRawString(row) ||
-            cached.rowFingerprints[i] !== rowFastFingerprint(row)) {
-          unchanged = false;
-          break;
-        }
-      }
-      if (unchanged) {
-        this.tickReuseCount++;
-        return cached;
-      }
-    }
-
-    const rowRawRefs: Record<string, Object>[] = new Array<Record<string, Object>>(rows.length);
-    const rowSourceRaws: string[] = new Array<string>(rows.length);
-    const rowFingerprints: string[] = new Array<string>(rows.length);
+  private serializeRowsOnce(rows: AgentListRow[]): string[] {
     const rowRawJson: string[] = new Array<string>(rows.length);
     for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      rowRawRefs[i] = row.raw;
-      rowSourceRaws[i] = rowSourceRawString(row);
-      rowFingerprints[i] = rowFastFingerprint(row);
-      rowRawJson[i] = JSON.stringify(row.raw);
+      rowRawJson[i] = JSON.stringify(rows[i].raw);
       this.rowSerializationCount++;
     }
-    const baseSessionsJson = '[' + rowRawJson.join(',') + ']';
-    const machinesJson = cached && cached.machinesRef === machines ? cached.machinesJson : JSON.stringify(machines);
-    const interactionsJson = cached && cached.interactionsRef === interactions
-      ? cached.interactionsJson
-      : JSON.stringify(interactions || []);
-    const built: TickPayloadCache = {
-      rowsRef: rows,
-      rowRawRefs,
-      rowSourceRaws,
-      rowFingerprints,
-      rowRawJson,
-      baseSessionsJson,
-      machinesRef: machines,
-      machinesJson,
-      interactionsRef: interactions,
-      interactionsJson
-    };
-    this.tickCache = built;
-    this.scheduleTickReset();
-    return built;
+    return rowRawJson;
   }
 
   project(input: AgentListInput): CoreAgentListProjection {
     if (!input.includeSourceFilters) {
       const coreInput = coreAgentSortInput(input);
-      const tick = this.resolveTickPayload(input.rows, coreInput.machines, input.interactions);
+      const rowRawJson = this.serializeRowsOnce(input.rows);
       const encoded =
-        '{"sessions":' + tick.baseSessionsJson +
-        ',"machines":' + tick.machinesJson +
+        '{"sessions":[' + rowRawJson.join(',') + ']' +
+        ',"machines":' + JSON.stringify(coreInput.machines) +
         ',"pins":' + JSON.stringify(coreInput.pins) +
         ',"mutes":' + JSON.stringify(coreInput.mutes) +
         ',"hub_preferences":' + JSON.stringify(coreInput.hub_preferences) +
         ',"manager_preferences":' + JSON.stringify(coreInput.manager_preferences) +
-        ',"interactions":' + tick.interactionsJson +
+        ',"interactions":' + JSON.stringify(coreInput.interactions || []) +
         ',"settings":' + JSON.stringify(coreInput.settings) + '}';
       return this.sortEncoded(encoded);
     }
@@ -234,16 +142,17 @@ export class CoreAgentListAdapter implements AgentListAdapter {
     baseInput.settings['quick'] = 'all';
     baseInput.settings['inventory'] = true;
 
-    // Pre-serialize invariant sections and per-row JSON once across primary, filter, family and attention passes.
-    const tick = this.resolveTickPayload(input.rows, baseInput.machines, input.interactions);
+    // Serialize rows, machines, preferences, and interactions freshly ONCE per `project()` call,
+    // and reuse those serialized fragments across all internal filter/family/attention passes.
+    const rowRawJson = this.serializeRowsOnce(input.rows);
+    const baseSessionsJson = '[' + rowRawJson.join(',') + ']';
     const sharedTail =
-      ',"machines":' + tick.machinesJson +
+      ',"machines":' + JSON.stringify(baseInput.machines) +
       ',"pins":' + JSON.stringify(baseInput.pins) +
       ',"mutes":' + JSON.stringify(baseInput.mutes) +
       ',"hub_preferences":' + JSON.stringify(baseInput.hub_preferences) +
       ',"manager_preferences":' + JSON.stringify(baseInput.manager_preferences) +
-      ',"interactions":' + tick.interactionsJson;
-    const baseSessionsJson = tick.baseSessionsJson;
+      ',"interactions":' + JSON.stringify(baseInput.interactions || []);
 
     const base = this.sortEncoded('{"sessions":' + baseSessionsJson + sharedTail + ',"settings":' + JSON.stringify(baseInput.settings) + '}');
     if (!base.filtered) throw new Error('missing_core_inventory');
@@ -259,7 +168,7 @@ export class CoreAgentListAdapter implements AgentListAdapter {
       if (origin && (row.familyRoot || row.raw['nested_subtask'] !== true)) paneOwners[origin].add(row.familyRoot || row.id);
       if (sourceFilter && (origin === input.quick || kept.has(row.id))) {
         selected.push(row.raw);
-        selectedJson.push(tick.rowRawJson[i]);
+        selectedJson.push(rowRawJson[i]);
       }
     }
     counts['feishu'] = paneOwners.feishu.size;
@@ -271,6 +180,7 @@ export class CoreAgentListAdapter implements AgentListAdapter {
       if (selected.length === input.rows.length && base.filtered.length === input.rows.length) {
         shown = base;
       } else {
+        this.internalPassReuseCount++;
         shownSessionsJson = '[' + selectedJson.join(',') + ']';
         shown = this.sortEncoded('{"sessions":' + shownSessionsJson + sharedTail + ',"settings":' + JSON.stringify(baseInput.settings) + '}');
       }
@@ -280,6 +190,7 @@ export class CoreAgentListAdapter implements AgentListAdapter {
       if (base.filtered.length === 0 || (quickBucketCount === 0 && input.kept.length === 0)) {
         shown = emptyQuickBucketFrom(base);
       } else {
+        this.internalPassReuseCount++;
         shown = this.sortEncoded('{"sessions":' + baseSessionsJson + sharedTail + ',"settings":' + JSON.stringify(baseInput.settings) + '}');
       }
     }
@@ -312,7 +223,7 @@ export class CoreAgentListAdapter implements AgentListAdapter {
           rootSessionsJson.push(JSON.stringify(updated));
         } else {
           sessions.push(row.raw);
-          rootSessionsJson.push(tick.rowRawJson[i]);
+          rootSessionsJson.push(rowRawJson[i]);
         }
       }
       const settings: Record<string,Object> = { ...baseInput.settings, query: '', include_filter_counts: false,
@@ -320,6 +231,7 @@ export class CoreAgentListAdapter implements AgentListAdapter {
       delete settings['filter_families'];
       groupedInput = { ...baseInput, sessions, settings };
       groupedSessionsJson = '[' + rootSessionsJson.join(',') + ']';
+      this.internalPassReuseCount++;
       const grouped = this.sortEncoded('{"sessions":' + groupedSessionsJson + sharedTail + ',"settings":' + JSON.stringify(settings) + '}');
       grouped.unread_shown = shown.unread_shown;
       grouped.matchedMembers = members;
@@ -327,6 +239,7 @@ export class CoreAgentListAdapter implements AgentListAdapter {
     }
     if ((input.grouping === 'machine' || input.grouping === 'space') && !input.query &&
         (input.quick === 'all' || input.quick === 'needsYou') && Number(counts['needsYou']) > 0) {
+      this.internalPassReuseCount++;
       const attentionSettings = { ...groupedInput.settings, grouping: 'state', quick: 'needsYou', kept: [] };
       const attention = this.sortEncoded('{"sessions":' + groupedSessionsJson + sharedTail + ',"settings":' + JSON.stringify(attentionSettings) + '}')
         .groups.find((group) => group.id === 'state/needs');

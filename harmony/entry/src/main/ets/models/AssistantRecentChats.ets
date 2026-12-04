@@ -437,24 +437,7 @@ export function assistantSidebarChats(conversations: ResourceRow[], main: string
     const row = leadRows.get(id);
     if (row) { result.directions.push(row); leadRows.delete(id); }
   }
-  const ordered = newestChats(result.recent);
-  if (ordered.length > 0) {
-    const bySlot = new Map<string, ResourceRow>();
-    const orderedKeys: string[] = [];
-    for (let i = 0; i < ordered.length; i++) {
-      const row = ordered[i];
-      const slotKey = String(i) + ':' + (row.session || row.id);
-      bySlot.set(slotKey, row);
-      orderedKeys.push(slotKey);
-    }
-    const shownKeys = selectShownRecentConversations(orderedKeys, '', orderedKeys, 5);
-    const selected: ResourceRow[] = [];
-    for (let i = 0; i < shownKeys.length; i++) {
-      const row = bySlot.get(shownKeys[i]);
-      if (row) selected.push(row);
-    }
-    result.recent = selected;
-  }
+  result.recent = newestChats(result.recent).slice(0, 5);
   return result;
 }
 

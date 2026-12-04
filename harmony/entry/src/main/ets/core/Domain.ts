@@ -1901,7 +1901,7 @@ function projectCoreTurnsFallback(items: readonly TranscriptItem[], frozen?: Dom
           supervision: isSupervisionItemFallback(item),
           wake: item.wake === true,
           refusal: item['model_refusal'] !== undefined && item['model_refusal'] !== null,
-          interrupt: item['task'] === undefined && typeof item.text === 'string' && item.text.includes('中断'),
+          interrupt: (item['task'] === undefined || item['task'] === null) && typeof item.text === 'string' && item.text.includes('中断'),
           start: ts,
           end: ts,
           tools: 0,
@@ -2074,7 +2074,7 @@ function projectCoreTaskIndexFallback(items: readonly TranscriptItem[]): DomainC
       }
       const isAgentTask = task?.['kind'] === 'agent';
       const text = typeof item.text === 'string' ? item.text : '';
-      const isReceipt = (!isAgentTask || ((task?.['status'] === 'running' || task?.['status'] === 'waiting') && task?.['detail'] === undefined)) &&
+      const isReceipt = (!isAgentTask || ((task?.['status'] === 'running' || task?.['status'] === 'waiting') && (task?.['detail'] === undefined || task?.['detail'] === null))) &&
         (text.startsWith('Async agent launched successfully') || text.includes('moved to the background (ID:'));
       if (isAgentTask && !isReceipt) continue;
       if (!id || !text) continue;
@@ -2128,6 +2128,10 @@ function projectCoreTaskIndexFallback(items: readonly TranscriptItem[]): DomainC
   };
 }
 
+function isPlainObjectRecord(value: Object | undefined | null): boolean {
+  return value !== undefined && value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 /**
  * Projects background task/call index matching `persona_core::task_index::project`.
  * Delegates to `libpersona_core_ohos.so` (`coreProjectTaskIndex`) when registered.
@@ -2137,7 +2141,12 @@ export function projectCoreTaskIndex(items: readonly TranscriptItem[]): DomainCo
   if (hook) {
     try {
       const parsed = JSON.parse(hook(JSON.stringify({ items: Array.from(items) as Object }))) as Record<string, Object>;
-      if (parsed && Array.isArray(parsed['started'])) {
+      if (parsed &&
+          Array.isArray(parsed['started']) &&
+          isPlainObjectRecord(parsed['calls']) &&
+          isPlainObjectRecord(parsed['descriptions']) &&
+          isPlainObjectRecord(parsed['started_at']) &&
+          isPlainObjectRecord(parsed['statuses'])) {
         return parsed as Object as DomainCoreTaskIndex;
       }
     } catch (_) {}

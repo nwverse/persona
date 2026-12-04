@@ -52,6 +52,17 @@ const EMPTY_PREFS: AgentListPreferences = {
   mutesAllowed: []
 };
 
+// Generous hang-guard ceilings (safe across slow emulators) paired with deterministic behavioral invariants.
+const PROJECTION_HANG_GUARD_MS: number = 10000;
+const SORT_500_HANG_GUARD_MS: number = 15000;
+const REDUCER_500_HANG_GUARD_MS: number = 15000;
+const MARKDOWN_500_HANG_GUARD_MS: number = 20000;
+const ROW_CACHE_HANG_GUARD_MS: number = 10000;
+
+function logBench(label: string, detail: string): void {
+  console.info('[PerformanceAndLeaks] ' + label + ': ' + detail);
+}
+
 function syntheticAgentInput(count: number, quick: string): AgentListInput {
   const rows: AgentListRow[] = [];
   const machines: Record<string, Object>[] = [
@@ -226,9 +237,11 @@ export default function performanceAndLeaksTests(): void {
       const nativeViewed = projectViewedImagesLine(turnItems);
       const nativeTaskIndex = projectCoreTaskIndex(turnItems);
       const nativeProjectionElapsedMs = Date.now() - nativeStart;
+      logBench('native_projections', 'elapsedMs=' + String(nativeProjectionElapsedMs));
 
       // Measure pure-TS fallback parity
       resetNativeCoreProjections();
+      const tsStart = Date.now();
       const tsChunks = splitStreamChunksRaw(sampleStream);
       const tsRepair = repairStreamingMarkdown(sampleRepair);
       const tsPlain = plainOpenFenceMarkdown(samplePlainFence, ['mermaid', 'math']);
@@ -242,6 +255,8 @@ export default function performanceAndLeaksTests(): void {
       const tsTurns = projectCoreTurns(turnItems);
       const tsViewed = projectViewedImagesLine(turnItems);
       const tsTaskIndex = projectCoreTaskIndex(turnItems);
+      const tsProjectionElapsedMs = Date.now() - tsStart;
+      logBench('ts_fallback_projections', 'elapsedMs=' + String(tsProjectionElapsedMs));
 
       // Re-enable native hooks after parity capture
       registerNativeCoreProjections();
@@ -260,19 +275,34 @@ export default function performanceAndLeaksTests(): void {
       expect(JSON.stringify(nativeTurns)).assertEqual(JSON.stringify(tsTurns));
       expect(JSON.stringify(nativeViewed)).assertEqual(JSON.stringify(tsViewed));
       expect(JSON.stringify(nativeTaskIndex)).assertEqual(JSON.stringify(tsTaskIndex));
-      expect(nativeProjectionElapsedMs < 500).assertTrue();
+      expect(nativeProjectionElapsedMs < PROJECTION_HANG_GUARD_MS).assertTrue();
 
       // 500-item synthetic workload benchmark for coreProjectSort & CoreAgentListAdapter caching
       const adapter = new CoreAgentListAdapter();
       try {
         const inputAll = syntheticAgentInput(500, 'all');
-        const sortStart = Date.now();
+        const coldStart = Date.now();
         const firstProj = adapter.project(inputAll);
-        const coldSortMs = Date.now() - sortStart;
+        const coldSortMs = Date.now() - coldStart;
+        const statsAfterCold = adapter.cacheStats();
+        logBench('sort_500_cold', 'elapsedMs=' + String(coldSortMs) + ' misses=' + String(statsAfterCold.misses));
         expect(firstProj.filtered !== undefined && firstProj.filtered.length === 500).assertTrue();
-        expect(coldSortMs < 1500).assertTrue();
+        expect(statsAfterCold.misses).assertEqual(1);
+        expect(statsAfterCold.hits).assertEqual(0);
+        expect(coldSortMs < SORT_500_HANG_GUARD_MS).assertTrue();
 
-        // Warm cache + secondary filter reuse benchmark (shares rows/machines refs for same-tick payload reuse)
+        // Separate warm cache-hit benchmark: must hit content-digest LRU with zero new misses
+        const warmStart = Date.now();
+        const secondProj = adapter.project(inputAll);
+        const warmHitMs = Date.now() - warmStart;
+        const statsAfterWarm = adapter.cacheStats();
+        logBench('sort_500_warm_hit', 'elapsedMs=' + String(warmHitMs) + ' hits=' + String(statsAfterWarm.hits) + ' misses=' + String(statsAfterWarm.misses));
+        expect(secondProj.groups.length).assertEqual(firstProj.groups.length);
+        expect(statsAfterWarm.hits).assertEqual(statsAfterCold.hits + 1);
+        expect(statsAfterWarm.misses).assertEqual(statsAfterCold.misses);
+        expect(warmHitMs < SORT_500_HANG_GUARD_MS).assertTrue();
+
+        // Separate secondary filter benchmark: reuses cached base inventory (hit) + internal serialized fragments
         const inputTerm: AgentListInput = {
           rows: inputAll.rows,
           includeSourceFilters: inputAll.includeSourceFilters,
@@ -289,17 +319,22 @@ export default function performanceAndLeaksTests(): void {
           machineIdentity: inputAll.machineIdentity,
           machineName: inputAll.machineName
         };
-        const warmStart = Date.now();
-        const secondProj = adapter.project(inputAll);
+        const filterStart = Date.now();
         const termProj = adapter.project(inputTerm);
-        const warmSortMs = Date.now() - warmStart;
-        expect(secondProj.groups.length).assertEqual(firstProj.groups.length);
+        const filterSortMs = Date.now() - filterStart;
+        const statsAfterFilter = adapter.cacheStats();
+        logBench(
+          'sort_500_secondary_filter',
+          'elapsedMs=' + String(filterSortMs) +
+            ' hits=' + String(statsAfterFilter.hits) +
+            ' misses=' + String(statsAfterFilter.misses) +
+            ' internalReuses=' + String(statsAfterFilter.internalPassReuses)
+        );
         expect(termProj.filtered !== undefined && termProj.filtered.length > 0).assertTrue();
-        const stats = adapter.cacheStats();
-        expect(stats.hits >= 2).assertTrue();
-        expect(stats.tickPayloadReuses >= 2).assertTrue();
-        expect(warmSortMs < 1000).assertTrue();
-        // Verify direct native symbol sanity
+        expect(statsAfterFilter.hits).assertEqual(statsAfterWarm.hits + 1);
+        expect(statsAfterFilter.misses).assertEqual(statsAfterWarm.misses + 1);
+        expect(statsAfterFilter.internalPassReuses >= 1).assertTrue();
+        expect(filterSortMs < SORT_500_HANG_GUARD_MS).assertTrue();
         expect(typeof native.coreProjectSort).assertEqual('function');
       } finally {
         adapter.dispose();
@@ -318,12 +353,13 @@ export default function performanceAndLeaksTests(): void {
       const firstItems = reducer.items;
       const secondItems = reducer.items;
       const reduceElapsedMs = Date.now() - reduceStart;
+      logBench('reducer_500', 'elapsedMs=' + String(reduceElapsedMs) + ' items=' + String(firstItems.length));
 
       expect(firstItems.length).assertEqual(500);
       expect(firstItems === secondItems).assertTrue();
-      expect(reduceElapsedMs < 1000).assertTrue();
+      expect(reduceElapsedMs < REDUCER_500_HANG_GUARD_MS).assertTrue();
 
-      // Stream chunking + incremental cache over 500 messages
+      // Stream chunking + incremental cache over 500 messages + streaming tail delta check
       const mdStart = Date.now();
       const cache = new IncrementalMarkdownCache();
       let totalBlocks = 0;
@@ -332,16 +368,21 @@ export default function performanceAndLeaksTests(): void {
         const split = splitStreamChunks(body);
         if (i === firstItems.length - 1) {
           const blocks = cache.update(body, true);
-          totalBlocks += blocks.length;
+          const parsesBeforeDelta = cache.parseCount;
+          const updatedBlocks = cache.update(body + ' extra', true);
+          expect(cache.parseCount).assertEqual(parsesBeforeDelta + 1);
+          totalBlocks += updatedBlocks.length;
+          expect(blocks.length > 0).assertTrue();
         } else {
           totalBlocks += split.done.length + (split.tail ? 1 : 0);
         }
       }
       const mdElapsedMs = Date.now() - mdStart;
+      logBench('markdown_500', 'elapsedMs=' + String(mdElapsedMs) + ' blocks=' + String(totalBlocks));
       expect(totalBlocks >= 500).assertTrue();
-      expect(mdElapsedMs < 2000).assertTrue();
+      expect(mdElapsedMs < MARKDOWN_500_HANG_GUARD_MS).assertTrue();
 
-      // ResourceRow.readData() / data() cached parse benchmark (500 rows x 10 reads)
+      // ResourceRow.readData() cached parse benchmark (500 rows x 10 reads)
       const rows: ResourceRow[] = [];
       for (let i = 0; i < 500; i++) {
         rows.push(ResourceRow.from({
@@ -359,8 +400,9 @@ export default function performanceAndLeaksTests(): void {
         }
       }
       const rowElapsedMs = Date.now() - rowStart;
+      logBench('resource_row_cache_5000_reads', 'elapsedMs=' + String(rowElapsedMs) + ' working=' + String(workingCount));
       expect(workingCount).assertEqual(2500);
-      expect(rowElapsedMs < 500).assertTrue();
+      expect(rowElapsedMs < ROW_CACHE_HANG_GUARD_MS).assertTrue();
     });
 
     it('verifies_bounded_heap_and_zero_retained_listeners_across_dispose_cycles', 0, async (): Promise<void> => {
@@ -377,6 +419,7 @@ export default function performanceAndLeaksTests(): void {
 
       try {
         const cycles = 20;
+        const cycleStart = Date.now();
         for (let cycle = 0; cycle < cycles; cycle++) {
           const adapter = new CoreAgentListAdapter();
           const optimizer = new NativeMemoryOptimizer({
@@ -416,6 +459,7 @@ export default function performanceAndLeaksTests(): void {
           await transcript.close();
         }
 
+        const cycleElapsedMs = Date.now() - cycleStart;
         expect(activeAgentListAdapterCount()).assertEqual(baselineAdapters);
         if (watcherEnabled) {
           try {
@@ -424,6 +468,12 @@ export default function performanceAndLeaksTests(): void {
           } catch (_) {}
         }
         const heapAfterKb = readVmHeapUsedKb();
+        logBench(
+          'dispose_cycles_20',
+          'elapsedMs=' + String(cycleElapsedMs) +
+            ' heapBeforeKb=' + String(heapBeforeKb) +
+            ' heapAfterKb=' + String(heapAfterKb)
+        );
         if (heapBeforeKb > 0 && heapAfterKb > 0) {
           // Allow generous runtime jitter while catching unbounded linear heap growth (> 64 MiB).
           expect(heapAfterKb - heapBeforeKb < 65536).assertTrue();

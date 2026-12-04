@@ -613,20 +613,30 @@ function projectQuestionAnswerFallback(input: QuestionAnswerInput): QuestionAnsw
   return next;
 }
 
+function isPlainJsonObject(value: Object | undefined | null): boolean {
+  return value !== undefined && value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 /**
  * Pure question-answer state transition matching `persona_core::answer::project`.
  * Delegates to `libpersona_core_ohos.so` (`coreProjectAnswer`) when registered.
+ * Returns `undefined` when the core reports a semantic no-transition error; falls back to TS on bridge errors.
  */
 export function projectQuestionAnswer(input: QuestionAnswerInput): QuestionAnswerTransition | undefined {
   const hook = interactionAnswerCoreHooks.projectAnswer;
   if (hook) {
     try {
       const parsed = JSON.parse(hook(JSON.stringify(input))) as Record<string, Object>;
-      if (parsed && typeof parsed['allowed'] === 'boolean' && typeof parsed['page'] === 'number') {
+      if (parsed &&
+          typeof parsed['allowed'] === 'boolean' &&
+          typeof parsed['page'] === 'number' &&
+          isPlainJsonObject(parsed['picks']) &&
+          isPlainJsonObject(parsed['other'])) {
         return parsed as Object as QuestionAnswerTransition;
       }
-    } catch (_) {
-      return undefined;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (msg.includes('no transition')) return undefined;
     }
   }
   return projectQuestionAnswerFallback(input);
