@@ -7,7 +7,7 @@ import { moduleOn, useModuleStates } from "../../core/module-host";
 import { t } from "../../i18n";
 import { BASE } from "../../lib/base";
 import { settingsHref } from "./nav";
-import { integrationHref, integrationScope } from "./integrations-route";
+import { integrationHref } from "../../lib/settings-href";
 import { SUPERVISE_PURPOSE } from "../../lib/background-supervisor";
 import { api, credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
 import { applyAssistantDictationConfig, type DictationMode } from "../../lib/dictation-config";
@@ -761,7 +761,7 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
   const on = tasks?.filter((task) => task.enabled).length ?? 0;
   const next = tasks ? upcoming(tasks, 1)[0] : undefined;
   const deduplicateInboxForward = info?.integrations_v2 === true && hasInboxSources;
-  const inboxForwardSourcesHref = `${integrationHref({ scope: integrationScope(manager), view: { kind: "data-flow", tab: "rules" }, filter: "all" })}#inbox-todo-forward`;
+  const inboxForwardSourcesHref = `${integrationHref({ kind: "data-flow", tab: "rules" }, manager)}#inbox-todo-forward`;
 
   const hasMeetingsOrRecordings =
     typeof info?.dictation_transcription_mode === "string" || typeof info?.meeting_attendance_default === "string" ||

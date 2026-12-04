@@ -17,6 +17,7 @@ import { href, navigate, onLinkClick } from "../../lib/router";
 import { openedInInbox, openedItemState } from "../../lib/inbox-nav";
 import { restoreListScroll, useInboxListScroll, useInboxView } from "../../lib/inbox-view-memory";
 import { useInboxSources } from "../../lib/inbox-sources";
+import { integrationHref } from "../../lib/settings-href";
 import { subscriptionsHref, useInboxSourcesShown, useSubscriptionsShown } from "../../lib/subscriptions";
 import { type Manager } from "../../lib/managers";
 import { scoped, useScope, useScoped } from "../../lib/current-assistant";
@@ -605,7 +606,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
               // source subscriptions (#2041): every subscription, with the Inbox's other settings
               // with inbox_sources (#5278): every source of the Inbox, Settings' Inbox Sources (one home for them)
               ...(subscriptionsShown ? [{ key: "subscriptions", label: sourcesShown ? t("inbox-inboxlist.sources") : t("inbox-inboxlist.subscriptions"), icon: "loop" as const,
-                onSelect: () => navigate(sourcesShown ? "/settings?tab=sources" : subscriptionsHref()) }] : []),
+                onSelect: () => navigate(sourcesShown ? integrationHref({ kind: "data-flow" }) : subscriptionsHref()) }] : []),
             ]} />
         )}
         {mutesOpen && <MutesDialog onClose={() => setMutesOpen(false)} />}

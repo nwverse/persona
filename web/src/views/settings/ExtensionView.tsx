@@ -39,7 +39,7 @@ import { chosenManager, defaultKnown, defaultManager, messageManager, otherManag
 import { keepView, NATIVE_UI_VERSION, readKeptView } from "../../lib/extension-view-cache";
 import type { UIRowControl } from "../../lib/extension-ui-v6";
 import { ExtensionSetupNotice } from "./ExtensionSetupNotice";
-import { settingsHref } from "../../lib/settings-href";
+import { integrationHref } from "../../lib/settings-href";
 import { currentLanguage, t } from "../../i18n";
 import { HEALTH_INTAKE_UI, STRENGTH_EVENT } from "../../lib/health-intake-ui";
 import { SUBSCRIPTIONS_UI } from "../../lib/subscriptions-ui";
@@ -159,8 +159,7 @@ export function pageHref(extension: string, ui: string, state?: string): string 
 }
 
 export function openOwnExtensionSettings(extension: string, manager: string, { prefill }: ExtensionSettingsIntent, client?: ScopedAssistantClient) {
-  const href = client?.settingsUrl("extensions", extension) ?? settingsHref("extensions", extension, false, manager);
-  navigate(prefill === undefined ? href : `${href}&set=${encodeURIComponent(prefill)}`);
+  navigate(integrationHref({ kind: "extension", id: extension, prefill }, client?.managerId ?? manager));
 }
 
 /**

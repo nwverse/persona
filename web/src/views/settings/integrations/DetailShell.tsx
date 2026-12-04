@@ -481,6 +481,7 @@ export function openSettingsTarget(
     onSettings(url, manager);
     return;
   }
+  if (url.startsWith("/settings?")) return navigate(url);
   const parsed = settingsTarget(url);
   if (!parsed) return;
   navigate(settingsHref(parsed.tab, parsed.sub, false, manager) + (parsed.anchor ? `#${parsed.anchor}` : ""));

@@ -2,13 +2,14 @@
 // none, and what stays after one ended by itself ("Voice ended · Continue"). Pure; the extension's or the upstream's own
 // words only go under Details (docs/lessons/voice.md "Implementation reminders").
 import { t } from "../../i18n";
-import { ownedSub } from "../../lib/manager-choice";
+import { integrationHref } from "../../lib/settings-href";
+import { otherManager } from "../../lib/manager-choice";
 import type { VoiceAvailability } from "./availability";
 import type { VoiceEnd } from "./conversation";
 
 /** Where "Open settings" goes: an in-app path. */
 export function extensionSettings(id?: string, manager?: string): string {
-  return id ? `/settings?tab=extensions&extension=${encodeURIComponent(ownedSub(id, manager))}` : "/settings?tab=extensions";
+  return id ? integrationHref({ kind: "extension", id }, otherManager(manager)) : integrationHref({ kind: "list" });
 }
 
 export function modelSettings(id: string): string {
