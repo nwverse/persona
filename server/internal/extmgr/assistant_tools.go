@@ -237,7 +237,11 @@ func (h *Manager) assistantToolsKey(ctx context.Context) string {
 		entries = append(entries, entry)
 	}
 	slices.Sort(entries)
-	return strings.Join(entries, "\n")
+	key := strings.Join(entries, "\n")
+	if h.mcpToolsKeyHook != nil {
+		h.mcpToolsKeyHook(key)
+	}
+	return key
 }
 
 // notifyAssistantTools invokes Options.MCPToolsChanged only when the offered set's key differs from the last one
@@ -275,17 +279,19 @@ func (h *Manager) notifyAssistantToolsAfterStarted(ctx context.Context) {
 }
 
 // notifyAssistantToolsNow computes the current key and fires the callback once per distinct key. It must run only
-// after h.started is closed (or from a path whose ready gate is already satisfied). Key computation, comparison and
-// update are serialized by mcpToolsNotifyMu: concurrent deferred-startup and inline notifications cannot both read
-// the old last key and both invoke the callback for the same key, and a slower stale computation cannot overwrite a
-// newer key because each transition is computed and committed under the same lock. The callback runs outside the lock
-// so a re-entrant notification or a slow watcher cannot hold the key state.
+// after h.started is closed (or from a path whose ready gate is already satisfied). The mutex is taken BEFORE the
+// key is computed, so key computation, comparison and commit are one serialized transition: a slow computation for
+// an older offered set cannot finish after a newer-state computation and overwrite mcpToolsLastKey with a stale key
+// (which would make a later real change back to that stale key compare equal and skip the wake). Concurrent
+// deferred-startup and inline notifications therefore commit in computation order and cannot both invoke the
+// callback for the same key. The callback runs outside the lock so a re-entrant notification or a slow watcher cannot
+// hold the key state.
 func (h *Manager) notifyAssistantToolsNow() {
 	if h.opts.MCPToolsChanged == nil {
 		return
 	}
-	key := h.assistantToolsKey(context.Background())
 	h.mcpToolsNotifyMu.Lock()
+	key := h.assistantToolsKey(context.Background())
 	if h.mcpToolsKeyKnown && h.mcpToolsLastKey == key {
 		h.mcpToolsNotifyMu.Unlock()
 		return

@@ -632,6 +632,175 @@ func TestMCPToolsNotifyDedupAtomic(t *testing.T) {
 	}
 }
 
+// waitTestSignal fails the test if ch is not closed within the bounded wait, so a broken handshake fails instead of
+// hanging the package suite.
+func waitTestSignal(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// waitTestGroup waits for wg with a bounded timeout.
+func waitTestGroup(t *testing.T, wg *sync.WaitGroup, what string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// TestMCPToolsNotifyTwoStateInterleave is the deterministic two-offered-set regression for the notification
+// atomicity finding. TestMCPToolsNotifyDedupAtomic hammers concurrent notifications of ONE unchanged key, so it
+// cannot expose a slow computation for an older state committing after a newer-state computation. Here the real
+// mcptest extension supplies two distinct keys (mcptest_find on = keyOn; switched off = keyOff). A gate inside
+// assistantToolsKey stalls the first (older on-state) computation after its key is assembled; the offered set is then
+// flipped to the newer off state and a second notification (plus the flip's own change notification) computes the
+// newer key before the stalled computation is released.
+//
+// With the key computed BEFORE mcpToolsNotifyMu is taken, the stalled older key commits last and overwrites
+// mcpToolsLastKey with the stale on key; a later real change back to that key then compares equal and skips the
+// MCPToolsChanged wake (the reviewer's missed-notification symptom). With the lock taken before computation, the
+// transitions serialize in order: the committed key ends as the current off key, exactly two callbacks fire for the
+// on->off transition, and the subsequent off->on change-back fires a third callback. The gate additionally probes
+// that assistantToolsKey runs with the mutex held, which fails deterministically if the lock is moved back out.
+func TestMCPToolsNotifyTwoStateInterleave(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	mux := h.routes()
+	token := h.cfg.Token
+	installMCPToolsExtension(t, h)
+	waitLong(t, "mcptest_find offered before the two-state interleave", func() bool {
+		_, ao := h.AgentTools(t.Context(), true)
+		return mcpTestHasTool(ao, "mcptest_find")
+	})
+
+	toggleFind := func(on bool) {
+		t.Helper()
+		body := fmt.Sprintf(`{"enabled":%t}`, on)
+		code, out := call(t, mux, "PUT", "/api/v1/extensions/mcptest/-/contributions/mcp_tools/mcptest_find", token, body)
+		if code != 200 {
+			t.Fatalf("toggle mcptest_find enabled=%v: HTTP %d %v", on, code, out)
+		}
+	}
+	findOffered := func() bool { return h.ExtensionAssistantTool("mcptest_find") }
+
+	// Capture the two real keys while no callback/gate is installed, so the setup toggles record no notify state.
+	keyOn := h.assistantToolsKey(context.Background())
+	if keyOn == "" || !strings.Contains(keyOn, "mcptest_find") {
+		t.Fatalf("keyOn must be the non-empty on-state key containing mcptest_find: %q", keyOn)
+	}
+	toggleFind(false)
+	waitLong(t, "mcptest_find removed after switch-off", func() bool { return !findOffered() })
+	keyOff := h.assistantToolsKey(context.Background())
+	if keyOff == keyOn || strings.Contains(keyOff, "mcptest_find") {
+		t.Fatalf("keyOff must differ from keyOn and drop mcptest_find: on=%q off=%q", keyOn, keyOff)
+	}
+	toggleFind(true)
+	waitLong(t, "mcptest_find restored after switch-on", findOffered)
+
+	// Clean notification baseline: the setup toggles ran with Options.MCPToolsChanged == nil and early-returned.
+	h.mcpToolsNotifyMu.Lock()
+	h.mcpToolsLastKey = ""
+	h.mcpToolsKeyKnown = false
+	h.mcpToolsNotifyMu.Unlock()
+
+	var changes atomic.Int32
+	h.opts.MCPToolsChanged = func() { changes.Add(1) }
+
+	// The first key computation (the stalled older on-state one) signals and blocks until the test releases it; every
+	// later computation passes through immediately (a Once would also park the newer computations and serialize the
+	// very interleaving this test needs). The probe asserts the notify mutex is held across key computation.
+	oldInGate := make(chan struct{})
+	releaseOld := make(chan struct{})
+	var gateFirst atomic.Bool
+	h.mcpToolsKeyHook = func(key string) {
+		if h.mcpToolsNotifyMu.TryLock() {
+			// The mutex was free: key computation ran outside the serialized transition (the pre-fix layout).
+			h.mcpToolsNotifyMu.Unlock()
+			t.Errorf("assistantToolsKey computed %q without mcpToolsNotifyMu held", key)
+		}
+		if gateFirst.CompareAndSwap(false, true) {
+			close(oldInGate)
+			<-releaseOld
+		}
+	}
+	t.Cleanup(func() { h.mcpToolsKeyHook = nil })
+
+	var g1 sync.WaitGroup
+	g1.Add(1)
+	go func() { defer g1.Done(); h.notifyAssistantToolsNow() }()
+	waitTestSignal(t, oldInGate, "the older on-state key computation to reach the gate")
+
+	// Flip to the newer off state while the older computation is stalled. The PUT's own change notification joins
+	// the race (it reaches the mutex after the state mutation); run the request in a goroutine because its notify can
+	// park on the mutex the stalled computation holds. Poll the visible offer so the flip is committed before G2.
+	flipRes := make(chan struct {
+		code int
+		out  map[string]any
+	}, 1)
+	go func() {
+		code, out := call(t, mux, "PUT", "/api/v1/extensions/mcptest/-/contributions/mcp_tools/mcptest_find", token, `{"enabled":false}`)
+		flipRes <- struct {
+			code int
+			out  map[string]any
+		}{code, out}
+	}()
+	waitLong(t, "mcptest_find switched off under the stalled computation", func() bool { return !findOffered() })
+
+	var g2 sync.WaitGroup
+	g2.Add(1)
+	go func() { defer g2.Done(); h.notifyAssistantToolsNow() }()
+
+	// Release the stalled older computation; the locked transition serializes G1 before the newer computations.
+	close(releaseOld)
+	waitTestGroup(t, &g1, "the stalled older notification")
+	waitTestGroup(t, &g2, "the newer-state notification")
+	select {
+	case fr := <-flipRes:
+		if fr.code != 200 {
+			t.Fatalf("the interleaving switch-off PUT failed: HTTP %d %v", fr.code, fr.out)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("timed out waiting for the interleaving switch-off request")
+	}
+
+	h.mcpToolsNotifyMu.Lock()
+	lastAfterInterleave := h.mcpToolsLastKey
+	h.mcpToolsNotifyMu.Unlock()
+	if lastAfterInterleave != keyOff {
+		t.Fatalf("after the interleaving the committed key must be the current off-state key %q, got %q: a stale older key overwrote the newer key", keyOff, lastAfterInterleave)
+	}
+	if got := changes.Load(); got != 2 {
+		t.Fatalf("the on->off interleaving fired MCPToolsChanged %d times, want exactly 2 (one for the on transition and one for the off change; the duplicate off computation dedups)", got)
+	}
+
+	// The reviewer's missed-wake symptom: a later real change back to the older (on) key must notify because the
+	// stored key is the current off key rather than the stale on key.
+	h.mcpToolsKeyHook = nil
+	toggleFind(true)
+	waitLong(t, "mcptest_find offered again for the change-back", findOffered)
+	if got := changes.Load(); got != 3 {
+		t.Fatalf("the off->on change-back brought the callback total to %d, want 3: the real change back to the stale key must wake watches", got)
+	}
+	h.mcpToolsNotifyMu.Lock()
+	lastAfterBack := h.mcpToolsLastKey
+	h.mcpToolsNotifyMu.Unlock()
+	if lastAfterBack != keyOn {
+		t.Fatalf("after the change-back the committed key must be keyOn %q, got %q", keyOn, lastAfterBack)
+	}
+
+	// An unchanged re-notification in the on state stays deduplicated.
+	h.notifyAssistantToolsNow()
+	if got := changes.Load(); got != 3 {
+		t.Fatalf("an unchanged on-state re-notification fired %d total callbacks, want 3", got)
+	}
+}
+
 // TestMCPToolsCallerScopeBoundary holds the atomic caller-space/guest authorization in Manager.CallTool: a resolved
 // extension offer is refused for a non-main assistant space and for a guest with the exact boundary sentence and
 // without reaching the program; a main-space owner call and a marker-less direct call still dispatch. The concurrent

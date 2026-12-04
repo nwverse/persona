@@ -155,12 +155,17 @@ type Manager struct {
 	serving atomic.Int64
 	// mcpToolsNotifyMu serializes the offered-key compute/compare/update in notifyAssistantToolsNow so concurrent
 	// deferred-startup and inline notifications cannot both observe the old key, both fire the callback, or let a
-	// stale computation overwrite a newer key (assistant_tools.go). mcpToolsLastKey is the last key whose change was
+	// stale computation overwrite a newer key (assistant_tools.go). The lock is taken BEFORE the key is computed, so
+	// computation itself is part of the serialized transition. mcpToolsLastKey is the last key whose change was
 	// notified and mcpToolsKeyKnown says whether any key has been committed (the initial key may be the empty set,
 	// which must still fire the first notification); the mutex guards both.
 	mcpToolsNotifyMu sync.Mutex
 	mcpToolsLastKey  string
 	mcpToolsKeyKnown bool
+	// mcpToolsKeyHook is a deterministic interleaving seam for the notification regression tests: when non-nil,
+	// assistantToolsKey invokes it with the assembled key while mcpToolsNotifyMu is held (key computation runs
+	// inside the locked transition). Production leaves it nil.
+	mcpToolsKeyHook func(key string)
 
 	opts          Options
 	cfg           *Config
