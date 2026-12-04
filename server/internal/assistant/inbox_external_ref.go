@@ -8,9 +8,9 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/externalbinding/externalbindingadapt"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
-	"github.com/nwverse/persona/server/internal/repositorywire"
 )
 
 func externalNode(kind, id string) assistantwire.ExternalRefNode {
@@ -44,6 +44,8 @@ func setInboxExternalPath(it *InboxItem, via string, thing connector.InboxThing)
 		ref = larkExternalRef(it.Lark, thing)
 	case provider == "github":
 		ref = githubExternalRef(thing)
+	case provider == "gitlab":
+		ref = taskapp.GitLabExternalRef(thing)
 	case it.Source != inboxPostSource && thread != "":
 		if subscription {
 			provider = "subscription"
@@ -90,58 +92,9 @@ func larkExternalRef(lark *InboxLark, thing connector.InboxThing) assistantwire.
 	return ref
 }
 
-func githubExternalRef(thing connector.InboxThing) assistantwire.ExternalRef {
-	// The notification's own object, or the PR associated with its CI
-	// branch, comes from source metadata. A URL in the message is just text.
-	raw := inboxExternalTag(thing.Tags, connector.TagExternalObject)
-	if raw == "" {
-		raw = thing.URL
-	}
-	if raw == "" {
-		raw = thing.OpenURL
-	}
-	ref := assistantwire.ExternalRef{Provider: "github"}
-	u, err := url.Parse(raw)
-	if err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.User == nil && u.Host != "" && u.RawPath == "" {
-		ref.Channel = assistantwire.ExternalChannelID(u.Scheme + "://" + u.Host)
-		path := strings.Trim(u.Path, "/")
-		if strings.EqualFold(u.Hostname(), "api.github.com") {
-			path = strings.TrimPrefix(path, "repos/")
-		}
-		parts := strings.Split(path, "/")
-		if len(parts) >= 2 {
-			ref.Container = externalNode("repository", parts[0]+"/"+parts[1])
-		}
-		if len(parts) >= 4 {
-			switch parts[2] {
-			case "pull", "pulls":
-				ref.Item = externalNode("pull_request", parts[3])
-			case "issues":
-				ref.Item = externalNode("issue", parts[3])
-			}
-		}
-	}
-	if ref.Container == (assistantwire.ExternalRefNode{}) {
-		repo := inboxExternalTag(thing.Tags, connector.TagRepo)
-		if repo == "" {
-			repo, _, _ = strings.Cut(thing.Thread, "#")
-			if _, err := repositorywire.Parse("https://github.com/"+repo, "github"); err != nil {
-				repo = ""
-			}
-		}
-		ref.Container = externalNode("repository", repo)
-	}
-	return ref
-}
+var githubExternalRef = taskapp.GitHubExternalRef
 
-func inboxExternalTag(tags []connector.Tag, key string) string {
-	for _, tag := range tags {
-		if tag.Key == key {
-			return tag.Value
-		}
-	}
-	return ""
-}
+var inboxExternalTag = taskapp.ExternalInboxTag
 
 // Use stable source event ids when present, with the source cursor as fallback.
 // GitHub's notification cursor can hold multiple comments at the same timestamp
