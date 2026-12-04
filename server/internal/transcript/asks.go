@@ -33,12 +33,21 @@ var (
 	askInline = lazyre.NewGated("`[^`\n]*`|https?://\\S+")
 	// Sayings that hand a decision to the user, matched on a lower-cased sentence. Only whole sayings: 要我 alone is in
 	// "需要我们", 告诉我 in "日志告诉我们", 你想 in "如果你想看细节"; a sentence that ends in 吗 is a question anyway.
-	askPhrases = lazyre.NewGated(`要不要|是否(?:需要|要|继续|同意|可以)|你(?:来定|定一下|决定一下|看要不要|看行不行|看怎么样|选一个|选一下)|` +
+	// The whether-words are apart (askWhether).
+	askPhrases = lazyre.NewGated(`你(?:来定|定一下|决定一下|看要不要|看行不行|看怎么样|选一个|选一下)|` +
 		`请(?:确认|选择|决定|告诉我|回复|指示)|告诉我(?:你|一下|要|用|选)|回我一下|你回我|跟我说一声|和我说一声|你(?:选定|定了|确认|同意)(?:后|以后|之后)|` +
 		`选定后|等你(?:决定|确认|回复|拍板)|选哪|哪个方案|哪种方案|` +
 		`\bshould i\b|\bshall i\b|\bdo you want\b|\bwould you like\b|\bwant me to\b|\blet me know\b|\bwhich (?:one|option|approach) (?:do|would|should)\b|` +
 		`\bplease (?:confirm|choose|pick|decide)\b|\byour call\b|` +
 		`ますか|ですか|でしょうか|しましょうか|教えてください|確認してください`)
+	// The whether-words: they ask a yes-or-no question, but also make an indirect one inside a statement that says who
+	// decides ("要不要返工，由负责人决定。": whether to redo it is the person in charge's call, #22188). Such a sentence
+	// asks only when it names no decider but the user (askDecider).
+	askWhether = lazyre.NewGated(`要不要|是否(?:需要|要|继续|同意|可以)`)
+	// Who decides, or what it comes down to: 由 / 等 … 决定 (the verb is needed: 由 and 等 are common), 交给 / 交由 / 留给 …,
+	// 取决于 …. Group 1 or 2 is the decider; a clause ends it.
+	askDecider = lazyre.NewGated(`(?:由|等)([^，,；;。！!？?]{1,10}?)(?:来|去|自行)?(?:决定|定夺|拍板|裁定|判断|定)` +
+		`|(?:交给|交由|留给|取决于)([^，,；;。！!？?]{1,10})`)
 	// Courtesy closers (#4110): a polite, open-ended line an agent ends a finished turn with ("Let me know if you have any
 	// questions.", "Anything else?", "有问题随时告诉我。", "还有什么需要帮忙的吗？", "Would you like me to explain more?").
 	// They offer more but wait on nothing, so they are no question to the user. Matched on a whole lower-cased sentence
@@ -106,11 +115,31 @@ func AskOf(text string) string {
 		return "" // the close says there is nothing else to decide: a saying earlier is an offer, not a question
 	}
 	for i := len(tail) - 1; i >= 0; i-- {
-		if says(askPhrases, i) && !says(askNone, i) && !says(askCourtesy, i) {
+		if (says(askPhrases, i) || says(askWhether, i) && !leftToOthers(tail[i])) && !says(askNone, i) && !says(askCourtesy, i) {
 			return clipAsk(tail[i])
 		}
 	}
 	return ""
+}
+
+// leftToOthers: sentence s names a decider, and none of them is the user (你 / 您 / 主人 / 用户, alone or among others):
+// a whether-word in it is an indirect question, not one put to the user. 由于 ("because") and 等于 ("equals") name nobody.
+func leftToOthers(s string) bool {
+	if !askDecider.MatchString(s) {
+		return false
+	}
+	others := false
+	for _, m := range askDecider.FindAllStringSubmatch(s, -1) {
+		who := strings.TrimSpace(m[1] + m[2])
+		switch {
+		case strings.HasPrefix(who, "于"):
+		case strings.ContainsAny(who, "你您") || strings.Contains(who, "主人") || strings.Contains(who, "用户"):
+			return false
+		default:
+			others = true
+		}
+	}
+	return others
 }
 
 // askSentences splits the reply's prose into sentences, code blocks and blank lines left out, each line on its own (a
