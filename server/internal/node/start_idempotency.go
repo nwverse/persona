@@ -104,6 +104,12 @@ func (n *Node) startRequestStatus(key proto.StartIdempotencyKey) (proto.StartSta
 	if _, err := key.IssuedAt(); err != nil {
 		return proto.StartStatus{}, &rpc.Error{Code: "invalid_params", Message: err.Error()}
 	}
+	n.startRequests.mu.Lock()
+	running := n.startRequests.running[key] != nil
+	n.startRequests.mu.Unlock()
+	if running {
+		return proto.StartStatus{State: proto.StartStatusPending}, nil
+	}
 	r, err := readStartReceipt(filepath.Join(n.dir, startRequestsDir, string(key)))
 	if errors.Is(err, os.ErrNotExist) {
 		return proto.StartStatus{State: proto.StartStatusUnknown}, nil

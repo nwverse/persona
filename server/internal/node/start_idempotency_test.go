@@ -71,9 +71,7 @@ func TestStartIdempotencyDeduplicatesLiveAndRestartedRPCs(t *testing.T) {
 	}
 	// A fresh Node does not need visibility of the original runtime or the
 	// session state to return the committed receipt.
-	restarted, restartedHub := runtimeNode(t)
-	assistantHub(restartedHub)
-	restarted.dir = n.dir
+	restarted := &Node{dir: n.dir, home: n.home}
 	if got, err := start(restarted, key); err != nil || got != "runtime-1" {
 		t.Fatalf("key after restart: session=%q, err=%v", got, err)
 	}
