@@ -511,8 +511,27 @@ func TestAssistantLauncherNeedsTheCapability(t *testing.T) {
 		t.Fatal("a runtime that did not declare assistant runs the assistant")
 	}
 	raw, _ := nodeCall(t, n, "launchers.list", map[string]any{})
-	if strings.Contains(string(raw), `"assistant":true`) {
-		t.Fatalf("launchers %s", raw)
+	// Only the dsh row is the runtime's: other launchers (a traex on this machine's PATH is one) say their own.
+	var list struct {
+		Launchers []struct {
+			Name      string `json:"name"`
+			Assistant bool   `json:"assistant"`
+		} `json:"launchers"`
+	}
+	if err := json.Unmarshal(raw, &list); err != nil {
+		t.Fatal(err)
+	}
+	seen := false
+	for _, l := range list.Launchers {
+		if l.Name == "dsh" {
+			seen = true
+			if l.Assistant {
+				t.Fatalf("launchers %s", raw)
+			}
+		}
+	}
+	if !seen {
+		t.Fatalf("the runtime's launcher is not listed: %s", raw)
 	}
 }
 

@@ -655,6 +655,7 @@ assistant.ask        POST /api/v1/assistant/conversations
 -                    POST /api/v1/assistant/conversations/{id}/compact
 -                    POST /api/v1/assistant/conversations/{id}/inputs/resolve
 -                    POST /api/v1/assistant/conversations/{id}/model/restore
+conversations.quiet_write POST /api/v1/assistant/conversations/{id}/quiet-messages
 -                    POST /api/v1/assistant/conversations/{id}/route
 assistant.ask        POST /api/v1/assistant/conversations/{id}/stop
 -                    POST /api/v1/assistant/conversations/{id}/switch
@@ -937,6 +938,7 @@ push.grading         POST /api/v1/push/grading/preview
 -                    POST /api/v1/recordings/{id}/photos
 -                    POST /api/v1/recordings/{id}/segments
 -                    POST /api/v1/recordings/{id}/speakers
+-                    POST /api/v1/recordings/{id}/stop
 -                    POST /api/v1/resources/{action}
 -                    POST /api/v1/saved-agent-searches
 agents.control       POST /api/v1/sessions

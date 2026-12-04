@@ -499,6 +499,7 @@ The assistant and the L2 read-only connector are available; Inbox, knowledge bas
   - Known residual execution risks: `find -exec`, `find -execdir`, `find -ok`, `su -c`, `runuser`, `setpriv` and `unshare` are not parsed as command wrappers. Dynamic commands in those positions can pass without a card when the command text does not name the CLI. These shapes remain outside the shell-name correction; script-file contents also remain uninspected.
   - Match manager.json rules first (deny remains final; allow does not waive the bypass boundary checks above): `connector_gate` `{"connector":"lark","action":"CLI /im/+messages-send","decision":"allow"}` (legacy `lark_gate`
     `{"method":"CLI","path":"/im/+messages-send","action":"allow"}` also works).
+  - File-only operator policy (`assistant.command_gate` in `manager.json`, `docs/operations/config.md` ("manager.json"), propagated via `proto.AssistantLark.Policy` and hot-invalidated via `assistant.lark.invalidate`): every flag defaults to `false` and nodes fail closed while invalidated or disconnected. `allow_local_download_paths` (default `false`) optionally lets `lark-cli im +messages-resources-download` write to ordinary local paths without an approval card in local, non-space, non-Inbox, non-guest sessions, while still blocking traversal (`..`), variables/wildcards, unknown flags, multiple `--output` bypasses, credential/state paths, system/shell-startup paths, and symlink/ownership hazards. Hard redlines (outward writes, credential paths, `origin:inbox` outbound/write restrictions, and explicit `deny` / `confirm` gate rules) are never relaxed; setting the flag back to `false` restores strict behavior within seconds without restarting.
 - **Not done**: runtime assistant (DSH, pi) prompts and extension-gate tool declarations still only know the gateway; settings-page lark-cli status and missing permissions (L2).
 
 ## Built-in MCP namespaces
@@ -1767,6 +1768,16 @@ Correctness requires correlating every input / completion id in core node messag
 
 App `PUT /api/v1/assistant/tasks/{id}` omitting `push`, `inbox` or `facts` preserves it (old Apps); old `PUT /api/v1/assistant/routines` always preserves all.
 
+### In the Notifications list (#22038)
+
+`GET /api/v1/assistant/notifications` lists scheduled-task pushes (`routine_push`) and, for runs that recorded no push of their own, the run itself (`run:<id>`, synthesized from the run log). Every one of them used to start `unhandled`, so a few daily tasks filled Unhandled (99+) with runs that needed nothing, each cleared by hand. A scheduled-task record now starts unhandled only when it needs the owner (`startingAck` in `assistant/notifications_log.go`):
+
+- the run failed (`run_status: failed`: a failed run, repeated failures, a limit retry, the briefing fallback);
+- nobody was told: the push request failed, or the hub reports later that no device took it (`PushDeliveryFailed` turns the record unhandled);
+- the finished turn asks the owner something, was cut off (⚠️) or is blocked (⏳) (`needsOwner`, set in `fleet_push.go`).
+
+Everything else (a run that went as planned, a pushed result that asks nothing, a skipped wait, a recovery) starts handled at its own time: it stays in Handled and All, and the owner can reopen it. A reopened synthesized run is remembered (`reopened_runs` beside `acked_runs` in `assistant.notifications`); a recorded one keeps the owner's state when it is written again. `notify_user` alerts always start unhandled. Clients count Unhandled from the list, so they follow without a change.
+
 ### Nothing to report (#20495)
 
 A task often says when it is worth telling the user ("tell me only if CI fails", "only new mail"). Most of its runs find nothing, yet each one was pushed (`push: ""`) or, with `push: "asked"`, still left its conversation unread and read "Ran" in the history like a run that reported. The run is the one that knows the condition was not met, so it says so with the deferred tool `schedule_run_quiet {summary}` (`assistant/schedule_quiet.go`, `prompts/mcp/schedule/schedule_run_quiet.md`), then ends its turn with one short line. The run's message (`task_run`, `QuietOK`) tells it when: the task's instructions report only on a condition and this run checked that it does not hold; for an `asked` task it replaces "just say a short line".
@@ -2215,6 +2226,19 @@ operation then read as accepted and the bubble waited for the transcript and wen
   the words: only the explicit argument decides. A `quote` (the owner's request) always wakes, so the two together are
   refused. While kept, a user-facing message shows above the composer (`queuedRelays`) and disappears once consumed.
   Internal-only relays (the card ledger and non-owner card routing notes) stay in the delivery state but are not listed.
+- **External quiet bookkeeping notes** (#22439, `server/internal/assistant/quiet_messages.go`). External sessions,
+  local scripts (`personad quiet-send` over `node.sock` `conversation.quiet_send`, `docs/integrations/script-cli.md`),
+  full devices, and extensions or scoped tokens explicitly granted `conversations.quiet_write` can leave short
+  bookkeeping notes on `POST /api/v1/assistant/conversations/{id}/quiet-messages` (supporting `"main"` as an alias for
+  the main conversation) without starting a model turn. Notes are written to the same `relayState.Later` queue with
+  `Tool = "external_quiet_note"`, so they inherit full owner-send and manager-send drain paths and the existing
+  composer queue strip, while enforcing strict external provenance (never owner authorship; rendered as untrusted
+  external data with `<persona-context>` escaping in `prompts/assistant/relay_later.md`), an external sub-quota
+  (`relayLaterExternalMax = 10` inside `relayLaterMax = 20`) that evicts only the oldest external note and never
+  crowds out internal `conversation_send` or `DeferredWake` messages, optional `idempotency_key` deduplication (both
+  while queued and across a bounded 10-minute post-consumption window), sliding-window rate limits (15 per
+  `(caller, target)` and 30 per caller per 10 minutes), honest `expires_at` receipts, and protected-space isolation for
+  scoped callers.
 - **Per-sender wake cap and deferred wakes** (#13888, #14352, `server/internal/assistant/conversation_fanout.go`,
   `server/internal/assistant/delayed_waits.go`). To keep one broadcast from waking every leader at once, a sender may
   immediately wake at most `fanoutWide - 1` (2) distinct conversations within `fanoutWindow` (10 min); a conversation

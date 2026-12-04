@@ -366,7 +366,10 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		if err != nil {
 			return "", err
 		}
-		if res.Held && res.Reason == assistantwire.PushHeldDecisionGate && decision.HeldReason != "" {
+		if res.Held && decision.HeldReason != "" &&
+			(res.Reason == assistantwire.PushHeldDecisionGate ||
+				decision.HeldReason == assistantwire.PushHeldDecisionGateQuoteUnverified ||
+				decision.HeldReason == assistantwire.PushHeldDecisionGateQuoteUsed) {
 			res.Reason = decision.HeldReason
 		}
 		if !res.Held && decision.ConsumeQuoteKey != "" {
@@ -2037,6 +2040,8 @@ func (s *Service) findAgent(ctx context.Context, machine, id string) (Device, pr
 
 // findAgentInSpace resolves a full id, prefix, or exact session alias among eligible sessions. An empty
 // machine searches all of them. A nil space preserves the lookup for other callers.
+// When no eligible cached row matches, it propagates list errors and probes the live node so a lagging
+// hub cache returns an unknown-state error rather than claiming "no agent".
 func (s *Service) findAgentInSpace(ctx context.Context, machine, id string, space *string) (Device, proto.Session, error) {
 	id = strings.TrimSpace(id)
 	if len(id) < 6 {
@@ -2047,23 +2052,45 @@ func (s *Service) findAgentInSpace(ctx context.Context, machine, id string, spac
 	var aliasDev *Device
 	var aliasSess proto.Session
 	aliasMatches := 0
+	filteredOut := false
+	var listErrDev Device
+	var listErr error
+	var searched []Device
+	var wantMachine Device
+	var hasWantMachine bool
+	if machine != "" {
+		wantMachine, hasWantMachine = s.machineByName(ctx, machine)
+	}
 	for _, m := range s.devices(ctx) {
 		if machine != "" {
-			if want, ok := s.machineByName(ctx, machine); !ok || want.ID != m.ID {
+			if !hasWantMachine || wantMachine.ID != m.ID {
 				continue
 			}
 		}
-		list, _ := s.sessions(ctx, m.ID)
+		searched = append(searched, m)
+		list, err := s.sessions(ctx, m.ID)
+		if err != nil {
+			if !errors.Is(err, ErrNoDevice) && listErr == nil {
+				listErrDev, listErr = m, err
+			}
+			continue
+		}
 		for _, c := range list {
-			if c.HiddenByDirectory() || space != nil && (c.IsDeleted() || runSpace(c) != *space) {
+			matchesID := c.SessionID == id || strings.HasPrefix(c.SessionID, id)
+			matchesAlias := !matchesID && slices.Contains(c.Aliases(), id)
+			if !matchesID && !matchesAlias {
 				continue
 			}
-			if c.SessionID == id || strings.HasPrefix(c.SessionID, id) {
+			if c.HiddenByDirectory() || space != nil && (c.IsDeleted() || runSpace(c) != *space) {
+				filteredOut = true
+				continue
+			}
+			if matchesID {
 				if found != nil {
 					return Device{}, proto.Session{}, fmt.Errorf("session_id %s is ambiguous; use the full id and machine", id)
 				}
 				found, session = &m, c
-			} else if slices.Contains(c.Aliases(), id) {
+			} else {
 				aliasMatches++
 				aliasDev, aliasSess = &m, c
 			}
@@ -2077,6 +2104,19 @@ func (s *Service) findAgentInSpace(ctx context.Context, machine, id string, spac
 	}
 	if aliasMatches > 1 {
 		return Device{}, proto.Session{}, fmt.Errorf("session_id %s is ambiguous; use the full id and machine", id)
+	}
+	// Keep privacy-space and hidden-directory filtering opaque: never probe the node
+	// when the session matched in the cache only inside an ineligible space or directory.
+	if filteredOut {
+		return Device{}, proto.Session{}, fmt.Errorf("no agent %s (use agents_list)", id)
+	}
+	if listErr != nil {
+		return Device{}, proto.Session{}, agentListUnavailableErr(cmp.Or(listErrDev.Name, listErrDev.ID), id, listErr)
+	}
+	for _, m := range searched {
+		if s.probeUnlistedSession(ctx, m.ID, id, true) != sessionPresenceMissing {
+			return Device{}, proto.Session{}, agentStateUnknownErr(cmp.Or(m.Name, m.ID), id)
+		}
 	}
 	return Device{}, proto.Session{}, fmt.Errorf("no agent %s (use agents_list)", id)
 }

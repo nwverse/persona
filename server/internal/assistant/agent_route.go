@@ -123,9 +123,16 @@ func (s *Service) assignAgentUnder(ctx context.Context, mid, sid, lead, title st
 	if !ok {
 		return Todo{}, false, fmt.Errorf("%w: no machine %q", errAgentNotFound, mid)
 	}
-	c, ok := s.session(ctx, am.ID, sid)
-	if !ok {
+	c, presence, err := s.sessionState(ctx, am.ID, sid)
+	switch presence {
+	case sessionPresencePresent:
+	case sessionPresenceMissing:
 		return Todo{}, false, fmt.Errorf("%w: no session %s on %s", errAgentNotFound, sid, am.Name)
+	default:
+		if err != nil {
+			return Todo{}, false, agentListUnavailableErr(am.Name, sid, err)
+		}
+		return Todo{}, false, agentStateUnknownErr(am.Name, sid)
 	}
 	if c.Assistant {
 		return Todo{}, false, errors.New("that is an assistant conversation, not a coding agent")
@@ -326,7 +333,7 @@ func (s *Service) agentRouteRoutes() {
 			switch {
 			case errors.Is(err, errAgentNotFound):
 				status = http.StatusNotFound
-			case errors.Is(err, errDirectionUnavailable):
+			case errors.Is(err, errDirectionUnavailable), errors.Is(err, errAgentStateUnknown):
 				status = http.StatusServiceUnavailable
 			}
 			apierr.Write(w, status, err)

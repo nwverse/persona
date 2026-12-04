@@ -27,7 +27,11 @@ import persona.core.contracts.api.MessageSender
 import persona.core.contracts.api.OutboxMessage
 import persona.core.contracts.api.SessionsRepository
 import persona.core.designsystem.AppStyle
+import persona.core.designsystem.HomeChrome
+import persona.core.designsystem.LocalHomeChrome
+import persona.core.designsystem.NavItem
 import persona.core.designsystem.PersonaTheme
+import persona.core.designsystem.icons.PhIcons
 
 @RunWith(AndroidJUnit4::class)
 @Config(sdk = [35], qualifiers = "en-w400dp-h900dp-xhdpi")
@@ -121,5 +125,59 @@ class AssistantChatPlaceholderTest {
         rule.waitForIdle()
         rule.onAllNodesWithText("Message Growth…").assertCountEquals(0)
         rule.onNodeWithText("Message Claude").assertExists()
+    }
+
+    @Test
+    fun homeAssistantHostKeepsCustomPlaceholderAndFallsBackWhenClearedOrReadOnly() {
+        val session = Session(machineId = "mac", sessionId = "lead-1", title = "Growth", status = "idle", assistant = true)
+        val (chats, sender, sessions) = fixture(session)
+        val interactions = object : InteractionCenter {
+            override val pending = MutableStateFlow(emptyList<persona.core.contracts.Interaction>())
+            override suspend fun resolve(id: String, resolution: persona.core.contracts.Resolution) = Unit
+            override suspend fun refresh() = Unit
+        }
+        val homeChrome = HomeChrome(
+            items = listOf(NavItem("assistant", "Assistant", PhIcons.House)),
+            selected = "assistant",
+            onSelect = {},
+            leading = {},
+        )
+        var placeholder by mutableStateOf<String?>("Message Growth…")
+        var readOnly by mutableStateOf(false)
+        rule.setContent {
+            PersonaTheme(style = AppStyle.Glass, reduceMotion = true) {
+                CompositionLocalProvider(
+                    LocalHomeChrome provides homeChrome,
+                    LocalAssistantChatPlaceholder provides placeholder,
+                ) {
+                    ChatScreen(
+                        assistantKey, chats, sender, interactions, sessions, onBack = {},
+                        renderStyle = ChatRenderStyle.Assistant,
+                        embedded = true, showTopBar = false,
+                        historyReadOnly = readOnly,
+                    )
+                }
+            }
+        }
+        rule.waitForIdle()
+        rule.onNodeWithText("Message Growth…").assertExists()
+        rule.onAllNodesWithText("Ask Persona").assertCountEquals(0)
+
+        rule.runOnIdle { placeholder = null }
+        rule.waitForIdle()
+        rule.onNodeWithText("Ask Persona").assertExists()
+        rule.onAllNodesWithText("Message Growth…").assertCountEquals(0)
+
+        rule.runOnIdle { placeholder = "   " }
+        rule.waitForIdle()
+        rule.onNodeWithText("Ask Persona").assertExists()
+
+        rule.runOnIdle {
+            placeholder = "Message Growth…"
+            readOnly = true
+        }
+        rule.waitForIdle()
+        rule.onAllNodesWithText("Message Growth…").assertCountEquals(0)
+        rule.onAllNodesWithText("Ask Persona").assertCountEquals(0)
     }
 }

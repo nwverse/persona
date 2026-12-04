@@ -11,7 +11,7 @@ import { getState } from "../../lib/store";
 import { TodosView } from "../../views/Todos";
 import { InboxDetail } from "../../views/inbox/InboxDetail";
 import { ChannelPage } from "../../views/settings/Channels";
-import { IntegrationDetail } from "../../views/settings/IntegrationDetail";
+import { IntegrationDetail } from "../../test/legacy-integration-detail";
 import { SourcesUI } from "../../views/subscriptions/SourcesUI";
 import { normalizeExternalBindingSummary, readExternalPolicy, saveExternalPolicy, type BindingInput, type BindingMatch, type ExternalBinding, type ExternalPolicy, type ExternalRef } from "./api";
 import { ExternalSourceSettings } from "./ExternalSourceSettings";
