@@ -33,6 +33,7 @@ const (
 var (
 	runtimePipeHandoverRetryWindow   = 3 * time.Second
 	runtimePipeHandoverRetryInterval = 50 * time.Millisecond
+	runtimePipeCloseTimeout          = 5 * time.Second
 
 	runtimePipeHandovers = struct {
 		mu sync.Mutex
@@ -49,10 +50,25 @@ func (rh *RuntimeHost) PipeName() string {
 }
 
 // WaitClosed blocks until all RuntimeHost background listener goroutines (including the Windows
-// named pipe listener and active pipe handlers) have exited after ctx cancellation.
+// named pipe listener and active pipe handlers) have exited after ctx cancellation, bounded by
+// runtimePipeCloseTimeout so a stuck companion pipe client can never hang a Spawn exit (code 75).
 func (rh *RuntimeHost) WaitClosed() {
-	if rh != nil {
+	if rh == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
 		rh.waitDone()
+		close(done)
+	}()
+	timer := time.NewTimer(runtimePipeCloseTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		if rh.logger != nil {
+			rh.logger.Printf("runtime pipe: timed out after %s waiting for background handlers to exit; continuing shutdown", runtimePipeCloseTimeout)
+		}
 	}
 }
 

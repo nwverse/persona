@@ -3,6 +3,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log"
@@ -155,5 +156,25 @@ func TestRuntimePipeHandoverRejectsInvalidPipeNames(t *testing.T) {
 	}
 	if got, err := TakeRuntimePipeHandover(dir); err != nil || got != "" {
 		t.Fatalf("TakeRuntimePipeHandover on invalid record = (%q, %v), want empty", got, err)
+	}
+}
+
+func TestRuntimeHostWaitClosedReturnsOnTimeout(t *testing.T) {
+	origTimeout := runtimePipeCloseTimeout
+	runtimePipeCloseTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { runtimePipeCloseTimeout = origTimeout })
+
+	var buf bytes.Buffer
+	rh := &RuntimeHost{logger: log.New(&buf, "", 0)}
+	rh.bgWG.Add(1)
+	t.Cleanup(func() { rh.bgWG.Done() })
+
+	started := time.Now()
+	rh.WaitClosed()
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("WaitClosed blocked for %s, want bounded return around %s", elapsed, runtimePipeCloseTimeout)
+	}
+	if !strings.Contains(buf.String(), "timed out") {
+		t.Fatalf("WaitClosed timeout log = %q, want timeout warning", buf.String())
 	}
 }

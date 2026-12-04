@@ -47,6 +47,7 @@ function world(
     stepToolUses?: StepToolUse[]
     onCompact?: CompactResponder
     compactionUnavailable?: boolean
+    unavailableSockets?: string[]
   } = {},
 ) {
   const requests: { url: string; socketPath?: string; body: Record<string, unknown> }[] = []
@@ -116,6 +117,9 @@ function world(
     const rawBody = typeof e.init?.body === 'string' ? e.init.body : '{}'
     const parsed = JSON.parse(rawBody) as Record<string, unknown>
     requests.push({ url: e.url, socketPath: e.init?.socketPath, body: parsed })
+    if (opts.unavailableSockets?.includes(e.init?.socketPath ?? '')) {
+      throw new Error('connection refused')
+    }
     if (e.url.endsWith('/ack') || e.url.endsWith('/permission-done')) {
       return { value: { status: 200, ok: true, headers: {}, text: '{"ok":true}' } }
     }
@@ -573,6 +577,71 @@ describe('persona plugin', () => {
     await $.session.start(start)
     await w.clock.settle()
     expect(w.requests[0]?.socketPath).toBe('C:\\Users\\me\\persona-data\\run\\sock\\node.sock')
+    expect(w.requests[1]?.socketPath).toBe('C:\\Users\\me\\persona-data\\node.sock')
+  })
+
+  test('falls back to the legacy Windows socket for poll, delivery, permissions, and compaction during rolling upgrades', async ($, on) => {
+    const primary = 'C:\\Users\\me\\persona-data\\run\\sock\\node.sock'
+    const legacy = 'C:\\Users\\me\\persona-data\\node.sock'
+    const w = world(
+      on,
+      [
+        {
+          status: 200,
+          body: {
+            messages: [{ id: 'msg-legacy-1', text: 'hello over legacy', deadline_ms: 99_999 }],
+            permissions: true,
+            retry_ms: 60_000,
+          },
+        },
+      ],
+      { USERPROFILE: 'C:\\Users\\me', HOME: '/c/Users/me', PERSONA_HOME: 'persona-data' },
+      {
+        unavailableSockets: [primary],
+        onPermission: () => ({ status: 200, body: { action: 'decide', decision: { behavior: 'allow' } } }),
+      },
+    )
+    await $.session.start(start)
+    await w.clock.settle()
+
+    const pollSocks = w.requests.filter(r => r.url.endsWith('/poll')).map(r => r.socketPath)
+    expect(pollSocks).toEqual([primary, legacy])
+    expect(w.submitted).toEqual([{ text: 'hello over legacy', origin: { kind: 'plugin', name: 'persona', asUser: true } }])
+    expect(w.requests.filter(r => r.url.endsWith('/ack')).map(r => r.socketPath)).toEqual([legacy])
+
+    const permOut = await $.classic.PermissionRequest(permEvent() as never)
+    expect(permOut).toEqual({ decision: { behavior: 'allow' } })
+    expect(w.requests.filter(r => r.url.endsWith('/permission')).map(r => r.socketPath)).toEqual([legacy])
+
+    const compact = $.session.compact as unknown as (input: Record<string, unknown>) => Promise<unknown>
+    await compact(compactInput)
+    await w.clock.settle()
+    expect(w.requests.filter(r => r.url.endsWith('/compact')).map(r => r.socketPath)).toEqual([
+      primary,
+      legacy,
+      primary,
+      legacy,
+    ])
+  })
+
+  test('stays on the isolated Windows socket when reachable without probing the legacy socket', async ($, on) => {
+    const primary = 'C:\\Users\\me\\persona-data\\run\\sock\\node.sock'
+    const legacy = 'C:\\Users\\me\\persona-data\\node.sock'
+    const w = world(
+      on,
+      [{ status: 200, body: { messages: [], retry_ms: 60_000 } }],
+      { USERPROFILE: 'C:\\Users\\me', HOME: '/c/Users/me', PERSONA_HOME: 'persona-data' },
+    )
+    await $.session.start(start)
+    await w.clock.settle()
+
+    const compact = $.session.compact as unknown as (input: Record<string, unknown>) => Promise<unknown>
+    await compact(compactInput)
+    await w.clock.settle()
+
+    expect(w.requests.some(r => r.socketPath === legacy)).toBe(false)
+    expect(w.requests.filter(r => r.url.endsWith('/poll')).map(r => r.socketPath)).toEqual([primary])
+    expect(w.requests.filter(r => r.url.endsWith('/compact')).map(r => r.socketPath)).toEqual([primary, primary])
   })
 
   test('passes PermissionRequest straight through with zero HTTP calls when unauthorized', async ($, on) => {
