@@ -12,7 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // Nudging a model that owes the user an answer and says nothing (#2297, nudge.go, docs/assistant/voice.md 4.5 rule 9).
@@ -116,7 +115,7 @@ func TestNudgeAfterATypedLine(t *testing.T) {
 // The model that answers, in time, by its words, its voice, or a handover (whose result it then speaks about), owes
 // nothing: no nudge.
 func TestNoNudgeWhenTheModelAnswers(t *testing.T) {
-	testkit.Slow(t, "watches seconds of quiet to show no nudge comes")
+	slow(t, "watches seconds of quiet to show no nudge comes")
 	fastNudge(t)
 	for _, tc := range []struct {
 		name   string
@@ -338,7 +337,7 @@ func TestNoNudgeWithoutEchoCancellation(t *testing.T) {
 
 // A paused upstream is not nudged, nor woken to be: what the session that paused owed went with it.
 func TestNoNudgeWhilePaused(t *testing.T) {
-	testkit.Slow(t, "watches seconds of quiet to show no nudge comes")
+	slow(t, "watches seconds of quiet to show no nudge comes")
 	quick(t)
 	fastNudge(t)
 	setVar(t, &nudgeAfter, 1500*time.Millisecond) // past pauseAfter

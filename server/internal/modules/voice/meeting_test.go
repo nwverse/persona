@@ -15,7 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // Meeting calls (#3862 phase 4, meeting.go): bound to a recording's room, checked with the hub first; the room takes no
@@ -280,7 +279,7 @@ func TestMeetingTalkGatesTheAudio(t *testing.T) {
 // the meeting call keeps its session through the same quiet, and the answer comes on the delegation it was asked on.
 // A turn of the room's it did not hand over (a batch) is never said.
 func TestMeetingCallNeverPauses(t *testing.T) {
-	testkit.Slow(t, "watches seconds of quiet to show the meeting call never pauses")
+	slow(t, "watches seconds of quiet to show the meeting call never pauses")
 	quick(t)
 	hub := roomHub(t)
 	hub.manual = true

@@ -21,7 +21,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // Pausing the upstream while the bound conversation works (docs/assistant/voice.md 4.9 "Suspension", suspend.go).
@@ -849,7 +848,7 @@ func TestPausingIsNotADrop(t *testing.T) {
 
 // No pause when the bound conversation does not work, while a card is asked by voice, nor on protocol 1.
 func TestNoPause(t *testing.T) {
-	testkit.Slow(t, "watches three pause windows of quiet in each case to show no pause comes")
+	slow(t, "watches three pause windows of quiet in each case to show no pause comes")
 	quick(t)
 	quiet := func(a *app) {
 		t.Helper()

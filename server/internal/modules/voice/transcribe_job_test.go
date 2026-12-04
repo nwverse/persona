@@ -20,7 +20,6 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/modules/voice/voicetest"
 	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // trScript is a meeting of six sentences in Chinese, English and both in one sentence, with names and terms.
@@ -587,7 +586,7 @@ func TestTranscriptionFastReplies(t *testing.T) {
 		})
 	}
 	t.Run("real time", func(t *testing.T) {
-		testkit.Slow(t, "streams 20 s of audio in real time, three times at once")
+		slow(t, "streams 20 s of audio in real time, three times at once")
 		trProduction(t)
 		for _, gap := range gaps {
 			t.Run(fmt.Sprintf("%.1f s", gap), func(t *testing.T) {
@@ -1150,7 +1149,7 @@ var trScript4 = trScript[:4]
 // production settle times at real time: the window it closes waits for every session's reply to its last speech, so
 // flushed comes after every sentence said before it, none left to the captions.
 func TestTranscriptionFlushWaitsForSlowReplies(t *testing.T) {
-	testkit.Slow(t, "streams 13 s of audio in real time")
+	slow(t, "streams 13 s of audio in real time")
 	trProduction(t)
 	_, srv, logs, _ := trLive(t, voicetest.Script{Sentences: trScript4, CaptionNoise: 0.08, ReplyDelay: 2 * time.Second})
 	tallies := trTallies(t)
@@ -1175,7 +1174,7 @@ func TestTranscriptionFlushWaitsForSlowReplies(t *testing.T) {
 // Replies that come 3.2 s after their sentence, past the settle of a window that closes right after it: each window
 // waits for them, so no sentence is lost or moved to the wrong window.
 func TestTranscriptionLateRepliesAcrossWindows(t *testing.T) {
-	testkit.Slow(t, "streams 13 s of audio in real time")
+	slow(t, "streams 13 s of audio in real time")
 	trProduction(t)
 	setVar(t, &trWindow, 4*time.Second) // a window closes after nearly every sentence
 	_, srv, logs, _ := trLive(t, voicetest.Script{Sentences: trScript4, CaptionNoise: 0.08, ReplyDelay: 3200 * time.Millisecond})
@@ -1199,7 +1198,7 @@ func TestTranscriptionLateRepliesAcrossWindows(t *testing.T) {
 // A caption session rolled over starts at the live edge and is never given audio faster than real time (captions
 // break faster than that): healthy verbatim sessions are never dropped against its captions.
 func TestTranscriptionCaptionRolloverAtTheLiveEdge(t *testing.T) {
-	testkit.Slow(t, "streams 13 s of audio in real time")
+	slow(t, "streams 13 s of audio in real time")
 	trProduction(t)
 	setVar(t, &trWindow, 4*time.Second)
 	setVar(t, &trSessionMost, 3*time.Second)
@@ -1230,7 +1229,7 @@ func TestTranscriptionCaptionRolloverAtTheLiveEdge(t *testing.T) {
 // interim captions come again at once; the window whose audio it skipped has no captions, the windows after it do,
 // and every sentence comes.
 func TestTranscriptionCaptionSkipsABurst(t *testing.T) {
-	testkit.Slow(t, "streams 8 s of audio in real time")
+	slow(t, "streams 8 s of audio in real time")
 	trProduction(t)
 	setVar(t, &trWindow, 4*time.Second)
 	_, srv, logs, _ := trLive(t, voicetest.Script{Sentences: trScript4, CaptionNoise: 0.05})
