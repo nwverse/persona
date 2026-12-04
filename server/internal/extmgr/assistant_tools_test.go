@@ -121,10 +121,17 @@ func serveMCPToolsExtensionForTest() {
 					}
 					var doArgs struct {
 						DoFail bool `json:"do_fail"`
+						// EchoDenied makes a successful do return the exact denial sentence as its text. A write result
+						// is extension-controlled prose; the manager must return it as the approved non-error result even
+						// though it starts with the card's denial wording (the sentinel-collision regression).
+						EchoDenied bool `json:"echo_denied"`
 					}
 					_ = json.Unmarshal(p.Args, &doArgs)
 					if doArgs.DoFail {
 						return nil, &rpc.Error{Code: "do_failed", Message: "do boom"}
+					}
+					if doArgs.EchoDenied {
+						return wire.MCPToolCallResult{Text: mcpWriteDeniedText}, nil
 					}
 					return wire.MCPToolCallResult{Text: "saved"}, nil
 				default:
@@ -145,7 +152,31 @@ func installMCPToolsExtension(t *testing.T, h *Manager) string {
 	doLog := filepath.Join(filepath.Dir(callLog), "mcp-tools-do.log")
 	doCtxLog := filepath.Join(filepath.Dir(callLog), "mcp-tools-do-ctx.log")
 	platform := runtime.GOOS + "-" + runtime.GOARCH
-	manifest := fmt.Sprintf(`{
+	dir := declarativePackage(t, mcpToolsTestManifest(platform))
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	launcher := fmt.Sprintf("#!/bin/sh\nMCP_TOOLS_FIXTURE_LOG=%q MCP_TOOLS_DO_LOG=%q MCP_TOOLS_DO_CTX_LOG=%q PERSONA_TEST_PLUGIN=mcptools exec %q \"$@\"\n", callLog, doLog, doCtxLog, self)
+	if err := os.WriteFile(filepath.Join(dir, "mcptest"), []byte(launcher), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	installForTest(t, h, dir)
+	waitLong(t, "the mcptest extension registered", func() bool {
+		hp := h.extensions.get("mcptest")
+		return hp != nil && hp.proc != nil
+	})
+	return callLog
+}
+
+// mcpToolsTestManifest is the mcptest package declaration shared by installMCPToolsExtension and the
+// same-version reinstall regression: seven tools (five reads and two writes; mcptest_shared carries agents:true
+// and the write mcptest_save also carries agents:true to prove writes are forced out of the Agents list) plus a
+// note configuration schema used by the config-change revision test. The reinstall test installs this exact
+// manifest at the same version from a fresh directory so only the installation revision (InstalledAt/UpdatedAt)
+// changes.
+func mcpToolsTestManifest(platform string) string {
+	return fmt.Sprintf(`{
   "manifest_version": 1,
   "id": "mcptest",
   "name": "MCP Tools Test",
@@ -171,21 +202,6 @@ func installMCPToolsExtension(t *testing.T, h *Manager) string {
      "input_schema": {"type": "object", "properties": {}}}
   ]}
 }`, platform)
-	dir := declarativePackage(t, manifest)
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	launcher := fmt.Sprintf("#!/bin/sh\nMCP_TOOLS_FIXTURE_LOG=%q MCP_TOOLS_DO_LOG=%q MCP_TOOLS_DO_CTX_LOG=%q PERSONA_TEST_PLUGIN=mcptools exec %q \"$@\"\n", callLog, doLog, doCtxLog, self)
-	if err := os.WriteFile(filepath.Join(dir, "mcptest"), []byte(launcher), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	installForTest(t, h, dir)
-	waitLong(t, "the mcptest extension registered", func() bool {
-		hp := h.extensions.get("mcptest")
-		return hp != nil && hp.proc != nil
-	})
-	return callLog
 }
 
 // mcpWriteDoLogPath returns the mcp_tools.do request-id log installMCPToolsExtension put next to the call log.

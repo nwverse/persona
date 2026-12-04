@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -539,5 +540,377 @@ func TestMCPWriteLateApprovalAfterShadowedStale(t *testing.T) {
 	}
 	if ids := countMCPWriteRequestIDs(t, doLog); len(ids) != 0 {
 		t.Fatalf("mcp_tools.do ran after the offer was shadowed: request ids %v", ids)
+	}
+}
+
+// productionMCPWritePrepared installs an AskPrepared stub that reproduces the PRODUCTION prepared-approval
+// coordinator's synchronous terminal mapping (server/internal/assistant/approval_resolve.go) around the real
+// Apply closure callMCPWrite built. It records the card, runs an optional mutation while the card waits (the real
+// describe → owner-decision window), then runs Apply with an owner Allow and maps the result exactly as
+// resolvePreparedAnswerAt does: a nil Apply error becomes Outcome{Text}; an ErrStale/ErrNotApplied is rewritten
+// into terminal prose and returned with a NIL error (the coordinator resets applyErr to nil); any other Apply
+// error is returned as the wait error. The extmgr classification is thus exercised against the same outcome
+// shapes the production coordinator delivers, rather than an idealised stub.
+func productionMCPWritePrepared(t *testing.T, h *Manager, lang i18n.Lang, mutate func(t *testing.T, h *Manager)) *int {
+	t.Helper()
+	var calls int
+	h.opts.Lang = func() i18n.Lang { return lang }
+	h.opts.AskPrepared = func(ctx context.Context, got proto.Interaction, op approval.Operation) (approval.Outcome, error) {
+		calls++
+		if mutate != nil {
+			mutate(t, h)
+		}
+		allow := true
+		text, err := op.Apply(ctx, proto.Resolution{Allow: &allow})
+		if err == nil {
+			return approval.Outcome{Text: text}, nil
+		}
+		switch {
+		case errors.Is(err, approval.ErrStale):
+			// Mirror approval_resolve.go's stale branch: terminal prose only; the sentinel is swallowed.
+			return approval.Outcome{Text: fmt.Sprintf("The setting or resource changed after this card was prepared. Nothing was applied; a fresh approval card is required. (%v)", err)}, nil
+		case errors.Is(err, approval.ErrNotApplied):
+			// Mirror its not-applied branch: terminal prose only; the sentinel is swallowed.
+			return approval.Outcome{Text: fmt.Sprintf("The approved change was not started: %v. Nothing was applied; correct the request or ask for a fresh approval before retrying.", err)}, nil
+		default:
+			return approval.Outcome{}, err
+		}
+	}
+	return &calls
+}
+
+// waitMCPWriteOffered waits until mcptest_save is offered to the assistant.
+func waitMCPWriteOffered(t *testing.T, h *Manager, what string) {
+	t.Helper()
+	waitLong(t, what, func() bool {
+		_, assistantOnly := h.AgentTools(context.Background(), true)
+		return mcpTestHasTool(assistantOnly, "mcptest_save")
+	})
+}
+
+// TestMCPWriteProductionStaleOutcomeIsErrorNoWrite holds the outcome-classification finding's stale case through
+// the production coordinator's actual shape: the contribution is disabled while the card waits (inside the
+// AskPrepared stand-in, as the owner's decision arrives after the change), the real Apply recheck returns
+// ErrStale, and the coordinator-shaped stub converts it to prose with a nil error. callMCPWrite must still return
+// an error result (its structural Apply record knows do never ran) with the fixed nothing-applied wording and
+// zero do calls. The old text-prefix switch fell through to the success branch and returned IsError=false.
+func TestMCPWriteProductionStaleOutcomeIsErrorNoWrite(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	callLog := installMCPToolsExtension(t, h)
+	doLog := mcpWriteDoLogPath(callLog)
+	waitMCPWriteOffered(t, h, "mcptest_save offered before the production-stale test")
+	prepared := productionMCPWritePrepared(t, h, i18n.En, func(t *testing.T, h *Manager) {
+		mux := h.routes()
+		code, out := call(t, mux, "PUT", "/api/v1/extensions/mcptest/-/contributions/mcp_tools/mcptest_save",
+			h.cfg.Token, `{"enabled":false}`)
+		if code != 200 {
+			t.Fatalf("switch mcptest_save off during the card wait: HTTP %d %v", code, out)
+		}
+		waitLong(t, "mcptest_save gone from the live offer before Apply", func() bool {
+			_, ok := h.offered(context.Background(), "mcptest_save", true)
+			return !ok
+		})
+	})
+
+	res, handled := h.CallTool(t.Context(), "server", "sess-write-prod-stale", "mcptest_save",
+		json.RawMessage(`{"title":"note"}`), true)
+	if !handled {
+		t.Fatal("CallTool did not handle mcptest_save")
+	}
+	if !res.IsError {
+		t.Fatalf("a coordinator-swallowed stale outcome must be an error result: %+v", res)
+	}
+	if text := mcpToolResultText(res); !strings.Contains(text, "nothing was applied") || !strings.Contains(text, "fresh approval") {
+		t.Fatalf("stale result text = %q, want the fixed nothing-applied/fresh-approval mapping", text)
+	}
+	if prepared == nil || *prepared != 1 {
+		t.Fatalf("AskPrepared calls = %v, want exactly 1", prepared)
+	}
+	if ids := countMCPWriteRequestIDs(t, doLog); len(ids) != 0 {
+		t.Fatalf("mcp_tools.do ran after a stale recheck: request ids %v", ids)
+	}
+}
+
+// TestMCPWriteProductionNotAppliedOutcomeIsErrorNoWrite covers the ErrNotApplied conversion: the offer stays
+// current but the live program handle is unavailable at Apply time. The real recheck returns ErrNotApplied; the
+// coordinator-shaped stub swallows it into prose with a nil error; callMCPWrite must return the nothing-applied
+// error and never call do.
+func TestMCPWriteProductionNotAppliedOutcomeIsErrorNoWrite(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	callLog := installMCPToolsExtension(t, h)
+	doLog := mcpWriteDoLogPath(callLog)
+	waitMCPWriteOffered(t, h, "mcptest_save offered before the production-not-applied test")
+	prepared := productionMCPWritePrepared(t, h, i18n.En, func(t *testing.T, h *Manager) {
+		hp := h.extensions.get("mcptest")
+		if hp == nil || hp.proc == nil {
+			t.Fatal("the mcptest runtime should be live before the not-applied mutation")
+		}
+		hp.proc.Stop()
+		hp.proc = nil // model the program being unavailable when Apply rechecks
+	})
+
+	res, handled := h.CallTool(t.Context(), "server", "sess-write-prod-not-applied", "mcptest_save",
+		json.RawMessage(`{"title":"note"}`), true)
+	if !handled {
+		t.Fatal("CallTool did not handle mcptest_save")
+	}
+	if !res.IsError {
+		t.Fatalf("a coordinator-swallowed not-applied outcome must be an error result: %+v", res)
+	}
+	if text := mcpToolResultText(res); !strings.Contains(text, "nothing was applied") {
+		t.Fatalf("not-applied result text = %q, want the fixed nothing-applied mapping", text)
+	}
+	if prepared == nil || *prepared != 1 {
+		t.Fatalf("AskPrepared calls = %v, want exactly 1", prepared)
+	}
+	if ids := countMCPWriteRequestIDs(t, doLog); len(ids) != 0 {
+		t.Fatalf("mcp_tools.do ran after a not-applied recheck: request ids %v", ids)
+	}
+}
+
+// TestMCPWriteProductionExpiredWrappedOutcomeIsErrorNoWrite covers the expiry case the text-prefix classifier
+// got wrong: the coordinator ends the card expired without Apply and finishPrepared wraps the text as
+// "Approval <id> is expired and is no longer pending. Original request: <summary>. …"
+// (server/internal/assistant/approval_journal.go approvalResultTextWithSummary, called from
+// approval_resolve.go finishPrepared). That string neither equals op.Unanswered nor starts with the denial
+// sentence, so the old switch returned IsError=false. The stub returns the exact wrapped shape; callMCPWrite must
+// report an error because the structural Apply record shows do never ran.
+func TestMCPWriteProductionExpiredWrappedOutcomeIsErrorNoWrite(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	callLog := installMCPToolsExtension(t, h)
+	doLog := mcpWriteDoLogPath(callLog)
+	waitMCPWriteOffered(t, h, "mcptest_save offered before the production-expired test")
+	var prepared int
+	h.opts.Lang = func() i18n.Lang { return i18n.En }
+	h.opts.AskPrepared = func(_ context.Context, got proto.Interaction, _ approval.Operation) (approval.Outcome, error) {
+		prepared++
+		// Mirror endPreparedIfBy(status="expired") choosing the expiry default and finishPrepared's wrap.
+		base := "The approval window ended before the owner answered; nothing was executed."
+		wrapped := fmt.Sprintf("Approval %s is expired and is no longer pending. Original request: %s. %s", got.ID, got.Summary, base)
+		return approval.Outcome{Text: wrapped}, nil
+	}
+
+	res, handled := h.CallTool(t.Context(), "server", "sess-write-prod-expired", "mcptest_save",
+		json.RawMessage(`{"title":"note"}`), true)
+	if !handled {
+		t.Fatal("CallTool did not handle mcptest_save")
+	}
+	if !res.IsError {
+		t.Fatalf("an expired card whose wrapped prose is not the exact unanswered text must be an error result: %+v", res)
+	}
+	if text := mcpToolResultText(res); !strings.Contains(text, "expired") {
+		t.Fatalf("expiry result text = %q, want the wrapped expiry wording", text)
+	}
+	if prepared != 1 {
+		t.Fatalf("AskPrepared calls = %d, want 1", prepared)
+	}
+	if ids := countMCPWriteRequestIDs(t, doLog); len(ids) != 0 {
+		t.Fatalf("mcp_tools.do ran after expiry: request ids %v", ids)
+	}
+}
+
+// TestMCPWriteProductionSentinelCollisionReturnsApprovedText is the inverse classification: an approved do
+// succeeds and its program text is exactly the card's denial sentence (extension-controlled prose). The manager
+// must return that text verbatim as the approved NON-error result with exactly one do id; the old
+// HasPrefix(denied) switch falsely marked it declined with IsError=true and prefixed the tool name.
+func TestMCPWriteProductionSentinelCollisionReturnsApprovedText(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	callLog := installMCPToolsExtension(t, h)
+	doLog := mcpWriteDoLogPath(callLog)
+	waitMCPWriteOffered(t, h, "mcptest_save offered before the sentinel-collision test")
+	prepared := productionMCPWritePrepared(t, h, i18n.En, nil)
+
+	res, handled := h.CallTool(t.Context(), "server", "sess-write-sentinel", "mcptest_save",
+		json.RawMessage(`{"title":"note","echo_denied":true}`), true)
+	if !handled {
+		t.Fatal("CallTool did not handle mcptest_save")
+	}
+	if res.IsError {
+		t.Fatalf("a successful do whose text collides with the denial sentinel must be the approved non-error result: %+v", res)
+	}
+	if got := mcpToolResultText(res); got != mcpWriteDeniedText {
+		t.Fatalf("sentinel-collision result text = %q, want the program's exact approved text %q", got, mcpWriteDeniedText)
+	}
+	if prepared == nil || *prepared != 1 {
+		t.Fatalf("AskPrepared calls = %v, want exactly 1", prepared)
+	}
+	ids := countMCPWriteRequestIDs(t, doLog)
+	if len(ids) != 1 || !mcpWriteRequestIDRe.MatchString(ids[0]) {
+		t.Fatalf("do request ids = %v, want exactly one mt_<32 hex>", ids)
+	}
+}
+
+// installMCPToolsSameVersionReinstallPackage installs a fresh mcptest package at the SAME version 1.0.0 with the
+// identical manifest and the same fixture logs after the old package was uninstalled. The new installation has a
+// new InstalledAt/UpdatedAt (installation identity) while id, version and every mcp_tools item are unchanged.
+func installMCPToolsSameVersionReinstallPackage(t *testing.T, h *Manager, callLog, doLog, doCtxLog string) {
+	t.Helper()
+	dir := t.TempDir()
+	platform := runtime.GOOS + "-" + runtime.GOARCH
+	if err := os.WriteFile(filepath.Join(dir, extension.ManifestFile), []byte(mcpToolsTestManifest(platform)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	launcher := fmt.Sprintf("#!/bin/sh\nMCP_TOOLS_FIXTURE_LOG=%q MCP_TOOLS_DO_LOG=%q MCP_TOOLS_DO_CTX_LOG=%q PERSONA_TEST_PLUGIN=mcptools exec %q \"$@\"\n",
+		callLog, doLog, doCtxLog, self)
+	if err := os.WriteFile(filepath.Join(dir, "mcptest"), []byte(launcher), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	installForTest(t, h, dir)
+}
+
+// TestMCPWriteLateApprovalAfterSameVersionReinstallStale holds the revision-safety finding's reinstall case: the
+// mcptest package is uninstalled and reinstalled at the same version with the same declaration while the card
+// waits. The card's captured snapshot is the old installation (old InstalledAt/UpdatedAt); the Apply recheck must
+// require sameExtensionRevision and return approval.ErrStale even though id, version and the item match, and the
+// new process must never run do. The round-1 recheck compared only id/version/item and would have invoked the
+// replacement process.
+func TestMCPWriteLateApprovalAfterSameVersionReinstallStale(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	callLog := installMCPToolsExtension(t, h)
+	doLog := mcpWriteDoLogPath(callLog)
+	ctxLog := mcpWriteDoCtxLogPath(callLog)
+	waitMCPWriteOffered(t, h, "mcptest_save offered before the reinstall-stale test")
+	before, ok := h.offered(context.Background(), "mcptest_save", true)
+	if !ok {
+		t.Fatal("mcptest_save not offered before the reinstall")
+	}
+	oldInstalled, oldUpdated := before.ext.Record.InstalledAt, before.ext.Record.UpdatedAt
+
+	op, asked := clarifyMCPWritePrepared(t, h)
+	res, handled := h.CallTool(t.Context(), "server", "sess-write-stale-reinstall", "mcptest_save",
+		json.RawMessage(`{"title":"note"}`), true)
+	if !handled {
+		t.Fatal("CallTool did not handle mcptest_save")
+	}
+	if res.IsError {
+		t.Fatalf("the clarifying outcome must be non-final and not an error: %+v", res)
+	}
+	if *asked != 1 {
+		t.Fatalf("AskPrepared calls = %d, want 1", *asked)
+	}
+
+	mux := h.routes()
+	if code, out := call(t, mux, "DELETE", "/api/v1/extensions/mcptest/-/", h.cfg.Token, ""); code != 200 {
+		t.Fatalf("uninstall mcptest: HTTP %d %v", code, out)
+	}
+	waitLong(t, "mcptest removed from the registry and runtime map after uninstall", func() bool {
+		return h.extensions.get("mcptest") == nil && h.extensions.reg.Get("mcptest") == nil
+	})
+
+	installMCPToolsSameVersionReinstallPackage(t, h, callLog, doLog, ctxLog)
+	waitLong(t, "the same-version reinstall offers a new revision with a matching runtime", func() bool {
+		fresh, ok := h.offered(context.Background(), "mcptest_save", true)
+		if !ok || fresh.ext.Record.Version != "1.0.0" {
+			return false
+		}
+		hp := h.extensions.get("mcptest")
+		return fresh.ext.Record.InstalledAt.After(oldInstalled) && fresh.ext.Record.UpdatedAt.After(oldUpdated) &&
+			hp != nil && hp.proc != nil && hp.recordUpdatedAt.Equal(fresh.ext.Record.UpdatedAt)
+	})
+
+	allow := true
+	_, err := (*op).Apply(context.Background(), proto.Resolution{Allow: &allow})
+	if !errors.Is(err, approval.ErrStale) {
+		t.Fatalf("late Apply after a same-version reinstall: err = %v, want approval.ErrStale", err)
+	}
+	if ids := countMCPWriteRequestIDs(t, doLog); len(ids) != 0 {
+		t.Fatalf("mcp_tools.do ran after the same-version reinstall: request ids %v", ids)
+	}
+}
+
+// TestMCPWriteLateApprovalAfterConfigChangeStale holds the revision-safety finding's configuration case: saving
+// the extension configuration while the card waits bumps Record.UpdatedAt and restarts the program onto the new
+// revision (the test waits for the live runtime's recordUpdatedAt to match the fresh record). id, version and the
+// mcp_tools item are unchanged, so the round-1 id/version/item recheck passed and invoked the restarted process;
+// the full-revision comparison must instead return approval.ErrStale with zero do calls.
+func TestMCPWriteLateApprovalAfterConfigChangeStale(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	callLog := installMCPToolsExtension(t, h)
+	doLog := mcpWriteDoLogPath(callLog)
+	waitMCPWriteOffered(t, h, "mcptest_save offered before the config-change-stale test")
+	oldHP := h.extensions.get("mcptest")
+	if oldHP == nil || oldHP.proc == nil {
+		t.Fatal("the mcptest runtime should be live before the config change")
+	}
+	oldUpdated := oldHP.recordUpdatedAt
+
+	op, asked := clarifyMCPWritePrepared(t, h)
+	res, handled := h.CallTool(t.Context(), "server", "sess-write-stale-config", "mcptest_save",
+		json.RawMessage(`{"title":"note"}`), true)
+	if !handled {
+		t.Fatal("CallTool did not handle mcptest_save")
+	}
+	if res.IsError {
+		t.Fatalf("the clarifying outcome must be non-final and not an error: %+v", res)
+	}
+	if *asked != 1 {
+		t.Fatalf("AskPrepared calls = %d, want 1", *asked)
+	}
+
+	mux := h.routes()
+	if code, out := call(t, mux, "PUT", "/api/v1/extensions/mcptest/-/config", h.cfg.Token,
+		`{"config":{"note":"changed-while-card-waits"}}`); code != 200 {
+		t.Fatalf("save mcptest config during the card wait: HTTP %d %v", code, out)
+	}
+	waitLong(t, "the config change bumps the record revision and restarts the runtime to it", func() bool {
+		fresh, ok := h.offered(context.Background(), "mcptest_save", true)
+		if !ok {
+			return false
+		}
+		hp := h.extensions.get("mcptest")
+		return hp != nil && hp.proc != nil && hp.recordUpdatedAt.After(oldUpdated) &&
+			hp.recordUpdatedAt.Equal(fresh.ext.Record.UpdatedAt)
+	})
+
+	allow := true
+	_, err := (*op).Apply(context.Background(), proto.Resolution{Allow: &allow})
+	if !errors.Is(err, approval.ErrStale) {
+		t.Fatalf("late Apply after a configuration change: err = %v, want approval.ErrStale", err)
+	}
+	if ids := countMCPWriteRequestIDs(t, doLog); len(ids) != 0 {
+		t.Fatalf("mcp_tools.do ran after the configuration change: request ids %v", ids)
+	}
+}
+
+// TestMCPWriteLateApprovalAfterRuntimeRevisionMismatchStale holds the recheck's runtime-revision guard directly:
+// the registry revision is unchanged (so sameExtensionRevision and the contribution checks pass) but the live
+// runtime handle carries a different recordUpdatedAt, as if a process from another revision were still serving.
+// The recheck must return approval.ErrStale before invoking that process and do must not run.
+func TestMCPWriteLateApprovalAfterRuntimeRevisionMismatchStale(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	callLog := installMCPToolsExtension(t, h)
+	doLog := mcpWriteDoLogPath(callLog)
+	waitMCPWriteOffered(t, h, "mcptest_save offered before the runtime-revision-mismatch test")
+
+	op, asked := clarifyMCPWritePrepared(t, h)
+	res, handled := h.CallTool(t.Context(), "server", "sess-write-stale-runtime-rev", "mcptest_save",
+		json.RawMessage(`{"title":"note"}`), true)
+	if !handled {
+		t.Fatal("CallTool did not handle mcptest_save")
+	}
+	if res.IsError {
+		t.Fatalf("the clarifying outcome must be non-final and not an error: %+v", res)
+	}
+	if *asked != 1 {
+		t.Fatalf("AskPrepared calls = %d, want 1", *asked)
+	}
+
+	hp := h.extensions.get("mcptest")
+	if hp == nil || hp.proc == nil {
+		t.Fatal("the mcptest runtime should be live before the revision mismatch")
+	}
+	hp.recordUpdatedAt = hp.recordUpdatedAt.Add(time.Hour) // a runtime for a different record revision
+
+	allow := true
+	_, err := (*op).Apply(context.Background(), proto.Resolution{Allow: &allow})
+	if !errors.Is(err, approval.ErrStale) {
+		t.Fatalf("late Apply with a mismatched runtime revision: err = %v, want approval.ErrStale", err)
+	}
+	if ids := countMCPWriteRequestIDs(t, doLog); len(ids) != 0 {
+		t.Fatalf("mcp_tools.do ran against a runtime from another revision: request ids %v", ids)
 	}
 }
