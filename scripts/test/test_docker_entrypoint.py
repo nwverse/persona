@@ -429,13 +429,19 @@ class ComposeTests(unittest.TestCase):
                     "-c", "wal_writer_delay=" + values["PERSONA_POSTGRES_WAL_WRITER_DELAY"],
                 ])
                 self.assertEqual(postgres["healthcheck"]["retries"], int(values["PERSONA_POSTGRES_HEALTHCHECK_RETRIES"]))
-                self.assertEqual(services["hub"]["healthcheck"]["retries"], 3)
-                self.assertNotIn("test", services["hub"]["healthcheck"])
-                for service in ("hub", "postgres"):
+                self.assertEqual(services["edge"]["healthcheck"]["retries"], 3)
+                self.assertNotIn("test", services["edge"]["healthcheck"])
+                self.assertTrue(services["hub-blue"]["healthcheck"].get("disable"))
+                for service in ("edge", "hub-blue", "manager", "postgres"):
                     self.assertEqual(services[service]["logging"], {
                         "driver": values["PERSONA_LOG_DRIVER"],
                         "options": {"max-size": "10m", "max-file": "3"},
                     })
+                # No container ever mounts docker.sock; switch.sh orchestrates blue-green cutovers from the host.
+                for name, svc in services.items():
+                    for vol in svc.get("volumes", ()):
+                        source = vol.get("source", "") if isinstance(vol, dict) else str(vol)
+                        self.assertNotIn("docker.sock", source, f"service {name} mounts docker.sock")
 
     def test_tls_port_is_published_and_exposed(self):
         self.assertIn('- "${PERSONA_TLS_PORT-${JARVIS_TLS_PORT:-18662}}:18662"', COMPOSE.read_text())
@@ -460,6 +466,153 @@ class ComposeTests(unittest.TestCase):
         self.assertIn("!spec/fixtures/", context)
         self.assertIn("COPY spec/fixtures/ /src/spec/fixtures/", dockerfile)
         self.assertFalse([line for line in context if line.startswith("!spec/fixtures/") and line != "!spec/fixtures/"])
+
+
+class BlueGreenSwitchScriptTests(unittest.TestCase):
+    SWITCH = DOCKER / "switch.sh"
+
+    def _run_switch(self, scenario, extra_args=()):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            log_file = root / "docker.log"
+            state_file = root / "state.txt"
+            state_file.write_text("initial\n")
+            compose_file = root / "compose.yaml"
+            compose_file.write_text("# fixture\n")
+
+            stub = f'''#!/usr/bin/env bash
+set -euo pipefail
+LOG="{log_file}"
+STATE="{state_file}"
+SCENARIO="{scenario}"
+printf '%s\\n' "$*" >> "$LOG"
+# Strip leading: compose -f <file> [--profile green]
+args=("$@")
+i=0
+[ "${{args[$i]:-}}" = "compose" ] && i=$((i+1))
+while [ "$i" -lt "${{#args[@]}}" ]; do
+  case "${{args[$i]}}" in
+    -f|--profile) i=$((i+2)) ;;
+    *) break ;;
+  esac
+done
+cmd="${{args[$i]:-}}"
+rest=("${{args[@]:$((i+1))}}")
+cur="$(cat "$STATE")"
+case "$cmd" in
+  exec)
+    joined="${{rest[*]}}"
+    case "$joined" in
+      *"--status"*)
+        case "$cur" in
+          initial)
+            printf 'edge v1 (protocol 1); slot blue serving v1, build 1, pid 10 ()\\n'
+            printf 'external_slots=true held=false standby=none\\n'
+            ;;
+          green_started)
+            if [ "$SCENARIO" = "standby_fail" ]; then
+              printf 'edge v1 (protocol 1); slot blue serving v1, build 1, pid 10 ()\\n'
+              printf 'external_slots=true held=false standby=green=failed:contract DDL violation\\n'
+            else
+              printf 'edge v1 (protocol 1); slot blue serving v1, build 1, pid 10 ()\\n'
+              printf 'external_slots=true held=false standby=green=standby\\n'
+            fi
+            ;;
+          green_active)
+            printf 'edge v1 (protocol 1); slot green serving v2, build 2, pid 20 ()\\n'
+            printf 'external_slots=true held=false standby=none\\n'
+            ;;
+          blue_restored)
+            printf 'edge v1 (protocol 1); slot blue serving v1, build 1, pid 30 ()\\n'
+            printf 'external_slots=true held=false standby=none\\n'
+            ;;
+        esac
+        ;;
+      *"--hold"*)
+        printf 'hub switch: holding connections (slot blue, v1 build 1)\\n'
+        ;;
+      *"--unhold"*)
+        printf 'hub switch: resumed routing to slot blue (v1 build 1)\\n'
+        ;;
+      *"--to green"*)
+        if [ "$SCENARIO" = "activate_fail" ]; then
+          echo "activation failed" >&2
+          exit 1
+        fi
+        printf 'green_active\\n' > "$STATE"
+        printf 'hub switch: done, slot green serving v2 (build 2)\\n'
+        ;;
+    esac
+    ;;
+  up)
+    joined="${{rest[*]}}"
+    case "$joined" in
+      *hub-green*)
+        printf 'green_started\\n' > "$STATE"
+        ;;
+      *hub-blue*)
+        printf 'blue_restored\\n' > "$STATE"
+        ;;
+    esac
+    ;;
+  stop)
+    joined="${{rest[*]}}"
+    if [ "$SCENARIO" = "stop_fail" ] && [[ "$joined" == *hub-blue* ]]; then
+      echo "stop failed" >&2
+      exit 1
+    fi
+    ;;
+  ps)
+    echo "cid-green"
+    ;;
+esac
+'''
+            write_stubs(bin_dir, {"docker": stub})
+            env = {
+                "PATH": str(bin_dir) + ":" + os.environ["PATH"],
+                "HOME": directory,
+            }
+            res = subprocess.run(
+                ["bash", str(self.SWITCH), "--compose-file", str(compose_file), "--standby-timeout", "5",
+                 "--stop-timeout", "15", *extra_args, "example.invalid/persona:v2"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            calls = log_file.read_text().splitlines() if log_file.exists() else []
+            return res, calls
+
+    def test_happy_path_follows_strict_handover_sequence(self):
+        res, calls = self._run_switch("ok")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        # Verify strict sequence: up hub-green -> standby status -> --hold -> stop hub-blue (SIGTERM) -> --to green
+        idx_up = next(i for i, c in enumerate(calls) if "up -d --no-deps --force-recreate hub-green" in c)
+        idx_hold = next(i for i, c in enumerate(calls) if "hub switch --hold" in c)
+        idx_stop = next(i for i, c in enumerate(calls) if "stop -t 15 hub-blue" in c)
+        idx_activate = next(i for i, c in enumerate(calls) if "hub switch --to green --hub-only" in c)
+        self.assertLess(idx_up, idx_hold)
+        self.assertLess(idx_hold, idx_stop)
+        self.assertLess(idx_stop, idx_activate)
+
+    def test_standby_failure_leaves_active_slot_untouched(self):
+        res, calls = self._run_switch("standby_fail")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(any("--hold" in c for c in calls), calls)
+        self.assertFalse(any("stop" in c and "hub-blue" in c for c in calls), calls)
+        self.assertTrue(any("stop" in c and "hub-green" in c for c in calls), calls)
+
+    def test_stop_failure_unholds_active_slot(self):
+        res, calls = self._run_switch("stop_fail")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertTrue(any("hub switch --unhold" in c for c in calls), calls)
+        self.assertFalse(any("--to green" in c for c in calls), calls)
+
+    def test_activate_failure_rolls_back_to_previous_slot(self):
+        res, calls = self._run_switch("activate_fail")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertTrue(any("stop" in c and "hub-green" in c for c in calls), calls)
+        self.assertTrue(any("up -d --no-deps hub-blue" in c for c in calls), calls)
+
 
 if __name__ == "__main__":
     unittest.main()
