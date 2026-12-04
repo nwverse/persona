@@ -13,7 +13,7 @@ import { Button, copyText, cx, Dialog, useNow } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 
 const TaskWatchInfo = lazyPage(() => import("./TaskWatchInfo").then((m) => m.TaskWatchInfo));
-const ReconnectStartWait = lazyPage(() => import("./ReconnectStartWait"));
+const ReconnectStartWait = lazyPage(() => import("./ReconnectStartWait").then((m) => m.default));
 
 function elapsed(since: number | undefined, now: number, request: boolean): string {
   if (since === undefined) return t("task-wait.age_unknown");
