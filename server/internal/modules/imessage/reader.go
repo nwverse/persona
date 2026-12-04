@@ -22,7 +22,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/imessagewire"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -85,12 +84,12 @@ func (r *Reader) sqlite() string {
 
 // Status checks that chat.db is there and readable.
 func (r *Reader) Status(ctx context.Context) Status {
-	st := Status{State: connectorwire.StateOK, Via: r.Via}
+	st := Status{State: imessagewire.ReaderStateOK, Via: r.Via}
 	if _, err := os.Stat(r.chatDB()); err != nil {
 		if errors.Is(err, fs.ErrPermission) {
 			return r.denied(st)
 		}
-		st.State, st.Error = connectorwire.StateNotConfigured, "这台电脑上没有「信息」的数据"
+		st.State, st.Error = imessagewire.ReaderStateNotConfigured, imessagewire.ReaderError("这台电脑上没有「信息」的数据")
 		return st
 	}
 	var rows []struct{ N int }
@@ -98,14 +97,15 @@ func (r *Reader) Status(ctx context.Context) Status {
 		if errors.Is(err, ErrNoPermission) {
 			return r.denied(st)
 		}
-		st.State, st.Error = connectorwire.StateError, "读不了「信息」的数据："+err.Error()
+		st.State, st.Error = imessagewire.ReaderStateError,
+			imessagewire.ReaderError("读不了「信息」的数据："+err.Error())
 	}
 	return st
 }
 
 func (r *Reader) denied(st Status) Status {
-	st.State = connectorwire.StateNoPermission
-	st.Error = "macOS 不让 Persona 读这台 Mac 上的「信息」：要给它「完全磁盘访问权限」"
+	st.State = imessagewire.ReaderStateNoPermission
+	st.Error = imessagewire.ReaderError("macOS 不让 Persona 读这台 Mac 上的「信息」：要给它「完全磁盘访问权限」")
 	if r.Via == "launchd" {
 		exe := r.Executable
 		if exe == "" {

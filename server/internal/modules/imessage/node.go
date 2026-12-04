@@ -93,7 +93,7 @@ func serveLocalConnector(ctx context.Context, r *Reader, mac bool, method string
 	}
 	switch {
 	case errors.Is(err, ErrNoPermission):
-		return nil, &rpc.Error{Code: proto.CodeNoPermission, Message: r.Status(ctx).Error}
+		return nil, &rpc.Error{Code: proto.CodeNoPermission, Message: string(r.Status(ctx).Error)}
 	case errors.Is(err, ErrNoChat):
 		return nil, &rpc.Error{Code: proto.CodeNoChat, Message: "no such conversation"}
 	case err != nil:

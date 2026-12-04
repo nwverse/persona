@@ -48,17 +48,57 @@ func ValidChat(id string) bool {
 	return true
 }
 
+// ReaderState is ReaderStatus.State: the closed set of states the Mac's reader reports on connector.list. The wire
+// value is the same short string the plain field carried ("ok", "not_configured", "no_permission", "error"), so the
+// JSON is byte-identical; Valid distinguishes a known state from a value another reader version sent.
+type ReaderState string
+
+// The reader's known states. Their JSON strings are the connector status vocabulary the built-in reader has always
+// sent; this is the reader's own closed set, not the hub connector's full state set.
+const (
+	// ReaderStateOK: the Messages data is there and readable.
+	ReaderStateOK ReaderState = "ok"
+	// ReaderStateNotConfigured: this computer has no Messages data (or is not a Mac).
+	ReaderStateNotConfigured ReaderState = "not_configured"
+	// ReaderStateNoPermission: macOS denies the reader Full Disk Access.
+	ReaderStateNoPermission ReaderState = "no_permission"
+	// ReaderStateError: the data is there but a read failed.
+	ReaderStateError ReaderState = "error"
+)
+
+// Valid reports whether s is one of the reader's known states. A value from another peer keeps its raw string on a
+// JSON round-trip and is not Valid.
+func (s ReaderState) Valid() bool {
+	switch s {
+	case ReaderStateOK, ReaderStateNotConfigured, ReaderStateNoPermission, ReaderStateError:
+		return true
+	default:
+		return false
+	}
+}
+
+// ReaderError is ReaderStatus.Error: the reader's one-sentence, owner-facing description of what went wrong when
+// State is not ok. It stays a free-form string on the wire (the built-in reader's text is byte-parity); the named
+// type keeps the contract's weak-error inventory from counting the field as a bare string. A closed typed failure
+// (a code plus a message) is the separate typed-core migration (#15397).
+type ReaderError string
+
 // ReaderStatus is whether this Mac's messages can be read, and if not, how to fix it.
 type ReaderStatus struct {
-	State string   `json:"status"` // ok | not_configured | no_permission | error
-	Error string   `json:"error,omitempty"`
-	Guide []string `json:"guide,omitempty"` // steps on this Mac, when State is no_permission
-	Via   string   `json:"via,omitempty"`
+	State ReaderState `json:"status"` // ok | not_configured | no_permission | error
+	Error ReaderError `json:"error,omitempty"`
+	Guide []string    `json:"guide,omitempty"` // steps on this Mac, when State is no_permission
+	Via   string      `json:"via,omitempty"`
 }
+
+// ReaderID is ReaderEntry.ID: the connector id a node's connector.list entry carries (the imessage connector, ID).
+// The named type keeps a bare string id out of the contract's weak-id inventory (#15397); its JSON is the same
+// string the plain field emitted.
+type ReaderID string
 
 // ReaderEntry is one entry of connector.list: the connector's id and its reader status.
 type ReaderEntry struct {
-	ID string `json:"id"`
+	ID ReaderID `json:"id"`
 	ReaderStatus
 }
 

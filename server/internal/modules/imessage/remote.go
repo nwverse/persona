@@ -169,8 +169,8 @@ func (c *Remote) Check(ctx context.Context) {
 	}
 	for _, l := range list.Connectors {
 		if l.ID == ID {
-			c.status = connectorwire.Status{State: l.State, Error: l.Error, LastSync: c.status.LastSync}
-			if l.State == connectorwire.StateOK {
+			c.status = connectorwire.Status{State: string(l.State), Error: string(l.Error), LastSync: c.status.LastSync}
+			if l.State == imessagewire.ReaderStateOK {
 				c.status.LastSync = time.Now().UTC()
 			}
 			c.guide, c.via = l.Guide, l.Via

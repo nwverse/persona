@@ -94,10 +94,10 @@ func TestReaderJSONGolden(t *testing.T) {
 	}
 
 	readerList := ReaderList{Connectors: []ReaderEntry{{
-		ID: ID,
+		ID: ReaderID(ID),
 		ReaderStatus: ReaderStatus{
-			State: "no_permission",
-			Error: "macOS 不让 Persona 读这条数据",
+			State: ReaderStateNoPermission,
+			Error: ReaderError("macOS 不让 Persona 读这条数据"),
 			Guide: []string{"打开系统设置 › 隐私与安全性 › 完全磁盘访问权限", "勾选 Persona"},
 			Via:   "ssh",
 		},
@@ -105,6 +105,81 @@ func TestReaderJSONGolden(t *testing.T) {
 	wantList := `{"connectors":[{"id":"imessage","status":"no_permission","error":"macOS 不让 Persona 读这条数据","guide":["打开系统设置 › 隐私与安全性 › 完全磁盘访问权限","勾选 Persona"],"via":"ssh"}]}`
 	if got := mustMarshal(t, readerList); got != wantList {
 		t.Errorf("ReaderList JSON:\n got %s\nwant %s", got, wantList)
+	}
+}
+
+func TestReaderStateValid(t *testing.T) {
+	for _, s := range []ReaderState{ReaderStateOK, ReaderStateNotConfigured, ReaderStateNoPermission, ReaderStateError} {
+		if !s.Valid() {
+			t.Errorf("ReaderState %q should be Valid", s)
+		}
+	}
+	// The reader's closed set is the four states it emits; the hub connector has more states (starting, disabled, …)
+	// that this reader never sends, and an empty or unknown value must not validate.
+	for _, s := range []ReaderState{"", "starting", "disabled", "not_signed_in", "NO_PERMISSION", "mystery"} {
+		if s.Valid() {
+			t.Errorf("ReaderState %q should not be Valid", s)
+		}
+	}
+}
+
+// TestReaderTypedFieldsWireBytes proves the named field types (ReaderState, ReaderID, ReaderError) keep the exact JSON
+// the plain-string fields had: the golden strings in TestReaderJSONGolden are unchanged, a marshal -> unmarshal ->
+// marshal round trip is byte-stable, and the same bytes decode into the old plain-string shape with equal values.
+func TestReaderTypedFieldsWireBytes(t *testing.T) {
+	want := `{"connectors":[{"id":"imessage","status":"no_permission","error":"macOS 不让 Persona 读这条数据","guide":["打开系统设置 › 隐私与安全性 › 完全磁盘访问权限","勾选 Persona"],"via":"ssh"}]}`
+	entry := ReaderEntry{
+		ID: ReaderID(ID),
+		ReaderStatus: ReaderStatus{
+			State: ReaderStateNoPermission,
+			Error: ReaderError("macOS 不让 Persona 读这条数据"),
+			Guide: []string{"打开系统设置 › 隐私与安全性 › 完全磁盘访问权限", "勾选 Persona"},
+			Via:   "ssh",
+		},
+	}
+	raw, err := json.Marshal(ReaderList{Connectors: []ReaderEntry{entry}})
+	if err != nil {
+		t.Fatalf("marshal typed list: %v", err)
+	}
+	if string(raw) != want {
+		t.Fatalf("typed fields changed the JSON bytes:\n got %s\nwant %s", raw, want)
+	}
+
+	// Round trip through the typed contract: the decoded values keep their named types and remarshal identically.
+	var again ReaderList
+	if err := json.Unmarshal(raw, &again); err != nil {
+		t.Fatalf("unmarshal typed list: %v", err)
+	}
+	againRaw, err := json.Marshal(again)
+	if err != nil {
+		t.Fatalf("remarshal typed list: %v", err)
+	}
+	if string(againRaw) != want {
+		t.Fatalf("round trip changed the JSON bytes:\n got %s\nwant %s", againRaw, want)
+	}
+	got := again.Connectors[0]
+	if got.ID != ReaderID(ID) || got.State != ReaderStateNoPermission ||
+		got.Error != ReaderError("macOS 不让 Persona 读这条数据") || !got.State.Valid() {
+		t.Fatalf("round-trip values wrong: %+v", got)
+	}
+
+	// The pre-typing shape (plain strings) decodes the very same bytes to the same wire values.
+	var legacy struct {
+		Connectors []struct {
+			ID    string   `json:"id"`
+			State string   `json:"status"`
+			Error string   `json:"error"`
+			Guide []string `json:"guide"`
+			Via   string   `json:"via"`
+		} `json:"connectors"`
+	}
+	if err := json.Unmarshal(raw, &legacy); err != nil {
+		t.Fatalf("unmarshal legacy shape: %v", err)
+	}
+	l := legacy.Connectors[0]
+	if l.ID != string(got.ID) || l.State != string(got.State) || l.Error != string(got.Error) ||
+		len(l.Guide) != len(got.Guide) || l.Via != got.Via {
+		t.Fatalf("legacy plain-string decode differs from typed decode: %+v vs %+v", l, got)
 	}
 }
 
