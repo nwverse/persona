@@ -2362,9 +2362,6 @@ func (s *Service) cardStateChanged(ix proto.Interaction) {
 			return
 		}
 		s.todoRunsChanged(machine)
-		if s.todoRunsOn(machine) {
-			s.directionTreeSoon()
-		}
 	}
 	notify(mid)
 	if under != "" {
