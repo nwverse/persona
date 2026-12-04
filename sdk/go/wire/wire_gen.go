@@ -348,6 +348,7 @@ type Contributes struct {
 	API                 []APIItem                `json:"api,omitempty"`
 	Assistant           []AssistantItem          `json:"assistant,omitempty"`
 	McpServers          []MCPServerItem          `json:"mcp_servers,omitempty"`
+	McpTools            []MCPToolItem            `json:"mcp_tools,omitempty"`
 	UI                  []UIItem                 `json:"ui,omitempty"`
 	TrackKinds          []TrackKindItem          `json:"track_kinds,omitempty"`
 	AgentSources        []AgentSourceItem        `json:"agent_sources,omitempty"`
@@ -384,7 +385,7 @@ func (v *Contributes) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	declared := map[string]json.RawMessage{}
-	for _, key := range []string{"connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "code_intelligence", "messaging"} {
+	for _, key := range []string{"connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "code_intelligence", "messaging"} {
 		if value, ok := extra[key]; ok {
 			declared[key] = value
 			delete(extra, key)
@@ -416,7 +417,7 @@ func (v Contributes) MarshalJSON() ([]byte, error) {
 	}
 	for key, value := range v.AdditionalProperties {
 		switch key {
-		case "connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "code_intelligence", "messaging":
+		case "connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "code_intelligence", "messaging":
 			continue
 		}
 		fields[key] = value
@@ -1175,6 +1176,50 @@ type MCPServerItem struct {
 	Allow []string `json:"allow,omitempty"`
 	// Tools never callable. Any other tool goes by the conversation's permission mode.
 	Deny []string `json:"deny,omitempty"`
+}
+
+// MCPToolName: the tool's name, starting with the extension id without '-' and then '_' (example-notes:
+// examplenotes_find); a letter first, a-z0-9_ only, at most 64 characters.
+type MCPToolName string
+
+// String returns the ID as it is on the wire.
+func (v MCPToolName) String() string { return string(v) }
+
+// MCPToolAccess: what an assistant tool does: read only reads; write acts on the user's behalf (sends, changes,
+// deletes).
+const (
+	MCPToolAccessRead  = "read"
+	MCPToolAccessWrite = "write"
+)
+
+// MCPToolAccesses are the values of MCPToolAccess, in order.
+var MCPToolAccesses = []string{"read", "write"}
+
+// MCPToolInputSchema: the tool's parameters as a JSON Schema object (type object), at most 16 KB, with no enum the
+// stricter model APIs refuse.
+// It stays opaque: A JSON Schema shown to the model; the hub checks its shape at install and never reads its values.
+type MCPToolInputSchema json.RawMessage
+
+// MarshalJSON writes the JSON as it is (null when empty).
+func (v MCPToolInputSchema) MarshalJSON() ([]byte, error) { return json.RawMessage(v).MarshalJSON() }
+
+// UnmarshalJSON keeps a copy of the JSON as it is.
+func (v *MCPToolInputSchema) UnmarshalJSON(data []byte) error {
+	return (*json.RawMessage)(v).UnmarshalJSON(data)
+}
+
+// MCPToolItem: A tool the extension gives the assistant, declared in the manifest so the hub reads and checks it at
+// install (docs/extensions/extensions.md "Assistant tools (`mcp_tools`, #13401)"). Its id is the tool's name; the
+// program speaks the protocol. Serving the tools comes in later #13401 PRs.
+type MCPToolItem struct {
+	ID MCPToolName `json:"id"`
+	// What the tool does, for the model; translated in l10n's mcp_tools.<name>.description.
+	Description string             `json:"description"`
+	InputSchema MCPToolInputSchema `json:"input_schema"`
+	Access      string             `json:"access"`
+	// The coding Agents Persona starts get the tool too; honoured only for a package from the official marketplace or
+	// one under extension dev. Without it only the assistant's conversations get it.
+	Agents bool `json:"agents,omitempty"`
 }
 
 // UIItem: A place in the apps the extension draws (docs "UI slots").
@@ -5911,11 +5956,11 @@ type ChannelMessage struct {
 	Chat string `json:"chat,omitempty"`
 	// The topic or thread within chat, when the request came from one.
 	Topic string `json:"topic,omitempty"`
-	// Opaque chat or group identifier for conversation routing when integrations_v2 is enabled.
+	// Opaque chat or group identifier for conversation routing.
 	ChatID string `json:"chat_id,omitempty"`
 	// Kind of chat the message came from (direct, group, or topic), when known.
 	ChatKind string `json:"chat_kind,omitempty"`
-	// Opaque topic or thread identifier within chat_id for conversation routing when integrations_v2 is enabled.
+	// Opaque topic or thread identifier within chat_id for conversation routing.
 	TopicID string `json:"topic_id,omitempty"`
 	// Context the extension gathered for this request, such as nearby chat history. It is data, not owner-authored
 	// instructions.
@@ -10618,6 +10663,7 @@ var newDef = map[string]func() any{
 	"APIReceipt":                     func() any { return new(APIReceipt) },
 	"AssistantItem":                  func() any { return new(AssistantItem) },
 	"MCPServerItem":                  func() any { return new(MCPServerItem) },
+	"MCPToolItem":                    func() any { return new(MCPToolItem) },
 	"UIItem":                         func() any { return new(UIItem) },
 	"UIGroup":                        func() any { return new(UIGroup) },
 	"AgentSourceItem":                func() any { return new(AgentSourceItem) },

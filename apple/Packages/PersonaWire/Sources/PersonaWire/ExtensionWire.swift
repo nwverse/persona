@@ -973,6 +973,7 @@ public nonisolated struct ExtensionContributes: Codable, Hashable, Sendable {
     public var api: [ExtensionAPIItem]?
     public var assistant: [ExtensionAssistantItem]?
     public var mcpServers: [ExtensionMCPServerItem]?
+    public var mcpTools: [ExtensionMCPToolItem]?
     public var ui: [ExtensionUIItem]?
     public var trackKinds: [ExtensionTrackKindItem]?
     public var agentSources: [ExtensionAgentSourceItem]?
@@ -1002,7 +1003,7 @@ public nonisolated struct ExtensionContributes: Codable, Hashable, Sendable {
     /// Extra keys stay at this object's level on the wire; declared fields always win.
     public var additionalProperties: [String: JSONValue]
 
-    public init(connectors: [ExtensionConnectorItem]? = nil, voice: [ExtensionNamedItem]? = nil, transcription: [ExtensionNamedItem]? = nil, speech: [ExtensionNamedItem]? = nil, computer: [ExtensionNamedItem]? = nil, browser: [ExtensionNamedItem]? = nil, iphone: [ExtensionNamedItem]? = nil, quota: [ExtensionQuotaItem]? = nil, usage: [ExtensionUsageItem]? = nil, providers: [ExtensionProviderItem]? = nil, modelChannels: [ExtensionModelChannelItem]? = nil, api: [ExtensionAPIItem]? = nil, assistant: [ExtensionAssistantItem]? = nil, mcpServers: [ExtensionMCPServerItem]? = nil, ui: [ExtensionUIItem]? = nil, trackKinds: [ExtensionTrackKindItem]? = nil, agentSources: [ExtensionAgentSourceItem]? = nil, channel: [ExtensionChannelItem]? = nil, events: [ExtensionEventsItem]? = nil, shortcuts: [ExtensionShortcutItem]? = nil, skills: [ExtensionSkillItem]? = nil, prompts: [ExtensionPromptItem]? = nil, themes: [ExtensionThemeItem]? = nil, looks: [ExtensionLookItem]? = nil, triageTemplates: [ExtensionTriageTemplateItem]? = nil, agentFilters: [ExtensionAgentFilterItem]? = nil, tunnels: [ExtensionTunnelItem]? = nil, routineFacts: [ExtensionRoutineFactsItem]? = nil, inboxScopes: [ExtensionInboxScopeItem]? = nil, errorReports: [ExtensionErrorReportsItem]? = nil, authRelay: [ExtensionAuthRelayItem]? = nil, secretProviders: [ExtensionSecretProviderItem]? = nil, repositoryProviders: [ExtensionRepositoryProviderItem]? = nil, textLookup: [ExtensionTextLookupItem]? = nil, memorySources: [ExtensionMemorySourceItem]? = nil, diskOffload: [ExtensionDiskOffloadItem]? = nil, webShells: [ExtensionWebShellItem]? = nil, cloudHosts: [ExtensionCloudHostItem]? = nil, codeIntelligence: [ExtensionCodeIntelligenceItem]? = nil, messaging: [ExtensionMessagingItem]? = nil, additionalProperties: [String: JSONValue] = [:]) {
+    public init(connectors: [ExtensionConnectorItem]? = nil, voice: [ExtensionNamedItem]? = nil, transcription: [ExtensionNamedItem]? = nil, speech: [ExtensionNamedItem]? = nil, computer: [ExtensionNamedItem]? = nil, browser: [ExtensionNamedItem]? = nil, iphone: [ExtensionNamedItem]? = nil, quota: [ExtensionQuotaItem]? = nil, usage: [ExtensionUsageItem]? = nil, providers: [ExtensionProviderItem]? = nil, modelChannels: [ExtensionModelChannelItem]? = nil, api: [ExtensionAPIItem]? = nil, assistant: [ExtensionAssistantItem]? = nil, mcpServers: [ExtensionMCPServerItem]? = nil, mcpTools: [ExtensionMCPToolItem]? = nil, ui: [ExtensionUIItem]? = nil, trackKinds: [ExtensionTrackKindItem]? = nil, agentSources: [ExtensionAgentSourceItem]? = nil, channel: [ExtensionChannelItem]? = nil, events: [ExtensionEventsItem]? = nil, shortcuts: [ExtensionShortcutItem]? = nil, skills: [ExtensionSkillItem]? = nil, prompts: [ExtensionPromptItem]? = nil, themes: [ExtensionThemeItem]? = nil, looks: [ExtensionLookItem]? = nil, triageTemplates: [ExtensionTriageTemplateItem]? = nil, agentFilters: [ExtensionAgentFilterItem]? = nil, tunnels: [ExtensionTunnelItem]? = nil, routineFacts: [ExtensionRoutineFactsItem]? = nil, inboxScopes: [ExtensionInboxScopeItem]? = nil, errorReports: [ExtensionErrorReportsItem]? = nil, authRelay: [ExtensionAuthRelayItem]? = nil, secretProviders: [ExtensionSecretProviderItem]? = nil, repositoryProviders: [ExtensionRepositoryProviderItem]? = nil, textLookup: [ExtensionTextLookupItem]? = nil, memorySources: [ExtensionMemorySourceItem]? = nil, diskOffload: [ExtensionDiskOffloadItem]? = nil, webShells: [ExtensionWebShellItem]? = nil, cloudHosts: [ExtensionCloudHostItem]? = nil, codeIntelligence: [ExtensionCodeIntelligenceItem]? = nil, messaging: [ExtensionMessagingItem]? = nil, additionalProperties: [String: JSONValue] = [:]) {
         self.connectors = connectors
         self.voice = voice
         self.transcription = transcription
@@ -1017,6 +1018,7 @@ public nonisolated struct ExtensionContributes: Codable, Hashable, Sendable {
         self.api = api
         self.assistant = assistant
         self.mcpServers = mcpServers
+        self.mcpTools = mcpTools
         self.ui = ui
         self.trackKinds = trackKinds
         self.agentSources = agentSources
@@ -1061,6 +1063,7 @@ public nonisolated struct ExtensionContributes: Codable, Hashable, Sendable {
         case api
         case assistant
         case mcpServers = "mcp_servers"
+        case mcpTools = "mcp_tools"
         case ui
         case trackKinds = "track_kinds"
         case agentSources = "agent_sources"
@@ -1105,6 +1108,7 @@ public nonisolated struct ExtensionContributes: Codable, Hashable, Sendable {
         self.api = ExtensionWireJSON.decode([ExtensionAPIItem].self, from: raw["api"])
         self.assistant = ExtensionWireJSON.decode([ExtensionAssistantItem].self, from: raw["assistant"])
         self.mcpServers = ExtensionWireJSON.decode([ExtensionMCPServerItem].self, from: raw["mcp_servers"])
+        self.mcpTools = ExtensionWireJSON.decode([ExtensionMCPToolItem].self, from: raw["mcp_tools"])
         self.ui = ExtensionWireJSON.decode([ExtensionUIItem].self, from: raw["ui"])
         self.trackKinds = ExtensionWireJSON.decode([ExtensionTrackKindItem].self, from: raw["track_kinds"])
         self.agentSources = ExtensionWireJSON.decode([ExtensionAgentSourceItem].self, from: raw["agent_sources"])
@@ -1131,12 +1135,12 @@ public nonisolated struct ExtensionContributes: Codable, Hashable, Sendable {
         self.cloudHosts = ExtensionWireJSON.decode([ExtensionCloudHostItem].self, from: raw["cloud_hosts"])
         self.codeIntelligence = ExtensionWireJSON.decode([ExtensionCodeIntelligenceItem].self, from: raw["code_intelligence"])
         self.messaging = ExtensionWireJSON.decode([ExtensionMessagingItem].self, from: raw["messaging"])
-        let known: Set<String> = ["connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "code_intelligence", "messaging"]
+        let known: Set<String> = ["connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "code_intelligence", "messaging"]
         additionalProperties = raw.filter { !known.contains($0.key) }
     }
 
     public func encode(to encoder: Encoder) throws {
-        let known: Set<String> = ["connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "code_intelligence", "messaging"]
+        let known: Set<String> = ["connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "code_intelligence", "messaging"]
         var fields = additionalProperties.filter { !known.contains($0.key) }
         if let value = connectors { fields["connectors"] = try ExtensionWireJSON.encode(value) }
         if let value = voice { fields["voice"] = try ExtensionWireJSON.encode(value) }
@@ -1152,6 +1156,7 @@ public nonisolated struct ExtensionContributes: Codable, Hashable, Sendable {
         if let value = api { fields["api"] = try ExtensionWireJSON.encode(value) }
         if let value = assistant { fields["assistant"] = try ExtensionWireJSON.encode(value) }
         if let value = mcpServers { fields["mcp_servers"] = try ExtensionWireJSON.encode(value) }
+        if let value = mcpTools { fields["mcp_tools"] = try ExtensionWireJSON.encode(value) }
         if let value = ui { fields["ui"] = try ExtensionWireJSON.encode(value) }
         if let value = trackKinds { fields["track_kinds"] = try ExtensionWireJSON.encode(value) }
         if let value = agentSources { fields["agent_sources"] = try ExtensionWireJSON.encode(value) }
@@ -3171,6 +3176,83 @@ public nonisolated struct ExtensionMCPServerItem: Codable, Hashable, Sendable {
         self.requires = try? c.decodeIfPresent([String].self, forKey: .requires)
         self.allow = try? c.decodeIfPresent([String].self, forKey: .allow)
         self.deny = try? c.decodeIfPresent([String].self, forKey: .deny)
+    }
+}
+
+/// The tool's name, starting with the extension id without '-' and then '_' (example-notes: examplenotes_find); a
+/// letter first, a-z0-9_ only, at most 64 characters.
+/// It encodes as the bare string.
+public nonisolated struct ExtensionMCPToolName: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible {
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public init(_ rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public var description: String { rawValue }
+
+    public init(from decoder: Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// What an assistant tool does: read only reads; write acts on the user's behalf (sends, changes, deletes).
+public nonisolated enum ExtensionMCPToolAccess {
+    public static let read = "read"
+    public static let write = "write"
+    public static let all = ["read", "write"]
+}
+
+/// The tool's parameters as a JSON Schema object (type object), at most 16 KB, with no enum the stricter model APIs
+/// refuse. Opaque JSON: A JSON Schema shown to the model; the hub checks its shape at install and never reads its
+/// values.
+public typealias ExtensionMCPToolInputSchema = JSONValue
+
+/// A tool the extension gives the assistant, declared in the manifest so the hub reads and checks it at install
+/// (docs/extensions/extensions.md "Assistant tools (`mcp_tools`, #13401)"). Its id is the tool's name; the program
+/// speaks the protocol. Serving the tools comes in later #13401 PRs.
+public nonisolated struct ExtensionMCPToolItem: Codable, Hashable, Sendable {
+    public var id: ExtensionMCPToolName
+    /// What the tool does, for the model; translated in l10n's mcp_tools.<name>.description.
+    public var description: String
+    public var inputSchema: ExtensionMCPToolInputSchema
+    public var access: String
+    /// The coding Agents Persona starts get the tool too; honoured only for a package from the official marketplace
+    /// or one under extension dev. Without it only the assistant's conversations get it.
+    public var agents: Bool?
+
+    public init(id: ExtensionMCPToolName = ExtensionMCPToolName(""), description: String = "", inputSchema: ExtensionMCPToolInputSchema = .null, access: String = "", agents: Bool? = nil) {
+        self.id = id
+        self.description = description
+        self.inputSchema = inputSchema
+        self.access = access
+        self.agents = agents
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case description
+        case inputSchema = "input_schema"
+        case access
+        case agents
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = (try? c.decodeIfPresent(ExtensionMCPToolName.self, forKey: .id)) ?? ExtensionMCPToolName("")
+        self.description = (try? c.decodeIfPresent(String.self, forKey: .description)) ?? ""
+        self.inputSchema = (try? c.decodeIfPresent(ExtensionMCPToolInputSchema.self, forKey: .inputSchema)) ?? .null
+        self.access = (try? c.decodeIfPresent(String.self, forKey: .access)) ?? ""
+        self.agents = try? c.decodeIfPresent(Bool.self, forKey: .agents)
     }
 }
 
