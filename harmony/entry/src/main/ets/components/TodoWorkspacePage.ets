@@ -47,6 +47,8 @@ import {
 } from '../core/TodoCalendarDayCard';
 import { TodoCalendarDayCard } from './TodoCalendarDayCard';
 import { TodoCalendarYearView } from './TodoCalendarYearView';
+import type { TodoEntityPrefill } from '../core/NlpEntityFallback';
+import { NativeNlpEntities } from '../platform/NativeNlpEntities';
 
 interface TodoWindowFrame { left:number; top:number; width:number; height:number; }
 
@@ -98,6 +100,9 @@ export struct TodoWorkspacePage {
   private calendarScroll:Scroller = new Scroller();
   private dragTimer:number = -1;
   private edge:number = 0;
+  @Local private nlpPrefill: TodoEntityPrefill | undefined = undefined;
+  private nlpTimer: number = -1;
+  private nlpGeneration: number = 0;
   private dragX:number = 0;
   private dragY:number = 0;
   private ignoreClickUntil:number = 0;
@@ -145,6 +150,8 @@ export struct TodoWorkspacePage {
   }
   aboutToDisappear(): void {
     clearTimeout(this.seenNoticeTimer);
+    if (this.nlpTimer !== -1) { clearTimeout(this.nlpTimer); this.nlpTimer = -1; }
+    this.nlpGeneration++;
     this.pageAvailable = false; this.dayCardOpen = false; this.clearDrag();
     clearInterval(this.clockTimer); this.clockTimer=-1;
     this.openSerial++;
@@ -2569,6 +2576,43 @@ export struct TodoWorkspacePage {
       .onAreaChange((_:Area,area:Area)=>{this.detailWidth=Number(area.width);})
   }
 
+  private clearNlpPrefill(): void {
+    if (this.nlpTimer !== -1) {
+      clearTimeout(this.nlpTimer);
+      this.nlpTimer = -1;
+    }
+    this.nlpGeneration++;
+    this.nlpPrefill = undefined;
+  }
+
+  @Monitor('workspace.editorOpen', 'workspace.selected')
+  private editorSelectionChanged(): void {
+    if (!this.workspace.editorOpen || this.workspace.selected.id) {
+      this.clearNlpPrefill();
+    }
+  }
+
+  private scheduleNlpExtraction(title: string): void {
+    if (this.nlpTimer !== -1) {
+      clearTimeout(this.nlpTimer);
+      this.nlpTimer = -1;
+    }
+    if (this.workspace.selected.id || !this.workspace.editorOpen || title.trim().length < 3) {
+      this.nlpPrefill = undefined;
+      return;
+    }
+    const gen = ++this.nlpGeneration;
+    this.nlpTimer = setTimeout(() => {
+      this.nlpTimer = -1;
+      NativeNlpEntities.extractTodoPrefill(title).then((prefill: TodoEntityPrefill) => {
+        if (gen !== this.nlpGeneration || !this.workspace.editorOpen || this.workspace.selected.id) return;
+        this.nlpPrefill = (prefill.dueDate || prefill.dueAt || prefill.location) ? prefill : undefined;
+      }).catch(() => {
+        if (gen === this.nlpGeneration) this.nlpPrefill = undefined;
+      });
+    }, 250);
+  }
+
   @Builder editor() {
     Column({ space: Tokens.page }) {
       if (!this.workspace.selected.id && Number.isFinite(this.workspace.selected.due))
@@ -2577,8 +2621,59 @@ export struct TodoWorkspacePage {
           .fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary).width('100%').id('todos.calendar.create_due')
       TextInput({ text: this.workspace.titleDraft, placeholder: tr('title') })
         .fontSize(Tokens.typeSize('bodyUi', this.detailCompact())).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
-        .onChange((value: string) => this.workspace.setTitleDraft(value))
+        .onChange((value: string) => {
+          this.workspace.setTitleDraft(value);
+          this.scheduleNlpExtraction(value);
+        })
         .id('todos.title')
+      if (!this.workspace.selected.id && this.nlpPrefill && (this.nlpPrefill.dueDate || this.nlpPrefill.dueAt || this.nlpPrefill.location)) {
+        Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
+          if (this.nlpPrefill.dueAt || this.nlpPrefill.dueDate) {
+            Text(tr('nlp_detected_due').replace('{value}', this.nlpPrefill.dueAt ? this.nlpPrefill.dueAt.slice(0, 16).replace('T', ' ') : this.nlpPrefill.dueDate))
+              .fontSize(Tokens.typeSize('caption', this.detailCompact()))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontFeature(Tokens.tabularNumerals)
+              .fontColor(Colors.link)
+              .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+              .margin({ right: Tokens.spaceS, bottom: 4 })
+              .backgroundColor(Colors.selection)
+              .borderRadius(Tokens.radiusCapsule)
+              .id('todos.nlp.due')
+          }
+          if (this.nlpPrefill.location) {
+            Text(tr('nlp_detected_location').replace('{value}', this.nlpPrefill.location))
+              .fontSize(Tokens.typeSize('caption', this.detailCompact()))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.ink)
+              .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+              .margin({ right: Tokens.spaceS, bottom: 4 })
+              .backgroundColor(Colors.control)
+              .borderRadius(Tokens.radiusCapsule)
+              .id('todos.nlp.location')
+          }
+          Button(tr('nlp_apply_prefill'), { type: ButtonType.Capsule })
+            .constraintSize({ minHeight: Tokens.controlBar })
+            .padding({ left: 14, right: 14 })
+            .margin({ bottom: 4 })
+            .fontSize(Tokens.typeSize('caption', this.detailCompact()))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.onAction)
+            .backgroundColor(Colors.action)
+            .onClick(() => {
+              const found = this.nlpPrefill;
+              if (!found) return;
+              Haptics.tap();
+              this.workspace.applyNlpPrefill(found.dueDate, found.dueAt, found.location, tr('nlp_location_note_prefix'));
+              this.nlpPrefill = undefined;
+            })
+            .id('todos.nlp.apply')
+        }
+        .width('100%')
+      }
       TextArea({ text: this.workspace.notesDraft, placeholder: tr('todo_notes') })
         .fontSize(Tokens.typeSize('bodyReading', this.detailCompact())).minFontScale(Tokens.typeMinScale('bodyReading')).maxFontScale(Tokens.typeMaxScale('bodyReading'))
         .onChange((value: string) => this.workspace.setNotesDraft(value))

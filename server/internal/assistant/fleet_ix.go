@@ -2362,9 +2362,6 @@ func (s *Service) cardStateChanged(ix proto.Interaction) {
 			return
 		}
 		s.todoRunsChanged(machine)
-		if s.todoRunsOn(machine) {
-			s.directionTreeSoon()
-		}
 	}
 	notify(mid)
 	if under != "" {
@@ -2786,6 +2783,7 @@ func (s *Service) keepAlways(ix proto.Interaction, r proto.Resolution) {
 // NodeDetached: a machine's node connection ended (devices.Options.Detached): the cards waiting on it that cannot be
 // claimed again end (resumable ones wait for their hook through the next connection), its list shows it.
 func (s *Service) NodeDetached(machine string) {
+	s.invalidateDevicesList()
 	s.invalidateLauncherListCache(machine)
 	s.noteNodeOffline(machine, time.Now())
 	if !s.fleetOn() {

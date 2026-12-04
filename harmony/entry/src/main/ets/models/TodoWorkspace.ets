@@ -1069,6 +1069,32 @@ export class TodoWorkspace {
   setTitleDraft(value: string): void { this.titleDraft = value; this.persistSelectedDraft(); }
   setNotesDraft(value: string): void { this.notesDraft = value; this.persistSelectedDraft(); }
 
+  applyNlpPrefill(dueDate: string, dueAt: string, location: string, locationPrefix: string = ''): void {
+    let changed = false;
+    if (!this.selected.id && (dueAt || dueDate)) {
+      const previous = this.selected;
+      const owner = this.capture(undefined);
+      this.selected = new TodoWorkspaceItem(
+        Wire.payload(['manager', 'due_date', 'due_at'], [this.managerId, dueDate, dueAt]),
+        this.managerId
+      );
+      if (owner) {
+        this.clearDraft(owner, previous, this.titleDraft, this.notesDraft).catch(() => undefined);
+      }
+      changed = true;
+    }
+    const loc = (location || '').trim();
+    if (loc && !this.notesDraft.includes(loc)) {
+      const prefix = this.notesDraft.trim() ? (this.notesDraft.trimEnd() + '\n') : '';
+      const label = locationPrefix.trim() ? (locationPrefix.trim() + ' ') : '';
+      this.notesDraft = prefix + label + loc;
+      changed = true;
+    }
+    if (changed) {
+      this.persistSelectedDraft();
+    }
+  }
+
   private cancelSelectedDraftTimer(): void {
     if (this.draftTimer !== -1) {
       clearTimeout(this.draftTimer);
