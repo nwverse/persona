@@ -74,6 +74,22 @@ def domain_counts(data):
     return counts
 
 
+def assistant_root_counts(data):
+    """The assistant root ratchet's baseline (server/internal/archguard/testdata/assistant_root.txt) as counts:
+    {"<key>": count} of its "<key> <count>" lines. Its allowances are a file of their own that the update leaves alone,
+    and scripts/test/assistant_root_pending.py fold, not this, takes a landed one into a count. Comments and blank lines
+    are left out."""
+    counts = {}
+    for line in data.decode("utf-8").splitlines():
+        fields = line.split("#", 1)[0].split()
+        if not fields:
+            continue
+        if len(fields) != 2 or not fields[1].isdigit() or fields[0] in counts:
+            raise ValueError("not a <key> <count> line of its own: " + line)
+        counts[fields[0]] = int(fields[1])
+    return counts
+
+
 RATCHETS = (
     Ratchet("sleep", "fixed time.Sleep calls in Go tests", ["scripts/ci/sleep_baseline.json"],
             [PYTHON, "scripts/ci/sleep_ratchet.py", "--update"], timeout=300),
@@ -138,6 +154,10 @@ RATCHETS = (
             ["server/internal/archguard/testdata/domain_layers/baseline.txt"],
             ["go", "test", "-count=1", "-run", "^TestDomainLayers$", "./internal/archguard/"], cwd="server",
             env={"DOMAIN_LAYERS_UPDATE": "1"}, needs=("go",), parse=domain_counts),
+    Ratchet("assistant-root", "files, test files, Service fields and methods, and lines of the assistant root package",
+            ["server/internal/archguard/testdata/assistant_root.txt"],
+            ["go", "test", "-count=1", "-run", "^TestAssistantRootOnlyShrinks$", "./internal/archguard/"], cwd="server",
+            env={"ASSISTANT_ROOT_UPDATE": "1"}, needs=("go",), parse=assistant_root_counts),
 )
 
 

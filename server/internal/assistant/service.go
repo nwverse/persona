@@ -474,6 +474,7 @@ type Service struct {
 	dtree                     directionTreeBook // direction_tree.go: the direction tree the apps were last told of
 	tview                     todoViewBook      // todo_view_push.go: what the apps were told each to-do is filed under
 	trevision                 todoRevisionBook  // todo_revision.go: the pushed read's cheap validator
+	todoListResponses         todoListResponseCache
 	categories                todoCategoryBook  // optional to-do organization metadata
 	offers                    routeBook         // route.go: the directions offered for New chats
 	fleetUp                   atomic.Bool       // the fleet has been brought up since this process started (FleetUp): the pending cards are the real ones (lark_board.go)
@@ -821,6 +822,7 @@ func (s *Service) hello(ctx context.Context) Hello {
 	h, err := s.hub.Hello(ctx)
 	if err != nil {
 		s.logf("assistant: hello: %v", err)
+		rejectTodoListCache(ctx)
 	}
 	return h
 }
@@ -828,7 +830,9 @@ func (s *Service) hello(ctx context.Context) Hello {
 // lang is the user's language (the hub's hello, docs/protocol/i18n.md "Protocol"): what the assistant's own texts for people are
 // written in when no request is in front of them (task notices, cards, records in a conversation).
 func (s *Service) lang(ctx context.Context) i18n.Lang {
-	return i18n.Lang(s.hello(ctx).Locale).Or(i18n.Default)
+	lang := i18n.Lang(s.hello(ctx).Locale).Or(i18n.Default)
+	observeTodoListInput(ctx, lang, s.lang)
+	return lang
 }
 
 // call is a DeviceCall whose answer is read into out (nil: not read).
@@ -1139,7 +1143,9 @@ func (s *Service) sessionsMuted(ctx context.Context, machine string) ([]proto.Se
 	return res.Sessions, muted, err
 }
 
-// session is one session as the node listed it.
+// session is one session as the hub currently caches it. Callers that act on absence
+// (returning "no agent", stopping/restarting, or declaring a session gone) must use
+// sessionState or findAgent* so a lagging cache is distinguished from confirmed absence.
 func (s *Service) session(ctx context.Context, machine, id string) (proto.Session, bool) {
 	var res struct {
 		Session proto.Session `json:"session"`
@@ -1149,6 +1155,26 @@ func (s *Service) session(ctx context.Context, machine, id string) (proto.Sessio
 		return proto.Session{}, false
 	}
 	return res.Session, res.OK
+}
+
+// sessionState resolves machine/id into a three-state presence result: present in the
+// hub cache, confirmed missing on a listed live node connection, or unknown (RPC error,
+// unlisted/offline connection, or live node contradicting the cache).
+func (s *Service) sessionState(ctx context.Context, machine, id string) (proto.Session, sessionPresence, error) {
+	var res struct {
+		Session proto.Session `json:"session"`
+		OK      bool          `json:"ok"`
+	}
+	if err := s.call(ctx, machine, DeviceSessionGet, map[string]any{"session_id": id}, &res); err != nil {
+		if errors.Is(err, ErrNoDevice) {
+			return proto.Session{}, sessionPresenceMissing, err
+		}
+		return proto.Session{}, sessionPresenceUnknown, err
+	}
+	if res.OK {
+		return res.Session, sessionPresencePresent, nil
+	}
+	return proto.Session{}, s.probeUnlistedSession(ctx, machine, id, false), nil
 }
 
 // devices are the user's machines.

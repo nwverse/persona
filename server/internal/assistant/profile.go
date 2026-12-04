@@ -877,6 +877,7 @@ func (s *Service) settingsLastGood(ctx context.Context) (Settings, bool) {
 	if v, ok := s.savedSettings(ctx); ok {
 		return v, true
 	}
+	rejectTodoListCache(ctx)
 	s.prefs.mu.Lock()
 	cached := s.prefs.cached // a save during the failed read may already have put newer settings here
 	var v Settings
