@@ -11,6 +11,7 @@ import { reset } from "../../lib/store";
 import { clearWorkspaceCache, fetchWorkspaceBoard, getCachedWorkspaceSnapshot } from "./api";
 import { TaskWorkspaceBoard } from "./TaskWorkspaceBoard";
 import { TaskWorkspaceDetailContext } from "./TaskWorkspaceDetailContext";
+import { WorkspaceScopeContext } from "./WorkspaceScopeContext";
 import { buildSectionTaskTree } from "./workspace-tree";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -2233,5 +2234,193 @@ describe("TaskWorkspaceDetailContext", () => {
     await flush();
     expect(boardUrls.at(-1)).toBe("?repository=repo_alpha&repository=repo_beta&include_open_children=true");
     expect(host.querySelector('[data-testid="tw-scope-dir-dir_core"]')?.getAttribute("data-active")).toBe("true");
+  });
+
+  it("prioritizes clickable Direction at top of detail context, deduplicates matching or synthetic project labels, and shows distinct KB project only when explicitly bound (P4-18b)", async () => {
+    const openWorkspaceScope = vi.fn();
+
+    const makeDetail = (id: string): TaskDetailsResponse => ({
+      task: {
+        id: taskID(id),
+        manager: taskManagerID("team-mgr"),
+        title: "Structured detail context task" as never,
+        notes: "",
+        phase: "working",
+        created_at: "2026-12-01T08:00:00Z",
+        updated_at: "2026-12-01T11:00:00Z",
+        done_at: null,
+        quiet: false,
+        agents: [],
+      },
+      criteria: [],
+      rounds: [],
+      decisions: [],
+      links: [],
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = new URL(input, "http://hub.example.com");
+        if (url.pathname === "/api/v1/modules/task-workspace/board") {
+          return json({
+            ...FULL_BOARD,
+            status_groups: [
+              {
+                key: "in_progress",
+                total_count: 3,
+                visible_count: 3,
+                entries: [
+                  { todo_id: "todo_same_name" },
+                  { todo_id: "todo_no_explicit_project" },
+                  { todo_id: "todo_distinct_kb" },
+                ],
+              },
+            ],
+            direction_groups: [
+              {
+                direction_id: "dir_tasks_arch",
+                label: "Tasks Architecture Evolution",
+                counts: { needs_you: 0, in_progress: 3, pending_review: 0, waiting: 0, done: 0, total: 3 },
+                todo_ids: ["todo_same_name", "todo_no_explicit_project", "todo_distinct_kb"],
+              },
+            ],
+            project_groups: [
+              {
+                key: "dir_tasks_arch::same",
+                direction_id: "dir_tasks_arch",
+                project: "tasks-arch",
+                label: "  tasks architecture evolution  ",
+                repositories: [{ repo_id: "repo_main", label: "nwverse/persona" }],
+                todo_ids: ["todo_same_name"],
+                counts: { total: 1, open: 1, needs_you: 0 },
+              },
+              {
+                key: "dir_tasks_arch::synthetic_repo_group",
+                direction_id: "dir_tasks_arch",
+                label: "Synthetic Repo Group",
+                repositories: [{ repo_id: "repo_main", label: "nwverse/persona" }],
+                todo_ids: ["todo_no_explicit_project"],
+                counts: { total: 1, open: 1, needs_you: 0 },
+              },
+              {
+                key: "dir_tasks_arch::kb_design",
+                direction_id: "dir_tasks_arch",
+                project: "design-system",
+                label: "Design System Knowledge",
+                repositories: [{ repo_id: "repo_main", label: "nwverse/persona" }],
+                todo_ids: ["todo_distinct_kb"],
+                counts: { total: 1, open: 1, needs_you: 0 },
+              },
+            ],
+          });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/directions") {
+          return json({
+            manager: "team-mgr",
+            directions: [{ id: "dir_tasks_arch", name: "Tasks Architecture Evolution" }],
+          });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/repositories") {
+          return json({
+            manager: "team-mgr",
+            repositories: [{ id: "repo_main", name: "nwverse/persona", provider_name: "GitHub", url: "https://github.com/nwverse/persona" }],
+            catalog_revision: 1,
+          });
+        }
+        if (url.pathname.startsWith("/api/v1/modules/task-workspace/hierarchy/")) {
+          const id = url.pathname.split("/").pop()!;
+          return json({
+            task_id: id,
+            part_of: "",
+            children: ["todo_child_1"],
+            child_items: [
+              {
+                id: "todo_child_1",
+                manager: "team-mgr",
+                title: "Subtask item",
+                phase: "working",
+                updated_at: "2026-12-01T10:00:00Z",
+              },
+            ],
+          });
+        }
+        return json({});
+      }),
+    );
+
+    // Case 1: Same project label as direction (case/whitespace insensitive) -> deduplicates project row;
+    // Direction row is clickable and positioned BEFORE subtasks.
+    act(() =>
+      root.render(
+        <WorkspaceScopeContext.Provider value={{ activeDirectionId: "", openWorkspaceScope }}>
+          <TaskWorkspaceDetailContext
+            taskId="todo_same_name"
+            manager="team-mgr"
+            detail={makeDetail("todo_same_name")}
+            canWrite
+            onOpenTask={vi.fn()}
+            onMutated={vi.fn()}
+          />
+        </WorkspaceScopeContext.Provider>,
+      ),
+    );
+    await flush();
+
+    const metaSection = host.querySelector<HTMLElement>('[data-testid="tw-detail-workspace-meta"]')!;
+    const childrenSection = host.querySelector<HTMLElement>('[data-testid="tw-detail-children"]')!;
+    expect(metaSection).not.toBeNull();
+    expect(childrenSection).not.toBeNull();
+    expect(Boolean(metaSection.compareDocumentPosition(childrenSection) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+
+    const dirRow = host.querySelector('[data-testid="tw-detail-direction"]')!;
+    expect(dirRow.textContent).toContain(t("task-workspace.detail_direction"));
+    expect(dirRow.textContent).toContain("Tasks Architecture Evolution");
+    expect(host.querySelector('[data-testid="tw-detail-project"]')).toBeNull();
+
+    const dirBtn = host.querySelector<HTMLButtonElement>('[data-testid="tw-detail-direction-btn"]')!;
+    expect(dirBtn).not.toBeNull();
+    act(() => dirBtn.click());
+    expect(openWorkspaceScope).toHaveBeenCalledWith("dir_tasks_arch");
+
+    // Case 2: Synthetic project_group without explicit `pg.project` -> does NOT render project row.
+    act(() =>
+      root.render(
+        <WorkspaceScopeContext.Provider value={{ activeDirectionId: "", openWorkspaceScope }}>
+          <TaskWorkspaceDetailContext
+            taskId="todo_no_explicit_project"
+            manager="team-mgr"
+            detail={makeDetail("todo_no_explicit_project")}
+            canWrite
+            onOpenTask={vi.fn()}
+            onMutated={vi.fn()}
+          />
+        </WorkspaceScopeContext.Provider>,
+      ),
+    );
+    await flush();
+    expect(host.querySelector('[data-testid="tw-detail-direction"]')?.textContent).toContain("Tasks Architecture Evolution");
+    expect(host.querySelector('[data-testid="tw-detail-project"]')).toBeNull();
+
+    // Case 3: Distinct explicit KB project (`pg.project` set and label differs from direction) -> renders KB project row.
+    act(() =>
+      root.render(
+        <WorkspaceScopeContext.Provider value={{ activeDirectionId: "", openWorkspaceScope }}>
+          <TaskWorkspaceDetailContext
+            taskId="todo_distinct_kb"
+            manager="team-mgr"
+            detail={makeDetail("todo_distinct_kb")}
+            canWrite
+            onOpenTask={vi.fn()}
+            onMutated={vi.fn()}
+          />
+        </WorkspaceScopeContext.Provider>,
+      ),
+    );
+    await flush();
+    const projectRow = host.querySelector('[data-testid="tw-detail-project"]')!;
+    expect(projectRow).not.toBeNull();
+    expect(projectRow.textContent).toContain(t("task-workspace.detail_kb_project"));
+    expect(projectRow.textContent).toContain("Design System Knowledge");
   });
 });
