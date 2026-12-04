@@ -303,6 +303,11 @@ class TodoDetailExtrasUiTest {
         rule.onAllNodes(hasSetTextAction() and hasAnyAncestor(isDialog())).onFirst().performTextInput("Design review")
         rule.onNodeWithTag("new-todo-create").performClick()
         rule.waitForIdle()
+        // The submit runs in a coroutine through the fake source; on a loaded lint0 JVM
+        // (1100+ Robolectric tests, 35+ min) waitForIdle can return before the source's
+        // suspend createTodoWithImages increments the counter. Bound the effect instead of
+        // asserting the bare count immediately (r91/r94 full chains failed at this line).
+        rule.waitUntil(20_000) { submittedCount == 1 }
         assertEquals(1, submittedCount)
         assertTrue(!dismissed)
         rule.onNodeWithTag("new-todo-image-error").assertIsDisplayed()
@@ -311,6 +316,7 @@ class TodoDetailExtrasUiTest {
         failSubmit = false
         rule.onNodeWithTag("new-todo-create").performClick()
         rule.waitForIdle()
+        rule.waitUntil(20_000) { submittedCount == 2 }
         assertEquals(2, submittedCount)
         assertTrue(dismissed)
     }

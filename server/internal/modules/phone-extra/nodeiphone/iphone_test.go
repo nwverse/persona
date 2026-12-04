@@ -521,3 +521,51 @@ func TestIPhonePrepareStartsAJob(t *testing.T) {
 		t.Fatalf("jobs %v", f.jobs)
 	}
 }
+
+// Regression test (#22224): a paired iPhone parked in State=="idle" with a non-empty ErrorCode after a failed
+// connect cycle surfaces that failure on passive Status reads without re-triggering Connect, while explicit
+// active probes (op=="status") and tool actions still initiate Connect / Call normally.
+func TestIPhoneParkedIdleErrorDoesNotRetriggerPassiveConnect(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeIPhones{
+		installed: true,
+		links: []iphoneLink{
+			{ID: "parked", Name: "Parked Phone", Paired: true, State: "idle", ErrorCode: "unreachable"},
+			{ID: "fresh", Name: "Fresh Phone", Paired: true, State: "idle"},
+		},
+	}
+	useIPhones(t, f, &fakeCore{out: iphoneOutcome{Text: "looked"}})
+
+	p := Status(ctx)
+	byID := map[string]proto.IPhoneDevice{}
+	for _, d := range p.Devices {
+		byID[d.ID] = d
+	}
+	if d := byID["parked"]; d.Code != "unreachable" || d.Note != iphoneNotes["unreachable"] {
+		t.Fatalf("parked idle device on passive Status: got %+v, want unreachable", d)
+	}
+	if d := byID["fresh"]; d.Code != "connecting" || d.Note != iphoneNoteConnecting {
+		t.Fatalf("never-tried idle device on passive Status: got %+v, want connecting", d)
+	}
+	if strings.Join(f.connected, ",") != "fresh" {
+		t.Fatalf("passive Status must connect only never-tried idle devices, got connected=%v", f.connected)
+	}
+
+	// Explicit active status call (op="status") still wakes a parked idle session.
+	res, err := Call(ctx, json.RawMessage(`{"device":"parked","op":"status"}`))
+	if err != nil {
+		t.Fatalf("explicit status Call failed: %v", err)
+	}
+	var active proto.IPhoneDevice
+	if err := json.Unmarshal(res.Output, &active); err != nil {
+		t.Fatal(err)
+	}
+	if active.Code != "connecting" || strings.Join(f.connected, ",") != "fresh,parked" {
+		t.Fatalf("explicit status Call must trigger Connect: got %+v connected=%v", active, f.connected)
+	}
+
+	// Explicit look tool call still proceeds normally.
+	if res, err := Call(ctx, json.RawMessage(`{"device":"parked","op":"look"}`)); err != nil || res.Text != "looked" {
+		t.Fatalf("explicit look Call failed: %+v %v", res, err)
+	}
+}
