@@ -399,14 +399,16 @@ func TestRepliesAcrossLongAudio(t *testing.T) {
 
 The test skips unless `PERSONA_SLOW_TESTS=1`, and the skip message carries the reason.
 
-- **Who runs them**: the release build sets `PERSONA_SLOW_TESTS=1` for every server test it runs
-  (`scripts/release/build_hub_release.py`), and the test machine's canary sets it too. `scripts/test/server_test_env.py`
-  lets this one `PERSONA_*` variable through. Every other run (`go test ./...`, check-fast, CI shards, the deploy's
-  tests) skips them.
+- **Who runs them**: the hub's whole suite (`scripts/test/test-server.sh`, which deploys run) by default: its remote
+  command sets `PERSONA_SLOW_TESTS=${PERSONA_SLOW_TESTS:-1}`, written into the command because a local variable does not
+  travel over ssh, so a deploy needs no change and still runs everything (`PERSONA_SLOW_TESTS=0` leaves them out). The
+  release build sets it for every server test it runs (`scripts/release/build_hub_release.py`), and the test machine's
+  canary sets it too. `scripts/test/server_test_env.py` lets this one `PERSONA_*` variable through. Only `go test` run
+  directly (lanes, check-fast, CI shards) skips them.
 - **Running them yourself**: `PERSONA_SLOW_TESTS=1 go test -count=1 -run '<Test>' ./internal/<pkg>`, before merging
   a change to what a marked test covers.
 - **What stays in every run**: tests of a never-allowed failure (leaks, lost data, double sends, approval bypass) and
-  the best tests of each everyday path. Make those fast instead (fake time, smaller inputs).
+  the tests listed for each everyday path. Make those fast instead (fake time, smaller inputs).
 
 ## Bounded server package verification
 
@@ -1943,6 +1945,10 @@ TEST_RUNNER_PERSONA_HUB_A=http://127.0.0.1:18760 TEST_RUNNER_PERSONA_HUB_B=http:
   On Xcode 27.2 put `--` before direct `simctl launch` DEBUG arguments so they reach `UserDefaults`; `MultiHubTests` uses the same separator.
 - Same-group failover: Settings › hub shows In use; `GET /mock/down?s=40` or stop by port. Within ~10+ seconds another group member becomes In use, title unchanged.
 - Rejected group: `GET /mock/reject?s=30` on every member drops its sockets and answers 401 to API handshakes (`s=0` clears). Apply it to every member so the group cannot fail over. `testRevokedGroupSaysPairingExpiredAndOffersPairAgain` verifies the caution dot, reason, Pair Again, and the other group staying In use; screenshots wait for the system icon-change alert to finish disappearing.
+- Member-only pairing (`testPairThroughMemberOnlyRoute`, #19592): start two `mock_hub.py` instances using the `mesh_pair_mock` domain (`scripts/mock/mesh_pair_mock.py`) and pass `TEST_RUNNER_PERSONA_PAIR_CENTER` and `TEST_RUNNER_PERSONA_PAIR_MEMBER`:
+  - Center: `PORT=18771 MOCK_HUB_ID=hub-center MOCK_HUB_NAME=Center MOCK_PAIR_TOKEN=jp_mockpair MOCK_MESH_CENTER=hub-center MOCK_MACHINE_NAMES='{"macbook":"中心 MacBook"}' python3 scripts/mock/mock_hub.py &`
+  - Member: `PORT=18772 MOCK_HUB_ID=hub-member MOCK_HUB_NAME=Member MOCK_MESH_CENTER=hub-center MOCK_MESH_FORWARD=http://127.0.0.1:18771 python3 scripts/mock/mock_hub.py &`
+  - Run `TEST_RUNNER_PERSONA_PAIR_CENTER=http://127.0.0.1:18771 TEST_RUNNER_PERSONA_PAIR_MEMBER=http://127.0.0.1:18772 xcodebuild test … -only-testing:PersonaUITests/MultiHubTests/testPairThroughMemberOnlyRoute` (the test marks direct center access down with `/mock/down?s=180` while `X-Mock-Via-Member: 1` forwarded traffic succeeds, verifies cold relaunch via the member, then clears `/mock/down?s=0` and verifies recovery to the center).
 - One-group zero change: build DEBUG before in detached worktree, same mock/group args/status bar/clock, 14 pages × light/dark;
   repeat after, pixel compare. Repeated shots from same build identify noise (system spinner/Liquid Glass highlights vary per launch); exclude noise, inspect remaining differences.
   Only allowed change: hub row added to Settings Server section.

@@ -494,6 +494,8 @@ type Node struct {
 
 	// claudeV is claude's version as last asked (agentplugin.go).
 	claudeV claudeVersionCache
+	// claudeNativeV belongs to the native Windows executable, independent of node.info's shell probe.
+	claudeNativeV claudeVersionCache
 	// engRep: the engines node.info said last, Orca's row as told since (orcaengine.go).
 	engRep engineReport
 	// resumeSignIn: launchers' sign-in per profile as last asked for a resume (assistant_resume_signin.go).
@@ -792,6 +794,7 @@ func (n *Node) startState(ctx context.Context, adopted []*assistantProc) {
 		n.resumeAssistants(adopted)
 		n.resumeAdoptedFailures(ok)
 		if !ok && n.reloadState(ctx) {
+			n.persistAdoptedCodexTasks(adopted)
 			n.ultracodeStateReloaded() // stored observations read in again; what was seen meanwhile of Persona's sessions written
 			close(n.stateReady)
 		}
@@ -893,6 +896,7 @@ func (n *Node) fetchState(ctx context.Context) bool {
 	n.flushSegmentInputs()
 	// What a launcher switch that outlived the last connection wrote since, over what the hub had (switch_share.go).
 	n.switches().receive(n)
+	n.clearKeptStopTaskInventories()
 	go n.recoverAssistantTasksAfterConfig(ctx, func(id, text string) error {
 		return n.recoverAssistantSend(ctx, id, text)
 	})
@@ -3623,7 +3627,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		}
 		if n.isAssistantSession(p.SessionID) {
 			defer n.typing.lock(p.SessionID)()
-			n.stopAssistant(p.SessionID)
+			n.forgetCacheWarm(p.SessionID)
+			n.cancelAssistantRecovery(p.SessionID)
+			n.stopAssistantProcessAndForgetTasks(p.SessionID)
 			return ok(nil)
 		}
 		release := n.recovery.lock(p.SessionID)

@@ -2205,6 +2205,7 @@ struct Index {
           onOpenConversation: (row: ResourceRow) => {
             this.spacesSheetShown = false;
             this.openPickedChat(row);
+            if (this.model.connected) this.model.refresh().catch(() => undefined);
           },
           onClose: () => { this.spacesSheetShown = false; }
         })
@@ -4966,6 +4967,7 @@ struct Index {
         .width(40)
         .height(40)
         .padding(0)
+        .responseRegion(ButtonStyles.touchRegion(40))
         .backgroundColor(this.drawerPlaceSelected(kind) ? Colors.selection : Colors.surface)
         .border({
           width: this.drawerPlaceSelected(kind) ? 1.5 : PhoneStyle.surfaceEdgeWidth(0.5),
@@ -4990,6 +4992,7 @@ struct Index {
         .width(40)
         .height(40)
         .padding(0)
+        .responseRegion(ButtonStyles.touchRegion(40))
         .backgroundColor(Colors.surface)
         .border({
           width: this.chatSelectionShown('conversation') && this.detailModel.selected.id === this.model.mainId ? 2 : PhoneStyle.surfaceEdgeWidth(0.5),
@@ -5032,6 +5035,7 @@ struct Index {
           .width(36)
           .height(34)
           .padding(0)
+          .responseRegion({ x: -4, y: -9, width: Tokens.controlBar, height: Tokens.controlBar })
           .backgroundColor(this.peer() === 0 && !this.projectPlace() ? Colors.action : Color.Transparent)
           .accessibilityText(tr('persona'))
           .accessibilitySelected(this.peer() === 0 && !this.projectPlace())
@@ -5053,6 +5057,7 @@ struct Index {
           .width(36)
           .height(34)
           .padding(0)
+          .responseRegion({ x: -4, y: -1, width: Tokens.controlBar, height: Tokens.controlBar })
           .backgroundColor(this.peer() === 1 && !this.projectPlace() ? Colors.action : Color.Transparent)
           .accessibilityText(tr('agents'))
           .accessibilitySelected(this.peer() === 1 && !this.projectPlace())
@@ -5094,6 +5099,7 @@ struct Index {
       .width(40)
       .height(40)
       .padding(0)
+      .responseRegion(ButtonStyles.touchRegion(40))
       .margin({ top: 10, bottom: 14 })
       .backgroundColor(Colors.surface)
       .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.divider, radius: 20 })
@@ -5906,6 +5912,7 @@ struct Index {
                   SymbolGlyph($r('sys.symbol.xmark')).fontSize('10vp').fontColor([Color.White])
                 }.width(18).height(18).padding(0).backgroundColor(Colors.mediaBadge)
                   .responseRegion(ButtonStyles.touchRegion(18))
+                  .accessibilityText(tr('remove'))
                   .onClick(() => this.newAgentAttachments?.removePhoto(photo.id))
                   .id('agent.attach.remove_photo.' + photo.id)
               }
@@ -5932,6 +5939,7 @@ struct Index {
                   SymbolGlyph(IconActions.symbol('remove')).fontSize('14vp').fontColor([Colors.secondary])
                 }.width(24).height(24).padding(0).backgroundColor(Color.Transparent)
                   .responseRegion(ButtonStyles.touchRegion(24))
+                  .accessibilityText(tr('remove'))
                   .onClick(() => this.newAgentAttachments?.removeFile(file.id))
                   .id('agent.attach.remove_file.' + file.id)
               }.width('100%').padding({ left: 12, right: 8, top: 6, bottom: 6 }).backgroundColor(Colors.sheetCard).borderRadius(10)

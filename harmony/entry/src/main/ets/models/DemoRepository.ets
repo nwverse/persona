@@ -1,4 +1,5 @@
 import { EndpointConfig, HttpFailure } from '../platform/HubTransport';
+import type { BytesResponse } from '../platform/HubTransport';
 import { LocalStore } from '../platform/LocalStore';
 import { Wire, ChatMessage, ResourceRow } from './Wire';
 import type { BotmuxAttachmentMeta, BotmuxMessage } from '../core/BotmuxPresentation';
@@ -31,6 +32,12 @@ const DEMO_TODOS_V2_REVIEW_SLA: number[] = [0, 12, 24, 48];
 const DEMO_TODOS_V2_CAN_WAIT_SLA: number[] = [0, 24, 48, 72];
 const DEMO_TODOS_V2_DIGEST_WINDOW: number[] = [0, 30, 60, 120];
 const DEMO_QUIET_RE: RegExp = /^([01]\d|2[0-3]):([0-5]\d)-([01]\d|2[0-3]):([0-5]\d)$/;
+
+interface DemoCronCheck {
+  valid: boolean;
+  normalized: string;
+  error: string;
+}
 
 export interface DemoTodosV2AttentionPrefs {
   readonly todos_v2_auto_seen: string;
@@ -471,14 +478,17 @@ export class DemoRepository extends HubRepository {
   private demoOffloadToolInstalled: boolean = true;
   private demoOffloadItemsData: DemoRecord[] = [];
   private demoOffloadJobs: Map<string, DemoRecord> = new Map();
+  private demoScheduledTasksData: DemoRecord[] = [];
+  private demoScheduleRunsData: DemoRecord[] = [];
   private counter: number = 0;
   private messageSequence: number = 0;
   readonly mainId: string = 'demo-main';
 
   constructor(_local?: LocalStore) {
     // Do not give HubRepository the app database: local demo mutations have no remote receipt/journal.
-    super(new EndpointConfig(DEMO_BASE_URL, DEMO_HUB, '', '', DEMO_MANAGER), undefined, () => {}, DEMO_MANAGER,
-      new DemoTransport(new EndpointConfig(DEMO_BASE_URL, DEMO_HUB, '', '', DEMO_MANAGER)));
+    const transport = new DemoTransport(new EndpointConfig(DEMO_BASE_URL, DEMO_HUB, '', '', DEMO_MANAGER));
+    super(new EndpointConfig(DEMO_BASE_URL, DEMO_HUB, '', '', DEMO_MANAGER), undefined, () => {}, DEMO_MANAGER, transport);
+    transport.setBytesHandler(async (path: string, method: string): Promise<BytesResponse> => this.demoBytesRoute(path, method));
     this.reset();
   }
 
@@ -526,6 +536,19 @@ export class DemoRepository extends HubRepository {
         ['offload-item-1', 'old-dataset.tar.gz', 'file', 8 * 1024 * 1024 * 1024, 6 * 1024 * 1024 * 1024, '/demo/home/Downloads/old-dataset.tar.gz', 0, 1764000000, true])
     ];
     this.demoOffloadJobs = new Map();
+    this.demoScheduledTasksData = [
+      demoRecord(
+        ['id', 'title', 'prompt', 'repeat', 'time', 'weekdays', 'every_minutes', 'cron', 'cron_text', 'next_run', 'enabled', 'push', 'session_id', 'permission_mode', 'last_status'],
+        ['demo-task-weekday-brief', 'Morning release check', 'Summarize open release blockers and CI health.', 'cron', '', [], 0, '0 9 * * 1-5', 'At 09:00, Monday through Friday', '2026-11-30T09:00:00Z', true, 'asked', '', '', 'ok']
+      ),
+      demoRecord(
+        ['id', 'title', 'prompt', 'repeat', 'time', 'weekdays', 'every_minutes', 'cron', 'cron_text', 'next_run', 'enabled', 'push', 'session_id', 'permission_mode', 'last_status'],
+        ['demo-task-digest', 'End-of-day wrap-up', 'Draft an end-of-day status update from completed tasks.', 'daily', '18:30', [1, 2, 3, 4, 5], 0, '', '', '2026-11-27T18:30:00Z', true, 'asked', '', '', 'ok']
+      )
+    ];
+    this.demoScheduleRunsData = [
+      demoRecord(['id', 'title', 'kind', 'status', 'at', 'session_id', 'machine_id'], ['demo-run-1', 'Morning release check', 'task', 'done', '2026-11-27T09:00:00Z', 'demo-auto-summary', DEMO_MACHINE])
+    ];
     this.memoryDreamingEnabled = false; this.memoryCardSeq = 1;
     this.memoryFilesData = [
       demoRecord(['name', 'content', 'updated_at'], [
@@ -1727,6 +1750,8 @@ export class DemoRepository extends HubRepository {
     if (resource === 'interactions') return this.interactions(parts, query, verb, input, extraHeaders);
     if (resource === 'pins' || resource === 'mutes') return this.preferences(resource, parts, verb, input);
     if (resource === 'todos') return this.todosRoute(parts, query, verb, input);
+    if (resource === 'modules') return this.modulesRoute(parts, query, verb, input);
+    if (resource === 'auth') return this.authRoute(parts, verb, input);
     if (resource === 'kb-search') return this.searchKnowledge(query, verb);
     if (resource === 'kb-trash') return this.kbTrashRoute(parts, verb);
     if (resource === 'kb') return this.knowledgeRoute(parts, query, verb, input);
@@ -2226,6 +2251,12 @@ export class DemoRepository extends HubRepository {
     if (parts.length >= 2 && parts[1] === 'live-calls') {
       return this.demoLiveCallsRoute(parts, method);
     }
+    if (parts.length >= 2 && parts[1] === 'tasks') {
+      return this.demoScheduledTasksRoute(parts, query, method, body);
+    }
+    if (parts.length === 2 && parts[1] === 'runs' && method === 'GET') {
+      return demoRecord(['runs'], [cloneRecords(this.demoScheduleRunsData)]);
+    }
     if (parts.length === 2 && parts[1] === 'tracks') {
       if (method === 'GET') {
         return demoRecord(['tracks'], [cloneRecords(this.tracksData)]);
@@ -2345,10 +2376,23 @@ export class DemoRepository extends HubRepository {
       const id = 'demo-conversation-' + (++this.counter);
       const mode=Wire.text(body,'permission_mode',this.defaultChatPermission);
       if (!['default','acceptEdits','plan','auto','bypassPermissions'].includes(mode)) throw new HttpFailure(400,'demo_invalid_input');
+      const spaceSlug = Wire.text(body, 'space').trim();
+      const promptText = Wire.text(body, 'prompt').trim();
       const convCaps = demoRecord(['read', 'send', 'rewind', 'edit_in_place', 'rewind_code'], [true, true, true, true, false]);
-      const conversation = demoRecord(['id', 'session_id', 'machine_id', 'manager', 'title', 'main', 'kind', 'archived', 'can_fork', 'assistant', 'capabilities', 'permission_mode', 'updated_at'],
-        [id, id, DEMO_MACHINE, DEMO_MANAGER, 'New conversation', false, 'recent', false, true, true, convCaps, mode, '2026-11-27T09:10:00Z']);
-      this.conversationsData.push(conversation); this.transcripts.set(this.transcriptKey(DEMO_MACHINE, id), []);
+      const title = promptText ? promptText.slice(0, 60) : 'New conversation';
+      const conversation = demoRecord(['id', 'session_id', 'machine_id', 'manager', 'title', 'main', 'kind', 'space', 'archived', 'can_fork', 'assistant', 'capabilities', 'permission_mode', 'updated_at', 'last_text'],
+        [id, id, DEMO_MACHINE, DEMO_MANAGER, title, false, 'recent', spaceSlug, false, true, true, convCaps, mode, new Date().toISOString(), promptText]);
+      this.conversationsData.push(conversation);
+      if (promptText) {
+        this.transcripts.set(this.transcriptKey(DEMO_MACHINE, id), [
+          this.item('user', promptText),
+          this.item('assistant', spaceSlug
+            ? 'Started a local demo conversation inside space `' + spaceSlug + '`.'
+            : 'Received in the local demo. No message was sent to a real agent or service.')
+        ]);
+      } else {
+        this.transcripts.set(this.transcriptKey(DEMO_MACHINE, id), []);
+      }
       return demoRecord(['session'], [cloneRecord(conversation)]);
     }
     if (parts.length === 4 && parts[1] === 'conversations' && (parts[3] === 'archive' || parts[3] === 'unarchive') && method === 'POST') {
@@ -3165,6 +3209,325 @@ export class DemoRepository extends HubRepository {
     throw new HttpFailure(404, 'demo_unsupported');
   }
 
+  private demoValidateCron(expr: string): DemoCronCheck {
+    const clean = expr.trim().split(/\s+/).filter((s: string) => s.length > 0).join(' ');
+    if (!clean) return { valid: false, normalized: '', error: 'cron_empty' };
+    const upper = clean.toUpperCase();
+    if (upper.startsWith('TZ=') || upper.startsWith('CRON_TZ=')) {
+      return { valid: false, normalized: clean, error: 'cron_tz_forbidden' };
+    }
+    const fields = clean.split(' ');
+    const aliases: Record<string, string> = {
+      '@yearly': '0 0 1 1 *', '@annually': '0 0 1 1 *', '@monthly': '0 0 1 * *',
+      '@weekly': '0 0 * * 0', '@daily': '0 0 * * *', '@midnight': '0 0 * * *', '@hourly': '0 * * * *'
+    };
+    let effective = fields;
+    if (clean.startsWith('@')) {
+      const lower = fields[0].toLowerCase();
+      if (lower === '@every') return { valid: false, normalized: clean, error: 'cron_every_forbidden' };
+      if (!aliases[lower] || fields.length > 1) return { valid: false, normalized: clean, error: 'cron_alias_invalid' };
+      effective = aliases[lower].split(' ');
+    }
+    if (effective.length !== 5) return { valid: false, normalized: clean, error: 'cron_field_count' };
+    const minField = effective[0];
+    if (minField === '*' || /^\*\/([1-4])$/.test(minField)) {
+      return { valid: false, normalized: clean, error: 'cron_too_frequent' };
+    }
+    return { valid: true, normalized: clean, error: '' };
+  }
+
+  private demoScheduledTasksRoute(parts: string[], query: Record<string, string>, method: string, body: DemoRecord): DemoRecord {
+    if (parts.length === 3 && parts[2] === 'cron' && method === 'GET') {
+      const check = this.demoValidateCron(query['cron'] || '');
+      if (!check.valid) throw new HttpFailure(400, check.error);
+      const base = Date.now();
+      const nextRuns: string[] = [1, 2, 3, 4, 5].map((n: number) => new Date(base + n * 3600000).toISOString());
+      const desc = check.normalized === '0 9 * * 1-5'
+        ? 'At 09:00, Monday through Friday'
+        : check.normalized === '0 * * * *'
+          ? 'Every hour on the hour'
+          : 'Cron schedule ' + check.normalized;
+      return demoRecord(['cron', 'text', 'timezone', 'next_runs'], [check.normalized, desc, 'UTC', nextRuns]);
+    }
+    if (parts.length === 2 && method === 'GET') {
+      return demoRecord(['tasks'], [cloneRecords(this.demoScheduledTasksData)]);
+    }
+    if (parts.length === 2 && method === 'POST') {
+      if (Wire.has(body, 'schedule_kind') || Wire.has(body, 'tz')) {
+        throw new HttpFailure(400, 'forbidden_wire_field');
+      }
+      const repeat = Wire.text(body, 'repeat', 'once');
+      const cron = Wire.text(body, 'cron');
+      if (repeat === 'cron') {
+        const check = this.demoValidateCron(cron);
+        if (!check.valid) throw new HttpFailure(400, check.error);
+      }
+      const id = 'demo-task-' + (++this.counter);
+      const task = demoRecord(
+        ['id', 'title', 'prompt', 'repeat', 'at', 'time', 'weekdays', 'every_minutes', 'cron', 'cron_text', 'next_run', 'enabled', 'push', 'session_id', 'permission_mode', 'last_status'],
+        [
+          id, nonEmpty(Wire.text(body, 'title')), Wire.text(body, 'prompt'), repeat,
+          Wire.text(body, 'at'), Wire.text(body, 'time'), Array.isArray(body['weekdays']) ? body['weekdays'] : [],
+          Wire.number(body, 'every_minutes', 0), repeat === 'cron' ? cron.trim() : '',
+          repeat === 'cron' ? ('Cron ' + cron.trim()) : '', new Date(Date.now() + 3600000).toISOString(),
+          Wire.bool(body, 'enabled', true), Wire.text(body, 'push'), Wire.text(body, 'session_id'),
+          Wire.text(body, 'permission_mode'), ''
+        ]
+      );
+      this.demoScheduledTasksData.push(task);
+      return demoRecord(['task'], [cloneRecord(task)]);
+    }
+    if (parts.length === 3 && (method === 'PUT' || method === 'PATCH')) {
+      if (Wire.has(body, 'schedule_kind') || Wire.has(body, 'tz')) {
+        throw new HttpFailure(400, 'forbidden_wire_field');
+      }
+      const id = parts[2];
+      const existing = this.demoScheduledTasksData.find((t: DemoRecord) => Wire.text(t, 'id') === id);
+      if (!existing) throw new HttpFailure(404, 'not_found');
+      const repeat = Wire.text(body, 'repeat', Wire.text(existing, 'repeat', 'once'));
+      const cron = Wire.has(body, 'cron') ? Wire.text(body, 'cron') : Wire.text(existing, 'cron');
+      if (repeat === 'cron') {
+        const check = this.demoValidateCron(cron);
+        if (!check.valid) throw new HttpFailure(400, check.error);
+      }
+      const updated = cloneRecord(existing);
+      if (Wire.has(body, 'title')) updated['title'] = Wire.text(body, 'title');
+      if (Wire.has(body, 'prompt')) updated['prompt'] = Wire.text(body, 'prompt');
+      updated['repeat'] = repeat;
+      if (Wire.has(body, 'at')) updated['at'] = Wire.text(body, 'at');
+      if (Wire.has(body, 'time')) updated['time'] = Wire.text(body, 'time');
+      if (Wire.has(body, 'weekdays')) updated['weekdays'] = Array.isArray(body['weekdays']) ? body['weekdays'] : [];
+      if (Wire.has(body, 'every_minutes')) updated['every_minutes'] = Wire.number(body, 'every_minutes', 0);
+      updated['cron'] = repeat === 'cron' ? cron.trim() : '';
+      updated['cron_text'] = repeat === 'cron' ? ('Cron ' + cron.trim()) : '';
+      if (Wire.has(body, 'enabled')) updated['enabled'] = Wire.bool(body, 'enabled', true);
+      if (Wire.has(body, 'push')) updated['push'] = Wire.text(body, 'push');
+      this.demoScheduledTasksData = this.demoScheduledTasksData.map((t: DemoRecord) => t === existing ? updated : t);
+      return demoRecord(['task'], [cloneRecord(updated)]);
+    }
+    if (parts.length === 3 && method === 'DELETE') {
+      const id = parts[2];
+      this.demoScheduledTasksData = this.demoScheduledTasksData.filter((t: DemoRecord) => Wire.text(t, 'id') !== id);
+      return demoRecord(['ok'], [true]);
+    }
+    if (parts.length === 4 && parts[3] === 'run' && method === 'POST') {
+      return demoRecord(['session_id', 'machine_id'], ['demo-auto-summary', DEMO_MACHINE]);
+    }
+    throw new HttpFailure(404, 'demo_unsupported');
+  }
+
+  private buildDemoTodoBoard(projected: DemoRecord[], query: Record<string, string>): DemoRecord {
+    const dirFilter = (query['direction'] || '').trim();
+    const staleOnly = query['stale'] === 'true';
+    const canWaitKey = TODO_LIST_SECTIONS[1];
+    const sectionOrder = ['needs_you', canWaitKey, 'in_progress', 'pending_review', 'waiting', 'todo', 'someday', 'done', 'cancelled'];
+    const entriesBySection = new Map<string, DemoRecord[]>();
+    for (const s of sectionOrder) entriesBySection.set(s, []);
+    const todosByDir = new Map<string, DemoRecord[]>();
+    const dirLabels = new Map<string, string>();
+    for (const d of this.leaderIds) {
+      const conv = this.conversationsData.find((c: DemoRecord) => (Wire.text(c, 'session_id') || Wire.text(c, 'id')) === d);
+      dirLabels.set(d, conv ? Wire.text(conv, 'title', d) : d);
+      todosByDir.set(d, []);
+    }
+    todosByDir.set('', []);
+
+    for (const row of projected) {
+      const tid = Wire.text(row, 'id');
+      const dirId = Wire.text(row, 'effective_direction_id') || Wire.text(row, 'direction_id');
+      if (dirFilter && dirId !== dirFilter) continue;
+      if (staleOnly && Wire.text(row, 'done_at')) continue;
+      const rawSec = Wire.text(Wire.object(row, 'view'), 'section', Wire.text(row, 'done_at') ? 'done' : 'todo');
+      const sec = rawSec === 'working' ? 'in_progress' : sectionOrder.includes(rawSec) ? rawSec : 'todo';
+      const entry = demoRecord(['todo_id', 'part_of'], [tid, Wire.text(row, 'part_of')]);
+      const bucket = entriesBySection.get(sec) || [];
+      bucket.push(entry);
+      entriesBySection.set(sec, bucket);
+      const dBucket = todosByDir.get(dirId) || [];
+      dBucket.push(row);
+      todosByDir.set(dirId, dBucket);
+      if (dirId && !dirLabels.has(dirId)) {
+        dirLabels.set(dirId, Wire.text(row, 'effective_direction_name', dirId));
+      }
+    }
+
+    const statusGroups: DemoRecord[] = sectionOrder.map((key: string): DemoRecord => {
+      const entries = entriesBySection.get(key) || [];
+      return demoRecord(['key', 'total_count', 'visible_count', 'entries'], [key, entries.length, entries.length, entries]);
+    });
+
+    const directionGroups: DemoRecord[] = [];
+    todosByDir.forEach((rows: DemoRecord[], dirId: string) => {
+      let needs = 0, prog = 0, rev = 0, wait = 0, done = 0;
+      const ids: string[] = [];
+      for (const r of rows) {
+        ids.push(Wire.text(r, 'id'));
+        const s = Wire.text(Wire.object(r, 'view'), 'section', Wire.text(r, 'done_at') ? 'done' : 'todo');
+        if (s === 'needs_you') needs++;
+        else if (s === 'in_progress' || s === 'working') prog++;
+        else if (s === 'pending_review') rev++;
+        else if (s === 'waiting') wait++;
+        else if (s === 'done' || Wire.text(r, 'done_at')) done++;
+      }
+      directionGroups.push(demoRecord(
+        ['direction_id', 'label', 'counts', 'todo_ids'],
+        [
+          dirId,
+          dirId ? (dirLabels.get(dirId) || dirId) : '',
+          demoRecord(['needs_you', 'in_progress', 'pending_review', 'waiting', 'done', 'total'], [needs, prog, rev, wait, done, rows.length]),
+          ids
+        ]
+      ));
+    });
+
+    const countOf = (k: string): number => (entriesBySection.get(k) || []).length;
+    const openTotal = countOf('needs_you') + countOf(canWaitKey) + countOf('in_progress') + countOf('pending_review') +
+      countOf('waiting') + countOf('todo') + countOf('someday');
+    const counts = demoRecord(
+      ['needs_you', canWaitKey, 'in_progress', 'pending_review', 'waiting', 'todo', 'someday', 'done', 'cancelled', 'open_total'],
+      [countOf('needs_you'), countOf(canWaitKey), countOf('in_progress'), countOf('pending_review'), countOf('waiting'),
+        countOf('todo'), countOf('someday'), countOf('done'), countOf('cancelled'), openTotal]
+    );
+
+    return demoRecord(['status_groups', 'direction_groups', 'sidebar_tree', 'counts'], [statusGroups, directionGroups, [], counts]);
+  }
+
+  private modulesRoute(parts: string[], query: Record<string, string>, method: string, body: DemoRecord): DemoRecord {
+    if (parts.length === 3 && parts[1] === 'task-workspace' && parts[2] === 'board' && method === 'GET') {
+      const projected = this.todosData.map((item: DemoRecord, idx: number) => this.projectDemoTodoView(item, idx));
+      return this.buildDemoTodoBoard(projected, query);
+    }
+    if (parts.length === 3 && parts[1] === 'task-workspace' && parts[2] === 'reorganize' && method === 'POST') {
+      const rawIds = Array.isArray(body['ids']) ? (body['ids'] as Object[]) : [];
+      const ids: string[] = [];
+      for (const item of rawIds) {
+        if (typeof item === 'string' && item.trim()) ids.push(item.trim());
+      }
+      if (!ids.length) throw new HttpFailure(400, 'demo_invalid_input');
+      const targetDir = Wire.text(body, 'direction_id').trim();
+      const targetConv = targetDir
+        ? this.conversationsData.find((c: DemoRecord) => (Wire.text(c, 'session_id') || Wire.text(c, 'id')) === targetDir)
+        : undefined;
+      const targetLabel = targetConv ? Wire.text(targetConv, 'title', targetDir) : targetDir;
+      let updatedCount = 0;
+      this.todosData = this.todosData.map((todo: DemoRecord): DemoRecord => {
+        if (!ids.includes(Wire.text(todo, 'id'))) return todo;
+        updatedCount++;
+        const copy = cloneRecord(todo);
+        copy['direction_id'] = targetDir;
+        copy['effective_direction_id'] = targetDir;
+        copy['effective_direction_name'] = targetLabel;
+        copy['updated_at'] = new Date().toISOString();
+        return copy;
+      });
+      return demoRecord(['updated', 'ids', 'direction_id'], [updatedCount, ids, targetDir]);
+    }
+    throw new HttpFailure(404, 'demo_unsupported');
+  }
+
+  private authRoute(parts: string[], method: string, body: DemoRecord): DemoRecord {
+    if (parts.length === 2 && parts[1] === 'pair-codes' && method === 'POST') {
+      const token = 'DEMO-' + String(100000 + (++this.counter * 7919) % 899999);
+      const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+      const webBase = Wire.text(body, 'web').trim() || 'https://demo.hub.local/';
+      const pairUrl = 'persona://pair?url=' + encodeURIComponent(DEMO_BASE_URL) +
+        '&token=' + encodeURIComponent(token) +
+        '&hub=' + encodeURIComponent(DEMO_HUB);
+      const webUrl = (webBase.endsWith('/') ? webBase : webBase + '/') + '#token=' + encodeURIComponent(token);
+      return demoRecord(['token', 'pair_url', 'web_url', 'expires_at', 'via'], [token, pairUrl, webUrl, expiresAt, [DEMO_BASE_URL]]);
+    }
+    throw new HttpFailure(404, 'demo_unsupported');
+  }
+
+  private demoUtf8Bytes(text: string): ArrayBuffer {
+    const out: number[] = [];
+    for (let i = 0; i < text.length; i++) {
+      let cp = text.charCodeAt(i);
+      if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < text.length) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          cp = 0x10000 + ((cp - 0xd800) << 10) + (next - 0xdc00);
+          i++;
+        }
+      }
+      if (cp < 0x80) {
+        out.push(cp);
+      } else if (cp < 0x800) {
+        out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+      } else if (cp < 0x10000) {
+        out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+      } else {
+        out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+      }
+    }
+    const bytes = new Uint8Array(out.length);
+    for (let i = 0; i < out.length; i++) bytes[i] = out[i];
+    return bytes.buffer;
+  }
+
+  private demoBytesRoute(rawPath: string, method: string): BytesResponse {
+    const cleanMethod = (method || 'GET').toUpperCase();
+    const qIdx = rawPath.indexOf('?');
+    const pathname = qIdx >= 0 ? rawPath.slice(0, qIdx) : rawPath;
+    const queryStr = qIdx >= 0 ? rawPath.slice(qIdx + 1) : '';
+    const query: Record<string, string> = {};
+    if (queryStr) {
+      for (const pair of queryStr.split('&')) {
+        if (!pair) continue;
+        const eq = pair.indexOf('=');
+        const k = eq >= 0 ? decodeURIComponent(pair.slice(0, eq)) : decodeURIComponent(pair);
+        const v = eq >= 0 ? decodeURIComponent(pair.slice(eq + 1)) : '';
+        query[k] = v;
+      }
+    }
+    const parts = pathname.replace(/^\/api\/v1\//, '').split('/').filter((s: string) => s.length > 0);
+    if (cleanMethod === 'GET' && parts.length === 5 && parts[0] === 'machines' &&
+        parts[1] === DEMO_MACHINE && parts[2] === 'file' && parts[3] === 'download') {
+      // Defensive fallback if route has extra segments
+      throw new HttpFailure(404, 'not_found');
+    }
+    if (cleanMethod === 'GET' && parts.length === 4 && parts[0] === 'machines' &&
+        parts[1] === DEMO_MACHINE && parts[2] === 'file' && parts[3] === 'download' &&
+        (query['path'] || '').includes('meeting-tapes')) {
+      const jsonText = this.demoRemoteMeetingTapeJson(query['path'] || '');
+      return { data: this.demoUtf8Bytes(jsonText), contentType: 'application/json' };
+    }
+    throw new HttpFailure(501, 'demo_unsupported');
+  }
+
+  private demoRemoteMeetingTapesList(rawPath: string): DemoRecord {
+    const clean = (rawPath || '').trim();
+    if (clean.endsWith('meeting-tapes') || clean.endsWith('meeting-tapes/')) {
+      return demoRecord(['path', 'entries'], [
+        '~/.persona/meeting-tapes',
+        [
+          demoRecord(['name', 'dir', 'size', 'mtime'], ['release-sync-demo', true, 0, '2026-11-27T09:05:00Z'])
+        ]
+      ]);
+    }
+    return demoRecord(['path', 'entries'], [
+      clean,
+      [
+        demoRecord(['name', 'dir', 'size', 'mtime'], ['tape.json', false, 1420, '2026-11-27T09:05:00Z'])
+      ]
+    ]);
+  }
+
+  private demoRemoteMeetingTapeJson(_rawPath: string): string {
+    const events: DemoRecord[] = [
+      demoRecord(['kind', 't', 'topics'], ['topics', 2, [demoRecord(['id', 'title', 'active'], ['t1', 'Wire Schema Safety', true])]]),
+      demoRecord(['kind', 't', 'n', 'start', 'end', 'text', 'source'], ['line', 8, 1, 3, 8, 'Remote tape downloaded cleanly from My Mac (~/.persona/meeting-tapes).', 'speaker_1']),
+      demoRecord(['kind', 't', 'n', 'start', 'end', 'text', 'source'], ['line', 24, 2, 12, 24, 'All 14 wire schema checks pass with zero drift across platforms.', 'speaker_2']),
+      demoRecord(['kind', 't', 'highlights'], ['highlights', 30, [demoRecord(['id', 'text', 'at'], ['h1', 'Zero wire schema drift verified', 24])]]),
+      demoRecord(['kind', 't', 'n', 'start', 'end', 'text', 'source'], ['line', 60, 3, 40, 60, 'Replay timeline scrubbing and 1x/1.5x/2x/4x speed controls verified.', 'speaker_1'])
+    ];
+    const tapeObj = demoRecord(
+      ['format', 'version', 'title', 'startedAt', 'endedAfter', 'events'],
+      ['persona-meeting-tape', 1, 'Connected Mac Tape — Architecture Review', '2026-11-27T08:15:00Z', 90, events]
+    );
+    return JSON.stringify(tapeObj);
+  }
+
   private demoWeeklyReviewsRoute(parts: string[], method: string, body: DemoRecord): DemoRecord {
     if (parts.length === 1 && method === 'GET') {
       const list: DemoRecord[] = [];
@@ -3448,7 +3811,12 @@ export class DemoRepository extends HubRepository {
     if (parts.length >= 2 && parts[1] === DEMO_MACHINE && method === 'GET') {
       if (parts.length === 2) return demoRecord(['machine'], [this.machineData()]);
       if (parts.length === 3 && parts[2] === 'metrics') return demoRecord(['metrics'], [this.demoMachineMetrics(query['range'] || '1h')]);
-      if (parts.length === 3 && parts[2] === 'fs') return this.demoDirectory(query['path'] || '/demo/ReleaseDesk');
+      if (parts.length === 3 && parts[2] === 'fs') {
+        if ((query['path'] || '').includes('meeting-tapes')) {
+          return this.demoRemoteMeetingTapesList(query['path'] || '');
+        }
+        return this.demoDirectory(query['path'] || '/demo/ReleaseDesk');
+      }
       if (parts.length === 4 && parts[2] === 'fs' && parts[3] === 'find') {
         return demoRecord(
           ['files', 'truncated'],
@@ -4273,16 +4641,22 @@ export class DemoRepository extends HubRepository {
         hours.push(demoRecord(['t', 'date', 'hour', 'in', 'cache_write', 'cache_read', 'out', 'req'], ['2026-11-27', '2026-11-27', h, input, cw, cr, output, req]));
         hours[hours.length - 1]['t'] = ts;
       }
-      return demoRecord(['usage'], [demoRecord(['zone', 'stored', 'hours', 'machines', 'agents', 'total'], ['UTC', true, hours, machines, agents, total])]);
+      const usualHours: number[] = [];
+      for (let h = 0; h < 24; h++) usualHours.push(h >= 9 && h <= 21 ? 165000 : 32000);
+      const pace = demoRecord(
+        ['today', 'usual_by_now', 'usual_day', 'projected', 'days', 'usual_hours'],
+        [1267000, 1050000, 2520000, 2737000, 7, usualHours]
+      );
+      return demoRecord(['usage'], [demoRecord(['zone', 'stored', 'hours', 'machines', 'agents', 'total', 'pace'], ['UTC', true, hours, machines, agents, total, pace])]);
     }
     if (parts.length === 2 && parts[1] === 'projects' && method === 'GET') {
       const projects7 = this.demoUsageProjectsList();
       const projects3 = projects7.slice(0, 3);
       const projects1 = projects7.slice(0, 2);
       const ranges = [
-        demoRecord(['days', 'total', 'projects', 'not_split'], [1, this.demoUsageTokens(184000, 41000, 980000, 62000, 24), projects1, this.demoUsageTokens(0, 0, 0, 0, 0)]),
-        demoRecord(['days', 'total', 'projects', 'not_split'], [3, this.demoUsageTokens(290000, 130000, 2800000, 112000, 72), projects3, this.demoUsageTokens(0, 0, 0, 0, 0)]),
-        demoRecord(['days', 'total', 'projects', 'not_split'], [7, this.demoUsageTokens(408000, 201000, 4860000, 170000, 151), projects7, this.demoUsageTokens(0, 0, 0, 0, 0)])
+        demoRecord(['days', 'total', 'projects', 'not_split'], [1, this.demoUsageTokens(184000, 41000, 980000, 62000, 24), projects1, this.demoUsageTokens(6000, 2000, 42000, 3000, 2)]),
+        demoRecord(['days', 'total', 'projects', 'not_split'], [3, this.demoUsageTokens(290000, 130000, 2800000, 112000, 72), projects3, this.demoUsageTokens(12000, 5000, 88000, 5000, 5)]),
+        demoRecord(['days', 'total', 'projects', 'not_split'], [7, this.demoUsageTokens(408000, 201000, 4860000, 170000, 151), projects7, this.demoUsageTokens(18000, 9000, 120000, 7000, 7)])
       ];
       return demoRecord(['usage'], [demoRecord(['zone', 'stored', 'ranges'], ['UTC', true, ranges])]);
     }
@@ -5386,7 +5760,8 @@ export class DemoRepository extends HubRepository {
         ['open', 'needs_you', 'in_progress', 'sections'],
         [open, secOf(TODO_LIST_SECTIONS[0]), secOf(TODO_LIST_SECTIONS[2]) + secOf(TODO_LIST_SECTIONS[3]), demoRecord(secKeys, secValues)]
       );
-      return demoRecord(['todos', 'counts'], [projected, counts]);
+      const board = this.buildDemoTodoBoard(projected, {});
+      return demoRecord(['todos', 'counts', 'board'], [projected, counts, board]);
     }
     if (parts.length === 1 && method === 'POST') {
       this.ensureRoom(this.todosData);

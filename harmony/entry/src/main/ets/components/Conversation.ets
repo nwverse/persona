@@ -4130,6 +4130,30 @@ export struct Conversation {
               }.padding({ left: 0, right: 0 }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
                 .onSizeChange(() => this.followReading())
             }, { cachedCount: 8 })
+            .template('message_user', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  this.message(entry)
+                }.width('100%')
+              }.padding({ left: 0, right: 0 }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 6 })
+            .template('message_work', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  this.message(entry)
+                }.width('100%')
+              }.padding({ left: 0, right: 0 }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 6 })
+            .template('message_event', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  this.message(entry)
+                }.width('100%')
+              }.padding({ left: 0, right: 0 }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 3 })
             .template('message_engine_switch', (entry: RepeatItem<ConversationLine>) => {
               ListItem() {
                 Column() {
@@ -4306,7 +4330,13 @@ export struct Conversation {
     if (line.plan) return 'plan';
     if (line.continuation) return 'continuation';
     if (line.message?.role === 'recap') return 'recap';
-    if (line.message) return line.message.engineSwitch ? 'message_engine_switch' : 'message';
+    if (line.message) {
+      if (line.message.engineSwitch) return 'message_engine_switch';
+      if (line.message.role === 'user') return 'message_user';
+      if (line.message.role === 'work' || !!line.message.work) return 'message_work';
+      if (!!line.message.event) return 'message_event';
+      return 'message';
+    }
     if (line.card) return 'card';
     if (line.decision) return 'decision';
     return 'other';

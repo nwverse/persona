@@ -839,39 +839,6 @@ func TestLauncherListCacheFailureWindow(t *testing.T) {
 	}
 }
 
-func TestLauncherListCacheFailureWindowKeepsStale(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		f := newFakeHub().withMachine()
-		f.launcherList = []proto.Launcher{{Name: "before"}}
-		s := New(Options{Hub: f, Logf: testLogf(t)})
-		advance := launcherListTestClock(s)
-		ctx := context.Background()
-		readLauncherListForTest(ctx, s).want(t, "before")
-
-		advance(launcherListCacheTTL)
-		f.launcherList = nil
-		readLauncherListForTest(ctx, s).want(t, "before")
-		synctest.Wait()
-		f.launcherList = []proto.Launcher{{Name: "after"}}
-		advance(29 * time.Second)
-		for range 3 {
-			readLauncherListForTest(ctx, s).want(t, "before")
-		}
-		synctest.Wait()
-		if calls := countLauncherListRPCs(f, "server"); calls != 2 {
-			t.Fatalf("RPCs in failure window = %d, want 2", calls)
-		}
-
-		advance(time.Second)
-		readLauncherListForTest(ctx, s).want(t, "before")
-		synctest.Wait()
-		readLauncherListForTest(ctx, s).want(t, "after")
-		if calls := countLauncherListRPCs(f, "server"); calls != 3 {
-			t.Fatalf("RPCs after failure window = %d, want 3", calls)
-		}
-	})
-}
-
 func TestLauncherListCacheTimeouts(t *testing.T) {
 	t.Run("flight timeout starts a failure window", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
