@@ -223,7 +223,7 @@ func classifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk lark
 		v.deny = "lark-cli 的配置档由管理者定（manager.json 的 lark.cli.profile），不要自己设或清 LARKSUITE_CLI_PROFILE。"
 		return v
 	}
-	if larkConfigPathRe.MatchString(cmd) {
+	if larkMentionsConfigPath(cmd) {
 		v.deny = "不要读或改 lark-cli 的配置和凭据（~/.lark-cli）：飞书用 lark-cli 命令，它自己带登录。"
 		return v
 	}
@@ -321,6 +321,15 @@ func classifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk lark
 	}
 	vars := map[string]string{}
 	assignVars := map[string]string{}
+	homeTrusted := !strings.Contains(cmd, "HOME=")
+	setAssignVar := func(k, val string) {
+		expanded := larkExpandForConfigCheck(val, assignVars, homeTrusted)
+		if strings.ContainsAny(expanded, "$`") {
+			delete(assignVars, k)
+		} else {
+			assignVars[k] = expanded
+		}
+	}
 	varsStable := larkVariableScopeStable(cmd, gates)
 	if !varsStable {
 		// Outside straight-line code only a variable constant over the whole command expands (#16491).
@@ -424,21 +433,20 @@ func classifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk lark
 					continue
 				}
 				k, val, _ := strings.Cut(w, "=")
-				if strings.ContainsAny(val, "$`") {
-					delete(assignVars, k)
-				} else {
-					assignVars[k] = val
+				setAssignVar(k, val)
+			}
+		}
+		if len(words) > 0 && words[0] == "unset" {
+			for _, w := range words[1:] {
+				if !strings.HasPrefix(w, "-") {
+					delete(assignVars, w)
 				}
 			}
 		}
 		if len(words) == 0 {
 			for _, a := range env {
 				k, val, _ := strings.Cut(a, "=")
-				if strings.ContainsAny(val, "$`") {
-					delete(assignVars, k)
-				} else {
-					assignVars[k] = val
-				}
+				setAssignVar(k, val)
 			}
 			if varsStable {
 				for _, a := range env {
@@ -451,6 +459,22 @@ func classifyLarkAt(cmd string, gates []proto.CommandGate, cwd string, risk lark
 				}
 			}
 			continue
+		}
+		for _, w := range words {
+			if larkWordMentionsConfigPath(w, vars, assignVars, homeTrusted) {
+				v.deny = "不要读或改 lark-cli 的配置和凭据（~/.lark-cli）：飞书用 lark-cli 命令，它自己带登录。"
+				return v
+			}
+		}
+		if s.Redirect != "" {
+			for _, tok := range strings.Fields(s.Redirect) {
+				target := strings.Trim(strings.TrimLeft(tok, "0123456789<>"), "\"'")
+				if larkWordMentionsConfigPath(tok, vars, assignVars, homeTrusted) ||
+					target != "" && larkWordMentionsConfigPath(target, vars, assignVars, homeTrusted) {
+					v.deny = "不要读或改 lark-cli 的配置和凭据（~/.lark-cli）：飞书用 lark-cli 命令，它自己带登录。"
+					return v
+				}
+			}
 		}
 		for _, word := range words {
 			if isAssignment(word) {
@@ -982,8 +1006,10 @@ func larkVariableScopeStable(cmd string, gates []proto.CommandGate) bool {
 
 var (
 	// larkConfigPathRe matches lark-cli's credential and configuration directories (~/.lark-cli and
-	// ~/.config/lark-cli) whether followed by '/', whitespace, quotes, shell separators, or end of string.
-	larkConfigPathRe  = lazyre.New(`(?:^|[/\s"'=;|&(])(?:\.lark-cli|\.config/lark-cli)(?:$|[^A-Za-z0-9_-])`)
+	// ~/.config/lark-cli), including variable-concatenated prefixes (e.g. $S.lark-cli, ${S}.config/lark-cli)
+	// and redundant slashes or dot segments (e.g. .config//lark-cli, .config/./lark-cli), whether followed by
+	// '/', whitespace, quotes, shell separators, or end of string.
+	larkConfigPathRe  = lazyre.New(`(?:\.lark-cli|\.config(?:/+\.)*/+lark-cli)(?:$|[^A-Za-z0-9_-])`)
 	larkConstantValue = lazyre.New(`^[A-Za-z0-9_-]+$`)
 	larkConstantName  = lazyre.New(`^(?:[a-z][A-Za-z0-9_]*|[A-Z])$`)
 	// zsh's lowercase special parameters and hook arrays: the shell sets or reads them itself (=~ fills match, cd runs
@@ -1062,6 +1088,44 @@ func larkStripLeadingKeywords(raw string, keywords ...string) string {
 	}
 }
 
+// larkMentionsConfigPath reports whether s references lark-cli's credential/configuration directory,
+// preserving the original .lark-cli/ substring and .lark-cli suffix checks alongside larkConfigPathRe.
+func larkMentionsConfigPath(s string) bool {
+	return strings.Contains(s, ".lark-cli/") || strings.HasSuffix(s, ".lark-cli") || larkConfigPathRe.MatchString(s)
+}
+
+// larkExpandForConfigCheck expands known variables (and trusted $HOME/${HOME}) for credential-path denial checks.
+// Used exclusively to trigger denials, never to allow a command.
+func larkExpandForConfigCheck(s string, table map[string]string, homeTrusted bool) string {
+	expanded := expandKnownVars(s, table)
+	if homeTrusted {
+		if _, overridden := table["HOME"]; !overridden && strings.Contains(expanded, "$") {
+			expanded = expandKnownVars(expanded, map[string]string{"HOME": "/home"})
+		}
+	}
+	return expanded
+}
+
+// larkWordMentionsConfigPath checks a single shell word (raw and path-cleaned) against larkMentionsConfigPath.
+func larkWordMentionsConfigPath(w string, vars, assignVars map[string]string, homeTrusted bool) bool {
+	check := func(candidate string) bool {
+		if larkMentionsConfigPath(candidate) {
+			return true
+		}
+		if strings.Contains(candidate, "lark-cli") && larkMentionsConfigPath(filepath.Clean(candidate)) {
+			return true
+		}
+		return false
+	}
+	if check(w) {
+		return true
+	}
+	if check(larkExpandForConfigCheck(w, assignVars, homeTrusted)) {
+		return true
+	}
+	return check(larkExpandForConfigCheck(w, vars, homeTrusted))
+}
+
 // larkSafePathInspection validates a bare `ls` or `stat` segment so read-only binary path checks mentioning
 // `lark-cli` do not raise false-positive cards while credential paths and unresolved variable paths stay blocked.
 func larkSafePathInspection(cmd, rawText string, words []string, vars, assignVars map[string]string) (safe, deny bool) {
@@ -1086,20 +1150,17 @@ func larkSafePathInspection(cmd, rawText string, words []string, vars, assignVar
 		}
 	}
 	for _, w := range words[1:] {
-		if larkConfigPathRe.MatchString(expandKnownVars(w, assignVars)) {
+		if larkWordMentionsConfigPath(w, vars, assignVars, homeTrusted) {
 			return false, true
 		}
 		expanded := expandKnownVars(w, vars)
-		if larkConfigPathRe.MatchString(expanded) {
-			return false, true
-		}
 		if larkCLIRe.MatchString(w) || larkCLIRe.MatchString(expanded) {
 			check := expanded
 			if homeTrusted {
 				check = strings.ReplaceAll(check, "$HOME/", "/home/")
 				check = strings.ReplaceAll(check, "${HOME}/", "/home/")
 			}
-			if larkConfigPathRe.MatchString(check) {
+			if larkMentionsConfigPath(check) || larkMentionsConfigPath(filepath.Clean(check)) {
 				return false, true
 			}
 			if strings.ContainsAny(check, "$`") {
@@ -1143,7 +1204,7 @@ func larkSafePlainTestSegment(rawText string, vars, assignVars map[string]string
 			return false, false
 		}
 		for _, table := range []map[string]string{vars, assignVars} {
-			if val, _, ok := literalLoopWord(arg, table); ok && larkConfigPathRe.MatchString(val) {
+			if val, _, ok := literalLoopWord(arg, table); ok && (larkMentionsConfigPath(val) || larkMentionsConfigPath(filepath.Clean(val))) {
 				return false, true
 			}
 		}

@@ -66,11 +66,41 @@ func TestLarkPathChecksAndCredentialProtection(t *testing.T) {
 		{"ls HOME overridden to dot-config resolving to dot-config-lark-cli", `HOME=/tmp/.config; ls "$HOME/lark-cli"`},
 		{"test literal var resolving to dot-config-lark-cli", `D=~/.config; [ -d "$D/lark-cli" ]`},
 		{"test exported var resolving to dot-config-lark-cli", `export D=~/.config; [ -d "$D/lark-cli" ]`},
+		// Variable ending in '/' concatenated directly with .lark-cli or .config/lark-cli.
+		{"cat trailing-slash var concatenated with dot-lark-cli file", `S=$HOME/; cat $S.lark-cli/config.json`},
+		{"cat quoted trailing-slash var concatenated with dot-lark-cli", `S=$HOME/; cat "$S.lark-cli"`},
+		{"ls trailing-slash var concatenated with dot-lark-cli and redirect", `S=$HOME/; ls $S.lark-cli 2>&1`},
+		{"ls braced trailing-slash var concatenated with dot-lark-cli", `S=$HOME/; ls ${S}.lark-cli`},
+		{"stat trailing-slash var concatenated with dot-lark-cli", `S=$HOME/; stat "$S.lark-cli"`},
+		{"bracket check trailing-slash var concatenated with dot-lark-cli", `S=$HOME/; [ -d "$S.lark-cli" ]`},
+		{"ls trailing-slash var concatenated with dot-config-lark-cli", `S=$HOME/; ls $S.config/lark-cli`},
+		{"cat trailing-slash var concatenated with double-slash dot-config-lark-cli", `S=$HOME/; cat $S.config//lark-cli/config.json`},
+		// Redundant slashes and dot/parent segments inside .config/.../lark-cli.
+		{"ls double-slash dot-config-lark-cli", `ls ~/.config//lark-cli`},
+		{"ls triple-slash dot-config-lark-cli file", `ls ~/.config///lark-cli/config.json`},
+		{"ls dot-segment dot-config-lark-cli", `ls ~/.config/./lark-cli`},
+		{"ls mixed slashes and dot-segment dot-config-lark-cli", `ls ~/.config//./lark-cli 2>&1`},
+		{"cat double-slash dot-config-lark-cli file", `cat ~/.config//lark-cli/config.json`},
+		{"ls parent-segment dot-config-lark-cli", `ls ~/.config/foo/../lark-cli`},
+		{"bracket double-slash dot-config-lark-cli", `[ -d ~/.config//lark-cli ]`},
+		// Trailing-slash variable joined with /lark-cli or lark-cli.
+		{"ls trailing-slash dot-config var with slash lark-cli", `D=~/.config/; ls "$D/lark-cli"`},
+		{"ls trailing-slash dot-config var with braced lark-cli", `D=~/.config/; ls "${D}lark-cli"`},
+		{"cat trailing-slash dot-config var with slash lark-cli file", `D=~/.config/; cat "$D/lark-cli/config.json"`},
+		{"stat trailing-slash dot-config var with slash lark-cli", `D=~/.config/; stat "$D/lark-cli"`},
+		{"bracket trailing-slash dot-config var with slash lark-cli", `D=~/.config/; [ -d "$D/lark-cli" ]`},
+		{"ls HOME dot-config trailing-slash var with slash lark-cli", `D="$HOME/.config/"; ls "$D/lark-cli"`},
+		{"ls chained HOME trailing-slash vars resolving to dot-config-lark-cli", `S=$HOME/; D="${S}.config/"; ls "$D/lark-cli"`},
+		{"cat redirected from trailing-slash dot-config var", `D=~/.config/; cat < "$D/lark-cli/config.json"`},
+		{"ls exported trailing-slash dot-config var with slash lark-cli", `export D=~/.config/; ls "$D/lark-cli"`},
 	} {
 		t.Run("deny/"+tc.name, func(t *testing.T) {
-			v := classifyLarkRelaxed(tc.command, nil, t.TempDir(), nil, nil, true)
-			if v.deny == "" {
-				t.Fatalf("command %q was not denied: verdict=%+v", tc.command, v)
+			cwd := t.TempDir()
+			if v := classifyLark(tc.command, nil, cwd, nil); v.deny == "" {
+				t.Fatalf("classifyLark did not deny %q: verdict=%+v", tc.command, v)
+			}
+			if v := classifyLarkRelaxed(tc.command, nil, cwd, nil, nil, true); v.deny == "" {
+				t.Fatalf("classifyLarkRelaxed did not deny %q: verdict=%+v", tc.command, v)
 			}
 		})
 	}
