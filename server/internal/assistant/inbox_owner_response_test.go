@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -119,6 +121,15 @@ func ownerHub(t *testing.T, answer string) (*inboxHub, *inboxConnector, *ownerMo
 		t.Fatalf("tier %q", tier)
 	}
 	return h, lark, m, it, at
+}
+
+// holdHandPass keeps the AI twin's hand pass from running for the rest of the test. The twin is off in ownerHub, and
+// every collect starts a hand pass on a goroutine that would release the active handling state a case sets by hand
+// (releaseInboxAgents), so the settle pass would then judge the evidence the case expects to be held back.
+func holdHandPass(t *testing.T, h *inboxHub) {
+	t.Helper()
+	h.inbox.handing.Lock() // waits for a pass already running
+	t.Cleanup(h.inbox.handing.Unlock)
 }
 
 // replied is the connector's report that the owner wrote the newest message: like larkx, with no last.
@@ -936,6 +947,7 @@ func TestOwnerReplyConversationHandlesDefersAndJudgesAfterConvergence(t *testing
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, lark, m, it, at := ownerHub(t, `{"state":"replied","reason":"已答复"}`)
+			holdHandPass(t, h)
 			h.inbox.mu.Lock()
 			tc.setup(it)
 			h.inbox.mu.Unlock()
@@ -1429,6 +1441,7 @@ func TestOwnerResponseNegativeGuardsWithReplyDraft(t *testing.T) {
 	} {
 		t.Run("active conversationHandles "+tc.name+" blocks reaction judgment", func(t *testing.T) {
 			h, lark, m, it, at := ownerHub(t, `{"state":"replied","reason":"已确认"}`)
+			holdHandPass(t, h)
 			h.inbox.mu.Lock()
 			tc.setup(it)
 			h.inbox.mu.Unlock()

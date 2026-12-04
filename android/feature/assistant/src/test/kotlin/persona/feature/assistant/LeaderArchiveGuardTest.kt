@@ -282,6 +282,7 @@ class LeaderArchiveGuardTest {
         rule.onNode(hasText("归档这个常驻对话？") and hasAnyAncestor(isDialog())).assertExists()
         rule.onNode(hasText("增长方向", substring = true) and hasAnyAncestor(isDialog())).assertExists()
         rule.onNode(hasText("常驻方向身份", substring = true) and hasAnyAncestor(isDialog())).assertExists()
+        rule.onNode(hasText("还在办的任务交还主对话督办，不会关闭或删除", substring = true) and hasAnyAncestor(isDialog())).assertExists()
         rule.onNode(hasText("取消归档", substring = true) and hasAnyAncestor(isDialog())).assertExists()
         assertEquals(emptyList<SessionKey>(), archived)
 
@@ -425,6 +426,7 @@ class LeaderArchiveGuardTest {
         rule.onAllNodesWithContentDescription("对话操作")[0].performClick()
         rule.onNodeWithText("归档").performClick()
         rule.onNode(hasText("归档这个常驻对话？") and hasAnyAncestor(isDialog())).assertExists()
+        rule.onNode(hasText("还在办的任务交还主对话督办，不会关闭或删除", substring = true) and hasAnyAncestor(isDialog())).assertExists()
         rule.onNode(hasText("取消") and hasAnyAncestor(isDialog())).performClick()
         rule.waitForIdle()
         assertEquals(emptyList<SessionKey>(), hub.archived)

@@ -541,6 +541,24 @@ func (s *Service) loadTodosLocked(ctx context.Context) error {
 	return nil
 }
 
+// openTodoProjects are the project slugs the unfinished todos are filed under, read first when nothing read them
+// yet; an error says why they can't be read. The knowledge base asks for them through its Host
+// (knowledge_wire.go) to keep a project alive while a to-do is still in it.
+func (s *Service) openTodoProjects(ctx context.Context) ([]string, error) {
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return nil, err
+	}
+	var filed []string
+	s.todos.mu.RLock()
+	defer s.todos.mu.RUnlock()
+	for _, t := range s.todos.todos {
+		if t.DoneAt == nil && t.Project != "" {
+			filed = append(filed, t.Project)
+		}
+	}
+	return filed, nil
+}
+
 // todosLoaded: the todos were read (the session-list work waits for that rather than reading them on every list).
 func (s *Service) todosLoaded() bool {
 	s.todos.mu.RLock()
@@ -1265,97 +1283,110 @@ func (s *Service) todoRoutes() {
 			}
 		}
 		filtered := filterConvID != "" || filterWaitingKind != ""
-		revision := s.trevision.listRevision()
-		ctx := r.Context()
-		isExtension := r.Header.Get(RoleHeader) == roleExtension
-		snapshot, err := s.readTodoList(ctx, true)
-		if err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
-			return
+		key := todoListQuery{closedLimit: closedLimit, limit: limit, paged: paged, listFields: listFields, conversation: filterConvID, waitingKind: filterWaitingKind}
+		if after != nil {
+			key.after = *after
 		}
-		list, p, cfg := snapshot.rows, snapshot.projection, snapshot.settings
-		var counts assistantwire.TodoCounts
-		if !paged {
-			counts = p.counts()
-		}
-		partial := false
-		if isExtension {
-			if list, partial, err = s.extensionRows(ctx, list, p); err != nil {
+		s.serveCachedTodoList(w, r, key, func(w http.ResponseWriter, ctx context.Context) {
+			revision := s.trevision.listRevision()
+			isExtension := r.Header.Get(RoleHeader) == roleExtension
+			snapshot, err := s.readTodoList(ctx, true)
+			if err != nil {
 				apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
 				return
 			}
-		}
-		var sharedBlockers []assistantwire.TodoSharedBlocker
-		var board *assistantwire.TodoBoardProjection
-		var metadata assistantwire.TodoReadMetadata
-		var countRevision string
-		var prefs todoRevisionPrefs
-		var directions map[string]string
-		if !isExtension {
-			metadata = todoReadMetadataOf(cfg)
-			sharedBlockers = p.sharedBlockers()
-			prefs = todoRevisionPrefsOf(cfg)
-			if prefs.V2 || !paged {
-				directions = s.todoDirectionLabels(ctx, cfg)
+			list, p, cfg := snapshot.rows, snapshot.projection, snapshot.settings
+			var counts assistantwire.TodoCounts
+			if !paged {
+				counts = p.counts()
 			}
-			if prefs.V2 {
-				populateTodoParentTitles(list)
-				s.populateTodoEffectiveDirections(list, directions)
-				if !paged {
-					// The board is the same complete projection as Counts. The closed_limit option bounds the rows a list
-					// client has to parse; it does not silently create a second, smaller set of board totals.
-					board = s.todoBoardOf(ctx, list, p, directions, todoBoardOptions{foldChildren: prefs.FoldChildren, listCounts: &counts})
-					if revision.rows == s.trevision.writes.Load() {
-						countRevision = s.todoCountRevision(revision.rows, cfg, board.Counts)
+			partial := false
+			if isExtension {
+				if list, partial, err = s.extensionRows(ctx, list, p); err != nil {
+					apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+					return
+				}
+			}
+			var sharedBlockers []assistantwire.TodoSharedBlocker
+			var board *assistantwire.TodoBoardProjection
+			var metadata assistantwire.TodoReadMetadata
+			var countRevision string
+			var prefs todoRevisionPrefs
+			var directions map[string]string
+			if !isExtension {
+				metadata = todoReadMetadataOf(cfg)
+				sharedBlockers = p.sharedBlockers()
+				prefs = todoRevisionPrefsOf(cfg)
+				if prefs.V2 || !paged {
+					directions = s.todoDirectionLabels(ctx, cfg)
+					observeTodoListInput(ctx, directions, func(ctx context.Context) map[string]string { return s.todoDirectionLabels(ctx, cfg) })
+				}
+				if prefs.V2 {
+					populateTodoParentTitles(list)
+					s.observeTodoDirectionAliases(ctx, list)
+					s.populateTodoEffectiveDirections(list, directions)
+					if !paged {
+						// The board is the same complete projection as Counts. The closed_limit option bounds the rows a list
+						// client has to parse; it does not silently create a second, smaller set of board totals.
+						board = s.todoBoardOf(ctx, list, p, directions, todoBoardOptions{foldChildren: prefs.FoldChildren, listCounts: &counts})
+						if revision.rows == s.trevision.writes.Load() {
+							countRevision = s.todoCountRevision(revision.rows, cfg, board.Counts)
+						}
 					}
 				}
 			}
-		}
-		if filtered {
-			matched := make([]listedTodo, 0, len(list))
-			for _, row := range list {
-				if filterConvID != "" && row.ConversationID != filterConvID {
-					continue
+			if filtered {
+				matched := make([]listedTodo, 0, len(list))
+				for _, row := range list {
+					if filterConvID != "" && row.ConversationID != filterConvID {
+						continue
+					}
+					if filterWaitingKind != "" && row.WaitingKind != filterWaitingKind {
+						continue
+					}
+					matched = append(matched, row)
 				}
-				if filterWaitingKind != "" && row.WaitingKind != filterWaitingKind {
-					continue
+				list = matched
+			}
+			var closedNext string
+			var closedHasMore bool
+			if boundedClosed {
+				list, closedNext, closedHasMore = boundedTodoList(list, closedLimit)
+			}
+			categoriesRead := !fullRole(r) || s.decorateTodoCategories(ctx, list)
+			if !categoriesRead {
+				rejectTodoListCache(ctx)
+			}
+			if paged {
+				writeTodoPage(w, list, p, sharedBlockers, limit, after, listFields)
+				return
+			}
+			if !isExtension && !filtered && categoriesRead {
+				s.tagTodoRevision(w, revision, p, prefs, directions)
+				if w.Header().Get(assistantwire.TodoRevisionHeader) == "" {
+					rejectTodoListCache(ctx)
 				}
-				matched = append(matched, row)
 			}
-			list = matched
-		}
-		var closedNext string
-		var closedHasMore bool
-		if boundedClosed {
-			list, closedNext, closedHasMore = boundedTodoList(list, closedLimit)
-		}
-		categoriesRead := !fullRole(r) || s.decorateTodoCategories(ctx, list)
-		if paged {
-			writeTodoPage(w, list, p, sharedBlockers, limit, after, listFields)
-			return
-		}
-		if !isExtension && !filtered && categoriesRead {
-			s.tagTodoRevision(w, revision, p, prefs, directions)
-		}
-		response := todosList{
-			TodoReadMetadata: metadata,
-			TodoBoardRead: assistantwire.TodoBoardRead{
-				CountRevision: countRevision, SharedBlockers: sharedBlockers, Board: board,
-			},
-			TodoClosedWindow: assistantwire.TodoClosedWindow{ClosedNextCursor: closedNext, ClosedHasMore: closedHasMore},
-			Todos:            list,
-			Counts:           counts,
-			Partial:          partial,
-		}
-		if listFields {
-			rows := make([]todoListRow, len(list))
-			for i := range list {
-				rows[i] = list[i].listRow()
+			response := todosList{
+				TodoReadMetadata: metadata,
+				TodoBoardRead: assistantwire.TodoBoardRead{
+					CountRevision: countRevision, SharedBlockers: sharedBlockers, Board: board,
+				},
+				TodoClosedWindow: assistantwire.TodoClosedWindow{ClosedNextCursor: closedNext, ClosedHasMore: closedHasMore},
+				Todos:            list,
+				Counts:           counts,
+				Partial:          partial,
 			}
-			apierr.WriteJSON(w, projectedTodosList{todosList: response, Todos: rows})
-			return
-		}
-		apierr.WriteJSON(w, response)
+			if listFields {
+				rows := make([]todoListRow, len(list))
+				for i := range list {
+					rows[i] = list[i].listRow()
+				}
+				apierr.WriteJSON(w, projectedTodosList{todosList: response, Todos: rows})
+				return
+			}
+			apierr.WriteJSON(w, response)
+		})
 	})
 	s.handle("GET /api/v1/todos/revision", s.todoRevisionRead)
 
@@ -1598,6 +1629,12 @@ func (s *Service) todoRoutes() {
 			}
 			observation = s.observeTodoWrite(ctx, id, newParent, e.Done != nil)
 		}
+		if e.Done != nil && *e.Done && cur.DoneAt == nil && !cur.isConcern() && fullRole(r) && !ext {
+			if err := s.withdrawOutsideForOwnerBacking(ctx, id); err != nil {
+				apierr.WriteCode(w, http.StatusServiceUnavailable, "store_unavailable", err)
+				return
+			}
+		}
 		resTodo, err := s.editTodo(ctx, id, e)
 		if err != nil {
 			if errors.Is(err, db.ErrTodoNotFound) {
@@ -1673,6 +1710,10 @@ func (s *Service) todoRoutes() {
 		var observation *todoWriteObservation
 		if !taskItemRequest(r) {
 			observation = s.observeTodoWrite(ctx, id, "", true)
+		}
+		if err := s.withdrawOutsideForOwnerBacking(ctx, id); err != nil {
+			apierr.WriteCode(w, http.StatusServiceUnavailable, "store_unavailable", err)
+			return
 		}
 		if err := s.deleteTodo(ctx, id); err != nil {
 			if errors.Is(err, db.ErrTodoNotFound) {

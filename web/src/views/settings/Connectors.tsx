@@ -49,8 +49,8 @@ export function Connectors({ open, onOpen, onChannel, headerBack, openBeside, ma
       {id === "mail" && <Mail key={open} manager={owner} />}
       {id === "lark" && <Feishu key={open} manager={owner} />}
       {open === SENT_SUB && <>
-        <h2 className="mb-2 px-1 text-[15px] font-semibold text-ink">{t("settings-sent.entry_label")}</h2>
-        <SentSettings />
+        <h2 id="sent" className="mb-2 px-1 text-[15px] font-semibold text-ink">{t("settings-sent.entry_label")}</h2>
+        <SentSettings manager={owner} />
       </>}
     </>
   );

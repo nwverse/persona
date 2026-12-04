@@ -24,7 +24,7 @@ import { applyCompleteSessions } from "../../../lib/store";
 import { AuthGroup } from "../ExtensionAuth";
 import { FEATURES, TopicGroups } from "../FeishuBot";
 import { DataGroup, FeedsGroup, IMessageGroups } from "../HubConnector";
-import { IntegrationDetail } from "../IntegrationDetail";
+import { IntegrationDetail } from "../../../test/legacy-integration-detail";
 import { LarkSyncSection } from "../LarkSyncSection";
 import { FEISHU_CORE_FEATURE_KEYS } from "./FeishuBotSection";
 import { partitionExtensionFields, partitionExtensionSecrets } from "./model";
