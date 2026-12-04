@@ -40,7 +40,7 @@ import { currentRoster, managerOf, onRoster, watchRoster } from "./lib/managers"
 import { onManagerChoice, shownManager, useChosenManager } from "./lib/manager-choice";
 import { startOutboxRechecks } from "./lib/outbox";
 import { formatDate, t } from "./i18n";
-import { Button, Collapse, cx, EASE, IconButton, Loading, Spinner, Toasts } from "./ui/atoms";
+import { Button, Collapse, cx, EASE, IconButton, Loading, PageLoading, Spinner, Toasts } from "./ui/atoms";
 import { focusables, trapTabIn } from "./ui/overlay";
 import { Empty } from "./ui/Empty";
 import { AgentsPage } from "./views/AgentsPage";
@@ -84,8 +84,8 @@ import { connectModuleHub, moduleExtensionAt, moduleTitle, useModuleStates } fro
 import { ModuleExtensionPage, ModulePage } from "./core/ModulePage";
 
 connectModuleHub(getState, subscribe, {
-  read: () => {
-    const manager = managerOf(currentRoster(), shownManager());
+  read: (id = shownManager()) => {
+    const manager = managerOf(currentRoster(), id);
     return manager?.online ? manager.module_features : undefined;
   },
   subscribe: (listener) => {
@@ -285,15 +285,6 @@ export function App() {
       )}
       <Toasts lift={PhoneToasts} />
     </>
-  );
-}
-
-// A page whose chunk is still on its way: shown only if that takes a moment, so a quick load does not flash it.
-function PageLoading() {
-  return (
-    <div className="flex h-full items-center justify-center" style={{ animation: "fade-in 150ms ease-out 250ms both" }}>
-      <Loading />
-    </div>
   );
 }
 

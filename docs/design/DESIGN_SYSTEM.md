@@ -789,8 +789,9 @@ on-demand model panel, not the everyday Assistant home (#6887).
   `--ink-2` lines; under the text from its start, above it when the chat has no room below; 250 ms into a hover, held
   on the card, gone 220 ms after the pointer leaves, pinned by a click, Esc or a press elsewhere closes it, the bar
   stays while it is open), or without a cost "23.4k tokens" with their lines in the dark tooltip (`--tooltip-bg`,
-  13 px, at most 420 px, 500 ms into a hover, never pinned by a pointer). A Persona conversation shows only "≈ $0.12"
-  and one plain line, and nothing without a cost (super rules 0 and 4). On touch screens the text ends the copy + ⋯
+  13 px, at most 420 px, 500 ms into a hover, never pinned by a pointer). A Persona conversation's bar says "≈ $0.12"
+  and nothing without a cost; its card is the Agent's, the value marked "Estimated at list prices" (#22903, the
+  owner, 2026-12-05: one card in both chats; the token detail is in the card, opened only on demand, super rule 4). On touch screens the text ends the copy + ⋯
   row: a tap holds the card or the tooltip, and a second tap on the text or a press elsewhere closes it.
   Translate (#8650) loads a hub-paged reply's full text before requesting its translation: the original and its
   full-text loading/retry control stay visible until the complete translation succeeds. Show original restores
@@ -2024,6 +2025,7 @@ machine path.
 | --- | --- |
 | Page load | `Loadable` and `LoadableContent` (`apple/Persona/DesignSystem/Components.swift:739-770`); only about 9 call sites |
 | Page load (Android) | `JLoadable` and `jLoadableContent` (`Lists.kt`), the same three cases as `Loadable` plus the two a phone needs: a spinner (`JLoading`, with optional text) before the first answer; the content, kept while it reloads (`refreshing` feeds `JListPage`'s pull indicator) and with a failed reload said as one `JNotice` line above it with an inline Retry; and, with nothing to show, a `JNotice` carrying the reason (and an optional title) with Retry under it. A failed read over an empty value is a failure, never the page's empty state (`empty` slot, `JEmptyState`), so an offline cache is not shown as a successful empty answer. A retry goes back to the spinner. Retry is the shared `designsystem_retry`; the reason text comes from the page. First page on it: Settings › Hub version |
+| Page load (web) | `PageLoading` (`web/src/ui/atoms.tsx`): the shared `Loading` (pixel grid and shimmering "Loading") in the middle of the room the page or pane fills, after 250 ms so a quick load does not flash it; lazy pages and the knowledge map's three views draw it, never against an edge (#22945) |
 | Row or button busy | `RowProgress`, `trailingProgress`, small `ProgressView` |
 | Load failure on a settings page | `LoadProblem` (`apple/Persona/DesignSystem/SettingsForm.swift:73`), no Retry |
 | Saved desktop hub cannot be reached at launch | The existing OS-default local setup window keeps the saved address and per-hub session, explains the failure in plain language, and offers **Retry** plus **Local settings**; the failed first-run form is not shown as if the profile were new (`docs/desktop/desktop.md`, "Two independent installations") |
