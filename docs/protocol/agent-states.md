@@ -17,6 +17,13 @@ whether there's a pending interaction, and whether the user has looked at it in 
 | `interrupted` Interrupted by restart | Was running before a restart, and the restart took herdr's panes with it (#1917) | — | The record has a pane, the start time is earlier than this node's start, and there's no live agent now | Light gray, with "Continue" |
 | `unknown` Unknown | The host recognized the agent but can't tell its state | `unknown` | — | Gray |
 
+A session or summary row may also carry `unseen_result: true` while a card is pending.
+The manager sets it when this session's host finished a reply the owner has not opened,
+using the same two-second allowance as Unread. A running or blocked turn never sets it.
+For the main conversation, its revision must also have a known visible reply.
+Reading the reply clears the cue. The card keeps its own count, rank and answer action.
+Clients treat an absent field as false.
+
 A dispatched session with an unknown host status reads as `state unknown` in `dispatch_read`. Its last reply may be partial. A session marked `offline` on a connected computer is interrupted. When the computer itself is offline, the manager reports `computer offline` and leaves the transcript unread. A stopped session with `turn_error_code: "upstream_unavailable"` (#13372) keeps its wire `state` (`unread` or `idle`) and client badge counts unchanged, while server-side `agents_list` and the Assistant live snapshot group it under `Needs you` so stalled external `/loop` and coding Agent sessions remain visible.
 
 The Web, iOS / Mac and Android Agents lists use `Session.view.rank` ("Five phases" below; iOS / Mac through `AgentListOrder.rank`, P5b; Android's By Status, Needs you filter, tab badge and switcher badges read `view` through `core:contracts` `agentView`, P5c). Before them every client sorted Needs you → Unread → Awaiting reply → Working → Just finished → Seen → Unknown → Not running.

@@ -107,8 +107,10 @@ func inferredCardLegacyUpgrade(t *testing.T, by string) {
 	}
 	// A startup interaction inventory can restore the old card before work loads.
 	s.restoreInteractionSnapshots(t.Context(), st, []proto.Interaction{ix}, false)
-	if !s.sessionBusy(t.Context(), "server", sid) {
-		t.Fatal("legacy-card reproduction did not block the old session")
+	// It leaves the old session needs_you. A manager's card on a stopped conversation no longer makes it busy
+	// (#22136); the load below still retires the card.
+	if row := listed(t, s, "server", sid); row.State != proto.StateNeedsYou || row.PendingInteractions != 1 {
+		t.Fatalf("legacy-card reproduction did not restore the old card: %+v", row)
 	}
 	if !s.loadWork(t.Context()) {
 		t.Fatal("upgrade work load failed")
