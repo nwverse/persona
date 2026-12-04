@@ -235,6 +235,64 @@ func TestSessionsPatchThatDoesNotApplyAsksForTheList(t *testing.T) {
 	notes.resyncs(t, asks)
 }
 
+// A full event queue that evicts a node's list must not leave the patch after it to be read against the list before
+// it, which would build a list the node never had: the manager forgets its copy, the patch goes nowhere, and the node
+// is asked for its whole list. Whether the patch was queued behind the evicted list or arrives after it.
+func TestSessionsPatchAfterAnEvictedListAsksForTheList(t *testing.T) {
+	row := func(id, title string) string { return fmt.Sprintf(`{"session_id":%q,"title":%q}`, id, title) }
+	list := func(rows ...string) json.RawMessage {
+		return json.RawMessage(`{"sessions":[` + strings.Join(rows, ",") + `]}`)
+	}
+	lists := func(sent []forwarded) (n int) {
+		for _, f := range sent {
+			if f.event == "sessions.changed" {
+				n++
+			}
+		}
+		return n
+	}
+	for _, queued := range []bool{true, false} {
+		t.Run(fmt.Sprintf("queued=%v", queued), func(t *testing.T) {
+			m, sent, notes := patchedMachine(t)
+			m.onEvent("sessions.changed", list(row("a", "1"), row("b", "1")))
+			q := newMachineEventQueue(m, m.handleQueuedPeerEvent)
+			patch := json.RawMessage(`{"base":0,"rows":{"a":` + row("a", "3") + `}}`) // the list after the evicted one
+			q.maxDepth = 2
+			q.enqueue(nil, "sessions.changed", list(row("a", "2"), row("b", "2")))
+			if queued {
+				q.maxDepth = 3
+				q.enqueue(nil, nodeproto.EventSessionsPatch, patch)
+			}
+			q.enqueue(nil, "test.filler", json.RawMessage(`{}`))
+			if queued {
+				q.enqueue(nil, "test.filler", json.RawMessage(`{}`)) // evicts the list, the oldest event
+			} else {
+				q.enqueue(nil, nodeproto.EventSessionsPatch, patch) // evicts the list and arrives after it
+			}
+			if n := q.dropped.Load(); n != 1 {
+				t.Fatalf("%d events evicted, want 1", n)
+			}
+			for {
+				q.mu.Lock()
+				ev, ok := q.popLocked()
+				q.mu.Unlock()
+				if !ok {
+					break
+				}
+				q.dispatch(ev)
+			}
+			if n := lists(*sent); n != 1 {
+				t.Fatalf("%d lists reached the hub, want only the first: the patch was read against it", n)
+			}
+			notes.resyncs(t, 1)
+			m.onEvent("sessions.changed", list(row("a", "3"), row("b", "2"))) // the node's answer: its whole list
+			if n := lists(*sent); n != 2 {
+				t.Fatalf("%d lists reached the hub, want 2", n)
+			}
+		})
+	}
+}
+
 // The devices manager says it takes patches in its node.info.
 func TestManagerAnnouncesSessionListPatch(t *testing.T) {
 	d := newTestDevices(t)
