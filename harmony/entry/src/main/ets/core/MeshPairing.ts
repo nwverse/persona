@@ -197,15 +197,13 @@ export function normalizePairingBaseUrl(raw: string): string {
 
 /**
  * Parse, validate (HTTPS-only), deduplicate, and bound repeatable `via` candidate URLs.
- * Rejects invalid entries or >8 entries with `Error('invalid_pairing')` without leaking secrets.
+ * Deduplicates before checking `MAX_VIA_CANDIDATES` (8) so repeated or active `via` entries never overflow;
+ * rejects invalid entries or >8 unique entries with `Error('invalid_pairing')` without leaking secrets.
  */
 export function parseViaCandidates(
   rawVia: readonly string[],
   excludeUrls: readonly string[] = []
 ): string[] {
-  if (rawVia.length > MAX_VIA_CANDIDATES) {
-    throw new Error('invalid_pairing');
-  }
   const seen = new Set<string>();
   for (const excluded of excludeUrls) {
     if (typeof excluded === 'string' && excluded.trim()) {
@@ -217,6 +215,9 @@ export function parseViaCandidates(
     const normalized = normalizeViaHttpsUrl(raw);
     const key = canonicalUrlKey(normalized);
     if (seen.has(key)) continue;
+    if (result.length >= MAX_VIA_CANDIDATES) {
+      throw new Error('invalid_pairing');
+    }
     seen.add(key);
     result.push(normalized);
   }
@@ -489,6 +490,77 @@ export function verifyMemberOrPrimaryHealth(
 /** Primary `fp` TLS pin applies ONLY to primary/alt endpoints, NEVER to `via` members. */
 export function candidateTlsPin(primaryPin: string, isViaCandidate: boolean): string {
   return isViaCandidate ? '' : (primaryPin || '');
+}
+
+/** Whether a candidate URL targets a private/LAN/loopback/link-local host rather than a public address. */
+export function isPrivateOrLanHost(rawUrl: string): boolean {
+  const parts = parseCandidateUrlParts(rawUrl, false);
+  if (!parts) return false;
+  let host = parts.host.toLowerCase();
+  if (host.startsWith('[') && host.endsWith(']')) {
+    host = host.slice(1, -1);
+    const zoneIdx = host.indexOf('%');
+    if (zoneIdx >= 0) host = host.slice(0, zoneIdx);
+    if (host === '::1') return true;
+    if (host.startsWith('fe80:') || host.startsWith('fc') || host.startsWith('fd')) return true;
+    if (host.startsWith('::ffff:')) {
+      const mapped = host.slice(7);
+      if (/^\d+\.\d+\.\d+\.\d+$/.test(mapped)) host = mapped;
+      else return false;
+    } else {
+      return false;
+    }
+  }
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') ||
+    host.endsWith('.lan') || host.endsWith('.home.arpa') || host.endsWith('.internal')) {
+    return true;
+  }
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!ipv4) return false;
+  const a = Number(ipv4[1]);
+  const b = Number(ipv4[2]);
+  if (a === 10 || a === 127 || a === 0) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  return false;
+}
+
+export interface HelloHubIdentity {
+  readonly valid: boolean;
+  readonly hubId: string;
+  readonly hubName: string;
+}
+
+/** Validate an authenticated WebSocket `hello` payload against `expectedHubId` and capture `hub_name`. */
+export function resolveHelloHubIdentity(
+  payload: string | Record<string, Object> | null | undefined,
+  expectedHubId: string
+): HelloHubIdentity {
+  let obj: Record<string, Object> | null = null;
+  if (typeof payload === 'string') {
+    try {
+      const parsed = JSON.parse(payload) as Object;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        obj = parsed as Record<string, Object>;
+      }
+    } catch (_) {
+      return { valid: false, hubId: '', hubName: '' };
+    }
+  } else if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+    obj = payload;
+  }
+  if (!obj || obj['type'] !== 'hello') {
+    return { valid: false, hubId: '', hubName: '' };
+  }
+  const gotHubId = cleanString(obj['hub_id']);
+  const gotHubName = cleanString(obj['hub_name']);
+  const want = (expectedHubId || '').trim();
+  if (!gotHubId || (want && gotHubId !== want)) {
+    return { valid: false, hubId: gotHubId, hubName: gotHubName };
+  }
+  return { valid: true, hubId: gotHubId, hubName: gotHubName };
 }
 
 /** Build ordered candidate list: primary `url` (rank 0,0), `alt` (rank 0,1+), then `via` members (rank 1,0+ with empty pin). */

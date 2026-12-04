@@ -7,11 +7,14 @@ import {
   PAIRING_ALLOWED_KEYS,
   buildMeshRouteCandidates,
   candidateTlsPin,
+  canonicalUrlKey,
+  isPrivateOrLanHost,
   parseViaCandidates,
   rankReachableCandidate,
+  resolveHelloHubIdentity,
   verifyMemberOrPrimaryHealth
 } from '../core/MeshPairing';
-import type { MeshRouteCandidate, RankReachableResult } from '../core/MeshPairing';
+import type { MeshRouteCandidate, RankReachableResult, RankedProbeAttempt } from '../core/MeshPairing';
 import { isPairingScheme } from '../core/WireCompatibility';
 import { url } from '@kit.ArkTS';
 import { EndpointConfig, HubTransport, hubCredentialOrigin, normalizeBaseUrl } from './HubTransport';
@@ -165,16 +168,24 @@ export class Pairing {
     } finally { if (timer !== -1) clearTimeout(timer); anonymous.close(); }
   }
 
-  private static selectProbeFailure<T>(result: RankReachableResult<T>): Error {
+  private static selectProbeFailure<T>(result: RankReachableResult<T>, runtimeReconnect: boolean = false): Error {
     let accessFailure: Error | undefined;
     let mismatchFailure: Error | undefined;
     let lastFailure: Error | undefined;
+    const allPrivate = result.attempts.length > 0 &&
+      result.attempts.every((a: RankedProbeAttempt<T>) => isPrivateOrLanHost(a.candidate.url));
     for (const attempt of result.attempts) {
       if (attempt.ok || !attempt.error) continue;
+      const msg = attempt.error.message;
+      const isMismatch = msg === 'hub_identity_mismatch' || msg === 'hub_pin_mismatch' || msg === 'tls_pin_mismatch';
+      if (runtimeReconnect && isMismatch && !allPrivate && isPrivateOrLanHost(attempt.candidate.url)) {
+        // A stale LAN IP answered as an unrelated local Hub on another network; treat as unreachable while public/via routes exist.
+        continue;
+      }
       lastFailure = attempt.error;
-      if (attempt.error.message === 'cloudflare_access_required' || attempt.error.message === 'cloudflare_access_rejected') {
+      if (msg === 'cloudflare_access_required' || msg === 'cloudflare_access_rejected') {
         accessFailure = attempt.error;
-      } else if (attempt.error.message === 'hub_identity_mismatch') {
+      } else if (isMismatch) {
         mismatchFailure = attempt.error;
       }
     }
@@ -210,8 +221,8 @@ export class Pairing {
     requireCheck: boolean = false,
     graceMs: number = CENTER_GRACE_MS
   ): Promise<ReachableRoute> {
-    if (!via.length) {
-      const url = await Pairing.reachable(primary, alternatives, hubId, pin, admit, access, requireCheck);
+    if (!via.length && !requireCheck) {
+      const url = await Pairing.reachable(primary, alternatives, hubId, pin, admit, access, false);
       return { url: url, isVia: false, pin: pin };
     }
     if (!admit()) throw new Error('request_updated');
@@ -239,7 +250,7 @@ export class Pairing {
         pin: result.winner.pin
       };
     }
-    throw Pairing.selectProbeFailure(result);
+    throw Pairing.selectProbeFailure(result, true);
   }
 
   private routeCurrent(): boolean {
@@ -317,12 +328,12 @@ export class Pairing {
     pin: string,
     proxy?: TransportProxy,
     access?: HubAccess
-  ): Promise<void> {
+  ): Promise<string> {
     const wsTransport = new HubTransport(new EndpointConfig(baseUrl, expectedHubId, deviceToken, pin, '', [], proxy, access));
-    return new Promise<void>((resolve, reject) => {
+    return new Promise<string>((resolve, reject) => {
       let settled = false;
       let timer: number = -1;
-      const finish = (err?: Error): void => {
+      const finish = (err?: Error, hubName: string = ''): void => {
         if (settled) return;
         settled = true;
         if (timer !== -1) {
@@ -331,7 +342,7 @@ export class Pairing {
         }
         try { wsTransport.close(); } catch (_) {}
         if (err) reject(err);
-        else resolve();
+        else resolve(hubName);
       };
       timer = setTimeout((): void => {
         finish(new Error('hub_unavailable'));
@@ -340,14 +351,14 @@ export class Pairing {
         (payload: string): void => {
           if (settled) return;
           try {
-            const event = JSON.parse(payload) as Record<string, Object>;
-            if (event['type'] !== 'hello') return;
-            const gotHubId = safeString(event, 'hub_id').trim();
-            if (!gotHubId || gotHubId !== expectedHubId) {
+            const parsed = JSON.parse(payload) as Record<string, Object>;
+            if (parsed['type'] !== 'hello') return;
+            const identity = resolveHelloHubIdentity(parsed, expectedHubId);
+            if (!identity.valid) {
               finish(new Error('hub_identity_mismatch'));
               return;
             }
-            finish();
+            finish(undefined, identity.hubName);
           } catch (_) {
             finish(new Error('hub_identity_mismatch'));
           }
@@ -409,15 +420,16 @@ export class Pairing {
       }
 
       // Confirm the authenticated WebSocket hello.hub_id matches the primary hub before returning credentials to save.
-      await Pairing.verifyAuthenticatedHello(target.baseUrl, target.hubId, deviceToken, target.pin, this.proxy, this.access);
+      const helloHubName = await Pairing.verifyAuthenticatedHello(target.baseUrl, target.hubId, deviceToken, target.pin, this.proxy, this.access);
       if (!admit() || !this.routeCurrent()) throw new Error('request_updated');
 
       const savedBaseUrl = this.selectedIsVia ? this.baseUrl : target.baseUrl;
       const savedAlternates = this.addresses.filter((address: string) => address !== savedBaseUrl && address.startsWith('https://'));
-      const savedVias = parseViaCandidates(
-        this.selectedIsVia ? this.viaUrls.concat([target.baseUrl]) : this.viaUrls,
-        [savedBaseUrl].concat(savedAlternates)
-      );
+      const rawSavedVias = this.viaUrls.slice();
+      if (this.selectedIsVia && !rawSavedVias.some((u: string) => canonicalUrlKey(u) === canonicalUrlKey(target.baseUrl))) {
+        rawSavedVias.push(target.baseUrl);
+      }
+      const savedVias = parseViaCandidates(rawSavedVias, [savedBaseUrl].concat(savedAlternates));
       return new EndpointConfig(
         savedBaseUrl,
         target.hubId,
@@ -429,7 +441,8 @@ export class Pairing {
         this.access,
         savedVias,
         target.baseUrl,
-        this.selectedIsVia
+        this.selectedIsVia,
+        helloHubName || target.name
       );
     } catch (error) { this.route?.close(); throw error as Error; }
     finally { this.redeeming = false; }

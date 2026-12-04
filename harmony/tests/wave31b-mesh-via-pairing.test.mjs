@@ -15,6 +15,7 @@ import {
   candidateTlsPin,
   canonicalUrlKey,
   compareMeshCandidateRank,
+  isPrivateOrLanHost,
   normalizeViaHttpsUrl,
   parseHealthPayload,
   parsePairCodeViaPayload,
@@ -22,6 +23,7 @@ import {
   parseViaCandidates,
   preferredMeshCandidates,
   rankReachableCandidate,
+  resolveHelloHubIdentity,
   verifyMemberOrPrimaryHealth
 } from '../entry/src/main/ets/core/MeshPairing.ts';
 
@@ -133,7 +135,7 @@ registerHooks({
             }
           }
           export class EndpointConfig {
-            constructor(baseUrl, hubId, token, pin, managerId = '', alternateUrls = [], proxy, access, viaUrls = [], activeUrl = '', activeIsVia = false) {
+            constructor(baseUrl, hubId, token, pin, managerId = '', alternateUrls = [], proxy, access, viaUrls = [], activeUrl = '', activeIsVia = false, hubName = '') {
               this.baseUrl = normalizeBaseUrl(baseUrl);
               this.hubId = hubId;
               this.token = token;
@@ -155,6 +157,7 @@ registerHooks({
               this.viaUrls = cleanVia;
               this.activeUrl = activeUrl ? normalizeBaseUrl(activeUrl) : this.baseUrl;
               this.activeIsVia = activeIsVia;
+              this.hubName = (hubName || '').trim();
             }
           }
           export class HubTransport {
@@ -732,6 +735,7 @@ test('9. Pairing.inspect prefers primary over faster via within grace, testHubAd
     return { ok: true, hub_id: 'member-1', center: { hub_id: HUB_ID } };
   });
   const m = createClient();
+  await m.initialize({});
   m.foreground = true;
   m.profile = new HubProfile(HUB_ID, 'Studio Primary', PRIMARY_HTTPS);
   m.profile.hubId = HUB_ID;
@@ -760,4 +764,185 @@ test('9. Pairing.inspect prefers primary over faster via within grace, testHubAd
   assert.match(sheetSrc, /mesh_via_badge_member/);
   assert.match(sheetSrc, /mesh_via_qr_included/);
   assert.match(sheetSrc, /mesh_via_route_note/);
+});
+
+test('10. Regression #1: 8-via link pairing through one of the 8 members succeeds without invalid_pairing in redeem() and captures hello.hub_name (P1)', async () => {
+  resetMockNet();
+  globalThis.__w31bDisk = new Map();
+  globalThis.__w31bVault = new Map();
+
+  const eightVias = Array.from({ length: MAX_VIA_CANDIDATES }, (_, i) => `https://m${i}.example.com:18662/`);
+  const winningMember = eightVias[7];
+  mockNet.healthResponses.set(PRIMARY_HTTPS, new Error('hub_unavailable'));
+  mockNet.healthResponses.set(winningMember, (cfg) => {
+    assert.equal(cfg.pin, '');
+    return { ok: true, hub_id: 'member-8', hub_name: 'Cloud Relay 8', center: { hub_id: HUB_ID } };
+  });
+  mockNet.wsHelloHandler = () => ({
+    type: 'hello',
+    hub_id: HUB_ID,
+    hub_name: 'Actual Primary Name',
+    server_version: '1.3.0',
+    features: []
+  });
+
+  const m = createClient();
+  await m.initialize({});
+  m.foreground = true;
+  const pair = Pairing.parse(makePairLink({ via: eightVias }));
+  const target = await pair.inspect();
+  assert.equal(target.baseUrl, winningMember);
+  assert.equal(target.isVia, true);
+
+  await m.pair(pair, target);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(m.connected, true);
+  assert.equal(m.profile.name, 'Actual Primary Name', 'P1: hello.hub_name must override member hub_name on via pairing');
+  assert.equal(m.profile.viaAddresses.length, 8);
+  assert.deepEqual(m.profile.viaAddresses, eightVias);
+  assert.equal(resolveHelloHubIdentity({ type: 'hello', hub_id: HUB_ID, hub_name: 'Actual Primary Name' }, HUB_ID).hubName, 'Actual Primary Name');
+});
+
+test('11. Regression #2: recheckPreferredRoute refuses to interrupt in-flight writes (local send, navigationSaving, pending mutation, mid-probe send)', async () => {
+  resetMockNet();
+  globalThis.__w31bDisk = new Map();
+  globalThis.__w31bVault = new Map();
+  globalThis.__w31bVault.set(HUB_ID, { token: 'dev-tok', access: undefined });
+
+  const makeConnectedViaModel = () => {
+    const m = createClient();
+    m.foreground = true;
+    m.connected = true;
+    m.profile = new HubProfile(HUB_ID, 'Studio Primary', PRIMARY_HTTPS);
+    m.profile.hubId = HUB_ID;
+    m.profile.pin = PRIMARY_PIN;
+    m.profile.viaAddresses = [MEMBER1_HTTPS];
+    m.activeUrl = MEMBER1_HTTPS;
+    m.activeRouteVia = true;
+    m.profiles = [m.profile];
+    return m;
+  };
+
+  mockNet.healthResponses.set(PRIMARY_HTTPS, { ok: true, hub_id: HUB_ID, hub_name: 'Studio Primary' });
+
+  // Case A: operationState === 'pending'
+  const m1 = makeConnectedViaModel();
+  m1.operationState = 'pending';
+  assert.equal(await m1.recheckPreferredRoute(), false);
+  assert.equal(m1.activeRouteUrl(), MEMBER1_HTTPS);
+  assert.notEqual(m1.centerRecheckTimer, -1, 'Must reschedule center recheck when skipped due to in-flight send');
+  m1.stopReconnect();
+
+  // Case B: navigationSaving === true
+  const m2 = makeConnectedViaModel();
+  m2.navigationSaving = true;
+  assert.equal(await m2.recheckPreferredRoute(), false);
+  assert.notEqual(m2.centerRecheckTimer, -1);
+  m2.stopReconnect();
+
+  // Case C: unresolvedWrites has pending MutationRecord
+  const m3 = makeConnectedViaModel();
+  m3.unresolvedWrites = [{ id: 'mut-1', state: 'pending' }];
+  assert.equal(await m3.recheckPreferredRoute(), false);
+  assert.notEqual(m3.centerRecheckTimer, -1);
+  m3.stopReconnect();
+
+  // Case D: send starts while preferred health probe is in flight
+  const m4 = makeConnectedViaModel();
+  let selectCalled = 0;
+  m4.selectProfile = async () => { selectCalled++; };
+  mockNet.healthResponses.set(PRIMARY_HTTPS, async () => {
+    m4.operationState = 'pending';
+    return { ok: true, hub_id: HUB_ID, hub_name: 'Studio Primary' };
+  });
+  assert.equal(await m4.recheckPreferredRoute(), false);
+  assert.equal(selectCalled, 0, 'Must NOT call selectProfile if send started while probe was in flight');
+  assert.notEqual(m4.centerRecheckTimer, -1);
+  m4.stopReconnect();
+});
+
+test('12. Regression #3 & P3: CA-trusted hubs without fp pin work in recheckPreferredRoute (with concurrent alt probe) and testHubAddress', async () => {
+  resetMockNet();
+  globalThis.__w31bDisk = new Map();
+  globalThis.__w31bVault = new Map();
+  globalThis.__w31bVault.set(HUB_ID, { token: 'dev-tok', access: undefined });
+
+  const caPrimary = 'https://ca-primary.example.com/';
+  const caAlt = 'https://ca-alt.example.com/';
+  mockNet.healthResponses.set(caPrimary, new Error('hub_unavailable'));
+  mockNet.healthResponses.set(caAlt, (cfg) => {
+    assert.equal(cfg.pin, '');
+    return { ok: true, hub_id: HUB_ID, hub_name: 'CA Hub' };
+  });
+  mockNet.healthResponses.set(MEMBER1_HTTPS, { ok: true, hub_id: 'm1', center: { hub_id: HUB_ID } });
+
+  const m = createClient();
+  await m.initialize({});
+  m.foreground = true;
+  m.connected = true;
+  m.profile = new HubProfile(HUB_ID, 'CA Hub', caPrimary);
+  m.profile.hubId = HUB_ID;
+  m.profile.pin = ''; // CA-trusted hub with NO fp pin!
+  m.profile.addresses = [caAlt];
+  m.profile.viaAddresses = [MEMBER1_HTTPS];
+  m.activeUrl = MEMBER1_HTTPS;
+  m.activeRouteVia = true;
+  m.profiles = [m.profile];
+
+  // testHubAddress on CA-trusted direct URL without fp must NOT throw invalid_pin
+  const testRes = await m.testHubAddress(caAlt);
+  assert.equal(testRes.reachable, true);
+
+  // recheckPreferredRoute probes primary + alt concurrently and switches back to caAlt without invalid_pin
+  const switched = await m.recheckPreferredRoute();
+  assert.equal(switched, true);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(m.connected, true);
+  assert.equal(m.activeRouteUrl(), caAlt);
+  assert.equal(m.isUsingViaRoute(), false);
+  m.stopReconnect();
+});
+
+test('13. Regression P2 & P4: stale LAN IP mismatch does not freeze runtime reconnect, and HeadlessHubService falls back via member routes', async () => {
+  resetMockNet();
+  const rfc1918A = `https://${[192, 168, 1, 50].join('.')}:18662/`;
+  const rfc1918B = `https://${[10, 0, 0, 5].join('.')}:18662/`;
+  const rfc1918C = `https://${[172, 20, 1, 5].join('.')}:18662/`;
+  const cgnat = `https://${[100, 100, 1, 5].join('.')}:18662/`;
+  assert.equal(isPrivateOrLanHost(rfc1918A), true);
+  assert.equal(isPrivateOrLanHost(rfc1918B), true);
+  assert.equal(isPrivateOrLanHost(rfc1918C), true);
+  assert.equal(isPrivateOrLanHost(cgnat), true);
+  assert.equal(isPrivateOrLanHost('https://my-hub.local:18662/'), true);
+  assert.equal(isPrivateOrLanHost(MEMBER1_HTTPS), false);
+
+  // P2: On a foreign Wi-Fi, stale LAN IP answers as an unrelated Hub while public via is temporarily offline
+  const lanPrimary = rfc1918A;
+  mockNet.healthResponses.set(lanPrimary, { ok: true, hub_id: 'coffee-shop-hub', hub_name: 'Other' });
+  mockNet.healthResponses.set(MEMBER1_HTTPS, new Error('hub_unavailable'));
+
+  await assert.rejects(
+    Pairing.reachableRoute(lanPrimary, [], [MEMBER1_HTTPS], HUB_ID, PRIMARY_PIN, () => true, undefined, true, 50),
+    (err) => err.message === 'hub_unavailable'
+  );
+
+  // ClientModel.connectionFailure on private LAN mismatch keeps reconnect alive when non-private routes exist
+  const m = createClient();
+  await m.initialize({});
+  m.foreground = true;
+  m.profile = new HubProfile(HUB_ID, 'Home', lanPrimary);
+  m.profile.hubId = HUB_ID;
+  m.profile.pin = PRIMARY_PIN;
+  m.profile.viaAddresses = [MEMBER1_HTTPS];
+  m.activeUrl = lanPrimary;
+  m.connectionFailure(new Error('hub_identity_mismatch'));
+  assert.equal(m.error, 'offline');
+  assert.equal(m.reconnectPaused, false);
+  assert.notEqual(m.reconnectTimer, -1);
+  m.stopReconnect();
+
+  // P4: HeadlessHubService.openConnection resolves reachable via route with pin === ''
+  const headlessSrc = readFileSync(resolve(testDir, '../entry/src/main/ets/xiaoyi/HeadlessHubService.ets'), 'utf8');
+  assert.match(headlessSrc, /Pairing\.reachableRoute/);
+  assert.match(headlessSrc, /profile\.viaAddresses/);
 });

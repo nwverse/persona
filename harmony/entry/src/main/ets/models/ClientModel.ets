@@ -82,7 +82,7 @@ import { TranscriptModel } from './TranscriptModel';
 import type { TranscriptLoadState } from './TranscriptModel';
 import type { ItemsErrorKind } from '../core/ItemsLoadRecovery';
 import { Pairing, PairingTarget } from '../platform/Pairing';
-import { CENTER_RECHECK_MS, canonicalUrlKey } from '../core/MeshPairing';
+import { CENTER_GRACE_MS, CENTER_RECHECK_MS, canonicalUrlKey, isPrivateOrLanHost } from '../core/MeshPairing';
 import { ConversationPlanReplay } from '../core/ConversationPlan';
 import type { ConversationPlan } from '../core/ConversationPlan';
 import { isAgentInput, recordedDuration } from '../core/AgentEvents';
@@ -1318,10 +1318,19 @@ export class ClientModel {
       }
     }, CENTER_RECHECK_MS);
   }
+  private hasInFlightRouteWrites(): boolean {
+    return this.hasLocalSendInFlight() ||
+      this.navigationSaving ||
+      this.unresolvedWrites.some((record: MutationRecord) => record.state === 'pending');
+  }
   async recheckPreferredRoute(): Promise<boolean> {
     if (!this.foreground || this.demo || this.retired || !this.connected || !this.activeRouteVia || this.centerRechecking || !this.profile.id) return false;
     if (this.ssh.configuration?.enabled && this.ssh.configuration?.routePolicy === 'always') return false;
     if (this.cleanupProfiles.has(this.profile.id) || this.pairingProfiles.size > 0) return false;
+    if (this.hasInFlightRouteWrites()) {
+      this.scheduleCenterRecheck();
+      return false;
+    }
     const generation = this.generation, scope = this.scope(), targetProfile = this.profile;
     const current = (): boolean => this.owns(generation, scope) && this.foreground && this.connected && this.activeRouteVia;
     this.centerRechecking = true;
@@ -1331,13 +1340,23 @@ export class ClientModel {
       if (this.vault && targetProfile.id) {
         try { await this.vault.get(targetProfile.id, (value: HubAccess | undefined): void => { access = value; }); } catch (_) {}
       }
-      if (!current()) return false;
+      if (!current() || this.hasInFlightRouteWrites()) return false;
       if (typeof Pairing.reachableRoute === 'function') {
-        await Pairing.reachableRoute(targetProfile.baseUrl, targetProfile.addresses, [], targetProfile.hubId, targetProfile.pin, current, access, true);
+        await Pairing.reachableRoute(
+          targetProfile.baseUrl,
+          targetProfile.addresses,
+          [],
+          targetProfile.hubId,
+          targetProfile.pin,
+          current,
+          access,
+          true,
+          CENTER_GRACE_MS
+        );
       } else {
         await Pairing.reachable(targetProfile.baseUrl, targetProfile.addresses, targetProfile.hubId, targetProfile.pin, current, access, true);
       }
-      if (!current()) return false;
+      if (!current() || this.hasInFlightRouteWrites()) return false;
       switched = true;
       await this.selectProfile(targetProfile, true);
       return true;
@@ -1410,6 +1429,14 @@ export class ClientModel {
     if (['frame_too_large', 'message_too_large', 'response_too_large'].includes(code)) {
       this.error = 'hub_sync_too_large';
     } else if (['hub_identity_mismatch', 'hub_pin_mismatch', 'tls_pin_mismatch'].includes(code)) {
+      const failedUrl = this.activeRouteUrl();
+      const hasNonPrivateRoute = (this.profile.addresses || []).concat(this.profile.viaAddresses || [])
+        .some((candidate: string) => !!candidate && !isPrivateOrLanHost(candidate));
+      if (failedUrl && isPrivateOrLanHost(failedUrl) && hasNonPrivateRoute) {
+        this.error = 'offline';
+        this.scheduleReconnect();
+        return;
+      }
       this.error = 'hub_identity_error';
     } else if (error instanceof HttpFailure && (error.status === 401 || error.status === 403)) {
       this.pairingRequired = error.status === 401;
@@ -4679,7 +4706,8 @@ export class ClientModel {
     try {
       const config = await pairing.redeem(target, tr('phone'), current);
       if (!current()) throw new Error('request_updated');
-      await this.useEndpoint(config, target.name, current, route);
+      const resolvedName = (config.hubName && config.hubName.trim()) ? config.hubName.trim() : target.name;
+      await this.useEndpoint(config, resolvedName, current, route);
     } finally { route?.close(); }
   }
   private lastComposerSession: ComposerSessionSnapshot | undefined;
@@ -5642,8 +5670,12 @@ export class ClientModel {
     try {
       const cleanKey = canonicalUrlKey(clean);
       const isViaTarget = (this.profile.viaAddresses || []).some((viaUrl: string) => canonicalUrlKey(viaUrl) === cleanKey);
-      if (isViaTarget && typeof Pairing.reachableRoute === 'function') {
-        await Pairing.reachableRoute('', [], [clean], this.profile.hubId, '', (): boolean => !this.retired, access, true);
+      if (typeof Pairing.reachableRoute === 'function') {
+        if (isViaTarget) {
+          await Pairing.reachableRoute('', [], [clean], this.profile.hubId, '', (): boolean => !this.retired, access, true);
+        } else {
+          await Pairing.reachableRoute(clean, [], [], this.profile.hubId, this.profile.pin, (): boolean => !this.retired, access, true);
+        }
       } else {
         await Pairing.reachable(clean, [], this.profile.hubId, this.profile.pin, (): boolean => !this.retired, access, true);
       }

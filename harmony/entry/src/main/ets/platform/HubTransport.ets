@@ -51,6 +51,7 @@ export class EndpointConfig {
   readonly viaUrls: string[];
   readonly activeUrl: string;
   readonly activeIsVia: boolean;
+  readonly hubName: string;
   readonly proxy: TransportProxy | undefined;
   readonly access: HubAccess | undefined;
   constructor(
@@ -64,7 +65,8 @@ export class EndpointConfig {
     access?: HubAccess,
     viaUrls: string[] = [],
     activeUrl: string = '',
-    activeIsVia: boolean = false
+    activeIsVia: boolean = false,
+    hubName: string = ''
   ) {
     this.baseUrl = normalizeBaseUrl(baseUrl);
     this.hubId = hubId;
@@ -89,6 +91,7 @@ export class EndpointConfig {
     this.viaUrls = normalizedVias;
     this.activeUrl = activeUrl ? normalizeBaseUrl(activeUrl) : this.baseUrl;
     this.activeIsVia = activeIsVia;
+    this.hubName = (hubName || '').trim();
   }
 }
 
