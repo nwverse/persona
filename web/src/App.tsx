@@ -40,7 +40,7 @@ import { currentRoster, managerOf, onRoster, watchRoster } from "./lib/managers"
 import { onManagerChoice, shownManager, useChosenManager } from "./lib/manager-choice";
 import { startOutboxRechecks } from "./lib/outbox";
 import { formatDate, t } from "./i18n";
-import { Button, Collapse, cx, EASE, IconButton, Loading, Spinner, Toasts } from "./ui/atoms";
+import { Button, Collapse, cx, EASE, IconButton, Loading, PageLoading, Spinner, Toasts } from "./ui/atoms";
 import { focusables, trapTabIn } from "./ui/overlay";
 import { Empty } from "./ui/Empty";
 import { AgentsPage } from "./views/AgentsPage";
@@ -84,8 +84,8 @@ import { connectModuleHub, moduleExtensionAt, moduleTitle, useModuleStates } fro
 import { ModuleExtensionPage, ModulePage } from "./core/ModulePage";
 
 connectModuleHub(getState, subscribe, {
-  read: () => {
-    const manager = managerOf(currentRoster(), shownManager());
+  read: (id = shownManager()) => {
+    const manager = managerOf(currentRoster(), id);
     return manager?.online ? manager.module_features : undefined;
   },
   subscribe: (listener) => {
@@ -122,7 +122,6 @@ const Space = lazyPage(() => import("./views/spaces/Space").then((m) => m.Space)
 const History = lazyPage(() => import("./views/assistant/History").then((m) => m.History), { routes: ["history"] });
 const Profile = lazyPage(() => import("./views/assistant/Profile").then((m) => m.Profile), { routes: ["profile"] });
 const Routines = lazyPage(() => import("./views/assistant/Routines").then((m) => m.Routines), { routes: ["routines"] });
-const Notifications = lazyPage(() => import("./views/Notifications").then((m) => m.Notifications), { routes: ["notifications"] });
 // Overview, the morning glance (#overview): a chunk of its own, fetched at the start when it is the page opened
 const Home = lazyPage(() => import("./views/Home").then((m) => m.Home), { routes: ["home"] });
 const Inbox = lazyPage(() => import("./views/inbox/Inbox").then((m) => m.Inbox), { routes: ["inbox"] });
@@ -285,15 +284,6 @@ export function App() {
       )}
       <Toasts lift={PhoneToasts} />
     </>
-  );
-}
-
-// A page whose chunk is still on its way: shown only if that takes a moment, so a quick load does not flash it.
-function PageLoading() {
-  return (
-    <div className="flex h-full items-center justify-center" style={{ animation: "fade-in 150ms ease-out 250ms both" }}>
-      <Loading />
-    </div>
   );
 }
 
@@ -712,7 +702,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
       main = <Profile onToggleSidebar={toggle} />;
       break;
     case "inbox":
-      main = <Inbox id={route.id} manager={route.manager} onToggleSidebar={toggle} />;
+      main = <Inbox id={route.id} manager={route.manager} view={route.view} focus={route.focus} onToggleSidebar={toggle} />;
       break;
     case "messages":
       main = <MessagesPage path={route.path} onToggleSidebar={toggle} />;
@@ -722,9 +712,6 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
       break;
     case "routines":
       main = <Routines onToggleSidebar={toggle} />;
-      break;
-    case "notifications":
-      main = <Notifications onToggleSidebar={toggle} />;
       break;
     case "kb":
       main = <Knowledge kind={route.kind} id={route.id} onToggleSidebar={toggle} />;

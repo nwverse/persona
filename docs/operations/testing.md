@@ -1851,7 +1851,7 @@ Long-scroll uses `XCTOSSignpostMetric`; simulator reports duration, not dropped 
 - Verify swipe actions, long-press menu, Working cancellation, failed close retaining tab/confirmation, current close switches neighbor, other close doesn't switch, last close returns.
   Run existing create/switch regressions too; inspect light/dark. `sibling-*` attachments in `.xcresult`,
   export `xcrun xcresulttool export attachments --path <result> --output-path <directory>`; don't swallow failures writing directly from test process to host `/tmp`.
-- `GET /mock/session_close` returns attempts/closed targets; `?fail=1` returns 503 unchanged. `/mock/reset` resets.
+- `GET /mock/session_close` returns attempts/closed targets; `?fail=1` returns 503 unchanged; `?occupied=agent|command|shell` refuses a close with what the stopped Agent's terminal holds now and a `close_token`, and closes it once that token comes back as `terminal_token` (#22965). `/mock/reset` resets.
   `python3 -I scripts/mock/test_session_close_mock.py` checks retained history, other Agents unchanged, failure/reset.
 - Never close real-hub sessions for tests; command exit 0 doesn't replace checking actual run/skip counts.
 
@@ -1996,7 +1996,7 @@ TEST_RUNNER_PERSONA_HUB_A=http://127.0.0.1:18760 TEST_RUNNER_PERSONA_HUB_B=http:
   `-tab dev` merged Agents, `-tab settings -openHubs YES`, `-tab settings -openMachines YES` grouped Machines,
   `-openHub <group id or index>` current hub. `-openSession` accepts `group id|machine/session`, otherwise finds by session.
   On Xcode 27.2 put `--` before direct `simctl launch` DEBUG arguments so they reach `UserDefaults`; `MultiHubTests` uses the same separator.
-- Same-group failover: Settings › hub shows In use; `GET /mock/down?s=40` or stop by port. Within ~10+ seconds another group member becomes In use, title unchanged.
+- Same-group failover: Settings › Hub Connection shows In use; `GET /mock/down?s=40` or stop by port. Within ~10+ seconds another group member becomes In use, title unchanged.
 - Rejected group: `GET /mock/reject?s=30` on every member drops its sockets and answers 401 to API handshakes (`s=0` clears). Apply it to every member so the group cannot fail over. `testRevokedGroupSaysPairingExpiredAndOffersPairAgain` verifies the caution dot, reason, Pair Again, and the other group staying In use; screenshots wait for the system icon-change alert to finish disappearing.
 - Member-only pairing (`testPairThroughMemberOnlyRoute`, #19592): start two fresh `mock_hub.py` instances for every run (the pairing token trades once) using the `mesh_pair_mock` domain (`scripts/mock/mesh_pair_mock.py`) and pass `TEST_RUNNER_PERSONA_PAIR_CENTER` and `TEST_RUNNER_PERSONA_PAIR_MEMBER`:
   - Center: `PORT=18771 MOCK_HUB_ID=hub-center MOCK_HUB_NAME=Center MOCK_PAIR_TOKEN=jp_mockpair MOCK_MESH_CENTER=hub-center MOCK_MACHINE_NAMES='{"server":"中心服务器"}' python3 scripts/mock/mock_hub.py &`

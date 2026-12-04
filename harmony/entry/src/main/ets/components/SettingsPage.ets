@@ -38,6 +38,7 @@ import { TriageExampleCard } from './TriageExampleCard';
 import type { TriageExampleKind } from './TriageExampleCard';
 import { UrgentCallSettingsPage } from './UrgentCallSettingsPage';
 import { LabsSettingsPage } from './LabsSettingsPage';
+import { AssistantWatchesPage } from './AssistantWatchesPage';
 import { IntegrationsV2Page } from './IntegrationsV2Page';
 import type { HarmonySettingsConflict } from '../core/IntegrationsV2';
 import { INTEGRATIONS_MANAGER_HEADER, parseSettingsMovedConflict } from '../core/IntegrationsV2';
@@ -104,6 +105,8 @@ import {
   parseOAuthCallbackUrl
 } from '../core/MailFeishuSettings';
 import { common } from '@kit.AbilityKit';
+import { pasteboard } from '@kit.BasicServicesKit';
+import type { PushKitDiagnosticsSnapshot } from '../core/PushKitDiagnostics';
 
 @ComponentV2
 export struct SettingsPage {
@@ -204,6 +207,7 @@ export struct SettingsPage {
   @Local private feishuError: string = '';
   @Local private postPairingNetworkOpen: boolean = false;
   @Local private meetingTapesOpen: boolean = false;
+  @Local private pushKitInspectBusy: boolean = false;
   private extensionTrustSeq: number = 0;
   private mailSettingsSeq: number = 0;
   private feishuSettingsSeq: number = 0;
@@ -264,7 +268,7 @@ export struct SettingsPage {
   private async loadSettingsPage(): Promise<void> {
     if (!this.mounted || !this.active) return;
     if (this.page === 'notifications') this.notificationsStore.configure(this.model);
-    if (this.page === 'integrations') return;
+    if (this.page === 'integrations' || this.page === 'assistant_watches') return;
     if (this.page === 'machines') { await this.loadMachineDirectory(); return; }
     const page = this.page, owner = this.model, generation = owner.connectionGeneration(), scope = owner.scope(), revision = ++this.machineRevision, target = owner.selected;
     const sessionTarget = owner.target(target);
@@ -1465,6 +1469,48 @@ export struct SettingsPage {
             .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontColor(Colors.secondary).padding(16).width('100%').backgroundColor(Colors.surface).borderRadius(Tokens.radiusCard)
         }
+      ListItem() {
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: Tokens.inset }) {
+            Stack({ alignContent: Alignment.Center }) {
+              SymbolGlyph($r('sys.symbol.eye')).fontSize('17vp').fontColor([Colors.ai]).accessibilityLevel('no')
+            }.width(32).height(32).backgroundColor(Colors.aiWash).borderRadius(Tokens.radiusControl)
+            Column({ space: 2 }) {
+              Text(tr('assistant_watches_title'))
+                .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('cardTitle'))
+                .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.ink)
+                .width('100%')
+              Text(tr('assistant_watches_settings_hint'))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+                .fontColor(Colors.secondary)
+                .maxLines(2)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .width('100%')
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            SymbolGlyph(Symbols.expand).fontSize('14vp').fontColor([Colors.secondary]).accessibilityLevel('no')
+          }
+          .width('100%')
+          .constraintSize({ minHeight: Tokens.touch })
+          .padding({ left: Tokens.spaceL, right: Tokens.spaceL, top: Tokens.spaceM, bottom: Tokens.spaceM })
+        }
+        .buttonStyle(ButtonStyleMode.TEXTUAL)
+        .width('100%')
+        .backgroundColor(Colors.surface)
+        .borderRadius(PhoneStyle.cardRadius)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
+        .shadow(PhoneStyle.cardElevation(this.env.dark))
+        .onClick(() => {
+          Haptics.tap();
+          this.onOpen('assistant_watches');
+        })
+        .id('schedules.watches')
+      }
       if (this.scheduleRunBindings.length) ListItem() { PhoneSectionTitle({text:tr('phone_history')}) }
       ForEach(this.scheduleRunBindings, (binding: BoundRow<ManagementRow>) => {
         ListItem() {
@@ -3964,6 +4010,50 @@ export struct SettingsPage {
   @Builder licenseNoticesForm() { LicenseNotices() }
 
   @Builder candidateAddressesHeader() { PhoneSectionTitle({ text: tr('candidate_addresses') }) }
+  private pushKitSnapshotView(): PushKitDiagnosticsSnapshot {
+    return this.model.pushKitDiagnosticsSnapshot();
+  }
+  private pushKitStatusLabelKey(status: string): string {
+    if (status === 'registered') return 'pushkit_diag_status_registered';
+    if (status === 'token_ready') return 'pushkit_diag_status_token_ready';
+    if (status === 'unavailable') return 'pushkit_diag_status_unavailable';
+    return 'pushkit_diag_status_idle';
+  }
+  private pushKitStatusColor(status: string): ResourceColor {
+    if (status === 'registered') return Colors.positive;
+    if (status === 'token_ready') return Colors.link;
+    return Colors.secondary;
+  }
+  private async inspectPushKitDiagnostics(): Promise<void> {
+    if (this.pushKitInspectBusy) return;
+    Haptics.selection();
+    this.pushKitInspectBusy = true;
+    try {
+      await this.model.inspectPushKitToken();
+    } finally {
+      if (this.mounted) {
+        this.pushKitInspectBusy = false;
+      }
+    }
+  }
+  private copyPushKitDiagnosticsToken(): void {
+    const token = this.model.getPushKitTokenForCopy();
+    if (!token) {
+      Haptics.error();
+      toastCenter.info(tr('pushkit_diag_no_token_toast'));
+      return;
+    }
+    try {
+      pasteboard.getSystemPasteboard().setDataSync(
+        pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, token)
+      );
+      Haptics.success();
+      toastCenter.success(tr('pushkit_diag_copied_toast'));
+    } catch (_) {
+      Haptics.error();
+      toastCenter.error(tr('pushkit_diag_copy_failed_toast'));
+    }
+  }
   @Builder diagnosticsPage() {
     List({ space: 12 }) {
       ListItem() {
@@ -4012,7 +4102,119 @@ export struct SettingsPage {
                 .maxFontScale(Tokens.typeMaxScale('caption'))
                 .fontColor(Colors.secondary).width('100%')
             }
+            Text(this.model.bootstrapDiagnosticsSummary())
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontFeature(Tokens.tabularNumerals)
+              .fontColor(Colors.secondary)
+              .width('100%')
+              .id('settings.diagnostics.bootstrap')
           }.width('100%').padding({ left: Tokens.page, right: Tokens.page, top: 12, bottom: 12 }).alignItems(HorizontalAlign.Start)
+          Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
+          Column({ space: Tokens.spaceXs }) {
+            Text(tr('local_ai_diagnostics_title'))
+              .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('cardTitle'))
+              .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+              .fontColor(Colors.ink)
+              .width('100%')
+            Text(this.model.localAiDiagnosticsSummary())
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontFeature(Tokens.tabularNumerals)
+              .fontColor(Colors.secondary)
+              .width('100%')
+              .id('settings.diagnostics.local_ai')
+          }.width('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceM, bottom: Tokens.spaceM }).alignItems(HorizontalAlign.Start)
+          Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
+          Column({ space: Tokens.spaceS }) {
+            Flex({
+              wrap: FlexWrap.Wrap,
+              justifyContent: FlexAlign.SpaceBetween,
+              alignItems: ItemAlign.Center,
+              alignContent: FlexAlign.Center,
+              space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceXs) }
+            }) {
+              Text(tr('pushkit_diag_title'))
+                .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('cardTitle'))
+                .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                .fontColor(Colors.ink)
+              Row({ space: 6 }) {
+                Circle()
+                  .width(8)
+                  .height(8)
+                  .fill(this.pushKitStatusColor(this.pushKitSnapshotView().status))
+                Text(tr(this.pushKitStatusLabelKey(this.pushKitSnapshotView().status)))
+                  .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.pushKitStatusColor(this.pushKitSnapshotView().status))
+              }
+            }.width('100%')
+            if (this.pushKitSnapshotView().hasToken) {
+              Text(
+                tr('pushkit_diag_token_preview')
+                  .replace('{masked}', this.pushKitSnapshotView().maskedToken)
+                  .replace('{fingerprint}', this.pushKitSnapshotView().tokenFingerprint)
+                  .replace('{length}', String(this.pushKitSnapshotView().tokenLength))
+                  .replace('{messages}', String(this.pushKitSnapshotView().messageCount))
+              )
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontFeature(Tokens.tabularNumerals)
+                .fontColor(Colors.secondary)
+                .width('100%')
+            } else {
+              Text(tr('pushkit_diag_no_token'))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+                .width('100%')
+            }
+            Text(tr('pushkit_diag_privacy_note'))
+              .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('label'))
+              .maxFontScale(Tokens.typeMaxScale('label'))
+              .fontColor(Colors.tertiary)
+              .width('100%')
+            Flex({
+              wrap: FlexWrap.Wrap,
+              alignItems: ItemAlign.Center,
+              alignContent: FlexAlign.Center,
+              space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) }
+            }) {
+              Button(tr(this.pushKitInspectBusy ? 'pushkit_diag_inspecting_button' : 'pushkit_diag_inspect_button'))
+                .attributeModifier(ButtonStyles.secondaryFor(this.env.isCompactSlab))
+                .constraintSize({ minHeight: Tokens.controlBar })
+                .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                .enabled(!this.pushKitInspectBusy)
+                .accessibilityText(this.pushKitInspectBusy ? tr('pushkit_diag_inspecting_button') : tr('pushkit_diag_inspect_button'))
+                .onClick(() => { void this.inspectPushKitDiagnostics(); })
+                .id('settings.diagnostics.pushkit.inspect')
+              Button(tr('pushkit_diag_copy_button'))
+                .attributeModifier(ButtonStyles.secondaryFor(this.env.isCompactSlab))
+                .constraintSize({ minHeight: Tokens.controlBar })
+                .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                .enabled(this.pushKitSnapshotView().hasToken && !this.pushKitInspectBusy)
+                .accessibilityText(tr('pushkit_diag_copy_button'))
+                .onClick(() => { this.copyPushKitDiagnosticsToken(); })
+                .id('settings.diagnostics.pushkit.copy')
+            }.width('100%')
+          }
+          .width('100%')
+          .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceM, bottom: Tokens.spaceM })
+          .alignItems(HorizontalAlign.Start)
+          .id('settings.diagnostics.pushkit')
         }
         .width('100%')
         .clip(true)
@@ -4170,6 +4372,7 @@ export struct SettingsPage {
       else if (this.page === 'appearance') this.appearancePage()
       else if (this.page === 'notifications') this.notificationsPage()
       else if (this.page === 'labs') LabsSettingsPage({ model: this.model, active: this.active })
+      else if (this.page === 'assistant_watches') AssistantWatchesPage({ model: this.model, active: this.active })
       else if (this.page === 'integrations') IntegrationsV2Page({
         model: this.model,
         active: this.active,
@@ -4183,7 +4386,7 @@ export struct SettingsPage {
       else if (this.page === 'privacy') this.privacyPage()
       else if (this.page === 'diagnostics') this.diagnosticsPage()
       else this.delegatedPage()
-      if (this.management.error && !['models', 'translation', 'session_permissions', 'session_effort', 'session_model', 'session_speed', 'machines', 'schedules', 'triage', 'labs', 'integrations', 'urgent_calls', 'extensions', 'connectors', 'channels', 'ledger', 'extension_detail', 'connector_detail', 'channel_detail', 'extension_catalog'].includes(this.page))
+      if (this.management.error && !['models', 'translation', 'session_permissions', 'session_effort', 'session_model', 'session_speed', 'machines', 'schedules', 'triage', 'labs', 'assistant_watches', 'integrations', 'urgent_calls', 'extensions', 'connectors', 'channels', 'ledger', 'extension_detail', 'connector_detail', 'channel_detail', 'extension_catalog'].includes(this.page))
         Text(trError(this.management.error))
           .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('secondary'))

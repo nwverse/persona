@@ -116,6 +116,8 @@ missing quietly.
 | `schedules`: `facts` | Yes | `Host.AddScheduleFacts(modapi.ScheduleFacts)`: the wait rules and `ScheduleFactsRunner` for scheduled routines with facts or reports, using narrow `Host` ports (`Tasks`, `Todos`, `Inbox`, `Later`, `Schedule`, `Feed`, `Delivery`, `DayRecap`, `Prompts`) |
 | `schedules` (others), `prompt_sections`, `db_migrations`, `i18n_namespaces`, `node_programs`, `channel_kinds`, `frame_handlers`, `push_categories`, `shell_places`, `chat_card_kinds`, `composer_actions`, `chat_accessories` | Not yet | Declared but not served: each gets a `Host` method when its first module moves (#13408 remaining work, #13400 to #13403) |
 
+Extensions get the same-purpose capabilities as extension points rather than module slots: an extension declares `schedules` jobs (armed and paused with the extension by the extension manager, #13402) and `notification_categories` alert kinds (#13402), while the `schedules` and `push_categories` module slots in the table stay unserved for built-in modules.
+
 Route validation uses the real `http.ServeMux` conflict rules, including equivalent wildcard patterns, against the core
 and previously accepted modules. The reserved tool names include conditional core tools and compatibility aliases. A
 conflict rejects the module's complete contribution before the live mux changes; core tool dispatch remains authoritative.
@@ -401,12 +403,20 @@ modules" in `scripts/ci/server.sh` runs with `persona_without_imessage` too, and
 checks that a core-only hub has no `imessage` extension.
 
 The same id is also the seam for the official Messages package (#16271): the manager keeps one connector of id
-`imessage` at a time. The module Remote (`imessagewire.Remote` through `imessageport`) is built only while the
-registry's `imessage` row is the compiled-in built-in or absent; the manager.json `imessage.machine` fallback
-applies only in that state. An installed row of the same id makes the generic extension path register the package's
-`*proc.Conn`, and both the registration (`addExtensionConnector`) and the row reconciliation (`applyIMessage`'s
-non-built-in branch) remove a module Remote still registered first; removing the package connector or rolling the row
-back to the built-in re-runs `applyIMessage` after the connector lock is released and restores the Remote. Only the
+`imessage` at a time, including during the hand-off. The module Remote (`imessagewire.Remote` through `imessageport`)
+is built only while the registry's `imessage` row is the compiled-in built-in or absent; the manager.json
+`imessage.machine` fallback applies only in that state. An installed row of the same id makes the generic extension
+path register the package's `*proc.Conn`; the module Remote is retained until that connector passes validation and is
+then swapped atomically by `addExtensionConnector` through `connector.Registry.Replace` (one registry lock covers the
+old entry's removal and the new entry's insertion), so concurrent readers never see zero or two connectors and a
+failed registration leaves the Remote serving; `applyIMessage`'s non-built-in branch leaves the Remote in place for
+the ordering where the row reconciliation runs before the package connector is built. The reverse package ->
+built-in rollback is the same atomic swap in the other direction: `removeExtensionConnector` keeps the package
+`*proc.Conn` registered for a restorable rollback (module present, built-in row, a Mac configured) and, after
+releasing the per-id connector lock, `applyIMessage` builds the module Remote and replaces the incumbent through
+`Registry.Replace` under one registry lock, so concurrent `All`/`Get` readers never observe zero connectors during
+the rollback (the concurrent `TestIMessageProviderConnectorRollbackNeverZeroOrTwo` sampler holds it under `-race`);
+removals that cannot restore the built-in use the ordinary `Registry.Remove`. Only the
 approved official provider (`approvedIMessageProvider` in `server/internal/extmgr/imessage_provider.go`: the official
 market with the current or retired official signing key) is admitted like the built-in — its connector is not marked
 as an extension-triage source, so its Inbox items enter as the built-in's did, and the connectors list and

@@ -1281,7 +1281,9 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	if msg.Tool == superviseTool {
 		if hold {
 			// Register only after admission, but before dispatch: a fast MCP call may precede assistant.send's answer.
-			res.holdAt, err = s.holdPushesFor(ctx, to, msg)
+			res.holdAt, err = s.holdPushesFor(ctx, to, supervisionHold{
+				Machine: machine, RelayID: onceID, Stalled: stallRefsOf(msg),
+			})
 		} else {
 			err = s.noteSideSupervisionPush(ctx, to, msg)
 		}
@@ -1322,7 +1324,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 			rollbackFollowup()
 		}
 		if msg.Tool == superviseTool && !relayInDoubt(err) { // in doubt, drainRelays lets go once it knows it did not go in
-			s.releasePushes(ctx, to)
+			s.discardSupervisionHold(ctx, to)
 		}
 		handed(err)
 		return res, round, err
@@ -1352,6 +1354,9 @@ func (s *Service) relayDelivered(ctx context.Context, to string, msg relayMsg) {
 	s.handoffDelivered(to, msg) // what it hands over is taken now (handoffstats)
 	if msg.standalonePermission() {
 		if ix, ok := s.pendingStandalonePermission(to, msg, time.Now()); ok {
+			if msg.CardRouted {
+				s.chainCardDelivered(to, ix.ID, msg.At) // a chain card's rung holds it from now
+			}
 			s.fleet.mu.Lock()
 			if p := s.fleet.interactions[ix.ID]; p != nil && p.route != nil && p.route.routedAt.Equal(msg.At) {
 				p.route.delivered = true
@@ -2504,6 +2509,9 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		return "", errors.New("a quote hands on the owner's request, which must wake its receiver: send it without wake: false")
 	}
 	c, err := s.ownSpaceConversation(ctx, self, a.ID)
+	if id := strings.TrimSpace(a.ID); err != nil && id != "" && (id == s.settings(ctx).Main || id == s.spaceLeadAbove(ctx, self)) {
+		c, err = s.spaceConversation(ctx, id, nil) // M4: a space's conversation reports up its chain, to its supervisor and main
+	}
 	if err != nil {
 		return "", err
 	}

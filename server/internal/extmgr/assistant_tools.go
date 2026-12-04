@@ -19,30 +19,35 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// Extensions' read tools declared in contributes.mcp_tools are served through the manager's existing MCP tool list
+// Extensions' tools declared in contributes.mcp_tools are served through the manager's existing MCP tool list
 // (Manager.AgentTools / CallTool / ToolAccess), so every runtime on `personad mcp` — Claude Code, Codex and the rest —
 // sees them alike (docs/extensions/extensions.md "Assistant tools (`mcp_tools`, #13401)"). The manager owns the
 // listing, the name shadowing and the call to the program's mcp_tools.call; the assistant only applies the
-// main-space boundary (assistant/fleet_tools.go). Write tools and their owner card land in the following slice.
+// main-space boundary (assistant/fleet_tools.go). Read tools run directly; write tools go through
+// assistant_tools_write.go's describe → owner card → one-shot mcp_tools.do path.
 
 // mcpToolCallTimeout bounds one extension mcp_tools.call: a read tool may take up to two minutes. A call is never
 // retried, so a slow or failing tool is reported once. It is a variable (like the host's timing vars) so tests can
 // shorten the wait and exercise the timeout mapping without waiting two minutes.
 var mcpToolCallTimeout = 2 * time.Minute
 
-// offeredTool is one extension-declared read tool the manager currently offers: its installed package, the manifest
-// item and whether coding Agents get it (the item's agents flag honoured only for an official-market or
-// extension-dev package, the same agentSkillsAllowed rule as skills[].agents).
+// offeredTool is one extension-declared tool the manager currently offers: its installed package, the manifest item
+// and whether coding Agents get it. For a read tool that is the item's agents flag honoured only for an official-market
+// or extension-dev package (the same agentSkillsAllowed rule as skills[].agents); for a write tool it is always false.
 type offeredTool struct {
 	ext    *extension.Extension
 	item   extension.MCPToolItem
 	agents bool
 }
 
-// offeredTools walks the registry in its order and returns every switched-on read mcp_tools item of an enabled,
+// offeredTools walks the registry in its order and returns every switched-on mcp_tools item of an enabled,
 // problem-free package whose effective manifest carries the point and that does not declare memory_sources (those
-// packages' text outlets stay behind the memory filter). A name an earlier extension tool, a connector or the
-// assistant's own tool already takes wins: the extension's tool is dropped and the case logged once while it lasts.
+// packages' text outlets stay behind the memory filter). Read tools carry the effective Agents flag
+// (item.Agents honoured only for an official-market or extension-dev package, the same agentSkillsAllowed rule as
+// skills[].agents); a write tool is offered to the assistant only and its effective Agents flag is forced off even
+// when the manifest declares agents:true (the declaration stays in the consent digest). A name an earlier extension
+// tool, a connector or the assistant's own tool already takes wins: the extension's tool is dropped and the case
+// logged once while it lasts.
 func (h *Manager) offeredTools(ctx context.Context) []offeredTool {
 	var out []offeredTool
 	ps := h.extensions
@@ -74,9 +79,6 @@ func (h *Manager) offeredTools(ctx context.Context) []offeredTool {
 			continue
 		}
 		for _, item := range p.Manifest.MCPTools() {
-			if item.Access == wire.MCPToolAccessWrite {
-				continue // write tools are offered only with the owner's per-use card (T13401-6)
-			}
 			name := string(item.ID)
 			switch {
 			case taken[name]:
@@ -91,7 +93,15 @@ func (h *Manager) offeredTools(ctx context.Context) []offeredTool {
 			}
 			taken[name] = true
 			agents := item.Agents && agentSkillsAllowed(p, cachedSpec)
-			if item.Agents && !agents {
+			if item.Access == wire.MCPToolAccessWrite {
+				// Write tools never reach coding Agents in v1: every write is gated by the owner's per-use card
+				// (assistant_tools_write.go) on the assistant main-space path. The raw agents flag still binds the
+				// install consent digest; the effective flag here is always false and the contradiction is logged once.
+				agents = false
+				if item.Agents {
+					ps.dataLog("mcp_tools/write_agents/"+name, fmt.Sprintf("plugin %s: write tool %s not given to Agents", p.Record.ID, name))
+				}
+			} else if item.Agents && !agents {
 				ps.dataLog("mcp_tools/agents/"+name, fmt.Sprintf("plugin %s: tool %s not given to Agents: only a package from the official market, or one under extension dev, gives Agents tools", p.Record.ID, name))
 			} else if item.Agents {
 				ps.dataLogged.Delete("mcp_tools/agents/" + name)
@@ -114,8 +124,9 @@ func (h *Manager) toolDef(ctx context.Context, t offeredTool) proto.Tool {
 	}
 }
 
-// offered resolves name to an offered tool. Assistant callers may use every offered read tool; coding Agents only the
-// read tools marked agents from a package allowed to give Agents tools.
+// offered resolves name to an offered tool. Assistant callers may use every offered tool (reads directly, writes
+// through the per-use card in callMCPWrite); coding Agents only the read tools marked agents from a package allowed
+// to give Agents tools — write tools carry an effective agents flag of false.
 func (h *Manager) offered(ctx context.Context, name string, assistant bool) (offeredTool, bool) {
 	for _, t := range h.offeredTools(ctx) {
 		if string(t.item.ID) != name {
@@ -193,16 +204,36 @@ func (h *Manager) callMCPTool(ctx context.Context, by asker, t offeredTool, args
 	return connector.ToolResult(connector.ToolAnswer{Text: result.Text, Images: images, Views: result.Views})
 }
 
-// isMCPToolTimeout reports whether a call failed because its two-minute bound elapsed: a bare context deadline, the
-// call's own context deadline, or the host's wrapped CodeTimeout rpc error (Proc.call wraps a timeout in
-// newCallTimeout, which carries *rpc.Error{Code: extension.CodeTimeout}). A program's own coded error (e.g.
-// example_failed) is not a timeout and keeps its message.
+// isMCPToolTimeout reports whether a call failed because the host's two-minute bound elapsed: a bare context deadline
+// (the call's own bound) or the host's distinguished ErrCallTimeout marker (Proc.call wraps a bounded timeout in
+// newCallTimeout, whose error chain carries host.ErrCallTimeout). A plugin program's own coded error — including a
+// JSON-RPC error with the standard code "timeout" and its own message — is NOT a host deadline and keeps its message.
 func isMCPToolTimeout(err error, cctx context.Context) bool {
 	if errors.Is(err, context.DeadlineExceeded) || cctx.Err() == context.DeadlineExceeded {
 		return true
 	}
-	var re *rpc.Error
-	return errors.As(err, &re) && re.Code == extension.CodeTimeout
+	return host.IsCallTimeout(err)
+}
+
+// extensionCallAllowed is the manager's atomic caller-space authorization for a resolved extension offer. The
+// assistant attaches the caller's main-space/guest policy to the dispatch context via connector.WithToolCallScope
+// from its conversation/guest classification; enforcing it here, at the same single resolution that executes the
+// offer, closes the TOCTOU between the assistant's discovery-time BeforeCall lookup and this dispatch (a
+// contribution flipping unoffered→offered between the two must not let a health/domain-space or guest call through).
+// A context without a scope marker (direct manager use, e.g. the package tests) keeps the offer-level
+// assistant/agents eligibility from offered.
+func (h *Manager) extensionCallAllowed(ctx context.Context, assistant bool) bool {
+	mainSpace, guest, marked := connector.ToolCallScopeOf(ctx)
+	if !marked {
+		return true
+	}
+	if guest {
+		return false // guests get connector tools they were granted, never extension mcp_tools
+	}
+	if assistant && !mainSpace {
+		return false // extension read tools are offered in the owner main space only
+	}
+	return true
 }
 
 // assistantToolsKey is the identity of the offered set the assistant lists: each tool's extension id and version,
@@ -217,7 +248,11 @@ func (h *Manager) assistantToolsKey(ctx context.Context) string {
 		entries = append(entries, entry)
 	}
 	slices.Sort(entries)
-	return strings.Join(entries, "\n")
+	key := strings.Join(entries, "\n")
+	if h.mcpToolsKeyHook != nil {
+		h.mcpToolsKeyHook(key)
+	}
+	return key
 }
 
 // notifyAssistantTools invokes Options.MCPToolsChanged only when the offered set's key differs from the last one
@@ -255,12 +290,26 @@ func (h *Manager) notifyAssistantToolsAfterStarted(ctx context.Context) {
 }
 
 // notifyAssistantToolsNow computes the current key and fires the callback once per distinct key. It must run only
-// after h.started is closed (or from a path whose ready gate is already satisfied).
+// after h.started is closed (or from a path whose ready gate is already satisfied). The mutex is taken BEFORE the
+// key is computed, so key computation, comparison and commit are one serialized transition: a slow computation for
+// an older offered set cannot finish after a newer-state computation and overwrite mcpToolsLastKey with a stale key
+// (which would make a later real change back to that stale key compare equal and skip the wake). Concurrent
+// deferred-startup and inline notifications therefore commit in computation order and cannot both invoke the
+// callback for the same key. The callback runs outside the lock so a re-entrant notification or a slow watcher cannot
+// hold the key state.
 func (h *Manager) notifyAssistantToolsNow() {
-	key := h.assistantToolsKey(context.Background())
-	if last, ok := h.mcpToolsKey.Load().(string); ok && last == key {
+	if h.opts.MCPToolsChanged == nil {
 		return
 	}
-	h.mcpToolsKey.Store(key)
-	h.opts.MCPToolsChanged()
+	h.mcpToolsNotifyMu.Lock()
+	key := h.assistantToolsKey(context.Background())
+	if h.mcpToolsKeyKnown && h.mcpToolsLastKey == key {
+		h.mcpToolsNotifyMu.Unlock()
+		return
+	}
+	h.mcpToolsKeyKnown = true
+	h.mcpToolsLastKey = key
+	cb := h.opts.MCPToolsChanged
+	h.mcpToolsNotifyMu.Unlock()
+	cb()
 }
