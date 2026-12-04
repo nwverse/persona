@@ -1975,8 +1975,11 @@ func (s *Service) sendOnPick(ctx context.Context, machine, sid string, p map[str
 		if err != nil {
 			return err
 		}
-	} else if err := s.modelPickRefusal(ctx, machine, pick.Launcher, lang, true); err != nil {
-		return err
+	} else {
+		if err := s.modelPickRefusal(ctx, machine, pick.Launcher, lang, true); err != nil {
+			return err
+		}
+		pick.MachineID = machine
 	}
 	if err := s.otherKindPick(ctx, machine, sid, pick.Launcher); err != nil {
 		return err

@@ -149480,6 +149480,29 @@
         }
       }
     },
+    "Phone control is turned off on the hub machine, so your computers can't operate this iPhone. Your phone data settings stay as they are.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Phone control is turned off on the hub machine, so your computers can't operate this iPhone. Your phone data settings stay as they are."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ハブのマシンで電話操作機能がオフになっているため、お使いのコンピュータからこの iPhone を操作することはできません。電話のデータの設定はそのまま残ります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "hub 所在的机器上已关闭手机操控功能，所以你的电脑无法操作这台 iPhone。手机数据的设置保持不变。"
+          }
+        }
+      }
+    },
     "Photo": {
       "localizations": {
         "en": {
