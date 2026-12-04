@@ -54,4 +54,13 @@ func TestManifestUIClients(t *testing.T) {
 	if err != nil || bytes.Contains(data, []byte(`"clients"`)) || bytes.Contains(data, []byte(`"fallback_ui"`)) {
 		t.Fatalf("legacy manifest acquired new fields: %s, %v", data, err)
 	}
+
+	m, err = parse("", webPage+`,`+iosPage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err = json.Marshal(m.UIs())
+	if err != nil || bytes.Count(data, []byte(`"fallback_ui"`)) != 1 || !bytes.Contains(data, []byte(`"fallback_ui":"fallback"`)) {
+		t.Fatalf("fallback must marshal as an optional ID string: %s, %v", data, err)
+	}
 }

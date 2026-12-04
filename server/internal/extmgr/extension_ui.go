@@ -804,7 +804,7 @@ func (ps *extensions) tellInvalid(hp *hubExtension, p *extension.Extension) {
 	items := p.Manifest.UIs()
 	var aliases []string
 	for _, item := range items {
-		if item.FallbackUI == "" || ids[item.ID] {
+		if item.FallbackUI.IsZero() || ids[item.ID] {
 			continue
 		}
 		for _, platform := range wire.Platforms {

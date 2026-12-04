@@ -31,7 +31,7 @@ type UIItem struct {
 	// Clients narrows the extension's supported clients. Omitted inherits them.
 	Clients clientPlatforms `json:"clients,omitempty"`
 	// FallbackUI names another full page in the same extension.
-	FallbackUI fallbackUIID `json:"fallback_ui,omitempty"`
+	FallbackUI fallbackUIID `json:"fallback_ui,omitzero"`
 	Hosts      []string     `json:"hosts,omitempty"`
 	// Icon is a nav_page's icon, from UIIcons (each app draws its own); the default when empty.
 	Icon string `json:"icon,omitempty"`

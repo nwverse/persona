@@ -36,7 +36,11 @@ func (c clientPlatforms) check(allowed []string) error {
 	return nil
 }
 
-type fallbackUIID string
+type fallbackUIID struct{ value string }
+
+func (id fallbackUIID) IsZero() bool { return id.value == "" }
+
+func (id fallbackUIID) MarshalJSON() ([]byte, error) { return json.Marshal(id.value) }
 
 func (id *fallbackUIID) UnmarshalJSON(raw []byte) error {
 	var value string
@@ -46,7 +50,7 @@ func (id *fallbackUIID) UnmarshalJSON(raw []byte) error {
 	if !ValidID(value) {
 		return fmt.Errorf("fallback_ui: %q is not a contribution ID", value)
 	}
-	*id = fallbackUIID(value)
+	id.value = value
 	return nil
 }
 
@@ -60,7 +64,7 @@ func (m *Manifest) checkUIClients(items []UIItem) error {
 		if err := item.Clients.check(allowed); err != nil {
 			return fmt.Errorf("%s clients: %w", item.ID, err)
 		}
-		target := string(item.FallbackUI)
+		target := item.FallbackUI.value
 		if target == "" {
 			continue
 		}
@@ -110,10 +114,11 @@ func (m *Manifest) UIFor(items []UIItem, item UIItem, platform string) (UIItem, 
 		return UIItem{}, false
 	}
 	for item.Clients != nil && !slices.Contains(item.Clients, platform) {
-		if item.FallbackUI == "" {
+		target := item.FallbackUI.value
+		if target == "" {
 			return UIItem{}, false
 		}
-		i := slices.IndexFunc(items, func(u UIItem) bool { return u.ID == string(item.FallbackUI) })
+		i := slices.IndexFunc(items, func(u UIItem) bool { return u.ID == target })
 		if i < 0 {
 			return UIItem{}, false
 		}
