@@ -210,7 +210,8 @@ func (n *Node) claudeHistory(q sessionhistory.Query, ownedOnly bool) []sessionhi
 		if err != nil || st.ModTime().UnixMilli() < q.Since.UnixMilli() || (st.Size() < 2048 && !forked[id] && !ownedOnly) {
 			continue // a record last written before the window was not used in it
 		}
-		if own.assistantProject(filepath.Base(filepath.Dir(p))) {
+		// The assistant's conversations are not Agents' work, this node's nor another Persona's on the computer (#22961).
+		if base := filepath.Base(filepath.Dir(p)); own.assistantProject(base) || assistantShapedProject(base) {
 			continue
 		}
 		if !forked[id] && (n.agentFiltered("claude", p) || !unlisted[id] && n.oneShotRun(id, filepath.Base(filepath.Dir(p)), p, st, persona)) {

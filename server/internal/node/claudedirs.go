@@ -282,7 +282,7 @@ func (n *Node) discoverClaudeDirState(resolve func(string) (string, error)) clau
 			defaultReal = real
 		} else if n.blockedBy(dir, real, snapshot.candidates[0].dir, defaultReal, snapshot.blocked) {
 			continue
-		} else if otherPersonaProfile(dir, own) || otherPersonaProfile(real, own) {
+		} else if !candidate.sources["profile"] && (otherPersonaProfile(dir, own) || otherPersonaProfile(real, own)) {
 			continue // another Persona's private profile, found through its claudes or remembered by the hub (#22961)
 		}
 		if snapshot.fresh && n.expiredTemporaryClaudeDir(candidate.dir, real, candidate.sources, snapshot.explicit,

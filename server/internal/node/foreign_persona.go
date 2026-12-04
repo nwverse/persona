@@ -71,6 +71,23 @@ func ownPersonaFor(home string, dataDirs ...string) ownPersona {
 	return o
 }
 
+// assistantShapedProject: base has the shape of some Persona's assistant projects folder (ends in .persona or the former
+// state directory's assistant or health, or is a meeting room's), whichever home it is in: this node's or another
+// Persona's on the computer. For leaving such sessions out of what lists Agents' work; ownPersona.assistantProject
+// says whether it is this node's.
+func assistantShapedProject(base string) bool {
+	if isMeetingRoomProject(base) {
+		return true
+	}
+	former := "-" + nonAlnum.ReplaceAllString(compat.StateDir, "-")
+	for _, suffix := range []string{"--persona-assistant", former + "-assistant", "--persona-health", former + "-health"} {
+		if strings.HasSuffix(base, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
 // projectName is the name Claude Code gives the projects folder of a session started in dir.
 func projectName(dir string) string { return nonAlnum.ReplaceAllString(dir, "-") }
 
