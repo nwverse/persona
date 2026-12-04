@@ -29,9 +29,9 @@ const startID = "0e000000-0000-4000-8000-0000000000aa"
 var effectMethods = []string{"workspace.create", "tab.create", "pane.send_input", "pane.send_text", "pane.send_keys",
 	"agent.prompt", "pane.close", "tab.close"}
 
-// typedStart is the command a start typed into pane (pane.send_input's text, the start file's command): exactly one,
+// startTypedInto is the command a start typed into pane (pane.send_input's text, the start file's command): exactly one,
 // since a second would run a second Agent on the session.
-func typedStart(t *testing.T, f *fakeHerdr, pane string) string {
+func startTypedInto(t *testing.T, f *fakeHerdr, pane string) string {
 	t.Helper()
 	var typed []string
 	for _, c := range callsOf(f, "pane.send_input") {
@@ -215,7 +215,7 @@ func TestHerdrStartInTheProjectsWorkspace(t *testing.T) {
 		tabs[0].Params["focus"] != false {
 		t.Fatalf("tab.create %v, want one unfocused tab in w1 at %s", f.trace("tab.create"), cwd)
 	}
-	assertAgentCommand(t, typedStart(t, f, "w1:p2"), "claude", shellQuote,
+	assertAgentCommand(t, startTypedInto(t, f, "w1:p2"), "claude", shellQuote,
 		append(agentBounds(personaDir(home)), "--session-id", startID, "--permission-mode", "plan", "--effort", "high")...)
 	assertAgentCommand(t, resumeCommand(t, f, "w1:p2"), "claude", dquote,
 		append(agentBounds(personaDir(home)), "--resume", startID, "--permission-mode", "plan", "--effort", "high")...)
@@ -261,7 +261,7 @@ func TestHerdrStartCreatesTheWorkspaceAndResumes(t *testing.T) {
 	if spaces := callsOf(f, "workspace.create"); len(spaces) != 1 || spaces[0].Params["cwd"] != cwd || spaces[0].Params["focus"] != false {
 		t.Fatalf("workspace.create %v, want one unfocused at %s", f.trace("workspace.create"), cwd)
 	}
-	assertAgentCommand(t, typedStart(t, f, "w7:p1"), "work_claude", shellQuote,
+	assertAgentCommand(t, startTypedInto(t, f, "w7:p1"), "work_claude", shellQuote,
 		append(agentBounds(personaDir(home)), "--resume", startID, "--session-id", "")...)
 	assertAgentCommand(t, resumeCommand(t, f, "w7:p1"), "work_claude", dquote, append(agentBounds(personaDir(home)), "--resume", startID)...)
 	if prompted := f.trace("agent.prompt"); len(prompted) != 0 {
@@ -287,7 +287,7 @@ func TestHerdrResumeWithoutTranscriptStartsUnderItsID(t *testing.T) {
 	if err := n.starts.wait(t.Context(), startID); err != nil {
 		t.Fatalf("a successful recovery must not reject subsequent messages with the old start error: %v", err)
 	}
-	assertAgentCommand(t, typedStart(t, f, "w7:p1"), "claude", shellQuote, "--session-id", startID, "--resume", "")
+	assertAgentCommand(t, startTypedInto(t, f, "w7:p1"), "claude", shellQuote, "--session-id", startID, "--resume", "")
 }
 
 // The regression check of #10941, a forged session: a resume of an id this computer never had (no transcript, no start,
@@ -323,7 +323,7 @@ func TestHerdrResumeOfAnIDTheComputerNeverHadIsRefused(t *testing.T) {
 	if _, err := request(t, n, "session.start", map[string]any{"cwd": cwd, "launcher": "claude", "resume_session_id": forged}); err != nil {
 		t.Fatalf("a resume of an id with a record: %v", err)
 	}
-	assertAgentCommand(t, typedStart(t, f, "w7:p1"), "claude", shellQuote, "--session-id", forged, "--resume", "")
+	assertAgentCommand(t, startTypedInto(t, f, "w7:p1"), "claude", shellQuote, "--session-id", forged, "--resume", "")
 }
 
 // The regression check of #10941's rule for an extension's resume: the hub passes on one of a conversation its
@@ -421,7 +421,7 @@ func TestHerdrAnExtensionsResumeOfAnUnlistedChat(t *testing.T) {
 	if err := resume(own); err != nil {
 		t.Fatalf("the extension's own chat its computer no longer lists: %v", err)
 	}
-	assertAgentCommand(t, typedStart(t, f, "w7:p1"), "claude", shellQuote, "--resume", own)
+	assertAgentCommand(t, startTypedInto(t, f, "w7:p1"), "claude", shellQuote, "--resume", own)
 }
 
 // The gate attack on #10941's resume rule, its finding 1: a run started in the health space whose shell left it is
@@ -629,7 +629,7 @@ func TestHerdrOwnersResumeOfAHealthRunIsUnchecked(t *testing.T) {
 	if _, err := request(t, n, "session.start", map[string]any{"cwd": charts, "launcher": "claude", "resume_session_id": run}); err != nil {
 		t.Fatalf("the owner's resume: %v", err)
 	}
-	assertAgentCommand(t, typedStart(t, f, "w7:p1"), "claude", shellQuote, "--resume", run)
+	assertAgentCommand(t, startTypedInto(t, f, "w7:p1"), "claude", shellQuote, "--resume", run)
 }
 
 // A workspace given (a tab next to another agent): the tab opens there. A claude that comes up blocked (a dialog of
@@ -670,7 +670,7 @@ func TestHerdrStartIntoAGivenWorkspaceReturnsOnABlockedClaude(t *testing.T) {
 	const launcher = "/tmp/persona-test/personad launch work_gw"
 	bounds := []string{"--settings", settings[0], "--mcp-config", filepath.Join(personaDir(home), "mcp.json"),
 		"--allowedTools", ownToolsRule, "--model", "m"}
-	assertAgentCommand(t, typedStart(t, f, "w2:p5"), launcher, shellQuote, append(bounds, "--session-id", startID)...)
+	assertAgentCommand(t, startTypedInto(t, f, "w2:p5"), launcher, shellQuote, append(bounds, "--session-id", startID)...)
 	// herdr's restore resumes it through the launcher too, not with a bare `claude --resume` (#1879), with the same
 	// per-start settings and model.
 	assertAgentCommand(t, resumeCommand(t, f, "w2:p5"), launcher, dquote, append(bounds, "--resume", startID)...)
@@ -1014,7 +1014,7 @@ func TestHerdrSendResumesAnOfflineSession(t *testing.T) {
 	if spaces := callsOf(f, "workspace.create"); len(spaces) != 1 || spaces[0].Params["cwd"] != cwd {
 		t.Fatalf("workspace.create %v, want one at %s", f.trace("workspace.create"), cwd)
 	}
-	assertAgentCommand(t, typedStart(t, f, "w7:p1"), "claude", shellQuote, "--resume", sidA)
+	assertAgentCommand(t, startTypedInto(t, f, "w7:p1"), "claude", shellQuote, "--resume", sidA)
 	assertTrace(t, f.trace("agent.prompt", "pane.send_text", "pane.send_keys"), []string{
 		call("agent.prompt", map[string]any{"target": "w7:p1", "text": "go on"}), // the box emptied: no enter
 	})
@@ -1050,7 +1050,7 @@ func TestHerdrSendResumesWithTheHubsLauncher(t *testing.T) {
 			if _, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "go on", "launcher": "work"}); err != nil {
 				t.Fatal(err)
 			}
-			assertAgentCommand(t, typedStart(t, f, "w7:p1"), tc.want, shellQuote, "--resume", sidA)
+			assertAgentCommand(t, startTypedInto(t, f, "w7:p1"), tc.want, shellQuote, "--resume", sidA)
 		})
 	}
 }
