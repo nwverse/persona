@@ -2503,6 +2503,9 @@ func kbUpdateText(args json.RawMessage) string {
 	if u.Pinned != nil {
 		parts = append(parts, *u.Pinned)
 	}
+	if u.CommunicationStyle != nil {
+		parts = append(parts, *u.CommunicationStyle)
+	}
 	parts = append(parts, u.Aliases...)
 	parts = append(parts, u.Tags...)
 	if p := u.Profile; p != nil {

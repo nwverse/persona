@@ -10,22 +10,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // countingPlanHistoryStore counts the plan execution history reads through it.
 type countingPlanHistoryStore struct {
-	Store
+	*repositorystore.Store
 	reads atomic.Int64
 }
 
 func (c *countingPlanHistoryStore) TaskPlansMadeSince(ctx context.Context, since time.Time) ([]db.TaskPlanRow, error) {
 	c.reads.Add(1)
-	if h, ok := c.Store.(planExecutionHistoryStore); ok {
-		return h.TaskPlansMadeSince(ctx, since)
-	}
-	return nil, errTaskPlanHistory
+	return c.Store.TaskPlansMadeSince(ctx, since)
 }
 
 // A task that runs on an existing to-do through task_plan's todo_id keeps that to-do's plan id, which a piece of a
@@ -328,7 +326,7 @@ func TestRemedyWatchSharesTheSweepsPlanHistoryRead(t *testing.T) {
 			}
 			var counting *countingPlanHistoryStore
 			if base != nil {
-				counting = &countingPlanHistoryStore{Store: s.store()}
+				counting = &countingPlanHistoryStore{Store: s.store().(*repositorystore.Store)}
 				s.setStore(func() Store { return counting })
 			}
 			s.superviseWatch(ctx, time.Now())
@@ -341,11 +339,81 @@ func TestRemedyWatchSharesTheSweepsPlanHistoryRead(t *testing.T) {
 					t.Fatalf("the remedy did not end on the sweep: %+v", r)
 				}
 			}
-			// The sweep reads the history once for both tasks instead of once per task; giveUpStart then reads it once
-			// more per remedy it gives up, so the count is one (the sweep's) plus one per expired remedy.
-			if counting != nil && counting.reads.Load() != int64(1+len(plans)) {
-				t.Fatalf("plan execution history reads: %d, want one shared read plus %d give-ups", counting.reads.Load(), len(plans))
+			if counting != nil && counting.reads.Load() != 1 {
+				t.Fatalf("plan execution history reads: %d, want one shared read", counting.reads.Load())
 			}
 		})
 	}
+}
+
+func TestSuperviseTickSharesPlanHistoryRead(t *testing.T) {
+	ctx := t.Context()
+	timings := superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
+	s, _ := newQuietServiceTimed(t, taskRecoveryDatabase(t), timings)
+	task := pendingRecoveryTask(t, s, "")
+	if err := s.superviseTodo(ctx, task.TodoID, "conv1", nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	started := time.Now()
+	if err := s.savePlan(ctx, &TaskPlan{
+		ID: "plan_stuck", Conversation: "conv1", State: planStarted,
+		CreatedAt: started, UpdatedAt: started, Tasks: []PlanTask{task},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	counting := &countingPlanHistoryStore{Store: s.store().(*repositorystore.Store)}
+	s.setStore(func() Store { return counting })
+
+	s.superviseWatch(ctx, started.Add(2*stuckAfter))
+
+	s.readStuckLedger(ctx, func(ledger *stuckLedger) {
+		if ledger.Incidents[task.TodoID] == nil {
+			t.Error("the supervised to-do with an indirect plan binding was not detected as stuck")
+		}
+	})
+	if reads := counting.reads.Load(); reads != 1 {
+		t.Fatalf("plan execution history reads per supervision tick: got %d, want 1", reads)
+	}
+}
+
+func TestSuperviseTickSeesPlanUpdatedByExpiredRemedy(t *testing.T) {
+	ctx := t.Context()
+	timings := superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
+	s, _ := newQuietServiceTimed(t, taskRecoveryDatabase(t), timings)
+	updated := time.Now().Add(-2 * stuckAfter)
+	expiring := pendingRecoveryTask(t, s, "")
+	expiring.Start = &StartRemedy{State: remedying, Until: updated, Reason: "The tab expired."}
+	siblingTodo, err := s.insertTodo(ctx, db.TodoRow{
+		ID: "todo_plan_sibling", Title: "Verify the second change", Origin: "conv1", CreatedAt: updated, UpdatedAt: updated,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sibling := PlanTask{Title: siblingTodo.Title, TodoID: siblingTodo.ID, Machine: "box", Cwd: "/code/app"}
+	for _, task := range []PlanTask{expiring, sibling} {
+		if err := s.superviseTodo(ctx, task.TodoID, "conv1", nil, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plan := &TaskPlan{ID: "plan_siblings", Conversation: "conv1", State: planStarted,
+		CreatedAt: updated, UpdatedAt: updated, Tasks: []PlanTask{expiring, sibling}}
+	if err := s.savePlan(ctx, plan); err != nil {
+		t.Fatal(err)
+	}
+	counting := &countingPlanHistoryStore{Store: s.store().(*repositorystore.Store)}
+	s.setStore(func() Store { return counting })
+
+	s.superviseWatch(ctx, time.Now().Add(stuckAfter/2))
+
+	if todo := todoNow(s, expiring.TodoID); !todo.failedStart() {
+		t.Fatalf("the expired remedy did not fail its start: %+v", todo)
+	}
+	if reads := counting.reads.Load(); reads != 1 {
+		t.Errorf("plan history reads: got %d, want one for the tick and no full read for the write", reads)
+	}
+	s.readStuckLedger(ctx, func(ledger *stuckLedger) {
+		if incident := ledger.Incidents[sibling.TodoID]; incident != nil {
+			t.Errorf("the sibling was reported stuck using the old plan timestamp: %+v", incident)
+		}
+	})
 }
