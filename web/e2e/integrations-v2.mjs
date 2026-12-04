@@ -45,18 +45,19 @@ async function routingScreenshot(page, routing, path) {
   await page.screenshot({ path });
 }
 
-async function legacyPages(page) {
-  for (const [old, query, content] of [
+async function legacyPages(page, viewport) {
+  for (const [old, query, content, capture] of [
     ["/settings?tab=connectors", "?tab=integrations&filter=data", "[data-integrations-list]"],
     ["/settings?tab=channels", "?tab=integrations&filter=channels", "[data-integrations-list]"],
     ["/settings/extensions", "?tab=integrations", "[data-integrations-list]"],
-    ["/settings/sources#inbox-todo-forward", "?tab=integrations&integration=-sources&flow=rules#inbox-todo-forward", '[data-flow-panel="rules"] [data-settings-group="inbox-todo-forward"]'],
-    ["/settings?tab=connectors#lark", "?tab=integrations&integration=builtin%3Alark#lark", '[data-integration-detail="lark"] [data-settings-group="lark-display"]'],
+    ["/settings/sources#inbox-todo-forward", "?tab=integrations&integration=-sources&flow=rules#inbox-todo-forward", '[data-flow-panel="rules"] [data-settings-group="inbox-todo-forward"]', "rules"],
+    ["/settings?tab=connectors#lark", "?tab=integrations&integration=builtin%3Alark#lark", '[data-integration-detail="lark"] [data-settings-group="lark-display"]', "lark"],
   ]) {
     await page.goto(old);
     await page.waitForURL(`/settings${query}`);
     await page.locator(content).first().waitFor();
     await noOverflow(page);
+    if (shots && capture) await page.screenshot({ path: join(shots, `${capture}-${viewport}.png`) });
   }
 }
 
@@ -123,14 +124,22 @@ async function layout(page, width) {
   const list = page.locator("[data-integrations-list-scroll]");
   const detail = page.locator("[data-integrations-detail-scroll]");
   const top = pane => pane.evaluate(el => el.scrollTop);
-  for (const [pane, other] of [[list, detail], [detail, list]]) {
-    const before = await top(pane);
-    const otherBefore = await top(other);
-    await pane.hover();
-    await page.mouse.wheel(0, before > 0 ? -180 : 180);
-    await page.waitForFunction(([selector, old]) => document.querySelector(selector)?.scrollTop !== old,
-      [pane === list ? "[data-integrations-list-scroll]" : "[data-integrations-detail-scroll]", before]);
-    assert.equal(await top(other), otherBefore, "Scrolling one pane moved the other");
+  const viewport = page.viewportSize();
+  // Ensure both panes overflow even with the small mock catalog.
+  await page.setViewportSize({ width, height: 440 });
+  try {
+    for (const [pane, other] of [[list, detail], [detail, list]]) {
+      const before = await top(pane);
+      const otherBefore = await top(other);
+      assert.ok(await pane.evaluate(el => el.scrollHeight > el.clientHeight), "The pane must have content to scroll");
+      await pane.hover();
+      await page.mouse.wheel(0, before > 0 ? -180 : 180);
+      const selector = pane === list ? "[data-integrations-list-scroll]" : "[data-integrations-detail-scroll]";
+      await page.waitForFunction(([selector, old]) => document.querySelector(selector)?.scrollTop !== old, [selector, before]);
+      assert.equal(await top(other), otherBefore, "Scrolling one pane moved the other");
+    }
+  } finally {
+    await page.setViewportSize(viewport);
   }
 }
 
@@ -203,7 +212,10 @@ async function scenario(browser, width, theme) {
     };
     await openNav();
     await page.getByRole("button", { name: /^Integrations & Extensions/ }).click();
-    await page.locator('[data-integration-id="wechat"]').click();
+    const wechat = page.locator('[data-integration-id="wechat"]');
+    await wechat.waitFor();
+    if (shots) await page.screenshot({ path: join(shots, `integrations-${width}-${theme}.png`) });
+    await wechat.click();
     const detail = page.locator('[data-integration-detail="wechat"]');
     const routing = detail.locator("[data-channel-routing]");
     const group = routing.getByRole("radio", { name: /^Per group and topic/ });
@@ -251,7 +263,7 @@ async function scenario(browser, width, theme) {
     assert.equal(await bot.getByRole("button", { name: "Send test", exact: true }).count(), 1);
     await noOverflow(page);
 
-    await legacyPages(page);
+    await legacyPages(page, `${width}-${theme}`);
     for (const test of mixed) {
       await scopedRouting(page, context, requests, test, shots && !test.enabled && test.projection
         ? join(shots, `read-only-${width}-${theme}.png`) : undefined);
