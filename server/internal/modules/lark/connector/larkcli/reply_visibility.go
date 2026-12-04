@@ -86,18 +86,27 @@ func (c *Connector) replyVisibilityPolicy() replyVisibilityPolicy {
 	return c.replyVisibilityPolicyLocked()
 }
 
-func replyDirectChatType(chatType, chatMode string, isGroup *bool) (direct, known, consistent bool) {
+func replyDirectChatType(chatType, chatMode string, isGroup adapter.ChatGroupFlag) (direct, known, consistent bool) {
 	direct, known = directChatType(chatType, chatMode)
-	if isGroup == nil {
+	switch isGroup {
+	case adapter.ChatGroupUnspecified:
 		return direct, known, true
-	}
-	if known && direct == *isGroup {
+	case adapter.ChatGroupTrue:
+		if known && direct {
+			return false, false, false
+		}
+		return false, true, true
+	case adapter.ChatGroupFalse:
+		if known && !direct {
+			return false, false, false
+		}
+		return true, true, true
+	default:
 		return false, false, false
 	}
-	return !*isGroup, true, true
 }
 
-func (p replyVisibilityPolicy) chatExcluded(chatID, chatType, chatMode string, isGroup *bool) bool {
+func (p replyVisibilityPolicy) chatExcluded(chatID, chatType, chatMode string, isGroup adapter.ChatGroupFlag) bool {
 	if !p.enabled {
 		return false
 	}
@@ -116,14 +125,14 @@ func (p replyVisibilityPolicy) chatExcluded(chatID, chatType, chatMode string, i
 }
 
 func (c *Connector) replyChatExcludedLocked(chatID, chatType, chatMode string) bool {
-	return c.replyVisibilityPolicyLocked().chatExcluded(chatID, chatType, chatMode, nil)
+	return c.replyVisibilityPolicyLocked().chatExcluded(chatID, chatType, chatMode, adapter.ChatGroupUnspecified)
 }
 
-func (c *Connector) replyChatExcluded(chatID, chatType, chatMode string, isGroup ...*bool) bool {
+func (c *Connector) replyChatExcluded(chatID, chatType, chatMode string, isGroup ...adapter.ChatGroupFlag) bool {
 	if len(isGroup) > 1 {
 		return true
 	}
-	var group *bool
+	group := adapter.ChatGroupUnspecified
 	if len(isGroup) == 1 {
 		group = isGroup[0]
 	}
@@ -155,7 +164,7 @@ func (c *Connector) replyThingExcludedLocked(thing connectorwire.InboxThing) boo
 	case "group", "mention", connectorwire.OwnerPromiseKind:
 		kind = "group"
 	}
-	return c.replyVisibilityPolicyLocked().chatExcluded(chatID, kind, "", nil)
+	return c.replyVisibilityPolicyLocked().chatExcluded(chatID, kind, "", adapter.ChatGroupUnspecified)
 }
 
 // SetManagedInboxVisibility applies manager.json's central boundary without persisting it in connector options.

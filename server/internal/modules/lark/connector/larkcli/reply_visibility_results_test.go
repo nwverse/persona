@@ -8,8 +8,6 @@ import (
 	adapter "github.com/nwverse/persona/server/internal/modules/lark/larkcli"
 )
 
-func replyVisibilityBool(value bool) *bool { return &value }
-
 func TestReplyVisibilitySearchMessagesFailClosed(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -112,6 +110,8 @@ func TestReplyVisibilitySearchCompatibilityAndMalformedResults(t *testing.T) {
 	}
 	for _, malformed := range []string{
 		`{"messages":[{"chat_id":7,"content":{"text":"MALFORMED-SECRET"}}],"total":1}`,
+		`{"messages":[{"chat_id":"oc_bad_flag","chat_type":"group","is_group":"true","content":{"text":"MALFORMED-SECRET"}}],"total":1}`,
+		`{"messages":[{"chat_id":"oc_bad_flag_num","chat_type":"group","is_group":1,"content":{"text":"MALFORMED-SECRET"}}],"total":1}`,
 		`[{"chat_id":"oc_direct","content":{"text":"MALFORMED-SECRET"}}]`,
 	} {
 		out, err = c.filterReplySearch("messages", json.RawMessage(malformed))
@@ -124,21 +124,45 @@ func TestReplyVisibilitySearchCompatibilityAndMalformedResults(t *testing.T) {
 	if err != nil || strings.Contains(out, "TOP-LEVEL-SECRET") || strings.Contains(out, `"total":50`) {
 		t.Fatalf("unknown result metadata survived filtering: %s, %v", out, err)
 	}
+
+	out, err = c.filterReplySearch("messages", json.RawMessage(`{"messages":[`+
+		`{"message_id":"om_null","chat_id":"oc_null","chat_type":"group","is_group":null,"content":{"text":"NULL-OK"}},`+
+		`{"message_id":"om_true","chat_id":"oc_true","is_group":true,"content":{"text":"TRUE-OK"}},`+
+		`{"message_id":"om_false","chat_id":"oc_false","is_group":false,"content":{"text":"FALSE-DIRECT"}}`+
+		`],"total":3}`))
+	if err != nil {
+		t.Fatalf("null/bool is_group filtering failed: %v", err)
+	}
+	if strings.Contains(out, "FALSE-DIRECT") || !strings.Contains(out, "NULL-OK") || !strings.Contains(out, "TRUE-OK") || !strings.Contains(out, `"is_group":true`) {
+		t.Fatalf("null/bool is_group filtering output unexpected: %s", out)
+	}
+	var nullPage adapter.MessagePage
+	if err := json.Unmarshal([]byte(out), &nullPage); err != nil || len(nullPage.Messages) != 2 || nullPage.Total != 2 {
+		t.Fatalf("null/bool filtered page = %+v, %v", nullPage, err)
+	}
+	if nullPage.Messages[0].IsGroup != adapter.ChatGroupUnspecified || nullPage.Messages[1].IsGroup != adapter.ChatGroupTrue {
+		t.Fatalf("null/bool flags = %+v", nullPage.Messages)
+	}
 }
 
 func TestReplyVisibilityAtMeProjectionKeepsGroupMode(t *testing.T) {
 	page := adapter.ChatListFromMessages([]adapter.Message{
-		{ChatID: "oc_private_group", ChatName: "Visible Group", ChatType: "private", ChatMode: "group", IsGroup: replyVisibilityBool(true)},
-		{ChatID: "oc_conflict_group", ChatName: "CONFLICT-GROUP", ChatType: "group", IsGroup: replyVisibilityBool(false)},
+		{ChatID: "oc_private_group", ChatName: "Visible Group", ChatType: "private", ChatMode: "group", IsGroup: adapter.ChatGroupTrue},
+		{ChatID: "oc_null_group", ChatName: "Null Group", ChatType: "group", IsGroup: adapter.ChatGroupUnspecified},
+		{ChatID: "oc_conflict_group", ChatName: "CONFLICT-GROUP", ChatType: "group", IsGroup: adapter.ChatGroupFalse},
+		{ChatID: "oc_invalid_flag", ChatName: "INVALID-FLAG", ChatType: "group", IsGroup: adapter.ChatGroupFlag(9)},
 	}, 10)
-	if len(page.Chats) != 2 || page.Chats[0].ChatMode != "group" || page.Chats[0].IsGroup == nil || !*page.Chats[0].IsGroup {
+	if len(page.Chats) != 4 || page.Chats[0].ChatMode != "group" || page.Chats[0].IsGroup != adapter.ChatGroupTrue {
 		t.Fatalf("chat projection lost group metadata: %+v", page)
 	}
 	c := testConnector(t, "success")
 	setReplyVisibility(t, c, `{"inbox_exclude_direct_chats":true}`)
 	filtered := c.filterReplyChats(page)
-	if len(filtered.Chats) != 1 || filtered.Total != 1 || filtered.Chats[0].ChatID != "oc_private_group" {
-		t.Fatalf("at_me filtering did not reject conflicting metadata: %+v", filtered)
+	if len(filtered.Chats) != 2 || filtered.Total != 2 || filtered.Chats[0].ChatID != "oc_private_group" || filtered.Chats[1].ChatID != "oc_null_group" {
+		t.Fatalf("at_me filtering did not reject conflicting or invalid metadata: %+v", filtered)
+	}
+	if !c.replyChatExcluded("oc_invalid_flag", "group", "", adapter.ChatGroupFlag(9)) {
+		t.Fatal("out-of-range ChatGroupFlag did not fail closed")
 	}
 }
 
