@@ -3196,6 +3196,37 @@ The main conversation on its configured computer gets `external_sources_read` an
 Both tools use the same canonical references, policies and stored bindings as the HTTP routes. Availability is
 independent of Labs.
 
+### Everyday watch rules API (#21594)
+
+Standing and one-shot watch rules created by `watch_source` (`assistant_external_watches`, #21459) are exposed to
+everyday app UIs through plain-language HTTP endpoints. All routes require full credentials (no extension scopes) and
+apply to the selected assistant manager via `X-Persona-Manager` or `manager`, with the usual default-manager fallback.
+All JSON responses carry `Cache-Control: private, no-store`.
+
+| Method | Route | Contract |
+| --- | --- | --- |
+| GET | `/api/v1/assistant/watches` | Returns `{"watches":[…],"counts":{active,paused,completed,total}}`, ordered active-first then most recently updated. Optional `status` (`active`, `paused`, `completed`) filters `watches`; optional `space` filters by space (omit to list all spaces on the selected manager, pass `space=` for non-space watches only). |
+| POST | `/api/v1/assistant/watches/{id}/pause` | Pauses an active watch and its paired binding, returning `{"watch":{…}}`. Pausing an already paused watch is idempotent (200). Pausing a `completed` one-shot watch returns 409 `watch_already_completed`. |
+| POST | `/api/v1/assistant/watches/{id}/resume` | Resumes a paused watch or re-arms a completed one-shot watch to `active`, returning `{"watch":{…}}`. Resuming an already active watch is idempotent (200). |
+| DELETE | `/api/v1/assistant/watches/{id}` | Deletes the watch rule and cascades to its paired binding and hit receipts, returning 204. |
+
+Each watch item (`assistantwire.ExternalWatchView`) carries plain-language labels localized from `Accept-Language`
+(falling back to the assistant's language) so clients never assemble `external_ref` or expose engineering terms:
+`id`, `title`, `source` (`mail`, `lark`, `github`, `subscription`, …), `source_label`, optional `source_detail`
+(human-readable repository/PR/issue, friendly account/mailbox, or feed host; opaque provider identifiers such as
+`oc_…`, `omt_…`, `acc_…`, `sub_…`, UUIDs, and long numeric/hex tokens are omitted), `senders`, `keywords`, `mentions`,
+`match_summary`, `on_match` (`notify` or `wake`), `on_match_label`, optional `instruction`, `one_shot`,
+`lifecycle_label`, `status` (`active`, `paused`, or `completed`), `status_label`, `trigger_count`,
+optional `last_triggered_at`, `created_at`, `updated_at`, and optional `space` / `space_label`.
+
+**Counts definition**: `counts.active`, `counts.paused`, `counts.completed`, and `counts.total` count every watch rule
+in the requested manager and `space` scope across all statuses, before any `status` query filter is applied.
+
+An invalid `status` query returns 400 `invalid_watch_status`; missing watches return 404 `watch_not_found`; pausing a
+completed one-shot watch returns 409 `watch_already_completed`; non-full credentials return 403 `forbidden`; an
+unavailable store returns 503 `external_watches_unavailable`. Mutations (via HTTP or `watch_source`) and watch match
+deliveries broadcast `assistant_watches` so connected clients reload cleanly.
+
 | Tool action | Arguments and result |
 | --- | --- |
 | Read `list` | Optional exact `external_ref` and a `target_kind` / `target_id` pair filter explicit bindings. Returns `bindings`. |
@@ -3799,6 +3830,7 @@ Server → client:
 | `assistant_labs_seen` | `labs_seen` (string array): the assistant's committed set of seen Labs experiment IDs. The hub stamps `manager` on another manager's update. Clients union the array for that assistant, so a replay or concurrent receipt cannot put an unread indicator back. The normal assistant view supplies the set after a fresh connection. |
 | `assistant_settings` | `manager` identifies the assistant whose to-do Labs flag, folding or attention preferences changed. The hub stamps it for every sender, including the built-in assistant. Clients can re-read `GET /api/v1/assistant` for that manager. |
 | `assistant_notifications` | No payload: the assistant's notification log changed (a `notify_user` alert or a scheduled task's push was recorded, or one was marked handled or unhandled); clients showing Notifications re-read `GET /api/v1/assistant/notifications`. From another manager it carries `manager`, as `assistant_schedule` |
+| `assistant_watches` | No payload: the assistant's external watch rules changed (created, paused, resumed, deleted, or matched); clients showing watches re-read `GET /api/v1/assistant/watches`. From another manager it carries `manager`, as `assistant_schedule` |
 | `health_items` | `{revision:integer}`: the ordered health items changed. Reload GET health items and intake; the default manager also advances the widget revision. See "Health items" |
 | `health_intake` | No payload: a water or protein record was added or undone. Reload `GET /api/v1/assistant/health/intake`; the default manager's update also advances the hub's widget revision, throttled to 15 minutes without changing the fleet. See "Health intake" |
 | `health_strength` | No payload: a strength exercise, set or draft changed, or sets joined a workout. Reload open strength pages and home cards under `-health-intake`. This event does not advance the water/protein widget revision. See "Strength training" |

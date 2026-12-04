@@ -4123,7 +4123,7 @@ Compared item by item with iOS as the reference and Android for comparison. #297
 | Chat history: search, main chat pinned, rename, archive / unarchive | Yes | #297 | `/history` |
 | Menu on sidebar chat rows (pin / unpin, rename, archive, copy session ID, end), pinning | Yes | #2988 | Pins are stored in the current browser (on the device on iOS); no swipe-left to archive (the web has no swipe gestures); row menus on the all-chats page have no pin or end |
 | Switching launcher / model inside a chat | Yes | #433 | The launcher capsule under the input box; the choice does not survive a refresh (iOS also keeps it only in memory) |
-| Scheduled tasks, one-off follow-ups, run history | Yes | #297 | `/routines` |
+| Scheduled tasks, one-off follow-ups, watches, run history | Yes | #297, #21594 | `/routines` |
 | Memory, About me | Yes | #297 | Settings › Assistant |
 | Knowledge base (types, tags, search, entries, tagging, Ask Persona) | Yes | #297 | |
 | "Start Agent" on knowledge base entries | Yes | #433 | Project entries; one step more than iOS: when the project has a code folder and that computer is online, the computer and folder are filled in too. The first message is the verbatim `<persona-context>` (same as iOS) |
