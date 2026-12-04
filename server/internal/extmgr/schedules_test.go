@@ -1,0 +1,602 @@
+package extmgr
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/cronrule"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extension"
+	pserve "github.com/nwverse/persona/server/internal/extension/serve"
+)
+
+// serveSchedulesForTest is the PERSONA_TEST_PLUGIN=schedules fixture program for the arm/pause tests (#13402). It
+// speaks the process protocol and serves the schedule namespace. T8 never dispatches schedule.run; the handler
+// appends every call to SCHEDULE_FIXTURE_CALLS so a test can prove no run was dispatched.
+func serveSchedulesForTest() {
+	callsLog := os.Getenv("SCHEDULE_FIXTURE_CALLS")
+	id := os.Getenv("SCHEDULE_FIXTURE_ID")
+	_ = pserve.Serve(context.Background(), os.Stdin, os.Stdout, pserve.Program{
+		ID:      id,
+		Version: "1.0.0",
+		Namespaces: map[string]pserve.Handler{"schedule": func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+			if method != "run" {
+				return nil, pserve.UnknownMethod(method)
+			}
+			if callsLog != "" {
+				if f, err := os.OpenFile(callsLog, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+					_, _ = f.Write(append(append([]byte{}, params...), '\n'))
+					_ = f.Close()
+				}
+			}
+			return map[string]any{}, nil
+		}},
+	})
+}
+
+// schedulePackageDir writes an installable package declaring schedulesJSON (the raw array of ScheduleItem objects)
+// with the test binary as its RPC program under the PERSONA_TEST_PLUGIN=schedules branch. It returns the package
+// directory and the path the fixture would append schedule.run calls to.
+func schedulePackageDir(t *testing.T, id, version, schedulesJSON string) (dir, calls string) {
+	t.Helper()
+	dir = t.TempDir()
+	calls = filepath.Join(dir, "schedule-calls")
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := fmt.Sprintf(`{"manifest_version":1,"id":%q,"name":"Schedule %s","version":%q,
+		"engines":{"extension_protocol":1},"activation_events":["on_startup","on_call"],
+		"runtime":{"command":{%q:"schedule"},"env":{"SCHEDULE_FIXTURE_ID":%q,"SCHEDULE_FIXTURE_CALLS":%q}},
+		"contributes":{"schedules":%s}}`,
+		id, id, version, runtime.GOOS+"-"+runtime.GOARCH, id, calls, schedulesJSON)
+	if err := os.WriteFile(filepath.Join(dir, extension.ManifestFile), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wrapper := fmt.Sprintf("#!/bin/sh\nPERSONA_TEST_PLUGIN=schedules exec %q \"$@\"\n", self)
+	if err := os.WriteFile(filepath.Join(dir, "schedule"), []byte(wrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir, calls
+}
+
+// installScheduleForTest installs a schedules package through the manager's preview/install routes.
+func installScheduleForTest(t *testing.T, h *Manager, id, schedulesJSON string) string {
+	t.Helper()
+	dir, calls := schedulePackageDir(t, id, "1.0.0", schedulesJSON)
+	installForTest(t, h, dir)
+	return calls
+}
+
+// newTestScheduleScheduler replaces h's scheduler with one backed by the in-memory store and a fixed clock. The
+// returned clock is shared with the store so lease/pause timestamps are deterministic.
+func newTestScheduleScheduler(t *testing.T, h *Manager) (*scheduler, *memScheduleStore, *scheduleTestClock) {
+	t.Helper()
+	clk := &scheduleTestClock{t: time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)}
+	mem := newMemScheduleStore(clk.now)
+	s := newScheduler(h)
+	s.store = mem
+	s.now = clk.now
+	h.schedules = s
+	return s, mem, clk
+}
+
+func scheduleKey(extensionID, contribution string) db.ExtensionScheduleKey {
+	return db.ExtensionScheduleKey{Extension: extensionID, Contribution: contribution}
+}
+
+func scheduleRowMap(t *testing.T, mem *memScheduleStore) map[db.ExtensionScheduleKey]db.ExtensionScheduleRow {
+	t.Helper()
+	rows, err := mem.ExtensionSchedules(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := make(map[db.ExtensionScheduleKey]db.ExtensionScheduleRow, len(rows))
+	for _, r := range rows {
+		out[r.ExtensionScheduleKey] = r
+	}
+	return out
+}
+
+func seedMemScheduleRuns(t *testing.T, mem *memScheduleStore, key db.ExtensionScheduleKey, records ...json.RawMessage) {
+	t.Helper()
+	raw, err := json.Marshal(records)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mem.mu.Lock()
+	defer mem.mu.Unlock()
+	row, ok := mem.rows[key]
+	if !ok {
+		t.Fatalf("seed runs: no row %+v", key)
+	}
+	row.Runs = raw
+}
+
+func memScheduleRecordCount(t *testing.T, row db.ExtensionScheduleRow) int {
+	t.Helper()
+	var records []json.RawMessage
+	if err := json.Unmarshal(row.Runs, &records); err != nil {
+		t.Fatalf("unmarshal runs %s: %v", row.Runs, err)
+	}
+	return len(records)
+}
+
+// The basic arm: an interval job's first due is now + every minutes and the trigger identity is canonical.
+func TestScheduleReconcileArmsInterval(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	h.opts.Timezone = func() string { return "UTC" }
+	s, mem, clk := newTestScheduleScheduler(t, h)
+	calls := installScheduleForTest(t, h, "sched-every", `[{"id":"water","title":"Water reminders","every_minutes":5}]`)
+
+	// The PERSONA_TEST_PLUGIN=schedules fixture is a real RPC program: it must start and complete initialize.
+	hp := h.extensions.get("sched-every")
+	if hp == nil || hp.proc == nil {
+		t.Fatal("schedule fixture program was not started")
+	}
+	readyCtx, readyCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer readyCancel()
+	if err := hp.proc.Wait(readyCtx); err != nil {
+		state, why := hp.proc.Status()
+		t.Fatalf("schedule fixture did not become ready: %v; proc state=%s why=%q hp.status=%q hp.err=%q",
+			err, state, why, hp.status, hp.err)
+	}
+
+	s.reconcile(context.Background())
+
+	key := scheduleKey("sched-every", "water")
+	row := memScheduleRow(t, mem, key)
+	if row.Trigger != "every:5" {
+		t.Fatalf("trigger = %q, want every:5", row.Trigger)
+	}
+	if want := clk.now().Add(5 * time.Minute); !row.NextDue.Equal(want) {
+		t.Fatalf("next_due = %v, want %v (now+5m)", row.NextDue, want)
+	}
+	if !row.PausedAt.IsZero() || row.InstalledAt.IsZero() {
+		t.Fatalf("armed row has pause/install fields wrong: %+v", row)
+	}
+	s.mu.Lock()
+	job, ok := s.jobs[key]
+	s.mu.Unlock()
+	if !ok {
+		t.Fatal("job was not saved in the scheduler map")
+	}
+	if job.ext != "sched-every" || job.item.ID.String() != "water" || job.trigger.canonical() != "every:5" {
+		t.Fatalf("saved job = %+v", job)
+	}
+	// T8 dispatches nothing: the fixture must never have seen schedule.run.
+	if _, err := os.Stat(calls); !os.IsNotExist(err) {
+		t.Fatalf("schedule.run was dispatched in the arm slice: stat %v", err)
+	}
+}
+
+// A cron job arms at the next match in the owner's time zone.
+func TestScheduleReconcileArmsCronInOwnerZone(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	h.opts.Timezone = func() string { return "Asia/Shanghai" }
+	s, mem, clk := newTestScheduleScheduler(t, h)
+	installScheduleForTest(t, h, "sched-cron", `[{"id":"digest","title":"Morning check","cron":"0 7 * * 1-5"}]`)
+
+	s.reconcile(context.Background())
+
+	key := scheduleKey("sched-cron", "digest")
+	row := memScheduleRow(t, mem, key)
+	rule, err := cronrule.Parse("0 7 * * 1-5", extension.ScheduleMinMinutes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := rule.Next(clk.now(), h.userLocation())
+	if !row.NextDue.Equal(want) {
+		t.Fatalf("cron next_due = %v, want next match %v in %s", row.NextDue, want, h.userLocation())
+	}
+	if row.Trigger != "cron:0 7 * * 1-5" {
+		t.Fatalf("trigger = %q", row.Trigger)
+	}
+}
+
+// Disabling the extension pauses the row but keeps it and its run history; re-enabling re-arms from the new now
+// with no catch-up to the time it was off.
+func TestScheduleReconcileDisablePausesAndReArmsFromNow(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	s, mem, clk := newTestScheduleScheduler(t, h)
+	installScheduleForTest(t, h, "sched-off", `[{"id":"water","title":"Water","every_minutes":5}]`)
+	ctx := context.Background()
+
+	s.reconcile(ctx)
+	key := scheduleKey("sched-off", "water")
+	seedMemScheduleRuns(t, mem, key, json.RawMessage(`{"run":"old-run","status":"ok","attempt":1}`))
+	firstDue := memScheduleRow(t, mem, key).NextDue
+
+	// The owner switches the whole extension off.
+	clk.advance(time.Hour)
+	if err := h.extensions.reg.SetEnabled(ctx, "sched-off", false, "test"); err != nil {
+		t.Fatal(err)
+	}
+	s.reconcile(ctx)
+	paused := memScheduleRow(t, mem, key)
+	if paused.PausedAt.IsZero() {
+		t.Fatal("disabled extension's job was not paused")
+	}
+	if !paused.NextDue.IsZero() {
+		t.Fatalf("paused row keeps next_due %v", paused.NextDue)
+	}
+	if got := memScheduleRecordCount(t, paused); got != 1 {
+		t.Fatalf("pause dropped history: %d records", got)
+	}
+	if rows := scheduleRowMap(t, mem); len(rows) != 1 {
+		t.Fatalf("pause must keep the row, got %d rows", len(rows))
+	}
+
+	// Back on two hours after the pause: the first due is the new now + 5m, never the old pointer.
+	clk.advance(2 * time.Hour)
+	if err := h.extensions.reg.SetEnabled(ctx, "sched-off", true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	s.reconcile(ctx)
+	rearmed := memScheduleRow(t, mem, key)
+	if !rearmed.PausedAt.IsZero() {
+		t.Fatal("re-enabled job is still paused")
+	}
+	wantDue := clk.now().Add(5 * time.Minute)
+	if !rearmed.NextDue.Equal(wantDue) {
+		t.Fatalf("re-arm next_due = %v, want %v (new now + 5m); old first due was %v", rearmed.NextDue, wantDue, firstDue)
+	}
+	if rearmed.NextDue.Equal(firstDue) {
+		t.Fatal("re-arm reused the old next_due: catch-up happened")
+	}
+	if got := memScheduleRecordCount(t, rearmed); got != 1 {
+		t.Fatalf("re-arm lost history: %d records", got)
+	}
+}
+
+// Switching one job's contribution off removes it from the effective manifest and pauses only that row; switching
+// it back on re-arms from the new now.
+func TestScheduleReconcileContributionSwitch(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	s, mem, clk := newTestScheduleScheduler(t, h)
+	installScheduleForTest(t, h, "sched-switch", `[
+		{"id":"water","title":"Water","every_minutes":5},
+		{"id":"other","title":"Other","every_minutes":10}]`)
+	ctx := context.Background()
+
+	s.reconcile(ctx)
+	water := scheduleKey("sched-switch", "water")
+	other := scheduleKey("sched-switch", "other")
+	seedMemScheduleRuns(t, mem, water, json.RawMessage(`{"run":"w","status":"ok","attempt":1}`))
+
+	if err := h.extensions.reg.SetContribution(ctx, "sched-switch", "schedules", "water", false, "test"); err != nil {
+		t.Fatal(err)
+	}
+	clk.advance(30 * time.Minute)
+	s.reconcile(ctx)
+
+	waterRow := memScheduleRow(t, mem, water)
+	if waterRow.PausedAt.IsZero() || !waterRow.NextDue.IsZero() {
+		t.Fatalf("switched-off job not paused: %+v", waterRow)
+	}
+	if got := memScheduleRecordCount(t, waterRow); got != 1 {
+		t.Fatal("contribution switch-off dropped the run history")
+	}
+	otherRow := memScheduleRow(t, mem, other)
+	if !otherRow.PausedAt.IsZero() || otherRow.Trigger != "every:10" {
+		t.Fatalf("the other job must stay armed: %+v", otherRow)
+	}
+
+	if err := h.extensions.reg.SetContribution(ctx, "sched-switch", "schedules", "water", true, "test"); err != nil {
+		t.Fatal(err)
+	}
+	clk.advance(time.Hour)
+	s.reconcile(ctx)
+	waterRow = memScheduleRow(t, mem, water)
+	if !waterRow.PausedAt.IsZero() {
+		t.Fatal("switched-back job still paused")
+	}
+	if want := clk.now().Add(5 * time.Minute); !waterRow.NextDue.Equal(want) {
+		t.Fatalf("re-arm after switch = %v, want %v", waterRow.NextDue, want)
+	}
+	if got := memScheduleRecordCount(t, waterRow); got != 1 {
+		t.Fatal("re-arm after switch lost history")
+	}
+}
+
+// An upgrade that changes only the timing re-arms with the new trigger identity and keeps the run history.
+func TestScheduleReconcileUpgradeTriggerChangeKeepsRuns(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	s, mem, clk := newTestScheduleScheduler(t, h)
+	dir, _ := schedulePackageDir(t, "sched-up", "1.0.0", `[{"id":"job","title":"Job","every_minutes":5}]`)
+	installForTest(t, h, dir)
+	ctx := context.Background()
+
+	s.reconcile(ctx)
+	key := scheduleKey("sched-up", "job")
+	if row := memScheduleRow(t, mem, key); row.Trigger != "every:5" {
+		t.Fatalf("initial trigger = %q", row.Trigger)
+	}
+	seedMemScheduleRuns(t, mem, key, json.RawMessage(`{"run":"kept","status":"ok","attempt":1}`))
+
+	// The upgraded package changes every_minutes 5 -> 15; the job id and installed_at stay.
+	manifest := fmt.Sprintf(`{"manifest_version":1,"id":"sched-up","name":"Schedule sched-up","version":"1.1.0",
+		"engines":{"extension_protocol":1},"activation_events":["on_call"],
+		"runtime":{"command":{%q:"schedule"}},
+		"contributes":{"schedules":[{"id":"job","title":"Job","every_minutes":15}]}}`,
+		runtime.GOOS+"-"+runtime.GOARCH)
+	if err := os.WriteFile(filepath.Join(dir, extension.ManifestFile), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pv, err := h.extensions.reg.Preview(ctx, "dir:"+dir, "sched-up")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.installExtensionPlan(ctx, "sched-up", pv.ID, pv.Digest, nil, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.extensions.reg.Get("sched-up").Manifest.Schedules(); len(got) != 1 || got[0].EveryMinutes != 15 {
+		t.Fatalf("upgraded manifest schedules = %+v", got)
+	}
+
+	clk.advance(10 * time.Minute)
+	s.reconcile(ctx)
+	row := memScheduleRow(t, mem, key)
+	if row.Trigger != "every:15" {
+		t.Fatalf("trigger after upgrade = %q, want every:15", row.Trigger)
+	}
+	if want := clk.now().Add(15 * time.Minute); !row.NextDue.Equal(want) {
+		t.Fatalf("re-arm next_due = %v, want %v", row.NextDue, want)
+	}
+	if got := memScheduleRecordCount(t, row); got != 1 {
+		t.Fatalf("timing upgrade must keep history, got %d records", got)
+	}
+}
+
+// A reinstall that gives the extension a new installed_at resets the run history while arming afresh.
+func TestScheduleReconcileReinstallResetsHistory(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	s, mem, clk := newTestScheduleScheduler(t, h)
+	installScheduleForTest(t, h, "sched-reinstall", `[{"id":"job","title":"Job","every_minutes":5}]`)
+	ctx := context.Background()
+
+	s.reconcile(ctx)
+	key := scheduleKey("sched-reinstall", "job")
+	seedMemScheduleRuns(t, mem, key,
+		json.RawMessage(`{"run":"old-1","status":"ok","attempt":1}`),
+		json.RawMessage(`{"run":"old-2","status":"failed","attempt":1,"error_code":"boom"}`))
+	if got := memScheduleRecordCount(t, memScheduleRow(t, mem, key)); got != 2 {
+		t.Fatalf("seed history = %d", got)
+	}
+
+	// A reinstall records a new InstalledAt for the same id (the registry's fromRow/record path).
+	p := h.extensions.reg.Get("sched-reinstall")
+	if p == nil {
+		t.Fatal("extension missing from registry")
+	}
+	p.Record.InstalledAt = clk.now().Add(24 * time.Hour)
+	clk.advance(time.Minute)
+	s.reconcile(ctx)
+
+	row := memScheduleRow(t, mem, key)
+	if got := memScheduleRecordCount(t, row); got != 0 {
+		t.Fatalf("reinstall must empty the run history, got %d records (%s)", got, row.Runs)
+	}
+	if want := clk.now().Add(5 * time.Minute); !row.NextDue.Equal(want) {
+		t.Fatalf("reinstall arm next_due = %v, want %v", row.NextDue, want)
+	}
+}
+
+// Uninstalling deletes the extension's schedule rows through the registry change hook.
+func TestScheduleReconcileUninstallDeletesRows(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	s, mem, _ := newTestScheduleScheduler(t, h)
+	calls := installScheduleForTest(t, h, "sched-del", `[{"id":"job","title":"Job","every_minutes":5}]`)
+	ctx := context.Background()
+	s.reconcile(ctx)
+	key := scheduleKey("sched-del", "job")
+	seedMemScheduleRuns(t, mem, key, json.RawMessage(`{"run":"gone","status":"ok","attempt":1}`))
+	if _, err := mem.ExtensionSchedules(ctx, "sched-del"); err != nil {
+		t.Fatal(err)
+	}
+
+	code, out := call(t, h.routes(), "DELETE", "/api/v1/extensions/sched-del/-/", h.cfg.Token, "")
+	if code != 200 {
+		t.Fatalf("uninstall: %d %v", code, out)
+	}
+	if rows, err := mem.ExtensionSchedules(ctx, "sched-del"); err != nil || len(rows) != 0 {
+		t.Fatalf("after uninstall rows=%d err=%v", len(rows), err)
+	}
+	if rows := scheduleRowMap(t, mem); len(rows) != 0 {
+		t.Fatalf("other rows remain: %+v", rows)
+	}
+	if _, err := os.Stat(calls); !os.IsNotExist(err) {
+		t.Fatalf("schedule.run dispatched during the arm slice: %v", err)
+	}
+}
+
+// A registry change that renames an id deletes the old id's rows (the new id's rows are reconciled separately).
+func TestScheduleChangedRenameDeletesOldRows(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	s, mem, _ := newTestScheduleScheduler(t, h)
+	installScheduleForTest(t, h, "sched-new", `[{"id":"job","title":"Job","every_minutes":5}]`)
+	ctx := context.Background()
+	s.reconcile(ctx)
+	newKey := scheduleKey("sched-new", "job")
+	if _, ok := scheduleRowMap(t, mem)[newKey]; !ok {
+		t.Fatal("new-id row not armed")
+	}
+	oldKey := scheduleKey("sched-old", "job")
+	if err := mem.ArmExtensionSchedule(ctx, db.ExtensionScheduleRow{
+		ExtensionScheduleKey: oldKey, InstalledAt: time.Now(), Trigger: "every:5", NextDue: time.Now().Add(5 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// The registry emits a renamed change: c.ID is the new public id (still registered), Old is the previous
+	// snapshot carrying the old id and the real manifest the change machinery reads.
+	current := h.extensions.reg.Get("sched-new")
+	if current == nil {
+		t.Fatal("sched-new missing")
+	}
+	oldSnapshot := *current
+	oldSnapshot.Record = current.Record
+	oldSnapshot.Record.ID = "sched-old"
+	h.extensions.changed(extension.Change{
+		ID:   "sched-new",
+		Kind: "renamed",
+		Old:  &oldSnapshot,
+	})
+
+	if rows, err := mem.ExtensionSchedules(ctx, "sched-old"); err != nil || len(rows) != 0 {
+		t.Fatalf("old-id rows after rename: %d err=%v", len(rows), err)
+	}
+	if _, ok := scheduleRowMap(t, mem)[newKey]; !ok {
+		t.Fatal("new-id rows must survive a rename")
+	}
+}
+
+// An extension the registry marks with a Problem (cannot run on this hub: incompatible engine, missing package or an
+// unresolved setup blocker) is not a runnable job, so its row pauses; clearing the problem re-arms it.
+func TestScheduleReconcileProblemPauses(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	s, mem, clk := newTestScheduleScheduler(t, h)
+	installScheduleForTest(t, h, "sched-setup", `[{"id":"job","title":"Job","every_minutes":5}]`)
+	ctx := context.Background()
+	s.reconcile(ctx)
+	key := scheduleKey("sched-setup", "job")
+	seedMemScheduleRuns(t, mem, key, json.RawMessage(`{"run":"kept","status":"ok","attempt":1}`))
+
+	p := h.extensions.reg.Get("sched-setup")
+	if p == nil {
+		t.Fatal("extension missing")
+	}
+	p.Problem = "extension-status.package_missing" // the registry's not-runnable marker (needs setup / cannot run)
+	clk.advance(time.Minute)
+	s.reconcile(ctx)
+	paused := memScheduleRow(t, mem, key)
+	if paused.PausedAt.IsZero() {
+		t.Fatal("a problem extension's job was not paused")
+	}
+	if got := memScheduleRecordCount(t, paused); got != 1 {
+		t.Fatal("pause on problem dropped history")
+	}
+
+	p.Problem = ""
+	clk.advance(time.Hour)
+	s.reconcile(ctx)
+	rearmed := memScheduleRow(t, mem, key)
+	if !rearmed.PausedAt.IsZero() || !rearmed.NextDue.Equal(clk.now().Add(5*time.Minute)) {
+		t.Fatalf("clearing the problem did not re-arm from now: %+v", rearmed)
+	}
+}
+
+// The loop waits on h.started, reconciles immediately, and wakes at once when a registry change kicks it; it stops
+// when its context ends.
+func TestScheduleLoopWakesOnRegistryChange(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	_, mem, _ := newTestScheduleScheduler(t, h)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	// newTestManager already closed h.started, so the loop's start gate is open.
+
+	done := make(chan struct{})
+	go func() {
+		h.scheduleLoop(ctx)
+		close(done)
+	}()
+
+	calls := installScheduleForTest(t, h, "sched-loop", `[{"id":"job","title":"Job","every_minutes":5}]`)
+	waitLong(t, "the schedule loop armed the installed job after the change kick", func() bool {
+		rows, err := mem.ExtensionSchedules(context.Background(), "")
+		return err == nil && len(rows) == 1 && rows[0].Extension == "sched-loop" && rows[0].Contribution == "job"
+	})
+	if _, err := os.Stat(calls); !os.IsNotExist(err) {
+		t.Fatalf("the arm loop dispatched schedule.run: %v", err)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scheduleLoop did not stop after cancel")
+	}
+}
+
+// A Manager whose store does not implement scheduleStore (the plain test store) makes the loop log and return
+// instead of panicking.
+func TestScheduleLoopIdleWithoutScheduleStore(t *testing.T) {
+	h := newTestManager(t) // h.started is already closed; h.store is nil
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		h.scheduleLoop(ctx)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("scheduleLoop should return when the store has no schedule tables")
+	}
+}
+
+// The wait math picks the earliest due/lease wake, caps to the tick and floors at one second, and ignores paused rows.
+func TestScheduleWait(t *testing.T) {
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	key := scheduleKey("ext", "job")
+	if d := scheduleWait(now, nil); d != scheduleTick {
+		t.Fatalf("no rows wait = %v, want %v", d, scheduleTick)
+	}
+	rows := []db.ExtensionScheduleRow{{ExtensionScheduleKey: key, NextDue: now.Add(500 * time.Millisecond)}}
+	if d := scheduleWait(now, rows); d != time.Second {
+		t.Fatalf("near due wait = %v, want 1s floor", d)
+	}
+	rows = []db.ExtensionScheduleRow{{ExtensionScheduleKey: key, NextDue: now.Add(-time.Second)}}
+	if d := scheduleWait(now, rows); d != time.Second {
+		t.Fatalf("overdue wait = %v, want 1s floor", d)
+	}
+	rows = []db.ExtensionScheduleRow{{ExtensionScheduleKey: key, NextDue: now.Add(5 * time.Minute)}}
+	if d := scheduleWait(now, rows); d != scheduleTick {
+		t.Fatalf("far due wait = %v, want tick cap", d)
+	}
+	rows = []db.ExtensionScheduleRow{
+		{ExtensionScheduleKey: key, PausedAt: now, NextDue: now.Add(time.Second)},
+	}
+	if d := scheduleWait(now, rows); d != scheduleTick {
+		t.Fatalf("paused row wait = %v, want tick", d)
+	}
+	rows = []db.ExtensionScheduleRow{
+		{ExtensionScheduleKey: key, NextDue: now.Add(5 * time.Minute)},
+		{ExtensionScheduleKey: scheduleKey("ext", "leased"), LeaseToken: "tok", LeaseUntil: now.Add(20 * time.Second)},
+	}
+	if d := scheduleWait(now, rows); d != 20*time.Second {
+		t.Fatalf("lease wake wait = %v, want 20s", d)
+	}
+}
+
+// The trigger constructor maps manifest items to the canonical identity and first-occurrence rule.
+func TestScheduleTriggerFromItem(t *testing.T) {
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	loc := time.UTC
+	trig, err := scheduleTriggerFromItem(wire.ScheduleItem{ID: "a", EveryMinutes: 30, Durable: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if trig.canonical() != "every:30" || !trig.first(now, loc).Equal(now.Add(30*time.Minute)) || !trig.durable || trig.isCron {
+		t.Fatalf("interval trigger = %+v", trig)
+	}
+	trig, err = scheduleTriggerFromItem(wire.ScheduleItem{ID: "b", Cron: "@daily"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Expr keeps the alias as written (the parsed fields carry the expansion); canonical is the stored identity.
+	if !trig.isCron || trig.canonical() != "cron:@daily" {
+		t.Fatalf("alias cron trigger = %+v canonical %q", trig, trig.canonical())
+	}
+	if _, err := scheduleTriggerFromItem(wire.ScheduleItem{ID: "c", Cron: "not a cron"}); err == nil {
+		t.Fatal("unparsable cron was accepted")
+	}
+}

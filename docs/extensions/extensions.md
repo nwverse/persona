@@ -1133,7 +1133,28 @@ A manifest declares at most 8 jobs. The hub validates every item strictly (unkno
 
 Consent and switches: schedules are an agreed permission. The install preview shows a **Runs on a schedule** line in the request language, listing each job as `title (rule words)` — interval minutes that divide a day or an hour read as days or hours ("Every 30 minutes", "Every hour", "Every 2 days"), and a cron rule uses the shared cron description ("At 09:00, Monday through Friday"), falling back to "On a custom schedule". The job ids are part of the permission digest (`schedules`, sorted; omitted when the manifest declares none, so digests of existing manifests are unchanged). An upgrade that adds a job id shows **Runs on a new schedule** naming only the new jobs and needs confirmation; changing only an existing job's `every_minutes`, `cron` or `durable`, or its title, asks again for nothing. Each job is itself a contribution `<point>/<id>` and appears in the extension's contributions list with the existing per-contribution switch; switching a job off (or disabling the extension) stops it while keeping its declaration and history.
 
-This slice declares, validates, translates and discloses the point only. The manager-side scheduler that arms rows, claims occurrences with a database lease, calls `schedule.run` on the extension's program and records run state and the owner-facing Automatic runs details are added by the later slices of #13402 (storage, planner, runner and the details view); until then no declared job runs.
+#### When a job is on
+
+The extension manager keeps one row per declared job in the `extension_schedules` table (primary key `(extension, contribution)`, with the trigger identity, the first/next due time, the pause mark, the fenced lease and the newest-first run history capped at 20 records). Its scheduler reconciles those rows with the registry on every registry change and every 30 seconds. A job is armed — its row inserted or refreshed with `trigger` (`every:<n>` or `cron:<expr>`; the `durable` flag is deliberately not part of the identity) and `next_due` — only when every runnable condition holds (design 7.1):
+
+- the extension is listed by the registry, so it is installed and not dormant because its module is switched off;
+- the extension's master switch is on (`Record.Enabled`);
+- the registry reports no problem for it — an incompatible engine, a missing package or another cannot-run blocker, including a setup state the registry records;
+- its manifest runtime speaks the process protocol (`Runtime.SpeaksRPC()`);
+- the job's own contribution switch is on, so the item is in the effective manifest `Manifest.Schedules()` (the manifest with switched-off contributions removed);
+- its rule parses with the same `cronrule` parser and the 5-minute minimum gap used at validation.
+
+The first due time is the current instant plus `every_minutes` for an interval, or the next cron match after now in the owner's time zone. The reconcile transitions (design 7.2) are:
+
+- **Paused, row and history kept:** the extension is disabled, the job's contribution is switched off, the extension needs setup or has a problem, its module is off (dormant), or an upgrade drops the job. The row gets `paused_at = now` and `next_due` cleared; nothing runs and the extension's data is untouched. A repeated reconcile keeps the first pause time.
+- **Re-armed from now without catch-up:** the extension is re-enabled, the contribution switched back on, setup resolved, the module switched on, or the job present again after a rollback. The paused row is armed again with `next_due` computed at the current instant, so the time it was off is never made up.
+- **Trigger changed by an upgrade:** `every_minutes` or `cron` changed for an existing job id re-arms from now under the new canonical trigger; the run history is kept because `installed_at` is unchanged. Changing only `durable` does not re-arm.
+- **Reinstall with a new `installed_at`:** the row is armed afresh and the store empties its run history (the upsert resets history when `installed_at` differs).
+- **Deleted on uninstall or rename:** an uninstalled extension's rows are deleted explicitly — they are host bookkeeping, not the owner's data, and the extension's own data still follows its `keep_data` choice. A rename deletes the old id's rows; the new id's jobs arm under the new registry id.
+
+The loop starts only after the manager has loaded its extensions (it waits on the manager's `started` gate), wakes immediately on a registry change through a one-slot coalescing kick, and otherwise reconciles on the 30-second beat; its sleep is the earliest `next_due` of a non-paused row (or `lease_until` of a leased row) minus now, capped to 30 seconds and floored at one second. A manager whose store has no `extension_schedules` table logs once and idles. A mesh member reconciles the same way and keeps its rows; it only skips claiming runs, as the assistant's scheduled tasks do on members.
+
+This slice lands the declaration, consent and disclosure (above) and the arm/pause/delete loop described here; it never claims a row and never calls `schedule.run`. Claiming occurrences under the database lease, dispatching the run to the extension's program, recording outcomes and the owner-facing Automatic runs details are the later #13402 slices; until the runner lands, no declared job is dispatched.
 
 ### Inbox scopes
 
