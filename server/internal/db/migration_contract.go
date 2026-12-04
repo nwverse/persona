@@ -4,9 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 // ErrContractMigration reports that an embedded migration contains non-expand-only DDL that can break N-1 builds
@@ -47,37 +48,37 @@ const (
 )
 
 var (
-	reDollarTag      = regexp.MustCompile(`^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$`)
-	reCreateTable    = regexp.MustCompile(`(?i)^\s*create\s+(?:(temporary|temp|unlogged)\s+)?table\s+(?:if\s+not\s+exists\s+)?` + sqlTableNamePat + `\s*\(`)
-	reDropTable      = regexp.MustCompile(`(?is)^\s*drop\s+table\s+(?:if\s+exists\s+)?(.*?)(?:\s+(?:cascade|restrict))?\s*$`)
-	reTruncateTable  = regexp.MustCompile(`(?i)^\s*truncate\s+(?:table\s+)?(?:only\s+)?` + sqlTableNamePat)
-	reAlterTableHead = regexp.MustCompile(`(?is)^\s*alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?` + sqlTableNamePat + `\s+(.*)$`)
-	reDoBlock        = regexp.MustCompile(`(?i)^\s*do\b`)
-	reCreateFunc     = regexp.MustCompile(`(?i)^\s*create\s+(?:or\s+replace\s+)?(?:function|procedure)\b`)
-	reInlineCheck    = regexp.MustCompile(`(?i)\b(?:constraint\s+` + sqlIdentPat + `\s+)?check\s*\(`)
-	reCheckIn        = regexp.MustCompile(`(?is)^\s*(?:\(\s*)*` + sqlIdentPat + `\s+in\s*\(([^)]*)\)\s*(?:\)\s*)*$`)
-	reStringLiteral  = regexp.MustCompile(`'((?:[^']|'')*)'`)
-	reLeadingWord    = regexp.MustCompile(`^([A-Za-z_]*)`)
-	rePlpgsqlWrap    = regexp.MustCompile(`(?is)^(?:declare\b.*?\bbegin|begin|else|loop|end\s+if|end\s+loop|if\b.*?\bthen)\s+`)
-	reColDef         = regexp.MustCompile(`(?s)^\s*` + sqlIdentPat + `\s+(.*)$`)
-	reHasDefault     = regexp.MustCompile(`(?i)\bdefault\b`)
-	reHasGenerated   = regexp.MustCompile(`(?i)\bgenerated\s+always\s+as\s*\(`)
-	reHasNotNull     = regexp.MustCompile(`(?i)\bnot\s+null\b`)
-	reTablePK        = regexp.MustCompile(`(?i)^constraint\s+` + sqlIdentPat + `\s+primary\s+key\b`)
-	reTableCheck     = regexp.MustCompile(`(?i)^(?:constraint\s+` + sqlIdentPat + `\s+)?check\s*\(`)
-	reRenameTable    = regexp.MustCompile(`(?i)^rename\s+to\s+` + sqlTableNamePat + `\s*$`)
-	reRenameConstr   = regexp.MustCompile(`(?i)^rename\s+constraint\s+` + sqlIdentPat + `\s+to\s+` + sqlIdentPat + `\s*$`)
-	reRenameColumn   = regexp.MustCompile(`(?i)^rename\s+(?:column\s+)?` + sqlIdentPat + `\s+to\s+` + sqlIdentPat + `\s*$`)
-	reDropConstraint = regexp.MustCompile(`(?i)^drop\s+constraint\s+(?:if\s+exists\s+)?` + sqlIdentPat)
-	reDropColumn     = regexp.MustCompile(`(?i)^drop\s+(?:column\s+)?(?:if\s+exists\s+)?` + sqlIdentPat)
-	reAlterColType   = regexp.MustCompile(`(?i)^alter\s+(?:column\s+)?` + sqlIdentPat + `\s+(?:set\s+data\s+)?type\b`)
-	reAlterSetDef    = regexp.MustCompile(`(?i)^alter\s+(?:column\s+)?` + sqlIdentPat + `\s+set\s+default\b`)
-	reAlterDropDef   = regexp.MustCompile(`(?i)^alter\s+(?:column\s+)?` + sqlIdentPat + `\s+drop\s+default\b`)
-	reAlterSetNN     = regexp.MustCompile(`(?i)^alter\s+(?:column\s+)?` + sqlIdentPat + `\s+set\s+not\s+null\b`)
-	reAddCheck       = regexp.MustCompile(`(?i)^add\s+(?:constraint\s+` + sqlIdentPat + `\s+)?check\s*\(`)
-	reAddPK          = regexp.MustCompile(`(?i)^add\s+(?:constraint\s+` + sqlIdentPat + `\s+)?primary\s+key\b`)
-	reAddOtherConstr = regexp.MustCompile(`(?i)^add\s+(?:constraint|unique|foreign|exclude)\b`)
-	reAddColumn      = regexp.MustCompile(`(?is)^add\s+(?:column\s+)?(?:if\s+not\s+exists\s+)?(.*)$`)
+	reDollarTag      = lazyre.New(`^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$`)
+	reCreateTable    = lazyre.New(`(?i)^\s*create\s+(?:(temporary|temp|unlogged)\s+)?table\s+(?:if\s+not\s+exists\s+)?` + sqlTableNamePat + `\s*\(`)
+	reDropTable      = lazyre.New(`(?is)^\s*drop\s+table\s+(?:if\s+exists\s+)?(.*?)(?:\s+(?:cascade|restrict))?\s*$`)
+	reTruncateTable  = lazyre.New(`(?i)^\s*truncate\s+(?:table\s+)?(?:only\s+)?` + sqlTableNamePat)
+	reAlterTableHead = lazyre.New(`(?is)^\s*alter\s+table\s+(?:if\s+exists\s+)?(?:only\s+)?` + sqlTableNamePat + `\s+(.*)$`)
+	reDoBlock        = lazyre.New(`(?i)^\s*do\b`)
+	reCreateFunc     = lazyre.New(`(?i)^\s*create\s+(?:or\s+replace\s+)?(?:function|procedure)\b`)
+	reInlineCheck    = lazyre.New(`(?i)\b(?:constraint\s+` + sqlIdentPat + `\s+)?check\s*\(`)
+	reCheckIn        = lazyre.New(`(?is)^\s*(?:\(\s*)*` + sqlIdentPat + `\s+in\s*\(([^)]*)\)\s*(?:\)\s*)*$`)
+	reStringLiteral  = lazyre.New(`'((?:[^']|'')*)'`)
+	reLeadingWord    = lazyre.New(`^([A-Za-z_]*)`)
+	rePlpgsqlWrap    = lazyre.New(`(?is)^(?:declare\b.*?\bbegin|begin|else|loop|end\s+if|end\s+loop|if\b.*?\bthen)\s+`)
+	reColDef         = lazyre.New(`(?s)^\s*` + sqlIdentPat + `\s+(.*)$`)
+	reHasDefault     = lazyre.New(`(?i)\bdefault\b`)
+	reHasGenerated   = lazyre.New(`(?i)\bgenerated\s+always\s+as\s*\(`)
+	reHasNotNull     = lazyre.New(`(?i)\bnot\s+null\b`)
+	reTablePK        = lazyre.New(`(?i)^constraint\s+` + sqlIdentPat + `\s+primary\s+key\b`)
+	reTableCheck     = lazyre.New(`(?i)^(?:constraint\s+` + sqlIdentPat + `\s+)?check\s*\(`)
+	reRenameTable    = lazyre.New(`(?i)^rename\s+to\s+` + sqlTableNamePat + `\s*$`)
+	reRenameConstr   = lazyre.New(`(?i)^rename\s+constraint\s+` + sqlIdentPat + `\s+to\s+` + sqlIdentPat + `\s*$`)
+	reRenameColumn   = lazyre.New(`(?i)^rename\s+(?:column\s+)?` + sqlIdentPat + `\s+to\s+` + sqlIdentPat + `\s*$`)
+	reDropConstraint = lazyre.New(`(?i)^drop\s+constraint\s+(?:if\s+exists\s+)?` + sqlIdentPat)
+	reDropColumn     = lazyre.New(`(?i)^drop\s+(?:column\s+)?(?:if\s+exists\s+)?` + sqlIdentPat)
+	reAlterColType   = lazyre.New(`(?i)^alter\s+(?:column\s+)?` + sqlIdentPat + `\s+(?:set\s+data\s+)?type\b`)
+	reAlterSetDef    = lazyre.New(`(?i)^alter\s+(?:column\s+)?` + sqlIdentPat + `\s+set\s+default\b`)
+	reAlterDropDef   = lazyre.New(`(?i)^alter\s+(?:column\s+)?` + sqlIdentPat + `\s+drop\s+default\b`)
+	reAlterSetNN     = lazyre.New(`(?i)^alter\s+(?:column\s+)?` + sqlIdentPat + `\s+set\s+not\s+null\b`)
+	reAddCheck       = lazyre.New(`(?i)^add\s+(?:constraint\s+` + sqlIdentPat + `\s+)?check\s*\(`)
+	reAddPK          = lazyre.New(`(?i)^add\s+(?:constraint\s+` + sqlIdentPat + `\s+)?primary\s+key\b`)
+	reAddOtherConstr = lazyre.New(`(?i)^add\s+(?:constraint|unique|foreign|exclude)\b`)
+	reAddColumn      = lazyre.New(`(?is)^add\s+(?:column\s+)?(?:if\s+not\s+exists\s+)?(.*)$`)
 )
 
 // CheckEmbeddedMigrations inspects every embedded migration in sets against the expand-only SQL contract rules.

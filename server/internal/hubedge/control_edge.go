@@ -8,14 +8,14 @@ import (
 	"errors"
 	"net"
 	"os"
-	"regexp"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/acceptloop"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/osproc"
 )
 
-var slotNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
+var slotNameRe = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 
 func validSlotName(name string) error {
 	if !slotNameRe.MatchString(name) {
