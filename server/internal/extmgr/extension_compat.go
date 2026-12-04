@@ -23,6 +23,17 @@ import (
 // rewritten to the new ones and answered with the keys they have always read, and every such call is counted, so the
 // compatibility layer can go once nobody calls it (kept at least until 2027-05-05).
 
+func extensionConfigExpectedRevision(reg *extension.Registry, snapshot *extension.Extension, raw json.RawMessage) (string, error) {
+	if raw == nil {
+		// Older editors provide no draft revision. Use the revision of the record this request is editing.
+		_, revision := reg.ConfigSnapshot(snapshot)
+		return revision, nil
+	}
+	var revision string
+	err := json.Unmarshal(raw, &revision)
+	return revision, err
+}
+
 // legacyExtensionsKey marks a request that came in under an old path.
 type legacyExtensionsKey struct{}
 

@@ -189,6 +189,8 @@ type Device struct {
 	ModelConfiguration bool   `json:"model_configuration,omitempty"`
 	// ExternalInventory is announced only by a node with an enabled, trusted local model adapter.
 	ExternalInventory bool `json:"external_inventory,omitempty"`
+	// RepoAdapters is announced by an online node with a local repository adapter registration.
+	RepoAdapters bool `json:"repo_adapters,omitempty"`
 	// TaskInstructions: this node preserves delegated instructions separately, including fallback/resume.
 	TaskInstructions bool `json:"task_instructions,omitempty"`
 	// ScratchWorkspace: this node supports managed isolated scratch directories (workspace.scratch.prepare).

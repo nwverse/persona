@@ -144,7 +144,12 @@ func pageStats(t *testing.T, process *host.Proc) map[string]int {
 }
 func pageAwait(t *testing.T, condition func() bool) {
 	t.Helper()
-	end := time.Now().Add(3 * time.Second)
+	pageAwaitWithin(t, 3*time.Second, condition)
+}
+
+func pageAwaitWithin(t *testing.T, within time.Duration, condition func() bool) {
+	t.Helper()
+	end := time.Now().Add(within)
 	for time.Now().Before(end) {
 		if condition() {
 			return

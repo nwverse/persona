@@ -8,6 +8,7 @@ import (
 	"errors"
 	"maps"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -146,10 +147,111 @@ type directionAsk struct {
 	row     proto.Session
 	listed  bool
 	listErr error
+	taskID  string
 	parents map[string]string // the sub-agent sessions of the session's computer: their parents, by session id
 	rules   directionRules
 	dir     directionState
 	spaceOK bool // the listed session is in the target's space, or that cannot be told
+}
+
+const directionSessionInfoTimeout = 5 * time.Second
+
+type directionSessionInfoPayload struct {
+	SessionID       string `json:"session_id"`
+	Cwd             string `json:"cwd"`
+	Agent           string `json:"agent"`
+	Model           string `json:"model"`
+	Launcher        string `json:"launcher"`
+	Title           string `json:"title"`
+	Space           string `json:"space"`
+	Assistant       bool   `json:"assistant"`
+	Archived        bool   `json:"archived"`
+	TaskID          string `json:"task_id"`
+	ParentSessionID string `json:"parent_session_id"`
+	Status          string `json:"status"`
+	State           string `json:"state"`
+}
+
+func matchListedSession(list []proto.Session, sid string) (row proto.Session, found, deleted bool) {
+	for _, c := range list {
+		if c.SessionID == sid {
+			return c, !c.IsDeleted(), c.IsDeleted()
+		}
+	}
+	for _, c := range list {
+		if proto.SessionNamesID(c, sid) {
+			return c, !c.IsDeleted(), c.IsDeleted()
+		}
+	}
+	return proto.Session{}, false, false
+}
+
+func directionSessionIDsOf(sid string, listed bool, row proto.Session) []string {
+	ids := []string{sid}
+	if !listed {
+		return ids
+	}
+	if row.SessionID != "" && !slices.Contains(ids, row.SessionID) {
+		ids = append(ids, row.SessionID)
+	}
+	for _, alias := range row.Aliases() {
+		if alias != "" && !slices.Contains(ids, alias) {
+			ids = append(ids, alias)
+		}
+	}
+	return ids
+}
+
+// directionSessionInfo probes the node directly for a session absent from sessions.list (for example, an external
+// terminal session outside a runtime's recent window or a filtered list). It returns ok=true only when the node
+// positively identifies the session with a non-empty session_id.
+func (s *Service) directionSessionInfo(ctx context.Context, machine, sid string) (proto.Session, string, bool) {
+	probeCtx, cancel := context.WithTimeout(ctx, directionSessionInfoTimeout)
+	defer cancel()
+	var info directionSessionInfoPayload
+	if err := s.call(probeCtx, machine, "session.info", map[string]any{"session_id": sid}, &info); err != nil {
+		return proto.Session{}, "", false
+	}
+	resolvedID := strings.TrimSpace(info.SessionID)
+	if resolvedID == "" {
+		return proto.Session{}, "", false
+	}
+	cwd := strings.TrimSpace(info.Cwd)
+	title := strings.TrimSpace(info.Title)
+	if title == "" && cwd != "" {
+		if base := filepath.Base(cwd); base != "" && base != "." && base != string(filepath.Separator) {
+			title = base
+		}
+	}
+	isAssistant := info.Assistant || (cwd != "" && (identity.IsAssistantDir(cwd) || identity.InSpace(cwd)))
+	row := proto.Session{
+		MachineID:       machine,
+		SessionID:       resolvedID,
+		Cwd:             cwd,
+		Agent:           strings.TrimSpace(info.Agent),
+		Model:           strings.TrimSpace(info.Model),
+		Launcher:        strings.TrimSpace(info.Launcher),
+		Title:           title,
+		Space:           strings.TrimSpace(info.Space),
+		Assistant:       isAssistant,
+		Archived:        info.Archived,
+		ParentSessionID: strings.TrimSpace(info.ParentSessionID),
+		Status:          strings.TrimSpace(info.Status),
+		State:           strings.TrimSpace(info.State),
+	}
+	if resolvedID != sid {
+		row.SetAliases([]string{sid})
+	}
+	return row, strings.TrimSpace(info.TaskID), true
+}
+
+func (s *Service) openSupervisedTaskID(taskID string) bool {
+	if taskID == "" {
+		return false
+	}
+	s.todos.mu.RLock()
+	defer s.todos.mu.RUnlock()
+	return openSupervisedTask(s.todos.todos[taskID])
 }
 
 // directionState is what a write's target is: a current direction, an ended one, or none.
@@ -234,9 +336,22 @@ func (s *Service) fileDirectionSessionInput(ctx context.Context, in fileDirectio
 		for _, c := range list {
 			if c.ParentSessionID != "" {
 				ask.parents[c.SessionID] = c.ParentSessionID
+				for _, alias := range c.Aliases() {
+					if alias != "" && ask.parents[alias] == "" {
+						ask.parents[alias] = c.ParentSessionID
+					}
+				}
 			}
-			if c.SessionID == sid && !c.IsDeleted() {
-				ask.row, ask.listed = c, true
+		}
+		row, found, deletedInList := matchListedSession(list, sid)
+		if found {
+			ask.row, ask.listed = row, true
+		} else if listErr == nil && !deletedInList {
+			deleted, err := s.directionDeleted(ctx)
+			if err == nil && !deleted[[2]string{machine, sid}] {
+				if infoRow, taskID, ok := s.directionSessionInfo(ctx, machine, sid); ok && !deleted[[2]string{machine, infoRow.SessionID}] {
+					ask.row, ask.listed, ask.taskID = infoRow, true, taskID
+				}
 			}
 		}
 		if err := s.ensureTodosLoaded(ctx); err != nil {
@@ -296,9 +411,24 @@ func (s *Service) directionFilingExtensionGuard(ctx context.Context, machine, si
 		live = &row
 	} else if c, ok := s.session(ctx, machine, sid); ok && !c.IsDeleted() {
 		live = &c
+	} else if list, err := s.sessions(ctx, machine); err == nil {
+		if matched, ok, deleted := matchListedSession(list, sid); ok {
+			live = &matched
+		} else if !deleted {
+			if infoRow, _, ok := s.directionSessionInfo(ctx, machine, sid); ok {
+				live = &infoRow
+			}
+		}
 	}
-	if s.directionSessionHiddenFromExtension(ctx, machine, sid, live) {
-		return &directionRefusal{status: http.StatusNotFound, code: "session_not_found", err: errDirectionSessionNotFound}
+	for _, id := range directionSessionIDsOf(sid, live != nil, func() proto.Session {
+		if live != nil {
+			return *live
+		}
+		return proto.Session{}
+	}()) {
+		if s.directionSessionHiddenFromExtension(ctx, machine, id, live) {
+			return &directionRefusal{status: http.StatusNotFound, code: "session_not_found", err: errDirectionSessionNotFound}
+		}
 	}
 	records, err := s.directionSessionRecords(ctx)
 	if err != nil {
@@ -449,14 +579,29 @@ func (s *Service) decideDirectionFiling(ctx context.Context, ask directionAsk, r
 		row.Title, row.ParentSessionID = entry.Title, entry.Parent
 	}
 	cfg := ask.rules.cfg
-	switch {
-	case sid == cfg.Main && key[0] == s.canonical(cfg.mainRouteMachine()):
-		return refuse(http.StatusConflict, "direction_main_conversation", errDirectionMain)
-	case sid == cfg.BackgroundSupervisor && sid != cfg.Main && key[0] == s.canonical(cmp.Or(cfg.BackgroundSupervisorMachineID, cfg.MachineID)):
-		return refuse(http.StatusConflict, "direction_background_supervisor", errDirectionBackground)
-	case ask.rules.special[key]:
-		return refuse(http.StatusConflict, "direction_leader_conversation", errDirectionLeader)
-	case ask.rules.followers.follows(key, func(id string) string { return cond(id == sid, row.ParentSessionID, ask.parents[id]) }):
+	mainMachine := s.canonical(cfg.mainRouteMachine())
+	bgMachine := s.canonical(cmp.Or(cfg.BackgroundSupervisorMachineID, cfg.MachineID))
+	candidateIDs := directionSessionIDsOf(sid, ask.listed, row)
+	parentOf := func(id string) string {
+		if slices.Contains(candidateIDs, id) && row.ParentSessionID != "" {
+			return row.ParentSessionID
+		}
+		return ask.parents[id]
+	}
+	for _, cid := range candidateIDs {
+		ck := [2]string{key[0], cid}
+		switch {
+		case cid == cfg.Main && key[0] == mainMachine:
+			return refuse(http.StatusConflict, "direction_main_conversation", errDirectionMain)
+		case cid == cfg.BackgroundSupervisor && cid != cfg.Main && key[0] == bgMachine:
+			return refuse(http.StatusConflict, "direction_background_supervisor", errDirectionBackground)
+		case ask.rules.special[ck]:
+			return refuse(http.StatusConflict, "direction_leader_conversation", errDirectionLeader)
+		case ask.rules.followers.follows(ck, parentOf):
+			return refuse(http.StatusConflict, "direction_supervised_task", errDirectionSupervised)
+		}
+	}
+	if s.openSupervisedTaskID(ask.taskID) {
 		return refuse(http.StatusConflict, "direction_supervised_task", errDirectionSupervised)
 	}
 	if target != "" {

@@ -168,6 +168,7 @@ go server/internal/connector/proc core
 go server/internal/connector/serve core
 go server/internal/connectorwire core
 go server/internal/conversationlog core
+go server/internal/cronrule core
 go server/internal/db core
 go server/internal/db/dbtest core
 go server/internal/deeplink core
@@ -501,6 +502,7 @@ web web/src/views/session/terminal core
 web web/src/views/settings core
 web web/src/views/settings/configuration core
 web web/src/views/settings/integrations core
+web web/src/views/settings/integrations/compat core
 web web/src/views/spaces core
 web web/src/views/subscriptions core
 web web/src/views/terminal core

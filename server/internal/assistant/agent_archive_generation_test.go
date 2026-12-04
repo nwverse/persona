@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -641,6 +643,9 @@ func TestAgentArchiveGenerationCancelledTaskPublishesAfterMetadataFailure(t *tes
 	if closed, err := ft.s.reviewDoneTodo(ctx, todo.ID, "Cancelled", false); err != nil || !closed {
 		t.Fatalf("cancel: %v, %v", closed, err)
 	}
+	// The to-do above names conversation conv1, so the conversation-space backfill takes it up and publishes the fleet
+	// once on its own goroutine: let that publish land before counting, or it can fall inside the window below.
+	ft.s.waitSpaceBackfillScan()
 	before := len(ft.toldOf(assistantwire.EventFleetSessions))
 	ft.s.archiveRetiredTaskAgent(ctx, doneTaskAgent{
 		todo: todo.ID, machine: "mac", session: row.SessionID, doneAt: *todoNow(ft.s, todo.ID).DoneAt,
