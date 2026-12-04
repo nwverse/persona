@@ -64,7 +64,10 @@ export const CHAT_SLOTS: readonly ChatSlot[] = "composer.trailingAction chat.tai
 
 /** The typed shell slots a module may fill: what it keeps going outside the page that started it (a voice call, #20622),
  *  drawn by the shell on every page. A shell slot never loads a module: only code already in draws (a chat page loaded
- *  it to start what is live), so a first screen without anything live draws and loads nothing. */
+ *  it to start what is live), so a first screen without anything live draws and loads nothing. What is live outlives
+ *  the module's switch (#22594): a module turned off while its code is in still draws its live part, since something it
+ *  started (a meeting recording, a call) keeps going and must stay in reach until it ends; the part draws nothing once
+ *  nothing is live. */
 export type ShellSlot = "shell.live";
 export const SHELL_SLOTS: readonly ShellSlot[] = ["shell.live"];
 
@@ -561,7 +564,7 @@ export const CORE_CARD_KINDS: ReadonlySet<string> = new Set("question plan permi
 export const CORE_PATHS: ReadonlySet<string> = new Set([
   "s", "t", "persona", "j", "workspace-board", "requests", "overview", "history", "tracks", "assistant", "inbox", "messages",
   "starred", "notifications", "routines", "kb", "space", "machines", "terminal", "a", "agents", "compare", "settings", "subscriptions",
-  "extension", "plugin", "todos", "tasks", "lark-oauth", "api", "login", "share", "admin", "assets",
+  "extension", "plugin", "todos", "tasks", "lark-oauth", "authorize-browser", "api", "login", "share", "admin", "assets",
 ]);
 /** Core addresses whose deeper paths a module may take as an alias: `/tracks/<slug>` of a space it has its own page for. */
 const ALIASABLE: ReadonlySet<string> = new Set(["tracks"]);
@@ -877,9 +880,10 @@ export function chatSlotFillers<S extends ChatSlot>(slot: S, s?: Pick<State, "fe
     .map((d) => ({ id: d.id, Component: loaded.get(d.id)?.chat?.[slot] as NonNullable<ChatSlotComponents[S]> | undefined }));
 }
 
-/** The enabled modules whose code is in and draws a shell slot (a shell slot never asks for a module's code). */
-export function shellSlotFillers<S extends ShellSlot>(slot: S, s?: Pick<State, "features" | "loaded">): { id: string; Component: NonNullable<ShellSlotComponents[S]> }[] {
-  return enabledModules(s)
+/** The modules whose code is in and draws a shell slot (a shell slot never asks for a module's code), on or off: what a
+ *  module keeps live outlives its switch (ShellSlot). */
+export function shellSlotFillers<S extends ShellSlot>(slot: S): { id: string; Component: NonNullable<ShellSlotComponents[S]> }[] {
+  return [...registry.values()]
     .filter((d) => d.shellSlots?.includes(slot))
     .flatMap((d) => {
       const Component = loaded.get(d.id)?.shell?.[slot] as NonNullable<ShellSlotComponents[S]> | undefined;

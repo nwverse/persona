@@ -1,4 +1,6 @@
 import {
+  interactionHasEditableText,
+  interactionHasSenderOptions,
   interactionRawData,
   interactionResolution,
   SECRET_HANDOFF_REFUSED_CODE,
@@ -46,10 +48,18 @@ export class HubRepository {
     // An earlier transcript page can make the Hub read a long file from the computer; it is prefetched, so waiting is unseen.
     const historyRead = method === 'GET' && /^\/api\/v1\/sessions\/[^?]+\/items\?(?:[^#]*&)?before_seq=/.test(path);
     const timeout = customTimeout !== undefined ? customTimeout
-      : catalogRead ? 75000 : historyRead ? 30000 : method === 'POST' && (path === '/api/v1/sessions' || path.endsWith('/takeover')) ? 110000 : undefined;
+      : catalogRead ? 75000 : historyRead ? 30000
+      : method === 'POST' && (path === '/api/v1/sessions' || path.endsWith('/takeover')) ? 110000
+      : method === 'POST' && path.endsWith('/fork') ? 100000 : undefined;
     if (method === 'GET' || !this.mutations) {
       if (admit && !admit()) throw new HttpFailure(0, 'request_updated', false);
       const result = Wire.parse(await this.transport.request(path, method, payload, op, messageRequestBytes, timeout, extraHeaders));
+      if (method !== 'GET') {
+        const state = Wire.text(result, 'state');
+        if (state === 'pending' || state === 'unknown' || Wire.text(result, 'delivered') === 'unknown') {
+          throw new HttpFailure(202, 'result_unknown', true, state === 'pending', '', '', '', '', '', JSON.stringify(result));
+        }
+      }
       if (acknowledged && !acknowledged(result)) throw new HttpFailure(0, 'result_unknown', true);
       return result;
     }
@@ -60,7 +70,8 @@ export class HubRepository {
       const result = Wire.parse(await this.transport.request(path, method, payload, record.id, messageRequestBytes, timeout, extraHeaders));
       const state = Wire.text(result, 'state');
       if (state === 'pending' || state === 'unknown' || Wire.text(result, 'delivered') === 'unknown') {
-        pendingReceipt = state === 'pending'; await this.mutations.finish(record, pendingReceipt ? 'pending' : 'unknown'); throw new HttpFailure(202, 'result_unknown', true, pendingReceipt);
+        pendingReceipt = state === 'pending'; await this.mutations.finish(record, pendingReceipt ? 'pending' : 'unknown');
+        throw new HttpFailure(202, 'result_unknown', true, pendingReceipt, '', '', '', '', '', JSON.stringify(result));
       }
       if (acknowledged && !acknowledged(result)) throw new HttpFailure(0, 'result_unknown', true);
       await this.mutations.finish(record, 'done'); return result;
@@ -189,9 +200,35 @@ export class HubRepository {
     rows.forEach((row: ResourceRow) => row.path = kind); return rows;
   }
   async conversations(): Promise<ResourceRow[]> { return this.list('/api/v1/assistant', 'conversations', 'conversation'); }
-  async newConversation(main: boolean, op: string): Promise<ResourceRow> {
-    const data = await this.call('/api/v1/assistant/conversations', 'POST', Wire.payload(['main', 'prompt'], [main, '']), op);
-    const row = ResourceRow.from(Wire.object(data, 'session'), 'conversation'); row.session = row.id; row.manager = this.owner; return row;
+  async newConversation(main: boolean, op: string, machineId: string = ''): Promise<ResourceRow> {
+    const body = Wire.payload(['main', 'prompt'], [main, '']);
+    const cleanMachine = (machineId || '').trim();
+    if (cleanMachine) body['machine_id'] = cleanMachine;
+    const data = await this.call('/api/v1/assistant/conversations', 'POST', body, op);
+    const row = ResourceRow.from(Wire.object(data, 'session'), 'conversation');
+    if (cleanMachine && !row.machine) row.machine = cleanMachine;
+    row.session = row.id; row.manager = this.owner; return row;
+  }
+  async assistantLeaders(): Promise<Record<string, Object>> {
+    return this.call('/api/v1/assistant/leaders');
+  }
+  async switchConversationsBatch(body: Record<string, Object>, op: string = ''): Promise<Record<string, Object>> {
+    return this.call('/api/v1/assistant/conversation-switches', 'POST', body, op);
+  }
+  async prepareClaudeTakeover(machineId: string, sessionId: string, admit?: () => boolean): Promise<Record<string, Object>> {
+    return this.call('/api/v1/machines/' + segment(machineId) + '/claude/' + segment(sessionId) + '/takeover', 'GET', {}, '', admit);
+  }
+  async commitClaudeTakeover(machineId: string, sessionId: string, token: string, confirmStop: boolean, admit?: () => boolean): Promise<Record<string, Object>> {
+    const path = '/api/v1/machines/' + segment(machineId) + '/claude/' + segment(sessionId) + '/takeover';
+    return this.call(path, 'POST', Wire.payload(['token', 'confirm_stop'], [token, confirmStop]), '', admit, false,
+      (reply: Record<string, Object>): boolean => !!Wire.text(Wire.object(reply, 'session'), 'session_id') &&
+        Wire.text(Wire.object(reply, 'session'), 'machine_id', machineId) === machineId);
+  }
+  async forkSession(machineId: string, sessionId: string, at: string = '', side: boolean = false, admit?: () => boolean, op: string = ''): Promise<Record<string, Object>> {
+    const body: Record<string, Object> = {};
+    if (at.trim()) body['at'] = at.trim();
+    if (side) body['side'] = true;
+    return this.call('/api/v1/sessions/' + segment(machineId) + '/' + segment(sessionId) + '/fork', 'POST', body, op, admit, false, undefined, false, undefined, undefined, 100000);
   }
   async resource(row: ResourceRow): Promise<ResourceRow> {
     if (row.kind === 'knowledge_hit') return row;
@@ -263,6 +300,9 @@ export class HubRepository {
     }
     if (allow && !fromCard && tool === SECRET_RUN_TOOL) {
       throw new HttpFailure(403, Wire.text(toolInput, 'delivery') === 'env' ? SECRET_RUN_ENV_REFUSED_CODE : 'secret_run_card_only');
+    }
+    if (allow && !fromCard && request.kind === 'permission' && (interactionHasSenderOptions(request) || interactionHasEditableText(request))) {
+      throw new HttpFailure(403, 'outbound_card_only');
     }
     const feature = secretResolveFeaturesHeader(request.kind, tool, toolInput, allow, fromCard);
     let extraHeaders: Record<string, string> | undefined = undefined;

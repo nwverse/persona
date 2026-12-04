@@ -45,8 +45,11 @@ import {
   extractOwnerApprovalPhrase,
   firstBlockingDecision,
   interactionCanSubmit,
+  interactionCanUseOwnerApprovalPhrase,
   interactionRawData,
+  interactionResolution,
   isPersonaAskUserQuestion,
+  outboundSenderErrorKey,
   parseDelegatedQuestions,
   parseInteractionReansweredEvent,
   parseResolutionInfo,
@@ -76,6 +79,8 @@ import { tr, Strings } from '../design/Strings';
 import { withSourceContext, messageDisplay } from './Compatibility';
 import { MutationRecord, MutationStore } from './MutationStore';
 import { TranscriptModel } from './TranscriptModel';
+import type { TranscriptLoadState } from './TranscriptModel';
+import type { ItemsErrorKind } from '../core/ItemsLoadRecovery';
 import { Pairing, PairingTarget } from '../platform/Pairing';
 import { ConversationPlanReplay } from '../core/ConversationPlan';
 import type { ConversationPlan } from '../core/ConversationPlan';
@@ -98,6 +103,25 @@ import {
   reconcileCountsViewsWithRoster,
   reduceCountsViews
 } from '../core/CountsView';
+import {
+  buildIntegrationsV2TogglePayload,
+  shouldUseIntegrationsV2,
+  supportsIntegrationsProjectionFromRoster
+} from '../core/IntegrationsV2';
+import type { AssistantLaunchComputer, AssistantLeaderInfo, ConversationSwitchReport, ConversationSwitchesRequestOptions, RawMachineRecordLike } from '../core/MultiComputerLaunch';
+import {
+  buildConversationSwitchesPayload,
+  eligibleAssistantLaunchComputers,
+  parseAssistantLeadersResponse,
+  parseConversationSwitchReport
+} from '../core/MultiComputerLaunch';
+import type { ClaudeTakeoverCapability, ClaudeTakeoverPlan } from '../core/ClaudeTakeover';
+import {
+  canForkFallbackForClaudeTakeover,
+  extractClaudeTakeoverCapability,
+  isClaudeTakeoverOffered,
+  parseClaudeTakeoverPlan
+} from '../core/ClaudeTakeover';
 import type { CountsManagerRosterEntry, KeptHubCountsViews } from '../core/CountsView';
 import type { EngineSwitchContext } from '../core/EngineSwitch';
 import { buildDeviceRegisterPayload, deviceRegisterPath } from '../core/NotificationSettings';
@@ -319,7 +343,7 @@ export class ClientModel {
     const root = this.directoryParent || this;
     if (root.profile.id === id) {
       root.stopReconnect(); root.reconnectAttempt = 0; root.generation++; root.selectionGeneration++; root.connected = false;
-      root.transcript?.clearLive(); root.clearPendingDecisions();
+      root.transcript?.clearLive(); root.transcript?.pauseAutoRetry(); root.clearPendingDecisions();
       root.ssh.stop(); root.repository?.close(); root.repository = undefined;
       root.releaseTerminal();
       root.scheduleReconnect();
@@ -359,6 +383,12 @@ export class ClientModel {
   @Trace todosV2Saving: boolean = false;
   @Trace todosV2Conflict: boolean = false;
   @Trace todosV2Error: string = '';
+  @Trace integrationsV2: boolean = true;
+  @Trace integrationsV2Supported: boolean = false;
+  @Trace integrationsV2Saving: boolean = false;
+  @Trace integrationsV2Conflict: boolean = false;
+  @Trace integrationsV2Error: string = '';
+  @Trace integrationsProjectionCapable: boolean = false;
   @Trace assistantSettingsRevision: number = 0;
   private assistantLabsRevision: number = 0;
   private assistantSettingsReadRev: number = 0;
@@ -918,6 +948,13 @@ export class ClientModel {
   setWorkspace(workspace: SessionWorkspace | undefined): void { if (this.workspace && this.workspace !== workspace) this.workspace.hide(); this.workspace = workspace; }
   selectWorkspaceTab(index: number): void { this.workspace?.selectTab(index); }
   @Trace transcriptHistoryReady: boolean = false;
+  @Trace itemsPageError: string = '';
+  @Trace itemsPageErrorKind: ItemsErrorKind | '' = '';
+  @Trace itemsPageErrorDetail: string = '';
+  @Trace itemsAnchored: boolean = false;
+  @Trace itemsPartial: boolean = false;
+  @Trace itemsRetrying: boolean = false;
+  @Trace itemsAutoRetryPending: boolean = false;
   @Trace tailBranches: TailBranchSummary[] = [];
   viewerRole: ViewerRole = 'full';
   private revisionHistory: string = '';
@@ -1599,8 +1636,12 @@ export class ClientModel {
     if (!this.connected && this.reconnectPaused && this.error &&
       !(error instanceof HttpFailure && (error.resultUnknown || error.resultPending))) return;
     if (error instanceof HttpFailure) {
-      if (['secret_handoff_elsewhere', 'secret_run_env_elsewhere', 'secret_run_card_only', 'secret_handoff_card_only'].includes(error.code)) {
+      if (['secret_handoff_elsewhere', 'secret_run_env_elsewhere', 'secret_run_card_only', 'secret_handoff_card_only', 'outbound_card_only'].includes(error.code)) {
         this.error = error.userMessage || error.code; return;
+      }
+      const senderErr = outboundSenderErrorKey(error.status, error.code, error.rawBody, error.message);
+      if (senderErr) {
+        this.error = senderErr; return;
       }
       if (error.code === 'cloudflare_access_required' || error.code === 'cloudflare_access_rejected') {
         this.stopReconnect(); this.error = error.resultUnknown ? 'result_unknown' : error.code; return;
@@ -1751,7 +1792,9 @@ export class ClientModel {
     this.nextSuggestionsValue = null; this.nextSuggestionsLoaded = false; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++;
     if (!keep) {
       this.todosV2 = true; this.todosV2Supported = false; this.todosV2Prefs = defaultClientTodosV2Prefs();
-      this.labsSeen = null; this.todosV2Saving = false; this.todosV2Conflict = false; this.todosV2Error = ''; this.assistantSettingsRevision++; this.assistantLabsRevision++;
+      this.labsSeen = null; this.todosV2Saving = false; this.todosV2Conflict = false; this.todosV2Error = '';
+      this.integrationsV2 = true; this.integrationsV2Supported = false; this.integrationsV2Saving = false; this.integrationsV2Conflict = false; this.integrationsV2Error = ''; this.integrationsProjectionCapable = false;
+      this.assistantSettingsRevision++; this.assistantLabsRevision++;
     }
     this.namingAgentKeys = [];
     if (!keep) { this.sessionsReady = false; this.sessions = []; this.machines = []; this.conversations = []; this.todos = []; this.inbox = []; this.knowledge = []; this.messages = []; } this.selected = keep ? selection : new ResourceRow(); this.draftLoading = false;
@@ -1841,6 +1884,7 @@ export class ClientModel {
         await this.selectProfile(canonical); return;
       }
       this.managers = Wire.rows(roster, 'managers').map((item: Record<string,Object>) => ResourceRow.from(item,'manager'));
+      this.syncIntegrationsProjectionCapability();
       this.applyCountsRosterReconcile(this.activeHubKey());
     } catch (error) {
       if (!this.owns(generation, scope)) return;
@@ -1868,12 +1912,21 @@ export class ClientModel {
         closeHandled = true; this.helloGeneration = -1; this.hubCompat = 'ok';
         // The upgrade can succeed just before the initial snapshot fails. Keep backing off across short-lived sockets.
         if (onlineSince && Date.now() - onlineSince >= 30000) this.reconnectAttempt = 0;
-        this.transcript?.clearLive(); this.clearPendingDecisions(); this.releaseTerminal();
+        this.transcript?.clearLive(); this.transcript?.pauseAutoRetry(); this.clearPendingDecisions(); this.releaseTerminal();
         this.connectionFailure(cause || new Error('offline'));
       }
       else if (this.connected && this.isChat() && (this.chatVisible || this.decisionsVisible)) {
         const row = this.selected;
-        if (this.chatVisible) this.loadChat(row).catch((error: Error) => this.failure(error));
+        if (this.chatVisible) {
+          if (this.transcript && this.transcriptKey === this.target(row) && !this.transcript.anchored) {
+            this.transcript.onSocketReconnected().catch((error: Error) => {
+              if (!this.itemsPageError) this.failure(error);
+            });
+            this.refreshDecisions().catch(() => {});
+          } else {
+            this.loadChat(row).catch((error: Error) => this.failure(error));
+          }
+        }
         else this.refreshDecisions().catch((error: Error) => this.failure(error));
       }
       this.publishDirectory();
@@ -1964,7 +2017,7 @@ export class ClientModel {
       this.clearDelegatedState();
       this.messages = []; this.draft = ''; this.sourceContext = ''; this.draftRevision = ''; this.localMessages = []; this.renderedMessages = []; this.echoedMessages.clear(); this.detail = ''; this.reply = ''; this.mainId = ''; this.mainMachineId = ''; this.sidebarConfig = ''; this.navigationSyncStatus = 'unknown'; this.navigationError = ''; this.startPageKey = ''; this.navAuthoritativeConfig = ''; this.navPendingUpload = false; this.navPagesPendingUpload = false; this.navStartPendingUpload = false; this.todayTokens = 0; this.todayTokensRefreshing = false; this.todayTokensEpoch++; this.questionReadsBook.reset(); this.questionReadsRevision++;
       this.unresolvedWrites = []; this.operationState = ''; this.notificationTarget = ''; this.pendingXiaoYiRoute = ''; this.pendingContinuation = ''; this.pendingContinuationDraft = undefined; this.pendingComposeDraft = undefined; this.draftLoading = false; this.features = []; this.rememberedHubModules = null; this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = false; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++; this.nextSuggestionsValue = null; this.nextSuggestionsLoaded = false; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++;
-      this.todosV2 = true; this.todosV2Supported = false; this.todosV2Prefs = defaultClientTodosV2Prefs(); this.labsSeen = null; this.todosV2Saving = false; this.todosV2Conflict = false; this.todosV2Error = ''; this.assistantSettingsRevision++; this.assistantLabsRevision++; this.error = ''; this.hubCompat = 'ok'; this.hubCompatNoticeDismissed = false; if (!this.detached) replyTranslationStore.resetAll();
+      this.todosV2 = true; this.todosV2Supported = false; this.todosV2Prefs = defaultClientTodosV2Prefs(); this.labsSeen = null; this.todosV2Saving = false; this.todosV2Conflict = false; this.todosV2Error = ''; this.integrationsV2 = true; this.integrationsV2Supported = false; this.integrationsV2Saving = false; this.integrationsV2Conflict = false; this.integrationsV2Error = ''; this.integrationsProjectionCapable = false; this.assistantSettingsRevision++; this.assistantLabsRevision++; this.error = ''; this.hubCompat = 'ok'; this.hubCompatNoticeDismissed = false; if (!this.detached) replyTranslationStore.resetAll();
       this.namingAgentKeys = [];
       this.publishedImageLimits = {};
       this.pushGradingEnabled = undefined;
@@ -2213,6 +2266,8 @@ export class ClientModel {
       this.sessionsReady = true;
       this.machines = ResourceRow.reconcile(this.machines, machines);
       this.managers = ResourceRow.reconcile(this.managers, managers);
+      this.rosterDefaultId = rosterDefault;
+      this.syncIntegrationsProjectionCapability();
       if (managersReadOk) {
         this.applyCountsRosterReconcile(this.activeHubKey());
       }
@@ -2220,7 +2275,7 @@ export class ClientModel {
         this.syncedGeneration = generation;
         hilog.info(0x0000, 'PersonaNet', 'initial_sync_complete %{public}s', this.features.includes('sessions_list') ? 'paged' : 'legacy');
       }
-      this.rosterDefaultId = rosterDefault; this.updateSendFeedbackSessions(sessions);
+      this.updateSendFeedbackSessions(sessions);
       this.notifyStatusHooks();
       if (owner.heldReceipts.length) owner.heldReceipts = owner.heldReceipts.filter((receipt: HeldActionReceipt) => {
         if (receipt.scope !== scope) return true;
@@ -2500,9 +2555,71 @@ export class ClientModel {
       if (this.owns(generation, scope) && rev === this.agentsDisplayRevision) this.hideAgentIntroducedUnreadSaving = false;
     }
   }
+  syncIntegrationsProjectionCapability(): void {
+    if (this.demo) {
+      this.integrationsProjectionCapable = true;
+      return;
+    }
+    const rows: Record<string, Object>[] = this.managers.map((m: ResourceRow) => {
+      const data = m.data();
+      if (!Wire.text(data, 'id')) data['id'] = m.id;
+      return data;
+    });
+    const activeManager = this.profile.manager || this.rosterDefaultId;
+    this.integrationsProjectionCapable = supportsIntegrationsProjectionFromRoster(rows, activeManager);
+  }
+  useIntegrationsV2(): boolean {
+    return shouldUseIntegrationsV2(this.integrationsProjectionCapable, this.integrationsV2Supported, this.integrationsV2);
+  }
+  clearIntegrationsV2Conflict(): void { this.integrationsV2Conflict = false; }
+  async setIntegrationsV2(value: boolean): Promise<boolean> {
+    if ((!this.connected && !this.demo) || !this.repository || this.integrationsV2Saving) return false;
+    if (!this.integrationsV2Supported) return false;
+    const expected = this.integrationsV2;
+    if (expected === value) return true;
+    const generation = this.generation, scope = this.scope(), repo = this.repository, manager = this.profile.manager || this.rosterDefaultId || '';
+    const rev = ++this.assistantLabsRevision;
+    const path = '/api/v1/assistant' + (manager ? '?manager=' + segment(manager) : '');
+    const payload = buildIntegrationsV2TogglePayload(value, expected);
+    this.integrationsV2Saving = true;
+    this.integrationsV2Error = '';
+    this.integrationsV2Conflict = false;
+    this.integrationsV2 = value;
+    try {
+      const result = await repo.call(path, 'PUT', payload, '', undefined, false, undefined, false, undefined, managerHeaderMap(manager));
+      if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.assistantLabsRevision) return false;
+      const resultManager = Wire.text(result, 'manager');
+      if (manager && resultManager && resultManager !== manager || result['integrations_v2'] !== value) {
+        this.integrationsV2 = expected;
+        this.integrationsV2Error = 'failed';
+        return false;
+      }
+      this.acceptAssistantSettings(result, true);
+      this.assistantSettingsRevision++;
+      if (this.demo) this.refreshDemo();
+      else this.queueRefresh(true);
+      return true;
+    } catch (error) {
+      if (!this.owns(generation, scope) || this.repository !== repo || rev !== this.assistantLabsRevision) return false;
+      this.integrationsV2 = expected;
+      if (error instanceof HttpFailure && (error.status === 409 || error.code === 'configuration_conflict')) {
+        this.integrationsV2Conflict = true;
+        this.integrationsV2Error = 'labs_conflict_notice';
+        this.refreshAssistantSettings().catch(() => {});
+      } else {
+        this.integrationsV2Error = error instanceof Error ? error.message : 'failed';
+        this.failure(error as Error);
+      }
+      return false;
+    } finally {
+      if (this.owns(generation, scope) && rev === this.assistantLabsRevision) this.integrationsV2Saving = false;
+    }
+  }
   acceptAssistantSettings(assistant: Record<string, Object>, confirmedEdit: boolean = false, fullSnapshot: boolean = false): void {
     const supported = typeof assistant['todos_v2'] === 'boolean';
     const nextTodosV2 = supported ? assistant['todos_v2'] === true : true;
+    const intSupported = typeof assistant['integrations_v2'] === 'boolean';
+    const nextIntegrationsV2 = intSupported ? assistant['integrations_v2'] === true : true;
     const nextPrefs = resolveClientTodosV2Prefs(assistant, this.todosV2Prefs);
     const nextSeen = parseAssistantLabsSeen(assistant);
     if (fullSnapshot || Wire.has(assistant, 'todos_v2') || supported) {
@@ -2511,6 +2628,12 @@ export class ClientModel {
     } else if (!this.todosV2Supported) {
       this.todosV2 = true;
     }
+    if (fullSnapshot || Wire.has(assistant, 'integrations_v2') || intSupported) {
+      this.integrationsV2Supported = intSupported;
+      this.integrationsV2 = nextIntegrationsV2;
+    } else if (!this.integrationsV2Supported) {
+      this.integrationsV2 = true;
+    }
     this.todosV2Prefs = nextPrefs;
     if (nextSeen !== null) this.labsSeen = nextSeen;
     const parent = this.directoryParent;
@@ -2518,13 +2641,15 @@ export class ClientModel {
       parent.todosV2Supported = this.todosV2Supported;
       parent.todosV2 = this.todosV2;
       parent.todosV2Prefs = this.todosV2Prefs;
+      parent.integrationsV2Supported = this.integrationsV2Supported;
+      parent.integrationsV2 = this.integrationsV2;
       if (this.labsSeen !== null) parent.labsSeen = this.labsSeen;
       parent.assistantSettingsRevision++;
     }
   }
   async refreshAssistantSettings(): Promise<Record<string, Object>> {
     if ((!this.connected && !this.demo) || !this.repository) return {};
-    const generation = this.generation, scope = this.scope(), repo = this.repository, manager = this.profile.manager;
+    const generation = this.generation, scope = this.scope(), repo = this.repository, manager = this.profile.manager || this.rosterDefaultId || '';
     const rev = ++this.assistantSettingsReadRev;
     const path = '/api/v1/assistant' + (manager ? '?manager=' + segment(manager) : '');
     const result = await repo.call(path, 'GET', {}, '', undefined, false, undefined, false, undefined, managerHeaderMap(manager));
@@ -2731,13 +2856,50 @@ export class ClientModel {
     if (!row.title) row.title = tr('main_chat'); await this.select(row);
     if (!this.owns(generation, scope) || this.selected.key() !== row.key()) throw new Error('request_updated'); return row;
   }
-  async newConversation(): Promise<ResourceRow> {
+  eligibleLaunchComputers(): AssistantLaunchComputer[] {
+    const pool = this.machines.length > 0 ? this.machines : this.directoryMachines;
+    const mapped: RawMachineRecordLike[] = pool.map((row: ResourceRow): RawMachineRecordLike => {
+      const data = row.data();
+      const pending = Wire.text(data, 'trust') === 'pending' ||
+        Wire.bool(data, 'pending_confirm') || Wire.bool(data, 'pending');
+      return {
+        id: row.id,
+        title: row.title || Wire.text(data, 'name') || row.id,
+        manager: row.manager || Wire.text(data, 'manager'),
+        online: Wire.bool(data, 'online', row.state === 'online'),
+        pending,
+        os: Wire.text(data, 'os')
+      };
+    });
+    return eligibleAssistantLaunchComputers(mapped, this.profile.manager, this.mainMachineId);
+  }
+  async newConversation(machineId: string = ''): Promise<ResourceRow> {
     const generation = this.generation, scope = this.scope(), repository = this.repo();
-    const row = await repository.newConversation(false, util.generateRandomUUID());
+    const row = await repository.newConversation(false, util.generateRandomUUID(), machineId);
     if (!this.owns(generation, scope) || this.repository !== repository) throw new Error('request_updated');
     if (!row.title) row.title = tr('new_chat'); row.group = this.profile.id; await this.refresh();
     if (!this.owns(generation, scope) || this.repository !== repository) throw new Error('request_updated');
     await this.select(row); if (!this.owns(generation, scope) || this.selected.key() !== row.key()) throw new Error('request_updated'); return row;
+  }
+  async fetchAssistantLeaders(): Promise<AssistantLeaderInfo[]> {
+    if ((!this.connected && !this.demo) || !this.repository) return [];
+    const generation = this.generation, scope = this.scope(), repo = this.repository;
+    const raw = await repo.assistantLeaders();
+    if (!this.owns(generation, scope) || this.repository !== repo) return [];
+    return parseAssistantLeadersResponse(raw);
+  }
+  async switchConversationsBatch(options: ConversationSwitchesRequestOptions): Promise<ConversationSwitchReport | undefined> {
+    if ((!this.connected && !this.demo) || !this.repository) return undefined;
+    const generation = this.generation, scope = this.scope(), repo = this.repository;
+    const body = buildConversationSwitchesPayload(options);
+    const raw = await repo.switchConversationsBatch(body, util.generateRandomUUID());
+    if (!this.owns(generation, scope) || this.repository !== repo) return undefined;
+    const report = parseConversationSwitchReport(raw);
+    if (!options.preview) {
+      if (this.demo) this.refreshDemo();
+      else this.queueRefresh(true);
+    }
+    return report;
   }
   async openNotification(target: Record<string, Object>): Promise<void> {
     const id = Wire.text(target, 'profile'), manager = Wire.text(target, 'manager'), machine = Wire.text(target, 'machine'), session = Wire.text(target, 'session');
@@ -3476,6 +3638,13 @@ export class ClientModel {
       );
       this.hasMoreMessages = false;
       this.transcriptHistoryReady = true;
+      this.itemsAnchored = true;
+      this.itemsPartial = false;
+      this.itemsPageError = '';
+      this.itemsPageErrorKind = '';
+      this.itemsPageErrorDetail = '';
+      this.itemsRetrying = false;
+      this.itemsAutoRetryPending = false;
       void this.acknowledgeVisibleSession(row);
       void this.loadQuestionReads(row);
       await this.refreshDecisions();
@@ -3502,7 +3671,16 @@ export class ClientModel {
         if (!this.owns(generation, scope) || this.target() !== target) return;
         this.hasMoreMessages = hasMore; this.transcriptHistoryReady = historyReady; this.publishTranscript(items, this.turnWorking(), !hasMore, true);
         if (historyReady) void this.acknowledgeVisibleSession(row);
-      }, (error: Error) => { if (this.owns(generation, scope) && this.target() === target) this.failure(error); },
+      }, (error: Error) => {
+        if (!this.owns(generation, scope) || this.target() !== target) return;
+        const isAuthOrConnection = error instanceof HttpFailure && (
+          error.status === 401 ||
+          error.status === 403 ||
+          error.code === 'cloudflare_access_required' ||
+          error.code === 'cloudflare_access_rejected'
+        );
+        if (isAuthOrConnection || !this.itemsPageError) this.failure(error);
+      },
       (text: string) => {
         if (!this.owns(generation, scope) || this.target() !== target) return;
         this.liveTranscriptText = text; this.publishMessages();
@@ -3510,6 +3688,10 @@ export class ClientModel {
         if (!this.owns(generation, scope) || this.target() !== target) return;
         this.renderedMessages = this.projectMessages(this.revisionItems, this.turnWorking());
         this.publishMessages();
+      }, true, {
+        onLoadState: (state: TranscriptLoadState): void => {
+          if (this.owns(generation, scope) && this.target() === target) this.applyTranscriptLoadState(state);
+        }
       });
       await this.transcript.open();
     } else await this.transcript.latest();
@@ -3642,9 +3824,40 @@ export class ClientModel {
     const value = item['ts']; const parsed = typeof value === 'string' ? Date.parse(value) : 0;
     return Number.isFinite(parsed) ? parsed : 0;
   }
+  private applyTranscriptLoadState(state: TranscriptLoadState): void {
+    this.itemsAnchored = state.anchored;
+    this.itemsPartial = state.partial;
+    this.itemsPageError = state.pageError ? state.pageError.headlineKey : '';
+    this.itemsPageErrorKind = state.pageError ? state.pageError.kind : '';
+    this.itemsPageErrorDetail = state.pageError ? state.pageError.detail : '';
+    this.itemsRetrying = state.retrying;
+    this.itemsAutoRetryPending = state.autoRetryPending;
+  }
+  private resetTranscriptLoadState(): void {
+    this.itemsAnchored = false;
+    this.itemsPartial = false;
+    this.itemsPageError = '';
+    this.itemsPageErrorKind = '';
+    this.itemsPageErrorDetail = '';
+    this.itemsRetrying = false;
+    this.itemsAutoRetryPending = false;
+  }
+  async retryTranscriptLoad(): Promise<void> {
+    if (this.transcript && this.transcriptKey === this.target()) {
+      await this.transcript.retryNow();
+      return;
+    }
+    if (this.isChat() && this.chatVisible) {
+      await this.loadChat(this.selected);
+    }
+  }
+  pauseTranscriptAutoRetry(): void {
+    this.transcript?.pauseAutoRetry();
+  }
   private closeTranscript(): Promise<void> {
     this.expandedAttachments.clear();
     this.transcriptHistoryReady = false;
+    this.resetTranscriptLoadState();
     const closing = this.transcript ? Promise.resolve(this.transcript.close()).catch(() => {}) : Promise.resolve();
     this.liveTranscriptText = '';
     this.transcript = undefined;
@@ -4136,6 +4349,10 @@ export class ClientModel {
     if (!this.connected || !interactionCanSubmit(decision)) return false;
     const rawData = interactionRawData(decision);
     const phrase = extractOwnerApprovalPhrase(rawData);
+    if (!interactionCanUseOwnerApprovalPhrase(decision)) {
+      this.error = 'request_updated';
+      return false;
+    }
     const machine = decision.machine || Wire.text(rawData, 'machine_id') || this.selected.machine;
     const session = decision.session || Wire.text(rawData, 'session_id') ||
       (this.selected.kind === 'session' ? (this.selected.session || this.selected.id) : '');
@@ -4213,7 +4430,11 @@ export class ClientModel {
       const requestedPhrase = Wire.text(values, 'phrase');
       const targetMachine = decision.machine || Wire.text(rawData, 'machine_id') || row.machine;
       const targetSession = decision.session || Wire.text(rawData, 'session_id') || session;
-      if (!phrase || (requestedPhrase && requestedPhrase !== phrase) || !targetMachine || !targetSession) {
+      const selectedSender = typeof values['selected_sender'] === 'string' ? (values['selected_sender'] as string) : '';
+      const editedText = typeof values['edited_text'] === 'string' ? (values['edited_text'] as string) : undefined;
+      const denyReason = Wire.text(values, 'message') || Wire.text(values, 'feedback');
+      if (!phrase || !interactionCanUseOwnerApprovalPhrase(decision, selectedSender, editedText, denyReason) ||
+        (requestedPhrase && requestedPhrase !== phrase) || !targetMachine || !targetSession) {
         this.error = 'request_updated';
         return;
       }
@@ -4249,6 +4470,8 @@ export class ClientModel {
       try { await this.loadChat(row); } catch (error) { if (this.owns(generation, scope) && this.target() === target) this.failure(error as Error); }
       return;
     }
+    let submittedResolution: Record<string, Object> | undefined = undefined;
+    try { submittedResolution = interactionResolution(request, option, values); } catch (_) {}
     decision.status = 'pending';
     if (!personaQuestion) this.operationState = 'pending';
     let resolveResult: Record<string, Object> = {};
@@ -4276,7 +4499,16 @@ export class ClientModel {
         this.keepDelegatedAnswer(decision, resInfo.answered_by, resInfo.reason, resInfo.answers);
       }
     }
+    const serverResolution = Wire.object(resolveResult, 'resolution');
+    const authoritativeResolution = resolveResult['already'] === true && Object.keys(serverResolution).length > 0
+      ? serverResolution
+      : submittedResolution;
+    if (authoritativeResolution) {
+      decision.resolution = authoritativeResolution;
+      if (expected && expected !== decision) expected.resolution = authoritativeResolution;
+    }
     decision.status = 'resolved';
+    if (expected && expected !== decision) expected.status = 'resolved';
     if (!personaQuestion) this.operationState = 'done';
     if (this.demo && this.demoRepository === repo) this.refreshDemo();
     // A refresh failure cannot turn an acknowledged approval into another sendable decision.
@@ -4393,6 +4625,79 @@ export class ClientModel {
 
   takeoverCanResume(): boolean {
     return this.takeoverOffered() && Wire.bool(Wire.object(Wire.object(this.sessionRow().data(),'capabilities'),'takeover'),'can_resume');
+  }
+
+  claudeTakeoverCapability(): ClaudeTakeoverCapability | null {
+    return extractClaudeTakeoverCapability(this.sessionRow().data());
+  }
+
+  claudeTakeoverOffered(): boolean {
+    const row = this.sessionRow();
+    return isClaudeTakeoverOffered(this.connected || this.demo, this.selected.kind, row.machine, this.capabilities().canSend, row.data());
+  }
+
+  claudeTakeoverCanResume(): boolean {
+    const cap = this.claudeTakeoverCapability();
+    return this.claudeTakeoverOffered() && !!cap && cap.can_resume;
+  }
+
+  claudeTakeoverCanForkFallback(): boolean {
+    return this.claudeTakeoverOffered() && canForkFallbackForClaudeTakeover(this.sessionRow().data());
+  }
+
+  async prepareClaudeTakeover(admit: () => boolean): Promise<ClaudeTakeoverPlan | undefined> {
+    if (!admit() || !this.claudeTakeoverOffered()) return undefined;
+    const row = this.sessionRow(), generation = this.generation, scope = this.scope(), target = this.target(), repo = this.repo();
+    const path = '/api/v1/machines/' + segment(row.machine) + '/claude/' + segment(row.session || row.id) + '/takeover';
+    if (this.operationBlocked(path)) throw new Error('pending_action');
+    const current = (): boolean => this.owns(generation, scope) && this.target() === target && this.repository === repo && admit();
+    const raw = await repo.prepareClaudeTakeover(row.machine, row.session || row.id, current);
+    if (!current()) return undefined;
+    const plan = parseClaudeTakeoverPlan(raw);
+    if (!plan) throw new Error('request_updated');
+    return plan;
+  }
+
+  async commitClaudeTakeover(token: string, confirmStop: boolean, admit: () => boolean): Promise<ResourceRow | undefined> {
+    if (!admit() || !this.claudeTakeoverOffered()) return undefined;
+    const row = this.sessionRow(), generation = this.generation, scope = this.scope(), target = this.target(), repo = this.repo();
+    const path = '/api/v1/machines/' + segment(row.machine) + '/claude/' + segment(row.session || row.id) + '/takeover';
+    if (this.operationBlocked(path)) throw new Error('pending_action');
+    const owner = (): boolean => this.owns(generation, scope) && this.target() === target && this.repository === repo && admit();
+    const result = await repo.commitClaudeTakeover(row.machine, row.session || row.id, token, confirmStop, owner);
+    if (!owner()) return undefined;
+    const taken = ResourceRow.from(Wire.object(result, 'session'), 'session');
+    taken.machine = taken.machine || row.machine;
+    taken.manager = row.manager;
+    taken.group = this.profile.id;
+    if (this.demo) this.refreshDemo();
+    else await this.refresh();
+    return owner() ? taken : undefined;
+  }
+
+  async forkClaudeTakeoverFallback(admit: () => boolean, at: string = '', side: boolean = false): Promise<ResourceRow | undefined> {
+    if (!admit() || !this.claudeTakeoverCanForkFallback()) return undefined;
+    const row = this.sessionRow(), generation = this.generation, scope = this.scope(), target = this.target(), repo = this.repo();
+    const owner = (): boolean => this.owns(generation, scope) && this.target() === target && this.repository === repo && admit();
+    const result = await repo.forkSession(row.machine, row.session || row.id, at, side, owner, util.generateRandomUUID());
+    if (!owner()) return undefined;
+    const sid = Wire.text(result, 'session_id');
+    if (!sid) throw new Error('request_updated');
+    if (this.demo) this.refreshDemo();
+    else await this.refresh();
+    if (!owner()) return undefined;
+    const found = this.sessions.find((item: ResourceRow) => item.machine === row.machine && (item.session || item.id) === sid);
+    if (found) return found;
+    const created = ResourceRow.from(
+      Wire.payload(['id', 'session_id', 'machine_id', 'manager', 'title', 'cwd', 'agent', 'can_fork'],
+        [sid, sid, row.machine, row.manager, row.title, row.path, 'claude', true]),
+      'session'
+    );
+    created.machine = row.machine;
+    created.manager = row.manager;
+    created.group = this.profile.id;
+    created.session = sid;
+    return created;
   }
 
   async takeOverSession(continueInstead: boolean, confirm: (continuation: boolean) => Promise<boolean>, admit: () => boolean): Promise<ResourceRow | undefined> {
@@ -5038,6 +5343,9 @@ export class ClientModel {
     this.todos = roster.todos; this.knowledge = roster.knowledge; this.inbox = roster.inbox;
     this.todosV2Supported = true;
     this.todosV2 = demo.todosV2Enabled();
+    this.integrationsProjectionCapable = true;
+    this.integrationsV2Supported = true;
+    this.integrationsV2 = demo.integrationsV2Enabled();
     const demoPrefs = demo.todosV2PrefsSnapshot();
     this.todosV2Prefs = {
       todos_v2_auto_seen: demoPrefs.todos_v2_auto_seen,
@@ -5048,7 +5356,7 @@ export class ClientModel {
       todos_v2_digest_window_minutes: demoPrefs.todos_v2_digest_window_minutes
     };
     this.labsSeen = demo.labsSeenIds();
-    this.managers = [new ResourceRow('demo', tr('local_demo'), 'manager')];
+    this.managers = [ResourceRow.from(Wire.payload(['id', 'name', 'integrations_projection_v1'], ['demo', tr('local_demo'), true]), 'manager')];
     if (this.selected.kind === 'session') { const current = this.sessions.find((row: ResourceRow) => row.id === this.selected.id && row.machine === this.selected.machine); if (current) this.selected = current; }
     else if (this.selected.kind === 'conversation') { const current = this.conversations.find((row: ResourceRow) => row.id === this.selected.id && (!row.machine || !this.selected.machine || row.machine === this.selected.machine)); if (current) this.selected = current; }
     this.directoryReady = true; this.directoryLoading = false; this.directoryUnavailable = 0; this.publishDirectory(); this.syncSideViews();
@@ -5070,6 +5378,8 @@ export class ClientModel {
     this.useHerdrTabName = false; this.agentsDisplaySupported = false; this.keepSeenUnread = false; this.keepSeenUnreadSupported = true; this.hideAgentIntroducedUnread = false; this.hideAgentIntroducedUnreadSupported = false; this.hideAgentIntroducedUnreadSaving = false; this.agentsDisplaySaving = false; this.agentsDisplayRevision++;
     this.nextSuggestionsValue = true; this.nextSuggestionsLoaded = true; this.nextSuggestionsSaving = false; this.nextSuggestionsError = ''; this.nextSuggestionsRevision++;
     this.todosV2 = true; this.todosV2Supported = true; this.todosV2Prefs = defaultClientTodosV2Prefs();
+    this.integrationsV2 = true; this.integrationsV2Supported = true; this.integrationsProjectionCapable = true;
+    this.integrationsV2Saving = false; this.integrationsV2Conflict = false; this.integrationsV2Error = '';
     this.labsSeen = null; this.todosV2Saving = false; this.todosV2Conflict = false; this.todosV2Error = ''; this.assistantSettingsRevision++; this.assistantLabsRevision++;
     this.sendAttempts.clear(); this.feedbackChanged();
     this.demoRepository = new DemoRepository(this.local); this.repository = this.demoRepository;

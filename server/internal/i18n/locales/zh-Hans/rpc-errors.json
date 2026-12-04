@@ -155,7 +155,7 @@
   "conversation_retired": "此会话已不再运行该对话。",
   "agent_assistant_workspace": "不能在助手工作区派出 Agent。请选择项目目录或独立的 worktree；尚未启动 Agent。",
   "codex_writable_symlink": "无法以 workspace-write 模式启动 Codex：可写根目录下的 {name} 是符号链接，沙箱无法保护该只读路径。请改用项目目录作为 cwd，或选择只读模式。尚未启动，也未修改符号链接。",
-  "agy_in_terminal": "这个 Antigravity 对话正在那台电脑的终端里由 agy 打开，Persona 连不到那个终端，所以没有发送。请在终端里回复，或者先在那边退出 agy 再试。",
+  "agy_in_terminal": "这个 Antigravity 对话正在那台电脑的终端里由 agy 打开，Persona 连不到那个终端，所以没有发送。请在终端里回复；在那边用「~/.persona/bin/persona-node agy」启动 agy，消息就能送过去。",
   "effort_input_draft": "终端的输入框里有还没发出的文字（「{draft}」），思考强度没有改，也没有输入任何内容。在电脑上清掉后再试。",
   "effort_input_draft_plain": "终端的输入框里有文字（「{draft}」），思考强度没有改，也没有输入任何内容。这个终端的画面读不到颜色，Claude 灰色的建议消息也算作文字。在电脑上清掉后再试。",
   "speed_input_draft": "终端的输入框里有还没发出的文字（「{draft}」），速度没有改，也没有输入任何内容。在电脑上清掉后再试。",
@@ -214,5 +214,9 @@
   "runtime_launcher_switch_unsupported": "这个会话无法切换启动器。要使用其他启动器，请新建对话。",
   "inbox_launcher_unsupported": "收件箱 AI 分身需要兼容的内置启动器（Claude Code、Codex、TRAE CLI 或已验证的内置伴生运行时）。请在设置 › 模型配置 › AI 分身执行中选择。",
   "traex_assistant_origin": "TRAE CLI 需要确认对话来自助手、定时任务或收件箱。",
-  "traex_inbox_only": "TRAE CLI 的后台执行仅支持收件箱 AI 分身。请为这个对话选择其他启动器。"
+  "traex_inbox_only": "TRAE CLI 的后台执行仅支持收件箱 AI 分身。请为这个对话选择其他启动器。",
+  "machine_unhealthy_disk": "这台电脑上 {mount} 所在的磁盘只剩 {free}，没有启动 Agent：它一开始写文件就会失败。先腾出这块磁盘的空间，再重试。",
+  "machine_unhealthy_processes": "这台电脑的进程数到了上限（{limit} 个里已有 {used} 个），没有启动 Agent：它连程序都起不来。退出不用的程序或重启电脑，再重试。",
+  "machine_unhealthy_processes_culprit": "这台电脑的进程数到了上限（{limit} 个里已有 {used} 个，其中 {culprit} 留着 {culprit_count} 个已结束却没回收的进程），没有启动 Agent。退出 {culprit} 或重启电脑，再重试。",
+  "machine_unhealthy_open_files": "这台电脑上的 Persona 打开了 {used} 个文件，到了上限 {limit}，没有启动 Agent。在这台电脑上重启 Persona，再重试。"
 }

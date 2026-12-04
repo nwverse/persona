@@ -7,7 +7,7 @@ import { moduleOn, useModuleStates } from "../../core/module-host";
 import { t } from "../../i18n";
 import { BASE } from "../../lib/base";
 import { settingsHref } from "./nav";
-import { integrationHref, integrationScope } from "./integrations-route";
+import { integrationHref } from "../../lib/settings-href";
 import { SUPERVISE_PURPOSE } from "../../lib/background-supervisor";
 import { api, credentialOwner, errorText, subscribeCredentialOwner } from "../../lib/api";
 import { applyAssistantDictationConfig, type DictationMode } from "../../lib/dictation-config";
@@ -19,6 +19,7 @@ import { PERMISSION_MODES } from "../../lib/session-actions";
 import { ASSISTANT_PAGES_FEATURE } from "../../lib/extension-ui";
 import { ConfigurationManager } from "./ConfigurationManager";
 import { AgentAutoNaming, supportsAgentAutoNaming, type AgentAutoNamingState } from "./AgentAutoNaming";
+import { AutoCompactSettings, type AutoCompactProfile } from "./AutoCompactSettings";
 import { aboutMeSaves } from "./about-me-saves";
 import { memoryEntries, type MemoryEntry, type MemoryFile } from "../../lib/memory";
 import { navigate } from "../../lib/router";
@@ -43,7 +44,7 @@ const OutboundMessages = lazyPage(() => import("./OutboundMessages").then((m) =>
 const Repositories = lazyPage(() => import("./Repositories").then((m) => m.Repositories));
 const WorkspaceNaming = lazyPage(() => import("../../ui/WorkspaceNaming").then((m) => m.WorkspaceNamingSettingsGroup));
 
-interface AssistantState extends AgentAutoNamingState {
+interface AssistantState extends AgentAutoNamingState, AutoCompactProfile {
   dictation_transcription_mode?: DictationMode;
   dictation_transcription_extension?: string;
   dictation_transcription_ready?: boolean;
@@ -91,6 +92,10 @@ interface AssistantState extends AgentAutoNamingState {
   meeting_transcription_extension?: string;
   meeting_glossary?: string[];
   meeting_transcription_ready?: boolean;
+  /** The reminders while a meeting records (#22603): minutes (0: never) and the auto-end; only from a hub that has them. */
+  meeting_quiet_minutes?: number;
+  meeting_limit_minutes?: number;
+  meeting_quiet_auto_end?: boolean;
   /** How many days recordings stay (#3235), in effect; the phone drops its own older ones too. From a hub with
    *  `recording_audio_days` it is that value's old name. */
   recording_days?: number;
@@ -122,7 +127,6 @@ interface AssistantState extends AgentAutoNamingState {
    *  default; unset from a hub before it. */
   inbox_todo_forward?: boolean;
   /** Unified Integrations & Extensions Labs trial (#14802): off by default; unset from a hub before it. */
-  integrations_v2?: boolean;
   /** Modular Task Kernel Labs trial (#19908): off by default; unset from a hub before it. */
   tasks_kernel?: boolean;
   /** "The main chat supervises its own tasks" (#4927, #5082, docs/assistant/unified-entry.md "Background supervisor"):
@@ -174,6 +178,15 @@ const MAX_IDLE_HOURS = 8760;
 
 /** `memory_extension_standing_bytes`' values (bytes), in the picker's order; the hub refuses any other. */
 const STANDING_MEMORY_BYTES = [4096, 8192, 16384] as const;
+
+/** The reminder choices while a meeting records (#22603), in minutes; 0 is never. A value set elsewhere shows as it is. */
+const MEETING_QUIET_CHOICES = [0, 10, 20, 30, 60];
+const MEETING_LIMIT_CHOICES = [0, 60, 120, 180, 240, 360];
+const withValue = (choices: number[], v: number) => (choices.includes(v) ? choices : [...choices, v].sort((a, b) => a - b));
+const reminderWords = (m: number) =>
+  m === 0 ? t("settings-assistantsettings.meeting_reminder_off")
+    : m % 60 === 0 ? t("settings-assistantsettings.meeting_reminder_hours", { hours: m / 60 })
+      : t("settings-assistantsettings.meeting_reminder_minutes", { minutes: m });
 
 /** `meeting_attendance_default`'s values, in the picker's order. */
 const MEETING_ROLES = ["off", "listener", "participant"] as const;
@@ -427,6 +440,21 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
     } catch (e) {
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally { setSupervisionTriageBusy(false); }
+  };
+
+  const [guardBusy, setGuardBusy] = useState(false);
+  // The meeting reminders (#22603), confirmed by the hub's echo as the other meeting settings.
+  const saveMeetingGuard = async (patch: { meeting_quiet_minutes?: number; meeting_limit_minutes?: number; meeting_quiet_auto_end?: boolean }) => {
+    setGuardBusy(true);
+    try {
+      const r = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: patch });
+      if (r.manager !== manager || Object.entries(patch).some(([k, v]) => r[k as keyof typeof patch] !== v)) {
+        throw new Error(t("settings-assistantsettings.meeting_attendance_unconfirmed"));
+      }
+      setInfo((i) => i ? { ...i, meeting_quiet_minutes: r.meeting_quiet_minutes, meeting_limit_minutes: r.meeting_limit_minutes, meeting_quiet_auto_end: r.meeting_quiet_auto_end } : i);
+    } catch (e) {
+      toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
+    } finally { setGuardBusy(false); }
   };
 
   const [meetingBusy, setMeetingBusy] = useState(false);
@@ -700,6 +728,15 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
     }
   };
 
+  const saveAutoCompact = async (patch: AutoCompactProfile) => {
+    const saved = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: patch });
+    if (saved.manager !== manager) throw new Error(t("settings-autocompact.wrong_assistant"));
+    const fields = Object.keys(patch) as (keyof AutoCompactProfile)[];
+    const confirmed = Object.fromEntries(fields.map((field) => [field, saved[field]]));
+    setInfo((current) => current && { ...current, ...confirmed });
+    return saved;
+  };
+
   const [agentsBusy, setAgentsBusy] = useState(false);
   // One field of the Agents group (#3617, #3618, #4293, #5082, #12492): shown as chosen at once, taken back with the reason when the hub refuses.
   const setAgents = async (patch: { agent_tasks: boolean } | { close_ended_terminals: boolean } | { inbox_signals: boolean } | { inbox_todo_forward: boolean } | { main_supervises_own_tasks: boolean } | { archive_closed_days: number } | { idle_close_hours: number }) => {
@@ -760,8 +797,7 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
   const entries = useMemo(() => memoryEntries(files ?? []), [files]);
   const on = tasks?.filter((task) => task.enabled).length ?? 0;
   const next = tasks ? upcoming(tasks, 1)[0] : undefined;
-  const deduplicateInboxForward = info?.integrations_v2 === true && hasInboxSources;
-  const inboxForwardSourcesHref = `${integrationHref({ scope: integrationScope(manager), view: { kind: "data-flow", tab: "rules" }, filter: "all" })}#inbox-todo-forward`;
+  const inboxForwardSourcesHref = `${integrationHref({ kind: "data-flow", tab: "rules" }, manager)}#inbox-todo-forward`;
 
   const hasMeetingsOrRecordings =
     typeof info?.dictation_transcription_mode === "string" || typeof info?.meeting_attendance_default === "string" ||
@@ -973,7 +1009,7 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
             </Row>
           )}
           {typeof info.inbox_todo_forward === "boolean" && (
-            deduplicateInboxForward ? (
+            hasInboxSources ? (
               <a
                 data-settings-row="inbox-todo-forward"
                 href={BASE + inboxForwardSourcesHref}
@@ -1146,6 +1182,8 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
       )}
       </SettingsChapter>
 
+      {info && <AutoCompactSettings profile={info} readOnly={info.manager !== manager} onSave={saveAutoCompact} />}
+
       <SettingsChapter id="outbound-auth" title={t("settings-toc.assistant_outbound_auth")}>
       <PageBoundary page="outbound-messages">
         <Suspense fallback={<Loading />}>
@@ -1211,6 +1249,27 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
               {Array.isArray(info?.meeting_glossary) && (
                 <MeetingGlossaryRow terms={info.meeting_glossary} disabled={info.manager !== manager || meetingTxBusy} onSave={(terms) => saveMeetingTranscription({ meeting_glossary: terms })} />
               )}
+            </Group>
+          )}
+          {/* the reminders while a meeting records (#22603): hub transcription bills by the second */}
+          {typeof info?.meeting_quiet_minutes === "number" && typeof info.meeting_limit_minutes === "number" && (
+            <Group anchor="meeting-reminders" title={t("settings-assistantsettings.meeting_reminders_title")} footer={t("settings-assistantsettings.meeting_reminders_footer")}>
+              <Row label={t("settings-assistantsettings.meeting_quiet_reminder")}>
+                <select aria-label={t("settings-assistantsettings.meeting_quiet_reminder")} className={settingsFieldClass} value={info.meeting_quiet_minutes}
+                  disabled={info.manager !== manager || guardBusy} onChange={(e) => void saveMeetingGuard({ meeting_quiet_minutes: Number(e.target.value) })}>
+                  {withValue(MEETING_QUIET_CHOICES, info.meeting_quiet_minutes).map((m) => <option key={m} value={m}>{reminderWords(m)}</option>)}
+                </select>
+              </Row>
+              <Row label={t("settings-assistantsettings.meeting_limit_reminder")}>
+                <select aria-label={t("settings-assistantsettings.meeting_limit_reminder")} className={settingsFieldClass} value={info.meeting_limit_minutes}
+                  disabled={info.manager !== manager || guardBusy} onChange={(e) => void saveMeetingGuard({ meeting_limit_minutes: Number(e.target.value) })}>
+                  {withValue(MEETING_LIMIT_CHOICES, info.meeting_limit_minutes).map((m) => <option key={m} value={m}>{reminderWords(m)}</option>)}
+                </select>
+              </Row>
+              <Row label={t("settings-assistantsettings.meeting_quiet_auto_end")}>
+                <Switch on={info.meeting_quiet_auto_end === true} onChange={(on) => void saveMeetingGuard({ meeting_quiet_auto_end: on })}
+                  disabled={info.manager !== manager || guardBusy || info.meeting_quiet_minutes === 0} label={t("settings-assistantsettings.meeting_quiet_auto_end")} />
+              </Row>
             </Group>
           )}
 

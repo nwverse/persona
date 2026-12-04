@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
@@ -472,7 +473,7 @@ func inboxForwardLink(raw string) string {
 	if link, _, ok := normalizeTaskLinkURL(raw); ok {
 		return link
 	}
-	if raw = inboxTaskScopeURL(strings.TrimSpace(raw)); raw != "" {
+	if raw = taskapp.SourceURL(strings.TrimSpace(raw)); raw != "" {
 		if _, link, err := repository.ParseTaskLink(raw); err == nil {
 			return link.CanonicalURL
 		}
@@ -1228,10 +1229,13 @@ func (s *Service) loadOpenTodoRepositories(ctx context.Context, ids []string) ma
 		if loaded, err := batch.ListTodoRepositories(ctx, ids); err == nil {
 			return loaded
 		}
+		rejectTodoListCache(ctx)
 	}
 	if st, ok := s.store().(todoRepositoryStore); ok {
 		for _, id := range ids {
-			if set, err := st.TodoRepositories(ctx, id); err == nil && len(set.Repositories) > 0 {
+			if set, err := st.TodoRepositories(ctx, id); err != nil {
+				rejectTodoListCache(ctx)
+			} else if len(set.Repositories) > 0 {
 				out[id] = set.Repositories
 			}
 		}
@@ -1441,7 +1445,7 @@ type resolvedBoundAgent struct {
 
 // resolveLatestBoundAgent resolves the matched open to-do's latest bound Agent (machine + session_id).
 // Prefers the latest active live session; if all bound sessions are stopped/offline, returns the latest stopped one.
-func (s *Service) resolveLatestBoundAgent(ctx context.Context, t Todo) resolvedBoundAgent {
+func (s *Service) resolveLatestBoundAgent(ctx context.Context, t Todo, eligible ...func(proto.Session) bool) resolvedBoundAgent {
 	type binding struct {
 		agent TodoAgent
 		index int
@@ -1503,6 +1507,9 @@ func (s *Service) resolveLatestBoundAgent(ctx context.Context, t Todo) resolvedB
 			if lastReason == "" {
 				lastReason = fmt.Sprintf("bound session %s/%s not found", a.MachineID, short(a.SessionID))
 			}
+			continue
+		}
+		if len(eligible) > 0 && !eligible[0](*matched) {
 			continue
 		}
 		stopped := matched.Status == proto.StatusOffline || matched.ReadOnlyReason == "stopped"
