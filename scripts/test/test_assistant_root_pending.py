@@ -31,6 +31,17 @@ class AddedFilesTests(unittest.TestCase):
 
 
 class RowsTests(unittest.TestCase):
+    def test_a_grant_column_is_kept(self):
+        grant = "grant-22545-7410414641"
+        rows, _, problems = arp.read_rows("src_files 22626 owner_messages_wire.go %s\n"
+                                          "src_files 22626 x.go grant-x\n" % grant)
+        self.assertEqual(rows, [("src_files", "22626", "owner_messages_wire.go", grant)])
+        self.assertEqual(len(problems), 1)
+        self.assertIn("src_files 22626 owner_messages_wire.go " + grant, arp.compose([], 9, rows))
+        kept, baseline, report = arp.fold(rows, {"src_files": 3}, {("src_files", "owner_messages_wire.go")},
+                                          lambda ref: False)
+        self.assertEqual((kept, baseline["src_files"]), ([], 4))
+
     def test_rows_read_sorted_and_problems_named(self):
         rows, cutoff, problems = arp.read_rows("# lead\ncutoff 22570\nsrc_files 12 b.go\n"
                                                "service_fields issue-9 owned  # reserved\ntest_files 3 a_test.go\n"

@@ -279,7 +279,7 @@ class RealAssistantRepository(
                     val next = before.copy(conversations = (before.conversations.map { prior ->
                         val incoming = byKey[prior.key] ?: return@map prior
                         val merged = incoming.keepingDetails(prior)
-                        val hadTransient = hasTransientDetail(prior) || !pendingOptimistic[prior.key].isNullOrEmpty()
+                        val hadTransient = hasTransientDetail(prior) || hasQueuedDetail(prior) || !pendingOptimistic[prior.key].isNullOrEmpty()
                         if (incoming.waiting != null && hadTransient && merged != prior) {
                             staleTransientDetail = true
                         }
@@ -312,8 +312,12 @@ class RealAssistantRepository(
      * another manager's page is shown. An id no conversation on the page has (a direction made elsewhere, or one this
      * list has not met) needs the conversations too, so the page refreshes.
      */
+    private fun hasQueuedDetail(session: Session): Boolean =
+        !session.queued.isNullOrEmpty() || (session.queuedRelayed ?: 0) > 0
+
     private fun hasTransientDetail(session: Session): Boolean =
-        session.compaction?.running == true || !session.undelivered.isNullOrEmpty()
+        session.compaction?.running == true || !session.undelivered.isNullOrEmpty() ||
+            (session.status == "working" && hasQueuedDetail(session))
 
     private suspend fun applyCompleteRow(row: Session) {
         if (row.waiting != null || row.isSpace) return

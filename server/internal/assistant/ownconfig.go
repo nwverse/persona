@@ -50,8 +50,9 @@ type ownConfig struct {
 		SupervisionBatchMinutes       *int            `json:"supervision_batch_minutes"`
 		TaskExecutionWaitSeconds      *int            `json:"task_execution_wait_seconds"`
 		TaskExecutionLegacyFallback   *bool           `json:"task_execution_legacy_fallback"`
-		NodeUpdateHandoffGraceSeconds *int            `json:"node_update_handoff_grace_seconds"`
-		AssistantRewindEnabled        defaultTrueBool `json:"assistant_rewind_enabled"`
+		NodeUpdateHandoffGraceSeconds *int                     `json:"node_update_handoff_grace_seconds"`
+		AssistantRewindEnabled        defaultTrueBool          `json:"assistant_rewind_enabled"`
+		CommandGate                   *proto.CommandGatePolicy `json:"command_gate,omitempty"`
 	} `json:"assistant"`
 	Agents *assistantwire.AgentsConfig `json:"agents"`
 	KB     *struct {
@@ -93,7 +94,7 @@ func readOwnConfig(file string) (ownConfig, error) {
 	if file == "" {
 		return c, nil
 	}
-	b, err := managerconf.Sections(file, "project_review", "assistant.assistant_rewind_enabled")
+	b, err := managerconf.Sections(file, "project_review", "assistant.assistant_rewind_enabled", "assistant.command_gate")
 	if err != nil {
 		if os.IsNotExist(err) {
 			return c, nil
@@ -193,6 +194,19 @@ func (c ownConfig) over(h Hello) Hello {
 		h.KB = &assistantwire.KBSettings{}
 	}
 	return h
+}
+
+// readCommandGatePolicy reads the file-only assistant.command_gate policy from manager.json.
+// A missing file or omitted section returns the zero policy (all flags false).
+func readCommandGatePolicy(file string) (proto.CommandGatePolicy, error) {
+	c, err := readOwnConfig(file)
+	if err != nil {
+		return proto.CommandGatePolicy{}, err
+	}
+	if c.Assistant == nil || c.Assistant.CommandGate == nil {
+		return proto.CommandGatePolicy{}, nil
+	}
+	return *c.Assistant.CommandGate, nil
 }
 
 // positiveDays is m without its non-positive values (a source with 0 days keeps attachment_days); nil when none is
