@@ -3,6 +3,7 @@
 import { parseXiaoYiUri } from './XiaoYiRoutes';
 import {
   buildQuestionResolutionPayload,
+  containsSecretOrCredentialText,
   evaluateInteractiveApprovalSafety,
   nextQuestionConfirmStep,
   nextWatchToggleState,
@@ -189,7 +190,7 @@ export function parseAgentCardPayload(params?: Record<string, Object>): AgentCar
   const managerId = clip(readStr(map, 'managerId') || readStr(map, 'manager') || (parsedRoute ? parsedRoute.manager : ''), 128);
 
   const rawBody = readStr(map, 'summary') || readStr(map, 'body') || readStr(map, 'text') || readStr(map, 'question');
-  const body = safety.blockedReason === 'secret_token' ? redactPreviewTokens(rawBody) : clip(rawBody, MAX_BODY_CHARS);
+  const body = containsSecretOrCredentialText(rawBody) ? redactPreviewTokens(rawBody) : clip(rawBody, MAX_BODY_CHARS);
 
   return {
     variant: variant,

@@ -118,9 +118,11 @@ export function parseLockScreenState(params?: Record<string, Object>): LockScree
 
   const candidateLabel = readStr(map, 'statusLabel') || readStr(map, 'subtitle') || readStr(map, 'status');
   const sanitized = sanitizeLockScreenText(candidateLabel);
-  // Check raw secret/bypass flags too so sensitive state always forces redaction even if statusLabel was blank.
-  const hasSensitiveHint = containsSecretOrCredentialText(readStr(map, 'detail')) ||
-    containsSecretOrCredentialText(readStr(map, 'command')) ||
+  const rawDetail = readStr(map, 'detail');
+  const rawCommand = readStr(map, 'command');
+  // Check raw detail/command/mode flags too so sensitive state always forces redaction even if statusLabel was blank.
+  const hasSensitiveHint = sanitizeLockScreenText(rawDetail).redacted ||
+    sanitizeLockScreenText(rawCommand).redacted ||
     readStr(map, 'mode') === 'bypassPermissions' ||
     readStr(map, 'planThen') === 'bypassPermissions';
 

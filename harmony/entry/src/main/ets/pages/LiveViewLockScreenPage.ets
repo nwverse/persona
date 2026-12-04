@@ -44,7 +44,7 @@ struct LiveViewLockScreenPage {
     if (this.state.workingCount === 0 && this.state.pendingCount === 0 && this.state.unreadCount === 0) {
       return tr('xy2_lockscreen_all_clear');
     }
-    return tr('xy2_lockscreen_unlock_hint');
+    return '';
   }
 
   @Builder countPill(label: string, tint: ResourceColor, bg: ResourceColor) {
@@ -99,16 +99,18 @@ struct LiveViewLockScreenPage {
       }
       .width('100%')
 
-      Text(this.displayStatusText())
-        .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('secondary'))
-        .maxFontScale(Tokens.typeMaxScale('secondary'))
-        .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
-        .fontColor(Colors.ink)
-        .maxLines(2)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .width('100%')
-        .id('lockscreen.status')
+      if (this.displayStatusText()) {
+        Text(this.displayStatusText())
+          .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
+          .fontColor(Colors.ink)
+          .maxLines(2)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+          .id('lockscreen.status')
+      }
 
       Text(tr('xy2_lockscreen_unlock_hint'))
         .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))

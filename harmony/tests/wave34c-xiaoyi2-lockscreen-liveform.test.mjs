@@ -248,6 +248,19 @@ test('1. XiaoYi 2.0 permission_diff card renders preview + risk tag and enforces
   assert.equal(secretToken.commandPreview, '[redacted-secret]');
   assert.equal(secretToken.diffLines[0].text, '[redacted-secret]');
 
+  // Defense-in-depth: secret token in body is ALWAYS redacted even if bypassPermissions triggers first
+  const bypassWithSecretBody = parseAgentCardPayload({
+    cardType: 'permission_diff',
+    decisionId: 'dec-bypass-sec',
+    decisionKind: 'permission',
+    canApproveInline: true,
+    bypassPermissions: true,
+    summary: 'Use sk-proj1234567890abcdef to deploy'
+  });
+  assert.equal(bypassWithSecretBody.canApproveInline, false);
+  assert.equal(bypassWithSecretBody.safetyReason, 'bypass_permissions');
+  assert.equal(bypassWithSecretBody.body, '[redacted-secret]');
+
   // Fail-closed guard 4: owner-approval-phrase requests
   const ownerPhrase = parseAgentCardPayload({
     cardType: 'permission_diff',
@@ -441,6 +454,25 @@ test('4. LockScreen extension redacts secrets/SSH/tokens/bypassPermissions and n
   assert.equal(safeLockState.redacted, false);
   assert.equal(safeLockState.statusLabel, '2 tasks running, 1 review waiting');
 
+  // Defense-in-depth: SSH/sudo hints in detail or command flip redacted: true even when statusLabel is non-empty
+  const sshDetailLock = parseLockScreenState({
+    workingCount: 1,
+    pendingCount: 1,
+    statusLabel: 'Pending check',
+    detail: 'ssh -i ~/.ssh/id_rsa root@host.example.com'
+  });
+  assert.equal(sshDetailLock.redacted, true);
+  assert.equal(sshDetailLock.statusLabel, '');
+
+  const sudoCmdLock = parseLockScreenState({
+    workingCount: 1,
+    pendingCount: 0,
+    statusLabel: 'Running maintenance',
+    command: 'sudo systemctl restart nginx'
+  });
+  assert.equal(sudoCmdLock.redacted, true);
+  assert.equal(sudoCmdLock.statusLabel, '');
+
   // Exercise PersonaLiveViewLockScreenAbility lifecycle
   sdkState.stringsBound = [];
   const lockAbility = new PersonaLiveViewLockScreenAbility();
@@ -473,6 +505,9 @@ test('4. LockScreen extension redacts secrets/SSH/tokens/bypassPermissions and n
   const lockPageSrc = readFileSync(resolve(MAIN_DIR, 'ets/pages/LiveViewLockScreenPage.ets'), 'utf8');
   assert.ok(!lockPageSrc.includes('resolveDecision'));
   assert.ok(!lockPageSrc.includes('approveFirstPending'));
+  assert.ok(lockPageSrc.includes('if (this.displayStatusText())'));
+  const displayFn = lockPageSrc.slice(lockPageSrc.indexOf('private displayStatusText()'), lockPageSrc.indexOf('@Builder countPill'));
+  assert.ok(!displayFn.includes('xy2_lockscreen_unlock_hint'), 'must not duplicate unlock hint inside displayStatusText');
 });
 
 test('5. LiveForm extension handles lifecycle and exposes Check Status, Open Quick Ask, and View Watches controls', () => {
