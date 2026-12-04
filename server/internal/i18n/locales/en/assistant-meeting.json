@@ -44,6 +44,7 @@
   "not_hub": "This meeting uses on-device transcription. It can’t receive audio on the hub.",
   "transcription_final": "The final transcription of this meeting has started, so no more audio can be added.",
   "audio_full": "This meeting has reached the audio limit. No more audio can be added.",
+  "recording_stopped": "This meeting was stopped, so audio after its end can’t be added.",
   "bad_audio": "The audio isn’t valid. Send PCM16 mono audio at 16 kHz with a valid start time.",
   "bad_transcription_mode": "meeting_transcription_default must be device or hub.",
   "bad_glossary": "meeting_glossary must be a list of up to 200 terms, each at most 40 characters.",

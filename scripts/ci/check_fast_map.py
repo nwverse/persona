@@ -181,6 +181,13 @@ TABLE = (
          ("scripts/test/test_name_freezes.py",)),
         (("scripts/test/name_freezes.py",), ("scripts/mock/test_mock_hub.py",)),
     ),
+    # The assistant root ratchet's allowances (docs/server/architecture.md "The assistant root package", #22545):
+    # test_assistant_root_pending.py reads the names through the archguard test and the committed lists, and
+    # assistant_root_pending.py borrows name_freezes.py's open-PR reading.
+    (
+        (("server/internal/archguard/assistant_root_test.go", "server/internal/archguard/testdata/assistant_root*",
+          "scripts/test/name_freezes.py"), ("scripts/test/test_assistant_root_pending.py",)),
+    ),
     # The domain slice scaffold (scripts/gen/new_domain_slice.py, #15179): test_new_domain_slice.py compiles and tests what
     # it writes against the domain kit and the rules, and compares the golden, so a change to any of them runs it.
     (
