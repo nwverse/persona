@@ -401,6 +401,11 @@ export class DemoRepository extends HubRepository {
   private memoryFilesData: DemoRecord[] = [];
   private memoryCardSeq: number = 0;
   private urgentCallSettingsData: DemoRecord = {};
+  private urgentCallsData: Map<string, DemoRecord> = new Map();
+  private liveCallsData: DemoRecord[] = [];
+  private weeklyReviewsData: Map<string, DemoRecord> = new Map();
+  private weeklyReviewOrder: string[] = [];
+  private weeklyReviewSettingsData: DemoRecord = {};
   private triageSwitchesData: DemoRecord = {};
   private conversationTopicsData: Map<string, DemoRecord> = new Map();
   private keepSeenUnreadEnabled: boolean = false;
@@ -535,6 +540,7 @@ export class DemoRepository extends HubRepository {
         true
       ]
     );
+    this.seedDemoCallsAndWeeklyReviews();
     this.triageSwitchesData = demoRecord(
       ['enabled', 'decide', 'auto_continue', 'wake', 'reply_reminder', 'reply_reminder_minutes', 'closeout', 'closeout_ask'],
       [false, false, false, false, true, 30, false, false]
@@ -1656,6 +1662,8 @@ export class DemoRepository extends HubRepository {
     if (resource === 'model-profiles') return this.modelProfilesRoute(parts, query, verb, input);
     if (resource === 'launchers') return this.launchersRoute(parts, query, verb, input);
     if (resource === 'assistant') return this.assistant(parts, query, verb, input, operationId);
+    if (resource === 'weekly-reviews') return this.demoWeeklyReviewsRoute(parts, verb, input);
+    if (resource === 'weekly-review') return this.demoWeeklyReviewSettingsRoute(parts, verb, input);
     if (resource === 'translate') return this.translateRoute(parts, verb, input);
     if (resource === 'devices') return this.devicesRoute(parts, verb, input);
     if (resource === 'push') return this.pushRoute(parts, verb, input);
@@ -2153,6 +2161,12 @@ export class DemoRepository extends HubRepository {
     }
     if (parts.length >= 2 && parts[1] === 'urgent-call') {
       return this.demoUrgentCallRoute(parts, method, body);
+    }
+    if (parts.length >= 2 && parts[1] === 'calls') {
+      return this.demoUrgentCallsDataRoute(parts, query, method, body);
+    }
+    if (parts.length >= 2 && parts[1] === 'live-calls') {
+      return this.demoLiveCallsRoute(parts, method);
     }
     if (parts.length === 2 && parts[1] === 'tracks') {
       if (method === 'GET') {
@@ -2712,7 +2726,16 @@ export class DemoRepository extends HubRepository {
   private demoUrgentCallRoute(parts: string[], method: string, body: DemoRecord): DemoRecord {
     const builtins = ['money_loss', 'harm', 'agent_disaster'];
     if (parts.length === 3 && parts[2] === 'test' && method === 'POST') {
-      const call = demoRecord(['id', 'title', 'state'], ['demo-urgent-test-' + (++this.counter), 'Test Urgent Call', 'ringing']);
+      const id = 'demo-urgent-test-' + (++this.counter);
+      const nowIso = new Date().toISOString();
+      const call = demoRecord(
+        ['id', 'title', 'body', 'why', 'happening', 'machine_id', 'conversation_id', 'interaction_id',
+          'state', 'attempt', 'created_at', 'seconds', 'outcome', 'transcript', 'rang_at'],
+        [id, 'Test Urgent Call', 'This is a test call from Persona to verify urgent call alerts and confirm read-back.',
+          'test', 'Checking urgent call ringing and interactive voice/tap confirmation.',
+          DEMO_MACHINE, this.mainId, '', 'ringing', 1, nowIso, 0, '', '', nowIso]
+      );
+      this.urgentCallsData.set(id, cloneRecord(call));
       return demoRecord(['call', 'devices', 'reason'], [call, 1, '']);
     }
     if (parts.length !== 2) throw new HttpFailure(404, 'demo_unsupported');
@@ -2762,6 +2785,463 @@ export class DemoRepository extends HubRepository {
         [body['enabled'] === true, rules, cap, quietVal, retry, ringComputers]
       );
       return demoRecord(['settings', 'builtin', 'today', 'can_write'], [cloneRecord(this.urgentCallSettingsData), builtins, 0, true]);
+    }
+    throw new HttpFailure(405, 'demo_unsupported');
+  }
+
+  private seedDemoCallsAndWeeklyReviews(): void {
+    this.urgentCallsData = new Map();
+    const urgent1 = demoRecord(
+      ['id', 'title', 'body', 'why', 'happening', 'machine_id', 'conversation_id', 'interaction_id',
+        'state', 'attempt', 'created_at', 'seconds', 'outcome', 'transcript', 'rule', 'rang_at'],
+      [
+        'call_demo_urgent_1',
+        'Release v2.4 production approval',
+        'ReleaseDesk finished all checks and needs your confirmation to approve the production plan.',
+        'rule',
+        'An agent plan is awaiting sign-off before tagging release v2.4.',
+        DEMO_MACHINE,
+        'demo-agent-review',
+        'demo-plan-1',
+        'ringing',
+        1,
+        '2026-12-04T09:15:00Z',
+        0,
+        '',
+        '',
+        demoRecord(['id', 'text'], ['agent_disaster', 'Call before risky production release actions']),
+        '2026-12-04T09:15:02Z'
+      ]
+    );
+    const reviewCall1 = demoRecord(
+      ['id', 'title', 'body', 'why', 'happening', 'machine_id', 'conversation_id', 'interaction_id',
+        'state', 'attempt', 'created_at', 'seconds', 'outcome', 'transcript', 'kind', 'review', 'max_seconds', 'rang_at'],
+      [
+        'call_demo_review_1',
+        'Weekly Review Meeting',
+        'Time for your Week 49 weekly review walkthrough.',
+        'review',
+        'Walking through Week 49 highlights, finished work, stuck items, and next week priorities.',
+        DEMO_MACHINE,
+        this.mainId,
+        '',
+        'ringing',
+        1,
+        '2026-12-04T11:00:00Z',
+        0,
+        '',
+        '',
+        'review',
+        '2026-W49',
+        600,
+        '2026-12-04T11:00:01Z'
+      ]
+    );
+    this.urgentCallsData.set('call_demo_urgent_1', urgent1);
+    this.urgentCallsData.set('call_demo_review_1', reviewCall1);
+
+    this.liveCallsData = [
+      demoRecord(
+        ['id', 'kind', 'device', 'machine_id', 'session_id', 'started_at', 'ending', 'here'],
+        [
+          'live-call-studio-mac',
+          'voice',
+          demoRecord(['id', 'name', 'kind'], ['dev-studio-mac', 'Studio Mac', 'web']),
+          DEMO_MACHINE,
+          'demo-agent-changelog',
+          '2026-12-04T09:10:00Z',
+          false,
+          false
+        ]
+      )
+    ];
+
+    const emptyDayHours: number[] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 3, 5, 4, 2, 1, 4, 6, 5, 3, 2, 1, 2, 1, 0, 0];
+    const quietDayHours: number[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 2, 1, 0, 2, 3, 2, 1, 0, 0, 1, 0, 0, 0];
+    const w49Pages: DemoRecord[] = [
+      demoRecord(
+        ['kind', 'title', 'lead', 'measures', 'script'],
+        [
+          'summary',
+          'Week 49 at a glance',
+          'Strong delivery momentum across ReleaseDesk and HarmonyOS parity milestones.',
+          [
+            demoRecord(['label', 'value', 'unit'], ['Completed to-dos', 14, 'todos']),
+            demoRecord(['label', 'value', 'unit'], ['Conversations with Persona', 68, 'messages'])
+          ],
+          'Welcome to your Week 49 review. You closed 14 to-dos and exchanged 68 messages with Persona across two main projects.'
+        ]
+      ),
+      demoRecord(
+        ['kind', 'title', 'lead', 'items', 'script'],
+        [
+          'highlights',
+          'Key highlights',
+          'Three milestones stood out from your project timelines and digests.',
+          [
+            demoRecord(['text', 'detail', 'project'], ['Shipped Side Chats & Engine Switch', 'All 42 host suites green and verified on foldable split view.', 'ReleaseDesk']),
+            demoRecord(['text', 'detail', 'project'], ['Aligned Liquid Glass touch targets', 'Unified 44vp minimum targets across slab and tablet.', 'Persona Harmony'])
+          ],
+          'Your top highlights this week were shipping Side Chats and Engine Switch with all 42 suites green, and unifying 44vp touch targets across HarmonyOS.'
+        ]
+      ),
+      demoRecord(
+        ['kind', 'title', 'lead', 'items', 'more', 'script'],
+        [
+          'done',
+          'Finished this week',
+          'Key tasks wrapped up before Friday.',
+          [
+            demoRecord(['text', 'detail', 'project'], ['Finalize v2.4 release notes', 'Reviewed and synced to changelog', 'ReleaseDesk']),
+            demoRecord(['text', 'detail', 'project'], ['Audit voice bar wire frames', 'Verified resend and timbre endpoints', 'Persona Harmony'])
+          ],
+          3,
+          'You finished the v2.4 release notes and audited the voice bar wire protocol, plus three smaller follow-ups.'
+        ]
+      ),
+      demoRecord(
+        ['kind', 'title', 'lead', 'items', 'script'],
+        [
+          'stuck',
+          'Waiting or stuck',
+          'Items that did not move over the past four days.',
+          [
+            demoRecord(['text', 'detail', 'project'], ['Production release sign-off', 'Waiting on final owner confirmation in Review release checks', 'ReleaseDesk'])
+          ],
+          'One item has been waiting: production release sign-off in Review release checks.'
+        ]
+      ),
+      demoRecord(
+        ['kind', 'title', 'lead', 'measures', 'script'],
+        [
+          'effort',
+          'Where the work went',
+          'Effort split by project over the last seven days.',
+          [
+            demoRecord(['label', 'value', 'unit'], ['Persona Harmony', 42, 'messages']),
+            demoRecord(['label', 'value', 'unit'], ['ReleaseDesk', 19, 'messages']),
+            demoRecord(['label', 'value', 'unit'], ['Architecture Notes', 7, 'messages'])
+          ],
+          'Most of your effort went into Persona Harmony with 42 messages, followed by ReleaseDesk with 19.'
+        ]
+      ),
+      demoRecord(
+        ['kind', 'title', 'lead', 'days', 'script'],
+        [
+          'rhythm',
+          'Your weekly rhythm',
+          'Peak focus blocks clustered between 10:00 and 17:00.',
+          [
+            demoRecord(['date', 'hours'], ['2026-11-30', emptyDayHours]),
+            demoRecord(['date', 'hours'], ['2026-12-01', emptyDayHours]),
+            demoRecord(['date', 'hours'], ['2026-12-02', quietDayHours]),
+            demoRecord(['date', 'hours'], ['2026-12-03', emptyDayHours]),
+            demoRecord(['date', 'hours'], ['2026-12-04', quietDayHours])
+          ],
+          'Your activity peaked between 10 AM and 5 PM, with lighter evenings.'
+        ]
+      ),
+      demoRecord(
+        ['kind', 'title', 'lead', 'items', 'script'],
+        [
+          'next',
+          'First up next week',
+          'Two clear starting points for Monday morning.',
+          [
+            demoRecord(['text', 'detail', 'project'], ['Tag and publish v2.4', 'Once sign-off is confirmed', 'ReleaseDesk']),
+            demoRecord(['text', 'detail', 'project'], ['Run HarmonyOS emulator walkthrough', 'Verify VoIP fallback and weekly review slides', 'Persona Harmony'])
+          ],
+          'Next week starts with tagging release v2.4 and running the HarmonyOS emulator walkthrough.'
+        ]
+      )
+    ];
+
+    const w49 = demoRecord(
+      ['id', 'state', 'from', 'to', 'version', 'title', 'updated_at', 'pages', 'sources', 'meeting'],
+      [
+        '2026-W49',
+        'ready',
+        '2026-11-28T00:00:00Z',
+        '2026-12-05T00:00:00Z',
+        1,
+        'Week 49 Review',
+        '2026-12-04T08:00:00Z',
+        w49Pages,
+        [
+          demoRecord(['source', 'used', 'count'], ['todos', true, 14]),
+          demoRecord(['source', 'used', 'count'], ['assistant', true, 68]),
+          demoRecord(['source', 'used', 'count'], ['conversations', true, 5]),
+          demoRecord(['source', 'used', 'count'], ['agents', true, 4]),
+          demoRecord(['source', 'used', 'count'], ['chats', true, 12]),
+          demoRecord(['source', 'used', 'count'], ['knowledge', true, 6])
+        ],
+        demoRecord(
+          ['state', 'slots', 'minutes'],
+          [
+            'offered',
+            ['2026-12-05T10:00:00Z', '2026-12-05T14:30:00Z', '2026-12-06T11:00:00Z'],
+            15
+          ]
+        )
+      ]
+    );
+    const w48 = demoRecord(
+      ['id', 'state', 'from', 'to', 'version', 'title', 'updated_at', 'pages', 'sources', 'meeting'],
+      [
+        '2026-W48',
+        'ready',
+        '2026-11-21T00:00:00Z',
+        '2026-11-28T00:00:00Z',
+        1,
+        'Week 48 Review',
+        '2026-11-27T20:00:00Z',
+        [
+          demoRecord(['kind', 'title', 'lead', 'script'], [
+            'summary', 'Week 48 Summary', 'Completed 11 to-dos across foundation architecture and sync.',
+            'In Week 48 you completed 11 to-dos focused on foundation architecture.'
+          ])
+        ],
+        [demoRecord(['source', 'used', 'count'], ['todos', true, 11])],
+        demoRecord(['state', 'at', 'todo_id', 'minutes', 'call'], ['booked', '2026-11-28T10:00:00Z', 'demo-todo-review-w48', 15, 'ended'])
+      ]
+    );
+
+    this.weeklyReviewsData = new Map();
+    this.weeklyReviewsData.set('2026-W49', w49);
+    this.weeklyReviewsData.set('2026-W48', w48);
+    this.weeklyReviewOrder = ['2026-W49', '2026-W48'];
+    this.weeklyReviewSettingsData = demoRecord(
+      ['enabled', 'weekday', 'time', 'sources', 'call'],
+      [
+        true,
+        7,
+        '20:00',
+        demoRecord(['todos', 'assistant', 'conversations', 'agents', 'chats', 'knowledge'], [true, true, true, true, true, true]),
+        'ring'
+      ]
+    );
+  }
+
+  private demoUrgentCallsDataRoute(parts: string[], query: Record<string, string>, method: string, body: DemoRecord): DemoRecord {
+    // GET /api/v1/assistant/calls?conversation={sid}
+    if (parts.length === 2 && method === 'GET') {
+      const conv = (query['conversation'] || '').trim();
+      if (!conv) throw new HttpFailure(400, 'urgent_call_invalid');
+      const matched: DemoRecord[] = [];
+      this.urgentCallsData.forEach((call: DemoRecord) => {
+        if (Wire.text(call, 'conversation_id') === conv && Wire.text(call, 'why') !== 'test') {
+          matched.push(cloneRecord(call));
+        }
+      });
+      return demoRecord(['calls'], [matched]);
+    }
+    // GET /api/v1/assistant/calls/{id}
+    if (parts.length === 3 && method === 'GET') {
+      const id = parts[2];
+      const found = this.urgentCallsData.get(id);
+      if (!found) throw new HttpFailure(404, 'urgent_call_not_found');
+      return cloneRecord(found);
+    }
+    // POST /api/v1/assistant/calls/{id}/state
+    if (parts.length === 4 && parts[3] === 'state' && method === 'POST') {
+      const id = parts[2];
+      const existing = this.urgentCallsData.get(id);
+      if (!existing) throw new HttpFailure(404, 'urgent_call_not_found');
+      const nextState = Wire.text(body, 'state').trim();
+      if (!['answered', 'declined', 'missed', 'ended', 'seen'].includes(nextState)) {
+        throw new HttpFailure(400, 'urgent_call_invalid');
+      }
+      const curState = Wire.text(existing, 'state');
+      const nowIso = new Date().toISOString();
+      if (nextState === 'answered') {
+        if (curState !== 'ringing' && curState !== 'answered') throw new HttpFailure(409, 'urgent_call_state');
+        existing['state'] = 'answered';
+        if (!Wire.text(existing, 'answered_at')) existing['answered_at'] = nowIso;
+      } else if (nextState === 'declined') {
+        if (curState !== 'ringing' && curState !== 'declined') throw new HttpFailure(409, 'urgent_call_state');
+        existing['state'] = 'declined';
+      } else if (nextState === 'missed') {
+        if (curState === 'ringing') existing['state'] = 'missed';
+      } else if (nextState === 'ended') {
+        if (curState !== 'answered' && curState !== 'ringing' && curState !== 'ended') {
+          throw new HttpFailure(409, 'urgent_call_state');
+        }
+        const rawSeconds = Wire.number(body, 'seconds', 0);
+        const clampedSeconds = Math.min(14400, Math.max(0, Math.floor(rawSeconds)));
+        const outcomeRunes = Array.from(Wire.text(body, 'outcome').trim()).slice(0, 500).join('');
+        const transcriptRunes = Array.from(Wire.text(body, 'transcript').trim()).slice(0, 20000).join('');
+        existing['state'] = 'ended';
+        if (!Wire.text(existing, 'answered_at')) existing['answered_at'] = nowIso;
+        existing['ended_at'] = nowIso;
+        existing['seconds'] = clampedSeconds;
+        existing['outcome'] = outcomeRunes;
+        existing['transcript'] = transcriptRunes;
+      }
+      // Mirror review call status onto its weekly review meeting record when applicable.
+      const reviewId = Wire.text(existing, 'review');
+      if (reviewId && this.weeklyReviewsData.has(reviewId)) {
+        const rev = this.weeklyReviewsData.get(reviewId)!;
+        const mtg = Wire.object(rev, 'meeting');
+        if (Object.keys(mtg).length > 0 && ['answered', 'missed', 'ended'].includes(nextState)) {
+          mtg['call'] = nextState;
+          rev['meeting'] = mtg;
+        }
+      }
+      return cloneRecord(existing);
+    }
+    throw new HttpFailure(404, 'demo_unsupported');
+  }
+
+  private demoLiveCallsRoute(parts: string[], method: string): DemoRecord {
+    if (parts.length === 2 && method === 'GET') {
+      return demoRecord(['calls'], [cloneRecords(this.liveCallsData)]);
+    }
+    if (parts.length === 4 && parts[3] === 'end' && method === 'POST') {
+      const id = parts[2];
+      const found = this.liveCallsData.find((c: DemoRecord) => Wire.text(c, 'id') === id);
+      if (!found) throw new HttpFailure(404, 'live_call_not_found');
+      found['ending'] = true;
+      this.liveCallsData = this.liveCallsData.filter((c: DemoRecord) => Wire.text(c, 'id') !== id);
+      return demoRecord(['ok'], [true]);
+    }
+    throw new HttpFailure(404, 'demo_unsupported');
+  }
+
+  private demoWeeklyReviewsRoute(parts: string[], method: string, body: DemoRecord): DemoRecord {
+    if (parts.length === 1 && method === 'GET') {
+      const list: DemoRecord[] = [];
+      for (const id of this.weeklyReviewOrder) {
+        const rev = this.weeklyReviewsData.get(id);
+        if (!rev) continue;
+        list.push(demoRecord(
+          ['id', 'state', 'from', 'to', 'version', 'title', 'updated_at'],
+          [
+            Wire.text(rev, 'id'), Wire.text(rev, 'state'), Wire.text(rev, 'from'), Wire.text(rev, 'to'),
+            Wire.number(rev, 'version', 1), Wire.text(rev, 'title'), Wire.text(rev, 'updated_at')
+          ]
+        ));
+      }
+      return demoRecord(['reviews'], [list]);
+    }
+    if (parts.length === 1 && method === 'POST') {
+      const latestId = this.weeklyReviewOrder[0] || '2026-W49';
+      const existing = this.weeklyReviewsData.get(latestId);
+      if (existing) {
+        const nextVer = Wire.number(existing, 'version', 1) + 1;
+        existing['version'] = nextVer;
+        existing['updated_at'] = new Date().toISOString();
+        const prep = cloneRecord(existing);
+        prep['state'] = 'preparing';
+        return prep;
+      }
+      const created = demoRecord(
+        ['id', 'state', 'from', 'to', 'version', 'title', 'updated_at', 'pages', 'sources'],
+        ['2026-W49', 'preparing', '2026-11-28T00:00:00Z', '2026-12-05T00:00:00Z', 1, 'Week 49 Review', new Date().toISOString(), [], []]
+      );
+      this.weeklyReviewsData.set('2026-W49', created);
+      this.weeklyReviewOrder.unshift('2026-W49');
+      return cloneRecord(created);
+    }
+    if (parts.length === 2 && method === 'GET') {
+      const id = parts[1];
+      const found = this.weeklyReviewsData.get(id);
+      if (!found) throw new HttpFailure(404, 'not_found');
+      return cloneRecord(found);
+    }
+    if (parts.length === 3 && parts[2] === 'meeting' && method === 'POST') {
+      const id = parts[1];
+      const found = this.weeklyReviewsData.get(id);
+      if (!found) throw new HttpFailure(404, 'not_found');
+      // Strict DisallowUnknownFields check matching server/internal/modules/weekly-review/routes.go
+      const allowedKeys: string[] = ['choice', 'at'];
+      for (const k of Object.keys(body)) {
+        if (!allowedKeys.includes(k)) throw new HttpFailure(400, 'weekly-review.pick_invalid');
+      }
+      const choice = Wire.text(body, 'choice').trim();
+      if (!['slot', 'document', 'skip', 'call'].includes(choice)) {
+        throw new HttpFailure(400, 'weekly-review.pick_invalid');
+      }
+      if (Wire.text(found, 'state') !== 'ready') {
+        throw new HttpFailure(409, 'weekly-review.meeting_not_ready');
+      }
+      const mtg = Wire.object(found, 'meeting');
+      if (choice === 'slot') {
+        const at = Wire.text(body, 'at').trim();
+        const slots = Wire.strings(mtg, 'slots');
+        if (!at) throw new HttpFailure(400, 'weekly-review.pick_invalid');
+        if (!slots.includes(at)) throw new HttpFailure(409, 'weekly-review.meeting_slot_gone');
+        mtg['state'] = 'booked';
+        mtg['at'] = at;
+        mtg['todo_id'] = 'demo-todo-review-' + id;
+        found['meeting'] = mtg;
+        return cloneRecord(found);
+      }
+      if (choice === 'document') {
+        mtg['state'] = 'document';
+        found['meeting'] = mtg;
+        return cloneRecord(found);
+      }
+      if (choice === 'skip') {
+        mtg['state'] = 'skipped';
+        found['meeting'] = mtg;
+        return cloneRecord(found);
+      }
+      // choice === 'call'
+      if (Wire.text(mtg, 'state') !== 'booked') {
+        throw new HttpFailure(409, 'weekly-review.meeting_not_booked');
+      }
+      const curCall = Wire.text(mtg, 'call');
+      if (curCall === 'ringing' || curCall === 'answered') {
+        throw new HttpFailure(409, 'weekly-review.call_on');
+      }
+      mtg['call'] = 'ringing';
+      found['meeting'] = mtg;
+      const callId = 'call_demo_review_' + (++this.counter);
+      const nowIso = new Date().toISOString();
+      this.urgentCallsData.set(callId, demoRecord(
+        ['id', 'title', 'body', 'why', 'happening', 'machine_id', 'conversation_id', 'interaction_id',
+          'state', 'attempt', 'created_at', 'seconds', 'outcome', 'transcript', 'kind', 'review', 'max_seconds', 'rang_at'],
+        [callId, Wire.text(found, 'title') || 'Weekly Review Meeting', 'Starting your weekly review call walkthrough.',
+          'review', 'Walking through ' + (Wire.text(found, 'title') || id), DEMO_MACHINE, this.mainId, '',
+          'ringing', 1, nowIso, 0, '', '', 'review', id, 600, nowIso]
+      ));
+      return cloneRecord(found);
+    }
+    throw new HttpFailure(404, 'demo_unsupported');
+  }
+
+  private demoWeeklyReviewSettingsRoute(parts: string[], method: string, body: DemoRecord): DemoRecord {
+    if (parts.length !== 2 || parts[1] !== 'settings') throw new HttpFailure(404, 'demo_unsupported');
+    if (method === 'GET') {
+      return cloneRecord(this.weeklyReviewSettingsData);
+    }
+    if (method === 'PUT') {
+      const weekday = Wire.number(body, 'weekday', 7);
+      const time = Wire.text(body, 'time').trim();
+      const hhmm = /^([01]\d|2[0-3]):[0-5]\d$/;
+      if (!Number.isInteger(weekday) || weekday < 1 || weekday > 7 || !hhmm.test(time)) {
+        throw new HttpFailure(400, 'demo_invalid_input');
+      }
+      const callRaw = Wire.text(body, 'call', Wire.text(this.weeklyReviewSettingsData, 'call', 'ring'));
+      if (callRaw !== 'ring' && callRaw !== 'notify') throw new HttpFailure(400, 'demo_invalid_input');
+      const existingSources = Wire.object(this.weeklyReviewSettingsData, 'sources');
+      const nextSourcesObj = Wire.object(body, 'sources');
+      const mergedSources = demoRecord(
+        ['todos', 'assistant', 'conversations', 'agents', 'chats', 'knowledge'],
+        [
+          Wire.has(nextSourcesObj, 'todos') ? Wire.bool(nextSourcesObj, 'todos') : Wire.bool(existingSources, 'todos', true),
+          Wire.has(nextSourcesObj, 'assistant') ? Wire.bool(nextSourcesObj, 'assistant') : Wire.bool(existingSources, 'assistant', true),
+          Wire.has(nextSourcesObj, 'conversations') ? Wire.bool(nextSourcesObj, 'conversations') : Wire.bool(existingSources, 'conversations', true),
+          Wire.has(nextSourcesObj, 'agents') ? Wire.bool(nextSourcesObj, 'agents') : Wire.bool(existingSources, 'agents', true),
+          Wire.has(nextSourcesObj, 'chats') ? Wire.bool(nextSourcesObj, 'chats') : Wire.bool(existingSources, 'chats', true),
+          Wire.has(nextSourcesObj, 'knowledge') ? Wire.bool(nextSourcesObj, 'knowledge') : Wire.bool(existingSources, 'knowledge', true)
+        ]
+      );
+      this.weeklyReviewSettingsData = demoRecord(
+        ['enabled', 'weekday', 'time', 'sources', 'call'],
+        [Wire.bool(body, 'enabled'), weekday, time, mergedSources, callRaw]
+      );
+      return cloneRecord(this.weeklyReviewSettingsData);
     }
     throw new HttpFailure(405, 'demo_unsupported');
   }
@@ -4214,6 +4694,26 @@ export class DemoRepository extends HubRepository {
 
   private extensionsRoute(parts: string[], method: string, body: DemoRecord): DemoRecord {
     if (parts.length === 1) throw new HttpFailure(404, 'demo_unsupported');
+    if (parts.length === 3 && parts[1] === 'voice' && method === 'GET') {
+      if (parts[2] === 'info') {
+        return demoRecord(['protocol', 'features', 'model'], [2, ['resume', 'speech_gate'], 'persona-voice-realtime']);
+      }
+      if (parts[2] === 'voices') {
+        return demoRecord(
+          ['voices', 'default', 'stale'],
+          [
+            [
+              demoRecord(['id', 'name'], ['alloy', 'Alloy']),
+              demoRecord(['id', 'name'], ['nova', 'Nova']),
+              demoRecord(['id', 'name'], ['shimmer', 'Shimmer']),
+              demoRecord(['id', 'name'], ['echo', 'Echo'])
+            ],
+            'alloy',
+            false
+          ]
+        );
+      }
+    }
     if (parts.length < 3 || parts[2] !== '-') throw new HttpFailure(404, 'demo_unsupported');
     const id = parts[1];
     const ext = this.demoExtensionDetails.get(id);
