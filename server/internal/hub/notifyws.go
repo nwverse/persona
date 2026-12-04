@@ -337,7 +337,8 @@ func (h *Hub) notifyWSFrom(manager, kind string, build localized, wants func(Not
 	}
 	encoded := map[form][]byte{}
 	msgFor := func(l i18n.Lang, quiet bool) []byte {
-		if b, ok := encoded[form{l, quiet}]; ok {
+		key := form{l, quiet}
+		if b, ok := encoded[key]; ok {
 			return b
 		}
 		msg := msgIn(l)
@@ -349,7 +350,7 @@ func (h *Hub) notifyWSFrom(manager, kind string, build localized, wants func(Not
 		if err != nil {
 			b = nil // sent nowhere, as sendJSON did
 		}
-		encoded[form{l, quiet}] = b
+		encoded[key] = b
 		return b
 	}
 	// Mute phone holds these back while a desktop is online, with the same rule as the APNs pushes (alertWanted): an
@@ -380,12 +381,24 @@ func (h *Hub) notifyWSFrom(manager, kind string, build localized, wants func(Not
 	var reach wsReach
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	capability := ""
+	if len(required) > 0 {
+		capability = required[0]
+	}
+	replaySockets := map[string]bool{}
+	for c := range h.clients {
+		if c.takesNotify(capability) && c.has(proto.FeatureNotifyReplay) {
+			replaySockets[c.device] = true
+		}
+	}
+	pending := h.notifyRingCandidates(capability, replaySockets, wantsOn, msgIn, msgFor)
 	live := map[string]bool{} // devices whose ws_notify socket accepted this event
 	for c := range h.clients {
-		if c.role == roleReadOnly || c.role == roleScoped || !c.has("ws_notify") {
+		if !c.takesNotify(capability) {
 			continue
 		}
-		if len(required) > 0 && !c.has(required[0]) {
+		event := pending[c.device]
+		if event.deliveryID != "" && replaySockets[c.device] && !c.has(proto.FeatureNotifyReplay) {
 			continue
 		}
 		reach.reachable++
@@ -393,17 +406,33 @@ func (h *Hub) notifyWSFrom(manager, kind string, build localized, wants func(Not
 		if !ok {
 			continue
 		}
-		if b := msgFor(c.lang(), quiet); b != nil && c.queue(b) {
-			live[c.device] = true
+		if b := msgFor(c.lang(), quiet); b != nil {
+			if c.has(proto.FeatureNotifyReplay) {
+				b = event.frame(b)
+			}
+			if c.queue(b) {
+				live[c.device] = true
+			}
 		}
 		reach.selected++
 	}
-	reach.kept = h.ringNotify(live, required, wantsOn, msgIn, msgFor)
+	for device, event := range pending {
+		if !live[device] || event.deliveryID != "" && replaySockets[device] {
+			h.rings.devices[device].add(event)
+		}
+		if !live[device] {
+			reach.kept++
+		}
+	}
 	sent, capable := h.webPushNotify(kind, required, wantsOn, msgIn) // the browsers with no page open (webpush.go)
 	reach.selected += sent
 	reach.reachable += capable
 	reach.liveDelivered = len(live) > 0 || sent > 0
 	return reach
+}
+
+func (c *client) takesNotify(required string) bool {
+	return c.role != roleReadOnly && c.role != roleScoped && c.has("ws_notify") && (required == "" || c.has(required))
 }
 
 // wsReach is where notifyWSFrom put one notify event: selected and reachable as it says, kept for offline devices

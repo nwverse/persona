@@ -17,6 +17,54 @@ import java.util.zip.ZipOutputStream
 class SheetsTest {
     private val res get() = RuntimeEnvironment.getApplication().resources
 
+    private val manifest = """<workbook><sheets><sheet name="Report"/></sheets></workbook>"""
+    private val worksheet = """<worksheet><sheetData><row><c><v>17</v></c></row></sheetData></worksheet>"""
+    private val report = mapOf("xl/workbook.xml" to manifest, "xl/worksheets/sheet1.xml" to worksheet)
+
+    private fun zipParts(parts: Map<String, String>): ByteArray {
+        val bytes = ByteArrayOutputStream()
+        ZipOutputStream(bytes).use { zip ->
+            for ((name, content) in parts) {
+                zip.putNextEntry(ZipEntry(name))
+                zip.write(content.toByteArray())
+                zip.closeEntry()
+            }
+        }
+        return bytes.toByteArray()
+    }
+
+    @Test fun archiveCountsIncludeIgnoredEntriesAndDirectories() {
+        val bytes = zipParts(report + mapOf("docs/" to "", "docs/readme.txt" to "example"))
+        assertEquals("17", Xlsx.read(bytes, Xlsx.WorkbookBudget(maxArchiveEntries = 4)).single()[0, 0])
+        assertEquals(R.string.files_sheet_too_big, (runCatching {
+            Xlsx.read(bytes, Xlsx.WorkbookBudget(maxArchiveEntries = 3))
+        }.exceptionOrNull() as? SheetFailure)?.reason)
+    }
+
+    @Test fun onlySelectedPartsSpendEntryAndInflatedByteBudgets() {
+        val bytes = zipParts(report + mapOf("xl/charts/chart1.xml" to " ".repeat(200), "xl/media/photo.png" to " ".repeat(300)))
+        val total = (manifest.length + worksheet.length).toLong()
+        assertEquals("17", Xlsx.read(bytes, Xlsx.WorkbookBudget(maxSelectedEntries = 2,
+            maxEntryBytes = worksheet.length.toLong(), maxInflatedBytes = total)).single()[0, 0])
+        for (limit in listOf(Xlsx.WorkbookBudget(maxSelectedEntries = 1),
+            Xlsx.WorkbookBudget(maxEntryBytes = worksheet.length - 1L), Xlsx.WorkbookBudget(maxInflatedBytes = total - 1))) {
+            assertEquals(R.string.files_sheet_too_big, (runCatching { Xlsx.read(bytes, limit) }.exceptionOrNull() as? SheetFailure)?.reason)
+        }
+    }
+
+    @Test fun legacyWorkbookChecksDecodedLengthBeforeParsing() {
+        val bytes = zipParts(report)
+        val inline = persona.core.contracts.api.SessionFileContent("book.xlsx", "book.xlsx",
+            data = java.util.Base64.getEncoder().encodeToString(bytes))
+        assertTrue(readSheets(inline, maxBytes = bytes.size) is SheetLoad.Ready)
+        assertEquals(R.string.files_sheet_too_big, (readSheets(inline, maxBytes = bytes.size - 1) as? SheetLoad.Failed)?.reason)
+    }
+
+    @Test fun oversizedSpreadsheetResponseExplainsTheLimit() {
+        assertEquals(res.getString(R.string.files_sheet_too_big),
+            filesLoadError(res, persona.core.contracts.api.InlineFileTooLarge()))
+    }
+
     @Test fun oversizedStreamedWorkbookUsesTheActualFileLength() {
         val file = java.io.File.createTempFile("workbook", ".xlsx")
         try {
@@ -258,12 +306,6 @@ class SheetsTest {
     }
 
     @Test fun sparseFarRightColumnsAndRepeatedSheetRefsAbortBeforeOom() {
-        fun zipParts(parts: Map<String, String>): ByteArray {
-            val out = ByteArrayOutputStream()
-            ZipOutputStream(out).use { z -> parts.forEach { (k, v) -> z.putNextEntry(ZipEntry(k)); z.write(v.toByteArray()); z.closeEntry() } }
-            return out.toByteArray()
-        }
-
         // Empty cells at XFD do not allocate 16,384 slots per row.
         val emptyXfdXml = buildString {
             append("<worksheet><sheetData>")

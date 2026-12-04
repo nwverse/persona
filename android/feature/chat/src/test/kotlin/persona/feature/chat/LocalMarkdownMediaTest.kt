@@ -159,6 +159,24 @@ class LocalMarkdownMediaTest {
     }
 
     @Test
+    fun `legacy image request uses the image budget and maps transport overflow before caching`() = runTest {
+        var requested = false
+        val files = object : SessionFiles by FakeSessionFiles(onDownload = { _, _, _, _ -> throw UnsupportedOperationException() }) {
+            override suspend fun boundedFile(machineId: String, cwd: String, path: String,
+                budget: persona.core.contracts.api.InlineFileBudget, preview: Boolean): SessionFileContent {
+                assertFalse(preview)
+                assertEquals(20 * 1024 * 1024, budget.maxBytes)
+                requested = true
+                throw persona.core.contracts.api.InlineFileTooLarge()
+            }
+        }
+        val loader = LocalMarkdownImages(files, "hub", "machine", "/w", tempDir)
+        assertTrue(runCatching { loader.bytes("a.png") }.exceptionOrNull() is LocalImageDecodeException)
+        assertTrue(requested)
+        assertTrue(tempDir.walk().none { it.isFile })
+    }
+
+    @Test
     fun `oversized download is discarded and a smaller retry succeeds`() = runTest {
         var oversized = true
         val files = FakeSessionFiles(onDownload = { _, _, _, into ->

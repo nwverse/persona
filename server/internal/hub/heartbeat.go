@@ -100,6 +100,7 @@ func (c *client) writeWS(ctx context.Context, conn wsWriter, keepAlive func(hear
 				// draining instead of returning, so the 1008 "too slow" close still goes out.
 				continue
 			}
+			b = c.boundedSocketFrame(b)
 			wctx, wcancel := context.WithTimeout(ctx, 20*time.Second)
 			err := conn.Write(wctx, websocket.MessageText, b)
 			wcancel()

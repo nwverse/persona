@@ -82,17 +82,21 @@ internal fun encodePhotoJpeg(bitmap: Bitmap, limits: ImageLimits = ImageLimits.S
 
 /** Measures the scaled JPEG size of a picked photo URI for base64 body-budget checks; null if unreadable. Call off main thread. */
 fun measurePhotoBytes(context: Context, uri: Uri, limits: ImageLimits = ImageLimits.Standard): Long? = runCatching {
-    val bitmap = try { decodePhoto(context, uri, limits.maxSide) } catch (_: Exception) {
+    pickedPhotoJpeg(context, uri, limits).size.toLong()
+}.getOrNull()
+
+private fun pickedPhotoJpeg(context: Context, uri: Uri, limits: ImageLimits): ByteArray {
+    val bitmap = try { decodePhoto(context, uri, limits.maxSide) } catch (error: Exception) {
         decodeComposerPhotoFallback(limits.maxSide) { options ->
             context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
-        } ?: return null
+        } ?: throw error
     }
-    try {
-        encodePhotoJpeg(bitmap, limits).size.toLong()
+    return try {
+        encodePhotoJpeg(bitmap, limits)
     } finally {
         bitmap.recycle()
     }
-}.getOrNull()
+}
 
 /** Measures the scaled JPEG size of encoded image [bytes] through the same decode/encode path; null if unreadable. Call off main thread. */
 internal fun measurePhotoBytes(bytes: ByteArray, limits: ImageLimits = ImageLimits.Standard): Long? = runCatching {
@@ -173,9 +177,7 @@ internal fun stageAttachment(context: Context, attachment: ComposerAttachment, l
     val file = File.createTempFile("upload-", if (attachment.image) ".jpg" else ".bin", directory)
     try {
         if (attachment.image) {
-            val bitmap = decodePhoto(context, uri, limits.maxSide)
-            try { file.writeBytes(encodePhotoJpeg(bitmap, limits)) }
-            finally { bitmap.recycle() }
+            file.writeBytes(pickedPhotoJpeg(context, uri, limits))
         } else {
             context.contentResolver.openInputStream(uri)?.use { input ->
                 file.outputStream().use { output ->

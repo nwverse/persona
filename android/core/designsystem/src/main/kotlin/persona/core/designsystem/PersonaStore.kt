@@ -7,6 +7,7 @@ import android.util.LruCache
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.staticCompositionLocalOf
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
@@ -36,15 +37,22 @@ import java.io.File
  * this phone's old choice moves up once when the hub has none, a choice made here goes to the hub, and another
  * device's arrives as a `look` push ([follow]). [AppStyleStore.personaId] is then this phone's copy of it.
  */
-class PersonaStore(context: Context, private val style: AppStyleStore, private val packs: () -> PersonaPacks?) {
+class PersonaStore internal constructor(
+    context: Context, private val style: AppStyleStore, private val frameDispatcher: CoroutineDispatcher,
+    private val packs: () -> PersonaPacks?,
+) {
+    constructor(context: Context, style: AppStyleStore, packs: () -> PersonaPacks?) :
+        this(context, style, Dispatchers.IO, packs)
+
     private val app = context.applicationContext
     private val root = rootDir(app)
     private val index = File(root, "index.json")
     private val thumbnails = File(root, ".thumbnails")
     private val lock = Mutex()
     private val frameLock = Mutex()
-    private val frameCache = object : LruCache<String, PersonaFrames>(MAX_FRAME_BYTES) {
-        override fun sizeOf(key: String, value: PersonaFrames) = value.bitmaps.sumOf { it.allocationByteCount }
+    private data class FrameKey(val file: File, val pixels: Int, val fps: Double?)
+    private val frameCache = object : LruCache<FrameKey, PersonaFrames>(MAX_FRAME_BYTES) {
+        override fun sizeOf(key: FrameKey, value: PersonaFrames) = value.bitmaps.sumOf { it.allocationByteCount }
     }
 
     private val _offered = MutableStateFlow(readIndex())
@@ -271,14 +279,15 @@ class PersonaStore(context: Context, private val style: AppStyleStore, private v
     }
 
     /** The state's frames (by its wire name), decoded once and kept for the states last shown. */
-    suspend fun frames(p: PersonaInfo, state: PersonaState): PersonaFrames? {
+    suspend fun frames(p: PersonaInfo, state: PersonaState, pixels: Int): PersonaFrames? {
         val spec = p.manifest.dotState(state.wire) ?: return null
         val file = File(directory(p), spec.file)
-        frameCache.get(file.path)?.let { return it }
+        val key = FrameKey(file, pixels, spec.fps)
+        frameCache.get(key)?.let { return it }
         return frameLock.withLock {
-            frameCache.get(file.path) ?: withContext(Dispatchers.IO) {
-                runCatching { file.readImageBytes(MAX_DOT_FILE_BYTES)?.let { decodeApng(it, spec.fps) } }.getOrNull()
-            }?.also { frameCache.put(file.path, it) }
+            frameCache.get(key) ?: withContext(frameDispatcher) {
+                runCatching { file.readImageBytes(MAX_DOT_FILE_BYTES)?.let { decodeApng(it, spec.fps, pixels) } }.getOrNull()
+            }?.also { frameCache.put(key, it) }
         }
     }
 

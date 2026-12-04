@@ -133,7 +133,10 @@ open class HubService : Service() {
                         notificationPreferences::refreshPreferences, notifier::deliveredRequests,
                         showing = notifier::showingRequests,
                         retractOccurrence = { id, occurrence -> notifier.retract(id, occurrence) },
-                        notifiedOccurrences = notifier::deliveredOccurrences)
+                        notifiedOccurrences = notifier::deliveredOccurrences,
+                        receipts = Notify.receipts, acknowledge = connection::acknowledgeNotify,
+                        groupPreferences = notificationPreferences::refreshPreferencesForGroup,
+                        postWithPreferences = notifier::postNotify)
                     Notify.events.notificationEvents().collect { event ->
                         try {
                             // Bound refresh work without terminating observation on a transient HTTP failure.

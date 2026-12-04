@@ -324,6 +324,22 @@ class ComposerImageLimitsTest {
         assertEquals(16, sample(12_000, 8_000))
     }
 
+    @Test fun measuredPhotoBudgetMatchesTheStagedJpegForTheSameUri() {
+        val input = File(File(context.cacheDir, "chat-captures").apply { mkdirs() }, "stage.png")
+        val bitmap = noisyBitmap(600, 600)
+        try { input.outputStream().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) } }
+        finally { bitmap.recycle() }
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.chat.files", input)
+        val limits = ImageLimits.Standard.copy(maxSide = 300)
+        val measured = requireNotNull(measurePhotoBytes(context, uri, limits))
+        val staged = stageAttachment(context, photo("stage").copy(uri = uri.toString()), limits)
+        try {
+            assertEquals(measured, staged.length())
+            val signature = staged.inputStream().use { it.read() to it.read() }
+            assertEquals(0xff to 0xd8, signature)
+        } finally { staged.delete() }
+    }
+
     @Test fun queuedPhotosUseActualScaledJpegBytesForSubsequentBodyBudgetAccounting() = runTest {
         // Build a large lossless PNG whose raw decoded byte count is far larger than its scaled JPEG output.
         val bitmap = noisyBitmap(600, 600)

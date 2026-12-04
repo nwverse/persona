@@ -10,6 +10,8 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import persona.core.contracts.api.SessionFiles
+import persona.core.contracts.api.InlineFileBudget
+import persona.core.contracts.api.InlineFileTooLarge
 import persona.core.contracts.api.hubCodedFailure
 import persona.core.designsystem.decodePicture
 import persona.core.designsystem.readImageBytes
@@ -130,10 +132,14 @@ internal class LocalMarkdownImages(
                 }
                 loaded
             } catch (_: UnsupportedOperationException) {
-                val file = files.file(machineId, effectiveCwd, resolved)
+                val file = try {
+                    files.boundedFile(machineId, effectiveCwd, resolved, InlineFileBudget.MarkdownImage, preview = false)
+                } catch (failure: InlineFileTooLarge) {
+                    throw LocalImageDecodeException(failure)
+                }
                 val data = file.data
                 if (file.isDir || file.truncated || data.isNullOrEmpty() || !file.mime.orEmpty().startsWith("image/") ||
-                    data.length > ((MAX_IMAGE_BYTES + 2) / 3) * 4) {
+                    data.length > InlineFileBudget.MarkdownImage.maxEncodedChars) {
                     throw LocalImageDecodeException()
                 }
                 val decoded = withContext(Dispatchers.Default) { Base64.getMimeDecoder().decode(data) }
@@ -182,7 +188,7 @@ internal class LocalMarkdownImages(
         private const val MAX_DISK_FILES = 32
         private const val MAX_THUMBNAIL_BYTES = 16 * 1024 * 1024
         private const val MAX_RAW_BYTES = 8 * 1024 * 1024
-        private const val MAX_IMAGE_BYTES = 20 * 1024 * 1024
+        private val MAX_IMAGE_BYTES = InlineFileBudget.MarkdownImage.maxBytes
         private val thumbnailSlots = Semaphore(2)
 
         private val thumbnailCache = object : LruCache<String, Bitmap>(MAX_THUMBNAIL_BYTES) {
