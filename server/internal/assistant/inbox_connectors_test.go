@@ -701,3 +701,19 @@ func TestReleaseMigrationDoesNotReplayAndOldPeerKeepsCompletion(t *testing.T) {
 		t.Fatal("old peer cleared verified completion metadata")
 	}
 }
+
+func TestReleaseKeepsExistingMatterWhenOlderSourceArrives(t *testing.T) {
+	h := newInboxHub(t)
+	b := &h.inbox
+	now := time.Now()
+	bot := releaseThing("bot-thread", "bot-message", now)
+	b.applyConnector("messenger", "Messenger", []connector.InboxThing{bot}, now)
+	original := openItems(h)[0]
+	b.batch = newInboxBatch()
+	defer func() { b.batch = nil }()
+	older := releaseThing("collector-thread", "older-progress", now.Add(-time.Hour))
+	b.applyConnector("collector", "Collector", []connector.InboxThing{older}, now)
+	if original.MergedInto != "" || len(original.MergedFrom) != 1 {
+		t.Fatal("an older newly discovered source replaced the existing matter")
+	}
+}

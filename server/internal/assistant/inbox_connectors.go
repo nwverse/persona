@@ -523,6 +523,16 @@ func (b *inboxBook) correlateReleases(changed []*InboxItem, now time.Time) []*In
 				}
 				return 1
 			}
+			if b.batch != nil {
+				_, aNew := b.batch.items[a.ID]
+				_, cNew := b.batch.items[c.ID]
+				if aNew != cNew {
+					if !aNew {
+						return -1
+					}
+					return 1
+				}
+			}
 			if n := a.StartedAt.Compare(c.StartedAt); n != 0 {
 				return n
 			}
