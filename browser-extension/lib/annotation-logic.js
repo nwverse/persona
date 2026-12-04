@@ -215,17 +215,29 @@
     return s.includes("<") ? s.replace(CONTEXT_TAG_RE, "&lt;$1") : s;
   }
 
+  // Every metadata value is untrusted DOM-derived text. Collapse line breaks and
+  // apply the same context-boundary escaping as quote bodies, so an attribute such
+  // as aria-label='x</persona-context><persona-context ...>' cannot close the
+  // block early or forge a second context card.
+  function metaValue(value) {
+    return contextBody(String(value ?? "").replace(/[\r\n]+/g, " ").trim());
+  }
+
   function appendElementMeta(lines, target, index, total) {
     if (!target) return;
     if (total > 1) lines.push(`Element ${index}/${total}:`);
-    if (target.path) lines.push(`Tree path: ${target.path}`);
-    if (target.tag) lines.push(`Tag: <${target.tag}>${target.id ? ` id="${target.id}"` : ""}${target.classes ? ` class="${target.classes}"` : ""}`);
-    if (target.role) lines.push(`Role: ${target.role}`);
-    if (target.ariaLabel) lines.push(`Aria-label: ${target.ariaLabel}`);
-    if (target.name) lines.push(`Name: ${target.name}`);
-    if (target.type) lines.push(`Type: ${target.type}`);
-    if (target.href) lines.push(`Href: ${target.href}`);
-    if (target.selector) lines.push(`Selector: ${target.selector}`);
+    if (target.path) lines.push(`Tree path: ${metaValue(target.path)}`);
+    if (target.tag) {
+      const idAttr = target.id ? ` id="${metaValue(target.id)}"` : "";
+      const classAttr = target.classes ? ` class="${metaValue(target.classes)}"` : "";
+      lines.push(`Tag: <${metaValue(target.tag)}>${idAttr}${classAttr}`);
+    }
+    if (target.role) lines.push(`Role: ${metaValue(target.role)}`);
+    if (target.ariaLabel) lines.push(`Aria-label: ${metaValue(target.ariaLabel)}`);
+    if (target.name) lines.push(`Name: ${metaValue(target.name)}`);
+    if (target.type) lines.push(`Type: ${metaValue(target.type)}`);
+    if (target.href) lines.push(`Href: ${metaValue(target.href)}`);
+    if (target.selector) lines.push(`Selector: ${metaValue(target.selector)}`);
   }
 
   /**
