@@ -675,6 +675,7 @@ func New(o Options) *Service {
 	s.skillImportRoutes()
 	s.readinessRoutes()
 	s.availabilityRoutes()
+	s.handoffLatencyRoutes()
 	s.interactiveTurnWake = make(chan struct{}, 2)
 	s.startRoutes()
 	s.skillRoutes()

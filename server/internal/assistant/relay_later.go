@@ -145,6 +145,9 @@ func (s *Service) keepRelayLaterWithStatus(to string, msg relayMsg, now time.Tim
 		}
 	}
 	msg.QueuedAt = now
+	if msg.keptSend() && msg.LookBy.IsZero() {
+		msg.LookBy = msg.QueuedAt.Add(relayLookBy) // read by then, or the receiver's custodian is told (relay_look_by.go)
+	}
 	if msg.Tool == externalQuietTool {
 		extCount := 0
 		for _, old := range q {
@@ -172,6 +175,7 @@ func (s *Service) keepRelayLaterWithStatus(to string, msg relayMsg, now time.Tim
 				q = slices.Delete(q, idx, idx+1)
 				continue
 			}
+			s.noteKeptLocked(keptOverflow, to, q[0], "") // its sender is told, not left to assume it was read (#22428)
 			q = q[1:]
 		}
 		q = slices.Clone(q)
@@ -357,9 +361,16 @@ func (s *Service) settleRelayLaterLocked(to, dropKey string, items []relayMsg) (
 	b := &s.relays
 	laterChanged := false
 	var dropWakeSenders []string
+	var taken []relayMsg
 	if len(items) > 0 {
 		q := b.st.Later[to]
-		rest := slices.DeleteFunc(slices.Clone(q), func(m relayMsg) bool { return slices.Contains(items, m) })
+		rest := slices.DeleteFunc(slices.Clone(q), func(m relayMsg) bool {
+			if slices.ContainsFunc(items, func(i relayMsg) bool { return sameKept(i, m) }) {
+				taken = append(taken, m)
+				return true
+			}
+			return false
+		})
 		if len(rest) != len(q) {
 			laterChanged = true
 			if len(rest) == 0 {
@@ -397,6 +408,11 @@ func (s *Service) settleRelayLaterLocked(to, dropKey string, items []relayMsg) (
 	if err := s.saveRelayLocked(); err != nil {
 		b.loaded = false
 		return laterChanged, nil
+	}
+	for _, m := range taken {
+		if m.keptSend() {
+			s.handoffTaken(to, handoffKept, m.At) // read with the message that carried it (handoff_latency.go)
+		}
 	}
 	return laterChanged, dropWakeSenders
 }
@@ -704,7 +720,8 @@ func (s *Service) budgetQuietRelays(ctx context.Context, machine, session, once,
 }
 
 // pruneRelayLaterLocked lets go of expired carry reservations (ownerLaterKeep for owner: client_msg_id entries,
-// relayLaterKeep for manager once_id entries) and kept messages older than relayLaterKeep; b.mu is held.
+// relayLaterKeep for manager once_id entries) and kept messages older than relayLaterKeep, noting each such message
+// for its sender (relay_look_by.go); b.mu is held. The caller's save keeps the notes with what was pruned.
 func (s *Service) pruneRelayLaterLocked(now time.Time) {
 	for key, sent := range s.relays.st.LaterSends {
 		keep := relayLaterKeep
@@ -716,7 +733,13 @@ func (s *Service) pruneRelayLaterLocked(now time.Time) {
 		}
 	}
 	for id, q := range s.relays.st.Later {
-		q = slices.DeleteFunc(q, func(m relayMsg) bool { return now.Sub(m.QueuedAt) > relayLaterKeep })
+		q = slices.DeleteFunc(q, func(m relayMsg) bool {
+			if now.Sub(m.QueuedAt) <= relayLaterKeep {
+				return false
+			}
+			s.noteKeptLocked(keptExpired, id, m, "") // its sender is told, not left to assume it was read (#22428)
+			return true
+		})
 		if len(q) == 0 {
 			delete(s.relays.st.Later, id)
 		} else {

@@ -381,6 +381,11 @@ type relayMsg struct {
 	// woken on their own. A version that does not know it drops it on its next save: the message stays quiet until the
 	// receiver's next message, as before.
 	DeferredWake bool `json:"deferred_wake,omitempty"`
+	// LookBy: when a message conversation_send kept for its receiver (relayState.Later) is to have been read. Still
+	// unread then, the conversation that answers for the receiver is told once (LookByTold; relay_look_by.go, #22428).
+	// A version that does not know them drops them on its next save: the message then waits unwatched, as before.
+	LookBy     time.Time `json:"look_by,omitzero"`
+	LookByTold bool      `json:"look_by_told,omitempty"`
 }
 
 type relayHop struct {
@@ -424,6 +429,10 @@ type relayState struct {
 	// Fanout: by sender and target, when sender last woke target by conversation_send within fanoutWindow
 	// (conversation_fanout.go, #14352). Kept across restarts so a restart during a burst preserves the cap.
 	Fanout map[string]map[string]time.Time `json:"fanout,omitempty"`
+	// KeptNotes: kept messages whose senders are still to be told (relay_look_by.go, #22428): a deferred wake the relay
+	// refused, or a message that left Later unread. A version that does not know it drops it on its next save: those
+	// senders are then not told, as before.
+	KeptNotes []relayKeptNote `json:"kept_notes,omitempty"`
 }
 
 const (
@@ -1140,7 +1149,7 @@ func (s *Service) queuedRelays() (map[string][]string, bool) {
 			if msg.Internal {
 				continue
 			}
-			if msg.standalonePermission() || msg.Tool == noticeTool || msg.Tool == askAnswerTool || msg.Tool == spawnNoticeTool || msg.Tool == taskEndTool || msg.Tool == prFollowupTool || msg.Tool == relayRefusedTool || msg.Tool == pushDeliveryFailedTool { // a quiet task's notice (quiet.go), a question's answer (ask_todo.go): its title is enough
+			if msg.standalonePermission() || msg.Tool == noticeTool || msg.Tool == askAnswerTool || msg.Tool == spawnNoticeTool || msg.Tool == taskEndTool || msg.Tool == prFollowupTool || msg.Tool == relayRefusedTool || msg.Tool == relayKeptTool || msg.Tool == pushDeliveryFailedTool { // a quiet task's notice (quiet.go), a question's answer (ask_todo.go): its title is enough
 				out[id] = append(out[id], msg.FromTitle+"的通知")
 				continue
 			}
@@ -1183,7 +1192,7 @@ func (msg relayMsg) source() *proto.MessageSource {
 		return &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: msg.From, Title: msg.FromTitle}
 	case superviseTool:
 		return &proto.MessageSource{Kind: proto.SourceSupervision}
-	case prFollowupTool, taskEndTool, relayRefusedTool, pushDeliveryFailedTool, spawnNoticeTool, chatReplyTool, cardAgentPermission:
+	case prFollowupTool, taskEndTool, relayRefusedTool, relayKeptTool, pushDeliveryFailedTool, spawnNoticeTool, chatReplyTool, cardAgentPermission:
 		return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Persona"}
 	case extensionEventTool:
 		return &proto.MessageSource{Kind: proto.SourceExtension, Title: msg.FromTitle}
@@ -1333,7 +1342,7 @@ func relayDeliveryText(msg relayMsg) string {
 		return msg.ApprovalResultMarker + "\n" + msg.Text
 	}
 	if msg.CardRetried || msg.standalonePermission() || msg.Tool == noticeTool || msg.Tool == superviseTool || msg.Tool == askAnswerTool || msg.Tool == spawnNoticeTool || msg.Tool == taskEndTool || msg.Tool == prFollowupTool ||
-		msg.Tool == chatReplyTool || msg.Tool == relayRefusedTool || msg.Tool == pushDeliveryFailedTool || msg.Tool == extensionEventTool {
+		msg.Tool == chatReplyTool || msg.Tool == relayRefusedTool || msg.Tool == relayKeptTool || msg.Tool == pushDeliveryFailedTool || msg.Tool == extensionEventTool {
 		return msg.Text
 	}
 	return relayText(msg)
@@ -1342,6 +1351,7 @@ func relayDeliveryText(msg relayMsg) string {
 // relayDelivered notes a message that went into conversation to: the hop it is working on, or the report turn a
 // notice starts.
 func (s *Service) relayDelivered(ctx context.Context, to string, msg relayMsg) {
+	s.handoffDelivered(to, msg) // what it hands over is taken now (handoff_latency.go)
 	if msg.standalonePermission() {
 		if ix, ok := s.pendingStandalonePermission(to, msg, time.Now()); ok {
 			s.fleet.mu.Lock()
@@ -1367,7 +1377,7 @@ func (s *Service) relayDelivered(ctx context.Context, to string, msg relayMsg) {
 		}
 		return
 	}
-	if msg.Tool == taskEndTool || msg.Tool == prFollowupTool || msg.Tool == relayRefusedTool || msg.Tool == pushDeliveryFailedTool {
+	if msg.Tool == taskEndTool || msg.Tool == prFollowupTool || msg.Tool == relayRefusedTool || msg.Tool == relayKeptTool || msg.Tool == pushDeliveryFailedTool {
 		return // a record for the conversation that planned the task (or a closed task's PR follow-up): no hop of any chain, no push of its own
 	}
 	if msg.Tool == chatReplyTool {
@@ -2486,8 +2496,8 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		}
 		s.spawnReported(self, c.SessionID) // a quiet report still answers the conversation that opened this one
 		s.publish(ctx)                     // the receiver shows it waiting above its composer
-		return fmt.Sprintf("Kept for %q without waking it (%d kept there): it goes in with the next message that conversation gets for anything else. No reply will come from it; no need to send it again.",
-			conversationName(c, s.settings(ctx).Main), n), nil
+		return fmt.Sprintf("Kept for %q without waking it (%d kept there): it goes in with the next message that conversation gets for anything else. No reply will come from it; no need to send it again. Still unread in %d hours, the conversation that answers for it is told.",
+			conversationName(c, s.settings(ctx).Main), n, int(relayLookBy.Hours())), nil
 	}
 	fanoutChecked, fanoutAccepted := false, false
 	var fanoutPrev time.Time

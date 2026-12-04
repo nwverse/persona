@@ -2251,6 +2251,16 @@ operation then read as accepted and the bubble waited for the transcript and wen
   timestamps are also persisted in `relayState.Fanout`). If the receiver wakes for any other reason first and reads the
   kept messages, the deferred wake is dropped so it never double-wakes. Messages sent with explicit `wake: false` keep
   `DeferredWake: false` and are never woken later.
+- **Kept messages are watched** (#22428, `server/internal/assistant/relay_look_by.go`). A kept message is part of
+  custody, not a side buffer. Each one `conversation_send` keeps (`wake: false`, or a deferred wake) carries a look-by
+  time, 24 hours after it was kept (`relayLookBy`). Still unread then, the conversation that answers for its receiver
+  (the lead of the receiver's space, else main; `custody.ResolveConversation`) is told once, in one notice per sweep for
+  everything that came due (`prompts/assistant/relay_kept.md`); the receiver itself is not woken and the message stays
+  kept. A receiver nobody answers for above it (main) has its sender told instead. A deferred wake the relay refuses for
+  good (a hop cap, a round-trip cut) is told to its sender, who had been told no resend was needed; the message stays
+  kept with its look-by. A kept message that leaves unread, because it expired (7 days) or more than 20 waited, is told
+  to its sender instead of dropped silently. Those notes are saved in `relayState.KeptNotes` in the same write that
+  marks or drops the message, and the supervision loop's 30-second sweep tells them, so a restart in between loses none.
 - **Between conversations.** `conversation_send` to a conversation that cannot take the message now no longer fails:
   the message goes into its relay queue and is tried again under the same `once_id`. A conversation that failed to
   take a relayed message is tried again after `relayRetryGap` (30 s), not on every session list.
@@ -2681,6 +2691,23 @@ floor that never auto-confirms by class alone limits extensions and unattested c
 policy must treat `unknown` as needing a card unless an owner rule names the call. Nothing reads the class yet: approval
 routing (`ask_route.go`'s words and verbs), cards and the tool lists sent to models are unchanged. Using it is the rest
 of #19440.
+
+## Hand-off latency (#22427, #22428)
+
+How long work handed to a conversation waits for that conversation's first action on it, per day and kind
+(`server/internal/assistant/handoff_latency.go`). The kinds are `return` and `decision` (a supervision signal of that
+custody class, from when it arose to the delivery of the supervision message that carries it), `send` (a waking
+`conversation_send`, from when it was sent to its delivery) and `kept` (a message kept without waking its receiver, from
+when it was sent to the delivery of the message it went in with). The first action is that delivery: the receiver's
+next turn starts with it. Each taken hand-off is a `handoff_taken` work event and each kept message that left unread a
+`handoff_dropped` one; both carry only the kind and when it was handed off. What still waits is read from the running
+manager's queues.
+
+`GET /api/v1/assistant/handoff-latency?days=14&tz=<IANA zone>` (default 14 days, at most 30; default zone the owner's)
+answers `{"days","zone","rows":[{"date","kind","samples","median_seconds","p90_seconds","max_seconds","pending","dropped"}]}`,
+one row per day (in `zone`, by when the hand-off was made) and kind that has anything, newest day first, `[]` when
+nothing. Medians and P90s are nearest-rank, in whole seconds. No words, titles, tasks or conversations are recorded or
+returned, so a read-only session may read it alongside a full device; an extension gets 403.
 
 ## Supervision by model (#5086)
 

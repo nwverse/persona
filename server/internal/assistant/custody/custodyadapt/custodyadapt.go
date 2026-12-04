@@ -70,6 +70,30 @@ func (f *Facts) Resolve(main string, child Record) outcome.Of[custody.Chain, fai
 	})
 }
 
+// ResolveConversation is the chain above the conversation itself under main, as f's places tell it: the conversation,
+// its space's lead and main (main's own: main alone). An empty main or conversation fails.
+func (f *Facts) ResolveConversation(main, conversation string) outcome.Of[custody.Chain, fail.Fail] {
+	return outcome.Then(custody.ParseConversationID(main), func(top custody.ConversationID) outcome.Of[custody.Chain, fail.Fail] {
+		return outcome.Then(custody.ParseConversationID(conversation), func(c custody.ConversationID) outcome.Of[custody.Chain, custody.Fail] {
+			return custody.ResolveConversation(custody.NewLedger(top, f.links, f.rooms), c)
+		})
+	})
+}
+
+// ClassName is c as the wire and the work events name it: "return", "decision" or "notice".
+func ClassName(c custody.Class) string {
+	var w className
+	c.Accept(&w)
+	return w.name
+}
+
+// className writes the class it is told as its name.
+type className struct{ name string }
+
+func (w *className) VisitReturn()   { w.name = "return" }
+func (w *className) VisitDecision() { w.name = "decision" }
+func (w *className) VisitNotice()   { w.name = "notice" }
+
 // Party is a conversation (kind conversation, named by its session alone) or an agent session (kind agent) as a
 // custody party. Any other kind is read as an agent only when it names a machine, so an unknown kind from a newer
 // manager never makes a conversation answer for an agent it did not start.

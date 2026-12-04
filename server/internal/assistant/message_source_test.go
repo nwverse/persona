@@ -66,7 +66,7 @@ func TestMessageSourcesInternalRelayNotices(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.known["receiver"] = true
 	s := newTestService(t, f)
-	for _, tool := range []string{prFollowupTool, taskEndTool, relayRefusedTool, spawnNoticeTool, chatReplyTool} {
+	for _, tool := range []string{prFollowupTool, taskEndTool, relayRefusedTool, relayKeptTool, spawnNoticeTool, chatReplyTool} {
 		t.Run(tool, func(t *testing.T) {
 			msg := relayMsg{From: "origin", FromTitle: "Example", Tool: tool, Text: "An update from Persona", At: time.Now().UTC()}
 			if err := s.deliverRelay(t.Context(), "server", "receiver", msg); err != nil {

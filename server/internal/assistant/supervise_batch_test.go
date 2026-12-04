@@ -9,22 +9,103 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
-func TestSupervisionBatchImmediateSignals(t *testing.T) {
-	immediate := []string{sigNeedsYou, sigAsk, sigEscalated, sigDecide, sigDecisionReply, sigParkDecided, sigOwnerCannot, sigRecheck, sigUndecidable, sigFailed, sigStarted, sigParkedDue}
-	immediate = append(immediate, sigBlockersUnblocked, sigMergeTrainTurn, sigWriteConflict)
-	for _, kind := range immediate {
-		if !supervisionBatchImmediate(superviseSignal{Kind: kind}) {
-			t.Errorf("%s must bypass routine batching", kind)
+// Every signal has one custody class (#22427): work handed back and decisions go at once, notices wait.
+func TestSupervisionSignalCustodyClasses(t *testing.T) {
+	for _, tc := range []struct {
+		g    superviseSignal
+		want string
+	}{
+		{superviseSignal{Kind: sigReport, Report: upReportDone}, "return"},
+		{superviseSignal{Kind: sigReview}, "return"},
+		{superviseSignal{Kind: sigReview, TaskResultID: "result-1"}, "return"},
+		{superviseSignal{Kind: sigIdle}, "return"},
+		{superviseSignal{Kind: sigIdle, Handoff: true}, "return"},
+		{superviseSignal{Kind: sigUnjudged}, "return"},
+		{superviseSignal{Kind: sigAllStopped}, "return"},
+		{superviseSignal{Kind: sigTimedOut}, "return"},
+		{superviseSignal{Kind: sigInterrupted}, "return"},
+		{superviseSignal{Kind: sigFailed}, "return"},
+		{superviseSignal{Kind: sigStarted}, "return"},
+		{superviseSignal{Kind: sigOrphaned}, "return"},
+		{superviseSignal{Kind: sigRecovered}, "return"},
+		{superviseSignal{Kind: sigAgentSendReplies}, "return"},
+		{superviseSignal{Kind: sigHandoffResult}, "return"},
+		{superviseSignal{Kind: sigPRMerged}, "return"},
+		{superviseSignal{Kind: sigParentCloseout}, "return"},
+		{superviseSignal{Kind: sigPREvent}, "return"},
+		{superviseSignal{Kind: sigInbox, Report: inboxForwardFailure, Inbox: &prompts.SuperviseInbox{}}, "return"},
+		{superviseSignal{Kind: sigReport, Report: upReportQuestion}, "decision"},
+		{superviseSignal{Kind: sigReport, Report: upReportBlocked}, "decision"},
+		{superviseSignal{Kind: sigStalled, Report: upReportBlocked}, "decision"},
+		{superviseSignal{Kind: sigCheck, Report: checkDecidedReport}, "decision"},
+		{superviseSignal{Kind: sigNeedsYou}, "decision"},
+		{superviseSignal{Kind: sigAsk}, "decision"},
+		{superviseSignal{Kind: sigEscalated}, "decision"},
+		{superviseSignal{Kind: sigDecide}, "decision"},
+		{superviseSignal{Kind: sigDecisionReply}, "decision"},
+		{superviseSignal{Kind: sigParkDecided}, "decision"},
+		{superviseSignal{Kind: sigOwnerCannot}, "decision"},
+		{superviseSignal{Kind: sigRecheck}, "decision"},
+		{superviseSignal{Kind: sigUndecidable}, "decision"},
+		{superviseSignal{Kind: sigParkedDue}, "decision"},
+		{superviseSignal{Kind: sigStuck}, "decision"},
+		{superviseSignal{Kind: sigTodoReady}, "decision"},
+		{superviseSignal{Kind: sigPRConflict}, "decision"},
+		{superviseSignal{Kind: sigEstimateDue}, "decision"},
+		{superviseSignal{Kind: sigBlockersUnblocked}, "decision"},
+		{superviseSignal{Kind: sigMergeTrainTurn}, "decision"},
+		{superviseSignal{Kind: sigWriteConflict}, "decision"},
+		{superviseSignal{Kind: sigReport, Report: upReportProgress}, "notice"},
+		{superviseSignal{Kind: sigUnjudged, JudgeDown: true}, "notice"},
+		{superviseSignal{Kind: sigStalled}, "notice"},
+		{superviseSignal{Kind: sigNoProgress}, "notice"},
+		{superviseSignal{Kind: sigLoopNoop}, "notice"},
+		{superviseSignal{Kind: sigDraftPR}, "notice"},
+		{superviseSignal{Kind: sigParkedSummary}, "notice"},
+		{superviseSignal{Kind: sigCheck, Report: checkNoProgressReport}, "notice"},
+		{superviseSignal{Kind: sigInbox}, "notice"},
+	} {
+		got := custodyadapt.ClassName(tc.g.custodyClass())
+		if got != tc.want {
+			t.Errorf("%s/%s: class %s, want %s", tc.g.Kind, tc.g.Report, got, tc.want)
+		}
+		if tc.g.immediate() != (tc.want != "notice") || tc.g.waitsOnDecision() != tc.g.immediate() {
+			t.Errorf("%s/%s: immediate %v, waits on decision %v", tc.g.Kind, tc.g.Report, tc.g.immediate(), tc.g.waitsOnDecision())
 		}
 	}
-	// The legacy urgent set is deliberately not the new allowlist: these retain their old urgency only when batching is off.
-	for _, kind := range []string{sigReview, sigIdle, sigUnjudged, sigStalled, sigNoProgress, sigAllStopped, sigInterrupted, sigPRConflict, sigDraftPR, sigReport, sigOrphaned} {
-		if supervisionBatchImmediate(superviseSignal{Kind: kind, Report: upReportDone}) {
-			t.Errorf("%s unexpectedly bypasses routine batching", kind)
+}
+
+// #22427: a routine notice told at t, then the Agent's done report and its stop at t+1m: the cooldown the notice
+// started must not hold them; they go out at once and take the held notice with them.
+func TestReturnedCustodyBypassesTheRoutineCooldown(t *testing.T) {
+	told := time.Date(2026, 12, 3, 22, 49, 55, 0, time.UTC)
+	now := told.Add(time.Minute)
+	for _, returned := range []superviseSignal{
+		{Todo: "todo_done", Kind: sigReport, Report: upReportDone, Key: "done-1", At: now},
+		{Todo: "todo_done", Kind: sigReview, Key: "review-1", At: now},
+		{Todo: "todo_done", Kind: sigIdle, Key: "idle-1", At: now},
+	} {
+		s := withKnowledge(&Service{})
+		s.supervise.init()
+		s.toldRecipient("lead", told)
+		held := superviseSignal{Todo: "todo_other", Kind: sigNoProgress, Key: "np-1", At: told.Add(30 * time.Second)}
+		if order := s.gateDigestBatches([]string{"lead"}, map[string][]superviseSignal{"lead": {held}}, now, 0, 10*time.Minute); len(order) != 0 {
+			t.Fatalf("a notice inside the cooldown was not held: %v", order)
+		}
+		groups := map[string][]superviseSignal{"lead": {returned}}
+		order := s.gateDigestBatches([]string{"lead"}, groups, now, 0, 10*time.Minute)
+		if !slices.Equal(order, []string{"lead"}) || len(groups["lead"]) != 2 || len(s.supervise.pending) != 0 {
+			t.Fatalf("%s/%s was held by the routine cooldown: order=%v groups=%v pending=%v", returned.Kind, returned.Report, order, groups["lead"], s.supervise.pending)
+		}
+		wait, ok := digestWait(now, told, []superviseSignal{returned}, shortSuperviseTimings)
+		if gather := superviseGatherAt(returned, shortSuperviseTimings.gather).Sub(now); !ok || wait != max(0, gather) {
+			t.Fatalf("%s/%s waits %v for the shared spacing, want only its gather %v", returned.Kind, returned.Report, wait, gather)
 		}
 	}
 }
@@ -69,7 +150,7 @@ func TestSupervisionBatchAnchorsFirstRoutineSignal(t *testing.T) {
 	s := withKnowledge(&Service{})
 	s.supervise.init()
 	first := superviseSignal{Todo: "first", Kind: sigStalled, Key: "one", At: now.Add(-2 * time.Minute)}
-	second := superviseSignal{Todo: "second", Kind: sigInterrupted, Key: "two", At: now.Add(-time.Minute)}
+	second := superviseSignal{Todo: "second", Kind: sigNoProgress, Key: "two", At: now.Add(-time.Minute)}
 	groups := map[string][]superviseSignal{"recipient": {first, second}}
 	if order := s.gateDigestBatches([]string{"recipient"}, groups, now, 45*time.Minute, 0); len(order) != 0 {
 		t.Fatalf("routine batch released early: %v", order)
@@ -254,7 +335,7 @@ func TestSupervisionBatchRealRecipientsDoNotHoldEachOther(t *testing.T) {
 	now := time.Now()
 	wakeRound(s,
 		superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "main-due", To: "conv1", At: now.Add(-2 * time.Minute), Minutes: 50},
-		superviseSignal{Todo: todo.ID, Kind: sigInterrupted, Key: "background-later", To: bg, At: now.Add(-58 * time.Second)},
+		superviseSignal{Todo: todo.ID, Kind: sigNoProgress, Key: "background-later", To: bg, At: now.Add(-58 * time.Second)},
 	)
 	if got := len(assistantSendsTo(f, "conv1")); got != 1 {
 		t.Fatalf("due main recipient got %d messages, want 1", got)
@@ -275,7 +356,7 @@ func TestSupervisionBatchDueDigestsUseExistingBusyQueue(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.SupervisionBatchMinutes = ptr(1) })
 	listRound(f, bg, proto.StatusWorking, false)
 	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "batch-one", To: bg, At: time.Now().Add(-2 * time.Minute), Minutes: 50})
-	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigInterrupted, Key: "batch-two", To: bg, At: time.Now().Add(-2 * time.Minute)})
+	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigNoProgress, Key: "batch-two", To: bg, At: time.Now().Add(-2 * time.Minute)})
 	if n := s.queuedFor(bg); n != 1 || len(assistantSendsTo(f, bg)) != 0 {
 		t.Fatalf("two due batches made %d queued messages and %d sends; want one queued, no sends", n, len(assistantSendsTo(f, bg)))
 	}

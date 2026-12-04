@@ -607,11 +607,16 @@ func (s *Service) promoteFanoutWake(ctx context.Context, sender, target string, 
 			b.mu.Unlock()
 			return false, delayedWaitRetryAt(), false, true
 		}
-		// Permanent relay refusal (hop cap or round-trip cut): keep the messages quietly in Later without retrying
-		// deferred wakes forever.
+		// Permanent relay refusal (hop cap or round-trip cut): keep the messages in Later without retrying deferred
+		// wakes forever. The sender was told it would be woken, so it is told it will not be, and each message keeps a
+		// look-by time, so the receiver's custodian still hears of it if it stays unread (relay_look_by.go, #22428).
 		for i := range q {
 			if q[i].DeferredWake && q[i].From == sender {
 				q[i].DeferredWake = false
+				if q[i].LookBy.IsZero() {
+					q[i].LookBy = now.Add(relayLookBy)
+				}
+				s.noteKeptLocked(keptWakeRefused, target, q[i], err.Error())
 			}
 		}
 		b.st.Later[target] = q
