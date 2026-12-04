@@ -1427,7 +1427,8 @@ ladder too, stays the owner's (`server/internal/assistant/ownercard`).
 **A space's supervisor** is the conversation its configuration names (`supervisor` in the space's override, under
 `Supervision`; `server/internal/assistant/spaceprofile`), never a direction lead; with none, a space's conversation's
 rung above is main. A space's conversation that hands its to-do's cards on with `ask_escalate` and no `why_owner` hands
-them one rung up, to its space's supervisor or main, never to the owner, and may report how it ends to either with
+them one rung up, to its space's supervisor or main, never to the owner (the ladder keeps main after the space's
+supervisor, and a chain card goes on as a relay to its chain), and may report how it ends to either with
 `conversation_send`.
 
 The owner's switch "Agents' cards to me" (`agent_card_supervision` `off`, below) still hands every card to the owner; the
@@ -1435,9 +1436,10 @@ other scopes now govern only open to-dos' Agents and Agents no party started. St
 Agent a party dispatched without a to-do too: its session's title is the task, and no to-do decision is kept.
 
 **What reaches a conversation in its turn.** An A2A child's report (a question, completion, progress) waits while its
-parent's owner is on a turn (up to `ownerTurnMax`) or the parent is busy, and a chain card waits for its rung's turn to
-end. Both are also kept for the conversation's next Persona tool call in that turn, which carries them after the tool's
-result (a report's body budgeted as an `expand_event`), and are marked delivered then, so each is shown once. Several
+parent's owner is on a turn (up to `ownerTurnMax`) or the parent is busy, and a card on its way up (a chain card's
+relay, a to-do card's supervision entry) waits for its rung's turn to end. All are also kept for the conversation's next Persona tool call in that turn, which carries them after the tool's
+result (a report's body budgeted as an `expand_event`), and are marked delivered then, so each is shown once: a card
+shown there leaves its relay or supervision entry, and its rung's hold starts then, though the turn goes on. Several
 kept for one conversation come together as one block, and a wake that delivers one report to an idle conversation
 carries the others kept for it (`server/internal/assistant/a2a_inturn.go`, `server/internal/assistant/inturn`). A
 dispatched task's end notice names the conversation supervising it.

@@ -18,18 +18,20 @@ import (
 // delivered (a2aClaimInTurn) before it is shown, so it is shown once: by the tool call, or by the later delivery,
 // never both.
 
-// The same book carries a card climbing its custody chain to a rung that is on a turn (relayChainCard): the card is
-// queued as a relay for that conversation and kept here, and whichever comes first shows it. A tool call that shows it
-// takes the relay off the queue, so it is shown once, and the rung's hold starts then (chainCardDelivered). Several
+// The same book carries every card on its way up to a rung, a chain card (relayChainCard) and a to-do's card
+// (signalAsk) alike: the card also waits as a relay or a supervision entry for that conversation, and whichever comes
+// first shows it. A tool call that shows it takes a chain card's relay off the queue and a to-do's card out of the
+// entry (heldAsks), so it is shown once, and the rung's hold starts then (cardShownInTurn). Several
 // entries for one conversation go into its next tool call together, as one block (inturn.Merge, M3).
 
-// inTurnNote is one entry: a child's report (event seq of A2A task task) or a chain card (card, its relay at at), with
+// inTurnNote is one entry: a child's report (event seq of A2A task task) or a card (card, held at its rung since at), with
 // the text its delivery would have sent.
 type inTurnNote struct {
 	task, card string
 	seq        int
 	at         time.Time
 	text       string
+	relayed    bool // a chain card whose relay is queued too (relayChainCard)
 }
 
 // a2aHoldInTurn keeps event i of task t, a child's report to assistant conversation to that cannot be delivered now,
@@ -67,10 +69,11 @@ func (s *Service) inTurnBlock(ctx context.Context, session string) string {
 	var texts []string
 	for _, n := range s.a2aInTurn.Take(session, time.Now()) {
 		if n.card != "" {
-			// Its relay, unless it is going in right now: one delivered or delivering is not shown again.
-			if s.dropQueued(session, func(m relayMsg) bool { return m.CardRouted && m.Card == n.card && m.At.Equal(n.at) }) > 0 {
+			// A card still waiting at this rung, not shown there yet; a chain card's relay goes with it, and one going in
+			// right now is not shown again. A to-do's card then leaves the supervision entry (heldAsks).
+			queued := !n.relayed || s.dropQueued(session, func(m relayMsg) bool { return m.CardRouted && m.Card == n.card && m.At.Equal(n.at) }) > 0
+			if queued && s.cardShownInTurn(session, n.card, n.at) {
 				texts = append(texts, n.text)
-				s.chainCardDelivered(session, n.card, n.at)
 			}
 			continue
 		}

@@ -652,7 +652,8 @@ func (s *Service) answerApprovalCard(ctx context.Context, self string, ix proto.
 		if why == "" && s.ownersOwnCard(ctx, checked) {
 			why = "is the owner's own decision"
 		}
-		if why != "" && !(s.internalCard(ix) && s.inputCardSource(ix, false) == cardConfirmOutbound) {
+		// An owner proposal is never allowed by a conversation, an outbound confirmation included (M1).
+		if why != "" && !(s.internalCard(ix) && s.inputCardSource(ix, false) == cardConfirmOutbound && !ix.OwnerProposal) {
 			if todo == "" {
 				return "", fmt.Errorf("interaction %s %s: only the user decides it; hand it to them with ask_escalate (interaction_id %s), with your recommendation", ix.ID, why, ix.ID)
 			}

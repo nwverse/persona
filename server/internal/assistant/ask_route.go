@@ -83,6 +83,7 @@ type askRoute struct {
 	// reach the user (an escalation) without a supervisor's context, it only goes back on the apps (ringAsks).
 	maybeTold       bool
 	delivered       bool      // this rung has actually received the card, rather than merely queued its signal
+	inTurn          time.Time // held when this rung was shown the card in its turn (cardShownInTurn): heldAsks leaves it out
 	standaloneUntil time.Time // when a permission with no open to-do becomes answerable in the app
 	// A card that runs past its last rung goes back to its task's supervisor (reminded) and stays there (parked) until
 	// someone answers or escalates it, reminding the supervisor each askHoldFor, reminders times so far, at most
@@ -97,6 +98,9 @@ type askRoute struct {
 	work    string
 	tasks   []string // onChain: per rung, the A2A task an agent rung is asked on ("" for a conversation)
 }
+
+// shownInTurn says the rung the card waits at was shown it in its turn (cardShownInTurn).
+func (r *askRoute) shownInTurn() bool { return !r.inTurn.IsZero() && r.inTurn.Equal(r.held) }
 
 func (r *askRoute) at() string {
 	if r == nil || r.step >= len(r.ladder) {
@@ -802,8 +806,20 @@ func (s *Service) routeAsk(ix proto.Interaction) bool {
 	return true
 }
 
-// signalAsk tells conversation to that task todo's card ix (step: the rung it reached) waits for it.
+// signalAsk tells conversation to that task todo's card ix (step: the rung it reached) waits for it: in its turn at its
+// next tool call (a2aAttachInTurn), as a chain card is (relayChainCard), or else in a supervision entry once idle.
 func (s *Service) signalAsk(todo, to string, ix proto.Interaction, step int) {
+	held := time.Time{}
+	s.fleet.mu.Lock()
+	if p := s.fleet.interactions[ix.ID]; p != nil && p.route != nil && p.route.at() == to {
+		held = p.route.held
+	}
+	s.fleet.mu.Unlock()
+	if !held.IsZero() {
+		ctx := context.Background()
+		text := routedCardRelay(ix, s.inputCardSource(ix, false), held, prompts.RoutedCard{Language: string(s.lang(ctx)), Supervisory: true}).Text
+		s.a2aInTurn.Hold(to, "card:"+ix.ID, time.Now(), inTurnNote{card: ix.ID, at: held, text: text})
+	}
 	if s.askAlreadyQueued(todo, to) {
 		return
 	}
@@ -834,7 +850,7 @@ func (s *Service) heldAsks(todo, to string) []prompts.SuperviseAsk {
 	var list []held
 	s.fleet.mu.Lock()
 	for _, p := range s.fleet.interactions {
-		if r := p.route; r != nil && !p.claimed && r.todo == todo && r.at() == to {
+		if r := p.route; r != nil && !p.claimed && r.todo == todo && r.at() == to && !r.shownInTurn() {
 			list = append(list, held{p.ix, r.step, r.reminded})
 		}
 	}
@@ -958,9 +974,9 @@ func (s *Service) askTick(now time.Time) {
 		ownerOnly := p.ix.Kind == proto.IxPermission || p.ix.Kind == proto.IxPlan
 		release := ownerOnly && !r.parked && r.step+1 < len(r.ladder) && r.needsYouLocked(s)
 		if !release {
-			// A chain card's rung holds it from when it was shown there, in a turn or after one (chainCardDelivered); any
-			// other card's hold starts again once its conversation's turn ends.
-			if (r.onChain && !r.delivered || !r.onChain && r.busyLocked(s)) && now.Sub(r.held) < askBusyMax {
+			// A rung holds a card from when it was shown there: a chain card's in its turn or after it (chainCardDelivered,
+			// cardShownInTurn); a to-do's card in its turn (cardShownInTurn), or else once its turn ends.
+			if (r.onChain && !r.delivered || !r.onChain && !r.shownInTurn() && r.busyLocked(s)) && now.Sub(r.held) < askBusyMax {
 				r.since = now
 				continue
 			}
@@ -985,7 +1001,7 @@ func (s *Service) askTick(now time.Time) {
 			continue
 		}
 		r.step++
-		r.since, r.held = now, now
+		r.since, r.held, r.delivered = now, now, false
 		if to := r.at(); to != "" {
 			reason := fmt.Sprintf("not handled in %v", askHoldFor)
 			if release {

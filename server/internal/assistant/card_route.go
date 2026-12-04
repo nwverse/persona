@@ -403,7 +403,7 @@ func (s *Service) relayChainCard(ctx context.Context, ix proto.Interaction, to, 
 		return
 	}
 	// A rung on a turn sees it in its next tool call (a2aAttachInTurn), rather than once the turn ends.
-	s.a2aInTurn.Hold(to, "card:"+ix.ID, time.Now(), inTurnNote{card: ix.ID, at: msg.At, text: msg.Text})
+	s.a2aInTurn.Hold(to, "card:"+ix.ID, time.Now(), inTurnNote{card: ix.ID, at: msg.At, text: msg.Text, relayed: true})
 	s.drainAfter(machine, to, 0)
 	s.publish(ctx)
 }
@@ -501,6 +501,21 @@ func (s *Service) chainCardDelivered(to, id string, at time.Time) {
 	}
 }
 
+// cardShownInTurn marks card id, held at rung to since at, as shown there in its turn (a2aAttachInTurn): its hold
+// starts now. False when it was shown there already, was answered or moved on.
+func (s *Service) cardShownInTurn(to, id string, at time.Time) bool {
+	now := time.Now()
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
+	p := s.fleet.interactions[id]
+	if p == nil || p.claimed || p.told || p.route == nil || p.route.at() != to || !p.route.held.Equal(at) || p.route.delivered ||
+		!now.Before(p.ix.ExpiresAt) {
+		return false
+	}
+	p.route.delivered, p.route.since, p.route.inTurn = true, now, at
+	return true
+}
+
 // climbChainCardLocked moves chain card p one rung up, as a timeout, an explicit hand-up or a rung's turns without
 // action do. At the main conversation it stays: it waits there, reminded at most askRemindMax times, and is never handed
 // to the owner. It returns the rung to deliver to now ("" when nothing is delivered), its computer and its step.
@@ -585,13 +600,21 @@ func (s *Service) escalateChainAskLocked(ctx context.Context, p *pending, self s
 }
 
 // climbTaskAsks is ask_escalate without why_owner by self, a space's conversation supervising task todo (M4): its
-// cards ids it holds go one rung up its chain, to its space's supervisor or else main, never to the owner.
+// cards ids it holds go one rung up its chain, to its space's supervisor, and from there to main, never to the owner.
+// A chain card is relayed as any rung of its chain is (relayChainCard), a to-do's card signalled (signalAsk).
 func (s *Service) climbTaskAsks(ctx context.Context, todo, self string, ids []string, d proto.Delegate) (string, error) {
 	cfg := s.settings(ctx)
-	to := cmp.Or(s.spaceLeadAbove(ctx, self), cfg.Main)
-	machine, now := s.askLadderMachines(ctx, []string{to}, cfg.MachineID)[0], time.Now()
-	var ups []proto.Interaction
-	var steps []int
+	up := []string{cmp.Or(s.spaceLeadAbove(ctx, self), cfg.Main)}
+	if up[0] != cfg.Main && cfg.Main != "" {
+		up = append(up, cfg.Main)
+	}
+	upMachines, now := s.askLadderMachines(ctx, up, cfg.MachineID), time.Now()
+	type climbed struct {
+		ix      proto.Interaction
+		step    int
+		onChain bool
+	}
+	var ups []climbed
 	s.fleet.mu.Lock()
 	for _, id := range ids {
 		p := s.fleet.interactions[id]
@@ -603,21 +626,26 @@ func (s *Service) climbTaskAsks(ctx context.Context, todo, self string, ids []st
 		for len(ms) <= r.step {
 			ms = append(ms, r.machine)
 		}
-		r.ladder, r.machines = append(slices.Clone(r.ladder[:r.step+1]), to), append(ms[:r.step+1], machine)
+		r.ladder, r.machines = append(slices.Clone(r.ladder[:r.step+1]), up...), append(ms[:r.step+1], upMachines...)
+		r.tasks = r.tasks[:min(len(r.tasks), r.step+1)]
 		r.step++
 		r.since, r.held, r.delivered, r.parked = now, now, false, false
-		ups, steps = append(ups, p.ix), append(steps, r.step)
+		ups = append(ups, climbed{p.ix, r.step, r.onChain})
 	}
 	s.fleet.mu.Unlock()
 	if len(ups) == 0 {
 		return "", fmt.Errorf("task %s has no card waiting with you", todo)
 	}
-	for i, ix := range ups {
-		s.workEvent(ix.MachineID, ix.SessionID, "ask_escalated_up", map[string]any{"id": ix.ID, "from": self, "to": to, "todo": todo, "reason": d.Reason})
-		s.signalAsk(todo, to, ix, steps[i])
+	for _, u := range ups {
+		s.workEvent(u.ix.MachineID, u.ix.SessionID, "ask_escalated_up", map[string]any{"id": u.ix.ID, "from": self, "to": up[0], "todo": todo, "reason": d.Reason})
+		if u.onChain {
+			s.relayChainCard(ctx, u.ix, up[0], upMachines[0], now)
+		} else {
+			s.signalAsk(todo, up[0], u.ix, u.step)
+		}
 	}
 	return fmt.Sprintf("%d card(s) of task %s went one level up, to %s, with your reason; the owner is not asked. "+
-		"Tell the main conversation how it ends with conversation_send when that matters.", len(ups), todo, to), nil
+		"Tell the main conversation how it ends with conversation_send when that matters.", len(ups), todo, up[0]), nil
 }
 
 // bashCommand is a Bash permission's command text, trimmed; empty when it has none.
