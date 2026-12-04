@@ -40,6 +40,7 @@ class NotifySocketReplayTest {
         val entered = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         val posts = mutableListOf<String?>()
+        var failNextLookup = false
         val sessions = object : SessionsRepository {
             override val machines = MutableStateFlow<List<Machine>>(emptyList())
             override val sessions = MutableStateFlow<List<Session>>(emptyList())
@@ -70,6 +71,10 @@ class NotifySocketReplayTest {
             OkHttpHubConnection(config, HubNetwork("test")).use { connection ->
                 val delivery = NotificationDelivery(RecordingCenter(), sessions, { false }, { _, _, _ -> }, { posts += it.id }, {},
                     preferences = { entered.complete(Unit); release.await(); DeviceNotificationPreferences() },
+                    groupPreferences = {
+                        if (failNextLookup) { failNextLookup = false; null }
+                        else { release.await(); DeviceNotificationPreferences() }
+                    },
                     acknowledge = connection::acknowledgeNotify)
                 val consumer = launch(start = CoroutineStart.UNDISPATCHED) {
                     connection.events.onEach { if (it is NotifyEvent && it.id == "target") frames.send(Unit) }
@@ -95,6 +100,11 @@ class NotifySocketReplayTest {
                         frames.receive()
                         assertEquals(listOf("delivery", "delivery"), List(2) { acks.receive() })
                         assertEquals(listOf("stall", "target"), posts)
+                        failNextLookup = true
+                        assertTrue(next.send("""{"type":"notify","kind":"alert","machine_id":"","session_id":"","id":"live","delivery_id":"live-delivery"}"""))
+                        assertEquals("live-delivery", acks.receive())
+                        assertEquals(listOf("stall", "target", "live"), posts)
+                        assertTrue(sockets.tryReceive().isFailure)
                     }
                 } finally {
                     consumer.cancelAndJoin()

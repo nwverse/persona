@@ -300,6 +300,42 @@ class SheetsTest {
         assertTrue(found.isEmpty())
     }
 
+    @Test fun worksheetCellsSurviveUnsupportedLexicalHandlersAndDtdsStayRejected() {
+        for (unsupported in listOf(org.xml.sax.SAXNotRecognizedException(), org.xml.sax.SAXNotSupportedException())) {
+            val parser = javax.xml.parsers.SAXParserFactory.newInstance().newSAXParser().xmlReader
+            val stub = object : org.xml.sax.helpers.XMLFilterImpl(parser) {
+                override fun setProperty(name: String, value: Any?) {
+                    if (name == "http://xml.org/sax/properties/lexical-handler") throw unsupported
+                    super.setProperty(name, value)
+                }
+                override fun getFeature(name: String): Boolean =
+                    if (name == "http://apache.org/xml/features/disallow-doctype-decl") false else super.getFeature(name)
+            }
+            fun values(xml: String, encoding: java.nio.charset.Charset = Charsets.UTF_8): String {
+                val value = StringBuilder()
+                Xml.parse(xml.byteInputStream(encoding), object : org.xml.sax.helpers.DefaultHandler() {
+                    override fun characters(ch: CharArray, start: Int, length: Int) { value.append(ch, start, length) }
+                }, stub)
+                return value.toString()
+            }
+            assertEquals("17", values(worksheet))
+            assertEquals("17", values(worksheet, Charsets.UTF_16))
+            assertEquals("", values("<!DOCTYPE worksheet>$worksheet"))
+            assertEquals("", values("<!DOCTYPE worksheet>$worksheet", Charsets.UTF_16))
+        }
+    }
+
+    @Test fun parserWithDoctypeDisabledKeepsItsOriginalParseFailure() {
+        val failure = org.xml.sax.SAXParseException("malformed worksheet", null)
+        val reader = object : org.xml.sax.helpers.XMLFilterImpl() {
+            override fun setProperty(name: String, value: Any?) { throw org.xml.sax.SAXNotRecognizedException(name) }
+            override fun getFeature(name: String) = name == "http://apache.org/xml/features/disallow-doctype-decl"
+            override fun parse(input: org.xml.sax.InputSource) { throw failure }
+        }
+        val result = runCatching { Xml.parse(worksheet.byteInputStream(), org.xml.sax.helpers.DefaultHandler(), reader) }
+        assertTrue(result.exceptionOrNull() === failure)
+    }
+
     @Test fun aNonWorkbookSaysWhy() {
         val failure = runCatching { Xlsx.read("not a zip".toByteArray()) }.exceptionOrNull()
         assertTrue(failure is SheetFailure)

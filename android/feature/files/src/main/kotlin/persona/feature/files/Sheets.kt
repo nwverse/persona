@@ -4,7 +4,13 @@ import androidx.annotation.StringRes
 import org.xml.sax.Attributes
 import org.xml.sax.InputSource
 import org.xml.sax.SAXException
+import org.xml.sax.SAXNotRecognizedException
+import org.xml.sax.SAXNotSupportedException
+import org.xml.sax.XMLReader
 import org.xml.sax.helpers.DefaultHandler
+import org.xmlpull.v1.XmlPullParser
+import org.xmlpull.v1.XmlPullParserException
+import org.xmlpull.v1.sax2.Driver
 import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.io.File
@@ -608,15 +614,49 @@ internal object Xml {
             val _ = runCatching { factory.setFeature(feature, on) }
         }
         try {
-            val reader = factory.newSAXParser().xmlReader
+            parse(xml, handler, factory.newSAXParser().xmlReader)
+        } catch (_: SAXException) {
+            // A cut or broken part: keep what was read before the error.
+        }
+    }
+
+    internal fun parse(xml: InputStream, handler: DefaultHandler, reader: XMLReader) {
+        val lexical = try {
             reader.setProperty("http://xml.org/sax/properties/lexical-handler", object : DefaultHandler2() {
                 override fun startDTD(name: String?, publicId: String?, systemId: String?) { throw SAXException() }
             })
-            reader.contentHandler = handler
-            reader.errorHandler = handler
-            reader.parse(InputSource(xml))
-        } catch (_: SAXException) {
-            // A cut or broken part: keep what was read before the error.
+            true
+        } catch (_: SAXNotRecognizedException) { false }
+        catch (_: SAXNotSupportedException) { false }
+        if (!lexical) {
+            val forbidsDtd = try { reader.getFeature("http://apache.org/xml/features/disallow-doctype-decl") }
+            catch (_: SAXNotRecognizedException) { false }
+            catch (_: SAXNotSupportedException) { false }
+            if (!forbidsDtd) {
+                parseWithoutDtd(xml, handler)
+                return
+            }
+        }
+        reader.contentHandler = handler
+        reader.errorHandler = handler
+        reader.parse(InputSource(xml))
+    }
+
+    private fun parseWithoutDtd(xml: InputStream, handler: DefaultHandler) {
+        try {
+            val parser = android.util.Xml.newPullParser()
+            parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+            parser.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false)
+            parser.setInput(xml, null)
+            while (true) {
+                when (parser.nextToken()) {
+                    XmlPullParser.DOCDECL, XmlPullParser.END_DOCUMENT -> return
+                    XmlPullParser.START_TAG -> break
+                }
+            }
+            Driver(parser).apply { contentHandler = handler; errorHandler = handler }.parseSubTree(parser)
+        } catch (failure: XmlPullParserException) {
+            throw SAXException(failure)
         }
     }
 

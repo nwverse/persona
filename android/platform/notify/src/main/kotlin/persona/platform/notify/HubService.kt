@@ -22,7 +22,6 @@ import persona.core.contracts.api.SessionsRepository
 import persona.core.contracts.api.VerifiedSessionsRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -139,8 +138,7 @@ open class HubService : Service() {
                         postWithPreferences = notifier::postNotify)
                     Notify.events.notificationEvents().collect { event ->
                         try {
-                            // Bound refresh work without terminating observation on a transient HTTP failure.
-                            withTimeout(8_000) { delivery.accept(event) }
+                            delivery.accept(event)
                         } catch (failure: Exception) {
                             if (failure is CancellationException && failure !is kotlinx.coroutines.TimeoutCancellationException) throw failure
                             Log.w(TAG, "Notification refresh failed: ${failure.javaClass.simpleName}")

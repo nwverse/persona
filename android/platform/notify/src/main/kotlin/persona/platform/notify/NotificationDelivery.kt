@@ -14,9 +14,19 @@ import persona.core.contracts.api.SessionsRepository
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.time.Instant
+
+private const val NOTIFICATION_TIMEOUT_MS = 8_000L
+private const val NOTIFICATION_RETRIES = 2
 
 /**
  * The events [NotificationDelivery.accept] acts on, taken off the hub's event flow at once and handed on in order (#4038).
@@ -31,19 +41,35 @@ internal class NotificationReceipts {
     private val mutex = Mutex()
     private val handled = mutableMapOf<String?, LinkedHashSet<String>>()
 
-    suspend fun deliver(id: String?, acknowledge: (String) -> Unit, handle: suspend () -> Boolean) {
+    suspend fun deliver(id: String?, acknowledge: (String) -> Boolean, handle: suspend () -> Boolean) {
         if (id.isNullOrEmpty()) {
             val _ = handle()
             return
         }
-        mutex.withLock {
-            val recent = handled.getOrPut(GroupKeys.namespaceOf(id)) { linkedSetOf() }
-            if (id !in recent) {
-                if (!handle()) return
-                recent.add(id)
-                if (recent.size > 512) recent.remove(recent.first())
+        for (attempt in 0..NOTIFICATION_RETRIES) {
+            if (attempt > 0) delay(250L shl (attempt - 1))
+            try {
+                val complete = mutex.withLock {
+                    val recent = handled.getOrPut(GroupKeys.namespaceOf(id)) { linkedSetOf() }
+                    if (id !in recent) {
+                        withTimeoutOrNull(NOTIFICATION_TIMEOUT_MS) {
+                            if (handle()) {
+                                recent.add(id)
+                                if (recent.size > 512) recent.remove(recent.first())
+                            }
+                        }
+                        if (id !in recent) return@withLock false
+                    }
+                    acknowledge(id)
+                }
+                if (complete) return
+            } catch (failure: Exception) {
+                if (failure is CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    if (failure !is TimeoutCancellationException) throw failure
+                }
+                if (attempt == NOTIFICATION_RETRIES) throw failure
             }
-            acknowledge(id)
         }
     }
 }
@@ -69,7 +95,7 @@ internal class NotificationDelivery(
     private val retractOccurrence: ((String, String) -> Unit)? = null,
     private val notifiedOccurrences: () -> Map<String, String?> = { emptyMap() },
     private val receipts: NotificationReceipts = NotificationReceipts(),
-    private val acknowledge: (String) -> Unit = {},
+    private val acknowledge: (String) -> Boolean = { false },
     private val groupPreferences: suspend (String?) -> DeviceNotificationPreferences? = { preferences() },
     private val postWithPreferences: (NotifyEvent, DeviceNotificationPreferences) -> Unit = { event, _ -> postNotify(event) },
 ) {
@@ -78,6 +104,11 @@ internal class NotificationDelivery(
     }
 
     suspend fun accept(event: ServerEvent) {
+        if (event is NotifyEvent && !event.deliveryId.isNullOrEmpty()) acceptOnce(event)
+        else withTimeout(NOTIFICATION_TIMEOUT_MS) { acceptOnce(event) }
+    }
+
+    private suspend fun acceptOnce(event: ServerEvent) {
         when (event) {
             is InteractionResolvedEvent -> retractCard(event.id, event.createdAt)
             is InteractionEvent -> {
