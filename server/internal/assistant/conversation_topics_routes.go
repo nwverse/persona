@@ -578,12 +578,46 @@ func (s *Service) conversationTopicsItems(machine string, raw json.RawMessage) {
 		conversationTopicsAllUserOverridesAtLimit(snapshot.Topics) {
 		return
 	}
+	s.applyConversationTopicsItemsSnapshot(ctx, resolved, snapshot)
+}
+
+// applyConversationTopicsItemsSnapshot reacts to a new runtime item for a resolved conversation. It clears the
+// topic backoff and wakes a running organization; a board with real content is marked stale so the next pass covers
+// the new item. A never-successful empty error board is a failed cold start: its error state is kept and only the
+// worker is woken, so the empty failure is not relabeled as a stale board.
+func (s *Service) applyConversationTopicsItemsSnapshot(ctx context.Context, resolved conversationTopicResolved,
+	snapshot *db.AssistantConversationTopicSnapshot) {
+	if conversationTopicsEmptyFailedBoard(snapshot) {
+		// A never-successful empty error board is a failed cold start. Keep freshness="error" and its last_error so
+		// the failure stays visible; atomically clear backoff and force-wake any running pass under one lock so an
+		// exiting attempt cannot slip a new backoff in between. Do not relabel it stale, which would hide the failure.
+		s.conversationTopicsClearBackoffAndDirtyForce(resolved.key)
+		return
+	}
 	s.conversationTopicsClearBackoff(resolved.key)
-	if snapshot == nil || snapshot.Board.Freshness == "stale" {
+	if snapshot == nil || (snapshot.Board.Freshness == "stale" && snapshot.Board.LastError == "") {
 		return
 	}
 	updated, err := resolved.store.MarkAssistantConversationTopicsStale(ctx, resolved.key, snapshot.Board.Version, time.Now().UTC())
 	if err == nil && updated != nil && updated.Board.Version != snapshot.Board.Version {
 		s.conversationTopicsChanged(resolved.key, updated.Board.Version)
 	}
+}
+
+// conversationTopicsEmptyFailedBoard reports a board that never produced substantive content: an error board with no
+// goal, no covered sequence and no live (non-tombstoned) topics. Such a row is the empty failure the #22454 fix keeps
+// in the error state instead of promoting it to a stale empty board.
+func conversationTopicsEmptyFailedBoard(snapshot *db.AssistantConversationTopicSnapshot) bool {
+	if snapshot == nil || snapshot.Board.Freshness != "error" || snapshot.Board.CoveredThroughSeq != 0 {
+		return false
+	}
+	if strings.TrimSpace(snapshot.Board.Goal) != "" {
+		return false
+	}
+	for _, topic := range snapshot.Topics {
+		if topic.DeletedAt == nil {
+			return false
+		}
+	}
+	return true
 }

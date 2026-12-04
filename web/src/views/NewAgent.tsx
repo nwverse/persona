@@ -68,7 +68,7 @@ import { initialLauncher, launcherBlock } from "../lib/launcher-health";
 import { opensAsOrcaChat, type DefaultOpens } from "../lib/orca-chat";
 import { navigate } from "../lib/router";
 import { providersPath } from "../lib/readiness";
-import { settingsHref } from "./settings/nav";
+import { settingsHref } from "../lib/settings-href";
 import { LauncherBlockedHelp } from "./LauncherBlockedHelp";
 import { launcherTitle, namedLauncher, namesFromProviders, providerIdNote, providerLabel, providerTitle, type Named } from "../lib/provider-names";
 import { WorkSessionForm } from "./WorkSessionForm";
