@@ -3201,6 +3201,11 @@ data class ExtensionSecretsUsedEvent(
 @Serializable
 data class ExtensionNotification(
     val extension: String = "",
+    /**
+     * The extension's notification category id (one of its manifest notification_categories), when the alert named
+     * one (#13402). Older hubs omit it and older apps ignore it.
+     */
+    val category: ExtensionNotificationCategoryID? = null,
     val ui: String? = null,
     val state: String? = null,
     val actions: List<ExtensionNotifyAction>? = null,

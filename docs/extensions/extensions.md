@@ -1135,7 +1135,45 @@ A manifest declares at most 8 jobs. The hub validates every item strictly (unkno
 
 Consent and switches: schedules are an agreed permission. The install preview shows a **Runs on a schedule** line in the request language, listing each job as `title (rule words)` — interval minutes that divide a day or an hour read as days or hours ("Every 30 minutes", "Every hour", "Every 2 days"), and a cron rule uses the shared cron description ("At 09:00, Monday through Friday"), falling back to "On a custom schedule". The job ids are part of the permission digest (`schedules`, sorted; omitted when the manifest declares none, so digests of existing manifests are unchanged). An upgrade that adds a job id shows **Runs on a new schedule** naming only the new jobs and needs confirmation; changing only an existing job's `every_minutes`, `cron` or `durable`, or its title, asks again for nothing. Each job is itself a contribution `<point>/<id>` and appears in the extension's contributions list with the existing per-contribution switch; switching a job off (or disabling the extension) stops it while keeping its declaration and history.
 
-This slice declares, validates, translates and discloses the point only. The manager-side scheduler that arms rows, claims occurrences with a database lease, calls `schedule.run` on the extension's program and records run state and the owner-facing Automatic runs details are added by the later slices of #13402 (storage, planner, runner and the details view); until then no declared job runs.
+**Writing the program.** The SDK dispatches `schedule.run` by the job's contribution id. Register one runner per declared job in `ext.Program.Schedules` (Go) or `program.schedules` (TypeScript):
+
+```go
+func main() {
+	ext.Main(ext.Program{
+		ID: "water-reminders", Version: "1.0.0", Manifest: manifest,
+		Schedules: map[string]ext.ScheduleRunner{
+			"water": func(ctx context.Context, hub *ext.Hub, p wire.ScheduleRunParams) (wire.ScheduleRunResult, error) {
+				// p.Run is this occurrence's stable identity; a durable retry repeats it with p.Attempt 2 or 3.
+				if err := sendWaterReminder(ctx, hub, p); err != nil {
+					return wire.ScheduleRunResult{}, &ext.Error{Code: "reminder_failed", Message: err.Error()}
+				}
+				return wire.ScheduleRunResult{}, nil // ScheduleRunResult is reserved: a success answers {}
+			},
+		},
+	})
+}
+```
+
+```ts
+import { main } from "@persona/extension";
+
+main({
+  id: "water-reminders",
+  version: "1.0.0",
+  schedules: {
+    async water({ run, due, attempt, language, time_zone, hub }) {
+      await sendWaterReminder(hub, { run, due, attempt, language, time_zone });
+      return {}; // ScheduleRunResult is reserved for later additive fields
+    },
+  },
+});
+```
+
+Every call carries `ScheduleRunParams`, all required: `contribution` (the job id), `run` (1–64 characters, the occurrence's opaque identity, for example `20261204T070000Z-3fa9c1`), `due` (RFC 3339), `attempt` (integer 1–3), `language` (`en`, `zh-Hans` or `ja`, the owner's) and `time_zone` (the owner's IANA zone). The runner also receives the SDK hub (`*ext.Hub` in Go, `hub` on the TypeScript request), so it can call the hub or send alerts with the program's existing token and scopes; the schedule call grants no new authority.
+
+Do bounded work within the host's call timeout (30 seconds, or 2 minutes for connector extensions). Treat `run` as the occurrence's identity: a durable job's retry dispatches the same `run` with a higher `attempt`, so make the effect idempotent on it. A successful run returns `ScheduleRunResult`, an empty object reserved for later additive fields. A failed run returns a JSON-RPC error with a stable code (Go `*ext.Error{Code: …}`, TypeScript `ExtError`); the host keeps only the code and never stores the message, which may contain private text. The SDK answers `no_contribution` for a call to an id the program did not register and `unknown_method` for any other `schedule.*` method. A host that does not support the `schedules` point has no scheduler and never calls `schedule.run`, so the same program works on older hosts.
+
+The SDK side of the contract is implemented in both SDKs and the Deno adapter is regenerated from the TypeScript SDK. The manager-side scheduler that arms rows, claims occurrences with a database lease and makes the `schedule.run` calls, together with the owner-facing Automatic runs details, lands in the remaining #13402 slices; until that host runner is deployed, a declared job is not invoked.
 
 ### Inbox scopes
 
@@ -4679,6 +4717,20 @@ When an extension decides "this needs a person", it sends a phone alert through 
 - **Responsibilities**: when to notify, how often per session and how to detect a stall are the extension's business; the hub only delivers and honors user settings: no notification when the device has **Needs you** (`input`) off, the session is blocked, or the phone is muted. The hub's own pushes (questions, permissions, completion) stay as before; extensions cannot intercept them and do not cause them to be sent twice.
 - **Opening**: alerts with `machine_id` + `session_id` are grouped by session and open that session on tap; without them it is just a message. Buttons are covered in "System-level placements", "Notification buttons".
 - Example: subscribe to `agent.needs_you` / `agent.finished`, then poll `GET /api/v1/sessions`; if a session is stuck waiting for confirmation (no screen reading, no interaction card created by the hub) or has been spinning for 30 minutes, send one `time-sensitive` alert, at most once per session in 30 minutes.
+- **Categorized alerts (#13402)**: when the manifest declares `notification_categories`, an alert can name one of those ids in the optional `category` field of `POST /api/v1/notify` — `ext.NotifyRequest.Category` in the Go SDK (marshalled as `"category"` only when set) or `"category"` in a TypeScript `fetch` body. Before sending, check the initialize state with `(*ext.Init).On("notification_categories", id)`: it returns true when the hub sent no `active` map (an older host) or the id is listed in `initialize.active.notification_categories`, and false after the owner switched that category off. Skip a switched-off category before calling, so the mute also works on a hub that does not enforce categories itself; in the TypeScript SDK the same check is `init.active?.notification_categories?.includes(id) ?? true`.
+
+```go
+if init.On("notification_categories", "reminders") {
+	client, err := init.HubHTTPClient() // or ext.NewHubHTTPClientFromEnv()
+	if err != nil {
+		return err
+	}
+	_, err = client.SendNotify(ctx, ext.NotifyRequest{Title: "Reminder", Body: "Time for a water break.", Category: "reminders"})
+	return err
+}
+```
+
+A hub without the `extension_notify_categories` feature (including every older hub) ignores `category` and delivers the alert exactly as before; the push and WebSocket `extension_notification` payload gains an optional `category` (generated in every client wire type), which older apps ignore. Hub-side resolution and enforcement of the category (the report checks, `category_required` / `unknown_category` and the server-side mute) land in the later #13402 hub slice; until then the SDK-side `Init.On` check is what keeps a switched-off category quiet.
 
 ### Notification categories (#13402)
 
@@ -4706,7 +4758,7 @@ A manifest declares at most 16 categories. The host validates every item strictl
 
 Disclosure and switches: categories are **shown, not agreed to**. The install preview carries a "Sends these kinds of alerts" line in the request language (`extension-permissions.notification_categories_title`, "Sends these kinds of alerts" in English and translated in every hub language, `server/internal/i18n/locales/`), listing the category titles joined by the list separator, with the package's `notification_categories.<id>` translations applied. Because a category only labels alerts the `notify` scope already allows, the category ids are deliberately absent from the permission digest, the upgrade "added permissions" lines and `MorePermissions`: adding a category to an upgrade asks for no new consent. Each category is still a contribution `<point>/<id>` and appears in the extension's contributions list with the existing per-contribution switch (`can_disable: true` for installed packages); like every contribution switch it is stored on the server and restarts the extension with that item taken out of the effective manifest.
 
-This slice declares, validates, translates and discloses the point only. The later slices of #13402 make the switch the owner's mute: the manager reports the categories and serves the localized list (`GET /api/v1/extensions/-/notification-categories`), `POST /api/v1/notify` accepts a `category` (resolved against the extension's report, defaulting `push_level` to the category priority and answering `muted` for a switched-off category), and the web, Android and Apple clients draw an Extension alerts section in Settings › Notifications with one switch per category. Until those land, alerts are not categorized and the contribution switch has no effect on delivery.
+The manifest point, validation, translation and install disclosure are in place, and the SDKs let a program send `category` on `POST /api/v1/notify` and check `init.On("notification_categories", id)` before sending (see "Sending notifications" above). The later slices of #13402 make the switch the owner's server-enforced mute: the manager reports the categories and serves the localized list (`GET /api/v1/extensions/-/notification-categories`), the hub resolves `category` against the extension's report (defaulting `push_level` to the category priority and answering `muted` for a switched-off category), and the web, Android and Apple clients draw an Extension alerts section in Settings › Notifications with one switch per category. Until the hub slice lands, an older hub ignores `category` and the contribution switch has no effect on delivery; the SDK's `Init.On` check still lets a program honor the switch itself.
 
 ## Model providers
 
@@ -5190,7 +5242,7 @@ and public extension programs use `ext` directly; the conformance kit and the hu
 | Package | Contents |
 | --- | --- |
 | `wire` | Generated types: manifest, protocol frames/error codes, `initialize`, `UIParams`, View/components, `ActionResult`… (do not edit manually) |
-| `ext` | Runtime: `ext.Main(ext.Program{…})` speaks the protocol over stdin/stdout (`initialize`, `ping`, `manifest`, `not_initialized` / `wrong_protocol` / `unknown_method` / `no_contribution`), dispatches calls by namespace to `Namespaces`; `UI` routes `ui.render` / `ui.action` by contribution id (empty action result redraws); `HTTP` serves on the hub-supplied socket (`/health` answered by SDK; when the hub closes stdin or sends SIGTERM, `Main` stops accepting connections and waits up to 5 seconds for the requests in flight before it returns); `Hub.Call` / `Notify` / `Badge` / `Invalidate`; `Env()` accepts three sets of env names; `Init.Info()` accepts `extension` and legacy `plugin`; errors use `*ext.Error{Code, Message}`; system placements ("System-level placements"): widgets are `Page`s with `placement: widget`, identified by `UIRequest.Widget()` / `Family()`; `Shortcuts` routes `shortcut.run` by contribution id (`ShortcutRequest` has `Values`, returns `wire.ShortcutResult{Text, View}`) |
+| `ext` | Runtime: `ext.Main(ext.Program{…})` speaks the protocol over stdin/stdout (`initialize`, `ping`, `manifest`, `not_initialized` / `wrong_protocol` / `unknown_method` / `no_contribution`), dispatches calls by namespace to `Namespaces`; `UI` routes `ui.render` / `ui.action` by contribution id (empty action result redraws); `HTTP` serves on the hub-supplied socket (`/health` answered by SDK; when the hub closes stdin or sends SIGTERM, `Main` stops accepting connections and waits up to 5 seconds for the requests in flight before it returns); `Hub.Call` / `Notify` / `Badge` / `Invalidate`; `Env()` accepts three sets of env names; `Init.Info()` accepts `extension` and legacy `plugin`; errors use `*ext.Error{Code, Message}`; system placements ("System-level placements"): widgets are `Page`s with `placement: widget`, identified by `UIRequest.Widget()` / `Family()`; `Shortcuts` routes `shortcut.run` by contribution id (`ShortcutRequest` has `Values`, returns `wire.ShortcutResult{Text, View}`); `Schedules` routes `schedule.run` by job contribution id (`ScheduleRunner func(context.Context, *Hub, wire.ScheduleRunParams) (wire.ScheduleRunResult, error)`, #13402, see "Scheduled jobs (#13402)"); `(*Init).On(point, id) bool` reports whether a contribution is active in `initialize.active` (true when an older host sent no active map), used to skip a switched-off `notification_categories` id before sending |
 | `exttest` | Conformance checks in the extension's own `go test`: `exttest.Check(t, manifest, exttest.Serve(t, program))` (or `exttest.Program(t, path)` for a built program): handshake, error codes, snake_case, every `ui` contribution rendered in its slot (widgets once per `families` entry) with View checks (`schema/extension`, plus https, item/character counts and card limits), every shortcut called once through `shortcut.run` (empty values; may reject with text, not `unknown_method` / `no_contribution`), exit after stdin closes. `personad extension test` uses the hub's stricter checks (same as install/render validation) |
 
 ```go
@@ -5204,7 +5256,7 @@ func main() {
 
 `@persona/extension` (not published to npm; copied into extension repos), for Bun: `main({id, version, manifest, init, namespaces, ui, fetch})` maps one-to-one to Go's `ext.Main`
 (`connect(prog, write)` is the same without stdin, for tests); `Hub`'s `call` / `notify` / `badge` / `invalidate`, `env()`, `decodeState` / `encodeState`, `ExtError`;
-`shortcuts` (`shortcut.run`), `isWidget()`; `wire.ts` contains generated types. Calls arriving immediately after `initialize`, without awaiting its response, wait for it to finish.
+`shortcuts` (`shortcut.run`), `schedules` (`schedule.run` by job contribution id; the handler receives `wire.ScheduleRunParams & { hub }` and returns `ScheduleRunResult` or `{}`; #13402, see "Scheduled jobs (#13402)"), `isWidget()`; `wire.ts` contains generated types. Calls arriving immediately after `initialize`, without awaiting its response, wait for it to finish.
 
 **Packaging**: `bun build --compile --minify --target=bun-<linux|darwin>-<x64|arm64> src/main.ts --outfile bin/<id>-<platform>`; all four platforms can cross-compile on one Linux machine,
 60–80 MB per file (includes Bun). The package contains only this executable; neither hub nor computer needs Node / Bun.
