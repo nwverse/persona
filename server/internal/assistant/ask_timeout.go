@@ -101,10 +101,12 @@ func (s *Service) timeoutQuestionLocked(p *pending) bool {
 
 // questionTimeoutOwner says whether question ix is the owner's to answer, so it waits: one of the six decisions by its
 // ledger source, or a question in a turn the owner started with no open task supervising its session (as
-// ownerTurnQuestion, read again: announce's note of it is not kept over a restart). known is false when the turn could
-// not be read: it waits then too, and is looked at again later.
+// ownerTurnQuestion, read again: announce's note of it is not kept over a restart). An ordinary Agent's question the
+// owner gets straight because of assistant.agent_card_supervision (cardAgentCardsToOwner, ask_owner.go) is not theirs
+// to decide by what it asks: it goes on like any other. known is false when the turn could not be read: it waits then
+// too, and is looked at again later.
 func (s *Service) questionTimeoutOwner(ctx context.Context, ix proto.Interaction) (owner, known bool) {
-	if cardCategoryOf(s.inputCardSource(ix, false)) != cardCatNone {
+	if src := s.inputCardSource(ix, false); src != cardAgentCardsToOwner && cardCategoryOf(src) != cardCatNone {
 		return true, true
 	}
 	if s.openTaskSupervises(ctx, ix.MachineID, ix.SessionID) {

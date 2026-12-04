@@ -511,14 +511,17 @@ default, what to call something) the Agent can go on with its own judgment inste
   "timeout"` and a `reason` (history `ended_by` `timeout`), so it is never the user's answer, allow or decision; a closed
   channel card says nobody answered in time. An `ask_timed_out` work event records it (`GET /api/v1/agents/work/stats`
   `actions`). The Agent's transcript shows the answer, and its next reply states the assumption.
-- **Only Agents' ordinary questions**: Claude Code's `AskUserQuestion` and Codex's `request_user_input`, whose answer may
-  be any text, waited on by their hook or runtime. Never: tool approvals, plans, terminal dialogs (a Codex TUI's
+- **Only Agents' ordinary questions**: Claude Code's `AskUserQuestion` and Codex's `request_user_input`, whose answer
+  may be any text, waited on by their hook or runtime. Never: tool approvals, plans, terminal dialogs (a Codex TUI's
   included), forms, passwords and MCP elicitations, the assistant's own `ask_user` and the manager's own cards, other
   runtimes' questions, private cards, cards with a decision class (the six kinds, `card_layers.go`), questions a
-  supervisor escalated to the owner (`ask_escalate`) or the assistant left to the owner with context, ones the asker said
-  cannot be undone, and a question in a turn the owner started with no open task supervising its session
+  supervisor escalated to the owner (`ask_escalate`) or the assistant left to the owner with context, ones the asker
+  said cannot be undone, and a question in a turn the owner started with no open task supervising its session
   (`owner_turn_question`). A question whose turn cannot be read (a message typed in the terminal, a transcript not
-  read) is not known to be anyone else's: it waits, and is read again five minutes later.
+  read) is not known to be anyone else's: it waits, and is read again five minutes later. An ordinary question the
+  owner gets straight because of `assistant.agent_card_supervision` (`agent_cards_to_owner`,
+  `docs/assistant/unified-entry.md` "Agents' cards to the owner") is not one of their decisions by what it asks, and
+  goes on like the others.
 - **When**: the manager's card check (every 30 seconds) answers a question once `created_at` plus the setting has
   passed, or one minute before the card's own deadline when that comes first, so a hook card is answered before it goes
   back to the terminal; the message names the minutes it actually waited. Both times are kept with the card, and a

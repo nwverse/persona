@@ -45,8 +45,9 @@ func backgroundTurn(f *fakeHub) {
 func listedOnMac(ft *fleetTest, f *fakeHub, s *Service, ids ...string) {
 	var list []proto.Session
 	for _, id := range ids {
-		list = append(list, proto.Session{SessionID: id, MachineID: "mac", Title: id, Cwd: "/code/app", Status: proto.StatusBlocked,
-			UpdatedAt: time.Now().UTC()})
+		list = append(list, proto.Session{SessionID: id, MachineID: "mac", Title: id, Cwd: "/code/app", Status: proto.StatusWorking,
+			UpdatedAt: time.Now().UTC()}) // working: no terminal dialog is read for them
+
 	}
 	ft.d.setSessions("mac", list)
 	b, _ := json.Marshal(map[string]any{"sessions": list})
@@ -238,7 +239,12 @@ func TestQuestionTimeoutKeepsTheOwnersTurn(t *testing.T) {
 			q := timeoutQuestion("ix_turn", "s1", 31*time.Minute)
 			done := make(chan proto.Resolution, 1)
 			go func() { r, _ := ft.s.waitInteraction(context.Background(), q); done <- r }()
-			ft.waitPending(1)
+			waitFor(t, "the question is pending", func() bool { _, ok := ft.s.pendingIx(q.ID); return ok })
+			if tc.goOn {
+				// Under the default agent_card_supervision (main_only) this standalone Agent's question went straight to
+				// the owner: a route they chose, not one of their decisions, so it still goes on.
+				waitFor(t, "the card stamped as the owner's by scope", func() bool { return ft.s.inputCardSource(q, false) == cardAgentCardsToOwner })
+			}
 			ft.s.questionTimeoutTick(time.Now())
 			if tc.goOn {
 				if r := answerOf(t, done); r.AnsweredBy != proto.AnsweredByTimeout {
@@ -314,7 +320,7 @@ func TestQuestionTimeoutSurvivesAManagerRestart(t *testing.T) {
 	q.Resumable = true
 	ctx, nodeGone := context.WithCancel(context.Background())
 	go func() { _, _ = ft.s.waitInteraction(ctx, q) }()
-	ft.waitPending(1)
+	waitFor(t, "the question is pending", func() bool { _, ok := ft.s.pendingIx(q.ID); return ok })
 	ft.s.questionTimeoutTick(time.Now())
 	stillPending(t, ft.s, q.ID) // not due yet
 	nodeGone()
@@ -379,7 +385,7 @@ func TestGoldenQuestionTimedOutAnswer(t *testing.T) {
 			q.ExpiresAt = time.Now().Add(time.Hour)
 			done := make(chan proto.Resolution, 1)
 			go func() { r, _ := ft.s.waitInteraction(context.Background(), q); done <- r }()
-			ft.waitPending(1)
+			waitFor(t, "the question is pending", func() bool { _, ok := ft.s.pendingIx(q.ID); return ok })
 			ft.s.questionTimeoutTick(time.Now())
 			r := answerOf(t, done)
 			golden(t, "question_timed_out."+locale, r.Answers[timeoutAsk])
