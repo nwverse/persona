@@ -10,8 +10,10 @@ let current = initial;
 let defaultId: string | undefined;
 // Empty means a live answer for the default before its id was known; undefined means no answer yet.
 let configManager: string | undefined;
-let generation = 0;
+let defaultGeneration = 0;
+let settingsGeneration = 0;
 let storeRead: Promise<void> | undefined;
+let defaultFallback: "waiting-for-store" | "available" | undefined;
 let pending: Promise<void> | undefined;
 let watching = false;
 const listeners = new Set<() => void>();
@@ -32,9 +34,9 @@ function publish(info?: AssistantDictation) {
   listeners.forEach(callback => callback());
 }
 
-function clear() {
-  generation++;
+function clearCredential() {
   storeRead = pending = undefined;
+  defaultFallback = undefined;
   publish();
 }
 
@@ -43,14 +45,18 @@ function syncDefault() {
   if (next === defaultId) return;
   const moved = defaultId !== undefined;
   defaultId = next;
-  if (moved) clear();
-  else if (configManager && configManager !== next) publish();
+  if (moved) {
+    defaultGeneration++;
+    pending = undefined;
+    // The store still owns its in-flight read and may receive the new default's answer.
+    publish();
+  } else if (configManager && configManager !== next) publish();
 }
 
 function syncScope() {
   if (!watching && typeof window !== "undefined" && typeof window.addEventListener === "function") {
     watching = true;
-    subscribeCredentialOwner(clear);
+    subscribeCredentialOwner(clearCredential);
     onDefaultManager(syncDefault);
   }
   const owner = credentialOwner();
@@ -62,7 +68,7 @@ function syncScope() {
 export function applyAssistantDictationConfig(info: AssistantDictation): void {
   syncScope();
   if (!matchesDefault(info)) return;
-  generation++; // A confirmed settings change takes precedence over reads already on their way.
+  settingsGeneration++; // A confirmed settings change takes precedence over reads already on their way.
   publish(info);
 }
 
@@ -70,17 +76,25 @@ function matchesDefault(info: AssistantDictation): boolean {
   return !defaultId || !info.manager || info.manager === defaultId;
 }
 
-function acceptRead(owner: string) {
-  const previous = generation;
+function acceptRead(owner: string, source: "store" | "warmup") {
+  const readDefault = defaultGeneration;
+  const readSettings = settingsGeneration;
   return (info: AssistantDictation) => {
-    if (owner === syncScope() && previous === generation && matchesDefault(info)) publish(info);
+    if (owner !== syncScope() || readSettings !== settingsGeneration || !matchesDefault(info)) return;
+    if (readDefault === defaultGeneration || (source === "store" && info.manager === defaultManager())) publish(info);
   };
 }
 
 /** The store calls accept only for a live, ordered answer that still belongs to the default page. */
 export function trackDefaultAssistantRead<T>(read: (accept: (info: AssistantDictation) => void) => Promise<T>): Promise<T> {
-  const answer = read(acceptRead(syncScope()));
-  const done = answer.then(() => {}, () => {}).finally(() => { if (storeRead === done) storeRead = undefined; });
+  const answer = read(acceptRead(syncScope(), "store"));
+  const done = answer.then(() => {}, () => {}).finally(() => {
+    if (storeRead !== done) return;
+    storeRead = undefined;
+    const waiting = defaultFallback === "waiting-for-store";
+    defaultFallback = configManager === undefined ? "available" : undefined;
+    if (waiting && defaultFallback === "available") void warmDictationConfig();
+  });
   storeRead = done;
   return answer;
 }
@@ -94,9 +108,14 @@ export async function warmDictationConfig(): Promise<void> {
     if (owner === credentialOwner()) await warmDictationConfig();
     return;
   }
-  if (!chosenManager()) return; // The default page's store read may not have started yet.
   if (pending) return pending;
-  const accept = acceptRead(owner);
+  if (!chosenManager() && defaultFallback !== "available") {
+    // The default page's store read may start after the composer warms up.
+    defaultFallback = "waiting-for-store";
+    return;
+  }
+  defaultFallback = undefined;
+  const accept = acceptRead(owner, "warmup");
   // This promise already coalesces warm-ups, and a new default must get its own no-header request.
   const done = api<AssistantDictation>("/assistant", { skipManagerSelection: true, dedupe: false })
     .then(info => { if (configManager === undefined) accept(info); })
