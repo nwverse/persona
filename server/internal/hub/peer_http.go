@@ -221,6 +221,8 @@ func (h *Hub) servePeerHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !h.isCenter() {
+		compat.DelHeader(r.Header, hdrPeerLocal)
+		compat.DelHeader(r.Header, hdrPeerAuth)
 		h.forwardToCenter(w, r) // on the way to the center
 		return
 	}
@@ -239,7 +241,8 @@ func (h *Hub) servePeerHTTP(w http.ResponseWriter, r *http.Request) {
 		r.TLS = &tls.ConnectionState{HandshakeComplete: true} // it reached the member over TLS
 	}
 	r = r.WithContext(context.WithValue(r.Context(), forwardedKey{}, fs))
-	if localHub != "" && fs.src == sourceLAN && peerHubOf(r.Context()) != "" && r.Header.Get("Authorization") == "" {
+	peerHub := peerHubOf(r.Context())
+	if localHub != "" && fs.src == sourceLAN && peerHub != "" && localHub == peerHub && r.Header.Get("Authorization") == "" {
 		if rec := h.recordOf(localHub); rec != nil && rec.Center == h.hubID() {
 			r = r.WithContext(context.WithValue(r.Context(), forwardedLocalKey{}, true))
 		}

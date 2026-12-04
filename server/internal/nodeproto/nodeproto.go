@@ -59,6 +59,9 @@ const StopIfIdle = "session.stop_if_idle"
 // It is announced dynamically only while that registration is enabled, never as execution authority.
 const ExternalLauncherInventory = "external_launcher_inventory_v1"
 
+// RepoAdapters is announced only by nodes with a valid local repository adapter registration.
+const RepoAdapters = "repo_adapters_v1"
+
 // Version is the node protocol this code speaks. Raise it only for a change an older peer cannot follow (a method
 // whose params or results changed meaning); additions go in as capabilities instead.
 //
