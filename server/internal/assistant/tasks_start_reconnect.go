@@ -27,6 +27,14 @@ type taskStartAttempt struct {
 	Since         time.Time                 `json:"since"`
 }
 
+func (a *taskStartAttempt) expired(now time.Time) bool {
+	if a == nil {
+		return false
+	}
+	issued, err := a.Key.IssuedAt()
+	return err == nil && !now.Before(issued.Add(proto.StartIdempotencyKeep))
+}
+
 func (s *Service) supportsStartIdempotency(m Device) bool {
 	physical := s.physicalDevices()
 	if d, ok := physical.(nodeAnnouncer); ok && physical.Has(m.ID) {
@@ -317,9 +325,49 @@ func (s *Service) startAlreadyReceived(ctx context.Context, m Device, t PlanTask
 	if t.startAttempt == nil || !s.supportsStartIdempotency(m) {
 		return false
 	}
+	status, err := s.keyedStartStatus(ctx, m.ID, t.startAttempt.Key)
+	return err == nil && status.State == proto.StartStatusStarted && status.SessionID != ""
+}
+
+func (s *Service) keyedStartStatus(ctx context.Context, machine string, key proto.StartIdempotencyKey) (proto.StartStatus, error) {
 	read, cancel := context.WithTimeout(ctx, agentStartListTimeout)
 	defer cancel()
 	var status proto.StartStatus
-	return s.call(read, m.ID, proto.MethodStartStatus, proto.StartStatusParams{IdempotencyKey: t.startAttempt.Key}, &status) == nil &&
-		status.State == proto.StartStatusStarted && status.SessionID != ""
+	err := s.call(read, machine, proto.MethodStartStatus, proto.StartStatusParams{IdempotencyKey: key}, &status)
+	return status, err
+}
+
+// Only explicit Retry of an expired attempt can replace its key. Recover a
+// live session by exact identity, and require positive evidence before retry.
+func (s *Service) expiredStartSession(ctx context.Context, t PlanTask, m Device) (proto.Session, error) {
+	unknown := retryRefused{i18n.Err("assistant-tasks.start_outcome_unknown")}
+	if t.startAttempt.Machine != m.ID || !s.supportsStartIdempotency(m) || !s.currentConnectionListed(m.ID) {
+		return proto.Session{}, unknown
+	}
+	status, err := s.keyedStartStatus(ctx, m.ID, t.startAttempt.Key)
+	if err != nil {
+		return proto.Session{}, unknown
+	}
+	if status.State == proto.StartStatusUnknown && status.SessionID == "" {
+		// A keyed status distinguishes absence from a pruned or unconfirmed receipt.
+		return proto.Session{}, nil
+	}
+	if status.State != proto.StartStatusStarted || status.SessionID == "" {
+		return proto.Session{}, unknown
+	}
+	a := TodoAgent{MachineID: m.ID, SessionID: status.SessionID.String()}
+	row, stopped, listed, err := s.todoAgentStopPresenceRow(ctx, a)
+	if err != nil || !s.currentConnectionListed(m.ID) {
+		return proto.Session{}, unknown
+	}
+	if listed {
+		if !stopped {
+			return row, nil
+		}
+		return proto.Session{}, nil
+	}
+	if s.todoAgentConfirmedMissing(ctx, a) {
+		return proto.Session{}, nil
+	}
+	return proto.Session{}, unknown
 }

@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -113,5 +115,42 @@ func TestStartIdempotencyUnconfirmedReservationAndExpiry(t *testing.T) {
 		if finish != nil || !errors.As(err, &coded) || coded.Code != tc.code {
 			t.Errorf("key %q: finish=%v err=%v, want %q", tc.key, finish != nil, err, tc.code)
 		}
+	}
+}
+
+func TestStartIdempotencyPruningPreservesUncertaintyAndSessionIdentity(t *testing.T) {
+	n := &Node{dir: t.TempDir(), state: newState()}
+	now := time.Now()
+	old := proto.NewStartIdempotencyKey(now.Add(-proto.StartIdempotencyKeep - 2*time.Hour))
+	unseen := proto.NewStartIdempotencyKey(now.Add(-proto.StartIdempotencyKeep - time.Hour))
+	dir := filepath.Join(n.dir, startRequestsDir)
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldPath := filepath.Join(dir, string(old))
+	if err := os.WriteFile(oldPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := n.beginStartRequest(t.Context(), proto.NewStartIdempotencyKey(now)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(oldPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expired reservation still exists: %v", err)
+	}
+	restarted := &Node{dir: n.dir, state: newState()}
+	_, err := nodeCall(t, restarted, proto.MethodStartStatus, proto.StartStatusParams{IdempotencyKey: old})
+	var coded *rpc.Error
+	if !errors.As(err, &coded) || coded.Code != proto.CodeStartOutcomeUnknown {
+		t.Fatalf("pruned reservation no longer proves absence: %v", err)
+	}
+	raw, err := nodeCall(t, restarted, proto.MethodStartStatus, proto.StartStatusParams{IdempotencyKey: unseen})
+	var status proto.StartStatus
+	if err != nil || json.Unmarshal(raw, &status) != nil || status.State != proto.StartStatusUnknown {
+		t.Fatalf("unseen key should still be distinguishable from the pruned key: %s, %v", raw, err)
+	}
+	restarted.state.put("original-session", sessionState{StartOpID: string(old)})
+	raw, err = nodeCall(t, restarted, proto.MethodStartStatus, proto.StartStatusParams{IdempotencyKey: old})
+	if err != nil || json.Unmarshal(raw, &status) != nil || status.State != proto.StartStatusStarted || status.SessionID != "original-session" {
+		t.Fatalf("persisted session no longer identifies the pruned operation: %s, %v", raw, err)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +19,7 @@ import (
 
 const (
 	startRequestsDir     = "start-requests"
+	startPrunedPrefix    = ".pruned-through-"
 	maxStartRequests     = 4096
 	maxStartReceiptBytes = 128 << 10
 )
@@ -103,11 +105,12 @@ func expiredStartKey() error {
 	return &rpc.Error{Code: proto.CodeStartIdempotencyExpired, Message: "The Agent start request is outside its retry window."}
 }
 
-func (n *Node) startRequestStatus(key proto.StartIdempotencyKey) (proto.StartStatus, error) {
+func (n *Node) startRequestStatus(ctx context.Context, key proto.StartIdempotencyKey) (proto.StartStatus, error) {
 	if n.dir == "" {
 		return proto.StartStatus{}, errors.New("the node has no data directory for Agent start receipts")
 	}
-	if _, err := key.IssuedAt(); err != nil {
+	issued, err := key.IssuedAt()
+	if err != nil {
 		return proto.StartStatus{}, &rpc.Error{Code: "invalid_params", Message: err.Error()}
 	}
 	n.startRequests.mu.Lock()
@@ -116,22 +119,55 @@ func (n *Node) startRequestStatus(key proto.StartIdempotencyKey) (proto.StartSta
 	if running {
 		return proto.StartStatus{State: proto.StartStatusPending}, nil
 	}
-	r, err := readStartReceipt(filepath.Join(n.dir, startRequestsDir, string(key)))
-	if errors.Is(err, os.ErrNotExist) {
-		return proto.StartStatus{State: proto.StartStatusUnknown}, nil
+	dir := filepath.Join(n.dir, startRequestsDir)
+	r, err := readStartReceipt(filepath.Join(dir, string(key)))
+	if err == nil {
+		if r.Error == nil {
+			var res struct {
+				Session struct {
+					SessionID wireids.SessionID `json:"session_id"`
+				} `json:"session"`
+			}
+			if json.Unmarshal(r.Result, &res) == nil && res.Session.SessionID != "" {
+				return proto.StartStatus{State: proto.StartStatusStarted, SessionID: res.Session.SessionID}, nil
+			}
+			err = unknownStartOutcome()
+		}
+	}
+	// Planned starts also record the key as their session's op_id. That
+	// exact identity can outlive the receipt, or survive a lost reply.
+	if loadErr := n.state.loaded(ctx); loadErr != nil {
+		return proto.StartStatus{}, loadErr
+	}
+	if sid, _, ok := n.state.byStartOp(string(key)); ok {
+		return proto.StartStatus{State: proto.StartStatusStarted, SessionID: wireids.SessionID(sid)}, nil
 	}
 	if err != nil {
-		return proto.StartStatus{}, err
-	}
-	var res struct {
-		Session struct {
-			SessionID wireids.SessionID `json:"session_id"`
-		} `json:"session"`
-	}
-	if json.Unmarshal(r.Result, &res) == nil && res.Session.SessionID != "" {
-		return proto.StartStatus{State: proto.StartStatusStarted, SessionID: res.Session.SessionID}, nil
+		if !errors.Is(err, os.ErrNotExist) {
+			return proto.StartStatus{}, err
+		}
+		// The node only serves Unknown as evidence of absence when the
+		// key couldn't have lost its reservation to receipt pruning.
+		entries, listErr := os.ReadDir(dir)
+		if listErr != nil && !errors.Is(listErr, os.ErrNotExist) {
+			return proto.StartStatus{}, listErr
+		}
+		for _, entry := range entries {
+			if stamp, ok := startPrunedThrough(entry.Name()); ok && stamp >= issued.Unix() {
+				return proto.StartStatus{}, unknownStartOutcome()
+			}
+		}
 	}
 	return proto.StartStatus{State: proto.StartStatusUnknown}, nil
+}
+
+func startPrunedThrough(name string) (int64, bool) {
+	value, ok := strings.CutPrefix(name, startPrunedPrefix)
+	if !ok {
+		return 0, false
+	}
+	stamp, err := strconv.ParseInt(value, 16, 64)
+	return stamp, err == nil && stamp > 0
 }
 
 func readStartReceipt(path string) (*startRequestReceipt, error) {
@@ -161,22 +197,9 @@ func (n *Node) reserveStartRequest(dir, path string, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	kept := 0
-	for _, entry := range entries {
-		name := entry.Name()
-		key := proto.StartIdempotencyKey(name)
-		if strings.HasPrefix(name, ".receipt-") {
-			// An atomic replacement may have left its temp file on crash.
-			key = proto.StartIdempotencyKey(strings.TrimPrefix(name, ".receipt-"))
-			if base, _, ok := strings.Cut(string(key), "."); ok {
-				key = proto.StartIdempotencyKey(base)
-			}
-		}
-		if issued, err := key.IssuedAt(); err == nil && now.Sub(issued) >= proto.StartIdempotencyKeep &&
-			n.startRequests.running[key] == nil && os.Remove(filepath.Join(dir, name)) == nil {
-			continue
-		}
-		kept++
+	kept, err := n.pruneStartRequests(dir, entries, now)
+	if err != nil {
+		return err
 	}
 	if kept >= maxStartRequests {
 		return &rpc.Error{Code: "start_idempotency_full", Message: "The computer has too many recent Agent start requests."}
@@ -192,6 +215,63 @@ func (n *Node) reserveStartRequest(dir, path string, now time.Time) error {
 		return err
 	}
 	return workspaceSyncDir(dir)
+}
+
+func (n *Node) pruneStartRequests(dir string, entries []os.DirEntry, now time.Time) (int, error) {
+	var boundary, newestExpired int64
+	var expired, markers []string
+	kept := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if stamp, ok := startPrunedThrough(name); ok {
+			boundary = max(boundary, stamp)
+			markers = append(markers, name)
+			continue
+		}
+		key := proto.StartIdempotencyKey(name)
+		if strings.HasPrefix(name, ".receipt-") {
+			// An atomic replacement may have left its temp file on crash.
+			key = proto.StartIdempotencyKey(strings.TrimPrefix(name, ".receipt-"))
+			if base, _, ok := strings.Cut(string(key), "."); ok {
+				key = proto.StartIdempotencyKey(base)
+			}
+		}
+		if issued, err := key.IssuedAt(); err == nil && now.Sub(issued) >= proto.StartIdempotencyKeep && n.startRequests.running[key] == nil {
+			newestExpired = max(newestExpired, issued.Unix())
+			expired = append(expired, name)
+		} else {
+			kept++
+		}
+	}
+	if newestExpired > boundary {
+		// Persist the pruning boundary before unlinking receipts. Separate
+		// stamp files also keep it monotonic if two node processes overlap.
+		path := filepath.Join(dir, startPrunedPrefix+strconv.FormatInt(newestExpired, 16))
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			err = errors.Join(f.Sync(), f.Close())
+		}
+		if err != nil && !errors.Is(err, os.ErrExist) {
+			return 0, err
+		}
+		boundary = newestExpired
+	}
+	if len(expired) != 0 {
+		if err := workspaceSyncDir(dir); err != nil {
+			return 0, err
+		}
+	}
+	for _, name := range expired {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			kept++
+		}
+	}
+	for _, name := range markers {
+		if stamp, _ := startPrunedThrough(name); stamp < boundary {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
+	return kept, nil
 }
 
 func (n *Node) finishStartRequest(path string, result any, startErr *error) error {

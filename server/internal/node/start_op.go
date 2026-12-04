@@ -176,7 +176,7 @@ func (n *Node) startStatus(ctx context.Context, raw json.RawMessage) (any, error
 		}
 	}
 	if p.IdempotencyKey != "" {
-		return n.startRequestStatus(p.IdempotencyKey)
+		return n.startRequestStatus(ctx, p.IdempotencyKey)
 	}
 	opID := strings.TrimSpace(p.OpID.String())
 	if opID == "" {
@@ -184,7 +184,7 @@ func (n *Node) startStatus(ctx context.Context, raw json.RawMessage) (any, error
 	}
 	key := proto.StartIdempotencyKey(opID)
 	if issued, err := key.IssuedAt(); err == nil {
-		status, err := n.startRequestStatus(key)
+		status, err := n.startRequestStatus(ctx, key)
 		if err != nil || status.State == proto.StartStatusUnknown && time.Since(issued) >= proto.StartIdempotencyKeep {
 			return proto.StartStatus{State: proto.StartStatusPending}, nil
 		}

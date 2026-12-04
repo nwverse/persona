@@ -2190,7 +2190,10 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 		return nil, false, machineOffline(m.Name)
 	}
 	launcher, model, from := t.Launcher, t.Model, s.ranLauncher(ctx, t)
-	inPane := keptTabOf(t, time.Now())
+	now := time.Now()
+	inPane := keptTabOf(t, now)
+	previousAttempt := t.startAttempt
+	expired := with.answer == "" && previousAttempt.expired(now)
 	if err := s.retryOn(ctx, &t, m, with); err != nil {
 		return nil, false, err
 	}
@@ -2203,11 +2206,14 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 		if typed, err = s.answerKeptTab(ctx, m, t, inPane, with.answer); err != nil {
 			return nil, false, err
 		}
-	} else if t.startAttempt == nil {
+	} else if t.startAttempt == nil || expired {
 		if view, reconciled, rerr := s.reconcileBeforeManualRetry(ctx, p.ID, i, cur, t, m, with); rerr != nil {
 			return nil, false, rerr
 		} else if reconciled {
 			return view, false, nil
+		}
+		if t.startAttempt != nil {
+			t.StartOpID, t.startAttempt = "", nil
 		}
 	} else if moved || t.Model != model || with.launcher != "" {
 		return nil, false, retryRefused{i18n.Err("assistant-tasks.start_outcome_unknown")}
@@ -2236,12 +2242,27 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 	}
 	// Task i is kept as this retry starts it (t), its error cleared. The plan is read again under its lock, so what its
 	// other tasks recorded since p was read stays.
-	if err := s.patchPlanTask(ctx, p.ID, i, func(pt *PlanTask) {
+	applied := false
+	err = s.patchPlanTask(ctx, p.ID, i, func(pt *PlanTask) {
+		if expired && (pt.TodoID != todoID || pt.startAttempt == nil || pt.startAttempt.Key != previousAttempt.Key) {
+			return
+		}
 		*pt = t
 		pt.WorkspaceError = nil
 		pt.Error, pt.ErrorCode, pt.ErrorArgs, pt.RetryWith = "", "", nil, nil
-	}); err != nil {
+		applied = true
+	})
+	if expired && err == nil && !applied {
+		err = errTaskNotRetryable
+	}
+	if err != nil {
 		s.logf("plan %s: %v", p.ID, err)
+		if expired {
+			if ferr := s.failTodo(ctx, todoID, err.Error(), run); ferr != nil {
+				s.logf("task %s: retry rollback failed: %v", todoID, ferr)
+			}
+			return nil, false, err
+		}
 	}
 	if moved && with.by != "" { // the step the task's history shows: who moved it to which launcher
 		s.remedyStep(ctx, p.Conversation, todoID, startRemedyBody{Action: "retry", By: with.by, LauncherFrom: from, LauncherTo: t.Launcher})
@@ -2265,14 +2286,14 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 // duplicate concurrent Agent in the same worktree (#21106).
 func (s *Service) reconcileBeforeManualRetry(ctx context.Context, planID string, index int, cur Todo, t PlanTask, m Device, with retryWith) (json.RawMessage, bool, error) {
 	opID := cmp.Or(t.StartOpID, t.HandoffID)
-	unresolved := opID != "" && t.Placement != nil && t.Placement.isPending()
+	unresolved := t.startAttempt == nil && opID != "" && t.Placement != nil && t.Placement.isPending()
 	unresolvedRefusal := func() (json.RawMessage, bool, error) {
 		if !unresolved {
 			return nil, false, nil
 		}
 		return nil, false, retryRefused{fmt.Errorf("could not confirm whether the previous start on %s is still pending or created a session; retry after its status becomes available instead of starting a duplicate", m.Name)}
 	}
-	attachExisting := func(sid, agent string) (json.RawMessage, bool, error) {
+	attachExisting := func(row proto.Session) (json.RawMessage, bool, error) {
 		reopened, run, ok, err := s.reopenFailedTodo(ctx, cur.ID, *cur.DoneAt)
 		if err != nil {
 			return nil, false, err
@@ -2282,17 +2303,19 @@ func (s *Service) reconcileBeforeManualRetry(ctx context.Context, planID string,
 			return view, true, err
 		}
 		t.run = run
-		t.startedAgent = agent
-		if err := s.patchPlanTask(ctx, planID, index, func(pt *PlanTask) {
-			if pt.TodoID == cur.ID {
-				pt.StartOpID = ""
-				pt.WorkspaceError = nil
-				pt.Error, pt.ErrorCode, pt.ErrorArgs, pt.RetryWith = "", "", nil, nil
+		t.startedAgent = row.Agent
+		sid := row.SessionID
+		if t.startAttempt == nil {
+			err = s.linkPlanAgent(ctx, t, m.ID, sid, false)
+		} else {
+			source, via := t.linkSource()
+			err = s.linkTodoAgentMembership(ctx, t.TodoID, m.ID, sid, t.Title, t.Cwd, row.Agent, "", source, via,
+				todoAgentLinkMode{recovered: &row}, t.run)
+			if err == nil {
+				s.estimateAdmitted(ctx, t, m.ID, sid)
 			}
-		}); err != nil {
-			s.logf("plan %s: clear error on manual retry adoption: %v", planID, err)
 		}
-		if err := s.linkPlanAgent(ctx, t, m.ID, sid, false); err != nil {
+		if err != nil {
 			if ferr := s.failTodo(ctx, cur.ID, err.Error(), run); ferr != nil {
 				s.logf("task %s: rollback manual retry adoption fail: %v", cur.ID, ferr)
 			}
@@ -2301,7 +2324,13 @@ func (s *Service) reconcileBeforeManualRetry(ctx context.Context, planID string,
 		// Adoption confirms the same logical start; do not leave its original placement pending/failed.
 		var confirmed *placement
 		if err := s.patchPlanTask(ctx, planID, index, func(pt *PlanTask) {
-			if pt.TodoID != cur.ID || pt.Placement == nil || pt.Placement.Status == placementStatusChosen {
+			if pt.TodoID != cur.ID {
+				return
+			}
+			pt.StartOpID, pt.startAttempt = "", nil
+			pt.WorkspaceError = nil
+			pt.Error, pt.ErrorCode, pt.ErrorArgs, pt.RetryWith = "", "", nil, nil
+			if pt.Placement == nil || pt.Placement.Status == placementStatusChosen {
 				return
 			}
 			cp := *pt.Placement
@@ -2320,7 +2349,18 @@ func (s *Service) reconcileBeforeManualRetry(ctx context.Context, planID string,
 		return view, true, err
 	}
 
-	if opID != "" {
+	if t.startAttempt != nil {
+		row, err := s.expiredStartSession(ctx, t, m)
+		if err != nil {
+			return nil, false, err
+		}
+		if row.SessionID != "" {
+			if with.launcher != "" {
+				return nil, false, retryRefused{i18n.Err("assistant-tasks.start_outcome_unknown")}
+			}
+			return attachExisting(row)
+		}
+	} else if opID != "" {
 		if st, ok := s.queryStartOpStatus(ctx, m.ID, opID); ok {
 			switch st.State {
 			case proto.StartStatusPending:
@@ -2332,7 +2372,8 @@ func (s *Service) reconcileBeforeManualRetry(ctx context.Context, planID string,
 							return nil, false, retryRefused{fmt.Errorf("a previous start already created session %s on %s; inspect or stop it before starting on %s", sid, m.Name, with.launcher)}
 						}
 						sess, _ := s.session(ctx, m.ID, sid)
-						return attachExisting(sid, sess.Agent)
+						sess.SessionID = sid
+						return attachExisting(sess)
 					}
 				}
 			}
@@ -2351,28 +2392,37 @@ func (s *Service) reconcileBeforeManualRetry(ctx context.Context, planID string,
 	dedicated := t.hasDedicatedTaskWorkspace() && strings.TrimSpace(t.Cwd) != ""
 	list, err := s.sessions(ctx, m.ID)
 	if err != nil {
-		if dedicated {
+		if dedicated || t.startAttempt != nil {
 			return nil, false, retryRefused{agentListUnavailableErr(m.Name, cur.ID, err)}
 		}
 		return unresolvedRefusal()
 	}
-	if !s.currentConnectionListed(m.ID) && (unresolved || dedicated) {
+	if !s.currentConnectionListed(m.ID) && (unresolved || dedicated || t.startAttempt != nil) {
 		return nil, false, retryRefused{agentStateUnknownErr(m.Name, cur.ID)}
 	}
 	linked, ok := s.openTodoSessionIDs(ctx, m.ID)
 	if !ok {
+		if t.startAttempt != nil {
+			return nil, false, retryRefused{i18n.Err("assistant-tasks.start_outcome_unknown")}
+		}
 		return unresolvedRefusal()
 	}
 	// Exact creation_id reconciliation applies to both dedicated and shared workspaces
 	// so a late session created for this to-do in a shared checkout is never duplicated.
 	for _, c := range list {
-		if !liveWorkspaceSession(c) || sessionLinkedToOpenTodo(linked, c) || c.CreationID() != cur.ID {
+		if !liveWorkspaceSession(c) || c.CreationID() != cur.ID {
+			continue
+		}
+		if sessionLinkedToOpenTodo(linked, c) {
+			if t.startAttempt != nil {
+				return nil, false, retryRefused{i18n.Err("assistant-tasks.start_outcome_unknown")}
+			}
 			continue
 		}
 		if with.launcher != "" {
 			return nil, false, retryRefused{fmt.Errorf("a previous start already created session %s on %s; inspect or stop it before starting on %s", c.SessionID, m.Name, with.launcher)}
 		}
-		return attachExisting(c.SessionID, c.Agent)
+		return attachExisting(c)
 	}
 	if unresolved {
 		return unresolvedRefusal()
@@ -2395,7 +2445,7 @@ func (s *Service) reconcileBeforeManualRetry(ctx context.Context, planID string,
 		return nil, false, nil
 	}
 	if len(live) == 1 && with.launcher == "" {
-		return attachExisting(live[0].SessionID, live[0].Agent)
+		return attachExisting(live[0])
 	}
 	ids := make([]string, 0, len(live))
 	for _, c := range live {

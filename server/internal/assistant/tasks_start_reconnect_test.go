@@ -168,3 +168,104 @@ func TestPlannedStartReconnectLeavesPermanentFailureAlone(t *testing.T) {
 		t.Fatalf("Retry after a confirmed refusal did not start with a fresh key")
 	}
 }
+
+func TestPlannedStartRetryAfterKeyExpiry(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		state      proto.StartStatusState
+		visible    bool
+		gone       bool
+		statusErr  error
+		wantStart  bool
+		wantAttach bool
+	}{
+		{name: "never dispatched", state: proto.StartStatusUnknown, wantStart: true},
+		{name: "previous Agent is gone", state: proto.StartStatusStarted, gone: true, wantStart: true},
+		{name: "previous Agent is still live", state: proto.StartStatusStarted, visible: true, wantAttach: true},
+		{name: "previous Agent is unlisted", state: proto.StartStatusStarted},
+		{name: "previous start is pending", state: proto.StartStatusPending},
+		{name: "previous receipt was pruned", statusErr: &rpc.Error{Code: proto.CodeStartOutcomeUnknown}},
+		{name: "computer could not answer", statusErr: rpc.ErrDropped},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			s, h := newTaskService(t)
+			reconnectDevice(s, h, false)
+			p := reconnectPlan(t, s)
+			task := p.Tasks[0]
+			since := time.Now().Add(-proto.StartIdempotencyKeep - time.Hour)
+			oldKey := proto.NewStartIdempotencyKey(since)
+			if err := s.patchPlanTask(ctx, p.ID, 0, func(pt *PlanTask) {
+				pt.startAttempt = &taskStartAttempt{Key: oldKey, Machine: "box", Since: since}
+				pt.StartOpID = string(oldKey)
+				pt.Queue = &TaskQueue{Key: reconnectStartQueue, ReconnectMachine: "box", QueuedAt: since, NextAt: since.Add(proto.StartIdempotencyKeep)}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			s.sweepAdmissionQueue(ctx)
+			if todo := todoNow(s, task.TodoID); !todo.failedStart() {
+				t.Fatalf("the wait didn't expire: %+v", todo)
+			}
+			reconnectDevice(s, h, true)
+			s.NodeConnected(ctx, "box")
+			queueSettle(t, s)
+			if got := len(taskStartMachines(h)); got != 0 {
+				t.Fatalf("an expired wait started %d Agents automatically", got)
+			}
+
+			h.mu.Lock()
+			h.nodes = map[string]nodeAnswer{proto.MethodStartStatus: func(_ string, raw json.RawMessage) (any, error) {
+				var params proto.StartStatusParams
+				if err := json.Unmarshal(raw, &params); err != nil {
+					return nil, err
+				}
+				if params.IdempotencyKey != oldKey {
+					return proto.StartStatus{State: proto.StartStatusUnknown}, nil
+				}
+				status := proto.StartStatus{State: tc.state}
+				if tc.state == proto.StartStatusStarted {
+					status.SessionID = "previous-agent"
+				}
+				return status, tc.statusErr
+			}}
+			if tc.visible {
+				h.sessions["box"] = []proto.Session{{SessionID: "previous-agent", Cwd: task.Cwd, Agent: "claude", Status: proto.StatusIdle}}
+			}
+			if tc.gone {
+				h.nodes["session.info"] = func(string, json.RawMessage) (any, error) {
+					return nil, &rpc.Error{Code: codeSessionNotFound, Data: json.RawMessage(`{"confirmed_missing":true}`)}
+				}
+			}
+			h.mu.Unlock()
+
+			if _, err := s.retryTask(ctx, task.TodoID); (err == nil) != (tc.wantStart || tc.wantAttach) {
+				t.Fatalf("retry error = %v, want success = %t", err, tc.wantStart || tc.wantAttach)
+			}
+			queueSettle(t, s)
+			todo := todoNow(s, task.TodoID)
+			if tc.wantAttach {
+				if len(todo.Agents) != 1 || todo.Agents[0].SessionID != "previous-agent" || todo.DoneAt != nil {
+					t.Fatalf("retry did not adopt the previous Agent: %+v", todo)
+				}
+			} else if !tc.wantStart && !todo.failedStart() {
+				t.Fatalf("an unconfirmed Agent's task changed: %+v", todo)
+			}
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			if tc.wantStart {
+				if len(h.starts) != 1 {
+					t.Fatalf("starts = %d, want one", len(h.starts))
+				}
+				raw, err := json.Marshal(h.starts[0])
+				if err != nil {
+					t.Fatal(err)
+				}
+				if key := proto.KeyOfStart(raw); key == "" || key == oldKey || todo.DoneAt != nil || len(todo.Agents) != 1 {
+					t.Fatalf("retry did not launch one Agent with a fresh key: key=%q todo=%+v", key, todo)
+				}
+			} else if len(h.starts) != 0 {
+				t.Fatalf("retry dispatched %d unexpected starts", len(h.starts))
+			}
+		})
+	}
+}
