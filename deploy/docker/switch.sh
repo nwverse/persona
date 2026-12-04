@@ -212,7 +212,9 @@ echo "switch: activating standby slot '$IDLE'..."
 if ! compose exec -T edge personad hub switch --to "$IDLE" --hub-only; then
   echo "switch: activation of '$IDLE' failed; rolling back to hub-${ACTIVE}" >&2
   compose_slot "$IDLE" stop -t 5 "hub-${IDLE}" >/dev/null 2>&1 || true
-  compose_slot "$ACTIVE" up -d --no-deps "hub-${ACTIVE}" || true
+  # Step 3 only stopped hub-${ACTIVE} without removing it; `start` brings back that exact container
+  # and image instead of recreating it from `.env` when it was previously launched with `--image`.
+  compose_slot "$ACTIVE" start "hub-${ACTIVE}" || true
   rollback_deadline=$(( $(date +%s) + STANDBY_TIMEOUT ))
   while [ "$(date +%s)" -le "$rollback_deadline" ]; do
     if [ "$(parse_active_slot "$(edge_status 2>/dev/null || true)")" = "$ACTIVE" ]; then

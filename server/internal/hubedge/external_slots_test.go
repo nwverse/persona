@@ -18,12 +18,13 @@ import (
 
 type testExternalEdge struct {
 	addr    string
+	runDir  string
 	control string
 	cancel  context.CancelFunc
 	done    chan error
 }
 
-func startExternalEdge(t *testing.T) *testExternalEdge {
+func startExternalEdge(t *testing.T, tweak ...func(*Options)) *testExternalEdge {
 	t.Helper()
 	dir, err := os.MkdirTemp("", "hex") // short path for Unix socket limit on macOS
 	if err != nil {
@@ -37,19 +38,23 @@ func startExternalEdge(t *testing.T) *testExternalEdge {
 	control := filepath.Join(dir, "hub-edge.sock")
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
+	opts := Options{
+		Listeners:     []net.Listener{ln},
+		RunDir:        dir,
+		Control:       control,
+		Version:       "edge-ext-test",
+		ExternalSlots: true,
+		Logf:          t.Logf,
+		HoldMax:       10 * time.Second,
+		StandbyWait:   5 * time.Second,
+		ReleaseWait:   5 * time.Second,
+		ActivateWait:  5 * time.Second,
+	}
+	for _, fn := range tweak {
+		fn(&opts)
+	}
 	go func() {
-		done <- Run(ctx, Options{
-			Listeners:     []net.Listener{ln},
-			RunDir:        dir,
-			Control:       control,
-			Version:       "edge-ext-test",
-			ExternalSlots: true,
-			Logf:          t.Logf,
-			HoldMax:       10 * time.Second,
-			StandbyWait:   5 * time.Second,
-			ReleaseWait:   5 * time.Second,
-			ActivateWait:  5 * time.Second,
-		})
+		done <- Run(ctx, opts)
 	}()
 	tick := time.NewTicker(15 * time.Millisecond)
 	defer tick.Stop()
@@ -65,7 +70,7 @@ func startExternalEdge(t *testing.T) *testExternalEdge {
 			t.Fatal("external edge control socket did not come up")
 		}
 	}
-	te := &testExternalEdge{addr: ln.Addr().String(), control: control, cancel: cancel, done: done}
+	te := &testExternalEdge{addr: ln.Addr().String(), runDir: dir, control: control, cancel: cancel, done: done}
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -266,4 +271,152 @@ func TestExternalSlotsStandbyFailureLeavesActiveServingAndUnholdWorks(t *testing
 	if _, err := Register(ctx, te.control, "blue", true, "v1-dup", 1); err == nil || !strings.Contains(err.Error(), "already registered") {
 		t.Fatalf("duplicate slot registration error = %v, want already registered", err)
 	}
+}
+
+func TestExternalSlotsActivationFailureCleansUpStandby(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		failReason string
+	}{
+		{name: "timeout"},
+		{name: "failed_message", failReason: "listen init failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			te := startExternalEdge(t, func(o *Options) {
+				o.ActivateWait = 250 * time.Millisecond
+			})
+			_, stopBlue := startMockExternalSlot(t, te.control, te.addr, "blue", "v1", 1, false, "")
+			waitStatus(t, te.control, func(st Msg) bool { return st.Slot == "blue" && !st.Held }, "blue active")
+
+			// Register green as standby; once activated, it listens on its slot socket but either hangs
+			// without sending Ready (timeout) or reports Failed while keeping its control connection open.
+			ctx, cancel := context.WithCancel(context.Background())
+			greenSlot, err := Register(ctx, te.control, "green", true, "v2-stuck", 2)
+			if err != nil {
+				cancel()
+				t.Fatalf("Register(green): %v", err)
+			}
+			greenSlot.Hello("v2-stuck", 2)
+
+			_, port, err := net.SplitHostPort(te.addr)
+			if err != nil {
+				cancel()
+				t.Fatalf("SplitHostPort(%q): %v", te.addr, err)
+			}
+			greenSock := filepath.Join(te.runDir, "slot-green-"+port+".sock")
+
+			sockCreated := make(chan struct{})
+			lnCh := make(chan net.Listener, 1)
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer greenSlot.Close()
+				if err := greenSlot.StandbyReady(ctx); err != nil {
+					return
+				}
+				ln, lerr := greenSlot.Listen(te.addr)
+				if lerr != nil {
+					greenSlot.Failed(lerr.Error())
+					return
+				}
+				lnCh <- ln
+				close(sockCreated)
+				if tc.failReason != "" {
+					greenSlot.Failed(tc.failReason)
+				}
+				// Deliberately skip Ready and keep the control connection open; the edge must kill green.
+				select {
+				case <-greenSlot.Released():
+				case <-ctx.Done():
+				}
+			}()
+			t.Cleanup(func() {
+				cancel()
+				wg.Wait()
+				select {
+				case ln := <-lnCh:
+					_ = ln.Close()
+				default:
+				}
+			})
+
+			waitStatus(t, te.control, func(st Msg) bool {
+				return st.StandbySlots["green"] == "standby"
+			}, "green standby ready")
+
+			if _, err := Hold(te.control); err != nil {
+				t.Fatalf("Hold: %v", err)
+			}
+			stopBlue()
+			waitStatus(t, te.control, func(st Msg) bool { return st.Slot == "" && st.Held }, "blue stopped under hold")
+
+			if _, err := SwitchSlot(te.control, "green", 5*time.Second, nil); err == nil {
+				t.Fatal("SwitchSlot(green) succeeded, want activation failure")
+			}
+			select {
+			case <-sockCreated:
+			case <-time.After(2 * time.Second):
+				t.Fatal("green never created its slot socket during activation")
+			}
+			select {
+			case <-greenSlot.Released():
+			case <-time.After(2 * time.Second):
+				t.Fatal("failed standby control connection was not closed by edge")
+			}
+			if _, err := os.Lstat(greenSock); !os.IsNotExist(err) {
+				t.Fatalf("failed standby socket %s still exists (err=%v)", greenSock, err)
+			}
+			if st, err := Status(te.control); err != nil {
+				t.Fatalf("Status after failed activation: %v", err)
+			} else if _, stillListed := st.StandbySlots["green"]; stillListed {
+				t.Fatalf("failed standby green still listed in Status: %+v", st.StandbySlots)
+			}
+			// Rollback: starting blue again restores traffic on the held edge without restarting edge.
+			startMockExternalSlot(t, te.control, te.addr, "blue", "v1", 1, false, "")
+			if got := httpGetBody(t, te.addr); got != "blue:v1" {
+				t.Fatalf("rollback GET /whoami = %q, want blue:v1", got)
+			}
+		})
+	}
+}
+
+func TestExternalSlotsConcurrentStatusAndHelloRaceFree(t *testing.T) {
+	te := startExternalEdge(t)
+	stopPoll := make(chan struct{})
+	var pollWG sync.WaitGroup
+	pollWG.Add(1)
+	go func() {
+		defer pollWG.Done()
+		for {
+			select {
+			case <-stopPoll:
+				return
+			default:
+				_, _ = Status(te.control)
+			}
+		}
+	}()
+	defer func() {
+		close(stopPoll)
+		pollWG.Wait()
+	}()
+
+	_, stopBlue := startMockExternalSlot(t, te.control, te.addr, "blue", "v1", 1, false, "")
+	waitStatus(t, te.control, func(st Msg) bool { return st.Slot == "blue" && !st.Held }, "blue active")
+
+	greenSlot, _ := startMockExternalSlot(t, te.control, te.addr, "green", "v2", 2, true, "")
+	greenSlot.Hello("v2-updated", 2)
+	waitStatus(t, te.control, func(st Msg) bool { return st.StandbySlots["green"] == "standby" }, "green standby ready")
+
+	if _, err := Hold(te.control); err != nil {
+		t.Fatalf("Hold: %v", err)
+	}
+	stopBlue()
+	waitStatus(t, te.control, func(st Msg) bool { return st.Slot == "" && st.Held }, "blue stopped")
+
+	if _, err := SwitchSlot(te.control, "green", 5*time.Second, nil); err != nil {
+		t.Fatalf("SwitchSlot(green): %v", err)
+	}
+	waitStatus(t, te.control, func(st Msg) bool { return st.Slot == "green" && !st.Held && st.Build == 2 }, "green active")
 }

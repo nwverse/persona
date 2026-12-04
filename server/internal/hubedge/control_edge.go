@@ -79,7 +79,8 @@ func (e *edge) serveControl(c net.Conn) {
 			st.StandbySlots = e.standbySnapshot()
 		}
 		if p := e.current(); p != nil {
-			st.Version, st.Build, st.PID, st.Slot, st.Binary = p.hello.Version, p.hello.Build, p.PID(), p.name, p.binary
+			h := p.helloMsg()
+			st.Version, st.Build, st.PID, st.Slot, st.Binary = h.Version, h.Build, p.PID(), p.name, p.binary
 		}
 		_ = w.send(st)
 	case MsgRegister:
@@ -116,7 +117,8 @@ func (e *edge) serveControl(c net.Conn) {
 			done.Reason = err.Error()
 		}
 		if p := e.current(); p != nil {
-			done.Slot, done.Version, done.Build = p.name, p.hello.Version, p.hello.Build
+			h := p.helloMsg()
+			done.Slot, done.Version, done.Build = p.name, h.Version, h.Build
 		}
 		_ = w.send(done)
 	case MsgSwitch:
@@ -150,7 +152,8 @@ func (e *edge) serveControl(c net.Conn) {
 			done.Reason = err.Error()
 		}
 		if p := e.current(); p != nil {
-			done.Slot, done.Version, done.Build = p.name, p.hello.Version, p.hello.Build
+			h := p.helloMsg()
+			done.Slot, done.Version, done.Build = p.name, h.Version, h.Build
 		}
 		_ = w.send(done)
 	}

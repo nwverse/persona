@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -45,6 +46,7 @@ type proc struct {
 	msgs         chan Msg // closed once the slot's pipe or control connection ends
 	exited       chan struct{}
 	exitCode     int
+	helloMu      sync.Mutex
 	hello        Msg
 	sockets      map[string]string      // port -> path
 	found        map[string]os.FileInfo // path -> the file already there when the slot started (not its own)
@@ -65,11 +67,23 @@ func (p *proc) MarkReleased()              { p.released.Store(true) }
 func (p *proc) IsExternal() bool           { return p.external }
 func (p *proc) Alive() bool                { return p.alive() }
 
+func (p *proc) setHello(m Msg) {
+	p.helloMu.Lock()
+	p.hello = m
+	p.helloMu.Unlock()
+}
+
+func (p *proc) helloMsg() Msg {
+	p.helloMu.Lock()
+	defer p.helloMu.Unlock()
+	return p.hello
+}
+
 func (p *proc) PID() int {
 	if p.cmd != nil && p.cmd.Process != nil {
 		return p.cmd.Process.Pid
 	}
-	return p.hello.PID
+	return p.helloMsg().PID
 }
 
 func (p *proc) Kill() {
@@ -241,7 +255,7 @@ func (e *edge) await(p *proc, want string, within time.Duration) error {
 			}
 			switch m.T {
 			case MsgHello:
-				p.hello = m
+				p.setHello(m)
 			case MsgFailed:
 				return errors.New(m.Reason)
 			}
@@ -262,7 +276,7 @@ func (e *edge) awaitActivation(p *proc, controlled bool) error {
 		return nil
 	}
 	if e.ctx.Err() == nil && e.o.ClaimActivationRollback != nil {
-		if blocked := e.o.ClaimActivationRollback(p.hello.Build, controlled); blocked != nil {
+		if blocked := e.o.ClaimActivationRollback(p.helloMsg().Build, controlled); blocked != nil {
 			if errors.Is(err, errSlotTimeout) {
 				// The candidate owns the commit boundary. Hold traffic until it reports readiness or exits.
 				e.logf("hub edge: slot %s is still activating and rollback is blocked: %v", p.name, blocked)
@@ -322,6 +336,7 @@ func (e *edge) startActive(binary string) (*proc, error) {
 	if err := e.awaitActivation(p, controlled); err != nil {
 		return nil, err
 	}
-	e.logf("hub edge: slot %s serving (%s, build %d)", p.name, p.hello.Version, p.hello.Build)
+	h := p.helloMsg()
+	e.logf("hub edge: slot %s serving (%s, build %d)", p.name, h.Version, h.Build)
 	return p, nil
 }

@@ -235,11 +235,13 @@ func (e *edge) switchTo(r switchReq) error {
 		return fmt.Errorf("start %s: %w", m.Binary, err)
 	}
 	err = e.await(green, MsgHello, e.o.StandbyWait)
-	if err == nil && green.hello.Proto < 1 {
-		err = errors.New("it does not speak the edge's protocol")
-	}
-	if err == nil && m.Expect != 0 && green.hello.Build != m.Expect {
-		err = fmt.Errorf("it is build %d, not %d", green.hello.Build, m.Expect)
+	if err == nil {
+		h := green.helloMsg()
+		if h.Proto < 1 {
+			err = errors.New("it does not speak the edge's protocol")
+		} else if m.Expect != 0 && h.Build != m.Expect {
+			err = fmt.Errorf("it is build %d, not %d", h.Build, m.Expect)
+		}
 	}
 	if err == nil {
 		err = e.await(green, MsgStandby, e.o.StandbyWait)
@@ -310,7 +312,8 @@ func (e *edge) switchTo(r switchReq) error {
 		return fmt.Errorf("the new hub did not take over: %w; back on the one before", err)
 	}
 	e.setActive(green)
-	e.logf("hub edge: slot %s serving (%s, build %d)", green.name, green.hello.Version, green.hello.Build)
+	h := green.helloMsg()
+	e.logf("hub edge: slot %s serving (%s, build %d)", green.name, h.Version, h.Build)
 	if m.Kind == KindUpdate {
 		e.confirmBuild = m.Expect
 		e.confirmBy = time.NewTimer(e.o.ConfirmWait)
@@ -336,7 +339,7 @@ func (e *edge) unconfirmed() error {
 	}
 	binary, ok, err := e.o.RestoreUpdate(build, nil)
 	if err != nil {
-		if p := e.current(); errors.Is(err, ErrUpdateCommitted) && build != 0 && p != nil && p.hello.Build == build && p.alive() {
+		if p := e.current(); errors.Is(err, ErrUpdateCommitted) && build != 0 && p != nil && p.helloMsg().Build == build && p.alive() {
 			e.logf("hub edge: build %d committed; keeping slot %s serving while it confirms", build, p.name)
 			return nil
 		}
@@ -464,9 +467,7 @@ func (e *edge) watchExternalStarting(p *proc) {
 			}
 			switch m.T {
 			case MsgHello:
-				e.mu.Lock()
-				p.hello = m
-				e.mu.Unlock()
+				p.setHello(m)
 			case MsgFailed:
 				send(extEvent{slot: p, err: errors.New(m.Reason)})
 				return
@@ -492,12 +493,11 @@ func (e *edge) watchExternalStandby(p *proc) {
 			}
 			switch m.T {
 			case MsgHello:
-				e.mu.Lock()
-				p.hello = m
-				e.mu.Unlock()
+				p.setHello(m)
 			case MsgStandby:
 				p.standbyReady.Store(true)
-				e.logf("hub edge: external slot %s standby ready (%s, build %d)", p.name, p.hello.Version, p.hello.Build)
+				h := p.helloMsg()
+				e.logf("hub edge: external slot %s standby ready (%s, build %d)", p.name, h.Version, h.Build)
 				return
 			case MsgFailed:
 				e.mu.Lock()
@@ -521,7 +521,8 @@ func (e *edge) handleExtEvent(ev extEvent) {
 	if ev.ready {
 		if e.current() == nil && ev.slot.alive() {
 			e.setActive(ev.slot)
-			e.logf("hub edge: external slot %s serving (%s, build %d)", ev.slot.name, ev.slot.hello.Version, ev.slot.hello.Build)
+			h := ev.slot.helloMsg()
+			e.logf("hub edge: external slot %s serving (%s, build %d)", ev.slot.name, h.Version, h.Build)
 		} else {
 			e.kill(ev.slot)
 		}
@@ -619,10 +620,14 @@ func (e *edge) switchExternal(r switchReq) error {
 		return fmt.Errorf("send activate to slot %s: %w", green.name, err)
 	}
 	if err := e.awaitActivation(green, r.m.Controlled); err != nil {
+		if !errors.Is(err, errUpdateRecovery) {
+			e.kill(green)
+		}
 		return fmt.Errorf("slot %s did not take over: %w", green.name, err)
 	}
 	e.setActive(green)
-	e.logf("hub edge: external slot %s serving (%s, build %d)", green.name, green.hello.Version, green.hello.Build)
+	h := green.helloMsg()
+	e.logf("hub edge: external slot %s serving (%s, build %d)", green.name, h.Version, h.Build)
 	progress("serving")
 	return nil
 }

@@ -16,7 +16,7 @@ ENTRYPOINT = DOCKER / "entrypoint.sh"
 WRAPPER = DOCKER / "personad.sh"
 COMPOSE = DOCKER / "compose.yaml"
 # Real tools the scripts use besides the stubs (the image's busybox has them all).
-TOOLS = ("mkdir", "mv", "grep", "cat")
+TOOLS = ("mkdir", "mktemp", "ln", "mv", "rm", "grep", "cat")
 
 
 def link_tools(root):
@@ -187,6 +187,81 @@ class DockerEntrypointTests(unittest.TestCase):
                 logs, text, _ = self.run_entrypoint(False, "lan", hub_json=existing)
                 self.assertEqual(text, existing)
                 self.assertNotIn("first start", logs)
+
+    def test_concurrent_first_start_seeds_hub_json_without_error(self):
+        # Cold-starting edge and hub-blue together shares ./data; every concurrent entrypoint must succeed,
+        # keep mode 0600, leave no temporary staging files, and announce creation at most once.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            home = root / "home"
+            home.mkdir()
+            write_stubs(bin_dir, {
+                "id": '#!/bin/sh\ncase "$1" in -u) echo 1000 ;; -un) echo persona ;; *) exit 1 ;; esac\n',
+                "getent": '#!/bin/sh\nexit 1\n',
+                "personad": '#!/bin/sh\nprintf "%s\\n" "$@"\n',
+            })
+            link_tools(bin_dir)
+            env = {"PATH": str(bin_dir), "HOME": str(home), "PERSONA_ADMIN_ACCESS": "lan"}
+            procs = [
+                subprocess.Popen(
+                    ["/bin/sh", str(ENTRYPOINT), "hub", "slot", "--register", "--slot", f"s{i}"],
+                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                )
+                for i in range(8)
+            ]
+            created_logs = 0
+            for proc in procs:
+                out, err = proc.communicate(timeout=10)
+                self.assertEqual(proc.returncode, 0, err)
+                if "first start: wrote hub.json" in err:
+                    created_logs += 1
+            self.assertEqual(created_logs, 1)
+            files = sorted(str(p.relative_to(home)) for p in home.rglob("*") if p.is_file())
+            self.assertEqual(files, [".persona/hub.json"])
+            written = home / ".persona/hub.json"
+            self.assertEqual(written.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(json.loads(written.read_text())["assistant"]["mode"], "service")
+
+    def test_seed_config_race_does_not_overwrite_existing_hub_json(self):
+        # Deterministic TOCTOU test: another container creates hub.json after the initial existence check
+        # and before link creation; the racing process must preserve the winner's file and clean up its temp file.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            home = root / "home"
+            home.mkdir()
+            real_mktemp = shutil.which("mktemp")
+            sentinel = '{"token": "winner-token", "public_url": "https://hub.example.com"}\n'
+            write_stubs(bin_dir, {
+                "id": '#!/bin/sh\ncase "$1" in -u) echo 1000 ;; -un) echo persona ;; *) exit 1 ;; esac\n',
+                "getent": '#!/bin/sh\nexit 1\n',
+                "personad": '#!/bin/sh\nprintf "%s\\n" "$@"\n',
+                "mktemp": (
+                    '#!/bin/sh\n'
+                    f'printf \'%s\' \'{sentinel}\' > "$HOME/.persona/hub.json"\n'
+                    'chmod 600 "$HOME/.persona/hub.json"\n'
+                    f'exec "{real_mktemp}" "$@"\n'
+                ),
+            })
+            for name in TOOLS:
+                if name != "mktemp":
+                    os.symlink(shutil.which(name), bin_dir / name)
+            os.symlink(shutil.which("chmod"), bin_dir / "chmod")
+            result = subprocess.run(
+                ["/bin/sh", str(ENTRYPOINT), "hub", "edge", "--external-slots"],
+                env={"PATH": str(bin_dir), "HOME": str(home), "PERSONA_ADMIN_ACCESS": "lan"},
+                capture_output=True, text=True, timeout=5,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("first start: wrote hub.json", result.stderr)
+            files = sorted(str(p.relative_to(home)) for p in home.rglob("*") if p.is_file())
+            self.assertEqual(files, [".persona/hub.json"])
+            written = home / ".persona/hub.json"
+            self.assertEqual(written.read_text(), sentinel)
+            self.assertEqual(written.stat().st_mode & 0o777, 0o600)
 
     def test_root_path_defaults_puid_from_the_data_folder(self):
         text = ENTRYPOINT.read_text()
@@ -552,6 +627,11 @@ case "$cmd" in
       *hub-green*)
         printf 'green_started\\n' > "$STATE"
         ;;
+    esac
+    ;;
+  start)
+    joined="${{rest[*]}}"
+    case "$joined" in
       *hub-blue*)
         printf 'blue_restored\\n' > "$STATE"
         ;;
@@ -611,7 +691,9 @@ esac
         res, calls = self._run_switch("activate_fail")
         self.assertNotEqual(res.returncode, 0)
         self.assertTrue(any("stop" in c and "hub-green" in c for c in calls), calls)
-        self.assertTrue(any("up -d --no-deps hub-blue" in c for c in calls), calls)
+        self.assertTrue(any("start hub-blue" in c for c in calls), calls)
+        self.assertFalse(any("up" in c and "hub-blue" in c for c in calls), calls)
+        self.assertIn("rolled back cleanly to hub-blue", res.stderr)
 
 
 if __name__ == "__main__":
