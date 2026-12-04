@@ -48,10 +48,11 @@ struct CarPlayMicPermission: MicPermission {
         guard let group = targetGroup(in: model) else { return CarPlayVoiceStartError.noHub.sentence }
         do {
             return try await model.keepingTunnels(for: group) {
-                let (key, extensionID) = try await resolve(model: model, group: group, routeTimeout: routeTimeout)
+                let (key, extensionID, manager) = try await resolve(model: model, group: group, routeTimeout: routeTimeout)
                 try Task.checkCancellation()
                 // Not under Persona's urgent call (#9290): its audio is the system's.
-                if let refused = await calls.start(key, extensionID: extensionID, surface: .carPlay, deps: makeDeps(key.group)) {
+                if let refused = await calls.start(key, extensionID: extensionID, manager: manager, surface: .carPlay,
+                                                   deps: makeDeps(key.group)) {
                     return refused.title
                 }
                 if Task.isCancelled {
@@ -165,7 +166,7 @@ struct CarPlayMicPermission: MicPermission {
         model: AppModel = .shared,
         group: String? = nil,
         routeTimeout: Duration = AppModel.outsideWayLimit
-    ) async throws -> (SessionKey, String) {
+    ) async throws -> (SessionKey, String, String?) {
         model.retryRegistry()
         guard let targetGroup = group ?? targetGroup(in: model),
               let api = try await model.ensureRoute(for: targetGroup, timeout: routeTimeout) else {
@@ -184,7 +185,8 @@ struct CarPlayMicPermission: MicPermission {
         let list = try await api.pluginList()
         try Task.checkCancellation()
         guard let voice = VoiceAvailability.pick(list.plugins) else { throw CarPlayVoiceStartError.noExtension }
-        return (key, voice.id)
+        // The manager it runs on, which the call's requests name (none for the default's).
+        return (key, voice.id, VoiceAvailability.manager(of: voice, defaultID: model.managerRosters[targetGroup]?.defaultID))
     }
 }
 

@@ -352,12 +352,17 @@ func withAgyWrapperIdentity(account proto.UsageNodeAccount, id agyUserIdentity) 
 	return account
 }
 
-type agyUsageCLIResult int
+// agyUsageCLIResult is what one `usage` probe settled, as the facts it learned rather than a numbered state. Neither
+// fact: a timeout, a failed read or an unusable answer, and ACP is tried this round.
+type agyUsageCLIResult struct {
+	read        bool // a usage answer; its windows may be empty
+	unsupported bool // an agy before 1.5.22: no `usage` subcommand
+}
 
-const (
-	agyUsageCLIFailed      agyUsageCLIResult = iota // A timeout, a failed read or an unusable answer: try ACP this round.
-	agyUsageCLIRead                                 // A usage answer; its windows may be empty.
-	agyUsageCLIUnsupported                          // An agy before 1.5.22: no `usage` subcommand.
+var (
+	agyUsageCLIFailed      = agyUsageCLIResult{}
+	agyUsageCLIRead        = agyUsageCLIResult{read: true}
+	agyUsageCLIUnsupported = agyUsageCLIResult{unsupported: true}
 )
 
 type agyWrapperIdentityEntry struct {

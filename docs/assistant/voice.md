@@ -254,6 +254,7 @@ the hub forwards App HTTP / WS unchanged through `/api/v1/bus/relay` to the mana
 ### 3.1 Version negotiation
 
 1. The App uses `GET /api/v1/extensions` to find the first extension with `kind == "voice"` and `status == "running"`, matching Android (`HttpVoiceExtensions.kt`). The channel view in `extmgr/channels.go` differs: it selects the first `kind == "voice"` regardless of status, mapping that status to channel status.
+   With several managers the hub merges that list and stamps every item with its `manager` (`docs/protocol/protocol.md` "Per-manager routing"). iOS and the web name the picked extension's manager on every request to it (`/info`, `/models`, `/voices`, `/speak`, `/ws` and the use `plugin.<id>`): `X-Persona-Manager`, and on the web `?manager=` for `/ws`. They name none for the default manager's extension or an unstamped one, as before (iOS takes the hub's own assistant for the default until it has read the roster). Unnamed, a request goes to the default manager, which answers 404 for an extension that runs on another (#21994).
 2. Request `GET /api/v1/extensions/<id>/info`:
    - 200 and `protocol >= 2`: show iOS entry;
    - 404 or protocol below 2: **no iOS entry**, because iOS has no protocol 1 client;

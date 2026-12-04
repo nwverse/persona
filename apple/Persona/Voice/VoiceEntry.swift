@@ -163,7 +163,7 @@ extension VoiceSupport {
         if !endingCall, let name = voiceChatElsewhere(key, model: model) { return .said(.endVoiceChatFirst(name, key: key)) }
         #endif
         let availability = VoiceSupport.shared.availability(for: model.session(key), group: key.group)
-        guard case .available(let id) = availability else {
+        guard case .available(let id, let manager) = availability else {
             return .said(VoiceUnavailableNote.make(availability, extensionID: VoiceSupport.shared.voiceExtensionID(group: key.group)))
         }
         Haptics.tap()
@@ -174,7 +174,7 @@ extension VoiceSupport {
         #endif
         // A call to Persona that is on (the user said end it) ends first, and the voice chat starts once the system let
         // its audio go (`VoiceCalls.endSystemCall`); an urgent call that rang meanwhile refuses it then.
-        return .ready { await VoiceCalls.shared.start(key, extensionID: id, surface: .phone, recent: recent, deps: deps, endingCall: endingCall) }
+        return .ready { await VoiceCalls.shared.start(key, extensionID: id, manager: manager, surface: .phone, recent: recent, deps: deps, endingCall: endingCall) }
     }
 
     /// The user said yes to `note`'s question (End Call and Start): the call to Persona ends and the voice chat starts or
