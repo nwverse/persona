@@ -58,6 +58,9 @@
   "errorNoSelection": {
     "message": "Select some text on the page first."
   },
+  "errorContextInvalidated": {
+    "message": "Persona extension was updated — refresh this page, then try again."
+  },
   "popupTitle": {
     "message": "Persona"
   },

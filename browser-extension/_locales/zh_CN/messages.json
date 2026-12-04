@@ -58,6 +58,9 @@
   "errorNoSelection": {
     "message": "请先在网页中选中文字。"
   },
+  "errorContextInvalidated": {
+    "message": "Persona 扩展已更新——请刷新此页面后重试。"
+  },
   "popupTitle": {
     "message": "Persona"
   },

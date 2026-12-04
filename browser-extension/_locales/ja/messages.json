@@ -58,6 +58,9 @@
   "errorNoSelection": {
     "message": "先にページ上のテキストを選択してください。"
   },
+  "errorContextInvalidated": {
+    "message": "Persona 拡張機能が更新されました。このページを再読み込みしてから、もう一度お試しください。"
+  },
   "popupTitle": {
     "message": "Persona"
   },
