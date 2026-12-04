@@ -1453,8 +1453,16 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     expect(patches).toEqual([{ title: "Refined task title" }]);
     expect(host.querySelector('[data-testid="task-title-display"]')?.textContent).toBe("Refined task title");
 
-    // 5. Click notes -> edit -> Cmd/Ctrl+Enter saves via editTask PATCH.
-    act(() => host.querySelector<HTMLButtonElement>('[data-testid="task-notes-display"]')!.click());
+    // 5. Reading notes are NOT wrapped in a button (text is freely selectable); clicking reading text does not open editor.
+    const notesDisplay = host.querySelector<HTMLElement>('[data-testid="task-notes-display"]')!;
+    expect(notesDisplay.tagName).toBe("DIV");
+    expect(notesDisplay.closest("button")).toBeNull();
+    act(() => notesDisplay.click());
+    await flush();
+    expect(host.querySelector('[data-testid="task-notes-input"]')).toBeNull();
+
+    // Clicking the dedicated Edit button enters edit mode -> Cmd/Ctrl+Enter saves via editTask PATCH.
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="task-notes-edit-btn"]')!.click());
     await flush();
     const notesInput1 = host.querySelector<HTMLTextAreaElement>('[data-testid="task-notes-input"]')!;
     act(() => setTextarea(notesInput1, "Updated notes line"));
@@ -1469,7 +1477,7 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
 
     // 6. Save failure preserves user's input in edit mode and surfaces inline error.
     failNextPatch = true;
-    act(() => host.querySelector<HTMLButtonElement>('[data-testid="task-notes-display"]')!.click());
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="task-notes-edit-btn"]')!.click());
     await flush();
     const notesInput2 = host.querySelector<HTMLTextAreaElement>('[data-testid="task-notes-input"]')!;
     act(() => {
@@ -1480,5 +1488,161 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     await flush();
     expect(host.querySelector<HTMLTextAreaElement>('[data-testid="task-notes-input"]')?.value).toBe("Draft kept on failure");
     expect(host.querySelector('[data-testid="task-notes-error"]')).not.toBeNull();
+  });
+
+  it("omits single top-bar Open PR button, promotes multi-PR/Issue links above Markdown notes, and folds long Markdown descriptions with toggle (P4-18b)", async () => {
+    const longMarkdownNotes = [
+      "### Implementation plan",
+      "",
+      "Deliver **structured above-the-fold layout** using `TaskDetailView.tsx` and `task-detail.css`.",
+      "",
+      "- Remove the misleading single top-bar `Open PR` button",
+      "- List every delivery PR, linked issue, and doc right below subtasks",
+      "- Render `task.notes` with Markdown and fold long instructions by default",
+      "- Preserve free text selection without accidental edit mode triggers",
+      "- Verify dark and light themes at default and large text sizes",
+      "- Run full Web CI gates and count ratchets before opening PR",
+    ].join("\n");
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = String(input);
+        if (url.endsWith("/timeline")) return json({ id: "todo_p418b", manager: "team-mgr", events: [] });
+        return json({
+          ...makeRichDetail({
+            id: "todo_p418b",
+            title: "Refactor Task Detail Structured Layout",
+            notes: longMarkdownNotes,
+            images: [],
+            ask: null,
+            start_error: "",
+            wait: { kind: "external", reason: "Waiting on PR review across 2 pull requests" },
+          }),
+          links: [
+            {
+              id: "lk_pr_1",
+              kind: "github_pr",
+              external_ref: "nwverse/persona#22101",
+              role: "delivery",
+              delivery_state: "open",
+              label: "feat(web): structured task detail layout",
+              url: "https://github.com/nwverse/persona/pull/22101",
+              created_at: "2026-12-01T08:20:00Z",
+              updated_at: "2026-12-01T08:20:00Z",
+            },
+            {
+              id: "lk_pr_2",
+              kind: "github_pr",
+              external_ref: "nwverse/persona#22102",
+              role: "delivery",
+              delivery_state: "merged",
+              label: "fix(web): deduplicate direction and project labels",
+              url: "https://github.com/nwverse/persona/pull/22102",
+              created_at: "2026-12-01T08:25:00Z",
+              updated_at: "2026-12-01T08:25:00Z",
+            },
+            {
+              id: "lk_issue_1",
+              kind: "github_issue",
+              external_ref: "nwverse/persona#19908",
+              role: "delivery",
+              label: "Tasks Architecture & Workspace Evolution",
+              url: "https://github.com/nwverse/persona/issues/19908",
+              created_at: "2026-12-01T08:30:00Z",
+              updated_at: "2026-12-01T08:30:00Z",
+            },
+          ],
+        });
+      }),
+    );
+
+    act(() => root.render(<TaskDetailView taskId="todo_p418b" manager="team-mgr" />));
+    await flush();
+
+    // 1. Top sticky bar MUST NOT render the single misleading task-open-pr button.
+    expect(host.querySelector('[data-testid="task-open-pr"]')).toBeNull();
+    expect(host.querySelector('[data-testid="task-detail-sticky-actions"]')?.querySelector('a')).toBeNull();
+    expect(host.querySelector('[data-testid="task-open-active-agent"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="task-toggle-done"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="task-detail-more-menu"]')).not.toBeNull();
+
+    // 2. Wait reason renders in its own highlighted banner below meta.
+    const waitBanner = host.querySelector('[data-testid="task-detail-wait-banner"]');
+    expect(waitBanner?.textContent).toContain("Waiting on PR review across 2 pull requests");
+
+    // 3. Multi-PR & Issue links section renders ABOVE task-notes-section in DOM order.
+    const linksSection = host.querySelector<HTMLElement>('[data-testid="task-links-section"]')!;
+    const notesSection = host.querySelector<HTMLElement>('[data-testid="task-notes-section"]')!;
+    expect(linksSection).not.toBeNull();
+    expect(notesSection).not.toBeNull();
+    expect(Boolean(linksSection.compareDocumentPosition(notesSection) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+
+    const linkAnchors = [...linksSection.querySelectorAll<HTMLAnchorElement>("a")];
+    expect(linkAnchors.map((a) => a.getAttribute("href"))).toEqual([
+      "https://github.com/nwverse/persona/pull/22101",
+      "https://github.com/nwverse/persona/pull/22102",
+      "https://github.com/nwverse/persona/issues/19908",
+    ]);
+    expect(linksSection.textContent).toContain(t("tasks-core.link_kind_pr"));
+    expect(linksSection.textContent).toContain(t("tasks-core.link_kind_issue"));
+
+    // 4. Notes render real Markdown elements (heading, strong, inline code, list) inside a non-button reading container.
+    const notesDisplay = notesSection.querySelector<HTMLElement>('[data-testid="task-notes-display"]')!;
+    expect(notesDisplay.tagName).toBe("DIV");
+    expect(notesDisplay.closest("button")).toBeNull();
+    expect(notesDisplay.querySelector("h3")?.textContent).toContain("Implementation plan");
+    expect(notesDisplay.querySelector("strong")?.textContent).toContain("structured above-the-fold layout");
+    expect(notesDisplay.querySelector("code")?.textContent).toContain("TaskDetailView.tsx");
+    expect(notesDisplay.querySelectorAll("li").length).toBeGreaterThanOrEqual(6);
+
+    // 5. Long Markdown notes collapse by default with fade mask & aria-expanded toggle.
+    const notesContent = notesDisplay.querySelector<HTMLElement>(".task-detail-notes-content")!;
+    expect(notesContent.getAttribute("data-collapsed")).toBe("true");
+    expect(notesDisplay.querySelector(".task-detail-notes-fade")).not.toBeNull();
+    const toggleBtn = notesDisplay.querySelector<HTMLButtonElement>('[data-testid="task-notes-toggle"]')!;
+    expect(toggleBtn).not.toBeNull();
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+    expect(toggleBtn.textContent).toContain(t("tasks-core.notes_expand"));
+
+    // Expand -> removes fade mask and updates aria-expanded.
+    act(() => toggleBtn.click());
+    await flush();
+    expect(notesContent.getAttribute("data-collapsed")).toBe("false");
+    expect(notesDisplay.querySelector(".task-detail-notes-fade")).toBeNull();
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(toggleBtn.textContent).toContain(t("tasks-core.notes_collapse"));
+
+    // Collapse back.
+    act(() => toggleBtn.click());
+    await flush();
+    expect(notesContent.getAttribute("data-collapsed")).toBe("true");
+    expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
+
+    // 6. Short notes do NOT show collapse toggle or fade mask.
+    clearTaskCache();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = String(input);
+        if (url.endsWith("/timeline")) return json({ id: "todo_short_notes", manager: "team-mgr", events: [] });
+        return json(
+          makeRichDetail({
+            id: "todo_short_notes",
+            title: "Short notes task",
+            notes: "Just a concise **two-word** note.",
+            images: [],
+            ask: null,
+            start_error: "",
+          }),
+        );
+      }),
+    );
+    act(() => root.render(<TaskDetailView taskId="todo_short_notes" manager="team-mgr" />));
+    await flush();
+    const shortDisplay = host.querySelector<HTMLElement>('[data-testid="task-notes-display"]')!;
+    expect(shortDisplay.querySelector("strong")?.textContent).toBe("two-word");
+    expect(shortDisplay.querySelector('[data-testid="task-notes-toggle"]')).toBeNull();
+    expect(shortDisplay.querySelector(".task-detail-notes-fade")).toBeNull();
   });
 });

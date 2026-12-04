@@ -104,6 +104,40 @@ export class SessionBadgeFields {
 
 const sessionBadgeFields: WeakMap<ResourceRow, SessionBadgeFields> = new WeakMap();
 
+class ParsedRowCache {
+  readonly raw: string;
+  readonly parsed: Record<string, Object>;
+  constructor(raw: string, parsed: Record<string, Object>) {
+    this.raw = raw;
+    this.parsed = parsed;
+  }
+}
+
+const parsedRowCache: WeakMap<ResourceRow, ParsedRowCache> = new WeakMap();
+
+function cloneJsonValue(value: Object): Object {
+  if (value === null || value === undefined || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    const items = value as Object[];
+    const out: Object[] = new Array<Object>(items.length);
+    for (let i = 0; i < items.length; i++) out[i] = cloneJsonValue(items[i]);
+    return out;
+  }
+  return cloneJsonRecord(value as Record<string, Object>);
+}
+
+function cloneJsonRecord(source: Record<string, Object>): Record<string, Object> {
+  const copy: Record<string, Object> = {};
+  const keys = Object.keys(source);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const value = source[key];
+    if (value === undefined) continue;
+    copy[key] = cloneJsonValue(value);
+  }
+  return copy;
+}
+
 export class SessionLauncher {
   readonly name: string;
   readonly agent: string;
@@ -161,7 +195,17 @@ export class ResourceRow {
   path: string = '';
   raw: string = '{}';
   constructor(id: string = '', title: string = '', kind: string = '') { this.id = id; this.title = title; this.kind = kind; }
-  data(): Record<string, Object> { return Wire.parse(this.raw); }
+  private cachedData(): Record<string, Object> {
+    const cached = parsedRowCache.get(this);
+    if (cached && cached.raw === this.raw) return cached.parsed;
+    const parsed = Wire.parse(this.raw);
+    parsedRowCache.set(this, new ParsedRowCache(this.raw, parsed));
+    return parsed;
+  }
+  /** Zero-copy memoized view for read-only callers; automatically invalidated when `raw` changes. */
+  readData(): Record<string, Object> { return this.cachedData(); }
+  /** Memoized parse returning an isolated clone so in-place caller mutations cannot corrupt the cache. */
+  data(): Record<string, Object> { return cloneJsonRecord(this.cachedData()); }
   // A per-manager roster may omit its own Hub or manager on each row.
   static ownedMachine(rows: ResourceRow[], id: string, group: string, manager: string): ResourceRow | undefined {
     return rows.find((row: ResourceRow) => row.id === id && row.kind === 'machine' &&
@@ -169,7 +213,7 @@ export class ResourceRow {
   }
   supportsScreen(): boolean {
     if (this.kind !== 'machine') return false;
-    const data = this.data();
+    const data = this.cachedData();
     const online = Wire.bool(data, 'online');
     const pending = Wire.bool(data, 'pending') || Wire.bool(data, 'pending_confirm');
     const trust = Wire.text(data, 'trust');
@@ -184,11 +228,11 @@ export class ResourceRow {
   }
   isLinuxDesktop(): boolean {
     if (this.kind !== 'machine') return false;
-    const data = this.data();
+    const data = this.cachedData();
     return Wire.text(data, 'os', Wire.text(Wire.object(data, 'system'), 'os')).toLowerCase() === 'linux';
   }
   desktopInfo(): MachineDesktopInfo {
-    const rec = Wire.object(this.data(), 'desktop');
+    const rec = Wire.object(this.cachedData(), 'desktop');
     const present = Object.keys(rec).length > 0;
     const vnc = Wire.bool(rec, 'vnc');
     const rawPort = Math.floor(Wire.number(rec, 'port', 0));
@@ -214,7 +258,7 @@ export class ResourceRow {
   badgeFields(): SessionBadgeFields {
     const known = sessionBadgeFields.get(this);
     if (known && known.snapshot === this.raw) return known;
-    const fields = new SessionBadgeFields(this.raw, this.data());
+    const fields = new SessionBadgeFields(this.raw, this.cachedData());
     sessionBadgeFields.set(this, fields);
     return fields;
   }
@@ -251,14 +295,16 @@ export class ResourceRow {
     row.session = Wire.text(data, 'session_id', kind === 'session' ? row.id : '');
     row.path = Wire.text(data, 'cwd', Wire.text(data, 'path'));
     row.raw = JSON.stringify(data);
-    if (kind === 'session') sessionBadgeFields.set(row, new SessionBadgeFields(row.raw, data));
+    const snapshot = cloneJsonRecord(data);
+    parsedRowCache.set(row, new ParsedRowCache(row.raw, snapshot));
+    if (kind === 'session') sessionBadgeFields.set(row, new SessionBadgeFields(row.raw, snapshot));
     return row;
   }
   isInstallingManager(): boolean {
-    const data = this.data();
+    const data = this.cachedData();
     return !!Wire.text(data, 'installing') || Wire.bool(data, 'installing');
   }
-  isDone(): boolean { const data = this.data(); return !!Wire.text(data, 'done_at') || Wire.bool(data, 'done'); }
+  isDone(): boolean { const data = this.cachedData(); return !!Wire.text(data, 'done_at') || Wire.bool(data, 'done'); }
   key(): string { return JSON.stringify(this.group ? [this.group, this.kind, this.manager, this.machine, this.id] : [this.kind, this.manager, this.machine, this.id]); }
 }
 

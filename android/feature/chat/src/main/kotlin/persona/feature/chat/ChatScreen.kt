@@ -93,6 +93,9 @@ private val TabbedChatScrollEdgeStyle = ScrollEdgeStyle.Gradient.copy(overlap = 
 /** Guidance supplied by the Assistant host for its main conversation's composer. */
 val LocalMainChatGuidance = androidx.compose.runtime.compositionLocalOf<(@Composable () -> Unit)?> { null }
 
+/** Optional composer placeholder override supplied by the Assistant host (e.g. a pinned leader conversation). */
+val LocalAssistantChatPlaceholder = androidx.compose.runtime.compositionLocalOf<String?> { null }
+
 /** The shell supplies repositories and optional terminal/navigation affordances, never wire clients. */
 @OptIn(ExperimentalMaterial3Api::class, FlowPreview::class)
 @Composable
@@ -1586,7 +1589,8 @@ private fun ChatPageActiveFooter(
         enabled = ctx.canSend, wrapPlaceholder = offlineHint != null,
         placeholder = when {
             !ctx.canSend -> READ_ONLY.text()
-            !ctx.agentChat -> stringResource(R.string.chat_placeholder_ask, persona.core.designsystem.LocalPersonaName.current)
+            !ctx.agentChat -> LocalAssistantChatPlaceholder.current?.takeIf(String::isNotBlank)
+                ?: stringResource(R.string.chat_placeholder_ask, persona.core.designsystem.LocalPersonaName.current)
             else -> offlineHint ?: agentPlaceholder(ctx.res, session)
         },
         leading = when {

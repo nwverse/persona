@@ -260,6 +260,25 @@ function errorCode(body: string, path: string, method: string, status: number): 
 }
 
 export class HubTransport {
+  private static sessionPathPreference: rcp.SessionPathPreference = 'auto';
+  static setSessionPathPreference(preference: rcp.SessionPathPreference): void {
+    if (preference === 'auto' || preference === 'mptcp' || preference === 'cellular-if-could') {
+      HubTransport.sessionPathPreference = preference;
+    }
+  }
+  static getSessionPathPreference(): rcp.SessionPathPreference {
+    return HubTransport.sessionPathPreference;
+  }
+  private createRcpSession(): rcp.Session {
+    const preference = HubTransport.sessionPathPreference;
+    if (!this.proxy && preference !== 'auto') {
+      try {
+        const config: rcp.SessionConfiguration = { sessionPathPreference: preference };
+        return rcp.createSession(config);
+      } catch (_) {}
+    }
+    return rcp.createSession();
+  }
   private readonly endpoint: ParsedEndpoint;
   private readonly hubId: string;
   private readonly token: string;
@@ -433,7 +452,7 @@ export class HubTransport {
       if (!/^[A-Za-z0-9._:-]{1,128}$/.test(opId)) throw new Error('invalid_operation_id');
       headers['X-Persona-Op-Id'] = opId; headers[legacyOperationHeader] = opId;
     }
-    const session = rcp.createSession(); this.requests.add(session);
+    const session = this.createRcpSession(); this.requests.add(session);
     const request = new rcp.Request(target, verb as rcp.HttpMethod, headers, body);
     // Long-running machine endpoints: zip/copy (10m), worktree add/create/remove/delete (165s),
     // file write/mkdir/content (2m), git pull (100s), and close_finished (60s).
