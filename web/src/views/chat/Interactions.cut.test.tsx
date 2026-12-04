@@ -135,6 +135,7 @@ describe("a waiting card cut off below the dock's box", () => {
     act(() => button(allow).click());
     expectTrailing(confirm);
     expect(trailing.contains(button(t("common.cancel")))).toBe(true);
+    expect(button(confirm).parentElement?.style.transformOrigin).toBe("right");
 
     say("p_1", true);
     expect(preview()).not.toBeNull();

@@ -1879,25 +1879,17 @@ chat (#5033), where the panel only offers models and says plainly which one the 
   (**Follow Agents setting** in New Agent, **Follow Model settings** in a Persona chat, where Model configuration names
   the model it runs) with that model as its second line, which stays in the columns' one-line rows (#18970); Apple and
   Android still list Claude Code's entry as "Default (recommended)". A name has a tooltip only when cut
-  short. Four independent dimensions(four-dimension picker, `web/src/lib/route-axes.ts`): every picker opens on **model + effort**
-  with the engine and channel matched for you and said in one line on top ("Auto: engine · channel · model · effort");
-  **Engine & channel** unfolds them. At 768 px and wider that view is four columns (#12315,
-  `web/src/ui/model-panel/Columns.tsx` `AxisColumn`, `LevelColumn`): **Engine** (160 px; real runtimes only, with
-  their marks: a gateway, a managed launcher or a computer's launcher is never an engine), **Channel** (148 px; the
-  native sign-in first, then each gateway once however many runtimes it serves: a launcher and the hub's
-  `execution:<channel>:<runtime>` route for the same engine × channel are one option, the launcher chosen; a direct API
-  connection is its own option named "<gateway> (Direct API)"; no two options ever read the same), the models of the
-  chosen engine × channel (single-line rows, a check on the one that runs, no effort word), and the thinking efforts
-  (156 px; every level the engine and channel offer, a check on the one in use, "Recommended" after the default; after
-  a switch to a route whose models don't include the one that runs, the new route's default model's levels, never a
-  blank column). Every entry in these scrolling columns keeps its own height (`shrink-0`): a greyed option's reason
-  wraps onto more lines and the column scrolls, never overlapping the next option. An option the other
-  dimensions rule out is never hidden and never pickable: it is greyed with one short reason on a line of its own
-  ("Not available for the current engine (serves Codex)", "This model doesn't support this effort"); an engine stays
-  pickable and says when choosing it switches the channel. Below 768 px the same view groups the launchers under an
-  **Engine** heading and names each by its channel, its models and effort folding out under it. Settings' preset
-  candidates and a task's execution fields choose their launcher with the same two dimensions as labelled chip groups
-  (`web/src/ui/RouteAxisFields.tsx`), the model and effort fields after them. The footer gives the model an ordered speed selector on
+  short. From 768 px, the panel opens at 640 px in three columns (#12315, `web/src/ui/model-panel/Columns.tsx`):
+  the 160 px left column (`LauncherColumn`) lists configured launchers directly (grouped by engine when an engine has
+  multiple launchers) with engine marks and known weekly quota, with Recent & favorites first when present; the middle
+  shows the selected launcher's models; the 156 px right column (`LevelColumn`) shows only the selected model's
+  supported thinking efforts and its reference price in Agents. When a new launcher has no current model, its default
+  or first model supplies the efforts. When multiple channels exist, an explicit **Engine & channel** toggle opens the
+  800 px advanced 4-column routing view (`AxisColumn`), filtering the channel column strictly to channels compatible
+  with the chosen engine without greyed-out incompatible rows or cross-channel mismatch clutter. New Agent and
+  Assistant also offer **By model** (520 px), which shows recommended routes and a summary of the proposed setup. Below
+  768 px the launcher-first view uses the disclosure rows above. Settings presets and task execution fields use
+  `web/src/ui/RouteAxisFields.tsx` to choose their engine and channel separately. The footer gives the model an ordered speed selector on
   `--hover-2` when the session offers choices, and Claude Code's ultracode where offered. Standard / Fast stay a
   compact pair, and Ultrafast and other advertised tiers get their own segments. A pick there keeps the panel open; outside or
   Esc closes it. The reason a launcher can't take a pick shows once, above its models, never as a line under each one. Customize opens a 264 px flyout to the panel's left: the effort slider, the same speed selector, the engine, the
@@ -5389,15 +5381,14 @@ own model). The everyday answer is the first page; each later page is one step m
 ## Integrations & Extensions in web Settings
 
 People connecting a service can find its account, delivery and sync settings under one name. The selected
-assistant shows each service once by default. Turning off **Unified Integrations & Extensions** in
-**Settings › Labs** brings back the separate Connectors, Channels, Inbox Sources and Extensions pages
-and the previous channel routing. Saved data and preferences carry over. The capability chips
+assistant shows each service once by default. Bookmarks for the former Settings categories open the same
+catalog or detail. The capability chips
 (All, Chat channels, Data sources, Tools & appearance) filter those rows. A service can match more
 than one chip. Each chip exposes its selection with `aria-pressed` and shows its matching count.
 When the assistant supplies the Integrations projection, the chips show its counts. A failed
 catalog or section read uses a `SettingsHint` alert and Retry in a `Group`. Sections that loaded remain usable.
 
-Opening a detail uses a single column on phones and narrow Settings hosts. On desktop the split
+Opening a detail uses a single column on phones, narrow Settings hosts and links to another assistant. On desktop the split
 starts at **740 CSS pixels of Settings content width**, measured after both sidebars. The
 `data-integrations-split` container reserves 300 px for the list and at least 440 px for the detail.
 Its list header stays visible, the chips can scroll horizontally within it, and the list and detail
@@ -5407,7 +5398,7 @@ When Inbox Sources is available, the **Integrations | Data flow** segmented swit
 catalog or a full-width view of where data goes. A `SubscriptionAlertBadge` belongs to the row that
 owns the subscription. A single alert names its state, multiple alerts show their count. The most
 severe state supplies the detail and tone (failure red, missing recipe, rate limit or disconnected
-source orange). Standalone push sources have their own rows. See [web Settings](../web/web.md#labs).
+source orange). Standalone push sources have their own rows. See [web Settings](../web/web.md#integrations--extensions).
 
 Settings keeps the visited parent route, including its assistant and filter, for the phone header,
 narrow desktop Back, and split-pane drill-downs. Back from an upgrade returns to its extension.
@@ -5443,8 +5434,7 @@ first-screen bundle growth:
   Isolation, Updates, Contributions, Dependencies, Pack members, and About & permissions) with live status summaries
   inside one grouped card, auto-expanding with semantic badges on sandbox blocks, available updates, or revision
   conflicts. Built-in extensions omit disabled Update and Uninstall controls and note Persona updates inside About &
-  permissions. Destructive uninstall actions live at the bottom inside `DangerZone`. The four legacy Settings pages
-  stay unchanged when `integrations_v2` is turned off.
+  permissions. Destructive uninstall actions live at the bottom inside `DangerZone`.
 
 ## Searchable single-select for long extension enums (web, #17982)
 
