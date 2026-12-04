@@ -1456,7 +1456,8 @@ func (s *Service) profileRoutes() {
 				return
 			}
 		}
-		out, topicsAvailable, topicsErr := s.viewWithSettingsAndTopics(r.Context(), s.effective(r.Context(), cfg), archived == "1" || archived == "true", !isExt, space)
+		ctx := withCachedDevices(r.Context())
+		out, topicsAvailable, topicsErr := s.viewWithSettingsAndTopics(ctx, s.effective(ctx, cfg), archived == "1" || archived == "true", !isExt, space)
 		if topicsFilter != "" {
 			if !topicsAvailable || topicsErr != nil {
 				writeConversationTopicError(w, errConversationTopicsUnavailable)

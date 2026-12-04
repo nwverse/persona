@@ -355,6 +355,7 @@ func (s *Service) deleteConversation(ctx context.Context, machine, id string) er
 	if err := s.commitConversationDeletion(ctx, row); err != nil {
 		return err
 	}
+	s.directionTreeSoon()
 	return s.finishDeletedConversation(ctx, machine, id)
 }
 

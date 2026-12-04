@@ -8,6 +8,14 @@ import { t } from "../../i18n";
 import { credentialOwner } from "../../lib/api";
 import { MANAGER_HEADER } from "../../lib/manager-choice";
 import { reset } from "../../lib/store";
+import { RESIZE_STEP } from "../../ui/ResizeHandle";
+import {
+  TASKS_SPLIT_DEFAULT,
+  TASKS_SPLIT_MAX,
+  TASKS_SPLIT_MIN,
+  TASKS_SPLIT_WIDTH_KEY,
+} from "../../views/tasks/tasks-split-layout";
+import { TasksBasicPage } from "../../views/tasks/TasksBasicPage";
 import { clearWorkspaceCache, fetchWorkspaceBoard, getCachedWorkspaceSnapshot } from "./api";
 import { TaskWorkspaceBoard } from "./TaskWorkspaceBoard";
 import { TaskWorkspaceDetailContext } from "./TaskWorkspaceDetailContext";
@@ -2422,5 +2430,151 @@ describe("TaskWorkspaceDetailContext", () => {
     expect(projectRow).not.toBeNull();
     expect(projectRow.textContent).toContain(t("task-workspace.detail_kb_project"));
     expect(projectRow.textContent).toContain("Design System Knowledge");
+  });
+
+  it("supports shared 284px resizable split width, collapse hiding splitter, hostRendersDetail, and direction tree hierarchy (P4-18a)", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = new URL(String(input), "http://localhost");
+        if (url.pathname === "/api/v1/modules/task-workspace/board") return json(FULL_BOARD);
+        if (url.pathname === "/api/v1/modules/task-workspace/directions") {
+          return json({ directions: [{ id: "dir_release", name: "Release" }] });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/repositories") return json({ repositories: [] });
+        if (url.pathname === "/api/v1/modules/task-workspace/conflicts") return json({ conflicts: [] });
+        if (url.pathname === "/api/v1/tasks") {
+          return json({
+            tasks: SAMPLE_TASKS.slice(0, 2),
+            counts: { open: 2, closed: 1, needs_you: 1 },
+          });
+        }
+        return json({});
+      }),
+    );
+
+    const renderBoard = (overrides: Partial<Parameters<typeof TaskWorkspaceBoard>[0]> = {}) => {
+      act(() =>
+        root.render(
+          <TaskWorkspaceBoard
+            manager="team-mgr"
+            detailManager="team-mgr"
+            tasks={SAMPLE_TASKS}
+            canWrite
+            narrow={false}
+            refreshTick={0}
+            onSelectTask={vi.fn()}
+            onSwitchToBasic={vi.fn()}
+            onRefresh={vi.fn()}
+            onNewTask={vi.fn()}
+            detailPane={<div data-testid="detail-slot" />}
+            {...overrides}
+          />,
+        ),
+      );
+    };
+
+    renderBoard();
+    await flush();
+
+    // 1. Default 284px width, concise header title & compact new button, and accessible splitter.
+    const boardPane = host.querySelector<HTMLElement>(".tw-board-pane")!;
+    const splitter = host.querySelector<HTMLElement>('[role="separator"]')!;
+    expect(boardPane.getAttribute("data-split-pane")).toBe("true");
+    expect(boardPane.style.getPropertyValue("--tasks-split-w")).toBe(`${TASKS_SPLIT_DEFAULT}px`);
+    expect(host.querySelector("header.tw-header h1")?.textContent?.trim()).toBe(t("task-workspace.title"));
+    const newBtn = host.querySelector<HTMLButtonElement>('[data-testid="tw-new-btn"]')!;
+    expect(newBtn.textContent?.trim()).toBe(t("task-workspace.new_task_short"));
+    expect(newBtn.getAttribute("aria-label")).toBe(t("task-workspace.new_task"));
+    expect(splitter.getAttribute("aria-controls")).toBe(boardPane.id);
+    expect(splitter.getAttribute("aria-valuemin")).toBe(String(TASKS_SPLIT_MIN));
+    expect(splitter.getAttribute("aria-valuemax")).toBe(String(TASKS_SPLIT_MAX));
+    expect(splitter.getAttribute("aria-valuenow")).toBe(String(TASKS_SPLIT_DEFAULT));
+
+    // 2. Direction tree hierarchy: Direction title = 13px (text-meta) semibold primary ink;
+    //    Task title = 12.5px (text-tree-row) normal weight (medium only when selected);
+    //    Subtasks nested under .tw-tree-children inside .tw-tree-group.
+    const dirTitle = host.querySelector<HTMLElement>('[data-testid="tw-direction-title"]')!;
+    expect(dirTitle.className).toContain("text-meta");
+    expect(dirTitle.className).toContain("font-semibold");
+    expect(dirTitle.className).toContain("text-ink");
+
+    const parentRow = host.querySelector<HTMLElement>('[data-tw-task="todo_release"]')!;
+    const parentTitle = parentRow.querySelector<HTMLElement>('[data-testid="tw-task-title"]')!;
+    expect(parentRow.closest(".tw-tree-group")).not.toBeNull();
+    expect(parentTitle.className).toContain("text-tree-row");
+    expect(parentTitle.className).toContain("font-normal");
+    expect(parentTitle.className).not.toContain("font-medium");
+
+    const childRow = host.querySelector<HTMLElement>('[data-tw-task="todo_verify"]')!;
+    expect(childRow.closest(".tw-tree-children")).not.toBeNull();
+
+    // Selecting a task elevates its title weight to font-medium while preserving text-tree-row,
+    // and hostRendersDetail (display: contents) keeps the splitter mounted and active.
+    renderBoard({ selectedId: "todo_release", detailPane: null });
+    await flush();
+    expect(host.querySelector('[data-testid="task-workspace-board"]')?.getAttribute("data-host-detail")).toBe("true");
+    const selectedParentTitle = host.querySelector<HTMLElement>('[data-tw-task="todo_release"] [data-testid="tw-task-title"]')!;
+    expect(selectedParentTitle.className).toContain("text-tree-row");
+    expect(selectedParentTitle.className).toContain("font-medium");
+    expect(host.querySelector('[role="separator"]')).not.toBeNull();
+
+    // Return to workspace overview and drag splitter to 356px -> persists to shared localStorage key.
+    renderBoard({ selectedId: undefined, detailPane: <div data-testid="detail-slot" /> });
+    await flush();
+    const activeSplitter = host.querySelector<HTMLElement>('[role="separator"]')!;
+    act(() => {
+      activeSplitter.dispatchEvent(new PointerEvent("pointerdown", { clientX: 284, pointerId: 2, button: 0, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new PointerEvent("pointermove", { clientX: 356, pointerId: 2, button: 0, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new PointerEvent("pointerup", { clientX: 356, pointerId: 2, button: 0, bubbles: true, cancelable: true }));
+    });
+    expect(localStorage.getItem(TASKS_SPLIT_WIDTH_KEY)).toBe("356");
+    expect(host.querySelector<HTMLElement>(".tw-board-pane")!.style.getPropertyValue("--tasks-split-w")).toBe("356px");
+
+    // 3. Switch to Direction Kanban and collapse the left rail -> hides the splitter, animates smoothly,
+    //    and preserves inert + aria-hidden; expanding restores the splitter at 356px.
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-overview-mode-board"]')!.click());
+    await flush();
+    const railToggle = host.querySelector<HTMLButtonElement>('[data-testid="tw-toggle-rail"]')!;
+    expect(railToggle).not.toBeNull();
+    act(() => railToggle.click());
+    await flush();
+    const collapsedPane = host.querySelector<HTMLElement>(".tw-board-pane")!;
+    expect(collapsedPane.getAttribute("data-collapsed")).toBe("true");
+    expect(collapsedPane.getAttribute("data-rail-animating")).toBe("true");
+    expect(collapsedPane.getAttribute("aria-hidden")).toBe("true");
+    expect(collapsedPane.hasAttribute("inert")).toBe(true);
+    expect(host.querySelector('[role="separator"]')).toBeNull();
+
+    act(() => railToggle.click());
+    await flush();
+    expect(host.querySelector<HTMLElement>(".tw-board-pane")!.getAttribute("data-collapsed")).toBe("false");
+    const restoredSplitter = host.querySelector<HTMLElement>('[role="separator"]')!;
+    expect(restoredSplitter).not.toBeNull();
+    expect(restoredSplitter.getAttribute("aria-valuenow")).toBe("356");
+
+    // Keyboard resize + double-click reset works on workspace splitter too.
+    act(() => {
+      restoredSplitter.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true }));
+    });
+    expect(localStorage.getItem(TASKS_SPLIT_WIDTH_KEY)).toBe(String(356 + RESIZE_STEP));
+
+    // Narrow mode hides the splitter cleanly.
+    renderBoard({ narrow: true });
+    await flush();
+    expect(host.querySelector('[role="separator"]')).toBeNull();
+    expect(host.querySelector<HTMLElement>(".tw-board-pane")!.getAttribute("data-split-pane")).toBe("false");
+
+    // 4. Shared width sync: mounting TasksBasicPage immediately picks up the exact same width with zero jump.
+    act(() => root.render(<TasksBasicPage />));
+    await flush();
+    const basicPane = host.querySelector<HTMLElement>(".tasks-core-list-pane")!;
+    expect(basicPane.style.getPropertyValue("--tasks-split-w")).toBe(`${356 + RESIZE_STEP}px`);
+
+    // Double-click reset in List view resets localStorage and restores 284px.
+    const basicSplitter = host.querySelector<HTMLElement>('[role="separator"]')!;
+    act(() => basicSplitter.dispatchEvent(new MouseEvent("dblclick", { bubbles: true })));
+    expect(basicPane.style.getPropertyValue("--tasks-split-w")).toBe(`${TASKS_SPLIT_DEFAULT}px`);
+    expect(localStorage.getItem(TASKS_SPLIT_WIDTH_KEY)).toBeNull();
   });
 });
