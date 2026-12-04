@@ -49,17 +49,16 @@ export struct DevicePage {
 
   @Monitor('active') visibilityChanged(): void {
     if (this.active) this.bindOwner();
-    else { this.model.watchDecisions(false); if (this.device.boundTo(this.model)) { this.device.hide(); this.onLeave(this.model); } }
+    else { this.model.watchDecisions(false); if (this.device.boundTo(this.model)) { this.onLeave(this.model); } }
   }
 
   aboutToDisappear(): void {
     this.model.watchDecisions(false);
-    if (this.device.boundTo(this.model)) { this.device.hide(); this.onLeave(this.model); }
+    if (this.device.boundTo(this.model)) { this.onLeave(this.model); }
   }
 
   @Monitor('page') pageChanged(): void {
     this.model.watchDecisions(this.page === 'voice');
-    if (this.page !== 'voice' && this.device.boundTo(this.model)) this.device.hide();
   }
   @Monitor('model.profile') profileChanged(): void {
     this.device.context(); this.model.watchDecisions(this.page === 'voice');

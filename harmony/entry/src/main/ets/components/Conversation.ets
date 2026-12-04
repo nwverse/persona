@@ -135,7 +135,15 @@ import type { StarredSnapshot, StarredSource } from '../core/StarredMessages';
 import { starredStore, StarredStore } from '../models/StarredStore';
 import { toastCenter } from '../models/ToastCenter';
 import { mergeDroppedTextIntoDraft, RawDropRecord, sanitizeDropRecords } from '../core/DragDropPayload';
-import { ComposerTalkCapsuleButton, ComposerTalkFloatingBubble, ComposerTalkModeButton } from './ComposerTalkCapsule';
+import {
+  ComposerFieldHoldCatcher,
+  ComposerTalkCapsuleButton,
+  ComposerTalkFloatingBubble,
+  ComposerTalkModeButton
+} from './ComposerTalkCapsule';
+import type { ComposerFieldHoldCallbacks } from './ComposerTalkCapsule';
+import { VoiceBar } from './VoiceBar';
+import { DeviceFeatures, deviceFeatures } from '../models/DeviceFeatures';
 import type { TalkCapsulePhase, TalkReleaseZone } from '../core/TalkCapsuleState';
 import {
   DiagnosticLineLike,
@@ -420,6 +428,10 @@ export struct Conversation {
   @Local private talkOverlayHeard: string = '';
   @Local private talkOverlayTranscribing: boolean = false;
   @Local private talkOverlayPulse: number = 0;
+  @Local private device: DeviceFeatures = deviceFeatures;
+  private readonly fieldHoldCatcher: ComposerFieldHoldCatcher = new ComposerFieldHoldCatcher();
+  private fieldHoldTouchX: number = 0;
+  private fieldHoldTouchY: number = 0;
   @Local private handPref: NativeHandPreference = nativeHandPreference;
   @Local private readAloud: NativeReadAloudController = nativeReadAloud;
   @Local private translationStore: ReplyTranslationStore = replyTranslationStore;
@@ -643,6 +655,7 @@ export struct Conversation {
     const key = JSON.stringify([this.model.scope(), this.model.target()]);
     if (!this.active || this.readingKey === key) return;
     this.talkMode = false; this.talkOverlayVisible = false; this.talkOverlayHeard = ''; this.talkOverlayTranscribing = false;
+    this.fieldHoldCatcher?.cancel();
     this.saveReading();
     this.manuallyReading = false; this.selectedReadingLine = ''; this.lastManualAnchor = undefined;
     this.documents = new ConversationMarkdownCache();
@@ -3046,6 +3059,7 @@ export struct Conversation {
     this.syncSpaceCategories();
   }
   aboutToDisappear(): void {
+    this.fieldHoldCatcher?.cancel();
     this.releaseInlineLayout();
     this.mounted = false; if (this.resumeHistory) this.releaseHistoryRendering();
     this.inspectionRevision++; this.inspectingWork = false;
@@ -5772,15 +5786,76 @@ export struct Conversation {
     .markAnchor({ x: 0, y: '100%' })
     .offset({ y: -Tokens.spaceM })
   }
+  private voiceActiveHere(): boolean {
+    const row = this.model.selected;
+    if (!row || (row.kind !== 'session' && row.kind !== 'conversation')) return false;
+    const machine = row.machine || (this.model.demo ? 'demo-mac' : '');
+    const session = row.session || row.id;
+    return this.device.isVoiceBoundTo(machine, session);
+  }
+
+  private voiceBarLabel(): string {
+    const row = this.model.selected;
+    if (!row) return tr('persona');
+    if (row.kind === 'conversation' || Wire.bool(row.data(), 'assistant')) {
+      return this.model.profile.name || tr('persona');
+    }
+    return Wire.text(row.data(), 'agent') || Wire.text(row.data(), 'launcher') || row.title || tr('persona');
+  }
+
+  private fieldHoldCallbacks(): ComposerFieldHoldCallbacks {
+    return {
+      owner: (): string => this.dictationOwner(),
+      draft: (): string => this.model.draft,
+      active: (): boolean => this.active && !this.draftEditorOpen && !this.sending && !this.model.draftLoading && this.composerAvailable(),
+      demo: (): boolean => this.model.demo,
+      language: (): string => this.model.language,
+      chooseLanguage: (): string => this.model.dictationLocaleForChat(),
+      hostContext: (): Object | undefined => this.getUIContext().getHostContext(),
+      onStateChange: (visible: boolean, phase: TalkCapsulePhase, zone: TalkReleaseZone, heard: string, transcribing: boolean, pulseStep: number): void => {
+        this.talkOverlayVisible = visible;
+        this.talkOverlayPhase = phase;
+        this.talkOverlayZone = zone;
+        this.talkOverlayHeard = heard;
+        this.talkOverlayTranscribing = transcribing;
+        this.talkOverlayPulse = pulseStep;
+      },
+      onSendText: (text: string, owner: string): void => {
+        if (owner !== this.dictationOwner() || !this.sendCurrent() || !this.composerAvailable()) return;
+        this.model.updateDraft(text);
+        void this.sendDraft();
+      },
+      onEditText: (text: string, owner: string): void => {
+        if (owner !== this.dictationOwner() || !this.sendCurrent() || !this.composerAvailable()) return;
+        this.model.updateDraft(text);
+        this.requestFocusSafely('chat.input', 60);
+      },
+      onAbandonText: (text: string, owner: string): void => {
+        if (!this.mounted || owner !== this.dictationOwner() || !this.admission() || !this.composerAvailable()) return;
+        this.model.updateDraft(text);
+      },
+      onSwitchKeyboard: (): void => {
+        this.requestFocusSafely('chat.input', 60);
+      }
+    };
+  }
+
   @Builder composer() {
     // The shell measures the decorated editor. Its extra paint area never changes editing layout or hit targets.
-    Stack() { this.composerContent() }.width('100%')
-      .onAreaChange((_: Area, area: Area) => {
-        this.composerFrameWidth = Number(area.width);
-        this.composerFrameHeight = Number(area.height);
-      })
-      .overlay(this.replyGlow(), {align:Alignment.TopStart,offset:{x:-COMPOSER_GLOW_OUTSET,y:-COMPOSER_GLOW_OUTSET}})
-      .overlay(this.talkFloatingOverlay(), { align: Alignment.TopStart })
+    if (this.voiceActiveHere()) {
+      VoiceBar({
+        model: this.model,
+        label: this.voiceBarLabel()
+      }).width('100%')
+    } else {
+      Stack() { this.composerContent() }.width('100%')
+        .onAreaChange((_: Area, area: Area) => {
+          this.composerFrameWidth = Number(area.width);
+          this.composerFrameHeight = Number(area.height);
+        })
+        .overlay(this.replyGlow(), {align:Alignment.TopStart,offset:{x:-COMPOSER_GLOW_OUTSET,y:-COMPOSER_GLOW_OUTSET}})
+        .overlay(this.talkFloatingOverlay(), { align: Alignment.TopStart })
+    }
   }
   @Builder composerContent() {
     Column({ space: Tokens.gap }) {
@@ -6009,6 +6084,54 @@ export struct Conversation {
             {height:this.pageSheetHeight(),showClose:false,dragBar:false,backgroundColor:Colors.surface,keyboardAvoidMode:SheetKeyboardAvoidMode.RESIZE_ONLY,
               onAppear:() => { this.measurePageSheet(); this.focusDraftPage(); },onWillDismiss:(action:DismissSheetAction) => { this.finishPageInput(); action.dismiss(); },
               onDisappear:() => this.draftPageGone()})
+            .parallelGesture(
+              LongPressGesture({ repeat: false, duration: 320 })
+                .onAction(() => {
+                  if (!this.expandedComposer() && !this.talkMode && this.composerAvailable() && !this.model.draft.trim()) {
+                    this.clearFocusTimer();
+                    this.inlineField.stopEditing();
+                    this.fieldHoldCatcher.begin(this.fieldHoldTouchX, this.fieldHoldTouchY, this.fieldHoldCallbacks());
+                  }
+                })
+            )
+            .onTouch((event: TouchEvent) => {
+              const t = event.touches[0];
+              if (!t) return;
+              if (event.type === TouchType.Down) {
+                this.fieldHoldTouchX = t.windowX;
+                this.fieldHoldTouchY = t.windowY;
+              } else if (this.fieldHoldCatcher.isActive()) {
+                if (event.type === TouchType.Move) {
+                  this.fieldHoldCatcher.move(t.windowX, t.windowY, this.fieldHoldCallbacks());
+                } else if (event.type === TouchType.Up) {
+                  this.fieldHoldCatcher.end(this.fieldHoldCallbacks());
+                } else if (event.type === TouchType.Cancel) {
+                  this.fieldHoldCatcher.cancel(this.fieldHoldCallbacks());
+                }
+              }
+            })
+            }
+            if (!this.expandedComposer() && !this.talkMode && this.composerAvailable() && this.device.canStartVoiceInChat(this.model)) {
+              Button({ type: ButtonType.Circle }) {
+                SymbolGlyph($r('sys.symbol.phone_fill'))
+                  .fontSize('18vp')
+                  .fontColor([this.toolInk()])
+              }
+              .attributeModifier(ButtonStyles.quiet)
+              .width(this.composerActionSize())
+              .height(this.composerActionSize())
+              .padding(0)
+              .responseRegion(ButtonStyles.touchRegion(this.composerActionSize()))
+              .accessibilityText(tr('voice_start'))
+              .bindTips(tr('voice_start'))
+              .enabled(this.active && !this.draftEditorOpen && !this.sending)
+              .onClick(() => {
+                Haptics.impactMedium();
+                this.clearFocusTimer();
+                this.inlineField.stopEditing();
+                this.device.startVoiceInChat(this.model).catch(() => {});
+              })
+              .id('chat.voice.start')
             }
           }.width('100%').alignItems(VerticalAlign.Center)
         }.id(this.editorAnchorId)
