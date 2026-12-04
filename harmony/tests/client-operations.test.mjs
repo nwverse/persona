@@ -17,7 +17,7 @@ registerHooks({
     if (specifier === '../core/SessionSnapshot' || context.parentURL?.endsWith('/SessionSnapshot.ts') && specifier === './TranscriptCache') return {url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true};
     if (specifier === '@kit.ArkTS') return {url:'client-boundary:'+specifier,shortCircuit:true};
     if (context.parentURL?.endsWith('/ClientModel.ets')) {
-      if (['./Wire', './AssistantView', './DemoRepository', './NavigationContext', './ChatDraftStore', './HubRepository', './MutationStore', './Compatibility', './InteractionDecision', '../core/ClientLocale', '../core/Domain', '../core/AgentEvents', '../core/ConversationPlan', '../core/ScopePolicy', '../core/StorageOwnership', '../core/MessageContent', '../core/MessageImageGallery', '../core/TranscriptCache', '../core/BackgroundActivity', '../core/ChatSendFeedback', '../core/DictationLanguage', './AgentAttention', './SessionArchive', './SessionRelations', '../core/WorkPresentation', '../core/HubModules', '../core/HubCompat', '../core/XiaoYiActions', '../core/NextSuggestions', '../core/RewindEdit', '../core/CountsView', '../core/NotificationSettings', '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation'].includes(specifier)) {
+      if (['./Wire', './AssistantView', './DemoRepository', './NavigationContext', './ChatDraftStore', './HubRepository', './MutationStore', './Compatibility', './InteractionDecision', '../core/ClientLocale', '../core/Domain', '../core/AgentEvents', '../core/ConversationPlan', '../core/ScopePolicy', '../core/StorageOwnership', '../core/MessageContent', '../core/MessageImageGallery', '../core/TranscriptCache', '../core/BackgroundActivity', '../core/ChatSendFeedback', '../core/DictationLanguage', './AgentAttention', './SessionArchive', './SessionRelations', '../core/WorkPresentation', '../core/HubModules', '../core/HubCompat', '../core/XiaoYiActions', '../core/NextSuggestions', '../core/RewindEdit', '../core/CountsView', '../core/NotificationSettings', '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation', '../core/IntegrationsV2', '../core/MultiComputerLaunch', '../core/ClaudeTakeover'].includes(specifier)) {
         const base = new URL(specifier, context.parentURL);
         return {url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true};
       }
@@ -35,11 +35,12 @@ registerHooks({
     if (context.parentURL?.endsWith('/InboxWorkspace.ets') || context.parentURL?.endsWith('/TodoWorkspace.ets') || context.parentURL?.endsWith('/TodoHubView.ets') || context.parentURL?.endsWith('/TodoViewWire.ets') || context.parentURL?.endsWith('/TodoPhoneSections.ets') || context.parentURL?.endsWith('/PhoneTodoDetailEditor.ets') ||
       context.parentURL?.endsWith('/MessageImage.ets') || context.parentURL?.endsWith('/RemoteDocument.ets')) {
       if (specifier === '@kit.ArkTS' || specifier === '../platform/HubTransport') return {url:'client-boundary:'+specifier,shortCircuit:true};
-      if (specifier === '../core/ConnectorThread' || specifier === '../core/InboxActions') return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
+      if (specifier === '../core/ConnectorThread' || specifier === '../core/InboxActions' || specifier === '../core/InboxFolders' || specifier === '../core/OutboundSenders') return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
       if (specifier.startsWith('.')) return {url:new URL(specifier.endsWith('.ets') || specifier.endsWith('.ts') ? specifier : specifier + '.ets',context.parentURL).href,shortCircuit:true};
     }
     if((context.parentURL?.endsWith('/SessionArchive.ets') || context.parentURL?.endsWith('/SessionRelations.ets')||context.parentURL?.endsWith('/NavigationContext.ets')||context.parentURL?.endsWith('/ChatDraftStore.ets')||context.parentURL?.endsWith('/Compatibility.ets'))&&specifier==='./Wire')return {url:new URL('./Wire.ets',context.parentURL).href,shortCircuit:true};
     if(context.parentURL?.endsWith('/QuestionWorkspace.ets') && specifier==='./Wire')return {url:new URL('./Wire.ets',context.parentURL).href,shortCircuit:true};
+    if (context.parentURL?.endsWith('.ets') && (specifier === '../core/OutboundSenders' || specifier === '../core/ItemsLoadRecovery')) return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
     if(context.parentURL?.endsWith('/AgentAttention.ets') || context.parentURL?.endsWith('/AgentViews.ets') || context.parentURL?.endsWith('/InteractionDecision.ets')&&specifier.startsWith('.'))return {url:new URL(specifier+'.ets',context.parentURL).href,shortCircuit:true};
     return next(specifier, context);
   },
@@ -2564,4 +2565,39 @@ test('ClientModel manages todosV2 default, CAS 409 conflict + X-Persona-Manager,
   assert.equal(model.todosV2Prefs.todos_v2_fold_children, false);
   model.event(JSON.stringify({ type: 'assistant_labs_seen', manager: 'work', labs_seen: ['todos_v2', 'other'] }));
   assert.deepEqual(model.labsSeen, ['todos_v2', 'other']);
+});
+
+test('ClientModel.updateHubAddresses enforces https://-only, max 8 alternates, canonical trailing slash, and refreshes active transport', async () => {
+  const model = new ClientModel();
+  const profile = new HubProfile('hub-net-1', 'Primary', 'https://hub.example.com/');
+  model.profile = profile;
+  model.profiles = [profile];
+  model.demo = false;
+  let saved = 0;
+  let selectedCalls = 0;
+  model.saveProfiles = async () => { saved++; };
+  model.selectProfile = async () => { selectedCalls++; };
+
+  // Reject http:// and malformed inputs
+  assert.equal(await model.updateHubAddresses('hub-net-1', ['http://insecure.example.com']), false);
+  assert.equal(await model.updateHubAddresses('hub-net-1', ['https://user:pass@hub.example.com']), false);
+  assert.equal(await model.updateHubAddresses('hub-net-1', ['https://hub.example.com/a/../b']), false);
+  assert.equal(saved, 0);
+
+  // Reject > 8 distinct alternate addresses
+  const nine = Array.from({ length: 9 }, (_, i) => `https://alt${i + 1}.hub.local`);
+  assert.equal(await model.updateHubAddresses('hub-net-1', nine), false);
+  assert.equal(saved, 0);
+
+  // Accept valid https:// alternates (<= 8), deduplicate primary & trailing slash, normalize trailing slash, and refresh transport
+  const ok = await model.updateHubAddresses('hub-net-1', [
+    'https://hub.example.com:443',
+    'https://alt1.hub.local',
+    'https://alt1.hub.local/',
+    'https://alt2.hub.local:8443/sub'
+  ]);
+  assert.equal(ok, true);
+  assert.deepEqual(model.profile.addresses, ['https://alt1.hub.local/', 'https://alt2.hub.local:8443/sub/']);
+  assert.equal(saved, 1);
+  assert.equal(selectedCalls, 1);
 });

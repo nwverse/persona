@@ -184,7 +184,7 @@ func (s *Service) putTodoExternalRun(ctx context.Context, id string, run assista
 		}
 		current.ExternalRun = cloneExternalRun(&normalized)
 		current.UpdatedAt = now
-		out = formatTodo(copyTodoLocked(current))
+		out = formatOwnedTodo(copyTodoLocked(current))
 		s.todos.mu.Unlock()
 	}
 	s.todos.writing.Unlock()
@@ -299,7 +299,7 @@ func (s *Service) clearTodoExternalRun(ctx context.Context, id string) (Todo, bo
 		return Todo{}, false, db.ErrTodoNotFound
 	}
 	if current.ExternalRun == nil {
-		out := formatTodo(copyTodoLocked(current))
+		out := formatOwnedTodo(copyTodoLocked(current))
 		s.todos.mu.RUnlock()
 		s.todos.writing.Unlock()
 		return out, false, nil
@@ -327,7 +327,7 @@ func (s *Service) clearTodoExternalRun(ctx context.Context, id string) (Todo, bo
 		if current.DoneAt == nil {
 			current.UpdatedAt = now
 		}
-		out = formatTodo(copyTodoLocked(current))
+		out = formatOwnedTodo(copyTodoLocked(current))
 		s.todos.mu.Unlock()
 	}
 	s.todos.writing.Unlock()

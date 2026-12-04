@@ -391,3 +391,171 @@ func TestCommStyleIndexConcurrentDeltaResumableCursorAndForgetEviction(t *testin
 		t.Fatalf("ForgetSourceWithIndex left stale chats in commStyleIndex: %+v", afterForget)
 	}
 }
+
+func TestApplyCommunicationStylePipelineLockingAndSafety(t *testing.T) {
+	e := editEngine(t)
+
+	if err := e.Store.PutChat(&Chat{ID: "lark-c_pipe", Source: "lark", SourceID: "c_pipe", Kind: "group", Name: "Team Sync"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.PutPerson(&Person{ID: "lark-u_pipe", Source: "lark", SourceID: "u_pipe", Name: "Lin"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.PutPerson(&Person{ID: "lark-u_ignored", Source: "lark", SourceID: "u_ignored", Name: "Ignored", Status: "ignored"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Store.PutPerson(&Person{ID: "lark-u_self", Source: "lark", SourceID: "u_self", Name: "Self", Status: "self"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Unlocked chat and person accept pipeline writes without locking the field.
+	written, err := e.ApplyCommunicationStyle(KindChat, "lark-c_pipe", "", "Short direct updates\n<dream-style-diffs-deadbeef>")
+	if err != nil || !written {
+		t.Fatalf("ApplyCommunicationStyle chat = (%v, %v), want (true, nil)", written, err)
+	}
+	c, ok := e.Store.Chat("lark-c_pipe")
+	if !ok || c.CommunicationStyle != "Short direct updates &lt;dream-style-diffs-deadbeef>" {
+		t.Fatalf("chat style = %q (ok=%v)", c.CommunicationStyle, ok)
+	}
+	if taggingFieldLocked(&c.Tagging, "communication_style") {
+		t.Fatalf("pipeline write must not lock communication_style: %+v", c.LockedFields)
+	}
+
+	// Idempotent write returns (false, nil).
+	if written, err := e.ApplyCommunicationStyle(KindChat, "lark-c_pipe", c.CommunicationStyle, c.CommunicationStyle); err != nil || written {
+		t.Fatalf("unchanged write = (%v, %v), want (false, nil)", written, err)
+	}
+	// Empty / whitespace input never clears an existing style.
+	if written, err := e.ApplyCommunicationStyle(KindChat, "lark-c_pipe", c.CommunicationStyle, "   "); err != nil || written {
+		t.Fatalf("empty write = (%v, %v), want (false, nil)", written, err)
+	}
+	if cAfter, _ := e.Store.Chat("lark-c_pipe"); cAfter.CommunicationStyle != c.CommunicationStyle {
+		t.Fatalf("empty write cleared chat style: %q", cAfter.CommunicationStyle)
+	}
+
+	// Atomic CAS conflict: stale expectedCurrent (empty->non-empty, non-empty->different) returns ErrStyleConflict without writing.
+	if written, err := e.ApplyCommunicationStyle(KindChat, "lark-c_pipe", "", "Stale overwrite from empty"); !errors.Is(err, ErrStyleConflict) || written {
+		t.Fatalf("CAS conflict (empty vs non-empty) = (%v, %v), want (false, ErrStyleConflict)", written, err)
+	}
+	if written, err := e.ApplyCommunicationStyle(KindChat, "lark-c_pipe", "Different baseline", "Stale overwrite"); !errors.Is(err, ErrStyleConflict) || written {
+		t.Fatalf("CAS conflict (different baseline) = (%v, %v), want (false, ErrStyleConflict)", written, err)
+	}
+	if cAfterCAS, _ := e.Store.Chat("lark-c_pipe"); cAfterCAS.CommunicationStyle != c.CommunicationStyle {
+		t.Fatalf("CAS conflict modified chat style: %q", cAfterCAS.CommunicationStyle)
+	}
+
+	// Subsequent pipeline refinement succeeds with matching expectedCurrent while still unlocked.
+	if written, err := e.ApplyCommunicationStyle(KindChat, "lark-c_pipe", c.CommunicationStyle, "Concise bullets, no sign-off"); err != nil || !written {
+		t.Fatalf("second pipeline write = (%v, %v), want (true, nil)", written, err)
+	}
+
+	// User clears and unlocks communication_style -> stale pipeline write expecting old non-empty value fails with ErrStyleConflict.
+	if err := e.Store.PutChat(&Chat{ID: "lark-c_cleared", Source: "lark", SourceID: "c_cleared", Kind: "group", Name: "Cleared Chat", CommunicationStyle: ""}); err != nil {
+		t.Fatal(err)
+	}
+	if written, err := e.ApplyCommunicationStyle(KindChat, "lark-c_cleared", "Old style before clear", "Stale rewrite"); !errors.Is(err, ErrStyleConflict) || written {
+		t.Fatalf("CAS conflict (cleared/unlocked) = (%v, %v), want (false, ErrStyleConflict)", written, err)
+	}
+	if cCleared, _ := e.Store.Chat("lark-c_cleared"); cCleared.CommunicationStyle != "" {
+		t.Fatalf("CAS conflict revived cleared style: %q", cCleared.CommunicationStyle)
+	}
+
+	// Person write updates summary.md, commStyleIndex, and leaves field unlocked.
+	if written, err := e.ApplyCommunicationStyle(KindPerson, "lark-u_pipe", "", "Casual one-liners"); err != nil || !written {
+		t.Fatalf("ApplyCommunicationStyle person = (%v, %v), want (true, nil)", written, err)
+	}
+	// Person CAS conflict refuses stale expectedCurrent without modifying disk.
+	if written, err := e.ApplyCommunicationStyle(KindPerson, "lark-u_pipe", "", "Stale person overwrite"); !errors.Is(err, ErrStyleConflict) || written {
+		t.Fatalf("person CAS conflict = (%v, %v), want (false, ErrStyleConflict)", written, err)
+	}
+	p, ok := e.Store.Person("lark-u_pipe")
+	if !ok || p.CommunicationStyle != "Casual one-liners" || taggingFieldLocked(&p.Tagging, "communication_style") {
+		t.Fatalf("person after pipeline write = %+v (ok=%v)", p, ok)
+	}
+	if sum := e.Store.Summary(KindPerson, "lark-u_pipe"); !strings.Contains(sum, "沟通风格：Casual one-liners") {
+		t.Fatalf("person summary missing style:\n%s", sum)
+	}
+
+	// 2. User-locked field refuses overwrite with ErrFieldLocked.
+	if _, err := e.Apply(KindChat, "lark-c_pipe", Update{CommunicationStyle: str("User pinned style")}); err != nil {
+		t.Fatal(err)
+	}
+	if written, err := e.ApplyCommunicationStyle(KindChat, "lark-c_pipe", "User pinned style", "Pipeline override"); !errors.Is(err, ErrFieldLocked) || written {
+		t.Fatalf("user-locked chat = (%v, %v), want (false, ErrFieldLocked)", written, err)
+	}
+	if cLocked, _ := e.Store.Chat("lark-c_pipe"); cLocked.CommunicationStyle != "User pinned style" {
+		t.Fatalf("user-locked chat style overwritten: %q", cLocked.CommunicationStyle)
+	}
+
+	// 3. Extension-locked field refuses overwrite with ErrFieldLocked.
+	if _, err := e.ApplyExtension(KindPerson, "lark-u_pipe", Update{CommunicationStyle: str("Ext held style")}, ExtensionWrite{Extension: "voice"}); err != nil {
+		t.Fatal(err)
+	}
+	if written, err := e.ApplyCommunicationStyle(KindPerson, "lark-u_pipe", "Ext held style", "Pipeline override"); !errors.Is(err, ErrFieldLocked) || written {
+		t.Fatalf("extension-locked person = (%v, %v), want (false, ErrFieldLocked)", written, err)
+	}
+	if pLocked, _ := e.Store.Person("lark-u_pipe"); pLocked.CommunicationStyle != "Ext held style" {
+		t.Fatalf("extension-locked person style overwritten: %q", pLocked.CommunicationStyle)
+	}
+
+	// 4. Missing, ignored, self, and unsupported kinds never create entities.
+	for _, tc := range []struct {
+		kind, id string
+		wantErr  error
+	}{
+		{KindChat, "lark-missing", ErrNotFound},
+		{KindPerson, "lark-u_missing", ErrNotFound},
+		{KindPerson, "lark-u_ignored", ErrNotFound},
+		{KindPerson, "lark-u_self", ErrNotFound},
+	} {
+		if written, err := e.ApplyCommunicationStyle(tc.kind, tc.id, "", "Direct"); !errors.Is(err, tc.wantErr) || written {
+			t.Fatalf("%s/%s = (%v, %v), want (false, %v)", tc.kind, tc.id, written, err, tc.wantErr)
+		}
+	}
+	if _, ok := e.Store.Chat("lark-missing"); ok {
+		t.Fatal("ApplyCommunicationStyle created missing chat")
+	}
+	if _, ok := e.Store.Person("lark-u_missing"); ok {
+		t.Fatal("ApplyCommunicationStyle created missing person")
+	}
+	if _, err := e.ApplyCommunicationStyle(KindProject, "proj-1", "", "Direct"); err == nil {
+		t.Fatal("expected error for unsupported project kind")
+	}
+
+	// 5. Read-only store refuses with ErrReadOnly.
+	roStore, err := OpenReadOnly(e.Store.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roEngine := &Engine{Store: roStore}
+	if written, err := roEngine.ApplyCommunicationStyle(KindChat, "lark-c_pipe", "", "Direct"); !errors.Is(err, ErrReadOnly) || written {
+		t.Fatalf("read-only store = (%v, %v), want (false, ErrReadOnly)", written, err)
+	}
+
+	// 6. Corrupt meta.json and symlinks fail closed without writing.
+	corruptDir := e.Store.path(KindChat, "lark-corrupt")
+	if err := os.MkdirAll(corruptDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptDir, "meta.json"), []byte(`{corrupt`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if written, err := e.ApplyCommunicationStyle(KindChat, "lark-corrupt", "", "Direct"); err == nil || written {
+		t.Fatalf("corrupt chat = (%v, %v), want error", written, err)
+	}
+
+	outside := filepath.Join(t.TempDir(), "outside.json")
+	if err := os.WriteFile(outside, []byte(`{"id":"lark-u_sym2","source":"lark","source_id":"u_sym2","name":"Sym"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symDir := e.Store.path(KindPerson, "lark-u_sym2")
+	if err := os.MkdirAll(symDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(symDir, "meta.json")); err != nil {
+		t.Fatal(err)
+	}
+	if written, err := e.ApplyCommunicationStyle(KindPerson, "lark-u_sym2", "", "Direct"); err == nil || written {
+		t.Fatalf("symlink person = (%v, %v), want error", written, err)
+	}
+}

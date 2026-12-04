@@ -90,6 +90,9 @@ func newRouteEnvBuilt(t *testing.T, st Store, leaders bool, server func(convs []
 	supervisor := "conv1"
 	setSettings(t, s, func(v *Settings) {
 		v.Main, v.MachineID = "conv1", "server"
+		// Exercise the full supervisor routing paths (leader, side and standalone Agents);
+		// ask_owner_test.go clears this field to verify the production default (main_only).
+		v.AgentCardSupervision = agentCardSupervisionAll
 		if leaders {
 			v.Leaders, supervisor = []string{"lead1"}, "lead1"
 		} else {
@@ -1674,9 +1677,10 @@ func TestAskSideConversationFallbacksAndEdgeCases(t *testing.T) {
 			want:    []string{"conv1"},
 		},
 		{
-			name:    "non_main_space",
+			// Custody (design section 3.3.2): a conversation in a space supervises the tasks it dispatched.
+			name:    "space_conversation_supervises",
 			session: &proto.Session{SessionID: "side1", MachineID: "server", Cwd: assistantHome, Assistant: true, Space: "health", Status: proto.StatusIdle},
-			want:    []string{"conv1"},
+			want:    []string{"side1"},
 		},
 		{
 			name: "runtime_without_supervision_policy",

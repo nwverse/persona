@@ -260,6 +260,25 @@ function errorCode(body: string, path: string, method: string, status: number): 
 }
 
 export class HubTransport {
+  private static sessionPathPreference: rcp.SessionPathPreference = 'auto';
+  static setSessionPathPreference(preference: rcp.SessionPathPreference): void {
+    if (preference === 'auto' || preference === 'mptcp' || preference === 'cellular-if-could') {
+      HubTransport.sessionPathPreference = preference;
+    }
+  }
+  static getSessionPathPreference(): rcp.SessionPathPreference {
+    return HubTransport.sessionPathPreference;
+  }
+  private createRcpSession(): rcp.Session {
+    const preference = HubTransport.sessionPathPreference;
+    if (!this.proxy && preference !== 'auto') {
+      try {
+        const config: rcp.SessionConfiguration = { sessionPathPreference: preference };
+        return rcp.createSession(config);
+      } catch (_) {}
+    }
+    return rcp.createSession();
+  }
   private readonly endpoint: ParsedEndpoint;
   private readonly hubId: string;
   private readonly token: string;
@@ -433,7 +452,7 @@ export class HubTransport {
       if (!/^[A-Za-z0-9._:-]{1,128}$/.test(opId)) throw new Error('invalid_operation_id');
       headers['X-Persona-Op-Id'] = opId; headers[legacyOperationHeader] = opId;
     }
-    const session = rcp.createSession(); this.requests.add(session);
+    const session = this.createRcpSession(); this.requests.add(session);
     const request = new rcp.Request(target, verb as rcp.HttpMethod, headers, body);
     // Long-running machine endpoints: zip/copy (10m), worktree add/create/remove/delete (165s),
     // file write/mkdir/content (2m), git pull (100s), and close_finished (60s).
@@ -444,11 +463,27 @@ export class HubTransport {
       (verb === 'PUT' && /^\/api\/v1\/machines\/[^/]+\/files\/content$/.test(pathOnly));
     const pullRequest = verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/git\/pull$/.test(pathOnly);
     const closeFinishedRequest = verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/panes\/close_finished$/.test(pathOnly);
+    const storageLongRequest = verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/(storage\/trash\/purge|cleanup)$/.test(pathOnly);
+    const doctorFixRequest = verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/doctor\/fix$/.test(pathOnly);
+    const storageTrashRequest = verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/storage\/trash$/.test(pathOnly);
+    const offloadRunRequest = verb === 'POST' && /^\/api\/v1\/extensions\/[^/]+\/-\/offload\/[^/]+\/run$/.test(pathOnly);
+    const doctorOrPhoneScreenRequest = (verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/computer\/phone-screen$/.test(pathOnly)) ||
+      (verb === 'GET' && /^\/api\/v1\/machines\/[^/]+\/doctor$/.test(pathOnly));
+    const machineOpsMidRequest = (verb === 'GET' && /^\/api\/v1\/machines\/[^/]+\/(desktop|computer)$/.test(pathOnly)) ||
+      (verb === 'PUT' && /^\/api\/v1\/machines\/[^/]+\/(computer|engine)$/.test(pathOnly)) ||
+      (verb === 'POST' && /^\/api\/v1\/machines\/[^/]+\/(computer\/(install|grant|cancel|lock|unlocking)|storage\/trash\/undo)$/.test(pathOnly));
+    const clipboardOrInventoryRequest = ((verb === 'GET' || verb === 'PUT' || verb === 'POST') &&
+      /^\/api\/v1\/machines\/[^/]+\/(?:computer\/)?clipboard$/.test(pathOnly)) ||
+      (verb === 'GET' && /^\/api\/v1\/extensions\/[^/]+\/-\/offload\/[^/]+\/inventory$/.test(pathOnly));
     const responseTimeout = fileLongRequest ? 600000
       : worktreeRequest ? 165000
-      : fileEditRequest ? 120000
+      : (fileEditRequest || storageLongRequest) ? 120000
       : pullRequest ? 100000
-      : closeFinishedRequest ? 60000
+      : doctorFixRequest ? 65000
+      : (closeFinishedRequest || storageTrashRequest) ? 60000
+      : (offloadRunRequest || doctorOrPhoneScreenRequest) ? 50000
+      : machineOpsMidRequest ? 35000
+      : clipboardOrInventoryRequest ? 25000
       : transferTimeout;
     request.configuration = { transfer: { autoRedirect: false, timeout: { connectMs: REQUEST_TIMEOUT_MS, transferMs: responseTimeout, inactivityMs: responseTimeout } },
       security: { remoteValidation: this.pin ? (context: rcp.ValidationContext) => this.validateContextPin(context) : 'system' } };
@@ -475,7 +510,7 @@ export class HubTransport {
       if (denied) throw new HttpFailure(denied.status, denied.code, !['GET','HEAD'].includes(verb) && denied.status >= 200 && denied.status < 300);
       if (response.statusCode >= 300 && response.statusCode < 400) throw new HttpFailure(response.statusCode, 'redirect_refused');
       const text = response.statusCode < 200 || response.statusCode >= 300 ? utf8String(bytes, false) : '';
-      if (response.statusCode === 202 && !['GET', 'HEAD'].includes(verb) && !acceptTransfer) {
+      if (response.statusCode === 202 && !['GET', 'HEAD'].includes(verb) && !acceptTransfer && !offloadRunRequest) {
         const state = messagePost ? heldReceipt202(utf8String(bytes, false), opId) : 'pending';
         if (state !== 'held') throw new HttpFailure(202, state === 'unknown' ? 'result_unknown' : 'pending', true, state === 'pending');
       }

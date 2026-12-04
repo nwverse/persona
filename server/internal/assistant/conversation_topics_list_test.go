@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -180,9 +182,20 @@ func TestConversationTopicsListProjectionSingleBatchAndHonestFailure(t *testing.
 }
 
 func TestConversationTopicsListProjectionRealPostgresEndToEnd(t *testing.T) {
-	s, f, d, _ := historyFixture(t)
+	d := todoTestDB(t)
 	ctx := t.Context()
 	now := time.Now().UTC()
+
+	// Use the fleet-enabled manager wiring (matching production assistant.New in main.go) so
+	// viewWithSettingsAndTopics decorates conversations via decorateInventory with persisted
+	// archive state and tags published through fleetTakeSnapshot.
+	ft := newFleetTestOn(t, d)
+	ft.d.add("server", "Server")
+	ft.f.hello.Assistant.MachineID = "server"
+	ft.f.hello.Assistant.Machines = []string{"server"}
+	ft.f.devices = []Device{{ID: "server", Name: "Server", Home: "/home/u"}}
+	setSettings(t, ft.s, func(v *Settings) { v.MachineID = "server" })
+	s := ft.s
 
 	for _, sid := range []string{"chat-pending", "chat-resolved", "chat-empty", "chat-archived"} {
 		if err := d.AdoptConversation(ctx, "server", sid, "seg-"+sid, "claude", "h-"+sid); err != nil {
@@ -192,12 +205,15 @@ func TestConversationTopicsListProjectionRealPostgresEndToEnd(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	f.setSessions("server",
+	ft.sessions("server",
 		proto.Session{MachineID: "server", SessionID: "chat-pending", Assistant: true, Status: proto.StatusIdle, Title: "Release prep", Cwd: "/home/u/.persona/assistant"},
 		proto.Session{MachineID: "server", SessionID: "chat-resolved", Assistant: true, Status: proto.StatusIdle, Title: "Done review", Cwd: "/home/u/.persona/assistant"},
 		proto.Session{MachineID: "server", SessionID: "chat-empty", Assistant: true, Status: proto.StatusIdle, Title: "Quick hi", Cwd: "/home/u/.persona/assistant"},
-		proto.Session{MachineID: "server", SessionID: "chat-archived", Assistant: true, Archived: true, Status: proto.StatusIdle, Title: "Old pending", Cwd: "/home/u/.persona/assistant"},
+		proto.Session{MachineID: "server", SessionID: "chat-archived", Assistant: true, Status: proto.StatusIdle, Title: "Old pending", Cwd: "/home/u/.persona/assistant"},
 	)
+	if _, err := s.setArchived(ctx, "server", "chat-archived", true, titleByUser); err != nil {
+		t.Fatal(err)
+	}
 
 	// Seed chat-pending with 2 live needs_action + 1 live resolved + 1 tombstoned needs_action.
 	pendingKey := db.AssistantConversationTopicKey{MachineID: "server", Space: "", LogicalConversationID: "chat-pending"}
@@ -265,6 +281,12 @@ func TestConversationTopicsListProjectionRealPostgresEndToEnd(t *testing.T) {
 	for i := range unfiltered {
 		byID[unfiltered[i].SessionID] = &unfiltered[i]
 	}
+	if len(unfiltered) != 3 || byID["chat-archived"] != nil {
+		t.Fatalf("unfiltered active conversations = %+v, want 3 non-archived chats", unfiltered)
+	}
+	if byID["chat-pending"].Tags == nil || !slices.Equal(*byID["chat-pending"].Tags, []string{"release"}) {
+		t.Fatalf("chat-pending tags = %+v, want [release]", byID["chat-pending"].Tags)
+	}
 	if sum := byID["chat-pending"].TopicSummary(); sum == nil || sum.NeedsAction != 2 || sum.Resolved != 1 || sum.Total != 3 || sum.Freshness != "fresh" || sum.Version != 2 {
 		t.Fatalf("chat-pending summary = %+v", sum)
 	}
@@ -285,6 +307,10 @@ func TestConversationTopicsListProjectionRealPostgresEndToEnd(t *testing.T) {
 		t.Fatalf("?archived=1&topics=needs_action len = %d, want 2: %+v", len(withArchived), withArchived)
 	}
 
+	byTag := readList("?tag=release")
+	if len(byTag) != 1 || byTag[0].SessionID != "chat-pending" {
+		t.Fatalf("?tag=release = %+v, want [chat-pending]", byTag)
+	}
 	byTagAndTopics := readList("?tag=release&topics=needs_action")
 	if len(byTagAndTopics) != 1 || byTagAndTopics[0].SessionID != "chat-pending" {
 		t.Fatalf("?tag=release&topics=needs_action = %+v", byTagAndTopics)

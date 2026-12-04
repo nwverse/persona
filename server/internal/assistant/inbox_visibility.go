@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -803,7 +804,86 @@ func ownerStyleItemMatchesConversation(it *InboxItem, wantFamily string, chats [
 		}
 	}
 	for _, c := range chats {
-		if it.Connector != nil && it.Connector.Thread != "" && it.Connector.Thread == c.SourceID && it.Source == kbChatConnector(c) {
+		if it.Connector != nil && it.Connector.Thread != "" && it.Connector.Thread == c.SourceID && it.Source == knowledge.ChatConnector(c) {
+			return true
+		}
+	}
+	return false
+}
+
+// ownerStyleHasBotInboxItem reports whether any InboxItem matching the target conversation
+// or contact is classified as KindBot. Fails closed if the inbox store cannot be loaded.
+func (s *Service) ownerStyleHasBotInboxItem(ctx context.Context, target ownerStyleTarget, chats []*kb.Chat, targetIDs map[string]bool) bool {
+	if err := s.inboxReady(ctx); err != nil {
+		return true
+	}
+	wantFamily := outboundChannelFamily(target.source)
+	if isLarkFamilySource(target.source) {
+		wantFamily = "lark"
+	}
+	b := &s.inbox
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, it := range b.items {
+		if it == nil || it.Kind != KindBot {
+			continue
+		}
+		if ownerStyleItemMatchesConversation(it, wantFamily, chats, targetIDs, target.contactID) {
+			return true
+		}
+		if wantFamily == "lark" && it.Lark != nil && !it.Lark.IsGroup {
+			if sender := strings.TrimSpace(it.Lark.SenderID); sender != "" && (targetIDs[sender] || (target.contactID != "" && sender == target.contactID)) {
+				return true
+			}
+		}
+		if it.Connector != nil {
+			itemFamily := outboundChannelFamily(it.Source)
+			if isLarkFamilySource(it.Source) {
+				itemFamily = "lark"
+			}
+			if wantFamily == "" || itemFamily == wantFamily {
+				if sender := unambiguousConnectorSender(it.Connector.Tags); sender != "" && (targetIDs[sender] || (target.contactID != "" && sender == target.contactID)) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// ownerStyleInboxItemIDExcluded reports whether a specific inbox item (e.g. an OriginInbox
+// session's Ref) or any member of its merge component is visibility-excluded or linked to a
+// blocked session/todo. Fails closed if the inbox store cannot be loaded.
+func (s *Service) ownerStyleInboxItemIDExcluded(ctx context.Context, itemID string, visCfg *assistantwire.InboxVisibilityConfig) bool {
+	itemID = strings.TrimSpace(itemID)
+	if itemID == "" {
+		return false
+	}
+	if err := s.inboxReady(ctx); err != nil {
+		return true
+	}
+	todoIDs := map[string]bool{}
+	sessions := map[ownerStyleSessionRef]bool{}
+	visited := map[string]bool{}
+	b := &s.inbox
+	b.mu.Lock()
+	seed := b.items[itemID]
+	excluded := seed != nil && collectOwnerStyleComponentLocked(b, seed, nil, visCfg, visited, todoIDs, sessions)
+	b.mu.Unlock()
+	if excluded {
+		return true
+	}
+	for ref := range sessions {
+		if s.ownerStyleSessionBlocked(ctx, ref.machine, ref.session) {
+			return true
+		}
+	}
+	for todoID := range todoIDs {
+		t, ok, err := s.todo(ctx, todoID)
+		if err != nil {
+			return true
+		}
+		if ok && s.ownerStyleTodoBlocked(ctx, t) {
 			return true
 		}
 	}

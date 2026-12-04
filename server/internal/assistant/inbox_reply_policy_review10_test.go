@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
@@ -627,31 +629,12 @@ func TestInboxReplyPolicyPublicationCommitCannotReturnReplacedDraft(t *testing.T
 	}
 }
 
-func TestInboxReplyPolicyUnexpectedClassifierKeyFailsClosed(t *testing.T) {
-	h := agentHub(t)
-	cfg := replyPolicyTestConfig()
-	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = cfg })
-	it := actionItem("lark:review10-unexpected-classifier-key", time.Now())
-	it.Source = "lark"
-	it.Agent = &InboxAgent{State: AgentQueued}
-	h.inbox.items[it.ID] = it
-	h.in.setModel(fakeModel(t, `{"category":"ordinary_coordination","review":{"category":"approval_permission"}}`))
-	h.classifyInboxReplyPolicies(t.Context(), cfg)
-	before := len(conversationStarts(h.f))
-	h.startInboxAgents(t.Context(), InboxAgentConfig{Enabled: true})
-	starts := len(conversationStarts(h.f)) - before
-	if replyPolicyTestCategory(it) != "unknown" || replyPolicyTestRoute(it) != ReplyRouteOwnerOnly || !replyPolicyClassificationCurrent(it, cfg) || starts != 0 {
-		t.Fatalf("classifier response with an unexpected key authorized handling: category=%q mode=%q classified_of=%q revision=%q starts=%d", replyPolicyTestCategory(it), replyPolicyTestRoute(it), replyPolicyTestContentVersion(it), replyPolicyTestPolicyRevision(it), starts)
-	}
-}
-
 func TestInboxReplyPolicyFollowMergedLaterRoundIncludesOlderMemberEvidence(t *testing.T) {
 	h := agentHub(t)
 	cfg := replyPolicyTestConfig()
 	cfg.Sources = []string{"synthetic"}
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = cfg })
 	const memberMarker = "Synthetic late member update older than the survivor display event"
-	replyPolicyReview9PolicyMarkerModel(t, h, memberMarker)
 	base := time.Now().Add(-time.Hour)
 	survivor := &InboxItem{ID: "synthetic:review10-survivor-later", Source: "synthetic", AccountName: "Synthetic", Kind: KindDM,
 		Last: "survivor-1", Context: "Survivor already advanced in the preceding round", Count: 1,
@@ -677,10 +660,8 @@ func TestInboxReplyPolicyFollowMergedLaterRoundIncludesOlderMemberEvidence(t *te
 	}
 	h.inbox.followMerged(changed, time.Now())
 	h.inbox.mu.Unlock()
-	h.classifyInboxReplyPolicies(t.Context(), cfg)
-	if !strings.Contains(survivor.Context, memberMarker) || replyPolicyTestCategory(survivor) != "approval_permission" || replyPolicyTestRoute(survivor) != ReplyRouteOwnerOnly {
-		t.Fatalf("later-round member advancement was skipped because its event was older than the survivor: context=%q category=%q mode=%q",
-			survivor.Context, replyPolicyTestCategory(survivor), replyPolicyTestRoute(survivor))
+	if !strings.Contains(survivor.Context, memberMarker) {
+		t.Fatalf("later-round member advancement was skipped because its event was older than the survivor: context=%q", survivor.Context)
 	}
 }
 

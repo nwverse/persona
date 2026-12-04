@@ -88,6 +88,8 @@ type Options struct {
 	Assistant func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error)
 	// AssistantEvent tells the assistant an event the hub used to send it (feishu.owner).
 	AssistantEvent func(event string, params json.RawMessage)
+	// WebBundleReviewer selects the owner's isolated reviewer on this manager.
+	WebBundleReviewer func(context.Context) (string, func(context.Context, extwire.WebBundleReviewRun) extwire.WebBundleReviewResult, error)
 	// AssistantSocket serves the assistant's WebSocket routes (assistantwire.SocketRoutes: a meeting's audio socket),
 	// which the hub relays here over a relay stream like the extensions' routes; nil: they are 404 (tests).
 	AssistantSocket http.HandlerFunc
@@ -96,6 +98,9 @@ type Options struct {
 	TranscriptionChanged func()
 	// TracksChanged invalidates the headless track registry after extension contributions change.
 	TracksChanged func()
+	// MCPToolsChanged tells the assistant its extensions' tools may have changed, so running personad mcp processes
+	// list them again (assistant_tools.go). It is invoked only when the offered tool set's key actually changes.
+	MCPToolsChanged func()
 	// DialRelay opens the hub's relay channel with query.
 	DialRelay func(ctx context.Context, query string) (*websocket.Conn, error)
 	// Connected says whether the bus is up now (nil: always), and Connection which connection it is: a comparable
@@ -143,9 +148,13 @@ type Manager struct {
 	browserBackends browserRegistry
 	// iphoneTurns: one iphone_do at a time per iPhone, across conversations (iphone.go, iphoneTurn).
 	iphoneTurns sync.Map
+	// iphoneFollowup: bounded follow-up status refreshes while a paired iPhone is "connecting" (iphone.go).
+	iphoneFollowup iphoneFollowup
 	// serving: the requests the hub relayed to the extensions being served now, a WebSocket (a voice call, an
 	// extension's live view) for as long as it is open (Serving).
 	serving atomic.Int64
+	// mcpToolsKey is the last offered extensions' assistant-tools key (assistant_tools.go); an atomic.Value of string.
+	mcpToolsKey atomic.Value
 
 	opts          Options
 	cfg           *Config
@@ -156,7 +165,8 @@ type Manager struct {
 	sourceSyncNow func() time.Time // test clock for source observations
 	secret        *secretkey.Box
 
-	ctx context.Context
+	ctx           context.Context
+	webBundleUses webBundleUses
 
 	// cloud is the cloud hosts' bindings lock and start-and-reconnects (extension_cloud.go).
 	cloud cloudState
@@ -167,10 +177,14 @@ type Manager struct {
 	connectorSettingsPending atomic.Bool
 	larkCLIRefreshMu         sync.Mutex
 	larkCLIRecovery          larkCLIRecovery
-	imessageSettingsMu       imessageContextLock
-	imessageArchive          imessageArchiveFence
-	imessageAIPending        atomic.Bool
-	subs                     *subscriptions.Service // source subscriptions (subscriptions.go); nil until Run
+	// imessageSettingsMu serializes the Messages settings/delete transitions with applyIMessage. Lock order:
+	// imessageSettingsMu first, then connectorChange(imessage).mu (the per-id connector preference lock); never the
+	// reverse. addExtensionConnector and removeExtensionConnector hold connectorChange(imessage).mu and deliberately
+	// do not take this lock; removeExtensionConnector re-runs applyIMessage only after releasing it.
+	imessageSettingsMu imessageContextLock
+	imessageArchive    imessageArchiveFence
+	imessageAIPending  atomic.Bool
+	subs               *subscriptions.Service // source subscriptions (subscriptions.go); nil until Run
 	// subsLive is subs once it runs, for the connectors' events, which start before it (connectorChanged).
 	subsLive         atomic.Pointer[subscriptions.Service]
 	connectorsOff    sync.Map // connector ID -> true for connectors that default to off

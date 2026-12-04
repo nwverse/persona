@@ -313,9 +313,14 @@ func iphoneProbeDevice(ctx context.Context, l iphoneLink, fresh bool) proto.IPho
 		return d
 	case !l.Paired:
 		return d
+	case l.State == "idle" && !fresh && l.ErrorCode != "":
+		// Already tried and parked after a failure: surface the last failure on passive status reads
+		// instead of endlessly re-triggering a new 10-minute connect cycle (#22224).
+		d.Note, d.Code = iphoneNote(l.ErrorCode), iphoneCode(l.ErrorCode)
+		return d
 	case l.State == "idle":
-		// Asked about while the extension is on: its session starts, so the next look finds it connected. Starting it
-		// sends nothing to the iPhone but the session's own checks.
+		// Asked about while the extension is on (first time, or an explicit active probe): start its session so the
+		// next look finds it connected. Starting it sends nothing to the iPhone but the session's own checks.
 		_ = iphones.Connect(l.ID)
 		d.Note, d.Code = iphoneNoteConnecting, "connecting"
 		return d

@@ -142,7 +142,9 @@ func (h *Hub) routes() http.Handler {
 	h.runtimeCLIRoutes(api)
 	// What the center serves: its own apps' requests and those the members pass on (peer_http.go), whose source the
 	// member judged (no gate here for them). A member passes everything but its own few routes on (memberForward).
-	centerAPI := h.centerSharing(h.auth(h.quiesceGate(h.extensionAPIs(jsonRouteErrors(api), api))))
+	authedAPI := h.quiesceGate(h.extensionAPIs(jsonRouteErrors(api), api))
+	h.mesh.localAuthedAPI.Store(authedAPI)
+	centerAPI := h.centerSharing(h.auth(authedAPI))
 	h.mesh.centerAPI.Store(centerAPI)
 	appAPI := h.gate(h.memberForward(centerAPI))
 	h.busRoutes(mux)
@@ -266,7 +268,9 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 		}
 		var p principal
 		var ok, sure bool
-		if ext {
+		if forwardedLocal(r) {
+			p, ok = principal{Role: roleFull}, true
+		} else if ext {
 			p, ok, p.extOpens, p.extScope, sure = h.authorizeExtension(r.Context(), tok, r)
 		} else {
 			var err error
@@ -375,6 +379,7 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 		if refuseMessagingWrite(w, r, p) {
 			return
 		}
+		notePeerAuth(r.Context(), p)
 		r = r.WithContext(context.WithValue(r.Context(), principalKey{}, p))
 		if p.PairHash != "" && r.URL.Path == "/api/v1/ws" {
 			ctx, cancel := h.pairContext(r.Context(), p)
@@ -431,10 +436,11 @@ func (s *statusWriter) Lang() i18n.Lang { return s.lang }
 // Unwrap lets websocket.Accept reach the underlying Hijacker.
 func (s *statusWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }
 
-// logRequests logs failed and slow requests (method, path, status, time; never the query, body or token) under
+// logRequests logs failed and slow requests (method, path, query shape, status, time) under
 // a request id: the app's X-Client-Request-Id when it sent one, which it shows next to a server error, else a new
-// one. Every response carries it as X-Request-Id. A server error's line also says the code and the error the hub
-// answered with (loggedError): without them a 502 left nothing to go on (#13468).
+// one. The query shape shows parameter names and small scalars for allowlisted paging and read options.
+// Every response carries X-Request-Id. A server error's line also says the code and the error the hub answered with
+// (loggedError): without them a 502 left nothing to go on (#13468).
 func logRequests(h *Hub, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -453,7 +459,10 @@ func logRequests(h *Hub, next http.Handler) http.Handler {
 		next.ServeHTTP(sw, r)
 		// Auth and ingress refusals are logged by securityError (masked, rate limited), WebSocket ones included.
 		if !sw.securityFailure && (sw.status >= 400 || (!longLived(r) && time.Since(start) > 2*time.Second)) {
-			path := loggedPath(r.URL.Path)
+			path, hideQuery := requestLogPath(r.URL.Path)
+			if !hideQuery {
+				path += loggedQueryShape(r.URL.RawQuery)
+			}
 			why := ""
 			if sw.status >= 500 {
 				why = sw.why
@@ -508,11 +517,17 @@ func loggedError(body map[string]any) string {
 	return b.String()
 }
 
-// loggedPath is a request's path as the log may show it: an install code in /i/<code> (a credential) is masked.
+// loggedPath is a request's path as the log may show it, with share capabilities and install codes masked.
 func loggedPath(p string) string {
+	path, _ := requestLogPath(p)
+	return path
+}
+
+// requestLogPath also tells the request logger when to omit the query on a credential-bearing route.
+func requestLogPath(p string) (path string, hideQuery bool) {
 	for _, prefix := range []string{"/share/", publicSharePrefix} {
 		if strings.HasPrefix(p, prefix) {
-			return prefix + "<capability>"
+			return prefix + "<capability>", true
 		}
 	}
 	if rest, ok := strings.CutPrefix(p, installScriptPath); ok {
@@ -521,10 +536,11 @@ func loggedPath(p string) string {
 			if tail != "" {
 				tail = "/" + tail
 			}
-			return installScriptPath + "<code>" + tail
+			return installScriptPath + "<code>" + tail, true
 		}
+		return p, true
 	}
-	return p
+	return p, false
 }
 
 // longLived requests (WebSockets, a plugin's sockets and streams, a meeting's audio socket, a forwarded port's
@@ -743,6 +759,7 @@ func (h *Hub) sessionItems(w http.ResponseWriter, r *http.Request, m *Machine) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
+	defer h.enterForegroundRead(m)()
 	if userInputs {
 		var index proto.UserInputIndex
 		if err := m.call(ctx, "session.items", params, &index); err != nil {
@@ -834,6 +851,7 @@ func (h *Hub) noteInlineViewPage(machine, sid string, items []proto.Item, histor
 func (h *Hub) sessionItemFull(w http.ResponseWriter, r *http.Request, m *Machine) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
+	defer h.enterForegroundRead(m)()
 	params := map[string]any{"session_id": r.PathValue("sid"), "item_id": r.PathValue("iid")}
 	strict := r.URL.Query().Get("strict") == "1"
 	if strict {
@@ -866,6 +884,7 @@ func (h *Hub) sessionItemFull(w http.ResponseWriter, r *http.Request, m *Machine
 func (h *Hub) sessionImage(w http.ResponseWriter, r *http.Request, m *Machine) {
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
+	defer h.enterForegroundRead(m)()
 	var img proto.Image
 	if err := m.call(ctx, "session.image", map[string]any{"session_id": r.PathValue("sid"), "item_id": r.PathValue("iid")}, &img); err != nil {
 		callErr(w, r, err)
@@ -2462,6 +2481,7 @@ const backlogPages = 8
 func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string, since int) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	defer h.enterForegroundRead(m)()
 	c.mu.Lock()
 	lazy, fold := c.lazy, c.fold
 	c.mu.Unlock()

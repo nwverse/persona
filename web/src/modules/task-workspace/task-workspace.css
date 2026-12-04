@@ -35,27 +35,29 @@
   flex: 1 1 auto;
   background: var(--page);
   overflow: hidden;
+}
+
+.tw-board-pane[data-split-pane="true"] {
+  flex: 0 0 var(--tasks-split-w, 284px);
+  width: var(--tasks-split-w, 284px);
+  max-width: 480px;
+}
+
+.tw-board-pane[data-rail-animating="true"] {
   transition:
     flex-basis 200ms var(--ease-out-strong),
     width 200ms var(--ease-out-strong),
-    opacity 160ms var(--ease-out-strong),
-    border-color 160ms var(--ease-out-strong);
+    opacity 160ms var(--ease-out-strong);
 }
 
-@container (min-width: 900px) {
-  .tw-board-pane {
-    flex: 0 0 380px;
-    width: 380px;
-    max-width: 420px;
-    border-right: 1px solid var(--line);
-  }
+.tw-board-pane:has(+ [data-dragging]) {
+  transition: none;
 }
 
 .tw-board-pane[data-collapsed="true"] {
   flex: 0 0 0px;
   width: 0px;
   min-width: 0px;
-  border-right-color: transparent;
   opacity: 0;
   pointer-events: none;
 }
@@ -87,12 +89,13 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   height: 56px;
   box-sizing: border-box;
-  padding: 0 14px;
+  padding: 0 10px 0 12px;
   border-bottom: 1px solid var(--line);
   flex-shrink: 0;
+  container-type: inline-size;
 }
 
 .tw-toolbar {
@@ -675,10 +678,14 @@
   min-width: 0;
 }
 
+.tw-dir-section + .tw-dir-section {
+  margin-top: 10px;
+}
+
 .tw-dir-row {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 0;
   min-width: 0;
   border-radius: var(--radius-control);
   padding-right: 2px;
@@ -693,11 +700,11 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
+  width: 16px;
   height: 28px;
   flex-shrink: 0;
-  border-radius: var(--radius-control);
-  color: var(--ink-2);
+  border-radius: var(--radius-chip);
+  color: var(--ink-3);
   background: transparent;
   cursor: pointer;
   transition: background-color 140ms ease, color 140ms ease;
@@ -714,7 +721,7 @@
 }
 
 .tw-dir-chevron-spacer {
-  width: 24px;
+  width: 16px;
   height: 28px;
   flex-shrink: 0;
 }
@@ -722,14 +729,14 @@
 .tw-dir-title-btn {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
   flex: 1 1 0%;
   min-height: 28px;
-  padding: 3px 6px 3px 4px;
+  padding: 3px 6px 3px 2px;
   border-radius: var(--radius-control);
   background: transparent;
-  color: var(--ink-2);
+  color: var(--ink);
   text-align: left;
   cursor: pointer;
   transition: background-color 140ms ease, color 140ms ease;
@@ -779,14 +786,14 @@
 .tw-section-header {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   width: 100%;
   min-width: 0;
   min-height: 28px;
-  padding: 3px 8px;
+  padding: 3px 6px 3px 3px;
   border-radius: var(--radius-control);
   background: transparent;
-  color: var(--ink-2);
+  color: var(--ink);
   text-align: left;
   cursor: pointer;
   transition: background-color 140ms ease, color 140ms ease;
@@ -806,22 +813,24 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding-left: 8px;
+  margin-left: 8px;
+  padding-left: 12px;
   padding-top: 2px;
+  border-left: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
 }
 
 .tw-tree-children {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  margin-left: 16px;
+  margin-left: 12px;
   margin-top: 2px;
   padding-left: 8px;
   border-left: 1px solid var(--line);
 }
 
 .tw-tree-children-deep {
-  margin-left: 12px;
+  margin-left: 10px;
 }
 
 .tw-task-row {
@@ -829,7 +838,7 @@
   display: flex;
   min-width: 0;
   border-radius: var(--radius-control);
-  padding: 6px 8px;
+  padding: 5px 8px;
   cursor: pointer;
   transition: background-color 140ms ease;
 }
@@ -1458,27 +1467,77 @@
 .tw-orch-root {
   display: flex;
   flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.tw-relations-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
-  margin-top: 4px;
-  padding-top: 8px;
-  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+
+.tw-relations-tablist {
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 2px;
+  border-radius: var(--radius-control);
+  box-shadow: var(--shadow-hairline);
+  flex-shrink: 0;
+}
+
+.tw-relations-tab-thumb {
+  border-radius: var(--radius-chip);
+}
+
+.tw-relations-tab-btn {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--radius-chip);
+  font-size: var(--text-submeta);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  color: var(--ink-2);
+  transition: color 140ms ease;
+}
+
+.tw-relations-tab-btn:hover,
+.tw-relations-tab-btn[data-selected="true"] {
+  color: var(--ink);
+}
+
+.tw-relations-tab-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
 }
 
 .tw-orch-panel {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 10px 12px;
-  border-radius: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-control);
   border: 1px solid var(--line);
-  background: var(--page);
+  background: var(--surface);
   min-width: 0;
 }
 
 .tw-hierarchy-tree {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 7px;
+  min-width: 0;
 }
 
 .tw-hierarchy-row {
@@ -1486,11 +1545,76 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
-  font-size: var(--text-submeta);
+  font-size: var(--text-label);
 }
 
+.tw-hierarchy-parent-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.tw-hierarchy-parent-wrap[data-depth="1"],
 .tw-hierarchy-row[data-depth="1"] {
-  padding-left: 10px;
+  padding-left: 12px;
+}
+
+.tw-hierarchy-row[data-depth="2"] {
+  padding-left: 24px;
+}
+
+.tw-hierarchy-current {
+  padding-block: 4px;
+  padding-right: 8px;
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--accent-tint) 42%, transparent);
+}
+
+.tw-hierarchy-parent-details {
+  padding-left: 18px;
+  min-width: 0;
+}
+
+.tw-hierarchy-parent-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  list-style: none;
+  font-size: var(--text-submeta);
+  font-weight: 500;
+  color: var(--accent-ink);
+  user-select: none;
+}
+
+.tw-hierarchy-parent-trigger::-webkit-details-marker {
+  display: none;
+}
+
+.tw-hierarchy-parent-trigger:hover {
+  text-decoration: underline;
+}
+
+.tw-hierarchy-children-indent {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-left: 22px;
+  padding-left: 12px;
+  border-left: 1.5px solid var(--line);
+  min-width: 0;
+}
+
+.tw-hierarchy-children-indent[data-depth="3"] {
+  margin-left: 34px;
+}
+
+.tw-hierarchy-subtasks {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
 }
 
 .tw-trace-layer {
@@ -2094,6 +2218,149 @@ button.tw-metric-card:focus-visible {
   flex-shrink: 0;
 }
 
+.tw-kanban-umbrella-wrap {
+  padding: 7px 8px 0;
+  flex-shrink: 0;
+}
+
+.tw-kanban-umbrella-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 6px 4px 8px;
+  border-radius: var(--radius-control);
+  border: 1px solid color-mix(in srgb, var(--line) 85%, transparent);
+  background: color-mix(in srgb, var(--surface) 72%, var(--inset));
+  color: var(--ink-2);
+  font-size: var(--text-submeta);
+  font-weight: 500;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, opacity 140ms ease;
+}
+
+.tw-kanban-umbrella-bar:hover {
+  border-color: var(--line-strong);
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.tw-kanban-umbrella-bar[data-selected="true"] {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent-tint) 36%, var(--surface));
+  color: var(--ink);
+}
+
+.tw-kanban-umbrella-bar[data-dragging="true"] {
+  opacity: 0.48;
+}
+
+.tw-kanban-umbrella-hit {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+
+.tw-kanban-umbrella-hit:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.tw-kanban-umbrella-content {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 0%;
+  pointer-events: none;
+}
+
+.tw-kanban-umbrella-icon {
+  color: var(--ink-3);
+}
+
+.tw-kanban-umbrella-bar:hover .tw-kanban-umbrella-icon,
+.tw-kanban-umbrella-bar[data-selected="true"] .tw-kanban-umbrella-icon {
+  color: var(--ink-2);
+}
+
+.tw-kanban-umbrella-progress {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 9999px;
+  background: var(--field);
+  color: var(--ink-2);
+  font-size: var(--text-submeta);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.tw-kanban-umbrella-menu-btn {
+  position: relative;
+  z-index: 2;
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin: -2px -2px -2px 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--ink-3);
+  opacity: 0;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: opacity 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+.tw-kanban-umbrella-bar:hover .tw-kanban-umbrella-menu-btn,
+.tw-kanban-umbrella-bar:focus-within .tw-kanban-umbrella-menu-btn,
+.tw-kanban-umbrella-menu-btn[aria-expanded="true"] {
+  opacity: 1;
+}
+
+.tw-kanban-umbrella-menu-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.tw-kanban-umbrella-menu-btn:focus-visible {
+  opacity: 1;
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+@media (pointer: coarse) {
+  .tw-kanban-umbrella-bar {
+    min-height: 44px;
+  }
+
+  .tw-kanban-umbrella-menu-btn {
+    opacity: 1;
+  }
+}
+
+.tw-kanban-wait-reason {
+  margin-top: 4px;
+  padding-left: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-submeta);
+  line-height: 1.35;
+  color: var(--ink-2);
+}
+
 .tw-kanban-col-body {
   display: flex;
   flex-direction: column;
@@ -2521,12 +2788,15 @@ button.tw-metric-card:focus-visible {
   .tw-kanban-lanes-wrap::after,
   .tw-kanban-col,
   .tw-kanban-col-title,
+  .tw-kanban-umbrella-bar,
+  .tw-kanban-umbrella-menu-btn,
   .tw-kanban-card,
   .tw-kanban-move-btn,
   .tw-kanban-subtask-row,
   .tw-kanban-subtask-more,
   .tw-kanban-add-trigger,
-  .tw-subtask-quick-trigger {
+  .tw-subtask-quick-trigger,
+  .tw-relations-tab-btn {
     transition: none;
   }
 

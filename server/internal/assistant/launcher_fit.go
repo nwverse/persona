@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/launcherlist"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -286,6 +287,7 @@ func (a startAgent) allowAllOver(mode string) bool {
 // way the same on every start but a person's New Agent, list or not (models_desktop.go). What the launcher runs comes
 // from the same list, so a caller changing permissions by it does not have to ask for it again.
 func (s *Service) fitLauncher(ctx context.Context, m Device, own startPick, params map[string]any) (note string, agent startAgent, err error) {
+	ctx = withLauncherStartRead(ctx) // the start acts on this list: ask again past a remembered read failure
 	name, _ := params["launcher"].(string)
 	if proto.IsExternalLauncher(name) {
 		return "", startAgent{}, i18n.Err("external-adapter.purpose_unsupported")
@@ -420,7 +422,18 @@ func (s *Service) lastSeenAgent(ctx context.Context, machine, name string) start
 // list can't be read, or the answer names none of its own: a node that read its shell lists plain claude at least
 // (node mergeLaunchers), so such an answer is no list. The hub-added built-in is not evidence of a readable list.
 func (s *Service) launchersHere(ctx context.Context, machine string) (list []proto.Launcher, known bool) {
-	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	if memo := taskViewMemoFrom(ctx); memo != nil && ctx.Value(launcherRefreshKey{}) != true {
+		list = memo.here.read(taskViewCatalogKeyFor(ctx, machine, ""), func() []proto.Launcher {
+			found, _ := s.readLaunchersHere(ctx, machine)
+			return found
+		})
+		return list, list != nil
+	}
+	return s.readLaunchersHere(ctx, machine)
+}
+
+func (s *Service) readLaunchersHere(ctx context.Context, machine string) (list []proto.Launcher, known bool) {
+	cctx, cancel := launcherlist.WithBudget(ctx, 10*time.Second, launcherSyncTimeout)
 	defer cancel()
 	list, err := s.machineLaunchers(cctx, machine)
 	if err != nil || !slices.ContainsFunc(list, func(l proto.Launcher) bool {

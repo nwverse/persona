@@ -26,6 +26,10 @@ import {
   parseSpaceClosePreview,
   parseSpaceCloseUndone
 } from '../core/CloseSpace';
+import type { SideFoldChildrenMeta, SideFoldResult, SideFoldSession, SideRollup, SideUnreadSummary } from '../core/SideFold';
+import { FOLDED_AS_SIDE, SESSIONS_SIDE_FOLD_FEATURE, foldSideSessions } from '../core/SideFold';
+import type { SessionHistoryLookupRow } from '../core/EngineSwitch';
+import { engineSessionKey, engineSwitchHome, historicalEngineSessionKeys, parseEngineHistory } from '../core/EngineSwitch';
 
 const AGENT_GROUPINGS: string[] = ['repo','space','todo','state','machine','app','recent','direction'];
 export const agentGroupingLabels: Record<string,string> = {
@@ -51,6 +55,37 @@ interface AgentOwnerSnapshot {
   rowKey: string;
   rowTarget: string;
   actionEpoch: number;
+}
+
+export class WorkspaceSideFold {
+  readonly listedRows: ResourceRow[];
+  readonly result: SideFoldResult;
+  readonly sideRowsByParent: Map<string, ResourceRow[]>;
+  readonly rollupsByParent: Map<string, SideRollup>;
+  readonly unreadByParent: Map<string, SideUnreadSummary>;
+  readonly homeRowByChildKey: Map<string, ResourceRow>;
+
+  constructor(
+    listedRows: ResourceRow[],
+    result: SideFoldResult,
+    sideRowsByParent: Map<string, ResourceRow[]>,
+    rollupsByParent: Map<string, SideRollup>,
+    unreadByParent: Map<string, SideUnreadSummary>,
+    homeRowByChildKey: Map<string, ResourceRow>
+  ) {
+    this.listedRows = listedRows;
+    this.result = result;
+    this.sideRowsByParent = sideRowsByParent;
+    this.rollupsByParent = rollupsByParent;
+    this.unreadByParent = unreadByParent;
+    this.homeRowByChildKey = homeRowByChildKey;
+  }
+}
+
+interface PreparedAgentRows {
+  listed: ResourceRow[];
+  fold: WorkspaceSideFold | undefined;
+  sideFoldGroups: Set<string>;
 }
 
 @ObservedV2
@@ -190,8 +225,180 @@ export class AgentWorkspace {
   revokeRowActions(): void { this.actionEpoch++; this.busy = false; }
   private supervisorQueue: AgentDecisionQueue | undefined;
   @Trace relations: SessionRelations = new SessionRelations([]);
+  @Trace sideFold: WorkspaceSideFold | undefined = undefined;
   @Trace expandedFamilies: Set<string> = new Set<string>();
   @Trace private searchFamilyHits: Set<string> | undefined = undefined;
+  sideUnreadSummary(row: ResourceRow): SideUnreadSummary | undefined {
+    return this.sideFold?.unreadByParent.get(row.key());
+  }
+  sideRowsFor(row: ResourceRow): ResourceRow[] {
+    return this.sideFold?.sideRowsByParent.get(row.key()) || [];
+  }
+  sideRollupFor(row: ResourceRow): SideRollup {
+    return this.sideFold?.rollupsByParent.get(row.key()) || { sides: 0, working: 0, needsYou: 0, unread: 0 };
+  }
+  sideFoldHome(row: ResourceRow): ResourceRow {
+    return this.sideFold?.homeRowByChildKey.get(row.key()) || row;
+  }
+  resolveEngineHome(row: ResourceRow): ResourceRow {
+    const sid = rowSession(row), m = rowMachine(row);
+    if (!sid || !m) return row;
+    const lookup: SessionHistoryLookupRow[] = this.latestSourceRows.map((item: ResourceRow): SessionHistoryLookupRow => ({
+      group: item.group,
+      manager: item.manager,
+      machine: rowMachine(item),
+      sessionId: rowSession(item),
+      engineHistory: parseEngineHistory(item.data())
+    }));
+    const home = engineSwitchHome(lookup, m, sid);
+    if (!home) return row;
+    return this.latestSourceRows.find((item: ResourceRow) =>
+      rowMachine(item) === home.machine && rowSession(item) === home.sessionId && item.group === home.group
+    ) || row;
+  }
+  private toSideFoldSession(row: ResourceRow): SideFoldSession {
+    const data = row.data();
+    const state = row.state || Wire.text(data, 'state') || 'idle';
+    const counted = Wire.text(data, 'counted_state') || state;
+    let children: SideFoldChildrenMeta | undefined = undefined;
+    if (Wire.has(data, 'children')) {
+      const obj = Wire.object(data, 'children');
+      children = {
+        total: Wire.number(obj, 'total'),
+        working: Wire.number(obj, 'working'),
+        needsYou: Wire.number(obj, 'needs_you'),
+        workers: Wire.number(obj, 'workers'),
+        sides: Wire.number(obj, 'sides'),
+        sidesWorking: Wire.number(obj, 'sides_working'),
+        sidesNeedsYou: Wire.number(obj, 'sides_needs_you'),
+        sidesUnread: Wire.number(obj, 'sides_unread')
+      };
+    }
+    const pendingCount = Wire.number(data, 'pending_interactions') || (Array.isArray(data['pending_interactions']) ? (data['pending_interactions'] as Object[]).length : 0);
+    const updatedMs = Date.parse(Wire.text(data, 'updated_at'));
+    const sinceMs = Date.parse(Wire.text(data, 'state_since'));
+    return {
+      key: row.key(),
+      group: row.group,
+      manager: row.manager,
+      machineId: rowMachine(row),
+      sessionId: rowSession(row),
+      title: row.title || Wire.text(data, 'title') || rowSession(row),
+      state,
+      countedState: counted,
+      status: Wire.text(data, 'status'),
+      assistant: row.kind === 'conversation' || Wire.bool(data, 'assistant'),
+      awaitsReply: Wire.bool(data, 'awaits_reply'),
+      waitsInBackground: Wire.bool(data, 'waits_in_background'),
+      pendingInteractions: pendingCount,
+      updatedAtMs: Number.isFinite(updatedMs) ? updatedMs : 0,
+      stateSinceMs: Number.isFinite(sinceMs) ? sinceMs : 0,
+      foldedUnder: Wire.text(data, 'folded_under'),
+      foldedUnderMachineId: Wire.text(data, 'folded_under_machine_id'),
+      foldedAs: Wire.text(data, 'folded_as'),
+      foldedSide: Wire.text(data, 'folded_side'),
+      parentAgentId: Wire.text(data, 'parent_agent_id'),
+      origin: Wire.text(data, 'origin'),
+      originRef: Wire.text(data, 'origin_ref'),
+      children
+    };
+  }
+  private applyFoldedMetadata(original: ResourceRow, folded: SideFoldSession): ResourceRow {
+    const origState = original.state || Wire.text(original.data(), 'state') || 'idle';
+    const origChildren = Wire.object(original.data(), 'children');
+    const c = folded.children;
+    const childrenChanged = !!c && (
+      Wire.number(origChildren, 'sides') !== c.sides ||
+      Wire.number(origChildren, 'sides_working') !== c.sidesWorking ||
+      Wire.number(origChildren, 'sides_needs_you') !== c.sidesNeedsYou ||
+      Wire.number(origChildren, 'sides_unread') !== c.sidesUnread
+    );
+    if (origState === folded.state && origState === original.state && !childrenChanged) return original;
+    const copy = original.copy(original.group, folded.state);
+    const data = copy.data();
+    data['state'] = folded.state;
+    if (c) {
+      const childObj = Wire.has(data, 'children') ? Wire.object(data, 'children') : Wire.payload([], []);
+      childObj['total'] = c.total;
+      childObj['working'] = c.working;
+      childObj['needs_you'] = c.needsYou;
+      childObj['workers'] = c.workers;
+      childObj['sides'] = c.sides;
+      childObj['sides_working'] = c.sidesWorking;
+      childObj['sides_needs_you'] = c.sidesNeedsYou;
+      childObj['sides_unread'] = c.sidesUnread;
+      data['children'] = childObj;
+    }
+    copy.raw = JSON.stringify(data);
+    return copy;
+  }
+  private filterAndFoldAgentRows(rows: readonly ResourceRow[]): PreparedAgentRows {
+    const historyLookup: SessionHistoryLookupRow[] = rows.map((row: ResourceRow): SessionHistoryLookupRow => ({
+      group: row.group,
+      manager: row.manager,
+      machine: rowMachine(row),
+      sessionId: rowSession(row),
+      engineHistory: parseEngineHistory(row.data())
+    }));
+    const hiddenHistory = historicalEngineSessionKeys(historyLookup);
+    const liveRows = hiddenHistory.size > 0
+      ? rows.filter((row: ResourceRow) => {
+          const sid = rowSession(row), m = rowMachine(row);
+          return !hiddenHistory.has(engineSessionKey(m, sid, row.group, row.manager)) &&
+            !hiddenHistory.has(engineSessionKey(m, sid, '', ''));
+        })
+      : rows.slice();
+    const owners = this.client?.directoryOwners() || [];
+    const sideFoldGroups = new Set<string>();
+    for (const owner of owners) {
+      if (owner.features.includes(SESSIONS_SIDE_FOLD_FEATURE)) sideFoldGroups.add(owner.profile.id);
+    }
+    if (sideFoldGroups.size === 0 && this.client?.features.includes(SESSIONS_SIDE_FOLD_FEATURE)) {
+      for (const row of liveRows) sideFoldGroups.add(row.group);
+    }
+    if (this.history || sideFoldGroups.size === 0) {
+      return { listed: liveRows, fold: undefined, sideFoldGroups };
+    }
+    const rowByKey = new Map<string, ResourceRow>();
+    const foldInputs: SideFoldSession[] = [];
+    for (const row of liveRows) {
+      rowByKey.set(row.key(), row);
+      foldInputs.push(this.toSideFoldSession(row));
+    }
+    const foldRes = foldSideSessions(foldInputs, sideFoldGroups);
+    const listed: ResourceRow[] = [];
+    const updatedParents = new Map<string, ResourceRow>();
+    for (const item of foldRes.listed) {
+      const orig = rowByKey.get(item.key);
+      if (!orig) continue;
+      const next = this.applyFoldedMetadata(orig, item);
+      listed.push(next);
+      updatedParents.set(item.key, next);
+    }
+    const sideRowsByParent = new Map<string, ResourceRow[]>();
+    foldRes.sidesByParent.forEach((items: SideFoldSession[], parentKey: string) => {
+      const sideRows: ResourceRow[] = [];
+      for (const s of items) {
+        const orig = rowByKey.get(s.key);
+        if (orig) sideRows.push(orig);
+      }
+      sideRowsByParent.set(parentKey, sideRows);
+    });
+    const homeRowByChildKey = new Map<string, ResourceRow>();
+    foldRes.homeByRow.forEach((parentKey: string, childKey: string) => {
+      const parentRow = updatedParents.get(parentKey) || rowByKey.get(parentKey);
+      if (parentRow) homeRowByChildKey.set(childKey, parentRow);
+    });
+    const fold = new WorkspaceSideFold(
+      listed,
+      foldRes,
+      sideRowsByParent,
+      foldRes.rollupsByParent,
+      foldRes.unreadByParent,
+      homeRowByChildKey
+    );
+    return { listed, fold, sideFoldGroups };
+  }
   foldedChildren(row: ResourceRow): ResourceRow[] {
     const hits = this.searchFamilyHits;
     const matchChildren = !!hits && !hits.has(coreRowId(row));
@@ -1411,7 +1618,14 @@ export class AgentWorkspace {
     let matchedMembers: string[] | undefined;
     const previousViews = this.displayViews;
     try {
-      const relations = sessionRelations(this.latestSourceRows, unavailableSessionSources(this.client?.directoryOwners() || []), this.relations);
+      const prepared = this.filterAndFoldAgentRows(this.latestSourceRows);
+      this.sideFold = prepared.fold;
+      const relations = sessionRelations(
+        prepared.listed,
+        unavailableSessionSources(this.client?.directoryOwners() || []),
+        this.relations,
+        prepared.sideFoldGroups
+      );
       relations.rows.forEach(row => byId.set(coreRowId(row), row));
       const input = this.makeListInput(relations);
       const projection = this.adapter.project(input);
@@ -1549,8 +1763,9 @@ export class AgentWorkspace {
     const bound = this.isBoundTo(root);
     const machines = root.directoryMachines.map((row:ResourceRow):Record<string,Object> =>
       ({ 'id':row.id, 'name':row.title, 'group':row.group, 'manager':row.manager }));
+    const prepared = this.filterAndFoldAgentRows(sessions);
     return this.adapter.project({
-      rows:this.listRows(sessions), includeSourceFilters:true, grouping:'repo', quick, query, machineFilter:machine,
+      rows:this.listRows(prepared.listed), includeSourceFilters:true, grouping:'repo', quick, query, machineFilter:machine,
       kept:[], history:false, reading:false, machines, coreSettings:{ 'sort':'state', 'include_filter_counts':true, 'agent_view':true },
       interactions:this.viewCards(),
       preferencesFor:(row:AgentListRow):AgentListPreferences => bound ? this.preferencesFor(row.source as ResourceRow) : new AgentPreferences(),

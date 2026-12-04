@@ -14,9 +14,11 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -380,6 +382,10 @@ type relayMsg struct {
 	// woken on their own. A version that does not know it drops it on its next save: the message stays quiet until the
 	// receiver's next message, as before.
 	DeferredWake bool `json:"deferred_wake,omitempty"`
+	// LookBy: when a message conversation_send kept (relayState.Later) is to have been read; LookByTold: its receiver's
+	// custodian was told it was not (keptwatch, #22428). An older version drops them: the message waits unwatched.
+	LookBy     time.Time `json:"look_by,omitzero"`
+	LookByTold bool      `json:"look_by_told,omitempty"`
 }
 
 type relayHop struct {
@@ -420,9 +426,11 @@ type relayState struct {
 	// (relay_lead_hold.go, #11699): until the owner next writes there (userSpoke), what it plans that writes waits for
 	// their Start. A version that does not know it drops it on its next save: those plans then start as before.
 	Handed map[string]time.Time `json:"handed,omitempty"`
-	// Fanout: by sender and target, when sender last woke target by conversation_send within fanoutWindow
+	// Fanout: by sender and target, when sender last woke target by conversation_send within keptwatch.Window
 	// (conversation_fanout.go, #14352). Kept across restarts so a restart during a burst preserves the cap.
 	Fanout map[string]map[string]time.Time `json:"fanout,omitempty"`
+	// KeptNotes: kept messages whose senders are still to be told (keptwatch, #22428); an older version drops them.
+	KeptNotes []keptwatch.Note `json:"kept_notes,omitempty"`
 }
 
 const (
@@ -435,6 +443,10 @@ type relayBook struct {
 	mu              sync.Mutex
 	loaded          bool
 	st              relayState
+	rev             int64
+	persisted       relayState
+	inflight        sync.WaitGroup
+	inflightCount   atomic.Int64
 	saveRetry       context.Context           // a failed best-effort save, cleared by a save or reload
 	sent            map[[2]string][]time.Time // (from, to) -> when; in memory: a restart only resets the rate
 	a2aSent         map[[2]string][]time.Time // peer A2A (from, to) -> when; feeds round-trip cutoff without consuming conversation_send's rate cap
@@ -499,6 +511,9 @@ type relayBook struct {
 	// relay state read outage so storage recovery before session.assistant_sent cannot drop an older reservation
 	// unread (relay_later.go, #12867).
 	ownerLaterDegraded map[[2]string]time.Time
+	// quietConsumed remembers recently settled external quiet notes by (conversation, idempotency_key) so retries
+	// arriving shortly after delivery deduplicate instead of re-queueing (relay_later.go). In memory, bounded.
+	quietConsumed map[[2]string]time.Time
 }
 
 // ownerTurn is one conversation's owner-turn gate (#6394).
@@ -514,8 +529,15 @@ func (s *Service) relayLocked(ctx context.Context) bool {
 	}
 	b.saveRetry = nil // a pending save must not cross a reload after an uncertain commit
 	rs := relayState{}
+	var rev int64
 	if st := s.store(); st != nil {
-		if _, err := st.Setting(ctx, relayKey, &rs); err != nil {
+		var err error
+		if cas, ok := st.(settingRevisionCAS); ok {
+			rev, _, err = cas.SettingWithRevision(ctx, relayKey, &rs)
+		} else {
+			_, err = st.Setting(ctx, relayKey, &rs)
+		}
+		if err != nil {
 			s.logf("load conversation relay: %v", err)
 			return false
 		}
@@ -578,9 +600,9 @@ func (s *Service) relayLocked(ctx context.Context) bool {
 			}
 		}
 	}
-	b.st, b.loaded = rs, true
+	b.st, b.rev, b.persisted, b.loaded = rs, rev, cloneRelayState(rs), true
 	if len(rs.Fanout) > 0 {
-		s.sendFanout.merge(rs.Fanout, time.Now())
+		s.sendFanout.Merge(rs.Fanout, time.Now())
 	}
 	// Reloading after an uncertain answer commit must not forget another message's in-flight drain or owner turn.
 	if b.draining == nil {
@@ -621,10 +643,22 @@ func (s *Service) saveRelayBestEffortLocked() {
 	}
 	ctx, cancel := context.WithTimeout(run, db.BackgroundWriteTimeout)
 	b.saveRetry = ctx
+	b.startInflight()
 	go func() {
+		defer b.endInflight()
 		defer cancel()
 		s.retryRelaySave(ctx)
 	}()
+}
+
+func (b *relayBook) startInflight() {
+	b.inflightCount.Add(1)
+	b.inflight.Add(1)
+}
+
+func (b *relayBook) endInflight() {
+	b.inflightCount.Add(-1)
+	b.inflight.Done()
 }
 
 // Save the live state under the usual lock so a retry cannot restore an older queue.
@@ -686,10 +720,10 @@ func (s *Service) writeRelayLocked(ctx context.Context) error {
 			delete(s.relays.st.CardWakes, id)
 		}
 	}
-	s.relays.st.Fanout = s.sendFanout.snapshot(now)
+	s.relays.st.Fanout = s.sendFanout.Snapshot(now)
 	ctx, cancel := context.WithTimeout(ctx, relayWriteTimeout)
 	defer cancel()
-	err := st.PutSetting(ctx, relayKey, s.relays.st)
+	_, err := s.commitRelayLocked(ctx, s.relays.st)
 	if err != nil {
 		s.logf("save conversation relay: %v", err)
 	} else {
@@ -1113,7 +1147,7 @@ func (s *Service) queuedRelays() (map[string][]string, bool) {
 			if msg.Internal {
 				continue
 			}
-			if msg.standalonePermission() || msg.Tool == noticeTool || msg.Tool == askAnswerTool || msg.Tool == spawnNoticeTool || msg.Tool == taskEndTool || msg.Tool == prFollowupTool || msg.Tool == relayRefusedTool || msg.Tool == pushDeliveryFailedTool { // a quiet task's notice (quiet.go), a question's answer (ask_todo.go): its title is enough
+			if msg.standalonePermission() || msg.Tool == noticeTool || msg.Tool == askAnswerTool || msg.Tool == spawnNoticeTool || msg.Tool == taskEndTool || msg.Tool == prFollowupTool || msg.Tool == relayRefusedTool || msg.Tool == keptwatch.Tool || msg.Tool == pushDeliveryFailedTool { // a quiet task's notice (quiet.go), a question's answer (ask_todo.go): its title is enough
 				out[id] = append(out[id], msg.FromTitle+"的通知")
 				continue
 			}
@@ -1156,10 +1190,15 @@ func (msg relayMsg) source() *proto.MessageSource {
 		return &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: msg.From, Title: msg.FromTitle}
 	case superviseTool:
 		return &proto.MessageSource{Kind: proto.SourceSupervision}
-	case prFollowupTool, taskEndTool, relayRefusedTool, pushDeliveryFailedTool, spawnNoticeTool, chatReplyTool, cardAgentPermission:
+	case prFollowupTool, taskEndTool, relayRefusedTool, keptwatch.Tool, pushDeliveryFailedTool, spawnNoticeTool, chatReplyTool, cardAgentPermission:
 		return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Persona"}
 	case extensionEventTool:
 		return &proto.MessageSource{Kind: proto.SourceExtension, Title: msg.FromTitle}
+	case externalQuietTool:
+		if msg.State == "extension" || strings.HasPrefix(msg.From, "external:ext:") {
+			return &proto.MessageSource{Kind: proto.SourceExtension, Title: msg.FromTitle}
+		}
+		return &proto.MessageSource{Kind: proto.SourceNotice, Title: msg.FromTitle}
 	default:
 		return nil
 	}
@@ -1301,7 +1340,7 @@ func relayDeliveryText(msg relayMsg) string {
 		return msg.ApprovalResultMarker + "\n" + msg.Text
 	}
 	if msg.CardRetried || msg.standalonePermission() || msg.Tool == noticeTool || msg.Tool == superviseTool || msg.Tool == askAnswerTool || msg.Tool == spawnNoticeTool || msg.Tool == taskEndTool || msg.Tool == prFollowupTool ||
-		msg.Tool == chatReplyTool || msg.Tool == relayRefusedTool || msg.Tool == pushDeliveryFailedTool || msg.Tool == extensionEventTool {
+		msg.Tool == chatReplyTool || msg.Tool == relayRefusedTool || msg.Tool == keptwatch.Tool || msg.Tool == pushDeliveryFailedTool || msg.Tool == extensionEventTool {
 		return msg.Text
 	}
 	return relayText(msg)
@@ -1310,6 +1349,7 @@ func relayDeliveryText(msg relayMsg) string {
 // relayDelivered notes a message that went into conversation to: the hop it is working on, or the report turn a
 // notice starts.
 func (s *Service) relayDelivered(ctx context.Context, to string, msg relayMsg) {
+	s.handoffDelivered(to, msg) // what it hands over is taken now (handoffstats)
 	if msg.standalonePermission() {
 		if ix, ok := s.pendingStandalonePermission(to, msg, time.Now()); ok {
 			s.fleet.mu.Lock()
@@ -1335,7 +1375,7 @@ func (s *Service) relayDelivered(ctx context.Context, to string, msg relayMsg) {
 		}
 		return
 	}
-	if msg.Tool == taskEndTool || msg.Tool == prFollowupTool || msg.Tool == relayRefusedTool || msg.Tool == pushDeliveryFailedTool {
+	if msg.Tool == taskEndTool || msg.Tool == prFollowupTool || msg.Tool == relayRefusedTool || msg.Tool == keptwatch.Tool || msg.Tool == pushDeliveryFailedTool {
 		return // a record for the conversation that planned the task (or a closed task's PR follow-up): no hop of any chain, no push of its own
 	}
 	if msg.Tool == chatReplyTool {
@@ -1381,7 +1421,34 @@ func sameRelayHeadContent(a, b relayMsg) bool {
 	a.DoubtedAt, b.DoubtedAt = time.Time{}, time.Time{}
 	a.ConfirmFails, b.ConfirmFails = 0, 0
 	a.DeliveryQueued, b.DeliveryQueued = false, false
-	return a == b
+	return sameRelayValue(a, b)
+}
+
+// sameRelayValue compares persisted values, independent of JSON-cloned pointers and time locations or monotonic clocks.
+// Keep attempt fields here: callers that own attempt progress explicitly use sameRelayHeadContent instead.
+func sameRelayValue(a, b relayMsg) bool {
+	normalize := func(m relayMsg) relayMsg {
+		m.At = m.At.Round(0).UTC()
+		m.QueuedAt = m.QueuedAt.Round(0).UTC()
+		m.DecisionAt = m.DecisionAt.Round(0).UTC()
+		m.Due = m.Due.Round(0).UTC()
+		m.LookBy = m.LookBy.Round(0).UTC()
+		m.TriedAt = m.TriedAt.Round(0).UTC()
+		m.LookAfter = m.LookAfter.Round(0).UTC()
+		m.DoubtedAt = m.DoubtedAt.Round(0).UTC()
+		if m.Quote != nil {
+			q := *m.Quote
+			q.At = q.At.Round(0).UTC()
+			m.Quote = &q
+		}
+		if m.Chat != nil {
+			c := *m.Chat
+			c.Sent = c.Sent.Round(0).UTC()
+			m.Chat = &c
+		}
+		return m
+	}
+	return settingJSONEqual(normalize(a), normalize(b))
 }
 
 // relayDeliveryCoversHead reports a narrowly narrowed in-flight supervision head: the original send is still live, the
@@ -1463,6 +1530,9 @@ func (s *Service) takeRelayHeadLocked(id string, msg relayMsg, replayOK bool) (r
 // where the message going in is. A conversation whose messages are all held is drained again when the first hold
 // ends.
 func (s *Service) drainRelays(machine string, list []proto.Session) {
+	if s.stopping.Load() {
+		return
+	}
 	if !s.autoSupervisionOn(context.Background()) {
 		// A node that reconnects may still hold supervision input in its conversations' queues from before the switch was
 		// turned off (supervise_switch.go); the switch applies to them as soon as they are listed again.
@@ -1565,12 +1635,16 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 		delete(b.drainingPhase, id)
 		due = append(due, dueRelay{id: id, background: background, placeholder: placeholder})
 	}
+	for range due {
+		b.startInflight()
+	}
 	b.mu.Unlock()
 	for id, wait := range held {
 		s.drainAfter(machine, id, wait)
 	}
 	for _, next := range due {
 		go func(id string, background, placeholder bool) {
+			defer b.endInflight()
 			defer func() {
 				b.mu.Lock()
 				if b.drainActive[id] <= 1 {
@@ -1831,18 +1905,33 @@ func (s *Service) drainRelays(machine string, list []proto.Session) {
 			taken := false
 			var replay []superviseSignal
 			if leaves {
+				beforeRetirement := cloneRelayState(b.st)
 				queuedBefore := len(b.st.Queue[id])
 				replay = s.takeRelayHeadLocked(id, msg, !landed && !refused && !suppressed && !confirmExhausted)
 				taken = len(b.st.Queue[id]) < queuedBefore
 				if taken {
-					s.saveRelayBestEffortLocked()
+					if saveErr := s.saveRelayLocked(); saveErr != nil {
+						// A lost commit reply is ambiguous. Reload before selecting again; never announce a durable removal.
+						b.st = beforeRetirement
+						b.loaded = false
+						taken, replay = false, nil
+						s.drainAfterLocked(machine, id, relayWriteBackoff)
+					} else if slices.ContainsFunc(b.st.Queue[id], func(m relayMsg) bool { return relayMsgID(id, m) == relayMsgID(id, msg) }) {
+						// CAS replay preserved a concurrently changed content generation under the same delivery identity.
+						taken, replay = false, nil
+						s.logf("relay to %s: head changed during retirement save; reselecting after %s", short(id), relayWriteBackoff)
+						s.drainAfterLocked(machine, id, relayWriteBackoff)
+					} else {
+						s.logf("relay to %s: queue head retired and saved", short(id))
+					}
 				} else if len(b.st.Queue[id]) > 0 {
 					// Another writer replaced the head while this send was outside the lock. The current head still needs
 					// its own delivery decision; this copy neither acknowledges it nor records a delivered receipt.
-					s.drainAfterLocked(machine, id, 0)
+					s.logf("relay to %s: head changed before retirement; reselecting after %s", short(id), relayWriteBackoff)
+					s.drainAfterLocked(machine, id, relayWriteBackoff)
 				}
 			} else {
-				if q := b.st.Queue[id]; len(q) > 0 && q[0] == original && q[0] != msg {
+				if q := b.st.Queue[id]; len(q) > 0 && sameRelayValue(q[0], original) && !sameRelayValue(q[0], msg) {
 					q[0] = msg
 					s.saveRelayBestEffortLocked()
 				}
@@ -2447,8 +2536,8 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 		}
 		s.spawnReported(self, c.SessionID) // a quiet report still answers the conversation that opened this one
 		s.publish(ctx)                     // the receiver shows it waiting above its composer
-		return fmt.Sprintf("Kept for %q without waking it (%d kept there): it goes in with the next message that conversation gets for anything else. No reply will come from it; no need to send it again.",
-			conversationName(c, s.settings(ctx).Main), n), nil
+		return fmt.Sprintf("Kept for %q without waking it (%d kept there): it goes in with the next message that conversation gets for anything else. No reply will come from it; no need to send it again. Still unread in %d hours, the conversation that answers for it is told.",
+			conversationName(c, s.settings(ctx).Main), n, int(keptwatch.LookBy.Hours())), nil
 	}
 	fanoutChecked, fanoutAccepted := false, false
 	var fanoutPrev time.Time
@@ -2465,12 +2554,12 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 			due := s.scheduleFanoutWake(ctx, self, c.SessionID, c.MachineID, fanoutAt)
 			s.spawnReported(self, c.SessionID)
 			s.publish(ctx)
-			return fanoutKeptAnswer(conversationName(c, s.settings(ctx).Main), n, due.Sub(fanoutAt)), nil
+			return keptwatch.KeptAnswer(conversationName(c, s.settings(ctx).Main), n, due.Sub(fanoutAt)), nil
 		}
 		fanoutChecked, fanoutPrev, fanoutHadPrev = true, prev, hadPrev
 		defer func() {
 			if fanoutChecked && !fanoutAccepted {
-				s.sendFanout.restore(self, c.SessionID, fanoutPrev, fanoutHadPrev, fanoutAt)
+				s.sendFanout.Restore(self, c.SessionID, fanoutPrev, fanoutHadPrev, fanoutAt)
 			}
 		}()
 	}

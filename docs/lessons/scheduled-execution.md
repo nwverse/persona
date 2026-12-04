@@ -125,6 +125,10 @@ bindings for older or unreadable discovery. Keep task-only inheritance behind an
 Assistant defaults do not change. In the editor, scope every default and catalog read to the same chosen manager as
 the task write, and include that manager in response keys as well as effect dependencies.
 
+Share discovery within a task list request (#22219). A timed-out catalog stays unknown for the rest of the request so
+later rows on that computer can render. Reuse the node's answer across views of its hidden launchers. Use current
+discovery for display and keep launcher recovery in execution and validation.
+
 Exercise an undiscovered launcher's first save as well as a seeded run. A placeholder only in the run path can hide
 the generic validator's global-provider rejection in the save path. Share that task-specific validation between both
 paths, and retain negative checks for model validation, advertised effort and managed-provider computer scope.

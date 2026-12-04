@@ -213,6 +213,9 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 		machine := n.machineID
 		n.mu.Unlock()
 		pong := map[string]any{"ok": true, "program": n.Program, "version": n.Version, "pid": pidPayload()}
+		if n.bin != "" {
+			pong["bin"] = n.bin
+		}
 		if machine != "" {
 			pong["machine_id"] = machine
 		}
@@ -248,7 +251,7 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 			break
 		}
 		resp = n.handleNotify(ctx, req)
-	case "direction.create", "direction.progress": // personad create-direction / write-progress
+	case "direction.create", "direction.progress", "conversation.quiet_send": // personad create-direction / write-progress / quiet-send
 		if n.asideCaller(c) {
 			resp = map[string]any{"status": "unavailable", "error": asideScriptRefusal}
 			break
@@ -261,6 +264,12 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 		} else {
 			resp = out
 		}
+	case nodeclient.DirectionFileKind: // personad file-session
+		if n.asideCaller(c) {
+			resp = map[string]any{"status": "unavailable", "error": asideScriptRefusal}
+			break
+		}
+		resp = n.handleDirectionFile(ctx, req)
 	case assistantwire.MethodDecisionRaise, assistantwire.MethodDecisionGet, assistantwire.MethodDecisionWithdraw:
 		if req.Kind != assistantwire.MethodDecisionGet && n.asideCaller(c) {
 			resp = assistantwire.OutsideDecisionReply{Code: "unavailable", Error: asideScriptRefusal}
@@ -274,6 +283,10 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 	case "secret.env": // personad launch --ticket (secretenv.go)
 		resp = n.secretEnvFor(req)
 	case "mcp.tools":
+		if webBundleSessionReserved(req.SessionID) {
+			resp = map[string]any{"tools": []proto.Tool{}}
+			break
+		}
 		if req.A2AToken != "" {
 			resp = n.scopedA2AMCP(ctx, req)
 			break
@@ -327,6 +340,10 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 	case "cli.call": // personad tg: the node, not the caller, says whether it is the assistant (clicall.go)
 		resp = n.cliCall(ctx, c, req)
 	case "mcp.call":
+		if webBundleSessionReserved(req.SessionID) {
+			resp = proto.TextResult(errWebBundleReviewSession.Error(), true)
+			break
+		}
 		req.Name = compat.MCPToolIdentity(req.Name)
 		if req.A2AToken != "" {
 			resp = n.scopedA2AMCP(ctx, req)

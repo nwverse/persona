@@ -91,9 +91,15 @@ go server/internal/assistant/agentlistview core
 go server/internal/assistant/agentlistview/agentlistviewadapt core
 go server/internal/assistant/agentview core
 go server/internal/assistant/archiverecovery core
+go server/internal/assistant/capability core
+go server/internal/assistant/capability/capabilityadapt core
+go server/internal/assistant/cardanswer core
 go server/internal/assistant/chatsearch core
+go server/internal/assistant/commandgate core
 go server/internal/assistant/conversationtopics core
 go server/internal/assistant/conversationtopics/conversationtopicsadapt core
+go server/internal/assistant/custody core
+go server/internal/assistant/custody/custodyadapt core
 go server/internal/assistant/externalbinding core
 go server/internal/assistant/externalbinding/externalbindingadapt core
 go server/internal/assistant/externalsourcestore core
@@ -101,13 +107,29 @@ go server/internal/assistant/fleetcount core
 go server/internal/assistant/fleetcount/fleetcountadapt core
 go server/internal/assistant/fleetcount/fleetcounttest core
 go server/internal/assistant/fleetview core
+go server/internal/assistant/handoffstats core
 go server/internal/assistant/inboxoffer core
 go server/internal/assistant/inboxoffer/inboxofferadapt core
 go server/internal/assistant/inboxoffer/inboxoffertest core
 go server/internal/assistant/kblark core
 go server/internal/assistant/kbsent core
+go server/internal/assistant/keptwatch core
 go server/internal/assistant/kernel core
 go server/internal/assistant/kernel/seam core
+go server/internal/assistant/knowledge core
+go server/internal/assistant/launch core
+go server/internal/assistant/launcherlist core
+go server/internal/assistant/launch/launchadapt core
+go server/internal/assistant/launch/launchtest core
+go server/internal/assistant/ownerwords core
+go server/internal/assistant/ownerwords/ownerwordstest core
+go server/internal/assistant/ownerwords/source core
+go server/internal/assistant/ownerwords/utterance core
+go server/internal/assistant/ownerwords/utterance/utteranceadapt core
+go server/internal/assistant/platform core
+go server/internal/assistant/platform/platformtest core
+go server/internal/assistant/privacy core
+go server/internal/assistant/readonlycmd core
 go server/internal/assistant/repository core
 go server/internal/assistant/repositorystore core
 go server/internal/assistant/saved core
@@ -130,6 +152,7 @@ go server/internal/assistant/todo/state/stateadapt core
 go server/internal/assistant/todo/statestore core
 go server/internal/assistant/todo/topology core
 go server/internal/assistant/todo/timeline core
+go server/internal/assistant/webbundlereview core
 go server/internal/assistantskills core
 go server/internal/assistantwire core
 go server/internal/botcard core
@@ -159,6 +182,7 @@ go server/internal/connector/proc core
 go server/internal/connector/serve core
 go server/internal/connectorwire core
 go server/internal/conversationlog core
+go server/internal/cronrule core
 go server/internal/db core
 go server/internal/db/dbtest core
 go server/internal/deeplink core
@@ -293,6 +317,8 @@ go server/internal/scriptcli core
 go server/internal/secretkey core
 go server/internal/selfprofile core
 go server/internal/sessionhistory core
+go server/internal/sessionhost core
+go server/internal/sessionhost/handover core
 go server/internal/sessionlist core
 go server/internal/sessionorigin core
 go server/internal/sessionsearch core
@@ -311,6 +337,7 @@ go server/internal/taskworkspace core
 go server/internal/teamdocs core
 go server/internal/terminalmaintenance core
 go server/internal/testhome core
+go server/internal/testkit core
 go server/internal/textfmt core
 go server/internal/textlang core
 go server/internal/tmux core
@@ -334,7 +361,9 @@ go server/internal/webpush/webpushtest core
 go server/internal/wireids core
 go server/internal/workspaceboard core
 go server/internal/workspacenaming core
+go server/internal/workspacenaming/workspacenamingtest core
 go server/plugins core
+go server/scripts/assistant_extract core
 go server/scripts/fleetsoak core
 go server/scripts/pushrec core
 
@@ -491,6 +520,7 @@ web web/src/views/session/terminal core
 web web/src/views/settings core
 web web/src/views/settings/configuration core
 web web/src/views/settings/integrations core
+web web/src/views/settings/integrations/compat core
 web web/src/views/spaces core
 web web/src/views/subscriptions core
 web web/src/views/terminal core

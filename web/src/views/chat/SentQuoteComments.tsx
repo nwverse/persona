@@ -1,5 +1,5 @@
 // A sent message's comments (the "N comments" chip and what it opens at) load with the first message that carries one,
-// and once the browser is idle, not with the first screen (src/startup-preload.ts FIRST_SCREEN_BUDGET).
+//, not with the first screen (src/startup-preload.ts FIRST_SCREEN_BUDGET).
 import { openSpot } from "../../lib/comments";
 import type { DraftQuote } from "../../lib/drafts";
 import { getSession } from "../../lib/store";
