@@ -688,9 +688,10 @@ export class TestTransport {
   }
 }
 
-export function makeClient({manager = 'personal', machine = 'machine-1', session = 'session-1'} = {}) {
+export function makeClient({manager = 'personal', rosterDefaultId = '', machine = 'machine-1', session = 'session-1'} = {}) {
   const state = {
     manager,
+    rosterDefaultId,
     target: 'session:' + session,
     selected: {kind: 'session', id: session, session, machine, title: 'Session one'},
     transport: new TestTransport('app-' + manager)
@@ -698,7 +699,8 @@ export function makeClient({manager = 'personal', machine = 'machine-1', session
   const model = {
     connected: true,
     demo: false,
-    profile: {manager, baseUrl: 'https://hub.example.com:8443/api?token=secret-must-not-leak'},
+    rosterDefaultId,
+    profile: {id: 'hub-1', manager, baseUrl: 'https://hub.example.com:8443/api?token=secret-must-not-leak'},
     selected: state.selected,
     machines: [],
     messages: [
@@ -712,8 +714,8 @@ export function makeClient({manager = 'personal', machine = 'machine-1', session
     repo() {
       return {
         transport: state.transport,
-        async call(path, method = 'GET', body = undefined) {
-          native.repositoryCalls.push({path, method, body});
+        async call(path, method = 'GET', body = undefined, op = '', admit = undefined, completedAsAck = false, acknowledged = undefined, emptyRequest = false, messageRequestBytes = undefined, extraHeaders = undefined) {
+          native.repositoryCalls.push({path, method, body, extraHeaders});
           if (path === '/api/v1/extensions') return native.extensionList;
           if (path.endsWith('/info')) return native.extensionInfo;
           return {ok: true};
