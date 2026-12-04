@@ -340,6 +340,7 @@ export class HeadlessHubService {
     const profiles = Wire.rows(saved, 'profiles').map((item: Record<string, Object>): HubProfile => {
       const profile = new HubProfile(Wire.text(item, 'id'), Wire.text(item, 'name'), Wire.text(item, 'baseUrl'));
       profile.addresses = Wire.strings(item, 'addresses');
+      profile.viaAddresses = Wire.strings(item, 'viaAddresses');
       profile.hubId = Wire.text(item, 'hubId');
       profile.pin = Wire.text(item, 'pin');
       profile.manager = Wire.text(item, 'manager');
