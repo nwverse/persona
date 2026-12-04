@@ -16,6 +16,7 @@ type LarkRule struct {
 // explicit deny/confirm rules, and Inbox mutation/outbound boundaries) are never relaxed.
 type CommandGatePolicy struct {
 	AllowLocalDownloadPaths     bool `json:"allow_local_download_paths,omitempty"`
+	RelaxNonGatedBypassScripts  bool `json:"relax_non_gated_bypass_scripts,omitempty"`
 	AllowInboxLocalReadOnlyBash bool `json:"allow_inbox_local_readonly_bash,omitempty"`
 }
 

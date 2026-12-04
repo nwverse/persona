@@ -181,6 +181,12 @@ type Node struct {
 	hubPersonaContracts atomic.Bool
 	// hubMCPWait gates the opt-in interim local-socket lines on the authenticated hub's advertised feature.
 	hubMCPWait atomic.Bool
+	// managerOwnerLines: the manager named assistantwire.ManagerFeatureOwnerLines in node.configure, so the node reads
+	// its Agents' new lines and reports them to it (ownerlines.go). Connection-local, like hubPersonaContracts.
+	managerOwnerLines atomic.Bool
+	// ownerLines is the report (ownerlines.go): a resident node's, carried from connection to connection (attach.go),
+	// else made on first use (n.mu).
+	ownerLines *ownerLineReport
 	// mcpWaits are only the local calls that asked for progress updates, by their opaque per-call id.
 	mcpWaitMu sync.Mutex
 	mcpWaits  map[string]*pendingMCPWait
@@ -329,6 +335,7 @@ type Node struct {
 	fileOps    fileOperations // copy / zip progress polled by the phone and web (fileoperation.go)
 	sysOnce    sync.Once      // system: read once (metrics.go)
 	sys        proto.System
+	health     machineHealth // disks and limits near exhaustion, read with the samples (machine_health.go)
 
 	// Streaming uploads and test hooks for machine file browser (machine_files_write.go).
 	mfUps                        machineFileUploads
@@ -1800,6 +1807,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			// BotmuxOwnerUnionID: the BotMux Owner Union ID of Settings › Agents (hostbotmux_owner.go), "" for none;
 			// nil (an older hub, a call that says nothing of it) leaves it as it is.
 			BotmuxOwnerUnionID *string `json:"botmux_owner_union_id"`
+			// ManagerFeatures: what the manager itself takes from the node (assistantwire.ManagerFeatureOwnerLines),
+			// in a full configuration or a partial one of its own (nodeproto.OwnerLines). Another partial update omits
+			// it; a full configuration without it is a manager that takes nothing.
+			ManagerFeatures *[]string `json:"manager_features"`
 		}
 		if err := json.Unmarshal(params, &c); err != nil {
 			return nil, err
@@ -1831,7 +1842,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			n.hubPersonaContracts.Store(c.HubFeatures != nil && slices.Contains(*c.HubFeatures, nodeproto.PersonaContracts))
 			n.hubMCPWait.Store(c.HubFeatures != nil && slices.Contains(*c.HubFeatures, nodeproto.MCPWait))
 		}
-		if c.ClaudeDirs != nil || (c.Keep == nil && c.AgyIdleCompaction == nil && c.PendingInteractionSessions == nil && c.BotmuxOwnerUnionID == nil) { // partial updates leave the directories
+		if c.ManagerFeatures != nil || c.MachineID != "" {
+			n.managerOwnerLines.Store(c.ManagerFeatures != nil && slices.Contains(*c.ManagerFeatures, assistantwire.ManagerFeatureOwnerLines))
+		}
+		if c.ClaudeDirs != nil || (c.Keep == nil && c.AgyIdleCompaction == nil && c.PendingInteractionSessions == nil && c.BotmuxOwnerUnionID == nil && c.ManagerFeatures == nil) { // partial updates leave the directories
 			n.setKnownClaudeDirsWithExplicit(c.ClaudeDirs, c.ClaudeConfigDirs)
 		}
 		if c.ClaudeDirsBlocked != nil {
@@ -2150,6 +2164,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}()
 		}
 		if err := n.guardAgentDirectory(ctx, p.Cwd); err != nil {
+			return nil, err
+		}
+		// A full disk, or processes or open files at their limit, would break the start: say so (machine_health.go).
+		if err := n.startHealthRefusal(ctx, p.Cwd); err != nil {
 			return nil, err
 		}
 		if p.ResumeSessionID == "" {
