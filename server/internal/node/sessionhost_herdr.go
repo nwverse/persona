@@ -7,7 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
@@ -34,6 +37,10 @@ type herdrSessionHost struct {
 	src herdrPaneSource
 	// startMark reads a process's start mark (procinfo.StartMark); tests replace it.
 	startMark func(pid int) string
+	// optional: a herdr that does not answer the listing holds no panes (the writing side: a machine without herdr
+	// still hands its headless sessions over). Unset, it fails the listing (the reading side, whose snapshot lists
+	// panes it must find).
+	optional bool
 
 	mu      sync.Mutex
 	cursors map[sessionhost.ConvID]sessionhost.Cursor
@@ -85,6 +92,10 @@ func (h *herdrSessionHost) Launch(context.Context, sessionhost.LaunchSpec) (sess
 func (h *herdrSessionHost) List(ctx context.Context) ([]sessionhost.Hosted, error) {
 	agents, err := h.src.agentPanes(ctx)
 	if err != nil {
+		if h.optional {
+			log.Printf("node: herdr session host: no panes listed for the handover: %v", err)
+			return nil, nil
+		}
 		return nil, err
 	}
 	out := make([]sessionhost.Hosted, 0, len(agents))
@@ -323,14 +334,105 @@ func (p herdrPanes) closePane(ctx context.Context, pane string) error {
 	return t.c.PaneClose(ctx, t.id)
 }
 
-// handoverSessionHosts is the one registration point of the session hosts a handover coordinator lists: the stdio
-// host first, then the pty host over herdr when the node drives herdr. Every handover.Coordinator a node builds (the
-// exit's Run, the next node's Resume, a rollback's TakeBack) must list the same hosts, or the verification sees the
-// other side's panes as missing or unexpected.
-func handoverSessionHosts(stdio sessionhost.Host, herdrs *herdrHost) []sessionhost.Host {
-	hosts := []sessionhost.Host{stdio}
-	if herdrs != nil {
-		hosts = append(hosts, newHerdrSessionHost(herdrPanes{h: herdrs}))
+// PTYHandoverSupported: this image lists herdr panes in its handover snapshots and takes them over from one
+// (node-update-check's pty_handover).
+const PTYHandoverSupported = true
+
+// handoverTargetPTY: the image the next hot exit hands over to said pty_handover, so the snapshot it writes may list
+// herdr panes. An image that did not say (an older one, a downgrade) would find no host for them and fail to take the
+// headless sessions over with them.
+var handoverTargetPTY atomic.Bool
+
+// SetHandoverTargetPTY records whether the image the next hot exit hands over to takes herdr panes over (its
+// node-update-check's pty_handover). The resident's reload sets it from the replacement's check before it arms the exit.
+func SetHandoverTargetPTY(ok bool) { handoverTargetPTY.Store(ok) }
+
+// handoverNode is the resident Node whose terminal hosts a hot exit lists its panes from; installRunnerAdoptions
+// records it when the resident starts serving.
+var handoverNode atomic.Pointer[Node]
+
+// handoverHerdr is n's herdr host, nil when n drives no herdr.
+func (n *Node) handoverHerdr() *herdrHost {
+	if n == nil || n.hosts == nil {
+		return nil
 	}
-	return hosts
+	h, _ := n.hosts.Get(host.Herdr).(*herdrHost)
+	return h
 }
+
+// exitHandoverNode is the Node a hot exit lists panes for: the owner of a conversation it hands over, else the
+// resident Node recorded at startup.
+func exitHandoverNode(procs []*assistantProc) *Node {
+	for _, p := range procs {
+		if o := p.owner.Load(); o != nil {
+			return o
+		}
+	}
+	return handoverNode.Load()
+}
+
+// handoverSessionHosts is the one registration point of the session hosts a handover coordinator lists: the stdio
+// host first, then the pty host when there is one (nil: the node drives no herdr).
+func handoverSessionHosts(stdio sessionhost.Host, pty *herdrSessionHost) []sessionhost.Host {
+	if pty == nil {
+		return []sessionhost.Host{stdio}
+	}
+	return []sessionhost.Host{stdio, pty}
+}
+
+// ptyHostOver is the pty host over herdrs, nil when there is no herdr host. optional is the writing side's: a herdr
+// that does not answer holds no panes.
+func ptyHostOver(herdrs *herdrHost, optional bool) *herdrSessionHost {
+	if herdrs == nil {
+		return nil
+	}
+	pty := newHerdrSessionHost(herdrPanes{h: herdrs})
+	pty.optional = optional
+	return pty
+}
+
+// handoverWriteHosts are the hosts of a coordinator that writes a snapshot (a hot exit's Run): the pty host only
+// when the image it hands over to takes herdr panes over (handoverTargetPTY), so it never writes an entry that image
+// has no host for.
+func handoverWriteHosts(stdio sessionhost.Host, n *Node) []sessionhost.Host {
+	target := handoverTargetPTY.Load()
+	if !target {
+		return writeSessionHosts(stdio, nil, false)
+	}
+	return writeSessionHosts(stdio, ptyHostOver(n.handoverHerdr(), true), target)
+}
+
+// handoverReadHosts are the hosts of a coordinator that takes a written snapshot over (Resume, TakeBack):
+// readSessionHosts over n's herdr.
+func handoverReadHosts(stdio sessionhost.Host, snap sessionhost.Snapshot, n *Node) []sessionhost.Host {
+	if !snapshotListsHerdr(snap) {
+		return handoverSessionHosts(stdio, nil)
+	}
+	return readSessionHosts(stdio, ptyHostOver(n.handoverHerdr(), false), snap)
+}
+
+// readSessionHosts lists pty only when snap lists herdr panes. A snapshot an image without the pty host wrote lists
+// none, and the panes herdr holds are then not this handover's: verifying them would find them unexpected.
+func readSessionHosts(stdio sessionhost.Host, pty *herdrSessionHost, snap sessionhost.Snapshot) []sessionhost.Host {
+	if !snapshotListsHerdr(snap) {
+		pty = nil
+	}
+	return handoverSessionHosts(stdio, pty)
+}
+
+// writeSessionHosts lists pty only when targetPTY: the image the snapshot is for takes herdr panes over.
+func writeSessionHosts(stdio sessionhost.Host, pty *herdrSessionHost, targetPTY bool) []sessionhost.Host {
+	if !targetPTY {
+		pty = nil
+	}
+	return handoverSessionHosts(stdio, pty)
+}
+
+// snapshotListsHerdr: snap has an entry the pty host holds.
+func snapshotListsHerdr(snap sessionhost.Snapshot) bool {
+	return slices.ContainsFunc(append(slices.Clone(snap.Entries), snap.Companions...), isPTYEntry)
+}
+
+// isPTYEntry: e is held by the pty host (a herdr pane). Taking it over only checks the pane and closes the stream;
+// it is never rebuilt as a headless runtime nor released by the stdio host.
+func isPTYEntry(e sessionhost.Hosted) bool { return e.HostImpl.Kind() == sessionhost.KindPTY }
