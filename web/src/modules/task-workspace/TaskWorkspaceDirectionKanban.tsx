@@ -1164,6 +1164,9 @@ export function TaskWorkspaceDirectionKanban({
                         ? card.activeSubtasks
                         : card.activeSubtasks.slice(0, MAX_INLINE_SUBTASKS);
                       const hiddenSubtaskCount = Math.max(0, card.activeSubtasks.length - shownSubtasks.length);
+                      const hideUmbrellaParentChip = Boolean(
+                        col.umbrellaParent && card.partOf === col.umbrellaParent.id,
+                      );
 
                       return (
                         <div
@@ -1263,8 +1266,11 @@ export function TaskWorkspaceDirectionKanban({
                                 </span>
                               )}
 
-                              {!card.hasPendingDecision && card.parentTitle && card.partOf !== col.umbrellaParent?.id && (
-                                <span className="inline-flex min-w-0 max-w-32 items-center gap-1 truncate text-ink-3">
+                              {!card.hasPendingDecision && card.parentTitle && !hideUmbrellaParentChip && (
+                                <span
+                                  className="inline-flex min-w-0 max-w-32 items-center gap-1 truncate text-ink-3"
+                                  data-testid="tw-kanban-parent-chip"
+                                >
                                   <Icon name="layers" size={10} className="shrink-0" />
                                   <span className="truncate">{card.parentTitle}</span>
                                 </span>

@@ -3360,4 +3360,196 @@ describe("TaskWorkspaceDetailContext", () => {
     ).toBe(true);
     expect(document.querySelectorAll('[role="menuitemradio"]').length).toBe(0);
   });
+
+  it("keeps parentTitle chip for cross-direction/closed parents without part_of while hiding duplicate lifted umbrella chip (P4-19b)", async () => {
+    localStorage.clear();
+
+    const CROSS_PARENT_TASKS: TaskSummary[] = [
+      // Flattened single-umbrella column: umb_arch + arch_c1 (part_of: "umb_arch")
+      {
+        id: taskID("umb_arch"),
+        manager: taskManagerID("team-mgr"),
+        title: "Tasks Architecture Long-Term Evolution" as never,
+        phase: "working",
+        updated_at: "2026-12-04T09:00:00Z",
+      },
+      {
+        id: taskID("arch_c1"),
+        manager: taskManagerID("team-mgr"),
+        title: "Direct child of lifted umbrella" as never,
+        phase: "working",
+        updated_at: "2026-12-04T09:10:00Z",
+      },
+      // Non-flattened column: single card whose parent lives in another direction (part_of omitted, parent_title set)
+      {
+        id: taskID("cross_only"),
+        manager: taskManagerID("team-mgr"),
+        title: "Cross-direction orphan child" as never,
+        phase: "working",
+        updated_at: "2026-12-04T09:20:00Z",
+      },
+      // Non-flattened multi-card column: card whose parent is closed/filtered (part_of omitted, parent_title set)
+      {
+        id: taskID("closed_parent_child"),
+        manager: taskManagerID("team-mgr"),
+        title: "Child of closed initiative" as never,
+        phase: "working",
+        updated_at: "2026-12-04T09:25:00Z",
+      },
+      {
+        id: taskID("peer_top"),
+        manager: taskManagerID("team-mgr"),
+        title: "Independent peer task" as never,
+        phase: "working",
+        updated_at: "2026-12-04T09:30:00Z",
+      },
+    ];
+
+    const CROSS_PARENT_BOARD = {
+      status_groups: [
+        {
+          key: "in_progress",
+          total_count: 5,
+          visible_count: 5,
+          entries: [
+            {
+              todo_id: "umb_arch",
+              child_summary: { total: 10, open: 1, needs_you: 0, working: 1, done: 9 },
+            },
+            {
+              todo_id: "arch_c1",
+              part_of: "umb_arch",
+              parent_title: "Tasks Architecture Long-Term Evolution",
+            },
+            {
+              todo_id: "cross_only",
+              // part_of intentionally absent (parent is in another direction)
+              parent_title: "Remote Umbrella Parent",
+            },
+            {
+              todo_id: "closed_parent_child",
+              // part_of intentionally absent (parent is closed/filtered)
+              parent_title: "Closed Q3 Initiative",
+            },
+            {
+              todo_id: "peer_top",
+            },
+          ],
+        },
+      ],
+      direction_groups: [
+        {
+          direction_id: "dir_arch",
+          label: "Tasks Architecture",
+          counts: { needs_you: 0, in_progress: 2, pending_review: 0, waiting: 0, done: 9, total: 11 },
+          todo_ids: ["umb_arch", "arch_c1"],
+        },
+        {
+          direction_id: "dir_cross",
+          label: "Integrations",
+          counts: { needs_you: 0, in_progress: 1, pending_review: 0, waiting: 0, done: 0, total: 1 },
+          todo_ids: ["cross_only"],
+        },
+        {
+          direction_id: "dir_multi",
+          label: "Client Polish",
+          counts: { needs_you: 0, in_progress: 2, pending_review: 0, waiting: 0, done: 0, total: 2 },
+          todo_ids: ["closed_parent_child", "peer_top"],
+        },
+      ],
+      project_groups: [],
+      pending_decisions: [],
+      sidebar_tree: [],
+      counts: {
+        needs_you: 0,
+        can_wait: 0,
+        in_progress: 5,
+        pending_review: 0,
+        waiting: 0,
+        todo: 0,
+        someday: 0,
+        done: 9,
+        cancelled: 0,
+        open_total: 5,
+      },
+    };
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = new URL(input, "http://hub.example.com");
+        if (url.pathname === "/api/v1/modules/task-workspace/board") return json(CROSS_PARENT_BOARD);
+        if (url.pathname === "/api/v1/modules/task-workspace/directions") {
+          return json({
+            directions: [
+              { id: "dir_arch", name: "Tasks Architecture" },
+              { id: "dir_cross", name: "Integrations" },
+              { id: "dir_multi", name: "Client Polish" },
+            ],
+          });
+        }
+        if (url.pathname === "/api/v1/modules/task-workspace/repositories") return json({ repositories: [] });
+        if (url.pathname === "/api/v1/modules/task-workspace/write-conflicts") return json({ conflicts: [] });
+        return json({});
+      }),
+    );
+
+    act(() =>
+      root.render(
+        <TaskWorkspaceBoard
+          manager="team-mgr"
+          detailManager="team-mgr"
+          tasks={CROSS_PARENT_TASKS}
+          canWrite
+          narrow={false}
+          refreshTick={0}
+          onSelectTask={vi.fn()}
+          onSwitchToBasic={vi.fn()}
+          onRefresh={vi.fn()}
+          detailPane={<div data-testid="detail-slot" />}
+        />,
+      ),
+    );
+    await flush();
+
+    // Open Direction Kanban (default "auto" mode)
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-overview-mode-board"]')!.click());
+    await flush();
+
+    // 1. Flattened column: direct child of lifted umbrella hides duplicate umbrella parent chip
+    const archCol = host.querySelector<HTMLElement>('[data-testid="tw-kanban-column"][data-direction-id="dir_arch"]')!;
+    expect(archCol.getAttribute("data-flattened")).toBe("true");
+    const archChildCard = archCol.querySelector<HTMLElement>('[data-testid="tw-kanban-card"][data-task-id="arch_c1"]')!;
+    expect(archChildCard.querySelector('[data-testid="tw-kanban-parent-chip"]')).toBeNull();
+
+    // 2. Non-flattened single-card column: card with parentTitle & undefined partOf STILL shows parent chip
+    const crossCol = host.querySelector<HTMLElement>('[data-testid="tw-kanban-column"][data-direction-id="dir_cross"]')!;
+    expect(crossCol.getAttribute("data-flattened")).toBe("false");
+    const crossCard = crossCol.querySelector<HTMLElement>('[data-testid="tw-kanban-card"][data-task-id="cross_only"]')!;
+    expect(crossCard.querySelector('[data-testid="tw-kanban-parent-chip"]')?.textContent).toBe("Remote Umbrella Parent");
+
+    // 3. Non-flattened multi-card column: card with parentTitle & undefined partOf STILL shows parent chip
+    const multiCol = host.querySelector<HTMLElement>('[data-testid="tw-kanban-column"][data-direction-id="dir_multi"]')!;
+    expect(multiCol.getAttribute("data-flattened")).toBe("false");
+    const closedParentCard = multiCol.querySelector<HTMLElement>(
+      '[data-testid="tw-kanban-card"][data-task-id="closed_parent_child"]',
+    )!;
+    expect(closedParentCard.querySelector('[data-testid="tw-kanban-parent-chip"]')?.textContent).toBe(
+      "Closed Q3 Initiative",
+    );
+
+    // 4. Toggling to "grouped" mode keeps both cross-direction / closed-parent chips visible
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-kanban-nesting-toggle"]')!.click());
+    await flush();
+    expect(
+      host.querySelector<HTMLElement>(
+        '[data-testid="tw-kanban-card"][data-task-id="cross_only"] [data-testid="tw-kanban-parent-chip"]',
+      )?.textContent,
+    ).toBe("Remote Umbrella Parent");
+    expect(
+      host.querySelector<HTMLElement>(
+        '[data-testid="tw-kanban-card"][data-task-id="closed_parent_child"] [data-testid="tw-kanban-parent-chip"]',
+      )?.textContent,
+    ).toBe("Closed Q3 Initiative");
+  });
 });
