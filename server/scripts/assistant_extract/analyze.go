@@ -80,7 +80,12 @@ func (pl *plan) todof(pos token.Pos, format string, args ...any) {
 }
 
 func (pl *plan) inSetFile(name string) bool {
-	for _, s := range pl.o.set {
+	return matchesList(pl.o.set, name) && !matchesList(pl.o.stay, name)
+}
+
+// matchesList: name is one of list's file names, or starts with one of its prefixes (those end in "_").
+func matchesList(list []string, name string) bool {
+	for _, s := range list {
 		if name == s || (strings.HasSuffix(s, "_") && strings.HasPrefix(name, s)) {
 			return true
 		}

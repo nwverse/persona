@@ -22,7 +22,9 @@
 //	    became the component's state are replaced by one field. It then prints the TODO list again.
 //
 // Flags: -dir is the package (default internal/assistant); -set lists file names and name prefixes (a prefix ends in
-// "_"); -tests includes the package's _test.go files on both sides; -to is the new package's directory; -field names
+// "_"); -stay lists files the set's names match that stay where they are (with -tests, the tests that exercise the
+// component through the Service: they are rewritten as the rest of the package is); -tests includes the package's
+// _test.go files on both sides; -to is the new package's directory; -field names
 // the Service field that holds the component (default: the new package's name); -state lists the Service fields that
 // become the component's (default: the fields only the set uses); -trim strips a name prefix when exporting (kbOn
 // becomes On with -trim kb); -base names the interface Host embeds (default: platform.Base when the map has base
@@ -54,16 +56,17 @@ import (
 
 type options struct {
 	dir, to, field, mapFile, base, trim, tags string
-	set, state                                []string
+	set, state, stay                          []string
 	tests                                     bool
 }
 
 func main() {
 	var o options
-	var set, state string
+	var set, state, stay string
 	flag.StringVar(&o.dir, "dir", "internal/assistant", "the package directory")
 	flag.StringVar(&set, "set", "", "comma-separated file names and prefixes (ending in _) that move")
 	flag.BoolVar(&o.tests, "tests", false, "include the package's _test.go files")
+	flag.StringVar(&stay, "stay", "", "comma-separated file names and prefixes that stay in the package although -set names them")
 	flag.StringVar(&o.to, "to", "", "the new package's directory")
 	flag.StringVar(&o.field, "field", "", "the Service field that holds the component (default: the new package's name)")
 	flag.StringVar(&state, "state", "", "comma-separated Service fields that become the component's state (default: those only the set uses)")
@@ -78,6 +81,7 @@ func main() {
 	flag.Parse()
 	o.set = splitList(set)
 	o.state = splitList(state)
+	o.stay = splitList(stay)
 	if flag.NArg() != 1 || len(o.set) == 0 || o.to == "" {
 		flag.Usage()
 		os.Exit(2)
