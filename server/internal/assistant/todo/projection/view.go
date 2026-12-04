@@ -63,6 +63,12 @@ func place(f *Facts, now time.Time) placement {
 
 // place is used when rendering a related row without its next change.
 func (r *reading) place() placement {
+	if wait := r.f.StartWait; wait != nil && !r.f.closed() {
+		p := r.at(assistantwire.TodoPhaseWaiting, assistantwire.TodoListSectionWaiting, assistantwire.TodoReasonParked)
+		p.wait, p.Since, p.boardSection = copyWait(*wait), wait.Since, "waiting"
+		p.Line = line(assistantwire.TodoLineKeyParked, assistantwire.TodoLineArgReason, wait.Reason)
+		return p
+	}
 	if r.f.Canonical != nil {
 		return r.canonicalPlace()
 	}

@@ -200,6 +200,7 @@ const (
 	queueOwnerStart
 	queueQuotaStart
 	queueDispatch
+	queueReconnectWait
 )
 
 func (s *Service) replaceTaskQueue(ctx context.Context, task PlanTask, next *TaskQueue, policy queueCASPolicy) bool {
@@ -254,7 +255,11 @@ func (s *Service) replaceTaskQueue(ctx context.Context, task PlanTask, next *Tas
 	}); ok {
 		plan.UpdatedAt = time.Now().UTC()
 		replacement, _ := json.Marshal(next)
-		changed, err = store.CompareTaskQueue(ctx, plan.ID, index, task.TodoID, expected, replacement, decision, task.run, plan.UpdatedAt, gate)
+		run := task.run
+		if policy == queueReconnectWait {
+			run = current.run
+		}
+		changed, err = store.CompareTaskQueue(ctx, plan.ID, index, task.TodoID, expected, replacement, decision, run, plan.UpdatedAt, gate)
 	} else {
 		if policy == queueQuotaStart {
 			ready, err := s.gatewayTaskReadyAt(ctx, task, task.Queue.Gateway.Since)

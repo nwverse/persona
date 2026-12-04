@@ -31,7 +31,8 @@ const (
 
 // StartStatusParams are MethodStartStatus's params.
 type StartStatusParams struct {
-	OpID StartOpID `json:"op_id"`
+	OpID           StartOpID           `json:"op_id,omitempty"`
+	IdempotencyKey StartIdempotencyKey `json:"idempotency_key,omitempty"`
 }
 
 // StartStatus is MethodStartStatus's answer.

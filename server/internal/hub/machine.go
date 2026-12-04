@@ -325,6 +325,10 @@ func (m *Machine) call(ctx context.Context, method string, params any, out any) 
 	if p == nil {
 		return fmt.Errorf("%s: %w", m.name(), errOffline)
 	}
+	if devicewire.IsSessionStart(method) && proto.KeyOfStart(params) != "" &&
+		(info.Protocol == 0 || !slices.Contains(info.Capabilities, nodeproto.StartIdempotency)) {
+		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(m.hub.contextLang(ctx), "assistant-tasks.start_replay_requires_update")}
+	}
 	select {
 	case <-p.Done(): // closed, a new connection on its way: nothing was sent
 		return fmt.Errorf("%s: %w", m.name(), errOffline)

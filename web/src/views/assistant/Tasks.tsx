@@ -492,7 +492,8 @@ const EMPTY_FEED: FeedItem[] = [];
 const EMPTY_CARDS: TaskCardMetadata[] = [];
 
 export function taskPlacementWait(task?: PlanTask): string | undefined {
-  return task?.queue?.key === "pending_placement" ? task.queue.reason : undefined;
+  const q = task?.queue;
+  return q?.key === "pending_placement" || q?.key === "machine_reconnect" && !q.claimed ? q.reason : undefined;
 }
 
 /** A started plan's tasks in the conversation (#3700, #5096): a hand-off card for each Agent they started (one per task
