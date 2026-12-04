@@ -376,3 +376,67 @@ func (s *Service) climbChainCardLocked(r *askRoute, now time.Time) (to, machine 
 	r.reminded = true
 	return r.at(), r.machineAt(), r.step
 }
+
+// chainUp is a chain card that moved to (or was reminded at) conversation to on computer machine, at rung step, held
+// there from held.
+type chainUp struct {
+	ix                proto.Interaction
+	from, to, machine string
+	step              int
+	held              time.Time
+}
+
+// climbChainCards delivers chain cards that moved or were reminded (askTick, escalateChainCardWake, ask_escalate).
+func (s *Service) climbChainCards(ups []chainUp) {
+	if len(ups) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	for _, u := range ups {
+		s.logf("ask %s: up its custody chain from %s to %s (rung %d)", u.ix.ID, short(u.from), short(u.to), u.step)
+		s.workEvent(u.ix.MachineID, u.ix.SessionID, "ask_chain_escalated", map[string]any{"id": u.ix.ID, "from": u.from, "to": u.to, "step": u.step})
+		s.relayChainCard(ctx, u.ix, u.to, u.machine, u.held)
+	}
+}
+
+// escalateChainCardWake is a chain card's wake that ended without action (card_wake.go): the card climbs a rung, and
+// at the main conversation it stays (reminded a bounded number of times). Never the owner. s.fleet.mu is held and
+// released here.
+func (s *Service) escalateChainCardWakeLocked(p *pending, from string, now time.Time) {
+	r := p.route
+	to, machine, step := s.climbChainCardLocked(r, now)
+	up := chainUp{ix: p.ix, from: from, to: to, machine: machine, step: step, held: r.held}
+	s.fleet.mu.Unlock()
+	if to == "" {
+		s.workEvent(up.ix.MachineID, up.ix.SessionID, "ask_chain_parked", map[string]any{"id": up.ix.ID, "at": from})
+		return
+	}
+	s.climbChainCards([]chainUp{up})
+}
+
+// escalateChainAskLocked is ask_escalate on a chain card by the conversation self holding it: below the main
+// conversation the card goes one conversation up the chain; at the main conversation only a card the owner must
+// decide (why_owner) goes to the owner, which the caller does. It returns the result text and true when it handled the
+// call. s.fleet.mu is held; it is released when handled.
+func (s *Service) escalateChainAskLocked(ctx context.Context, p *pending, self string, esc escalation) (string, bool, error) {
+	r := p.route
+	if !r.onChain {
+		return "", false, nil
+	}
+	if r.step+1 >= len(r.ladder) {
+		if esc.whyOwner != "" {
+			return "", false, nil
+		}
+		s.fleet.mu.Unlock()
+		return "", true, fmt.Errorf("interaction %s is a card of an agent your conversation answers for: decide it with interaction_answer, or give why_owner when only the owner can decide it", p.ix.ID)
+	}
+	before := *r
+	now := time.Now()
+	to, machine, step := s.climbChainCardLocked(r, now)
+	up := chainUp{ix: p.ix, from: self, to: to, machine: machine, step: step, held: r.held}
+	s.fleet.mu.Unlock()
+	s.retireRoutedCardWakes(ctx, self, p.ix.ID, before)
+	s.climbChainCards([]chainUp{up})
+	return "The card went one level up its custody chain, to " + to + ".", true, nil
+}
