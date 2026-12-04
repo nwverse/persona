@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -57,6 +58,11 @@ func (b *WebBundleSpec) UnmarshalJSON(raw []byte) error {
 	}
 	if !entryListed {
 		return errors.New("web_bundle entry must appear in files")
+	}
+	for action := range spec.ActionMetadata {
+		if !slices.Contains(spec.AllowedActions, action) {
+			return fmt.Errorf("web_bundle action metadata for undeclared action %q", action)
+		}
 	}
 	*b = WebBundleSpec(spec)
 	return nil
@@ -328,6 +334,7 @@ func sealWebBundle(ctx context.Context, root string, item UIItem) (*WebBundleSna
 	contract := wire.WebBundle(item.WebBundle)
 	contract.Files = slices.Clone(contract.Files)
 	contract.AllowedActions = slices.Clone(contract.AllowedActions)
+	contract.ActionMetadata = maps.Clone(contract.ActionMetadata)
 	slices.Sort(contract.AllowedActions)
 	s := &WebBundleSnapshot{contract: contract, data: make([]string, len(contract.Files))}
 	pos := make(map[string]int, len(contract.Files))
