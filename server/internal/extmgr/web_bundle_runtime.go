@@ -121,7 +121,7 @@ func (h *Manager) webBundleAction(w http.ResponseWriter, r *http.Request, in ext
 	var result struct {
 		Toast string `json:"toast"`
 		View  struct {
-			State string `json:"state"`
+			State extwire.WebBundlePageState `json:"state"`
 		} `json:"view"`
 	}
 	items := p.Manifest.WebBundleItems()
@@ -129,7 +129,7 @@ func (h *Manager) webBundleAction(w http.ResponseWriter, r *http.Request, in ext
 	slot, _ := extension.Slot(item.Placement)
 	params := extension.UIParams{Contribution: page, Action: action, Values: in.Payload, Placement: item.Placement, Size: slot.Size,
 		UIVersion: extension.UIVersion, Platform: "web", Locale: string(h.requestLang(r))}
-	if err := hp.proc.Call(lease.Context(), "ui.action", params, &result); err != nil {
+	if err := hp.proc.Call(lease.Context(), extwire.MethodUIAction, params, &result); err != nil {
 		if lease.Context().Err() != nil {
 			writeWebBundleError(w, r, webBundleStale())
 			return

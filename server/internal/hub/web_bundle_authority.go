@@ -192,9 +192,10 @@ func (h *Hub) busWebBundleUse(ctx context.Context, c *busConn, p extwire.WebBund
 
 func (h *Hub) webBundleGrantRevoked(manager string, grant extwire.WebBundleGrantID) {
 	if grant != "" {
-		_ = h.notifyBus(manager, extwire.EventWebBundleGrantRevoked, grant)
 		event := extwire.WebBundleRevokedEvent{Type: extwire.EventWebBundleGrantRevoked, Manager: manager, GrantID: grant}
+		topic := string(event.Type)
+		_ = h.notifyBus(manager, topic, grant)
 		raw, _ := json.Marshal(event)
-		h.broadcastRaw(event.Type, raw)
+		h.broadcastRaw(topic, raw)
 	}
 }

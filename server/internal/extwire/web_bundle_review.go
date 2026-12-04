@@ -45,7 +45,6 @@ const (
 	WebBundleReviewTimeout       = 3 * time.Minute
 	webBundleReviewSessionPrefix = "77656272-6576-" // webrev, in the Agent's UUID format
 	DeviceWebBundleReview        = "assistant.web_bundle_review"
-	EventWebBundleGrantRevoked   = "extensions.web_bundle_grant_revoked"
 )
 
 func WebBundleReviewSessionID(id [10]byte) wireids.SessionID {

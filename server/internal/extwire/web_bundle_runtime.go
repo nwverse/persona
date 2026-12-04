@@ -38,15 +38,25 @@ type WebBundleActionRequest struct {
 	Payload     map[string]string `json:"payload,omitempty"`
 }
 
+// WebBundlePageState is opaque state supplied by the extension for the guest page.
+type WebBundlePageState string
+
 // WebBundleActionResponse projects data from the existing ui.action result.
 // It carries text for the guest and never opens URLs or pages in Persona.
 type WebBundleActionResponse struct {
-	Toast string `json:"toast,omitempty"`
-	State string `json:"state,omitempty"`
+	Toast string             `json:"toast,omitempty"`
+	State WebBundlePageState `json:"state,omitempty"`
 }
 
+// WebBundleEventType identifies a Web bundle event sent by the hub.
+type WebBundleEventType string
+
+const EventWebBundleGrantRevoked WebBundleEventType = "extensions.web_bundle_grant_revoked"
+
+func (t WebBundleEventType) Valid() bool { return t == EventWebBundleGrantRevoked }
+
 type WebBundleRevokedEvent struct {
-	Type    string           `json:"type"`
-	Manager string           `json:"manager"`
-	GrantID WebBundleGrantID `json:"grant_id"`
+	Type    WebBundleEventType `json:"type"`
+	Manager string             `json:"manager"`
+	GrantID WebBundleGrantID   `json:"grant_id"`
 }
