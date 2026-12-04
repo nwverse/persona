@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"slices"
+	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -77,6 +79,8 @@ type AdapterState string
 // AdapterAvailable means the node loaded the adapter's registration. Sign-in is checked by calls.
 const AdapterAvailable AdapterState = "available"
 
+func (s AdapterState) Valid() bool { return s == AdapterAvailable }
+
 // AdapterInfo is the public inventory of a registration. The executable and its arguments stay on the node.
 type AdapterInfo struct {
 	ID           AdapterID           `json:"id"`
@@ -85,6 +89,37 @@ type AdapterInfo struct {
 	Capabilities []AdapterCapability `json:"capabilities"`
 	LinkKinds    []LinkLabel         `json:"link_kinds"`
 	State        AdapterState        `json:"state"`
+}
+
+// Valid checks the inventory metadata before the manager acts on a node's advertisement.
+func (info AdapterInfo) Valid() bool {
+	if !IsNodeAdapterProvider(NodeAdapterProvider(string(info.ID))) || !info.State.Valid() ||
+		!validAdapterLabel(info.Name, 80) || len(info.Hosts) == 0 || len(info.Hosts) > 16 {
+		return false
+	}
+	for i, host := range info.Hosts {
+		if !ValidAdapterHost(host) || slices.Contains(info.Hosts[:i], host) {
+			return false
+		}
+	}
+	for i, capability := range info.Capabilities {
+		if !capability.Valid() || slices.Contains(info.Capabilities[:i], capability) {
+			return false
+		}
+	}
+	for i, link := range info.LinkKinds {
+		if !AdapterLinkKind(link.Kind).Valid() || !validAdapterLabel(link.Label, 24) ||
+			slices.ContainsFunc(info.LinkKinds[:i], func(other LinkLabel) bool { return other.Kind == link.Kind }) {
+			return false
+		}
+	}
+	return true
+}
+
+func validAdapterLabel(s string, limit int) bool {
+	return strings.TrimSpace(s) != "" && utf8.RuneCountInString(s) <= limit && !strings.ContainsFunc(s, func(r rune) bool {
+		return unicode.IsControl(r) || r == '\u2028' || r == '\u2029'
+	})
 }
 
 func (info AdapterInfo) Allows(op AdapterOp) bool {

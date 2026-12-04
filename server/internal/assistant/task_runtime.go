@@ -264,7 +264,7 @@ func (s *Service) reportedRuntimeDeliveryPR(ctx context.Context, t Todo, machine
 	if err != nil || link.Kind != "pull_request" {
 		// Extension providers can define custom review paths; accept them when
 		// already saved on this to-do as a pull_request link.
-		if linkShape(repository.LinkInput{URL: raw}) == nil {
+		if repository.CheckLinkInput(repository.LinkInput{URL: raw}) == nil {
 			if rows, ok := s.replyRepositoryBindings(ctx, t.ID); ok {
 				for _, row := range rows {
 					for _, saved := range row.Links {
