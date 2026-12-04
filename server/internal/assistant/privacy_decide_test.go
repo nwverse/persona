@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -155,12 +154,8 @@ func TestSpaceTaskPlanTimeoutAndCapabilityCeilingAutoStart(t *testing.T) {
 	}
 
 	// 3. Space lead whose attested ceiling is prompting (workspace) cannot auto-start a bypassPermissions plan.
-	promptingCtx := devicewire.WithSourcePermission(ctx, proto.SourcePermission{
-		Session:  "space-lead",
-		Class:    "prompting",
-		IssuedAt: time.Now().UTC(),
-	})
 	bypassArgs := planArgsWithOverrides(t, map[string]any{"permission": "bypassPermissions"})
+	promptingCtx := devicewire.WithSourcePermission(ctx, testSourcePermission("space-lead", "task_plan", bypassArgs, "prompting"))
 	res, err = s.taskPlanFrom(promptingCtx, "server", "space-lead", bypassArgs, nil)
 	if err != nil {
 		t.Fatalf("space lead over-ceiling task_plan: %v", err)

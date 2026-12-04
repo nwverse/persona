@@ -180,9 +180,6 @@ func (s *Service) custodyOfTodo(ctx context.Context, machine, session string, st
 // record names (one the owner started by hand) has none, and its cards stay where they go today.
 func (s *Service) custodyChain(ctx context.Context, machine, session string) (custody.Chain, bool) {
 	main, facts := s.custodyFacts(ctx, machine, session)
-	if main == "" {
-		return custody.Chain{}, false
-	}
 	child := custodyadapt.Record{Kind: db.CustodyParentAgent, Machine: machine, Session: session}
 	chain, f := kitoutcome.Unpack(facts.Resolve(main, child))
 	return chain, f == nil
