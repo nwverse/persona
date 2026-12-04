@@ -4,6 +4,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
 	"github.com/nwverse/persona/server/internal/domainkit/domaintest"
 	"github.com/nwverse/persona/server/internal/domainkit/outcome"
@@ -76,5 +77,41 @@ func TestPartyRefusesAnUnknownKindWithoutAMachine(t *testing.T) {
 	domaintest.Ok(t, custodyadapt.Party(conversation("main")))
 	if _, f := outcome.Unpack(custodyadapt.Party(custodyadapt.Record{Kind: "owner", Session: "main"})); f == nil {
 		t.Error("an unknown kind without a machine was read as a party")
+	}
+}
+
+func TestResolveConversationClimbsFromTheConversation(t *testing.T) {
+	for _, tc := range []struct {
+		conversation string
+		want         []custodyadapt.Record
+	}{
+		{"research", []custodyadapt.Record{{Kind: "session", Session: "research"}, {Kind: "lead", Session: "lead"}, {Kind: "main", Session: "main"}}},
+		{"lead", []custodyadapt.Record{{Kind: "lead", Session: "lead"}, {Kind: "main", Session: "main"}}},
+		{"elsewhere", []custodyadapt.Record{{Kind: "session", Session: "elsewhere"}, {Kind: "main", Session: "main"}}},
+		{"main", []custodyadapt.Record{{Kind: "main", Session: "main"}}},
+	} {
+		chain := domaintest.Ok(t, world().ResolveConversation("main", tc.conversation))
+		if got := custodyadapt.Levels(chain); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: levels %+v, want %+v", tc.conversation, got, tc.want)
+		}
+	}
+	if got, want := domaintest.Fails(t, world().ResolveConversation("main", "")), "invalid custody.conversation.empty conversation"; got != want {
+		t.Errorf("no conversation: got %q, want %q", got, want)
+	}
+}
+
+func TestFactsAuthorize(t *testing.T) {
+	f := world()
+	if !f.Authorize("main", conversation("research"), agent("helper"), "", custody.ActionClose()).Allows() {
+		t.Error("dispatcher should be authorized to close its nested helper")
+	}
+	if !f.Authorize("main", conversation("lead"), agent("helper"), "", custody.ActionForceClose()).Allows() {
+		t.Error("space lead should be authorized to force-close a member's helper")
+	}
+	if !f.Authorize("main", conversation("writing"), agent("helper"), "", custody.ActionClose()).NeedsConfirm() {
+		t.Error("sibling member should require confirmation to close another conversation's helper")
+	}
+	if !f.Authorize("main", conversation("writing"), agent("helper"), "", custody.ActionRead()).UsesSpaceDefault() {
+		t.Error("sibling member read should defer to space default")
 	}
 }
