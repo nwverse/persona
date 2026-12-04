@@ -54,12 +54,17 @@ import {
   buildHubAddressEntries,
   buildPairCodeRequestBody,
   buildWebSignInBase,
+  canonicalHubAddressKey,
   classifyHubAddressKind,
+  findAddressIndex,
+  formatHubCredentialOrigin,
   formatPairCodeCountdown,
   isLoopbackHubUrl,
   maskAccessClientId,
+  MAX_CANDIDATE_HUB_ADDRESSES,
   pairCodeSecondsLeft,
   parsePairCodeResponse,
+  removeAddressMatching,
   reorderAddressList,
   selectConnectDeviceQrPayload,
   validateCloudflareAccessDraft,
@@ -77,24 +82,80 @@ import {
   evaluateTapeFrameAt,
   formatTapeClock,
   formatTapeSpeedLabel,
+  MEETING_TAPE_MAX_BYTES,
   MEETING_TAPE_SPEEDS,
   parseMeetingTapeJson,
   parseRemoteTapeListing,
   ROLLING_ERASE_MS,
+  ROLLING_PCM_BYTES_PER_SECOND,
   ROLLING_WINDOW_MS,
   shouldPlayTapeSound,
   summarizeMeetingTape,
   totalRollingDurationSec
 } from '../entry/src/main/ets/core/MeetingTapes.ts';
 
-// Register lightweight hooks to test DemoRepository & KnowledgeRecording directly
+const mockFileIoState = {
+  files: new Map(),
+  dirs: new Set(),
+  unlinked: [],
+  truncated: [],
+  opened: [],
+  closed: [],
+  synced: [],
+  writes: [],
+  nextFd: 10,
+  truncateAvailable: true,
+  truncateShouldThrow: false
+};
+globalThis.__w29dFileIo = {
+  OpenMode: { CREATE: 1, WRITE_ONLY: 2, TRUNC: 4, READ_ONLY: 8, READ_WRITE: 16, APPEND: 32 },
+  statSync(path) {
+    if (mockFileIoState.dirs.has(path)) return { size: 0 };
+    if (mockFileIoState.files.has(path)) return { size: mockFileIoState.files.get(path) };
+    throw new Error('ENOENT');
+  },
+  mkdirSync(path) { mockFileIoState.dirs.add(path); },
+  openSync(path, flags) {
+    const fd = mockFileIoState.nextFd++;
+    mockFileIoState.opened.push({ path, flags, fd });
+    if ((flags & 4) !== 0 || !mockFileIoState.files.has(path)) {
+      mockFileIoState.files.set(path, 0);
+    }
+    return { fd };
+  },
+  async write(fd, buf) {
+    mockFileIoState.writes.push({ fd, bytes: buf.byteLength });
+    return buf.byteLength;
+  },
+  async fsync(fd) { mockFileIoState.synced.push(fd); },
+  fsyncSync(fd) { mockFileIoState.synced.push(fd); },
+  async close(fd) { mockFileIoState.closed.push(fd); },
+  closeSync(fd) { mockFileIoState.closed.push(fd); },
+  unlinkSync(path) {
+    mockFileIoState.unlinked.push(path);
+    mockFileIoState.files.delete(path);
+  },
+  get truncateSync() {
+    if (!mockFileIoState.truncateAvailable) return undefined;
+    return (path, len) => {
+      if (mockFileIoState.truncateShouldThrow) throw new Error('EIO');
+      mockFileIoState.truncated.push({ path, len });
+      mockFileIoState.files.set(path, len);
+    };
+  }
+};
+
+// Register lightweight hooks to test DemoRepository, KnowledgeRecording & NativeRecording directly
 registerHooks({
   resolve(specifier, context, next) {
     if (specifier === '../platform/HubTransport') return { url: 'w29d-stub:transport', shortCircuit: true };
     if (specifier === '../platform/LocalStore') return { url: 'w29d-stub:local', shortCircuit: true };
     if (specifier === './MutationStore') return { url: 'w29d-stub:mutation', shortCircuit: true };
     if (specifier === '@kit.ArkTS') return { url: 'w29d-stub:arkts', shortCircuit: true };
-    if (specifier === '../platform/NativeRecording') return { url: 'w29d-stub:native-rec', shortCircuit: true };
+    if (specifier === '@kit.AbilityKit') return { url: 'w29d-stub:ability', shortCircuit: true };
+    if (specifier === '@kit.AudioKit') return { url: 'w29d-stub:audio', shortCircuit: true };
+    if (specifier === '@kit.CoreSpeechKit') return { url: 'w29d-stub:speech', shortCircuit: true };
+    if (specifier === '@kit.CoreFileKit') return { url: 'w29d-stub:fileio', shortCircuit: true };
     if (specifier === './MeetingAudioNetwork') return { url: 'w29d-stub:audio-net', shortCircuit: true };
     if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.')) {
       const tsCandidate = new URL(specifier + '.ts', context.parentURL);
@@ -117,9 +178,12 @@ registerHooks({
     }
     if (url === 'w29d-stub:local') return { format: 'module', shortCircuit: true, source: 'export class LocalStore {}' };
     if (url === 'w29d-stub:mutation') return { format: 'module', shortCircuit: true, source: 'export class MutationRecord {} export class MutationStore { static shared() { return undefined; } }' };
-    if (url === 'w29d-stub:arkts') return { format: 'module', shortCircuit: true, source: 'export const util = { TextDecoder: { create: () => ({ decodeToString: () => "" }) } };' };
-    if (url === 'w29d-stub:native-rec') return { format: 'module', shortCircuit: true, source: 'export class NativeRecording {}' };
-    if (url === 'w29d-stub:audio-net') return { format: 'module', shortCircuit: true, source: 'export const meetingAudioNetwork = {};' };
+    if (url === 'w29d-stub:arkts') return { format: 'module', shortCircuit: true, source: 'export const util = { generateRandomUUID: () => "00000000-0000-0000-0000-000000000001", TextDecoder: { create: () => ({ decodeToString: (u8) => new TextDecoder().decode(u8) }) } };' };
+    if (url === 'w29d-stub:ability') return { format: 'module', shortCircuit: true, source: 'export const abilityAccessCtrl = {}; export const common = {}; export const Permissions = {};' };
+    if (url === 'w29d-stub:audio') return { format: 'module', shortCircuit: true, source: 'export const audio = {};' };
+    if (url === 'w29d-stub:speech') return { format: 'module', shortCircuit: true, source: 'export const speechRecognizer = {}; export const textToSpeech = {};' };
+    if (url === 'w29d-stub:fileio') return { format: 'module', shortCircuit: true, source: 'export const fileIo = globalThis.__w29dFileIo;' };
+    if (url === 'w29d-stub:audio-net') return { format: 'module', shortCircuit: true, source: 'export const meetingAudioNetwork = { async initialize() {} };' };
     if (url.endsWith('.ets') || (url.endsWith('.ts') && context.format !== 'module')) {
       const src = readFileSync(new URL(url), 'utf8').replace(/@ObservedV2\s*/g, '').replace(/@Trace\s+/g, '');
       return { format: 'module', shortCircuit: true, source: stripTypeScriptTypes(src) };
@@ -130,6 +194,7 @@ registerHooks({
 
 const { DemoRepository } = await import('../entry/src/main/ets/models/DemoRepository.ets');
 const { KnowledgeRecording } = await import('../entry/src/main/ets/models/KnowledgeRecording.ets');
+const { NativeRecording, AudioWriteQueue } = await import('../entry/src/main/ets/platform/NativeRecording.ets');
 const { TODO_BOARD_SECTION_KEYS } = await import('../entry/src/main/ets/models/TodoBoardWire.ets');
 
 const etsRoot = new URL('../entry/src/main/ets/', import.meta.url);
@@ -577,17 +642,25 @@ test('DemoRepository serves cron preview/CRUD, task-workspace board & reorganize
   const projectsRes = await repo.call('/api/v1/usage/projects');
   assert.ok(projectsRes.usage.ranges[2].not_split.in > 0);
 
-  // 5. Connect Device QR pair-codes
+  // 5. Connect Device QR pair-codes (matches server/internal/hub/pairing.go:50-72 url + token + hub)
   const pairRes = await repo.call('/api/v1/auth/pair-codes', 'POST', { web: 'https://demo.hub.local/' });
   assert.ok(pairRes.token);
-  assert.ok(pairRes.pair_url.startsWith('persona://pair?'));
+  assert.ok(pairRes.pair_url.startsWith('persona://pair?url='));
+  assert.ok(pairRes.pair_url.includes('&token='));
+  assert.ok(pairRes.pair_url.includes('&hub='));
   assert.ok(pairRes.web_url.includes('#token='));
 
-  // 6. Remote meeting tapes listing & download
-  const tapesList = await repo.call('/api/v1/machines/demo-mac/files?path=' + encodeURIComponent('~/.persona/meeting-tapes') + '&cwd=~');
+  // 6. Remote meeting tapes listing via /fs (NOT /files) & raw UTF-8 byte download via requestBytes
+  const tapesList = await repo.call(buildListRemoteTapesPath('demo-mac'));
   assert.equal(tapesList.entries.length, 1);
-  const tapeFile = await repo.call('/api/v1/machines/demo-mac/file/download?path=' + encodeURIComponent('~/.persona/meeting-tapes/release-sync-demo/tape.json') + '&cwd=~');
-  assert.ok(parseMeetingTapeJson(tapeFile.content) !== null);
+  assert.equal(tapesList.entries[0].name, 'release-sync-demo');
+  const tapeBytes = await repo.transport.requestBytes(
+    buildDownloadRemoteTapeFilePath('demo-mac', '~/.persona/meeting-tapes/release-sync-demo/tape.json'),
+    'GET'
+  );
+  assert.ok(tapeBytes.data.byteLength > 0);
+  const tapeJson = new TextDecoder().decode(new Uint8Array(tapeBytes.data));
+  assert.ok(parseMeetingTapeJson(tapeJson) !== null);
 });
 
 // ============================================================================
@@ -664,4 +737,253 @@ test('Wave 29D ArkUI components obey V2 guardrails (0 hex literals, 0 bare fp on
       assert.equal(placeholders(map.get(k)), placeholders(v), `Placeholder mismatch for ${k} in ${loc}`);
     }
   }
+});
+
+// ============================================================================
+// 9. Regression tests for PR #22390 independent review blocking bugs (#1–#9) & polish (#2–#9)
+// ============================================================================
+test('Blocking #1, #2, #3 & Polish #9: CF Access origin includes :443, candidates enforce https:// + max 8, trailing slash matches, and Hub switch resets sheet', () => {
+  // Blocking #1: explicit :443 / :80 port matching HubTransport.hubCredentialOrigin
+  assert.equal(formatHubCredentialOrigin('https://Hub.Example.COM/api'), 'https://hub.example.com:443');
+  assert.equal(formatHubCredentialOrigin('https://hub.example.com:8443/prefix'), 'https://hub.example.com:8443');
+  assert.equal(formatHubCredentialOrigin('https://[::1]/'), 'https://[::1]:443');
+  const entriesWithPort = buildHubAddressEntries(
+    'https://hub.example.com/',
+    ['https://hub.example.com:8443/'],
+    'https://hub.example.com:443',
+    'https://hub.example.com:443'
+  );
+  assert.equal(entriesWithPort[0].hasAccessToken, true, 'Primary https://hub.example.com/ must match :443 accessOrigin');
+  assert.equal(entriesWithPort[0].isInUse, true);
+  assert.equal(entriesWithPort[1].hasAccessToken, false, 'Different port :8443 must NOT falsely match :443 accessOrigin');
+
+  const sheetSrc = readEts('components/PostPairingNetworkSheet.ets');
+  assert.match(sheetSrc, /import\s*\{\s*hubCredentialOrigin\s*\}\s*from\s*'\.\.\/platform\/HubTransport'/);
+  assert.match(sheetSrc, /hubCredentialOrigin\(primary\)/);
+  assert.match(sheetSrc, /@Monitor\('model',\s*'model\.profile'\)/);
+
+  // Blocking #2: https://-only, max 8 alternates, reject credentials/query/hash/traversal
+  assert.equal(MAX_CANDIDATE_HUB_ADDRESSES, 8);
+  assert.equal(validateHubAddressInput('http://hub.example.com', []).status, 'unsupported_scheme');
+  assert.equal(validateHubAddressInput('https://user:pass@hub.example.com', []).status, 'invalid');
+  assert.equal(validateHubAddressInput('https://hub.example.com?foo=1', []).status, 'invalid');
+  assert.equal(validateHubAddressInput('https://hub.example.com#frag', []).status, 'invalid');
+  assert.equal(validateHubAddressInput('https://hub.example.com/a/../b', []).status, 'invalid');
+  assert.equal(validateHubAddressInput('https://nine.example.com', [], 8).status, 'limit_reached');
+  assert.equal(validateHubAddressInput('https://eight.example.com', [], 7).status, 'ready');
+
+  const clientSrc = readEts('models/ClientModel.ets');
+  const updateBlock = clientSrc.slice(clientSrc.indexOf('async updateHubAddresses('), clientSrc.indexOf('async readHubAccessSummary('));
+  assert.match(updateBlock, /normalizeCandidateHubUrl/);
+  assert.match(updateBlock, /deduped\.length\s*>=\s*8/);
+  assert.match(updateBlock, /this\.selectProfile\(this\.profile,\s*true\)/);
+
+  // Blocking #3: trailing-slash mismatch never breaks Reorder / Remove / enabled checks
+  const storedWithSlash = ['https://alt1.hub.local/', 'https://alt2.hub.local:8443/'];
+  assert.equal(canonicalHubAddressKey('https://alt1.hub.local:443/'), 'https://alt1.hub.local');
+  assert.equal(findAddressIndex(storedWithSlash, 'https://alt1.hub.local'), 0);
+  assert.equal(findAddressIndex(storedWithSlash, 'https://alt2.hub.local:8443'), 1);
+  assert.deepEqual(
+    removeAddressMatching(storedWithSlash, 'https://alt1.hub.local'),
+    ['https://alt2.hub.local:8443/']
+  );
+  assert.match(sheetSrc, /findAddressIndex\(list,\s*url\)/);
+  assert.match(sheetSrc, /removeAddressMatching\(this\.candidateUrls\(\),\s*url\)/);
+});
+
+test('Blocking #4: Remote meeting tapes use /fs directory listing and requestBytes (32 MiB cap) for tape.json', () => {
+  const listPath = buildListRemoteTapesPath('mac-1');
+  assert.ok(listPath.includes('/api/v1/machines/mac-1/fs?'), `Expected /fs route, got ${listPath}`);
+  assert.equal(listPath.includes('/files?'), false, 'MUST NEVER hit non-existent GET /files');
+  assert.equal(MEETING_TAPE_MAX_BYTES, 32 * 1024 * 1024);
+
+  const pageSrc = readEts('components/MeetingTapesPage.ets');
+  assert.match(pageSrc, /transport\.requestBytes\(/);
+  assert.match(pageSrc, /MEETING_TAPE_MAX_BYTES/);
+  assert.match(pageSrc, /TextDecoder\.create\('utf-8'/);
+});
+
+test('Blocking #5 & Polish #8: NativeRecording.truncateTrailingAudio blocks traversal, serializes active FD, refuses false success, and KnowledgeRecording trims transcript', async () => {
+  const recId = '11111111-2222-4333-8444-555555555555';
+  const resetMock = () => {
+    mockFileIoState.files.clear();
+    mockFileIoState.dirs.clear();
+    mockFileIoState.unlinked.length = 0;
+    mockFileIoState.truncated.length = 0;
+    mockFileIoState.opened.length = 0;
+    mockFileIoState.closed.length = 0;
+    mockFileIoState.synced.length = 0;
+    mockFileIoState.writes.length = 0;
+    mockFileIoState.truncateAvailable = true;
+    mockFileIoState.truncateShouldThrow = false;
+  };
+
+  // 5a. Empty directory & path-traversal rejection (never unlinks outside owned directory)
+  resetMock();
+  const uninitRec = new NativeRecording();
+  assert.equal(await uninitRec.truncateTrailingAudio(recId, 1000, ['/etc/passwd']), -1);
+  assert.equal(mockFileIoState.unlinked.length, 0);
+
+  const rec = new NativeRecording();
+  await rec.initialize({ filesDir: '/app/files' });
+  const dir = '/app/files/knowledge-recordings';
+  const pcmPath = `${dir}/${recId}.pcm`;
+  mockFileIoState.files.set(pcmPath, 400000);
+  mockFileIoState.files.set('/app/files/secret.txt', 128);
+
+  assert.equal(await rec.truncateTrailingAudio(recId, 1000, [`${dir}/../secret.txt`]), -1);
+  assert.equal(await rec.truncateTrailingAudio(recId, 1000, [`${dir}\\evil.pcm`]), -1);
+  assert.equal(await rec.truncateTrailingAudio(recId, 1000, [`${dir}/ok.pcm\u0000`]), -1);
+  assert.equal(mockFileIoState.unlinked.length, 0, 'Must NOT unlink any path when traversal is present');
+
+  // 5b. Missing truncateSync with alignedKeep > 0 OR thrown error MUST return -1 (no false success)
+  mockFileIoState.truncateAvailable = false;
+  assert.equal(await rec.truncateTrailingAudio(recId, 100000), -1);
+  mockFileIoState.truncateAvailable = true;
+  mockFileIoState.truncateShouldThrow = true;
+  assert.equal(await rec.truncateTrailingAudio(recId, 100000), -1);
+
+  // 5c. Active-FD serialization: pause capturer -> drain queue -> fsync+close -> truncate -> reopen APPEND -> resume capturer
+  mockFileIoState.truncateShouldThrow = false;
+  const lifecycleEvents = [];
+  const fakeCapturer = {
+    async stop() { lifecycleEvents.push('capturer.stop'); },
+    async start() { lifecycleEvents.push('capturer.start'); }
+  };
+  const oldQueue = new AudioWriteQueue(async (buf) => {
+    lifecycleEvents.push('queue.write:' + buf.byteLength);
+    return buf.byteLength;
+  }, () => {}, 1024 * 1024, undefined, 400000);
+  rec['activeId'] = recId;
+  rec['activePath'] = pcmPath;
+  rec['activeBytes'] = 400000;
+  rec['fileDescriptor'] = 77;
+  rec['capturer'] = fakeCapturer;
+  rec['writeQueue'] = oldQueue;
+
+  const kept = await rec.truncateTrailingAudio(recId, 100000);
+  assert.equal(kept, 300000);
+  assert.deepEqual(lifecycleEvents, ['capturer.stop', 'capturer.start']);
+  assert.ok(mockFileIoState.synced.includes(77), 'Must fsync old FD before closing');
+  assert.ok(mockFileIoState.closed.includes(77), 'Must close old FD before truncating');
+  assert.equal(mockFileIoState.truncated.length, 1);
+  assert.equal(mockFileIoState.truncated[0].len, 300000);
+  assert.equal(mockFileIoState.opened.length, 1);
+  assert.ok((mockFileIoState.opened[0].flags & 32) !== 0, 'Must reopen with OpenMode.APPEND');
+  assert.equal(rec['activeBytes'], 300000);
+  assert.equal(rec['writeQueue'].totalWrittenBytes, 300000);
+
+  // 5d. KnowledgeRecording: failed disk truncation MUST reject without mutating rolling state,
+  //     and successful truncation MUST trim updated.transcript so erased speech does not remain!
+  const now = Date.UTC(2026, 10, 27, 12, 0, 0);
+  const failingKr = new KnowledgeRecording({ async truncateTrailingAudio() { return -1; } });
+  try {
+    failingKr.setRollingMode(true, now - 20 * 60000);
+    await failingKr.recordRollingSegment(now - 3 * 60000, now, 128000, 'private speech', false, '', now);
+    failingKr.entry = {
+      id: recId, profileId: 'p1', hubId: 'h1', managerId: 'm1',
+      startedAt: new Date(now - 900000).toISOString(), endedAt: new Date(now).toISOString(),
+      duration: 900, audioBytes: 900 * ROLLING_PCM_BYTES_PER_SECOND, language: 'zh-CN', title: 'Test',
+      captureState: 'stopped', transcriptionState: 'complete', uploadState: 'idle',
+      transcript: 'Keep me\nErase me', error: '', uploadError: '', revision: 1, serverRevision: 0,
+      serverStatus: '', interrupted: false
+    };
+    await assert.rejects(() => failingKr.eraseLastTenMinutes(now), /rolling_erase_failed/);
+    assert.equal(failingKr.rollingSegments.length, 1, 'State must remain unchanged when on-disk erase fails');
+    assert.equal(failingKr.entry.transcript, 'Keep me\nErase me');
+  } finally {
+    await failingKr.dispose();
+  }
+
+  const okKr = new KnowledgeRecording({
+    async truncateTrailingAudio(_id, dropBytes) {
+      return Math.max(0, 900 * ROLLING_PCM_BYTES_PER_SECOND - dropBytes);
+    }
+  });
+  try {
+    okKr.setRollingMode(true, now - 15 * 60000);
+    await okKr.recordRollingSegment(now - 15 * 60000, now - 12 * 60000, 180 * ROLLING_PCM_BYTES_PER_SECOND, 'Early topic', false, '', now);
+    await okKr.recordRollingSegment(now - 5 * 60000, now, 300 * ROLLING_PCM_BYTES_PER_SECOND, 'Secret tail', false, '', now);
+    okKr.entry = {
+      id: recId, profileId: 'p1', hubId: 'h1', managerId: 'm1',
+      startedAt: new Date(now - 900000).toISOString(), endedAt: new Date(now).toISOString(),
+      duration: 900, audioBytes: 900 * ROLLING_PCM_BYTES_PER_SECOND, language: 'zh-CN', title: 'Test',
+      captureState: 'stopped', transcriptionState: 'complete', uploadState: 'idle',
+      transcript: 'Early topic\nSecret tail', error: '', uploadError: '', revision: 1, serverRevision: 0,
+      serverStatus: '', interrupted: false,
+      uploadBody: {
+        revision: 1, started_at: '', ended_at: '', duration: 900, language: 'zh-CN', device: 'Harmony',
+        title: 'Test', bookmarks: [], complete: true, kind: 'meeting',
+        segments: [
+          { start: 10, end: 120, text: 'Early topic' },
+          { start: 650, end: 880, text: 'Secret tail' }
+        ]
+      }
+    };
+    await okKr.eraseLastTenMinutes(now);
+    assert.equal(okKr.entry.duration, 600);
+    assert.equal(okKr.entry.transcript, 'Early topic', 'Erased speech MUST be removed from updated.transcript');
+    assert.equal(okKr.transcript, 'Early topic');
+    assert.equal(okKr.entry.uploadBody.segments.length, 1);
+  } finally {
+    await okKr.dispose();
+  }
+});
+
+test('Blocking #6, #7, #8, #9 & Polish #2–#6: phone board tab, Kanban ForEach keys, SpacesSheet non-nested buttons + timeout, TokenCalendarCard guards, Cron polish', () => {
+  // Blocking #6: TodoWorkspacePage phoneListControls includes 'board' and calls setViewMode
+  const todoPageSrc = readEts('components/TodoWorkspacePage.ets');
+  const phoneControlsStart = todoPageSrc.indexOf('@Builder phoneListControls()');
+  const phoneControlsBlock = todoPageSrc.slice(phoneControlsStart, phoneControlsStart + 2100);
+  assert.match(phoneControlsBlock, /ForEach\(\['list','board','calendar'\]/);
+  assert.match(phoneControlsBlock, /this\.workspace\.viewMode===mode/);
+  assert.match(phoneControlsBlock, /this\.workspace\.setViewMode\(mode\)/);
+
+  // Blocking #7 & Polish #3: TodoKanbanBoard @Computed + digest keys; TodoWorkspace board directions & boolean refreshBoard
+  const kanbanSrc = readEts('components/TodoKanbanBoard.ets');
+  assert.match(kanbanSrc, /@Computed get cachedBoardData\(\)/);
+  assert.match(kanbanSrc, /hasPendingDecision[\s\S]*childDone[\s\S]*childTotal[\s\S]*dueLabel[\s\S]*notesPreview/);
+  assert.match(kanbanSrc, /col\.doneCount/);
+  assert.match(kanbanSrc, /col\.cards\.map\(/);
+  const todoWsSrc = readEts('models/TodoWorkspace.ets');
+  assert.match(todoWsSrc, /this\.effectiveGroup\(\) === 'direction' \|\| this\.viewMode === 'board'/);
+  assert.match(todoWsSrc, /async refreshBoard\(query\?: KanbanBoardQuery\): Promise<boolean>/);
+  assert.match(todoWsSrc, /const refreshed = await this\.refreshBoard\(\);\s*if \(refreshed && this\.ownsScope\(owner\)\)/);
+
+  // Blocking #8 & Polish #6: SpacesSheet no nested Button-in-Button, awaited loadAutoResumePref, scope reset, 110000ms timeout
+  const spacesSrc = readEts('components/SpacesSheet.ets');
+  assert.match(spacesSrc, /await this\.loadAutoResumePref\(\);\s*if \(!this\.mounted\) return;\s*await this\.loadTracks\(\);/);
+  assert.match(spacesSrc, /this\.autoResumeEnabled = false;\s*this\.failedStart = undefined;\s*this\.composerDraft = '';\s*this\.startingConversation = false;\s*this\.startConvSeq\+\+;/);
+  assert.match(spacesSrc, /startSpaceConversationPath\(\)[\s\S]{0,220}110000/);
+  const listItemStart = spacesSrc.indexOf("ForEach(this.visibleSpaces, (track: AssistantTrack)");
+  const listItemEnd = spacesSrc.indexOf(".swipeAction(!track.archived", listItemStart);
+  const listItemBlock = spacesSrc.slice(listItemStart, listItemEnd);
+  const primaryBtnClose = listItemBlock.indexOf(".id('spaces.item.' + track.slug)");
+  const homeBtnIdx = listItemBlock.indexOf("tr('space_home_open_home')");
+  assert.ok(primaryBtnClose > 0 && homeBtnIdx > primaryBtnClose, 'Home Button MUST be a sibling after primary Button, never nested inside it');
+
+  // Blocking #9 & Polish #4: TokenCalendarCard !stored hide + clear on owner switch/error + non-frozen heatmap keys + TokenUsageSheet pendingWidthReload
+  const cardSrc = readEts('components/TokenCalendarCard.ets');
+  assert.match(cardSrc, /if \(!parsedDays\.stored \|\| !hasAny\)/);
+  assert.match(cardSrc, /this\.daysData && this\.daysData\.stored && this\.heatmap\.columns\.length > 0/);
+  assert.match(cardSrc, /onOwnerChanged\(\): void \{\s*this\.clearUsageState\(\);/);
+  assert.match(cardSrc, /this\.hoursData\.stored === false/);
+  assert.doesNotMatch(cardSrc, /\(col: HeatmapCell\[\], colIdx: number\) => String\(colIdx\)\)/);
+  const usageSheetSrc = readEts('components/TokenUsageSheet.ets');
+  assert.match(usageSheetSrc, /this\.hoursData\.stored === false/);
+  assert.match(usageSheetSrc, /pendingWidthReload/);
+  assert.doesNotMatch(usageSheetSrc, /\(col: HeatmapCell\[\], colIdx: number\) => String\(colIdx\)\)/);
+
+  // Polish #2 & #3: ManagementModel.setScheduleEnabled preserves cron; CronScheduleEditor removes dead branch; CronSchedule rejects impossible calendar dates
+  const mgmtSrc = readEts('models/ManagementModel.ets');
+  const setEnBlock = mgmtSrc.slice(mgmtSrc.indexOf('async setScheduleEnabled('), mgmtSrc.indexOf('beginSchedule('));
+  assert.match(setEnBlock, /buildScheduleTaskPayload\(/);
+  assert.match(setEnBlock, /cron:\s*draft\.cron/);
+  const cronEditorSrc = readEts('components/CronScheduleEditor.ets');
+  assert.doesNotMatch(cronEditorSrc, /parseVisualCron\(this\.cron\) === null\)\s*\{[\s\S]{0,160}const parsed = parseVisualCron\(this\.cron\)/);
+  assert.equal(validateCronExpression('0 9 31 2 *').errorCode, 'cron_err_never');
+  assert.equal(validateCronExpression('0 9 30 2 *').errorCode, 'cron_err_never');
+  assert.equal(validateCronExpression('0 9 31 4,6,9,11 *').errorCode, 'cron_err_never');
+  assert.equal(validateCronExpression('0 9 29 2 *').valid, true);
+  assert.equal(validateCronExpression('0 9 * * 7/2').errorCode, 'cron_err_dow');
 });

@@ -149,6 +149,7 @@ export struct SpacesSheet {
   private editorSaveSeq: number = 0;
   private archiveSeq: number = 0;
   private createSeq: number = 0;
+  private autoResumeSeq: number = 0;
   private lastScope: string = '';
   private harmonyShareId: string = 'spaces:' + util.generateRandomUUID();
 
@@ -160,18 +161,29 @@ export struct SpacesSheet {
     this.lastScope = this.model.scope();
     this.onCanStepBackChange(this.mode !== 'list');
     this.registerHarmonyShare();
-    void this.loadAutoResumePref();
-    void this.loadTracks();
+    void this.initializeSheet();
+  }
+
+  private async initializeSheet(): Promise<void> {
+    await this.loadAutoResumePref();
+    if (!this.mounted) return;
+    await this.loadTracks();
   }
 
   private async loadAutoResumePref(): Promise<void> {
     const owner = this.model;
+    const scope = owner.scope();
+    const seq = ++this.autoResumeSeq;
     try {
       const raw = await owner.loadView(SPACE_AUTO_RESUME_VIEW_KEY);
-      if (this.mounted && owner === this.model) {
+      if (this.mounted && seq === this.autoResumeSeq && owner === this.model && owner.scope() === scope) {
         this.autoResumeEnabled = parseSpaceAutoResumePref(raw);
       }
-    } catch (_) {}
+    } catch (_) {
+      if (this.mounted && seq === this.autoResumeSeq && owner === this.model && owner.scope() === scope) {
+        this.autoResumeEnabled = false;
+      }
+    }
   }
 
   private setAutoResume(enabled: boolean): void {
@@ -218,6 +230,7 @@ export struct SpacesSheet {
     this.archiveSeq++;
     this.createSeq++;
     this.startConvSeq++;
+    this.autoResumeSeq++;
   }
 
   @Monitor('model', 'model.connected', 'model.profile')
@@ -241,6 +254,14 @@ export struct SpacesSheet {
       this.editorEditable = [];
       this.editorEdits = {};
       this.loadError = '';
+      this.autoResumeEnabled = false;
+      this.failedStart = undefined;
+      this.composerDraft = '';
+      this.startingConversation = false;
+      this.startConvSeq++;
+      this.autoResumeSeq++;
+      void this.initializeSheet();
+      return;
     }
     void this.loadTracks();
   }
@@ -382,7 +403,13 @@ export struct SpacesSheet {
         'POST',
         payload,
         util.generateRandomUUID(),
-        admit
+        admit,
+        false,
+        undefined,
+        false,
+        undefined,
+        undefined,
+        110000
       );
       if (!admit()) return;
       const sessionObj = Wire.object(res, 'session');
@@ -862,74 +889,95 @@ export struct SpacesSheet {
         }
         ForEach(this.visibleSpaces, (track: AssistantTrack) => {
           ListItem() {
-            Button({ type: ButtonType.Normal }) {
-              Row({ space: Tokens.spaceM }) {
-                Stack({ alignContent: Alignment.Center }) {
-                  SymbolGlyph(spaceSymbol(trackIconToken(track)))
-                    .fontSize('20vp')
-                    .fontColor([Colors.link])
-                }
-                .width(Tokens.avatar)
-                .height(Tokens.avatar)
-                .borderRadius(Tokens.radiusControl)
-                .backgroundColor(Colors.needsWash)
-                .flexShrink(0)
-
-                Column({ space: Tokens.spaceXs }) {
-                  Text(trackDisplayName(track))
-                    .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
-                    .minFontScale(Tokens.typeMinScale('cardTitle'))
-                    .maxFontScale(Tokens.typeMaxScale('cardTitle'))
-                    .lineHeight(Tokens.typeLineHeightVp('cardTitle', this.env.fontScale, this.env.isCompactSlab))
-                    .fontWeight(600)
-                    .fontColor(Colors.ink)
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-                  if (track.description) {
-                    Text(track.description)
-                      .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
-                      .minFontScale(Tokens.typeMinScale('secondary'))
-                      .maxFontScale(Tokens.typeMaxScale('secondary'))
-                      .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
-                      .fontColor(Colors.secondary)
-                      .maxLines(2)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Row({ space: Tokens.spaceXs }) {
+              Button({ type: ButtonType.Normal }) {
+                Row({ space: Tokens.spaceM }) {
+                  Stack({ alignContent: Alignment.Center }) {
+                    SymbolGlyph(spaceSymbol(trackIconToken(track)))
+                      .fontSize('20vp')
+                      .fontColor([Colors.link])
                   }
-                }
-                .layoutWeight(1)
-                .alignItems(HorizontalAlign.Start)
+                  .width(Tokens.avatar)
+                  .height(Tokens.avatar)
+                  .borderRadius(Tokens.radiusControl)
+                  .backgroundColor(Colors.needsWash)
+                  .flexShrink(0)
 
-                if (track.default_categories.length > 0) {
-                  PersonaStatusPill({
-                    tone: 'teal',
-                    label: String(track.default_categories.length),
-                    symbol: $r('sys.symbol.lock_fill')
-                  })
+                  Column({ space: Tokens.spaceXs }) {
+                    Text(trackDisplayName(track))
+                      .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('cardTitle'))
+                      .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                      .lineHeight(Tokens.typeLineHeightVp('cardTitle', this.env.fontScale, this.env.isCompactSlab))
+                      .fontWeight(600)
+                      .fontColor(Colors.ink)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    if (track.description) {
+                      Text(track.description)
+                        .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                        .minFontScale(Tokens.typeMinScale('secondary'))
+                        .maxFontScale(Tokens.typeMaxScale('secondary'))
+                        .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
+                        .fontColor(Colors.secondary)
+                        .maxLines(2)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    }
+                  }
+                  .layoutWeight(1)
+                  .alignItems(HorizontalAlign.Start)
+
+                  if (track.default_categories.length > 0) {
+                    PersonaStatusPill({
+                      tone: 'teal',
+                      label: String(track.default_categories.length),
+                      symbol: $r('sys.symbol.lock_fill')
+                    })
+                  }
+                  SymbolGlyph(Symbols.expand)
+                    .fontSize('12vp')
+                    .fontColor([Colors.secondary])
+                    .opacity(0.65)
                 }
-                if (this.autoResumeEnabled) {
-                  Button(tr('space_home_open_home'), { type: ButtonType.Capsule })
-                    .constraintSize({ minWidth: Tokens.controlBar, minHeight: Tokens.controlBar })
-                    .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
-                    .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
-                    .minFontScale(Tokens.typeMinScale('label'))
-                    .maxFontScale(Tokens.typeMaxScale('label'))
-                    .fontColor(Colors.link)
-                    .backgroundColor(Colors.needsWash)
-                    .onClick(() => this.openSpaceHome(track.slug, true))
-                    .id('spaces.item.home.' + track.slug)
-                }
-                SymbolGlyph(Symbols.expand)
-                  .fontSize('12vp')
-                  .fontColor([Colors.secondary])
-                  .opacity(0.65)
+                .width('100%')
+                .constraintSize({ minHeight: Tokens.controlTouch })
+                .padding({
+                  left: Tokens.spaceL,
+                  right: this.autoResumeEnabled ? Tokens.spaceS : Tokens.spaceL,
+                  top: Tokens.spaceM,
+                  bottom: Tokens.spaceM
+                })
+                .alignItems(VerticalAlign.Center)
               }
-              .width('100%')
-              .constraintSize({ minHeight: Tokens.controlTouch })
-              .padding({ left: Tokens.spaceL, right: Tokens.spaceL, top: Tokens.spaceM, bottom: Tokens.spaceM })
-              .alignItems(VerticalAlign.Center)
+              .layoutWeight(1)
+              .padding(0)
+              .backgroundColor(Color.Transparent)
+              .borderRadius(PhoneStyle.cardRadius)
+              .onTouch((event: TouchEvent) => {
+                if (event.type === TouchType.Down) this.pressedSlug = track.slug;
+                else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+                  if (this.pressedSlug === track.slug) this.pressedSlug = '';
+                }
+              })
+              .onClick(() => this.openSpaceHome(track.slug))
+              .id('spaces.item.' + track.slug)
+
+              if (this.autoResumeEnabled) {
+                Button(tr('space_home_open_home'), { type: ButtonType.Capsule })
+                  .constraintSize({ minWidth: Tokens.controlBar, minHeight: Tokens.controlBar })
+                  .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
+                  .margin({ right: Tokens.spaceM })
+                  .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('label'))
+                  .maxFontScale(Tokens.typeMaxScale('label'))
+                  .fontColor(Colors.link)
+                  .backgroundColor(Colors.needsWash)
+                  .onClick(() => this.openSpaceHome(track.slug, true))
+                  .id('spaces.item.home.' + track.slug)
+              }
             }
             .width('100%')
-            .padding(0)
+            .alignItems(VerticalAlign.Center)
             .backgroundColor(this.pressedSlug === track.slug ? Colors.pressOverlay : Colors.sheetCard)
             .borderRadius(PhoneStyle.cardRadius)
             .border({
@@ -938,14 +986,6 @@ export struct SpacesSheet {
               radius: PhoneStyle.cardRadius
             })
             .shadow(PhoneStyle.cardElevation(this.env.dark))
-            .onTouch((event: TouchEvent) => {
-              if (event.type === TouchType.Down) this.pressedSlug = track.slug;
-              else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
-                if (this.pressedSlug === track.slug) this.pressedSlug = '';
-              }
-            })
-            .onClick(() => this.openSpaceHome(track.slug))
-            .id('spaces.item.' + track.slug)
           }.swipeAction(!track.archived && this.model.connected && !this.archiving ? {
             end: {
               builder: () => this.archiveSwipeEnd(track),

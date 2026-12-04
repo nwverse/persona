@@ -266,7 +266,7 @@ export struct KnowledgeRecordingView {
               toastCenter.info(tr('tapes_roll_erase_empty_toast'));
             }
           }).catch(() => {
-            toastCenter.error(tr('failed'));
+            toastCenter.error(tr('tapes_roll_erase_failed_toast'));
           });
         }
       }

@@ -2565,3 +2565,38 @@ test('ClientModel manages todosV2 default, CAS 409 conflict + X-Persona-Manager,
   model.event(JSON.stringify({ type: 'assistant_labs_seen', manager: 'work', labs_seen: ['todos_v2', 'other'] }));
   assert.deepEqual(model.labsSeen, ['todos_v2', 'other']);
 });
+
+test('ClientModel.updateHubAddresses enforces https://-only, max 8 alternates, canonical trailing slash, and refreshes active transport', async () => {
+  const model = new ClientModel();
+  const profile = new HubProfile('hub-net-1', 'Primary', 'https://hub.example.com/');
+  model.profile = profile;
+  model.profiles = [profile];
+  model.demo = false;
+  let saved = 0;
+  let selectedCalls = 0;
+  model.saveProfiles = async () => { saved++; };
+  model.selectProfile = async () => { selectedCalls++; };
+
+  // Reject http:// and malformed inputs
+  assert.equal(await model.updateHubAddresses('hub-net-1', ['http://insecure.example.com']), false);
+  assert.equal(await model.updateHubAddresses('hub-net-1', ['https://user:pass@hub.example.com']), false);
+  assert.equal(await model.updateHubAddresses('hub-net-1', ['https://hub.example.com/a/../b']), false);
+  assert.equal(saved, 0);
+
+  // Reject > 8 distinct alternate addresses
+  const nine = Array.from({ length: 9 }, (_, i) => `https://alt${i + 1}.hub.local`);
+  assert.equal(await model.updateHubAddresses('hub-net-1', nine), false);
+  assert.equal(saved, 0);
+
+  // Accept valid https:// alternates (<= 8), deduplicate primary & trailing slash, normalize trailing slash, and refresh transport
+  const ok = await model.updateHubAddresses('hub-net-1', [
+    'https://hub.example.com:443',
+    'https://alt1.hub.local',
+    'https://alt1.hub.local/',
+    'https://alt2.hub.local:8443/sub'
+  ]);
+  assert.equal(ok, true);
+  assert.deepEqual(model.profile.addresses, ['https://alt1.hub.local/', 'https://alt2.hub.local:8443/sub/']);
+  assert.equal(saved, 1);
+  assert.equal(selectedCalls, 1);
+});

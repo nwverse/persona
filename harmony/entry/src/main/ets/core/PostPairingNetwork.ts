@@ -10,7 +10,23 @@
 
 export type HubAddressRouteKind = 'direct' | 'lan' | 'relay' | 'cloudflare';
 
-export type HubAddressInputStatus = 'empty' | 'ready' | 'unsupported_scheme' | 'invalid' | 'duplicate';
+export type HubAddressInputStatus =
+  | 'empty'
+  | 'ready'
+  | 'unsupported_scheme'
+  | 'invalid'
+  | 'duplicate'
+  | 'limit_reached';
+
+export const MAX_CANDIDATE_HUB_ADDRESSES: number = 8;
+
+interface ParsedHubUrl {
+  readonly scheme: string;
+  readonly host: string;
+  readonly port: number;
+  readonly hasExplicitNonDefaultPort: boolean;
+  readonly path: string;
+}
 
 export interface HubAddressValidation {
   readonly status: HubAddressInputStatus;
@@ -93,6 +109,79 @@ export function classifyHubAddressKind(rawUrl: string, hasAccessToken: boolean =
   return 'direct';
 }
 
+function parseHubUrlParts(raw: string): ParsedHubUrl | null {
+  const trimmed = (raw || '').trim();
+  if (!trimmed || trimmed.length > 2048 || /[\s\r\n\\\u0000-\u001f\u007f]/.test(trimmed)) {
+    return null;
+  }
+  const m = /^(https?):\/\/([^/?#]+)(\/[^?#]*)?$/i.exec(trimmed);
+  if (!m) return null;
+  const scheme = m[1].toLowerCase();
+  const authority = m[2];
+  const rawPath = m[3] || '';
+  // Reject credentials (user:pass@host)
+  if (authority.includes('@')) return null;
+
+  let host = '';
+  let portText = '';
+  if (authority.startsWith('[')) {
+    const closeIdx = authority.indexOf(']');
+    if (closeIdx <= 1) return null;
+    host = authority.slice(0, closeIdx + 1).toLowerCase();
+    const rest = authority.slice(closeIdx + 1);
+    if (rest.length > 0) {
+      if (!rest.startsWith(':')) return null;
+      portText = rest.slice(1);
+    }
+    if (!/^\[[0-9a-f:.]+\]$/.test(host)) return null;
+  } else {
+    const firstColon = authority.indexOf(':');
+    const lastColon = authority.lastIndexOf(':');
+    if (firstColon !== lastColon) return null;
+    host = (firstColon >= 0 ? authority.slice(0, firstColon) : authority).toLowerCase();
+    portText = firstColon >= 0 ? authority.slice(firstColon + 1) : '';
+    if (!host || host.includes('..') || host.startsWith('.') || host.endsWith('.') ||
+        host.startsWith('-') || host.endsWith('-') || !/^[a-z0-9.-]+$/.test(host)) {
+      return null;
+    }
+    if (!host.includes('.') && host !== 'localhost') {
+      return null;
+    }
+  }
+
+  const defaultPort = scheme === 'https' ? 443 : 80;
+  let port = defaultPort;
+  if (portText.length > 0) {
+    if (!/^\d{1,5}$/.test(portText)) return null;
+    port = Number(portText);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  }
+
+  if (rawPath.length > 0) {
+    for (const part of rawPath.split('/')) {
+      let decoded = '';
+      try {
+        decoded = decodeURIComponent(part);
+      } catch (_) {
+        return null;
+      }
+      if (decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\')) {
+        return null;
+      }
+    }
+  }
+
+  const strippedPath = rawPath.replace(/\/+$/, '');
+  const normalizedPath = strippedPath === '' || strippedPath === '/' ? '' : strippedPath;
+  return {
+    scheme,
+    host,
+    port,
+    hasExplicitNonDefaultPort: port !== defaultPort,
+    path: normalizedPath
+  };
+}
+
 export function normalizeHubAddressUrl(raw: string): string {
   const trimmed = (raw || '').trim();
   if (!trimmed) return '';
@@ -100,13 +189,44 @@ export function normalizeHubAddressUrl(raw: string): string {
   if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate)) {
     candidate = 'https://' + candidate;
   }
+  const parsed = parseHubUrlParts(candidate);
+  if (parsed) {
+    const portSuffix = parsed.hasExplicitNonDefaultPort ? ':' + String(parsed.port) : '';
+    return parsed.scheme + '://' + parsed.host + portSuffix + parsed.path;
+  }
   while (candidate.endsWith('/') && candidate.length > 9) {
     candidate = candidate.slice(0, candidate.length - 1);
   }
   return candidate;
 }
 
-export function validateHubAddressInput(raw: string, existingUrls: readonly string[]): HubAddressValidation {
+/** Canonical comparison key: lowercased scheme+host, default ports normalized, trailing slashes stripped. */
+export function canonicalHubAddressKey(raw: string): string {
+  return normalizeHubAddressUrl(raw).toLowerCase();
+}
+
+/**
+ * Formats `<scheme>://<lowercase-host>:<explicit-or-default-port>` matching
+ * `HubTransport.hubCredentialOrigin()` and `Pairing.ets`.
+ */
+export function formatHubCredentialOrigin(rawUrl: string): string {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return '';
+  const candidate = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) ? trimmed : ('https://' + trimmed);
+  const parsed = parseHubUrlParts(candidate);
+  if (!parsed) return '';
+  return parsed.scheme + '://' + parsed.host + ':' + String(parsed.port);
+}
+
+/**
+ * Validates a candidate alternate Hub URL matching `HubTransport.EndpointConfig` & `Pairing.addresses()`:
+ * strictly `https://`-only, no credentials/query/hash/traversal, max 8 alternates, deduplicated canonically.
+ */
+export function validateHubAddressInput(
+  raw: string,
+  existingUrls: readonly string[],
+  existingAlternateCount: number = 0
+): HubAddressValidation {
   const trimmed = (raw || '').trim();
   if (!trimmed) {
     return { status: 'empty', normalizedUrl: '' };
@@ -114,29 +234,46 @@ export function validateHubAddressInput(raw: string, existingUrls: readonly stri
   const hasScheme = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//.exec(trimmed);
   if (hasScheme) {
     const scheme = hasScheme[1].toLowerCase();
-    if (scheme !== 'https' && scheme !== 'http') {
+    if (scheme !== 'https') {
       return { status: 'unsupported_scheme', normalizedUrl: '' };
     }
   }
-  const normalized = normalizeHubAddressUrl(trimmed);
-  if (/[\s\u0000-\u001f\u007f]/.test(normalized)) {
+  const candidate = hasScheme ? trimmed : ('https://' + trimmed);
+  const parsed = parseHubUrlParts(candidate);
+  if (!parsed || parsed.scheme !== 'https') {
     return { status: 'invalid', normalizedUrl: '' };
   }
-  const host = extractHostname(normalized);
-  if (!host || host.includes('..') || !/^[a-z0-9.:\[\]-]+$/.test(host)) {
-    return { status: 'invalid', normalizedUrl: '' };
-  }
-  // Reject bare single-label invalid strings unless localhost or valid IPv6 bracket
-  if (!host.includes('.') && host !== 'localhost' && !host.startsWith('[')) {
-    return { status: 'invalid', normalizedUrl: '' };
-  }
+  const portSuffix = parsed.hasExplicitNonDefaultPort ? ':' + String(parsed.port) : '';
+  const normalized = 'https://' + parsed.host + portSuffix + parsed.path;
   const canonicalExisting = new Set<string>(
-    existingUrls.map((u: string) => normalizeHubAddressUrl(u).toLowerCase())
+    existingUrls.map((u: string) => canonicalHubAddressKey(u))
   );
-  if (canonicalExisting.has(normalized.toLowerCase())) {
+  if (canonicalExisting.has(canonicalHubAddressKey(normalized))) {
     return { status: 'duplicate', normalizedUrl: normalized };
   }
+  if (existingAlternateCount >= MAX_CANDIDATE_HUB_ADDRESSES) {
+    return { status: 'limit_reached', normalizedUrl: '' };
+  }
   return { status: 'ready', normalizedUrl: normalized };
+}
+
+/** Finds the index of `targetUrl` in `addresses` matching canonically (ignoring trailing `/` and default port). */
+export function findAddressIndex(addresses: readonly string[], targetUrl: string): number {
+  const targetKey = canonicalHubAddressKey(targetUrl);
+  if (!targetKey) return -1;
+  for (let i = 0; i < addresses.length; i++) {
+    if (canonicalHubAddressKey(addresses[i]) === targetKey) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/** Removes all addresses matching `targetUrl` canonically (ignoring trailing `/` and default port). */
+export function removeAddressMatching(addresses: readonly string[], targetUrl: string): string[] {
+  const targetKey = canonicalHubAddressKey(targetUrl);
+  if (!targetKey) return addresses.slice();
+  return addresses.filter((item: string) => canonicalHubAddressKey(item) !== targetKey);
 }
 
 export function reorderAddressList(addresses: readonly string[], index: number, delta: number): string[] {
@@ -159,17 +296,20 @@ export function buildHubAddressEntries(
 ): HubAddressEntry[] {
   const out: HubAddressEntry[] = [];
   const seen = new Set<string>();
+  const activeKey = activeUrl ? canonicalHubAddressKey(activeUrl) : '';
+  const targetAccessOrigin = accessOrigin ? formatHubCredentialOrigin(accessOrigin) : '';
   const addEntry = (raw: string, isPrimary: boolean): void => {
     const clean = normalizeHubAddressUrl(raw);
     if (!clean) return;
-    const key = clean.toLowerCase();
+    const key = canonicalHubAddressKey(clean);
     if (seen.has(key)) return;
     seen.add(key);
-    const hasAccess = !!accessOrigin && clean.toLowerCase().startsWith(accessOrigin.toLowerCase());
+    const entryOrigin = formatHubCredentialOrigin(clean);
+    const hasAccess = !!targetAccessOrigin && !!entryOrigin && entryOrigin === targetAccessOrigin;
     out.push({
       url: clean,
       isPrimary,
-      isInUse: !!activeUrl && normalizeHubAddressUrl(activeUrl).toLowerCase() === key,
+      isInUse: !!activeKey && activeKey === key,
       routeKind: classifyHubAddressKind(clean, hasAccess),
       hasAccessToken: hasAccess
     });
@@ -181,15 +321,9 @@ export function buildHubAddressEntries(
   return out;
 }
 
-/** Extracts origin (`scheme://host[:port]`) safely without paths, query strings, or credentials. */
+/** Extracts canonical credential origin (`scheme://host:port`, including default `:443`/`:80`). */
 export function extractSafeOrigin(rawUrl: string): string {
-  const clean = normalizeHubAddressUrl(rawUrl);
-  const m = /^(https?:\/\/)([^/?#]+)/i.exec(clean);
-  if (!m) return '';
-  let authority = m[2];
-  const atIdx = authority.lastIndexOf('@');
-  if (atIdx >= 0) authority = authority.slice(atIdx + 1);
-  return m[1].toLowerCase() + authority;
+  return formatHubCredentialOrigin(rawUrl);
 }
 
 /** Builds the web sign-in base URL sent to `POST /api/v1/auth/pair-codes` (`{ web }`). */

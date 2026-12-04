@@ -44,6 +44,7 @@
     { "name": "cron_err_month", "value": "月份字段无效（1–12）。" },
     { "name": "cron_err_dow", "value": "星期字段无效（0–7）。" },
     { "name": "cron_err_too_frequent", "value": "两次运行间隔不得少于 5 分钟。" },
+    { "name": "cron_err_never", "value": "此计划不会匹配任何有效日历日期。" },
 
     { "name": "kanban_mode_board", "value": "看板" },
     { "name": "kanban_submode_status", "value": "状态" },
@@ -119,9 +120,10 @@
     { "name": "net_pair_testing", "value": "测试中…" },
     { "name": "net_pair_reachable_ms", "value": "可达 · {ms} ms" },
     { "name": "net_pair_unreachable", "value": "不可达" },
-    { "name": "net_pair_err_scheme", "value": "仅支持 https:// 或 http:// 地址。" },
+    { "name": "net_pair_err_scheme", "value": "备用 Hub 地址仅支持 https://。" },
     { "name": "net_pair_err_invalid", "value": "请输入有效的主机名或地址，例如 hub.example.com。" },
     { "name": "net_pair_err_duplicate", "value": "该地址已在列表中。" },
+    { "name": "net_pair_err_limit", "value": "最多只能添加 8 个备用地址。" },
     { "name": "net_pair_move_up", "value": "上移" },
     { "name": "net_pair_move_down", "value": "下移" },
     { "name": "net_pair_remove", "value": "移除" },
@@ -183,6 +185,7 @@
     { "name": "tapes_roll_erase_confirm_body", "value": "最近 10 分钟的音频与转写分段将立即从内存和本地磁盘移除。" },
     { "name": "tapes_roll_erase_confirm_action", "value": "立即抹除" },
     { "name": "tapes_roll_erased_toast", "value": "已抹除最近 10 分钟" },
+    { "name": "tapes_roll_erase_failed_toast", "value": "无法在磁盘上抹除最近 10 分钟录音，请重试。" },
     { "name": "tapes_roll_erase_empty_toast", "value": "最近 10 分钟内没有可抹除的分段" },
     { "name": "tapes_roll_open_tapes", "value": "回放会议磁带" }
   ]

@@ -656,7 +656,7 @@ export class TodoWorkspace {
       if (!this.loadCurrent(client, revision)) return;
       this.boundRepo = owner.repo();
       this.syncSessions(owner);
-      if (this.effectiveGroup() === 'direction') {
+      if (this.effectiveGroup() === 'direction' || this.viewMode === 'board') {
         this.loadDirections().catch(() => undefined);
       }
       const refreshRevision = this.listRequestRevision + 1;
@@ -1939,10 +1939,10 @@ export class TodoWorkspace {
     return rows;
   }
 
-  /** Fetches the authoritative Task Workspace v2 board projection, falling back gracefully on older hubs. */
-  async refreshBoard(query?: KanbanBoardQuery): Promise<void> {
+  /** Fetches the authoritative Task Workspace v2 board projection, returning true only when a fresh projection was stored. */
+  async refreshBoard(query?: KanbanBoardQuery): Promise<boolean> {
     const owner = this.capture(undefined);
-    if (!owner) return;
+    if (!owner) return false;
     const rev = ++this.boardRequestRevision;
     this.boardLoading = true;
     try {
@@ -1966,12 +1966,15 @@ export class TodoWorkspace {
       }
       const path = '/api/v1/modules/task-workspace/board' + (params.length > 0 ? '?' + params.join('&') : '');
       const res = await owner.repo.call(path);
-      if (rev !== this.boardRequestRevision || !this.ownsScope(owner)) return;
+      if (rev !== this.boardRequestRevision || !this.ownsScope(owner)) return false;
       if (Array.isArray(res['status_groups'])) {
         this.boardProjection = res as Object as TodoBoardProjection;
+        return true;
       }
+      return false;
     } catch (_) {
       // Older hubs without task-workspace module still render from GET /api/v1/todos board or local items.
+      return false;
     } finally {
       if (rev === this.boardRequestRevision) {
         this.boardLoading = false;
@@ -2034,8 +2037,8 @@ export class TodoWorkspace {
       } else {
         this.boardUndoMove = undefined;
       }
-      await this.refreshBoard();
-      if (this.ownsScope(owner)) {
+      const refreshed = await this.refreshBoard();
+      if (refreshed && this.ownsScope(owner)) {
         this.setOptimisticBoardMove(cleanId, undefined);
       }
       return true;

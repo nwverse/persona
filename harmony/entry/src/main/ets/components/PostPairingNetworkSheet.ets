@@ -7,6 +7,7 @@ import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
 import { tr, trError } from '../design/Strings';
 import { Haptics } from '../platform/Haptics';
+import { hubCredentialOrigin } from '../platform/HubTransport';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { HubAccess } from '../core/HubAccess';
 import type { ClientModel } from '../models/ClientModel';
@@ -16,11 +17,13 @@ import {
   AUTH_PAIR_CODES_PATH,
   buildHubAddressEntries,
   buildPairCodeRequestBody,
-  extractSafeOrigin,
+  findAddressIndex,
+  formatHubCredentialOrigin,
   formatPairCodeCountdown,
   isLoopbackHubUrl,
   pairCodeSecondsLeft,
   parsePairCodeResponse,
+  removeAddressMatching,
   reorderAddressList,
   selectConnectDeviceQrPayload,
   validateCloudflareAccessDraft,
@@ -71,10 +74,52 @@ export struct PostPairingNetworkSheet {
   private countdownTimer: number = -1;
   private mounted: boolean = false;
   private qrSerial: number = 0;
+  private accessSerial: number = 0;
+  private lastHubProfileKey: string = '';
+
+  private hubProfileKey(): string {
+    return (this.model.profile.id || '') + '|' + (this.model.profile.baseUrl || '') + '|' + (this.model.demo ? 'demo' : 'live');
+  }
+
+  private primaryCredentialOrigin(): string {
+    const primary = this.primaryHubUrl();
+    if (!primary) return '';
+    try {
+      return hubCredentialOrigin(primary);
+    } catch (_) {
+      return formatHubCredentialOrigin(primary);
+    }
+  }
+
+  @Monitor('model', 'model.profile')
+  onHubProfileChanged(): void {
+    const nextKey = this.hubProfileKey();
+    if (nextKey === this.lastHubProfileKey) return;
+    this.lastHubProfileKey = nextKey;
+    this.qrSerial++;
+    this.accessSerial++;
+    this.pairCode = undefined;
+    this.qrLoading = false;
+    this.qrError = '';
+    this.reachabilityMap = {};
+    this.draftAddress = '';
+    this.cfConfigured = false;
+    this.cfOrigin = this.primaryCredentialOrigin();
+    this.cfClientId = '';
+    this.cfClientSecret = '';
+    this.cfError = '';
+    if (this.mounted) {
+      void this.loadAccessSummary();
+      if (this.activeTab === 'connect_qr') {
+        void this.generatePairCode();
+      }
+    }
+  }
 
   aboutToAppear(): void {
     this.mounted = true;
     this.activeTab = this.initialTab;
+    this.lastHubProfileKey = this.hubProfileKey();
     this.nowMs = Date.now();
     this.countdownTimer = setInterval(() => {
       if (this.mounted && this.pairCode) this.nowMs = Date.now();
@@ -88,6 +133,7 @@ export struct PostPairingNetworkSheet {
   aboutToDisappear(): void {
     this.mounted = false;
     this.qrSerial++;
+    this.accessSerial++;
     if (this.countdownTimer !== -1) {
       clearInterval(this.countdownTimer);
       this.countdownTimer = -1;
@@ -110,15 +156,17 @@ export struct PostPairingNetworkSheet {
   }
 
   private async loadAccessSummary(): Promise<void> {
+    const serial = ++this.accessSerial;
+    const targetHubId = this.model.profile.id;
     try {
-      const summary = await this.model.readHubAccessSummary(this.model.profile.id);
-      if (!this.mounted) return;
+      const summary = await this.model.readHubAccessSummary(targetHubId);
+      if (!this.mounted || serial !== this.accessSerial || this.model.profile.id !== targetHubId) return;
       this.cfConfigured = Wire.bool(summary, 'configured');
-      this.cfOrigin = Wire.text(summary, 'origin') || extractSafeOrigin(this.primaryHubUrl());
+      this.cfOrigin = Wire.text(summary, 'origin') || this.primaryCredentialOrigin();
     } catch (_) {
-      if (!this.mounted) return;
+      if (!this.mounted || serial !== this.accessSerial || this.model.profile.id !== targetHubId) return;
       this.cfConfigured = false;
-      this.cfOrigin = extractSafeOrigin(this.primaryHubUrl());
+      this.cfOrigin = this.primaryCredentialOrigin();
     }
   }
 
@@ -157,14 +205,21 @@ export struct PostPairingNetworkSheet {
     }
   }
 
+  private draftValidationStatus(): string {
+    const candidates = this.candidateUrls();
+    const existing = [this.primaryHubUrl()].concat(candidates);
+    return validateHubAddressInput(this.draftAddress, existing, candidates.length).status;
+  }
+
   private async addCandidateAddress(): Promise<void> {
     if (this.savingAddresses) return;
-    const existing = [this.primaryHubUrl()].concat(this.candidateUrls());
-    const validation = validateHubAddressInput(this.draftAddress, existing);
+    const candidates = this.candidateUrls();
+    const existing = [this.primaryHubUrl()].concat(candidates);
+    const validation = validateHubAddressInput(this.draftAddress, existing, candidates.length);
     if (validation.status !== 'ready') return;
     this.savingAddresses = true;
     try {
-      const next = this.candidateUrls().concat([validation.normalizedUrl]);
+      const next = candidates.concat([validation.normalizedUrl]);
       const ok = await this.model.updateHubAddresses(this.model.profile.id, next);
       if (this.mounted && ok) {
         this.draftAddress = '';
@@ -178,7 +233,7 @@ export struct PostPairingNetworkSheet {
 
   private async moveCandidate(url: string, delta: number): Promise<void> {
     const list = this.candidateUrls();
-    const idx = list.indexOf(url);
+    const idx = findAddressIndex(list, url);
     if (idx < 0) return;
     const reordered = reorderAddressList(list, idx, delta);
     this.savingAddresses = true;
@@ -194,7 +249,7 @@ export struct PostPairingNetworkSheet {
   }
 
   private async removeCandidate(url: string): Promise<void> {
-    const next = this.candidateUrls().filter((item: string) => item !== url);
+    const next = removeAddressMatching(this.candidateUrls(), url);
     this.savingAddresses = true;
     try {
       const ok = await this.model.updateHubAddresses(this.model.profile.id, next);
@@ -209,7 +264,7 @@ export struct PostPairingNetworkSheet {
 
   private async saveCloudflareAccess(): Promise<void> {
     if (this.cfSaving) return;
-    const origin = extractSafeOrigin(this.primaryHubUrl());
+    const origin = this.primaryCredentialOrigin();
     const check = validateCloudflareAccessDraft(origin, this.cfClientId, this.cfClientSecret);
     if (!check.valid) {
       this.cfError = check.errorCode;
@@ -416,7 +471,7 @@ export struct PostPairingNetworkSheet {
                 .height(Tokens.controlBar)
                 .backgroundColor(Colors.control)
                 .accessibilityText(tr('net_pair_move_up'))
-                .enabled(!this.savingAddresses && this.candidateUrls().indexOf(entry.url) > 0)
+                .enabled(!this.savingAddresses && findAddressIndex(this.candidateUrls(), entry.url) > 0)
                 .onClick(() => { void this.moveCandidate(entry.url, -1); })
 
                 Button({ type: ButtonType.Circle }) {
@@ -426,7 +481,11 @@ export struct PostPairingNetworkSheet {
                 .height(Tokens.controlBar)
                 .backgroundColor(Colors.control)
                 .accessibilityText(tr('net_pair_move_down'))
-                .enabled(!this.savingAddresses && this.candidateUrls().indexOf(entry.url) < this.candidateUrls().length - 1)
+                .enabled(
+                  !this.savingAddresses &&
+                  findAddressIndex(this.candidateUrls(), entry.url) >= 0 &&
+                  findAddressIndex(this.candidateUrls(), entry.url) < this.candidateUrls().length - 1
+                )
                 .onClick(() => { void this.moveCandidate(entry.url, 1); })
 
                 Button({ type: ButtonType.Circle }) {
@@ -453,7 +512,11 @@ export struct PostPairingNetworkSheet {
             radius: PhoneStyle.cardRadius
           })
           .id('net.pair.address.' + String(idx))
-        }, (entry: HubAddressEntry) => entry.url + ':' + (entry.isPrimary ? 'p' : 'c') + ':' + (this.reachabilityMap[entry.url]?.state || 'idle'))
+        }, (entry: HubAddressEntry, idx: number) =>
+          String(idx) + ':' + entry.url + ':' + (entry.isPrimary ? 'p' : 'c') + ':' +
+          (entry.isInUse ? 'u' : 'n') + ':' + (entry.hasAccessToken ? 'cf' : 'nc') + ':' +
+          (this.reachabilityMap[entry.url]?.state || 'idle')
+        )
       }
       .width('100%')
 
@@ -468,21 +531,28 @@ export struct PostPairingNetworkSheet {
           .id('net.pair.address.input')
 
         if (this.draftAddress.trim().length > 0) {
-          if (validateHubAddressInput(this.draftAddress, [this.primaryHubUrl()].concat(this.candidateUrls())).status === 'unsupported_scheme') {
+          if (this.draftValidationStatus() === 'unsupported_scheme') {
             Text(tr('net_pair_err_scheme'))
               .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('label'))
               .maxFontScale(Tokens.typeMaxScale('label'))
               .fontColor(Colors.danger)
               .width('100%')
-          } else if (validateHubAddressInput(this.draftAddress, [this.primaryHubUrl()].concat(this.candidateUrls())).status === 'duplicate') {
+          } else if (this.draftValidationStatus() === 'duplicate') {
             Text(tr('net_pair_err_duplicate'))
               .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('label'))
               .maxFontScale(Tokens.typeMaxScale('label'))
               .fontColor(Colors.danger)
               .width('100%')
-          } else if (validateHubAddressInput(this.draftAddress, [this.primaryHubUrl()].concat(this.candidateUrls())).status === 'invalid') {
+          } else if (this.draftValidationStatus() === 'limit_reached') {
+            Text(tr('net_pair_err_limit'))
+              .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('label'))
+              .maxFontScale(Tokens.typeMaxScale('label'))
+              .fontColor(Colors.danger)
+              .width('100%')
+          } else if (this.draftValidationStatus() === 'invalid') {
             Text(tr('net_pair_err_invalid'))
               .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('label'))
@@ -500,10 +570,7 @@ export struct PostPairingNetworkSheet {
           .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
           .fontColor(Colors.onAction)
           .backgroundColor(Colors.action)
-          .enabled(
-            !this.savingAddresses &&
-            validateHubAddressInput(this.draftAddress, [this.primaryHubUrl()].concat(this.candidateUrls())).status === 'ready'
-          )
+          .enabled(!this.savingAddresses && this.draftValidationStatus() === 'ready')
           .onClick(() => { void this.addCandidateAddress(); })
           .id('net.pair.address.add')
 
@@ -534,7 +601,7 @@ export struct PostPairingNetworkSheet {
             .fontColor([this.cfConfigured ? Colors.positive : Colors.secondary])
           Text(
             this.cfConfigured
-              ? tr('net_pair_cf_configured').replace('{origin}', this.cfOrigin || extractSafeOrigin(this.primaryHubUrl()))
+              ? tr('net_pair_cf_configured').replace('{origin}', this.cfOrigin || this.primaryCredentialOrigin())
               : tr('net_pair_cf_not_configured')
           )
             .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))

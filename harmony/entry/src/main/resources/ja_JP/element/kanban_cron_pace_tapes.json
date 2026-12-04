@@ -44,6 +44,7 @@
     { "name": "cron_err_month", "value": "月フィールドが無効です（1–12）。" },
     { "name": "cron_err_dow", "value": "曜日フィールドが無効です（0–7）。" },
     { "name": "cron_err_too_frequent", "value": "実行間隔は 5 分以上あけてください。" },
+    { "name": "cron_err_never", "value": "このスケジュールに一致する日付はありません。" },
 
     { "name": "kanban_mode_board", "value": "ボード" },
     { "name": "kanban_submode_status", "value": "ステータス" },
@@ -119,9 +120,10 @@
     { "name": "net_pair_testing", "value": "テスト中…" },
     { "name": "net_pair_reachable_ms", "value": "到達可能 · {ms} ms" },
     { "name": "net_pair_unreachable", "value": "到達不可" },
-    { "name": "net_pair_err_scheme", "value": "https:// または http:// のアドレスのみ対応しています。" },
+    { "name": "net_pair_err_scheme", "value": "候補 Hub アドレスは https:// のみ対応しています。" },
     { "name": "net_pair_err_invalid", "value": "hub.example.com のような有効なホストまたは URL を入力してください。" },
     { "name": "net_pair_err_duplicate", "value": "このアドレスはすでに登録されています。" },
+    { "name": "net_pair_err_limit", "value": "代替アドレスは最大 8 件まで追加できます。" },
     { "name": "net_pair_move_up", "value": "上へ" },
     { "name": "net_pair_move_down", "value": "下へ" },
     { "name": "net_pair_remove", "value": "削除" },
@@ -183,6 +185,7 @@
     { "name": "tapes_roll_erase_confirm_body", "value": "直近 10 分間の音声と文字起こしセグメントがメモリおよびディスクから直ちに削除されます。" },
     { "name": "tapes_roll_erase_confirm_action", "value": "消去" },
     { "name": "tapes_roll_erased_toast", "value": "直近 10 分を消去しました" },
+    { "name": "tapes_roll_erase_failed_toast", "value": "ディスク上の直近 10 分の消去に失敗しました。再試行してください。" },
     { "name": "tapes_roll_erase_empty_toast", "value": "直近 10 分に消去対象のセグメントはありません" },
     { "name": "tapes_roll_open_tapes", "value": "会議テープを再生" }
   ]

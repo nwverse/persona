@@ -1,3 +1,4 @@
+import { util } from '@kit.ArkTS';
 import { LengthMetrics } from '@kit.ArkUI';
 import { Colors } from '../design/Colors';
 import { PhoneStyle } from '../design/PhoneStyle';
@@ -20,6 +21,7 @@ import {
   formatTapeClock,
   formatTapeSpeedLabel,
   MEETING_TAPE_FILE_NAME,
+  MEETING_TAPE_MAX_BYTES,
   MEETING_TAPE_SPEEDS,
   parseMeetingTapeJson,
   parseRemoteTapeListing,
@@ -175,9 +177,18 @@ export struct MeetingTapesPage {
       const filePath = remote.path.endsWith('/')
         ? remote.path + MEETING_TAPE_FILE_NAME
         : remote.path + '/' + MEETING_TAPE_FILE_NAME;
-      const res = await owner.repo().call(buildDownloadRemoteTapeFilePath(remote.machineId, filePath));
+      const response = await owner.repo().transport.requestBytes(
+        buildDownloadRemoteTapeFilePath(remote.machineId, filePath),
+        'GET'
+      );
       if (!this.mounted || owner !== this.model || !owner.owns(generation, scope)) return;
-      const rawJson = Wire.text(res, 'content') || Wire.text(res, 'text') || JSON.stringify(res);
+      if (response.data.byteLength <= 0 || response.data.byteLength > MEETING_TAPE_MAX_BYTES) {
+        Haptics.error();
+        toastCenter.error(tr('tapes_roll_fetch_failed'));
+        return;
+      }
+      const decoder = util.TextDecoder.create('utf-8', { fatal: false });
+      const rawJson = decoder.decodeToString(new Uint8Array(response.data));
       const parsed = parseMeetingTapeJson(rawJson, 'remote-' + remote.name, 'remote', remote.machineName);
       if (!parsed) {
         Haptics.error();

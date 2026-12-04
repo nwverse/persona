@@ -83,6 +83,7 @@ export struct TokenUsageSheet {
   @Local private fetchedRangeDays: number = 140;
   private loadSerial: number = 0;
   private detailSerial: number = 0;
+  private pendingWidthReload: boolean = false;
 
   @Computed get isCompact(): boolean { return this.env.isCompactSlab || Tokens.isCompactWidth(this.paneWidth); }
 
@@ -97,8 +98,13 @@ export struct TokenUsageSheet {
     if (this.daysData) {
       this.heatmap = buildTokenHeatmap(this.daysData.days, adaptiveHeatmapWeeksForWidth(this.paneWidth));
     }
-    if (desiredDays !== this.fetchedRangeDays && !this.loading) {
-      this.loadAll().catch(() => undefined);
+    if (desiredDays !== this.fetchedRangeDays) {
+      if (this.loading) {
+        this.pendingWidthReload = true;
+      } else {
+        this.pendingWidthReload = false;
+        this.loadAll().catch(() => undefined);
+      }
     }
   }
 
@@ -145,6 +151,8 @@ export struct TokenUsageSheet {
       if (serial !== this.loadSerial || !owner.owns(generation, scope)) return;
       if (Object.keys(rawHours).length > 0) {
         this.hoursData = parseUsageHoursResponse(rawHours);
+      } else {
+        this.hoursData = undefined;
       }
 
       const rawProjects = await projectsPromise;
@@ -156,9 +164,16 @@ export struct TokenUsageSheet {
         this.projectsData = undefined;
       }
       this.loading = false;
+      if (this.pendingWidthReload && this.paneWidth > 0 && adaptiveUsageDaysForWidth(this.paneWidth) !== this.fetchedRangeDays) {
+        this.pendingWidthReload = false;
+        this.loadAll().catch(() => undefined);
+      } else {
+        this.pendingWidthReload = false;
+      }
     } catch (err) {
       if (serial !== this.loadSerial || !owner.owns(generation, scope)) return;
       this.loading = false;
+      this.pendingWidthReload = false;
       if (this.is404(err as Object)) {
         this.unsupported = true;
         this.loadError = '';
@@ -243,7 +258,8 @@ export struct TokenUsageSheet {
   }
 
   private paceSummary(): UsagePaceSummary | null {
-    return evaluateUsagePace(this.hoursData?.pace);
+    if (!this.hoursData || this.hoursData.stored === false) return null;
+    return evaluateUsagePace(this.hoursData.pace);
   }
 
   private paceDirectionLabel(pace: UsagePaceSummary): string {
@@ -452,10 +468,14 @@ export struct TokenUsageSheet {
                   })
                   .id('token.usage.cell.' + cell.date)
                 }
-              }, (cell: HeatmapCell, rowIdx: number) => String(colIdx) + ':' + String(rowIdx) + ':' + (cell.date || 'future'))
+              }, (cell: HeatmapCell, rowIdx: number) =>
+                String(colIdx) + ':' + String(rowIdx) + ':' + (cell.date || 'future') + ':' + String(cell.level)
+              )
             }
             .layoutWeight(1)
-          }, (col: HeatmapCell[], colIdx: number) => String(colIdx))
+          }, (col: HeatmapCell[], colIdx: number) =>
+            String(colIdx) + ':' + (col[0]?.date || '') + ':' + col.map((c: HeatmapCell) => String(c.level)).join('')
+          )
         }
         .width('100%')
         .id('token.usage.heatmap.grid')

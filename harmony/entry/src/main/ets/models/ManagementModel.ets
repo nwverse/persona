@@ -608,15 +608,27 @@ export class ManagementModel {
     const generation = this.generation, scope = this.scope, owner = model.profile.manager, id = row.id;
     if (!this.taskId(id) || this.saving) return false;
     const draft = new ScheduleDraft(row.raw); draft.enabled = enabled;
-    const weekdays = this.scheduleWeekdays(draft.weekdays);
+    const weekdays = draft.repeat === 'cron' ? [] : this.scheduleWeekdays(draft.weekdays);
     if (weekdays === undefined) return false;
-    const keys = ['id', 'title', 'prompt', 'repeat', 'time', 'weekdays', 'every_minutes', 'enabled', 'session_id', 'permission_mode'];
-    const values: Object[] = [id, draft.title, draft.prompt, draft.repeat, draft.repeat === 'daily' ? draft.time : '', weekdays,
-      draft.repeat === 'interval' ? Wire.number(row.raw, 'every_minutes') : 0, enabled, draft.sessionId, draft.permissionMode];
-    if (draft.repeat === 'once' && draft.at) { keys.push('at'); values.push(draft.at); }
+    const body = buildScheduleTaskPayload({
+      id,
+      title: draft.title,
+      prompt: draft.prompt,
+      repeat: draft.repeat,
+      at: draft.at,
+      time: draft.time,
+      weekdays,
+      everyMinutes: draft.repeat === 'interval' ? Wire.number(row.raw, 'every_minutes') : 0,
+      cron: draft.cron,
+      enabled,
+      sessionId: draft.sessionId,
+      permissionMode: draft.permissionMode,
+      includePush: false,
+      push: ''
+    });
     this.saving = true; this.error = '';
     try {
-      await this.call(model, '/api/v1/assistant/tasks/' + segment(id), 'PUT', Wire.payload(keys, values));
+      await this.call(model, '/api/v1/assistant/tasks/' + segment(id), 'PUT', body);
       if (!this.active(model, generation, scope) || model.profile.manager !== owner || !this.scheduleTaskRowCurrent(model, row)) return false;
       this.saving = false;
       await this.load('schedules', model); return this.error === '';

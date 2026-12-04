@@ -275,8 +275,9 @@ export struct CronScheduleEditor {
     if (nextMode === this.mode) return;
     Haptics.selection();
     this.mode = nextMode;
-    if (nextMode === 'visual' && parseVisualCron(this.cron) === null) {
-      // Do NOT overwrite custom cron merely on viewing; only compile when user interacts with visual controls.
+    if (nextMode === 'visual') {
+      // Populate visual controls only when the current expression parses losslessly;
+      // custom expressions stay untouched until the user explicitly interacts with visual controls.
       const parsed = parseVisualCron(this.cron);
       if (parsed) {
         this.visualKind = parsed.kind;

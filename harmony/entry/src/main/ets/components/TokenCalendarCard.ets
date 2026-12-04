@@ -64,9 +64,17 @@ export struct TokenCalendarCard {
     this.loadSerial++;
   }
 
+  private clearUsageState(): void {
+    this.daysData = undefined;
+    this.hoursData = undefined;
+    this.projectsData = undefined;
+    this.heatmap = { weeks: 0, columns: [], months: [], todayCell: null };
+    this.pickedDate = '';
+  }
+
   @Monitor('model', 'model.connected', 'model.profile')
   onOwnerChanged(): void {
-    this.pickedDate = '';
+    this.clearUsageState();
     void this.loadAll();
   }
 
@@ -86,10 +94,7 @@ export struct TokenCalendarCard {
     const owner = this.model;
     const serial = ++this.loadSerial;
     if (!owner.profile.id || (!owner.connected && !owner.demo)) {
-      this.daysData = undefined;
-      this.hoursData = undefined;
-      this.projectsData = undefined;
-      this.heatmap = { weeks: 0, columns: [], months: [], todayCell: null };
+      this.clearUsageState();
       return;
     }
     const scope = owner.scope();
@@ -105,9 +110,8 @@ export struct TokenCalendarCard {
       if (!isCurrent()) return;
       const parsedDays = parseUsageDaysResponse(rawDays);
       const hasAny = parsedDays.days.some((d) => d.tokens.total > 0);
-      if (!hasAny) {
-        this.daysData = undefined;
-        this.heatmap = { weeks: 0, columns: [], months: [], todayCell: null };
+      if (!parsedDays.stored || !hasAny) {
+        this.clearUsageState();
         return;
       }
       this.daysData = parsedDays;
@@ -117,6 +121,8 @@ export struct TokenCalendarCard {
       if (!isCurrent()) return;
       if (Object.keys(rawHours).length > 0) {
         this.hoursData = parseUsageHoursResponse(rawHours);
+      } else {
+        this.hoursData = undefined;
       }
 
       const rawProjects = await projectsPromise;
@@ -124,14 +130,20 @@ export struct TokenCalendarCard {
       if (Object.keys(rawProjects).length > 0) {
         const parsedProjects = parseUsageProjectsResponse(rawProjects);
         this.projectsData = parsedProjects.ranges.length > 0 ? parsedProjects : undefined;
+      } else {
+        this.projectsData = undefined;
       }
     } catch (_) {
-      // Silently hide card when hub doesn't support token usage history routes.
+      // Clear stale usage and hide card when hub fails or doesn't support token usage history routes.
+      if (isCurrent()) {
+        this.clearUsageState();
+      }
     }
   }
 
   private paceSummary(): UsagePaceSummary | null {
-    return evaluateUsagePace(this.hoursData?.pace);
+    if (!this.hoursData || this.hoursData.stored === false) return null;
+    return evaluateUsagePace(this.hoursData.pace);
   }
 
   private groupSplit(): ProjectGroupSplitSummary | null {
@@ -172,7 +184,9 @@ export struct TokenCalendarCard {
       const hit = this.daysData.days.find((d) => d.date === this.pickedDate);
       if (hit) return this.pickedDate + ' · ' + TokenFormat.count(hit.tokens.total);
     }
-    const todayCount = this.hoursData?.pace ? this.hoursData.pace.today : sumLastDaysTokens(this.daysData.days, 1).total;
+    const todayCount = this.hoursData && this.hoursData.stored !== false && this.hoursData.pace
+      ? this.hoursData.pace.today
+      : sumLastDaysTokens(this.daysData.days, 1).total;
     const monthCount = sumLastDaysTokens(this.daysData.days, 30).total;
     return tr('token_pace_today_line')
       .replace('{today}', TokenFormat.count(todayCount))
@@ -238,7 +252,7 @@ export struct TokenCalendarCard {
   }
 
   build() {
-    if (this.daysData && this.heatmap.columns.length > 0) {
+    if (this.daysData && this.daysData.stored && this.heatmap.columns.length > 0) {
       Column({ space: Tokens.spaceS }) {
         Button({ type: ButtonType.Normal }) {
           Row({ space: Tokens.spaceS }) {
@@ -310,10 +324,14 @@ export struct TokenCalendarCard {
                       this.pickedDate = this.pickedDate === cell.date ? '' : (cell.date || '');
                     })
                 }
-              }, (cell: HeatmapCell, rowIdx: number) => String(colIdx) + ':' + String(rowIdx) + ':' + (cell.date || 'future'))
+              }, (cell: HeatmapCell, rowIdx: number) =>
+                String(colIdx) + ':' + String(rowIdx) + ':' + (cell.date || 'future') + ':' + String(cell.level)
+              )
             }
             .layoutWeight(1)
-          }, (col: HeatmapCell[], colIdx: number) => String(colIdx))
+          }, (col: HeatmapCell[], colIdx: number) =>
+            String(colIdx) + ':' + (col[0]?.date || '') + ':' + col.map((c: HeatmapCell) => String(c.level)).join('')
+          )
         }
         .width('100%')
         .id('welcome.token_card.grid')

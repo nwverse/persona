@@ -1,4 +1,5 @@
 import { EndpointConfig, HttpFailure } from '../platform/HubTransport';
+import type { BytesResponse } from '../platform/HubTransport';
 import { LocalStore } from '../platform/LocalStore';
 import { Wire, ChatMessage, ResourceRow } from './Wire';
 import type { BotmuxAttachmentMeta, BotmuxMessage } from '../core/BotmuxPresentation';
@@ -485,8 +486,9 @@ export class DemoRepository extends HubRepository {
 
   constructor(_local?: LocalStore) {
     // Do not give HubRepository the app database: local demo mutations have no remote receipt/journal.
-    super(new EndpointConfig(DEMO_BASE_URL, DEMO_HUB, '', '', DEMO_MANAGER), undefined, () => {}, DEMO_MANAGER,
-      new DemoTransport(new EndpointConfig(DEMO_BASE_URL, DEMO_HUB, '', '', DEMO_MANAGER)));
+    const transport = new DemoTransport(new EndpointConfig(DEMO_BASE_URL, DEMO_HUB, '', '', DEMO_MANAGER));
+    super(new EndpointConfig(DEMO_BASE_URL, DEMO_HUB, '', '', DEMO_MANAGER), undefined, () => {}, DEMO_MANAGER, transport);
+    transport.setBytesHandler(async (path: string, method: string): Promise<BytesResponse> => this.demoBytesRoute(path, method));
     this.reset();
   }
 
@@ -3428,11 +3430,69 @@ export class DemoRepository extends HubRepository {
       const token = 'DEMO-' + String(100000 + (++this.counter * 7919) % 899999);
       const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
       const webBase = Wire.text(body, 'web').trim() || 'https://demo.hub.local/';
-      const pairUrl = 'persona://pair?hub=' + encodeURIComponent(DEMO_BASE_URL) + '&token=' + encodeURIComponent(token);
+      const pairUrl = 'persona://pair?url=' + encodeURIComponent(DEMO_BASE_URL) +
+        '&token=' + encodeURIComponent(token) +
+        '&hub=' + encodeURIComponent(DEMO_HUB);
       const webUrl = (webBase.endsWith('/') ? webBase : webBase + '/') + '#token=' + encodeURIComponent(token);
       return demoRecord(['token', 'pair_url', 'web_url', 'expires_at', 'via'], [token, pairUrl, webUrl, expiresAt, [DEMO_BASE_URL]]);
     }
     throw new HttpFailure(404, 'demo_unsupported');
+  }
+
+  private demoUtf8Bytes(text: string): ArrayBuffer {
+    const out: number[] = [];
+    for (let i = 0; i < text.length; i++) {
+      let cp = text.charCodeAt(i);
+      if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < text.length) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          cp = 0x10000 + ((cp - 0xd800) << 10) + (next - 0xdc00);
+          i++;
+        }
+      }
+      if (cp < 0x80) {
+        out.push(cp);
+      } else if (cp < 0x800) {
+        out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+      } else if (cp < 0x10000) {
+        out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+      } else {
+        out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+      }
+    }
+    const bytes = new Uint8Array(out.length);
+    for (let i = 0; i < out.length; i++) bytes[i] = out[i];
+    return bytes.buffer;
+  }
+
+  private demoBytesRoute(rawPath: string, method: string): BytesResponse {
+    const cleanMethod = (method || 'GET').toUpperCase();
+    const qIdx = rawPath.indexOf('?');
+    const pathname = qIdx >= 0 ? rawPath.slice(0, qIdx) : rawPath;
+    const queryStr = qIdx >= 0 ? rawPath.slice(qIdx + 1) : '';
+    const query: Record<string, string> = {};
+    if (queryStr) {
+      for (const pair of queryStr.split('&')) {
+        if (!pair) continue;
+        const eq = pair.indexOf('=');
+        const k = eq >= 0 ? decodeURIComponent(pair.slice(0, eq)) : decodeURIComponent(pair);
+        const v = eq >= 0 ? decodeURIComponent(pair.slice(eq + 1)) : '';
+        query[k] = v;
+      }
+    }
+    const parts = pathname.replace(/^\/api\/v1\//, '').split('/').filter((s: string) => s.length > 0);
+    if (cleanMethod === 'GET' && parts.length === 5 && parts[0] === 'machines' &&
+        parts[1] === DEMO_MACHINE && parts[2] === 'file' && parts[3] === 'download') {
+      // Defensive fallback if route has extra segments
+      throw new HttpFailure(404, 'not_found');
+    }
+    if (cleanMethod === 'GET' && parts.length === 4 && parts[0] === 'machines' &&
+        parts[1] === DEMO_MACHINE && parts[2] === 'file' && parts[3] === 'download' &&
+        (query['path'] || '').includes('meeting-tapes')) {
+      const jsonText = this.demoRemoteMeetingTapeJson(query['path'] || '');
+      return { data: this.demoUtf8Bytes(jsonText), contentType: 'application/json' };
+    }
+    throw new HttpFailure(501, 'demo_unsupported');
   }
 
   private demoRemoteMeetingTapesList(rawPath: string): DemoRecord {
@@ -3453,7 +3513,7 @@ export class DemoRepository extends HubRepository {
     ]);
   }
 
-  private demoRemoteMeetingTapeFile(_rawPath: string): DemoRecord {
+  private demoRemoteMeetingTapeJson(_rawPath: string): string {
     const events: DemoRecord[] = [
       demoRecord(['kind', 't', 'topics'], ['topics', 2, [demoRecord(['id', 'title', 'active'], ['t1', 'Wire Schema Safety', true])]]),
       demoRecord(['kind', 't', 'n', 'start', 'end', 'text', 'source'], ['line', 8, 1, 3, 8, 'Remote tape downloaded cleanly from My Mac (~/.persona/meeting-tapes).', 'speaker_1']),
@@ -3465,8 +3525,7 @@ export class DemoRepository extends HubRepository {
       ['format', 'version', 'title', 'startedAt', 'endedAfter', 'events'],
       ['persona-meeting-tape', 1, 'Connected Mac Tape — Architecture Review', '2026-11-27T08:15:00Z', 90, events]
     );
-    const tapeJson = JSON.stringify(tapeObj);
-    return demoRecord(['content', 'text'], [tapeJson, tapeJson]);
+    return JSON.stringify(tapeObj);
   }
 
   private demoWeeklyReviewsRoute(parts: string[], method: string, body: DemoRecord): DemoRecord {
@@ -3752,7 +3811,12 @@ export class DemoRepository extends HubRepository {
     if (parts.length >= 2 && parts[1] === DEMO_MACHINE && method === 'GET') {
       if (parts.length === 2) return demoRecord(['machine'], [this.machineData()]);
       if (parts.length === 3 && parts[2] === 'metrics') return demoRecord(['metrics'], [this.demoMachineMetrics(query['range'] || '1h')]);
-      if (parts.length === 3 && parts[2] === 'fs') return this.demoDirectory(query['path'] || '/demo/ReleaseDesk');
+      if (parts.length === 3 && parts[2] === 'fs') {
+        if ((query['path'] || '').includes('meeting-tapes')) {
+          return this.demoRemoteMeetingTapesList(query['path'] || '');
+        }
+        return this.demoDirectory(query['path'] || '/demo/ReleaseDesk');
+      }
       if (parts.length === 4 && parts[2] === 'fs' && parts[3] === 'find') {
         return demoRecord(
           ['files', 'truncated'],
@@ -3775,12 +3839,6 @@ export class DemoRepository extends HubRepository {
         );
       }
       if (parts.length === 3 && parts[2] === 'file') return this.demoFileRead(query['path'] || '');
-      if (parts.length === 3 && parts[2] === 'files' && (query['path'] || '').includes('meeting-tapes')) {
-        return this.demoRemoteMeetingTapesList(query['path'] || '');
-      }
-      if (parts.length === 4 && parts[2] === 'file' && parts[3] === 'download' && (query['path'] || '').includes('meeting-tapes')) {
-        return this.demoRemoteMeetingTapeFile(query['path'] || '');
-      }
       if (parts.length === 4 && parts[2] === 'files' && parts[3] === 'preview') return this.demoFilePreview(query['path'] || '');
       if (parts.length === 3 && parts[2] === 'stat') return this.demoFileStat(query['path'] || '');
       if (parts.length === 4 && parts[2] === 'git' && parts[3] === 'status') return this.demoGitStatus();

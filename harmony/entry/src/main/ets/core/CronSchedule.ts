@@ -179,12 +179,13 @@ function parseCronField(
       continue;
     }
 
-    // Single value (optional step like 5/15 means 5..max by 15)
-    const single = parseFieldAtom(base, min, max, names, allowSevenAsZero);
+    // Single value (optional step like 5/15 means 5..max by 15).
+    // Match Go sundaySeven(): "7" is mapped only when bare (no "/step").
+    const single = parseFieldAtom(base, min, max, names, allowSevenAsZero && slashParts.length === 1);
     if (single === null) return null;
     if (slashParts.length === 2) {
       for (let v = single; v <= max; v += step) {
-        out.add(allowSevenAsZero && v === 7 ? 0 : v);
+        out.add(v);
       }
     } else {
       out.add(single);
@@ -226,6 +227,30 @@ function computeMinimumGap(minutes: number[], hours: Set<number>): number {
     if (wrap < gap) gap = wrap;
   }
   return gap;
+}
+
+function hasReachableCronDate(
+  dom: Set<number>,
+  domWildcard: boolean,
+  months: Set<number>,
+  dow: Set<number>,
+  dowWildcard: boolean
+): boolean {
+  // Scan a 5-year window from current year (matching robfig/cron's 5-year limit, covering leap years).
+  const startYear = new Date().getUTCFullYear();
+  const cursor = new Date(Date.UTC(startYear, 0, 1));
+  const limitYear = startYear + 5;
+  while (cursor.getUTCFullYear() <= limitYear) {
+    const month = cursor.getUTCMonth() + 1;
+    if (months.has(month)) {
+      const domMatch = dom.has(cursor.getUTCDate());
+      const dowMatch = dow.has(cursor.getUTCDay());
+      const dayMatch = (!domWildcard && !dowWildcard) ? (domMatch || dowMatch) : (domMatch && dowMatch);
+      if (dayMatch) return true;
+    }
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
+  }
+  return false;
 }
 
 function parseCronInternal(expr: string): { spec: ParsedCronSpec | null; errorCode: string; normalized: string; minGap: number } {
@@ -271,6 +296,9 @@ function parseCronInternal(expr: string): { spec: ParsedCronSpec | null; errorCo
   const minGap = computeMinimumGap(minutes, hourSet.values);
   if (minGap < CRON_MIN_GAP_MINUTES) {
     return { spec: null, errorCode: 'cron_err_too_frequent', normalized, minGap };
+  }
+  if (!hasReachableCronDate(domSet.values, domSet.wildcard, monthSet.values, dowSet.values, dowSet.wildcard)) {
+    return { spec: null, errorCode: 'cron_err_never', normalized, minGap };
   }
 
   return {
@@ -497,7 +525,7 @@ export function buildScheduleTaskPayload(input: SchedulePayloadInput): Record<st
   if (input.includePush) {
     payload['push'] = input.push;
   }
-  if (input.repeat === 'once') {
+  if (input.repeat === 'once' && input.at.trim()) {
     payload['at'] = input.at.trim();
   }
   return payload;

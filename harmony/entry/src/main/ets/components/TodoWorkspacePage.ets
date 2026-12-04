@@ -2164,24 +2164,24 @@ export struct TodoWorkspacePage {
   @Builder phoneListControls() {
     Row({space:12}) {
       Row() {
-        ForEach(['list','calendar'],(mode:string) => {
+        ForEach(['list','board','calendar'],(mode:string) => {
           Button({type:ButtonType.Capsule}) {
-            Text(tr(mode==='list' ? 'phone_todo_list' : 'calendar'))
+            Text(tr(mode==='list' ? 'phone_todo_list' : mode==='board' ? 'kanban_mode_board' : 'calendar'))
               .fontSize(Tokens.typeSize('caption', this.listCompact()))
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.navigationTextMaxScale)
-              .fontColor(mode==='list' && Colors.systemControls ? $r('app.color.phone_filter_segment_ink') : Colors.ink)
-              .fontWeight(mode==='list' ? 600 : FontWeight.Normal).maxLines(1)
-          }.constraintSize({minHeight:27}).padding({left:8,right:8}).backgroundColor(mode==='list' ?
+              .fontColor(this.workspace.viewMode===mode && Colors.systemControls ? $r('app.color.phone_filter_segment_ink') : Colors.ink)
+              .fontWeight(this.workspace.viewMode===mode ? 600 : FontWeight.Normal).maxLines(1)
+          }.constraintSize({minHeight:27}).padding({left:8,right:8}).backgroundColor(this.workspace.viewMode===mode ?
             Colors.systemControls ? $r('app.color.phone_filter_segment_fill') : Colors.surface : Color.Transparent)
-            .geometryTransition(mode==='list' ? Motion.geometryId('todos.mode', 'active', nativeEnvironment.reduceMotion) : '')
+            .geometryTransition(this.workspace.viewMode===mode ? Motion.geometryId('todos.mode', 'active', nativeEnvironment.reduceMotion) : '')
             .responseRegion({ x: 0, y: -8, width: '100%', height: Tokens.controlBar })
             .animation(Motion.state(nativeEnvironment.reduceMotion))
-            .accessibilitySelected(mode==='list').enabled(this.workspace.calendarReady).onClick(() => {
+            .accessibilitySelected(this.workspace.viewMode===mode).enabled(this.workspace.calendarReady).onClick(() => {
               Haptics.selection();
               if (mode !== 'calendar' || this.workspace.calendarMode !== 'month') this.dayCardOpen = false;
               Motion.run(this.getUIContext(), Motion.state(nativeEnvironment.reduceMotion), () => {
-                this.workspace.setCalendar(mode==='calendar');
+                this.workspace.setViewMode(mode);
               });
             }).id('todos.mode.'+mode)
         },(mode:string) => mode)

@@ -49,7 +49,7 @@ export struct TodoKanbanBoard {
     return this.paneWidth >= 700 ? 292 : 264;
   }
 
-  private boardData(): KanbanBoardData {
+  @Computed get cachedBoardData(): KanbanBoardData {
     const visibleOrder = TODO_BOARD_SECTION_KEYS.slice(0, 8);
     const dirLabels = new Map<string, string>();
     for (const d of this.workspace.directions as TodoDirectionNode[]) {
@@ -81,6 +81,18 @@ export struct TodoKanbanBoard {
       tr('kanban_unassigned'),
       (key: string): string => tr(kanbanStatusLabelKey(key))
     );
+  }
+
+  private cardRenderKey(card: KanbanCard): string {
+    return card.id + ':' + card.statusKey + ':' + card.directionId + ':' + card.title + ':' +
+      (card.hasPendingDecision ? '1' : '0') + ':' + String(card.childDone) + '/' + String(card.childTotal) + ':' +
+      card.dueLabel + ':' + card.notesPreview;
+  }
+
+  private columnRenderKey(col: KanbanColumn): string {
+    const digest = col.cards.map((c: KanbanCard) => this.cardRenderKey(c)).join('|');
+    return col.key + ':' + String(col.visibleCount) + ':' + String(col.doneCount) + ':' +
+      (col.isStatus ? 's' : 'd') + ':' + digest;
   }
 
   private statusDotColor(key: string): ResourceColor {
@@ -357,7 +369,7 @@ export struct TodoKanbanBoard {
             ListItem() {
               this.cardView(card, allowMove)
             }
-          }, (card: KanbanCard) => card.id + ':' + card.statusKey + ':' + card.directionId + ':' + card.title)
+          }, (card: KanbanCard) => this.cardRenderKey(card))
         }
         .width('100%')
         .layoutWeight(1)
@@ -391,7 +403,7 @@ export struct TodoKanbanBoard {
       })
       Scroll() {
         Column({ space: Tokens.spaceS }) {
-          ForEach(this.boardData().directionOptions, (opt: KanbanDirectionOption) => {
+          ForEach(this.cachedBoardData.directionOptions, (opt: KanbanDirectionOption) => {
             Button({ type: ButtonType.Normal }) {
               Row({ space: Tokens.spaceM }) {
                 SymbolGlyph(opt.isUnassigned ? Symbols.inbox : Symbols.spaces)
@@ -444,12 +456,12 @@ export struct TodoKanbanBoard {
           Row({ space: Tokens.spaceM }) {
             ForEach(
               this.workspace.boardSubMode === 'status'
-                ? this.boardData().statusColumns
-                : this.boardData().directionColumns,
+                ? this.cachedBoardData.statusColumns
+                : this.cachedBoardData.directionColumns,
               (col: KanbanColumn) => {
                 this.columnView(col, this.workspace.boardSubMode === 'directions')
               },
-              (col: KanbanColumn) => col.key + ':' + String(col.visibleCount) + ':' + (col.isStatus ? 's' : 'd')
+              (col: KanbanColumn) => this.columnRenderKey(col)
             )
           }
           .height('100%')

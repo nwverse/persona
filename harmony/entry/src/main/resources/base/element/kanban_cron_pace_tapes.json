@@ -44,6 +44,7 @@
     { "name": "cron_err_month", "value": "Invalid month field (1–12)." },
     { "name": "cron_err_dow", "value": "Invalid day-of-week field (0–7)." },
     { "name": "cron_err_too_frequent", "value": "Runs must be at least 5 minutes apart." },
+    { "name": "cron_err_never", "value": "This schedule matches no valid calendar dates." },
 
     { "name": "kanban_mode_board", "value": "Board" },
     { "name": "kanban_submode_status", "value": "Status" },
@@ -119,9 +120,10 @@
     { "name": "net_pair_testing", "value": "Testing…" },
     { "name": "net_pair_reachable_ms", "value": "Reachable · {ms} ms" },
     { "name": "net_pair_unreachable", "value": "Unreachable" },
-    { "name": "net_pair_err_scheme", "value": "Only https:// or http:// addresses are supported." },
+    { "name": "net_pair_err_scheme", "value": "Only https:// addresses are supported for candidate Hub addresses." },
     { "name": "net_pair_err_invalid", "value": "Enter a valid host or URL such as hub.example.com." },
     { "name": "net_pair_err_duplicate", "value": "This address is already listed." },
+    { "name": "net_pair_err_limit", "value": "You can add at most 8 alternate addresses." },
     { "name": "net_pair_move_up", "value": "Move up" },
     { "name": "net_pair_move_down", "value": "Move down" },
     { "name": "net_pair_remove", "value": "Remove" },
@@ -183,6 +185,7 @@
     { "name": "tapes_roll_erase_confirm_body", "value": "Audio and transcript segments from the last 10 minutes will be removed from memory and disk immediately." },
     { "name": "tapes_roll_erase_confirm_action", "value": "Erase" },
     { "name": "tapes_roll_erased_toast", "value": "Erased the last 10 minutes" },
+    { "name": "tapes_roll_erase_failed_toast", "value": "Couldn't erase the last 10 minutes on disk. Try again." },
     { "name": "tapes_roll_erase_empty_toast", "value": "No recent segments in the last 10 minutes" },
     { "name": "tapes_roll_open_tapes", "value": "Replay Meeting Tapes" }
   ]

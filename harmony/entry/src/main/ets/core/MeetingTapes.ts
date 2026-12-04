@@ -376,9 +376,11 @@ export function evaluateTapeFrameAt(tape: MeetingTapeData, positionSec: number):
   };
 }
 
+export const MEETING_TAPE_MAX_BYTES: number = 32 * 1024 * 1024;
+
 export function buildListRemoteTapesPath(machineId: string): string {
   return '/api/v1/machines/' + encodeURIComponent(machineId) +
-    '/files?path=' + encodeURIComponent(MEETING_TAPE_REMOTE_DIR) + '&cwd=' + encodeURIComponent('~');
+    '/fs?path=' + encodeURIComponent(MEETING_TAPE_REMOTE_DIR) + '&cwd=' + encodeURIComponent('~');
 }
 
 export function buildDownloadRemoteTapeFilePath(machineId: string, filePath: string): string {
