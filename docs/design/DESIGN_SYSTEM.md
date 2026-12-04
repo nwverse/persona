@@ -2336,10 +2336,12 @@ still opens it directly (principle 2).
 
 Every gesture-only action needs a plain alternative for VoiceOver and Switch Control (see the audit).
 
-The web user-input navigator (#4836, #15336) uses the chat pane's existing right gutter, beside the user's own
-right-aligned messages, and keeps 16 px clear of the native scrollbar so the two hit areas stay separate. It stays
-visible when the gutter fits and hides when the transcript needs the space. A mark expands to the left, toward the
-transcript, and opens a query-and-reply preview there on hover or keyboard focus. The rail initially
+The web user-input navigator (#4836, #15336, #22806) uses the chat pane's existing right gutter by default, beside the
+user's own right-aligned messages, keeping 16 px clear of the native scrollbar so the two hit areas stay separate. A
+browser-local preference in Settings › Appearance (**Message navigation bar**: Right / Left) lets people mirror the
+rail, its marks, previews, and compact inset back to the left gutter. It stays visible when the gutter fits and hides
+when the transcript needs the space. A mark expands toward the transcript (leftward from the right gutter, rightward
+from the left) and opens a query-and-reply preview there on hover or keyboard focus. The rail initially
 exposes the latest 50 genuine inputs, or all inputs in a shorter conversation, with at most 28 marks rendered at once.
 Wheel and keyboard navigation move within that range. Upward transcript loading extends it, and global ordinal labels
 count from the full history. Android has no corresponding navigator and must not use its two-turn body window as a global count.
@@ -2382,8 +2384,14 @@ survives stale snapshots, and hands off to actual execution or queued state on d
 overlay and keeps the existing draft, failed-bubble and uncertain-delivery recovery. On the web, a direct send's state
 appears on the status line under the last message, and its pending bubble dims. A follow-up headed for the queue while
 the turn works shows its state and local photo previews in its queue row as soon as it is sent (#13958). The hub's queue
-update confirms that row in place. The full wire and reconnect rules
-are in `docs/protocol/protocol.md` ("Message feedback (#5258)"). Apply the same definition in Assistant and Agent chats.
+update confirms that row in place. Queued sends hand off atomically with zero blackout frames: while held in `Session.queued`,
+an entry belongs to the queue row alone (never duplicated as a transcript bubble), and when the server dequeues it
+before transcript items echo `client_msg_id`, the chat promotes that entry synchronously to a pending bubble with
+`Processing` feedback (`web/src/views/chat/queue-handoff.ts`). Explicit user withdrawal (`Delete`, `Pull back`, or
+foreground `Interrupt`) stays separate from implicit server dequeue so cancelled rows never resurrect when
+`Session.queued` clears, and duplicate queued texts claim remaining server slots from the newest tail under FIFO
+dequeue. The full wire and reconnect rules are in `docs/protocol/protocol.md` ("Message feedback (#5258)"). Apply the
+same definition in Assistant and Agent chats.
 
 Web quietly checks uncertain sends after the connection recovers or the tab comes back into view (#18011).
 The existing message status stays visible while the browser reads the original receipt and refreshes the open
@@ -5444,8 +5452,8 @@ first-screen bundle growth:
 
 ## Searchable single-select for long extension enums (web, #17982)
 
-In Web Settings (`web/src/views/settings/Extensions.tsx`, shared by classic Extensions and unified
-`IntegrationDetail`), extension configuration fields with `enum` / `oneOf` keep the lightweight native `<select>`
+In Web Settings (`web/src/views/settings/integrations/ExtensionConfiguration.tsx`), extension configuration fields
+with `enum` / `oneOf` keep the lightweight native `<select>`
 when there are **8 or fewer** options so short choices add zero friction. When a field has **more than 8** options,
 it automatically upgrades to the reusable `SearchableSelect` (`web/src/ui/SearchableSelect.tsx`):
 
