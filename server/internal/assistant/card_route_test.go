@@ -22,7 +22,7 @@ func chainPermission(id, session string) proto.Interaction {
 func pendingCard(s *Service, ix proto.Interaction) *pending {
 	p := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
 	s.fleet.mu.Lock()
-	s.fleet.interactions[ix.ID] = p
+	s.ixMapLocked()[ix.ID] = p
 	s.fleet.mu.Unlock()
 	return p
 }

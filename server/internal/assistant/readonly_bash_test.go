@@ -266,20 +266,23 @@ func TestReadonlyTaskSafeBashNoCard(t *testing.T) {
 		})
 	})
 
-	t.Run("unsafe bash, writable tasks and inbox origin still ask", func(t *testing.T) {
+	// Step 1 of a card's route (card_route.go capabilityDecide): a read-only task's write is refused at once with the
+	// reason and never becomes a card; a command with no text and an inbox-origin command are not the level's to
+	// settle, so they still ask. (A writable agent's level: card_route_test.go TestCapabilityDecidesBeforeACard.)
+	t.Run("unsafe bash is refused, inbox origin still asks", func(t *testing.T) {
 		for _, tc := range []struct {
 			name     string
 			readonly bool
 			inbox    bool
 			cmd      string
+			want     string // "deny", "allow" or "card"
 		}{
-			{"git commit", true, false, `git commit -m "x"`},
-			{"gh pr merge", true, false, `gh pr merge 123 --squash`},
-			{"redirect write", true, false, `git show HEAD > /tmp/out`},
-			{"credential cat", true, false, `cat .env`},
-			{"empty command", true, false, ``},
-			{"writable task git diff", false, false, `git diff`},
-			{"inbox origin git diff", true, true, `git diff`},
+			{"git commit", true, false, `git commit -m "x"`, "deny"},
+			{"gh pr merge", true, false, `gh pr merge 123 --squash`, "deny"},
+			{"redirect write", true, false, `git show HEAD > /tmp/out`, "deny"},
+			{"credential cat", true, false, `cat .env`, "deny"},
+			{"empty command", true, false, ``, "card"},
+			{"inbox origin git diff", true, true, `git diff`, "card"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
@@ -320,21 +323,40 @@ func TestReadonlyTaskSafeBashNoCard(t *testing.T) {
 						done <- r
 					}()
 					synctest.Wait()
-					select {
-					case r := <-done:
-						t.Fatalf("guarded bash %q returned directly: %+v", tc.cmd, r)
-					default:
-					}
 					s.fleet.mu.Lock()
 					pending := s.fleet.interactions[ix.ID] != nil
 					s.fleet.mu.Unlock()
-					if !pending {
-						t.Fatalf("guarded bash %q did not register an approval card", tc.cmd)
-					}
-					cancel()
-					synctest.Wait()
-					if r := <-done; r.Allow != nil || r.Approve != nil {
-						t.Fatalf("cancellation granted permissions: %+v", r)
+					switch tc.want {
+					case "deny", "allow":
+						var r proto.Resolution
+						select {
+						case r = <-done:
+						default:
+							t.Fatalf("bash %q waited for a card, want %s at once", tc.cmd, tc.want)
+						}
+						if pending {
+							t.Fatalf("bash %q registered a card", tc.cmd)
+						}
+						if r.Allow == nil || *r.Allow != (tc.want == "allow") {
+							t.Fatalf("bash %q: %+v, want %s", tc.cmd, r, tc.want)
+						}
+						if tc.want == "deny" && r.Message == "" {
+							t.Fatalf("bash %q was refused without its reason", tc.cmd)
+						}
+					default:
+						select {
+						case r := <-done:
+							t.Fatalf("guarded bash %q returned directly: %+v", tc.cmd, r)
+						default:
+						}
+						if !pending {
+							t.Fatalf("guarded bash %q did not register an approval card", tc.cmd)
+						}
+						cancel()
+						synctest.Wait()
+						if r := <-done; r.Allow != nil || r.Approve != nil {
+							t.Fatalf("cancellation granted permissions: %+v", r)
+						}
 					}
 				})
 			})

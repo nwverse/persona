@@ -31,11 +31,6 @@ type Record struct {
 	Reason  string
 }
 
-// Allowed, Denied and Deferred say what a Record's verdict is.
-func (r Record) Allowed() bool  { return r.Verdict == verdictAllow }
-func (r Record) Denied() bool   { return r.Verdict == verdictDeny }
-func (r Record) Deferred() bool { return r.Verdict == verdictDefer }
-
 // Level is the level of a session, from what started it (section 3.2.1's entry translation): a read-only task is
 // readonly; plan, default, acceptEdits and auto are workspace (a plan-mode session cannot write until its plan is
 // approved, and that approval is a card its route decides); bypassPermissions is full. Any other mode tells no level.
@@ -51,24 +46,27 @@ func Level(readonly bool, permissionMode string) Record {
 	return Record{}
 }
 
-// Rule is capability.Decide for a card of kind and tool (the tool's Persona identity, without an MCP prefix) that a
-// session at level raised, as a Record. safeCommand says a read-only check found the card's command safe; it is read
-// for Bash only. A level that does not parse decides nothing: the card is deferred to its route.
-func Rule(level, kind, tool string, safeCommand bool) Record {
+// Rule is capability.Decide for a card of kind and tool that a session at level raised, as a Record. persona says tool
+// is one of Persona's own MCP tools, named by its identity without the MCP prefix; otherwise it is the agent's own tool
+// (Bash, Read, WebFetch...). A report counts only from Persona's tools and a built-in tool only when it is not one, so
+// a tool of another server that borrows a name decides nothing. safeCommand says a read-only check found the card's
+// command safe; it is read for Bash only. A level that does not parse decides nothing: the card is deferred to its
+// route.
+func Rule(level, kind, tool string, persona, safeCommand bool) Record {
 	l, f := outcome.Unpack(capability.ParseLevel(level))
 	if f != nil {
 		return Record{Verdict: verdictDefer}
 	}
 	var w verdictRecord
-	capability.Decide(l, interaction(kind, tool, safeCommand)).Accept(&w)
+	capability.Decide(l, interaction(kind, tool, persona, safeCommand)).Accept(&w)
 	w.record.Level = level
 	return w.record
 }
 
 // interaction is what a card of kind and tool asks to do.
-func interaction(kind, tool string, safeCommand bool) capability.Interaction {
+func interaction(kind, tool string, persona, safeCommand bool) capability.Interaction {
 	if kind == kindPlan {
-		if tool == "ExitPlanMode" {
+		if tool == "ExitPlanMode" && !persona {
 			return capability.InteractionLeavePlan()
 		}
 		return capability.InteractionOther()
@@ -76,13 +74,18 @@ func interaction(kind, tool string, safeCommand bool) capability.Interaction {
 	if kind != kindPermission {
 		return capability.InteractionOther()
 	}
+	if persona {
+		switch tool {
+		case "report_to_supervisor", "a2a_report", "a2a_get", "expand_event":
+			return capability.InteractionReport()
+		}
+		return capability.InteractionOther()
+	}
 	switch tool {
 	case "Read", "Grep", "Glob", "LS":
 		return capability.InteractionInspect()
 	case "WebFetch", "WebSearch":
 		return capability.InteractionNetRead()
-	case "report_to_supervisor", "a2a_report", "a2a_get", "expand_event":
-		return capability.InteractionReport()
 	case "Edit", "MultiEdit", "Write", "NotebookEdit":
 		return capability.InteractionWrite()
 	case "Bash":

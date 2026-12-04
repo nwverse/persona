@@ -1,6 +1,7 @@
 package capabilityadapt_test
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/capability/capabilityadapt"
@@ -31,6 +32,7 @@ func TestLevelTranslatesWhatStartedTheSession(t *testing.T) {
 
 // G4: a read-only session's safe command, web read and report are allowed; its write, unsafe command and plan exit are
 // refused; its question and an unknown tool go to the card's route. A workspace session's write goes to the route too.
+// A report counts only from Persona's own tools, and a built-in tool only when it is not one of them.
 func TestRuleReadsTheCardAsCapabilityDecides(t *testing.T) {
 	for _, tc := range []struct {
 		level, kind, tool string
@@ -54,12 +56,29 @@ func TestRuleReadsTheCardAsCapabilityDecides(t *testing.T) {
 		{"full", "permission", "WebFetch", false, "allow", ""},
 		{"", "permission", "WebFetch", false, "defer", ""},
 	} {
-		r := capabilityadapt.Rule(tc.level, tc.kind, tc.tool, tc.safe)
+		persona := slices.Contains([]string{"report_to_supervisor", "a2a_report", "agent_send"}, tc.tool)
+		r := capabilityadapt.Rule(tc.level, tc.kind, tc.tool, persona, tc.safe)
 		if r.Verdict != tc.verdict || r.Reason != tc.reason {
 			t.Errorf("Rule(%q, %q, %q, %v) = %s %s, want %s %s", tc.level, tc.kind, tc.tool, tc.safe, r.Verdict, r.Reason, tc.verdict, tc.reason)
 		}
-		if r.Allowed() != (tc.verdict == "allow") || r.Denied() != (tc.verdict == "deny") || r.Deferred() != (tc.verdict == "defer") {
-			t.Errorf("Rule(%q, %q, %q): the predicates disagree with %s", tc.level, tc.kind, tc.tool, r.Verdict)
+	}
+}
+
+// A tool another server names like a report, or a Persona tool named like a built-in, decides nothing.
+func TestRuleReadsWhoseToolItIs(t *testing.T) {
+	for _, tc := range []struct {
+		tool    string
+		persona bool
+		want    string
+	}{
+		{"report_to_supervisor", true, "allow"},
+		{"report_to_supervisor", false, "defer"},
+		{"Bash", true, "defer"},
+		{"Edit", true, "defer"},
+		{"Edit", false, "deny"},
+	} {
+		if got := capabilityadapt.Rule("readonly", "permission", tc.tool, tc.persona, false).Verdict; got != tc.want {
+			t.Errorf("Rule(readonly, %q, persona=%v) = %s, want %s", tc.tool, tc.persona, got, tc.want)
 		}
 	}
 }

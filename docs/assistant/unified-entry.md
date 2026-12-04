@@ -1404,12 +1404,14 @@ every way the Agent was started (the unified dispatch and supervision design, se
    run out, ends its turn without acting, or hands it up (`ask_escalate`) passes it one rung up. **The chain stops at
    main**: there the card waits, reminded at most `askRemindMax` times, and no timeout hands it to the owner; only main's
    explicit `ask_escalate` with `why_owner` does. Who may answer is custody (`custody.Chain.Covers`): the dispatching
-   conversation covers its own agents, a lead every agent in its space, main every agent. A supervised to-do still
-   delivers its cards through its ladder (whose first rung is the dispatching conversation). Conversations in a space
-   supervise their own tasks like any other.
+   conversation covers its own agents, a lead every agent in its space, main every agent. An open supervised to-do keeps
+   its own routes, ahead of step 2: its ladder (whose first rung is the dispatching conversation) delivers its cards, the
+   owner's own included, which its supervisor may refuse but only the owner allows (#3589); a card the ladder declines
+   (the task waits for the owner) keeps its earlier route. Conversations in a space supervise their own tasks like any
+   other.
 
 The owner's switch "Agents' cards to me" (`agent_card_supervision` `off`, below) still hands every card to the owner; the
-other scopes now govern only Agents no party started. Not yet: an Agent between the asker and its conversation
+other scopes now govern only open to-dos' Agents and Agents no party started. Not yet: an Agent between the asker and its conversation
 (an Agent that started a helper) is skipped as a rung, and standing authorizations still need a to-do.
 
 **A child's report in the parent's turn.** An A2A child's report (a question, completion, progress) waits while its

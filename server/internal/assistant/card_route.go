@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/capability/capabilityadapt"
@@ -47,19 +48,33 @@ func (s *Service) capabilityDecide(ctx context.Context, ix proto.Interaction) (p
 	if err != nil || level == "" {
 		return proto.Resolution{}, false, err
 	}
-	tool := compat.MCPToolIdentity(ix.ToolName)
-	safe := ix.Kind == proto.IxPermission && tool == "Bash" &&
-		!s.isInboxOrigin(ctx, ix.MachineID, ix.SessionID, false) && readonlyTaskSafeBash(ix.ToolInput, ix.Cwd)
-	rule := capabilityadapt.Rule(level, ix.Kind, tool, safe)
+	tool, persona := compat.PersonaMCPTool(ix.ToolName)
+	if !persona {
+		tool = ix.ToolName
+	}
+	// A report with no supervisor to read it is not the level's to settle (report_to_supervisor says nobody gets it).
+	if persona && tool == "report_to_supervisor" && !s.reportHasSupervisor(ctx, ix) {
+		return proto.Resolution{}, false, nil
+	}
+	safe := false
+	if ix.Kind == proto.IxPermission && !persona && tool == "Bash" {
+		// A command from the inbox, or one with no text, is not the level's to settle: whoever answers the card
+		// sees where it came from and what it is.
+		if s.isInboxOrigin(ctx, ix.MachineID, ix.SessionID, false) || bashCommand(ix.ToolInput) == "" {
+			return proto.Resolution{}, false, nil
+		}
+		safe = readonlyTaskSafeBash(ix.ToolInput, ix.Cwd)
+	}
+	rule := capabilityadapt.Rule(level, ix.Kind, tool, persona, safe)
 	var r proto.Resolution
 	switch {
-	case rule.Allowed():
+	case rule.Verdict == "allow":
 		allow := true
 		r = proto.Resolution{Allow: &allow}
-	case rule.Denied() && ix.Kind == proto.IxPlan:
+	case rule.Verdict == "deny" && ix.Kind == proto.IxPlan:
 		approve := false
 		r = proto.Resolution{Approve: &approve, Feedback: prompts.RenderReadonlyTaskPlanExit()}
-	case rule.Denied():
+	case rule.Verdict == "deny":
 		allow := false
 		r = proto.Resolution{Allow: &allow, Message: prompts.RenderReadonlyTaskPlanExit()}
 	default:
@@ -192,16 +207,17 @@ func (s *Service) restoreOnChain(ctx context.Context, ix proto.Interaction) bool
 	if !s.chainCard(ctx, ix) {
 		return false
 	}
-	if _, _, _, ladder := s.askLadder(ctx, ix); ladder {
+	if _, _, _, ladder := s.askLadder(ctx, ix); ladder || s.openTaskSupervises(ctx, ix.MachineID, ix.SessionID) {
 		return false
 	}
 	return s.routeOnChain(ix)
 }
 
-// routeDispatchedCard is steps 2 and 3 for card ix of an agent a party dispatched: the owner's own card goes to the
-// owner, the owner's switch "Agents' cards to me" hands the rest to the owner too, a supervised to-do's ladder delivers
-// what it takes, and every other card climbs the agent's custody chain. False for any other card, which keeps the
-// routes it had: a private card, a hub card (an extension or a confirmation), an agent no party started.
+// routeDispatchedCard is steps 2 and 3 for card ix of an agent a party dispatched: the owner's switch "Agents' cards
+// to me" hands every card to the owner, a supervised to-do's ladder delivers what it takes (and an open to-do's card it
+// declines keeps its routes), the owner's own card goes to the owner, and every other card climbs the agent's custody
+// chain. False for any other card, which keeps the routes it had: a private card, a hub card (an extension or a
+// confirmation), an agent no party started.
 func (s *Service) routeDispatchedCard(ix proto.Interaction) bool {
 	if ix.Private || ix.SessionID == "" || hubCardSource(ix) != "" {
 		return false
@@ -211,16 +227,26 @@ func (s *Service) routeDispatchedCard(ix proto.Interaction) bool {
 	if !s.dispatchedAgent(ctx, ix.MachineID, ix.SessionID) {
 		return false
 	}
-	if s.ownersOwnCard(ctx, ix) {
-		s.tell(ix) // step 2: only the owner answers it, and no level of the chain may answer it for them
-		return true
-	}
 	if s.agentCardsToOwner(ctx) {
-		s.stampOwnerAgentCard(ix)
+		if !s.ownersOwnCard(ctx, ix) {
+			s.stampOwnerAgentCard(ix)
+		}
 		s.tell(ix)
 		return true
 	}
+	// A supervised to-do's ladder delivers what it takes, the owner's own cards included: its supervisor (the
+	// dispatching conversation) sees them in its task's context and may refuse one, but only the owner allows it
+	// (ask_escalate), as before (#3589).
 	if s.routeAsk(ix) {
+		return true
+	}
+	// An open supervised to-do whose ladder declined the card (the task waits for the owner, its supervisor is away)
+	// keeps the routes it had: the to-do's state, not the chain, says who sees it.
+	if s.openTaskSupervises(ctx, ix.MachineID, ix.SessionID) {
+		return false
+	}
+	if s.ownersOwnCard(ctx, ix) {
+		s.tell(ix) // step 2: only the owner answers it, and no level of the chain may answer it for them
 		return true
 	}
 	return s.routeOnChain(ix)
@@ -439,4 +465,21 @@ func (s *Service) escalateChainAskLocked(ctx context.Context, p *pending, self s
 	s.retireRoutedCardWakes(ctx, self, p.ix.ID, before)
 	s.climbChainCards([]chainUp{up})
 	return "The card went one level up its custody chain, to " + to + ".", true, nil
+}
+
+// bashCommand is a Bash permission's command text, trimmed; empty when it has none.
+func bashCommand(raw json.RawMessage) string {
+	var in struct {
+		Command string `json:"command"`
+	}
+	if json.Unmarshal(raw, &in) != nil {
+		return ""
+	}
+	return strings.TrimSpace(in.Command)
+}
+
+// reportHasSupervisor says whether the to-do of the agent that raised ix has a supervisor its report reaches.
+func (s *Service) reportHasSupervisor(ctx context.Context, ix proto.Interaction) bool {
+	todo, ok := s.taskOf(ctx, ix.MachineID, ix.SessionID)
+	return ok && todo.Supervision != nil && todo.Supervision.Supervisor != ""
 }

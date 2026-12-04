@@ -2,8 +2,8 @@ package capability
 
 import "github.com/nwverse/persona/server/internal/domainkit/defect"
 
-// Verdict is what Decide settles for a card: allow it, refuse it with a reason, or defer it to the card's route. The
-// zero Verdict is nil; only Decide makes one.
+// Verdict is what Decide settles for a card: allow it, refuse it with a reason, or defer it to the card's route.
+// The zero Verdict is nil; only Decide makes one.
 type Verdict interface {
 	Accept(v VerdictVisitor)
 	verdict()
@@ -32,8 +32,8 @@ func (verdictAllow) verdict()                 {}
 func (verdictDeny) verdict()                  {}
 func (verdictDefer) verdict()                 {}
 
-// Reason is why Decide refused a card: a read-only session asked to write, or to leave plan mode. It is comparable. The
-// zero Reason is no reason; only Decide makes one, and Accept raises a defect on it.
+// Reason is why Decide refused a card: a read-only session asked to write, or to leave plan mode. It is comparable.
+// The zero Reason is no reason; only Decide makes one, and Accept raises a defect on it.
 type Reason struct{ reason uint8 }
 
 // reasonReadonlyWrite is a write a read-only session asked for.
