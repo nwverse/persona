@@ -182,6 +182,11 @@ func TestOutboundPrivacyScreenAtMessageSend(t *testing.T) {
 				}
 			}
 			h.noInfoTag = false
+			if tc.delay > 0 {
+				orig := outboundPrivacyTimeout
+				outboundPrivacyTimeout = 150 * time.Millisecond
+				t.Cleanup(func() { outboundPrivacyTimeout = orig })
+			}
 			h.f.fakeModel(t)
 			h.f.mu.Lock()
 			h.f.infoTag, h.f.infoTagFails = tc.answer, tc.down
@@ -231,6 +236,42 @@ func TestOutboundPrivacyScreenAtMessageSend(t *testing.T) {
 
 func TestOutboundPrivacyPrompt(t *testing.T) {
 	golden(t, "info_tag.outbound", prompts.RenderInfoTag(prompts.InfoTag{Outbound: true}))
+}
+
+func TestOutboundPrivacyUsesTurnTimeoutBudget(t *testing.T) {
+	if outboundPrivacyTimeout != infoTagTurnTimeout {
+		t.Fatalf("outboundPrivacyTimeout = %s, want infoTagTurnTimeout (%s)", outboundPrivacyTimeout, infoTagTurnTimeout)
+	}
+	ctx := t.Context()
+	st := &memStore{}
+	f := newFakeHub().withMachine()
+	f.ownModels = true
+	s := newServiceOn(t, f, st)
+	s.noInfoTag = false
+	setSettings(t, s, func(v *Settings) { v.MachineID = "server" })
+	if err := s.saveModelRecord(ctx, "inbox.triage", 0, ModelBinding{Provider: "launcher.claude", Model: "m-cli"}); err != nil {
+		t.Fatal(err)
+	}
+	devs := &runDevs{text: `{"categories":[]}`}
+	s.devs = devs
+
+	if confirm := s.outboundPrivacyNeedsOwner(ctx, "Test the bank transfer flow with 20 dollars of fake funds."); confirm {
+		t.Fatal("clean model verdict should clear outbound send")
+	}
+	if len(devs.saw) != 1 {
+		t.Fatalf("model.run calls = %d, want 1", len(devs.saw))
+	}
+	wantMinMS := (infoTagTurnTimeout - 5*time.Second).Milliseconds()
+	if devs.saw[0].TimeoutMS < wantMinMS {
+		t.Fatalf("outboundPrivacyNeedsOwner TimeoutMS = %d, want >= %d (infoTagTurnTimeout=%s)",
+			devs.saw[0].TimeoutMS, wantMinMS, infoTagTurnTimeout)
+	}
+
+	// Timeout still fails closed (requires owner confirmation).
+	devs.err = context.DeadlineExceeded
+	if confirm := s.outboundPrivacyNeedsOwner(ctx, "Here is the prescription."); !confirm {
+		t.Fatal("timed-out outbound privacy check must fail closed")
+	}
 }
 
 func TestSameOwnerInternalAgentSendExemptsManagedWorkspaceDelegation(t *testing.T) {
