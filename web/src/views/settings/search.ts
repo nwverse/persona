@@ -1,6 +1,4 @@
 import { mailReading } from "../../lib/mail";
-import { getState } from "../../lib/store";
-import { INBOX_SOURCES_FEATURE } from "../../lib/subscriptions";
 import { t } from "../../i18n";
 import { LOCAL_SHORTCUTS, SHORTCUTS } from "../../lib/shortcut-catalog";
 import { enabledSettingsSearch, registeredModules } from "../../core/module-host";
@@ -273,7 +271,7 @@ export const SEARCH_INDEX: SearchGroup[] = [...SHARED_INDEX, ...integrationSearc
  *  `hasWebShells` exposes the Appearance Web Shell row only when at least one web_shells extension is installed. */
 export function searchSettings(
   query: string,
-  hasInboxSources?: boolean,
+  hasInboxSources = false,
   hasWebShells = false,
 ): { tabs: Tab[]; groups: SearchGroup[] } {
   const q = fold(query);
@@ -292,10 +290,9 @@ export function searchSettings(
     if (k === "appearance" && has(t("settings-nav.search_advanced_appearance"))) return true;
     return k === "integrations" && has(...integrationSearchKeywords());
   };
-  const showSources = hasInboxSources ?? getState().features.includes(INBOX_SOURCES_FEATURE);
   const baseIndexed = SEARCH_INDEX.filter((g) => {
-    if (g.sub === "-sources" || g.sub?.startsWith("-sources:")) return showSources;
-    if (g.tab === "persona" && g.anchor === "inbox-todo-forward") return !showSources;
+    if (g.sub === "-sources" || g.sub?.startsWith("-sources:")) return hasInboxSources;
+    if (g.tab === "persona" && g.anchor === "inbox-todo-forward") return !hasInboxSources;
     return true;
   });
   const indexed: SearchGroup[] = hasWebShells

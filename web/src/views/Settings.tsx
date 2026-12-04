@@ -39,6 +39,7 @@ import { HubList } from "./Hubs";
 import { useDisconnect } from "./DisconnectBrowser";
 import { KnowledgeSelection } from "./settings/KnowledgeSelection";
 import { SavedPrompts } from "./settings/SavedPrompts";
+import { useInboxSourcesShown } from "../lib/subscriptions";
 import { ModelsSettings } from "./settings/ModelsSettings";
 import { ASSISTANT_PREFIXES } from "./settings/assistant-prefixes";
 import { MODELS_VIEW_PARAM, modelsPageOfAnchor, requestedModelsPage, type ModelsPage } from "./settings/models-pages";
@@ -829,7 +830,7 @@ function SettingsNav({ tab, overview, query, onQuery, hasWebShells, shown, onPic
   useEffect(() => {
     nav.current?.querySelector('[aria-current="page"]')?.scrollIntoView?.({ block: "nearest" });
   }, [tab, query]);
-  const search = searchSettings(query, undefined, hasWebShells);
+  const search = searchSettings(query, useInboxSourcesShown(), hasWebShells);
   const tabs = search.tabs.filter(shown);
   const selected = isAdvancedHubTab(tab) && (!query || !tabs.includes(tab)) ? "advanced" : tab;
   const groups = search.groups.filter((g) => shown(g.tab));
