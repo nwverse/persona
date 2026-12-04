@@ -60,7 +60,8 @@ HEADER = """\
 # a PR numbered at most the cutoff (the highest number the day the ratchet landed) was granted on request in #7891.
 # Written by `pending --write` on {day}; drafts idle more than {idle} days left out."""
 
-ROW = re.compile(r"^(src_files|test_files|service_fields)\s+([1-9][0-9]*|issue-[1-9][0-9]*)\s+(\S+)\s*(?:#.*)?$")
+ROW = re.compile(r"^(src_files|test_files|service_fields)\s+([1-9][0-9]*|issue-[1-9][0-9]*)\s+(\S+)"
+                 r"(?:\s+(grant-[1-9][0-9]*-[1-9][0-9]*))?\s*(?:#.*)?$")
 CUTOFF = re.compile(r"^cutoff\s+([1-9][0-9]*)\s*(?:#.*)?$")
 LATEST = "repos/{owner}/{repo}/issues?state=all&sort=created&direction=desc&per_page=1"  # PRs are issues too
 COUNT = re.compile(r"(?m)^([a-z_]+)([ \t]+)([0-9]+)")
@@ -93,7 +94,7 @@ def file_key(name):
 
 
 def read_rows(text):
-    """(rows, cutoff, problems): the pending file's rows as (key, ref, name), its cutoff (0 without one) and the lines
+    """(rows, cutoff, problems): the pending file's rows as (key, ref, name) or (key, ref, name, grant), its cutoff (0 without one) and the lines
     that are neither."""
     rows, cutoff, problems = [], 0, []
     for number, raw in enumerate(text.splitlines(), 1):
@@ -106,7 +107,7 @@ def read_rows(text):
         elif match is None:
             problems.append("line %d is not \"<key> <ref> <name>\" or the one \"cutoff <N>\": %r" % (number, raw))
         else:
-            rows.append(match.groups())
+            rows.append(tuple(g for g in match.groups() if g is not None))  # a grant is the optional 4th
     return rows, cutoff, problems
 
 
@@ -116,7 +117,7 @@ def sort_rows(rows):
 
 def compose(lead, cutoff, rows):
     """The pending file's text: its leading comment, the cutoff, then the rows, sorted by key, name and ref."""
-    body = (["cutoff %d" % cutoff] if cutoff else []) + ["%s %s %s" % row for row in sort_rows(rows)]
+    body = (["cutoff %d" % cutoff] if cutoff else []) + [" ".join(row) for row in sort_rows(rows)]
     return "\n".join(list(lead) + body) + "\n"
 
 
@@ -159,7 +160,7 @@ def fold(rows, baseline, present, still_open):
         open_rows = [r for r in group if still_open(r[1])]
         if open_rows:
             kept += open_rows
-            report += ["dropped %s %s %s (closed; another ref still open)" % r for r in group if r not in open_rows]
+            report += ["dropped %s (closed; another ref still open)" % " ".join(r[:3]) for r in group if r not in open_rows]
         elif (key, name) in present:
             baseline[key] = baseline.get(key, 0) + 1
             report.append("folded %s %s (%s): in the tree, %s %d" % (key, name, " ".join(r[1] for r in group), key,
@@ -293,7 +294,7 @@ def main(argv=None):
                 len(rows) - len(reserved), len({r[1] for r in rows} - {r[1] for r in reserved}), len(reserved),
                 ", ".join("%s %d" % (k, sum(1 for r in rows if r[0] == k)) for k in NAMED)))
             for row in rows:
-                print("%s %s %s" % row)
+                print(" ".join(row))
             if not args.write:
                 return 0
             if landed:

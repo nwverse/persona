@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"slices"
 	"sort"
@@ -20,6 +19,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 // previewBrowserEnv names a browser to use instead of looking for one.
@@ -406,8 +407,8 @@ func crashDumpLine(l string) bool {
 }
 
 var (
-	stackFrameLine = regexp.MustCompile(`^#\d+ 0x[0-9a-f]+`)
-	registerLine   = regexp.MustCompile(`^[a-z0-9]{1,4}: [0-9a-f]{8,16}(\s|$)`)
+	stackFrameLine = lazyre.New(`^#\d+ 0x[0-9a-f]+`)
+	registerLine   = lazyre.New(`^[a-z0-9]{1,4}: [0-9a-f]{8,16}(\s|$)`)
 )
 
 type browserVersion struct {

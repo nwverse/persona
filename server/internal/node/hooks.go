@@ -251,7 +251,7 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 			break
 		}
 		resp = n.handleNotify(ctx, req)
-	case "direction.create", "direction.progress": // personad create-direction / write-progress
+	case "direction.create", "direction.progress", "conversation.quiet_send": // personad create-direction / write-progress / quiet-send
 		if n.asideCaller(c) {
 			resp = map[string]any{"status": "unavailable", "error": asideScriptRefusal}
 			break

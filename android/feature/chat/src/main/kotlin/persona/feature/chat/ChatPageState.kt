@@ -655,20 +655,37 @@ internal fun rememberChatPageSession(key: SessionKey, chrome: ChatChromeBindings
         (AgentModelPanel.LAUNCHER_SWITCH in features || AgentModelPanel.ENGINE_SWITCH in features)
     val exact = "sessions_lookup" in features
     val listed = remember(listedSessions, key) { listedSessions.firstOrNull { it.key == key && it.waiting == null } }
+    val needsSummaryDetail = !readOnly && row?.waiting != null
     val needsOptimisticReconcile = !readOnly && exact && optimisticUndelivered.isNotEmpty() && listed == null
     val refreshDetail: suspend () -> Unit = {
         val actions = chrome.actions
         if (actions != null && row != null && exact &&
-            (trackSwitch || renderStyle == ChatRenderStyle.Assistant && row.waiting != null || needsOptimisticReconcile)) {
+            (trackSwitch || needsSummaryDetail || needsOptimisticReconcile)) {
             details.read(row, actions, trackSwitch, sessions)
         }
     }
     val refreshLatest by rememberUpdatedState(refreshDetail)
-    val observeComplete = trackSwitch || (!readOnly && exact && (renderStyle == ChatRenderStyle.Assistant || optimisticUndelivered.isNotEmpty()))
+    val observeComplete = trackSwitch ||
+        (!readOnly && exact && (row?.waiting != null || renderStyle == ChatRenderStyle.Assistant || optimisticUndelivered.isNotEmpty()))
     LaunchedEffect(details, trackSwitch, exact, listed) {
-        if (trackSwitch && !exact && listed != null) details.pushed(listed, trackSwitch = true)
+        if (listed != null && (!exact || !trackSwitch)) details.pushed(listed, trackSwitch = trackSwitch && !exact)
     }
-    LaunchedEffect(details, row?.key, row?.waiting != null, row?.rev, exact, trackSwitch, keptReceipts) {
+    val lastReadProgress = remember(details) { arrayOfNulls<Pair<String?, String?>>(1) }
+    LaunchedEffect(
+        details, row?.key, row?.waiting != null, row?.rev, row?.status, row?.state, row?.queuedRelayed,
+        exact, trackSwitch, keptReceipts,
+    ) {
+        lastReadProgress[0] = row?.let { it.updatedAt to it.lastText }
+        try { refreshLatest() }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: Exception) { /* Until a complete read arrives, keep what the chat last saw. */ }
+    }
+    LaunchedEffect(details, row?.updatedAt, row?.lastText) {
+        val progress = row?.takeIf { it.waiting != null }?.let { it.updatedAt to it.lastText } ?: return@LaunchedEffect
+        val previous = lastReadProgress[0]
+        lastReadProgress[0] = progress
+        if (previous == null || previous == progress) return@LaunchedEffect
+        if (details.completeRow?.queued.isNullOrEmpty() && lastSession?.queued.isNullOrEmpty()) return@LaunchedEffect
         try { refreshLatest() }
         catch (cancelled: CancellationException) { throw cancelled }
         catch (_: Exception) { /* Until a complete read arrives, keep what the chat last saw. */ }
