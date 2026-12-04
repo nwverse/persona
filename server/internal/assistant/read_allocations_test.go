@@ -1,8 +1,45 @@
 package assistant
 
 import (
+	"fmt"
+	"maps"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/kb"
 )
+
+// A to-do's project shows the knowledge base's title: a merged project's that of the one it went into; an ignored, an
+// unknown or no project shows none.
+func TestTodoProjectTitlesReuseLookup(t *testing.T) {
+	s := newKBService(t, newFakeHub().withMachine())
+	engine := kbEng(t, s)
+	facts := make([]projection.Facts, 0, 8)
+	want := map[string]string{}
+	for index := range 8 {
+		name := fmt.Sprintf("Project %d", index)
+		if _, err := engine.Apply(kb.KindProject, name, kb.Update{Name: name, Kind: "long"}); err != nil {
+			t.Fatal(err)
+		}
+		slug := kb.Slug(name)
+		facts = append(facts, projection.Facts{Project: slug})
+		want[slug] = name
+	}
+	if _, err := engine.Apply(kb.KindProject, "Old project", kb.Update{Name: "Old project", Kind: "long"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.Apply(kb.KindProject, "Old project", kb.Update{MergeInto: "Project 0"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.Apply(kb.KindProject, "Ignored", kb.Update{Name: "Ignored", Status: "ignored", Kind: "long"}); err != nil {
+		t.Fatal(err)
+	}
+	facts = append(facts, facts[0], projection.Facts{Project: "old-project"}, projection.Facts{Project: "ignored"}, projection.Facts{Project: "absent"}, projection.Facts{})
+	want["old-project"] = "Project 0"
+	if got := s.todoProjectTitles(t.Context(), facts); !maps.Equal(got, want) {
+		t.Fatalf("project titles = %v, want %v", got, want)
+	}
+}
 
 func TestTreeTodosCopyReviewHistoryOnce(t *testing.T) {
 	if !isolated(t) {
