@@ -105,6 +105,8 @@ import {
   parseOAuthCallbackUrl
 } from '../core/MailFeishuSettings';
 import { common } from '@kit.AbilityKit';
+import { pasteboard } from '@kit.BasicServicesKit';
+import type { PushKitDiagnosticsSnapshot } from '../core/PushKitDiagnostics';
 
 @ComponentV2
 export struct SettingsPage {
@@ -205,6 +207,8 @@ export struct SettingsPage {
   @Local private feishuError: string = '';
   @Local private postPairingNetworkOpen: boolean = false;
   @Local private meetingTapesOpen: boolean = false;
+  @Local private pushKitInspectBusy: boolean = false;
+  @Local private pushKitSnapshot: PushKitDiagnosticsSnapshot | null = null;
   private extensionTrustSeq: number = 0;
   private mailSettingsSeq: number = 0;
   private feishuSettingsSeq: number = 0;
@@ -264,6 +268,7 @@ export struct SettingsPage {
   private basePage(): string { return this.page==='models' ? 'models_catalog' : this.page === 'extension_detail' || this.page === 'extension_catalog' ? 'extensions' : this.page === 'connector_detail' ? 'connectors' : this.page === 'channel_detail' ? 'channels' : this.page; }
   private async loadSettingsPage(): Promise<void> {
     if (!this.mounted || !this.active) return;
+    this.pushKitSnapshot = null;
     if (this.page === 'notifications') this.notificationsStore.configure(this.model);
     if (this.page === 'integrations' || this.page === 'assistant_watches') return;
     if (this.page === 'machines') { await this.loadMachineDirectory(); return; }
@@ -4007,6 +4012,53 @@ export struct SettingsPage {
   @Builder licenseNoticesForm() { LicenseNotices() }
 
   @Builder candidateAddressesHeader() { PhoneSectionTitle({ text: tr('candidate_addresses') }) }
+  private pushKitSnapshotView(): PushKitDiagnosticsSnapshot {
+    return this.pushKitSnapshot ?? this.model.pushKitDiagnosticsSnapshot();
+  }
+  private pushKitStatusLabelKey(status: string): string {
+    if (status === 'registered') return 'pushkit_diag_status_registered';
+    if (status === 'token_ready') return 'pushkit_diag_status_token_ready';
+    if (status === 'unavailable') return 'pushkit_diag_status_unavailable';
+    return 'pushkit_diag_status_idle';
+  }
+  private pushKitStatusColor(status: string): ResourceColor {
+    if (status === 'registered') return Colors.positive;
+    if (status === 'token_ready') return Colors.link;
+    return Colors.secondary;
+  }
+  private async inspectPushKitDiagnostics(): Promise<void> {
+    if (this.pushKitInspectBusy) return;
+    Haptics.selection();
+    this.pushKitInspectBusy = true;
+    try {
+      const snap = await this.model.inspectPushKitToken();
+      if (this.mounted) {
+        this.pushKitSnapshot = snap;
+      }
+    } finally {
+      if (this.mounted) {
+        this.pushKitInspectBusy = false;
+      }
+    }
+  }
+  private copyPushKitDiagnosticsToken(): void {
+    const token = this.model.getPushKitTokenForCopy();
+    if (!token) {
+      Haptics.error();
+      toastCenter.info(tr('pushkit_diag_no_token_toast'));
+      return;
+    }
+    try {
+      pasteboard.getSystemPasteboard().setDataSync(
+        pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, token)
+      );
+      Haptics.success();
+      toastCenter.success(tr('pushkit_diag_copied_toast'));
+    } catch (_) {
+      Haptics.error();
+      toastCenter.error(tr('pushkit_diag_copy_failed_toast'));
+    }
+  }
   @Builder diagnosticsPage() {
     List({ space: 12 }) {
       ListItem() {
@@ -4081,6 +4133,93 @@ export struct SettingsPage {
               .width('100%')
               .id('settings.diagnostics.local_ai')
           }.width('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceM, bottom: Tokens.spaceM }).alignItems(HorizontalAlign.Start)
+          Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
+          Column({ space: Tokens.spaceS }) {
+            Flex({
+              wrap: FlexWrap.Wrap,
+              justifyContent: FlexAlign.SpaceBetween,
+              alignItems: ItemAlign.Center,
+              alignContent: FlexAlign.Center,
+              space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceXs) }
+            }) {
+              Text(tr('pushkit_diag_title'))
+                .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('cardTitle'))
+                .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                .fontColor(Colors.ink)
+              Row({ space: 6 }) {
+                Circle()
+                  .width(8)
+                  .height(8)
+                  .fill(this.pushKitStatusColor(this.pushKitSnapshotView().status))
+                Text(tr(this.pushKitStatusLabelKey(this.pushKitSnapshotView().status)))
+                  .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.pushKitStatusColor(this.pushKitSnapshotView().status))
+              }
+            }.width('100%')
+            if (this.pushKitSnapshotView().hasToken) {
+              Text(
+                tr('pushkit_diag_token_preview')
+                  .replace('{masked}', this.pushKitSnapshotView().maskedToken)
+                  .replace('{fingerprint}', this.pushKitSnapshotView().tokenFingerprint)
+                  .replace('{length}', String(this.pushKitSnapshotView().tokenLength))
+                  .replace('{messages}', String(this.pushKitSnapshotView().messageCount))
+              )
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontFeature(Tokens.tabularNumerals)
+                .fontColor(Colors.secondary)
+                .width('100%')
+            } else {
+              Text(tr('pushkit_diag_no_token'))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+                .width('100%')
+            }
+            Text(tr('pushkit_diag_privacy_note'))
+              .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('label'))
+              .maxFontScale(Tokens.typeMaxScale('label'))
+              .fontColor(Colors.tertiary)
+              .width('100%')
+            Flex({
+              wrap: FlexWrap.Wrap,
+              alignItems: ItemAlign.Center,
+              alignContent: FlexAlign.Center,
+              space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) }
+            }) {
+              Button(tr(this.pushKitInspectBusy ? 'pushkit_diag_inspecting_button' : 'pushkit_diag_inspect_button'))
+                .attributeModifier(ButtonStyles.secondaryFor(this.env.isCompactSlab))
+                .constraintSize({ minHeight: Tokens.controlBar })
+                .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                .enabled(!this.pushKitInspectBusy)
+                .accessibilityText(tr('pushkit_diag_inspect_button'))
+                .onClick(() => { void this.inspectPushKitDiagnostics(); })
+                .id('settings.diagnostics.pushkit.inspect')
+              Button(tr('pushkit_diag_copy_button'))
+                .attributeModifier(ButtonStyles.secondaryFor(this.env.isCompactSlab))
+                .constraintSize({ minHeight: Tokens.controlBar })
+                .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                .enabled(this.pushKitSnapshotView().hasToken && !this.pushKitInspectBusy)
+                .accessibilityText(tr('pushkit_diag_copy_button'))
+                .onClick(() => { this.copyPushKitDiagnosticsToken(); })
+                .id('settings.diagnostics.pushkit.copy')
+            }.width('100%')
+          }
+          .width('100%')
+          .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.spaceM, bottom: Tokens.spaceM })
+          .alignItems(HorizontalAlign.Start)
+          .id('settings.diagnostics.pushkit')
         }
         .width('100%')
         .clip(true)
