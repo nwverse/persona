@@ -28,6 +28,7 @@
 
 - Edits need `readonly=false` and write permission. `readonly: true` adds 「本任务只读：不改项目文件、不提交、不对外写入」 to the brief.
 - With `readonly`, Claude and agy run with `bypassPermissions`, Codex uses `plan` unless `assistant.readonly_mode=prompt`, and pi and cursor refuse.
+- On `continues`, a `plan` predecessor stays `plan` for read-only work (even in prompt mode); when `permission` is omitted, `bypassPermissions` carries over only to an allow-all target (Claude/agy), while Codex keeps `plan` (or `default` in prompt mode).
 - `work_mode` (new task only): `execute`, `research` or `coordinate`; defaults to `research` for read-only and `execute` otherwise.
 - Respect an organization's read-only refusals.
 

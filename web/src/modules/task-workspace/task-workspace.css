@@ -35,27 +35,29 @@
   flex: 1 1 auto;
   background: var(--page);
   overflow: hidden;
+}
+
+.tw-board-pane[data-split-pane="true"] {
+  flex: 0 0 var(--tasks-split-w, 284px);
+  width: var(--tasks-split-w, 284px);
+  max-width: 480px;
+}
+
+.tw-board-pane[data-rail-animating="true"] {
   transition:
     flex-basis 200ms var(--ease-out-strong),
     width 200ms var(--ease-out-strong),
-    opacity 160ms var(--ease-out-strong),
-    border-color 160ms var(--ease-out-strong);
+    opacity 160ms var(--ease-out-strong);
 }
 
-@container (min-width: 900px) {
-  .tw-board-pane {
-    flex: 0 0 380px;
-    width: 380px;
-    max-width: 420px;
-    border-right: 1px solid var(--line);
-  }
+.tw-board-pane:has(+ [data-dragging]) {
+  transition: none;
 }
 
 .tw-board-pane[data-collapsed="true"] {
   flex: 0 0 0px;
   width: 0px;
   min-width: 0px;
-  border-right-color: transparent;
   opacity: 0;
   pointer-events: none;
 }
@@ -87,12 +89,13 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   height: 56px;
   box-sizing: border-box;
-  padding: 0 14px;
+  padding: 0 10px 0 12px;
   border-bottom: 1px solid var(--line);
   flex-shrink: 0;
+  container-type: inline-size;
 }
 
 .tw-toolbar {
@@ -675,10 +678,14 @@
   min-width: 0;
 }
 
+.tw-dir-section + .tw-dir-section {
+  margin-top: 10px;
+}
+
 .tw-dir-row {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 0;
   min-width: 0;
   border-radius: var(--radius-control);
   padding-right: 2px;
@@ -693,11 +700,11 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
+  width: 16px;
   height: 28px;
   flex-shrink: 0;
-  border-radius: var(--radius-control);
-  color: var(--ink-2);
+  border-radius: var(--radius-chip);
+  color: var(--ink-3);
   background: transparent;
   cursor: pointer;
   transition: background-color 140ms ease, color 140ms ease;
@@ -714,7 +721,7 @@
 }
 
 .tw-dir-chevron-spacer {
-  width: 24px;
+  width: 16px;
   height: 28px;
   flex-shrink: 0;
 }
@@ -722,14 +729,14 @@
 .tw-dir-title-btn {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
   flex: 1 1 0%;
   min-height: 28px;
-  padding: 3px 6px 3px 4px;
+  padding: 3px 6px 3px 2px;
   border-radius: var(--radius-control);
   background: transparent;
-  color: var(--ink-2);
+  color: var(--ink);
   text-align: left;
   cursor: pointer;
   transition: background-color 140ms ease, color 140ms ease;
@@ -779,14 +786,14 @@
 .tw-section-header {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   width: 100%;
   min-width: 0;
   min-height: 28px;
-  padding: 3px 8px;
+  padding: 3px 6px 3px 3px;
   border-radius: var(--radius-control);
   background: transparent;
-  color: var(--ink-2);
+  color: var(--ink);
   text-align: left;
   cursor: pointer;
   transition: background-color 140ms ease, color 140ms ease;
@@ -806,22 +813,24 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
-  padding-left: 8px;
+  margin-left: 8px;
+  padding-left: 12px;
   padding-top: 2px;
+  border-left: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
 }
 
 .tw-tree-children {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  margin-left: 16px;
+  margin-left: 12px;
   margin-top: 2px;
   padding-left: 8px;
   border-left: 1px solid var(--line);
 }
 
 .tw-tree-children-deep {
-  margin-left: 12px;
+  margin-left: 10px;
 }
 
 .tw-task-row {
@@ -829,7 +838,7 @@
   display: flex;
   min-width: 0;
   border-radius: var(--radius-control);
-  padding: 6px 8px;
+  padding: 5px 8px;
   cursor: pointer;
   transition: background-color 140ms ease;
 }

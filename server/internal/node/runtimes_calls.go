@@ -261,6 +261,7 @@ func runtimeModesUnsupported(ctx context.Context) error {
 type runtimeCallParams struct {
 	MessageSource     *proto.MessageSource      `json:"message_source"`
 	A2AWakeOnSend     bool                      `json:"a2a_wake_on_send"`
+	Steer             bool                      `json:"steer"`
 	Force             bool                      `json:"force"`
 	SessionID         string                    `json:"session_id"`
 	Text              string                    `json:"text"`
@@ -443,6 +444,9 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 				}
 				if p.A2AWakeOnSend {
 					input["a2a_wake_on_send"] = true
+				}
+				if p.Steer && h.agent() == agyAgent {
+					input["steer"] = true
 				}
 				sentAt := time.Now()
 				n.ttft.arm(p.SessionID, sentAt, "")

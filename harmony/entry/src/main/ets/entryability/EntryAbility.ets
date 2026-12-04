@@ -4,22 +4,35 @@ import { phonePasswordLogin } from '../platform/PhonePasswordLogin';
 import { isPairingLink } from '../core/WireCompatibility';
 import { encodeContinuationState } from '../core/ContinuationState';
 import { parseXiaoYiWant } from '../core/XiaoYiRoutes';
-import { deviceFeatures } from '../models/DeviceFeatures';
+import { DeviceFeatures, deviceFeatures } from '../models/DeviceFeatures';
+import { UrgentCallCenter, urgentCallCenter } from '../models/UrgentCallCenter';
+import { nativeVoipCall } from '../platform/NativeVoipCall';
 import { XiaoYiRuntimeContext } from '../xiaoyi/XiaoYiRuntimeContext';
 import { IntentSuggestionsService } from '../xiaoyi/IntentSuggestionsService';
 import { ShareReceiver } from '../xiaoyi/ShareReceiver';
-import { AbilityConstant, ConfigurationConstant, UIAbility, Want, common } from '@kit.AbilityKit';
+import { AbilityConstant, ConfigurationConstant, UIAbility, Want, appMemoryOptimizer, common } from '@kit.AbilityKit';
 import type { Configuration } from '@kit.AbilityKit';
 import { rpc } from '@kit.IPCKit';
 import { window } from '@kit.ArkUI';
-import { Strings } from '../design/Strings';
+import { Strings, tr } from '../design/Strings';
 import { ClientModel, client } from '../models/ClientModel';
+import { TranscriptModel } from '../models/TranscriptModel';
 import { nativeNotifications, NOTIFICATION_ACTION } from '../platform/NativeNotifications';
 import { LIVE_VIEW_ACTION, nativeLiveView } from '../platform/NativeLiveView';
+import { LIVE_VIEW_BACKGROUND_GRACE_MS } from '../core/FleetLiveState';
 import { Wire } from '../models/Wire';
 import { AgentViewCore } from '../models/AgentViews';
-import { nativeAgentViews } from '../core/AgentListAdapter';
+import { clearAgentListSortCaches, nativeAgentViews } from '../core/AgentListAdapter';
 import { KnowledgeRecording } from '../models/KnowledgeRecording';
+import { NativeRecording } from '../platform/NativeRecording';
+import { HubTransport } from '../platform/HubTransport';
+import { packTranscriptSnapshot } from '../platform/TranscriptSnapshotWorker';
+import { nativeNetResilience } from '../platform/NativeNetResilience';
+import type { NetResilienceEvent } from '../platform/NativeNetResilience';
+import { nativeBackgroundContinuity } from '../platform/NativeBackgroundContinuity';
+import type { ContinuousTaskKind } from '../platform/NativeBackgroundContinuity';
+import { nativePushKit } from '../platform/NativePushKit';
+import type { ParsedPushMessage } from '../platform/NativePushKit';
 import { deviceLook } from '../models/DeviceLook';
 import { NativeDictation } from '../platform/NativeDictation';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
@@ -29,6 +42,8 @@ import { nativeHandPreference } from '../platform/NativeHandPreference';
 import { nativeReadAloud } from '../platform/NativeReadAloud';
 import { nativeHarmonyShare } from '../platform/NativeHarmonyShare';
 import { refreshWidgetFromModelNow } from '../platform/NativeFormSync';
+import { clipboardOfferWatcher } from '../platform/NativeClipboardOffer';
+import { documentScanBridge } from '../platform/NativeVisionTools';
 
 class WidgetCallParcelable implements rpc.Parcelable {
   marshalling(_dataOut: rpc.MessageSequence): boolean { return true; }
@@ -50,9 +65,42 @@ export default class EntryAbility extends UIAbility {
   private visible: boolean = true;
   private pendingNotification: Record<string, Object> | undefined;
   private pendingXiaoYiRoute: string = '';
+  private unsubscribeNet: (() => void) | undefined;
+  private unsubscribeTaskCancel: (() => void) | undefined;
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     // Sessions from an older manager get their five-phase view from the shared core (#15397).
     AgentViewCore.fallback = nativeAgentViews;
+    TranscriptModel.snapshotPacker = packTranscriptSnapshot;
+    ClientModel.registerMemoryTrimHook((_level: number): void => { clearAgentListSortCaches(); });
+    nativeBackgroundContinuity.initialize(this.context);
+    this.unsubscribeTaskCancel = nativeBackgroundContinuity.onTaskCancelled((_reason: number, activeKinds: ContinuousTaskKind[]): void => {
+      if (activeKinds.includes('audio_recording')) {
+        KnowledgeRecording.backgroundAll(false).then(() => nativeMeetingServices.setRecordingEvent('')).catch(() => {});
+        nativeLiveView.stopRecording().catch(() => {});
+      }
+      if (activeKinds.includes('voip')) {
+        deviceFeatures.stopBackgroundVoiceIfCancelled().catch(() => {});
+        if (!this.visible && urgentCallCenter.hasActiveCall()) {
+          urgentCallCenter.hangUp().catch(() => {});
+        }
+        if (!this.visible) client.suspendBackgroundTransport();
+      }
+    });
+    nativeLiveView.setBackgroundGraceMs(LIVE_VIEW_BACKGROUND_GRACE_MS);
+    this.bindContinuityHooks();
+    this.unsubscribeNet = nativeNetResilience.subscribe((event: NetResilienceEvent): void => {
+      HubTransport.setSessionPathPreference(event.preferredPath);
+      client.handleNetworkResilienceEvent(event.kind, event.online, event.shouldReconnect, event.shouldProbeDirect, event.bearer);
+    });
+    nativeNetResilience.start();
+    nativePushKit.initialize(this, {
+      onRegistrationChange: (registered: boolean, _token: string): void => {
+        client.setPushRouteRegistered(registered);
+      },
+      onMessage: (message: ParsedPushMessage): void => {
+        this.handlePushMessage(message);
+      }
+    }).catch(() => {});
     XiaoYiRuntimeContext.bind(this.context);
     ClientModel.registerForgetHook(clearXiaoYiSuggestionsOnForget);
     ClientModel.registerStatusHook(syncXiaoYiSuggestionsOnStatus);
@@ -109,7 +157,8 @@ export default class EntryAbility extends UIAbility {
         this.pendingXiaoYiRoute = JSON.stringify(Wire.payload(['dest'], [widgetDest]));
         return;
       }
-      const route = parseXiaoYiWant(uri, params);
+      const deepLink = Wire.text(params, 'deep_link');
+      const route = parseXiaoYiWant(uri || deepLink, params);
       if (route) { this.pendingXiaoYiRoute = JSON.stringify(route); return; }
       if (!uri && params['personaPage'] === 'projects') client.projectsRequested = true;
     }
@@ -170,8 +219,115 @@ export default class EntryAbility extends UIAbility {
     nativeEnvironment.bindWindow(stage.getMainWindowSync());
     stage.loadContent('pages/Index', (error) => { if (error.code) client.error = 'failed'; });
   }
+  private bindContinuityHooks(): void {
+    NativeRecording.onCaptureLifecycle = (active: boolean, id: string, _participant: boolean): void => {
+      const leaseKey = 'recording:' + (id || 'active');
+      if (active) {
+        nativeBackgroundContinuity.acquireContinuousTask(leaseKey, 'audio_recording', tr('background_task_recording_title')).catch(() => {});
+      } else {
+        nativeBackgroundContinuity.releaseContinuousTask(leaseKey).catch(() => {});
+      }
+    };
+    NativeRecording.onPlaybackLifecycle = (active: boolean, id: string, title: string): void => {
+      const leaseKey = 'playback:' + (id || 'active');
+      if (active) {
+        nativeBackgroundContinuity.acquireContinuousTask(leaseKey, 'audio_playback', title || tr('persona')).catch(() => {});
+      } else {
+        nativeBackgroundContinuity.releaseContinuousTask(leaseKey).catch(() => {});
+      }
+    };
+    KnowledgeRecording.onRecordingLiveEvent = (
+      active: boolean, id: string, topic: string, phase: string, startedAtMs: number, participant: boolean
+    ): void => {
+      if (active) {
+        const livePhase = phase === 'paused' ? 'paused' : phase === 'uploading' ? 'uploading' : 'recording';
+        nativeLiveView.startOrUpdateRecording({
+          phase: livePhase,
+          recordingId: id,
+          topic: topic,
+          statusText: '',
+          startedAtMs: startedAtMs,
+          elapsedMs: 0,
+          participantMode: participant
+        }).catch(() => {});
+      } else {
+        nativeLiveView.stopRecording().catch(() => {});
+      }
+    };
+    KnowledgeRecording.onUploadLifecycle = (active: boolean, id: string): void => {
+      const leaseKey = 'upload:' + (id || 'active');
+      if (active) {
+        nativeBackgroundContinuity.acquireContinuousTask(leaseKey, 'data_transfer', tr('background_task_transfer_title')).catch(() => {});
+      } else {
+        nativeBackgroundContinuity.releaseContinuousTask(leaseKey).catch(() => {});
+      }
+    };
+    DeviceFeatures.onVoiceLifecycle = (active: boolean): void => {
+      if (active) {
+        nativeBackgroundContinuity.acquireContinuousTask('voice:active', 'voip', tr('background_task_voice_title')).catch(() => {});
+      } else {
+        nativeBackgroundContinuity.releaseContinuousTask('voice:active').catch(() => {});
+        if (!this.visible && !urgentCallCenter.hasActiveCall()) client.suspendBackgroundTransport();
+      }
+    };
+    UrgentCallCenter.onUrgentCallLifecycle = (active: boolean, title?: string): void => {
+      if (active) {
+        nativeBackgroundContinuity.acquireContinuousTask('urgent_call:active', 'voip', title || tr('background_task_voice_title')).catch(() => {});
+      } else {
+        nativeBackgroundContinuity.releaseContinuousTask('urgent_call:active').catch(() => {});
+        if (!this.visible && !deviceFeatures.voiceActive) client.suspendBackgroundTransport();
+      }
+    };
+  }
+  private handlePushMessage(message: ParsedPushMessage): void {
+    if (this.destroyed) return;
+    if (message.fleet) {
+      nativeLiveView.receiveFleetEvent(client, message.fleet).catch(() => {});
+      return;
+    }
+    if (message.machine && message.session && this.visible && client.ready) {
+      this.pendingNotification = Wire.payload(
+        ['profile', 'manager', 'machine', 'session'],
+        [message.profile || client.profile.id, message.manager || client.profile.manager, message.machine, message.session]
+      );
+      this.dispatchNotification();
+    }
+  }
+  onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
+    client.trimMemory(level);
+    try {
+      if (level >= AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW) {
+        appMemoryOptimizer.evictFilePages([
+          'libpersona_core_ohos.so',
+          'libpersona_ssh.so',
+          'libpersona_ssh_core.so'
+        ]).catch(() => {});
+      }
+    } catch (_) {}
+  }
   onWindowStageDestroy(): void { nativeEnvironment.unbindWindow(); }
-  onBackground(): void { nativeEnvironment.foreground = false; nativeHandPreference.onBackground(); nativeHarmonyShare.suspend(); NativeDictation.cancelActive(); this.visible = false; this.lifecycle++; deviceLook.bind(undefined).catch(() => {}); Promise.all([KnowledgeRecording.backgroundAll().then(() => nativeMeetingServices.setRecordingEvent('')), deviceFeatures.background(), client.background()]).catch(() => {}); }
+  onBackground(): void {
+    clipboardOfferWatcher.onBackground();
+    documentScanBridge.cancelActive();
+    nativeEnvironment.foreground = false;
+    nativeHandPreference.onBackground();
+    nativeHarmonyShare.suspend();
+    NativeDictation.cancelActive();
+    this.visible = false;
+    this.lifecycle++;
+    deviceLook.bind(undefined).catch(() => {});
+    const keepRecordingAlive = KnowledgeRecording.hasActiveCapture() && nativeBackgroundContinuity.hasActiveMode('audio_recording');
+    const keepVoiceAlive = (deviceFeatures.voiceActive || urgentCallCenter.hasActiveCall()) && nativeBackgroundContinuity.hasActiveMode('voip');
+    nativeBackgroundContinuity.runWithSuspendDelay('persona_background_flush', async (): Promise<void> => {
+      await Promise.all([
+        KnowledgeRecording.backgroundAll(keepRecordingAlive).then(() => {
+          if (!keepRecordingAlive) nativeMeetingServices.setRecordingEvent('');
+        }),
+        deviceFeatures.background(keepVoiceAlive),
+        client.background(keepVoiceAlive)
+      ]);
+    }).catch(() => {});
+  }
   onForeground(): void {
     phoneTextSize.refresh(this.context.config.fontSizeScale || 0);
     nativeHandPreference.onForeground();
@@ -184,9 +340,50 @@ export default class EntryAbility extends UIAbility {
     nativeNotifications.refresh().then(async (): Promise<void> => {
       if (!this.visible || epoch !== this.lifecycle) return;
       await client.foregrounded();
-      if (this.visible && epoch === this.lifecycle) { this.dispatchNotification(); this.dispatchXiaoYiRoute(); }
+      if (this.visible && epoch === this.lifecycle) {
+        this.dispatchNotification();
+        this.dispatchXiaoYiRoute();
+        clipboardOfferWatcher.onForeground(this.context, client).catch(() => {});
+      }
     }).catch(() => { if (this.visible && epoch === this.lifecycle) client.error = 'failed'; });
     deviceFeatures.foreground().catch(() => {});
   }
-  onDestroy(): void { this.destroyed = true; this.shareGeneration++; try { this.callee.off('refreshWidget'); } catch (_) {} IntentSuggestionsService.resetSchedule(); phoneTextSize.detach(); nativeHandPreference.detach(); nativeHarmonyShare.unregisterAll(); nativeReadAloud.shutdown().catch(() => {}); nativeEnvironment.foreground = false; nativeLiveView.stopNow().catch(() => {}); NativeDictation.cancelActive(); nativeEnvironment.unbindWindow(); this.visible = false; this.lifecycle++; this.pendingNotification = undefined; this.pendingXiaoYiRoute = ''; deviceLook.bind(undefined).catch(() => {}); KnowledgeRecording.backgroundAll().catch(() => {}); deviceFeatures.background().catch(() => {}); client.shutdown().catch(() => {}); }
+  onDestroy(): void {
+    this.destroyed = true;
+    this.shareGeneration++;
+    if (this.unsubscribeNet) { this.unsubscribeNet(); this.unsubscribeNet = undefined; }
+    if (this.unsubscribeTaskCancel) { this.unsubscribeTaskCancel(); this.unsubscribeTaskCancel = undefined; }
+    nativeNetResilience.stop();
+    nativePushKit.shutdown();
+    NativeRecording.onCaptureLifecycle = undefined;
+    NativeRecording.onPlaybackLifecycle = undefined;
+    KnowledgeRecording.onRecordingLiveEvent = undefined;
+    KnowledgeRecording.onUploadLifecycle = undefined;
+    DeviceFeatures.onVoiceLifecycle = undefined;
+    UrgentCallCenter.onUrgentCallLifecycle = undefined;
+    try { this.callee.off('refreshWidget'); } catch (_) {}
+    IntentSuggestionsService.resetSchedule();
+    phoneTextSize.detach();
+    nativeHandPreference.detach();
+    nativeHarmonyShare.unregisterAll();
+    nativeReadAloud.shutdown().catch(() => {});
+    urgentCallCenter.hangUp().catch(() => {});
+    nativeVoipCall.cleanup().catch(() => {});
+    nativeEnvironment.foreground = false;
+    nativeLiveView.stopRecording().catch(() => {});
+    nativeLiveView.stopNow().catch(() => {});
+    nativeBackgroundContinuity.stopAll().catch(() => {});
+    NativeDictation.cancelActive();
+    clipboardOfferWatcher.onBackground();
+    documentScanBridge.cancelActive();
+    nativeEnvironment.unbindWindow();
+    this.visible = false;
+    this.lifecycle++;
+    this.pendingNotification = undefined;
+    this.pendingXiaoYiRoute = '';
+    deviceLook.bind(undefined).catch(() => {});
+    KnowledgeRecording.backgroundAll().catch(() => {});
+    deviceFeatures.background().catch(() => {});
+    client.shutdown().catch(() => {});
+  }
 }

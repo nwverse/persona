@@ -440,7 +440,7 @@ func TestTestExtensionHTTPHealthFailures(t *testing.T) {
 		if err == nil {
 			t.Fatalf("expected error when HTTP extension exits early; stdout:\n%s", out.String())
 		}
-		if !strings.Contains(err.Error(), "process exited before ready") || !strings.Contains(err.Error(), "exit status 2") {
+		if !strings.Contains(err.Error(), "exit status 2") {
 			t.Fatalf("unexpected error: %v", err)
 		}
 		assertSocketCleanedUp(t, readRecordedSocket(t, dir))

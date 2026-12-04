@@ -43,6 +43,7 @@ import { ConversationPlanCard } from './ConversationPlanCard';
 import { onlyPlanUpdates, planPinned, planPosition } from '../core/ConversationPlan';
 import type { ConversationPlan } from '../core/ConversationPlan';
 import { ConversationWork } from './ConversationWork';
+import { NativeNlpEntities } from '../platform/NativeNlpEntities';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { SessionRevision, SessionRevisionOutcome } from '../models/SessionRevision';
 import type { SessionRevisionRestore } from '../core/SessionRevision';
@@ -135,7 +136,15 @@ import type { StarredSnapshot, StarredSource } from '../core/StarredMessages';
 import { starredStore, StarredStore } from '../models/StarredStore';
 import { toastCenter } from '../models/ToastCenter';
 import { mergeDroppedTextIntoDraft, RawDropRecord, sanitizeDropRecords } from '../core/DragDropPayload';
-import { ComposerTalkCapsuleButton, ComposerTalkFloatingBubble, ComposerTalkModeButton } from './ComposerTalkCapsule';
+import {
+  ComposerFieldHoldCatcher,
+  ComposerTalkCapsuleButton,
+  ComposerTalkFloatingBubble,
+  ComposerTalkModeButton
+} from './ComposerTalkCapsule';
+import type { ComposerFieldHoldCallbacks } from './ComposerTalkCapsule';
+import { VoiceBar } from './VoiceBar';
+import { DeviceFeatures, deviceFeatures } from '../models/DeviceFeatures';
 import type { TalkCapsulePhase, TalkReleaseZone } from '../core/TalkCapsuleState';
 import {
   DiagnosticLineLike,
@@ -420,6 +429,11 @@ export struct Conversation {
   @Local private talkOverlayHeard: string = '';
   @Local private talkOverlayTranscribing: boolean = false;
   @Local private talkOverlayPulse: number = 0;
+  @Local private fieldHoldActive: boolean = false;
+  @Local private device: DeviceFeatures = deviceFeatures;
+  private readonly fieldHoldCatcher: ComposerFieldHoldCatcher = new ComposerFieldHoldCatcher();
+  private fieldHoldTouchX: number = 0;
+  private fieldHoldTouchY: number = 0;
   @Local private handPref: NativeHandPreference = nativeHandPreference;
   @Local private readAloud: NativeReadAloudController = nativeReadAloud;
   @Local private translationStore: ReplyTranslationStore = replyTranslationStore;
@@ -643,6 +657,8 @@ export struct Conversation {
     const key = JSON.stringify([this.model.scope(), this.model.target()]);
     if (!this.active || this.readingKey === key) return;
     this.talkMode = false; this.talkOverlayVisible = false; this.talkOverlayHeard = ''; this.talkOverlayTranscribing = false;
+    this.fieldHoldActive = false;
+    this.fieldHoldCatcher?.cancel();
     this.saveReading();
     this.manuallyReading = false; this.selectedReadingLine = ''; this.lastManualAnchor = undefined;
     this.documents = new ConversationMarkdownCache();
@@ -3046,6 +3062,7 @@ export struct Conversation {
     this.syncSpaceCategories();
   }
   aboutToDisappear(): void {
+    this.fieldHoldCatcher?.cancel();
     this.releaseInlineLayout();
     this.mounted = false; if (this.resumeHistory) this.releaseHistoryRendering();
     this.inspectionRevision++; this.inspectingWork = false;
@@ -3259,10 +3276,27 @@ export struct Conversation {
     });
   }
   private async createTodoFromSelection(selectedText: string): Promise<void> {
-    const created = await this.model.createTodoFromText(selectedText, this.model.selected.title || tr('persona'));
+    const prefill = await NativeNlpEntities.extractTodoPrefill(selectedText);
+    // Only auto-attach due date/location in 1-click chat-to-todo when extracted by native NaturalLanguageKit;
+    // heuristic fallback prefill remains interactive inside TodoWorkspacePage editor chips so users review it first.
+    const applyAuto = prefill.source === 'native_nlp';
+    const dueDate = applyAuto ? prefill.dueDate : '';
+    const dueAt = applyAuto ? prefill.dueAt : '';
+    const location = applyAuto ? prefill.location : '';
+    const created = await this.model.createTodoFromText(
+      selectedText,
+      this.model.selected.title || tr('persona'),
+      dueDate,
+      dueAt,
+      location,
+      tr('nlp_location_note_prefix')
+    );
     if (created) {
       Haptics.success();
-      toastCenter.success(tr('todo_created_toast'));
+      const dueShown = dueAt ? dueAt.slice(0, 16).replace('T', ' ') : dueDate;
+      toastCenter.success(dueShown
+        ? tr('todo_created_with_due_toast').replace('{value}', dueShown)
+        : tr('todo_created_toast'));
     } else {
       Haptics.error();
       toastCenter.error(tr('failed'));
@@ -4022,41 +4056,148 @@ export struct Conversation {
               .id('chat.engine.earlier_more')
             }.width('100%').justifyContent(FlexAlign.Center)
           }
-          Repeat(this.lines).each((entry: RepeatItem<ConversationLine>) => {
-            ListItem() {
-              Column() {
-              if (this.firstUnreadLineId && entry.item.id === this.firstUnreadLineId) this.unreadSeparatorRow()
-              if (entry.item.modelChange) {
-                ModelChangeDivider({ rawFrom: entry.item.modelChange!.from, rawTo: entry.item.modelChange!.to, identity: entry.item.id })
-              } else if (entry.item.processReply) this.processHeader(entry.item.processReply!)
-              else if (entry.item.message?.nextStep) {
-                NextStepCard({ proposal: entry.item.message!.nextStep!, selected: this.selectedNextStep(entry.item.message!), choicesEnabled: this.canSendNextStep(),
-                  choose: (label: string): void => { void this.useNextStep(entry.item.message!, label); },
-                  dismiss: (): void => this.dismissNextStep(entry.item.message!) })
-              } else if (entry.item.plan) {
-                ConversationPlanCard({ plan: entry.item.plan!, scope: entry.item.id, active: this.active, running: this.planRunning(entry.item.plan!, entry.item.planPinned),
-                  note: entry.item.planPinned ? tr('plan_before_last_message') : '',
-                  onExpansion: (open: boolean): void => this.setPlanReading(entry.item.id, open),
-                  hold: (change: () => void): void => this.holdWorkReading(change),
-                  read: (plan: ConversationPlan, valid: () => boolean): Promise<ConversationPlan | undefined> => this.model.readPlanDetails(plan, valid) })
-              } else if (entry.item.continuation) {
-                Column() { this.workBody(entry) }.width('100%').padding({left:Tokens.page,right:Tokens.page})
-              } else if (entry.item.message?.role === 'recap') {
-                ConversationRecap({ model:this.model, message:entry.item.message!, active:this.active,
-                  onSheetChange:(shown:boolean) => this.readingHeader?.overlay(this.headerOwner,'recap',shown), onLink:(address:string) => this.onLink(address) })
-              } else if (entry.item.message) {
-                if (entry.item.message!.engineSwitch) {
-                  EngineSwitchDivider({ engineSwitch: entry.item.message!.engineSwitch!, identity: entry.item.id })
-                }
-                this.message(entry)
-              }
-              else if (entry.item.card) AssistantCards({ model: this.model, feed: this.feed, active: this.active && this.model.connected, onOpenResource: (row: ResourceRow) => this.onOpenResource(row), item: entry.item.card, onOpenCard: (itemId: string, kind: string) => this.onOpenCard(itemId, kind), onOpenSession: (row: ResourceRow) => this.onOpenResource(row),
-                onOpenTodo: (row: ResourceRow) => this.onOpenResource(row), onOpenInbox: (row: ResourceRow) => this.onOpenResource(row), onLink: (address: string) => this.onLink(address) })
-              else if (entry.item.decision) this.questionCard(entry)
-              }.width('100%')
-            }.padding({ left: entry.item.message && !entry.item.message.nextStep ? 0 : Tokens.page, right: entry.item.message && !entry.item.message.nextStep ? 0 : Tokens.page }).margin({bottom:entry.item.processReply || entry.item.joinsNext ? 0 : Tokens.fine}).id('chat.line.' + entry.item.id)
-              .onSizeChange(() => this.followReading())
-          }).key((line: ConversationLine) => line.id).virtualScroll({ totalCount: this.lines.length, reusable: true })
+          Repeat(this.lines)
+            .each((entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  if (this.firstUnreadLineId && entry.item.id === this.firstUnreadLineId) this.unreadSeparatorRow()
+                  if (entry.item.modelChange) {
+                    ModelChangeDivider({ rawFrom: entry.item.modelChange!.from, rawTo: entry.item.modelChange!.to, identity: entry.item.id })
+                  } else if (entry.item.processReply) this.processHeader(entry.item.processReply!)
+                  else if (entry.item.message?.nextStep) {
+                    NextStepCard({ proposal: entry.item.message!.nextStep!, selected: this.selectedNextStep(entry.item.message!), choicesEnabled: this.canSendNextStep(),
+                      choose: (label: string): void => { void this.useNextStep(entry.item.message!, label); },
+                      dismiss: (): void => this.dismissNextStep(entry.item.message!) })
+                  } else if (entry.item.plan) {
+                    ConversationPlanCard({ plan: entry.item.plan!, scope: entry.item.id, active: this.active, running: this.planRunning(entry.item.plan!, entry.item.planPinned),
+                      note: entry.item.planPinned ? tr('plan_before_last_message') : '',
+                      onExpansion: (open: boolean): void => this.setPlanReading(entry.item.id, open),
+                      hold: (change: () => void): void => this.holdWorkReading(change),
+                      read: (plan: ConversationPlan, valid: () => boolean): Promise<ConversationPlan | undefined> => this.model.readPlanDetails(plan, valid) })
+                  } else if (entry.item.continuation) {
+                    Column() { this.workBody(entry) }.width('100%').padding({left:Tokens.page,right:Tokens.page})
+                  } else if (entry.item.message?.role === 'recap') {
+                    ConversationRecap({ model:this.model, message:entry.item.message!, active:this.active,
+                      onSheetChange:(shown:boolean) => this.readingHeader?.overlay(this.headerOwner,'recap',shown), onLink:(address:string) => this.onLink(address) })
+                  } else if (entry.item.message) {
+                    if (entry.item.message!.engineSwitch) {
+                      EngineSwitchDivider({ engineSwitch: entry.item.message!.engineSwitch!, identity: entry.item.id })
+                    }
+                    this.message(entry)
+                  }
+                  else if (entry.item.card) AssistantCards({ model: this.model, feed: this.feed, active: this.active && this.model.connected, onOpenResource: (row: ResourceRow) => this.onOpenResource(row), item: entry.item.card, onOpenCard: (itemId: string, kind: string) => this.onOpenCard(itemId, kind), onOpenSession: (row: ResourceRow) => this.onOpenResource(row),
+                    onOpenTodo: (row: ResourceRow) => this.onOpenResource(row), onOpenInbox: (row: ResourceRow) => this.onOpenResource(row), onLink: (address: string) => this.onLink(address) })
+                  else if (entry.item.decision) this.questionCard(entry)
+                }.width('100%')
+              }.padding({ left: entry.item.message && !entry.item.message.nextStep ? 0 : Tokens.page, right: entry.item.message && !entry.item.message.nextStep ? 0 : Tokens.page }).margin({bottom:entry.item.processReply || entry.item.joinsNext ? 0 : Tokens.fine}).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            })
+            .template('message', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  this.message(entry)
+                }.width('100%')
+              }.padding({ left: 0, right: 0 }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 8 })
+            .template('message_engine_switch', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  if (entry.item.message?.engineSwitch) {
+                    EngineSwitchDivider({ engineSwitch: entry.item.message!.engineSwitch!, identity: entry.item.id })
+                  }
+                  this.message(entry)
+                }.width('100%')
+              }.padding({ left: 0, right: 0 }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 2 })
+            .template('continuation', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  Column() { this.workBody(entry) }.width('100%').padding({ left: Tokens.page, right: Tokens.page })
+                }.width('100%')
+              }.padding({ left: 0, right: 0 }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 4 })
+            .template('process_reply', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  if (entry.item.processReply) this.processHeader(entry.item.processReply!)
+                }.width('100%')
+              }.padding({ left: Tokens.page, right: Tokens.page }).margin({ bottom: 0 }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 4 })
+            .template('plan', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  if (entry.item.plan) {
+                    ConversationPlanCard({ plan: entry.item.plan!, scope: entry.item.id, active: this.active, running: this.planRunning(entry.item.plan!, entry.item.planPinned),
+                      note: entry.item.planPinned ? tr('plan_before_last_message') : '',
+                      onExpansion: (open: boolean): void => this.setPlanReading(entry.item.id, open),
+                      hold: (change: () => void): void => this.holdWorkReading(change),
+                      read: (plan: ConversationPlan, valid: () => boolean): Promise<ConversationPlan | undefined> => this.model.readPlanDetails(plan, valid) })
+                  }
+                }.width('100%')
+              }.padding({ left: Tokens.page, right: Tokens.page }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 2 })
+            .template('next_step', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  if (entry.item.message?.nextStep) {
+                    NextStepCard({ proposal: entry.item.message!.nextStep!, selected: this.selectedNextStep(entry.item.message!), choicesEnabled: this.canSendNextStep(),
+                      choose: (label: string): void => { void this.useNextStep(entry.item.message!, label); },
+                      dismiss: (): void => this.dismissNextStep(entry.item.message!) })
+                  }
+                }.width('100%')
+              }.padding({ left: Tokens.page, right: Tokens.page }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 2 })
+            .template('recap', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  if (entry.item.message) {
+                    ConversationRecap({ model: this.model, message: entry.item.message!, active: this.active,
+                      onSheetChange: (shown: boolean) => this.readingHeader?.overlay(this.headerOwner, 'recap', shown), onLink: (address: string) => this.onLink(address) })
+                  }
+                }.width('100%')
+              }.padding({ left: 0, right: 0 }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 2 })
+            .template('card', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  if (entry.item.card) AssistantCards({ model: this.model, feed: this.feed, active: this.active && this.model.connected, onOpenResource: (row: ResourceRow) => this.onOpenResource(row), item: entry.item.card, onOpenCard: (itemId: string, kind: string) => this.onOpenCard(itemId, kind), onOpenSession: (row: ResourceRow) => this.onOpenResource(row),
+                    onOpenTodo: (row: ResourceRow) => this.onOpenResource(row), onOpenInbox: (row: ResourceRow) => this.onOpenResource(row), onLink: (address: string) => this.onLink(address) })
+                }.width('100%')
+              }.padding({ left: Tokens.page, right: Tokens.page }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 4 })
+            .template('decision', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  if (entry.item.decision) this.questionCard(entry)
+                }.width('100%')
+              }.padding({ left: Tokens.page, right: Tokens.page }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 2 })
+            .template('model_change', (entry: RepeatItem<ConversationLine>) => {
+              ListItem() {
+                Column() {
+                  if (entry.item.modelChange) {
+                    ModelChangeDivider({ rawFrom: entry.item.modelChange!.from, rawTo: entry.item.modelChange!.to, identity: entry.item.id })
+                  }
+                }.width('100%')
+              }.padding({ left: Tokens.page, right: Tokens.page }).margin({ bottom: entry.item.joinsNext ? 0 : Tokens.fine }).id('chat.line.' + entry.item.id)
+                .onSizeChange(() => this.followReading())
+            }, { cachedCount: 2 })
+            .templateId((line: ConversationLine): string => this.lineTemplateId(line))
+            .key((line: ConversationLine) => line.id)
+            .virtualScroll({
+              totalCount: this.lines.length,
+              reusable: true,
+              memoryOptimizationStrategy: RepeatMemOptStrategy.ENABLE_AUTO_CACHE_OPTIMIZATION
+            })
       if (!this.viewingHistory && this.tailDisclosure !== null && this.tailDisclosure.count > 0) ListItem() {
         RewoundTailRow({
           count: this.tailDisclosure?.count ?? 0,
@@ -4113,6 +4254,20 @@ export struct Conversation {
           .onDidScroll(() => this.sampleDragAnchor())
           .onReachEnd(() => this.reachedLatest())
           .onScrollStop(() => this.finishScroll())
+  }
+
+  private lineTemplateId(line: ConversationLine): string {
+    if (this.firstUnreadLineId && line.id === this.firstUnreadLineId) return 'unread_wrapped';
+    if (line.modelChange) return 'model_change';
+    if (line.processReply) return 'process_reply';
+    if (line.message?.nextStep) return 'next_step';
+    if (line.plan) return 'plan';
+    if (line.continuation) return 'continuation';
+    if (line.message?.role === 'recap') return 'recap';
+    if (line.message) return line.message.engineSwitch ? 'message_engine_switch' : 'message';
+    if (line.card) return 'card';
+    if (line.decision) return 'decision';
+    return 'other';
   }
 
   @Computed get edgeScrubMarks(): EdgeScrubMark[] {
@@ -5772,15 +5927,77 @@ export struct Conversation {
     .markAnchor({ x: 0, y: '100%' })
     .offset({ y: -Tokens.spaceM })
   }
+  private voiceActiveHere(): boolean {
+    const row = this.model.selected;
+    if (!row || (row.kind !== 'session' && row.kind !== 'conversation')) return false;
+    const machine = row.machine || (this.model.demo ? 'demo-mac' : '');
+    const session = row.session || row.id;
+    return this.device.isVoiceBoundTo(machine, session);
+  }
+
+  private voiceBarLabel(): string {
+    const row = this.model.selected;
+    if (!row) return tr('persona');
+    if (row.kind === 'conversation' || Wire.bool(row.data(), 'assistant')) {
+      return this.model.profile.name || tr('persona');
+    }
+    return Wire.text(row.data(), 'agent') || Wire.text(row.data(), 'launcher') || row.title || tr('persona');
+  }
+
+  private fieldHoldCallbacks(): ComposerFieldHoldCallbacks {
+    return {
+      owner: (): string => this.dictationOwner(),
+      draft: (): string => this.model.draft,
+      active: (): boolean => this.active && !this.draftEditorOpen && !this.sending && !this.model.draftLoading && this.composerAvailable(),
+      demo: (): boolean => this.model.demo,
+      language: (): string => this.model.language,
+      chooseLanguage: (): string => this.model.dictationLocaleForChat(),
+      hostContext: (): Object | undefined => this.getUIContext().getHostContext(),
+      onStateChange: (visible: boolean, phase: TalkCapsulePhase, zone: TalkReleaseZone, heard: string, transcribing: boolean, pulseStep: number): void => {
+        this.fieldHoldActive = visible;
+        this.talkOverlayVisible = visible;
+        this.talkOverlayPhase = phase;
+        this.talkOverlayZone = zone;
+        this.talkOverlayHeard = heard;
+        this.talkOverlayTranscribing = transcribing;
+        this.talkOverlayPulse = pulseStep;
+      },
+      onSendText: (text: string, owner: string): void => {
+        if (owner !== this.dictationOwner() || !this.sendCurrent() || !this.composerAvailable()) return;
+        this.model.updateDraft(text);
+        void this.sendDraft();
+      },
+      onEditText: (text: string, owner: string): void => {
+        if (owner !== this.dictationOwner() || !this.sendCurrent() || !this.composerAvailable()) return;
+        this.model.updateDraft(text);
+        this.requestFocusSafely('chat.input', 60);
+      },
+      onAbandonText: (text: string, owner: string): void => {
+        if (!this.mounted || owner !== this.dictationOwner() || !this.admission() || !this.composerAvailable()) return;
+        this.model.updateDraft(text);
+      },
+      onSwitchKeyboard: (): void => {
+        this.requestFocusSafely('chat.input', 60);
+      }
+    };
+  }
+
   @Builder composer() {
     // The shell measures the decorated editor. Its extra paint area never changes editing layout or hit targets.
-    Stack() { this.composerContent() }.width('100%')
-      .onAreaChange((_: Area, area: Area) => {
-        this.composerFrameWidth = Number(area.width);
-        this.composerFrameHeight = Number(area.height);
-      })
-      .overlay(this.replyGlow(), {align:Alignment.TopStart,offset:{x:-COMPOSER_GLOW_OUTSET,y:-COMPOSER_GLOW_OUTSET}})
-      .overlay(this.talkFloatingOverlay(), { align: Alignment.TopStart })
+    if (this.voiceActiveHere()) {
+      VoiceBar({
+        model: this.model,
+        label: this.voiceBarLabel()
+      }).width('100%')
+    } else {
+      Stack() { this.composerContent() }.width('100%')
+        .onAreaChange((_: Area, area: Area) => {
+          this.composerFrameWidth = Number(area.width);
+          this.composerFrameHeight = Number(area.height);
+        })
+        .overlay(this.replyGlow(), {align:Alignment.TopStart,offset:{x:-COMPOSER_GLOW_OUTSET,y:-COMPOSER_GLOW_OUTSET}})
+        .overlay(this.talkFloatingOverlay(), { align: Alignment.TopStart })
+    }
   }
   @Builder composerContent() {
     Column({ space: Tokens.gap }) {
@@ -5980,7 +6197,9 @@ export struct Conversation {
                 .letterSpacing(this.expandedComposer() ? String(this.draftTracking) + 'vp' : 0).wordBreak(WordBreak.BREAK_WORD)
                 .padding(this.expandedComposer() ? 0 : { left: Tokens.gap, right: Tokens.gap, top: Tokens.inset, bottom: Tokens.inset })
                 .height(this.expandedComposer() ? this.expandedFieldHeight() : this.composerActionSize())
-                .enabled(!this.sending && !this.model.draftLoading).onFocus(() => { this.focusInlineEditor(); this.talkMode = false; })
+                .enabled(!this.sending && !this.model.draftLoading && !this.fieldHoldActive)
+                .hitTestBehavior(this.fieldHoldActive ? HitTestMode.None : HitTestMode.Default)
+                .onFocus(() => { this.focusInlineEditor(); this.talkMode = false; })
                 .onBlur(() => { this.releaseInlineLayout(); this.fieldFocused=false;this.composingReturn=false;this.returnKeyMode='';this.modifierRevision++;this.allowLineBreak=false;this.inputRevision++; })
                 .enterKeyType(this.look.returnSends ? EnterKeyType.Send : EnterKeyType.NEW_LINE).enablePreviewText(true)
                 .onKeyPreIme((event:KeyEvent) => this.observeReturnModifiers(event))
@@ -6009,6 +6228,54 @@ export struct Conversation {
             {height:this.pageSheetHeight(),showClose:false,dragBar:false,backgroundColor:Colors.surface,keyboardAvoidMode:SheetKeyboardAvoidMode.RESIZE_ONLY,
               onAppear:() => { this.measurePageSheet(); this.focusDraftPage(); },onWillDismiss:(action:DismissSheetAction) => { this.finishPageInput(); action.dismiss(); },
               onDisappear:() => this.draftPageGone()})
+            .parallelGesture(
+              LongPressGesture({ repeat: false, duration: 320 })
+                .onAction(() => {
+                  if (!this.expandedComposer() && !this.talkMode && this.composerAvailable() && !this.model.draft.trim()) {
+                    this.clearFocusTimer();
+                    this.inlineField.stopEditing();
+                    this.fieldHoldCatcher.begin(this.fieldHoldTouchX, this.fieldHoldTouchY, this.fieldHoldCallbacks());
+                  }
+                })
+            )
+            .onTouch((event: TouchEvent) => {
+              const t = event.touches[0];
+              if (!t) return;
+              if (event.type === TouchType.Down) {
+                this.fieldHoldTouchX = t.windowX;
+                this.fieldHoldTouchY = t.windowY;
+              } else if (this.fieldHoldCatcher.isActive()) {
+                if (event.type === TouchType.Move) {
+                  this.fieldHoldCatcher.move(t.windowX, t.windowY, this.fieldHoldCallbacks());
+                } else if (event.type === TouchType.Up) {
+                  this.fieldHoldCatcher.end(this.fieldHoldCallbacks());
+                } else if (event.type === TouchType.Cancel) {
+                  this.fieldHoldCatcher.cancel(this.fieldHoldCallbacks());
+                }
+              }
+            })
+            }
+            if (!this.expandedComposer() && !this.talkMode && this.composerAvailable() && this.device.canStartVoiceInChat(this.model)) {
+              Button({ type: ButtonType.Circle }) {
+                SymbolGlyph($r('sys.symbol.phone_fill'))
+                  .fontSize('18vp')
+                  .fontColor([this.toolInk()])
+              }
+              .attributeModifier(ButtonStyles.quiet)
+              .width(this.composerActionSize())
+              .height(this.composerActionSize())
+              .padding(0)
+              .responseRegion(ButtonStyles.touchRegion(this.composerActionSize()))
+              .accessibilityText(tr('voice_start'))
+              .bindTips(tr('voice_start'))
+              .enabled(this.active && !this.draftEditorOpen && !this.sending)
+              .onClick(() => {
+                Haptics.impactMedium();
+                this.clearFocusTimer();
+                this.inlineField.stopEditing();
+                this.device.startVoiceInChat(this.model).catch(() => {});
+              })
+              .id('chat.voice.start')
             }
           }.width('100%').alignItems(VerticalAlign.Center)
         }.id(this.editorAnchorId)
