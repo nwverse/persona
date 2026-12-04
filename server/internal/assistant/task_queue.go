@@ -510,11 +510,10 @@ func (s *Service) failQueuedStart(ctx context.Context, p *TaskPlan, i int, pt Pl
 	reason := i18n.T(s.lang(ctx), "assistant-tasks.admission_queue_timeout", i18n.Args{
 		"limit": admissionQueueMaxWait.Round(time.Minute).String(), "reason": q.Reason})
 	if q.Key == reconnectStartQueue {
-		key := "assistant-tasks.start_reconnect_expired"
+		reason = i18n.T(s.lang(ctx), "assistant-tasks.start_reconnect_expired")
 		if q.Claimed && time.Now().Before(q.NextAt) {
-			key = "assistant-tasks.start_interrupted"
+			reason = i18n.T(s.lang(ctx), "assistant-tasks.start_interrupted")
 		}
-		reason = i18n.T(s.lang(ctx), key)
 	}
 	remedied := pt.Start != nil && pt.Start.State == remedying
 	observed := pt.run

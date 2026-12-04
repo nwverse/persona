@@ -2083,9 +2083,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 			defer func() {
 				if err := finish(result, &resultErr); err != nil {
-					if n.logf != nil {
-						n.logf("could not finalize Agent start receipt: %v", err)
-					}
+					n.logf("could not finalize Agent start receipt: %v", err)
 					result, resultErr = nil, unknownStartOutcome()
 				}
 			}()
