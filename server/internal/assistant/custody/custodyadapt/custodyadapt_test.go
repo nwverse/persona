@@ -115,3 +115,21 @@ func TestFactsAuthorize(t *testing.T) {
 		t.Error("sibling member read should defer to space default")
 	}
 }
+
+// A card climbs every agent between the asker and its conversation as a rung of its own, then the conversations;
+// the asker and a level named twice are left out (the design's section 3.3.2, intermediate agents).
+func TestRungsKeepIntermediateAgents(t *testing.T) {
+	levels := []custodyadapt.Record{agent("helper"), agent("researcher"), {Kind: "session", Session: "research"},
+		{Kind: "lead", Session: "lead"}, {Kind: "main", Session: "main"}, {Kind: "main", Session: "main"}}
+	got := custodyadapt.Rungs(levels, "box", "helper")
+	want := []custodyadapt.Rung{{Machine: "box", Session: "researcher"}, {Session: "research"}, {Session: "lead"}, {Session: "main"}}
+	if !slices.Equal(got, want) || !got[0].Agent() || got[1].Agent() {
+		t.Fatalf("Rungs = %+v, want %+v", got, want)
+	}
+	if c := custodyadapt.Conversation(levels); c != "research" {
+		t.Fatalf("Conversation = %q, want research", c)
+	}
+	if c := custodyadapt.Conversation(levels[:2]); c != "" {
+		t.Fatalf("Conversation of agents only = %q", c)
+	}
+}
