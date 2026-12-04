@@ -1,7 +1,7 @@
 import { LengthMetrics } from '@kit.ArkUI';
-import { ClientModel } from '../models/ClientModel';
+import type { ClientModel } from '../models/ClientModel';
 import { ChatMessage, ResourceRow, Wire } from '../models/Wire';
-import { SideSessionRow, SideSessionsState } from '../models/SideSessions';
+import type { SideSessionRow, SideSessionsState } from '../models/SideSessions';
 import type { SideUnreadSummary } from '../core/SideFold';
 import { SIDE_TEXT_MAX, validateSidePrompt } from '../core/SideChat';
 import { Colors } from '../design/Colors';
@@ -551,7 +551,7 @@ export struct SideSessionPage {
           .selectIcon(true)
           .selected(entry.sessionId === (this.sideRow.session || this.sideRow.id))
           .onClick(() => this.onSelectSide(entry.row))
-      }, (entry: SideSessionRow) => entry.key + ':' + entry.title)
+      }, (entry: SideSessionRow) => entry.key + ':' + entry.title + ':' + entry.state + ':' + (entry.sessionId === (this.sideRow.session || this.sideRow.id) ? '1' : '0'))
     }
   }
 
@@ -756,7 +756,7 @@ export struct SideSessionPage {
                 }
               }
               .width('100%')
-            }, (msg: ChatMessage) => msg.id + ':' + String(msg.text.length) + ':' + String(msg.running))
+            }, (msg: ChatMessage) => msg.id + ':' + msg.role + ':' + String(msg.running) + ':' + msg.text)
           }
           .width('100%')
           .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.page, bottom: Tokens.section })

@@ -1,5 +1,5 @@
 import { LengthMetrics } from '@kit.ArkUI';
-import { ClientModel } from '../models/ClientModel';
+import type { ClientModel } from '../models/ClientModel';
 import { ResourceRow } from '../models/Wire';
 import { AssistantModelSwitchController } from '../models/AssistantModelSwitch';
 import type { AssistantLauncherOption, AssistantModelOption } from '../core/AssistantModelSwitchLogic';
@@ -320,7 +320,7 @@ export struct AssistantModelSheet {
                     void this.controller.loadModelsForLauncher(this.model, this.conversationRow, opt.name);
                   })
                   .id('assistant.model.launcher.' + opt.name)
-                }, (opt: AssistantLauncherOption) => opt.name + ':' + opt.displayName)
+                }, (opt: AssistantLauncherOption) => opt.name + ':' + opt.displayName + ':' + (this.controller.inspectedLauncher === opt.name ? '1' : '0'))
               }
               .width('100%')
             }
@@ -386,7 +386,7 @@ export struct AssistantModelSheet {
                   .width('100%')
                   .onClick(() => this.handleModelPick(this.controller.inspectedLauncher, entry.isDefault ? '' : entry.id))
                   .id('assistant.model.item.' + entry.id)
-                }, (entry: AssistantModelOption) => this.controller.inspectedLauncher + ':' + entry.id + ':' + entry.resolved)
+                }, (entry: AssistantModelOption) => this.controller.inspectedLauncher + ':' + entry.id + ':' + entry.resolved + ':' + (this.controller.selectedModelIdFor(this.controller.inspectedLauncher) === (entry.isDefault ? '' : entry.id) ? '1' : '0') + ':' + (this.controller.unavailableModelMap[entry.id] ? 'u' : 'a'))
 
                 if (this.activeLauncherOption() && configuredFallback(this.activeLauncherOption()!, this.controller.visibleModels, this.controller.modelsLocked)) {
                   Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
