@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
@@ -351,8 +352,14 @@ func (s *Service) interruptRefusal(ctx context.Context, self string, am Device, 
 }
 
 func (s *Service) ownedInterruptTarget(ctx context.Context, machine, self string, am Device, c proto.Session) (proto.Session, error) {
-	current, known := s.session(ctx, am.ID, c.SessionID)
-	if !known || current.Assistant || current.HiddenByDirectory() || current.IsDeleted() || runSpace(current) != runSpace(c) ||
+	current, presence, err := s.sessionState(ctx, am.ID, c.SessionID)
+	if presence == sessionPresenceUnknown {
+		if err != nil {
+			return proto.Session{}, agentListUnavailableErr(am.Name, c.SessionID, err)
+		}
+		return proto.Session{}, agentStateUnknownErr(am.Name, c.SessionID)
+	}
+	if presence != sessionPresencePresent || current.Assistant || current.HiddenByDirectory() || current.IsDeleted() || runSpace(current) != runSpace(c) ||
 		!s.ownedAgentFollowUp(ctx, machine, self, am, current) {
 		return proto.Session{}, errors.New("the Agent's supervision or privacy space changed; nothing was sent")
 	}
@@ -360,11 +367,12 @@ func (s *Service) ownedInterruptTarget(ctx context.Context, machine, self string
 }
 
 // interruptLanded waits up to interruptSettleWait for the agent's session to stop reading as working, after it was asked
-// to stop: true once it does (or the session is gone), false when it still works at the end.
+// to stop: true once it does (or is confirmed missing on a listed node), false when it still works or its state is unknown.
 func (s *Service) interruptLanded(ctx context.Context, machine, id string) bool {
 	deadline := time.Now().Add(interruptSettleWait)
 	for {
-		if c, ok := s.session(ctx, machine, id); !ok || c.Status != proto.StatusWorking {
+		c, presence, _ := s.sessionState(ctx, machine, id)
+		if presence == sessionPresenceMissing || (presence == sessionPresencePresent && c.Status != proto.StatusWorking) {
 			return true
 		}
 		if time.Now().After(deadline) {
@@ -1205,13 +1213,13 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		if at, ok := reportedWaitDeadline(waiting, now, s.location(ctx)); ok && reportedTimedAction(waiting, now, s.location(ctx)) && !closeoutOwnPRWork.MatchString(waiting) && (a.Kind == upReportBlocked || reportedWaitIntent(waiting)) {
 			a.Wait = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitDate,
 				Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetTime, Ref: at.Format(time.RFC3339)},
-				Reason: clipBytes(oneLine(waiting), 600), Until: at}
+				Reason: knowledge.ClipBytes(oneLine(waiting), 600), Until: at}
 		} else if deployment := reportedDeploymentWait(waiting); deployment != nil {
 			candidate := &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal,
-				Target: assistantwire.TaskWaitTarget{Ref: deployment.Commit}, Reason: clipBytes(oneLine(waiting), 600)}
+				Target: assistantwire.TaskWaitTarget{Ref: deployment.Commit}, Reason: knowledge.ClipBytes(oneLine(waiting), 600)}
 			if runtimeDeploymentWait(candidate) == nil {
 				deploymentNote := " [wait until local_hub nwverse/persona contains commit " + deployment.Commit + "]"
-				candidate.Reason = clipBytes(oneLine(waiting), 600-len(deploymentNote)) + deploymentNote
+				candidate.Reason = knowledge.ClipBytes(oneLine(waiting), 600-len(deploymentNote)) + deploymentNote
 				if runtimeDeploymentWait(candidate) == nil {
 					// A byte cut can leave a partial repository token in the prose.
 					candidate.Reason = deploymentNote
@@ -1221,7 +1229,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		} else if source := closeoutPRSource(waiting + "\n" + strings.Join(a.Evidence, "\n")); source != "" && upstreamCloseout(waiting) && !closeoutOwnPRWork.MatchString(waiting) &&
 			!containsAny(strings.ToLower(waiting), []string{"owner decision", "user decision", "owner approval", "user approval", "用户决定", "用户批准", "用户拍板"}) { // i18n-ignore: literal Agent owner-action inputs.
 			a.Wait = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal,
-				Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetPR, Ref: source}, Reason: clipBytes(oneLine(waiting), 600)}
+				Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetPR, Ref: source}, Reason: knowledge.ClipBytes(oneLine(waiting), 600)}
 		}
 	}
 	phase, err := readTaskRuntimeReport(a.Phase, a.Wait)

@@ -2554,9 +2554,11 @@ func awaitList(done <-chan struct{}) {
 // notifyList is notifySessions with the list built.
 func (n *Node) notifyList(list []proto.Session) {
 	if !n.canPublishSessionList() {
+		n.noteSessionGateDrop("notify")
 		return
 	}
 	list = n.visibleSessions(list)
+	n.rememberSessionProbeList(list)
 	n.mu.Lock()
 	n.lastList = listKey(list)
 	n.revsChanged(list)

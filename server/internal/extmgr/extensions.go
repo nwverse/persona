@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -214,6 +215,8 @@ type extensions struct {
 	dir      string      // the hub's data directory
 	root     string      // where the extensions are kept: <dir>/extensions (extensionsRoot)
 	reg      *extension.Registry
+	// loadFailed records that reg.Load failed at startup so installed extension settings cannot be trusted.
+	loadFailed atomic.Bool
 	// logf is the hub's log, each line about an extension kept with its log too; journal only the hub's (the host's
 	// lines reach the extension's log through its Observe).
 	logf, journal func(string, ...any)
@@ -623,6 +626,7 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 		reg.HoldModule(string(m.ID), !h.modules().On(string(m.ID)))
 	}
 	loadErr := reg.Load(ctx)
+	ps.loadFailed.Store(loadErr != nil)
 	if loadErr != nil {
 		h.logf("plugins: %v", loadErr)
 		// Without every extension read, the computers' Agents would lose the skills of those that were not: none are
@@ -1367,7 +1371,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			params.Hub.URL, params.Hub.Token, params.Hub.Scopes = url, tok, scopes
 		}
 		for _, c := range conns {
-			if ps.h == nil || ps.h.connectors.Enabled(c.ID) {
+			if ps.h == nil || ps.h.connectorOnForProgram(c.ID) {
 				params.Active["connectors"] = append(params.Active["connectors"], c.ID)
 			}
 		}
@@ -1706,6 +1710,17 @@ func (h *Manager) addExtensionConnector(ctx context.Context, c *proc.Conn, off b
 	if readErr != nil {
 		h.logf("connectors: settings: %v", readErr)
 	}
+	// Until its saved switches apply, the connector is registered off; the program starting for it must not be told
+	// so (see connectorChange.registering).
+	ch.registering.Lock()
+	registered := false
+	endRegistration := func() {
+		if !registered {
+			registered = true
+			ch.registering.Unlock()
+		}
+	}
+	defer endRegistration()
 	h.yieldOwnConnector(c.ID())
 	if h.connectors.Get(c.ID()) == nil {
 		h.connectors.StartOff(c.ID()) // apply the saved preferences before it can run
@@ -1715,6 +1730,7 @@ func (h *Manager) addExtensionConnector(ctx context.Context, c *proc.Conn, off b
 		return err
 	}
 	h.restoreConnectorPreferences(c, cs, readErr, ch)
+	endRegistration()
 	if c.ID() == "github" {
 		h.clearGitHubExtToken()
 		if readErr == nil {

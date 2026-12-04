@@ -105,7 +105,10 @@ environment variable with the reference its value comes from (`{"GITHUB_TOKEN": 
   with a ticket: the hub's and other managers' calls of either are refused (`handoff_refused`). A computer this manager does
   not connect, or a node without `secret_env`, is refused before the card. Only a resident node (Persona Link, `personad node
   --attach`) announces `secret_env`: one that serves a single connection (`--stdio`) would forget what it hides when that
-  connection ends while its Agents still run.
+  connection ends while its Agents still run. The refusal says which case applies and what fixes it (`secretNodeMissing`):
+  the computer is offline; it has no resident node (install Persona Link there, or on a Mac the hub reaches over ssh run
+  `scripts/deploy/node-launchd.sh install`, then reconnect it); or its resident node is older (update it). Browser and app
+  fills answer the same way, and `machines_list` gives each computer `secret_fill`: `true`, or `false` with that reason.
 - **A one-time ticket**: the node keeps the values in memory for at most 2 minutes under a random ticket; the start carries
   only the ticket (`session.start`'s `secret_ticket`, [protocol.md](../protocol/protocol.md) "hub ↔ node"). The first start
   that names it takes it (another is refused with `secret_env_gone`), only that start's fetch gets the values, and the first

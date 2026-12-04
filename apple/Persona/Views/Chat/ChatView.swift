@@ -5590,14 +5590,16 @@ struct ChatView: View {
             let chatStore = model.chat(key)
             let items = chatStore.itemsWithBranchGroups
             guard let item = items.first(where: { $0.id == itemID }) else { return nil }
-            let localSending = chatStore.pending.contains { $0.state == .sending || $0.state == .waiting }
-                || model.rewinding.contains(key)
+            // Sending now (or rewinding) is Working; a message waiting in this phone's outbox is Queued (#22457, the web's rule).
+            let localSending = chatStore.pending.contains { $0.state == .sending } || model.rewinding.contains(key)
+            let localQueued = chatStore.pending.contains { $0.state == .waiting }
             return RewindEditEligibility.evaluate(
                 session: model.session(key),
                 item: item,
                 items: items,
                 viewerRole: "full",
-                localSending: localSending
+                localSending: localSending,
+                localQueued: localQueued
             )
         }
         menu.editEligibility = eligibilityForItem

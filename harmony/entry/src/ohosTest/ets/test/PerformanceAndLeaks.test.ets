@@ -63,6 +63,33 @@ function logBench(label: string, detail: string): void {
   console.info('[PerformanceAndLeaks] ' + label + ': ' + detail);
 }
 
+function canonicalJson(value: Object | null | undefined): string {
+  if (value === null) return 'null';
+  if (value === undefined) return 'undefined';
+  const kind = typeof value;
+  if (kind === 'string' || kind === 'number' || kind === 'boolean') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    const arr = value as Object[];
+    const parts: string[] = [];
+    for (let i = 0; i < arr.length; i++) {
+      parts.push(canonicalJson(arr[i]));
+    }
+    return '[' + parts.join(',') + ']';
+  }
+  const rec = value as Record<string, Object | null | undefined>;
+  const keys = Object.keys(rec).sort();
+  const pairs: string[] = [];
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (rec[k] !== undefined) {
+      pairs.push(JSON.stringify(k) + ':' + canonicalJson(rec[k]));
+    }
+  }
+  return '{' + pairs.join(',') + '}';
+}
+
 function syntheticAgentInput(count: number, quick: string): AgentListInput {
   const rows: AgentListRow[] = [];
   const machines: Record<string, Object>[] = [
@@ -86,7 +113,7 @@ function syntheticAgentInput(count: number, quick: string): AgentListInput {
       'updated_at': '2026-06-01T' + hour + ':' + minute + ':00Z'
     };
     rows.push({
-      id: id,
+      id: machineId + '/' + id,
       raw: raw,
       source: ResourceRow.from(raw, 'session')
     });
@@ -261,20 +288,20 @@ export default function performanceAndLeaksTests(): void {
       // Re-enable native hooks after parity capture
       registerNativeCoreProjections();
 
-      expect(JSON.stringify(nativeChunks)).assertEqual(JSON.stringify(tsChunks));
-      expect(JSON.stringify(nativeRepair)).assertEqual(JSON.stringify(tsRepair));
+      expect(canonicalJson(nativeChunks)).assertEqual(canonicalJson(tsChunks));
+      expect(canonicalJson(nativeRepair)).assertEqual(canonicalJson(tsRepair));
       expect(nativePlain).assertEqual(tsPlain);
-      expect(JSON.stringify(nativeDisplay)).assertEqual(JSON.stringify(tsDisplay));
+      expect(canonicalJson(nativeDisplay)).assertEqual(canonicalJson(tsDisplay));
       expect(nativeTitle).assertEqual('Compact');
-      expect(JSON.stringify(nativeAnswer)).assertEqual(JSON.stringify(tsAnswer));
-      expect(JSON.stringify(nativeRecentOpen)).assertEqual(JSON.stringify(tsRecentOpen));
-      expect(JSON.stringify(nativeRecentShown)).assertEqual(JSON.stringify(tsRecentShown));
-      expect(JSON.stringify(nativeSetupAfter)).assertEqual(JSON.stringify(tsSetupAfter));
-      expect(JSON.stringify(nativeSetupCards)).assertEqual(JSON.stringify(tsSetupCards));
+      expect(canonicalJson(nativeAnswer)).assertEqual(canonicalJson(tsAnswer));
+      expect(canonicalJson(nativeRecentOpen)).assertEqual(canonicalJson(tsRecentOpen));
+      expect(canonicalJson(nativeRecentShown)).assertEqual(canonicalJson(tsRecentShown));
+      expect(canonicalJson(nativeSetupAfter)).assertEqual(canonicalJson(tsSetupAfter));
+      expect(canonicalJson(nativeSetupCards)).assertEqual(canonicalJson(tsSetupCards));
       expect(nativeSetupModel).assertEqual(tsSetupModel);
-      expect(JSON.stringify(nativeTurns)).assertEqual(JSON.stringify(tsTurns));
-      expect(JSON.stringify(nativeViewed)).assertEqual(JSON.stringify(tsViewed));
-      expect(JSON.stringify(nativeTaskIndex)).assertEqual(JSON.stringify(tsTaskIndex));
+      expect(canonicalJson(nativeTurns)).assertEqual(canonicalJson(tsTurns));
+      expect(canonicalJson(nativeViewed)).assertEqual(canonicalJson(tsViewed));
+      expect(canonicalJson(nativeTaskIndex)).assertEqual(canonicalJson(tsTaskIndex));
       expect(nativeProjectionElapsedMs < PROJECTION_HANG_GUARD_MS).assertTrue();
 
       // 500-item synthetic workload benchmark for coreProjectSort & CoreAgentListAdapter caching
