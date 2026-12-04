@@ -35,7 +35,7 @@ vi.mock("../../ui/atoms", async (original) => ({
 
 import { setExtensionConfig } from "../../lib/extensions";
 import { Extensions } from "./Extensions";
-import { IntegrationDetail } from "./IntegrationDetail";
+import { IntegrationDetail } from "../../test/legacy-integration-detail";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

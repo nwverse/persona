@@ -5645,6 +5645,12 @@ one tap with immediate pending feedback and rollback on failure; delete confirms
 and danger Delete buttons (section 4.4). All copy ships in `en`, `zh-Hans`, and `ja` inside the lazy `assistant-watches`
 namespace so `FIRST_SCREEN_BUDGET` adds zero bytes.
 
+On iOS (`docs/apple/ios.md`, "Watching for you") the same words sit on a page of their own, opened from Assistant
+Profile › On Its Own and from a row on Scheduled Tasks; each row reuses the Scheduled Tasks row (its icon well or
+BeautifulUI task capsule, `Chip`, and a switch for pause and resume, as a task's on/off switch), deletion confirms in a
+confirmation dialog with destructive Delete and Cancel, and the empty, full-access and older-hub states use
+`EmptyStateView`. No new token or component; one icon alias, `Theme.Icon.watching`, names the existing eye.
+
 ## Labeled task deliverables (#22595)
 
 Audience: owners inspecting a task result or answering a pending decision. Primary deliverables use the existing

@@ -229,7 +229,7 @@ jobs:
       - name: Wait for VALID and attach Internal/Friends with Beta App Review
         run: python3 scripts/release/asc_testflight.py wait "${{ inputs.wait_minutes }}" "$PERSONA_TESTFLIGHT_BUILD"
 
-      - name: Read back TestFlight processing and tester state without resubmitting
+      - name: Read back TestFlight availability; record the asynchronous Beta Review state
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -238,13 +238,37 @@ jobs:
           import asc_testflight as tf
           build = tf.build_by_version(os.environ['PERSONA_TESTFLIGHT_BUILD'])
           assert build and build['attributes']['processingState'] == 'VALID', build
-          assert tf.external_state(build) == 'IN_BETA_TESTING', tf.external_state(build)
-          for name, internal in (('Internal', True), ('Friends', False)):
-              group = tf.find_group(name, internal)
-              assert group, name
-              linked = {item['id'] for item in tf.get_all('/v1/betaGroups/' + group['id'] + '/builds')}
-              assert build['id'] in linked or group['attributes'].get('hasAccessToAllBuilds') is True
-          print('TestFlight VALID; Internal/Friends; external IN_BETA_TESTING')
+          # Internal testing becomes available as soon as processing is VALID and the wait step attached the
+          # build (the Internal group has auto-approval). This is the synchronous release contract.
+          internal = tf.find_group('Internal', True)
+          assert internal, 'Internal beta group not found'
+          internal_builds = {item['id'] for item in tf.get_all('/v1/betaGroups/' + internal['id'] + '/builds')}
+          internal_available = (
+              build['id'] in internal_builds
+              or internal['attributes'].get('hasAccessToAllBuilds') is True
+          )
+          assert internal_available, 'VALID build is not visible to the Internal group'
+          # The Friends/external gate is asynchronous: `wait` only links the external group and submits Beta
+          # App Review best-effort (share_external never fails the release on a submission-limit/API error), and
+          # Apple approval can take minutes to days. externalBuildState == IN_BETA_TESTING is therefore evidence,
+          # not a job-success gate (issue #22622). A missing submission is completed later via
+          # `asc_testflight.py external` / `catch-up`.
+          detail = tf.request('GET', f"/v1/builds/{build['id']}/buildBetaDetail")['data']['attributes']
+          external_state = detail.get('externalBuildState')
+          friends = tf.find_group('Friends', False)
+          friends_linked = False
+          if friends:
+              friends_builds = {item['id'] for item in tf.get_all('/v1/betaGroups/' + friends['id'] + '/builds')}
+              friends_linked = (
+                  build['id'] in friends_builds
+                  or friends['attributes'].get('hasAccessToAllBuilds') is True
+              )
+          print(f"TestFlight VALID; Internal available={internal_available}; "
+                f"Friends linked={friends_linked}; external_state={external_state}")
+          if external_state not in tf.SUBMITTED and not friends_linked:
+              print('WARNING: the Friends group link or Beta App Review submission is not visible yet; '
+                    'the iOS build is published for Internal testers. Complete the external rollout with '
+                    '`python3 scripts/release/asc_testflight.py external <build>` or `catch-up`.', file=sys.stderr)
           PY
 
       - name: Record the store verification evidence
@@ -256,6 +280,7 @@ jobs:
           sys.path.insert(0, 'scripts/release')
           import asc_testflight as tf
           build = tf.build_by_version(os.environ['PERSONA_TESTFLIGHT_BUILD'])
+          detail = tf.request('GET', f"/v1/builds/{build['id']}/buildBetaDetail")['data']['attributes']
           evidence = {
               'platform': 'ios',
               'build': os.environ['PERSONA_TESTFLIGHT_BUILD'],
@@ -263,7 +288,8 @@ jobs:
               'source_ref': '${{ inputs.source_ref }}',
               'source_sha': os.environ.get('GITHUB_SHA'),
               'processing_state': build['attributes']['processingState'],
-              'external_state': tf.external_state(build),
+              'internal_state': detail.get('internalBuildState'),
+              'external_state': detail.get('externalBuildState'),
               'groups': ['Internal', 'Friends'],
           }
           with open('release-evidence/ios-testflight.json', 'w') as f:

@@ -1,6 +1,6 @@
 {
   "name": "task_review",
-  "description": "See persona-work references/task-review.md. accepted: delivery/done_when checks; user_check: Pass. Confirm findings. Defer via needs_user/deferred_scope+follow_up_todo_id. needs_user/parked: decision/wait evidence. Non-main accepts/cancels.",
+  "description": "Review per persona-work references/task-review.md. accepted: delivery + done_when checks; user_check: Pass. Confirm findings. Uncovered scope: needs_user/deferred_scope+follow_up_todo_id. needs_user/parked: decision/wait evidence. Queryable status: read-only evidence.watch; otherwise short timer. Non-main accepts/cancels.",
   "input_schema": {
     "type": "object",
     "required": [
@@ -43,8 +43,7 @@
         ]
       },
       "owner_cancel_decision_id": {
-        "type": "string",
-        "description": "cancel decision id"
+        "type": "string"
       },
       "findings_review": {
         "type": "object",
@@ -69,23 +68,20 @@
                   "type": "string"
                 },
                 "follow_up_todo_id": {
-                  "type": "string",
-                  "description": "follow-up id"
+                  "type": "string"
                 },
                 "follow_up_todo_ids": {
                   "type": "array",
                   "items": {
                     "type": "string"
-                  },
-                  "description": "follow-up ids"
+                  }
                 },
                 "needs_user_todo_id": {
                   "type": "string",
                   "description": "needs_user child"
                 },
                 "wait_target": {
-                  "type": "string",
-                  "description": "park target"
+                  "type": "string"
                 },
                 "done_evidence": {
                   "type": "string",
@@ -120,8 +116,7 @@
           ],
           "properties": {
             "criterion": {
-              "type": "string",
-              "description": "done_when entry"
+              "type": "string"
             },
             "met": {
               "type": "boolean"
@@ -172,8 +167,7 @@
               }
             }
           }
-        },
-        "description": "per-criterion evidence"
+        }
       },
       "note": {
         "type": "string",
@@ -189,8 +183,7 @@
       },
       "headline": {
         "type": "string",
-        "maxLength": 120,
-        "description": "core question"
+        "maxLength": 120
       },
       "reason": {
         "type": "string",
@@ -198,8 +191,7 @@
       },
       "evidence_detail": {
         "type": "string",
-        "maxLength": 2000,
-        "description": "collapsed detail"
+        "maxLength": 2000
       },
       "visual_evidence": {
         "type": "object",
@@ -242,12 +234,10 @@
         "description": "duration/RFC3339"
       },
       "link": {
-        "type": "string",
-        "description": "direct URL"
+        "type": "string"
       },
       "recommend": {
-        "type": "string",
-        "description": "recommended option"
+        "type": "string"
       },
       "why_owner": {
         "type": "string",
@@ -316,8 +306,7 @@
       },
       "cost_of_waiting": {
         "type": "string",
-        "maxLength": 80,
-        "description": "cost of waiting"
+        "maxLength": 80
       },
       "question_quote": {
         "type": "string",
@@ -463,7 +452,7 @@
                 "maxLength": 2048
               }
             },
-            "description": "command watch"
+            "description": "Prefer read-only status checks: {machine: computer, command: gh run view 42 --json status, trigger: changed}"
           },
           "deploy_contains": {
             "type": "object",
@@ -591,7 +580,7 @@
             "description": "exact lark-cli ids"
           }
         },
-        "description": "parked (req)"
+        "description": "parked: prefer kind=watch for queryable config, releases, CI, PRs or approvals"
       }
     }
   }

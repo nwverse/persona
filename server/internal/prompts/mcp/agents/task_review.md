@@ -1,4 +1,4 @@
-See persona-work references/task-review.md. accepted: delivery/done_when checks; user_check: Pass. Confirm findings. Defer via needs_user/deferred_scope+follow_up_todo_id. needs_user/parked: decision/wait evidence. Non-main accepts/cancels.{{template "shared/mcp_language" .}}
+Review per persona-work references/task-review.md. accepted: delivery + done_when checks; user_check: Pass. Confirm findings. Uncovered scope: needs_user/deferred_scope+follow_up_todo_id. needs_user/parked: decision/wait evidence. Queryable status: read-only evidence.watch; otherwise short timer. Non-main accepts/cancels.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -33,8 +33,7 @@ See persona-work references/task-review.md. accepted: delivery/done_when checks;
       "enum": ["accepted", "rework", "needs_user", "parked", "cancelled", "findings"]
     },
     "owner_cancel_decision_id": {
-      "type":"string",
-      "description":"cancel decision id"
+      "type":"string"
     },
     "findings_review": {
       "type": "object",
@@ -49,10 +48,10 @@ See persona-work references/task-review.md. accepted: delivery/done_when checks;
             "required":["id"],
             "properties": {
               "id":{"type":"string"},
-              "follow_up_todo_id":{"type":"string","description":"follow-up id"},
-              "follow_up_todo_ids":{"type":"array","items":{"type":"string"},"description":"follow-up ids"},
+              "follow_up_todo_id":{"type":"string"},
+              "follow_up_todo_ids":{"type":"array","items":{"type":"string"}},
               "needs_user_todo_id":{"type":"string","description":"needs_user child"},
-              "wait_target":{"type":"string","description":"park target"},
+              "wait_target":{"type":"string"},
               "done_evidence":{"type":"string","description":"proof"},
               "owner_drop_decision_id":{"type":"string","description":"drop decision id"}
             }
@@ -71,13 +70,12 @@ See persona-work references/task-review.md. accepted: delivery/done_when checks;
         "type": "object",
         "required": ["criterion", "met"],
         "properties": {
-          "criterion": {"type": "string", "description": "done_when entry"},
+          "criterion": {"type": "string"},
           "met": {"type": "boolean"},
           "evidence": {"type": "string", "description": "proof or gap"},
           "artifacts": {"type":"array","maxItems":8,"description":"checked artifacts","items":{"type":"object","required":["kind"],"properties":{"kind":{"type":"string","enum":["pr","file","image","url","deploy"]},"url":{"type":"string"},"machine_id":{"type":"string"},"path":{"type":"string"},"label":{"type":"string"},"head_oid":{"type":"string"},"build":{"type":"string"}}}}
         }
-      },
-      "description": "per-criterion evidence"
+      }
     },
     "note": {
       "type": "string",
@@ -90,8 +88,7 @@ See persona-work references/task-review.md. accepted: delivery/done_when checks;
     },
     "headline": {
       "type": "string",
-      "maxLength": 120,
-      "description": "core question"
+      "maxLength": 120
     },
     "reason": {
       "type": "string",
@@ -99,8 +96,7 @@ See persona-work references/task-review.md. accepted: delivery/done_when checks;
     },
     "evidence_detail": {
       "type": "string",
-      "maxLength": 2000,
-      "description": "collapsed detail"
+      "maxLength": 2000
     },
     "visual_evidence": {
       "type": "object",
@@ -121,12 +117,10 @@ See persona-work references/task-review.md. accepted: delivery/done_when checks;
       "description": "duration/RFC3339"
     },
     "link": {
-      "type": "string",
-      "description": "direct URL"
+      "type": "string"
     },
     "recommend": {
-      "type": "string",
-      "description": "recommended option"
+      "type": "string"
     },
     "why_owner": {
       "type": "string",
@@ -160,8 +154,7 @@ See persona-work references/task-review.md. accepted: delivery/done_when checks;
     },
     "cost_of_waiting": {
       "type": "string",
-      "maxLength": 80,
-      "description": "cost of waiting"
+      "maxLength": 80
     },
     "question_quote": {
       "type": "string",
@@ -233,7 +226,7 @@ See persona-work references/task-review.md. accepted: delivery/done_when checks;
             "exit_code": {"type": "integer", "enum": [0, 1]},
             "match": {"type": "string", "maxLength": 2048}
           },
-          "description": "command watch"
+          "description": "Prefer read-only status checks: {machine: computer, command: gh run view 42 --json status, trigger: changed}"
         },
         "deploy_contains": {
           "type": "object",
@@ -275,7 +268,7 @@ See persona-work references/task-review.md. accepted: delivery/done_when checks;
           "description": "exact lark-cli ids"
         }
       },
-      "description": "parked (req)"
+      "description": "parked: prefer kind=watch for queryable config, releases, CI, PRs or approvals"
     }
   }
 }
