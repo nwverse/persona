@@ -879,7 +879,8 @@ The AI twin becomes a **handling chat**. With `inbox.agent.enabled` on, every Ne
 bound to that item (`handling` on the item; chat source `inbox`, `origin_ref` = item ID). It runs in the manager background. Code: `assistant/inbox_agent.go` (promotion, chat creation, reconciliation),
 `inbox_handle.go` (chat notifications), `inbox_suggest.go` (suggestion tool), `inbox_suggestion_api.go` (confirmation API). Actions visible to others **produce suggestions only**; code executes them verbatim after your confirmation. With the switch off, the manager stops automatic promotion, new handling chats, and chat notifications; chain recording continues.
 
-- **Turning the twin off releases unfinished work**: the next handling pass (including collection after a restart) returns open `looking` / `agent` items, queued or running, to Needs you with `handling.state = failed` and the localized reason "The AI twin is off". Queued messages and start retries are discarded, so later messages can be triaged normally. The release is saved and announced through the normal item-change path; a failed save is retried on the next pass.
+- **Change the switch in Web Settings › Assistant profile › Inbox handling.** Each assistant keeps its own `inbox.agent.enabled` override in its settings database. With no override, it uses the value from `manager.json`. The full-access `GET /api/v1/settings/inbox-twin` reports `enabled`, `source` (`config` or `database`), `writable` and `restart_required: false`. `PUT` on the same path accepts `{"enabled": true}` or `{"enabled": false}` and returns the saved state. The Hub relays these requests to the extension manager. Without a settings database, the file value is read-only. The `persona_settings` tool uses the same key and asks for approval before saving.
+- **Turning the twin off releases unfinished work**: the extension manager notifies the assistant as soon as the setting is saved, so it refreshes its settings and returns open `looking` / `agent` items, queued or running, to Needs you with `handling.state = failed` and the localized reason "The AI twin is off". Queued messages and start retries are discarded, so later messages can be triaged normally. The release is saved and announced through the normal item-change path. The handling pass also releases unfinished work, including after a restart or failed release write.
 - **Re-enabling resumes only work interrupted by the off transition**: that release persists an internal `agent.interrupted_by_disable` marker, which is not exposed on listed items. The next enabled handling pass lets the marked item through the existing escalation, delivery and start paths once, then clears the marker; repeated passes and a manager reload do not duplicate the turn. Nothing runs while the switch remains off. A genuine processing failure clears or leaves the marker false and stays failed rather than being retried automatically.
 - Existing completed suggestions remain available. Rejecting, adding instructions, or confirming a handback while the twin is off returns the item to Needs you immediately with the same reason, without waking or starting its handling chat. Confirmed replies already `waiting` on the other side retain that state. Explicitly handed-off conversations keep their separate workflow. Turning off the twin does not terminate processes already running on a computer.
 
@@ -1203,6 +1204,29 @@ cases in `spec/fixtures/inbox/bar.json`, `bar_landing.json` and `bar_search.json
 - **Not chosen**: a dropdown (hides the state and its counts), filter chips (they already mean source and kind), only capping rows
   with Show N more (FYI stays a long scroll away), sideways swipes between sections (a row's swipe marks it done, and the iPhone
   shell pages sideways). The research and comparison are in #9053.
+
+## History tab (2026-12-05, #22964)
+
+The Notifications page (web `/notifications`, the iPhone sidebar's Notifications row) is a tab of the Inbox now: **Inbox | History**
+(zh-Hans 收件箱 | 记录, ja 受信トレイ | 履歴), a segmented switch where the Inbox's title was (web: the header, as the Scope menu's
+neighbour; iPhone: the title spot). History is what Persona told you, newest first: `notify_user` alerts, scheduled-task results
+(`GET /api/v1/assistant/notifications`, the hub's own handled / unhandled state, #22089), pushes push grading held back today (iPhone),
+and, on the web, the cards and to-do decisions you already answered. It serves everyone using the Inbox; the sidebar keeps only places
+where something needs you.
+
+- **One home per request**: a card or a decision still waiting for you is not in History. It is in Needs you (the action bar's tray,
+  and the Inbox's Needs you as a waiting Agent), so nothing is shown twice on one page.
+- **No counts**: History has no badge, the sidebar has no Notifications row, and its filters carry no numbers. The Inbox badge keeps
+  counting unread Needs-you items only. A count of what needs you is the hub's to give (`docs/protocol/counts.md`); the iPhone's
+  former Notifications badge and the main conversation's "Notifications N" capsule counted the list on the device, often 99+.
+- **Filters**: Unhandled · Handled · All, All first (the web adds the kind chips). A held push cannot be marked handled, so it is in All
+  only. Marking a record handled or reopening it stays.
+- **Ways in**: the switch; web `/inbox?view=history` (`&focus=<id>` lands on a record), `/notifications` and `/notifications/<id>`, the
+  Overview's and Scheduled Tasks' "Notification history" links, and ⌘K "Notifications" / 「通知」 (**Inbox › History**); iPhone a link
+  to any of those addresses (`HubPage.inboxHistory`, not yet in `spec/fixtures/deep-links`: Android follows in its own issue). A push
+  still opens its conversation, as before. Entering the Inbox again shows its list.
+- **Not chosen**: History as a seventh choice of the section bar (it filters the Inbox's items and already runs past a phone's width;
+  History is another list with its own filters), or a page of its own in the sidebar (a place where nothing needs you).
 
 ## Grouping and selection (2026-11-10, #2059)
 

@@ -306,6 +306,8 @@ type Node struct {
 	codexHooks     map[string]codexHookState // session -> last observation, under mu
 	codexHookPanes map[string]string         // pane -> observed Codex session, under mu
 
+	foregroundStall foregroundStallWatch
+
 	// Injectable daemon lifecycle command; nil uses the installed Codex CLI.
 	codexDaemonRestart func(context.Context, string) error
 
@@ -1150,7 +1152,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		WorkspaceID             string             `json:"workspace_id"`
 		WorkspaceLabel          string             `json:"workspace_label"`
 		ReopenWorktreeWorkspace bool               `json:"reopen_worktree_workspace"`
-		NameHint                string             `json:"name_hint"` // session.start: what a start whose first message goes after it is named after (claudedesktop_new.go)
+		NameHint                string             `json:"name_hint"` // session.start: what a start whose first message goes after it is named after (codexapp_new.go)
 		Text                    string             `json:"text"`
 		SkillOwner              string             `json:"skill_owner"` // manager-owned identity for explicit skill selections
 		Images                  []proto.Image      `json:"images"`
@@ -2413,7 +2415,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return withInstead(res, err, instead)
 		}
 		if method == "session.start" {
-			if s, err, ok := n.startInDesktopApp(ctx, rp, p.NameHint); ok { // a new session in Claude's desktop app (claudedesktop_new.go)
+			if s, err, ok := n.startInDesktopApp(ctx, rp); ok { // a new session in Claude's desktop app (claudedesktop_new.go)
 				return n.creationResult(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, taskSpace)
 			}
 		}
@@ -3696,6 +3698,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		n.forgetCacheWarm(p.SessionID)
 		var closeParams struct {
 			Force bool `json:"force"`
+			// TerminalToken: the user confirmed closing what a refusal said the stopped Agent's terminal holds now
+			// (its close_token, close_occupant.go, #22965).
+			TerminalToken string `json:"terminal_token"`
 		}
 		_ = json.Unmarshal(params, &closeParams)
 		if closeParams.Force {
@@ -3721,7 +3726,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		defer release()
 		unlock := n.typing.lock(p.SessionID)
 		defer unlock()
-		return ok(n.close(ctx, p.SessionID))
+		return ok(n.close(withCloseTerminalToken(ctx, closeParams.TerminalToken), p.SessionID))
 	case "session.archive", "session.unarchive": // the tool's own archive (archive.go); a runtime's answers above
 		if method == "session.archive" {
 			n.forgetCacheWarm(p.SessionID)

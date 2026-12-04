@@ -2018,6 +2018,22 @@ data class ExtensionWebBundle(
      * Privileged only. Exact extension action names that the page may request.
      */
     @SerialName("allowed_actions") val allowedActions: List<String>? = null,
+    /**
+     * Privileged only. Optional confirmation requirements keyed by allowed action name.
+     */
+    @SerialName("action_metadata") val actionMetadata: Map<String, ExtensionWebBundleActionMetadata>? = null,
+)
+
+@Serializable
+data class ExtensionWebBundleActionMetadata(
+    /**
+     * Persona asks the user for confirmation before invoking the action.
+     */
+    val confirm: Boolean? = null,
+    /**
+     * Persona asks for destructive confirmation before invoking the action.
+     */
+    val destructive: Boolean? = null,
 )
 
 @Serializable
@@ -3204,6 +3220,12 @@ data class ExtensionNotification(
     val ui: String? = null,
     val state: String? = null,
     val actions: List<ExtensionNotifyAction>? = null,
+    /**
+     * The extension's notification category id (one of its manifest notification_categories), when the alert named
+     * one (#13402). Older hubs omit it and older apps ignore it. Declared after actions so the generated positional
+     * constructors keep the historical (extension, ui, state, actions) parameter order.
+     */
+    val category: ExtensionNotificationCategoryID? = null,
 )
 
 /**

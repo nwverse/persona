@@ -2386,3 +2386,25 @@ take the ACP read that returns both. Detect an older agy by its refusal (`unexpe
 remember it, or every round on an old agy runs two processes. A fake agy used in tests must handle the new
 subcommand before its ACP argument parsing: a fake that looks up `--log-file` blindly writes to `argv[0]` when
 the flag is absent.
+
+## A session started outside Persona has its launcher only in its process (#22976)
+
+The launcher a session row shows for a Claude Code the user typed into a terminal (an alias or wrapper that sets
+`IS_SANDBOX`, a gateway, its own `CLAUDE_CONFIG_DIR`) is inferred from the running claude's environment
+(`inferLauncher`); `sessionState.Launcher` is empty. Anything that starts a new claude from such a session (a branch,
+a resume) must ask `resumeLauncher`, not copy the record, and must ask while the original still runs: a branch made
+from the record alone resumed on plain `claude` in the default profile, and its first message failed ("No
+conversation found", a root account's bypass refused, another account). Carry the transcript's profile as well, but
+never name Claude Code's own `~/.claude` as `CLAUDE_CONFIG_DIR` (a second `.claude.json`, another keychain login on a
+Mac). When such a start fails, return a coded refusal with the reason: an uncoded error reaches the apps as a 502
+"the computer could not do it", and the reason is lost.
+- A mark the node keeps only in memory is gone after every node deploy. The branch's "nothing has started it yet"
+  (`freshForks`) was one: a branch made before a deploy turned into a read-only stopped Agent (#23004). Anything a
+  later message depends on goes into `sessionState` and the hub's `node_sessions` (a new key in `PutNodeSession`'s
+  JSON and in `nodeModel`), and is cleared where the node sees the session run (`recordRunning`), not only on the
+  path that usually starts it.
+- Claude Code writes "No response requested." (model `<synthetic>`, zero usage) itself when a conversation it resumes
+  ends on a user line, a meta one included: a branch copied up to a reminder queued during the turn showed it before
+  the user's first message (#23005). End such a copy on the reply. Don't hide the line in the transcript reader: the
+  same placeholder text is a signal for a supervised turn that ended with only a placeholder (#18675) and for a
+  channel asking again.
