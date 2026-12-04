@@ -146,6 +146,9 @@ func (s *Service) AgentStartParams(ctx context.Context, p AgentStartParams) (map
 // machine says its launcher) goes on Model Settings › Agents' launcher and model rather than plain claude, which may not be
 // signed in there (node/sendsafe.go resumeLauncher). When that cannot run as a launcher the message goes as it was.
 func (s *Service) AgentResumeParams(ctx context.Context, p AgentResumeParams) (map[string]any, error) {
+	if webBundleSessionReserved(p.SessionID) {
+		return nil, badRequest(i18n.Err("web-bundle.restricted_session"), s.requestCtxLang(ctx))
+	}
 	params := p.Params
 	if params == nil {
 		params = map[string]any{}

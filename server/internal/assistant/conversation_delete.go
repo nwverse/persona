@@ -169,6 +169,9 @@ func (s *Service) deletedConversation(ctx context.Context, machine, id string) (
 }
 
 func (s *Service) conversationAvailable(ctx context.Context, machine, id string) error {
+	if webBundleSessionReserved(id) {
+		return i18n.Err("web-bundle.restricted_session")
+	}
 	if id == "" {
 		return nil
 	}
@@ -544,6 +547,12 @@ func conversationWrite(method string) bool {
 // Check every referenced identity: a resume may name both a new session id and
 // the old transcript it would copy, and neither may bypass a tombstone.
 func (s *Service) conversationParamsAvailable(ctx context.Context, machine string, params any) error {
+	ids := conversationParamIDs(params)
+	for _, id := range ids {
+		if webBundleSessionReserved(id) {
+			return i18n.Err("web-bundle.restricted_session")
+		}
+	}
 	var err error
 	if _, durable := s.store().(durableConversationDeletions); !durable {
 		b := &s.deletedConversations
@@ -555,7 +564,6 @@ func (s *Service) conversationParamsAvailable(ctx context.Context, machine strin
 			return nil
 		}
 	}
-	ids := conversationParamIDs(params)
 	for _, id := range ids {
 		if id == "" {
 			continue
