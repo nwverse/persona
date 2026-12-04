@@ -542,10 +542,6 @@ func (d *stubConnectedAtDevices) Summary(string) (devices.Summary, bool) {
 	return devices.Summary{}, false
 }
 
-func (d *stubConnectedAtDevices) CallNode(context.Context, string, string, json.RawMessage) (json.RawMessage, error) {
-	return nil, ErrNoDevice
-}
-
 func (d *stubConnectedAtDevices) MachineResources(string) (*proto.Machine, *proto.MetricSample, *bool) {
 	return nil, nil, nil
 }
@@ -665,6 +661,7 @@ func TestLauncherListCacheInvalidatesOnChangeAndReconnect(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		// 1. NodeDetached invalidates m1 only.
 		f.mu.Lock()
 		f.zshrc["m1"] = []proto.Launcher{{Name: "v2", Source: "zshrc"}}
 		f.mu.Unlock()
@@ -673,6 +670,7 @@ func TestLauncherListCacheInvalidatesOnChangeAndReconnect(t *testing.T) {
 			t.Fatalf("after NodeDetached: %v, %v", got, err)
 		}
 
+		// 2. NodeConnected invalidates m1 only.
 		f.mu.Lock()
 		f.zshrc["m1"] = []proto.Launcher{{Name: "v3", Source: "zshrc"}}
 		f.mu.Unlock()
@@ -681,6 +679,7 @@ func TestLauncherListCacheInvalidatesOnChangeAndReconnect(t *testing.T) {
 			t.Fatalf("after NodeConnected: %v, %v", got, err)
 		}
 
+		// 3. managedNodeCalls (new connection setup) invalidates m1 only.
 		f.mu.Lock()
 		f.zshrc["m1"] = []proto.Launcher{{Name: "v4", Source: "zshrc"}}
 		f.mu.Unlock()
@@ -700,6 +699,7 @@ func TestLauncherListCacheInvalidatesOnChangeAndReconnect(t *testing.T) {
 			t.Fatalf("after ConnectedAt change: %v, %v", got, err)
 		}
 
+		// m2 remained cached throughout.
 		if got := countLauncherListRPCs(f, "m2"); got != 1 {
 			t.Fatalf("m2 RPCs = %d, want 1", got)
 		}
