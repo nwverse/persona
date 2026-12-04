@@ -7,6 +7,7 @@ import type { ReplyTokenUsage } from '../core/ChatDiagnostics';
 import type { EngineSwitchContext } from '../core/EngineSwitch';
 import type { BotmuxMessage } from '../core/BotmuxPresentation';
 import type { MachineDesktopInfo } from '../core/MachineDesktop';
+import type { ScreenVideoAdvertiseInfo } from '../core/ScreenVideoProtocol';
 
 export class Wire {
   static readonly legacyStartedBy: string = 'started_by_jarvis';
@@ -255,6 +256,18 @@ export class ResourceRow {
       signsIn
     };
   }
+  screenVideoInfo(): ScreenVideoAdvertiseInfo {
+    const computer = Wire.object(this.cachedData(), 'computer');
+    const sv = Wire.object(computer, 'screen_video');
+    const rawCodecs = Wire.strings(sv, 'codecs').map((c: string) => c.toLowerCase());
+    return {
+      version: Math.max(0, Math.floor(Wire.number(sv, 'version', 0))),
+      codecs: rawCodecs.length > 0 ? rawCodecs : ['hevc', 'h264'],
+      permission: Wire.text(sv, 'permission'),
+      asked: Wire.bool(sv, 'asked', false),
+      x264: Wire.text(sv, 'x264')
+    };
+  }
   badgeFields(): SessionBadgeFields {
     const known = sessionBadgeFields.get(this);
     if (known && known.snapshot === this.raw) return known;
@@ -392,16 +405,17 @@ export class ChatMessage {
 
 @ObservedV2
 export class Decision {
-  id: string = '';
-  machine: string = '';
-  session: string = '';
+  @Trace id: string = '';
+  @Trace machine: string = '';
+  @Trace session: string = '';
   kind: string = '';
   prompt: string = '';
   options: string[] = [];
   fields: DecisionField[] = [];
   @Trace status: string = 'open';
-  revision: string = '';
-  raw: string = '{}';
+  @Trace revision: string = '';
+  @Trace raw: string = '{}';
+  @Trace resolution: Record<string, Object> | undefined = undefined;
 }
 export class DecisionField {
   key: string = '';
@@ -416,6 +430,7 @@ export class HubProfile {
   name: string = '';
   baseUrl: string = '';
   addresses: string[] = [];
+  viaAddresses: string[] = [];
   hubId: string = '';
   pin: string = '';
   manager: string = '';

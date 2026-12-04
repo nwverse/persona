@@ -19,7 +19,12 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/autopull"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
+	"github.com/nwverse/persona/server/internal/assistant/exttools"
+	"github.com/nwverse/persona/server/internal/assistant/handoffstats"
+	"github.com/nwverse/persona/server/internal/assistant/inturn"
+	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
@@ -126,6 +131,7 @@ type Service struct {
 	a2aWake            chan struct{}
 	a2aLogicalWrites   chan struct{}
 	a2aWakes           a2aWakeBook
+	a2aInTurn          inturn.Book[inTurnNote] // reports and chain cards for a conversation's next tool call (a2a_inturn.go)
 	history            conversationHistoryBook
 	notifs             notificationBook
 	branches           branchBook
@@ -177,12 +183,15 @@ type Service struct {
 	taskStarting atomic.Int64
 	// leaderStarts counts leaders through linking: only legacy one-shot discovery waits for them (task_leader.go).
 	leaderStarts atomic.Int64
-	// mcpChanges wakes tool discovery when task membership or leader rights change.
-	mcpChanges mcpToolChanges
+	// mcpChanges wakes tool discovery when task membership, leader rights, visibility, language or the extension
+	// manager's MCPToolsChanged signal change the tool list; the cursor lives in the exttools component.
+	mcpChanges exttools.Changes
 	// toolNodeWait overrides default per-method tool node timeouts in tests (tool_node_wait.go).
 	toolNodeWait map[string]time.Duration
 	// ext is the extensions' tools in this process (extensions.go SetExtensions); nil: none (tests).
 	ext ExtensionTools
+	// clubAgents follows personal Agent sessions tracked as to-do external runs (club_agent_runs.go).
+	clubAgents clubAgentRuns
 	// trackKindsExt supplies declarative domain-space kinds from enabled extensions.
 	trackKindsExt domainTrackKinds
 	// extOwners keeps the extensions the user marked as their own for the profile (extension_trust.go).
@@ -273,7 +282,7 @@ type Service struct {
 	// backlogHintNow is the clock wait-state backlog hint dedup reads (orchestration_policy.go; nil: time.Now, tests set it).
 	backlogHintNow func() time.Time
 	backlogHints   backlogHintBook
-	autopull       autopullBook // orchestration_autopull.go: opt-in model_led idle direction autopull
+	autopull       autopull.Book // orchestration_autopull.go: opt-in model_led idle direction autopull
 	// driftCheckNow is the clock stage drift checks read (supervise_drift.go; nil: time.Now, tests set it).
 	driftCheckNow    func() time.Time
 	driftCheckModel  driftChatModel // nil: resolves direct-API inbox.triage via purpose circuit; tests can override.
@@ -327,9 +336,10 @@ type Service struct {
 	stopping atomic.Bool
 	// shutdownDrain overrides defaultShutdownDrainTimeout in tests (0 uses the default).
 	shutdownDrain time.Duration
-	// onWriterLeaseLost is invoked at most once when a state write observes db.ErrWriterLeaseLost.
-	onWriterLeaseLost   atomic.Pointer[func()]
-	writerLeaseLostOnce sync.Once
+	// onWriterLeaseLost is invoked at most once when a state write's fence rejection confirms lease loss.
+	onWriterLeaseLost     atomic.Pointer[func()]
+	writerLeaseLostOnce   sync.Once
+	writerLeaseReclaiming atomic.Bool
 
 	// interrupts: the interrupted receipts re-sent when their tasks change (interruptions.go).
 	interrupts interruptBook
@@ -352,7 +362,7 @@ type Service struct {
 	origins          originBook             // origins.go
 	guests           guestBook              // guest.go
 	relays           relayBook              // conversations.go
-	quietMessages    quietMessageBook       // quiet_messages.go: external quiet note rate limiting
+	quietMessages    keptwatch.RateBook     // quiet_messages.go: external quiet note rate limiting
 	eventLaunches    sync.Map               // event ID to systemEventLaunchWait
 	chatReplies      chatReplyBook          // chat_reply.go: what conversations that wrote as the user were told of the chats
 	wakeOns          wakeOnBook             // schedule_wake_on.go: the chats follow-ups wait on for a reply
@@ -516,6 +526,7 @@ type Service struct {
 	quietRuns            quietRunBook              // scheduled runs with nothing to report (schedule_quiet.go)
 	nextSug              nextSuggestBook           // suggest_next.go: the hub-made next-message suggestions
 	askUp                escalationBook            // cards that reached the user through an escalation (ask_route.go), under fleet.mu
+	qTimeout             questionTimeoutBook       // due questions left waiting for the owner (ask_timeout.go)
 	// delegateHook stands in for Delegate in tests (fleet_delegate.go).
 	delegateHook func(context.Context, DelegateParams) (DelegateResult, error)
 	// fleetEnded, when set, sees every card's end the channels are told (tests).
@@ -675,6 +686,7 @@ func New(o Options) *Service {
 	s.skillImportRoutes()
 	s.readinessRoutes()
 	s.availabilityRoutes()
+	s.handle(assistantwire.RouteHandoffLatency, handoffstats.Handler(s.location, func() any { return s.workDB() }, s.handoffsPending))
 	s.interactiveTurnWake = make(chan struct{}, 2)
 	s.startRoutes()
 	s.skillRoutes()
@@ -690,6 +702,7 @@ func New(o Options) *Service {
 	reg.Register(externalSourceRoutes{service: s})
 	reg.Register(externalWatchRoutes{service: s})
 	reg.Register(integrationRoutes{s: s})
+	reg.Register(ownerWordsModule{s: s}) // owner_messages, a component of its own (owner_agent_words.go)
 	s.resourceRoutes()
 	s.repositoryRoutes()
 	s.repoMirrorRoutes()
@@ -1103,6 +1116,11 @@ func (s *Service) call(ctx context.Context, device, method string, params, out a
 			}
 		}
 	}
+	if err == nil && startsSession(method) {
+		if started, ok := desktopStartCalled(params, res); ok {
+			s.nameDesktopStart(device, started) // a session it made in Claude's desktop app (desktop_start_naming.go)
+		}
+	}
 	laterTaken(err == nil)
 	if sent, ok := params.(map[string]any); ok && method == DeviceAssistantSend {
 		s.recordManagerSend(device, sent, res, err) // the north star's availability (north_star.go)
@@ -1190,14 +1208,7 @@ func (s *Service) sessionState(ctx context.Context, machine, id string) (proto.S
 
 // devices are the user's machines.
 func (s *Service) devices(ctx context.Context) []Device {
-	if memo := taskViewMemoFrom(ctx); memo != nil {
-		memo.deviceOnce.Do(func() {
-			memo.devices, _, _ = s.devicesAndPhone(ctx)
-		})
-		return memo.devices
-	}
-	devices, _, _ := s.devicesAndPhone(ctx)
-	return devices
+	return slices.Clone(s.deviceInventory(ctx).Devices)
 }
 
 // device is the machine by id; false when the hub has none.
@@ -1495,7 +1506,8 @@ func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clie
 	// A meeting's turn under way is the user's from here on (meeting_turns.go).
 	s.meetingTurnUserSpoke(r.MachineID, r.SessionID)
 	s.clearAutopullQuietTurn(r.MachineID, r.SessionID)
-	s.releasePushes(ctx, r.SessionID) // the user speaks: its turns are pushed as ever (supervise_digest.go)
+	s.clearAutopullReplenishTurn(r.MachineID, r.SessionID)
+	s.releasePushes(ctx, r.SessionID) // the new input may still be queued behind the supervision round
 	s.withdrawAskUser(r.SessionID)    // a question it waits on is taken back: the user's words are not left behind its turn
 	s.askLaterSpoke(ctx, r.SessionID) // one asked without waiting stays up; that they wrote is kept (ask_later.go)
 	s.unarchiveOnSend(r.MachineID, r.SessionID)

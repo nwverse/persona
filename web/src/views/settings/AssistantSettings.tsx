@@ -19,6 +19,7 @@ import { PERMISSION_MODES } from "../../lib/session-actions";
 import { ASSISTANT_PAGES_FEATURE } from "../../lib/extension-ui";
 import { ConfigurationManager } from "./ConfigurationManager";
 import { AgentAutoNaming, supportsAgentAutoNaming, type AgentAutoNamingState } from "./AgentAutoNaming";
+import { AutoCompactSettings, type AutoCompactProfile } from "./AutoCompactSettings";
 import { aboutMeSaves } from "./about-me-saves";
 import { memoryEntries, type MemoryEntry, type MemoryFile } from "../../lib/memory";
 import { navigate } from "../../lib/router";
@@ -40,10 +41,11 @@ import { PageBoundary } from "../PageBoundary";
 
 const StandingAuthorizations = lazyPage(() => import("./StandingAuthorizations").then((m) => m.StandingAuthorizations));
 const OutboundMessages = lazyPage(() => import("./OutboundMessages").then((m) => m.OutboundMessages));
+const InboxTwinSettings = lazyPage(() => import("./InboxTwinSettings").then((m) => m.InboxTwinSettings));
 const Repositories = lazyPage(() => import("./Repositories").then((m) => m.Repositories));
 const WorkspaceNaming = lazyPage(() => import("../../ui/WorkspaceNaming").then((m) => m.WorkspaceNamingSettingsGroup));
 
-interface AssistantState extends AgentAutoNamingState {
+interface AssistantState extends AgentAutoNamingState, AutoCompactProfile {
   dictation_transcription_mode?: DictationMode;
   dictation_transcription_extension?: string;
   dictation_transcription_ready?: boolean;
@@ -126,7 +128,6 @@ interface AssistantState extends AgentAutoNamingState {
    *  default; unset from a hub before it. */
   inbox_todo_forward?: boolean;
   /** Unified Integrations & Extensions Labs trial (#14802): off by default; unset from a hub before it. */
-  integrations_v2?: boolean;
   /** Modular Task Kernel Labs trial (#19908): off by default; unset from a hub before it. */
   tasks_kernel?: boolean;
   /** "The main chat supervises its own tasks" (#4927, #5082, docs/assistant/unified-entry.md "Background supervisor"):
@@ -728,6 +729,15 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
     }
   };
 
+  const saveAutoCompact = async (patch: AutoCompactProfile) => {
+    const saved = await scopedApi<AssistantState>("/assistant", { method: "PUT", json: patch });
+    if (saved.manager !== manager) throw new Error(t("settings-autocompact.wrong_assistant"));
+    const fields = Object.keys(patch) as (keyof AutoCompactProfile)[];
+    const confirmed = Object.fromEntries(fields.map((field) => [field, saved[field]]));
+    setInfo((current) => current && { ...current, ...confirmed });
+    return saved;
+  };
+
   const [agentsBusy, setAgentsBusy] = useState(false);
   // One field of the Agents group (#3617, #3618, #4293, #5082, #12492): shown as chosen at once, taken back with the reason when the hub refuses.
   const setAgents = async (patch: { agent_tasks: boolean } | { close_ended_terminals: boolean } | { inbox_signals: boolean } | { inbox_todo_forward: boolean } | { main_supervises_own_tasks: boolean } | { archive_closed_days: number } | { idle_close_hours: number }) => {
@@ -788,7 +798,6 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
   const entries = useMemo(() => memoryEntries(files ?? []), [files]);
   const on = tasks?.filter((task) => task.enabled).length ?? 0;
   const next = tasks ? upcoming(tasks, 1)[0] : undefined;
-  const deduplicateInboxForward = info?.integrations_v2 === true && hasInboxSources;
   const inboxForwardSourcesHref = `${integrationHref({ kind: "data-flow", tab: "rules" }, manager)}#inbox-todo-forward`;
 
   const hasMeetingsOrRecordings =
@@ -920,6 +929,14 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
       )}
       </SettingsChapter>
 
+      <SettingsChapter id="inbox-twin" title={t("settings-inbox-twin.chapter")}>
+        <PageBoundary page="inbox-twin">
+          <Suspense fallback={<Loading />}>
+            <InboxTwinSettings manager={manager} />
+          </Suspense>
+        </PageBoundary>
+      </SettingsChapter>
+
       <SettingsChapter id="tasks-agents" title={t("settings-toc.assistant_tasks_agents")}>
       <Group anchor="dispatch-tasks" title={t("settings-assistantsettings.start_title")} footer={t("settings-assistantsettings.start_footer")}>
         <Row label={t("settings-assistantsettings.start_requested")} anchor="start-requested">
@@ -1001,7 +1018,7 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
             </Row>
           )}
           {typeof info.inbox_todo_forward === "boolean" && (
-            deduplicateInboxForward ? (
+            hasInboxSources ? (
               <a
                 data-settings-row="inbox-todo-forward"
                 href={BASE + inboxForwardSourcesHref}
@@ -1173,6 +1190,8 @@ function AssistantSettingsForManager({ manager, owner, explicitManager, bare, re
         </Group>
       )}
       </SettingsChapter>
+
+      {info && <AutoCompactSettings profile={info} readOnly={info.manager !== manager} onSave={saveAutoCompact} />}
 
       <SettingsChapter id="outbound-auth" title={t("settings-toc.assistant_outbound_auth")}>
       <PageBoundary page="outbound-messages">

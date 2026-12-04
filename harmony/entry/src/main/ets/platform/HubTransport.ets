@@ -1,7 +1,12 @@
 import type { HubAccess } from '../core/HubAccess';
 import { CLIENT_PROTOCOL, MIN_HUB_PROTOCOL } from '../core/HubCompat';
+import { MAX_VIA_CANDIDATES, canonicalUrlKey, normalizeViaHttpsUrl } from '../core/MeshPairing';
 import { SocketReceiveBuffer } from '../core/SocketReceiveBuffer';
+import { TransportBackpressureQueue } from '../core/TransportBackpressure';
+import type { OutboundFrameReplaceCategory } from '../core/TransportBackpressure';
+import { NativeScreenVideo } from './NativeScreenVideo';
 import { defaultHealthIntakeRoute, legacyClientHeader, legacyOperationHeader } from '../core/WireCompatibility';
+import { extensionStreamManagerOverride } from '../core/VoiceManagerRouting';
 import { clientLocale } from '../core/ClientLocale';
 import { bundleManager } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
@@ -47,9 +52,26 @@ export class EndpointConfig {
   readonly pin: string;
   readonly managerId: string;
   readonly alternateUrls: string[];
+  readonly viaUrls: string[];
+  readonly activeUrl: string;
+  readonly activeIsVia: boolean;
+  readonly hubName: string;
   readonly proxy: TransportProxy | undefined;
   readonly access: HubAccess | undefined;
-  constructor(baseUrl: string, hubId: string, token: string, pin: string, managerId: string = '', alternateUrls: string[] = [], proxy?: TransportProxy, access?: HubAccess) {
+  constructor(
+    baseUrl: string,
+    hubId: string,
+    token: string,
+    pin: string,
+    managerId: string = '',
+    alternateUrls: string[] = [],
+    proxy?: TransportProxy,
+    access?: HubAccess,
+    viaUrls: string[] = [],
+    activeUrl: string = '',
+    activeIsVia: boolean = false,
+    hubName: string = ''
+  ) {
     this.baseUrl = normalizeBaseUrl(baseUrl);
     this.hubId = hubId;
     this.token = token;
@@ -58,6 +80,22 @@ export class EndpointConfig {
     this.proxy = proxy; this.access = access;
     if (alternateUrls.length > 8) throw new Error('invalid_endpoint');
     this.alternateUrls = Array.from(new Set<string>(alternateUrls.map((value: string) => { const normalized = normalizeBaseUrl(value); if (!normalized.startsWith('https://')) throw new Error('invalid_endpoint'); return normalized; }))).filter((value: string) => value !== this.baseUrl);
+    if (viaUrls.length > MAX_VIA_CANDIDATES) throw new Error('invalid_endpoint');
+    const seenVia = new Set<string>([canonicalUrlKey(this.baseUrl)]);
+    for (const alt of this.alternateUrls) seenVia.add(canonicalUrlKey(alt));
+    const normalizedVias: string[] = [];
+    for (const rawVia of viaUrls) {
+      let normalized: string;
+      try { normalized = normalizeViaHttpsUrl(rawVia); } catch (_) { throw new Error('invalid_endpoint'); }
+      const key = canonicalUrlKey(normalized);
+      if (seenVia.has(key)) continue;
+      seenVia.add(key);
+      normalizedVias.push(normalized);
+    }
+    this.viaUrls = normalizedVias;
+    this.activeUrl = activeUrl ? normalizeBaseUrl(activeUrl) : this.baseUrl;
+    this.activeIsVia = activeIsVia;
+    this.hubName = (hubName || '').trim();
   }
 }
 
@@ -99,6 +137,12 @@ interface ParsedEndpoint {
   port: number;
   scheme: string;
   hostHeader: string;
+}
+
+interface QueuedSendEntry {
+  readonly id: number;
+  bytes: Uint8Array;
+  cancelled: boolean;
 }
 
 interface DirectSocket {
@@ -292,8 +336,8 @@ export class HubTransport {
   private pinValidation: string = 'not_called';
   private connectionStage: string = 'idle';
   private closing: boolean = false;
-  private queuedFrames: number = 0;
-  private queuedBytes: number = 0;
+  private backpressure: TransportBackpressureQueue = new TransportBackpressureQueue();
+  private queuedEntries: Map<number, QueuedSendEntry> = new Map();
   private requests: Set<rcp.Session> = new Set();
   private tlsSocket: socket.TLSSocket | undefined;
   private tcpSocket: socket.TCPSocket | undefined;
@@ -314,7 +358,8 @@ export class HubTransport {
   private fragmentParts: Uint8Array[] = [];
   private fragmentSize: number = 0;
   private sendQueue: Promise<void> = Promise.resolve();
-  private replaceablePayload: Uint8Array | undefined;
+  private closeCode: number = 0;
+  private closeReason: string = '';
 
   private readonly access: HubAccess | undefined;
   private readonly credentialOrigin: string;
@@ -325,13 +370,17 @@ export class HubTransport {
     this.hubId = config.hubId;
     this.token = config.token;
     this.pin = config.pin;
-    this.inboundLimit = streamPath === '/api/v1/ws' ? MAX_HUB_EVENT_BYTES : MAX_FRAME_BYTES;
+    const isVideoStream = /^\/api\/v1\/machines\/[^/]+\/screen\/video\/connect(?:\?|$)/.test(streamPath);
+    this.inboundLimit = streamPath === '/api/v1/ws' ? MAX_HUB_EVENT_BYTES : isVideoStream ? 8 * 1024 * 1024 : MAX_FRAME_BYTES;
     this.managerId = config.managerId; this.streamPath = streamPath; routePath(this.endpoint, streamPath);
     this.proxy = config.proxy;
     if (this.proxy && (this.endpoint.scheme !== 'https' || this.proxy.host !== '127.0.0.1' || !this.pin)) throw new Error('ssh_invalid_config');
     if (this.token && this.endpoint.scheme !== 'https') throw new Error('credentials_require_https');
     if (this.pin && this.endpoint.scheme !== 'https') throw new Error('pin_requires_https');
   }
+
+  getCloseCode(): number { return this.closeCode; }
+  getCloseReason(): string { return this.closeReason; }
 
   private streamNetwork:StreamNetworkRule|undefined;
   private outgoingLimit(opcode:number):number {
@@ -349,7 +398,8 @@ export class HubTransport {
   stream(path: string, network?:StreamNetworkRule): HubTransport {
     this.assertLive(this.generation); this.children = this.children.filter((child: HubTransport) => !child.closed);
     if (this.children.length >= 4) throw new Error('stream_limit');
-    const config = new EndpointConfig(this.endpoint.origin + this.endpoint.basePath, this.hubId, this.token, this.pin, this.managerId, [], this.proxy, this.access);
+    const streamManager = extensionStreamManagerOverride(path, this.managerId);
+    const config = new EndpointConfig(this.endpoint.origin + this.endpoint.basePath, this.hubId, this.token, this.pin, streamManager, [], this.proxy, this.access);
     if (network && (!network.current() || this.proxy && network.directOnly)) throw new Error('audio_network_unverified');
     const child = new HubTransport(config, path); child.streamNetwork=network; this.children.push(child); return child;
   }
@@ -436,11 +486,15 @@ export class HubTransport {
     const generation = this.generation; this.assertLive(generation);
     const verb = method.toUpperCase();
     if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'].includes(verb)) throw new Error('invalid_method');
-    const target = this.endpoint.origin + routePath(this.endpoint, path), headers = this.authHeaders(!defaultHealthIntakeRoute(path,verb));
+    const suppressManager = !!extraHeaders &&
+      Object.keys(extraHeaders).some((k: string) => k.toLowerCase() === 'x-persona-manager' && extraHeaders[k] === '');
+    const target = this.endpoint.origin + routePath(this.endpoint, path),
+      headers = this.authHeaders(!defaultHealthIntakeRoute(path, verb) && !suppressManager);
     if (extraHeaders) {
       for (const headerName of Object.keys(extraHeaders)) {
         const headerVal = extraHeaders[headerName];
         if (!/^[A-Za-z0-9-]+$/.test(headerName) || typeof headerVal !== 'string' || /[\r\n\u0000]/.test(headerVal)) continue;
+        if (headerName.toLowerCase() === 'x-persona-manager' && headerVal === '') continue;
         headers[headerName] = headerVal;
       }
     }
@@ -892,7 +946,10 @@ export class HubTransport {
         if (code < 1000 || code === 1004 || code === 1005 || code === 1006 || code === 1015 || (code > 1014 && code < 3000) || code > 4999) {
           this.failSocket(new Error('invalid_close_frame')); return;
         }
-        try { utf8String(payload.slice(2), true); } catch (_) { this.failSocket(new Error('invalid_close_frame')); return; }
+        let reason = '';
+        try { reason = utf8String(payload.slice(2), true); } catch (_) { this.failSocket(new Error('invalid_close_frame')); return; }
+        this.closeCode = code;
+        this.closeReason = reason;
       }
       this.closing = true;
       this.withTimeout(this.enqueueFrame(8, payload), 500, 'close_timeout').catch(() => undefined)
@@ -907,44 +964,81 @@ export class HubTransport {
     throw new Error('connection_closed');
   }
 
-  private enqueueFrame(opcode: number, payload: Uint8Array, replaceQueuedMotion: boolean = false): Promise<void> {
-    const limit=this.outgoingLimit(opcode);
+  private enqueueFrame(
+    opcode: number,
+    payload: Uint8Array,
+    replaceQueuedMotion: boolean = false,
+    replaceCategory?: OutboundFrameReplaceCategory
+  ): Promise<void> {
+    const limit = this.outgoingLimit(opcode);
     if (payload.length > limit || this.closed || this.closing && opcode !== 8) return Promise.reject(new Error('connection_closed'));
-    // Only consecutive, unsent RFB moves opt in. Any key, button transition, or other frame ends the replacement window.
-    if (replaceQueuedMotion && this.replaceablePayload?.length === payload.length) {
-      this.replaceablePayload.set(payload);
+    const isPing = opcode === 9;
+    const replaceable = replaceQueuedMotion || isPing || replaceCategory !== undefined;
+    const category: OutboundFrameReplaceCategory = replaceCategory ?? (replaceQueuedMotion ? 'motion' : isPing ? 'ping' : 'generic');
+    const admission = this.backpressure.admit(
+      { opcode, byteLength: payload.length, replaceable, category },
+      Math.max(MAX_FRAME_BYTES * 2, limit)
+    );
+    for (let i = 0; i < admission.evictedFrameIds.length; i++) {
+      const evictedId = admission.evictedFrameIds[i];
+      const old = this.queuedEntries.get(evictedId);
+      if (old) {
+        old.cancelled = true;
+        this.queuedEntries.delete(evictedId);
+      }
+    }
+    if (admission.action === 'coalesce') {
+      const existing = this.queuedEntries.get(admission.coalescedFrameId);
+      if (existing && !existing.cancelled) {
+        existing.bytes = payload.slice();
+      }
       return Promise.resolve();
     }
-    this.replaceablePayload = undefined;
-    if (this.queuedFrames >= 64 || this.queuedBytes + payload.length > Math.max(MAX_FRAME_BYTES*2,limit)) { this.failSocket(new Error('send_queue_full')); return Promise.reject(new Error('send_queue_full')); }
-    const tls = this.tlsSocket, tcp = this.tcpSocket, copied = payload.slice(), generation = this.generation;
-    if (replaceQueuedMotion) this.replaceablePayload = copied;
-    this.queuedFrames++; this.queuedBytes += copied.length;
+    if (admission.action === 'drop_incoming') {
+      return Promise.resolve();
+    }
+    if (admission.action === 'reject_full') {
+      this.failSocket(new Error('send_queue_full'));
+      return Promise.reject(new Error('send_queue_full'));
+    }
+    const tls = this.tlsSocket, tcp = this.tcpSocket, generation = this.generation;
+    const entry: QueuedSendEntry = { id: admission.frameId, bytes: payload.slice(), cancelled: false };
+    this.queuedEntries.set(entry.id, entry);
     const send = async (): Promise<void> => {
-      if (this.closed || this.closing && opcode !== 8 || this.proxy && !this.proxy.isCurrent()) throw new Error('connection_closed');
+      if (this.closed || this.streamNetwork && !this.streamNetwork.current() && opcode !== 8 || this.closing && opcode !== 8 || generation !== this.generation || tls !== this.tlsSocket || tcp !== this.tcpSocket || this.proxy && !this.proxy.isCurrent()) {
+        throw new Error('connection_closed');
+      }
+      if (entry.cancelled || !this.backpressure.beginDispatch(entry.id)) return;
+      const copied = entry.bytes;
       const random = await cryptoFramework.createRandom().generateRandom(4);
-      if (this.replaceablePayload === copied) this.replaceablePayload = undefined;
       if (this.closed || this.streamNetwork && !this.streamNetwork.current() && opcode!==8 || this.closing && opcode !== 8 || generation !== this.generation || tls !== this.tlsSocket || tcp !== this.tcpSocket || this.proxy && !this.proxy.isCurrent()) throw new Error('connection_closed');
       const mask = random.data;
       const maskBit = 0x80;
+      const payloadLen = copied.length;
       let header: Uint8Array;
-      if (payload.length < 126) header = new Uint8Array([0x80 | opcode, maskBit | payload.length]);
-      else if (payload.length <= 65535) header = new Uint8Array([0x80 | opcode, maskBit | 126, (payload.length >> 8) & 0xff, payload.length & 0xff]);
+      if (payloadLen < 126) header = new Uint8Array([0x80 | opcode, maskBit | payloadLen]);
+      else if (payloadLen <= 65535) header = new Uint8Array([0x80 | opcode, maskBit | 126, (payloadLen >> 8) & 0xff, payloadLen & 0xff]);
       else {
         header = new Uint8Array(10); header[0] = 0x80 | opcode; header[1] = maskBit | 127;
-        const high = Math.floor(payload.length / 4294967296), low = payload.length >>> 0;
+        const high = Math.floor(payloadLen / 4294967296), low = payloadLen >>> 0;
         header[2] = (high >>> 24) & 0xff; header[3] = (high >>> 16) & 0xff; header[4] = (high >>> 8) & 0xff; header[5] = high & 0xff;
         header[6] = (low >>> 24) & 0xff; header[7] = (low >>> 16) & 0xff; header[8] = (low >>> 8) & 0xff; header[9] = low & 0xff;
       }
-      const masked = new Uint8Array(payload.length);
-      for (let i = 0; i < payload.length; i++) masked[i] = copied[i] ^ mask[i & 3];
-      const data = toArrayBuffer(concatArrays([header, mask, masked]));
+      NativeScreenVideo.fastXorMask(copied.buffer as ArrayBuffer, mask);
+      const frame = new Uint8Array(header.length + mask.length + payloadLen);
+      frame.set(header, 0);
+      frame.set(mask, header.length);
+      frame.set(copied, header.length + mask.length);
+      const data = frame.buffer as ArrayBuffer;
       if (this.closed || this.streamNetwork && !this.streamNetwork.current() && opcode!==8 || this.closing && opcode !== 8 || generation !== this.generation || tls !== this.tlsSocket || tcp !== this.tcpSocket || this.proxy && !this.proxy.isCurrent()) throw new Error('connection_closed');
       if (tls) await this.withTimeout(tls.send(data), 5000, 'socket_write_timeout');
       else if (tcp) await this.withTimeout(tcp.send({ data: data }), 5000, 'socket_write_timeout');
       else throw new Error('connection_closed');
     };
-    const sent = this.sendQueue.then(send).finally(() => { this.queuedFrames--; this.queuedBytes -= copied.length; });
+    const sent = this.sendQueue.then(send).finally(() => {
+      this.queuedEntries.delete(entry.id);
+      this.backpressure.complete(entry.id);
+    });
     this.sendQueue = sent.catch(() => {});
     return sent;
   }
@@ -961,9 +1055,9 @@ export class HubTransport {
     await this.enqueueFrame(2,new Uint8Array(payload));
   }
 
-  sendBinary(payload: ArrayBuffer, replaceQueuedMotion: boolean = false): boolean {
+  sendBinary(payload: ArrayBuffer, replaceQueuedMotion: boolean = false, category?: OutboundFrameReplaceCategory): boolean {
     if (!this.upgraded || this.closed || this.closing || payload.byteLength > MAX_FRAME_BYTES || this.proxy && !this.proxy.isCurrent()) return false;
-    this.enqueueFrame(2, new Uint8Array(payload), replaceQueuedMotion).catch(() => { if (!this.closing) this.failSocket(new Error('socket_write_failed')); });
+    this.enqueueFrame(2, new Uint8Array(payload), replaceQueuedMotion, category).catch(() => { if (!this.closing) this.failSocket(new Error('socket_write_failed')); });
     return !this.closed;
   }
 
@@ -983,7 +1077,11 @@ export class HubTransport {
 
   private failSocket(_error: Error, state: string = 'offline'): void {
     if (this.closed) return;
-    this.replaceablePayload = undefined;
+    for (const queued of this.queuedEntries.values()) {
+      queued.cancelled = true;
+    }
+    this.queuedEntries.clear();
+    this.backpressure.reset();
     const fields = _error as Object as Record<string, Object>, code = fields ? fields['code'] : undefined;
     const diagnostic = /^[a-z_0-9]{1,64}$/.test(_error.message || '') ? _error.message : typeof code === 'number' ? 'native_' + code : 'socket_failed';
     if (state !== 'closed') hilog.error(0x0000, 'PersonaNet', '%{public}s:%{public}s', this.connectionStage, diagnostic);

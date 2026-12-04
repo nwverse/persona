@@ -4,6 +4,7 @@
 // `(manager, kind, id)` so crossing the 740px split breakpoint preserves configuration state.
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { formatList, t } from "../../i18n";
+import { ExtensionClientSupport } from "./ExtensionClientSupport";
 import { ConnectedWorkGroup, useExternalBindingSummary } from "../../features/external-sources/ConnectedWorkGroup";
 import { externalProviderForConnector } from "../../features/external-sources/ExternalSourceSettingsEntry";
 import { PolicySummaryGroup } from "../../features/external-sources/PolicySummaryRow";
@@ -24,24 +25,20 @@ import {
   type ExtensionField, type ExtensionSecret, type ExtensionUpgrade, type JsonObject,
 } from "../../lib/extensions";
 import { ago } from "../../lib/format";
-import { useChosenManager } from "../../lib/manager-choice";
 import { useRoster } from "../../lib/managers";
 import { ownedAssistant } from "../../lib/scoped-assistant-api";
-import { useStore } from "../../lib/store";
 import { Button, cx, Dialog, Loading, Pill, toast } from "../../ui/atoms";
 import { ExtensionLogo } from "../../ui/ExtensionLogo";
 import { Icon } from "../../ui/icons";
 import { countsOf, useSubscriptionSummary } from "../../lib/subscriptions";
-import { Feishu, Mail, MailInboxSwitch } from "./Connectors";
-import { ChannelLink } from "./Channels";
+import { ChannelBindingBlock, ChannelLink, ChannelStateInline } from "./integrations/ChannelControls";
 import { AuthGroup, SignInDialog } from "./ExtensionAuth";
 import { ExtensionInfoAccess } from "./ExtensionInfoAccess";
-import { useIMessageSettings } from "./HubConnector";
-import { PackMemberRow, UninstallDialog, useInstalledNames } from "./ExtensionMarket";
+import { PackMemberRow, UninstallDialog, useInstalledNames } from "./integrations/ExtensionPack";
+import { Permissions, SandboxGroup, StopImpliedEventsDialog } from "./integrations/ExtensionAccess";
 import {
-  FieldRow, hasLauncherField, Permissions, SandboxGroup, SecretDialog, SecretProviderGroups,
-  StopImpliedEventsDialog, useFormLaunchers, type FieldProps,
-} from "./Extensions";
+  FieldRow, hasLauncherField, SecretDialog, SecretProviderGroups, useFormLaunchers, type FieldProps,
+} from "./integrations/ExtensionConfiguration";
 import {
   enableFooter, Information as ExtensionInformationGroup, lifecycleReason,
   Updates as ExtensionUpdatesGroup,
@@ -50,14 +47,14 @@ import { ExtensionSetupGuideDialog, hasSetupGuideSteps, SetupGuideButton } from 
 import { Group, Row, SettingsHint, Switch } from "./SettingsParts";
 import { useExtensionBinding, useExtensionConfiguration, type ExtensionBinding } from "./integrations/extensionDrafts";
 import { useDetailConnectors } from "./integrations/useDetailConnectors";
+import { useIMessageSettings } from "./integrations/useIMessageSettings";
 import { useScopedAssistant } from "./integrations/useScopedAssistant";
 import {
   GitHubBuiltinDetail, IMessageBuiltinDetail, IMessageDangerZone, IMessageSettingsRow, LarkCLIIntegratedBanner, LarkGatewayDetail,
   MailBuiltinDetail, PersonaAppDetail,
 } from "./integrations/BuiltinDetails";
 import {
-  canTestChannel, ChannelActivityDisclosure, ChannelBindingBlock, ChannelDeliveryBlock,
-  ChannelStateInline, useChannelController,
+  canTestChannel, ChannelActivityDisclosure, ChannelDeliveryBlock, useChannelController,
 } from "./integrations/ChannelSection";
 import { ConnectorConnectionBlock, connectorHasInbox, ConnectorInboxBlock, hasConnectorEnableSwitch, showHubSideNote } from "./integrations/ConnectorSection";
 import {
@@ -67,7 +64,7 @@ import {
 } from "./integrations/DetailShell";
 import { FeishuBotDetail } from "./integrations/FeishuBotSection";
 import {
-  fieldsHaveError, integrationResourceKey, isIntegrationsV2Active, partitionExtensionFields,
+  fieldsHaveError, integrationResourceKey, partitionExtensionFields,
   partitionExtensionSecrets,
   type BuiltinIntegrationId, type IntegrationSectionId, type IntegrationTarget,
 } from "./integrations/model";
@@ -75,7 +72,7 @@ import { DangerZone, DisclosureRow } from "./integrations/primitives";
 import { withChannelAccess, type IntegrationDetailModel } from "./integrations/detailModel";
 
 export type { BuiltinIntegrationId, IntegrationSectionId, IntegrationTarget };
-export { isIntegrationsV2Active, partitionExtensionFields, partitionExtensionSecrets };
+export { partitionExtensionFields, partitionExtensionSecrets };
 
 export interface IntegrationDetailProps {
   target: IntegrationTarget & { manager: string };
@@ -107,13 +104,6 @@ export interface IntegrationDetailProps {
   onOpenChannel?: (id: string, manager: string) => void;
   /** Open scoped source subscriptions inside unified Integrations instead of leaving Settings. */
   onOpenSources?: (state?: string, manager?: string) => void;
-  /**
-   * Optional gate override; when omitted, follows the active assistant's `integrations_v2` flag.
-   * Always fails closed when `integrations_v2` is false or absent.
-   */
-  integrationsV2?: boolean;
-  /** Rendered when `integrations_v2` is false (defaults to null so legacy pages stay unchanged). */
-  fallback?: ReactNode;
 }
 
 const NARROW_LIST: Intl.ListFormatOptions = { type: "conjunction", style: "narrow" };
@@ -215,18 +205,9 @@ function SectionFieldGroups({
   );
 }
 
-/**
- * Unified Integration Detail page under `integrations_v2`.
- * When `integrations_v2` is false, renders `fallback` (default null) with zero side effects or API requests.
- */
 export function IntegrationDetail(props: IntegrationDetailProps) {
-  const picked = useChosenManager();
   const effectiveManager = props.target.manager;
-  const storeEnabled = useStore((s) => isIntegrationsV2Active(s.assistant, effectiveManager, picked));
   const inheritedBackLabel = useIntegrationDetailBackLabel();
-  const enabled = props.integrationsV2 ?? storeEnabled;
-
-  if (!enabled) return <>{props.fallback ?? null}</>;
 
   const { target, model } = props;
   const resource = model.ref;
@@ -442,8 +423,6 @@ function BuiltinCapabilityDetail({
   onOpenSources?: (state?: string, manager?: string) => void;
 }) {
   const service = model.ref.kind === "service";
-  const isMail = service && target.id === "mail";
-  const isLarkGateway = service && target.id === "lark";
   const channelId = target.channelId ?? null;
   const connectorId = target.connectorId ?? null;
   const editService = model.canEdit("connection", "service");
@@ -457,43 +436,22 @@ function BuiltinCapabilityDetail({
     useDetailConnectors(connectorId ? [connectorId] : [], manager, model.readConnectors);
   const connector = connectors[0];
   const connectorError = connectorReadError || (connectorsLoaded && !connector ? t("settings-hubconnector.not_on_hub") : "");
-  const [reloadKey, setReloadKey] = useState(0);
-  const [mailHasAccounts, setMailHasAccounts] = useState(false);
   const [dangerAction, setDangerAction] = useState<"" | "logout" | "deleteData" | "deleteArchive">("");
   const [dangerBusy, setDangerBusy] = useState(false);
   const [dangerNotice, setDangerNotice] = useState("");
 
   const refreshAll = () => {
     model.refresh();
-    if (isMail || isLarkGateway) setReloadKey((key) => key + 1);
     void loadConnector({ fresh: true });
     if (channelId) void channelCtl.load();
   };
 
-  const title =
-    target.name ??
-    (isMail
-      ? t("settings-connectors.mail")
-      : isLarkGateway
-        ? t("settings-connectors.lark")
-        : connector?.name ?? channelCtl.detail?.name ?? (target.id === "github" ? "GitHub" : undefined));
+  const title = target.name ?? connector?.name ?? channelCtl.detail?.name ?? (target.id === "github" ? "GitHub" : undefined);
+  const description = target.description ?? channelCtl.detail?.description;
 
-  const description =
-    target.description ??
-    (isMail
-      ? t("settings-integrations.mail_description")
-      : isLarkGateway
-        ? t("settings-integrations.lark_gateway_description")
-        : channelCtl.detail?.description);
-
-  const subscriptionConnectorId = connectorId ?? (isMail ? "mail" : isLarkGateway ? "lark" : null);
-  const subscriptions = countsOf(useSubscriptionSummary(manager), (l) => l.connector === subscriptionConnectorId);
+  const subscriptions = countsOf(useSubscriptionSummary(manager), (l) => l.connector === connectorId);
   const isGitHub = connectorId !== null && isGitHubIntegration(target.id, connectorId ? [connectorId] : []);
-  const showKnowledgeScope =
-    isMail ||
-    isLarkGateway ||
-    connectorId === "larkcli" ||
-    (connector?.capabilities?.includes("history") ?? false);
+  const showKnowledgeScope = connectorId === "larkcli" || (connector?.capabilities?.includes("history") ?? false);
   const showInboxSection = model.canShow("inbox_and_sync") &&
     (showKnowledgeScope || (!!connector && connectorHasInbox(connector) && editConnectorInbox) || !!subscriptions);
   const serviceReadOnly = service && model.canShow("connection", "service") && !editService;
@@ -508,9 +466,8 @@ function BuiltinCapabilityDetail({
       (connector.status !== "ok" && connector.status !== "starting" && Boolean(connector.guide?.length))
     ),
   );
-  const showConnection = (service && editService && (isMail || isLarkGateway)) ||
-    hasConnectorConnectionContent || isGitHub || hasBinding(channelCtl.detail);
-  const soleChannelBinding = Boolean(channelId && hasBinding(channelCtl.detail) && !isMail && !isLarkGateway && !hasConnectorConnectionContent && !isGitHub);
+  const showConnection = hasConnectorConnectionContent || isGitHub || hasBinding(channelCtl.detail);
+  const soleChannelBinding = Boolean(channelId && hasBinding(channelCtl.detail) && !hasConnectorConnectionContent && !isGitHub);
   const sourceChannel = channelCtl.detail?.installed && channelCtl.detail.kind !== "app" ? channelId : null;
   const externalSources = model.externalSources([connectorId ?? "", sourceChannel ?? ""]);
   const externalProviders = useMemo(
@@ -581,8 +538,6 @@ function BuiltinCapabilityDetail({
   const slots: IntegrationDetailSlots = {
     connection: showConnection ? (
       <>
-        {isMail && editService && <Mail hideInboxSwitch manager={manager} reloadKey={reloadKey} onHasAccounts={setMailHasAccounts} />}
-        {isLarkGateway && editService && <Feishu reloadKey={reloadKey} manager={manager} />}
         {hasConnectorConnectionContent && connectorId && (
           <>
             {connectorError && (
@@ -613,14 +568,13 @@ function BuiltinCapabilityDetail({
 
     inbox: showInboxSection ? (
       <>
-        {isMail && editService && mailHasAccounts && <MailInboxSwitch key={reloadKey} manager={manager} grouped />}
         {connector && connectorHasInbox(connector) && editConnectorInbox && (
-          <ConnectorInboxBlock manager={manager} connector={connector} reload={loadConnector} onSaved={onSaved} hideDelete />
+          <ConnectorInboxBlock manager={manager} connector={connector} reload={loadConnector} onSaved={onSaved} />
         )}
-        {subscriptionConnectorId && subscriptions && (
+        {connectorId && subscriptions && (
           <IntegrationSubscriptions
             counts={subscriptions}
-            scope={{ c: subscriptionConnectorId }}
+            scope={{ c: connectorId }}
             onOpen={onOpenSources ? (st) => onOpenSources(st, manager) : undefined}
           />
         )}
@@ -628,9 +582,9 @@ function BuiltinCapabilityDetail({
       </>
     ) : undefined,
 
-    externalSources: (!isMail && !isLarkGateway && externalProviders.length > 0) || channelId ? (
+    externalSources: externalProviders.length > 0 || channelId ? (
       <>
-        {!isMail && !isLarkGateway && externalProviders.length > 0 && (
+        {externalProviders.length > 0 && (
           <div data-external-source-settings>
             <PolicySummaryGroup
               manager={manager}
@@ -989,7 +943,7 @@ function ExtensionCapabilityResource({
   const computers = !!detail?.contributes?.computer;
   const nodes = detail?.node_machines ? { field: detail.node_machines, states: detail.nodes ?? [] } : undefined;
   const launchers = useFormLaunchers(hasLauncherField(detail?.form?.fields), detail?.id);
-  const memberNames = useInstalledNames(!!detail?.extension_pack?.length);
+  const memberNames = useInstalledNames(!!detail?.extension_pack?.length, binding.client);
 
   const sharedFieldProps: Omit<FieldProps, "field" | "path"> = {
     draft,
@@ -1163,10 +1117,11 @@ function ExtensionCapabilityResource({
   ) : undefined;
 
   const setupGuide = hasSetupGuideSteps(p?.setup_guide) ? p.setup_guide : null;
-  const hasHeroBody = Boolean(p?.description || (p && runNote(p)) || setupGuide);
+  const hasHeroBody = Boolean(p?.description || p?.clients?.length || (p && runNote(p)) || setupGuide);
   const headerBody = hasHeroBody ? (
     <>
       {p?.description && <p className="text-meta leading-relaxed text-ink-2">{p.description}</p>}
+      <ExtensionClientSupport clients={p?.clients} />
       {p && runNote(p) && <p className="text-submeta text-ink-3">{runNote(p)}</p>}
       {setupGuide && (
         <div className="mt-1 flex flex-wrap items-center gap-2">
@@ -1488,7 +1443,7 @@ function ExtensionCapabilityResource({
     channel: hasChannelSection ? (
       <>
         {onOpenChannel && channelIds.length > 1 && channelIds.filter((cid) => cid !== channelId).map((cid) => (
-          <ChannelLink key={cid} id={cid} manager={binding.client.managerId} onOpen={() => onOpenChannel(cid, binding.client.managerId)} />
+          <ChannelLink key={cid} id={cid} client={binding.client} onOpen={() => onOpenChannel(cid, binding.client.managerId)} />
         ))}
         {(channelId || independentChannel) && (
           <ChannelDeliveryBlock
@@ -1534,7 +1489,6 @@ function ExtensionCapabilityResource({
             connector={c}
             reload={loadConnectors}
             onSaved={onSaved}
-            hideDelete
           />
         ))}
         {showSubscriptions && (
@@ -1697,7 +1651,7 @@ function ExtensionCapabilityResource({
             tone={sandboxWarning ? "caution" : sandbox.active ? "positive" : "default"}
             autoOpen={sandboxWarning}
           >
-            <SandboxGroup s={sandbox} id={p.id} name={p.name} assistantId={binding.client.managerId} embedded />
+            <SandboxGroup s={sandbox} id={p.id} name={p.name} client={binding.client} />
           </DisclosureRow>
         )}
 
@@ -1726,7 +1680,6 @@ function ExtensionCapabilityResource({
               onToggle={(on) => void toggleAutoUpgrade(on)}
               onUpgrade={(m, extId) => onUpgrade?.(m, extId, manager)}
               onChecked={reload}
-              embedded
               onUpgradeDetected={setDetectedUpgrade}
             />
           </DisclosureRow>
@@ -1795,7 +1748,7 @@ function ExtensionCapabilityResource({
             summary={t("settings-integrations.count", { count: p.extension_pack.length })}
           >
             <div data-pack-members className="divide-y divide-line">
-              {p.extension_pack.map((m) => <PackMemberRow key={m.id} member={m} name={memberNames[m.id]} mono />)}
+              {p.extension_pack.map((m) => <PackMemberRow key={m.id} member={m} name={memberNames.get(m.id)} mono />)}
               <SettingsHint>{t("settings-extensions.pack_footer")}</SettingsHint>
             </div>
           </DisclosureRow>
@@ -1814,7 +1767,6 @@ function ExtensionCapabilityResource({
               rules={p.handoff_rules}
               editable={editableLifecycle}
               mutate={mutate}
-              embedded
             />
           </DisclosureRow>
         )}
@@ -1826,7 +1778,7 @@ function ExtensionCapabilityResource({
           summary={aboutSummary || undefined}
         >
           <div className="divide-y divide-line">
-            <ExtensionInformationGroup d={p} embedded builtinUpdateNote={isBuiltinExtension} />
+            <ExtensionInformationGroup d={p} />
             {!p.contributions?.length && p.contributes && Object.keys(p.contributes).length > 0 && (
               <div className="divide-y divide-line">
                 <div className="px-4 pt-2.5 pb-1 text-label font-medium text-ink-3">{t("settings-extensions.provides_title")}</div>
@@ -1840,7 +1792,6 @@ function ExtensionCapabilityResource({
             {!!p.permissions?.length && (
               <Permissions
                 permissions={p.permissions}
-                embedded
                 onStopImpliedEvents={editableLifecycle ? () => setConfirmStopImpliedEvents(true) : undefined}
                 stoppingImpliedEvents={stoppingImpliedEvents}
                 stopDisabled={toggling || stoppingImpliedEvents || offline}

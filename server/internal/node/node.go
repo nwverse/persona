@@ -41,10 +41,12 @@ import (
 	"github.com/nwverse/persona/server/internal/streams"
 	"github.com/nwverse/persona/server/internal/taskworkspace"
 	"github.com/nwverse/persona/server/internal/transcript"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type Node struct {
 	cacheWarm           *assistantCachePool
+	agyOutside          agyOutsideCache // the agy processes in terminals no engine runs (agyoutside.go)
 	agyModelPool        *agyModelRunPool
 	segmentStarts       segmentStarts
 	segmentInputs       segmentInputs
@@ -61,6 +63,7 @@ type Node struct {
 	managerToolVisibility atomic.Bool
 	managerNetTunnel      atomic.Bool
 	managerRouteLeases    atomic.Bool
+	managerListPatch      atomic.Bool // the manager takes sessions.patch (sessions_sent.go)
 	routeFences           routeFenceState
 	netTunnels            netTunnelState
 
@@ -163,7 +166,8 @@ type Node struct {
 	// externalStarts contains cancelable initialization only, never the lifetime of an established conversation.
 	externalStarts externalStarts
 	// startOps tracks in-flight and completed op_ids for new-Agent starts (start_op.go, #10674).
-	startOps startOpLog
+	startOps      startOpLog
+	startRequests startRequests
 	// workspaceStarts serializes concurrent exclusive task starts per normalized workspace directory (#21106).
 	workspaceStarts workspaceStartGuard
 
@@ -226,6 +230,7 @@ type Node struct {
 	agyParentSubs   *lru[string, agyParentSubagentInfo]
 	agyReports      map[string]agyHookReport  // pane -> what its agy hook last said (agyhooks.go)
 	agyBound        map[string]agyPaneBinding // herdr pane -> last accepted non-subagent agy conversation (agypane.go)
+	agyCleared      map[string]string         // pane -> previous conversation to ignore after a fresh start
 	agyRoots        agyRootsState             // agy data directories besides the default (agyroots.go)
 	agyTitles       *agyTitleBook             // agy's own conversation titles, as last read (agytitle.go)
 	// pumping: the shared watch pump runs (session_watch.go watchPump); it stops when watches is empty.
@@ -302,6 +307,8 @@ type Node struct {
 	codexQueues    *codexQueueCache          // short-TTL app-server queue text projection (#21867)
 	codexHooks     map[string]codexHookState // session -> last observation, under mu
 	codexHookPanes map[string]string         // pane -> observed Codex session, under mu
+
+	foregroundStall foregroundStallWatch
 
 	// Injectable daemon lifecycle command; nil uses the installed Codex CLI.
 	codexDaemonRestart func(context.Context, string) error
@@ -403,6 +410,9 @@ type Node struct {
 	// manager to take back; onPeer is told the connection's peer once it is made.
 	resumeWindow time.Duration
 	onPeer       func(*rpc.Peer)
+	// unread: what the connection this one replaced wrote that its manager may not have read, for a next manager
+	// that asks for it (unread_carry.go); nil without one.
+	unread *unreadCarry
 	// hookOut sends a resident node's hook events without holding the hooks (hook_outbox.go).
 	hookOut hookOutbox
 	// replayed is closed once what standby took while no manager was connected went to this one (spool_replay.go): new
@@ -717,7 +727,8 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer) error {
 	defer n.closeFulls()           // none of the web's full herdr clients outlives this hub connection (fullclient.go)
 	defer n.closeAgyModelRunPool() // tear down any warm agy acp model.run worker before Serve exits (modelrun_agy_pool.go)
 	n.peer.OnEvent = func(event string, params json.RawMessage) {
-		if !n.onMCPWait(event, params) && !n.streams.Event(event, params) && !n.onFullEvent(event, params) && !n.onRouteFenceEvent(event, params) {
+		if !n.onMCPWait(event, params) && !n.streams.Event(event, params) && !n.onFullEvent(event, params) && !n.onRouteFenceEvent(event, params) &&
+			!n.onSessionsResync(event) {
 			n.onTerminalEvent(event, params)
 		}
 	}
@@ -1146,7 +1157,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		WorkspaceID             string             `json:"workspace_id"`
 		WorkspaceLabel          string             `json:"workspace_label"`
 		ReopenWorktreeWorkspace bool               `json:"reopen_worktree_workspace"`
-		NameHint                string             `json:"name_hint"` // session.start: what a start whose first message goes after it is named after (claudedesktop_new.go)
+		NameHint                string             `json:"name_hint"` // session.start: what a start whose first message goes after it is named after (codexapp_new.go)
 		Text                    string             `json:"text"`
 		SkillOwner              string             `json:"skill_owner"` // manager-owned identity for explicit skill selections
 		Images                  []proto.Image      `json:"images"`
@@ -1270,6 +1281,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
 	}
+	if webBundleSessionReserved(p.SessionID, p.ResumeSessionID, p.NewSessionID) {
+		return nil, errWebBundleReviewSession
+	}
 	if !routeEpochChecked(ctx) {
 		fenceSID := p.SessionID
 		if fenceSID == "" && devicewire.IsSessionStart(method) {
@@ -1353,6 +1367,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			p.Text, params = noted, withParam(params, "text", noted)
 		}
 	}
+	clearPreviousID := wireids.SessionID(p.SessionID)
 	if isCodexWaitID(p.SessionID) && (strings.HasPrefix(method, "session.") || strings.HasPrefix(method, "terminal.")) {
 		// A Codex opened with no first message (codex_waiting.go): the thread it became since the client looked, or
 		// what its row answers while it waits.
@@ -1475,6 +1490,18 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 		}
 		ctx = withSessionRoute(ctx, route)
+	}
+	if method == nodeproto.MethodSessionClear {
+		var clear devicewire.SessionClearParams
+		if err := json.Unmarshal(params, &clear); err != nil {
+			return nil, err
+		}
+		result, err := n.clearSession(ctx, p.SessionID, clear.Title)
+		if err != nil {
+			return nil, err
+		}
+		result.PreviousSessionID = clearPreviousID
+		return result, nil
 	}
 	// A session a connected runtime lists is the runtime's, also when its thread is in this machine's own Codex inventory
 	// (a Codex CLI process the runtime hosts): its calls go on to the runtime below, unless a manager-leased route
@@ -1628,6 +1655,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				return res, err
 			}
 		}
+		if pane == "" { // an agy in a terminal no engine runs, started with a token the node can read (agyoutside.go)
+			if res, err, handled := n.agyOutsideCall(ctx, method, p.SessionID, params, paneMessage{Text: p.Text, Images: p.Images, Source: p.MessageSource}); handled {
+				return res, err
+			}
+		}
 		return nil, refusal(codeAgyInTerminal, i18n.T(i18n.Default, "rpc-errors.agy_in_terminal"), nil)
 	} else if h, err := n.runtimeFor(ctx, method, p.SessionID); err != nil {
 		return nil, err
@@ -1682,10 +1714,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				n.managerToolVisibility.Store(slices.Contains(q.ManagerFeatures, nodeproto.ToolVisibility))
 				n.managerNetTunnel.Store(slices.Contains(q.ManagerFeatures, nodeproto.NetTunnel))
 				n.managerRouteLeases.Store(slices.Contains(q.ManagerFeatures, nodeproto.SessionRouteLeases))
+				n.managerListPatch.Store(slices.Contains(q.ManagerFeatures, nodeproto.SessionListPatch))
 			})
 			if q.RouteEpochPrefix != "" {
 				n.noteRouteEpochPrefix(q.RouteEpochPrefix)
 			}
+			n.writeUnread(ctx, q.Replay) // before the answer: the last manager's unread events come first
 		}
 		return n.info(ctx), nil
 	case "herdr.server.start": // the "Start" button beside "herdr is not running" (herdrstart.go)
@@ -2094,6 +2128,34 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case "session.start.options":
 		return n.workSessionOptions(ctx, p.Name, p.ConfiguredAgent, p.Host, p.Configured, true)
 	case "session.start", devicewire.MethodStartWorkSession:
+		startKey := proto.StartIdempotencyKey(p.IdempotencyKey)
+		if startKey == "" && p.OpID != "" && p.ResumeSessionID == "" && p.InPane == "" {
+			key := proto.StartIdempotencyKey(p.OpID)
+			if _, err := key.IssuedAt(); err == nil {
+				startKey = key // same reservation even through an older manager
+			}
+		}
+		if startKey != "" {
+			if p.ResumeSessionID != "" || p.InPane != "" {
+				return nil, refusal("invalid_params", "idempotency_key requires a new Agent", nil)
+			}
+			receipt, finish, err := n.beginStartRequest(ctx, startKey)
+			if err != nil {
+				return nil, err
+			}
+			if receipt != nil {
+				if receipt.Error != nil {
+					return nil, receipt.Error
+				}
+				return receipt.Result, nil
+			}
+			defer func() {
+				if err := finish(result, &resultErr); err != nil {
+					n.logf("could not finalize Agent start receipt: %v", err)
+					result, resultErr = nil, unknownStartOutcome()
+				}
+			}()
+		}
 		var modelAliases *proto.ModelAliases
 		if err := p.ModelAliases.Validate(); err != nil {
 			return nil, err
@@ -2372,7 +2434,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return withInstead(res, err, instead)
 		}
 		if method == "session.start" {
-			if s, err, ok := n.startInDesktopApp(ctx, rp, p.NameHint); ok { // a new session in Claude's desktop app (claudedesktop_new.go)
+			if s, err, ok := n.startInDesktopApp(ctx, rp); ok { // a new session in Claude's desktop app (claudedesktop_new.go)
 				return n.creationResult(s, err, p.ResumeSessionID, p.CreationID, p.Incarnation, taskSpace)
 			}
 		}
@@ -3655,6 +3717,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		n.forgetCacheWarm(p.SessionID)
 		var closeParams struct {
 			Force bool `json:"force"`
+			// TerminalToken: the user confirmed closing what a refusal said the stopped Agent's terminal holds now
+			// (its close_token, close_occupant.go, #22965).
+			TerminalToken string `json:"terminal_token"`
 		}
 		_ = json.Unmarshal(params, &closeParams)
 		if closeParams.Force {
@@ -3680,7 +3745,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		defer release()
 		unlock := n.typing.lock(p.SessionID)
 		defer unlock()
-		return ok(n.close(ctx, p.SessionID))
+		return ok(n.close(withCloseTerminalToken(ctx, closeParams.TerminalToken), p.SessionID))
 	case "session.archive", "session.unarchive": // the tool's own archive (archive.go); a runtime's answers above
 		if method == "session.archive" {
 			n.forgetCacheWarm(p.SessionID)

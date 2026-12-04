@@ -475,8 +475,8 @@ items:
         status: gap
         note: "`RustContinuityAdapter.kt` exists and runs in DEBUG/tests, but Release `ContinuityAdapters.kt` hardcodes `KotlinContinuityAdapter`."
       harmony:
-        status: gap
-        note: "`CoreProjections.ts`, `NativeCore.ets`, `PersonaCore.ts`, and `AgentListAdapter.ts` consolidate 8 production projection entry points onto `native/app-core` (`libpersona_core_ohos.so`), while full chat continuity and cold recovery remain on native ArkTS (`TranscriptModel.ets`)."
+        status: shipped
+        note: "`CoreContinuityDriver.ts`, `NativeCore.ets`, `PersonaCore.ts`, and `TranscriptModel.ets` drive production chat continuity, gap-fill recovery, `ListOp` item deltas, and snapshot continuity through `native/app-core` (`libpersona_core_ohos.so`), alongside `CoreProjections.ts` and `AgentListAdapter.ts`."
     exit_bar: iOS, Android, and Harmony Release builds drive production chat continuity and recovery through `native/app-core` with zero shadow parity regressions.
     evidence:
       issues: [6793]
@@ -486,10 +486,49 @@ items:
         - apple/Packages/PersonaCore/Sources/PersonaCore/CoreContinuityShadow.swift
         - android/core/data/src/release/kotlin/persona/core/data/ContinuityAdapters.kt
         - android/core/data/src/main/kotlin/persona/core/data/RustContinuityAdapter.kt
+        - harmony/entry/src/main/ets/core/CoreContinuityDriver.ts
         - harmony/entry/src/main/ets/core/CoreProjections.ts
         - harmony/entry/src/main/ets/core/PersonaCore.ts
+        - harmony/entry/src/main/ets/core/AgentListAdapter.ts
         - harmony/entry/src/main/ets/platform/NativeCore.ets
+        - harmony/entry/src/main/ets/models/TranscriptModel.ets
         - docs/plans/plan-rust-core.md
+
+  - id: extension-client-platforms
+    title: Extension client platforms and declarative fallback pages
+    priority: P2
+    kind: feature
+    client_changes:
+      - Send the rendering platform when discovering and opening extension pages.
+      - Show declared client platforms with the existing marketplace and management actions.
+    impact: People can install and manage extensions across devices and open compatible pages from the same navigation entry.
+    rollout: Optional manifest fields and additive response metadata. Undeclared extensions keep the same behavior on every client.
+    clients:
+      server:
+        status: shipped
+        note: The manager negotiates discovery and page routing, and projects the selected release's client platforms.
+      web:
+        status: shipped
+        note: The marketplace and installed details show supported clients, and direct links display the hub's unsupported-device notice.
+      ios:
+        status: gap
+        note: Existing iOS request metadata enables server-side filtering and fallback. The native marketplace does not show platform badges yet.
+      android:
+        status: gap
+        note: Existing Android request metadata enables server-side filtering and fallback. The native marketplace does not show platform badges yet.
+      harmony:
+        status: n/a
+        note: The extension platform contract does not declare Harmony as a separate renderer.
+    desktop_note: The desktop shell uses the Web platform. The contract accepts mac for native Mac renderer requests.
+    exit_bar: Native clients display platform support while preserving their existing install and management actions.
+    evidence:
+      issues: [22675]
+      paths:
+        - schema/extension/manifest.schema.json
+        - server/internal/extmgr/extension_ui.go
+        - server/internal/extmgr/extension_market_catalog.go
+        - web/src/views/settings/ExtensionClientSupport.tsx
+        - docs/extensions/extensions.md
 
   - id: extension-compose-handoff
     title: "`persona://compose` extension action handoff into scoped editable drafts"
@@ -664,11 +703,11 @@ items:
         status: gap
         note: No watches screen yet; follow-up issue linked from #21594.
       harmony:
-        status: gap
-        note: No watches screen yet; follow-up issue linked from #21594.
+        status: shipped
+        note: "`AssistantWatches.ts`, `AssistantWatchesModel.ets`, and `AssistantWatchesPage.ets` add the Watching for you screen under Settings › Assistant and next to Scheduled Tasks with sticky per-manager routing and `assistant_watches` reloads."
     exit_bar: Android and HarmonyOS list, pause, resume and delete watches against the same hub routes with the same plain-language labels.
     evidence:
-      issues: [21594]
+      issues: [21594, 22696]
       paths:
         - server/internal/assistant/external_watches_routes.go
         - server/internal/assistantwire/external_watches.go
@@ -676,3 +715,7 @@ items:
         - apple/Persona/Views/Assistant/AssistantWatches.swift
         - apple/Persona/Views/Assistant/AssistantWatchesView.swift
         - docs/apple/ios.md
+        - harmony/entry/src/main/ets/core/AssistantWatches.ts
+        - harmony/entry/src/main/ets/models/AssistantWatchesModel.ets
+        - harmony/entry/src/main/ets/components/AssistantWatchesPage.ets
+        - harmony/tests/wave31a-watching-for-you.test.mjs

@@ -88,6 +88,22 @@ background's change count is left as it is (a request neither spends nor resets 
 cooldown are cleared by a successful request, and a failed request records nothing. Requests for one session
 share one model call. Persona's own conversations are refused.
 
+**Named after a start in Claude's desktop app (#13728).** A session the `claude-desktop` launcher starts is seeded
+under its folder's name, never its first message (`docs/integrations/claude-integration.md`, "New sessions in the
+desktop app"). When the hub's `session.start_ended` carries it (`started`, an app's start), or the manager's own
+`session.start` made it (`agent_start`, `dispatch_start` and its other starts: `desktopStartCalled`), the manager names
+it in the background from the start's first message or name hint (at most 2,000 characters), with the same prompt,
+model and validity check as the background pass
+(`agentNameFromDialogue`, `desktop_start_naming.go`); the dialogue is not read, so the seed's `/rename` line cannot
+name it. The start has already been answered, and it has no tab, so no tab name is asked for it
+(`agentTabNameStart`). The result is recorded as a requested name over the placeholder:
+it is published with `title_source: "auto"`, holds until the native title changes or the user renames the session,
+and nothing is typed into the session. It respects the automatic-naming switch. Reports of one start, and an
+**Auto Rename** request meanwhile, share one model call; a session already named or renamed by hand is not asked
+about again, and a rename in Claude during the call wins. When the model is not set up, fails, times out or returns
+an unusable name, the placeholder stays, the static reason is logged and kept as `last_failure`, and nothing retries
+on its own: **Auto Rename** names it from the dialogue later.
+
 The assistant-only `agent_autoname` tool is a narrow second entry to that same request, for an explicitly requested
 name in a Persona conversation. It accepts only an exact machine and full session id, never a URL, credential or
 arbitrary request. The usual assistant-source check applies, so a task Agent cannot call it. Every invocation asks
@@ -494,6 +510,43 @@ A GitHub extension may opt into machine-readable polling with the read tool `git
 - Remove a card (without sending anything) when the Agent resumes work (you replied directly on the computer or in the App), a new turn starts, the session disappears, or 24 hours pass without an answer.
   - *A new turn* includes a later turn whose start Persona did not hear of: its triage replaces the session's earlier card, so a session has one card at a time.
   - *The session disappears* means it has been missing from its computer's list for 10 minutes while the computer is online and listing, or its computer refused an answer because it no longer has the session (#6709). The wait covers a node, an engine's bridge or the engine itself coming back and listing the session again. An engine away for longer takes its sessions' cards with it, and the turn's work line stays on the session for when it is back. Before #6709 a Paseo Agent's id moved with each fork Paseo made of its Claude session, and every API error left a card under an id nothing listed any more ([paseo.md](../integrations/paseo.md) "Session IDs").
+
+### Unanswered questions: go on with best judgment
+
+An Agent's question nobody answers keeps the Agent blocked: a supervised task's question parks with its supervisor
+(`docs/assistant/unified-entry.md` "Asks go to the supervisor first"), a Claude Code hook card goes back to the terminal
+after its 30 minutes, and the task is eventually stopped as stalled. For an ordinary question (which approach, which
+default, what to call something) the Agent can go on with its own judgment instead (#20507).
+
+- **Switch**: `assistant.question_timeout_minutes` (`persona_settings`, approved on the phone; `question_timeout_minutes`
+  in `GET/PUT /api/v1/assistant`), a whole number from 0 to 1440. **0, off, is the default**: going on without an answer
+  changes what the Agent does and costs its tokens. 30 is a reasonable value.
+- **What it does**: an Agent's question still unanswered that many minutes after it was asked is answered by the manager,
+  each question with `prompts/agents/question_timed_out.md` in the owner's language: nobody answered within N minutes, do
+  not wait, go on with your best judgment and state the assumption you made. The card closes with `answered_by:
+  "timeout"` and a `reason` (history `ended_by` `timeout`), so it is never the user's answer, allow or decision; a closed
+  channel card says nobody answered in time. An `ask_timed_out` work event records it (`GET /api/v1/agents/work/stats`
+  `actions`). The Agent's transcript shows the answer, and its next reply states the assumption.
+- **Only Agents' ordinary questions**: Claude Code's `AskUserQuestion` and Codex's `request_user_input`, whose answer
+  may be any text, waited on by their hook or runtime. Never: tool approvals, plans, terminal dialogs (a Codex TUI's
+  included), forms, passwords and MCP elicitations, the assistant's own `ask_user` and the manager's own cards, other
+  runtimes' questions, private cards, cards with a decision class (the six kinds, `card_layers.go`), questions a
+  supervisor escalated to the owner (`ask_escalate`) or the assistant left to the owner with context, ones the asker
+  said cannot be undone, and a question in a turn the owner started with no open task supervising its session
+  (`owner_turn_question`). A question whose turn cannot be read (a message typed in the terminal, a transcript not
+  read) is not known to be anyone else's: it waits, and is read again five minutes later. An ordinary question the
+  owner gets straight because of `assistant.agent_card_supervision` (`agent_cards_to_owner`,
+  `docs/assistant/unified-entry.md` "Agents' cards to the owner") is not one of their decisions by what it asks, and
+  goes on like the others.
+- **When**: the manager's card check (every 30 seconds) answers a question once `created_at` plus the setting has
+  passed, or one minute before the card's own deadline when that comes first, so a hook card is answered before it goes
+  back to the terminal; the message names the minutes it actually waited. Both times are kept with the card, and a
+  restart restores pending resumable cards with them, so the first check after a restart answers what came due
+  meanwhile. Turning the setting on applies to questions already waiting too.
+- **Answers first win**: the timeout claims the card the way any answer does (`resolve`, under the fleet lock). An
+  answer from the owner, a supervisor or the assistant that came first stays, and a later one finds the card answered.
+
+Code: `server/internal/assistant/ask_timeout.go`; tests `ask_timeout_test.go`.
 
 ## Repeated tool calls
 

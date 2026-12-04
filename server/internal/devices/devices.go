@@ -90,7 +90,9 @@ type Options struct {
 	// OnEvent sees each of the node's events before the hub does (handled: not passed on).
 	Own         func(ctx context.Context, machine string) map[string]json.RawMessage
 	OnConnected func(machine string)
-	OnEvent     func(machine, event string, params json.RawMessage) (handled bool)
+	// OnResumed is told when a previously lost transport becomes usable again.
+	OnResumed func(machine string)
+	OnEvent   func(machine, event string, params json.RawMessage) (handled bool)
 	// DialNode replaces every way to a machine's node with a connection to an in-process one (tests; nil for a
 	// machine: its own ways).
 	DialNode func(machine string) func(context.Context) (net.Conn, error)
@@ -144,6 +146,7 @@ type Devices struct {
 	net        netBridge     // tunnels between computers bridged in memory (net_bridge.go)
 	held       heldBook      // the owner's messages held for Agents whose computer is away (held.go)
 	heldStarts heldStartBook // the owner's new-Agent starts held while their computer is away (held_starts.go)
+	replay     replayBook    // where the nodes' events were read, handed to the next manager (replay.go)
 
 	mu    sync.Mutex
 	cfg   devicewire.Config
@@ -315,6 +318,11 @@ func (d *Devices) Run(ctx context.Context) error {
 	d.links.closeAll("manager stopping")
 	stopMachines()
 	d.workers.Wait()
+	// Every machine's connection ended now (Machine.detach noted where each was read): the next manager asks the
+	// nodes for what came after (replay.go).
+	rctx, rcancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	d.saveReplay(rctx)
+	rcancel()
 	d.closeTailcat()
 	return ctx.Err()
 }

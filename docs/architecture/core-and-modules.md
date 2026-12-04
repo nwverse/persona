@@ -111,7 +111,7 @@ missing quietly.
 | `settings` | Yes | `Host.AddSetting(modapi.Setting)`: the module says what a value means (`Value`, `Check`, `Describe`); the core keeps it stored, lists it in `persona_settings` and asks the owner to approve a change |
 | `feature` | Yes | The manifest value is `module.<id>`. While the module is loaded it joins the manager hello's `features`; the hub forwards it while that default manager is connected. Every built-in module declares it, and the manager announces the client-only modules' flags itself (below) |
 | `hub_routes` | Yes | `Host.AddHubRoute(pattern, handler)`: the assistant serves the declared `METHOD /api/v1/…` route only while the module is loaded |
-| `mcp_tools` | Yes | `Host.AddMCPTool(modapi.MCPTool)`: the assistant lists and dispatches the declared tool only while the module is loaded ("Assistant tools" below) |
+| `mcp_tools` | Yes | `Host.AddMCPTool(modapi.MCPTool)`: the assistant lists and dispatches the declared tool only while the module is loaded ("Assistant tools" below). A module whose tools run through its own provider seam instead passes the manifest names to that seam's `Provide` and lists them through the seam's switch-aware `Tools` (the knowledge-history module's `kb_history_*` via `knowledgeuihost.Tools`) |
 | `background_jobs` | Yes | `Host.AddBackgroundJob(name, run)`: `Service.Run` starts the declared loop under its context; an absent module starts none |
 | `schedules`: `facts` | Yes | `Host.AddScheduleFacts(modapi.ScheduleFacts)`: the wait rules and `ScheduleFactsRunner` for scheduled routines with facts or reports, using narrow `Host` ports (`Tasks`, `Todos`, `Inbox`, `Later`, `Schedule`, `Feed`, `Delivery`, `DayRecap`, `Prompts`) |
 | `schedules` (others), `prompt_sections`, `db_migrations`, `i18n_namespaces`, `node_programs`, `channel_kinds`, `frame_handlers`, `push_categories`, `shell_places`, `chat_card_kinds`, `composer_actions`, `chat_accessories` | Not yet | Declared but not served: each gets a `Host` method when its first module moves (#13408 remaining work, #13400 to #13403) |
@@ -386,6 +386,7 @@ The iMessage connector (`server/internal/modules/imessage`, #13936) is the same 
 the reader of a Mac's Messages runs in that Mac's node. The manager reaches the connector through the contract
 `server/internal/imessagewire` (the id, manager.json's `imessage` section, the `Caller` and its errors, the `Remote`
 interface it drives) and the port `server/internal/extmgr/imessageport`, which `server/internal/modules/all` fills.
+`imessagewire` also holds the reader's page and status shapes (`reader.go`), which the manager decodes.
 The node reaches the module's handler of the hub's `connector.*` RPCs (`imessage.ServeLocal`) through the port
 `server/internal/node/imessageport`, which the node's composition root `server/internal/modules/all/node` fills;
 `server/internal/nodecmd` links that root (it is listed in `testdata/module_roots.txt`, and a root may import either
@@ -398,6 +399,29 @@ Messages connector or extension (`TestManagerWithoutIMessage` runs both ways), s
 call, and a node whose hub announces no `module.imessage` answers as a computer without Messages. "Builds without the connector
 modules" in `scripts/ci/server.sh` runs with `persona_without_imessage` too, and `scripts/ci/core-only-smoke.py`
 checks that a core-only hub has no `imessage` extension.
+
+The same id is also the seam for the official Messages package (#16271): the manager keeps one connector of id
+`imessage` at a time, including during the hand-off. The module Remote (`imessagewire.Remote` through `imessageport`)
+is built only while the registry's `imessage` row is the compiled-in built-in or absent; the manager.json
+`imessage.machine` fallback applies only in that state. An installed row of the same id makes the generic extension
+path register the package's `*proc.Conn`; the module Remote is retained until that connector passes validation and is
+then swapped atomically by `addExtensionConnector` through `connector.Registry.Replace` (one registry lock covers the
+old entry's removal and the new entry's insertion), so concurrent readers never see zero or two connectors and a
+failed registration leaves the Remote serving; `applyIMessage`'s non-built-in branch leaves the Remote in place for
+the ordering where the row reconciliation runs before the package connector is built. The reverse package ->
+built-in rollback is the same atomic swap in the other direction: `removeExtensionConnector` keeps the package
+`*proc.Conn` registered for a restorable rollback (module present, built-in row, a Mac configured) and, after
+releasing the per-id connector lock, `applyIMessage` builds the module Remote and replaces the incumbent through
+`Registry.Replace` under one registry lock, so concurrent `All`/`Get` readers never observe zero connectors during
+the rollback (the concurrent `TestIMessageProviderConnectorRollbackNeverZeroOrTwo` sampler holds it under `-race`);
+removals that cannot restore the built-in use the ordinary `Registry.Remove`. Only the
+approved official provider (`approvedIMessageProvider` in `server/internal/extmgr/imessage_provider.go`: the official
+market with the current or retired official signing key) is admitted like the built-in — its connector is not marked
+as an extension-triage source, so its Inbox items enter as the built-in's did, and the connectors list and
+Integration reads label the row as the `imessage` extension with no account auth; a non-official row of the same id
+keeps the ordinary extension triage. The lock order is the Messages settings lock before the per-id connector
+change lock. The node-side hand-off of the reader and the scoped node calls are described in
+`docs/extensions/extensions.md` ("Programs running on computers").
 
 The `lark` module (#13404) is of the same kind as mail: code the manager runs in process, which the extension host
 drives. The core declares what it needs of the Feishu / Lark bot's client in `server/internal/botport` (the client's REST calls,
@@ -821,7 +845,14 @@ both core data, and the evolution guide keeps reading existing data in the core.
   in the standard library's, the knowledge base's and the contracts' types). `server/internal/modules/all/knowledgehistory.go`
   provides it under `!persona_without_knowledge_history && !persona_without_knowledge_ui && !persona_core_only` (the
   old tag still leaves it out), through a `moduleswitch.Port`; the assistant makes one layer per manager
-  (`internal/assistant/knowledge_ui.go`, `loadKnowledgeUI`) unless the `modules` row switches it off. The layer keeps
+  (`internal/assistant/knowledge_ui.go`, `loadKnowledgeUI`) unless the `modules` row switches it off. The module
+  declares its four assistant tools (`kb_history_plan`, `kb_history_status`, `kb_history_stop`,
+  `kb_history_resume`) in its `module.json` `mcp_tools`; the composition root passes those names to
+  `knowledgeuihost.Provide`, and the core lists their unchanged prompt definitions through
+  `knowledgeuihost.Tools(switch)` in `assistant/tools.go` and routes each call to the layer via
+  `historyTool` (the space `NoKBWrite` guard runs first and still refuses the three writes). `Tools` is static per
+  build and switch and needs no layer, so tool discovery before `New` builds the layer lists the tools exactly as the
+  switch says; the names are reserved against kernel modules in `reservedCoreToolNames`. The layer keeps
   the import's shared state (one call in flight, the source running, the process's instance); the core keeps the
   loop that wakes it on the knowledge base's schedule (`kbhistory_service.go`), the selection itself and its
   candidates route, which asks the layer for the chats and what each would be read as.

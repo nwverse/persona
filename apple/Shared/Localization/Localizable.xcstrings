@@ -25,6 +25,121 @@
       },
       "extractionState": "manual"
     },
+    "%@ holds %@ processes that ended but were never cleaned up.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ holds %2$@ processes that ended but were never cleaned up."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ が、終了したまま回収されていないプロセスを %2$@ 個抱えています。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ 留着 %2$@ 个已经结束却没有回收的进程。"
+          }
+        }
+      }
+    },
+    "%@ of %@ [Machine Limits]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ of %2$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ / %2$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ / %2$@"
+          }
+        }
+      }
+    },
+    "Disk almost full · %@ free": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Disk almost full · %1$@ free"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ディスクがほぼ満杯 · 空き %1$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "磁盘快满 · 剩 %1$@"
+          }
+        }
+      }
+    },
+    "Every program the computer's user runs, Agents and their tools included, counts toward a limit set for that user (or for the service Persona runs as). At the limit nothing new can start: Agents fail to start, and commands inside them fail.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Every program the computer's user runs, Agents and their tools included, counts toward a limit set for that user (or for the service Persona runs as). At the limit nothing new can start: Agents fail to start, and commands inside them fail."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコンピューターのユーザーが実行するすべてのプログラム（Agent とそのツールを含む）は、そのユーザー（または Persona が動くサービス）に設定された上限に数えられます。上限に達すると何も起動できず、Agent の起動もその中のコマンドも失敗します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台电脑上这个用户跑的每个程序（包括 Agent 和它们用的工具）都算在给这个用户（或 Persona 所在的服务）设的上限里。到了上限就什么都起不来：Agent 启动失败，Agent 里的命令也会失败。"
+          }
+        }
+      }
+    },
+    "Files Persona has open": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Files Persona has open"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona が開いているファイル"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona 打开的文件"
+          }
+        }
+      }
+    },
     "Fill Passwords Into an App?": {
       "comment": "The hand-off card's title when computer_run fills a sign-in into an app on a Mac (#20352).",
       "localizations": {
@@ -72,6 +187,236 @@
         }
       },
       "extractionState": "manual"
+    },
+    "History [Inbox]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "History"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "履歴"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "记录"
+          }
+        }
+      }
+    },
+    "Inbox or History [Inbox]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Inbox or History"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "受信トレイまたは履歴"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收件箱或记录"
+          }
+        }
+      }
+    },
+    "Nothing here is waiting on you. [Notifications]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nothing here is waiting on you."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "対応を待っているものはありません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这里没有在等你的事。"
+          }
+        }
+      }
+    },
+    "Persona doesn't start new Agents here until this is resolved.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona doesn't start new Agents here until this is resolved."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解決するまで、Persona はここで新しい Agent を起動しません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这个问题解决之前，Persona 不会在这里启动新的 Agent。"
+          }
+        }
+      }
+    },
+    "Persona on this computer keeps a file open for every terminal, connection and log, up to a limit. At the limit it can't open more: new Agents and terminals fail.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Persona on this computer keeps a file open for every terminal, connection and log, up to a limit. At the limit it can't open more: new Agents and terminals fail."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコンピューターの Persona は、ターミナル・接続・ログごとにファイルを開いており、それには上限があります。上限に達すると新しく開けず、新しい Agent やターミナルが失敗します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台电脑上的 Persona 给每个终端、连接和日志各开着一个文件，有个上限。到了上限就开不了新的：新的 Agent 和终端都会失败。"
+          }
+        }
+      }
+    },
+    "Processes": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Processes"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロセス"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "进程"
+          }
+        }
+      }
+    },
+    "Quit %@ (or restart the computer) to free its ended processes. If it keeps happening, update %@ or raise the limit for that user or service.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quit %1$@ (or restart the computer) to free its ended processes. If it keeps happening, update %2$@ or raise the limit for that user or service."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ を終了して（またはコンピューターを再起動して）回収されていないプロセスを解放してください。何度も起きる場合は、%2$@ を更新するか、そのユーザーまたはサービスの上限を引き上げてください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "退出 %1$@（或者重启电脑）来释放它没回收的进程。如果经常这样，更新 %2$@，或者调高这个用户或服务的上限。"
+          }
+        }
+      }
+    },
+    "Quit programs you don't need, or restart the computer. If it keeps happening, raise the limit for that user or service.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Quit programs you don't need, or restart the computer. If it keeps happening, raise the limit for that user or service."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不要なプログラムを終了するか、コンピューターを再起動してください。何度も起きる場合は、そのユーザーまたはサービスの上限を引き上げてください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "退出不用的程序，或者重启电脑。如果经常这样，调高这个用户或服务的上限。"
+          }
+        }
+      }
+    },
+    "Restart Persona on this computer.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Restart Persona on this computer."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このコンピューターで Persona を再起動してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在这台电脑上重启 Persona。"
+          }
+        }
+      }
+    },
+    "Shows why and what to do": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shows why and what to do"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原因と対処法を表示します"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示原因和处理办法"
+          }
+        }
+      }
     },
     "Start Fresh (/clear)": {
       "extractionState": "manual",
@@ -1371,6 +1716,52 @@
         }
       }
     },
+    "Too many open files": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Too many open files"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "開いているファイルが多すぎます"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开的文件太多"
+          }
+        }
+      }
+    },
+    "Too many processes": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Too many processes"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プロセスが多すぎます"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "进程太多"
+          }
+        }
+      }
+    },
     "Weekly Review Meeting": {
       "comment": "Weekly review meeting call (#19127, docs/assistant/weekly-review.md \"On the iPhone\").",
       "extractionState": "manual",
@@ -1395,6 +1786,52 @@
         }
       }
     },
+    "What You Can Do": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "What You Can Do"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "できること"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可以怎么做"
+          }
+        }
+      }
+    },
+    "What's Wrong": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "What's Wrong"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "何が起きているか"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "出了什么问题"
+          }
+        }
+      }
+    },
     "When you book a time to go through a review, Persona calls your iPhone then. If you miss it, Persona doesn’t call again.": {
       "comment": "Settings › Weekly Review: the review meeting's call (#19127).",
       "extractionState": "manual",
@@ -1415,6 +1852,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "约好时间一起过回顾时，Persona 会在那个时间给你的 iPhone 打电话。没接到也不会再打。"
+          }
+        }
+      }
+    },
+    "Why [Machine Limits]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Why"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原因"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原因"
           }
         }
       }
@@ -66521,6 +66981,121 @@
       },
       "extractionState": "manual"
     },
+    "Close This Terminal Anyway": {
+      "comment": "Stop and Close sheet: the button that closes a stopped Agent's terminal after the computer said it holds something else now (#22965)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close This Terminal Anyway"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "それでもこのターミナルを閉じる"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仍然关闭这个终端"
+          }
+        }
+      }
+    },
+    "Closing it anyway ends what runs in that terminal now.": {
+      "comment": "Stop and Close sheet: under the computer's words for what the stopped Agent's terminal holds now, before Close This Terminal Anyway (#22965)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Closing it anyway ends what runs in that terminal now."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "それでも閉じると、そのターミナルで今動いているものは終了します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仍然关闭会结束这个终端里现在运行的东西。"
+          }
+        }
+      }
+    },
+    "Closing it anyway quits that conversation and closes its terminal. Its chat history stays on the computer.": {
+      "comment": "Stop and Close sheet, under the computer's words for what the stopped Agent's terminal holds now: what Close This Terminal Anyway ends (#22965): another conversation",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Closing it anyway quits that conversation and closes its terminal. Its chat history stays on the computer."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "それでも閉じると、その会話を終了してターミナルを閉じます。会話の記録はコンピューターに残ります。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仍然关闭会退出那个对话并关闭终端，它的对话记录会保留在电脑上。"
+          }
+        }
+      }
+    },
+    "Closing it anyway stops %@ and closes its terminal. Anything it hasn't saved is lost.": {
+      "comment": "Stop and Close sheet, under the computer's words for what the stopped Agent's terminal holds now: what Close This Terminal Anyway ends (#22965): a program the shell runs (vim, a server)",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Closing it anyway stops %1$@ and closes its terminal. Anything it hasn't saved is lost."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "それでも閉じると、%1$@ を止めてターミナルを閉じます。保存していない内容は失われます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仍然关闭会停掉 %1$@ 并关闭终端，它没保存的内容会丢失。"
+          }
+        }
+      }
+    },
+    "Closing it anyway closes that idle command line. Nothing runs in it.": {
+      "comment": "Stop and Close sheet, under the computer's words for what the stopped Agent's terminal holds now: what Close This Terminal Anyway ends (#22965): an idle command line",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Closing it anyway closes that idle command line. Nothing runs in it."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "それでも閉じると、その空いたコマンドラインを閉じます。中で動いているものはありません。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仍然关闭只会关掉这个空闲的命令行，里面没有在运行的东西。"
+          }
+        }
+      }
+    },
     "Couldn't stop it. The tab is still open; try again.": {
       "localizations": {
         "en": {
@@ -87194,24 +87769,24 @@
         }
       }
     },
-    "For all your devices. When on, questions, approvals, decisions only you can make, your reminders and the main conversation's notices still notify you; task results, “Please verify” requests and other conversations' notices wait for the briefing and Held Pushes, and finished agents stay silent.": {
+    "For all your devices (on by default). Questions, approvals, decisions only you can make, reminders you asked for and urgent alerts notify you; routine progress, task results and “Please verify” requests wait for the briefing and Notifications, and finished agents stay silent in Notifications.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "For all your devices. When on, questions, approvals, decisions only you can make, your reminders and the main conversation's notices still notify you; task results, “Please verify” requests and other conversations' notices wait for the briefing and Held Pushes, and finished agents stay silent."
+            "value": "For all your devices (on by default). Questions, approvals, decisions only you can make, reminders you asked for and urgent alerts notify you; routine progress, task results and “Please verify” requests wait for the briefing and Notifications, and finished agents stay silent in Notifications."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "すべてのデバイスに適用されます。オンにすると、質問、承認、あなたにしかできない判断、設定したリマインダー、メイン会話からのお知らせは通常どおり通知されます。タスクの結果、「確認してください」の依頼、ほかの会話のお知らせはブリーフィングと「保留された通知」に回り、エージェントの完了は通知されません。"
+            "value": "全デバイスに適用（既定でオン）。質問、承認、あなたにしかできない判断、設定や依頼したリマインダー、緊急通知はそのまま届き、通常の進捗、タスク結果、「確認してください」の依頼はブリーフィングと「通知」に回り、エージェントの完了は鳴動せず「通知」に残ります。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "对你所有的设备生效。开启后，要你回答、批准或拍板的事、你设的提醒和主对话的通知照常提醒；任务结论、「请验收」和其他对话的通知留给简报和「被拦推送」，Agent 做完不再提醒。"
+            "value": "对所有设备生效（默认开启）。开启时，需你回复、批准或决策的事项、你订阅或要求的提醒和紧急告警会推送；常规进度、任务结论和「请验收」请求归入简报与「通知」，Agent 完成不再响铃，也会记在「通知」里。"
           }
         }
       }
@@ -149179,6 +149754,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "人身伤害或安全：烟雾、燃气、漏水报警，有人求救"
+          }
+        }
+      }
+    },
+    "Personal [To-dos Scope]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Personal"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "個人"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "个人"
           }
         }
       }
@@ -216483,6 +217081,29 @@
       },
       "extractionState": "manual"
     },
+    "To-do type [To-dos Scope]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "To-do type"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ToDoの種類"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待办类型"
+          }
+        }
+      }
+    },
     "To-dos": {
       "localizations": {
         "en": {
@@ -236518,6 +237139,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "仕事用コンピューター"
+          }
+        }
+      }
+    },
+    "Work [To-dos Scope]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Work"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仕事"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作"
           }
         }
       }
@@ -258036,29 +258680,6 @@
         }
       }
     },
-    "Silent and unhandled notifications will appear here. [Notifications]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Silent and unhandled notifications will appear here."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "鳴動しなかった通知や未処理の通知がここに表示されます。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "没响铃和未处理的通知会显示在这里。"
-          }
-        }
-      }
-    },
     "No Handled Notifications [Notifications]": {
       "extractionState": "manual",
       "localizations": {
@@ -258289,30 +258910,6 @@
         }
       }
     },
-    "Notifications, %lld unhandled [Notifications]": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Notifications, %lld unhandled"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "通知、未処理 %lld 件"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "通知，%lld 条未处理"
-          }
-        }
-      },
-      "comment": "Accessibility label for the Notifications shortcut in the action bar."
-    },
     "Open Link [Notifications]": {
       "extractionState": "manual",
       "localizations": {
@@ -258332,29 +258929,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "打开链接"
-          }
-        }
-      }
-    },
-    "For all your devices. When on, questions, approvals, decisions only you can make, your reminders and the main conversation's notices still notify you; task results, “Please verify” requests and other conversations' notices wait for the briefing and Notifications, and finished agents stay silent in Notifications.": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "For all your devices. When on, questions, approvals, decisions only you can make, your reminders and the main conversation's notices still notify you; task results, “Please verify” requests and other conversations' notices wait for the briefing and Notifications, and finished agents stay silent in Notifications."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "すべてのデバイスに適用されます。オンにすると、質問、承認、あなたにしかできない判断、設定したリマインダー、メイン会話からのお知らせは通常どおり通知されます。タスクの結果、「確認してください」の依頼、ほかの会話のお知らせはブリーフィングと「通知」に回り、エージェントの完了は鳴動せず「通知」に残ります。"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "对你所有的设备生效。开启后，要你回答、批准或拍板的事、你设的提醒和主对话的通知照常提醒；任务结论、「请验收」和其他对话的通知留给简报和「通知」，Agent 做完不再响铃，也会记在「通知」里。"
           }
         }
       }

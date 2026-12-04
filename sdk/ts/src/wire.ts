@@ -23,6 +23,8 @@ export interface Manifest {
    * instead.
    */
   tags?: string[];
+  /** Client platforms this extension's UI supports. Omitted means all platforms. */
+  clients?: Platform[];
   engines?: Engines;
   runtime?: Runtime;
   node?: NodeRuntime;
@@ -424,6 +426,8 @@ export interface Contributes {
   agent_filters?: AgentFilterItem[];
   tunnels?: TunnelItem[];
   routine_facts?: RoutineFactsItem[];
+  schedules?: ScheduleItem[];
+  notification_categories?: NotificationCategoryItem[];
   inbox_scopes?: InboxScopeItem[];
   error_reports?: ErrorReportsItem[];
   auth_relay?: AuthRelayItem[];
@@ -925,6 +929,85 @@ export interface RoutineFactsItem {
 }
 
 /**
+ * Identifies one scheduled job within its extension.
+ */
+export type ScheduleContributionID = string & { readonly __brand: "ScheduleContributionID" };
+/** A ScheduleContributionID from its raw string. */
+export function scheduleContributionID(raw: string): ScheduleContributionID {
+  return raw as ScheduleContributionID;
+}
+
+/**
+ * A job the extension host runs on a schedule through schedule.run (#13402). Exactly one of every_minutes and cron
+ * must be given: every_minutes is 5 to 10080 minutes; cron is a standard 5-field rule (or an alias) read in the
+ * owner's time zone with runs at least 5 minutes apart. Requires an RPC runtime. At most 8 jobs per manifest.
+ */
+export interface ScheduleItem {
+  id: ScheduleContributionID;
+  /** Shown to the owner and translated with l10n/<lang>.json schedules.<id>. */
+  title: string;
+  /** Run every N minutes, 5 to 10080 (at most once a week). */
+  every_minutes?: number;
+  /**
+   * A 5-field cron rule or an alias (@hourly, @daily, @midnight, @weekly, @monthly, @yearly, @annually), in the
+   * owner's time zone; runs at least 5 minutes apart. @every, a seconds field and TZ= are refused.
+   */
+  cron?: string;
+  /**
+   * When true, an occurrence that ended interrupted or unavailable is retried (same run id, at most 3 attempts).
+   * Defaults to false.
+   */
+  durable?: boolean;
+}
+
+/**
+ * Identifies one notification category within its extension.
+ */
+export type NotificationCategoryID = string & { readonly __brand: "NotificationCategoryID" };
+/** A NotificationCategoryID from its raw string. */
+export function notificationCategoryID(raw: string): NotificationCategoryID {
+  return raw as NotificationCategoryID;
+}
+
+/**
+ * The category's default alert priority, with the same meaning as POST /api/v1/notify push_level: P0 must interrupt,
+ * P1 is the default (worth knowing), P2 is background news. The manifest default is P1; an alert without an explicit
+ * push level takes its category's priority. Closed: a newer value is decoded as unknown and the alert keeps its own
+ * level.
+ */
+export type NotificationPriority = "P0" | "P1" | "P2";
+export const NOTIFICATION_PRIORITIES: readonly NotificationPriority[] = ["P0", "P1", "P2"];
+
+/** A NotificationPriority this app does not know, kept as it came. */
+export interface UnknownNotificationPriority {
+  unknown: string;
+}
+
+/** A raw NotificationPriority: one this app knows, or UnknownNotificationPriority with the raw value. */
+export function parseNotificationPriority(raw: string): NotificationPriority | UnknownNotificationPriority {
+  const known = NOTIFICATION_PRIORITIES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownNotificationPriority = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A kind of alert the extension sends with contributes.notification_categories (#13402): an id, a 1 to 40 character
+ * title and a default priority. The extension needs the notify scope (permissions.hub: [notify]) or hub_api. At most
+ * 16 categories per manifest. Categories are shown at install but not agreed to; each appears as a contribution whose
+ * switch later becomes the owner's mute. Alerts are not categorized yet in this slice.
+ */
+export interface NotificationCategoryItem {
+  id: NotificationCategoryID;
+  /** Shown to the owner and translated with l10n/<lang>.json notification_categories.<id>. */
+  title: string;
+  /** Default push grading urgency P0/P1/P2; omitted reads as P1. */
+  priority?: NotificationPriority;
+}
+
+/**
  * Identifies one Inbox scope provider within its extension.
  */
 export type InboxScopeContributionID = string & { readonly __brand: "InboxScopeContributionID" };
@@ -1272,6 +1355,13 @@ export interface UIItem {
   id: string;
   title: string;
   placement: Placement;
+  /**
+   * Client platforms this UI supports. Omitted inherits the extension's clients; an explicit list can only narrow
+   * them.
+   */
+  clients?: Platform[];
+  /** Full pages only. Another declarative full page in this extension to open when this page is unsupported. */
+  fallback_ui?: string;
   /** launcher_section only. */
   hosts?: string[];
   /** nav_page only. */
@@ -1294,6 +1384,57 @@ export interface UIItem {
    * l10n's groups.
    */
   group?: UIGroup;
+  /** An optional custom Web page for a full-page placement. A static-only page needs no RPC runtime. */
+  web_bundle?: WebBundle;
+}
+
+/**
+ * Static pages have no action bridge. Privileged pages may declare named extension actions.
+ */
+export type WebBundleTier = "static" | "privileged";
+export const WEB_BUNDLE_TIERS: readonly WebBundleTier[] = ["static", "privileged"];
+
+/** A WebBundleTier this app does not know, kept as it came. */
+export interface UnknownWebBundleTier {
+  unknown: string;
+}
+
+/** A raw WebBundleTier: one this app knows, or UnknownWebBundleTier with the raw value. */
+export function parseWebBundleTier(raw: string): WebBundleTier | UnknownWebBundleTier {
+  const known = WEB_BUNDLE_TIERS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownWebBundleTier = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * Verified files for a full page, contained in web/<tier>/<page id>/ within the extension package.
+ */
+export interface WebBundle {
+  tier: WebBundleTier;
+  /** A listed .html or .htm entry relative to the page directory. */
+  entry: string;
+  /** Every file in the page directory, in ascending path order with each path listed once. */
+  files: WebBundleFile[];
+  /** Privileged only. Exact extension action names that the page may request. */
+  allowed_actions?: string[];
+  /** Privileged only. Optional confirmation requirements keyed by allowed action name. */
+  action_metadata?: Record<string, WebBundleActionMetadata>;
+}
+
+export interface WebBundleActionMetadata {
+  /** Persona asks the user for confirmation before invoking the action. */
+  confirm?: boolean;
+  /** Persona asks for destructive confirmation before invoking the action. */
+  destructive?: boolean;
+}
+
+export interface WebBundleFile {
+  path: string;
+  sha256: string;
+  bytes: number;
 }
 
 /**
@@ -2214,6 +2355,12 @@ export interface ExtensionNotification {
   ui?: string;
   state?: string;
   actions?: NotifyAction[];
+  /**
+   * The extension's notification category id (one of its manifest notification_categories), when the alert named one
+   * (#13402). Older hubs omit it and older apps ignore it. Declared after actions so the generated positional
+   * constructors keep the historical (extension, ui, state, actions) parameter order.
+   */
+  category?: NotificationCategoryID;
 }
 
 /**
@@ -10534,6 +10681,30 @@ export interface RoutineFactsResult {
   sections?: RoutineReportSection[];
 }
 
+export interface ScheduleRunParams {
+  contribution: ScheduleContributionID;
+  /**
+   * The occurrence's opaque identity, for example 20261204T070000Z-3fa9c1. A durable job's retry repeats the same run
+   * id with a higher attempt.
+   */
+  run: string;
+  /** The occurrence's due time as RFC 3339. */
+  due: string;
+  /** 1 for the first dispatch; a durable retry uses 2 or 3. */
+  attempt: number;
+  /** The owner's language for any words the run produces. */
+  language: string;
+  /** The owner's IANA time zone, for example Asia/Shanghai. */
+  time_zone: string;
+}
+
+/**
+ * Reserved for later additive fields. A successful run returns an empty object; a failed run returns a JSON-RPC error
+ * with a code instead.
+ */
+export interface ScheduleRunResult {
+}
+
 /**
  * A provider's own id of one of its scopes.
  */
@@ -10616,6 +10787,91 @@ export interface InboxScopeChannel {
  */
 export interface InboxScopeChannelsResult {
   channels?: InboxScopeChannel[];
+}
+
+/**
+ * The model's arguments for one tool call: a JSON object the tool's input_schema describes. The hub forwards the
+ * bytes unread; the program decodes them against the schema it declared. Opaque JSON: The model's arguments, an
+ * object the tool's input_schema describes; the hub forwards them unread.
+ */
+export type MCPToolArguments = unknown;
+
+/**
+ * The hub's id for one approved write run. The program runs mcp_tools.do once per request_id; the hub never resends a
+ * do and never retries a call.
+ */
+export type MCPToolRequestID = string & { readonly __brand: "MCPToolRequestID" };
+/** A MCPToolRequestID from its raw string. */
+export function mCPToolRequestID(raw: string): MCPToolRequestID {
+  return raw as MCPToolRequestID;
+}
+
+/**
+ * mcp_tools.call (a read tool) and mcp_tools.describe (a write tool's card text). contribution is the declared tool's
+ * id, the manifest's mcp_tools[].id.
+ */
+export interface MCPToolCallParams {
+  contribution: MCPToolName;
+  args?: MCPToolArguments;
+  /**
+   * The calling conversation's information categories (health, finance, relationships, emotion, legal_id); empty is
+   * general. Absent means not known (an older hub, a turn not tagged yet): take it for sensitive. Whether the phone
+   * confirms a write stays the hub's decision.
+   */
+  categories?: string[];
+  conversation_id?: ConnectorConversationID;
+  origin_device_id?: ConnectorOriginDeviceID;
+}
+
+/**
+ * mcp_tools.do: the same fields as MCPToolCallParams plus request_id, the hub's id for this approved write. The very
+ * args the card showed are sent; the program runs the write once for the request_id.
+ */
+export interface MCPToolDoParams {
+  contribution: MCPToolName;
+  args?: MCPToolArguments;
+  request_id: MCPToolRequestID;
+  /**
+   * The calling conversation's information categories (health, finance, relationships, emotion, legal_id); empty is
+   * general. Absent means not known (an older hub, a turn not tagged yet): take it for sensitive. Whether the phone
+   * confirms a write stays the hub's decision.
+   */
+  categories?: string[];
+  conversation_id?: ConnectorConversationID;
+  origin_device_id?: ConnectorOriginDeviceID;
+}
+
+/**
+ * The answer of mcp_tools.call and mcp_tools.do.
+ */
+export interface MCPToolCallResult {
+  /** The tool's answer for the model, as plain text; it must stand on its own. */
+  text: string;
+  /**
+   * mcp_tools.call only (mcp_tools.do ignores it): pictures for the model after the text, on a hub whose initialize
+   * lists the capability tool_images (an older hub ignores them; the text must stand on its own). At most 16, each a
+   * whole JPEG, PNG or WebP of at most 1 MiB and 2000 pixels a side, together at most 4 MiB and 8 million pixels; the
+   * hub leaves out any over a limit and says so after the text.
+   */
+  images?: ConnectorToolImage[];
+  /**
+   * mcp_tools.call only (mcp_tools.do ignores it): declarative Views rendered out-of-band inline on the tool call
+   * item in chat (never added to the model's context), on a hub whose initialize lists the capability tool_views. At
+   * most 4 views and 128 KiB JSON total; the text must still stand on its own.
+   */
+  views?: View[];
+}
+
+/**
+ * mcp_tools.describe: the card text the owner approves before the write. The call has no network side effect; an
+ * error refuses the write before the owner is asked.
+ */
+export interface MCPToolDescribeResult {
+  /**
+   * The card's text: one or more plain sentences naming what the write will do and what it changes; non-blank, at
+   * most 2000 characters.
+   */
+  summary: string;
 }
 
 /** One call or event of an extension point's protocol: who sends it, and the definitions its params and
@@ -10757,6 +11013,10 @@ export const CALLS: Record<string, Call> = {
   "code_intel.hover": { from: "hub", params: "CodeIntelPositionParams", result: "CodeIntelHoverResult" },
   "code_intel.symbols": { from: "hub", params: "CodeIntelFileParams", result: "CodeIntelSymbolsResult" },
   "routine_facts.collect": { from: "hub", params: "RoutineFactsParams", result: "RoutineFactsResult" },
+  "schedule.run": { from: "hub", params: "ScheduleRunParams", result: "ScheduleRunResult" },
   "inbox_scope.list": { from: "hub", params: "InboxScopeListParams", result: "InboxScopeListResult" },
   "inbox_scope.channels": { from: "hub", params: "InboxScopeChannelsParams", result: "InboxScopeChannelsResult" },
+  "mcp_tools.call": { from: "hub", params: "MCPToolCallParams", result: "MCPToolCallResult" },
+  "mcp_tools.describe": { from: "hub", params: "MCPToolCallParams", result: "MCPToolDescribeResult" },
+  "mcp_tools.do": { from: "hub", params: "MCPToolDoParams", result: "MCPToolCallResult" },
 };

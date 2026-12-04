@@ -26,6 +26,7 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/webbundlereview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
@@ -417,6 +418,11 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 				svc.NodeConnected(ctx, machine)
 			}
 		},
+		OnResumed: func(machine string) {
+			if svc != nil {
+				svc.startNodeReachable(ctx, machine)
+			}
+		},
 		OnEvent: func(machine, event string, params json.RawMessage) bool { return ext.NodeEvent(machine, event, params) },
 		// The messages held for a machine's Agents changed (devices held.go): its rows again, nothing else of a list.
 		HeldChanged: func(machine string) { svc.publishSessions(machine) },
@@ -475,6 +481,9 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 			return bh.Answer(ctx, method, params)
 		},
 		AssistantEvent: func(event string, params json.RawMessage) { bh.TellLocal(event, params) },
+		WebBundleReviewer: func(ctx context.Context) (string, func(context.Context, extwire.WebBundleReviewRun) extwire.WebBundleReviewResult, error) {
+			return webbundlereview.Select(ctx, devs, svc.id, svc.mainMachine(ctx), svc.resolveModel, svc.requestCtxLang(ctx))
+		},
 		// A meeting's audio socket (assistantwire.SocketRoutes): svc is made below, before the extensions run.
 		AssistantSocket: func(w http.ResponseWriter, r *http.Request) { svc.ServeSocket(w, r) },
 		TranscriptionChanged: func() {
@@ -485,6 +494,11 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		TracksChanged: func() {
 			if svc != nil {
 				svc.tracksChanged()
+			}
+		},
+		MCPToolsChanged: func() {
+			if svc != nil {
+				svc.extensionToolsChanged()
 			}
 		},
 		AssistantTools: func() []proto.Tool { return svc.toolsNow() },
