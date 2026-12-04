@@ -139,17 +139,20 @@ func (h *Manager) migrateIMessage(ctx context.Context) {
 // applyIMessage reconciles the one Messages connector of id imessage with the registry row that owns the id
 // (#16271, T16271-5). The module's Remote is built only while the imessage row is the built-in (or the row is absent
 // on a build that includes the module): when an installed row of the same id exists — the approved official package,
-// or any other row of that id — the generic extension path registers that row's proc.Conn as the connector, so a
-// module Remote still registered is removed first and the provider hook takes over. Removing the package connector or
-// rolling the row back to the built-in calls applyIMessage again after the connector lock is released (see
-// removeExtensionConnector), and the built-in path below brings the module Remote back.
+// or any other row of that id — the generic extension path registers that row's proc.Conn as the connector. The
+// provider branch does not remove a module Remote itself: addExtensionConnector keeps the Remote until the package
+// connector is validated and then swaps the two atomically in the registry (Registry.Replace), so exactly one
+// imessage connector is observable at every step and a failed package registration leaves the Remote serving.
+// Removing the package connector or rolling the row back to the built-in calls applyIMessage again after the
+// connector lock is released (see removeExtensionConnector), and the built-in path below brings the module Remote
+// back.
 func (h *Manager) applyIMessage() {
 	_ = h.imessageSettingsMu.lock(context.Background())
 	defer h.imessageSettingsMu.unlock()
 	if row := h.imessageRow(); row != nil && row.Record.Source != extension.SourceBuiltin {
-		if h.imessage() != nil { // the module Remote from the built-in row is still the registered connector
-			h.connectors.Remove(imessagewire.ID)
-		}
+		// The installed row owns the id; its *proc.Conn is registered by the generic extension path and atomically
+		// replaces any module Remote there. Retaining the Remote here is what keeps the exactly-one invariant while
+		// the package connector is not registered yet (the both-orders test drives this ordering explicitly).
 		h.applyIMessageProvider(row) // T16271-6 fills the providerReader surface; the connector itself is generic
 		return
 	}
