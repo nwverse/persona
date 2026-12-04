@@ -102,13 +102,14 @@ func TestWebBundlePrivilegedActionRoutesBindBackendAndRate(t *testing.T) {
 	}
 	launcher := fmt.Sprintf("#!/bin/sh\nPERSONA_TEST_WEB_BUNDLE_BACKEND=1 exec %q -test.run=^TestWebBundlePrivilegedBackendProcess$\n", self)
 	write("bin/backend", launcher, 0o700)
-	write(extension.ManifestFile, fmt.Sprintf(`{"manifest_version":1,"id":"fixture-privileged","name":"Fixture extension","version":"1.0.0",
+	manifest := fmt.Sprintf(`{"manifest_version":1,"id":"fixture-privileged","name":"Fixture extension","version":"1.0.0",
 		"engines":{"plugin_protocol":1},"runtime":{"command":{%q:"bin/backend"}},"activation_events":["on_startup"],"clients":["web","ios"],
 		"contributes":{"ui":[{"id":"page","title":"Custom page","placement":"nav_page","clients":["web"],"fallback_ui":"standard",
 		"web_bundle":{"tier":"privileged","entry":"index.html","allowed_actions":["solve","reset"],"action_metadata":{"reset":{"destructive":true}},"files":[
 		{"path":"index.html","sha256":"%x","bytes":%d},{"path":"local.css","sha256":"%x","bytes":%d},{"path":"local.js","sha256":"%x","bytes":%d}]}},
 		{"id":"standard","title":"Standard page","placement":"extension_page"}]}}`, runtime.GOOS+"-"+runtime.GOARCH,
-		sha256.Sum256([]byte(entry)), len(entry), sha256.Sum256([]byte(style)), len(style), sha256.Sum256([]byte(script)), len(script)), 0o600)
+		sha256.Sum256([]byte(entry)), len(entry), sha256.Sum256([]byte(style)), len(style), sha256.Sum256([]byte(script)), len(script))
+	write(extension.ManifestFile, manifest, 0o600)
 	addDev := func() {
 		t.Helper()
 		body, _ := json.Marshal(map[string]string{"dir": dir})
@@ -236,13 +237,29 @@ func TestWebBundlePrivilegedActionRoutesBindBackendAndRate(t *testing.T) {
 		!strings.Contains(body, `"toast":"reset"`) || !strings.Contains(body, `"state":"example input"`) {
 		t.Fatalf("RPC action dispatch: %d %s", code, body)
 	}
+	write(extension.ManifestFile, strings.Replace(manifest, `,"action_metadata":{"reset":{"destructive":true}}`, "", 1), 0o600)
+	addDev()
+	policyUpdate := status()
+	if policyUpdate.State != extwire.WebBundleUnreviewed || policyUpdate.Receipt != nil || policyUpdate.Grant != nil ||
+		policyUpdate.Digest == initial.Digest || policyUpdate.ActivationID == initial.ActivationID ||
+		policyUpdate.PageRevision == initial.PageRevision || policyUpdate.BackendArtifactDigest != initial.BackendArtifactDigest {
+		t.Fatalf("a confirmation-only upgrade did not require a new review: %+v", policyUpdate)
+	}
+	if code, body := request(http.MethodPost, ownerPath+"/authorize", policyUpdate.WebBundleIntent); code != http.StatusConflict || !strings.Contains(body, extwire.CodeWebBundleNeedsPass) {
+		t.Fatalf("a confirmation-only upgrade reused a PASS receipt: %d %s", code, body)
+	}
+	reviewedPolicy := enable()
+	if code, body := request(http.MethodPost, actionPath+"reset", valid); code != http.StatusConflict || !strings.Contains(body, extwire.CodeWebBundleStale) {
+		t.Fatalf("an earlier grant survived a confirmation-only upgrade: %d %s", code, body)
+	}
+	valid.WebBundleInstance = reviewedPolicy.Instance()
 	write("bin/backend", launcher+"# changed artifact\n", 0o700)
 	if code, body := request(http.MethodPost, actionPath+"solve", valid); code != http.StatusConflict {
 		t.Fatalf("changed on-disk backend: %d %s", code, body)
 	}
 	addDev()
 	upgraded := status()
-	if upgraded.State != extwire.WebBundleUnreviewed || upgraded.Digest == initial.Digest || upgraded.BackendArtifactDigest == initial.BackendArtifactDigest {
+	if upgraded.State != extwire.WebBundleUnreviewed || upgraded.Digest == reviewedPolicy.Digest || upgraded.BackendArtifactDigest == reviewedPolicy.BackendArtifactDigest {
 		t.Fatalf("a backend-only upgrade kept its grant: %+v", upgraded)
 	}
 	fresh := enable()
