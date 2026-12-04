@@ -26,6 +26,8 @@ var (
 	inboxNumericFlagRe  = lazyre.New(`^[-+][0-9]+$`)
 	inboxCountArgRe     = lazyre.New(`^[+-]?[0-9]+[bBkKmMgGtTpPeEzZyY]*$`)
 	inboxGitShortNumRe  = lazyre.New(`^-[0-9]+$`)
+	inboxPlainDigitsRe  = lazyre.New(`^[0-9]+$`)
+	inboxGitSimPctRe    = lazyre.New(`^[0-9]+%?$`)
 	inboxFindOptLevelRe = lazyre.New(`^-O[0-3]$`)
 	inboxDiffCtxShortRe = lazyre.New(`^-[UC][0-9]+$`)
 )
@@ -2373,13 +2375,13 @@ func (n *Node) inboxCheckGit(args []string, baseCwd string) bool {
 			}
 			i++
 			dir := args[i]
-			if !n.inboxReadOnlyPathAllowed(dir, gitCwd, true) {
+			if inboxHasCredentialSegment(dir) || !n.inboxReadOnlyPathAllowed(dir, gitCwd, true) {
 				return false
 			}
 			gitCwd = inboxJoinBase(gitCwd, dir, n.home)
 		case strings.HasPrefix(arg, "-C") && len(arg) > 2:
 			dir := arg[2:]
-			if !n.inboxReadOnlyPathAllowed(dir, gitCwd, true) {
+			if inboxHasCredentialSegment(dir) || !n.inboxReadOnlyPathAllowed(dir, gitCwd, true) {
 				return false
 			}
 			gitCwd = inboxJoinBase(gitCwd, dir, n.home)
@@ -2420,8 +2422,13 @@ func (n *Node) inboxCheckGit(args []string, baseCwd string) bool {
 		return n.inboxCheckGitGrep(subArgs, gitCwd)
 	case "blame", "annotate":
 		return n.inboxCheckGitBlame(subArgs, gitCwd)
-	case "rev-parse", "rev-list", "describe", "ls-files", "ls-tree", "cat-file",
-		"merge-base", "name-rev", "for-each-ref", "show-ref":
+	case "cat-file":
+		return n.inboxCheckGitCatFile(subArgs, gitCwd)
+	case "ls-tree":
+		return n.inboxCheckGitLsTree(subArgs, gitCwd)
+	case "ls-files":
+		return n.inboxCheckGitLsFiles(subArgs, gitCwd)
+	case "rev-parse", "rev-list", "describe", "merge-base", "name-rev", "for-each-ref", "show-ref":
 		return n.inboxCheckGitReadOnlyPlumbing(sub, subArgs, gitCwd)
 	default:
 		return false
@@ -2436,27 +2443,177 @@ func inboxJoinBase(baseCwd, dir, home string) string {
 	return inboxJoinUncleaned(baseCwd, expanded)
 }
 
-func (n *Node) inboxCheckGitPathspecs(args []string, gitCwd string, recursive bool) bool {
-	afterDashDash := false
-	for _, a := range args {
-		if a == "--" {
-			afterDashDash = true
-			continue
-		}
-		if afterDashDash {
-			if !n.inboxReadOnlyPathAllowed(a, gitCwd, recursive) {
-				return false
+func inboxHasCredentialSegment(p string) bool {
+	if p == "" {
+		return false
+	}
+	check := func(s string) bool {
+		for _, seg := range strings.Split(strings.ReplaceAll(s, "\\", "/"), "/") {
+			if seg != "" && credentialName(seg) {
+				return true
 			}
-			continue
 		}
-		// Before "--", reject any operand that looks like an absolute or home path pointing at a sensitive location.
-		if !strings.HasPrefix(a, "-") && (strings.HasPrefix(a, "/") || strings.HasPrefix(a, "~") || strings.Contains(a, "..")) {
-			if !n.inboxReadOnlyPathAllowed(a, gitCwd, recursive) {
-				return false
-			}
+		return false
+	}
+	return check(p) || check(filepath.Clean(p))
+}
+
+func inboxHasPathTraversalSegment(p string) bool {
+	slash := filepath.ToSlash(strings.ReplaceAll(p, "\\", "/"))
+	return slash == ".." || strings.HasPrefix(slash, "../") || strings.HasSuffix(slash, "/..") || strings.Contains(slash, "/../")
+}
+
+func inboxStripGitRevSuffix(tok string) string {
+	if len(tok) <= 1 {
+		return tok
+	}
+	cut := -1
+	if idx := strings.IndexAny(tok[1:], "~^"); idx >= 0 {
+		cut = idx + 1
+	}
+	if idx := strings.Index(tok[1:], "@{"); idx >= 0 {
+		if cut < 0 || idx+1 < cut {
+			cut = idx + 1
+		}
+	}
+	if cut > 0 {
+		return tok[:cut]
+	}
+	return tok
+}
+
+// inboxGitPathspecAllowed validates a pure git pathspec (after "--", in git status/ls-files, or the extracted
+// path portion of rev:path / -L range:file). Magic pathspecs, wildcards, traversals, and any credential or
+// sensitive path fail closed.
+func (n *Node) inboxGitPathspecAllowed(arg, gitCwd string, recursive bool) bool {
+	trimmed := strings.TrimSpace(arg)
+	if trimmed == "" || strings.ContainsRune(trimmed, 0) || truncatedCommandNoteRe.MatchString(trimmed) {
+		return false
+	}
+	if strings.HasPrefix(trimmed, ":") {
+		return false
+	}
+	if strings.ContainsAny(trimmed, "*?[]\\") || inboxHasPathTraversalSegment(trimmed) {
+		return false
+	}
+	if inboxHasCredentialSegment(trimmed) {
+		return false
+	}
+	return n.inboxReadOnlyPathAllowed(trimmed, gitCwd, recursive)
+}
+
+func (n *Node) inboxGitSingleTokenAllowed(tok, gitCwd string, recursive bool) bool {
+	trimmed := strings.TrimSpace(tok)
+	if trimmed == "" || strings.ContainsRune(trimmed, 0) || truncatedCommandNoteRe.MatchString(trimmed) {
+		return false
+	}
+	if strings.HasPrefix(trimmed, ":") || strings.ContainsAny(trimmed, "*?[]\\") || inboxHasPathTraversalSegment(trimmed) {
+		return false
+	}
+	checkTok := trimmed
+	if strings.HasPrefix(checkTok, "^") {
+		if len(checkTok) == 1 {
+			return false
+		}
+		rest := checkTok[1:]
+		if strings.HasPrefix(rest, "^") || strings.HasPrefix(rest, "-") || strings.HasPrefix(rest, "/") ||
+			strings.HasPrefix(rest, "~") || strings.HasPrefix(rest, ":") || strings.HasPrefix(rest, ".") {
+			return false
+		}
+		checkTok = rest
+	}
+	if larkMentionsConfigPath(checkTok) || inboxHasCredentialSegment(checkTok) {
+		return false
+	}
+	if !n.inboxReadOnlyPathAllowed(checkTok, gitCwd, recursive) {
+		return false
+	}
+	if baseTok := inboxStripGitRevSuffix(checkTok); baseTok != "" && baseTok != checkTok {
+		if larkMentionsConfigPath(baseTok) || inboxHasCredentialSegment(baseTok) {
+			return false
+		}
+		if !n.inboxReadOnlyPathAllowed(baseTok, gitCwd, recursive) {
+			return false
 		}
 	}
 	return true
+}
+
+// inboxGitOperandAllowed validates any positional git operand before "--" (revision, revision range,
+// rev:path, :stage:path, or DWIM pathspec). Every operand and every extracted path component is routed
+// through Layer 3 so credential-named files (including dotless names like id_rsa), rev:path forms, and
+// magic pathspecs cannot bypass the credential guard.
+func (n *Node) inboxGitOperandAllowed(arg, gitCwd string, recursive bool) bool {
+	trimmed := strings.TrimSpace(arg)
+	if trimmed == "" || strings.ContainsRune(trimmed, 0) || truncatedCommandNoteRe.MatchString(trimmed) {
+		return false
+	}
+	if strings.ContainsAny(trimmed, "*?[]\\") {
+		return false
+	}
+	if strings.Contains(trimmed, ":") {
+		if strings.Contains(trimmed, "..") {
+			return false
+		}
+		if strings.HasPrefix(trimmed, ":(") || strings.HasPrefix(trimmed, ":!") ||
+			strings.HasPrefix(trimmed, ":^") || strings.HasPrefix(trimmed, ":/") {
+			return false
+		}
+		if larkMentionsConfigPath(trimmed) || inboxHasCredentialSegment(trimmed) {
+			return false
+		}
+		if !n.inboxReadOnlyPathAllowed(trimmed, gitCwd, recursive) {
+			return false
+		}
+		if strings.HasPrefix(trimmed, ":") {
+			// Only allow explicit stage-index syntax :0:<path>..:3:<path>; reject shorthand :<path> and magic forms.
+			if len(trimmed) < 4 || trimmed[1] < '0' || trimmed[1] > '3' || trimmed[2] != ':' {
+				return false
+			}
+			pathPart := trimmed[3:]
+			if pathPart == "" || strings.Contains(pathPart, ":") || strings.HasPrefix(pathPart, "/") || strings.HasPrefix(pathPart, "~") {
+				return false
+			}
+			return n.inboxGitPathspecAllowed(pathPart, gitCwd, recursive)
+		}
+		revPart, pathPart, _ := strings.Cut(trimmed, ":")
+		if revPart == "" || pathPart == "" || strings.Contains(pathPart, ":") {
+			return false
+		}
+		if strings.HasPrefix(pathPart, "/") || strings.HasPrefix(pathPart, "~") {
+			return false
+		}
+		if !n.inboxGitSingleTokenAllowed(revPart, gitCwd, false) {
+			return false
+		}
+		return n.inboxGitPathspecAllowed(pathPart, gitCwd, recursive)
+	}
+	if strings.Contains(trimmed, "..") {
+		if inboxHasPathTraversalSegment(trimmed) {
+			return false
+		}
+		sep := ".."
+		if strings.Contains(trimmed, "...") {
+			sep = "..."
+		}
+		left, right, _ := strings.Cut(trimmed, sep)
+		if (left == "" && right == "") || strings.Contains(left, "..") || strings.Contains(right, "..") {
+			return false
+		}
+		for _, side := range []string{left, right} {
+			if side == "" {
+				continue
+			}
+			if strings.HasPrefix(side, ".") || strings.HasPrefix(side, "/") || strings.HasPrefix(side, "~") {
+				return false
+			}
+			if !n.inboxGitSingleTokenAllowed(side, gitCwd, recursive) {
+				return false
+			}
+		}
+		return true
+	}
+	return n.inboxGitSingleTokenAllowed(trimmed, gitCwd, recursive)
 }
 
 func (n *Node) inboxCheckGitStatus(args []string, gitCwd string) bool {
@@ -2492,7 +2649,7 @@ func (n *Node) inboxCheckGitStatus(args []string, gitCwd string) bool {
 			}
 			continue
 		}
-		if !n.inboxReadOnlyPathAllowed(arg, gitCwd, true) {
+		if !n.inboxGitPathspecAllowed(arg, gitCwd, true) {
 			return false
 		}
 	}
@@ -2508,7 +2665,7 @@ func (n *Node) inboxCheckGitLogShowDiff(sub string, args []string, gitCwd string
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "--") {
-			key, _, inline := strings.Cut(arg, "=")
+			key, val, inline := strings.Cut(arg, "=")
 			// Explicitly reject file-writing, external-command, and outside-repo flags.
 			switch key {
 			case "--output", "--output-indicator-new", "--output-indicator-old", "--output-indicator-context",
@@ -2525,11 +2682,29 @@ func (n *Node) inboxCheckGitLogShowDiff(sub string, args []string, gitCwd string
 				"--left-right", "--cherry-pick", "--cherry-mark", "--boundary", "--topo-order", "--date-order",
 				"--ancestry-path", "--simplify-by-decoration", "--pickaxe-regex", "--pickaxe-all",
 				"--regexp-ignore-case", "--extended-regexp", "--fixed-strings", "--invert-grep",
-				"--all-match", "--no-walk", "--patch-with-stat", "--compact-summary", "--histogram", "--patience":
-			case "--max-count", "--skip", "--since", "--after", "--until", "--before",
-				"--author", "--committer", "--grep", "--format", "--pretty", "--date",
-				"--unified", "--abbrev", "--relative", "--diff-filter", "--submodule",
-				"--color-moved", "--inter-hunk-context", "--src-prefix", "--dst-prefix":
+				"--all-match", "--no-walk", "--patch-with-stat", "--compact-summary", "--histogram", "--patience",
+				"--unified", "--abbrev", "--pretty", "--submodule", "--color-moved":
+				// Optional-value flags accept inline "=value" only so they cannot swallow a following pathspec.
+			case "--relative":
+				if inline && val != "" {
+					if !n.inboxGitPathspecAllowed(val, gitCwd, false) {
+						return false
+					}
+				}
+			case "--max-count", "--skip", "--inter-hunk-context":
+				if !inline {
+					if i+1 >= len(args) {
+						return false
+					}
+					i++
+					val = args[i]
+				}
+				if !inboxPlainDigitsRe.MatchString(val) {
+					return false
+				}
+			case "--since", "--after", "--until", "--before",
+				"--author", "--committer", "--grep", "--format", "--date",
+				"--diff-filter", "--src-prefix", "--dst-prefix":
 				if !inline {
 					if i+1 >= len(args) {
 						return false
@@ -2548,12 +2723,62 @@ func (n *Node) inboxCheckGitLogShowDiff(sub string, args []string, gitCwd string
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
 				case 'p', 'u', 's', 'w', 'b', 'q', 'm', 'c', 'i', 'E', 'F', 'e', 'g':
-				case 'n', 'U', 'S', 'G', 'L', 'M', 'C':
+				case 'n':
+					var num string
 					if j+1 == len(arg) {
 						if i+1 >= len(args) {
 							return false
 						}
 						i++
+						num = args[i]
+					} else {
+						num = arg[j+1:]
+					}
+					if !inboxPlainDigitsRe.MatchString(num) {
+						return false
+					}
+					j = len(arg)
+				case 'U':
+					// -U[n] takes an optional inline digit count and never consumes the next argv element.
+					if j+1 < len(arg) {
+						if !inboxPlainDigitsRe.MatchString(arg[j+1:]) {
+							return false
+						}
+						j = len(arg)
+					}
+				case 'M', 'C':
+					// -M[n%] / -C[n%] take an optional inline similarity threshold and never consume the next argv element.
+					if j+1 < len(arg) {
+						if !inboxGitSimPctRe.MatchString(arg[j+1:]) {
+							return false
+						}
+						j = len(arg)
+					}
+				case 'S', 'G':
+					if j+1 == len(arg) {
+						if i+1 >= len(args) {
+							return false
+						}
+						i++
+					}
+					j = len(arg)
+				case 'L':
+					var lval string
+					if j+1 == len(arg) {
+						if i+1 >= len(args) {
+							return false
+						}
+						i++
+						lval = args[i]
+					} else {
+						lval = arg[j+1:]
+					}
+					idx := strings.LastIndex(lval, ":")
+					if idx < 0 || idx+1 >= len(lval) {
+						return false
+					}
+					if !n.inboxGitPathspecAllowed(lval[idx+1:], gitCwd, false) {
+						return false
 					}
 					j = len(arg)
 				default:
@@ -2564,15 +2789,12 @@ func (n *Node) inboxCheckGitLogShowDiff(sub string, args []string, gitCwd string
 			continue
 		}
 		if afterEnd {
-			if !n.inboxReadOnlyPathAllowed(arg, gitCwd, false) {
+			if !n.inboxGitPathspecAllowed(arg, gitCwd, false) {
 				return false
 			}
-		} else if strings.HasPrefix(arg, "/") || strings.HasPrefix(arg, "~") || strings.Contains(arg, "..") {
-			// Distinguish revision ranges like HEAD~3..HEAD or main..HEAD from path traversals.
-			if strings.HasPrefix(arg, "/") || strings.HasPrefix(arg, "~") || strings.Contains(arg, "../") || strings.HasSuffix(arg, "/..") || arg == ".." {
-				if !n.inboxReadOnlyPathAllowed(arg, gitCwd, false) {
-					return false
-				}
+		} else {
+			if !n.inboxGitOperandAllowed(arg, gitCwd, false) {
+				return false
 			}
 		}
 	}
@@ -2709,6 +2931,7 @@ func inboxCheckGitSymbolicRef(args []string) bool {
 func (n *Node) inboxCheckGitGrep(args []string, gitCwd string) bool {
 	var postDashDash []string
 	afterEnd := false
+	hasPattern := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if !afterEnd && arg == "--" {
@@ -2716,7 +2939,7 @@ func (n *Node) inboxCheckGitGrep(args []string, gitCwd string) bool {
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "--") {
-			key, _, inline := strings.Cut(arg, "=")
+			key, val, inline := strings.Cut(arg, "=")
 			switch key {
 			case "--no-index", "--open-files-in-pager", "--textconv":
 				return false
@@ -2732,6 +2955,10 @@ func (n *Node) inboxCheckGitGrep(args []string, gitCwd string) bool {
 						return false
 					}
 					i++
+					val = args[i]
+				}
+				if !inboxPlainDigitsRe.MatchString(val) {
+					return false
 				}
 			default:
 				return false
@@ -2742,12 +2969,28 @@ func (n *Node) inboxCheckGitGrep(args []string, gitCwd string) bool {
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
 				case 'n', 'i', 'w', 'v', 'l', 'L', 'c', 'o', 'E', 'G', 'P', 'F', 'I', 'p', 'W', 'q', 'z', 'h', 'H':
-				case 'e', 'A', 'B', 'C', 'm':
+				case 'e':
+					hasPattern = true
 					if j+1 == len(arg) {
 						if i+1 >= len(args) {
 							return false
 						}
 						i++
+					}
+					j = len(arg)
+				case 'A', 'B', 'C', 'm':
+					var num string
+					if j+1 == len(arg) {
+						if i+1 >= len(args) {
+							return false
+						}
+						i++
+						num = args[i]
+					} else {
+						num = arg[j+1:]
+					}
+					if !inboxPlainDigitsRe.MatchString(num) {
+						return false
 					}
 					j = len(arg)
 				default:
@@ -2759,28 +3002,24 @@ func (n *Node) inboxCheckGitGrep(args []string, gitCwd string) bool {
 		}
 		if afterEnd {
 			postDashDash = append(postDashDash, arg)
-		} else if strings.HasPrefix(arg, "/") || strings.HasPrefix(arg, "~") || strings.Contains(arg, "../") || strings.HasSuffix(arg, "/..") || arg == ".." {
-			if !n.inboxReadOnlyContentSearchPathAllowed(arg, gitCwd, true) {
-				return false
-			}
+			continue
+		}
+		if !hasPattern {
+			// The first positional argument before "--" (when -e was not supplied) is the search pattern.
+			hasPattern = true
+			continue
+		}
+		// Any additional positional operand before "--" is a tree/rev/object; route through Layer 3.
+		if !n.inboxGitOperandAllowed(arg, gitCwd, true) {
+			return false
 		}
 	}
 	if len(postDashDash) == 0 {
 		return n.inboxReadOnlyContentSearchPathAllowed(gitCwd, gitCwd, true)
 	}
-	scannedCwd := false
 	for _, p := range postDashDash {
-		if !n.inboxReadOnlyPathAllowed(p, gitCwd, true) {
+		if !n.inboxGitPathspecAllowed(p, gitCwd, true) {
 			return false
-		}
-		if strings.HasPrefix(p, ":") || strings.ContainsAny(p, "*?[]") {
-			if !scannedCwd {
-				if !n.inboxReadOnlyContentSearchPathAllowed(gitCwd, gitCwd, true) {
-					return false
-				}
-				scannedCwd = true
-			}
-			continue
 		}
 		if !n.inboxReadOnlyContentSearchPathAllowed(p, gitCwd, true) {
 			return false
@@ -2808,19 +3047,13 @@ func (n *Node) inboxCheckGitBlame(args []string, gitCwd string) bool {
 					i++
 					val = args[i]
 				}
-				if !n.inboxReadOnlyPathAllowed(val, gitCwd, false) {
+				if inboxHasCredentialSegment(val) || !n.inboxReadOnlyPathAllowed(val, gitCwd, false) {
 					return false
 				}
 			case "--porcelain", "--line-porcelain", "--incremental", "--show-email", "--show-name",
 				"--show-number", "--show-stats", "--root", "--long", "--suppress", "--first-parent",
-				"--reverse", "--color-lines", "--color-by-age", "--ignore-rev":
-				if key == "--ignore-rev" && !inline {
-					if i+1 >= len(args) {
-						return false
-					}
-					i++
-				}
-			case "--date", "--abbrev", "--score-debug":
+				"--reverse", "--color-lines", "--color-by-age", "--score-debug", "--abbrev":
+			case "--ignore-rev", "--date":
 				if !inline {
 					if i+1 >= len(args) {
 						return false
@@ -2850,8 +3083,12 @@ func (n *Node) inboxCheckGitBlame(args []string, gitCwd string) bool {
 			}
 			continue
 		}
-		if afterEnd || strings.HasPrefix(arg, "/") || strings.HasPrefix(arg, "~") || strings.Contains(arg, "/") || strings.Contains(arg, ".") {
-			if !n.inboxReadOnlyPathAllowed(arg, gitCwd, false) {
+		if afterEnd {
+			if !n.inboxGitPathspecAllowed(arg, gitCwd, false) {
+				return false
+			}
+		} else {
+			if !n.inboxGitOperandAllowed(arg, gitCwd, false) {
 				return false
 			}
 		}
@@ -2859,24 +3096,225 @@ func (n *Node) inboxCheckGitBlame(args []string, gitCwd string) bool {
 	return true
 }
 
-func (n *Node) inboxCheckGitReadOnlyPlumbing(sub string, args []string, gitCwd string) bool {
+// inboxCheckGitCatFile strictly allowlists single-object read-only cat-file queries (-t, -s, -e, -p, or
+// "<type> <object>") and rejects batch/filter modes (--batch, --batch-check, --batch-all-objects,
+// --batch-command, --textconv, --filters, --follow-symlinks).
+func (n *Node) inboxCheckGitCatFile(args []string, gitCwd string) bool {
+	hasModeFlag := false
+	afterEnd := false
+	var positionals []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
-		if arg == "--" {
-			return n.inboxCheckGitPathspecs(args[i:], gitCwd, sub == "ls-files" || sub == "ls-tree")
+		if !afterEnd && arg == "--" {
+			afterEnd = true
+			continue
 		}
-		if strings.HasPrefix(arg, "--") {
-			key, _, _ := strings.Cut(arg, "=")
+		if !afterEnd && strings.HasPrefix(arg, "-") {
+			switch arg {
+			case "-t", "-s", "-e", "-p":
+				if hasModeFlag {
+					return false
+				}
+				hasModeFlag = true
+			default:
+				return false
+			}
+			continue
+		}
+		positionals = append(positionals, arg)
+	}
+	if hasModeFlag {
+		if len(positionals) != 1 {
+			return false
+		}
+		return n.inboxGitOperandAllowed(positionals[0], gitCwd, false)
+	}
+	if len(positionals) != 2 {
+		return false
+	}
+	switch positionals[0] {
+	case "blob", "tree", "commit", "tag":
+	default:
+		return false
+	}
+	return n.inboxGitOperandAllowed(positionals[1], gitCwd, false)
+}
+
+func (n *Node) inboxCheckGitLsTree(args []string, gitCwd string) bool {
+	afterEnd := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if !afterEnd && arg == "--" {
+			afterEnd = true
+			continue
+		}
+		if !afterEnd && strings.HasPrefix(arg, "--") {
+			key, _, inline := strings.Cut(arg, "=")
 			switch key {
-			case "--textconv", "--filters", "--batch-command", "--exclude-from", "--exclude-per-directory":
+			case "--long", "--name-only", "--name-status", "--object-only",
+				"--full-name", "--full-tree", "--abbrev":
+			case "--format":
+				if !inline {
+					if i+1 >= len(args) {
+						return false
+					}
+					i++
+				}
+			default:
+				return false
+			}
+			continue
+		}
+		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			for j := 1; j < len(arg); j++ {
+				switch arg[j] {
+				case 'd', 'r', 't', 'l', 'z':
+				default:
+					return false
+				}
+			}
+			continue
+		}
+		if afterEnd {
+			if !n.inboxGitPathspecAllowed(arg, gitCwd, true) {
+				return false
+			}
+		} else {
+			if !n.inboxGitOperandAllowed(arg, gitCwd, true) {
 				return false
 			}
 		}
-		if sub == "ls-files" && (arg == "-X" || strings.HasPrefix(arg, "-X")) {
+	}
+	return true
+}
+
+func (n *Node) inboxCheckGitLsFiles(args []string, gitCwd string) bool {
+	afterEnd := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if !afterEnd && arg == "--" {
+			afterEnd = true
+			continue
+		}
+		if !afterEnd && strings.HasPrefix(arg, "--") {
+			key, _, inline := strings.Cut(arg, "=")
+			switch key {
+			case "--cached", "--deleted", "--others", "--ignored", "--stage", "--unmerged",
+				"--killed", "--modified", "--full-name", "--directory", "--no-empty-directory",
+				"--exclude-standard", "--deduplicate", "--eol", "--abbrev":
+			case "--format", "--exclude":
+				if !inline {
+					if i+1 >= len(args) {
+						return false
+					}
+					i++
+				}
+			default:
+				return false
+			}
+			continue
+		}
+		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			for j := 1; j < len(arg); j++ {
+				switch arg[j] {
+				case 'c', 'd', 'o', 'i', 's', 'u', 'k', 'm', 't', 'v', 'f', 'z':
+				case 'x':
+					if j+1 == len(arg) {
+						if i+1 >= len(args) {
+							return false
+						}
+						i++
+					}
+					j = len(arg)
+				default:
+					return false
+				}
+			}
+			continue
+		}
+		if !n.inboxGitPathspecAllowed(arg, gitCwd, true) {
 			return false
 		}
 	}
-	return n.inboxCheckGitPathspecs(args, gitCwd, sub == "ls-files" || sub == "ls-tree")
+	return true
+}
+
+func (n *Node) inboxCheckGitReadOnlyPlumbing(sub string, args []string, gitCwd string) bool {
+	afterEnd := false
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if !afterEnd && arg == "--" {
+			afterEnd = true
+			continue
+		}
+		if !afterEnd && strings.HasPrefix(arg, "--") {
+			key, val, inline := strings.Cut(arg, "=")
+			switch key {
+			case "--textconv", "--filters", "--batch", "--batch-check", "--batch-all-objects", "--batch-command",
+				"--exclude-from", "--exclude-per-directory", "--pathspec-from-file", "--stdin",
+				"--file", "--resolve-git-dir", "--parseopt", "--sq-quote", "--git-path", "--object-info":
+				return false
+			case "--max-count", "--skip":
+				if !inline {
+					if i+1 >= len(args) {
+						return false
+					}
+					i++
+					val = args[i]
+				}
+				if !inboxPlainDigitsRe.MatchString(val) {
+					return false
+				}
+			case "--format", "--sort", "--since", "--after", "--until", "--before",
+				"--author", "--committer", "--grep", "--match", "--exclude", "--contains", "--no-contains", "--points-at":
+				if !inline {
+					if i+1 >= len(args) {
+						return false
+					}
+					i++
+				}
+			}
+			continue
+		}
+		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			if inboxGitShortNumRe.MatchString(arg) {
+				continue
+			}
+			for j := 1; j < len(arg); j++ {
+				switch arg[j] {
+				case 'X', 'F':
+					return false
+				case 'n':
+					var num string
+					if j+1 == len(arg) {
+						if i+1 >= len(args) {
+							return false
+						}
+						i++
+						num = args[i]
+					} else {
+						num = arg[j+1:]
+					}
+					if !inboxPlainDigitsRe.MatchString(num) {
+						return false
+					}
+					j = len(arg)
+				}
+			}
+			continue
+		}
+		if afterEnd {
+			if !n.inboxGitPathspecAllowed(arg, gitCwd, false) {
+				return false
+			}
+		} else {
+			if !n.inboxGitOperandAllowed(arg, gitCwd, false) {
+				return false
+			}
+		}
+	}
+	_ = sub
+	return true
 }
 
 func (n *Node) inboxCheckGo(args []string, baseCwd string) bool {

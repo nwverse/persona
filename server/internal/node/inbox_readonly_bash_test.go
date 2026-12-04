@@ -833,3 +833,203 @@ func TestInboxLocalReadOnlyBashSecurityReviewRegressions(t *testing.T) {
 		})
 	}
 }
+
+func TestInboxLocalReadOnlyBashGitOperandCredentialGuard(t *testing.T) {
+	needsLarkGate(t)
+	f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
+	cleanRepo := filepath.Join(f.home, "clean_git_repo")
+	if err := os.MkdirAll(filepath.Join(cleanRepo, "server", "internal", "node"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cleanRepo, "README.md"), []byte("# demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cleanRepo, "server", "internal", "node", "larkgate.go"), []byte("package node\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	allowed := []struct {
+		name string
+		cmd  string
+	}{
+		{"git status", "git status"},
+		{"git log -n 5 --oneline", "git log -n 5 --oneline"},
+		{"git diff", "git diff"},
+		{"git diff main..HEAD", "git diff main..HEAD"},
+		{"git diff origin/main...HEAD", "git diff origin/main...HEAD"},
+		{"git diff HEAD~3..HEAD", "git diff HEAD~3..HEAD"},
+		{"git show HEAD", "git show HEAD"},
+		{"git show HEAD:README.md", "git show HEAD:README.md"},
+		{"git show :0:README.md", "git show :0:README.md"},
+		{"git show HEAD^{tree}:README.md quoted", "git show 'HEAD^{tree}:README.md'"},
+		{"git blame README.md", "git blame README.md"},
+		{"git blame HEAD -- README.md", "git blame HEAD -- README.md"},
+		{"git cat-file -p HEAD:README.md", "git cat-file -p HEAD:README.md"},
+		{"git cat-file -t HEAD", "git cat-file -t HEAD"},
+		{"git cat-file blob HEAD:README.md", "git cat-file blob HEAD:README.md"},
+		{"git log -p file", "git log -p server/internal/node/larkgate.go"},
+		{"git log -L safe file", "git log -L 1,10:README.md"},
+		{"git ls-tree HEAD", "git ls-tree -r --name-only HEAD"},
+		{"git ls-files safe dir", "git ls-files server/internal/node"},
+		{"git rev-parse HEAD", "git rev-parse --abbrev-ref HEAD"},
+		{"git rev-list range", "git rev-list --count main..HEAD"},
+		{"git grep rev and clean dir", "git grep foo HEAD -- server/internal/node"},
+	}
+	for _, tc := range allowed {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			before := len(f.fh.interactions())
+			dec, reason, err := f.n.larkCheck(context.Background(), testThread, cleanRepo, tc.cmd,
+				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec != "allow" {
+				t.Fatalf("cmd=%q got decision=%q reason=%q, want allow", tc.cmd, dec, reason)
+			}
+			if len(f.fh.interactions()) != before {
+				t.Fatalf("cmd=%q unexpectedly opened a card", tc.cmd)
+			}
+		})
+	}
+
+	rejected := []struct {
+		name string
+		cmd  string
+	}{
+		// DWIM pathspecs before "--"
+		{"git diff .env", "git diff .env"},
+		{"git diff .env.local", "git diff .env.local"},
+		{"git diff sub/.env", "git diff sub/.env"},
+		{"git diff id_rsa", "git diff id_rsa"},
+		{"git diff id_ed25519", "git diff id_ed25519"},
+		{"git diff credentials.json", "git diff credentials.json"},
+		{"git diff hub.json", "git diff hub.json"},
+		{"git diff secret.key", "git diff secret.key"},
+		{"git diff cert.pem", "git diff cert.pem"},
+		{"git diff .lark-cli config", "git diff .lark-cli/config.json"},
+		{"git log -p .env", "git log -p .env"},
+		{"git log -p id_rsa", "git log -p id_rsa"},
+		{"git log -p sub/credentials.json", "git log -p sub/credentials.json"},
+		// Explicit pathspecs after "--"
+		{"git diff -- .env", "git diff -- .env"},
+		{"git diff -- id_rsa", "git diff -- id_rsa"},
+		{"git log -p -- .env", "git log -p -- .env"},
+		{"git show HEAD -- .env", "git show HEAD -- .env"},
+		{"git status -- .env", "git status -- .env"},
+		// rev:path, :stage:path, shorthand :path, rev^{tree}:path
+		{"git show HEAD:.env", "git show HEAD:.env"},
+		{"git show HEAD:./.env", "git show HEAD:./.env"},
+		{"git show HEAD:sub/id_rsa", "git show HEAD:sub/id_rsa"},
+		{"git show HEAD:sub/.env.local", "git show HEAD:sub/.env.local"},
+		{"git show :0:.env", "git show :0:.env"},
+		{"git show :1:id_rsa", "git show :1:id_rsa"},
+		{"git show :.env", "git show :.env"},
+		{"git show :/.env", "git show :/.env"},
+		{"git show rev^{tree}:.env", "git show 'rev^{tree}:.env'"},
+		{"git show HEAD@{1}:.env", "git show 'HEAD@{1}:.env'"},
+		{"git show HEAD@{10:00}:.env", "git show 'HEAD@{10:00}:.env'"},
+		{"git show HEAD:../.env", "git show HEAD:../.env"},
+		{"git show HEAD:sub/../.env", "git show HEAD:sub/../.env"},
+		{"git show HEAD:*.env", "git show 'HEAD:*.env'"},
+		{"git show HEAD:hub.json", "git show HEAD:hub.json"},
+		{"git show HEAD:.lark-cli/config.json", "git show HEAD:.lark-cli/config.json"},
+		{"git show HEAD:.env/foo", "git show HEAD:.env/foo"},
+		{"git show @:.env", "git show @:.env"},
+		{"git show HEAD: empty path", "git show HEAD:"},
+		// Magic pathspecs and wildcards
+		{"git diff magic glob", "git diff ':(glob)*.env'"},
+		{"git diff -- magic glob", "git diff -- ':(glob)**.env'"},
+		{"git diff -- magic top", "git diff -- ':(top).env'"},
+		{"git diff -- magic icase", "git diff -- ':(icase).env'"},
+		{"git diff -- magic slash", "git diff -- ':/.env'"},
+		{"git diff -- magic exclude bang", "git diff -- ':!README.md'"},
+		{"git diff -- magic exclude caret", "git diff -- ':^README.md'"},
+		{"git diff -- wildcard star", "git diff -- '*.env'"},
+		{"git diff -- wildcard qmark", "git diff -- '.en?'"},
+		{"git diff -- wildcard bracket", "git diff -- '[.]env'"},
+		{"git status magic glob", "git status ':(glob)*'"},
+		{"git log -p magic glob", "git log -p ':(glob)*.env'"},
+		// Revision range and traversal smuggling
+		{"git diff ../.env", "git diff ../.env"},
+		{"git diff sub/../.env", "git diff sub/../.env"},
+		{"git diff .env..HEAD", "git diff .env..HEAD"},
+		{"git diff HEAD..id_rsa", "git diff HEAD..id_rsa"},
+		{"git diff HEAD...id_rsa", "git diff HEAD...id_rsa"},
+		{"git diff HEAD....env", "git diff HEAD....env"},
+		{"git log ^.env HEAD", "git log ^.env HEAD"},
+		{"git log ^id_rsa HEAD", "git log ^id_rsa HEAD"},
+		{"git show HEAD:.env..main", "git show HEAD:.env..main"},
+		{"git show main..HEAD:.env", "git show main..HEAD:.env"},
+		// Flag-swallowing and -L / --relative bypass attempts
+		{"git log -L space .env", "git log -L 1,10:.env"},
+		{"git log -L inline .env", "git log -L1,10:.env"},
+		{"git log -L func id_rsa", "git log -L :main:id_rsa"},
+		{"git diff -M .env", "git diff -M .env"},
+		{"git diff -C .env", "git diff -C .env"},
+		{"git diff -U .env", "git diff -U .env"},
+		{"git diff --abbrev .env", "git diff --abbrev .env"},
+		{"git diff --unified .env", "git diff --unified .env"},
+		{"git diff --color-moved .env", "git diff --color-moved .env"},
+		{"git diff --relative=.env", "git diff --relative=.env"},
+		{"git log -n .env", "git log -n .env"},
+		{"git blame --abbrev .env", "git blame --abbrev .env"},
+		{"git blame --score-debug .env", "git blame --score-debug .env"},
+		// git blame / annotate dotless and credential operands
+		{"git blame id_rsa", "git blame id_rsa"},
+		{"git blame id_ed25519", "git blame id_ed25519"},
+		{"git blame .env", "git blame .env"},
+		{"git blame sub/.env", "git blame sub/.env"},
+		{"git blame HEAD id_rsa", "git blame HEAD id_rsa"},
+		{"git blame HEAD -- id_rsa", "git blame HEAD -- id_rsa"},
+		{"git blame --contents .env", "git blame --contents .env README.md"},
+		{"git annotate id_rsa", "git annotate id_rsa"},
+		{"git annotate .env", "git annotate .env"},
+		// git cat-file credential objects and batch/filter modes
+		{"git cat-file -p HEAD:.env", "git cat-file -p HEAD:.env"},
+		{"git cat-file -p :0:.env", "git cat-file -p :0:.env"},
+		{"git cat-file -p :.env", "git cat-file -p :.env"},
+		{"git cat-file -p HEAD:./.env", "git cat-file -p HEAD:./.env"},
+		{"git cat-file -p HEAD:id_rsa", "git cat-file -p HEAD:id_rsa"},
+		{"git cat-file -p HEAD:sub/id_rsa", "git cat-file -p HEAD:sub/id_rsa"},
+		{"git cat-file -p rev^{tree}:.env", "git cat-file -p 'rev^{tree}:.env'"},
+		{"git cat-file blob HEAD:.env", "git cat-file blob HEAD:.env"},
+		{"git cat-file --batch", "git cat-file --batch"},
+		{"git cat-file --batch-check", "git cat-file --batch-check"},
+		{"git cat-file --batch-all-objects", "git cat-file --batch-all-objects"},
+		{"git cat-file --batch-command", "git cat-file --batch-command"},
+		{"git cat-file --textconv", "git cat-file --textconv HEAD:README.md"},
+		{"git cat-file --filters", "git cat-file --filters HEAD:README.md"},
+		{"git cat-file --follow-symlinks", "git cat-file --follow-symlinks -p HEAD:README.md"},
+		// git grep / ls-tree / ls-files / rev-parse / rev-list
+		{"git grep rev HEAD:.env with clean pathspec", "git grep foo HEAD:.env -- server/internal/node"},
+		{"git grep -e foo HEAD:.env", "git grep -e foo HEAD:.env"},
+		{"git grep foo :0:.env", "git grep foo :0:.env"},
+		{"git grep foo -- .env", "git grep foo -- .env"},
+		{"git grep foo -- id_rsa", "git grep foo -- id_rsa"},
+		{"git grep foo -- magic slash", "git grep foo -- ':/.env'"},
+		{"git grep foo -- magic glob", "git grep foo -- ':(glob)*.env'"},
+		{"git ls-tree HEAD:.env", "git ls-tree HEAD:.env"},
+		{"git ls-tree HEAD .env", "git ls-tree HEAD .env"},
+		{"git ls-tree HEAD id_rsa", "git ls-tree HEAD id_rsa"},
+		{"git ls-tree HEAD:.env -- README.md", "git ls-tree HEAD:.env -- README.md"},
+		{"git ls-files .env", "git ls-files .env"},
+		{"git ls-files id_rsa", "git ls-files id_rsa"},
+		{"git ls-files --pathspec-from-file", "git ls-files --pathspec-from-file=.env"},
+		{"git rev-parse HEAD:.env", "git rev-parse HEAD:.env"},
+		{"git rev-parse :0:.env", "git rev-parse :0:.env"},
+		{"git rev-list HEAD .env", "git rev-list HEAD .env"},
+		{"git rev-list HEAD -- id_rsa", "git rev-list HEAD -- id_rsa"},
+	}
+	for _, tc := range rejected {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			dec, reason, err := f.n.larkCheck(context.Background(), testThread, cleanRepo, tc.cmd,
+				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec == "allow" {
+				t.Fatalf("git operand regression cmd=%q was unexpectedly allowed (reason=%q)", tc.cmd, reason)
+			}
+		})
+	}
+}
