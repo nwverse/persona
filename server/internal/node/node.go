@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/imessagewire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/clipshare"
 	"github.com/nwverse/persona/server/internal/node/machdiag"
@@ -206,6 +207,7 @@ type Node struct {
 	// agyCompactions holds checkpoint cursors. Each cursor is accessed under its session's typing lock.
 	agyCompactions     map[string]*agyCompactionCursor
 	projectGlobs       atomic.Int64          // counts project lookups (globProjects)
+	senders            senderIndex           // the sending calls in this disk's transcripts (senders.go)
 	projectDirectories projectDirectoryCache // directory entries shared by session discovery and the usage sweep
 	dirProbes          dirProbeIndex         // bounded availability probes for Claude and Antigravity directories
 	// liveClaudeScans counts liveClaudes calls, each a glob+stat+proc scan of every sessions/*.json directory.
@@ -1686,6 +1688,15 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		installing, installErr := n.herdrInstalling() // herdrinstall.go
 		return map[string]any{"running": running, "known": known, "installing": installing, "install_error": installErr}, nil
 	case "connector.list", "connector.chats", "connector.older", "connector.changes", "connector.search": // this Mac's own data (connectors.go)
+		// The legacy direct connector.* names predate builtin_programs. For imessage an installed package that took
+		// over the built-in id answers first while it runs with a live lease (#16271); with no host or no running
+		// package the built-in reader answers exactly as before (connectors.go). No new method label is added: the
+		// hand-off stays inside this existing branch.
+		if ph := n.pluginHostIfAny(); ph != nil {
+			if out, ok, err := ph.callHandoff(ctx, imessagewire.ID, method, params); ok {
+				return out, err
+			}
+		}
 		return localConnector(ctx, method, params)
 	case "credential.gh_token": // the GitHub connector's token from this machine's gh login (credential.go)
 		var c struct {
@@ -3809,6 +3820,7 @@ func (n *Node) info(ctx context.Context) proto.NodeInfo {
 		EngineHosts:        &choice, // this node takes sets in engine.use (the hub then sends it hosts and default)
 		MachineUID:         n.uid,
 		BuiltinPrograms:    builtinProgramsInfo(),
+		BuiltinHandoffs:    builtinHandoffsInfo(),
 		Clipboard:          clipshare.Support(),
 		ClaudePlugin:       n.claudePluginStatus(),
 		Instance:           processInstance(),
