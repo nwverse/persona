@@ -13,6 +13,10 @@ ci_run 'Frozen migrations' 60 python3 scripts/ci/migration_freeze.py
 ci_run 'Fixed sleeps' 60 python3 scripts/ci/sleep_ratchet.py
 # Hard-coded px font sizes in web/src may stay or fall, never rise (docs/design/task-cards.md 4.1).
 ci_run 'Web font sizes' 60 python3 scripts/ci/web_font_ratchet.py
+# Hex colors, arbitrary radii, shadows and motion past the web tokens, and sticky beside overflow-hidden, may stay or
+# fall, never rise; so may networkidle waits in the browser end-to-end scripts (#22564).
+ci_run 'Web design tokens' 60 python3 scripts/ci/web_token_ratchet.py
+ci_run 'Web e2e networkidle waits' 60 python3 scripts/ci/web_e2e_wait_ratchet.py
 # Disables of web/src's feature-module boundary (web/eslint.modules.config.mjs) may stay or fall, never rise (#13434).
 ci_run 'Web module boundary disables' 60 python3 scripts/ci/web_module_boundary_ratchet.py
 # Engineering jargon and UI anti-patterns in everyday web copy may stay or fall, never rise (#18027).
