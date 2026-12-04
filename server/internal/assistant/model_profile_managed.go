@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/modelbulk"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -54,7 +55,7 @@ func decodeManagedProfileJSON(raw json.RawMessage, dst any) error {
 	if top == nil {
 		return errors.New("value must be a JSON object")
 	}
-	if err := checkForbiddenProfilePayload(top); err != nil {
+	if err := modelbulk.CheckForbiddenProfilePayload(top); err != nil {
 		return err
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -84,7 +85,7 @@ func parseManagedLauncher(raw json.RawMessage) (LauncherModels, error) {
 	if fields == nil {
 		return LauncherModels{}, errors.New("a launcher patch must be an object of model fields")
 	}
-	if err := checkForbiddenObjectKeys(fields); err != nil {
+	if err := modelbulk.CheckForbiddenObjectKeys(fields); err != nil {
 		return LauncherModels{}, err
 	}
 	var out LauncherModels

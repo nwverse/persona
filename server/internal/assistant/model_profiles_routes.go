@@ -1,22 +1,23 @@
 package assistant
 
 import (
-	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
+	"fmt"
 	"maps"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/modelbulk"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // ---- comparing with the configuration ----
@@ -116,6 +117,11 @@ func rollbackUndoPreview(stack []modelProfileImage, targetIdx int) ModelProfileU
 			if *f.set != nil {
 				changes = append(changes, name+"."+f.name)
 			}
+		}
+	}
+	for _, pid := range slices.Sorted(maps.Keys(prev.ProfileTiers)) {
+		for _, tn := range slices.Sorted(maps.Keys(prev.ProfileTiers[pid])) {
+			changes = append(changes, "tiers."+tn)
 		}
 	}
 	return ModelProfileUndo{ID: rollbackEntryID(prev), To: prev.Profile, At: prev.At, Changes: changes, Redo: prev.Redo}
@@ -231,43 +237,13 @@ func (s *Service) modelProfileViewsLocked(ctx context.Context, profiles []ModelP
 
 // profileActor is who sent r: the device the hub names, else the hub's own token.
 func profileActor(r *http.Request) ProfileActor {
-	if name := strings.TrimSpace(r.Header.Get(assistantwire.DeviceNameHeader)); name != "" {
-		return ProfileActor{Kind: "device", Name: name}
-	}
-	return ProfileActor{Kind: "hub"}
+	k, n := modelbulk.RequestActor(r)
+	return ProfileActor{Kind: k, Name: n}
 }
 
-func modelProfileDeleteRevision(r *http.Request) (*int64, error) {
-	q := r.URL.Query().Get("revision")
-	if q == "" {
-		return nil, nil
-	}
-	n, err := strconv.ParseInt(q, 10, 64)
-	if err != nil || n < 0 {
-		return nil, i18n.Err("assistant-models.err_revision_required")
-	}
-	return &n, nil
-}
-
-// modelProfileStatus is the HTTP status of err from the profiles' functions.
 func modelProfileStatus(err error) int {
-	var m *i18n.Message
-	var badInput modelProfileBadInputError
-	switch {
-	case errors.Is(err, errModelProfileAtomicStore):
-		return http.StatusInternalServerError
-	case errors.Is(err, errModelProfileNotFound):
-		return http.StatusNotFound
-	case errors.Is(err, errModelProfileConflict), errors.Is(err, errModelProfileNoRollback):
-		return http.StatusConflict
-	case errors.As(err, &badInput):
-		return http.StatusBadRequest
-	case errors.As(err, &m) && (strings.HasPrefix(m.Key, "assistant-model_profiles.") ||
-		m.Key == "assistant-models.err_permission_mode_launcher_only" ||
-		m.Key == "assistant-models.err_permission_mode_unsupported"):
-		return http.StatusBadRequest
-	}
-	return http.StatusInternalServerError
+	var bad modelProfileBadInputError
+	return modelbulk.ProfileErrorStatus(err, errModelProfileAtomicStore, errModelProfileNotFound, errModelProfileConflict, errModelProfileNoRollback, errors.As(err, &bad))
 }
 
 // modelProfileInput is PUT /api/v1/model-profiles/{id}: the whole profile, or (capture) the configuration as it is now
@@ -293,108 +269,13 @@ func (in *modelProfileInput) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		return err
 	}
-	var raw struct {
-		Tiers map[string]map[string]json.RawMessage `json:"tiers"`
-	}
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return err
-	}
-	*in = modelProfileInput(decoded)
-	in.candidatePolicySent = map[string]bool{}
-	for name, fields := range raw.Tiers {
-		if _, ok := fields["candidate_policy"]; ok {
-			in.candidatePolicySent[name] = true
-		}
-	}
-	return nil
-}
-
-// modelProfileRollbackInput is the optional body of POST /api/v1/model-profiles/rollback.
-type modelProfileRollbackInput struct {
-	ID string `json:"id"`
-}
-
-// forbiddenProfileFields are credential, secret, and endpoint keys that model profiles never accept
-// (docs/assistant/model-profiles.md).
-var forbiddenProfileFields = map[string]bool{
-	"api_key":        true,
-	"key":            true,
-	"key_sealed":     true,
-	"headers":        true,
-	"headers_sealed": true,
-	"env":            true,
-	"env_sealed":     true,
-	"base_url":       true,
-	"token":          true,
-	"secret":         true,
-	"password":       true,
-	"auth":           true,
-	"proxy":          true,
-	"no_proxy":       true,
-}
-
-func checkForbiddenObjectKeys(obj map[string]json.RawMessage) error {
-	for _, k := range slices.Sorted(maps.Keys(obj)) {
-		if forbiddenProfileFields[strings.ToLower(k)] {
-			return i18n.Err("assistant-model_profiles.err_forbidden_field", i18n.Args{"field": k})
-		}
-	}
-	return nil
-}
-
-func checkForbiddenProfilePayload(top map[string]json.RawMessage) error {
-	if err := checkForbiddenObjectKeys(top); err != nil {
-		return err
-	}
-	for _, key := range slices.Sorted(maps.Keys(top)) {
-		if !strings.EqualFold(key, "purposes") && !strings.EqualFold(key, "launchers") && !strings.EqualFold(key, "tiers") {
-			continue
-		}
-		var entries map[string]json.RawMessage
-		if err := json.Unmarshal(top[key], &entries); err != nil || entries == nil {
-			continue // non-object shapes fail type decoding cleanly in json.Unmarshal
-		}
-		for _, entryKey := range slices.Sorted(maps.Keys(entries)) {
-			var fields map[string]json.RawMessage
-			if err := json.Unmarshal(entries[entryKey], &fields); err != nil || fields == nil {
-				continue
-			}
-			if err := checkForbiddenObjectKeys(fields); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-// decodeSingleJSONObject reads at most limit bytes and decodes exactly one JSON object into dst, ignoring unknown
-// optional fields while rejecting non-object values, malformed JSON, and trailing tokens.
-func decodeSingleJSONObject(w http.ResponseWriter, r *http.Request, dst any, limit int64, optional bool, checkObject func(map[string]json.RawMessage) error) error {
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	sent, err := modelbulk.ParseCandidatePolicyFields(data)
 	if err != nil {
 		return err
 	}
-	if optional && len(bytes.TrimSpace(raw)) == 0 {
-		return nil
-	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	var top map[string]json.RawMessage
-	if err := dec.Decode(&top); err != nil {
-		return err
-	}
-	if top == nil {
-		return errors.New("request body must be a JSON object")
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return errors.New("unexpected trailing data after JSON body")
-	}
-	if checkObject != nil {
-		if err := checkObject(top); err != nil {
-			return err
-		}
-	}
-	return json.Unmarshal(raw, dst)
+	*in = modelProfileInput(decoded)
+	in.candidatePolicySent = sent
+	return nil
 }
 
 // mergeTierInput is the tiers a PUT stores, given the profile's own (was). A tier the body sends without candidates
@@ -501,116 +382,333 @@ func renamedTiers(was, in map[string]ModelTier) map[string]string {
 	return pairs
 }
 
-func (s *Service) modelProfileRoutes() {
-	view := func(w http.ResponseWriter, r *http.Request) {
-		v, err := s.modelProfilesView(r.Context())
-		if err != nil {
-			apierr.Write(w, modelProfileStatus(err), err)
-			return
-		}
-		apierr.WriteJSON(w, v)
+type modelBulkHost struct{ *Service }
+
+func (h modelBulkHost) ProfileStatus(err error) int { return modelProfileStatus(err) }
+func (h modelBulkHost) ProfilesView(ctx context.Context) (any, error) {
+	return h.modelProfilesView(ctx)
+}
+func (h modelBulkHost) ProfileCandidates(ctx context.Context, id string) (any, error) {
+	return h.modelProfileCandidates(ctx, id)
+}
+func (h modelBulkHost) PutProfile(w http.ResponseWriter, r *http.Request) error {
+	var in modelProfileInput
+	if err := modelbulk.DecodeSingleJSONObject(w, r, &in, 64<<10, false, modelbulk.CheckForbiddenProfilePayload); err != nil {
+		writeBodyErr(w, err, err)
+		return modelbulk.ErrResponseWritten
 	}
-	full := func(fn http.HandlerFunc) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			if !fullRole(r) {
-				apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-model_profiles.err_role"))
-				return
-			}
-			fn(w, r)
-		}
+	if in.Revision == nil || *in.Revision < 0 {
+		apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-models.err_revision_required"))
+		return modelbulk.ErrResponseWritten
 	}
-	s.handle("GET /api/v1/model-profiles", view)
-	s.handle("GET /api/v1/model-profiles/{id}/candidates", func(w http.ResponseWriter, r *http.Request) {
-		v, err := s.modelProfileCandidates(r.Context(), r.PathValue("id"))
-		if err != nil {
-			apierr.Write(w, modelProfileStatus(err), err)
-			return
+	ctx := r.Context()
+	_, err := h.saveModelProfile(ctx, in.Revision, r.PathValue("id"), profileActor(r), func(p *ModelProfile, exists bool) error {
+		p.Name, p.Description = in.Name, in.Description
+		if !in.Capture {
+			p.Purposes, p.Launchers, p.Tiers = in.Purposes, in.Launchers, mergeTierInput(p.Tiers, in.Tiers, in.candidatePolicySent)
+			return nil
 		}
-		apierr.WriteJSON(w, v)
+		purposes, launchers, tiers, err := h.captureModelsWithOptions(ctx, in.PinResolved)
+		if err != nil {
+			return err
+		}
+		p.Purposes, p.Launchers = purposes, launchers
+		if in.Tiers != nil {
+			p.Tiers = mergeTierInput(p.Tiers, in.Tiers, in.candidatePolicySent)
+		} else if !exists {
+			p.Tiers = tiers
+		}
+		return nil
 	})
-	s.handle("PUT /api/v1/model-profiles/{id}", full(func(w http.ResponseWriter, r *http.Request) {
-		var in modelProfileInput
-		if err := decodeSingleJSONObject(w, r, &in, 64<<10, false, checkForbiddenProfilePayload); err != nil {
-			writeBodyErr(w, err, err)
-			return
+	return err
+}
+func (h modelBulkHost) DeleteProfile(ctx context.Context, rev *int64, id, k, n string) error {
+	return h.deleteModelProfile(ctx, rev, id, ProfileActor{Kind: k, Name: n})
+}
+func (h modelBulkHost) ClearProfiles(ctx context.Context, rev *int64, k, n string) error {
+	return h.clearModelProfiles(ctx, rev, ProfileActor{Kind: k, Name: n})
+}
+func (h modelBulkHost) DeactivateProfile(ctx context.Context, k, n string) error {
+	return h.deactivateModelProfile(ctx, ProfileActor{Kind: k, Name: n})
+}
+func (h modelBulkHost) ApplyProfile(ctx context.Context, id, k, n string) error {
+	_, err := h.applyModelProfile(ctx, id, ProfileActor{Kind: k, Name: n})
+	return err
+}
+func (h modelBulkHost) RollbackProfile(ctx context.Context, targetID, k, n string) error {
+	_, err := h.rollbackModelProfileTo(ctx, targetID, ProfileActor{Kind: k, Name: n})
+	return err
+}
+func (h modelBulkHost) LockModels() func()                           { h.models.mu.Lock(); return h.models.mu.Unlock }
+func (h modelBulkHost) RequestCtxLang(ctx context.Context) i18n.Lang { return h.requestCtxLang(ctx) }
+func (h modelBulkHost) CategoryPurposeIDs() []assistantwire.ModelPurposeID {
+	out := make([]assistantwire.ModelPurposeID, len(modelCategoryIDs))
+	for i, id := range modelCategoryIDs {
+		out[i] = assistantwire.ModelPurposeID(id)
+	}
+	return out
+}
+func (h modelBulkHost) SubPurposeIDs() []assistantwire.ModelPurposeID {
+	return []assistantwire.ModelPurposeID{purposeAgent, purposeLarkAgent, purposeSupervise, purposeMeetingRoom, purposeMeetingMinutes, purposeMain}
+}
+func (h modelBulkHost) bindingSummary(b ModelBinding, providers []ModelProvider) assistantwire.ModelBindingSummary {
+	name := ""
+	for _, v := range providers {
+		if v.ID == b.Provider {
+			name = v.Name
+			break
 		}
-		if in.Revision == nil || *in.Revision < 0 {
-			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-models.err_revision_required"))
-			return
+	}
+	return assistantwire.ModelBindingSummary{Provider: assistantwire.ModelProviderID(b.Provider), ProviderName: cmp.Or(name, strings.TrimPrefix(b.Provider, "launcher.")), Model: b.Model, Effort: b.Effort}
+}
+func (h modelBulkHost) ModelProviderInfo(ctx context.Context, id assistantwire.ModelProviderID) (string, bool, string, bool) {
+	for _, v := range h.modelProviders(ctx) {
+		if v.ID == string(id) {
+			return v.Name, v.Kind == "launcher", v.Model, true
 		}
-		ctx := r.Context()
-		_, err := s.saveModelProfile(ctx, in.Revision, r.PathValue("id"), profileActor(r), func(p *ModelProfile, exists bool) error {
-			p.Name, p.Description = in.Name, in.Description
-			if !in.Capture {
-				p.Purposes, p.Launchers, p.Tiers = in.Purposes, in.Launchers, mergeTierInput(p.Tiers, in.Tiers, in.candidatePolicySent)
-				return nil
+	}
+	if name, ok := strings.CutPrefix(string(id), "launcher."); ok {
+		if l, ok := h.configuredLauncher(ctx, h.settings(ctx).MachineID, name); ok {
+			return cmp.Or(l.DisplayName, l.Name), true, l.Model, true
+		}
+	}
+	return "", false, "", false
+}
+func (h modelBulkHost) PurposeSnapshot(ctx context.Context, id assistantwire.ModelPurposeID) (string, assistantwire.ModelPurposeID, bool, bool, assistantwire.ModelBindingSummary, assistantwire.ModelBindingSummary, error) {
+	providers := h.modelProviders(ctx)
+	p, err := h.modelPurpose(ctx, string(id), providers)
+	if err != nil {
+		return "", "", false, false, assistantwire.ModelBindingSummary{}, assistantwire.ModelBindingSummary{}, err
+	}
+	has := p.Override.Provider != "" || p.Override.Model != "" || p.Override.Effort != "" || !(&p.Override.Orchestrator).Empty()
+	return p.Name, assistantwire.ModelPurposeID(p.Parent), len(p.Fields) > 0, has, h.bindingSummary(p.Effective, providers), h.bindingSummary(p.Override, providers), nil
+}
+func (h modelBulkHost) ValidatePurposeTarget(ctx context.Context, id assistantwire.ModelPurposeID, provider assistantwire.ModelProviderID, model, effort string) (assistantwire.ModelBulkSkipCode, string, error) {
+	l, providers := h.requestCtxLang(ctx), h.modelProviders(ctx)
+	p, err := h.modelPurpose(ctx, string(id), providers)
+	if err != nil {
+		return "", "", err
+	}
+	b := ModelBinding{Provider: string(provider), Model: model, Effort: effort, ConfigDir: p.Override.ConfigDir}
+	if p.Kind == "launcher" {
+		if err := checkModelID(b.Model); err != nil {
+			return assistantwire.ModelBulkSkipInvalidModel, i18n.Localize(err, l), nil
+		}
+	}
+	body, status, err := h.checkPurposeBinding(ctx, p, b, b.Effort != "", true, providers)
+	if body != nil {
+		return assistantwire.ModelBulkSkipTriageInUse, cmp.Or(fmt.Sprint(body["error"]), i18n.T(l, "assistant-model_bulk.skip_triage_in_use")), nil
+	}
+	if err != nil {
+		if status >= 500 {
+			return "", "", err
+		}
+		return assistantwire.ModelBulkSkipIncompatible, i18n.Localize(err, l), nil
+	}
+	return "", "", nil
+}
+func (h modelBulkHost) ActiveProfileTiers(ctx context.Context) (assistantwire.ModelProfileID, string, []assistantwire.ModelBulkTierSnapshot, bool, error) {
+	state, err := h.readModelProfileState(ctx)
+	if err != nil || state.Active == "" {
+		return "", "", nil, false, err
+	}
+	ps, err := h.modelProfilesLocked(ctx)
+	if err != nil {
+		return "", "", nil, false, err
+	}
+	i := slices.IndexFunc(ps.Profiles, func(p ModelProfile) bool { return p.ID == state.Active })
+	if i < 0 {
+		return "", "", nil, false, nil
+	}
+	p, providers := ps.Profiles[i], h.modelProviders(ctx)
+	out := make([]assistantwire.ModelBulkTierSnapshot, 0, len(p.Tiers))
+	for _, name := range slices.Sorted(maps.Keys(p.Tiers)) {
+		t := p.Tiers[name]
+		out = append(out, assistantwire.ModelBulkTierSnapshot{Tier: assistantwire.ModelTierName(name), Launcher: t.Launcher, MultiCandidate: len(t.Candidates) > 1, Current: h.bindingSummary(ModelBinding{Provider: launcherProvider(t.Launcher), Model: t.Model, Effort: t.Effort}, providers)})
+	}
+	return assistantwire.ModelProfileID(p.ID), p.Name, out, true, nil
+}
+func (h modelBulkHost) ValidateTierTarget(ctx context.Context, tier assistantwire.ModelTierName, launcher, model, effort string) (assistantwire.ModelBulkSkipCode, string, error) {
+	l, stored, err := h.requestCtxLang(ctx), []storedLauncher(nil), error(nil)
+	if stored, err = h.readStoredLaunchers(ctx); err != nil {
+		return "", "", err
+	}
+	if err := checkTierCandidate(string(tier), TierCandidate{Launcher: launcher, Model: model, Effort: effort}, stored); err != nil {
+		return assistantwire.ModelBulkSkipIncompatible, i18n.Localize(err, l), nil
+	}
+	if err := checkTierModel(string(tier), ModelTier{Launcher: launcher, Model: model, Effort: effort}, nil); err != nil {
+		return assistantwire.ModelBulkSkipInvalidModel, i18n.Localize(err, l), nil
+	}
+	return "", "", nil
+}
+func (h modelBulkHost) ListConversationPicks(ctx context.Context) ([]assistantwire.ModelConversationPickOverride, error) {
+	h.modelPicks.mu.Lock()
+	if !h.modelPicksLocked(ctx) {
+		h.modelPicks.mu.Unlock()
+		return nil, i18n.Err("assistant-model_pick.err_unreadable")
+	}
+	plain := maps.Clone(h.modelPicks.m)
+	h.modelPicks.mu.Unlock()
+	providers, out, seen := h.modelProviders(ctx), []assistantwire.ModelConversationPickOverride{}, map[string]bool{}
+	for _, sid := range slices.Sorted(maps.Keys(plain)) {
+		p := plain[sid]
+		seen[sid] = true
+		out = append(out, assistantwire.ModelConversationPickOverride{SessionID: wireids.SessionID(sid), MachineID: wireids.MachineID(p.MachineID), Title: cmp.Or(h.conversationTitle(ctx, p.MachineID, sid), short(sid)), Current: h.bindingSummary(ModelBinding{Provider: launcherProvider(p.Launcher), Model: p.Model, Effort: p.Effort}, providers)})
+	}
+	if h.storeFn.Load() != nil {
+		if rows, _, err := h.logicalIndex(); err == nil {
+			for _, c := range rows {
+				if a, ok := c.Active(); ok && !c.Deleted && a.Ordinal > 1 && (a.Model != "" || a.Effort != "") && !seen[c.SessionID] {
+					out = append(out, assistantwire.ModelConversationPickOverride{SessionID: wireids.SessionID(c.SessionID), MachineID: wireids.MachineID(c.MachineID), Title: cmp.Or(h.conversationTitle(ctx, c.MachineID, c.SessionID), short(c.SessionID)), Logical: true, Current: h.bindingSummary(ModelBinding{Provider: launcherProvider(a.Launcher), Model: a.Model, Effort: a.Effort}, providers)})
+				}
 			}
-			purposes, launchers, tiers, err := s.captureModelsWithOptions(ctx, in.PinResolved)
-			if err != nil {
+		}
+	}
+	return out, nil
+}
+func (h modelBulkHost) ListRoutineOverrides(ctx context.Context) ([]assistantwire.ModelRoutineOverride, error) {
+	providers, out := h.modelProviders(ctx), []assistantwire.ModelRoutineOverride{}
+	for _, tv := range h.taskViews(ctx) {
+		r, err := h.modelRecord(ctx, "task."+tv.ID)
+		if err != nil {
+			return nil, err
+		}
+		if r.Binding.Provider != "" || r.Binding.Model != "" || r.Binding.Effort != "" || !(&r.Binding.Orchestrator).Empty() {
+			out = append(out, assistantwire.ModelRoutineOverride{TaskID: assistantwire.ScheduledTaskID(tv.ID), Title: cmp.Or(tv.Label, tv.ID), Current: h.bindingSummary(r.Binding, providers)})
+		}
+	}
+	return out, nil
+}
+func (h modelBulkHost) ApplyBulkChanges(ctx context.Context, actorKind, actorName string, purposes []assistantwire.ModelBulkPurposeWrite, profileID assistantwire.ModelProfileID, tiers []assistantwire.ModelBulkTierWrite) (assistantwire.ModelRollbackID, error) {
+	state, err := h.readModelProfileState(ctx)
+	if err != nil {
+		return "", err
+	}
+	now, by, providers := time.Now().UTC(), ProfileActor{Kind: actorKind, Name: actorName}, h.modelProviders(ctx)
+	img, writes, changed := modelProfileImage{Profile: state.Active, At: now, Purposes: map[string]ModelBinding{}}, map[string]any{}, []string{}
+	for _, pw := range purposes {
+		id := string(pw.PurposeID)
+		p, err := h.modelPurpose(ctx, id, providers)
+		if err != nil {
+			return "", err
+		}
+		next := ModelBinding{ConfigDir: p.Override.ConfigDir, PermissionMode: p.Override.PermissionMode}
+		if !pw.ClearOverride {
+			next.Provider, next.Model, next.Effort = string(pw.Provider), pw.Model, pw.Effort
+			if next.PermissionMode != "" {
+				if base, _, berr := h.modelBaseline(ctx, p); berr == nil && h.validateModel(ctx, p, effectiveModel(p, base, next), providers) != nil {
+					next.PermissionMode = ""
+				}
+			}
+		}
+		img.Purposes[id] = p.Override
+		writes[modelRecordKey(id)] = modelRecord{Revision: p.Revision + 1, Binding: next}
+		changed = append(changed, id)
+	}
+	if len(tiers) > 0 && profileID != "" {
+		ps, err := h.modelProfilesLocked(ctx)
+		if err != nil {
+			return "", err
+		}
+		if pi := slices.IndexFunc(ps.Profiles, func(p ModelProfile) bool { return p.ID == string(profileID) }); pi >= 0 {
+			prevTiers, stored := map[string]ModelTier{}, []storedLauncher(nil)
+			stored, _ = h.readStoredLaunchers(ctx)
+			if ps.Profiles[pi].Tiers == nil {
+				ps.Profiles[pi].Tiers = map[string]ModelTier{}
+			}
+			for _, tw := range tiers {
+				tn := string(tw.Tier)
+				cur, ok := ps.Profiles[pi].Tiers[tn]
+				if !ok {
+					continue
+				}
+				prevTiers[tn] = cloneModelProfile(ModelProfile{Tiers: map[string]ModelTier{tn: cur}}).Tiers[tn]
+				cand := TierCandidate{Launcher: tw.Launcher, Model: tw.Model, Effort: tw.Effort, Speed: cur.Speed, PermissionMode: cur.PermissionMode}
+				if cand.PermissionMode != "" && checkTierCandidate(tn, cand, stored) != nil {
+					cand.PermissionMode = ""
+				}
+				cur.Candidates, cur.Runtime, cur.Channel, cur.Orchestrator = nil, "", "", proto.OrchestratorConfig{}
+				cur.setFirst(cand)
+				cur.normalize()
+				ps.Profiles[pi].Tiers[tn] = cur
+				changed = append(changed, "tiers."+tn)
+			}
+			if len(prevTiers) > 0 {
+				img.ProfileTiers = map[string]map[string]ModelTier{string(profileID): prevTiers}
+				ps.Revision++
+				ps.Profiles[pi].UpdatedAt = now
+				writes[modelProfilesKey] = ps
+			}
+		}
+	}
+	state.pushRollback(img)
+	state.record(ModelProfileEvent{At: now, Action: "switch", From: state.Active, To: state.Active, By: by, Changed: changed})
+	writes[modelProfileStateKey] = state
+	if err := h.putModelProfileSettings(ctx, writes); err != nil {
+		return "", err
+	}
+	if state.Previous != nil {
+		return assistantwire.ModelRollbackID(state.Previous.ID), nil
+	}
+	return "", nil
+}
+func (h modelBulkHost) ClearConversationPicks(ctx context.Context, picks []assistantwire.ModelConversationPickOverride) error {
+	st := h.store()
+	if st == nil {
+		return i18n.Err("assistant-models.err_no_database")
+	}
+	var plain []string
+	for _, p := range picks {
+		if p.Logical {
+			if err := h.setModelPick(ctx, string(p.SessionID), nil); err != nil {
 				return err
 			}
-			p.Purposes, p.Launchers = purposes, launchers
-			if in.Tiers != nil {
-				p.Tiers = mergeTierInput(p.Tiers, in.Tiers, in.candidatePolicySent)
-			} else if !exists {
-				p.Tiers = tiers
-			}
-			return nil
-		})
+		} else {
+			plain = append(plain, string(p.SessionID))
+		}
+	}
+	if len(plain) > 0 {
+		h.modelPicks.write.Lock()
+		h.modelPicks.mu.Lock()
+		if !h.modelPicksLocked(ctx) {
+			h.modelPicks.mu.Unlock()
+			h.modelPicks.write.Unlock()
+			return i18n.Err("assistant-model_pick.err_unreadable")
+		}
+		next := maps.Clone(h.modelPicks.m)
+		h.modelPicks.mu.Unlock()
+		for _, sid := range plain {
+			delete(next, sid)
+		}
+		if err := st.PutSetting(ctx, modelPicksKey, next); err != nil {
+			h.modelPicks.write.Unlock()
+			return err
+		}
+		h.modelPicks.mu.Lock()
+		h.modelPicks.m = next
+		h.modelPicks.mu.Unlock()
+		h.modelPicks.write.Unlock()
+	}
+	return nil
+}
+func (h modelBulkHost) ClearRoutineOverrides(ctx context.Context, routines []assistantwire.ModelRoutineOverride) error {
+	for _, rt := range routines {
+		id := "task." + string(rt.TaskID)
+		r, err := h.modelRecord(ctx, id)
 		if err != nil {
-			apierr.Write(w, modelProfileStatus(err), err)
-			return
+			return err
 		}
-		view(w, r)
-	}))
-	s.handle("DELETE /api/v1/model-profiles/{id}", full(func(w http.ResponseWriter, r *http.Request) {
-		revision, err := modelProfileDeleteRevision(r)
-		if err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
-			return
+		if err := h.saveModelRecord(ctx, id, r.Revision, ModelBinding{PermissionMode: r.Binding.PermissionMode}); err != nil {
+			return err
 		}
-		if err := s.deleteModelProfile(r.Context(), revision, r.PathValue("id"), profileActor(r)); err != nil {
-			apierr.Write(w, modelProfileStatus(err), err)
-			return
-		}
-		view(w, r)
-	}))
-	s.handle("DELETE /api/v1/model-profiles", full(func(w http.ResponseWriter, r *http.Request) {
-		revision, err := modelProfileDeleteRevision(r)
-		if err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
-			return
-		}
-		if err := s.clearModelProfiles(r.Context(), revision, profileActor(r)); err != nil {
-			apierr.Write(w, modelProfileStatus(err), err)
-			return
-		}
-		view(w, r)
-	}))
-	s.handle("POST /api/v1/model-profiles/deactivate", full(func(w http.ResponseWriter, r *http.Request) {
-		if err := s.deactivateModelProfile(r.Context(), profileActor(r)); err != nil {
-			apierr.Write(w, modelProfileStatus(err), err)
-			return
-		}
-		view(w, r)
-	}))
-	s.handle("POST /api/v1/model-profiles/{id}/apply", full(func(w http.ResponseWriter, r *http.Request) {
-		if _, err := s.applyModelProfile(r.Context(), r.PathValue("id"), profileActor(r)); err != nil {
-			apierr.Write(w, modelProfileStatus(err), err)
-			return
-		}
-		view(w, r)
-	}))
-	s.handle("POST /api/v1/model-profiles/rollback", full(func(w http.ResponseWriter, r *http.Request) {
-		var in modelProfileRollbackInput
-		if err := decodeSingleJSONObject(w, r, &in, 4096, true, nil); err != nil {
-			writeBodyErr(w, err, err)
-			return
-		}
-		if _, err := s.rollbackModelProfileTo(r.Context(), strings.TrimSpace(in.ID), profileActor(r)); err != nil {
-			apierr.Write(w, modelProfileStatus(err), err)
-			return
-		}
-		view(w, r)
-	}))
+	}
+	return nil
+}
+func (h modelBulkHost) NotifyModelConfigChanged(ctx context.Context, publishSnapshot bool) {
+	state, _ := h.readModelProfileState(ctx)
+	h.ProfileChanged(ctx)
+	h.profileEvent(ctx, state.Active)
+	if publishSnapshot {
+		h.publish(ctx)
+	}
 }

@@ -44,6 +44,12 @@ interface ModelConfiguration {
                 kotlinx.coroutines.withContext(owner) { source.deleteProfile(id, revision) }
             override suspend fun clearProfiles(revision: Long?) =
                 kotlinx.coroutines.withContext(owner) { source.clearProfiles(revision) }
+            override suspend fun modelOverrides() =
+                kotlinx.coroutines.withContext(owner) { source.modelOverrides() }
+            override suspend fun switchAllModels(request: ModelSwitchAllRequest) =
+                kotlinx.coroutines.withContext(owner) { source.switchAllModels(request) }
+            override suspend fun resetModelOverrides(request: ModelResetOverridesRequest) =
+                kotlinx.coroutines.withContext(owner) { source.resetModelOverrides(request) }
         }
     }
 
@@ -84,6 +90,15 @@ interface ModelConfiguration {
 
     /** `DELETE /api/v1/model-profiles?revision=`: clears all saved profiles and rollback history; 409 returns Conflict. */
     suspend fun clearProfiles(revision: Long? = null): ModelProfileSave = throw ModelConfigurationUnsupported()
+
+    /** `GET /api/v1/model-config/overrides`; null when an older hub does not support bulk switching (404). */
+    suspend fun modelOverrides(): ModelOverridesSummary? = null
+
+    /** `POST /api/v1/model-config/switch-all`: preview (`dryRun=true`) or apply one model across compatible uses. */
+    suspend fun switchAllModels(request: ModelSwitchAllRequest): ModelSwitchAllResponse = throw ModelConfigurationUnsupported()
+
+    /** `POST /api/v1/model-config/reset-overrides`: preview or clear locked conversations & scheduled task overrides. */
+    suspend fun resetModelOverrides(request: ModelResetOverridesRequest): ModelResetOverridesResponse = throw ModelConfigurationUnsupported()
 }
 
 /** [LauncherModels] for model configuration, and the machine whose CLI answered. */

@@ -181,6 +181,9 @@ var modelRoutes = []string{
 	"GET /api/v1/model-config/providers/{id}/models",
 	"PATCH /api/v1/model-config/purposes/{id}",
 	"PUT /api/v1/model-config/purposes/{id}",
+	"GET /api/v1/model-config/overrides",
+	"POST /api/v1/model-config/switch-all",
+	"POST /api/v1/model-config/reset-overrides",
 	"GET /api/v1/execution/channels", // the four dimensions' channels and matrix (execution_routes.go)
 	"GET /api/v1/execution/extension-channels",
 	"PUT /api/v1/execution/channels/{name}",

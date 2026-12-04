@@ -65,8 +65,10 @@ private fun ModelConfigurationDetails(models: ModelConfiguration?, onBack: () ->
     val scopedProviders = remember(providers, owner, default) { providers?.namingOwner(owner, default) }
     val model = remember(scopedModels) { ModelCatalogModel(scopedModels) }
     val profilesModel = remember(scopedModels) { ModelProfilesModel(scopedModels) }
+    val bulkModel = remember(scopedModels) { ModelSwitchAllModel(scopedModels) }
     val state by model.state.collectAsState()
     val profilesState by profilesModel.state.collectAsState()
+    val bulkState by bulkModel.state.collectAsState()
     val scope = rememberCoroutineScope()
     val feedback = LocalAppFeedback.current
     val res = LocalResources.current
@@ -74,6 +76,7 @@ private fun ModelConfigurationDetails(models: ModelConfiguration?, onBack: () ->
     var advanced by rememberSaveable { mutableStateOf(false) }
     var selectedProfileId by rememberSaveable(owner) { mutableStateOf<String?>(null) }
     var creatingProfile by rememberSaveable(owner) { mutableStateOf(false) }
+    var bulkSubpage by rememberSaveable(owner) { mutableStateOf<String?>(null) }
     // "New model provider" opens over this page (`debug.newProvider` opens it for captures).
     var adding by remember { mutableStateOf<String?>(if (providers != null) NewProviderPreview.take() else null) }
     var executionSubpage by rememberSaveable(owner) { mutableStateOf<String?>(null) }
@@ -85,9 +88,10 @@ private fun ModelConfigurationDetails(models: ModelConfiguration?, onBack: () ->
             executionSubpage = "channels"
         }
     }
-    LaunchedEffect(model, profilesModel) {
+    LaunchedEffect(model, profilesModel, bulkModel) {
         val _ = launch { model.load() }
         val _ = launch { val _ = profilesModel.load() }
+        val _ = launch { bulkModel.loadOverrides() }
     }
     if (executionSubpage == "runtimes" && execution != null) {
         RuntimesPage(execution = execution, onBack = { executionSubpage = null }, owner = owner)
@@ -113,6 +117,47 @@ private fun ModelConfigurationDetails(models: ModelConfiguration?, onBack: () ->
     val activeProfile = profilesView?.active?.takeIf(String::isNotBlank)?.let { activeId ->
         profilesView.profiles.firstOrNull { it.id == activeId }
     }
+    if (bulkSubpage == "switch" && state.catalog != null) {
+        ModelSwitchAllPage(
+            bulkModel = bulkModel,
+            providers = requireNotNull(state.catalog).providers,
+            activeProfile = activeProfile,
+            onBack = { bulkModel.clearPreview(); bulkSubpage = null },
+            onApplied = { result ->
+                bulkSubpage = null
+                val changed = result.purposes.size + result.tiers.size
+                val cleared = result.conversationPicks.size + result.routineOverrides.size
+                val noticeText = when {
+                    changed > 0 && cleared > 0 -> res.getString(R.string.settings_model_bulk_applied_with_overrides_notice, changed, cleared)
+                    changed > 0 -> res.getString(R.string.settings_model_bulk_applied_notice, changed)
+                    else -> res.getString(R.string.settings_model_bulk_overrides_cleared_notice, cleared)
+                }
+                feedback?.notice(noticeText)
+                scope.launch {
+                    launch { model.load() }
+                    launch { profilesModel.load() }
+                    launch { bulkModel.loadOverrides() }
+                }
+            },
+        )
+        return
+    }
+    if (bulkSubpage == "reset") {
+        ModelResetOverridesPage(
+            bulkModel = bulkModel,
+            onBack = { bulkSubpage = null },
+            onResetDone = { result ->
+                bulkSubpage = null
+                val cleared = result.conversationPicks.size + result.routineOverrides.size
+                feedback?.notice(res.getString(R.string.settings_model_bulk_overrides_cleared_notice, cleared))
+                scope.launch {
+                    launch { model.load() }
+                    launch { bulkModel.loadOverrides() }
+                }
+            },
+        )
+        return
+    }
     if (creatingProfile || (selectedProfileId != null && profilesView?.profiles?.any { it.id == selectedProfileId } == true)) {
         ModelProfileFlowHost(
             profilesModel = profilesModel,
@@ -137,6 +182,7 @@ private fun ModelConfigurationDetails(models: ModelConfiguration?, onBack: () ->
         scope.launch {
             launch { model.load() }
             launch { profilesModel.load() }
+            launch { bulkModel.loadOverrides() }
         }
     }
     JListPage(title = stringResource(R.string.settings_src_model_title), onBack = onBack, refreshing = refreshing, onRefresh = ::refreshAll,
@@ -160,6 +206,15 @@ private fun ModelConfigurationDetails(models: ModelConfiguration?, onBack: () ->
                         }
                     }
                 },
+            )
+        }
+        if (catalog != null) {
+            modelBulkSection(
+                res = res,
+                state = bulkState,
+                query = query,
+                onOpenSwitchAll = { bulkModel.clearPreview(); bulkSubpage = "switch" },
+                onOpenResetOverrides = { bulkSubpage = "reset" },
             )
         }
         modelProfilesSection(

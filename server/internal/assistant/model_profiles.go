@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/modelbulk"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -215,18 +216,7 @@ func (t ModelTier) equal(o ModelTier) bool {
 		slices.Equal(t.Aliases, o.Aliases) && t.CandidatePolicy == o.CandidatePolicy
 }
 
-// canonicalCandidatePolicy is the stored spelling: "pace" and "" are the default and stored as "". Ordered is the
-// only opt-in policy.
-func canonicalCandidatePolicy(v string) (string, bool) {
-	switch strings.TrimSpace(v) {
-	case "", candidatePolicyPace:
-		return "", true
-	case candidatePolicyOrdered:
-		return candidatePolicyOrdered, true
-	default:
-		return "", false
-	}
-}
+func canonicalCandidatePolicy(v string) (string, bool) { return modelbulk.CanonicalCandidatePolicy(v) }
 
 // policy is the behaviour the tier asks for; an absent value is the default pace policy.
 func (t ModelTier) policy() string {
@@ -316,12 +306,13 @@ type modelProfileState struct {
 // modelProfileImage is what a switch replaced: the categories' and launcher fields' values before it, and the profile
 // that was in use.
 type modelProfileImage struct {
-	ID        string                    `json:"id,omitempty"`
-	Profile   string                    `json:"profile,omitempty"`
-	At        time.Time                 `json:"at"`
-	Purposes  map[string]ModelBinding   `json:"purposes,omitempty"`
-	Launchers map[string]LauncherModels `json:"launchers,omitempty"`
-	Redo      bool                      `json:"redo,omitempty"` // true when this single entry redoes a rollback
+	ID           string                          `json:"id,omitempty"`
+	Profile      string                          `json:"profile,omitempty"`
+	At           time.Time                       `json:"at"`
+	Purposes     map[string]ModelBinding         `json:"purposes,omitempty"`
+	Launchers    map[string]LauncherModels       `json:"launchers,omitempty"`
+	ProfileTiers map[string]map[string]ModelTier `json:"profile_tiers,omitempty"`
+	Redo         bool                            `json:"redo,omitempty"` // true when this single entry redoes a rollback
 }
 
 func cloneLauncherModels(m LauncherModels) LauncherModels {
@@ -377,6 +368,12 @@ func cloneProfileImage(img modelProfileImage) modelProfileImage {
 		out.Launchers = make(map[string]LauncherModels, len(img.Launchers))
 		for name, m := range img.Launchers {
 			out.Launchers[name] = cloneLauncherModels(m)
+		}
+	}
+	if img.ProfileTiers != nil {
+		out.ProfileTiers = make(map[string]map[string]ModelTier, len(img.ProfileTiers))
+		for pid, tiers := range img.ProfileTiers {
+			out.ProfileTiers[pid] = cloneModelProfile(ModelProfile{Tiers: tiers}).Tiers
 		}
 	}
 	return out
@@ -462,6 +459,15 @@ func composeRollbackImage(stack []modelProfileImage, targetIdx int) modelProfile
 				}
 			}
 			out.Launchers[name] = cur
+		}
+		for pid, tiers := range stack[i].ProfileTiers {
+			if out.ProfileTiers == nil {
+				out.ProfileTiers = map[string]map[string]ModelTier{}
+			}
+			if out.ProfileTiers[pid] == nil {
+				out.ProfileTiers[pid] = map[string]ModelTier{}
+			}
+			maps.Copy(out.ProfileTiers[pid], cloneModelProfile(ModelProfile{Tiers: tiers}).Tiers)
 		}
 	}
 	return out
@@ -657,16 +663,7 @@ var seededTierNames = [][2]string{{"strong", "core"}, {"standard", "dev"}}
 
 // seededTierAliases are the older names the seeded tier name answers to (strong for core, standard for dev), in a
 // fresh slice. A capture gives them to the tiers it makes, as migrateSeededTiers gives them to a
-// migrated tier, so a stored plan task, a start-defaults preset or an older client naming the old one resolves on
-// every profile, whichever is in use.
-func seededTierAliases(name string) []string {
-	for _, names := range seededTierNames {
-		if names[1] == name {
-			return []string{names[0]}
-		}
-	}
-	return nil
-}
+func seededTierAliases(name string) []string { return modelbulk.SeededTierAliases(name) }
 
 // migrateSeededTiers renames the two seeded tiers as p is read: strong to core, standard to dev, with the old name kept
 // as an alias and nothing else changed, so a plan task, a start-defaults preset or an older client naming the old one

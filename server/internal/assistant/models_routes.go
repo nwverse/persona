@@ -3,7 +3,6 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"slices"
@@ -11,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/modelbulk"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -326,165 +326,138 @@ func (s *Service) larkAgentIncompatibleStatus(ctx context.Context, l i18n.Lang, 
 	return mc(l, "status_lark_agent_incompatible", i18n.Args{"launcher": s.launcherStatusLabel(ctx, p.MachineID, p.Effective.Provider, providers)})
 }
 
-func (s *Service) modelConfigRoutes() {
-	s.handle("GET /api/v1/model-config", func(w http.ResponseWriter, r *http.Request) {
-		// Every purpose resolves against the same provider list and records: each key is read once (read-only).
-		ctx := withSettingsMemo(withLocalDefaultProbe(r.Context()))
-		providers := s.modelProviders(ctx)
-		purposes := []ModelPurpose{}
-		for _, id := range modelConfigIDs {
-			p, err := s.modelPurpose(ctx, id, providers)
-			if err != nil {
-				apierr.Write(w, 500, err)
-				return
-			}
-			purposes = append(purposes, p)
-		}
-		// The extensions' own (model_rpc.go), after the categories: each with its own record, like Lark /agent.
-		for _, x := range s.modelExtensions(ctx) {
-			p, err := s.modelPurpose(ctx, assistantwire.ExtensionPurposePrefix+x.StorageKey(), providers)
-			if err != nil {
-				apierr.Write(w, 500, err)
-				return
-			}
-			purposes = append(purposes, p)
-		}
-		s.addModelUsage(ctx, purposes)
-		apierr.WriteJSON(w, map[string]any{
-			"purposes":                purposes,
-			"providers":               providers,
-			"default_permission_mode": s.settings(ctx).DefaultPermissionMode,
-		})
-	})
-	detail := func(w http.ResponseWriter, r *http.Request) {
-		// Read-only, also after update's write: a memo of its own, made after the write.
-		ctx := withSettingsMemo(r.Context())
-		providers := s.modelProviders(ctx)
-		p, err := s.modelPurpose(ctx, r.PathValue("id"), providers)
+func (h modelBulkHost) ModelConfigCatalog(ctx context.Context) (any, any, string, error) {
+	ctx = withSettingsMemo(withLocalDefaultProbe(ctx))
+	providers, purposes := h.modelProviders(ctx), []ModelPurpose{}
+	for _, id := range modelConfigIDs {
+		p, err := h.modelPurpose(ctx, id, providers)
 		if err != nil {
-			status := http.StatusInternalServerError
-			if errors.Is(err, errModelPurposeNotFound) {
-				status = http.StatusNotFound
-			}
-			apierr.Write(w, status, err)
-			return
+			return nil, nil, "", err
 		}
-		apierr.WriteJSON(w, map[string]any{
-			"purpose":                 p,
-			"providers":               providers,
-			"default_permission_mode": s.settings(ctx).DefaultPermissionMode,
-		})
+		purposes = append(purposes, p)
 	}
-	s.handle("GET /api/v1/model-config/purposes/{id}", func(w http.ResponseWriter, r *http.Request) {
-		detail(w, r.WithContext(withLocalDefaultProbe(r.Context())))
-	})
-	s.handle("GET /api/v1/model-config/providers/{id}/models", s.providerModels)
-	// Both verbs keep sparse updates and the same revision-checked write path.
-	update := func(w http.ResponseWriter, r *http.Request) {
-		var in modelPatch
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&in); err != nil {
-			apierr.Write(w, 400, err)
-			return
-		}
-		if in.Revision == nil || *in.Revision < 0 {
-			apierr.Write(w, 400, i18n.Err("assistant-models.err_revision_required"))
-			return
-		}
-		s.models.mu.Lock()
-		defer s.models.mu.Unlock()
-		ctx, id := r.Context(), r.PathValue("id")
-		providers := s.modelProviders(ctx)
-		p, err := s.modelPurpose(ctx, id, providers)
+	for _, x := range h.modelExtensions(ctx) {
+		p, err := h.modelPurpose(ctx, assistantwire.ExtensionPurposePrefix+x.StorageKey(), providers)
 		if err != nil {
-			status := http.StatusInternalServerError
-			if errors.Is(err, errModelPurposeNotFound) {
-				status = http.StatusNotFound
-			}
-			apierr.Write(w, status, err)
-			return
+			return nil, nil, "", err
 		}
-		if len(p.Fields) == 0 {
-			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-models.err_purpose_readonly"))
-			return
-		}
-		if p.Revision != *in.Revision {
-			apierr.Write(w, 409, errModelConflict)
-			return
-		}
-		if in.ConfigDir != nil && string(in.ConfigDir) != "null" && len(p.ConfigDirs) == 0 {
-			apierr.Write(w, 400, i18n.Err("assistant-models.err_config_dir_assistant_only"))
-			return
-		}
-		if in.PermissionMode != nil && string(in.PermissionMode) != "null" {
-			if p.Kind != "launcher" {
-				apierr.Write(w, 400, i18n.Err("assistant-models.err_permission_mode_launcher_only"))
-				return
-			}
-			if p.ID == purposeMeetingRoom {
-				apierr.Write(w, 400, i18n.Err("assistant-models.err_permission_mode_meeting_room"))
-				return
-			}
-		}
-		b, err := patchModel(p.Override, in)
-		if err != nil {
-			apierr.Write(w, 400, err)
-			return
-		}
-		var candidates *candidateSetting
-		if in.Candidates != nil {
-			if candidates, err = s.patchCandidates(ctx, p, in.Candidates); err != nil {
-				apierr.Write(w, 400, err)
-				return
-			}
-		}
-		if p.Kind == "launcher" { // passed to an agent as --model: a model id (#1644)
-			if err := checkModelID(b.Model); err != nil {
-				apierr.Write(w, 400, err)
-				return
-			}
-		}
-		base, _, err := s.modelBaseline(ctx, p)
-		if err != nil {
-			apierr.Write(w, 500, err)
-			return
-		}
-		effective := effectiveModel(p, base, b)
-		if body, err := s.triageInUse(ctx, id, effective); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, err)
-			return
-		} else if body != nil { // plugins that need it are on
-			apierr.WriteBody(w, http.StatusUnprocessableEntity, body)
-			return
-		}
-		if in.Effort != nil && string(in.Effort) != "null" && p.Kind == "api" {
-			config, e := s.apiConfig(ctx, effective)
-			if e != nil {
-				apierr.Write(w, 400, e)
-				return
-			}
-			if !messagesAPI(config.API) && config.API != "responses" && config.API != "chat" {
-				apierr.Write(w, 400, i18n.Err("assistant-models.err_api_effort"))
-				return
-			}
-		}
-		if b != (ModelBinding{}) {
-			if err = s.validateModel(ctx, p, effective, providers); err != nil {
-				apierr.Write(w, 400, err)
-				return
-			}
-		}
-		if err = s.writeModelRecord(ctx, id, p.Revision, b, candidates, in.Candidates != nil); err != nil {
-			status := 500
-			if errors.Is(err, errModelConflict) {
-				status = 409
-			}
-			apierr.Write(w, status, err)
-			return
-		}
-		detail(w, r)
+		purposes = append(purposes, p)
 	}
-	s.handle("PATCH /api/v1/model-config/purposes/{id}", update)
-	s.handle("PUT /api/v1/model-config/purposes/{id}", update)
+	h.addModelUsage(ctx, purposes)
+	return purposes, providers, h.settings(ctx).DefaultPermissionMode, nil
+}
+
+func (h modelBulkHost) ModelConfigPurpose(ctx context.Context, id string, probeLocal bool) (any, any, string, int, error) {
+	if probeLocal {
+		ctx = withLocalDefaultProbe(ctx)
+	}
+	ctx = withSettingsMemo(ctx)
+	providers := h.modelProviders(ctx)
+	p, err := h.modelPurpose(ctx, id, providers)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, errModelPurposeNotFound) {
+			status = http.StatusNotFound
+		}
+		return nil, nil, "", status, err
+	}
+	return p, providers, h.settings(ctx).DefaultPermissionMode, http.StatusOK, nil
+}
+
+func (h modelBulkHost) ModelConfigProviderModels(w http.ResponseWriter, r *http.Request) {
+	h.providerModels(w, r)
+}
+
+func (h modelBulkHost) UpdateModelConfigPurpose(w http.ResponseWriter, r *http.Request) (int, error) {
+	var in modelPatch
+	if err := modelbulk.DecodeModelPatch(w, r, &in); err != nil {
+		return 400, err
+	}
+	if err := modelbulk.CheckRevision(in.Revision); err != nil {
+		return 400, err
+	}
+	h.models.mu.Lock()
+	defer h.models.mu.Unlock()
+	ctx, id := r.Context(), r.PathValue("id")
+	providers := h.modelProviders(ctx)
+	p, err := h.modelPurpose(ctx, id, providers)
+	if err != nil {
+		if errors.Is(err, errModelPurposeNotFound) {
+			return http.StatusNotFound, err
+		}
+		return http.StatusInternalServerError, err
+	}
+	if len(p.Fields) == 0 {
+		return http.StatusBadRequest, i18n.Err("assistant-models.err_purpose_readonly")
+	}
+	if p.Revision != *in.Revision {
+		return 409, errModelConflict
+	}
+	if in.ConfigDir != nil && string(in.ConfigDir) != "null" && len(p.ConfigDirs) == 0 {
+		return 400, i18n.Err("assistant-models.err_config_dir_assistant_only")
+	}
+	if in.PermissionMode != nil && string(in.PermissionMode) != "null" {
+		if p.Kind != "launcher" {
+			return 400, i18n.Err("assistant-models.err_permission_mode_launcher_only")
+		}
+		if p.ID == purposeMeetingRoom {
+			return 400, i18n.Err("assistant-models.err_permission_mode_meeting_room")
+		}
+	}
+	b, err := patchModel(p.Override, in)
+	if err != nil {
+		return 400, err
+	}
+	var candidates *candidateSetting
+	if in.Candidates != nil {
+		if candidates, err = h.patchCandidates(ctx, p, in.Candidates); err != nil {
+			return 400, err
+		}
+	}
+	if body, status, err := h.checkPurposeBinding(ctx, p, b, in.Effort != nil && string(in.Effort) != "null", b != (ModelBinding{}), providers); err != nil {
+		return status, err
+	} else if body != nil {
+		apierr.WriteBody(w, http.StatusUnprocessableEntity, body)
+		return 0, errors.New("written")
+	}
+	if err = h.writeModelRecord(ctx, id, p.Revision, b, candidates, in.Candidates != nil); err != nil {
+		if errors.Is(err, errModelConflict) {
+			return 409, err
+		}
+		return 500, err
+	}
+	return http.StatusOK, nil
+}
+
+func (s *Service) checkPurposeBinding(ctx context.Context, p ModelPurpose, b ModelBinding, checkAPIEffort, validateNonEmpty bool, providers []ModelProvider) (map[string]any, int, error) {
+	if p.Kind == "launcher" {
+		if err := checkModelID(b.Model); err != nil {
+			return nil, 400, err
+		}
+	}
+	base, _, err := s.modelBaseline(ctx, p)
+	if err != nil {
+		return nil, 500, err
+	}
+	effective := effectiveModel(p, base, b)
+	if body, err := s.triageInUse(ctx, p.ID, effective); err != nil {
+		return nil, http.StatusServiceUnavailable, err
+	} else if body != nil {
+		return body, http.StatusUnprocessableEntity, nil
+	}
+	if checkAPIEffort && p.Kind == "api" {
+		config, e := s.apiConfig(ctx, effective)
+		if e != nil {
+			return nil, 400, e
+		}
+		if !messagesAPI(config.API) && config.API != "responses" && config.API != "chat" {
+			return nil, 400, i18n.Err("assistant-models.err_api_effort")
+		}
+	}
+	if validateNonEmpty {
+		if err := s.validateModel(ctx, p, effective, providers); err != nil {
+			return nil, 400, err
+		}
+	}
+	return nil, 0, nil
 }

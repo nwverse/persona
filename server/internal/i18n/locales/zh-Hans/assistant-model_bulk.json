@@ -1,0 +1,12 @@
+{
+  "err_provider_required": "请先选择一个模型接入。",
+  "err_provider_missing": "所选模型接入已不可用。",
+  "err_invalid_input": "批量切换模型参数无效。",
+  "err_role": "需要完整访问权限才能批量切换模型。",
+  "skip_already_matches": "当前已使用该模型，无需变更。",
+  "skip_read_only": "该用途跟随所属分类，不可单独修改。",
+  "skip_no_active_profile": "当前未启用模型方案，未修改 Agent 预设。",
+  "skip_launcher_required": "Agent 预设仅支持启动器接入，不支持直连 API。",
+  "skip_triage_in_use": "已启用的收件箱插件依赖此用途，无法切换到不兼容模型。",
+  "tiers_label": "Agent 预设"
+}

@@ -1,0 +1,12 @@
+{
+  "err_provider_required": "モデルプロバイダーを選択してください。",
+  "err_provider_missing": "選択したモデルプロバイダーは利用できません。",
+  "err_invalid_input": "モデル一括切替の入力が無効です。",
+  "err_role": "モデルを一括切替するにはフルアクセスが必要です。",
+  "skip_already_matches": "すでにこのモデルを使用しています。",
+  "skip_read_only": "親カテゴリに従うため個別に設定できません。",
+  "skip_no_active_profile": "有効なモデルプロファイルがないため、エージェントプリセットは変更されませんでした。",
+  "skip_launcher_required": "エージェントプリセットには直結 API ではなくランチャー接続が必要です。",
+  "skip_triage_in_use": "有効な受信トレイプラグインで使用中のため、互換性のないモデルへ切り替えられません。",
+  "tiers_label": "エージェントプリセット"
+}

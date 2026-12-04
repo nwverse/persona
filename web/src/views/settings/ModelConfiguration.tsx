@@ -32,6 +32,7 @@ import { ApiModelSelect, ModelIdValidation } from "./ApiModelSelect";
 import { DirectAPIEditor, DirectEffortSelect, directEffortState } from "./DirectAPIEditor";
 import { ModelPicker, useDiscoveredApiModels, useLauncherModels } from "./ModelBindingPickers";
 import { ModelProfiles } from "./ModelProfiles";
+import { ModelSwitchAllCard } from "./ModelSwitchAllCard";
 import { OrchestratorPickers } from "./OrchestratorPickers";
 import { isOrchestratorModelId, resolveOrchestratorRoleDefaults, roleDisplayName, validateRoleModelInput } from "../../lib/orchestrator-models";
 import { candidateDraft, candidateProblem, candidateProviders, candidateUpdate, type CandidateDraft } from "../../lib/model-candidates";
@@ -76,6 +77,7 @@ function ModelConfigurationForManager({ manager, open, onOpen, onProviders, onJu
   const [resettingId, setResettingId] = useState<string | null>(null);
   const resettingRef = useRef(false);
   const [activeProfileName, setActiveProfileName] = useState<string | undefined>(undefined);
+  const [profilesRefresh, setProfilesRefresh] = useState(0);
   // Each load's number: only the latest one's answer is shown, so an older GET still on its way (the first one, a
   // Refresh) cannot put back what a save's reload has just replaced.
   const loads = useRef(0);
@@ -224,7 +226,19 @@ function ModelConfigurationForManager({ manager, open, onOpen, onProviders, onJu
           </div>
         </div>
       )}
+      {data && (
+        <ModelSwitchAllCard
+          manager={manager}
+          providers={data.providers}
+          activeProfileName={activeProfileName}
+          onChanged={() => {
+            void load(true);
+            setProfilesRefresh((n) => n + 1);
+          }}
+        />
+      )}
       <ModelProfiles
+        key={profilesRefresh}
         manager={manager}
         providers={data?.providers}
         purposes={data?.purposes}

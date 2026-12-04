@@ -5,11 +5,11 @@ import (
 	"errors"
 	"maps"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/modelbulk"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -21,9 +21,7 @@ type modelProfileBadInputError struct{ err error }
 func (e modelProfileBadInputError) Error() string { return e.err.Error() }
 func (e modelProfileBadInputError) Unwrap() error { return e.err }
 
-func validProfileValue(v string) bool {
-	return v == strings.TrimSpace(v) && !strings.ContainsAny(v, "\r\n\t\x00") && len(v) <= modelProfileValue
-}
+func validProfileValue(v string) bool { return modelbulk.ValidProfileValue(v, modelProfileValue) }
 
 // checkModelProfile is what saving p needs: its id, name and the form of what it sets. Whether the providers and
 // models can run is checked when it is switched to (applyModelProfile), against the configuration of that moment.
@@ -215,14 +213,7 @@ func checkModelTiers(tiers map[string]ModelTier, stored ...[]storedLauncher) err
 	return nil
 }
 
-// candidateWhere names candidate i of tier name in a message: the tier itself for candidate 0 (as before candidates),
-// "name #2" for the second.
-func candidateWhere(name string, i int) string {
-	if i == 0 {
-		return name
-	}
-	return name + " #" + strconv.Itoa(i+1)
-}
+func candidateWhere(name string, i int) string { return modelbulk.CandidateWhere(name, i) }
 
 // checkTierCandidate is what one candidate of a tier needs: a launcher Persona can start an Agent on, and the form of
 // its model, effort, speed and permission mode.
@@ -304,11 +295,10 @@ func checkTierModel(name string, t ModelTier, was *ModelTier) error {
 }
 
 func profileEffortErr(where, effort string, levels []string) error {
-	return i18n.Err("assistant-model_profiles.err_effort", i18n.Args{"where": where, "effort": effort, "levels": strings.Join(levels, " / ")})
+	return modelbulk.ProfileEffortErr(where, effort, levels)
 }
-
 func profilePermissionModeErr(where, mode string) error {
-	return i18n.Err("assistant-model_profiles.err_permission_mode", i18n.Args{"where": where, "mode": mode, "modes": strings.Join(proto.PermissionModes, " / ")})
+	return modelbulk.ProfilePermissionModeErr(where, mode, proto.PermissionModes)
 }
 
 func (s *Service) checkProfilePermissionModes(ctx context.Context, p ModelProfile) error {

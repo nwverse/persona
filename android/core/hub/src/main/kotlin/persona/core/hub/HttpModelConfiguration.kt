@@ -80,6 +80,24 @@ class HttpModelConfiguration internal constructor(
         if (failure.status == 409) ModelProfileSave.Conflict else throw failure
     }
 
+    override suspend fun modelOverrides(): ModelOverridesSummary? = try {
+        JsonCodec.decodeFromString(call("/api/v1/model-config/overrides", "GET"))
+    } catch (failure: HubFailure) {
+        if (failure.status == 404) null else throw failure
+    }
+
+    override suspend fun switchAllModels(request: ModelSwitchAllRequest): ModelSwitchAllResponse = try {
+        JsonCodec.decodeFromString(call("/api/v1/model-config/switch-all", "POST", request.toJson()))
+    } catch (failure: HubFailure) {
+        throw if (failure.status == 404) ModelConfigurationUnsupported() else failure
+    }
+
+    override suspend fun resetModelOverrides(request: ModelResetOverridesRequest): ModelResetOverridesResponse = try {
+        JsonCodec.decodeFromString(call("/api/v1/model-config/reset-overrides", "POST", request.toJson()))
+    } catch (failure: HubFailure) {
+        throw if (failure.status == 404) ModelConfigurationUnsupported() else failure
+    }
+
     /** A hub without model configuration answers 404 from its router, without the JSON error of a missing purpose. */
     private fun missing(failure: HubFailure): Exception = when {
         failure.status != 404 -> failure

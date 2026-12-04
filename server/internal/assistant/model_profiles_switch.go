@@ -2,7 +2,7 @@ package assistant
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -10,6 +10,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/modelbulk"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -26,12 +27,6 @@ type modelProfileSwitch struct {
 type modelProfileApproval struct {
 	revision int64
 	display  string
-}
-
-type modelProfileDisplayChange struct {
-	Field  string `json:"field"`
-	Before any    `json:"before"`
-	After  any    `json:"after"`
 }
 
 // applyModelProfile switches to profile id: every category it sets is checked as a save in Settings › Model
@@ -102,27 +97,19 @@ func (s *Service) modelProfileSwitchLocked(ctx context.Context, id string, by Pr
 		if err != nil {
 			return sw, false, err
 		}
-		effective := effectiveModel(purpose, base, b)
-		if body, err := s.triageInUse(ctx, cat, effective); err != nil {
-			return sw, false, err
-		} else if body != nil {
-			return sw, false, i18n.Err("assistant-model_profiles.err_cannot_run", i18n.Args{"purpose": purpose.Name, "error": body["error"]})
-		}
-		if b.Effort != "" && purpose.Kind == "api" {
-			config, err := s.apiConfig(ctx, effective)
-			if err != nil {
-				return sw, false, err
-			}
-			if !messagesAPI(config.API) && config.API != "responses" && config.API != "chat" {
-				return sw, false, i18n.Err("assistant-models.err_api_effort")
-			}
-		}
 		modelOnly := b
 		modelOnly.ConfigDir = ""
-		if modelOnly != (ModelBinding{}) {
-			if err := s.validateModel(ctx, purpose, effective, providers); err != nil {
-				return sw, false, i18n.Err("assistant-model_profiles.err_cannot_run", i18n.Args{"purpose": purpose.Name, "error": err})
+		if body, status, err := s.checkPurposeBinding(ctx, purpose, b, b.Effort != "", modelOnly != (ModelBinding{}), providers); err != nil {
+			if status >= 500 || status == 422 {
+				return sw, false, err
 			}
+			var m *i18n.Message
+			if errors.As(err, &m) && m.Key == "assistant-models.err_api_effort" {
+				return sw, false, err
+			}
+			return sw, false, i18n.Err("assistant-model_profiles.err_cannot_run", i18n.Args{"purpose": purpose.Name, "error": err})
+		} else if body != nil {
+			return sw, false, i18n.Err("assistant-model_profiles.err_cannot_run", i18n.Args{"purpose": purpose.Name, "error": body["error"]})
 		}
 		beforeBinding := purpose.Override
 		if beforeBinding.Provider == "" && beforeBinding.Model != "" {
@@ -260,7 +247,7 @@ func (s *Service) modelProfileRollbackLocked(ctx context.Context, targetID strin
 	sw := modelProfileSwitch{From: state.Active, To: prev.Profile}
 	undo := &modelProfileImage{Profile: state.Active, At: now, Purposes: map[string]ModelBinding{}, Launchers: map[string]LauncherModels{}}
 	writes := map[string]any{}
-	for _, cat := range modelCategoryIDs {
+	for _, cat := range modelConfigIDs {
 		b, ok := prev.Purposes[cat]
 		if !ok {
 			continue
@@ -316,6 +303,48 @@ func (s *Service) modelProfileRollbackLocked(ctx context.Context, targetID strin
 	if changedLaunchers {
 		writes[launchersManagedKey] = persistedLaunchers(stored)
 	}
+	if len(prev.ProfileTiers) > 0 {
+		ps, err := s.modelProfilesLocked(ctx)
+		if err != nil {
+			return sw, false, err
+		}
+		changedProfiles := false
+		for _, pid := range slices.Sorted(maps.Keys(prev.ProfileTiers)) {
+			pi := slices.IndexFunc(ps.Profiles, func(p ModelProfile) bool { return p.ID == pid })
+			if pi < 0 {
+				continue
+			}
+			if ps.Profiles[pi].Tiers == nil {
+				ps.Profiles[pi].Tiers = map[string]ModelTier{}
+			}
+			for _, tn := range slices.Sorted(maps.Keys(prev.ProfileTiers[pid])) {
+				saved, cur := prev.ProfileTiers[pid][tn], ps.Profiles[pi].Tiers[tn]
+				_, had := ps.Profiles[pi].Tiers[tn]
+				if had && cur.equal(saved) {
+					continue
+				}
+				if undo.ProfileTiers == nil {
+					undo.ProfileTiers = map[string]map[string]ModelTier{}
+				}
+				if undo.ProfileTiers[pid] == nil {
+					undo.ProfileTiers[pid] = map[string]ModelTier{}
+				}
+				if had {
+					undo.ProfileTiers[pid][tn] = cloneModelProfile(ModelProfile{Tiers: map[string]ModelTier{tn: cur}}).Tiers[tn]
+				}
+				ps.Profiles[pi].Tiers[tn] = saved
+				sw.Changed = append(sw.Changed, "tiers."+tn)
+				changedProfiles = true
+			}
+			if changedProfiles {
+				ps.Profiles[pi].UpdatedAt = now
+			}
+		}
+		if changedProfiles {
+			ps.Revision++
+			writes[modelProfilesKey] = ps
+		}
+	}
 	if preview != nil {
 		preview.display = modelProfileApprovalDisplay("rollback", rollbackEntryID(stack[idx]), sw, undo, prev.Purposes, stored)
 		return sw, false, nil
@@ -340,8 +369,7 @@ func (s *Service) modelProfileRollbackLocked(ctx context.Context, targetID strin
 }
 
 func modelProfileApprovalDisplay(action, rollbackID string, sw modelProfileSwitch, before *modelProfileImage, afterPurposes map[string]ModelBinding, stored []storedLauncher) string {
-	changes := make([]modelProfileDisplayChange, 0, len(sw.Changed))
-	for _, field := range sw.Changed {
+	return modelbulk.MarshalApprovalDisplay(action, sw.From, sw.To, rollbackID, sw.Changed, func(field string) (any, any, bool) {
 		afterBinding, afterPurpose := afterPurposes[field]
 		beforeBinding, beforePurpose := before.Purposes[field]
 		if afterPurpose || beforePurpose {
@@ -354,12 +382,11 @@ func modelProfileApprovalDisplay(action, rollbackID string, sw modelProfileSwitc
 				afterBinding.ConfigDir = ""
 				b = afterBinding
 			}
-			changes = append(changes, modelProfileDisplayChange{Field: field, Before: a, After: b})
-			continue
+			return a, b, true
 		}
 		dot := strings.LastIndex(field, ".")
 		if dot < 0 {
-			continue
+			return nil, nil, false
 		}
 		name, launcherField := field[:dot], field[dot+1:]
 		var after LauncherModels
@@ -368,18 +395,8 @@ func modelProfileApprovalDisplay(action, rollbackID string, sw modelProfileSwitc
 				*f.set = profileValue(*f.launcher)
 			}
 		}
-		changes = append(changes, modelProfileDisplayChange{Field: field,
-			Before: modelProfileLauncherValue(before.Launchers[name], launcherField),
-			After:  modelProfileLauncherValue(after, launcherField)})
-	}
-	raw, _ := json.Marshal(struct {
-		Action     string                      `json:"action"`
-		From       string                      `json:"from"`
-		To         string                      `json:"to"`
-		RollbackID string                      `json:"rollback_id,omitempty"`
-		Changes    []modelProfileDisplayChange `json:"changes"`
-	}{Action: action, From: sw.From, To: sw.To, RollbackID: rollbackID, Changes: changes})
-	return string(raw)
+		return modelProfileLauncherValue(before.Launchers[name], launcherField), modelProfileLauncherValue(after, launcherField), true
+	})
 }
 
 func modelProfileLauncherValue(models LauncherModels, field string) any {

@@ -1,0 +1,12 @@
+{
+  "err_provider_required": "Choose a model provider first.",
+  "err_provider_missing": "Selected model provider is no longer available.",
+  "err_invalid_input": "Invalid model switch input.",
+  "err_role": "Full access is required to switch models in bulk.",
+  "skip_already_matches": "Already uses this model.",
+  "skip_read_only": "Follows its category and cannot be set separately.",
+  "skip_no_active_profile": "No model profile is active, so Agent presets were not changed.",
+  "skip_launcher_required": "Agent presets require a launcher provider, not a direct API connection.",
+  "skip_triage_in_use": "Required by enabled inbox plugins; cannot switch to an incompatible model.",
+  "tiers_label": "Agent presets"
+}

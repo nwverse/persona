@@ -462,6 +462,7 @@ machines.read        GET /api/v1/machines/{mid}/stat
 -                    GET /api/v1/metrics
 -                    GET /api/v1/model-config
 -                    GET /api/v1/model-config/health
+-                    GET /api/v1/model-config/overrides
 -                    GET /api/v1/model-config/providers/{id}/models
 -                    GET /api/v1/model-config/purposes/{id}
 -                    GET /api/v1/model-profiles
@@ -911,6 +912,8 @@ agents.control       POST /api/v1/interactions/{id}/resolve
 -                    POST /api/v1/managers/{id}/restart
 -                    POST /api/v1/managers/{id}/sources
 -                    POST /api/v1/messaging/{source}/conversations/{id}/outbound
+-                    POST /api/v1/model-config/reset-overrides
+-                    POST /api/v1/model-config/switch-all
 -                    POST /api/v1/model-profiles/deactivate
 -                    POST /api/v1/model-profiles/rollback
 -                    POST /api/v1/model-profiles/{id}/apply

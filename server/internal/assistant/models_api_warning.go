@@ -5,18 +5,12 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/modelbulk"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// claudeAPIWarning describes a possible account risk, not proof of upstream credentials.
-// Gateway keys can mask subscription OAuth. Model aliases can make this heuristic miss a route.
 func claudeAPIWarning(l i18n.Lang, base, model string) string {
-	if !strings.Contains(strings.ToLower(model), "claude") && !proto.AnthropicAPI(base) {
-		return ""
-	}
-	return i18n.T(l, "assistant-models.claude_api_warning")
+	return modelbulk.ClaudeAPIWarning(l, base, model)
 }
 
 func (s *Service) bindingAPIWarning(ctx context.Context, kind string, b ModelBinding) string {
@@ -49,33 +43,19 @@ func (s *Service) bindingAPIWarning(ctx context.Context, kind string, b ModelBin
 	return ""
 }
 
-// apiRiskRoute previews notices before saving or probing. No key is accepted or opened,
-// no network request is sent to the provider, and nothing is persisted.
 func (s *Service) apiRiskRoute() http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		var in struct {
-			Purpose string       `json:"purpose"`
-			Binding ModelBinding `json:"binding"`
-			Name    string       `json:"name"`
-			BaseURL string       `json:"base_url"`
-			Model   string       `json:"model"`
-			Preset  string       `json:"preset"`
-		}
-		if err := decodeBody(w, r, &in, 1<<20); err != nil {
-			writeBodyErr(w, err, i18n.Err("assistant-models_probe.err_bad_request"))
-			return
-		}
-		ctx := r.Context()
-		warning := ""
-		if in.Purpose != "" {
-			p, err := s.modelPurposeDef(ctx, in.Purpose)
-			if err == nil {
-				warning = s.bindingAPIWarning(ctx, p.Kind, in.Binding)
+	return modelbulk.APIRiskHandler(
+		func(w http.ResponseWriter, r *http.Request, dst any) error { return decodeBody(w, r, dst, 1<<20) },
+		writeBodyErr,
+		func(ctx context.Context, purpose, provider, bindModel, name, base, model, preset string) string {
+			if purpose != "" {
+				if p, err := s.modelPurposeDef(ctx, purpose); err == nil {
+					return s.bindingAPIWarning(ctx, p.Kind, ModelBinding{Provider: provider, Model: bindModel})
+				}
+				return ""
 			}
-		} else {
-			base, model := in.BaseURL, in.Model
-			if in.Preset != "" {
-				if p, ok := s.presetByID(ctx, in.Preset); ok {
+			if preset != "" {
+				if p, ok := s.presetByID(ctx, preset); ok {
 					if base == "" {
 						base = p.BaseURL
 					}
@@ -84,9 +64,9 @@ func (s *Service) apiRiskRoute() http.HandlerFunc {
 					}
 				}
 			}
-			if in.Name != "" {
+			if name != "" {
 				for _, p := range s.storedLaunchers(ctx) {
-					if p.Name == in.Name {
+					if p.Name == name {
 						if base == "" {
 							base = p.LaunchBaseURL()
 						}
@@ -97,8 +77,7 @@ func (s *Service) apiRiskRoute() http.HandlerFunc {
 					}
 				}
 			}
-			warning = claudeAPIWarning(s.requestCtxLang(ctx), base, model)
-		}
-		apierr.WriteJSON(w, map[string]any{"api_warning": warning})
-	}
+			return claudeAPIWarning(s.requestCtxLang(ctx), base, model)
+		},
+	)
 }

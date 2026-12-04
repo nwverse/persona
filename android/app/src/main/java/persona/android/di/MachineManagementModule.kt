@@ -143,6 +143,9 @@ object MachineManagementModule {
         override suspend fun deactivateProfile() = api().deactivateProfile()
         override suspend fun deleteProfile(id: String, revision: Long?) = api().deleteProfile(id, revision)
         override suspend fun clearProfiles(revision: Long?) = api().clearProfiles(revision)
+        override suspend fun modelOverrides() = api().modelOverrides()
+        override suspend fun switchAllModels(request: ModelSwitchAllRequest) = api().switchAllModels(request)
+        override suspend fun resetModelOverrides(request: ModelResetOverridesRequest) = api().resetModelOverrides(request)
     }
 
     @Provides @Singleton fun execution(runtime: ConnectionRuntime): ExecutionConfig = object : ExecutionConfig {
