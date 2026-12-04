@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -28,7 +29,8 @@ import (
 // nameDesktopStart names the desktop session a start made, in the background: the start was answered before.
 func (s *Service) nameDesktopStart(machine string, started StartedSession) {
 	text := cutRunes(strings.TrimSpace(started.NameFrom), agentNamingFirstRunes) // what is read of it; no more is held
-	if machine == "" || started.SessionID == "" || text == "" {
+	id := string(started.SessionID)
+	if machine == "" || id == "" || text == "" {
 		return
 	}
 	b := &s.agentNames
@@ -52,8 +54,8 @@ func (s *Service) nameDesktopStart(machine string, started StartedSession) {
 		if !ok || !quietOn(prefs.AgentAutoNaming) {
 			return // switched off: the placeholder is the title
 		}
-		result := b.requests.DoChan(agentNameKey(machine, started.SessionID), func() (any, error) {
-			return s.nameDesktopStartNow(ctx, machine, started.SessionID, started.Title, text)
+		result := b.requests.DoChan(agentNameKey(machine, id), func() (any, error) {
+			return s.nameDesktopStartNow(ctx, machine, id, started.Title, text)
 		})
 		if hook := b.requestJoined; hook != nil {
 			hook()
@@ -167,5 +169,6 @@ func desktopStartCalled(params any, res json.RawMessage) (StartedSession, bool) 
 	if hint, _ := p["name_hint"].(string); strings.TrimSpace(hint) != "" {
 		text = hint
 	}
-	return StartedSession{SessionID: answer.Session.SessionID, Title: answer.Session.Title, NameFrom: text}, true
+	return StartedSession{SessionID: assistantwire.AgentSessionID(answer.Session.SessionID), Title: answer.Session.Title,
+		NameFrom: text}, true
 }
