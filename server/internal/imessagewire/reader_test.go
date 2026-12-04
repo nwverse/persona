@@ -5,8 +5,6 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -216,17 +214,20 @@ func TestZeroValuesOmitOmitempty(t *testing.T) {
 // TestReaderJSONGolden, and ValidChat checks its hex alphabet with a strings loop. Package-level constants and types
 // are the contract's intended shape; the pre-existing error sentinels in imessagewire.go predate this slice and are
 // not scanned here.
+//
+// The two files are opened by their package-relative names: `go test` runs the test binary with the package
+// directory as its working directory. Deriving the directory from runtime.Caller is wrong under -trimpath, which
+// rewrites the recorded source paths to the module path (check-fast and the server CI set GOFLAGS=-trimpath), so
+// the joined reader.go would be a nonexistent module-relative path.
 func TestReaderContractAddsNoPackageLevelState(t *testing.T) {
-	_, thisFile, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("runtime.Caller(0) did not resolve this test file")
-	}
-	dir := filepath.Dir(thisFile)
 	fset := token.NewFileSet()
 	for _, name := range []string{"reader.go", "reader_test.go"} {
-		file, err := parser.ParseFile(fset, filepath.Join(dir, name), nil, 0)
+		file, err := parser.ParseFile(fset, name, nil, 0)
 		if err != nil {
-			t.Fatalf("parse %s: %v", name, err)
+			t.Fatalf("parse %s from the package test working directory: %v", name, err)
+		}
+		if file.Name.Name != "imessagewire" {
+			t.Fatalf("%s parsed package %q, want imessagewire (the test working directory is the package dir)", name, file.Name.Name)
 		}
 		for _, imp := range file.Imports {
 			path := strings.Trim(imp.Path.Value, `"`)
