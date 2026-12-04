@@ -46,7 +46,7 @@ afterEach(() => {
 describe("MarketCatalog empty line", () => {
   it("says the readable markets are empty when another is unreadable", async () => {
     catalog.value = { markets: [market("official", { error: "timeout" }), market("team")], extensions: [] } satisfies Catalog;
-    act(() => root.render(<MarketCatalog onBack={() => {}} onOpen={() => {}} onMarkets={() => {}} />));
+    act(() => root.render(<MarketCatalog onBack={() => {}} onOpen={() => {}} onManageMarkets={() => {}} />));
     await flush();
     expect(host.textContent).toContain("无法读取市场「official」");
     expect(host.textContent).toContain("已读取的市场中暂无扩展");
@@ -55,7 +55,7 @@ describe("MarketCatalog empty line", () => {
 
   it("keeps 此市场暂无扩展 for a single readable market", async () => {
     catalog.value = { markets: [market("official")], extensions: [] } satisfies Catalog;
-    act(() => root.render(<MarketCatalog onBack={() => {}} onOpen={() => {}} onMarkets={() => {}} />));
+    act(() => root.render(<MarketCatalog onBack={() => {}} onOpen={() => {}} onManageMarkets={() => {}} />));
     await flush();
     expect(host.textContent).toContain("此市场暂无扩展");
   });
@@ -64,7 +64,7 @@ describe("MarketCatalog empty line", () => {
 describe("MarketCatalog rate-limited GitHub market", () => {
   it("offers a token under the error of a GitHub market without one", async () => {
     catalog.value = { markets: [market("team", { spec: "github:example/extensions", error: "HTTP 403" })], extensions: [] } satisfies Catalog;
-    act(() => root.render(<MarketCatalog onBack={() => {}} onOpen={() => {}} onMarkets={() => {}} />));
+    act(() => root.render(<MarketCatalog onBack={() => {}} onOpen={() => {}} onManageMarkets={() => {}} />));
     await flush();
     expect(host.textContent).toContain("未配置 token 时，GitHub 每小时仅允许读取 60 次");
     expect(button("添加 token")).toBeTruthy();
@@ -75,7 +75,7 @@ describe("MarketCatalog rate-limited GitHub market", () => {
       markets: [market("with-token", { spec: "github:example/extensions", has_token: true, error: "HTTP 403" }), market("site", { error: "HTTP 500" })],
       extensions: [],
     } satisfies Catalog;
-    act(() => root.render(<MarketCatalog onBack={() => {}} onOpen={() => {}} onMarkets={() => {}} />));
+    act(() => root.render(<MarketCatalog onBack={() => {}} onOpen={() => {}} onManageMarkets={() => {}} />));
     await flush();
     expect(host.textContent).not.toContain("未配置 token 时，GitHub 每小时仅允许读取 60 次");
     expect(button("添加 token")).toBeUndefined();
@@ -86,8 +86,8 @@ describe("MarketCatalog rate-limited GitHub market", () => {
       markets: [market("official", { spec: "github:example/official", official: true, error: "HTTP 403" })],
       extensions: [],
     } satisfies Catalog;
-    const onMarkets = vi.fn();
-    act(() => root.render(<MarketCatalog onBack={() => {}} onOpen={() => {}} onMarkets={onMarkets} />));
+    const onManageMarkets = vi.fn();
+    act(() => root.render(<MarketCatalog onBack={() => {}} onOpen={() => {}} onManageMarkets={onManageMarkets} />));
     await flush();
     expect(host.textContent).toContain("暂时无法访问官方扩展");
     expect(host.textContent).not.toContain("未配置 token 时，GitHub 每小时仅允许读取 60 次");
@@ -95,12 +95,12 @@ describe("MarketCatalog rate-limited GitHub market", () => {
     const link = button("前往「管理市场」添加 GitHub token");
     expect(link).toBeTruthy();
     act(() => link!.click());
-    expect(onMarkets).toHaveBeenCalledOnce();
+    expect(onManageMarkets).toHaveBeenCalledOnce();
   });
 
   it("opens the token dialog for that market", async () => {
     catalog.value = { markets: [market("team", { spec: "github:example/extensions", error: "HTTP 403" })], extensions: [] } satisfies Catalog;
-    act(() => root.render(<MarketCatalog onBack={() => {}} onOpen={() => {}} onMarkets={() => {}} />));
+    act(() => root.render(<MarketCatalog onBack={() => {}} onOpen={() => {}} onManageMarkets={() => {}} />));
     await flush();
     const fix = button("添加 token");
     expect(fix).toBeTruthy();
@@ -133,7 +133,7 @@ describe("MarketCatalog updating state (#6468)", () => {
   afterEach(() => { catalog.impl = null; });
 
   it("shows the updating state while a newly picked market loads", async () => {
-    act(() => root.render(<MarketCatalog onBack={() => {}} onOpen={() => {}} onMarkets={() => {}} />));
+    act(() => root.render(<MarketCatalog onBack={() => {}} onOpen={() => {}} onManageMarkets={() => {}} />));
     await wait(10);
     await act(async () => asks[0].resolve(reply(["a", "b"])));
     expect(host.textContent).toContain("2 个扩展");
@@ -148,7 +148,7 @@ describe("MarketCatalog updating state (#6468)", () => {
   });
 
   it("does not present an older query's answer as current, and keeps the newest results out of order", async () => {
-    act(() => root.render(<MarketCatalog onBack={() => {}} onOpen={() => {}} onMarkets={() => {}} />));
+    act(() => root.render(<MarketCatalog onBack={() => {}} onOpen={() => {}} onManageMarkets={() => {}} />));
     await wait(10);
     await act(async () => asks[0].resolve(reply(["a", "b", "c"])));
     type("zz");
@@ -182,7 +182,7 @@ describe("MarketCatalog header Manage markets entry (#14958)", () => {
     }
   });
 
-  it("supports onManageMarkets and custom backLabel for Integrations while keeping legacy onMarkets compatible", async () => {
+  it("offers market management on desktop and phone and uses the host back label", async () => {
     catalog.value = { markets: [market("official")], extensions: [] } satisfies Catalog;
     const onManageMarkets = vi.fn();
     const onBack = vi.fn();
@@ -211,15 +211,6 @@ describe("MarketCatalog header Manage markets entry (#14958)", () => {
     act(() => phoneManageBtn!.click());
     expect(onManageMarkets).toHaveBeenCalledTimes(2);
 
-    // Legacy Extensions.tsx call signature (onMarkets without backLabel) keeps default "扩展" back label and Manage markets button.
-    const onMarkets = vi.fn();
-    act(() => root.render(<MarketCatalog onBack={() => {}} onOpen={() => {}} onMarkets={onMarkets} />));
-    await flush();
-    expect(button("扩展")).toBeTruthy();
-    const legacyManageBtn = host.querySelector<HTMLButtonElement>('[data-testid="market-manage-markets"]');
-    expect(legacyManageBtn).not.toBeNull();
-    act(() => legacyManageBtn!.click());
-    expect(onMarkets).toHaveBeenCalledOnce();
   });
 });
 
@@ -266,7 +257,7 @@ describe("ExtensionMarket latest_incompatible_version hints (#17698)", () => {
     });
     catalog.value = { markets: [market("official")], extensions: [installedLatest, upgradableOlder] } satisfies Catalog;
 
-    act(() => root.render(<MarketCatalog onBack={() => {}} onOpen={() => {}} onMarkets={() => {}} />));
+    act(() => root.render(<MarketCatalog onBack={() => {}} onOpen={() => {}} onManageMarkets={() => {}} />));
     await flush();
 
     const hints = [...host.querySelectorAll("[data-incompatible-hint]")];
@@ -303,7 +294,7 @@ describe("ExtensionMarket latest_incompatible_version hints (#17698)", () => {
     });
     catalog.value = { markets: [market("official")], extensions: [installable] } satisfies Catalog;
 
-    act(() => root.render(<MarketCatalog onBack={() => {}} onOpen={() => {}} onMarkets={() => {}} />));
+    act(() => root.render(<MarketCatalog onBack={() => {}} onOpen={() => {}} onManageMarkets={() => {}} />));
     await flush();
 
     expect(host.textContent).toContain("未安装");
@@ -337,7 +328,7 @@ describe("ExtensionMarket latest_incompatible_version hints (#17698)", () => {
     });
     catalog.value = { markets: [market("official")], extensions: [blocked] } satisfies Catalog;
 
-    act(() => root.render(<MarketCatalog onBack={() => {}} onOpen={() => {}} onMarkets={() => {}} />));
+    act(() => root.render(<MarketCatalog onBack={() => {}} onOpen={() => {}} onManageMarkets={() => {}} />));
     await flush();
 
     expect(host.textContent).toContain("无法安装");
@@ -356,7 +347,7 @@ describe("ExtensionMarket latest_incompatible_version hints (#17698)", () => {
 describe("ExtensionMarket unified filter pills and installed Open settings loop (#18077)", () => {
   it("renders high-contrast bg-ink text-surface active filter pills matching Integrations", async () => {
     catalog.value = { markets: [market("official"), market("team")], extensions: [] } satisfies Catalog;
-    act(() => root.render(<MarketCatalog onBack={() => {}} onOpen={() => {}} onMarkets={() => {}} />));
+    act(() => root.render(<MarketCatalog onBack={() => {}} onOpen={() => {}} onManageMarkets={() => {}} />));
     await flush();
 
     const radios = [...host.querySelectorAll<HTMLButtonElement>('[role="radiogroup"] [role="radio"]')];

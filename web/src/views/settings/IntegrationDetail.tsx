@@ -35,7 +35,7 @@ import { ChannelLink } from "./Channels";
 import { AuthGroup, SignInDialog } from "./ExtensionAuth";
 import { ExtensionInfoAccess } from "./ExtensionInfoAccess";
 import { useIMessageSettings } from "./HubConnector";
-import { PackMemberRow, UninstallDialog, useInstalledNames } from "./ExtensionMarket";
+import { PackMemberRow, UninstallDialog, useInstalledNames } from "./integrations/ExtensionPack";
 import { Permissions, SandboxGroup, StopImpliedEventsDialog } from "./integrations/ExtensionAccess";
 import {
   FieldRow, hasLauncherField, SecretDialog, SecretProviderGroups, useFormLaunchers, type FieldProps,
@@ -971,7 +971,7 @@ function ExtensionCapabilityResource({
   const computers = !!detail?.contributes?.computer;
   const nodes = detail?.node_machines ? { field: detail.node_machines, states: detail.nodes ?? [] } : undefined;
   const launchers = useFormLaunchers(hasLauncherField(detail?.form?.fields), detail?.id);
-  const memberNames = useInstalledNames(!!detail?.extension_pack?.length);
+  const memberNames = useInstalledNames(!!detail?.extension_pack?.length, binding.client);
 
   const sharedFieldProps: Omit<FieldProps, "field" | "path"> = {
     draft,

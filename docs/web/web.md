@@ -2432,6 +2432,11 @@ its own settings and propose field values. The host builds the settings address 
 the proposal as an unsaved draft. The same binding names the assistant in Admin links. Ordinary reads share a pending
 request for the same resource. A refresh after a write or a sign-in change starts a new read and moves pending readers to it.
 
+Extension package details, market previews and uninstall confirmations resolve installed member names through the
+same assistant as the package. A member without a name shows its ID. Switching assistants immediately drops the
+previous lookup's names, even if its response arrives later. The market catalog, item and management routes load
+market pages on demand. They share package controls in `web/src/views/settings/integrations/ExtensionPack.tsx`.
+
 Built-in services, standalone channels and connectors, installed or built-in extensions, and standalone push or
 subscription sources all compose through one capability-section detail shell (`web/src/views/settings/integrations/DetailShell.tsx`),
 mounted stably by `(manager, kind, id)` across the 740 px split breakpoint so drafts and open disclosures stay intact.

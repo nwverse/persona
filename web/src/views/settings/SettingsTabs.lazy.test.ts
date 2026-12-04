@@ -9,11 +9,12 @@ const pages: Record<string, string[]> = {
   Connectors: ["views/settings/IntegrationDetail.tsx", "views/settings/integrations/BuiltinDetails.tsx"],
   IntegrationDetail: [],
   Integrations: [],
-  ExtensionMarket: ["views/settings/IntegrationDetail.tsx", "admin/pages/Extensions.tsx"],
+  ExtensionMarket: ["admin/pages/Extensions.tsx"],
   ExtensionAuth: ["views/settings/IntegrationDetail.tsx"],
   ExtensionSettingsPage: ["views/settings/IntegrationDetail.tsx"],
   ExtensionAccess: ["views/settings/IntegrationDetail.tsx"],
   ExtensionConfiguration: ["views/settings/IntegrationDetail.tsx"],
+  ExtensionPack: ["views/settings/IntegrationDetail.tsx", "views/settings/ExtensionMarket.tsx"],
   ExtensionOperation: ["views/settings/ExtensionMarket.tsx"],
   HubConnector: [
     "views/settings/Connectors.tsx",
@@ -56,6 +57,12 @@ describe("Settings loading boundaries", () => {
     expect(settings).toMatch(/const Integrations = lazyPage\(\(\) => import\("\.\/settings\/Integrations"\)\.then\(\(m\) => m\.Integrations\)\)/);
   });
 
+  it("loads the catalog, market item, and market management only through lazy routes", () => {
+    const integrations = readFileSync(new URL("./Integrations.tsx", import.meta.url), "utf8");
+    for (const name of ["MarketCatalog", "MarketItem", "Markets"]) {
+      expect(integrations).toContain(`const ${name} = lazyPage(() => import("./ExtensionMarket").then((m) => m.${name}));`);
+    }
+  });
 
   it("keeps the Sources renderer and graph on demand in every host", () => {
     const loader = readFileSync(new URL("../subscriptions/lazy-sources.ts", import.meta.url), "utf8");

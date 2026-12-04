@@ -241,7 +241,7 @@
   "web/src/views/session/terminal/TerminalOptions.tsx": 1,
   "web/src/views/settings/Connectors.tsx": 1,
   "web/src/views/settings/DevExportDialog.tsx": 1,
-  "web/src/views/settings/ExtensionMarket.tsx": 14,
+  "web/src/views/settings/ExtensionMarket.tsx": 12,
   "web/src/views/settings/ExtensionOperation.tsx": 1,
   "web/src/views/settings/ExtensionView.tsx": 1,
   "web/src/views/settings/FeishuBot.tsx": 4,
@@ -252,6 +252,7 @@
   "web/src/views/settings/MessagesSettings.tsx": 1,
   "web/src/views/settings/TranslationSettings.tsx": 1,
   "web/src/views/settings/integrations/ExtensionConfiguration.tsx": 1,
+  "web/src/views/settings/integrations/ExtensionPack.tsx": 2,
   "web/src/views/subscriptions/SourcesGraph.tsx": 1,
   "web/src/views/subscriptions/SubscriptionsPage.tsx": 1
  },

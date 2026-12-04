@@ -11,7 +11,9 @@ vi.mock("../../lib/extensions", async (original) => ({
   ...(await original<typeof import("../../lib/extensions")>()),
   extensionDetail: () => Promise.resolve(hub.detail),
   // Installed: two of the pack's three members (#4122: named; the third keeps its id).
-  listExtensions: () => Promise.resolve([{ id: "base", name: "基础" }, { id: "addon", name: "附加" }]),
+  listExtensionsInfo: (_current?: () => boolean, client?: { managerId: string }) => Promise.resolve({ extensions: [
+    { id: "base", name: client?.managerId === "work" ? "工作助手的基础扩展" : "基础" }, { id: "addon", name: "附加" },
+  ] }),
   setExtensionEnabled: (...args: unknown[]) => {
     hub.enabled(...args);
     return Promise.resolve({ ...(hub.detail as HubExtensionDetail), enabled: false, pack_off: ["base", "addon"] });
@@ -73,6 +75,11 @@ describe("The pack Enabled switch", () => {
     expect(text).toContain("附加addon");
     expect(text).toContain("gone");
     expect(text).not.toContain("gonegone");
+
+    await act(async () => root.render(<IntegrationDetail target={{ kind: "extension", id: "group", manager: "work" }} />));
+    await flush();
+    expect(host.querySelector("[data-pack-members]")?.textContent).toContain("工作助手的基础扩展base · m1");
+
   });
 
   it("cancelling leaves everything as it was", async () => {
