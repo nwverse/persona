@@ -23,78 +23,111 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// serveMCPToolsExtensionForTest is the PERSONA_TEST_PLUGIN=mcptools program: it answers mcp_tools.call for the
-// mcptest manifest's read tools. mcptest_find echoes the model's args as "found: <args>", mcptest_err fails with a
-// coded rpc error, and every other contribution gets no_contribution. Each call's contribution is appended to the
-// log file named by MCP_TOOLS_FIXTURE_LOG so a test can count calls (the manager never retries).
+// serveMCPToolsExtensionForTest is the PERSONA_TEST_PLUGIN=mcptools program: it answers the mcp_tools protocol for
+// the mcptest manifest's tools. mcptest_find echoes the model's args as "found: <args>", mcptest_err fails with a
+// coded rpc error, and every other call contribution gets no_contribution. Each mcp_tools.call's contribution is
+// appended to the log file named by MCP_TOOLS_FIXTURE_LOG so a test can count read calls (the manager never retries).
+// The write tools use the other two methods: mcp_tools.describe returns the card summary for mcptest_save and a coded
+// error for mcptest_bad; mcp_tools.do appends its request_id to the file named by MCP_TOOLS_DO_LOG (one line per do
+// run) and returns "saved", failing with a coded error when the args carry do_fail:true so the uncertain-outcome path
+// is exercised.
 func serveMCPToolsExtensionForTest() {
 	logPath := os.Getenv("MCP_TOOLS_FIXTURE_LOG")
+	doLogPath := os.Getenv("MCP_TOOLS_DO_LOG")
+	appendFixtureLine := func(path, line string) {
+		if path == "" || line == "" {
+			return
+		}
+		if f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+			fmt.Fprintln(f, line)
+			_ = f.Close()
+		}
+	}
 	_ = pserve.Serve(context.Background(), os.Stdin, os.Stdout, pserve.Program{
 		ID:      "mcptest",
 		Version: "1.0.0",
 		Namespaces: map[string]pserve.Handler{
 			"mcp_tools": func(ctx context.Context, method string, params json.RawMessage) (any, error) {
-				if method != "call" {
-					return nil, pserve.UnknownMethod(method)
-				}
 				var p struct {
 					Contribution string          `json:"contribution"`
 					Args         json.RawMessage `json:"args"`
+					RequestID    string          `json:"request_id"`
 				}
 				if err := json.Unmarshal(params, &p); err != nil {
 					return nil, err
 				}
-				if logPath != "" {
-					if f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
-						fmt.Fprintln(f, p.Contribution)
-						_ = f.Close()
+				switch method {
+				case "call":
+					appendFixtureLine(logPath, p.Contribution)
+					switch p.Contribution {
+					case "mcptest_find":
+						args := strings.TrimSpace(string(p.Args))
+						if args == "" {
+							args = "{}"
+						}
+						return wire.MCPToolCallResult{Text: "found: " + args}, nil
+					case "mcptest_err":
+						return nil, &rpc.Error{Code: "example_failed", Message: "nothing here"}
+					case "mcptest_timeoutcode":
+						// A PROGRAM's own RPC error using the standard "timeout" code with its own message. The manager
+						// must preserve that message and must not map it to the host's two-minute deadline text.
+						return nil, &rpc.Error{Code: "timeout", Message: "backend queue expired"}
+					case "mcptest_slow":
+						// Outlasts a test-shortened call timeout so the manager's timeout mapping is exercised. An optional
+						// delay_ms lets the precedence test sleep past a shortened host DefaultCall but inside the raised
+						// per-call bound. It honours cancellation so a stopped fixture does not linger.
+						delay := 1500 * time.Millisecond
+						var slowArgs struct {
+							DelayMS int `json:"delay_ms"`
+						}
+						_ = json.Unmarshal(p.Args, &slowArgs)
+						if slowArgs.DelayMS > 0 {
+							delay = time.Duration(slowArgs.DelayMS) * time.Millisecond
+						}
+						select {
+						case <-time.After(delay):
+							return wire.MCPToolCallResult{Text: "slow done"}, nil
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
+					default:
+						return nil, pserve.NoContribution(p.Contribution)
 					}
-				}
-				switch p.Contribution {
-				case "mcptest_find":
-					args := strings.TrimSpace(string(p.Args))
-					if args == "" {
-						args = "{}"
+				case "describe":
+					switch p.Contribution {
+					case "mcptest_save":
+						return wire.MCPToolDescribeResult{Summary: `Save a note "x"`}, nil
+					case "mcptest_bad":
+						return nil, &rpc.Error{Code: "describe_failed", Message: "describe boom"}
+					default:
+						return nil, pserve.NoContribution(p.Contribution)
 					}
-					return wire.MCPToolCallResult{Text: "found: " + args}, nil
-				case "mcptest_err":
-					return nil, &rpc.Error{Code: "example_failed", Message: "nothing here"}
-				case "mcptest_timeoutcode":
-					// A PROGRAM's own RPC error using the standard "timeout" code with its own message. The manager
-					// must preserve that message and must not map it to the host's two-minute deadline text.
-					return nil, &rpc.Error{Code: "timeout", Message: "backend queue expired"}
-				case "mcptest_slow":
-					// Outlasts a test-shortened call timeout so the manager's timeout mapping is exercised. An optional
-					// delay_ms lets the precedence test sleep past a shortened host DefaultCall but inside the raised
-					// per-call bound. It honours cancellation so a stopped fixture does not linger.
-					delay := 1500 * time.Millisecond
-					var slowArgs struct {
-						DelayMS int `json:"delay_ms"`
+				case "do":
+					appendFixtureLine(doLogPath, p.RequestID)
+					var doArgs struct {
+						DoFail bool `json:"do_fail"`
 					}
-					_ = json.Unmarshal(p.Args, &slowArgs)
-					if slowArgs.DelayMS > 0 {
-						delay = time.Duration(slowArgs.DelayMS) * time.Millisecond
+					_ = json.Unmarshal(p.Args, &doArgs)
+					if doArgs.DoFail {
+						return nil, &rpc.Error{Code: "do_failed", Message: "do boom"}
 					}
-					select {
-					case <-time.After(delay):
-						return wire.MCPToolCallResult{Text: "slow done"}, nil
-					case <-ctx.Done():
-						return nil, ctx.Err()
-					}
+					return wire.MCPToolCallResult{Text: "saved"}, nil
 				default:
-					return nil, pserve.NoContribution(p.Contribution)
+					return nil, pserve.UnknownMethod(method)
 				}
 			},
 		},
 	})
 }
 
-// installMCPToolsExtension writes the mcptest package (four declared tools: three reads, one write; mcptest_shared
-// carries agents:true) with the self-executing test launcher and installs it through preview/install. It returns
-// the call-log path.
+// installMCPToolsExtension writes the mcptest package (seven declared tools: five reads and two writes;
+// mcptest_shared carries agents:true and the write mcptest_save also carries agents:true to prove writes are forced
+// out of the Agents list) with the self-executing test launcher and installs it through preview/install. It returns
+// the read-call log path; the write do request-id log is <same directory>/mcp-tools-do.log.
 func installMCPToolsExtension(t *testing.T, h *Manager) string {
 	t.Helper()
 	callLog := filepath.Join(t.TempDir(), "mcp-tools-calls.log")
+	doLog := filepath.Join(filepath.Dir(callLog), "mcp-tools-do.log")
 	platform := runtime.GOOS + "-" + runtime.GOARCH
 	manifest := fmt.Sprintf(`{
   "manifest_version": 1,
@@ -116,8 +149,10 @@ func installMCPToolsExtension(t *testing.T, h *Manager) string {
      "input_schema": {"type": "object", "properties": {}}},
     {"id": "mcptest_slow", "description": "Answers slowly, for the timeout mapping.", "access": "read",
      "input_schema": {"type": "object", "properties": {}}},
-    {"id": "mcptest_save", "description": "Save a thing (write).", "access": "write",
-     "input_schema": {"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]}}
+    {"id": "mcptest_save", "description": "Save a thing (write).", "access": "write", "agents": true,
+     "input_schema": {"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]}},
+    {"id": "mcptest_bad", "description": "A write whose description fails.", "access": "write",
+     "input_schema": {"type": "object", "properties": {}}}
   ]}
 }`, platform)
 	dir := declarativePackage(t, manifest)
@@ -125,7 +160,7 @@ func installMCPToolsExtension(t *testing.T, h *Manager) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	launcher := fmt.Sprintf("#!/bin/sh\nMCP_TOOLS_FIXTURE_LOG=%q PERSONA_TEST_PLUGIN=mcptools exec %q \"$@\"\n", callLog, self)
+	launcher := fmt.Sprintf("#!/bin/sh\nMCP_TOOLS_FIXTURE_LOG=%q MCP_TOOLS_DO_LOG=%q PERSONA_TEST_PLUGIN=mcptools exec %q \"$@\"\n", callLog, doLog, self)
 	if err := os.WriteFile(filepath.Join(dir, "mcptest"), []byte(launcher), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -135,6 +170,32 @@ func installMCPToolsExtension(t *testing.T, h *Manager) string {
 		return hp != nil && hp.proc != nil
 	})
 	return callLog
+}
+
+// mcpWriteDoLogPath returns the mcp_tools.do request-id log installMCPToolsExtension put next to the call log.
+func mcpWriteDoLogPath(callLog string) string {
+	return filepath.Join(filepath.Dir(callLog), "mcp-tools-do.log")
+}
+
+// countMCPWriteRequestIDs reads the do log and returns the request ids of the form mt_<32 hex> it contains, in
+// order (the fixture appends one line per mcp_tools.do run).
+func countMCPWriteRequestIDs(t *testing.T, doLogPath string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(doLogPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		t.Fatal(err)
+	}
+	var ids []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "mt_") {
+			ids = append(ids, line)
+		}
+	}
+	return ids
 }
 
 func mcpToolNameSet(tools []proto.Tool) map[string]bool {
@@ -180,10 +241,11 @@ func countMCPToolCalls(t *testing.T, logPath, name string) int {
 }
 
 // TestMCPToolsServedByManager covers the slice's manager contract: the read tools are listed for the assistant and
-// (for a non-official dir package) not for Agents, writes stay unoffered, calls reach the program's mcp_tools.call
-// with the args and return its text, a program error is an error result, ToolAccess classifies reads, switching a
-// contribution or the extension off removes the tools, and MCPToolsChanged fires once per real change but not for an
-// unrelated config save.
+// (for a non-official dir package) not for Agents, the write tools are listed for the assistant too but never for
+// Agents and are classified non-read-only by ToolAccess (their per-use card path is covered in
+// assistant_tools_write_test.go), calls reach the program's mcp_tools.call with the args and return its text, a
+// program error is an error result, switching a contribution or the extension off removes the tools, and
+// MCPToolsChanged fires once per real change but not for an unrelated config save.
 func TestMCPToolsServedByManager(t *testing.T) {
 	h, _ := extensionTestHub(t)
 	mux := h.routes()
@@ -205,8 +267,8 @@ func TestMCPToolsServedByManager(t *testing.T) {
 			t.Fatalf("assistantOnly missing %s; names=%v", want, assistantNames)
 		}
 	}
-	if assistantNames["mcptest_save"] {
-		t.Fatal("the write tool mcptest_save must not be offered before the write slice")
+	if !assistantNames["mcptest_save"] || !assistantNames["mcptest_bad"] {
+		t.Fatalf("the write tools mcptest_save/mcptest_bad must be offered to the assistant for the per-use card path; names=%v", assistantNames)
 	}
 	for _, tl := range agents {
 		if strings.HasPrefix(tl.Name, "mcptest_") {
@@ -220,11 +282,11 @@ func TestMCPToolsServedByManager(t *testing.T) {
 	if known, readOnly := h.ToolAccess("mcptest_find"); !known || !readOnly {
 		t.Fatalf("ToolAccess(mcptest_find) = (%v, %v), want (true, true)", known, readOnly)
 	}
-	if known, _ := h.ToolAccess("mcptest_save"); known {
-		t.Fatal("the unoffered write tool must be unknown to ToolAccess")
+	if known, readOnly := h.ToolAccess("mcptest_save"); !known || readOnly {
+		t.Fatalf("ToolAccess(mcptest_save) = (%v, %v), want (true, false) for a write tool", known, readOnly)
 	}
-	if !h.ExtensionAssistantTool("mcptest_find") || h.ExtensionAssistantTool("mcptest_save") {
-		t.Fatal("ExtensionAssistantTool must report the offered reads only")
+	if !h.ExtensionAssistantTool("mcptest_find") || !h.ExtensionAssistantTool("mcptest_save") {
+		t.Fatal("ExtensionAssistantTool must report the offered reads and writes for the assistant")
 	}
 
 	// A read call reaches the program with the args and returns its echoed text; the fixture logs exactly one call.
