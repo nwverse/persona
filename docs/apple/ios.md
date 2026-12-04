@@ -826,7 +826,7 @@ writing `selectedTab` forwards immediately to the shell (not through `onChange`)
 Inbox-linked conversations use `InboxChatRoute` wherever `ShellDestinations` is enabled: the iPhone shell, regular-width iPad / open Duo (`padPlaces`), and the unified Sidebar layout (`embedded`). `pushInboxChat` is supplied under exactly the same condition and injected directly on every destination, as is `feishuOpen`, because an iPad split does not forward the root content's environment to those pages. It appends to `navPath` (the unified Sidebar's host path there, the current place's `NavigationPath` otherwise), so `ShellPlaces` saves that exact path, including `InboxChatRoute`, whenever the place is left. so `ShellPlaces` saves that exact path, including `InboxChatRoute`, whenever the place is left. The pushed `ChatView` does not yet expose the new place-sidebar button in its custom `devChrome`; that integration is follow-up work. This covers the timeline's handling and Agent rows, the draft's processing view, Hand to AI's View (main, new chat or Agent) and New Agent completion, Thread Agent rows (including an Agent inside a to-do sheet, which closes before the push), waiting-Agent rows in the inbox and on the new-chat page, and a summary started from an inbox source chat. Back, including the left-edge swipe, returns to the item, inbox list or new-chat page that opened it. A waiting card pushes only when its `ix.sessionKey.group` is the current hub's group and keeps that key unchanged; another group's card keeps `model.open`, which selects its own group's Persona for an assistant conversation. Sessionless cards still open as sheets, pushed chats keep `ChatView`'s default style, and Mac / Vision / classic layouts keep their previous destinations because the closure is nil.
 A chat pushed over the new-chat page is discarded when `assistantCurrent` changes, because New Chat is not a `ShellPlaces` place. `AssistantCurrentNavigation` keeps pushed pages when the app automatically changes no current conversation to the main one (`old == nil`, nonnil `new == assistantMain`), including manager reconnects; an explicit user reveal still goes to the root. A real hub-group change forgets every saved place and clears the old hub's inbox and item pages, while initial pairing (`nil → group`) and reconnects do not. `InboxBackNavigationTests` covers these rules and every route fallback; `InboxBackTests` covers phone and wide edge-swipe return paths.
 
-UI tests always use `launchPinned()` to fix the style (the run's, unless the test passes `-ui.style` itself, #5683) and `launchPersona()` for clean Demo Mode startup, without overriding the app's default navigation.
+UI tests use `launchPinned()` to fix the style (the run's, unless the test passes `-ui.style` itself, #5683), without overriding the app's default navigation (`scripts/test/test_apple_design_rules.py`).
 Shell tests: `ShellTests`, `ShellAvatarTests` (top-left avatar and Inbox badge), `ShellPagerTests` (paging), `ShellSwitchTests`, `ShellSearchTests`. DEBUG: `-openShellPage inbox|machines|routines|knowledge|profile`; `-showShellPagerAt 0.3` holds the strip 30% across for screenshots; `-showHomeState empty|error` (new-chat page: nothing needs you / a failed-start notice, for screenshots).
 
 ## Foreground-only work (polling and reporting read state)
@@ -1705,7 +1705,7 @@ iOS, Mac, visionOS, watch and extensions support Simplified Chinese, English and
     used for Inbox Awaiting triage banner, #1773), `TextSize`.
   - **Add style**: a `ComponentSpec` in `Shared/Design/Styles/` (surface rendering, buttons, font design, component kit, canvas source, strokes, Lark cards,
     its own colors), `AppStyle` case, matching `component`. **Add theme color**: `ColorSpec` (accent, bubbles/text, darkening,
-    washes manually tuned or derived), `ThemeColor` case. Other code reads `StyleSpec.current`, no `switch AppStyle` / `ThemeColor`.
+    washes manually tuned or derived), `ThemeColor` case. Other code reads `StyleSpec.current` (`scripts/test/test_apple_design_rules.py`).
     `StyleSpecTests` combines every style/color (including yellow avatar) and checks light/dark contrast.
   - Source checks (PersonaTests): `TypeScaleTests` (no system font styles/hard-coded sizes, emphasis via `labelStrong` rather than `.weight(` on a level,
     vertical grid spacing), `IconVocabularyTests`, `TokenRatchetTests` (per-file hard-coded padding/horizontal spacing/radius/hex colors/animations/fixed dimensions may only decrease;
@@ -1744,7 +1744,7 @@ iOS, Mac, visionOS, watch and extensions support Simplified Chinese, English and
   (`SoftButtonStyle`) use current tint, at least 44pt high: `.tint(Theme.danger)` Interrupt/Close Agent stays red in every style.
   Background-drawing scroll pages use `.themedGroupedPage()`, List/Form `.themedPage()`, otherwise Clay/Island/Lark canvas jumps on navigation.
   `Theme` reads current composition (Settings previews use `StyleSpec.compose`); panels `.surface(tint:interactive:in:)`,
-  buttons `.themedButton(prominent:)`, list pages `.themedPage()`, plain rows `.themedRow()`, never direct `glassEffect` / `.glass`.
+  buttons `.themedButton(prominent:)`, list pages `.themedPage()`, plain rows `.themedRow()` (direct glass: `scripts/test/test_apple_design_rules.py`).
   RootView rebuilds on style/color with `AppModel.look` id (static tokens), current tab/chat already remembered. Lark framework colors
   (`LarkColor.blue` links/selections/new-message line, own bubbles) follow theme (Lark Blue restores gateway colors); card surfaces/strokes follow style; named Lark card-content colors unchanged.
   Debug `-ui.style glass|clay|island|lark|beautiful`, `-ui.color style|persona|blue|coral|lavender|teal|lark` (UserDefaults argument domain, Release supported, not DEBUG switches;
@@ -3037,6 +3037,37 @@ for `standing_authorizations` opens it. The frozen Mac app compiles the same vie
 - **Tests**: `StandingAuthorizationsTests` (decoding, words, the model's read, revoke and rollback with `FakeHub`) and
   `StandingAuthorizationsUITests` against the mock hub (list, page, confirmation, revoke; light / dark shots with
   `TEST_RUNNER_PERSONA_SHOTS`).
+
+## Watching for you (#21594)
+
+The web's "Watching for you" (`docs/web/web.md`, #22482) on iPhone and iPad: **Assistant Profile › On Its Own ›
+Watching for You**, after Standing Authorizations (so also Settings › Assistant), and a row of its own on Scheduled
+Tasks after One-Time Follow-ups, where the web lists the section. Debug launch: `-openAssistantPage watches`, or
+`watchDelete` for the first watch's delete confirmation.
+
+- **Who it is for**: anyone who asked Persona in a chat to keep an eye on mail, a chat, a repository or a feed. A row
+  reads in the hub's plain words (`GET /api/v1/assistant/watches`, localized from `Accept-Language`): the title, what
+  it watches for (`match_summary`), what happens on a match and whether it stays on (`on_match_label`,
+  `lifecycle_label`), the owner's own instruction when there is one, the state and when it last matched with how often.
+  The app's own words (the web's `assistant-watches` copy) stand in only for an answer without a label
+  (`AssistantWatchText`); no id, `external_ref`, binding or filter internals are shown.
+- **Requests**: through the client of the assistant the page first read for (`AssistantWatchesModel`,
+  `currentAssistantSettings`), so with several managers every read and change names that manager
+  (`X-Persona-Manager`) even after another one became current; switching assistants starts the page over. A 403 says
+  only a device with full access can see them, a 404 (a hub from before #22482) says to update Persona on the hub
+  machine, any other failure shows Retry, and a failed refresh with the list on screen is a toast.
+- **Pause and resume**: the row's switch (on: watching; off: paused or a one-time watch that already matched) or its
+  menu. The row changes at once and a read while the request is out keeps it; a refusal puts it back with a toast
+  (409 `watch_already_completed` in words) and reads the list again.
+- **Delete**: a trailing swipe or the row's menu, always behind a confirmation (destructive **Delete** and Cancel;
+  section 4.4 of `docs/design/DESIGN_SYSTEM.md`). Confirmed, the row leaves at once; a failed DELETE puts it back where
+  it was, and a deleted id stays out of later reads.
+- **Live**: `assistant_watches` (`ServerEvent.assistantWatches`, `AppModel.assistantWatchesEvent`) reads the list
+  again when its `manager` is the one the page shows (none for the default's); so does a reconnect.
+- **Mock hub**: `MOCK_WATCHES=1` (`scripts/mock/watches_mock.py`) lists four made-up watches in the request's
+  language; `=empty` none. Pause, resume and delete change them and push `assistant_watches`. The demo hub lists none.
+- **Tests**: `AssistantWatchesTests` (decoding, routes and methods, the manager header, the list after pause, resume
+  and delete, the live event, the words).
 
 ## Suggested standing rule and held decisions (#5802, #5803)
 

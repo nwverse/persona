@@ -519,17 +519,17 @@ func (d *DB) ApplyAssistantConversationTopicUserPatch(ctx context.Context, key A
 	return out, nil
 }
 
-// MarkAssistantConversationTopicsStale fences in-flight organization as soon as a new runtime item arrives.
+// MarkAssistantConversationTopicsStale fences in-flight organization as soon as a new runtime item arrives. The
+// transition also clears a stale last_error diagnostic, so a board that moves back to stale no longer carries the
+// previous failure (clients treat a stale empty board as zero presence).
 func (d *DB) MarkAssistantConversationTopicsStale(ctx context.Context, key AssistantConversationTopicKey, expected int64,
 	at time.Time) (out *AssistantConversationTopicSnapshot, result error) {
 	if expected == 0 || at.IsZero() {
 		return nil, ErrAssistantConversationTopicNotFound
 	}
 	result = assistantConversationTopicTransaction(ctx, d, key, expected, func(ctx context.Context, tx pgx.Tx, current *AssistantConversationTopicBoardRow) error {
-		if current.Freshness != "stale" {
-			board := *current
-			board.Freshness = "stale"
-			board.UpdatedAt = at
+		if assistantConversationTopicStaleNeedsWrite(current) {
+			board := assistantConversationTopicStaleBoard(*current, at)
 			if err := updateAssistantConversationTopicBoardTx(ctx, tx, key, expected, board); err != nil {
 				return err
 			}
@@ -542,4 +542,20 @@ func (d *DB) MarkAssistantConversationTopicsStale(ctx context.Context, key Assis
 		return nil, result
 	}
 	return out, nil
+}
+
+// assistantConversationTopicStaleNeedsWrite reports whether marking the board stale must issue an update: either
+// its freshness is not already stale, or a leftover last_error still has to be cleared.
+func assistantConversationTopicStaleNeedsWrite(current *AssistantConversationTopicBoardRow) bool {
+	return current != nil && (current.Freshness != "stale" || current.LastError != "")
+}
+
+// assistantConversationTopicStaleBoard returns the board row written by the stale transition: freshness stale, the
+// error diagnostic cleared, and the update timestamp advanced; all coverage and goal fields are preserved.
+func assistantConversationTopicStaleBoard(current AssistantConversationTopicBoardRow, at time.Time) AssistantConversationTopicBoardRow {
+	board := current
+	board.Freshness = "stale"
+	board.LastError = ""
+	board.UpdatedAt = at
+	return board
 }

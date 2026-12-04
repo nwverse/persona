@@ -286,6 +286,7 @@ func (a startAgent) allowAllOver(mode string) bool {
 // way the same on every start but a person's New Agent, list or not (models_desktop.go). What the launcher runs comes
 // from the same list, so a caller changing permissions by it does not have to ask for it again.
 func (s *Service) fitLauncher(ctx context.Context, m Device, own startPick, params map[string]any) (note string, agent startAgent, err error) {
+	ctx = withLauncherStartRead(ctx) // the start acts on this list: ask again past a remembered read failure
 	name, _ := params["launcher"].(string)
 	if proto.IsExternalLauncher(name) {
 		return "", startAgent{}, i18n.Err("external-adapter.purpose_unsupported")

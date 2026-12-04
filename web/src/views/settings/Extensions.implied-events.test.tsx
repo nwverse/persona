@@ -9,7 +9,7 @@ import { resetManagerChoice } from "../../lib/manager-choice";
 import { setRoster } from "../../lib/managers";
 import { toast } from "../../ui/atoms";
 import { Extensions } from "./Extensions";
-import { IntegrationDetail } from "./IntegrationDetail";
+import { IntegrationDetail } from "../../test/legacy-integration-detail";
 
 vi.mock("../../lib/store", async (original) => {
   const real = await original<typeof import("../../lib/store")>();

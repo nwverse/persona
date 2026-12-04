@@ -7,7 +7,7 @@ import { enabledSettingsSearch, registeredModules } from "../../core/module-host
 import { enabledSettingsTabs } from "../../core/module-settings";
 import { MODULE_FEATURES_ID } from "../../core/module-features";
 import { INTEGRATIONS_SETTINGS_REGISTRATION } from "./integrations-registration";
-import { isLegacyIntegrationTab } from "./integrations-route";
+import { isLegacyIntegrationTab } from "../../lib/deep-links";
 import { tabInfo, TABS, type Tab } from "./nav";
 
 // ── search ──────────────────────────────────────────────
@@ -97,6 +97,7 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "advanced", group: t("approval-impact.setting"), hint: t("approval-impact.hint"), anchor: "outward-confirmation" },
   // the assistant's profile
   { tab: "persona", group: t("settings-assistantsettings.routines"), hint: t("settings-assistantsettings.proactive_title"), anchor: "routines" },
+  { tab: "persona", group: t("assistant-watches.title"), hint: t("settings-assistantsettings.proactive_title"), anchor: "watches" },
   { tab: "persona", group: t("settings-assistantsettings.quiet_tasks"), anchor: "quiet-tasks" },
   { tab: "persona", group: t("settings-assistantsettings.background_folded"), anchor: "background-folded" },
   { tab: "persona", group: t("settings-assistantsettings.relay_replies"), anchor: "relay-replies" },
@@ -111,7 +112,7 @@ const SHARED_INDEX: SearchGroup[] = [
     group: t("settings-assistantsettings.agents_title"),
     hint: words(
       t("settings-assistantsettings.auto_naming"), t("settings-assistantsettings.auto_naming_max"), t("settings-assistantsettings.auto_naming_periodic"),
-      t("settings-assistantsettings.auto_naming_interval"), t("settings-assistantsettings.agent_tasks"), t("settings-assistantsettings.close_ended_terminals"), t("settings-assistantsettings.agent_cards_to_owner"),
+      t("settings-assistantsettings.auto_naming_interval"), t("settings-assistantsettings.agent_tasks"), t("settings-assistantsettings.close_ended_terminals"), t("settings-assistantsettings.agent_card_supervision"),
       t("settings-assistantsettings.inbox_signals"), t("settings-assistantsettings.idle_close"), t("settings-assistantsettings.archive_closed"),
     ),
     anchor: "agents",
@@ -143,6 +144,9 @@ const SHARED_INDEX: SearchGroup[] = [
   },
   { tab: "persona", group: t("settings-standing.title"), anchor: "standing-authorizations" },
   { tab: "persona", group: t("settings-assistantsettings.meeting_attendance"), hint: t("settings-assistantsettings.meetings_title"), anchor: "meetings" },
+  { tab: "persona", group: t("settings-assistantsettings.meeting_quiet_reminder"), hint: t("settings-assistantsettings.meeting_reminders_title"), anchor: "meeting-reminders" },
+  { tab: "persona", group: t("settings-assistantsettings.meeting_limit_reminder"), hint: t("settings-assistantsettings.meeting_reminders_title"), anchor: "meeting-reminders" },
+  { tab: "persona", group: t("settings-assistantsettings.meeting_quiet_auto_end"), hint: t("settings-assistantsettings.meeting_reminders_title"), anchor: "meeting-reminders" },
   { tab: "persona", group: t("settings-assistantsettings.dictation_engine"), anchor: "voice-dictation" },
   { tab: "persona", group: t("settings-assistantsettings.dictation_service"), anchor: "voice-dictation" },
   { tab: "persona", group: t("settings-assistantsettings.recordings_title"), hint: words(t("settings-assistantsettings.recording_days"), t("settings-assistantsettings.recording_audio_days"), t("settings-assistantsettings.recording_text_days"), t("settings-assistantsettings.minutes_days")), anchor: "recordings" },
@@ -218,7 +222,6 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "labs", group: t("settings-nav.tab_labs"), hint: t("settings-labs.trial"), anchor: "labs" },
   { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.todos_v2_title")), anchor: "configuration-assistant-todos-v2-todos_v2" },
   { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.tasks_kernel_title")), hint: t("settings-labs.personal_todos_module_title"), anchor: "configuration-assistant-tasks-kernel-tasks_kernel" },
-  { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.integrations_v2_title")), anchor: "configuration-assistant-integrations-v2-integrations_v2" },
   { tab: "labs", group: path(t("settings-labs.work_area"), t("settings-labs.timeline_highlights_title")), anchor: "configuration-assistant-timeline-highlights-timeline_highlights" },
   { tab: "labs", group: path(t("settings-labs.area_agents"), t("settings-labs.agents_highlights_title")), anchor: "configuration-assistant-agents-highlights-agents_highlights" },
   { tab: "labs", group: path(t("settings-labs.area_agents"), t("settings-labs.terminal_renderer")), hint: words(t("settings-labs.terminal_renderer_standard"), t("settings-labs.terminal_renderer_webgl")), anchor: "configuration-terminal-renderer" },

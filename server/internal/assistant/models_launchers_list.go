@@ -315,11 +315,21 @@ func withLauncherRefresh(ctx context.Context) context.Context {
 	return context.WithValue(ctx, launcherRefreshKey{}, true)
 }
 
+type launcherStartReadKey struct{}
+
+// withLauncherStartRead marks the launcher reads of a start's fit (fitLauncher): a read failure the cache remembers
+// (launcherListFailureTTL) is not taken as the list, so a computer that answers again by the start is asked (#22385).
+// Views keep the remembered failure and do not wait on a failing computer.
+func withLauncherStartRead(ctx context.Context) context.Context {
+	return context.WithValue(ctx, launcherStartReadKey{}, true)
+}
+
 // known distinguishes an explicit node list (including []) from a missing/null catalog on an older node.
 func (s *Service) machineLaunchersOn(ctx context.Context, machine, host string) (list []proto.Launcher, hostRuntime, known bool, err error) {
 	var res machineLauncherListing
 	refresh, _ := ctx.Value(launcherRefreshKey{}).(bool)
-	if err := s.readMachineLauncherListing(ctx, machine, launcherListReadOpts{host: host, refresh: refresh}, &res); err != nil {
+	start, _ := ctx.Value(launcherStartReadKey{}).(bool)
+	if err := s.readMachineLauncherListing(ctx, machine, launcherListReadOpts{host: host, refresh: refresh, retryFailed: start}, &res); err != nil {
 		return nil, false, false, err
 	}
 	list, hostRuntime = s.machineLaunchersFrom(ctx, machine, res, true)

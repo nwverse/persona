@@ -38,6 +38,14 @@ import { TriageExampleCard } from './TriageExampleCard';
 import type { TriageExampleKind } from './TriageExampleCard';
 import { UrgentCallSettingsPage } from './UrgentCallSettingsPage';
 import { LabsSettingsPage } from './LabsSettingsPage';
+import { IntegrationsV2Page } from './IntegrationsV2Page';
+import type { HarmonySettingsConflict } from '../core/IntegrationsV2';
+import { INTEGRATIONS_MANAGER_HEADER, parseSettingsMovedConflict } from '../core/IntegrationsV2';
+import { extractCodeIntelContributionsFromExtension } from '../core/CodeIntelligence';
+import { CronScheduleEditor } from './CronScheduleEditor';
+import { PostPairingNetworkSheet } from './PostPairingNetworkSheet';
+import { MeetingTapesPage } from './MeetingTapesPage';
+import { PersonaEmptyState } from './PersonaEmptyState';
 import { NotificationSettingsPanel } from './NotificationSettingsSheet';
 import { AssistantNotificationsStore, assistantNotificationsStore } from '../models/AssistantNotificationsStore';
 import { TranslationSettingsSheet } from './TranslationSettingsSheet';
@@ -166,6 +174,9 @@ export struct SettingsPage {
   @Local private extensionTrustSupportsPatch: boolean = false;
   @Local private extensionTrustBusy: boolean = false;
   @Local private extensionTrustNotice: string = '';
+  @Local private extensionTrustConflict: HarmonySettingsConflict | null = null;
+  @Local private extensionTrustDraftTrust: ExtensionTrustLevel | '' = '';
+  @Local private extensionTrustDraftCategories: string[] = [];
   @Local private mailAccounts: MailAccountSummary[] = [];
   @Local private googleOAuthConfig: MailOAuthConfig | null = null;
   @Local private msOAuthConfig: MailOAuthConfig | null = null;
@@ -191,6 +202,8 @@ export struct SettingsPage {
   @Local private feishuDocRestricted: boolean = false;
   @Local private feishuBusy: boolean = false;
   @Local private feishuError: string = '';
+  @Local private postPairingNetworkOpen: boolean = false;
+  @Local private meetingTapesOpen: boolean = false;
   private extensionTrustSeq: number = 0;
   private mailSettingsSeq: number = 0;
   private feishuSettingsSeq: number = 0;
@@ -251,6 +264,7 @@ export struct SettingsPage {
   private async loadSettingsPage(): Promise<void> {
     if (!this.mounted || !this.active) return;
     if (this.page === 'notifications') this.notificationsStore.configure(this.model);
+    if (this.page === 'integrations') return;
     if (this.page === 'machines') { await this.loadMachineDirectory(); return; }
     const page = this.page, owner = this.model, generation = owner.connectionGeneration(), scope = owner.scope(), revision = ++this.machineRevision, target = owner.selected;
     const sessionTarget = owner.target(target);
@@ -268,7 +282,7 @@ export struct SettingsPage {
     await this.management.load(this.basePage(), owner, page==='model_purpose' ? target.id : ''); if (!current()) return;
     if (page === 'extension_detail') {
       await this.management.openExtension(owner, row);
-      if (current() && owner.repo().isDefaultManager()) {
+      if (current()) {
         void this.loadExtensionTrust(owner, row.id);
       }
     }
@@ -1272,10 +1286,11 @@ export struct SettingsPage {
           .maxFontScale(Tokens.typeMaxScale('bodyUi'))
           .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab) })
           .onChange((value: string) => this.management.changeSchedule('prompt', value)).height(Tokens.inputExpanded)
-        Select(this.selectOptions(['once', 'daily', 'interval'].map((value: string) => tr(value)))).attributeModifier(SelectStyles.inline)
-          .selected(Math.max(0, ['once', 'daily', 'interval'].indexOf(this.management.scheduleDraft.repeat)))
-          .value(tr(this.management.scheduleDraft.repeat))
-          .onSelect((index: number) => this.management.changeSchedule('repeat', ['once', 'daily', 'interval'][index]))
+        Select(this.selectOptions(['once', 'daily', 'interval', 'cron'].map((value: string) => tr(value === 'cron' ? 'cron_repeat_label' : value)))).attributeModifier(SelectStyles.inline)
+          .selected(Math.max(0, ['once', 'daily', 'interval', 'cron'].indexOf(this.management.scheduleDraft.repeat)))
+          .value(tr(this.management.scheduleDraft.repeat === 'cron' ? 'cron_repeat_label' : this.management.scheduleDraft.repeat))
+          .onSelect((index: number) => this.management.changeSchedule('repeat', ['once', 'daily', 'interval', 'cron'][index]))
+          .id('schedule.form.repeat')
         if (this.management.scheduleDraft.repeat === 'once') TextInput({ text: this.management.scheduleDraft.at, placeholder: tr('run_at') })
           .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('bodyUi'))
@@ -1310,6 +1325,13 @@ export struct SettingsPage {
           .fontFeature(Tokens.tabularNumerals)
           .constraintSize({ minHeight: Tokens.controlTouch })
           .type(InputType.Number).onChange((value: string) => this.management.changeSchedule('every_minutes', value))
+        if (this.management.scheduleDraft.repeat === 'cron') {
+          CronScheduleEditor({
+            model: this.model,
+            cron: this.management.scheduleDraft.cron,
+            onCronChange: (nextCron: string): void => this.management.changeSchedule('cron', nextCron)
+          })
+        }
         if (this.management.schedulePushVisible(this.model)) {
           Column({ space: Tokens.spaceXs }) {
             Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
@@ -1407,8 +1429,13 @@ export struct SettingsPage {
                   .minFontScale(Tokens.typeMinScale('cardTitle'))
                   .maxFontScale(Tokens.typeMaxScale('cardTitle'))
                   .fontWeight(FontWeight.Medium).fontColor(Colors.ink).maxLines(2)
-                if (binding.value.detail || Wire.text(binding.value.raw,'last_status'))
-                  Text(this.scheduleTime(binding.value.detail) || Wire.text(binding.value.raw,'last_status'))
+                if (Wire.text(binding.value.raw, 'cron_text') || Wire.text(binding.value.raw, 'cron') || binding.value.detail || Wire.text(binding.value.raw,'last_status'))
+                  Text(
+                    [
+                      Wire.text(binding.value.raw, 'cron_text') || Wire.text(binding.value.raw, 'cron'),
+                      this.scheduleTime(binding.value.detail) || Wire.text(binding.value.raw,'last_status')
+                    ].filter((v: string) => !!v).join(' · ')
+                  )
                     .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
                     .minFontScale(Tokens.typeMinScale('caption'))
                     .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -1860,11 +1887,15 @@ export struct SettingsPage {
         }.id('catalog.' + Wire.text(binding.value.raw, 'market') + '.' + binding.value.id)
       }, (binding: BoundRow<ManagementRow>) => binding.key)
       if (!this.management.catalogRows.length && !this.management.loading) ListItem() {
-        Text(tr('empty'))
-          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('bodyUi'))
-          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-          .padding(Tokens.page)
+        PersonaEmptyState({
+          symbol: Symbols.apps,
+          title: tr('craft_empty_settings_catalog_title'),
+          message: tr('craft_empty_settings_catalog_hint'),
+          actionLabel: tr('refresh'),
+          compact: true,
+          identity: 'settings.catalog.empty',
+          onAction: () => { void this.management.loadExtensionCatalog(this.model); }
+        })
       }
       if (this.management.error) ListItem() {
         Text(trError(this.management.error))
@@ -1876,6 +1907,69 @@ export struct SettingsPage {
     }.width('100%').height('100%')
   }
 
+  @Builder settingsConflictBanner(
+    identityPrefix: string,
+    busy: boolean,
+    onReload: () => void,
+    onOverwrite: () => void
+  ) {
+    Column({ space: Tokens.spaceS }) {
+      Row({ space: Tokens.spaceS }) {
+        SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill'))
+          .fontSize('18vp')
+          .fontColor([Colors.working])
+          .accessibilityLevel('no')
+        Column({ space: 2 }) {
+          Text(tr('settings_conflict_title'))
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontWeight(600)
+            .fontColor(Colors.ink)
+          Text(tr('settings_conflict_message'))
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.secondary)
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+      }
+      .width('100%')
+
+      Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
+        Button(tr('settings_conflict_reload'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+          .backgroundColor(Colors.control)
+          .fontColor(Colors.ink)
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .enabled(!busy)
+          .onClick(() => { Haptics.selection(); onReload(); })
+          .id(identityPrefix + '.reload')
+
+        Button(tr('settings_conflict_overwrite'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+          .backgroundColor(Colors.action)
+          .fontColor(Colors.onAction)
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .enabled(!busy)
+          .onClick(() => { Haptics.tap(); onOverwrite(); })
+          .id(identityPrefix + '.overwrite')
+      }
+    }
+    .width('100%')
+    .padding(Tokens.spaceM)
+    .backgroundColor($r('app.color.todo_review_caution_fill'))
+    .borderRadius(Tokens.radiusControl)
+    .id(identityPrefix)
+  }
+
   @Builder extensionDetailPage() {
     List() {
       if (Wire.text(this.management.extensionDetail, 'version', Wire.text(this.management.extensionDetail, 'source'))) ListItem() {
@@ -1885,6 +1979,36 @@ export struct SettingsPage {
           .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontFeature(Tokens.tabularNumerals)
           .fontColor($r('sys.color.font_secondary')).padding(Tokens.inset)
+      }
+      if (extractCodeIntelContributionsFromExtension(this.management.extensionDetail).length > 0) ListItem() {
+        Row({ space: Tokens.spaceS }) {
+          Text(tr('code_intel_badge'))
+            .fontSize(Tokens.typeSize('badge', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('badge'))
+            .maxFontScale(Tokens.typeMaxScale('badge'))
+            .fontColor(Colors.ai)
+            .padding({ left: Tokens.spaceSm, right: Tokens.spaceSm, top: 3, bottom: 3 })
+            .backgroundColor(Colors.aiWash)
+            .borderRadius(Tokens.radiusCapsule)
+          Text(extractCodeIntelContributionsFromExtension(this.management.extensionDetail).join(', '))
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.secondary)
+        }
+        .padding({ left: Tokens.inset, right: Tokens.inset, bottom: Tokens.spaceXs })
+        .id('extension.code_intelligence.badge')
+      }
+      if (this.management.extensionConfigConflict) ListItem() {
+        Column() {
+          this.settingsConflictBanner(
+            'extension.config.conflict',
+            this.management.saving,
+            () => { void this.management.reloadExtensionAfterConflict(this.model); },
+            () => { void this.management.overwriteExtensionAfterConflict(this.model); }
+          )
+        }
+        .padding(Tokens.inset)
       }
       if (Wire.bool(this.management.extensionDetail, 'read_only')) ListItem() {
         Text(tr('read_only'))
@@ -2103,15 +2227,39 @@ export struct SettingsPage {
     }.width('100%').height('100%')
   }
 
+  private extensionTrustHeaders(owner: ClientModel): Record<string, string> | undefined {
+    const manager = (owner.profile.manager || owner.rosterDefaultId || '').trim();
+    if (!manager) return undefined;
+    const headers: Record<string, string> = {};
+    headers[INTEGRATIONS_MANAGER_HEADER] = manager;
+    return headers;
+  }
+
   private async loadExtensionTrust(owner: ClientModel, extensionId: string, preserveNotice: boolean = false): Promise<void> {
-    if (!extensionId || !owner.repo().isDefaultManager()) return;
+    if (!extensionId) return;
     const seq = ++this.extensionTrustSeq;
     const gen = owner.connectionGeneration(), scope = owner.scope(), page = this.page;
     const fresh = (): boolean => this.mounted && this.active && this.page === page && this.model === owner &&
       owner.owns(gen, scope) && seq === this.extensionTrustSeq && this.management.selectedId === extensionId;
-    if (!preserveNotice) this.extensionTrustNotice = '';
+    if (!preserveNotice) {
+      this.extensionTrustNotice = '';
+      this.extensionTrustConflict = null;
+      this.extensionTrustDraftTrust = '';
+      this.extensionTrustDraftCategories = [];
+    }
     try {
-      const raw = await owner.repo().call(extensionTrustListPath());
+      const raw = await owner.repo().call(
+        extensionTrustListPath(),
+        'GET',
+        {},
+        '',
+        undefined,
+        false,
+        undefined,
+        false,
+        undefined,
+        this.extensionTrustHeaders(owner)
+      );
       if (!fresh()) return;
       const parsed = parseExtensionTrustList(raw);
       this.extensionTrustSupportsPatch = parsed.supports_grant_patch;
@@ -2124,35 +2272,69 @@ export struct SettingsPage {
     }
   }
 
+  private async reloadExtensionTrustAfterConflict(): Promise<void> {
+    const extId = this.management.selectedId;
+    if (!extId) return;
+    this.extensionTrustConflict = null;
+    this.extensionTrustDraftTrust = '';
+    this.extensionTrustDraftCategories = [];
+    await this.loadExtensionTrust(this.model, extId, false);
+  }
+
+  private async overwriteExtensionTrustAfterConflict(): Promise<void> {
+    const conflict = this.extensionTrustConflict;
+    const draftTrust = this.extensionTrustDraftTrust;
+    if (!conflict || !draftTrust) return;
+    await this.saveExtensionTrust(draftTrust, this.extensionTrustDraftCategories, conflict.currentRevision);
+  }
+
   private async patchExtensionTrustCategory(cat: string, action: ExtensionGrantAction): Promise<void> {
     const extId = this.management.selectedId;
     const owner = this.model;
-    if (!extId || this.extensionTrustBusy || !owner.repo().isDefaultManager()) return;
+    if (!extId || this.extensionTrustBusy) return;
     const readOnly = Wire.bool(this.management.extensionDetail, 'read_only');
     const source = Wire.text(this.management.extensionDetail, 'source');
     if (!isExtensionTrustEditable(readOnly, source)) return;
     const gen = owner.connectionGeneration(), scope = owner.scope(), page = this.page;
     const fresh = (): boolean => this.mounted && this.active && this.page === page && this.model === owner &&
       owner.owns(gen, scope) && this.management.selectedId === extId;
+    const prevCats = this.extensionTrust ? this.extensionTrust.categories.slice() : [];
+    const nextCats = action === 'grant'
+      ? (prevCats.includes(cat) ? prevCats : prevCats.concat([cat]))
+      : prevCats.filter((c: string) => c !== cat);
     this.extensionTrustBusy = true;
     this.extensionTrustNotice = '';
     try {
       const raw = await owner.repo().call(
         extensionTrustPath(extId),
         'PATCH',
-        buildExtensionTrustPatchPayload(cat, action)
+        buildExtensionTrustPatchPayload(cat, action),
+        '',
+        undefined,
+        false,
+        undefined,
+        false,
+        undefined,
+        this.extensionTrustHeaders(owner)
       );
       if (!fresh()) return;
       this.extensionTrust = parseExtensionTrust(raw);
+      this.extensionTrustConflict = null;
+      this.extensionTrustDraftTrust = '';
+      this.extensionTrustDraftCategories = [];
       Haptics.success();
     } catch (error) {
       if (!fresh()) return;
       const failure = error as HttpFailure;
       const status = failure instanceof HttpFailure ? failure.status : 0;
       const code = failure instanceof HttpFailure ? failure.code : '';
+      const rawBody = failure instanceof HttpFailure ? failure.rawBody : '';
       if (isExtensionTrustMovedConflict(status, code)) {
+        const parsedConflict = parseSettingsMovedConflict('extension_trust', extId, status, code, rawBody);
+        this.extensionTrustConflict = parsedConflict;
+        this.extensionTrustDraftTrust = this.extensionTrust?.trust || 'third_party';
+        this.extensionTrustDraftCategories = nextCats;
         this.extensionTrustNotice = tr('extension_trust_moved');
-        await this.loadExtensionTrust(owner, extId, true);
       } else {
         this.extensionTrustNotice = trError(code || (error as Error).message || 'failed');
       }
@@ -2161,11 +2343,15 @@ export struct SettingsPage {
     }
   }
 
-  private async saveExtensionTrust(trust: ExtensionTrustLevel, categories: string[]): Promise<void> {
+  private async saveExtensionTrust(
+    trust: ExtensionTrustLevel,
+    categories: string[],
+    expectedRevisionOverride: string = ''
+  ): Promise<void> {
     const current = this.extensionTrust;
     const extId = this.management.selectedId;
     const owner = this.model;
-    if (!current || !extId || this.extensionTrustBusy || !owner.repo().isDefaultManager()) return;
+    if (!current || !extId || this.extensionTrustBusy) return;
     const readOnly = Wire.bool(this.management.extensionDetail, 'read_only');
     const source = Wire.text(this.management.extensionDetail, 'source');
     if (!isExtensionTrustEditable(readOnly, source)) return;
@@ -2178,19 +2364,33 @@ export struct SettingsPage {
       const raw = await owner.repo().call(
         extensionTrustPath(extId),
         'PUT',
-        buildExtensionTrustPutPayload(trust, categories, current.revision)
+        buildExtensionTrustPutPayload(trust, categories, expectedRevisionOverride || current.revision),
+        '',
+        undefined,
+        false,
+        undefined,
+        false,
+        undefined,
+        this.extensionTrustHeaders(owner)
       );
       if (!fresh()) return;
       this.extensionTrust = parseExtensionTrust(raw);
+      this.extensionTrustConflict = null;
+      this.extensionTrustDraftTrust = '';
+      this.extensionTrustDraftCategories = [];
       Haptics.success();
     } catch (error) {
       if (!fresh()) return;
       const failure = error as HttpFailure;
       const status = failure instanceof HttpFailure ? failure.status : 0;
       const code = failure instanceof HttpFailure ? failure.code : '';
+      const rawBody = failure instanceof HttpFailure ? failure.rawBody : '';
       if (isExtensionTrustMovedConflict(status, code)) {
+        const parsedConflict = parseSettingsMovedConflict('extension_trust', extId, status, code, rawBody);
+        this.extensionTrustConflict = parsedConflict;
+        this.extensionTrustDraftTrust = trust;
+        this.extensionTrustDraftCategories = categories.slice();
         this.extensionTrustNotice = tr('extension_trust_moved');
-        await this.loadExtensionTrust(owner, extId, true);
       } else {
         this.extensionTrustNotice = trError(code || (error as Error).message || 'failed');
       }
@@ -2200,10 +2400,18 @@ export struct SettingsPage {
   }
 
   @Builder extensionTrustSection() {
-    if (this.model.repo().isDefaultManager() && (this.extensionTrust !== null || !!this.extensionTrustNotice)) {
+    if (this.extensionTrust !== null || !!this.extensionTrustNotice || this.extensionTrustConflict !== null) {
       ListItem() {
         Column({ space: Tokens.spaceS }) {
           PersonaSectionLabel({ text: tr('extension_trust_section') })
+          if (this.extensionTrustConflict !== null) {
+            this.settingsConflictBanner(
+              'extension.trust.conflict',
+              this.extensionTrustBusy,
+              () => { void this.reloadExtensionTrustAfterConflict(); },
+              () => { void this.overwriteExtensionTrustAfterConflict(); }
+            )
+          }
           if (this.extensionTrust !== null) {
             Row({ space: Tokens.spaceS }) {
               Column({ space: Tokens.spaceXxs }) {
@@ -3030,7 +3238,10 @@ export struct SettingsPage {
               Button({ type: ButtonType.Normal }) {
                 Row({ space: Tokens.gap }) {
                   ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: binding.value.title,
-                    secondaryText: Wire.text(binding.value.raw, 'error', binding.value.detail || Wire.text(binding.value.raw, 'via', Wire.text(binding.value.raw, 'status'))) }) }).layoutWeight(1)
+                    secondaryText: [
+                      Wire.text(binding.value.raw, 'error', binding.value.detail || Wire.text(binding.value.raw, 'via', Wire.text(binding.value.raw, 'status'))),
+                      page === 'extensions' && extractCodeIntelContributionsFromExtension(binding.value.raw).length > 0 ? tr('code_intel_badge') : ''
+                    ].filter((v: string) => !!v).join(' · ') }) }).layoutWeight(1)
                   SymbolGlyph(Symbols.expand).fontSize(Tokens.symbolFont).fontColor([Colors.secondary])
                 }.width('100%').constraintSize({ minHeight: Tokens.touch })
               }.buttonStyle(ButtonStyleMode.TEXTUAL).backgroundColor(Color.Transparent).layoutWeight(1)
@@ -3045,11 +3256,15 @@ export struct SettingsPage {
         }.id(page + '.' + binding.value.id)
       }, (binding: BoundRow<ManagementRow>) => binding.key)
       if (!this.management.rows.length && !this.management.loading) ListItem() {
-        Text(tr('empty'))
-          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('bodyUi'))
-          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-          .padding(Tokens.page)
+        PersonaEmptyState({
+          symbol: page === 'extensions' ? Symbols.apps : $r('sys.symbol.link'),
+          title: tr('craft_empty_settings_list_title'),
+          message: tr('craft_empty_settings_list_hint'),
+          actionLabel: tr('refresh'),
+          compact: true,
+          identity: 'settings.' + page + '.empty',
+          onAction: () => { void this.management.load(page, this.model); }
+        })
       }
       if (this.management.error) ListItem() {
         Text(trError(this.management.error))
@@ -3072,6 +3287,17 @@ export struct SettingsPage {
             .fontColor($r('sys.color.font_secondary')).padding(Tokens.inset)
         }
       } else if (Object.keys(this.management.channelDetail).length > 0) {
+        if (this.management.channelConflict) ListItem() {
+          Column() {
+            this.settingsConflictBanner(
+              'channel.config.conflict',
+              this.management.saving,
+              () => { void this.management.reloadChannelAfterConflict(this.model); },
+              () => { void this.management.overwriteChannelAfterConflict(this.model); }
+            )
+          }
+          .padding(Tokens.inset)
+        }
         ListItem() { ComposeListItemV2({ contentItemV2: new ContentItemV2({ primaryText: Wire.text(this.management.channelData(), 'name', this.management.selectedId),
           secondaryText: Wire.text(this.management.channelData(), 'state') }) }) }
         if (Wire.bool(this.management.channelData(), 'read_only')) ListItem() {
@@ -3204,11 +3430,15 @@ export struct SettingsPage {
         }.id('channel.' + binding.value.id)
       }, (binding: BoundRow<ManagementRow>) => binding.key)
       if (!this.management.rows.length && !this.management.loading) ListItem() {
-        Text(tr('empty'))
-          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('bodyUi'))
-          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-          .padding(Tokens.page)
+        PersonaEmptyState({
+          symbol: $r('sys.symbol.ellipsis_bubble'),
+          title: tr('craft_empty_settings_list_title'),
+          message: tr('craft_empty_settings_list_hint'),
+          actionLabel: tr('refresh'),
+          compact: true,
+          identity: 'settings.channels.empty',
+          onAction: () => { void this.management.load('channels', this.model); }
+        })
       }
       if (this.management.error) ListItem() {
         Text(trError(this.management.error))
@@ -3248,11 +3478,15 @@ export struct SettingsPage {
         }.id('sent.' + binding.value.id)
       }, (binding: BoundRow<ManagementRow>) => binding.key)
       if (!this.management.rows.length && !this.management.loading) ListItem() {
-        Text(tr('empty'))
-          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('bodyUi'))
-          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-          .padding(Tokens.page)
+        PersonaEmptyState({
+          symbol: Symbols.document,
+          title: tr('craft_empty_settings_ledger_title'),
+          message: tr('craft_empty_settings_ledger_hint'),
+          actionLabel: tr('refresh'),
+          compact: true,
+          identity: 'settings.ledger.empty',
+          onAction: () => { void this.management.load('ledger', this.model); }
+        })
       }
       if (Wire.identifier(this.management.data, 'next')) ListItem() { Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('load_more')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('load_more', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('load_more')).bindTips(tr('load_more')).enabled(!this.management.loading).onClick(() => this.management.loadMoreLedger(this.model)) }
       if (this.management.error) ListItem() {
@@ -3817,8 +4051,87 @@ export struct SettingsPage {
           .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor($r('app.color.persona_danger')).padding(Tokens.inset)
       }
+      ListItem() {
+        Column() {
+          Button({ type: ButtonType.Normal }) {
+            Row({ space: Tokens.inset }) {
+              SymbolGlyph($r('sys.symbol.qrcode')).fontSize('18vp').fontColor([Colors.link])
+              Column({ space: 2 }) {
+                Text(tr('net_pair_title'))
+                  .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('cardTitle'))
+                  .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                  .fontColor(Colors.ink)
+                Text(tr('net_pair_entry_subtitle'))
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.secondary)
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              SymbolGlyph(Symbols.expand).fontSize('13vp').fontColor([Colors.tertiary])
+            }
+            .width('100%')
+            .constraintSize({ minHeight: Tokens.controlTouch })
+            .padding({ left: Tokens.page, right: Tokens.page, top: 10, bottom: 10 })
+          }
+          .width('100%')
+          .padding(0)
+          .backgroundColor(Color.Transparent)
+          .onClick(() => { Haptics.selection(); this.postPairingNetworkOpen = true; })
+          .id('settings.diagnostics.post_pairing_network')
+
+          Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
+
+          Button({ type: ButtonType.Normal }) {
+            Row({ space: Tokens.inset }) {
+              SymbolGlyph($r('sys.symbol.waveform_circle')).fontSize('18vp').fontColor([Colors.ai])
+              Column({ space: 2 }) {
+                Text(tr('tapes_roll_title'))
+                  .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('cardTitle'))
+                  .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                  .fontColor(Colors.ink)
+                Text(tr('tapes_roll_dev_subtitle'))
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.secondary)
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              SymbolGlyph(Symbols.expand).fontSize('13vp').fontColor([Colors.tertiary])
+            }
+            .width('100%')
+            .constraintSize({ minHeight: Tokens.controlTouch })
+            .padding({ left: Tokens.page, right: Tokens.page, top: 10, bottom: 10 })
+          }
+          .width('100%')
+          .padding(0)
+          .backgroundColor(Color.Transparent)
+          .onClick(() => { Haptics.selection(); this.meetingTapesOpen = true; })
+          .id('settings.diagnostics.meeting_tapes')
+        }
+        .width('100%')
+        .clip(true)
+        .backgroundColor(Colors.surface)
+        .borderRadius(PhoneStyle.cardRadius)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
+        .shadow(PhoneStyle.cardElevation(this.env.dark))
+      }
       ListItem() { Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('refresh')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('refresh', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('refresh')).bindTips(tr('refresh')).onClick(() => { Haptics.tap(); if (this.model.connected) this.model.refresh(); else this.model.foregrounded(); this.management.load(this.page, this.model); }) }
     }.width('100%').height('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.inset, bottom: 24 }).backgroundColor(Colors.grouped)
+  }
+
+  @Builder postPairingNetworkSheetBuilder() {
+    PostPairingNetworkSheet({
+      model: this.model,
+      onClose: () => { this.postPairingNetworkOpen = false; }
+    })
+  }
+
+  @Builder meetingTapesSheetBuilder() {
+    MeetingTapesPage({
+      model: this.model,
+      onClose: () => { this.meetingTapesOpen = false; }
+    })
   }
 
   @Builder delegatedPage() {
@@ -3857,11 +4170,20 @@ export struct SettingsPage {
       else if (this.page === 'appearance') this.appearancePage()
       else if (this.page === 'notifications') this.notificationsPage()
       else if (this.page === 'labs') LabsSettingsPage({ model: this.model, active: this.active })
+      else if (this.page === 'integrations') IntegrationsV2Page({
+        model: this.model,
+        active: this.active,
+        onOpenLegacyTarget: (targetPage: string, targetId: string, targetTitle: string) => {
+          if (targetPage) {
+            this.openDetail(targetPage, new ManagementRow(targetId, targetTitle));
+          }
+        }
+      })
       else if (this.page === 'urgent_calls') UrgentCallSettingsPage({ model: this.model, active: this.active })
       else if (this.page === 'privacy') this.privacyPage()
       else if (this.page === 'diagnostics') this.diagnosticsPage()
       else this.delegatedPage()
-      if (this.management.error && !['models', 'translation', 'session_permissions', 'session_effort', 'session_model', 'session_speed', 'machines', 'schedules', 'triage', 'labs', 'urgent_calls', 'extensions', 'connectors', 'channels', 'ledger', 'extension_detail', 'connector_detail', 'channel_detail', 'extension_catalog'].includes(this.page))
+      if (this.management.error && !['models', 'translation', 'session_permissions', 'session_effort', 'session_model', 'session_speed', 'machines', 'schedules', 'triage', 'labs', 'integrations', 'urgent_calls', 'extensions', 'connectors', 'channels', 'ledger', 'extension_detail', 'connector_detail', 'channel_detail', 'extension_catalog'].includes(this.page))
         Text(trError(this.management.error))
           .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('secondary'))
@@ -3875,6 +4197,10 @@ export struct SettingsPage {
         .bindSheet($$this.mailAddOpen, this.mailAddSheetBuilder(), { height: SheetSize.LARGE, showClose: false, backgroundColor: Colors.sheetBackground })
       Column() {}.width(0).height(0)
         .bindSheet($$this.feishuDocReaderOpen, this.feishuDocReaderSheetBuilder(), { height: SheetSize.LARGE, showClose: false, backgroundColor: Colors.sheetBackground })
+      Column() {}.width(0).height(0)
+        .bindSheet($$this.postPairingNetworkOpen, this.postPairingNetworkSheetBuilder(), { height: SheetSize.LARGE, showClose: false, backgroundColor: Colors.sheetBackground })
+      Column() {}.width(0).height(0)
+        .bindSheet($$this.meetingTapesOpen, this.meetingTapesSheetBuilder(), { height: SheetSize.LARGE, showClose: false, backgroundColor: Colors.sheetBackground })
     }.width('100%').height('100%')
   }
 }

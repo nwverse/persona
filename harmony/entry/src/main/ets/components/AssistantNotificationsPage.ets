@@ -31,6 +31,7 @@ export struct AssistantNotificationsPage {
   @Event onOpenTaskRun: (taskId: string, runId?: string) => void = () => {};
   @Event onOpenLink: (url: string) => void = () => {};
   @Event onOpenSettings: () => void = () => {};
+  @Event onOpenWeeklyReview: (reviewId?: string) => void = () => {};
   @Event onClose: () => void = () => {};
 
   @Local private store: AssistantNotificationsStore = assistantNotificationsStore;
@@ -266,6 +267,7 @@ export struct AssistantNotificationsPage {
                 .fontWeight(this.filter === option ? 600 : FontWeight.Medium)
                 .fontColor(this.filter === option ? Colors.selectedFilterInk : Colors.ink)
                 .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
               Text(String(this.filterCount(option)))
                 .fontSize(Tokens.typeSize('badge', this.env.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('badge'))
@@ -335,6 +337,7 @@ export struct AssistantNotificationsPage {
             .backgroundColor(Colors.workingWash)
             .borderRadius(Tokens.radiusBadge)
             .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
         }
         if (entry.sourceLabel) {
           Text(entry.sourceLabel)
@@ -520,6 +523,7 @@ export struct AssistantNotificationsPage {
                   .fontWeight(600)
                   .fontColor(Colors.link)
                   .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
                 SymbolGlyph(Symbols.expand)
                   .fontSize('12vp')
                   .fontColor([Colors.link])
@@ -550,6 +554,7 @@ export struct AssistantNotificationsPage {
                   .fontWeight(FontWeight.Medium)
                   .fontColor(entry.isHandled ? Colors.secondary : Colors.ink)
                   .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
               }
               .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceSm, bottom: Tokens.spaceSm })
               .constraintSize({ minHeight: Tokens.controlBar })
@@ -694,6 +699,42 @@ export struct AssistantNotificationsPage {
       })
 
       this.filterBar()
+
+      Row({ space: Tokens.spaceS }) {
+        Button({ type: ButtonType.Normal }) {
+          Row({ space: Tokens.spaceS }) {
+            SymbolGlyph(Symbols.calendar)
+              .fontSize('16vp')
+              .fontColor([Colors.link])
+            Text(tr('weekly_review_title'))
+              .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Colors.ink)
+              .layoutWeight(1)
+              .textAlign(TextAlign.Start)
+            SymbolGlyph(Symbols.expand)
+              .fontSize('14vp')
+              .fontColor([Colors.secondary])
+          }
+          .width('100%')
+          .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceS, bottom: Tokens.spaceS })
+        }
+        .buttonStyle(ButtonStyleMode.TEXTUAL)
+        .backgroundColor(Colors.surface)
+        .borderRadius(PhoneStyle.cardRadius)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: this.cardRim(), radius: PhoneStyle.cardRadius })
+        .constraintSize({ minHeight: Tokens.touch })
+        .width('100%')
+        .onClick(() => {
+          Haptics.tap();
+          this.onOpenWeeklyReview('');
+        })
+        .id('notifications.weekly_review')
+      }
+      .width('100%')
+      .padding({ left: Tokens.spaceL, right: Tokens.spaceL, bottom: Tokens.spaceS })
 
       if (this.store.errorMessage && this.filteredEntries().length > 0) {
         Flex({

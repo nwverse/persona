@@ -1021,6 +1021,22 @@ func nextChange(f *Facts, now time.Time, v assistantwire.TodoSummary) time.Time 
 	return time.Time{}
 }
 
+// NextReadBoundary also includes time changes that affect wait details without changing the summary.
+func NextReadBoundary(facts *Facts, now time.Time) time.Time {
+	var next time.Time
+	if supervision := facts.Supervision; supervision != nil {
+		if parked := supervision.Parked; parked != nil && parked.FollowUpAt.After(now) {
+			next = parked.FollowUpAt
+		}
+	}
+	for _, at := range moments(facts, now) {
+		if next.IsZero() || at.Before(next) {
+			next = at
+		}
+	}
+	return next
+}
+
 // moments are the ends after now of every window the rules read for f and its steps: a failed start's 48 hours,
 // closed or seen work's 24 hours, a PR's freshness, a usage limit's reset and grace, a scheduled retry's wake and
 // grace, Someday's return, and the 48 hours to the Inactive mark or the end of a due day.

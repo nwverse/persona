@@ -79,6 +79,73 @@ export function recentLaunchDirectories(value: Record<string,Object>): LaunchCho
       Wire.text(item,'path'),false,Wire.text(item,'last_used')));
 }
 
+export interface AgentSetupCoreHooks {
+  projectRecents?: (input: string) => string;
+}
+
+let agentSetupCoreHooks: AgentSetupCoreHooks = {};
+
+/** Binds optional native Rust projection hook (`coreProjectRecents`) into `AgentLaunchChoices`. */
+export function bindAgentSetupCoreHooks(hooks: AgentSetupCoreHooks): void {
+  const next: AgentSetupCoreHooks = {};
+  if (hooks.projectRecents) next.projectRecents = hooks.projectRecents;
+  agentSetupCoreHooks = next;
+}
+
+interface AgentSetupWireRecord {
+  machine: string;
+  cwd: string;
+  launcher: string;
+  model: string;
+  agent_type: string;
+  mode: string;
+  effort: string;
+  at: string;
+}
+
+interface AgentSetupRecordInput {
+  before: AgentSetupWireRecord[];
+  setup: AgentSetupWireRecord;
+}
+
+interface AgentSetupRecentsRequest {
+  domain: string;
+  operation: string;
+  input: AgentSetupRecordInput;
+}
+
+function unwrapAgentSetupRecents(raw: string): Record<string, Object> | undefined {
+  if (!raw) return undefined;
+  let parsed: Object;
+  try {
+    parsed = JSON.parse(raw) as Object;
+  } catch (_) {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+  const record = parsed as Record<string, Object>;
+  if (Wire.has(record, 'Err')) return undefined;
+  if (Wire.has(record, 'Ok')) {
+    const inner = record['Ok'];
+    if (!inner || typeof inner !== 'object' || Array.isArray(inner)) return undefined;
+    return inner as Record<string, Object>;
+  }
+  return record;
+}
+
+function toCoreRecentSetupPayload(item: RecentAgentSetup): AgentSetupWireRecord {
+  return {
+    machine: item.machine,
+    cwd: item.cwd,
+    launcher: item.launcher,
+    model: item.model,
+    agent_type: '',
+    mode: item.tree,
+    effort: item.effort,
+    at: item.preset
+  };
+}
+
 export class RecentAgentSetup {
   machine: string = '';
   cwd: string = '';
@@ -98,6 +165,59 @@ export function loadAgentSetups(raw: string): RecentAgentSetup[] {
   }).filter((s:RecentAgentSetup) => !!s.machine);
 }
 export function rememberAgentSetup(previous: RecentAgentSetup[], item: RecentAgentSetup): RecentAgentSetup[] {
+  const hook = agentSetupCoreHooks.projectRecents;
+  if (hook) {
+    try {
+      const request: AgentSetupRecentsRequest = {
+        domain: 'recent_setups',
+        operation: 'record',
+        input: {
+          before: previous.map(toCoreRecentSetupPayload),
+          setup: toCoreRecentSetupPayload(item)
+        }
+      };
+      const payload = JSON.stringify(request);
+      const projected = unwrapAgentSetupRecents(hook(payload));
+      if (projected && Array.isArray(projected['after'])) {
+        const byKey = new Map<string, RecentAgentSetup>();
+        for (let i = 0; i < previous.length; i++) {
+          if (!byKey.has(previous[i].key)) byKey.set(previous[i].key, previous[i]);
+        }
+        const entries = projected['after'] as Object[];
+        const result: RecentAgentSetup[] = [];
+        for (let i = 0; i < entries.length && result.length < 8; i++) {
+          if (i === 0) {
+            result.push(item);
+            continue;
+          }
+          const rec = Wire.record(entries[i]);
+          const key = JSON.stringify([
+            Wire.text(rec, 'machine'),
+            Wire.text(rec, 'cwd'),
+            Wire.text(rec, 'mode'),
+            Wire.text(rec, 'launcher'),
+            Wire.text(rec, 'model'),
+            Wire.text(rec, 'effort')
+          ]);
+          const existing = byKey.get(key);
+          if (existing) {
+            result.push(existing);
+          } else {
+            const reconstructed = new RecentAgentSetup();
+            reconstructed.machine = Wire.text(rec, 'machine');
+            reconstructed.cwd = Wire.text(rec, 'cwd');
+            reconstructed.tree = Wire.text(rec, 'mode');
+            reconstructed.launcher = Wire.text(rec, 'launcher');
+            reconstructed.model = Wire.text(rec, 'model');
+            reconstructed.effort = Wire.text(rec, 'effort');
+            reconstructed.preset = Wire.text(rec, 'at');
+            result.push(reconstructed);
+          }
+        }
+        return result;
+      }
+    } catch (_) {}
+  }
   return [item].concat(previous.filter((v:RecentAgentSetup) => v.key !== item.key)).slice(0,8);
 }
 

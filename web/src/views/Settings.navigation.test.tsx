@@ -16,6 +16,7 @@ const profileReads = vi.hoisted(() => vi.fn((manager: string) => ({
   integrations_v2: viewport.otherModes[manager] ?? viewport.integrationsV2,
   tasks_kernel: viewport.otherTasksKernel[manager] ?? viewport.tasksKernel,
 })));
+const webShellReads = vi.hoisted(() => vi.fn());
 vi.hoisted(() => {
   // a phone matches the narrow queries; a wide screen the wide ones (the list beside an item, from 900 px)
   window.matchMedia = ((query: string) => ({ get matches() { return /min-width/.test(query) ? !viewport.phone : viewport.phone; }, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
@@ -89,6 +90,7 @@ vi.mock("../lib/api", async (original) => ({
   ...(await original<typeof import("../lib/api")>()),
   api: (path: string, options?: RequestInit) => {
     const manager = new Headers(options?.headers).get("X-Persona-Manager");
+    if (path.endsWith("/-/web-shells")) webShellReads();
     return Promise.resolve(path === "/assistant" && manager ? profileReads(manager) : { accounts: [] });
   },
 }));
@@ -112,7 +114,7 @@ vi.mock("./settings/HubConnector", () => ({
 vi.mock("./settings/SentSettings", () => ({ SentSettings: () => <div data-page="sent" /> }));
 vi.mock("./settings/Integrations", () => ({
   Integrations: ({ route, onOpen, parentView, onBack, onSettings }: IntegrationsProps) => (
-    <div data-page="integrations" data-open={new URL(integrationHref(route), location.origin).searchParams.get("integration") ?? ""}
+    <div data-page="integrations" data-open={new URL(integrationHref(route.view, integrationManager(route.scope), route.filter), location.origin).searchParams.get("integration") ?? ""}
       data-manager={integrationManager(route.scope)} data-parent={parentView?.kind ?? ""} data-view={route.view.kind}>
       <button type="button" data-related-connector onClick={() => onOpen({ ...route, view: { kind: "connector", id: "larkcli" } })} />
       <button type="button" data-related-sources onClick={() => onOpen({ ...route, view: { kind: "source", state: "scoped" } })} />
@@ -121,6 +123,7 @@ vi.mock("./settings/Integrations", () => ({
       <button type="button" data-integrations-repos onClick={() => onSettings?.("settings/persona#repositories", integrationManager(route.scope))} />
       <button type="button" data-integrations-kb onClick={() => onSettings?.("settings/knowledge#knowledge-items", integrationManager(route.scope))} />
       <button type="button" data-integrations-connector onClick={() => onSettings?.("settings/connectors/github", viewport.selected)} />
+      <button type="button" data-settings-conflict onClick={() => onSettings?.("settings/connectors/github@home?manager=home#github", "work")} />
     </div>
   ),
 }));
@@ -136,7 +139,7 @@ import { Settings } from "./Settings";
 import { chooseManager, chosenManager, resetManagerChoice } from "../lib/manager-choice";
 import { navigate } from "../lib/router";
 import type { IntegrationsProps } from "./settings/Integrations";
-import { integrationHref, integrationManager } from "./settings/integrations-route";
+import { integrationHref, integrationManager } from "../lib/settings-href";
 import { loadPages } from "../lib/lazy-page";
 import { FROM_LIST, openedFromSub } from "./settings/nav";
 
@@ -157,6 +160,7 @@ beforeEach(() => {
   viewport.otherTasksKernel = {};
   viewport.extraFeatures = [];
   profileReads.mockClear();
+  webShellReads.mockClear();
   localStorage.clear();
   resetManagerChoice();
   resetModulesForTest();
@@ -298,7 +302,7 @@ describe("remembering the last Settings page", () => {
     await act(async () => root.render(settings()));
     expect(currentHref()).toBe(after);
     expect(replace).toHaveBeenCalledExactlyOnceWith(null, "", after);
-    expect(JSON.parse(localStorage.getItem(storageKey)!).href).toBe(after);
+    expect(JSON.parse(localStorage.getItem(storageKey)!).href).toBe("/settings?tab=integrations&integration=ext%3Aexample");
   });
 
   it("lets an explicit jump take over while a remembered integration waits for the Labs mode", async () => {
@@ -1293,6 +1297,25 @@ describe("Settings category navigation", () => {
     await mount("/settings?tab=integrations&integration=ext%3Aexample");
     await act(async () => host.querySelector<HTMLButtonElement>("[data-integrations-connector]")!.click());
     expect(location.search).toBe("?tab=integrations&integration=connector%3Agithub");
+  });
+
+  it("keeps conflicting direct and action addresses and skips assistant lookups", async () => {
+    viewport.integrationsV2 = true;
+    viewport.extraFeatures = ["extensions"];
+    const href = "/settings?tab=integrations&manager=home&manager=work&integration=ext:example#account";
+    await mount(href);
+    expect(location.pathname + location.search + location.hash).toBe(href);
+    expect(host.querySelector("[data-integrations-unavailable]")).not.toBeNull();
+    expect(webShellReads).not.toHaveBeenCalled();
+    await act(async () => navigate("/settings?tab=integrations&integration=ext%3Aexample"));
+    expect(webShellReads).toHaveBeenCalled();
+    webShellReads.mockClear();
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-settings-conflict]")!.click());
+    expect(location.pathname + location.search + location.hash).toBe("/settings/connectors/github@home?manager=home&manager=work#github");
+    expect(host.querySelector("[data-integrations-unavailable]")).not.toBeNull();
+    expect(host.querySelector('[data-page="integrations"]')).toBeNull();
+    expect(profileReads).not.toHaveBeenCalled();
+    expect(webShellReads).not.toHaveBeenCalled();
   });
 
   it("blocks a response from a different assistant and recovers through Back", async () => {

@@ -595,6 +595,8 @@ def metric_latest(mid):
            "disk_used": v["disk"], "disk_total": {"nas": 4000, "studio": 2000}.get(mid, 1000) * GB}
     if mid == "server":
         out["cores"] = [round(min(100, max(1, v["cpu"] + 9 * ((i * 37) % 7 - 3))), 1) for i in range(sys_["cores"])]
+    if mid in machine_alerts.PROBLEMS:  # MOCK_MACHINE_PROBLEMS=1 (#20496)
+        out["problems"] = machine_alerts.PROBLEMS[mid]
     return out
 
 
@@ -2927,6 +2929,8 @@ def assistant_state(space="", archived=False):
     if meeting_transcription_on():
         out.update({k: cfg[k] for k in ("meeting_transcription_default", "meeting_glossary", "meeting_transcription_extension")})
         out["meeting_transcription_ready"] = transcription_ready()
+        # the reminders while a meeting records (#22603; recording_stop_mock.py checks and keeps them)
+        out.update({k: cfg[k] for k in ("meeting_quiet_minutes", "meeting_limit_minutes", "meeting_quiet_auto_end") if k in cfg})
     if MOCK_LEADERS and not space:
         out["leaders"] = MOCK_LEADERS
     return out
@@ -5146,7 +5150,7 @@ def managers_route(h, method, p):
     """GET/POST /api/v1/managers, POST …/{id}/code, PATCH / DELETE …/{id} (hub/managers.go)."""
     if not (p == "/api/v1/managers" or p.startswith("/api/v1/managers/")): return False
     if os.environ.get("MOCK_MANAGERS") == "0":
-        return h.send_json({"error": "not found"}, 404) or True
+        return h.send_json({"error": "not found"}, 404, add_error_code=False) or True
     # As the hub: a manager never installed stays (its code expired: installing in the past) until 7 days after
     # its last code expired, then leaves the roster (db.ManagerInstallKept).
     MANAGERS["list"] = [m for m in MANAGERS["list"] if not m.get("installing") or
@@ -9095,6 +9099,10 @@ if MOCK_TASKS:
             # a model Persona picked: "Edit"'s model field says an empty one keeps it (#2975)
             dict(_ptask("处理 PR #42 的 review 意见", False, "PR #42 在 weather 仓库；review 类的活你常用 Codex。"), model="gpt-5.5")]),
     })
+    # MOCK_TASK_BATCH=1: one reply started three tasks, so their hand-offs are a group (HandoffGroup.tsx, three or more):
+    # plan_mock_1 also starts the release notes.
+    if os.environ.get("MOCK_TASK_BATCH") == "1":
+        TASK_PLANS["plan_mock_1"]["tasks"].append(_ptask("整理发布说明", True, "只读：只看这周合并的 PR。", "todo_task_release"))
 
     def _feed(fid, minutes, kind, ref, body=None):
         return {"id": fid, "conversation": ASK1, "at": ago(minutes=minutes), "kind": kind, "ref": ref, "body": body or {}}
@@ -23522,7 +23530,7 @@ def churn(rounds, ms, steps=1, final=False, inbox=False, waiting=False, real=Fal
 
 # ---------- truth and single changes (ScreenTruthTests, RenderBudgetTests; docs/apple/ios-state.md) ----------
 # GET /mock/truth: what the hub holds now, shaped like the app's probe.agents-list (`states` and `last` by
-# "<machine>/<session>", `asks` the questions about agents): the tests compare the screen with it.
+# "<machine>/<session>", `asks` the questions about agents, `needs_you` the agents that need the user).
 # GET /mock/bump?what=rev|last|needs|ask|resolve: one change, pushed like the real hub (the machine's whole session list,
 # or one interaction): `rev` a working agent's transcript grew (rev, updated_at: most real pushes), `last` its last line, `needs` a working agent starts needing the user, `ask` a
 # question comes for an agent, `resolve` it is answered. Returns what changed. /mock/reset undoes them.
@@ -23532,10 +23540,15 @@ BUMPED = {"asks": [], "n": 0}
 def truth():
     agents = [s for s in out_by_machine(all_sessions()) if not s.get("assistant")]
     keys = {s["session_id"]: s["machine_id"] + "/" + s["session_id"] for s in agents}
+    interactions = mock_interactions()
+    asking = {(ix.get("machine_id"), ix["session_id"]) for ix in interactions}
     return {"states": {keys[s["session_id"]]: s["state"] for s in agents},
             "last": {keys[s["session_id"]]: s.get("last_text") or "" for s in agents},
             # What GET /api/v1/interactions serves (the expanded inbox too), not only INTERACTIONS: the app shows those.
-            "asks": sorted(ix["id"] for ix in mock_interactions() if ix["session_id"] in keys),
+            "asks": sorted(ix["id"] for ix in interactions if ix["session_id"] in keys),
+            # The badge counts each Agent once, including terminal waits without a card (#22027).
+            "needs_you": sorted(s["machine_id"] + "/" + s["session_id"] for s in agents
+                                if s["state"] == "needs_you" or (s["machine_id"], s["session_id"]) in asking),
             "titles": {keys[s["session_id"]]: s.get("title") or "" for s in agents}}
 
 

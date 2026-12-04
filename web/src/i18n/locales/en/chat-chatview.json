@@ -118,5 +118,10 @@
   "side_sessions_needs_you": "A side session needs you",
   "open_agent_page": "Open Agent page",
   "ask_on_side": "Ask on the side…",
-  "readonly_session_notice": "Temporary read-only view. Sign in to send messages."
+  "readonly_session_notice": "Temporary read-only view. Sign in to send messages.",
+  "items_load_timeout": "Chat history timed out. Your messages aren't lost.",
+  "items_load_failed": "Couldn't load chat history. Your messages aren't lost.",
+  "items_load_unavailable": "Couldn't load chat history.",
+  "items_auto_retrying": "Retrying automatically…",
+  "items_retrying": "Retrying…"
 }

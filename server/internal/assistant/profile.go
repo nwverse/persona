@@ -198,8 +198,7 @@ type Settings struct {
 	// attentionDigest is the effective digest override from the Manager database. Its legacy JSON field remains
 	// readable until the owner saves a workspace digest.
 	attentionDigest *int
-	// IntegrationsV2 enables unified Integrations & Extensions (#14802). An unset preference defaults to on.
-	// An explicit false opts out.
+	// IntegrationsV2 retains the saved Labs preference for a downgrade (#14802).
 	IntegrationsV2 *bool `json:"integrations_v2,omitempty"`
 	// AgentsHighlights enables the experimental Agents Highlights tab (#18803). nil is off (the default).
 	AgentsHighlights *bool `json:"agents_highlights,omitempty"`
@@ -217,9 +216,15 @@ type Settings struct {
 	MeetingAttendanceDefault *string `json:"meeting_attendance_default,omitempty"`
 	// Meeting transcription stays on the device until the user chooses the hub. A nil glossary is empty;
 	// a nil or empty extension reference selects the built-in transcription contribution.
-	MeetingTranscriptionDefault   *string   `json:"meeting_transcription_default,omitempty"`
-	MeetingGlossary               *[]string `json:"meeting_glossary,omitempty"`
-	MeetingTranscriptionExtension *string   `json:"meeting_transcription_extension,omitempty"`
+	MeetingTranscriptionDefault *string   `json:"meeting_transcription_default,omitempty"`
+	MeetingGlossary             *[]string `json:"meeting_glossary,omitempty"`
+	// The reminders while a meeting records (#22603, meeting_guard_settings.go): after MeetingQuietMinutes with no speech
+	// (nil: 20, 0: never), at MeetingLimitMinutes of recording (nil: 180, 0: never); MeetingQuietAutoEnd ends a quiet
+	// meeting whose reminder nobody answered (nil: off, the owner's default).
+	MeetingQuietMinutes           *int    `json:"meeting_quiet_minutes,omitempty"`
+	MeetingLimitMinutes           *int    `json:"meeting_limit_minutes,omitempty"`
+	MeetingQuietAutoEnd           *bool   `json:"meeting_quiet_auto_end,omitempty"`
+	MeetingTranscriptionExtension *string `json:"meeting_transcription_extension,omitempty"`
 	// MeetingTranscriptionInstall pins MeetingTranscriptionExtension to the installation the owner named
 	// (transcribers.TranscriptionInstall): set with it on every PUT, never by the apps, never shown. Nil for the
 	// built-in contribution (or a choice stored before pins were kept).
@@ -246,9 +251,14 @@ type Settings struct {
 	// to), its terminal tab is closed too, through the "Archive and close" path (#10355, agent_terminal_close.go).
 	// nil is off (the default): the terminal stays, as since #4754.
 	CloseEndedTerminals *bool `json:"close_ended_terminals,omitempty"`
-	// AgentCardsToOwner: an ordinary Agent's questions, permissions, plans and terminal dialogs go straight to the
-	// owner instead of a supervising conversation first (#20354, ask_owner.go). nil is off (the default).
+	// AgentCardsToOwner is the older on/off form of AgentCardSupervision (#20354), read only while
+	// AgentCardSupervision is unset: true resolves to "off", nil or false resolves to "main_only" (the default).
 	AgentCardsToOwner *bool `json:"agent_cards_to_owner,omitempty"`
+	// AgentCardSupervision controls which ordinary Agents' questions, permissions, plans and terminal dialogs go to a
+	// supervising conversation first (ask_owner.go, #22285): "main_only" (default — only Agents on an open supervised
+	// to-do originated by Persona's main conversation), "supervised" (any open supervised to-do), "all" (every ordinary
+	// Agent, including standalone Agents' ordinary permissions), or "off" (all straight to the owner).
+	AgentCardSupervision string `json:"agent_card_supervision,omitempty"`
 	// AgentAutoNaming corrects recognizable placeholder names; nil is on. Manual titles are protected.
 	AgentAutoNaming *bool `json:"agent_auto_naming,omitempty"`
 	// AgentAutoNamingMax counts successful automatic title changes per session; nil is one.
@@ -548,7 +558,6 @@ func (v Settings) tasksKernelOn() bool {
 func (v Settings) restartAutoResumeOn() bool {
 	return v.RestartAutoResume != nil && *v.RestartAutoResume
 }
-func (v Settings) integrationsV2On() bool { return v.IntegrationsV2 == nil || *v.IntegrationsV2 }
 func (v Settings) agentsHighlightsOn() bool {
 	return v.AgentsHighlights != nil && *v.AgentsHighlights
 }
@@ -640,16 +649,6 @@ func (v Settings) todosV2DigestWindowMinutes() int {
 		return *v.TodosV2DigestWindowMinutes
 	}
 	return todosV2DefaultDigestWindowMinutes
-}
-
-// integrationsV2On applies the default only to a successfully read profile or its last good copy.
-// Receive and routing callers can retry a cold read failure without admitting the message.
-func (s *Service) integrationsV2On(ctx context.Context) (bool, error) {
-	v, ok := s.settingsLastGood(ctx)
-	if !ok {
-		return false, errAssistantSettingsUnread
-	}
-	return v.integrationsV2On(), nil
 }
 
 // prEventsRouteToAgentOn reports whether assistant.pr_events_route_to_agent is enabled (off by default).
@@ -884,6 +883,7 @@ func (s *Service) settingsLastGood(ctx context.Context) (Settings, bool) {
 	if v, ok := s.savedSettings(ctx); ok {
 		return v, true
 	}
+	rejectTodoListCache(ctx)
 	s.prefs.mu.Lock()
 	cached := s.prefs.cached // a save during the failed read may already have put newer settings here
 	var v Settings
@@ -892,6 +892,14 @@ func (s *Service) settingsLastGood(ctx context.Context) (Settings, bool) {
 	}
 	s.prefs.mu.Unlock()
 	return v, cached != nil
+}
+
+// ensureSettingsReadable lets channel entry points retry a cold read failure. An empty store is a valid profile.
+func (s *Service) ensureSettingsReadable(ctx context.Context) error {
+	if _, ok := s.settingsLastGood(ctx); !ok {
+		return errAssistantSettingsUnread
+	}
+	return nil
 }
 
 // recordingTextDaysNow is recordingTextDays for the knowledge base's engine, which has no context of its own. A
@@ -1183,14 +1191,18 @@ type assistantView struct {
 	// MemoryExtensionStandingBytes is in effect: 4096, 8192 or 16384.
 	MemoryExtensionStandingBytes int `json:"memory_extension_standing_bytes"`
 	// MeetingAttendanceDefault is in effect (off until changed).
-	MeetingAttendanceDefault        string   `json:"meeting_attendance_default"`
-	MeetingTranscriptionDefault     string   `json:"meeting_transcription_default"`
-	MeetingGlossary                 []string `json:"meeting_glossary"`
-	MeetingTranscriptionExtension   string   `json:"meeting_transcription_extension"`
-	MeetingTranscriptionReady       bool     `json:"meeting_transcription_ready"`
-	DictationTranscriptionMode      string   `json:"dictation_transcription_mode"`
-	DictationTranscriptionExtension string   `json:"dictation_transcription_extension"`
-	DictationTranscriptionReady     bool     `json:"dictation_transcription_ready"`
+	MeetingAttendanceDefault      string   `json:"meeting_attendance_default"`
+	MeetingTranscriptionDefault   string   `json:"meeting_transcription_default"`
+	MeetingGlossary               []string `json:"meeting_glossary"`
+	MeetingTranscriptionExtension string   `json:"meeting_transcription_extension"`
+	MeetingTranscriptionReady     bool     `json:"meeting_transcription_ready"`
+	// The meeting reminders in effect (#22603): minutes (0: never) and the auto-end.
+	MeetingQuietMinutes             int    `json:"meeting_quiet_minutes"`
+	MeetingLimitMinutes             int    `json:"meeting_limit_minutes"`
+	MeetingQuietAutoEnd             bool   `json:"meeting_quiet_auto_end"`
+	DictationTranscriptionMode      string `json:"dictation_transcription_mode"`
+	DictationTranscriptionExtension string `json:"dictation_transcription_extension"`
+	DictationTranscriptionReady     bool   `json:"dictation_transcription_ready"`
 	// IdleCloseHours is in effect (0: off).
 	IdleCloseHours int `json:"idle_close_hours"`
 	// ArchiveClosedDays is in effect (0: off).
@@ -1213,11 +1225,13 @@ type assistantView struct {
 	MemoryDreaming bool `json:"memory_dreaming"`
 	// CloseEndedTerminals is in effect, like DoneNeedsDelivery.
 	CloseEndedTerminals bool `json:"close_ended_terminals"`
-	// AgentCardsToOwner is in effect, like DoneNeedsDelivery.
-	AgentCardsToOwner            bool `json:"agent_cards_to_owner"`
-	AgentAutoNaming              bool `json:"agent_auto_naming"`
-	AgentAutoNamingMax           int  `json:"agent_auto_naming_max"`
-	AgentAutoNamingIntervalHours int  `json:"agent_auto_naming_interval_hours"`
+	// AgentCardsToOwner is in effect (true when AgentCardSupervision is "off"), for clients that know only the switch.
+	AgentCardsToOwner bool `json:"agent_cards_to_owner"`
+	// AgentCardSupervision is in effect: off, main_only, supervised or all.
+	AgentCardSupervision         string `json:"agent_card_supervision"`
+	AgentAutoNaming              bool   `json:"agent_auto_naming"`
+	AgentAutoNamingMax           int    `json:"agent_auto_naming_max"`
+	AgentAutoNamingIntervalHours int    `json:"agent_auto_naming_interval_hours"`
 	// InboxSignals is in effect, like DoneNeedsDelivery.
 	InboxSignals bool `json:"inbox_signals"`
 	// InboxTodoForward is in effect, like InboxSignals (#12492).
@@ -1283,6 +1297,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		Dashboards:                  v.Dashboards != nil && *v.Dashboards,
 		MeetingTranscriptionDefault: meetingTranscriptionDefaultOf(v), MeetingGlossary: meetingGlossaryOf(v),
 		MeetingTranscriptionExtension: meetingTranscriptionExtensionOf(v), MeetingTranscriptionReady: s.transcriptionReadyCached(),
+		MeetingQuietMinutes: meetingQuietMinutesOf(v), MeetingLimitMinutes: meetingLimitMinutesOf(v), MeetingQuietAutoEnd: meetingQuietAutoEndOf(v),
 		DictationTranscriptionMode: dictationModeOf(v), DictationTranscriptionExtension: dictationExtensionOf(v), DictationTranscriptionReady: dictationReady,
 		TaskWorkspacePreference:      s.taskWorkspacePreference(ctx),
 		ReadonlyMode:                 readonlyModeOf(v),
@@ -1300,7 +1315,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		TodosV2FoldChildren:          v.todosV2FoldChildrenOn(),
 		TodosV2QuietHours:            v.todosV2QuietHours(),
 		TodosV2DigestWindowMinutes:   v.todosV2DigestWindowMinutes(),
-		IntegrationsV2:               v.integrationsV2On(),
+		IntegrationsV2:               integrationsV2CompatibilityValue,
 		AgentsHighlights:             v.agentsHighlightsOn(),
 		TimelineHighlights:           v.timelineHighlightsOn(),
 		MemoryExtensionStandingBytes: v.memoryExtensionStandingBytes(),
@@ -1319,7 +1334,8 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		TaskLessons:                  v.TaskLessons != nil && *v.TaskLessons,
 		MemoryDreaming:               s.memoryDreamingOn(ctx, v),
 		CloseEndedTerminals:          v.CloseEndedTerminals != nil && *v.CloseEndedTerminals,
-		AgentCardsToOwner:            v.AgentCardsToOwner != nil && *v.AgentCardsToOwner,
+		AgentCardsToOwner:            agentCardsToOwnerOf(v),
+		AgentCardSupervision:         agentCardSupervisionOf(v),
 		AgentAutoNaming:              quietOn(v.AgentAutoNaming),
 		AgentAutoNamingMax:           agentNamingLimit(v),
 		AgentAutoNamingIntervalHours: agentNamingInterval(v),
@@ -1456,7 +1472,8 @@ func (s *Service) profileRoutes() {
 				return
 			}
 		}
-		out, topicsAvailable, topicsErr := s.viewWithSettingsAndTopics(r.Context(), s.effective(r.Context(), cfg), archived == "1" || archived == "true", !isExt, space)
+		ctx := withCachedDevices(r.Context())
+		out, topicsAvailable, topicsErr := s.viewWithSettingsAndTopics(ctx, s.effective(ctx, cfg), archived == "1" || archived == "true", !isExt, space)
 		if topicsFilter != "" {
 			if !topicsAvailable || topicsErr != nil {
 				writeConversationTopicError(w, errConversationTopicsUnavailable)

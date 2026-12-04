@@ -69,6 +69,9 @@ type launcherListReadOpts struct {
 	host       string
 	refresh    bool // explicit forced refresh: sends refresh:true, bypasses cache, backfills cache on success
 	bypassRead bool // bypass cache without sending refresh:true (used by zshrc snapshot refresh)
+	// retryFailed: a start's read (withLauncherStartRead). A remembered failure is not its answer: it asks the node
+	// (or joins the fetch in flight), as a start is about to ask that computer anyway. A stale answer still serves.
+	retryFailed bool
 }
 
 func (c *launcherListCache) nowTime() time.Time {
@@ -295,7 +298,7 @@ func (s *Service) cachedLauncherList(ctx context.Context, machine string, opts l
 		c.mu.Unlock()
 		return unmarshalLauncherList(raw, out)
 	}
-	if err := c.failureLocked(key, connAt); err != nil {
+	if err := c.failureLocked(key, connAt); err != nil && !opts.retryFailed {
 		c.mu.Unlock()
 		if stale {
 			return unmarshalLauncherList(raw, out)

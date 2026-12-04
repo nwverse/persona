@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
@@ -130,11 +131,11 @@ func newDreamStyleTestEnv(t *testing.T) *dreamStyleTestEnv {
 		Hub:   h,
 		Store: func() Store { return st },
 		Logf:  testLogf(t),
-		KB:    &KBOptions{Dir: t.TempDir()},
+		KB:    &knowledge.Options{Dir: t.TempDir()},
 	}))
 	t.Cleanup(func() {
 		waitNeedsYouIdle(t, s)
-		s.kbEnd()
+		s.knowledge.End()
 	})
 	in.svc = s
 	s.inbox.init()
@@ -906,10 +907,14 @@ func TestMemoryDreamStylePrivacyVisibilitySensitivityOriginAndOutputValidation(t
 			proto.Session{SessionID: "sess_health", Assistant: true, Space: SpaceHealth, Status: proto.StatusDone},
 			proto.Session{SessionID: "sess_justme", Assistant: true, Status: proto.StatusDone},
 		)
-		env.s.justMeSent("server", "sess_justme")
-		env.s.justMeStarted("server", "sess_justme", true, false)
-		if !env.s.justMeNow("server", "sess_justme") {
-			t.Fatal("failed to arm justMeNow on sess_justme")
+		// "Just me" is the recording module's: a build without it (persona_core_only) has no such turn to isolate.
+		justMe := env.s.rec != nil
+		if justMe {
+			env.s.justMeSent("server", "sess_justme")
+			env.s.justMeStarted("server", "sess_justme", true, false)
+			if !env.s.justMeNow("server", "sess_justme") {
+				t.Fatal("failed to arm justMeNow on sess_justme")
+			}
 		}
 		env.s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "server", SessionID: "sess_noted", Space: SpaceHealth}})
 		if err := env.s.guestSet(ctx, "server", "sess_guest", []string{"lark_send"}); err != nil {
@@ -945,7 +950,9 @@ func TestMemoryDreamStylePrivacyVisibilitySensitivityOriginAndOutputValidation(t
 		for i := range 3 {
 			addWithOrigin(int64(10+i), "server", "sess_health")
 			addWithOrigin(int64(20+i), "server", "sess_noted")
-			addWithOrigin(int64(30+i), "server", "sess_justme")
+			if justMe {
+				addWithOrigin(int64(30+i), "server", "sess_justme")
+			}
 			addWithOrigin(int64(40+i), "server", "sess_todo_health")
 			addWithOrigin(int64(50+i), "server", "sess_guest")
 			addWithOrigin(int64(60+i), "other-machine", "main")

@@ -725,9 +725,11 @@ type RelayLater struct {
 	Items    []RelayLaterItem
 }
 
-// RelayLaterItem is one kept message: the sending conversation, when it was sent (the owner's local time) and its words.
+// RelayLaterItem is one kept message: the sending conversation (or external source when External is true),
+// when it was sent (the owner's local time) and its words.
 type RelayLaterItem struct {
 	FromID, FromTitle, At, Text string
+	External                    bool
 }
 
 func RenderRelayLater(d RelayLater) string { return render("assistant/relay_later", d) }

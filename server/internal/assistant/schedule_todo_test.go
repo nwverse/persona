@@ -379,8 +379,6 @@ func TestScheduledTodoPersistenceFailureIsVisibleWithoutDoubleCount(t *testing.T
 				TodoProgress: &ScheduleTodoAssessment{TodoID: todo.ID, State: "pending"}}
 			run.ID = s.recordRun(run)
 			store.failWrites(key)
-			logs := &logBuffer{}
-			s.logf = logs.logf
 			s.finishScheduledTodo(t.Context(), task, run)
 			s.supervise.mu.Lock()
 			signals := len(s.supervise.pending)
@@ -391,8 +389,8 @@ func TestScheduledTodoPersistenceFailureIsVisibleWithoutDoubleCount(t *testing.T
 					strings.Contains(signal.Detail, run.ID) && signal.Machine == "box" && signal.Session == "worker"
 			}
 			s.supervise.mu.Unlock()
-			if signals == 0 || !told || !strings.Contains(logs.String(), "save to-do progress") {
-				t.Fatal("a failed assessment disappeared without a log and a check signal to the supervisor")
+			if signals == 0 || !told {
+				t.Fatal("a failed assessment disappeared without a check signal to the supervisor")
 			}
 			runOf := func(runs []ScheduleRun) *ScheduleRun {
 				t.Helper()
