@@ -189,7 +189,11 @@ func TestPlannedStartRetryAfterKeyExpiry(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			s, h := newTaskService(t)
+			var store Store
+			if tc.wantAttach {
+				store = taskRecoveryDatabase(t)
+			}
+			s, h := newTaskServiceOn(t, store)
 			reconnectDevice(s, h, false)
 			p := reconnectPlan(t, s)
 			task := p.Tasks[0]
@@ -247,8 +251,15 @@ func TestPlannedStartRetryAfterKeyExpiry(t *testing.T) {
 				if len(todo.Agents) != 1 || todo.Agents[0].SessionID != "previous-agent" || todo.DoneAt != nil {
 					t.Fatalf("retry did not adopt the previous Agent: %+v", todo)
 				}
-			} else if !tc.wantStart && !todo.failedStart() {
-				t.Fatalf("an unconfirmed Agent's task changed: %+v", todo)
+			} else if !tc.wantStart {
+				saved, err := s.loadPlan(ctx, p.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				attempt := saved.Tasks[0].startAttempt
+				if !todo.failedStart() || attempt == nil || attempt.Key != oldKey {
+					t.Fatalf("an unconfirmed Agent's task changed: todo=%+v attempt=%+v", todo, attempt)
+				}
 			}
 			h.mu.Lock()
 			defer h.mu.Unlock()
