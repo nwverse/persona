@@ -34,6 +34,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/imessagewire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -690,6 +691,18 @@ func (h *Manager) startExtensions(ctx context.Context) {
 // changed is the registry's news: the plugin runs again as it is now; one just upgraded that fails to come up is
 // rolled back.
 func (ps *extensions) changed(c extension.Change) {
+	if ps.h != nil {
+		prune := c.Old != nil && c.Old.Full != nil && len(c.Old.Full.WebBundleItems()) != 0
+		if c.Kind == "enabled" && !prune {
+			next := ps.reg.Snapshot(c.ID)
+			prune = next != nil && next.Full != nil && len(next.Full.WebBundleItems()) != 0
+		}
+		ctx := ps.runtimeContext(nil)
+		if c.Old != nil && c.Old.Record.ID != c.ID {
+			ps.h.webBundleInstallationChanged(ctx, c.Old.Record.ID, prune)
+		}
+		ps.h.webBundleInstallationChanged(ctx, c.ID, prune)
+	}
 	memorySourcesChanged()                                               // the memory sources are read again at the next assembly (memory_sources.go)
 	go ps.refreshLeaseReadiness(ps.runtimeContext(context.Background())) // read the readiness again off the lease round's path
 	if ps.h != nil && ps.h.opts.TranscriptionChanged != nil {
@@ -1549,6 +1562,11 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		}
 		if p.Record.Source == extension.SourceBuiltin {
 			extensionConnectors.Delete(c.ID)
+		} else if c.ID == imessagewire.ID && ps.h != nil && approvedIMessageProvider(p.Record, ps.h.marketSpec) {
+			// The approved official Messages package supplies the same id the built-in module used: its connector is
+			// admitted like the built-in's (its Inbox items enter directly, without extension triage), and the module
+			// Remote has been removed by applyIMessage / addExtensionConnector so the id has one connector.
+			extensionConnectors.Delete(c.ID)
 		} else {
 			extensionConnectors.Store(c.ID, p.Record.Source)
 		}
@@ -1709,6 +1727,13 @@ func (h *Manager) addExtensionConnector(ctx context.Context, c *proc.Conn, off b
 	ch := h.connectorChange(c.ID())
 	ch.mu.Lock()
 	defer ch.mu.Unlock()
+	if c.ID() == imessagewire.ID && h.imessage() != nil {
+		// The official package's connector takes the id from the built-in module Remote (#16271, T16271-5): remove the
+		// module's connector before the Get/StartOff check so the registry never holds two connectors of id imessage.
+		// This path holds connectorChange(imessage).mu and must not take imessageSettingsMu (the lock order is the
+		// other way: imessageSettingsMu first, then this lock).
+		h.connectors.Remove(imessagewire.ID)
+	}
 	if off {
 		h.connectorsOff.Store(c.ID(), true)
 	}

@@ -210,7 +210,9 @@ func TestDistBudget(t *testing.T) {
 	// (406,230 B -> 407,719 B).
 	// Rereading the small files a session list reads only after they change, and keying a watched poll on its own
 	// conversation (#21676), add 586 B measured on that main (407,719 B -> 408,305 B).
-	const budget = 408_305
+	// Antigravity zero-blackout queue-to-turn handoff flush and early turn preparation with setup-failure rollback (#22388) add 178 B (408,305 B -> 408,483 B).
+	// Antigravity unchanged-option mid-turn steer guard for interjection preemption (#22475) adds 267 B (408,483 B -> 408,750 B).
+	const budget = 408_750
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {
