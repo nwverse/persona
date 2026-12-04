@@ -394,7 +394,7 @@ export struct CronScheduleEditor {
               .fontWeight(FontWeight.Bold)
               .fontColor(Colors.ink)
               .fontFeature(Tokens.tabularNumerals)
-              .layoutWeight(1)
+              .constraintSize({ minWidth: 36 })
               .textAlign(TextAlign.Center)
             Button('+', { type: ButtonType.Circle })
               .width(Tokens.controlBar)
@@ -408,9 +408,9 @@ export struct CronScheduleEditor {
               .onClick(() => this.stepHour(1))
               .id('cron.editor.hour.plus')
           }
-          .width('100%')
           .alignItems(VerticalAlign.Center)
         }
+        .flexBasis(140)
         .constraintSize({ minWidth: 140 })
         .flexGrow(1)
         .alignItems(HorizontalAlign.Start)
@@ -440,7 +440,7 @@ export struct CronScheduleEditor {
               .fontWeight(FontWeight.Bold)
               .fontColor(Colors.ink)
               .fontFeature(Tokens.tabularNumerals)
-              .layoutWeight(1)
+              .constraintSize({ minWidth: 36 })
               .textAlign(TextAlign.Center)
             Button('+', { type: ButtonType.Circle })
               .width(Tokens.controlBar)
@@ -454,9 +454,9 @@ export struct CronScheduleEditor {
               .onClick(() => this.stepMinute(5))
               .id('cron.editor.minute.plus')
           }
-          .width('100%')
           .alignItems(VerticalAlign.Center)
         }
+        .flexBasis(140)
         .constraintSize({ minWidth: 140 })
         .flexGrow(1)
         .alignItems(HorizontalAlign.Start)

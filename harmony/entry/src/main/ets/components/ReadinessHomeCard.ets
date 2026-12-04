@@ -87,13 +87,7 @@ export struct ReadinessHomeCard {
         .width('100%')
         .alignItems(VerticalAlign.Top)
 
-        Flex({
-          wrap: FlexWrap.Wrap,
-          justifyContent: FlexAlign.SpaceBetween,
-          alignItems: ItemAlign.Center,
-          alignContent: FlexAlign.Center,
-          space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceXs) }
-        }) {
+        Row({ space: Tokens.spaceS }) {
           Flex({
             wrap: FlexWrap.Wrap,
             alignItems: ItemAlign.Center,
@@ -162,6 +156,7 @@ export struct ReadinessHomeCard {
             })
             .id('welcome.readiness.checklist')
           }
+          .layoutWeight(1)
 
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph($r('sys.symbol.xmark'))
@@ -172,6 +167,7 @@ export struct ReadinessHomeCard {
           .width(Tokens.controlBar)
           .height(Tokens.controlBar)
           .padding(0)
+          .flexShrink(0)
           .backgroundColor(Color.Transparent)
           .accessibilityText(tr('craft_onboarding_later'))
           .onClick(() => {
@@ -181,6 +177,7 @@ export struct ReadinessHomeCard {
           .id('welcome.readiness.dismiss')
         }
         .width('100%')
+        .alignItems(VerticalAlign.Center)
       }
       .width('100%')
       .padding(14)

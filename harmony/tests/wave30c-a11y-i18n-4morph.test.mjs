@@ -140,6 +140,97 @@ function findMatchingDelim(src, openIdx, openCh, closeCh) {
   return -1;
 }
 
+function isTransparentControlBlockBeforeBrace(src, boundStart, braceIdx) {
+  let cursor = braceIdx - 1;
+  while (cursor >= boundStart && /\s/.test(src[cursor])) cursor--;
+  if (cursor < boundStart) return false;
+  // Arrow function callback block (e.g. ForEach(..., (...) => { ... }))
+  if (cursor >= boundStart + 1 && src[cursor - 1] === '=' && src[cursor] === '>') {
+    return true;
+  }
+  // `else { ... }`
+  if (/\belse$/.test(src.slice(Math.max(boundStart, cursor - 10), cursor + 1))) {
+    return true;
+  }
+  // Balanced `if (...)` or `else if (...)` with arbitrary nested parentheses
+  if (src[cursor] === ')') {
+    let depth = 0;
+    let p = cursor;
+    let inStr = null;
+    while (p >= boundStart) {
+      const ch = src[p];
+      if (inStr) {
+        if (ch === inStr && src[p - 1] !== '\\') inStr = null;
+        p--;
+        continue;
+      }
+      if (ch === "'" || ch === '"' || ch === '`') {
+        inStr = ch;
+        p--;
+        continue;
+      }
+      if (ch === ')') depth++;
+      else if (ch === '(') {
+        depth--;
+        if (depth === 0) break;
+      }
+      p--;
+    }
+    if (depth === 0 && p >= boundStart) {
+      const head = src.slice(Math.max(boundStart, p - 24), p).trimEnd();
+      if (/\b(?:if|else\s+if)$/.test(head)) return true;
+    }
+  }
+  return false;
+}
+
+function extractComments(src) {
+  const comments = [];
+  let i = 0;
+  let line = 1;
+  while (i < src.length) {
+    const ch = src[i];
+    const next = src[i + 1];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const q = ch;
+      i++;
+      while (i < src.length && src[i] !== q) {
+        if (src[i] === '\\' && i + 1 < src.length) {
+          if (src[i + 1] === '\n') line++;
+          i += 2;
+          continue;
+        }
+        if (src[i] === '\n') line++;
+        i++;
+      }
+      if (i < src.length) i++;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      const start = i;
+      const startLine = line;
+      while (i < src.length && src[i] !== '\n') i++;
+      comments.push({ line: startLine, text: src.slice(start, i) });
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      const start = i;
+      const startLine = line;
+      i += 2;
+      while (i < src.length && !(src[i] === '*' && src[i + 1] === '/')) {
+        if (src[i] === '\n') line++;
+        i++;
+      }
+      if (i < src.length) i += 2;
+      comments.push({ line: startLine, text: src.slice(start, i) });
+      continue;
+    }
+    if (ch === '\n') line++;
+    i++;
+  }
+  return comments;
+}
+
 function extractModifierChain(src, startAfterNode) {
   const attrs = [];
   let cursor = startAfterNode;
@@ -306,28 +397,22 @@ test('1. 4-locale i18n sweep: zero collisions, 100% key & placeholder parity, ze
   }
   assert.deepEqual(missingRefs, [], `Missing i18n string references: ${missingRefs.join('; ')}`);
 
-  // Zero CJK characters inside code comments across all .ts/.ets files.
+  // Zero CJK characters inside line (//) or block (/* ... */) comments across all .ts/.ets files.
   const cjkRe = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
   const cjkComments = [];
   for (const full of walkFiles(etsRoot, ['.ets', '.ts'])) {
     const rel = relative(etsRoot, full);
-    const lines = readFileSync(full, 'utf8').split('\n');
-    lines.forEach((line, idx) => {
-      const commentStart = line.indexOf('//');
-      if (commentStart >= 0 && !line.includes('i18n-ignore')) {
-        const before = line.slice(0, commentStart);
-        // Ignore // inside URL strings like https://
-        if (/(?:https?:|op:)$/.test(before)) return;
-        if (cjkRe.test(line.slice(commentStart))) {
-          cjkComments.push(`${rel}:${idx + 1}`);
-        }
+    const raw = readFileSync(full, 'utf8');
+    for (const c of extractComments(raw)) {
+      if (!c.text.includes('i18n-ignore') && cjkRe.test(c.text)) {
+        cjkComments.push(`${rel}:${c.line}`);
       }
-    });
+    }
   }
   assert.deepEqual(cjkComments, [], `CJK characters found in comments: ${cjkComments.join(', ')}`);
 });
 
-test('2. ArkUI V2 invariants across ALL .ets files: zero chained .bindSheet(), zero .bindMenu(() => ...), zero FlexWrap.Wrap .layoutWeight(), and Flex alignContent', () => {
+test('2. ArkUI V2 invariants across ALL .ets files: zero chained .bindSheet(), zero .bindMenu(() => ...), zero FlexWrap.Wrap .layoutWeight() / unsized nested Flex, and Flex alignContent', () => {
   const allEts = walkFiles(etsRoot, ['.ets']);
   assert.ok(allEts.length >= 140, `expected >= 140 .ets files, found ${allEts.length}`);
 
@@ -335,6 +420,7 @@ test('2. ArkUI V2 invariants across ALL .ets files: zero chained .bindSheet(), z
   const bindMenuArrows = [];
   const flexWrapLayoutWeights = [];
   const flexMissingAlignContent = [];
+  const unsizedNestedFlexes = [];
 
   for (const full of allEts) {
     const rel = relative(etsRoot, full);
@@ -364,7 +450,7 @@ test('2. ArkUI V2 invariants across ALL .ets files: zero chained .bindSheet(), z
       bindMenuArrows.push(`${rel}:${line}`);
     }
 
-    // 2c. Zero .layoutWeight() on direct children of Flex({ wrap: FlexWrap.Wrap }) and alignContent on Flex(ItemAlign.Center)
+    // 2c. Zero .layoutWeight() or unsized nested Flex() directly inside Flex({ wrap: FlexWrap.Wrap }), and explicit alignContent: FlexAlign.Center on Flex(ItemAlign.Center)
     for (const m of src.matchAll(/\bFlex\s*\(\s*\{/g)) {
       if (m.index > 0 && (src[m.index - 1] === '.' || /[A-Za-z0-9_$]/.test(src[m.index - 1]))) continue;
       const optOpen = m.index + m[0].length - 1;
@@ -372,7 +458,7 @@ test('2. ArkUI V2 invariants across ALL .ets files: zero chained .bindSheet(), z
       if (optClose === -1) continue;
       const opts = src.slice(optOpen, optClose + 1);
 
-      if (opts.includes('ItemAlign.Center') && !opts.includes('FlexAlign.Center')) {
+      if (opts.includes('ItemAlign.Center') && !/alignContent\s*:\s*FlexAlign\.Center/.test(opts)) {
         const line = src.slice(0, m.index).split('\n').length;
         flexMissingAlignContent.push(`${rel}:${line}`);
       }
@@ -395,12 +481,34 @@ test('2. ArkUI V2 invariants across ALL .ets files: zero chained .bindSheet(), z
           inStr = ch;
           continue;
         }
+        if (
+          ch === 'F' &&
+          stack.every((s) => s === 'root' || s === 'transparent') &&
+          (i === 0 || !/[A-Za-z0-9_$.]/.test(src[i - 1])) &&
+          /^Flex\s*\(/.test(src.slice(i, i + 16))
+        ) {
+          const nestedOpen = src.indexOf('(', i);
+          const nestedClose = findMatchingDelim(src, nestedOpen, '(', ')');
+          if (nestedClose !== -1) {
+            let nb = nestedClose + 1;
+            while (nb < src.length && /\s/.test(src[nb])) nb++;
+            if (src[nb] === '{') {
+              const nbClose = findMatchingDelim(src, nb, '{', '}');
+              if (nbClose !== -1) {
+                const { attrs } = extractModifierChain(src, nbClose + 1);
+                const hasExplicitSize = attrs.some(
+                  (a) => a.name === 'width' || a.name === 'flexBasis' || a.name === 'constraintSize'
+                );
+                if (!hasExplicitSize) {
+                  const line = src.slice(0, i).split('\n').length;
+                  unsizedNestedFlexes.push(`${rel}:${line}`);
+                }
+              }
+            }
+          }
+        }
         if (ch === '{') {
-          const prev = src.slice(Math.max(b, i - 160), i).trimEnd();
-          const isTransparent =
-            /\b(?:if|else\s+if)\s*\([^()]*\)$/.test(prev) ||
-            /\belse$/.test(prev) ||
-            /=>\s*$/.test(prev);
+          const isTransparent = isTransparentControlBlockBeforeBrace(src, b, i);
           stack.push(isTransparent ? 'transparent' : 'child');
         } else if (ch === '}') {
           stack.pop();
@@ -418,6 +526,7 @@ test('2. ArkUI V2 invariants across ALL .ets files: zero chained .bindSheet(), z
   assert.deepEqual(bindMenuArrows, [], `Arrow wrappers inside .bindMenu(): ${bindMenuArrows.join(', ')}`);
   assert.deepEqual(flexWrapLayoutWeights, [], `.layoutWeight() directly inside FlexWrap.Wrap: ${flexWrapLayoutWeights.join(', ')}`);
   assert.deepEqual(flexMissingAlignContent, [], `Flex(ItemAlign.Center) missing alignContent: FlexAlign.Center: ${flexMissingAlignContent.join(', ')}`);
+  assert.deepEqual(unsizedNestedFlexes, [], `Unsized nested Flex() directly inside FlexWrap.Wrap: ${unsizedNestedFlexes.join(', ')}`);
 });
 
 test('3. Accessibility & touch targets: icon-only Buttons, Wave 26-29 Toggles, and +/- stepper buttons declare localized accessibilityText and >=44vp hit targets', () => {
@@ -534,6 +643,12 @@ test('4. 4-Morph typography scaling (0.85x..3.2x), wrapping rows, WCAG AA Light/
   ]) {
     assert.match(readEts(rel), /Flex\(\{\s*wrap:\s*FlexWrap\.Wrap/, `${rel} must use wrapping Flex for scaled action rows`);
   }
+  // Verify B1-B4 & P1/P3 FlexWrap sizing & alignment guards
+  assert.match(readEts('components/CronScheduleEditor.ets'), /\.flexBasis\(140\)[\s\S]*\.flexBasis\(140\)/);
+  assert.match(readEts('components/WorkflowSubagentCards.ets'), /\.flexBasis\(180\)[\s\S]*\.flexBasis\(180\)/);
+  assert.match(readEts('components/BeautifulUI.ets'), /justifyContent:\s*this\.questions\.length\s*>\s*1\s*\?\s*FlexAlign\.SpaceBetween\s*:\s*FlexAlign\.End/);
+  assert.match(readEts('pages/Index.ets'), /\.responseRegion\(\{\s*x:\s*-4,\s*y:\s*-9,\s*width:\s*Tokens\.controlBar,\s*height:\s*Tokens\.controlBar\s*\}\)/);
+  assert.match(readEts('pages/Index.ets'), /\.responseRegion\(\{\s*x:\s*-4,\s*y:\s*-1,\s*width:\s*Tokens\.controlBar,\s*height:\s*Tokens\.controlBar\s*\}\)/);
 
   // 4c. Verify Light & Dark WCAG AA (>= 4.5:1) semantic foreground/background contrast
   const loadColorMode = (mode) => {
