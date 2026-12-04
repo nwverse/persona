@@ -1141,7 +1141,7 @@ The extension manager keeps one row per declared job in the `extension_schedules
 
 - the extension is listed by the registry, so it is installed and not dormant because its module is switched off;
 - the extension's master switch is on (`Record.Enabled`);
-- the registry reports no problem for it — an incompatible engine, a missing package or another cannot-run blocker, including a setup state the registry records;
+- the registry reports no compatibility problem for it (`Extension.Problem == ""`: an incompatible engine, a missing package or another cannot-run blocker), and `Registry.Missing` is empty — the same readiness answer the extension list shows as `needs setup`: a required secret or configuration value that is absent or rejected by the schema after an upgrade, or a dependency that is not ready. Needs setup is computed independently of `Problem`, so both gates must pass;
 - its manifest runtime speaks the process protocol (`Runtime.SpeaksRPC()`);
 - the job's own contribution switch is on, so the item is in the effective manifest `Manifest.Schedules()` (the manifest with switched-off contributions removed);
 - its rule parses with the same `cronrule` parser and the 5-minute minimum gap used at validation.

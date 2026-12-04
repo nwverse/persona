@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -67,6 +68,33 @@ func schedulePackageDir(t *testing.T, id, version, schedulesJSON string) (dir, c
 	return dir, calls
 }
 
+// scheduleSecretPackageDir writes an installable schedules package that also declares a required secret
+// (api_key). Until the secret is saved, Registry.Missing reports the extension as needs setup while
+// Extension.Problem stays empty — the real readiness path the reconcile gate must honor (#22929). The program is
+// the same PERSONA_TEST_PLUGIN=schedules fixture.
+func scheduleSecretPackageDir(t *testing.T, id, schedulesJSON string) string {
+	t.Helper()
+	dir := t.TempDir()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := fmt.Sprintf(`{"manifest_version":1,"id":%q,"name":"Schedule %s","version":"1.0.0",
+		"engines":{"extension_protocol":1},"activation_events":["on_startup","on_call"],
+		"runtime":{"command":{%q:"schedule"}},
+		"secrets":[{"name":"api_key","title":"API Key","required":true}],
+		"contributes":{"schedules":%s}}`,
+		id, id, runtime.GOOS+"-"+runtime.GOARCH, schedulesJSON)
+	if err := os.WriteFile(filepath.Join(dir, extension.ManifestFile), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wrapper := fmt.Sprintf("#!/bin/sh\nPERSONA_TEST_PLUGIN=schedules exec %q \"$@\"\n", self)
+	if err := os.WriteFile(filepath.Join(dir, "schedule"), []byte(wrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 // installScheduleForTest installs a schedules package through the manager's preview/install routes.
 func installScheduleForTest(t *testing.T, h *Manager, id, schedulesJSON string) string {
 	t.Helper()
@@ -76,13 +104,14 @@ func installScheduleForTest(t *testing.T, h *Manager, id, schedulesJSON string) 
 }
 
 // newTestScheduleScheduler replaces h's scheduler with one backed by the in-memory store and a fixed clock. The
-// returned clock is shared with the store so lease/pause timestamps are deterministic.
+// returned clock is shared with the store so lease/pause timestamps are deterministic. The store is published through
+// the scheduler's mutex before the loop or any reconcile starts.
 func newTestScheduleScheduler(t *testing.T, h *Manager) (*scheduler, *memScheduleStore, *scheduleTestClock) {
 	t.Helper()
 	clk := &scheduleTestClock{t: time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)}
 	mem := newMemScheduleStore(clk.now)
 	s := newScheduler(h)
-	s.store = mem
+	s.setStore(mem)
 	s.now = clk.now
 	h.schedules = s
 	return s, mem, clk
@@ -493,6 +522,99 @@ func TestScheduleReconcileProblemPauses(t *testing.T) {
 	}
 }
 
+// A schedule extension that declares a required secret but has no value is genuinely "needs setup": Registry.Missing
+// reports it through the dependency graph independently of Extension.Problem (which stays empty for a compatible
+// package). Reconcile must hold the job back while Missing is non-empty — no armed row on first reconcile — and then
+// arm from now once the secret is saved. Losing the secret again pauses the existing row with history kept, and
+// completing setup once more re-arms from the new now. This covers the missing-setting/secret path the Problem test
+// does not (#22929).
+func TestScheduleReconcileNeedsSetupSecretPausesAndRearms(t *testing.T) {
+	h, _ := extensionTestHub(t)
+	s, mem, clk := newTestScheduleScheduler(t, h)
+	const id = "sched-needs-secret"
+	dir := scheduleSecretPackageDir(t, id, `[{"id":"job","title":"Job","every_minutes":5}]`)
+	installForTest(t, h, dir)
+	ctx := context.Background()
+	key := scheduleKey(id, "job")
+
+	p := h.extensions.reg.Get(id)
+	if p == nil {
+		t.Fatal("extension missing from registry")
+	}
+	if p.Problem != "" {
+		t.Fatalf("the fixture is compatible, so Problem must stay empty; got %q", p.Problem)
+	}
+	if missing := h.extensions.reg.Missing(ctx, p); len(missing) == 0 {
+		t.Fatal("a required secret with no value must make Registry.Missing non-empty")
+	}
+
+	// Setup incomplete: the job is not runnable and reconcile must not create an armed row.
+	s.reconcile(ctx)
+	if rows, err := mem.ExtensionSchedules(ctx, id); err != nil {
+		t.Fatal(err)
+	} else if len(rows) != 0 {
+		t.Fatalf("needs-setup job was armed instead of held: %+v", rows)
+	}
+
+	// The owner saves the required secret through the same route the app uses.
+	code, out := call(t, h.routes(), "PUT", "/api/v1/extensions/"+id+"/-/secrets/api_key", h.cfg.Token,
+		`{"value":"fixture-secret-value"}`)
+	if code != 200 {
+		t.Fatalf("put secret: %d %v", code, out)
+	}
+	if missing := h.extensions.reg.Missing(ctx, h.extensions.reg.Get(id)); len(missing) != 0 {
+		t.Fatalf("setup should be complete after saving the secret, Missing=%v", missing)
+	}
+
+	clk.advance(2 * time.Minute)
+	s.reconcile(ctx)
+	armed := memScheduleRow(t, mem, key)
+	if !armed.PausedAt.IsZero() || armed.Trigger != "every:5" {
+		t.Fatalf("job not armed after setup completed: %+v", armed)
+	}
+	if want := clk.now().Add(5 * time.Minute); !armed.NextDue.Equal(want) {
+		t.Fatalf("next_due after setup = %v, want %v (now+5m)", armed.NextDue, want)
+	}
+	seedMemScheduleRuns(t, mem, key, json.RawMessage(`{"run":"kept","status":"ok","attempt":1}`))
+
+	// The secret is removed: the extension needs setup again and the existing row pauses, history kept.
+	code, out = call(t, h.routes(), "DELETE", "/api/v1/extensions/"+id+"/-/secrets/api_key", h.cfg.Token, "")
+	if code != 200 {
+		t.Fatalf("delete secret: %d %v", code, out)
+	}
+	if missing := h.extensions.reg.Missing(ctx, h.extensions.reg.Get(id)); len(missing) == 0 {
+		t.Fatal("removing the secret must make Registry.Missing non-empty again")
+	}
+	clk.advance(time.Hour)
+	s.reconcile(ctx)
+	paused := memScheduleRow(t, mem, key)
+	if paused.PausedAt.IsZero() {
+		t.Fatal("job was not paused when setup became incomplete again")
+	}
+	if got := memScheduleRecordCount(t, paused); got != 1 {
+		t.Fatalf("pause on needs-setup dropped history: %d records", got)
+	}
+
+	// Setup completes again: re-arm from the new now with no catch-up and keep the history.
+	code, out = call(t, h.routes(), "PUT", "/api/v1/extensions/"+id+"/-/secrets/api_key", h.cfg.Token,
+		`{"value":"fixture-secret-value-2"}`)
+	if code != 200 {
+		t.Fatalf("put secret again: %d %v", code, out)
+	}
+	clk.advance(30 * time.Minute)
+	s.reconcile(ctx)
+	rearmed := memScheduleRow(t, mem, key)
+	if !rearmed.PausedAt.IsZero() {
+		t.Fatal("job still paused after setup completed again")
+	}
+	if want := clk.now().Add(5 * time.Minute); !rearmed.NextDue.Equal(want) {
+		t.Fatalf("re-arm after setup = %v, want %v (new now+5m)", rearmed.NextDue, want)
+	}
+	if got := memScheduleRecordCount(t, rearmed); got != 1 {
+		t.Fatalf("re-arm after setup lost history: %d records", got)
+	}
+}
+
 // The loop waits on h.started, reconciles immediately, and wakes at once when a registry change kicks it; it stops
 // when its context ends.
 func TestScheduleLoopWakesOnRegistryChange(t *testing.T) {
@@ -540,6 +662,73 @@ func TestScheduleLoopIdleWithoutScheduleStore(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("scheduleLoop should return when the store has no schedule tables")
+	}
+}
+
+// scheduleRaceStore is a Manager Store (Setting/PutSetting) that also keeps schedule rows through the in-memory
+// double. It lets the production loop resolve h.store.(scheduleStore) on its own startup path instead of a test
+// injecting s.store before the loop starts.
+type scheduleRaceStore struct {
+	*memScheduleStore
+}
+
+func (scheduleRaceStore) Setting(context.Context, string, any) (bool, error) { return false, nil }
+func (scheduleRaceStore) PutSetting(context.Context, string, any) error      { return nil }
+
+// TestScheduleLoopStoreResolutionRace exercises the production initialization path under the race detector: the
+// scheduler starts with no injected store and publishes the resolved store while registry-change handling
+// (deleteExtensionSchedules and schedulesChanged, as an uninstall/rename would drive them) and other accessors read
+// it concurrently. The store interface must be published through the scheduler's mutex, not a bare field write
+// (#22929).
+func TestScheduleLoopStoreResolutionRace(t *testing.T) {
+	h := newTestManager(t) // h.started is already closed.
+	race := scheduleRaceStore{memScheduleStore: newMemScheduleStore(time.Now)}
+	h.store = race
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	stop := make(chan struct{})
+	var hammer sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		hammer.Add(1)
+		go func() {
+			defer hammer.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				// The two paths a registry change takes: delete the extension's rows and kick the loop.
+				h.deleteExtensionSchedules(context.Background(), "race-ext")
+				h.schedulesChanged()
+				// Every reader goes through the same synchronized accessor.
+				_ = h.schedules.storeFor(h)
+				runtime.Gosched()
+			}
+		}()
+	}
+
+	loopDone := make(chan struct{})
+	go func() {
+		h.scheduleLoop(ctx)
+		close(loopDone)
+	}()
+
+	time.Sleep(300 * time.Millisecond)
+	close(stop)
+	hammer.Wait()
+	cancel()
+	select {
+	case <-loopDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("scheduleLoop did not stop after cancel")
+	}
+	if got := h.schedules.storeFor(h); got == nil {
+		t.Fatal("the loop did not resolve the Manager's schedule store")
+	} else if _, ok := got.(scheduleRaceStore); !ok {
+		t.Fatalf("resolved store = %T, want scheduleRaceStore", got)
 	}
 }
 
