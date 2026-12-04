@@ -49,6 +49,9 @@ import { TodoCalendarDayCard } from './TodoCalendarDayCard';
 import { TodoCalendarYearView } from './TodoCalendarYearView';
 import type { TodoEntityPrefill } from '../core/NlpEntityFallback';
 import { NativeNlpEntities } from '../platform/NativeNlpEntities';
+import { EdgeFadeScroller } from './EdgeFade';
+import { PersonaEmptyState } from './PersonaEmptyState';
+import { PersonaSkeleton } from './PersonaSkeleton';
 
 interface TodoWindowFrame { left:number; top:number; width:number; height:number; }
 
@@ -1368,7 +1371,7 @@ export struct TodoWorkspacePage {
       .id('todos.section.'+binding.value.key)
   }
   @Builder hubChoiceBar() {
-    Scroll() {
+    EdgeFadeScroller({ fadeColor: Colors.grouped, identity: 'todos.hub.choices' }) {
       Row({ space: 5 }) {
         ForEach(this.workspace.hubCounts?.choices(this.workspace.hubChoice) || [], (key: string) => {
           Button({ type: ButtonType.Capsule }) {
@@ -1397,7 +1400,7 @@ export struct TodoWorkspacePage {
             }).id('todos.hub.choice.' + key)
         }, (key: string) => key + '/' + String(this.workspace.hubCounts?.choiceCount(key) || 0))
       }.padding({ left: this.todoSidePadding(), right: this.todoSidePadding() })
-    }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).align(Alignment.Start).width('100%').id('todos.hub.choices')
+    }
   }
   @Builder listFilters() {
     Menu() {
@@ -2303,7 +2306,11 @@ export struct TodoWorkspacePage {
         .fontColor($r('app.color.persona_danger')).padding(Tokens.inset).width('100%')
       Refresh({ refreshing: $$this.refreshing }) {
       List({space:this.todoColumns() > 1 ? 10 : (this.phoneList && !this.hubMode() ? 6 : 8)}) {
-        if (this.workspace.loading && !this.refreshing && !this.workspace.items.length) ListItemGroup() { ListItem() { LoadingProgress().height(Tokens.touch).width(Tokens.touch).padding(Tokens.page) } }
+        if (this.workspace.loading && !this.refreshing && !this.workspace.items.length) ListItemGroup() {
+          ListItem() {
+            PersonaSkeleton({ variant: 'list_row', rows: 4, identity: 'todos.skeleton' })
+          }
+        }
         ForEach(this.sectionBindings, (section: BoundTodoSection) => {
           ListItemGroup({ header: () => this.sectionHeader(section), space: this.todoColumns() > 1 ? 10 : 0 }) {
             if (this.sectionOpen(section.value)) ForEach(section.rows, (binding: BoundRow<TodoWorkspaceGroup>) => this.todoRow(binding,section),
@@ -2312,9 +2319,20 @@ export struct TodoWorkspacePage {
         }, (section: BoundTodoSection) => section.key)
         if (!this.sectionBindings.length && !this.workspace.loading) ListItemGroup() {
           ListItem() {
-            Text(tr(this.workspace.search ? 'no_results' : 'empty'))
-              .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
-              .padding(Tokens.page).width('100%')
+            PersonaEmptyState({
+              symbol: this.workspace.search ? Symbols.search : $r('sys.symbol.list_checkmark'),
+              title: this.workspace.search ? tr('craft_empty_search_title') : tr('craft_empty_todos_title'),
+              message: this.workspace.search ? tr('craft_empty_search_hint') : tr('craft_empty_todos_hint'),
+              actionLabel: this.workspace.search ? tr('craft_empty_clear_search') : tr('refresh'),
+              identity: 'todos.empty',
+              onAction: () => {
+                if (this.workspace.search) {
+                  this.workspace.setSearch('');
+                } else {
+                  void this.workspace.refresh();
+                }
+              }
+            })
           }
         }
       }.cachedCount(5).lanes(this.todoColumns(), workspaceGridGutter(this.todoColumns()))

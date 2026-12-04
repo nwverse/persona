@@ -32,6 +32,7 @@ import { gitMarkBadgeLabel, summarizeUnifiedDiff } from '../core/WorkPresentatio
 import { FileInfoSheet } from './FileInfoSheet';
 import { FileEditSheet } from './FileEditSheet';
 import { RichFileContentView } from './RichFileContentView';
+import { PersonaEmptyState } from './PersonaEmptyState';
 import { defaultZipFileName, fileOperationProgressRatio } from '../core/RemoteFileEdit';
 
 const TRANSFER_LIMIT: number = 32 * 1024 * 1024;
@@ -1229,7 +1230,20 @@ export struct SessionTools {
               }.width('100%').constraintSize({minHeight:54}).padding({top:15,bottom:15}).backgroundColor(this.phoneSheetHeight !== SheetSize.LARGE ? Colors.listBackground : Colors.canvas)
             }.onClick(() => this.findHit(hit)).id('session.find.'+hit.relative)
           },(hit:FileFindHit) => hit.relative)
-          if (!this.workspace.findBusy && !this.findRows.length) ListItem() { Text(tr('no_results')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).padding(14) }
+          if (!this.workspace.findBusy && !this.findRows.length) ListItem() {
+            PersonaEmptyState({
+              symbol: Symbols.search,
+              title: tr('craft_empty_search_title'),
+              message: tr('craft_empty_search_hint'),
+              actionLabel: tr('craft_empty_clear_search'),
+              compact: true,
+              identity: 'session.find.empty',
+              onAction: () => {
+                this.fileQuery = '';
+                this.fileSearchField.stopEditing();
+              }
+            })
+          }
           if (this.workspace.findTruncated) ListItem() { Text(tr('session_tools_first_entries')).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).padding(10) }
         } else {
         ForEach(this.shownFileRows, (binding: BoundRow<WorkspaceEntry>) => {
@@ -1240,7 +1254,17 @@ export struct SessionTools {
           })
             .bindContextMenu(this.fileEntryMenu(binding), ResponseType.LongPress).id('session.files.' + binding.value.path)
         }, (binding: BoundRow<WorkspaceEntry>) => binding.key)
-        if (!this.shownFileRows.length && !this.workspace.fileBusy && !this.workspace.fileError) ListItem() { Text(tr('empty')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).padding(14) }
+        if (!this.shownFileRows.length && !this.workspace.fileBusy && !this.workspace.fileError) ListItem() {
+          PersonaEmptyState({
+            symbol: Symbols.folder,
+            title: tr('craft_empty_files_title'),
+            message: tr('craft_empty_files_hint'),
+            actionLabel: tr('refresh'),
+            compact: true,
+            identity: 'session.files.empty',
+            onAction: () => { this.workspace.loadFiles(); }
+          })
+        }
         if (this.workspace.hasMoreEntries) ListItem() { Text(tr('session_tools_first_entries')).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).padding(Tokens.inset) }
         }
       }.divider({strokeWidth:Tokens.divider,startMargin:35,color:Colors.divider}).width('100%').layoutWeight(1).padding({left:this.paneHorizontalPadding(),right:this.paneHorizontalPadding()})
@@ -1917,7 +1941,17 @@ export struct SessionTools {
         }.bindContextMenu(this.gitStashMenu(binding),ResponseType.LongPress).id('session.git.stash.'+Wire.text(binding.value,'oid'))
       },(binding:BoundRow<Record<string,Object>>) => binding.key)
       if (!this.workspace.gitStashes.length && !this.workspace.gitStashBusy && !this.workspace.gitStashError)
-        ListItem() { Text(tr('empty')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).padding(16) }
+        ListItem() {
+          PersonaEmptyState({
+            symbol: $r('sys.symbol.archivebox'),
+            title: tr('craft_empty_stashes_title'),
+            message: tr('craft_empty_stashes_hint'),
+            actionLabel: tr('refresh'),
+            compact: true,
+            identity: 'session.git.stashes.empty',
+            onAction: () => { this.workspace.loadGitStashes(); }
+          })
+        }
       ListItem() {
         Button(tr('session_tools_stash_save')).fontSize(Tokens.typeSize('buttonPrimary', this.isCompact)).minFontScale(Tokens.typeMinScale('buttonPrimary')).maxFontScale(Tokens.typeMaxScale('buttonPrimary')).constraintSize({minHeight:Tokens.controlBar}).enabled(this.workspace.canWriteGit() && this.workspace.gitFiles.length>0)
           .onClick(() => this.openGitSheet('stash_push')).id('session.git.new_stash')

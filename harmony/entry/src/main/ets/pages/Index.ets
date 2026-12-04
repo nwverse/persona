@@ -1,4 +1,5 @@
 import { PhoneBackgroundActivity } from '../components/PhoneBackgroundActivity';
+import { smoothstepLinearColors } from '../components/EdgeFade';
 import { PhoneChatForward } from '../models/PhoneChatForward';
 import { PhoneChatForwardPicker, PhoneForwardNewTray } from '../components/PhoneChatForward';
 import { PhoneMessageLiftHost, PhoneMessageLiftHostLayer } from '../components/PhoneMessageLift';
@@ -1157,9 +1158,7 @@ struct Index {
       .height(28)
       .linearGradient({
         direction: GradientDirection.Bottom,
-        colors: this.topScrimUsesCanvas(surface)
-          ? [[Colors.canvas, 0], [Colors.canvasFogStart, 1]]
-          : [[Colors.grouped, 0], [Colors.groupedTransparent, 1]]
+        colors: smoothstepLinearColors(this.topScrimUsesCanvas(surface) ? Colors.canvas : Colors.grouped, true, 0, 8, this.environment.dark)
       })
       .hitTestBehavior(HitTestMode.None)
       .accessibilityLevel('no')
@@ -2602,6 +2601,15 @@ struct Index {
       this.openSpace('persona');
       return;
     }
+    if (dest === 'new_chat') {
+      this.openSpace('persona');
+      this.newConversation();
+      return;
+    }
+    if (dest === 'machines') {
+      this.openSpace('devices');
+      return;
+    }
     if (dest === 'agents') {
       this.openSpace('agents');
       return;
@@ -2614,6 +2622,13 @@ struct Index {
         this.model.openNotification(Wire.payload(['profile', 'manager', 'machine', 'session'], [profile, manager, machine, session])).catch(() => {});
       }
       return;
+    }
+    if (dest === 'todos' && this.model.todosPageVisible()) {
+      const todoId = Wire.text(parsed, 'todoId');
+      if (todoId) {
+        const todo = this.model.todos.find((r: ResourceRow) => r.id === todoId);
+        if (todo) { this.openLinkedResource(todo); return; }
+      }
     }
     if (dest === 'todos') { this.openSpace(this.model.todosPageVisible() ? 'todo' : 'persona'); return; }
     if (dest === 'knowledge') { this.openSpace(this.model.knowledgePageVisible() ? 'knowledge' : 'persona'); return; }
@@ -3324,6 +3339,7 @@ struct Index {
       if (this.phoneTop !== 'resources' || this.phoneParam !== 'health') this.openResources('health');
     }
     else if (kind === 'hub') this.openSheet('hub');
+    else if (kind === 'notification_settings') { this.openSettings('notifications'); }
     else if (kind === 'notifications') { this.notificationsSheetShown = true; }
     else if (kind === 'token_usage') { this.tokenUsageOpen = true; }
     else if (kind === 'collapse') this.collapsed = true;
@@ -4361,11 +4377,13 @@ struct Index {
       } else SettingsDirectory({elevated:true,model:this.model,ownerName:this.model.profile.name || tr('persona'),avatar:this.look.avatarUri,
         initialQuery:this.phoneSettingsQuery,onQueryChange:(value:string) => this.phoneSettingsQuery = value,
         showDismissSearch:true,onDismissSearch:() => { this.phoneSettingsQuery = ''; this.phoneSettingsShown = false; },
+        onStartFirstChat:() => { this.phoneSettingsShown = false; this.openSpace('persona'); },
         label:(key:string):string => this.settingsLabel(key),onOpen:(key:string) => this.openFromPhoneSettings(key)}).layoutWeight(1)
     }.width('100%').height('100%').backgroundColor(Colors.sheetBackground).id('settings.sheet')
   }
   @Builder settingsList() {
     SettingsDirectory({model:this.model,ownerName: this.model.profile.name || tr('persona'), avatar: this.look.avatarUri,
+      onStartFirstChat: () => { this.openSpace('persona'); },
       label: (key: string): string => this.settingsLabel(key), onOpen: (key: string) => this.openSettings(key)})
   }
   private async worktreeChanged(tree: ProjectWorktree, change: WorktreeChange, origin: string, atOrigin: () => boolean): Promise<void> {

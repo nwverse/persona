@@ -61,6 +61,7 @@ import { InPlaceEditBubble } from './InPlaceEditBubble';
 import { BranchHistorySheet, BranchSwitcherPill, HistoryBranchBanner, HistoryReadOnlyComposer, RewoundTailRow } from './BranchHistoryViews';
 import { TranscriptImage } from './TranscriptImage';
 import { BeautifulSendStatus } from './BeautifulSendStatus';
+import { BeautifulElapsedTimer, BeautifulSendStatusAccessory, PixelLoader } from './BeautifulUI';
 import { ConversationPhotoViewer } from './ConversationPhotoViewer';
 import { ImageAnnotationEditor } from './ImageAnnotationEditor';
 import { buildDemoAnnotationSamplePng } from '../core/ImageAnnotation';
@@ -96,7 +97,7 @@ import { EngineSwitchDivider, ModelChangeDivider } from './ModelChangeDivider';
 import { AskOnSideSheetContent, SideSessionPage, SideSessionsSheet } from './SideSessionsViews';
 import { AssistantModelSheet } from './AssistantModelSheet';
 import { Tokens } from '../design/Tokens';
-import { PhoneStyle } from '../design/PhoneStyle';
+import { CraftDualShadowUnderlay, CraftSpecularTopRim, PhoneStyle } from '../design/PhoneStyle';
 import { tr, trError } from '../design/Strings';
 import { Colors } from '../design/Colors';
 import { Symbols } from '../design/Symbols';
@@ -3929,6 +3930,7 @@ export struct Conversation {
   }
   @Builder workBody(entry: RepeatItem<ConversationLine>) {
     ConversationWork({ work: entry.item.message!.work!, ownerTarget: entry.item.message!.ownerTarget,
+          beautifulStyle: this.model.style === 'beautiful',
           batch:entry.item.workBatch, batched:entry.item.message!.work!.inspectionSteps.length > inlineWorkLimit, continuation:entry.item.continuation, joinsNext:entry.item.joinsNext, liveSummary:entry.item.message!.liveSummary, providerRetry:entry.item.message!.providerRetry, expanded: entry.item.continuation || (entry.item.soleProcessGroup ? !this.closedSoloGroups.includes(entry.item.message!.id) : this.expanded.includes(entry.item.message!.id)),
           hold: (change: () => void): void => this.holdWorkReading(change),
           images: (step: ToolInspectionStep): void => this.workImages(entry.item.message!, step),
@@ -4011,6 +4013,8 @@ export struct Conversation {
           if (this.model.selected.kind === 'conversation') ListItem() {
             if (this.showWelcome()) {
               AssistantWelcome({ model: this.model, canAsk: this.welcomeCanAsk(), onPlace: (name: string) => this.onPlace(name),
+                onOpenResource: (row: ResourceRow) => this.onOpenResource(row),
+                onFocusComposer: () => this.requestFocusSafely('chat.input'),
                 onAsk: (prompt: string) => {
                   if (this.sendCurrent() && this.welcomeCanAsk()) { this.model.updateDraft(prompt); this.sendDraft(); }
                 } })
@@ -4215,8 +4219,20 @@ export struct Conversation {
         })
       }
       if (this.active && !this.viewingHistory && this.model.sendFeedbackPhase()) ListItem() {
-        if (this.model.style === 'beautiful') BeautifulSendStatus({phase:this.model.sendFeedbackPhase(),workHeader:this.model.sendFeedbackWorkHeader()})
-        else ChatSendStatus({phase:this.model.sendFeedbackPhase(),reduced:this.environment.reduceMotion})
+        Row({ space: 0 }) {
+          Column() {
+            if (this.model.style === 'beautiful') BeautifulSendStatus({phase:this.model.sendFeedbackPhase(),workHeader:this.model.sendFeedbackWorkHeader()})
+            else ChatSendStatus({phase:this.model.sendFeedbackPhase(),reduced:this.environment.reduceMotion})
+          }.layoutWeight(1)
+          if (this.model.style === 'beautiful') {
+            BeautifulSendStatusAccessory({
+              workHeader: this.model.sendFeedbackWorkHeader(),
+              showLoader: this.model.sendFeedbackPhase() !== 'queued',
+              startedAt: this.model.sendFeedbackStartedAt(),
+              active: this.active
+            })
+          }
+        }.width('100%').alignItems(VerticalAlign.Center)
       }
           if (!this.viewingHistory && this.model.delegatedForSelected().length > 0) {
             ForEach(this.model.delegatedForSelected(), (answer: DelegatedAnswer) => {
@@ -4420,9 +4436,20 @@ export struct Conversation {
     Column({ space: Tokens.gap }) {
       if (entry.item.message!.role === 'work' && entry.item.message!.running && !entry.item.message!.work) {
         Row({ space: 6 }) {
-          WorkingArcSpinner({ diameter: 14, tint: Colors.working, surface: Color.Transparent, showCoreDot: false })
-          RunningTurnLabel({ start: entry.item.message!.at, active: this.active })
-        }.id('chat.work.' + entry.item.message!.id)
+          if (this.model.style === 'beautiful') {
+            PixelLoader({ pattern: 'drive', tint: Colors.ink, active: this.active, identity: 'chat.bui.work.pixel.' + entry.item.message!.id })
+            Text(tr('working'))
+              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .maxLines(1)
+            BeautifulElapsedTimer({ startedAt: entry.item.message!.at, active: this.active, identity: 'chat.bui.work.timer.' + entry.item.message!.id })
+          } else {
+            WorkingArcSpinner({ diameter: 14, tint: Colors.working, surface: Color.Transparent, showCoreDot: false })
+            RunningTurnLabel({ start: entry.item.message!.at, active: this.active })
+          }
+        }.alignItems(VerticalAlign.Center).id('chat.work.' + entry.item.message!.id)
       } else if (entry.item.message!.work) {
         this.workBody(entry)
         Repeat<WorkflowRun>(this.workflowsForWork(entry.item.message!.work!))
@@ -5982,6 +6009,16 @@ export struct Conversation {
     };
   }
 
+  @Builder composerDualShadowUnderlay() {
+    CraftDualShadowUnderlay({
+      radius: 25,
+      fillColor: this.dropHighlighted ? Colors.selection : this.composerSurface(),
+      tier: 'floating'
+    })
+  }
+  @Builder composerSpecularTopRim() {
+    CraftSpecularTopRim({ radius: 25 })
+  }
   @Builder composer() {
     // The shell measures the decorated editor. Its extra paint area never changes editing layout or hit targets.
     if (this.voiceActiveHere()) {
@@ -6361,7 +6398,9 @@ export struct Conversation {
         }
       }.width('100%').onAreaChange((_old: Area, area: Area) => { const width = Number(area.width); if (Number.isFinite(width) && width > 0) this.composerWidth = width; })
     }.padding(this.composerPadding()).backgroundColor(this.dropHighlighted ? Colors.selection : this.composerSurface())
-      .backgroundBlurStyle(Colors.styleID === 'glass' && !this.legacyInterface && this.model.style !== 'beautiful' ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+      .backgroundBlurStyle(PhoneStyle.usesBlurMaterial(this.model.style === 'beautiful' ? 'beautiful' : Colors.styleID) && !this.legacyInterface ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+      .background(this.composerDualShadowUnderlay)
+      .overlay(this.composerSpecularTopRim(), { align: Alignment.Top })
       .border({width:this.dropHighlighted ? 1.5 : this.restingComposer() ? String(this.restingStrokePx()) + 'px' : this.composerStroke,
         color:this.dropHighlighted ? Colors.link : this.composerRim(),radius:25}).borderRadius(25).width('100%').id('chat.composer')
       .allowDrop([
@@ -6374,9 +6413,7 @@ export struct Conversation {
       .onDragLeave(() => { this.dropHighlighted = false; })
       .onDrop((event: DragEvent) => { this.handleComposerDrop(event); })
       .animation(Motion.layout(this.environment.reduceMotion))
-      .shadow(this.model.style==='beautiful'
-        ? {radius:8,color:Colors.floatingShadow,offsetY:5}
-        : PhoneStyle.floatingElevation(this.environment.dark))
+      .shadow(PhoneStyle.floatingElevation(this.environment.dark))
   }
 
   @Builder taskDock(horizontalInset: number = 0) {
