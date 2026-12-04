@@ -26,12 +26,6 @@ type CustodyRow struct {
 	UpdatedAt                    time.Time
 }
 
-// CustodyLevel is one rung of a resolved custody chain, as the custody adapter hands it to application code: Kind is
-// agent, session, lead or main; Machine is set only for an agent.
-type CustodyLevel struct {
-	Kind, Machine, Session string
-}
-
 const custodyColumns = `child_machine, child_session, parent_kind, parent_machine, parent_session, origin, a2a_task_id, todo_id, updated_at`
 
 func scanCustody(row pgx.Row) (*CustodyRow, error) {

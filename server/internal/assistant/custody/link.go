@@ -7,8 +7,8 @@ import (
 	"github.com/nwverse/persona/server/internal/domainkit/outcome"
 )
 
-// Link is one custody record: the agent session child, and the party that started it and answers for it. The zero
-// Link is no link; NewLink never makes one, and NewLedger raises a defect on it.
+// Link is one custody record: the agent session child, and the party that started it and answers for it.
+// The zero Link is no link; NewLink never makes one, and NewLedger raises a defect on it.
 type Link struct {
 	child  agentref.Ref
 	parent Party

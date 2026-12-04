@@ -5,21 +5,24 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/domainkit/domaintest"
 	"github.com/nwverse/persona/server/internal/domainkit/outcome"
 )
 
-func conversationRow(child, parent string) db.CustodyRow {
-	return db.CustodyRow{ChildMachine: "box", ChildSession: child, ParentKind: db.CustodyParentConversation, ParentSession: parent}
+func conversation(session string) custodyadapt.Record {
+	return custodyadapt.Record{Kind: "conversation", Session: session}
 }
 
-func agentRow(child, parent string) db.CustodyRow {
-	return db.CustodyRow{ChildMachine: "box", ChildSession: child, ParentKind: db.CustodyParentAgent, ParentMachine: "box", ParentSession: parent}
+func agent(session string) custodyadapt.Record {
+	return custodyadapt.Record{Kind: "agent", Machine: "box", Session: session}
 }
 
-func rooms() []custodyadapt.Record {
-	return []custodyadapt.Record{
+func fact(child string, parent custodyadapt.Record) custodyadapt.Custody {
+	return custodyadapt.Custody{ChildMachine: "box", ChildSession: child, Parent: parent}
+}
+
+func places() []custodyadapt.Place {
+	return []custodyadapt.Place{
 		{Conversation: "research", Space: "trip"},
 		{Conversation: "writing", Space: "trip"},
 		{Conversation: "lead", Space: "trip", Lead: true},
@@ -27,15 +30,15 @@ func rooms() []custodyadapt.Record {
 	}
 }
 
-func TestResolveReadsRowsAndRoomsIntoTheFourLevels(t *testing.T) {
-	rows := []db.CustodyRow{
-		agentRow("helper", "researcher"),
-		conversationRow("researcher", "research"),
-		conversationRow("researcher", "writing"),                                                // an older source: the first row wins
-		{ChildMachine: "box", ChildSession: "broken", ParentKind: db.CustodyParentConversation}, // no parent: left out
+func TestResolveReadsFactsAndPlacesIntoTheFourLevels(t *testing.T) {
+	facts := []custodyadapt.Custody{
+		fact("helper", agent("researcher")),
+		fact("researcher", conversation("research")),
+		fact("researcher", conversation("writing")), // an older source: the first fact wins
+		fact("broken", conversation("")),            // no parent: left out
 	}
-	chain := domaintest.Ok(t, custodyadapt.Resolve("main", "box", "helper", rows, rooms()))
-	want := []db.CustodyLevel{
+	chain := domaintest.Ok(t, custodyadapt.Resolve("main", "box", "helper", facts, places()))
+	want := []custodyadapt.Record{
 		{Kind: "agent", Machine: "box", Session: "researcher"},
 		{Kind: "session", Session: "research"},
 		{Kind: "lead", Session: "lead"},
@@ -48,20 +51,19 @@ func TestResolveReadsRowsAndRoomsIntoTheFourLevels(t *testing.T) {
 		t.Errorf("log %q, want %q", got, want)
 	}
 
-	covers := func(kind, machine, session string) bool {
+	covers := func(r custodyadapt.Record) bool {
 		t.Helper()
-		return chain.Covers(domaintest.Ok(t, custodyadapt.Party(kind, machine, session)))
+		return chain.Covers(domaintest.Ok(t, custodyadapt.Party(r)))
 	}
-	if !covers(db.CustodyParentConversation, "", "lead") || !covers(db.CustodyParentConversation, "", "research") ||
-		!covers(db.CustodyParentConversation, "", "main") || !covers(db.CustodyParentAgent, "box", "researcher") {
+	if !covers(conversation("lead")) || !covers(conversation("research")) || !covers(conversation("main")) || !covers(agent("researcher")) {
 		t.Error("the dispatcher, its parent agent, the space lead or main does not cover the helper")
 	}
-	if covers(db.CustodyParentConversation, "", "writing") {
+	if covers(conversation("writing")) {
 		t.Error("another member conversation of the space covers an agent it did not start")
 	}
 }
 
-func TestResolveFailsForAnAgentNoRowNames(t *testing.T) {
+func TestResolveFailsForAnAgentNoFactNames(t *testing.T) {
 	if got, want := domaintest.Fails(t, custodyadapt.Resolve("main", "box", "stranger", nil, nil)), "missing custody.agent.unowned"; got != want {
 		t.Errorf("got %q, want %q", got, want)
 	}
@@ -70,13 +72,13 @@ func TestResolveFailsForAnAgentNoRowNames(t *testing.T) {
 	}
 }
 
-func TestLinkAndPartyRefuseIncompleteRows(t *testing.T) {
-	domaintest.Ok(t, custodyadapt.Link(conversationRow("a", "main")))
-	if _, f := outcome.Unpack(custodyadapt.Link(agentRow("a", "a"))); f == nil {
+func TestLinkAndPartyRefuseIncompleteFacts(t *testing.T) {
+	domaintest.Ok(t, custodyadapt.Link(fact("a", conversation("main"))))
+	if _, f := outcome.Unpack(custodyadapt.Link(fact("a", agent("a")))); f == nil {
 		t.Error("an agent started by itself was read as a link")
 	}
 	// An unknown kind is an agent only with a machine: it never names a conversation.
-	if _, f := outcome.Unpack(custodyadapt.Party("owner", "", "main")); f == nil {
+	if _, f := outcome.Unpack(custodyadapt.Party(custodyadapt.Record{Kind: "owner", Session: "main"})); f == nil {
 		t.Error("an unknown kind without a machine was read as a party")
 	}
 }

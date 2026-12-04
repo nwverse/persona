@@ -8,7 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/domainkit/outcome"
+	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome" // the package's tests declare an outcome
 )
 
 // Custody: who answers for a dispatched agent (the unified dispatch and supervision design, section 3.3; package
@@ -188,13 +188,18 @@ func (s *Service) custodyChain(ctx context.Context, machine, session string) (cu
 		}
 		m, sid = first.ParentMachine, first.ParentSession
 	}
-	chain, f := outcome.Unpack(custodyadapt.Resolve(main, machine, session, rows, s.custodyRooms(ctx, conversations)))
+	facts := make([]custodyadapt.Custody, 0, len(rows))
+	for _, r := range rows {
+		facts = append(facts, custodyadapt.Custody{ChildMachine: r.ChildMachine, ChildSession: r.ChildSession,
+			Parent: custodyadapt.Record{Kind: r.ParentKind, Machine: r.ParentMachine, Session: r.ParentSession}})
+	}
+	chain, f := kitoutcome.Unpack(custodyadapt.Resolve(main, machine, session, facts, s.custodyPlaces(ctx, conversations)))
 	return chain, f == nil
 }
 
-// custodyRooms are the spaces of conversations and of every leader: a leader in a space is that space's lead, which
+// custodyPlaces are the spaces of conversations and of every leader: a leader in a space is that space's lead, which
 // answers for every conversation's agents there.
-func (s *Service) custodyRooms(ctx context.Context, conversations map[string]bool) []custodyadapt.Record {
+func (s *Service) custodyPlaces(ctx context.Context, conversations map[string]bool) []custodyadapt.Place {
 	cfg := s.settings(ctx)
 	ids := make([]string, 0, len(conversations)+len(cfg.Leaders))
 	for c := range conversations {
@@ -212,14 +217,14 @@ func (s *Service) custodyRooms(ctx context.Context, conversations map[string]boo
 		return nil
 	}
 	told := s.conversationSpaces(ctx, ids)
-	var rooms []custodyadapt.Record
+	var places []custodyadapt.Place
 	for _, id := range ids {
 		if t := told[id]; t.known && t.space != "" {
-			rooms = append(rooms, custodyadapt.Record{Conversation: id, Space: t.space, Lead: s.isLeader(ctx, id)})
+			places = append(places, custodyadapt.Place{Conversation: id, Space: t.space, Lead: s.isLeader(ctx, id)})
 		}
 	}
 	// A lead listed first wins its space (custody.NewLedger keeps the first lead room).
-	slices.SortStableFunc(rooms, func(a, b custodyadapt.Record) int {
+	slices.SortStableFunc(places, func(a, b custodyadapt.Place) int {
 		switch {
 		case a.Lead == b.Lead:
 			return 0
@@ -228,11 +233,11 @@ func (s *Service) custodyRooms(ctx context.Context, conversations map[string]boo
 		}
 		return 1
 	})
-	return rooms
+	return places
 }
 
 // custodyLevels is the chain of the agent machine/session as rows, nearest first; nil when no record names it.
-func (s *Service) custodyLevels(ctx context.Context, machine, session string) []db.CustodyLevel {
+func (s *Service) custodyLevels(ctx context.Context, machine, session string) []custodyadapt.Record {
 	chain, ok := s.custodyChain(ctx, machine, session)
 	if !ok {
 		return nil
@@ -258,6 +263,6 @@ func (s *Service) custodyCovers(ctx context.Context, callerMachine, callerSessio
 	if callerMachine == "" {
 		kind = db.CustodyParentConversation
 	}
-	party, f := outcome.Unpack(custodyadapt.Party(kind, callerMachine, callerSession))
+	party, f := kitoutcome.Unpack(custodyadapt.Party(custodyadapt.Record{Kind: kind, Machine: callerMachine, Session: callerSession}))
 	return f == nil && chain.Covers(party)
 }

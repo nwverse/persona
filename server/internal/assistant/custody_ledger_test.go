@@ -5,6 +5,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -44,7 +45,7 @@ func custodyWorld(t *testing.T) *Service {
 	return s
 }
 
-func custodyNames(levels []db.CustodyLevel) []string {
+func custodyNames(levels []custodyadapt.Record) []string {
 	out := make([]string, 0, len(levels))
 	for _, l := range levels {
 		name := l.Kind + ":" + l.Session
