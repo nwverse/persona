@@ -1401,3 +1401,7 @@ Pre-upgrade active parks lack a comparable snapshot and retain their old budget 
   authorizations and delegation can answer it, keep owner-only scope in the binding the reviewer cannot change, and put
   the direction, task, computer, exact command and wait on the card's first screen. `userApproval` scans the card's
   text, so a task's own words ("waiting for a reply") must not decide a command's scope.
+
+- A promise check must use successful tool-use/result pairs from the completed turn, not names mentioned in prose.
+  A failed call records no work. Only `agent_send` carrying a task counts as dispatch; an ordinary reply does not.
+  Keep the check advisory and preserve existing approval requirements, especially for scheduled work.
