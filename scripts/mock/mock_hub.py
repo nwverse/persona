@@ -9095,6 +9095,10 @@ if MOCK_TASKS:
             # a model Persona picked: "Edit"'s model field says an empty one keeps it (#2975)
             dict(_ptask("处理 PR #42 的 review 意见", False, "PR #42 在 weather 仓库；review 类的活你常用 Codex。"), model="gpt-5.5")]),
     })
+    # MOCK_TASK_BATCH=1: one reply started three tasks, so their hand-offs are a group (HandoffGroup.tsx, three or more):
+    # plan_mock_1 also starts the release notes.
+    if os.environ.get("MOCK_TASK_BATCH") == "1":
+        TASK_PLANS["plan_mock_1"]["tasks"].append(_ptask("整理发布说明", True, "只读：只看这周合并的 PR。", "todo_task_release"))
 
     def _feed(fid, minutes, kind, ref, body=None):
         return {"id": fid, "conversation": ASK1, "at": ago(minutes=minutes), "kind": kind, "ref": ref, "body": body or {}}
