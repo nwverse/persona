@@ -26,7 +26,7 @@ internal/ai app-exported-record 6
 internal/ai app-named-primitive 1
 internal/apns app-exported-record 4
 internal/approval app-exported-record 2
-internal/assistant app-exported-record 164
+internal/assistant app-exported-record 163
 internal/assistant app-exported-record ConcernDirection #15068
 internal/assistant app-exported-record ConcernView #15068
 internal/assistant app-exported-record ConcernWord #15068
@@ -75,6 +75,7 @@ internal/assistant/kblark app-exported-record Doc #13449
 internal/assistant/kblark app-exported-record Minute #13449
 internal/assistant/kblark app-exported-record Result #13449
 internal/assistant/kernel app-exported-record 1
+internal/assistant/knowledge app-exported-record 1
 internal/assistant/repository app-exported-record 10
 internal/assistant/repositorystore app-exported-record 2
 internal/assistant/saved app-exported-record 8
@@ -195,8 +196,8 @@ internal/mdns app-exported-record 3
 internal/modelhttp app-exported-record 1
 internal/modules/briefing app-exported-record 1
 internal/modules/imessage app-exported-record 12
-internal/modules/knowledge-ui/kbhistory app-exported-record 9
-internal/modules/knowledge-ui/kbhistory app-named-primitive 1
+internal/modules/knowledge-history/kbhistory app-exported-record 9
+internal/modules/knowledge-history/kbhistory app-named-primitive 1
 internal/modules/lark app-exported-record 1
 internal/modules/lark app-named-primitive 1
 internal/modules/lark/connector/larkcli app-exported-record 2
@@ -252,7 +253,6 @@ internal/quota app-exported-record 7
 internal/relay app-exported-record 1
 internal/remoteimage app-exported-record 4
 internal/resourcequeue app-exported-record 11
-internal/rexcli app-exported-record 10
 internal/runtimepkg app-exported-record 2
 internal/screen app-exported-record 8
 internal/scriptcli app-exported-record 1
@@ -286,8 +286,6 @@ internal/subscriptionsui app-exported-record 14
 internal/taskworkspace app-exported-record 6
 internal/teamdocs app-exported-record 2
 internal/terminalmaintenance app-exported-record 7
-internal/terncli app-exported-record 11
-internal/terncli app-named-primitive 1
 internal/textfmt app-exported-record 1
 internal/tmux app-exported-record 2
 internal/tokenuse core-accessor 11

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -109,7 +110,7 @@ func (s *Service) putSpaceRecordingRoute(w http.ResponseWriter, r *http.Request,
 	}
 	id, _ := kb.RecordingID(r.PathValue("id"))
 	out := map[string]any{"id": id, "revision": u.Revision, "status": status, "attendance": recordingwire.AttendanceOff, "space": slug}
-	if strings.EqualFold(strings.TrimSpace(u.Kind), kb.RecordingMeeting) {
+	if strings.EqualFold(strings.TrimSpace(string(u.Kind)), string(kb.RecordingMeeting)) {
 		out["transcription"] = kb.TranscriptionDevice
 	}
 	apierr.WriteJSON(w, out)
@@ -146,19 +147,19 @@ func spaceRecordingName(id string, started time.Time, loc *time.Location) string
 // revision is there) or RecordingExpired (it started before recording_text_days); kb.ErrRecordingDeleted after a delete.
 // A recording saved into a track stays in it: a later upload goes there whatever it names. The answer's slug is the
 // track it is in.
-func (s *Service) putSpaceRecording(ctx context.Context, rawID string, u recordingwire.RecordingUpload, now time.Time, clean recordingwire.UploadCleaner) (status, slug string, err error) {
+func (s *Service) putSpaceRecording(ctx context.Context, rawID string, u recordingwire.RecordingUpload, now time.Time, clean recordingwire.UploadCleaner) (status recordingwire.RecordingPutStatus, slug string, err error) {
 	id, ok := kb.RecordingID(rawID)
 	if !ok {
 		return "", "", fmt.Errorf("%w: id must be a UUID", kb.ErrBadRecording)
 	}
-	if strings.EqualFold(strings.TrimSpace(u.Kind), kb.RecordingDay) {
+	if strings.EqualFold(strings.TrimSpace(string(u.Kind)), string(kb.RecordingDay)) {
 		return "", "", errSpaceRecordingDay // an all-day recording has its own recap in the knowledge base
 	}
 	if err := clean(&u); err != nil {
 		return "", "", err
 	}
 	// One the knowledge base holds stays there (a later upload naming a track would make a second copy of it).
-	if e, err := s.kbGet(ctx); err == nil && e.HoldsRecording(id) {
+	if e, err := s.knowledge.Get(ctx); err == nil && e.HoldsRecording(id) {
 		return "", "", errSpaceRecordingInKB
 	}
 	st, ok := s.spaceRecordingStore()
@@ -260,7 +261,7 @@ func (s *Service) spaceRecordingStates(ctx context.Context) (kept []recordingwir
 			deleted = append(deleted, r.ID)
 			continue
 		}
-		kept = append(kept, recordingwire.RecordingState{ID: r.ID, Revision: r.Revision, Complete: r.Complete, StartedAt: r.StartedAt, Space: r.Slug})
+		kept = append(kept, recordingwire.RecordingState{ID: recordingwire.ID(r.ID), Revision: r.Revision, Complete: r.Complete, StartedAt: r.StartedAt, Space: r.Slug})
 	}
 	return kept, deleted
 }
@@ -314,8 +315,9 @@ func (s *Service) spaceRecordingsSweep(ctx context.Context) {
 	}
 }
 
-// codeRecordingDeleted: the recording was deleted here; the phone drops it instead of uploading it again.
-const codeRecordingDeleted = "recording_deleted"
+// codeRecordingDeleted: the recording was deleted here; the phone drops it instead of uploading it again (the
+// knowledge base's recording routes answer it too).
+const codeRecordingDeleted = knowledge.CodeRecordingDeleted
 
 // writeSpaceRecordingError answers an error of putSpaceRecording or deleteSpaceRecording.
 func writeSpaceRecordingError(w http.ResponseWriter, err error) {
@@ -360,7 +362,7 @@ func renderSpaceRecording(id string, u recordingwire.RecordingUpload, categories
 	if u.Title != "" {
 		b.WriteString("title: " + quote(u.Title) + "\n")
 	}
-	b.WriteString("kind: " + u.Kind + "\n")
+	b.WriteString("kind: " + string(u.Kind) + "\n")
 	b.WriteString("started_at: " + started.Format(time.RFC3339) + "\n")
 	if u.EndedAt != nil {
 		b.WriteString("ended_at: " + u.EndedAt.In(loc).Format(time.RFC3339) + "\n")

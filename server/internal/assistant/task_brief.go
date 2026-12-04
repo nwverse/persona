@@ -161,6 +161,8 @@ type BriefEvent struct {
 	By               string                `json:"by,omitempty"` // the conversation that changed it
 	Change           string                `json:"change,omitempty"`
 	Why              string                `json:"why,omitempty"`
+	TitleFrom        string                `json:"title_from,omitempty"`
+	TitleTo          string                `json:"title_to,omitempty"`
 	DoneWhen         []string              `json:"done_when,omitempty"`
 	ExpectMinutes    int                   `json:"expect_minutes,omitempty"`
 	EstimateSource   string                `json:"estimate_source,omitempty"`
@@ -871,6 +873,7 @@ func (s *Service) lineageStep(id string) (LineageStep, bool) {
 func (s *Service) withBrief(t Todo) Todo {
 	if v, ok := s.briefOfTodo(t.ID); ok {
 		t.Brief = &v
+		t = withoutRequestEcho(t, v)
 		t.Lineage = s.taskLineage(t.ID)
 	}
 	return t
@@ -880,6 +883,7 @@ func (s *Service) withBrief(t Todo) Todo {
 func (s *Service) withBriefFrom(t Todo, links briefLinks) Todo {
 	if v, ok := s.briefOfTodo(t.ID); ok {
 		t.Brief = &v
+		t = withoutRequestEcho(t, v)
 		t.Lineage = s.lineageOf(t.ID, links.on[links.of[t.ID]])
 	}
 	return t
@@ -1057,6 +1061,7 @@ func (s *Service) linkTaskBrief(ctx context.Context, id, todoID, continues, reas
 	b.mu.Lock()
 	if _, linked := b.links[todoID]; !linked {
 		b.links[todoID] = l
+		s.trevision.changed()
 	}
 	b.mu.Unlock()
 	return nil
@@ -1097,7 +1102,10 @@ func (s *Service) unlinkTaskBrief(ctx context.Context, todoID, eventID string) e
 		}
 	}
 	b.mu.Lock()
-	delete(b.links, todoID)
+	if _, linked := b.links[todoID]; linked {
+		delete(b.links, todoID)
+		s.trevision.changed()
+	}
 	b.mu.Unlock()
 	return nil
 }
@@ -1146,6 +1154,7 @@ func (s *Service) changeBriefLocked(ctx context.Context, id string, change func(
 	if err != nil {
 		tb.st = before
 		tb.revision++
+		s.trevision.changed()
 	}
 	if tb.pending == 0 && b.cond != nil {
 		b.cond.Broadcast()

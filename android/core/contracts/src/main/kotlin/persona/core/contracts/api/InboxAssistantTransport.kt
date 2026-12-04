@@ -1,5 +1,6 @@
 package persona.core.contracts.api
 
+import persona.core.contracts.MessagingOutboundRequest
 import persona.core.contracts.SessionKey
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.json.JsonObject
@@ -21,6 +22,18 @@ interface InboxAssistantTransport {
     val scope: String
     val replyImages: ReplyImageSource? get() = null
     suspend fun inbox(): JsonObject
+    /**
+     * The list asked with `since` (docs/protocol/protocol.md "Inbox delta"): with a `cursor` the answer names, either the
+     * whole list or, with `delta`, only the items added or changed since the list [since] names and the ones `removed`.
+     * "0" names no list. A transport or hub without deltas answers the whole list with no cursor.
+     */
+    suspend fun inbox(since: String): JsonObject = inbox()
+    /**
+     * The managers the merged list asks (`GET /api/v1/managers`), in its order: the default, then those online by id;
+     * null when unknown. A `managers` push that leaves them as they were (a "Needs you" count moved) leaves the cursor
+     * naming the held list valid (#21189).
+     */
+    suspend fun inboxManagers(): List<String>? = null
     /** One item by its hub id, including a done item the list no longer carries; 404 means it does not exist. */
     suspend fun item(itemId: String): JsonObject = throw UnsupportedOperationException("Inbox item lookup unavailable")
     suspend fun larkConversations(cursor: String? = null): JsonObject = throw UnsupportedOperationException("Conversation metadata unavailable")
@@ -59,6 +72,32 @@ interface InboxAssistantTransport {
         require(mentions.isEmpty()) { "Lark mentions unavailable" }
         return reply(itemId, feedId, text, clientId)
     }
+    /** Reply with an optional explicit outbound sender (`selected_sender` on `POST /api/v1/inbox/{id}/reply`). */
+    suspend fun reply(
+        itemId: String?,
+        feedId: String?,
+        text: String,
+        clientId: String,
+        mentions: List<LarkMention>,
+        selectedSender: String?,
+    ): JsonObject = reply(itemId, feedId, text, clientId, mentions)
+    /** Selectable outbound senders for an inbox item (`GET /api/v1/inbox/{id}/senders[?version=]`). */
+    suspend fun inboxSenders(itemId: String, version: Long? = null): JsonObject =
+        throw UnsupportedOperationException("Inbox senders unavailable")
+    /** Selectable outbound senders for a messaging conversation (`GET /api/v1/messaging/{source}/conversations/{id}/senders`). */
+    suspend fun messagingSenders(
+        source: String,
+        conversationId: String,
+        account: String? = null,
+        replyTo: String? = null,
+        thread: Boolean = false,
+    ): JsonObject = throw UnsupportedOperationException("Messaging senders unavailable")
+    /** Explicit outbound send (`POST /api/v1/messaging/{source}/conversations/{id}/outbound`). */
+    suspend fun sendMessagingOutbound(
+        source: String,
+        conversationId: String,
+        request: MessagingOutboundRequest,
+    ): JsonObject = throw UnsupportedOperationException("Messaging outbound unavailable")
     /** Hands an item to its manager's main chat (`POST /api/v1/inbox/{id}/handoff`), answering `{item, session}`. */
     suspend fun handOff(itemId: String, text: String, clientId: String): JsonObject =
         throw UnsupportedOperationException("Inbox hand-off route unavailable")
@@ -75,6 +114,15 @@ interface InboxAssistantTransport {
      */
     suspend fun suggestion(itemId: String, version: Long, action: String, text: String?, clientId: String): JsonObject =
         throw UnsupportedOperationException("Inbox suggestions unavailable")
+    /** [suggestion] with an optional explicit outbound sender (`selected_sender`, sent only on `confirm`). */
+    suspend fun suggestion(
+        itemId: String,
+        version: Long,
+        action: String,
+        text: String?,
+        clientId: String,
+        selectedSender: String?,
+    ): JsonObject = suggestion(itemId, version, action, text, clientId)
     /** An item's ancestors and direct children (`GET /api/v1/inbox/tree/{kind}/{id...}`). */
     suspend fun tree(kind: String, id: String): JsonObject = throw UnsupportedOperationException("Inbox tree unavailable")
     /** Sets [itemId]'s parent, or clears it when [parent] is null (`PUT /api/v1/inbox/{id}/parent`). */

@@ -196,14 +196,42 @@ internal fun MergedUserBubble(items: List<Item>, updates: Map<String, ChatTextUp
     val photos = remember(models) { models.flatMap { it.images }.distinct() }
     val files = remember(models) { models.flatMap { it.files }.distinct().take(6) }
     val attached = remember(models) { models.flatMap { it.attached }.distinctBy { it.path } }
-    val target = remember(models, items, texts, pending) {
-        MessageTarget(items.firstOrNull()?.id.orEmpty(), models.joinToString("\n\n") { it.plain }.trim(), true,
+    val primaryId = items.firstOrNull()?.id.orEmpty()
+    val inPlaceEdit = LocalInPlaceEdit.current
+    val activeEdit = inPlaceEdit?.active?.takeIf { primaryId.isNotEmpty() && it.itemId == primaryId && pending == null }
+    if (activeEdit != null) {
+        when (val phase = activeEdit.phase) {
+            is InPlaceEditPhase.Editing -> InPlaceEditBubble(
+                session = activeEdit,
+                onDraftChange = inPlaceEdit::updateDraft,
+                onCancel = inPlaceEdit::cancel,
+                onSubmit = inPlaceEdit::submit,
+            )
+            InPlaceEditPhase.Updating -> InPlaceEditUpdatingBubble(activeEdit.draftText)
+            is InPlaceEditPhase.SendFailed -> InPlaceEditSendFailedBubble(
+                text = activeEdit.draftText,
+                error = phase.error,
+                onRetrySend = inPlaceEdit::retrySend,
+                onDismiss = inPlaceEdit::dismissSendFailure,
+            )
+        }
+        return
+    }
+    val hasAnyImages = images != null || photos.isNotEmpty()
+    val isImageOnly = hasAnyImages && parts.isEmpty()
+    val target = remember(models, items, texts, pending, hasAnyImages, isImageOnly) {
+        MessageTarget(primaryId, models.joinToString("\n\n") { it.plain }.trim(), true,
             models.joinToString("\n\n") { it.editText() }.trim(), pending, items.lastOrNull()?.ts,
             raw = texts.joinToString("\n\n"),
             from = items.firstNotNullOfOrNull { it.from?.takeIf(String::isNotBlank) },
             cut = items.singleOrNull()?.takeIf { it.fullSize != null && updates[it.id] == null }?.id,
-            starItem = items.singleOrNull())
+            starItem = items.singleOrNull(),
+            hasImages = hasAnyImages,
+            imageOnly = isImageOnly)
     }
+    val branchHistory = LocalBranchHistory.current
+    val branchView = LocalBranchView.current
+    val switcher = if (pending == null && primaryId.isNotEmpty()) branchView?.switchers?.get(primaryId) else null
     val timestamp = items.lastOrNull()?.ts
     val locale = currentLocale
     val time = remember(timestamp, locale) { timestamp?.let { userBubbleTime(it, locale) } }
@@ -306,16 +334,26 @@ internal fun MergedUserBubble(items: List<Item>, updates: Map<String, ChatTextUp
             }
             if (openingSource != null) Box(Modifier.align(Alignment.End)) { footer?.invoke() }
         }
-        if (bubble && showActionBar && menuState != null) {
+        if (bubble && (showActionBar && menuState != null || switcher != null)) {
             Row(
                 Modifier.align(Alignment.End),
                 horizontalArrangement = Arrangement.spacedBy(Tokens.Space.xs),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (sourceLine == null && !hasStarMark) {
-                    time?.let { Text(it, style = PersonaTheme.type.micro, color = PersonaTheme.palette.ink3, maxLines = 1, softWrap = false) }
+                if (switcher != null && branchHistory != null) {
+                    BranchVersionPill(
+                        switcher = switcher,
+                        loading = branchHistory.loadingBranchId != null,
+                        onPrev = { branchHistory.step(switcher.groupId, switcher.currentIndex, -1) },
+                        onNext = { branchHistory.step(switcher.groupId, switcher.currentIndex, +1) },
+                    )
                 }
-                UserBubbleActionBar(target, menuState)
+                if (showActionBar && menuState != null) {
+                    if (sourceLine == null && !hasStarMark) {
+                        time?.let { Text(it, style = PersonaTheme.type.micro, color = PersonaTheme.palette.ink3, maxLines = 1, softWrap = false) }
+                    }
+                    UserBubbleActionBar(target, menuState)
+                }
             }
         }
     }

@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/screen"
 )
 
 // Stopping an agent and keeping its terminal (#4754, docs/integrations/engines.md "Agents run in a terminal"). An agent
@@ -378,11 +379,7 @@ func (n *Node) closeExitedChecked(ctx context.Context, id string, before func() 
 	if pane == "" || host.ParsePane(pane).Kind != host.Herdr {
 		return false, nil // no shell it left that Persona can tell apart safely: kept, as before
 	}
-	_, kept := n.keptPane(id) // in the hosts' last snapshots; closeAfterExit reads the engine again before closing
-	if err := n.closeAfterExit(ctx, id, st, before); err != nil {
-		return false, err
-	}
-	return kept, nil
+	return n.closeAfterExit(ctx, id, st, before)
 }
 
 // stop quits session id's agent and keeps its pane (retire: only one that is still); stopped false (and no error)
@@ -759,6 +756,9 @@ func (n *Node) resumeWith(id string, opts sendOpts) resumed {
 	}
 	r.launcher, r.execution = n.resumeLauncher(st, id, opts)
 	r.execution.Source = st.ModelSource
+	if filepath.IsAbs(st.ConfigDir) && !n.isAssistantSession(id) {
+		r.execution.ConfigDir = st.ConfigDir
+	}
 	if r.cwd == "" {
 		if p := n.transcriptPath(id); p != "" {
 			if fi, err := os.Stat(p); err == nil {
@@ -794,6 +794,9 @@ func (n *Node) fillResume(id string, asked resumed) resumed {
 	out.launcher = cmp.Or(asked.launcher, r.launcher)
 	if out.launcher == r.launcher && asked.execution.Model == "" && asked.execution.Fingerprint == "" {
 		out.execution.Model, out.execution.Fingerprint = r.execution.Model, r.execution.Fingerprint
+	}
+	if out.launcher == r.launcher {
+		out.execution.ConfigDir = r.execution.ConfigDir
 	}
 	out.cwd = cmp.Or(asked.cwd, r.cwd)
 	out.mode = cmp.Or(asked.mode, r.mode)
@@ -885,15 +888,8 @@ func (n *Node) resumeOtherWith(ctx context.Context, id string, st sessionState, 
 		if src, ok := n.codexSource(id); ok {
 			argv = codexHomeArgv(argv, src.home, canonicalCodexHome(n.codexHome(), n.home))
 		}
-		if home, thread, ok := n.codexThread(id); ok && codexArchived(home, n.codexPath(id)) {
-			// Restore through Codex itself before its TUI can block the first prompt on an archive confirmation.
-			restored, err := n.codexArchive(ctx, id, home, thread, false)
-			if err != nil {
-				return err
-			}
-			if restored.Native != nativeArchiveDone {
-				return refusal(nativeArchiveFailed, "Codex cannot restore its archived session: "+restored.Reason, nil)
-			}
+		if err := n.restoreArchivedCodex(ctx, id); err != nil {
+			return err
 		}
 	}
 	paths, err := n.saveImages(images)
@@ -943,28 +939,30 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 	if err := os.WriteFile(file, b, 0o600); err != nil {
 		return err
 	}
+	ctx, err = n.prepareHerdrCoreProgram(ctx, launch, shellQuote(n.bin)+" codex-start "+shellQuote(file), "")
+	if err != nil {
+		return err
+	}
 	created, err := n.newTab(ctx, launch, st.Cwd, ws, tabName, id)
 	if err != nil {
 		return err
 	}
 	pane := created.Pane.String()
-	if adoptedPane(ctx) != nil {
-		// A shell that just took the agent's exit back: at rest before the line goes in (shellsettle.go).
-		if err := n.settleShell(ctx, pane); err != nil {
+	if err := n.settleShell(ctx, pane); err != nil {
+		if adoptedPane(ctx) != nil {
 			return err
 		}
-	} else {
-		time.Sleep(300 * time.Millisecond) // the fresh shell loads ~/.zshrc; typed input is buffered either way
+		return n.startTabFailed(ctx, launch, created, ws, id, err)
 	}
 	shells := n.startPaneShells(ctx, launch, created)
-	done, err := n.runAgentCommand(ctx, launch, created, ws, "", n.agentStartCommand(shellQuote(n.bin)+" codex-start "+shellQuote(file), shellQuote, shells...), shells...) // typedstart.go
+	typed, err := n.runAgentCommand(ctx, launch, created, ws, "", n.agentStartCommand(shellQuote(n.bin)+" codex-start "+shellQuote(file), shellQuote, shells...), shells...) // typedstart.go
 	if err != nil {
 		if adoptedPane(ctx) != nil && prompt != "" && n.codexMessageMayHaveGone(ctx, pane, file) {
 			return unconfirmedStart(err) // a switch's message may be in it (engine_switch.go)
 		}
 		return err // the tab is closed: no pane to bind
 	}
-	defer done()
+	defer typed.done()
 	n.bindPane(pane, id) // the pane runs this thread (kept in its state): no guessing another rollout for it
 	if src, ok := n.codexSource(id); ok && src.home != "" && n.codices != nil {
 		n.codices.mu.Lock()
@@ -985,10 +983,18 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 				return nil
 			}
 		}
+		if text, err := n.readPane(wait, pane, "visible", screen.DialogLines); err == nil {
+			if codexSignInScreen(text) {
+				return codexNotLoggedIn()
+			}
+			if reason := startupErrorLine(text, "Error: Failed to resume session", "Failed to resume session"); reason != "" {
+				return refusal(codexResumeRefused, reason, nil)
+			}
+		}
 		select {
 		case <-wait.Done():
-			screen, _ := n.readPane(context.WithoutCancel(ctx), pane, "recent-unwrapped", 30)
-			err := fmt.Errorf("Codex 没有在新标签页里接上会话 %s\n%s", id, lastLines(screen, 12))
+			paneText, _ := n.readPane(context.WithoutCancel(ctx), pane, "recent-unwrapped", 30)
+			err := fmt.Errorf("Codex 没有在新标签页里接上会话 %s\n%s", id, lastLines(paneText, 12))
 			if adoptedPane(ctx) != nil && prompt != "" && n.codexMessageMayHaveGone(ctx, pane, file) {
 				return unconfirmedStart(err) // a switch's message may be in it (engine_switch.go)
 			}
@@ -996,6 +1002,26 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
+}
+
+func (n *Node) restoreArchivedCodex(ctx context.Context, id string) error {
+	home, thread, ok := n.codexThread(id)
+	if !ok {
+		return nil
+	}
+	path := n.codexPath(id)
+	if path == "" || !codexArchived(home, path) {
+		return nil
+	}
+	// Restore through Codex itself before its TUI or app-server resume can fail or block on an archived thread.
+	restored, err := n.codexArchive(ctx, id, home, thread, false)
+	if err != nil {
+		return err
+	}
+	if restored.Native != nativeArchiveDone {
+		return refusal(nativeArchiveFailed, "Codex cannot restore its archived session: "+restored.Reason, nil)
+	}
+	return nil
 }
 
 // newTab opens a tab in workspace ws for cwd, named tabName (or agent-<n>); with no workspace, a new one named after

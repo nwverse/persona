@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -11,127 +13,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// InteractionRecord is fleetMem's interaction with its outcome (the "Change answer" route reads it).
-func (m *fleetMem) InteractionRecord(_ context.Context, id string) (*db.InteractionRecord, error) {
-	m.fmu.Lock()
-	defer m.fmu.Unlock()
-	for _, r := range m.recs {
-		if r.Interaction.ID == id {
-			r.Status, r.Resolution = m.status[id], m.res[id]
-			return &r, nil
-		}
-	}
-	return nil, nil
-}
-
-// delegateFleet is a manager with agents.delegate on and one agent session on "mac", whose assistant.delegate decides
-// with decide; calls counts how often it was asked.
-type delegateFleet struct {
-	*fleetTest
-	mu    sync.Mutex
-	calls int
-}
-
-func newDelegateFleet(t *testing.T, decide func(DelegateParams) (DelegateResult, error)) *delegateFleet {
-	t.Helper()
-	ft := newFleetTest(t)
-	setSettings(t, ft.s, func(v *Settings) { v.Main = "" }) // exercise the manual node-question fallback
-	on := true
-	ft.f.setHello(func(h *Hello) { h.Agents.Delegate.Enabled = &on }) // off by default
-	list := []proto.Session{{SessionID: "s1", Title: "修登录", Cwd: "/code/app", Status: proto.StatusBlocked, UpdatedAt: time.Now().UTC()}}
-	ft.d.setSessions("mac", list)
-	ft.f.setSessions("mac", list...) // where messages to agents go (session.send through the hub)
-	df := &delegateFleet{fleetTest: ft}
-	ft.s.delegateHook = func(_ context.Context, p DelegateParams) (DelegateResult, error) {
-		df.mu.Lock()
-		df.calls++
-		df.mu.Unlock()
-		return decide(p)
-	}
-	return df
-}
-
-func (df *delegateFleet) delegateCalls() int {
-	df.mu.Lock()
-	defer df.mu.Unlock()
-	return df.calls
-}
-
-func delegateQuestion(id string) proto.Interaction {
-	return proto.Interaction{ID: id, MachineID: "mac", SessionID: "s1", Kind: proto.IxQuestion,
-		Questions: []proto.Question{{Question: "用哪个分支？", Options: []proto.QuestionOption{{Label: "main"}, {Label: "feat/x"}}}},
-		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC()}
-}
-
-// ask raises ix as a hook would; the channel has its answer once it has one.
-func (df *delegateFleet) ask(ix proto.Interaction) <-chan proto.Resolution {
-	out := make(chan proto.Resolution, 1)
-	go func() {
-		res, _ := df.s.waitInteraction(context.Background(), ix)
-		out <- res
-	}()
-	return out
-}
-
-// askWorkCard raises ix, one of the manager's own cards about an agent's turn, as ask does, with the card in the
-// manager's card table where openCard puts every such card: since #18157 an answer to it that sends the agent text is
-// delivered from there, inside the resolve.
-func (df *delegateFleet) askWorkCard(ix proto.Interaction) <-chan proto.Resolution {
-	df.s.work.mu.Lock()
-	df.s.work.init()
-	df.s.work.cards[ix.ID] = ix
-	df.s.work.mu.Unlock()
-	return df.ask(ix)
-}
-
-func answerOf(t *testing.T, ch <-chan proto.Resolution) proto.Resolution {
-	t.Helper()
-	select {
-	case res := <-ch:
-		return res
-	case <-time.After(10 * time.Second):
-		t.Fatal("the hook got no answer")
-	}
-	return proto.Resolution{}
-}
-
-// pushedFor is the push for interaction id; nil when there was none.
-func (df *delegateFleet) pushedFor(id string) *proto.Interaction {
-	for _, n := range df.f.pushed() {
-		if n.Interaction != nil && n.Interaction.ID == id {
-			return n.Interaction
-		}
-	}
-	return nil
-}
-
-// shownAs is each time the hub was told of interaction id (fleet.interaction), in order.
-func (df *delegateFleet) shownAs(id string) []proto.Interaction {
-	var out []proto.Interaction
-	for _, raw := range df.toldOf(assistantwire.EventFleetInteraction) {
-		var p assistantwire.FleetInteraction
-		if json.Unmarshal(raw, &p) == nil && p.Interaction.ID == id {
-			out = append(out, p.Interaction)
-		}
-	}
-	return out
-}
-
-func (df *delegateFleet) resolvedAs(id string) *assistantwire.FleetResolved {
-	for _, raw := range df.toldOf(assistantwire.EventFleetResolved) {
-		var p assistantwire.FleetResolved
-		if json.Unmarshal(raw, &p) == nil && p.ID == id {
-			return &p
-		}
-	}
-	return nil
-}
 
 func waitDelegate(t *testing.T, what string, ok func() bool) {
 	t.Helper()
@@ -276,6 +161,32 @@ func TestDelegateOnlyQuestions(t *testing.T) {
 	waitDelegate(t, "pushed with delegate unset", func() bool { return df.pushedFor("ix_unset") != nil })
 	if got := df.delegateCalls(); got != 0 {
 		t.Fatalf("delegated %d times", got)
+	}
+}
+
+// An Orca item question stays with the owner. The assistant is not asked, and interaction_answer cannot
+// resolve it: the local runtime refuses the owner comment, so a delivered answer would not land.
+func TestOrcaOwnerItemStaysWithTheOwner(t *testing.T) {
+	df := newDelegateFleet(t, func(DelegateParams) (DelegateResult, error) {
+		return DelegateResult{Answer: true, Answers: map[string]string{"用哪个分支？": "main"}}, nil
+	})
+	ix := delegateQuestion("orcaitem_abc")
+	if routable(ix) {
+		t.Fatal("an Orca owner item is routable")
+	}
+	answered := df.ask(ix)
+	waitDelegate(t, "pushed to the owner", func() bool { return df.pushedFor(ix.ID) != nil })
+	if df.delegateCalls() != 0 {
+		t.Fatalf("delegated %d times", df.delegateCalls())
+	}
+	ok, err := df.s.answerQuestion("mac", "s1", ix.ID, map[string]string{"用哪个分支？": "main"}, "because")
+	if ok || err == nil || !strings.Contains(err.Error(), "only the owner can answer") {
+		t.Fatalf("answerQuestion = %v, %v", ok, err)
+	}
+	select {
+	case res := <-answered:
+		t.Fatalf("resolved %+v", res)
+	case <-time.After(200 * time.Millisecond):
 	}
 }
 
@@ -584,5 +495,64 @@ func TestSameAsk(t *testing.T) {
 		if got := sameAsk(a, b); got != c.same {
 			t.Errorf("sameAsk(%q, %q) = %v", c.a, c.b, got)
 		}
+	}
+}
+
+func TestFleetDelegateCoversRoutineAskUserOnAgyAndBlocksP0(t *testing.T) {
+	df := newDelegateFleet(t, func(p DelegateParams) (DelegateResult, error) {
+		q := p.Interaction.Questions[0]
+		return DelegateResult{Answer: true, Answers: map[string]string{q.Question: q.Options[0].Label}, Reason: "Matches delegate rules"}, nil
+	})
+	on := true
+	df.f.setHello(func(h *Hello) {
+		h.Agents.Delegate.Enabled = &on
+		h.Agents.Delegate.Rules = "Answer routine reversible technical choices; escalate all P0 actions."
+	})
+	agySession := proto.Session{
+		SessionID: "agy-lead-1", Agent: "agy", Assistant: true, Title: "Lead",
+		Cwd: "/home/owner/.persona/assistant", Status: proto.StatusWorking, UpdatedAt: time.Now().UTC(),
+	}
+	df.d.setSessions("mac", []proto.Session{agySession})
+	df.f.setSessions("mac", agySession)
+
+	routine := proto.Interaction{
+		ID: "ix_agy_ask", MachineID: "mac", SessionID: "agy-lead-1", Kind: proto.IxQuestion, ToolName: "ask_user",
+		ToolInput: json.RawMessage(`{"why_owner":"priority","reversible":true}`), DecisionClass: proto.DecisionDirection,
+		Questions: []proto.Question{{Question: "Use 4 parallel shards for unit tests?", Options: []proto.QuestionOption{{Label: "4 shards"}, {Label: "2 shards"}}}},
+		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC(),
+	}
+	if res := answerOf(t, df.ask(routine)); res.AnsweredBy != proto.AnsweredByAssistant || res.Answers["Use 4 parallel shards for unit tests?"] != "4 shards" {
+		t.Fatalf("routine agy ask_user was not delegated: %+v", res)
+	}
+	if df.pushedFor(routine.ID) != nil {
+		t.Fatal("routine delegated ask_user should not push to owner")
+	}
+
+	// P0 red lines must bypass delegate and push directly to the owner with zero additional delegate calls.
+	beforeCalls := df.delegateCalls()
+	p0Cards := []proto.Interaction{
+		{
+			ID: "ix_p0_send_user", MachineID: "mac", SessionID: "agy-lead-1", Kind: proto.IxQuestion, ToolName: "ask_user",
+			ToolInput: json.RawMessage(`{"why_owner":"visible_to_others"}`), DecisionClass: proto.DecisionOutward,
+			Questions: []proto.Question{{Question: "Send as user to external channel?", Options: []proto.QuestionOption{{Label: "Yes"}, {Label: "No"}}}},
+			CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC(),
+		},
+		{
+			ID: "ix_p0_irrev", MachineID: "mac", SessionID: "agy-lead-1", Kind: proto.IxQuestion, ToolName: "ask_user",
+			ToolInput: json.RawMessage(`{"why_owner":"irreversible"}`), DecisionClass: proto.DecisionIrreversible,
+			Questions: []proto.Question{{Question: "Drop staging table?", Options: []proto.QuestionOption{{Label: "Yes"}, {Label: "No"}}}},
+			CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC(),
+		},
+		{
+			ID: "ix_p0_perm", MachineID: "mac", SessionID: "agy-lead-1", Kind: proto.IxPermission, ToolName: "Bash", OutwardWrite: true,
+			CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC(),
+		},
+	}
+	for _, ix := range p0Cards {
+		df.ask(ix)
+		waitDelegate(t, ix.ID+" pushed to owner", func() bool { return df.pushedFor(ix.ID) != nil })
+	}
+	if got := df.delegateCalls(); got != beforeCalls {
+		t.Fatalf("P0 cards invoked delegate %d times", got-beforeCalls)
 	}
 }

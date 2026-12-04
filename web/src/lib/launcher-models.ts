@@ -12,6 +12,16 @@ import { CODEX_EFFORTS, EFFORTS } from "./session-actions";
 import { launcherTitle, type Named } from "./provider-names";
 import type { Launcher, Session } from "./types";
 
+export interface OrchestratorSpec {
+  default_planner?: string;
+  default_executor?: string;
+}
+
+export interface OrchestratorConfig {
+  planner?: string;
+  executor?: string;
+}
+
 export interface AgentModel {
   /** What a start sends as `model` (Claude Code's aliases too: opus, sonnet…). */
   id: string;
@@ -24,6 +34,8 @@ export interface AgentModel {
   /** Thinking efforts it takes, weakest first; none: no effort setting. */
   efforts?: string[];
   default_effort?: string;
+  /** Default Planner & Executor roles for Antigravity Orchestrator models. */
+  orchestrator?: OrchestratorSpec;
   /** Native speed choices (Codex serviceTiers), preserved rather than inferred from the model name. */
   service_tiers?: Session["service_tiers"];
   /** An ID the user typed before that ran here, remembered on the hub for this computer and launcher (#1644): listed
@@ -38,6 +50,8 @@ export interface AgentModel {
    *  each effort runs as, by effort (they are in `aliases` too). A pick sends this row's id and an effort; the hub sends
    *  the suffixed id. A session running one of them runs this row at that effort (`effortOfModel`). */
   effort_models?: Record<string, string>;
+  /** Cross-protocol compatibility tier when a multi-protocol channel bridges this model for the launcher's runtime. */
+  edge_tier?: "native" | "bridged_stable" | "bridged_experimental";
 }
 
 /** The effort `model` stands for on `row` when it is one of the row's effort-suffixed ids (`effort_models`), any case. */
@@ -47,7 +61,21 @@ export function effortOfModel(row: Pick<AgentModel, "effort_models"> | undefined
   return Object.entries(row.effort_models).find(([, id]) => id.toLowerCase() === target)?.[0];
 }
 
+export interface LocalCLIDefault {
+  model?: string;
+  model_name?: string;
+  effort?: string;
+  orchestrator?: OrchestratorConfig;
+  origin_file?: string;
+  settings_target?: string;
+  warning?: string;
+  ignored_model?: string;
+  suggested_model?: string;
+}
+
 export interface LauncherModels {
+  /** Hub-confirmed per-model quota blocks; null means the reset is unknown. */
+  unavailable_models?: Record<string, string | null>;
   /** What the launcher runs: claude, codex, traex, a runtime's agent. */
   agent: string;
   /** Empty: this agent has no list (no picker). */
@@ -58,6 +86,8 @@ export interface LauncherModels {
   supports_start_model?: boolean;
   /** This launcher's Codex start on the queried host accepts a native service tier. */
   supports_start_service_tier?: boolean;
+  /** Local CLI config default and warning summary for unmanaged launchers. */
+  local_default?: LocalCLIDefault;
 }
 
 /** What "Model configuration" runs when a launcher picker is left alone (GET /machines/{mid}/launchers's `default`, #2455):
@@ -66,6 +96,7 @@ export interface LauncherDefault {
   provider?: string;
   model?: string;
   effort?: string;
+  orchestrator?: OrchestratorConfig;
   permission_mode?: string;
   /** The purpose names no model and `model` is its launcher's own default: a session running on that launcher answers
    *  as its transcript's model, which is what this default runs (`assistantSetup`). */
@@ -82,6 +113,7 @@ export interface PickerTier {
   /** "" or absent: the launcher's default (the model settings' when the launcher is theirs). */
   model?: string;
   effort?: string;
+  orchestrator?: OrchestratorConfig;
   permission_mode?: string;
   /** When to use it. */
   description?: string;
@@ -117,11 +149,17 @@ export interface UnavailableLauncher {
   /** not_main_chat, api_protocol, launcher_out_of_scope, launcher_own_service, launcher_unhealthy */
   code?: string;
   reason: string;
+  /** Known subscription reset for an unavailable launcher; older hubs omit it. */
+  resets_at?: string;
 }
 
-/** The launchers on `mid` with the default of `purpose` (the hub's own when absent: "New agent"). */
-export function machineLaunchers(mid: string, opts: { purpose?: string; manager?: string; signal?: AbortSignal } = {}): Promise<MachineLaunchers> {
-  const q = opts.purpose ? `?purpose=${enc(opts.purpose)}` : "";
+/** The launchers on `mid` with the default of `purpose` (the hub's own when absent: "New agent"). `host`: what a start in
+ *  that engine host can run (New Agent's Open in, #19313); absent, the computer's default host. */
+export function machineLaunchers(mid: string, opts: { purpose?: string; host?: string; manager?: string; signal?: AbortSignal } = {}): Promise<MachineLaunchers> {
+  const query = new URLSearchParams();
+  if (opts.purpose) query.set("purpose", opts.purpose);
+  if (opts.host) query.set("host", opts.host);
+  const q = query.size ? `?${query}` : "";
   return api<MachineLaunchers>(`/machines/${enc(mid)}/launchers${q}`, { signal: opts.signal, headers: opts.manager ? { [MANAGER_HEADER]: opts.manager } : undefined });
 }
 

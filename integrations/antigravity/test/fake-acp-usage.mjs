@@ -4,6 +4,17 @@ import { createServer } from 'node:http'
 import { createInterface } from 'node:readline'
 
 if (process.argv.includes('models')) { console.log('test-model\tTest Model'); process.exit(0) }
+if (process.argv[3] === 'usage') {
+  // `agy usage --json`: usage-cli.json holds the answer; without it, answer like an agy before 1.5.22.
+  const directory = process.argv[2]
+  appendFileSync(`${directory}/usage-cli-calls.jsonl`, `${JSON.stringify({ args: process.argv.slice(3), cwd: process.cwd(), pid: process.pid })}\n`)
+  if (!existsSync(`${directory}/usage-cli.json`)) {
+    process.stderr.write('error: unexpected argument "usage" found\n')
+    process.exit(2)
+  }
+  process.stdout.write(readFileSync(`${directory}/usage-cli.json`, 'utf8'))
+  process.exit(0)
+}
 
 const directory = process.argv[2]
 const log = process.argv[process.argv.indexOf('--log-file') + 1]
@@ -53,6 +64,10 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     return
   }
   if (req.method === 'session/prompt') {
+    if (existsSync(`${directory}/prompt-error`)) {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, error: { code: -32000, message: readFileSync(`${directory}/prompt-error`, 'utf8') } }) + '\n')
+      return
+    }
     process.stdout.write(JSON.stringify({
       jsonrpc: '2.0', method: 'session/update',
       params: { sessionId: req.params?.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } },

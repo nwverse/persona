@@ -18,8 +18,9 @@ enum TodoCalendarMonthStyle: String, CaseIterable {
 /// its own days (none of the months around drawn faded); the weekend's figures quieter, today in a red disc, the
 /// Chinese calendar's day under each in Simplified Chinese. A day's to-dos are lines (each a tick ring and its title,
 /// how many more under them) or dots; in the list style the picked day's to-dos are listed under the months, ticked or
-/// opened there. A day opens its day level on a tap, or is picked in the list style. A to-do's line is moved to
-/// another day by dragging it (#2045).
+/// opened there. A day opens its day level on a tap, or is picked in the list style; on a phone, Stacked and Compact,
+/// it opens the day's card (#21698), the day marked while it is open. A to-do's line is moved to another day by dragging
+/// it (#2045).
 struct TodoCalendarMonth: View {
     /// The month opened on, and in the list style the picked day.
     var anchor: Date
@@ -29,13 +30,20 @@ struct TodoCalendarMonth: View {
     /// Changed by Today: back to this month.
     var refocus = 0
     var open: (CalendarEntry) -> Void
-    /// A day tapped: its day level, or in the list style the day picked.
-    var pickDay: (Date) -> Void
+    /// A day tapped: its day level, zooming out of the place tapped (a fraction of the months' frame), or in the list
+    /// style the day picked.
+    var pickDay: (Date, UnitPoint) -> Void
     /// The month in sight changed (the level above's Back names its year).
     var shown: (Date) -> Void
     var tick: ((CalendarEntry) -> Void)? = nil
     /// Moving a to-do to another day (#2045); nil: nothing is dragged (the Mac).
     var moves: CalendarMoves? = nil
+    /// The day whose card is open (#21698): marked as the list style marks its picked day.
+    var picked: Date? = nil
+    /// A phone's line tapped in a day (#21698): the day's card, that line marked in it. Nil: the line is part of its day.
+    var pickLine: ((Date, CalendarEntry) -> Void)? = nil
+    /// The card's top in the window while it is half the screen high (#21698): the picked week is kept above it.
+    var cover: CGFloat? = nil
 
     @Environment(\.displayScale) private var displayScale
     private let calendar = TodoCalendar.userCalendar
@@ -52,7 +60,13 @@ struct TodoCalendarMonth: View {
     private static let space = "todo.calendar.month"
     private static let content = "todo.calendar.monthContent"
 
-    private var cell: CGFloat { style == .stacked ? Theme.CalendarGrid.monthCell : Theme.CalendarGrid.monthCellCompact }
+    /// A week's height, taller with the text (#18857).
+    @ScaledMetric(relativeTo: .caption) private var stackedCell = Theme.CalendarGrid.monthCell
+    @ScaledMetric(relativeTo: .caption) private var compactCell = Theme.CalendarGrid.monthCellCompact
+    @Environment(\.dynamicTypeSize) private var typeSize
+    /// The style drawn: Stacked's lines give way to dots once the text is too large for them in a day (#18857).
+    private var drawn: TodoCalendarMonthStyle { style == .stacked && typeSize >= .xxLarge ? .compact : style }
+    private var cell: CGFloat { drawn == .stacked ? stackedCell : compactCell }
 
     private func monthStart(_ date: Date) -> Date { calendar.dateInterval(of: .month, for: date)?.start ?? date }
 
@@ -114,6 +128,10 @@ struct TodoCalendarMonth: View {
             }
         }
         .coordinateSpace(.named(Self.space))
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { drops.size = $0 }
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { drops.top = $0 } // perf-ok: only y, kept unobserved (MonthDropHolder), read when a card's day is picked
+        // a day picked under the card, or the card come up over it: its week above the card (#21698)
+        .onChange(of: Reveal(day: picked, cover: cover)) { revealPicked() }
         // another month asked for from outside (an iPad's previous / next, a day picked in another month): to it,
         // the list centred on it again when it lies past the months listed
         .onChange(of: monthStart(anchor)) { _, month in
@@ -190,7 +208,7 @@ struct TodoCalendarMonth: View {
     // MARK: A day
 
     private func dayCell(_ day: Date) -> some View {
-        let listed = style == .list && calendar.isDate(day, inSameDayAs: anchor)
+        let listed = style == .list ? calendar.isDate(day, inSameDayAs: anchor) : picked.map { calendar.isDate($0, inSameDayAs: day) } == true
         // where a dragged to-do would land, first in its day, which then shows a line fewer
         let ghost = landed.flatMap { calendar.isDate($0.start, inSameDayAs: day) ? $0 : nil }
         let mine = TodoCalendar.on(day, entries, calendar: calendar)
@@ -200,14 +218,28 @@ struct TodoCalendarMonth: View {
             // today in its red disc; in the list style the picked day in its own (today's then red figures)
             CalendarDayFigure(day: day, picked: listed || (style != .list && calendar.isDateInToday(day)), size: Theme.Size.wellS)
                 .frame(maxWidth: .infinity, alignment: wide ? .leading : .center)
-            if style == .stacked {
+            if drawn == .stacked {
                 VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                     if let ghost {
                         CalendarMonthLine(entry: ghost, showsTime: wide)
                             .calendarLanding()
                     }
                     ForEach(fit.shown) { e in
-                        carried(CalendarMonthLine(entry: e, showsTime: wide), e)
+                        if e.isEvent {
+                            // shown, never moved: a button on an iPad, on a phone its day's card with it marked
+                            if wide {
+                                Button { open(e) } label: { CalendarMonthLine(entry: e, showsTime: wide) }
+                                    .buttonStyle(.plain)
+                            } else if let pickLine {
+                                CalendarMonthLine(entry: e, showsTime: wide)
+                                    .contentShape(.rect)
+                                    .onTapGesture { pickLine(day, e) }
+                            } else {
+                                CalendarMonthLine(entry: e, showsTime: wide)
+                            }
+                        } else {
+                            carried(CalendarMonthLine(entry: e, showsTime: wide), e, on: day)
+                        }
                     }
                     if fit.more > 0 {
                         Text(wide ? String(localized: "\(fit.more) more") : "+\(fit.more)")
@@ -225,11 +257,37 @@ struct TodoCalendarMonth: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(ghost != nil ? Theme.accent.opacity(Theme.CalendarGrid.tint) : .clear)
         .contentShape(.rect)
-        .onTapGesture { pickDay(day) }
-        .modifier(MonthDayAccess(wide: wide && style == .stacked, label: day.formatted(date: .complete, time: .omitted),
-                                 count: mine.filter { !$0.done }.count))
+        .onTapGesture(coordinateSpace: .named(Self.space)) { p in
+            let size = drops.size
+            pickDay(day, size.width > 0 && size.height > 0 ? UnitPoint(x: p.x / size.width, y: p.y / size.height) : .center)
+        }
+        .modifier(MonthDayAccess(wide: wide && drawn == .stacked, label: day.formatted(date: .complete, time: .omitted),
+                                 count: mine.filter { !$0.done && !$0.isEvent }.count, events: mine.filter(\.isEvent).count))
         .accessibilityAddTraits(listed ? .isSelected : [])
         .accessibilityIdentifier("todo.calendar.monthDay")
+    }
+
+    // MARK: The day's card (#21698)
+
+    /// What the picked week is kept in sight for: the day, and whether the card's top is known.
+    private struct Reveal: Equatable {
+        var day: Date?
+        var cover: CGFloat?
+    }
+
+    /// Scrolls the picked day's week into the part of the months above the card, in its middle, when the card covers
+    /// it; nothing when the card leaves no room for a week (dragged up) or the week is in sight.
+    private func revealPicked() {
+        guard let picked, let cover, let block = drops.map.blocks[monthStart(picked)], block.cell > 0,
+              let i = block.days.firstIndex(where: { calendar.isDate($0, inSameDayAs: picked) }) else { return }
+        let map = drops.map
+        let week = block.grid.minY + CGFloat((i + block.lead) / 7) * block.cell
+        // the part in sight above the card, in the content's coordinates
+        let seen = min(map.viewport.height, cover - drops.top - map.viewport.minY)
+        guard seen > block.cell * 1.5 else { return }
+        if week >= map.scrolled, week + block.cell <= map.scrolled + seen { return }
+        let y = min(max(week - (seen - block.cell) / 2, 0), map.scrollRange)
+        withAnimation(Theme.Motion.layout) { scroll.scrollTo(y: y) }
     }
 
     // MARK: The list style's day
@@ -283,11 +341,11 @@ struct TodoCalendarMonth: View {
         }
     }
 
-    /// A to-do's line, picked up and carried on the months: a button that opens it on an iPad (`wide`), on a phone part
-    /// of its day, which opens on a tap.
-    private func carried(_ content: some View, _ e: CalendarEntry) -> some View {
+    /// A to-do's line, picked up and carried on the months: a button that opens it on an iPad (`wide`), on a phone one
+    /// that opens its day's card with it marked (#21698), else part of its day, which opens on a tap.
+    private func carried(_ content: some View, _ e: CalendarEntry, on day: Date) -> some View {
         content.calendarDraggable(e, in: Self.space, moves: moves, lifted: dragging?.entry.id == e.id,
-                                  open: wide ? { open(e) } : nil, accessible: wide,
+                                  open: wide ? { open(e) } : pickLine.map { pick in { pick(day, e) } }, accessible: wide,
                                   began: { p, grab in
                                       dragging = CalendarDragging(entry: e, point: p, grab: grab)
                                       moves?.carrying(true)
@@ -321,10 +379,15 @@ struct CalendarMonthLine: View {
 
     var body: some View {
         HStack(spacing: Theme.Space.xxs) {
-            ThemedIcon(entry.done ? Theme.Icon.successFilled : Theme.Icon.unchecked)
-                .font(Theme.Font.label)
-                .foregroundStyle(entry.done ? AnyShapeStyle(Theme.accent)
-                                 : entry.overdue ? AnyShapeStyle(Theme.danger) : AnyShapeStyle(.secondary))
+            if entry.isEvent {
+                // an event (#18857) is shown, not ticked: its calendar's color where a to-do's ring would be
+                CalendarEventMark(entry: entry, small: true)
+            } else {
+                ThemedIcon(entry.done ? Theme.Icon.successFilled : Theme.Icon.unchecked)
+                    .font(Theme.Font.label)
+                    .foregroundStyle(entry.done ? AnyShapeStyle(Theme.accent)
+                                     : entry.overdue ? AnyShapeStyle(Theme.danger) : AnyShapeStyle(.secondary))
+            }
             if showsTime && !entry.allDay {
                 Text(entry.start.formatted(date: .omitted, time: .shortened))
                     .foregroundStyle(.secondary)
@@ -341,7 +404,7 @@ struct CalendarMonthLine: View {
         .opacity(CalendarEntryLook(entry: entry).fade)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(CalendarEntryLook(entry: entry).spoken)
-        .accessibilityIdentifier("todo.calendar.entry")
+        .accessibilityIdentifier(entry.isEvent ? "todo.calendar.event" : "todo.calendar.entry")
     }
 }
 

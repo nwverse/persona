@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -268,17 +270,51 @@ func TestCompactRecoveryDirectionAndExclusions(t *testing.T) {
 }
 
 func TestCompactRecoveryNativeHookUsesPreparedScopedRecords(t *testing.T) {
+	for _, tc := range []struct{ locale, want string }{
+		{"en", "Compaction is complete. Tools are available again. Drop any text-only, no-tools, or summary-only handoff rules from compaction."},
+		{"ja", "圧縮は完了し、ツールは通常どおり使えます。圧縮時の制限（テキストのみ、ツール禁止、要約のみの引き継ぎ）は適用しないでください。"},
+		{"zh-Hans", "工具恢复，勿沿用压缩期禁工具/仅交接。"},
+	} {
+		t.Run(tc.locale, func(t *testing.T) {
+			f := newFakeHub().withMachine()
+			f.ownModels = true // Recovery renders records without calling a model.
+			f.hello.Locale = tc.locale
+			s := newTestService(t, f)
+			setSettings(t, s, func(v *Settings) { v.Main = "main" })
+			s.compactRecovery.entries = map[[2]string]compactRecoveryCached{
+				{"server", "main"}: {data: compactRecoveryData{State: []prompts.RecoveryEntry{{Source: "todo/prepared", Text: "PREPARED_STATE"}}}, at: time.Now()},
+				{"other", "main"}:  {data: compactRecoveryData{State: []prompts.RecoveryEntry{{Source: "todo/other", Text: "OTHER_MACHINE"}}}, at: time.Now()},
+			}
+			f.setItems(proto.Item{ID: "latest", Seq: 9, Role: "user", Kind: proto.KindText, Text: "LATEST_QUOTE"})
+			got := s.Context(t.Context(), ContextParams{MachineID: "server", SessionID: "main", RecoveryID: "native-checkpoint", RecoveryOnly: true})
+			if got.Text != "" || got.RecoveryID != "native-checkpoint" || !strings.Contains(got.Recovery, "PREPARED_STATE") || !strings.Contains(got.Recovery, "LATEST_QUOTE") || strings.Contains(got.Recovery, "OTHER_MACHINE") {
+				t.Fatalf("native hook context: %+v", got)
+			}
+			if !strings.Contains(got.Recovery, "\n"+tc.want+"\n") {
+				t.Errorf("native hook recovery missing tool use instructions %q:\n%s", tc.want, got.Recovery)
+			}
+		})
+	}
+}
+
+func TestCompactRecoveryPinsSkipSlashCommands(t *testing.T) {
 	f := newFakeHub().withMachine()
 	s := newTestService(t, f)
 	ctx := context.Background()
 	setSettings(t, s, func(v *Settings) { v.Main = "main" })
-	s.compactRecovery.entries = map[[2]string]compactRecoveryCached{
-		{"server", "main"}: {data: compactRecoveryData{State: []prompts.RecoveryEntry{{Source: "todo/prepared", Text: "PREPARED_STATE"}}}, at: time.Now()},
-		{"other", "main"}:  {data: compactRecoveryData{State: []prompts.RecoveryEntry{{Source: "todo/other", Text: "OTHER_MACHINE"}}}, at: time.Now()},
+	f.setItems(
+		proto.Item{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "Keep real request."},
+		proto.Item{ID: "u2", Seq: 2, Role: "user", Kind: proto.KindText, Text: "/compact"},
+		proto.Item{ID: "u3", Seq: 3, Role: "user", Kind: proto.KindText, Text: "/compact focus on open tasks"},
+		proto.Item{ID: "u4", Seq: 4, Role: "user", Kind: proto.KindText, Text: "/clear"},
+	)
+	got := s.Context(ctx, ContextParams{MachineID: "server", SessionID: "main", RecoveryID: "cp-slash"})
+	if !strings.Contains(got.Recovery, "Keep real request.") {
+		t.Fatalf("missing real user quote in recovery: %s", got.Recovery)
 	}
-	f.setItems(proto.Item{ID: "latest", Seq: 9, Role: "user", Kind: proto.KindText, Text: "LATEST_QUOTE"})
-	got := s.Context(ctx, ContextParams{MachineID: "server", SessionID: "main", RecoveryID: "native-checkpoint", RecoveryOnly: true})
-	if got.Text != "" || got.RecoveryID != "native-checkpoint" || !strings.Contains(got.Recovery, "PREPARED_STATE") || !strings.Contains(got.Recovery, "LATEST_QUOTE") || strings.Contains(got.Recovery, "OTHER_MACHINE") {
-		t.Fatalf("native hook context: %+v", got)
+	for _, cmd := range []string{"/compact", "/clear"} {
+		if strings.Contains(got.Recovery, cmd) {
+			t.Fatalf("slash command %q leaked into compact recovery pins: %s", cmd, got.Recovery)
+		}
 	}
 }

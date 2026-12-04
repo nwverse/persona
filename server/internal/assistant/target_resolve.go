@@ -41,6 +41,9 @@ func (s *Service) resolveBotTarget(ctx context.Context, t botTarget) (resolvedTa
 	case targetAgent:
 		d, sess, err := s.findAgent(ctx, t.MachineID, t.SessionID)
 		if err != nil {
+			if errors.Is(err, errAgentStateUnknown) {
+				return resolvedTarget{}, errors.New(i18n.Localize(err, l))
+			}
 			return resolvedTarget{}, errors.New(i18n.T(l, "assistant-feishu.agent_not_found", i18n.Args{"id": short(t.SessionID)}))
 		}
 		if sess.SourceKind != "" && (sess.Capabilities == nil || !sess.Capabilities.Send) {
@@ -53,13 +56,20 @@ func (s *Service) resolveBotTarget(ctx context.Context, t botTarget) (resolvedTa
 		return resolvedTarget{machine: d.ID, machineName: d.Name, session: sess, label: label + " · " + d.Name, secondary: secondary}, nil
 	default:
 		cfg := s.settings(ctx)
-		d, ok := s.device(ctx, cfg.MachineID)
-		if !ok {
-			return resolvedTarget{}, errors.New(i18n.T(l, "assistant-feishu.no_assistant_machine"))
-		}
 		sid := t.SessionID
 		if t.Kind == targetMain {
 			sid = cfg.Main
+		}
+		machineID := t.MachineID
+		if machineID == "" && sid != "" {
+			machineID = s.directionMachine(ctx, cfg, sid)
+		}
+		if machineID == "" {
+			machineID = cfg.MachineID
+		}
+		d, ok := s.device(ctx, machineID)
+		if !ok {
+			return resolvedTarget{}, errors.New(i18n.T(l, "assistant-feishu.no_assistant_machine"))
 		}
 		r := resolvedTarget{machine: d.ID, machineName: d.Name, main: sid != "" && sid == cfg.Main}
 		if sid == "" {

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -15,15 +17,6 @@ import (
 // A request in pieces (todo_pieces.go): part_of and after are written by todo_create, todo_update, task_plan and the
 // apps' PATCH, checked by the manager, kept in the store, and a piece the conversation recorded is the one its task_plan
 // later runs an Agent on. Ids and titles are placeholders.
-
-func pieceTool(t *testing.T, s *Service, self, name string, args map[string]any) string {
-	t.Helper()
-	out, err := runJSON(t, s, self, name, args)
-	if err != nil {
-		t.Fatalf("%s %v: %v", name, args, err)
-	}
-	return out
-}
 
 func pieceRefused(t *testing.T, s *Service, self, name string, args map[string]any, want string) {
 	t.Helper()
@@ -155,6 +148,7 @@ func TestTodoPiecesAPI(t *testing.T) {
 func TestTaskPlanPieces(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, _ := readonlyTaskService(t)
+		setTodosV2Enabled(t, s, false)
 		ctx := context.Background()
 		pieceTool(t, s, "conv1", "todo_create", map[string]any{"title": "Search page"})
 		root := mustTodo(t, s, "Search page")

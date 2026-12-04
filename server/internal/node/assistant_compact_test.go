@@ -14,6 +14,58 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func TestClaudeCompactionResult(t *testing.T) {
+	const canceled = `{"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"Compaction canceled."}]},"parent_tool_use_id":null,"local_command_source":"<local-command-stdout>Compaction canceled.</local-command-stdout>"}`
+	const emptyResult = `{"type":"result","subtype":"success","is_error":false,"result":""}`
+	const providerError = `{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["model unavailable"]}`
+	const fallback = "没有压缩：对话太短，或者 Claude Code 没有执行 /compact"
+	for _, tc := range []struct {
+		name   string
+		locale string
+		lines  []string
+		state  string
+		text   string
+	}{
+		{"canceled", "", []string{canceled, emptyResult}, proto.CompactionFailed, "压缩已取消。请稍后再试。"},
+		{"canceled in English", "en", []string{canceled, emptyResult}, proto.CompactionFailed, "Compaction was canceled. Try again in a moment."},
+		{"canceled in Japanese", "ja", []string{canceled, emptyResult}, proto.CompactionFailed, "圧縮がキャンセルされました。しばらくしてからもう一度お試しください。"},
+		{"unknown outcome", "", []string{emptyResult}, proto.CompactionFailed, fallback},
+		{"real error", "", []string{providerError}, proto.CompactionFailed, "model unavailable"},
+		{"real error after cancellation notice", "", []string{canceled, providerError}, proto.CompactionFailed, "model unavailable"},
+		{"nonempty result after cancellation notice", "", []string{canceled, `{"type":"result","subtype":"success","is_error":false,"result":"Not enough messages to compact"}`}, proto.CompactionFailed, "Not enough messages to compact"},
+		{"model text", "", []string{`{"type":"assistant","message":{"model":"example-model","content":[{"type":"text","text":"Compaction canceled."}]}}`, emptyResult}, proto.CompactionFailed, fallback},
+		{"success", "", []string{`{"type":"system","subtype":"compact_boundary","compact_metadata":{"post_tokens":1234}}`, emptyResult}, proto.CompactionDone, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n := codexTestNode(t)
+			in := &stdinBuf{}
+			p := viewErrorsClaude(t, n, in)
+			start := func() {
+				t.Helper()
+				if _, err := nodeCall(t, n, "assistant.compact", map[string]any{"session_id": p.id, "lang": tc.locale}); err != nil {
+					t.Fatal(err)
+				}
+				if st, _ := n.state.get(p.id); st.Compaction == nil || st.Compaction.State != proto.CompactionRunning {
+					t.Fatalf("after starting: %+v", st.Compaction)
+				}
+			}
+			start()
+			if !strings.Contains(in.String(), `"/compact"`) {
+				t.Fatalf("no /compact written: %s", in.String())
+			}
+			idleCompactStream(n, p, tc.lines...)
+			if st, _ := n.state.get(p.id); st.Compaction == nil || st.Compaction.State != tc.state || st.Compaction.Error != tc.text || st.Compaction.FinishedAt == nil {
+				t.Fatalf("after result: %+v, want %s with %q", st.Compaction, tc.state, tc.text)
+			}
+			start()
+			idleCompactStream(n, p, emptyResult)
+			if st, _ := n.state.get(p.id); st.Compaction == nil || st.Compaction.State != proto.CompactionFailed || st.Compaction.Error != fallback {
+				t.Fatalf("next compaction inherited the previous result: %+v", st.Compaction)
+			}
+		})
+	}
+}
+
 func TestColdAssistantCompactionUsesCurrentManagedWindow(t *testing.T) {
 	f := cliTestBash(t)
 	f.fakeLaunch(t)
@@ -222,7 +274,7 @@ func TestHandoffReadsTheLastSummaryAndWhatCameAfter(t *testing.T) {
 		{Seq: 8, Role: "system", Kind: proto.KindNotice, Text: "提示"},
 		{Seq: 9, Role: "user", Kind: proto.KindText, Text: "<persona-context kind=\"context\" title=\"接上旧主对话\" url=\"\">\n更早的\n</persona-context>\n<persona-context>\n快照\n</persona-context>\n"},
 	}
-	got := recentTurns(items, 4)
+	got := recentTurns(items, 4, false)
 	if len(got) != 2 || got[0] != (HandoffTurn{Role: "user", Text: "之后的问题"}) || got[1].Role != "assistant" ||
 		len([]rune(got[1].Text)) != handoffTurnMax+1 {
 		t.Fatalf("recent: %+v", got)
@@ -231,13 +283,50 @@ func TestHandoffReadsTheLastSummaryAndWhatCameAfter(t *testing.T) {
 	for i := range 40 {
 		many = append(many, proto.Item{Seq: i + 1, Role: "user", Kind: proto.KindText, Text: strings.Repeat("字", 700)})
 	}
-	got = recentTurns(many, 0)
+	got = recentTurns(many, 0, false)
 	total := 0
 	for _, t := range got {
 		total += len([]rune(t.Text))
 	}
 	if len(got) == 0 || len(got) > handoffTurns || total > handoffRecentMax || got[len(got)-1].Text != many[39].Text {
 		t.Fatalf("bounded, newest kept: %d messages, %d characters", len(got), total)
+	}
+}
+
+// With skip_background (assistant.main_handoff_skips_background) the recent messages a new main conversation carries
+// are the owner's own exchanges: a round the owner did not start (here supervision and a patrol) is left out with the
+// replies and tools it ran; without it, every round's text is carried as before.
+func TestHandoffCanLeaveTheBackgroundRoundsOut(t *testing.T) {
+	items := []proto.Item{
+		{Seq: 1, Role: "user", Kind: proto.KindText, Text: "plan the trip", ClientMsgID: "m1"},
+		{Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "Here is a plan."},
+		{Seq: 3, Role: "user", Kind: proto.KindText, Text: "check the build task", Source: &proto.MessageSource{Kind: proto.SourceSupervision}},
+		{Seq: 4, Role: "assistant", Kind: proto.KindToolUse, Text: "tool"},
+		{Seq: 5, Role: "user", Kind: proto.KindToolResult, Text: "result"},
+		{Seq: 6, Role: "assistant", Kind: proto.KindText, Text: "The build task is on track."},
+		{Seq: 7, Role: "user", Kind: proto.KindText, Text: "daily check", Source: &proto.MessageSource{Kind: proto.SourcePatrol}},
+		{Seq: 8, Role: "assistant", Kind: proto.KindText, Text: "Nothing new."},
+		{Seq: 9, Role: "user", Kind: proto.KindText, Text: "book the hotel", ClientMsgID: "m2"},
+		{Seq: 10, Role: "assistant", Kind: proto.KindText, Text: "Booked."},
+	}
+	text := func(turns []HandoffTurn) []string {
+		var out []string
+		for _, turn := range turns {
+			out = append(out, turn.Text)
+		}
+		return out
+	}
+	all := text(recentTurns(items, 0, false))
+	if want := []string{"plan the trip", "Here is a plan.", "check the build task", "The build task is on track.", "daily check", "Nothing new.", "book the hotel", "Booked."}; strings.Join(all, "|") != strings.Join(want, "|") {
+		t.Fatalf("every round: %q", all)
+	}
+	own := text(recentTurns(items, 0, true))
+	if want := []string{"plan the trip", "Here is a plan.", "book the hotel", "Booked."}; strings.Join(own, "|") != strings.Join(want, "|") {
+		t.Fatalf("the owner's own: %q", own)
+	}
+	// a round that started before the last summary is still followed past it: its reply is left out too
+	if own := text(recentTurns(items, 4, true)); strings.Join(own, "|") != "book the hotel|Booked." {
+		t.Fatalf("after the summary: %q", own)
 	}
 }
 

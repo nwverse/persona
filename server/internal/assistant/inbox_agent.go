@@ -412,11 +412,12 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 	}
 	b.sortQueued(queued)
 	type job struct {
-		it      *InboxItem
-		todoID  string
-		chat    string
-		prompt  func(*prompts.KBContext, bool, []prompts.InboxHandoffTarget) string
-		carried int // the agent's told count when the first message was made: it carries the notes queued up to it
+		it          *InboxItem
+		todoID      string
+		chat        string
+		styleTarget ownerStyleTarget
+		prompt      func(*prompts.KBContext, bool, []prompts.InboxHandoffTarget, ownerStyleGuidance) string
+		carried     int // the agent's told count when the first message was made: it carries the notes queued up to it
 		// Reservation fields let a per-start policy veto return this item to queued without consuming an outward start.
 		turn, previousTurn, previousState string
 		contentVersion                    string
@@ -450,12 +451,20 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 		todoID := it.Agent.TodoID
 		a := b.inboxAgentForIn(it, owner, linked[todoID], larkDefault, loc, language)
 		a.ReplyPolicy = replyPolicyItemApplies(replyPolicy, it)
-		a.KnowledgeDir = s.kb.dir // the heading of what the knowledge base knows names where it is
+		a.KnowledgeDir = s.knowledge.Dir() // the heading of what the knowledge base knows names where it is
 		turn := rand.Text()
 		it.Agent.ProcessingTurn = turn
-		jobs = append(jobs, job{it: it, todoID: todoID, chat: b.kbChatOf(it), prompt: func(kbc *prompts.KBContext, allowKBContext bool, targets []prompts.InboxHandoffTarget) string {
+		jobs = append(jobs, job{it: it, todoID: todoID, chat: b.kbChatOf(it), styleTarget: b.ownerStyleTargetLocked(it), prompt: func(kbc *prompts.KBContext, allowKBContext bool, targets []prompts.InboxHandoffTarget, style ownerStyleGuidance) string {
 			if allowKBContext {
-				a.KnowledgeDir = s.kb.dir // the heading of what the knowledge base knows names where it is
+				a.KnowledgeDir = s.knowledge.Dir() // the heading of what the knowledge base knows names where it is
+				if len(style.Samples) > 0 {
+					a.OwnerStyleSamples = style.Samples
+					a.OwnerStyleTag = newOwnerStyleTag(style.Samples, style.Profile)
+				}
+				if style.Profile != "" {
+					a.OwnerStyleProfile = style.Profile
+					a.OwnerStyleProfileTag = newOwnerStyleProfileTag(a.OwnerStyleTag, style.Samples, style.Profile)
+				}
 			}
 			a.KB = kbc
 			a.HandoffTargets = targets
@@ -522,16 +531,25 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 				promptAgent := b.inboxAgentForIn(j.it, owner, linked[a.TodoID], larkDefault, loc, language)
 				promptAgent.ReplyPolicy = replyPolicyItemApplies(jobCfg.ReplyPolicy, j.it)
 				if allowKBContext {
-					promptAgent.KnowledgeDir = s.kb.dir
+					promptAgent.KnowledgeDir = s.knowledge.Dir()
 				}
 				turn := j.turn
 				j.todoID = a.TodoID
 				j.chat = b.kbChatOf(j.it)
+				j.styleTarget = b.ownerStyleTargetLocked(j.it)
 				j.carried = a.told
 				j.contentVersion = replyPolicyContentVersion(j.it)
-				j.prompt = func(kbc *prompts.KBContext, allowKBContext bool, targets []prompts.InboxHandoffTarget) string {
+				j.prompt = func(kbc *prompts.KBContext, allowKBContext bool, targets []prompts.InboxHandoffTarget, style ownerStyleGuidance) string {
 					if allowKBContext {
-						promptAgent.KnowledgeDir = s.kb.dir
+						promptAgent.KnowledgeDir = s.knowledge.Dir()
+						if len(style.Samples) > 0 {
+							promptAgent.OwnerStyleSamples = style.Samples
+							promptAgent.OwnerStyleTag = newOwnerStyleTag(style.Samples, style.Profile)
+						}
+						if style.Profile != "" {
+							promptAgent.OwnerStyleProfile = style.Profile
+							promptAgent.OwnerStyleProfileTag = newOwnerStyleProfileTag(promptAgent.OwnerStyleTag, style.Samples, style.Profile)
+						}
 					}
 					promptAgent.KB = kbc
 					promptAgent.HandoffTargets = targets
@@ -554,14 +572,20 @@ func (s *Service) startInboxAgents(ctx context.Context, cfg InboxAgentConfig, on
 			continue
 		}
 		var kbc *prompts.KBContext
-		if allowKBContext && j.chat != "" {
-			kbc = s.kbChatContext(ctx, j.chat)
+		var style ownerStyleGuidance
+		if allowKBContext {
+			if j.chat != "" {
+				kbc = s.knowledge.ChatContext(ctx, j.chat)
+			}
+			if !j.styleTarget.empty() {
+				style = s.ownerStyleGuidanceWithVisibility(ctx, j.styleTarget, jobCfg.Visibility)
+			}
 		}
 		targets := s.inboxPromptHandoffTargets(ctx, j.todoID)
 		cctx, cancel := context.WithTimeout(ctx, inboxAgentStartWait)
 		promptCfg := cfg
 		promptCfg.ReadProfile = jobCfg.Agent.ReadProfile // the profile that actually governed this rebuilt prompt
-		machineID, sessionID, err := s.startInboxAgentAuthorized(cctx, promptCfg, j.it, j.prompt(kbc, allowKBContext, targets), j.contentVersion, j.turn)
+		machineID, sessionID, err := s.startInboxAgentAuthorized(cctx, promptCfg, j.it, j.prompt(kbc, allowKBContext, targets, style), j.contentVersion, j.turn)
 		cancel()
 		if errors.Is(err, errInboxStartAuthorization) {
 			// No outward session was created. Return the reservation to queued without consuming its attempt budget.
@@ -687,21 +711,29 @@ func (s *Service) startInboxAgentAuthorized(ctx context.Context, cfg InboxAgentC
 
 // definiteStartError says a start refusal means nothing began on the node and a retry cannot help: no computer
 // (before the call or the hub's no_device answer), a computer still pending confirmation, Claude Code or the
-// launcher missing, or a node that must be updated first. Anything else (a timeout, a dropped RPC, an offline or
-// waking machine, an unknown error) leaves the result unknown and is retried.
+// launcher missing, an incompatible launcher for origin:inbox, or a node that must be updated first. Anything else
+// (a timeout, a dropped RPC, an offline or waking machine, an unknown error) leaves the result unknown and is retried.
 func definiteStartError(err error) bool {
-	if errors.Is(err, errNoInboxMachine) || errors.Is(err, ErrNoDevice) {
+	if errors.Is(err, errNoInboxMachine) || errors.Is(err, ErrNoDevice) || errors.Is(err, errInboxLauncherIncompatible) {
 		return true
 	}
 	var re *rpc.Error
 	if errors.As(err, &re) {
 		switch re.Code {
 		case proto.CodeNoMachine, proto.CodeMachinePending, proto.CodeClaudeMissing,
-			proto.CodeLauncherMissing, proto.CodeNodeOutdated:
+			proto.CodeLauncherMissing, proto.CodeLauncherIncompatible, proto.CodeNodeOutdated:
 			return true
 		}
 	}
 	return false
+}
+
+func isLauncherIncompatibleError(err error) bool {
+	if errors.Is(err, errInboxLauncherIncompatible) {
+		return true
+	}
+	var re *rpc.Error
+	return errors.As(err, &re) && re.Code == proto.CodeLauncherIncompatible
 }
 
 // requeueAgentStart settles an agent whose start answered without a conversation. A definite refusal fails it at
@@ -719,7 +751,9 @@ func (s *Service) requeueAgentStart(ctx context.Context, a *InboxAgent, err erro
 	}
 	a.RetryAfter = nil
 	a.State = AgentFailed
-	if !definite && canRetry { // retried until the attempts were spent
+	if isLauncherIncompatibleError(err) {
+		a.Error = i18n.T(s.lang(ctx), "assistant-inbox_agent.launcher_incompatible")
+	} else if !definite && canRetry { // retried until the attempts were spent
 		a.Error = i18n.T(s.lang(ctx), "assistant-inbox_agent.start_gave_up")
 	} else {
 		a.Error = i18n.T(s.lang(ctx), "assistant-inbox_agent.start_failed")

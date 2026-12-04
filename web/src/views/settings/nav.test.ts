@@ -125,11 +125,16 @@ describe("settings sidebar groups", () => {
       [t("ui-look.agent_icon_backdrop"), "agent-icon-backdrop"],
       [t("ui-look.agent_engine_badge"), "agent-engine-badge"],
       [t("ui-look.sidebar_icons"), "sidebar-icons"],
+      [t("ui-look.turn_loading_icon"), "turn-loading-icon"],
+      [t("ui-look.turn_loading_surface"), "turn-loading-surface"],
     ]) {
       const groups = searchSettings(query).groups;
       expect(groups).toContainEqual(expect.objectContaining({ tab: "appearance", anchor }));
       expect(groups.some((g) => (g.tab === "general" || g.tab === "advanced") && g.anchor === anchor)).toBe(false);
     }
+    const wsLabel = t("settings-webshell.label");
+    expect(searchSettings(wsLabel, false, undefined, false).groups.some((g) => g.anchor === "web-shell")).toBe(false);
+    expect(searchSettings(wsLabel, false, undefined, true).groups).toContainEqual(expect.objectContaining({ tab: "appearance", group: wsLabel, anchor: "web-shell" }));
   });
 
   it("redirects legacy connectors/channels/extensions/sources routes into integrations when integrations_v2 is on", () => {
@@ -237,6 +242,7 @@ describe("settings sidebar groups", () => {
     expect(searchSettings("邮箱", true).groups).toContainEqual(expect.objectContaining({ tab: "integrations", anchor: "mail", sub: "builtin:mail" }));
     expect(searchSettings("扩展市场", true).groups).toContainEqual(expect.objectContaining({ tab: "integrations", anchor: "market", sub: "-market" }));
     expect(searchSettings("以你的名义发出", true).groups).toContainEqual(expect.objectContaining({ tab: "integrations", anchor: "sent", sub: "-sent" }));
+    expect(searchSettings(t("settings-labs.integrations_v2_title"), true).groups.some((g) => g.tab === "labs")).toBe(false);
   });
 
   // audit item 66: the hub's own page was a hard-coded lowercase "hub", and Models and Knowledge selection shared a mark
@@ -303,6 +309,8 @@ describe("settings search", () => {
     finds(t("ui-look.agent_icon_backdrop"), "appearance", "agent-icon-backdrop");
     finds(t("ui-look.agent_engine_badge"), "appearance", "agent-engine-badge");
     finds(t("ui-look.sidebar_icons"), "appearance", "sidebar-icons");
+    finds(t("ui-look.turn_loading_icon"), "appearance", "turn-loading-icon");
+    finds(t("ui-look.turn_loading_surface"), "appearance", "turn-loading-surface");
     finds(t("settings.theme_dark"), "appearance", "theme");
     finds(t("settings.reply_motion"), "general", "reply-motion");
     finds(t("settings.disconnect_browser"), "general", "disconnect");

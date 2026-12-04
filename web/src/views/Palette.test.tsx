@@ -146,6 +146,21 @@ describe("a page's words", () => {
       await initI18n("zh-Hans");
     }
   });
+  it("find the Meetings page for starting one, in either language (the iPhone's Start Meeting)", async () => {
+    const places = [
+      { key: "meetings", title: t("sidebar.nav_meetings"), icon: "users" as const, to: { name: "home" } as const, words: placeWords("meetings") },
+      { key: "kb", title: t("sidebar.nav_kb"), icon: "list" as const, to: { name: "home" } as const, words: placeWords("kb") },
+    ];
+    expect(placeHits(places, "开始会议").map((h) => h.key)).toEqual(["p:meetings"]);
+    expect(placeHits(places, "会议")[0]?.key).toBe("p:meetings");
+    await initI18n("en");
+    try {
+      expect(placeHits(places, "start meeting").map((h) => h.key)).toEqual(["p:meetings"]);
+      expect(placeHits(places, "minutes").map((h) => h.key)).toEqual(["p:meetings"]);
+    } finally {
+      await initI18n("zh-Hans");
+    }
+  });
 });
 
 // A Persona chat's line under its title said "Persona · ~/.persona/assistant", the same folder for every chat and an
@@ -182,6 +197,64 @@ describe("a Persona chat in the search", () => {
       expect(html).toMatch(/群里的发布计划<\/span>(?:(?!<\/button>).)*>Persona<\/span>/s);
     } finally {
       Object.assign(getState(), { assistant: kept });
+    }
+  });
+  it("badges archived Agent hits in search results", () => {
+    const archived: Session = {
+      machine_id: "m1",
+      session_id: "arch-1",
+      title: "Quarterly release",
+      cwd: "/work/repo",
+      status: "offline",
+      state: "offline",
+      agent: "codex",
+      archived: true,
+      updated_at: "2026-11-10T09:00:00Z",
+    };
+    const kept = getState().sessions;
+    Object.assign(getState(), { sessions: { m1: [archived] } });
+    try {
+      vi.stubGlobal("document", { body: {} });
+      openPalette("jump");
+      setPaletteQuery("Quarterly");
+      const html = renderToStaticMarkup(
+        <Palette
+          open
+          onClose={() => {}}
+          onNewAgent={() => {}}
+          query="Quarterly"
+          sessions={[archived]}
+          machines={[{ id: "m1", name: "Workstation", online: true }]}
+          assistant={null}
+          interactions={[]}
+          inboxItems={[]}
+          runtimeSearch={{
+            query: "Quarterly",
+            hits: [{ session: archived, score: 99 }],
+            loaded: true,
+            loading: false,
+            loadingMore: false,
+            error: "",
+            moreError: "",
+            hasMore: false,
+            total: 1,
+            expired: false,
+            supported: true,
+            retryable: true,
+            enabled: true,
+            fallback: false,
+            Notice: undefined,
+            mergeHits: undefined,
+            retry: () => {},
+            more: () => {},
+          }}
+        />,
+      );
+      expect(html).toContain("Quarterly release");
+      expect(html).toContain("data-archived-badge");
+      expect(html).toContain(t("palette.archived"));
+    } finally {
+      Object.assign(getState(), { sessions: kept });
     }
   });
 });

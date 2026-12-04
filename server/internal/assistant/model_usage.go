@@ -31,36 +31,66 @@ func (s *Service) modelUsageStore() modelUsageStore {
 // call added to the day's counts. A call that never ran (paused, nothing configured) or was stopped by its caller
 // (shutdown, an abandoned request; as kbCountedModel does) is neither.
 func (s *Service) countedClient(purpose, operation, provider string, c ai.Config) *ai.Client {
+	return s.countedClientWithHealth(purpose, operation, provider, c,
+		purposeHealthKey{Purpose: purpose, Provider: provider, Model: c.Model}, false, 0, false)
+}
+
+func (s *Service) countedClientWithHealth(purpose, operation, provider string, c ai.Config, healthKey purposeHealthKey, isProbe bool, probeToken uint64, degradedPassthrough bool) *ai.Client {
 	route := "api"
 	if c.RunLauncher != "" {
 		route = "cli"
 	} else if c.ViaMachine != "" {
 		route = "api_via_node"
 	}
-	return s.aiClient(c).WithResult(func(reply ai.Reply, err error) {
+	client := s.aiClient(c)
+	if isProbe {
+		client = client.WithPanicCleanup(func() {
+			s.purposeHealth.releaseProbe(healthKey, probeToken)
+		})
+	}
+	return client.WithCallResult(func(reply ai.Reply, err error, shortBudget bool) {
 		u := reply.Usage
 		var cliQuota *modelQuotaError
 		var cliRateLimit *modelRateLimitError
 		cliRan := errors.As(err, &cliQuota) || errors.As(err, &cliRateLimit)
 		paused, _ := modelPaused(err)
 		if u == (ai.Usage{}) && ((paused && !cliRan) || ai.IsNotConfigured(err) || errors.Is(err, context.Canceled)) {
+			if isProbe {
+				s.purposeHealth.releaseProbe(healthKey, probeToken)
+			}
 			return
 		}
+		// Best-effort calls with a short timeout budget (< ai.MinNormalTimeoutBudget) have a
+		// fallback on deadline expiry: log them distinctly as timeout_fallback without counting
+		// toward model_usage.failures or purpose_circuit trips (mirroring ai/limit.go).
+		bestEffortTimeout := shortBudget && errors.Is(err, context.DeadlineExceeded)
+		if bestEffortTimeout {
+			if isProbe {
+				s.purposeHealth.releaseProbe(healthKey, probeToken)
+			}
+		} else {
+			s.purposeHealth.record(healthKey, err, isProbe, probeToken, degradedPassthrough, s.logf)
+		}
 		result := "ok"
-		if err != nil {
+		if bestEffortTimeout {
+			result = "timeout_fallback"
+		} else if err != nil {
 			result = "error"
 		}
 		model := cmp.Or(reply.Model, c.Model)
 		s.logf("model_usage purpose=%q operation=%q route=%s provider=%q model=%q result=%s usage_reported=%t input_tokens=%d output_tokens=%d cache_read_input_tokens=%d cache_creation_input_tokens=%d%s",
 			purpose, operation, route, provider, model, result, u != (ai.Usage{}),
 			u.InputTokens, u.OutputTokens, u.CacheReadInputTokens, u.CacheCreationInputTokens, modelUsageError(err))
+		if bestEffortTimeout && u == (ai.Usage{}) {
+			return
+		}
 		st := s.modelUsageStore()
 		if st == nil {
 			return
 		}
 		at := time.Now()
 		call := db.ModelCall{Purpose: purpose, Route: route, Provider: provider, Model: model,
-			Failed: err != nil, InputTokens: int64(u.InputTokens), OutputTokens: int64(u.OutputTokens),
+			Failed: err != nil && !bestEffortTimeout, InputTokens: int64(u.InputTokens), OutputTokens: int64(u.OutputTokens),
 			CacheReadInputTokens: int64(u.CacheReadInputTokens), CacheCreationInputTokens: int64(u.CacheCreationInputTokens)}
 		s.startEventWrite(func() {
 			ctx, cancel := context.WithTimeout(s.runCtx(), db.BackgroundWriteTimeout)

@@ -57,6 +57,8 @@ describe("the Extensions and Connectors pages boundary", () => {
     const settings = readFileSync(new URL("../Settings.tsx", import.meta.url), "utf8");
     expect(settings).toMatch(/const Extensions = lazyPage\(\(\) => import\("\.\/settings\/Extensions"\)\.then\(\(m\) => m\.Extensions\)\)/);
     expect(settings).toMatch(/const Connectors = lazyPage\(\(\) => import\("\.\/settings\/Connectors"\)\.then\(\(m\) => m\.Connectors\)\)/);
+    expect(settings).toMatch(/const ChannelList = lazyPage\(\(\) => import\("\.\/settings\/Channels"\)/);
+    expect(settings).not.toMatch(/^import\s[^;]*from "\.\/settings\/Channels"/m);
     expect(settings).toMatch(/const Integrations = lazyPage\(\(\) => import\("\.\/settings\/Integrations"\)\.then\(\(m\) => m\.Integrations\)\)/);
     // the pages render through these in Settings.navigation / Settings.groups tests (loadPages)
   });
@@ -78,7 +80,7 @@ describe("the Extensions and Connectors pages boundary", () => {
     expect(settings).toMatch(/const LabsSettings = lazyPage\(\(\) => import\("\.\/settings\/Labs"\)/);
     for (const path of ["views/SidebarParts.tsx", "lib/labs-catalog.ts", "lib/labs-seen.ts"]) {
       const source = readFileSync(new URL(path, root), "utf8");
-      expect(source, path).not.toMatch(/^import\s+(?!type\b)[^;]*from\s+["'][^"']*\/(?:Labs|ConfigurationForm|labs-seen-write|labs-(?:work-guide|terminal|todos-v2|integrations-v2|timeline-highlights|agents-highlights))["']/m);
+      expect(source, path).not.toMatch(/^import\s+(?!type\b)[^;]*from\s+["'][^"']*\/(?:Labs|ConfigurationForm|labs-seen-write|labs-(?:terminal|todos-v2|integrations-v2|timeline-highlights|agents-highlights))["']/m);
     }
   });
 });

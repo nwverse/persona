@@ -8,7 +8,10 @@ registerHooks({
  resolve(specifier,context,next){
   if(context.parentURL?.endsWith('/EntryAbility.ets')){
    if(specifier==='../core/WireCompatibility')return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
+   if(specifier==='../core/ContinuationState')return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
    if(specifier==='../core/XiaoYiRoutes')return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
+   if(specifier==='../core/NativeShortcuts')return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
+   if(specifier==='../core/HomeShortcuts')return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
    if(specifier==='../models/Wire')return {url:new URL(specifier+'.ets',context.parentURL).href,shortCircuit:true};
    return {url:'ability-test:'+specifier,shortCircuit:true};
   }
@@ -18,24 +21,49 @@ registerHooks({
   if(url.startsWith('ability-test:'))return {format:'module',shortCircuit:true,source:`const s=globalThis.__personaAbilityTest;
    export const phoneTextSize={attach(){},refresh(scale){s.fontScale=scale;},detach(){}};
    export const phonePasswordLogin={receive(uri){if(!s.expectPasswordReturn || uri!==s.expectPasswordReturn)return false;s.receivedPasswordReturn=uri;return true;}};
-   export const AbilityConstant={},ConfigurationConstant={ColorMode:{COLOR_MODE_LIGHT:1,COLOR_MODE_DARK:2,COLOR_MODE_NOT_SET:0}},Want={},common={};
-   export class UIAbility {context={config:{fontSizeScale:1},resourceManager:{},getApplicationContext:()=>({setColorMode(){}})}}
-   export const window={};export const Strings={bind(){},refresh(){}};
+   export const AbilityConstant={MemoryLevel:{MEMORY_LEVEL_MODERATE:0,MEMORY_LEVEL_LOW:1,MEMORY_LEVEL_CRITICAL:2}},ConfigurationConstant={ColorMode:{COLOR_MODE_LIGHT:1,COLOR_MODE_DARK:2,COLOR_MODE_NOT_SET:0}},Want={},common={};
+   export const appMemoryOptimizer={async evictFilePages(files){s.evictedPages=(s.evictedPages||[]).concat(files);},async evictModuleFilePages(modules){s.evictedModules=(s.evictedModules||[]).concat(modules);}};
+   export const nativeMemoryOptimizer={handleMemoryLevel(level,evictFiles,evictModules){if(level>=1 && evictFiles)evictFiles(['libpersona_core_ohos.so','libpersona_ssh.so','libpersona_ssh_core.so']).catch(()=>{});if(level>=2 && evictModules)evictModules(['entry']).catch(()=>{});}};
+   export function registerNativeCoreProjections(){s.nativeCoreRegistered=(s.nativeCoreRegistered||0)+1;return [];}
+   export function clearNativeCoreCaches(){s.nativeCoreCachesCleared=(s.nativeCoreCachesCleared||0)+1;}
+   export const rpc={};
+   export class UIAbility {context={config:{fontSizeScale:1},resourceManager:{},getApplicationContext:()=>({setColorMode(){}})};callee={on(m,cb){s.callees=s.callees||{};s.callees[m]=cb;},off(m){if(s.callees)delete s.callees[m];}};}
+   export const window={};export const Strings={bind(){},refresh(){}};export const tr=(k)=>k;
    export const XiaoYiRuntimeContext={bind(){s.contextBound=(s.contextBound||0)+1;}};
    export const IntentSuggestionsService={async clearAll(){s.suggestionsCleared=(s.suggestionsCleared||0)+1;},scheduleStatusShare(ctx,p,w){s.scheduledSuggestions=s.scheduledSuggestions||[];s.scheduledSuggestions.push({ctx,p,w});},resetSchedule(){s.suggestionsScheduleReset=(s.suggestionsScheduleReset||0)+1;}};
+   export const clearHomeShortcutsOnForget=async()=>{};export const readCachedRecentChatShortcutsSync=()=>[];export const syncHomeShortcutsFromModel=()=>{};export const nativeHomeShortcuts={async loadRecentChats(){return [];}};
+   export const cancelWorkSchedulerOnForget=async()=>{};export const nativeWorkScheduler={schedulePeriodicRefresh(){return true;},cancelPeriodicRefresh(){return true;},async peekReconcileNeededOnResume(){return undefined;},async clearReconcileNeededOnResume(){},async consumeReconcileNeededOnResume(){return undefined;}};
+   export const nativeHandPreference={async attach(){},detach(){},onBackground(){},onForeground(){}};
+   export const nativeReadAloud={async shutdown(){s.readAloudShutdowns=(s.readAloudShutdowns||0)+1;}};
+   export const nativeHarmonyShare={suspend(){s.harmonyShareSuspended=(s.harmonyShareSuspended||0)+1;},resume(){s.harmonyShareResumed=(s.harmonyShareResumed||0)+1;},unregisterAll(){s.harmonyShareUnregistered=(s.harmonyShareUnregistered||0)+1;}};
+   export const refreshWidgetFromModelNow=async()=>{s.widgetRefreshes=(s.widgetRefreshes||0)+1;};export const drainPendingWidgetTodoToggles=async()=>0;export const prunePendingWidgetTogglesForHub=async()=>{};
+   export const clipboardOfferWatcher={onBackground(){},async onForeground(){}};
+   export const documentScanBridge={cancelActive(){}};
    export const ShareReceiver={isShareWant(w){return w?.action==='ohos.want.action.sendData';},async parseWant(w){const t=w?.parameters?.text||'';return t?{hasContent:true,title:'',text:t,url:'',draftText:t,route:{dest:'share',profile:'',manager:'',machine:'',session:'',autoStart:false,text:t,title:'',url:''}}:{hasContent:false,title:'',text:'',url:'',draftText:''};}};
    export const nativeMeetingServices={async initialize(){s.meetingRefreshes=(s.meetingRefreshes||0)+1},setRecordingEvent(){},
      receive(parameters){if(parameters.personaMeetingType==='persona.meeting.reminder' && parameters.occurrence)s.meetingOpens=(s.meetingOpens||0)+1}};
    export const NOTIFICATION_ACTION='persona.notification.OPEN';export const nativeNotifications={refresh:()=>s.query};
-   export const LIVE_VIEW_ACTION='persona.liveview.OPEN';export const nativeLiveView={async stopNow(){}};
-   export const deviceFeatures={async background(){},async foreground(){}};
+   export const LIVE_VIEW_ACTION='persona.liveview.OPEN';export const LIVE_VIEW_BACKGROUND_GRACE_MS=15000;
+   export const nativeLiveView={setBackgroundGraceMs(){},async startOrUpdateRecording(){},async stopRecording(){},async receiveFleetEvent(){},async stopNow(){}};
+   export const DeviceFeatures={onVoiceLifecycle:undefined};
+   export const deviceFeatures={voiceActive:false,async background(){},async foreground(){},async stopBackgroundVoiceIfCancelled(){}};
+   export const UrgentCallCenter={onUrgentCallLifecycle:undefined};
+   export const urgentCallCenter={hasActiveCall(){return false;},async hangUp(){s.urgentCallHangups=(s.urgentCallHangups||0)+1;}};
+   export const nativeVoipCall={async cleanup(){s.voipCleanups=(s.voipCleanups||0)+1;}};
    export const NativeDictation={cancelActive(){s.dictationStops++;}};
-   export const KnowledgeRecording={async backgroundAll(){s.recordingStops++;}};
+   export const KnowledgeRecording={onRecordingLiveEvent:undefined,onUploadLifecycle:undefined,hasActiveCapture(){return false;},async backgroundAll(){s.recordingStops++;}};
+   export const NativeRecording={onCaptureLifecycle:undefined,onPlaybackLifecycle:undefined};
+   export const TranscriptModel={snapshotPacker:undefined};
+   export const packTranscriptSnapshot=async()=>'{}';
+   export const HubTransport={setSessionPathPreference(){}};
+   export const nativeNetResilience={subscribe(){return()=>{};},start(){},stop(){}};
+   export const nativeBackgroundContinuity={initialize(){},onTaskCancelled(){return()=>{};},hasActiveMode(){return false;},async acquireContinuousTask(){return false;},async releaseContinuousTask(){},async runWithSuspendDelay(_r,fn){s.suspendDelays=(s.suspendDelays||0)+1;await fn();},async stopAll(){}};
+   export const nativePushKit={async initialize(){return false;},shutdown(){}};
    export const deviceLook={async initialize(){},async bind(owner){if(owner===undefined)s.lookUnbinds++;}};
    export const nativeEnvironment={update(){},bindWindow(){},unbindWindow(){}};
-   export const AgentViewCore={fallback:null};export function nativeAgentViews(input){return input;}
-   export const ClientModel={registerForgetHook(fn){s.forgetHook=fn;},registerStatusHook(fn){s.statusHook=fn;}};
-   export const client={get ready(){return s.ready;},set ready(value){s.ready=value;},appearance:0,get language(){return s.language;},announceLanguage(){s.localeAnnouncements++;},error:'',initialize:()=>s.init,activateForeground(){s.activated++;},async foregrounded(){s.foregrounded++;},async background(){s.background++;},async shutdown(){s.background++;},async openNotification(target){s.notifications.push(target);},openXiaoYiRoute(route){s.xiaoYiRoutes.push(route);}};
+   export const AgentViewCore={fallback:null};export function nativeAgentViews(input){return input;}export function clearAgentListSortCaches(){}
+   export const ClientModel={registerForgetHook(fn){s.forgetHooks=s.forgetHooks||[];s.forgetHooks.push(fn);s.forgetHook=async(id,ctx)=>{for(const h of s.forgetHooks)await h(id,ctx);};},registerStatusHook(fn){s.statusHooks=s.statusHooks||[];s.statusHooks.push(fn);s.statusHook=(p,w,ctx)=>{for(const h of s.statusHooks)h(p,w,ctx);};},registerMemoryTrimHook(fn){s.memoryTrimHooks=s.memoryTrimHooks||[];s.memoryTrimHooks.push(fn);},registerModelSyncHook(fn){s.modelSyncHooks=s.modelSyncHooks||[];s.modelSyncHooks.push(fn);}};
+   export const client={get ready(){return s.ready;},set ready(value){s.ready=value;},appearance:0,get language(){return s.language;},announceLanguage(){s.localeAnnouncements++;},error:'',demo:false,connected:false,profile:{id:'',manager:''},profiles:[],initialize:()=>s.init,activateForeground(){s.activated++;},async foregrounded(){s.foregrounded++;},async background(){s.background++;},suspendBackgroundTransport(){},async shutdown(){s.background++;},async openNotification(target){s.notifications.push(target);},openXiaoYiRoute(route){s.xiaoYiRoutes.push(route);},async reconcileWrites(){},queueContinuation(){},setPushRouteRegistered(){},handleNetworkResilienceEvent(){},trimMemory(level){s.trimmedMemory=(s.trimmedMemory||[]);s.trimmedMemory.push(level);}};
   `};
   if(url.endsWith('.ets')||url.endsWith('.ts'))return {format:'module',shortCircuit:true,source:stripTypeScriptTypes(readFileSync(new URL(url),'utf8').replace(/@ObservedV2\s*/g,'').replace(/@Trace\s+/g,''))};
   return next(url,context);
@@ -43,7 +71,7 @@ registerHooks({
 });
 const {default:EntryAbility}=await import('../entry/src/main/ets/entryability/EntryAbility.ets');
 const turn=()=>new Promise(resolve=>setTimeout(resolve,0));
-function reset(){Object.assign(state,{ready:true,foregrounded:0,background:0,activated:0,recordingStops:0,dictationStops:0,lookUnbinds:0,localeAnnouncements:0,language:'default',notifications:[],xiaoYiRoutes:[],scheduledSuggestions:[],suggestionsScheduleReset:0,query:Promise.resolve(),init:Promise.resolve()});}
+function reset(){Object.assign(state,{ready:true,foregrounded:0,background:0,activated:0,recordingStops:0,dictationStops:0,lookUnbinds:0,localeAnnouncements:0,language:'default',notifications:[],xiaoYiRoutes:[],scheduledSuggestions:[],suggestionsScheduleReset:0,harmonyShareSuspended:0,harmonyShareResumed:0,harmonyShareUnregistered:0,forgetHooks:[],statusHooks:[],query:Promise.resolve(),init:Promise.resolve()});}
 test('a foreground permission query cannot reopen a connection after background or destroy',async()=>{
  for(const stop of ['onBackground','onDestroy']){
   reset();let release;state.query=new Promise(resolve=>release=resolve);const ability=new EntryAbility();ability.onForeground();ability[stop]();release();await turn();
@@ -145,4 +173,32 @@ test('EntryAbility registers XiaoYi forget/status hooks onCreate and resets sugg
  assert.deepEqual(state.scheduledSuggestions, [{ ctx, p: 2, w: 1 }]);
  ability.onDestroy();
  assert.equal(state.suggestionsScheduleReset, 1);
+ assert.equal(state.harmonyShareUnregistered, 1);
+});
+
+test('EntryAbility suspends HarmonyShare onBackground, resumes onForeground, and unregisters onDestroy', () => {
+ reset();
+ const ability = new EntryAbility();
+ ability.onCreate({}, {});
+ ability.onBackground();
+ assert.equal(state.harmonyShareSuspended, 1);
+ assert.equal(state.harmonyShareUnregistered, 0);
+ assert.equal(state.suspendDelays >= 1, true);
+ ability.onForeground();
+ assert.equal(state.harmonyShareResumed, 1);
+ ability.onDestroy();
+ assert.equal(state.harmonyShareUnregistered, 1);
+});
+
+test('EntryAbility.onMemoryLevel trims ClientModel caches and evicts native file pages under low/critical pressure', () => {
+ reset();
+ state.trimmedMemory = [];
+ state.evictedPages = [];
+ const ability = new EntryAbility();
+ ability.onMemoryLevel(0);
+ assert.deepEqual(state.trimmedMemory, [0]);
+ assert.deepEqual(state.evictedPages, []);
+ ability.onMemoryLevel(1);
+ assert.deepEqual(state.trimmedMemory, [0, 1]);
+ assert.deepEqual(state.evictedPages, ['libpersona_core_ohos.so', 'libpersona_ssh.so', 'libpersona_ssh_core.so']);
 });

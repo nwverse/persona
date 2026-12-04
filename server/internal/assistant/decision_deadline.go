@@ -409,6 +409,10 @@ func (s *Service) askTodoDue(ctx context.Context, id string, inline bool, now ti
 	a := b.list[i]
 	b.mu.Unlock()
 	s.snapshotStale()
+	if a.Reversible {
+		// a default being sent takes its ask off the list (#18758); a reminder leaves the listed ask as it was
+		s.askChanged(ctx)
+	}
 	t, _ := s.todoNow(id)
 	l, loc := s.lang(ctx), s.location(ctx)
 	if !a.Reversible {
@@ -452,9 +456,14 @@ func (s *Service) askTodoDue(ctx context.Context, id string, inline bool, now ti
 		return choices
 	}
 	go func() { // the send may wait on the node
-		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-		defer cancel()
-		if err := s.tellAsker(ctx, a, cmp.Or(t.Title, id), renderAskDefault(a, s.location(ctx), choices)); err != nil {
+		send, cancel := context.WithTimeout(context.Background(), askDefaultSendWait)
+		err := s.tellAsker(send, a, cmp.Or(t.Title, id), renderAskDefault(a, s.location(send), choices))
+		cancel()
+		// Recording the outcome gets a context of its own: a send that ran out of time has spent its context, and the
+		// saved claim and the owner's reminder must not be lost with it (#22438).
+		ctx, done := context.WithTimeout(context.Background(), askDefaultRecordWait)
+		defer done()
+		if err != nil {
 			// Not taken after all, and not tried again: the owner decides instead.
 			s.logf("ask_user to-do %s: the default goes nowhere: %v; the owner is reminded", id, err)
 			s.askDefaultFailed(ctx, id)
@@ -467,6 +476,11 @@ func (s *Service) askTodoDue(ctx context.Context, id string, inline bool, now ti
 	}()
 	return choices
 }
+
+// askDefaultSendWait bounds sending a default to the conversation that asked: the send may wait on the node.
+// askDefaultRecordWait bounds what follows it, as long as the send's bound used to cover both: saving the outcome,
+// the decisions, and the owner's reminder.
+var askDefaultSendWait, askDefaultRecordWait = 90 * time.Second, 90 * time.Second
 
 func askDeadlineCardSource(a askTodo) string {
 	if cardCategoryOf(a.CardSource) != cardCatNone {
@@ -485,6 +499,8 @@ func (s *Service) askDefaultFailed(ctx context.Context, id string) {
 	}
 	b.mu.Unlock()
 	s.settleAskClaim(ctx, id, false)
+	// back on the list as the owner's, never taken by default now: an open list reads it again (#18758)
+	s.askChanged(ctx)
 }
 
 // askExpiredResult is ask_user's answer once its card expired unanswered and became question to-do t. Past a reversible

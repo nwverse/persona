@@ -5,7 +5,7 @@ import {
   calendarDays,
   calendarEntries,
   calendarRange,
-  calendarTitle,
+  calendarHeading,
   clusters,
   dayKey,
   dropOnAxis,
@@ -14,10 +14,12 @@ import {
   entriesOn,
   firstHour,
   fitDay,
+  foldRows,
   lanes,
   MORNING,
   minutesInto,
   movedTodo,
+  openDays,
   parseDayKey,
   slotAt,
   startOfWeek,
@@ -26,7 +28,9 @@ import {
   undatedCount,
   weekdayNames,
   weekStartDay,
+  weekendDays,
   regionWeekStart,
+  yearMonths,
   type CalendarEntry,
 } from "./todo-calendar";
 
@@ -95,6 +99,8 @@ describe("to-dos on the calendar (#2029)", () => {
   });
 
   it("a page later or earlier", () => {
+    expect(stepAnchor(at(11, 15), "year", -1)).toBe(new Date(2025, 10, 11, 15).getTime());
+    expect(stepAnchor(new Date(2028, 1, 29).getTime(), "year", 1)).toBe(new Date(2029, 1, 28).getTime());
     expect(stepAnchor(at(11, 15), "day", 1)).toBe(at(12, 15));
     expect(stepAnchor(at(11, 15), "week", -1)).toBe(at(4, 15));
     expect(stepAnchor(at(11, 15), "month", 1)).toBe(new Date(2026, 11, 11, 15).getTime());
@@ -121,7 +127,30 @@ describe("to-dos on the calendar (#2029)", () => {
 
   it("what a day of the month fits", () => {
     expect(fitDay([1, 2, 3, 4, 5], 3)).toEqual({ shown: [1, 2], more: 3 });
+    expect(fitDay([1, 2, 3, 4], 3)).toEqual({ shown: [1, 2], more: 2 });
     expect(fitDay([1, 2, 3], 3)).toEqual({ shown: [1, 2, 3], more: 0 });
+    // the All day row: two, else one and "N more"
+    expect(fitDay([1, 2], 2)).toEqual({ shown: [1, 2], more: 0 });
+    expect(fitDay([1, 2, 3], 2)).toEqual({ shown: [1], more: 2 });
+  });
+
+  it("lines on the axis that would overlap fold into the first one's (#18857)", () => {
+    // half-hour lines: 18:00 takes 18:00 and 18:20, not 18:30; done ones after open ones at the same moment
+    const rows = foldRows([entry("d", at(9, 18, 30)), entry("b", at(9, 18, 20)), entry("z", at(9, 18), { done: true }), entry("a", at(9, 18)), entry("e", at(9, 20))], 30);
+    expect(rows.map((r) => [r.entry.title, r.folded.map((e) => e.title)])).toEqual([
+      ["a", ["a", "z", "b"]],
+      ["d", ["d"]],
+      ["e", ["e"]],
+    ]);
+    expect(foldRows([], 30)).toEqual([]);
+  });
+
+  it("the year: its months and the days with an open to-do", () => {
+    expect(yearMonths(at(11, 15))).toEqual(Array.from({ length: 12 }, (_, m) => new Date(2026, m, 1).getTime()));
+    expect(calendarRange("year", at(11, 15), MON)).toEqual([new Date(2026, 0, 1).getTime(), new Date(2027, 0, 1).getTime()]);
+    expect(calendarDays("year", at(11, 15), MON)).toHaveLength(365);
+    const days = openDays([entry("open", at(9, 18)), entry("done", at(10, 9), { done: true }), entry("all", at(12, 0), { allDay: true })]);
+    expect([...days].sort()).toEqual([at(9, 0), at(12, 0)]);
   });
 
   it("where a click on the axis lands, and where the axis opens", () => {
@@ -134,14 +163,21 @@ describe("to-dos on the calendar (#2029)", () => {
     // today's 10:00 to-do comes into sight before the moment's hour and a half
     expect(firstHour([at(9, 0)], [entry("x", at(9, 10))], now)).toBe(9);
     expect(firstHour([at(10, 0)], [entry("x", at(10, 9, 30))], now)).toBe(8);
-    // a week: its first timed to-do on any of its days; one on a day not shown does not count
-    expect(firstHour(calendarDays("week", at(11, 0), MON), [entry("x", at(12, 7)), entry("y", at(20, 3))], at(1, 9))).toBe(6);
+    // a week: its earliest hour of day across any shown day; an evening item on Monday does not hide a morning item later in the week
+    const week = calendarDays("week", at(11, 0), MON);
+    expect(firstHour(week, [entry("x", at(12, 7)), entry("y", at(20, 3))], at(1, 9))).toBe(6);
+    expect(firstHour(week, [entry("mon", at(9, 18)), entry("thu", at(12, 7))], at(1, 9))).toBe(6);
+    expect(firstHour(week, [entry("mon", at(9, 18)), entry("thu", at(12, 7))], now)).toBe(6);
     expect(firstHour([at(11, 0)], [], now)).toBe(MORNING);
   });
 
   it("headings, weekday names and addresses", () => {
-    expect(calendarTitle("month", at(9, 12), MON)).toMatch(/2026/);
-    expect(calendarTitle("week", at(11, 12), MON)).toMatch(/9/);
+    // the month first and the year after it, each with the word that goes with its figure; the year alone for a year
+    const month = calendarHeading("month", at(9, 12));
+    expect(month.year).toMatch(/^2026/);
+    expect(month.month).toMatch(/11|Nov/);
+    expect(calendarHeading("week", at(11, 12))).toEqual(month);
+    expect(calendarHeading("year", at(11, 12))).toEqual({ year: month.year });
     expect(weekdayNames(MON, false)).toHaveLength(7);
     expect(weekdayNames(MON, false)[0]).not.toBe(weekdayNames(SUN, false)[0]);
     expect(weekStartDay("en-US")).toBe(SUN);
@@ -149,6 +185,7 @@ describe("to-dos on the calendar (#2029)", () => {
     expect(weekStartDay("zh-CN")).toBe(MON);
     expect(weekStartDay("zh")).toBe(MON);
     expect(weekStartDay("zh-TW")).toBe(SUN);
+    expect(weekendDays("zh-CN").sort()).toEqual([0, 6]);
     // A browser without week info goes by the region.
     expect([regionWeekStart("CN"), regionWeekStart("US"), regionWeekStart("JP"), regionWeekStart("EG"), regionWeekStart(undefined)])
       .toEqual([MON, SUN, SUN, 6, MON]);
@@ -234,5 +271,20 @@ describe("calendar ranges across a midnight DST jump", () => {
     expect(calendarRange("day", +jump, SUN)).toEqual([+jump, next]);
     expect(calendarRange("week", +jump, MON)).toEqual([+new Date(2026, 7, 31), next]);
     expect(calendarRange("week", +jump, SUN)).toEqual([+jump, +new Date(2026, 8, 13)]);
+  });
+
+  it("keeps startOfWeek and calendarDays at local midnight instead of leaking 01:00 to other days", () => {
+    const jump = new Date(2026, 8, 6);
+    expect(jump.getHours()).toBe(1);
+    expect(startOfWeek(+jump, MON)).toBe(new Date(2026, 7, 31).getTime());
+
+    const monWeek = calendarDays("week", +jump, MON);
+    expect(monWeek[0]).toBe(new Date(2026, 7, 31).getTime());
+    expect(monWeek[5]).toBe(new Date(2026, 8, 5).getTime());
+
+    const sunWeek = calendarDays("week", +jump, SUN);
+    expect(sunWeek[1]).toBe(new Date(2026, 8, 7).getTime());
+    expect(sunWeek[6]).toBe(new Date(2026, 8, 12).getTime());
+    expect(openDays([entry("mon", new Date(2026, 8, 7, 9, 0).getTime())]).has(sunWeek[1])).toBe(true);
   });
 });

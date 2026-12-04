@@ -2,6 +2,7 @@
 import AppIntents
 import SwiftUI
 import WidgetKit
+import PersonaWire
 
 /// Persona's widgets: one widget, one job (docs/apple/home-widgets.md).
 enum HomeKind: String, CaseIterable, Codable, Sendable {
@@ -534,6 +535,13 @@ private struct HomeTodayWidget: View {
     }
 }
 
+private extension HomeSnapshot.Event {
+    /// Clamps malformed timestamps so formatting `start..<end` never traps (`EXC_BREAKPOINT`).
+    var clampedInterval: Range<Date> {
+        Date(timeIntervalSince1970: start)..<Date(timeIntervalSince1970: max(start, end))
+    }
+}
+
 /// An event: the coral bar, its title, its time.
 private struct HomeEventView: View {
     var event: HomeSnapshot.Event
@@ -548,7 +556,7 @@ private struct HomeEventView: View {
                     if event.allDay {
                         Text("All Day [Home Widgets]")
                     } else {
-                        Text(Date(timeIntervalSince1970: event.start)..<Date(timeIntervalSince1970: max(event.start, event.end)), format: .interval.hour().minute())
+                        Text(event.clampedInterval, format: .interval.hour().minute())
                     }
                 }
                 .font(HomeWidgetTokens.caption).lineLimit(1).homeInk(.secondary)
@@ -585,14 +593,14 @@ private struct HomeDayTimeline: View {
                     .offset(y: CGFloat(h - firstHour) * perHour - HomeWidgetTokens.gap)
                 }
                 ForEach(c.events.filter { !$0.allDay }, id: \.self) { e in
-                    let top = max(0, y(e.start)), bottom = min(geo.size.height, y(e.end))
+                    let top = max(0, y(e.start)), bottom = min(geo.size.height, y(max(e.start, e.end)))
                     // Tall enough for two lines: its title and its time; shorter (under about an hour): its title alone,
                     // on one line, never past the block (the block is at least that line tall).
                     let long = bottom - top >= HomeWidgetTokens.timelineLine * 2
                     VStack(alignment: .leading, spacing: 0) {
                         Text(verbatim: e.title).font(HomeWidgetTokens.captionStrong).lineLimit(1)
                         if long {
-                            Text(Date(timeIntervalSince1970: e.start)..<Date(timeIntervalSince1970: e.end), format: .interval.hour().minute())
+                            Text(e.clampedInterval, format: .interval.hour().minute())
                                 .font(HomeWidgetTokens.caption).lineLimit(1).opacity(0.8)
                         }
                     }
@@ -855,7 +863,7 @@ private struct HomeUsageWidget: View {
     private var tokensHero: some View {
         HStack(alignment: .firstTextBaseline) {
             VStack(alignment: .leading, spacing: 0) {
-                HomeHero(text: homeShort(usage.tokensToday), font: HomeWidgetTokens.heroMedium)
+                HomeHero(text: TokenFormat.count(usage.tokensToday), font: HomeWidgetTokens.heroMedium)
                 Text("Tokens Today [Home Widgets]").font(HomeWidgetTokens.captionStrong).homeInk(.secondary)
             }
             Spacer()
@@ -1612,7 +1620,7 @@ struct HomeLockView: View {
         case .todos:
             return interfaceText("\(c.snapshot.todos?.count ?? 0) to-dos today [Home Widgets]") // perf-ok: drawn once per timeline entry, in the widget extension
         case .usage:
-            return c.accounts.first?.name ?? interfaceText("\(homeShort(c.snapshot.usage?.tokensToday ?? 0)) tokens today [Home Widgets]") // perf-ok: drawn once per timeline entry, in the widget extension
+            return c.accounts.first?.name ?? interfaceText("\(TokenFormat.count(c.snapshot.usage?.tokensToday ?? 0)) tokens today [Home Widgets]") // perf-ok: drawn once per timeline entry, in the widget extension
         case .computers:
             return interfaceText("\(c.machines.filter(\.online).count) of \(c.machines.count) online [Home Widgets]") // perf-ok: drawn once per timeline entry, in the widget extension
         case .record:

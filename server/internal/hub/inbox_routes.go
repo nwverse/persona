@@ -6,9 +6,9 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/nwverse/persona/server/internal/i18n"
-
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The inbox is the manager's (internal/assistant's inbox*.go), its sources too (internal/extmgr inbox.go): the hub
@@ -36,16 +36,30 @@ func (h *Hub) inboxRoutesRelayed(api *http.ServeMux) {
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) { h.pagedList(w, r, key, h.forwardInboxList) })
 			continue
 		}
+		if pattern == "GET /api/v1/inbox/{id}/senders" {
+			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+				if !userDeviceWrite(principalOf(r.Context())) {
+					writeErrCode(w, http.StatusForbidden, codeMessagingWriteNeedsDevice, errMessagingWriteNeedsDevice)
+					return
+				}
+				relay(w, r)
+			})
+			continue
+		}
 		if pattern == "POST /api/v1/inbox/{id}/reply" {
 			receipt := h.withReplyReceipt("inbox_reply", func(w http.ResponseWriter, r *http.Request) {
 				h.forwardSend(w, r, managerOfContext(r))
 			})
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-				if answerOnly(r) && !answerMayReply(w, r) {
-					return
-				}
 				id, ok := h.owner(w, r, h.byRequest)
 				if !ok {
+					return
+				}
+				if answerOnly(r) {
+					if !h.answerMayReply(w, r, id) {
+						return
+					}
+				} else if !userDeviceWrite(principalOf(r.Context())) && !nonDeviceMayUseSelectedSender(w, r) {
 					return
 				}
 				r = withManager(r, id)
@@ -59,9 +73,13 @@ func (h *Hub) inboxRoutesRelayed(api *http.ServeMux) {
 		}
 		if pattern == "POST /api/v1/inbox/{id}/suggestion" {
 			// Confirming a reply sends it: cut off on the way it is in doubt, like a reply (the manager's send id has
-			// it sent once). What an answer-only device may do the manager checks (it knows the suggestion).
+			// it sent once). What an answer-only device may do the manager checks (it knows the suggestion), while
+			// explicit selected_sender overrides are restricted to the user's own registered full devices.
 			// The item's manager, as for a reply (#5298).
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+				if !userDeviceWrite(principalOf(r.Context())) && !nonDeviceMayUseSelectedSender(w, r) {
+					return
+				}
 				id, ok := h.owner(w, r, h.byRequest)
 				if !ok {
 					return
@@ -99,9 +117,9 @@ func (h *Hub) inboxRoutesRelayed(api *http.ServeMux) {
 }
 
 // answerMayReply holds an answer-only device (the watch) to replying with text, here at the hub as before the inbox
-// moved (the manager checks it too): no documents' status moves, no "/agent …" (posted as the user it would start an
-// agent). False when it answered 403.
-func answerMayReply(w http.ResponseWriter, r *http.Request) bool {
+// moved (the manager checks it too): no documents' status moves, no configured agent trigger prefix (posted as the user
+// it would start an agent). False when it answered 403.
+func (h *Hub) answerMayReply(w http.ResponseWriter, r *http.Request, manager string) bool {
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
 	_ = r.Body.Close()
 	if err != nil {
@@ -110,12 +128,59 @@ func answerMayReply(w http.ResponseWriter, r *http.Request) bool {
 	}
 	r.Body = io.NopCloser(bytes.NewReader(raw))
 	var in struct {
-		Text    string            `json:"text"`
-		Changes []json.RawMessage `json:"changes"`
+		Text           string            `json:"text"`
+		Changes        []json.RawMessage `json:"changes"`
+		SelectedSender proto.SenderKey   `json:"selected_sender"`
 	}
 	_ = json.Unmarshal(raw, &in)
-	if len(in.Changes) > 0 || assistantwire.AsksAgent(in.Text) {
+	prefixes, unreadable := h.inboxAgentPrefixes(manager)
+	if len(in.Changes) > 0 || unreadable || assistantwire.AsksAgentWith(in.Text, prefixes) || string(in.SelectedSender) != "" {
 		writeErr(w, http.StatusForbidden, i18n.ErrEnglish("inbox-errors.reply_text_only"))
+		return false
+	}
+	return true
+}
+
+// inboxAgentPrefixes returns the target manager's reported agent trigger prefixes for restricted inbox replies.
+// When the manager reported unreadable extension settings, unreadable is true so the hub fails closed. When no
+// report has been received yet (or an older manager omits the declaration), prefixes is nil (default "/agent")
+// and the manager still enforces its live configuration on receipt.
+func (h *Hub) inboxAgentPrefixes(manager string) ([]string, bool) {
+	rep := h.extReportOf(manager)
+	if rep == nil {
+		return nil, false
+	}
+	if rep.InboxAgentPrefixesUnreadable {
+		return nil, true
+	}
+	if !rep.InboxAgentPrefixesDeclared {
+		return nil, false
+	}
+	return rep.InboxAgentPrefixes, false
+}
+
+// nonDeviceMayUseSelectedSender refuses any non-device credential (hub master
+// token, unredeemed pairing code, extension, answer-only, or scoped device)
+// when the request body specifies a non-empty selected_sender. Requests without
+// selected_sender continue untouched for backward compatibility.
+func nonDeviceMayUseSelectedSender(w http.ResponseWriter, r *http.Request) bool {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+	_ = r.Body.Close()
+	if err != nil {
+		writeBodyErr(w, err, err)
+		return false
+	}
+	r.Body = io.NopCloser(bytes.NewReader(raw))
+	var in struct {
+		SelectedSender proto.SenderKey `json:"selected_sender"`
+	}
+	_ = json.Unmarshal(raw, &in)
+	if string(in.SelectedSender) != "" {
+		if answerOnly(r) {
+			writeErr(w, http.StatusForbidden, i18n.ErrEnglish("inbox-errors.reply_text_only"))
+		} else {
+			writeErrCode(w, http.StatusForbidden, codeMessagingWriteNeedsDevice, errMessagingWriteNeedsDevice)
+		}
 		return false
 	}
 	return true

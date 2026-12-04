@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -42,6 +43,7 @@ var (
 	errA2ACancel      = errors.New("the A2A task cannot be canceled while its turn may be running")
 	errA2AInvalid     = errors.New("invalid A2A request")
 	errA2ADuplicate   = errors.New("message_id already identifies a different A2A message")
+	errA2ATrackDir    = fmt.Errorf("%w: a space's own folder cannot host an A2A Agent; choose a project folder for cwd", errA2AUnavailable)
 )
 
 type a2aStore interface {
@@ -87,6 +89,8 @@ type a2aBody struct {
 	Launch       *a2aLaunch `json:"launch,omitempty"`
 	Disconnected bool       `json:"disconnected,omitempty"`
 	TargetClosed bool       `json:"target_closed,omitempty"`
+	Hop          int        `json:"hop,omitempty"`
+	HopAnswer    bool       `json:"hop_answer,omitempty"`
 }
 
 type a2aLaunch struct {
@@ -206,20 +210,109 @@ func (s *Service) a2aEndpointAllowed(ctx context.Context, cfg assistantwire.A2AC
 		return false
 	}
 	_, guest, err := s.guestOf(ctx, ref.Machine, ref.Session)
-	return err == nil && !guest && !s.selfPolicy(ctx, ref.Session).HideFromExtensions
+	if err != nil || guest {
+		return false
+	}
+	// A conversation in any space is no peer, whatever its track's policy (as a2aEndpointVisible, also when its
+	// computer has not listed it yet); it takes part only as the source of its own tasks (a2aSpaceSourceAllowed).
+	space, _ := s.selfSpace(ctx, ref.Session)
+	return space == ""
 }
 
 // a2aTaskEndpointAllowed permits an A2A-launched subagent to act as the target endpoint
-// of its own launch task while keeping peer discovery closed to subagents.
+// of its own launch task, and a conversation in a space to act as the source of a task it started itself
+// (a2aSpaceSourceAllowed), while keeping peer discovery closed to both.
 func (s *Service) a2aTaskEndpointAllowed(ctx context.Context, cfg assistantwire.A2AConfig, ref a2aRef, t *a2aTask) bool {
 	allowSubagent := t != nil && t.Launch != nil && t.target() == ref
-	return s.a2aEndpointAllowed(ctx, cfg, ref, allowSubagent)
+	if s.a2aEndpointAllowed(ctx, cfg, ref, allowSubagent) {
+		return true
+	}
+	return a2aOwnSource(t, ref) && s.a2aSpaceSourceAllowed(ctx, cfg, ref)
 }
 
-// a2aToolAllowed checks whether ref may invoke A2A tools (peers, plus A2A-launched
-// subagents reporting or reading their own task).
+// a2aToolAllowed checks whether ref may invoke A2A tools (peers, A2A-launched subagents reporting or reading their
+// own task, and conversations in a space in their own scope: a2aToolCall's spaceScoped).
 func (s *Service) a2aToolAllowed(ctx context.Context, cfg assistantwire.A2AConfig, ref a2aRef) bool {
-	return s.a2aEndpointAllowed(ctx, cfg, ref, s.isA2ASubagent(ctx, ref))
+	return s.a2aEndpointAllowed(ctx, cfg, ref, s.isA2ASubagent(ctx, ref)) || s.a2aSpaceSourceAllowed(ctx, cfg, ref)
+}
+
+// A conversation in a space (a track other than the main one, docs/assistant/health.md "Tracks and kinds") takes part
+// in A2A in one role only, the source of the tasks it starts itself: it may list the computers and Agent presets,
+// start Agents of its own (folded under it, with no more permission than it has), follow, answer and cancel their
+// tasks, and receive their replies. It is never discovered, addressed, read or woken by another session, and it does
+// not discover, read or message other sessions: a space's conversations stay out of every other conversation's reach,
+// and every other conversation out of theirs. What it hands out goes through the same confirmation as any of its
+// outbound text (a2aConfirm, its track's ConfirmOutbound).
+
+// errA2ASpaceScope: a conversation in a space asked for an A2A action outside its own scope.
+var errA2ASpaceScope = fmt.Errorf("%w: a conversation in a space can start and follow its own Agents (a2a_send with machine_id and cwd, "+
+	"a2a_get, a2a_cancel, or a2a_send with task_id), not reach other sessions", errA2AUnavailable)
+
+// a2aOwnSource: ref is the session that started t itself, its source and owner.
+func a2aOwnSource(t *a2aTask, ref a2aRef) bool {
+	return t != nil && ref.Session != "" && t.source() == ref && t.Owner == a2aSessionCaller(ref).Owner
+}
+
+// a2aSpaceSourceVisible: session is an open assistant conversation in a space (runSpace), the only kind of session
+// in a space that may be an A2A source.
+func a2aSpaceSourceVisible(session proto.Session) bool {
+	return session.Assistant && !session.IsSubagent && runSpace(session) != "" &&
+		!session.Archived && !session.IsDeleted() && !session.HiddenByDirectory()
+}
+
+// a2aSessionRow is ref as its computer lists it (the node's cached row, else asked), with the hub's Assistant flag
+// (a2aDecorated). A conversation calling its own tools before its computer has listed it (its first turn) is the
+// row its node attested with the call (callerCwd): its directory only, so it passes a2aSpaceSourceVisible only when
+// that directory is one of this manager's tracks, and it is never anything but the caller itself.
+func (s *Service) a2aSessionRow(ctx context.Context, ref a2aRef) (proto.Session, bool) {
+	if row, ok := s.nodeSession(ref.Machine, ref.Session); ok {
+		return s.a2aDecorated(row), true
+	}
+	if row, ok := s.session(ctx, ref.Machine, ref.Session); ok {
+		return s.a2aDecorated(row), true
+	}
+	if cwd := s.callerCwd(ctx, ref.Machine, ref.Session); cwd != "" {
+		return s.a2aDecorated(proto.Session{SessionID: ref.Session, MachineID: ref.Machine, Cwd: cwd}), true
+	}
+	return proto.Session{}, false
+}
+
+// a2aDecorated is row with the Assistant flag the hub's own lists carry (isAssistantRow): a node lists only the
+// directory, so its rows say Assistant=false for every assistant conversation, a space's included.
+func (s *Service) a2aDecorated(row proto.Session) proto.Session {
+	if !row.LogicalPlaceholder {
+		row.Assistant = s.isAssistantRow(row)
+	}
+	return row
+}
+
+// a2aInSpace: ref is a session in a space (runSpace), as its computer lists it.
+func (s *Service) a2aInSpace(ctx context.Context, ref a2aRef) bool {
+	if ref.Machine == "" || ref.Session == "" {
+		return false
+	}
+	row, ok := s.a2aSessionRow(ctx, ref)
+	return ok && runSpace(row) != ""
+}
+
+// a2aSpaceSourceAllowed: ref is an open assistant conversation in a space, on a computer in A2A scope, not a guest's:
+// one that may act in the space source role.
+func (s *Service) a2aSpaceSourceAllowed(ctx context.Context, cfg assistantwire.A2AConfig, ref a2aRef) bool {
+	if ref.Session == "" || !s.a2aMachineAllowed(ctx, cfg, ref.Machine) || s.conversationAvailable(ctx, ref.Machine, ref.Session) != nil {
+		return false
+	}
+	if machine := s.logicalExecutionMachine(ctx, ref.Machine, ref.Session); machine != ref.Machine && !s.a2aMachineAllowed(ctx, cfg, machine) {
+		return false
+	}
+	row, ok := s.a2aSessionRow(ctx, ref)
+	if !ok || !a2aSpaceSourceVisible(row) || s.hiddenByDirectory(ref.Machine, row) {
+		return false
+	}
+	if archived, ok, _ := s.archivedRow(ctx, ref.Machine, ref.Session); ok && archived.Archived {
+		return false
+	}
+	_, guest, err := s.guestOf(ctx, ref.Machine, ref.Session)
+	return err == nil && !guest
 }
 
 // a2aDiscoverable reports whether session may appear in peer discovery and accept
@@ -248,6 +341,9 @@ func a2aEndpointSendable(session proto.Session) bool {
 }
 
 func a2aTaskSendable(session proto.Session, t *a2aTask, to a2aRef) bool {
+	if a2aOwnSource(t, to) && a2aSpaceSourceVisible(session) {
+		return a2aCanSendCapability(session) // a conversation in a space, receiving its own task's replies
+	}
 	if t != nil && t.Launch != nil && t.target() == to {
 		return a2aEndpointSendable(session)
 	}
@@ -260,18 +356,38 @@ func a2aCanSendCapability(session proto.Session) bool {
 
 func (s *Service) a2aSession(ctx context.Context, cfg assistantwire.A2AConfig, ref a2aRef) (proto.Session, error) {
 	if !s.a2aAllowed(ctx, cfg, ref) {
-		return proto.Session{}, errA2AUnavailable
+		return proto.Session{}, s.a2aEndpointRefusal(ctx, cfg, ref)
 	}
-	for _, sess := range s.a2aSessionsOn(ctx, ref.Machine) {
-		if sess.SessionID == ref.Session && a2aSendable(sess) {
+	list, err := s.sessions(ctx, ref.Machine)
+	for _, sess := range list {
+		sess = s.a2aDecorated(sess)
+		if sess.SessionID != ref.Session {
+			continue
+		}
+		if a2aSendable(sess) {
 			return sess, nil
 		}
+		if !sess.IsSubagent && runSpace(sess) == "" && !sess.HiddenByDirectory() && !s.hiddenByDirectory(ref.Machine, sess) {
+			if sess.IsDeleted() {
+				return proto.Session{}, fmt.Errorf("%w: the receiving session was deleted", errA2AUnavailable)
+			}
+			if sess.Archived {
+				return proto.Session{}, fmt.Errorf("%w: the receiving session is archived", errA2AUnavailable)
+			}
+		}
+		return proto.Session{}, errA2ANotFound
+	}
+	if errors.Is(err, apierr.ErrOffline) {
+		return proto.Session{}, fmt.Errorf("%w: the receiving computer is offline", errA2AUnavailable)
 	}
 	return proto.Session{}, errA2ANotFound
 }
 
 func (s *Service) a2aSessionsOn(ctx context.Context, machine string) []proto.Session {
 	list, _ := s.sessions(ctx, machine)
+	for i := range list {
+		list[i] = s.a2aDecorated(list[i])
+	}
 	return list
 }
 
@@ -288,13 +404,17 @@ func a2aValidText(text string) bool {
 }
 
 func a2aCleanText(text string) string {
+	return clip(a2aReplyText(text), 2800)
+}
+
+func a2aReplyText(text string) string {
 	text = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) && r != '\n' && r != '\t' {
 			return -1
 		}
 		return r
 	}, text)
-	return clip(strings.TrimSpace(text), 2800)
+	return strings.TrimSpace(text)
 }
 
 func (s *Service) a2aSave(ctx context.Context, st a2aStore, t *a2aTask) error {
@@ -342,12 +462,17 @@ func (s *Service) a2aStart(ctx context.Context, st a2aStore, cfg assistantwire.A
 			return nil, errA2AInvalid
 		}
 		dev, ok := s.machineByName(ctx, to.Machine)
-		if !ok || dev.ID != to.Machine || !s.a2aMachineAllowed(ctx, cfg, to.Machine) || !a2aValidText(launch.CWD) || s.trackPolicy(ctx, identity.SpaceAt(launch.CWD)).HideFromExtensions {
+		if !ok || dev.ID != to.Machine || !s.a2aMachineAllowed(ctx, cfg, to.Machine) || !a2aValidText(launch.CWD) {
 			return nil, errA2AUnavailable
 		}
 		launch.PermissionMode = strings.TrimSpace(launch.PermissionMode)
 		launch.Subagent = true
 		launch.CWD = proto.ExpandHome(launch.CWD, dev.Home)
+		if identity.SpaceAt(launch.CWD) != "" {
+			// A session started in a track's directory is that track's: never an A2A endpoint (a2aEndpointVisible), so its
+			// task could not be delivered. Whatever the track's policy, it is no place for an A2A launch.
+			return nil, errA2ATrackDir
+		}
 		// Check for an idempotent retry BEFORE validating current launch toggle or caller permission,
 		// so a caller recovering from a lost launch reply is never blocked by later policy/mode changes.
 		if old, err := decodeA2A(st.A2ARequest(ctx, c.Owner, id)); old != nil || err != nil {
@@ -371,16 +496,25 @@ func (s *Service) a2aStart(ctx context.Context, st a2aStore, cfg assistantwire.A
 		return nil, errA2AInvalid
 	}
 	if !s.a2aEndpointAllowed(ctx, cfg, to, launch != nil) {
+		if launch == nil {
+			return nil, s.a2aEndpointRefusal(ctx, cfg, to)
+		}
 		return nil, errA2AUnavailable
 	}
 	if old, err := decodeA2A(st.A2ARequest(ctx, c.Owner, id)); old != nil || err != nil {
 		return a2aCheckRetry(old, err, to, contextID, text, wake, launch)
 	}
+	var targetSess proto.Session
 	if launch == nil {
 		if c.Ref.Session != "" && !s.a2aAllowed(ctx, cfg, c.Ref) {
 			return nil, errA2AUnavailable
 		}
-		if _, err := s.a2aSession(ctx, cfg, to); err != nil {
+		var err error
+		targetSess, err = s.a2aSession(ctx, cfg, to)
+		if err != nil {
+			if errors.Is(err, errA2ANotFound) && s.a2aTargetMachineOffline(ctx, to) {
+				return nil, fmt.Errorf("%w: the receiving computer is offline", errA2AUnavailable)
+			}
 			return nil, err
 		}
 	} else if err := s.checkDispatchCapacity(ctx, c.Ref, time.Now()); err != nil {
@@ -397,15 +531,38 @@ func (s *Service) a2aStart(ctx context.Context, st a2aStore, cfg assistantwire.A
 			return nil, errA2ANotFound
 		}
 	}
+	var initialReason string
+	var disconnected bool
+	var hop int
+	var hopAnswer bool
+	if launch == nil {
+		now := s.a2aWakes.clock()
+		var err error
+		if hop, hopAnswer, err = s.a2aCheckHop(ctx, c.Ref, to); err != nil {
+			return nil, err
+		}
+		probe := a2aTask{
+			A2ARow:  db.A2ARow{Owner: c.Owner, TargetMachine: to.Machine, TargetSession: to.Session, SourceMachine: c.Ref.Machine, SourceSession: c.Ref.Session},
+			a2aBody: a2aBody{Wake: wake},
+		}
+		initialReason, disconnected, err = s.a2aPlanDelivery(ctx, &probe, targetSess, now)
+		if err != nil {
+			return nil, err
+		}
+	}
 	t := a2aTask{A2ARow: db.A2ARow{ID: randomHex(16), Owner: c.Owner, Request: id, Context: contextID,
 		TargetMachine: to.Machine, TargetSession: to.Session, SourceMachine: c.Ref.Machine, SourceSession: c.Ref.Session},
-		a2aBody: a2aBody{Wake: wake, Launch: launch}}
-	t.append(a2aEvent{ID: id, Kind: "message", Text: text, State: a2aSubmitted, Delivery: a2aQueued})
+		a2aBody: a2aBody{Wake: wake, Launch: launch, Disconnected: disconnected, Hop: hop, HopAnswer: hopAnswer}}
+	t.append(a2aEvent{ID: id, Kind: "message", Text: text, State: a2aSubmitted, Delivery: a2aQueued, DeliveryReason: initialReason})
 	t.Body, _ = json.Marshal(t.a2aBody)
 	created, err := decodeA2A(st.A2ACreate(ctx, t.A2ARow))
 	out, err := a2aCheckRetry(created, err, to, contextID, text, wake, launch)
-	if err == nil && out != nil && out.Launch != nil {
-		s.recordA2ASubagent(out)
+	if err == nil && out != nil {
+		if out.Launch != nil {
+			s.recordA2ASubagent(out)
+		} else if out.ID == t.ID && hopAnswer {
+			s.a2aConsumeHopAnswer(ctx, c.Ref.Session)
+		}
 	}
 	return out, err
 }
@@ -446,7 +603,7 @@ func (s *Service) a2aLaunchPermissionMode(ctx context.Context, caller a2aRef, re
 	}
 	proof := devicewire.SourcePermissionFrom(ctx)
 	if !proof.Valid() || proof.Session != caller.Session {
-		return "", fmt.Errorf("%w: permission_mode %q requires live source-node permission attestation; omit permission_mode or use \"plan\"", errA2AInvalid, requested)
+		return "", fmt.Errorf("%w: cannot start a subagent with permission_mode %q because this session is currently in read-only (plan) mode or its current permission level could not be verified; a subagent cannot have higher permissions than its caller. Omit permission_mode or use \"plan\", or switch this session to full access (bypassPermissions) and retry to start a full-access subagent", errA2AInvalid, requested)
 	}
 	maxRank := -1
 	switch proof.Class {
@@ -456,7 +613,10 @@ func (s *Service) a2aLaunchPermissionMode(ctx context.Context, caller a2aRef, re
 		maxRank = 4 // "bypassPermissions"
 	}
 	if reqRank > maxRank {
-		return "", fmt.Errorf("%w: requested permission_mode %q exceeds live source permission class %q", errA2AInvalid, requested, proof.Class)
+		if proof.Class == "prompting" {
+			return "", fmt.Errorf("%w: cannot start a subagent with permission_mode %q because this session currently runs with approval prompts (not full access); a subagent cannot have higher permissions than its caller. Use permission_mode \"default\" or \"plan\" (or omit permission_mode), or switch this session to full access (bypassPermissions) first to start a full-access subagent", errA2AInvalid, requested)
+		}
+		return "", fmt.Errorf("%w: cannot start a subagent with permission_mode %q because this session's current permission level does not permit it; a subagent cannot have higher permissions than its caller. Omit permission_mode or use \"plan\", or switch this session to full access (bypassPermissions) first", errA2AInvalid, requested)
 	}
 	return requested, nil
 }
@@ -548,6 +708,37 @@ func a2aReturn(t *a2aTask, ev a2aEvent) a2aEvent {
 	return ev
 }
 
+func (s *Service) a2aContinueWithPlan(ctx context.Context, t *a2aTask, id, text string) (bool, error) {
+	if !a2aValidID(id) || !a2aValidText(text) || slices.ContainsFunc(t.Events, func(e a2aEvent) bool { return e.ID == id }) || t.State != a2aInput {
+		return a2aContinue(t, id, text)
+	}
+	var reason string
+	var disconnected bool
+	to := t.target()
+	if s.a2aTargetMachineOffline(ctx, to) {
+		reason, disconnected = a2aComputerOfflineWaitingReason, true
+	} else if sess, ok, err := s.sessionNow(ctx, to.Machine, to.Session); err == nil && ok {
+		var planErr error
+		reason, disconnected, planErr = s.a2aPlanDelivery(ctx, t, s.a2aDecorated(sess), s.a2aWakes.clock())
+		if planErr != nil {
+			return false, planErr
+		}
+	} else if errors.Is(err, apierr.ErrOffline) {
+		reason, disconnected = a2aComputerOfflineWaitingReason, true
+	}
+	changed, err := a2aContinue(t, id, text)
+	if err != nil || !changed {
+		return changed, err
+	}
+	if reason != "" {
+		t.Events[len(t.Events)-1].DeliveryReason = reason
+	}
+	if disconnected {
+		t.Disconnected = true
+	}
+	return true, nil
+}
+
 func a2aContinue(t *a2aTask, id, text string) (bool, error) {
 	if !a2aValidID(id) || !a2aValidText(text) {
 		return false, errA2AInvalid
@@ -557,7 +748,10 @@ func a2aContinue(t *a2aTask, id, text string) (bool, error) {
 		return a2aAppendOnce(t, ev)
 	}
 	if t.State != a2aInput {
-		return false, fmt.Errorf("%w: task is not waiting for an answer", errA2AInvalid)
+		if a2aTerminal(t.State) {
+			return false, fmt.Errorf("%w: task is %s and not waiting for an answer; start a new task without task_id (optionally reusing context_id) to send a follow-up", errA2AInvalid, t.State)
+		}
+		return false, fmt.Errorf("%w: task is %s and not waiting for an answer", errA2AInvalid, t.State)
 	}
 	changed, err := a2aAppendOnce(t, ev)
 	if changed {

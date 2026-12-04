@@ -173,7 +173,7 @@ function startupPreload(): Plugin {
         const page = (roots: string[]) => group(roots.map(find), new Set([...main, ...shared]));
         const files = {
           shared,
-          app: page(["/src/ui/ExtensionThemePicker.tsx", "/src/App.tsx"]),
+          app: page(["/src/ui/extension-theme-provider.tsx", "/src/App.tsx"]),
           // the modules with such pages, which main.tsx reads first, then the page's own code; the core-only lane builds
           // no module, so it has none of their pages
           standalone: Object.fromEntries((CORE_ONLY ? [] : standalonePages()).map(({ base, module }) => [base, { module, files: page(["/src/modules/standalone.ts", `/src/modules/${module}/standalone.tsx`]) }])),
@@ -301,6 +301,10 @@ export default defineConfig({
     globalSetup: ["scripts/installed-deps.mjs"],
     setupFiles: ["src/i18n/test-setup.ts"],
     execArgv: ["--no-experimental-webstorage"],
+    // A late console line (a React act warning from a lazy chunk that settles as the file ends) is forwarded to the
+    // runner over the worker's RPC; if the worker is already closing, Vitest fails the whole run with
+    // EnvironmentTeardownError even though every test passed. Writing straight to the worker's stdio has no RPC to race.
+    disableConsoleIntercept: true,
     exclude: [...configDefaults.exclude, "e2e/ui/**", ...(CORE_ONLY ? ["src/modules/**"] : [])],
   },
   build: {

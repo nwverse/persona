@@ -23,9 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rexcli"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/terncli"
 	"github.com/nwverse/persona/server/internal/testhome"
 )
 
@@ -42,6 +40,8 @@ func TestMain(m *testing.M) {
 	// The tests make, commit to and add worktrees to repositories of their own: none of that may reach the repository
 	// this run was started from (`git bisect run` exports GIT_DIR; #13610).
 	testhome.ClearGit()
+	// No test moves a real shell into a systemd scope of the machine running it; agentscope_test.go sets its own.
+	agentScopeSupport = func() (bool, int) { return false, 0 }
 	if os.Getenv("NODE_TEST_TASK_TERMINAL_IDLE") == "1" {
 		fmt.Println("ready")
 		_, _ = io.Copy(io.Discard, os.Stdin)
@@ -95,10 +95,8 @@ func TestMain(m *testing.M) {
 	orcaBookPath = func() string { return "" }
 	// Nor the user's botmux: a node registers no botmux host unless a test gives it one.
 	botmuxBin = func() string { return "" }
-	// Nor the user's Tern: no tern binary is found (a test that wants one gives its client a fake).
-	ternClient = func() *terncli.Client { return &terncli.Client{Bin: func() string { return "" }} }
-	// Nor the user's Rex: no rex binary is found (a test that wants one gives its client a fake).
-	rexClient = func() *rexcli.Client { return &rexcli.Client{Bin: func() string { return "" }} }
+	// Nor the user's Tern or Rex: node.info skips external binary probing unless a test opts in.
+	probeExtraEngines = false
 	// Nor the user's gh outside the test's PATH (ghpath.go).
 	ghFallbackDirs = func() []string { return nil }
 	// Nor the user's Codex catalog: a model recovery on a Codex list runs no `codex debug models` (a test that wants
@@ -123,8 +121,8 @@ func TestMain(m *testing.M) {
 	// #16217): the fixtures write ~/.zshrc, so a developer whose login shell is bash would run them in a bash that
 	// never reads it. zsh, as on most Macs; a test that wants another sets SHELL, or macLoginShell for an unset one.
 	pinTestLoginShell()
-	// Nor the user's login-shell proxy variables: tests exercising shell proxy fallback call readShellProxy directly
-	// or stub detectShellProxy themselves so unrelated tests never spawn a real login shell against the developer's HOME.
+	// Default both proxy detectors to empty so tests use their own system and login-shell proxy fixtures.
+	detectSystemProxy = func(context.Context) systemProxy { return systemProxy{} }
 	detectShellProxy = func(context.Context) shellProxy { return shellProxy{} }
 	// Nor the user's Claude config directory (claude under a profile, or these tests run from inside a Claude Code
 	// session): the node's own default is then ~/.claude of the test's home (#2140; a test that wants one sets its own).
@@ -337,13 +335,13 @@ func orcaSessionWithPID(t *testing.T, pid int) (*Node, *orcarttest.Fake, *fakePr
 	return n, o, procs
 }
 
-// A send reads the plain screen once (only a dialog refuses it: no colors to tell a draft from the placeholder),
-// checks the claude is in front, pastes the text (our own bracketed paste, no enter), checks again and submits with a
-// separate carriage return; nothing after.
+// A send reads the plain screen once (a dialog refuses it; text in Claude's box would be probed first:
+// hostorca_sendbox_test.go), checks the claude is in front, pastes the text (our own bracketed paste, no enter), checks
+// again and submits with a separate carriage return; nothing after.
 func TestOrcaSendChecksForADialogThenPrompts(t *testing.T) {
 	withSubmitGrace(t, 50*time.Millisecond)
 	n, o, _ := orcaSession(t)
-	o.SetScreen("term_1", screenFixture(t, "claude-2.1.312-typed-162.txt"))
+	o.SetScreen("term_1", orcaClaudeScreen(orcaManualFooter))
 	if _, err := request(t, n, "session.send", map[string]any{"session_id": sidA, "text": "hello"}); err != nil {
 		t.Fatal(err)
 	}
@@ -439,7 +437,7 @@ func TestOrcaSendsToForegroundAgy(t *testing.T) {
 	const pane, pid, command = "tab1:leaf1", 4646, "/usr/local/bin/agy"
 	paneID := "orca:" + pane
 	oldPresence := agyPresenceOf
-	agyPresenceOf = func(int) string { return "" } // no open presence lock is read: the hook alone names the conversation
+	agyPresenceOf = func(context.Context, int) string { return "" } // the hook alone names the conversation
 	t.Cleanup(func() { agyPresenceOf = oldPresence })
 	withAgyPresenceHooks(t, func(path string) agyLockState {
 		if filepath.Base(path) == agyTestID+".lock" {

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/kbsent"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -15,13 +16,15 @@ import (
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
-// The knowledge pages' module (internal/modules/knowledge-ui, docs/architecture/core-and-modules.md "Knowledge UI"):
-// the import of the connectors' older chat history (the kb_history_* tools, its loop's rounds and the selection
-// page's chat lists) and the marks of what the owner sent from Persona on a knowledge base day. The core reaches it
-// only through internal/knowledgeuihost; s.ui is nil when the module is left out of the build
-// (persona_without_knowledge_ui, persona_core_only) or switched off (the modules row), and then the core offers no
-// kb_history_* tool, runs no import, answers the selection page's chat list as a source without history and gives
-// a day as it is (SentOrigin "unavailable"). The knowledge base itself stays in the core.
+// The knowledge history import's module (internal/modules/knowledge-history, docs/architecture/core-and-modules.md
+// "Knowledge history import"): the import of the connectors' older chat history (the kb_history_* tools, its loop's
+// rounds and the selection page's chat lists). The core reaches it only through internal/knowledgeuihost; s.ui is nil
+// when the module is left out of the build (persona_without_knowledge_history, persona_core_only) or switched off (the
+// modules row, as knowledge-history or as knowledge-ui, modapi.ImpliedOff), and then the core offers no kb_history_*
+// tool, runs no import, answers the selection page's chat list as a source without history and refuses an installed
+// provider's kb.import_checkpoint and kb.sent_markers (kb_provider.go: there is no importer to report on). The
+// knowledge base itself stays in the core, and so do the marks of what the owner sent from Persona on a knowledge base
+// day (internal/assistant/kbsent).
 
 // historyToolNames are the module's assistant tools, in the order toolNames lists them.
 var historyToolNames = []string{"kb_history_plan", "kb_history_status", "kb_history_stop", "kb_history_resume"}
@@ -34,7 +37,7 @@ func (s *Service) loadKnowledgeUI() {
 	}
 }
 
-// withKnowledgeUI is names without the module's tools when svc has no knowledge-ui layer (none yet: when the build
+// withKnowledgeUI is names without the module's tools when svc has no history import layer (none yet: when the build
 // has no such module), in their order.
 func withKnowledgeUI(names []string, svc *Service) []string {
 	on := knowledgeuihost.InBuild(moduleswitch.Set{}) // no service yet: as the build has it
@@ -57,32 +60,34 @@ func (s *Service) historyTool(ctx context.Context, name string, args json.RawMes
 	return s.ui.Tool(ctx, name, args)
 }
 
-// kbDaySent is the knowledge base day p names, with the lines the user sent from Persona marked (the module's kbsent).
+// kbDaySent is the knowledge base day p names, with the lines the user sent from Persona marked (kbsent): the
+// core's, with or without the module.
 func (s *Service) kbDaySent(ctx context.Context, e *kb.Engine, p assistantwire.KBDayParams) (assistantwire.KBDayResult, error) {
-	return s.ui.Day(ctx, e, p)
+	return kbsent.Day(ctx, s.store(), dayStart, e, p)
 }
 
 // knowledgeUIHost is the Service as the module reaches it (knowledgeuihost.Host).
 type knowledgeUIHost struct{ s *Service }
 
-func (h knowledgeUIHost) Logf(format string, args ...any)                { h.s.logf(format, args...) }
-func (h knowledgeUIHost) Lang(ctx context.Context) i18n.Lang             { return h.s.lang(ctx) }
-func (h knowledgeUIHost) Location(ctx context.Context) *time.Location    { return h.s.location(ctx) }
-func (h knowledgeUIHost) Engine(ctx context.Context) (*kb.Engine, error) { return h.s.kbGet(ctx) }
-func (h knowledgeUIHost) Connected() bool                                { return h.s.kbConnected() }
-func (h knowledgeUIHost) Wake()                                          { h.s.kbHistoryWake() }
-func (h knowledgeUIHost) DayStart(now time.Time) time.Time               { return dayStart(now) }
+func (h knowledgeUIHost) Logf(format string, args ...any)             { h.s.logf(format, args...) }
+func (h knowledgeUIHost) Lang(ctx context.Context) i18n.Lang          { return h.s.lang(ctx) }
+func (h knowledgeUIHost) Location(ctx context.Context) *time.Location { return h.s.location(ctx) }
+func (h knowledgeUIHost) Engine(ctx context.Context) (*kb.Engine, error) {
+	return h.s.knowledge.Get(ctx)
+}
+func (h knowledgeUIHost) Connected() bool { return h.s.knowledge.Connected() }
+func (h knowledgeUIHost) Wake()           { h.s.knowledge.HistoryWake() }
 
 func (h knowledgeUIHost) Settings(ctx context.Context) *assistantwire.KBSettings {
-	return h.s.kbSettings(ctx)
+	return h.s.knowledge.Settings(ctx)
 }
 
 // WritableEngine is the knowledge base open now, when it can be written.
 func (h knowledgeUIHost) WritableEngine(ctx context.Context) (*kb.Engine, error) {
-	if !h.s.kbWritable(ctx) {
+	if !h.s.knowledge.Writable(ctx) {
 		return nil, errors.New("the knowledge base is not writable")
 	}
-	e, err := h.s.kbGet(ctx)
+	e, err := h.s.knowledge.Get(ctx)
 	if err == nil && e.Store.ReadOnly() {
 		err = kb.ErrReadOnly
 	}
@@ -91,17 +96,14 @@ func (h knowledgeUIHost) WritableEngine(ctx context.Context) (*kb.Engine, error)
 
 // History is the history import's settings while the knowledge base is on and writable.
 func (h knowledgeUIHost) History(ctx context.Context) *assistantwire.KBHistory {
-	if set := h.s.kbSettings(ctx); set != nil && !set.Off && !set.ReadOnly {
+	if set := h.s.knowledge.Settings(ctx); set != nil && !set.Off && !set.ReadOnly {
 		return set.History
 	}
 	return nil
 }
 
 func (h knowledgeUIHost) Current() *kb.Engine {
-	if o := h.s.kb.cur.Load(); o != nil {
-		return o.eng
-	}
-	return nil
+	return h.s.knowledge.Current()
 }
 
 func (h knowledgeUIHost) Notify(ctx context.Context, title, body string) {
@@ -109,11 +111,11 @@ func (h knowledgeUIHost) Notify(ctx context.Context, title, body string) {
 }
 
 func (h knowledgeUIHost) UpdateSelection(ctx context.Context, f func(*kb.Selection) (bool, error)) (*kb.Selection, error) {
-	return h.s.updateKBSelection(ctx, f)
+	return h.s.knowledge.UpdateKBSelection(ctx, f)
 }
 
 func (h knowledgeUIHost) RefreshNames(ctx context.Context, connector string, chats []connectorwire.HistoryChat) {
-	h.s.refreshSelectionNames(ctx, connector, chats)
+	h.s.knowledge.RefreshSelectionNames(ctx, connector, chats)
 }
 
 // The connectors' archives, through the hub (connectors.*).
@@ -148,19 +150,4 @@ func (h knowledgeUIHost) ArchiveMedia(ctx context.Context, id, ref string) (conn
 	}
 	err := h.s.appCall(ctx, AppConnectors, assistantwire.ConnectorsArchiveMedia, map[string]any{"id": id, "ref": ref}, &out)
 	return out.Media, err
-}
-
-// The sent-as-user ledger (the manager's Postgres), when the store keeps it.
-
-func (h knowledgeUIHost) HasSentLedger() bool {
-	_, ok := h.s.store().(chatSentStore)
-	return ok
-}
-
-func (h knowledgeUIHost) SentAsUsersForArchive(ctx context.Context, connector string, since, until time.Time) ([]connectorwire.SentAsUser, error) {
-	st, ok := h.s.store().(chatSentStore)
-	if !ok {
-		return nil, nil
-	}
-	return st.SentAsUsersForArchive(ctx, connector, since, until)
 }

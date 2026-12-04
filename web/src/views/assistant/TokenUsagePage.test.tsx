@@ -57,6 +57,7 @@ vi.mock("../../lib/api", async (orig) => {
 
 import TokenUsage from "./TokenUsagePage";
 import TokenCalendar from "./TokenCalendar";
+import TokenSection from "../machines/TokenSection";
 
 // Today's, the last 3 and the last 7 days' projects (#16530): one repository on two computers, one without a remote,
 // a folder, the assistant, and the week's not-split part.
@@ -146,7 +147,7 @@ describe("TokenUsagePage", () => {
     expect(page.querySelectorAll("[data-agent-mark]")).toHaveLength(2); // the not-split row has no mark
     // the calendar on the page has no totals line, only a picked day's
     expect(page.querySelector("[data-token-calendar-line]")).toBeNull();
-    expect(text).toContain("与「机器」页中的「今天」统计一致");
+    expect(text).toContain("与本页顶部「今日 Token」的统计一致");
   });
 
   it("has no By agent from an older hub", async () => {
@@ -159,27 +160,23 @@ describe("TokenUsagePage", () => {
 
   it("an hour clicked says its tokens", async () => {
     await show(<TokenUsage />);
-    const busy = [...host.querySelectorAll<HTMLElement>("span[title]")].find((s) => s.title.includes("9亿"))!;
+    const busy = [...host.querySelectorAll<HTMLElement>("span[title]")].find((s) => s.title.includes("900M"))!;
     expect(busy).toBeDefined();
     act(() => busy.click());
-    expect(host.textContent).toContain("9亿 token");
+    expect(host.textContent).toContain("900M token");
   });
 });
 
 describe("the calendar card's line", () => {
-  it("opens Token usage in a dialog, which reads its own days and hours", async () => {
+  it("opens the Resources page at its token usage (#21789), no dialog", async () => {
     await show(<TokenCalendar />);
     expect(hub.calls).toEqual(["/usage/days?days=280"]);
     const line = host.querySelector<HTMLButtonElement>("[data-token-calendar-line]")!;
-    expect(line.getAttribute("aria-haspopup")).toBe("dialog");
+    expect(line.hasAttribute("aria-haspopup")).toBe(false);
     await act(async () => line.click());
-    await act(async () => {}); // the chunk, then its reads
-    await act(async () => {});
-    const dialog = document.querySelector<HTMLElement>("[role=dialog]")!;
-    expect(dialog).not.toBeNull();
-    expect(dialog.textContent).toContain("Token 用量");
-    expect(dialog.querySelector("[data-token-usage-page]")).not.toBeNull();
-    expect(hub.calls).toContain("/usage/hours?days=7");
+    expect(location.pathname).toBe("/machines");
+    expect(history.state?.resourcesSection).toBe("tokens");
+    expect(document.querySelector("[role=dialog]")).toBeNull();
   });
 });
 
@@ -240,7 +237,7 @@ describe("By project (#16530)", () => {
     expect(page.querySelector('[title="关联的 worktree"]')).not.toBeNull();
     // a model by the name the model pickers use, its id on hover
     const model = page.querySelector<HTMLElement>('[title="claude-opus-5-5"]')!;
-    expect(model.textContent).toBe("opus 5.5");
+    expect(model.textContent).toBe("Opus 5.5");
     // a launcher by its display name (its own name on hover), one without by its name, none: opened in a terminal
     expect(hub.calls).toContain("/launchers");
     expect(page.querySelector<HTMLElement>('[title="claude-max"]')?.textContent).toBe("Anthropic 订阅");
@@ -264,21 +261,18 @@ describe("By project (#16530)", () => {
   });
 });
 
-describe("a project in the dialog", () => {
-  it("opens in the same dialog, whose title goes back to the list", async () => {
-    await show(<TokenCalendar />);
-    await act(async () => host.querySelector<HTMLButtonElement>("[data-token-calendar-line]")!.click());
-    await act(async () => {});
-    await act(async () => {});
-    const dialog = () => document.querySelector<HTMLElement>("[role=dialog]")!;
-    const row = [...dialog().querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("acme/app"))!;
+describe("a project on the Resources page", () => {
+  it("replaces the token section until its title goes back to the list", async () => {
+    await show(<TokenSection />);
+    const section = () => host.querySelector<HTMLElement>("[data-resources-tokens]")!;
+    const row = [...section().querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("acme/app"))!;
     await act(async () => row.click());
     await act(async () => {});
-    expect(dialog().querySelector("[data-token-project]")).not.toBeNull();
-    const back = dialog().querySelector<HTMLButtonElement>('[aria-label="返回「按项目」"]')!;
+    expect(section().querySelector("[data-token-project]")).not.toBeNull();
+    const back = section().querySelector<HTMLButtonElement>('[aria-label="返回「按项目」"]')!;
     expect(back).not.toBeNull();
     await act(async () => back.click());
-    expect(dialog().querySelector("[data-token-project]")).toBeNull();
-    expect(dialog().textContent).toContain("按项目");
+    expect(section().querySelector("[data-token-project]")).toBeNull();
+    expect(section().textContent).toContain("按项目");
   });
 });

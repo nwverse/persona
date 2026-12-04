@@ -21,7 +21,7 @@ import { Button, cx, Dialog, toast } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
 import { SHEET_QUERY } from "../../../ui/overlay";
 import { StatusMark } from "../../../ui/StatusMark";
-import { settingsHref } from "../../../views/settings/nav";
+import { settingsHref } from "../../../lib/settings-href";
 
 export type HandoverDialogProps = {
   open: boolean;

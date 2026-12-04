@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // ---- POST /api/v1/inbox/{id}/suggestion ----
@@ -33,13 +34,15 @@ type suggestionReq struct {
 	// selection; a non-nil empty slice explicitly deselects every stored move.
 	Changes *[]DocChange `json:"changes,omitempty"`
 	// Due is a to-do suggestion's due time as the user left it (a day or a moment, "" none); absent keeps the suggestion's.
-	Due      *string `json:"due"`
-	ClientID string  `json:"client_id"`
+	Due            *string         `json:"due"`
+	ClientID       string          `json:"client_id"`
+	SelectedSender proto.SenderKey `json:"selected_sender,omitempty"`
 }
 
 var (
-	errSuggestionStale = i18n.ErrEnglish("inbox-errors.suggestion_stale")
-	errAnswerOnly      = i18n.ErrEnglish("inbox-errors.answer_only")
+	errSuggestionStale    = i18n.ErrEnglish("inbox-errors.suggestion_stale")
+	errReplyTargetChanged = i18n.ErrEnglish("assistant-inbox.reply_target_changed")
+	errAnswerOnly         = i18n.ErrEnglish("inbox-errors.answer_only")
 )
 
 func (s *Service) inboxSuggestionRoutes() {
@@ -63,6 +66,10 @@ func (s *Service) inboxSuggestionRoutes() {
 			apierr.Write(w, http.StatusBadRequest, i18n.ErrEnglish("inbox-errors.suggestion_action"))
 			return
 		}
+		if in.SelectedSender != "" && !ownFullDevice(r) {
+			apierr.Write(w, http.StatusForbidden, errAnswerOnly)
+			return
+		}
 		it, err := s.actOnSuggestion(r.Context(), r.PathValue("id"), in, fullRole(r))
 		l := i18n.OfWriter(w)
 		switch {
@@ -72,6 +79,18 @@ func (s *Service) inboxSuggestionRoutes() {
 			apierr.WriteBody(w, http.StatusConflict, map[string]any{"code": "suggestion_stale", "error": i18n.T(l, "assistant-inbox.suggestion_stale"), "item": it})
 		case errors.Is(err, errInboxItemDone):
 			apierr.WriteBody(w, http.StatusConflict, map[string]any{"code": "inbox_item_done", "error": i18n.T(l, "assistant-inbox.item_done"), "retryable": false, "delivered": "none"})
+		case errors.Is(err, errInboxInvalidSender):
+			body := map[string]any{"code": "invalid_sender_selection", "error": i18n.T(l, "assistant-outbound.invalid_sender_selection"), "retryable": false, "delivered": "none"}
+			if it.ID != "" {
+				body["item"] = it
+			}
+			apierr.WriteBody(w, http.StatusBadRequest, body)
+		case errors.Is(err, errInboxSenderChanged):
+			body := map[string]any{"code": "outbound_sender_changed", "error": i18n.T(l, "assistant-outbound.scope_changed"), "retryable": false, "delivered": "none"}
+			if it.ID != "" {
+				body["item"] = it
+			}
+			apierr.WriteBody(w, http.StatusConflict, body)
 		case errors.Is(err, errAnswerOnly):
 			apierr.Write(w, http.StatusForbidden, err)
 		case errors.Is(err, errMailReplyTargetChanged):
@@ -94,7 +113,16 @@ func (s *Service) inboxSuggestionRoutes() {
 // instruction at version 0 is also accepted when no suggestion is current. full is false for an answer-only device
 // (the watch): it may only confirm a reply or a conclusion, as text.
 func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionReq, full bool) (InboxItem, error) {
+	if in.SelectedSender != "" {
+		if !full {
+			return InboxItem{}, errAnswerOnly
+		}
+		if in.Action != suggestConfirm || !validSelectedSenderKey(in.SelectedSender) {
+			return InboxItem{}, errInboxInvalidSender
+		}
+	}
 	inboxCfg := s.inboxConfig(ctx)
+	haveFreshCfg := false
 	var preVeto *InboxReplyPolicySnapshot
 	var vetoErr error
 	if in.Action == suggestConfirm {
@@ -115,6 +143,18 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 					out := it.listed()
 					b.mu.Unlock()
 					return out, errInboxNotPersisted
+				}
+			}
+			if in.SelectedSender != "" && g != nil && g.Version == in.Version {
+				if g.Kind != SuggestReply || g.Handback || len(g.Changes) > 0 || (in.Changes != nil && len(*in.Changes) > 0) {
+					out := it.listed()
+					b.mu.Unlock()
+					return out, errInboxInvalidSender
+				}
+				if _, eligible := extractInboxOutboundSpec(it); !eligible {
+					out := it.listed()
+					b.mu.Unlock()
+					return out, errInboxInvalidSender
 				}
 			}
 			policyReply = g != nil && g.Kind == SuggestReply && !g.Handback && g.Version == in.Version
@@ -138,6 +178,9 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 			// reserving a send, and a second fresh read closes a policy transition during its model call.
 			vetoCfg, err := s.inboxConfigFresh(ctx)
 			if err != nil {
+				if !full {
+					return InboxItem{}, errAnswerOnly
+				}
 				return InboxItem{}, errReplyPolicyBlocked
 			}
 			b.mu.Lock()
@@ -155,6 +198,9 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 				vetoErr = s.vetoEditedReply(ctx, id, in, vetoCfg.ReplyPolicy)
 				freshCfg, err := s.inboxConfigFresh(ctx)
 				if err != nil {
+					if !full {
+						return InboxItem{}, errAnswerOnly
+					}
 					return InboxItem{}, errReplyPolicyDenied
 				}
 				b.mu.Lock()
@@ -189,6 +235,7 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 					return InboxItem{}, errReplyPolicyDenied
 				}
 				inboxCfg = freshCfg
+				haveFreshCfg = true
 			} else {
 				vetoPolicy := compileReplyPolicy(vetoCfg.ReplyPolicy)
 				b.mu.Lock()
@@ -199,6 +246,9 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 				}
 				freshCfg, err := s.inboxConfigFresh(ctx)
 				if err != nil {
+					if !full {
+						return InboxItem{}, errAnswerOnly
+					}
 					return InboxItem{}, errReplyPolicyBlocked
 				}
 				freshPolicy := compileReplyPolicy(freshCfg.ReplyPolicy)
@@ -237,6 +287,7 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 					}
 				}
 				inboxCfg = freshCfg
+				haveFreshCfg = true
 			}
 		} else if it != nil {
 			// Local to-do/conclusion operations need fresh configuration only when a visibility boundary is configured.
@@ -248,6 +299,7 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 				}
 			} else {
 				inboxCfg = freshCfg
+				haveFreshCfg = true
 			}
 		}
 	}
@@ -286,15 +338,14 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 	if in.Text != nil && strings.TrimSpace(*in.Text) != "" {
 		text = strings.TrimSpace(*in.Text)
 	}
-	if !full && (g == nil || in.Action != suggestConfirm || g.Kind == SuggestAgent || g.Kind == SuggestTodo || g.Kind == SuggestHandoff || g.Handback || len(g.Changes) > 0 || assistantwire.AsksAgent(text)) {
+	if !full && (g == nil || in.Action != suggestConfirm || g.Kind == SuggestAgent || g.Kind == SuggestTodo || g.Kind == SuggestHandoff || g.Handback || len(g.Changes) > 0 || !haveFreshCfg || inboxCfg.AgentPrefixesUnreadable || assistantwire.AsksAgentWith(text, inboxCfg.AgentPrefixes)) {
 		b.mu.Unlock()
 		return InboxItem{}, errAnswerOnly
 	}
 	if g != nil && in.Action == suggestConfirm {
-		// A changed reply recipient has a dedicated stale/mail-target error after unresolved durable outcomes are checked.
+		// A changed reply target has a dedicated conflict after unresolved durable outcomes are checked.
 		// The expanded compiled content version also names that target; do not mask the more specific result as a policy veto.
-		targetChanged := g.Kind == SuggestReply && g.SourceOf != "" && g.SourceOf != suggestionReplyTarget(it)
-		if !targetChanged && legacyReplyPolicyConfig(inboxCfg.ReplyPolicy) {
+		if !replySuggestionTargetChanged(it, g) && legacyReplyPolicyConfig(inboxCfg.ReplyPolicy) {
 			if err := replyPolicyActionGate(it, g, inboxCfg.ReplyPolicy); err != nil {
 				out := it.listed()
 				b.mu.Unlock()
@@ -304,6 +355,11 @@ func (s *Service) actOnSuggestion(ctx context.Context, id string, in suggestionR
 	}
 	if g != nil && g.Kind == SuggestReply && in.Action == suggestConfirm && !g.Handback {
 		return s.confirmSuggestionReplyLocked(ctx, it, g, in, inboxCfg.ReplyPolicy, policy, preVeto, vetoErr)
+	}
+	if in.SelectedSender != "" {
+		out := it.listed()
+		b.mu.Unlock()
+		return out, errInboxInvalidSender
 	}
 	ownerPromise := it.Connector != nil && it.Connector.OwnerPromise != nil
 	if ownerPromise && g != nil && g.Kind == SuggestTodo && in.Action == suggestReject {

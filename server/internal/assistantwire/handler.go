@@ -35,6 +35,10 @@ const DeviceNameHeader = "X-Persona-Device-Name"
 // client's.
 const DeviceIDHeader = "X-Persona-Device-ID"
 
+// ClientHeader carries the sanitized client platform/version (for example "web/1" or "ios-app/3.0+400") parsed by the
+// hub from the caller's request, normalized from legacy headers when needed.
+const ClientHeader = "X-Persona-Client"
+
 // PersonHeader is "1" on a relayed request from a person's own full device (a device token with its own id, not the
 // hub's token or a pairing code), set by the hub like RoleHeader, never the client's: what may change a message held
 // for an Agent while its computer is away (#10661), whose delivery carries that person's provenance.
@@ -127,8 +131,9 @@ type SessionRef struct {
 type UserSpokeParams struct {
 	SessionRef
 	Text string `json:"text,omitempty"`
-	// Source is set only with Text from authenticated owner input to an Agent: "app" for the app's message route,
-	// "terminal" for the terminal Agent-message route. It is never a runtime transcript role.
+	// Source is set only with Text from an authenticated full-device send to an Agent, and says which route it came
+	// through, not who wrote it: OwnerInputApp for the app's message route, InputAgentMessage for the Agent-message
+	// route. It is never a runtime transcript role. Only OwnerInputApp proves the owner wrote it (#22055).
 	Source string `json:"source,omitempty"`
 	// ClientMsgID is the send's client_msg_id, sent with Text when the message has one: the same id its
 	// session.assistant_sent (ConversationSent) names, so the manager can wait for the send's outcome before an
@@ -137,9 +142,16 @@ type UserSpokeParams struct {
 	At          time.Time           `json:"at,omitempty"`
 }
 
-// Verified owner-input provenance carried by UserSpokeParams.
+// The routes a UserSpokeParams.Source names.
 const (
-	OwnerInputApp      = "app"
+	// OwnerInputApp: the owner's own app wrote it (POST .../messages from a full device). The one value that proves
+	// the owner wrote the text.
+	OwnerInputApp = "app"
+	// InputAgentMessage: the Agent-message route (POST .../agent-messages, `personad agent send`) delivered it. Any
+	// full device token opens that route, so the sender is usually another Agent and never provably the owner (#22055).
+	InputAgentMessage = "agent_message"
+	// OwnerInputTerminal is what hubs before #22055 sent for the Agent-message route. It claimed owner input, which
+	// that route cannot prove, so nothing reads it as the owner's any more: an unprovable sender is not the owner.
 	OwnerInputTerminal = "terminal"
 )
 
@@ -169,6 +181,7 @@ type ContextResult struct {
 	Recovery            string             `json:"recovery,omitempty"`
 	CompactInstructions string             `json:"compact_instructions,omitempty"`
 	Text                string             `json:"text"`
+	Revision            int64              `json:"revision,omitempty"` // orders one conversation's snapshots: the node asks again rather than send an older one that came late
 	ViewErrors          string             `json:"view_errors,omitempty"`
 	Receipts            []ViewErrorReceipt `json:"view_error_receipts,omitempty"`
 }

@@ -254,7 +254,7 @@ describe("saved searches in the palette", () => {
 
   it("keeps page aliases available after their intent-only code loads", async () => {
     await show("cpu");
-    expect([...document.querySelectorAll('[role="option"]')].some((row) => row.textContent?.includes("机器"))).toBe(true);
+    expect([...document.querySelectorAll('[role="option"]')].some((row) => row.textContent?.includes("资源"))).toBe(true);
     act(() => setPaletteQuery("todo")); await settle();
     expect([...document.querySelectorAll('[role="option"]')].some((row) => row.textContent?.includes("待办"))).toBe(true);
   });

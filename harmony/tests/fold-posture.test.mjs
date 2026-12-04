@@ -301,12 +301,12 @@ test('64vp icon rail, 3-dot header, 3-tab Live Workbench, relay wiring, and bord
 
   // Rebuilt AgentListPage rail mode: 40x40 avatars with status marks & bindTips, zero repo outline in rail mode.
   assert.match(agents, /@Builder railAvatar\(binding: BoundAgentRow\)[\s\S]*\.width\(40\)[\s\S]*\.height\(40\)[\s\S]*\.bindTips\(/);
-  const resultList = agents.slice(agents.indexOf('  @Builder resultList()'), agents.indexOf('  build()'));
+  const resultList = agents.slice(agents.indexOf('  @Builder resultList()'), agents.indexOf('  build()', agents.indexOf('  @Builder resultList()')));
   assert.match(resultList, /if \(this\.rail\) \{[\s\S]*this\.railAvatar\(rowBinding\)[\s\S]*id\('agents\.rail\.list'\)[\s\S]*\} else \{[\s\S]*AgentRepositoryRows\(/);
   // Wide split agentRow uses live motion marks & PhoneStyle.cardBorder.
   const wideRow = agents.slice(agents.indexOf('  @Builder agentRow('), agents.indexOf('  @Builder rowContext('));
   assert.match(wideRow, /NeedsYouPulseDot\(/);
-  assert.match(wideRow, /WorkingArcSpinner\(/);
+  assert.match(wideRow, /SessionWorkingDot\(/);
   assert.match(agents, /PhoneStyle\.cardBorder\(/);
 
   // Duplicate place suppression in AgentDirectoryRowContent & ProjectsPage + worktree dividers & borderless card styling.
@@ -425,7 +425,9 @@ test('wide XiaoYi settings, SettingsDirectory tint, module.json5 window modes, a
 
   assert.match(index, /@Monitor\('environment\.foldStatus',\s*'environment\.foldDisplayMode',\s*'environment\.windowWidthPx',\s*'environment\.windowHeightPx'\)/);
   assert.match(index, /wasTriFold\s*!==\s*isNowTriFold/);
-  assert.match(index, /constraintSize\(\{\s*maxWidth:\s*440\s*\}\)/);
+  const firstRun = readFileSync(new URL('../entry/src/main/ets/components/PhoneFirstRun.ets', import.meta.url), 'utf8');
+  assert.match(index, /if \(!this\.model\.profile\.id\) \{[\s\S]*PhoneFirstRun\(/);
+  assert.match(firstRun, /constraintSize\(\{\s*maxWidth:\s*this\.viewportWidth\s*>=\s*600\s*\?\s*380\s*:\s*360\s*\}\)/);
   assert.match(index, /if \(!this\.wide\(\) \|\| !this\.model\.profile\.id\)[\s\S]*phone_xiaoyi/);
   assert.match(index, /bindSheet\(!this\.model\.profile\.id && this\.phoneSettingsShown/);
 
@@ -482,4 +484,59 @@ test('Ctrl/Meta+0 opens XiaoYi, and Hover Tabletop + Workbench quick controls st
   assert.match(inspector, /id\('fold\.inspector\.urgent'\)/);
   assert.match(inspector, /id\('fold\.inspector\.tools\.xiaoyi'\)/);
   assert.match(inspector, /fold\.inspector\.interrupt\./);
+});
+
+test('MatePad Pro 13 (1440x960vp, isFoldable: false) enables 3-pane wide workbench with tablet posture label & polish', () => {
+  const tablet = resolveFoldLayout({
+    widthClass: 'xl',
+    windowWidthVp: 1440,
+    windowHeightVp: 960,
+    isFoldable: false,
+    foldStatus: FOLD_STATUS_UNKNOWN,
+    foldDisplayMode: 0,
+    nativeHoverAvailable: false
+  });
+  assert.equal(tablet.posture, 'trifold_unfolded');
+  assert.equal(tablet.navigationMode, 'split');
+  assert.equal(tablet.isFoldableSplit, false);
+  assert.equal(tablet.supportsInspector, true);
+  assert.equal(tablet.autoShowInspector, true);
+  assert.equal(tablet.collapseRailForInspector, false);
+  assert.equal(tablet.masterWidth, 312);
+  assert.equal(tablet.inspectorWidth, 356);
+  assert.equal(tablet.cardColumns, 3);
+  assert.ok(tablet.masterWidth + tablet.detailMin + tablet.inspectorWidth <= 1440);
+
+  const moduleJson = JSON.parse(readFileSync(new URL('../entry/src/main/module.json5', import.meta.url), 'utf8'));
+  assert.deepEqual(moduleJson.module.deviceTypes, ['phone', 'tablet']);
+
+  const index = readFileSync(new URL('../entry/src/main/ets/pages/Index.ets', import.meta.url), 'utf8');
+  assert.match(index, /fold_posture_wide_workbench/);
+  assert.match(index, /this\.environment\.isFoldable\s*\?\s*tr\('fold_posture_trifold'\)\s*:\s*tr\('fold_posture_wide_workbench'\)/);
+
+  const inspector = readFileSync(new URL('../entry/src/main/ets/components/FoldInspectorPanel.ets', import.meta.url), 'utf8');
+  assert.match(inspector, /compactHeader:\s*true/);
+  assert.doesNotMatch(inspector, /\.width\('100%'\)\.height\('100%'\)\.layoutWeight\(1\)\.backgroundColor\(Colors\.grouped\)/);
+  assert.match(inspector, /Colors\.divider/);
+  assert.doesNotMatch(inspector, /backgroundColor\(Colors\.hairlineGlass\)/);
+  assert.match(inspector, /tone:\s*'teal'/);
+  assert.match(inspector, /this\.effectivePanelWidth\(\)\s*<\s*316\s*\|\|\s*this\.env\.fontScale\s*>=\s*1\.3/);
+  assert.match(inspector, /Motion\.geometryId\('fold\.workbench\.tabs',\s*'active'/);
+  assert.match(inspector, /headerTopInset\(\)/);
+
+  const extNav = readFileSync(new URL('../entry/src/main/ets/components/ExtensionNavigationPage.ets', import.meta.url), 'utf8');
+  assert.match(extNav, /\.id\('applications\.page'\)/);
+  assert.match(extNav, /\.id\('applications\.entry\.'\s*\+\s*row\.item\.extensionId\s*\+\s*'\.'\s*\+\s*row\.item\.uiId\)/);
+
+  const extView = readFileSync(new URL('../entry/src/main/ets/components/ExtensionView.ets', import.meta.url), 'utf8');
+  assert.match(extView, /\.id\('extension\.view'\)/);
+
+  const locales = ['base', 'en_US', 'zh_CN', 'ja_JP'];
+  for (const loc of locales) {
+    const data = JSON.parse(readFileSync(new URL(`../entry/src/main/resources/${loc}/element/motion_workbench.json`, import.meta.url), 'utf8'));
+    const names = new Set(data.string.map((entry) => entry.name));
+    assert.ok(names.has('fold_posture_wide_workbench'), `${loc} missing fold_posture_wide_workbench`);
+    assert.ok(names.has('settings_appearance_haptics_title'), `${loc} missing settings_appearance_haptics_title`);
+    assert.ok(names.has('settings_appearance_haptics_note'), `${loc} missing settings_appearance_haptics_note`);
+  }
 });

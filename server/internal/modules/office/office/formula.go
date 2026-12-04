@@ -26,6 +26,12 @@ var errUnsupported = errors.New("not worked out here")
 func num(f float64) value { return value{kind: 'n', num: f} }
 func errv(s string) value { return value{kind: 'e', str: s} }
 func boolv(b bool) value  { return value{kind: 'b', num: b2f(b)} }
+func finiteNum(f float64) value {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return errv("#NUM!")
+	}
+	return num(f)
+}
 func b2f(b bool) float64 {
 	if b {
 		return 1
@@ -216,22 +222,18 @@ func (e binExpr) eval(b *xbook, sh *xsheet) (value, error) {
 	}
 	switch e.op {
 	case "+":
-		return num(x + y), nil
+		return finiteNum(x + y), nil
 	case "-":
-		return num(x - y), nil
+		return finiteNum(x - y), nil
 	case "*":
-		return num(x * y), nil
+		return finiteNum(x * y), nil
 	case "/":
 		if y == 0 {
 			return errv("#DIV/0!"), nil
 		}
-		return num(x / y), nil
+		return finiteNum(x / y), nil
 	case "^":
-		p := math.Pow(x, y)
-		if math.IsNaN(p) || math.IsInf(p, 0) {
-			return errv("#NUM!"), nil
-		}
-		return num(p), nil
+		return finiteNum(math.Pow(x, y)), nil
 	}
 	return value{}, errUnsupported
 }
@@ -243,7 +245,11 @@ func toNum(v value) (float64, bool) {
 	case 0:
 		return 0, true
 	case 's':
-		f, err := strconv.ParseFloat(strings.TrimSpace(v.str), 64)
+		s := strings.TrimSpace(v.str)
+		if strings.ContainsAny(s, "_xXpP") {
+			return 0, false
+		}
+		f, err := strconv.ParseFloat(s, 64)
 		return f, err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
 	}
 	return 0, false
@@ -398,12 +404,20 @@ func (e callExpr) eval(b *xbook, sh *xsheet) (value, error) {
 		}
 		switch e.name {
 		case "SUM":
-			return num(total), nil
+			return finiteNum(total), nil
 		case "AVERAGE":
 			if len(ns) == 0 {
 				return errv("#DIV/0!"), nil
 			}
-			return num(total / float64(len(ns))), nil
+			avg := total / float64(len(ns))
+			if math.IsNaN(avg) || math.IsInf(avg, 0) {
+				half, count := 0.0, float64(len(ns))
+				for _, n := range ns {
+					half += (n * 0.5) / count
+				}
+				avg = math.Max(-math.MaxFloat64, math.Min(math.MaxFloat64, half*2))
+			}
+			return finiteNum(avg), nil
 		}
 		if len(ns) == 0 {
 			return num(0), nil

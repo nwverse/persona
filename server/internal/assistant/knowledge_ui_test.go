@@ -7,15 +7,19 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/knowledgeuihost"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
+	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/update"
 )
 
 // needsKnowledgeUIModule skips a test of the knowledge pages' module's behaviour when the build has none
@@ -144,29 +148,45 @@ func historyIndexedNow(s *Service, data string) bool {
 	return e != nil && e.Store.Dir == data && e.Store.SearchIndexReady()
 }
 
-// With the knowledge-ui module absent (left out of the build or switched off) the kb_history_* tools are not offered
-// and answer as unknown, the selection page's chat list says the source has no history and asks nothing, and a
-// knowledge base day comes as it is, with no sent marks. With it, all of these are there.
+// With the history import module absent (left out of the build, switched off as knowledge-history, or as knowledge-ui,
+// the pages' id it had until #16266) the kb_history_* tools are not offered and answer as unknown, the selection
+// page's chat list says the source has no history and asks nothing, an installed provider's checkpoint and markers are
+// refused (there is no importer to report on) and module.knowledge-history is not announced. With it, all of these are
+// there. module.knowledge-ui, the knowledge pages Android gates, follows only its own id (and is never announced by
+// Persona Core alone, modapi.FullEditionClientModules). The marks of what the owner sent from Persona on a knowledge
+// base day are the core's: there either way.
 func TestKnowledgeUIFollowsItsModule(t *testing.T) {
+	coreOnly := update.ThisEdition == nodeproto.EditionCore
 	for _, c := range []struct {
-		name string
-		off  []string
-		on   bool
-	}{{"build", nil, knowledgeuihost.InBuild(moduleswitch.Set{})}, {"switched off", []string{knowledgeuihost.ModuleID}, false}} {
+		name      string
+		off       []string
+		on, pages bool
+	}{
+		{"build", nil, knowledgeuihost.InBuild(moduleswitch.Set{}), !coreOnly},
+		{"history import switched off", []string{knowledgeuihost.ModuleID}, false, !coreOnly},
+		{"pages switched off", []string{knowledgeuihost.PagesModuleID}, false, false},
+	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFakeHub()
-			f.hello.KB = &KBSettings{History: &assistantwire.KBHistory{Enabled: true}}
+			// An installed provider bound to the caller below: without the module only the missing importer refuses it.
+			f.hello.KB = &KBSettings{History: &assistantwire.KBHistory{Enabled: true}, ImportProvider: &assistantwire.KBImportProvider{
+				Extension: "knowledge-provider", StorageID: "install", InstalledAt: time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC),
+				Connector: "chat", SourceID: "d1", FiledAs: "chat"}}
 			f.answerApp(AppConnectors, assistantwire.ConnectorsArchives, func(json.RawMessage) (any, error) {
 				return assistantwire.Archives{Archives: []assistantwire.ArchiveSource{{ID: "chat", History: true}}}, nil
 			})
 			f.answerApp(AppConnectors, assistantwire.ConnectorsHistoryChats, func(json.RawMessage) (any, error) {
 				return assistantwire.HistoryChatsResult{Chats: []connectorwire.HistoryChat{{ID: "d1", Name: "Direct One", Kind: "dm"}}}, nil
 			})
-			st := newKBStore()
-			s := New(Options{Hub: f, Store: func() Store { return st }, Logf: t.Logf, KB: &KBOptions{Dir: t.TempDir()}, ModulesOff: c.off})
-			t.Cleanup(s.kbEnd)
+			st := &kbSentLedgerStore{kbStore: newKBStore()}
+			s := New(Options{Hub: f, Store: func() Store { return st }, Logf: t.Logf, KB: &knowledge.Options{Dir: t.TempDir()}, ModulesOff: c.off})
+			t.Cleanup(s.knowledge.End)
 			if (s.ui != nil) != c.on {
-				t.Fatalf("knowledge-ui layer %v, want %v", s.ui != nil, c.on)
+				t.Fatalf("history import layer %v, want %v", s.ui != nil, c.on)
+			}
+			flags := s.moduleFeatures()
+			if slices.Contains(flags, "module."+knowledgeuihost.ModuleID) != c.on || slices.Contains(flags, "module."+knowledgeuihost.PagesModuleID) != c.pages {
+				t.Errorf("flags %v: want module.%s %v, module.%s %v", flags, knowledgeuihost.ModuleID, c.on, knowledgeuihost.PagesModuleID, c.pages)
 			}
 			var names []string
 			for _, tool := range s.Tools(context.Background()) {
@@ -190,6 +210,25 @@ func TestKnowledgeUIFollowsItsModule(t *testing.T) {
 			if n := len(f.appParams(AppConnectors, assistantwire.ConnectorsHistoryChats)); (n > 0) != c.on {
 				t.Errorf("asked the source %d times (module on: %v)", n, c.on)
 			}
+			if day := sentLedgerDay(t, s, st); day.SentOrigin != "available" || day.Messages[0].SentBy != "assistant" || day.Messages[1].SentBy != "" {
+				t.Errorf("sent marks (module on: %v): %+v", c.on, day)
+			}
+			if !c.on {
+				if _, _, ok := s.knowledge.ProviderBinding(context.Background(), assistantwire.KBProviderRequest{Extension: "knowledge-provider", StorageID: "install", InstalledAt: "2026-11-01T12:00:00Z"}); !ok {
+					t.Fatal("fixture: the binding does not match the caller")
+				}
+				for _, method := range []string{assistantwire.MethodKBProviderCheckpoint, assistantwire.MethodKBProviderSentMarkers} {
+					params := `{}`
+					if method == assistantwire.MethodKBProviderSentMarkers {
+						params = `{"day":"2026-11-01","approval":"any"}`
+					}
+					out, handled, err := s.knowledge.RPCRequest(context.Background(), method, json.RawMessage(`{"extension":"knowledge-provider","storage_id":"install","installed_at":"2026-11-01T12:00:00Z","params":`+params+`}`))
+					if !handled {
+						t.Fatalf("unhandled %s", method)
+					}
+					requireKBProviderRPCError(t, out, err, "permission_denied", "knowledge import selection unavailable")
+				}
+			}
 		})
 	}
 }
@@ -201,7 +240,7 @@ func TestKnowledgeUIToolsFollowTheModuleSwitchBeforeTheLayerStarts(t *testing.T)
 		on   bool
 	}{{"build", nil, knowledgeuihost.InBuild(moduleswitch.Set{})}, {"switched off", []string{knowledgeuihost.ModuleID}, false}} {
 		t.Run(c.name, func(t *testing.T) {
-			s := &Service{moduleSwitch: moduleswitch.Off(c.off...)}
+			s := withKnowledge(&Service{moduleSwitch: moduleswitch.Off(c.off...)})
 			var names []string
 			for _, tool := range s.Tools(context.Background()) {
 				names = append(names, tool.Name)
@@ -212,5 +251,97 @@ func TestKnowledgeUIToolsFollowTheModuleSwitchBeforeTheLayerStarts(t *testing.T)
 				}
 			}
 		})
+	}
+}
+
+// What an import wrote stays the knowledge base's: with the knowledge-ui module absent (built out or switched off,
+// s.ui nil) the imported lines read through kb.day as any other, the chat's import state is still there for an
+// importer to resume from, and a page written again adds nothing.
+func TestImportedHistoryStaysReadableWithoutTheModule(t *testing.T) {
+	s := kbServiceOn(t, newFakeHub(), newKBStore(), t.TempDir(), nil)
+	e := kbEng(t, s)
+	s.ui = nil
+	y := time.Now().In(e.Store.Zone()).AddDate(0, 0, -1)
+	start := time.Date(y.Year(), y.Month(), y.Day(), 9, 0, 0, 0, e.Store.Zone())
+	page := make([]kb.SourceMessage, 6)
+	for i := range page {
+		page[i] = kb.SourceMessage{ID: "m" + strconv.Itoa(i), SenderID: "u1", SenderName: "Alice Example", Type: "TEXT",
+			Text: "synthetic imported line " + strconv.Itoa(i), At: start.Add(time.Duration(i) * time.Minute)}
+	}
+	chat := &kb.Chat{Source: "example", SourceID: "thread", Connector: "example", Kind: "dm", Name: "Example"}
+	write := func() int {
+		t.Helper()
+		added, err := e.WriteHistory(context.Background(), chat, page, kb.HistoryWrite{Mode: kb.HistoryFull})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return added
+	}
+	if added := write(); added != len(page) {
+		t.Fatalf("first write added %d lines", added)
+	}
+	id := kb.ChatID("example", "thread")
+	if err := e.Store.PutHistoryState(id, kb.HistoryState{Connector: "example", SourceID: "thread", Source: "example",
+		Mode: kb.HistoryFull, Cursor: "m0", Read: 6, Written: 6, State: kb.HistoryRunning, UpdatedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if added := write(); added != 0 {
+		t.Fatalf("a page read again added %d lines", added)
+	}
+	params, _ := json.Marshal(assistantwire.KBDayParams{ID: assistantwire.KBEntityID(id), Day: start.Format("2006-01-02")})
+	out, _, err := s.knowledge.Request(context.Background(), assistantwire.MethodKBDay, params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	day := out.(assistantwire.KBDayResult)
+	got := 0
+	for _, m := range day.Messages {
+		if strings.Contains(m.Text, "synthetic imported line ") {
+			got++
+		}
+	}
+	if got != len(page) {
+		t.Fatalf("kb.day without the module read %d imported lines, want %d: %+v", got, len(page), day.Messages)
+	}
+	reopened, err := kb.NewStore(e.Store.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, ok, err := reopened.HistoryState(id); err != nil || !ok || st.Cursor != "m0" || st.Written != 6 || st.State != kb.HistoryRunning {
+		t.Fatalf("import state after a restart: %+v, %v, %v", st, ok, err)
+	}
+}
+
+// An owner's modules row written before the history import had its own id keeps its meaning: disabled knowledge-ui
+// switches the import off as well, the stored row is left as written (an older manager reads it as before), and
+// knowledge-history on its own switches off only the import.
+func TestModulesRowKnowledgeUIAlsoSwitchesOffTheHistoryImport(t *testing.T) {
+	ctx := context.Background()
+	for _, c := range []struct {
+		disabled []string
+		off      []string
+	}{
+		{[]string{knowledgeuihost.PagesModuleID}, []string{knowledgeuihost.PagesModuleID, knowledgeuihost.ModuleID}},
+		{[]string{knowledgeuihost.ModuleID}, []string{knowledgeuihost.ModuleID}},
+	} {
+		st := &memStore{}
+		if err := st.PutSetting(ctx, modulesKey, ModuleSwitch{Disabled: c.disabled}); err != nil {
+			t.Fatal(err)
+		}
+		off := ReadModuleSwitch(ctx, st, t.Logf)
+		for _, id := range []string{knowledgeuihost.PagesModuleID, knowledgeuihost.ModuleID} {
+			if slices.Contains(off, id) != slices.Contains(c.off, id) {
+				t.Errorf("disabled %v: switched off %v, want %s off: %v", c.disabled, off, id, slices.Contains(c.off, id))
+			}
+		}
+		var stored ModuleSwitch
+		if _, err := st.Setting(ctx, modulesKey, &stored); err != nil || !slices.Equal(stored.Disabled, c.disabled) {
+			t.Errorf("the stored row changed: %+v (%v), want disabled %v", stored, err, c.disabled)
+		}
+		if s := New(Options{Hub: newFakeHub(), Store: func() Store { return st }, Logf: t.Logf, KB: &knowledge.Options{Dir: t.TempDir()}, ModulesOff: off}); s.ui != nil {
+			t.Errorf("disabled %v: the history import still runs", c.disabled)
+		} else {
+			s.knowledge.End()
+		}
 	}
 }

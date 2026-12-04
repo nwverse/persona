@@ -3,9 +3,11 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/modelhttp"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/shellcmd"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -68,11 +71,22 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 		return proto.LauncherCheck{Agent: "codex", Error: codexAppCheckMsg}
 	}
 	agent := n.launcherAgent(ctx, name)
+	if modelRunLauncherPurpose(ctx) && agent == agyAgent {
+		return n.agyModelRunCheck(ctx, name, model, prompts.RenderLauncherCheck())
+	}
 	if argv, ok := n.codexArgv(name); ok && n.codexOnSharedDaemon(argv) {
 		// codex exec runs in its own process and passes while a start, which joins the shared daemon, cannot.
 		if err := codexDaemonSocketGone(n.codexHome()); err != nil {
 			return proto.LauncherCheck{Agent: "codex", Error: err.Error()}
 		}
+	}
+	// Zero-model-request login pre-check for native sign-in channels (claude, codex, agy): when local credentials are
+	// absent, return NotLoggedIn immediately without spawning a CLI model request or runtime probe.
+	if pre, done := n.nativeLoginPrecheck(ctx, name, o); done {
+		return pre
+	}
+	if agent == agyAgent && n.launcherRemoteAgent(name) && !n.isAgyRemoteCLI(name, false) {
+		return n.agyRemoteWrapperCheck(ctx, name)
 	}
 	dir, err := os.MkdirTemp("", launcherCheckDir)
 	if err != nil {
@@ -93,7 +107,7 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 		}
 	}
 	if h != nil {
-		if result, handled := n.runtimeLauncherCheck(ctx, h, name, dir, prompt, model); handled {
+		if result, handled := n.runtimeLauncherCheck(ctx, h, name, dir, prompt, model, o.refreshQuota); handled {
 			h.mu.Lock()
 			runtime := h.hello.Runtime
 			h.mu.Unlock()
@@ -230,6 +244,135 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 	return res
 }
 
+// agyRuntimeGOOS is overridden in tests to exercise macOS Keychain behavior on Linux.
+var agyRuntimeGOOS = runtime.GOOS
+
+// nativeLoginPrecheck checks local sign-in state for native channels (claude, codex, agy) without sending any model
+// request. It only short-circuits when local credentials are definitely absent; unknown/ambiguous states fail open to
+// the normal check.
+func (n *Node) nativeLoginPrecheck(ctx context.Context, name string, o launcherCheckOpts) (proto.LauncherCheck, bool) {
+	if o.assistantTurn {
+		return proto.LauncherCheck{}, false
+	}
+	if _, managed := n.managedLauncher(name); managed {
+		return proto.LauncherCheck{}, false
+	}
+	switch name {
+	case "claude":
+		st, err := n.claudeAuthStatus(ctx, "claude")
+		if err == nil && st.State == proto.ClaudeNotLoggedIn {
+			return proto.LauncherCheck{OK: false, Agent: "claude", NotLoggedIn: true, Error: "not logged in"}, true
+		}
+	case "codex":
+		st, missing := codexLoginStatusDetail(ctx, proto.OwnServiceState{Agent: "codex"})
+		if st.Known && !st.Own && !missing {
+			return proto.LauncherCheck{OK: false, Agent: "codex", NotLoggedIn: true, Error: "not logged in"}, true
+		}
+	case agyAgent:
+		if n.agyNativeNotLoggedIn() {
+			return proto.LauncherCheck{OK: false, Agent: agyAgent, NotLoggedIn: true, Error: "not logged in"}, true
+		}
+	}
+	return proto.LauncherCheck{}, false
+}
+
+// agyNativeNotLoggedIn reports whether Antigravity's native local credentials (antigravity-oauth-token file and, on
+// macOS, login-keychain item, matching integrations/antigravity/lib/sign-in.js) are confirmed absent. On Linux and
+// Windows agy usually keeps its sign-in in the system keyring with no file, and this check does not read that
+// keyring, so a missing file there is unknown and the real probe decides (#19638).
+func (n *Node) agyNativeNotLoggedIn() bool {
+	if os.Getenv("GEMINI_API_KEY") != "" || os.Getenv("GOOGLE_API_KEY") != "" {
+		return false
+	}
+	agyDir := strings.TrimSpace(os.Getenv("ANTIGRAVITY_CLI_CONFIG_DIR"))
+	if agyDir == "" {
+		if n.home == "" {
+			return false
+		}
+		agyDir = filepath.Join(n.home, ".gemini", "antigravity-cli")
+	}
+	info, err := os.Stat(filepath.Join(agyDir, "antigravity-oauth-token"))
+	if err == nil && info.Size() > 0 {
+		return false
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	if agyRuntimeGOOS == "darwin" {
+		return agyKeychainStampFn() == "keychain:none"
+	}
+	return false
+}
+
+// agyModelRunCheck probes an Antigravity launcher through the isolated model.run path (HOME=isoHome, strict zero-tool
+// settings) so background model_config.* tests expose wrapper or isolation failures instead of returning a false
+// positive from an unisolated interactive probe.
+func (n *Node) agyModelRunCheck(ctx context.Context, name, model, prompt string) proto.LauncherCheck {
+	_, managed := n.managedLauncher(name)
+	rt := n.runtimeOf(name)
+	builtinAgyBacked := false
+	quotaScope := ""
+	if rt != nil && !managed {
+		if !n.isBuiltinAgyRuntime(rt) {
+			return proto.LauncherCheck{
+				Agent: agyAgent,
+				Error: fmt.Sprintf("%s runs on runtime %s, which can't answer model.run requests", name, rt.label()),
+			}
+		}
+		builtinAgyBacked = true
+		rt.mu.Lock()
+		runtimeName := rt.hello.Runtime
+		rt.mu.Unlock()
+		quotaScope = runtimeQuotaScope(runtimeName, name)
+	} else if !managed {
+		for _, l := range launcherQuotaScopes(n.cachedLaunchers()) {
+			if l.Name == name {
+				quotaScope = l.QuotaScope
+				break
+			}
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, launcherCheckTimeout)
+	defer cancel()
+	timedOut := &rpc.Error{
+		Code:    proto.CodeModelRunTimeout,
+		Message: fmt.Sprintf("no answer in %s", launcherCheckTimeout.Round(time.Second)),
+	}
+	start := time.Now()
+	ans, err := n.modelRunAgy(ctx, proto.ModelRunParams{
+		Launcher: name,
+		Model:    model,
+		Prompt:   prompt,
+	}, builtinAgyBacked, timedOut)
+	res := proto.LauncherCheck{
+		Agent:      agyAgent,
+		QuotaScope: quotaScope,
+		Millis:     int(time.Since(start).Milliseconds()),
+	}
+	if err != nil {
+		if errors.Is(err, timedOut) || ctx.Err() != nil {
+			res.Error = timedOut.Message
+			return res
+		}
+		msg := strings.TrimPrefix(err.Error(), "model.run: ")
+		res.Error = checkOutput(msg)
+		if res.Error == "" {
+			res.Error = clipText(redactCheck(msg), 400)
+		}
+		return res
+	}
+	answer := clipText(textfmt.StripTerminalEscapes(ans.Text), 200)
+	if answer == "" {
+		res.Error = "empty answer"
+		return res
+	}
+	res.OK = true
+	res.Model = ans.Model
+	res.Answer = answer
+	return res
+}
+
 // launcherAgent is the CLI launcher name runs: a managed one's type, a runtime's word for it, what a probe saw, else
 // claude.
 // checkArgs is the one-turn, non-interactive run a check gives agent's CLI: the arguments before and after the flag that
@@ -249,9 +392,32 @@ func checkArgs(agent, prompt string) (before, noSave, after string) {
 	return ` -p ` + shellQuote(prompt), "", ""
 }
 
+// agyRemoteWrapperCheck checks a wrapper or alias that runs agy on remote agents by asking it for its models: agy
+// 1.5.22 refuses `--remote-agent` with -p ("does not support --print yet"), and its model list needs the same
+// sign-in. The built-in agy-remote-cli row is checked as plain agy (launcherCommandQ), like its model list.
+func (n *Node) agyRemoteWrapperCheck(ctx context.Context, name string) proto.LauncherCheck {
+	start := time.Now()
+	res, err := n.launcherModels(ctx, name, agyAgent, true)
+	check := proto.LauncherCheck{Agent: agyAgent, Millis: int(time.Since(start).Milliseconds())}
+	switch {
+	case err != nil:
+		check.Error = checkOutput(err.Error())
+	case len(res.Models) == 0:
+		check.Error = "no models listed"
+	default:
+		check.OK = true
+	}
+	return check
+}
+
 func (n *Node) launcherAgent(ctx context.Context, name string) string {
 	if m, managed := n.managedLauncher(name); managed {
 		return m.AgentType()
+	}
+	if n.launcherRemoteAgent(name) {
+		// agy on remote agents, by its own row: the built-in agy-remote-cli is no command a probe could find, and it
+		// must reach modelRunAgy's pane-only refusal rather than be run as Claude.
+		return agyAgent
 	}
 	if name != "claude" {
 		if res, ok := n.runtimeLauncherModels(name); ok && res.Agent != "" {

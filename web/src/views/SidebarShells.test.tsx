@@ -5,11 +5,13 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vite
 import { t } from "../i18n";
 import { seedAgentsDisplay } from "../lib/agents-display";
 import { resetAgentListFilters } from "../lib/agent-list-filters";
+import { setSidebarTerminals } from "../lib/sidebar-terminals";
 import { stateName } from "../lib/state-labels";
 import { connect, reset } from "../lib/store";
 import type { PanesResponse } from "../lib/terminals";
 import type { Machine, Session } from "../lib/types";
 import { Sidebar } from "./Sidebar";
+import { GROUP_FILL } from "./SidebarTree";
 
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
@@ -105,6 +107,8 @@ beforeEach(() => {
   localStorage.clear();
   sessionStorage.clear();
   localStorage.setItem("persona.agentGrouping", "machine");
+  // Settings › Show terminals in sidebar: plain shells with no Agent are listed only with it on
+  setSidebarTerminals(true);
   reset();
   seedAgentsDisplay({ show_botmux: true, configured: true, show_filter: false });
   resetAgentListFilters();
@@ -163,9 +167,12 @@ describe("Sidebar unified active shell tabs", () => {
     expect(shellLink.textContent).toContain("zsh");
     expect(opsShellLink.textContent).toContain("htop");
 
-    // Same workspace container holds both the Agent row and its sibling Shell row (no separate nested "Terminal" folder).
-    const workspaceList = agentLink.closest(".sidebar-indent");
+    // Same workspace container holds both the Agent row and its sibling Shell row (no separate nested "Terminal" folder):
+    // the workspace's rows sit on one group fill, the other workspace's shell on its own.
+    const workspaceList = agentLink.closest(`[class="${GROUP_FILL}"]`);
     expect(workspaceList?.contains(shellLink)).toBe(true);
+    expect(workspaceList?.contains(opsShellLink)).toBe(false);
+    expect(opsShellLink.closest(`[class="${GROUP_FILL}"]`)).not.toBeNull();
 
     // Leading icon-column alignment: ShellRow reserves the exact same 16px mark slot + 14px status-dot slot + gap-2 as SessionRow.
     expect(agentLink.className).toContain("gap-2");
@@ -185,27 +192,39 @@ describe("Sidebar unified active shell tabs", () => {
     expect(agentLink.children[1]?.className).toContain("size-3.5");
   });
 
-  it("shows plain shells in All and counts only Agents in the In a tab filter", async () => {
+  it("lists plain shells only once Settings › Show terminals in sidebar is on", async () => {
+    setSidebarTerminals(false);
+    await mountSidebar();
+    expect(host.querySelector('a[href*="/t/mac/w1/w1%3At1"]')).toBeTruthy();
+    expect(host.querySelector("a[data-shell-row]")).toBeNull();
+
+    act(() => setSidebarTerminals(true));
+    await flush();
+    expect(host.querySelector('a[data-shell-row="term:mac/pane:w1:p2"]')).toBeTruthy();
+    expect(host.querySelector('a[data-shell-row="term:mac/pane:w2:p1"]')).toBeTruthy();
+  });
+
+  it("shows plain shells in All, and an In a tab filter chosen before counts only Agents", async () => {
+    // In a tab is no longer offered (2026-12-02); a browser that chose it before keeps it until it chooses another
+    localStorage.setItem("persona.agentFilter", "terminal");
     await mountSidebar();
 
     const shell = () => host.querySelector('a[data-shell-row="term:mac/pane:w1:p2"]');
     const otherShell = () => host.querySelector('a[data-shell-row="term:mac/pane:w2:p1"]');
     const filterButton = (label: string) => [...host.querySelectorAll<HTMLButtonElement>('[role="radiogroup"] [role="radio"]')]
-      .find((button) => button.getAttribute("aria-label") === label)!;
-    expect(shell()).toBeTruthy();
-    expect(otherShell()).toBeTruthy();
-
-    await act(async () => filterButton(`${t("lib-agent-filter.terminal")} 1`).click());
-    await flush();
+      .find((button) => button.getAttribute("aria-label") === label);
+    expect(filterButton(`${t("lib-agent-filter.terminal")} 1`)!.getAttribute("aria-checked")).toBe("true");
     expect(host.querySelector('a[href*="/t/mac/w1/w1%3At1"]')).toBeTruthy();
     expect(shell()).toBeNull();
     expect(otherShell()).toBeNull();
 
-    await act(async () => filterButton(t("lib-agent-filter.all")).click());
+    await act(async () => filterButton(t("lib-agent-filter.all"))!.click());
     await flush();
     expect(shell()).toBeTruthy();
+    expect(otherShell()).toBeTruthy();
+    expect(filterButton(`${t("lib-agent-filter.terminal")} 1`)).toBeUndefined(); // gone once another is chosen
 
-    await act(async () => filterButton(`${stateName("working")} 1`).click());
+    await act(async () => filterButton(`${stateName("working")} 1`)!.click());
     await flush();
     expect(shell()).toBeNull();
     expect(otherShell()).toBeNull();

@@ -78,7 +78,7 @@ func hostFromInstance(inst string) string {
 	switch {
 	case h == "":
 		return "persona"
-	case !strings.HasPrefix(h, "persona"):
+	case h != "persona" && !strings.HasPrefix(h, "persona-"):
 		h = "persona-" + h
 	}
 	return strings.TrimSuffix(cutLabel(h, maxLabel), "-")
@@ -146,12 +146,17 @@ func newServed(svc Service) (*served, error) {
 	if inst == "" {
 		return nil, errors.New("mdns: empty instance name")
 	}
-	host := strings.TrimSuffix(svc.Host, ".")
-	if l := len(host) - len(".local"); l >= 0 && asciiEqualFold(host[l:], ".local") {
-		host = host[:l]
-	}
-	if host == "" {
+	var host string
+	if svc.Host == "" {
 		host = hostFromInstance(inst)
+	} else {
+		host = strings.TrimSuffix(svc.Host, ".")
+		if l := len(host) - len(".local"); l >= 0 && asciiEqualFold(host[l:], ".local") {
+			host = host[:l]
+		}
+		if host == "" {
+			return nil, fmt.Errorf("mdns: empty host %q", svc.Host)
+		}
 	}
 	if strings.Contains(host, ".") || len(host) > maxLabel {
 		return nil, fmt.Errorf("mdns: host %q must be a single label", svc.Host)

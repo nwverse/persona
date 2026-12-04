@@ -23,6 +23,8 @@ nonisolated struct CalendarEntry: Identifiable, Sendable, Equatable {
     /// Where it comes from, and what tapping it opens.
     nonisolated enum Source: Sendable, Equatable, Hashable {
         case todo(String)
+        /// One of the phone's calendar events (#18857): read on the device, shown, never changed.
+        case event(String)
     }
 
     var source: Source
@@ -40,12 +42,28 @@ nonisolated struct CalendarEntry: Identifiable, Sendable, Equatable {
     var highPriority: Bool
     /// A reminder still to be pushed (the list's bell).
     var reminding: Bool
+    /// An event's calendar: its color and its name (nil for a to-do).
+    var tint: CalendarTint? = nil
+    var calendarName: String? = nil
 
     var id: String {
         switch source {
         case .todo(let id): "todo:" + id
+        case .event(let id): "event:" + id
         }
     }
+
+    var isEvent: Bool {
+        if case .event = source { return true }
+        return false
+    }
+}
+
+/// A calendar's color as its sRGB components (an event's, #18857), kept as plain values so the entries stay Sendable.
+nonisolated struct CalendarTint: Sendable, Equatable, Hashable {
+    var red: Double
+    var green: Double
+    var blue: Double
 }
 
 /// Where a to-do dragged on the calendar lands (#2045): due at a moment (`at`), or all day on `day` (its start)
@@ -177,7 +195,44 @@ nonisolated enum TodoCalendar {
 
     /// A day's entries in the order they are drawn: all-day first, then by time; at one time open before done, then by title.
     static func on(_ day: Date, _ entries: [CalendarEntry], calendar: Calendar) -> [CalendarEntry] {
-        entries.filter { calendar.isDate($0.start, inSameDayAs: day) }.sorted(by: drawOrder)
+        let start = calendar.startOfDay(for: day)
+        let end = calendar.date(byAdding: .day, value: 1, to: start) ?? start.addingTimeInterval(24 * 60 * 60)
+        return entries.filter { e in
+            // an event is on every day it covers (a trip of three days, a meeting past midnight); a to-do on its own
+            guard let finish = e.end, finish > e.start else { return calendar.isDate(e.start, inSameDayAs: day) }
+            return e.start < end && finish > start
+        }
+        .sorted(by: drawOrder)
+    }
+
+    /// A day's timed events side by side where they overlap (#18857, as the system Calendar draws them): each with its
+    /// lane and how many lanes its group of overlapping events has. An event shorter than `minutes` takes that much
+    /// room, as it is drawn.
+    static func eventLanes(_ events: [CalendarEntry], minutes: Double) -> [(entry: CalendarEntry, lane: Int, lanes: Int)] {
+        let sorted = events.sorted { $0.start != $1.start ? $0.start < $1.start : ($0.end ?? $0.start) > ($1.end ?? $1.start) }
+        func finish(_ e: CalendarEntry) -> Date { max(e.end ?? e.start, e.start.addingTimeInterval(minutes * 60)) }
+        var out: [(entry: CalendarEntry, lane: Int, lanes: Int)] = []
+        var group: [(entry: CalendarEntry, lane: Int)] = []
+        var ends: [Date] = []
+        var groupEnd = Date.distantPast
+        func close() {
+            out += group.map { ($0.entry, $0.lane, max(ends.count, 1)) }
+            group = []
+            ends = []
+        }
+        for e in sorted {
+            if e.start >= groupEnd { close() }
+            if let free = ends.firstIndex(where: { $0 <= e.start }) {
+                ends[free] = finish(e)
+                group.append((e, free))
+            } else {
+                ends.append(finish(e))
+                group.append((e, ends.count - 1))
+            }
+            groupEnd = max(groupEnd, finish(e))
+        }
+        close()
+        return out
     }
 
     static func drawOrder(_ a: CalendarEntry, _ b: CalendarEntry) -> Bool {
@@ -218,7 +273,8 @@ nonisolated enum TodoCalendar {
         max(e.end ?? e.start, e.start.addingTimeInterval(minutes * 60))
     }
 
-    /// The moment a tap `minutes` into `day` means: snapped down to `snap` minutes, within the day.
+    /// The moment a finger held `minutes` into `day` means (#18857, a new to-do there): snapped down to `snap` minutes,
+    /// within the day.
     static func slot(day: Date, minutes: Double, snap: Int, calendar: Calendar) -> Date {
         let clamped = min(max(minutes, 0), 24 * 60 - Double(snap))
         let snapped = (clamped / Double(snap)).rounded(.down) * Double(snap)
@@ -243,8 +299,30 @@ nonisolated enum TodoCalendar {
     /// Where a day without anything on it starts.
     static let morning = 8
 
-    /// Minutes either side of the moment where an hour's label gives way to the now line's.
+    /// Minutes either side of the moment where an hour's label gives way to the now line's, at the default hour's height.
     static let nowLabelRoom = 15
+
+    // MARK: The axis's zoom (#18857)
+
+    /// An hour's height on the axis: the text size's `base` times the zoom it was pinched to, between `least` and `most`
+    /// (or `base`, when the text alone makes an hour taller than `most`).
+    static func zoomedHour(_ base: Double, zoom: Double, least: Double, most: Double) -> Double {
+        let factor = zoom.isFinite && zoom > 0 ? zoom : 1
+        return min(max(base * factor, least), max(most, base))
+    }
+
+    /// The room under 24:00 on the axis (#18857): a line's height (`rowMinutes` at an hour's height `hour`) and a
+    /// margin, so a to-do due as late as 23:59, whose line runs past the day's end, is in sight whole once the axis is
+    /// scrolled to its end.
+    static func axisTail(hour: Double, rowMinutes: Double, margin: Double) -> Double {
+        hour * rowMinutes / 60 + margin
+    }
+
+    /// Where the axis is scrolled while it is pinched: the moment `minutes` that was between the fingers stays `y` below
+    /// the top of the part in sight at an hour's height `hour`, within the day's height past that part (`visible`).
+    static func pinchedScroll(minutes: Double, y: Double, hour: Double, visible: Double) -> Double {
+        min(max(minutes / 60 * hour - y, 0), max(hour * 24 - visible, 0))
+    }
 
     // MARK: The month
 

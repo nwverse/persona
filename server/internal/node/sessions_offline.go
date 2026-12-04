@@ -55,11 +55,12 @@ func (n *Node) appendOffline(dst []proto.Session, live map[string]bool) []proto.
 	return dst
 }
 
-// setKept replaces the sessions that are always listed; the next list has them.
+// setKept replaces the sessions that are always listed; the next list has them. A runtime's session ("agy-<uuid>")
+// is one too: its rows are bounded by the same keep (agyassistants_bound.go, agy_idle_compact.go).
 func (n *Node) setKept(ids []string) {
 	m := map[string]bool{}
 	for _, id := range ids {
-		if validID(id) {
+		if validID(id) || runtimeSessionID(id) {
 			m[id] = true
 		}
 	}
@@ -263,7 +264,8 @@ func (n *Node) scanOffline() []proto.Session {
 		s := proto.Session{
 			SessionID: id, Title: title, Cwd: cwd, Status: proto.StatusOffline, Model: n.shownModel(id, m.model),
 			Agent: "claude", AgentSurface: m.surface,
-			LastText: snippet(m.lastText), UpdatedAt: lastUsed(m, c.st), Rev: c.st.Size(),
+			Subagents: subagentsIn(id, filepath.Join(strings.TrimSuffix(c.path, ".jsonl"), "subagents")),
+			LastText:  snippet(m.lastText), UpdatedAt: lastUsed(m, c.st), Rev: c.st.Size(),
 		}
 		s.Activity, s.ActivityAt = m.activityOf()
 		n.setSessionContext(&s, m)
@@ -272,6 +274,9 @@ func (n *Node) scanOffline() []proto.Session {
 		n.setModelRestore(&s, c.path, m)
 		n.terminalModesRow(&s, m)
 		untitled(&s, m)
+		if m.agentIntroduced {
+			s.SetAgentIntroduced(true)
+		}
 		n.decorateClaudeDesktop(&s, desktop, desktopProjects)
 		out = append(out, s)
 		shown[id] = true
@@ -297,27 +302,36 @@ func (n *Node) codexAssistantsAtRestIn(seen map[string]bool, pass *codexListPass
 	n.state.mu.Lock()
 	cwds := map[string]string{}
 	for id, st := range n.state.Sessions {
-		if !seen[id] && validID(id) && identity.IsAssistantDir(st.Cwd) {
+		if !seen[id] && validID(id) && (st.Cwd != "" || canRestoreCodexAssistant(st)) {
 			cwds[id] = st.Cwd
 		}
 	}
 	n.state.mu.Unlock()
 	keep := n.keptSessions()
 	type cand struct {
-		id, path string
-		st       os.FileInfo
+		id, path, cwd string
+		st            os.FileInfo
 	}
 	var cands []cand
-	for id := range cwds {
-		path := n.codexPathIn(id, pass)
+	for id, stored := range cwds {
+		cwd := n.resolvedCodexAssistantDir(id, sessionState{Cwd: stored}, pass)
+		if cwd == "" {
+			continue
+		}
+		src, ok := n.codexAssistantResumeSource(id, pass)
+		if !ok {
+			continue
+		}
+		path := rolloutPathIn(src.home, src.thread, pass)
 		if path == "" {
 			continue
 		}
-		st, err := os.Stat(path)
-		if err != nil || !keep[id] && time.Since(st.ModTime()) > offlineWindow {
+		st, err := pass.stat(path)
+		if err != nil || filepath.Base(filepath.Dir(path)) == "archived_sessions" ||
+			!keep[id] && time.Since(st.ModTime()) > offlineWindow {
 			continue
 		}
-		cands = append(cands, cand{id, path, st})
+		cands = append(cands, cand{id, path, cwd, st})
 	}
 	sort.Slice(cands, func(i, j int) bool { return cands[i].st.ModTime().After(cands[j].st.ModTime()) })
 	var out []proto.Session
@@ -330,7 +344,7 @@ func (n *Node) codexAssistantsAtRestIn(seen map[string]bool, pass *codexListPass
 		}
 		m := n.meta(c.path, c.st)
 		s := proto.Session{
-			SessionID: c.id, Title: m.title, Cwd: cwds[c.id], Status: proto.StatusOffline, Model: m.model, Agent: "codex",
+			SessionID: c.id, Title: m.title, Cwd: c.cwd, Status: proto.StatusOffline, Model: m.model, Agent: "codex",
 			LastText: snippet(m.lastText), UpdatedAt: lastUsed(m, c.st), Rev: c.st.Size(),
 		}
 		s.Activity, s.ActivityAt = m.activityOf()

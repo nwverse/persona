@@ -9,6 +9,155 @@ struct ChatStoreTests {
         Item(id: "\(seq)#0", seq: seq, ts: nil, role: role, kind: kind, text: text, toolUseID: id, toolName: tool, toolInput: nil, isError: nil, image: nil)
     }
 
+    @Test func backgroundFlushAndLastUnsubscribeKeepTheNewestChatSnapshot() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let model = AppModel(stateFolder: folder, readHubRegistry: { .registry(HubRegistry()) })
+        let key = SessionKey(machineID: "cache", sessionID: "flush")
+        let store = model.chat(key)
+        let owner = UUID(), another = UUID()
+        model.subscribe(key, by: owner)
+        model.subscribe(key, by: another)
+        let first = item(1, .text, text: "First")
+        store.apply([first], span: ItemSpan(history: "sample", from: 0, to: 1))
+        model.flushChatCaches()
+        await CacheWrites.drain()
+        #expect(ChatCache.load(key, in: folder)?.items == [first])
+
+        let second = item(2, .text, text: "Second")
+        store.apply([second], span: ItemSpan(history: "sample", from: 1, to: 2))
+        model.unsubscribe(key, by: owner)
+        try await Task.sleep(for: .milliseconds(2200))
+        await CacheWrites.drain()
+        #expect(ChatCache.load(key, in: folder)?.covered == 1)
+        store.apply([], span: ItemSpan(history: "sample", from: 2, to: 3)) // a line with no display item
+        model.unsubscribe(key, by: another)
+        await CacheWrites.drain()
+        let reopened = ChatStore(key: key, cacheFolder: folder)
+        #expect(reopened.items == [first, second])
+        #expect(reopened.covered == 3)
+    }
+
+    @Test func queuedChatFlushesKeepTheirOrderAndSkipIdenticalBytes() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let key = SessionKey(machineID: "cache", sessionID: "order")
+        let store = ChatStore(key: key, cacheFolder: folder)
+        let first = item(1, .text, text: "First")
+        let latest = item(2, .text, text: "Latest")
+        store.apply([first], span: ItemSpan(history: "sample", from: 0, to: 1))
+        store.flushCache()
+        store.apply([latest], span: ItemSpan(history: "sample", from: 1, to: 2))
+        store.flushCache()
+        await CacheWrites.drain()
+        let cached = try #require(ChatCache.load(key, in: folder))
+        #expect(cached.items == [first, latest] && cached.covered == 2)
+
+        let file = folder.appending(path: ChatCache.folder).appending(path: "cache_order.json")
+        let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
+        let inode = try #require(attrs[.systemFileNumber] as? NSNumber)
+        ChatCache.save(key, items: cached.items, hasMore: cached.hasMore, history: cached.history, covered: cached.covered, in: folder)
+        #expect(try FileManager.default.attributesOfItem(atPath: file.path)[.systemFileNumber] as? NSNumber == inode)
+    }
+
+    @Test func reopeningAnEvictedChatReadsItsQueuedSnapshotAndKeepsLaterItems() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let model = AppModel(stateFolder: folder, readHubRegistry: { .registry(HubRegistry()) })
+        let key = SessionKey(machineID: "cache", sessionID: "reopen")
+        let first = item(1, .text, text: "First")
+        let second = item(2, .text, text: "Second")
+        let third = item(3, .text, text: "Third")
+        ChatCache.save(key, items: [first], hasMore: false, history: "sample", covered: 1, in: folder)
+        let file = folder.appending(path: ChatCache.folder).appending(path: "cache_reopen.json")
+        let originalBytes = try Data(contentsOf: file)
+        let store = model.chat(key)
+        let writerGate = DispatchSemaphore(value: 0)
+        CacheWrites.enqueue { _ = writerGate.wait(timeout: .now() + 5) }
+        defer { writerGate.signal() }
+
+        store.apply([second], span: ItemSpan(history: "sample", from: 1, to: 2), backlog: true, hasMore: true)
+        for index in 0..<AppModel.keptChats {
+            _ = model.chat(SessionKey(machineID: "cache", sessionID: "other-\(index)"))
+        }
+        #expect(model.existingChat(key) == nil)
+        #expect(try Data(contentsOf: file) == originalBytes, "eviction has submitted the write, but disk still has the older file")
+        let reopened = model.chat(key)
+        #expect(reopened !== store)
+        #expect(reopened.items == [first, second])
+        #expect(reopened.history == "sample" && reopened.covered == 2 && reopened.hasMore)
+
+        reopened.apply([third], span: ItemSpan(history: "sample", from: 2, to: 3))
+        reopened.flushCache()
+        writerGate.signal()
+        await CacheWrites.drain()
+        let persisted = try #require(ChatCache.load(key, in: folder))
+        #expect(persisted.items == [first, second, third])
+        #expect(persisted.covered == 3)
+    }
+
+    @Test(arguments: [false, true])
+    func replacingHistoryKeepsTheLastValidCacheUntilTheReplacementPageArrives(pendingOldSnapshot: Bool) async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let key = SessionKey(machineID: "cache", sessionID: "replacement")
+        let first = item(1, .text, text: "Old first item")
+        let second = item(2, .text, text: "Old second item")
+        ChatCache.save(key, items: [first], hasMore: false, history: "old", covered: 1, in: folder)
+        let store = ChatStore(key: key, cacheFolder: folder)
+        if pendingOldSnapshot {
+            // Leave a scheduled write that will read the store's state when it runs.
+            store.apply([second], span: ItemSpan(history: "old", from: 1, to: 2))
+        }
+
+        let partial = item(4, .text, text: "Partial replacement")
+        #expect(store.apply([partial], span: ItemSpan(history: "new", from: 3, to: 4)) == .reload)
+        #expect(store.items.isEmpty)
+        store.flushCache()
+        await CacheWrites.drain()
+        let firstReopen = ChatStore(key: key, cacheFolder: folder)
+        let oldItems = pendingOldSnapshot ? [first, second] : [first]
+        #expect(firstReopen.items == oldItems)
+        #expect(firstReopen.history == "old" && firstReopen.covered == oldItems.count)
+
+        // Another continuation arrived during the reload. It still cannot supply the missing baseline.
+        store.apply([partial], span: ItemSpan(history: "new", from: 3, to: 4))
+        store.flushCache()
+        await CacheWrites.drain()
+        #expect(ChatCache.load(key, in: folder)?.items == oldItems)
+
+        let replacement = item(5, .text, text: "Replacement page")
+        store.replace(with: [replacement], hasMore: false, span: ItemSpan(history: "new", from: nil, to: 5))
+        store.flushCache()
+        await CacheWrites.drain()
+        let secondReopen = ChatStore(key: key, cacheFolder: folder)
+        #expect(secondReopen.items == [replacement])
+        #expect(secondReopen.history == "new" && secondReopen.covered == 5)
+
+        store.replace(with: [], hasMore: false, span: ItemSpan(history: "empty", from: nil, to: 0))
+        store.flushCache()
+        await CacheWrites.drain()
+        #expect(ChatCache.load(key, in: folder) == nil, "a confirmed empty page invalidates the old disk cache")
+    }
+
+    @Test func aQueuedChatRemovalHidesOldBytesAndFollowsOlderWrites() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let key = SessionKey(group: "test-group", machineID: "cache", sessionID: "remove")
+        let old = item(1, .text, text: "First")
+        ChatCache.save(key, items: [old], hasMore: false, in: folder)
+        let store = ChatStore(key: key, cacheFolder: folder)
+        let waitForRemoval = DispatchSemaphore(value: 0)
+        CacheWrites.enqueue { _ = waitForRemoval.wait(timeout: .now() + 5) }
+        store.apply([item(2, .text, text: "Second")], span: ItemSpan(history: "old", from: 1, to: 2))
+        store.flushCache()
+        ChatCache.queueRemoval(group: key.group, in: folder)
+        #expect(ChatStore(key: key, cacheFolder: folder).items.isEmpty)
+        waitForRemoval.signal()
+        await CacheWrites.drain()
+        #expect(ChatCache.load(key, in: folder) == nil)
+    }
+
     @Test func groupsToolRunsAndAttachesResults() {
         let items = [
             item(1, .text, role: "user", text: "hi"),
@@ -693,5 +842,151 @@ struct TurnTests {
         #expect(ContextRef.parse(foreign).rest == foreign)
         let adjacent = ContextRef.parse("<persona-context kind=\"doc\" title=\"A\">a</persona-context>\n<persona-context kind=\"context\" title=\"B\">b</persona-context>\n问题")
         #expect(adjacent.refs.map(\.title) == ["A", "B"] && adjacent.rest == "问题")
+    }
+
+    @Test func historyChangeFromZeroMultiFrameReplayKeepsVisiblePageAndRequestsReload() {
+        let s = store()
+        var fold = item(4901, .fold)
+        fold.id = "fold:4901#0"
+        fold.fold = Fold(items: 98, tools: 4, thoughts: 1, until: nil, throughSeq: 4999, throughID: "4999#0")
+        let initial = [item(4900, .text, role: "user", text: "Today prompt"), fold, item(5000, .text, text: "Today reply")]
+        #expect(s.apply(initial, span: ItemSpan(history: "v1", from: nil, to: 5000), backlog: true, hasMore: true) == .none)
+        let resetsBefore = s.resets
+
+        // Multi-frame from_seq: 0 replay with a new history must keep visible items intact and ask for .reload once.
+        let frame1 = [item(1, .text, role: "user", text: "Yesterday prompt"), item(100, .text, text: "Yesterday reply")]
+        #expect(s.apply(frame1, span: ItemSpan(history: "v2", from: 0, to: 100)) == .reload)
+        #expect(s.items.map(\.seq) == [4900, 4901, 5000])
+        #expect(s.resets == resetsBefore)
+        #expect(s.isReloadingHistory)
+
+        // Further replay frames while GET /items is in flight do not reset or trigger duplicate reloads.
+        let frame2 = [item(101, .text, role: "user", text: "Yesterday prompt 2"), item(200, .text, text: "Yesterday reply 2")]
+        #expect(s.apply(frame2, span: ItemSpan(history: "v2", from: 100, to: 200)) == .none)
+        #expect(s.items.map(\.seq) == [4900, 4901, 5000])
+
+        // Authoritative folded latest page commits the new history cleanly.
+        s.replace(with: initial, hasMore: true, span: ItemSpan(history: "v2", from: nil, to: 5000))
+        #expect(s.history == "v2")
+        #expect(!s.isReloadingHistory)
+        #expect(s.hasMore)
+        #expect(s.items.map(\.seq) == [4900, 4901, 5000])
+
+        // Post-reload early and straddling replay chunks must not prepend items or break the fold.
+        #expect(s.apply([item(201, .text, text: "Early chunk")], span: ItemSpan(history: "v2", from: 200, to: 300)) == .none)
+        #expect(s.apply([item(401, .text, text: "Skipped early chunk")], span: ItemSpan(history: "v2", from: 400, to: 500)) == .none)
+        #expect(s.apply([item(4801, .text, text: "Pre-window"), item(4910, .toolUse, text: "Read")],
+                        span: ItemSpan(history: "v2", from: 4800, to: 4950)) == .none)
+        #expect(s.apply([item(5000, .text, text: "Today reply")], span: ItemSpan(history: "v2", from: 4950, to: 5000)) == .none)
+        #expect(s.items.map(\.seq) == [4900, 4901, 5000])
+        #expect(s.items[1].kind == .fold)
+
+        // Genuine live tail pushes continue normally after replay finishes.
+        #expect(s.apply([item(5001, .text, role: "user", text: "Live follow-up")],
+                        span: ItemSpan(history: "v2", from: 5000, to: 5001)) == .none)
+        #expect(s.items.map(\.seq) == [4900, 4901, 5000, 5001])
+    }
+
+    @Test func sameHistoryEarlyReplayChunksDoNotOpenGapsWhileHasMore() {
+        let s = store()
+        var fold = item(4901, .fold)
+        fold.id = "fold:4901#0"
+        fold.fold = Fold(items: 98, tools: 4, thoughts: 1, until: nil, throughSeq: 4999, throughID: "4999#0")
+        let window = [item(4900, .text, role: "user", text: "Latest prompt"), fold, item(5000, .text, text: "Latest answer")]
+        #expect(s.apply(window, span: ItemSpan(history: "v1", from: nil, to: 5000), backlog: true, hasMore: true) == .none)
+
+        // Both a from_seq: 0 replay and a standalone gapped early continuation are ignored while hasMore == true.
+        #expect(s.apply([item(1, .text, role: "user", text: "Old")], span: ItemSpan(history: "v1", from: 0, to: 100)) == .none)
+        #expect(s.apply([item(101, .text, role: "user", text: "Old 2")], span: ItemSpan(history: "v1", from: 100, to: 200)) == .none)
+        #expect(s.apply([item(301, .text, role: "user", text: "Old 3")], span: ItemSpan(history: "v1", from: 300, to: 400)) == .none)
+        #expect(s.items.map(\.seq) == [4900, 4901, 5000])
+
+        // Manual prepend and live tail append remain unaffected.
+        s.prepend([item(4850, .text, role: "user", text: "Earlier loaded turn")], hasMore: true)
+        #expect(s.apply([item(5001, .text, text: "New live line")], span: ItemSpan(history: "v1", from: 5000, to: 5001)) == .none)
+        #expect(s.items.map(\.seq) == [4850, 4900, 4901, 5000, 5001])
+    }
+
+    @Test func promptMarkersTrackIndexedUserInputsAndClearOnEmptyReplace() {
+        let s = store()
+        let user1 = item(1, .text, role: "user", text: "First question")
+        let loopTick = item(2, .text, role: "user", text: "/loop check status")
+        #expect(s.apply([user1, loopTick], span: ItemSpan(history: "h1", from: 0, to: 2)) == .none)
+        #expect(s.lastPromptID == "2#0")
+        #expect(s.latestIndexedInputID == "1")
+
+        var photo = item(3, .image, role: "user", text: nil)
+        photo.id = "3#1"
+        #expect(s.apply([photo], span: ItemSpan(history: "h1", from: 2, to: 3)) == .none)
+        #expect(s.latestIndexedInputID == "3")
+
+        s.replace(with: [], hasMore: false, span: ItemSpan(history: "h2", from: nil, to: 0))
+        #expect(s.lastPromptID == nil)
+        #expect(s.latestIndexedInputID == nil)
+    }
+
+    @Test func lightweightTipResetKeepsVisibleItemsAndHasMoreWhileReloading() async throws {
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let key = SessionKey(machineID: "test", sessionID: "tip-reset-\(UUID())")
+        let s = ChatStore(key: key, cacheFolder: folder)
+        var fold = item(4901, .fold)
+        fold.id = "fold:4901#0"
+        fold.fold = Fold(items: 98, tools: 4, thoughts: 1, until: nil, throughSeq: 4999, throughID: "4999#0")
+        let initial = [item(4900, .text, role: "user", text: "Latest prompt"), fold, item(5000, .text, text: "Latest reply")]
+        #expect(s.apply(initial, span: ItemSpan(history: "v1", from: nil, to: 5000), backlog: true, hasMore: true) == .none)
+        let resetsBefore = s.resets
+
+        // Lightweight tip-reset (from_seq > 0, empty items, new history) enters non-destructive reloadingHistory:
+        // visible items, hasMore, loadedOnce, covered, history, and resets stay intact until reload returns.
+        #expect(s.apply([], span: ItemSpan(history: "v2", from: 5000, to: 5000)) == .reload)
+        #expect(s.items.map(\.seq) == [4900, 4901, 5000])
+        #expect(s.hasMore)
+        #expect(s.loadedOnce)
+        #expect(s.covered == 5000)
+        #expect(s.history == "v1")
+        #expect(s.resets == resetsBefore)
+        #expect(s.isReloadingHistory)
+
+        // Last valid disk snapshot stays intact while reload is in flight.
+        s.flushCache()
+        await CacheWrites.drain()
+        #expect(ChatCache.load(key, in: folder)?.history == "v1")
+
+        // Duplicate tip-reset for the same pending history while reload is in flight does not reset or re-trigger reload.
+        #expect(s.apply([], span: ItemSpan(history: "v2", from: 5000, to: 5000)) == .none)
+        #expect(s.items.map(\.seq) == [4900, 4901, 5000])
+        #expect(s.hasMore)
+        #expect(s.isReloadingHistory)
+
+        // Authoritative folded latest page commits the new history cleanly.
+        let refreshed = [item(4900, .text, role: "user", text: "Latest prompt"), fold, item(5001, .text, text: "Updated reply")]
+        s.replace(with: refreshed, hasMore: true, span: ItemSpan(history: "v2", from: nil, to: 5001))
+        #expect(s.history == "v2")
+        #expect(!s.isReloadingHistory)
+        #expect(s.hasMore)
+        #expect(s.loadedOnce)
+        #expect(s.covered == 5001)
+        #expect(s.items.map(\.seq) == [4900, 4901, 5001])
+
+        // If a subsequent tip-reset reload fails and clears pending reload, visible items remain and the next push retries.
+        #expect(s.apply([], span: ItemSpan(history: "v3", from: 5001, to: 5001)) == .reload)
+        #expect(s.isReloadingHistory)
+        s.clearPendingReload()
+        #expect(!s.isReloadingHistory)
+        #expect(s.items.map(\.seq) == [4900, 4901, 5001])
+        #expect(s.hasMore)
+        #expect(s.apply([], span: ItemSpan(history: "v3", from: 5001, to: 5001)) == .reload)
+        #expect(s.isReloadingHistory)
+
+        // A third history arriving mid-reload re-targets cleanly without blanking the chat.
+        #expect(s.apply([], span: ItemSpan(history: "v4", from: 5002, to: 5002)) == .reload)
+        #expect(s.items.map(\.seq) == [4900, 4901, 5001])
+        #expect(s.apply([item(5002, .text, text: "V4 reply")], span: ItemSpan(history: "v4", from: nil, to: 5002), backlog: true, hasMore: true) == .none)
+        #expect(s.history == "v4")
+        #expect(!s.isReloadingHistory)
+        #expect(s.items.map(\.seq) == [5002])
+        s.stopCaching()
+        await CacheWrites.drain()
     }
 }

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { readFileSync } from 'node:fs';
+import { testFixture } from './support/test-resources.mjs';
 
 const recordingSdkFiles = new Map();
 const recordingSdkDirectories = new Set();
@@ -35,6 +36,8 @@ registerHooks({
       return { url: new URL('./Wire.ets', context.parentURL).href, shortCircuit: true };
     if (context.parentURL?.endsWith('/KnowledgeRecording.ets') && specifier === '../platform/NativeRecording')
       return { url: new URL('../platform/NativeRecording.ets', context.parentURL).href, shortCircuit: true };
+    if (context.parentURL?.endsWith('/KnowledgeRecording.ets') && specifier === '../core/MeetingTapes')
+      return { url: new URL('../core/MeetingTapes.ts', context.parentURL).href, shortCircuit: true };
     if (context.parentURL?.endsWith('/NativeRecording.ets') && specifier.startsWith('@kit.'))
       return { url: 'recording-sdk:' + specifier, shortCircuit: true };
     return next(specifier, context);
@@ -62,18 +65,7 @@ registerHooks({
 const { KnowledgeRecording } = await import('../entry/src/main/ets/models/KnowledgeRecording.ets');
 
 function clone(value) { return structuredClone(value); }
-const models = new Set();
-
-function newModel(platform) {
-  const model = new KnowledgeRecording(platform);
-  models.add(model);
-  return model;
-}
-
-async function disposeModels() {
-  for (const model of models) await model.dispose();
-  models.clear();
-}
+const newModel = testFixture(KnowledgeRecording, model => model.dispose());
 
 function deferred() {
   let resolve, reject;
@@ -520,7 +512,6 @@ test('forget retires matching models before pending saves finish and preserves o
 });
 
 test('forget purges persisted files when no recording model was opened this launch', async () => {
-  await disposeModels();
   recordingSdkFiles.clear(); recordingSdkDirectories.clear();
   const context = { filesDir: '/prior-session' }, directory = '/prior-session/knowledge-recordings';
   recordingSdkDirectories.add(directory);

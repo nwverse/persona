@@ -3,6 +3,7 @@ import { t } from "../../i18n";
 import { errorText } from "../../lib/api";
 import { refreshAgentsDisplay, retryAgentsDisplay, saveAgentsDisplay, useAgentsDisplay } from "../../lib/agents-display";
 import { href } from "../../lib/router";
+import { setTurnChangesShown, useTurnChangesShown } from "../../lib/turn-changes-shown";
 import { Spinner } from "../../ui/atoms";
 import { Row, RowFailed, SettingsHint, Switch } from "./SettingsParts";
 
@@ -11,8 +12,13 @@ const BotmuxOwnerField = lazy(() => import("./BotmuxOwnerField").then((m) => ({ 
 
 export function AgentsDisplayRow() {
   const { value, saving, error, change } = useAgentsDisplay();
+  const turnChanges = useTurnChangesShown();
   useEffect(() => { void refreshAgentsDisplay(); }, []);
   return <>
+    {/* kept in this browser, not the hub's like the rows under it (lib/turn-changes-shown.ts) */}
+    <Row label={t("settings.turn_changes_card")} hint={t("settings.turn_changes_card_hint")} wrapHint anchor="turn-changes-card">
+      <Switch on={turnChanges} onChange={setTurnChangesShown} label={t("settings.turn_changes_card")} />
+    </Row>
     <Row label={t("settings.show_botmux")} hint={t("settings.show_botmux_hint")} wrapHint anchor="botmux-display">
       {value ? <Switch on={value.show_botmux} disabled={saving} onChange={(on) => void saveAgentsDisplay(on)} label={t("settings.show_botmux")} /> : !error && <Spinner />}
     </Row>
@@ -29,10 +35,13 @@ export function AgentsDisplayRow() {
     {value?.sort_by_activity !== undefined && <Row label={t("settings.sort_by_activity")} hint={t("settings.sort_by_activity_hint")} wrapHint anchor="agents-sort-by-activity">
       <Switch on={value.sort_by_activity} disabled={saving} onChange={(on) => void saveAgentsDisplay({ sort_by_activity: on })} label={t("settings.sort_by_activity")} />
     </Row>}
-    {value?.show_filter !== undefined && <Row label={t("settings.show_agents_filter")} hint={t("settings.show_agents_filter_hint")} wrapHint anchor="agents-show-filter">
-      <Switch on={value.show_filter} disabled={saving} onChange={(on) => void saveAgentsDisplay({ show_filter: on })} label={t("settings.show_agents_filter")} />
+    {value?.keep_seen_unread !== undefined && <Row label={t("settings.keep_seen_unread")} hint={t("settings.keep_seen_unread_hint")} wrapHint anchor="agents-keep-seen-unread">
+      <Switch on={value.keep_seen_unread} disabled={saving} onChange={(on) => void saveAgentsDisplay({ keep_seen_unread: on })} label={t("settings.keep_seen_unread")} />
     </Row>}
-    {saving && <SettingsHint><span role="status">{change && "use_herdr_tab_name" in change ? t("settings.herdr_tab_name_saving") : change && "botmux_owner_union_id" in change ? t("settings.botmux_owner_saving") : t("settings.botmux_saving")}</span></SettingsHint>}
+    {value?.hide_agent_introduced_unread !== undefined && <Row label={t("settings.hide_agent_introduced_unread")} hint={t("settings.hide_agent_introduced_unread_hint")} wrapHint anchor="quiet-agent-introduced-unread">
+      <Switch on={value.hide_agent_introduced_unread} disabled={saving} onChange={(on) => void saveAgentsDisplay({ hide_agent_introduced_unread: on })} label={t("settings.hide_agent_introduced_unread")} />
+    </Row>}
+    {saving && <SettingsHint><span role="status">{change && "use_herdr_tab_name" in change ? t("settings.herdr_tab_name_saving") : change && "hide_agent_introduced_unread" in change ? t("settings.hide_agent_introduced_unread_saving") : change && "botmux_owner_union_id" in change ? t("settings.botmux_owner_saving") : change && "keep_seen_unread" in change ? t("settings.keep_seen_unread_saving") : t("settings.botmux_saving")}</span></SettingsHint>}
     {error !== undefined && <RowFailed text={errorText(error)} retry={t("app.retry")} onRetry={() => void retryAgentsDisplay()} />}
   </>;
 }

@@ -16,7 +16,7 @@ import { isOpenBeside } from "./open-beside";
 import {
   canSendStep, CI_MODES, deleteIMessageData, imessageAIFooter, imessageStatus, setIMessageAI, connectorBrand, connectorLogin, connectorLogout, connectorOf, connectorStartPollMode, connectorState, connectorSummary, connectorTone, deleteConnectorArchive,
   deleteConnectorData, deletedLine, feedsFooter, fieldInput, githubAuth, githubInboxFooter, githubMachineLine, githubMachineWarns, githubOptions, larkcliOptions,
-  githubScopeAdvice, isCalmConnectorNotice, isEnabled, isPolledStep, isSignedIn, listConnectors, logoutMessage, mutableRepo, otherConnectors, setConnector, setGitHubAuth,
+  githubScopeAdvice, isCalmConnectorNotice, isEnabled, isPolledStep, isSignedIn, needsSignIn, listConnectors, logoutMessage, mutableRepo, otherConnectors, setConnector, setGitHubAuth,
   signInFooter, signsInHere, stepView, storesData, switchFooter, switchLabel, undescribed,
   type ConnectorPrompt, type ConnectorTone, type GitHubAuth, type GitHubInboxOptions, type LarkCLIInboxOptions, type HubConnector, type IMessageStatus,
 } from "../../lib/connectors";
@@ -649,7 +649,7 @@ function SignInSections({ c, reload, client }: { c: HubConnector; reload: () => 
   return (
     <>
       <SwitchGroup c={c} a={a} />
-      {isEnabled(c) && !isSignedIn(c) && (startingState ? (
+      {isEnabled(c) && needsSignIn(c) && (startingState ? (
         !c.error && (
           <Group><p className="px-4 py-3 text-meta text-ink-3">{t("settings-hubconnector.starting", { name: c.name })}</p></Group>
         )

@@ -1,11 +1,12 @@
 import { conversationDeleted, conversationDeletionRevision, conversationDeletionScope } from "../lib/conversation-deleted";
+import { isAside } from "../lib/conversation-origins";
 import { shownManager, useShownManager } from "../lib/manager-choice";
 // ⌘K: Beautiful UI's Search, over every agent and Persona conversation — and the terminal panes of the computers
 // (lib/terminals.ts, the /terminal page's data). `>` first (or ⌘⇧P) is command mode: the registered commands with their
 // shortcuts, and whatever other modules add through registerContextCommands (lib/palette.ts). docs/web/web.md"Keyboard shortcuts".
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { credentialOwner, subscribeCredentialOwner, enc, api } from "../lib/api";
-import { machineWithHub } from "../lib/mesh";
+import { executionMachineId, isSwitchedMachine, machineWithHub } from "../lib/mesh";
 import { createPortal } from "react-dom";
 import { ago, sessionDisplayTab, sessionTitle, sessionTitleDetail, shortPath, activityOf, tabLabel } from "../lib/format";
 import { useHerdrTabName } from "../lib/agents-display";
@@ -21,6 +22,7 @@ import { supportsPagedAgents } from "../lib/runtime-list";
 import { SESSIONS_TODO_FEATURE } from "../lib/session-groups";
 import { GROUPING_KEY, pagedAgentList } from "../lib/sidebar-api";
 import { filterAgentList } from "../lib/agent-list-filters";
+import { noteArchived } from "../lib/agent-archives";
 import { conversationPage } from "../lib/conversation-page";
 import { conversationTitle } from "./assistant/conversations";
 import { href, navigate, type Route } from "../lib/router";
@@ -256,7 +258,7 @@ export interface PaletteProps {
   resolveInboxRoute?: (item: InboxItem) => Route;
   /** Controlled Agents-list filter callback replacing `filterAgentList(query)`. */
   onFilterAgentList?: (query: string) => void;
-  /** Controlled visibility of "Filter Agents list"; skips `useShowFilter()`. */
+  /** Controlled visibility of "Filter Agents list"; defaults to shown. */
   showAgentsFilter?: boolean;
   /** Controlled notification callback replacing `toast(message)`. */
   onNotify?: (message: string) => void;
@@ -759,6 +761,7 @@ function PaletteView({
     const remoteKeys = merged?.remoteKeys ?? new Set<string>();
     out = merged?.hits ?? out;
     for (const s of operators ? [] : assistant?.conversations ?? []) {
+      if (isAside(s)) continue; // in its parent's Side sessions panel only
       const sc = Math.max(score(s, query, "persona", true), s.session_id === assistant?.main ? matchPaletteWords(t("sidebar.main_chat"), query, "") : 0);
       if (sc) out.push({ key: `j:${s.session_id}`, s, to: conversationRouteFor(s), assistant: true, score: sc });
     }
@@ -890,7 +893,10 @@ function PaletteView({
     else if (r.kind === "file") openFile(r);
     else if (r.kind === "inbox") go(inboxRouteFor(r.hit.item));
     else if (r.kind === "place") go(r.hit.place.to);
-    else go(r.hit.to);
+    else {
+      if (r.kind === "session" && r.hit.s.archived && !r.hit.assistant) noteArchived(r.hit.s, true);
+      go(r.hit.to);
+    }
   };
   const manage = (save = false) => {
     if (!saved.module || !saved.model) return;
@@ -901,7 +907,7 @@ function PaletteView({
   const label = command ? t("palette.command_palette") : t("palette.search_sessions");
   // "Filter Agents list" (#6589): what was typed narrows the Agents list in place, as its own field did, while it finds an
   // Agent; on a narrow screen or beside the rail the list is the Agents page
-  const listable = !command && text !== "" && showAgentsFilter !== false && (completeList || (Boolean(agentSearch) && !operators)) && hits.some((r) => r.kind === "session" && !r.hit.assistant);
+  const listable = !command && text !== "" && showAgentsFilter !== false && (completeList || (Boolean(agentSearch) && !operators)) && hits.some((r) => r.kind === "session" && !r.hit.assistant && !r.hit.s.archived);
   const filterList = () => {
     onClose();
     applyAgentListFilter(text);
@@ -1068,7 +1074,9 @@ function PaletteView({
             // where it runs
             const cli = h.assistant ? "" : sessionTitleDetail(h.s, preferTab);
             const tab = sessionDisplayTab(h.s, preferTab) ? "" : tabLabel(h.s);
-            const meta = h.assistant ? plainMarkdown(h.s.last_text) || "Persona" : [cli, [machineWithHub(h.s.machine_id, machines as Machine[]), h.s.space_name, tab].filter(Boolean).join(" › "), shortPath(h.s.cwd)].filter(Boolean).join(" · ");
+            const meta = h.assistant
+              ? [isSwitchedMachine(h.s) ? machineWithHub(executionMachineId(h.s), machines as Machine[]) : "", plainMarkdown(h.s.last_text) || "Persona"].filter(Boolean).join(" · ")
+              : [cli, [machineWithHub(h.s.machine_id, machines as Machine[]), h.s.space_name, tab].filter(Boolean).join(" › "), shortPath(h.s.cwd)].filter(Boolean).join(" · ");
             return {
               key: h.key,
               heading: sessionsHeading,
@@ -1079,6 +1087,7 @@ function PaletteView({
                 <span className="min-w-0 flex-1">
                   <span className="flex min-w-0 items-center gap-1.5">
                     <span className="truncate text-[13px] font-medium text-ink" title={cli || undefined}>{chatTitle(h.s, Boolean(h.assistant), isMain, preferTab)}</span>
+                    {h.s.archived && <span data-archived-badge className="shrink-0 rounded-[5px] bg-field px-1.5 text-xs text-ink-3 shadow-hairline">{t("palette.archived")}</span>}
                     {r.previous && <span className="shrink-0 rounded-[5px] bg-field px-1.5 text-[10.5px] text-ink-3 shadow-hairline">{t("palette.previous")}</span>}
                   </span>
                   {h.evidence ? (

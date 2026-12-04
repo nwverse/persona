@@ -275,7 +275,7 @@ fun ChatComposer(
         try { action() } catch (_: Exception) { onNotice(resources.getString(R.string.chat_composer_picker_failed)) }
     }
 
-    // A picture on the clipboard, offered over the focused composer on Glass (iOS PasteImageChip): Paste copies it in as a photo.
+    // A picture on the clipboard, offered over the focused composer (iOS PasteImageChip): Paste or Ctrl/Meta+V copies it in as a photo.
     val clipboardImages = rememberClipboardImages(state.focused)
     fun pasteImages() {
         val clip = runCatching { clipboardImages.clipboard?.primaryClip }.getOrNull()
@@ -390,7 +390,7 @@ fun ChatComposer(
     if (AdaptiveProbe.enabled) {
         AdaptiveComposerProbe(adaptiveProbePage, state.value, state.attachments.map { it.id to it.uploadState.name }, state.draftLoaded)
     }
-    LaunchedEffect(state.focusRequest) { if (state.focusRequest > 0) focusRequester.requestFocus() }
+    LaunchedEffect(state, state.focusRequest) { if (state.focusRequest > 0) focusRequester.requestFocus() }
     // A read-only session (enabled = false) offers nothing to type with: no +, no mic, no "/" list, no send.
     // The main conversation's /clear (#5100, guarded by #18013): offered while it works too; risky clears ask first.
     val mainClear = LocalMainChatClear.current?.takeIf { enabled }
@@ -515,7 +515,11 @@ fun ChatComposer(
     // Expand once on focus, not when the first character arrives. ComposerFrame keeps the field in the same row across
     // this change, so moving the controls cannot dispose the field and cancel the tap or the IME.
     val expanded = state.focused || hasContent
-    val composerPlaceholder = if (homeAssistant) stringResource(R.string.chat_composer_ask_persona, LocalPersonaName.current) else placeholder
+    val composerPlaceholder = if (homeAssistant && enabled && LocalAssistantChatPlaceholder.current.isNullOrBlank()) {
+        stringResource(R.string.chat_composer_ask_persona, LocalPersonaName.current)
+    } else {
+        placeholder
+    }
 
     // The composer's own width, for how much of the model pill fits (the web measures its composer card the same way).
     val density = androidx.compose.ui.platform.LocalDensity.current
@@ -591,7 +595,7 @@ fun ChatComposer(
                 sending = sending,
                 enabled = enabled,
                 clipboardImages = clipboardImages,
-                onPasteImages = ::pasteImages,
+                onPasteImages = { pasteImages() },
                 onEditPhoto = ::editPhoto,
                 fullToolbar = fullToolbar,
                 hintChips = hintChips,
@@ -626,8 +630,11 @@ fun ChatComposer(
                 placeholderMaxLines = if (wrapPlaceholder) growLines else if (compactShell) 1 else 2,
                 adaptiveProbePage = adaptiveProbePage,
                 focusRequester = focusRequester,
+                canPasteImage = enabled && !sending && service != null,
+                clipboardImages = clipboardImages,
                 onLineCount = { lineCount = it },
                 onSend = { send() },
+                onPasteImages = { pasteImages() },
             )
         }
         if (offersExpand) ComposerExpandButton(expanded = false, onClick = { expandedEditor = true }, modifier = Modifier.align(Alignment.TopEnd))
@@ -682,7 +689,7 @@ private fun ChatComposerAccessory(
         dictation?.let { DictationStatus(it) }
         if (state.oldVersion) Text(stringResource(R.string.chat_composer_old_version), style = PersonaTheme.type.caption,
             color = PersonaTheme.palette.cautionText)
-        if (PersonaTheme.style == AppStyle.Glass && enabled && !sending && service != null && state.focused && clipboardImages.offered)
+        if (enabled && !sending && service != null && state.focused && clipboardImages.offered)
             PasteImageChip(onPaste = onPasteImages, onDismiss = clipboardImages::dismiss)
         ComposerAttachmentPreviews(state, service, sending, enabled, onEdit = onEditPhoto)
         if (fullToolbar && (hintChips != null || modeHint != null)) {

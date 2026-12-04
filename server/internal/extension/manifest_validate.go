@@ -75,6 +75,7 @@ func (m *Manifest) Validate() error {
 	}
 	errs = append(errs, m.validateModel()...)
 	errs = append(errs, m.validateTools()...)
+	errs = append(errs, m.checkMCPTools()...)
 	if u := m.Upgrade; u != nil {
 		if u.Backup != "" && u.Backup != BackupAuto && u.Backup != BackupRequired {
 			bad("upgrade.backup %q: auto or required", u.Backup)
@@ -232,6 +233,13 @@ func (m *Manifest) Validate() error {
 			for _, it := range m.Providers() {
 				if it.DynamicModels && !m.Runtime.SpeaksRPC() {
 					bad("contributes.providers: %s lists its models itself (dynamic_models) but the plugin runs no program that speaks the protocol", it.ID)
+				}
+			}
+		}
+		if name == "model_channels" {
+			for _, it := range m.ModelChannels() {
+				if it.Dynamic && !m.Runtime.SpeaksRPC() {
+					bad("contributes.model_channels: %s is dynamic but the plugin runs no program that speaks the protocol", it.ID)
 				}
 			}
 		}
@@ -448,6 +456,14 @@ func (m *Manifest) Lint() []string {
 	}
 	if m.Permissions.FullHub() {
 		out = append(out, i18n.T(i18n.En, "extension-status.legacy_full_token"))
+	}
+	// A subscription whose scope the manifest does not ask for is told nothing (EventScopes): said, never refused, so
+	// an older package still parses (#19435).
+	for _, topic := range m.Topics() {
+		if anyOf := EventScopes[topic]; !m.Permissions.HasAnyScope(anyOf) {
+			out = append(out, i18n.T(i18n.En, "extension-status.event_scope_missing",
+				i18n.Args{"topic": topic, "scopes": strings.Join(anyOf, " or ")}))
+		}
 	}
 	if s, err := ParseSchema(m.Configuration); err == nil && s != nil {
 		for _, f := range s.Fields {

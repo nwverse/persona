@@ -215,7 +215,7 @@ func TestScheduledTodoDelayedHistoryReplayPreservesNewerAssessment(t *testing.T)
 			}
 			if strings.HasSuffix(mode, "evicted") {
 				for i := 0; i <= maxRuns; i++ {
-					s.recordRun(ScheduleRun{RefID: "unrelated", Status: runOK})
+					s.recordRun(ScheduleRun{RefID: task.ID, Status: runOK})
 				}
 			}
 			if strings.HasSuffix(mode, "restart") {
@@ -267,9 +267,11 @@ func TestScheduledTodoFailedAttemptsDoNotCountAsNoProgress(t *testing.T) {
 			SessionID: sid, Status: proto.StatusIdle, State: proto.StateIdle})
 	}
 	f.mu.Unlock()
-	if _, err := runJSON(t, s, "conv1", "schedule_followup", map[string]any{
-		"title": "Backfill check", "prompt": "Advance the backfill", "todo_id": todo.ID,
-		"every": "30m", "new_conversation": true, "push": "asked",
+	if _, err := withConsentApproved(t, s, func() (string, error) {
+		return runJSON(t, s, "conv1", "schedule_followup", map[string]any{
+			"title": "Backfill check", "prompt": "Advance the backfill", "todo_id": todo.ID,
+			"every": "30m", "new_conversation": true, "push": "asked",
+		})
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -310,7 +312,7 @@ func TestScheduledTodoEvictedPendingRunStillAssessed(t *testing.T) {
 	for count := 1; count <= 2; count++ {
 		dispatched, run := pendingTodoRun(t, s, task.ID, time.Now().UTC())
 		for i := 0; i <= maxRuns; i++ {
-			s.recordRun(ScheduleRun{RefID: "unrelated", Status: runOK})
+			s.recordRun(ScheduleRun{RefID: task.ID, Status: runOK})
 		}
 		s.finishScheduledTodo(t.Context(), dispatched, run)
 		current, _ := taskByID(s, task.ID)

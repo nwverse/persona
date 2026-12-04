@@ -11,10 +11,12 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 var errNoInboxItem = i18n.ErrEnglish("inbox-errors.no_item")
@@ -37,15 +39,21 @@ func (s *Service) inboxRoutes() {
 	s.inboxMergeRoutes()
 	s.inboxTodoRoutes()
 	s.inboxSuggestionRoutes()
+	s.inboxSendersRoutes()
 	s.inboxRetryRoutes()
 	s.inboxHandoffRoutes()
 	s.inboxHistoryRoutes()
 	s.inboxTaskLinkRoutes()
 	s.translateRoutes()
+	s.inboxScopeRoutes()
 	// Items of connectors (GitHub…) only go to apps that draw them (?sources=all): an older app would show a PR as
 	// a mail and send a reply as one. triage says how many new items wait for the model, and why (inbox_admit.go).
 	s.handle("GET /api/v1/inbox", func(w http.ResponseWriter, r *http.Request) {
 		if !s.inboxUp(w, r) {
+			return
+		}
+		if id := r.URL.Query().Get("scope"); id != "" { // only an extension's scope (inbox_scope.go); never a delta
+			s.writeInboxScoped(r.Context(), w, r.URL.Query().Get("sources") == "all", id)
 			return
 		}
 		if q := r.URL.Query(); q.Has("since") { // only what changed since a list it had (inbox_delta.go)
@@ -87,16 +95,24 @@ func (s *Service) inboxRoutes() {
 			apierr.Write(w, http.StatusNotFound, errNoInboxItem)
 			return
 		}
-		// Its knowledge base chat (inbox_kb_chat.go), for the user's own apps.
+		// Its knowledge base chat (inbox_kb_chat.go) and how it can be handed off (inbox_offers.go), for the user's own
+		// apps: an extension reading the item learns nothing of the user's Agents.
 		var chat *inboxKBChat
+		var handoff *assistantwire.InboxHandoffOffers
 		if fullRole(r) {
 			chat = s.itemKBChat(r.Context(), &c)
+			lang := i18n.OfWriter(w) // the relayed request's (its Accept-Language, else the user's)
+			if lang == "" {
+				lang = i18n.FromRequest(r)
+			}
+			handoff = s.inboxHandoffOffers(r.Context(), &c, lang, r.URL.Query().Get("handoff_conversations") == "all")
 		}
 		apierr.WriteJSON(w, struct {
 			InboxItem
-			ReplyTarget *inboxMailTarget `json:"reply_target,omitempty"`
-			KBChat      *inboxKBChat     `json:"kb_chat,omitempty"`
-		}{c, mailTarget(c), chat})
+			ReplyTarget *inboxMailTarget                  `json:"reply_target,omitempty"`
+			KBChat      *inboxKBChat                      `json:"kb_chat,omitempty"`
+			Handoff     *assistantwire.InboxHandoffOffers `json:"handoff,omitempty"`
+		}{c, mailTarget(c), chat, handoff})
 	})
 	s.handle("POST /api/v1/inbox/{id}/done", func(w http.ResponseWriter, r *http.Request) {
 		if !s.inboxUp(w, r) {
@@ -156,22 +172,43 @@ func (s *Service) inboxRoutes() {
 			return
 		}
 		var in struct {
-			Text            string      `json:"text"`
-			Changes         []DocChange `json:"changes"` // documents: status moves to make with the reply
-			ClientID        string      `json:"client_id"`
-			ExpectedUID     *uint32     `json:"expected_uid"`
-			ExpectedVersion *string     `json:"expected_version"`
-			ExpectedSender  string      `json:"expected_sender_identity"`
-			Card            string      `json:"card"` // the message card it is sent from (sendFromCard)
+			Text            string          `json:"text"`
+			Changes         []DocChange     `json:"changes"` // documents: status moves to make with the reply
+			ClientID        string          `json:"client_id"`
+			ExpectedUID     *uint32         `json:"expected_uid"`
+			ExpectedVersion *string         `json:"expected_version"`
+			ExpectedSender  string          `json:"expected_sender_identity"`
+			SelectedSender  proto.SenderKey `json:"selected_sender,omitempty"`
+			Card            string          `json:"card"` // the message card it is sent from (sendFromCard)
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || strings.TrimSpace(in.Text) == "" && len(in.Changes) == 0 {
 			apierr.Write(w, http.StatusBadRequest, i18n.ErrEnglish("inbox-errors.text_required"))
 			return
 		}
 		if !fullRole(r) {
-			// Posted as the user, a "/agent …" comes back as their request and starts an agent (docs/extensions/lark-agent.md).
-			if len(in.Changes) > 0 || assistantwire.AsksAgent(in.Text) {
+			// Posted as the user, a configured trigger prefix comes back as their request and starts an agent (docs/extensions/lark-agent.md).
+			if len(in.Changes) > 0 || in.SelectedSender != "" {
 				apierr.Write(w, http.StatusForbidden, i18n.ErrEnglish("inbox-errors.reply_text_only"))
+				return
+			}
+			cfg, err := s.inboxConfigFresh(r.Context())
+			if err != nil || cfg.AgentPrefixesUnreadable || assistantwire.AsksAgentWith(in.Text, cfg.AgentPrefixes) {
+				apierr.Write(w, http.StatusForbidden, i18n.ErrEnglish("inbox-errors.reply_text_only"))
+				return
+			}
+		}
+		if in.SelectedSender != "" {
+			if !ownFullDevice(r) {
+				apierr.Write(w, http.StatusForbidden, i18n.ErrEnglish("inbox-errors.reply_text_only"))
+				return
+			}
+			if len(in.Changes) > 0 || !validSelectedSenderKey(in.SelectedSender) || !utf8.ValidString(in.Text) || len(strings.TrimSpace(in.Text)) > maxOutboundMessageBytes {
+				apierr.WriteBody(w, http.StatusBadRequest, map[string]any{
+					"code":      "invalid_sender_selection",
+					"error":     i18n.T(i18n.OfWriter(w), "assistant-outbound.invalid_sender_selection"),
+					"retryable": false,
+					"delivered": "none",
+				})
 				return
 			}
 		}
@@ -182,6 +219,13 @@ func (s *Service) inboxRoutes() {
 				return
 			}
 			ctx = context.WithValue(ctx, inboxExpectedSenderKey{}, in.ExpectedSender)
+		}
+		if in.SelectedSender != "" {
+			surface := inboxSurfaceReply
+			if in.Card != "" {
+				surface = inboxSurfaceTaskDraft
+			}
+			ctx = withInboxSelectedSender(ctx, in.SelectedSender, surface)
 		}
 		send := func() (InboxItem, error) {
 			return s.replyInboxCheckedRole(ctx, r.PathValue("id"), strings.TrimSpace(in.Text), in.ClientID, in.Card != "", fullRole(r), in.ExpectedUID, in.ExpectedVersion, in.Changes...)
@@ -194,10 +238,14 @@ func (s *Service) inboxRoutes() {
 			it, err = send()
 		}
 		switch {
+		case errors.Is(err, errInboxInvalidSender):
+			apierr.WriteBody(w, http.StatusBadRequest, map[string]any{"code": "invalid_sender_selection", "error": i18n.T(i18n.OfWriter(w), "assistant-outbound.invalid_sender_selection"), "retryable": false, "delivered": "none"})
 		case errors.Is(err, errInboxSenderChanged):
 			apierr.WriteBody(w, http.StatusConflict, map[string]any{"code": "outbound_sender_changed", "error": i18n.T(i18n.OfWriter(w), "assistant-outbound.scope_changed"), "retryable": false, "delivered": "none"})
 		case errors.Is(err, errMailReplyTargetChanged):
 			apierr.WriteBody(w, http.StatusConflict, map[string]any{"code": "mail_reply_target_changed", "error": i18n.T(i18n.OfWriter(w), "assistant-inbox.mail_target_changed"), "retryable": false, "delivered": "none"})
+		case errors.Is(err, errReplyTargetChanged):
+			s.writeInboxSendError(w, r, "reply", r.PathValue("id"), err, it)
 		case errors.Is(err, errDraftDismissed):
 			apierr.WriteBody(w, http.StatusConflict, map[string]any{"code": "task_draft_dismissed", "error": i18n.T(i18n.OfWriter(w), "assistant-tasks.draft_dismissed"), "retryable": false, "delivered": "none"})
 		case errors.Is(err, errInboxItemDone):
@@ -352,6 +400,12 @@ func (s *Service) inboxListAt(all bool) ([]InboxItem, time.Time) {
 	if inboxMemoVerify { // tests: every list checks the bytes GET /api/v1/inbox keeps too (inbox_list_memo.go)
 		s.inboxListRaw(all)
 	}
+	return s.inboxListWhere(all, nil)
+}
+
+// inboxListWhere is inboxListAt with only the items keep holds for (nil: all of them), an Inbox scope's
+// (inbox_scope.go).
+func (s *Service) inboxListWhere(all bool, keep func(*InboxItem) bool) ([]InboxItem, time.Time) {
 	b := &s.inbox
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -361,7 +415,7 @@ func (s *Service) inboxListAt(all bool) ([]InboxItem, time.Time) {
 	duplicates := b.larkDuplicates(cutoff, cut, all)
 	out := make([]InboxItem, 0, len(b.items))
 	for _, it := range b.items {
-		if duplicates.hidden[it.ID] || !inboxShows(it, cutoff, cut, all) {
+		if duplicates.hidden[it.ID] || !inboxShows(it, cutoff, cut, all) || keep != nil && !keep(it) {
 			continue
 		}
 		it.arrived(now)

@@ -238,6 +238,16 @@ func runProcesses(ctx context.Context, prog string, provider Provider, args []st
 	if code, ok := parseFlags(fs, args, stdout, stderr); !ok {
 		return code
 	}
+	limitSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "limit" {
+			limitSet = true
+		}
+	})
+	if limitSet && *limit <= 0 {
+		fmt.Fprintln(stderr, "limit must be a positive integer")
+		return exitUsage
+	}
 	params, err := validateProcessesParams(proto.MachineProcessesParams{
 		Sort:       *sortBy,
 		Query:      *query,
@@ -273,8 +283,8 @@ func runServiceLogs(ctx context.Context, prog string, provider Provider, args []
 		return exitUsage
 	}
 	params, err := validateServiceLogsParams(proto.MachineServiceLogsParams{
-		Kind:  *kind,
-		ID:    *id,
+		Kind:  proto.ServiceKind(*kind),
+		ID:    proto.ServiceID(*id),
 		Lines: *lines,
 	})
 	if err != nil {

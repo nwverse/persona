@@ -283,7 +283,11 @@ describe("启动器的默认值 (#2455)", () => {
     vi.stubGlobal("fetch", fetcher);
     expect((await machineLaunchers("m1", { purpose: "assistant" })).default).toEqual(body.default);
     await machineLaunchers("m1");
-    expect(fetcher.mock.calls.map((c) => c[0])).toEqual(["/api/v1/machines/m1/launchers?purpose=assistant", "/api/v1/machines/m1/launchers"]);
+    // the engine a start opens in (#19313); none for the computer's default
+    await machineLaunchers("m1", { host: "paseo" });
+    await machineLaunchers("m1", { host: "" });
+    expect(fetcher.mock.calls.map((c) => c[0])).toEqual(["/api/v1/machines/m1/launchers?purpose=assistant", "/api/v1/machines/m1/launchers",
+      "/api/v1/machines/m1/launchers?host=paseo", "/api/v1/machines/m1/launchers"]);
   });
 });
 

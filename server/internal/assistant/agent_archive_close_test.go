@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -14,37 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// closeTestService has one idle Claude agent open in a pane on "mac" (the node's list) whose node takes session.retire.
-func closeTestService(t *testing.T, edit func(*proto.Session)) (*fleetTest, proto.Session) {
-	t.Helper()
-	ft := newFleetTest(t)
-	ft.f.mu.Lock()
-	ft.f.sessions["mac"] = nil // the fake hub reaches mac's node
-	ft.f.mu.Unlock()
-	row := proto.Session{MachineID: "mac", SessionID: "open-claude", Agent: "claude", Title: "open", PaneID: "w1:p1",
-		Status: proto.StatusIdle, State: proto.StateIdle, StartedByPersona: true, UpdatedAt: time.Now().Add(-time.Hour).UTC()}
-	if edit != nil {
-		edit(&row)
-	}
-	ft.d.setSessions("mac", []proto.Session{row})
-	return ft, row
-}
-
-func retiredOf(ft *fleetTest) []string {
-	ft.f.mu.Lock()
-	defer ft.f.mu.Unlock()
-	return append([]string(nil), ft.f.retired...)
-}
-
-func archivedIDs(t *testing.T, s *Service) map[string]bool {
-	t.Helper()
-	out := map[string]bool{}
-	for _, row := range archiveRows(t, s) {
-		out[row.SessionID] = true
-	}
-	return out
-}
 
 func TestArchiveAndCloseRetiresAndArchives(t *testing.T) {
 	ft, row := closeTestService(t, nil)
@@ -225,5 +196,29 @@ func TestArchiveAndCloseHTTP(t *testing.T) {
 	ft.d.setSessions("mac", []proto.Session{row, busy})
 	if code, body = post("/api/v1/sessions/mac/busy/archive?close=1", roleFull); code != http.StatusConflict || body["code"] != "agent_busy" {
 		t.Fatalf("busy: %d %+v", code, body)
+	}
+}
+
+// An explicit Archive and close of a terminal agent also asks the node for the shell an Agent that quit meanwhile
+// left (after_exit), so that pane is not stranded at its prompt; a guarded idle close never does.
+func TestArchiveAndCloseAsksForTheShellLeftAfterExit(t *testing.T) {
+	ft, row := closeTestService(t, nil)
+	if _, err := ft.s.archiveAndCloseAgentSession(context.Background(), "mac", row.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	ft.f.mu.Lock()
+	args := append([]map[string]any(nil), ft.f.retireArgs...)
+	ft.f.mu.Unlock()
+	if len(args) != 1 || args[0]["method"] != deviceSessionRetire || args[0]["close_terminal"] != true || args[0]["after_exit"] != true {
+		t.Fatalf("retire args %v", args)
+	}
+
+	ft2, row2 := closeTestService(t, nil)
+	ft2.s.retireArchived(context.Background(), row2, retireActivityGuard{Enabled: true, Pane: row2.PaneID})
+	ft2.f.mu.Lock()
+	args = append([]map[string]any(nil), ft2.f.retireArgs...)
+	ft2.f.mu.Unlock()
+	if len(args) != 1 || args[0]["method"] != deviceSessionRetireGuarded || args[0]["after_exit"] != nil {
+		t.Fatalf("guarded retire args %v", args)
 	}
 }

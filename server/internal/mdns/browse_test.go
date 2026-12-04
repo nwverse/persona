@@ -359,3 +359,89 @@ func TestBrowserTXTGoodbyeHandling(t *testing.T) {
 		t.Fatalf("live instance dropped on TXT goodbye")
 	}
 }
+
+func TestBrowserZeroLengthTXTInvalidSRVAndDeduplicatedFollow(t *testing.T) {
+	t.Run("zero_length_txt_wire_rdata_is_ignored_and_preserves_cached_txt", func(t *testing.T) {
+		f := newFixture(t)
+		b := newBrowser(f.typ, "")
+		t0 := time.Unix(1_000_000, 0)
+		found, _ := b.apply(resp(f.ptr, f.srv, f.txt, f.a4), "eth0", t0)
+		if len(found) != 1 || found[0].TXT["hub_id"] != "a" {
+			t.Fatalf("seed failed: %+v", found)
+		}
+
+		// Craft a wire response carrying a 0-byte TXT record (rdlength == 0) for Hub A, which RFC 6763 §6.1 forbids.
+		var wire []byte
+		wire = append(wire, 0, 0, 0x84, 0, 0, 0, 0, 1, 0, 0, 0, 0)
+		for _, lbl := range f.inst {
+			wire = append(wire, byte(len(lbl)))
+			wire = append(wire, lbl...)
+		}
+		wire = append(wire, 0)
+		wire = append(wire, 0, byte(typeTXT), 0x80, 1, 0, 0, 0, 120, 0, 0) // TXT IN|flush TTL=120 rdlength=0
+		m, err := unpackMessage(wire)
+		if err != nil {
+			t.Fatalf("unpackMessage: %v", err)
+		}
+		if len(m.answers) != 0 {
+			t.Fatalf("zero-length TXT RDATA was accepted: %+v", m.answers)
+		}
+		if found, _ = b.apply(m, "eth0", t0.Add(time.Second)); len(found) != 0 || b.insts["hub a"].txt["hub_id"] != "a" {
+			t.Fatalf("cached TXT wiped by zero-length TXT RDATA: found=%+v txt=%v", found, b.insts["hub a"].txt)
+		}
+	})
+
+	t.Run("invalid_non_goodbye_srv_port_zero_or_root_target_ignored", func(t *testing.T) {
+		f := newFixture(t)
+		b := newBrowser(f.typ, "")
+		t0 := time.Unix(1_000_000, 0)
+
+		zeroPort := f.srv
+		zeroPort.port = 0
+		if found, _ := b.apply(resp(f.ptr, zeroPort, f.a4), "eth0", t0); len(found) != 0 {
+			t.Fatalf("port-0 SRV reported entry: %+v", found)
+		}
+
+		// Seed a valid live instance, then inject a non-goodbye SRV with root "." target (nil labels).
+		t1 := t0.Add(10 * time.Second)
+		if found, _ := b.apply(resp(f.ptr, f.srv, f.txt, f.a4), "eth0", t1); len(found) != 1 {
+			t.Fatalf("live seed failed: %+v", found)
+		}
+		rootTarget := f.srv
+		rootTarget.target = nil
+		if found, _ := b.apply(resp(rootTarget), "eth0", t1.Add(time.Second)); len(found) != 0 {
+			t.Fatalf("root-target SRV reported %+v", found)
+		}
+		in := b.insts["hub a"]
+		if in == nil || in.host == nil || len(in.addrs) == 0 {
+			t.Fatalf("root-target SRV poisoned live instance: %+v", in)
+		}
+	})
+
+	t.Run("follow_questions_are_deterministic_and_deduplicated_per_host", func(t *testing.T) {
+		typ := mustType(t, "_persona-hub._tcp")
+		sharedHost := name{"persona-shared", "local"}
+		instB := append(name{"Hub B"}, typ...)
+		instA := append(name{"Hub A"}, typ...)
+		srvB := record{name: instB, typ: typeSRV, class: classIN | topBit, ttl: 120, port: 8443, target: sharedHost}
+		srvA := record{name: instA, typ: typeSRV, class: classIN | topBit, ttl: 120, port: 8444, target: sharedHost}
+
+		for range 20 {
+			b := newBrowser(typ, "")
+			_, follow := b.apply(resp(srvB, srvA), "eth0", time.Unix(1_000_000, 0))
+			if len(follow) != 2 || !slices.Equal(qtypes(follow), []uint16{typeA, typeAAAA}) || !follow[0].name.equal(sharedHost) {
+				t.Fatalf("shared-host follow questions duplicated or unordered: %+v", follow)
+			}
+		}
+
+		ptrB := record{name: typ, typ: typePTR, class: classIN, ttl: 120, target: instB}
+		ptrA := record{name: typ, typ: typePTR, class: classIN, ttl: 120, target: instA}
+		for range 20 {
+			b := newBrowser(typ, "")
+			_, follow := b.apply(resp(ptrB, ptrA), "eth0", time.Unix(1_000_000, 0))
+			if len(follow) != 4 || !follow[0].name.equal(instA) || !follow[2].name.equal(instB) {
+				t.Fatalf("PTR follow questions out of deterministic order: %+v", follow)
+			}
+		}
+	})
+}

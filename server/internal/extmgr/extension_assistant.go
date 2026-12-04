@@ -2,13 +2,17 @@ package extmgr
 
 import (
 	"context"
+	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/extension"
@@ -24,21 +28,33 @@ import (
 const extensionSkillMost = 8 << 20
 
 // ExtensionSkill is one plugin skill as assistant.prepare carries it: Files only when the machine needs them.
+// Programs name the programs a skill with programs carries for the machine's platform (assistantskills.PluginSkill).
 type ExtensionSkill struct {
 	Name      string            `json:"name"`
 	Extension string            `json:"plugin"`
 	Digest    string            `json:"digest"`
 	Files     map[string][]byte `json:"files,omitempty"` // relative path → content
+	Programs  []string          `json:"programs,omitempty"`
+	// Granted: the skill takes the place of the built-in skill of its name (skill_grants.go).
+	Granted bool `json:"granted,omitempty"`
+	// programFiles reads a program skill's files when the machine needs them (extension_skill_programs.go); nil for
+	// every other skill, whose Files are read with it.
+	programFiles func() map[string][]byte
 }
 
 // extensionSkills are the skills of every plugin switched on, read from their packages, then those their programs
-// wrote in their data directories (dataSkillsOf). A name taken already (by another extension's skill) is left out.
-func (ps *extensions) extensionSkills() []ExtensionSkill {
+// wrote in their data directories (dataSkillsOf). A name taken already (by another extension's skill) is left out, and
+// so is a built-in's name the host grants, unless this is the skill granted it (skill_grants.go: then Granted).
+// A skill with programs is listed for platform, the assistant's computer's ("" when unknown): with that platform's
+// builds, without its files (programFiles reads them), and not at all when one of its programs has no build for it
+// (extension_skill_programs.go).
+func (ps *extensions) extensionSkills(platform string) []ExtensionSkill {
 	var out []ExtensionSkill
 	if ps == nil {
 		return out
 	}
 	taken := map[string]string{}
+	readable := ps.marketsReadable()
 	add := func(s ExtensionSkill) {
 		if by, ok := taken[s.Name]; ok {
 			ps.logf("plugin %s: skill %s: not sent, %s has one with that name", s.Extension, s.Name, by)
@@ -52,9 +68,41 @@ func (ps *extensions) extensionSkills() []ExtensionSkill {
 			continue
 		}
 		total := 0
+		withPrograms := map[string]extension.SkillItem{}
+		for _, s := range p.Manifest.Skills() {
+			if !s.FromData() && len(s.Programs) > 0 {
+				withPrograms[s.Dir] = s
+			}
+		}
 		for _, a := range p.Manifest.AssistantParts() { // with the declarative skills (contributes.skills)
 			for _, dir := range a.Skills {
 				root := filepath.Join(p.Dir, filepath.FromSlash(dir))
+				reserved, granted := ps.assistantGrant(p, withPrograms[dir], filepath.Base(root), readable)
+				if reserved && !granted {
+					ps.reservedSkillLog(p.Record.ID, filepath.Base(root), "the assistant")
+					continue
+				} else if granted {
+					ps.reservedSkillSent(p.Record.ID, filepath.Base(root), "the assistant")
+				}
+				if s, ok := withPrograms[dir]; ok {
+					// The 8 MB are counted as this platform's computer gets the skill: its own builds only.
+					// A skill not sent does not count against the others.
+					// Logged once per (skill, platform) while it lasts: the assistant asks with every refresh.
+					key := "programs/" + p.Record.ID + "/" + dir + "/" + platform
+					b, ok, err := ps.programSkill(p, s, platform)
+					switch {
+					case !ok:
+						ps.dataLog(key, fmt.Sprintf("plugin %s: skill %s: not sent, no build of its programs for %q", p.Record.ID, dir, platform))
+					case err != nil || total+b.size > extensionSkillMost:
+						ps.dataLog(key, fmt.Sprintf("plugin %s: skill %s: not sent (%v, %d bytes for %s)", p.Record.ID, dir, err, total+b.size, platform))
+					default:
+						ps.dataLogged.Delete(key)
+						total += b.size
+						add(ExtensionSkill{Name: filepath.Base(root), Extension: p.Record.ID, Digest: b.digest, Granted: granted,
+							Programs: slices.Sorted(maps.Keys(s.Programs)), programFiles: ps.programFilesLoader(p, s, platform, b.digest)})
+					}
+					continue
+				}
 				files := map[string][]byte{}
 				err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 					if err != nil || d.IsDir() || !d.Type().IsRegular() {
@@ -86,15 +134,21 @@ func (ps *extensions) extensionSkills() []ExtensionSkill {
 		}
 		skills, _ := ps.dataSkillsOf(p)
 		for _, s := range skills {
+			if _, _, _, reserved := assistantskills.SkillGrant(s.Name); reserved {
+				ps.reservedSkillLog(p.Record.ID, s.Name, "the assistant") // a data skill never takes a built-in's place
+				continue
+			}
 			add(s)
 		}
 	}
 	return out
 }
 
-// extensionSkillsFor is extensionSkills for machine id, the files left out of those it was sent already.
-func (ps *extensions) extensionSkillsFor(machine string) []ExtensionSkill {
-	all := ps.extensionSkills()
+// extensionSkillsFor is extensionSkills for machine id of platform, the files left out of those it was sent already.
+// A skill with programs goes with its digest only, and its files only once the machine said it lacks them
+// (plugins.skills_need marks it skillNeeded).
+func (ps *extensions) extensionSkillsFor(machine, platform string) []ExtensionSkill {
+	all := ps.extensionSkills(platform)
 	if ps == nil {
 		return all
 	}
@@ -102,6 +156,15 @@ func (ps *extensions) extensionSkillsFor(machine string) []ExtensionSkill {
 	sent := v.(*sync.Map)
 	out := make([]ExtensionSkill, 0, len(all))
 	for _, s := range all {
+		if s.programFiles != nil {
+			if d, _ := sent.Load(s.Name); d == (skillNeeded{}) {
+				if s.Files = s.programFiles(); s.Files != nil {
+					sent.Store(s.Name, s.Digest)
+				}
+			}
+			out = append(out, s)
+			continue
+		}
 		if d, ok := sent.Load(s.Name); ok && d == s.Digest {
 			s.Files = nil
 		} else {

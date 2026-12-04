@@ -342,6 +342,9 @@ nonisolated enum Theme {
     enum Font {
         /// The home page's greeting, the welcome page (28 bold).
         static let display = SwiftUI.Font.title.bold()
+        /// A presented page's title and its key numbers: the weekly review's presenter, a page at a time
+        /// (docs/design/DESIGN_SYSTEM.md "Presenting a weekly review"; 34 bold).
+        static let presentation = SwiftUI.Font.largeTitle.bold()
         /// A detail page's or a sheet's title: a mail's subject, a document, a profile, the settings header (22).
         static let title = SwiftUI.Font.title2.weight(.semibold)
         /// Titles of rows, cards, panels and Markdown headings below the first (17 semibold).
@@ -586,6 +589,12 @@ nonisolated enum Theme {
         // Wide screens (iPad).
         /// A page meant to be read, not a list (the welcome page): no wider than this, centered.
         static let readable: CGFloat = 560
+        /// The weekly review's presenter (docs/design/DESIGN_SYSTEM.md "Presenting a weekly review"): from these widths a
+        /// page is drawn at a larger Dynamic Type size (accessibility 1, then 2) so it fills the screen like a slide, and
+        /// takes this share of the width.
+        static let presentationRoomy: CGFloat = 700
+        static let presentationWide: CGFloat = 1100
+        static let presentationShare: CGFloat = 0.84
         /// The square a new avatar is cropped in (Settings › Appearance › Avatar › New from Photo): no wider than this,
         /// narrower when the sheet is.
         static let avatarCrop: CGFloat = 320
@@ -760,9 +769,12 @@ nonisolated enum Theme {
     /// The to-dos' calendar (#2029, docs/assistant/todos.md "Calendar"): its time axis, its columns and how a to-do's
     /// block is drawn on it.
     enum CalendarGrid {
-        /// An hour on the time axis: a to-do's block (`Size.tapTarget` high) takes most of one, so two an hour apart
-        /// never overlap.
+        /// An hour on the time axis at the default text size and zoom: a to-do's line takes half of one. It grows with
+        /// the text (#18857), so a line keeps a whole line of it, and is pinched in or out between `hourLeast` (which
+        /// grows with the text too) and `hourMost`.
         static let hour: CGFloat = 52
+        static let hourLeast: CGFloat = 40
+        static let hourMost: CGFloat = 150
         /// The column of hours at the left of a day: "09:00", "11:00 AM" and the now line's "2:20 PM" fit.
         static let gutter: CGFloat = 60
         /// The same on a phone's week, whose seven columns need the room: the hours alone, and the moment's "14:20".
@@ -788,8 +800,9 @@ nonisolated enum Theme {
         static let autoscrollStep: CGFloat = 4
         /// Lines a day of the month grid shows: its entries, or one fewer and "N more".
         static let monthLines = 3
-        /// Where a new to-do's time snaps to when the empty axis is tapped, in minutes.
-        static let snapMinutes = 30
+        /// Where a new to-do's time snaps to under a finger held on the empty axis, in minutes (#18857), a haptic tick
+        /// at each.
+        static let snapMinutes = 15
         /// A to-do's row on the axis (#18857): half an hour high, as the system Calendar draws a reminder, so two half an
         /// hour apart sit one above the other; those whose rows would overlap fold into one. Hit as a finger's row
         /// (`tapTargetOutset`), not drawn as one.
@@ -803,6 +816,10 @@ nonisolated enum Theme {
         static let pageSlop = Space.xl
         /// The strip at the screen's leading edge where a swipe is the system's Back, never a page turn (#18857).
         static let backEdge = Space.xl
+        /// The levels' zoom (#18857, the system Calendar's): the level below starts this small in its place in the one
+        /// above, which grows this much as it goes (and the other way round going up).
+        static let zoomIn: CGFloat = 0.3
+        static let zoomOut: CGFloat = 2.5
         /// Today's mark (a red disc, as the moment's line) and the picked day's (a disc in the text's color).
         static var today: Color { Theme.danger }
         static let picked = Color.primary
@@ -1284,7 +1301,7 @@ nonisolated enum Theme {
 }
 
 extension AgentState {
-    var label: String {
+    nonisolated var label: String {
         switch self {
         case .needsYou: StateName.needsYou.text
         case .working: StateName.working.text

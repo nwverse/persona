@@ -167,6 +167,14 @@ func (h *Hub) joinPeer(ctx context.Context, raw string) (*db.Peer, error) {
 	if err := h.store.CreateDeviceToken(ctx, cred, hashToken(tok)); err != nil {
 		return nil, err
 	}
+	saved := false
+	defer func() {
+		if !saved {
+			_, _ = h.store.RevokeDeviceToken(context.WithoutCancel(ctx), cred.ID)
+			h.forgetToken(cred.ID)
+			h.closePeerLinksOf(cred.ID)
+		}
+	}()
 	me.Token = tok
 	body, _ := json.Marshal(me)
 	client := h.peerClient(code.fp)
@@ -204,7 +212,6 @@ func (h *Hub) joinPeer(ctx context.Context, raw string) (*db.Peer, error) {
 		err = i18n.Err("hub-peer_pair.wrong_hub", i18n.Args{"got": strconv.Quote(got.HubID), "want": strconv.Quote(code.hubID)})
 	}
 	if err != nil {
-		_, _ = h.store.RevokeDeviceToken(context.WithoutCancel(ctx), cred.ID)
 		return nil, err
 	}
 	sealed, err := h.sealKey(got.Token)
@@ -213,16 +220,18 @@ func (h *Hub) joinPeer(ctx context.Context, raw string) (*db.Peer, error) {
 	}
 	p := db.Peer{HubID: got.HubID, Name: got.Name, FP: code.fp, Endpoints: rankEndpoints(slices.Concat(got.Endpoints, got.PlainEndpoints, code.endpoints)),
 		Token: sealed, CredentialID: cred.ID}
-	// Using its code joins this hub, and its group with it, to that hub's group (plan-hub-center.md 2): before the
-	// link comes up, so the records it brings agree.
 	center := got.Center
 	if center == "" {
 		center = got.HubID
 	}
-	h.setGroup(center, got.Term, "joined the group of "+clip(oneLine(got.Name), 40))
-	if err := h.savePeer(ctx, p); err != nil {
+	// Using its code joins this hub, and its group with it, to that hub's group (plan-hub-center.md 2):
+	// only after SavePeer persists the pairing, and before the link comes up so the records it brings agree.
+	if err := h.savePeer(ctx, p, func() {
+		h.setGroup(center, got.Term, "joined the group of "+clip(oneLine(got.Name), 40))
+	}); err != nil {
 		return nil, err
 	}
+	saved = true
 	h.logf("mesh: paired with %q (%s) via %s", got.Name, got.HubID, address)
 	return &p, nil
 }
@@ -235,8 +244,8 @@ func peerCredName(name, hubID string) string {
 }
 
 // savePeer keeps a new pairing (replacing an earlier one with the same hub, whose credential is revoked) and starts
-// dialing it.
-func (h *Hub) savePeer(ctx context.Context, p db.Peer) error {
+// dialing it. beforeDial runs after the peer is persisted and before dialing begins.
+func (h *Hub) savePeer(ctx context.Context, p db.Peer, beforeDial func()) error {
 	ps := h.peerStore()
 	ms := &h.mesh
 	ms.mu.Lock()
@@ -251,6 +260,9 @@ func (h *Hub) savePeer(ctx context.Context, p db.Peer) error {
 		}
 		h.forgetToken(old.CredentialID)
 		h.closePeerLinksOf(old.CredentialID)
+	}
+	if beforeDial != nil {
+		beforeDial()
 	}
 	h.peerSaved(p)
 	return nil

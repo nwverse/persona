@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -40,6 +41,10 @@ func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool 
 		if sid, _ := hook["session_id"].(string); sid != "" {
 			s.agentDecisionPrompt(machine, sid, hook)
 		}
+	}
+	if event == "session.items" {
+		// Raw runtime items invalidate an existing review before followedItems filters them for other consumers.
+		s.conversationTopicsItems(machine, params)
 	}
 	if !s.fleetOn() {
 		return true
@@ -296,6 +301,44 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		}
 		view, err := s.writeDirectionProgress(ctx, strings.TrimSpace(in.ID), in.directionProgressInput)
 		return directionNodeReply(view, err), true, nil
+	case assistantwire.MethodConversationQuietSend:
+		if !s.fleetOn() {
+			return nil, false, nil
+		}
+		var in assistantwire.QuietSendRequest
+		if err := json.Unmarshal(params, &in); err != nil {
+			return quietSendNodeInvalidReply("arguments: " + err.Error()), true, nil
+		}
+		return s.quietMessageNode(ctx, machine, in), true, nil
+	case "direction.file":
+		if !s.fleetOn() {
+			return nil, false, nil
+		}
+		var in struct {
+			MachineID string          `json:"machine_id"`
+			SessionID string          `json:"session_id"`
+			Direction json.RawMessage `json:"direction"`
+		}
+		if err := json.Unmarshal(params, &in); err != nil {
+			return directionFileNodeReply(directionFilingResult{}, nil, directionInvalidf("arguments: %v", err)), true, nil
+		}
+		if len(bytes.TrimSpace(in.Direction)) == 0 {
+			return directionFileNodeReply(directionFilingResult{}, nil, directionInvalidf("direction is required (string or null)")), true, nil
+		}
+		target, err := directionTarget(in.Direction)
+		if err != nil {
+			return directionFileNodeReply(directionFilingResult{}, nil, directionInvalidf("direction: %v", err)), true, nil
+		}
+		mid := strings.TrimSpace(in.MachineID)
+		if mid == "" {
+			mid = machine
+		}
+		out, refusal, err := s.fileDirectionSessionInput(ctx, fileDirectionSessionInput{
+			Machine: mid,
+			Session: in.SessionID,
+			Target:  target,
+		})
+		return directionFileNodeReply(out, refusal, err), true, nil
 	}
 	if err := s.conversationParamsAvailable(ctx, machine, params); err != nil {
 		return nil, true, err
@@ -440,6 +483,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			// A pane-derived caller can scope policy while preserving the connector's existing dispatch context.
 			VisibilitySessionID    wireids.SessionID `json:"visibility_session_id"`
 			VisibilityUnattributed bool              `json:"visibility_unattributed"`
+			VerifiedEventCaller    bool              `json:"verified_event_caller"`
 		}
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, true, err
@@ -450,6 +494,12 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			ctx = devicewire.WithSourcePermission(ctx, p.SourcePermission)
 		}
 		p.Name = compat.MCPToolIdentity(p.Name)
+		if p.Name == expandEventTool {
+			if !p.VerifiedEventCaller || p.VisibilityUnattributed || p.SessionID == "" || p.Guest {
+				return proto.TextResult("expand_event requires a verified conversation", true), true, nil
+			}
+			ctx = context.WithValue(ctx, verifiedEventCallerKey{}, true)
+		}
 		visibilityMachine, visibilitySession := machine, p.SessionID
 		if p.VisibilityUnattributed {
 			visibilitySession = ""
@@ -534,12 +584,6 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 					s.recordSessionOpened(ctx, ref.MachineID, ref.SessionID)
 				}
 			}
-			for _, ref := range before {
-				if !slices.Contains(c.Viewing, ref) {
-					// Leaving a quiet page is the last owner activity, not its old transcript time.
-					s.rememberSessionActivity(ctx, ref.MachineID, ref.SessionID)
-				}
-			}
 			if c.AppOnline && !wasOnline {
 				go s.ownerAppeared(context.WithoutCancel(ctx), "app_online", "")
 			}
@@ -559,18 +603,26 @@ func (s *Service) FleetEvent(ctx context.Context, name string, params json.RawMe
 		if json.Unmarshal(params, &p) != nil || p.Pins == nil {
 			return true // an older hub's or empty: the ones handed over last stay
 		}
+		before := s.pinsNow().Sessions
 		s.setPins(*p.Pins)
+		// A pinned session counts for no space (spaceorder): each list is told again with its spaces in the new order
+		// (only the ones that changed go out), so a pin or unpin moves spaces at once. Pinned spaces order nothing.
+		if !slices.Equal(before, s.pinsNow().Sessions) {
+			for _, m := range s.fleetMachines() {
+				s.publishSessions(m.ID)
+			}
+		}
 	case assistantwire.EventSeen:
 		var p assistantwire.FleetSeen
 		if json.Unmarshal(params, &p) == nil && p.MachineID != "" && p.SessionID != "" {
-			if m, ok := s.fleetMachine(p.MachineID); ok {
-				s.markSeen(ctx, m.ID, p.SessionID)
+			if m, ok := s.fleetMachine(string(p.MachineID)); ok {
+				s.markSeen(ctx, m.ID, string(p.SessionID))
 			}
 		}
 	case assistantwire.EventInteractionSeen:
 		var p assistantwire.FleetInteractionSeen
 		if json.Unmarshal(params, &p) == nil && p.InteractionID != "" {
-			s.markInteractionSeen(ctx, p.InteractionID)
+			s.markInteractionSeen(ctx, string(p.InteractionID))
 		}
 	default:
 		return false

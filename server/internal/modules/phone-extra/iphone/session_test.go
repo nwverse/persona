@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -676,5 +677,149 @@ func TestSimulatorSessionHealthAndReconnect(t *testing.T) {
 	_, err := call(t, m, "tap", 150*time.Millisecond)
 	if Code(err) != CodeUnreachable || !strings.Contains(err.Error(), "simulator not booted") || Sent(err) != "no" {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestStartPrepareCancelMarksJobCancelled(t *testing.T) {
+	m, p := testManager(t, Record{Address: "192.0.2.5:49152"})
+	var once sync.Once
+	entered := make(chan struct{})
+	p.handler = func(l *fakeLink, r request) {
+		if r.Op == opMountDDI {
+			once.Do(func() { close(entered) })
+			return // leave mount_ddi unanswered until Cancel stops the call
+		}
+		l.answer(r, `{"done":"`+r.Op+`"}`)
+	}
+	if err := m.StartPrepare(testUDID); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("prepare did not send mount_ddi")
+	}
+	m.Cancel()
+	j := waitJob(t, m)
+	if j.State != JobCancelled || j.Error != "" || j.Code != "" {
+		t.Fatalf("job = %+v, want state=%s without error/code", j, JobCancelled)
+	}
+	if rec, err := m.store.Load(testUDID); err != nil || rec.AutoPrepare {
+		t.Fatalf("record = %+v, err = %v", rec, err)
+	}
+}
+
+func TestStartPrepareTimeoutReportsMountTimeout(t *testing.T) {
+	saved := prepareTimeout
+	prepareTimeout = 30 * time.Millisecond
+	t.Cleanup(func() { prepareTimeout = saved })
+
+	m, p := testManager(t, Record{Address: "192.0.2.5:49152"})
+	p.handler = func(l *fakeLink, r request) {
+		if r.Op == opMountDDI {
+			return // time out waiting for mount_ddi
+		}
+		l.answer(r, `{"done":"`+r.Op+`"}`)
+	}
+	if err := m.StartPrepare(testUDID); err != nil {
+		t.Fatal(err)
+	}
+	j := waitJob(t, m)
+	if j.State != JobFailed || j.Code != "timeout" || j.Error != "the developer disk image didn't mount in time" {
+		t.Fatalf("job = %+v, want failed timeout message", j)
+	}
+	if rec, err := m.store.Load(testUDID); err != nil || rec.AutoPrepare {
+		t.Fatalf("record = %+v, err = %v", rec, err)
+	}
+}
+
+func TestCloseWaitsForAutoPrepare(t *testing.T) {
+	m, p := testManager(t, Record{Address: "192.0.2.5:49152", AutoPrepare: true})
+	m.dial = func(ctx context.Context, rec Record, path string, ep Endpoint) (Link, json.RawMessage, error) {
+		l, _, err := p.dial(ctx, rec, path, ep)
+		if err != nil {
+			return nil, nil, err
+		}
+		return l, json.RawMessage(`{"name":"Test Phone","ddi_mounted":false}`), nil
+	}
+
+	var (
+		closeReturned    atomic.Bool
+		loggedAfterClose atomic.Bool
+		mountOnce        sync.Once
+		releaseOnce      sync.Once
+		logOnce          sync.Once
+	)
+	mountEntered := make(chan struct{})
+	releaseMount := make(chan struct{})
+	mountLogDone := make(chan struct{})
+	release := func() { releaseOnce.Do(func() { close(releaseMount) }) }
+	t.Cleanup(release)
+
+	m.logf = func(format string, args ...any) {
+		if strings.Contains(format, "developer disk image") {
+			if closeReturned.Load() {
+				loggedAfterClose.Store(true)
+			}
+			logOnce.Do(func() { close(mountLogDone) })
+		}
+	}
+	p.handler = func(l *fakeLink, r request) {
+		if r.Op == opMountDDI {
+			mountOnce.Do(func() { close(mountEntered) })
+			<-releaseMount
+			return
+		}
+		l.answer(r, `{"done":"`+r.Op+`"}`)
+	}
+
+	if _, err := call(t, m, "device_info", 2*time.Second); err != nil {
+		t.Fatalf("device_info: %v", err)
+	}
+	select {
+	case <-mountEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("maybePrepare did not start mount_ddi")
+	}
+
+	closeDone := make(chan struct{})
+	go func() {
+		m.Close()
+		closeReturned.Store(true)
+		close(closeDone)
+	}()
+
+	select {
+	case <-m.ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("Manager.Close did not cancel context")
+	}
+
+	timer := time.NewTimer(50 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-closeDone:
+		release()
+		select {
+		case <-mountLogDone:
+		case <-time.After(2 * time.Second):
+		}
+		t.Fatalf("Manager.Close returned while maybePrepare was still running (loggedAfterClose=%v)", loggedAfterClose.Load())
+	case <-timer.C:
+	}
+
+	release()
+	select {
+	case <-closeDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Manager.Close did not return after maybePrepare finished")
+	}
+	select {
+	case <-mountLogDone:
+	default:
+		t.Fatal("maybePrepare did not finish logging before Manager.Close returned")
+	}
+	if loggedAfterClose.Load() {
+		t.Fatal("maybePrepare logged after Manager.Close returned")
 	}
 }

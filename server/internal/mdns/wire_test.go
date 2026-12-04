@@ -208,6 +208,8 @@ func TestHostFromInstance(t *testing.T) {
 		"Hub. One 2":                 "persona-hub-one-2",
 		"--x--":                      "persona-x",
 		"persona-1a2b":               "persona-1a2b",
+		"persona":                    "persona",
+		"Personal Hub":               "persona-personal-hub",
 		"家":                          "persona",
 		strings.Repeat("ab-", 40):    "persona-" + strings.TrimSuffix(strings.Repeat("ab-", 19)[:maxLabel-len("persona-")], "-"),
 		"0123456789abcdef0123456789": "persona-0123456789abcdef0123456789",
@@ -234,6 +236,8 @@ func TestBuildErrors(t *testing.T) {
 		"empty key":      func(s *Service) { s.TXT = map[string]string{"": "c"} },
 		"long value":     func(s *Service) { s.TXT = map[string]string{"k": strings.Repeat("x", 300)} },
 		"dotted host":    func(s *Service) { s.Host = "a.example" },
+		"bare dot host":  func(s *Service) { s.Host = "." },
+		"bare local":     func(s *Service) { s.Host = ".local." },
 		"too much TXT": func(s *Service) {
 			s.TXT = map[string]string{}
 			for i := range 60 {

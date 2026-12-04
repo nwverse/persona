@@ -66,5 +66,6 @@
   "cron_example_weekdays": "工作日 9:00",
   "cron_example_monthly": "每月 1 日 10:00",
   "skip_next_pending": "将跳过 {when}",
-  "status_owner_skipped": "已由你跳过"
+  "status_owner_skipped": "已由你跳过",
+  "status_quiet": "没有要报告的"
 }

@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/extwire"
 )
 
@@ -141,6 +142,9 @@ type InboxItem struct {
 	Related    []InboxRelated `json:"related,omitempty"`
 	// Handoffs are the latest conversations the event was handed to (inbox_handoff.go), oldest first.
 	Handoffs []InboxHandoff `json:"handoffs,omitempty"`
+	// InboxItemOffers are can_reply and can_draft, what the item offers now (inbox_offers.go, #19151): listed only,
+	// written by listed() from the item alone, so its kept list bytes stay right.
+	assistantwire.InboxItemOffers
 
 	// Bookkeeping: persisted, not listed (GET /api/v1/inbox/{id} returns Context).
 	Last      string `json:"last,omitempty"`       // newest message position / mail uid in the item
@@ -191,6 +195,9 @@ type InboxItem struct {
 	// The report repeats until new messages come, and the self_replied entry that says so can fall out of the newest
 	// chainMax kept: this is what keeps the same report from counting as another reply (#8424).
 	RepliedOf string `json:"replied_of,omitempty"`
+	// OwnerResponse is the user's reply or reaction in the source a connector reported as evidence and the settle pass
+	// has yet to judge (inbox_owner_response.go), kept, not listed. A newer move replaces or clears it.
+	OwnerResponse *connectorwire.OwnerResponse `json:"owner_response,omitempty"`
 	// ArrivedAt is the clock here when the item first held Last (ArrivedOf), as listed or saved: a bulk "Done" over a
 	// filter leaves what arrived after the list it acted on (inbox_bulk.go). Rows stored before have UpdatedAt.
 	ArrivedOf string    `json:"arrived_of,omitempty"`
@@ -305,6 +312,7 @@ func (it *InboxItem) listed() InboxItem {
 	c.SuggestionAttempts = listedSuggestionAttempts(it.SuggestionAttempts)
 	c.Context, c.Last, c.TriagedAt, c.BodyOf, c.JudgedAt, c.Rules, c.ArrivedOf, c.FolderOf = "", "", "", "", "", "", "", ""
 	c.TriageRev, c.SettledOf, c.RuleOf, c.RepliedOf = 0, "", "", ""
+	c.OwnerResponse = nil
 	c.ReplyContentSources, c.ReplyContextTruncated = nil, false
 	c.VisibilityContentRefs = nil
 	c.ReplyInstruction, c.RejectedReplyDraft = nil, ""
@@ -343,6 +351,7 @@ func (it *InboxItem) listed() InboxItem {
 	}
 	if g := currentSuggestion(it); g != nil {
 		g := *g
+		g.TargetStale = !g.Handback && it.Mail == nil && g.MailTarget == nil && replySuggestionTargetChanged(it, &g)
 		g.Mentions, g.Changes, g.Cwd = slices.Clone(g.Mentions), slices.Clone(g.Changes), ""
 		g.MailTarget = nil // the reply's internal conflict check, not a client's target to choose
 		g.Owner, g.SourceOf, g.ReplyInstruction = nil, "", ""
@@ -351,12 +360,14 @@ func (it *InboxItem) listed() InboxItem {
 		g.ReplyPolicy = nil
 		g.OnDemand, g.ReplyPublicationPending, g.ReplyPublicationFailed = false, false, false
 		g.ReplyInstruction = ""
+		g.InboxSuggestionOffers = suggestionOffers(&g)
 		c.Suggestion = &g
 		if c.Handling == nil && g.Conversation == nil && it.Agent != nil { // an old draft: its conversation is done with this round
 			c.Handling = &InboxHandling{Owner: HandlingOwner, State: HandlingDone, MachineID: it.Agent.MachineID, SessionID: it.Agent.SessionID}
 		}
 	}
 	c.Mutes = mutesOf(it)
+	c.InboxItemOffers = itemOffers(it)
 	c.Version = inboxVersion(it)
 	c.Conversation = conversationOf(it)
 	if it.Source == "lark" && it.Lark != nil {

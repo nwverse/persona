@@ -27,7 +27,7 @@ func (ps *extensions) apiRoute(path string) (*hubExtension, extension.APIItem) {
 		return nil, extension.APIItem{}
 	}
 	seg, _, _ := strings.Cut(strings.TrimPrefix(path, "/api/v1/"), "/")
-	for _, p := range ps.reg.List() {
+	for _, p := range ps.reg.Snapshots() {
 		if !p.Record.Enabled || p.Problem != "" {
 			continue
 		}
@@ -104,7 +104,7 @@ func (h *Manager) features() []string {
 	if on {
 		out = append(out, errorReportsFeature) // the apps and the hub send their errors (error_reports.go)
 	}
-	for _, p := range h.extensions.reg.List() {
+	for _, p := range h.extensions.reg.Snapshots() {
 		if !p.Record.Enabled || p.Problem != "" {
 			continue
 		}
@@ -147,7 +147,7 @@ func (ps *extensions) apiBroadcast(id string, params json.RawMessage) {
 	if ps == nil || ps.h == nil {
 		return
 	}
-	p := ps.reg.Get(id)
+	p := ps.reg.Snapshot(id)
 	if p == nil {
 		return
 	}
@@ -163,7 +163,8 @@ func (ps *extensions) apiBroadcast(id string, params json.RawMessage) {
 			return
 		}
 	}
-	ps.logf("plugin %s: api.broadcast of a type it did not declare (%q): dropped", id, typ)
+	ps.logDrop(dropLogKey{extension: id, kind: dropLogAPIBroadcast, target: typ},
+		"plugin %s: api.broadcast of a type it did not declare (%q): dropped", id, typ)
 }
 
 // hubOwns says whether the hub has any route under /api/v1/<prefix>: probed once per prefix.

@@ -1,7 +1,8 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
-	"fmt"
 	"runtime"
 	"slices"
 	"testing"
@@ -17,21 +18,6 @@ func BenchmarkFleetSnapshot(b *testing.B) {
 	for b.Loop() {
 		s.fleetSnapshot()
 	}
-}
-
-// fleetOf300 is a manager whose one machine lists 300 finished sessions.
-func fleetOf300(logf func(string, ...any)) *Service {
-	f := newFakeHub()
-	d := newFleetDevs()
-	d.add("mac", "Mac")
-	s := New(Options{Hub: f, Logf: logf, Devices: d})
-	list := make([]proto.Session, 300)
-	for i := range list {
-		list[i] = proto.Session{SessionID: fmt.Sprintf("s%03d", i), Cwd: "/code/app", Agent: "claude",
-			Status: proto.StatusDone, PaneID: fmt.Sprintf("p%d", i), SpaceName: "app", Title: "a session", LastText: "done"}
-	}
-	d.setSessions("mac", list)
-	return s
 }
 
 // The fleet of 300 sessions reads them where the machine's decorated list has them and writes out only the three
@@ -81,7 +67,7 @@ func TestFleetSnapshotMutedSpace(t *testing.T) {
 	st := ft.s.fleetSnapshot()
 	var ids []string
 	for _, it := range st.Items {
-		ids = append(ids, it.ID)
+		ids = append(ids, string(it.ID))
 	}
 	slices.Sort(ids)
 	if !slices.Equal(ids, []string{"mac/s2", "mac/s3"}) {

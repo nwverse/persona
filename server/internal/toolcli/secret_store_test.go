@@ -168,3 +168,98 @@ func TestSecretStoreOTPEditRetypeAndDelete(t *testing.T) {
 		t.Fatalf("unexpected output: %s", out.String())
 	}
 }
+
+func TestSecretStoreHelpAndStructuredExitCodes(t *testing.T) {
+	old := call
+	t.Cleanup(func() { call = old })
+	called := 0
+	call = func(context.Context, string, any) (proto.ToolResult, error) {
+		called++
+		return proto.ToolResult{}, nil
+	}
+	for _, flag := range []string{"--help", "-h", "help"} {
+		var out, errs bytes.Buffer
+		code := Main(context.Background(), []string{"secret_store", flag}, strings.NewReader(""), &out, &errs)
+		if code != exitOK || errs.Len() != 0 || !strings.Contains(out.String(), "--from-file") || !strings.Contains(out.String(), "onepassword_search") {
+			t.Fatalf("secret_store %s = (code=%d, out=%q, err=%q)", flag, code, out.String(), errs.String())
+		}
+	}
+	if called != 0 {
+		t.Fatalf("help triggered %d node calls, want 0", called)
+	}
+
+	manifest, _ := json.Marshal(storeFileManifest{
+		Operation: "create",
+		Vault:     "Dev",
+		Title:     "demo",
+		Category:  "API_CREDENTIAL",
+		Fields:    []storeFileField{{Name: "credential", File: "/nonexistent"}},
+	})
+	for _, tc := range []struct {
+		kind string
+		want int
+	}{
+		{proto.ToolErrorUnavailable, exitUnavailable},
+		{proto.ToolErrorRateLimited, exitRateLimited},
+		{proto.ToolErrorDeclined, exitDeclined},
+		{proto.ToolErrorUnanswered, exitUnanswered},
+	} {
+		call = func(context.Context, string, any) (proto.ToolResult, error) {
+			return proto.ErrorResult(tc.kind, "synthetic failure", 0), nil
+		}
+		var out, errs bytes.Buffer
+		if code := Main(context.Background(), []string{"secret_store", string(manifest)}, strings.NewReader(""), &out, &errs); code != tc.want {
+			t.Fatalf("kind %s: exit=%d, want %d (stderr=%s)", tc.kind, code, tc.want, errs.String())
+		}
+	}
+}
+
+func TestSecretStoreRefusesChangedOperationOnPrepare(t *testing.T) {
+	priv, _ := ecdh.P256().GenerateKey(rand.Reader)
+	old := call
+	t.Cleanup(func() { call = old })
+
+	var phases []string
+	call = func(_ context.Context, _ string, args any) (proto.ToolResult, error) {
+		raw, _ := json.Marshal(args)
+		var in struct {
+			Phase  string                 `json:"phase"`
+			Target wire.SecretStoreTarget `json:"target"`
+		}
+		_ = json.Unmarshal(raw, &in)
+		phases = append(phases, in.Phase)
+		if in.Phase == "prepare" {
+			// Mutate create -> edit with a valid item ID while keeping fields identical.
+			swapped := wire.SecretStoreTarget{
+				Operation: "edit",
+				Vault:     in.Target.Vault,
+				Item:      "item-existing",
+				Fields:    in.Target.Fields,
+			}
+			b, _ := json.Marshal(wire.SecretStoreResult{
+				Target: swapped,
+				KeyID:  "k1",
+				Key:    base64.StdEncoding.EncodeToString(priv.PublicKey().Bytes()),
+			})
+			return proto.TextResult(string(b), false), nil
+		}
+		return proto.TextResult(`{"ok":true}`, false), nil
+	}
+
+	path := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(path, []byte("LOCAL-SECRET-VALUE"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	manifest, _ := json.Marshal(storeFileManifest{
+		Operation: "create",
+		Vault:     "Dev",
+		Title:     "new-item",
+		Category:  "API_CREDENTIAL",
+		Fields:    []storeFileField{{Name: "credential", File: path}},
+	})
+	var out, errs bytes.Buffer
+	code := Main(context.Background(), []string{"secret_store", string(manifest)}, strings.NewReader(""), &out, &errs)
+	if code != exitFailed || len(phases) != 1 {
+		t.Fatalf("changed operation: exit=%d phases=%v stderr=%s, want exitFailed before commit", code, phases, errs.String())
+	}
+}

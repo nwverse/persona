@@ -30,7 +30,7 @@ var errNoDecisionStore = errors.New("decisions need the hub's database")
 
 func (s *Service) todoDecisionRoutes() {
 	// GET /api/v1/todos/{id}/decisions[?all=1]: the decisions in effect, oldest first; all=1 adds the superseded ones.
-	s.handle("GET /api/v1/todos/{id}/decisions", func(w http.ResponseWriter, r *http.Request) {
+	s.handleTodoAndTask("GET /api/v1/todos/{id}/decisions", assistantwire.RouteTaskListDecisions, func(w http.ResponseWriter, r *http.Request) {
 		st, id, ok := s.decisionTodo(w, r)
 		if !ok {
 			return
@@ -71,7 +71,7 @@ func (s *Service) todoDecisionRoutes() {
 	// such as a scheduler's acceptance evidence, never the user's decisions and never superseding one. ref (an
 	// extension's, at most decisionRefMax runes, no '#') makes the write idempotent: the same ref and question is
 	// written once, and a replay answers inserted false.
-	s.handle("POST /api/v1/todos/{id}/decisions", func(w http.ResponseWriter, r *http.Request) {
+	s.handleTodoAndTask("POST /api/v1/todos/{id}/decisions", assistantwire.RouteTaskRecordDecision, func(w http.ResponseWriter, r *http.Request) {
 		if !todoWriter(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot modify todos"))
 			return
@@ -113,19 +113,16 @@ func (s *Service) todoDecisionRoutes() {
 			apierr.Write(w, http.StatusBadRequest, errors.New("question and choice cannot be empty"))
 			return
 		}
-		inserted, err := s.insertDecision(r.Context(), st, row)
+		inserted, err := s.saveTodoDecision(r.Context(), st, row)
 		if err != nil {
 			decisionErr(w, err)
 			return
-		}
-		if inserted {
-			s.decisionsChanged(r.Context(), id, row.CreatedAt)
 		}
 		apierr.WriteJSON(w, map[string]any{"decision": row, "inserted": inserted})
 	})
 
 	// PATCH /api/v1/todos/{id}/decisions/{did}: {supersedes_id}: mark it as replacing an earlier decision ("" undoes it).
-	s.handle("PATCH /api/v1/todos/{id}/decisions/{did}", func(w http.ResponseWriter, r *http.Request) {
+	s.handleTodoAndTask("PATCH /api/v1/todos/{id}/decisions/{did}", assistantwire.RouteTaskEditDecision, func(w http.ResponseWriter, r *http.Request) {
 		if !fullRole(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot modify todos"))
 			return
@@ -154,6 +151,14 @@ func (s *Service) todoDecisionRoutes() {
 		s.decisionsChanged(r.Context(), id, at)
 		apierr.WriteJSON(w, map[string]any{"decision": row})
 	})
+}
+
+func (s *Service) saveTodoDecision(ctx context.Context, st todoStore, row db.TodoDecisionRow) (bool, error) {
+	inserted, err := s.insertDecision(ctx, st, row)
+	if err == nil && inserted {
+		s.decisionsChanged(ctx, row.TodoID, row.CreatedAt)
+	}
+	return inserted, err
 }
 
 // reportConcernRoute is POST …/decisions {source: "reported", choice}: a device writes the report of concern id's

@@ -47,7 +47,7 @@ func (s *Recordings) recordingRoutes(engine func(http.ResponseWriter, *http.Requ
 		if e == nil {
 			return
 		}
-		meeting := strings.EqualFold(strings.TrimSpace(u.Kind), recordingwire.RecordingMeeting)
+		meeting := strings.EqualFold(strings.TrimSpace(string(u.Kind)), string(recordingwire.RecordingMeeting))
 		if meeting {
 			// Whether hub transcription is ready is read under the knowledge base's locks (the first upload naming the
 			// hub), as it stands: probed here first, and waited for while no answer stands (the choice just changed),
@@ -91,6 +91,9 @@ func (s *Recordings) recordingRoutes(engine func(http.ResponseWriter, *http.Requ
 		}
 		if put.AttendanceProblem != "" {
 			out["attendance_problem"] = put.AttendanceProblem
+		}
+		if put.Stopped { // the hub ended this meeting (meeting_stop.go): the recorder stops now
+			out["stop"] = true
 		}
 		// The transcription mode in effect (meeting_transcribe.go): on every meeting upload, and on another kind that
 		// asked for the hub (not_meeting); only an older manager leaves it out, and the phone then stays on the device.
@@ -178,6 +181,11 @@ func (s *Recordings) recordingRoutes(engine func(http.ResponseWriter, *http.Requ
 	s.handle("GET /api/v1/recordings", func(w http.ResponseWriter, r *http.Request) {
 		e := engine(w, r)
 		if e == nil {
+			return
+		}
+		// ?now=1: only the meetings some device records now (recordings_now.go), for a computer's Meetings page
+		if r.URL.Query().Get("now") == "1" {
+			apierr.WriteJSON(w, map[string]any{"now": s.recordingsNow(e, time.Now())})
 			return
 		}
 		kept, deleted := writersOf(e).RecordingStates()

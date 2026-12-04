@@ -83,13 +83,10 @@ func (s *Service) moveOutsideDirectionDigests(ctx context.Context, from, main st
 		next.Queue[from] = kept
 	}
 	next.Queue[main] = append(slices.Clone(next.Queue[main]), moved...)
-	if st := s.store(); st != nil {
-		if err := st.PutSetting(ctx, relayKey, next); err != nil {
-			s.logf("supervise: could not move the outside direction's queue to main: %v", err)
-			return false
-		}
+	if _, err := s.commitRelayLocked(ctx, next); err != nil {
+		s.logf("supervise: could not move the outside direction's queue to main: %v", err)
+		return false
 	}
-	r.st = next
 	return true
 }
 
@@ -107,6 +104,7 @@ func (s *Service) renderQueuedDigest(ctx context.Context, to string, list []prom
 		level = supervisionInfo
 	}
 	list = joinTurnReports(list)
+	list = coalesceAgentSendReplyEntries(list)
 	return prompts.RenderSupervise(prompts.Supervise{Level: level, Entries: sortEntries(list), Leader: leader, Background: background,
 		Fresh: fresh, Side: to != here.Main && !leader, Escalated: escalatedIn(list),
 		BackgroundEscalated: slices.ContainsFunc(list, func(e prompts.SuperviseEntry) bool { return e.Kind == sigEscalated && e.Background }),
@@ -165,6 +163,9 @@ func joinTurnReports(list []prompts.SuperviseEntry) []prompts.SuperviseEntry {
 		if e.Step > 0 {
 			stop.Step, stop.Steps = e.Step, e.Steps
 		}
+		if stop.DriftCheck == "" && e.DriftCheck != "" {
+			stop.DriftCheck = e.DriftCheck
+		}
 		joined[j] = stop
 		taken[i] = true // told in the stop entry; the caller's list is left as it is
 	}
@@ -196,6 +197,9 @@ func reportRank(kind string) int {
 // recheckDigestTo honors explicit moves through the same policy as immediate dispatch. Otherwise it preserves
 // a queued legacy supervisor: a default-policy change alone is not permission to rehome an existing relay.
 func (s *Service) recheckDigestTo(ctx context.Context, cfg Settings, g superviseSignal) string {
+	if g.TaskResultID != "" {
+		return g.To
+	}
 	if t, ok := s.todoNow(g.Todo); ok && t.Supervision != nil && t.Supervision.assigned() {
 		return s.digestTo(ctx, cfg, g)
 	}
@@ -203,7 +207,7 @@ func (s *Service) recheckDigestTo(ctx context.Context, cfg Settings, g supervise
 		return s.digestTo(ctx, cfg, g)
 	}
 	switch g.Kind {
-	case sigEscalated, sigFailed, sigStarted, sigLeaderStuck:
+	case sigEscalated, sigFailed, sigStarted, sigLeaderStuck, sigStuckEscalated:
 		return cfg.Main
 	}
 	t, ok := s.todoNow(g.Todo)
@@ -223,6 +227,19 @@ func (s *Service) recheckDigestTo(ctx context.Context, cfg Settings, g supervise
 // recheckDigestTarget resolves the delivery conversation for the supervisor preserved by recheckDigestTo.
 func (s *Service) recheckDigestTarget(ctx context.Context, cfg Settings, g superviseSignal) string {
 	return s.digestConversation(ctx, cfg, g, s.recheckDigestTo(ctx, cfg, g))
+}
+
+// queuedDigestTarget is the conversation signal g of msg, queued for conversation to, belongs in now. An Outbox-owned
+// relay always waits in the queue that immediate dispatch chose (deliverDigest), so it cannot be a relay queued for
+// an unmarked legacy supervisor before the main-supervision default: while dispatch would still send g to to, it
+// stays there, as it did when it went in directly (#19003). Every other relay keeps recheckDigestTarget's answer:
+// the supervisor-timeout escalation and a legacy side's own drain depend on the recorded supervisor (#19050).
+func (s *Service) queuedDigestTarget(ctx context.Context, cfg Settings, to string, msg relayMsg, g superviseSignal) string {
+	target := s.recheckDigestTarget(ctx, cfg, g)
+	if msg.TodoDeliveryID != "" && target != "" && target != to && s.digestTarget(ctx, cfg, g) == to {
+		return to
+	}
+	return target
 }
 
 // Recheck structured queue entries at the last delivery boundary. Unknown task state keeps the original queue.
@@ -287,6 +304,13 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 		if s.externalRunFollowUpPaused(ctx, g) {
 			continue // the outbox still owns the follow-up
 		}
+		if g.TaskResultID != "" {
+			if current, err := s.taskResultSignalCurrent(ctx, g); err != nil {
+				return msg, false, true, false
+			} else if !current {
+				continue
+			}
+		}
 		if live, err := s.todoSignalLive(ctx, g); err != nil {
 			return msg, false, true, false
 		} else if !live {
@@ -320,7 +344,13 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 		}
 		var e prompts.SuperviseEntry
 		var ok bool
-		if g.todoV2Wake() {
+		if g.Kind == sigAdmissionWait {
+			var retry bool
+			e, ok, retry = s.admissionWaitDigestEntry(ctx, g, web)
+			if retry {
+				return msg, false, true, false
+			}
+		} else if g.todoV2Wake() {
 			var retry bool
 			e, ok, retry = s.todoV2WakeDigestEntry(ctx, g, web)
 			if retry {
@@ -329,6 +359,11 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 		} else {
 			if g.Kind == sigCardlessWait && s.cardlessDigestShouldRetry(g) {
 				return msg, false, true, false
+			}
+			if !tried && g.DriftCheck != "" {
+				if t, ok := s.todoNow(g.Todo); !ok || !s.driftCheckStillValid(ctx, to, t, prompts.SuperviseEntry{}, g) {
+					clearSignalDriftCheck(&g)
+				}
 			}
 			e, ok = s.digestEntryRecheck(ctx, g, web, tried)
 		}
@@ -348,9 +383,15 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 					}
 				}
 			}
-			target := s.recheckDigestTarget(ctx, here, g)
+			target := s.queuedDigestTarget(ctx, here, to, msg, g)
 			if target == "" {
 				return msg, false, true, false
+			}
+			if !tried && (e.DriftCheck != "" || g.DriftCheck != "") {
+				if t, ok := s.todoNow(g.Todo); !ok || !s.driftCheckStillValid(ctx, target, t, e, g) {
+					e.DriftCheck = ""
+					clearSignalDriftCheck(&g)
+				}
 			}
 			groups[target] = append(groups[target], g)
 			entries[target] = append(entries[target], e)
@@ -425,13 +466,10 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 		}
 	}
 	// Save moves and the corresponding source removal together, before anything can send the new payload.
-	if st := s.store(); st != nil {
-		if err := st.PutSetting(ctx, relayKey, state); err != nil {
-			b.mu.Unlock()
-			return msg, false, true, false
-		}
+	if _, err := s.commitRelayLocked(ctx, state); err != nil {
+		b.mu.Unlock()
+		return msg, false, true, false
 	}
-	b.st = state
 	b.mu.Unlock()
 	s.restoreDrainedWakeSignals(ctx, deferred, web, now)
 	return next, len(groups[to]) == 0, false, false

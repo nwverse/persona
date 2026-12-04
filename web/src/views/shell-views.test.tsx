@@ -34,7 +34,7 @@ describe("「助手 | Agents」", () => {
   it("carries the agents waiting for you on its Agents side, none at 0", () => {
     const html = renderToStaticMarkup(<ShellSwitchView page="assistant" waiting={3} />);
     expect(html).toContain('aria-label="Agents，3 个需要你"');
-    expect(html).toMatch(/text-attention[^"]*">3<\/span>/);
+    expect(html).toMatch(/text-status-needs-ink[^"]*">3<\/span>/);
     expect(renderToStaticMarkup(<ShellSwitchView page="assistant" waiting={0} />)).not.toContain("bg-red");
   });
   it("has a 44 hit area and single-line labels", () => {
@@ -77,12 +77,16 @@ describe("the drawer's page grid", () => {
     { k: "workspace-board", to: { name: "workspace-board" }, icon: "layers", label: "工作流看板", short: "看板" },
     { k: "settings", to: { name: "settings" }, icon: "gear", label: "设置" },
   ];
-  it("lays the pages in two even rows, at most five across", () => {
-    expect(navGridColumns(9)).toBe(5);
-    expect(navGridColumns(8)).toBe(4);
-    expect(navGridColumns(10)).toBe(5);
-    expect(navGridColumns(3)).toBe(2);
+  it("lays the pages in one row up to six, then two even rows, at most six across", () => {
     expect(navGridColumns(1)).toBe(1);
+    expect(navGridColumns(3)).toBe(3);
+    expect(navGridColumns(6)).toBe(6);
+    expect(navGridColumns(7)).toBe(4);
+    expect(navGridColumns(8)).toBe(4);
+    expect(navGridColumns(9)).toBe(5);
+    expect(navGridColumns(10)).toBe(5);
+    expect(navGridColumns(12)).toBe(6);
+    expect(navGridColumns(14)).toBe(6);
   });
   it("is one link per page with its short name, badge and the current one marked", () => {
     const html = renderToStaticMarkup(<NavGrid pages={pages} activeKey="settings" go={() => () => {}} />);

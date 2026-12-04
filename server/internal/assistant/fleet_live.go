@@ -117,6 +117,7 @@ func (s *Service) liveLoop(ctx context.Context) {
 		}
 		l := s.lang(context.Background())
 		agents, ixs, told := s.fleetInputsForRound(lists, &quiet)
+		round.hideAgentIntroducedUnread = s.hideAgentIntroducedUnread(context.Background())
 		s.tellLive(round.buildFleet(l, agents, ixs))
 		attention, counts := round.linkAndCounts(l, agents, ixs, told, quiet, s.fleet.live.counts.todos.kept())
 		clear(quiet)
@@ -245,7 +246,11 @@ func (s *Service) fleetStats() FleetStats {
 	u := s.devs.Usage()
 	st := FleetStats{TPM: round2(u.TPM), Tokens: round2(u.Tokens), Requests: int(round2(int64(u.Requests)))}
 	for _, m := range u.Machines {
-		st.Loads = append(st.Loads, FleetLoad{ID: m.ID, Name: s.machineName(m.ID), Percent: loadPercent(m.Load)})
+		st.Loads = append(st.Loads, FleetLoad{
+			ID:      assistantwire.FleetLoadID(m.ID),
+			Name:    s.machineName(string(m.ID)),
+			Percent: loadPercent(m.Load),
+		})
 	}
 	return st
 }
@@ -296,12 +301,13 @@ func liveCounted(a fleetInput) bool {
 // when set, says when the number of sessions and cards fleetcount refused changes: they are left out of the rows,
 // never filled in.
 type fleetRound struct {
-	live, link fleetcountadapt.Fleet
-	waiting    []*proto.Session
-	cards      []proto.Interaction
-	onLive     []bool // by place in the last agents filled: fleetcount counts the agent on the Live Activity at all
-	logf       func(string, ...any)
-	refused    int
+	live, link                fleetcountadapt.Fleet
+	waiting                   []*proto.Session
+	cards                     []proto.Interaction
+	onLive                    []bool // by place in the last agents filled: fleetcount counts the agent on the Live Activity at all
+	logf                      func(string, ...any)
+	refused                   int
+	hideAgentIntroducedUnread bool
 }
 
 // fill puts a round's agents and cards into f; told says which cards the owner was told of (nil: none). onLive
@@ -493,7 +499,7 @@ func (r *fleetRound) buildFleet(l i18n.Lang, agents []fleetInput, ixs []proto.In
 			}
 			working = append(working, shownAgent{a, fleetview.UnixSeconds(workingSince(a))})
 		case proto.StateUnread:
-			if sess.Assistant || sess.Loop != nil {
+			if sess.Assistant || sess.Loop != nil || (r.hideAgentIntroducedUnread && sess.IsAgentIntroduced()) {
 				continue
 			}
 			unread = append(unread, shownAgent{a, fleetview.UnixSeconds(sess.UpdatedAt)})
@@ -504,11 +510,11 @@ func (r *fleetRound) buildFleet(l i18n.Lang, agents []fleetInput, ixs []proto.In
 	st.Working, st.Unread = len(working), len(unread)
 	switch {
 	case st.NeedsYou > 0:
-		st.Phase = "needsYou"
+		st.Phase = assistantwire.FleetPhaseNeedsYou
 	case st.Working > 0:
-		st.Phase = "working"
+		st.Phase = assistantwire.FleetPhaseWorking
 	case st.Unread > 0:
-		st.Phase = "done"
+		st.Phase = assistantwire.FleetPhaseDone
 	}
 	if len(working) > 0 {
 		st.WorkingSince = working[0].since
@@ -523,9 +529,14 @@ func (r *fleetRound) buildFleet(l i18n.Lang, agents []fleetInput, ixs []proto.In
 	}
 	for _, u := range unread[:min(len(unread), fleetMaxItems-len(st.Items))] {
 		sess := u.agent.Session
-		st.Items = append(st.Items, FleetItem{ID: sess.MachineID + "/" + sess.SessionID, Title: fleetview.AgentTitle(sessionTitle(sess), fleetTitleMax),
-			Place: fleetview.AgentPlace(u.agent.Machine, sess, fleetPlaceMax), Kind: "unread",
-			Detail: clip(oneLine(firstLine(sess.LastText)), fleetDetailMax), Since: u.since})
+		st.Items = append(st.Items, FleetItem{
+			ID:     assistantwire.FleetItemID(sess.MachineID + "/" + sess.SessionID),
+			Title:  fleetview.AgentTitle(sessionTitle(sess), fleetTitleMax),
+			Place:  fleetview.AgentPlace(u.agent.Machine, sess, fleetPlaceMax),
+			Kind:   assistantwire.FleetItemKindUnread,
+			Detail: clip(oneLine(firstLine(sess.LastText)), fleetDetailMax),
+			Since:  u.since,
+		})
 	}
 	return st
 }
@@ -555,8 +566,13 @@ func workingSince(a *fleetInput) time.Time {
 // workingItem is the item of a working agent.
 func workingItem(l i18n.Lang, w shownAgent) FleetItem {
 	sess := w.agent.Session
-	it := FleetItem{ID: sess.MachineID + "/" + sess.SessionID, Title: fleetview.AgentTitle(sessionTitle(sess), fleetTitleMax),
-		Place: fleetview.AgentPlace(w.agent.Machine, sess, fleetPlaceMax), Kind: "working", Since: w.since}
+	it := FleetItem{
+		ID:    assistantwire.FleetItemID(sess.MachineID + "/" + sess.SessionID),
+		Title: fleetview.AgentTitle(sessionTitle(sess), fleetTitleMax),
+		Place: fleetview.AgentPlace(w.agent.Machine, sess, fleetPlaceMax),
+		Kind:  assistantwire.FleetItemKindWorking,
+		Since: w.since,
+	}
 	if sess.BackgroundWorking {
 		it.Background, it.Detail = true, backgroundDetail(l, sess)
 		it.Progress = backgroundProgress(sess)
@@ -593,7 +609,7 @@ func backgroundDetail(l i18n.Lang, sess *proto.Session) string {
 	if w, ok := shownWorkflow(sess); ok {
 		parts := []string{cmp.Or(w.Name, w.Summary, "workflow")}
 		if w.Phase != "" {
-			parts = append(parts, w.Phase)
+			parts = append(parts, w.Phase.String())
 		}
 		counts := fmt.Sprintf(" · %d/%d", w.AgentsDone, w.AgentsStarted)
 		return clip(strings.Join(parts, " · "), max(fleetDetailMax-utf8.RuneCountInString(counts), 0)) + counts

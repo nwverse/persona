@@ -478,6 +478,9 @@ func (s *Service) startBackendTask(ctx context.Context, t *PlanTask, params map[
 		params["host"] = host
 	}
 	var result json.RawMessage
+	if t.launchAttempted != nil {
+		t.launchAttempted.Store(true)
+	}
 	err := s.call(ctx, t.Machine, DeviceSessionStart, params, &result)
 	if err != nil {
 		// A lost reply may hide a committed Node receipt. Reconcile the exact use.
@@ -492,7 +495,23 @@ func (s *Service) startBackendTask(ctx context.Context, t *PlanTask, params map[
 					return json.Unmarshal(result, out)
 				}
 			}
-			return taskworkspace.Failure("operation_unknown", "start", req.OperationID, "", t.Cwd)
+			// Fallback when the engine assigns its own session ID (for example, Antigravity ACP):
+			// reconcile via start.status(op_id) or a newly-appeared unlinked session in this workspace (#21106).
+			if rm, rsid, found, _, _ := s.startedMeanwhile(recoverCtx, *t); found && rm == t.Machine && rsid != "" {
+				session, ok := s.adoptStartedSession(recoverCtx, Device{ID: t.Machine}, "", t.Cwd, rsid, nil)
+				if !ok {
+					session = proto.Session{SessionID: rsid, MachineID: t.Machine, Cwd: t.Cwd, Status: proto.StatusWorking}
+				}
+				if session.Cwd == t.Cwd && !session.Archived && !session.Starting && session.StartError == "" && session.Status != proto.StatusOffline && session.Status != proto.StatusInterrupted {
+					result, _ = json.Marshal(map[string]any{"session": session})
+					return json.Unmarshal(result, out)
+				}
+			}
+			unknown := taskworkspace.FailureReason("operation_unknown", "start", req.OperationID, "", t.Cwd, err)
+			if inspectErr != nil {
+				unknown.Reason = err.Error() + "; reconcile inspect failed: " + inspectErr.Error()
+			}
+			return unknown
 		}
 		return err
 	}
@@ -556,13 +575,17 @@ func (s *Service) releaseStoppedBackendUses(ctx context.Context, r *taskworkspac
 		}
 		// A confirmed cancellation also rules out a late start that had not dispatched.
 		unstarted := r.State == "cancelled" && obs.State == "cancelled" && obs.Launch == nil
-		if !unstarted && (obs.Launch == nil || obs.Launch.UseID != use || obs.Launch.SessionID == "") {
+		launchID := ""
+		if obs.Launch != nil {
+			launchID = firstNonEmpty(obs.Launch.SessionID, obs.Launch.ExpectedSessionID)
+		}
+		if !unstarted && (obs.Launch == nil || obs.Launch.UseID != use || launchID == "") {
 			return taskworkspace.Failure("worktree_in_use", "release", r.OperationID, "", r.Plan.RootPath)
 		}
 		if _, err = s.ReleaseBackendWorkspace(ctx, r.Plan.Source.TodoID, r.OperationID, use); err != nil {
 			session := use
-			if obs.Launch != nil && obs.Launch.SessionID != "" {
-				session = obs.Launch.SessionID
+			if launchID != "" {
+				session = launchID
 			}
 			return fmt.Errorf("%w: %s", err, i18n.T(s.lang(ctx), "assistant-tasks_workspace.launch_owner", i18n.Args{
 				"owner": r.Plan.Source.MachineID + "/" + session, "operation": r.OperationID, "path": r.Plan.RootPath,

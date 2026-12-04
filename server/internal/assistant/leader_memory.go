@@ -24,7 +24,13 @@ const (
 // to its snapshot. Because the node sends full snapshot sections on start, resume, and after compaction (and only
 // changed sections between turns), leaders deterministically receive these blocks without restarting their process.
 func (s *Service) withLeaderMemory(ctx context.Context, machine, session, snapshot string) string {
-	if !s.isLeader(ctx, session) || !s.ownersPersonal(ctx, machine, session) {
+	if !s.isLeader(ctx, session) {
+		return snapshot
+	}
+	// The managed rulebooks written for this leader (leader_rulebooks.go): their own audience check, and personal
+	// rules only where the owner's personal memory may go.
+	snapshot = appendSnapshotSection(snapshot, s.leaderRulebooksSection(ctx, machine, session))
+	if !s.ownersPersonal(ctx, machine, session) {
 		return snapshot
 	}
 	if section := s.leaderProjectMemorySection(ctx, machine, session); section != "" {
@@ -43,12 +49,9 @@ func (s *Service) leaderBoundProject(ctx context.Context, session string) (slug,
 		return "", ""
 	}
 	slug, name = d.Project, d.Project
-	if e, err := s.kbGet(ctx); err == nil && e != nil {
-		for _, p := range e.Store.Projects() {
-			if p.Slug == slug && strings.TrimSpace(p.Name) != "" {
-				name = oneLine(p.Name)
-				break
-			}
+	if e, err := s.knowledge.Get(ctx); err == nil && e != nil {
+		if p, ok := kbProjectBySlug(e, slug); ok && strings.TrimSpace(p.Name) != "" {
+			name = oneLine(p.Name)
 		}
 	}
 	return slug, name
@@ -239,7 +242,7 @@ func (s *Service) scopedLedgerUserDecisions(ctx context.Context, machine, sessio
 		if e.By != "user" || e.Status != "active" {
 			continue
 		}
-		if e.ExpiresAt != nil && !e.ExpiresAt.After(now) {
+		if !e.ExpiresAt.IsZero() && !e.ExpiresAt.After(now) {
 			continue
 		}
 		if main {

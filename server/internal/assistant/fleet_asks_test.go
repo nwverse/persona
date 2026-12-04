@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -7,6 +9,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/spaceorder/spaceorderadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -84,7 +87,7 @@ func TestDecoratedListsAnswerAsAfresh(t *testing.T) {
 
 		before := len(lists())
 		list := s.publishList("box")
-		wantTold, _ := json.Marshal(assistantwire.FleetSessions{MachineID: "box", Sessions: list, Muted: s.mutedSessions("box", list)})
+		wantTold, _ := json.Marshal(s.toldList("box", list, new(spaceorderadapt.Orders)))
 		told := lists()
 		if n := len(told); bytes.Equal(wantTold, last) && n != before || !bytes.Equal(wantTold, last) &&
 			(n != before+1 || !bytes.Equal(told[n-1], wantTold)) {

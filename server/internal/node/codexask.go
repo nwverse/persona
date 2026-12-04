@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -277,6 +278,8 @@ func (n *Node) codexCardsNow(ctx context.Context, only string) []codexCard {
 			waiting = waiting || !ask.Async
 			ix := askCard(id, a, title, ask)
 			ix.CanQueueAnswer = ask.Async && a.kind == "codex"
+			ix.CanAnswerWorking = ix.CanQueueAnswer
+			ix.CanInterruptAnswer = ix.CanQueueAnswer
 			out = append(out, codexCard{ix: ix, pane: a.pane, ask: &ask})
 		}
 		if waiting || a.joined || a.status != proto.StatusBlocked {
@@ -698,6 +701,8 @@ func (n *Node) codexScreen(ctx context.Context, pane string) (screen.CodexScreen
 	if !n.plainScreen(pane) {
 		if text, err := n.readPaneANSI(ctx, pane, "recent", 60); err == nil {
 			return screen.ReadCodex(text), nil
+		} else if errors.Is(err, errTerminalFinished) {
+			return screen.CodexScreen{}, err
 		}
 	}
 	text, err := n.readPane(ctx, pane, "recent", 60)
@@ -762,6 +767,10 @@ func (n *Node) codexAnswerAt(ctx context.Context, session, id string, createdAt 
 }
 
 func (n *Node) codexAnswerAtMode(ctx context.Context, session, id string, createdAt time.Time, r proto.Resolution, waitUntilIdle bool) error {
+	return n.codexAnswerAtDelivery(ctx, session, id, createdAt, r, waitUntilIdle, false)
+}
+
+func (n *Node) codexAnswerAtDelivery(ctx context.Context, session, id string, createdAt time.Time, r proto.Resolution, waitUntilIdle, allowNative bool) error {
 	if strings.HasPrefix(id, outsideAskPrefix) {
 		if !createdAt.IsZero() {
 			found := false
@@ -774,6 +783,9 @@ func (n *Node) codexAnswerAtMode(ctx context.Context, session, id string, create
 			if !found {
 				return refusal(screen.PromptChanged, "Codex 已经不在等这个回答了（可能在电脑上答过了，或者这一轮被中断了），这次什么都没输入。", nil)
 			}
+		}
+		if waitUntilIdle && allowNative && !r.Dismiss && !r.Cancel && r.Action != "interrupt_and_deliver" {
+			return codexAnswerWaiting("This Claude question has no confirmed hook response channel; sending through its inbox would interrupt the turn.", "claude_hook_unavailable")
 		}
 		return n.outsideAnswer(ctx, session, id, r) // a Claude session's question outside Persona's terminals
 	}
@@ -789,7 +801,7 @@ func (n *Node) codexAnswerAtMode(ctx context.Context, session, id string, create
 	if waitUntilIdle {
 		unlock, ok := n.typing.tryLock(session)
 		if !ok {
-			return refusal(proto.CodexAnswerBusy, "The Agent is busy.", nil)
+			return codexAnswerWaiting("Another delivery is using this Agent.", "delivery_busy")
 		}
 		defer unlock()
 	} else {
@@ -840,7 +852,7 @@ func (n *Node) codexAnswerAtMode(ctx context.Context, session, id string, create
 		}
 		err = n.codexReplyDesktop(ctx, session, card, r)
 	case card.ix.CanQueueAnswer && waitUntilIdle:
-		err = n.deliverCodexQuestion(ctx, session, card, r)
+		err = n.deliverCodexQuestion(ctx, session, card, r, allowNative)
 	case card.ask.Async && n.codexJoined(session):
 		err = n.codexReplyRemote(ctx, session, card, r)
 	case card.ask.Async:
@@ -912,6 +924,9 @@ func (n *Node) codexType(ctx context.Context, pane, text string, shows func(draf
 		time.Sleep(codexStep)
 		var err error
 		if s, err = n.codexScreen(ctx, pane); err != nil {
+			if errors.Is(err, errTerminalFinished) {
+				n.refreshFinishedHerdrPane(pane)
+			}
 			return uncertain(err)
 		}
 		if s.View == screen.CodexComposer && shows(s.Draft) {
@@ -921,7 +936,11 @@ func (n *Node) codexType(ctx context.Context, pane, text string, shows func(draf
 			return uncertain(fmt.Errorf("粘贴进 Codex 的输入框后没看到它（%s），没有按回车：在电脑上看看输入框", s.View))
 		}
 	}
-	return uncertain(n.sendKeys(ctx, pane, "enter"))
+	err := n.sendKeys(ctx, pane, "enter")
+	if errors.Is(err, errTerminalFinished) {
+		n.refreshFinishedHerdrPane(pane)
+	}
+	return uncertain(err)
 }
 
 // codexSubmitted confirms that a terminal send left the composer, not just that the host accepted Enter.
@@ -937,6 +956,9 @@ func (n *Node) codexSubmitted(ctx context.Context, pane string) error {
 		}
 		s, err := n.codexScreen(ctx, pane)
 		if err != nil {
+			if errors.Is(err, errTerminalFinished) {
+				n.refreshFinishedHerdrPane(pane)
+			}
 			return uncertain(err)
 		}
 		if s.View == screen.CodexComposer && s.Draft == "" {

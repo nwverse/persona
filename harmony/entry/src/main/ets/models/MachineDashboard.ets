@@ -1,4 +1,6 @@
 import { ResourceRow, Wire } from './Wire';
+import type { WorkingPeerOrder } from '../core/WorkingPeerOrder';
+import { TokenFormat } from '../core/TokenFormat';
 
 export class MachineReading {
   system: Record<string,Object>;
@@ -78,17 +80,7 @@ export function formatMachineLoad(load: number, cores: number, perCoreTemplate: 
 }
 export function machineTokens(value: number): string {
   if (value < 0 || !Number.isFinite(value)) return '—';
-  const count = Math.round(value);
-  if (count < 1000) return String(count);
-  const units = ['K','M','B'];
-  let unit = count >= 1e9 ? 2 : count >= 1e6 ? 1 : 0;
-  for (;;) {
-    const scaled = count / Math.pow(1000,unit+1);
-    const precision = scaled >= 100 ? 1 : scaled >= 10 ? 10 : 100;
-    const rounded = Math.round(scaled*precision)/precision;
-    if (rounded < 1000 || unit === units.length-1) return String(rounded)+units[unit];
-    unit++;
-  }
+  return TokenFormat.count(Math.round(value));
 }
 export function machineTokenTotal(day: Record<string,Object>): number {
   return Wire.number(day,'in') + Wire.number(day,'out') + Wire.number(day,'cache_write') + Wire.number(day,'cache_read');
@@ -162,7 +154,7 @@ export class MachineAgent {
   }
 }
 
-export function machineAgents(input: ResourceRow[],pagedOrder:boolean=false): MachineAgent[] {
+export function machineAgents(input: ResourceRow[], pagedOrder: boolean = false, order?: WorkingPeerOrder): MachineAgent[] {
   const ids = new Set<string>(input.map((s:ResourceRow) => s.session || s.id));
   const out: MachineAgent[] = [];
   for (const row of input) {
@@ -178,7 +170,7 @@ export function machineAgents(input: ResourceRow[],pagedOrder:boolean=false): Ma
     if ((runtimeChild || codexChild) && agent.state !== 'needs_you') continue;
     out.push(agent);
   }
-  return out.sort((a:MachineAgent,b:MachineAgent) => {
+  out.sort((a:MachineAgent,b:MachineAgent) => {
     if (a.rank!==b.rank || !pagedOrder) return a.rank-b.rank;
     // The paged Hub list orders equal-status rows by update time and then session ID.
     const at=Number.isFinite(a.updated) ? a.updated : -Infinity, bt=Number.isFinite(b.updated) ? b.updated : -Infinity;
@@ -187,6 +179,8 @@ export function machineAgents(input: ResourceRow[],pagedOrder:boolean=false): Ma
     const aId=a.row.session || a.row.id,bId=b.row.session || b.row.id;
     return aId<bId ? -1 : aId>bId ? 1 : 0;
   });
+  return order ? order.arrange('agents', out, (a: MachineAgent): string => a.row.session || a.row.id,
+    (a: MachineAgent): number | undefined => a.counted === 'working' ? a.rank : undefined) : out;
 }
 
 export function machineTrace(reading: MachineReading, field: string, range: number, now: number): DashboardPoint[] {

@@ -1,0 +1,8 @@
+{
+  "$schema": "../../../../schema/module.schema.json",
+  "id": "knowledge-history",
+  "api": 1,
+  "origin": "builtin",
+  "title": "Knowledge history import",
+  "feature": "module.knowledge-history"
+}

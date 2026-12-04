@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/update"
 )
 
 type testSlotModule struct {
@@ -252,6 +254,49 @@ func TestModuleRouteSemanticConflictDropsLaterModule(t *testing.T) {
 	}
 }
 
+// A refused module's routes reserve nothing: a later module may take a pattern the refused one registered before its
+// conflict, and the module accepted after that still holds it against the next (#22060: the route check keeps one
+// mux across modules).
+func TestModuleRouteRefusedModuleLeavesNoRoutes(t *testing.T) {
+	core := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return &memStore{} }, Logf: testLogf(t), Modules: []modapi.Module{}})
+	if len(core.Routes()) == 0 {
+		t.Fatal("core has no routes for the conflict fixture")
+	}
+	const shared = "GET /api/v1/module-refused-leftover"
+	newModule := func(id string, patterns ...string) testSlotModule {
+		m := testSlotModule{info: moduleTestInfo(id)}
+		m.info.HubRoutes = patterns
+		m.register = func(h modapi.Host) error {
+			for _, pattern := range patterns {
+				if err := h.AddHubRoute(pattern, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(id)) }); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		return m
+	}
+	refused := newModule("route-refused", shared, core.Routes()[0])
+	later := newModule("route-later", shared)
+	third := newModule("route-third", shared)
+	s := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return &memStore{} }, Logf: testLogf(t),
+		Modules: []modapi.Module{refused, later, third}})
+	if s.modules.Loaded("route-refused") || !strings.Contains(s.modules.Skipped("route-refused"), "conflicts with a core or loaded module route") {
+		t.Fatalf("core-conflicting module loaded %v, skipped %q", s.modules.Loaded("route-refused"), s.modules.Skipped("route-refused"))
+	}
+	if !s.modules.Loaded("route-later") {
+		t.Fatalf("a refused module's route blocked a later module: skipped %q", s.modules.Skipped("route-later"))
+	}
+	if s.modules.Loaded("route-third") || !strings.Contains(s.modules.Skipped("route-third"), shared) {
+		t.Fatalf("a loaded module's route did not hold: third loaded %v, skipped %q", s.modules.Loaded("route-third"), s.modules.Skipped("route-third"))
+	}
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/module-refused-leftover", nil))
+	if w.Code != http.StatusOK || w.Body.String() != "route-later" {
+		t.Fatalf("shared route = %d %q, want the later module's", w.Code, w.Body.String())
+	}
+}
+
 func TestModuleSwitchSettingIsListedAndReadable(t *testing.T) {
 	ctx := context.Background()
 	st := &memStore{}
@@ -336,7 +381,7 @@ func TestModuleSwitchSettingChangeAfterApproval(t *testing.T) {
 	}
 
 	set(s, `{"disabled":["switch-test"]}`)
-	if got := ReadModuleSwitch(ctx, st, t.Logf); !slices.Equal(got, []string{"switch-test"}) {
+	if got := ReadModuleSwitch(ctx, st, t.Logf); !slices.Equal(got, withOptIn("switch-test")) {
 		t.Fatalf("approved disabled list = %v", got)
 	}
 	if !s.modules.Loaded("switch-test") {
@@ -349,12 +394,12 @@ func TestModuleSwitchSettingChangeAfterApproval(t *testing.T) {
 
 	// A module that is off is still a valid id when the next change restores it.
 	set(off, `null`)
-	if got := ReadModuleSwitch(ctx, st, t.Logf); len(got) != 0 {
+	if got := ReadModuleSwitch(ctx, st, t.Logf); !slices.Equal(got, withOptIn()) {
 		t.Fatalf("null did not restore the default: %v", got)
 	}
 	set(s, `{"disabled":["switch-test"]}`)
 	set(s, `{"disabled":[]}`)
-	if got := ReadModuleSwitch(ctx, st, t.Logf); len(got) != 0 {
+	if got := ReadModuleSwitch(ctx, st, t.Logf); !slices.Equal(got, withOptIn()) {
 		t.Fatalf("an empty list did not restore the default: %v", got)
 	}
 }
@@ -410,8 +455,11 @@ func TestClientOnlyModuleFlagsFollowTheSwitch(t *testing.T) {
 	}
 	got := newService([]modapi.Module{}).moduleFeatures()
 	for _, id := range ids {
-		if !slices.Contains(got, "module."+id) {
-			t.Errorf("a core-only manager does not announce client-only module %s: %v", id, got)
+		// Persona Core alone leaves out the few whose flag it never announced (modapi.FullEditionClientModules).
+		want := update.ThisEdition != nodeproto.EditionCore || !slices.Contains(modapi.FullEditionClientModules(), id)
+		if slices.Contains(got, "module."+id) != want {
+			t.Errorf("a manager without built-in modules announces client-only module %s: %v, want %v (%s edition): %v",
+				id, !want, want, update.ThisEdition, got)
 		}
 	}
 	off := ids[0]
@@ -454,11 +502,121 @@ func TestModuleSwitchSettingAcceptsClientOnlyIDs(t *testing.T) {
 	}
 	resultOf(t, done, 5*time.Second)
 	off := ReadModuleSwitch(ctx, st, t.Logf)
-	if !slices.Equal(off, []string{ids[0]}) {
+	if !slices.Equal(off, withOptIn(ids[0])) {
 		t.Fatalf("approved disabled list = %v", off)
 	}
 	next := New(Options{Hub: newFakeHub().withMachine(), Store: func() Store { return st }, Logf: testLogf(t), Modules: []modapi.Module{}, ModulesOff: off})
 	if got := next.moduleFeatures(); slices.Contains(got, "module."+ids[0]) {
 		t.Errorf("after the next start %s is still announced: %v", ids[0], got)
+	}
+}
+
+// A module whose manifest declares "default": "off" is off until the modules setting's enabled list names it, even
+// when it is not listed in modapi.OptInModules, and can be switched on and back off through persona_settings.
+func TestManifestDefaultOffModuleFollowsSwitch(t *testing.T) {
+	ctx := context.Background()
+	st := &memStore{}
+	const optInModID = "opt-in-slot-test"
+	const routePattern = "GET /api/v1/opt-in-slot-test"
+	optInMod := testSlotModule{info: moduleTestInfo(optInModID), register: func(h modapi.Host) error {
+		return h.AddHubRoute(routePattern, func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("opt-in route"))
+		})
+	}}
+	optInMod.info.Default = modapi.DefaultOff
+	optInMod.info.Feature = "module." + optInModID
+	optInMod.info.HubRoutes = []string{routePattern}
+	defaultOnMod := testSlotModule{info: moduleTestInfo("default-on-slot-test")}
+	mods := []modapi.Module{optInMod, defaultOnMod}
+
+	newService := func(off ...string) *Service {
+		f := newFakeHub().withMachine()
+		f.hello.Locale = "en"
+		return withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t), Modules: mods, ModulesOff: off}))
+	}
+
+	// Unset switch: default-off module is switched off; default-on module loads.
+	off := readModuleSwitchFor(ctx, st, mods, t.Logf)
+	if !slices.Contains(off, optInModID) {
+		t.Fatalf("empty switch did not switch off manifest default-off module: %v", off)
+	}
+	s := newService(off...)
+	if s.modules.Loaded(optInModID) || s.modules.Skipped(optInModID) != "switched off" {
+		t.Fatalf("default-off module state: loaded=%v skipped=%q", s.modules.Loaded(optInModID), s.modules.Skipped(optInModID))
+	}
+	if !s.modules.Loaded("default-on-slot-test") {
+		t.Fatal("default-on module did not load")
+	}
+	if slices.Contains(s.moduleFeatures(), "module."+optInModID) {
+		t.Fatalf("off opt-in module announced its flag: %v", s.moduleFeatures())
+	}
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/opt-in-slot-test", nil))
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("off opt-in module route = %d, want 404", w.Code)
+	}
+
+	// Validation: default-on module cannot enter enabled; opt-in module cannot be both disabled and enabled.
+	for raw, want := range map[string]string{
+		`{"disabled":[],"enabled":["default-on-slot-test"]}`:                "is not opt-in",
+		`{"disabled":["opt-in-slot-test"],"enabled":["opt-in-slot-test"]}`:  "both disabled and enabled",
+		`{"disabled":[],"enabled":["opt-in-slot-test","opt-in-slot-test"]}`: "enabled twice",
+	} {
+		if _, err := s.setModuleSwitch(ctx, json.RawMessage(raw)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: err = %v, want %q", raw, err, want)
+		}
+	}
+
+	approve := func(svc *Service, value string) {
+		t.Helper()
+		done := make(chan string, 1)
+		go func() {
+			r := svc.Tool(ctx, ToolCall{Name: "persona_settings", MachineID: "server", SessionID: "main",
+				Arguments: json.RawMessage(`{"action":"set","key":"modules","value":` + value + `}`)})
+			done <- r.Content[0].Text
+		}()
+		card, ok := awaitCard(svc)
+		if !ok {
+			t.Fatalf("%s: no approval card; tool returned %q", value, <-done)
+		}
+		yes := true
+		if _, err := svc.Action(ctx, Action{Op: "answer", InteractionID: card.ID,
+			Answer: json.RawMessage(mustMarshal(proto.Resolution{Allow: &yes}))}); err != nil {
+			t.Fatal(err)
+		}
+		resultOf(t, done, 5*time.Second)
+	}
+
+	// Explicitly enable the manifest default-off module; it takes effect at the next start.
+	approve(s, `{"disabled":[],"enabled":["`+optInModID+`"]}`)
+	if s.modules.Loaded(optInModID) {
+		t.Fatal("running manager hot-loaded the opt-in module")
+	}
+	off = readModuleSwitchFor(ctx, st, mods, t.Logf)
+	if slices.Contains(off, optInModID) {
+		t.Fatalf("enabled opt-in module is still in off list: %v", off)
+	}
+	on := newService(off...)
+	if !on.modules.Loaded(optInModID) {
+		t.Fatalf("enabled opt-in module did not load at next start: %q", on.modules.Skipped(optInModID))
+	}
+	if !slices.Contains(on.moduleFeatures(), "module."+optInModID) {
+		t.Fatalf("enabled opt-in module feature missing: %v", on.moduleFeatures())
+	}
+	w = httptest.NewRecorder()
+	on.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/opt-in-slot-test", nil))
+	if w.Code != http.StatusOK || w.Body.String() != "opt-in route" {
+		t.Fatalf("enabled opt-in module route = %d %q, want 200 %q", w.Code, w.Body.String(), "opt-in route")
+	}
+
+	// Restoring default turns it back off at the next start.
+	approve(on, `null`)
+	off = readModuleSwitchFor(ctx, st, mods, t.Logf)
+	if !slices.Contains(off, optInModID) {
+		t.Fatalf("after null reset, opt-in module was not off: %v", off)
+	}
+	backOff := newService(off...)
+	if backOff.modules.Loaded(optInModID) {
+		t.Fatal("opt-in module stayed loaded after null reset")
 	}
 }

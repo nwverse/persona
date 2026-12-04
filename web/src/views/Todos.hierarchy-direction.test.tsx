@@ -383,7 +383,9 @@ describe("TodosView effective direction, unified detail hierarchy, and grouping 
   it("renders zero new UI and keeps legacy behavior 100% unchanged when todos_v2 is false", async () => {
     await render({ todos, todoBoard: board, todosV2: false, grouping: "folder", selectedId: "personal_child" });
 
-    expect(host.querySelector("[data-testid=todos-grouping-trigger]")).toBeNull();
+    // the default list names its grouping on one button too (D-5), outside todos_v2's toolbar
+    expect(host.querySelector("[data-testid=todos-v2-toolbar]")).toBeNull();
+    expect(host.querySelector("[data-testid=todos-grouping-label]")?.textContent).toBe(t("todos.grouping_folder"));
     expect(host.querySelector("[data-testid=todo-direction-tag]")).toBeNull();
     expect(host.querySelector("[data-testid=todo-parent-goal]")).toBeNull();
     expect(host.querySelector("[data-testid=todo-goal-toggle]")).toBeNull();

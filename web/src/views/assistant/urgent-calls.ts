@@ -16,6 +16,8 @@ export interface UrgentCall {
   rule?: { id: string; text: string };
   state: string;
   attempt?: number;
+  /** The computer the call's conversation runs on. */
+  machine_id?: string;
   created_at: string;
   rang_at?: string;
   answered_at?: string;

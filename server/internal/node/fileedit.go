@@ -62,6 +62,11 @@ func (n *Node) entry(path, cwd string) (editEntry, error) {
 	if err != nil {
 		return editEntry{}, explainDenied(shown, n.home, err)
 	}
+	if info.IsDir() {
+		if err := n.writableTree(real); err != nil {
+			return editEntry{}, err
+		}
+	}
 	return editEntry{shown: shown, real: real, info: info}, nil
 }
 
@@ -116,7 +121,7 @@ func (n *Node) renameFile(path, cwd, name string) (map[string]any, error) {
 	if to == e.real {
 		return map[string]any{"path": shown}, nil
 	}
-	if err := n.writable(to); err != nil {
+	if err := n.writableTree(to); err != nil {
 		return nil, err
 	}
 	if st, err := os.Lstat(to); err == nil && os.SameFile(st, e.info) {
@@ -168,6 +173,9 @@ func (n *Node) moveFiles(paths []string, cwd, dir, conflict string) (map[string]
 		}
 		name := filepath.Base(e.real)
 		if filepath.Dir(e.real) != realDir {
+			if err := n.writableTree(filepath.Join(realDir, name)); err != nil {
+				return nil, err
+			}
 			if names[fold(name)] && conflict != proto.UploadConflictKeep {
 				return nil, errExists(name)
 			}
@@ -198,7 +206,7 @@ func (n *Node) moveFiles(paths []string, cwd, dir, conflict string) (map[string]
 // moveOne moves e into realDir as name, or what the conflict policy makes of a taken name; it returns the name used.
 func (n *Node) moveOne(e editEntry, realDir, name, conflict string) (string, error) {
 	to := filepath.Join(realDir, name)
-	if err := n.writable(to); err != nil {
+	if err := n.writableTree(to); err != nil {
 		return "", err
 	}
 	var replaced string // the trash id of the destination a replace moved aside
@@ -231,7 +239,11 @@ func (n *Node) moveOne(e editEntry, realDir, name, conflict string) (string, err
 	}
 	for i := 2; i < 1000; i++ {
 		candidate := fmt.Sprintf("%s %d%s", stem, i, ext)
-		if err := renameExcl(e.real, filepath.Join(realDir, candidate)); !errors.Is(err, os.ErrExist) {
+		dst := filepath.Join(realDir, candidate)
+		if n.writableTree(dst) != nil {
+			continue
+		}
+		if err := renameExcl(e.real, dst); !errors.Is(err, os.ErrExist) {
 			return candidate, err
 		}
 	}
@@ -453,7 +465,7 @@ func (n *Node) restoreOne(files, info string, t trashID) error {
 	if _, _, err := n.writableDir(filepath.Dir(t.Real), ""); err != nil {
 		return err
 	}
-	if err := n.writable(t.Real); err != nil {
+	if err := n.writableTree(t.Real); err != nil {
 		return err
 	}
 	if err := renameExcl(from, t.Real); err != nil {

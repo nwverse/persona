@@ -122,6 +122,9 @@ type Update struct {
 	// removes it. Each writer (an extension, the user) keeps its own; nobody else's is touched (docs/assistant/knowledge.md
 	// "Person profiles").
 	Profile *PersonProfile `json:"profile,omitempty"`
+	// CommunicationStyle (chats / people): concise, bounded note on how the owner communicates with this
+	// contact or conversation; empty string clears.
+	CommunicationStyle *string `json:"communication_style,omitempty"`
 }
 
 // PersonProfile is one writer's profile of a person, its four parts kept apart: what is known as fact, what the user
@@ -194,18 +197,23 @@ type Hit struct {
 
 // Entry is a row of a ranked list.
 type Entry struct {
-	Kind        string            `json:"kind"`
-	ID          string            `json:"id"`
-	Name        string            `json:"name"`
-	OneLine     string            `json:"one_line,omitempty"`
-	Importance  string            `json:"importance,omitempty"`
-	Relevance   int               `json:"relevance"`
-	Tags        []string          `json:"tags,omitempty"`
-	Updated     time.Time         `json:"updated"`
-	Extra       string            `json:"extra,omitempty"` // projects: short / long · status; chats: dm / group…
-	ProjectMode string            `json:"project_mode,omitempty"`
-	Freshness   *ProjectFreshness `json:"freshness,omitempty"`
-	Sources     []ProjectSource   `json:"sources,omitempty"`
+	Kind           string            `json:"kind"`
+	ID             string            `json:"id"`
+	Name           string            `json:"name"`
+	OneLine        string            `json:"one_line,omitempty"`
+	Importance     string            `json:"importance,omitempty"`
+	Relevance      int               `json:"relevance"`
+	Tags           []string          `json:"tags,omitempty"`
+	Updated        time.Time         `json:"updated"`
+	ModifiedAt     time.Time         `json:"modified_at,omitzero"`
+	Revision       int64             `json:"revision,omitempty"`
+	MinutesVersion int               `json:"minutes_version,omitempty"`
+	Category       string            `json:"category,omitempty"`
+	Sensitive      bool              `json:"sensitive,omitempty"`
+	Extra          string            `json:"extra,omitempty"` // projects: short / long · status; chats: dm / group…
+	ProjectMode    string            `json:"project_mode,omitempty"`
+	Freshness      *ProjectFreshness `json:"freshness,omitempty"`
+	Sources        []ProjectSource   `json:"sources,omitempty"`
 	// Source is where it came from: a chat's source (lark, mail, wechat, github…); a document's, meeting's or event's
 	// connector, so an app can show which app a meeting was imported from (#8872).
 	Source string `json:"source,omitempty"`

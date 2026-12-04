@@ -37,6 +37,17 @@ const (
 // pushesOnlyAsked: the task's runs push only what they ask for (notify_user).
 func (t Task) pushesOnlyAsked() bool { return t.Push == pushAsked }
 
+// defaultNewTaskPush returns the default push mode for a newly created task whose caller omitted push:
+// recurring tasks (daily, interval, cron) push only what a run sends with notify_user (pushAsked), while
+// one-shot follow-ups keep pushEvery ("") so reminders still push their answer. Existing stored tasks
+// without a push field are not migrated and keep pushEvery ("").
+func defaultNewTaskPush(repeat string) string {
+	if repeat != repeatOnce {
+		return pushAsked
+	}
+	return pushEvery
+}
+
 // checkPush says whether p is a push the app may save.
 func checkPush(p string) error {
 	switch p {
@@ -114,6 +125,21 @@ func (s *Service) quietConversation(ctx context.Context, session string) bool {
 	return false
 }
 
+// quietTaskOwnFinish: sess is the own conversation of a push: "asked" task whose turn ended normally
+// on a failure-reporting agent, and not the main conversation. Used by both mirror gating (quietTaskTurn)
+// and completion push gating (notifyFinishedNow) so live schedule state stays consistent even before a
+// snapshot refresh.
+func (s *Service) quietTaskOwnFinish(ctx context.Context, sess proto.Session) bool {
+	if !s.quietConversation(ctx, sess.SessionID) {
+		return false
+	}
+	main, known := s.knownMain(ctx)
+	if !known {
+		return false // which conversation is the main one is not known: mirrored/pushed as ever
+	}
+	return assistantwire.QuietTaskFinish(sess, main)
+}
+
 // quietTaskTurn: session is a quiet task's own conversation whose turn may go unpushed now
 // (assistantwire.QuietTaskFinish): the channels' mirror leaves it out, as the hub's finished push does.
 func (s *Service) quietTaskTurn(ctx context.Context, machine, session string) bool {
@@ -125,17 +151,16 @@ func (s *Service) quietTaskTurn(ctx context.Context, machine, session string) bo
 		return ok && assistantwire.SupervisedFinish(sess, true)
 	}
 	sess, ok := s.session(ctx, machine, session)
-	if ok && s.quietScheduledInput(ctx, machine, sess) {
-		return true
-	}
-	if !s.quietConversation(ctx, session) {
+	if !ok {
 		return false
 	}
-	main, known := s.knownMain(ctx)
-	if !known {
-		return false // which conversation is the main one is not known: mirrored as ever
+	if s.quietScheduledInput(ctx, machine, sess) {
+		return true
 	}
-	return ok && assistantwire.QuietTaskFinish(sess, main)
+	if _, quiet := s.quietRunTurn(ctx, machine, sess); quiet { // nothing to report (schedule_quiet.go)
+		return true
+	}
+	return s.quietTaskOwnFinish(ctx, sess)
 }
 
 // quietScheduledInput: sess's turn that just ended normally was started by an asked scheduled input and carries
@@ -159,7 +184,7 @@ func (s *Service) quietScheduledInput(ctx context.Context, machine string, sess 
 	return ok && current.Status == sess.Status && current.Rev == sess.Rev && current.UpdatedAt.Equal(sess.UpdatedAt)
 }
 
-// askedTaskPostsInto: an asked task runs in session, as the conversation it came from or its own one.
+// askedTaskPostsInto: an asked task runs in session, as the conversation it came from, its own one, or its last run's.
 func (s *Service) askedTaskPostsInto(ctx context.Context, session string) bool {
 	if session == "" {
 		return false
@@ -170,7 +195,7 @@ func (s *Service) askedTaskPostsInto(ctx context.Context, session string) bool {
 	}
 	defer sc.mu.Unlock()
 	for _, t := range sc.tasks {
-		if t.pushesOnlyAsked() && (t.SessionID == session || t.RunSessionID == session) {
+		if t.pushesOnlyAsked() && (t.SessionID == session || t.RunSessionID == session || t.LastSessionID == session) {
 			return true
 		}
 	}

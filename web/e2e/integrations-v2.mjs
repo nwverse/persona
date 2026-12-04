@@ -16,6 +16,15 @@ const health = await fetch(new URL("/api/v1/health", base), { signal: AbortSigna
 assert.equal((await health.json()).version, "mock");
 if (shots) await mkdir(shots, { recursive: true });
 const integrationsField = '[data-configuration-field="integrations_v2"]';
+// The wide Settings layout also mounts Overview cards whose optional reads this mock does not serve.
+const optionalReads = new Set([
+  "/api/v1/assistant/outbound-messages", "/api/v1/assistant/standing-authorizations",
+  "/api/v1/execution/catalog", "/api/v1/execution/channels", "/api/v1/execution/health", "/api/v1/execution/pools",
+  "/api/v1/extensions/-/market-settings", "/api/v1/extensions/-/web-shells",
+  "/api/v1/machines/server/grok-settings", "/api/v1/machines/server/herdr/sessions", "/api/v1/machines/server/omp-settings",
+  "/api/v1/modules/task-workspace/attention-prefs", "/api/v1/modules/task-workspace/workspace-profiles",
+  "/api/v1/settings/account-language", "/api/v1/weekly-review/settings", "/api/v1/weekly-reviews",
+]);
 
 async function noOverflow(page) {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth),
@@ -86,7 +95,7 @@ async function scenario(browser, width, theme) {
       localStorage.setItem("persona.language", "en");
       localStorage.setItem("persona.theme", theme);
     }, theme);
-    // Unrelated settings use the default fonts and empty board, linked work and bot sync states.
+    // Keep ancillary settings on their default or empty states.
     await context.route("**/*", route => {
       const url = new URL(route.request().url());
       if (url.origin !== base.origin) return route.abort();
@@ -95,13 +104,29 @@ async function scenario(browser, width, theme) {
         if (url.pathname === "/api/v1/bots/feishu/sync") return route.fulfill({ json: { available: false } });
         if (url.pathname === "/api/v1/workspace-board/settings") return route.fulfill({ json: { enabled: false } });
         if (url.pathname === "/api/v1/assistant/external-source-bindings/summary") return route.fulfill({ json: { bindings: [] } });
+        if (url.pathname === "/api/v1/assistant/external-source-policies") {
+          return route.fulfill({ json: { external_ref: JSON.parse(url.searchParams.get("external_ref")), policy: {} } });
+        }
+        if (url.pathname === "/api/v1/assistant/modules" || url.pathname === "/api/v1/admin/state") {
+          return route.fulfill({ json: {} });
+        }
       }
       return route.continue();
     });
     const page = await context.newPage();
     page.setDefaultTimeout(12000);
     page.on("pageerror", e => errors.push(e.message));
-    page.on("console", m => { if (m.type() === "error") errors.push(m.text() + " " + m.location().url); });
+    page.on("console", m => {
+      if (m.type() === "error" && !m.text().startsWith("Failed to load resource:")) errors.push(m.text() + " " + m.location().url);
+    });
+    page.on("response", response => {
+      const { origin, pathname } = new URL(response.url());
+      if (origin !== base.origin || response.status() < 400) return;
+      const method = response.request().method();
+      const expected = response.status() === 404 && method === "GET" &&
+        (optionalReads.has(pathname) || pathname.startsWith("/api/v1/push/web/"));
+      if (!expected) errors.push(`${response.status()} ${method} ${pathname}`);
+    });
     const profile = await context.request.get("/api/v1/assistant");
     assert.equal((await profile.json()).integrations_v2, true);
     await page.goto("/settings?tab=labs");
@@ -117,15 +142,16 @@ async function scenario(browser, width, theme) {
     await page.locator('[data-integration-id="wechat"]').click();
     const detail = page.locator('[data-integration-detail="wechat"]');
     const routing = detail.locator("[data-channel-routing]");
-    const hours = routing.locator('[data-configuration-field="thread_idle_hours"] input');
-    await hours.waitFor();
     const group = routing.getByRole("radio", { name: /^Per group and topic/ });
     const topic = routing.getByRole("radio", { name: /^Per topic only/ });
+    await group.waitFor();
     const [mode, radio] = (await group.getAttribute("aria-checked")) === "true"
       ? ["per_topic", topic] : ["per_group_and_topic", group];
-    const idle = (await hours.inputValue()) === "48" ? 72 : 48;
     const updatedMode = await save(page, "channels/wechat", () => radio.click());
     assert.equal((await updatedMode.json()).thread_mode, mode);
+    const hours = routing.locator('[data-configuration-field="thread_idle_hours"] input');
+    await hours.waitFor();
+    const idle = (await hours.inputValue()) === "48" ? 72 : 48;
     await hours.fill(String(idle));
     const updatedHours = await save(page, "channels/wechat", () => hours.press("Enter"));
     assert.equal((await updatedHours.json()).thread_idle_hours, idle);

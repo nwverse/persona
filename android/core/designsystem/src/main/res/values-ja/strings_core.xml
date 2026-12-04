@@ -399,6 +399,8 @@
     <string name="designsystem_core_channels_unsupported">このハブはまだチャネルに対応していません。先にハブを更新してください</string>
     <string name="designsystem_core_channel_not_found">このチャネルはもうこのハブにありません</string>
     <string name="designsystem_core_interaction_gone">このリクエストはすでに別の場所で処理されました</string>
+    <string name="designsystem_core_codex_answer_unconfirmed">Codex が回答の受信を確認できませんでした。会話またはターミナルを確認してください。</string>
+    <string name="designsystem_core_codex_answer_gone">エージェントが終了したか質問が閉じられたため、回答を届けられませんでした。</string>
     <string name="designsystem_core_interaction_expired">このリクエストは期限切れのため、回答は届きませんでした</string>
     <string name="designsystem_core_interaction_cancelled">コンピューター側でこのリクエストが取り消されたため、回答は届きませんでした</string>
     <string name="designsystem_core_interaction_dismissed">このリクエストはコンピューターに戻されたため、回答は届きませんでした</string>
@@ -446,6 +448,10 @@
     <string name="designsystem_core_todo_working">進行中</string>
     <string name="designsystem_core_todo_follow_up">フォローアップ待ち</string>
     <string name="designsystem_core_todo_not_started">未着手</string>
+    <string name="designsystem_core_hub_checking">確認中</string>
+    <string name="designsystem_core_hub_building">ビルド中…</string>
+    <string name="designsystem_core_hub_backing_up">バックアップ中…</string>
+    <string name="designsystem_core_hub_applying_backup">バックアップのプログラムを準備中…</string>
     <string name="designsystem_core_hub_downloading">ダウンロード中</string>
     <string name="designsystem_core_hub_waiting_idle">アシスタントとエージェントのアイドル待ち</string>
     <plurals name="designsystem_core_hub_waiting_busy">

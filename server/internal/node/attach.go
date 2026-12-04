@@ -5,11 +5,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
-	"github.com/nwverse/persona/server/internal/acceptloop"
-	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/rpc"
 	"io"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -17,6 +14,10 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/acceptloop"
+	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // A resident node (`personad node --attach`, run by launchd in the user's login session on a Mac) and a relay
@@ -110,13 +111,15 @@ func Attach(ctx context.Context, newNode func() (*Node, error), extra <-chan net
 func AttachWithTransport(ctx context.Context, newNode func() (*Node, error), extra <-chan net.Conn, runtimes *RuntimeHost, transport *ResidentTransport) error {
 	ln := transport.Listener
 	go func() { <-ctx.Done(); ln.Close() }()
-	logf := func(f string, a ...any) { fmt.Fprintf(os.Stderr, "node: "+f+"\n", a...) }
+	logger := log.New(os.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix)
+	logf := logger.Printf
 	if runtimes != nil {
 		if err := runtimes.Listen(ctx); err != nil {
 			logf("runtime socket: %v", err)
 			runtimes = nil // each connection's Node opens its own, as without a resident node
 		} else {
 			defer runtimes.setAgyBridge(false)
+			defer runtimes.setAgyDesktopBridge(false)
 		}
 	}
 	relayed := make(chan net.Conn)
@@ -132,7 +135,12 @@ func AttachWithTransport(ctx context.Context, newNode func() (*Node, error), ext
 	}()
 
 	keeper := newAssistantKeeper()
-	scans := &bgCarry{} // background-task scans go on from one connection's Node to the next (carry.go)
+	go recordRunners(ctx, keeper) // handover records of runner-hosted conversations (runner_handover.go)
+	scans := &bgCarry{}           // background-task scans go on from one connection's Node to the next (carry.go)
+	finished := &finishedCarry{}  // finished-terminal grace clocks survive hub reconnects (carry.go)
+	// The report of the Agents' lines goes on from one connection's Node to the next: its readers' positions, the
+	// calls it keeps for candidates and the lines it holds (ownerlines.go).
+	ownerLines := newOwnerLineReport(OwnerLinesPath(), logf)
 	// Launcher switches too: one that outlives its connection is seen, waited for and written by the next Node
 	// (switch_share.go).
 	switches := &switchShare{}
@@ -266,7 +274,7 @@ func AttachWithTransport(ctx context.Context, newNode func() (*Node, error), ext
 			}
 			n, err := newNode()
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "node: %v\n", err)
+				logf("%v", err)
 				return
 			}
 			if runtimes != nil {
@@ -274,6 +282,8 @@ func AttachWithTransport(ctx context.Context, newNode func() (*Node, error), ext
 				n.runtimes = runtimes.reg
 			}
 			n.adoptBgScans(scans)
+			n.adoptFinishedTerminals(finished)
+			n.ownerLines = ownerLines
 			n.share.Store(switches)
 			n.keeper = keeper // conversations go on from one connection to the next (assistant_keep.go)
 			n.spool = sp      // what standby took goes to this connection first (spool.go)
@@ -285,6 +295,7 @@ func AttachWithTransport(ctx context.Context, newNode func() (*Node, error), ext
 				n.logger.Printf("connection ended: %v", err)
 			}
 			n.handOverBgScans(scans)
+			n.handOverFinishedTerminals(finished)
 		}()
 	}
 }

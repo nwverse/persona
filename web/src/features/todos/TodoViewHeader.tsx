@@ -3,7 +3,6 @@ import { groupsByDirection } from "../../lib/direction-tree";
 import { navigate } from "../../lib/router";
 import type { Todo } from "../../lib/todos";
 import { Button, cx, IconButton, Menu, useMenu } from "../../ui/atoms";
-import { Icon } from "../../ui/icons";
 import { Segmented } from "../../views/assistant/parts";
 import { settingsHref } from "../../lib/settings-href";
 
@@ -28,10 +27,11 @@ export function TodoViewHeader({
   showView: (next: "list" | "board" | "calendar") => void;
   openNew: () => void;
 }) {
-  const { headerNeedsYouCount, listFilter, effectiveKindFilter, activeBlocker, triageAll } = model;
+  const { headerNeedsYouCount, jumpToNeedsYou, listFilter, effectiveKindFilter, activeBlocker, triageAll } = model;
   const { serverBoard, directionTree, leaderTitles } = projection;
   const hasTreeDirections = groupsByDirection(directionTree);
   const directionMenu = useMenu();
+  const labsMenu = useMenu();
 
   return (
     <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-line bg-surface px-3 sm:px-4">
@@ -43,14 +43,21 @@ export function TodoViewHeader({
           {(!boardOn || serverBoard) && (todosLoaded || todos.length > 0) && !(todos.length === 0 && todosError) && (
             todosV2 ? (
               headerNeedsYouCount > 0 ? (
-                <span
+                <button
+                  type="button"
                   data-testid="todos-header-attention"
                   data-count={headerNeedsYouCount}
-                  className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full bg-field px-2.5 text-submeta font-medium whitespace-nowrap text-attention tabular-nums shadow-hairline max-sm:hidden"
+                  title={t("todos.v2_header_needs_you_jump")}
+                  aria-label={`${t("todos.v2_header_needs_you", { count: headerNeedsYouCount })} · ${t("todos.v2_header_needs_you_jump")}`}
+                  onClick={() => {
+                    if (boardOn || calendarOn) showView("list");
+                    jumpToNeedsYou();
+                  }}
+                  className="touch-hit inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full bg-field px-2.5 text-submeta font-medium whitespace-nowrap text-status-needs-ink tabular-nums shadow-hairline transition-colors hover:bg-hover focus-visible:outline-2 focus-visible:outline-accent max-sm:hidden"
                 >
-                  <span className="size-1.5 shrink-0 rounded-full bg-attention" aria-hidden />
+                  <span className="size-1.5 shrink-0 rounded-full bg-status-needs" aria-hidden />
                   {t("todos.v2_header_needs_you", { count: headerNeedsYouCount })}
-                </span>
+                </button>
               ) : null
             ) : (
               // a phone's header has the List | Calendar switch to fit (#2029): the counts stay on wider screens
@@ -82,19 +89,27 @@ export function TodoViewHeader({
             onSelect: () => navigate({ name: "todos", direction: direction.id, manager: repositoryManager }, false, { fromTodos: true }),
           }))} />}
         {todosV2 && (
-          <a
-            href={settingsHref("labs", null, false)}
-            data-testid="todos-v2-labs-link"
-            title={t("todos.v2_labs_badge_hint")}
-            onClick={(e) => {
-              e.preventDefault();
-              navigate(settingsHref("labs", null, false));
-            }}
-            className="touch-hit hidden h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-line bg-inset px-2.5 text-submeta font-medium text-ink-2 transition-colors hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-accent xl:inline-flex"
-          >
-            <Icon name="sparkles" size={12} className="shrink-0 text-accent-ink" />
-            <span>{t("todos.v2_labs_badge")}</span>
-          </a>
+          // the experimental-flag link folds into the header's ⋯ menu instead of a permanent badge (#18023)
+          <span className="relative shrink-0" data-testid="todos-v2-overflow">
+            <IconButton icon="more" label={t("todos.more_options")} onClick={labsMenu.open} active={Boolean(labsMenu.anchor)} />
+            {labsMenu.anchor && (
+              <Menu
+                anchor={labsMenu.anchor}
+                onClose={labsMenu.close}
+                align="right"
+                width={264}
+                items={[
+                  {
+                    key: "labs",
+                    label: t("todos.v2_labs_badge"),
+                    detail: t("todos.v2_labs_badge_hint"),
+                    icon: "sparkles",
+                    onSelect: () => navigate(settingsHref("labs", null, false)),
+                  },
+                ]}
+              />
+            )}
+          </span>
         )}
         <Segmented
           label={t("todos.view_label")}

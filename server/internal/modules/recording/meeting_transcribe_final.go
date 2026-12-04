@@ -121,10 +121,10 @@ func (s *Recordings) finalLook(ctx context.Context, e *kb.Engine, id string, now
 	if s.hubTr.passes == nil {
 		s.hubTr.passes = map[string]*finalPassState{}
 	}
-	st := s.hubTr.passes[rec.ID]
+	st := s.hubTr.passes[string(rec.ID)]
 	if st == nil {
 		st = &finalPassState{}
-		s.hubTr.passes[rec.ID] = st
+		s.hubTr.passes[string(rec.ID)] = st
 	}
 	busy := st.running || now.Before(st.nextAt)
 	s.hubTr.mu.Unlock()
@@ -138,7 +138,7 @@ func (s *Recordings) finalLook(ctx context.Context, e *kb.Engine, id string, now
 	}
 	if t.FinalFrom.IsZero() {
 		if t.State == recordingwire.TranscriptionLive {
-			if _, err := writersOf(e).TranscriptionUpdate(rec.ID, func(t *recordingwire.MeetingTranscription, _ recordingwire.Recording) error {
+			if _, err := writersOf(e).TranscriptionUpdate(string(rec.ID), func(t *recordingwire.MeetingTranscription, _ recordingwire.Recording) error {
 				if t.State == recordingwire.TranscriptionLive {
 					t.State = recordingwire.TranscriptionFinishing
 				}
@@ -148,7 +148,7 @@ func (s *Recordings) finalLook(ctx context.Context, e *kb.Engine, id string, now
 				return
 			}
 		}
-		run := s.hubRunOf(rec.ID)
+		run := s.hubRunOf(string(rec.ID))
 		open := run != nil && run.socketOpen()
 		waited := complete && now.Sub(t.CompleteAt) >= s.tm().finalGapWait
 		if !stale && !waited && (open || len(t.Gaps) > 0) {
@@ -172,7 +172,7 @@ func (s *Recordings) finalLook(ctx context.Context, e *kb.Engine, id string, now
 			st.running, st.cancel = false, nil
 			s.hubTr.mu.Unlock()
 		}()
-		if err := s.finalPass(pctx, e, rec.ID, st); err != nil {
+		if err := s.finalPass(pctx, e, string(rec.ID), st); err != nil {
 			s.logf("recording %s: final pass: %v", rec.ID, err)
 		}
 	}()
@@ -527,12 +527,14 @@ func (s *Recordings) replay(ctx context.Context, e *kb.Engine, id string, held [
 
 	buf := make([]byte, replayFrame)
 	ahead := int64(s.tm().replayAhead.Seconds() * recordingwire.AudioRate)
+	var holes [][2]int64
 	for {
 		for {
 			mu.Lock()
-			behind := pos - acked
+			ack := acked
 			mu.Unlock()
-			if behind <= ahead {
+			holes = pruneHoles(holes, ack)
+			if unackedSamples(ack, pos, holes) <= ahead {
 				break
 			}
 			left := s.tm().jobDoneWait - time.Since(time.Unix(0, heard.Load()))
@@ -564,6 +566,7 @@ func (s *Recordings) replay(ctx context.Context, e *kb.Engine, id string, held [
 			if next <= pos {
 				break
 			}
+			holes = append(holes, [2]int64{pos, next})
 			pos = next
 			if err := jc.Send(jctx, extwire.TranscriptionFrame{Type: extwire.TFSeek, At: extwire.F(float64(pos) / recordingwire.AudioRate)}); err != nil {
 				return sendFailed(err)
@@ -611,4 +614,26 @@ func nextHeld(held [][2]float64, pos int64) int64 {
 		}
 	}
 	return -1
+}
+
+// unackedSamples returns how many samples of actual audio lie in [acked, sent), excluding empty holes that
+// were skipped over with seek.
+func unackedSamples(acked, sent int64, holes [][2]int64) int64 {
+	if sent <= acked {
+		return 0
+	}
+	n := sent - acked
+	for _, h := range holes {
+		lo := max(h[0], acked)
+		hi := min(h[1], sent)
+		if hi > lo {
+			n -= hi - lo
+		}
+	}
+	return n
+}
+
+// pruneHoles drops seeked-over holes that are already completely behind acked.
+func pruneHoles(holes [][2]int64, acked int64) [][2]int64 {
+	return slices.DeleteFunc(holes, func(h [2]int64) bool { return h[1] <= acked })
 }

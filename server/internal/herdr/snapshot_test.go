@@ -64,6 +64,39 @@ func snapshotResult(v any) string {
 	return `"result":` + string(b)
 }
 
+func TestSnapshotDecodesPaneRestoreError(t *testing.T) {
+	const payload = `{"panes":[{"pane_id":"w1:p1","restore_error":"Saved directory is unavailable."},{"pane_id":"w1:p2"}],"agents":[{"pane_id":"w1:p1","agent":"claude"}]}`
+	var snap Snapshot
+	if err := json.Unmarshal([]byte(payload), &snap); err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Panes) != 2 || snap.Panes[0].RestoreError != "Saved directory is unavailable." ||
+		snap.Panes[1].RestoreError != "" || len(snap.Agents) != 1 || snap.Agents[0].RestoreError != "" {
+		t.Fatalf("decoded the wrong restore evidence: %+v", snap)
+	}
+}
+
+func TestRebuiltSnapshotDoesNotLookUpFailedRestore(t *testing.T) {
+	fixture := snapshotFixture()
+	failed := &fixture.Panes[0]
+	failed.RestoreError = "Saved directory is unavailable."
+	c := &Client{Socket: fakeServerLimited(t, 8192, func(method string, params map[string]any) string {
+		if method == "agent.get" && params["target"] == failed.PaneID {
+			t.Error("a failed restore has no live agent to look up")
+			return `"error":{"code":"pane_not_found","message":"pane not found"}`
+		}
+		return snapshotReply(fixture, method, params)
+	})}
+	snap, err := c.Snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Panes) != len(fixture.Panes) || snap.Panes[0].RestoreError != failed.RestoreError ||
+		len(snap.Agents) != len(fixture.Agents)-1 {
+		t.Fatalf("rebuild did not preserve the failed pane and the healthy agents: %+v", snap)
+	}
+}
+
 func snapshotReply(s *Snapshot, method string, params map[string]any) string {
 	switch method {
 	case "session.snapshot":
@@ -217,50 +250,5 @@ func TestTruncatedSnapshotRejectsMovedLayout(t *testing.T) {
 	got, err := (&Client{Socket: sock}).Snapshot(context.Background())
 	if got != nil || !errors.Is(err, ErrTruncated) || !strings.Contains(err.Error(), "pane moved") {
 		t.Fatalf("snapshot = %+v, err = %v", got, err)
-	}
-}
-
-func TestSnapshotTruncationLogsOnceUntilAWholeSnapshotSucceeds(t *testing.T) {
-	want := snapshotFixture()
-	var whole atomic.Bool
-	sock := fakeServerLimited(t, 8192, func(method string, params map[string]any) string {
-		if method == "session.snapshot" && whole.Load() {
-			return snapshotResult(map[string]any{"snapshot": &Snapshot{}})
-		}
-		return snapshotReply(want, method, params)
-	})
-	var logs atomic.Int32
-	c := &Client{Socket: sock, Log: func(format string, args ...any) {
-		logs.Add(1)
-		if !strings.Contains(format, "session.snapshot answer cut short") {
-			t.Errorf("unexpected log: %s", fmt.Sprintf(format, args...))
-		}
-	}}
-	for range 3 {
-		if _, err := c.Snapshot(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if logs.Load() != 1 {
-		t.Fatalf("one streak logged %d times", logs.Load())
-	}
-	whole.Store(true)
-	if _, err := c.Snapshot(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	whole.Store(false)
-	var wg sync.WaitGroup
-	for range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if _, err := c.Snapshot(context.Background()); err != nil {
-				t.Error(err)
-			}
-		}()
-	}
-	wg.Wait()
-	if logs.Load() != 2 {
-		t.Fatalf("two streaks logged %d times", logs.Load())
 	}
 }

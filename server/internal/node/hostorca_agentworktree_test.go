@@ -50,7 +50,7 @@ func TestOrcaAgentWorktreeIsOrcasChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(w.dir, "persona-fix-the-login-crash")
-	if a.Branch != "persona/fix-the-login-crash" || a.Path != path || a.WorkspaceID != "repo1::"+path || resolved(t, a.Root) != resolved(t, w.repo) {
+	if a.Branch != "persona/fix-the-login-crash" || a.Path != path || string(a.WorkspaceID) != "repo1::"+path || resolved(t, a.Root) != resolved(t, w.repo) {
 		t.Fatalf("added %+v", a)
 	}
 	got := w.o.Params("worktree.create")
@@ -99,17 +99,17 @@ func TestOrcaAgentTabReplacesTheWorktreesFirstShell(t *testing.T) {
 			}
 			w.orcaListed(a.Path)
 			w.o.SetTerminals(
-				orcarttest.Terminal("term_new", "tab-new", "leaf-new", a.WorkspaceID, a.Path, "refs/heads/"+a.Branch, "zsh", ""),
+				orcarttest.Terminal("term_new", "tab-new", "leaf-new", string(a.WorkspaceID), a.Path, "refs/heads/"+a.Branch, "zsh", ""),
 				orcarttest.Terminal("term_src", "tab-src", "leaf-src", w.src, w.repo, "refs/heads/dev", "zsh", ""))
 			if err := w.n.refreshHosts(ctx); err != nil {
 				t.Fatal(err)
 			}
 			ws := ""
 			if byID {
-				ws = a.WorkspaceID
+				ws = string(a.WorkspaceID)
 			}
 			created, err := w.n.newTab(ctx, w.n.hosts.Get(host.Orca).(host.Launcher), a.Path, ws, "fix-login", "")
-			if err != nil || created.SpaceID != a.WorkspaceID {
+			if err != nil || created.SpaceID != string(a.WorkspaceID) {
 				t.Fatalf("the Agent's tab: %+v %v", created, err)
 			}
 			var closed []string
@@ -136,7 +136,7 @@ func TestOrcaAgentWorktreeFallsBackToGit(t *testing.T) {
 				w.o.Stop()
 			}
 			a, err := w.n.worktreeAdd(context.Background(), "", w.repo, "", "by git")
-			if err != nil || a.WorkspaceID != "" || a.Path != filepath.Join(w.dir, "persona-by-git") || branchOf(t, a.Path) != "persona/by-git" {
+			if err != nil || string(a.WorkspaceID) != "" || a.Path != filepath.Join(w.dir, "persona-by-git") || branchOf(t, a.Path) != "persona/by-git" {
 				t.Fatalf("git fallback: %+v %v", a, err)
 			}
 			if name == "not-held" && (w.o.Count("worktree.create") != 0 || w.o.Count("repo.add") != 0) {
@@ -252,5 +252,52 @@ func TestOrcaLeavesSSHTargetWorktreesOut(t *testing.T) {
 	spaces, err := h.(host.SpaceLister).Spaces(context.Background())
 	if err != nil || !slices.Equal(ids(spaces), []string{"repo::" + orcaCwd}) {
 		t.Fatalf("catalog spaces %v %v", ids(spaces), err)
+	}
+}
+
+// A repository Orca holds as a folder project (#13363): the new Agent's worktree is made with Git and Orca takes it in
+// as a project of its own; closing the Agent removes the checkout with git (Orca's worktree.rm refuses a project's own
+// folder) and then has Orca forget that project, keeping the branch unless asked.
+func TestOrcaFolderProjectAgentWorktreeRemovedByGit(t *testing.T) {
+	w := orcaWorktreeNode(t)
+	ctx := context.Background()
+	w.orcaProjects("folder")
+	w.o.SetStatus(map[string]any{"capabilities": []string{"terminal.prompt-delivery.v1", orcaRemoveBranchPolicy}})
+	a, err := w.n.worktreeAdd(ctx, "", w.repo, "", "fix it")
+	path := filepath.Join(w.dir, "persona-fix-it")
+	if err != nil || a.Path != path || a.Branch != "persona/fix-it" || string(a.WorkspaceID) != "added1::"+path || branchOf(t, path) != a.Branch {
+		t.Fatalf("added %+v %v", a, err)
+	}
+	if w.o.Count("worktree.create") != 0 {
+		t.Fatal("Orca was asked for a worktree it would not make")
+	}
+	st, err := w.n.worktreeStatus(ctx, "", a.Path)
+	if err != nil || !st.Worktree || !st.Ours {
+		t.Fatalf("status: %+v %v", st, err)
+	}
+	r, err := w.n.worktreeRemove(ctx, "", a.Path, false, false)
+	if err != nil || !r.Removed || r.BranchDeleted {
+		t.Fatalf("remove: %+v %v", r, err)
+	}
+	if _, err := os.Stat(a.Path); !os.IsNotExist(err) || !branchExists(ctx, w.repo, a.Branch) {
+		t.Fatalf("after: %v, branch kept %v", err, branchExists(ctx, w.repo, a.Branch))
+	}
+	if got := w.o.Params("repo.rm"); len(got) != 1 || got[0]["repo"] != "id:added1" || w.o.Count("worktree.rm") != 0 {
+		t.Fatalf("repo.rm %v, worktree.rm %d", got, w.o.Count("worktree.rm"))
+	}
+	if _, err := os.Stat(filepath.Join(w.repo, ".git")); err != nil || branchOf(t, w.repo) != "dev" {
+		t.Fatalf("the source checkout: %v", err)
+	}
+
+	// and the branch with it, when asked
+	b, err := w.n.worktreeAdd(ctx, "", w.repo, "", "drop it")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := w.n.worktreeRemove(ctx, "", b.Path, true, false); err != nil || !r.Removed || !r.BranchDeleted || branchExists(ctx, w.repo, b.Branch) {
+		t.Fatalf("with its branch: %+v %v", r, err)
+	}
+	if inv := w.o.Invalid(); len(inv) != 0 {
+		t.Fatalf("params Orca would refuse: %v", inv)
 	}
 }

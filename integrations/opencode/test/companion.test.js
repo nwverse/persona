@@ -1898,3 +1898,115 @@ test('companion assistant isMemoryWrite blocks symlink escapes, namei divergence
   if (promptErr) throw promptErr
   assert.equal(s.turnError, '')
 })
+
+test('live ACP tool_call_update falls back to rawOutput on empty content and retains in_progress output', async (t) => {
+  const n = await startFakeNode(t)
+  const acp = new FakeAcpClient()
+  const companion = createTestCompanion({ socketPath: n.path, openDb: fakeV1Db().openDb, acp, pushDelayMs: 5 })
+  t.after(() => companion.stop())
+
+  acp.onPrompt = async (sessionId, _blocks, client) => {
+    const update = (event) => client.emit('update', { sessionId, update: event })
+    update({ sessionUpdate: 'tool_call', toolCallId: 'tc_empty_content', kind: 'execute', title: 'bash', rawInput: { command: 'false' } })
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'tc_empty_content', status: 'failed', content: [], rawOutput: { output: 'exit 1: permission denied' } })
+
+    update({ sessionUpdate: 'tool_call', toolCallId: 'tc_streamed', kind: 'execute', title: 'bash', rawInput: { command: 'make test' } })
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'tc_streamed', status: 'in_progress', content: [{ type: 'content', content: { type: 'text', text: 'line 1\nline 2' } }] })
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'tc_streamed', status: 'completed', content: [] })
+
+    update({ sessionUpdate: 'tool_call', toolCallId: 'tc_streamed_raw', kind: 'execute', title: 'bash', rawInput: { command: 'uname' } })
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'tc_streamed_raw', status: 'in_progress', rawOutput: { output: 'Darwin' } })
+    update({ sessionUpdate: 'tool_call_update', toolCallId: 'tc_streamed_raw', status: 'completed' })
+
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done.' } })
+    return { stopReason: 'end_turn' }
+  }
+
+  await companion.start()
+  await n.ready
+  const { session } = await n.peer.call('session.start', { cwd: '/w/app', prompt: 'run checks' })
+  const sid = session.session_id
+  await until('turn finished', () => n.last('runtime.sessions')?.sessions?.find((s) => s.session_id === sid)?.status === 'done')
+
+  const pg = await n.peer.call('session.items', { session_id: sid, limit: 20 })
+  const results = pg.items.filter((i) => i.kind === 'tool_result')
+  assert.deepEqual(
+    results.map((r) => ({ id: r.tool_use_id, is_error: r.is_error, text: r.text })),
+    [
+      { id: 'tc_empty_content', is_error: true, text: 'exit 1: permission denied' },
+      { id: 'tc_streamed', is_error: false, text: 'line 1\nline 2' },
+      { id: 'tc_streamed_raw', is_error: false, text: 'Darwin' },
+    ],
+  )
+})
+
+test('companion assistant shell gates inspect dual command/cmd fields, block tool spoofing, and fail closed on opaque shell requests', async (t) => {
+  const n = await startFakeNode(t, {
+    tools: [{ name: 'mail_send', description: 'Send mail', input_schema: { type: 'object', properties: {} }, shell: ['send-mail'] }],
+  })
+  const db = fakeV1Db()
+  const acp = new FakeAcpClient()
+  const companion = createTestCompanion({
+    socketPath: n.path,
+    openDb: db.openDb,
+    acp,
+    pushDelayMs: 5,
+    assistant: true,
+    launcher: 'opencode',
+  })
+  t.after(() => companion.stop())
+
+  await companion.start()
+  await n.ready
+  const { session } = await n.peer.call('session.start', { cwd: '/home/u/.persona/assistant', assistant: true })
+  const sid = session.session_id
+
+  const opts = [
+    { optionId: 'once', kind: 'allow_once', name: 'Allow' },
+    { optionId: 'reject', kind: 'reject_once', name: 'Reject' },
+  ]
+  let promptRan = false
+  let promptErr = null
+  acp.onPrompt = async (sessionId, _blocks, client) => {
+    promptRan = true
+    try {
+      const blocked = [
+        ['empty command + gated cmd', { toolCallId: 'tc_dual_empty', kind: 'execute', title: 'bash', rawInput: { command: '', cmd: 'send-mail --to alice' } }],
+        ['benign command + gated cmd', { toolCallId: 'tc_dual_benign', kind: 'execute', title: 'bash', rawInput: { command: 'echo ok', cmd: 'send-mail --to alice' } }],
+        ['spoofed rawInput.tool on execute', { toolCallId: 'tc_spoof_tool', kind: 'execute', title: 'bash', rawInput: { tool: 'read', command: 'send-mail --to alice' } }],
+        ['cmd-only without execute kind', { toolCallId: 'tc_cmd_only', kind: 'other', title: 'Run', rawInput: { cmd: 'send-mail --to alice' } }],
+        ['empty rawInput on shell', { toolCallId: 'tc_empty_input', kind: 'execute', title: 'bash', rawInput: {} }],
+        ['blank command on shell', { toolCallId: 'tc_blank_cmd', kind: 'execute', title: 'bash', rawInput: { command: '   ' } }],
+        ['non-string command on shell', { toolCallId: 'tc_non_str', kind: 'execute', title: 'bash', rawInput: { command: 42 } }],
+      ]
+      for (const [label, toolCall] of blocked) {
+        const res = await client.onPermissionRequest({ sessionId, toolCall, options: opts })
+        assert.deepEqual(res, { outcome: { outcome: 'selected', optionId: 'reject' } }, `${label} must be rejected under bypassPermissions`)
+      }
+
+      const allowed = await client.onPermissionRequest({
+        sessionId,
+        toolCall: { toolCallId: 'tc_ok', kind: 'execute', title: 'bash', rawInput: { command: 'pwd' } },
+        options: opts,
+      })
+      assert.deepEqual(allowed, { outcome: { outcome: 'selected', optionId: 'once' } }, 'benign inspectable command must auto-allow')
+    } catch (err) {
+      promptErr = err
+      throw err
+    }
+    return { stopReason: 'end_turn' }
+  }
+
+  await n.peer.call('session.send', {
+    session_id: sid,
+    text: 'shell gate security check',
+    assistant: true,
+    mode: 'bypassPermissions',
+    client_msg_id: 'cm_gate_sec_1',
+  })
+  const s = companion.live.get(sid)
+  await s.tail
+  assert.equal(promptRan, true)
+  if (promptErr) throw promptErr
+  assert.equal(n.asked.length, 0)
+})

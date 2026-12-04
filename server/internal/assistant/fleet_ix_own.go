@@ -19,6 +19,9 @@ import (
 // answerQuestion resolves the pending question id of machine's session with answers, as the assistant answered it
 // (and why, "" when it did not say); false when it is no longer pending.
 func (s *Service) answerQuestion(machine, session, id string, answers map[string]string, reason string) (bool, error) {
+	if strings.HasPrefix(id, "orcaitem_") {
+		return false, fmt.Errorf("interaction %s is an Orca item only the owner can answer, in Orca", id)
+	}
 	ix, ok := s.pendingIx(id)
 	if !ok {
 		return false, nil
@@ -87,7 +90,15 @@ func (s *Service) reconcilePhoneAsks(list []proto.Interaction, canWithdraw func(
 		f.mu.Lock()
 		p := f.interactions[ix.ID]
 		prepared := p != nil && p.prepared != nil && !p.prepared.terminal
+		// A snapshot taken before the owner answered a prepared approval still lists its card: it was answered, not
+		// asked again, so no waiter puts it back on the phone, whether its pending is finishing or gone (#21671).
+		ended, wasPrepared := f.preparedEnded[ix.ID]
+		answered := p != nil && p.prepared != nil && p.prepared.terminal ||
+			p == nil && wasPrepared && time.Since(ended) < askAgainAfter
 		f.mu.Unlock()
+		if answered {
+			continue
+		}
 		if prepared {
 			// The original caller and the prepared timer own this operation's whole
 			// lifecycle, before and after clarification. A snapshot waiter must not
@@ -266,4 +277,23 @@ func (s *Service) deliverAnswers() {
 			s.logf("assistant: answer %s: %v", a.act.InteractionID, err)
 		}
 	}
+}
+
+// notePreparedEndedLocked records that prepared approval p's card left the pending map (s.fleet.mu held), and forgets
+// records older than askAgainAfter.
+func (s *Service) notePreparedEndedLocked(p *pending) {
+	if p == nil || p.prepared == nil {
+		return
+	}
+	now := time.Now()
+	f := &s.fleet
+	if f.preparedEnded == nil {
+		f.preparedEnded = map[string]time.Time{}
+	}
+	for id, at := range f.preparedEnded {
+		if now.Sub(at) >= askAgainAfter {
+			delete(f.preparedEnded, id)
+		}
+	}
+	f.preparedEnded[p.ix.ID] = now
 }

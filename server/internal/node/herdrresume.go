@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // When herdr's server restarts it restores its panes and, once a client attaches, resumes the agents in them with its
@@ -43,6 +44,7 @@ type agentLaunch struct {
 	TaskInstructions                 string
 	Agent                            string // "claude" (empty means claude), "codex", "traex", "pi"
 	Launcher, Settings, Hooks, Model string
+	ConfigDir                        string // a pinned Claude profile for a fork or takeover
 	managed                          bool   // a refresh must run through personad launch even if a later catalog omits it
 	Effort                           string // a work agent's explicit effort, empty for its default
 	// Mode is the permission mode the agent resumes in: an agy's (agyModeFlags), and a Claude's that Persona started in
@@ -69,8 +71,14 @@ type claudeLaunch = agentLaunch
 // quoting with q.
 func (n *Node) claudeCommandLine(spec claudeLaunch, args string, q func(string) string) string {
 	launcher := n.launcherCommandQ(spec.Launcher, q)
+	if spec.ConfigDir != "" {
+		launcher = n.launcherCommandIn(spec.Launcher, spec.ConfigDir, q)
+	}
 	if spec.managed {
 		launcher = q(n.bin) + " launch " + spec.Launcher
+		if spec.ConfigDir != "" {
+			launcher = commandInProfile(launcher, spec.ConfigDir, q)
+		}
 	}
 	cmd := launcher + " " + args
 	for _, dir := range spec.AdditionalDirs {
@@ -82,12 +90,16 @@ func (n *Node) claudeCommandLine(spec claudeLaunch, args string, q func(string) 
 	if spec.TaskInstructionFile != "" {
 		cmd += " --append-system-prompt-file " + q(spec.TaskInstructionFile)
 	}
-	cmd += " --mcp-config " + q(n.agentMCPConfig()) + " --allowedTools " + q(n.agentAllowedTools(spec.Plugins))
+	plugin := "" // read once: the rule and --plugin-dir name the same version (agentAllowedToolsWith)
+	if spec.Plugins {
+		plugin = n.pluginDir()
+	}
+	cmd += " --mcp-config " + q(n.agentMCPConfig()) + " --allowedTools " + q(n.agentAllowedToolsWith(plugin))
 	if spec.Model != "" {
 		cmd += " --model " + q(spec.Model)
 	}
-	if spec.Plugins {
-		cmd += " --plugin-dir " + q(n.pluginDir())
+	if plugin != "" {
+		cmd += " --plugin-dir " + q(plugin)
 	}
 	if spec.Hooks != "" {
 		cmd += " --plugin-dir " + q(spec.Hooks)
@@ -244,9 +256,12 @@ func (n *Node) agentResumeArgv(spec agentLaunch, id string) (argv []string, ok b
 		resumeID := id
 		model := spec.Model
 		if kind == agyAgent {
-			launcher = n.launcherCommandQ(launcher, dquote)
+			launcher = n.agyPaneLauncherQ(launcher, dquote)
 			resumeID = spec.AgyConversation
 			model = agyEffortModel(model, spec.Effort)
+			if proto.IsOrchestratorModelID(model) {
+				spec.Effort = ""
+			}
 		}
 		cmd = withHerdrAgent(resumeHerdrAgent(kind), workAgentResume(kind, workAgentCommand(launcher, program, model, spec.Effort, spec.Mode), resumeID))
 	} else {
@@ -372,6 +387,7 @@ func (n *Node) resumeOnSessionStart(pane, id string) {
 	}
 	n.mu.Lock()
 	spec, ok := n.launches[pane]
+	prevID := spec.ID
 	moved := ok && spec.ID != id
 	if moved {
 		spec.ID = id
@@ -385,7 +401,12 @@ func (n *Node) resumeOnSessionStart(pane, id string) {
 	if !isHerdr || h.c == nil || host.ParsePane(pane).Kind != host.Herdr {
 		return
 	}
-	go n.reportResume(context.Background(), h, pane, spec)
+	n.resumeWait.Add(1)
+	go func() {
+		defer n.resumeWait.Done()
+		n.reportResume(context.Background(), h, pane, spec)
+		n.updatePersonaTabOnSessionMove(context.Background(), h, pane, prevID, id)
+	}()
 }
 
 // backfillResume gives herdr the resume command of Persona-started agents found running in herdr that have none from
@@ -407,9 +428,11 @@ func (n *Node) backfillResume(agents []host.Agent) {
 		agy  string
 	}
 	type held struct{ pane, server string }
+	type tabMark struct{ pane, id string }
 	var work []todo
 	var recheck []held
 	var reports []string
+	var tabMarks []tabMark
 	agyByPane := map[string]string{}
 	for _, a := range agents {
 		if a.Agent == agyAgent && a.PaneID != "" && host.ParsePane(a.PaneID).Kind == host.Herdr {
@@ -417,6 +440,28 @@ func (n *Node) backfillResume(agents []host.Agent) {
 		}
 	}
 	n.mu.Lock()
+	paneTabToken := map[string]string{}
+	for _, p := range n.layouts[host.Herdr].panes {
+		if tok := p.Tokens[personaTabToken]; tok != "" {
+			paneTabToken[p.PaneID] = tok
+		}
+	}
+	wantTabMark := func(a host.Agent, id string, st sessionState) {
+		if !st.PersonaTab || st.Pane != a.PaneID {
+			return
+		}
+		tok := a.Tokens[personaTabToken]
+		if tok == "" {
+			tok = paneTabToken[a.PaneID]
+		}
+		if tok == id {
+			return
+		}
+		if m, pending := n.herdrTabMarks[a.PaneID]; pending && m.id == id {
+			return // already tracked for periodic reconciliation; avoid repeating every poll
+		}
+		tabMarks = append(tabMarks, tabMark{pane: a.PaneID, id: id})
+	}
 	for _, a := range agents {
 		if a.PaneID == "" || host.ParsePane(a.PaneID).Kind != host.Herdr {
 			continue
@@ -433,6 +478,9 @@ func (n *Node) backfillResume(agents []host.Agent) {
 			continue
 		}
 		if spec, ok := n.launches[a.PaneID]; ok && spec.ID == id {
+			if st, has := n.state.get(id); has {
+				wantTabMark(a, id, st)
+			}
 			if spec.Agent == agyAgent && spec.AgyConversation != agy {
 				spec.AgyConversation, spec.Server = agy, ""
 				n.launches[a.PaneID] = spec
@@ -448,6 +496,7 @@ func (n *Node) backfillResume(agents []host.Agent) {
 		if !ok || st.Launcher == "" {
 			continue // not started by Persona (the user's own agent: herdr resumes it as before)
 		}
+		wantTabMark(a, id, st)
 		kind := a.Agent
 		if kind == "" {
 			kind = launcherAgentType(st.Launcher)
@@ -480,12 +529,19 @@ func (n *Node) backfillResume(agents []host.Agent) {
 		}
 		n.mu.Unlock()
 	}
-	if len(work) == 0 && len(moved) == 0 && len(reports) == 0 {
+	if len(work) == 0 && len(moved) == 0 && len(reports) == 0 && len(tabMarks) == 0 {
 		return
 	}
+	n.resumeWait.Add(1)
 	go func() {
+		defer n.resumeWait.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
+		marked := map[string]bool{}
+		for _, tm := range tabMarks {
+			marked[tm.pane] = true
+			n.restorePersonaTab(ctx, h, tm.pane, tm.id)
+		}
 		for i, pane := range append(moved, reports...) {
 			n.mu.Lock()
 			spec, ok := n.launches[pane]
@@ -493,6 +549,11 @@ func (n *Node) backfillResume(agents []host.Agent) {
 			if ok {
 				if i < len(moved) {
 					n.logf("herdr resume: %s (%s) is on a new herdr server: its resume command again", pane, spec.ID)
+					if !marked[pane] {
+						if st, has := n.state.get(spec.ID); has && st.PersonaTab && st.Pane == pane {
+							n.restorePersonaTab(ctx, h, pane, spec.ID)
+						}
+					}
 				}
 				n.reportResume(ctx, h, pane, spec)
 			}
@@ -500,8 +561,12 @@ func (n *Node) backfillResume(agents []host.Agent) {
 		for _, w := range work {
 			var spec agentLaunch
 			if w.kind == "claude" || w.kind == "" {
-				settings, hooks := n.claudeStartSettings(ctx, w.st.Launcher, "claude", w.st.Cwd)
-				spec = agentLaunch{Agent: w.kind, Launcher: w.st.Launcher, Settings: settings, Hooks: hooks, Display: n.liveRepliesPlugin(hooks),
+				var profile []string
+				if w.st.ConfigDir != "" {
+					profile = []string{w.st.ConfigDir}
+				}
+				settings, hooks := n.claudeStartSettings(ctx, w.st.Launcher, "claude", w.st.Cwd, profile...)
+				spec = agentLaunch{Agent: w.kind, Launcher: w.st.Launcher, ConfigDir: w.st.ConfigDir, Settings: settings, Hooks: hooks, Display: n.liveRepliesPlugin(hooks),
 					TaskInstructionFile: w.st.TaskInstructionFile, Model: n.claudeModelArg(w.st.Launcher, w.st.Model), Effort: w.st.ModelEffort, Plugins: n.claudeLoadsPlugins(ctx), ID: w.id,
 					Mode: backfillMode(w.kind, w.st), PlanThen: backfillPlanThen(w.kind, w.st)}
 			} else {
@@ -585,7 +650,11 @@ func (n *Node) followClaudeResumeMode(id, mode string, pick bool) {
 	if !isHerdr || h.c == nil || host.ParsePane(pane).Kind != host.Herdr {
 		return
 	}
-	go n.reportResume(context.Background(), h, pane, spec)
+	n.resumeWait.Add(1)
+	go func() {
+		defer n.resumeWait.Done()
+		n.reportResume(context.Background(), h, pane, spec)
+	}()
 }
 
 // noteAgyConversationMode mirrors a Persona-started agy pane's permission mode to its verified companion row ID

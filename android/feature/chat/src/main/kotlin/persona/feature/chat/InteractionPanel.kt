@@ -103,8 +103,8 @@ internal fun InteractionPanel(
         val stoppedWork = requestBlock != null && request.isManagerWorkCard
         val localOnly = request.isLocalDiscard(requestBlock)
         if ((localOnly && onDiscardLocal != null) || stoppedWork || (request.kind == "question" && request.canCancel == true)) {
-            val canClose = busyId == null && !linkVisible && if (localOnly) onDiscardLocal != null else
-                request.id !in uncertainIds && !RequestExpiry.expired(request.expiresAt, now)
+            val canClose = !request.answerLocked && busyId == null && !linkVisible && if (localOnly) onDiscardLocal != null else
+                (request.answerDeliveryState != null || request.id !in uncertainIds) && !RequestExpiry.expired(request.expiresAt, now)
             JIconButton(PhIcons.X, stringResource(if (localOnly) R.string.chat_card_discard_local else R.string.chat_question_close), {
                 if (canClose) {
                     if (localOnly) onDiscardLocal?.invoke(request)
@@ -224,16 +224,18 @@ internal fun InteractionForm(
         while (true) { value = Instant.now(); delay(1_000) }
     }
     val expired = RequestExpiry.expired(interaction.expiresAt, now)
+    val delivery = interaction.answerDeliveryState
+    val deliveryUncertain = uncertain && delivery == null
     var password by rememberTransientSecret(interaction.id, clearWhen = expired || uncertain)
     var fieldValues by rememberTransient(interaction.id, clearWhen = expired || uncertain, empty = emptyMap<String, String>())
     // A stopped Agent cannot receive a message, but its manager can still settle explicit defer choices and dismiss
     // its own work card. Other blocked cards, including permissions, keep the original read-only behavior (#6839).
     val blocked = blockedReason != null
     val stoppedWork = blocked && interaction.isManagerWorkCard
-    val unavailable = expired || uncertain || readOnly || linkVisible
+    val unavailable = expired || deliveryUncertain || readOnly || linkVisible || interaction.answerLocked
     val context = AnswerContext(state = if (unavailable || (blocked && !stoppedWork)) "unknown" else "pending", sending = busy,
         fullPlanRead = planRead)
-    val editable = !busy && !expired && !uncertain && !readOnly && !linkVisible && (!blocked || stoppedWork)
+    val editable = !busy && !unavailable && (!blocked || stoppedWork)
     fun act(action: AnswerAction, value: AnswerDraft = draft) {
         if (RequestExpiry.expired(interaction.expiresAt, Instant.now())) return
         // A stopped card's page turn is navigation only, as on Web. AnswerBuilder may resolve Advance when every
@@ -301,7 +303,9 @@ internal fun InteractionForm(
                 canAllow = AnswerBuilder.build(interaction, AnswerAction.Allow, draft.copy(values = fieldValues), context).allowed,
                 onDeny = { act(AnswerAction.Deny) }, onAllow = { act(AnswerAction.Allow, draft.copy(values = fieldValues)) },
                 modifier = Modifier.padding(top = Tokens.Space.s)) else {
-                // "Always" is Claude's, or another agent's when its TUI says what it would allow (as on iOS).
+                // "Always" is never offered when sender_options is present or edited_text has been modified.
+                val textEdited = interaction.hasEditableText && draft.editedText != null && draft.editedText != interaction.editableText
+                val showAlways = interaction.offersAlways && !textEdited
                 DecisionButtons(
                     primary = JAction(stringResource(R.string.chat_request_allow), enabled = enabled(AnswerAction.Allow)) { act(AnswerAction.Allow) },
                     secondary = JAction(stringResource(R.string.chat_request_deny), enabled = enabled(AnswerAction.Deny)) { act(AnswerAction.Deny) },
@@ -310,11 +314,11 @@ internal fun InteractionForm(
                             add(JAction(stringResource(R.string.chat_request_owner_reply, phrase),
                                 enabled = enabled(AnswerAction.OwnerReply)) { act(AnswerAction.OwnerReply) })
                         }
-                        if (interaction.offersAlways) add(JAction(interaction.alwaysActionLabel.text(),
+                        if (showAlways) add(JAction(interaction.alwaysActionLabel.text(),
                             enabled = enabled(AnswerAction.Always)) { act(AnswerAction.Always) })
                     },
                 )
-                interaction.alwaysScopeDetail?.takeIf { interaction.offersAlways }?.let {
+                interaction.alwaysScopeDetail?.takeIf { showAlways }?.let {
                     Text(stringResource(R.string.chat_request_always_allows, it.text()), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
                 }
             }
@@ -414,12 +418,14 @@ internal fun InteractionForm(
         // Always present (empty and sizeless when idle) so a screen reader announces "Sending" / "Delivery not confirmed" after an answer;
         // the countdown stays outside, or it would be read out every minute.
         Column(Modifier.testTag("request-status").semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }) {
-            if (uncertain) PendingBadge(PendingStatus.Unconfirmed)
-            if (!readOnly && (uncertain || busy)) Text(stringResource(if (uncertain) R.string.chat_request_uncertain else R.string.chat_request_busy),
-                style = PersonaTheme.type.callout, color = PersonaTheme.palette.ink2)
-            if (refusal != null) Text(refusal, style = PersonaTheme.type.callout, color = PersonaTheme.palette.cautionText)
+            if (deliveryUncertain) PendingBadge(PendingStatus.Unconfirmed)
+            if (!readOnly && !interaction.answerLocked && (deliveryUncertain || busy)) {
+                Text(stringResource(if (deliveryUncertain) R.string.chat_request_uncertain else R.string.chat_request_busy),
+                    style = PersonaTheme.type.callout, color = PersonaTheme.palette.ink2)
+            }
+            if (delivery == null && refusal != null) Text(refusal, style = PersonaTheme.type.callout, color = PersonaTheme.palette.cautionText)
         }
-        if (readOnly || (full && !uncertain && !busy)) Text(
+        if (readOnly || (full && delivery == null && !uncertain && !busy)) Text(
             if (readOnly) stringResource(R.string.chat_request_read_only)
             else RequestExpiry.label(interaction.expiresAt, now)?.text() ?: stringResource(R.string.chat_request_waiting),
             style = PersonaTheme.type.callout, color = PersonaTheme.palette.ink2)
@@ -439,6 +445,8 @@ internal fun InteractionForm(
                     ChatLinkText(it, style = PersonaTheme.type.callout.copy(color = PersonaTheme.palette.ink2))
                 }
                 PermissionRequestSummary(interaction)
+                PermissionSenderPicker(interaction, draft, update, editable)
+                if (!interaction.hasFieldsForm) PermissionEditableTextSection(interaction, draft, update, editable)
                 interaction.toolInput?.let { input ->
                     var showInput by remember(interaction) { mutableStateOf(false) }
                     JTextButton(stringResource(if (showInput) R.string.chat_permission_hide_input else R.string.chat_permission_show_input), { showInput = !showInput })
@@ -542,6 +550,7 @@ internal fun InteractionForm(
                 Column(Modifier.heightIn(max = maxHeight * 0.6f).verticalScroll(rememberScrollState())) { actions() }
             }
         }
+        AnswerDeliveryLine(interaction, Modifier.padding(top = Tokens.Space.xs))
     }
     if (terminalHelp) TerminalHelpDialog { terminalHelp = false }
 }

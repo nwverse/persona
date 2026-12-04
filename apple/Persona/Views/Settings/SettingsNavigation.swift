@@ -183,7 +183,7 @@ enum SettingsCatalog {
                        "notifications", "about", "hubs"]
     /// Settings › Advanced: every other row Settings home had, in the order it had them.
     static let advanced = ["knowledgeSelection", "meetings", "agents", "labs",
-                           "messages", "appearance", "language", "live-screen", "translation", "storage", "health", "alarms", "phoneData",
+                           "messages", "appearance", "language", "live-screen", "weekly-review", "translation", "storage", "health", "alarms", "phoneData",
                            "hub", "managers", "persona", "devices"]
     static let coreLimit = 10
 

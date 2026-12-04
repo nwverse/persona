@@ -39,7 +39,9 @@ func modelsNode(t *testing.T, h *Hub, cfg MachineConfig, fn func(method string, 
 	})
 	go func() { _ = hubPeer.Serve(ctx, hubIn) }()
 	go func() { _ = nodePeer.Serve(ctx, nodeIn) }()
+	m.mu.Lock()
 	m.peer, m.online = hubPeer, true
+	m.mu.Unlock()
 }
 
 func modelsRequest(h *Hub, method, path, body string) *httptest.ResponseRecorder {
@@ -146,6 +148,16 @@ func TestProviderModelsAsksAMachineWithTheLauncher(t *testing.T) {
 	})
 	if err := h.store.PutSetting(context.Background(), "launchers.zshrc", map[string][]proto.Launcher{"a": {{Name: "work"}}, "b": {{Name: "work"}},
 		"c": {{Name: "elsewhere"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.store.PutSetting(context.Background(), "execution.discovered_opt_in", map[string]any{
+		"version":     1,
+		"initialized": true,
+		"enabled": []map[string]any{
+			{"machine": "*", "launcher": "work", "enabled": true},
+			{"machine": "*", "launcher": "elsewhere", "enabled": true},
+		},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	connectAssistant(t, h) // the model configuration's route is its (the machines' launchers the hub's: launchers.zshrc)

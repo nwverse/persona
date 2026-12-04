@@ -130,6 +130,33 @@ class RequestRetryTests(unittest.TestCase):
         self.assertEqual(raised.exception.urlopen.call_count, 1)
         self.sleep.assert_not_called()
 
+    def test_retry_refreshes_authorization_token_on_each_attempt(self):
+        seen_auth = []
+        responses = iter([http_error(503), answer(b'{"data": [1]}')])
+
+        def fake_urlopen(req, timeout=120):
+            seen_auth.append(req.get_header("Authorization"))
+            item = next(responses)
+            if isinstance(item, BaseException):
+                raise item
+            return item
+
+        with patch.object(asc, "token", side_effect=["tok-1", "tok-2"]) as token_mock, \
+                patch.object(asc.urllib.request, "urlopen", side_effect=fake_urlopen):
+            result = asc.request("GET", "/v1/builds")
+        self.assertEqual(result, {"data": [1]})
+        self.assertEqual(token_mock.call_count, 2)
+        self.assertEqual(seen_auth, ["Bearer tok-1", "Bearer tok-2"])
+
+    def test_4xx_with_non_utf8_body_raises_api_error(self):
+        err = urllib.error.HTTPError(
+            asc.API + "/v1/builds", 403, "forbidden", {}, io.BytesIO(b"\xff\xfe blocked"),
+        )
+        with self.assertRaises(asc.APIError) as raised:
+            self.call([err])
+        self.assertEqual(raised.exception.status, 403)
+        self.assertIn("blocked", raised.exception.body)
+
 
 if __name__ == "__main__":
     unittest.main()

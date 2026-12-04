@@ -3,6 +3,8 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"encoding/json"
+	"errors"
 	"maps"
 	"slices"
 	"strings"
@@ -11,15 +13,16 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // ---- which launchers can run the assistant's conversations ----
 //
 // The main chat, a scheduled task's conversation and the side conversations run headless on their machine: claude -p
-// or codex app-server started through the launcher's shell command (node/assistant_start.go), or a runtime that
+// or a Codex/TRAE app-server started through the launcher's shell command (node/assistant_start.go), or a runtime that
 // declared caps.assistant. The picker (?purpose=assistant) lists assistantLaunchers (modelProviderCompatible), and the
 // check before each message (sendModel) holds a launcher to the same list through mainChatFit. On top of that, the
-// pickers leave out a launcher whose latest health check failed (launcher_health_check.go, withHealth): health keeps a
+// pickers separate launchers whose latest health check failed into unavailable (launcher_health_check.go, withHealth): health keeps a
 // message from being refused as launcher_missing on a wrong read, but a failing launcher is not refused here, and a
 // model configuration that names one is left alone.
 
@@ -37,11 +40,48 @@ const (
 	mainChatGone
 )
 
+var errInboxLauncherIncompatible = i18n.Err("rpc-errors.inbox_launcher_unsupported")
+
+type inboxIncompatibleErr struct {
+	rpc *rpc.Error
+}
+
+func (e inboxIncompatibleErr) Error() string   { return e.rpc.Message }
+func (e inboxIncompatibleErr) Unwrap() []error { return []error{e.rpc, errInboxLauncherIncompatible} }
+
+type inboxIncompatibleData struct {
+	Delivered string `json:"delivered"`
+	Retryable bool   `json:"retryable"`
+	Reason    string `json:"reason"`
+	Launcher  string `json:"launcher,omitempty"`
+}
+
+func (s *Service) inboxLauncherRefusal(ctx context.Context, launcher string) error {
+	data, _ := json.Marshal(inboxIncompatibleData{
+		Delivered: "none",
+		Retryable: false,
+		Reason:    "inbox_launcher_unsupported",
+		Launcher:  launcher,
+	})
+	return inboxIncompatibleErr{
+		rpc: &rpc.Error{
+			Code:    proto.CodeLauncherIncompatible,
+			Message: i18n.T(s.lang(ctx), "rpc-errors.inbox_launcher_unsupported"),
+			Data:    data,
+		},
+	}
+}
+
+func knownNonInboxLauncherName(name string) bool {
+	return slices.Contains([]string{"agy", "omp", "pi", "cursor", claudeDesktopLauncher, "codex-app"}, name)
+}
+
 type mainChatFitResult struct {
 	fit           mainChatFit
 	refusal       error
 	configRefusal error
 	transient     bool
+	verified      bool
 	launchers     []ConfiguredLauncher
 	discoveryErr  error
 }
@@ -55,15 +95,23 @@ func (s *Service) mainChatFit(ctx context.Context, machine, name string) (mainCh
 // from this read, and a discovery error. Recovery reuses that catalog at its deadline instead of starting an unbudgeted
 // final read. A stored provider outside the machine's scope is not a transient miss and must not hold a message.
 func (s *Service) mainChatFitState(ctx context.Context, machine, name string, refresh bool) mainChatFitResult {
+	inboxFit := ctx.Value(inboxAssistantFitKey{}) == true
 	if proto.IsExternalLauncher(name) {
+		if inboxFit {
+			return mainChatFitResult{
+				fit:           mainChatRefused,
+				refusal:       s.inboxLauncherRefusal(ctx, name),
+				configRefusal: errInboxAgentLauncher,
+			}
+		}
 		_, err := s.externalTarget(ctx, machine, name)
 		if err != nil {
 			return mainChatFitResult{fit: mainChatRefused, refusal: err}
 		}
-		return mainChatFitResult{fit: mainChatFits}
+		return mainChatFitResult{fit: mainChatFits, verified: true}
 	}
 	if name == "" || name == "claude" {
-		return mainChatFitResult{fit: mainChatFits}
+		return mainChatFitResult{fit: mainChatFits, verified: true}
 	}
 	ctx = withUnhidden(withSettingsMemo(ctx), name)
 	if m, managed := s.managedNamed(ctx, name); managed { // the same on every machine in its scope, except managed agy (needs the agy runtime there)
@@ -71,9 +119,20 @@ func (s *Service) mainChatFitState(ctx context.Context, machine, name string, re
 			return mainChatFitResult{fit: mainChatGone}
 		}
 		if m.Kind == "api" || m.Agent != "agy" {
-			allowed, err := s.assistantProviders(ctx, machine, nil)
+			purposeID := "assistant"
+			if inboxFit {
+				purposeID = purposeAgent
+			}
+			allowed, err := s.purposeProviders(ctx, machine, purposeID, nil)
 			if err != nil || allowed[name] {
-				return mainChatFitResult{fit: mainChatFits}
+				return mainChatFitResult{fit: mainChatFits, verified: err == nil}
+			}
+			if inboxFit {
+				return mainChatFitResult{
+					fit:           mainChatRefused,
+					refusal:       s.inboxLauncherRefusal(ctx, cmp.Or(m.DisplayName, name)),
+					configRefusal: errInboxAgentLauncher,
+				}
 			}
 			return mainChatFitResult{
 				fit:           mainChatRefused,
@@ -94,25 +153,19 @@ func (s *Service) mainChatFitState(ctx context.Context, machine, name string, re
 		}
 		return mainChatFitResult{fit: mainChatFits, discoveryErr: err} // an ordinary unreadable list is not proof of a miss
 	}
-	if cctx.Value(inboxAssistantFitKey{}) == true {
-		for _, launcher := range picker {
-			if launcher.Name == name && cmp.Or(launcher.AgentType, launcher.Agent) == "traex" {
-				return mainChatFitResult{fit: mainChatFits}
-			}
-		}
+	var (
+		fits   []ConfiguredLauncher
+		fitErr error
+	)
+	if inboxFit {
+		fits, fitErr = s.inboxLaunchersOf(cctx, machine, picker)
+	} else {
+		fits, fitErr = s.assistantLaunchersOf(cctx, machine, picker)
 	}
-	fits, fitErr := s.assistantLaunchersOf(cctx, machine, picker)
-	if !slices.ContainsFunc(picker, func(l ConfiguredLauncher) bool {
+	hasOwnCatalog := slices.ContainsFunc(picker, func(l ConfiguredLauncher) bool {
 		source := compat.Source(l.Source)
 		return l.Source != "" && source != "persona" && source != "builtin"
-	}) {
-		if refresh {
-			// Managed/built-in entries can be valid substitutes, but their presence alone is not evidence that the
-			// requested shell launcher recovered. Older nodes and hidden shell catalogs must not release the send early.
-			return mainChatFitResult{fit: mainChatGone, transient: true, launchers: fits, discoveryErr: fitErr}
-		}
-		return mainChatFitResult{fit: mainChatFits} // the machine's own ordinary list did not come
-	}
+	})
 	named := func(l ConfiguredLauncher) bool { return l.Name == name }
 	if fitErr != nil {
 		if refresh {
@@ -120,11 +173,48 @@ func (s *Service) mainChatFitState(ctx context.Context, machine, name string, re
 		}
 		return mainChatFitResult{fit: mainChatFits}
 	}
+	if !hasOwnCatalog {
+		if inboxFit {
+			if slices.ContainsFunc(fits, named) {
+				return mainChatFitResult{fit: mainChatFits, verified: true, launchers: fits}
+			}
+			if idx := slices.IndexFunc(picker, named); idx >= 0 {
+				return mainChatFitResult{
+					fit:           mainChatRefused,
+					refusal:       s.inboxLauncherRefusal(ctx, launcherLabel(picker[idx])),
+					configRefusal: errInboxAgentLauncher,
+					launchers:     fits,
+				}
+			}
+			if knownNonInboxLauncherName(name) {
+				return mainChatFitResult{
+					fit:           mainChatRefused,
+					refusal:       s.inboxLauncherRefusal(ctx, name),
+					configRefusal: errInboxAgentLauncher,
+					launchers:     fits,
+				}
+			}
+		}
+		if refresh {
+			// Managed/built-in entries can be valid substitutes, but their presence alone is not evidence that the
+			// requested shell launcher recovered. Older nodes and hidden shell catalogs must not release the send early.
+			return mainChatFitResult{fit: mainChatGone, transient: true, launchers: fits, discoveryErr: fitErr}
+		}
+		return mainChatFitResult{fit: mainChatFits} // the machine's own ordinary list did not come
+	}
 	switch {
 	case slices.ContainsFunc(fits, named):
-		return mainChatFitResult{fit: mainChatFits, launchers: fits}
+		return mainChatFitResult{fit: mainChatFits, verified: true, launchers: fits}
 	case slices.ContainsFunc(picker, named):
 		label := launcherLabel(picker[slices.IndexFunc(picker, named)])
+		if inboxFit {
+			return mainChatFitResult{
+				fit:           mainChatRefused,
+				refusal:       s.inboxLauncherRefusal(ctx, label),
+				configRefusal: errInboxAgentLauncher,
+				launchers:     fits,
+			}
+		}
 		instead, _ := assistantFor(fits, name)
 		return mainChatFitResult{
 			fit:           mainChatRefused,
@@ -136,21 +226,25 @@ func (s *Service) mainChatFitState(ctx context.Context, machine, name string, re
 	return mainChatFitResult{fit: mainChatGone, transient: true, launchers: fits}
 }
 
+// A missing launcher's rediscovery waits its machine's recovery WaitSeconds (defaultLauncherRecoverySeconds without
+// one, never more than maxLauncherRecoverySeconds), each launcherRecoverySecond long, and looks again every
+// launcherRecoveryPoll. TestMain shortens the second and the poll, so a test that only passes a missing launcher does
+// not wait out whole seconds.
 const (
-	defaultLauncherRecoveryWait = 30 * time.Second
-	maxLauncherRecoveryWait     = 2 * time.Minute
+	defaultLauncherRecoverySeconds = 30
+	maxLauncherRecoverySeconds     = 120
 )
 
-var launcherRecoveryPoll = time.Second
+var launcherRecoveryPoll, launcherRecoverySecond = time.Second, time.Second
 
 func (s *Service) launcherRecovery(ctx context.Context, machine, name string) (time.Duration, []string) {
 	cfg := s.hello(ctx).Models.LauncherRecovery[machine]
-	wait := defaultLauncherRecoveryWait
+	wait := defaultLauncherRecoverySeconds * launcherRecoverySecond
 	if cfg.WaitSeconds > 0 {
-		wait = time.Duration(cfg.WaitSeconds) * time.Second
+		wait = time.Duration(cfg.WaitSeconds) * launcherRecoverySecond
 	}
-	if wait > maxLauncherRecoveryWait {
-		wait = maxLauncherRecoveryWait
+	if most := maxLauncherRecoverySeconds * launcherRecoverySecond; wait > most {
+		wait = most
 	}
 	return wait, cfg.Fallbacks[name]
 }
@@ -158,7 +252,8 @@ func (s *Service) launcherRecovery(ctx context.Context, machine, name string) (t
 // waitMainChatLauncher retries fresh discovery inside one total budget, starting immediately. Request cancellation
 // wins. The last successful fresh result, including its catalog, is retained at exhaustion so fallback selection needs
 // no read after the deadline and a launcher found by the last successful read is used rather than replaced. If no
-// catalog arrived, the latest discovery error is returned.
+// catalog arrived, the latest discovery error is returned; an earlier discovery error is preserved if the final retry
+// was cut off only by the recovery budget expiring.
 func (s *Service) waitMainChatLauncher(ctx context.Context, machine, name string, wait time.Duration) mainChatFitResult {
 	wctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
@@ -179,8 +274,10 @@ func (s *Service) waitMainChatLauncher(ctx context.Context, machine, name string
 		}
 		if r.discoveryErr == nil {
 			last, haveCatalog = r, true
-		} else if !haveCatalog {
-			last = r // report the discovery failure only when no fresh catalog ever arrived
+		} else if !haveCatalog && (last.discoveryErr == nil || wctx.Err() == nil || !errors.Is(r.discoveryErr, wctx.Err())) {
+			// Report the discovery failure only when no fresh catalog ever arrived, and do not let the budget's own
+			// DeadlineExceeded overwrite a real discovery error from an earlier retry.
+			last = r
 		}
 		select {
 		case <-wctx.Done():
@@ -202,9 +299,23 @@ func (s *Service) waitMainChatLauncher(ctx context.Context, machine, name string
 // the picker and mainChatFit run the provider, so its own compatibility is the answer. A hidden one is still offered,
 // as mainChatFit has it: hiding takes it out of the pickers only.
 func (s *Service) mainChatOffers(ctx context.Context, p ModelPurpose) bool {
-	if p.Kind != "launcher" || p.CategoryID != "assistant" || p.ID == purposeMeetingRoom || p.MachineID == "" {
+	if !headlessPurpose(p) || p.ID == purposeMeetingRoom || p.ID == purposeAgent || p.MachineID == "" {
 		return false
 	}
+	return s.purposeMachineOffersFor(ctx, p, "assistant")
+}
+
+func (s *Service) purposeMachineOffers(ctx context.Context, p ModelPurpose) bool {
+	if !headlessPurpose(p) || p.ID == purposeMeetingRoom || p.MachineID == "" {
+		return false
+	}
+	if p.ID == purposeAgent {
+		return s.purposeMachineOffersFor(ctx, p, purposeAgent)
+	}
+	return s.purposeMachineOffersFor(ctx, p, "assistant")
+}
+
+func (s *Service) purposeMachineOffersFor(ctx context.Context, p ModelPurpose, purposeID string) bool {
 	name, ok := strings.CutPrefix(p.Effective.Provider, "launcher.")
 	if !ok || name == "" || proto.IsExternalLauncher(name) {
 		return false
@@ -221,7 +332,7 @@ func (s *Service) mainChatOffers(ctx context.Context, p ModelPurpose) bool {
 	if !slices.ContainsFunc(picker, func(l ConfiguredLauncher) bool { return l.Name == name }) {
 		return false
 	}
-	allowed, err := s.assistantProviders(ctx, p.MachineID, picker)
+	allowed, err := s.purposeProviders(ctx, p.MachineID, purposeID, picker)
 	return err == nil && allowed[name]
 }
 
@@ -252,10 +363,22 @@ func (s *Service) finishMainChatModel(ctx context.Context, machine, purpose stri
 		return "", err
 	}
 	if r.fit == mainChatFits {
+		model, _ := params["model"].(string)
+		if _, blocked := s.modelQuotaUnavailable(ctx, machine, name, model); blocked {
+			return "", i18n.Err("assistant-start.model_quota_unavailable", i18n.Args{"model": model})
+		}
 		return "", nil
 	}
 	if r.discoveryErr != nil {
 		return "", r.discoveryErr
+	}
+	d, _ := s.device(ctx, machine)
+	where := firstNonEmpty(d.Name, machine)
+	if len(fallbacks) == 0 {
+		if r.refusal != nil {
+			return "", r.refusal
+		}
+		return "", i18n.Err("assistant-start.launcher_no_substitute", i18n.Args{"launcher": name, "machine": where})
 	}
 	launchers := r.launchers
 	if !recovered && launchers == nil {
@@ -263,14 +386,22 @@ func (s *Service) finishMainChatModel(ctx context.Context, machine, purpose stri
 		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		var err error
-		launchers, err = s.assistantLaunchers(withLauncherRefresh(cctx), machine)
+		if ctx.Value(inboxAssistantFitKey{}) == true {
+			var picker []ConfiguredLauncher
+			if picker, err = s.pickerLaunchers(withLauncherRefresh(cctx), machine); err == nil {
+				launchers, err = s.inboxLaunchersOf(cctx, machine, picker)
+			}
+		} else {
+			launchers, err = s.assistantLaunchers(withLauncherRefresh(cctx), machine)
+		}
 		if err != nil {
+			if r.refusal != nil {
+				return "", r.refusal
+			}
 			return "", err
 		}
 	}
 	kind := s.mainChatLauncherKind(ctx, machine, name)
-	d, _ := s.device(ctx, machine)
-	where := firstNonEmpty(d.Name, machine)
 	to := s.mainChatInstead(ctx, d, name, kind, launchers, fallbacks)
 	model, _ := params["model"].(string)
 	// An unreadable catalog normally keeps the requested model. A canceled request must never authorize a fallback.
@@ -431,14 +562,15 @@ const (
 
 // unavailableLauncher is one launcher or provider the main chat can't run on a machine, and why in the user's words.
 type unavailableLauncher struct {
-	Name        string `json:"name"`
-	DisplayName string `json:"display_name,omitempty"` // a Persona-managed provider's own name, or a runtime's for its provider ("" shows Name)
-	Kind        string `json:"kind"`                   // launcher | api
-	Agent       string `json:"agent,omitempty"`
-	API         string `json:"api,omitempty"` // a direct API provider's protocol: messages | responses | chat
-	Code        string `json:"code"`
-	Reason      string `json:"reason"`
-	Instead     string `json:"instead,omitempty"` // the launcher set up to run the assistant for this one here (assistantFor), by name
+	Name        string     `json:"name"`
+	DisplayName string     `json:"display_name,omitempty"` // a Persona-managed provider's own name, or a runtime's for its provider ("" shows Name)
+	Kind        string     `json:"kind"`                   // launcher | api
+	Agent       string     `json:"agent,omitempty"`
+	API         string     `json:"api,omitempty"` // a direct API provider's protocol: messages | responses | chat
+	Code        string     `json:"code"`
+	Reason      string     `json:"reason"`
+	ResetsAt    *time.Time `json:"resets_at,omitempty"` // known subscription reset; unavailable entries remain unselectable
+	Instead     string     `json:"instead,omitempty"`   // the launcher set up to run the assistant for this one here (assistantFor), by name
 }
 
 // mainChatUnavailable lists what the main chat's model panel shows as unavailable on machine, with why in lang: the

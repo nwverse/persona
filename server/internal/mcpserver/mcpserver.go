@@ -87,7 +87,8 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) err
 	}
 	for sc.Scan() {
 		var req request
-		if err := json.Unmarshal(sc.Bytes(), &req); err != nil || req.Method == "" {
+		if err := json.Unmarshal(sc.Bytes(), &req); err != nil || req.JSONRPC != "2.0" || req.Method == "" ||
+			(len(req.ID) > 0 && !validRequestID(req.ID)) {
 			if id, rerr := rejectLine(sc.Bytes()); rerr != nil {
 				mu.Lock()
 				if err := enc.Encode(response{JSONRPC: "2.0", ID: id, Error: rerr}); err != nil && werr == nil {
@@ -102,15 +103,16 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) err
 				var p struct {
 					RequestID json.RawMessage `json:"requestId"`
 				}
-				_ = json.Unmarshal(req.Params, &p)
-				key := idKey(p.RequestID)
-				mu.Lock()
-				calls := inflight[key]
-				delete(inflight, key)
-				for _, c := range calls {
-					c.cancel()
+				if json.Unmarshal(req.Params, &p) == nil && validRequestID(p.RequestID) {
+					key := idKey(p.RequestID)
+					mu.Lock()
+					calls := inflight[key]
+					delete(inflight, key)
+					for _, c := range calls {
+						c.cancel()
+					}
+					mu.Unlock()
 				}
-				mu.Unlock()
 			}
 			continue
 		}
@@ -201,13 +203,32 @@ func rejectLine(line []byte) (json.RawMessage, *rpcError) {
 		return nil, nil
 	}
 	// Echo the id only when it is one JSON-RPC allows (a string or a number); otherwise it cannot be trusted.
-	var v any
-	_ = json.Unmarshal(id, &v)
-	switch v.(type) {
-	case string, float64:
+	if validRequestID(id) {
 		return id, invalid
 	}
 	return null, invalid
+}
+
+func validRequestID(id json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(id)
+	if len(trimmed) == 0 {
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	var v any
+	if dec.Decode(&v) != nil {
+		return false
+	}
+	if dec.Decode(&struct{}{}) != io.EOF {
+		return false
+	}
+	switch v.(type) {
+	case string, json.Number:
+		return true
+	default:
+		return false
+	}
 }
 
 // CallTimeout ends a tool call whose answer never came. The deadlines that answer are the hub's and the manager's:
@@ -302,11 +323,16 @@ func keepAlive(ctx context.Context, token json.RawMessage, send func(notificatio
 	}
 }
 
-// idKey names a JSON-RPC id the same however it was spaced (a number or a string).
+// idKey names a JSON-RPC id the same however it was spaced (a number or a string) without losing 64-bit integer precision.
 func idKey(id json.RawMessage) string {
+	dec := json.NewDecoder(bytes.NewReader(bytes.TrimSpace(id)))
+	dec.UseNumber()
 	var v any
-	if json.Unmarshal(id, &v) != nil {
+	if dec.Decode(&v) != nil {
 		return string(id)
+	}
+	if n, ok := v.(json.Number); ok {
+		return string(n)
 	}
 	b, _ := json.Marshal(v)
 	return string(b)
@@ -347,6 +373,14 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 		var p struct {
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
+			Meta      struct {
+				ConversationID  string `json:"conversationId"`
+				ConversationID2 string `json:"conversation_id"`
+				CascadeID       string `json:"cascadeId"`
+				CascadeID2      string `json:"cascade_id"`
+				SessionID       string `json:"sessionId"`
+				SessionID2      string `json:"session_id"`
+			} `json:"_meta"`
 		}
 		if err := json.Unmarshal(req.Params, &p); err != nil {
 			return nil, &rpcError{Code: -32602, Message: err.Error()}
@@ -378,6 +412,15 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 		// (report_to_supervisor and the todo tools need to know whose call it is: node callerTools).
 		call := map[string]any{"kind": "mcp.call", "away_ok": true, "name": p.Name, "args": p.Arguments,
 			"session_id": sessionID(), "assistant": isAssistant(), "guest": isGuest(), "pane": nodeclient.HookPane(os.Getenv)}
+		if thread := os.Getenv("CODEX_THREAD_ID"); thread != "" {
+			call["codex_thread_id"] = thread
+		}
+		for _, cid := range []string{p.Meta.ConversationID, p.Meta.ConversationID2, p.Meta.CascadeID, p.Meta.CascadeID2, p.Meta.SessionID, p.Meta.SessionID2} {
+			if cid = strings.TrimSpace(cid); cid != "" {
+				call["mcp_conversation_id"] = cid
+				break
+			}
+		}
 		if token := os.Getenv("PERSONA_A2A_TOKEN"); token != "" {
 			call["a2a_token"] = token
 		}
@@ -481,6 +524,9 @@ func listTools(ctx context.Context) (toolSnapshot, error) {
 func listToolsOnce(ctx context.Context, previous toolSnapshot) (toolSnapshot, error) {
 	req := map[string]any{"kind": "mcp.tools", "away_ok": true, "assistant": isAssistant(), "session_id": sessionID(), "guest": isGuest(),
 		"pane": nodeclient.HookPane(os.Getenv), "input": map[string]string{"revision": previous.Revision, "session": previous.Session}}
+	if thread := os.Getenv("CODEX_THREAD_ID"); thread != "" {
+		req["codex_thread_id"] = thread
+	}
 	if token := os.Getenv("PERSONA_A2A_TOKEN"); token != "" {
 		req["a2a_token"] = token
 	}

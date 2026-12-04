@@ -32,6 +32,8 @@ export interface OutboxEntry {
   id: string;
   /** It went in another way (the prompt that started a conversation), not with `id`: only its words find it. */
   wordsOnly?: boolean;
+  /** The main Inbox handoff's server-added context refers to this item. */
+  inboxItemId?: string;
   text: string;
   images: OutboxImage[];
   at: number;
@@ -64,6 +66,12 @@ export interface OutboxEntry {
   lostImages?: boolean;
   launcher?: string;
   model?: string;
+  /** Links a replacement send after an in-place edit rewind to its historical branch group (#18238). */
+  editGroupId?: string;
+  /** Reuses original images from the edited item when replacing text in place (#18238). */
+  reuseImagesFromItemId?: string;
+  /** Phase-2 send after a committed rewind: Retry only retries POST /messages, never re-runs rewind (#18238). */
+  afterRewind?: boolean;
 }
 
 /** How long a sent message waits for the transcript before its bubble goes (the transcript may word it differently). */
@@ -283,7 +291,7 @@ function failedWith(err: unknown): FailureDetails & Pick<OutboxEntry, "state" | 
 
 /** A message this conversation's own composer sent that did not go (ChatView): from now on a failed bubble here, with
  *  why, "Retry" and "Delete", where it was sent; the box stays empty (#1122). */
-export function keepFailed(mid: string, sid: string, sent: Pick<OutboxEntry, "id" | "text" | "images" | "at" | "launcher" | "model">, err: unknown) {
+export function keepFailed(mid: string, sid: string, sent: Pick<OutboxEntry, "id" | "text" | "images" | "at" | "launcher" | "model" | "editGroupId" | "reuseImagesFromItemId" | "afterRewind">, err: unknown) {
   const key = outboxKey(mid, sid);
   write(key, [...list(key).filter((e) => e.id !== sent.id), { ...sent, ...failedWith(err) }]);
 }
@@ -340,6 +348,7 @@ export function keepOutgoing(key: string, e: Outgoing) {
       id: e.id, text: e.text, at: e.at, launcher: e.launcher, model: e.model, newId: e.newId, inDoubt: e.inDoubt,
       error: e.error, code: e.code, dialog: e.dialog, dialogMachine: e.dialogMachine, dialogSession: e.dialogSession,
       relay: e.relay, state: e.state, acceptedAt: e.acceptedAt, wordsOnly: e.wordsOnly, clearable: e.clearable, images: e.images.length,
+      editGroupId: e.editGroupId, reuseImagesFromItemId: e.reuseImagesFromItemId, afterRewind: e.afterRewind, inboxItemId: e.inboxItemId,
     }));
     if (hasImages) keptImages.set(storageKey, cloneImages(e.images));
     else keptImages.delete(storageKey);
@@ -486,7 +495,16 @@ async function deliver(mid: string, sid: string, e: OutboxEntry, clearDraft?: st
       ...flight.request,
       method: "POST",
       opId: e.id,
-      json: { text: e.text, images: e.images.length ? e.images : undefined, client_msg_id: e.id, launcher: e.launcher || undefined, model: e.model || undefined, clear_draft: clearDraft },
+      json: {
+        text: e.text,
+        images: e.images.length ? e.images : undefined,
+        client_msg_id: e.id,
+        launcher: e.launcher || undefined,
+        model: e.model || undefined,
+        clear_draft: clearDraft,
+        edit_group_id: e.editGroupId || undefined,
+        reuse_images_from_item_id: e.reuseImagesFromItemId || undefined,
+      },
     }));
     if (!flight.current()) return true;
     assertDelivered(r); // a bare operation receipt is no delivery (#10194)
@@ -705,10 +723,22 @@ export function startOutboxRechecks(): () => void {
   };
 }
 
-/** A message that already went in another way (the prompt that started a conversation): its bubble until the transcript has it. */
-export function noteSent(mid: string, sid: string, out: { text: string; images?: OutboxImage[] }) {
+/** Shows an accepted Inbox turn until its manager confirms delivery. */
+export function notePendingHandoff(mid: string, sid: string, id: string, text: string, inboxItemId: string) {
   const key = outboxKey(mid, sid);
-  write(key, [...list(key), { id: uuid(), wordsOnly: true, text: out.text, images: out.images ?? [], at: Date.now(), state: "sent" }]);
+  write(key, [...list(key), { id, text, images: [], inboxItemId, at: Date.now(), state: "sending" }]);
+  return (sent: boolean) => {
+    if (sent) update(key, id, { state: "sent", acceptedAt: Date.now() });
+    else write(key, list(key).filter((entry) => entry.id !== id));
+  };
+}
+
+/** A message that already went in another way (the prompt that started a conversation): its bubble until the transcript has it. */
+export function noteSent(mid: string, sid: string, out: { text: string; images?: OutboxImage[]; inboxItemId?: string }) {
+  const key = outboxKey(mid, sid);
+  write(key, [...list(key), {
+    id: uuid(), wordsOnly: true, text: out.text, images: out.images ?? [], inboxItemId: out.inboxItemId, at: Date.now(), state: "sent",
+  }]);
 }
 
 export function retryOutbox(mid: string, sid: string, id: string, clearDraft?: string): Promise<boolean> {

@@ -16,7 +16,7 @@ is read or touched. Then, for every module id in --modules:
   answers like a removed page), and none of its chunks is requested. The exception is data the user already has
   (#13430), which stays listed and readable: a WEB entry with an `off` block is such data, and off it asserts the
   opposite of "gone" (below);
-- back on: the row is deleted and the hub restarted: everything returns;
+- back on: the row switches nothing off (opt-in modules enabled) and the hub restarted: everything returns;
 - what the user already has stays (#13430: a module that is off must not hide or change it), for a module with a
   `kept` row in SERVER. Recording: two recordings a hub with the module wrote (one with its transcript and minutes,
   one whose minutes were still to be written; scripts/ci/core-only-smoke.py seed_recordings) are in the knowledge base
@@ -90,10 +90,14 @@ SERVER = {
                    ["POST", "/api/v1/assistant/health/water/reminder", {}]],
     },
     "glasses": {},
-    # Its server half (the history import, the sent marks) shows nothing over HTTP on a hub with no connector: its tools
-    # reach the MCP through a node, and the selection page's chat list answers 404 for a source without history either
-    # way. Its absence is TestKnowledgeUIFollowsItsModule's; here, its flag and the manager's line.
-    "knowledge-ui": {},
+    # The knowledge pages Android gates: client-only since #16266 (a full build announces it, Persona Core alone does not,
+    # modapi.FullEditionClientModules). Switching it off switches the history import off too (modapi.ImpliedOff), so
+    # its row checks that module.knowledge-history follows it.
+    "knowledge-ui": {"features": ["module.knowledge-history"]},
+    # The history import (its id was knowledge-ui until #16266) shows nothing over HTTP on a hub with no connector: its
+    # tools reach the MCP through a node, and the selection page's chat list answers 404 for a source without history
+    # either way. Its absence is TestKnowledgeUIFollowsItsModule's; here, its flag and the manager's line.
+    "knowledge-history": {},
     "recording": {
         "features": ["meeting_speakers"],
         "routes": ["/api/v1/recordings",
@@ -116,6 +120,8 @@ SERVER = {
     "mail": {"routes": ["/api/v1/mail/accounts"]},
     # its sessions run on the computers (internal/modules/all/node): nothing on the manager but its flag
     "screen-share": {},
+    # opt-in (modapi.OptInModules): the on phase writes the enabled list first; off, the pool routes answer 404
+    "execution-pools": {"routes": ["/api/v1/execution/pools"]},
     # Briefing, Office and iPhone control have no HTTP surface of their own on a hub with no computer: the briefing's
     # setting (`assistant.briefing_waits`) is hidden from persona_settings while the module is off and omitted while it is
     # on until it is set, and its other parts are a scheduled job and the brief feed item; Office and iPhone control are
@@ -125,6 +131,10 @@ SERVER = {
     "briefing": {},
     "office": {},
     "phone-extra": {},
+    "engines-extra": {},
+    # The weekly review's list and settings answer on the test hub (an empty list, the defaults); POST would start a
+    # review, which the gate leaves alone.
+    "weekly-review": {"routes": ["/api/v1/weekly-reviews", "/api/v1/weekly-review/settings"]},
 }
 
 # What the web app shows of a module (web/e2e/module-gate.mjs). An entry:
@@ -155,8 +165,9 @@ WEB = {
             # Off, /health is not a removed page: #15704 (2026-11-26) makes it the default panel's read-only Health
             # archive (#13430), so existing conversations, reports and memory stay readable and none of the module's
             # write entries is on it. The same page a core-only build shows.
+            # The sidebar folds Health under More (SidebarPageList.tsx, collapsed by default), so the gate opens it.
             {"name": "sidebar entry", "hubs": ["test", "mock"], "page": "/", "ready": {"selector": "a[href='/inbox']"},
-             "selector": "a[href='/health']", "sidebar": True, "opens": {"url": r"/health"},
+             "selector": "a[href='/health']", "sidebar": True, "fold": "more", "opens": {"url": r"/health"},
              "off_stays": {"path": "/health",
                            "shows": [{"name": "the read-only line", "selector": "[data-testid='health-readonly-note']"},
                                      {"name": "reports", "selector": "[data-testid='health-readonly-reports']"},
@@ -197,7 +208,9 @@ WEB = {
                       "shows": [{"name": "its stored text", "selector": "[data-mail-stored-text]:has-text('Lucy')"},
                                 {"name": "the line saying mail is off", "selector": "[data-mail-off-notice]"}]},
                  ],
-                 "hides": [{"name": "reply", "selector": "button:has-text('Reply')"},
+                 # exact labels: has-text is a substring match, and the core's "Summarize & suggest reply" (hand to
+                 # Main chat) is not one of the module's controls
+                 "hides": [{"name": "reply", "selector": "button:text-is('Reply'), button:text-is('Reply all')"},
                            {"name": "AI draft reply", "selector": "button:has-text('AI draft reply')"},
                            {"name": "attachment", "selector": "a[download]"},
                            {"name": "error where the mail should be", "text": r"HTTP 404|not set up"}],
@@ -220,10 +233,11 @@ WEB = {
     },
     "lark": {
         "entries": [
-            # the Settings › Connectors › Lark shortcut row pointing to Settings › Messages (Messages itself is a
-            # first-class surface independent of module.lark)
-            {"name": "Settings › Connectors › Lark row", "hubs": ["mock"], "page": "/settings?tab=connectors",
-             "ready": {"selector": "main"}, "text": r"^Messages tab settings$"},
+            # the shortcut row pointing to Settings › Messages (Messages itself is a first-class surface independent of
+            # module.lark). Integrations v2 (#18129) draws the module's `connectors.lark` row on Lark's own detail page.
+            {"name": "Settings › Integrations › Lark row", "hubs": ["mock"],
+             "page": "/settings?tab=integrations&integration=builtin%3Alark",
+             "ready": {"selector": "[data-integration-id='lark']"}, "text": r"^Messages tab settings$"},
         ],
         "chunks": [r"/assets/(lark-code|LarkHomeSwitch)-[\w-]+\.js", r"/src/modules/lark/"],
         "chunk_when_on": ["mock"],  # the row is the module's code, loaded when the section draws
@@ -264,8 +278,11 @@ WEB = {
         "chunks": [r"/assets/RecordingDetail-[\w-]+\.js", r"/src/modules/recording/"],
         "chunk_when_on": ["test"],
     },
-    # briefing, phone-extra, volc and knowledge-ui have no WEB row on purpose: the web app gates nothing on their flags.
-    # briefing and knowledge-ui change what the hub returns (a scheduled job, the knowledge history import); phone-extra
+    # briefing, phone-extra, engines-extra, volc, knowledge-ui and knowledge-history have no WEB row on purpose: the web app
+    # gates nothing on their flags.
+    # execution-pools has none either: the web app shows pools on the execution_pools capability the manager announces
+    # only while the module is loaded, not on its module flag.
+    # briefing and knowledge-history change what the hub returns (a scheduled job, the knowledge history import); phone-extra
     # runs on the computers; volc is a hub-side speech extension. The gate prints a NOTE for each (a missing WEB row is
     # not a failure). A browser assertion would have nothing of the module to look at (#16243).
     #
@@ -278,12 +295,18 @@ WEB = {
         "chunk_when_on": [],  # nothing of it loads without an Office file, so it is not required while on
     },
 }
-# Console lines that are not the app's errors. The test hub has no computer, so the assistant's memory (kept on the
-# assistant's computer) answers 409; the mock hub answers 404 for what it does not script. Chrome cancels loads in
-# flight with ERR_NETWORK_CHANGED when the machine's interfaces change (another Docker container starting or stopping);
-# the page checks around it still have to pass.
+# Console lines that are not the app's errors. The test hub has no computer, so computer-bound assistant resources
+# answer 409: the assistant's memory (kept on the assistant's computer) and GET /api/v1/skills (the Skills inventory
+# asks the assistant's machine; serveSkills answers 409 hub-skills.no_assistant_machine, pinned by skills_test.go).
+# The web renders both refusals as an in-page state (the memory panel and SkillsGroup's failed row with Retry), so the
+# browser's "Failed to load resource" line is the only noise. The desktop Settings long page (SettingsOverview,
+# #21206) mounts the Assistant profile's Skills section while the gate visits Settings, so the skills 409 is logged
+# on the voice flow's /settings?tab=extensions even though the voice module itself is fine. The mock hub answers 404
+# for what it does not script. Chrome cancels loads in flight with ERR_NETWORK_CHANGED when the machine's interfaces
+# change (another Docker container starting or stopping); the page checks around it still have to pass.
 NETWORK_CHANGED = r"net::ERR_NETWORK_CHANGED"
-IGNORE_CONSOLE = {"test": [r"status of 409 .*/api/v1/assistant/memory", NETWORK_CHANGED],
+IGNORE_CONSOLE = {"test": [r"status of 409 .*/api/v1/assistant/memory",
+                           r"status of 409 .*/api/v1/skills", NETWORK_CHANGED],
                   "mock": [r"status of 404", r"status of 501", NETWORK_CHANGED]}
 
 PROGRAMS = smoke.PROGRAMS
@@ -565,6 +588,12 @@ def mock_phase(rep, phase, ids, flags, dist, shots, work, schemes, procs):
                     p.wait(5)
 
 
+def set_modules(container, disabled):
+    """Write the modules settings row that switches off exactly disabled ([]: every module on, opt-in ones included)."""
+    psql(container, "INSERT INTO settings (key, value) VALUES ('modules', '%s'::jsonb) ON CONFLICT (key) DO UPDATE "
+                    "SET value = EXCLUDED.value, updated_at = now()" % json.dumps(smoke.modules_row(disabled)))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--modules", help="comma-separated module ids, e.g. voice,health,recording (not needed with --core-only)")
@@ -664,12 +693,13 @@ def main():
                         changed = smoke.files_changed(kept["files"], files)
                         rep.add("off", "recording", f"every file under recordings/ is unchanged after the off phase ({len(files)} files)",
                                 not changed, str(changed))
-                if disabled:
-                    psql(container, "INSERT INTO settings (key, value) VALUES ('modules', '%s'::jsonb) ON CONFLICT (key) DO UPDATE "
-                                    "SET value = EXCLUDED.value, updated_at = now()" % json.dumps({"disabled": disabled}))
-                else:
-                    psql(container, "DELETE FROM settings WHERE key = 'modules'")
+                set_modules(container, disabled)
             loaded = hub.start()
+            if phase == "on" and any(i in smoke.opt_in_ids() for i in ids):
+                # an opt-in module is off on a new hub: the enabled list turns it on (modapi.OptInModules)
+                hub.stop()
+                set_modules(container, [])
+                loaded = hub.start()
             row = psql(container, "SELECT value::text FROM settings WHERE key = 'modules'")
             print(f"{phase}: settings row modules = {row or '(none)'}; manager: modules: loaded {loaded}", flush=True)
             on = {id: not disabled for id in ids}

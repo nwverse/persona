@@ -209,6 +209,19 @@ func (m *Manifest) TextLookups() []TextLookupItem {
 	return out
 }
 
+// CodeIntelligences are the manifest's contributions to code_intelligence that hold to the point's rules.
+func (m *Manifest) CodeIntelligences() []CodeIntelligenceItem {
+	var items []CodeIntelligenceItem
+	_ = json.Unmarshal(m.Contributes["code_intelligence"], &items)
+	out := items[:0]
+	for _, it := range items {
+		if checkCodeIntelligence(it) == nil {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
 // Topics are the events the plugin is told about, each once.
 func (m *Manifest) Topics() []string {
 	var out []string
@@ -251,6 +264,13 @@ func (m *Manifest) Providers() []ProviderItem {
 	return out
 }
 
+// ModelChannels are the manifest's contributions to model_channels.
+func (m *Manifest) ModelChannels() []ModelChannelItem {
+	var out []ModelChannelItem
+	_ = json.Unmarshal(m.Contributes["model_channels"], &out)
+	return out
+}
+
 // Channels are the plugin's contributions to channel.
 func (m *Manifest) Channels() []channel.Item {
 	raw := m.Contributes["channel"]
@@ -276,7 +296,7 @@ func (m *Manifest) Contributions() map[string][]string {
 // Kind is the first extension point the plugin contributes to, by a fixed order: what GET /api/v1/plugins has always
 // said as "kind" (voice for a voice plugin).
 func (m *Manifest) Kind() string {
-	for _, name := range []string{"voice", "connectors", "channel", "api", "quota", "usage", "providers", "agent_sources", "assistant", "ui", "events"} {
+	for _, name := range []string{"voice", "connectors", "channel", "api", "quota", "usage", "model_channels", "providers", "agent_sources", "assistant", "ui", "events"} {
 		if len(m.Items(name)) > 0 {
 			return name
 		}

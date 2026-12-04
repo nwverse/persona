@@ -21,7 +21,7 @@ import { SESSIONS_SIDE_FOLD_FEATURE, setSideFold } from "./side-fold";
 import { applySessionDelta, SESSIONS_DELTA_FEATURE, sessionRefreshed, sessionSnapshot } from "./sessions-delta";
 import { dueMarks, heldRows, liveMarks, newMark, nextDue, seenCopy, settleMarks, unansweredMarks, unseen, type SeenMark, type SeenMarks } from "./seen-outbox";
 import { probeEdge } from "./edge-auth";
-import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_VERSION, errorText, getToken, credentialOwner, invalidateInFlightGets, sessionPath } from "./api";
+import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_VERSION, errorText, getToken, isTemporaryViewSession, notifyUnauthorized, credentialOwner, invalidateInFlightGets, sessionPath } from "./api";
 import { clientInstance, helloDeviceId } from "./device-id";
 import { currentLanguage, t } from "../i18n";
 import type { AgentMutes } from "./agent-groups";
@@ -48,6 +48,7 @@ import { unlistedConversations } from "./conversation-origins";
 import { directionTreeAwaitsHello } from "./direction-tree";
 import { configureMessageFeedback, resetMessageFeedback } from "./message-send";
 import { afterEvent, afterHello, graceUntil, isResumed, NO_CURSOR, RESTART_FAST_MS, retryDelay, shownConn, wsQuery, type Drop, type EventCursor } from "./reconnect";
+import { currentCountsHub, parseCountsView, readCountsViews, reduceCountsViews, writeCountsViews, type CountsViewEvent, type KeptCountsViews } from "./counts-view";
 
 export type Conn = "connecting" | "online" | "offline";
 
@@ -76,6 +77,10 @@ export interface State {
   features: string[];
   /** Whether the hub's push grading switch is enabled (`hello.push_grading` / `push_grading` event). */
   pushGrading: boolean;
+  /** Whether the active credential is a temporary read-only session (`hello.read_only` or `jv_` link). */
+  readOnlySession: boolean;
+  /** RFC3339 expiry timestamp announced by the hub for a read-only session (`hello.expires_at`). */
+  readOnlyExpiresAt: string;
   /** This hub's name and its interconnected group (docs/archive/operations/plan-hub-mesh.md 2.6); empty on older hubs. */
   hubName: string;
   mesh: MeshHub[];
@@ -84,6 +89,8 @@ export interface State {
   /** Compact list rows never overwrite a chat's complete details in sessions. */
   sessionSummaries: Session[];
   sessionCounts: ListCounts | null;
+  /** The last accepted counts view of each hub and manager (lib/counts-view.ts). */
+  countsViews: KeptCountsViews;
   /** List rows of open tasks' agents the Agents window does not hold, by runtimeIdentity (#3274): the list's deltas
    *  for them and an exact lookup for one no list has, so a task's state never reads a missing agent as stopped. */
   taskRows: Record<string, Session>;
@@ -171,12 +178,15 @@ let state: State = {
   version: "",
   features: [],
   pushGrading: false,
+  readOnlySession: isTemporaryViewSession(),
+  readOnlyExpiresAt: "",
   hubName: "",
   mesh: [],
   machines: [],
   sessions: {},
   sessionSummaries: [],
   sessionCounts: null,
+  countsViews: readCountsViews(),
   taskRows: {},
   seen: {},
   interactions: [],
@@ -329,7 +339,7 @@ onRuntimeChanges((upsert, remove) => {
 });
 
 /** What a summary row (`waiting` present) says by leaving a field out: none (docs/protocol/protocol.md "Summary rows"). */
-const SUMMARY_FLAGS = ["view", "locallySeen", "quiet", "awaits_reply", "starting", "awaiting_first_message", "start_error", "start_error_code",
+const SUMMARY_FLAGS = ["unseen_result", "view", "locallySeen", "quiet", "awaits_reply", "starting", "awaiting_first_message", "start_error", "start_error_code",
   "turn_error", "turn_error_kind", "turn_error_code", "turn_error_resets_at", "turn_error_resumes"] as const;
 
 /** `row` as a changed list row says it is now: a complete row is the row; a summary row goes over the fields it
@@ -751,14 +761,19 @@ export interface ItemsEvent {
   session_id: string;
   items: Item[];
   history?: string;
+  clear_floor_seq?: number;
   to_seq?: number;
   from_seq?: number;
+  /** Highest committed seq when unexported projected live steps follow it (`committed_to_seq < to_seq`). */
+  committed_to_seq?: number;
   backlog?: boolean;
   more_after?: boolean;
   /** Only on a replay counted back from the end (a subscribe without since_seq): whether older items exist. */
   has_more?: boolean;
-  /** Present when the payload came from a degraded durable fallback rather than a complete live read. */
+  /** Missing coverage, incomplete payloads, or an uncertain offline end. Fresh backlogs can be partial. */
   partial?: boolean;
+  /** Durable history served after a live read failed or while the machine is offline. Items may lag. */
+  fallback?: boolean;
 }
 
 type SessionListener = {
@@ -953,6 +968,14 @@ export function connect() {
     setCompatibilityFeatures([]);
     socketChanged(false);
     if (stopped) return;
+    // 4001 is wsCloseReadOnlyExpired: a temporary read-only view link or read-only session ended.
+    // Exit immediately instead of spinning reconnect loops against an expired credential.
+    if (ev.code === 4001) {
+      stopped = true;
+      cancelLinkProbe();
+      notifyUnauthorized();
+      return;
+    }
     // an attempt that never got a hello carries no status: ask the hub once whether a sign-in layer in front of it has
     // expired (lib/edge-auth.ts); a socket that was live just dropped, and its reconnect attempt is the one to ask about
     const restart = restartNotice || ev.code === 1001;
@@ -1129,6 +1152,25 @@ export function onHello(f: () => void): () => void {
 // The assistant's live updates about the page itself rather than one conversation: only the shown manager's count.
 const PAGE_EVENTS = new Set(["assistant_schedule", "assistant_saved_prompts", "assistant_starred"]);
 
+function applyCountsView(event: CountsViewEvent) {
+  const countsViews = reduceCountsViews(state.countsViews, event);
+  if (countsViews === state.countsViews) return;
+  writeCountsViews(countsViews);
+  set({ countsViews });
+}
+
+/** The roster removes views of managers it no longer lists and of online managers that lost the capability. */
+export function syncCountsRoster(roster: { managers: readonly { id: string; online: boolean; installing?: string; counts_view?: boolean }[] } | null) {
+  if (!roster) return;
+  const hub = currentCountsHub();
+  const capable = state.features.includes("counts_view");
+  for (const id of Object.keys(state.countsViews[hub] ?? {})) {
+    const manager = roster.managers.find((m) => m.id === id && !m.installing);
+    if (!manager) applyCountsView({ event: "leftRoster", hub, manager: id });
+    else if (capable && manager.online && manager.counts_view !== true) applyCountsView({ event: "unavailable", hub, manager: id });
+  }
+}
+
 function onMessage(msg: Record<string, unknown>) {
   cursor = msg.type === "hello" ? afterHello(cursor, msg) : afterEvent(cursor, msg);
   switch (msg.type) {
@@ -1146,9 +1188,12 @@ function onMessage(msg: Record<string, unknown>) {
         version: String(msg.server_version ?? ""),
         features: Array.isArray(msg.features) ? (msg.features as string[]) : [],
         pushGrading: msg.push_grading === true,
+        readOnlySession: msg.read_only === true || isTemporaryViewSession(),
+        readOnlyExpiresAt: typeof msg.expires_at === "string" ? msg.expires_at : "",
         hubName: typeof msg.hub_name === "string" ? msg.hub_name : "",
         mesh: Array.isArray(mesh) ? mesh : [],
       });
+      if (!state.features.includes("counts_view")) applyCountsView({ event: "unsupported", hub: currentCountsHub() });
       // After the state has this hello's features: a hook reads them. The desktop's registration (lib/attention-signals.ts)
       // took an empty list for a hub without desktop_unregister and closed this socket, so a desktop app with system
       // notifications off never got a live update after loading. Also: a hub that came back may serve a new web build
@@ -1183,14 +1228,14 @@ function onMessage(msg: Record<string, unknown>) {
       // subscriptions are per connection: chats resubscribe from what they have either way
       sessionListeners.forEach((ls) => ls.forEach((l) => l.reconnected?.()));
       // a seen sent over the socket that went may be lost with it
-      resendSeen();
+      if (!state.readOnlySession) resendSeen();
       // resumed: the hub replays every broadcast missed since the cursor, nothing needs refetching
       if (!isResumed(msg)) {
         invalidateInFlightGets();
         void followDirections(); // the direction tree again: a `directions` may have been missed while away
         void refresh();
         void refreshAgentSessions();
-        void refreshAgentPrefs();
+        if (!state.readOnlySession) void refreshAgentPrefs();
       }
       // Overview and attention signals need counts even when the paged sidebar is closed. Read at once when a
       // reconnect may have missed changes, without waiting for another hint (docs/lessons/web.md, #6362).
@@ -1227,6 +1272,16 @@ function onMessage(msg: Record<string, unknown>) {
       machinesRev++;
       set({ machines: stableMachines(state.machines, (msg.machines as Machine[] | null) ?? []) });
       break;
+    case "counts": {
+      if (typeof msg.manager !== "string" || !msg.manager) break;
+      const hub = currentCountsHub();
+      if (msg.view === null) applyCountsView({ event: "arrivedEmpty", hub, manager: msg.manager });
+      else {
+        const view = parseCountsView(msg.view);
+        if (view) applyCountsView({ event: "arrived", hub, manager: msg.manager, view });
+      }
+      break;
+    }
     case "sessions_list":
       // A hint is not a checkpoint. Even resumed connections must check the HTTP epoch.
       runtimeSessions.invalidate(msg);
@@ -2473,11 +2528,13 @@ export function reset() {
   clearTimeout(handoffTimer);
   handoffTimer = undefined;
   Object.values(state.launches).forEach((launch) => releaseAttachments(launch.attachments));
+  writeCountsViews({});
   set({
     machines: [],
     sessions: {},
   sessionSummaries: [],
   sessionCounts: null,
+    countsViews: {},
     taskRows: {},
     seen: {},
     interactions: [],
@@ -2495,6 +2552,8 @@ export function reset() {
     loaded: false,
     features: [],
     pushGrading: false,
+    readOnlySession: isTemporaryViewSession(),
+    readOnlyExpiresAt: "",
     conn: "connecting",
     link: { ...NO_LINK, networkUp: networkUp() },
   });

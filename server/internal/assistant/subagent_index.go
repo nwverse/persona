@@ -48,7 +48,13 @@ func (s *Service) ensureLegacySubagentsLoaded(ctx context.Context) {
 			Origin:        proto.SubagentOriginDispatch,
 		}})
 	}
+	noteAgentSource := func(machine, session, source string) {
+		if machine != "" && session != "" && (source == "assistant_start" || source == sourceSpawned || source == sourceReview || source == "dispatched") {
+			legacy = append(legacy, legacySubagent{machine, session, subagentLink{Origin: source}})
+		}
+	}
 	addSpawned := func(machine, session, source, via string) {
+		noteAgentSource(machine, session, source)
 		if source != sourceSpawned || via == "" || machine == "" || session == "" {
 			return
 		}
@@ -104,12 +110,13 @@ func (s *Service) ensureLegacySubagentsLoaded(ctx context.Context) {
 	for _, item := range legacy {
 		key := [2]string{item.machine, item.session}
 		if f.subagents != nil {
-			if _, exists := f.subagents[key]; exists {
+			if cur, exists := f.subagents[key]; exists && (cur.ParentSession != "" || item.link.ParentSession == "") {
 				continue
 			}
 		}
 		s.putSubagentLinkLocked(item.machine, item.session, item.link)
 	}
+
 	if todosOK {
 		f.subagentsLegacyLoaded = true
 	}
@@ -221,7 +228,8 @@ func (s *Service) putSubagentLinkLocked(machine, session string, link subagentLi
 }
 
 // recordA2ASubagent records a newly created or resolved A2A/dispatch launch in the in-memory
-// subagent index so decoration immediately tags the target session without waiting for a reload.
+// subagent index so decoration immediately tags the target session without waiting for a reload, and its custody
+// record beside it (custody_ledger.go). A launch not started yet has no target session and records nothing.
 func (s *Service) recordA2ASubagent(t *a2aTask) {
 	if t == nil || t.Launch == nil || t.SourceSession == "" || t.TargetMachine == "" || t.TargetSession == "" {
 		return
@@ -238,6 +246,8 @@ func (s *Service) recordA2ASubagent(t *a2aTask) {
 		Origin:        origin,
 	})
 	s.fleet.subagentsMu.Unlock()
+	s.noteCustody(s.runCtx(), db.CustodyRow{ChildMachine: t.TargetMachine, ChildSession: t.TargetSession,
+		ParentMachine: t.SourceMachine, ParentSession: t.SourceSession, Origin: origin, A2ATaskID: t.ID})
 }
 
 // forgetA2ASubagent removes a reserved launch entry if the launch failed before starting.
@@ -255,7 +265,8 @@ func (s *Service) forgetA2ASubagent(taskID string) {
 	s.fleet.subagentsMu.Unlock()
 }
 
-// recordSubagentLink records a non-A2A subagent link (e.g. legacy storeless dispatch or task_spawn).
+// recordSubagentLink records a non-A2A subagent link (e.g. legacy storeless dispatch or task_spawn), and its custody
+// record beside it (custody_ledger.go).
 func (s *Service) recordSubagentLink(machine, session, parentMachine, parentSession, origin string) {
 	if machine == "" || session == "" || parentSession == "" {
 		return
@@ -267,6 +278,12 @@ func (s *Service) recordSubagentLink(machine, session, parentMachine, parentSess
 		Origin:        origin,
 	})
 	s.fleet.subagentsMu.Unlock()
+	kind := "" // told by noteCustody
+	if origin == proto.SubagentOriginSpawned {
+		kind = db.CustodyParentAgent // task_spawn: an agent started a part of its own task
+	}
+	s.noteCustody(s.runCtx(), db.CustodyRow{ChildMachine: machine, ChildSession: session, ParentKind: kind,
+		ParentMachine: parentMachine, ParentSession: parentSession, Origin: origin})
 }
 
 func (s *Service) lookupSubagentLink(ctx context.Context, machine, session string) (subagentLink, bool) {
@@ -326,6 +343,11 @@ func (s *Service) decorateSubagents(ctx context.Context, machine string, list []
 	f.subagentsMu.RLock()
 	if len(f.subagents) == 0 {
 		f.subagentsMu.RUnlock()
+		for i := range list {
+			if !list[i].Assistant && list[i].SessionID != "" {
+				stampImplicitAgentIntroduced(&list[i])
+			}
+		}
 		return
 	}
 	for i := range list {
@@ -335,6 +357,11 @@ func (s *Service) decorateSubagents(ctx context.Context, machine string, list []
 		}
 		link, ok := f.subagents[[2]string{machine, row.SessionID}]
 		if !ok {
+			stampImplicitAgentIntroduced(row)
+			continue
+		}
+		row.SetAgentIntroduced(true)
+		if link.ParentSession == "" {
 			continue
 		}
 		row.IsSubagent = true
@@ -361,7 +388,7 @@ func (s *Service) decorateSubagents(ctx context.Context, machine string, list []
 func (s *Service) pruneSubagentChecked(machine string, list []proto.Session, archived archivedPart) {
 	f := &s.fleet
 	f.subagentsMu.RLock()
-	n := len(f.subagentsChecked[machine])
+	n := len(f.subagentsChecked[machine]) + len(f.subagents)
 	f.subagentsMu.RUnlock()
 	if n == 0 {
 		return
@@ -399,5 +426,37 @@ func (s *Service) pruneSubagentChecked(machine string, list []proto.Session, arc
 			delete(f.subagentsChecked, machine)
 		}
 	}
+	for key, link := range f.subagents {
+		if key[0] != machine || link.ParentSession != "" {
+			continue
+		}
+		if _, live := listed[key[1]]; live {
+			continue
+		}
+		if rec, ok := lookupRuntimeListID(archived.records, machine, key[1]); checkArchiveRecords && ok && rec.Archived && rec.Session.MachineID == machine && rec.Session.SessionID == key[1] {
+			continue
+		}
+		delete(f.subagents, key)
+	}
 	f.subagentsMu.Unlock()
+}
+
+func stampImplicitAgentIntroduced(row *proto.Session) {
+	if (row.Quiet || row.IsSubagent || row.ParentSessionID != "" || row.RootSessionID != "" || row.Hierarchy != nil) && !row.AgentIntroduced() && (row.Quiet || strings.HasPrefix(row.CreationID(), "todo_") || row.IsAgentIntroduced()) {
+		row.SetAgentIntroduced(true)
+	}
+}
+
+func (s *Service) recordAgentIntroduced(machine, session string) {
+	if machine == "" || session == "" {
+		return
+	}
+	s.fleet.subagentsMu.Lock()
+	if s.fleet.subagents == nil {
+		s.fleet.subagents = map[[2]string]subagentLink{}
+	}
+	if key := [2]string{machine, session}; s.fleet.subagents[key] == (subagentLink{}) {
+		s.fleet.subagents[key] = subagentLink{Origin: "assistant_start"}
+	}
+	s.fleet.subagentsMu.Unlock()
 }

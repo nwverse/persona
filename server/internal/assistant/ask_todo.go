@@ -335,6 +335,7 @@ func (s *Service) claimAskTodoChecked(ctx context.Context, id string, answered, 
 		return askTodo{}, false, err
 	}
 	s.snapshotStale() // the turn the answer starts must not read "still waiting for the user's call"
+	s.directionTreeSoon()
 	return prev, true, nil
 }
 
@@ -351,6 +352,7 @@ func (s *Service) settleAskClaim(ctx context.Context, id string, sent bool) {
 		if err := s.saveAskTodosLocked(ctx); err != nil {
 			s.logf("ask_user to-do %s: save: %v", id, err)
 		}
+		s.directionTreeSoon()
 	}
 }
 
@@ -412,19 +414,26 @@ func (s *Service) tellAsker(ctx context.Context, a askTodo, title, text string) 
 // no to-do to name (ask_later.go; a.TodoID is then its card's id). owner: text is the answer the owner just gave on
 // that card, which their presence in the conversation does not hold (relayMsg.Owner).
 func (s *Service) relayToAsker(ctx context.Context, a askTodo, from, text string, owner bool) error {
+	return s.relayToAskerMsg(ctx, a, relayMsg{From: a.TodoID, FromTitle: from, Tool: askAnswerTool, Text: text, At: time.Now().UTC(), Owner: owner})
+}
+
+func (s *Service) relayToAskerMsg(ctx context.Context, a askTodo, msg relayMsg) error {
 	machine, to, err := s.askTarget(ctx, a)
 	if err != nil {
 		return err
 	}
-	msg := relayMsg{From: a.TodoID, FromTitle: from, Tool: askAnswerTool, Text: text, At: time.Now().UTC(), Owner: owner}
 	c, ok := s.session(ctx, machine, to)
 	if !ok || c.Status == proto.StatusWorking || c.Starting || s.relayWaits(to, msg) {
 		if s.queueRelay(to, msg) == 0 {
 			return errors.New("the relay queue can't be read")
 		}
 		s.publish(ctx) // shown waiting above the composer
-		if ok && c.Status != proto.StatusWorking && !c.Starting {
-			s.drainRelays(machine, []proto.Session{c})
+		if ok {
+			if c.Status != proto.StatusWorking && !c.Starting {
+				s.drainRelays(machine, []proto.Session{c})
+			} else {
+				s.drainIfIdle(ctx, machine, to)
+			}
 		}
 		return nil
 	}
@@ -437,6 +446,7 @@ func (s *Service) relayToAsker(ctx context.Context, a askTodo, from, text string
 		}
 		s.logf("ask_user %s: %v; queued", a.TodoID, err)
 		s.publish(ctx)
+		s.scheduleQueuedRetry(machine, to, err)
 	}
 	return nil
 }

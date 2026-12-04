@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -208,6 +210,7 @@ func TestTodoResponsibleChangedEvents(t *testing.T) {
 
 func TestDirectionTreeResponsibleStateAndCounts(t *testing.T) {
 	e := treeEnv(t)
+	setTodosV2Enabled(t, e.s, false)
 	now := time.Now()
 	stale := now.Add(-3 * time.Hour)
 

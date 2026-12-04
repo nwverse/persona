@@ -22,7 +22,7 @@ import { navigate } from "../../lib/router";
 import { isResumed } from "../../lib/reconnect";
 import { appSocketReady, onAppSocket, onHubEvent } from "../../lib/store";
 import { wideView } from "../../lib/code-view";
-import { INERT, ViewSections } from "../extensions/ViewBody";
+import { INERT, ViewSections, type ViewHandlers } from "../extensions/ViewBody";
 import { Button, cx, Dialog, Loading, Spinner, toast } from "../../ui/atoms";
 import { NATIVE, NativeTabs } from "../../ui/ExtensionNative";
 import { keepLoaded, patchView } from "../../lib/code-review";
@@ -39,7 +39,7 @@ import { chosenManager, defaultKnown, defaultManager, messageManager, otherManag
 import { keepView, NATIVE_UI_VERSION, readKeptView } from "../../lib/extension-view-cache";
 import type { UIRowControl } from "../../lib/extension-ui-v6";
 import { ExtensionSetupNotice } from "./ExtensionSetupNotice";
-import { settingsHref } from "../../lib/settings-href";
+import { integrationHref } from "../../lib/settings-href";
 import { currentLanguage, t } from "../../i18n";
 import { HEALTH_INTAKE_UI, STRENGTH_EVENT } from "../../lib/health-intake-ui";
 import { SUBSCRIPTIONS_UI } from "../../lib/subscriptions-ui";
@@ -133,6 +133,12 @@ function useInvalidate(manager: string | undefined, extension: string, ui: strin
   }, [manager, extension, ui]);
 }
 
+export type ExtensionSectionsProps = ViewHandlers & {
+  view: UIView;
+  embedded?: boolean;
+  compact?: boolean;
+};
+
 /** An object without one key (the same object when it does not have it). */
 function without<T>(o: Record<string, T>, k: string): Record<string, T> {
   if (!(k in o)) return o;
@@ -153,8 +159,7 @@ export function pageHref(extension: string, ui: string, state?: string): string 
 }
 
 export function openOwnExtensionSettings(extension: string, manager: string, { prefill }: ExtensionSettingsIntent, client?: ScopedAssistantClient) {
-  const href = client?.settingsUrl("extensions", extension) ?? settingsHref("extensions", extension, false, manager);
-  navigate(prefill === undefined ? href : `${href}&set=${encodeURIComponent(prefill)}`);
+  navigate(integrationHref({ kind: "extension", id: extension, prefill }, client?.managerId ?? manager));
 }
 
 /**
@@ -348,7 +353,7 @@ function KeptView({ view, native, compact, bare, title, onWide, onTitle }: { vie
 }
 export function LegacyExtensionUI({
   extension, ui, context, embedded, compact, bare, title, onUnsupported, onMissing, onFailed, revision, onOpenSource, pages, history: withHistory, state: firstState, onWide, onDepth, navigation, active = true, manager, client,
-  placeholder, onView, onTitle, openPage, onClose, setupOwner, missingView,
+  placeholder, onView, onTitle, openPage, onClose, setupOwner, missingView, renderSections,
 }: {
   extension: string; ui: string; context?: UIContext; embedded?: boolean; compact?: boolean; bare?: boolean; title?: string;
   /** Whose extension it is (for example, an inbox item's or computer's manager). Omit to follow the default. */
@@ -378,6 +383,8 @@ export function LegacyExtensionUI({
   openPage?: (page: UIPush) => boolean;
   /** The first page asked to be taken off (a pop with nothing under it): the page around it closes. Without it, ignored. */
   onClose?: () => void;
+  /** A page may present its own grouped sections while keeping all field values and actions. */
+  renderSections?: (props: ExtensionSectionsProps) => ReactNode;
 }) {
   type StackEntry = UIPage & { id: number; initialState?: string };
   const nextEntryId = useRef(1);
@@ -531,7 +538,9 @@ export function LegacyExtensionUI({
     const expectedId = top.id;
     const expectedVisit = visitRef.current;
     const expectedTarget = targetKey;
-    const drawManager = manager ?? (defaultKnown() ? defaultManager() : undefined);
+    // The reserved Health intake is the health space's own page (`?space=health`): it never takes the roster's
+    // default manager, whose header the hub would refuse (lib/extension-ui.ts leaves the request unstamped too).
+    const drawManager = extension === HEALTH_INTAKE_UI ? undefined : manager ?? (defaultKnown() ? defaultManager() : undefined);
     inFlightRef.current = true;
     setLoading(true);
     renderUI(extension, top.ui, context, stateRef.current, drawManager, client)
@@ -921,6 +930,26 @@ export function LegacyExtensionUI({
   const titled = view?.title || top.title || (depth === 1 ? title : undefined);
   const heading = first?.type === "header" && first.title === titled ? undefined : titled;
   const light = embedded || compact;
+  const drawSections = (currentView: UIView) => {
+    const sectionProps: ExtensionSectionsProps = {
+      view: currentView,
+      embedded,
+      compact,
+      values,
+      setValue: (k, v) => setValues((x) => ({ ...x, [k]: v })),
+      busy,
+      onPress: press,
+      onChoose: choose,
+      onMore: more,
+      onAct: act,
+      controls,
+      slow,
+      onControl: changeControl,
+      onImageFailed: imageFailed,
+    };
+    const Sections = renderSections;
+    return Sections ? <Sections {...sectionProps} /> : <ViewSections {...sectionProps} />;
+  };
   return (
     <div className={cx("flex flex-col", compact ? "gap-1" : embedded ? "gap-3" : "gap-6")}>
       {back}
@@ -993,22 +1022,7 @@ export function LegacyExtensionUI({
       {view && (
         <ReviewProvider view={isReview ? view : null} page={pageKey} fetch={fetchQuiet}>
           {isReview && <ReviewToolbar view={view} onHelp={() => setKeysOpen(true)} />}
-          <ViewSections
-            view={view}
-            embedded={embedded}
-            compact={compact}
-            values={values}
-            setValue={(k, v) => setValues((x) => ({ ...x, [k]: v }))}
-            busy={busy}
-            onPress={press}
-            onChoose={choose}
-            onMore={more}
-            onAct={act}
-            controls={controls}
-            slow={slow}
-            onControl={changeControl}
-            onImageFailed={imageFailed}
-          />
+          {drawSections(view)}
           {isReview && (
             <>
               <ReviewBar view={view} act={act} busy={busy} />

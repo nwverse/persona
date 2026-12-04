@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -151,6 +152,7 @@ type hubExtension struct {
 	contributionsMu sync.Mutex
 	contributions   map[string][]extension.ExportedContribution
 	invalid         invalidations
+	modelChannel    modelChannelDebouncer
 
 	id     string
 	kind   string
@@ -186,6 +188,7 @@ func (p *hubExtension) healthy(ctx context.Context) bool { return p.proc != nil 
 
 func (p *hubExtension) stop() {
 	p.invalid.retire()
+	p.modelChannel.retire()
 	if p.proc != nil {
 		p.proc.Stop()
 		if release := p.proc.Spec().Release; release != nil {
@@ -212,6 +215,8 @@ type extensions struct {
 	dir      string      // the hub's data directory
 	root     string      // where the extensions are kept: <dir>/extensions (extensionsRoot)
 	reg      *extension.Registry
+	// loadFailed records that reg.Load failed at startup so installed extension settings cannot be trusted.
+	loadFailed atomic.Bool
 	// logf is the hub's log, each line about an extension kept with its log too; journal only the hub's (the host's
 	// lines reach the extension's log through its Observe).
 	logf, journal func(string, ...any)
@@ -231,9 +236,16 @@ type extensions struct {
 	runtimeLocks map[string]*runtimeApplyLock
 	// messaging coalesces the messaging sources' changes before they reach the apps (extension_messaging.go).
 	messaging messagingChanges
+	// dropLogs folds repeated contribution-mismatch drop lines per (extension, gate, target)
+	// (drop_log_ratelimit.go); it only aggregates log output, the drop gates themselves are unchanged.
+	dropLogs dropLogLimiter
 	// skillsSent remembers which skill digests each machine was sent (machine id → *sync.Map of name → digest), so
 	// the files go once (again after the hub restarts).
 	skillsSent sync.Map
+	// programSkills caches the digests of skills with programs per build (extension_skill_programs.go).
+	programSkills programSkills
+	// agentSkillsState is what each computer took of the skills for its Agents (agent_skills.go).
+	agentSkillsState agentSkillsState
 	// dataMu guards dataState, what the assistant reads now of the extensions' data instructions
 	// (extension_assistant_data.go); nil until first read from the store.
 	dataMu    sync.Mutex
@@ -270,6 +282,9 @@ type extensions struct {
 	nodes extensionNodes
 	// sandboxes are the owner's sandbox choices and the egress proxy (extension_sandbox.go).
 	sandboxes extensionSandboxes
+	// eventGrants are the implied event grants of the extensions installed before their topics needed a scope
+	// (event_scope_grants.go).
+	eventGrants extensionEventGrants
 	// sentLimit is the rate limit of the extensions' sent.record calls (sent_ledger.go).
 	sentLimit sentLimiter
 	// eventLimit is the rate limit of the extensions' assistant.event calls (extension_assistant_event.go).
@@ -610,23 +625,31 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	for _, m := range modapi.ExtensionModules() {
 		reg.HoldModule(string(m.ID), !h.modules().On(string(m.ID)))
 	}
-	if err := reg.Load(ctx); err != nil {
-		h.logf("plugins: %v", err)
+	loadErr := reg.Load(ctx)
+	ps.loadFailed.Store(loadErr != nil)
+	if loadErr != nil {
+		h.logf("plugins: %v", loadErr)
+		// Without every extension read, the computers' Agents would lose the skills of those that were not: none are
+		// sent until the manager starts again (agent_skills.go).
+		ps.agentSkillsState.hold()
 	}
 	h.fixMachineSettings(ctx, reg) // machine names typed into settings become ids (extension_machines.go)
 	reg.OnChange = ps.changed
 	ps.mu.Lock()
 	ps.reg = reg
 	ps.mu.Unlock()
-	go ps.refreshLeaseReadiness(ctx) // the plugins' lease round answers from memory from the start (#18578)
-	ps.loadSandboxes(ctx)            // before any of them starts (extension_sandbox.go)
+	go ps.refreshLeaseReadiness(ctx)        // the plugins' lease round answers from memory from the start (#18578)
+	ps.loadSandboxes(ctx)                   // before any of them starts (extension_sandbox.go)
+	ps.loadEventGrants(ctx, loadErr == nil) // the same: what an older install keeps hearing (event_scope_grants.go)
 	for _, p := range reg.DependencyOrder() {
 		if len(p.Manifest.Items("connectors")) > 0 {
 			ps.apply(ctx, p.Record.ID)
 		}
 	}
-	// A node that connected while the extensions were loading was told of none (agent_filters.go).
+	// A node that connected while the extensions were loading was told of none (agent_filters.go), and was sent no
+	// skills for its Agents (agent_skills.go).
 	h.agentFiltersChanged(ctx)
+	h.syncAgentSkillsEverywhere(ctx)
 }
 
 // dataDirOrTemp is where plugins keep their packages and sockets.
@@ -673,6 +696,7 @@ func (ps *extensions) changed(c extension.Change) {
 	if c.Kind == "config" {
 		ps.settingsMoved(c.ID) // before the restart: the old address is refused from now on
 	}
+	ps.eventGrantsChanged(ctx, c) // a revision of its own is never granted events by implication (event_scope_grants.go)
 	if c.Old != nil && c.Old.Record.ID != c.ID {
 		// Retire the old public identity synchronously before opening the same data slot.
 		// This is not an uninstall: connector data and upgrade preferences survive.
@@ -689,6 +713,7 @@ func (ps *extensions) changed(c extension.Change) {
 	}
 	p, hp := ps.applyRuntime(ctx, c.ID, rollbackFrom)
 	ps.notifyAssistantGateChange(ctx, c, p, hp)
+	ps.notifyModelChannelsLifecycle(ctx, c, p, hp)
 	if ps.voiceID != "" && c.ID != ps.voiceID {
 		next := string(ps.voiceGatewaySpec(ctx))
 		ps.mu.Lock()
@@ -744,10 +769,14 @@ func (ps *extensions) changed(c extension.Change) {
 		ps.h.syncExtensionNodesEverywhere(ctx) // its program on computers starts, changes or stops there (extension_nodes.go)
 	}
 	if ps.h != nil {
-		ps.h.agentFiltersChanged(ctx) // only when they changed (agent_filters.go)
+		ps.h.agentFiltersChanged(ctx)       // only when they changed (agent_filters.go)
+		ps.h.syncAgentSkillsEverywhere(ctx) // only to computers whose set changed (agent_skills.go)
 	}
 	if ps.h != nil && textLookupTouched(c.Old, c.ID, ps.reg) {
 		ps.h.textLookupChanged() // the apps ask GET /api/v1/text-lookup again
+	}
+	if ps.h != nil && codeIntelTouched(c.Old, c.ID, ps.reg) {
+		ps.h.codeIntelChanged() // the file viewer asks GET /api/v1/machines/{mid}/code-intel/status again
 	}
 	if ps.h != nil {
 		ps.h.sendReport() // its looks came or went: the hub serves them from the report (hub/looks.go)
@@ -831,8 +860,14 @@ func (ps *extensions) watchUpgrade(ctx context.Context, p *extension.Extension, 
 			if why == "" {
 				return false, ""
 			}
+			if ps.h != nil && extensionHasAnyModelChannels(p) {
+				ps.h.notifyModelChannelsChanged(ctx, id, "", assistantwire.ExtensionChannelEventUpgradeFailed, sanitizeChannelDetail(why))
+			}
 			return ps.rollBackUpgrade(ctx, p, hp, backup, why)
 		case state == host.StateError:
+			if ps.h != nil && extensionHasAnyModelChannels(p) {
+				ps.h.notifyModelChannelsChanged(ctx, id, "", assistantwire.ExtensionChannelEventUpgradeFailed, sanitizeChannelDetail(why))
+			}
 			return ps.rollBackUpgrade(ctx, p, hp, backup, why)
 		}
 		select {
@@ -957,12 +992,22 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 			hp.status, hp.err = host.StateError, err.Error()
 			break
 		}
-		if onEvent := spec.OnEvent; onEvent != nil {
+		if spec.OnEvent != nil || spec.OnUp != nil {
 			published = make(chan struct{})
-			spec.OnEvent = func(event string, params json.RawMessage) {
-				<-published
-				if ps.runtimeAt(id) == hp {
-					onEvent(event, params)
+			if onEvent := spec.OnEvent; onEvent != nil {
+				spec.OnEvent = func(event string, params json.RawMessage) {
+					<-published
+					if ps.runtimeAt(id) == hp {
+						onEvent(event, params)
+					}
+				}
+			}
+			if onUp := spec.OnUp; onUp != nil {
+				spec.OnUp = func() {
+					<-published
+					if ps.runtimeAt(id) == hp {
+						onUp()
+					}
 				}
 			}
 		}
@@ -1081,6 +1126,7 @@ func selfExecutable() string {
 func (ps *extensions) spec(ctx context.Context, p *extension.Extension, hp *hubExtension) (host.Spec, error) {
 	s, err := ps.specOf(ctx, p, hp)
 	if err == nil {
+		ps.applyResourcePolicy(p, &s)
 		err = ps.confine(ctx, p, hp, &s) // its sandbox and the egress proxy (extension_sandbox.go)
 	}
 	// The HTTP socket the manager hands out, where confine left it; the program binds it itself. One that serves only
@@ -1117,7 +1163,25 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 	var hubToken startToken // its token of the hub's API this start (extension_scopes.go)
 	if ps.h != nil {
 		s.Release = func() { hubToken.release(ps, id) }
-		s.Observe = &runtimeObserver{Observer: s.Observe, release: s.Release}
+		var onRun func(event, detail string)
+		if extensionHasAnyModelChannels(p) {
+			onRun = func(event, detail string) {
+				switch event {
+				case host.RunExit:
+					ps.notifyModelChannelsProcessState(id, hp, p, assistantwire.ExtensionChannelEventProcessCrashed, detail)
+				case host.RunStop:
+					ps.notifyModelChannelsProcessState(id, hp, p, assistantwire.ExtensionChannelEventProcessStopped, detail)
+				}
+			}
+			prevUp := s.OnUp
+			s.OnUp = func() {
+				if prevUp != nil {
+					prevUp()
+				}
+				ps.notifyModelChannelsProcessState(id, hp, p, assistantwire.ExtensionChannelEventProcessRunning, "")
+			}
+		}
+		s.Observe = &runtimeObserver{Observer: s.Observe, release: s.Release, onRun: onRun}
 	}
 	// A relayed manager hands its extensions no token of the hub's own: those granted it get one of every scope, through
 	// its relay (hub_relay.go). An extension of a manager other than the built-in one is told whose it is.
@@ -1307,7 +1371,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			params.Hub.URL, params.Hub.Token, params.Hub.Scopes = url, tok, scopes
 		}
 		for _, c := range conns {
-			if ps.h == nil || ps.h.connectors.Enabled(c.ID) {
+			if ps.h == nil || ps.h.connectorOnForProgram(c.ID) {
 				params.Active["connectors"] = append(params.Active["connectors"], c.ID)
 			}
 		}
@@ -1358,10 +1422,13 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		switch method {
 		case kbImportCheckpoint, kbSentMarkers:
 			return ps.kbProviderCall(ctx, p, hp, settingsEpoch, method, params)
-		case "kb.list", "kb.get", "kb.day", "kb.search", "kb.update", "kb.owner", "kb.recent", "kb.put_recording":
+		case "kb.list", "kb.get", "kb.day", "kb.search", "kb.update", "kb.owner", "kb.recent", "kb.put_recording", "kb.put_doc":
 			return ps.extensionKBCall(ctx, id, method, params)
-		case "assistant.conversations", "assistant.messages", "assistant.memory", assistantwire.MethodAssistantEntriesList: // assistant.read, assistant.memory.read (extension_assistant_read.go)
+		case "assistant.conversations", "assistant.messages", "assistant.memory", assistantwire.MethodAssistantEntriesList,
+			assistantwire.MethodAssistantRulebooksList: // assistant.read, assistant.memory.read, assistant.entries.read (extension_assistant_read.go)
 			return ps.extensionAssistantCall(ctx, id, method, params)
+		case assistantwire.MethodAssistantEntriesWrite, assistantwire.MethodAssistantEntriesWithdraw: // assistant.entries.write (rulebook_tokens.go)
+			return ps.extensionRulebookCall(ctx, id, method, params)
 		case "machines.pair_link", "machines.status": // machines.pair / machines.read (extension_machines.go)
 			return ps.extensionMachinesCall(ctx, id, method, params)
 		case "browser.machines", "browser.run": // browser.run (extension_browser.go)
@@ -1446,6 +1513,10 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		}
 		if event == "auth.changed" {
 			ps.authChanged(id, params)
+			return
+		}
+		if event == extwire.EventModelChannelChanged {
+			ps.modelChannelChangedEvent(hp, p, params)
 			return
 		}
 		if rest, ok := strings.CutPrefix(event, serve.Namespace+"."); ok {
@@ -1548,7 +1619,7 @@ func extensionSource(connectorID string) string {
 // connectorManifest is a contribution to connectors as the connector registry declares it.
 func connectorManifest(c extension.ConnectorItem) connector.Manifest {
 	m := serve.Manifest{ID: c.ID, Name: c.Name, Capabilities: slices.Clone(c.Capabilities), Hosts: c.Hosts, AgentTools: c.AgentTools,
-		Unlisted: c.Unlisted, ConfirmAlways: c.ConfirmAlways, PollSeconds: c.PollSeconds, Kinds: c.Kinds, ArchiveSources: c.ArchiveSources,
+		Unlisted: c.Unlisted, ConfirmAlways: c.ConfirmAlways, WritePolicies: c.WritePolicies, PollSeconds: c.PollSeconds, Kinds: c.Kinds, ArchiveSources: c.ArchiveSources,
 		MetaDescription: c.MetaDescription, CLI: c.CLI}.Of()
 	slices.Sort(m.Capabilities)
 	return m
@@ -1639,6 +1710,17 @@ func (h *Manager) addExtensionConnector(ctx context.Context, c *proc.Conn, off b
 	if readErr != nil {
 		h.logf("connectors: settings: %v", readErr)
 	}
+	// Until its saved switches apply, the connector is registered off; the program starting for it must not be told
+	// so (see connectorChange.registering).
+	ch.registering.Lock()
+	registered := false
+	endRegistration := func() {
+		if !registered {
+			registered = true
+			ch.registering.Unlock()
+		}
+	}
+	defer endRegistration()
 	h.yieldOwnConnector(c.ID())
 	if h.connectors.Get(c.ID()) == nil {
 		h.connectors.StartOff(c.ID()) // apply the saved preferences before it can run
@@ -1648,8 +1730,12 @@ func (h *Manager) addExtensionConnector(ctx context.Context, c *proc.Conn, off b
 		return err
 	}
 	h.restoreConnectorPreferences(c, cs, readErr, ch)
-	if c.ID() == "github" && readErr == nil {
-		h.githubExtensionTaken(ctx, c, cs)
+	endRegistration()
+	if c.ID() == "github" {
+		h.clearGitHubExtToken()
+		if readErr == nil {
+			h.githubExtensionTaken(ctx, c, cs)
+		}
 	}
 	return nil
 }
@@ -1702,15 +1788,21 @@ func hubLocalURL(listen string) string {
 	return "http://" + net.JoinHostPort(host, port)
 }
 
-// roleChanged restarts the plugins that run something for the group's center (connectors, a part of the API): they
-// got this hub's role at initialize (extension.HubInfo.Role), and a member leaves that work to the center.
+// roleChanged restarts plugins that run connectors or APIs so initialize receives the new extension.HubInfo.Role.
+// Local voice extensions are intentionally kept warm in standby: while a mesh member forwards voice traffic to the
+// primary hub when the primary is healthy, keeping the enabled local voice process running lets the member fall back
+// immediately with zero cold-start delay if the primary hub is unreachable or its voice extension is unavailable.
+// Idle `personad voice` opens no hub WebSocket, runs no background timers, and serves only local /health probes.
 func (ps *extensions) roleChanged(ctx context.Context) {
 	if ps == nil {
 		return
 	}
 	runCtx := ps.runtimeContext(ctx)
 	for _, p := range ps.reg.List() {
-		if !p.Record.Enabled || p.Problem != "" || len(p.Manifest.Connectors()) == 0 && len(p.Manifest.APIs()) == 0 {
+		if !p.Record.Enabled || p.Problem != "" {
+			continue
+		}
+		if len(p.Manifest.Connectors()) == 0 && len(p.Manifest.APIs()) == 0 {
 			continue
 		}
 		if hp := ps.get(p.Record.ID); hp != nil && hp.proc != nil {

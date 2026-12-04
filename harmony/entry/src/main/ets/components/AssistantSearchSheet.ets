@@ -2,26 +2,37 @@ import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
 import { IconActions } from '../design/IconActions';
 import { PersonaSectionLabel, PersonaSheetHeader, PersonaStatusPill, PersonaStatusTone } from '../design/NormalizedPrimitives';
+import { PersonaEmptyState } from './PersonaEmptyState';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { tr } from '../design/Strings';
 import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
-import {
-  ASSISTANT_SEARCH_FEATURE,
+import type {
   AssistantSearchAnswer,
-  AssistantSearchDebouncer,
   AssistantSearchHit,
   AssistantSearchMergedRow,
   AssistantSearchScope,
   AssistantSearchSessionInput,
+  RuntimeSessionSearchAnswer
+} from '../core/AssistantSearch';
+import {
+  ARCHIVE_SEARCH_FEATURE,
+  ASSISTANT_SEARCH_FEATURE,
+  ASSISTANT_SEARCH_LIMIT,
+  AssistantSearchDebouncer,
+  RUNTIME_SEARCH_FEATURE,
+  RUNTIME_SEARCH_PAGE_SIZE,
   assistantSearchPath,
   formatSearchSnippet,
   localAgentSearchMatches,
   localAssistantChatMatches,
   mergeAssistantSearchRows,
-  parseAssistantSearchAnswer
+  parseAssistantSearchAnswer,
+  parseRuntimeSessionSearchAnswer,
+  runtimeAgentSearchPath
 } from '../core/AssistantSearch';
-import { phoneSearchExcerpt, searchHitRanges, SearchTextPart } from '../core/PhoneSearchExcerpt';
+import type { SearchTextPart } from '../core/PhoneSearchExcerpt';
+import { phoneSearchExcerpt, searchHitRanges } from '../core/PhoneSearchExcerpt';
 import { herdrTabName } from '../core/SessionNaming';
 import { ClientModel } from '../models/ClientModel';
 import { sidebarConversationTitle } from '../models/AssistantRecentChats';
@@ -45,10 +56,14 @@ export struct AssistantSearchSheet {
   @Local private scope: AssistantSearchScope = 'chats';
   @Local private query: string = '';
   @Local private remoteAnswer: AssistantSearchAnswer | undefined = undefined;
+  @Local private remoteAgentsAnswer: RuntimeSessionSearchAnswer | undefined = undefined;
   @Local private searchingRemote: boolean = false;
   @Local private remoteFailed: boolean = false;
+  @Local private pressedRowKey: string = '';
 
   private debouncer: AssistantSearchDebouncer = new AssistantSearchDebouncer();
+  private runtimeSearchTimer: number = -1;
+  private searchFieldController: TextInputController = new TextInputController();
   private mounted: boolean = false;
   private scheduleSeq: number = 0;
 
@@ -63,12 +78,21 @@ export struct AssistantSearchSheet {
     this.mounted = false;
     this.scheduleSeq++;
     this.debouncer.cancel();
+    if (this.runtimeSearchTimer >= 0) {
+      clearTimeout(this.runtimeSearchTimer);
+      this.runtimeSearchTimer = -1;
+    }
   }
 
   @Monitor('model', 'model.profile', 'model.connected', 'model.features')
   onOwnerChanged(): void {
     this.debouncer.cancel();
+    if (this.runtimeSearchTimer >= 0) {
+      clearTimeout(this.runtimeSearchTimer);
+      this.runtimeSearchTimer = -1;
+    }
     this.remoteAnswer = undefined;
+    this.remoteAgentsAnswer = undefined;
     this.searchingRemote = false;
     this.remoteFailed = false;
     this.scheduleRemoteSearch();
@@ -79,10 +103,65 @@ export struct AssistantSearchSheet {
     const generation = owner.connectionGeneration();
     const modelScope = owner.scope();
     const seq = ++this.scheduleSeq;
-    const supportsRemote = owner.demo || owner.features.includes(ASSISTANT_SEARCH_FEATURE);
     const hubKey = (owner.profile.id || 'demo') + '|' + (owner.profile.manager || '');
     const q = this.query.trim();
-    if (!q || this.scope !== 'chats' || !owner.connected || !supportsRemote || this.debouncer.isUnsupported(hubKey)) {
+    const includeArchived = owner.features.includes(ARCHIVE_SEARCH_FEATURE);
+    if (this.runtimeSearchTimer >= 0) {
+      clearTimeout(this.runtimeSearchTimer);
+      this.runtimeSearchTimer = -1;
+    }
+    if (!q || !owner.connected) {
+      this.debouncer.cancel();
+      this.remoteAnswer = undefined;
+      this.remoteAgentsAnswer = undefined;
+      this.searchingRemote = false;
+      this.remoteFailed = false;
+      return;
+    }
+    if (this.scope === 'agents') {
+      this.debouncer.cancel();
+      this.remoteAnswer = undefined;
+      const supportsAgents = !owner.demo && owner.features.includes(RUNTIME_SEARCH_FEATURE);
+      if (!supportsAgents) {
+        this.remoteAgentsAnswer = undefined;
+        this.searchingRemote = false;
+        this.remoteFailed = false;
+        return;
+      }
+      this.searchingRemote = true;
+      this.remoteFailed = false;
+      this.runtimeSearchTimer = setTimeout(() => {
+        this.runtimeSearchTimer = -1;
+        owner.repo().call(runtimeAgentSearchPath(q, RUNTIME_SEARCH_PAGE_SIZE, includeArchived)).then(
+          (res: Record<string, Object>) => {
+            if (!this.mounted || seq !== this.scheduleSeq || owner !== this.model || !owner.owns(generation, modelScope)) {
+              return;
+            }
+            this.searchingRemote = false;
+            const parsed = parseRuntimeSessionSearchAnswer(res);
+            if (parsed) {
+              this.remoteAgentsAnswer = parsed;
+              this.remoteFailed = false;
+            } else {
+              this.remoteAgentsAnswer = undefined;
+              this.remoteFailed = true;
+            }
+          },
+          () => {
+            if (!this.mounted || seq !== this.scheduleSeq || owner !== this.model || !owner.owns(generation, modelScope)) {
+              return;
+            }
+            this.searchingRemote = false;
+            this.remoteAgentsAnswer = undefined;
+            this.remoteFailed = true;
+          }
+        );
+      }, 200);
+      return;
+    }
+    this.remoteAgentsAnswer = undefined;
+    const supportsRemote = owner.demo || owner.features.includes(ASSISTANT_SEARCH_FEATURE);
+    if (!supportsRemote || this.debouncer.isUnsupported(hubKey)) {
       this.debouncer.cancel();
       this.remoteAnswer = undefined;
       this.searchingRemote = false;
@@ -98,7 +177,7 @@ export struct AssistantSearchSheet {
       supportsRemote,
       hubKey,
       fetcher: async (term: string): Promise<AssistantSearchAnswer> => {
-        const res = await owner.repo().call(assistantSearchPath(term));
+        const res = await owner.repo().call(assistantSearchPath(term, ASSISTANT_SEARCH_LIMIT, includeArchived));
         return parseAssistantSearchAnswer(res);
       },
       onResult: (answeredQuery: string, answer: AssistantSearchAnswer | undefined, failed: boolean) => {
@@ -163,7 +242,32 @@ export struct AssistantSearchSheet {
   @Computed get chatResults(): AssistantSearchMergedRow<BoundSearchInput>[] {
     const known = this.model.conversations.map((row: ResourceRow) => this.toChatInput(row));
     const local = localAssistantChatMatches(known, this.query);
-    return mergeAssistantSearchRows(local, this.remoteAnswer, known);
+    if (!this.remoteAnswer) {
+      return mergeAssistantSearchRows(local, this.remoteAnswer, known);
+    }
+    const augmentedKnown = known.slice();
+    const seenIds = new Set<string>(known.map((item: BoundSearchInput) => (item.machine_id || '') + '|' + (item.session_id || item.id)));
+    for (const res of this.remoteAnswer.results) {
+      const k = res.machine_id + '|' + res.session_id;
+      if (seenIds.has(k)) continue;
+      seenIds.add(k);
+      const data = Wire.payload(
+        ['id', 'session_id', 'machine_id', 'title', 'archived'],
+        [res.session_id, res.session_id, res.machine_id, res.title, res.archived]
+      );
+      if (res.archive_source) {
+        data['archive_source'] = Wire.payload(
+          ['kind', 'action', 'client', 'device', 'tool', 'extension'],
+          [res.archive_source.kind, res.archive_source.action || '', res.archive_source.client || '',
+            res.archive_source.device || '', res.archive_source.tool || '', res.archive_source.extension || '']
+        );
+      }
+      const row = ResourceRow.from(data, 'conversation');
+      row.group = this.model.profile.id;
+      row.manager = this.model.profile.manager;
+      augmentedKnown.push(this.toChatInput(row));
+    }
+    return mergeAssistantSearchRows(local, this.remoteAnswer, augmentedKnown);
   }
 
   @Computed get agentResults(): BoundSearchInput[] {
@@ -171,7 +275,47 @@ export struct AssistantSearchSheet {
       ? this.model.directorySessions
       : this.model.sessions;
     const inputs = pool.map((row: ResourceRow) => this.toAgentInput(row));
-    return localAgentSearchMatches(inputs, this.query);
+    const local = localAgentSearchMatches(inputs, this.query);
+    if (!this.remoteAgentsAnswer || !this.query.trim()) {
+      return local;
+    }
+    const merged: BoundSearchInput[] = [];
+    const seen = new Set<string>();
+    for (const hit of this.remoteAgentsAnswer.hits) {
+      const key = hit.machine_id + '|' + hit.session_id;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const existing = pool.find((r: ResourceRow) => r.machine === hit.machine_id && (r.session || r.id) === hit.session_id);
+      const row = !hit.archived && existing ? existing : this.model.mergeArchivedSearchRow(hit);
+      const evText = hit.evidence ? (hit.evidence.before + hit.evidence.match + hit.evidence.after) : '';
+      merged.push({
+        row,
+        id: hit.session_id,
+        session_id: hit.session_id,
+        machine_id: hit.machine_id,
+        title: hit.title || row.title || tr('agent_untitled'),
+        herdr_tab_name: hit.herdr_tab_name,
+        prefer_herdr_tab: this.model.directoryOwnerFor(row)?.useHerdrTabName ?? this.model.useHerdrTabName,
+        last_text: evText || hit.last_text || row.detail,
+        updated_at: hit.updated_at,
+        archived: hit.archived,
+        archive_source: hit.archive_source,
+        assistant: false,
+        is_subagent: hit.is_subagent,
+        cwd: hit.cwd || row.path,
+        branch: hit.branch,
+        machine_name: this.model.machineName(hit.machine_id) || hit.machine_id,
+        state: hit.state
+      });
+    }
+    for (const item of local) {
+      const key = item.machine_id + '|' + (item.session_id || item.id);
+      if (!seen.has(key)) {
+        seen.add(key);
+        merged.push(item);
+      }
+    }
+    return merged;
   }
 
   private agentDisplayTitle(input: BoundSearchInput): string {
@@ -223,9 +367,11 @@ export struct AssistantSearchSheet {
     Row({ space: Tokens.spaceXs }) {
       Button(tr('assistant_search_scope_chats'), { type: ButtonType.Capsule })
         .layoutWeight(1)
-        .height(Tokens.controlBar)
-        .fontSize(Tokens.typeSecondary)
-        .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+        .constraintSize({ minHeight: Tokens.controlBar })
+        .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+        .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
         .fontWeight(this.scope === 'chats' ? FontWeight.Bold : FontWeight.Medium)
         .fontColor(this.scope === 'chats' ? Colors.ink : Colors.secondary)
         .backgroundColor(this.scope === 'chats' ? Colors.sheetCard : Color.Transparent)
@@ -235,9 +381,11 @@ export struct AssistantSearchSheet {
 
       Button(tr('agents'), { type: ButtonType.Capsule })
         .layoutWeight(1)
-        .height(Tokens.controlBar)
-        .fontSize(Tokens.typeSecondary)
-        .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+        .constraintSize({ minHeight: Tokens.controlBar })
+        .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+        .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+        .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
         .fontWeight(this.scope === 'agents' ? FontWeight.Bold : FontWeight.Medium)
         .fontColor(this.scope === 'agents' ? Colors.ink : Colors.secondary)
         .backgroundColor(this.scope === 'agents' ? Colors.sheetCard : Color.Transparent)
@@ -254,21 +402,24 @@ export struct AssistantSearchSheet {
   @Builder searchField() {
     Row({ space: Tokens.spaceS }) {
       SymbolGlyph(Symbols.search)
-        .fontSize('16vp')
+        .fontSize(Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab))
         .fontColor([Colors.secondary])
       TextInput({
         text: this.query,
+        controller: this.searchFieldController,
         placeholder: tr(this.scope === 'chats' ? 'flow_search_chats' : 'search_sessions')
       })
         .layoutWeight(1)
-        .height(Tokens.controlBar - Tokens.spaceXs)
-        .fontSize(Tokens.typeSecondary)
-        .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+        .constraintSize({ minHeight: Tokens.controlBar - Tokens.spaceXs })
+        .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('bodyUi'))
+        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
         .fontColor(Colors.ink)
         .placeholderColor(Colors.secondary)
         .backgroundColor(Color.Transparent)
         .padding({ left: 0, right: 0 })
         .enterKeyType(EnterKeyType.Search)
+        .defaultFocus(true)
         .onChange((value: string) => {
           this.query = value;
           this.scheduleRemoteSearch();
@@ -313,7 +464,7 @@ export struct AssistantSearchSheet {
       Row({ space: Tokens.spaceM }) {
         Stack({ alignContent: Alignment.Center }) {
           SymbolGlyph(entry.session.main ? $r('sys.symbol.house') : Symbols.persona)
-            .fontSize('16vp')
+            .fontSize(Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab))
             .fontColor([entry.session.main ? Colors.link : Colors.secondary])
         }
         .width(Tokens.controlCompact)
@@ -323,13 +474,20 @@ export struct AssistantSearchSheet {
         .flexShrink(0)
 
         Column({ space: Tokens.spaceXxs }) {
-          Text(entry.session.title)
-            .fontSize(Tokens.typeBody)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeBody))
-            .fontWeight(FontWeight.Medium)
-            .fontColor(Colors.ink)
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Row({ space: Tokens.spaceXs }) {
+            Text(entry.session.title)
+              .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('bodyUi'))
+              .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+              .fontWeight(FontWeight.Medium)
+              .fontColor(Colors.ink)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+            if (entry.session.archived) {
+              PersonaStatusPill({ tone: 'neutral', label: tr('phone_chat_archived') })
+            }
+          }.width('100%')
 
           if (entry.hit && entry.hit.snippet) {
             Text() {
@@ -343,15 +501,17 @@ export struct AssistantSearchSheet {
                 (part: SearchTextPart, idx: number) => JSON.stringify([idx, part.matched, part.text])
               )
             }
-            .fontSize(Tokens.typeSecondary)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
             .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .id('assistant.search.snippet')
           } else if (entry.session.last_text) {
             Text(entry.session.last_text)
-              .fontSize(Tokens.typeSecondary)
-              .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+              .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
               .fontColor(Colors.secondary)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -372,12 +532,19 @@ export struct AssistantSearchSheet {
     }
     .width('100%')
     .padding(0)
-    .backgroundColor(Colors.sheetCard)
+    .backgroundColor(this.pressedRowKey === entry.session.row.key() ? Colors.pressOverlay : Colors.sheetCard)
     .borderRadius(PhoneStyle.cardRadius)
     .border({
       width: PhoneStyle.surfaceEdgeWidth(0.5),
       color: PhoneStyle.cardBorder(this.env.dark),
       radius: PhoneStyle.cardRadius
+    })
+    .onTouch((event: TouchEvent) => {
+      const k = entry.session.row.key();
+      if (event.type === TouchType.Down) this.pressedRowKey = k;
+      else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+        if (this.pressedRowKey === k) this.pressedRowKey = '';
+      }
     })
     .onClick(() => this.openChat(entry.session.row, entry.hit))
     .id('assistant.search.chat.' + entry.session.session_id)
@@ -388,7 +555,7 @@ export struct AssistantSearchSheet {
       Row({ space: Tokens.spaceM }) {
         Stack({ alignContent: Alignment.Center }) {
           SymbolGlyph(Symbols.agent)
-            .fontSize('16vp')
+            .fontSize(Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab))
             .fontColor([Colors.secondary])
         }
         .width(Tokens.controlCompact)
@@ -399,16 +566,18 @@ export struct AssistantSearchSheet {
 
         Column({ space: Tokens.spaceXxs }) {
           Text(this.agentDisplayTitle(item))
-            .fontSize(Tokens.typeBody)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeBody))
+            .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('bodyUi'))
+            .maxFontScale(Tokens.typeMaxScale('bodyUi'))
             .fontWeight(FontWeight.Medium)
             .fontColor(Colors.ink)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
 
           Text([item.machine_name, item.branch, item.last_text || item.cwd].filter((s: string | undefined) => !!s).join(' · '))
-            .fontSize(Tokens.typeSecondary)
-            .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeSecondary))
+            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
             .fontColor(Colors.secondary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -417,8 +586,8 @@ export struct AssistantSearchSheet {
         .alignItems(HorizontalAlign.Start)
 
         PersonaStatusPill({
-          tone: this.agentStateTone(item.state),
-          label: this.agentStateLabel(item.state)
+          tone: item.archived ? 'neutral' : this.agentStateTone(item.state),
+          label: item.archived ? tr('phone_chat_archived') : this.agentStateLabel(item.state)
         })
       }
       .width('100%')
@@ -428,12 +597,19 @@ export struct AssistantSearchSheet {
     }
     .width('100%')
     .padding(0)
-    .backgroundColor(Colors.sheetCard)
+    .backgroundColor(this.pressedRowKey === item.row.key() ? Colors.pressOverlay : Colors.sheetCard)
     .borderRadius(PhoneStyle.cardRadius)
     .border({
       width: PhoneStyle.surfaceEdgeWidth(0.5),
       color: PhoneStyle.cardBorder(this.env.dark),
       radius: PhoneStyle.cardRadius
+    })
+    .onTouch((event: TouchEvent) => {
+      const k = item.row.key();
+      if (event.type === TouchType.Down) this.pressedRowKey = k;
+      else if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+        if (this.pressedRowKey === k) this.pressedRowKey = '';
+      }
     })
     .onClick(() => this.openAgent(item.row))
     .id('assistant.search.agent.' + item.session_id)
@@ -467,17 +643,23 @@ export struct AssistantSearchSheet {
           .alignItems(VerticalAlign.Center)
 
           if (this.chatResults.length === 0) {
-            Column({ space: Tokens.spaceS }) {
-              SymbolGlyph(Symbols.search).fontSize('26vp').fontColor([Colors.tertiary])
-              Text(this.query.trim() ? tr('no_results') : tr('empty'))
-                .fontSize(Tokens.typeSecondary)
-                .fontColor(Colors.secondary)
+            Column() {
+              PersonaEmptyState({
+                symbol: Symbols.search,
+                title: this.query.trim() ? tr('craft_empty_search_title') : tr('craft_empty_search_prompt_title'),
+                message: this.query.trim() ? tr('craft_empty_search_hint') : tr('craft_empty_search_prompt_hint'),
+                actionLabel: this.query.trim() ? tr('craft_empty_clear_search') : '',
+                identity: 'assistant.search.empty',
+                onAction: () => {
+                  this.query = '';
+                  this.scheduleRemoteSearch();
+                }
+              })
             }
             .width('100%')
             .layoutWeight(1)
             .justifyContent(FlexAlign.Center)
             .alignItems(HorizontalAlign.Center)
-            .id('assistant.search.empty')
           } else {
             List({ space: Tokens.spaceS }) {
               ForEach(this.chatResults, (entry: AssistantSearchMergedRow<BoundSearchInput>) => {
@@ -490,8 +672,9 @@ export struct AssistantSearchSheet {
               if (this.remoteAnswer?.partial || this.remoteFailed) {
                 ListItem() {
                   Text(tr(this.remoteFailed ? 'flow_search_local' : 'flow_search_partial'))
-                    .fontSize(Tokens.typeCaption)
-                    .maxFontScale(Tokens.interfaceScaleFor(Tokens.typeCaption))
+                    .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
                     .fontColor(Colors.secondary)
                     .padding({ top: Tokens.spaceXs, bottom: Tokens.spaceM })
                 }
@@ -500,37 +683,63 @@ export struct AssistantSearchSheet {
             .width('100%')
             .layoutWeight(1)
             .scrollBar(BarState.Auto)
+            .onScrollStart(() => this.searchFieldController.stopEditing())
           }
         } else {
-          PersonaSectionLabel({
-            text: this.query.trim()
-              ? tr('project_agent_count').replace('{count}', String(this.agentResults.length))
-              : tr('recent')
-          })
+          Row({ space: Tokens.spaceS }) {
+            PersonaSectionLabel({
+              text: this.query.trim()
+                ? tr('project_agent_count').replace('{count}', String(this.agentResults.length))
+                : tr('recent')
+            })
+            if (this.searchingRemote) {
+              LoadingProgress().width(16).height(16).color(Colors.link)
+            }
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
 
           if (this.agentResults.length === 0) {
-            Column({ space: Tokens.spaceS }) {
-              SymbolGlyph(Symbols.search).fontSize('26vp').fontColor([Colors.tertiary])
-              Text(this.query.trim() ? tr('no_results') : tr('empty'))
-                .fontSize(Tokens.typeSecondary)
-                .fontColor(Colors.secondary)
+            Column() {
+              PersonaEmptyState({
+                symbol: Symbols.search,
+                title: this.query.trim() ? tr('craft_empty_search_title') : tr('craft_empty_search_prompt_title'),
+                message: this.query.trim() ? tr('craft_empty_search_hint') : tr('craft_empty_search_prompt_hint'),
+                actionLabel: this.query.trim() ? tr('craft_empty_clear_search') : '',
+                identity: 'assistant.search.empty',
+                onAction: () => {
+                  this.query = '';
+                  this.scheduleRemoteSearch();
+                }
+              })
             }
             .width('100%')
             .layoutWeight(1)
             .justifyContent(FlexAlign.Center)
             .alignItems(HorizontalAlign.Center)
-            .id('assistant.search.empty')
           } else {
             List({ space: Tokens.spaceS }) {
               ForEach(this.agentResults, (item: BoundSearchInput) => {
                 ListItem() {
                   this.agentRow(item)
                 }
-              }, (item: BoundSearchInput) => item.row.key() + ':' + item.title + ':' + (item.state || ''))
+              }, (item: BoundSearchInput) => item.row.key() + ':' + item.title + ':' + (item.state || '') + ':' + (item.archived ? 'archived' : 'live'))
+
+              if (this.remoteAgentsAnswer?.has_more || this.remoteFailed) {
+                ListItem() {
+                  Text(tr(this.remoteFailed ? 'flow_search_local' : 'flow_search_partial'))
+                    .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
+                    .fontColor(Colors.secondary)
+                    .padding({ top: Tokens.spaceXs, bottom: Tokens.spaceM })
+                }
+              }
             }
             .width('100%')
             .layoutWeight(1)
             .scrollBar(BarState.Auto)
+            .onScrollStart(() => this.searchFieldController.stopEditing())
           }
         }
       }

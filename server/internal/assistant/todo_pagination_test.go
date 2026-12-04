@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -21,24 +23,10 @@ import (
 // a row added between two pages shifts nothing, bad limits and cursors are refused, a full answer over 4 MiB is read
 // in pages that stay below it, and a single oversized row is answered whole and flagged rather than truncated.
 
-// todoPageGet is GET /api/v1/todos with query, failing unless it answers 200.
-func todoPageGet(t *testing.T, s *Service, query string) (todoPage, []byte) {
-	t.Helper()
-	w := serve(s, "GET", "/api/v1/todos"+query, "")
-	if w.Code != http.StatusOK {
-		t.Fatalf("GET /api/v1/todos%s: %d %s", query, w.Code, w.Body)
-	}
-	var p todoPage
-	if err := json.Unmarshal(w.Body.Bytes(), &p); err != nil {
-		t.Fatalf("GET /api/v1/todos%s: %v", query, err)
-	}
-	return p, w.Body.Bytes()
-}
-
 // walkTodoPages follows next_cursor from the first page, limit rows a page, and answers every page read.
-func walkTodoPages(t *testing.T, s *Service, limit int) []todoPage {
+func walkTodoPages(t *testing.T, s *Service, limit int) []todoPageRows {
 	t.Helper()
-	var pages []todoPage
+	var pages []todoPageRows
 	cursor := ""
 	for n := 0; ; n++ {
 		if n > 1000 {
@@ -74,7 +62,7 @@ func todoIDs(rows []listedTodo) []string {
 	return ids
 }
 
-func pageIDs(pages []todoPage) []string {
+func pageIDs(pages []todoPageRows) []string {
 	var ids []string
 	for _, p := range pages {
 		ids = append(ids, todoIDs(p.Todos)...)
@@ -185,7 +173,6 @@ func TestTodosPaginationKeepsCompleteAnswerWithoutParameters(t *testing.T) {
 
 func TestTodosCompleteAnswerKeepsMoreThanFiftyClosedRowsAndTheCompleteBoard(t *testing.T) {
 	s := manyTodos(57)
-	setTodosV2ForTest(t, s, true, false)
 	w := serve(s, "GET", "/api/v1/todos", "")
 	if w.Code != http.StatusOK {
 		t.Fatalf("complete answer: %d %s", w.Code, w.Body)
@@ -200,7 +187,7 @@ func TestTodosCompleteAnswerKeepsMoreThanFiftyClosedRowsAndTheCompleteBoard(t *t
 	if list.Board == nil || list.Board.Counts.Done != 57 {
 		t.Fatalf("the complete board counts %+v, want 57 done", list.Board)
 	}
-	if got := list.Counts.Sections["done"]; got != 57 {
+	if got := list.Counts.Sections.Of(assistantwire.TodoListSectionDone); got != 57 {
 		t.Fatalf("the complete counts report %d done rows, want 57", got)
 	}
 	var fields map[string]json.RawMessage
@@ -240,7 +227,6 @@ func TestTodosV2FoldedMetadataIncludesClosedHistoryOutsideTheWindow(t *testing.T
 	}
 	s.todos.mu.Unlock()
 
-	setTodosV2ForTest(t, s, true, false)
 	read := func() todosList {
 		t.Helper()
 		_, body := todoPageGet(t, s, "?closed_limit=50")
@@ -322,7 +308,6 @@ func TestTodosClosedLimitBoundsClosedButKeepsOpenAndWholeListNumbers(t *testing.
 			}}}}
 	}
 	s.todos.mu.Unlock()
-	setTodosV2ForTest(t, s, true, false)
 
 	bounded, boundedBody := todoPageGet(t, s, fmt.Sprintf("?closed_limit=%d", closedLimit))
 	whole, wholeBody := todoPageGet(t, s, "")
@@ -654,7 +639,7 @@ func TestTodosPaginationPagesExtensionRowsAfterScoping(t *testing.T) {
 		if pw.Code != http.StatusOK {
 			t.Fatalf("an extension's page: %d %s", pw.Code, pw.Body)
 		}
-		var page todoPage
+		var page todoPageRows
 		if err := json.Unmarshal(pw.Body.Bytes(), &page); err != nil {
 			t.Fatal(err)
 		}

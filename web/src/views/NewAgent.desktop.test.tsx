@@ -188,6 +188,13 @@ describe("New agent with any other launcher", () => {
     expect(q('[data-testid="new-agent-desktop-hint"]')).toBeNull();
     expect(q('[data-testid="start-host"]')).not.toBeNull();
     expect(listed).toEqual(["/Users/me"]);
+    // Without a remembered folder, CLI launchers default to a usable folder instead of a temporary session (#21299);
+    // clearing the folder still disables Start (unlike desktop temporary sessions).
+    expect(folderInput().value).not.toBe("");
+    expect(button("启动")!.disabled).toBe(false);
+    act(() => q<HTMLButtonElement>(`[aria-label="${t("newagent.clear_folder")}"]`)!.click());
+    await flush();
+    expect(temporary()).toBeNull();
     expect(button("启动")!.disabled).toBe(true);
   });
 });
@@ -210,6 +217,8 @@ describe("New Agent desktop project presets", () => {
   it("allows a Claude temporary session with the selected permission mode", async () => {
     await openPreset("claude-desktop");
     expect(host.textContent).toContain(t("newagent.temporary_session"));
+    expect(host.querySelector("[data-dialog-footer]")!.textContent).toContain(t("newagent.temporary_session"));
+    expect(host.querySelector<HTMLDetailsElement>('[data-testid="new-agent-advanced"]')!.open).toBe(false);
     expect(host.textContent).toContain(t("newagent.permission_mode"));
     expect(button(t("newagent.start"))!.disabled).toBe(false);
     act(() => button(t("newagent.start"))!.click());

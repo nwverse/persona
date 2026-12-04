@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,6 +29,9 @@ func codexStartParams(argv []string, cwd string, e modelExecution) (params map[s
 		return nil, ""
 	}
 	params = map[string]any{"cwd": cwd}
+	var addDirs []string
+	var roConfig map[string]any
+	var roMask uint8
 	for i := 1; i < len(argv); i++ {
 		flag, value, inline := strings.Cut(argv[i], "=")
 		switch flag {
@@ -35,7 +39,7 @@ func codexStartParams(argv []string, cwd string, e modelExecution) (params map[s
 			continue
 		case "--dangerously-bypass-approvals-and-sandbox", "--yolo":
 			params["sandbox"], params["approvalPolicy"] = "danger-full-access", "never"
-		case "--model", "-m", "--sandbox", "-s", "--ask-for-approval", "-a", "--remote", "-c":
+		case "--model", "-m", "--sandbox", "-s", "--ask-for-approval", "-a", "--remote", "--add-dir", "-c":
 			if !inline {
 				i++
 				if i == len(argv) {
@@ -52,15 +56,55 @@ func codexStartParams(argv []string, cwd string, e modelExecution) (params map[s
 				params["approvalPolicy"] = value
 			case "--remote":
 				endpoint = value
-			case "-c":
-				if e.TaskInstructions == "" || value != codexTaskConfig(e.TaskInstructions) {
+			case "--add-dir":
+				if !filepath.IsAbs(value) {
 					return nil, ""
 				}
-				params["developerInstructions"] = e.TaskInstructions
+				addDirs = append(addDirs, value)
+			case "-c":
+				if bit := codexReadOnlyNetworkConfigBit(value); bit != 0 {
+					if roConfig == nil {
+						roConfig = map[string]any{}
+					}
+					if err := setSourceOverride(roConfig, value); err != nil {
+						return nil, ""
+					}
+					roMask |= bit
+					continue
+				}
+				key, _, _ := strings.Cut(value, "=")
+				if strings.TrimSpace(key) != "developer_instructions" {
+					return nil, ""
+				}
+				config := map[string]any{}
+				if err := setSourceOverride(config, value); err != nil {
+					return nil, ""
+				}
+				instructions, ok := config["developer_instructions"].(string)
+				if !ok {
+					return nil, ""
+				}
+				params["developerInstructions"] = instructions
 			}
 		default:
 			return nil, ""
 		}
+	}
+	if roMask != 0 {
+		// Only forward a complete, intact read-only networked permissions profile,
+		// and never alongside an explicit --sandbox flag (which overrides default_permissions).
+		if roMask != codexReadOnlyNetworkConfigAllBits || params["sandbox"] != nil {
+			return nil, ""
+		}
+		params["config"] = roConfig
+	}
+	if len(addDirs) != 0 {
+		if endpoint != "" || !filepath.IsAbs(cwd) {
+			return nil, ""
+		}
+		// This replaces the runtime workspace roots. Include cwd and let Codex
+		// apply its configured sandbox settings, including its own write roots.
+		params["runtimeWorkspaceRoots"] = append([]string{cwd}, addDirs...)
 	}
 	if e.Model != "" {
 		params["model"] = e.Model
@@ -69,6 +113,61 @@ func codexStartParams(argv []string, cwd string, e modelExecution) (params map[s
 		params["serviceTier"] = e.ServiceTier
 	}
 	return params, endpoint
+}
+
+func shouldPrepareCodexThread(argv []string, cwd string, runs modelExecution, dedicatedInstructions bool) bool {
+	if runs.Model != "" && runs.Model != "default" || runs.Effort != "" || dedicatedInstructions {
+		return true
+	}
+	params, _ := codexStartParams(argv, cwd, runs)
+	for _, key := range []string{"model", "sandbox", "approvalPolicy", "developerInstructions", "config"} {
+		if _, ok := params[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func codexStartPreservesWriteAccess(params map[string]any, sandbox json.RawMessage) bool {
+	roots, _ := params["runtimeWorkspaceRoots"].([]string)
+	mode, explicit := params["sandbox"].(string)
+	readOnlyConfig := codexStartHasReadOnlyNetworkConfig(params)
+	if len(roots) == 0 && !explicit && !readOnlyConfig {
+		return true
+	}
+	var policy struct {
+		Type          string   `json:"type"`
+		WritableRoots []string `json:"writableRoots"`
+	}
+	if err := json.Unmarshal(sandbox, &policy); err != nil {
+		return false
+	}
+	switch policy.Type {
+	case "readOnly":
+		return (mode == "read-only" || readOnlyConfig) && len(roots) == 0
+	case "dangerFullAccess":
+		return !readOnlyConfig && (!explicit || mode == "danger-full-access")
+	case "workspaceWrite":
+		if readOnlyConfig || (explicit && mode != "workspace-write") {
+			return false
+		}
+		if len(roots) == 0 {
+			return true
+		}
+		for _, dir := range roots[1:] {
+			if sameDir(dir, roots[0]) { // workspace-write always includes cwd
+				continue
+			}
+			if !slices.ContainsFunc(policy.WritableRoots, func(root string) bool {
+				return filepath.IsAbs(root) && sameDir(root, dir)
+			}) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 func (n *Node) readyStartRemote(home, endpoint string) *codexRemote {
@@ -91,6 +190,27 @@ func (n *Node) readyStartRemote(home, endpoint string) *codexRemote {
 	return nil
 }
 
+func codexDaemonNeedsStart(ctx context.Context, socket string) bool {
+	path, err := codexSocketPath(socket)
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist) // the recognized Codex alias has lost its target
+	}
+	if _, err := os.Lstat(path); err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	if err := privateSocket(path); err != nil {
+		return false
+	}
+	conn, err := (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "unix", path)
+	if err != nil {
+		// Only try Codex's serialized start on a refused connection. It handles a stale socket
+		// itself or waits for an already-starting daemon; never remove the socket or restart it here.
+		return codexSocketRefused(err)
+	}
+	conn.Close()
+	return false
+}
+
 func (n *Node) startEffortRemote(ctx context.Context, home, endpoint, exe, cwd string, pane []string) *codexRemote {
 	home = canonicalCodexHome(home, n.home)
 	socket := filepath.Join(home, "app-server-control", "app-server-control.sock")
@@ -105,7 +225,7 @@ func (n *Node) startEffortRemote(ctx context.Context, home, endpoint, exe, cwd s
 	if !local || n.sessionScope != nil || cfg.Discovery != nil && !*cfg.Discovery {
 		return nil
 	}
-	if _, err := os.Stat(socket); os.IsNotExist(err) {
+	if codexDaemonNeedsStart(ctx, socket) {
 		cmd := exec.CommandContext(ctx, exe, "app-server", "daemon", "start")
 		var daemonExtraEnv []string
 		if runtime.GOOS != "windows" {
@@ -218,19 +338,30 @@ func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, arg
 	}
 	// The app-server accepts even efforts outside its model catalog in thread/start
 	// and settings/update. Validate the selected model when the catalog knows it.
-	models := c.startEffortModels(ctx)
-	if model, _ := params["model"].(string); model != "" {
-		if err := checkCodexStartEffort(models, model, e.Effort); err != nil {
-			return nil, err
+	var models map[string]codexModelEfforts
+	if e.Effort != "" {
+		models = c.startEffortModels(ctx)
+		if model, _ := params["model"].(string); model != "" {
+			if err := checkCodexStartEffort(models, model, e.Effort); err != nil {
+				return nil, err
+			}
 		}
+		cfg, _ := params["config"].(map[string]any)
+		if cfg == nil {
+			cfg = map[string]any{}
+			params["config"] = cfg
+		}
+		cfg["model_reasoning_effort"] = e.Effort
 	}
 	var reply struct {
 		Thread      remoteThreadData
 		ServiceTier json.RawMessage `json:"serviceTier"`
 		Model       string
-		Effort      string `json:"reasoningEffort"`
+		Effort      string          `json:"reasoningEffort"`
+		Sandbox     json.RawMessage `json:"sandbox"`
+
+		ApprovalPolicy json.RawMessage `json:"approvalPolicy"`
 	}
-	params["config"] = map[string]any{"model_reasoning_effort": e.Effort}
 	err := c.wire.call(ctx, "thread/start", params, &reply)
 	var re *codexError
 	if errors.As(err, &re) && re.Code == -32601 {
@@ -249,26 +380,39 @@ func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, arg
 			t.discard()
 		}
 	}()
-	if err := checkCodexStartEffort(models, reply.Model, e.Effort); err != nil {
-		return nil, err
+	if e.Effort != "" {
+		if err := checkCodexStartEffort(models, reply.Model, e.Effort); err != nil {
+			return nil, err
+		}
 	}
 	if reply.Thread.Ephemeral {
 		return nil, errors.New("Codex app-server created an ephemeral thread that cannot be resumed")
+	}
+	// Check effective permissions before resuming so terminal fallback can preserve the flags.
+	if wantApproval, explicit := params["approvalPolicy"].(string); !codexStartPreservesWriteAccess(params, reply.Sandbox) ||
+		explicit && compactJSON(reply.ApprovalPolicy) != string(rawJSON(wantApproval)) {
+		return nil, nil
 	}
 	tier := codexServiceTier(reply.ServiceTier)
 	if e.ServiceTier != "" && e.ServiceTier != tier {
 		return nil, nil
 	}
+	needsSettingsMaterialize := false
 	if reply.Thread.Path != "" && !codexRolloutExists(reply.Thread.Path) {
-		// Codex 0.169 defers the rollout until the first turn. A full read of a
+		// Codex 0.169+ defers the rollout until the first turn. A full read of a
 		// paginated thread writes its initial history before listing turns. On
-		// 0.169.1 that listing can still return -32601 until settings are written
-		// to the materialized thread. Confirm the file before applying effort.
+		// 0.169.1+ that listing returns -32601 (list_turns is not supported yet)
+		// until settings are written to the materialized thread. Confirm the file
+		// before applying settings.
 		if reply.Thread.HistoryMode == "paginated" {
 			err := c.wire.call(ctx, "thread/read", map[string]any{"threadId": t.raw, "includeTurns": true}, nil)
 			var readErr *codexError
-			if err != nil && !(errors.As(err, &readErr) && readErr.Code == -32601 && strings.Contains(readErr.Message, "list_turns")) {
-				return nil, err
+			if err != nil {
+				if errors.As(err, &readErr) && readErr.Code == -32601 && strings.Contains(readErr.Message, "list_turns") {
+					needsSettingsMaterialize = true
+				} else {
+					return nil, err
+				}
 			}
 		}
 		if !codexRolloutExists(reply.Thread.Path) {
@@ -279,25 +423,49 @@ func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, arg
 		}
 	}
 	effort := reply.Effort
-	err = c.wire.call(ctx, "thread/settings/update", map[string]any{"threadId": t.raw, "effort": e.Effort}, nil)
-	switch {
-	case errors.As(err, &re) && re.Code == -32601:
-		// Older servers can confirm the start configuration in the creation reply.
-	case err == nil || (errors.As(err, &re) && re.Code == -32602):
-		// An acknowledgement has no settings. Read the live thread before opening
-		// the pane, including after a rejection that may have partially applied.
-		var read struct {
-			Thread remoteThreadData
-		}
-		if err := c.wire.call(ctx, "thread/read", map[string]any{"threadId": t.raw, "includeTurns": false}, &read); err != nil || read.Thread.ID != t.raw {
+	if e.Effort != "" {
+		err = c.wire.call(ctx, "thread/settings/update", map[string]any{"threadId": t.raw, "effort": e.Effort}, nil)
+		switch {
+		case errors.As(err, &re) && re.Code == -32601:
+			// Older servers can confirm the start configuration in the creation reply,
+			// unless paginated bootstrap still requires a settings event before resume.
+			if needsSettingsMaterialize {
+				return nil, nil
+			}
+		case err == nil || (errors.As(err, &re) && re.Code == -32602):
+			// An acknowledgement has no settings. Read the live thread before opening
+			// the pane, including after a rejection that may have partially applied.
+			var read struct {
+				Thread remoteThreadData
+			}
+			if err := c.wire.call(ctx, "thread/read", map[string]any{"threadId": t.raw, "includeTurns": false}, &read); err != nil || read.Thread.ID != t.raw {
+				return nil, nil
+			}
+			effort = read.Thread.Effort
+		default:
 			return nil, nil
 		}
-		effort = read.Thread.Effort
-	default:
-		return nil, nil
-	}
-	if effort != e.Effort {
-		return nil, nil
+		if effort != e.Effort {
+			return nil, nil
+		}
+	} else if needsSettingsMaterialize {
+		// When starting without an explicit effort on a paginated thread whose
+		// materialization hit -32601 (list_turns), TUI bootstrap thread/resume also
+		// fails with -32601 until a non-empty thread/settings/update writes a
+		// thread_settings_applied event. Re-apply the thread's active model (or
+		// effort) without overriding configured defaults.
+		update := map[string]any{"threadId": t.raw}
+		switch {
+		case reply.Model != "":
+			update["model"] = reply.Model
+		case reply.Effort != "":
+			update["effort"] = reply.Effort
+		default:
+			return nil, nil
+		}
+		if err := c.wire.call(ctx, "thread/settings/update", update, nil); err != nil {
+			return nil, nil
+		}
 	}
 	t.public = n.registerCodex(c.spec.Home, t.raw, reply.Thread.Path)
 	if t.public == "" || n.codexBlocked(t.public) {
@@ -310,6 +478,9 @@ func (n *Node) prepareCodexEffort(ctx context.Context, launch host.Launcher, arg
 	thread.serviceTier = tier
 	thread.created = time.Now()
 	thread.revision++
+	if thread.files == nil {
+		thread.files = map[string][]string{}
+	}
 	c.threads[t.raw] = thread
 	c.mu.Unlock()
 	keep = true

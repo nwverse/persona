@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/cachewarm"
 	"github.com/nwverse/persona/server/internal/noderunner/runnerproto"
 	"github.com/nwverse/persona/server/internal/osproc"
+	"github.com/nwverse/persona/server/internal/procinfo"
 )
 
 // Options is the host's private launch configuration. Construct it with NewOptions.
@@ -220,6 +221,7 @@ func Run(ctx context.Context, o Options) error {
 	var result error
 	running := true
 	childWait := exited
+	ctxDone := ctx.Done()
 	for running {
 		select {
 		case result = <-childWait:
@@ -249,7 +251,8 @@ func Run(ctx context.Context, o Options) error {
 					h.requestStop()
 				}
 			}
-		case <-ctx.Done():
+		case <-ctxDone:
+			ctxDone = nil
 			h.requestStop()
 		case <-tick.C:
 			if h.cache != nil {
@@ -268,7 +271,17 @@ func Run(ctx context.Context, o Options) error {
 			h.mu.Lock()
 			childExited := h.childExited
 			h.mu.Unlock()
-			if childExited || h.childComplete() {
+			if childExited {
+				running = false
+				continue
+			}
+			if h.childComplete() {
+				// j.finish already ran before exited <- err was consumed by childWait;
+				// drain exited without signaling a potentially reused child PID.
+				result = <-exited
+				if h.cache != nil {
+					h.cache.CloseListener()
+				}
 				running = false
 				continue
 			}
@@ -513,6 +526,16 @@ func ReadMetadata(path string) (runnerproto.Metadata, error) {
 	}
 	if e == nil && (m.RunnerProtocol != runnerproto.Protocol || m.StartTime == "" || m.PID < 2) {
 		e = fmt.Errorf("invalid runner metadata")
+	}
+	if e == nil && m.ChildStartTime != "" {
+		// Normalize legacy pre-upgrade osproc start formats ("ticks:", "usec:", "ft:")
+		// at the read boundary into procinfo's canonical StartMark format. Malformed
+		// non-empty values stay non-empty so callers still reject them instead of
+		// degrading to an unmarked PID check. StartTime retains its stored wire form so
+		// Handshake still matches a live pre-upgrade runner across an upgrade.
+		if canonical, ok := procinfo.CanonicalStartMark(m.ChildStartTime); ok {
+			m.ChildStartTime = canonical
+		}
 	}
 	return m, e
 }

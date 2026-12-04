@@ -151,8 +151,8 @@ func (s *Service) acceptedDeliveryError(ctx context.Context, t Todo, link, outco
 	for _, link := range repoPRs {
 		addPR(link.CanonicalURL)
 	}
-	if explicitLinkPR && !referencePRs[normalizePRKey(pr)] {
-		addPR(pr)
+	if (explicitLinkPR || otherReviewCandidate(link)) && !referencePRs[normalizePRKey(link)] {
+		addPR(link)
 	}
 
 	var notes []string
@@ -244,7 +244,7 @@ func (s *Service) checkGitHubPRDelivery(ctx context.Context, t Todo, pr, gate st
 			return "", nil, nil
 		}
 	}
-	if r.Err != nil && allowNonPRCleanup {
+	if r.Err != nil && !errors.Is(r.Err, errGitHubUnconfigured) && allowNonPRCleanup {
 		if refreshed, err := s.tryForgetNonPR(ctx, t, pr, m[1], number); refreshed != nil || err != nil {
 			return "", refreshed, err
 		}
@@ -436,24 +436,38 @@ func notLiveError(s *Service, t Todo, pr string, r deployResult) error {
 		"If nothing could be delivered at all, accept it with outcome cannot", t.ID, pr, why)
 }
 
-// otherReviewLink: link is exactly a review request on a host other than GitHub (prLink's merge request form).
+// otherReviewLink: link is a review request on a host other than GitHub.
 func otherReviewLink(link string) bool {
-	return link != "" && !ciPRURL.MatchString(link) && prLink.FindString(link) == link
+	if link == "" || ciPRURL.MatchString(link) {
+		return false
+	}
+	if prLink.FindString(link) == link {
+		return true
+	}
+	_, parsed, err := repository.ParseTaskLink(link)
+	return err == nil && parsed.Kind == "pull_request"
 }
 
 // otherHostDelivery holds t while its review request pr, not a GitHub pull request, is readably not merged by the code
 // host of its host; a host none reads, or one that cannot answer now, only gets the reply's note. A pr that is no
 // review request at all (none recorded) holds nothing, as before.
 func (s *Service) otherHostDelivery(ctx context.Context, t Todo, pr, gate string) (string, error) {
-	if !otherReviewLink(pr) {
+	if !otherReviewCandidate(pr) {
 		return "", nil
 	}
-	wait, cancel := providerCall(withProviderBudget(ctx))
-	s.awaitProviders(wait)
-	cancel()
-	h, host := s.codeHostFor(pr)
+	ctx = s.withTaskRepoMachine(ctx, t.ID)
+	known := otherReviewLink(pr)
+	if known {
+		wait, cancel := providerCall(withProviderBudget(ctx))
+		s.awaitProviders(wait)
+		cancel()
+	}
+	h, host := s.codeHostFor(ctx, pr)
 	lang := s.lang(ctx)
 	if h == nil {
+		if !known {
+			return "", nil
+		}
 		s.logf("task %s: delivery %s not checked: no code host reads %s", t.ID, pr, host)
 		if s.repoExt == nil || s.providersListed() {
 			recordFollowupWatchHint(ctx, pr, repository.PRFollowupWatchHostNotConnected, repository.PRFollowupReasonUnsupportedHost)
@@ -464,6 +478,8 @@ func (s *Service) otherHostDelivery(ctx context.Context, t Todo, pr, gate string
 	status, err := h.ReviewStatus(cctx, pr)
 	cancel()
 	switch {
+	case !known && errors.Is(err, errNotReviewRequest):
+		return "", nil
 	case errors.Is(err, errReviewUnsupported):
 		s.logf("task %s: delivery %s not checked: %s cannot read its state", t.ID, pr, h.Name())
 		recordFollowupWatchHint(ctx, pr, repository.PRFollowupWatchHostNotConnected, repository.PRFollowupReasonUnsupportedHost)
