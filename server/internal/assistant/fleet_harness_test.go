@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devices"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -139,6 +140,28 @@ func (d *fleetDevs) CallNode(_ context.Context, id, method string, params json.R
 	call := n.call
 	d.mu.Unlock()
 	if call == nil {
+		switch method {
+		case DeviceSessionsList:
+			d.mu.Lock()
+			list := append([]proto.Session(nil), n.sessions...)
+			d.mu.Unlock()
+			return json.Marshal(map[string]any{"sessions": list})
+		case devicewire.MethodSessionsExists:
+			var p struct {
+				SessionID string `json:"session_id"`
+			}
+			_ = json.Unmarshal(params, &p)
+			d.mu.Lock()
+			exists := false
+			for _, s := range n.sessions {
+				if sessionNamesID(s, p.SessionID) {
+					exists = true
+					break
+				}
+			}
+			d.mu.Unlock()
+			return json.Marshal(map[string]any{"exists": exists})
+		}
 		return json.RawMessage(`{}`), nil
 	}
 	out, err := call(method, params)

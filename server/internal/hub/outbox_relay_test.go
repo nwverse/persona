@@ -178,7 +178,7 @@ func TestHandedOverOutlivesTheHubProcess(t *testing.T) {
 		<-c.out
 		_ = h.push.setPrefs(c.device, NotifyPrefs{Input: false, Done: DoneOff})
 		raw, _ := json.Marshal(assistantwire.NotifyRequest{Notification: assistantwire.Notification{ID: id,
-			Kind: assistantwire.NotifyPush, Title: "once"}})
+			Kind: assistantwire.NotifyPush, Title: "once", Level: "P0"}})
 		if _, err := busMethods[assistantwire.MethodNotify](h, context.Background(), nil, raw); err != nil {
 			t.Fatal(err)
 		}
