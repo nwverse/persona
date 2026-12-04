@@ -2239,13 +2239,14 @@ type SecretsUsedEvent struct {
 // with state) and its buttons (category ext.<extension>.<hash of the action ids>, registered by the app as it meets
 // it).
 type ExtensionNotification struct {
-	Extension string `json:"extension"`
+	Extension string         `json:"extension"`
+	UI        string         `json:"ui,omitempty"`
+	State     string         `json:"state,omitempty"`
+	Actions   []NotifyAction `json:"actions,omitempty"`
 	// The extension's notification category id (one of its manifest notification_categories), when the alert named one
-	// (#13402). Older hubs omit it and older apps ignore it.
+	// (#13402). Older hubs omit it and older apps ignore it. Declared after actions so the generated positional
+	// constructors keep the historical (extension, ui, state, actions) parameter order.
 	Category NotificationCategoryID `json:"category,omitempty"`
-	UI       string                 `json:"ui,omitempty"`
-	State    string                 `json:"state,omitempty"`
-	Actions  []NotifyAction         `json:"actions,omitempty"`
 }
 
 // Tone: A role color the app picks, never one of the extension's own. An unknown tone draws as neutral.
