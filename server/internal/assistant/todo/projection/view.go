@@ -52,12 +52,10 @@ func View(f Facts, now time.Time) assistantwire.TodoSummary {
 
 // place is f's placement at now, next_change_at included.
 func place(f *Facts, now time.Time) placement {
-	r := read(f, now)
-	if f.Canonical != nil {
-		return r.canonicalPlace()
+	p := read(f, now).place()
+	if f.Canonical == nil {
+		p.NextChangeAt = nextChange(f, now, p.TodoSummary)
 	}
-	p := r.legacyPlace()
-	p.NextChangeAt = nextChange(f, now, p.TodoSummary)
 	return p
 }
 
