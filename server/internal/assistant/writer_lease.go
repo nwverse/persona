@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
@@ -12,6 +13,7 @@ import (
 const (
 	defaultWriterLeaseTTL            = 15 * time.Second
 	defaultWriterLeaseRetry          = 250 * time.Millisecond
+	writerLeaseWriteReclaimTimeout   = 250 * time.Millisecond
 	defaultWriterLeaseReleaseTimeout = 3 * time.Second
 	defaultShutdownDrainTimeout      = 5 * time.Second
 )
@@ -21,8 +23,10 @@ type managerWriterLeaseStore interface {
 	AcquireManagerWriterLease(ctx context.Context, holder string, ttl time.Duration) (*db.ManagerWriterLease, error)
 	TakeoverManagerWriterLease(ctx context.Context, holder string, ttl time.Duration) (*db.ManagerWriterLease, error)
 	RenewManagerWriterLease(ctx context.Context, lease *db.ManagerWriterLease, ttl time.Duration) error
+	ReclaimManagerWriterLease(ctx context.Context, lease *db.ManagerWriterLease, ttl time.Duration) error
 	ReleaseManagerWriterLease(ctx context.Context, lease *db.ManagerWriterLease) error
 	SetWriterLease(lease *db.ManagerWriterLease)
+	WriterLease() *db.ManagerWriterLease
 }
 
 // settingRevisionCAS is the row-revision compare-and-set interface exposed by *db.DB and repositorystore.Store.
@@ -44,8 +48,8 @@ func writerLeaseHolderID(managerID string) string {
 	return fmt.Sprintf("%s-%s", managerID, randomHex(8))
 }
 
-// acquireManagerWriterLease waits until no other live manager holds the writer lease, acquires a new strictly
-// increasing epoch, and binds it on store so all subsequent setting writes are atomically fenced.
+// acquireManagerWriterLease waits until no other live manager holds the writer lease, acquires a strictly
+// increasing epoch, and binds it on store so subsequent writes are atomically fenced.
 func acquireManagerWriterLease(ctx context.Context, store managerWriterLeaseStore, holder string, ttl, retry time.Duration, logf func(string, ...any)) (*db.ManagerWriterLease, error) {
 	if ttl <= 0 {
 		ttl = defaultWriterLeaseTTL
@@ -65,15 +69,16 @@ func acquireManagerWriterLease(ctx context.Context, store managerWriterLeaseStor
 	}()
 	for {
 		lease, err := store.AcquireManagerWriterLease(ctx, holder, ttl)
-		if err != nil {
+		switch {
+		case err != nil:
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
 			logf("writer lease acquire failed (retrying): %v", err)
-		} else if lease != nil {
+		case lease != nil:
 			store.SetWriterLease(lease)
 			return lease, nil
-		} else if !loggedWait {
+		case !loggedWait:
 			loggedWait = true
 			logf("writer lease held by another active manager; waiting for release or expiry")
 		}
@@ -88,13 +93,14 @@ func acquireManagerWriterLease(ctx context.Context, store managerWriterLeaseStor
 	}
 }
 
-// startWriterLeaseRenewal keeps lease extended until stop is called or ctx ends. If the lease is lost
-// (superseded by a newer epoch or expired), onLost is invoked immediately so the stale manager stops.
+// startWriterLeaseRenewal keeps lease extended until stop is called or ctx ends. Expiry can be recovered
+// after a process pause. A superseded or released lease invokes onLost so the stale manager stops.
 func startWriterLeaseRenewal(ctx context.Context, store managerWriterLeaseStore, lease *db.ManagerWriterLease, ttl time.Duration, onLost func(), logf func(string, ...any)) func() {
 	if ttl <= 0 {
 		ttl = defaultWriterLeaseTTL
 	}
 	interval := max(ttl/3, 50*time.Millisecond)
+	timeout := min(interval, 5*time.Second)
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
@@ -110,20 +116,23 @@ func startWriterLeaseRenewal(ctx context.Context, store managerWriterLeaseStore,
 				return
 			case <-t.C:
 			}
-			callCtx, callCancel := context.WithTimeout(renewCtx, min(interval, 5*time.Second))
+			callCtx, callCancel := context.WithTimeout(renewCtx, timeout)
 			err := store.RenewManagerWriterLease(callCtx, lease, ttl)
 			callCancel()
+			if errors.Is(err, db.ErrWriterLeaseLost) && renewCtx.Err() == nil {
+				err = reclaimWriterLease(renewCtx, store, lease, ttl, timeout, logf)
+			}
 			if err == nil {
 				continue
 			}
+			if renewCtx.Err() != nil {
+				return
+			}
 			if errors.Is(err, db.ErrWriterLeaseLost) {
-				logf("writer lease lost (epoch %d superseded or expired): stopping manager", lease.Epoch)
+				logf("writer lease lost (epoch %d superseded or released): stopping manager", lease.Epoch)
 				if onLost != nil {
 					onLost()
 				}
-				return
-			}
-			if renewCtx.Err() != nil {
 				return
 			}
 			logf("writer lease renew failed (epoch %d): %v", lease.Epoch, err)
@@ -133,6 +142,16 @@ func startWriterLeaseRenewal(ctx context.Context, store managerWriterLeaseStore,
 		cancel()
 		<-done
 	}
+}
+
+func reclaimWriterLease(ctx context.Context, store managerWriterLeaseStore, lease *db.ManagerWriterLease, ttl, timeout time.Duration, logf func(string, ...any)) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	err := store.ReclaimManagerWriterLease(ctx, lease, ttl)
+	if err == nil {
+		logf("writer lease reclaimed (epoch %d)", lease.Epoch)
+	}
+	return err
 }
 
 // releaseManagerWriterLease marks lease as released in Postgres (preserving epoch monotonicity) and clears the pool fence.
@@ -160,12 +179,38 @@ func (s *Service) observeStoreWriteErr(err error) {
 	if !errors.Is(err, db.ErrWriterLeaseLost) {
 		return
 	}
-	s.writerLeaseLostOnce.Do(func() {
-		s.logf("writer lease lost during state write: stopping manager")
-		if fn := s.onWriterLeaseLost.Load(); fn != nil && *fn != nil {
-			(*fn)()
+	onLost := s.onWriterLeaseLost.Load()
+	store, ok := s.store().(managerWriterLeaseStore)
+	ctx := s.runCtx()
+	if onLost == nil || !ok || ctx.Err() != nil {
+		return
+	}
+	lease := store.WriterLease()
+	if lease == nil || !s.writerLeaseReclaiming.CompareAndSwap(false, true) {
+		return
+	}
+	// Schedule and relay writes can report the fence error under their locks. Coalesce concurrent
+	// reports and check the lease on a separate goroutine so those writes can return immediately.
+	go func() {
+		defer s.writerLeaseReclaiming.Store(false)
+		err := reclaimWriterLease(ctx, store, lease, defaultWriterLeaseTTL, writerLeaseWriteReclaimTimeout, s.logf)
+		if err == nil || ctx.Err() != nil {
+			return
 		}
-	})
+		if !errors.Is(err, db.ErrWriterLeaseLost) {
+			s.logf("writer lease reclaim after state write failed (epoch %d): %v", lease.Epoch, err)
+			return
+		}
+		// The result only applies to the binding this check used.
+		current := store.WriterLease()
+		if current == nil || current.Holder != lease.Holder || current.Token != lease.Token || current.Epoch != lease.Epoch {
+			return
+		}
+		s.writerLeaseLostOnce.Do(func() {
+			s.logf("writer lease lost during state write (epoch %d): stopping manager", lease.Epoch)
+			(*onLost)()
+		})
+	}()
 }
 
 func (s *Service) shutdownDrainBudget() time.Duration {
@@ -175,9 +220,7 @@ func (s *Service) shutdownDrainBudget() time.Duration {
 	return defaultShutdownDrainTimeout
 }
 
-// drainInflight marks the service stopping, cancels pending relay hold timers so no new work starts, and waits
-// up to timeout for in-flight scheduled tasks and relay handlers to finish. It returns true when all tracked
-// work finished before the deadline, or logs the remaining counts honestly and returns false on timeout.
+// drainInflight marks stopping, disarms relay/supervise timers, and waits up to timeout for tracked work.
 func (s *Service) drainInflight(timeout time.Duration) bool {
 	s.stopping.Store(true)
 	b := &s.relays
@@ -189,14 +232,25 @@ func (s *Service) drainInflight(timeout time.Duration) bool {
 		delete(b.holds, id)
 	}
 	b.mu.Unlock()
-
+	s.supervise.mu.Lock()
+	s.supervise.stopped = true
+	if s.supervise.timer != nil {
+		s.supervise.timer.Stop()
+		s.supervise.timer, s.supervise.timerAt = nil, time.Time{}
+	}
+	s.supervise.mu.Unlock()
 	if timeout <= 0 {
 		timeout = defaultShutdownDrainTimeout
 	}
 	done := make(chan struct{})
 	go func() {
-		s.sched.inflight.Wait()
-		s.relays.inflight.Wait()
+		var wg sync.WaitGroup
+		wg.Go(s.sched.inflight.Wait)
+		wg.Go(s.relays.inflight.Wait)
+		wg.Go(s.stopSuperviseTimers)
+		wg.Go(func() { s.parkWatchSweep.Lock(); s.parkWatchSweep.Unlock() })
+		wg.Go(s.notifs.deliveryWG.Wait)
+		wg.Wait()
 		close(done)
 	}()
 	timer := time.NewTimer(timeout)
@@ -205,10 +259,8 @@ func (s *Service) drainInflight(timeout time.Duration) bool {
 	case <-done:
 		return true
 	case <-timer.C:
-		schedLeft := s.sched.inflightCount.Load()
-		relayLeft := s.relays.inflightCount.Load()
 		s.logf("shutdown: timed out after %s waiting for in-flight work (%d scheduled task(s), %d relay handler(s) still running)",
-			timeout, schedLeft, relayLeft)
+			timeout, s.sched.inflightCount.Load(), s.relays.inflightCount.Load())
 		return false
 	}
 }
