@@ -30,7 +30,9 @@ import { MachineDirectory } from '../components/MachineDirectory';
 import { PhoneIconButton, PhoneNavigationIcon, PhoneStyle } from '../design/PhoneStyle';
 import { PhoneOutlineIcon } from '../design/PhoneOutlineIcon';
 import { phoneAppearancePage, phoneSettingsLink, pushPhoneSetting } from '../core/PhoneSettingsNavigation';
+import type { AssistantLaunchComputer } from '../core/MultiComputerLaunch';
 import { SettingsDirectory, PhoneSettingsOptions } from '../components/SettingsDirectory';
+import { IntegrationsV2Page } from '../components/IntegrationsV2Page';
 import { PhoneAlarmsSettings } from '../components/PhoneAlarmsSettings';
 import { XiaoYiSettingsPage } from '../components/XiaoYiSettingsPage';
 import { PhoneSettingsDevicePages } from '../components/PhoneSettingsDevicePages';
@@ -678,6 +680,17 @@ struct Index {
         MenuItem({content:tr('notif_center_title')}).onClick(() => { this.notificationsSheetShown = true; }).id('shell.menu.notifications')
         MenuItem({content:tr('weekly_review_title')}).onClick(() => { this.openWeeklyReviewSheet(); }).id('shell.menu.weekly_review')
         MenuItem({content:tr('new_chat')}).onClick(() => this.newConversation())
+        if (this.model.eligibleLaunchComputers().length > 1) {
+          MenuItemGroup({ header: tr('launch_computer_new_chat_on') }) {
+            ForEach(this.model.eligibleLaunchComputers(), (comp: AssistantLaunchComputer) => {
+              MenuItem({
+                content: comp.name + (comp.isDefault ? ' · ' + tr('launch_computer_default_badge') : '')
+              })
+                .onClick(() => this.newConversation(comp.id))
+                .id('shell.menu.new_chat_machine.' + comp.id)
+            }, (comp: AssistantLaunchComputer) => comp.id)
+          }
+        }
         if (this.model.mainActivityRow()) {
           MenuItem({content:tr('background_activity')}).onClick(() => this.openActivity()).id('background-activity-menu')
         }
@@ -2205,6 +2218,7 @@ struct Index {
           onOpenConversation: (row: ResourceRow) => {
             this.spacesSheetShown = false;
             this.openPickedChat(row);
+            if (this.model.connected) this.model.refresh().catch(() => undefined);
           },
           onClose: () => { this.spacesSheetShown = false; }
         })
@@ -3368,11 +3382,11 @@ struct Index {
     while (this.defaultMainPending && current()) await new Promise<void>((resolve) => this.mainReadWaiters.push(resolve));
     if (current()) await this.resolveMainDestination();
   }
-  private newConversation(): void {
+  private newConversation(machineId: string = ''): void {
     this.navigationIntent++;
     const scope = this.model.scope(), generation = this.model.connectionGeneration(), ownerKey = JSON.stringify([scope, generation]);
     this.creatingConversations.set(ownerKey, (this.creatingConversations.get(ownerKey) || 0) + 1);
-    this.model.newConversation().then((row: ResourceRow) => { if (this.model.owns(generation, scope)) this.pushChat(row); })
+    this.model.newConversation(machineId).then((row: ResourceRow) => { if (this.model.owns(generation, scope)) this.pushChat(row); })
       .catch((error: Error) => { if (this.model.owns(generation, scope)) this.model.reportError(error); })
       .finally(() => { const remaining = (this.creatingConversations.get(ownerKey) || 1) - 1; if (remaining) this.creatingConversations.set(ownerKey, remaining); else this.creatingConversations.delete(ownerKey); });
   }
@@ -3385,6 +3399,7 @@ struct Index {
     if (page === 'appearance') return 'phone_settings_display';
     if (page === 'phone_meeting_options') return 'meetings';
     if (page === 'labs') return 'labs_title';
+    if (page === 'integrations') return 'integrations_v2_title';
     if (page === 'assistant_notifications') return 'notif_center_title';
     if (page === 'weekly_review') return 'weekly_review_title';
     if (page === 'urgent_calls') return 'urgent_calls_title';
@@ -4831,6 +4846,22 @@ struct Index {
         XiaoYiSettingsPage({model:this.model,elevated:true}).layoutWeight(1)
       } else if (this.phoneSettingsPage==='labs') {
         LabsSettingsPage({model:this.model,active:this.phoneSettingsShown}).layoutWeight(1)
+      } else if (this.phoneSettingsPage === 'integrations') {
+        IntegrationsV2Page({
+          model: this.model,
+          active: this.phoneSettingsShown,
+          onOpenLegacyTarget: (targetPage: string, targetId: string, targetTitle: string) => {
+            if (targetPage === 'phone_inbox_sources') {
+              this.phoneSettingsTrail = pushPhoneSetting(this.phoneSettingsTrail, 'phone_inbox_sources');
+            } else if (targetPage) {
+              const row = new ResourceRow(targetId, targetTitle || targetId, 'settings_detail');
+              row.group = this.model.profile.id;
+              row.manager = this.model.profile.manager || this.model.rosterDefaultId;
+              this.suspendPhoneSettings('settings');
+              this.openSettingsDetail(targetPage, row);
+            }
+          }
+        }).layoutWeight(1)
       } else if (['phone_hubs','phone_pairing','about','storage','phone_live_screen','phone_health_reports'].includes(this.phoneSettingsPage)) {
         PhoneSettingsDevicePages({model:this.model,elevated:true,page:this.phoneSettingsPage,
           onOpen:(key:string)=>this.openFromPhoneSettings(key),onPair:()=>this.pairFromSettings()}).layoutWeight(1)
@@ -4966,6 +4997,7 @@ struct Index {
         .width(40)
         .height(40)
         .padding(0)
+        .responseRegion(ButtonStyles.touchRegion(40))
         .backgroundColor(this.drawerPlaceSelected(kind) ? Colors.selection : Colors.surface)
         .border({
           width: this.drawerPlaceSelected(kind) ? 1.5 : PhoneStyle.surfaceEdgeWidth(0.5),
@@ -4990,6 +5022,7 @@ struct Index {
         .width(40)
         .height(40)
         .padding(0)
+        .responseRegion(ButtonStyles.touchRegion(40))
         .backgroundColor(Colors.surface)
         .border({
           width: this.chatSelectionShown('conversation') && this.detailModel.selected.id === this.model.mainId ? 2 : PhoneStyle.surfaceEdgeWidth(0.5),
@@ -5032,6 +5065,7 @@ struct Index {
           .width(36)
           .height(34)
           .padding(0)
+          .responseRegion({ x: -4, y: -9, width: Tokens.controlBar, height: Tokens.controlBar })
           .backgroundColor(this.peer() === 0 && !this.projectPlace() ? Colors.action : Color.Transparent)
           .accessibilityText(tr('persona'))
           .accessibilitySelected(this.peer() === 0 && !this.projectPlace())
@@ -5053,6 +5087,7 @@ struct Index {
           .width(36)
           .height(34)
           .padding(0)
+          .responseRegion({ x: -4, y: -1, width: Tokens.controlBar, height: Tokens.controlBar })
           .backgroundColor(this.peer() === 1 && !this.projectPlace() ? Colors.action : Color.Transparent)
           .accessibilityText(tr('agents'))
           .accessibilitySelected(this.peer() === 1 && !this.projectPlace())
@@ -5094,6 +5129,7 @@ struct Index {
       .width(40)
       .height(40)
       .padding(0)
+      .responseRegion(ButtonStyles.touchRegion(40))
       .margin({ top: 10, bottom: 14 })
       .backgroundColor(Colors.surface)
       .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: Colors.divider, radius: 20 })
@@ -5906,6 +5942,7 @@ struct Index {
                   SymbolGlyph($r('sys.symbol.xmark')).fontSize('10vp').fontColor([Color.White])
                 }.width(18).height(18).padding(0).backgroundColor(Colors.mediaBadge)
                   .responseRegion(ButtonStyles.touchRegion(18))
+                  .accessibilityText(tr('remove'))
                   .onClick(() => this.newAgentAttachments?.removePhoto(photo.id))
                   .id('agent.attach.remove_photo.' + photo.id)
               }
@@ -5932,6 +5969,7 @@ struct Index {
                   SymbolGlyph(IconActions.symbol('remove')).fontSize('14vp').fontColor([Colors.secondary])
                 }.width(24).height(24).padding(0).backgroundColor(Color.Transparent)
                   .responseRegion(ButtonStyles.touchRegion(24))
+                  .accessibilityText(tr('remove'))
                   .onClick(() => this.newAgentAttachments?.removeFile(file.id))
                   .id('agent.attach.remove_file.' + file.id)
               }.width('100%').padding({ left: 12, right: 8, top: 6, bottom: 6 }).backgroundColor(Colors.sheetCard).borderRadius(10)

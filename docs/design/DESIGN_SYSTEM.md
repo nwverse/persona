@@ -110,14 +110,14 @@ Relationship to other docs:
 1. UI code uses only tokens: font level, `Theme.Space`, `Theme.Radius`, `Theme.Size` with `scaledFrame`, `Theme.Motion`, role colors, `Theme.Icon`. A plain `frame` is for lines of 4 pt or less.
 2. Never restyle an existing screen directly. A new look is a new `AppStyle` or `ThemeColor`. A change that brings a screen in line with this document is a fix, not a new look; when it changes what a primary screen shows, it is a large change (section 1.4).
 3. Button text never wraps (decided 2026-11-10). A button label stays on one line at every text size. When a label would be truncated, work through these in order: (a) shorten the copy, in every language; (b) ask whether a button is the right control here, since long or user-supplied text is content and belongs in a row, a list or the body, and a set of actions that doesn't fit goes into a menu (a decision row's actions are not hidden in a menu: see the exception below); (c) stack the whole button group vertically, primary action first, each label still on one line: at accessibility text sizes (`dynamicTypeSize.isAccessibilitySize`), and at any size where a label would not fit its share of the row. `StackingButtonRow` (3.7) decides that by measured width, not by text size (#6151). Exception, decided in `docs/design/task-cards.md` P1 (#5569): on a narrow width the owner-decision row's text takes the full width and its buttons go below it, the secondary buttons together in one row (wrapping onto the next line whole when they do not fit) and the primary button on its own full-width line last, at every text size; there is no Actions menu. `minimumScaleFactor` is a last resort for small overflows such as long translations, never the fix for a label that is too long. HIG-003 and HIG-012 in `docs/design/HIG_AUDIT.md` are tracked against this rule.
-4. Use `SecretField`, not `SecureField`, for tokens and keys. A key a secret provider's reference can stand in for uses
+4. Use `SecretField` for tokens and keys (`scripts/test/test_apple_design_rules.py` counts `SecureField`). A key a secret provider's reference can stand in for uses
    `ProviderKeyField` (iOS and Android) or `KeyField` (web): its **Use a reference** switch stays with that key (on the
    web, at the end of the key's label row, so in a list of computers' keys each switch sits with its own), and a
    reference is typed in plain text, never masked. Android's extension-secret sheet uses the same explicit switch and
    visible reference field; neither client guesses reference mode from an `op://` prefix
    (`docs/extensions/secret-providers.md` "In the apps").
-5. Never write `glassEffect` or `.glass` directly. Go through `.surface` and `.themedButton`.
-6. Docs are English only. User-visible strings go through the string catalogs (section 5.5).
+5. Glass goes through `.surface` and `.themedButton` (`scripts/test/test_apple_design_rules.py`).
+6. Docs are English only (`scripts/ci/docs_english_ratchet.py`). User-visible strings go through the string catalogs (section 5.5).
 7. Apple confirmations use `.accessibleConfirmationDialog` (`apple/Persona/DesignSystem/WindowTextSize.swift`). The shared component uses a confirmation dialog through xxxLarge and an alert above it. Set `requiresVisibleCancel: true` on a confirmation with a payload when Cancel must stay visible even if iOS would use a popover. That confirmation uses an alert at every text size. Keep every action label on one line under rule 3. Set `hasCancel: true` when the actions already include Cancel. The alert adds it otherwise. `ConfirmationDialogRuleTests` rejects direct SwiftUI confirmation dialog calls.
 
 ### 1.3 Enforcement today
@@ -131,12 +131,14 @@ Relationship to other docs:
 | `apple/PersonaTests/ConfirmationDialogRuleTests.swift` | Every Swift source under `apple/Persona` uses `.accessibleConfirmationDialog`; the only direct `.confirmationDialog` calls are the shared implementation in `WindowTextSize.swift`. No baseline or per-page exemptions. |
 | `apple/PersonaTests/ContinuousMotionTests.swift` | Every unending animation lists where Reduce Motion stops it. |
 | `StyleSpecTests` (Apple) | Contrast floors for every style and theme color. |
+| `scripts/test/test_apple_design_rules.py` with `scripts/test/apple_design_rules_baseline.json` | Runs without a Mac. No `.glassEffect(` / `.buttonStyle(.glass…)` outside `Styling.swift`, `SystemCompat.swift` and Vision's `SwiftUICompat.swift`; no `switch AppStyle.current` or `AppStyle.current ==` outside `apple/Shared/Design`; every UI-test launch pins a style. Per-file counts that may only go down: `SecureField(` outside `SecretEntry.swift`, `AppStyle.current` outside the design layer, `.launchPersona(` in UI tests. |
 | `web/src/ui/theme-contrast.test.ts` | AA 4.5:1 for text tokens on seven backgrounds, both schemes. |
+| `scripts/ci/web_font_ratchet.py`, `scripts/ci/web_token_ratchet.py` | Per-file counts under `web/src` of hard-coded px font sizes, and of hex colors, arbitrary `rounded-[…]`, `shadow-[…]` and motion values past the tokens. Counts may only go down (`docs/operations/testing.md`, "Count ratchets"). |
 | `scripts/app/android_token_baseline.py` | Per-file counts of hard-coded colors, font sizes and dp in every Android module, the design system included (not the generated `Tokens.kt`), and of Material 3 components that pages may not use. Counts may only go down; a wildcard `material3` import outside the design system fails. |
 | `scripts/app/android_motion_baseline.py` | Per-file counts of literal animation specs under `android/**/src/main` (`tween` / `spring` / `snap` including empty, typed and positional forms; `keyframes { }` / `keyframes()`; default `AnimatedVisibility` / `Crossfade` / `AnimatedContent` / `animateContentSize` / `animate*AsState` / one-arg `animateTo` / `updateTransition.animate*`; default-spec `fadeIn`/`fadeOut`/`expand*`/`shrink*`/`slide*`/`scale*`). Duration and spring parameters decide token-backed (a token easing alone does not exempt a literal duration). `Tokens.kt` and `PersonaTheme.kt` (adapters) are exempt. Counts may only go down; `--update-baseline` refuses a rise or a new file and checks `version` (#9897). |
 | `scripts/app/android_slot_order.py` | An Android design-system component with a composable slot ends with a function-typed parameter (trailing lambdas keep working); the existing exceptions in `android/core/designsystem/tools/slot-order-baseline.json` may only shrink (#4146). |
 
-Not enforced anywhere: hit-area size (except the iOS Agents list's rows, headings and fold controls, `AgentsTouchTargetUITests`, and the iOS Inbox's title buttons, `InboxTitleTargetUITests`), accessibility labels, shadows (inline literals), `.font(.system(size:))` in some Lark and Feishu views, numeric `listRowInsets`, `Spacer(minLength:)` and `lineWidth`.
+Not enforced anywhere: hit-area size (except the iOS Agents list's rows, headings and fold controls, `AgentsTouchTargetUITests`, and the iOS Inbox's title buttons, `InboxTitleTargetUITests`), accessibility labels, Apple shadows (inline literals), `.font(.system(size:))` in some Lark and Feishu views, numeric `listRowInsets`, `Spacer(minLength:)` and `lineWidth`.
 
 ### 1.4 Who looks at a UI change
 
@@ -437,7 +439,7 @@ drawn in gray at the end of the call's row: the call did not run, so it is not a
 | `lark` | hairline | bordered | neutral | system |
 | `beautiful` | glass | glass | neutral | line glyphs |
 
-Source: `apple/Shared/Design/Theme.swift:11-39`, `apple/Shared/Design/StyleSpec.swift`. Style and theme color are independent axes; `StyleSpecTests` checks every pair. New code never switches on `AppStyle`. It reads the composed spec. Web has one look (the Beautiful style). Android has Glass, Brief and Board, so only Glass is common to both platforms.
+Source: `apple/Shared/Design/Theme.swift:11-39`, `apple/Shared/Design/StyleSpec.swift`. Style and theme color are independent axes; `StyleSpecTests` checks every pair. New code never switches on `AppStyle`; it reads the composed spec (Android pages: `style` in `scripts/app/android_token_baseline.py`). Web has one look (the Beautiful style). Android has Glass, Brief and Board, so only Glass is common to both platforms.
 
 **Before iOS 26** (the iPhone and iPad app runs from iOS 18.6, #6730) there is no Liquid Glass. The `glass` surface draws
 visionOS's material instead (`.regularMaterial`, the tint washed over it), `glass` buttons draw the `bordered` style's,
@@ -3067,7 +3069,7 @@ known Codex launches omit this Claude Code control.
 - **Needs you rows with something to answer are folded to one line** (mark, title, what it waits for, the kind) and open in place on a click of the line or its chevron (`aria-expanded`); the card leaves with the answer, and every row is folded again when the tray changes. The conversation's own cards stay in the chat, and their rows close the tray onto them.
 - **Persona reviewing rows.** The supervisor-review tray names whose turn it is: its status stays "Supervisor reviewing", even after the task's Agent stops. Its neutral follow-up mark is not an Agent-stopped mark. Finished rows keep their completion mark and label; open rows in In progress use the Agent-only column described above. The separate Waiting for merge group keeps its PR blockers.
 - **To-do state chips** use at most half the title area and truncate, so their text cannot hide the task's title on a narrow screen.
-- **Hard-coded font sizes.** `text-[13px]` and its kin may only fall: `scripts/ci/web_font_ratchet.py` (`docs/operations/testing.md`).
+- **Hard-coded values.** `text-[13px]`, hex colors, `rounded-[…]`, `shadow-[…]` and their kin may only fall: `scripts/ci/web_font_ratchet.py`, `scripts/ci/web_token_ratchet.py` (`docs/operations/testing.md`).
 
 A task that uses a different account because its preferred account is exhausted shows the hub's choice and
 estimated recovery in the existing hand-off card's secondary text. If no candidate can run, the card's failure
@@ -5629,3 +5631,16 @@ the blocking task hidden behind a generic queue header:
 - **Honest placeholder and lazy Web placement**: the composer placeholder explicitly states that new messages queue until
   background tasks finish, and the wait UI and `chat-queuepanel` strings stay inside the lazy `QueuePanel` chunk so
   `FIRST_SCREEN_BUDGET` stays bounded.
+
+## Watching for you (#21594)
+
+Audience: everyday Assistant users who ask Persona to keep an eye on emails, chats, repository updates, or
+subscriptions. Primary chat and Agents screens are unchanged; watches live in the Assistant management area (`/routines`,
+alongside scheduled tasks and one-time follow-ups) with a navigation row in Settings › Assistant › On its own. Each row
+uses plain language only (what is being watched, what happens when it matches, standing vs one-time lifecycle, current
+status, and last matched time) and never exposes `external_ref`, `binding`, `pre_filter`, or raw opaque IDs. Reuses
+existing design-system components and tokens (`SectionTitle`, `IconTile`, `Pill`, `Button`, `Dialog`, `Loading`,
+`text-meta`, `text-label`, `text-submeta`); no new visual token or motion primitive is introduced. Pause/resume acts in
+one tap with immediate pending feedback and rollback on failure; delete confirms in a `Dialog` with single-line Cancel
+and danger Delete buttons (section 4.4). All copy ships in `en`, `zh-Hans`, and `ja` inside the lazy `assistant-watches`
+namespace so `FIRST_SCREEN_BUDGET` adds zero bytes.

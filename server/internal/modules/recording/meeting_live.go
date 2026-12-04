@@ -134,6 +134,7 @@ func (s *Recordings) meetingRoutes() {
 		}
 		apierr.WriteJSON(w, view)
 	})
+	s.handle("POST /api/v1/recordings/{id}/stop", s.stopRoute) // meeting_stop.go
 	s.askRoute()
 	s.meetingConversationRoutes()
 	s.meetingPhotoRoutes()

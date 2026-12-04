@@ -101,7 +101,7 @@ func TestClaudeBackgroundSessionListedLive(t *testing.T) {
 			"status": status, "name": "deploy ⑂ try it"})
 	}
 	bg("busy")
-	writeClaudeProc(t, home, 999999, map[string]any{"sessionId": dead, "cwd": cwd, "kind": "bg", "status": "busy"}) // no such process
+	writeClaudeProc(t, home, deadPID, map[string]any{"sessionId": dead, "cwd": cwd, "kind": "bg", "status": "busy"}) // no such process
 	f.reply("session.snapshot", snapshot(nil, nil, []any{
 		claudeAgent(sidA, proto.StatusWorking, "w1:p1", "w1:t1", "w1", cwd, "deploy ⑂ try it")}, nil))
 

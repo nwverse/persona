@@ -47,7 +47,7 @@ import {
   type IntegrationFilter,
   type IntegrationsRoute,
   type IntegrationView,
-} from "./integrations-route";
+} from "../../lib/settings-href";
 import {
   buildIntegrationCatalog,
   classifyIntegrationAttention,
@@ -798,7 +798,7 @@ function IntegrationsForManager({
             {sentBackLabel}
           </Button>
         )}
-        <h2 className="mb-2 px-1 text-card-title font-semibold text-ink">{t("settings-sent.entry_label")}</h2>
+        <h2 id="sent" className="mb-2 px-1 text-card-title font-semibold text-ink">{t("settings-sent.entry_label")}</h2>
         <SentSettings />
       </>
     );

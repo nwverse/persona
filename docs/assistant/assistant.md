@@ -426,6 +426,7 @@ handshakes, reports a full snapshot, then starts scheduled tasks. On disconnect 
 
 - **Other managers** (2026-11-06): managers created in the App run the same program as `personad manager run --dir <its directory>`. Identity, hub address, and token live in `manager.json` in that directory;
   the knowledge base, `secret.key`, and extensions also live there, with its own database (a Postgres of its own that install makes in Docker, never the hub's). The handshake reports its own id. Installation, directories, database, and revocation: [managers.md](managers.md) ("A second manager").
+- **Single-writer epoch lease, CAS replay, and bounded shutdown drain** (#22437): before starting background loops or writing state, a manager acquires `assistant.writer_lease` in its Postgres `settings` table with a strictly monotonic `epoch` and Postgres-clock TTL (15 seconds, renewed every 5 seconds; the row stays on release so `epoch` never resets). While active, every manager setting write checks the held `(holder, token, epoch)` under a `FOR SHARE` row lock inside the write transaction, fencing any superseded or expired manager with `db.ErrWriterLeaseLost` and stopping its run loop. Schedule and relay settings (`assistant.tasks`, `assistant.runs`, `assistant.relay`, `assistant.failure_notices`, `assistant.brief_fallbacks`) also use row-revision compare-and-set (`settings.revision`, migration `server/internal/db/migrations/manager/20261204081500_settings_revision.sql`), re-reading and replaying per-entity deltas on revision conflict instead of blindly overwriting the whole JSON document. On `SIGTERM` / cancellation, the manager stops admitting new scheduled runs and relay drains, cancels pending relay hold timers, and waits up to 5 seconds (inside the 9–10 second hub/Docker stop budget) for in-flight scheduled dispatches and relay handlers to finish while keeping device connections, extensions, the writer lease, and the database open, logging any remaining counts honestly on timeout before releasing the writer lease and closing the database.
 
 ## Lark: skill supplied by the Lark extension
 
@@ -1550,6 +1551,15 @@ A recurring check-in sent back to a direction's lead conversation includes up to
 - Reading changes nothing in the Inbox. A waited chat is triaged, handled by the AI twin and routed as before; an external source binding, by contrast, holds its chat out of those.
 - Only a one-off waits. `every` or `cron` with `wake_on` is refused, a run rescheduling itself without `wake_on` stops waiting (and may become a repeat, as before), and an app edit into a repeat drops it. A standing watch on a chat is an external source binding (`external_sources_write`, [protocol.md](../protocol/protocol.md) "External source bindings"), which delivers each new message with its own routing, digests and filters; a repeating task woken by each message would run a model turn per message without them.
 
+**Watching for updates (#21459, #21594).** Requests like "tell me when Alice emails me" or "let me know if someone
+mentions billing in this chat" create deterministic server watch rules (`watch_source`, `assistant_external_watches`)
+instead of polling on a timer. Each rule specifies what to match (source plus optional senders, keywords, or
+`@mentions`), what to do on match (`notify` for a zero-model direct push or `wake` to ask Persona to read and follow
+up), and whether it stays active until turned off (`one_shot: false`, the default) or triggers once (`one_shot: true`).
+Everyday app UIs list, pause, resume, and delete watches through the plain-language `/api/v1/assistant/watches` routes
+and reload live on `assistant_watches` events (`server/internal/assistant/external_watches_routes.go`,
+[Everyday watch rules API](../protocol/protocol.md#everyday-watch-rules-api-21594)).
+
 **Skip one occurrence (#12075).** In Web Scheduled tasks, open the actions for an active daily, interval or
 cron task and choose **Skip next run**. The row shows the scheduled time you selected. **Cancel skip**
 is available before the chosen time. The hub checks the selected time and the saved skip
@@ -1756,6 +1766,16 @@ failed Codex steer becoming start is claimed by another input's `turn/started`; 
 Correctness requires correlating every input / completion id in core node message paths. Per-chat decisions avoid those races and have a fixed answer.
 
 App `PUT /api/v1/assistant/tasks/{id}` omitting `push`, `inbox` or `facts` preserves it (old Apps); old `PUT /api/v1/assistant/routines` always preserves all.
+
+### In the Notifications list (#22038)
+
+`GET /api/v1/assistant/notifications` lists scheduled-task pushes (`routine_push`) and, for runs that recorded no push of their own, the run itself (`run:<id>`, synthesized from the run log). Every one of them used to start `unhandled`, so a few daily tasks filled Unhandled (99+) with runs that needed nothing, each cleared by hand. A scheduled-task record now starts unhandled only when it needs the owner (`startingAck` in `assistant/notifications_log.go`):
+
+- the run failed (`run_status: failed`: a failed run, repeated failures, a limit retry, the briefing fallback);
+- nobody was told: the push request failed, or the hub reports later that no device took it (`PushDeliveryFailed` turns the record unhandled);
+- the finished turn asks the owner something, was cut off (⚠️) or is blocked (⏳) (`needsOwner`, set in `fleet_push.go`).
+
+Everything else (a run that went as planned, a pushed result that asks nothing, a skipped wait, a recovery) starts handled at its own time: it stays in Handled and All, and the owner can reopen it. A reopened synthesized run is remembered (`reopened_runs` beside `acked_runs` in `assistant.notifications`); a recorded one keeps the owner's state when it is written again. `notify_user` alerts always start unhandled. Clients count Unhandled from the list, so they follow without a change.
 
 ### Nothing to report (#20495)
 
@@ -2205,6 +2225,19 @@ operation then read as accepted and the bubble waited for the transcript and wen
   the words: only the explicit argument decides. A `quote` (the owner's request) always wakes, so the two together are
   refused. While kept, a user-facing message shows above the composer (`queuedRelays`) and disappears once consumed.
   Internal-only relays (the card ledger and non-owner card routing notes) stay in the delivery state but are not listed.
+- **External quiet bookkeeping notes** (#22439, `server/internal/assistant/quiet_messages.go`). External sessions,
+  local scripts (`personad quiet-send` over `node.sock` `conversation.quiet_send`, `docs/integrations/script-cli.md`),
+  full devices, and extensions or scoped tokens explicitly granted `conversations.quiet_write` can leave short
+  bookkeeping notes on `POST /api/v1/assistant/conversations/{id}/quiet-messages` (supporting `"main"` as an alias for
+  the main conversation) without starting a model turn. Notes are written to the same `relayState.Later` queue with
+  `Tool = "external_quiet_note"`, so they inherit full owner-send and manager-send drain paths and the existing
+  composer queue strip, while enforcing strict external provenance (never owner authorship; rendered as untrusted
+  external data with `<persona-context>` escaping in `prompts/assistant/relay_later.md`), an external sub-quota
+  (`relayLaterExternalMax = 10` inside `relayLaterMax = 20`) that evicts only the oldest external note and never
+  crowds out internal `conversation_send` or `DeferredWake` messages, optional `idempotency_key` deduplication (both
+  while queued and across a bounded 10-minute post-consumption window), sliding-window rate limits (15 per
+  `(caller, target)` and 30 per caller per 10 minutes), honest `expires_at` receipts, and protected-space isolation for
+  scoped callers.
 - **Per-sender wake cap and deferred wakes** (#13888, #14352, `server/internal/assistant/conversation_fanout.go`,
   `server/internal/assistant/delayed_waits.go`). To keep one broadcast from waking every leader at once, a sender may
   immediately wake at most `fanoutWide - 1` (2) distinct conversations within `fanoutWindow` (10 min); a conversation

@@ -1467,27 +1467,77 @@
 .tw-orch-root {
   display: flex;
   flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.tw-relations-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
-  margin-top: 4px;
-  padding-top: 8px;
-  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+
+.tw-relations-tablist {
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 2px;
+  border-radius: var(--radius-control);
+  box-shadow: var(--shadow-hairline);
+  flex-shrink: 0;
+}
+
+.tw-relations-tab-thumb {
+  border-radius: var(--radius-chip);
+}
+
+.tw-relations-tab-btn {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--radius-chip);
+  font-size: var(--text-submeta);
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  color: var(--ink-2);
+  transition: color 140ms ease;
+}
+
+.tw-relations-tab-btn:hover,
+.tw-relations-tab-btn[data-selected="true"] {
+  color: var(--ink);
+}
+
+.tw-relations-tab-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
 }
 
 .tw-orch-panel {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 10px 12px;
-  border-radius: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-control);
   border: 1px solid var(--line);
-  background: var(--page);
+  background: var(--surface);
   min-width: 0;
 }
 
 .tw-hierarchy-tree {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 7px;
+  min-width: 0;
 }
 
 .tw-hierarchy-row {
@@ -1495,11 +1545,76 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
-  font-size: var(--text-submeta);
+  font-size: var(--text-label);
 }
 
+.tw-hierarchy-parent-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.tw-hierarchy-parent-wrap[data-depth="1"],
 .tw-hierarchy-row[data-depth="1"] {
-  padding-left: 10px;
+  padding-left: 12px;
+}
+
+.tw-hierarchy-row[data-depth="2"] {
+  padding-left: 24px;
+}
+
+.tw-hierarchy-current {
+  padding-block: 4px;
+  padding-right: 8px;
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--accent-tint) 42%, transparent);
+}
+
+.tw-hierarchy-parent-details {
+  padding-left: 18px;
+  min-width: 0;
+}
+
+.tw-hierarchy-parent-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  list-style: none;
+  font-size: var(--text-submeta);
+  font-weight: 500;
+  color: var(--accent-ink);
+  user-select: none;
+}
+
+.tw-hierarchy-parent-trigger::-webkit-details-marker {
+  display: none;
+}
+
+.tw-hierarchy-parent-trigger:hover {
+  text-decoration: underline;
+}
+
+.tw-hierarchy-children-indent {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-left: 22px;
+  padding-left: 12px;
+  border-left: 1.5px solid var(--line);
+  min-width: 0;
+}
+
+.tw-hierarchy-children-indent[data-depth="3"] {
+  margin-left: 34px;
+}
+
+.tw-hierarchy-subtasks {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
 }
 
 .tw-trace-layer {
@@ -2535,7 +2650,8 @@ button.tw-metric-card:focus-visible {
   .tw-kanban-subtask-row,
   .tw-kanban-subtask-more,
   .tw-kanban-add-trigger,
-  .tw-subtask-quick-trigger {
+  .tw-subtask-quick-trigger,
+  .tw-relations-tab-btn {
     transition: none;
   }
 
