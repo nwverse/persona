@@ -26,7 +26,7 @@ registerHooks({
         '../core/SessionSnapshot', '../core/HubCompat', '../core/CountsView', '../core/NotificationSettings',
         '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation',
         '../core/IntegrationsV2', '../core/MultiComputerLaunch', '../core/ClaudeTakeover',
-        '../core/SupervisionFleet'
+        '../core/MeshPairing', '../core/AssistantWatches', '../core/SupervisionFleet'
       ].includes(specifier)) {
         const base = new URL(specifier, context.parentURL);
         return { url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true };
