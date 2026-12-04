@@ -783,7 +783,7 @@ func TestLauncherListCacheInvalidatesOnChangeAndReconnect(t *testing.T) {
 }
 
 func TestLauncherListCacheFailureWindow(t *testing.T) {
-	for _, reset := range []string{"expiry", "machine invalidation", "all invalidation", "reconnect", "refresh", "bypass read"} {
+	for _, reset := range []string{"expiry", "machine invalidation", "all invalidation", "reconnect", "refresh", "bypass read", "start read"} {
 		t.Run(reset, func(t *testing.T) {
 			f := newFakeHub().withMachine()
 			f.launcherList = nil
@@ -825,6 +825,10 @@ func TestLauncherListCacheFailureWindow(t *testing.T) {
 				opts := launcherListReadOpts{refresh: reset == "refresh", bypassRead: reset == "bypass read"}
 				if err := s.cachedLauncherList(ctx, "server", opts, nil); err != nil {
 					t.Fatalf("%s during failure window: %v", reset, err)
+				}
+			case "start read": // a start's fit asks again rather than act on the remembered failure (#22385)
+				if _, _, _, err := s.machineLaunchersOn(withLauncherStartRead(ctx), "server", ""); err != nil {
+					t.Fatalf("start read during failure window: %v", err)
 				}
 			}
 			readLauncherListForTest(ctx, s).want(t, "recovered")

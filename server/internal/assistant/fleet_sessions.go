@@ -440,9 +440,12 @@ func (s *Service) publishListAtArchiveMark(machine string, fixed ...uint64) []pr
 	// As json.Marshal wrote them (rpc.Marshaled): the bus puts them into its line as they are. As json.RawMessage its
 	// encoder checked and copied the whole list twice more to write the same line. Nil (the list does not encode) is
 	// told as null either way.
+	if s.directionTreeMachine(machine) && !s.todoRunsOn(machine) {
+		s.directionTreeSoon()
+	}
+	s.todoRunsChanged(machine) // a card, a seen turn: a to-do's view may file it elsewhere (todo_view_push.go)
 	s.hub.Tell(assistantwire.EventFleetSessions, rpc.Marshaled(b))
 	s.liveChanged(false)
-	s.todoRunsChanged(machine) // a card, a seen turn: a to-do's view may file it elsewhere (todo_view_push.go)
 	return list
 }
 

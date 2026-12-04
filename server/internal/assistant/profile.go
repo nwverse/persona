@@ -246,9 +246,14 @@ type Settings struct {
 	// to), its terminal tab is closed too, through the "Archive and close" path (#10355, agent_terminal_close.go).
 	// nil is off (the default): the terminal stays, as since #4754.
 	CloseEndedTerminals *bool `json:"close_ended_terminals,omitempty"`
-	// AgentCardsToOwner: an ordinary Agent's questions, permissions, plans and terminal dialogs go straight to the
-	// owner instead of a supervising conversation first (#20354, ask_owner.go). nil is off (the default).
+	// AgentCardsToOwner is the older on/off form of AgentCardSupervision (#20354), read only while
+	// AgentCardSupervision is unset: true resolves to "off", nil or false resolves to "main_only" (the default).
 	AgentCardsToOwner *bool `json:"agent_cards_to_owner,omitempty"`
+	// AgentCardSupervision controls which ordinary Agents' questions, permissions, plans and terminal dialogs go to a
+	// supervising conversation first (ask_owner.go, #22285): "main_only" (default — only Agents on an open supervised
+	// to-do originated by Persona's main conversation), "supervised" (any open supervised to-do), "all" (every ordinary
+	// Agent, including standalone Agents' ordinary permissions), or "off" (all straight to the owner).
+	AgentCardSupervision string `json:"agent_card_supervision,omitempty"`
 	// AgentAutoNaming corrects recognizable placeholder names; nil is on. Manual titles are protected.
 	AgentAutoNaming *bool `json:"agent_auto_naming,omitempty"`
 	// AgentAutoNamingMax counts successful automatic title changes per session; nil is one.
@@ -1213,11 +1218,13 @@ type assistantView struct {
 	MemoryDreaming bool `json:"memory_dreaming"`
 	// CloseEndedTerminals is in effect, like DoneNeedsDelivery.
 	CloseEndedTerminals bool `json:"close_ended_terminals"`
-	// AgentCardsToOwner is in effect, like DoneNeedsDelivery.
-	AgentCardsToOwner            bool `json:"agent_cards_to_owner"`
-	AgentAutoNaming              bool `json:"agent_auto_naming"`
-	AgentAutoNamingMax           int  `json:"agent_auto_naming_max"`
-	AgentAutoNamingIntervalHours int  `json:"agent_auto_naming_interval_hours"`
+	// AgentCardsToOwner is in effect (true when AgentCardSupervision is "off"), for clients that know only the switch.
+	AgentCardsToOwner bool `json:"agent_cards_to_owner"`
+	// AgentCardSupervision is in effect: off, main_only, supervised or all.
+	AgentCardSupervision         string `json:"agent_card_supervision"`
+	AgentAutoNaming              bool   `json:"agent_auto_naming"`
+	AgentAutoNamingMax           int    `json:"agent_auto_naming_max"`
+	AgentAutoNamingIntervalHours int    `json:"agent_auto_naming_interval_hours"`
 	// InboxSignals is in effect, like DoneNeedsDelivery.
 	InboxSignals bool `json:"inbox_signals"`
 	// InboxTodoForward is in effect, like InboxSignals (#12492).
@@ -1319,7 +1326,8 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		TaskLessons:                  v.TaskLessons != nil && *v.TaskLessons,
 		MemoryDreaming:               s.memoryDreamingOn(ctx, v),
 		CloseEndedTerminals:          v.CloseEndedTerminals != nil && *v.CloseEndedTerminals,
-		AgentCardsToOwner:            v.AgentCardsToOwner != nil && *v.AgentCardsToOwner,
+		AgentCardsToOwner:            agentCardsToOwnerOf(v),
+		AgentCardSupervision:         agentCardSupervisionOf(v),
 		AgentAutoNaming:              quietOn(v.AgentAutoNaming),
 		AgentAutoNamingMax:           agentNamingLimit(v),
 		AgentAutoNamingIntervalHours: agentNamingInterval(v),

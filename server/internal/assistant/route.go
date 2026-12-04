@@ -244,6 +244,7 @@ func (s *Service) makeDirection(ctx context.Context, id, project, newProject, ti
 	view := leaderView{By: d.By, At: d.At}
 	view.ID, view.Project = id, d.Project
 	b.mu.Unlock()
+	s.directionTreeSoon()
 	if title = strings.TrimSpace(title); title != "" {
 		if by, _ := s.titleOf(id); by != titleByUser {
 			s.titleSet(c.MachineID, id, title, titleByAssistant)
