@@ -859,7 +859,7 @@ func (s *Service) addTodoRowLocked(row db.TodoRow) Todo {
 	t.setPlan(row)
 	s.todos.todos[id] = t
 	s.todos.indexTodoLocked(t, true)
-	return formatTodo(copyTodoLocked(t))
+	return formatOwnedTodo(copyTodoLocked(t))
 }
 
 func copyTodoLocked(t *Todo) Todo {
@@ -933,6 +933,15 @@ func copyTodoLocked(t *Todo) Todo {
 // formatTodo is a todo as the apps get it: no dismissed agents, the active ones first (newest link first), then those
 // that worked for it (latest released first).
 func formatTodo(t Todo) Todo {
+	return formatTodoWithSupervision(t, t.Supervision.clone())
+}
+
+// formatOwnedTodo formats a snapshot from copyTodoLocked, taking ownership of its supervision ledger.
+func formatOwnedTodo(t Todo) Todo {
+	return formatTodoWithSupervision(t, t.Supervision)
+}
+
+func formatTodoWithSupervision(t Todo, supervision *Supervision) Todo {
 	out := t
 	out.Delivery = currentDelivery(t)
 	out.StageDone = stageDone(t) // before the wire's done_by hides a cancellation
@@ -989,14 +998,10 @@ func formatTodo(t Todo) Todo {
 	})
 	out.Agents = append(out.Agents, curr...)
 	out.Agents = append(out.Agents, past...)
-	if out.Supervision != nil && isCodexRouteProgress(out.Supervision.Progress) {
-		out.Supervision = out.Supervision.clone()
-	}
+	out.Supervision = supervision
 	if out.Supervision != nil && out.Supervision.State == reviewNeedsUser && triageReviewState(out) != reviewNeedsUser {
-		out.Supervision = out.Supervision.clone()
 		out.Supervision.State = "" // its old review stays in history; only a fresh review may ask the owner again
 	}
-	out.Supervision = out.Supervision.clone()
 	projectCriterionReviews(&out)
 	return out
 }
@@ -1060,7 +1065,7 @@ func (s *Service) todoView(ctx context.Context, id string) (json.RawMessage, err
 	if !ok {
 		return nil, db.ErrTodoNotFound
 	}
-	return json.Marshal(s.withBrief(formatTodo(t)))
+	return json.Marshal(s.withBrief(formatOwnedTodo(t)))
 }
 
 // taskOf is the task (a todo opened from an assistant conversation, still open) the agent mid/sid works for.
@@ -1223,7 +1228,8 @@ func (s *Service) todoRoutes() {
 	// Without parameters the answer is complete. ?closed_limit= bounds the closed rows for clients that opt in
 	// (todo_pagination.go). With ?limit or ?cursor it answers one page of the whole list and how to read the next.
 	s.handle("GET /api/v1/todos", func(w http.ResponseWriter, r *http.Request) {
-		limit, after, paged, err := todoListPageQuery(r.URL.Query())
+		query := r.URL.Query()
+		limit, after, paged, err := todoListPageQuery(query)
 		if err != nil {
 			code := "invalid_todo_limit"
 			if errors.Is(err, errTodoPageCursor) {
@@ -1235,17 +1241,28 @@ func (s *Service) todoRoutes() {
 		closedLimit := 0
 		boundedClosed := false
 		if !paged {
-			closedLimit, boundedClosed, err = todoClosedLimitQuery(r.URL.Query())
+			closedLimit, boundedClosed, err = todoClosedLimitQuery(query)
 			if err != nil {
 				apierr.WriteCode(w, http.StatusBadRequest, "invalid_todo_closed_limit", err)
 				return
 			}
 		}
-		filterConvID := strings.TrimSpace(r.URL.Query().Get("conversation_id"))
-		filterWaitingKind, err := todoWaitingKind(r.URL.Query().Get("waiting_kind"))
+		filterConvID := strings.TrimSpace(query.Get("conversation_id"))
+		filterWaitingKind, err := todoWaitingKind(query.Get("waiting_kind"))
 		if err != nil {
 			apierr.WriteCode(w, http.StatusBadRequest, "invalid_todo_waiting_kind", err)
 			return
+		}
+		listFields := false
+		for _, fields := range query["fields"] {
+			switch fields {
+			case "":
+			case "list":
+				listFields = true
+			default:
+				apierr.WriteCode(w, http.StatusBadRequest, "invalid_todo_fields", errors.New("fields must be list"))
+				return
+			}
 		}
 		filtered := filterConvID != "" || filterWaitingKind != ""
 		revision := s.trevision.listRevision()
@@ -1314,13 +1331,13 @@ func (s *Service) todoRoutes() {
 		}
 		categoriesRead := !fullRole(r) || s.decorateTodoCategories(ctx, list)
 		if paged {
-			writeTodoPage(w, list, p, sharedBlockers, limit, after)
+			writeTodoPage(w, list, p, sharedBlockers, limit, after, listFields)
 			return
 		}
 		if !isExtension && !filtered && categoriesRead {
 			s.tagTodoRevision(w, revision, p, prefs, directions)
 		}
-		apierr.WriteJSON(w, todosList{
+		response := todosList{
 			TodoReadMetadata: metadata,
 			TodoBoardRead: assistantwire.TodoBoardRead{
 				CountRevision: countRevision, SharedBlockers: sharedBlockers, Board: board,
@@ -1329,7 +1346,16 @@ func (s *Service) todoRoutes() {
 			Todos:            list,
 			Counts:           counts,
 			Partial:          partial,
-		})
+		}
+		if listFields {
+			rows := make([]todoListRow, len(list))
+			for i := range list {
+				rows[i] = list[i].listRow()
+			}
+			apierr.WriteJSON(w, projectedTodosList{todosList: response, Todos: rows})
+			return
+		}
+		apierr.WriteJSON(w, response)
 	})
 	s.handle("GET /api/v1/todos/revision", s.todoRevisionRead)
 
@@ -1572,6 +1598,12 @@ func (s *Service) todoRoutes() {
 			}
 			observation = s.observeTodoWrite(ctx, id, newParent, e.Done != nil)
 		}
+		if e.Done != nil && *e.Done && cur.DoneAt == nil && !cur.isConcern() && fullRole(r) && !ext {
+			if err := s.withdrawOutsideForOwnerBacking(ctx, id); err != nil {
+				apierr.WriteCode(w, http.StatusServiceUnavailable, "store_unavailable", err)
+				return
+			}
+		}
 		resTodo, err := s.editTodo(ctx, id, e)
 		if err != nil {
 			if errors.Is(err, db.ErrTodoNotFound) {
@@ -1647,6 +1679,10 @@ func (s *Service) todoRoutes() {
 		var observation *todoWriteObservation
 		if !taskItemRequest(r) {
 			observation = s.observeTodoWrite(ctx, id, "", true)
+		}
+		if err := s.withdrawOutsideForOwnerBacking(ctx, id); err != nil {
+			apierr.WriteCode(w, http.StatusServiceUnavailable, "store_unavailable", err)
+			return
 		}
 		if err := s.deleteTodo(ctx, id); err != nil {
 			if errors.Is(err, db.ErrTodoNotFound) {
@@ -2080,7 +2116,7 @@ func (s *Service) setTodoRowLocked(id string, row db.TodoRow, guard func(*Todo) 
 			}
 		}
 	}
-	out := formatTodo(copyTodoLocked(t))
+	out := formatOwnedTodo(copyTodoLocked(t))
 	closing := threadClosing(becameDone, t.StartError, t.DoneReason)
 	if !reopened && !becameDone && closing == nil {
 		return out, doneKeys, nil, true
@@ -2324,6 +2360,7 @@ func (s *Service) linkTodoAgentWithSourceAllowingDone(ctx context.Context, todoI
 	}
 	s.linksChanged(ctx)
 	s.todosChanged(ctx)
+	s.noteTodoCustody(ctx, todoID, mid, sid, source)
 	if !allowDone && startError == "" {
 		if todo, ok := s.todoNow(todoID); ok {
 			s.reconcileOpenPlansForTodo(ctx, todo)

@@ -262,6 +262,20 @@ func (q *quietSweep) stored(id string) (tail int, ok bool) {
 	return *h.TailSeq, true
 }
 
+func TestHistorySweepReadsOnlyThePhysicalSessionList(t *testing.T) {
+	q := newQuietSweep(t, newQuietSweepStore(), "a-chat")
+	physical := &listCountingDevs{fleetDevs: q.physical}
+	q.s.devs.(*logicalDevices).Devices = physical
+	q.s.historySweep(t.Context(), q.st)
+	if tail, ok := q.stored("a-chat"); !ok || tail != 2 {
+		t.Fatalf("history was not synchronized: tail %d, present %v", tail, ok)
+	}
+	if got := physical.lists(); got != 1 {
+		t.Fatalf("session lists read = %d, want 1", got)
+	}
+	t.Logf("session lists read = %d", physical.lists())
+}
+
 // A history sweep over conversations whose stored history is complete, with nothing told of them since, no new
 // revision and no probe due, reads nothing of the database for them: not the logical lookup, the deletion ledger, the
 // history switch or the stored history (#21969 left the logical lookup, a read-only transaction for each alias of each

@@ -94,6 +94,8 @@ go server/internal/assistant/archiverecovery core
 go server/internal/assistant/chatsearch core
 go server/internal/assistant/conversationtopics core
 go server/internal/assistant/conversationtopics/conversationtopicsadapt core
+go server/internal/assistant/custody core
+go server/internal/assistant/custody/custodyadapt core
 go server/internal/assistant/externalbinding core
 go server/internal/assistant/externalbinding/externalbindingadapt core
 go server/internal/assistant/externalsourcestore core
@@ -108,6 +110,9 @@ go server/internal/assistant/kblark core
 go server/internal/assistant/kbsent core
 go server/internal/assistant/kernel core
 go server/internal/assistant/kernel/seam core
+go server/internal/assistant/launch core
+go server/internal/assistant/launch/launchadapt core
+go server/internal/assistant/launch/launchtest core
 go server/internal/assistant/repository core
 go server/internal/assistant/repositorystore core
 go server/internal/assistant/saved core
@@ -311,6 +316,7 @@ go server/internal/taskworkspace core
 go server/internal/teamdocs core
 go server/internal/terminalmaintenance core
 go server/internal/testhome core
+go server/internal/testkit core
 go server/internal/textfmt core
 go server/internal/textlang core
 go server/internal/tmux core

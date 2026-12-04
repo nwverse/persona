@@ -195,6 +195,16 @@ class NativeColors {
   readonly swipeDangerBg: ResourceColor = $r('app.color.persona_swipe_danger_bg');
   readonly swipeWarningBg: ResourceColor = $r('app.color.persona_swipe_warning_bg');
   readonly swipePositiveBg: ResourceColor = $r('app.color.persona_swipe_positive_bg');
+  readonly clayTopHighlight: ResourceColor = $r('app.color.persona_clay_top_highlight');
+  readonly clayRim: ResourceColor = $r('app.color.persona_clay_rim');
+  readonly beautifulAmbientShadow: ResourceColor = $r('app.color.persona_beautiful_ambient_shadow');
+  readonly beautifulKeyShadow: ResourceColor = $r('app.color.persona_beautiful_key_shadow');
+  readonly beautifulCardRing: ResourceColor = $r('app.color.persona_beautiful_card_ring');
+  readonly beautifulRaisedRing: ResourceColor = $r('app.color.persona_beautiful_raised_ring');
+  readonly beautifulSpecularTop: ResourceColor = $r('app.color.persona_beautiful_specular_top');
+  readonly beautifulCapsuleSpecular: ResourceColor = $r('app.color.persona_beautiful_capsule_specular');
+  readonly skeletonBase: ResourceColor = $r('app.color.persona_skeleton_base');
+  readonly skeletonShimmer: ResourceColor = $r('app.color.persona_skeleton_shimmer');
 }
 
 export const Colors: NativeColors = new NativeColors();

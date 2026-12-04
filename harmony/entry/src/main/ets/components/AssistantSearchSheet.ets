@@ -2,6 +2,7 @@ import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
 import { IconActions } from '../design/IconActions';
 import { PersonaSectionLabel, PersonaSheetHeader, PersonaStatusPill, PersonaStatusTone } from '../design/NormalizedPrimitives';
+import { PersonaEmptyState } from './PersonaEmptyState';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { tr } from '../design/Strings';
 import { Symbols } from '../design/Symbols';
@@ -642,19 +643,23 @@ export struct AssistantSearchSheet {
           .alignItems(VerticalAlign.Center)
 
           if (this.chatResults.length === 0) {
-            Column({ space: Tokens.spaceS }) {
-              SymbolGlyph(Symbols.search).fontSize('26vp').fontColor([Colors.tertiary])
-              Text(this.query.trim() ? tr('no_results') : tr('empty'))
-                .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('secondary'))
-                .maxFontScale(Tokens.typeMaxScale('secondary'))
-                .fontColor(Colors.secondary)
+            Column() {
+              PersonaEmptyState({
+                symbol: Symbols.search,
+                title: this.query.trim() ? tr('craft_empty_search_title') : tr('craft_empty_search_prompt_title'),
+                message: this.query.trim() ? tr('craft_empty_search_hint') : tr('craft_empty_search_prompt_hint'),
+                actionLabel: this.query.trim() ? tr('craft_empty_clear_search') : '',
+                identity: 'assistant.search.empty',
+                onAction: () => {
+                  this.query = '';
+                  this.scheduleRemoteSearch();
+                }
+              })
             }
             .width('100%')
             .layoutWeight(1)
             .justifyContent(FlexAlign.Center)
             .alignItems(HorizontalAlign.Center)
-            .id('assistant.search.empty')
           } else {
             List({ space: Tokens.spaceS }) {
               ForEach(this.chatResults, (entry: AssistantSearchMergedRow<BoundSearchInput>) => {
@@ -695,19 +700,23 @@ export struct AssistantSearchSheet {
           .alignItems(VerticalAlign.Center)
 
           if (this.agentResults.length === 0) {
-            Column({ space: Tokens.spaceS }) {
-              SymbolGlyph(Symbols.search).fontSize('26vp').fontColor([Colors.tertiary])
-              Text(this.query.trim() ? tr('no_results') : tr('empty'))
-                .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('secondary'))
-                .maxFontScale(Tokens.typeMaxScale('secondary'))
-                .fontColor(Colors.secondary)
+            Column() {
+              PersonaEmptyState({
+                symbol: Symbols.search,
+                title: this.query.trim() ? tr('craft_empty_search_title') : tr('craft_empty_search_prompt_title'),
+                message: this.query.trim() ? tr('craft_empty_search_hint') : tr('craft_empty_search_prompt_hint'),
+                actionLabel: this.query.trim() ? tr('craft_empty_clear_search') : '',
+                identity: 'assistant.search.empty',
+                onAction: () => {
+                  this.query = '';
+                  this.scheduleRemoteSearch();
+                }
+              })
             }
             .width('100%')
             .layoutWeight(1)
             .justifyContent(FlexAlign.Center)
             .alignItems(HorizontalAlign.Center)
-            .id('assistant.search.empty')
           } else {
             List({ space: Tokens.spaceS }) {
               ForEach(this.agentResults, (item: BoundSearchInput) => {

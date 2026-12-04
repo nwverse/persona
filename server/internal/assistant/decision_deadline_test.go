@@ -595,3 +595,39 @@ func TestAskUserWithoutDeadlineCardUnchanged(t *testing.T) {
 		t.Fatalf("options %+v", ix.Questions[0].Options)
 	}
 }
+
+// A default whose direct send times out is queued for the asking conversation, so it counts as sent; what records
+// that (the decisions, the answer, closing the to-do) must not run on the send's spent context, or the store keeps the
+// question claimed but unanswered and a restart sends the default a second time (#22438).
+func TestTimedOutDefaultSendIsStillRecorded(t *testing.T) {
+	database := todoTestDB(t)
+	e := newAskTodoEnv(t, database)
+	e.expireWith(strings.Replace(strings.Replace(askDeadlineArgsJSON, "%s", "6h", 1), "%s", "true", 1))
+	todo := e.onlyAskTodo()
+	old := askDefaultSendWait
+	askDefaultSendWait = 300 * time.Millisecond
+	t.Cleanup(func() { askDefaultSendWait = old })
+	e.f.mu.Lock()
+	e.f.assistantSendHangs = true
+	e.f.mu.Unlock()
+	e.s.askTodoDue(context.Background(), todo.ID, false, time.Now().Add(7*time.Hour))
+	waitFor(t, "the to-do closed by its default", func() bool { cur := e.get(todo.ID); return cur != nil && cur.DoneAt != nil })
+	e.f.mu.Lock()
+	e.f.assistantSendHangs = false
+	e.f.mu.Unlock()
+	if rows, err := database.ListTodoDecisions(context.Background(), todo.ID, true); err != nil || len(rows) != 1 || rows[0].Source != db.DecisionAgent {
+		t.Fatalf("decisions after the timed-out send: %+v, %v", rows, err)
+	}
+	// A restarted service reads the question as answered, so no sweep claims its default again (a claim is saved before
+	// its send goes out, so a second one would show here whatever the delivery's timing).
+	again := newAskTodoEnv(t, database)
+	later := time.Now().Add(8 * time.Hour)
+	stored, ok := again.s.askTodoOf(context.Background(), todo.ID)
+	if !ok || stored.AnsweredAt.IsZero() || askTodoDeadlineDue(stored, later) {
+		t.Fatalf("stored after the timed-out send: %+v (found %v)", stored, ok)
+	}
+	again.s.sweepAskDeadlines(later)
+	if a, _ := again.s.askTodoOf(context.Background(), todo.ID); !a.ClaimedAt.IsZero() || !a.DueAt.Equal(stored.DueAt) {
+		t.Fatalf("the default was claimed again after a restart: %+v", a)
+	}
+}

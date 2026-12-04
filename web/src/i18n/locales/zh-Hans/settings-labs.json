@@ -127,5 +127,9 @@
   "sidebar_keep_place_title": "打开待办下的 Agent 时保持侧边栏位置",
   "sidebar_keep_place_hint": "在侧边栏的待办分组里打开 Agent 时，侧边栏不再滚动到「Agents」列表里的同一个 Agent，你可以留在原来的待办位置。从「Agents」列表打开的行为不变。",
   "sidebar_keep_place_activation": "立即生效，作用于你下一次从待办分组里打开的 Agent。",
-  "sidebar_keep_place_rollback": "关闭后恢复滚动到「Agents」列表中该 Agent。不会丢失任何内容。"
+  "sidebar_keep_place_rollback": "关闭后恢复滚动到「Agents」列表中该 Agent。不会丢失任何内容。",
+  "sidebar_main_tasks_title": "侧栏主对话展开任务",
+  "sidebar_main_tasks_hint": "在宽屏侧栏里，主对话行和常驻行一样，可以展开查看在办任务及其 Agent。",
+  "sidebar_main_tasks_activation": "立即生效。",
+  "sidebar_main_tasks_rollback": "关闭后侧栏立即恢复原样。"
 }

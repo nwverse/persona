@@ -647,7 +647,7 @@ func (s *Service) treeTodos() []listedTodo {
 	all := make([]listedTodo, 0, len(s.todos.todos))
 	for _, t := range s.todos.todos {
 		raw := copyTodoLocked(t)
-		shown := formatTodo(raw)
+		shown := formatOwnedTodo(raw)
 		// formatTodo uses "review" for older clients' cancellation labels. Keep the stored marker in this internal
 		// projection so the single-direction read can distinguish cancellation from ordinary completion.
 		shown.DoneBy = raw.DoneBy

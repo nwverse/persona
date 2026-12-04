@@ -264,6 +264,12 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 		} else {
 			resp = out
 		}
+	case nodeclient.DirectionFileKind: // personad file-session
+		if n.asideCaller(c) {
+			resp = map[string]any{"status": "unavailable", "error": asideScriptRefusal}
+			break
+		}
+		resp = n.handleDirectionFile(ctx, req)
 	case assistantwire.MethodDecisionRaise, assistantwire.MethodDecisionGet, assistantwire.MethodDecisionWithdraw:
 		if req.Kind != assistantwire.MethodDecisionGet && n.asideCaller(c) {
 			resp = assistantwire.OutsideDecisionReply{Code: "unavailable", Error: asideScriptRefusal}

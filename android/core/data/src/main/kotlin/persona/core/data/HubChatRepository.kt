@@ -14,6 +14,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.*
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.logging.Level
+import java.util.logging.Logger
 
 /**
  * Owns continuity for one pairing. Message bodies synchronize only for observed chats, chats closed within
@@ -367,7 +369,16 @@ class HubChatRepository(
     }
 
     override fun observeStructure(session: SessionKey): Flow<ChatSnapshot> = flow {
-        cache.retain(session)
+        var retained = false
+        try {
+            cache.retain(session)
+            retained = true
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            logger.log(Level.WARNING, "Chat cache retain failed; continuing without cache", failure)
+            clearCacheQuietly(session)
+        }
         try {
             val entry = synchronized(entries) {
                 val entry = entry(session)
@@ -405,7 +416,18 @@ class HubChatRepository(
                     }
                 }
             }
-        } finally { withContext(NonCancellable) { cache.release(session) } }
+        } finally {
+            if (retained) withContext(NonCancellable) {
+                try {
+                    cache.release(session)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Throwable) {
+                    logger.log(Level.WARNING, "Chat cache release failed; clearing session cache", failure)
+                    clearCacheQuietly(session)
+                }
+            }
+        }
     }
 
     /** Latest arrival, independent of the merged UI publish window. */
@@ -666,7 +688,11 @@ class HubChatRepository(
                         publish(entry, verified = false)
                     }
                 } catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: Exception) { /* The latest page can recover an unavailable disk cache. */ }
+                catch (failure: Throwable) {
+                    // The latest page can recover an unavailable or corrupt disk cache.
+                    logger.log(Level.WARNING, "Chat cache restore failed; clearing session cache", failure)
+                    clearCacheQuietly(key)
+                }
                 finally { entry.ready.complete(Unit) }
             } }
         }
@@ -1118,14 +1144,28 @@ class HubChatRepository(
     private suspend fun persist(entry: Entry) = entry.saving.withLock {
         // From here an event's change may be missing from the snapshot below, so the next event starts another save.
         entry.persistPending.set(false)
-        quietly {
-            val snapshot = entry.lock.withLock {
-                // Every page, catch-up and push of a chat saves through here: one nobody observes stops growing.
-                if (trimUnobserved(entry)) publish(entry)
-                val state = entry.reducer
-                CachedChat(state.items, state.history, state.covered, state.hasMore)
-            }
+        val snapshot = entry.lock.withLock {
+            // Every page, catch-up and push of a chat saves through here: one nobody observes stops growing.
+            if (trimUnobserved(entry)) publish(entry)
+            val state = entry.reducer
+            CachedChat(state.items, state.history, state.covered, state.hasMore)
+        }
+        try {
             cache.save(entry.key, snapshot)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            logger.log(Level.WARNING, "Chat cache save failed", failure)
+        }
+    }
+
+    private suspend fun clearCacheQuietly(session: SessionKey) = withContext(NonCancellable) {
+        try {
+            cache.clear(session)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            // Best-effort cleanup; the hub remains authoritative.
         }
     }
 
@@ -1237,5 +1277,6 @@ class HubChatRepository(
         internal const val NOT_LOADED_WAIT_MILLIS = 45_000L
         /** The items an unobserved chat keeps: as many as the hub's catch-up page (`server/internal/node/node.go`, `f.After`). */
         internal const val UNOBSERVED_ITEMS = 500
+        private val logger: Logger = Logger.getLogger(HubChatRepository::class.java.name)
     }
 }

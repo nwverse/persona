@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -857,12 +858,16 @@ func (s *Service) todoProjectTitles(ctx context.Context, facts []projection.Fact
 		return nil
 	}
 	out, looked := map[string]string{}, map[string]bool{}
+	var lookup *kb.ProjectLookup
 	for _, f := range facts {
 		if f.Project == "" || looked[f.Project] {
 			continue
 		}
 		looked[f.Project] = true
-		if p := ownProject(e, Todo{Project: f.Project}); p != nil && p.Name != "" {
+		if lookup == nil {
+			lookup = e.ProjectLookup()
+		}
+		if p := lookup.Find(f.Project); p != nil && p.Live() && p.Status != "ignored" && p.Name != "" {
 			out[f.Project] = p.Name
 		}
 	}

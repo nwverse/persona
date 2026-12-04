@@ -1124,7 +1124,7 @@ func (s *Service) historySweep(ctx context.Context, st conversationHistoryStore)
 		if !machine.Online && !machine.Reachable {
 			continue
 		}
-		list, err := s.sessions(ctx, machine.ID)
+		var list []proto.Session
 		if physical := s.physicalDevices(); physical != nil {
 			var known bool
 			list, known = physical.Sessions(machine.ID)
@@ -1136,10 +1136,12 @@ func (s *Service) historySweep(ctx context.Context, st conversationHistoryStore)
 					list[i].Assistant = m.isAssistant(list[i])
 				}
 			}
-			err = nil
-		}
-		if err != nil {
-			continue
+		} else {
+			var err error
+			list, err = s.sessions(ctx, machine.ID)
+			if err != nil {
+				continue
+			}
 		}
 		aliases := strings.Join(s.physicalAliases(machine.ID), "\x00")
 		for _, c := range list {

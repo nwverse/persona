@@ -1772,15 +1772,21 @@ func hubLocalURL(listen string) string {
 	return "http://" + net.JoinHostPort(host, port)
 }
 
-// roleChanged restarts the plugins that run something for the group's center (connectors, a part of the API): they
-// got this hub's role at initialize (extension.HubInfo.Role), and a member leaves that work to the center.
+// roleChanged restarts plugins that run connectors or APIs so initialize receives the new extension.HubInfo.Role.
+// Local voice extensions are intentionally kept warm in standby: while a mesh member forwards voice traffic to the
+// primary hub when the primary is healthy, keeping the enabled local voice process running lets the member fall back
+// immediately with zero cold-start delay if the primary hub is unreachable or its voice extension is unavailable.
+// Idle `personad voice` opens no hub WebSocket, runs no background timers, and serves only local /health probes.
 func (ps *extensions) roleChanged(ctx context.Context) {
 	if ps == nil {
 		return
 	}
 	runCtx := ps.runtimeContext(ctx)
 	for _, p := range ps.reg.List() {
-		if !p.Record.Enabled || p.Problem != "" || len(p.Manifest.Connectors()) == 0 && len(p.Manifest.APIs()) == 0 {
+		if !p.Record.Enabled || p.Problem != "" {
+			continue
+		}
+		if len(p.Manifest.Connectors()) == 0 && len(p.Manifest.APIs()) == 0 {
 			continue
 		}
 		if hp := ps.get(p.Record.ID); hp != nil && hp.proc != nil {

@@ -6,9 +6,10 @@ Let scripts, CI, long-running jobs, and programs that don't run in herdr reach t
 - `personad notify "title" [body]`: sends a notification, best effort by default.
 - `personad create-direction <name> --project <slug>`: creates a direction and prints its leader as JSON.
 - `personad write-progress <direction-id>`: replaces a direction's progress and prints its leader as JSON.
+- `personad file-session [--machine <machine-id>] --session <session-id> (--direction <direction-id> | --own | --remove)`: silently files, moves, marks on its own, or unfiles a session under a direction without waking any conversation and prints the filing JSON.
 - `personad decision raise --file decision.json`: raises a rich Needs-you decision and returns its durable id immediately; `get` polls the answer and `withdraw` cancels it.
 
-Inspired by the commands of the same name in moshi-hook. Like `personad hook`, all five commands only talk to the local node (`~/.persona/node.sock`, 0600, same system user).
+Inspired by the commands of the same name in moshi-hook. Like `personad hook`, all six commands only talk to the local node (`~/.persona/node.sock`, 0600, same system user).
 They never touch the hub token and need no network configuration: if node is connected to the hub they work; if not, they follow the exit codes below.
 
 A resident node (Persona Link, the Mac's launchd node, a service node) still answers while its manager is away, in standby:
@@ -23,6 +24,7 @@ personad ask "question" [--options a,b,c] [--timeout 10m] [--require-remote]
 personad notify "title" [body] [--silent] [--error] [--strict]
 personad create-direction <name> --project <slug> [--machine <machine-id> --session <session-id>]
 personad write-progress <direction-id> [--reached <text>] [--doing <text>] [--needs-you <text>] [--link <url> ...]
+personad file-session [--machine <machine-id>] --session <session-id> (--direction <direction-id> | --own | --remove)
 ```
 
 `ask`'s flags can go before or after the question; if the question starts with `-`, put it after `--`. `--timeout` takes seconds (`90`) or a duration (`10m`); the default is 30 minutes (same as hook), the maximum 24 hours.
@@ -47,17 +49,18 @@ Human-readable diagnostics after the `personad ask: ` / `personad notify: ` pref
 
 ## Direction writes from outside an Agent session
 
-`create-direction` and `write-progress` are for programs that are not running inside a Persona Agent session. They serve the same direction and progress model as the leader tools, but take their identity explicitly instead of discovering an Agent:
+`create-direction`, `write-progress`, and `file-session` are for programs and external terminal sessions that are not running inside a Persona Assistant conversation. They serve the same direction, progress, and session-filing model as the HTTP API without needing a hub token:
 
 - `--project` is required when creating a direction. `--machine` and `--session` are optional only together and must both be non-empty when supplied. The command never infers a session from its working directory, terminal pane, environment or transcripts.
 - Flags can go before or after the positional argument; a bare `--` ends flag parsing, so a name or direction id beginning with `-` can follow it.
 - Every progress write replaces all three text fields. An omitted `--reached`, `--doing` or `--needs-you` is sent as an empty string, clearing that field; this is not a patch of only the supplied flags. At least one of the three must be non-empty. No text, including a write with links alone, is a local usage error and does not contact the node.
 - Repeat `--link` for evidence links. Values stay in command-line order and are never split on commas, so a URL containing a comma remains one link.
-- On success, stdout is exactly one compact JSON object, `{"leader":{...}}`, followed by a newline. The leader object is passed through from the manager. Diagnostics go to stderr with the `personad create-direction: ` or `personad write-progress: ` prefix.
+- `file-session` requires `--session <session-id>` and exactly one of `--direction <direction-id>` (file or move), `--own` (keep the session on its own, overriding a leader's recorded origin), or `--remove` (remove its filing entry, as `{"direction":null}`). `--machine` is optional; when omitted, the local node fills in its own canonical `machine_id`. Filing changes only the `assistant.direction_sessions` book and triggers no model call or conversation wake.
+- On success, stdout is one compact JSON object followed by a newline: `{"leader":{...}}` for `create-direction` / `write-progress`, and `{"status":"ok","direction":...,"previous":...,"changed":...}` for `file-session`. Diagnostics go to stderr with the `personad create-direction: `, `personad write-progress: `, or `personad file-session: ` prefix.
 
-| Exit code | Both direction commands |
+| Exit code | Direction commands |
 | --- | --- |
-| 0 | The manager replied `ok`; the leader JSON is on stdout |
+| 0 | The manager replied `ok`; the result JSON is on stdout |
 | 1 | The manager replied `failed`; its error is on stderr |
 | 2 | Local usage error, or the manager replied `invalid`; no usage error dials the node |
 | 4 | The manager replied `unavailable`, the socket transport failed, the reply was malformed, or an old node does not know the kind |
@@ -146,12 +149,14 @@ personad create-direction
   └─ node.sock  {"kind":"direction.create","input":{"name":"…","project":"…","machine_id":"…","session_id":"…"}}
 personad write-progress
   └─ node.sock  {"kind":"direction.progress","input":{"id":"…","reached":"…","doing":"","needs_you":"","links":["…","…"]}}
+personad file-session
+  └─ node.sock  {"kind":"direction.file","input":{"machine_id":"…","session_id":"…","direction":"…"|""|null}}
 ```
 
-`machine_id` and `session_id` are omitted together when no explicit session was supplied. The CLI always includes the three progress text fields, including empty strings, and omits `links` when none were supplied. The node forwards one request to its manager and returns one reply:
+`machine_id` and `session_id` are omitted together on `create-direction` when no explicit session was supplied. On `file-session`, omitting `machine_id` lets the local node fill in its canonical `machine_id`, and `direction` is always present (a direction id, `""` for `--own`, or `null` for `--remove`). The CLI always includes the three progress text fields, including empty strings, and omits `links` when none were supplied. The node forwards one request to its manager and returns one reply:
 
-- `{"status":"ok","leader":{...}}` on success;
-- `{"status":"invalid","error":"…"}`, `{"status":"failed","error":"…"}` or `{"status":"unavailable","error":"…"}` on the matching failure.
+- `{"status":"ok","leader":{...}}` for `direction.create` / `direction.progress`, or `{"status":"ok","direction":...,"previous":...,"changed":...}` for `direction.file`, on success;
+- `{"status":"invalid","error":"…"}`, `{"status":"failed","code":"…","error":"…"}` or `{"status":"unavailable","error":"…"}` on the matching failure.
 
 node's replies for `ask` / `notify`:
 
@@ -207,7 +212,7 @@ Delivery goes through APNs (direct or via the push relay) and the persistent con
 
 ## Security and privacy
 
-- node.sock is a 0600 unix socket; only processes of the same system user can connect, which is the same trust boundary as hook and MCP. Any process of this user can pop things up on the phone with `ask` / `notify` / `decision`, so cards are clearly labeled "Script" or name the script source. The same user boundary authorizes `direction.create` and `direction.progress`; neither direction command reads or sends a hub token.
+- node.sock is a 0600 unix socket; only processes of the same system user can connect, which is the same trust boundary as hook and MCP. Any process of this user can pop things up on the phone with `ask` / `notify` / `decision`, so cards are clearly labeled "Script" or name the script source. The same user boundary authorizes `direction.create`, `direction.progress`, and `direction.file`; none of these direction commands reads or sends a hub token.
 - An `ask` with options is an ordinary question card: the assistant's existing rules for `interaction_answer` apply to it too (the assistant may answer on the user's behalf when allowed, `docs/assistant/assistant.md`), and the command can't see `answered_by` in the answer. To make sure only a human can answer, use the form without options (the assistant can't answer permission cards), or use `personad decision`, whose answer path never invokes the assistant or a model and reports `answered_by`.
 - The question, body, and calling directory name go into the phone's notifications (end-to-end encrypted when going through the push relay, `../operations/push-relay.md`) and interaction history; don't put secrets in them. `notify` carries no path.
 

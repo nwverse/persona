@@ -5629,3 +5629,16 @@ the blocking task hidden behind a generic queue header:
 - **Honest placeholder and lazy Web placement**: the composer placeholder explicitly states that new messages queue until
   background tasks finish, and the wait UI and `chat-queuepanel` strings stay inside the lazy `QueuePanel` chunk so
   `FIRST_SCREEN_BUDGET` stays bounded.
+
+## Watching for you (#21594)
+
+Audience: everyday Assistant users who ask Persona to keep an eye on emails, chats, repository updates, or
+subscriptions. Primary chat and Agents screens are unchanged; watches live in the Assistant management area (`/routines`,
+alongside scheduled tasks and one-time follow-ups) with a navigation row in Settings › Assistant › On its own. Each row
+uses plain language only (what is being watched, what happens when it matches, standing vs one-time lifecycle, current
+status, and last matched time) and never exposes `external_ref`, `binding`, `pre_filter`, or raw opaque IDs. Reuses
+existing design-system components and tokens (`SectionTitle`, `IconTile`, `Pill`, `Button`, `Dialog`, `Loading`,
+`text-meta`, `text-label`, `text-submeta`); no new visual token or motion primitive is introduced. Pause/resume acts in
+one tap with immediate pending feedback and rollback on failure; delete confirms in a `Dialog` with single-line Cancel
+and danger Delete buttons (section 4.4). All copy ships in `en`, `zh-Hans`, and `ja` inside the lazy `assistant-watches`
+namespace so `FIRST_SCREEN_BUDGET` adds zero bytes.

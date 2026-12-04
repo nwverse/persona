@@ -139,6 +139,13 @@
         "type": "remoteNotification",
         "description": "$string:remote_notification_ability_desc",
         "exported": false
+      },
+      {
+        "name": "PersonaWorkSchedulerAbility",
+        "srcEntry": "./ets/workscheduler/PersonaWorkSchedulerAbility.ets",
+        "type": "workScheduler",
+        "description": "$string:work_scheduler_ability_desc",
+        "exported": false
       }
     ],
     "skillProfiles": [
@@ -179,6 +186,9 @@
       },
       {
         "name": "ohos.permission.DETECT_GESTURE"
+      },
+      {
+        "name": "ohos.permission.STYLUS_FRAME_BOOST"
       },
       {
         "name": "ohos.permission.CAMERA",
