@@ -21,7 +21,7 @@ import {
   type WebBundlePageStatus,
   type WebBundlePayload,
 } from "../../lib/extension-web-bundle";
-import { runCard, type RunningCard } from "../../lib/html-runtime/host";
+import { runCard } from "../../lib/html-runtime/host";
 import type { StopReason } from "../../lib/html-runtime/protocol";
 import { FRAME_SANDBOX } from "../../lib/html-runtime/sanitize";
 import { Button, cx, Loading, Pill, Spinner } from "../../ui/atoms";
@@ -69,30 +69,52 @@ export function ExtensionWebBundleHost({
   worker,
   className,
 }: ExtensionWebBundleHostProps) {
-  const frame = useRef<HTMLIFrameElement>(null);
-  const run = useRef<RunningCard | null>(null);
-  const alive = useRef(true);
-  const [phase, setPhase] = useState<SandboxPhase>({ kind: "loading" });
-  const [hasScriptError, setHasScriptError] = useState(false);
-  const [runEpoch, setRunEpoch] = useState(0);
+  const frame = useRef<HTMLIFrameElement | null>(null);
+  const [frameEl, setFrameEl] = useState<HTMLIFrameElement | null>(null);
+  const setFrameRef = useCallback((el: HTMLIFrameElement | null) => {
+    frame.current = el;
+    setFrameEl(el);
+  }, []);
+  const run = useRef<{ stop: () => void; disarm: () => void } | null>(null);
+  const mounted = useRef(true);
 
   const authorized = deriveRiskGateState(status) === "enabled";
   const digestMatches = Boolean(status.digest && payload.digest === status.digest && payload.revision === status.revision);
 
+  const [phase, setPhase] = useState<SandboxPhase>(() => {
+    if (!authorized) return { kind: "stopped", reason: "revoked" };
+    if (!digestMatches) return { kind: "stopped", reason: "digest_mismatch" };
+    return { kind: "loading" };
+  });
+  const [hasScriptError, setHasScriptError] = useState(false);
+  const [runEpoch, setRunEpoch] = useState(0);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
   const teardown = useCallback((reason: StopReason | "user" | "revoked" | "digest_mismatch") => {
     const active = run.current;
     run.current = null;
-    active?.stop();
+    if (active) {
+      active.disarm();
+      active.stop();
+    }
     if (frame.current) {
       // Clear the display frame immediately so revoked content cannot linger visually.
       frame.current.srcdoc = "";
     }
-    if (alive.current) setPhase({ kind: "stopped", reason });
+    if (mounted.current) setPhase({ kind: "stopped", reason });
   }, []);
 
-  // Mount & start the QuickJS Worker runtime only when authorized and digest-verified.
+  const live = authorized && digestMatches && (phase.kind === "loading" || phase.kind === "running");
+
+  // Re-evaluate sandbox eligibility whenever authorization, digest match, payload, or retry epoch changes.
+  // Moving back to "loading" remounts the iframe so the runner effect below can restart QuickJS cleanly.
   useEffect(() => {
-    alive.current = true;
     if (!authorized) {
       teardown("revoked");
       return;
@@ -101,19 +123,26 @@ export function ExtensionWebBundleHost({
       teardown("digest_mismatch");
       return;
     }
-    const f = frame.current;
-    if (!f) return;
-
     setHasScriptError(false);
-    setPhase({ kind: "loading" });
+    setPhase((prev) => (prev.kind === "loading" ? prev : { kind: "loading" }));
+  }, [authorized, digestMatches, payload.html, payload.assets, payload.digest, payload.revision, runEpoch, worker, teardown]);
+
+  // Mount & start the QuickJS Worker runtime only when authorized, digest-verified, and the iframe is mounted.
+  useEffect(() => {
+    if (!live || !frameEl) return;
+
+    let effectActive = true;
+    const disarm = () => {
+      effectActive = false;
+    };
     const card = runCard({
-      frame: f,
+      frame: frameEl,
       html: payload.html,
       profile: "extension_web",
       bundleAssets: payload.assets,
       info: {
-        width: Math.round(f.clientWidth) || 720,
-        height: Math.round(f.clientHeight) || 520,
+        width: Math.round(frameEl.clientWidth) || 720,
+        height: Math.round(frameEl.clientHeight) || 520,
         dpr: typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1,
         lang: currentLanguage(),
         dark: typeof document !== "undefined" && document.documentElement.classList.contains("dark"),
@@ -123,7 +152,7 @@ export function ExtensionWebBundleHost({
       // Tier 1 extension Web bundles are strictly offline: never invoke assistant reply/open bridge.
       onBridge: async () => false,
       onState: (s) => {
-        if (!alive.current) return;
+        if (!effectActive) return;
         if (s.kind === "running") setPhase({ kind: "running" });
         else if (s.kind === "stopped") {
           run.current = null;
@@ -131,20 +160,27 @@ export function ExtensionWebBundleHost({
         }
       },
       onError: () => {
-        if (alive.current) setHasScriptError(true);
+        if (effectActive) setHasScriptError(true);
       },
       ...(worker ? { worker } : {}),
     });
-    run.current = card;
+    let stopped = false;
+    const stopOnce = () => {
+      if (stopped) return;
+      stopped = true;
+      card.stop();
+    };
+    if (effectActive) {
+      run.current = { stop: stopOnce, disarm };
+    }
 
     return () => {
-      alive.current = false;
-      const active = run.current;
-      run.current = null;
-      active?.stop();
-      if (f) f.srcdoc = "";
+      effectActive = false;
+      if (run.current?.stop === stopOnce) run.current = null;
+      stopOnce();
+      frameEl.srcdoc = "";
     };
-  }, [authorized, digestMatches, payload.html, payload.assets, payload.digest, payload.revision, runEpoch, worker, teardown]);
+  }, [live, frameEl, payload.html, payload.assets, payload.digest, payload.revision, runEpoch, worker]);
 
   const handleRevoke = useCallback(() => {
     // Immediate local teardown before any network call: worker terminated and frame cleared at once.
@@ -163,7 +199,6 @@ export function ExtensionWebBundleHost({
     extension: status.extension_name || status.extension_id,
     page: status.page_title || status.page_id,
   });
-  const live = phase.kind === "loading" || phase.kind === "running";
 
   return (
     <div
@@ -254,7 +289,7 @@ export function ExtensionWebBundleHost({
               </div>
             )}
             <iframe
-              ref={frame}
+              ref={setFrameRef}
               sandbox={FRAME_SANDBOX}
               referrerPolicy="no-referrer"
               title={frameTitle}
@@ -265,14 +300,14 @@ export function ExtensionWebBundleHost({
         ) : (
           <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 py-10 text-center" role="status">
             <span className="flex size-10 items-center justify-center rounded-full bg-inset text-ink-3 shadow-hairline">
-              <Icon name={phase.reason === "revoked" ? "lock" : "shieldAlert"} size={18} />
+              <Icon name={phase.kind === "stopped" && phase.reason === "revoked" ? "lock" : "shieldAlert"} size={18} />
             </span>
             <p className="max-w-md text-meta leading-relaxed text-ink-2">
-              {t(STOP_REASON_KEY[phase.reason])}
+              {t(STOP_REASON_KEY[phase.kind === "stopped" ? phase.reason : !authorized ? "revoked" : "digest_mismatch"])}
             </p>
             <div className="flex flex-wrap items-center justify-center gap-2">
-              {phase.reason !== "revoked" && phase.reason !== "digest_mismatch" && (
-                <Button tone="secondary" size="sm" icon="retry" onClick={() => setRunEpoch((n) => n + 1)}>
+              {phase.kind === "stopped" && phase.reason !== "revoked" && phase.reason !== "digest_mismatch" && (
+                <Button tone="secondary" size="sm" icon="retry" testId="ext-web-retry-btn" onClick={() => setRunEpoch((n) => n + 1)}>
                   <span className="truncate">{t("extensions-webbundle.runtime_retry")}</span>
                 </Button>
               )}

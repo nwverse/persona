@@ -15,20 +15,11 @@ vi.mock("../../lib/html-runtime/host", async (orig) => {
   const actual = await orig<typeof import("../../lib/html-runtime/host")>();
   return {
     ...actual,
-    runCard: vi.fn((opts: Parameters<typeof actual.runCard>[0]) => {
-      const worker = opts.worker?.();
-      opts.onState({ kind: "loading" });
-      opts.onState({ kind: "running" });
-      return {
-        stop: () => {
-          worker?.terminate();
-          opts.onState({ kind: "stopped", reason: "user" });
-        },
-      };
-    }),
+    runCard: vi.fn(),
   };
 });
 
+import { runCard, type RunOptions } from "../../lib/html-runtime/host";
 import { ExtensionWebBundleHost, ExtensionWebBundleView } from "./ExtensionWebBundleHost";
 import { ExtensionWebRiskCard } from "./ExtensionWebRiskCard";
 
@@ -100,6 +91,17 @@ beforeAll(async () => {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(runCard).mockImplementation((opts: RunOptions) => {
+    const worker = opts.worker?.();
+    opts.onState({ kind: "loading" });
+    opts.onState({ kind: "running" });
+    return {
+      stop: () => {
+        worker?.terminate();
+        opts.onState({ kind: "stopped", reason: "user" });
+      },
+    };
+  });
   container = document.createElement("div");
   document.body.appendChild(container);
   root = null;
@@ -318,6 +320,123 @@ describe("ExtensionWebBundleHost and ExtensionWebBundleView", () => {
     );
     expect(container.querySelector("iframe")).toBeNull();
     expect(container.querySelector("[data-extension-web-host]")?.getAttribute("data-sandbox-reason")).toBe("digest_mismatch");
+  });
+
+  it("restarts the sandbox cleanly when Run again is clicked after a runtime stop", () => {
+    const enabledStatus = baseStatus({
+      state: "enabled",
+      authorized_at: "2026-12-04T12:05:00Z",
+      receipt: {
+        receipt_id: "r-pass",
+        digest: DIGEST_V1,
+        revision: 1,
+        verdict: "PASS",
+        report: "Clean.",
+        reviewed_at: "2026-12-04T12:00:00Z",
+      },
+    });
+    const mockedRunCard = vi.mocked(runCard);
+    let capturedOnState: RunOptions["onState"] | null = null;
+    mockedRunCard.mockImplementation((opts) => {
+      capturedOnState = opts.onState;
+      opts.onState({ kind: "loading" });
+      opts.onState({ kind: "running" });
+      return { stop: vi.fn() };
+    });
+
+    mount(
+      <ExtensionWebBundleHost
+        status={enabledStatus}
+        payload={makePayload()}
+        onRevoke={vi.fn()}
+      />,
+    );
+    expect(mockedRunCard).toHaveBeenCalledTimes(1);
+    expect(container.querySelector("iframe")).toBeTruthy();
+    expect(container.querySelector("[data-extension-web-host]")?.getAttribute("data-sandbox-state")).toBe("running");
+
+    // Simulate runtime self-stop (e.g. QuickJS time limit).
+    act(() => {
+      capturedOnState?.({ kind: "stopped", reason: "time" });
+    });
+    expect(container.querySelector("iframe")).toBeNull();
+    expect(container.querySelector("[data-extension-web-host]")?.getAttribute("data-sandbox-state")).toBe("stopped");
+    expect(container.querySelector("[data-extension-web-host]")?.getAttribute("data-sandbox-reason")).toBe("time");
+
+    // Clicking Run again remounts the iframe and starts a new sandbox run.
+    click(byTestId("ext-web-retry-btn"));
+    expect(mockedRunCard).toHaveBeenCalledTimes(2);
+    expect(container.querySelector("iframe")).toBeTruthy();
+    expect(container.querySelector("[data-extension-web-host]")?.getAttribute("data-sandbox-state")).toBe("running");
+  });
+
+  it("recovers automatically when a matching digest payload arrives after a digest mismatch", () => {
+    const statusV1 = baseStatus({
+      state: "enabled",
+      digest: DIGEST_V1,
+      revision: 1,
+      receipt: {
+        receipt_id: "r-pass-1",
+        digest: DIGEST_V1,
+        revision: 1,
+        verdict: "PASS",
+        report: "Clean v1.",
+        reviewed_at: "2026-12-04T12:00:00Z",
+      },
+    });
+    const statusV2 = baseStatus({
+      state: "enabled",
+      digest: DIGEST_V2,
+      revision: 2,
+      receipt: {
+        receipt_id: "r-pass-2",
+        digest: DIGEST_V2,
+        revision: 2,
+        verdict: "PASS",
+        report: "Clean v2.",
+        reviewed_at: "2026-12-04T12:10:00Z",
+      },
+    });
+    const mockedRunCard = vi.mocked(runCard);
+    mockedRunCard.mockImplementation((opts) => {
+      opts.onState({ kind: "loading" });
+      opts.onState({ kind: "running" });
+      return { stop: vi.fn() };
+    });
+
+    // 1. Mount running with matching v1 payload
+    mount(
+      <ExtensionWebBundleHost
+        status={statusV1}
+        payload={makePayload({ digest: DIGEST_V1, revision: 1 })}
+        onRevoke={vi.fn()}
+      />,
+    );
+    expect(mockedRunCard).toHaveBeenCalledTimes(1);
+    expect(container.querySelector("iframe")).toBeTruthy();
+
+    // 2. Status upgrades to v2 while payload is still v1 -> immediate teardown
+    mount(
+      <ExtensionWebBundleHost
+        status={statusV2}
+        payload={makePayload({ digest: DIGEST_V1, revision: 1 })}
+        onRevoke={vi.fn()}
+      />,
+    );
+    expect(container.querySelector("iframe")).toBeNull();
+    expect(container.querySelector("[data-extension-web-host]")?.getAttribute("data-sandbox-reason")).toBe("digest_mismatch");
+
+    // 3. Matching v2 payload arrives -> automatically remounts and starts v2
+    mount(
+      <ExtensionWebBundleHost
+        status={statusV2}
+        payload={makePayload({ digest: DIGEST_V2, revision: 2, html: `<button data-tile="6m">6m</button>` })}
+        onRevoke={vi.fn()}
+      />,
+    );
+    expect(mockedRunCard).toHaveBeenCalledTimes(2);
+    expect(container.querySelector("iframe")).toBeTruthy();
+    expect(container.querySelector("[data-extension-web-host]")?.getAttribute("data-sandbox-state")).toBe("running");
   });
 
   it("drives the full 3-state flow: unreviewed -> reviewing -> reviewed_pending_owner -> enabled -> revoked", async () => {
