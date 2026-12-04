@@ -621,14 +621,20 @@ func (n *Node) agyTerminalDirect(ctx context.Context, id string, call func(agyLS
 	if err != nil {
 		return err
 	}
-	runtimeID := agyAgent + "-" + conversation
-	row, owner, listed := n.runtimes.rowOf(runtimeID)
-	now := agyPresenceNow()
-	if n.runtimes.agyCompanionOwnsWrite(conversation, now, now) ||
-		(listed && n.isBuiltinAgyRuntime(owner) && agyRuntimeRowActive(row) && !n.runtimes.agyNativeRows()[runtimeID]) {
+	if n.agyCompanionDriving(conversation) {
 		return refusal(notDelivered, i18n.T(i18n.Default, "rpc-errors.not_delivered"), map[string]any{"reason": "agy_acp_active"})
 	}
 	return call(ls, ctx, conversation)
+}
+
+// agyCompanionDriving: the Antigravity companion runs its own turn on conversation, or is within that turn's settle
+// window: nothing from a terminal's language server may go into it then (agy_acp_active).
+func (n *Node) agyCompanionDriving(conversation string) bool {
+	runtimeID := agyAgent + "-" + conversation
+	row, owner, listed := n.runtimes.rowOf(runtimeID)
+	now := agyPresenceNow()
+	return n.runtimes.agyCompanionOwnsWrite(conversation, now, now) ||
+		(listed && n.isBuiltinAgyRuntime(owner) && agyRuntimeRowActive(row) && !n.runtimes.agyNativeRows()[runtimeID])
 }
 
 func (ls agyLS) call(ctx context.Context, path string, payload any) error {

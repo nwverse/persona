@@ -147,6 +147,9 @@ func (n *Node) agyOutsideCall(ctx context.Context, method, id string, params jso
 	if !ok {
 		return nil, nil, false
 	}
+	if n.agyCompanionDriving(conversation) { // as agyTerminalDirect: never into the companion's own turn
+		return nil, refusal(notDelivered, i18n.T(i18n.Default, "rpc-errors.not_delivered"), map[string]any{"reason": "agy_acp_active"}), true
+	}
 	if method == "session.interrupt" {
 		err := agyOutsideError(ls.cancelCascadeInvocation(ctx, conversation))
 		return okResult(err), err, true

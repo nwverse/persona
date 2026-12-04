@@ -277,3 +277,54 @@ func TestAgyOutsideReachableKeepsTheLastWholeScan(t *testing.T) {
 		t.Fatal("a scan cut short replaced the last whole one")
 	}
 }
+
+// While the Antigravity companion runs its own turn on the conversation, or within that turn's settle window, neither a
+// message nor an interrupt goes to the terminal's language server (agy_acp_active, as agyTerminalDirect); afterwards both do.
+func TestAgyOutsideTerminalWaitsForTheCompanionsTurn(t *testing.T) {
+	n, _, _ := herdrNode(t)
+	dir := t.TempDir()
+	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", dir)
+	lock := writeAgyPresenceFile(t, dir, agyTestID)
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	withAgyPresenceHooks(t, func(path string) agyLockState {
+		if path == lock {
+			return agyLockHeld
+		}
+		return agyLockMissing
+	}, func() time.Time { return now })
+	acpRow := "agy-" + agyTestID
+	n.runtimes = newRuntimeRegistry()
+	companion := n.runtimes.add(nil)
+	companion.ready, companion.hello.Runtime, companion.hello.Agent = true, agyAgent, agyAgent
+	n.runtimes.setSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Status: proto.StatusIdle}})
+	calls := fakeAgyTerminal(t, "tok-1", http.StatusOK)
+
+	refused := func(when string) {
+		t.Helper()
+		for _, method := range []string{"session.send", "session.interrupt"} {
+			_, err := request(t, n, method, map[string]any{"session_id": acpRow, "text": "x", "client_msg_id": "c-" + when})
+			if code, data := refusalOf(t, err); code != notDelivered || data["reason"] != "agy_acp_active" {
+				t.Fatalf("%s %s: %v", when, method, err)
+			}
+		}
+		if len(calls()) != 0 {
+			t.Fatalf("%s: the language server was called: %+v", when, calls())
+		}
+	}
+	finish := n.runtimes.agyWorkBegin(companion, "session.send", acpRow)
+	refused("during the companion's turn")
+	finish(nil, true)
+	now = now.Add(agyExportSettleWindow / 2)
+	refused("in the settle window")
+
+	now = now.Add(agyExportSettleWindow)
+	if _, err := request(t, n, "session.send", map[string]any{"session_id": acpRow, "text": "x", "client_msg_id": "c-after"}); err != nil {
+		t.Fatalf("send after the companion's turn settled: %v", err)
+	}
+	if _, err := request(t, n, "session.interrupt", map[string]any{"session_id": acpRow}); err != nil {
+		t.Fatalf("interrupt after the companion's turn settled: %v", err)
+	}
+	if len(calls()) != 2 {
+		t.Fatalf("after the turn settled the language server was asked %+v", calls())
+	}
+}

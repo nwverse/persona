@@ -725,7 +725,9 @@ processes), takes the loopback port that same process serves its language server
 over plain HTTP; no token goes with the probe), and calls `SendUserCascadeMessage` with the token
 (`server/internal/node/agyoutside.go`). agy takes the message as the user's turn of that one conversation: the terminal
 shows it at once and agy answers it there, so the conversation stays one line and nothing forks it. While a turn runs,
-agy folds the message into that turn, as Codex's steer does. `session.interrupt` calls `CancelCascadeInvocation`. The
+agy folds the message into that turn, as Codex's steer does. `session.interrupt` calls `CancelCascadeInvocation`. Neither
+goes in while the companion runs its own turn on the conversation or within its settle window (`not_delivered`, reason
+`agy_acp_active`, as for a pane). The
 row stays sendable in the session list (rescanned at most every 5 seconds); a send scans again. An agy started any other
 way has no token the node can read: its conversation is view only and a message is refused (`agy_in_terminal`) as before.
 
