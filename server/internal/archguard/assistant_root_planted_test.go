@@ -255,7 +255,36 @@ func TestAssistantRootGrantsARowToAnEarlierPR(t *testing.T) {
 		&assistantRootBase{tree: base.tree, lists: &noCutoff}), "numbered at most the cutoff 0")
 }
 
-// Service's fields are its own and the unexported fields of the root structs it holds in place, by value or pointer.
+// A row the owner granted in an issue comment passes after the cutoff, for an issue, or for a name that landed before
+// the rows caught it (a repair); a malformed grant link is a list problem.
+func TestAssistantRootTakesAGrantedRow(t *testing.T) {
+	const grant = "grant-7891-123"
+	pending := "cutoff 4600\nsrc_files 4512 allowed.go\n"
+	baseLists := plantedLists(t, plantedBaseline, pending)
+	base := &assistantRootBase{tree: plantedTree(t, plantedRoot()), lists: &baseLists}
+	tree := plantedTree(t, with(plantedRoot(), map[string]string{"later.go": ""}))
+	v := judgeAssistantRoot(tree, plantedLists(t, plantedBaseline, pending+"src_files 4700 later.go "+grant+"\n"), base)
+	failuresWith(t, v)
+	if !slices.ContainsFunc(v.notices, func(n string) bool {
+		return strings.Contains(n, "granted at https://github.com/nwverse/persona/issues/7891#issuecomment-123")
+	}) {
+		t.Errorf("no grant notice in %q", v.notices)
+	}
+	failuresWith(t, judgeAssistantRoot(tree, plantedLists(t, plantedBaseline, pending+"src_files issue-9 later.go "+grant+"\n"), base))
+	// A repair: the merge base already has the file, and the granted row brings main back under its limit.
+	landed := &assistantRootBase{tree: tree, lists: &baseLists}
+	failuresWith(t, judgeAssistantRoot(tree, baseLists, landed), "has 3 source files, above its limit 2")
+	failuresWith(t, judgeAssistantRoot(tree, plantedLists(t, plantedBaseline, pending+"src_files 4700 later.go "+grant+"\n"), landed))
+	// Without the grant it stays refused; a link elsewhere is not a grant.
+	failuresWith(t, judgeAssistantRoot(tree, plantedLists(t, plantedBaseline, pending+"src_files 4700 later.go\n"), base),
+		`adds the allowance "src_files 4700 later.go"`)
+	_, problems := parseAssistantRootLists(plantedBaseline, pending+"src_files 4700 later.go grant-x\n")
+	if len(problems) != 1 || !strings.Contains(problems[0], "optionally a grant") {
+		t.Errorf("problems %q", problems)
+	}
+}
+
+// Service's fields are the ones declared in type Service, each build variant's.
 func TestAssistantRootCountsServiceOwnFields(t *testing.T) {
 	files := map[string][]byte{
 		"service.go": []byte("package assistant\n\ntype Service struct {\n\tkb kbState\n\tpages *pageBook\n" +

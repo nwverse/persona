@@ -1437,7 +1437,7 @@ private fun ChatPageActiveFooter(
     var linkContexts by saveables.linkContexts
     if (renderStyle != ChatRenderStyle.Assistant && SlashCommand.suggestions(composer.value.text, clear = true).isEmpty()) {
         ChatQueueStrip(
-            session, chrome.actions, composer, actions.onNotice, inputs.sessions::refresh,
+            session, chrome.actions, composer, actions.onNotice, { refreshQueueState(inputs.sessions, ctx.pageSession.refreshDetail) },
             imageLimits = ctx.imageLimits,
             onRestoreContexts = { restored -> linkContexts = restored.fold(linkContexts, ::withQuote) },
         )
@@ -1559,7 +1559,7 @@ private fun ChatPageActiveFooter(
             resources = ctx.res,
         ).isEmpty()) {
         ChatQueueStrip(
-            session, chrome.actions, composer, actions.onNotice, inputs.sessions::refresh,
+            session, chrome.actions, composer, actions.onNotice, { refreshQueueState(inputs.sessions, ctx.pageSession.refreshDetail) },
             imageLimits = ctx.imageLimits,
             onRestoreContexts = { restored -> linkContexts = restored.fold(linkContexts, ::withQuote) },
         )
@@ -1946,3 +1946,10 @@ internal const val ERROR_ROW = "load-error"
 internal const val READY_ROW = "getting-ready"
 /** The day over a first message not in the transcript yet (Glass, Persona's conversation). */
 internal const val PENDING_DAY_ROW = "pending-day"
+
+private suspend fun refreshQueueState(sessions: SessionsRepository, refreshDetail: suspend () -> Unit) {
+    try { refreshDetail() }
+    catch (cancelled: CancellationException) { throw cancelled }
+    catch (_: Exception) { /* List refresh still runs below. */ }
+    sessions.refresh()
+}
