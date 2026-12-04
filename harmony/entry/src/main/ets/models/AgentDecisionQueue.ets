@@ -204,8 +204,8 @@ export class AgentDecisionQueue {
       try { submittedResolution = interactionResolution(actual.request, option, values); } catch (_) {}
       const resolveResult = await repo.resolve(actual.request,option,values,op,dispatch,fromCard);
       if (current()) {
-        const resObj = resolveResult ? Wire.object(resolveResult, 'resolution') : {};
-        const authoritative = resolveResult && resolveResult['already'] === true && Object.keys(resObj).length > 0
+        const resObj = resolveResult ? Wire.object(resolveResult, 'resolution') : undefined;
+        const authoritative = resolveResult && resolveResult['already'] === true && resObj && Object.keys(resObj).length > 0
           ? resObj
           : submittedResolution;
         if (authoritative) card.request.resolution = authoritative;
