@@ -11,13 +11,13 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The apps' routes on the interactions and the sessions' states that are the manager's, relayed by the hub (as
@@ -35,18 +35,6 @@ var FleetRoutes = []string{
 	"POST /api/v1/sessions/{mid}/{sid}/seen",
 }
 
-func requestedInteractionOccurrence(r *http.Request) (*time.Time, error) {
-	raw := r.Header.Get(assistantwire.InteractionCreatedAtHeader)
-	if raw == "" {
-		return nil, nil
-	}
-	at, err := time.Parse(time.RFC3339Nano, raw)
-	if err != nil {
-		return nil, errors.New("invalid interaction occurrence")
-	}
-	return &at, nil
-}
-
 // fleetHandler serves FleetRoutes, the rest going to next.
 func (s *Service) fleetHandler(next http.Handler) http.Handler {
 	mux := http.NewServeMux()
@@ -61,7 +49,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 		res.Late = false                                            // only the history's record of an answer after expiry says so
 		res.Pending, res.ApprovalID, res.EditedFrom = false, "", "" // only internal detachable-hook release/grant sets pending/approval_id/edited_from
 		id := r.PathValue("id")
-		expected, err := requestedInteractionOccurrence(r)
+		expected, err := cardanswer.Occurrence(r.Header)
 		if err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
@@ -77,14 +65,11 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 		if r.Header.Get(RoleHeader) == roleExtension {
 			by = db.EndedByExtension
 		}
-		// Who answers, kept on the card once its answer is taken (interactions.answered_via, #22663), on the occurrence
-		// answered: the one the app names, else the one open now.
-		answerer, occurrence := cardAnswererOf(r), expected
+		answerer, occurrence := cardanswer.Of(r.Header), expected // kept once taken, on the occurrence answered (#22663)
 		if ix, open := s.openForAnswer(id); open && occurrence == nil {
-			at := ix.CreatedAt
-			occurrence = &at
+			occurrence = &ix.CreatedAt
 		}
-		if notOwnerAnswer(r) {
+		if cardanswer.NotOwner(r.Header) {
 			// An extension's token or a scoped credential makes no standing grant: its "Always" allows this card once
 			// (a kept grant would allow later owner-only cards unseen). It may only decline or dismiss a card the owner
 			// alone decides (owner_only_cards.go); /choose comes here as a resolve too. Refused before anything is
@@ -100,7 +85,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 		if err := s.resolveApprovedAt(db.WithEndedBy(r.Context(), by), id, res, approver, expected); err != nil {
 			switch {
 			case errors.Is(err, errCodexAnswerQueued):
-				s.recordAnswerer(id, occurrence, answerer) // taken: its delivery to Codex is on its way
+				cardanswer.Record(s.store(), id, occurrence, answerer, s.logf) // taken: its delivery to Codex is on its way
 				if r.Header.Get("Prefer") == "respond-async" {
 					w.Header().Set("Content-Type", "application/json; charset=utf-8")
 					w.WriteHeader(http.StatusAccepted)
@@ -142,7 +127,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 			}
 			return
 		}
-		s.recordAnswerer(id, occurrence, answerer)
+		cardanswer.Record(s.store(), id, occurrence, answerer, s.logf)
 		apierr.WriteJSON(w, map[string]any{"ok": true})
 	})
 	mux.HandleFunc("POST /api/v1/interactions/{id}/clarify", func(w http.ResponseWriter, r *http.Request) {
@@ -156,7 +141,7 @@ func (s *Service) fleetHandler(next http.Handler) http.Handler {
 		}
 		// This endpoint has no resolution or field-value envelope: clarification
 		// cannot allow, deny, dismiss or attribute the card.
-		expected, err := requestedInteractionOccurrence(r)
+		expected, err := cardanswer.Occurrence(r.Header)
 		if err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
@@ -463,8 +448,7 @@ func (s *Service) channelResolveAt(ctx context.Context, ch, id string, r proto.R
 			}
 			return nil, err
 		}
-		at := ix.CreatedAt
-		s.recordAnswerer(id, &at, db.CardAnswerer{Kind: db.AnsweredInChannel, Channel: ch})
+		cardanswer.Record(s.store(), id, &ix.CreatedAt, cardanswer.InChannel(ch), s.logf)
 		return map[string]any{"ok": true}, nil
 	}
 	var err error
@@ -473,10 +457,8 @@ func (s *Service) channelResolveAt(ctx context.Context, ch, id string, r proto.R
 	} else {
 		err = s.resolveAnswerAt(ctx, id, r, true, nil, nil, &interactionExpectation{occurrence: &ix})
 	}
-	answerer := db.CardAnswerer{Kind: db.AnsweredInChannel, Channel: ch}
-	at := ix.CreatedAt
 	if errors.Is(err, errCodexAnswerQueued) {
-		s.recordAnswerer(id, &at, answerer)
+		cardanswer.Record(s.store(), id, &ix.CreatedAt, cardanswer.InChannel(ch), s.logf)
 		return map[string]any{"ok": true, "status": proto.AnswerQueued}, nil
 	}
 	if err != nil {
@@ -485,50 +467,8 @@ func (s *Service) channelResolveAt(ctx context.Context, ch, id string, r proto.R
 		}
 		return nil, err
 	}
-	s.recordAnswerer(id, &at, answerer)
+	cardanswer.Record(s.store(), id, &ix.CreatedAt, cardanswer.InChannel(ch), s.logf)
 	return map[string]any{"ok": true}, nil
-}
-
-// cardAnswererOf is who answers a card through the resolve route, from what the hub set on the relayed request (it
-// overwrites any copy a client sends, hub/bus_forward.go): an extension's token, a device, or a credential with no
-// device (the hub token, a pairing code). Platform is the one the app declares ("web/1" is web).
-func cardAnswererOf(r *http.Request) db.CardAnswerer {
-	role := r.Header.Get(RoleHeader)
-	platform, _, _ := strings.Cut(r.Header.Get(assistantwire.ClientHeader), "/")
-	a := db.CardAnswerer{Role: role, Platform: platform}
-	switch device := r.Header.Get(assistantwire.DeviceIDHeader); {
-	case role == roleExtension:
-		a.Kind, a.Extension = db.AnsweredByExtension, wireids.ExtensionID(r.Header.Get(assistantwire.ExtensionHeader))
-	case device != "":
-		a.Kind, a.DeviceID, a.Device = db.AnsweredOnDevice, wireids.DeviceID(device), r.Header.Get(assistantwire.DeviceNameHeader)
-	default:
-		a.Kind = db.AnsweredWithToken
-	}
-	a.Owner = a.Kind == db.AnsweredOnDevice && !notOwnerAnswer(r)
-	return a
-}
-
-// answererStore is a store that keeps who answered a card (db.DB).
-type answererStore interface {
-	RecordInteractionAnswerer(ctx context.Context, id string, occurrence *time.Time, a db.CardAnswerer) error
-}
-
-// recordAnswerer keeps who answered card id once its answer was taken (interactions.answered_via): best effort, as the
-// rest of the history is; a store that does not keep it keeps nothing.
-func (s *Service) recordAnswerer(id string, occurrence *time.Time, a db.CardAnswerer) {
-	st, ok := s.store().(answererStore)
-	if !ok {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), historyTimeout)
-	defer cancel()
-	err := func() (err error) {
-		defer guard(&err) // a test's store that embeds the interface and keeps only some tables
-		return st.RecordInteractionAnswerer(ctx, id, occurrence, a)
-	}()
-	if err != nil && !errors.Is(err, errNoTable) {
-		s.logf("record interaction answerer: %v", err)
-	}
 }
 
 // channelClarify verifies the same fresh owner action as channelResolve, then

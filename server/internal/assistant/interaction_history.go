@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -94,10 +95,8 @@ func (s *Service) serveInteractionHistory(w http.ResponseWriter, r *http.Request
 			res.Values = nil
 			rec.Resolution = &res
 		}
-		if ext && rec.AnsweredVia != nil {
-			via := *rec.AnsweredVia // which of the owner's devices answered is the owner's, not an extension's
-			via.DeviceID, via.Device = "", ""
-			rec.AnsweredVia = &via
+		if ext {
+			rec.AnsweredVia = cardanswer.ForExtension(rec.AnsweredVia)
 		}
 		list = append(list, historyRecord{InteractionRecord: rec, Reanswerable: reanswerable(rec)})
 	}
