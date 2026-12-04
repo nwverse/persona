@@ -6557,6 +6557,9 @@ type KBUpdateParams struct {
 	// removes it). Nobody else's profile, nor pinned or note, is touched; before.profile is the one replaced. A profile
 	// breaking a rule is invalid_params and nothing is written.
 	Profile *KBPersonProfile `json:"profile,omitempty"`
+	// Chats and people only: concise, bounded note on how the owner communicates with this contact or conversation; an
+	// empty string clears it.
+	CommunicationStyle *string `json:"communication_style,omitempty"`
 	// Kept as the provenance of the fields this write holds.
 	Evidence []KBEvidence `json:"evidence,omitempty"`
 	// Fields this extension holds, handed back to the built-in pipeline; unlocking pinned clears it.
