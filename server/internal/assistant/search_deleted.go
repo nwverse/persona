@@ -37,8 +37,7 @@ func (s *Service) finishDeletedConversation(ctx context.Context, machine, id str
 	if err := s.dropSearchIndex(ctx, s.searchDB(), machine, id); err != nil {
 		return err
 	}
-	// ... and the owner's words the queue kept from it (owner_utterances_wire.go).
-	if err := s.ownerWords().DropConversation(ctx, machine, id); err != nil {
+	if err := s.ownerWords().DropConversation(ctx, machine, id); err != nil { // ... and the owner's words it held
 		return err
 	}
 	// A deleted conversation takes its user-defined tags and direction filing with it; a missing record is fine.

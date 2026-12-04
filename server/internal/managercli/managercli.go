@@ -39,7 +39,7 @@ func Assistant(ctx context.Context, build update.Build, args []string, stdin io.
 		return assistant.SearchReindexCommand(ctx, args[1:], os.Stdout, os.Stderr)
 	}
 	if len(args) > 0 && args[0] == "owner-utterances" {
-		return assistant.OwnerUtterancesCommand(ctx, args[1:], os.Stdout, os.Stderr)
+		return ownerUtterances(ctx, args[1:], os.Stdout, os.Stderr)
 	}
 	if len(args) > 0 {
 		return clitext.UsageError("usage: " + clitext.CommandName() + " assistant [drop-shared-tables [--yes] | north-star [--date D] [--split T] [--tz Z] | search-reindex | owner-utterances backfill --since T --until T [--dry-run] [--sample N]]")

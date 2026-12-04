@@ -3,7 +3,7 @@
 package assistant
 
 import (
-	"slices"
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -26,66 +26,51 @@ func ownerInputEvents(s *Service) []db.WorkEvent {
 	return out
 }
 
-// Only a send from the owner's own app is recorded as the owner's words to an Agent (#22076; the rule's cases are
-// ownerwords' TestOwnerInputIsOnlyTheOwnersAppSend), at the hub's time and target, clipped the way OwnerWords clips,
-// and never without a target.
-func TestOnlyTheOwnersAppSendsAreRecordedAsTheirWordsToAnAgent(t *testing.T) {
-	ref := SessionRef{MachineID: "mbp", SessionID: "a-app"}
-	at := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
-	s := withKnowledge(&Service{})
-	s.noteOwnerAgentInput(ref, "Park the check.", assistantwire.InputAgentMessage, "", at)
-	s.noteOwnerAgentInput(ref, "/compact", assistantwire.OwnerInputApp, "", at)
-	s.noteOwnerAgentInput(ref, " Make the sign-in button obvious. ", assistantwire.OwnerInputApp, "", at)
-	s.noteOwnerAgentInput(SessionRef{SessionID: "a-app"}, "No machine.", assistantwire.OwnerInputApp, "", at)
-	s.noteOwnerAgentInput(SessionRef{MachineID: "mbp"}, "No session.", assistantwire.OwnerInputApp, "", at)
-	s.noteOwnerAgentInput(ref, strings.Repeat("x", weeklyReviewWordsMax+100), assistantwire.OwnerInputApp, "", at.Add(time.Minute))
-	got := ownerInputEvents(s)
-	if len(got) != 2 || got[0].MachineID != "mbp" || got[0].SessionID != "a-app" || !got[0].At.Equal(at) ||
-		ownerwords.OwnerInputText(got[0].Detail) != "Make the sign-in button obvious." {
-		t.Fatalf("the owner's own sends recorded %+v", got)
-	}
-	if n := len([]rune(ownerwords.OwnerInputText(got[1].Detail))); n > weeklyReviewWordsMax+1 {
-		t.Fatalf("a long message kept %d characters", n)
-	}
-}
-
 // memWords is the test service's database with the queue of the owner's words in memory (ownerwordstest).
 type memWords struct {
 	*memStore
 	*ownerwordstest.Store
 }
 
-// newWordsService is a test service whose database keeps the queue of the owner's words in memory.
-func newWordsService(t *testing.T, f *fakeHub) (*Service, *ownerwordstest.Store) {
-	t.Helper()
+// The owner's words reach the record and their queue from both hooks; ownerwords holds the rules and their cases. An
+// app send is recorded at the hub's time and target with its client message id, clipped as OwnerWords clips, and
+// queued with the Agent's tab, directory and title (a health-space session's never; another route's, or one without
+// a target, not at all). A conversation's lines join as the chat search index reads them, and leave with it.
+func TestTheOwnersWordsReachTheirQueue(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	f := newFakeHub().withMachine()
+	f.settings = &Settings{MachineID: "server", Main: "main"}
+	f.setSessions("server", proto.Session{SessionID: "main", Title: "Main", Assistant: true, Rev: 1, UpdatedAt: now})
 	st := memWords{memStore: &memStore{}, Store: &ownerwordstest.Store{}}
-	return withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)})), st.Store
-}
+	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
+	line := func(seq int, role, text string) proto.Item { it := msg(seq, role, text); it.TS = now; return it }
+	feed := &chatFeed{items: map[string][]proto.Item{"main": {line(1, "user", "Book the dentist."), line(2, "assistant", "Done.")}}, history: map[string]string{}}
+	s.search.fetch, s.search.store = feed.fetch, newMemSearch()
+	s.searchSweep(context.Background())
+	if rows := st.Rows(); len(rows) != 1 || rows[0].SessionID != "main" || rows[0].ItemID != "i1#0" || rows[0].Text != "Book the dentist." {
+		t.Fatalf("the queue holds %+v, want the owner's one line", rows)
+	}
+	if err := s.finishDeletedConversation(context.Background(), "server", "main"); err != nil || len(st.Rows()) != 0 {
+		t.Fatalf("after the conversation was deleted the queue holds %+v (%v)", st.Rows(), err)
+	}
 
-// What noteOwnerAgentInput records joins the queue of the owner's words too (ownerwords: how a send is named and its
-// evidence), with the Agent's tab, directory and title, and the work event keeps the client message id the line is
-// named by; a send through another route, a command, or one to a health-space session does not.
-func TestOwnerAppSendsJoinTheQueue(t *testing.T) {
-	s, st := newWordsService(t, newFakeHub().withMachine())
 	devs := newFleetDevs()
 	devs.add("mbp", "MacBook")
-	devs.setSessions("mbp", []proto.Session{
-		{SessionID: "a-1", Title: "Fix the login", Cwd: "/work/app", SpaceKind: "herdr", TabID: "t1", SlotID: "t1", SlotName: "fix-login"},
-		{SessionID: "a-health", Title: "Sleep notes", Space: SpaceHealth}})
+	devs.setSessions("mbp", []proto.Session{{SessionID: "a-1", Title: "Fix the login", Cwd: "/w", SlotID: "t1", SlotName: "fix-login",
+		SpaceKind: "herdr", TabID: "t1"}, {SessionID: "a-health", Title: "Sleep", Space: SpaceHealth}})
 	s.devs = devs
-	at, ref := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC), SessionRef{MachineID: "mbp", SessionID: "a-1"}
-	s.noteOwnerAgentInput(ref, "Make the sign-in button obvious.", assistantwire.OwnerInputApp, "c-9", at)
-	s.noteOwnerAgentInput(ref, "Another Agent wrote this.", assistantwire.InputAgentMessage, "c-10", at)
-	s.noteOwnerAgentInput(ref, "/compact", assistantwire.OwnerInputApp, "c-11", at)
-	s.noteOwnerAgentInput(SessionRef{MachineID: "mbp", SessionID: "a-health"}, "Note my sleep.", assistantwire.OwnerInputApp, "c-12", at)
+	ref, long := SessionRef{MachineID: "mbp", SessionID: "a-1"}, strings.Repeat("x", weeklyReviewWordsMax+100)
+	s.noteOwnerAgentInput(ref, " Make the button obvious. ", assistantwire.OwnerInputApp, "c-9", now)
+	s.noteOwnerAgentInput(ref, "Another Agent wrote this.", assistantwire.InputAgentMessage, "c-10", now)
+	s.noteOwnerAgentInput(SessionRef{MachineID: "mbp"}, "No session.", assistantwire.OwnerInputApp, "", now)
+	s.noteOwnerAgentInput(SessionRef{MachineID: "mbp", SessionID: "a-health"}, long, assistantwire.OwnerInputApp, "", now)
 	s.waitWorkEvents()
-
-	rows, events := st.Rows(), ownerInputEvents(s)
-	if len(rows) != 1 || rows[0].ItemID != "c-9" || rows[0].TabTitle != "fix-login" || rows[0].Directory != "/work/app" ||
-		rows[0].ConversationTitle != "Fix the login" || !rows[0].At.Equal(at) || rows[0].Source != db.UtteranceSourceOwnerApp {
-		t.Fatalf("the queue holds %+v, want the one app send", rows)
+	ev, rows := ownerInputEvents(s), st.Rows()
+	if len(ev) != 2 || ev[0].SessionID != "a-1" || !ev[0].At.Equal(now) || ownerwords.OwnerInputText(ev[0].Detail) != "Make the button obvious." ||
+		ownerwords.OwnerInputClientMsgID(ev[0].Detail) != "c-9" || len([]rune(ownerwords.OwnerInputText(ev[1].Detail))) > weeklyReviewWordsMax+1 {
+		t.Fatalf("the record holds %+v", ev)
 	}
-	if len(events) != 2 || !slices.ContainsFunc(events, func(e db.WorkEvent) bool { return ownerwords.OwnerInputClientMsgID(e.Detail) == "c-9" }) {
-		t.Fatalf("the work events: %+v", events)
+	if len(rows) != 1 || rows[0].ItemID != "c-9" || rows[0].TabTitle != "fix-login" || rows[0].Directory != "/w" || rows[0].ConversationTitle != "Fix the login" {
+		t.Fatalf("the queue holds %+v, want the one app send", rows)
 	}
 }
