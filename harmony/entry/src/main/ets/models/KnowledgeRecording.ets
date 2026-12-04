@@ -259,9 +259,19 @@ export class KnowledgeRecording {
   }
 
   /** Stops capture and transcription even when their views remain mounted in the background. */
-  static async backgroundAll(): Promise<void> {
+  static onRecordingLiveEvent: ((active: boolean, id: string, topic: string, phase: string, startedAtMs: number, participant: boolean) => void) | undefined = undefined;
+  static onUploadLifecycle: ((active: boolean, id: string) => void) | undefined = undefined;
+
+  static hasActiveCapture(): boolean {
+    for (const model of KnowledgeRecording.liveModels) {
+      if (model.captureState === 'recording') return true;
+    }
+    return false;
+  }
+
+  static async backgroundAll(keepRecordingAlive: boolean = false): Promise<void> {
     await Promise.all(Array.from(KnowledgeRecording.liveModels).map(async (model: KnowledgeRecording): Promise<void> => {
-      try { await model.stopForBackground(); } catch (_) { }
+      try { await model.stopForBackground(keepRecordingAlive); } catch (_) { }
     }));
   }
 
@@ -635,7 +645,12 @@ export class KnowledgeRecording {
       }
       await this.platform.start(context, recordingId, (reason: string) => { this.stopForCaptureFailure(reason).catch(() => undefined); },invitedRole==='participant' && invited,hub ? (samples:number):void=>this.hubAudio.captured(samples) : undefined,inputId);
       if (task !== this.activeTask || !this.isLocalCurrent(snapshot)) { await this.stopEntry(entry, true); return false; }
-      this.captureState = 'recording'; if (entry.roomRole) this.room.sync().catch(() => {}); return true;
+      this.captureState = 'recording';
+      try {
+        const startedMs = Date.parse(entry.startedAt);
+        KnowledgeRecording.onRecordingLiveEvent?.(true, entry.id, entry.title, 'recording', Number.isFinite(startedMs) ? startedMs : Date.now(), invitedRole === 'participant' && invited);
+      } catch (_) {}
+      if (entry.roomRole) this.room.sync().catch(() => {}); return true;
     } catch (failure) {
       const current = this.entry, failureFields = failure as Object as Record<string, Object>;
       let stopped = failureFields['recordingStop'] ? failureFields['recordingStop'] as Object as NativeRecordingStop : undefined;
@@ -674,9 +689,9 @@ export class KnowledgeRecording {
     return this.stopEntry(current, false);
   }
 
-  async stopForBackground(): Promise<void> {
+  async stopForBackground(keepRecordingAlive: boolean = false): Promise<void> {
     if (this.playingId) await this.stopPlayback();
-    if (this.captureState === 'recording' || this.captureState === 'requesting') {
+    if (!keepRecordingAlive && (this.captureState === 'recording' || this.captureState === 'requesting')) {
       this.activeTask++;
       if (this.captureState === 'recording') await this.stop();
       else {
@@ -705,6 +720,7 @@ export class KnowledgeRecording {
     const stopped = copyEntry(current);
     let result: NativeRecordingStop = stoppedResult || { path: '', bytes: stopped.audioBytes, duration: stopped.duration };
     if (!stoppedResult) { try { result = await this.platform.stop(); } catch (_) { } }
+    try { KnowledgeRecording.onRecordingLiveEvent?.(false, current.id, current.title, 'none', 0, false); } catch (_) {}
     stopped.audioBytes = Math.max(0, Math.min(result.bytes, 115200000));
     stopped.duration = Math.max(0, Math.min(result.duration, MAX_DURATION_SECONDS));
     stopped.endedAt = new Date().toISOString(); stopped.captureState = 'stopped'; stopped.interrupted = stale;
@@ -860,6 +876,7 @@ export class KnowledgeRecording {
     }
     const attempted = copyEntry(pending);
     const path = '/api/v1/recordings/' + current.id.toLowerCase();
+    try { KnowledgeRecording.onUploadLifecycle?.(true, current.id); } catch (_) {}
     try {
       // Recording PUT is documented as an idempotent full-state write, not a client_ops receipt route.
       // The manifest journals this exact body/id/revision before dispatch and records the server status after reply.
@@ -882,6 +899,8 @@ export class KnowledgeRecording {
       attempted.uploadError = status === 410 ? 'knowledge_recording_deleted' : unknown ? 'knowledge_recording_upload_unknown' : 'knowledge_recording_upload_failed';
       await this.persistLocal(attempted, local);
       return false;
+    } finally {
+      try { KnowledgeRecording.onUploadLifecycle?.(false, current.id); } catch (_) {}
     }
   }
 
