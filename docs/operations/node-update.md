@@ -354,10 +354,15 @@ Audience: maintainers of the node's handover (`server/internal/node/runner_hando
 - **Failure.** A `Resume` that fails leaves the generation pending and refuses `node.update.confirm`; the update
   watchdog restores the previous image, which takes the same generation back. A `TakeBack` that fails is final: the
   sessions it could not account for are released, the rest written as the same generation again and taken back once
-  more, and, should that fail too, every session of the generation is released and the generation closed. With the
-  switch off a starting node closes any pending generation and reclaims its sessions.
+  more (only when it named such sessions: a digest or generation mismatch would fail the same way), and, should that
+  fail too, every session of the generation is released and the generation closed. With the switch off a starting
+  node closes any pending generation and reclaims its sessions.
+- **Hot exit.** The exit's state machine waits in its spawn stage under a cancellable context; the process is replaced
+  there. A node started again in the same process (tests) cancels it first, and its hooks then change nothing.
 - **Report.** The takeover's `sessionhost.Report` (counts, digests, missing and unexpected sessions, outcome, failed
-  stage and cause) is kept by the node (`handoverReport`) for `node.info.handover`.
+  stage and cause) is kept by the node (`handoverReport`) for `node.info.handover`. A session the state machine
+  reattached but no runtime could rebuild makes it `rollback_failed` at verify (at rollback for a take back), never
+  committed with a missing session.
 
 ### Capability-gated Runner handover
 

@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/identity"
@@ -290,7 +291,21 @@ var runnerHandover = struct {
 	pending  *runnerPending // the generation the first Node takes over (nil: none)
 	adopting bool           // a generation was found and the first Node has not taken it over yet
 	report   *sessionhost.Report
+	exitStop func() // ends the hot exit's state machine still waiting in its spawn stage (nil: none)
 }{}
+
+// stopRunnerExit ends the hot exit's handover state machine this process left waiting in its spawn stage, and waits
+// until it returned. A real exit never gets here (the process is replaced); a process that goes on as another node,
+// as one test process does, must not have it roll back what the next node took over, or thaw its admission later.
+func stopRunnerExit() {
+	runnerHandover.Lock()
+	stop := runnerHandover.exitStop
+	runnerHandover.exitStop = nil
+	runnerHandover.Unlock()
+	if stop != nil {
+		stop()
+	}
+}
 
 // runnerPending is the generation a starting image found for the first Node: resume when this image is the target of
 // the update that wrote it (a failure then leaves it for the image the update watchdog restores), take back otherwise.
@@ -422,17 +437,26 @@ func (k *assistantKeeper) handOffRunners(procs []*assistantProc) []*assistantPro
 		log.Printf("node: runner handover: %v (conversations stopped)", err)
 		return procs
 	}
+	runCtx, cancel := context.WithCancel(context.Background())
 	ended := make(chan struct{})
 	go func() {
 		defer close(ended)
-		report, attached, err := c.Run(context.Background(), sessionhost.UpdateID(updateID))
+		report, attached, err := c.Run(runCtx, sessionhost.UpdateID(updateID))
 		for _, a := range attached {
 			_ = a.Stream.Close() // this process ends: the sessions it took back keep running for the next one
 		}
-		if err != nil {
+		if err != nil && !hooks.replaced.Load() {
 			log.Printf("node: runner handover generation %d: %s at %s: %v", report.Generation, report.Outcome, report.FailedStage, err)
 		}
 	}()
+	stopRunnerExit() // a previous exit of this process, if any, is over
+	runnerHandover.Lock()
+	runnerHandover.exitStop = func() {
+		hooks.replaced.Store(true)
+		cancel()
+		<-ended
+	}
+	runnerHandover.Unlock()
 	select {
 	case <-hooks.spawned:
 	case <-ended:
@@ -501,12 +525,15 @@ func recordExitOutcomes(dataDir, updateID string, outcomes map[string]string) {
 
 // runnerHooks are a node process's handover.Spawner and handover.Locker. At a hot exit (handOffRunners) the freeze
 // stops the periodic records, Spawn reports that the state machine reached the exit and waits for the process to be
-// replaced, and Rollback only logs: the process that went on takes its sessions back itself. A starting node
-// (installRunnerAdoptions) spawns nothing and freezes nothing, since nothing else runs yet; its Rollback leaves the
-// generation for the image the update watchdog restores, while this one refuses node.update.confirm.
+// replaced, and Rollback only logs: the process that went on takes its sessions back itself. Once another node took
+// over in this same process (stopRunnerExit), the exit's state machine is cancelled and its hooks touch nothing: no
+// log, no thaw of an admission that is no longer theirs. A starting node (installRunnerAdoptions) spawns nothing and
+// freezes nothing, since nothing else runs yet; its Rollback leaves the generation for the image the update watchdog
+// restores, while this one refuses node.update.confirm.
 type runnerHooks struct {
-	once    sync.Once
-	spawned chan struct{} // nil: a starting node
+	once     sync.Once
+	spawned  chan struct{} // nil: a starting node
+	replaced atomic.Bool   // the exit's state machine was cancelled because another node took over
 }
 
 func (h *runnerHooks) Spawn(ctx context.Context, _ sessionhost.Snapshot) error {
@@ -519,6 +546,9 @@ func (h *runnerHooks) Spawn(ctx context.Context, _ sessionhost.Snapshot) error {
 }
 
 func (h *runnerHooks) Rollback(_ context.Context, snap sessionhost.Snapshot, report sessionhost.Report) error {
+	if h.replaced.Load() {
+		return nil
+	}
 	log.Printf("node: runner handover generation %d rolled back at %s: %s", snap.Generation, report.FailedStage, report.Cause)
 	return nil
 }
@@ -533,7 +563,7 @@ func (h *runnerHooks) Freeze(context.Context) error {
 }
 
 func (h *runnerHooks) Thaw() {
-	if h.spawned != nil {
+	if h.spawned != nil && !h.replaced.Load() {
 		runnerHandover.Lock()
 		runnerHandover.frozen = false
 		runnerHandover.Unlock()
@@ -651,6 +681,9 @@ type runnerExitHost struct {
 }
 
 func (h *runnerExitHost) List(ctx context.Context) ([]sessionhost.Hosted, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err // the exit's state machine was cancelled: no rollback attaches anything
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.listed {
@@ -731,6 +764,20 @@ func (h *runnerExitHost) List(ctx context.Context) ([]sessionhost.Hosted, error)
 		log.Printf("node: runner conv=%s: handed over at seq %d", short(p.id), x.cursor)
 	}
 	return out, nil
+}
+
+func (h *runnerExitHost) Probe(ctx context.Context, ref sessionhost.Ref) (sessionhost.Health, error) {
+	if err := ctx.Err(); err != nil {
+		return sessionhost.Health{}, err
+	}
+	return h.runnerSessionHost.Probe(ctx, ref)
+}
+
+func (h *runnerExitHost) Attach(ctx context.Context, ref sessionhost.Ref, cursor sessionhost.Cursor) (sessionhost.Stream, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return h.runnerSessionHost.Attach(ctx, ref, cursor)
 }
 
 func (h *runnerExitHost) Detach(ref sessionhost.Ref) (sessionhost.Cursor, error) {
@@ -917,6 +964,7 @@ func AdoptOrReclaimRunners(ctx context.Context, version string, logf func(string
 func adoptOrReclaimRunnersIn(ctx context.Context, dataDir, version string, logf func(string, ...any)) {
 	ctx, cancel := context.WithTimeout(ctx, reclaimRunnersWait)
 	defer cancel()
+	stopRunnerExit()
 	runnerHandover.Lock()
 	runnerHandover.dataDir = dataDir
 	runnerHandover.armed, runnerHandover.armedID, runnerHandover.frozen = false, "", false
@@ -1075,6 +1123,7 @@ func (n *Node) installRunnerAdoptions() {
 		n.logf("runner handover: generation %d not taken over (%s at %s): %v", snap.Generation, report.Outcome, report.FailedStage, err)
 	} else {
 		held := map[sessionhost.ConvID]bool{}
+		var lost []string
 		for _, a := range attached {
 			held[a.Entry.Conv] = true
 			if n.restoreRunner(ctx, host, a.Entry, a.Stream) {
@@ -1082,7 +1131,23 @@ func (n *Node) installRunnerAdoptions() {
 			} else {
 				report.Reattached--
 				report.Missing = append(report.Missing, a.Entry.Conv)
+				lost = append(lost, short(string(a.Entry.Conv)))
 			}
+		}
+		if len(lost) > 0 {
+			// The state machine reattached them, but this node could not rebuild them: the handover did not keep every
+			// session, so the report must not say it did (Committed with Missing). Their conversations stay unadopted,
+			// and node.update.confirm stays refused.
+			report.Outcome = sessionhost.OutcomeRollbackFailed
+			report.FailedStage = sessionhost.StageVerify
+			if !pending.resume {
+				report.FailedStage = sessionhost.StageRollback // where a take back fails (handover.Coordinator.TakeBack)
+			}
+			cause := fmt.Sprintf("restore failed for %s", strings.Join(lost, ", "))
+			if report.Cause != "" {
+				cause = report.Cause + "; " + cause
+			}
+			report.Cause = cause
 		}
 		for _, e := range append(slices.Clone(snap.Entries), snap.Companions...) {
 			if held[e.Conv] || slices.Contains(report.Missing, e.Conv) {
@@ -1112,8 +1177,8 @@ func (n *Node) installRunnerAdoptions() {
 }
 
 // salvageRunnerHandover finishes a take back that failed: it is final, so the sessions it could not account for are
-// released, the others are written as the same generation again and taken back once more; when that fails too, every
-// session of the generation is released and the generation closed.
+// released, the others are written as the same generation again and taken back once more. When it named none, or the
+// second take back fails too, every session of the generation is released and the generation closed.
 func (n *Node) salvageRunnerHandover(ctx context.Context, c *handover.Coordinator, store handover.Store, host runnerSessionHost, snap sessionhost.Snapshot, report sessionhost.Report, cause error) (sessionhost.Report, []sessionhost.Attached, sessionhost.Snapshot, error) {
 	n.logf("runner handover: take back of generation %d failed: %v; keeping what can be kept", snap.Generation, cause)
 	lost := map[sessionhost.ConvID]bool{}
@@ -1124,20 +1189,26 @@ func (n *Node) salvageRunnerHandover(ctx context.Context, c *handover.Coordinato
 			n.logf("runner conv=%s: release: %v", short(string(conv)), err)
 		}
 	}
-	again := snap
-	again.Entries = slices.DeleteFunc(slices.Clone(snap.Entries), func(e sessionhost.Hosted) bool { return lost[e.Conv] })
-	again.Companions = slices.DeleteFunc(slices.Clone(snap.Companions), func(e sessionhost.Hosted) bool { return lost[e.Conv] })
-	written, err := store.Write(again)
-	if err == nil {
-		var retried sessionhost.Report
-		var attached []sessionhost.Attached
-		retried, attached, err = c.TakeBack(ctx, written.Generation)
+	// Only a take back that named what it could not account for is worth another try without those sessions; one that
+	// failed otherwise (a digest or generation mismatch, a host that could not be listed) would fail the same way again.
+	err := errors.New("nothing to leave out, so not tried again")
+	if len(lost) > 0 {
+		again := snap
+		again.Entries = slices.DeleteFunc(slices.Clone(snap.Entries), func(e sessionhost.Hosted) bool { return lost[e.Conv] })
+		again.Companions = slices.DeleteFunc(slices.Clone(snap.Companions), func(e sessionhost.Hosted) bool { return lost[e.Conv] })
+		var written sessionhost.Snapshot
+		written, err = store.Write(again)
 		if err == nil {
-			retried.Missing = append(retried.Missing, report.Missing...)
-			retried.Unexpected = append(retried.Unexpected, report.Unexpected...)
-			retried.Before = report.Before
-			retried.Cause = cause.Error()
-			return retried, attached, written, nil
+			var retried sessionhost.Report
+			var attached []sessionhost.Attached
+			retried, attached, err = c.TakeBack(ctx, written.Generation)
+			if err == nil {
+				retried.Missing = append(retried.Missing, report.Missing...)
+				retried.Unexpected = append(retried.Unexpected, report.Unexpected...)
+				retried.Before = report.Before
+				retried.Cause = cause.Error()
+				return retried, attached, written, nil
+			}
 		}
 	}
 	for _, e := range append(slices.Clone(snap.Entries), snap.Companions...) {

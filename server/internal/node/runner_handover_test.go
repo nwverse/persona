@@ -33,6 +33,7 @@ import (
 func resetRunnerHandover(t *testing.T) {
 	t.Helper()
 	reset := func() {
+		stopRunnerExit() // a hot exit's state machine of this test process ends with the test
 		runnerHandover.Lock()
 		runnerHandover.dataDir, runnerHandover.armed, runnerHandover.armedID, runnerHandover.frozen = "", false, "", false
 		runnerHandover.tx, runnerHandover.pending, runnerHandover.adopting, runnerHandover.report = nil, nil, false, nil
@@ -242,9 +243,12 @@ func TestRunnerHandoverAcrossNodeProcesses(t *testing.T) {
 	if binfo.Instance == nil || len(binfo.Runners) != 1 {
 		t.Fatalf("B inventory %+v", binfo.Runners)
 	}
-	// A new turn goes through B to the same CLI.
+	// A new turn goes through B to the same CLI, numbered after the inputs A wrote.
 	if _, err := q.stdin.Write([]byte("{\"type\":\"user\"}\n")); err != nil {
 		t.Fatal(err)
+	}
+	if got := runnerInputs.Written(sessionhost.ConvID(id)); got <= snap.Entries[0].InSeq {
+		t.Fatalf("B's input numbered %d, not after the %d A handed over", got, snap.Entries[0].InSeq)
 	}
 	waitWithin(t, 10*time.Second, "turn through B", func() bool {
 		return strings.Count(fileText(t, filepath.Join(cliDir, "stdin.jsonl")), `"type":"user"`) >= 3
