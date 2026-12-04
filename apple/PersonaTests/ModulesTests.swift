@@ -161,12 +161,11 @@ struct ModulesTests {
 
     /// The hub's `module.voice` takes the car's voice with it; an older hub (no `modules` marker) leaves it on.
     @Test func carVoiceFollowsTheHubFlag() {
-        let voice = { (m: any PersonaModule<PersonaHostApp>) in m.descriptor.id == "voice" }
-        let old = ModuleRegistry<PersonaHostApp>(modules: Modules.builtIn, isEnabled: voice, hub: HubModules(hello: ["file_upload"]))
+        let old = ModuleRegistry<PersonaHostApp>(modules: Modules.builtIn, isEnabled: { $0.descriptor.id == "voice" }, hub: HubModules(hello: ["file_upload"]))
         #expect(old.capability((any CarVoice).self) != nil)
-        let on = ModuleRegistry<PersonaHostApp>(modules: Modules.builtIn, isEnabled: voice, hub: HubModules(hello: ["modules", "module.voice"]))
+        let on = ModuleRegistry<PersonaHostApp>(modules: Modules.builtIn, isEnabled: { $0.descriptor.id == "voice" }, hub: HubModules(hello: ["modules", "module.voice"]))
         #expect(on.capability((any CarVoice).self) != nil)
-        let off = ModuleRegistry<PersonaHostApp>(modules: Modules.builtIn, isEnabled: voice, hub: HubModules(hello: ["modules"]))
+        let off = ModuleRegistry<PersonaHostApp>(modules: Modules.builtIn, isEnabled: { $0.descriptor.id == "voice" }, hub: HubModules(hello: ["modules"]))
         #expect(off.capability((any CarVoice).self) == nil)
         #expect(off.offByHub == ["voice"])
     }
