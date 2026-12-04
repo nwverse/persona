@@ -1,11 +1,12 @@
 import { conversationDeleted, conversationDeletionRevision, conversationDeletionScope } from "../lib/conversation-deleted";
+import { isAside } from "../lib/conversation-origins";
 import { shownManager, useShownManager } from "../lib/manager-choice";
 // ⌘K: Beautiful UI's Search, over every agent and Persona conversation — and the terminal panes of the computers
 // (lib/terminals.ts, the /terminal page's data). `>` first (or ⌘⇧P) is command mode: the registered commands with their
 // shortcuts, and whatever other modules add through registerContextCommands (lib/palette.ts). docs/web/web.md"Keyboard shortcuts".
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { credentialOwner, subscribeCredentialOwner, enc, api } from "../lib/api";
-import { machineWithHub } from "../lib/mesh";
+import { executionMachineId, isSwitchedMachine, machineWithHub } from "../lib/mesh";
 import { createPortal } from "react-dom";
 import { ago, sessionDisplayTab, sessionTitle, sessionTitleDetail, shortPath, activityOf, tabLabel } from "../lib/format";
 import { useHerdrTabName } from "../lib/agents-display";
@@ -760,6 +761,7 @@ function PaletteView({
     const remoteKeys = merged?.remoteKeys ?? new Set<string>();
     out = merged?.hits ?? out;
     for (const s of operators ? [] : assistant?.conversations ?? []) {
+      if (isAside(s)) continue; // in its parent's Side sessions panel only
       const sc = Math.max(score(s, query, "persona", true), s.session_id === assistant?.main ? matchPaletteWords(t("sidebar.main_chat"), query, "") : 0);
       if (sc) out.push({ key: `j:${s.session_id}`, s, to: conversationRouteFor(s), assistant: true, score: sc });
     }
@@ -1072,7 +1074,9 @@ function PaletteView({
             // where it runs
             const cli = h.assistant ? "" : sessionTitleDetail(h.s, preferTab);
             const tab = sessionDisplayTab(h.s, preferTab) ? "" : tabLabel(h.s);
-            const meta = h.assistant ? plainMarkdown(h.s.last_text) || "Persona" : [cli, [machineWithHub(h.s.machine_id, machines as Machine[]), h.s.space_name, tab].filter(Boolean).join(" › "), shortPath(h.s.cwd)].filter(Boolean).join(" · ");
+            const meta = h.assistant
+              ? [isSwitchedMachine(h.s) ? machineWithHub(executionMachineId(h.s), machines as Machine[]) : "", plainMarkdown(h.s.last_text) || "Persona"].filter(Boolean).join(" · ")
+              : [cli, [machineWithHub(h.s.machine_id, machines as Machine[]), h.s.space_name, tab].filter(Boolean).join(" › "), shortPath(h.s.cwd)].filter(Boolean).join(" · ");
             return {
               key: h.key,
               heading: sessionsHeading,

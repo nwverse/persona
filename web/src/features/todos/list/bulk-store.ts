@@ -2,6 +2,7 @@
 // failed their last call and why, and how far a batch is. Kept outside React state so a row re-renders only when its
 // own mark changes (each row reads one short string), not every row on every click.
 import { createContext, useContext, useSyncExternalStore } from "react";
+import type { MenuAt } from "../../../ui/menu-model";
 
 /** What a batch did, so Retry can do it again for the ones that failed. `day`: a local midnight, or null to clear. */
 export type BulkAction = { kind: "complete" } | { kind: "due"; day: number | null } | { kind: "delete" };
@@ -28,6 +29,8 @@ export class TodoBulkStore {
   private readonly listeners = new Set<() => void>();
   /** The ids of the rows on screen, top to bottom (the list's DOM order): Shift ranges and Select all read it. */
   orderedIds: () => string[] = () => [];
+  /** Opens, at a right click on a row while selecting, what the bar does for all that is picked (TodoBulkBar sets it). */
+  openMenu: ((at: MenuAt) => void) | null = null;
 
   get = (): BulkState => this.state;
 

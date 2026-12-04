@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
@@ -13,6 +14,10 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+const codexAssistantClient = "persona"
+
+var errCodexAssistantThreadUnresolved = errors.New("cannot resolve the Codex assistant's raw thread ID")
+
 // start does the handshake and opens the thread: thread/start for a new conversation (Codex picks the id),
 // thread/resume for an existing one.
 func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, startupMode ...string) error {
@@ -20,7 +25,7 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	var init struct {
 		CodexHome string `json:"codexHome"`
 	}
-	clientName := "persona"
+	clientName := codexAssistantClient
 	if c.p.agent == traexAgent {
 		clientName = "traex-persona"
 	}
@@ -29,6 +34,14 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 		"capabilities": map[string]any{"experimentalApi": true, "requestAttestation": false},
 	}, &init); err != nil {
 		return err
+	}
+	home := canonicalCodexHome(init.CodexHome, n.home)
+	if c.resumeSource.home != "" && home != c.resumeSource.home {
+		return errors.New("Codex did not attest the expected home")
+	}
+	if c.p.agent == "codex" && !resume && n.codices != nil &&
+		(home == "" || n.sessionScope != nil && !sameScopePath(home, n.sessionScope.codex)) {
+		return errors.New("Codex did not attest an eligible home")
 	}
 	if err := c.send(map[string]any{"jsonrpc": "2.0", "method": "initialized"}); err != nil {
 		return err
@@ -53,7 +66,11 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 			params["approvalsReviewer"] = "user"
 		}
 	}
-	if mode != "" {
+	if c.p.origin == originAside || n.assistantOrigin(id) == originAside {
+		// A side chat (assistant_aside.go) runs commands, read-only: git log works, a write or the network fails, and no
+		// command asks the owner (an approval would be a card from a read-only chat).
+		params["approvalPolicy"], params["sandbox"] = codexAsideApproval, "read-only"
+	} else if mode != "" {
 		approval, sandbox := codexPolicy(mode)
 		params["approvalPolicy"], params["sandbox"] = approval, sandbox
 	}
@@ -87,23 +104,54 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 		} `json:"thread"`
 	}
 	method := "thread/start"
+	rawID := id
 	if resume {
 		method = "thread/resume"
-		params["threadId"] = id
+		if c.resumeSource.thread != "" {
+			if err := n.checkAssistantDir(c.p.cwd, n.assistantManagerID.Load()); err != nil {
+				return err
+			}
+			rawID = c.resumeSource.thread
+		} else if c.p.agent == "codex" && strings.HasPrefix(id, "c0de-") {
+			return errCodexAssistantThreadUnresolved
+		}
+		params["threadId"] = rawID
 		params["excludeTurns"] = true
 	}
 	if err := c.call(ctx, method, params, &res); err != nil {
-		return err
+		if resume && isCodexArchivedError(err) {
+			n.logger.Printf("assistant codex %s: thread is archived, unarchiving once and retrying resume", short(id))
+			if unarchiveErr := c.call(ctx, "thread/unarchive", map[string]any{"threadId": id}, nil); unarchiveErr != nil {
+				return fmt.Errorf("codex thread %s is archived and could not be unarchived: %w", short(id), unarchiveErr)
+			}
+			if retryErr := c.call(ctx, method, params, &res); retryErr != nil {
+				return retryErr
+			}
+		} else {
+			return err
+		}
 	}
 	if res.Thread.ID == "" {
 		return errors.New("no thread id")
 	}
-	if resume && res.Thread.ID != id {
+	sessionID := res.Thread.ID
+	if c.p.agent == "codex" && !resume && n.codices != nil {
+		sessionID = n.registerCodexAssistant(home, res.Thread.ID, res.Thread.Path)
+		if sessionID == "" {
+			return errCodexAssistantThreadUnresolved
+		}
+	} else if rawID != id {
+		sessionID = id
+	}
+	if resume && res.Thread.ID != rawID {
 		if c.p.agent == traexAgent {
 			return errors.New("TRAE CLI returned a different thread on resume")
 		}
 		if st, ok := n.state.get(id); ok && st.SegmentOperation != "" && st.AwaitingFirstMessage {
 			return missingSegmentGeneration(ctx)
+		}
+		if c.resumeSource.home != "" {
+			return errors.New("Codex returned a different thread on resume")
 		}
 	}
 	if c.p.agent == traexAgent {
@@ -121,23 +169,40 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 	c.mu.Unlock()
 	n.mu.Lock()
 	c.p.mu.Lock()
-	c.p.id = res.Thread.ID
+	c.p.id = sessionID
 	c.p.mu.Unlock()
 	if res.Thread.Path != "" {
-		n.paths[res.Thread.ID] = res.Thread.Path // Codex said so (CODEX_HOME may not be ~/.codex)
+		n.paths[sessionID] = res.Thread.Path // Codex said so (CODEX_HOME may not be ~/.codex)
 		if n.pathsAt == nil {
 			n.pathsAt = map[string]time.Time{}
 		}
-		n.pathsAt[res.Thread.ID] = time.Now()
+		n.pathsAt[sessionID] = time.Now()
 	}
 	n.mu.Unlock()
 	if c.p.agent == "codex" {
 		c.loadSpeedModels(ctx)
 	}
 	if c.nameGates != nil { // larkCheck records what it confirmed under this id (p.id): the addresses stand for it from now on
-		c.nameGates(res.Thread.ID)
+		c.nameGates(sessionID)
 	}
 	return nil
+}
+
+// isCodexArchivedError reports whether err is a Codex app-server JSON-RPC error indicating that the target thread
+// is archived and must be unarchived before thread/resume can succeed.
+func isCodexArchivedError(err error) bool {
+	var ce *codexError
+	if !errors.As(err, &ce) {
+		return false
+	}
+	msg := strings.ToLower(ce.Message)
+	if !strings.Contains(msg, "archived") || strings.Contains(msg, "not archived") {
+		return false
+	}
+	return ce.Code == -32600 ||
+		strings.Contains(msg, "is archived") ||
+		strings.Contains(msg, "thread archived") ||
+		strings.Contains(msg, "session archived")
 }
 
 // codexPermissionMode returns only a mode selected for this conversation, including a manager default.
@@ -170,6 +235,16 @@ func codexPolicy(mode string) (approval, sandbox string) {
 		return "never", "danger-full-access"
 	}
 	return "untrusted", "workspace-write"
+}
+
+// codexAsideApproval is a side chat's approval policy: never ask, so a command the read-only sandbox refuses fails
+// back to the model instead of raising a card.
+const codexAsideApproval = "never"
+
+// codexAsideSandboxPolicy is a side chat's turn sandbox: the files read-only (the memory directory included), no
+// network. Commands still run, so the owner's read-only shell use (git log, a script that prints) works.
+func codexAsideSandboxPolicy() map[string]any {
+	return map[string]any{"type": "readOnly", "networkAccess": false}
 }
 
 // codexSandboxPolicy is the turn's sandbox. The network is open in workspace-write where every command is asked
@@ -240,7 +315,9 @@ func (c *codexConn) deliver(ctx context.Context, live, text string, images []pro
 		}
 		params["capabilities"] = map[string]any{"mcpServers": c.traexMCPNames(), "skills": nil}
 	}
-	if mode != "" {
+	if c.p.origin == originAside || n.assistantOrigin(c.p.id) == originAside {
+		params["approvalPolicy"], params["sandboxPolicy"] = codexAsideApproval, codexAsideSandboxPolicy()
+	} else if mode != "" {
 		approval, _ := codexPolicy(mode)
 		params["approvalPolicy"], params["sandboxPolicy"] = approval, codexSandboxPolicy(mode, c.memDir)
 	}

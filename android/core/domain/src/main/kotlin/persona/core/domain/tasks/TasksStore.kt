@@ -39,7 +39,11 @@ import persona.core.contracts.Todo
 import persona.core.contracts.TodoDecisionBatchItem
 import persona.core.contracts.TodoDecisionBatchResponse
 import persona.core.contracts.TodoDecisionBatchResult
+import persona.core.contracts.TODO_IMAGES_FEATURE
+import persona.core.contracts.TodoCausalTraceResponse
+import persona.core.contracts.generated.TodoBoardRead
 import persona.core.contracts.TodoDue
+import persona.core.contracts.TodoImageUpload
 import persona.core.contracts.TodoAsk
 import persona.core.contracts.TodoSpace
 import persona.core.contracts.generated.TodoDecisionGroupsResponse
@@ -115,7 +119,7 @@ class TasksStore(
     private val quickResults: PhoneQuickResults? = null,
     /** Short settle window for coalescing `TodosEvent` bursts; direct `reloadTodos()` still runs immediately. */
     private val todoEventDebounceMillis: Long = defaultTodoEventDebounceMillis,
-) : TodoDecisionsSource {
+) : TodoDecisionsSource, TodoImagesSource, TodoCausalTraceSource {
     /** Created calendar event id → its Undo state, for as long as this store lives (iOS `TasksStore.undone`). */
     private val _quickResultUndos = MutableStateFlow<Map<Long, QuickResultUndo>>(emptyMap())
     val quickResultUndos: StateFlow<Map<Long, QuickResultUndo>> = _quickResultUndos.asStateFlow()
@@ -292,7 +296,7 @@ class TasksStore(
                 if (ticket != heldPushesRevision.get()) return@launch
                 _heldPushesFailed.value = true
                 val status = error::class.java.methods.firstOrNull { it.name == "getStatus" }?.invoke(error) as? Int
-                if (status == 404 || error.message?.contains("404") == true) {
+                if (status == 404 || status == 405 || error.message?.contains("404") == true) {
                     _lnModeEnabled.value = false
                     _heldPushes.value = HeldPushGroups()
                 }
@@ -439,6 +443,46 @@ class TasksStore(
         val created = api.createTodo(title, notes, due)
         reloadTodos()
         return created
+    }
+
+    override val todoImageFeatures: StateFlow<Set<String>>? get() = features
+
+    override val todoImagesSupported: Boolean
+        get() = TODO_IMAGES_FEATURE in features?.value.orEmpty()
+
+    override suspend fun createTodoWithImages(
+        title: String,
+        notes: String,
+        due: TodoDue?,
+        images: List<TodoImageUpload>,
+        operationId: String?,
+    ): Todo {
+        val created = api.createTodoWithImages(title, notes, due, images, operationId)
+        reloadTodos()
+        return created
+    }
+
+    override suspend fun todoImageBytes(todoId: String, imageId: String, manager: String?): ByteArray =
+        api.todoImageBytes(todoId, imageId, manager)
+
+    override suspend fun causalTrace(todoId: String, manager: String?): TodoCausalTraceResponse? = try {
+        api.todoCausalTrace(todoId, manager)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        if (isLegacySpacesRoute(e)) null else throw e
+    }
+
+    /**
+     * Reads the server-owned v2 to-do board projection (`GET /api/v1/todos?closed_limit=50`).
+     * Returns null on older hubs, disabled `todos_v2`, or transient read errors so Board view degrades gracefully.
+     */
+    suspend fun readTodoBoard(manager: String? = null): TodoBoardRead? = try {
+        api.todoBoard(manager)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
     }
 
     suspend fun setTodoDone(todo: Todo, done: Boolean): Todo {

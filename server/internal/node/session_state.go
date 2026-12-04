@@ -431,13 +431,24 @@ func (s *stateFile) adoptSwitch(id string, v sessionState) {
 // update changes session id's record with change under the lock and writes it through when change says it changed;
 // false when the session has no record: nothing is written for it.
 func (s *stateFile) update(id string, change func(v *sessionState) bool) bool {
+	return s.change(id, nil, change)
+}
+
+func (s *stateFile) updateOrCreate(id string, initial sessionState, change func(v *sessionState) bool) {
+	s.change(id, &initial, change)
+}
+
+func (s *stateFile) change(id string, initial *sessionState, change func(v *sessionState) bool) bool {
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
 	s.mu.Lock()
 	v, ok := s.Sessions[id]
 	if !ok {
-		s.mu.Unlock()
-		return false
+		if initial == nil {
+			s.mu.Unlock()
+			return false
+		}
+		v = *initial
 	}
 	if !change(&v) {
 		s.mu.Unlock()

@@ -38,6 +38,9 @@ The desktop app opens it in its own window beside the Assistant window, so follo
 
 - **Out of scope, it does not exist**: page paths fall through to the normal web app (like any nonexistent path), and API paths fall through to the app's API (401 without a token, 404 with one),
   so the responses are identical to a hub that never had an admin console; a scanner cannot tell that one exists.
+  A client that links into the admin console first asks the open `GET /api/v1/admin/state` from the same origin (the web's
+  `useAdminReachable`, #21792): only when it answers with the admin state does it show the link; otherwise it says to open the
+  admin console on the hub machine or from a network the scope allows, instead of leading to the web client's "page not found".
 - **Same subnet**: private addresses (RFC 1918, ULA, link-local) within the address prefixes of each of the hub's network interfaces; IPv6 global addresses only count with a prefix of /64 or longer and not on a VPN interface
   (same as [network.md](network.md) ("Source classification"): a phone at home on global IPv6 counts as home too). The interface list refreshes every 30 seconds.
   Another private subnet (another floor or VLAN of the company network) does not count; to let it in, add it to `security.trusted_cidrs` or use `cidrs`.
@@ -181,7 +184,7 @@ not signed in or session expired is 401 `login_required`, a wrong CSRF token is 
 | `POST extensions/upload?name=<file name>&upgrade=<id>` | The request body is the `.tar.gz` / `.tgz` / `.zip` itself (`Content-Type: application/octet-stream`, the only non-JSON write, still needs the CSRF header), at most 200 MB, returns the preview; 413 `too_large`, others as above |
 | `POST extensions/install` `{"preview_id", "permissions_digest"}` | Install the previewed package, returns the detail; without a digest 400 `confirm_required`; digest mismatch or expired preview 400 `install_failed` |
 | `POST extensions/{id}/upgrade` `{"preview_id", "permissions_digest"?}` | Upgrade; when permissions grow the new digest is required; 400 `upgrade_failed` |
-| `POST extensions/{id}/rollback` | Go back to the previous version; 400 `rollback_failed` |
+| `POST extensions/{id}/rollback` | Go back to the previous package version, or to the compiled-in built-in predecessor on the anchored/anchor-less hand-off paths; 400 `rollback_failed` when no rollback is accepted. Each detail carries `rollback: {available, version?, target?}` with the same decision, and the page shows Roll back from it (#21926) |
 | `PUT extensions/{id}/enabled` `{"enabled"}` | Toggle; ones configured in the manager's manager.json 409 `read_only` |
 | `DELETE extensions/{id}` `{"keep_data"}` | Uninstall; built-in ones and ones configured in the manager's manager.json 409 `uninstall_failed` |
 | `GET extensions/-/markets`, `POST extensions/-/markets` `{"spec", "token"?, "keys"?}`, `DELETE extensions/-/markets/{id}`, `POST extensions/-/markets/{id}/refresh`, `PUT extensions/-/markets/{id}/token` `{"token"}`, `GET|POST extensions/-/markets/{id}/keys`, `DELETE extensions/-/markets/{id}/keys/{key id}` | Extension markets, the same set as the app's `/api/v1/extensions/-/markets…` ([extensions.md](../extensions/extensions.md) ("Extension market")); the index is read once before registering, and if it cannot be read 400 `market_failed` (`error` is a human-readable reason); the token is write-only, never echoed |

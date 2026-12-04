@@ -70,6 +70,7 @@ var builtinTools = map[string]toolrisk.Class{
 	"conversation_archive":     localWrite,
 	"conversation_new":         localWrite,
 	"conversation_read":        readOnly,
+	"expand_event":             readOnly,
 	"conversation_rename":      localWrite,
 	"conversation_send":        localWrite,
 	"conversation_tags_set":    localWrite,

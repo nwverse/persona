@@ -9,7 +9,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -32,11 +31,24 @@ func (port briefTodoPort) WorkspaceBoard(ctx context.Context, query modapi.Works
 	directions := s.todoDirectionLabels(ctx, cfg)
 	// Resolve inherited directions with the full hierarchy before applying filters.
 	s.populateTodoEffectiveDirections(rows, directions)
+	selectedRepos := make(map[modapi.WorkspaceRepositoryID]struct{}, len(query.Repositories)+1)
+	if query.Repository != "" {
+		selectedRepos[query.Repository] = struct{}{}
+	}
+	for _, id := range query.Repositories {
+		if id != "" {
+			selectedRepos[id] = struct{}{}
+		}
+	}
 	matched := rows[:0]
 	filtered := todoProjection{repos: p.repos}
 	for i, row := range rows {
-		applyWorkspaceTerminalSection(&row, p.tasks[i].summary.Phase)
-		if !workspaceBoardMatches(row, p.repos[row.ID], p.facts[i].Sessions, now, query) {
+		task := p.tasks[i]
+		if !task.listed {
+			continue
+		}
+		applyWorkspaceTerminalSection(&row, task.summary.Phase)
+		if !workspaceBoardMatches(row, p.repos[row.ID], selectedRepos, p.facts[i].Sessions, now, query) {
 			continue
 		}
 		row.ChildSummary = nil
@@ -65,15 +77,13 @@ func applyWorkspaceTerminalSection(row *listedTodo, phase assistantwire.CoreTask
 	}
 }
 
-func workspaceBoardMatches(row listedTodo, repos []repository.TaskRepository, sessions []proto.Session, now time.Time, query modapi.WorkspaceBoardQuery) bool {
-	if !workspaceHasTaskWork(row.Todo, len(repos) > 0) {
-		return false
-	}
+func workspaceBoardMatches(row listedTodo, repos []repository.TaskRepository, selectedRepos map[modapi.WorkspaceRepositoryID]struct{}, sessions []proto.Session, now time.Time, query modapi.WorkspaceBoardQuery) bool {
 	if query.Direction != "" && row.EffectiveDirectionID != string(query.Direction) {
 		return false
 	}
-	if query.Repository != "" && !slices.ContainsFunc(repos, func(repo repository.TaskRepository) bool {
-		return repo.RepoID == string(query.Repository)
+	if len(selectedRepos) > 0 && !slices.ContainsFunc(repos, func(repo repository.TaskRepository) bool {
+		_, selected := selectedRepos[modapi.WorkspaceRepositoryID(repo.RepoID)]
+		return selected
 	}) {
 		return false
 	}
@@ -82,11 +92,6 @@ func workspaceBoardMatches(row listedTodo, repos []repository.TaskRepository, se
 	}
 	section, _ := classifyBoardSection(row)
 	return isBoardOpenSection(section) && workspaceBoardProgressAt(row.Todo, sessions).Before(now.Add(-query.StaleAfter))
-}
-
-func workspaceHasTaskWork(t Todo, hasRepoLinks bool) bool {
-	// Historical tasks can have a personal checklist label and still carry execution work.
-	return t.ItemType == db.ItemTypeTask || t.ExternalRun != nil || todoHasTaskWork(t, hasRepoLinks)
 }
 
 // The progress board measures time since a report or visible Agent activity. Renaming a task does not refresh it.

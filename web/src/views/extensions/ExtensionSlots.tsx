@@ -14,7 +14,7 @@ import { useStore } from "../../lib/store";
 import { t } from "../../i18n";
 import { Button, cx, EASE, IconButton, Loading, Spinner } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
-import { Empty } from "../session/files/empty";
+import { Empty } from "../../ui/Empty";
 import { lazyPage } from "../../lib/lazy-page";
 import { ROW_ICON } from "./icon-map";
 import { NavPageIcon } from "./NavPageIcon";
@@ -43,7 +43,7 @@ const NAV_ICON: Record<UIIcon, IconName> = { ...ROW_ICON, map: "map" };
 export const navIcon = (icon?: string): IconName => NAV_ICON[uiIcon(icon)];
 
 /** A badge's tone as the sidebar's badge colors. */
-export const BADGE_TONE: Record<UITone, "red" | "orange" | "green" | "accent"> = { danger: "red", caution: "orange", positive: "green", neutral: "accent" };
+export const BADGE_TONE: Record<UITone, "red" | "orange" | "green" | "neutral"> = { danger: "red", caution: "orange", positive: "green", neutral: "neutral" };
 
 /** Where an extension's page opens: its own route (a nav_page, or a plugin_page a card opens). */
 export const pageRoute = (extension: string, ui: string): Route => ({ name: "extension", extension, ui });

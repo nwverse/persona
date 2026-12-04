@@ -108,7 +108,7 @@ func (s *Service) serveDirectionRead(w http.ResponseWriter, r *http.Request) {
 		directionFilingRefusal(w, r, http.StatusServiceUnavailable, "direction_unavailable", errDirectionUnavailable)
 		return
 	}
-	projects, projectsOK := s.projectNames(ctx)
+	projects, projectsOK := s.projectNames(ctx, record.Project)
 	name := directionName(nil, titles[id].title, "")
 	if known {
 		name = nameOf(&record, titles[id].title, projects, projectsOK)
@@ -178,6 +178,12 @@ func (tb *treeBuild) directionSessionGroups(ctx context.Context, cfg Settings) (
 		return nil, time.Time{}, err
 	}
 	groups := look.sessionRows(ctx, placed)
+	tb.result.computers = look.computer
+	for _, err := range look.failed {
+		if !errors.Is(err, ErrNoDevice) {
+			tb.result.partial = true
+		}
+	}
 	return groups, look.wake(tb.now), nil
 }
 

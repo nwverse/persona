@@ -31,6 +31,7 @@ const outboundIdentityKey = "assistant.outbound_identity"
 // can tighten it for deterministic timeout fallback verification.
 var (
 	outboundChatTitleTimeout = 1500 * time.Millisecond
+	outboundReplyChatTimeout = 5 * time.Second
 	outboundPrepareWait      = 5 * time.Second
 )
 
@@ -477,6 +478,29 @@ func (s *Service) lookupOutboundChatTitle(ctx context.Context, channel, target s
 		return ""
 	}
 	return sanitizeOutboundDisplay(res.Title, maxOutboundChatTitleRunes)
+}
+
+// verifyOutboundReplyTarget checks via the connector's read-only message-chat
+// lookup that replyTo genuinely belongs to target. It is strictly fail-closed:
+// unsupported connectors, RPC errors, timeouts, unfound messages, empty or
+// invalid chat IDs, and cross-chat mismatches all return false so standing-grant
+// sends fall back to manual owner approval.
+func (s *Service) verifyOutboundReplyTarget(ctx context.Context, channel, identity, target, replyTo string) bool {
+	if channel != "larkcli" || identity != "bot" || !validMessageChat(target) || !validLarkReplyMessageID(replyTo) {
+		return false
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, outboundReplyChatTimeout)
+	defer cancel()
+	var res assistantwire.InboxMessageChatResult
+	if err := s.appCall(lookupCtx, AppInbox, assistantwire.InboxMessageChat,
+		assistantwire.InboxMessageChatParams{
+			Source:   channel,
+			Identity: connectorwire.OutboundIdentity(identity),
+			ReplyTo:  replyTo,
+		}, &res); err != nil {
+		return false
+	}
+	return res.Found && validMessageChat(res.Target) && res.Target == target
 }
 
 func formatOutboundTarget(l i18n.Lang, target, title string) string {
@@ -1038,6 +1062,9 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 	}
 	plainBotGroupRequest := in.Channel == "larkcli" && validMessageChat(in.Target) &&
 		in.ReplyTo == "" && !in.ReplyInThread && in.SourceAccount == ""
+	standingBotGroupReply := in.Channel == "larkcli" && validMessageChat(in.Target) &&
+		in.ReplyTo != "" && validLarkReplyMessageID(in.ReplyTo) && in.SourceAccount == ""
+	standingBotGroupRequest := plainBotGroupRequest || standingBotGroupReply
 
 	sendID := "outbound:" + namedClientID(machine+"\n"+session+"\n"+in.Key)
 	// Read the default under the same lock as identity changes and the grant.
@@ -1051,7 +1078,7 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 	// Serialize revocation and identity changes with the final grant check and send.
 	// Never hold this lock while waiting for a manual approval.
 	var grant *StandingAuthorization
-	if plainBotGroupRequest && identity == "bot" {
+	if standingBotGroupRequest && identity == "bot" {
 		grant, err = s.messageGrant(ctx, in.Channel, in.Target, a.Scenario, identity)
 		if err != nil {
 			s.standingMu.Unlock()
@@ -1093,11 +1120,18 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 			Text:            prepared.editableText,
 			Mentions:        preparedOutboundMentions(prepared.bindings),
 			DefaultIdentity: connectorwire.OutboundIdentityBot,
+			ReplyTo:         in.ReplyTo,
+			ReplyInThread:   in.ReplyInThread,
 		})
 		switch {
 		case botPrepErr != nil:
 			// Fail closed out of automatic standing send into manual approval.
 		case !botPrep.HasCapOutboundSend && len(botPrep.Options) == 0:
+			if in.ReplyTo != "" || in.ReplyInThread {
+				// Legacy connectorReply cannot carry native reply_to/reply_in_thread
+				// or verify reply_to ownership; fail closed out of standing send.
+				break
+			}
 			if visCfg != nil && visCfg.DirectChats && visCfg.AppliesTo("larkcli") {
 				return "", i18n.Err("assistant-outbound.larkcli_chat_excluded")
 			}
@@ -1123,6 +1157,16 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 					outboundTargetExcludedByVisibility(visCfg, in.Channel, chosenBot.Connector, in.Target, chosenBot.DispatchTarget, chosenBot.ResolvedTarget, chosenBot.ChatScope) {
 					return "", i18n.Err("assistant-outbound.larkcli_chat_excluded")
 				}
+				if in.ReplyTo != "" {
+					// Lark's reply API delivers to the chat owning reply_to rather than
+					// in.Target. Positively verify outside standingMu that reply_to
+					// belongs to in.Target; any mismatch or lookup failure fails closed
+					// into manual approval (never auto-send, never drop reply_to).
+					if !optionSupportsNativeReply(*chosenBot, in.Target, in.ReplyTo) ||
+						!s.verifyOutboundReplyTarget(ctx, in.Channel, "bot", in.Target, in.ReplyTo) {
+						break
+					}
+				}
 				s.standingMu.Lock()
 				if s.outboundSendBlocked(ctx, machine, session) {
 					s.standingMu.Unlock()
@@ -1144,11 +1188,13 @@ func (s *Service) toolMessageSend(ctx context.Context, machine, session string, 
 					sendApproval.Kind = "standing_authorization"
 					sendApproval.Identity = "bot"
 					sendApproval.SelectedSender = string(chosenBot.Key)
+					sendApproval.ReplyTo = in.ReplyTo
+					sendApproval.ReplyInThread = in.ReplyInThread
 					dispatchTarget := chosenBot.DispatchTarget
 					if dispatchTarget == "" {
 						dispatchTarget = in.Target
 					}
-					already, sendErr := s.sendPreparedOutbound(ctx, chosenBot, in.Channel, dispatchTarget, prepared.wireText, prepared.wireText, sendID, preparedOutboundMentions(prepared.bindings), "", false, sendApproval)
+					already, sendErr := s.sendPreparedOutbound(ctx, chosenBot, in.Channel, dispatchTarget, prepared.wireText, prepared.wireText, sendID, preparedOutboundMentions(prepared.bindings), in.ReplyTo, in.ReplyInThread, sendApproval)
 					s.standingMu.Unlock()
 					if sendErr != nil {
 						return "", sendErr

@@ -378,9 +378,35 @@ repair worker may not edit baselines (`docs/operations/main-verification.md`), s
   defect sites, `server/internal/archguard/testdata/recover_sites.txt` and
   `server/internal/archguard/testdata/catch_sites.txt` (`docs/server/architecture.md` "Validated and sealed"). Name lists
   such as `scripts/test/doc_sections_known.txt` and `scripts/test/committed_screenshots_baseline.txt` keep their own rules.
+- **Release-only budgets.** `TestDistBudget` (the runtime packages' size) is not a count ratchet and not part of
+  `go test ./...`: it builds only with the `releasecheck` tag and runs per release (`docs/operations/release.md`
+  "Publishing personad"), so a change that grows `integrations/` no longer edits it.
 - **Apple's ratchets** (`TokenRatchetTests` and the other PersonaTests baselines, `scripts/test/apple_perf_baseline.json`,
   `scripts/test/apple_state_initial_values_baseline.json`, `scripts/test/apple_isolation_baseline.json`) still fail when a count falls
   below its baseline; they change in a separate PR verified on a Mac.
+
+## Slow server tests
+
+A server test that spends seconds of real time (it waits out a production timeout, plays audio at its real pace,
+walks or compiles a large tree) and guards neither a never-allowed failure nor an everyday path leaves the per-run
+suite: it runs per release and on the test machine instead. Mark it on its first line, with one line saying what
+makes it slow:
+
+```go
+func TestRepliesAcrossLongAudio(t *testing.T) {
+	testkit.Slow(t, "plays 20 s of audio in real time") // server/internal/testkit
+```
+
+The test skips unless `PERSONA_SLOW_TESTS=1`, and the skip message carries the reason.
+
+- **Who runs them**: the release build sets `PERSONA_SLOW_TESTS=1` for every server test it runs
+  (`scripts/release/build_hub_release.py`), and the test machine's canary sets it too. `scripts/test/server_test_env.py`
+  lets this one `PERSONA_*` variable through. Every other run (`go test ./...`, check-fast, CI shards, the deploy's
+  tests) skips them.
+- **Running them yourself**: `PERSONA_SLOW_TESTS=1 go test -count=1 -run '<Test>' ./internal/<pkg>`, before merging
+  a change to what a marked test covers.
+- **What stays in every run**: tests of a never-allowed failure (leaks, lost data, double sends, approval bypass) and
+  the best tests of each everyday path. Make those fast instead (fake time, smaller inputs).
 
 ## Bounded server package verification
 
@@ -711,6 +737,8 @@ python3 scripts/diag/transcript_stats.py --compare before-upgrade.json --against
 ```
 
 The offline command validates both snapshots, leaves them unchanged and reads no transcript directories.
+When scanning, each directory passed explicitly must exist. An existing empty directory is valid, and default runtime
+directories can be absent when a runtime is not installed.
 
 API smoke tests: `curl -H "Authorization: Bearer $TOKEN" …/api/v1/machines`, `…/api/v1/sessions?machine_id=<machine>`.
 
@@ -1027,6 +1055,7 @@ xcrun simctl launch --terminate-running-process $SIM <bundle id> \
 - Permission mode change lines (#10297, `docs/protocol/protocol.md` "Session mode changes"): `GET …/mode-changes` returns what the mock's `/modes` took (from, to, applied `now` or `restart`, by "Phone") and what became of a restart into Full access. `MOCK_MODE_CHANGES=1` starts the widget agent (`macbook/a1f3c2d4-0000-4000-8000-000000000001`) with three: iPhone's pick of Auto-Edit before its exchange, MacBook's pick of Full access by a restart after it, and that restart called off because the session runs in another process now.
 - A file tool's change on its permission card (#4621, `PermissionDiff` in `apple/Persona/Views/Interactions/PermissionDiff.swift`): `MOCK_PERMISSION_DIFF=1` adds two MacBook chats that wait on a Claude Code permission card, as a hub sends it: "Keep the last export batch" (`macbook/a1f3c2d4-0000-4000-8000-0000000c4621`), an Edit whose diff is longer than the card shows (Show All 15 Lines), and "Test the last export batch" (`…c4622`), a Write of a short test file. `-openSession macbook/<id>` shows the card under the chat.
 - A run with nothing to report (#20495, `docs/assistant/assistant.md` "Nothing to report (#20495)"): `MOCK_QUIET_RUN=1` (`scripts/mock/quiet_run_mock.py`) marks the second-latest 项目巡检 run quiet with a summary; the task's run history shows "Nothing to report · <summary>".
+- Inbox channels and scopes (#21259, `docs/assistant/inbox.md` "Channels and scopes"): `MOCK_INBOX_SCOPES=1` (`scripts/mock/inbox_scopes_mock.py`) adds a made-up connector, Example chat, whose items come from a group (Release room), a second group, a direct chat, a webhook without a name and no channel at all, and a second one, Other chat, that reuses Release room's id and name; and an extension's scopes from two providers, Agents (Reviewer, which stands for a made-up Agent session, and Release bot) and Projects (all of Example chat). `=one` lists Agents only, `=empty` no scopes (no switcher), `=channels` the items without scopes (By channel only), `=old` a hub from before scopes (404 on `/api/v1/inbox/scopes`, `?scope=` ignored). `GET /mock/inbox_scopes?state=down|gone|ok&scope=<id>` takes a scope's provider down (every one without `scope`: its scopes answer 503 `scope_unavailable`, and `/api/v1/inbox/scopes` leaves them out and names it under `unavailable`), or makes a scope answer 404 and leave the list, or puts it back, then pushes `inbox`. Web: the switcher beside the Inbox title, a scope's notice and its dimmed pick in the menu (`state=down`) and its empty state; `/inbox?session=macbook/example-reviewer` picks Reviewer. Mock tests: `scripts/mock/test_inbox_scopes_mock.py`.
 - Cron scheduled tasks (#4399, `docs/assistant/assistant.md` "Scheduled tasks"): `MOCK_CRON=1` adds the `task_cron` feature and a cron task (every 30 minutes in work hours on weekdays, `rt_cron`), and answers `GET /api/v1/assistant/tasks/cron` for the web editor's examples (anything else gets the hub's kind of refusal). iOS: `-tab assistant -openAssistantPage routines` shows it in the list, `-openAssistantPage cronTask` opens it. Web: `node web/e2e/task-cron.mjs` (`docs/web/web.md`).
 - Notification settings that can't load (#1860): `MOCK_PREFS_FAIL=1` makes `GET /api/v1/devices/<id>/prefs` answer 503; `-openNotificationSettings YES` shows "Couldn't load: …" with Retry while the system-settings buttons stay enabled. `GET /mock/prefs_fail?on=0` lets the next read through (Retry, or switching back to the app).
 - herdr stopped (#1916): `MOCK_HERDR_STOPPED=macbook` stops classic herdr for mock MacBook; Agents shows "MacBook's herdr isn't running" and "Start" at the top.
@@ -1291,7 +1320,9 @@ finished tasks (`scripts/mock/project_lessons_mock.py`, #12295; `MOCK_PROJECT_LE
 Link scenarios live in `scripts/mock/link_switch_mock.py` (#10671): `MOCK_LINK_SWITCH=1` makes `server` an eligible Linux SSH
 computer, and `GET /mock/link_switch?state=available|checking|installing|connecting|rolling_back|succeeded|failed|unconfirmed|unavailable|refused|forbidden|uncertain|hold|old`
 changes the fixture and pushes the machine list. `hold` keeps the POST answer out until `?release=1`; the no-query response reports
-the state and start-attempt count. With the switch off, existing mock screens do not change.
+the state and start-attempt count. With the switch off, existing mock screens do not change. Connector items with channels
+and an extension's Inbox scopes (#21259) are `scripts/mock/inbox_scopes_mock.py` (`MOCK_INBOX_SCOPES=1|one|empty|old|channels`,
+`GET /mock/inbox_scopes`; "Mock-data screenshots" above lists what each shows).
 `scripts/mock/test_mock_domains.py` checks every hook against a running mock. A block that moves out of `mock_hub.py` lists
 the names it took in that test's `MOVED`: a branch from before the move that kept the old block when it resolved its conflict
 then fails there, with the module to edit instead
@@ -1775,7 +1806,9 @@ Constant hub updates must preserve ongoing actions: Agents ⋯ menu scrolled to 
 search text/keyboard remain, a row's ⋯ menu stays open (#1244: rows no longer swipe); expanded work card and full-screen screenshot in working chat remain open.
 Each case records body counts/main-thread time per push (`PERF` logs/attachments, before/after in `docs/archive/apple/live-updates.md`).
 
-- Mock: `PORT=18797 MOCK_AGENTS=1 MOCK_CHURN=1 python3 scripts/mock/mock_hub.py &`; `GET /mock/churn?n=12&ms=400` pushes n rounds (each machine's session list—working text changes,
+- Mock: `PORT=18797 MOCK_AGENTS=1 MOCK_CHURN=1 MOCK_MANAGERS=1 python3 scripts/mock/mock_hub.py &`.
+  One manager keeps the MacBook on the default assistant's Agents list (#13574, #22027).
+  `GET /mock/churn?n=12&ms=400` pushes n rounds (each machine's session list—working text changes,
   two working Agents alternate newest—machine list, one new step per open chat, reply every 4 rounds). `&steps=N` steps/chat/round; `&final=1` ends turn after pushes (final reply, Working→done); `/mock/churned` progress. `MOCK_CHURN=1` adds first-chat screenshot +5 machines (menu scroll). `&inbox=1` changes Inbox/pending items each round; `&waiting=1` adds waiting Agent,
   answered next round (badge changes; real hub pushes these continually, session-only tests miss badge-driven rebuilds, `docs/archive/apple/live-updates.md` ("It came back")).
 - `TEST_RUNNER_PERSONA_CHURN_HUB=http://127.0.0.1:18797 xcodebuild test … -only-testing:PersonaUITests/LiveUpdateTests`.

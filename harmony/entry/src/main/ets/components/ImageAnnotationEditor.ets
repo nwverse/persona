@@ -54,6 +54,26 @@ import {
   turnPoint,
   turnedSize
 } from '../core/ImageAnnotation';
+import {
+  BarrelToolSwitchState,
+  DEFAULT_SHAPE_HOLD_MS,
+  PalmRejectionFilter,
+  PenStrokeSession,
+  classifyInputSource,
+  findArrowTipPoint,
+  hitTestMarksForEraser,
+  normalizeEventTimestampMs,
+  normalizePenPressure,
+  recognizeInstantShape,
+  shouldTriggerShapeHold
+} from '../core/PenkitStroke';
+import type {
+  PenSample,
+  RecognizedShape,
+  RecognizedShapeKind,
+  ShapeBounds2D,
+  StrokePoint
+} from '../core/PenkitStroke';
 import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
 import { tr } from '../design/Strings';
@@ -61,6 +81,8 @@ import { Tokens } from '../design/Tokens';
 import { toastCenter } from '../models/ToastCenter';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import { NativePenkitSession } from '../platform/NativePenkit';
+import type { NativeRecognizedShapeEvent } from '../platform/NativePenkit';
 
 const MAX_DECODE_EDGE: number = 2048;
 const MAX_IMAGE_PIXELS: number = 40000000;
@@ -90,12 +112,29 @@ export struct ImageAnnotationEditor {
   @Local private canUndo: boolean = false;
   @Local private canRedo: boolean = false;
   @Local private loading: boolean = true;
+  @Local private pixelsReady: boolean = false;
   @Local private exporting: boolean = false;
   @Local private loadFailed: boolean = false;
   @Local private textInputOpen: boolean = false;
   @Local private pendingText: string = '';
+  @Local private smartShapesEnabled: boolean = true;
+  @Local private palmRejectionEnabled: boolean = false;
+  @Local private stylusDetected: boolean = false;
+  @Local private penkitStatusText: string = '';
 
   private history: AnnotationHistory = new AnnotationHistory();
+  private penkit: NativePenkitSession | undefined = undefined;
+  private palmFilter: PalmRejectionFilter = new PalmRejectionFilter(false);
+  private strokeSession: PenStrokeSession = new PenStrokeSession();
+  private barrelSwitch: BarrelToolSwitchState = new BarrelToolSwitchState('pen');
+  private predictedTail: AnnotationPoint | undefined = undefined;
+  private eraserCursor: AnnotationPoint | undefined = undefined;
+  private eraseBeforeState: ImageAnnotationState | undefined = undefined;
+  private erasedAnyInStroke: boolean = false;
+  private shapeHoldTimer: number = -1;
+  private holdAnchorWallMs: number = 0;
+  private statusClearTimer: number = -1;
+  private activeStrokeSnapped: boolean = false;
   private canvasSettings: RenderingContextSettings = new RenderingContextSettings(true);
   private canvasContext: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.canvasSettings);
   private canvasReady: boolean = false;
@@ -123,12 +162,29 @@ export struct ImageAnnotationEditor {
     }
     this.history.clear();
     this.syncHistoryFlags();
+    this.palmFilter.stylusOnlyMode = this.palmRejectionEnabled;
+    this.barrelSwitch.syncExternalTool(this.tool);
+    this.penkit = new NativePenkitSession();
+    this.penkit.subscribeBarrelEvents(
+      (ts: number): void => this.handleBarrelDoubleTap(ts),
+      (ts: number): void => this.handleBarrelSqueeze(ts)
+    );
     void this.decodeSource();
   }
 
   aboutToDisappear(): void {
     this.mounted = false;
+    this.commitPendingEraseHistory();
+    this.clearShapeHoldTimer();
+    this.clearStatusTimer();
+    this.penkit?.release();
+    this.penkit = undefined;
+    this.strokeSession.reset();
+    this.predictedTail = undefined;
+    this.eraserCursor = undefined;
+    this.eraseBeforeState = undefined;
     this.decodeTicket++;
+    this.pixelsReady = false;
     this.pixels?.release();
     this.pixels = undefined;
     this.pixelWidth = 0;
@@ -152,6 +208,7 @@ export struct ImageAnnotationEditor {
     const ticket = ++this.decodeTicket;
     this.loading = true;
     this.loadFailed = false;
+    this.pixelsReady = false;
     const oldPixels = this.pixels;
     this.pixels = undefined;
     this.pixelWidth = 0;
@@ -189,6 +246,7 @@ export struct ImageAnnotationEditor {
       this.pixels = decoded;
       this.pixelWidth = targetW;
       this.pixelHeight = targetH;
+      this.pixelsReady = true;
       this.loading = false;
       this.redraw();
     } catch (_) {
@@ -226,8 +284,20 @@ export struct ImageAnnotationEditor {
     this.redraw();
   }
 
+  private commitPendingEraseHistory(): void {
+    if (this.erasedAnyInStroke && this.eraseBeforeState) {
+      this.history.record(this.eraseBeforeState);
+      this.syncHistoryFlags();
+    }
+    this.eraseBeforeState = undefined;
+    this.erasedAnyInStroke = false;
+    this.eraserCursor = undefined;
+  }
+
   private undoAction(): void {
-    if (!this.history.canUndo || this.exporting) return;
+    if (this.exporting) return;
+    this.commitPendingEraseHistory();
+    if (!this.history.canUndo) return;
     const prev = this.history.undo(this.state);
     if (!prev) return;
     this.state = prev;
@@ -248,8 +318,14 @@ export struct ImageAnnotationEditor {
 
   private selectTool(nextTool: AnnotationTool): void {
     if (this.tool === nextTool) return;
+    this.commitPendingEraseHistory();
     this.tool = nextTool;
+    this.barrelSwitch.syncExternalTool(nextTool);
+    this.clearShapeHoldTimer();
+    this.strokeSession.reset();
     this.draftMark = undefined;
+    this.predictedTail = undefined;
+    this.activeStrokeSnapped = false;
     this.cropDrag = undefined;
     if (nextTool !== 'text') {
       this.textInputOpen = false;
@@ -258,6 +334,388 @@ export struct ImageAnnotationEditor {
     }
     Haptics.selection();
     this.redraw();
+  }
+
+  private clearShapeHoldTimer(): void {
+    if (this.shapeHoldTimer !== -1) {
+      clearTimeout(this.shapeHoldTimer);
+      this.shapeHoldTimer = -1;
+    }
+  }
+
+  private clearStatusTimer(): void {
+    if (this.statusClearTimer !== -1) {
+      clearTimeout(this.statusClearTimer);
+      this.statusClearTimer = -1;
+    }
+  }
+
+  private showPenkitStatus(text: string): void {
+    if (!this.mounted || !text) return;
+    this.clearStatusTimer();
+    this.penkitStatusText = text;
+    this.statusClearTimer = setTimeout(() => {
+      this.statusClearTimer = -1;
+      if (this.mounted) this.penkitStatusText = '';
+    }, 1500);
+  }
+
+  private toggleSmartShapes(): void {
+    this.smartShapesEnabled = !this.smartShapesEnabled;
+    Haptics.tick();
+  }
+
+  private togglePalmRejection(): void {
+    this.palmRejectionEnabled = !this.palmRejectionEnabled;
+    this.palmFilter.stylusOnlyMode = this.palmRejectionEnabled;
+    Haptics.tick();
+  }
+
+  private handleBarrelDoubleTap(timestampMs: number): void {
+    if (!this.mounted || this.exporting || !this.pixelsReady) return;
+    this.stylusDetected = true;
+    const switched = this.barrelSwitch.handleDoubleTap(timestampMs);
+    if (!switched.switched) return;
+    this.commitPendingEraseHistory();
+    const nextTool: AnnotationTool = switched.nextMode === 'eraser'
+      ? 'eraser'
+      : (switched.nextTool === 'box' || switched.nextTool === 'arrow' ? switched.nextTool : 'pen');
+    this.tool = nextTool;
+    this.clearShapeHoldTimer();
+    this.strokeSession.reset();
+    this.draftMark = undefined;
+    this.predictedTail = undefined;
+    Haptics.tick();
+    this.showPenkitStatus(tr(nextTool === 'eraser' ? 'penkit_switched_eraser' : 'penkit_switched_pen'));
+    this.redraw();
+  }
+
+  private handleBarrelSqueeze(timestampMs: number): void {
+    if (!this.mounted || this.exporting || !this.pixelsReady) return;
+    this.stylusDetected = true;
+    this.handleBarrelDoubleTap(timestampMs);
+  }
+
+  private shapeSnappedLabel(kind: RecognizedShapeKind): string {
+    switch (kind) {
+      case 'line':
+        return tr('penkit_shape_snapped_line');
+      case 'rectangle':
+        return tr('penkit_shape_snapped_rect');
+      case 'ellipse':
+        return tr('penkit_shape_snapped_ellipse');
+      case 'arrow':
+        return tr('penkit_shape_snapped_arrow');
+    }
+  }
+
+  private applyRecognizedShapeToDraft(shape: RecognizedShape, layout: EditorLayout): void {
+    const mark = this.draftMark;
+    if (!mark || mark.kind !== 'pen' || this.activeStrokeSnapped) return;
+    const imgSize = this.imageSize();
+    const mappedPoints: AnnotationPoint[] = [];
+    for (let i = 0; i < shape.points.length; i++) {
+      mappedPoints.push(screenToImagePixel(layout, shape.points[i], imgSize, this.state.turns));
+    }
+    if (mappedPoints.length < 2) return;
+    if (shape.kind === 'rectangle') {
+      mark.kind = 'box';
+    } else if (shape.kind === 'arrow') {
+      mark.kind = 'arrow';
+    } else if (shape.kind === 'ellipse') {
+      mark.kind = 'ellipse';
+    } else {
+      mark.kind = 'line';
+    }
+    mark.points = mappedPoints;
+    mark.widths = undefined;
+    this.predictedTail = undefined;
+    this.activeStrokeSnapped = true;
+    Haptics.tick();
+    this.showPenkitStatus(this.shapeSnappedLabel(shape.kind));
+    this.redraw();
+  }
+
+  private handleNativeShapeRecognized(event: NativeRecognizedShapeEvent): void {
+    if (!this.mounted || !this.smartShapesEnabled || !this.draftMark || this.activeStrokeSnapped) return;
+    const rawPts: AnnotationPoint[] = this.strokeSession.smoothedPoints.map(
+      (pt: StrokePoint): AnnotationPoint => ({ x: pt.x, y: pt.y })
+    );
+    if (rawPts.length < 4) return;
+    const layout = this.currentLayout();
+    const fallback = recognizeInstantShape(rawPts);
+    if (fallback && fallback.kind === event.kind) {
+      this.applyRecognizedShapeToDraft(
+        {
+          kind: event.kind,
+          points: fallback.points,
+          bounds: fallback.bounds,
+          confidence: 0.96,
+          source: 'native'
+        },
+        layout
+      );
+      return;
+    }
+    // Construct crisp geometry directly from stroke endpoints/bounds for the native shape kind
+    const first = rawPts[0];
+    const last = rawPts[rawPts.length - 1];
+    let minX = first.x;
+    let maxX = first.x;
+    let minY = first.y;
+    let maxY = first.y;
+    for (let i = 1; i < rawPts.length; i++) {
+      if (rawPts[i].x < minX) minX = rawPts[i].x;
+      if (rawPts[i].x > maxX) maxX = rawPts[i].x;
+      if (rawPts[i].y < minY) minY = rawPts[i].y;
+      if (rawPts[i].y > maxY) maxY = rawPts[i].y;
+    }
+    const bounds: ShapeBounds2D = { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+    const points: AnnotationPoint[] = event.kind === 'arrow'
+      ? [first, findArrowTipPoint(rawPts)]
+      : event.kind === 'line'
+        ? [first, last]
+        : [{ x: minX, y: minY }, { x: maxX, y: maxY }];
+    this.applyRecognizedShapeToDraft(
+      {
+        kind: event.kind,
+        points: points,
+        bounds: bounds,
+        confidence: 0.94,
+        source: 'native'
+      },
+      layout
+    );
+  }
+
+  private armShapeHoldTimer(): void {
+    this.clearShapeHoldTimer();
+    if (!this.smartShapesEnabled || this.tool !== 'pen' || this.activeStrokeSnapped) return;
+    this.holdAnchorWallMs = Date.now();
+    this.shapeHoldTimer = setTimeout(() => {
+      this.shapeHoldTimer = -1;
+      if (!this.mounted || !this.smartShapesEnabled || !this.draftMark || this.activeStrokeSnapped) return;
+      const pts: AnnotationPoint[] = this.strokeSession.smoothedPoints.map(
+        (pt: StrokePoint): AnnotationPoint => ({ x: pt.x, y: pt.y })
+      );
+      const wallElapsed = Math.max(0, Date.now() - this.holdAnchorWallMs);
+      if (!shouldTriggerShapeHold(pts, wallElapsed, DEFAULT_SHAPE_HOLD_MS)) return;
+      const recognized = recognizeInstantShape(pts);
+      if (recognized) {
+        this.applyRecognizedShapeToDraft(recognized, this.currentLayout());
+      }
+    }, DEFAULT_SHAPE_HOLD_MS + 30);
+  }
+
+  private buildPenSample(event: TouchEvent, touch: TouchObject): PenSample {
+    const source = classifyInputSource(event.sourceTool);
+    const rawPressure = typeof event.pressure === 'number' && event.pressure > 0
+      ? event.pressure
+      : (typeof touch.pressure === 'number' ? touch.pressure : 0);
+    const contactArea = Math.max(
+      typeof touch.width === 'number' && Number.isFinite(touch.width) ? touch.width : 0,
+      typeof touch.height === 'number' && Number.isFinite(touch.height) ? touch.height : 0
+    );
+    const tsMs = normalizeEventTimestampMs(event.timestamp, Date.now());
+    return {
+      x: touch.x,
+      y: touch.y,
+      timestampMs: tsMs,
+      pressure: normalizePenPressure(rawPressure, source),
+      tiltX: typeof event.tiltX === 'number' && Number.isFinite(event.tiltX) ? event.tiltX : 0,
+      tiltY: typeof event.tiltY === 'number' && Number.isFinite(event.tiltY) ? event.tiltY : 0,
+      source: source,
+      contactArea: contactArea,
+      touchId: touch.id
+    };
+  }
+
+  private eraseAtImagePoint(imagePt: AnnotationPoint, scale: number): void {
+    const strokeVp = ANNOTATION_STROKE_WIDTHS[this.widthIndex] || ANNOTATION_STROKE_WIDTHS[1];
+    const eraserRadiusImg = Math.max(14, strokeVp * 3.2) / Math.max(scale, 1e-6);
+    const hitIds = hitTestMarksForEraser(this.state.marks, imagePt, eraserRadiusImg);
+    if (hitIds.length === 0) return;
+    if (!this.eraseBeforeState) {
+      this.eraseBeforeState = cloneAnnotationState(this.state);
+    }
+    const remaining: AnnotationMark[] = [];
+    for (let i = 0; i < this.state.marks.length; i++) {
+      if (!hitIds.includes(this.state.marks[i].id)) {
+        remaining.push(this.state.marks[i]);
+      }
+    }
+    if (remaining.length !== this.state.marks.length) {
+      this.state.marks = remaining;
+      this.erasedAnyInStroke = true;
+      Haptics.tick();
+    }
+  }
+
+  private handleCanvasTouch(event: TouchEvent): void {
+    if (!this.pixels || this.exporting) return;
+    const touch = event.changedTouches && event.changedTouches.length > 0
+      ? event.changedTouches[0]
+      : (event.touches && event.touches.length > 0 ? event.touches[0] : undefined);
+    if (!touch) return;
+
+    const sample = this.buildPenSample(event, touch);
+    if (sample.source === 'pen' && !this.stylusDetected) {
+      this.stylusDetected = true;
+    }
+
+    // Track palm rejection on touch-down/move; always allow TouchType.Up/Cancel to close active strokes cleanly.
+    if (event.type === TouchType.Down || event.type === TouchType.Move) {
+      const decision = this.palmFilter.evaluate(sample);
+      if (!decision.accept) {
+        if (event.type === TouchType.Down && decision.reason === 'palm_area') {
+          this.showPenkitStatus(tr('penkit_palm_ignored'));
+        }
+        return;
+      }
+    }
+
+    if (sample.source === 'pen') {
+      this.penkit?.boostFrame(event.type);
+    }
+
+    // Direct low-latency touch handling for Pen and Eraser tools (works smoothly for both M-Pencil and finger).
+    if (this.tool !== 'pen' && this.tool !== 'eraser') return;
+
+    const layout = this.currentLayout();
+    const imgSize = this.imageSize();
+    const scale = Math.max(layout.scale, 1e-6);
+
+    if (event.type === TouchType.Down) {
+      if (this.strokeSession.isActive) {
+        // Ignore secondary non-pen touches (e.g. resting palm) while a stroke is active.
+        if (sample.source !== 'pen' || sample.touchId === this.strokeSession.touchId) {
+          return;
+        }
+        // Finalize any prior stroke cleanly before beginning a new stylus stroke.
+        if (this.tool === 'eraser') {
+          this.commitPendingEraseHistory();
+        } else if (this.draftMark && this.draftMark.points.length >= 2) {
+          const priorNext = cloneAnnotationState(this.state);
+          priorNext.marks.push(this.draftMark);
+          this.draftMark = undefined;
+          this.commitNextState(priorNext);
+        }
+        this.strokeSession.reset();
+      }
+      if (this.textInputOpen) {
+        this.textInputOpen = false;
+      }
+      this.clearShapeHoldTimer();
+      this.activeStrokeSnapped = false;
+      this.predictedTail = undefined;
+      const startPt = this.strokeSession.begin(sample);
+      const imagePt = screenToImagePixel(layout, { x: startPt.x, y: startPt.y }, imgSize, this.state.turns);
+
+      if (this.tool === 'eraser') {
+        this.eraserCursor = { x: startPt.x, y: startPt.y };
+        this.eraseBeforeState = undefined;
+        this.erasedAnyInStroke = false;
+        this.eraseAtImagePoint(imagePt, scale);
+        this.redraw();
+        return;
+      }
+
+      const strokeVp = ANNOTATION_STROKE_WIDTHS[this.widthIndex] || ANNOTATION_STROKE_WIDTHS[1];
+      this.draftMark = {
+        id: util.generateRandomUUID(),
+        kind: 'pen',
+        ink: this.inkIndex,
+        width: strokeVp / scale,
+        points: [imagePt],
+        widths: [startPt.widthFactor]
+      };
+      if (this.smartShapesEnabled) {
+        this.penkit?.processTouchForInstantShape(event);
+      }
+      this.redraw();
+      return;
+    }
+
+    if (event.type === TouchType.Move) {
+      if (!this.strokeSession.isActive) return;
+      if (this.strokeSession.touchId !== -1 && sample.touchId !== this.strokeSession.touchId) return;
+      const nextPt = this.strokeSession.push(sample, 1.0);
+      if (this.tool === 'eraser') {
+        this.eraserCursor = { x: sample.x, y: sample.y };
+        const imagePt = screenToImagePixel(layout, { x: sample.x, y: sample.y }, imgSize, this.state.turns);
+        this.eraseAtImagePoint(imagePt, scale);
+        this.redraw();
+        return;
+      }
+
+      if (this.smartShapesEnabled && !this.activeStrokeSnapped) {
+        this.penkit?.processTouchForInstantShape(event);
+      }
+      const mark = this.draftMark;
+      if (!mark || this.activeStrokeSnapped) return;
+      if (nextPt) {
+        const imagePt = screenToImagePixel(layout, { x: nextPt.x, y: nextPt.y }, imgSize, this.state.turns);
+        mark.points.push(imagePt);
+        if (!mark.widths) mark.widths = [];
+        mark.widths.push(nextPt.widthFactor);
+      }
+      const predicted = this.penkit
+        ? this.penkit.predictPoint(event, this.strokeSession.rawSamples)
+        : undefined;
+      this.predictedTail = predicted
+        ? screenToImagePixel(layout, { x: predicted.x, y: predicted.y }, imgSize, this.state.turns)
+        : undefined;
+      if (this.smartShapesEnabled) {
+        // Inline hold-at-end check prevents 240Hz micro-jitter Move events from starving Smart Shape snapping.
+        const smoothedPts: AnnotationPoint[] = this.strokeSession.smoothedPoints.map(
+          (pt: StrokePoint): AnnotationPoint => ({ x: pt.x, y: pt.y })
+        );
+        if (shouldTriggerShapeHold(smoothedPts, this.strokeSession.holdDurationMs(sample.timestampMs), DEFAULT_SHAPE_HOLD_MS)) {
+          const recognized = recognizeInstantShape(smoothedPts);
+          if (recognized) {
+            this.clearShapeHoldTimer();
+            this.applyRecognizedShapeToDraft(recognized, layout);
+            return;
+          }
+        }
+        if (this.shapeHoldTimer === -1 || this.strokeSession.lastPushMovedHoldAnchor) {
+          this.armShapeHoldTimer();
+        }
+      }
+      this.redraw();
+      return;
+    }
+
+    if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+      if (!this.strokeSession.isActive) return;
+      const matchesActive = this.strokeSession.touchId === -1 || sample.touchId === this.strokeSession.touchId;
+      if (event.type === TouchType.Up && !matchesActive) return;
+      if (event.type === TouchType.Cancel && !matchesActive && event.touches && event.touches.length > 0) return;
+
+      this.clearShapeHoldTimer();
+      this.predictedTail = undefined;
+      if (this.tool === 'eraser') {
+        this.commitPendingEraseHistory();
+        this.strokeSession.reset();
+        this.redraw();
+        return;
+      }
+
+      if (this.smartShapesEnabled && !this.activeStrokeSnapped) {
+        this.penkit?.processTouchForInstantShape(event);
+      }
+      const mark = this.draftMark;
+      this.draftMark = undefined;
+      this.strokeSession.reset();
+      this.activeStrokeSnapped = false;
+      if (mark && mark.points.length >= 2) {
+        const next = cloneAnnotationState(this.state);
+        next.marks.push(mark);
+        this.commitNextState(next);
+      } else {
+        this.redraw();
+      }
+    }
   }
 
   private rotateLeftAction(): void {
@@ -342,6 +800,12 @@ export struct ImageAnnotationEditor {
 
   private handlePanStart(event: GestureEvent): void {
     if (!this.pixels || this.exporting) return;
+    // Pen and eraser tools run on direct low-latency `onTouch` so stylus prediction & palm rejection work cleanly.
+    if (this.tool === 'pen' || this.tool === 'eraser') return;
+    if (this.palmRejectionEnabled && this.tool !== 'crop') {
+      const source = classifyInputSource(event.sourceTool);
+      if (source === 'finger') return;
+    }
     if (this.textInputOpen) {
       this.textInputOpen = false;
     }
@@ -388,6 +852,7 @@ export struct ImageAnnotationEditor {
 
   private handlePanUpdate(event: GestureEvent): void {
     if (!this.pixels || this.exporting) return;
+    if (this.tool === 'pen' || this.tool === 'eraser') return;
     const pt = this.gesturePoint(event);
     const layout = this.currentLayout();
 
@@ -412,22 +877,16 @@ export struct ImageAnnotationEditor {
     const mark = this.draftMark;
     if (!mark) return;
     const imagePt = screenToImagePixel(layout, pt, this.imageSize(), this.state.turns);
-    if (mark.kind === 'pen') {
-      const last = mark.points[mark.points.length - 1];
-      if (!last || Math.hypot(imagePt.x - last.x, imagePt.y - last.y) >= 1) {
-        mark.points.push(imagePt);
-      }
+    if (mark.points.length === 1) {
+      mark.points.push(imagePt);
     } else {
-      if (mark.points.length === 1) {
-        mark.points.push(imagePt);
-      } else {
-        mark.points[1] = imagePt;
-      }
+      mark.points[1] = imagePt;
     }
     this.redraw();
   }
 
   private handlePanEnd(): void {
+    if (this.tool === 'pen' || this.tool === 'eraser') return;
     if (this.tool === 'crop') {
       const drag = this.cropDrag;
       this.cropDrag = undefined;
@@ -517,6 +976,43 @@ export struct ImageAnnotationEditor {
         continue;
       }
 
+      if (mark.kind === 'line') {
+        const p0 = mapPoint(mark.points[0]);
+        const p1 = mapPoint(mark.points[mark.points.length - 1]);
+        ctx.beginPath();
+        ctx.moveTo(p0.x, p0.y);
+        ctx.lineTo(p1.x, p1.y);
+        ctx.stroke();
+        continue;
+      }
+
+      if (mark.kind === 'ellipse') {
+        if (mark.points.length === 2) {
+          const p0 = mapPoint(mark.points[0]);
+          const p1 = mapPoint(mark.points[1]);
+          const cx = (p0.x + p1.x) / 2;
+          const cy = (p0.y + p1.y) / 2;
+          const rx = Math.max(1, Math.abs(p1.x - p0.x) / 2);
+          const ry = Math.max(1, Math.abs(p1.y - p0.y) / 2);
+          ctx.beginPath();
+          ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+          ctx.stroke();
+        } else {
+          const mappedEllipse: AnnotationPoint[] = [];
+          for (let j = 0; j < mark.points.length; j++) {
+            mappedEllipse.push(mapPoint(mark.points[j]));
+          }
+          ctx.beginPath();
+          ctx.moveTo(mappedEllipse[0].x, mappedEllipse[0].y);
+          for (let j = 1; j < mappedEllipse.length; j++) {
+            ctx.lineTo(mappedEllipse[j].x, mappedEllipse[j].y);
+          }
+          ctx.closePath();
+          ctx.stroke();
+        }
+        continue;
+      }
+
       if (mark.kind === 'arrow') {
         const p0 = mapPoint(mark.points[0]);
         const p1 = mapPoint(mark.points[mark.points.length - 1]);
@@ -533,10 +1029,25 @@ export struct ImageAnnotationEditor {
         continue;
       }
 
-      // Smooth pen stroke
+      // Smooth pen stroke with optional pressure/velocity width modulation
       const mapped: AnnotationPoint[] = [];
       for (let j = 0; j < mark.points.length; j++) {
         mapped.push(mapPoint(mark.points[j]));
+      }
+      const hasVarWidth = mark.widths !== undefined && mark.widths.length === mapped.length && mapped.length >= 2;
+      if (hasVarWidth && mark.widths) {
+        const widths = mark.widths;
+        for (let j = 1; j < mapped.length; j++) {
+          const prev = mapped[j - 1];
+          const curr = mapped[j];
+          const factor = (widths[j - 1] + widths[j]) * 0.5;
+          ctx.lineWidth = Math.max(1, strokeW * factor);
+          ctx.beginPath();
+          ctx.moveTo(prev.x, prev.y);
+          ctx.lineTo(curr.x, curr.y);
+          ctx.stroke();
+        }
+        continue;
       }
       ctx.beginPath();
       ctx.moveTo(mapped[0].x, mapped[0].y);
@@ -648,7 +1159,40 @@ export struct ImageAnnotationEditor {
       layout.scale,
       'vp'
     );
+
+    // Low-latency predicted ink preview tail while actively dragging a pen stroke
+    if (this.draftMark && this.draftMark.kind === 'pen' && this.predictedTail && this.draftMark.points.length > 0) {
+      const lastImg = this.draftMark.points[this.draftMark.points.length - 1];
+      const p0 = imagePixelToScreen(layout, lastImg, imgSize, this.state.turns);
+      const p1 = imagePixelToScreen(layout, this.predictedTail, imgSize, this.state.turns);
+      const lastFactor = this.draftMark.widths && this.draftMark.widths.length > 0
+        ? this.draftMark.widths[this.draftMark.widths.length - 1]
+        : 1;
+      ctx.save();
+      ctx.strokeStyle = annotationInkHex(this.draftMark.ink);
+      ctx.lineWidth = Math.max(1, this.draftMark.width * layout.scale * lastFactor);
+      ctx.lineCap = 'round';
+      ctx.globalAlpha = 0.72;
+      ctx.beginPath();
+      ctx.moveTo(p0.x, p0.y);
+      ctx.lineTo(p1.x, p1.y);
+      ctx.stroke();
+      ctx.restore();
+    }
+
     ctx.restore();
+
+    if (this.tool === 'eraser' && this.eraserCursor) {
+      const strokeVp = ANNOTATION_STROKE_WIDTHS[this.widthIndex] || ANNOTATION_STROKE_WIDTHS[1];
+      const ringR = Math.max(14, strokeVp * 3.2);
+      ctx.save();
+      ctx.strokeStyle = ANNOTATION_WHITE;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(this.eraserCursor.x, this.eraserCursor.y, ringR, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
 
     if (this.tool === 'crop') {
       this.drawCropOverlay(ctx, layout.crop);
@@ -743,16 +1287,23 @@ export struct ImageAnnotationEditor {
 
   private async doneAction(): Promise<void> {
     if (!this.pixels || this.exporting) return;
+    const uiContext = this.getUIContext();
+    const outName = this.outputFileName();
     this.exporting = true;
+    let pngBytes: ArrayBuffer | undefined = undefined;
     try {
-      const pngBytes = await this.renderExportPng();
+      pngBytes = await this.renderExportPng();
       Haptics.success();
-      this.onDone(pngBytes, 'image/png', this.outputFileName());
     } catch (_) {
       toastCenter.error(tr('image_editor_export_failed'));
     } finally {
       if (this.mounted) this.exporting = false;
     }
+    if (!pngBytes || !this.mounted) return;
+    const exportedBytes = pngBytes;
+    uiContext.runScopedTask(() => {
+      this.onDone(exportedBytes, 'image/png', outName);
+    });
   }
 
   private shapeLabel(shape: CropAspectRatio): string {
@@ -776,6 +1327,8 @@ export struct ImageAnnotationEditor {
         return tr('image_editor_tool_arrow');
       case 'pen':
         return tr('image_editor_tool_pen');
+      case 'eraser':
+        return tr('penkit_tool_eraser');
       case 'text':
         return tr('image_editor_tool_text');
       case 'crop':
@@ -791,6 +1344,8 @@ export struct ImageAnnotationEditor {
         return $r('sys.symbol.arrow_up_right');
       case 'pen':
         return $r('sys.symbol.scribble');
+      case 'eraser':
+        return $r('sys.symbol.xmark_circle_fill');
       case 'text':
         return $r('sys.symbol.textformat');
       case 'crop':
@@ -798,7 +1353,27 @@ export struct ImageAnnotationEditor {
     }
   }
 
-  @Builder topIconButton(glyph: Resource, label: string, enabled: boolean, id: string, action: () => void) {
+  private isTopActionEnabled(kind: 'cancel' | 'undo' | 'redo' | 'save'): boolean {
+    if (this.exporting) return false;
+    switch (kind) {
+      case 'cancel':
+        return true;
+      case 'undo':
+        return this.canUndo;
+      case 'redo':
+        return this.canRedo;
+      case 'save':
+        return this.pixelsReady;
+    }
+  }
+
+  @Builder topIconButton(
+    glyph: Resource,
+    label: string,
+    kind: 'cancel' | 'undo' | 'redo' | 'save',
+    id: string,
+    action: () => void
+  ) {
     Button({ type: ButtonType.Circle }) {
       SymbolGlyph(glyph)
         .fontSize('19vp')
@@ -808,8 +1383,8 @@ export struct ImageAnnotationEditor {
     .height(44)
     .padding(0)
     .backgroundColor(Colors.photoViewerControl)
-    .enabled(enabled)
-    .opacity(enabled ? 1 : 0.36)
+    .enabled(this.isTopActionEnabled(kind))
+    .opacity(this.isTopActionEnabled(kind) ? 1 : 0.36)
     .accessibilityText(label)
     .onClick(action)
     .id(id)
@@ -827,11 +1402,11 @@ export struct ImageAnnotationEditor {
 
   @Builder topBar() {
     Row({ space: Tokens.spaceS }) {
-      this.topIconButton($r('sys.symbol.xmark'), tr('cancel'), !this.exporting, 'image.editor.cancel', () => this.onCancel())
+      this.topIconButton($r('sys.symbol.xmark'), tr('cancel'), 'cancel', 'image.editor.cancel', () => this.onCancel())
       Blank()
-      this.topIconButton($r('sys.symbol.undo'), tr('undo'), this.canUndo && !this.exporting, 'image.editor.undo', () => this.undoAction())
-      this.topIconButton($r('sys.symbol.redo'), tr('image_editor_redo'), this.canRedo && !this.exporting, 'image.editor.redo', () => this.redoAction())
-      this.topIconButton($r('sys.symbol.share'), tr('image_editor_share'), !!this.pixels && !this.exporting, 'image.editor.save', () => {
+      this.topIconButton($r('sys.symbol.undo'), tr('undo'), 'undo', 'image.editor.undo', () => this.undoAction())
+      this.topIconButton($r('sys.symbol.redo'), tr('image_editor_redo'), 'redo', 'image.editor.redo', () => this.redoAction())
+      this.topIconButton($r('sys.symbol.share'), tr('image_editor_share'), 'save', 'image.editor.save', () => {
         void this.shareAction();
       })
       Button(tr('done'), { type: ButtonType.Capsule })
@@ -844,8 +1419,8 @@ export struct ImageAnnotationEditor {
         .fontWeight(FontWeight.Medium)
         .fontColor(Colors.onAction)
         .backgroundColor(Colors.action)
-        .enabled(!!this.pixels && !this.exporting)
-        .opacity(!!this.pixels && !this.exporting ? 1 : 0.45)
+        .enabled(this.pixelsReady && !this.exporting)
+        .opacity(this.pixelsReady && !this.exporting ? 1 : 0.45)
         .onClick(() => { void this.doneAction(); })
         .id('image.editor.done')
     }
@@ -912,7 +1487,7 @@ export struct ImageAnnotationEditor {
         .constraintSize({ minHeight: Tokens.controlBar })
         .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
         .backgroundColor(Colors.photoViewerControl)
-        .enabled(!!this.pixels && !this.exporting)
+        .enabled(this.pixelsReady && !this.exporting)
         .onClick(() => this.rotateLeftAction())
         .id('image.editor.rotate')
 
@@ -933,7 +1508,7 @@ export struct ImageAnnotationEditor {
         .constraintSize({ minHeight: Tokens.controlBar })
         .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
         .backgroundColor(Colors.photoViewerControl)
-        .enabled(!!this.pixels && !this.exporting)
+        .enabled(this.pixelsReady && !this.exporting)
         .bindMenu(this.shapeMenu())
         .accessibilityText(tr('image_editor_aspect'))
         .id('image.editor.shape')
@@ -949,7 +1524,7 @@ export struct ImageAnnotationEditor {
           .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
           .fontColor(Color.White)
           .backgroundColor(Colors.photoViewerControl)
-          .enabled(!!this.pixels && !this.exporting && !isFrameUnchanged(this.state))
+          .enabled(this.pixelsReady && !this.exporting && !isFrameUnchanged(this.state))
           .opacity(!isFrameUnchanged(this.state) ? 1 : 0.36)
           .onClick(() => this.resetFrameAction())
           .id('image.editor.reset')
@@ -960,21 +1535,21 @@ export struct ImageAnnotationEditor {
     } else {
       Row({ space: Tokens.spaceS }) {
         Scroll() {
-          Row({ space: Tokens.spaceS }) {
+          Row({ space: Tokens.spaceXs }) {
             ForEach([0, 1, 2, 3, 4, 5], (idx: number) => {
               Button({ type: ButtonType.Circle }) {
                 Circle()
-                  .width(26)
-                  .height(26)
+                  .width(22)
+                  .height(22)
                   .fill(ANNOTATION_INKS[idx])
                   .stroke(this.inkIndex === idx ? ANNOTATION_WHITE : ANNOTATION_SWATCH_IDLE_BORDER)
-                  .strokeWidth(this.inkIndex === idx ? 3 : 1)
+                  .strokeWidth(this.inkIndex === idx ? 2.5 : 1)
               }
-              .width(34)
-              .height(34)
+              .width(26)
+              .height(26)
               .padding(0)
               .backgroundColor(Color.Transparent)
-              .responseRegion(ButtonStyles.touchRegion(34))
+              .responseRegion(ButtonStyles.touchRegion(26))
               .accessibilityText(tr('image_editor_ink_' + String(idx)))
               .onClick(() => {
                 this.inkIndex = idx;
@@ -992,15 +1567,15 @@ export struct ImageAnnotationEditor {
           ForEach([0, 1, 2], (wIdx: number) => {
             Button({ type: ButtonType.Circle }) {
               Circle()
-                .width(wIdx === 0 ? 6 : wIdx === 1 ? 10 : 15)
-                .height(wIdx === 0 ? 6 : wIdx === 1 ? 10 : 15)
+                .width(wIdx === 0 ? 5 : wIdx === 1 ? 9 : 13)
+                .height(wIdx === 0 ? 5 : wIdx === 1 ? 9 : 13)
                 .fill(ANNOTATION_WHITE)
             }
-            .width(34)
-            .height(34)
+            .width(28)
+            .height(28)
             .padding(0)
             .backgroundColor(this.widthIndex === wIdx ? ANNOTATION_ACTIVE_PILL_BG : ANNOTATION_IDLE_PILL_BG)
-            .responseRegion(ButtonStyles.touchRegion(34))
+            .responseRegion(ButtonStyles.touchRegion(28))
             .accessibilityText(tr('image_editor_width_' + String(wIdx)))
             .onClick(() => {
               this.widthIndex = wIdx;
@@ -1016,11 +1591,90 @@ export struct ImageAnnotationEditor {
     }
   }
 
+  @Builder penkitBar() {
+    if (this.tool === 'pen' || this.tool === 'eraser' || this.stylusDetected) {
+      Scroll() {
+        Row({ space: Tokens.spaceXs }) {
+          Button({ type: ButtonType.Capsule }) {
+            Row({ space: Tokens.spaceXs }) {
+              SymbolGlyph($r('sys.symbol.wand_and_stars'))
+                .fontSize('15vp')
+                .fontColor([this.smartShapesEnabled ? Colors.onAction : Color.White])
+              Text(tr('penkit_smart_shapes'))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(this.smartShapesEnabled ? Colors.onAction : Color.White)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+          }
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+          .backgroundColor(this.smartShapesEnabled ? Colors.action : Colors.photoViewerControl)
+          .enabled(this.pixelsReady && !this.exporting)
+          .accessibilityText(tr('penkit_smart_shapes'))
+          .onClick(() => this.toggleSmartShapes())
+          .id('image.editor.penkit.shapes')
+
+          Button({ type: ButtonType.Capsule }) {
+            Row({ space: Tokens.spaceXs }) {
+              SymbolGlyph($r('sys.symbol.hand_raised_fingers_spread'))
+                .fontSize('15vp')
+                .fontColor([this.palmRejectionEnabled ? Colors.onAction : Color.White])
+              Text(tr('penkit_palm_rejection'))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(this.palmRejectionEnabled ? Colors.onAction : Color.White)
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+          }
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+          .backgroundColor(this.palmRejectionEnabled ? Colors.action : Colors.photoViewerControl)
+          .enabled(this.pixelsReady && !this.exporting)
+          .accessibilityText(tr('penkit_palm_rejection'))
+          .onClick(() => this.togglePalmRejection())
+          .id('image.editor.penkit.palm')
+
+          if (this.stylusDetected) {
+            Button({ type: ButtonType.Capsule }) {
+              Row({ space: Tokens.spaceXs }) {
+                SymbolGlyph($r('sys.symbol.square_and_pencil'))
+                  .fontSize('15vp')
+                  .fontColor([Color.White])
+                Text(tr('penkit_stylus_active') + ' · ' + this.toolTitle(this.tool))
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Color.White)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+            }
+            .constraintSize({ minHeight: Tokens.controlBar })
+            .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+            .backgroundColor(Colors.photoViewerControl)
+            .enabled(this.pixelsReady && !this.exporting)
+            .onClick(() => this.handleBarrelDoubleTap(Date.now()))
+            .id('image.editor.penkit.mode')
+          }
+        }
+      }
+      .width('100%')
+      .padding({ left: Tokens.inset, right: Tokens.inset })
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+    }
+  }
+
   @Builder toolsRow() {
     Row({ space: Tokens.spaceS }) {
       Scroll() {
         Row({ space: Tokens.spaceXs }) {
-          ForEach(['box', 'arrow', 'pen', 'text', 'crop'], (item: AnnotationTool) => {
+          ForEach(['box', 'arrow', 'pen', 'eraser', 'text', 'crop'], (item: AnnotationTool) => {
             Button({ type: ButtonType.Capsule }) {
               Row({ space: Tokens.spaceXs }) {
                 SymbolGlyph(this.toolSymbol(item))
@@ -1038,7 +1692,7 @@ export struct ImageAnnotationEditor {
             .constraintSize({ minHeight: Tokens.controlBar })
             .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
             .backgroundColor(this.tool === item ? Colors.action : Colors.photoViewerControl)
-            .enabled(!!this.pixels && !this.exporting)
+            .enabled(this.pixelsReady && !this.exporting)
             .accessibilityText(this.toolTitle(item))
             .onClick(() => this.selectTool(item))
             .id('image.editor.tool.' + item)
@@ -1058,7 +1712,7 @@ export struct ImageAnnotationEditor {
       .height(44)
       .padding(0)
       .backgroundColor(Colors.photoViewerControl)
-      .enabled(!!this.pixels && !this.exporting && this.state.marks.length > 0)
+      .enabled(this.pixelsReady && !this.exporting && this.state.marks.length > 0)
       .opacity(this.state.marks.length > 0 ? 1 : 0.36)
       .accessibilityText(tr('clear'))
       .onClick(() => this.clearMarksAction())
@@ -1087,9 +1741,16 @@ export struct ImageAnnotationEditor {
             if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
               this.canvasWidth = w;
               this.canvasHeight = h;
+              this.penkit?.configureInstantShape(
+                w,
+                h,
+                DEFAULT_SHAPE_HOLD_MS,
+                (ev: NativeRecognizedShapeEvent): void => this.handleNativeShapeRecognized(ev)
+              );
               this.redraw();
             }
           })
+          .onTouch((event: TouchEvent) => this.handleCanvasTouch(event))
           .gesture(
             GestureGroup(
               GestureMode.Exclusive,
@@ -1102,6 +1763,22 @@ export struct ImageAnnotationEditor {
             )
           )
           .id('image.editor.canvas')
+
+        if (this.penkitStatusText) {
+          Text(this.penkitStatusText)
+            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Color.White)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+            .borderRadius(Tokens.radiusCapsule)
+            .backgroundColor(Colors.photoViewerControl)
+            .position({ x: Tokens.inset, y: Tokens.spaceS })
+            .id('image.editor.penkit.status')
+        }
 
         if (this.loading || this.exporting) {
           LoadingProgress()
@@ -1122,6 +1799,7 @@ export struct ImageAnnotationEditor {
       .clip(true)
 
       this.inlineTextBar()
+      this.penkitBar()
       this.optionsRow()
       this.toolsRow()
     }

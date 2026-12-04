@@ -579,7 +579,7 @@ func TestIndexRowReuseMatchesFullPath(t *testing.T) {
 		func(r *proto.Session, n int) { r.UpdatedAt = r.UpdatedAt.Add(time.Second) },
 		func(r *proto.Session, n int) {
 			wake := base.Add(time.Hour)
-			r.Work = []*proto.WorkState{nil, {Phase: "blocked", On: "external", WakeAt: &wake}, {Phase: "blocked", On: "user", Wait: "answer"},
+			r.Work = []*proto.WorkState{nil, {Phase: "blocked", On: "external", WakeAt: wake}, {Phase: "blocked", On: "user", Wait: "answer"},
 				{Phase: "done", Line: strings.Repeat("w", 181)}}[n%4]
 		},
 		func(r *proto.Session, n int) {

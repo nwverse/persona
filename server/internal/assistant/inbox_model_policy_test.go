@@ -31,6 +31,8 @@ type policyExtensions struct {
 	read       map[string]bool
 	connectors map[string]bool
 	calls      []string
+	results    map[string]proto.ToolResult
+	afterCall  func()
 }
 
 func (e *policyExtensions) ConnectorTool(name string) bool {
@@ -51,6 +53,12 @@ func (e *policyExtensions) CallTool(_ context.Context, _, _, name string, _ json
 		return proto.ToolResult{}, false
 	}
 	e.calls = append(e.calls, name)
+	if e.afterCall != nil {
+		e.afterCall()
+	}
+	if result, ok := e.results[name]; ok {
+		return result, true
+	}
 	return proto.TextResult("read "+name, false), true
 }
 

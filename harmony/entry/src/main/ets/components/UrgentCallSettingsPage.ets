@@ -32,6 +32,7 @@ import { tr, trError } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 import { ClientModel } from '../models/ClientModel';
 import { toastCenter } from '../models/ToastCenter';
+import { urgentCallCenter } from '../models/UrgentCallCenter';
 import { Wire } from '../models/Wire';
 import { Haptics } from '../platform/Haptics';
 import { HttpFailure } from '../platform/HubTransport';
@@ -224,8 +225,13 @@ export struct UrgentCallSettingsPage {
       );
       if (!this.mounted || !this.active || this.model !== owner || !owner.owns(generation, scope)) return;
       const devices = Wire.number(raw, 'devices', 0);
+      const callObj = Wire.object(raw, 'call');
+      const callId = Wire.text(callObj, 'id').trim();
       if (devices > 0) {
         toastCenter.success(tr('urgent_call_test_sent').replace('{count}', String(devices)));
+        if (owner.demo && callId) {
+          urgentCallCenter.ringIncoming(owner, callId).catch(() => {});
+        }
       } else {
         toastCenter.info(tr('urgent_call_test_no_devices'));
       }

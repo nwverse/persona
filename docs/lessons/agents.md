@@ -39,9 +39,14 @@ entry where the owner answered. Follow the persisted ask through the shared task
 answer's recorded provenance before attributing an incident. A later decision proves that an answer was recorded;
 it does not identify the entry point without that provenance.
 
-When inferring a missing question from prose, a tool call alone is not successful card delivery. Test rejected
-calls, quotes, code and rhetorical questions. Treat background input separately from an owner reply, and never
-turn inferred wording into generated choices, a default decision or authority delegated to another agent.
+Prose recognition is suitable for optional assistant guidance, not inferred user obligations (#21623).
+Skip headings as well as quotes, code and rhetorical questions. A tool call alone does not prove successful
+structured delivery; test failed results separately. When removing a persisted fallback, retire it before both
+hub-card and database restoration, and verify that neither interactions nor pending-work projections retain it.
+
+Cancelling durable history alone does not remove a card already restored into the fleet's pending set (#21622).
+Retire that live occurrence too, then verify the decorated session state and pending count before running the next
+`fresh_each_run` repetition. Preserve genuine approvals: fresh sessions must not bypass their busy guard.
 
 ## A socket blip must not drop a Claude pane the process still names (#20471)
 
@@ -99,6 +104,16 @@ placeholders after joining wrapped rows, and preserve text that only starts with
 ## A missing queue receipt leaves delivery unknown (#17444)
 
 Fall back to steering after an explicit queue rejection. A lost or incomplete receipt may follow a persisted submission, so steering then can deliver a duplicate.
+
+## Native queue acceptance is not transcript delivery (#21040)
+
+A successful send can carry `queued: true`; move that input into the existing queue presentation rather than a sent
+bubble. Rebuild external Codex queues from their persistent home on each inventory pass, retaining duplicates and
+order. A failed read is not consumption. Explicitly disable queue editing and send-now when the native integration
+only supports enqueueing; absent capabilities can enable legacy client defaults.
+A bounded history-scan fallback must retain the last confirmed native queue and explicit unsupported queue-control
+flags. Rebuilding only identity/live status makes exact-session reloads intermittently erase pending input even
+though Codex still persists it. A successful inventory read, not an unavailable home, clears consumed input.
 
 ## A held Codex rollout needs its engine's pane identity (#17406)
 
@@ -1585,6 +1600,12 @@ keeps the conversation working. An idle summary must cover the latest meaningful
 done. Missing or unavailable summaries leave unfinished history unknown. Test the gap after narration and before the next tool
 step, plus stale idle summaries, actual completion and unavailable stores, through the normal runtime inventory protocol.
 
+## Antigravity Desktop discovery must carry its data directory
+
+Use the selected hub's directory for transcripts, settings and summaries unless a directory was explicit; close the old summary store.
+Forward the runtime wire's `mime` on starts and sends. Retry interaction delivery through hub discovery, releasing failed
+deliveries so waiting steps can be asked again; successful replies stay claimed until Desktop advances.
+
 ## Runtime close is independent of terminal access (#3507)
 
 A runtime can implement `session.close` while exposing no terminal controls. Carry its declared close capability to the
@@ -1620,6 +1641,10 @@ settlement, and count each exported report once. A worker replacement stops ever
 so both the immediate recovery and the next request must check all loaded sessions before replacing it.
 
 ## Active Antigravity turns can exhaust the transcript cache (#21350)
+
+An async prefix check is not a cache lease. If eviction wins while the check waits, return the validated snapshot to its
+caller without putting it back outside the admission path. Watched and live exports can exceed the ordinary raw-byte quota
+but still share the global parsed-history limit. Reapply the ordinary quota when neither protection remains (#21696).
 
 Measure transcript bytes read as well as disk I/O. Repeated reads from the page cache still spend CPU on parsing and
 hashing. Share one export snapshot within a poll, and reuse wake detection while its steps are unchanged. Give active
@@ -2046,6 +2071,15 @@ A read-only session skips card creation, but must not skip evidence validation. 
 results with no grounded question or authorization link before storing them and when displaying old records.
 Otherwise a guess appears as "Awaiting your reply" with nothing in the chat to answer.
 
+## A whether-word is not a question to the user (#22188)
+
+要不要 and 是否… ask a yes-or-no question, but they also make an indirect one inside a statement: "要不要返工，由负责人决定。"
+says whether to redo the work is the person in charge's call. Read as a saying that hands a decision over, it put
+sessions that only reported someone else's decision in Awaiting Reply, and before #22124 the same words opened a card in
+an assistant conversation. Before a word marks a wait on the user, check that the sentence leaves the decision to the
+user (a question mark, a second-person hand-over, or no other decider named), and keep the user's own names
+(你 / 您 / 主人 / 用户) as asking, so narrowing one false positive does not drop a real question.
+
 ## A herdr pane's title is its terminal's, and agy sets none (#13639)
 
 herdr reports the title the program in a pane gives its terminal. agy gives none, so an agy pane's row kept the
@@ -2081,6 +2115,11 @@ otherwise a row arriving between those reads can leave an incomplete list cached
 `Service.Start`, returning the requested prepare directory and delaying only the node reply and session publication.
 
 ## Isolating a real agy, and when its language server starts (#16311)
+
+Native hook plugins belong under the runtime's config directory; resolve a global hooks-file symlink only when cleaning
+up legacy groups. Resolving it before deriving the plugin path installs plugins into a dotfiles checkout (#22019).
+Tool observations use native matcher groups and preserve turn lifecycle evidence. Prefer a stable hook binary only
+when it is the same file as the current binary; uninstall the owned plugin even when legacy JSON is malformed (#22019).
 
 `ANTIGRAVITY_CLI_CONFIG_DIR` does not isolate agy 1.5.18: an agy started with it set to an empty directory still
 wrote `log/cli-*.log` into `~/.gemini/antigravity-cli` and answered `session/list` with the real conversations. To

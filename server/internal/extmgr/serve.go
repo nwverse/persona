@@ -76,6 +76,7 @@ func (h *Manager) Run(ctx context.Context) error {
 	h.sendReport()
 	go h.inboxManagerConnected() // the assistant is here: its inbox gets a full round now, as when it connected to the hub
 	<-ctx.Done()
+	h.stopIPhoneFollowups()
 	if h.extensions != nil {
 		h.extensions.agentSkillsState.stop() // no round tried again by a manager that is going (agent_skills.go)
 	}
@@ -855,6 +856,7 @@ func (h *Manager) ConnectorTool(name string) bool {
 }
 
 // InboxVisibilityPreflight reports the provider's explicit visibility-enforcement declaration without running the tool.
+// The assistant uses it for both the provider preflight and the independent post-result filtering boundary.
 func (h *Manager) InboxVisibilityPreflight(name string) bool {
 	return h.connectors != nil && h.connectors.InboxVisibilityPreflight(name)
 }

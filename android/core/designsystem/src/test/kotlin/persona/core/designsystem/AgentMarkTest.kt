@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsActions
@@ -17,10 +18,12 @@ import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
+import org.xmlpull.v1.XmlPullParser
 import persona.core.contracts.Session
 
 /** Which mark an agent's row draws and whether it carries the command line's </> badge (#6390), as iOS and the web. */
@@ -236,5 +239,75 @@ class AgentMarkTest {
             PersonaTheme { JAgentMark(hosted, size = Tokens.Size.icon + Tokens.Space.Standard.xxs, showEngineBadge = true) }
         }
         rule.onAllNodesWithContentDescription("Claude Code · Orca", useUnmergedTree = true).assertCountEquals(1)
+    }
+
+    @Test fun antigravityDesktopKeepsOwnMarkAcrossGeminiModel() {
+        assertEquals(AgentMarkKind.Antigravity, knownAgentMark("antigravity-desktop"))
+        assertEquals(AgentMarkKind.Antigravity, knownAgentMark("Antigravity Desktop"))
+
+        val labeled = session(agent = "antigravity-desktop", label = "Antigravity Desktop", model = "gemini-4-neon-xhigh").agentMark!!
+        assertEquals(AgentMarkKind.Antigravity, labeled.kind)
+        assertEquals("Antigravity Desktop", labeled.name)
+
+        val unlabeled = session(agent = "antigravity-desktop", model = "gemini-4-neon-xhigh").agentMark!!
+        assertEquals(AgentMarkKind.Antigravity, unlabeled.kind)
+        assertEquals("antigravity-desktop", unlabeled.name)
+    }
+
+    @Test fun allBrandAndEngineVectorDrawablesUseAndroidSafeArcSyntax() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val resources = context.resources
+        val androidNs = "http://schemas.android.com/apk/res/android"
+        val expectedArity = mapOf('m' to 2, 'l' to 2, 'h' to 1, 'v' to 1, 'c' to 6, 's' to 4, 'q' to 4, 't' to 2, 'a' to 7, 'z' to 0)
+        val cmdRegex = Regex("[A-Za-z][^A-Za-z]*")
+        val floatRegex = Regex("""-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?""")
+        val resIds = buildSet {
+            for (kind in AgentMarkKind.entries) {
+                add(kind.drawable)
+                add(kind.darkDrawable)
+            }
+            for (engine in KnownHostingEngine.entries) {
+                add(engine.lightDrawable)
+                add(engine.darkDrawable)
+            }
+        }
+        for (resId in resIds) {
+            val resName = resources.getResourceEntryName(resId)
+            var pathCount = 0
+            resources.getXml(resId).use { parser ->
+                while (parser.eventType != XmlPullParser.END_DOCUMENT) {
+                    if (parser.eventType == XmlPullParser.START_TAG && parser.name == "path") {
+                        val pathData = parser.getAttributeValue(androidNs, "pathData")
+                        assertTrue("$resName path missing android:pathData", !pathData.isNullOrBlank())
+                        pathCount++
+                        val nodes = PathParser().parsePathString(pathData!!).toNodes()
+                        assertTrue("$resName failed Compose PathParser", nodes.isNotEmpty())
+                        for (match in cmdRegex.findAll(pathData)) {
+                            val segment = match.value
+                            val op = segment[0].lowercaseChar()
+                            val arity = expectedArity[op]
+                            assertTrue("$resName unknown command '$op'", arity != null)
+                            val nums = floatRegex.findAll(segment.substring(1)).map { it.value }.toList()
+                            if (arity == 0) {
+                                assertEquals("$resName command '$op' expected no args", 0, nums.size)
+                            } else {
+                                assertTrue("$resName command '$op' has invalid arg count ${nums.size}: $segment",
+                                    nums.isNotEmpty() && nums.size % arity!! == 0)
+                            }
+                            if (op == 'a') {
+                                for (i in nums.indices step 7) {
+                                    assertTrue("$resName arc large-arc-flag must be '0' or '1' (got '${nums[i + 3]}')",
+                                        nums[i + 3] == "0" || nums[i + 3] == "1")
+                                    assertTrue("$resName arc sweep-flag must be '0' or '1' (got '${nums[i + 4]}')",
+                                        nums[i + 4] == "0" || nums[i + 4] == "1")
+                                }
+                            }
+                        }
+                    }
+                    parser.next()
+                }
+            }
+            assertTrue("$resName had no <path> elements", pathCount > 0)
+        }
     }
 }

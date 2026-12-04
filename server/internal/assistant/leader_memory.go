@@ -50,11 +50,8 @@ func (s *Service) leaderBoundProject(ctx context.Context, session string) (slug,
 	}
 	slug, name = d.Project, d.Project
 	if e, err := s.kbGet(ctx); err == nil && e != nil {
-		for _, p := range e.Store.Projects() {
-			if p.Slug == slug && strings.TrimSpace(p.Name) != "" {
-				name = oneLine(p.Name)
-				break
-			}
+		if p, ok := kbProjectBySlug(e, slug); ok && strings.TrimSpace(p.Name) != "" {
+			name = oneLine(p.Name)
 		}
 	}
 	return slug, name
@@ -245,7 +242,7 @@ func (s *Service) scopedLedgerUserDecisions(ctx context.Context, machine, sessio
 		if e.By != "user" || e.Status != "active" {
 			continue
 		}
-		if e.ExpiresAt != nil && !e.ExpiresAt.After(now) {
+		if !e.ExpiresAt.IsZero() && !e.ExpiresAt.After(now) {
 			continue
 		}
 		if main {

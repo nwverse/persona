@@ -21,12 +21,14 @@
 - Leads own their tasks and escalate `needs_user` to main. Main picks leads; `agent_transfer` persists the choice. `supervisor` is an optional leader id (`assistant.leaders`) chosen by main; omitted, the planning lead or main supervises. Use `supervision_policy` for incompatible leads.
 - `role`: `worker`, or `leader` when its Agent starts and reviews direct workers. A leader can plan and review its direct workers.
 - `ultracode`: large tasks only (Claude Code 2.1.284+ multi-agent); false for small ones; never mention it in the prompt or title.
+- `agy_mode`: Antigravity (`agy`) execution mode (`""`, `boost`, `goal`, `teamwork`), injected as a byte-0 slash command (`/boost `, `/goal `, `/teamwork `) on the first prompt for `agy` starts only; pass `""` to opt out of a `start_defaults` rule. Never applies to non-`agy` engines, `origin:inbox` or guest sessions; `start_defaults` never auto-enables `teamwork` on read-only or lightweight tasks.
 - `multi_issue_report`: only for a report investigating several issues; the task needs a findings list before it can be parked or closed.
 
 ## Read-only and edits
 
 - Edits need `readonly=false` and write permission. `readonly: true` adds 「本任务只读：不改项目文件、不提交、不对外写入」 to the brief.
 - With `readonly`, Claude and agy run with `bypassPermissions`, Codex uses `plan` unless `assistant.readonly_mode=prompt`, and pi and cursor refuse.
+- On `continues`, a `plan` predecessor stays `plan` for read-only work (even in prompt mode); when `permission` is omitted, `bypassPermissions` carries over only to an allow-all target (Claude/agy), while Codex keeps `plan` (or `default` in prompt mode).
 - `work_mode` (new task only): `execute`, `research` or `coordinate`; defaults to `research` for read-only and `execute` otherwise.
 - Respect an organization's read-only refusals.
 

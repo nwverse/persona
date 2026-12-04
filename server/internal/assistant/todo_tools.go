@@ -126,7 +126,7 @@ func (s *Service) toolTodoListFor(ctx context.Context, self string, args json.Ra
 	var list []Todo
 	s.todos.mu.RLock()
 	for _, t := range s.todos.todos {
-		list = append(list, formatTodo(copyTodoLocked(t)))
+		list = append(list, formatOwnedTodo(copyTodoLocked(t)))
 	}
 	s.todos.mu.RUnlock()
 	list = slices.DeleteFunc(list, func(t Todo) bool {
@@ -867,7 +867,7 @@ func (s *Service) toolTodoArg(args json.RawMessage) (Todo, error) {
 	if !ok {
 		return Todo{}, fmt.Errorf("no to-do %q: todo_list has their ids", a.ID)
 	}
-	return formatTodo(t), nil
+	return formatOwnedTodo(t), nil
 }
 
 // openTodoLike is an open todo with this title, the due date of plan and its project: a create retried (or a list of
@@ -883,7 +883,7 @@ func (s *Service) openTodoLike(title, kind string, plan db.TodoEdit) (Todo, bool
 	for _, t := range s.todos.todos {
 		if t.DoneAt == nil && t.Kind == kind && strings.TrimSpace(t.Title) == title && t.DueDate == probe.DueDate && t.Project == probe.Project &&
 			(t.DueAt == nil) == (probe.DueAt == nil) && (t.DueAt == nil || t.DueAt.Equal(*probe.DueAt)) {
-			return formatTodo(copyTodoLocked(t)), true
+			return formatOwnedTodo(copyTodoLocked(t)), true
 		}
 	}
 	return Todo{}, false

@@ -31,8 +31,9 @@ type weeklyReviewWordsStore interface {
 
 var _ weeklyReviewWordsStore = (*db.DB)(nil)
 
-// OwnerWords reads the search index, which holds the conversations of the assistant's own space; the conversations an
-// extension may not see (those hidden for health, ownConversations) are left out too.
+// OwnerWords reads the search index, which holds the conversations of the assistant's own space and of their user turns
+// only the owner's words, never what Persona delivered there for someone else (chatsearch.IndexText, #22046); the
+// conversations an extension may not see (those hidden for health, ownConversations) are left out too.
 func (p weeklyReviewPort) OwnerWords(ctx context.Context, from, to time.Time, limit int) ([]modapi.WeeklyReviewWords, error) {
 	st, ok := p.s.store().(weeklyReviewWordsStore)
 	if !ok || st == nil {
@@ -101,6 +102,44 @@ func (p weeklyReviewPort) AgentLines(ctx context.Context, from, to time.Time, li
 	slices.SortStableFunc(out, func(a, b modapi.WeeklyReviewAgentLine) int { return a.At.Compare(b.At) })
 	if len(out) > limit {
 		out = out[:limit]
+	}
+	return out, nil
+}
+
+// OwnerAgentWords reads the owner's own messages to their Agents off the work events (owner_agent_words.go, kept 30
+// days), each Agent named as its session is now. Assistant conversations and every space's sessions (Health among
+// them) are left out, as AgentLines leaves them out.
+func (p weeklyReviewPort) OwnerAgentWords(ctx context.Context, from, to time.Time, limit int) ([]modapi.WeeklyReviewAgentWords, error) {
+	st := p.s.workDB()
+	if st == nil {
+		return nil, errors.New("no database on this hub")
+	}
+	events, err := st.WorkEvents(ctx, from)
+	if err != nil {
+		return nil, err
+	}
+	var out []modapi.WeeklyReviewAgentWords
+	for _, e := range events {
+		if e.Kind != ownerAgentInputEvent || e.At.Before(from) || !e.At.Before(to) {
+			continue
+		}
+		text := ownerAgentInputText(e.Detail)
+		if text == "" {
+			continue
+		}
+		c, ok := p.s.nodeSession(e.MachineID, e.SessionID)
+		if !ok || c.Assistant || runSpace(c) != "" {
+			continue
+		}
+		// The devices' rows do not mark the assistant's conversations: its machine knows them by their directory.
+		if m, found := p.s.fleetMachine(e.MachineID); found && m.isAssistant(c) {
+			continue
+		}
+		out = append(out, modapi.WeeklyReviewAgentWords{At: e.At, Agent: ownTitle(c), Dir: c.Cwd, Text: textfmt.Clip(text, weeklyReviewWordsMax)})
+	}
+	slices.SortStableFunc(out, func(a, b modapi.WeeklyReviewAgentWords) int { return a.At.Compare(b.At) })
+	if len(out) > limit {
+		out = out[len(out)-limit:]
 	}
 	return out, nil
 }

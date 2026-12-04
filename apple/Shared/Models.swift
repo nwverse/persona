@@ -2110,6 +2110,8 @@ nonisolated struct UndeliveredMessage: Codable, Hashable, Sendable, Identifiable
     var nextAt: Date? = nil
     var error: String? = nil
     var deleteOnly: Bool? = nil
+    /// True when waiting behind active conversation work (busy, compacting, or earlier queued messages).
+    var queued: Bool? = nil
     /// An Agent message held by its computer's manager. Its error is the complete status line.
     var computer: String? = nil
 
@@ -2123,11 +2125,12 @@ nonisolated struct UndeliveredMessage: Codable, Hashable, Sendable, Identifiable
 
     /// The hub's names (`proto.UndeliveredMessage`): one enum, #10775 (`delete_only`) and #10440 (`next_at`) each added one.
     private enum CodingKeys: String, CodingKey {
-        case id, text, images, at, state, attempts, error, computer
+        case id, text, images, at, state, attempts, error, queued, computer
         case nextAt = "next_at", deleteOnly = "delete_only"
     }
 
     var gaveUp: Bool { state == "failed" }
+    var isQueued: Bool { queued == true && !gaveUp }
     var canRetry: Bool { gaveUp && deleteOnly != true }
 
     /// The row's kept messages to draw: not one the transcript has (`landed`: its items' client_msg_ids) nor one this
