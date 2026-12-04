@@ -19,6 +19,9 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/commandgate"
+	"github.com/nwverse/persona/server/internal/assistant/handoffstats"
+	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
@@ -125,6 +128,7 @@ type Service struct {
 	a2aWake            chan struct{}
 	a2aLogicalWrites   chan struct{}
 	a2aWakes           a2aWakeBook
+	a2aInTurn          a2aInTurnBook // children's reports for the parent's next tool call (a2a_inturn.go)
 	history            conversationHistoryBook
 	notifs             notificationBook
 	branches           branchBook
@@ -351,7 +355,7 @@ type Service struct {
 	origins          originBook             // origins.go
 	guests           guestBook              // guest.go
 	relays           relayBook              // conversations.go
-	quietMessages    quietMessageBook       // quiet_messages.go: external quiet note rate limiting
+	quietMessages    keptwatch.RateBook     // quiet_messages.go: external quiet note rate limiting
 	eventLaunches    sync.Map               // event ID to systemEventLaunchWait
 	chatReplies      chatReplyBook          // chat_reply.go: what conversations that wrote as the user were told of the chats
 	wakeOns          wakeOnBook             // schedule_wake_on.go: the chats follow-ups wait on for a reply
@@ -574,11 +578,9 @@ type Service struct {
 	sockets   sync.Once
 	socketMux *http.ServeMux
 	// navMu: one change of the user's navigation choices at a time, each read and written whole (navigation.go)
-	navMu               sync.Mutex
-	idleArchiveAudit    idleArchiveAuditBook   // agent_archive_idle.go: audited guarded idle archive-and-close records
-	commandGate         commandGatePolicyCache // command_gate_reload.go: file-only assistant.command_gate cache
-	commandGateWake     chan struct{}
-	commandGateInterval time.Duration // tests override defaultCommandGateReloadInterval
+	navMu            sync.Mutex
+	idleArchiveAudit idleArchiveAuditBook   // agent_archive_idle.go: audited guarded idle archive-and-close records
+	commandGate      *commandgate.Component // assistant/commandgate: the file-only assistant.command_gate policy
 }
 
 var _ Handler = (*Service)(nil)
@@ -591,8 +593,7 @@ func New(o Options) *Service {
 	s := &Service{moduleSwitch: moduleswitch.Off(o.ModulesOff...), hub: o.Hub, logf: o.Logf, mux: http.NewServeMux(), epoch: randomHex(8), tasks: newTasksState(), born: time.Now(),
 		devs: o.Devices, trustSrc: o.Trust, agentDirs: o.AgentDirs, herdrSessions: o.HerdrSessions, orcaChats: o.OrcaChats, id: o.ID, build: o.Build, repositoryConfig: o.RepositoryConfig, urgentWake: make(chan struct{}, 1),
 		machineHandoffWake: make(chan struct{}, 1), a2aWake: make(chan struct{}, 1), a2aLogicalWrites: make(chan struct{}, 4),
-		commandGateWake: make(chan struct{}, 1),
-		devicesList:     devicesListCache{ttl: devicesListTTL, now: time.Now}}
+		devicesList: devicesListCache{ttl: devicesListTTL, now: time.Now}}
 	s.knowledge = newKnowledge(s, o.KB) // the knowledge base (knowledge_wire.go); it opens when first needed
 	if o.SpeakerTurnsImport {
 		s.speakerTurnsImport.Store(true)
@@ -614,9 +615,7 @@ func New(o Options) *Service {
 	if s.logf == nil {
 		s.logf = func(string, ...any) {}
 	}
-	if s.repositoryConfig != "" {
-		s.commandGate.read(s.repositoryConfig, false, s.logf)
-	}
+	s.commandGate = commandgate.New(commandGateHost{s})
 	s.expireSupervisionHolds(context.Background(), time.Now())
 	// The kept old keys too while a rotation keeps them (keyrotate.go).
 	s.models.secret = secretkey.NewWithFallback(o.SecretKey)
@@ -679,6 +678,7 @@ func New(o Options) *Service {
 	s.skillImportRoutes()
 	s.readinessRoutes()
 	s.availabilityRoutes()
+	s.handle(assistantwire.RouteHandoffLatency, handoffstats.Handler(s.location, func() any { return s.workDB() }, s.handoffsPending))
 	s.interactiveTurnWake = make(chan struct{}, 2)
 	s.startRoutes()
 	s.skillRoutes()
@@ -694,6 +694,7 @@ func New(o Options) *Service {
 	reg.Register(externalSourceRoutes{service: s})
 	reg.Register(externalWatchRoutes{service: s})
 	reg.Register(integrationRoutes{s: s})
+	reg.Register(ownerWordsModule{s: s}) // owner_messages, a component of its own (owner_agent_words.go)
 	s.resourceRoutes()
 	s.repositoryRoutes()
 	s.repoMirrorRoutes()
@@ -1194,14 +1195,7 @@ func (s *Service) sessionState(ctx context.Context, machine, id string) (proto.S
 
 // devices are the user's machines.
 func (s *Service) devices(ctx context.Context) []Device {
-	if memo := taskViewMemoFrom(ctx); memo != nil {
-		memo.deviceOnce.Do(func() {
-			memo.devices, _, _ = s.devicesAndPhone(ctx)
-		})
-		return memo.devices
-	}
-	devices, _, _ := s.devicesAndPhone(ctx)
-	return devices
+	return slices.Clone(s.deviceInventory(ctx).Devices)
 }
 
 // device is the machine by id; false when the hub has none.

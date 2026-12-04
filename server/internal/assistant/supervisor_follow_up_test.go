@@ -30,7 +30,7 @@ func TestSupervisorFollowUpSurvivesUserCheckAndRestart(t *testing.T) {
 			if len(signals) != 1 || signals[0].Kind != sigIdle {
 				t.Fatalf("missing decision wake: %+v", signals)
 			}
-			if supervisionTriageEligible(signals[0]) || !supervisionBatchImmediate(signals[0]) || turnSignalKind(signals[0]) {
+			if supervisionTriageEligible(signals[0]) || !signals[0].immediate() || turnSignalKind(signals[0]) {
 				t.Fatal("decision backstop treated as routine or a judged turn")
 			}
 			if routineSupervisionSuppressed(todo, signals[0], now) {

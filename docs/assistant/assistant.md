@@ -2031,8 +2031,9 @@ other conversations) goes through one per-conversation queue (`assistant.relay`,
 - **Nothing hangs.** A message that waits on a decision is held for a present owner at most 5 minutes from when it queued
   (`relayDecisionMax`, the time a card stays on one rung, `askHoldFor`), however long the owner keeps talking. These are a
   late `ask_user` answer, a supervision message carrying a signal somebody waits on (the queued message's `urgent`,
-  `waitsOnDecision`: the signals supervision sends in its 2-minute gap, `docs/assistant/unified-entry.md` "Supervision",
-  except `started` and a `report` that is neither a question nor blocked, which are told soon but wait on nobody), and a
+  `waitsOnDecision`: the Return and Decision signals supervision sends at once, `docs/assistant/unified-entry.md`
+  "Supervision", except work handed back with its result (`review`, `started`, `agent_send_replies` and a `report` that
+  is neither a question nor blocked), which is told at once but waits on nobody), and a
   task notice of state `needs`, `interrupted` or `failed`.
 - **What ends the hold.** A timer per conversation drains its queue when the first hold ends. The supervision tick (30
   seconds) rechecks queued conversations even when a hold timer still exists: the timer may reflect an owner turn
@@ -2240,10 +2241,11 @@ operation then read as accepted and the bubble waited for the transcript and wen
   `(caller, target)` and 30 per caller per 10 minutes), honest `expires_at` receipts, and protected-space isolation for
   scoped callers.
 - **Per-sender wake cap and deferred wakes** (#13888, #14352, `server/internal/assistant/conversation_fanout.go`,
-  `server/internal/assistant/delayed_waits.go`). To keep one broadcast from waking every leader at once, a sender may
-  immediately wake at most `fanoutWide - 1` (2) distinct conversations within `fanoutWindow` (10 min); a conversation
-  already woken in the window and a `quote` of the owner's request still wake immediately. Wake-intended messages past
-  the cap are kept in `relayState.Later` (`DeferredWake: true`) and get a durable deferred wake in
+  `server/internal/assistant/delayed_waits.go`; the window and the queue order are
+  `server/internal/assistant/keptwatch`). To keep one broadcast from waking every leader at once, a sender may
+  immediately wake at most `keptwatch.Wide - 1` (2) distinct conversations within `keptwatch.Window` (10 min); a
+  conversation already woken in the window and a `quote` of the owner's request still wake immediately. Wake-intended
+  messages past the cap are kept in `relayState.Later` (`DeferredWake: true`) and get a durable deferred wake in
   `assistant.delayed_waits` (`conversation_fanout_wake`) at the back of the sender's wake queue. The tool answer states
   plainly that the message was kept and will wake the receiver automatically in about N minutes. When its window slot
   opens, the deferred wake counts against the sender's cap, promotes the kept message(s) atomically from `Later` to the
@@ -2251,6 +2253,17 @@ operation then read as accepted and the bubble waited for the transcript and wen
   timestamps are also persisted in `relayState.Fanout`). If the receiver wakes for any other reason first and reads the
   kept messages, the deferred wake is dropped so it never double-wakes. Messages sent with explicit `wake: false` keep
   `DeferredWake: false` and are never woken later.
+- **Kept messages are watched** (#22428, `server/internal/assistant/keptwatch`; the sweep is `sweepKeptRelays` in
+  `server/internal/assistant/relay_later.go`). A kept message is part of custody, not a side buffer. Each one
+  `conversation_send` keeps (`wake: false`, or a deferred wake) carries a look-by time, 24 hours after it was kept
+  (`keptwatch.LookBy`). Still unread then, the conversation that answers for its receiver (the lead of the receiver's
+  space, else main; `custody.ResolveConversation`) is told once, in one notice per sweep for everything that came due
+  (`prompts/assistant/relay_kept.md`); the receiver itself is not woken and the message stays kept. A receiver nobody
+  answers for above it (main) has its sender told instead. A deferred wake the relay refuses for good (a hop cap, a
+  round-trip cut) is told to its sender, who had been told no resend was needed; the message stays kept with its
+  look-by. A kept message that leaves unread, because it expired (7 days) or more than 20 waited, is told to its sender
+  instead of dropped silently. Those notes are saved in `relayState.KeptNotes` in the same write that marks or drops the
+  message, and the supervision loop's 30-second sweep tells them, so a restart in between loses none.
 - **Between conversations.** `conversation_send` to a conversation that cannot take the message now no longer fails:
   the message goes into its relay queue and is tried again under the same `once_id`. A conversation that failed to
   take a relayed message is tried again after `relayRetryGap` (30 s), not on every session list.
@@ -2682,6 +2695,23 @@ policy must treat `unknown` as needing a card unless an owner rule names the cal
 routing (`ask_route.go`'s words and verbs), cards and the tool lists sent to models are unchanged. Using it is the rest
 of #19440.
 
+## Hand-off latency (#22427, #22428)
+
+How long work handed to a conversation waits for that conversation's first action on it, per day and kind
+(`server/internal/assistant/handoffstats`; the assistant records the events and its queues give what waits). The kinds
+are `return` and `decision` (a supervision signal of that custody class, from when it arose to the delivery of the
+supervision message that carries it), `send` (a waking `conversation_send`, from when it was sent to its delivery) and
+`kept` (a message kept without waking its receiver, from when it was sent to the delivery of the message it went in
+with). The first action is that delivery: the receiver's next turn starts with it. Each taken hand-off is a
+`handoff_taken` work event and each kept message that left unread a `handoff_dropped` one; both carry only the kind and
+when it was handed off. What still waits is read from the running manager's queues.
+
+`GET /api/v1/assistant/handoff-latency?days=14&tz=<IANA zone>` (default 14 days, at most 30; default zone the owner's)
+answers `{"days","zone","rows":[{"date","kind","samples","median_seconds","p90_seconds","max_seconds","pending","dropped"}]}`,
+one row per day (in `zone`, by when the hand-off was made) and kind that has anything, newest day first, `[]` when
+nothing. Medians and P90s are nearest-rank, in whole seconds. No words, titles, tasks or conversations are recorded or
+returned, so a read-only session may read it alongside a full device; an extension gets 403.
+
 ## Supervision by model (#5086)
 
 Step K1 of the same proposal (section 9c): what supervision costs per accepted task, by the model the supervisor ran
@@ -2931,6 +2961,17 @@ Assistant MCP tools (`assistant/conversations.go`, descriptions `prompts/mcp/ass
   swipe / long-press Unarchive. Mac shares code (two-finger trackpad swipe).
 - Calls remain tool cards with localized Chinese source names (`ToolPresentation`: New chat, Send to chat, Rename chat, Archive chat…).
 - Measurement (2026-11-01, isolated test hub on hub machine: fake HOME, separate port / database, copied launcher pointing to fake Claude config): assistant performed new → list → rename → send → archive → list including archived → unarchive → read, all 8 succeeded. Both new-chat messages included source and hop 1; it answered only "OK", no relay reply. First-turn untitled chats were formerly "assistant" in lists / source context (directory-name title), now "New chat".
+
+## What the owner said (`owner_messages`)
+
+The assistant's `owner_messages` tool (#22324) is a component of its own, `server/internal/assistant/ownerwords/source` (the rule in its `source.go`), registered through the assistant's kernel by `server/internal/assistant/owner_agent_words.go` (a tool slot, `seam.Kernel.Tool`, so the Service keeps no field for it; its host is the Service's `platform.Base` and four methods only the assistant answers). It answers "what did the owner actually say, and where?" without anyone reading transcripts or the hub's database by hand. It reads a **fixed** window (`since` / `until`, dates or times, at most 31 days; never a relative one, which slides between two runs) from the Persona conversations and every reachable computer's Agent sessions, through each node's ordinary `sessions.list` / `session.items`, plus one search of the transcripts on each computer's disk for senders (below); nothing over ssh. Each row has its time, machine, session (with its link), the words, a `source` and the `why` behind it.
+
+- **One rule for the owner's words.** Whether a line is the owner's at all is the chat search index's rule (`chatsearch.IndexText`, #22046), the one the weekly review's `OwnerWords` reads; both leave out commands and Persona's words for the model the same way (`notOwnerWords`). What the index leaves out is sorted by why: `relay` (another conversation's delivery, the relay envelope whichever tool sent it, #22266) or `system` (notices, scheduled runs, supervision, extension events, lines the transcript does not count as a typed turn).
+- **What proves the sender**, strongest first: the owner-input record of an app send (`owner_app`, #22076; in a Persona conversation every kept line is the app's); another session's tool call that carried the same words in the 30 minutes **before** the line arrived (`agent`: herdr / tmux / `agent_send`; only before, as an Agent often copies the owner's words into a report afterwards; a line is compared by its first, middle and last 24 characters without whitespace, a shorter one whole and only within two minutes), or the caller's `agent_prefix`; Persona's send route without the owner's record (`persona_send`, #22055); nothing at all, on a computer whose disk was searched (`owner_typed`: typed at the computer, or an app send from before the records began).
+- **Senders the node lists no more.** A line nothing read proves goes to the computer it arrived on (`sessions.senders`, its row in `docs/protocol/protocol.md` "hub ↔ node RPC"): that node looks through every transcript on its disk, of sessions it no longer lists too (a lane closed days ago), and answers with the sender's session, tool, target pane and delay, never words. It reads only when asked, at background priority, parses only lines that can send or write a file, reads a file for the first time from the window's place in it, and keeps what it read in `~/.persona/cache/senders.json`, so a later query (and one after a restart) reads only what was appended. A computer whose node is older or did not finish is `unverified` for its lines without a sender, never the owner's.
+- **Copies.** `resume` and `fork` leave one message in two transcripts: rows are one per machine, second and words, the better-proven copy kept.
+- **What it could not read** is said, never counted as zero: `unread` names the computers that are offline or answered no read, `incomplete` the sessions not read back to the window's start (a failed read, or the read's budget of 4000 pages and 4 minutes). Pages (`cursor`) come from one read, kept 10 minutes. Health stays out, as it stays out of the weekly review.
+- **Its limits.** Before the owner-input records (#22076) an app send to an Agent carries no proof the manager can read once the node's day-long link from the send to its line is gone, so in older windows those are `owner_typed`. Only the owner's own conversations may call it: a guest, an inbox twin, a Lark `/agent` chat and an extension's conversation are refused.
 
 ## Dispatch policy
 
