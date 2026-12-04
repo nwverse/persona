@@ -91,6 +91,8 @@ go server/internal/assistant/agentlistview core
 go server/internal/assistant/agentlistview/agentlistviewadapt core
 go server/internal/assistant/agentview core
 go server/internal/assistant/archiverecovery core
+go server/internal/assistant/capability core
+go server/internal/assistant/capability/capabilityadapt core
 go server/internal/assistant/cardanswer core
 go server/internal/assistant/chatsearch core
 go server/internal/assistant/commandgate core
@@ -124,6 +126,7 @@ go server/internal/assistant/ownerwords/utterance core
 go server/internal/assistant/ownerwords/utterance/utteranceadapt core
 go server/internal/assistant/platform core
 go server/internal/assistant/platform/platformtest core
+go server/internal/assistant/readonlycmd core
 go server/internal/assistant/repository core
 go server/internal/assistant/repositorystore core
 go server/internal/assistant/saved core
@@ -146,6 +149,7 @@ go server/internal/assistant/todo/state/stateadapt core
 go server/internal/assistant/todo/statestore core
 go server/internal/assistant/todo/topology core
 go server/internal/assistant/todo/timeline core
+go server/internal/assistant/webbundlereview core
 go server/internal/assistantskills core
 go server/internal/assistantwire core
 go server/internal/botcard core
@@ -354,6 +358,7 @@ go server/internal/webpush/webpushtest core
 go server/internal/wireids core
 go server/internal/workspaceboard core
 go server/internal/workspacenaming core
+go server/internal/workspacenaming/workspacenamingtest core
 go server/plugins core
 go server/scripts/assistant_extract core
 go server/scripts/fleetsoak core
