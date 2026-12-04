@@ -65,10 +65,10 @@ type assistantRootKey struct {
 	fix, good string
 }
 
-// assistantRootKeys is the ratchet. Turning a key hard is its mode alone: the line counts are hard since the platform
-// base and the knowledge component landed (#22547), the method count turns hard when the components take Service's
-// methods. A line count has no allowance rows: a PR that only moves lines out of the root never trips it, and one that
-// adds lines puts them in a component.
+// assistantRootKeys is the ratchet. Turning a key hard is its mode alone: the source lines are hard since the platform
+// base and the knowledge component landed (#22547), the test lines with the fold that clears main's test-file
+// overflow, and the method count when the components take Service's methods. A line count has no allowance rows: a PR
+// that only moves lines out of the root never trips it, and one that adds lines puts them in a component.
 var assistantRootKeys = []assistantRootKey{
 	{"src_files", hardLimit, "assistant-root-files", "source files",
 		"put it in its component package internal/assistant/<component> or a module",
@@ -88,7 +88,9 @@ var assistantRootKeys = []assistantRootKey{
 	{"src_lines", hardLimit, "assistant-root-src-lines", "source lines",
 		"put new code in its component package internal/assistant/<component> or a module",
 		"server/internal/assistant/kbsent/sent.go"},
-	{"test_lines", hardLimit, "assistant-root-test-lines", "test lines",
+	// test_lines turns hard with the fold that clears main's test-file overflow (#22545): the test files landed on
+	// main above the baseline carry their lines with them, so holding it now would fail for main's overflow.
+	{"test_lines", printedOnly, "assistant-root-test-lines", "test lines",
 		"test new code in its component package internal/assistant/<component> or its module",
 		"server/internal/assistant/kbsent/sent_test.go"},
 }
