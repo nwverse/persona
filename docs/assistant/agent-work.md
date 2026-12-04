@@ -735,6 +735,21 @@ Users enable them under **Settings › Session Triage**. The switches are stored
 - `agents.triage` in the manager's `manager.json` (`docs/operations/config.md` ("manager.json"); in hub.json before 2026-11-06) retains limits: `max_retries` (consecutive automatic continuations, default 4), `retry_base_seconds` (default 15), `account_exhaustion_max_retries` (default 0; the all-conversation account-pool policy in "Transient errors: automatic continuation"), `max_wakes` (default 6), `settle_seconds` (default 15), and `just_finished_hours` (default 3).
   Hand edits take effect on manager restart (a hub restart for the built-in manager) or the next hello (a reconnect or `manager.updated`), as described by "Edits" in the configuration manual. Its triage switches are initial values only when settings have never been saved in the App (omitted means off). The manager reads this section itself and lays it over the hub's handshake reply (`assistantwire.Hello.Agents`); the hub no longer reads or sends it.
 
+## Custody: who answers for an Agent
+
+Every launch records the party that started an Agent in one table, `assistant_custody` (one row per Agent session: the
+parent, a conversation or another Agent, and how it was started), beside the records each launch path already kept: the
+subagent index (A2A, dispatch and `task_spawn` links) and a to-do's supervision. The domain package
+`server/internal/assistant/custody` turns those records into the chain an Agent's cards climb, nearest first: the Agents
+that started it, the conversation that dispatched it, the lead of that conversation's space, and the main conversation.
+The owner is never a level of the chain. A conversation covers only the Agents it started (and theirs); a space's lead
+covers every Agent of every conversation in its space; main covers all of them.
+
+The manager reads custody through one layer (`server/internal/assistant/custody_ledger.go`): an Agent an open to-do holds
+answers to the to-do's current supervisor (a supervisor moves without a custody write), then the stored row, then the
+subagent index, so Agents started before the table existed resolve the same way. An Agent no record names has no chain,
+and its cards stay where they go today. The table is additive: an older manager never reads it.
+
 ## Storage
 
 A process can be redeployed and cleared at any time, so triage results, retry counts, wakeup times, and cards are persisted (`0331_session_work.sql`, read and written only by the manager):

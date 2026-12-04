@@ -41,6 +41,7 @@ import { LabsSettingsPage } from './LabsSettingsPage';
 import { CronScheduleEditor } from './CronScheduleEditor';
 import { PostPairingNetworkSheet } from './PostPairingNetworkSheet';
 import { MeetingTapesPage } from './MeetingTapesPage';
+import { PersonaEmptyState } from './PersonaEmptyState';
 import { NotificationSettingsPanel } from './NotificationSettingsSheet';
 import { AssistantNotificationsStore, assistantNotificationsStore } from '../models/AssistantNotificationsStore';
 import { TranslationSettingsSheet } from './TranslationSettingsSheet';
@@ -1878,11 +1879,15 @@ export struct SettingsPage {
         }.id('catalog.' + Wire.text(binding.value.raw, 'market') + '.' + binding.value.id)
       }, (binding: BoundRow<ManagementRow>) => binding.key)
       if (!this.management.catalogRows.length && !this.management.loading) ListItem() {
-        Text(tr('empty'))
-          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('bodyUi'))
-          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-          .padding(Tokens.page)
+        PersonaEmptyState({
+          symbol: Symbols.apps,
+          title: tr('craft_empty_settings_catalog_title'),
+          message: tr('craft_empty_settings_catalog_hint'),
+          actionLabel: tr('refresh'),
+          compact: true,
+          identity: 'settings.catalog.empty',
+          onAction: () => { void this.management.loadExtensionCatalog(this.model); }
+        })
       }
       if (this.management.error) ListItem() {
         Text(trError(this.management.error))
@@ -3063,11 +3068,15 @@ export struct SettingsPage {
         }.id(page + '.' + binding.value.id)
       }, (binding: BoundRow<ManagementRow>) => binding.key)
       if (!this.management.rows.length && !this.management.loading) ListItem() {
-        Text(tr('empty'))
-          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('bodyUi'))
-          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-          .padding(Tokens.page)
+        PersonaEmptyState({
+          symbol: page === 'extensions' ? Symbols.apps : $r('sys.symbol.link'),
+          title: tr('craft_empty_settings_list_title'),
+          message: tr('craft_empty_settings_list_hint'),
+          actionLabel: tr('refresh'),
+          compact: true,
+          identity: 'settings.' + page + '.empty',
+          onAction: () => { void this.management.load(page, this.model); }
+        })
       }
       if (this.management.error) ListItem() {
         Text(trError(this.management.error))
@@ -3222,11 +3231,15 @@ export struct SettingsPage {
         }.id('channel.' + binding.value.id)
       }, (binding: BoundRow<ManagementRow>) => binding.key)
       if (!this.management.rows.length && !this.management.loading) ListItem() {
-        Text(tr('empty'))
-          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('bodyUi'))
-          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-          .padding(Tokens.page)
+        PersonaEmptyState({
+          symbol: $r('sys.symbol.ellipsis_bubble'),
+          title: tr('craft_empty_settings_list_title'),
+          message: tr('craft_empty_settings_list_hint'),
+          actionLabel: tr('refresh'),
+          compact: true,
+          identity: 'settings.channels.empty',
+          onAction: () => { void this.management.load('channels', this.model); }
+        })
       }
       if (this.management.error) ListItem() {
         Text(trError(this.management.error))
@@ -3266,11 +3279,15 @@ export struct SettingsPage {
         }.id('sent.' + binding.value.id)
       }, (binding: BoundRow<ManagementRow>) => binding.key)
       if (!this.management.rows.length && !this.management.loading) ListItem() {
-        Text(tr('empty'))
-          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('bodyUi'))
-          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-          .padding(Tokens.page)
+        PersonaEmptyState({
+          symbol: Symbols.document,
+          title: tr('craft_empty_settings_ledger_title'),
+          message: tr('craft_empty_settings_ledger_hint'),
+          actionLabel: tr('refresh'),
+          compact: true,
+          identity: 'settings.ledger.empty',
+          onAction: () => { void this.management.load('ledger', this.model); }
+        })
       }
       if (Wire.identifier(this.management.data, 'next')) ListItem() { Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('load_more')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('load_more', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('load_more')).bindTips(tr('load_more')).enabled(!this.management.loading).onClick(() => this.management.loadMoreLedger(this.model)) }
       if (this.management.error) ListItem() {

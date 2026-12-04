@@ -21,6 +21,17 @@ import { Haptics } from '../platform/Haptics';
 import { toastCenter } from '../models/ToastCenter';
 import { SavedPromptsSheet } from './SavedPromptsSheet';
 import { NavigationOrderSheet } from './NavigationOrderSheet';
+import type { OnboardingPersistenceState, OnboardingStepAction } from '../core/OnboardingReadiness';
+import {
+  defaultOnboardingPersistence,
+  ONBOARDING_VIEW_STORAGE_KEY,
+  parseOnboardingPersistence
+} from '../core/OnboardingReadiness';
+import {
+  ChecklistSettingsRow,
+  OnboardingChecklist,
+  saveOnboardingPersistence
+} from './OnboardingChecklist';
 
 const AGENT_OPTIONS:string[] = ['phone_agent_folders','phone_claude_config','phone_codex_config','phone_agy_config','triage'];
 const LOCAL_SEARCH_ROUTES:string[] = ['phone_agent_folders','launchers','engine','schedules','privacy','ssh','node_update','ledger','diagnostics'];
@@ -235,17 +246,38 @@ export struct SettingsDirectory {
   @Require @Param label: (page: string) => string;
   @Event onOpen: (page: string) => void = () => {};
   @Event onQueryChange: (query: string) => void = () => {};
+  @Event onStartFirstChat: () => void = () => {};
   private field: TextInputController = new TextInputController();
   private mounted: boolean = false;
   private statusRevision:number=0;
   @Local hubUpdate:Record<string,Object>={};
   @Local private savedPromptsOpen: boolean = false;
   @Local private navigationOrderOpen: boolean = false;
+  @Local private checklistOpen: boolean = false;
+  @Local private checklistRefreshRev: number = 0;
+  @Local private onboardingPersistence: OnboardingPersistenceState = defaultOnboardingPersistence();
   @Local private translationStore: ReplyTranslationStore = replyTranslationStore;
 
   aboutToAppear(): void { this.mounted=true; this.query=this.initialQuery; this.meeting.open(this.model); this.readHubStatus(); }
   aboutToDisappear():void { this.mounted=false; this.statusRevision++; this.meeting.close(); }
   @Monitor('model.profile','model.features','model.connected') meetingOwnerChanged():void { this.meeting.open(this.model);this.readHubStatus(); }
+  private loadOnboardingPersistence(): void {
+    this.onboardingPersistence = defaultOnboardingPersistence();
+    if (!this.model.profile?.id || typeof this.model.captureView !== 'function') {
+      return;
+    }
+    this.model.captureView(ONBOARDING_VIEW_STORAGE_KEY).read().then((raw: string) => {
+      if (this.mounted) this.onboardingPersistence = parseOnboardingPersistence(raw);
+    }).catch(() => {});
+  }
+  private handleChecklistAction(action: OnboardingStepAction): void {
+    this.checklistOpen = false;
+    if (action === 'hub') this.openEntry('phone_hubs');
+    else if (action === 'devices') this.openEntry('machines');
+    else if (action === 'notifications') this.openEntry('notifications');
+    else if (action === 'models') this.openEntry('models');
+    else if (action === 'first_chat') this.onStartFirstChat();
+  }
   private async readHubStatus():Promise<void> {
     const owner=this.model,revision=++this.statusRevision;
     this.hubUpdate={};
@@ -355,6 +387,29 @@ export struct SettingsDirectory {
       onClose: () => {
         this.navigationOrderOpen = false;
       }
+    })
+  }
+  @Builder onboardingChecklistSheetBuilder() {
+    OnboardingChecklist({
+      model: this.model,
+      fromSettings: true,
+      inlineDocked: false,
+      persistence: this.onboardingPersistence,
+      onStepAction: (action: OnboardingStepAction) => this.handleChecklistAction(action),
+      onDismiss: () => { this.checklistOpen = false; },
+      onComplete: () => {
+        const next: OnboardingPersistenceState = {
+          dismissed: true,
+          completedAt: Date.now(),
+          acknowledgedNotificationStep: true
+        };
+        this.onboardingPersistence = next;
+        this.checklistOpen = false;
+        saveOnboardingPersistence(this.model, next)
+          .then(() => { this.checklistRefreshRev++; })
+          .catch(() => {});
+      },
+      onClose: () => { this.checklistOpen = false; this.checklistRefreshRev++; }
     })
   }
   @Builder savedPromptsSheetBuilder() {
@@ -503,6 +558,17 @@ export struct SettingsDirectory {
       if (this.query.trim() && !this.advanced) {
         this.section(() => tr('settings_search_results'))
       } else {
+        if (!this.advanced) ListItem() {
+          ChecklistSettingsRow({
+            model: this.model,
+            elevated: this.elevated,
+            refreshRevision: this.checklistRefreshRev,
+            onOpen: () => {
+              this.loadOnboardingPersistence();
+              this.checklistOpen = true;
+            }
+          })
+        }
         if (!this.advanced) ListItem() { this.identity() }
         if (this.rows('assistant').length) this.section(() => this.advanced ? this.account() : '',this.rows('assistant'))
         if (!this.advanced && this.currentManager()) {
@@ -527,6 +593,12 @@ export struct SettingsDirectory {
         backgroundColor: Colors.sheetBackground
       })
     Column().width(0).height(0).bindSheet($$this.navigationOrderOpen, this.navigationOrderSheetBuilder(), {
+      height: SheetSize.LARGE,
+      showClose: false,
+      dragBar: true,
+      backgroundColor: Colors.sheetBackground
+    })
+    Column().width(0).height(0).bindSheet($$this.checklistOpen, this.onboardingChecklistSheetBuilder(), {
       height: SheetSize.LARGE,
       showClose: false,
       dragBar: true,

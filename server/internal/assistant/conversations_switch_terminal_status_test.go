@@ -239,6 +239,15 @@ func (m *memConvSwitchTerminalStore) ConversationInputPending(_ context.Context,
 	defer m.mu.Unlock()
 	return m.pendingInput[[2]string{machine, session}] != nil, nil
 }
+func (m *memConvSwitchTerminalStore) ConversationsWithPendingInput(context.Context) (map[[2]string]bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := map[[2]string]bool{}
+	for k, in := range m.pendingInput {
+		out[k] = in != nil
+	}
+	return out, nil
+}
 func (m *memConvSwitchTerminalStore) ClaimConversationInput(_ context.Context, machine, session string, _ int64) (*db.ConversationInput, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

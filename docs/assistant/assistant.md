@@ -2600,8 +2600,9 @@ untagged pushes, untagged `persona_settings`, unclassified `ask_user`, internal 
 started, when no open task supervises that session, is `owner_turn_question` (kind 2): only the owner knows the answer,
 because they are the one in the turn, and the kind is that source constant. One question is one card, so a dialog that
 mixes a direction with a fact only the owner knows stays kind 2, and words that would otherwise mark an outward send do
-not. The same question is pushed once; a second card for that ask does not ring again. A question from an Agent an open
-task supervises stays `agent_question` and goes to its supervisor, with no owner push. An unconfirmed supervision delivery
+not. The same question is pushed once; a second card for that ask does not ring again. A question from an Agent within the active `agent_card_supervision` scope (by default, an open supervised task
+originated by Persona's main conversation) stays `agent_question` and goes to its supervisor, with no owner push; an
+ordinary Agent outside that scope goes straight to the owner and records as `agent_cards_to_owner` (kind 7). An unconfirmed supervision delivery
 (`reportSupervisionUnconfirmed`) is not one of the six: the stuck head is retired and the notice is kept, without a
 push, for the conversation `nonOwnerCardTarget` names. A test holds every source constant to having a
 kind. Counts are
