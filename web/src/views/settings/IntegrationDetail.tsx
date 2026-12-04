@@ -1778,7 +1778,7 @@ function ExtensionCapabilityResource({
             summary={t("settings-integrations.count", { count: p.extension_pack.length })}
           >
             <div data-pack-members className="divide-y divide-line">
-              {p.extension_pack.map((m) => <PackMemberRow key={m.id} member={m} name={memberNames[m.id]} mono />)}
+              {p.extension_pack.map((m) => <PackMemberRow key={m.id} member={m} name={memberNames.get(m.id)} mono />)}
               <SettingsHint>{t("settings-extensions.pack_footer")}</SettingsHint>
             </div>
           </DisclosureRow>

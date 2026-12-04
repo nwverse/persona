@@ -9,16 +9,16 @@ import { Button, Dialog, toast } from "../../../ui/atoms";
 import { Row } from "../SettingsParts";
 
 const BODY = "text-[12.5px] leading-relaxed text-ink-2";
-const noNames: Record<string, string> = {};
+const noNames: ReadonlyMap<string, string> = new Map();
 
 /** Resolve a pack's installed names within the assistant that owns the page or dialog. */
-export function useInstalledNames(active: boolean, client: ScopedAssistantClient): Record<string, string> {
-  const [result, setResult] = useState<{ key: string; names: Record<string, string> }>();
+export function useInstalledNames(active: boolean, client: ScopedAssistantClient): ReadonlyMap<string, string> {
+  const [result, setResult] = useState<{ key: string; names: ReadonlyMap<string, string> }>();
   useEffect(() => {
     if (!active) return;
     let current = true;
     void listExtensionsInfo(undefined, client).then(({ extensions }) => {
-      if (current) setResult({ key: client.key, names: Object.fromEntries(extensions.map(({ id, name }) => [id, name])) });
+      if (current) setResult({ key: client.key, names: new Map(extensions.map(({ id, name }) => [id, name])) });
     }, () => {});
     return () => { current = false; };
   }, [active, client]);
@@ -39,7 +39,7 @@ export function UninstallDialog({ id, name, version, pack, client, onClose, onDo
   useEffect(() => { if (!pack) void extensionDetail(id, undefined, client).then((d) => setPackMembers(d.extension_pack), () => {}); }, [id, pack, client]);
   // A pack's members by the names they're installed under (#4072); one not installed keeps its id.
   const names = useInstalledNames(!!packMembers?.length, client);
-  const named = (ids: string[]) => ids.map((m) => names[m] || m).join(t("settings-extensionmarket.list_separator"));
+  const named = (ids: string[]) => ids.map((id) => names.get(id) || id).join(t("settings-extensionmarket.list_separator"));
   // Uninstalled part way: which members went, which didn't and why, which weren't tried. Uninstall tries again.
   const [partial, setPartial] = useState<PartialUninstall | null>(null);
   const [dependents, setDependents] = useState<Dependent[] | null>(null);
@@ -108,8 +108,10 @@ export function UninstallDialog({ id, name, version, pack, client, onClose, onDo
         <p className="mt-1">{t("settings-extensionmarket.partial_body", { name })}</p>
         <ul className="mt-1.5 space-y-1">
           {!!partial.removed.length && <li>{t("settings-extensionmarket.partial_removed", { names: named(partial.removed) })}</li>}
-          {!!partial.failed.length && <li>{t("settings-extensionmarket.partial_failed", { names: partial.failed.map((f) => f.error
-            ? t("settings-extensionmarket.partial_failed_item", { name: names[f.id] || f.id, error: f.error }) : names[f.id] || f.id).join(t("settings-extensionmarket.list_separator")) })}</li>}
+          {!!partial.failed.length && <li>{t("settings-extensionmarket.partial_failed", { names: partial.failed.map(({ id, error }) => {
+            const name = names.get(id) || id;
+            return error ? t("settings-extensionmarket.partial_failed_item", { name, error }) : name;
+          }).join(t("settings-extensionmarket.list_separator")) })}</li>}
           {!!partial.remaining.length && <li>{t("settings-extensionmarket.partial_remaining", { names: named(partial.remaining) })}</li>}
         </ul>
       </div>}

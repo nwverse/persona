@@ -21,7 +21,10 @@ const expiresAt = new Date(Date.now() + 600_000).toISOString();
 const preview = {
   preview_id: "starter-preview", permissions: [], permissions_digest: "digest",
   expires_at: expiresAt,
-  manifest: { ...pack, extension_pack: [{ id: "shared" }, { id: "unnamed" }, { id: "notes", market: "official" }] },
+  manifest: {
+    ...pack,
+    extension_pack: [{ id: "shared" }, { id: "unnamed" }, { id: "constructor" }, { id: "notes", market: "official" }],
+  },
   bundle: [{
     preview_id: "notes-preview", permissions: [], permissions_digest: "notes-digest", expires_at: expiresAt,
     manifest: { id: "notes", name: "Bundle Notes", version: "1.0.0" },
@@ -96,6 +99,8 @@ it("uses each assistant's name for the same installed ID and a member ID when no
   expect(replies()).toContain("Bundle Notesnotes · official");
   expect(replies()).toContain("unnamed");
   expect(replies()).not.toContain("unnamedunnamed");
+  const labels = [...document.querySelectorAll('[role="dialog"] [data-row-label]')].map((row) => row.textContent);
+  expect(labels).toContain("constructor");
 });
 
 it("keeps the new assistant's names when the previous lookup resolves last", async () => {

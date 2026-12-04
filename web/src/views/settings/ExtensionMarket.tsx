@@ -602,8 +602,8 @@ function PermissionRow({ p, tone }: { p: ExtensionPermission; tone?: "orange" })
  *  consent, so it is agreed to for that one). */
 export function PreviewDialog({ pv, client, managerName, onClose, onAgree }: { pv: MarketPreview; client: ScopedAssistantClient; managerName?: string; onClose: () => void; onAgree: () => Promise<void> }) {
   // A pack's members named (#4122): the ones installed with it by their manifests, the ones already here by the installed list.
-  const installedNames = useInstalledNames(!!pv.manifest.extension_pack?.length, client);
-  const memberNames: Record<string, string> = { ...installedNames, ...Object.fromEntries((pv.bundle ?? []).map((b) => [b.manifest.id, b.manifest.name])) };
+  const memberNames = new Map(useInstalledNames(!!pv.manifest.extension_pack?.length, client));
+  for (const { manifest } of pv.bundle ?? []) memberNames.set(manifest.id, manifest.name);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const now = useNow(1000);
@@ -682,7 +682,7 @@ export function PreviewDialog({ pv, client, managerName, onClose, onAgree }: { p
           </div>
         </div>
         {!!pv.depends?.length && <Group title={t("settings-extensionmarket.depends")}>{pv.depends.map((d) => <Row key={d.id} label={d.name || d.id} hint={d.version}>{dependencyText(d)}</Row>)}</Group>}
-        {!!m.extension_pack?.length && <Group title={t("settings-extensionmarket.pack_members")}>{m.extension_pack.map((p) => <PackMemberRow key={p.id} member={p} name={memberNames[p.id]} />)}</Group>}
+        {!!m.extension_pack?.length && <Group title={t("settings-extensionmarket.pack_members")}>{m.extension_pack.map((p) => <PackMemberRow key={p.id} member={p} name={memberNames.get(p.id)} />)}</Group>}
         {!!pv.bundle?.length && (
           <Group title={t("settings-extensionmarket.bundle")} footer={t("settings-extensionmarket.bundle_footer")}>
             {pv.bundle.map((b) => (

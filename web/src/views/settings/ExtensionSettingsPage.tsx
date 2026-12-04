@@ -10,11 +10,11 @@ import { Button } from "../../ui/atoms";
 import { Row, Switch, SettingsHint } from "./SettingsParts";
 
 /** What the Enabled switch does. A pack's takes its members along only on a hub that says so (#1830). */
-export function enableFooter(d: HubExtensionDetail, names: Record<string, string> = {}): string {
+export function enableFooter(d: HubExtensionDetail, names?: ReadonlyMap<string, string>): string {
   if (!d.extension_pack?.length) return t("settings-extensions.enable_footer");
   if (!d.pack_members_follow) return t("settings-extensions.enable_footer_pack_alone");
   if (d.enabled === false && d.pack_off?.length) {
-    return t("settings-extensions.enable_footer_pack_off", { names: d.pack_off.map((id) => names[id] || id).join(t("settings-extensionmarket.list_separator")) });
+    return t("settings-extensions.enable_footer_pack_off", { names: d.pack_off.map((id) => names?.get(id) || id).join(t("settings-extensionmarket.list_separator")) });
   }
   return t("settings-extensions.enable_footer_pack");
 }
