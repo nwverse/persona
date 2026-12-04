@@ -3254,10 +3254,49 @@ func (s *Service) oneOffNotStarted(ctx context.Context, t Task, run ScheduleRun,
 	}()
 }
 
-// sessionBusy: the conversation is on a turn or waiting for the user (an approval, a question).
+// sessionBusy: the conversation is on a turn, or it stopped waiting for the user on something it raised itself (a
+// terminal dialog, its own question, permission or plan). A question the manager opened about it (managerOwnedQuestion:
+// the triage's work card, a session review's result, a tool-loop check) holds no turn: the turn has stopped, and the
+// next one that starts takes a work card down (workStartedObserved). Read as busy, such a card kept a scheduled task's
+// conversation skipped at every round until it expired, since the round that would end it never started (#22136).
 func (s *Service) sessionBusy(ctx context.Context, machine, id string) bool {
 	c, ok := s.session(ctx, machine, id)
-	return ok && (c.Status == proto.StatusWorking || c.State == proto.StateWorking || c.State == proto.StateNeedsYou)
+	if !ok {
+		return false
+	}
+	if c.Status == proto.StatusWorking || c.State == proto.StateWorking {
+		return true
+	}
+	return c.State == proto.StateNeedsYou && !s.waitsOnlyOnManager(machine, id, c)
+}
+
+// waitsOnlyOnManager: c reads needs_you only for questions the manager opened about it. No terminal dialog, every
+// pending card of the session is a managerOwnedQuestion and they are all it counts, and no message of the owner's
+// waits on them (an expired receipt also reads needs_you: logicalDeliveryState).
+func (s *Service) waitsOnlyOnManager(machine, id string, c proto.Session) bool {
+	if c.Status == proto.StatusBlocked || c.PendingInteractions <= 0 {
+		return false
+	}
+	n := 0
+	s.fleet.mu.Lock()
+	for _, p := range s.fleet.interactions {
+		if p.ix.MachineID != machine || p.ix.SessionID != id {
+			continue
+		}
+		if !managerOwnedQuestion(p.ix) {
+			s.fleet.mu.Unlock()
+			return false
+		}
+		n++
+	}
+	s.fleet.mu.Unlock()
+	if n != c.PendingInteractions {
+		return false
+	}
+	d, ok := s.decoratedSession(machine, id)
+	return ok && (d.Undelivered == nil || !slices.ContainsFunc(*d.Undelivered, func(m proto.UndeliveredMessage) bool {
+		return m.Reason == proto.UndeliveredReceiptExpired
+	}))
 }
 
 // tellWaitingSkip pushes that t's run was skipped because its last run waits on the user (an approval, a question):

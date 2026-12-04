@@ -48,6 +48,11 @@ Cancelling durable history alone does not remove a card already restored into th
 Retire that live occurrence too, then verify the decorated session state and `sessionBusy` before running the next
 `fresh_each_run` repetition. Preserve genuine approvals: fresh sessions must not bypass their busy guard.
 
+A question the manager opens about a stopped conversation (`managerOwnedQuestion`) is not that conversation waiting
+(#22136). Read as busy, a work card on a scheduled task's own conversation skipped every round until it expired: only
+a new turn takes it down, and the busy guard kept that turn from starting. Busy checks count a running turn, a terminal
+dialog and the conversation's own cards; keep a control where its own question still blocks the round.
+
 ## A socket blip must not drop a Claude pane the process still names (#20471)
 
 Orca's control socket can vanish while the claude process and its terminal keep running. A tolerant refresh that
