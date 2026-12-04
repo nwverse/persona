@@ -153,11 +153,21 @@ def nested_instructions(root=None):
     return sorted(name for name in listed.split("\0") if name and (root / name).is_file())
 
 
+def agent_instructions(root=None):
+    """The tracked Agent definitions and skills (.claude/agents/*.md, .claude/skills/*/SKILL.md), as paths from the root
+    (#22564): Agents read them before acting, so a path they quote must exist like one in CLAUDE.md."""
+    root = ROOT if root is None else Path(root)
+    listed = subprocess.run(["git", "ls-files", "-z", "--", ".claude/agents/*.md", ".claude/skills/*/SKILL.md"], cwd=root,
+                            check=True, capture_output=True, text=True).stdout
+    return sorted(name for name in listed.split("\0") if name and (root / name).is_file())
+
+
 def doc_files():
     files = [ROOT / name for name in ("CLAUDE.md", "README.md", "README.zh-CN.md", "THIRD_PARTY_NOTICES.md", "scripts/README.md")]
     files += current_docs()
     files += module_docs()
     files += [ROOT / name for name in nested_instructions() if ROOT / name not in files]
+    files += [ROOT / name for name in agent_instructions() if ROOT / name not in files]
     return [f for f in files if f.exists() and f.relative_to(ROOT).as_posix() not in SKIP_FILES]
 
 
@@ -735,6 +745,23 @@ class DocPathTests(unittest.TestCase):
                 checked = [doc.relative_to(root).as_posix() for doc in doc_files()]
                 # android/CLAUDE.md is a module doc as well and counts once; apple/notes.md is not a doc here.
                 self.assertEqual(["CLAUDE.md", "android/CLAUDE.md", "apple/CLAUDE.md"], checked)
+
+    def test_agent_definitions_and_skills_are_checked(self):
+        with tempfile.TemporaryDirectory(prefix="doc-agents-") as directory:
+            root = Path(directory)
+            write_tree(root, {"CLAUDE.md": "# Rules\n", ".claude/agents/ui.md": "Read `docs/design/PRINCIPLES.md`.\n",
+                              ".claude/skills/ui/SKILL.md": "Read `docs/missing.md`.\n",
+                              ".claude/skills/ui/notes.md": "# Not a skill\n", ".claude/launch.json": "{}\n"})
+            git_repository(root)
+            with patch(__name__ + ".ROOT", root):
+                self.assertEqual([".claude/agents/ui.md", ".claude/skills/ui/SKILL.md"], agent_instructions())
+                checked = [doc.relative_to(root).as_posix() for doc in doc_files()]
+                self.assertEqual(["CLAUDE.md", ".claude/agents/ui.md", ".claude/skills/ui/SKILL.md"], checked)
+                skill = (root / ".claude/skills/ui/SKILL.md").read_text()
+                self.assertEqual(["docs/missing.md"], [p for p in quoted_paths(skill) if not exists(p)])
+        checked = {doc.relative_to(ROOT).as_posix() for doc in doc_files()}
+        self.assertIn(".claude/agents/frontend-motion.md", checked)
+        self.assertIn(".claude/skills/frontend-motion/SKILL.md", checked)
 
     def test_moved_from_lines_are_read_from_current_docs_and_nested_claude_md(self):
         with tempfile.TemporaryDirectory(prefix="doc-moves-") as directory:

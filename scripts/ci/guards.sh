@@ -17,6 +17,9 @@ ci_run 'Web font sizes' 60 python3 scripts/ci/web_font_ratchet.py
 ci_run 'Web module boundary disables' 60 python3 scripts/ci/web_module_boundary_ratchet.py
 # Engineering jargon and UI anti-patterns in everyday web copy may stay or fall, never rise (#18027).
 ci_run 'Everyday web copy' 60 python3 scripts/ci/everyday_copy_ratchet.py
+# Lines of Chinese, Japanese or Korean text in docs/, and CLAUDE.md's length, may stay or fall, never rise (#22564).
+ci_run 'Docs English only' 60 python3 scripts/ci/docs_english_ratchet.py
+ci_run 'CLAUDE.md size' 60 python3 scripts/ci/claude_md_size_ratchet.py
 # Enum-like text columns without a CHECK and JSON columns with neither a shape CHECK nor an "opaque: <reason>" note
 # may only go, never come: a new one fails (docs/operations/testing.md "Count ratchets", #15397). No Go needed.
 ci_run 'Migration enum and JSON checks' 60 python3 scripts/ci/migration_enum_check.py
