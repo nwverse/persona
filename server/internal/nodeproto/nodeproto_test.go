@@ -104,6 +104,12 @@ func TestScratchWorkspaceCapabilityAnnounced(t *testing.T) {
 	}
 }
 
+func TestRepoAdaptersCapabilityRequiresLocalRegistration(t *testing.T) {
+	if slices.Contains(Announced, RepoAdapters) || slices.Contains(Required, RepoAdapters) {
+		t.Fatalf("%q must depend on a node's local adapter registration", RepoAdapters)
+	}
+}
+
 // node_instance_v1 is announced: every node built from this code reports its instance in node.info.
 func TestNodeInstanceIsAnnounced(t *testing.T) {
 	if !slices.Contains(Announced, NodeInstance) {

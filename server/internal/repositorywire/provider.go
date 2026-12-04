@@ -35,6 +35,27 @@ func IsExtensionProvider(provider string) bool {
 	return ok
 }
 
+// NodeAdapterProvider names a node adapter by its registered id.
+func NodeAdapterProvider(id string) string { return "node:" + id }
+
+// SplitNodeAdapterProvider splits a well-formed node: provider id.
+func SplitNodeAdapterProvider(provider string) (id string, ok bool) {
+	id, found := strings.CutPrefix(provider, "node:")
+	if !found || !validProviderPart(id) {
+		return "", false
+	}
+	return id, true
+}
+
+func IsNodeAdapterProvider(provider string) bool {
+	_, ok := SplitNodeAdapterProvider(provider)
+	return ok
+}
+
+func IsCustomProvider(provider string) bool {
+	return IsExtensionProvider(provider) || IsNodeAdapterProvider(provider)
+}
+
 func validProviderPart(s string) bool {
 	if s == "" || len(s) > 32 {
 		return false
