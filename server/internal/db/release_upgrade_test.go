@@ -244,6 +244,7 @@ func upgradeFromRelease(t *testing.T, release fstest.MapFS) {
 		t.Fatalf("today's manager opening the release's database: %v", err)
 	}
 	defer manager.Close()
+	manager.UseTodoState(testTodoState) // as the manager wires its to-do state machine (connectTestDB does the same)
 
 	var want []string
 	for part, names := range setFiles(t) {
