@@ -135,7 +135,15 @@ import { isVerifiedStarSource } from '../core/StarredMessages';
 import type { StarredSnapshot, StarredSource } from '../core/StarredMessages';
 import { starredStore, StarredStore } from '../models/StarredStore';
 import { toastCenter } from '../models/ToastCenter';
-import { mergeDroppedTextIntoDraft, RawDropRecord, sanitizeDropRecords } from '../core/DragDropPayload';
+import {
+  extractCrossPanePayloads,
+  formatCrossPaneComposerSnippet,
+  formatCrossPaneDropChipLabel,
+  mergeDroppedTextIntoDraft,
+  RawDropRecord,
+  sanitizeDropRecords
+} from '../core/DragDropPayload';
+import type { CrossPaneDropPayload } from '../core/DragDropPayload';
 import {
   ComposerFieldHoldCatcher,
   ComposerTalkCapsuleButton,
@@ -422,6 +430,7 @@ export struct Conversation {
   @Local sending: boolean = false;
   @Local takingOver: boolean = false;
   @Local private dropHighlighted: boolean = false;
+  @Local private droppedRefChips: CrossPaneDropPayload[] = [];
   @Local private talkMode: boolean = false;
   @Local private talkOverlayVisible: boolean = false;
   @Local private talkOverlayPhase: TalkCapsulePhase = 'idle';
@@ -5829,6 +5838,29 @@ export struct Conversation {
   private canAcceptDrop(): boolean {
     return this.composerAvailable() && !this.sending && !this.model.draftLoading;
   }
+  private dropChipKey(payload: CrossPaneDropPayload): string {
+    return payload.kind === 'code_file' ? 'code:' + payload.path : payload.kind + ':' + payload.id;
+  }
+
+  private dropChipSymbol(payload: CrossPaneDropPayload): Resource {
+    if (payload.kind === 'code_file') return Symbols.document;
+    if (payload.kind === 'inbox_item') return Symbols.inbox;
+    return $r('sys.symbol.list_checkmark');
+  }
+
+  private removeDroppedRefChip(target: CrossPaneDropPayload): void {
+    const key = this.dropChipKey(target);
+    this.droppedRefChips = this.droppedRefChips.filter((item: CrossPaneDropPayload) => this.dropChipKey(item) !== key);
+    Haptics.tap();
+  }
+
+  @Monitor('model.selected', 'model.draft')
+  syncDroppedChipsState(): void {
+    if (!this.model.draft.trim() && this.droppedRefChips.length > 0) {
+      this.droppedRefChips = [];
+    }
+  }
+
   private handleComposerDrop(event: DragEvent): void {
     this.dropHighlighted = false;
     if (!this.canAcceptDrop()) {
@@ -5841,8 +5873,35 @@ export struct Conversation {
     } catch (_) {
       rawRecords = [];
     }
-    const payload = sanitizeDropRecords(rawRecords);
+    const split = extractCrossPanePayloads(rawRecords);
     let handled = 0;
+    let firstStructured: CrossPaneDropPayload | undefined = undefined;
+    if (split.structured.length > 0) {
+      let nextDraft = this.model.draft;
+      const nextChips = this.droppedRefChips.slice();
+      const existingKeys = new Set<string>(nextChips.map((item: CrossPaneDropPayload) => this.dropChipKey(item)));
+      for (const item of split.structured) {
+        const snippet = formatCrossPaneComposerSnippet(item);
+        if (!snippet) continue;
+        if (item.kind === 'code_file' && nextDraft && !/\s$/.test(nextDraft)) {
+          nextDraft = (nextDraft + ' ' + snippet).slice(0, Tokens.maxMessage);
+        } else {
+          nextDraft = mergeDroppedTextIntoDraft(nextDraft, snippet, Tokens.maxMessage);
+        }
+        const chipKey = this.dropChipKey(item);
+        if (!existingKeys.has(chipKey)) {
+          existingKeys.add(chipKey);
+          nextChips.push(item);
+        }
+        if (!firstStructured) firstStructured = item;
+        handled++;
+      }
+      if (handled > 0) {
+        this.model.updateDraft(nextDraft);
+        this.droppedRefChips = nextChips;
+      }
+    }
+    const payload = sanitizeDropRecords(split.remainingRecords);
     if (payload.texts.length > 0) {
       this.model.updateDraft(mergeDroppedTextIntoDraft(this.model.draft, payload.texts.join('\n'), Tokens.maxMessage));
       handled++;
@@ -5858,8 +5917,14 @@ export struct Conversation {
       }
       return;
     }
-    Haptics.tap();
-    toastCenter.success(tr('composer_drop_added'));
+    Haptics.tick();
+    if (firstStructured && firstStructured.kind === 'code_file') {
+      toastCenter.success(tr('dnd_dropped_file_toast').replace('{file}', formatCrossPaneDropChipLabel(firstStructured)));
+    } else if (firstStructured) {
+      toastCenter.success(tr('dnd_dropped_context_toast').replace('{title}', formatCrossPaneDropChipLabel(firstStructured)));
+    } else {
+      toastCenter.success(tr('composer_drop_added'));
+    }
     event.setResult(DragResult.DRAG_SUCCESSFUL);
   }
   @Computed get quoteRemoveSize(): number { return Math.min(68,44*this.environment.fontScale); }
@@ -6118,6 +6183,71 @@ export struct Conversation {
         .padding({ left: Tokens.gap, right: Tokens.gap })
         .id('chat.slash.overlay')
       }
+      if (this.droppedRefChips.length > 0) {
+        Scroll() {
+          Row({ space: Tokens.spaceXs }) {
+            ForEach(this.droppedRefChips, (chip: CrossPaneDropPayload, index: number) => {
+              Row({ space: Tokens.spaceXs }) {
+                SymbolGlyph(this.dropChipSymbol(chip))
+                  .fontSize('12vp')
+                  .fontColor([Colors.link])
+                Text(formatCrossPaneDropChipLabel(chip))
+                  .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('label'))
+                  .maxFontScale(Tokens.typeMaxScale('label'))
+                  .fontFamily(chip.kind === 'code_file' ? 'monospace' : 'sans-serif')
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(Colors.ink)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  .constraintSize({ maxWidth: 190 })
+                Button({ type: ButtonType.Circle }) {
+                  SymbolGlyph($r('sys.symbol.xmark')).fontSize('10vp').fontColor([Colors.secondary])
+                }
+                .width(20)
+                .height(20)
+                .padding(0)
+                .responseRegion(ButtonStyles.touchRegion(20))
+                .backgroundColor(Color.Transparent)
+                .accessibilityText(tr('dnd_chip_remove'))
+                .onClick(() => this.removeDroppedRefChip(chip))
+                .id('chat.composer.drop_chip.remove.' + String(index))
+              }
+              .padding({ left: Tokens.spaceS, right: Tokens.spaceXs, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+              .backgroundColor(Colors.needsWash)
+              .borderRadius(Tokens.radiusCapsule)
+              .border({
+                width: PhoneStyle.surfaceEdgeWidth(0.5),
+                color: Colors.hairlineGlass,
+                radius: Tokens.radiusCapsule
+              })
+              .alignItems(VerticalAlign.Center)
+              .id('chat.composer.drop_chip.' + String(index))
+            }, (chip: CrossPaneDropPayload) => this.dropChipKey(chip))
+          }
+          .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs, bottom: Tokens.spaceXs })
+        }
+        .scrollable(ScrollDirection.Horizontal)
+        .scrollBar(BarState.Off)
+        .width('100%')
+        .id('chat.composer.drop_chips')
+      }
+      if (this.dropHighlighted) {
+        Row({ space: Tokens.spaceXs }) {
+          SymbolGlyph(Symbols.plus).fontSize('13vp').fontColor([Colors.link])
+          Text(tr('dnd_drop_hint_composer'))
+            .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.link)
+            .maxLines(1)
+        }
+        .width('100%')
+        .padding({ left: Tokens.spaceS, right: Tokens.spaceS, bottom: Tokens.spaceXs })
+        .alignItems(VerticalAlign.Center)
+        .id('chat.composer.drop_hint')
+      }
       GridRow({ columns: this.composerColumns(), gutter: { x: 0, y: 0 } }) {
         GridCol({ span: this.expandedComposer() ? this.composerColumns() : this.composerColumns() - this.leftColumns() - this.sendColumns(), order: this.expandedComposer() ? 0 : 1 }) {
           Row({ space: Tokens.spaceXs }) {
@@ -6370,7 +6500,7 @@ export struct Conversation {
         uniformTypeDescriptor.UniformDataType.IMAGE,
         uniformTypeDescriptor.UniformDataType.FILE_URI
       ])
-      .onDragEnter(() => { if (this.canAcceptDrop()) this.dropHighlighted = true; })
+      .onDragEnter(() => { if (this.canAcceptDrop()) { this.dropHighlighted = true; Haptics.tick(); } })
       .onDragLeave(() => { this.dropHighlighted = false; })
       .onDrop((event: DragEvent) => { this.handleComposerDrop(event); })
       .animation(Motion.layout(this.environment.reduceMotion))

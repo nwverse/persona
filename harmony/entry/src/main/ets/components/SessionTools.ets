@@ -1,5 +1,7 @@
 import { pasteboard } from '@kit.BasicServicesKit';
+import { unifiedDataChannel } from '@kit.ArkData';
 import { i18n } from '@kit.LocalizationKit';
+import { serializeCrossPaneDrop } from '../core/DragDropPayload';
 import { FileFindHit, FolderCrumb, commitFilePatch, findWorkspaceFiles, indexWorkspaceFiles, workspaceAgeMinutes, joinedFilePath, parentFolder } from '../models/WorkspaceBrowser';
 import { WorkspacePatch } from './WorkspacePatch';
 import { Symbols } from '../design/Symbols';
@@ -1181,6 +1183,20 @@ export struct SessionTools {
       }.width('100%').id('session.files.find')
     }.padding({left:this.paneHorizontalPadding(),right:this.paneHorizontalPadding(),top:this.paneTopPadding(5),bottom:this.isCompactPane ? 6 : 8}).width('100%')
   }
+  private startFileDrag(event: DragEvent, path: string, name: string, directory: boolean): DragItemInfo {
+    const plain = new unifiedDataChannel.PlainText();
+    plain.textContent = serializeCrossPaneDrop({
+      kind: 'code_file',
+      path: path,
+      name: name,
+      directory: directory,
+      cwd: this.workspace.cwd || this.workspace.currentPath
+    });
+    event.setData(new unifiedDataChannel.UnifiedData(plain));
+    Haptics.tick();
+    return {};
+  }
+
   @Builder fileView() {
     Column() {
       this.folderBar()
@@ -1227,7 +1243,15 @@ export struct SessionTools {
                 }.layoutWeight(1).alignItems(HorizontalAlign.Start)
                 if (hit.directory) SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondary])
               }.width('100%').constraintSize({minHeight:54}).padding({top:15,bottom:15}).backgroundColor(this.phoneSheetHeight !== SheetSize.LARGE ? Colors.listBackground : Colors.canvas)
-            }.onClick(() => this.findHit(hit)).id('session.find.'+hit.relative)
+            }.onClick(() => this.findHit(hit))
+              .draggable(true)
+              .onDragStart((event: DragEvent): DragItemInfo => this.startFileDrag(
+                event,
+                joinedFilePath(this.workspace.currentPath, hit.relative),
+                this.leaf(hit.relative),
+                hit.directory
+              ))
+              .id('session.find.'+hit.relative)
           },(hit:FileFindHit) => hit.relative)
           if (!this.workspace.findBusy && !this.findRows.length) ListItem() { Text(tr('no_results')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).padding(14) }
           if (this.workspace.findTruncated) ListItem() { Text(tr('session_tools_first_entries')).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).padding(10) }
@@ -1238,6 +1262,13 @@ export struct SessionTools {
             if (this.fileSelectMode) this.toggleSelectedFilePath(binding.value.path);
             else this.openEntry(binding.value);
           })
+            .draggable(!this.fileSelectMode)
+            .onDragStart((event: DragEvent): DragItemInfo => this.startFileDrag(
+              event,
+              binding.value.path,
+              binding.value.name,
+              binding.value.directory
+            ))
             .bindContextMenu(this.fileEntryMenu(binding), ResponseType.LongPress).id('session.files.' + binding.value.path)
         }, (binding: BoundRow<WorkspaceEntry>) => binding.key)
         if (!this.shownFileRows.length && !this.workspace.fileBusy && !this.workspace.fileError) ListItem() { Text(tr('empty')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).padding(14) }
