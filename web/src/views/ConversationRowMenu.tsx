@@ -2,7 +2,7 @@
 import { lazy, Suspense, useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { COMPACT_FEATURE, NEW_MAIN_FEATURE } from "../lib/compaction";
 import { useCanDeleteConversation } from "../lib/conversation-delete";
-import { canFileSessionToDirection, useDirectionSessionsOn } from "../lib/direction-sessions";
+import { canFileSessionToDirection, useDirectionSessionsOn } from "../lib/direction-sessions-gate";
 import { useDirectionTree } from "../lib/direction-tree";
 import { CLEAR_MAIN_FEATURE, clearMainContext, useMainClearing } from "../lib/main-clear";
 import { navigate, routeAt, type Route } from "../lib/router";

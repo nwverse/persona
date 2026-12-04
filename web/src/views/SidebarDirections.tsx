@@ -7,7 +7,7 @@ import { lazy, memo, Suspense, useMemo, useSyncExternalStore } from "react";
 import { t } from "../i18n";
 import { availableConversation } from "../lib/conversation-deleted";
 import { isAside } from "../lib/conversation-origins";
-import { useDirectionSessionsOn } from "../lib/direction-sessions";
+import { useDirectionSessionsOn } from "../lib/direction-sessions-gate";
 import { useDirectionTree, type Direction, type DirectionTree, type ExternalDirection } from "../lib/direction-tree";
 import { directionTaskNode } from "../lib/direction-agent-tree";
 import { sidebarMainTasks, subscribeSidebarMainTasks } from "../lib/labs";

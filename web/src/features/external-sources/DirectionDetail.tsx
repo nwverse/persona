@@ -1,7 +1,8 @@
 import { lazy, Suspense, useCallback, useMemo, useState } from "react";
 import { t } from "../../i18n";
 import { errorText } from "../../lib/api";
-import { useDirectionSessionsOn, type DirectionDetailRead } from "../../lib/direction-sessions";
+import type { DirectionDetailRead } from "../../lib/direction-sessions";
+import { useDirectionSessionsOn } from "../../lib/direction-sessions-gate";
 import { directionTitle, useDirectionTree } from "../../lib/direction-tree";
 import { sameManager, useShownManager } from "../../lib/manager-choice";
 import { navigate } from "../../lib/router";

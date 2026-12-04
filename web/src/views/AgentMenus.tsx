@@ -6,7 +6,7 @@ import { ownRow } from "../lib/folded-rows";
 import { resumeCommand, sessionCanRename, sessionMenuActions } from "../lib/format";
 import { appArchiveDeps, archiveAgent, archiveOffers, closeOffer, offerSessionDelete } from "../lib/agent-archives";
 import { closeAgentAction } from "../lib/close-agent";
-import { canFileSessionToDirection } from "../lib/direction-sessions";
+import { canFileSessionToDirection } from "../lib/direction-sessions-gate";
 import { machineWithHub } from "../lib/mesh";
 import { isPinned } from "../lib/pins";
 import { isMuted } from "../lib/session-actions";
