@@ -11,6 +11,8 @@ func TestManifestUIClients(t *testing.T) {
 	const webPage = `{"id":"primary","title":"Primary","placement":"nav_page","clients":["web"],"fallback_ui":"fallback"}`
 	const iosPage = `{"id":"fallback","title":"Fallback","placement":"plugin_page","clients":["ios"]}`
 	const inheritedPage = `{"id":"inherited","title":"Inherited","placement":"extension_page"}`
+	const webBundle = `,"web_bundle":{"tier":"static","entry":"index.html","files":[` +
+		`{"path":"index.html","bytes":0,"sha256":"0000000000000000000000000000000000000000000000000000000000000000"}]}}`
 	const base = `"manifest_version":1,"id":"example","version":"1.0.0","name":"Example",` +
 		`"runtime":{"command":"bin/example"},"engines":{"extension_protocol":1}`
 	parse := func(clients, items string) (*Manifest, error) {
@@ -35,6 +37,8 @@ func TestManifestUIClients(t *testing.T) {
 		{"null fallback", "", strings.Replace(webPage, `"fallback_ui":"fallback"`, `"fallback_ui":null`, 1), "fallback_ui"},
 		{"compact source", "", strings.Replace(webPage, `"nav_page"`, `"overview_card"`, 1) + `,` + iosPage, "fallback_ui"},
 		{"compact target", "", webPage + `,` + strings.Replace(iosPage, `"plugin_page"`, `"overview_card"`, 1), "fallback_ui"},
+		{"packaged source", "", strings.TrimSuffix(webPage, `}`) + webBundle + `,` + iosPage, ""},
+		{"packaged target", "", webPage + `,` + strings.TrimSuffix(iosPage, `}`) + webBundle, "fallback_ui"},
 		{"cycle", "", webPage + `,` + strings.TrimSuffix(iosPage, `}`) + `,"fallback_ui":"inherited"},` +
 			strings.TrimSuffix(inheritedPage, `}`) + `,"fallback_ui":"primary"}`, "cycle"},
 	} {

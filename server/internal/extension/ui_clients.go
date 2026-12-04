@@ -69,9 +69,9 @@ func (m *Manifest) checkUIClients(items []UIItem) error {
 			continue
 		}
 		if !FullPage(item.Placement) || target == item.ID || !slices.ContainsFunc(items, func(u UIItem) bool {
-			return u.ID == target && FullPage(u.Placement)
+			return u.ID == target && FullPage(u.Placement) && u.WebBundle.Tier == ""
 		}) {
-			return fmt.Errorf("%s fallback_ui: %q must connect two different full pages in this extension", item.ID, target)
+			return fmt.Errorf("%s fallback_ui: %q must link a full page to a different declarative full page in this extension", item.ID, target)
 		}
 		fallbacks[item.ID] = target
 	}
