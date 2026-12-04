@@ -408,9 +408,13 @@ path register the package's `*proc.Conn`; the module Remote is retained until th
 then swapped atomically by `addExtensionConnector` through `connector.Registry.Replace` (one registry lock covers the
 old entry's removal and the new entry's insertion), so concurrent readers never see zero or two connectors and a
 failed registration leaves the Remote serving; `applyIMessage`'s non-built-in branch leaves the Remote in place for
-the ordering where the row reconciliation runs before the package connector is built. Removing the package connector
-or rolling the row back to the built-in re-runs `applyIMessage` after the connector lock is released and restores the
-Remote. Only the
+the ordering where the row reconciliation runs before the package connector is built. The reverse package ->
+built-in rollback is the same atomic swap in the other direction: `removeExtensionConnector` keeps the package
+`*proc.Conn` registered for a restorable rollback (module present, built-in row, a Mac configured) and, after
+releasing the per-id connector lock, `applyIMessage` builds the module Remote and replaces the incumbent through
+`Registry.Replace` under one registry lock, so concurrent `All`/`Get` readers never observe zero connectors during
+the rollback (the concurrent `TestIMessageProviderConnectorRollbackNeverZeroOrTwo` sampler holds it under `-race`);
+removals that cannot restore the built-in use the ordinary `Registry.Remove`. Only the
 approved official provider (`approvedIMessageProvider` in `server/internal/extmgr/imessage_provider.go`: the official
 market with the current or retired official signing key) is admitted like the built-in — its connector is not marked
 as an extension-triage source, so its Inbox items enter as the built-in's did, and the connectors list and

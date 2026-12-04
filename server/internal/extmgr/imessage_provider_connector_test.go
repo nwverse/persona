@@ -8,9 +8,10 @@ package extmgr
 // row). An installed row - the approved official package, or any other row of the same id - makes the generic
 // extension path register that row's *proc.Conn; the module Remote is retained until the package connector is
 // validated and then swapped atomically via connector.Registry.Replace inside addExtensionConnector, the approved
-// provider is admitted like the built-in (its Inbox items skip extension triage), and removing the package connector
-// or rolling the row back to the built-in re-runs applyIMessage after the connector lock is released and brings the
-// module Remote back.
+// provider is admitted like the built-in (its Inbox items skip extension triage); the reverse package -> built-in
+// rollback is the same atomic swap in the other direction: removeExtensionConnector keeps the package proc.Conn for
+// a restorable rollback and applyIMessage Replace's it with the module Remote, which the rollback sampler test checks
+// under concurrent readers.
 //
 // The tests reuse T16271-4's official-package fixture (imessage_provider_fixture_test.go) and imessage_test.go's
 // imessageNode fake Mac. The registry hand-off flag that makes a same-id installed row replace the built-in at Load
@@ -125,8 +126,8 @@ func installOfficialIMessageRow(t *testing.T, h *Manager, config string) *extens
 
 // TestIMessageProviderConnectorOneAtATime covers slice cases (a) and the rollback half of (b): with the built-in row
 // and a Mac the module Remote is the one connector; the approved official package with the same Mac replaces it with
-// a *proc.Conn and no module Remote; Registry.Rollback to the built-in (which removes the package connector through
-// removeExtensionConnector and re-runs applyIMessage) restores exactly the module Remote.
+// a *proc.Conn and no module Remote; Registry.Rollback to the built-in drives removeExtensionConnector's atomic
+// proc.Conn -> Remote Replace through applyIMessage and restores exactly the module Remote.
 func TestIMessageProviderConnectorOneAtATime(t *testing.T) {
 	needsIMessageModule(t) // the module Remote does not exist in persona_without_imessage / persona_core_only
 	ctx := context.Background()
@@ -165,8 +166,8 @@ func TestIMessageProviderConnectorOneAtATime(t *testing.T) {
 	}
 
 	// (b) Roll the row back to the built-in via Registry.Rollback. The rolled_back change applies the built-in
-	// runtime and removes the package conn through removeExtensionConnector; its post-lock applyIMessage brings the
-	// module Remote back.
+	// runtime; removeExtensionConnector keeps the package conn for the restorable rollback and its post-lock
+	// applyIMessage atomically Replace's it with the module Remote.
 	back, err := reg.Rollback(ctx, imessageExtensionID, "test")
 	if err != nil {
 		t.Fatalf("rollback to the built-in: %v", err)
@@ -283,6 +284,79 @@ func TestIMessageProviderConnectorHandoffNeverZeroOrTwo(t *testing.T) {
 	c := requireOneIMessage(t, h)
 	if _, ok := c.(*proc.Conn); !ok {
 		t.Fatalf("after the hand-off connector is %T, want *proc.Conn", c)
+	}
+}
+
+// TestIMessageProviderConnectorRollbackNeverZeroOrTwo is the reverse-direction counterpart of
+// TestIMessageProviderConnectorHandoffNeverZeroOrTwo: it drives the production package -> built-in rollback
+// (Registry.Rollback commits the built-in row and fires the changed callback, whose applyRuntime removes the
+// package proc.Conn through removeExtensionConnector and whose tail re-runs applyIMessage to restore the module
+// Remote) while concurrent readers sample All(). The reverse hand-off must be one atomic proc.Conn -> Remote
+// Registry.Replace: every snapshot holds exactly one imessage connector. The old sequence removed the package
+// connector first and only added the Remote after releasing the connector lock and re-running reconciliation, so a
+// reader could observe zero in that gap (the Round-1 GPT verifier's blocking atomic-rollback finding). Run under
+// -race by the follow-up's verification.
+func TestIMessageProviderConnectorRollbackNeverZeroOrTwo(t *testing.T) {
+	needsIMessageModule(t)
+	ctx := context.Background()
+	h := builtinIMessageConnectorHub(t, "")
+	reg := installOfficialIMessageRow(t, h, `{"machines":["mac"]}`)
+
+	// Precondition: the approved package's proc.Conn is the single imessage connector and the module Remote is out.
+	c := requireOneIMessage(t, h)
+	if _, ok := c.(*proc.Conn); !ok {
+		t.Fatalf("precondition: package-state connector is %T, want *proc.Conn", c)
+	}
+	if h.imessage() != nil {
+		t.Fatal("precondition: the module Remote must not be registered while the package owns the id")
+	}
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	var violations atomic.Int32
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			n := 0
+			for _, c := range h.connectors.All() {
+				if c.ID() == imessagewire.ID {
+					n++
+				}
+			}
+			if n != 1 {
+				violations.Add(1)
+				t.Errorf("concurrent rollback reader observed %d imessage connectors (want exactly 1)", n)
+				return
+			}
+		}
+	}()
+
+	back, err := reg.Rollback(ctx, imessageExtensionID, "test")
+	if err != nil {
+		close(stop)
+		<-done
+		t.Fatalf("rollback to the built-in: %v", err)
+	}
+	close(stop)
+	<-done
+
+	if back.Record.Source != extension.SourceBuiltin {
+		t.Fatalf("rollback row source = %q, want builtin", back.Record.Source)
+	}
+	if v := violations.Load(); v != 0 {
+		t.Fatalf("the rollback produced %d reader snapshots without exactly one imessage connector", v)
+	}
+	c = requireOneIMessage(t, h)
+	if _, ok := c.(imessagewire.Remote); !ok {
+		t.Fatalf("after rollback connector is %T, want imessagewire.Remote", c)
+	}
+	if r := h.imessage(); r == nil || r.Machine() != "mac" {
+		t.Fatalf("after rollback module Remote = %v, want machine mac", r)
 	}
 }
 
