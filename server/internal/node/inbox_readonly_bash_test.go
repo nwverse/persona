@@ -116,7 +116,7 @@ func TestInboxReadOnlyPolicyWireOmitZero(t *testing.T) {
 	if err := json.Unmarshal(raw, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if !decoded.Policy.AllowInboxLocalReadOnlyBash || decoded.Policy.AllowLocalDownloadPaths {
+	if !decoded.Policy.AllowInboxLocalReadOnlyBash || decoded.Policy.AllowLocalDownloadPaths || decoded.Policy.RelaxNonGatedBypassScripts {
 		t.Fatalf("unexpected decoded policy: %+v", decoded.Policy)
 	}
 }
@@ -632,4 +632,204 @@ func TestInboxLocalReadOnlyBashRuntimesAndNoAlwaysBash(t *testing.T) {
 			t.Fatalf("Antigravity Inbox Bash card leaked AlwaysKeys=%v, want empty (#15267)", asked[0].AlwaysKeys)
 		}
 	})
+}
+
+func TestInboxLocalReadOnlyBashSecurityReviewRegressions(t *testing.T) {
+	needsLarkGate(t)
+	f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
+
+	// Clean directories (no credential-named files or dangerous symlinks).
+	cleanDir := filepath.Join(f.home, "clean_proj")
+	cleanSub := filepath.Join(cleanDir, "pkg")
+	cleanDir2 := filepath.Join(f.home, "clean_proj_2")
+	for _, d := range []string{cleanSub, cleanDir2} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, data := range map[string]string{
+		filepath.Join(cleanDir, "README.md"):      "hello clean\n",
+		filepath.Join(cleanSub, "main.go"):        "package pkg\n",
+		filepath.Join(cleanDir2, "README.md"):     "hello clean 2\n",
+		filepath.Join(cleanDir, "filter.jq"):      "env\n",
+		filepath.Join(cleanDir, "paths.list"):     filepath.Join(f.home, ".ssh", "id_rsa") + "\n",
+		filepath.Join(cleanDir, "sample.json"):    `{"name":"ok"}`,
+		filepath.Join(cleanDir, "plain_bin.data"): "printable\n",
+	} {
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Benign in-tree symlink pointing to a regular file inside the clean project.
+	if err := os.Symlink(filepath.Join(cleanDir, "README.md"), filepath.Join(cleanDir, "README.link")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dirty directories for P2-1: nested .env, credentials.json, auth.json, *.key, .lark-cli,
+	// symlink to ~/.ssh/id_rsa, and symlink to a directory.
+	mkDirty := func(name string, files map[string]string) string {
+		dir := filepath.Join(f.home, name)
+		for rel, data := range files {
+			full := filepath.Join(dir, rel)
+			if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(full, []byte(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
+	}
+	dirtyEnvDir := mkDirty("dirty_env", map[string]string{
+		"src/app.go": "package src\n",
+		"sub/.env":   "API_TOKEN=secret\n",
+	})
+	dirtyCredDir := mkDirty("dirty_cred", map[string]string{
+		"src/app.go":              "package src\n",
+		"nested/credentials.json": `{"secret":"1"}`,
+	})
+	dirtyAuthDir := mkDirty("dirty_auth", map[string]string{
+		"sub/auth.json": `{"token":"1"}`,
+	})
+	dirtyKeyDir := mkDirty("dirty_key", map[string]string{
+		"certs/server.key": "PRIVATE KEY\n",
+	})
+	dirtyLarkDir := mkDirty("dirty_lark", map[string]string{
+		".lark-cli/config.json": `{"token":"1"}`,
+	})
+	dirtySymlinkSecretDir := mkDirty("dirty_symlink_secret", map[string]string{
+		"readme.txt": "hi\n",
+	})
+	if err := os.Symlink(filepath.Join(f.home, ".ssh", "id_rsa"), filepath.Join(dirtySymlinkSecretDir, "leak.txt")); err != nil {
+		t.Fatal(err)
+	}
+	dirtySymlinkDirDir := mkDirty("dirty_symlink_dir", map[string]string{
+		"readme.txt": "hi\n",
+	})
+	if err := os.Symlink(cleanDir2, filepath.Join(dirtySymlinkDirDir, "sublink")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Positive cases on clean project directories must still be auto-allowed without cards.
+	allowedCases := []struct {
+		name string
+		cmd  string
+		cwd  string
+	}{
+		{"rg hidden on clean dir", "rg --hidden '' " + cleanDir, cleanDir},
+		{"rg implicit clean cwd", "rg ''", cleanDir},
+		{"grep -r on clean dir", "grep -r '' " + cleanDir, cleanDir},
+		{"grep -r implicit clean cwd", "grep -r ''", cleanDir},
+		{"diff -r on clean dirs", "diff -r " + cleanDir + " " + cleanDir2, cleanDir},
+		{"git grep untracked on clean cwd", "git grep --untracked --no-exclude-standard ''", cleanDir},
+		{"git -C clean grep untracked", "git -C " + cleanDir + " grep --untracked --no-exclude-standard ''", f.repo},
+		{"git grep clean subdir when repo root has env", "git -C " + f.repo + " grep foo -- server/internal/node", f.repo},
+		{"strings plain local file", "strings " + filepath.Join(cleanDir, "plain_bin.data"), cleanDir},
+		{"jq inline filter on clean json", "jq -r '.name' " + filepath.Join(cleanDir, "sample.json"), cleanDir},
+	}
+	for _, tc := range allowedCases {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			before := len(f.fh.interactions())
+			dec, reason, err := f.n.larkCheck(context.Background(), testThread, tc.cwd, tc.cmd,
+				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec != "allow" {
+				t.Fatalf("cmd=%q cwd=%q got decision=%q reason=%q, want allow", tc.cmd, tc.cwd, dec, reason)
+			}
+			if len(f.fh.interactions()) != before {
+				t.Fatalf("cmd=%q unexpectedly opened a card", tc.cmd)
+			}
+		})
+	}
+
+	// Adversarial / fail-closed cases for P2-1, P2-2, and P2-3 must NEVER be auto-allowed.
+	rejectedCases := []struct {
+		name string
+		cmd  string
+		cwd  string
+	}{
+		// P2-1: recursive content searches over trees containing credential-named files / lark-cli / dangerous symlinks
+		{"rg --hidden on dir with .env", "rg --hidden '' " + dirtyEnvDir, cleanDir},
+		{"rg on dir with credentials.json", "rg '' " + dirtyCredDir, cleanDir},
+		{"rg on dir with auth.json", "rg '' " + dirtyAuthDir, cleanDir},
+		{"rg on dir with *.key", "rg '' " + dirtyKeyDir, cleanDir},
+		{"rg on dir with .lark-cli", "rg '' " + dirtyLarkDir, cleanDir},
+		{"rg implicit cwd with .env", "rg ''", dirtyEnvDir},
+		{"rg on dir with symlink to ssh key", "rg '' " + dirtySymlinkSecretDir, cleanDir},
+		{"rg on dir with directory symlink", "rg '' " + dirtySymlinkDirDir, cleanDir},
+		{"grep -r on dir with .env", "grep -r '' " + dirtyEnvDir, cleanDir},
+		{"grep -r on dir with credentials.json", "grep -r '' " + dirtyCredDir, cleanDir},
+		{"grep -r implicit cwd with .env", "grep -r ''", dirtyEnvDir},
+		{"diff -r clean vs dir with .env", "diff -r " + cleanDir + " " + dirtyEnvDir, cleanDir},
+		{"diff -r dir with credentials.json vs clean", "diff -r " + dirtyCredDir + " " + cleanDir, cleanDir},
+		{"diff non-recursive dir with .env", "diff " + cleanDir + " " + dirtyEnvDir, cleanDir},
+		{"diff -r dir with symlink to ssh key", "diff -r " + dirtySymlinkSecretDir + " " + cleanDir, cleanDir},
+		{"git grep untracked implicit cwd with .env", "git grep --untracked --no-exclude-standard ''", dirtyEnvDir},
+		{"git -C dirty_cred grep untracked", "git -C " + dirtyCredDir + " grep --untracked --no-exclude-standard ''", cleanDir},
+		{"git grep glob pathspec on dirty repo", "git -C " + dirtyEnvDir + " grep --untracked --no-exclude-standard '' -- '*.env'", cleanDir},
+		// P2-1: symlink-following flags rejected unconditionally
+		{"rg --follow rejected", "rg --follow '' " + cleanDir, cleanDir},
+		{"rg -L rejected", "rg -L '' " + cleanDir, cleanDir},
+		{"grep -R rejected", "grep -R '' " + cleanDir, cleanDir},
+		{"grep --dereference-recursive rejected", "grep --dereference-recursive '' " + cleanDir, cleanDir},
+		{"find -L rejected", "find -L " + cleanDir + " -name '*.go'", cleanDir},
+		{"find -follow rejected", "find " + cleanDir + " -follow -name '*.go'", cleanDir},
+		{"tree -l rejected", "tree -l " + cleanDir, cleanDir},
+		{"fd -L rejected", "fd -L main " + cleanDir, cleanDir},
+		{"fd --follow rejected", "fd --follow main " + cleanDir, cleanDir},
+		{"ls -RL rejected", "ls -RL " + cleanDir, cleanDir},
+		{"du -L rejected", "du -L " + cleanDir, cleanDir},
+		// P2-2: jq --from-file / -f / -L / --library-path / import / include rejected
+		{"jq -f filter file", "jq -f " + filepath.Join(cleanDir, "filter.jq") + " " + filepath.Join(cleanDir, "sample.json"), cleanDir},
+		{"jq --from-file space", "jq --from-file " + filepath.Join(cleanDir, "filter.jq") + " " + filepath.Join(cleanDir, "sample.json"), cleanDir},
+		{"jq --from-file=file", "jq --from-file=" + filepath.Join(cleanDir, "filter.jq") + " " + filepath.Join(cleanDir, "sample.json"), cleanDir},
+		{"jq -L library path", "jq -L " + cleanDir + " '.' " + filepath.Join(cleanDir, "sample.json"), cleanDir},
+		{"jq --library-path", "jq --library-path " + cleanDir + " '.' " + filepath.Join(cleanDir, "sample.json"), cleanDir},
+		{"jq inline import module", `jq 'import "evil" as e; .' ` + filepath.Join(cleanDir, "sample.json"), cleanDir},
+		{"jq inline include module", `jq 'include "evil"; .' ` + filepath.Join(cleanDir, "sample.json"), cleanDir},
+		// P2-3: GNU strings @response-file and @-prefixed path operands rejected fail-closed
+		{"strings @list relative", "strings @paths.list", cleanDir},
+		{"strings @list absolute", "strings @" + filepath.Join(cleanDir, "paths.list"), cleanDir},
+		{"strings @protected absolute", "strings @" + filepath.Join(f.home, ".bash_history"), cleanDir},
+		{"strings -- @list", "strings -- @" + filepath.Join(cleanDir, "paths.list"), cleanDir},
+		{"strings flag value @list", "strings -s @" + filepath.Join(cleanDir, "paths.list") + " " + filepath.Join(cleanDir, "plain_bin.data"), cleanDir},
+		{"cat @file operand", "cat @" + filepath.Join(cleanDir, "paths.list"), cleanDir},
+		{"head @file operand", "head -n 5 @" + filepath.Join(cleanDir, "paths.list"), cleanDir},
+	}
+	for _, tc := range rejectedCases {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			dec, reason, err := f.n.larkCheck(context.Background(), testThread, tc.cwd, tc.cmd,
+				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec == "allow" {
+				t.Fatalf("security regression cmd=%q cwd=%q was unexpectedly allowed (reason=%q)", tc.cmd, tc.cwd, reason)
+			}
+		})
+	}
+
+	if os.Geteuid() != 0 {
+		t.Run("reject/unreadable subdir fails closed", func(t *testing.T) {
+			unreadableRoot := filepath.Join(f.home, "unreadable_root")
+			lockedSub := filepath.Join(unreadableRoot, "locked")
+			if err := os.MkdirAll(lockedSub, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(lockedSub, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(lockedSub, 0o700) })
+			dec, reason, err := f.n.larkCheck(context.Background(), testThread, cleanDir, "rg '' "+unreadableRoot,
+				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec == "allow" {
+				t.Fatalf("unreadable subdir was unexpectedly allowed (reason=%q)", reason)
+			}
+		})
+	}
 }

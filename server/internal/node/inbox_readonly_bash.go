@@ -2,6 +2,8 @@ package node
 
 import (
 	"errors"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -20,7 +22,7 @@ const (
 var (
 	inboxBareCmdRe      = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 	inboxHelpSubcmdRe   = lazyre.New(`^[A-Za-z0-9+][A-Za-z0-9._+-]{0,63}$`)
-	inboxJqEnvBuiltinRe = lazyre.New(`(^|[^.\w])env\b|\$ENV\b`)
+	inboxJqEnvBuiltinRe = lazyre.New(`(^|[^.\w])env\b|\$ENV\b|(^|[^.\w])(import|include)\s+"`)
 	inboxNumericFlagRe  = lazyre.New(`^[-+][0-9]+$`)
 	inboxCountArgRe     = lazyre.New(`^[+-]?[0-9]+[bBkKmMgGtTpPeEzZyY]*$`)
 	inboxGitShortNumRe  = lazyre.New(`^-[0-9]+$`)
@@ -61,6 +63,7 @@ func (n *Node) inboxLocalReadOnlyBash(command, cwd, launchCwd string, cfg proto.
 	}
 	astSafe := true
 	var calls []*syntax.CallExpr
+	pipedCalls := make(map[*syntax.CallExpr]bool)
 	syntax.Walk(tree, func(node syntax.Node) bool {
 		if !astSafe || node == nil {
 			return false
@@ -93,6 +96,11 @@ func (n *Node) inboxLocalReadOnlyBash(command, cwd, launchCwd string, cfg proto.
 				astSafe = false
 				return false
 			}
+			if (x.Op == syntax.Pipe || x.Op == syntax.PipeAll) && x.Y != nil {
+				if c, ok := x.Y.Cmd.(*syntax.CallExpr); ok {
+					pipedCalls[c] = true
+				}
+			}
 		case *syntax.CallExpr:
 			if len(x.Assigns) != 0 || len(x.Args) == 0 {
 				astSafe = false
@@ -124,7 +132,7 @@ func (n *Node) inboxLocalReadOnlyBash(command, cwd, launchCwd string, cfg proto.
 			}
 			words = words[2:]
 		}
-		if !n.inboxReadOnlySimpleCommand(words, baseCwd, cfg, v) {
+		if !n.inboxReadOnlySimpleCommand(words, baseCwd, pipedCalls[call], cfg, v) {
 			return false
 		}
 	}
@@ -232,7 +240,7 @@ func hasUnescapedShellGlobOrBrace(s string) bool {
 
 // inboxReadOnlySimpleCommand checks one simple command against Categories C (already-allowed read-only gate calls),
 // A (bare --help / --version), and B (audited local read-only commands).
-func (n *Node) inboxReadOnlySimpleCommand(words []string, baseCwd string, cfg proto.AssistantLark, v larkVerdict) bool {
+func (n *Node) inboxReadOnlySimpleCommand(words []string, baseCwd string, pipedIn bool, cfg proto.AssistantLark, v larkVerdict) bool {
 	if len(words) == 0 {
 		return false
 	}
@@ -255,7 +263,7 @@ func (n *Node) inboxReadOnlySimpleCommand(words []string, baseCwd string, cfg pr
 	}
 
 	// Category B: audited local read-only inspection and filtering commands.
-	return n.inboxReadOnlyLocalCommand(cmd, words[1:], baseCwd)
+	return n.inboxReadOnlyLocalCommand(cmd, words[1:], baseCwd, pipedIn)
 }
 
 func inboxReadOnlyLarkCLICall(args []string, v larkVerdict) bool {
@@ -407,7 +415,7 @@ func inboxHelpOrVersionAllowed(words []string, gates []proto.CommandGate) bool {
 	return true
 }
 
-func (n *Node) inboxReadOnlyLocalCommand(cmd string, args []string, baseCwd string) bool {
+func (n *Node) inboxReadOnlyLocalCommand(cmd string, args []string, baseCwd string, pipedIn bool) bool {
 	switch cmd {
 	case "pwd":
 		return inboxCheckOnlyBoolFlags(args, map[string]bool{"-L": true, "-P": true})
@@ -550,7 +558,7 @@ func (n *Node) inboxReadOnlyLocalCommand(cmd string, args []string, baseCwd stri
 	case "grep", "egrep", "fgrep":
 		return n.inboxCheckGrep(args, baseCwd)
 	case "rg":
-		return n.inboxCheckRG(args, baseCwd)
+		return n.inboxCheckRG(args, baseCwd, pipedIn)
 	case "fd", "fdfind":
 		return n.inboxCheckFD(args, baseCwd)
 	case "find":
@@ -1046,6 +1054,13 @@ func (n *Node) inboxCheckFmt(args []string, baseCwd string) bool {
 }
 
 func (n *Node) inboxCheckStrings(args []string, baseCwd string) bool {
+	// GNU binutils strings expands @response-file arguments via libiberty expandargv()
+	// before option parsing (even after "--" or as a flag value); reject any @-prefixed token fail-closed.
+	for _, arg := range args {
+		if strings.HasPrefix(strings.TrimSpace(arg), "@") {
+			return false
+		}
+	}
 	var files []string
 	afterEnd := false
 	for i := 0; i < len(args); i++ {
@@ -1177,7 +1192,7 @@ func (n *Node) inboxCheckChecksum(cmd string, args []string, baseCwd string) boo
 
 func (n *Node) inboxCheckDiff(args []string, baseCwd string) bool {
 	recursive := false
-	var files []string
+	var flagFiles, targets []string
 	afterEnd := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -1213,7 +1228,7 @@ func (n *Node) inboxCheckDiff(args []string, baseCwd string) bool {
 					}
 					i++
 				}
-			case "--from-file", "--to-file", "--exclude-from":
+			case "--from-file", "--to-file":
 				if !inline {
 					if i+1 >= len(args) {
 						return false
@@ -1221,7 +1236,16 @@ func (n *Node) inboxCheckDiff(args []string, baseCwd string) bool {
 					i++
 					val = args[i]
 				}
-				files = append(files, val)
+				targets = append(targets, val)
+			case "--exclude-from":
+				if !inline {
+					if i+1 >= len(args) {
+						return false
+					}
+					i++
+					val = args[i]
+				}
+				flagFiles = append(flagFiles, val)
 			default:
 				return false
 			}
@@ -1252,7 +1276,7 @@ func (n *Node) inboxCheckDiff(args []string, baseCwd string) bool {
 						i++
 						val = args[i]
 					}
-					files = append(files, val)
+					flagFiles = append(flagFiles, val)
 					j = len(arg)
 				default:
 					return false
@@ -1261,14 +1285,19 @@ func (n *Node) inboxCheckDiff(args []string, baseCwd string) bool {
 			continue
 		}
 		if afterEnd || arg != "-" {
-			files = append(files, arg)
+			targets = append(targets, arg)
 		}
 	}
-	if len(files) == 0 {
+	if len(targets) == 0 {
 		return false
 	}
-	for _, f := range files {
-		if !n.inboxReadOnlyPathAllowed(f, baseCwd, recursive) {
+	for _, f := range flagFiles {
+		if !n.inboxReadOnlyPathAllowed(f, baseCwd, false) {
+			return false
+		}
+	}
+	for _, f := range targets {
+		if !n.inboxReadOnlyContentSearchPathAllowed(f, baseCwd, recursive) {
 			return false
 		}
 	}
@@ -1295,7 +1324,7 @@ func (n *Node) inboxCheckLS(args []string, baseCwd string) bool {
 				recursive = true
 			case "--all", "--almost-all", "--human-readable", "--reverse", "--classify",
 				"--directory", "--inode", "--numeric-uid-gid", "--size", "--full-time",
-				"--group-directories-first", "--no-group", "--dereference", "--si":
+				"--group-directories-first", "--no-group", "--si":
 				if inline {
 					return false
 				}
@@ -1316,7 +1345,7 @@ func (n *Node) inboxCheckLS(args []string, baseCwd string) bool {
 				switch arg[j] {
 				case 'R':
 					recursive = true
-				case 'a', 'A', 'l', 'h', 'r', 't', 'S', '1', 'd', 'F', 'G', 'i', 'n', 'o', 'g', 's', 'U', 'u', 'c', 'X', 'v', 'L', 'p', 'k', 'm', 'x', 'C', 'Q', 'b', 'q':
+				case 'a', 'A', 'l', 'h', 'r', 't', 'S', '1', 'd', 'F', 'G', 'i', 'n', 'o', 'g', 's', 'U', 'u', 'c', 'X', 'v', 'p', 'k', 'm', 'x', 'C', 'Q', 'b', 'q':
 				case 'T', 'w', 'I':
 					if j+1 == len(arg) {
 						if i+1 >= len(args) {
@@ -1376,7 +1405,7 @@ func (n *Node) inboxCheckTree(args []string, baseCwd string) bool {
 		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
-				case 'a', 'd', 'l', 'f', 'i', 'q', 'N', 'Q', 'p', 'u', 'g', 's', 'h', 'D', 'F', 'v', 'r', 't', 'c', 'U', 'n', 'C', 'A', 'S', 'x', 'J':
+				case 'a', 'd', 'f', 'i', 'q', 'N', 'Q', 'p', 'u', 'g', 's', 'h', 'D', 'F', 'v', 'r', 't', 'c', 'U', 'n', 'C', 'A', 'S', 'x', 'J':
 				case 'L', 'P', 'I':
 					if j+1 == len(arg) {
 						if i+1 >= len(args) {
@@ -1419,7 +1448,7 @@ func (n *Node) inboxCheckDU(args []string, baseCwd string) bool {
 			key, val, inline := strings.Cut(arg, "=")
 			switch key {
 			case "--all", "--apparent-size", "--bytes", "--total", "--human-readable", "--si",
-				"--inodes", "--summarize", "--one-file-system", "--dereference", "--separate-dirs", "--null":
+				"--inodes", "--summarize", "--one-file-system", "--separate-dirs", "--null":
 				if inline {
 					return false
 				}
@@ -1449,7 +1478,7 @@ func (n *Node) inboxCheckDU(args []string, baseCwd string) bool {
 		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
-				case 'a', 'b', 'c', 'h', 'H', 'k', 'm', 'g', 's', 'x', 'L', 'P', 'S', '0':
+				case 'a', 'b', 'c', 'h', 'H', 'k', 'm', 'g', 's', 'x', 'P', 'S', '0':
 				case 'd', 'B', 't', 'I':
 					if j+1 == len(arg) {
 						if i+1 >= len(args) {
@@ -1751,10 +1780,9 @@ func (n *Node) inboxCheckSed(args []string, baseCwd string) bool {
 }
 
 func (n *Node) inboxCheckJQ(args []string, baseCwd string) bool {
-	hasFilterFile := false
 	var filter string
 	hasFilter := false
-	var files, dirs []string
+	var files []string
 	afterEnd := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -1763,7 +1791,9 @@ func (n *Node) inboxCheckJQ(args []string, baseCwd string) bool {
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "--") {
-			key, val, inline := strings.Cut(arg, "=")
+			key, _, inline := strings.Cut(arg, "=")
+			// Explicitly rejects --from-file and --library-path (symmetric with sed rejecting -f/--file)
+			// so external filter/module files cannot bypass the inline env/$ENV redline or TOCTOU.
 			switch key {
 			case "--raw-output", "--raw-input", "--slurp", "--compact-output", "--null-input",
 				"--exit-status", "--ascii-output", "--sort-keys", "--color-output", "--monochrome-output",
@@ -1783,16 +1813,6 @@ func (n *Node) inboxCheckJQ(args []string, baseCwd string) bool {
 					return false
 				}
 				i += 2
-			case "--from-file":
-				if !inline {
-					if i+1 >= len(args) {
-						return false
-					}
-					i++
-					val = args[i]
-				}
-				hasFilterFile = true
-				files = append(files, val)
 			case "--argfile", "--slurpfile", "--rawfile":
 				if inline || i+2 >= len(args) {
 					return false
@@ -1808,56 +1828,25 @@ func (n *Node) inboxCheckJQ(args []string, baseCwd string) bool {
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
 				case 'r', 'R', 's', 'c', 'n', 'e', 'a', 'S', 'C', 'M', 'j', '0':
-				case 'f':
-					var val string
-					if j+1 < len(arg) {
-						val = arg[j+1:]
-					} else {
-						if i+1 >= len(args) {
-							return false
-						}
-						i++
-						val = args[i]
-					}
-					hasFilterFile = true
-					files = append(files, val)
-					j = len(arg)
-				case 'L':
-					var val string
-					if j+1 < len(arg) {
-						val = arg[j+1:]
-					} else {
-						if i+1 >= len(args) {
-							return false
-						}
-						i++
-						val = args[i]
-					}
-					dirs = append(dirs, val)
-					j = len(arg)
 				default:
+					// Explicitly rejects -f (from-file), -L (library-path), and unknown flags.
 					return false
 				}
 			}
 			continue
 		}
-		if !hasFilterFile && !hasFilter {
+		if !hasFilter {
 			filter = arg
 			hasFilter = true
 		} else if afterEnd || arg != "-" {
 			files = append(files, arg)
 		}
 	}
-	if !hasFilterFile && !hasFilter {
+	if !hasFilter {
 		return false
 	}
-	if hasFilter && inboxJqEnvBuiltinRe.MatchString(filter) {
+	if inboxJqEnvBuiltinRe.MatchString(filter) {
 		return false
-	}
-	for _, d := range dirs {
-		if !n.inboxReadOnlyPathAllowed(d, baseCwd, true) {
-			return false
-		}
 	}
 	for _, f := range files {
 		if !n.inboxReadOnlyPathAllowed(f, baseCwd, false) {
@@ -1884,7 +1873,7 @@ func (n *Node) inboxCheckGrep(args []string, baseCwd string) bool {
 		if !afterEnd && strings.HasPrefix(arg, "--") {
 			key, val, inline := strings.Cut(arg, "=")
 			switch key {
-			case "--recursive", "--dereference-recursive":
+			case "--recursive":
 				if inline {
 					return false
 				}
@@ -1953,7 +1942,7 @@ func (n *Node) inboxCheckGrep(args []string, baseCwd string) bool {
 		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
-				case 'r', 'R':
+				case 'r':
 					recursive = true
 				case 'E', 'F', 'G', 'P', 'i', 'v', 'w', 'x', 'c', 'L', 'l', 'o', 'q', 's', 'n', 'H', 'h', 'b', 'T', 'Z', 'u', 'a', 'I', 'z':
 				case 'e':
@@ -2032,21 +2021,22 @@ func (n *Node) inboxCheckGrep(args []string, baseCwd string) bool {
 	}
 	if len(paths) == 0 {
 		if recursive {
-			return n.inboxReadOnlyPathAllowed(baseCwd, baseCwd, true)
+			return n.inboxReadOnlyContentSearchPathAllowed(baseCwd, baseCwd, true)
 		}
 		return true
 	}
 	for _, p := range paths {
-		if !n.inboxReadOnlyPathAllowed(p, baseCwd, recursive) {
+		if !n.inboxReadOnlyContentSearchPathAllowed(p, baseCwd, recursive) {
 			return false
 		}
 	}
 	return true
 }
 
-func (n *Node) inboxCheckRG(args []string, baseCwd string) bool {
+func (n *Node) inboxCheckRG(args []string, baseCwd string, pipedIn bool) bool {
 	hasPatternFlag := false
-	noPatternMode := false
+	filesMode := false
+	typeListMode := false
 	var flagFiles, paths []string
 	afterEnd := false
 	for i := 0; i < len(args); i++ {
@@ -2057,19 +2047,24 @@ func (n *Node) inboxCheckRG(args []string, baseCwd string) bool {
 		}
 		if !afterEnd && strings.HasPrefix(arg, "--") {
 			key, val, inline := strings.Cut(arg, "=")
-			// Explicitly rejects --pre, --pre-glob, --hostname-bin, --search-zip, etc.
+			// Explicitly rejects --pre, --pre-glob, --hostname-bin, --search-zip, --follow, etc.
 			switch key {
-			case "--files", "--type-list":
+			case "--files":
 				if inline {
 					return false
 				}
-				noPatternMode = true
+				filesMode = true
+			case "--type-list":
+				if inline {
+					return false
+				}
+				typeListMode = true
 			case "--line-number", "--no-line-number", "--with-filename", "--no-filename",
 				"--ignore-case", "--case-sensitive", "--smart-case", "--fixed-strings",
 				"--invert-match", "--word-regexp", "--line-regexp", "--count", "--count-matches",
 				"--files-with-matches", "--files-without-match", "--only-matching", "--quiet",
 				"--no-messages", "--hidden", "--no-ignore", "--no-ignore-vcs", "--no-ignore-dot",
-				"--follow", "--multiline", "--multiline-dotall", "--pcre2", "--heading", "--no-heading",
+				"--multiline", "--multiline-dotall", "--pcre2", "--heading", "--no-heading",
 				"--column", "--vimgrep", "--json", "--stats", "--null", "--null-data", "--trim",
 				"--text", "--binary", "--no-config", "--one-file-system", "--passthrough",
 				"--glob-case-insensitive", "--include-zero", "--byte-offset":
@@ -2117,7 +2112,7 @@ func (n *Node) inboxCheckRG(args []string, baseCwd string) bool {
 		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
-				case 'n', 'N', 'H', 'I', 'i', 's', 'S', 'F', 'v', 'w', 'x', 'c', 'l', 'o', 'q', 'L', 'U', 'P', 'u', 'a', '0', 'b', 'p':
+				case 'n', 'N', 'H', 'I', 'i', 's', 'S', 'F', 'v', 'w', 'x', 'c', 'l', 'o', 'q', 'U', 'P', 'u', 'a', '0', 'b', 'p':
 				case 'e':
 					if j+1 == len(arg) {
 						if i+1 >= len(args) {
@@ -2152,12 +2147,13 @@ func (n *Node) inboxCheckRG(args []string, baseCwd string) bool {
 					}
 					j = len(arg)
 				default:
+					// Explicitly rejects -L (--follow) and unknown short flags.
 					return false
 				}
 			}
 			continue
 		}
-		if !noPatternMode && !hasPatternFlag {
+		if !filesMode && !typeListMode && !hasPatternFlag {
 			hasPatternFlag = true
 			continue
 		}
@@ -2165,7 +2161,7 @@ func (n *Node) inboxCheckRG(args []string, baseCwd string) bool {
 			paths = append(paths, arg)
 		}
 	}
-	if !noPatternMode && !hasPatternFlag {
+	if !filesMode && !typeListMode && !hasPatternFlag {
 		return false
 	}
 	for _, f := range flagFiles {
@@ -2174,10 +2170,13 @@ func (n *Node) inboxCheckRG(args []string, baseCwd string) bool {
 		}
 	}
 	if len(paths) == 0 {
-		return n.inboxReadOnlyPathAllowed(baseCwd, baseCwd, true)
+		if typeListMode || (pipedIn && !filesMode) {
+			return true
+		}
+		return n.inboxReadOnlyContentSearchPathAllowed(baseCwd, baseCwd, true)
 	}
 	for _, p := range paths {
-		if !n.inboxReadOnlyPathAllowed(p, baseCwd, true) {
+		if !n.inboxReadOnlyContentSearchPathAllowed(p, baseCwd, true) {
 			return false
 		}
 	}
@@ -2200,7 +2199,7 @@ func (n *Node) inboxCheckFD(args []string, baseCwd string) bool {
 			switch key {
 			case "--hidden", "--no-ignore", "--no-ignore-vcs", "--no-ignore-parent", "--unrestricted",
 				"--case-sensitive", "--ignore-case", "--glob", "--fixed-strings", "--absolute-path",
-				"--list-details", "--follow", "--full-path", "--print0", "--quiet", "--prune",
+				"--list-details", "--full-path", "--print0", "--quiet", "--prune",
 				"--strip-cwd-prefix", "--one-file-system", "--show-errors":
 				if inline {
 					return false
@@ -2252,7 +2251,7 @@ func (n *Node) inboxCheckFD(args []string, baseCwd string) bool {
 		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			for j := 1; j < len(arg); j++ {
 				switch arg[j] {
-				case 'H', 'I', 'u', 's', 'i', 'g', 'F', 'a', 'l', 'L', 'p', '0', '1', 'q':
+				case 'H', 'I', 'u', 's', 'i', 'g', 'F', 'a', 'l', 'p', '0', '1', 'q':
 				case 'd', 't', 'e', 'E', 'S', 'c', 'j':
 					if j+1 == len(arg) {
 						if i+1 >= len(args) {
@@ -2298,7 +2297,8 @@ func (n *Node) inboxCheckFind(args []string, baseCwd string) bool {
 	i := 0
 	for i < len(args) {
 		a := args[i]
-		if a == "-H" || a == "-L" || a == "-P" || inboxFindOptLevelRe.MatchString(a) {
+		// Reject -L / -H symlink-following flags; allow only -P (no-follow) and -O[0-3].
+		if a == "-P" || inboxFindOptLevelRe.MatchString(a) {
 			i++
 			continue
 		}
@@ -2332,7 +2332,7 @@ func (n *Node) inboxCheckFind(args []string, baseCwd string) bool {
 		case "(", ")", "!", "-not", "-a", "-and", "-o", "-or", ",",
 			"-print", "-print0", "-ls", "-prune", "-depth", "-mount", "-xdev",
 			"-empty", "-readable", "-writable", "-executable", "-true", "-false",
-			"-daystart", "-follow", "-noleaf", "-nowarn", "-warn",
+			"-daystart", "-noleaf", "-nowarn", "-warn",
 			"-ignore_readdir_race", "-noignore_readdir_race":
 		case "-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename",
 			"-lname", "-ilname", "-regex", "-iregex", "-regextype",
@@ -2707,6 +2707,7 @@ func inboxCheckGitSymbolicRef(args []string) bool {
 }
 
 func (n *Node) inboxCheckGitGrep(args []string, gitCwd string) bool {
+	var postDashDash []string
 	afterEnd := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -2757,9 +2758,32 @@ func (n *Node) inboxCheckGitGrep(args []string, gitCwd string) bool {
 			continue
 		}
 		if afterEnd {
-			if !n.inboxReadOnlyPathAllowed(arg, gitCwd, true) {
+			postDashDash = append(postDashDash, arg)
+		} else if strings.HasPrefix(arg, "/") || strings.HasPrefix(arg, "~") || strings.Contains(arg, "../") || strings.HasSuffix(arg, "/..") || arg == ".." {
+			if !n.inboxReadOnlyContentSearchPathAllowed(arg, gitCwd, true) {
 				return false
 			}
+		}
+	}
+	if len(postDashDash) == 0 {
+		return n.inboxReadOnlyContentSearchPathAllowed(gitCwd, gitCwd, true)
+	}
+	scannedCwd := false
+	for _, p := range postDashDash {
+		if !n.inboxReadOnlyPathAllowed(p, gitCwd, true) {
+			return false
+		}
+		if strings.HasPrefix(p, ":") || strings.ContainsAny(p, "*?[]") {
+			if !scannedCwd {
+				if !n.inboxReadOnlyContentSearchPathAllowed(gitCwd, gitCwd, true) {
+					return false
+				}
+				scannedCwd = true
+			}
+			continue
+		}
+		if !n.inboxReadOnlyContentSearchPathAllowed(p, gitCwd, true) {
+			return false
 		}
 	}
 	return true
@@ -2911,7 +2935,8 @@ func (n *Node) inboxReadOnlyPathAllowed(arg, baseCwd string, recursive bool) boo
 	if trimmed == "" || strings.ContainsRune(trimmed, 0) || truncatedCommandNoteRe.MatchString(trimmed) {
 		return false
 	}
-	if strings.HasPrefix(strings.ToLower(trimmed), "file:") {
+	// Reject @response-file operands (e.g. GNU binutils strings @list) and file: URIs fail-closed.
+	if strings.HasPrefix(trimmed, "@") || strings.HasPrefix(strings.ToLower(trimmed), "file:") {
 		return false
 	}
 	// Reject ~otheruser syntax; allow "~" and "~/..." only when home is known.
@@ -2964,6 +2989,104 @@ func (n *Node) inboxReadOnlyPathAllowed(arg, baseCwd string, recursive bool) boo
 		}
 	}
 	return true
+}
+
+// inboxReadOnlyContentSearchPathAllowed runs Layer 3 on a path operand or implicit directory for commands that read
+// file contents across directories (rg, grep -r, diff, git grep). If the resolved target is a directory, it walks the
+// subtree fail-closed (reusing grepReadsCredentials plus symlink, lark-config, secret-path, and error checks).
+func (n *Node) inboxReadOnlyContentSearchPathAllowed(arg, baseCwd string, recursive bool) bool {
+	if !n.inboxReadOnlyPathAllowed(arg, baseCwd, recursive) {
+		return false
+	}
+	trimmed := strings.TrimSpace(arg)
+	p := proto.ExpandHome(trimmed, n.home)
+	uncleaned := p
+	if !filepath.IsAbs(uncleaned) {
+		if strings.TrimSpace(baseCwd) == "" {
+			return false
+		}
+		uncleaned = inboxJoinUncleaned(baseCwd, uncleaned)
+	}
+	clean := filepath.Clean(uncleaned)
+	target := clean
+	for _, probe := range []string{uncleaned, clean} {
+		real, err := n.realPath(probe)
+		if err != nil && (errors.Is(err, errOffLimits) || errors.Is(err, errTooManyLinks)) {
+			return false
+		}
+		if real != "" {
+			target = real
+			break
+		}
+	}
+	fi, err := os.Stat(target)
+	if err != nil {
+		// Fail closed on unreadable/missing targets or broken symlinks.
+		return false
+	}
+	if !fi.IsDir() {
+		return true
+	}
+	stateDirs := []string{n.dir, identity.DataDir(n.home)}
+	return !n.inboxContentTreeDenied(target, stateDirs)
+}
+
+// inboxContentTreeDenied returns true when a directory tree that a content-search utility would read contains any
+// credential-named file, lark-cli config path, Persona space, guarded/secret path, symlink to a sensitive path or
+// directory, unreadable entry, or more than grepScanLimit entries.
+func (n *Node) inboxContentTreeDenied(dir string, stateDirs []string) bool {
+	if grepReadsCredentials(dir) {
+		return true
+	}
+	count := 0
+	denied := false
+	walkErr := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			denied = true
+			return fs.SkipAll
+		}
+		count++
+		if count > grepScanLimit {
+			denied = true
+			return fs.SkipAll
+		}
+		if credentialName(d.Name()) || larkMentionsConfigPath(p) {
+			denied = true
+			return fs.SkipAll
+		}
+		if p != dir {
+			if d.IsDir() && identity.SpaceOf(p) != "" {
+				denied = true
+				return fs.SkipAll
+			}
+			if readGuarded(p, "", n.home, stateDirs) || isInboxExtraForbiddenReadPath(p, n.home, d.IsDir()) {
+				denied = true
+				return fs.SkipAll
+			}
+			if n.inboxSecretPathDeniedWithMode(p, dir, d.IsDir()) {
+				denied = true
+				return fs.SkipAll
+			}
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			resolved, rerr := n.realPath(p)
+			if rerr != nil || resolved == "" {
+				denied = true
+				return fs.SkipAll
+			}
+			if !n.inboxReadOnlyPathAllowed(resolved, dir, false) {
+				denied = true
+				return fs.SkipAll
+			}
+			tfi, serr := os.Stat(resolved)
+			if serr != nil || tfi.IsDir() {
+				denied = true
+				return fs.SkipAll
+			}
+		}
+		return nil
+	})
+	return walkErr != nil || denied
 }
 
 var inboxHomeForbiddenFiles = map[string]bool{
