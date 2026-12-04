@@ -22,7 +22,10 @@ registerHooks({
    export const phoneTextSize={attach(){},refresh(scale){s.fontScale=scale;},detach(){}};
    export const phonePasswordLogin={receive(uri){if(!s.expectPasswordReturn || uri!==s.expectPasswordReturn)return false;s.receivedPasswordReturn=uri;return true;}};
    export const AbilityConstant={MemoryLevel:{MEMORY_LEVEL_MODERATE:0,MEMORY_LEVEL_LOW:1,MEMORY_LEVEL_CRITICAL:2}},ConfigurationConstant={ColorMode:{COLOR_MODE_LIGHT:1,COLOR_MODE_DARK:2,COLOR_MODE_NOT_SET:0}},Want={},common={};
-   export const appMemoryOptimizer={async evictFilePages(files){s.evictedPages=(s.evictedPages||[]).concat(files);}};
+   export const appMemoryOptimizer={async evictFilePages(files){s.evictedPages=(s.evictedPages||[]).concat(files);},async evictModuleFilePages(modules){s.evictedModules=(s.evictedModules||[]).concat(modules);}};
+   export const nativeMemoryOptimizer={handleMemoryLevel(level,evictFiles,evictModules){if(level>=1 && evictFiles)evictFiles(['libpersona_core_ohos.so','libpersona_ssh.so','libpersona_ssh_core.so']).catch(()=>{});if(level>=2 && evictModules)evictModules(['entry']).catch(()=>{});}};
+   export function registerNativeCoreProjections(){s.nativeCoreRegistered=(s.nativeCoreRegistered||0)+1;return [];}
+   export function clearNativeCoreCaches(){s.nativeCoreCachesCleared=(s.nativeCoreCachesCleared||0)+1;}
    export const rpc={};
    export class UIAbility {context={config:{fontSizeScale:1},resourceManager:{},getApplicationContext:()=>({setColorMode(){}})};callee={on(m,cb){s.callees=s.callees||{};s.callees[m]=cb;},off(m){if(s.callees)delete s.callees[m];}};}
    export const window={};export const Strings={bind(){},refresh(){}};export const tr=(k)=>k;

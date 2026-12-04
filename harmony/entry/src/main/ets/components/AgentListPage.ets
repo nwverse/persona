@@ -3143,7 +3143,11 @@ export struct AgentListPage {
             (line.row && isBatchItemSelected(this.batchSelection, line.row.bound.value.key()) ? '1' : '0') + ':' +
             (line.row && this.dropTargetAgentKey === line.row.bound.value.key() ? 'd' : '0') + ':' +
             (line.row && this.focusedAgentKey() === line.row.bound.value.key() ? 'f' : '0')
-          ).virtualScroll({totalCount:this.spaceListLines.length,reusable:false})
+          ).virtualScroll({
+            totalCount: this.spaceListLines.length,
+            reusable: false,
+            memoryOptimizationStrategy: RepeatMemOptStrategy.ENABLE_AUTO_CACHE_OPTIMIZATION
+          })
         } else ForEach(this.groupBindings, (binding: BoundAgentGroup) => {
             ListItemGroup({ header: () => this.groupHeader(binding) }) {
               Repeat<BoundAgentRow>(this.displayRows(binding)).each((entry: RepeatItem<BoundAgentRow>) => {
@@ -3153,7 +3157,11 @@ export struct AgentListPage {
                 (isBatchItemSelected(this.batchSelection, row.bound.value.key()) ? '1' : '0') + ':' +
                 (this.dropTargetAgentKey === row.bound.value.key() ? 'd' : '0') + ':' +
                 (this.focusedAgentKey() === row.bound.value.key() ? 'f' : '0')
-              ).virtualScroll({totalCount:this.displayRows(binding).length,reusable:false})
+              ).virtualScroll({
+                totalCount: this.displayRows(binding).length,
+                reusable: false,
+                memoryOptimizationStrategy: RepeatMemOptStrategy.ENABLE_AUTO_CACHE_OPTIMIZATION
+              })
             }.id('agents.group.' + binding.value.id)
             if (this.hasGroupOverflow(binding)) this.groupOverflow(binding)
           }, (binding: BoundAgentGroup) => this.agentGroupKey(binding))
@@ -3168,6 +3176,11 @@ export struct AgentListPage {
               onOpenTodo:(row:ResourceRow)=>this.onOpenTodo(row),
               rowContent:(row:ResourceRow,depth:number):void=>this.taskRow(row,depth)})
           }).key((section:AgentTaskSection)=>this.taskSectionKey(section))
+            .virtualScroll({
+              totalCount: this.taskSections.length,
+              reusable: false,
+              memoryOptimizationStrategy: RepeatMemOptStrategy.ENABLE_AUTO_CACHE_OPTIMIZATION
+            })
         } else if (!this.workspace.hasRows() && !this.workspace.loading && !this.workspace.awaitingSource()) ListItem() {
           PersonaEmptyState({
             symbol: this.workspace.search ? Symbols.search : Symbols.agents,

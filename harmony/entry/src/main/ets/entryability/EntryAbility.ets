@@ -23,6 +23,8 @@ import { LIVE_VIEW_BACKGROUND_GRACE_MS } from '../core/FleetLiveState';
 import { Wire } from '../models/Wire';
 import { AgentViewCore } from '../models/AgentViews';
 import { clearAgentListSortCaches, nativeAgentViews } from '../core/AgentListAdapter';
+import { clearNativeCoreCaches, registerNativeCoreProjections } from '../platform/NativeCore';
+import { nativeMemoryOptimizer } from '../platform/NativeMemoryOptimizer';
 import { KnowledgeRecording } from '../models/KnowledgeRecording';
 import { NativeRecording } from '../platform/NativeRecording';
 import { HubTransport } from '../platform/HubTransport';
@@ -87,8 +89,12 @@ export default class EntryAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     // Sessions from an older manager get their five-phase view from the shared core (#15397).
     AgentViewCore.fallback = nativeAgentViews;
+    registerNativeCoreProjections();
     TranscriptModel.snapshotPacker = packTranscriptSnapshot;
-    ClientModel.registerMemoryTrimHook((_level: number): void => { clearAgentListSortCaches(); });
+    ClientModel.registerMemoryTrimHook((_level: number): void => {
+      clearAgentListSortCaches();
+      clearNativeCoreCaches();
+    });
     nativeBackgroundContinuity.initialize(this.context);
     this.unsubscribeTaskCancel = nativeBackgroundContinuity.onTaskCancelled((_reason: number, activeKinds: ContinuousTaskKind[]): void => {
       if (activeKinds.includes('audio_recording')) {
@@ -376,15 +382,13 @@ export default class EntryAbility extends UIAbility {
   }
   onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
     client.trimMemory(level);
-    try {
-      if (level >= AbilityConstant.MemoryLevel.MEMORY_LEVEL_LOW) {
-        appMemoryOptimizer.evictFilePages([
-          'libpersona_core_ohos.so',
-          'libpersona_ssh.so',
-          'libpersona_ssh_core.so'
-        ]).catch(() => {});
-      }
-    } catch (_) {}
+    clearAgentListSortCaches();
+    clearNativeCoreCaches();
+    nativeMemoryOptimizer.handleMemoryLevel(
+      level,
+      (files: string[]): Promise<void> => appMemoryOptimizer.evictFilePages(files),
+      (modules: string[]): Promise<void> => appMemoryOptimizer.evictModuleFilePages(modules)
+    );
   }
   onWindowStageDestroy(): void { nativeEnvironment.unbindWindow(); }
   onBackground(): void {

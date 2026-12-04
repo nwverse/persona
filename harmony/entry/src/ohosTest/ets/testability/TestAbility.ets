@@ -15,6 +15,7 @@ import nativePhoneTests from '../test/NativePhone.test';
 import nativeCoreTests from '../test/NativeCore.test';
 import nativeXiaoYiTests, { nativeXiaoYiHubE2ETests, nativeXiaoYiPreviewHold } from '../test/NativeXiaoYi.test';
 import nativeUiSmokeTests from '../test/NativeUiSmoke.test';
+import performanceAndLeaksTests from '../test/PerformanceAndLeaks.test';
 import { bindNativeTestContext } from '../test/NativeContext';
 
 export default class TestAbility extends UIAbility {
@@ -56,6 +57,7 @@ export default class TestAbility extends UIAbility {
     if (fixtureArgument('phoneCheck')) testArguments.parameters['-s timeout'] = '90000';
     if (fixtureArgument('xiaoYiHubUrl')) testArguments.parameters['-s timeout'] = '90000';
     if (fixtureArgument('uiSmoke') === '1') testArguments.parameters['-s timeout'] = '160000';
+    if (fixtureArgument('perfBench') === '1') testArguments.parameters['-s timeout'] = '120000';
     Hypium.hypiumTest(abilityDelegatorRegistry.getAbilityDelegator(), testArguments, (): void => {
       if (fixtureArgument('coreReplay')) nativeCoreTests();
       else if (fixtureArgument('ipv6FixturePort')) nativeIPv6TransportTests();
@@ -69,6 +71,7 @@ export default class TestAbility extends UIAbility {
       else if (fixtureArgument('xiaoYiHubUrl')) nativeXiaoYiHubE2ETests();
       else if (fixtureArgument('xiaoYiCheck') === '1') nativeXiaoYiTests();
       else if (fixtureArgument('uiSmoke') === '1') nativeUiSmokeTests();
+      else if (fixtureArgument('perfBench') === '1') performanceAndLeaksTests();
       else { nativeStorageTests(); nativeXiaoYiTests(); nativeRFBTests(); if (fixtureArgument('fixtureAddress')) nativeTransportTests(); if (fixtureArgument('previewCheck')) nativePreviewTests(); }
     });
   }
