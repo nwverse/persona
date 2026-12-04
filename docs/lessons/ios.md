@@ -565,7 +565,7 @@ with a gated FakeHub response: a fixed sleep makes this race look random and mis
 
 ## Example-domain labels must be generic too (#3593)
 
-An `example.com` suffix does not make its hostname label anonymous: the label can still match a configured private machine value and block both app and web prebuild privacy scans. Use neutral fixture labels and change the expected route together, preserving trimming, encoding and forwarding assertions. Do not exempt a private value just because it appears in test data.
+An `example.com` suffix does not make its hostname label anonymous: `scripts/privacy_check.py` still blocks a label that matches a private machine value. Use neutral fixture labels; never exempt it.
 
 ## Binary-plist reference bytes are not text (#3166)
 
@@ -1739,16 +1739,9 @@ Use an invalidation revision as the task key and handle the flag after completio
   SpringBoard accessibility labels may combine title / body; match titles with `CONTAINS`, not whole-label equality.
   New system reply editors are `TextView`, as is notification body; wait for Send then choose the lowest editor, not a fixed `TextField` query (#1862).
 - Root swapping to a full extension page dismantles `ShellWindowHooks` and closes its toast window; enable `ToastOverlay` in RootView during system extension pages. Writing `AppModel.toast` alone does not prove visibility; foreground-action regression asserts the toast actually appears (#1862).
-- DEBUG argument names must not match Swift identifiers: enum cases enter Release reflection `strings` and trigger `release.sh` false positives
-  (`Tab.workbench` collided with `-workbench`, renamed `-openWorkbench`). Use `open…` / `show…` names unlike type members and add them to `scripts/release/debug_switches.txt`.
-  Stored properties also collide (2026-10-31, `AgentsListMenu.Actions`.openMonitor vs `-openMonitor` stopped TestFlight 50). For new properties,
-  first build locally `xcodebuild build -configuration Release -destination generic/platform=iOS CODE_SIGNING_ALLOWED=NO` and run `python3 scripts/release/debug_switches.py check` on `Release-iphoneos/Persona.app/Persona`.
-  It happened again with `WorkspaceSidebarCard.openAgent` vs `-openAgent` (2026-11-09, #1675 stopped TestFlight 214, renamed `selectAgent` in #2179):
-  name closure properties `select…` / `on…`, not `open…` / `show…`. `@State` / `@Binding` / `@Environment` properties are stored as `_name` and never collide.
-  And again on 2026-11-15 with `openAgent` (two views) and `openMachines` (#8306), so it is now a check:
-  `python3 scripts/test/test_apple_release_switch_names.py` reads the app's sources outside `#if DEBUG` (the conditions as a
-  device Release archive sees them) for stored properties, enum cases, `@objc` names and string literals equal to a name in
-  `scripts/release/debug_switches.txt`. It runs with the other `scripts/test/test_apple*.py` checks before merge.
+- DEBUG argument names must not match Swift identifiers (stored properties, enum cases, `@objc` names): Release reflection
+  `strings` makes `release.sh` refuse the build (`openAgent`, `openMonitor`, `openMachines` stopped TestFlight; #2179, #8306).
+  `scripts/test/test_apple_release_switch_names.py` now fails the collision before merge; name closure properties `select…` / `on…`.
 - Launch-argument defaults are `strings` (`-dev.compact YES` is "YES"). Read booleans / numbers with `bool(forKey:)` / `integer(forKey:)` / `double(forKey:)` like AppStorage,
   not `object(forKey:) as? Bool`, which silently falls back (#1473 `StoredValue` broke `-dev.compact YES`; `CompactListShots` showed cards instead of compact rows, #2147).
 - Live Activities (`docs/apple/live-activity.md`): ActivityKit uses default JSONDecoder for `content-state`; `Date` values start 2001; pass Unix-second numbers.
@@ -2546,9 +2539,7 @@ but UIKit still had a page with only Agents Back and empty content.
 - #5743 and #5757 each added `"Run"` to `Localizable.xcstrings`. Each passed `apple_l10n.py check` against its own base, and git merged them
   without a conflict, because the two entries sat at different places in the file. Master then had a duplicate JSON key: `check` failed,
   and Xcode rejects such a catalog.
-- After every merge of `main` into a branch, run `python3 scripts/i18n/apple_l10n.py check`, even when git reported no conflict in the catalog.
-  PR runs (scripts-tests.yml) each see their own base, so only a run on `main` itself catches two PRs that merged close together:
-  run `check` on `main` right after your PR merges, too.
+- `apple_l10n.py check` rejects the duplicate key (CI "Apple catalogs and localization source"): run it after every merge of `main`.
 
 ### An interpolated String looks up a `%@` key the catalog doesn't have (#5544)
 - `String(localized: "Exit code \(code)")` with `code` a `String` (or a regex match's `Substring`) asks for `"Exit code %@"`. The catalog had
