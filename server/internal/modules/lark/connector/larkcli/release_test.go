@@ -13,7 +13,12 @@ func exampleReleaseRule() ReleaseCardRule {
 	return ReleaseCardRule{BotID: "cli_example", BotIDType: "app_id", Host: "releases.example.com", Path: "/workspaces/{scope}/releases/{id}", Platform: "example", Site: "region-a"}
 }
 func exampleReleaseMessage() adapter.Message {
-	raw, _ := json.Marshal(`<card title="Release review"><a href="https://releases.example.com/workspaces/example/releases/0009007199254740993">Review</a></card>`)
+	raw, _ := json.Marshal(`<card title="Release review">
+**Applicant**: example-user
+**Service**: example-service
+**Status**: Pending review
+[Approve] [View details](https://releases.example.com/workspaces/example/releases/0009007199254740993)
+</card>`)
 	return adapter.Message{MessageID: "om_example", MsgType: "interactive", ChatType: "p2p", ChatID: "oc_example", Sender: adapter.Sender{ID: "cli_example", IDType: "app_id", SenderType: "app"}, Content: raw}
 }
 func TestReleaseCardVerification(t *testing.T) {
@@ -80,7 +85,7 @@ func TestReleaseGroupingEditsAndOptions(t *testing.T) {
 	if got := c.dedupMessages([]adapter.Message{m, m}); len(got) != 1 {
 		t.Fatal("duplicate card not idempotent")
 	}
-	m.Content, _ = json.Marshal(strings.ReplaceAll(messageText(m), "Review</a>", "Approved</a>"))
+	m.Content, _ = json.Marshal(strings.ReplaceAll(messageText(m), "Pending review", "Approved"))
 	if got := c.dedupMessages([]adapter.Message{m}); len(got) != 1 {
 		t.Fatal("card edit ignored")
 	}
