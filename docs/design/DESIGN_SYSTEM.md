@@ -117,7 +117,7 @@ Relationship to other docs:
    visible reference field; neither client guesses reference mode from an `op://` prefix
    (`docs/extensions/secret-providers.md` "In the apps").
 5. Glass goes through `.surface` and `.themedButton` (`scripts/test/test_apple_design_rules.py`).
-6. Docs are English only. User-visible strings go through the string catalogs (section 5.5).
+6. Docs are English only (`scripts/ci/docs_english_ratchet.py`). User-visible strings go through the string catalogs (section 5.5).
 7. Apple confirmations use `.accessibleConfirmationDialog` (`apple/Persona/DesignSystem/WindowTextSize.swift`). The shared component uses a confirmation dialog through xxxLarge and an alert above it. Set `requiresVisibleCancel: true` on a confirmation with a payload when Cancel must stay visible even if iOS would use a popover. That confirmation uses an alert at every text size. Keep every action label on one line under rule 3. Set `hasCancel: true` when the actions already include Cancel. The alert adds it otherwise. `ConfirmationDialogRuleTests` rejects direct SwiftUI confirmation dialog calls.
 
 ### 1.3 Enforcement today
