@@ -594,6 +594,7 @@ struct AssistantActionBar: View {
         let content = Self.content(conversation, key: key)
         let row = entryRow
         let inMain = conversation == AppModel.shared.assistantMain?.sessionID && AppModel.shared.api != nil
+        let dockIDs = dock != nil ? QuestionDock.cards(own: dockOwn, conversation: conversation).map(\.id) : []
         VStack(alignment: .leading, spacing: Theme.Space.s) {
             if let open {
                 tray(open, content)
@@ -606,20 +607,17 @@ struct AssistantActionBar: View {
             // sideways instead of running off its edge, as on the web and Android (#10922); while they fit nothing moves.
             ScrollView(.horizontal, showsIndicators: false) {
                 row {
-                    if let dock {
-                        let ids = QuestionDock.cards(own: dockOwn, conversation: conversation).map(\.id)
-                        if !ids.isEmpty {
-                            QuestionDockEntry(count: ids.count, arrived: QuestionDockLogic.arrived(ids, seen: dock.seen),
-                                              open: dock.showing(ids)) {
-                                Haptics.tap()
-                                withAnimation(Theme.Motion.state) {
-                                    if dock.showing(ids) {
-                                        dock.fold(ids)
-                                    } else {
-                                        open = nil
-                                        wrapUpOpen = false
-                                        dock.show()
-                                    }
+                    if let dock, !dockIDs.isEmpty {
+                        QuestionDockEntry(count: dockIDs.count, arrived: QuestionDockLogic.arrived(dockIDs, seen: dock.seen),
+                                          open: dock.showing(dockIDs)) {
+                            Haptics.tap()
+                            withAnimation(Theme.Motion.state) {
+                                if dock.showing(dockIDs) {
+                                    dock.fold(dockIDs)
+                                } else {
+                                    open = nil
+                                    wrapUpOpen = false
+                                    dock.show()
                                 }
                             }
                         }
@@ -655,6 +653,8 @@ struct AssistantActionBar: View {
         .onChange(of: open) { if open == nil { expanded = []; drawn = []; planChoices = [:] } else { wrapUpOpen = false } }
         // The pager steps aside while a tray is open (#12831).
         .onChange(of: open != nil || wrapUpOpen, initial: true) { _, tray in dock?.trayOpen = tray }
+        // Keeps QuestionDockState synchronized for scroll-collapse and non-occlusion without making ChatView observe TasksStore (#22140).
+        .onChange(of: dockIDs, initial: true) { _, ids in dock?.syncCards(ids) }
         .onChange(of: inMain) { _, inMain in if !inMain { wrapUpOpen = false } }
         #if DEBUG
         .onAppear {

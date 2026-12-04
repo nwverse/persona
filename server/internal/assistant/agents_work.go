@@ -683,6 +683,18 @@ func (s *Service) workEvent(machine, session, kind string, detail map[string]any
 	s.startEventWrite(func() { s.writeWorkEvent(context.Background(), st, e) })
 }
 
+// workEventAt is workEvent for something that happened at a time the caller knows (the hub's report of when it took
+// the owner's message), not when the write runs.
+func (s *Service) workEventAt(machine, session, kind string, at time.Time, detail map[string]any) {
+	e := db.WorkEvent{At: at.UTC(), MachineID: machine, SessionID: session, Kind: kind, Detail: detail}
+	st := s.workDB()
+	if st == nil {
+		s.rememberWorkEvent(e)
+		return
+	}
+	s.startEventWrite(func() { s.writeWorkEvent(context.Background(), st, e) })
+}
+
 // workEventNow writes on the caller's stack: a synchronous hub report is already bounded by its caller, while an
 // asynchronous operation must first be accepted by startEventWrite and keep its final write in that counted unit.
 func (s *Service) workEventNow(ctx context.Context, machine, session, kind string, detail map[string]any) {
