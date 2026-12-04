@@ -359,7 +359,9 @@ func (s *Service) settleRelayLaterLocked(to, dropKey string, items []relayMsg) (
 	var dropWakeSenders []string
 	if len(items) > 0 {
 		q := b.st.Later[to]
-		rest := slices.DeleteFunc(slices.Clone(q), func(m relayMsg) bool { return slices.Contains(items, m) })
+		rest := slices.DeleteFunc(slices.Clone(q), func(m relayMsg) bool {
+			return slices.ContainsFunc(items, func(item relayMsg) bool { return sameRelayValue(item, m) })
+		})
 		if len(rest) != len(q) {
 			laterChanged = true
 			if len(rest) == 0 {
@@ -369,7 +371,7 @@ func (s *Service) settleRelayLaterLocked(to, dropKey string, items []relayMsg) (
 			}
 			now := time.Now().UTC()
 			for _, m := range q {
-				if m.Tool == externalQuietTool && m.OnceID != "" && slices.Contains(items, m) {
+				if m.Tool == externalQuietTool && m.OnceID != "" && slices.ContainsFunc(items, func(item relayMsg) bool { return sameRelayValue(item, m) }) {
 					s.markQuietConsumedLocked(to, m.OnceID, now)
 				}
 			}
