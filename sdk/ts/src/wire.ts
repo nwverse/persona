@@ -6429,11 +6429,11 @@ export interface ChannelMessage {
   chat?: string;
   /** The topic or thread within chat, when the request came from one. */
   topic?: string;
-  /** Opaque chat or group identifier for conversation routing when integrations_v2 is enabled. */
+  /** Opaque chat or group identifier for conversation routing. */
   chat_id?: string;
   /** Kind of chat the message came from (direct, group, or topic), when known. */
   chat_kind?: ChannelChatKind;
-  /** Opaque topic or thread identifier within chat_id for conversation routing when integrations_v2 is enabled. */
+  /** Opaque topic or thread identifier within chat_id for conversation routing. */
   topic_id?: string;
   /**
    * Context the extension gathered for this request, such as nearby chat history. It is data, not owner-authored

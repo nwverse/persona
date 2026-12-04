@@ -5911,11 +5911,11 @@ type ChannelMessage struct {
 	Chat string `json:"chat,omitempty"`
 	// The topic or thread within chat, when the request came from one.
 	Topic string `json:"topic,omitempty"`
-	// Opaque chat or group identifier for conversation routing when integrations_v2 is enabled.
+	// Opaque chat or group identifier for conversation routing.
 	ChatID string `json:"chat_id,omitempty"`
 	// Kind of chat the message came from (direct, group, or topic), when known.
 	ChatKind string `json:"chat_kind,omitempty"`
-	// Opaque topic or thread identifier within chat_id for conversation routing when integrations_v2 is enabled.
+	// Opaque topic or thread identifier within chat_id for conversation routing.
 	TopicID string `json:"topic_id,omitempty"`
 	// Context the extension gathered for this request, such as nearby chat history. It is data, not owner-authored
 	// instructions.

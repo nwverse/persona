@@ -87,19 +87,26 @@
 1. **Client changes** (`api-migration`):
    - Scope integration reads and writes to the named assistant/manager rather than assuming the default hub assistant, consuming `integrations_projection_v1` where advertised.
    - Send `expected_revision` optimistic-locking tokens on channel and extension configuration writes and preserve drafts on `settings_moved` conflicts.
-   - Unify Channels, Connectors, Inbox Sources, and Extensions navigation under the `integrations_v2` model while honoring explicit opt-out.
-2. **Impact**: Mobile clients editing integrations without per-assistant targeting or `expected_revision` checks can overwrite concurrent Web edits or target the wrong manager in multi-assistant setups, blocking legacy 4-tab retirement.
-3. **Rollout**: Server and Web ship `integrations_v2` default-on with Labs opt-out (`expected_integrations_v2`); hubs without `integrations_projection_v1` fall back to legacy catalog endpoints.
+   - Bring Channels, Connectors, Inbox Sources, and Extensions into one native Integrations & Extensions view.
+2. **Impact**: When an older app omits the assistant selector, the request uses the default assistant. When it omits
+   `expected_revision`, the manager uses a request-time revision and catches changes after that snapshot. A stale draft can
+   still overwrite earlier edits to the same fields.
+3. **Rollout**:
+   - [#22476](https://github.com/nwverse/persona/issues/22476) graduates Server and Web and retires the four legacy Web pages.
+     Web uses the selected assistant's projection where available and falls back to that assistant's domain APIs.
+   - [#18024](https://github.com/nwverse/persona/issues/18024) tracks the independent native migration. Released Android
+     versions that still offer the Labs switch receive `409 integrations_v2_graduated` when turning it off on a GA manager.
+     They show their standard save-failure message.
 4. **Client status**:
-   - **Server** (`shipped`): Exposes per-assistant `integrations_projection_v1` reads, `integrations_v2` preference storage, and `expected_revision` optimistic locking on config writes.
-   - **Web** (`shipped`): Ships unified Integrations & Extensions default-on with per-assistant isolation, `integrations_projection_v1` consumption, and `expected_revision` writes.
+   - **Server** (`shipped`): Per-assistant `integrations_projection_v1` reads and `expected_revision` writes. GA managers apply saved channel routing and report `integrations_v2: true`. The stored Labs preference is retained for rollback.
+   - **Web** (`shipped`): Unified Integrations & Extensions is on by default with per-assistant isolation, projection reads, and revision-checked writes. Web GA and page retirement follow the server change in #22476.
    - **iOS** (`gap`): Retains separate legacy Channels, Connectors, and Extensions settings pages without unified `integrations_projection_v1` or full `expected_revision` conflict handling.
    - **Android** (`gap`): Implements unified list scaffolding and `integrations_v2` toggle state, but extension/channel config writes lack full `expected_revision` optimistic locking and projection parity.
    - **Harmony** (`gap`): Lacks per-assistant isolated unified Integrations projection and `expected_revision`-checked configuration writes.
-5. **Exit bar**: iOS, Android, and Harmony perform assistant-scoped integration reads/writes with `expected_revision` conflict preservation and parity with Server's `integrations_projection_v1` contract.
+5. **Native exit bar**: iOS, Android, and Harmony perform assistant-scoped integration reads and writes, preserve drafts on `expected_revision` conflicts, and consume the Server projection contract.
 6. **Evidence**:
-   - Issues: [#14802](https://github.com/nwverse/persona/issues/14802), [#18024](https://github.com/nwverse/persona/issues/18024)
-   - Paths: `server/internal/extmgr/extension_routes.go`, `server/internal/assistant/channels_revision_test.go`, `web/src/lib/labs-integrations-v2.ts`, `web/src/lib/integrations-projection.ts`, `web/src/lib/extensions.ts`, `web/src/lib/channels.ts`, `apple/Persona/Views/Settings/ChannelsModel.swift`, `android/feature/settings/src/main/kotlin/persona/feature/settings/IntegrationsState.kt`, `harmony/entry/src/main/ets/components/SettingsPage.ets`
+   - Issues: [#14802](https://github.com/nwverse/persona/issues/14802), [#22476](https://github.com/nwverse/persona/issues/22476), [#18024](https://github.com/nwverse/persona/issues/18024)
+   - Paths: `server/internal/assistant/integrations_compat.go`, `server/internal/assistant/channels_revision_test.go`, `server/internal/extmgr/extension_compat.go`, `web/src/lib/integrations-projection.ts`, `web/src/lib/extensions.ts`, `web/src/lib/channels.ts`, `apple/Persona/Views/Settings/ChannelsModel.swift`, `android/feature/settings/src/main/kotlin/persona/feature/settings/LabsState.kt`, `harmony/entry/src/main/ets/components/SettingsPage.ets`
 
 ### counts-view
 
