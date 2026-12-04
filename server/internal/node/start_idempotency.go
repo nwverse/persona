@@ -256,7 +256,7 @@ func (n *Node) pruneStartRequests(dir string, entries []os.DirEntry, now time.Ti
 		}
 		boundary = newestExpired
 	}
-	if len(expired) != 0 {
+	if len(expired) != 0 || len(markers) > 1 {
 		if err := workspaceSyncDir(dir); err != nil {
 			return 0, err
 		}
