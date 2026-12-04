@@ -18,7 +18,7 @@ import { Button, cx, IconButton, Loading, Menu } from "../../ui/atoms";
 import { type MenuAt } from "../../ui/menu-model";
 import { Icon } from "../../ui/icons";
 import { scrollBehavior } from "../../ui/stream/motion";
-import { settingsHref } from "../settings/nav";
+import { settingsHref } from "../../lib/settings-href";
 import { ErrorBox } from "./KBList";
 import { Card, SectionTitle, TonePill } from "./KBParts";
 import { moveProject, nodeMenu, ProjectHome, TreeRootPanel, useTreeData } from "./ProjectTree";

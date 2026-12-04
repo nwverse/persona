@@ -98,6 +98,7 @@
     <string name="inbox_empty_action_title">没有需要你处理的</string>
     <string name="inbox_empty_working_title">没有进行中的</string>
     <string name="inbox_empty_fyi_title">没有要看的</string>
+    <string name="inbox_empty_noise_title">没有已折叠的</string>
     <string name="inbox_empty_done_title">还没有已处理的</string>
     <string name="inbox_empty_section_text">其余的在上面的其他分区里。</string>
     <string name="inbox_empty_done_text">标为已处理的会出现在这里。</string>

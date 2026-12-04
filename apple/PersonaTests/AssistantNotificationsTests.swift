@@ -74,6 +74,25 @@ struct AssistantNotificationsTests {
         #expect(held.destination == .conversation(machineID: "mac-1", sessionID: "conv-build"))
     }
 
+    /// The source line names the task, not its conversation's title (the task's prompt), and is left out when it only
+    /// repeats the row's title.
+    @Test func sourceLabelPrefersTheTaskNameAndSkipsRepeats() {
+        let prompt = "⏰ Evening review (scheduled task) Summarize today's calendar, to-dos and messages…"
+        let records = [
+            AssistantNotification(id: "run:r1", kind: "routine_push", title: "Evening review", at: "2026-12-03T21:00:00Z",
+                                  machineID: "mac-1", sessionID: "conv-task", conversationTitle: prompt, taskTitle: "Evening review"),
+            AssistantNotification(id: "ntf_2", kind: "routine_push", title: "3 things done, 2 meetings tomorrow", at: "2026-12-03T20:00:00Z",
+                                  machineID: "mac-1", sessionID: "conv-task", conversationTitle: prompt, taskTitle: "Evening review"),
+            AssistantNotification(id: "ntf_3", title: "Time to leave for the airport", at: "2026-12-03T19:00:00Z",
+                                  machineID: "mac-1", sessionID: "main", conversationTitle: "Main chat"),
+        ]
+        let byID = Dictionary(uniqueKeysWithValues: AssistantNotificationsLogic.entries(from: records).map { ($0.id, $0) })
+        #expect(byID["run:r1"]?.sourceLabel == nil)
+        #expect(byID["run:r1"]?.isRoutine == true)
+        #expect(byID["ntf_2"]?.sourceLabel == "Evening review")
+        #expect(byID["ntf_3"]?.sourceLabel == "Main chat")
+    }
+
     @Test func mapsAllKnownHeldReasonsUnknownFallbackAndNonHeld() {
         #expect(AssistantNotificationHeldReason.resolve(held: true, reason: "decision_gate_not_owner_action") == .notOwnerAction)
         #expect(AssistantNotificationHeldReason.resolve(held: true, reason: "decision_gate_quote_unverified") == .quoteUnverified)

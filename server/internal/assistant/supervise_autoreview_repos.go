@@ -912,8 +912,8 @@ func (s *Service) resolveAutoReviewRepo(ctx context.Context, t Todo, run AutoRev
 				out.otherRepos = append(out.otherRepos, summary)
 				otherDetails = append(otherDetails, summary)
 			}
-			out.scope = fmt.Sprintf("%s（仓库 %s；同工作区另有 %d 个仓库存在改动：%s，本轮仅独立评审主改动仓库）",
-				chosen.scope, labels[0], len(others), strings.Join(otherDetails, "、")) // i18n-ignore: the reviewer's prompt, as agents/review.md
+			out.scope = fmt.Sprintf("%s（仓库 %s；同工作区另有 %d 个仓库存在改动：%s，本轮仅独立评审主改动仓库）", // i18n-ignore: the reviewer's prompt, as agents/review.md
+				chosen.scope, labels[0], len(others), strings.Join(otherDetails, "、"))
 		}
 		return out, nil
 	}

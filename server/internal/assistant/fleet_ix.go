@@ -167,6 +167,10 @@ func (s *Service) announce(ix proto.Interaction) {
 		s.tellUser(s.tellApps(ix), true)
 		return
 	}
+	// A watch command's approval goes to its internal reviewer before anything else could answer it (park_watch_route.go).
+	if s.routeParkWatchCard(ix) {
+		return
+	}
 	// Standing authorizations answer first, as for any session: hiding a folder changes what is shown, not what the
 	// user already approved.
 	if s.approveStandingInteraction(ix) {
@@ -182,18 +186,25 @@ func (s *Service) announce(ix proto.Interaction) {
 		s.tell(ix)
 		return
 	}
-	// The owner switched on "Agents' cards come straight to me" (#20354): announce an ordinary Agent's
-	// non-private card to the owner at once, stamping its subscribed ledger source for non-six-class cards.
-	if !ix.Private && s.ownerKeepsAgentCard(context.Background(), ix) {
+	// Ordinary Agents outside the active supervisor scope (Settings.AgentCardSupervision, #22285 / #20354)
+	// go straight to the owner instead of a supervisor, stamping their subscribed ledger source for non-six-class cards.
+	// When scope is "off" (legacy agent_cards_to_owner=true), opt-in agents.delegate is also skipped.
+	ownerKeeps := !ix.Private && s.ownerKeepsAgentCard(context.Background(), ix)
+	if ownerKeeps && s.agentCardsToOwner(context.Background()) {
 		s.stampOwnerAgentCard(ix)
 		s.tell(ix)
 		return
 	}
-	if s.routeAsk(ix) {
+	if !ownerKeeps && s.routeAsk(ix) {
 		return
 	}
 	if forget := s.delegable(ix); forget != nil {
 		s.delegate(ix, forget)
+		return
+	}
+	if ownerKeeps {
+		s.stampOwnerAgentCard(ix)
+		s.tell(ix)
 		return
 	}
 	if s.handNonOwnerCard(ix) {
@@ -796,6 +807,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 	// A Just me turn's card, the node's or the manager's own (ask_user, a confirmation): pushed without its content,
 	// never to Lark or a channel (meeting_justme.go).
 	ix.Private = ix.Private || s.justMeNow(ix.MachineID, ix.SessionID)
+	ix = s.resolveInteractionSessionTitle(ctx, ix)
 	if ix.CreatedAt.IsZero() && prepared != nil {
 		ix.CreatedAt = time.Now().UTC()
 	}
@@ -2357,9 +2369,6 @@ func (s *Service) cardStateChanged(ix proto.Interaction) {
 			return
 		}
 		s.todoRunsChanged(machine)
-		if s.todoRunsOn(machine) {
-			s.directionTreeSoon()
-		}
 	}
 	notify(mid)
 	if under != "" {
@@ -2538,6 +2547,7 @@ func honest(ix proto.Interaction, r proto.Resolution) proto.Resolution {
 // nowhere else, and the tool gets its name for people when the catalog has one. Manager-owned permission cards have no
 // computer terminal to hand back to, so NoHandBack is always set.
 func (s *Service) ownCard(ctx context.Context, ix proto.Interaction) proto.Interaction {
+	ix = s.resolveInteractionSessionTitle(ctx, ix)
 	if ix.Kind != proto.IxPermission {
 		return ix
 	}
@@ -2780,6 +2790,7 @@ func (s *Service) keepAlways(ix proto.Interaction, r proto.Resolution) {
 // NodeDetached: a machine's node connection ended (devices.Options.Detached): the cards waiting on it that cannot be
 // claimed again end (resumable ones wait for their hook through the next connection), its list shows it.
 func (s *Service) NodeDetached(machine string) {
+	s.invalidateDevicesList()
 	s.invalidateLauncherListCache(machine)
 	s.noteNodeOffline(machine, time.Now())
 	if !s.fleetOn() {

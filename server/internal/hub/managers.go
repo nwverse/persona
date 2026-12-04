@@ -110,6 +110,8 @@ type managerInfo struct {
 	TasksWriteRoutesV1 bool `json:"tasks_write_routes_v1,omitempty"`
 	// ExtensionInfoAccessScoped signals support for per-Assistant extension trust on the live connection.
 	ExtensionInfoAccessScoped bool `json:"extension_info_access_scoped,omitempty"`
+	// ModuleFeatures lists the connected assistant's "modules" marker and active "module.<id>" flags.
+	ModuleFeatures []string `json:"module_features,omitempty"`
 }
 
 // defaultManager is the manager the entries that belong to none go to (Siri, the shortcuts, the assistant page as
@@ -179,6 +181,7 @@ func (h *Hub) managerList(ctx context.Context) ([]managerInfo, error) {
 			m.TasksContractsV1 = p.offersTaskContracts()
 			m.TasksWriteRoutesV1 = p.offersTaskWrites()
 			m.ExtensionInfoAccessScoped = slices.Contains(p.Capabilities, assistantwire.CapabilityExtensionInfoAccessScoped)
+			m.ModuleFeatures = h.managerModuleFeatures(p)
 		}
 		if m.Builtin {
 			// Not hidden while it is used: the default, a computer of its own, or something in its inbox that needs

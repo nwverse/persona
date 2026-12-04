@@ -454,12 +454,19 @@ struct ShellDestinations: ViewModifier {
     var agentRoutes = true
     @StateObject private var accounts = InboxAccountState()
     @State private var pusher = SplitPush()
+    @Environment(\.foldNavigation) private var foldNav
+    @Environment(\.builtTree) private var builtTree
+    @Environment(\.shownTree) private var shownTree
 
     /// The explicit closure from Assistant, or this destination's own path in the unified Sidebar layout.
     private var routeChat: ((InboxChatRoute) -> Void)? {
         if let inboxChat { return inboxChat }
         guard enabled else { return nil }
-        return { path.append($0) }
+        return { route in
+            path.append(route)
+            foldNav?.recordAssistantAgent(key: route.key, manager: route.manager, depth: path.count,
+                                          tree: builtTree, shown: shownTree)
+        }
     }
 
     private var splitPush: SplitPush {

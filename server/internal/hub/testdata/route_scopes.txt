@@ -77,6 +77,7 @@ extensions.call:{id} /api/v1/extensions/{id}/
 -                    DELETE /api/v1/assistant/tasks/{id}
 -                    DELETE /api/v1/assistant/tasks/{id}/skip-next
 -                    DELETE /api/v1/assistant/tasks/{id}/start-grant
+-                    DELETE /api/v1/assistant/watches/{id}
 -                    DELETE /api/v1/auth/readonly-sessions
 -                    DELETE /api/v1/auth/readonly-sessions/{id}
 -                    DELETE /api/v1/auth/tokens/{id}
@@ -206,7 +207,7 @@ assistant.ask        GET /api/v1/assistant/conversations/{id}/feed
 -                    GET /api/v1/assistant/dictation
 -                    GET /api/v1/assistant/directions/offers
 -                    GET /api/v1/assistant/directions/tree
--                    GET /api/v1/assistant/directions/{id}
+leaders.read         GET /api/v1/assistant/directions/{id}
 dispatch.guard       GET /api/v1/assistant/dispatch-guard
 assistant.dispatch_policy GET /api/v1/assistant/dispatch-policy
 assistant.entries.read GET /api/v1/assistant/entries
@@ -268,7 +269,9 @@ spaces               GET /api/v1/assistant/tracks/launchers
 spaces               GET /api/v1/assistant/tracks/{slug}/conversations
 spaces               GET /api/v1/assistant/tracks/{slug}/conversations/{id}/messages
 spaces               GET /api/v1/assistant/tracks/{slug}/space-md
+-                    GET /api/v1/assistant/turns/{id}
 -                    GET /api/v1/assistant/urgent-call
+-                    GET /api/v1/assistant/watches
 assistant.start_defaults GET /api/v1/assistant/worker-presets
 -                    GET /api/v1/auth/extension-loopback/{token}
 -                    GET /api/v1/auth/password/state
@@ -363,6 +366,7 @@ kb.read              GET /api/v1/kb/moments/{id}
 -                    GET /api/v1/kb/projects/{id}/lessons
 -                    GET /api/v1/kb/selection
 -                    GET /api/v1/kb/selection/candidates
+-                    GET /api/v1/kb/selection/sources
 -                    GET /api/v1/kb/stats
 kb.read              GET /api/v1/kb/{kind}
 kb.read              GET /api/v1/kb/{kind}/{id}
@@ -652,6 +656,7 @@ assistant.ask        POST /api/v1/assistant/conversations
 -                    POST /api/v1/assistant/conversations/{id}/compact
 -                    POST /api/v1/assistant/conversations/{id}/inputs/resolve
 -                    POST /api/v1/assistant/conversations/{id}/model/restore
+conversations.quiet_write POST /api/v1/assistant/conversations/{id}/quiet-messages
 -                    POST /api/v1/assistant/conversations/{id}/route
 assistant.ask        POST /api/v1/assistant/conversations/{id}/stop
 -                    POST /api/v1/assistant/conversations/{id}/switch
@@ -717,6 +722,8 @@ spaces               POST /api/v1/assistant/tracks
 spaces               POST /api/v1/assistant/tracks/{slug}/conversations/{id}/messages
 -                    POST /api/v1/assistant/urgent-call/test
 -                    POST /api/v1/assistant/warm
+-                    POST /api/v1/assistant/watches/{id}/pause
+-                    POST /api/v1/assistant/watches/{id}/resume
 todos.write          POST /api/v1/assistant/workspace-naming/preview
 -                    POST /api/v1/auth/browser-login/approve
 -                    POST /api/v1/auth/browser-login/confirm
@@ -797,6 +804,7 @@ inbox.write          POST /api/v1/inbox/{id}/doc/status
 inbox.write          POST /api/v1/inbox/{id}/done
 inbox.write          POST /api/v1/inbox/{id}/draft
 inbox.write          POST /api/v1/inbox/{id}/handoff
+-                    POST /api/v1/inbox/{id}/handoff/queue
 inbox.write          POST /api/v1/inbox/{id}/reply
 inbox.write          POST /api/v1/inbox/{id}/retry
 inbox.write          POST /api/v1/inbox/{id}/suggestion
@@ -928,12 +936,14 @@ push.grading         POST /api/v1/push/grading/preview
 -                    POST /api/v1/recordings/{id}/followup
 -                    POST /api/v1/recordings/{id}/handoff
 -                    POST /api/v1/recordings/{id}/just-me
+-                    POST /api/v1/recordings/{id}/keep
 -                    POST /api/v1/recordings/{id}/live
 -                    POST /api/v1/recordings/{id}/minutes
 -                    POST /api/v1/recordings/{id}/minutes/todos
 -                    POST /api/v1/recordings/{id}/photos
 -                    POST /api/v1/recordings/{id}/segments
 -                    POST /api/v1/recordings/{id}/speakers
+-                    POST /api/v1/recordings/{id}/stop
 -                    POST /api/v1/resources/{action}
 -                    POST /api/v1/saved-agent-searches
 agents.control       POST /api/v1/sessions
@@ -1079,7 +1089,7 @@ tasks.schedule       PUT /api/v1/assistant/placement/machine-verdicts
 -                    PUT /api/v1/assistant/saved-prompts/order
 -                    PUT /api/v1/assistant/saved-prompts/{id}
 -                    PUT /api/v1/assistant/segments
--                    PUT /api/v1/assistant/sessions/{mid}/{sid}/direction
+leaders.write        PUT /api/v1/assistant/sessions/{mid}/{sid}/direction
 assistant.start_defaults PUT /api/v1/assistant/start-defaults
 -                    PUT /api/v1/assistant/tasks/{id}
 -                    PUT /api/v1/assistant/tool-visibility

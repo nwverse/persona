@@ -1,5 +1,5 @@
 // Package nodecmd is the device's command line: what a computer runs for its node and its Agents (`node --stdio`,
-// `node --attach`, `hook`, `mcp`, `ask`, `notify`, `create-direction`, `write-progress`, `launch`, …). The device's own
+// `node --attach`, `hook`, `mcp`, `ask`, `notify`, `create-direction`, `write-progress`, `file-session`, `quiet-send`, `launch`, …). The device's own
 // program `persona-node` is this alone;
 // `personad` dispatches the same commands here and adds the hub's and the manager's. It must
 // not link the hub, the manager or the database (cmd/persona-node/main_test.go guards that).
@@ -101,6 +101,8 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 		os.Exit(netCommand(ctx, rest, os.Stdin, os.Stdout, os.Stderr))
 	case "hook":
 		nodeclient.RunHook(ctx, rest, os.Stdin, os.Stdout)
+	case node.CodexHookCommand:
+		node.RunCodexHook(ctx, rest, os.Stdin, os.Getenv)
 	case "launch": // a launcher kept in Settings › Models: its settings from the local node, then claude (docs/integrations/launchers.md)
 		ticket, rest, err := launchTicket(rest) // --ticket: a hand-off's values too (node/secretenv.go)
 		if err != nil || len(rest) < 1 {
@@ -128,6 +130,10 @@ func Run(ctx context.Context, stop func(), args []string, b Build) (handled bool
 		os.Exit(scriptcli.CreateDirection(ctx, rest, os.Stdout, os.Stderr))
 	case "write-progress":
 		os.Exit(scriptcli.WriteProgress(ctx, rest, os.Stdout, os.Stderr))
+	case "file-session":
+		os.Exit(scriptcli.FileSession(ctx, rest, os.Stdout, os.Stderr))
+	case "quiet-send":
+		os.Exit(scriptcli.QuietSend(ctx, rest, os.Stdin, os.Stdout, os.Stderr))
 	case "decision":
 		os.Exit(scriptcli.Decision(ctx, rest, os.Stdin, os.Stdout, os.Stderr))
 	case "ops":

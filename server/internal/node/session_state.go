@@ -431,25 +431,47 @@ func (s *stateFile) adoptSwitch(id string, v sessionState) {
 // update changes session id's record with change under the lock and writes it through when change says it changed;
 // false when the session has no record: nothing is written for it.
 func (s *stateFile) update(id string, change func(v *sessionState) bool) bool {
+	return s.change(id, nil, change)
+}
+
+func (s *stateFile) updateOrCreate(id string, initial sessionState, change func(v *sessionState) bool) {
+	s.change(id, &initial, change)
+}
+
+func (s *stateFile) change(id string, initial *sessionState, change func(v *sessionState) bool) bool {
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
-	s.mu.Lock()
-	v, ok := s.Sessions[id]
-	if !ok {
-		s.mu.Unlock()
-		return false
-	}
-	if !change(&v) {
-		s.mu.Unlock()
-		return true
-	}
-	s.Sessions[id] = v
-	persist := s.persist
-	s.mu.Unlock()
+	return s.updateRecordPersistLocked(id, initial, change)
+}
+
+func (s *stateFile) updatePersistLocked(id string, change func(v *sessionState) bool) bool {
+	return s.updateRecordPersistLocked(id, nil, change)
+}
+
+func (s *stateFile) updateRecordPersistLocked(id string, initial *sessionState, change func(v *sessionState) bool) bool {
+	v, persist, exists := s.updateRecordLocked(id, initial, change)
 	if persist != nil {
 		persist(id, v)
 	}
-	return true
+	return exists
+}
+
+// updateRecordLocked changes the local record under persistMu and returns its pending write.
+func (s *stateFile) updateRecordLocked(id string, initial *sessionState, change func(v *sessionState) bool) (sessionState, func(string, sessionState), bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.Sessions[id]
+	if !ok {
+		if initial == nil {
+			return sessionState{}, nil, false
+		}
+		v = *initial
+	}
+	if !change(&v) {
+		return sessionState{}, nil, true
+	}
+	s.Sessions[id] = v
+	return v, s.persist, true
 }
 
 // putBack puts session id's record back as it was (prev) before a start that did not come up wrote over it: a switch

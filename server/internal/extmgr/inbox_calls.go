@@ -139,6 +139,11 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 			}
 			out = res
 		}
+	case assistantwire.AppInbox + " " + assistantwire.InboxMessageChat:
+		var a assistantwire.InboxMessageChatParams
+		if err = json.Unmarshal(p.Params, &a); err == nil {
+			out, err = h.outboundMessageChat(ctx, a)
+		}
 	case assistantwire.AppInbox + " " + assistantwire.InboxThreadPage:
 		var a assistantwire.InboxThreadPageParams
 		if err = json.Unmarshal(p.Params, &a); err == nil {
@@ -377,6 +382,7 @@ func (h *Manager) inboxConfigView(ctx context.Context) assistantwire.InboxConfig
 		out.Visibility = h.cfg.Inbox.Visibility
 	}
 	out.LarkAccount = h.inboxLarkAccount(ctx)
+	out.AgentPrefixes, out.AgentPrefixesUnreadable = h.inboxAgentPrefixes()
 	if h.mail != nil {
 		out.Translate = h.mailTargets(ctx)
 	}

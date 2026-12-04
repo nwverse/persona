@@ -60,6 +60,14 @@ describe("coding-agent-avatar resolvers", () => {
     expect(proxiedCodex.mark).toBe("codex");
     expect(proxiedCodex.label).toBe("Codex");
 
+    const antigravityDesktop = resolveCodingAgentAvatar({
+      agent: "antigravity-desktop",
+      agent_label: "Antigravity Desktop",
+      model: "gemini-4-neon-xhigh",
+    });
+    expect(antigravityDesktop.mark).toBe("agy");
+    expect(antigravityDesktop.label).toBe("Antigravity Desktop");
+
     // Unmarked custom harness running a recognized model uses the model vendor's mark.
     const customWithModel = resolveCodingAgentAvatar({ agent: "my-cli", agent_label: "My CLI", model: "kimi-k2" });
     expect(customWithModel.mark).toBe("kimi");

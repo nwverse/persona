@@ -34,6 +34,7 @@ var InboxRoutes = []string{
 	"POST /api/v1/inbox/{id}/retry",
 	"POST /api/v1/inbox/{id}/suggestion",
 	"POST /api/v1/inbox/{id}/handoff",
+	RouteQueueInboxHandoff,
 	"POST /api/v1/inbox/{id}/task-link/recheck",
 	"POST /api/v1/inbox/{id}/doc/status",
 	"PUT /api/v1/inbox/{id}/parent",
@@ -110,6 +111,9 @@ const (
 	// InboxChatTitle: InboxChatTitleParams → InboxChatTitleResult: best-effort read-only lookup
 	// of a chat's display name for outbound approval cards.
 	InboxChatTitle = "inbox.chat_title"
+	// InboxMessageChat: InboxMessageChatParams → InboxMessageChatResult: strict read-only lookup
+	// of the owning chat for a replied-to message before allowing a standing-grant bot group reply.
+	InboxMessageChat = "inbox.message_chat"
 	// InboxThreadPage: InboxThreadPageParams → connectorwire.ThreadPage: the newest messages of an enabled
 	// connector's thread, read-only and without media, for a follow-up that waits for a reply in a chat.
 	InboxThreadPage = "inbox.thread_page"
@@ -188,6 +192,21 @@ type InboxChatTitleParams struct {
 // InboxChatTitleResult carries the resolved display name, or empty when unknown.
 type InboxChatTitleResult struct {
 	Title string `json:"title,omitempty"`
+}
+
+// InboxMessageChatParams requests a connector's strict read-only lookup of the
+// chat that owns ReplyTo under Identity.
+type InboxMessageChatParams struct {
+	Source   string                         `json:"source"`
+	Identity connectorwire.OutboundIdentity `json:"identity"`
+	ReplyTo  string                         `json:"reply_to"`
+}
+
+// InboxMessageChatResult reports the owning chat of ReplyTo when positively
+// verified (Found == true and Target != "").
+type InboxMessageChatResult struct {
+	Target string `json:"target,omitempty"`
+	Found  bool   `json:"found,omitempty"`
 }
 
 // InboxThreadPageParams names a connector (Source) and one of its threads, as its Inbox items and its thread pages
@@ -549,6 +568,12 @@ type InboxConfig struct {
 	// Extensions are the connectors a plugin provides (installed, or hub.json's), whether or not a round read them:
 	// their items have no fallback tier (a model sorts them, or they wait), from the manager's start on.
 	Extensions []string `json:"extensions,omitempty"`
+	// AgentPrefixes are the active trigger prefixes that start an agent when posted as the user in a connected chat
+	// (the Lark extension's agent_prefix, agent_prefix_aliases and agent_prefix_routes when its Agent trigger is on).
+	// Empty falls back to DefaultAgentPrefix ("/agent"); AgentPrefixesUnreadable means extension settings could not
+	// be read and restricted inbox callers must fail closed.
+	AgentPrefixes           []string `json:"agent_prefixes,omitempty"`
+	AgentPrefixesUnreadable bool     `json:"agent_prefixes_unreadable,omitempty"`
 }
 
 // InboxVisibilityConfig quarantines matching stored items from AI handling. Explicit chat ids work for groups and
@@ -696,11 +721,4 @@ type InboxReport struct {
 type InboxItemResult struct {
 	Item json.RawMessage `json:"item,omitempty"`
 	OK   bool            `json:"ok"`
-}
-
-// AsksAgent: text posted as the user would come back as their request to start an agent (a plugin's /agent:
-// "/agent", then nothing, a space or a colon; any case).
-func AsksAgent(text string) bool {
-	rest, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(text)), "/agent")
-	return ok && (rest == "" || strings.HasPrefix(rest, " ") || strings.HasPrefix(rest, ":") || strings.HasPrefix(rest, "：") || strings.HasPrefix(rest, "\n"))
 }

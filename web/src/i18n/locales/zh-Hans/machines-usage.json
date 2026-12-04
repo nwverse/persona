@@ -39,7 +39,6 @@
   "by_launcher": "按启动器",
   "hit": "命中 {rate}",
   "today_title": "今日 Token",
-  "now": "当前",
   "tokens": "Token",
   "tokens_last_hour": "最近 1 小时 Token",
   "today_value": "今日 {n}"

@@ -1,9 +1,21 @@
 // Multi-column Direction Kanban board + right slide-over Quick-Peek Drawer for Global Workspace Overview
-// (#19908 P4-14d).
+// (#19908 P4-14d / P4-16b / P4-19b).
+// Reversible rollout (`docs/design/PRINCIPLES.md`, "Reversible rollout for existing UI interaction changes"):
+// the entire `task-workspace` module is already gated behind the off-by-default Assistant Labs switch
+// (`tasks_kernel` / `module.task-workspace`; see `module.ts` and `views/settings/TasksKernelModules.tsx`),
+// so default primary screens stay 100% pixel-identical when Labs is off (`npm run build:core-only` verifies
+// zero module chunks or strings load). Inside the opted-in module, `"auto"` nesting mode is paired with an
+// immediate, persisted one-click toolbar switch (`persona.taskWorkspace.kanbanNestingMode`: `"auto"` <->
+// `"grouped"`) and preserves full view + cross-direction move affordances on the lifted umbrella header bar.
+//
 // Domain rule: task phases (needs_you / working / waiting / pending_review / done) are read-only live
-// projections from Agent execution and gates. Columns are ALWAYS grouped by Direction (plus a final
-// Uncategorized column), and cross-column drag strictly reassigns direction membership via
-// `reorganizeWorkspaceTasks({ ids, direction_id })`. Never shown in single-direction workspace mode.
+// projections from Agent execution and gates. Columns are ALWAYS grouped by Direction with Uncategorized
+// pinned first as the triage inbox, empty direction columns hidden by default behind a toolbar toggle
+// (while card and umbrella move menus always list every direction). In default "auto" nesting mode, a named
+// direction column with a single top-level umbrella parent and >= 1 active subtasks automatically lifts that
+// umbrella into a compact clickable header bar (with a quick menu for View details and Move to direction,
+// preserving full subtree move semantics) and flattens its direct active subtasks into standalone cards
+// (keeping deeper grandchildren converged inside their parent card). Never shown in single-direction mode.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createTask, getCachedTaskDetail, type TaskSummary } from "../../features/tasks";
 import { formatDate, t } from "../../i18n";
@@ -28,6 +40,44 @@ import {
 } from "./workspace-tree";
 
 const DRAG_MIME = "application/x-persona-task-id";
+const MAX_INLINE_SUBTASKS = 3;
+
+export type DirectionKanbanNestingMode = "auto" | "grouped";
+export const KANBAN_NESTING_MODE_STORAGE_KEY = "persona.taskWorkspace.kanbanNestingMode";
+
+export function readKanbanNestingModePref(): DirectionKanbanNestingMode {
+  try {
+    return localStorage.getItem(KANBAN_NESTING_MODE_STORAGE_KEY) === "grouped" ? "grouped" : "auto";
+  } catch {
+    return "auto";
+  }
+}
+
+export function writeKanbanNestingModePref(mode: DirectionKanbanNestingMode): void {
+  try {
+    localStorage.setItem(KANBAN_NESTING_MODE_STORAGE_KEY, mode);
+  } catch {
+    // ignore storage failures in private browsing
+  }
+}
+
+export interface DirectionKanbanUmbrellaModel {
+  id: string;
+  title: string;
+  bucket: TodoBoardSectionKey;
+  manager?: string;
+  childProgress: { done: number; total: number; needsYou: number };
+  hasPendingDecision: boolean;
+  /** Real direction ID (`""` for Uncategorized). */
+  directionId: string;
+}
+
+export interface DirectionKanbanSubtaskModel {
+  id: string;
+  title: string;
+  bucket: TodoBoardSectionKey;
+  manager?: string;
+}
 
 export interface DirectionKanbanCardModel {
   id: string;
@@ -35,8 +85,10 @@ export interface DirectionKanbanCardModel {
   bucket: TodoBoardSectionKey;
   manager?: string;
   updatedAt?: string;
+  partOf?: string;
   parentTitle?: string;
   childProgress?: { done: number; total: number; needsYou: number };
+  activeSubtasks: DirectionKanbanSubtaskModel[];
   hasPendingDecision: boolean;
   waitReason: string;
   repoLabel?: string;
@@ -52,6 +104,10 @@ export interface DirectionKanbanColumnModel {
   label: string;
   uncategorized: boolean;
   doneCount: number;
+  /** Total active tasks in this column (umbrella parent if lifted + top-level cards + converged active subtasks). */
+  activeTaskCount: number;
+  /** Non-null when "auto" mode lifts a single umbrella parent shell to the column header bar. */
+  umbrellaParent: DirectionKanbanUmbrellaModel | null;
   cards: DirectionKanbanCardModel[];
 }
 
@@ -121,6 +177,178 @@ interface BuildColumnsInput {
   uncategorizedLabel: string;
   optimisticMoves: Readonly<Record<string, string>>;
   optimisticCreated: readonly DirectionKanbanCardModel[];
+  nestingMode?: DirectionKanbanNestingMode;
+}
+
+/**
+ * Converges open child tasks inside their top-level parent card when both reside in the same
+ * column, guarding against cycles so no task ever disappears. When `allowSingleUmbrellaFlatten`
+ * is true and the column has exactly 1 top-level task with >= 1 active descendant, lifts that
+ * umbrella parent into a compact column header bar and flattens its direct children into
+ * standalone cards (while still converging grandchildren beneath each child card).
+ */
+function convergeColumnCards(
+  rawCards: readonly DirectionKanbanCardModel[],
+  allowSingleUmbrellaFlatten = false,
+): {
+  cards: DirectionKanbanCardModel[];
+  umbrellaParent: DirectionKanbanUmbrellaModel | null;
+  activeTaskCount: number;
+} {
+  if (rawCards.length === 0) return { cards: [], umbrellaParent: null, activeTaskCount: 0 };
+
+  const byId = new Map<string, DirectionKanbanCardModel>();
+  for (const card of rawCards) {
+    if (!byId.has(card.id)) byId.set(card.id, card);
+  }
+
+  const resolveColumnRoot = (card: DirectionKanbanCardModel): string | null => {
+    const firstParent = card.partOf?.trim();
+    if (!firstParent || firstParent === card.id || !byId.has(firstParent)) return null;
+    const seen = new Set<string>([card.id]);
+    let cur: string | undefined = firstParent;
+    let rootId: string | null = null;
+    while (cur) {
+      if (seen.has(cur)) return null; // cycle: keep as top-level
+      seen.add(cur);
+      const ancestor = byId.get(cur);
+      if (!ancestor) break;
+      rootId = ancestor.id;
+      const nextParent = ancestor.partOf?.trim();
+      cur = nextParent && byId.has(nextParent) ? nextParent : undefined;
+    }
+    return rootId;
+  };
+
+  const subtasksByRoot = new Map<string, DirectionKanbanSubtaskModel[]>();
+  const topLevelCards: DirectionKanbanCardModel[] = [];
+
+  for (const card of rawCards) {
+    const rootId = resolveColumnRoot(card);
+    if (rootId && rootId !== card.id) {
+      const list = subtasksByRoot.get(rootId) ?? [];
+      list.push({
+        id: card.id,
+        title: card.title,
+        bucket: card.bucket,
+        manager: card.manager,
+      });
+      subtasksByRoot.set(rootId, list);
+    } else {
+      topLevelCards.push(card);
+    }
+  }
+
+  if (allowSingleUmbrellaFlatten && topLevelCards.length === 1 && rawCards.length > 1) {
+    const umbrella = topLevelCards[0]!;
+    const remainingCards = rawCards.filter((card) => card.id !== umbrella.id);
+    if (remainingCards.length > 0) {
+      const nestedNeedsYou = remainingCards.filter((item) => item.bucket === "needs_you").length;
+      const prev = umbrella.childProgress;
+      const childProgress = prev
+        ? {
+            done: prev.done,
+            total: Math.max(prev.total, prev.done + remainingCards.length),
+            needsYou: Math.max(prev.needsYou, nestedNeedsYou),
+          }
+        : {
+            done: 0,
+            total: remainingCards.length,
+            needsYou: nestedNeedsYou,
+          };
+      // Flatten one level only: direct children become standalone cards, while deeper grandchildren
+      // still converge cleanly inside their direct parent card.
+      const flattened = convergeColumnCards(remainingCards, false);
+      return {
+        cards: flattened.cards,
+        umbrellaParent: {
+          id: umbrella.id,
+          title: umbrella.title,
+          bucket: umbrella.bucket,
+          manager: umbrella.manager,
+          childProgress,
+          hasPendingDecision: umbrella.hasPendingDecision,
+          directionId: umbrella.directionId,
+        },
+        activeTaskCount: rawCards.length,
+      };
+    }
+  }
+
+  const cards = topLevelCards.map((card) => {
+    const nested = subtasksByRoot.get(card.id) ?? [];
+    if (nested.length === 0) return card;
+
+    const nestedNeedsYou = nested.filter((item) => item.bucket === "needs_you").length;
+    const prev = card.childProgress;
+    const childProgress = prev
+      ? {
+          done: prev.done,
+          total: Math.max(prev.total, prev.done + nested.length),
+          needsYou: Math.max(prev.needsYou, nestedNeedsYou),
+        }
+      : {
+          done: 0,
+          total: nested.length,
+          needsYou: nestedNeedsYou,
+        };
+    return {
+      ...card,
+      activeSubtasks: nested,
+      childProgress,
+    };
+  });
+
+  return { cards, umbrellaParent: null, activeTaskCount: rawCards.length };
+}
+
+/**
+ * Walks `part_of` links across the full board projection (and any optimistically created cards)
+ * to collect every descendant of `rootId` with cycle protection, so an `include_children: true`
+ * move updates cross-column descendants optimistically alongside same-column converged children.
+ */
+function collectSubtreeDescendantIds(
+  board: TodoBoardProjection | null,
+  optimisticCreated: readonly DirectionKanbanCardModel[],
+  rootId: string,
+  convergedSubtasks: readonly DirectionKanbanSubtaskModel[],
+): string[] {
+  const childrenByParent = new Map<string, string[]>();
+  const addEdge = (parentId: string | undefined, childId: string) => {
+    const p = parentId?.trim();
+    if (!p || p === childId) return;
+    const list = childrenByParent.get(p);
+    if (list) {
+      if (!list.includes(childId)) list.push(childId);
+    } else {
+      childrenByParent.set(p, [childId]);
+    }
+  };
+  for (const group of board?.status_groups ?? []) {
+    for (const entry of group.entries) {
+      addEdge(entry.part_of, entry.todo_id);
+    }
+  }
+  for (const created of optimisticCreated) {
+    addEdge(created.partOf, created.id);
+  }
+  for (const sub of convergedSubtasks) {
+    addEdge(rootId, sub.id);
+  }
+
+  const visited = new Set<string>([rootId]);
+  const descendants: string[] = [];
+  const queue: string[] = [rootId];
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    for (const childId of childrenByParent.get(cur) ?? []) {
+      if (visited.has(childId)) continue;
+      visited.add(childId);
+      descendants.push(childId);
+      queue.push(childId);
+    }
+  }
+  return descendants;
 }
 
 export function buildDirectionKanbanColumns({
@@ -136,6 +364,7 @@ export function buildDirectionKanbanColumns({
   uncategorizedLabel,
   optimisticMoves,
   optimisticCreated,
+  nestingMode = "auto",
 }: BuildColumnsInput): DirectionKanbanColumnModel[] {
   const columnsById = new Map<string, DirectionKanbanColumnModel>();
   const columnOrder: string[] = [];
@@ -153,6 +382,8 @@ export function buildDirectionKanbanColumns({
       label: label || dirId,
       uncategorized: false,
       doneCount,
+      activeTaskCount: 0,
+      umbrellaParent: null,
       cards: [],
     };
     columnsById.set(dirId, col);
@@ -184,6 +415,8 @@ export function buildDirectionKanbanColumns({
     label: uncategorizedLabel,
     uncategorized: true,
     doneCount: uncategorizedDoneCount,
+    activeTaskCount: 0,
+    umbrellaParent: null,
     cards: [],
   };
 
@@ -228,6 +461,7 @@ export function buildDirectionKanbanColumns({
         bucket: group.key,
         manager: sidebarTask?.manager || summary?.manager || cached?.manager || hydrated?.manager || manager,
         updatedAt: sidebarTask?.updatedAt || summary?.updated_at || cached?.updated_at || hydrated?.updated_at,
+        partOf: entry.part_of?.trim() || undefined,
         parentTitle: entry.parent_title?.trim() || undefined,
         childProgress:
           childSummary && childSummary.total > 0
@@ -237,6 +471,7 @@ export function buildDirectionKanbanColumns({
                 needsYou: childSummary.needs_you,
               }
             : undefined,
+        activeSubtasks: [],
         hasPendingDecision: sidebarTask?.hasPendingDecision ?? pendingDecisionSet.has(id),
         waitReason: sidebarTask?.waitReason || summary?.wait?.reason?.trim() || hydrated?.waitReason?.trim() || "",
         repoLabel: sidebarTask?.repos?.[0]?.label,
@@ -254,7 +489,16 @@ export function buildDirectionKanbanColumns({
     .map((id) => columnsById.get(id))
     .filter((c): c is DirectionKanbanColumnModel => Boolean(c));
 
-  return [...orderedNamed, uncategorizedCol];
+  // Uncategorized is pinned first as the inbound triage column, followed by named directions.
+  return [uncategorizedCol, ...orderedNamed].map((col) => {
+    const converged = convergeColumnCards(col.cards, nestingMode === "auto" && !col.uncategorized);
+    return {
+      ...col,
+      cards: converged.cards,
+      umbrellaParent: converged.umbrellaParent,
+      activeTaskCount: converged.activeTaskCount,
+    };
+  });
 }
 
 export interface TaskWorkspaceDirectionKanbanProps {
@@ -269,6 +513,9 @@ export interface TaskWorkspaceDirectionKanbanProps {
   directionOptions: readonly WorkspaceFilterOption[];
   directionLabelById?: ReadonlyMap<string, string>;
   resolveTitle: (id: string) => string;
+  showEmptyDirections?: boolean;
+  nestingMode?: DirectionKanbanNestingMode;
+  onEmptyCountChange?: (count: number) => void;
   onSelectDirection: (directionId: string) => void;
   onSelectTask: (id: string, manager?: string) => void;
   onRefresh: () => void;
@@ -286,6 +533,9 @@ export function TaskWorkspaceDirectionKanban({
   directionOptions,
   directionLabelById,
   resolveTitle,
+  showEmptyDirections = false,
+  nestingMode = "auto",
+  onEmptyCountChange,
   onSelectDirection,
   onSelectTask,
   onRefresh,
@@ -297,18 +547,27 @@ export function TaskWorkspaceDirectionKanban({
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragOverKey, setDragOverKey] = useState<string | null>(null);
   const [drawerTask, setDrawerTask] = useState<{ id: string; manager?: string } | null>(null);
+  const [expandedSubtasks, setExpandedSubtasks] = useState<Record<string, boolean>>({});
+  const [scrollFade, setScrollFade] = useState<{ left: boolean; right: boolean }>({ left: false, right: false });
 
   // Per-column inline quick-create state
   const [addingColKey, setAddingColKey] = useState<string | null>(null);
   const [addDraft, setAddDraft] = useState("");
   const [addSubmitting, setAddSubmitting] = useState(false);
 
-  // Accessible "Move to direction" card menu state
+  // Accessible "Move to direction" quick menu state (shared by cards and lifted umbrella header bars)
   const moveMenu = useMenu();
-  const [moveMenuCard, setMoveMenuCard] = useState<DirectionKanbanCardModel | null>(null);
+  const [moveMenuTarget, setMoveMenuTarget] = useState<{
+    id: string;
+    title: string;
+    manager?: string;
+    directionId: string;
+    includeViewDetails?: boolean;
+  } | null>(null);
 
   const inFlightMovesRef = useRef<Set<string>>(new Set());
   const draggingIdRef = useRef<string | null>(null);
+  const lanesRef = useRef<HTMLDivElement>(null);
   const addInputRef = useRef<HTMLInputElement>(null);
   const drawerPanelRef = useRef<HTMLElement>(null);
   const drawerCloseBtnRef = useRef<HTMLButtonElement>(null);
@@ -348,6 +607,7 @@ export function TaskWorkspaceDirectionKanban({
     setDrawerTask(null);
     setAddingColKey(null);
     setAddDraft("");
+    setExpandedSubtasks({});
     inFlightMovesRef.current.clear();
   }, [owner, manager]);
 
@@ -389,6 +649,7 @@ export function TaskWorkspaceDirectionKanban({
         uncategorizedLabel,
         optimisticMoves,
         optimisticCreated,
+        nestingMode,
       }),
     [
       board,
@@ -403,14 +664,70 @@ export function TaskWorkspaceDirectionKanban({
       uncategorizedLabel,
       optimisticMoves,
       optimisticCreated,
+      nestingMode,
     ],
   );
+
+  const emptyCount = useMemo(
+    () => columns.filter((col) => col.cards.length === 0).length,
+    [columns],
+  );
+
+  const hasAnyActiveCards = useMemo(
+    () => columns.some((col) => col.cards.length > 0),
+    [columns],
+  );
+
+  const visibleColumns = useMemo(
+    () => (showEmptyDirections || !hasAnyActiveCards ? columns : columns.filter((col) => col.cards.length > 0)),
+    [columns, showEmptyDirections, hasAnyActiveCards],
+  );
+
+  useEffect(() => {
+    onEmptyCountChange?.(hasAnyActiveCards ? emptyCount : 0);
+  }, [emptyCount, hasAnyActiveCards, onEmptyCountChange]);
+
+  // Dynamically measure horizontal scroll overflow for left/right edge fade indicators.
+  const updateScrollFade = useCallback(() => {
+    const el = lanesRef.current;
+    if (!el) return;
+    const left = el.scrollLeft > 4;
+    const right = el.scrollLeft + el.clientWidth < el.scrollWidth - 4;
+    setScrollFade((prev) => (prev.left === left && prev.right === right ? prev : { left, right }));
+  }, []);
+
+  useEffect(() => {
+    updateScrollFade();
+    const el = lanesRef.current;
+    if (!el) return;
+    const onScroll = () => updateScrollFade();
+    el.addEventListener("scroll", onScroll, { passive: true });
+    let ro: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(updateScrollFade);
+      ro.observe(el);
+    }
+    return () => {
+      el.removeEventListener("scroll", onScroll);
+      ro?.disconnect();
+    };
+  }, [updateScrollFade, visibleColumns.length]);
 
   const cardById = useMemo(() => {
     const map = new Map<string, DirectionKanbanCardModel>();
     for (const col of columns) {
       for (const card of col.cards) {
         map.set(card.id, card);
+      }
+    }
+    return map;
+  }, [columns]);
+
+  const umbrellaById = useMemo(() => {
+    const map = new Map<string, DirectionKanbanUmbrellaModel>();
+    for (const col of columns) {
+      if (col.umbrellaParent) {
+        map.set(col.umbrellaParent.id, col.umbrellaParent);
       }
     }
     return map;
@@ -429,36 +746,81 @@ export function TaskWorkspaceDirectionKanban({
     async (taskId: string, targetDirectionId: string) => {
       if (!canWrite) return;
       const currentCard = cardById.get(taskId);
-      const currentDirId = currentCard?.directionId ?? directionByTask.get(taskId)?.id ?? "";
+      const currentUmbrella = umbrellaById.get(taskId);
+      const currentDirId =
+        currentCard?.directionId ??
+        currentUmbrella?.directionId ??
+        directionByTask.get(taskId)?.id ??
+        "";
       if (currentDirId === targetDirectionId) return;
 
-      const prevOptimistic = optimisticMoves[taskId];
-      inFlightMovesRef.current.add(taskId);
-      setOptimisticMoves((prev) => ({ ...prev, [taskId]: targetDirectionId }));
+      const convergedSubtasks = currentCard?.activeSubtasks ?? [];
+      const descendantIds = collectSubtreeDescendantIds(board, optimisticCreated, taskId, convergedSubtasks);
+      const includeChildren = descendantIds.length > 0;
+      const affectedIds = [taskId, ...descendantIds];
+      const prevOptimistic: Record<string, string | undefined> = {};
+      for (const id of affectedIds) {
+        prevOptimistic[id] = optimisticMoves[id];
+        inFlightMovesRef.current.add(id);
+      }
+
+      setOptimisticMoves((prev) => {
+        const next = { ...prev };
+        for (const id of affectedIds) next[id] = targetDirectionId;
+        return next;
+      });
 
       try {
-        await reorganizeWorkspaceTasks(
-          { ids: [taskId], direction_id: targetDirectionId },
+        const result = await reorganizeWorkspaceTasks(
+          {
+            ids: [taskId],
+            direction_id: targetDirectionId,
+            ...(includeChildren ? { include_children: true } : {}),
+          },
           { manager, owner },
         );
-        inFlightMovesRef.current.delete(taskId);
+        for (const id of affectedIds) inFlightMovesRef.current.delete(id);
+        if (result.updated.length > 0) {
+          setOptimisticMoves((prev) => {
+            const next = { ...prev };
+            for (const item of result.updated) {
+              if (!item.id) continue;
+              next[item.id] = item.direction_id ?? targetDirectionId;
+            }
+            return next;
+          });
+        }
         toast(
           t("task-workspace.kanban_moved", { direction: directionNameFor(targetDirectionId) }),
           "ok",
         );
         onRefresh();
       } catch (err) {
-        inFlightMovesRef.current.delete(taskId);
+        for (const id of affectedIds) inFlightMovesRef.current.delete(id);
         setOptimisticMoves((prev) => {
           const next = { ...prev };
-          if (prevOptimistic !== undefined) next[taskId] = prevOptimistic;
-          else delete next[taskId];
+          for (const id of affectedIds) {
+            if (prevOptimistic[id] !== undefined) next[id] = prevOptimistic[id]!;
+            else delete next[id];
+          }
           return next;
         });
         toast(t("task-workspace.kanban_move_failed", { error: errorText(err) }), "error");
       }
     },
-    [canWrite, cardById, directionByTask, optimisticMoves, manager, owner, directionNameFor, onRefresh],
+    [
+      canWrite,
+      board,
+      optimisticCreated,
+      cardById,
+      umbrellaById,
+      directionByTask,
+      optimisticMoves,
+      manager,
+      owner,
+      directionNameFor,
+      onRefresh,
+    ],
   );
 
   const openInlineAdd = (colKey: string) => {
@@ -503,6 +865,7 @@ export function TaskWorkspaceDirectionKanban({
           bucket: "todo",
           manager: createdMgr,
           updatedAt: reply.task.updated_at || new Date().toISOString(),
+          activeSubtasks: [],
           hasPendingDecision: false,
           waitReason: "",
           directionId: assignedDirId,
@@ -526,30 +889,44 @@ export function TaskWorkspaceDirectionKanban({
     }
   };
 
+  // Always list ALL directions (including hidden empty ones) in card and umbrella move menus.
   const moveMenuItems: MenuItem[] = useMemo(() => {
-    if (!moveMenuCard) return [];
-    return [
-      {
+    if (!moveMenuTarget) return [];
+    const items: MenuItem[] = [];
+    if (moveMenuTarget.includeViewDetails) {
+      items.push({
+        key: "tw-umbrella-view-details",
+        label: t("task-workspace.kanban_view_details"),
+        icon: "eye",
+        onSelect: () => {
+          setDrawerTask({ id: moveMenuTarget.id, manager: moveMenuTarget.manager });
+        },
+      });
+    }
+    if (canWrite) {
+      items.push({
         key: "tw-move-heading",
         label: t("task-workspace.kanban_move_to"),
         heading: true,
+        divider: items.length > 0,
         onSelect: () => {},
-      },
-      ...columns.map(
-        (col): MenuItem => ({
+      });
+      for (const col of columns) {
+        items.push({
           key: `tw-move-to-${col.key}`,
           label: col.label,
           icon: col.uncategorized ? "inbox" : "target",
-          checked: moveMenuCard.directionId === col.directionId,
+          checked: moveMenuTarget.directionId === col.directionId,
           radio: true,
-          disabled: moveMenuCard.directionId === col.directionId,
+          disabled: moveMenuTarget.directionId === col.directionId,
           onSelect: () => {
-            void moveTaskToDirection(moveMenuCard.id, col.directionId);
+            void moveTaskToDirection(moveMenuTarget.id, col.directionId);
           },
-        }),
-      ),
-    ];
-  }, [moveMenuCard, columns, moveTaskToDirection]);
+        });
+      }
+    }
+    return items;
+  }, [moveMenuTarget, canWrite, columns, moveTaskToDirection]);
 
   const handleCardDragStart = (e: React.DragEvent, taskId: string) => {
     if (!canWrite) return;
@@ -596,264 +973,469 @@ export function TaskWorkspaceDirectionKanban({
   };
 
   return (
-    <div className="tw-kanban-shell" data-testid="tw-direction-kanban">
+    <div className="tw-kanban-shell" data-testid="tw-direction-kanban" data-nesting-mode={nestingMode}>
       <div
-        className="tw-kanban-lanes"
-        role="region"
-        aria-label={t("task-workspace.kanban_label")}
+        className="tw-kanban-lanes-wrap"
+        data-testid="tw-kanban-lanes-wrap"
+        data-fade-left={scrollFade.left ? "true" : "false"}
+        data-fade-right={scrollFade.right ? "true" : "false"}
       >
-        {columns.map((col) => {
-          const isDropTarget = dragOverKey === col.key;
-          const isAdding = addingColKey === col.key;
+        <div
+          ref={lanesRef}
+          className="tw-kanban-lanes"
+          role="region"
+          aria-label={t("task-workspace.kanban_label")}
+        >
+          {visibleColumns.map((col) => {
+            const isDropTarget = dragOverKey === col.key;
+            const isAdding = addingColKey === col.key;
+            const addButtonLabel = col.uncategorized
+              ? t("task-workspace.kanban_quick_add")
+              : t("task-workspace.kanban_add_to_direction");
 
-          return (
-            <section
-              key={col.key}
-              className="tw-kanban-col"
-              data-testid="tw-kanban-column"
-              data-direction-id={col.directionId}
-              data-uncategorized={col.uncategorized ? "true" : "false"}
-              data-drop-target={isDropTarget ? "true" : "false"}
-              aria-label={col.label}
-              onDragOver={(e) => handleColumnDragOver(e, col.key)}
-              onDragLeave={(e) => handleColumnDragLeave(e, col.key)}
-              onDrop={(e) => handleColumnDrop(e, col)}
-            >
-              <header className="tw-kanban-col-header">
-                <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                  <Icon
-                    name={col.uncategorized ? "inbox" : "target"}
-                    size={13}
-                    stroke={2}
-                    className="shrink-0 text-ink-3"
-                  />
-                  {col.uncategorized ? (
-                    <h3 className="truncate text-label font-semibold text-ink">{col.label}</h3>
-                  ) : (
-                    <button
-                      type="button"
-                      className="tw-kanban-col-title"
-                      title={t("task-workspace.open_direction_workspace", { direction: col.label })}
-                      onClick={() => onSelectDirection(col.directionId)}
+            return (
+              <section
+                key={col.key}
+                className="tw-kanban-col"
+                data-testid="tw-kanban-column"
+                data-direction-id={col.directionId}
+                data-uncategorized={col.uncategorized ? "true" : "false"}
+                data-flattened={col.umbrellaParent ? "true" : "false"}
+                data-drop-target={isDropTarget ? "true" : "false"}
+                aria-label={col.label}
+                onDragOver={(e) => handleColumnDragOver(e, col.key)}
+                onDragLeave={(e) => handleColumnDragLeave(e, col.key)}
+                onDrop={(e) => handleColumnDrop(e, col)}
+              >
+                <header className="tw-kanban-col-header">
+                  <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                    <Icon
+                      name={col.uncategorized ? "inbox" : "target"}
+                      size={13}
+                      stroke={2}
+                      className="shrink-0 text-ink-3"
+                    />
+                    {col.uncategorized ? (
+                      <h3 className="truncate text-label font-semibold text-ink">{col.label}</h3>
+                    ) : (
+                      <button
+                        type="button"
+                        className="tw-kanban-col-title"
+                        title={t("task-workspace.open_direction_workspace", { direction: col.label })}
+                        onClick={() => onSelectDirection(col.directionId)}
+                      >
+                        <span className="truncate">{col.label}</span>
+                      </button>
+                    )}
+                    <span
+                      className="tw-kanban-col-count"
+                      data-testid="tw-kanban-col-active-count"
                     >
-                      <span className="truncate">{col.label}</span>
-                    </button>
-                  )}
-                  <span
-                    className="tw-kanban-col-count"
-                    data-testid="tw-kanban-col-active-count"
-                  >
-                    {col.cards.length}
-                  </span>
-                </div>
-
-                {col.doneCount > 0 && (
-                  <span
-                    className="inline-flex shrink-0 items-center gap-1 text-submeta text-ink-3 tabular-nums whitespace-nowrap"
-                    data-testid="tw-kanban-col-done-count"
-                  >
-                    <Icon name="check" size={10} stroke={2.3} className="shrink-0 text-green" />
-                    <span>{t("task-workspace.direction_done_count", { count: col.doneCount })}</span>
-                  </span>
-                )}
-              </header>
-
-              <div className="tw-kanban-col-body" role="list">
-                {col.cards.length === 0 ? (
-                  <div className="tw-kanban-empty" data-testid="tw-kanban-col-empty">
-                    {t("task-workspace.kanban_column_empty")}
+                      {col.activeTaskCount}
+                    </span>
                   </div>
-                ) : (
-                  col.cards.map((card) => {
-                    const tone = bucketDotTone(card.bucket);
-                    const phaseName = bucketLabel(card.bucket);
-                    const isSelectedInDrawer = drawerTask?.id === card.id;
-                    const isDragging = draggingId === card.id;
 
-                    return (
+                  {col.doneCount > 0 && (
+                    <span
+                      className="inline-flex shrink-0 items-center gap-1 text-submeta text-ink-3 tabular-nums whitespace-nowrap"
+                      data-testid="tw-kanban-col-done-count"
+                    >
+                      <Icon name="check" size={10} stroke={2.3} className="shrink-0 text-green" />
+                      <span>{t("task-workspace.direction_done_count", { count: col.doneCount })}</span>
+                    </span>
+                  )}
+                </header>
+
+                {col.umbrellaParent && (() => {
+                  const umbrella = col.umbrellaParent;
+                  const isUmbrellaSelected = drawerTask?.id === umbrella.id;
+                  const isUmbrellaDragging = draggingId === umbrella.id;
+                  const isUmbrellaMenuOpen = Boolean(moveMenu.anchor && moveMenuTarget?.id === umbrella.id);
+                  const progressText = t("task-workspace.child_progress", {
+                    done: umbrella.childProgress.done,
+                    total: umbrella.childProgress.total,
+                  });
+                  return (
+                    <div className="tw-kanban-umbrella-wrap">
                       <div
-                        key={card.id}
-                        role="listitem"
+                        className="tw-kanban-umbrella-bar"
                         draggable={canWrite}
-                        onDragStart={(e) => handleCardDragStart(e, card.id)}
+                        onDragStart={(e) => handleCardDragStart(e, umbrella.id)}
                         onDragEnd={handleCardDragEnd}
-                        data-testid="tw-kanban-card"
-                        data-task-id={card.id}
-                        data-direction-id={card.directionId}
-                        data-selected={isSelectedInDrawer ? "true" : "false"}
-                        data-dragging={isDragging ? "true" : "false"}
-                        className="tw-kanban-card"
+                        data-testid="tw-kanban-umbrella-bar"
+                        data-task-id={umbrella.id}
+                        data-direction-id={col.directionId}
+                        data-selected={isUmbrellaSelected ? "true" : "false"}
+                        data-dragging={isUmbrellaDragging ? "true" : "false"}
                         onClick={(e) => {
                           if ((e.target as HTMLElement).closest("button[data-tw-card-action]")) return;
-                          setDrawerTask({ id: card.id, manager: card.manager });
+                          setDrawerTask({ id: umbrella.id, manager: umbrella.manager });
                         }}
                       >
                         <button
                           type="button"
-                          className="tw-kanban-card-hit"
-                          aria-label={card.title}
-                          onClick={() => setDrawerTask({ id: card.id, manager: card.manager })}
+                          className="tw-kanban-umbrella-hit"
+                          data-testid="tw-kanban-umbrella-hit"
+                          title={`${umbrella.title} (${progressText})`}
+                          aria-label={t("task-workspace.kanban_umbrella_open_label", {
+                            title: umbrella.title,
+                            done: umbrella.childProgress.done,
+                            total: umbrella.childProgress.total,
+                          })}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setDrawerTask({ id: umbrella.id, manager: umbrella.manager });
+                          }}
                         />
+                        <div className="tw-kanban-umbrella-content">
+                          <Icon
+                            name="layers"
+                            size={12}
+                            stroke={1.9}
+                            className="tw-kanban-umbrella-icon shrink-0"
+                          />
+                          <span
+                            className="tw-kanban-umbrella-title min-w-0 flex-1 truncate"
+                            title={umbrella.title}
+                          >
+                            {umbrella.title}
+                          </span>
+                          <span
+                            className="tw-kanban-umbrella-progress shrink-0 tabular-nums"
+                            data-testid="tw-kanban-umbrella-progress"
+                          >
+                            {progressText}
+                          </span>
+                          <button
+                            type="button"
+                            draggable={false}
+                            data-tw-card-action="true"
+                            data-testid={`tw-kanban-umbrella-menu-btn-${umbrella.id}`}
+                            aria-label={
+                              canWrite
+                                ? t("task-workspace.kanban_move_to_label", { title: umbrella.title })
+                                : t("task-workspace.kanban_view_details")
+                            }
+                            title={
+                              canWrite
+                                ? t("task-workspace.kanban_move_to")
+                                : t("task-workspace.kanban_view_details")
+                            }
+                            aria-haspopup="menu"
+                            aria-expanded={isUmbrellaMenuOpen}
+                            onDragStart={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                            }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setMoveMenuTarget({
+                                id: umbrella.id,
+                                title: umbrella.title,
+                                manager: umbrella.manager,
+                                directionId: umbrella.directionId,
+                                includeViewDetails: true,
+                              });
+                              moveMenu.open(e);
+                            }}
+                            className="tw-kanban-umbrella-menu-btn touch-hit"
+                          >
+                            <Icon name="more" size={12} />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
 
-                        <div className="tw-kanban-card-content">
-                          <div className="flex min-w-0 items-start gap-2">
-                            <span
-                              className="tw-bucket-dot mt-1.5"
-                              data-tone={tone}
-                              title={phaseName}
-                              aria-hidden="true"
-                            />
-                            <span
-                              className="tw-kanban-card-title min-w-0 flex-1 text-meta font-medium text-ink"
-                              title={card.title}
-                            >
-                              {card.title}
-                            </span>
-                            {canWrite && (
-                              <button
-                                type="button"
-                                data-tw-card-action="true"
-                                data-testid={`tw-kanban-move-btn-${card.id}`}
-                                aria-label={t("task-workspace.kanban_move_to_label", { title: card.title })}
-                                title={t("task-workspace.kanban_move_to")}
-                                aria-haspopup="menu"
-                                aria-expanded={Boolean(moveMenu.anchor && moveMenuCard?.id === card.id)}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setMoveMenuCard(card);
-                                  moveMenu.open(e);
-                                }}
-                                className="tw-kanban-move-btn touch-hit"
+                <div className="tw-kanban-col-body" role="list">
+                  {col.cards.length === 0 ? (
+                    <div className="tw-kanban-empty" data-testid="tw-kanban-col-empty">
+                      {t("task-workspace.kanban_column_empty")}
+                    </div>
+                  ) : (
+                    col.cards.map((card) => {
+                      const tone = bucketDotTone(card.bucket);
+                      const phaseName = bucketLabel(card.bucket);
+                      const isSelectedInDrawer = drawerTask?.id === card.id;
+                      const isDragging = draggingId === card.id;
+                      const isSubtasksExpanded = Boolean(expandedSubtasks[card.id]);
+                      const shownSubtasks = isSubtasksExpanded
+                        ? card.activeSubtasks
+                        : card.activeSubtasks.slice(0, MAX_INLINE_SUBTASKS);
+                      const hiddenSubtaskCount = Math.max(0, card.activeSubtasks.length - shownSubtasks.length);
+                      const hideUmbrellaParentChip = Boolean(
+                        col.umbrellaParent && card.partOf === col.umbrellaParent.id,
+                      );
+
+                      return (
+                        <div
+                          key={card.id}
+                          role="listitem"
+                          draggable={canWrite}
+                          onDragStart={(e) => handleCardDragStart(e, card.id)}
+                          onDragEnd={handleCardDragEnd}
+                          data-testid="tw-kanban-card"
+                          data-task-id={card.id}
+                          data-direction-id={card.directionId}
+                          data-selected={isSelectedInDrawer ? "true" : "false"}
+                          data-dragging={isDragging ? "true" : "false"}
+                          className="tw-kanban-card"
+                          onClick={(e) => {
+                            if ((e.target as HTMLElement).closest("button[data-tw-card-action]")) return;
+                            setDrawerTask({ id: card.id, manager: card.manager });
+                          }}
+                        >
+                          <button
+                            type="button"
+                            className="tw-kanban-card-hit"
+                            aria-label={card.title}
+                            onClick={() => setDrawerTask({ id: card.id, manager: card.manager })}
+                          />
+
+                          <div className="tw-kanban-card-content">
+                            <div className="flex min-w-0 items-start gap-1.5">
+                              <span
+                                className="tw-bucket-dot mt-1.5"
+                                data-tone={tone}
+                                title={phaseName}
+                                aria-hidden="true"
+                              />
+                              <span
+                                className="tw-kanban-card-title min-w-0 flex-1 text-meta font-medium text-ink"
+                                title={card.title}
                               >
-                                <Icon name="more" size={13} />
-                              </button>
+                                {card.title}
+                              </span>
+                              {canWrite && (
+                                <button
+                                  type="button"
+                                  data-tw-card-action="true"
+                                  data-testid={`tw-kanban-move-btn-${card.id}`}
+                                  aria-label={t("task-workspace.kanban_move_to_label", { title: card.title })}
+                                  title={t("task-workspace.kanban_move_to")}
+                                  aria-haspopup="menu"
+                                  aria-expanded={Boolean(moveMenu.anchor && moveMenuTarget?.id === card.id)}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setMoveMenuTarget({
+                                      id: card.id,
+                                      title: card.title,
+                                      manager: card.manager,
+                                      directionId: card.directionId,
+                                    });
+                                    moveMenu.open(e);
+                                  }}
+                                  className="tw-kanban-move-btn touch-hit"
+                                >
+                                  <Icon name="more" size={13} />
+                                </button>
+                              )}
+                            </div>
+
+                            {card.waitReason && (
+                              <p
+                                className="tw-kanban-wait-reason"
+                                title={card.waitReason}
+                                data-testid="tw-kanban-wait-reason"
+                              >
+                                {card.waitReason}
+                              </p>
                             )}
-                          </div>
 
-                          <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 pl-4 text-submeta text-ink-3">
-                            <span className={cx("whitespace-nowrap", phaseTextToneClass(card.bucket))}>
-                              {phaseName}
-                            </span>
+                            <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 pl-3.5 text-submeta text-ink-3">
+                              <span className={cx("whitespace-nowrap", phaseTextToneClass(card.bucket))}>
+                                {phaseName}
+                              </span>
 
-                            {card.childProgress && (
-                              <span className="tw-kanban-subtask-pill tabular-nums">
-                                {t("task-workspace.child_progress", {
-                                  done: card.childProgress.done,
-                                  total: card.childProgress.total,
+                              {card.childProgress && (
+                                <span
+                                  className="tw-kanban-subtask-pill tabular-nums"
+                                  data-testid="tw-kanban-child-progress"
+                                >
+                                  {t("task-workspace.child_progress", {
+                                    done: card.childProgress.done,
+                                    total: card.childProgress.total,
+                                  })}
+                                </span>
+                              )}
+
+                              {card.hasPendingDecision && (
+                                <span className="font-medium text-attention whitespace-nowrap">
+                                  {t("task-workspace.pending_decision")}
+                                </span>
+                              )}
+
+                              {!card.hasPendingDecision && card.parentTitle && !hideUmbrellaParentChip && (
+                                <span
+                                  className="inline-flex min-w-0 max-w-32 items-center gap-1 truncate text-ink-3"
+                                  data-testid="tw-kanban-parent-chip"
+                                >
+                                  <Icon name="layers" size={10} className="shrink-0" />
+                                  <span className="truncate">{card.parentTitle}</span>
+                                </span>
+                              )}
+
+                              {card.repoLabel && (
+                                <span className="inline-flex min-w-0 max-w-28 items-center gap-1 truncate text-ink-3">
+                                  <Icon name="git" size={10} className="shrink-0" />
+                                  <span className="truncate">{card.repoLabel}</span>
+                                </span>
+                              )}
+
+                              {card.updatedAt && (
+                                <span className="ml-auto shrink-0 tabular-nums whitespace-nowrap">
+                                  {ago(card.updatedAt) || formatDate(card.updatedAt)}
+                                </span>
+                              )}
+                            </div>
+
+                            {card.activeSubtasks.length > 0 && (
+                              <div className="tw-kanban-subtasks" data-testid="tw-kanban-subtasks">
+                                {shownSubtasks.map((sub) => {
+                                  const subSelected = drawerTask?.id === sub.id;
+                                  return (
+                                    <button
+                                      key={sub.id}
+                                      type="button"
+                                      draggable={false}
+                                      data-tw-card-action="true"
+                                      data-testid="tw-kanban-subtask-row"
+                                      data-task-id={sub.id}
+                                      data-selected={subSelected ? "true" : "false"}
+                                      onDragStart={(e) => {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                      }}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setDrawerTask({ id: sub.id, manager: sub.manager });
+                                      }}
+                                      className="tw-kanban-subtask-row"
+                                    >
+                                      <span
+                                        className="tw-kanban-subtask-dot"
+                                        data-tone={bucketDotTone(sub.bucket)}
+                                        aria-hidden="true"
+                                      />
+                                      <span className="min-w-0 flex-1 truncate" title={sub.title}>
+                                        {sub.title}
+                                      </span>
+                                    </button>
+                                  );
                                 })}
-                              </span>
-                            )}
 
-                            {card.hasPendingDecision && (
-                              <span className="font-medium text-attention whitespace-nowrap">
-                                {t("task-workspace.pending_decision")}
-                              </span>
-                            )}
-
-                            {!card.hasPendingDecision && card.parentTitle && (
-                              <span className="inline-flex min-w-0 max-w-36 items-center gap-1 truncate text-ink-3">
-                                <Icon name="layers" size={10} className="shrink-0" />
-                                <span className="truncate">{card.parentTitle}</span>
-                              </span>
-                            )}
-
-                            {card.repoLabel && (
-                              <span className="inline-flex min-w-0 max-w-32 items-center gap-1 truncate text-ink-3">
-                                <Icon name="git" size={10} className="shrink-0" />
-                                <span className="truncate">{card.repoLabel}</span>
-                              </span>
-                            )}
-
-                            {card.updatedAt && (
-                              <span className="ml-auto shrink-0 tabular-nums whitespace-nowrap">
-                                {ago(card.updatedAt) || formatDate(card.updatedAt)}
-                              </span>
+                                {(hiddenSubtaskCount > 0 || isSubtasksExpanded) && (
+                                  <button
+                                    type="button"
+                                    draggable={false}
+                                    data-tw-card-action="true"
+                                    data-testid="tw-kanban-subtask-more"
+                                    onDragStart={(e) => {
+                                      e.preventDefault();
+                                      e.stopPropagation();
+                                    }}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setExpandedSubtasks((prev) => ({
+                                        ...prev,
+                                        [card.id]: !isSubtasksExpanded,
+                                      }));
+                                    }}
+                                    className="tw-kanban-subtask-more"
+                                  >
+                                    {isSubtasksExpanded
+                                      ? t("task-workspace.kanban_subtasks_less")
+                                      : t("task-workspace.kanban_subtasks_more", { count: hiddenSubtaskCount })}
+                                  </button>
+                                )}
+                              </div>
                             )}
                           </div>
                         </div>
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-
-              {canWrite && (
-                <div className="tw-kanban-col-footer">
-                  {isAdding ? (
-                    <div
-                      className="tw-kanban-quick-add"
-                      data-testid={`tw-kanban-quick-add-${col.key}`}
-                    >
-                      <input
-                        ref={addInputRef}
-                        type="text"
-                        value={addDraft}
-                        disabled={addSubmitting}
-                        data-testid={`tw-kanban-quick-input-${col.key}`}
-                        aria-label={t("task-workspace.kanban_add_task")}
-                        placeholder={t("task-workspace.kanban_add_placeholder")}
-                        onChange={(e) => setAddDraft(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (composing(e.nativeEvent)) return;
-                          if (e.key === "Enter") {
-                            e.preventDefault();
-                            void submitInlineCreate(col);
-                          } else if (e.key === "Escape") {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            closeInlineAdd();
-                          }
-                        }}
-                        className="tw-kanban-quick-input"
-                      />
-                      <div className="flex shrink-0 items-center gap-1">
-                        {addSubmitting ? (
-                          <Spinner size={12} />
-                        ) : (
-                          <>
-                            <IconButton
-                              icon="enter"
-                              size={24}
-                              iconSize={12}
-                              label={t("task-workspace.kanban_add_task")}
-                              disabled={!addDraft.trim()}
-                              onClick={() => void submitInlineCreate(col)}
-                            />
-                            <IconButton
-                              icon="x"
-                              size={24}
-                              iconSize={12}
-                              label={t("task-workspace.cancel")}
-                              onClick={closeInlineAdd}
-                            />
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      data-testid={`tw-kanban-add-btn-${col.key}`}
-                      onClick={() => openInlineAdd(col.key)}
-                      className="tw-kanban-add-trigger"
-                    >
-                      <Icon name="plus" size={13} stroke={2.1} className="shrink-0" />
-                      <span>{t("task-workspace.kanban_add_task")}</span>
-                    </button>
+                      );
+                    })
                   )}
                 </div>
-              )}
-            </section>
-          );
-        })}
+
+                {canWrite && (
+                  <div className="tw-kanban-col-footer">
+                    {isAdding ? (
+                      <div
+                        className="tw-kanban-quick-add"
+                        data-testid={`tw-kanban-quick-add-${col.key}`}
+                      >
+                        <input
+                          ref={addInputRef}
+                          type="text"
+                          value={addDraft}
+                          disabled={addSubmitting}
+                          data-testid={`tw-kanban-quick-input-${col.key}`}
+                          aria-label={addButtonLabel}
+                          placeholder={t("task-workspace.kanban_add_placeholder")}
+                          onChange={(e) => setAddDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (composing(e.nativeEvent)) return;
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              void submitInlineCreate(col);
+                            } else if (e.key === "Escape") {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              closeInlineAdd();
+                            }
+                          }}
+                          className="tw-kanban-quick-input"
+                        />
+                        <div className="flex shrink-0 items-center gap-1">
+                          {addSubmitting ? (
+                            <Spinner size={12} />
+                          ) : (
+                            <>
+                              <IconButton
+                                icon="enter"
+                                size={24}
+                                iconSize={12}
+                                label={addButtonLabel}
+                                disabled={!addDraft.trim()}
+                                onClick={() => void submitInlineCreate(col)}
+                              />
+                              <IconButton
+                                icon="x"
+                                size={24}
+                                iconSize={12}
+                                label={t("task-workspace.cancel")}
+                                onClick={closeInlineAdd}
+                              />
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        data-testid={`tw-kanban-add-btn-${col.key}`}
+                        onClick={() => openInlineAdd(col.key)}
+                        className="tw-kanban-add-trigger"
+                      >
+                        <Icon name="plus" size={13} stroke={2.1} className="shrink-0" />
+                        <span>{addButtonLabel}</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </section>
+            );
+          })}
+        </div>
       </div>
 
-      {moveMenu.anchor && moveMenuCard && (
+      {moveMenu.anchor && moveMenuTarget && (
         <Menu
           anchor={moveMenu.anchor}
           onClose={() => {
             moveMenu.close();
-            setMoveMenuCard(null);
+            setMoveMenuTarget(null);
           }}
           align="right"
           width={216}

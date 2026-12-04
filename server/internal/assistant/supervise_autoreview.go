@@ -94,24 +94,34 @@ type storedAutoReview struct {
 // Why a run failed or was cancelled, and what the supervisor hears when its rework did not reach the agent: model
 // input (the supervisor's message, prompts/assistant/supervise.md), Chinese like it, and not shown to people as is.
 const (
-	whyNoDiff        = "读不到这次的改动："                 // i18n-ignore: the supervisor's prompt
-	whyNoChange      = "没有可评审的代码改动"                // i18n-ignore: the supervisor's prompt
-	whyNoCopy        = "没能为评审建一份改动的副本："            // i18n-ignore: the supervisor's prompt
-	whyNoReviewerErr = "评审员没开起来："                  // i18n-ignore: the supervisor's prompt
-	whyNoMarker      = "评审员没按格式给出结论"               // i18n-ignore: the supervisor's prompt
-	whyDecided       = "督办已经给出了结论"                 // i18n-ignore: the supervisor's prompt
-	whyReworkUnsent  = "独立评审发现了阻断问题，但返工没送到 Agent：" // i18n-ignore: the supervisor's prompt
-	whySilent        = "评审员什么都没说"                  // i18n-ignore: the supervisor's prompt
-	whyAgentWorks    = "Agent 又开始工作了"              // i18n-ignore: the supervisor's prompt
-	whyTodoDone      = "任务已经结束"                    // i18n-ignore: the supervisor's prompt
-	whyTimeout       = "评审超时"                      // i18n-ignore: the supervisor's prompt
-	whyNoReviewer    = "评审员没开起来"                   // i18n-ignore: the supervisor's prompt
+	whyNoDiff              = "读不到这次的改动："                                                                                                                      // i18n-ignore: the supervisor's prompt
+	whyNoChange            = "没有可评审的代码改动"                                                                                                                     // i18n-ignore: the supervisor's prompt
+	whyNoCopy              = "没能为评审建一份改动的副本："                                                                                                                 // i18n-ignore: the supervisor's prompt
+	whyNoReviewerErr       = "评审员没开起来："                                                                                                                       // i18n-ignore: the supervisor's prompt
+	whyNoMarker            = "评审员没按格式给出结论"                                                                                                                    // i18n-ignore: the supervisor's prompt
+	whyDecided             = "督办已经给出了结论"                                                                                                                      // i18n-ignore: the supervisor's prompt
+	whyReworkUnsent        = "独立评审发现了阻断问题，但返工没送到 Agent："                                                                                                      // i18n-ignore: the supervisor's prompt
+	whySilent              = "评审员什么都没说"                                                                                                                       // i18n-ignore: the supervisor's prompt
+	whyAgentWorks          = "Agent 又开始工作了"                                                                                                                   // i18n-ignore: the supervisor's prompt
+	whyTodoDone            = "任务已经结束"                                                                                                                         // i18n-ignore: the supervisor's prompt
+	whyTimeout             = "评审超时"                                                                                                                           // i18n-ignore: the supervisor's prompt
+	whyNoReviewer          = "评审员没开起来"                                                                                                                        // i18n-ignore: the supervisor's prompt
+	whyBlocked             = "隐藏评审员会话持续卡在无法审批的权限阻塞状态，已提前中止；如使用第三方 Anthropic-compatible 端点，可检查 manager.json 中 agents.review.permission: \"bypassPermissions\"" // i18n-ignore: the supervisor's prompt
+	whyAutoDegradedStalled = "隐藏评审员会话在 auto 权限降级后持续阻塞或无输出，已提前中止；可检查 manager.json 中 agents.review.permission: \"bypassPermissions\""                           // i18n-ignore: the supervisor's prompt
 )
+
+// isAutoReviewPermissionBlockError reports whether an AutoReview.Error came from the hidden reviewer fast-fail path.
+func isAutoReviewPermissionBlockError(err string) bool {
+	return err == whyBlocked || err == whyAutoDegradedStalled
+}
 
 // Limits of a run.
 var (
 	// autoReviewStartWait: a run with no reviewer after this long never got one (the hub restarted while starting it).
 	autoReviewStartWait = 10 * time.Minute
+	// autoReviewBlockedTimeout: how long a hidden reviewer may stay continuously blocked on an unapprovable
+	// permission/approval prompt (or non-working without output after auto-mode degradation) before failing fast.
+	autoReviewBlockedTimeout = 75 * time.Second
 	// autoReviewCleanFor: an ended run's reviewer and copy are taken away for this long after it ended.
 	autoReviewCleanFor = 24 * time.Hour
 )
@@ -125,10 +135,17 @@ const (
 	reviewFindingMax = 12_000
 )
 
-// autoReviewBook is what only matters while the manager runs: the ended runs already cleaned up.
+type autoReviewBlocked struct {
+	sessionID string
+	since     time.Time
+}
+
+// autoReviewBook is what only matters while the manager runs: the ended runs already cleaned up,
+// and how long each currently-running hidden reviewer has remained continuously blocked or stalled.
 type autoReviewBook struct {
-	mu      sync.Mutex
-	cleaned map[string]bool // run id|reviewer|copy
+	mu           sync.Mutex
+	cleaned      map[string]bool              // run id|reviewer|copy
+	blockedSince map[string]autoReviewBlocked // run id → continuous blocked/stalled streak start
 }
 
 func (s *Service) reviewConfig(ctx context.Context) assistantwire.ReviewConfig {
@@ -554,6 +571,7 @@ type reviewEnd struct {
 func (s *Service) endAutoReview(ctx context.Context, todoID, id string, e reviewEnd) {
 	cur, ok := s.runningAutoReview(todoID, id)
 	if !ok {
+		s.clearAutoReviewBlocked(id)
 		return
 	}
 	findings, count, blocking, marked := parseReviewFindings(e.reply)
@@ -632,6 +650,7 @@ func (s *Service) endAutoReview(ctx context.Context, todoID, id string, e review
 		s.logf("task %s: review %s: end: %v", todoID, id, err)
 		return
 	}
+	s.clearAutoReviewBlocked(id)
 	if !changed {
 		return
 	}
@@ -713,6 +732,12 @@ func (s *Service) autoReviewTurnEnded(ctx context.Context, machine, sid string) 
 	if !ok {
 		return
 	}
+	if s.hasPendingSessionInteraction(machine, sid) {
+		return
+	}
+	if c, ok := s.session(ctx, machine, sid); ok && s.isHiddenReviewerBlocked(machine, sid, c) {
+		return
+	}
 	reply := s.reviewerReply(ctx, machine, sid)
 	if strings.TrimSpace(reply) == "" {
 		s.endAutoReview(ctx, todoID, run.ID, reviewEnd{failed: whySilent})
@@ -738,8 +763,14 @@ func (s *Service) runOfReviewer(ctx context.Context, machine, sid string) (strin
 	return "", AutoReview{}, false
 }
 
-// reviewerReply is the reviewer's last assistant text, "" when there is none.
+// reviewerReply is the reviewer's last assistant text, "" when there is none or the node could not be read.
 func (s *Service) reviewerReply(ctx context.Context, machine, sid string) string {
+	reply, _ := s.reviewerReplyChecked(ctx, machine, sid)
+	return reply
+}
+
+// reviewerReplyChecked is the reviewer's last assistant text and whether DeviceSessionItems succeeded.
+func (s *Service) reviewerReplyChecked(ctx context.Context, machine, sid string) (string, bool) {
 	var res struct {
 		Items []proto.Item `json:"items"`
 	}
@@ -747,14 +778,14 @@ func (s *Service) reviewerReply(ctx context.Context, machine, sid string) string
 	defer cancel()
 	if err := s.call(qctx, machine, DeviceSessionItems, map[string]any{"session_id": sid, "turns": 1, "lazy_images": true}, &res); err != nil {
 		s.logf("review: the reviewer %s/%s could not be read: %v", machine, short(sid), err)
-		return ""
+		return "", false
 	}
 	for i := len(res.Items) - 1; i >= 0; i-- {
 		if it := res.Items[i]; it.Kind == proto.KindText && it.Role == "assistant" && strings.TrimSpace(it.Text) != "" {
-			return strings.TrimSpace(it.Text)
+			return strings.TrimSpace(it.Text), true
 		}
 	}
-	return ""
+	return "", true
 }
 
 // autoReviewWorking: one of supervised task t's agents started a turn: a review running on its last work is moot.
@@ -766,12 +797,14 @@ func (s *Service) autoReviewWorking(ctx context.Context, t Todo) {
 
 // ---- the tick ----
 
-// autoReviewTick follows the runs (superviseWatch): one past its deadline or that never got a reviewer fails, one whose
-// reviewer stopped while nobody heard (a hub restart) ends with its answer, one on a task closed meanwhile is
-// cancelled; ended ones get their reviewer and copy taken away.
+// autoReviewTick follows the runs (superviseWatch): one past its deadline or that never got a reviewer fails, a hidden
+// reviewer stuck continuously in an unapprovable blocked state (or non-working without output after auto-mode
+// degradation) fails fast after autoReviewBlockedTimeout, one whose reviewer stopped while nobody heard (a hub restart)
+// ends with its answer, one on a task closed meanwhile is cancelled; ended ones get their reviewer and copy taken away.
 func (s *Service) autoReviewTick(ctx context.Context, now time.Time) {
 	cfg := s.reviewConfig(ctx)
 	runs := s.todosWhere(ctx, "*", func(t *Todo) bool { return t.Supervision != nil && t.Supervision.AutoReview != nil })
+	activeRuns := make(map[string]bool)
 	for _, t := range runs {
 		v := t.Supervision
 		if v == nil || v.AutoReview == nil {
@@ -779,11 +812,13 @@ func (s *Service) autoReviewTick(ctx context.Context, now time.Time) {
 		}
 		a := *v.AutoReview
 		if a.State != autoRunning {
+			s.clearAutoReviewBlocked(a.ID)
 			if a.EndedAt != nil && now.Sub(*a.EndedAt) < autoReviewCleanFor {
 				s.cleanAutoReview(ctx, a)
 			}
 			continue
 		}
+		activeRuns[a.ID] = true
 		switch {
 		case t.DoneAt != nil:
 			s.endAutoReview(ctx, t.ID, a.ID, reviewEnd{cancelled: whyTodoDone})
@@ -793,14 +828,127 @@ func (s *Service) autoReviewTick(ctx context.Context, now time.Time) {
 			s.endAutoReview(ctx, t.ID, a.ID, reviewEnd{failed: whyNoReviewer})
 		case a.SessionID != "":
 			c, ok := s.session(ctx, a.MachineID, a.SessionID)
-			if !ok || c.Starting || c.Status == proto.StatusWorking {
+			if !ok || c.Starting {
+				s.clearAutoReviewBlocked(a.ID)
 				continue
 			}
-			if reply := s.reviewerReply(ctx, a.MachineID, a.SessionID); reply != "" {
-				s.endAutoReview(ctx, t.ID, a.ID, reviewEnd{reply: reply})
+			if s.isHiddenReviewerBlocked(a.MachineID, a.SessionID, c) {
+				// source="review" sessions are hidden from the apps and quiet (no pushes), so no user can approve a
+				// permission prompt for them. Do not read partial mid-turn text while blocked, and never auto-approve.
+				if s.noteAutoReviewBlocked(a.ID, a.SessionID, now) >= autoReviewBlockedTimeout {
+					why := whyBlocked
+					if c.AutoDegraded {
+						why = whyAutoDegradedStalled
+					}
+					s.logf("task %s: review %s: fast-failing blocked hidden reviewer %s/%s (status=%s state=%s pending=%d auto_degraded=%v mode=%s)",
+						t.ID, a.ID, a.MachineID, short(a.SessionID), c.Status, c.State, c.PendingInteractions, c.AutoDegraded, c.PermissionMode)
+					s.endAutoReview(ctx, t.ID, a.ID, reviewEnd{failed: why})
+				}
+				continue
 			}
+			if c.Status == proto.StatusWorking || c.State == proto.StateWorking || c.BackgroundWorking {
+				// Actively working (including background commands/subagents and AutoDegraded sessions running normally in degraded bypassPermissions).
+				s.clearAutoReviewBlocked(a.ID)
+				continue
+			}
+			reply, readOK := s.reviewerReplyChecked(ctx, a.MachineID, a.SessionID)
+			if !readOK {
+				// Transient DeviceSessionItems RPC error: do not misclassify as empty output or advance blockedSince.
+				s.clearAutoReviewBlocked(a.ID)
+				continue
+			}
+			if reply != "" {
+				s.clearAutoReviewBlocked(a.ID)
+				s.endAutoReview(ctx, t.ID, a.ID, reviewEnd{reply: reply})
+				continue
+			}
+			if isAutoDegradedEmptyStall(c) {
+				// Explicit "auto" mode degraded and the hidden reviewer is online and idle/done with confirmed empty output
+				// and no explicit non-permission error.
+				if s.noteAutoReviewBlocked(a.ID, a.SessionID, now) >= autoReviewBlockedTimeout {
+					s.logf("task %s: review %s: fast-failing stalled auto-degraded reviewer %s/%s (status=%s state=%s mode=%s)",
+						t.ID, a.ID, a.MachineID, short(a.SessionID), c.Status, c.State, c.PermissionMode)
+					s.endAutoReview(ctx, t.ID, a.ID, reviewEnd{failed: whyAutoDegradedStalled})
+				}
+				continue
+			}
+			s.clearAutoReviewBlocked(a.ID)
 		}
 	}
+	s.pruneAutoReviewBlocked(activeRuns)
+}
+
+// isAutoDegradedEmptyStall reports whether an AutoDegraded hidden reviewer is online in an idle/done state
+// without any explicit non-permission error (excluding offline/interrupted/unknown rows and turn/start errors).
+func isAutoDegradedEmptyStall(c proto.Session) bool {
+	if !c.AutoDegraded {
+		return false
+	}
+	if c.Status != proto.StatusIdle && c.Status != proto.StatusDone {
+		return false
+	}
+	return c.TurnError == "" && c.TurnErrorCode == "" && c.StartError == "" && c.FailureReason == ""
+}
+
+// isHiddenReviewerBlocked reports whether a hidden reviewer session is waiting on an unapprovable prompt/interaction.
+func (s *Service) isHiddenReviewerBlocked(machine, sessionID string, c proto.Session) bool {
+	if c.Status == proto.StatusBlocked || c.State == proto.StateNeedsYou || c.PendingInteractions > 0 {
+		return true
+	}
+	return s.hasPendingSessionInteraction(machine, sessionID)
+}
+
+func (s *Service) hasPendingSessionInteraction(machine, sid string) bool {
+	if sid == "" {
+		return false
+	}
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
+	for _, p := range s.fleet.interactions {
+		if !p.claimed && p.ix.SessionID == sid && s.sameMachine(p.ix.MachineID, machine) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) noteAutoReviewBlocked(runID, sessionID string, now time.Time) time.Duration {
+	if runID == "" {
+		return 0
+	}
+	b := &s.autoRuns
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.blockedSince == nil {
+		b.blockedSince = map[string]autoReviewBlocked{}
+	}
+	cur, ok := b.blockedSince[runID]
+	if !ok || cur.sessionID != sessionID || now.Before(cur.since) {
+		b.blockedSince[runID] = autoReviewBlocked{sessionID: sessionID, since: now}
+		return 0
+	}
+	return now.Sub(cur.since)
+}
+
+func (s *Service) clearAutoReviewBlocked(runID string) {
+	if runID == "" {
+		return
+	}
+	b := &s.autoRuns
+	b.mu.Lock()
+	delete(b.blockedSince, runID)
+	b.mu.Unlock()
+}
+
+func (s *Service) pruneAutoReviewBlocked(active map[string]bool) {
+	b := &s.autoRuns
+	b.mu.Lock()
+	for id := range b.blockedSince {
+		if !active[id] {
+			delete(b.blockedSince, id)
+		}
+	}
+	b.mu.Unlock()
 }
 
 // cleanAutoReview closes an ended run's reviewer and removes its copy, once per manager run for what it knows of them
@@ -814,6 +962,7 @@ func (s *Service) cleanAutoReview(ctx context.Context, a AutoReview) {
 	key := a.ID + "|" + a.SessionID + "|" + a.Worktree
 	b := &s.autoRuns
 	b.mu.Lock()
+	delete(b.blockedSince, a.ID)
 	done := b.cleaned[key]
 	b.mu.Unlock()
 	if done {
@@ -825,6 +974,7 @@ func (s *Service) cleanAutoReview(ctx context.Context, a AutoReview) {
 		if err := s.call(cctx, a.MachineID, "session.close", map[string]any{"session_id": a.SessionID}, nil); err != nil {
 			s.logf("review %s: close %s: %v", a.ID, short(a.SessionID), err)
 		}
+		s.endSessionCards(a.MachineID, a.SessionID)
 	}
 	if a.Worktree != "" {
 		err := s.call(cctx, a.MachineID, "worktree.remove", map[string]any{"path": a.Worktree, "force": true}, nil)

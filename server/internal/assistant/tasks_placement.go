@@ -403,7 +403,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			t.Effort = caller.effort
 		}
 		t.Speed = caller.speed
-		t.Permission, t.Ultracode = caller.permission, copyBool(caller.ultracode)
+		t.Permission, t.Ultracode, t.AgyMode = caller.permission, copyBool(caller.ultracode), copyString(caller.agyMode)
 	}
 	t.startFilled, t.startNamed = startFill{}, startNamed{}
 	// A self-planning constraint applies only while a policy rule asks for it on this try.
@@ -419,8 +419,8 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		params["host"] = t.Host // before the fit: an engine host's runtime runs its own launchers (#8140)
 	}
 	// The start-defaults policy: its preset goes in before the start is resolved, as if the task had named that tier;
-	// its effort and ultracode after the launcher fit, and the goal (a rule's or the Codex default) after that.
-	defaults, withDefaults := s.taskStartDefaults(ctx, t)
+	// its effort, ultracode and agy_mode after the launcher fit, and the goal (a rule's or the Codex default) after that.
+	defaults, facts, withDefaults := s.taskStartDefaults(ctx, t)
 	presetNote := ""
 	if withDefaults {
 		presetNote = s.applyStartPreset(ctx, t, caller, defaults, params)
@@ -558,7 +558,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		t.Effort = ""
 	}
 	if withDefaults { // only what the task left open, after the fit, which may itself have filled some in
-		s.applyStartExtras(ctx, t, caller, defaults, fit.agent, params, presetNote)
+		s.applyStartExtras(ctx, t, caller, facts, defaults, fit.agent, params, presetNote)
 	}
 	// The goal: a rule's, else the Codex default for a task with criteria (startGoalSource); the default is not sent
 	// where the node is known to refuse it, and its refusal elsewhere is only logged (below).
@@ -608,7 +608,17 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		t.grantSchedule = ""
 		s.grantScheduleKind(ctx, id, *t)
 	}
-	prompt := t.Prompt
+	effectiveAgyMode := ""
+	if t.AgyMode != nil {
+		effectiveAgyMode = strings.TrimSpace(*t.AgyMode)
+	}
+	if facts.Guest || facts.Origin == OriginInbox {
+		if effectiveAgyMode != "" {
+			s.logf("task %s: agy_mode %q blocked (%s)", t.TodoID, effectiveAgyMode, agyRestrictionLabel(facts.Origin, facts.Guest))
+		}
+		effectiveAgyMode = ""
+	}
+	prompt := agentprompt.ApplyAgyMode(fit.agent, effectiveAgyMode, t.Prompt)
 	if t.HandoffID != "" {
 		handoff, err := s.getTodoContextHandoff(ctx, t.HandoffID)
 		if err != nil {
@@ -1140,7 +1150,7 @@ func (s *Service) updatePlanTask(ctx context.Context, planID string, i int, t Pl
 		if t.Placement != nil {
 			pt.Placement = t.Placement
 		}
-		pt.Reroute, pt.Ultracode = t.Reroute, launch.ultracode
+		pt.Reroute, pt.Ultracode, pt.AgyMode = t.Reroute, launch.ultracode, launch.agyMode
 		pt.Workspace, pt.WorkspaceResolved, pt.MachinePolicy = t.Workspace, t.WorkspaceResolved, t.MachinePolicy
 		pt.WorkspaceInferred, pt.ReservedTodoID = t.WorkspaceInferred, t.ReservedTodoID
 		pt.Launcher, pt.Model, pt.Effort, pt.Speed, pt.Tier = launch.launcher, launch.model, launch.effort, launch.speed, launch.tier

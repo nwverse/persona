@@ -36,6 +36,7 @@ import {
 import { ModuleSettingsPage, forgetModuleSettingsPages } from "../../core/ModuleSettingsPage";
 import { forgetModuleSwitches, setModuleSwitchedOff } from "../../core/module-switch";
 import { clearTaskCache } from "../../features/tasks";
+import { t } from "../../i18n";
 import { getState, reset, subscribe } from "../../lib/store";
 import { TasksBasicPage } from "../../views/tasks/TasksBasicPage";
 import { clearWorkspaceCache } from "./api";
@@ -211,6 +212,7 @@ describe("the task-workspace module", () => {
   });
 
   it("lazily mounts the workspace board and detail context when enabled and allows switching back to flat list", async () => {
+    let detailFetches = 0;
     vi.stubGlobal(
       "fetch",
       vi.fn((input: string) => {
@@ -230,6 +232,7 @@ describe("the task-workspace module", () => {
           });
         }
         if (url.pathname === "/api/v1/tasks/todo_ws_1") {
+          detailFetches++;
           return json({
             task: {
               id: "todo_ws_1",
@@ -331,20 +334,39 @@ describe("the task-workspace module", () => {
     expect(
       host.querySelector('[data-testid="tw-direction-section"][data-direction-id="dir_arch"]')?.textContent,
     ).toContain("Ship task workspace board");
-    // Direction is elevated to TaskDetailView's sticky top bar breadcrumb; repositories integrate natively.
+    // Direction is elevated to TaskDetailView's sticky top bar breadcrumb; bound repositories merge into
+    // Tier 2 External Sources, and the unified Relations & Orchestration module sits at the bottom after Tier 2.
     expect(host.querySelector('[data-testid="task-detail-breadcrumb"]')?.textContent).toContain("Tasks Architecture");
-    expect(host.querySelector('[data-testid="task-workspace-detail-context"]')?.textContent).toContain(
-      "nwverse/persona",
+    const linksEl = host.querySelector('[data-testid="task-links-section"]')!;
+    expect(linksEl?.textContent).toContain("nwverse/persona");
+    const slotEl = host.querySelector('[data-testid="task-workspace-detail-context"]')!;
+    expect(slotEl).not.toBeNull();
+    expect(slotEl.querySelector('[data-testid="tw-orch-btn-hierarchy"]')?.getAttribute("aria-selected")).toBe("true");
+    expect(Boolean(linksEl.compareDocumentPosition(slotEl) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+
+    // Switch back to minimalist Core flat list, then return to Workspace Board via SegmentedTrack switcher.
+    // The mounted TaskDetailView node is preserved across both switches with zero detail re-fetches!
+    const detailNodeBefore = host.querySelector('[data-testid="task-detail-view"]');
+    expect(detailNodeBefore).not.toBeNull();
+    const fetchesBeforeSwitch = detailFetches;
+    expect(host.querySelector('[data-testid="tasks-view-switcher"]')?.textContent).toContain(
+      t("tasks-core.view_workspace"),
+    );
+    expect(host.querySelector('[data-testid="tasks-view-switcher"]')?.textContent).toContain(
+      t("tasks-core.view_list"),
     );
 
-    // Switch back to minimalist Core flat list, then return to Workspace Board
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="tw-switch-basic"]')!.click());
     await flush();
     expect(host.querySelector('[data-testid="tasks-basic-page"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="tasks-switch-workspace"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="task-detail-view"]')).toBe(detailNodeBefore);
+    expect(detailFetches).toBe(fetchesBeforeSwitch);
 
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="tasks-switch-workspace"]')!.click());
     await flush();
     expect(host.querySelector('[data-testid="task-workspace-board"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="task-detail-view"]')).toBe(detailNodeBefore);
+    expect(detailFetches).toBe(fetchesBeforeSwitch);
   });
 });

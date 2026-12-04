@@ -1479,7 +1479,7 @@ func cleanlyStoppedAgent(c proto.Session) bool {
 		!c.Starting && c.PendingInteractions == 0 && !c.AwaitsReply &&
 		len(c.Queued) == 0 && c.Loop == nil && !c.TurnErrorResumes &&
 		!c.BackgroundWorking && !c.BackgroundWaiting && !backgroundRunning(c) &&
-		(w == nil || w.Phase != proto.WorkBlocked && w.InteractionID == "" && w.WakeAt == nil)
+		(w == nil || w.Phase != proto.WorkBlocked && w.InteractionID == "" && w.WakeAt.IsZero())
 }
 
 func stalledSignalKey(session string, moved time.Time) string {
@@ -1568,9 +1568,10 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 	if err := s.replayTodoOutbox(ctx); err != nil {
 		s.logf("to-do Outbox: replay: %v", err)
 	}
-	lists := machineSessions{}     // each machine listed once for all the supervised tasks (#3029)
-	history := s.planHistoryOnce() // and the plans read once, when a task's start needs them (start_remedy.go)
-	s.backfillBriefs(ctx, tasks)   // tasks from before briefs get one from what they still have (task_brief.go)
+	lists := machineSessions{} // each machine listed once for all the supervised tasks (#3029)
+	history := s.planHistoryOnce()
+	var remediedPlans []string
+	s.backfillBriefs(ctx, tasks) // tasks from before briefs get one from what they still have (task_brief.go)
 	groups := allStoppedTaskGroups(tasks)
 	cfg := s.settings(ctx)
 	todosV2 := cfg.todosV2On()
@@ -1612,7 +1613,9 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 			continue
 		}
 		s.watchMissingDeliveryPR(ctx, t, now)
-		s.remedyWatch(ctx, t, now, history) // a failed start's kept tab expired (start_remedy.go)
+		if planID := s.remedyWatch(ctx, t, now, history); planID != "" && !slices.Contains(remediedPlans, planID) {
+			remediedPlans = append(remediedPlans, planID)
+		}
 		t = s.checkTaskHandoff(ctx, t, now)
 		agents := s.taskAgentsIn(ctx, t, lists)
 		for _, c := range agents {
@@ -1700,7 +1703,7 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 		s.signalNativeLoopNoop(ctx, t)
 		s.watchTurn(ctx, t, agents) // a turn that ended with no working heard, or was left half handled (task_turns.go)
 	}
-	s.stuckWatch(ctx, now, lists) // failed, stopped or silent tasks wake their supervisor, then main (stuck_watch.go)
+	s.stuckWatch(ctx, now, &stuckWatchReads{lists: lists, history: s.planHistoryAfterRemedies(ctx, history, remediedPlans)})
 	if s.expireSupervisionHolds(ctx, now) {
 		s.publish(ctx)
 	}
@@ -1708,6 +1711,33 @@ func (s *Service) superviseWatch(ctx context.Context, now time.Time) {
 		s.pruneHandledStalls(ctx, openIDs)
 	}
 	s.queueTodoBlockerSweep(ctx, now)
+}
+
+// planHistoryAfterRemedies refreshes only the plans the tick edited. An edit moves the plan timestamp used by all
+// its tasks without their own dispatch receipt, not just the task whose remedy expired.
+func (s *Service) planHistoryAfterRemedies(ctx context.Context, history func(context.Context) ([]*TaskPlan, error), planIDs []string) func(context.Context) ([]*TaskPlan, error) {
+	if len(planIDs) == 0 {
+		return history
+	}
+	read := sync.OnceValues(func() ([]*TaskPlan, error) {
+		plans, err := history(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range planIDs {
+			fresh, err := s.loadPlan(ctx, id)
+			if err != nil {
+				return nil, err
+			}
+			if index := slices.IndexFunc(plans, func(plan *TaskPlan) bool { return plan.ID == id }); index >= 0 {
+				plans[index] = fresh
+			} else {
+				plans = append(plans, fresh)
+			}
+		}
+		return plans, nil
+	})
+	return func(context.Context) ([]*TaskPlan, error) { return read() }
 }
 
 // SetSuperviseTimings makes supervision messages gather for gather and come at most every every (urgent: urgent), and

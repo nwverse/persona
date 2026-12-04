@@ -17,6 +17,7 @@ import { href, navigate, onLinkClick } from "../../lib/router";
 import { openedInInbox, openedItemState } from "../../lib/inbox-nav";
 import { restoreListScroll, useInboxListScroll, useInboxView } from "../../lib/inbox-view-memory";
 import { useInboxSources } from "../../lib/inbox-sources";
+import { integrationHref } from "../../lib/settings-href";
 import { subscriptionsHref, useInboxSourcesShown, useSubscriptionsShown } from "../../lib/subscriptions";
 import { type Manager } from "../../lib/managers";
 import { scoped, useScope, useScoped } from "../../lib/current-assistant";
@@ -26,7 +27,9 @@ import { inboxSourceVisibility, visibleInboxKinds } from "../../lib/inbox-source
 import { directoryVisibleCards } from "../../lib/sessions";
 import type { Interaction } from "../../lib/types";
 import { t } from "../../i18n";
-import { requestRoute } from "../../lib/card-focus";
+import { cardState, requestRoute } from "../../lib/card-focus";
+import { useDirectionName } from "../../lib/direction-names";
+import { resolveInteractionFallbackTitle } from "../../lib/interaction-title";
 import { requestHome, requestHomeMachine } from "../../lib/child-sessions";
 import { Button, Collapse, cx, Dialog, IconButton, Loading, Menu, Spinner, toast, useMenu, type MenuItem } from "../../ui/atoms";
 import { errorText } from "../../lib/api";
@@ -401,6 +404,14 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
   }), [onPicked]);
   // Select all adds what is in sight to what is picked (a folded group picked whole stays picked); Deselect all clears all
   const pickAll = () => onPicked?.((p) => (allChosen ? new Set() : new Set([...(p ?? []), ...shownOpen.map(itemKey)])));
+  // A right click (the owner, 2026-12-03): "Select" in a row's menu starts selecting with that row picked; while selecting,
+  // a right click on a row picks it (if it was not) and opens what the bar does, for all that is picked
+  const startPick = useCallback((it: InboxItem) => onPicked?.(new Set([itemKey(it)])), [onPicked]);
+  const [pickMenu, setPickMenu] = useState<MenuAt | null>(null);
+  const openPickMenu = useCallback((it: InboxItem, at: MenuAt) => {
+    onPicked?.((p) => (p && !p.has(itemKey(it)) ? new Set([...p, itemKey(it)]) : p));
+    setPickMenu(at);
+  }, [onPicked]);
   // Mark as done: one bulk request per manager, then the toast with Undo (setAllDone); selecting ends.
   const markChosenDone = () => {
     void setAllDone(chosen, "done");
@@ -595,7 +606,7 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
               // source subscriptions (#2041): every subscription, with the Inbox's other settings
               // with inbox_sources (#5278): every source of the Inbox, Settings' Inbox Sources (one home for them)
               ...(subscriptionsShown ? [{ key: "subscriptions", label: sourcesShown ? t("inbox-inboxlist.sources") : t("inbox-inboxlist.subscriptions"), icon: "loop" as const,
-                onSelect: () => navigate(sourcesShown ? "/settings?tab=sources" : subscriptionsHref()) }] : []),
+                onSelect: () => navigate(sourcesShown ? integrationHref({ kind: "data-flow" }) : subscriptionsHref()) }] : []),
             ]} />
         )}
         {mutesOpen && <MutesDialog onClose={() => setMutesOpen(false)} />}
@@ -675,7 +686,8 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
           const moreError = historyError[group] ?? "";
           const isSelected = (it: InboxItem) => !!selected && sameItem(it, selected);
           const row = (it: InboxItem, off = false) => (
-            <ItemRow key={itemKey(it)} it={it} selected={isSelected(it)} showAccount={chips.length > 1} folder={foldersShown ? folder : undefined} onEdit={setEditing} pick={picking && !off ? pick : undefined} picked={picked?.has(itemKey(it)) ?? false} off={off && picking} />
+            <ItemRow key={itemKey(it)} it={it} selected={isSelected(it)} showAccount={chips.length > 1} folder={foldersShown ? folder : undefined} onEdit={setEditing} pick={picking && !off ? pick : undefined} picked={picked?.has(itemKey(it)) ?? false} off={off && picking}
+              startPick={!picking && onPicked && !off ? startPick : undefined} pickMenu={picking && !off ? openPickMenu : undefined} />
           );
           const openRow = (it: InboxItem) => row(it);
           const doneRow = (it: InboxItem) => row(it, true);
@@ -742,6 +754,14 @@ export function InboxList({ selected, routed, picked = null, onPicked, listBesid
       </div>
       {editing && <DraftDialog item={editing} onClose={() => setEditing(null)} />}
     </div>
+    {picking && pickMenu && (
+      <Menu anchor={pickMenu.anchor ?? null} point={pickMenu.point} onClose={() => setPickMenu(null)} width={224} items={[
+        { key: "done", label: t("inbox-inboxlist.mark_done_title"), icon: "check", onSelect: markChosenDone },
+        ...(mergeable ? [{ key: "merge", label: t("inbox-inboxlist.merge"), icon: "merge" as const, onSelect: mergeChosen }] : []),
+        { key: "todo", label: t("inbox-inboxlist.todo_add_short"), icon: "todo", onSelect: todoChosen },
+        { key: "stop", label: t("inbox-inboxlist.stop_selecting"), divider: true, onSelect: () => onPicked?.(null) },
+      ]} />
+    )}
     {picking && (
       <div role="toolbar" aria-label={t("inbox-inboxlist.selection")} data-pick-bar className="shrink-0 border-t border-line bg-inset px-3 py-2.5 sm:px-4 max-sm:pb-[calc(10px+env(safe-area-inset-bottom))]">
         <div className="mx-auto flex max-w-[760px] items-center gap-2">
@@ -972,7 +992,7 @@ const ROW = "relative rounded-[8px] after:pointer-events-none after:absolute aft
  * with the count of new messages; the kind's mark, then where, who and what was said last. Without a summary that last
  * line is the second and there is no third.
  */
-const ItemRow = memo(function ItemRow({ it, selected, showAccount, folder, onEdit, pick, picked = false, off = false }: { it: InboxItem; selected: boolean; showAccount: boolean; /** the folder picked; undefined: folders are not shown */ folder?: string; onEdit: (it: InboxItem) => void; pick?: (it: InboxItem) => void; picked?: boolean; off?: boolean }) {
+const ItemRow = memo(function ItemRow({ it, selected, showAccount, folder, onEdit, pick, picked = false, off = false, startPick, pickMenu }: { it: InboxItem; selected: boolean; showAccount: boolean; /** the folder picked; undefined: folders are not shown */ folder?: string; onEdit: (it: InboxItem) => void; pick?: (it: InboxItem) => void; picked?: boolean; off?: boolean; /** "Select" in its menu: selecting starts with it picked */ startPick?: (it: InboxItem) => void; /** selecting: a right click picks it and opens what the bar does */ pickMenu?: (it: InboxItem, at: MenuAt) => void }) {
   const readOnly = useItemReadOnly(it);
   const to = itemRoute(it);
   const done = isDone(it);
@@ -1052,7 +1072,7 @@ const ItemRow = memo(function ItemRow({ it, selected, showAccount, folder, onEdi
   const lines = "flex gap-2.5 rounded-[8px] px-2.5 pt-1.5 pb-2";
   return (
     // selecting: a click anywhere on the row picks it (its draft and the rest under it are inert, so clicks there land here)
-    <div data-item={it.id} data-manager={it.manager} data-picked={picked || undefined} data-filled={filled || undefined} onClick={pick ? () => pick(it) : undefined} {...(picking ? {} : contextMenuProps((at) => setMenu(at)))}
+    <div data-item={it.id} data-manager={it.manager} data-picked={picked || undefined} data-filled={filled || undefined} onClick={pick ? () => pick(it) : undefined} {...(picking ? (pickMenu ? contextMenuProps((at) => pickMenu(it, at)) : {}) : contextMenuProps((at) => setMenu(at)))}
       className={cx(ROW, "group scroll-my-3 transition-[background-color,box-shadow,opacity] duration-150 has-[a:focus-visible]:shadow-[0_0_0_1.5px_var(--accent)]", pick && "after:left-[74px]", off && "opacity-45",
         filled ? "bg-accent/10 after:hidden" : !off && "hover:bg-hover")}>
       {pick ? (
@@ -1094,7 +1114,7 @@ const ItemRow = memo(function ItemRow({ it, selected, showAccount, folder, onEdi
           time, so an item is looked into, made a to-do or marked without opening it, with "Undo" in the toast in case the
           tap was a slip. */}
       {!picking && <RowActions it={it} done={done} />}
-      {menu && <Menu anchor={menu.anchor ?? null} point={menu.point} onClose={() => setMenu(null)} width={224} items={rowMenu(it, done, folder !== undefined)} />}
+      {menu && <Menu anchor={menu.anchor ?? null} point={menu.point} onClose={() => setMenu(null)} width={224} items={rowMenu(it, done, folder !== undefined, startPick && !done ? () => startPick(it) : undefined)} />}
     </div>
   );
 });
@@ -1134,7 +1154,7 @@ function RowActions({ it, done }: { it: InboxItem; done: boolean }) {
 
 /** A row's menu: "Done" (or "Move back"), then "Mute this repository / chat / sender" with the name under it (iOS InboxView.rowMenu),
  *  and "Move to folder…" when the list shows folders. */
-export function rowMenu(it: InboxItem, done: boolean, folders = false): MenuItem[] {
+export function rowMenu(it: InboxItem, done: boolean, folders = false, select?: () => void): MenuItem[] {
   const items: MenuItem[] = [
     done
       ? { key: "undone", label: t("inbox-inboxlist.move_back"), icon: "inbox", onSelect: () => void setDone(it, false) }
@@ -1145,6 +1165,8 @@ export function rowMenu(it: InboxItem, done: boolean, folders = false): MenuItem
   // then a rule for each (docs/assistant/inbox.md "Policies"): the tier its items get, what the AI twin does with them
   (it.mutes ?? []).forEach((m, i) => items.push({ key: `policy:${m.tag}:${m.value}`, label: policyMenuTitle(m), detail: muteShortName(m), icon: "target", divider: i === 0, onSelect: () => openPolicyDialog({ item: it, option: m, source: it.source }) }));
   if (folders) items.push({ key: "folder", label: t("inbox-folders.move_menu"), hint: it.folder, icon: "folder", divider: true, onSelect: () => openFolderDialog(it) });
+  // "Select": several rows at once, starting with this one (the list's own menu only)
+  if (select) items.push({ key: "select", label: t("inbox-inbox.select"), icon: "square", divider: true, onSelect: select });
   return items;
 }
 
@@ -1261,17 +1283,21 @@ const AgentRow = memo(function AgentRow({ ix, off = false }: { ix: Interaction; 
   const to = useStore((s) => ix.session_id === "" || ix.folded_as === "side" || ix.folded_side ? requestRoute(ix) : conversationRoute(requestHomeMachine(ix), requestHome(ix), s.sessions, s.assistant));
   const persona = to.name === "persona";
   const where = useStore((s) => (persona ? "Persona" : machineWithHub(ix.machine_id, s.machines)));
+  const directionName = useDirectionName(ix.session_id);
+  const fallbackTitle = useStore((s) => resolveInteractionFallbackTitle(ix, {
+    sessions: s.sessions, sessionSummaries: s.sessionSummaries, assistant: s.assistant, todos: s.todos, directionName,
+  }));
   const ask = interactionAsk(ix);
   const glyph = IX_GLYPH[ix.kind];
   return (
     // an item row's treatment (R1, 2026-12): on the list, the hairline under it, its mark as small as an avatar there
-    <a href={href(to)} onClick={(e) => onLinkClick(e, to)} inert={off} className={cx(ROW, "flex gap-2.5 px-2.5 pt-1.5 pb-2 transition-[background-color,opacity] duration-150", off ? "opacity-45" : "hover:bg-hover")}>
+    <a href={href(to)} onClick={(e) => onLinkClick(e, to, to.name === "request" ? null : cardState(ix.id))} inert={off} className={cx(ROW, "flex gap-2.5 px-2.5 pt-1.5 pb-2 transition-[background-color,opacity] duration-150", off ? "opacity-45" : "hover:bg-hover")}>
       <span className="mt-px flex size-7 shrink-0 items-center justify-center rounded-[7px] bg-field text-status-needs-ink">
         {glyph === "list" || glyph === "terminal" ? <Icon name={glyph} size={14} stroke={2} /> : <Glyph name={glyph} size={14} stroke={2} />}
       </span>
       <span className="min-w-0 flex-1">
         <span className="flex min-w-0 items-center gap-1.5">
-          <span className="truncate text-meta font-semibold text-ink">{interactionAgentTitle(ix)}</span>
+          <span className="truncate text-meta font-semibold text-ink">{interactionAgentTitle(ix, fallbackTitle)}</span>
           <span className="flex-1" />
           <span className="shrink-0 text-submeta text-ink-3 tabular-nums">{shortTime(ix.created_at)}</span>
         </span>

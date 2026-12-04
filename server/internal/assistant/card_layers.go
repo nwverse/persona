@@ -90,6 +90,7 @@ const (
 	cardSubscriptionSave   = "subscription_save"    // extmgr subscription_tools.go
 	cardDeviceControl      = "device_control"       // extmgr: iPhone, computer or browser control asked on the phone
 	cardExtensionApproval  = "extension_approval"   // extmgr: any other approval of an extension in this process
+	cardParkWatchApproval  = "park_watch_approval"  // park_watch_route.go: a watch command a task's internal reviewer checks first
 	cardNotifyUser         = "notify_user"          // tools.go: notify_user
 	cardNotifyScheduled    = "notify_scheduled"     // tools.go: notify_user from an owner-subscribed scheduled or watch task
 	cardNotifyOwnerAsked   = "notify_owner_asked"   // tools.go: notify_user verified by a one-time owner_quote in the conversation
@@ -207,6 +208,7 @@ var cardCategories = map[string]int{
 	cardSubscriptionSave:   cardCatNone, // saving a subscription the owner asked for: asking again is not theirs
 	cardDeviceControl:      cardCatNone, // the agent drives the owner's device: execution, not one of the six
 	cardExtensionApproval:  cardCatNone, // another extension approval: not by kind
+	cardParkWatchApproval:  cardCatNone, // a watch command: its internal reviewer's, the owner's only when escalated
 	cardNotifyUser:         cardCatNone, // the conversation chose to push: results go in the briefing
 	cardUrgentCall:         cardCatNone, // an urgent call: the conversation's call, not by kind
 	cardDecisionDeadline:   cardCatNone, // an ask_user decision past its deadline: as ask_user
@@ -417,6 +419,8 @@ func hubCardSource(ix proto.Interaction) string {
 		}
 	}
 	switch ix.ToolName {
+	case "park_watch":
+		return cardParkWatchApproval
 	case "repository_add":
 		return cardRepositoryAdd
 	case "subscription_save":

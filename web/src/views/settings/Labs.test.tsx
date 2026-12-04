@@ -120,6 +120,23 @@ describe("Settings › Labs", () => {
     expect(chosen()).toBe(t("settings-labs.terminal_renderer_standard"));
   });
 
+  it("offers the main chat's task disclosure as an opt-in browser setting", async () => {
+    await render();
+    const row = host.querySelector('[data-configuration="sidebar-main-tasks"] [data-configuration-field="main_tasks"]');
+    const toggle = row?.querySelector<HTMLButtonElement>('[role="switch"]');
+    expect(row).not.toBeNull();
+    expect(row!.textContent).toContain(t("settings-labs.sidebar_main_tasks_title"));
+    expect([...row!.querySelectorAll("dd")].map((d) => d.textContent)).toEqual([
+      t("settings-labs.scope_browser"),
+      t("settings-labs.sidebar_main_tasks_activation"),
+      t("settings-labs.sidebar_main_tasks_rollback"),
+    ]);
+    expect(toggle?.getAttribute("aria-checked")).toBe("false");
+    await click(toggle!);
+    expect(toggle?.getAttribute("aria-checked")).toBe("true");
+    expect(localStorage.getItem("persona.labs.sidebar_main_tasks")).toBe("1");
+  });
+
   it("shows WebGL for the WebGL switch saved before Labs", async () => {
     localStorage.setItem(KEY, "1");
     await render();

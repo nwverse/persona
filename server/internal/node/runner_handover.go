@@ -632,7 +632,9 @@ func (n *Node) adoptRunner(ctx context.Context, a runnerAdoption) (*assistantPro
 	}
 	runner.attach(client, meta, rec.LastSeq)
 	cmd := &exec.Cmd{Dir: rec.Cwd}
-	cmd.Process, _ = os.FindProcess(meta.ChildPID)
+	if meta.ChildPID > 1 && (meta.ChildStartTime != "" || procStartMark(os.Getpid()) == "") {
+		cmd.Process, _ = os.FindProcess(meta.ChildPID)
+	}
 	var cacheProxy assistantCacheProxy
 	if rec.CacheBase != "" {
 		cacheProxy = &runnerCache{process: runner, base: rec.CacheBase}

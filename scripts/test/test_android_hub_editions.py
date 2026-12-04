@@ -55,7 +55,7 @@ class AndroidHubEditionOracleTests(unittest.TestCase):
         self.assertNotIn("execution-pools", expected)
         # The modules the r6-r8 cloud runs observed loaded on a fresh full hub.
         observed = {
-            "briefing", "engines-extra", "github", "health", "imessage", "knowledge-ui",
+            "briefing", "engines-extra", "github", "health", "imessage", "knowledge-history",
             "lark", "mail", "office", "phone-extra", "recording", "screen-share",
             "voice", "volc", "weekly-review",
         }

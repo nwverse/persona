@@ -198,6 +198,8 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 		}
 	case nodeclient.AgyHookKind: // an Antigravity CLI hook's report of the pane's conversation (agyhooks.go)
 		resp = n.agyHookKind(req)
+	case nodeclient.CodexHookKind:
+		resp = map[string]any{"ok": n.handleCodexHook(req)}
 	case "hook.decided": // another PermissionRequest hook answered a call (hookdecided.go)
 		var in hookInput
 		if json.Unmarshal(req.Input, &in) == nil && in.HookEventName == "PermissionRequest" && validID(in.SessionID) {
@@ -211,6 +213,9 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 		machine := n.machineID
 		n.mu.Unlock()
 		pong := map[string]any{"ok": true, "program": n.Program, "version": n.Version, "pid": pidPayload()}
+		if n.bin != "" {
+			pong["bin"] = n.bin
+		}
 		if machine != "" {
 			pong["machine_id"] = machine
 		}
@@ -228,6 +233,12 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 		resp = n.preflightIn(ctx, i18n.Resolve(req.Locale).Or(i18n.Default))
 	case "session_routes": // personad node doctor's multi-route session check (session_routes.go, #12604)
 		resp = map[string]any{"sessions": n.doctorSessionRoutesList()}
+	case "codex_hooks": // Read-only Codex observation hook health for the command-line doctor.
+		if check, ok := n.codexHooksCheckIn(ctx, i18n.Resolve(req.Locale).Or(i18n.Default)); ok {
+			resp = check
+		} else {
+			resp = map[string]any{}
+		}
 	case "ask": // personad ask (scriptcli.go)
 		if n.asideCaller(c) { // a side chat asks nobody (assistant_aside.go)
 			resp = nodeclient.AskReply{Status: nodeclient.AskUnavailable, Error: asideScriptRefusal}
@@ -240,7 +251,7 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 			break
 		}
 		resp = n.handleNotify(ctx, req)
-	case "direction.create", "direction.progress": // personad create-direction / write-progress
+	case "direction.create", "direction.progress", "conversation.quiet_send": // personad create-direction / write-progress / quiet-send
 		if n.asideCaller(c) {
 			resp = map[string]any{"status": "unavailable", "error": asideScriptRefusal}
 			break
@@ -253,6 +264,12 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 		} else {
 			resp = out
 		}
+	case nodeclient.DirectionFileKind: // personad file-session
+		if n.asideCaller(c) {
+			resp = map[string]any{"status": "unavailable", "error": asideScriptRefusal}
+			break
+		}
+		resp = n.handleDirectionFile(ctx, req)
 	case assistantwire.MethodDecisionRaise, assistantwire.MethodDecisionGet, assistantwire.MethodDecisionWithdraw:
 		if req.Kind != assistantwire.MethodDecisionGet && n.asideCaller(c) {
 			resp = assistantwire.OutsideDecisionReply{Code: "unavailable", Error: asideScriptRefusal}
@@ -341,11 +358,11 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 		if session == "" && !assistant && req.CodexThreadID != "" && slices.Contains(callerTools, req.Name) {
 			sid = n.taskCodexCaller(req.CodexThreadID)
 		}
-		a2aScoped := assistantwire.IsA2ATool(req.Name) || req.Name == "secret_store" || isOnePasswordReadTool(req.Name)
+		verifiedScope := assistantwire.IsA2ATool(req.Name) || req.Name == assistantwire.ExpandEventTool || req.Name == "secret_store" || isOnePasswordReadTool(req.Name)
 		// A runtime's assistant conversation names its own session: a process of another conversation's worker does
 		// not get to act as this one (todo_create filed under the wrong chat). Check req.SessionID as well because
 		// mcpAssistantOf locks known runtime workers to their own attested session_id.
-		if rt != nil && assistant && !a2aScoped && (n.runtimeCallerImpersonates(c, rt, sid) || (req.SessionID != "" && n.runtimeCallerImpersonates(c, rt, req.SessionID))) {
+		if rt != nil && assistant && !verifiedScope && (n.runtimeCallerImpersonates(c, rt, sid) || (req.SessionID != "" && n.runtimeCallerImpersonates(c, rt, req.SessionID))) {
 			impersonated := sid
 			if req.SessionID != "" && n.runtimeCallerImpersonates(c, rt, req.SessionID) {
 				impersonated = req.SessionID
@@ -354,7 +371,7 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 			resp = proto.TextResult("this process belongs to another assistant conversation", true)
 			break
 		}
-		if a2aScoped {
+		if verifiedScope {
 			// Pass the caller's explicit session claim (not the pane guess from mcpCaller)
 			// so a live Claude process's sessions/<pid>.json wins over a stale pane binding.
 			claimed := session
@@ -399,6 +416,9 @@ func (n *Node) serveSock(ctx context.Context, c net.Conn) {
 		}
 		params := map[string]any{"name": req.Name, "args": req.Args, "session_id": mcpSID,
 			"assistant": assistant, "guest": guest}
+		if req.Name == assistantwire.ExpandEventTool {
+			params["verified_event_caller"] = true
+		}
 		if sid == "" && viewSession != "" {
 			params["visibility_session_id"] = viewSession
 		}
@@ -1302,7 +1322,7 @@ func isOnePasswordReadTool(name string) bool {
 var callerTools = slices.Concat(assistantwire.AgentToolNames, assistantwire.A2AToolNames, onePasswordReadTools, []string{
 	"resource_status", "resource_acquire", "resource_get", "resource_renew", "resource_release", "resource_cancel",
 	"dispatch_start", "dispatch_read", "task_plan", "task_review", "task_spawn", "secret_store", "file_transfer",
-	assistantwire.KBAgentSearch, assistantwire.KBAgentRead,
+	assistantwire.KBAgentSearch, assistantwire.KBAgentRead, assistantwire.ExpandEventTool,
 })
 
 // mcpCaller is the session an MCP call of tool name goes to the hub with: the one it names, else, for an agent's

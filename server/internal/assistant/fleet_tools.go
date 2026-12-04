@@ -181,6 +181,9 @@ func (s *Service) sessionMCPToolsVisible(ctx context.Context, machine, session s
 			}
 		}
 		tools := s.mcpTools(ctx, assistant)
+		if _, ok := s.store().(systemEventStore); ok && machine != "" && session != "" {
+			tools = append(tools, toolsNamed([]string{expandEventTool})...)
+		}
 		if assistant {
 			tools = append(tools, s.healthTools(ctx, machine, session)...)
 			tools = append(tools, s.externalSourceTools(ctx, machine, session)...)
@@ -279,6 +282,9 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 	if name == fileTransferTool { // Agents' and assistant conversations' alike (file_transfer.go)
 		return s.fileTransferToolCall(ctx, machine, session, args, assistant)
 	}
+	if name == expandEventTool {
+		return s.Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
+	}
 	if isKnowledgeFolderTool(name) && !assistant {
 		return s.Tool(ctx, ToolCall{Name: name, Arguments: args, MachineID: machine, SessionID: session})
 	}
@@ -316,7 +322,7 @@ func (s *Service) mcpCallWithOrigin(ctx context.Context, machine, session, name 
 			}
 		}
 		if res, ok := s.ext.CallTool(ctx, callerMachine, session, name, args, assistant); ok {
-			return res
+			return s.inboxVisibilityToolResult(ctx, machine, session, origin, name, args, res)
 		}
 	}
 	if !assistant && isAgentTool(name) {
@@ -529,12 +535,17 @@ func (s *Service) isOwnTool(ctx context.Context, name string) bool {
 // full configuration; another machine gets otherMachineLark, which withholds credential-bearing configuration and
 // keeps only credential-free relay metadata.
 func (s *Service) assistantLark(ctx context.Context, machine string) (proto.AssistantLark, error) {
+	policy := s.commandGate.Policy()
 	if s.ext == nil {
-		return proto.AssistantLark{}, nil
+		return proto.AssistantLark{Policy: policy}, nil
 	}
 	cfg, err := s.ext.AssistantLark(ctx)
-	if err != nil || s.sameMachine(machine, s.settings(ctx).MachineID) {
+	if err != nil {
 		return cfg, err
+	}
+	cfg.Policy = policy
+	if s.sameMachine(machine, s.settings(ctx).MachineID) {
+		return cfg, nil
 	}
 	return otherMachineLark(cfg), nil
 }
@@ -546,7 +557,7 @@ func (s *Service) assistantLark(ctx context.Context, machine string) (proto.Assi
 // command gates, the extensions' MCP servers and the manager computer's profile stay here; that machine uses its
 // lark-cli's default profile, and an absolute bin is looked up there by its base name.
 func otherMachineLark(cfg proto.AssistantLark) proto.AssistantLark {
-	out := proto.AssistantLark{Rules: cfg.Rules}
+	out := proto.AssistantLark{Rules: cfg.Rules, Policy: cfg.Policy}
 	for _, g := range cfg.Gates {
 		if !g.Relay || g.BaseEnv == "" || g.SocketEnv == "" {
 			continue

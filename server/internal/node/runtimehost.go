@@ -517,7 +517,7 @@ func (rh *RuntimeHost) serveConn(ctx context.Context, c io.ReadWriteCloser, daem
 	defer c.Close()
 	peer := rpc.New("r", c)
 	peer.TrackReplies = true
-	peer.Cancels = map[string]bool{"session.start": true}
+	peer.Cancels = map[string]bool{"session.start": true, "session.items": true, "session.item": true, "session.image": true}
 	pid := 0
 	var procID osproc.ProcIdentity
 	if nc, ok := c.(net.Conn); ok {
@@ -925,7 +925,9 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 			})
 		}
 		if h.isDaemon() {
-			res.Tools = slices.DeleteFunc(res.Tools, func(tool proto.Tool) bool { return !assistantwire.IsA2ATool(tool.Name) })
+			res.Tools = slices.DeleteFunc(res.Tools, func(tool proto.Tool) bool {
+				return !assistantwire.IsA2ATool(tool.Name) && tool.Name != assistantwire.ExpandEventTool
+			})
 		}
 		if res.Tools == nil {
 			res.Tools = []proto.Tool{}
@@ -948,11 +950,14 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 			return nil, fmt.Errorf("bad mcp.call: %w", err)
 		}
 		p.Name = compat.MCPToolIdentity(p.Name)
-		if h.isDaemon() && !assistantwire.IsA2ATool(p.Name) {
+		if h.isDaemon() && !assistantwire.IsA2ATool(p.Name) && p.Name != assistantwire.ExpandEventTool {
 			return nil, errUnsupportedForDaemons("non-A2A tools")
 		}
 		// As the assistant only for one of the assistant's conversations that this runtime runs.
 		owned := rh.reg.owns(h, p.SessionID)
+		if p.Name == assistantwire.ExpandEventTool && (!owned || p.SessionID == "") {
+			return proto.TextResult(verifiedSessionRequiredMsg(p.Name), true), nil
+		}
 		assistant := p.Assistant && h.assistant() && owned && n.isAssistantSession(p.SessionID)
 		guestTools := n.guestOf(p.SessionID)
 		isGuest := p.SessionID != "" && guestTools != nil
@@ -993,6 +998,9 @@ func (rh *RuntimeHost) request(ctx context.Context, h *runtimeConn, method strin
 			mcpSID = n.guestMCPSessionID(p.SessionID)
 		}
 		params := map[string]any{"name": p.Name, "args": p.Args, "session_id": mcpSID, "assistant": assistant, "guest": isGuest}
+		if p.Name == assistantwire.ExpandEventTool {
+			params["verified_event_caller"] = true
+		}
 		if p.SessionID != "" && !owned {
 			params["visibility_unattributed"] = true
 		}

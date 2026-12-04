@@ -376,7 +376,7 @@ func (s *Service) admissionLineClear(ctx context.Context, pt PlanTask, q *TaskQu
 		// A start-defaults rule with presets chooses a tier dynamically at dispatch time, so a task with no stored
 		// launcher, tier, model or pool cannot be matched to one launcher group here without rolling a preset.
 		if pt.Launcher == "" && pt.Tier == "" && pt.Model == "" && pt.Pool == "" {
-			if defaults, ok := s.taskStartDefaults(ctx, &pt); ok && len(defaults.Presets) > 0 {
+			if defaults, _, ok := s.taskStartDefaults(ctx, &pt); ok && len(defaults.Presets) > 0 {
 				return false
 			}
 		}

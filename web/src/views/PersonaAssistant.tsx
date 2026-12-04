@@ -5,7 +5,7 @@ import { api, errorText } from "../lib/api";
 // message on `/` starts it.
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { MentionSource } from "./chat/ComposerPanel";
-import { startConversation } from "../lib/assistant-start";
+import { startConversation, type StartRetry } from "../lib/assistant-start";
 import { feedCacheScope, mainConversationMachine, readFeedCache } from "../lib/feed-cache";
 import { startOfDay } from "../lib/feed";
 import { uuid } from "../lib/format";
@@ -18,7 +18,7 @@ import { effectiveLauncher, NEW_CONVERSATION, pickedExecutionRoute, pickedEffort
 import { ASSISTANT_START_SERVICE_TIER_FEATURE } from "../lib/assistant-models";
 import { adoptedConversation, noteSent, outboxMessage } from "../lib/outbox";
 import { CLEAR_MAIN_FEATURE, isClearCommand, mainCommands, useMainCleared } from "../lib/main-clear";
-import { Button, cx, EASE, IconButton, Loading } from "../ui/atoms";
+import { cx, EASE, IconButton, Loading } from "../ui/atoms";
 import { Icon } from "../ui/icons";
 import { ChatView, Header } from "./chat/ChatView";
 import { MainRotationNotice } from "./assistant/MainRotationNotice";
@@ -39,6 +39,7 @@ import type { AssistantInfo, Session } from "../lib/types";
 
 /** Every computer's tokens a day under the things to ask (#9506): a lazy chunk, not on the first screen. */
 const TokenCalendar = lazy(() => import("./assistant/TokenCalendar"));
+const LoadFailed = lazy(() => import("./assistant/AssistantLoadFailed"));
 
 /** The example questions of a hub without readiness (its `suggestions` replace them, docs/assistant/onboarding.md 4.7). */
 const SUGGESTIONS = [t("personaassistant.suggestion_meetings"), t("personaassistant.suggestion_agents"), t("personaassistant.suggestion_lark"), t("personaassistant.suggestion_projects")];
@@ -221,31 +222,8 @@ export function PersonaAssistant({ sid, fresh, routed, at, onToggleSidebar }: { 
   return <Starter main cleared={cleared} onToggleSidebar={onToggleSidebar} />;
 }
 
-function AssistantLoadFailed({ error, onToggleSidebar }: { error: string; onToggleSidebar: () => void }) {
-  const [retrying, setRetrying] = useState(false);
-  const retry = async () => {
-    setRetrying(true);
-    try {
-      await refreshAssistant();
-    } catch {
-      // Keep the failure displayed with the latest error
-    } finally {
-      setRetrying(false);
-    }
-  };
-  return (
-    <div className="flex h-full flex-col">
-      <header className="flex h-14 shrink-0 items-center gap-2 px-3 sm:px-4">
-        <ShellHeaderSlots page="assistant" onToggleSidebar={onToggleSidebar} end={<IconButton icon="info" label={t("personaassistant.profile")} onClick={() => navigate({ name: "profile" })} />} />
-      </header>
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-5 text-center">
-        <p className="text-[13px] text-ink-2">{t("personaassistant.load_failed", { error })}</p>
-        <Button onClick={retry} busy={retrying} icon="retry">
-          {t("personaassistant.retry")}
-        </Button>
-      </div>
-    </div>
-  );
+function AssistantLoadFailed(props: { error: string; onToggleSidebar: () => void }) {
+  return <Suspense fallback={<Centered><Loading /></Centered>}><LoadFailed {...props} /></Suspense>;
 }
 
 function Centered({ children }: { children: React.ReactNode }) {
@@ -274,6 +252,7 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
   const mainTitle = useAssistantTitle();
   // the first message while its start is on its way (#1697): the page is the conversation's already, the message at its
   // top and "Preparing" under it, the box at the bottom, so nothing moves when the conversation itself takes over
+  const startRetry = useRef<StartRetry["current"]>(null);
   const [sending, setSending] = useState<{ out: Outgoing; launcher: string; at: number } | null>(null);
   const slow = useSlowStart(Boolean(sending));
   // the conversation's layout (its header, the box docked at the bottom): while the first message's start is on its
@@ -338,7 +317,7 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
     const opId = uuid();
     for (let attempt = 0; ; attempt++) {
       try {
-        const r = await startConversation(body, headers, opId);
+        const r = await startConversation(body, headers, opId, startRetry);
         // its own requests (feed, stop…) go to the manager it started with, whatever the page shows later
         noteConversation(r.session.session_id, chosen);
         starting.add(r.session.session_id);

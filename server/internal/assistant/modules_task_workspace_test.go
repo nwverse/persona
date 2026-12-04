@@ -227,6 +227,136 @@ func TestTaskWorkspaceBoardPostgres(t *testing.T) {
 	}
 }
 
+func TestTaskWorkspaceBoardRepositoryUnionPostgres(t *testing.T) {
+	if !taskWorkspaceCompiled() {
+		t.Skip("Task Workspace is not compiled into this build")
+	}
+	ctx := t.Context()
+	st := repositorystore.New(todoTestDB(t))
+	enableTaskWorkspaceConfig(t, st)
+
+	const webRepo, apiRepo, outsideRepo = "repo_web", "repo_api", "repo_outside"
+	catalog := repository.Catalog{Revision: 1}
+	for _, id := range []string{webRepo, apiRepo, outsideRepo} {
+		identity, err := repository.Parse("https://github.com/example/"+id, "")
+		mustDo(t, err)
+		catalog.Repositories = append(catalog.Repositories, repository.CatalogEntry{ID: id, Identity: identity})
+	}
+	mustDo(t, st.PutSetting(ctx, repository.CatalogKey, catalog))
+
+	const api, outside, recent, shared, unbound, web = "todo_api", "todo_outside", "todo_recent", "todo_shared", "todo_unbound", "todo_web"
+	const release, docs = "dir_release", "dir_docs"
+	now := time.Now().UTC().Truncate(time.Second)
+	old, fresh := now.Add(-96*time.Hour), now.Add(-time.Hour)
+	asks := make(map[string]acceptAsk)
+	for _, seed := range []struct {
+		id, direction string
+		createdAt     time.Time
+		repos         []repository.TaskInput
+		needsDecision bool
+	}{
+		{api, release, old, []repository.TaskInput{{RepoID: apiRepo}}, true},
+		{outside, release, old, []repository.TaskInput{{RepoID: outsideRepo}}, true},
+		{recent, release, fresh, []repository.TaskInput{{RepoID: apiRepo}}, false},
+		{shared, docs, old, []repository.TaskInput{{RepoID: apiRepo}, {RepoID: webRepo}}, false},
+		{unbound, release, old, nil, false},
+		{web, release, old, []repository.TaskInput{{RepoID: webRepo}}, true},
+	} {
+		row := db.TodoRow{ID: seed.id, Title: seed.id, DirectionID: seed.direction, ItemType: db.ItemTypeTask,
+			CreatedAt: seed.createdAt, UpdatedAt: now}
+		if len(seed.repos) == 0 {
+			mustDo(t, st.CreateTodo(ctx, row))
+		} else {
+			mustDo(t, st.CreateTodoWithRepositories(ctx, row, repository.CreateBindings{
+				CatalogRevision: &catalog.Revision, Repositories: seed.repos,
+			}))
+		}
+		if seed.needsDecision {
+			asks[seed.id] = acceptAsk{AskedAt: now, Conclusion: true, Outcome: outcomeDecide,
+				Reason: "When should we ship?", Options: []DecisionOption{{Label: "Friday"}, {Label: "Monday"}}}
+			mustDo(t, st.PutTodoSupervision(ctx, db.TodoSupervisionRow{
+				TodoID: seed.id, State: reviewNeedsUser, UpdatedAt: now,
+			}))
+			storeTodoViewState(t, st.DB, seed.id, db.TodoStateRecord{
+				Lifecycle: "open", ExecutionState: "waiting_owner", AskID: projection.DecisionAskID(now), CanWait: new(bool),
+			})
+		}
+	}
+	mustDo(t, st.PutSetting(ctx, acceptanceKey, asks))
+	e := taskWorkspaceEnv(t, st)
+	e.s.tview.now = func() time.Time { return now }
+
+	for _, tc := range []struct {
+		name, params string
+		query        *modapi.WorkspaceBoardQuery
+		ids, pending []wireids.TodoID
+	}{
+		{name: "unfiltered", ids: []wireids.TodoID{api, outside, recent, shared, unbound, web},
+			pending: []wireids.TodoID{api, outside, web}},
+		{name: "single repository", params: "?repository=repo_web", ids: []wireids.TodoID{shared, web},
+			pending: []wireids.TodoID{web}},
+		{name: "union", params: "?repository=repo_web&repository=repo_api", ids: []wireids.TodoID{api, recent, shared, web},
+			pending: []wireids.TodoID{api, web}},
+		{name: "no matches", params: "?repository=repo_missing&repository=repo_unknown"},
+		{name: "direction and stale", params: "?direction=dir_release&stale=true&repository=repo_web,repo_api",
+			ids: []wireids.TodoID{api, web}, pending: []wireids.TodoID{api, web}},
+		{name: "legacy Go field", query: &modapi.WorkspaceBoardQuery{Repository: webRepo},
+			ids: []wireids.TodoID{shared, web}, pending: []wireids.TodoID{web}},
+		{name: "both Go fields", query: &modapi.WorkspaceBoardQuery{
+			Repository: webRepo, Repositories: []modapi.WorkspaceRepositoryID{"", apiRepo, apiRepo},
+		}, ids: []wireids.TodoID{api, recent, shared, web}, pending: []wireids.TodoID{api, web}},
+		{name: "empty Go selections", query: &modapi.WorkspaceBoardQuery{Repositories: []modapi.WorkspaceRepositoryID{""}},
+			ids: []wireids.TodoID{api, outside, recent, shared, unbound, web}, pending: []wireids.TodoID{api, outside, web}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var board modapi.WorkspaceBoard
+			if tc.query != nil {
+				got, err := (briefTodoPort{s: e.s}).WorkspaceBoard(t.Context(), *tc.query)
+				mustDo(t, err)
+				board = *got
+			} else {
+				board = workspaceConfigJSON[modapi.WorkspaceBoard](t, e, http.MethodGet, taskWorkspacePrefix+"/board"+tc.params, "")
+			}
+			assertWorkspaceBoardBucketCounts(t, board)
+
+			var statusIDs, directionIDs, pendingIDs []wireids.TodoID
+			for _, group := range board.StatusGroups {
+				for _, entry := range group.Entries {
+					statusIDs = append(statusIDs, entry.TodoID)
+				}
+			}
+			for _, group := range board.DirectionGroups {
+				if group.Counts.Total != len(group.TodoIds) {
+					t.Errorf("direction %q total = %d, want %d", group.DirectionID, group.Counts.Total, len(group.TodoIds))
+				}
+				directionIDs = append(directionIDs, group.TodoIds...)
+			}
+			for _, decision := range board.PendingDecisions {
+				pendingIDs = append(pendingIDs, decision.TodoID)
+			}
+			for _, ids := range []struct {
+				projection string
+				got, want  []wireids.TodoID
+			}{
+				{"status_groups", statusIDs, tc.ids},
+				{"direction_groups", directionIDs, tc.ids},
+				{"pending_decisions", pendingIDs, tc.pending},
+			} {
+				slices.Sort(ids.got)
+				if !slices.Equal(ids.got, ids.want) {
+					t.Errorf("%s task IDs = %v, want %v", ids.projection, ids.got, ids.want)
+				}
+			}
+			wantCounts := assistantwire.TodoBoardCounts{
+				OpenTotal: len(tc.ids), NeedsYou: len(tc.pending), Todo: len(tc.ids) - len(tc.pending),
+			}
+			if board.Counts != wantCounts {
+				t.Errorf("counts = %+v, want %+v", board.Counts, wantCounts)
+			}
+		})
+	}
+}
+
 func assertWorkspaceBoardBucketCounts(t *testing.T, board assistantwire.TodoBoardProjection) {
 	t.Helper()
 	totals := map[assistantwire.TodoBoardSectionKey]int{}

@@ -344,6 +344,11 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 			s.AsksRead = true
 		}
 		if a.Agent == "codex" {
+			if o := n.codexHook(id); o.pane == a.PaneID && pane.Kind != host.Botmux {
+				if _, _, err := n.codexOwner(id); err == errCodexNoOwner {
+					o.apply(&s, rollout)
+				}
+			}
 			n.codexPaneControls(&s, rollout)
 		} else if a.Agent == "claude" {
 			n.claudeTerminalSpeedRow(&s, rollout)
@@ -502,6 +507,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 	// Runtimes (runtimes.go): listed as they say, appended straight into the list and dropped there when already seen.
 	from := len(out)
 	out = n.runtimes.appendSessions(out)
+	out = out[:from+len(n.boundQuietAgyAssistants(out[from:], now))] // filtered in place (agyassistants_bound.go)
 	if pass != nil {
 		pass.runtimes = n.runtimes.codexThreads() // conversations that are Codex threads here: listed once (runtimecodex.go)
 	}
@@ -983,6 +989,7 @@ func (n *Node) pollAgents(ctx context.Context) {
 		if revs := n.publishGen(list, gen); len(revs) > 0 {
 			n.kickPorts() // a tool call ran: it may have started (or stopped) a server (ports.go)
 		}
+		n.feedOwnerLines(list) // the lines the Agents' transcripts gained, for the manager alone (ownerlines.go)
 	}
 }
 
@@ -1003,6 +1010,7 @@ func (n *Node) publishGen(list []proto.Session, gen uint64) map[string]int64 {
 
 func (n *Node) publishChecked(list []proto.Session, checkGen bool, gen uint64) map[string]int64 {
 	if n.botmuxPending() || !n.canPublishSessionList() {
+		n.noteSessionGateDrop("publish")
 		return nil
 	}
 	if checkGen && n.outsideListGen.Load() != gen {
@@ -1044,13 +1052,73 @@ func (n *Node) rememberSessionProbeList(list []proto.Session) {
 	n.mu.Unlock()
 }
 
+var (
+	sessionGateLogEvery = 30 * time.Second
+	sessionGateWarnAt   = 30 * time.Second
+)
+
+func (n *Node) sessionGateReason() string {
+	switch {
+	case n.sessionListingPending.Load():
+		return "sessionListingPending"
+	case n.botmuxPending():
+		return "botmuxPending"
+	case n.personaStartedSessionsOnly.Load() && n.state.isLoading():
+		return "persona_state_loading"
+	default:
+		return "gate_closed"
+	}
+}
+
+func (n *Node) noteSessionGateDrop(source string) {
+	now := time.Now()
+	reason := n.sessionGateReason()
+	n.mu.Lock()
+	if n.gateClosedSince.IsZero() {
+		n.gateClosedSince = now
+	}
+	n.gateDropCount++
+	if !n.gateDropLogAt.IsZero() && now.Sub(n.gateDropLogAt) < sessionGateLogEvery {
+		n.mu.Unlock()
+		return
+	}
+	dropped := n.gateDropCount
+	closedFor := now.Sub(n.gateClosedSince)
+	n.gateDropCount = 0
+	n.gateDropLogAt = now
+	n.gateLoggedDrop = true
+	n.mu.Unlock()
+	if n.logger == nil {
+		return
+	}
+	if closedFor >= sessionGateWarnAt {
+		n.logger.Printf("WARNING: session list publish blocked for %s (%s; source=%s, dropped=%d): hub cache may lag until node.configure or sessions.list opens the gate",
+			closedFor.Round(time.Millisecond), reason, source, dropped)
+		return
+	}
+	n.logger.Printf("session list publish deferred while gate pending (%s; source=%s, dropped=%d, closed=%s)",
+		reason, source, dropped, closedFor.Round(time.Millisecond))
+}
+
 func (n *Node) canPublishSessionList() bool {
 	return !n.sessionListingPending.Load() && (!n.personaStartedSessionsOnly.Load() || !n.state.isLoading())
 }
 
 func (n *Node) sessionConfigReceived() {
-	if n.sessionListingPending.Swap(false) && n.sessionConfigReady != nil {
-		close(n.sessionConfigReady)
+	if n.sessionListingPending.Swap(false) {
+		if n.sessionConfigReady != nil {
+			close(n.sessionConfigReady)
+		}
+		n.mu.Lock()
+		logged := n.gateLoggedDrop
+		closedFor := time.Since(n.gateClosedSince)
+		dropped := n.gateDropCount
+		n.gateLoggedDrop = false
+		n.gateDropCount = 0
+		n.mu.Unlock()
+		if logged && n.logger != nil {
+			n.logger.Printf("session list gate opened after %s (suppressed=%d)", closedFor.Round(time.Millisecond), dropped)
+		}
 	}
 }
 
@@ -1109,10 +1177,22 @@ func (n *Node) listBlocked(sid, cwd string) bool {
 // Keep the start response and later inventory snapshots in step with the owning daemon.
 func (n *Node) codexPaneControls(s *proto.Session, rollout quickMeta) {
 	id := s.SessionID
-	if _, thread, err := n.codexOwner(id); err == nil && thread.model != "" {
-		s.Model = thread.model
+	owner, ownerThread, ownerErr := n.codexOwner(id)
+	if ownerErr == nil && ownerThread.model != "" {
+		s.Model = ownerThread.model
 	}
 	n.codexRewindRow(id, s)
+	// Send now reconciles through a ready app-server route (steer + queue removal, #21867).
+	// Rows without one leave the pointer nil so the Web agent fallback still offers the action
+	// and the node answers send_now_unsupported honestly.
+	if ownerErr == nil && owner != nil && owner.wire != nil && ownerThread.id != "" && s.Capabilities != nil {
+		s.Capabilities.QueueSendNow = proto.Bool(true)
+		// Project the app-server persistent queue (warmed by queue/add and thread/queue/changed)
+		// so Web renders queued rows and Send now on the default terminal route too (#21867).
+		if q := n.codexQueuedTexts(ownerThread.id); len(q) > 0 {
+			s.Queued = q
+		}
+	}
 	if c, thread, driven := n.codexEffortThread(id); driven {
 		s.Model = n.codexModelNow(id, c, thread, s.Model)
 		s.Capabilities.Model = proto.Bool(true)

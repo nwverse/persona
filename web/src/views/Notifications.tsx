@@ -21,6 +21,7 @@ import {
   type UnifiedNotificationTypeFilter,
 } from "../lib/notifications-timeline";
 import { isResumed } from "../lib/reconnect";
+import { cardState } from "../lib/card-focus";
 import { href, onLinkClick } from "../lib/router";
 import type { Run } from "../lib/routines";
 import { onHubEvent, useStore } from "../lib/store";
@@ -206,7 +207,13 @@ function NotificationRow({
             <a
               data-notification-primary-link
               href={href(item.primaryLink.route)}
-              onClick={(e) => onLinkClick(e, item.primaryLink!.route)}
+              onClick={(e) => onLinkClick(
+                e,
+                item.primaryLink!.route,
+                isUnhandled && item.kind === "interaction" && item.id.startsWith("ix:") && item.primaryLink!.route.name !== "request"
+                  ? cardState(item.id.slice(3))
+                  : null,
+              )}
               className="inline-flex h-7 items-center gap-1 rounded-control bg-field px-2.5 text-label font-medium text-ink transition-colors hover:bg-hover"
             >
               <span>{linkLabel(item.primaryLink)}</span>

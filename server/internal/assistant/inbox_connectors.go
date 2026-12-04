@@ -185,6 +185,15 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 			open = recovered
 		}
 		if t.Done != "" {
+			if open != nil {
+				// The user's reply is evidence for the settle pass, not a filing (inbox_owner_response.go).
+				if deferred, moved := b.deferOwnerReply(open, t); deferred {
+					if moved && !containsItem(changed, open) {
+						changed = append(changed, open)
+					}
+					continue
+				}
+			}
 			if open != nil && b.settleThing(open, t, now) {
 				index.note(open)
 				if !containsItem(changed, open) {
@@ -237,6 +246,10 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 					changed = append(changed, open)
 				}
 			}
+			// The user's reaction (or its absence) is evidence about the item's newest move only.
+			if (t.At.IsZero() || !t.At.Before(open.UpdatedAt)) && b.takeOwnerResponse(open, t) && !containsItem(changed, open) {
+				changed = append(changed, open)
+			}
 			// Read elsewhere counts only for the item's newest move: an older thing read (a connector restarted after it
 			// moved the item to a later step it was not notified of) says nothing of whether that step was seen.
 			if t.Read && !open.Read && (t.At.IsZero() || !t.At.Before(open.UpdatedAt)) {
@@ -268,6 +281,7 @@ func (b *inboxBook) applyConnector(id, name string, things []connector.InboxThin
 			it.SuggestSeq = 1
 		}
 		b.setConnectorExternalPath(it, t)
+		initOwnerResponse(it, t.OwnerResponse) // judged once triage makes it Needs you
 		b.noteReceived(it, inboxSeen{}, nil)
 		if t.Tier != "" {
 			b.noteTriaged(it)
@@ -309,11 +323,19 @@ func (b *inboxBook) settleThing(open *InboxItem, t connector.InboxThing, now tim
 	if t.Done == connector.DoneReplied {
 		b.noteSelfReplied(open, now)
 		open.done(now, t.Done)
-		b.closeHandling(open, "self_replied", now) // told on the AI twin's next pass (deliverPending)
+		if replaceableReplyDraft(open, currentSuggestion(open)) {
+			b.clearSupersededReplyDraft(open, "self_replied", true, now)
+		} else {
+			if open.Suggestion != nil && open.Suggestion.OnDemand && open.Agent != nil && open.Handling != nil {
+				rememberRejectedReplyDraft(open, open.Suggestion.Text)
+			}
+			b.closeHandling(open, "self_replied", now) // told on the AI twin's next pass (deliverPending)
+		}
 	} else {
 		b.file(open, now, t.Done)
 		b.closeHandling(open, t.Done, now)
 	}
+	open.OwnerResponse = nil
 	if t.Why != "" {
 		open.Reason = t.Why
 	}

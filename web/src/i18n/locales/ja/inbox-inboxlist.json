@@ -72,6 +72,7 @@
   "rules_list": "ルール",
   "mutes_offline": "オフラインです。戻るとここにミュートが表示されます。",
   "selection": "選択した項目",
+  "stop_selecting": "選択を終了",
   "select_all": "すべて選択",
   "deselect_all": "選択を解除",
   "selected_count": "{count}件を選択",
