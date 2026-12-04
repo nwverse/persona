@@ -265,7 +265,6 @@ func testPureCoreWorkspace(t *testing.T) {
 
 func testPureCoreLarkInbox(t *testing.T) {
 	const targetID, chat, thread = "todo_topic", "oc_release", "omt_release"
-	ctx := t.Context()
 	st := pureCoreStore(t)
 	e := pureCoreEnv(t, st, nil)
 	in := newFakeInbox()
@@ -285,10 +284,8 @@ func testPureCoreLarkInbox(t *testing.T) {
 	if w := peer.do(http.MethodPut, "/api/v1/todos/"+other.ID+"/thread", body); w.Code != http.StatusConflict {
 		t.Fatalf("duplicate Lark topic = %d %s, want 409", w.Code, w.Body)
 	}
-	found, err := st.TodoOfThread(ctx, "feishu", chat, thread)
-	mustDo(t, err)
-	if found != string(target.ID) {
-		t.Fatalf("Lark topic maps to %q, want %s", found, target.ID)
+	if found, err := st.TodoOfThread(t.Context(), "feishu", chat, thread); err != nil || found != string(target.ID) {
+		t.Fatalf("Lark topic maps to %q (%v), want %s", found, err, target.ID)
 	}
 	ref := assistantwire.ExternalRef{Provider: "lark", Container: externalNode("chat", chat), Item: externalNode("thread", thread)}
 	f.bind(t, ref, target, externalRealtime())
@@ -298,21 +295,23 @@ func testPureCoreLarkInbox(t *testing.T) {
 		Tags: []connector.Tag{{Key: connector.TagSender, Value: "ou_reviewer"}},
 	}}}
 	f.sweep(t, f.collect(t, source))
-	owners, err := st.RecentExternalInboxOwners(ctx, ref, "")
+	owners, err := st.RecentExternalInboxOwners(t.Context(), ref, "")
 	mustDo(t, err)
 	if len(owners) != 1 || !owners[0].Delivered || owners[0].Target.ID != target.ID || owners[0].Session != "conv1" {
 		t.Fatalf("Inbox delivery receipt = %+v", owners)
 	}
+	waitFor(t, "the Inbox supervisor relay to drain", func() bool { return len(queuedRelays(e.s, "conv1")) == 0 })
 	e = pureCoreEnv(t, st, e.f)
 	lark := larkHost{s: e.s}
-	mustDo(t, lark.EnsureTodosLoaded(ctx))
+	mustDo(t, lark.EnsureTodosLoaded(t.Context()))
 	if got, ok := lark.TodoOfThread(chat, thread); !ok || got.ID != string(target.ID) {
 		t.Fatalf("Lark route after Manager restart = %+v, %t", got, ok)
 	}
 	f.Service = e.s
 	f.sweep(t, f.collect(t, source))
-	if sent := f.sent(); !slices.Equal(sent, []string{"conv1"}) || len(f.feed(t, target)) != 1 {
-		t.Fatalf("replayed Inbox event did not keep one delivery and one receipt: sends %v, feed %+v", sent, f.feed(t, target))
+	if notices := e.f.notices(); len(notices) != 1 || !strings.Contains(notices[0], "<persona_inbox_event>") ||
+		len(f.sent()) != 0 || len(f.feed(t, target)) != 1 {
+		t.Fatalf("replayed Inbox event did not keep one supervisor delivery and receipt: notices %v, agent sends %v, feed %+v", notices, f.sent(), f.feed(t, target))
 	}
 }
 
