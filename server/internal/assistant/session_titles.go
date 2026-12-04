@@ -185,6 +185,20 @@ func (s *Service) interactionSpacePolicyBlocked(ctx context.Context, hintMachine
 		}
 		verified = true
 	}
+	// A card's title is resolved before the card is registered, so this reads no more than the policy needs. With the
+	// fleet on, session.get answers from this manager's own rows and a machine it does not follow has no session: the
+	// row comes from memory (fleetSessionRow, the same directory, space and hidden flag session.get gives) without the
+	// unified state session.get adds, which waits on a publishing snapshot's lock and the archive ledgers (#22157).
+	lookup := func(mid string) (proto.Session, bool) {
+		if !s.fleetOn() {
+			return s.session(ctx, mid, sid)
+		}
+		m, ok := s.fleetMachine(mid)
+		if !ok {
+			return proto.Session{}, false
+		}
+		return s.fleetSessionRow(ctx, m, sid)
+	}
 	seen := map[string]bool{}
 	checkMachine := func(mid string) bool {
 		mid = s.canonical(mid)
@@ -192,7 +206,7 @@ func (s *Service) interactionSpacePolicyBlocked(ctx context.Context, hintMachine
 			return false
 		}
 		seen[mid] = true
-		if c, ok := s.session(ctx, mid, sid); ok {
+		if c, ok := lookup(mid); ok {
 			sp := runSpace(c)
 			if c.HiddenByDirectory() || s.hiddenByDirectory(mid, c) || interactionTrackPolicyBlocked(s.trackPolicy(ctx, sp)) {
 				return true
@@ -207,9 +221,12 @@ func (s *Service) interactionSpacePolicyBlocked(ctx context.Context, hintMachine
 	if checkMachine(hintMachine) || checkMachine(cfg.MachineID) || checkMachine(cfg.mainRouteMachine()) || checkMachine(s.conversationMachine(ctx, sid, "")) {
 		return true, true
 	}
-	for _, d := range s.devices(ctx) {
-		if checkMachine(d.ID) {
-			return true, true
+	if !s.fleetOn() {
+		// Only the hub's devices can answer then; with the fleet on, the followed machines below are every one that can.
+		for _, d := range s.devices(ctx) {
+			if checkMachine(d.ID) {
+				return true, true
+			}
 		}
 	}
 	for _, m := range s.fleetMachines() {
