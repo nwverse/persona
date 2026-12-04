@@ -13,8 +13,10 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 const timeoutAsk = "Which test framework should the new package use?"
@@ -334,12 +336,12 @@ func TestQuestionTimeoutSurvivesAManagerRestart(t *testing.T) {
 	if _, ok := s2.pendingIx(q.ID); !ok {
 		t.Fatal("the next manager did not restore the question")
 	}
-	back := make(chan proto.Resolution, 1)
-	go func() { r, _ := s2.waitInteraction(context.Background(), q); back <- r }()
-	time.Sleep(50 * time.Millisecond)
 	s2.questionTimeoutTick(time.Now())
 	stillPending(t, s2, q.ID)
+	// Due while its hook is still away: answered at once, and the hook takes the answer when it comes back.
 	s2.questionTimeoutTick(q.CreatedAt.Add(30 * time.Minute))
+	back := make(chan proto.Resolution, 1)
+	go func() { r, _ := s2.waitInteraction(context.Background(), q); back <- r }()
 	r := answerOf(t, back)
 	if r.AnsweredBy != proto.AnsweredByTimeout || !strings.Contains(r.Answers[timeoutAsk], "30") {
 		t.Fatalf("the hook got %+v", r)
@@ -393,6 +395,18 @@ func TestGoldenQuestionTimedOutAnswer(t *testing.T) {
 				t.Fatalf("reason = %q", r.Reason)
 			}
 		})
+	}
+}
+
+// The Agent's transcript keeps the timeout's answer as the AskUserQuestion result. In every language the timeline
+// reads it as nobody answering, never as the owner's own decision (transcript.IsOwnerAnsweredDecisionToolResult).
+func TestQuestionTimedOutAnswerIsNotTheOwnersDecision(t *testing.T) {
+	for _, language := range []string{"", "English", "日本語"} {
+		text := strings.TrimSpace(prompts.RenderQuestionTimedOut(prompts.QuestionTimedOut{Language: language, Minutes: 30}))
+		result := proto.Item{Kind: proto.KindToolResult, Text: fmt.Sprintf("User has answered your questions: %q=%q", timeoutAsk, text)}
+		if transcript.IsOwnerAnsweredDecisionToolResult("AskUserQuestion", result) {
+			t.Fatalf("language %q: the timeline takes the timeout's answer for the owner's: %s", language, text)
+		}
 	}
 }
 
