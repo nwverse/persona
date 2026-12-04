@@ -204,7 +204,7 @@ func (s *Service) custodyChain(ctx context.Context, machine, session string) (cu
 	}
 	s.custodyPlaces(ctx, conversations, &facts)
 	child := custodyadapt.Record{Kind: db.CustodyParentAgent, Machine: machine, Session: session}
-	chain, f := kitoutcome.Unpack(custodyadapt.Resolve(main, child, &facts))
+	chain, f := kitoutcome.Unpack(facts.Resolve(main, child))
 	return chain, f == nil
 }
 

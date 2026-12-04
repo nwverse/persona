@@ -34,7 +34,7 @@ func world() *custodyadapt.Facts {
 }
 
 func TestResolveReadsFactsAndPlacesIntoTheFourLevels(t *testing.T) {
-	chain := domaintest.Ok(t, custodyadapt.Resolve("main", agent("helper"), world()))
+	chain := domaintest.Ok(t, world().Resolve("main", agent("helper")))
 	want := []custodyadapt.Record{
 		{Kind: "agent", Machine: "box", Session: "researcher"},
 		{Kind: "session", Session: "research"},
@@ -62,11 +62,11 @@ func TestResolveReadsFactsAndPlacesIntoTheFourLevels(t *testing.T) {
 
 func TestResolveFailsForAnAgentNoLinkNames(t *testing.T) {
 	for _, who := range []string{"stranger", "broken", "self"} {
-		if got, want := domaintest.Fails(t, custodyadapt.Resolve("main", agent(who), world())), "missing custody.agent.unowned"; got != want {
+		if got, want := domaintest.Fails(t, world().Resolve("main", agent(who))), "missing custody.agent.unowned"; got != want {
 			t.Errorf("%s: got %q, want %q", who, got, want)
 		}
 	}
-	if got, want := domaintest.Fails(t, custodyadapt.Resolve("", agent("helper"), world())), "invalid custody.conversation.empty conversation"; got != want {
+	if got, want := domaintest.Fails(t, world().Resolve("", agent("helper"))), "invalid custody.conversation.empty conversation"; got != want {
 		t.Errorf("no main: got %q, want %q", got, want)
 	}
 }

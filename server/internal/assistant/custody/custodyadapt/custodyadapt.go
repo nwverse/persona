@@ -60,12 +60,12 @@ func (f *Facts) Place(conversation, space string, lead bool) {
 	f.rooms = append(f.rooms, custody.NewRoom(c, s, seat))
 }
 
-// Resolve is the chain the agent child climbs under main, as facts tell it; an agent no link names fails with
-// custody's missing failure, so a caller can fall back to main.
-func Resolve(main string, child Record, facts *Facts) outcome.Of[custody.Chain, fail.Fail] {
+// Resolve is the chain the agent child climbs under main, as f tells it; an agent no link names fails with custody's
+// missing failure, so a caller can fall back to main.
+func (f *Facts) Resolve(main string, child Record) outcome.Of[custody.Chain, fail.Fail] {
 	return outcome.Then(custody.ParseConversationID(main), func(top custody.ConversationID) outcome.Of[custody.Chain, fail.Fail] {
 		return outcome.Then(agentref.ParseRef(child.Machine, child.Session), func(c agentref.Ref) outcome.Of[custody.Chain, custody.Fail] {
-			return custody.Resolve(custody.NewLedger(top, facts.links, facts.rooms), c)
+			return custody.Resolve(custody.NewLedger(top, f.links, f.rooms), c)
 		})
 	})
 }
