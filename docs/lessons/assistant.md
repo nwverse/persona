@@ -1402,3 +1402,11 @@ Pre-upgrade active parks lack a comparable snapshot and retain their old budget 
   authorizations and delegation can answer it, keep owner-only scope in the binding the reviewer cannot change, and put
   the direction, task, computer, exact command and wait on the card's first screen. `userApproval` scans the card's
   text, so a task's own words ("waiting for a reply") must not decide a command's scope.
+
+## Primary deliverable links must survive every card projection (#22595)
+
+A task review's primary URL is separate from folded visual evidence. Extending only the conclusion renderer loses
+links in personal-verification asks, recovery from the durable review, delegated interactions, or the briefing
+projection. Reuse the visual-evidence link value and validation, then retain the list at each existing boundary.
+Keep the legacy primary URL for older clients; test accepted conclusions, accepted personal checks, owner decisions
+and both task-bound and taskless escalation. A renderer test alone cannot prove the tool input reached those cards.

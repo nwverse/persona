@@ -1,3 +1,4 @@
+import type { TodoDecisionAsk } from "../../lib/todo-board-wire";
 import { t } from "../../i18n";
 import { stripBase } from "../../lib/base";
 import { safeWebURL } from "../../lib/format";
@@ -54,9 +55,10 @@ function evidenceLink(raw: string | undefined, todoId: string): DecisionEvidence
   return { href: parsed.href, label, icon, external, route };
 }
 
-export function EvidenceLink({ link, todoId, verification = false }: { link?: string; todoId: string; verification?: boolean }) {
+export function EvidenceLink({ link, label, todoId, verification = false }: { link?: string; label?: string; todoId: string; verification?: boolean }) {
   const evidence = evidenceLink(link, todoId);
   if (!evidence || (verification && evidence.route?.name === "session")) return null;
+  evidence.label = label?.trim() || evidence.label;
   return (
     <div className="flex min-w-0 items-center">
       <a
@@ -71,7 +73,7 @@ export function EvidenceLink({ link, todoId, verification = false }: { link?: st
         } : undefined}
         title={evidence.href}
         aria-label={t("assistant-decisionrow.open_link_aria", { label: evidence.label })}
-        className="touch-hit inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-control text-label font-medium text-accent-ink hover:underline"
+        className={`touch-hit inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-control text-label font-medium text-accent-ink hover:underline${label !== undefined ? " min-h-11" : ""}`}
       >
         <Icon name={evidence.icon} size={12} className="shrink-0" />
         <span className="truncate">{evidence.label}</span>
@@ -79,4 +81,17 @@ export function EvidenceLink({ link, todoId, verification = false }: { link?: st
       </a>
     </div>
   );
+}
+
+/** Optional structured evidence, compatible with hubs that still send only `link`. */
+export function EvidenceLinks({ ask, todoId, verification = false }: {
+  ask: Pick<TodoDecisionAsk, "link" | "links">; todoId: string; verification?: boolean;
+}) {
+  const links = ask.links;
+  if (!Array.isArray(links) || links.length === 0) {
+    return <EvidenceLink link={ask.link} todoId={todoId} verification={verification} />;
+  }
+  return <>{links.map((link, index) => (
+    <EvidenceLink key={index} link={link.url} label={link.label} todoId={todoId} verification={verification} />
+  ))}</>;
 }

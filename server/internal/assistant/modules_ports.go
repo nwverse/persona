@@ -84,6 +84,7 @@ func (p briefTaskPort) AskCopy(todoID, lang string) (modapi.BriefAsk, bool) {
 		delivery = currentDelivery(t)
 	}
 	return modapi.BriefAsk{
+		Links:         normalizedCardLinks(a.Link, a.Links),
 		Changed:       a.Changed,
 		Conclusion:    a.Conclusion,
 		Outcome:       a.Outcome,

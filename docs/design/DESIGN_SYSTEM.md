@@ -5644,3 +5644,13 @@ existing design-system components and tokens (`SectionTitle`, `IconTile`, `Pill`
 one tap with immediate pending feedback and rollback on failure; delete confirms in a `Dialog` with single-line Cancel
 and danger Delete buttons (section 4.4). All copy ships in `en`, `zh-Hans`, and `ja` inside the lazy `assistant-watches`
 namespace so `FIRST_SCREEN_BUDGET` adds zero bytes.
+
+## Labeled task deliverables (#22595)
+
+Audience: owners inspecting a task result or answering a pending decision. Primary deliverables use the existing
+link action with a short supplied label, one independently actionable row per destination on App/Web and separate
+open-URL actions on Lark cards. Keep the established type, icon, spacing, colors and navigation. A task's primary
+`links` use the same link value as folded `visual_evidence.links`; evidence stays folded and primary deliverables
+remain individually available. A nonempty structured list takes precedence over the legacy single link; older hubs
+and cards without a list keep their existing link. The server deduplicates safe URLs and preserves a distinct legacy
+URL within the four-link limit. No new settings, counts, motion or answer semantics are introduced.

@@ -76,11 +76,7 @@ type visualMetricRow struct {
 }
 
 // visualLink is one preview, recording, dashboard, diff, or report direct link (http/https only).
-type visualLink struct {
-	Label string `json:"label"`
-	URL   string `json:"url"`
-	Kind  string `json:"kind,omitempty"`
-}
+type visualLink = proto.TodoCardLink
 
 // todoVisualEvidence is the sanitized client-facing visual evidence payload exposed on todoAsk.
 // It deliberately omits raw local filesystem paths, machine IDs, and internal upload error markers.
