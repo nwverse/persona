@@ -475,9 +475,9 @@ func TestDirectionFilingRefusals(t *testing.T) {
 	}
 }
 
-func TestDirectionFilingRequiresFullDeviceAndDirectionReadAllowsReadOnly(t *testing.T) {
+func TestDirectionFilingRequiresWriterAndDirectionReadAllowsReadOnly(t *testing.T) {
 	e := directionFilingEnv(t, nil)
-	for _, role := range []string{"answer", "readonly", roleExtension} {
+	for _, role := range []string{"answer", "readonly"} {
 		before := directionBookSnapshot(t, e.s)
 		out := directionFilingPut(e.s, role, "", "server", "chat-a", "conv_lead_a")
 		if out.Status != http.StatusForbidden {
@@ -571,5 +571,189 @@ func TestDirectionFilingAddsNoMCPToolAndSessionsChangeDoesNotFile(t *testing.T) 
 	}}})
 	if got := directionBookSnapshot(t, e.s); got != before {
 		t.Fatalf("a computer report filed or refiled a session without the owner:\nbefore %s\nafter  %s", before, got)
+	}
+}
+
+func TestDirectionFilingExtensionScopeAndSpaceIsolation(t *testing.T) {
+	e := directionFilingEnv(t, nil)
+	setSettings(t, e.s, func(v *Settings) {
+		v.Leaders = []string{"conv_lead_a", "conv_lead_b", "conv_lead_health", "conv_lead_private", "conv_lead_offline_unknown"}
+	})
+	directionFilingSetSessions(e,
+		proto.Session{MachineID: "server", SessionID: "conv_lead_health", Cwd: "/home/u/.persona/health", Assistant: true, Space: SpaceHealth, Status: proto.StatusIdle, Title: "Health lead"},
+		proto.Session{MachineID: "server", SessionID: "conv_lead_private", Cwd: "/home/u/.persona/tracks/private-vault", Assistant: true, Space: "private-vault", Status: proto.StatusIdle, Title: "Private lead"},
+		proto.Session{MachineID: "server", SessionID: "chat-private", Cwd: "/home/u/.persona/tracks/private-vault", Assistant: true, Space: "private-vault", Status: proto.StatusIdle, Title: "Private chat"},
+		proto.Session{MachineID: "server", SessionID: "agent-public", Cwd: "/work/repo", Agent: "claude", Status: proto.StatusIdle, State: proto.StateIdle, Title: "Public agent"},
+		proto.Session{MachineID: "server", SessionID: "agent-health-dir", Cwd: "/home/u/.persona/health/sub", Agent: "claude", Status: proto.StatusIdle, State: proto.StateIdle, Title: "Health subfolder agent"},
+	)
+	e.syncLeaders()
+
+	// Scoped extension (leaders.write) can file, move, set on-own, and remove a visible session into a visible direction.
+	filed := directionFilingPut(e.s, roleExtension, "en", "server", "agent-public", "conv_lead_a")
+	if filed.Status != http.StatusOK || directionValue(filed.Direction) != "conv_lead_a" || filed.Previous != nil || !filed.Changed {
+		t.Fatalf("extension file public agent: %+v", filed)
+	}
+	var book map[string]struct {
+		Direction string `json:"direction"`
+		By        string `json:"by"`
+	}
+	if found, err := e.s.store().Setting(context.Background(), directionSessionsSettingKey, &book); err != nil || !found {
+		t.Fatalf("read book: found=%v err=%v", found, err)
+	}
+	if rec := book[runtimeListID("server", "agent-public")]; rec.Direction != "conv_lead_a" || rec.By != titleByUser {
+		t.Fatalf("extension filing record = %+v, want by=%q", rec, titleByUser)
+	}
+
+	// Extension can read visible direction via GET /api/v1/assistant/directions/{id} (leaders.read).
+	read := directionMustRead(t, e.s, roleExtension, "conv_lead_a")
+	if !slices.Contains(directionSessionIDs(read.Sessions), "agent-public") {
+		t.Fatalf("extension direction read missing filed public agent: %+v", read.Sessions)
+	}
+
+	// Extension can move, set on-own, and remove visible sessions.
+	moved := directionFilingPut(e.s, roleExtension, "en", "server", "agent-public", "conv_lead_b")
+	if moved.Status != http.StatusOK || directionValue(moved.Direction) != "conv_lead_b" || directionValue(moved.Previous) != "conv_lead_a" {
+		t.Fatalf("extension move: %+v", moved)
+	}
+	onOwn := directionFilingPut(e.s, roleExtension, "en", "server", "agent-public", "")
+	if onOwn.Status != http.StatusOK || directionValue(onOwn.Direction) != "" || directionValue(onOwn.Previous) != "conv_lead_b" {
+		t.Fatalf("extension on-own: %+v", onOwn)
+	}
+	removed := directionFilingPutBody(e.s, roleExtension, "en", "server", "agent-public", `{"direction":null}`)
+	if removed.Status != http.StatusOK || removed.Direction != nil || directionValue(removed.Previous) != "" {
+		t.Fatalf("extension remove: %+v", removed)
+	}
+
+	// Owner files a health chat into the health direction, and a private chat into the private direction.
+	directionFilingMustPut(t, e.s, "server", "chat-health", "conv_lead_health")
+	directionFilingMustPut(t, e.s, "server", "chat-private", "conv_lead_private")
+	before := directionBookSnapshot(t, e.s)
+
+	// Extension must receive 404 on every protected-space read or write attempt.
+	for _, hiddenDir := range []string{"conv_lead_health", "conv_lead_private", "conv_lead_offline_unknown"} {
+		code, _, raw := directionReadGet(t, e.s, roleExtension, "/api/v1/assistant/directions/"+hiddenDir)
+		if code != http.StatusNotFound || !strings.Contains(raw, `"direction_not_found"`) {
+			t.Fatalf("extension read hidden direction %s: %d %s", hiddenDir, code, raw)
+		}
+		out := directionFilingPut(e.s, roleExtension, "en", "server", "agent-public", hiddenDir)
+		if out.Status != http.StatusNotFound || out.Code != "direction_not_found" {
+			t.Fatalf("extension file into hidden direction %s: %+v", hiddenDir, out)
+		}
+	}
+	for _, hiddenSess := range []string{"chat-health", "chat-private", "agent-health-dir"} {
+		for _, body := range []string{`{"direction":"conv_lead_a"}`, `{"direction":""}`, `{"direction":null}`} {
+			out := directionFilingPutBody(e.s, roleExtension, "en", "server", hiddenSess, body)
+			if out.Status != http.StatusNotFound || out.Code != "session_not_found" {
+				t.Fatalf("extension write hidden session %s (%s): %+v", hiddenSess, body, out)
+			}
+		}
+	}
+	if got := directionBookSnapshot(t, e.s); got != before {
+		t.Fatalf("refused extension writes mutated the book:\nbefore %s\nafter  %s", before, got)
+	}
+
+	// Hidden-space ended tasks and hidden-space sessions on an otherwise visible direction must be omitted for extensions.
+	doneAt := time.Now().UTC()
+	e.task("Visible done task", func(todo *Todo) {
+		todo.DirectionID = "conv_lead_a"
+		todo.Origin = "conv_lead_a"
+		todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
+		todo.DoneAt = &doneAt
+	})
+	e.task("Private health done task", func(todo *Todo) {
+		todo.DirectionID = "conv_lead_a"
+		todo.Origin = "chat-health"
+		todo.Supervision = &Supervision{Supervisor: "conv_lead_a"}
+		todo.DoneAt = &doneAt
+	})
+	directionFilingMustPut(t, e.s, "server", "agent-public", "conv_lead_a")
+	directionFilingMustPut(t, e.s, "server", "agent-health-dir", "conv_lead_a")
+
+	fullRead := directionMustRead(t, e.s, roleFull, "conv_lead_a")
+	if len(fullRead.EndedTasks) != 2 || len(fullRead.Sessions) != 2 {
+		t.Fatalf("full device read got %d ended tasks and %d sessions, want 2 and 2", len(fullRead.EndedTasks), len(fullRead.Sessions))
+	}
+	extRead := directionMustRead(t, e.s, roleExtension, "conv_lead_a")
+	if len(extRead.EndedTasks) != 1 || extRead.EndedTasks[0].Title != "Visible done task" {
+		t.Fatalf("extension read leaked hidden ended task: %+v", extRead.EndedTasks)
+	}
+	if ids := directionSessionIDs(extRead.Sessions); !slices.Equal(ids, []string{"agent-public"}) {
+		t.Fatalf("extension read sessions = %v, want [agent-public]", ids)
+	}
+}
+
+func TestDirectionFilingExtensionWorksOnOutsideDirection(t *testing.T) {
+	e := outsideDirectionEnv(t, &memStore{})
+	e.f.setSessions("box", proto.Session{SessionID: "agent-1", MachineID: "box", Agent: "claude", Status: proto.StatusIdle, State: proto.StateIdle, Title: "Outside worker"})
+	dir := reportingDirection(t, e)
+	e.syncLeaders()
+
+	filed := directionFilingPut(e.s, roleExtension, "en", "box", "agent-1", dir)
+	if filed.Status != http.StatusOK || directionValue(filed.Direction) != dir || !filed.Changed {
+		t.Fatalf("extension file into outside direction: %+v", filed)
+	}
+	read := directionMustRead(t, e.s, roleExtension, dir)
+	if ids := directionSessionIDs(read.Sessions); !slices.Equal(ids, []string{"agent-1"}) {
+		t.Fatalf("extension read outside direction sessions = %v, want [agent-1]", ids)
+	}
+}
+
+func TestDirectionFileNodeRequest(t *testing.T) {
+	ft := directionFilingFleetEnv(t, newFleetMem())
+	ft.sessions("mac",
+		proto.Session{MachineID: "mac", SessionID: treeMain, Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusIdle, Title: "Main"},
+		proto.Session{MachineID: "mac", SessionID: "conv_lead_a", Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusIdle, Title: "Android parity"},
+		proto.Session{MachineID: "mac", SessionID: "conv_lead_b", Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusIdle, Title: "Push relay"},
+		proto.Session{MachineID: "mac", SessionID: "ext-term-1", Cwd: "/work/app", Agent: "claude", Status: proto.StatusIdle, State: proto.StateIdle, Title: "Terminal work"},
+	)
+
+	// Omitting machine_id uses the calling node's canonical machine id, bypasses logical caller validation, and makes zero model calls.
+	reply, handled, err := ft.s.NodeRequest(context.Background(), "old-mac", "direction.file", json.RawMessage(`{"session_id":"ext-term-1","direction":"conv_lead_a"}`))
+	if !handled || err != nil {
+		t.Fatalf("file dispatch: handled=%v err=%v", handled, err)
+	}
+	m := reply.(map[string]any)
+	if m["status"] != "ok" || directionValue(m["direction"].(*string)) != "conv_lead_a" || m["previous"].(*string) != nil || m["changed"] != true {
+		t.Fatalf("file reply: %+v", m)
+	}
+	if len(ft.f.modelCalls()) != 0 || len(ft.f.sends) != 0 || len(ft.f.agentSent) != 0 {
+		t.Fatalf("direction.file triggered unexpected model/send side effects")
+	}
+	if got := directionMustRead(t, ft.s, roleFull, "conv_lead_a"); !slices.Contains(directionSessionIDs(got.Sessions), "ext-term-1") {
+		t.Fatalf("direction read missing node-filed session: %+v", got.Sessions)
+	}
+
+	// Mark on own.
+	ownReply, handled, err := ft.s.NodeRequest(context.Background(), "mac", "direction.file", json.RawMessage(`{"machine_id":"old-mac","session_id":"ext-term-1","direction":""}`))
+	if !handled || err != nil {
+		t.Fatalf("own dispatch: handled=%v err=%v", handled, err)
+	}
+	om := ownReply.(map[string]any)
+	if om["status"] != "ok" || directionValue(om["direction"].(*string)) != "" || directionValue(om["previous"].(*string)) != "conv_lead_a" || om["changed"] != true {
+		t.Fatalf("own reply: %+v", om)
+	}
+
+	// Remove filing.
+	rmReply, handled, err := ft.s.NodeRequest(context.Background(), "mac", "direction.file", json.RawMessage(`{"session_id":"ext-term-1","direction":null}`))
+	if !handled || err != nil {
+		t.Fatalf("remove dispatch: handled=%v err=%v", handled, err)
+	}
+	rm := rmReply.(map[string]any)
+	if rm["status"] != "ok" || rm["direction"].(*string) != nil || directionValue(rm["previous"].(*string)) != "" || rm["changed"] != true {
+		t.Fatalf("remove reply: %+v", rm)
+	}
+
+	// Missing direction key is invalid; unknown direction is failed with code.
+	inv, handled, err := ft.s.NodeRequest(context.Background(), "mac", "direction.file", json.RawMessage(`{"session_id":"ext-term-1"}`))
+	if !handled || err != nil || inv.(map[string]any)["status"] != "invalid" {
+		t.Fatalf("missing direction reply: handled=%v reply=%+v err=%v", handled, inv, err)
+	}
+	fail, handled, err := ft.s.NodeRequest(context.Background(), "mac", "direction.file", json.RawMessage(`{"session_id":"ext-term-1","direction":"dir_missing"}`))
+	if !handled || err != nil {
+		t.Fatalf("unknown direction dispatch: handled=%v err=%v", handled, err)
+	}
+	fm := fail.(map[string]any)
+	if fm["status"] != "failed" || fm["code"] != "direction_not_found" || fm["error"] == "" {
+		t.Fatalf("unknown direction reply: %+v", fm)
 	}
 }

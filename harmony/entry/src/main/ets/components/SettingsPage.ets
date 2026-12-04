@@ -38,6 +38,10 @@ import { TriageExampleCard } from './TriageExampleCard';
 import type { TriageExampleKind } from './TriageExampleCard';
 import { UrgentCallSettingsPage } from './UrgentCallSettingsPage';
 import { LabsSettingsPage } from './LabsSettingsPage';
+import { CronScheduleEditor } from './CronScheduleEditor';
+import { PostPairingNetworkSheet } from './PostPairingNetworkSheet';
+import { MeetingTapesPage } from './MeetingTapesPage';
+import { PersonaEmptyState } from './PersonaEmptyState';
 import { NotificationSettingsPanel } from './NotificationSettingsSheet';
 import { AssistantNotificationsStore, assistantNotificationsStore } from '../models/AssistantNotificationsStore';
 import { TranslationSettingsSheet } from './TranslationSettingsSheet';
@@ -191,6 +195,8 @@ export struct SettingsPage {
   @Local private feishuDocRestricted: boolean = false;
   @Local private feishuBusy: boolean = false;
   @Local private feishuError: string = '';
+  @Local private postPairingNetworkOpen: boolean = false;
+  @Local private meetingTapesOpen: boolean = false;
   private extensionTrustSeq: number = 0;
   private mailSettingsSeq: number = 0;
   private feishuSettingsSeq: number = 0;
@@ -1272,10 +1278,11 @@ export struct SettingsPage {
           .maxFontScale(Tokens.typeMaxScale('bodyUi'))
           .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.env.fontScale, this.env.isCompactSlab) })
           .onChange((value: string) => this.management.changeSchedule('prompt', value)).height(Tokens.inputExpanded)
-        Select(this.selectOptions(['once', 'daily', 'interval'].map((value: string) => tr(value)))).attributeModifier(SelectStyles.inline)
-          .selected(Math.max(0, ['once', 'daily', 'interval'].indexOf(this.management.scheduleDraft.repeat)))
-          .value(tr(this.management.scheduleDraft.repeat))
-          .onSelect((index: number) => this.management.changeSchedule('repeat', ['once', 'daily', 'interval'][index]))
+        Select(this.selectOptions(['once', 'daily', 'interval', 'cron'].map((value: string) => tr(value === 'cron' ? 'cron_repeat_label' : value)))).attributeModifier(SelectStyles.inline)
+          .selected(Math.max(0, ['once', 'daily', 'interval', 'cron'].indexOf(this.management.scheduleDraft.repeat)))
+          .value(tr(this.management.scheduleDraft.repeat === 'cron' ? 'cron_repeat_label' : this.management.scheduleDraft.repeat))
+          .onSelect((index: number) => this.management.changeSchedule('repeat', ['once', 'daily', 'interval', 'cron'][index]))
+          .id('schedule.form.repeat')
         if (this.management.scheduleDraft.repeat === 'once') TextInput({ text: this.management.scheduleDraft.at, placeholder: tr('run_at') })
           .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('bodyUi'))
@@ -1310,6 +1317,13 @@ export struct SettingsPage {
           .fontFeature(Tokens.tabularNumerals)
           .constraintSize({ minHeight: Tokens.controlTouch })
           .type(InputType.Number).onChange((value: string) => this.management.changeSchedule('every_minutes', value))
+        if (this.management.scheduleDraft.repeat === 'cron') {
+          CronScheduleEditor({
+            model: this.model,
+            cron: this.management.scheduleDraft.cron,
+            onCronChange: (nextCron: string): void => this.management.changeSchedule('cron', nextCron)
+          })
+        }
         if (this.management.schedulePushVisible(this.model)) {
           Column({ space: Tokens.spaceXs }) {
             Flex({ wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
@@ -1407,8 +1421,13 @@ export struct SettingsPage {
                   .minFontScale(Tokens.typeMinScale('cardTitle'))
                   .maxFontScale(Tokens.typeMaxScale('cardTitle'))
                   .fontWeight(FontWeight.Medium).fontColor(Colors.ink).maxLines(2)
-                if (binding.value.detail || Wire.text(binding.value.raw,'last_status'))
-                  Text(this.scheduleTime(binding.value.detail) || Wire.text(binding.value.raw,'last_status'))
+                if (Wire.text(binding.value.raw, 'cron_text') || Wire.text(binding.value.raw, 'cron') || binding.value.detail || Wire.text(binding.value.raw,'last_status'))
+                  Text(
+                    [
+                      Wire.text(binding.value.raw, 'cron_text') || Wire.text(binding.value.raw, 'cron'),
+                      this.scheduleTime(binding.value.detail) || Wire.text(binding.value.raw,'last_status')
+                    ].filter((v: string) => !!v).join(' · ')
+                  )
                     .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
                     .minFontScale(Tokens.typeMinScale('caption'))
                     .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -1860,11 +1879,15 @@ export struct SettingsPage {
         }.id('catalog.' + Wire.text(binding.value.raw, 'market') + '.' + binding.value.id)
       }, (binding: BoundRow<ManagementRow>) => binding.key)
       if (!this.management.catalogRows.length && !this.management.loading) ListItem() {
-        Text(tr('empty'))
-          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('bodyUi'))
-          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-          .padding(Tokens.page)
+        PersonaEmptyState({
+          symbol: Symbols.apps,
+          title: tr('craft_empty_settings_catalog_title'),
+          message: tr('craft_empty_settings_catalog_hint'),
+          actionLabel: tr('refresh'),
+          compact: true,
+          identity: 'settings.catalog.empty',
+          onAction: () => { void this.management.loadExtensionCatalog(this.model); }
+        })
       }
       if (this.management.error) ListItem() {
         Text(trError(this.management.error))
@@ -3045,11 +3068,15 @@ export struct SettingsPage {
         }.id(page + '.' + binding.value.id)
       }, (binding: BoundRow<ManagementRow>) => binding.key)
       if (!this.management.rows.length && !this.management.loading) ListItem() {
-        Text(tr('empty'))
-          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('bodyUi'))
-          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-          .padding(Tokens.page)
+        PersonaEmptyState({
+          symbol: page === 'extensions' ? Symbols.apps : $r('sys.symbol.link'),
+          title: tr('craft_empty_settings_list_title'),
+          message: tr('craft_empty_settings_list_hint'),
+          actionLabel: tr('refresh'),
+          compact: true,
+          identity: 'settings.' + page + '.empty',
+          onAction: () => { void this.management.load(page, this.model); }
+        })
       }
       if (this.management.error) ListItem() {
         Text(trError(this.management.error))
@@ -3204,11 +3231,15 @@ export struct SettingsPage {
         }.id('channel.' + binding.value.id)
       }, (binding: BoundRow<ManagementRow>) => binding.key)
       if (!this.management.rows.length && !this.management.loading) ListItem() {
-        Text(tr('empty'))
-          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('bodyUi'))
-          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-          .padding(Tokens.page)
+        PersonaEmptyState({
+          symbol: $r('sys.symbol.ellipsis_bubble'),
+          title: tr('craft_empty_settings_list_title'),
+          message: tr('craft_empty_settings_list_hint'),
+          actionLabel: tr('refresh'),
+          compact: true,
+          identity: 'settings.channels.empty',
+          onAction: () => { void this.management.load('channels', this.model); }
+        })
       }
       if (this.management.error) ListItem() {
         Text(trError(this.management.error))
@@ -3248,11 +3279,15 @@ export struct SettingsPage {
         }.id('sent.' + binding.value.id)
       }, (binding: BoundRow<ManagementRow>) => binding.key)
       if (!this.management.rows.length && !this.management.loading) ListItem() {
-        Text(tr('empty'))
-          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('bodyUi'))
-          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-          .padding(Tokens.page)
+        PersonaEmptyState({
+          symbol: Symbols.document,
+          title: tr('craft_empty_settings_ledger_title'),
+          message: tr('craft_empty_settings_ledger_hint'),
+          actionLabel: tr('refresh'),
+          compact: true,
+          identity: 'settings.ledger.empty',
+          onAction: () => { void this.management.load('ledger', this.model); }
+        })
       }
       if (Wire.identifier(this.management.data, 'next')) ListItem() { Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('load_more')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('load_more', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('load_more')).bindTips(tr('load_more')).enabled(!this.management.loading).onClick(() => this.management.loadMoreLedger(this.model)) }
       if (this.management.error) ListItem() {
@@ -3817,8 +3852,87 @@ export struct SettingsPage {
           .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor($r('app.color.persona_danger')).padding(Tokens.inset)
       }
+      ListItem() {
+        Column() {
+          Button({ type: ButtonType.Normal }) {
+            Row({ space: Tokens.inset }) {
+              SymbolGlyph($r('sys.symbol.qrcode')).fontSize('18vp').fontColor([Colors.link])
+              Column({ space: 2 }) {
+                Text(tr('net_pair_title'))
+                  .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('cardTitle'))
+                  .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                  .fontColor(Colors.ink)
+                Text(tr('net_pair_entry_subtitle'))
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.secondary)
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              SymbolGlyph(Symbols.expand).fontSize('13vp').fontColor([Colors.tertiary])
+            }
+            .width('100%')
+            .constraintSize({ minHeight: Tokens.controlTouch })
+            .padding({ left: Tokens.page, right: Tokens.page, top: 10, bottom: 10 })
+          }
+          .width('100%')
+          .padding(0)
+          .backgroundColor(Color.Transparent)
+          .onClick(() => { Haptics.selection(); this.postPairingNetworkOpen = true; })
+          .id('settings.diagnostics.post_pairing_network')
+
+          Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
+
+          Button({ type: ButtonType.Normal }) {
+            Row({ space: Tokens.inset }) {
+              SymbolGlyph($r('sys.symbol.waveform_circle')).fontSize('18vp').fontColor([Colors.ai])
+              Column({ space: 2 }) {
+                Text(tr('tapes_roll_title'))
+                  .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('cardTitle'))
+                  .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                  .fontColor(Colors.ink)
+                Text(tr('tapes_roll_dev_subtitle'))
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.secondary)
+              }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+              SymbolGlyph(Symbols.expand).fontSize('13vp').fontColor([Colors.tertiary])
+            }
+            .width('100%')
+            .constraintSize({ minHeight: Tokens.controlTouch })
+            .padding({ left: Tokens.page, right: Tokens.page, top: 10, bottom: 10 })
+          }
+          .width('100%')
+          .padding(0)
+          .backgroundColor(Color.Transparent)
+          .onClick(() => { Haptics.selection(); this.meetingTapesOpen = true; })
+          .id('settings.diagnostics.meeting_tapes')
+        }
+        .width('100%')
+        .clip(true)
+        .backgroundColor(Colors.surface)
+        .borderRadius(PhoneStyle.cardRadius)
+        .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
+        .shadow(PhoneStyle.cardElevation(this.env.dark))
+      }
       ListItem() { Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('refresh')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('refresh', false)]) }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('refresh')).bindTips(tr('refresh')).onClick(() => { Haptics.tap(); if (this.model.connected) this.model.refresh(); else this.model.foregrounded(); this.management.load(this.page, this.model); }) }
     }.width('100%').height('100%').padding({ left: Tokens.page, right: Tokens.page, top: Tokens.inset, bottom: 24 }).backgroundColor(Colors.grouped)
+  }
+
+  @Builder postPairingNetworkSheetBuilder() {
+    PostPairingNetworkSheet({
+      model: this.model,
+      onClose: () => { this.postPairingNetworkOpen = false; }
+    })
+  }
+
+  @Builder meetingTapesSheetBuilder() {
+    MeetingTapesPage({
+      model: this.model,
+      onClose: () => { this.meetingTapesOpen = false; }
+    })
   }
 
   @Builder delegatedPage() {
@@ -3875,6 +3989,10 @@ export struct SettingsPage {
         .bindSheet($$this.mailAddOpen, this.mailAddSheetBuilder(), { height: SheetSize.LARGE, showClose: false, backgroundColor: Colors.sheetBackground })
       Column() {}.width(0).height(0)
         .bindSheet($$this.feishuDocReaderOpen, this.feishuDocReaderSheetBuilder(), { height: SheetSize.LARGE, showClose: false, backgroundColor: Colors.sheetBackground })
+      Column() {}.width(0).height(0)
+        .bindSheet($$this.postPairingNetworkOpen, this.postPairingNetworkSheetBuilder(), { height: SheetSize.LARGE, showClose: false, backgroundColor: Colors.sheetBackground })
+      Column() {}.width(0).height(0)
+        .bindSheet($$this.meetingTapesOpen, this.meetingTapesSheetBuilder(), { height: SheetSize.LARGE, showClose: false, backgroundColor: Colors.sheetBackground })
     }.width('100%').height('100%')
   }
 }

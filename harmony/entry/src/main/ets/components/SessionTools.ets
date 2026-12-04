@@ -1,5 +1,7 @@
 import { pasteboard } from '@kit.BasicServicesKit';
+import { unifiedDataChannel } from '@kit.ArkData';
 import { i18n } from '@kit.LocalizationKit';
+import { serializeCrossPaneDrop } from '../core/DragDropPayload';
 import { FileFindHit, FolderCrumb, commitFilePatch, findWorkspaceFiles, indexWorkspaceFiles, workspaceAgeMinutes, joinedFilePath, parentFolder } from '../models/WorkspaceBrowser';
 import { WorkspacePatch } from './WorkspacePatch';
 import { Symbols } from '../design/Symbols';
@@ -32,6 +34,7 @@ import { gitMarkBadgeLabel, summarizeUnifiedDiff } from '../core/WorkPresentatio
 import { FileInfoSheet } from './FileInfoSheet';
 import { FileEditSheet } from './FileEditSheet';
 import { RichFileContentView } from './RichFileContentView';
+import { PersonaEmptyState } from './PersonaEmptyState';
 import { defaultZipFileName, fileOperationProgressRatio } from '../core/RemoteFileEdit';
 
 const TRANSFER_LIMIT: number = 32 * 1024 * 1024;
@@ -126,12 +129,31 @@ export struct SessionTools {
   private previewCopies: FilePreviewCopy[] = [];
   private folderScroller:Scroller = new Scroller();
   private folderPlacement:string = '';
+  private pathInputFocused: boolean = false;
+  private queryInputFocused: boolean = false;
+  private terminalInputFocused: boolean = false;
   @Event onWorkspaceReady: (workspace: SessionWorkspace | undefined) => void = (_workspace: SessionWorkspace | undefined) => {};
   @Event onOpenLink: (address: string) => void = (_address: string) => {};
+
+  private setToolInputFocus(slot: 'path' | 'query' | 'terminal', focused: boolean): void {
+    const prev = slot === 'path' ? this.pathInputFocused : slot === 'query' ? this.queryInputFocused : this.terminalInputFocused;
+    if (prev === focused) return;
+    if (slot === 'path') this.pathInputFocused = focused;
+    else if (slot === 'query') this.queryInputFocused = focused;
+    else this.terminalInputFocused = focused;
+    if (focused) this.env.enterTextInput();
+    else this.env.leaveTextInput();
+  }
 
   aboutToAppear(): void {
     this.bindWorkspace();
     if (this.initialFile) { this.fileOpen = true; this.workspace.openFile(this.initialFile, this.initialFile.split('/').pop() || this.initialFile); }
+  }
+
+  @Monitor('initialTab') initialTabChanged(): void {
+    if (this.workspace) {
+      this.workspace.selectTab(this.initialTab);
+    }
   }
 
   private bindWorkspace(): void {
@@ -153,6 +175,9 @@ export struct SessionTools {
   }
 
   aboutToDisappear(): void {
+    this.setToolInputFocus('path', false);
+    this.setToolInputFocus('query', false);
+    this.setToolInputFocus('terminal', false);
     this.workspace.hide();
     this.previewPixels?.release(); this.previewPixels = undefined;
     this.onWorkspaceReady(undefined);
@@ -1150,6 +1175,8 @@ export struct SessionTools {
           .fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
           .placeholderFont({size:Tokens.cappedFontVp('secondary', this.env.fontScale, this.isCompact)}).placeholderColor(Colors.secondary).fontColor(Colors.ink)
           .backgroundColor(Colors.control).borderRadius(Tokens.radiusControl)
+          .onFocus(() => this.setToolInputFocus('path', true))
+          .onBlur(() => this.setToolInputFocus('path', false))
           .onChange((v:string) => this.pathDraft=v).onSubmit(() => this.openPath()).id('session.files.path_input')
         Button(tr('open'),{buttonStyle:ButtonStyleMode.TEXTUAL}).constraintSize({minHeight:44}).fontSize(Tokens.typeSize('buttonSecondary', this.isCompact)).minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.navigationTextMaxScale)
           .onClick(() => this.openPath()).id('session.files.open')
@@ -1161,6 +1188,8 @@ export struct SessionTools {
             .placeholderFont({size:Tokens.interfaceFontVp(15, this.env.fontScale)}).placeholderColor(Colors.secondary).fontColor(Colors.ink).searchIcon({size:'15vp'})
             .minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
             .cancelButton({style:CancelButtonStyle.INVISIBLE}).backgroundColor(Color.Transparent).layoutWeight(1)
+            .onFocus(() => this.setToolInputFocus('query', true))
+            .onBlur(() => this.setToolInputFocus('query', false))
             .onChange((v:string) => { this.fileQuery=v; if (v.trim()) this.workspace.loadFileIndex(); }).id('session.files.query')
           if (this.fileQuery.length) {
             Button({type:ButtonType.Normal}) {
@@ -1181,6 +1210,20 @@ export struct SessionTools {
       }.width('100%').id('session.files.find')
     }.padding({left:this.paneHorizontalPadding(),right:this.paneHorizontalPadding(),top:this.paneTopPadding(5),bottom:this.isCompactPane ? 6 : 8}).width('100%')
   }
+  private startFileDrag(event: DragEvent, path: string, name: string, directory: boolean): DragItemInfo {
+    const plain = new unifiedDataChannel.PlainText();
+    plain.textContent = serializeCrossPaneDrop({
+      kind: 'code_file',
+      path: path,
+      name: name,
+      directory: directory,
+      cwd: this.workspace.cwd || this.workspace.currentPath
+    });
+    event.setData(new unifiedDataChannel.UnifiedData(plain));
+    Haptics.tick();
+    return {};
+  }
+
   @Builder fileView() {
     Column() {
       this.folderBar()
@@ -1227,9 +1270,30 @@ export struct SessionTools {
                 }.layoutWeight(1).alignItems(HorizontalAlign.Start)
                 if (hit.directory) SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondary])
               }.width('100%').constraintSize({minHeight:54}).padding({top:15,bottom:15}).backgroundColor(this.phoneSheetHeight !== SheetSize.LARGE ? Colors.listBackground : Colors.canvas)
-            }.onClick(() => this.findHit(hit)).id('session.find.'+hit.relative)
+            }.onClick(() => this.findHit(hit))
+              .draggable(true)
+              .onDragStart((event: DragEvent): DragItemInfo => this.startFileDrag(
+                event,
+                joinedFilePath(this.workspace.currentPath, hit.relative),
+                this.leaf(hit.relative),
+                hit.directory
+              ))
+              .id('session.find.'+hit.relative)
           },(hit:FileFindHit) => hit.relative)
-          if (!this.workspace.findBusy && !this.findRows.length) ListItem() { Text(tr('no_results')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).padding(14) }
+          if (!this.workspace.findBusy && !this.findRows.length) ListItem() {
+            PersonaEmptyState({
+              symbol: Symbols.search,
+              title: tr('craft_empty_search_title'),
+              message: tr('craft_empty_search_hint'),
+              actionLabel: tr('craft_empty_clear_search'),
+              compact: true,
+              identity: 'session.find.empty',
+              onAction: () => {
+                this.fileQuery = '';
+                this.fileSearchField.stopEditing();
+              }
+            })
+          }
           if (this.workspace.findTruncated) ListItem() { Text(tr('session_tools_first_entries')).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).padding(10) }
         } else {
         ForEach(this.shownFileRows, (binding: BoundRow<WorkspaceEntry>) => {
@@ -1238,9 +1302,26 @@ export struct SessionTools {
             if (this.fileSelectMode) this.toggleSelectedFilePath(binding.value.path);
             else this.openEntry(binding.value);
           })
+            .draggable(!this.fileSelectMode)
+            .onDragStart((event: DragEvent): DragItemInfo => this.startFileDrag(
+              event,
+              binding.value.path,
+              binding.value.name,
+              binding.value.directory
+            ))
             .bindContextMenu(this.fileEntryMenu(binding), ResponseType.LongPress).id('session.files.' + binding.value.path)
         }, (binding: BoundRow<WorkspaceEntry>) => binding.key)
-        if (!this.shownFileRows.length && !this.workspace.fileBusy && !this.workspace.fileError) ListItem() { Text(tr('empty')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).padding(14) }
+        if (!this.shownFileRows.length && !this.workspace.fileBusy && !this.workspace.fileError) ListItem() {
+          PersonaEmptyState({
+            symbol: Symbols.folder,
+            title: tr('craft_empty_files_title'),
+            message: tr('craft_empty_files_hint'),
+            actionLabel: tr('refresh'),
+            compact: true,
+            identity: 'session.files.empty',
+            onAction: () => { this.workspace.loadFiles(); }
+          })
+        }
         if (this.workspace.hasMoreEntries) ListItem() { Text(tr('session_tools_first_entries')).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).padding(Tokens.inset) }
         }
       }.divider({strokeWidth:Tokens.divider,startMargin:35,color:Colors.divider}).width('100%').layoutWeight(1).padding({left:this.paneHorizontalPadding(),right:this.paneHorizontalPadding()})
@@ -1917,7 +1998,17 @@ export struct SessionTools {
         }.bindContextMenu(this.gitStashMenu(binding),ResponseType.LongPress).id('session.git.stash.'+Wire.text(binding.value,'oid'))
       },(binding:BoundRow<Record<string,Object>>) => binding.key)
       if (!this.workspace.gitStashes.length && !this.workspace.gitStashBusy && !this.workspace.gitStashError)
-        ListItem() { Text(tr('empty')).fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary')).fontColor(Colors.secondary).padding(16) }
+        ListItem() {
+          PersonaEmptyState({
+            symbol: $r('sys.symbol.archivebox'),
+            title: tr('craft_empty_stashes_title'),
+            message: tr('craft_empty_stashes_hint'),
+            actionLabel: tr('refresh'),
+            compact: true,
+            identity: 'session.git.stashes.empty',
+            onAction: () => { this.workspace.loadGitStashes(); }
+          })
+        }
       ListItem() {
         Button(tr('session_tools_stash_save')).fontSize(Tokens.typeSize('buttonPrimary', this.isCompact)).minFontScale(Tokens.typeMinScale('buttonPrimary')).maxFontScale(Tokens.typeMaxScale('buttonPrimary')).constraintSize({minHeight:Tokens.controlBar}).enabled(this.workspace.canWriteGit() && this.workspace.gitFiles.length>0)
           .onClick(() => this.openGitSheet('stash_push')).id('session.git.new_stash')
@@ -2464,6 +2555,8 @@ export struct SessionTools {
               .layoutWeight(1).constraintSize({ minHeight: 42, maxHeight: 84 }).backgroundColor(Color.Transparent)
               .fontSize(Tokens.typeSize('secondary', this.isCompact)).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
               .placeholderFont({ size: Tokens.cappedFontVp('secondary', this.env.fontScale, this.isCompact) }).fontColor(Colors.ink).placeholderColor(Colors.secondary)
+              .onFocus(() => this.setToolInputFocus('terminal', true))
+              .onBlur(() => this.setToolInputFocus('terminal', false))
               .onChange((value: string) => this.terminalInput = value)
             Button({ type: ButtonType.Circle }) { SymbolGlyph(IconActions.symbol('send')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('send', true)]) }.attributeModifier(ButtonStyles.iconPrimary).accessibilityText(tr('send')).bindTips(tr('send')).onClick(() => { Haptics.tap(); this.sendTerminalInput(); }).enabled(!this.workspace.textKeyBusy)
           }

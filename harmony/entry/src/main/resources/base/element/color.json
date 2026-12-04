@@ -186,7 +186,7 @@
     },
     {
       "name": "persona_teal",
-      "value": "#087F8C"
+      "value": "#077682"
     },
     {
       "name": "persona_dock_warning",
@@ -791,6 +791,46 @@
     {
       "name": "export_card_dark_code_literal",
       "value": "#F0B27B"
+    },
+    {
+      "name": "persona_clay_top_highlight",
+      "value": "#CCFFFFFF"
+    },
+    {
+      "name": "persona_clay_rim",
+      "value": "#73FFFFFF"
+    },
+    {
+      "name": "persona_beautiful_ambient_shadow",
+      "value": "#0A000000"
+    },
+    {
+      "name": "persona_beautiful_key_shadow",
+      "value": "#0E000000"
+    },
+    {
+      "name": "persona_beautiful_card_ring",
+      "value": "#ECEDEF"
+    },
+    {
+      "name": "persona_beautiful_raised_ring",
+      "value": "#E0E2E5"
+    },
+    {
+      "name": "persona_beautiful_specular_top",
+      "value": "#99FFFFFF"
+    },
+    {
+      "name": "persona_beautiful_capsule_specular",
+      "value": "#24FFFFFF"
+    },
+    {
+      "name": "persona_skeleton_base",
+      "value": "#EBECEF"
+    },
+    {
+      "name": "persona_skeleton_shimmer",
+      "value": "#A6FFFFFF"
     }
   ]
 }
