@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/deeplink"
 	"path"
 	"regexp"
 	"slices"
@@ -117,35 +120,23 @@ type ownerScanKey struct {
 	machine     string
 }
 
-// Host is what owner_messages reads through: the assistant's view of the computers, its conversations and the
-// Agents' sessions, their pages, the owner's app sends, and each node's search of its own transcripts.
+// Host is what owner_messages reads through: the assistant's shared base (platform.Base: the machines, their
+// sessions and pages, the nodes' transcript search through Call, the web app's address, the log), and what only the
+// assistant itself can answer.
 type Host interface {
-	// Location is where the owner lives: a date in a window is a midnight there.
-	Location(ctx context.Context) *time.Location
-	// Machines calls each for every computer: its canonical id, its name and whether its node can be reached now.
-	Machines(each func(id, name string, reachable bool))
+	platform.Base
 	// Canonical is the id of the computer id names (one another id was absorbed into: that one).
 	Canonical(id string) string
-	// MachineName is a computer's name, its id when it has none.
-	MachineName(id string) string
 	// PersonaConversations are the owner's own assistant conversations (archived ones too) changed since since, with
 	// their computer set, each titled as the assistant names it; the health space's are left out.
 	PersonaConversations(ctx context.Context, since time.Time) []proto.Session
 	// AgentSessions are a computer's Agent sessions changed since since: no assistant conversation, subagent,
-	// placeholder, deleted session or session working in a space.
+	// placeholder, deleted session or session working in the health space.
 	AgentSessions(machine string, since time.Time) []proto.Session
-	// SessionLinks is how a session is linked in the web app ("" when the hub does not say where that is).
-	SessionLinks(ctx context.Context) func(machine, session string, persona bool) string
-	// SessionItems is the page of at most limit of a session's items before seq before (0: the latest), counted back
-	// from the end, and whether there are older ones.
-	SessionItems(ctx context.Context, machine, session string, before, limit int) ([]proto.Item, bool, error)
-	// OwnerAppInputs calls each for every message the owner's own app sent an Agent since since (#22076).
+	// OwnerAppInputs calls each for every message the owner's own app sent an Agent since since (OwnerInputEvent).
 	OwnerAppInputs(ctx context.Context, since time.Time, each func(at time.Time, machine, session, text string)) error
-	// Senders asks a computer's node which of its sessions sent lines (proto.MethodSessionsSenders).
-	Senders(ctx context.Context, machine string, req proto.SendersRequest) (proto.SendersResult, error)
-	// Session is one of a computer's sessions as its node lists it.
-	Session(machine, session string) (proto.Session, bool)
-	Logf(format string, args ...any)
+	// OwnersOwn says whether the tool call in ctx comes from one of the owner's own conversations.
+	OwnersOwn(ctx context.Context) bool
 }
 
 // Reader answers owner_messages over its host, keeping the last few reads so the pages of one answer come from one
@@ -249,17 +240,31 @@ func (r *Reader) targets(ctx context.Context, machine string, from time.Time) ([
 	want := ""
 	if machine = strings.TrimSpace(machine); machine != "" {
 		canonical := r.host.Canonical(machine)
-		r.host.Machines(func(id, name string, _ bool) {
-			if want == "" && (id == machine || id == canonical || strings.EqualFold(name, machine)) {
-				want = id
+		for _, d := range r.host.Devices(ctx) {
+			if want == "" && (d.ID == machine || d.ID == canonical || strings.EqualFold(d.Name, machine)) {
+				want = d.ID
 			}
-		})
+		}
 		if want == "" {
 			return nil, "", fmt.Errorf("no machine %q (machines_list has them)", machine)
 		}
 	}
 	since := from.Add(-ownerLookback) // a sender's call may come before the window
-	link := r.host.SessionLinks(ctx)
+	web := r.host.WebBase(ctx)
+	link := func(machine, session string, persona bool) string {
+		if persona {
+			return deeplink.Web(web, deeplink.Conversation(session))
+		}
+		return deeplink.Web(web, deeplink.Session(machine, session))
+	}
+	names := map[string]string{}
+	var machines []string
+	for _, d := range r.host.Devices(ctx) {
+		names[d.ID] = cmp.Or(d.Name, d.ID)
+		if want == "" || d.ID == want {
+			machines = append(machines, d.ID)
+		}
+	}
 	var out []ownerTarget
 	seen := map[[2]string]bool{}
 	for _, c := range r.host.PersonaConversations(ctx, since) {
@@ -268,15 +273,9 @@ func (r *Reader) targets(ctx context.Context, machine string, from time.Time) ([
 			continue
 		}
 		seen[[2]string{mid, c.SessionID}] = true
-		out = append(out, ownerTarget{machine: mid, machineName: r.host.MachineName(mid), session: c.SessionID,
+		out = append(out, ownerTarget{machine: mid, machineName: cmp.Or(names[mid], mid), session: c.SessionID,
 			title: c.Title, link: link(mid, c.SessionID, true), persona: true})
 	}
-	var machines []string
-	r.host.Machines(func(id, _ string, _ bool) {
-		if want == "" || id == want {
-			machines = append(machines, id)
-		}
-	})
 	for _, m := range machines {
 		for _, c := range r.host.AgentSessions(m, since) {
 			if seen[[2]string{m, c.SessionID}] {
@@ -287,7 +286,7 @@ func (r *Reader) targets(ctx context.Context, machine string, from time.Time) ([
 			if title == "" || title == "Claude Code" {
 				title = path.Base(c.Cwd)
 			}
-			out = append(out, ownerTarget{machine: m, machineName: r.host.MachineName(m), session: c.SessionID,
+			out = append(out, ownerTarget{machine: m, machineName: names[m], session: c.SessionID,
 				title: title, link: link(m, c.SessionID, false), pane: c.PaneID})
 		}
 	}
@@ -304,11 +303,11 @@ func (r *Reader) scanCached(ctx context.Context, key ownerScanKey, targets []own
 	}
 	r.mu.Unlock()
 	unread := map[string]string{}
-	r.host.Machines(func(id, name string, reachable bool) {
-		if (key.machine == "" || id == key.machine) && !reachable {
-			unread[id] = cmp.Or(name, id)
+	for _, d := range r.host.Devices(ctx) {
+		if (key.machine == "" || d.ID == key.machine) && !d.Reachable {
+			unread[d.ID] = cmp.Or(d.Name, d.ID)
 		}
-	})
+	}
 	sc := ownerScanTargets(ctx, targets, key.from, key.until, r.readPage, unread)
 	r.diskSenders(ctx, sc) // disk.go
 	r.mu.Lock()
@@ -331,8 +330,13 @@ func (r *Reader) scanCached(ctx context.Context, key ownerScanKey, targets []own
 func (r *Reader) readPage(ctx context.Context, machine, session string, before int) (ownerPage, error) {
 	ctx, cancel := context.WithTimeout(ctx, ownerCallTimeout)
 	defer cancel()
-	items, more, err := r.host.SessionItems(ctx, machine, session, before, ownerPageSize)
-	return ownerPage{Items: items, HasMore: more}, err
+	params := map[string]any{"session_id": session, "limit": ownerPageSize, "lazy_images": true}
+	if before > 0 {
+		params["before_seq"] = before
+	}
+	var page ownerPage
+	err := r.host.Call(ctx, machine, assistantwire.DeviceSessionItems, params, &page)
+	return page, err
 }
 
 // ownerScanTargets reads every target's lines in [from, until) and tool calls from ownerLookback before it, a few

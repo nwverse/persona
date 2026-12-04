@@ -107,26 +107,26 @@ func (r *Reader) askDisk(ctx context.Context, machine string, lines []proto.Send
 	defer cancel()
 	for start := 0; start < len(lines); start += proto.SendersMaxLines {
 		batch := lines[start:min(start+proto.SendersMaxLines, len(lines))]
-		res, err := r.host.Senders(ctx, machine, proto.SendersRequest{Lines: batch})
-		if err != nil {
+		var res proto.SendersResult
+		if err := r.host.Call(ctx, machine, proto.MethodSessionsSenders, proto.SendersRequest{Lines: batch}, &res); err != nil {
 			if strings.Contains(err.Error(), "unknown method") {
 				return false, "its node is older than the transcript search"
 			}
-			sc.incomplete = append(sc.incomplete, r.host.MachineName(machine)+": transcript search failed: "+err.Error())
+			sc.incomplete = append(sc.incomplete, r.machineName(ctx, machine)+": transcript search failed: "+err.Error())
 			return false, "the search failed"
 		}
 		for _, m := range res.Senders {
 			who := "a session no longer listed (" + shortID(m.Session) + ")"
-			if c, ok := r.host.Session(machine, m.Session); ok {
-				who = r.host.MachineName(machine) + " / " + c.Cwd
+			if c, ok := r.host.Session(ctx, machine, m.Session); ok {
+				who = r.machineName(ctx, machine) + " / " + c.Cwd
 				if t := strings.TrimSpace(c.Title); t != "" && t != "Claude Code" {
-					who = r.host.MachineName(machine) + " / " + t
+					who = r.machineName(ctx, machine) + " / " + t
 				}
 			}
 			sc.disk.senders[m.Key] = &ownerDiskSender{who: who, tool: m.Tool, pane: m.Pane, delay: time.Duration(m.DelayMS) * time.Millisecond}
 		}
 		if !res.Stats.Complete {
-			sc.incomplete = append(sc.incomplete, r.host.MachineName(machine)+": transcript search incomplete (a transcript was skipped or is still being written); ask again shortly")
+			sc.incomplete = append(sc.incomplete, r.machineName(ctx, machine)+": transcript search incomplete (a transcript was skipped or is still being written); ask again shortly")
 			return false, "its search was incomplete"
 		}
 	}
@@ -136,4 +136,12 @@ func (r *Reader) askDisk(ctx context.Context, machine string, lines []proto.Send
 // shortID is the first 8 characters of an id.
 func shortID(id string) string {
 	return id[:min(len(id), 8)]
+}
+
+// machineName is a computer's name as its device has it, its id when it has none.
+func (r *Reader) machineName(ctx context.Context, id string) string {
+	if d, ok := r.host.Device(ctx, id); ok && d.Name != "" {
+		return d.Name
+	}
+	return id
 }

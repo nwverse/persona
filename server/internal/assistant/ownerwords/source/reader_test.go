@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -277,15 +279,18 @@ func TestOwnerTime(t *testing.T) {
 	}
 }
 
-// fakeHost is a fleet for the tool's tests: computers with the sessions their nodes list, pages served by ownerPages,
-// a node search per computer, and the owner's app sends.
+// fakeHost is a fleet for the tool's tests over platformtest's base: computers with the sessions their nodes list,
+// pages served by ownerPages, a node search per computer, and the owner's app sends; owners says whether a call is
+// the owner's own.
 type fakeHost struct {
+	*platformtest.FakeBase
 	machines []fakeMachine
 	persona  []proto.Session
 	pages    *ownerPages
 	senders  map[string]func(proto.SendersRequest) (proto.SendersResult, error)
 	reads    []string
 	diskAsks []proto.SenderQuery
+	owners   bool
 }
 
 type fakeMachine struct {
@@ -294,22 +299,44 @@ type fakeMachine struct {
 	sessions  []proto.Session
 }
 
-func (h *fakeHost) Location(context.Context) *time.Location { return time.UTC }
-func (h *fakeHost) Machines(each func(id, name string, reachable bool)) {
+// start puts the machines on the base and answers the node calls owner_messages makes.
+func (h *fakeHost) start(t *testing.T) *fakeHost {
+	h.FakeBase = platformtest.NewBase(t)
+	h.SetWebBase("https://persona.example")
+	var devices []assistantwire.Device
 	for _, m := range h.machines {
-		each(m.id, m.name, m.reachable)
+		devices = append(devices, assistantwire.Device{ID: m.id, Name: m.name, Online: m.reachable, Reachable: m.reachable})
+		h.SetSessions(m.id, m.sessions...)
 	}
-}
-func (h *fakeHost) Canonical(id string) string { return id }
-func (h *fakeHost) MachineName(id string) string {
-	for _, m := range h.machines {
-		if m.id == id {
-			return m.name
+	h.SetDevices(devices...)
+	h.HandleCalls(func(ctx context.Context, machine, method string, params any) (any, error) {
+		switch method {
+		case assistantwire.DeviceSessionItems:
+			p := params.(map[string]any)
+			session, _ := p["session_id"].(string)
+			before, _ := p["before_seq"].(int)
+			h.reads = append(h.reads, machine+"/"+session)
+			return h.pages.read(ctx, machine, session, before)
+		case proto.MethodSessionsSenders:
+			req := params.(proto.SendersRequest)
+			if !req.Valid() {
+				return nil, errors.New("invalid request")
+			}
+			h.diskAsks = append(h.diskAsks, req.Lines...)
+			if f := h.senders[machine]; f != nil {
+				return f(req)
+			}
+			return nil, errors.New("unknown method " + method)
 		}
-	}
-	return id
+		return nil, errors.New("unknown method " + method)
+	})
+	return h
 }
-func (h *fakeHost) PersonaConversations(context.Context, time.Time) []proto.Session { return h.persona }
+
+func (h *fakeHost) Canonical(id string) string { return id }
+func (h *fakeHost) PersonaConversations(context.Context, time.Time) []proto.Session {
+	return h.persona
+}
 func (h *fakeHost) AgentSessions(machine string, since time.Time) []proto.Session {
 	var out []proto.Session
 	for _, m := range h.machines {
@@ -321,40 +348,10 @@ func (h *fakeHost) AgentSessions(machine string, since time.Time) []proto.Sessio
 	}
 	return out
 }
-func (h *fakeHost) SessionLinks(context.Context) func(machine, session string, persona bool) string {
-	return func(machine, session string, _ bool) string {
-		return "https://persona.example/s/" + machine + "/" + session
-	}
-}
-func (h *fakeHost) SessionItems(ctx context.Context, machine, session string, before, _ int) ([]proto.Item, bool, error) {
-	h.reads = append(h.reads, machine+"/"+session)
-	p, err := h.pages.read(ctx, machine, session, before)
-	return p.Items, p.HasMore, err
-}
 func (h *fakeHost) OwnerAppInputs(context.Context, time.Time, func(time.Time, string, string, string)) error {
 	return nil
 }
-func (h *fakeHost) Senders(_ context.Context, machine string, req proto.SendersRequest) (proto.SendersResult, error) {
-	if !req.Valid() {
-		return proto.SendersResult{}, errors.New("invalid request")
-	}
-	h.diskAsks = append(h.diskAsks, req.Lines...)
-	if f := h.senders[machine]; f != nil {
-		return f(req)
-	}
-	return proto.SendersResult{}, errors.New("unknown method " + proto.MethodSessionsSenders)
-}
-func (h *fakeHost) Session(machine, session string) (proto.Session, bool) {
-	for _, m := range h.machines {
-		for _, c := range m.sessions {
-			if m.id == machine && c.SessionID == session {
-				return c, true
-			}
-		}
-	}
-	return proto.Session{}, false
-}
-func (h *fakeHost) Logf(string, ...any) {}
+func (h *fakeHost) OwnersOwn(context.Context) bool { return h.owners }
 
 // The tool end to end over a fake fleet: every computer's Agent sessions changed since the window began are read, an
 // offline computer is listed as unread, a node that finds a gone lane on its disk names it, an older node leaves its
@@ -365,7 +362,7 @@ func TestOwnerMessagesTool(t *testing.T) {
 	in := from.Add(36 * time.Hour)
 	words := "Check the login redirect on the staging server first."
 	fromGoneLane := "Then run the web build and send me the screenshots."
-	h := &fakeHost{
+	h := (&fakeHost{owners: true,
 		machines: []fakeMachine{
 			{id: "mac", name: "Mac", reachable: true, sessions: []proto.Session{
 				{SessionID: "web", Title: "Web", Cwd: "/home/u/code/web", UpdatedAt: in, PaneID: "w1:p2"},
@@ -395,7 +392,7 @@ func TestOwnerMessagesTool(t *testing.T) {
 				return res, nil
 			},
 		},
-	}
+	}).start(t)
 	r := New(h)
 	call := func(args map[string]any) ownerResult {
 		t.Helper()

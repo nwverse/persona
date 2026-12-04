@@ -1197,7 +1197,7 @@ func (Module) Name() seam.ModuleName { return seam.NewModuleName("saved") }
   passed every check `Service.tool` runs first (availability, visibility, guards, the caller in the context). Only
   the answer moves: the tool's description stays in `internal/prompts` and its place in the assistant's list in
   `toolNames`. The component holds its state in its registration's closure, so the `Service` keeps no field for it;
-  the first is owner_messages (`server/internal/assistant/owner_messages_wire.go`, #22324).
+  the first is owner_messages (`server/internal/assistant/owner_agent_words.go`, #22324).
 - **Settled turn.** `Kernel.TurnSettled(func(ctx, agentref.Ref))`: `turnEnded` parses the session once with
   `agentrefadapt.FromWire` and, inside its `!meeting` branch, runs the hooks after the settle delay
   (`server/internal/assistant/seam_slots.go`). Ids that name no session run no hook and are logged as they came: that
