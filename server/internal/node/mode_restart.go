@@ -488,6 +488,12 @@ func (n *Node) restartInMode(ctx context.Context, id, mode string) error {
 	if why := n.switchBusy(ctx, id); why != "" {
 		return errRestartLater
 	}
+	// The Allow All restart resumes the same profile after quitting this process. Run the same
+	// pre-start sign-in gate here, before the quit, so an authoritative signed-out profile leaves
+	// the running session untouched instead of destroying it and then refusing the resume.
+	if err := n.claudeStartSignInRefusal(ctx, own, execution); err != nil {
+		return err
+	}
 	row := proto.Session{SessionID: id, Cwd: cwd, Launcher: own, Agent: "claude", Status: proto.StatusIdle, Starting: true,
 		StartedByPersona: had, UpdatedAt: time.Now().UTC(), WorkspaceID: a.WorkspaceID, PermissionMode: r.mode, BypassPending: true}
 	if !n.switches().begin(id, row) {

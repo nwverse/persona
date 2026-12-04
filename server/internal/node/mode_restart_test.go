@@ -26,6 +26,7 @@ func restartTyped(f *fakeHerdr) string {
 // resuming the same conversation on its own launcher with --permission-mode bypassPermissions. No tab is opened or
 // closed, and the row is listed as starting meanwhile.
 func TestBypassRestartsAnIdleAgentInIt(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
 	knownProcess(t, n, 4101)
 	quitsToShell(f, cwd)
@@ -57,6 +58,7 @@ func TestBypassRestartsAnIdleAgentInIt(t *testing.T) {
 // While the agent works the restart waits: nothing is pressed or typed (the running tool call goes on), the row says
 // the restart waits, and once the turn is over the session list starts it.
 func TestBypassRestartWaitsForTheTurnToEnd(t *testing.T) {
+	useSignedInClaudeProbe(t)
 	n, f, _, cwd, _ := switchNode(t, proto.StatusWorking, nil)
 	knownProcess(t, n, 4101)
 	f.reset()

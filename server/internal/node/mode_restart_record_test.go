@@ -120,6 +120,7 @@ func TestPickingTheModeItRunsInCancelsAWaitingRestart(t *testing.T) {
 // picked for exited or it waited too long.
 func TestModeRestartOutcomesAreReported(t *testing.T) {
 	t.Run("done", func(t *testing.T) {
+		useSignedInClaudeProbe(t)
 		n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, nil)
 		knownProcess(t, n, 4101)
 		events := modeRestartEvents(t, n)
