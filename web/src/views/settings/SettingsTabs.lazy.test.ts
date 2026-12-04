@@ -57,6 +57,12 @@ describe("Settings loading boundaries", () => {
     expect(settings).toMatch(/const Integrations = lazyPage\(\(\) => import\("\.\/settings\/Integrations"\)\.then\(\(m\) => m\.Integrations\)\)/);
   });
 
+  it("loads extension UI when a launcher's extension sections mount", () => {
+    const settings = readFileSync(new URL("../Settings.tsx", import.meta.url), "utf8");
+    expect(settings).not.toMatch(/^import\s+[^;]*from\s+["']\.\/settings\/ExtensionView["']/m);
+    expect(settings).toContain('lazyPage(() => import("./settings/ExtensionView").then((m) => m.LauncherExtensionSections))');
+  });
+
   it("loads the catalog, market item, and market management only through lazy routes", () => {
     const integrations = readFileSync(new URL("./Integrations.tsx", import.meta.url), "utf8");
     for (const name of ["MarketCatalog", "MarketItem", "Markets"]) {
