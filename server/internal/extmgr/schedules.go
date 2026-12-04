@@ -357,16 +357,22 @@ func (s *scheduler) reconcile(ctx context.Context) {
 
 // scheduleExtensionRunnable re-checks the live registry for one extension id at the arm decision point. It
 // applies the same runnable gates as reconcile's snapshot walk (enabled, no compatibility/package Problem, a
-// manifest that speaks the process protocol and setup complete) and returns false when the id is gone — the
-// uninstall/rename case where the Change hook has deleted or is about to delete the rows. It reads a stable
-// snapshot under the registry lock, so it is safe against concurrent Record/Manifest mutations.
+// manifest that speaks the process protocol and setup complete) and returns false when the exact id slot is gone —
+// the uninstall case where the Change hook has deleted the rows.
+//
+// It reads the EXACT slot with SnapshotExact, never Registry.Snapshot: a committed rename keeps the old public id
+// as an alias on the new record (Record.Aliases; extension/identity.go canonicalizes aliases), so Snapshot(oldID)
+// would return the renamed successor and pass the gates even though the stale job's key is the retired old id.
+// Arming that key would recreate the old-id rows the rename hook just deleted (the round-4 #22929 finding). The
+// explicit Record.ID check makes the identity mismatch explicit for any map key that is not the record's canonical
+// id. It reads a stable snapshot under the registry lock, so it is safe against concurrent Record/Manifest mutations.
 func (s *scheduler) scheduleExtensionRunnable(ctx context.Context, extID string) bool {
 	ps := s.h.extensions
 	if ps == nil || ps.reg == nil {
 		return false
 	}
-	p := ps.reg.Snapshot(extID)
-	if p == nil {
+	p := ps.reg.SnapshotExact(extID)
+	if p == nil || p.Record.ID != extID {
 		return false
 	}
 	if !p.Record.Enabled || p.Problem != "" || p.Manifest == nil || !p.Manifest.Runtime.SpeaksRPC() {
