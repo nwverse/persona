@@ -272,6 +272,16 @@ func (s *Service) holdPushesFor(ctx context.Context, id string, hold supervision
 	}
 	previous, existed := b.holds[id]
 	hold.At = time.Now().UTC()
+	// A retry keeps the delivery ID even if a node already took the first send.
+	// Keep decisions made during that delivery while replacing its attempt timestamp.
+	if hold.RelayID != "" {
+		for _, prior := range [...]supervisionHold{previous, b.pendingHolds[id]} {
+			if prior.RelayID == hold.RelayID && prior.active(hold.At) {
+				hold.PushReleased = hold.PushReleased || prior.PushReleased
+				hold.Visible = hold.Visible || prior.Visible
+			}
+		}
+	}
 	b.holds[id] = hold
 	b.holdsDirty = true
 	if err := s.saveSupervisionHoldsLocked(ctx); err != nil {

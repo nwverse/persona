@@ -132,7 +132,8 @@ Dropping a quiet wrapper alone leaves two leaks: `task`, `routed` and `answered`
 A queued send is intent to start an exchange. The running supervision delivery retains its exact relay identity
 after releasing the conversation-wide push hold. Once a competing input exists, check the latest live transcript
 before accepting a silent finish or suppressing a completion. A working session can run consecutive turns without
-a stopped row between them. A user item already absorbed mid-turn belongs to the user.
+a stopped row between them. A user item already absorbed mid-turn belongs to the user. Retrying the same relay ID
+keeps its push release and user-facing promotion through the next delivery attempt.
 
 ## Refusal fallback is session state, not a model setting (#2203)
 

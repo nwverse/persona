@@ -298,6 +298,84 @@ func TestLogicalSupervisionFinishAfterUnconfirmedSend(t *testing.T) {
 	}
 }
 
+func TestQueuedOwnerInputSupervisionRelayRetry(t *testing.T) {
+	const machine, session = "server", "conv1"
+	for _, tc := range []struct {
+		name                    string
+		confirm, promote, fresh bool
+	}{
+		{name: "pending"},
+		{name: "confirmed before retry", confirm: true},
+		{name: "promoted before retry", promote: true},
+		{name: "different relay", promote: true, fresh: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			s, f := newQuietServiceOn(t, &memStore{})
+			msg := relayMsg{Tool: superviseTool, Text: "Check the example task.", At: time.Now()}
+			f.mu.Lock()
+			f.failAssistant = context.DeadlineExceeded
+			f.mu.Unlock()
+			if err := s.tryDirectRelay(ctx, machine, session, &msg); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("first delivery should be unconfirmed: %v", err)
+			}
+			s.UserSpoke(ctx, SessionRef{MachineID: machine, SessionID: session})
+			if tc.confirm {
+				f.mu.Lock()
+				f.items = []proto.Item{{Seq: 1, Role: "user", Kind: proto.KindText,
+					Text: prompts.RelayMessageText(msg.Text, msg.source(), msg.OnceID)}}
+				f.mu.Unlock()
+				if _, err := s.toolSupervisionFinish(ctx, session, silentSupervisionFinish); err != nil {
+					t.Fatalf("late transcript echo should restore the hold: %v", err)
+				}
+			}
+			if tc.promote {
+				if err := s.promoteSupervision(session); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.fresh {
+				msg = relayMsg{Tool: superviseTool, Text: "Check a separate example task.", At: time.Now()}
+			}
+			if n := s.queueRelay(session, msg); n != 1 {
+				t.Fatalf("queued deliveries = %d, want 1", n)
+			}
+			s.relays.mu.Lock()
+			head := s.relays.st.Queue[session][0]
+			s.relays.mu.Unlock()
+			f.mu.Lock()
+			f.failAssistant = nil
+			f.mu.Unlock()
+			if _, wait, err := s.tryQueuedRelay(ctx, machine, session, &head); err != nil || wait != 0 {
+				t.Fatalf("queued delivery should be confirmed: wait %v, error %v", wait, err)
+			}
+			if got := s.supervising(session); got != tc.fresh {
+				t.Errorf("conversation-wide push hold after delivery = %t, want %t", got, tc.fresh)
+			}
+			if _, err := s.toolSupervisionFinish(ctx, session, silentSupervisionFinish); (err != nil) != (tc.promote && !tc.fresh) {
+				t.Errorf("silent finish of the supervision delivery = %v", err)
+			}
+			if tc.fresh {
+				return
+			}
+
+			// The next input can appear without a stopped row between the two turns.
+			f.mu.Lock()
+			sent := f.sentItems[session]
+			f.items = []proto.Item{sent[len(sent)-1], {Seq: 2, Role: "user", Kind: proto.KindText, Text: "Show my result."}}
+			delete(f.sentItems, session)
+			f.mu.Unlock()
+			if _, err := s.toolSupervisionFinish(ctx, session, silentSupervisionFinish); err == nil {
+				t.Error("the retried delivery let the owner turn finish silently")
+			}
+			end := s.endSupervisionTurn(ctx, session, time.Now(), false)
+			if s.endedSupervisionMatches(ctx, session, end) {
+				t.Error("the retried delivery could suppress the owner's completion push")
+			}
+		})
+	}
+}
+
 // The same words from another conversation are not this relay's line: a try in doubt stays queued.
 func TestRelayInDoubtSameWordsFromAnotherConversationIsNotIt(t *testing.T) {
 	s, f := newQuietService(t)
