@@ -105,97 +105,101 @@ export struct OnboardingChecklist {
     return Colors.working;
   }
 
+  @Builder stepDualShadowUnderlay() {
+    CraftDualShadowUnderlay({
+      radius: Tokens.radiusCard,
+      fillColor: Colors.card(this.fromSettings),
+      tier: 'card'
+    })
+  }
+
+  @Builder stepSpecularTopRim() {
+    CraftSpecularTopRim({ radius: Tokens.radiusCard })
+  }
+
   @Builder stepRow(step: OnboardingChecklistStep) {
-    Stack({ alignContent: Alignment.Top }) {
-      CraftDualShadowUnderlay({
-        radius: Tokens.radiusCard,
-        fillColor: Colors.card(this.fromSettings),
-        tier: 'card'
-      })
-      Row({ space: Tokens.spaceM }) {
-        Stack({ alignContent: Alignment.Center }) {
-          SymbolGlyph(this.stepSymbol(step))
-            .fontSize('20vp')
-            .fontColor([this.stepTint(step)])
-            .accessibilityLevel('no')
-        }
-        .width(28)
-        .height(28)
-        .flexShrink(0)
-
-        Column({ space: Tokens.spaceXs }) {
-          Text(tr(step.titleKey))
-            .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('secondary'))
-            .maxFontScale(Tokens.typeMaxScale('secondary'))
-            .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
-            .fontWeight(600)
-            .fontColor(Colors.ink)
-            .width('100%')
-
-          Text(onboardingStepDetail(step))
-            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('caption'))
-            .maxFontScale(Tokens.typeMaxScale('caption'))
-            .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
-            .fontColor(step.status === 'problem' ? Colors.danger : Colors.secondary)
-            .width('100%')
-
-          if (step.action !== null && step.status !== 'done') {
-            Button({ type: ButtonType.Capsule }) {
-              Text(tr(step.actionLabelKey))
-                .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('buttonSecondary'))
-                .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
-                .fontWeight(FontWeight.Medium)
-                .fontColor(step.blocking ? Colors.onAction : Colors.link)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-            }
-            .constraintSize({ minHeight: Tokens.controlBar })
-            .padding({ left: Tokens.spaceL, right: Tokens.spaceL, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
-            .backgroundColor(step.blocking ? Colors.action : Colors.control)
-            .border({
-              width: PhoneStyle.surfaceEdgeWidth(0.5),
-              color: step.blocking ? PhoneStyle.specularTopRimColor(true) : PhoneStyle.floatingBorder(this.env.dark),
-              radius: Tokens.radiusCapsule
-            })
-            .scale(ButtonStyles.springScale(this.pressedActionId === step.id))
-            .animation(Motion.release(this.env.reduceMotion))
-            .onTouch((event: TouchEvent) => {
-              ButtonStyles.handlePressTouch(event, (pressed: boolean) => {
-                this.pressedActionId = pressed ? step.id : '';
-              });
-            })
-            .margin({ top: Tokens.spaceXs })
-            .accessibilityText(tr(step.titleKey) + ' · ' + tr(step.actionLabelKey))
-            .onClick(() => {
-              Haptics.tap();
-              if (step.action !== null) {
-                this.onStepAction(step.action);
-              }
-            })
-            .id('onboarding.step.action.' + step.id)
-          }
-        }
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start)
+    Row({ space: Tokens.spaceM }) {
+      Stack({ alignContent: Alignment.Center }) {
+        SymbolGlyph(this.stepSymbol(step))
+          .fontSize('20vp')
+          .fontColor([this.stepTint(step)])
+          .accessibilityLevel('no')
       }
-      .width('100%')
-      .padding(Tokens.spaceM)
-      .alignItems(VerticalAlign.Top)
-      .backgroundColor(Colors.card(this.fromSettings))
-      .borderRadius(Tokens.radiusCard)
-      .border({
-        width: PhoneStyle.surfaceEdgeWidth(0.5),
-        color: PhoneStyle.cardBorder(this.env.dark),
-        radius: Tokens.radiusCard
-      })
-      .shadow(PhoneStyle.cardElevation(this.env.dark))
+      .width(28)
+      .height(28)
+      .flexShrink(0)
 
-      CraftSpecularTopRim({ radius: Tokens.radiusCard })
+      Column({ space: Tokens.spaceXs }) {
+        Text(tr(step.titleKey))
+          .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
+          .fontWeight(600)
+          .fontColor(Colors.ink)
+          .width('100%')
+
+        Text(onboardingStepDetail(step))
+          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .lineHeight(Tokens.typeLineHeightVp('caption', this.env.fontScale, this.env.isCompactSlab))
+          .fontColor(step.status === 'problem' ? Colors.danger : Colors.secondary)
+          .width('100%')
+
+        if (step.action !== null && step.status !== 'done') {
+          Button({ type: ButtonType.Capsule }) {
+            Text(tr(step.actionLabelKey))
+              .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+              .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+              .fontWeight(FontWeight.Medium)
+              .fontColor(step.blocking ? Colors.onAction : Colors.link)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceL, right: Tokens.spaceL, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+          .backgroundColor(step.blocking ? Colors.action : Colors.control)
+          .border({
+            width: PhoneStyle.surfaceEdgeWidth(0.5),
+            color: step.blocking ? PhoneStyle.specularTopRimColor(true) : PhoneStyle.floatingBorder(this.env.dark),
+            radius: Tokens.radiusCapsule
+          })
+          .scale(ButtonStyles.springScale(this.pressedActionId === step.id))
+          .animation(Motion.release(this.env.reduceMotion))
+          .onTouch((event: TouchEvent) => {
+            ButtonStyles.handlePressTouch(event, (pressed: boolean) => {
+              this.pressedActionId = pressed ? step.id : '';
+            });
+          })
+          .margin({ top: Tokens.spaceXs })
+          .accessibilityText(tr(step.titleKey) + ' · ' + tr(step.actionLabelKey))
+          .onClick(() => {
+            Haptics.tap();
+            if (step.action !== null) {
+              this.onStepAction(step.action);
+            }
+          })
+          .id('onboarding.step.action.' + step.id)
+        }
+      }
+      .layoutWeight(1)
+      .alignItems(HorizontalAlign.Start)
     }
     .width('100%')
+    .padding(Tokens.spaceM)
+    .alignItems(VerticalAlign.Top)
+    .backgroundColor(Colors.card(this.fromSettings))
+    .background(this.stepDualShadowUnderlay)
+    .overlay(this.stepSpecularTopRim(), { align: Alignment.Top })
+    .borderRadius(Tokens.radiusCard)
+    .border({
+      width: PhoneStyle.surfaceEdgeWidth(0.5),
+      color: PhoneStyle.cardBorder(this.env.dark),
+      radius: Tokens.radiusCard
+    })
+    .shadow(PhoneStyle.cardElevation(this.env.dark))
     .id('onboarding.step.' + step.id)
   }
 
@@ -362,6 +366,7 @@ export struct OnboardingChecklist {
 export struct ChecklistSettingsRow {
   @Require @Param model: ClientModel;
   @Param elevated: boolean = false;
+  @Param refreshRevision: number = 0;
   @Event onOpen: () => void = () => {};
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private pressed: boolean = false;
@@ -370,13 +375,13 @@ export struct ChecklistSettingsRow {
 
   aboutToAppear(): void { this.loadPersistence(); }
 
-  @Monitor('model.profile', 'model.connected')
+  @Monitor('model.profile', 'model.connected', 'refreshRevision')
   scopeChanged(): void { this.loadPersistence(); }
 
   private loadPersistence(): void {
     const rev = ++this.loadRevision;
-    if (!this.model.profile.id) {
-      this.persistence = defaultOnboardingPersistence();
+    this.persistence = defaultOnboardingPersistence();
+    if (!this.model.profile?.id || typeof this.model.captureView !== 'function') {
       return;
     }
     const lease = this.model.captureView(ONBOARDING_VIEW_STORAGE_KEY);
@@ -396,84 +401,88 @@ export struct ChecklistSettingsRow {
     return tr('craft_onboarding_settings_summary');
   }
 
+  @Builder rowDualShadowUnderlay() {
+    CraftDualShadowUnderlay({
+      radius: PhoneStyle.cardRadius,
+      fillColor: Colors.card(this.elevated),
+      tier: 'card'
+    })
+  }
+
+  @Builder rowSpecularTopRim() {
+    CraftSpecularTopRim({ radius: PhoneStyle.cardRadius })
+  }
+
   build() {
     if (this.state.showSettingsRow) {
-      Stack({ alignContent: Alignment.Top }) {
-        CraftDualShadowUnderlay({
-          radius: PhoneStyle.cardRadius,
-          fillColor: Colors.card(this.elevated),
-          tier: 'card'
-        })
-        Button({ type: ButtonType.Normal }) {
-          Row({ space: Tokens.spaceM }) {
-            Stack({ alignContent: Alignment.Center }) {
-              SymbolGlyph($r('sys.symbol.list_checkmark'))
-                .fontSize('18vp')
-                .fontColor([Colors.working])
-                .accessibilityLevel('no')
-            }
-            .width(34)
-            .height(34)
-            .borderRadius(Tokens.radiusControl)
-            .backgroundColor(Colors.workingWash)
-            .flexShrink(0)
-
-            Column({ space: Tokens.spaceXxs }) {
-              Text(tr('craft_onboarding_steps_left').replace('{count}', String(this.state.remainingCount)))
-                .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('cardTitle'))
-                .maxFontScale(Tokens.typeMaxScale('cardTitle'))
-                .fontWeight(600)
-                .fontColor(Colors.ink)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-              Text(this.summaryText())
-                .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('label'))
-                .maxFontScale(Tokens.typeMaxScale('label'))
-                .fontColor(Colors.secondary)
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-            }
-            .layoutWeight(1)
-            .alignItems(HorizontalAlign.Start)
-
-            SymbolGlyph(Symbols.expand)
-              .fontSize('13vp')
-              .fontColor([Colors.tertiary])
+      Button({ type: ButtonType.Normal }) {
+        Row({ space: Tokens.spaceM }) {
+          Stack({ alignContent: Alignment.Center }) {
+            SymbolGlyph($r('sys.symbol.list_checkmark'))
+              .fontSize('18vp')
+              .fontColor([Colors.working])
               .accessibilityLevel('no')
           }
-          .width('100%')
-          .padding({ left: 14, right: 14, top: 12, bottom: 12 })
-          .constraintSize({ minHeight: PhoneStyle.groupedRowHeight(this.env.fontScale) })
+          .width(34)
+          .height(34)
+          .borderRadius(Tokens.radiusControl)
+          .backgroundColor(Colors.workingWash)
+          .flexShrink(0)
+
+          Column({ space: Tokens.spaceXxs }) {
+            Text(tr('craft_onboarding_steps_left').replace('{count}', String(this.state.remainingCount)))
+              .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('cardTitle'))
+              .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+              .fontWeight(600)
+              .fontColor(Colors.ink)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text(this.summaryText())
+              .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('label'))
+              .maxFontScale(Tokens.typeMaxScale('label'))
+              .fontColor(Colors.secondary)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+
+          SymbolGlyph(Symbols.expand)
+            .fontSize('13vp')
+            .fontColor([Colors.tertiary])
+            .accessibilityLevel('no')
         }
         .width('100%')
-        .padding(0)
-        .backgroundColor(this.pressed ? Colors.pressOverlay : Colors.card(this.elevated))
-        .borderRadius(PhoneStyle.cardRadius)
-        .border({
-          width: PhoneStyle.surfaceEdgeWidth(0.5),
-          color: PhoneStyle.cardBorder(this.env.dark),
-          radius: PhoneStyle.cardRadius
-        })
-        .shadow(PhoneStyle.cardElevation(this.env.dark))
-        .scale(ButtonStyles.springScale(this.pressed))
-        .animation(Motion.release(this.env.reduceMotion))
-        .onTouch((event: TouchEvent) => {
-          ButtonStyles.handlePressTouch(event, (pressed: boolean) => { this.pressed = pressed; });
-        })
-        .accessibilityGroup(true)
-        .accessibilityText(tr('craft_onboarding_steps_left').replace('{count}', String(this.state.remainingCount)) + ' · ' + this.summaryText())
-        .onClick(() => {
-          Haptics.tap();
-          this.onOpen();
-        })
-        .id('settings.checklist')
-
-        CraftSpecularTopRim({ radius: PhoneStyle.cardRadius })
+        .padding({ left: 14, right: 14, top: 12, bottom: 12 })
+        .constraintSize({ minHeight: PhoneStyle.groupedRowHeight(this.env.fontScale) })
       }
       .width('100%')
+      .padding(0)
       .margin({ bottom: 12 })
+      .backgroundColor(this.pressed ? Colors.pressOverlay : Colors.card(this.elevated))
+      .background(this.rowDualShadowUnderlay)
+      .overlay(this.rowSpecularTopRim(), { align: Alignment.Top })
+      .borderRadius(PhoneStyle.cardRadius)
+      .border({
+        width: PhoneStyle.surfaceEdgeWidth(0.5),
+        color: PhoneStyle.cardBorder(this.env.dark),
+        radius: PhoneStyle.cardRadius
+      })
+      .shadow(PhoneStyle.cardElevation(this.env.dark))
+      .scale(ButtonStyles.springScale(this.pressed))
+      .animation(Motion.release(this.env.reduceMotion))
+      .onTouch((event: TouchEvent) => {
+        ButtonStyles.handlePressTouch(event, (pressed: boolean) => { this.pressed = pressed; });
+      })
+      .accessibilityGroup(true)
+      .accessibilityText(tr('craft_onboarding_steps_left').replace('{count}', String(this.state.remainingCount)) + ' · ' + this.summaryText())
+      .onClick(() => {
+        Haptics.tap();
+        this.onOpen();
+      })
+      .id('settings.checklist')
     }
   }
 }

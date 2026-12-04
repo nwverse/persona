@@ -17,6 +17,32 @@ export interface HubReadinessStepInput {
   readonly title?: string;
   readonly detail?: string;
   readonly machine?: string;
+  readonly machineName?: string;
+}
+
+/**
+ * Resolves a human-friendly machine display name for a Hub readiness step,
+ * never falling back to a raw machine ID (e.g. "node_...") or numeric count.
+ */
+export function resolveHubReadinessMachineName(
+  stepMachineId: string,
+  topMachineId: string,
+  topMachineName: string,
+  lookupMachineName?: (id: string) => string,
+  fallbackName: string = ''
+): string {
+  const cleanStepId = (stepMachineId || '').trim();
+  const cleanTopId = (topMachineId || '').trim();
+  const cleanTopName = (topMachineName || '').trim();
+  if (cleanStepId && cleanTopId && cleanStepId === cleanTopId && cleanTopName) {
+    return cleanTopName;
+  }
+  if (cleanStepId && typeof lookupMachineName === 'function') {
+    const resolved = (lookupMachineName(cleanStepId) || '').trim();
+    if (resolved && resolved !== cleanStepId) return resolved;
+  }
+  if (cleanTopName) return cleanTopName;
+  return (fallbackName || '').trim();
 }
 
 export interface OnboardingReadinessSnapshot {
@@ -183,9 +209,9 @@ export function computeOnboardingReadiness(
   } else {
     computerStatus = 'todo';
   }
-  const machineLabel = (hubComputer?.machine || snapshot.firstMachineName || '').trim();
+  const machineLabel = (hubComputer?.machineName || snapshot.firstMachineName || '').trim();
   const computerDetailKey = computerStatus === 'done'
-    ? 'craft_onboarding_step_computer_done'
+    ? (machineLabel ? 'craft_onboarding_step_computer_done' : 'craft_onboarding_step_computer_done_generic')
     : computerStatus === 'problem'
       ? (machineLabel ? 'craft_onboarding_step_computer_offline_named' : 'craft_onboarding_step_computer_offline')
       : 'craft_onboarding_step_computer_todo';
@@ -194,7 +220,7 @@ export function computeOnboardingReadiness(
     titleKey: 'craft_onboarding_step_computer_title',
     detailKey: computerDetailKey,
     customDetail: computerStatus === 'done' ? '' : (hubComputer?.detail || hubComputer?.title || '').trim(),
-    detailArg: machineLabel || String(snapshot.onlineMachineCount),
+    detailArg: machineLabel,
     status: computerStatus,
     blocking: true,
     action: computerStatus === 'done' ? null : 'devices',

@@ -180,6 +180,8 @@ export struct InteractionDecisionForm {
   @Local formValues: Record<string, Object> = Wire.payload([], []);
   private cachedDiffKey: string = '';
   private cachedDiffValue: PermissionDiff | undefined = undefined;
+  private cachedStepperKey: string = '';
+  private cachedStepperQuestions: ApprovalStepperQuestion[] = [];
 
   aboutToAppear(): void { this.resetForm(); if (this.draft && this.draft.id === this.request.id && this.draft.raw === this.request.raw && this.draft.owns(this.draftSession)) { const text: Record<string, string> = {}, picks: Record<string, string[]> = {}; Object.keys(this.draft.text).forEach((key: string) => text[key] = this.draft!.text[key]); Object.keys(this.draft.picks).forEach((key: string) => picks[key] = this.draft!.picks[key].slice()); this.textValues = text; this.questionPicks = picks; } }
   aboutToDisappear(): void { this.fullPlan=false; if (interactionScreenSecret(this.request)) this.screenText = ''; if (this.draft && this.draft.id === this.request.id && this.draft.raw === this.request.raw) this.draft.save(this.textValues, this.questionPicks, this.draftSession); }
@@ -869,12 +871,16 @@ export struct InteractionDecisionForm {
   }
 
   private usesBeautifulQuestionStepper(): boolean {
-    return this.model.style === 'beautiful' && !this.readOnly && this.request.kind === 'question' &&
-      this.request.fields.length > 0 && !this.isSecretCard();
+    return this.model.style === 'beautiful' && !this.readOnly && !this.deferred &&
+      this.request.kind === 'question' && this.request.fields.length > 0 && !this.isSecretCard();
   }
 
   private beautifulStepperQuestions(): ApprovalStepperQuestion[] {
-    return this.request.fields.map((field: DecisionField): ApprovalStepperQuestion => {
+    const cacheKey = this.request.id + '|' + this.request.raw;
+    if (this.cachedStepperKey === cacheKey && this.cachedStepperQuestions.length > 0) {
+      return this.cachedStepperQuestions;
+    }
+    const built = this.request.fields.map((field: DecisionField): ApprovalStepperQuestion => {
       const recommended = this.recommendedChoicesFor(field.key);
       const choices: ApprovalStepperChoice[] = this.questionChoices(field).map((choice: InteractionChoice, idx: number): ApprovalStepperChoice => ({
         key: choice.key || String(idx),
@@ -892,6 +898,9 @@ export struct InteractionDecisionForm {
         allowsCustom: true
       };
     });
+    this.cachedStepperKey = cacheKey;
+    this.cachedStepperQuestions = built;
+    return built;
   }
 
   private beautifulStepperAnswers(): ApprovalStepperAnswers {
@@ -931,7 +940,7 @@ export struct InteractionDecisionForm {
         skipLabel: this.canDefer() ? tr('interaction_question_later') : tr('craft_bui_approval_skip'),
         sendLabel: tr('answer'),
         drawsSurface: drawsSurface,
-        identity: 'interaction.bui.approval.' + this.request.id,
+        identity: 'interaction.bui.approval.' + this.request.id + '.' + String(this.request.revision),
         onAnswersChange: (next: ApprovalStepperAnswers) => this.applyBeautifulStepperAnswers(next),
         onSubmit: (finalAnswers: ApprovalStepperAnswers) => {
           this.applyBeautifulStepperAnswers(finalAnswers);
@@ -2184,7 +2193,9 @@ export struct InteractionDecisionForm {
       if (!this.cardFolded) this.supervisorNote()
     }.width('100%').padding({left:16,right:16,top:12,bottom:16}).alignItems(HorizontalAlign.Start)
       .backgroundColor(this.panelSurface())
-      .backgroundBlurStyle(Colors.styleID === 'glass' ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+      .backgroundBlurStyle(PhoneStyle.usesBlurMaterial() ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
+      .background(this.dockBacklight)
+      .overlay(this.cardSpecularRim(), { align: Alignment.Top })
       .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.floatingBorder(this.headerEnvironment.dark),radius:22}).borderRadius(22)
       .shadow(PhoneStyle.floatingElevation(this.headerEnvironment.dark)).id('interaction.card')
       .bindSheet($$this.fullPlan,this.planReader(),{height:SheetSize.LARGE,showClose:false,dragBar:false,preferType:SheetType.BOTTOM})

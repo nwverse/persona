@@ -4014,6 +4014,7 @@ export struct Conversation {
             if (this.showWelcome()) {
               AssistantWelcome({ model: this.model, canAsk: this.welcomeCanAsk(), onPlace: (name: string) => this.onPlace(name),
                 onOpenResource: (row: ResourceRow) => this.onOpenResource(row),
+                onFocusComposer: () => this.requestFocusSafely('chat.input'),
                 onAsk: (prompt: string) => {
                   if (this.sendCurrent() && this.welcomeCanAsk()) { this.model.updateDraft(prompt); this.sendDraft(); }
                 } })
@@ -4226,6 +4227,8 @@ export struct Conversation {
           if (this.model.style === 'beautiful') {
             BeautifulSendStatusAccessory({
               workHeader: this.model.sendFeedbackWorkHeader(),
+              showLoader: this.model.sendFeedbackPhase() !== 'queued',
+              startedAt: this.model.sendFeedbackStartedAt(),
               active: this.active
             })
           }
@@ -4435,7 +4438,12 @@ export struct Conversation {
         Row({ space: 6 }) {
           if (this.model.style === 'beautiful') {
             PixelLoader({ pattern: 'drive', tint: Colors.ink, active: this.active, identity: 'chat.bui.work.pixel.' + entry.item.message!.id })
-            RunningTurnLabel({ start: entry.item.message!.at, active: this.active })
+            Text(tr('working'))
+              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .maxLines(1)
             BeautifulElapsedTimer({ startedAt: entry.item.message!.at, active: this.active, identity: 'chat.bui.work.timer.' + entry.item.message!.id })
           } else {
             WorkingArcSpinner({ diameter: 14, tint: Colors.working, surface: Color.Transparent, showCoreDot: false })

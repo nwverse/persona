@@ -416,6 +416,16 @@ export struct PhoneAppearanceSettings {
       .fontColor(Colors.secondary)
       .width('100%').padding({left:16,right:16,top:7,bottom:9})
   }
+  @Builder sampleCardDualShadowUnderlay() {
+    CraftDualShadowUnderlay({
+      radius: 14,
+      fillColor: Colors.card(true),
+      tier: 'card'
+    })
+  }
+  @Builder sampleCardSpecularTopRim() {
+    CraftSpecularTopRim({ radius: 14 })
+  }
   @Builder sample(identity: string = 'settings.appearance.preview') {
     Column({space:8}) {
       Row() {
@@ -444,28 +454,23 @@ export struct PhoneAppearanceSettings {
           .backgroundColor(this.environment.dark ? this.look.palette(this.model.style).dark.userBubble : this.look.palette(this.model.style).light.userBubble)
           .animation(Motion.state(this.environment.reduceMotion))
       }.width('100%')
-      Stack({ alignContent: Alignment.Top }) {
-        CraftDualShadowUnderlay({
-          radius: 14,
-          fillColor: Colors.card(true),
-          tier: 'card'
-        })
-        Column({space:4}) {
-          Text(tr('phone_look_sample_reply'))
-            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('secondary'))
-            .maxFontScale(Tokens.typeMaxScale('secondary'))
-            .fontColor(Colors.ink)
-          Text(tr('phone_look_sample_link'))
-            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('secondary'))
-            .maxFontScale(Tokens.typeMaxScale('secondary'))
-            .fontColor(Colors.link)
-        }.width('100%').alignItems(HorizontalAlign.Start).padding(12).backgroundColor(Colors.card(true)).borderRadius(14)
-          .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:14})
-          .shadow(PhoneStyle.cardElevation(this.environment.dark))
-        CraftSpecularTopRim({ radius: 14 })
-      }.width('100%')
+      Column({space:4}) {
+        Text(tr('phone_look_sample_reply'))
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.ink)
+        Text(tr('phone_look_sample_link'))
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.link)
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(12).backgroundColor(Colors.card(true))
+        .background(this.sampleCardDualShadowUnderlay)
+        .overlay(this.sampleCardSpecularTopRim(), { align: Alignment.Top })
+        .borderRadius(14)
+        .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:14})
+        .shadow(PhoneStyle.cardElevation(this.environment.dark))
       Row({space:8}) {
         Text(tr('phone_look_sample_add'))
           .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))

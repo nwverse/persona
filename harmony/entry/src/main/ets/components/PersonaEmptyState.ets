@@ -29,38 +29,42 @@ export struct PersonaEmptyState {
     return Math.round(PhoneStyle.scaledMetric(base, base + 8, this.env.fontScale));
   }
 
+  @Builder tileDualShadowUnderlay() {
+    CraftDualShadowUnderlay({
+      radius: Tokens.radiusControl + 2,
+      fillColor: Colors.surface,
+      tier: 'button'
+    })
+  }
+
+  @Builder tileSpecularTopRim() {
+    CraftSpecularTopRim({ radius: Tokens.radiusControl + 2 })
+  }
+
   build() {
     Column({ space: this.compact ? Tokens.spaceS : 10 }) {
-      Stack({ alignContent: Alignment.Top }) {
-        CraftDualShadowUnderlay({
-          radius: Tokens.radiusControl + 2,
-          fillColor: Colors.surface,
-          tier: 'button'
-        })
-        Stack({ alignContent: Alignment.Center }) {
-          SymbolGlyph(this.symbol)
-            .fontSize(this.compact ? '20vp' : '22vp')
-            .fontColor([Colors.secondary])
-            .accessibilityLevel('no')
-        }
-        .width(this.tileSide)
-        .height(this.tileSide)
-        .borderRadius(Tokens.radiusControl + 2)
-        .backgroundColor(Colors.surface)
-        .border({
-          width: PhoneStyle.surfaceEdgeWidth(0.5),
-          color: PhoneStyle.floatingBorder(this.env.dark),
-          radius: Tokens.radiusControl + 2
-        })
-        .shadow(PhoneStyle.surfaceShadow(
-          { radius: this.env.dark ? 10 : 8, color: Colors.floatingShadow, offsetY: 2 },
-          this.env.dark,
-          'button'
-        ))
-        CraftSpecularTopRim({ radius: Tokens.radiusControl + 2 })
+      Stack({ alignContent: Alignment.Center }) {
+        SymbolGlyph(this.symbol)
+          .fontSize(this.compact ? '20vp' : '22vp')
+          .fontColor([Colors.secondary])
+          .accessibilityLevel('no')
       }
       .width(this.tileSide)
       .height(this.tileSide)
+      .borderRadius(Tokens.radiusControl + 2)
+      .backgroundColor(Colors.surface)
+      .background(this.tileDualShadowUnderlay)
+      .overlay(this.tileSpecularTopRim(), { align: Alignment.Top })
+      .border({
+        width: PhoneStyle.surfaceEdgeWidth(0.5),
+        color: PhoneStyle.floatingBorder(this.env.dark),
+        radius: Tokens.radiusControl + 2
+      })
+      .shadow(PhoneStyle.surfaceShadow(
+        { radius: this.env.dark ? 10 : 8, color: Colors.floatingShadow, offsetY: 2 },
+        this.env.dark,
+        'button'
+      ))
       .margin({ bottom: Tokens.spaceXs })
 
       Text(this.title)

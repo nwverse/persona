@@ -7,7 +7,7 @@ import { Tokens } from '../design/Tokens';
 import { tr } from '../design/Strings';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 
-export type PersonaSkeletonVariant = 'list_row' | 'chat_line' | 'metric_card';
+export type PersonaSkeletonVariant = 'list_row' | 'chat_line' | 'metric_card' | 'rail_avatar';
 
 class SkeletonMotionFrame extends FrameCallback {
   private callback: () => void;
@@ -29,9 +29,9 @@ export struct PersonaSkeleton {
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private reduced: boolean = false;
   @Local private visible: boolean = false;
+  @Local private mounted: boolean = false;
   @Local private sweeping: boolean = false;
   @Local private surfaceWidth: number = 320;
-  private mounted: boolean = false;
   private generation: number = 0;
   private readonly reducedChanged = (value: boolean): void => { this.reduced = value; };
 
@@ -53,14 +53,14 @@ export struct PersonaSkeleton {
     return this.mounted && shouldAnimateLoop(this.visible, this.env.foreground, this.reduced) && this.surfaceWidth > 0;
   }
 
-  @Monitor('animates', 'surfaceWidth')
+  @Monitor('mounted', 'animates', 'surfaceWidth')
   syncSweep(): void {
     const gen = ++this.generation;
     this.sweeping = false;
-    if (!this.animates) return;
+    if (!this.mounted || !this.animates) return;
     try {
       this.getUIContext().postFrameCallback(new SkeletonMotionFrame(() => {
-        if (gen === this.generation && this.animates) this.sweeping = true;
+        if (gen === this.generation && this.mounted && this.animates) this.sweeping = true;
       }));
     } catch (_) {}
   }
@@ -121,6 +121,7 @@ export struct PersonaSkeleton {
           .height(this.compact ? 32 : 40)
           .borderRadius(Tokens.radiusControl)
           .backgroundColor(Colors.skeletonBase)
+          .opacity(this.reduced ? 0.65 : 1)
         this.shimmerOverlay()
       }
       .width(this.compact ? 32 : 40)
@@ -195,6 +196,27 @@ export struct PersonaSkeleton {
     .shadow(PhoneStyle.cardElevation(this.env.dark))
   }
 
+  @Builder railAvatarRow() {
+    Row() {
+      Stack({ alignContent: Alignment.Center }) {
+        Row()
+          .width(38)
+          .height(38)
+          .borderRadius(19)
+          .backgroundColor(Colors.skeletonBase)
+          .opacity(this.reduced ? 0.65 : 1)
+        this.shimmerOverlay()
+      }
+      .width(38)
+      .height(38)
+      .borderRadius(19)
+      .clip(true)
+    }
+    .width('100%')
+    .justifyContent(FlexAlign.Center)
+    .padding({ top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+  }
+
   build() {
     Column({ space: this.compact ? Tokens.spaceS : 10 }) {
       ForEach(this.rowIndexes(), (index: number) => {
@@ -202,6 +224,8 @@ export struct PersonaSkeleton {
           this.chatLineRow(index)
         } else if (this.variant === 'metric_card') {
           this.metricCardRow(index)
+        } else if (this.variant === 'rail_avatar') {
+          this.railAvatarRow()
         } else {
           this.listRowCard(index)
         }

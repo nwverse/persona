@@ -220,28 +220,39 @@ export struct CraftSpecularTopRim {
   @Param radius: number = PhoneStyle.cardRadius;
   @Param capsule: boolean = false;
   @Param forceVisible: boolean = false;
+  @Local private env: NativeEnvironment = nativeEnvironment;
 
   @Computed get active(): boolean {
     return this.forceVisible || PhoneStyle.hasSpecularTopRim();
   }
 
+  private rimColor(): ResourceColor {
+    const _dark = this.env.dark;
+    if (this.capsule) return Colors.beautifulCapsuleSpecular;
+    if (this.forceVisible && !PhoneStyle.hasSpecularTopRim()) return Colors.beautifulSpecularTop;
+    return PhoneStyle.specularTopRimColor(false);
+  }
+
   build() {
     if (this.active) {
-      Row()
-        .width('100%')
-        .height(1)
-        .linearGradient({
-          direction: GradientDirection.Right,
-          colors: [
-            [Color.Transparent, 0],
-            [this.capsule ? Colors.beautifulCapsuleSpecular : PhoneStyle.specularTopRimColor(false), 0.14],
-            [this.capsule ? Colors.beautifulCapsuleSpecular : PhoneStyle.specularTopRimColor(false), 0.86],
-            [Color.Transparent, 1]
-          ]
-        })
-        .margin({ left: Math.min(this.radius * 0.4, 10), right: Math.min(this.radius * 0.4, 10) })
-        .hitTestBehavior(HitTestMode.None)
-        .accessibilityLevel('no')
+      Row() {
+        Row()
+          .width('100%')
+          .height(1)
+          .linearGradient({
+            direction: GradientDirection.Right,
+            colors: [
+              [Color.Transparent, 0],
+              [this.rimColor(), 0.14],
+              [this.rimColor(), 0.86],
+              [Color.Transparent, 1]
+            ]
+          })
+      }
+      .width('100%')
+      .padding({ left: Math.min(this.radius * 0.4, 10), right: Math.min(this.radius * 0.4, 10) })
+      .hitTestBehavior(HitTestMode.None)
+      .accessibilityLevel('no')
     }
   }
 }

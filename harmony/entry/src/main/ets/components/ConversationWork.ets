@@ -223,6 +223,14 @@ export struct ConversationWork {
     if (this.thinkingManualOpen === 0) return false;
     return this.work.running && this.beautifulThinkingSteps.length > 0;
   }
+  @Computed get hasBeautifulSupplementalSteps(): boolean {
+    if (this.providerRetry) return true;
+    for (const step of this.work.inspectionSteps) {
+      if (step.kind === 'fold') return true;
+      if (step.kind === 'narration' && step.role !== 'thinking') return true;
+    }
+    return false;
+  }
   private inspectTool(step: ToolInspectionStep, fromBeautifulChip: boolean = false): void {
     if (!this.active || (!this.expanded && !fromBeautifulChip)) return;
     this.detailOwner = JSON.stringify([this.ownerTarget, this.work.workKey]);
@@ -346,6 +354,13 @@ export struct ConversationWork {
             onInspect: (step: ToolInspectionStep) => this.inspectTool(step, true),
             onToggleExpand: () => this.hold(() => { this.userToggled = true; this.onToggle(); })
           })
+        } else if (this.hasBeautifulSupplementalSteps) {
+          Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) { this.header() }
+            .width('100%').height('auto').constraintSize({ minHeight: nativeEnvironment.fontScale <= largeToolFontScale ? 32 : 44 }).padding(0).backgroundColor(Color.Transparent)
+            .enabled(this.ready).accessibilityText([this.liveSummary, this.group.title, this.liveSummary && !this.group.active ? tr('work_live_active') : accessibleToolState(this.group.status,tr), this.tally, this.elapsed,
+              this.group.failures ? tr('work_failure_count').replace('{n}',String(this.group.failures)) : ''].filter(Boolean).join(' · '))
+            .accessibilityStateDescription(tr(this.expanded ? 'work_expanded' : 'work_collapsed'))
+            .onClick(() => this.hold(() => { this.userToggled = true; this.onToggle(); })).id('chat.work.' + this.work.workKey)
         }
       } else if (!this.continuation && this.work.inspectionSteps.length) {
         Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) { this.header() }

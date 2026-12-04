@@ -2622,7 +2622,7 @@ export struct AgentListPage {
       List({ scroller: this.agentScroller }) {
         if (this.workspace.loading && !this.railBindings.length) {
           ListItem() {
-            PersonaSkeleton({ variant: 'list_row', rows: 3, compact: true, identity: 'agents.rail.skeleton' })
+            PersonaSkeleton({ variant: 'rail_avatar', rows: 4, compact: true, identity: 'agents.rail.skeleton' })
           }
         }
         ForEach(this.railBindings, (rowBinding: BoundAgentRow) => this.railAvatar(rowBinding), (rowBinding: BoundAgentRow) => rowBinding.key)

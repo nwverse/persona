@@ -83,16 +83,27 @@ export struct PixelLoader {
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private visible: boolean = false;
   @Local private reduced: boolean = false;
-  private mounted: boolean = false;
+  @Local private mounted: boolean = false;
   private canvasReady: boolean = false;
   private startMs: number = Date.now();
   private animator: AnimatorResult | undefined = undefined;
   private settings: RenderingContextSettings = new RenderingContextSettings(true);
   private ctx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.settings);
+  private cachedTint: ResourceColor | undefined = undefined;
+  private cachedDark: boolean = false;
+  private cachedRgb: ResolvedRgb | undefined = undefined;
   private readonly reducedChanged = (value: boolean): void => { this.reduced = value; };
 
+  @Computed get safeCell(): number {
+    return Number.isFinite(this.cellSize) && this.cellSize > 0 ? this.cellSize : 4;
+  }
+
+  @Computed get safeGap(): number {
+    return Number.isFinite(this.cellGap) && this.cellGap >= 0 ? this.cellGap : 0;
+  }
+
   @Computed get sideVp(): number {
-    return this.cellSize * 3 + this.cellGap * 2;
+    return this.safeCell * 3 + this.safeGap * 2;
   }
 
   @Computed get animates(): boolean {
@@ -113,9 +124,9 @@ export struct PixelLoader {
     this.stopAnimator();
   }
 
-  @Monitor('animates', 'pattern', 'env.dark', 'reduced')
+  @Monitor('mounted', 'animates', 'pattern', 'env.dark', 'reduced', 'tint')
   syncAnimator(): void {
-    if (!this.animates) {
+    if (!this.mounted || !this.animates) {
       this.stopAnimator();
       this.drawFrame();
       return;
@@ -149,14 +160,23 @@ export struct PixelLoader {
     try { existing?.cancel(); } catch (_) {}
   }
 
+  private resolvedInk(): ResolvedRgb {
+    if (!this.cachedRgb || this.cachedTint !== this.tint || this.cachedDark !== this.env.dark) {
+      this.cachedTint = this.tint;
+      this.cachedDark = this.env.dark;
+      this.cachedRgb = resolveRgb(this.tint, this.env.dark);
+    }
+    return this.cachedRgb;
+  }
+
   private drawFrame(): void {
-    if (!this.canvasReady) return;
+    const cell = this.safeCell;
+    const gap = this.safeGap;
     const side = this.sideVp;
-    const cell = this.cellSize;
-    const gap = this.cellGap;
+    if (!this.canvasReady || !Number.isFinite(side) || side <= 0 || !Number.isFinite(cell) || cell <= 0) return;
     const elapsedSec = (Date.now() - this.startMs) / 1000;
     const opacities = computePixelGridOpacities(this.pattern, elapsedSec, this.reduced || !this.active);
-    const rgb = resolveRgb(this.tint, this.env.dark);
+    const rgb = this.resolvedInk();
     const round = this.pattern === 'dots';
 
     this.ctx.clearRect(0, 0, side + 2, side + 2);
@@ -207,7 +227,7 @@ export struct BeautifulElapsedTimer {
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private visible: boolean = false;
   @Local private nowMs: number = Date.now();
-  private originMs: number = Date.now();
+  @Local private originMs: number = Date.now();
   private timer: number = -1;
 
   aboutToAppear(): void {
@@ -270,22 +290,26 @@ export struct BeautifulElapsedTimer {
 }
 
 /**
- * Leading PixelLoader + trailing 0.1s tabular timer accessory paired with BeautifulSendStatus.
+ * Trailing PixelLoader (omitted when workHeader already draws an animated arc) + live 0.1s tabular timer
+ * paired with BeautifulSendStatus.
  */
 @ComponentV2
 export struct BeautifulSendStatusAccessory {
   @Param workHeader: boolean = false;
+  @Param showLoader: boolean = true;
   @Param startedAt: number = 0;
   @Param active: boolean = true;
 
   build() {
     Row({ space: Tokens.spaceS }) {
-      PixelLoader({
-        pattern: this.workHeader ? 'orbit' : 'drive',
-        tint: Colors.ink,
-        active: this.active,
-        identity: 'bui.send.pixel_loader'
-      })
+      if (this.showLoader && !this.workHeader) {
+        PixelLoader({
+          pattern: 'drive',
+          tint: Colors.ink,
+          active: this.active,
+          identity: 'bui.send.pixel_loader'
+        })
+      }
       BeautifulElapsedTimer({
         startedAt: this.startedAt,
         active: this.active,
@@ -313,11 +337,11 @@ export struct BeautifulThinkingRail {
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private reduced: boolean = false;
   @Local private visible: boolean = false;
+  @Local private mounted: boolean = false;
   @Local private sweeping: boolean = false;
   @Local private headerWidth: number = 0;
   @Local private headerHeight: number = 0;
   @Local private headerPressed: boolean = false;
-  private mounted: boolean = false;
   private shimmerGen: number = 0;
   private readonly reducedChanged = (value: boolean): void => { this.reduced = value; };
 
@@ -339,14 +363,14 @@ export struct BeautifulThinkingRail {
     return this.mounted && this.working && shouldAnimateLoop(this.visible, this.env.foreground, this.reduced) && this.headerWidth > 0;
   }
 
-  @Monitor('shimmerRuns', 'headerWidth')
+  @Monitor('mounted', 'shimmerRuns', 'headerWidth')
   syncShimmer(): void {
     const gen = ++this.shimmerGen;
     this.sweeping = false;
-    if (!this.shimmerRuns) return;
+    if (!this.mounted || !this.shimmerRuns) return;
     try {
       this.getUIContext().postFrameCallback(new BeautifulShimmerFrame(() => {
-        if (gen === this.shimmerGen && this.shimmerRuns) this.sweeping = true;
+        if (gen === this.shimmerGen && this.mounted && this.shimmerRuns) this.sweeping = true;
       }));
     } catch (_) {}
   }
@@ -479,7 +503,8 @@ export struct BeautifulThinkingRail {
               (step: NarrationInspectionStep, index: number) => {
                 this.thinkingLine(step, index)
               },
-              (step: NarrationInspectionStep, index: number) => step.id + ':' + String(index) + ':' + String((step.item.text || '').length)
+              (step: NarrationInspectionStep, index: number) =>
+                step.id + ':' + String(index) + ':' + (step.item.text || '') + ':' + String(this.working)
             )
           }
           .width('100%')
@@ -505,7 +530,7 @@ export struct BeautifulThinkingRail {
 /**
  * Grouped horizontal wrapping tool-call pill runs matching iOS `ToolChipGroup`:
  * status dot (running amber / ok green / error red), verb + monospaced target,
- * and tap-to-inspect opening ToolDetailSheet.
+ * overflow `+N` badge when more than 12 tools exist, and tap-to-inspect opening ToolDetailSheet.
  */
 @ComponentV2
 export struct BeautifulToolChipGroup {
@@ -520,6 +545,10 @@ export struct BeautifulToolChipGroup {
 
   @Computed get anyRunning(): boolean {
     return this.tools.some((step: ToolInspectionStep) => workToolStatus(step, this.live) === 'working');
+  }
+
+  @Computed get overflowCount(): number {
+    return Math.max(0, this.tools.length - 12);
   }
 
   private dotColor(step: ToolInspectionStep): ResourceColor {
@@ -631,8 +660,33 @@ export struct BeautifulToolChipGroup {
             (step: ToolInspectionStep) => {
               this.toolPill(step)
             },
-            (step: ToolInspectionStep) => step.id + ':' + workToolStatus(step, this.live) + ':' + workTarget(step.use)
+            (step: ToolInspectionStep) =>
+              step.id + ':' + workToolStatus(step, this.live) + ':' + workTarget(step.use) + ':' + String(step.results.length) + ':' + String(step.failed)
           )
+          if (this.overflowCount > 0) {
+            Button({ type: ButtonType.Normal }) {
+              Text('+' + String(this.overflowCount))
+                .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('label'))
+                .maxFontScale(Tokens.typeMaxScale('label'))
+                .fontFeature(Tokens.tabularNumerals)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(Colors.secondary)
+                .padding({ left: 8, right: 8, top: 5, bottom: 5 })
+                .constraintSize({ minHeight: 28 })
+            }
+            .padding(0)
+            .backgroundColor(Colors.beautifulControl)
+            .borderRadius(Tokens.radiusBadge + 2)
+            .border({ width: 1, color: Colors.beautifulCardRing, radius: Tokens.radiusBadge + 2 })
+            .responseRegion(ButtonStyles.barTouchRegion(28))
+            .accessibilityText(tr('craft_bui_tools_count').replace('{count}', String(this.tools.length)))
+            .onClick(() => {
+              Haptics.tap();
+              this.onToggleExpand();
+            })
+            .id(this.identity + '.overflow')
+          }
         }
         .layoutWeight(1)
       }
@@ -641,6 +695,117 @@ export struct BeautifulToolChipGroup {
       .padding({ top: Tokens.spaceXs, bottom: Tokens.spaceXs })
       .id(this.identity)
     }
+  }
+}
+
+/**
+ * Reactive choice row for BeautifulApprovalCard so radio/checkbox morph animations
+ * transition in place instead of remounting when `selected` changes.
+ */
+@ComponentV2
+struct BeautifulApprovalChoiceRow {
+  @Require @Param questionKey: string;
+  @Require @Param multiSelect: boolean;
+  @Require @Param choice: ApprovalStepperChoice;
+  @Require @Param selected: boolean;
+  @Require @Param interactive: boolean;
+  @Event onPick: () => void = () => {};
+  @Local private env: NativeEnvironment = nativeEnvironment;
+  @Local private pressed: boolean = false;
+
+  @Builder selectionIndicator() {
+    Stack({ alignContent: Alignment.Center }) {
+      if (this.multiSelect) {
+        Rect()
+          .width(16)
+          .height(16)
+          .radius(5)
+          .fill(this.selected ? Colors.ink : Color.Transparent)
+          .stroke(this.selected ? Colors.ink : Colors.secondary)
+          .strokeWidth(1.5)
+          .animation(Motion.state(this.env.reduceMotion))
+        if (this.selected) {
+          SymbolGlyph(Symbols.check)
+            .fontSize('10vp')
+            .fontColor([Colors.canvas])
+            .accessibilityLevel('no')
+        }
+      } else {
+        Circle()
+          .width(16)
+          .height(16)
+          .fill(this.selected ? Colors.ink : Color.Transparent)
+          .stroke(this.selected ? Colors.ink : Colors.secondary)
+          .strokeWidth(1.5)
+          .animation(Motion.state(this.env.reduceMotion))
+        Circle()
+          .width(6)
+          .height(6)
+          .fill(Colors.canvas)
+          .scale({ x: this.selected ? 1 : 0, y: this.selected ? 1 : 0 })
+          .animation(Motion.state(this.env.reduceMotion))
+      }
+    }
+    .width(18)
+    .height(18)
+    .flexShrink(0)
+  }
+
+  build() {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: Tokens.spaceS }) {
+        this.selectionIndicator()
+        Column({ space: Tokens.spaceXxs }) {
+          Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
+            Text(this.choice.label)
+              .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('secondary'))
+              .maxFontScale(Tokens.typeMaxScale('secondary'))
+              .fontWeight(this.selected ? FontWeight.Medium : FontWeight.Normal)
+              .fontColor(this.choice.enabled === false ? Colors.tertiary : this.selected ? Colors.ink : Colors.secondary)
+              .margin({ right: Tokens.spaceSm })
+            if (this.choice.tag) {
+              AssistantPickTag()
+            }
+          }
+          .width('100%')
+
+          if (this.choice.detail) {
+            Text(this.choice.detail)
+              .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('label'))
+              .maxFontScale(Tokens.typeMaxScale('label'))
+              .lineHeight(Tokens.typeLineHeightVp('label', this.env.fontScale, this.env.isCompactSlab))
+              .fontColor(Colors.secondary)
+              .width('100%')
+          }
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+      }
+      .width('100%')
+      .constraintSize({ minHeight: Tokens.controlBar })
+      .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceSm, bottom: Tokens.spaceSm })
+      .alignItems(this.choice.detail ? VerticalAlign.Top : VerticalAlign.Center)
+    }
+    .width('100%')
+    .padding(0)
+    .backgroundColor(this.pressed
+      ? Colors.pressOverlay
+      : this.selected
+        ? Colors.beautifulControl
+        : Color.Transparent)
+    .borderRadius(Tokens.radiusControl)
+    .scale(ButtonStyles.springScale(this.pressed))
+    .animation(Motion.release(this.env.reduceMotion))
+    .enabled(this.interactive && this.choice.enabled !== false)
+    .onTouch((event: TouchEvent) => {
+      ButtonStyles.handlePressTouch(event, (down: boolean) => { this.pressed = down; });
+    })
+    .accessibilitySelected(this.selected)
+    .accessibilityText(this.choice.label + (this.choice.detail ? ' · ' + this.choice.detail : ''))
+    .onClick(() => this.onPick())
+    .id('interaction.question.' + this.questionKey + '.' + this.choice.label)
   }
 }
 
@@ -667,30 +832,37 @@ export struct BeautifulApprovalCard {
   @Local private env: NativeEnvironment = nativeEnvironment;
   @Local private stepIndex: number = 0;
   @Local private prevStepIndex: number = 0;
-  @Local private pressedKey: string = '';
   @Local private primaryPressed: boolean = false;
   @Local private skipPressed: boolean = false;
+  private mounted: boolean = false;
   private autoAdvanceTimer: number = -1;
+  private autoAdvanceGen: number = 0;
   private dragDownX: number = 0;
   private dragDownY: number = 0;
   private dragMaxDistance: number = 0;
   private isDragging: boolean = false;
   private lastDragEndMs: number = 0;
 
+  aboutToAppear(): void {
+    this.mounted = true;
+  }
+
   aboutToDisappear(): void {
+    this.mounted = false;
     this.cancelAutoAdvance();
   }
 
-  @Monitor('questions')
-  questionsChanged(): void {
+  @Monitor('identity')
+  requestIdentityChanged(): void {
     this.cancelAutoAdvance();
-    if (this.stepIndex >= this.questions.length) {
-      this.stepIndex = Math.max(0, this.questions.length - 1);
-      this.prevStepIndex = this.stepIndex;
-    }
+    this.stepIndex = 0;
+    this.prevStepIndex = 0;
+    this.dragMaxDistance = 0;
+    this.isDragging = false;
   }
 
   private cancelAutoAdvance(): void {
+    this.autoAdvanceGen++;
     if (this.autoAdvanceTimer !== -1) {
       clearTimeout(this.autoAdvanceTimer);
       this.autoAdvanceTimer = -1;
@@ -743,6 +915,7 @@ export struct BeautifulApprovalCard {
         this.lastDragEndMs = Date.now();
       }
       this.isDragging = false;
+      this.dragMaxDistance = 0;
     }
   }
 
@@ -784,8 +957,11 @@ export struct BeautifulApprovalCard {
 
     if (shouldAutoAdvanceApprovalStep(question, this.autoAdvance)) {
       const targetIndex = this.stepIndex;
+      const targetIdentity = this.identity;
+      const gen = this.autoAdvanceGen;
       this.autoAdvanceTimer = setTimeout(() => {
         this.autoAdvanceTimer = -1;
+        if (!this.mounted || gen !== this.autoAdvanceGen || this.identity !== targetIdentity) return;
         if (this.stepIndex !== targetIndex || !this.canRespond || this.busy) return;
         this.advanceWith(updated);
       }, APPROVAL_AUTO_ADVANCE_DELAY_MS);
@@ -802,101 +978,6 @@ export struct BeautifulApprovalCard {
   private isChoiceSelected(question: ApprovalStepperQuestion, label: string): boolean {
     const picked = this.answers.picks[question.key];
     return Array.isArray(picked) && picked.includes(label);
-  }
-
-  @Builder selectionIndicator(multiSelect: boolean, selected: boolean) {
-    Stack({ alignContent: Alignment.Center }) {
-      if (multiSelect) {
-        Rect()
-          .width(16)
-          .height(16)
-          .radius(5)
-          .fill(selected ? Colors.ink : Color.Transparent)
-          .stroke(selected ? Colors.ink : Colors.secondary)
-          .strokeWidth(1.5)
-        if (selected) {
-          SymbolGlyph(Symbols.check)
-            .fontSize('10vp')
-            .fontColor([Colors.canvas])
-            .accessibilityLevel('no')
-        }
-      } else {
-        Circle()
-          .width(16)
-          .height(16)
-          .fill(selected ? Colors.ink : Color.Transparent)
-          .stroke(selected ? Colors.ink : Colors.secondary)
-          .strokeWidth(1.5)
-        Circle()
-          .width(6)
-          .height(6)
-          .fill(Colors.canvas)
-          .scale({ x: selected ? 1 : 0, y: selected ? 1 : 0 })
-          .animation(Motion.state(this.env.reduceMotion))
-      }
-    }
-    .width(18)
-    .height(18)
-    .flexShrink(0)
-  }
-
-  @Builder choiceRow(question: ApprovalStepperQuestion, choice: ApprovalStepperChoice) {
-    Button({ type: ButtonType.Normal }) {
-      Row({ space: Tokens.spaceS }) {
-        this.selectionIndicator(question.multiSelect, this.isChoiceSelected(question, choice.label))
-        Column({ space: Tokens.spaceXxs }) {
-          Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center }) {
-            Text(choice.label)
-              .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('secondary'))
-              .maxFontScale(Tokens.typeMaxScale('secondary'))
-              .fontWeight(this.isChoiceSelected(question, choice.label) ? FontWeight.Medium : FontWeight.Normal)
-              .fontColor(choice.enabled === false ? Colors.tertiary : this.isChoiceSelected(question, choice.label) ? Colors.ink : Colors.secondary)
-              .margin({ right: Tokens.spaceSm })
-            if (choice.tag) {
-              AssistantPickTag()
-            }
-          }
-          .width('100%')
-
-          if (choice.detail) {
-            Text(choice.detail)
-              .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('label'))
-              .maxFontScale(Tokens.typeMaxScale('label'))
-              .lineHeight(Tokens.typeLineHeightVp('label', this.env.fontScale, this.env.isCompactSlab))
-              .fontColor(Colors.secondary)
-              .width('100%')
-          }
-        }
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start)
-      }
-      .width('100%')
-      .constraintSize({ minHeight: Tokens.controlBar })
-      .padding({ left: Tokens.spaceS, right: Tokens.spaceS, top: Tokens.spaceSm, bottom: Tokens.spaceSm })
-      .alignItems(choice.detail ? VerticalAlign.Top : VerticalAlign.Center)
-    }
-    .width('100%')
-    .padding(0)
-    .backgroundColor(this.pressedKey === choice.key
-      ? Colors.pressOverlay
-      : this.isChoiceSelected(question, choice.label)
-        ? Colors.beautifulControl
-        : Color.Transparent)
-    .borderRadius(Tokens.radiusControl)
-    .scale(ButtonStyles.springScale(this.pressedKey === choice.key))
-    .animation(Motion.release(this.env.reduceMotion))
-    .enabled(this.canRespond && !this.busy && choice.enabled !== false)
-    .onTouch((event: TouchEvent) => {
-      ButtonStyles.handlePressTouch(event, (pressed: boolean) => {
-        this.pressedKey = pressed ? choice.key : '';
-      });
-    })
-    .accessibilitySelected(this.isChoiceSelected(question, choice.label))
-    .accessibilityText(choice.label + (choice.detail ? ' · ' + choice.detail : ''))
-    .onClick(() => this.pickChoice(question, choice))
-    .id('interaction.question.' + question.key + '.' + choice.label)
   }
 
   @Builder questionBody(question: ApprovalStepperQuestion) {
@@ -924,9 +1005,16 @@ export struct BeautifulApprovalCard {
         ForEach(
           question.choices.slice(),
           (choice: ApprovalStepperChoice) => {
-            this.choiceRow(question, choice)
+            BeautifulApprovalChoiceRow({
+              questionKey: question.key,
+              multiSelect: question.multiSelect,
+              choice: choice,
+              selected: this.isChoiceSelected(question, choice.label),
+              interactive: this.canRespond && !this.busy,
+              onPick: () => this.pickChoice(question, choice)
+            })
           },
-          (choice: ApprovalStepperChoice) => question.key + ':' + choice.key + ':' + choice.label + ':' + String(this.isChoiceSelected(question, choice.label))
+          (choice: ApprovalStepperChoice) => question.key + ':' + choice.key + ':' + choice.label
         )
 
         if (question.allowsCustom) {
@@ -1044,77 +1132,79 @@ export struct BeautifulApprovalCard {
         .id(this.identity + '.skip')
       }
 
-      Stack({ alignContent: Alignment.Top }) {
-        Button({ type: ButtonType.Capsule }) {
-          Row({ space: Tokens.spaceSm }) {
-            if (this.busy && this.isLast) {
-              WorkingArcSpinner({ diameter: 12, tint: Colors.onAction, surface: Color.Transparent, showCoreDot: false })
-            }
-            Text(this.isLast ? (this.sendLabel || tr('craft_bui_approval_send')) : tr('craft_bui_approval_continue'))
-              .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('buttonSecondary'))
-              .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
-              .fontWeight(FontWeight.Medium)
-              .fontColor(Colors.onAction)
-              .maxLines(1)
+      Button({ type: ButtonType.Capsule }) {
+        Row({ space: Tokens.spaceSm }) {
+          if (this.busy && this.isLast) {
+            WorkingArcSpinner({ diameter: 12, tint: Colors.onAction, surface: Color.Transparent, showCoreDot: false })
           }
-          .alignItems(VerticalAlign.Center)
+          Text(this.isLast ? (this.sendLabel || tr('craft_bui_approval_send')) : tr('craft_bui_approval_continue'))
+            .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+            .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.onAction)
+            .maxLines(1)
         }
-        .constraintSize({ minHeight: Tokens.controlBar })
-        .padding({ left: Tokens.spaceL, right: Tokens.spaceL })
-        .backgroundColor(Colors.action)
-        .border({
-          width: { top: 1 },
-          color: Colors.beautifulCapsuleSpecular,
-          radius: Tokens.radiusCapsule
-        })
-        .opacity(this.canAdvanceOrSend() ? 1 : 0.45)
-        .scale(ButtonStyles.springScale(this.primaryPressed))
-        .animation(Motion.release(this.env.reduceMotion))
-        .enabled(this.canAdvanceOrSend())
-        .onTouch((event: TouchEvent) => {
-          ButtonStyles.handlePressTouch(event, (pressed: boolean) => { this.primaryPressed = pressed; });
-        })
-        .onClick(() => this.advanceWith(this.answers))
-        .id(this.isLast ? 'interaction.submit' : this.identity + '.continue')
+        .alignItems(VerticalAlign.Center)
       }
+      .constraintSize({ minHeight: Tokens.controlBar })
+      .padding({ left: Tokens.spaceL, right: Tokens.spaceL })
+      .backgroundColor(Colors.action)
+      .border({
+        width: { top: 1 },
+        color: Colors.beautifulCapsuleSpecular,
+        radius: Tokens.radiusCapsule
+      })
+      .opacity(this.canAdvanceOrSend() ? 1 : 0.45)
+      .scale(ButtonStyles.springScale(this.primaryPressed))
+      .animation(Motion.release(this.env.reduceMotion))
+      .enabled(this.canAdvanceOrSend())
+      .onTouch((event: TouchEvent) => {
+        ButtonStyles.handlePressTouch(event, (pressed: boolean) => { this.primaryPressed = pressed; });
+      })
+      .onClick(() => this.advanceWith(this.answers))
+      .id(this.isLast ? 'interaction.submit' : this.identity + '.continue')
     }
     .width('100%')
     .alignItems(VerticalAlign.Center)
     .padding({ top: Tokens.spaceS })
   }
 
+  @Builder cardDualShadowUnderlay() {
+    if (this.drawsSurface) {
+      CraftDualShadowUnderlay({
+        radius: Tokens.radiusCard,
+        fillColor: Colors.beautifulSurface,
+        tier: 'card'
+      })
+    }
+  }
+
+  @Builder cardSpecularTopRim() {
+    if (this.drawsSurface) {
+      CraftSpecularTopRim({ radius: Tokens.radiusCard, forceVisible: true })
+    }
+  }
+
   build() {
     if (this.activeQuestion) {
-      Stack({ alignContent: Alignment.Top }) {
-        if (this.drawsSurface) {
-          CraftDualShadowUnderlay({
-            radius: Tokens.radiusCard,
-            fillColor: Colors.beautifulSurface,
-            tier: 'card'
-          })
-        }
-        Column({ space: Tokens.spaceM }) {
-          this.questionBody(this.activeQuestion!)
-          Divider().color(Colors.beautifulCardRing).strokeWidth(0.5)
-          this.footerBar()
-        }
-        .width('100%')
-        .padding(this.drawsSurface ? 14 : 0)
-        .backgroundColor(this.drawsSurface ? Colors.beautifulSurface : Color.Transparent)
-        .borderRadius(this.drawsSurface ? Tokens.radiusCard : 0)
-        .border(this.drawsSurface ? {
-          width: 1,
-          color: Colors.beautifulCardRing,
-          radius: Tokens.radiusCard
-        } : { width: 0, color: Color.Transparent })
-        .shadow(this.drawsSurface ? PhoneStyle.cardElevation(this.env.dark) : { radius: 0, color: Color.Transparent })
-
-        if (this.drawsSurface) {
-          CraftSpecularTopRim({ radius: Tokens.radiusCard, forceVisible: true })
-        }
+      Column({ space: Tokens.spaceM }) {
+        this.questionBody(this.activeQuestion!)
+        Divider().color(Colors.beautifulCardRing).strokeWidth(0.5)
+        this.footerBar()
       }
       .width('100%')
+      .padding(this.drawsSurface ? 14 : 0)
+      .backgroundColor(this.drawsSurface ? Colors.beautifulSurface : Color.Transparent)
+      .background(this.cardDualShadowUnderlay)
+      .overlay(this.cardSpecularTopRim(), { align: Alignment.Top })
+      .borderRadius(this.drawsSurface ? Tokens.radiusCard : 0)
+      .border(this.drawsSurface ? {
+        width: 1,
+        color: Colors.beautifulCardRing,
+        radius: Tokens.radiusCard
+      } : { width: 0, color: Color.Transparent })
+      .shadow(this.drawsSurface ? PhoneStyle.cardElevation(this.env.dark) : { radius: 0, color: Color.Transparent })
       .onTouch((event: TouchEvent) => this.trackCardTouch(event))
       .id(this.identity)
     }

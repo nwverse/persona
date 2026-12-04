@@ -55,10 +55,11 @@ export struct ShellNeedsYou {
     const map = new Map<string, ResolvedNeedsItem>();
     for (const session of this.model.sessions) {
       const data = session.data();
+      if (Wire.bool(data, 'archived') || Wire.bool(data, 'deleted') || Wire.bool(data, 'assistant')) continue;
       const status = Wire.text(data, 'status');
       const state = Wire.text(data, 'state');
       const pending = Wire.number(data, 'pending_interactions');
-      const needs = status === 'blocked' || state === 'needs_you' || pending > 0;
+      const needs = status === 'blocked' || status === 'waiting_for_user' || state === 'needs_you' || pending > 0;
       if (!needs) continue;
       const id = 'ag:' + session.key();
       const summary = cleanSingleLine(
@@ -77,6 +78,7 @@ export struct ShellNeedsYou {
           title: session.title || this.model.machineName(session.machine) || tr('agent'),
           summary,
           updatedAtMs: stamp,
+          muted: Wire.bool(data, 'muted'),
           requestKind: Wire.text(data, 'inbox_request_kind')
         },
         row: session
@@ -193,6 +195,7 @@ export struct ShellNeedsYou {
       })
       .accessibilityGroup(true)
       .accessibilityText(item.title + (item.summary ? ' · ' + item.summary : ''))
+      .accessibilityDescription(tr(item.kind === 'agent' ? 'craft_needs_dock_open_agent' : 'craft_needs_dock_open_inbox'))
       .onClick(() => {
         Haptics.tap();
         if (row) this.onOpenRow(row);
@@ -218,6 +221,18 @@ export struct ShellNeedsYou {
   @Computed get bundle(): ShellNeedsYouBundle {
     const entries = this.collectEntries();
     return { entries, summary: this.buildSummary(entries) };
+  }
+
+  @Builder dockDualShadowUnderlay() {
+    CraftDualShadowUnderlay({
+      radius: Tokens.radiusCard,
+      fillColor: Colors.surface,
+      tier: 'card'
+    })
+  }
+
+  @Builder dockSpecularTopRim() {
+    CraftSpecularTopRim({ radius: Tokens.radiusCard })
   }
 
   @Builder dockContent() {
@@ -246,89 +261,84 @@ export struct ShellNeedsYou {
         .width('100%')
         .padding({ left: 2, right: 2 })
 
-        Stack({ alignContent: Alignment.Top }) {
-          CraftDualShadowUnderlay({
-            radius: Tokens.radiusCard,
-            fillColor: Colors.surface,
-            tier: 'card'
-          })
-          Column({ space: 0 }) {
-            ForEach(
-              this.bundle.summary.visible.slice(),
-              (item: ShellNeedsYouInputItem, index: number) => {
-                this.needsRow(
-                  item,
-                  this.bundle.entries.get(item.id)?.row,
-                  index === this.bundle.summary.visible.length - 1 && this.bundle.summary.hiddenCount === 0
-                )
-              },
-              (item: ShellNeedsYouInputItem) => item.id + ':' + item.title + ':' + item.summary
-            )
-            if (this.bundle.summary.hiddenCount > 0) {
-              Button({ type: ButtonType.Normal }) {
-                Row({ space: Tokens.spaceM }) {
-                  Stack({ alignContent: Alignment.Center }) {
-                    SymbolGlyph(this.bundle.summary.overflowTarget === 'agents' ? Symbols.agents : Symbols.inbox)
-                      .fontSize('15vp')
-                      .fontColor([Colors.secondary])
-                      .accessibilityLevel('no')
-                  }
-                  .width(30)
-                  .height(30)
-                  .borderRadius(Tokens.radiusBadge + 2)
-                  .backgroundColor(Colors.control)
-                  .flexShrink(0)
-
-                  Text(tr(this.bundle.summary.overflowUsesNeedsYouCopy
-                    ? 'craft_needs_dock_more_needs'
-                    : 'craft_needs_dock_more_inbox')
-                    .replace('{count}', String(this.bundle.summary.hiddenCount)))
-                    .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
-                    .minFontScale(Tokens.typeMinScale('secondary'))
-                    .maxFontScale(Tokens.typeMaxScale('secondary'))
-                    .fontColor(Colors.secondary)
-                    .layoutWeight(1)
-                    .maxLines(1)
-                    .textOverflow({ overflow: TextOverflow.Ellipsis })
-
-                  SymbolGlyph(Symbols.expand)
-                    .fontSize('12vp')
-                    .fontColor([Colors.tertiary])
+        Column({ space: 0 }) {
+          ForEach(
+            this.bundle.summary.visible.slice(),
+            (item: ShellNeedsYouInputItem, index: number) => {
+              this.needsRow(
+                item,
+                this.bundle.entries.get(item.id)?.row,
+                index === this.bundle.summary.visible.length - 1 && this.bundle.summary.hiddenCount === 0
+              )
+            },
+            (item: ShellNeedsYouInputItem, index: number) =>
+              item.id + ':' + item.title + ':' + item.summary + ':' + (item.requestKind || '') + ':' +
+              (item.source || '') + ':' + String(item.updatedAtMs) + ':' +
+              String(index === this.bundle.summary.visible.length - 1 && this.bundle.summary.hiddenCount === 0)
+          )
+          if (this.bundle.summary.hiddenCount > 0) {
+            Button({ type: ButtonType.Normal }) {
+              Row({ space: Tokens.spaceM }) {
+                Stack({ alignContent: Alignment.Center }) {
+                  SymbolGlyph(this.bundle.summary.overflowTarget === 'agents' ? Symbols.agents : Symbols.inbox)
+                    .fontSize('15vp')
+                    .fontColor([Colors.secondary])
                     .accessibilityLevel('no')
                 }
-                .width('100%')
-                .constraintSize({ minHeight: Tokens.controlBar })
-                .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceS, bottom: Tokens.spaceS })
+                .width(30)
+                .height(30)
+                .borderRadius(Tokens.radiusBadge + 2)
+                .backgroundColor(Colors.control)
+                .flexShrink(0)
+
+                Text(tr(this.bundle.summary.overflowUsesNeedsYouCopy
+                  ? 'craft_needs_dock_more_needs'
+                  : 'craft_needs_dock_more_inbox')
+                  .replace('{count}', String(this.bundle.summary.hiddenCount)))
+                  .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('secondary'))
+                  .maxFontScale(Tokens.typeMaxScale('secondary'))
+                  .fontColor(Colors.secondary)
+                  .layoutWeight(1)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+                SymbolGlyph(Symbols.expand)
+                  .fontSize('12vp')
+                  .fontColor([Colors.tertiary])
+                  .accessibilityLevel('no')
               }
               .width('100%')
-              .padding(0)
-              .backgroundColor(this.pressedId === '__more__' ? Colors.pressOverlay : Color.Transparent)
-              .onTouch((event: TouchEvent) => {
-                ButtonStyles.handlePressTouch(event, (pressed: boolean) => {
-                  this.pressedId = pressed ? '__more__' : '';
-                });
-              })
-              .onClick(() => {
-                Haptics.tap();
-                this.onOpenPlace(this.bundle.summary.overflowTarget);
-              })
-              .id('welcome.needs_you.more')
+              .constraintSize({ minHeight: Tokens.controlBar })
+              .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceS, bottom: Tokens.spaceS })
             }
+            .width('100%')
+            .padding(0)
+            .backgroundColor(this.pressedId === '__more__' ? Colors.pressOverlay : Color.Transparent)
+            .onTouch((event: TouchEvent) => {
+              ButtonStyles.handlePressTouch(event, (pressed: boolean) => {
+                this.pressedId = pressed ? '__more__' : '';
+              });
+            })
+            .onClick(() => {
+              Haptics.tap();
+              this.onOpenPlace(this.bundle.summary.overflowTarget);
+            })
+            .id('welcome.needs_you.more')
           }
-          .width('100%')
-          .backgroundColor(Colors.surface)
-          .borderRadius(Tokens.radiusCard)
-          .clip(true)
-          .border({
-            width: PhoneStyle.surfaceEdgeWidth(0.5),
-            color: PhoneStyle.cardBorder(this.env.dark),
-            radius: Tokens.radiusCard
-          })
-          .shadow(PhoneStyle.cardElevation(this.env.dark))
-
-          CraftSpecularTopRim({ radius: Tokens.radiusCard })
         }
         .width('100%')
+        .backgroundColor(Colors.surface)
+        .background(this.dockDualShadowUnderlay)
+        .overlay(this.dockSpecularTopRim(), { align: Alignment.Top })
+        .borderRadius(Tokens.radiusCard)
+        .clip(true)
+        .border({
+          width: PhoneStyle.surfaceEdgeWidth(0.5),
+          color: PhoneStyle.cardBorder(this.env.dark),
+          radius: Tokens.radiusCard
+        })
+        .shadow(PhoneStyle.cardElevation(this.env.dark))
       }
       .width('100%')
       .id('shell.needs_you')

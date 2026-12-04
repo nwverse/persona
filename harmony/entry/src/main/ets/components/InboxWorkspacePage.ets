@@ -908,6 +908,7 @@ export struct InboxWorkspacePage {
   }
   @Local private choiceScrollX: number = 0;
   @Local private choiceViewportW: number = 0;
+  @Local private choiceViewportH: number = 0;
   @Local private choiceContentW: number = 0;
   private choiceScroller: Scroller = new Scroller();
 
@@ -923,55 +924,59 @@ export struct InboxWorkspacePage {
       }
     } catch (_) {}
   }
+  @Builder choiceEdgeOverlay() {
+    if (this.choiceEdgeMetrics().active && this.choiceViewportH > 0) {
+      HorizontalEdgeFadeOverlay({
+        showLeading: this.choiceEdgeMetrics().showLeading,
+        showTrailing: this.choiceEdgeMetrics().showTrailing,
+        leadingOpacity: this.choiceEdgeMetrics().leadingOpacity,
+        trailingOpacity: this.choiceEdgeMetrics().trailingOpacity,
+        fadeColor: this.listFill,
+        fadeWidth: this.choiceEdgeMetrics().fadeWidthVp,
+        overlayHeight: this.choiceViewportH,
+        identity: 'inbox.status.fade'
+      })
+    }
+  }
   @Builder choiceBar() {
-    Stack({ alignContent: Alignment.Center }) {
-      Scroll(this.choiceScroller) {
-        Row({space:4}) {
-          ForEach(this.choices,(choice:InboxQuickFilter) => {
-            Button({type:ButtonType.Capsule}) {
-              Row({space:5}) {
-                Text(tr(inboxTierLabel(choice.key))).fontSize(Tokens.typeSize('secondary', this.listCompact())).maxFontScale(Tokens.navigationTextMaxScale).minFontScale(Tokens.typeMinScale('secondary')).maxLines(1)
-                  .fontWeight(!Colors.systemControls && this.workspace.statusFilter === choice.key ? 600 : FontWeight.Medium)
-                  .fontColor(this.workspace.statusFilter === choice.key ? Colors.selectedFilterInk : Colors.ink).id('inbox.choice.label.' + choice.key)
-                if (choice.count && ['action','working','fyi','noise'].includes(choice.key)) Text(choice.count > 99 ? '99+' : String(choice.count))
-                  .fontSize(Tokens.typeSize('label', this.listCompact())).minFontScale(Tokens.typeMinScale('label'))
-                  .maxFontScale(Tokens.navigationTextMaxScale).fontFeature(Tokens.tabularNumerals).maxLines(1).fontWeight(600)
-                  .fontColor(this.countInk(choice.key))
-                  .textAlign(TextAlign.Center).padding({left:6,right:6})
-                  .constraintSize({minWidth:PhoneStyle.formSize(20.3,23,this.environment.fontScale),minHeight:PhoneStyle.formSize(17.7,25.7,this.environment.fontScale)})
-                  .backgroundColor(this.countFill(choice.key)).borderRadius(Tokens.radiusCapsule)
-              }.padding({left:8,right:8}).constraintSize({minHeight:PhoneStyle.formSize(26.3,33.7,this.environment.fontScale)}).borderRadius(Tokens.radiusCapsule)
-                .backgroundColor(this.workspace.statusFilter === choice.key ? Colors.selectedFilterFill : Color.Transparent)
-                .animation(Motion.state(this.environment.reduceMotion))
-            }.height(PhoneStyle.sidebarMetric(44,this.environment.fontScale))
-              .constraintSize({minWidth:PhoneStyle.sidebarMetric(44,this.environment.fontScale)}).padding(0).backgroundColor(Color.Transparent)
-              .accessibilityText([tr(inboxTierLabel(choice.key)),choice.count ? String(choice.count) : ''].filter((v:string) => !!v).join(' · '))
-              .accessibilitySelected(this.workspace.statusFilter === choice.key).onClick(() => this.pickChoice(choice.key)).id('inbox.choice.'+choice.key)
-          },(choice:InboxQuickFilter) => choice.key + '/' + String(choice.count))
-        }.padding({left:4,right:0})
-          .onAreaChange((_old: Area, area: Area) => {
-            const w = Number(area.width);
-            if (Number.isFinite(w) && w > 0 && Math.abs(w - this.choiceContentW) > 0.5) { this.choiceContentW = w; this.syncChoiceScroll(); }
-          })
-      }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).align(Alignment.Start).width('100%').id('inbox.status')
+    Scroll(this.choiceScroller) {
+      Row({space:4}) {
+        ForEach(this.choices,(choice:InboxQuickFilter) => {
+          Button({type:ButtonType.Capsule}) {
+            Row({space:5}) {
+              Text(tr(inboxTierLabel(choice.key))).fontSize(Tokens.typeSize('secondary', this.listCompact())).maxFontScale(Tokens.navigationTextMaxScale).minFontScale(Tokens.typeMinScale('secondary')).maxLines(1)
+                .fontWeight(!Colors.systemControls && this.workspace.statusFilter === choice.key ? 600 : FontWeight.Medium)
+                .fontColor(this.workspace.statusFilter === choice.key ? Colors.selectedFilterInk : Colors.ink).id('inbox.choice.label.' + choice.key)
+              if (choice.count && ['action','working','fyi','noise'].includes(choice.key)) Text(choice.count > 99 ? '99+' : String(choice.count))
+                .fontSize(Tokens.typeSize('label', this.listCompact())).minFontScale(Tokens.typeMinScale('label'))
+                .maxFontScale(Tokens.navigationTextMaxScale).fontFeature(Tokens.tabularNumerals).maxLines(1).fontWeight(600)
+                .fontColor(this.countInk(choice.key))
+                .textAlign(TextAlign.Center).padding({left:6,right:6})
+                .constraintSize({minWidth:PhoneStyle.formSize(20.3,23,this.environment.fontScale),minHeight:PhoneStyle.formSize(17.7,25.7,this.environment.fontScale)})
+                .backgroundColor(this.countFill(choice.key)).borderRadius(Tokens.radiusCapsule)
+            }.padding({left:8,right:8}).constraintSize({minHeight:PhoneStyle.formSize(26.3,33.7,this.environment.fontScale)}).borderRadius(Tokens.radiusCapsule)
+              .backgroundColor(this.workspace.statusFilter === choice.key ? Colors.selectedFilterFill : Color.Transparent)
+              .animation(Motion.state(this.environment.reduceMotion))
+          }.height(PhoneStyle.sidebarMetric(44,this.environment.fontScale))
+            .constraintSize({minWidth:PhoneStyle.sidebarMetric(44,this.environment.fontScale)}).padding(0).backgroundColor(Color.Transparent)
+            .accessibilityText([tr(inboxTierLabel(choice.key)),choice.count ? String(choice.count) : ''].filter((v:string) => !!v).join(' · '))
+            .accessibilitySelected(this.workspace.statusFilter === choice.key).onClick(() => this.pickChoice(choice.key)).id('inbox.choice.'+choice.key)
+        },(choice:InboxQuickFilter) => choice.key + '/' + String(choice.count))
+      }.padding({left:4,right:0})
         .onAreaChange((_old: Area, area: Area) => {
           const w = Number(area.width);
-          if (Number.isFinite(w) && w > 0 && Math.abs(w - this.choiceViewportW) > 0.5) { this.choiceViewportW = w; this.syncChoiceScroll(); }
+          if (Number.isFinite(w) && w > 0 && Math.abs(w - this.choiceContentW) > 0.5) { this.choiceContentW = w; this.syncChoiceScroll(); }
         })
-        .onDidScroll(() => { this.syncChoiceScroll(); })
-        .onScrollStop(() => { this.syncChoiceScroll(); })
-      if (this.choiceEdgeMetrics().active) {
-        HorizontalEdgeFadeOverlay({
-          showLeading: this.choiceEdgeMetrics().showLeading,
-          showTrailing: this.choiceEdgeMetrics().showTrailing,
-          leadingOpacity: this.choiceEdgeMetrics().leadingOpacity,
-          trailingOpacity: this.choiceEdgeMetrics().trailingOpacity,
-          fadeColor: this.listFill,
-          fadeWidth: this.choiceEdgeMetrics().fadeWidthVp,
-          identity: 'inbox.status.fade'
-        })
-      }
-    }.width('100%')
+    }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).align(Alignment.Start).width('100%').id('inbox.status')
+      .onAreaChange((_old: Area, area: Area) => {
+        const w = Number(area.width);
+        const h = Number(area.height);
+        if (Number.isFinite(w) && w > 0 && Math.abs(w - this.choiceViewportW) > 0.5) { this.choiceViewportW = w; this.syncChoiceScroll(); }
+        if (Number.isFinite(h) && h > 0 && Math.abs(h - this.choiceViewportH) > 0.5) { this.choiceViewportH = h; }
+      })
+      .onDidScroll(() => { this.syncChoiceScroll(); })
+      .onScrollStop(() => { this.syncChoiceScroll(); })
+      .overlay(this.choiceEdgeOverlay(), { align: Alignment.Center })
   }
   private chipTouchRegion(): Rectangle {
     const height = PhoneStyle.sidebarMetric(44, this.environment.fontScale);

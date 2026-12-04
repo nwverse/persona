@@ -246,6 +246,7 @@ export struct SettingsDirectory {
   @Require @Param label: (page: string) => string;
   @Event onOpen: (page: string) => void = () => {};
   @Event onQueryChange: (query: string) => void = () => {};
+  @Event onStartFirstChat: () => void = () => {};
   private field: TextInputController = new TextInputController();
   private mounted: boolean = false;
   private statusRevision:number=0;
@@ -253,6 +254,7 @@ export struct SettingsDirectory {
   @Local private savedPromptsOpen: boolean = false;
   @Local private navigationOrderOpen: boolean = false;
   @Local private checklistOpen: boolean = false;
+  @Local private checklistRefreshRev: number = 0;
   @Local private onboardingPersistence: OnboardingPersistenceState = defaultOnboardingPersistence();
   @Local private translationStore: ReplyTranslationStore = replyTranslationStore;
 
@@ -260,8 +262,8 @@ export struct SettingsDirectory {
   aboutToDisappear():void { this.mounted=false; this.statusRevision++; this.meeting.close(); }
   @Monitor('model.profile','model.features','model.connected') meetingOwnerChanged():void { this.meeting.open(this.model);this.readHubStatus(); }
   private loadOnboardingPersistence(): void {
+    this.onboardingPersistence = defaultOnboardingPersistence();
     if (!this.model.profile?.id || typeof this.model.captureView !== 'function') {
-      this.onboardingPersistence = defaultOnboardingPersistence();
       return;
     }
     this.model.captureView(ONBOARDING_VIEW_STORAGE_KEY).read().then((raw: string) => {
@@ -274,6 +276,7 @@ export struct SettingsDirectory {
     else if (action === 'devices') this.openEntry('machines');
     else if (action === 'notifications') this.openEntry('notifications');
     else if (action === 'models') this.openEntry('models');
+    else if (action === 'first_chat') this.onStartFirstChat();
   }
   private async readHubStatus():Promise<void> {
     const owner=this.model,revision=++this.statusRevision;
@@ -402,9 +405,11 @@ export struct SettingsDirectory {
         };
         this.onboardingPersistence = next;
         this.checklistOpen = false;
-        saveOnboardingPersistence(this.model, next).catch(() => {});
+        saveOnboardingPersistence(this.model, next)
+          .then(() => { this.checklistRefreshRev++; })
+          .catch(() => {});
       },
-      onClose: () => { this.checklistOpen = false; }
+      onClose: () => { this.checklistOpen = false; this.checklistRefreshRev++; }
     })
   }
   @Builder savedPromptsSheetBuilder() {
@@ -557,6 +562,7 @@ export struct SettingsDirectory {
           ChecklistSettingsRow({
             model: this.model,
             elevated: this.elevated,
+            refreshRevision: this.checklistRefreshRev,
             onOpen: () => {
               this.loadOnboardingPersistence();
               this.checklistOpen = true;

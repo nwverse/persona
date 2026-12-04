@@ -5,21 +5,24 @@ import {
   smoothstepScrimStops
 } from '../core/VisualCraft';
 import type { HorizontalEdgeFadeMetrics, SmoothstepStop } from '../core/VisualCraft';
+import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 
 /**
  * Resolves a semantic ResourceColor into an 8-stop smoothstep gradient array (`[ResourceColor, number][]`)
  * matching iOS `EasedFade` (FooterFog.swift) with zero hardcoded hex literals.
+ * Reads `nativeEnvironment.dark` (or explicit `dark` param) so ArkUI V2 tracks Light <-> Dark changes.
  */
 export function smoothstepLinearColors(
   baseColor: ResourceColor,
   opaqueToClear: boolean = true,
   solidFraction: number = 0,
-  steps: number = 8
+  steps: number = 8,
+  dark: boolean = nativeEnvironment.dark
 ): Array<[ResourceColor, number]> {
   const stops: SmoothstepStop[] = smoothstepScrimStops(solidFraction, steps, opaqueToClear);
-  let r = 255;
-  let g = 255;
-  let b = 255;
+  let r = dark ? 0 : 255;
+  let g = dark ? 0 : 255;
+  let b = dark ? 0 : 255;
   let resolved = false;
   try {
     const metrics = ColorMetrics.resourceColor(baseColor);
@@ -55,6 +58,7 @@ export struct SmoothstepScrim {
   @Param scrimHeight: number = 28;
   @Param solidFraction: number = 0;
   @Param identity: string = 'persona.smoothstep_scrim';
+  @Local private env: NativeEnvironment = nativeEnvironment;
 
   build() {
     Row()
@@ -62,7 +66,7 @@ export struct SmoothstepScrim {
       .height(this.scrimHeight)
       .linearGradient({
         direction: this.edge === 'top' ? GradientDirection.Bottom : GradientDirection.Top,
-        colors: smoothstepLinearColors(this.color, true, this.solidFraction, 8)
+        colors: smoothstepLinearColors(this.color, true, this.solidFraction, 8, this.env.dark)
       })
       .hitTestBehavior(HitTestMode.None)
       .accessibilityLevel('no')
@@ -73,6 +77,7 @@ export struct SmoothstepScrim {
 /**
  * Dynamic horizontal 8-stop smoothstep edge-fade overlay for chip/filter bars.
  * Shows fade caps only on edges where more horizontal content can be scrolled.
+ * Uses explicit numeric `overlayHeight` (or `'100%'` inside `.overlay(...)`) so it never inflates an auto-height Stack.
  */
 @ComponentV2
 export struct HorizontalEdgeFadeOverlay {
@@ -82,17 +87,19 @@ export struct HorizontalEdgeFadeOverlay {
   @Param trailingOpacity: number = 1;
   @Param fadeColor: ResourceColor = Colors.grouped;
   @Param fadeWidth: number = 24;
+  @Param overlayHeight: number = 0;
   @Param identity: string = 'persona.edge_fade';
+  @Local private env: NativeEnvironment = nativeEnvironment;
 
   build() {
     Row() {
       if (this.showLeading && this.fadeWidth > 0) {
         Row()
           .width(this.fadeWidth)
-          .height('100%')
+          .height(this.overlayHeight > 0 ? this.overlayHeight : '100%')
           .linearGradient({
             direction: GradientDirection.Right,
-            colors: smoothstepLinearColors(this.fadeColor, true, 0, 8)
+            colors: smoothstepLinearColors(this.fadeColor, true, 0, 8, this.env.dark)
           })
           .opacity(this.leadingOpacity)
           .hitTestBehavior(HitTestMode.None)
@@ -103,10 +110,10 @@ export struct HorizontalEdgeFadeOverlay {
       if (this.showTrailing && this.fadeWidth > 0) {
         Row()
           .width(this.fadeWidth)
-          .height('100%')
+          .height(this.overlayHeight > 0 ? this.overlayHeight : '100%')
           .linearGradient({
             direction: GradientDirection.Left,
-            colors: smoothstepLinearColors(this.fadeColor, true, 0, 8)
+            colors: smoothstepLinearColors(this.fadeColor, true, 0, 8, this.env.dark)
           })
           .opacity(this.trailingOpacity)
           .hitTestBehavior(HitTestMode.None)
@@ -115,14 +122,15 @@ export struct HorizontalEdgeFadeOverlay {
       }
     }
     .width('100%')
-    .height('100%')
+    .height(this.overlayHeight > 0 ? this.overlayHeight : '100%')
     .hitTestBehavior(HitTestMode.None)
     .accessibilityLevel('no')
   }
 }
 
 /**
- * Convenience horizontal chip scroller with automatic scroll-driven 8-stop smoothstep EdgeFade.
+ * Convenience horizontal chip scroller with automatic scroll-driven 8-stop smoothstep EdgeFade
+ * attached via `.overlay(...)` directly on the `Scroll` (never an auto-height Stack wrapping `.height('100%')`).
  */
 @ComponentV2
 export struct EdgeFadeScroller {
@@ -132,6 +140,7 @@ export struct EdgeFadeScroller {
   @BuilderParam content: () => void;
   @Local private scrollOffsetX: number = 0;
   @Local private viewportWidth: number = 0;
+  @Local private viewportHeight: number = 0;
   @Local private contentWidth: number = 0;
   private scroller: Scroller = new Scroller();
 
@@ -151,47 +160,52 @@ export struct EdgeFadeScroller {
     } catch (_) {}
   }
 
+  @Builder edgeOverlay() {
+    if (this.edgeMetrics.active && this.viewportHeight > 0) {
+      HorizontalEdgeFadeOverlay({
+        showLeading: this.edgeMetrics.showLeading,
+        showTrailing: this.edgeMetrics.showTrailing,
+        leadingOpacity: this.edgeMetrics.leadingOpacity,
+        trailingOpacity: this.edgeMetrics.trailingOpacity,
+        fadeColor: this.fadeColor,
+        fadeWidth: this.edgeMetrics.fadeWidthVp,
+        overlayHeight: this.viewportHeight,
+        identity: this.identity + '.fade'
+      })
+    }
+  }
+
   build() {
-    Stack({ alignContent: Alignment.Center }) {
-      Scroll(this.scroller) {
-        Row() {
-          this.content()
-        }
-        .onAreaChange((_old: Area, area: Area) => {
-          const w = Number(area.width);
-          if (Number.isFinite(w) && w > 0 && Math.abs(w - this.contentWidth) > 0.5) {
-            this.contentWidth = w;
-            this.syncOffset();
-          }
-        })
+    Scroll(this.scroller) {
+      Row() {
+        this.content()
       }
-      .scrollable(ScrollDirection.Horizontal)
-      .scrollBar(BarState.Off)
-      .align(Alignment.Start)
-      .width('100%')
       .onAreaChange((_old: Area, area: Area) => {
         const w = Number(area.width);
-        if (Number.isFinite(w) && w > 0 && Math.abs(w - this.viewportWidth) > 0.5) {
-          this.viewportWidth = w;
+        if (Number.isFinite(w) && w > 0 && Math.abs(w - this.contentWidth) > 0.5) {
+          this.contentWidth = w;
           this.syncOffset();
         }
       })
-      .onDidScroll(() => { this.syncOffset(); })
-      .onScrollStop(() => { this.syncOffset(); })
-      .id(this.identity)
-
-      if (this.edgeMetrics.active) {
-        HorizontalEdgeFadeOverlay({
-          showLeading: this.edgeMetrics.showLeading,
-          showTrailing: this.edgeMetrics.showTrailing,
-          leadingOpacity: this.edgeMetrics.leadingOpacity,
-          trailingOpacity: this.edgeMetrics.trailingOpacity,
-          fadeColor: this.fadeColor,
-          fadeWidth: this.edgeMetrics.fadeWidthVp,
-          identity: this.identity + '.fade'
-        })
-      }
     }
+    .scrollable(ScrollDirection.Horizontal)
+    .scrollBar(BarState.Off)
+    .align(Alignment.Start)
     .width('100%')
+    .onAreaChange((_old: Area, area: Area) => {
+      const w = Number(area.width);
+      const h = Number(area.height);
+      if (Number.isFinite(w) && w > 0 && Math.abs(w - this.viewportWidth) > 0.5) {
+        this.viewportWidth = w;
+        this.syncOffset();
+      }
+      if (Number.isFinite(h) && h > 0 && Math.abs(h - this.viewportHeight) > 0.5) {
+        this.viewportHeight = h;
+      }
+    })
+    .onDidScroll(() => { this.syncOffset(); })
+    .onScrollStop(() => { this.syncOffset(); })
+    .overlay(this.edgeOverlay(), { align: Alignment.Center })
+    .id(this.identity)
   }
 }

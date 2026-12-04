@@ -61,19 +61,36 @@ function readinessQuestions(result: Record<string, Object>): WelcomeSuggestion[]
   return questions.length ? questions : builtInQuestions();
 }
 
-function parseHubReadinessSteps(result: Record<string, Object>): HubReadinessStepInput[] {
+function parseHubReadinessSteps(
+  result: Record<string, Object>,
+  lookupMachineName?: (id: string) => string
+): HubReadinessStepInput[] {
   const out: HubReadinessStepInput[] = [];
+  const rawTopMachine = result['machine'] as Record<string, Object> | undefined;
+  const topMachineId = rawTopMachine && typeof rawTopMachine === 'object' ? Wire.text(rawTopMachine, 'id') : '';
+  const topMachineName = rawTopMachine && typeof rawTopMachine === 'object' ? Wire.text(rawTopMachine, 'name') : '';
   for (const item of Wire.rows(result, 'steps')) {
     const id = Wire.text(item, 'id');
     const state = Wire.text(item, 'state');
     if (!id || !state) continue;
+    const stepMachine = Wire.text(item, 'machine');
+    let machineName = '';
+    if (stepMachine && topMachineId && stepMachine === topMachineId && topMachineName) {
+      machineName = topMachineName;
+    } else if (stepMachine && typeof lookupMachineName === 'function') {
+      const resolved = (lookupMachineName(stepMachine) || '').trim();
+      if (resolved && resolved !== stepMachine) machineName = resolved;
+    } else if (!stepMachine && topMachineName) {
+      machineName = topMachineName;
+    }
     out.push({
       id,
       state,
       code: Wire.text(item, 'code'),
       title: Wire.text(item, 'title'),
       detail: Wire.text(item, 'detail'),
-      machine: Wire.text(item, 'machine')
+      machine: stepMachine,
+      machineName
     });
   }
   return out;
@@ -86,6 +103,7 @@ export struct AssistantWelcome {
   @Event onPlace: (name: string) => void = () => {};
   @Event onAsk: (prompt: string) => void = () => {};
   @Event onOpenResource: (row: ResourceRow) => void = (_row: ResourceRow) => {};
+  @Event onFocusComposer: () => void = () => {};
   @Local suggestions: WelcomeSuggestion[] = [];
   @Local help: WelcomeSuggestion | undefined;
   @Local helpShown: boolean = false;
@@ -130,7 +148,8 @@ export struct AssistantWelcome {
       const result = await owner.repo().call('/api/v1/assistant/readiness');
       if (revision === this.revision && this.model === owner && this.targetKey() === key) {
         this.suggestions = readinessQuestions(result);
-        this.hubReadinessSteps = parseHubReadinessSteps(result);
+        const lookup = typeof owner.machineName === 'function' ? (id: string): string => owner.machineName(id) : undefined;
+        this.hubReadinessSteps = parseHubReadinessSteps(result, lookup);
       }
     } catch (_) {
       if (revision === this.revision && this.model === owner && this.targetKey() === key) this.suggestions = builtInQuestions();
@@ -162,59 +181,62 @@ export struct AssistantWelcome {
     this.onAsk(item.prompt);
   }
   @Builder question(item: WelcomeSuggestion) {
-    Stack({ alignContent: Alignment.Top }) {
-      CraftDualShadowUnderlay({
-        radius: Tokens.radiusCard,
-        fillColor: Colors.styleCard || Colors.codeSurface,
-        tier: 'card'
+    Button({type:ButtonType.Normal}) {
+      Column({space:12}) {
+        Row() {
+          Stack({ alignContent: Alignment.Center }) {
+            SymbolGlyph(this.questionSymbol(item.id)).fontSize('18vp').fontColor([this.questionTint(item.id)])
+          }
+            .width(Tokens.controlCompact)
+            .height(Tokens.controlCompact)
+            .borderRadius(Tokens.radiusControl)
+            .backgroundColor(this.questionWell(item.id))
+            .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: Tokens.radiusControl })
+          Blank().layoutWeight(1)
+          SymbolGlyph($r('sys.symbol.arrow_up_right')).fontSize('12vp').fontColor([Colors.tertiary]).accessibilityLevel('no')
+        }.width('100%').alignItems(VerticalAlign.Top)
+        Text(item.title)
+          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.environment.isCompactSlab))
+          .fontWeight(FontWeight.Medium).fontColor(Colors.ink)
+          .width('100%').textAlign(TextAlign.Start).maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
+      }.width('100%').constraintSize({ minHeight: this.environment.isCompactSlab ? 96 : 106 }).alignItems(HorizontalAlign.Start).justifyContent(FlexAlign.SpaceBetween).padding(14)
+    }.width('100%').padding(0)
+      .backgroundColor(Colors.styleCard || Colors.codeSurface)
+      .background(this.suggestionDualShadowUnderlay)
+      .overlay(this.suggestionSpecularTopRim(), { align: Alignment.Top })
+      .borderRadius(Tokens.radiusCard)
+      .border({
+        width: PhoneStyle.surfaceEdgeWidth(0.5),
+        color: PhoneStyle.cardBorder(this.environment.dark),
+        radius: Tokens.radiusCard
       })
-      Button({type:ButtonType.Normal}) {
-        Column({space:12}) {
-          Row() {
-            Stack({ alignContent: Alignment.Center }) {
-              SymbolGlyph(this.questionSymbol(item.id)).fontSize('18vp').fontColor([this.questionTint(item.id)])
-            }
-              .width(Tokens.controlCompact)
-              .height(Tokens.controlCompact)
-              .borderRadius(Tokens.radiusControl)
-              .backgroundColor(this.questionWell(item.id))
-              .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: Tokens.radiusControl })
-            Blank().layoutWeight(1)
-            SymbolGlyph($r('sys.symbol.arrow_up_right')).fontSize('12vp').fontColor([Colors.tertiary]).accessibilityLevel('no')
-          }.width('100%').alignItems(VerticalAlign.Top)
-          Text(item.title)
-            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('secondary'))
-            .maxFontScale(Tokens.typeMaxScale('secondary'))
-            .lineHeight(Tokens.typeLineHeightVp('secondary', this.environment.fontScale, this.environment.isCompactSlab))
-            .fontWeight(FontWeight.Medium).fontColor(Colors.ink)
-            .width('100%').textAlign(TextAlign.Start).maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
-        }.width('100%').constraintSize({ minHeight: this.environment.isCompactSlab ? 96 : 106 }).alignItems(HorizontalAlign.Start).justifyContent(FlexAlign.SpaceBetween).padding(14)
-      }.width('100%').padding(0)
-        .backgroundColor(Colors.styleCard || Colors.codeSurface)
-        .borderRadius(Tokens.radiusCard)
-        .border({
-          width: PhoneStyle.surfaceEdgeWidth(0.5),
-          color: PhoneStyle.cardBorder(this.environment.dark),
-          radius: Tokens.radiusCard
-        })
-        .shadow(PhoneStyle.cardElevation(this.environment.dark))
-        .scale({
-          x: this.pressedSuggestion === item.id ? MotionTokens.pressScale : 1,
-          y: this.pressedSuggestion === item.id ? MotionTokens.pressScale : 1
-        })
-        .animation(Motion.release(this.environment.reduceMotion))
-        .onTouch((event: TouchEvent) => {
-          ButtonStyles.handlePressTouch(event, (pressed: boolean) => {
-            if (pressed) this.pressedSuggestion = item.id;
-            else if (this.pressedSuggestion === item.id) this.pressedSuggestion = '';
-          });
-        })
-        .accessibilityText(item.title).enabled(item.local || this.canAsk)
-        .onClick(() => { Haptics.tap(); this.choose(item); }).id('welcome.suggestion.' + item.id)
-
-      CraftSpecularTopRim({ radius: Tokens.radiusCard })
-    }.width('100%')
+      .shadow(PhoneStyle.cardElevation(this.environment.dark))
+      .scale({
+        x: this.pressedSuggestion === item.id ? MotionTokens.pressScale : 1,
+        y: this.pressedSuggestion === item.id ? MotionTokens.pressScale : 1
+      })
+      .animation(Motion.release(this.environment.reduceMotion))
+      .onTouch((event: TouchEvent) => {
+        ButtonStyles.handlePressTouch(event, (pressed: boolean) => {
+          if (pressed) this.pressedSuggestion = item.id;
+          else if (this.pressedSuggestion === item.id) this.pressedSuggestion = '';
+        });
+      })
+      .accessibilityText(item.title).enabled(item.local || this.canAsk)
+      .onClick(() => { Haptics.tap(); this.choose(item); }).id('welcome.suggestion.' + item.id)
+  }
+  @Builder suggestionDualShadowUnderlay() {
+    CraftDualShadowUnderlay({
+      radius: Tokens.radiusCard,
+      fillColor: Colors.styleCard || Colors.codeSurface,
+      tier: 'card'
+    })
+  }
+  @Builder suggestionSpecularTopRim() {
+    CraftSpecularTopRim({ radius: Tokens.radiusCard })
   }
   private questionTint(id: string): ResourceColor {
     if (id === 'today' || id === 'agenda') return Colors.needsMark;
@@ -262,14 +284,13 @@ export struct AssistantWelcome {
   private loadOnboardingPersistence(): void {
     const owner = this.model;
     const revision = this.revision;
+    this.onboardingPersistence = defaultOnboardingPersistence();
     if (owner.profile?.id && typeof owner.captureView === 'function') {
       owner.captureView(ONBOARDING_VIEW_STORAGE_KEY).read().then((raw: string) => {
         if (revision === this.revision && this.model === owner) {
           this.onboardingPersistence = parseOnboardingPersistence(raw);
         }
       }).catch(() => {});
-    } else {
-      this.onboardingPersistence = defaultOnboardingPersistence();
     }
   }
 
@@ -284,24 +305,19 @@ export struct AssistantWelcome {
       return;
     }
     if (action === 'notifications') {
-      const next: OnboardingPersistenceState = {
-        dismissed: this.onboardingPersistence.dismissed,
-        completedAt: this.onboardingPersistence.completedAt,
-        acknowledgedNotificationStep: true
-      };
-      this.onboardingPersistence = next;
-      saveOnboardingPersistence(this.model, next).catch(() => {});
-      this.onPlace('notifications');
+      this.onPlace('notification_settings');
       return;
     }
     if (action === 'models') {
       this.onPlace('settings');
       return;
     }
-    if (action === 'first_chat' && this.canAsk) {
-      const starter = this.suggestions.find((item: WelcomeSuggestion) => !item.local);
+    if (action === 'first_chat') {
+      const starter = this.canAsk ? this.suggestions.find((item: WelcomeSuggestion) => !item.local) : undefined;
       if (starter) {
         this.onAsk(starter.prompt);
+      } else {
+        this.onFocusComposer();
       }
     }
   }
