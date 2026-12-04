@@ -41,6 +41,19 @@ func backgroundTurn(f *fakeHub) {
 	f.mu.Unlock()
 }
 
+// listedOnMac puts sessions ids on mac's list, as its node lists them, so their turns can be read.
+func listedOnMac(ft *fleetTest, f *fakeHub, s *Service, ids ...string) {
+	var list []proto.Session
+	for _, id := range ids {
+		list = append(list, proto.Session{SessionID: id, MachineID: "mac", Title: id, Cwd: "/code/app", Status: proto.StatusBlocked,
+			UpdatedAt: time.Now().UTC()})
+	}
+	ft.d.setSessions("mac", list)
+	b, _ := json.Marshal(map[string]any{"sessions": list})
+	s.NodeEvent("mac", "sessions.changed", b)
+	f.setSessions("mac", list...)
+}
+
 func stillPending(t *testing.T, s *Service, id string) {
 	t.Helper()
 	s.fleet.mu.Lock()
@@ -91,7 +104,7 @@ func TestQuestionTimeoutTellsTheAgentToGoOn(t *testing.T) {
 	var told bool
 	for _, raw := range e.toldOf(assistantwire.EventFleetResolved) {
 		var done assistantwire.FleetResolved
-		if json.Unmarshal(raw, &done) == nil && done.ID == q.ID && done.AnsweredBy == proto.AnsweredByTimeout && done.Answers[timeoutAsk] == answer {
+		if json.Unmarshal(raw, &done) == nil && done.ID == assistantwire.FleetResolvedID(q.ID) && done.AnsweredBy == proto.AnsweredByTimeout && done.Answers[timeoutAsk] == answer {
 			told = true
 		}
 	}
@@ -141,6 +154,7 @@ func TestQuestionTimeoutOffByDefault(t *testing.T) {
 // beside them does.
 func TestQuestionTimeoutLeavesTheOwnersCardsWaiting(t *testing.T) {
 	ft := newFleetTest(t)
+	listedOnMac(ft, ft.f, ft.s, "s1", "s2")
 	backgroundTurn(ft.f)
 	questionTimeout(t, ft.s, 30)
 	old := func(id string) proto.Interaction {
@@ -185,6 +199,7 @@ func TestQuestionTimeoutLeavesTheOwnersCardsWaiting(t *testing.T) {
 	ft.s.askUp.escalated = map[string]escalatedCard{"ix_escalated": {todo: "todo_1", at: time.Now()}}
 	ft.s.fleet.mu.Unlock()
 	control := old("ix_control")
+	control.SessionID = "s2" // a hook card replaces its own session's screen card
 	done := make(chan proto.Resolution, 1)
 	go func() { r, _ := ft.s.waitInteraction(context.Background(), control); done <- r }()
 	ft.waitPending(len(cases) + 1)
@@ -215,6 +230,7 @@ func TestQuestionTimeoutKeepsTheOwnersTurn(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ft := newFleetTest(t)
+			listedOnMac(ft, ft.f, ft.s, "s1")
 			ft.f.mu.Lock()
 			ft.f.items = tc.items
 			ft.f.mu.Unlock()
@@ -292,6 +308,7 @@ func TestQuestionTimeoutAnswerFirstWins(t *testing.T) {
 // first check of the next manager answers it once it is due.
 func TestQuestionTimeoutSurvivesAManagerRestart(t *testing.T) {
 	ft := newFleetTest(t)
+	listedOnMac(ft, ft.f, ft.s, "s1")
 	questionTimeout(t, ft.s, 30)
 	q := timeoutQuestion("ix_q_restart", "s1", 20*time.Minute)
 	q.Resumable = true
@@ -307,6 +324,7 @@ func TestQuestionTimeoutSurvivesAManagerRestart(t *testing.T) {
 	backgroundTurn(f2)
 	s2 := newRestartedService(t, Options{Hub: f2, Store: func() Store { return st }, Logf: testLogf(t), Devices: ft.d})
 	s2.FleetUp(context.Background())
+	listedOnMac(ft, f2, s2, "s1")
 	if _, ok := s2.pendingIx(q.ID); !ok {
 		t.Fatal("the next manager did not restore the question")
 	}
@@ -353,6 +371,7 @@ func TestGoldenQuestionTimedOutAnswer(t *testing.T) {
 	for _, locale := range []string{"zh-Hans", "en", "ja"} {
 		t.Run(locale, func(t *testing.T) {
 			ft := newFleetTest(t)
+			listedOnMac(ft, ft.f, ft.s, "s1")
 			setAgentLanguage(ft.f, locale)
 			backgroundTurn(ft.f)
 			questionTimeout(t, ft.s, 45)

@@ -86,7 +86,7 @@ func (s *Service) timeoutQuestionLocked(p *pending) bool {
 	if ix.Kind != proto.IxQuestion || len(ix.Questions) == 0 || !slices.Contains(questionTimeoutTools, ix.ToolName) {
 		return false
 	}
-	if p.claimed || p.local != nil || p.prepared != nil || p.handedToOwner || p.answerDelivery != "" {
+	if p.claimed || p.local != nil || p.prepared != nil || p.handedToOwner || !p.answerDelivery.IsOpen() {
 		return false // answered already, answered on a terminal or by the manager itself, or handed to the owner
 	}
 	if secretOrForm(ix) || ix.Private || ix.OutwardWrite || ix.OwnerProposal || ix.ApprovalBatchID != "" || ix.DecisionClass != "" ||
