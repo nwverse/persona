@@ -298,5 +298,9 @@
   "kanban_show_empty_directions": "空の方向を表示 ({count})",
   "kanban_hide_empty_directions": "空の方向を隠す ({count})",
   "kanban_subtasks_more": "他 {count} 件",
-  "kanban_subtasks_less": "折りたたむ"
+  "kanban_subtasks_less": "折りたたむ",
+  "kanban_group_by_parent": "親タスク別表示",
+  "kanban_nesting_switch_to_grouped": "単一の親タスク列を自動展開中。クリックして親タスク別に集約",
+  "kanban_nesting_switch_to_auto": "親タスク別に集約中。クリックして単一の親タスク列を自動展開",
+  "kanban_umbrella_open_label": "親タスク「{title}」を開く（{done}/{total}）"
 }

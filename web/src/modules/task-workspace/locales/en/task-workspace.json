@@ -298,5 +298,9 @@
   "kanban_show_empty_directions": "Show empty directions ({count})",
   "kanban_hide_empty_directions": "Hide empty directions ({count})",
   "kanban_subtasks_more": "+{count} more",
-  "kanban_subtasks_less": "Show fewer"
+  "kanban_subtasks_less": "Show fewer",
+  "kanban_group_by_parent": "Group by parent",
+  "kanban_nesting_switch_to_grouped": "Single-umbrella columns are flattened. Click to group subtasks under parent cards.",
+  "kanban_nesting_switch_to_auto": "Grouped by parent cards. Click to auto-flatten single-umbrella columns.",
+  "kanban_umbrella_open_label": "Open parent task {title} ({done}/{total})"
 }

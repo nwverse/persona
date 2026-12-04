@@ -1,10 +1,12 @@
 // Multi-column Direction Kanban board + right slide-over Quick-Peek Drawer for Global Workspace Overview
-// (#19908 P4-14d / P4-16b).
+// (#19908 P4-14d / P4-16b / P4-19b).
 // Domain rule: task phases (needs_you / working / waiting / pending_review / done) are read-only live
 // projections from Agent execution and gates. Columns are ALWAYS grouped by Direction with Uncategorized
 // pinned first as the triage inbox, empty direction columns hidden by default behind a toolbar toggle
-// (while card move menus always list every direction), and active child tasks converged inside their
-// parent card when both live in the same column. Never shown in single-direction workspace mode.
+// (while card move menus always list every direction). In default "auto" nesting mode, a named direction
+// column with a single top-level umbrella parent and >= 1 active subtasks automatically lifts that umbrella
+// into a compact clickable header bar and flattens its direct active subtasks into standalone cards (keeping
+// deeper grandchildren converged inside their parent card). Never shown in single-direction workspace mode.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createTask, getCachedTaskDetail, type TaskSummary } from "../../features/tasks";
 import { formatDate, t } from "../../i18n";
@@ -30,6 +32,36 @@ import {
 
 const DRAG_MIME = "application/x-persona-task-id";
 const MAX_INLINE_SUBTASKS = 3;
+
+export type DirectionKanbanNestingMode = "auto" | "grouped";
+export const KANBAN_NESTING_MODE_STORAGE_KEY = "persona.taskWorkspace.kanbanNestingMode";
+
+export function readKanbanNestingModePref(): DirectionKanbanNestingMode {
+  try {
+    return localStorage.getItem(KANBAN_NESTING_MODE_STORAGE_KEY) === "grouped" ? "grouped" : "auto";
+  } catch {
+    return "auto";
+  }
+}
+
+export function writeKanbanNestingModePref(mode: DirectionKanbanNestingMode): void {
+  try {
+    localStorage.setItem(KANBAN_NESTING_MODE_STORAGE_KEY, mode);
+  } catch {
+    // ignore storage failures in private browsing
+  }
+}
+
+export interface DirectionKanbanUmbrellaModel {
+  id: string;
+  title: string;
+  bucket: TodoBoardSectionKey;
+  manager?: string;
+  childProgress: { done: number; total: number; needsYou: number };
+  hasPendingDecision: boolean;
+  /** Real direction ID (`""` for Uncategorized). */
+  directionId: string;
+}
 
 export interface DirectionKanbanSubtaskModel {
   id: string;
@@ -63,8 +95,10 @@ export interface DirectionKanbanColumnModel {
   label: string;
   uncategorized: boolean;
   doneCount: number;
-  /** Total active tasks in this column (top-level cards + converged active subtasks). */
+  /** Total active tasks in this column (umbrella parent if lifted + top-level cards + converged active subtasks). */
   activeTaskCount: number;
+  /** Non-null when "auto" mode lifts a single umbrella parent shell to the column header bar. */
+  umbrellaParent: DirectionKanbanUmbrellaModel | null;
   cards: DirectionKanbanCardModel[];
 }
 
@@ -134,17 +168,25 @@ interface BuildColumnsInput {
   uncategorizedLabel: string;
   optimisticMoves: Readonly<Record<string, string>>;
   optimisticCreated: readonly DirectionKanbanCardModel[];
+  nestingMode?: DirectionKanbanNestingMode;
 }
 
 /**
  * Converges open child tasks inside their top-level parent card when both reside in the same
- * column, guarding against cycles so no task ever disappears.
+ * column, guarding against cycles so no task ever disappears. When `allowSingleUmbrellaFlatten`
+ * is true and the column has exactly 1 top-level task with >= 1 active descendant, lifts that
+ * umbrella parent into a compact column header bar and flattens its direct children into
+ * standalone cards (while still converging grandchildren beneath each child card).
  */
-function convergeColumnCards(rawCards: readonly DirectionKanbanCardModel[]): {
+function convergeColumnCards(
+  rawCards: readonly DirectionKanbanCardModel[],
+  allowSingleUmbrellaFlatten = false,
+): {
   cards: DirectionKanbanCardModel[];
+  umbrellaParent: DirectionKanbanUmbrellaModel | null;
   activeTaskCount: number;
 } {
-  if (rawCards.length === 0) return { cards: [], activeTaskCount: 0 };
+  if (rawCards.length === 0) return { cards: [], umbrellaParent: null, activeTaskCount: 0 };
 
   const byId = new Map<string, DirectionKanbanCardModel>();
   for (const card of rawCards) {
@@ -188,6 +230,42 @@ function convergeColumnCards(rawCards: readonly DirectionKanbanCardModel[]): {
     }
   }
 
+  if (allowSingleUmbrellaFlatten && topLevelCards.length === 1 && rawCards.length > 1) {
+    const umbrella = topLevelCards[0]!;
+    const remainingCards = rawCards.filter((card) => card.id !== umbrella.id);
+    if (remainingCards.length > 0) {
+      const nestedNeedsYou = remainingCards.filter((item) => item.bucket === "needs_you").length;
+      const prev = umbrella.childProgress;
+      const childProgress = prev
+        ? {
+            done: prev.done,
+            total: Math.max(prev.total, prev.done + remainingCards.length),
+            needsYou: Math.max(prev.needsYou, nestedNeedsYou),
+          }
+        : {
+            done: 0,
+            total: remainingCards.length,
+            needsYou: nestedNeedsYou,
+          };
+      // Flatten one level only: direct children become standalone cards, while deeper grandchildren
+      // still converge cleanly inside their direct parent card.
+      const flattened = convergeColumnCards(remainingCards, false);
+      return {
+        cards: flattened.cards,
+        umbrellaParent: {
+          id: umbrella.id,
+          title: umbrella.title,
+          bucket: umbrella.bucket,
+          manager: umbrella.manager,
+          childProgress,
+          hasPendingDecision: umbrella.hasPendingDecision,
+          directionId: umbrella.directionId,
+        },
+        activeTaskCount: rawCards.length,
+      };
+    }
+  }
+
   const cards = topLevelCards.map((card) => {
     const nested = subtasksByRoot.get(card.id) ?? [];
     if (nested.length === 0) return card;
@@ -212,7 +290,7 @@ function convergeColumnCards(rawCards: readonly DirectionKanbanCardModel[]): {
     };
   });
 
-  return { cards, activeTaskCount: rawCards.length };
+  return { cards, umbrellaParent: null, activeTaskCount: rawCards.length };
 }
 
 /**
@@ -277,6 +355,7 @@ export function buildDirectionKanbanColumns({
   uncategorizedLabel,
   optimisticMoves,
   optimisticCreated,
+  nestingMode = "auto",
 }: BuildColumnsInput): DirectionKanbanColumnModel[] {
   const columnsById = new Map<string, DirectionKanbanColumnModel>();
   const columnOrder: string[] = [];
@@ -295,6 +374,7 @@ export function buildDirectionKanbanColumns({
       uncategorized: false,
       doneCount,
       activeTaskCount: 0,
+      umbrellaParent: null,
       cards: [],
     };
     columnsById.set(dirId, col);
@@ -327,6 +407,7 @@ export function buildDirectionKanbanColumns({
     uncategorized: true,
     doneCount: uncategorizedDoneCount,
     activeTaskCount: 0,
+    umbrellaParent: null,
     cards: [],
   };
 
@@ -401,10 +482,11 @@ export function buildDirectionKanbanColumns({
 
   // Uncategorized is pinned first as the inbound triage column, followed by named directions.
   return [uncategorizedCol, ...orderedNamed].map((col) => {
-    const converged = convergeColumnCards(col.cards);
+    const converged = convergeColumnCards(col.cards, nestingMode === "auto" && !col.uncategorized);
     return {
       ...col,
       cards: converged.cards,
+      umbrellaParent: converged.umbrellaParent,
       activeTaskCount: converged.activeTaskCount,
     };
   });
@@ -423,6 +505,7 @@ export interface TaskWorkspaceDirectionKanbanProps {
   directionLabelById?: ReadonlyMap<string, string>;
   resolveTitle: (id: string) => string;
   showEmptyDirections?: boolean;
+  nestingMode?: DirectionKanbanNestingMode;
   onEmptyCountChange?: (count: number) => void;
   onSelectDirection: (directionId: string) => void;
   onSelectTask: (id: string, manager?: string) => void;
@@ -442,6 +525,7 @@ export function TaskWorkspaceDirectionKanban({
   directionLabelById,
   resolveTitle,
   showEmptyDirections = false,
+  nestingMode = "auto",
   onEmptyCountChange,
   onSelectDirection,
   onSelectTask,
@@ -550,6 +634,7 @@ export function TaskWorkspaceDirectionKanban({
         uncategorizedLabel,
         optimisticMoves,
         optimisticCreated,
+        nestingMode,
       }),
     [
       board,
@@ -564,6 +649,7 @@ export function TaskWorkspaceDirectionKanban({
       uncategorizedLabel,
       optimisticMoves,
       optimisticCreated,
+      nestingMode,
     ],
   );
 
@@ -639,10 +725,8 @@ export function TaskWorkspaceDirectionKanban({
       if (currentDirId === targetDirectionId) return;
 
       const convergedSubtasks = currentCard?.activeSubtasks ?? [];
-      const includeChildren = convergedSubtasks.length > 0;
-      const descendantIds = includeChildren
-        ? collectSubtreeDescendantIds(board, optimisticCreated, taskId, convergedSubtasks)
-        : [];
+      const descendantIds = collectSubtreeDescendantIds(board, optimisticCreated, taskId, convergedSubtasks);
+      const includeChildren = descendantIds.length > 0;
       const affectedIds = [taskId, ...descendantIds];
       const prevOptimistic: Record<string, string | undefined> = {};
       for (const id of affectedIds) {
@@ -845,7 +929,7 @@ export function TaskWorkspaceDirectionKanban({
   };
 
   return (
-    <div className="tw-kanban-shell" data-testid="tw-direction-kanban">
+    <div className="tw-kanban-shell" data-testid="tw-direction-kanban" data-nesting-mode={nestingMode}>
       <div
         className="tw-kanban-lanes-wrap"
         data-testid="tw-kanban-lanes-wrap"
@@ -872,6 +956,7 @@ export function TaskWorkspaceDirectionKanban({
                 data-testid="tw-kanban-column"
                 data-direction-id={col.directionId}
                 data-uncategorized={col.uncategorized ? "true" : "false"}
+                data-flattened={col.umbrellaParent ? "true" : "false"}
                 data-drop-target={isDropTarget ? "true" : "false"}
                 aria-label={col.label}
                 onDragOver={(e) => handleColumnDragOver(e, col.key)}
@@ -916,6 +1001,53 @@ export function TaskWorkspaceDirectionKanban({
                     </span>
                   )}
                 </header>
+
+                {col.umbrellaParent && (
+                  <div className="tw-kanban-umbrella-wrap">
+                    <button
+                      type="button"
+                      className="tw-kanban-umbrella-bar touch-hit"
+                      data-testid="tw-kanban-umbrella-bar"
+                      data-task-id={col.umbrellaParent.id}
+                      data-direction-id={col.directionId}
+                      data-selected={drawerTask?.id === col.umbrellaParent.id ? "true" : "false"}
+                      title={`${col.umbrellaParent.title} (${t("task-workspace.child_progress", {
+                        done: col.umbrellaParent.childProgress.done,
+                        total: col.umbrellaParent.childProgress.total,
+                      })})`}
+                      aria-label={t("task-workspace.kanban_umbrella_open_label", {
+                        title: col.umbrellaParent.title,
+                        done: col.umbrellaParent.childProgress.done,
+                        total: col.umbrellaParent.childProgress.total,
+                      })}
+                      onClick={() =>
+                        setDrawerTask({
+                          id: col.umbrellaParent!.id,
+                          manager: col.umbrellaParent!.manager,
+                        })
+                      }
+                    >
+                      <Icon
+                        name="layers"
+                        size={12}
+                        stroke={1.9}
+                        className="tw-kanban-umbrella-icon shrink-0"
+                      />
+                      <span className="tw-kanban-umbrella-title min-w-0 flex-1 truncate">
+                        {col.umbrellaParent.title}
+                      </span>
+                      <span
+                        className="tw-kanban-umbrella-progress shrink-0 tabular-nums"
+                        data-testid="tw-kanban-umbrella-progress"
+                      >
+                        {t("task-workspace.child_progress", {
+                          done: col.umbrellaParent.childProgress.done,
+                          total: col.umbrellaParent.childProgress.total,
+                        })}
+                      </span>
+                    </button>
+                  </div>
+                )}
 
                 <div className="tw-kanban-col-body" role="list">
                   {col.cards.length === 0 ? (
@@ -994,6 +1126,16 @@ export function TaskWorkspaceDirectionKanban({
                               )}
                             </div>
 
+                            {card.waitReason && (
+                              <p
+                                className="tw-kanban-wait-reason"
+                                title={card.waitReason}
+                                data-testid="tw-kanban-wait-reason"
+                              >
+                                {card.waitReason}
+                              </p>
+                            )}
+
                             <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 pl-3.5 text-submeta text-ink-3">
                               <span className={cx("whitespace-nowrap", phaseTextToneClass(card.bucket))}>
                                 {phaseName}
@@ -1017,7 +1159,7 @@ export function TaskWorkspaceDirectionKanban({
                                 </span>
                               )}
 
-                              {!card.hasPendingDecision && card.parentTitle && (
+                              {!card.hasPendingDecision && card.parentTitle && card.partOf !== col.umbrellaParent?.id && (
                                 <span className="inline-flex min-w-0 max-w-32 items-center gap-1 truncate text-ink-3">
                                   <Icon name="layers" size={10} className="shrink-0" />
                                   <span className="truncate">{card.parentTitle}</span>
