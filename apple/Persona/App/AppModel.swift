@@ -723,6 +723,9 @@ final class AppModel {
     private(set) var agentsHighlightsEnabled = false
     /// Bumped when `assistant_settings` arrives for the shown assistant so open settings pages (such as Labs) reload.
     private(set) var assistantSettingsRevision = 0
+    /// Moves on each `assistant_watches` push from the hub-level group's hub (#21594), naming the assistant whose watches
+    /// changed: an open Watching for You reads them again when they are the ones it shows.
+    private(set) var assistantWatchesEvent = AssistantWatchesEvent()
     /// Bumped on hub changes relevant to `GET /api/v1/agents/highlights` while Highlights is enabled.
     private(set) var highlightsInvalidationRevision = 0
     /// GET /api/v1/assistant failed while no settings are held: the new-conversation page shows Couldn't Load Settings with a retry
@@ -2936,10 +2939,14 @@ final class AppModel {
         forgetAgentLive(key) // a delta that crossed the last unsubscribe
         Task { await refreshSessionDetail(key) }
         socket(key.group)?.send(subscribeMessage(key))
-        if socket(key.group)?.state != .connected && (!store.loadedOnce || !store.anchored) {
-            Task { await loadInitial(key) }
-        } else if !store.anchored, store.pageErrorKind != nil {
-            Task { await loadInitial(key) }
+        if (socket(key.group)?.state != .connected && (!store.loadedOnce || !store.anchored))
+            || (!store.anchored && store.pageErrorKind != nil) {
+            let generation = itemsLoadGenerations[key, default: 0]
+            Task {
+                // Unsubscribe invalidates this queued load before it can start a fresh retry cycle.
+                guard itemsLoadGenerations[key, default: 0] == generation else { return }
+                await loadInitial(key)
+            }
         }
     }
 
@@ -4307,6 +4314,8 @@ final class AppModel {
             #if os(iOS)
             if isHub { AssistantNotificationsStore.shared.invalidate(manager: manager) }
             #endif
+        case .assistantWatches(let manager):
+            if isHub { assistantWatchesEvent = assistantWatchesEvent.next(manager: manager) }
         case .pushGrading(let enabled):
             #if os(iOS)
             if isHub { AssistantNotificationsStore.shared.handlePushGradingChanged(enabled: enabled) }
@@ -4571,6 +4580,7 @@ final class AppModel {
         case .savedPrompts: "assistant_saved_prompts"
         case .starredMessages: "assistant_starred"
         case .assistantNotifications: "assistant_notifications"
+        case .assistantWatches: "assistant_watches"
         case .pushGrading: "push_grading"
         case .conversationTopics: "conversation_topics"
         case .assistantSettings: "assistant_settings"

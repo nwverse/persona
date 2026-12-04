@@ -961,7 +961,8 @@ class HubChatRepository(
                         }
                     }
                 }
-                val overtaken = result.state.items.any { it.seq > result.state.covered }
+                // Lazy: an ordinary Ack settles nothing and must not walk the whole transcript (ContinuityWorkBudgetTest).
+                val overtaken by lazy(LazyThreadSafetyMode.NONE) { result.state.items.any { it.seq > result.state.covered } }
                 val hasFill = result.requests.any { it is Action.FetchAfter || it is Action.FetchLatest }
                 val authoritativeAfter = (result.afterApplied || hasNonFallbackAfter) &&
                     !hasFallbackPage && !hasMoreAfterPage && !hasFill && !overtaken &&

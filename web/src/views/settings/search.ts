@@ -1,12 +1,10 @@
 import { mailReading } from "../../lib/mail";
-import { getState } from "../../lib/store";
-import { INBOX_SOURCES_FEATURE } from "../../lib/subscriptions";
 import { t } from "../../i18n";
 import { LOCAL_SHORTCUTS, SHORTCUTS } from "../../lib/shortcut-catalog";
 import { enabledSettingsSearch, registeredModules } from "../../core/module-host";
 import { enabledSettingsTabs } from "../../core/module-settings";
 import { MODULE_FEATURES_ID } from "../../core/module-features";
-import { INTEGRATIONS_SETTINGS_REGISTRATION } from "./integrations-registration";
+import { integrationSearchGroups, integrationSearchKeywords } from "./integrations-registration";
 import { isLegacyIntegrationTab } from "../../lib/deep-links";
 import { tabInfo, TABS, type Tab } from "./nav";
 
@@ -75,6 +73,7 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "appearance", group: t("ui-look.turn_loading_icon"), hint: words(t("ui-look.turn_loading_icon_auto"), t("ui-look.turn_loading_icon_persona"), t("ui-look.turn_loading_icon_arc"), t("ui-look.turn_loading_icon_ring"), t("ui-look.turn_loading_icon_grid"), t("ui-look.turn_loading_icon_pulse")), anchor: "turn-loading-icon" },
   { tab: "appearance", group: t("ui-look.turn_loading_surface"), hint: words(t("ui-look.turn_loading_surface_plain"), t("ui-look.turn_loading_surface_capsule"), t("ui-look.turn_loading_surface_glow")), anchor: "turn-loading-surface" },
   { tab: "appearance", group: t("ui-look.conversation_topics_bar"), hint: t("ui-look.conversation_topics_bar_hint"), anchor: "conversation-topics-bar" },
+  { tab: "appearance", group: t("ui-look.nav_rail_side"), hint: words(t("ui-look.nav_rail_side_right"), t("ui-look.nav_rail_side_left"), t("ui-look.nav_rail_side_hint")), anchor: "nav-rail-side" },
   // General › Translation (its language and what it translates show once it is on)
   { tab: "general", group: t("settings-nav.tab_translate"), anchor: "settings-translation" },
   { tab: "general", group: t("settings-translationsettings.auto"), anchor: "translate-auto" },
@@ -144,6 +143,9 @@ const SHARED_INDEX: SearchGroup[] = [
   },
   { tab: "persona", group: t("settings-standing.title"), anchor: "standing-authorizations" },
   { tab: "persona", group: t("settings-assistantsettings.meeting_attendance"), hint: t("settings-assistantsettings.meetings_title"), anchor: "meetings" },
+  { tab: "persona", group: t("settings-assistantsettings.meeting_quiet_reminder"), hint: t("settings-assistantsettings.meeting_reminders_title"), anchor: "meeting-reminders" },
+  { tab: "persona", group: t("settings-assistantsettings.meeting_limit_reminder"), hint: t("settings-assistantsettings.meeting_reminders_title"), anchor: "meeting-reminders" },
+  { tab: "persona", group: t("settings-assistantsettings.meeting_quiet_auto_end"), hint: t("settings-assistantsettings.meeting_reminders_title"), anchor: "meeting-reminders" },
   { tab: "persona", group: t("settings-assistantsettings.dictation_engine"), anchor: "voice-dictation" },
   { tab: "persona", group: t("settings-assistantsettings.dictation_service"), anchor: "voice-dictation" },
   { tab: "persona", group: t("settings-assistantsettings.recordings_title"), hint: words(t("settings-assistantsettings.recording_days"), t("settings-assistantsettings.recording_audio_days"), t("settings-assistantsettings.recording_text_days"), t("settings-assistantsettings.minutes_days")), anchor: "recordings" },
@@ -267,17 +269,13 @@ function moduleSearchEntries(): SearchGroup[] {
 // What is typed and what is matched, compared without case or spaces: "timezone" finds "Time zone", "apikey" "API Key".
 const fold = (s: string) => s.toLocaleLowerCase().replace(/\s+/g, "");
 
-export const SEARCH_INDEX: SearchGroup[] = [...SHARED_INDEX, ...INTEGRATIONS_SETTINGS_REGISTRATION.searchGroups(false)];
-const UNIFIED_INDEX: SearchGroup[] = [...SHARED_INDEX, ...INTEGRATIONS_SETTINGS_REGISTRATION.searchGroups(true)];
+export const SEARCH_INDEX: SearchGroup[] = [...SHARED_INDEX, ...integrationSearchGroups()];
 
 /** The search box's matches: categories by label / hint, and page groups and settings by their heading or label.
- *  When `integrationsV2` is true, collapses `channels`/`connectors`/`extensions`/`sources` into `integrations` and remaps
- *  their indexed groups so quick search jumps directly to the unified Integrations & Extensions view.
  *  `hasWebShells` exposes the Appearance Web Shell row only when at least one web_shells extension is installed. */
 export function searchSettings(
   query: string,
-  integrationsV2 = false,
-  hasInboxSources?: boolean,
+  hasInboxSources = false,
   hasWebShells = false,
 ): { tabs: Tab[]; groups: SearchGroup[] } {
   const q = fold(query);
@@ -289,26 +287,18 @@ export function searchSettings(
     return { tabs: [], groups: [features] };
   }
   const has = (...texts: (string | undefined)[]) => texts.some((s) => s && fold(s).includes(q));
-  const unifiedVisible = INTEGRATIONS_SETTINGS_REGISTRATION.isVisible({ integrationsV2 });
-  const searchableTabs = [...TABS, ...enabledSettingsTabs().map((m) => m.key)].filter((k) =>
-    unifiedVisible ? !isLegacyIntegrationTab(k) : k !== INTEGRATIONS_SETTINGS_REGISTRATION.id,
-  );
+  const searchableTabs = [...TABS, ...enabledSettingsTabs().map((m) => m.key)].filter((k) => !isLegacyIntegrationTab(k));
   const tabMatches = (k: Tab) => {
     const info = tabInfo(k);
     if (has(info.label, info.hint)) return true;
     if (k === "appearance" && has(t("settings-nav.search_advanced_appearance"))) return true;
-    // When integrations_v2 is enabled, searching legacy tab names ("Channels", "Connectors", "Extensions", "Inbox Sources") still finds Integrations.
-    if (unifiedVisible && k === INTEGRATIONS_SETTINGS_REGISTRATION.id) {
-      return has(...INTEGRATIONS_SETTINGS_REGISTRATION.searchKeywords());
-    }
-    return false;
+    return k === "integrations" && has(...integrationSearchKeywords());
   };
-  const showSources = integrationsV2 && (hasInboxSources ?? getState().features.includes(INBOX_SOURCES_FEATURE));
-  const baseIndexed = integrationsV2 ? UNIFIED_INDEX.filter((g) => {
-    if (g.sub === "-sources" || g.sub?.startsWith("-sources:")) return showSources;
-    if (g.tab === "persona" && g.anchor === "inbox-todo-forward") return !showSources;
+  const baseIndexed = SEARCH_INDEX.filter((g) => {
+    if (g.sub === "-sources" || g.sub?.startsWith("-sources:")) return hasInboxSources;
+    if (g.tab === "persona" && g.anchor === "inbox-todo-forward") return !hasInboxSources;
     return true;
-  }) : SEARCH_INDEX;
+  });
   const indexed: SearchGroup[] = hasWebShells
     ? [...baseIndexed, { tab: "appearance", group: t("settings-webshell.label"), anchor: "web-shell" }]
     : baseIndexed;

@@ -57,7 +57,7 @@ vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" })
 const { ChatView } = await import("./ChatView");
 const { QueuePanel } = await import("./QueuePanel");
 const { preloadQueuePanel } = await import("./QueueStrip");
-const { resetMessageFeedback } = await import("../../lib/message-send");
+const { configureMessageFeedback, resetMessageFeedback } = await import("../../lib/message-send");
 const { resetOutboxClaimsForTests } = await import("../../lib/outbox");
 await preloadQueuePanel();
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -297,6 +297,79 @@ describe("ChatView queue-to-turn handoff continuity", () => {
 
     expect(host.querySelectorAll("[data-queue-row]")).toHaveLength(0);
     expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(0);
+    expect(host.querySelector("[data-message-feedback]")).toBeNull();
+  });
+
+  it("clears handoff Processing feedback immediately when user interrupts before transcript echo", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (url: string | URL | Request) => {
+      if (String(url).endsWith("/messages")) return new Response(JSON.stringify({ queued: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+      return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+    captured.session = {
+      machine_id: "hub", session_id: "c1", title: "Main", cwd: "/code",
+      state: "working", status: "working", assistant: true,
+      capabilities: { send: true, interrupt: true, queue_edit: true, queue_send_now: true },
+      queued: [],
+    } as Session;
+    const render = () => root.render(<ChatView mid="hub" sid="c1" assistant />);
+    await act(async () => render());
+    await act(async () => { await vi.dynamicImportSettled(); });
+
+    await act(async () => { expect(await captured.send!({ text: "Queued then interrupted during handoff", images: [] })).toBe(true); });
+    captured.session = { ...captured.session, queued: ["Queued then interrupted during handoff"] };
+    await act(async () => render());
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(host.querySelectorAll("[data-queue-row]")).toHaveLength(1);
+
+    captured.session = { ...captured.session, queued: [] };
+    await act(async () => render());
+    expect(host.querySelector('[data-message-feedback="processing"]')).not.toBeNull();
+
+    await act(async () => { await captured.interrupt!(); });
+    captured.session = { ...captured.session, state: "idle", status: "idle" };
+    await act(async () => render());
+
+    expect(host.querySelector("[data-message-feedback]")).toBeNull();
+  });
+
+  it("clears handoff Processing feedback immediately on session failure or idle completion before echo", async () => {
+    let notifySession!: () => void;
+    configureMessageFeedback({
+      getSession: (mid, sid) => (mid === "hub" && sid === "c1" ? captured.session : undefined),
+      onHubEvent: () => {},
+      send: vi.fn(),
+      subscribe: (fn) => { notifySession = fn; return () => {}; },
+      receiptsAllowed: () => true,
+    });
+    vi.stubGlobal("fetch", vi.fn(async (url: string | URL | Request) => {
+      if (String(url).endsWith("/messages")) return new Response(JSON.stringify({ queued: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+      return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+    }));
+    captured.session = {
+      machine_id: "hub", session_id: "c1", title: "Main", cwd: "/code",
+      state: "working", status: "working", assistant: true,
+      capabilities: { send: true, interrupt: true, queue_edit: true, queue_send_now: true },
+      queued: [],
+    } as Session;
+    const render = () => root.render(<ChatView mid="hub" sid="c1" assistant />);
+    await act(async () => render());
+    await act(async () => { await vi.dynamicImportSettled(); });
+
+    await act(async () => { expect(await captured.send!({ text: "Queued then failed during setup", images: [] })).toBe(true); });
+    captured.session = { ...captured.session, queued: ["Queued then failed during setup"] };
+    await act(async () => render());
+    await act(async () => { await vi.dynamicImportSettled(); });
+
+    captured.session = { ...captured.session, queued: [] };
+    await act(async () => render());
+    expect(host.querySelector('[data-message-feedback="processing"]')).not.toBeNull();
+
+    captured.session = { ...captured.session, state: "idle", status: "idle", failure_reason: "setup failed" } as Session;
+    await act(async () => {
+      notifySession();
+      render();
+    });
+
     expect(host.querySelector("[data-message-feedback]")).toBeNull();
   });
 });

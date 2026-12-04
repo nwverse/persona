@@ -3038,6 +3038,37 @@ for `standing_authorizations` opens it. The frozen Mac app compiles the same vie
   `StandingAuthorizationsUITests` against the mock hub (list, page, confirmation, revoke; light / dark shots with
   `TEST_RUNNER_PERSONA_SHOTS`).
 
+## Watching for you (#21594)
+
+The web's "Watching for you" (`docs/web/web.md`, #22482) on iPhone and iPad: **Assistant Profile › On Its Own ›
+Watching for You**, after Standing Authorizations (so also Settings › Assistant), and a row of its own on Scheduled
+Tasks after One-Time Follow-ups, where the web lists the section. Debug launch: `-openAssistantPage watches`, or
+`watchDelete` for the first watch's delete confirmation.
+
+- **Who it is for**: anyone who asked Persona in a chat to keep an eye on mail, a chat, a repository or a feed. A row
+  reads in the hub's plain words (`GET /api/v1/assistant/watches`, localized from `Accept-Language`): the title, what
+  it watches for (`match_summary`), what happens on a match and whether it stays on (`on_match_label`,
+  `lifecycle_label`), the owner's own instruction when there is one, the state and when it last matched with how often.
+  The app's own words (the web's `assistant-watches` copy) stand in only for an answer without a label
+  (`AssistantWatchText`); no id, `external_ref`, binding or filter internals are shown.
+- **Requests**: through the client of the assistant the page first read for (`AssistantWatchesModel`,
+  `currentAssistantSettings`), so with several managers every read and change names that manager
+  (`X-Persona-Manager`) even after another one became current; switching assistants starts the page over. A 403 says
+  only a device with full access can see them, a 404 (a hub from before #22482) says to update Persona on the hub
+  machine, any other failure shows Retry, and a failed refresh with the list on screen is a toast.
+- **Pause and resume**: the row's switch (on: watching; off: paused or a one-time watch that already matched) or its
+  menu. The row changes at once and a read while the request is out keeps it; a refusal puts it back with a toast
+  (409 `watch_already_completed` in words) and reads the list again.
+- **Delete**: a trailing swipe or the row's menu, always behind a confirmation (destructive **Delete** and Cancel;
+  section 4.4 of `docs/design/DESIGN_SYSTEM.md`). Confirmed, the row leaves at once; a failed DELETE puts it back where
+  it was, and a deleted id stays out of later reads.
+- **Live**: `assistant_watches` (`ServerEvent.assistantWatches`, `AppModel.assistantWatchesEvent`) reads the list
+  again when its `manager` is the one the page shows (none for the default's); so does a reconnect.
+- **Mock hub**: `MOCK_WATCHES=1` (`scripts/mock/watches_mock.py`) lists four made-up watches in the request's
+  language; `=empty` none. Pause, resume and delete change them and push `assistant_watches`. The demo hub lists none.
+- **Tests**: `AssistantWatchesTests` (decoding, routes and methods, the manager header, the list after pause, resume
+  and delete, the live event, the words).
+
 ## Suggested standing rule and held decisions (#5802, #5803)
 
 The Apple part of two follow-ups of `docs/design/proposals/main-chat-availability.md`, on iPhone, iPad, Mac and Vision
@@ -3541,8 +3572,13 @@ group's. With one installed manager, or a hub without a roster, nothing below sh
   update the hub. While the hub marks it `hidden` its row in the list carries a Hidden chip. Tests `ManagersModelTests`.
 - **Push grading** (#8157): the last section of Settings › Notifications, after this device's own rows, is the hub's
   push grading switch (`APIClient.pushLnMode` / `setPushLnMode`, `GET` / `PUT /api/v1/push/ln-mode`, the legacy wire route); its footer says it holds
-  for every device and what still notifies. A hub without the route, or one that does not answer, shows no section; a change
-  shows at once, and a refusal puts it back and says why. `docs/server/server.md` "Push grading (push urgency filtering, `hub/push_grading.go`)".
+  for every device, that it is on by default, and what still notifies (the web's words). The hub turns it on unless the owner
+  saved off (#22449), so the page never makes a value up (`LowDistractionModel`): no section until the hub answers, none on a
+  hub without the route or with no answer, and then the hub's on or off; a change shows at once, and a refusal puts it back and
+  says why. `AssistantNotificationsStore.lowDistractionEnabled`, the copy the Notifications list goes by, starts at the hub's
+  default (on), starts over at it for another hub, keeps it through a read without an answer, and a `push_grading` event
+  without `enabled` reads the switch again instead of turning it off. Tests `LowDistractionSettingsTests`,
+  `AssistantNotificationsTests`. `docs/server/server.md` "Push grading (push urgency filtering, `hub/push_grading.go`)".
 - **Quiet hours**: Settings › Notifications has this device's quiet hours (a switch, then From / Until), only when the prefs answer
   has `quiet`; each change sends `quiet` alone with this device's time zone (`APIClient.setQuietHours`), as the web does. Hours set
   in another zone: the section's footer names that zone instead of this device's (`QuietHours.elsewhere`) until they are changed here.
@@ -3796,7 +3832,7 @@ Requested 2026-11-17 (#9508): a screenshot of a chat carries Persona's brand whe
 `-showNewChat YES`, `-tab dev|mail|settings`, `-openAssistant <machine>/<session>`, `-newAssistant YES`, `-openDictationControl YES` (the Dictate to Persona intent; combine with `-showDictationSample "<words>"` in the simulator), `-openAssistantSidebar YES|0.5` (Persona tab sidebar open / halfway open), `-openAssistantManager <id>` (that manager as the current assistant once the roster is in), `-showAssistantSwitcher YES` (the sidebar's assistant list open, several assistants), `-openFirstImage YES` (open the viewer for the first image in the chat), `-showScrollState YES|visible` (chat-list position and following state, readable by UI tests; `visible` draws it), `-openTerminalPane YES`, `-showPad YES`, `-showKeyMods locked,once,held` (set the terminal key bar's ctrl / alt / shift to these states), `-terminalWrap NO`, `-terminalTheme ink|midnight|persona|solarized`, `-terminalInputMode direct|field` (terminal direct typing / input field), `-terminalTipsSeen YES` (skip "Terminal tips"), `-openTerminalTips YES` (show them again), `-focusTerminalInput YES` (shows the keyboard in direct-typing mode), `-openShortcutsPanel YES`, `-openTerminalSettings YES`, `-showLark YES` (go directly to Inbox), `-larkFocus <messageId>` (scroll to that message), `-larkProfile <userId>` (show this person's profile card in the chat), `-larkPicker YES` (show the reaction picker for the last message), `-larkMoments <postId>` (open a Moments post), `-openInboxFirst YES` (open the first unhandled Inbox item), `-larkTop YES` (show the Lark chat from its earliest message, for screenshots of long cards), `-addMail YES` (open Manage email accounts › Add email account), `-tab settings -openHubUpdate YES` (Settings › hub, `docs/operations/hub-update.md`), `-tab settings -openSkills YES` (Settings › Assistant › Skills), `-tab settings -openAssistantPage assistant|routines|routine|intervalTask|cronTask|followup|bypassTask|newRoutine|memory|memoryFile|memoryEdit|places|place|newPlace|deletePlace|about` (pages under Settings › Assistant; `routine` opens the first scheduled task, `intervalTask` / `cronTask` / `followup` the first interval / cron / one-time task, `bypassTask` shows the "Allow everything?" confirmation in the editor, `newRoutine` shows the creation sheet with the "End-of-day review" template, `memoryFile` / `memoryEdit` opens the first memory / its editor; `places` is Saved Places, `place` opens the first place's editor, `newPlace` the new-place sheet, `deletePlace` the list's Delete confirmation for the first place). `scripts/app/sim.sh` wraps building, installation, pairing and launch (`SIM=<udid>` changes the simulator; concurrent agents must use separate simulators or overwrite each other's installs). It leaves the watch app and the share extension out of the build unless given `--with-watch` (`docs/operations/testing.md`, "Development builds").
 Check history rendering: `-loadAll YES` (load all history and scroll to the top), `-showFromSeq <seq>` (display from the turn containing this user message; scroll positioning can drift in long histories),
 `-dropUsers YES` (hide that turn's user bubbles to fit its process rows and answer on one screen). `-openPane terminal|git|files` opens the chat page's terminal (from the bottom) / Git / Files;
-`-openNeedsRow plan:|task:|message:` (the Needs You tray with the first row of that kind opened in place; use with `-openAssistant`), `-simulateTap <machine>/<session>` runs the notification-tap handler 4 seconds after launch; `-tab settings -openNotificationSettings YES` (Settings › Notifications; add `-openIslandSettings YES` for Dynamic Island); `-tab settings -openSentAsYou YES` (Settings › Sent as You, #5278); `-showFleetSample needsYou|working|done` (`-fleetDetails YES`, `-fleetIsland b|c|custom:<left>,<right>`) starts a Live Activity with fake data; `-showTestNotification permission|plan` shows a local notification matching an interaction push 3 seconds after backgrounding (UI tests use it to test buttons); `-openFilePath <path>` (open this file after opening the chat; `-openFileLine <line>` jumps to that line), `-showFilePerf YES` (write file-open timings and per-second frame rates to Caches/file-perf.log; `-showFileAutoScroll YES` scrolls the file at constant speed, `-showFileAutoScrollSpeed 1500` changes the speed); `-showMenu YES` opens the long-press action bar on the last reply (with `-showFromSeq`, that turn's reply); `-openWelcome YES` forgets pairing and exits demo mode at launch, stopping on the pairing page (`DemoModeTests`); `-openChangeAnswer YES` opens Change Answer on the first **Answered by the assistant** card (#544).
+`-openNeedsRow plan:|task:|message:` (the Needs You tray with the first row of that kind opened in place; use with `-openAssistant`), `-simulateTap <machine>/<session>` runs the notification-tap handler 4 seconds after launch; `-tab settings -openNotificationSettings YES` (Settings › Notifications; add `-openIslandSettings YES` for Dynamic Island, or `-showLowDistraction YES` to scroll to push grading once the hub answered); `-tab settings -openSentAsYou YES` (Settings › Sent as You, #5278); `-showFleetSample needsYou|working|done` (`-fleetDetails YES`, `-fleetIsland b|c|custom:<left>,<right>`) starts a Live Activity with fake data; `-showTestNotification permission|plan` shows a local notification matching an interaction push 3 seconds after backgrounding (UI tests use it to test buttons); `-openFilePath <path>` (open this file after opening the chat; `-openFileLine <line>` jumps to that line), `-showFilePerf YES` (write file-open timings and per-second frame rates to Caches/file-perf.log; `-showFileAutoScroll YES` scrolls the file at constant speed, `-showFileAutoScrollSpeed 1500` changes the speed); `-showMenu YES` opens the long-press action bar on the last reply (with `-showFromSeq`, that turn's reply); `-openWelcome YES` forgets pairing and exits demo mode at launch, stopping on the pairing page (`DemoModeTests`); `-openChangeAnswer YES` opens Change Answer on the first **Answered by the assistant** card (#544).
 
 `-showSideSessions chip|sheet|side|<machine>/<session>` (with `-openSession` for the first three): sample side sessions under that session, and the sheet or the first side's page opened (#7944, "Side sessions" above).
 
