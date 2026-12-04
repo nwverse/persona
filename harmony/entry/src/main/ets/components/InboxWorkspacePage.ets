@@ -36,6 +36,11 @@ import {
 } from './InboxActionsViews';
 import { toastCenter } from '../models/ToastCenter';
 import { PersonaStatusPill } from '../design/NormalizedPrimitives';
+import { computeHorizontalEdgeFade } from '../core/VisualCraft';
+import type { HorizontalEdgeFadeMetrics } from '../core/VisualCraft';
+import { EdgeFadeScroller, HorizontalEdgeFadeOverlay } from './EdgeFade';
+import { PersonaEmptyState } from './PersonaEmptyState';
+import { PersonaSkeleton } from './PersonaSkeleton';
 
 const MAX_IMAGE_PIXELS: number = 40000000;
 const MAX_IMAGE_EDGE: number = 8192;
@@ -901,32 +906,72 @@ export struct InboxWorkspacePage {
     if (key !== 'action') return $r('app.color.phone_filter_neutral_count');
     return this.workspace.statusFilter === key ? $r('app.color.phone_filter_count_fill') : $r('app.color.phone_filter_idle_count_fill');
   }
+  @Local private choiceScrollX: number = 0;
+  @Local private choiceViewportW: number = 0;
+  @Local private choiceContentW: number = 0;
+  private choiceScroller: Scroller = new Scroller();
+
+  private choiceEdgeMetrics(): HorizontalEdgeFadeMetrics {
+    return computeHorizontalEdgeFade(this.choiceScrollX, this.choiceContentW, this.choiceViewportW, 24);
+  }
+  private syncChoiceScroll(): void {
+    try {
+      const off = this.choiceScroller.currentOffset();
+      if (off && Number.isFinite(off.xOffset)) {
+        const nextX = Math.max(0, off.xOffset);
+        if (Math.abs(nextX - this.choiceScrollX) > 0.5) this.choiceScrollX = nextX;
+      }
+    } catch (_) {}
+  }
   @Builder choiceBar() {
-    Scroll() {
-      Row({space:4}) {
-        ForEach(this.choices,(choice:InboxQuickFilter) => {
-          Button({type:ButtonType.Capsule}) {
-            Row({space:5}) {
-              Text(tr(inboxTierLabel(choice.key))).fontSize(Tokens.typeSize('secondary', this.listCompact())).maxFontScale(Tokens.navigationTextMaxScale).minFontScale(Tokens.typeMinScale('secondary')).maxLines(1)
-                .fontWeight(!Colors.systemControls && this.workspace.statusFilter === choice.key ? 600 : FontWeight.Medium)
-                .fontColor(this.workspace.statusFilter === choice.key ? Colors.selectedFilterInk : Colors.ink).id('inbox.choice.label.' + choice.key)
-              if (choice.count && ['action','working','fyi','noise'].includes(choice.key)) Text(choice.count > 99 ? '99+' : String(choice.count))
-                .fontSize(Tokens.typeSize('label', this.listCompact())).minFontScale(Tokens.typeMinScale('label'))
-                .maxFontScale(Tokens.navigationTextMaxScale).fontFeature(Tokens.tabularNumerals).maxLines(1).fontWeight(600)
-                .fontColor(this.countInk(choice.key))
-                .textAlign(TextAlign.Center).padding({left:6,right:6})
-                .constraintSize({minWidth:PhoneStyle.formSize(20.3,23,this.environment.fontScale),minHeight:PhoneStyle.formSize(17.7,25.7,this.environment.fontScale)})
-                .backgroundColor(this.countFill(choice.key)).borderRadius(Tokens.radiusCapsule)
-            }.padding({left:8,right:8}).constraintSize({minHeight:PhoneStyle.formSize(26.3,33.7,this.environment.fontScale)}).borderRadius(Tokens.radiusCapsule)
-              .backgroundColor(this.workspace.statusFilter === choice.key ? Colors.selectedFilterFill : Color.Transparent)
-              .animation(Motion.state(this.environment.reduceMotion))
-          }.height(PhoneStyle.sidebarMetric(44,this.environment.fontScale))
-            .constraintSize({minWidth:PhoneStyle.sidebarMetric(44,this.environment.fontScale)}).padding(0).backgroundColor(Color.Transparent)
-            .accessibilityText([tr(inboxTierLabel(choice.key)),choice.count ? String(choice.count) : ''].filter((v:string) => !!v).join(' · '))
-            .accessibilitySelected(this.workspace.statusFilter === choice.key).onClick(() => this.pickChoice(choice.key)).id('inbox.choice.'+choice.key)
-        },(choice:InboxQuickFilter) => choice.key + '/' + String(choice.count))
-      }.padding({left:4,right:0})
-    }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).align(Alignment.Start).width('100%').id('inbox.status')
+    Stack({ alignContent: Alignment.Center }) {
+      Scroll(this.choiceScroller) {
+        Row({space:4}) {
+          ForEach(this.choices,(choice:InboxQuickFilter) => {
+            Button({type:ButtonType.Capsule}) {
+              Row({space:5}) {
+                Text(tr(inboxTierLabel(choice.key))).fontSize(Tokens.typeSize('secondary', this.listCompact())).maxFontScale(Tokens.navigationTextMaxScale).minFontScale(Tokens.typeMinScale('secondary')).maxLines(1)
+                  .fontWeight(!Colors.systemControls && this.workspace.statusFilter === choice.key ? 600 : FontWeight.Medium)
+                  .fontColor(this.workspace.statusFilter === choice.key ? Colors.selectedFilterInk : Colors.ink).id('inbox.choice.label.' + choice.key)
+                if (choice.count && ['action','working','fyi','noise'].includes(choice.key)) Text(choice.count > 99 ? '99+' : String(choice.count))
+                  .fontSize(Tokens.typeSize('label', this.listCompact())).minFontScale(Tokens.typeMinScale('label'))
+                  .maxFontScale(Tokens.navigationTextMaxScale).fontFeature(Tokens.tabularNumerals).maxLines(1).fontWeight(600)
+                  .fontColor(this.countInk(choice.key))
+                  .textAlign(TextAlign.Center).padding({left:6,right:6})
+                  .constraintSize({minWidth:PhoneStyle.formSize(20.3,23,this.environment.fontScale),minHeight:PhoneStyle.formSize(17.7,25.7,this.environment.fontScale)})
+                  .backgroundColor(this.countFill(choice.key)).borderRadius(Tokens.radiusCapsule)
+              }.padding({left:8,right:8}).constraintSize({minHeight:PhoneStyle.formSize(26.3,33.7,this.environment.fontScale)}).borderRadius(Tokens.radiusCapsule)
+                .backgroundColor(this.workspace.statusFilter === choice.key ? Colors.selectedFilterFill : Color.Transparent)
+                .animation(Motion.state(this.environment.reduceMotion))
+            }.height(PhoneStyle.sidebarMetric(44,this.environment.fontScale))
+              .constraintSize({minWidth:PhoneStyle.sidebarMetric(44,this.environment.fontScale)}).padding(0).backgroundColor(Color.Transparent)
+              .accessibilityText([tr(inboxTierLabel(choice.key)),choice.count ? String(choice.count) : ''].filter((v:string) => !!v).join(' · '))
+              .accessibilitySelected(this.workspace.statusFilter === choice.key).onClick(() => this.pickChoice(choice.key)).id('inbox.choice.'+choice.key)
+          },(choice:InboxQuickFilter) => choice.key + '/' + String(choice.count))
+        }.padding({left:4,right:0})
+          .onAreaChange((_old: Area, area: Area) => {
+            const w = Number(area.width);
+            if (Number.isFinite(w) && w > 0 && Math.abs(w - this.choiceContentW) > 0.5) { this.choiceContentW = w; this.syncChoiceScroll(); }
+          })
+      }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).align(Alignment.Start).width('100%').id('inbox.status')
+        .onAreaChange((_old: Area, area: Area) => {
+          const w = Number(area.width);
+          if (Number.isFinite(w) && w > 0 && Math.abs(w - this.choiceViewportW) > 0.5) { this.choiceViewportW = w; this.syncChoiceScroll(); }
+        })
+        .onDidScroll(() => { this.syncChoiceScroll(); })
+        .onScrollStop(() => { this.syncChoiceScroll(); })
+      if (this.choiceEdgeMetrics().active) {
+        HorizontalEdgeFadeOverlay({
+          showLeading: this.choiceEdgeMetrics().showLeading,
+          showTrailing: this.choiceEdgeMetrics().showTrailing,
+          leadingOpacity: this.choiceEdgeMetrics().leadingOpacity,
+          trailingOpacity: this.choiceEdgeMetrics().trailingOpacity,
+          fadeColor: this.listFill,
+          fadeWidth: this.choiceEdgeMetrics().fadeWidthVp,
+          identity: 'inbox.status.fade'
+        })
+      }
+    }.width('100%')
   }
   private chipTouchRegion(): Rectangle {
     const height = PhoneStyle.sidebarMetric(44, this.environment.fontScale);
@@ -967,7 +1012,7 @@ export struct InboxWorkspacePage {
     return account ? this.workspace.accountFilter===value : this.workspace.sourceFilter===value && this.workspace.accountFilter==='all' && (value!=='all' || !this.workspace.kindFilter);
   }
   @Builder sourceBar() {
-    Scroll() {
+    EdgeFadeScroller({ fadeColor: this.listFill, identity: 'inbox.sources' }) {
       Row({space:6}) {
         ForEach(this.workspace.channelOptions,(value:string) => {
           this.sourceChip(value,false)
@@ -985,9 +1030,8 @@ export struct InboxWorkspacePage {
             .fontColor(this.workspace.kindFilter===kind ? Colors.onAction : Colors.ink).accessibilitySelected(this.workspace.kindFilter===kind)
             .onClick(() => { Haptics.selection(); Motion.run(this.getUIContext(), Motion.state(this.environment.reduceMotion), () => { this.workspace.kindFilter=this.workspace.kindFilter===kind ? '' : kind; }); }).id('inbox.kind.'+kind)
         },(kind:string) => kind)
-      }
-    }.scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off).width('100%').align(Alignment.Start)
-      .padding({left:this.inboxSidePadding(),right:this.inboxSidePadding()}).id('inbox.sources')
+      }.padding({left:this.inboxSidePadding(),right:this.inboxSidePadding()})
+    }
   }
 
   private rowTime(row:ResourceRow):string {
@@ -1154,7 +1198,11 @@ export struct InboxWorkspacePage {
       if (this.workspace.error) Text(tr(this.workspace.error))
         .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor($r('app.color.persona_danger')).padding({ left: this.inboxSidePadding(), right: this.inboxSidePadding() })
-      if (this.workspace.loading && !this.refreshing) LoadingProgress().width(Tokens.touch).height(Tokens.touch)
+      if (this.workspace.loading && !this.refreshing && !this.itemRowBindings.length) {
+        Column() {
+          PersonaSkeleton({ variant: 'list_row', rows: 4, identity: 'inbox.skeleton' })
+        }.width('100%').padding({ left: this.inboxSidePadding(), right: this.inboxSidePadding() })
+      }
       Refresh({ refreshing: $$this.refreshing }) {
       List({ space: 10 }) {
         ForEach(this.sections,(section:BoundInboxSection) => {
@@ -1254,9 +1302,22 @@ export struct InboxWorkspacePage {
         }
         if (!this.itemRowBindings.length && !this.workspace.loading) ListItemGroup() {
           ListItem() {
-            Text(tr(this.workspace.search.trim() ? 'no_results' : this.workspace.statusFilter === 'noise' ? 'flow_inbox_collapsed_empty' : 'flow_inbox_section_empty'))
-              .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
-              .fontColor(Colors.secondary).padding(Tokens.page).width('100%')
+            PersonaEmptyState({
+              symbol: this.workspace.search.trim() ? Symbols.search : Symbols.inbox,
+              title: this.workspace.search.trim() ? tr('craft_empty_search_title') : tr('craft_empty_inbox_title'),
+              message: this.workspace.search.trim()
+                ? tr('craft_empty_search_hint')
+                : tr(this.workspace.statusFilter === 'noise' ? 'flow_inbox_collapsed_empty' : 'craft_empty_inbox_hint'),
+              actionLabel: this.workspace.search.trim() ? tr('craft_empty_clear_search') : tr('refresh'),
+              identity: 'inbox.empty',
+              onAction: () => {
+                if (this.workspace.search.trim()) {
+                  this.workspace.setSearch('');
+                } else {
+                  void this.refreshList();
+                }
+              }
+            })
           }
         }
       }.cachedCount(5).lanes(this.inboxColumns(), workspaceGridGutter(this.inboxColumns()))

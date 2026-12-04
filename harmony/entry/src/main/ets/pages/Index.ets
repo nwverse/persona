@@ -1,4 +1,5 @@
 import { PhoneBackgroundActivity } from '../components/PhoneBackgroundActivity';
+import { smoothstepLinearColors } from '../components/EdgeFade';
 import { PhoneChatForward } from '../models/PhoneChatForward';
 import { PhoneChatForwardPicker, PhoneForwardNewTray } from '../components/PhoneChatForward';
 import { PhoneMessageLiftHost, PhoneMessageLiftHostLayer } from '../components/PhoneMessageLift';
@@ -1157,9 +1158,7 @@ struct Index {
       .height(28)
       .linearGradient({
         direction: GradientDirection.Bottom,
-        colors: this.topScrimUsesCanvas(surface)
-          ? [[Colors.canvas, 0], [Colors.canvasFogStart, 1]]
-          : [[Colors.grouped, 0], [Colors.groupedTransparent, 1]]
+        colors: smoothstepLinearColors(this.topScrimUsesCanvas(surface) ? Colors.canvas : Colors.grouped, true, 0, 8)
       })
       .hitTestBehavior(HitTestMode.None)
       .accessibilityLevel('no')

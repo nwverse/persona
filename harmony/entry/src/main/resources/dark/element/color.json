@@ -791,6 +791,46 @@
     {
       "name": "export_card_dark_code_literal",
       "value": "#F0B27B"
+    },
+    {
+      "name": "persona_clay_top_highlight",
+      "value": "#1EFFFFFF"
+    },
+    {
+      "name": "persona_clay_rim",
+      "value": "#24FFFFFF"
+    },
+    {
+      "name": "persona_beautiful_ambient_shadow",
+      "value": "#33000000"
+    },
+    {
+      "name": "persona_beautiful_key_shadow",
+      "value": "#4D000000"
+    },
+    {
+      "name": "persona_beautiful_card_ring",
+      "value": "#1CFFFFFF"
+    },
+    {
+      "name": "persona_beautiful_raised_ring",
+      "value": "#22FFFFFF"
+    },
+    {
+      "name": "persona_beautiful_specular_top",
+      "value": "#26FFFFFF"
+    },
+    {
+      "name": "persona_beautiful_capsule_specular",
+      "value": "#24FFFFFF"
+    },
+    {
+      "name": "persona_skeleton_base",
+      "value": "#2A2A2E"
+    },
+    {
+      "name": "persona_skeleton_shimmer",
+      "value": "#2EFFFFFF"
     }
   ]
 }

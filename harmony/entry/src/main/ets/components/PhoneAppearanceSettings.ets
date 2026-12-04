@@ -9,8 +9,9 @@ import { phoneInterfaceStyleChoices, phoneInterfaceStyleID } from '../core/Phone
 import { phoneAppearancePages } from '../core/PhoneSettingsNavigation';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { Colors } from '../design/Colors';
+import { ButtonStyles } from '../design/Controls';
 import { Motion } from '../design/Motion';
-import { PhoneSettingsRow, PhoneStyle } from '../design/PhoneStyle';
+import { CraftDualShadowUnderlay, CraftSpecularTopRim, PhoneSettingsRow, PhoneStyle } from '../design/PhoneStyle';
 import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
 import { tr } from '../design/Strings';
@@ -46,6 +47,7 @@ export struct PhoneAppearanceSettings {
   @Local textSize: PhoneTextSizePreference = phoneTextSize;
   @Local environment: NativeEnvironment = nativeEnvironment;
   @Local handPreference: NativeHandPreference = nativeHandPreference;
+  @Local private pressedStyleKey: string = '';
 
   private selected(page: string): string {
     if (page === 'phone_look_color') return this.look.accentId;
@@ -414,8 +416,23 @@ export struct PhoneAppearanceSettings {
       .fontColor(Colors.secondary)
       .width('100%').padding({left:16,right:16,top:7,bottom:9})
   }
-  @Builder sample() {
+  @Builder sample(identity: string = 'settings.appearance.preview') {
     Column({space:8}) {
+      Row() {
+        Text(tr('craft_look_sample_label'))
+          .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Colors.secondary)
+        Blank().layoutWeight(1)
+        Text(this.label('phone_look_style', this.selected('phone_look_style')))
+          .fontSize(Tokens.typeSize('label', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(Colors.link)
+      }.width('100%')
       Row() {
         Blank()
         Text(tr('phone_look_sample_ask'))
@@ -427,19 +444,28 @@ export struct PhoneAppearanceSettings {
           .backgroundColor(this.environment.dark ? this.look.palette(this.model.style).dark.userBubble : this.look.palette(this.model.style).light.userBubble)
           .animation(Motion.state(this.environment.reduceMotion))
       }.width('100%')
-      Column({space:4}) {
-        Text(tr('phone_look_sample_reply'))
-          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('secondary'))
-          .maxFontScale(Tokens.typeMaxScale('secondary'))
-          .fontColor(Colors.ink)
-        Text(tr('phone_look_sample_link'))
-          .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('secondary'))
-          .maxFontScale(Tokens.typeMaxScale('secondary'))
-          .fontColor(Colors.link)
-      }.width('100%').alignItems(HorizontalAlign.Start).padding(12).backgroundColor(Colors.card(true)).borderRadius(14)
-        .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:14})
+      Stack({ alignContent: Alignment.Top }) {
+        CraftDualShadowUnderlay({
+          radius: 14,
+          fillColor: Colors.card(true),
+          tier: 'card'
+        })
+        Column({space:4}) {
+          Text(tr('phone_look_sample_reply'))
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor(Colors.ink)
+          Text(tr('phone_look_sample_link'))
+            .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('secondary'))
+            .maxFontScale(Tokens.typeMaxScale('secondary'))
+            .fontColor(Colors.link)
+        }.width('100%').alignItems(HorizontalAlign.Start).padding(12).backgroundColor(Colors.card(true)).borderRadius(14)
+          .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:14})
+          .shadow(PhoneStyle.cardElevation(this.environment.dark))
+        CraftSpecularTopRim({ radius: 14 })
+      }.width('100%')
       Row({space:8}) {
         Text(tr('phone_look_sample_add'))
           .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
@@ -447,16 +473,19 @@ export struct PhoneAppearanceSettings {
           .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontWeight(FontWeight.Medium).fontColor(Colors.onAction)
           .padding({left:14,right:14,top:7,bottom:7}).backgroundColor(Colors.action).borderRadius(Tokens.capsule)
+          .border(PhoneStyle.hasSpecularTopRim() ? { width: { top: 1 }, color: PhoneStyle.specularTopRimColor(true), radius: Tokens.capsule } : { width: 0, color: Color.Transparent })
+          .shadow(PhoneStyle.surfaceShadow({ radius: 6, color: Colors.buttonPrimaryShadow, offsetY: 2 }, this.environment.dark, 'button'))
         Text(tr('phone_look_sample_skip'))
           .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('secondary'))
           .maxFontScale(Tokens.typeMaxScale('secondary'))
           .fontColor(Colors.ink)
           .padding({left:14,right:14,top:7,bottom:7}).backgroundColor(Colors.control).borderRadius(Tokens.capsule)
+          .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.floatingBorder(this.environment.dark), radius: Tokens.capsule })
       }
     }.alignItems(HorizontalAlign.Start).width('100%').padding(12).backgroundColor(Colors.sheetBackground).borderRadius(16)
       .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:16})
-      .accessibilityGroup(true).id('settings.appearance.preview')
+      .accessibilityGroup(true).id(identity)
   }
   @Builder colors() {
     Column({space:16}) {
@@ -589,6 +618,13 @@ export struct PhoneAppearanceSettings {
             .maxLines(1).fontColor(Colors.secondary).textOverflow({overflow:TextOverflow.Ellipsis})
         }.width('33.33%').padding({left:5,right:5,top:6,bottom:10}).accessibilityGroup(true).accessibilityRole(AccessibilityRoleType.BUTTON)
           .accessibilityText(this.label('phone_look_style',style)+(['brief','board'].includes(style) ? '' : ' · '+tr('phone_look_style_'+style+'_note'))).accessibilitySelected(this.selected('phone_look_style')===style)
+          .scale(ButtonStyles.springScale(this.pressedStyleKey === style))
+          .animation(Motion.release(this.environment.reduceMotion))
+          .onTouch((event: TouchEvent) => {
+            ButtonStyles.handlePressTouch(event, (pressed: boolean) => {
+              this.pressedStyleKey = pressed ? style : '';
+            });
+          })
           .enabled(this.active && this.look.ready).onClick(() => { Haptics.selection(); this.select('phone_look_style',style); }).id('settings.appearance.style.'+style)
       }, (style:string) => style)
     }.width('100%')
@@ -728,7 +764,15 @@ export struct PhoneAppearanceSettings {
             if (this.model.hideAgentIntroducedUnreadSupported) this.quietAgentIntroducedSwitch()
           }
           else if (page==='phone_look_color') { this.colors(); this.caption('phone_look_color_footer'); }
-          else if (page==='phone_look_style') { this.styles(); this.caption('phone_look_style_footer'); this.textSizeChoices(); this.caption('phone_look_text_footer'); }
+          else if (page==='phone_look_style') {
+            Column({ space: 14 }) {
+              this.sample('settings.appearance.style.preview')
+              this.styles()
+            }.width('100%')
+            this.caption('phone_look_style_footer')
+            this.textSizeChoices()
+            this.caption('phone_look_text_footer')
+          }
           else {
             if (page==='phone_look_layout') Text(tr('phone_look_layout_header'))
               .fontSize(Tokens.typeSize('secondary', this.environment.isCompactSlab))
