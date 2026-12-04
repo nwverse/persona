@@ -534,6 +534,12 @@ func (d *stubConnectedAtDevices) ConnectedAt(id string) time.Time {
 
 func (d *stubConnectedAtDevices) Canonical(id string) string { return id }
 
+// CallNode: no node answers here. A job a test sets off in the background (NodeConnected's to-do token sync) may still
+// ask one; without this, the nil Devices inside panics on its own goroutine and ends the whole test binary.
+func (d *stubConnectedAtDevices) CallNode(context.Context, string, string, json.RawMessage) (json.RawMessage, error) {
+	return nil, errors.New("stub devices: no node answers")
+}
+
 func (d *stubConnectedAtDevices) Has(string) bool { return false }
 
 func (d *stubConnectedAtDevices) List() []devices.Summary { return nil }
