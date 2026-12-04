@@ -1,4 +1,22 @@
 import { LengthMetrics, SegmentButtonV2ItemOptions } from '@kit.ArkUI';
+import { unifiedDataChannel, uniformTypeDescriptor } from '@kit.ArkData';
+import { KeyCode } from '@kit.InputKit';
+import { extractCrossPanePayloads, RawDropRecord } from '../core/DragDropPayload';
+import type { CrossPaneDropPayload } from '../core/DragDropPayload';
+import {
+  clearBatchItems,
+  computeBatchEligibility,
+  createBatchSelectionState,
+  enterBatchSelection,
+  exitBatchSelection,
+  isBatchItemSelected,
+  reconcileBatchSelection,
+  selectAllBatchItems,
+  toggleBatchItem
+} from '../core/BatchSelection';
+import type { BatchDomainItemMeta, BatchSelectionState } from '../core/BatchSelection';
+import { BatchSelectionBar } from './BatchSelectionBar';
+import type { BatchActionDescriptor } from './BatchSelectionBar';
 import { PhoneGroupingGlyph } from './PhoneGroupingGlyph';
 import { agentBrand, agentBrandColor } from '../design/AgentBrand';
 import { IconActions } from '../design/IconActions';
@@ -232,13 +250,24 @@ export struct AgentListPage {
   @Event onOpenHubUpdate: () => void = () => {};
   @Param dismissSearchRevision: number = 0;
   @Param closeSpaceDismissRevision: number = 0;
+  @Param keyboardCommand: string = '';
+  @Param keyboardSeq: number = 0;
   @Event onCloseSpaceOpenChange: (open: boolean) => void = () => {};
   @Event onOpenTerminals: () => void = () => {};
+  @Event onDropPayloadOnAgent: (row: ResourceRow, payload: CrossPaneDropPayload) => void = () => {};
   @Event onVisible: (row: ResourceRow, ratio: number) => void = () => {};
   @Param workspace: AgentWorkspace = new AgentWorkspace();
   @Param projectCatalog: ProjectCatalog = new ProjectCatalog();
   @Param taskGrouping: AgentTaskGrouping = new AgentTaskGrouping();
   @Param externalSearchControls:boolean = false;
+  @Local private dropTargetAgentKey: string = '';
+  @Local private batchSelection: BatchSelectionState = createBatchSelectionState();
+  @Local private batchBusy: boolean = false;
+  @Local private shiftHeld: boolean = false;
+  @Local private focusedRowIndex: number = -1;
+  private searchInputFocused: boolean = false;
+  private renameTitleInputFocused: boolean = false;
+  private renameTabInputFocused: boolean = false;
   private boundFamilies: Set<string> = new Set<string>();
   private familyGroups: Map<string, BoundAgentFamily[]> = new Map();
   @Local taskRowsByKey: Map<string,BoundAgentRow> = new Map();
@@ -351,7 +380,17 @@ export struct AgentListPage {
       this.needsTickTimer = setInterval(() => { this.needsTimeNow = Date.now(); }, 60000);
     }
   }
-  aboutToDisappear(): void { if (this.needsTickTimer !== -1) { clearInterval(this.needsTickTimer); this.needsTickTimer = -1; } this.listMoving = false; this.directoryPending = false; this.bindingsPending = false; this.stopClock(); if (!this.externalSearchControls) this.taskGrouping.clear(); this.stopDecisionEvents?.(); this.retireDecisions(); this.resetSearchReveal(); this.editorOpen = false; this.filterSheetOpen = false; this.personalAgentsSheetOpen = false; this.closeSpaceOpen = false; this.closeSpaceTarget = null; this.closeSpacePreview = null; this.closeSpaceEpoch++; this.editingAdmission = undefined; this.workspace.revokeRowActions(); if (!this.retainWorkspace) this.workspace.hide(); }
+  private setAgentInputFocus(kind: 'search' | 'rename_title' | 'rename_tab', focused: boolean): void {
+    const prev = kind === 'search' ? this.searchInputFocused : kind === 'rename_title' ? this.renameTitleInputFocused : this.renameTabInputFocused;
+    if (prev === focused) return;
+    if (kind === 'search') this.searchInputFocused = focused;
+    else if (kind === 'rename_title') this.renameTitleInputFocused = focused;
+    else this.renameTabInputFocused = focused;
+    if (focused) this.environment.enterTextInput();
+    else this.environment.leaveTextInput();
+  }
+
+  aboutToDisappear(): void { this.setAgentInputFocus('search', false); this.setAgentInputFocus('rename_title', false); this.setAgentInputFocus('rename_tab', false); this.shiftHeld = false; if (this.needsTickTimer !== -1) { clearInterval(this.needsTickTimer); this.needsTickTimer = -1; } this.listMoving = false; this.directoryPending = false; this.bindingsPending = false; this.stopClock(); if (!this.externalSearchControls) this.taskGrouping.clear(); this.stopDecisionEvents?.(); this.retireDecisions(); this.resetSearchReveal(); this.editorOpen = false; this.filterSheetOpen = false; this.personalAgentsSheetOpen = false; this.closeSpaceOpen = false; this.closeSpaceTarget = null; this.closeSpacePreview = null; this.closeSpaceEpoch++; this.editingAdmission = undefined; this.workspace.revokeRowActions(); if (!this.retainWorkspace) this.workspace.hide(); }
 
   private startClock(): void {
     this.clock = Date.now();
@@ -574,6 +613,9 @@ export struct AgentListPage {
       this.taskRowsByKey = mapped;
     } else if (this.taskRowsByKey?.size) this.taskRowsByKey = new Map();
     this.rowBindingOwner = this.model; this.rowBindingScope = scope;
+    if (this.batchSelection?.active) {
+      this.batchSelection = reconcileBatchSelection(this.batchSelection, this.visibleAgentIds());
+    }
   }
 
   private bindAgentRows(current: BoundAgentRow[], rows: BoundRow<ResourceRow>[], project: boolean): BoundAgentRow[] {
@@ -1148,9 +1190,348 @@ export struct AgentListPage {
     }
   }
 
+  private extractAgentDropRecords(data: unifiedDataChannel.UnifiedData | undefined): RawDropRecord[] {
+    if (!data) return [];
+    let records: unifiedDataChannel.UnifiedRecord[] = [];
+    try {
+      records = data.getRecords() || [];
+    } catch (_) {
+      return [];
+    }
+    const extracted: RawDropRecord[] = [];
+    for (const record of records) {
+      const typeId = record.getType();
+      if (typeId === uniformTypeDescriptor.UniformDataType.PLAIN_TEXT || typeId === uniformTypeDescriptor.UniformDataType.TEXT) {
+        const plain = record as unifiedDataChannel.PlainText;
+        const textVal = plain.textContent || plain.abstract || '';
+        if (textVal) extracted.push({ kind: 'text', text: textVal });
+        continue;
+      }
+      try {
+        const textEntry = record.getEntry(uniformTypeDescriptor.UniformDataType.PLAIN_TEXT);
+        if (typeof textEntry === 'string' && textEntry) {
+          extracted.push({ kind: 'text', text: textEntry });
+        }
+      } catch (_) {}
+    }
+    return extracted;
+  }
+
+  private handleAgentRowDrop(row: ResourceRow, event: DragEvent): void {
+    this.dropTargetAgentKey = '';
+    let rawRecords: RawDropRecord[] = [];
+    try {
+      rawRecords = this.extractAgentDropRecords(event.getData());
+    } catch (_) {
+      rawRecords = [];
+    }
+    const split = extractCrossPanePayloads(rawRecords);
+    if (split.structured.length === 0) {
+      event.setResult(DragResult.DRAG_FAILED);
+      return;
+    }
+    Haptics.tick();
+    this.onDropPayloadOnAgent(row, split.structured[0]);
+    event.setResult(DragResult.DRAG_SUCCESSFUL);
+  }
+
+  private visibleAgentRows(): ResourceRow[] {
+    const out: ResourceRow[] = [];
+    const seen = new Set<string>();
+    const addRow = (row: ResourceRow): void => {
+      if (!row || row.kind !== 'session') return;
+      const key = row.key();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(row);
+      }
+    };
+    for (const group of this.groupBindings) {
+      for (const rowBinding of this.displayRows(group)) {
+        addRow(rowBinding.bound.value);
+      }
+    }
+    if (this.workspace.groupingMode === 'todo' || this.workspace.groupingMode === 'direction') {
+      for (const section of this.taskSections) {
+        if (section.folded) continue;
+        for (const line of section.lines) {
+          if (line.row) addRow(line.row);
+        }
+      }
+    } else if (this.workspace.groupingMode === 'repo') {
+      for (const row of this.workspace.unpinnedRows) {
+        addRow(row);
+      }
+    }
+    return out;
+  }
+
+  private visibleAgentIds(): string[] {
+    return this.visibleAgentRows().map((row: ResourceRow) => row.key());
+  }
+
+  private focusedAgentKey(): string {
+    const rows = this.visibleAgentRows();
+    if (this.focusedRowIndex < 0 || this.focusedRowIndex >= rows.length) return '';
+    return rows[this.focusedRowIndex].key();
+  }
+
+  private toggleAgentBatchMode(): void {
+    Haptics.selection();
+    if (this.batchSelection.active) {
+      this.batchSelection = exitBatchSelection();
+      this.shiftHeld = false;
+    } else {
+      this.batchSelection = enterBatchSelection();
+    }
+  }
+
+  private shiftFromClick(event?: ClickEvent): boolean {
+    let fromClick = false;
+    try {
+      fromClick = event?.getModifierKeyState ? (event.getModifierKeyState(['Shift']) === true) : false;
+    } catch (_) {
+      fromClick = false;
+    }
+    return fromClick || this.shiftHeld;
+  }
+
+  private toggleAgentSelected(row: ResourceRow, event?: ClickEvent): void {
+    Haptics.selection();
+    this.batchSelection = toggleBatchItem(this.batchSelection, row.key(), this.visibleAgentIds(), this.shiftFromClick(event));
+  }
+
+  private agentGroupKey(binding: BoundAgentGroup): string {
+    const rows = this.displayRows(binding);
+    const selectedCount = this.batchSelection.active
+      ? rows.filter((r: BoundAgentRow) => isBatchItemSelected(this.batchSelection, r.bound.value.key())).length
+      : 0;
+    const hasDrop = !!this.dropTargetAgentKey && rows.some((r: BoundAgentRow) => r.bound.value.key() === this.dropTargetAgentKey);
+    const focusKey = this.focusedAgentKey();
+    const hasFocus = !!focusKey && rows.some((r: BoundAgentRow) => r.bound.value.key() === focusKey);
+    return binding.key + ':' + (this.batchSelection.active ? 's' : 'n') + ':' + String(selectedCount) + ':' + (hasDrop ? this.dropTargetAgentKey : '0') + ':' + (hasFocus ? focusKey : '0');
+  }
+
+  private taskSectionKey(section: AgentTaskSection): string {
+    const selectedCount = this.batchSelection.active
+      ? section.lines.filter((line) => isBatchItemSelected(this.batchSelection, line.row.key())).length
+      : 0;
+    const hasDrop = !!this.dropTargetAgentKey && section.lines.some((line) => line.row.key() === this.dropTargetAgentKey);
+    const focusKey = this.focusedAgentKey();
+    const hasFocus = !!focusKey && section.lines.some((line) => line.row.key() === focusKey);
+    return section.key + ':' + (this.batchSelection.active ? 's' : 'n') + ':' + String(selectedCount) + ':' + (hasDrop ? this.dropTargetAgentKey : '0') + ':' + (hasFocus ? focusKey : '0');
+  }
+
+  private selectedAgentRows(): ResourceRow[] {
+    const picked = new Set<string>(this.batchSelection.selectedIds);
+    return this.visibleAgentRows().filter((row: ResourceRow) => picked.has(row.key()));
+  }
+
+  private agentBatchActions(): BatchActionDescriptor[] {
+    const rows = this.visibleAgentRows();
+    const meta: BatchDomainItemMeta[] = rows.map((row: ResourceRow): BatchDomainItemMeta => ({
+      id: row.key(),
+      unread: row.state === 'unread',
+      working: row.state === 'working' || row.state === 'needs_you',
+      canMarkSeen: this.workspace.canMarkSeen(row),
+      canArchive: this.workspace.canClose(row),
+      canInterrupt: this.workspace.canInterrupt(row)
+    }));
+    const eligibility = computeBatchEligibility('agents', this.batchSelection.selectedIds, meta);
+    return [
+      {
+        id: 'mark_seen',
+        label: tr('batch_action_mark_seen'),
+        symbol: Symbols.check,
+        enabled: eligibility.canMarkSeen,
+        primary: true
+      },
+      {
+        id: 'archive',
+        label: tr('batch_action_archive'),
+        symbol: $r('sys.symbol.archivebox'),
+        enabled: eligibility.canArchive
+      },
+      {
+        id: 'interrupt',
+        label: tr('batch_action_interrupt'),
+        symbol: Symbols.stop,
+        enabled: eligibility.canInterrupt,
+        destructive: true
+      }
+    ];
+  }
+
+  private async runAgentBatchMarkSeen(): Promise<void> {
+    const targets = this.selectedAgentRows().filter((row: ResourceRow) => this.workspace.canMarkSeen(row));
+    if (!targets.length || this.batchBusy) return;
+    this.batchBusy = true;
+    let marked = 0;
+    try {
+      for (const row of targets) {
+        const ok = await this.workspace.markSeen(row);
+        if (ok) marked++;
+      }
+      if (marked > 0) {
+        Haptics.success();
+        toastCenter.success(tr('batch_toast_agents_seen').replace('{count}', String(marked)));
+        this.batchSelection = exitBatchSelection();
+      }
+    } finally {
+      this.batchBusy = false;
+    }
+  }
+
+  private confirmAgentBatchArchive(): void {
+    const targets = this.selectedAgentRows().filter((row: ResourceRow) => this.workspace.canClose(row));
+    if (!targets.length || this.batchBusy) return;
+    this.getUIContext().showAlertDialog({
+      title: tr('batch_confirm_archive_agents_title').replace('{count}', String(targets.length)),
+      message: tr('batch_confirm_archive_agents_message'),
+      primaryButton: { value: tr('cancel'), action: () => {} },
+      secondaryButton: {
+        value: tr('batch_action_archive'),
+        action: () => {
+          void this.runAgentBatchArchive(targets);
+        }
+      }
+    });
+  }
+
+  private async runAgentBatchArchive(targets: ResourceRow[]): Promise<void> {
+    if (!targets.length || this.batchBusy) return;
+    this.batchBusy = true;
+    let archived = 0;
+    try {
+      for (const row of targets) {
+        const ok = await this.workspace.close(row);
+        if (ok) archived++;
+      }
+      if (archived > 0) {
+        Haptics.success();
+        toastCenter.success(tr('batch_toast_agents_archived').replace('{count}', String(archived)));
+        this.batchSelection = exitBatchSelection();
+      }
+    } finally {
+      this.batchBusy = false;
+    }
+  }
+
+  private confirmAgentBatchInterrupt(): void {
+    const targets = this.selectedAgentRows().filter((row: ResourceRow) => this.workspace.canInterrupt(row));
+    if (!targets.length || this.batchBusy) return;
+    this.getUIContext().showAlertDialog({
+      title: tr('batch_confirm_interrupt_title').replace('{count}', String(targets.length)),
+      message: tr('batch_confirm_interrupt_message'),
+      primaryButton: { value: tr('cancel'), action: () => {} },
+      secondaryButton: {
+        value: tr('batch_action_interrupt'),
+        fontColor: Colors.danger,
+        action: () => {
+          void this.runAgentBatchInterrupt(targets);
+        }
+      }
+    });
+  }
+
+  private async runAgentBatchInterrupt(targets: ResourceRow[]): Promise<void> {
+    if (!targets.length || this.batchBusy) return;
+    this.batchBusy = true;
+    let interrupted = 0;
+    try {
+      for (const row of targets) {
+        const ok = await this.workspace.interrupt(row);
+        if (ok) interrupted++;
+      }
+      if (interrupted > 0) {
+        Haptics.warning();
+        toastCenter.success(tr('batch_toast_agents_interrupted').replace('{count}', String(interrupted)));
+        this.batchSelection = exitBatchSelection();
+      }
+    } finally {
+      this.batchBusy = false;
+    }
+  }
+
+  private handleAgentBatchAction(actionId: string): void {
+    if (actionId === 'mark_seen') {
+      void this.runAgentBatchMarkSeen();
+    } else if (actionId === 'archive') {
+      this.confirmAgentBatchArchive();
+    } else if (actionId === 'interrupt') {
+      this.confirmAgentBatchInterrupt();
+    }
+  }
+
+  @Monitor('keyboardSeq')
+  onAgentKeyboardCommand(): void {
+    if (!this.active || this.rail || !this.keyboardCommand) return;
+    const rows = this.visibleAgentRows();
+    if (this.keyboardCommand === 'next' && rows.length > 0) {
+      this.focusedRowIndex = (this.focusedRowIndex + 1) % rows.length;
+      Haptics.tick();
+    } else if (this.keyboardCommand === 'prev' && rows.length > 0) {
+      this.focusedRowIndex = this.focusedRowIndex <= 0 ? rows.length - 1 : this.focusedRowIndex - 1;
+      Haptics.tick();
+    } else if (this.keyboardCommand === 'done' && this.focusedRowIndex >= 0 && rows[this.focusedRowIndex]) {
+      const target = rows[this.focusedRowIndex];
+      if (this.workspace.canMarkSeen(target)) {
+        Haptics.success();
+        this.workspace.markSeen(target).catch(() => undefined);
+      }
+    } else if (this.keyboardCommand === 'primary' && this.focusedRowIndex >= 0 && rows[this.focusedRowIndex]) {
+      Haptics.selection();
+      this.openRow(rows[this.focusedRowIndex]);
+    } else if (this.keyboardCommand === 'select_all' && rows.length > 0) {
+      Haptics.selection();
+      this.batchSelection = selectAllBatchItems(this.visibleAgentIds());
+    } else if (this.keyboardCommand === 'search') {
+      if (this.compactRoot) {
+        this.activateSearch();
+      } else {
+        try { this.getUIContext().getFocusController().requestFocus('agents.search'); } catch (_) {}
+      }
+    } else if (this.keyboardCommand === 'escape' && this.batchSelection.active) {
+      this.batchSelection = exitBatchSelection();
+      this.shiftHeld = false;
+    }
+  }
+
+  private handleAgentListKey(event: KeyEvent): void {
+    if (event.keyCode === KeyCode.KEYCODE_SHIFT_LEFT || event.keyCode === KeyCode.KEYCODE_SHIFT_RIGHT) {
+      this.shiftHeld = event.type === KeyType.Down;
+      return;
+    }
+    if (event.type !== KeyType.Down) return;
+    let ctrlOrMeta = event.metaKey > 0;
+    if (!ctrlOrMeta) {
+      try {
+        ctrlOrMeta = event.getModifierKeyState ? (event.getModifierKeyState(['Ctrl']) === true) : false;
+      } catch (_) {
+        ctrlOrMeta = false;
+      }
+    }
+    if (ctrlOrMeta && event.keyCode === KeyCode.KEYCODE_A && !this.rail && !this.environment.hasActiveTextInput && !this.searchInputFocused && !this.renameTitleInputFocused && !this.renameTabInputFocused) {
+      this.batchSelection = selectAllBatchItems(this.visibleAgentIds());
+      Haptics.selection();
+      event.stopPropagation();
+    } else if (event.keyCode === KeyCode.KEYCODE_ESCAPE && this.batchSelection.active) {
+      this.batchSelection = exitBatchSelection();
+      this.shiftHeld = false;
+      event.stopPropagation();
+    }
+  }
+
   @Builder rowMenu(binding:BoundAgentRow) { this.sessionMenu(binding.bound.value,binding.presentation.spaceName) }
   @Builder sessionMenu(row:ResourceRow,spaceName:string) {
     Menu() {
+      MenuItem({ content: tr('batch_select_row') })
+        .onClick(() => {
+          Haptics.selection();
+          if (!this.batchSelection.active) this.batchSelection = enterBatchSelection(row.key());
+          else this.toggleAgentSelected(row);
+        })
+        .id('agents.menu.select')
       MenuItem({ content: tr(this.workspace.isPinned(row) ? 'agent_unpin' : 'agent_pin') })
         .enabled(this.workspace.rowOnline(row) && !this.workspace.busy)
         .onClick(() => this.workspace.togglePin(row).catch(() => undefined))
@@ -1607,20 +1988,46 @@ export struct AgentListPage {
     return countPart + ' · ' + tr('side_unread_reply').replace('{title}', summary.latestTitle);
   }
   @Builder activitySession(binding:BoundAgentRow,groupId:string,depth:number,hasDisclosure:boolean) {
-    Column() {
-      AgentDirectoryRowContent({agent:binding.presentation.activity!,display:this.displayedAgentStyle,hasFamilyControl:hasDisclosure,muted:binding.presentation.muted,
-        hideState:groupId.startsWith('state/') && groupId!=='state/muted',age:this.rowTime(binding.presentation),place:this.activityPlace(binding,groupId),
-        showsSource:!!binding.presentation.activitySource,sourceTitle:binding.presentation.activitySource ? tr(binding.presentation.activitySource) : '',
-        narrow:this.listWidth>0 && this.listWidth<296,leftInset:(groupId.includes('/project/') ? 36 : 20)+16*Math.max(depth,binding.presentation.indented ? 1 : 0),
-        controlScale:Math.max(1,Math.min(this.environment.fontScale,67/51)),fontScale:this.environment.fontScale,
-        tint:this.rowStatusColor(binding.presentation),activityList:true,active:this.active,nestedSession:binding.presentation.indented,renaming:!!(this.model.namingAgentKeys && this.model.namingAgentKeys.length > 0 && this.model.isAutoRenamingRow(binding.bound.value)),useHerdrTabName:this.model.directoryOwnerFor(binding.bound.value)?.useHerdrTabName ?? this.model.useHerdrTabName,
-        sideUnread:this.workspace.sideUnreadSummary(binding.bound.value),
-        onOpenUnreadSide:(sideKey: string) => this.onOpenUnreadSide(binding.bound.value, sideKey)})
-    }.width('100%').accessibilityGroup(true)
+    Row({ space: Tokens.spaceS }) {
+      if (this.batchSelection.active) {
+        Stack() {
+          Circle()
+            .width(22)
+            .height(22)
+            .fill(isBatchItemSelected(this.batchSelection, binding.bound.value.key()) ? Colors.action : Color.Transparent)
+            .stroke(isBatchItemSelected(this.batchSelection, binding.bound.value.key()) ? Colors.action : Colors.secondary)
+            .strokeWidth(1.5)
+          if (isBatchItemSelected(this.batchSelection, binding.bound.value.key())) {
+            SymbolGlyph(Symbols.check).fontSize('12vp').fontColor([Colors.onAction])
+          }
+        }
+        .width(24)
+        .height(24)
+        .margin({ left: Tokens.spaceM })
+        .flexShrink(0)
+        .id('agents.row.check.' + binding.bound.value.id)
+      }
+      Column() {
+        AgentDirectoryRowContent({agent:binding.presentation.activity!,display:this.displayedAgentStyle,hasFamilyControl:hasDisclosure,muted:binding.presentation.muted,
+          hideState:groupId.startsWith('state/') && groupId!=='state/muted',age:this.rowTime(binding.presentation),place:this.activityPlace(binding,groupId),
+          showsSource:!!binding.presentation.activitySource,sourceTitle:binding.presentation.activitySource ? tr(binding.presentation.activitySource) : '',
+          narrow:this.listWidth>0 && this.listWidth<296,leftInset:(groupId.includes('/project/') ? 36 : 20)+16*Math.max(depth,binding.presentation.indented ? 1 : 0),
+          controlScale:Math.max(1,Math.min(this.environment.fontScale,67/51)),fontScale:this.environment.fontScale,
+          tint:this.rowStatusColor(binding.presentation),activityList:true,active:this.active,nestedSession:binding.presentation.indented,renaming:!!(this.model.namingAgentKeys && this.model.namingAgentKeys.length > 0 && this.model.isAutoRenamingRow(binding.bound.value)),useHerdrTabName:this.model.directoryOwnerFor(binding.bound.value)?.useHerdrTabName ?? this.model.useHerdrTabName,
+          sideUnread:this.workspace.sideUnreadSummary(binding.bound.value),
+          onOpenUnreadSide:(sideKey: string) => this.onOpenUnreadSide(binding.bound.value, sideKey)})
+      }.layoutWeight(1)
+    }.width('100%').alignItems(VerticalAlign.Center).accessibilityGroup(true)
       .accessibilityText([binding.presentation.provider,this.rowStatus(binding.presentation),this.rowTitle(binding),binding.presentation.rootTitle,
         this.rowTime(binding.presentation),this.unreadSideSpoken(binding.bound.value),binding.presentation.recentContent,binding.presentation.activitySource ? tr(binding.presentation.activitySource) : '',
         this.activityPlace(binding,groupId),binding.presentation.activity?.model || '',binding.presentation.activity?.todoTitle || ''].filter((part:string)=>!!part).join(' · '))
-      .onClick(()=>this.openRow(binding.bound.value)).bindContextMenu(this.rowMenu(binding),ResponseType.LongPress)
+      .onClick((event: ClickEvent) => {
+        if (this.batchSelection.active) {
+          this.toggleAgentSelected(binding.bound.value, event);
+          return;
+        }
+        this.openRow(binding.bound.value);
+      }).bindContextMenu(this.rowMenu(binding),ResponseType.LongPress)
       .id('agent.'+binding.bound.value.group+'.'+binding.bound.value.manager+'.'+binding.bound.value.machine+'.'+binding.bound.value.id)
   }
 
@@ -1637,10 +2044,27 @@ export struct AgentListPage {
         } else {
           this.activitySession(binding,groupId,depth,false)
         }
-      }.width('100%').backgroundColor(this.isRowSelected(binding) ? Colors.selection : this.displayedAgentStyle==='cards'?Colors.grouped:Colors.surface)
+      }.width('100%').backgroundColor(
+        this.dropTargetAgentKey === binding.bound.value.key() || isBatchItemSelected(this.batchSelection, binding.bound.value.key()) || this.isRowSelected(binding)
+          ? Colors.selection
+          : this.focusedAgentKey() === binding.bound.value.key()
+            ? Colors.needsWash
+            : this.displayedAgentStyle==='cards'?Colors.grouped:Colors.surface
+      )
+       .border(
+         this.dropTargetAgentKey === binding.bound.value.key()
+           ? { width: 2, color: Colors.link, radius: PhoneStyle.cardRadius }
+           : isBatchItemSelected(this.batchSelection, binding.bound.value.key()) || this.focusedAgentKey() === binding.bound.value.key()
+             ? { width: 1.5, color: Colors.link, radius: PhoneStyle.cardRadius }
+             : { width: 0, color: Color.Transparent }
+       )
        .borderRadius({topLeft:!underProject && this.startsSurface(binding,groupId) && !groupId.includes('/project/') ? 26:0,topRight:!underProject && this.startsSurface(binding,groupId) && !groupId.includes('/project/') ? 26:0,
          bottomLeft:this.endsSurface(binding,groupId) && endOfSurface ? 26:0,bottomRight:this.endsSurface(binding,groupId) && endOfSurface ? 26:0})
     }.margin({left:this.floatingStatusCards && !underProject ? 0 : 4,right:this.floatingStatusCards && !underProject ? 0 : 4}).selectable(true).selected(this.isRowSelected(binding))
+      .allowDrop([uniformTypeDescriptor.UniformDataType.PLAIN_TEXT, uniformTypeDescriptor.UniformDataType.TEXT])
+      .onDragEnter(() => { this.dropTargetAgentKey = binding.bound.value.key(); Haptics.tick(); })
+      .onDragLeave(() => { if (this.dropTargetAgentKey === binding.bound.value.key()) this.dropTargetAgentKey = ''; })
+      .onDrop((event: DragEvent) => { this.handleAgentRowDrop(binding.bound.value, event); })
       .onVisibleAreaChange([0,1],(visible:boolean,ratio:number)=>this.onVisible(binding.bound.value,visible ? ratio : 0))
       .onDisAppear(()=>this.onVisible(binding.bound.value,0))
   }
@@ -1718,6 +2142,23 @@ export struct AgentListPage {
     ListItem() {
       Column() {
         Row({ space: 12 }) {
+          if (this.batchSelection.active && !this.rail) {
+            Stack() {
+              Circle()
+                .width(22)
+                .height(22)
+                .fill(isBatchItemSelected(this.batchSelection, binding.bound.value.key()) ? Colors.action : Color.Transparent)
+                .stroke(isBatchItemSelected(this.batchSelection, binding.bound.value.key()) ? Colors.action : Colors.secondary)
+                .strokeWidth(1.5)
+              if (isBatchItemSelected(this.batchSelection, binding.bound.value.key())) {
+                SymbolGlyph(Symbols.check).fontSize('12vp').fontColor([Colors.onAction])
+              }
+            }
+            .width(24)
+            .height(24)
+            .flexShrink(0)
+            .id('agents.row.check.' + binding.bound.value.id)
+          }
           Stack({ alignContent: Alignment.BottomEnd }) {
             Stack() {
               if (binding.presentation.brand === 'codex') {
@@ -1788,7 +2229,9 @@ export struct AgentListPage {
               Text(this.rowTime(binding.presentation)).fontSize(Tokens.typeSize('caption', this.isCompact)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
             }
           }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          if (!this.rail && binding.presentation.familySummary) {
+          if (!this.rail && this.dropTargetAgentKey === binding.bound.value.key()) {
+            PersonaStatusPill({ tone: 'needs', label: tr('dnd_drop_hint_agent') })
+          } else if (!this.rail && binding.presentation.familySummary) {
             Column() {
               FamilyDisclosureButton({ label:tr(binding.presentation.familyKind), count:binding.presentation.familyCount, summary:binding.presentation.familySummary, expanded:this.workspace.familyExpanded(binding.bound.value),
                 identity:binding.bound.value.key(), owner:this.rowTitle(binding), toggle:() => this.toggleFamilyRow(binding.bound.value) })
@@ -1802,26 +2245,42 @@ export struct AgentListPage {
       }.width('100%')
     }.accessibilityGroup(true).accessibilityText(this.rowSpoken(binding))
       .selectable(true).selected(this.isRowSelected(binding)).padding({left:18*Math.min(3,Math.max(0,depth))})
-      .backgroundColor(this.isRowSelected(binding) ? Colors.selection : Colors.surface)
-      .border({
-        width: {
-          top: !underProject && this.startsSurface(binding, groupId) ? PhoneStyle.surfaceEdgeWidth(0.5) : 0,
-          bottom: endOfSurface && this.endsSurface(binding, groupId) ? PhoneStyle.surfaceEdgeWidth(0.5) : 0,
-          left: PhoneStyle.surfaceEdgeWidth(0.5),
-          right: PhoneStyle.surfaceEdgeWidth(0.5)
-        },
-        color: PhoneStyle.cardBorder(this.environment.dark),
-        radius: {
-          topLeft: !underProject && this.startsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0,
-          topRight: !underProject && this.startsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0,
-          bottomLeft: endOfSurface && this.endsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0,
-          bottomRight: endOfSurface && this.endsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0
-        }
-      })
+      .backgroundColor(
+        this.dropTargetAgentKey === binding.bound.value.key() || isBatchItemSelected(this.batchSelection, binding.bound.value.key()) || this.isRowSelected(binding)
+          ? Colors.selection
+          : this.focusedAgentKey() === binding.bound.value.key()
+            ? Colors.needsWash
+            : Colors.surface
+      )
+      .border(
+        this.dropTargetAgentKey === binding.bound.value.key()
+          ? { width: 2, color: Colors.link, radius: PhoneStyle.cardRadius }
+          : isBatchItemSelected(this.batchSelection, binding.bound.value.key()) || this.focusedAgentKey() === binding.bound.value.key()
+            ? { width: 1.5, color: Colors.link, radius: PhoneStyle.cardRadius }
+            : {
+                width: {
+                  top: !underProject && this.startsSurface(binding, groupId) ? PhoneStyle.surfaceEdgeWidth(0.5) : 0,
+                  bottom: endOfSurface && this.endsSurface(binding, groupId) ? PhoneStyle.surfaceEdgeWidth(0.5) : 0,
+                  left: PhoneStyle.surfaceEdgeWidth(0.5),
+                  right: PhoneStyle.surfaceEdgeWidth(0.5)
+                },
+                color: PhoneStyle.cardBorder(this.environment.dark),
+                radius: {
+                  topLeft: !underProject && this.startsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0,
+                  topRight: !underProject && this.startsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0,
+                  bottomLeft: endOfSurface && this.endsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0,
+                  bottomRight: endOfSurface && this.endsSurface(binding, groupId) ? PhoneStyle.cardRadius : 0
+                }
+              }
+      )
       .borderRadius({ topLeft: !underProject && this.startsSurface(binding,groupId) ? PhoneStyle.cardRadius : 0, topRight: !underProject && this.startsSurface(binding,groupId) ? PhoneStyle.cardRadius : 0,
         bottomLeft: endOfSurface && this.endsSurface(binding,groupId) ? PhoneStyle.cardRadius : 0, bottomRight: endOfSurface && this.endsSurface(binding,groupId) ? PhoneStyle.cardRadius : 0 })
       .shadow(endOfSurface && this.endsSurface(binding, groupId) ? PhoneStyle.cardElevation(this.environment.dark) : { radius: 0, color: Color.Transparent })
-      .swipeAction({
+      .allowDrop([uniformTypeDescriptor.UniformDataType.PLAIN_TEXT, uniformTypeDescriptor.UniformDataType.TEXT])
+      .onDragEnter(() => { this.dropTargetAgentKey = binding.bound.value.key(); Haptics.tick(); })
+      .onDragLeave(() => { if (this.dropTargetAgentKey === binding.bound.value.key()) this.dropTargetAgentKey = ''; })
+      .onDrop((event: DragEvent) => { this.handleAgentRowDrop(binding.bound.value, event); })
+      .swipeAction(!this.batchSelection.active ? {
         start: {
           builder: () => this.agentSwipeStart(binding.bound.value),
           actionAreaDistance: 56,
@@ -1847,8 +2306,14 @@ export struct AgentListPage {
           }
         } : undefined,
         edgeEffect: SwipeEdgeEffect.Spring
+      } : undefined)
+      .onClick((event: ClickEvent) => {
+        if (this.batchSelection.active) {
+          this.toggleAgentSelected(binding.bound.value, event);
+          return;
+        }
+        this.openRow(binding.bound.value);
       })
-      .onClick(() => this.openRow(binding.bound.value))
       .onVisibleAreaChange([0, 1], (visible: boolean, ratio: number) => this.reportVisible(binding.bound.value, groupId === NEEDS_GROUP ? NEEDS_GROUP : 'list', visible ? ratio : 0))
       .onDisAppear(() => this.reportVisible(binding.bound.value, groupId === NEEDS_GROUP ? NEEDS_GROUP : 'list', 0))
       .bindContextMenu(this.rowMenu(binding), ResponseType.LongPress)
@@ -2071,8 +2536,8 @@ export struct AgentListPage {
       .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi')).constraintSize({ minHeight: 44 }).margin(0)
       .cancelButton({style:this.workspace.search ? CancelButtonStyle.INPUT : CancelButtonStyle.INVISIBLE})
       .textFont({size:Tokens.interfaceFontVp(17,this.environment.fontScale)}).placeholderFont({size:Tokens.interfaceFontVp(17,this.environment.fontScale)}).caretStyle({color:Colors.action})
-      .onFocus(() => { if (this.compactRoot) { this.focusSearch = false; this.searchOpen = true; this.setSearchEditing(true); } })
-      .onBlur(() => { if (!this.workspace.search) this.setSearchEditing(false); })
+      .onFocus(() => { this.setAgentInputFocus('search', true); if (this.compactRoot) { this.focusSearch = false; this.searchOpen = true; this.setSearchEditing(true); } })
+      .onBlur(() => { this.setAgentInputFocus('search', false); if (!this.workspace.search) this.setSearchEditing(false); })
       .onChange((value: string) => { if (this.compactRoot) this.searchOpen = true; this.workspace.setSearch(value); })
       .onAppear(() => this.focusMountedSearch()).id('agents.search')
   }
@@ -2431,6 +2896,23 @@ export struct AgentListPage {
         .onSizeChange((_:SizeOptions,size:SizeOptions) => { this.quickViewportWidth = Number(size.width); })
         .id('agents.quick')
         if (this.compactRoot) Divider().vertical(true).strokeWidth(0.5).height(22*this.quickHeight()/44).color(Colors.divider)
+        if (!this.rail) {
+          Button({ type: ButtonType.Capsule }) {
+            Text(tr(this.batchSelection.active ? 'done' : 'batch_select_toggle'))
+              .fontSize(Tokens.typeSize('caption', this.isCompact))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.batchSelection.active ? Colors.onAction : Colors.link)
+              .maxLines(1)
+          }
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceS, right: Tokens.spaceS })
+          .backgroundColor(this.batchSelection.active ? Colors.action : Color.Transparent)
+          .accessibilityText(tr('batch_select_toggle'))
+          .onClick(() => this.toggleAgentBatchMode())
+          .id('agents.toolbar.select')
+        }
         this.filterControl()
       }.width('100%').height(this.quickHeight()).borderRadius(this.compactRoot ? Tokens.radiusCapsule : 0).clip(this.compactRoot)
         .backgroundColor(this.compactRoot ? Colors.surface : Color.Transparent)
@@ -2451,10 +2933,14 @@ export struct AgentListPage {
   @Builder renameForm() {
     Column({ space: Tokens.gap }) {
       TextInput({ text: this.renameTitle, placeholder: tr('agent_title') }).onChange((value: string) => this.renameTitle = value)
+        .onFocus(() => this.setAgentInputFocus('rename_title', true))
+        .onBlur(() => this.setAgentInputFocus('rename_title', false))
         .fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
         .constraintSize({ minHeight: Tokens.controlBar })
         .id('agents.rename_title')
       TextInput({ text: this.renameTab, placeholder: tr('agent_tab_name') }).onChange((value: string) => this.renameTab = value)
+        .onFocus(() => this.setAgentInputFocus('rename_tab', true))
+        .onBlur(() => this.setAgentInputFocus('rename_tab', false))
         .fontSize(Tokens.typeSize('bodyUi', this.isCompact)).minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
         .constraintSize({ minHeight: Tokens.controlBar })
         .id('agents.rename_tab')
@@ -2485,11 +2971,11 @@ export struct AgentListPage {
           }
           .width(40)
           .height(40)
-          .backgroundColor(this.isRowSelected(binding) ? Colors.selection : Colors.surface)
+          .backgroundColor(this.dropTargetAgentKey === binding.bound.value.key() || this.isRowSelected(binding) ? Colors.selection : Colors.surface)
           .borderRadius(Tokens.radiusCapsule)
           .border({
-            width: this.isRowSelected(binding) ? 2 : PhoneStyle.surfaceEdgeWidth(0.5),
-            color: this.isRowSelected(binding) ? Colors.link : Colors.divider,
+            width: this.dropTargetAgentKey === binding.bound.value.key() || this.isRowSelected(binding) ? 2 : PhoneStyle.surfaceEdgeWidth(0.5),
+            color: this.dropTargetAgentKey === binding.bound.value.key() || this.isRowSelected(binding) ? Colors.link : Colors.divider,
             radius: Tokens.radiusCapsule
           })
           .shadow(PhoneStyle.cardElevation(this.environment.dark))
@@ -2514,6 +3000,10 @@ export struct AgentListPage {
         Haptics.selection();
         this.openRow(binding.bound.value);
       })
+      .allowDrop([uniformTypeDescriptor.UniformDataType.PLAIN_TEXT, uniformTypeDescriptor.UniformDataType.TEXT])
+      .onDragEnter(() => { this.dropTargetAgentKey = binding.bound.value.key(); Haptics.tick(); })
+      .onDragLeave(() => { if (this.dropTargetAgentKey === binding.bound.value.key()) this.dropTargetAgentKey = ''; })
+      .onDrop((event: DragEvent) => { this.handleAgentRowDrop(binding.bound.value, event); })
       .bindContextMenu(this.rowMenu(binding), ResponseType.LongPress)
       .id('agent.rail.' + binding.bound.value.id)
     }
@@ -2625,7 +3115,7 @@ export struct AgentListPage {
             PersonaSkeleton({ variant: 'rail_avatar', rows: 4, compact: true, identity: 'agents.rail.skeleton' })
           }
         }
-        ForEach(this.railBindings, (rowBinding: BoundAgentRow) => this.railAvatar(rowBinding), (rowBinding: BoundAgentRow) => rowBinding.key)
+        ForEach(this.railBindings, (rowBinding: BoundAgentRow) => this.railAvatar(rowBinding), (rowBinding: BoundAgentRow) => rowBinding.key + ':' + (this.dropTargetAgentKey === rowBinding.bound.value.key() ? 'd' : '0'))
       }.cachedCount(5)
       .width('100%')
       .height('100%')
@@ -2648,15 +3138,25 @@ export struct AgentListPage {
         if (this.workspace.groupingMode === 'space') {
           Repeat<SpaceListLine>(this.spaceListLines).each((entry: RepeatItem<SpaceListLine>) => {
             this.spaceListItem(entry.item)
-          }).key((line: SpaceListLine) => line.key).virtualScroll({totalCount:this.spaceListLines.length,reusable:false})
+          }).key((line: SpaceListLine) =>
+            line.key + ':' + (this.batchSelection.active ? 's' : 'n') + ':' +
+            (line.row && isBatchItemSelected(this.batchSelection, line.row.bound.value.key()) ? '1' : '0') + ':' +
+            (line.row && this.dropTargetAgentKey === line.row.bound.value.key() ? 'd' : '0') + ':' +
+            (line.row && this.focusedAgentKey() === line.row.bound.value.key() ? 'f' : '0')
+          ).virtualScroll({totalCount:this.spaceListLines.length,reusable:false})
         } else ForEach(this.groupBindings, (binding: BoundAgentGroup) => {
             ListItemGroup({ header: () => this.groupHeader(binding) }) {
               Repeat<BoundAgentRow>(this.displayRows(binding)).each((entry: RepeatItem<BoundAgentRow>) => {
                 this.groupRow(entry.item, binding.value.id, binding.value.presentation !== 'app-project' || binding.value.lastProject)
-              }).key((row: BoundAgentRow) => row.key).virtualScroll({totalCount:this.displayRows(binding).length,reusable:false})
+              }).key((row: BoundAgentRow) =>
+                row.key + ':' + (this.batchSelection.active ? 's' : 'n') + ':' +
+                (isBatchItemSelected(this.batchSelection, row.bound.value.key()) ? '1' : '0') + ':' +
+                (this.dropTargetAgentKey === row.bound.value.key() ? 'd' : '0') + ':' +
+                (this.focusedAgentKey() === row.bound.value.key() ? 'f' : '0')
+              ).virtualScroll({totalCount:this.displayRows(binding).length,reusable:false})
             }.id('agents.group.' + binding.value.id)
             if (this.hasGroupOverflow(binding)) this.groupOverflow(binding)
-          }, (binding: BoundAgentGroup) => binding.key)
+          }, (binding: BoundAgentGroup) => this.agentGroupKey(binding))
         if (this.workspace.groupingMode === 'repo') {
           AgentRepositoryRows({model:this.model,workspace:this.workspace,catalog:this.projectCatalog,rows:this.workspace.unpinnedRows,
             rowActions:(row:ResourceRow,spaceName:string)=>{this.sessionMenu(row,spaceName);},
@@ -2667,7 +3167,7 @@ export struct AgentListPage {
             AgentTaskGroupRows({section:entry.item,workspace:this.workspace,phone:this.compactRoot && !this.rail,onOpen:(row:ResourceRow)=>this.openRow(row),
               onOpenTodo:(row:ResourceRow)=>this.onOpenTodo(row),
               rowContent:(row:ResourceRow,depth:number):void=>this.taskRow(row,depth)})
-          }).key((section:AgentTaskSection)=>section.key)
+          }).key((section:AgentTaskSection)=>this.taskSectionKey(section))
         } else if (!this.workspace.hasRows() && !this.workspace.loading && !this.workspace.awaitingSource()) ListItem() {
           PersonaEmptyState({
             symbol: this.workspace.search ? Symbols.search : Symbols.agents,
@@ -2684,7 +3184,7 @@ export struct AgentListPage {
             }
           })
         }.id('agents.empty')
-      }.cachedCount(5).width('100%').height('100%').onSizeChange((_:SizeOptions,size:SizeOptions)=>{this.listWidth=Number(size.width);}).padding({ left: this.floatingStatusCards ? 0 : 12, right: this.floatingStatusCards ? 0 : 12, bottom: Tokens.listTail }).backgroundColor(Colors.grouped)
+      }.cachedCount(5).width('100%').height('100%').onSizeChange((_:SizeOptions,size:SizeOptions)=>{this.listWidth=Number(size.width);}).padding({ left: this.floatingStatusCards ? 0 : 12, right: this.floatingStatusCards ? 0 : 12, bottom: this.batchSelection.active ? 132 : Tokens.listTail }).backgroundColor(Colors.grouped)
         .onScrollStart(() => { this.listMoving = true; })
         .onScrollStop(() => this.finishListScroll())
         .onTouch((event: TouchEvent) => this.trackPull(event)).id('agents.list.'+this.workspace.groupingMode)
@@ -2740,6 +3240,7 @@ export struct AgentListPage {
   }
 
   build() {
+    Stack({ alignContent: Alignment.Bottom }) {
     Column() {
       if (!this.externalSearchControls) this.filters()
       if (!this.externalSearchControls && this.model.showHubCompatBanner()) this.hubCompatBanner()
@@ -2782,5 +3283,27 @@ export struct AgentListPage {
         const y=Number(area.globalPosition.y);
         if (this.compactRoot && Math.abs(y-this.pageOriginY)>0.2) this.pageOriginY=y;
       })
+      .onBlur(() => { this.shiftHeld = false; })
+      .onKeyEvent((event: KeyEvent) => this.handleAgentListKey(event))
+
+    if (this.batchSelection.active && !this.rail) {
+      Column() {
+        BatchSelectionBar({
+          selectedCount: this.batchSelection.selectedIds.length,
+          totalCount: this.visibleAgentIds().length,
+          busy: this.batchBusy || this.workspace.busy,
+          actions: this.agentBatchActions(),
+          barIdentity: 'agents.batch.bar',
+          onSelectAll: () => { this.batchSelection = selectAllBatchItems(this.visibleAgentIds()); },
+          onClearAll: () => { this.batchSelection = clearBatchItems(this.batchSelection); },
+          onCancel: () => { this.batchSelection = exitBatchSelection(); this.shiftHeld = false; },
+          onAction: (actionId: string) => { this.handleAgentBatchAction(actionId); }
+        })
+      }
+      .width('100%')
+      .padding({ left: Tokens.page, right: Tokens.page, bottom: Tokens.spaceM })
+      .alignItems(HorizontalAlign.Center)
+    }
+    }.width('100%').height('100%')
   }
 }

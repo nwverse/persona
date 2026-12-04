@@ -2,8 +2,18 @@ import { IconActions } from '../design/IconActions';
 import { Symbols } from '../design/Symbols';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 import { common } from '@kit.AbilityKit';
-import { preferences } from '@kit.ArkData';
+import { preferences, unifiedDataChannel } from '@kit.ArkData';
+import { KeyCode } from '@kit.InputKit';
 import { i18n } from '@kit.LocalizationKit';
+import { formatCrossPaneComposerSnippet, serializeCrossPaneDrop } from '../core/DragDropPayload';
+import {
+  computeBatchEligibility,
+  selectAllBatchItems,
+  toggleBatchItem
+} from '../core/BatchSelection';
+import type { BatchDomainItemMeta } from '../core/BatchSelection';
+import { BatchSelectionBar } from './BatchSelectionBar';
+import type { BatchActionDescriptor } from './BatchSelectionBar';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import { image } from '@kit.ImageKit';
@@ -269,15 +279,22 @@ export struct InboxWorkspacePage {
   @Param refreshRevision: number = 0;
   @Param composeRevision: number = 0;
   @Param toolbarActions: boolean = false;
+  @Param keyboardCommand: string = '';
+  @Param keyboardSeq: number = 0;
   @Event onComposeAvailability:(enabled:boolean)=>void=()=>{};
   @Event onChanged: () => void = (): void => {};
   @Event onOpen: (row: ResourceRow) => void = (_row: ResourceRow) => {};
   @Event onOpenResource: (row: ResourceRow) => void = (_row: ResourceRow) => {};
   @Event onHandoff: (row: ResourceRow) => void = (_row: ResourceRow) => {};
+  @Event onBatchHandoffPrompt: (snippet: string, count: number) => void = () => {};
   @Event onLink: (address: string) => void = (_address: string) => {};
   @Event onOpenTriageSettings: () => void = () => {};
   @Local environment: NativeEnvironment = nativeEnvironment;
   @Local private paneWidth: number = 0;
+  @Local private batchAnchorId: string = '';
+  @Local private shiftHeld: boolean = false;
+  @Local private focusedRowIndex: number = -1;
+  private searchInputFocused: boolean = false;
   @Local workspace: InboxWorkspace = new InboxWorkspace();
   @Local grouping: InboxGroupingPreference = inboxGrouping;
   @Local itemRowBindings: BoundRow<ResourceRow>[] = [];
@@ -327,7 +344,18 @@ export struct InboxWorkspacePage {
     });
   }
 
-  aboutToDisappear(): void { this.active = false; this.connectorThreadOpen = false; this.stopEvents?.(); this.stopEvents = undefined; this.workspace.close(); }
+  private setInboxSearchFocused(focused: boolean): void {
+    if (this.searchInputFocused === focused) return;
+    this.searchInputFocused = focused;
+    if (focused) this.environment.enterTextInput();
+    else this.environment.leaveTextInput();
+  }
+
+  aboutToDisappear(): void {
+    this.setInboxSearchFocused(false);
+    this.shiftHeld = false;
+    this.active = false; this.connectorThreadOpen = false; this.stopEvents?.(); this.stopEvents = undefined; this.workspace.close();
+  }
 
   @Monitor('model.connected') connectionChanged(): void {
     if (!this.active) return;
@@ -646,6 +674,8 @@ export struct InboxWorkspacePage {
       .placeholderFont({ size: Tokens.cappedFontVp('bodyUi', this.environment.fontScale, this.listCompact()) })
       .minFontScale(Tokens.typeMinScale('bodyUi'))
       .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+      .onFocus(() => this.setInboxSearchFocused(true))
+      .onBlur(() => this.setInboxSearchFocused(false))
       .onChange((value: string) => this.workspace.setSearch(value)).id('inbox.search').width('100%').layoutWeight(weighted ? 1 : 0)
   }
   @Builder inboxActions() {
@@ -692,10 +722,217 @@ export struct InboxWorkspacePage {
     }.width(Tokens.popupWidth)
   }
 
+  private visibleInboxRows(): ResourceRow[] {
+    return this.workspace.filteredItems.filter((r: ResourceRow) => r.kind === 'inbox' && !!r.id);
+  }
+
   private visibleInboxIds(): string[] {
-    return this.workspace.filteredItems
-      .filter((r: ResourceRow) => r.kind === 'inbox' && !!r.id)
-      .map((r: ResourceRow) => r.id);
+    return this.visibleInboxRows().map((r: ResourceRow) => r.id);
+  }
+
+  private focusedInboxId(): string {
+    const rows = this.visibleInboxRows();
+    if (this.focusedRowIndex < 0 || this.focusedRowIndex >= rows.length) return '';
+    return rows[this.focusedRowIndex].id;
+  }
+
+  private shiftFromClick(event?: ClickEvent): boolean {
+    let fromClick = false;
+    try {
+      fromClick = event?.getModifierKeyState ? (event.getModifierKeyState(['Shift']) === true) : false;
+    } catch (_) {
+      fromClick = false;
+    }
+    return fromClick || this.shiftHeld;
+  }
+
+  private toggleInboxSelectionWithShift(id: string, event?: ClickEvent): void {
+    const ordered = this.visibleInboxIds();
+    const next = toggleBatchItem(
+      { active: this.workspace.selecting, selectedIds: this.workspace.selectedIds, anchorId: this.batchAnchorId },
+      id,
+      ordered,
+      this.shiftFromClick(event)
+    );
+    this.workspace.selecting = next.active;
+    this.workspace.selectedIds = next.selectedIds.slice();
+    this.batchAnchorId = next.anchorId;
+  }
+
+  private selectAllVisibleInbox(): void {
+    const next = selectAllBatchItems(this.visibleInboxIds());
+    this.workspace.selecting = true;
+    this.workspace.selectedIds = next.selectedIds.slice();
+    this.batchAnchorId = next.anchorId;
+  }
+
+  private clearInboxSelection(): void {
+    this.workspace.selectedIds = [];
+    this.batchAnchorId = '';
+  }
+
+  private startInboxRowDrag(event: DragEvent, row: ResourceRow): DragItemInfo {
+    const plain = new unifiedDataChannel.PlainText();
+    plain.textContent = serializeCrossPaneDrop({
+      kind: 'inbox_item',
+      id: row.id,
+      title: row.title || tr('inbox'),
+      source: this.rowSource(row),
+      preview: this.rowPreview(row),
+      manager: row.manager || this.model.profile.manager
+    });
+    event.setData(new unifiedDataChannel.UnifiedData(plain));
+    Haptics.tick();
+    return {};
+  }
+
+  private inboxBatchActions(): BatchActionDescriptor[] {
+    const meta: BatchDomainItemMeta[] = this.visibleInboxRows().map((r: ResourceRow): BatchDomainItemMeta => ({
+      id: r.id,
+      done: this.workspace.isHandled(r),
+      canHandoff: true
+    }));
+    const eligibility = computeBatchEligibility('inbox', this.workspace.selectedIds, meta);
+    const hasSelected = this.workspace.selectedIds.length > 0;
+    const canWrite = this.model.connected && this.workspace.canWrite();
+    return [
+      {
+        id: 'done',
+        label: tr('batch_action_done'),
+        symbol: Symbols.check,
+        enabled: canWrite && hasSelected && eligibility.canMarkDone,
+        primary: true
+      },
+      {
+        id: 'reopen',
+        label: tr('batch_action_reopen'),
+        symbol: $r('sys.symbol.arrow_counterclockwise'),
+        enabled: canWrite && hasSelected && eligibility.canReopen
+      },
+      {
+        id: 'dismiss',
+        label: tr('inbox_bulk_dismiss'),
+        symbol: $r('sys.symbol.xmark'),
+        enabled: canWrite && hasSelected
+      },
+      {
+        id: 'todo',
+        label: tr('batch_action_add_todos'),
+        symbol: $r('sys.symbol.list_checkmark'),
+        enabled: canWrite && eligibility.canAddTodo
+      },
+      {
+        id: 'merge',
+        label: tr('batch_action_merge'),
+        symbol: $r('sys.symbol.arrow_triangle_merge'),
+        enabled: canWrite && eligibility.canMerge && canMergeCount(this.workspace.selectedIds.length)
+      },
+      {
+        id: 'handoff',
+        label: tr('batch_action_handoff'),
+        symbol: $r('sys.symbol.paperplane'),
+        enabled: eligibility.canHandoff
+      }
+    ];
+  }
+
+  private handleInboxBatchAction(actionId: string): void {
+    if (actionId === 'done') {
+      void this.bulkSelected('done');
+    } else if (actionId === 'reopen') {
+      void this.bulkSelected('reopen');
+    } else if (actionId === 'dismiss') {
+      void this.bulkSelected('dismiss');
+    } else if (actionId === 'todo') {
+      this.openTodoDueFor(this.workspace.selectedItemTargets());
+    } else if (actionId === 'merge') {
+      void this.mergeSelected();
+    } else if (actionId === 'handoff') {
+      const selectedSet = new Set<string>(this.workspace.selectedIds);
+      const picked = this.visibleInboxRows().filter((r: ResourceRow) => selectedSet.has(r.id));
+      if (picked.length === 1) {
+        this.workspace.exitSelecting();
+        this.batchAnchorId = '';
+        this.shiftHeld = false;
+        this.openHandoffForRow(picked[0]);
+      } else if (picked.length > 1) {
+        const snippets = picked.map((r: ResourceRow) => formatCrossPaneComposerSnippet({
+          kind: 'inbox_item',
+          id: r.id,
+          title: r.title || tr('inbox'),
+          source: this.rowSource(r),
+          preview: this.rowPreview(r),
+          manager: r.manager
+        }));
+        this.workspace.exitSelecting();
+        this.batchAnchorId = '';
+        this.shiftHeld = false;
+        Haptics.success();
+        this.onBatchHandoffPrompt(snippets.join('\n\n'), picked.length);
+      }
+    }
+  }
+
+  private inboxSectionKey(section: BoundInboxSection): string {
+    const selectedInSection = this.workspace.selecting
+      ? section.rows.filter((b: BoundRow<ResourceRow>) => this.workspace.selectedIds.includes(b.value.id)).length
+      : 0;
+    const focusId = this.focusedInboxId();
+    const hasFocus = !!focusId && section.rows.some((b: BoundRow<ResourceRow>) => b.value.id === focusId);
+    return section.key + ':' + (this.workspace.selecting ? 's' : 'n') + ':' + String(selectedInSection) + ':' + (hasFocus ? focusId : '0');
+  }
+
+  @Monitor('keyboardSeq')
+  onInboxKeyboardCommand(): void {
+    if (!this.visible || !this.list || !this.keyboardCommand) return;
+    const rows = this.visibleInboxRows();
+    if (this.keyboardCommand === 'next' && rows.length > 0) {
+      this.focusedRowIndex = (this.focusedRowIndex + 1) % rows.length;
+      Haptics.tick();
+    } else if (this.keyboardCommand === 'prev' && rows.length > 0) {
+      this.focusedRowIndex = this.focusedRowIndex <= 0 ? rows.length - 1 : this.focusedRowIndex - 1;
+      Haptics.tick();
+    } else if (this.keyboardCommand === 'done' && this.focusedRowIndex >= 0 && rows[this.focusedRowIndex]) {
+      void this.runDoneBatchForRow(rows[this.focusedRowIndex]);
+    } else if (this.keyboardCommand === 'primary' && this.focusedRowIndex >= 0 && rows[this.focusedRowIndex]) {
+      Haptics.selection();
+      this.openRow(rows[this.focusedRowIndex]);
+    } else if (this.keyboardCommand === 'select_all' && rows.length > 0) {
+      Haptics.selection();
+      this.selectAllVisibleInbox();
+    } else if (this.keyboardCommand === 'search') {
+      try { this.getUIContext().getFocusController().requestFocus('inbox.search'); } catch (_) {}
+    } else if (this.keyboardCommand === 'escape' && this.workspace.selecting) {
+      this.workspace.exitSelecting();
+      this.batchAnchorId = '';
+      this.shiftHeld = false;
+    }
+  }
+
+  private handleInboxListKey(event: KeyEvent): void {
+    if (event.keyCode === KeyCode.KEYCODE_SHIFT_LEFT || event.keyCode === KeyCode.KEYCODE_SHIFT_RIGHT) {
+      this.shiftHeld = event.type === KeyType.Down;
+      return;
+    }
+    if (event.type !== KeyType.Down) return;
+    let ctrlOrMeta = event.metaKey > 0;
+    if (!ctrlOrMeta) {
+      try {
+        ctrlOrMeta = event.getModifierKeyState ? (event.getModifierKeyState(['Ctrl']) === true) : false;
+      } catch (_) {
+        ctrlOrMeta = false;
+      }
+    }
+    if (ctrlOrMeta && event.keyCode === KeyCode.KEYCODE_A && !this.environment.hasActiveTextInput && !this.searchInputFocused) {
+      this.selectAllVisibleInbox();
+      Haptics.selection();
+      event.stopPropagation();
+    } else if (event.keyCode === KeyCode.KEYCODE_ESCAPE && this.workspace.selecting) {
+      this.workspace.exitSelecting();
+      this.batchAnchorId = '';
+      this.shiftHeld = false;
+      event.stopPropagation();
+    }
   }
 
   private openDraftReplyFor(row: ResourceRow): void {
@@ -843,11 +1080,11 @@ export struct InboxWorkspacePage {
         MenuItem({ content: tr(this.workspace.isHandled(row) ? 'inbox_bulk_reopen' : 'inbox_bulk_done') })
           .onClick(() => { void this.runDoneBatchForRow(row); })
           .id('inbox.ctx.done')
-        MenuItem({ content: tr('inbox_select') })
+        MenuItem({ content: tr('batch_select_row') })
           .onClick(() => {
             Haptics.tap();
             if (!this.workspace.selecting) this.workspace.toggleSelecting();
-            this.workspace.toggleSelectedId(row.id);
+            this.toggleInboxSelectionWithShift(row.id);
           })
           .id('inbox.ctx.select')
       }
@@ -1164,12 +1401,32 @@ export struct InboxWorkspacePage {
       .accessibilityGroup(true).onClick(() => this.toggleSection(section)).id('inbox.section.'+section.key)
   }
   @Builder inboxList() {
+    Stack({ alignContent: Alignment.Bottom }) {
     Column({ space: Tokens.gap }) {
-      Row() {
+      Row({ space: Tokens.spaceXs }) {
         Column() { this.choiceBar() }.layoutWeight(1)
+        Button({ type: ButtonType.Capsule }) {
+          Text(tr(this.workspace.selecting ? 'done' : 'batch_select_toggle'))
+            .fontSize(Tokens.typeSize('caption', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.workspace.selecting ? Colors.onAction : Colors.link)
+            .maxLines(1)
+        }
+        .constraintSize({ minHeight: Tokens.controlBar })
+        .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+        .backgroundColor(this.workspace.selecting ? Colors.action : Colors.control)
+        .accessibilityText(tr('batch_select_toggle'))
+        .onClick(() => {
+          Haptics.selection();
+          this.workspace.toggleSelecting();
+          if (!this.workspace.selecting) this.batchAnchorId = '';
+        })
+        .id('inbox.toolbar.select')
         if (!['done','working'].includes(this.workspace.statusFilter)) this.groupingButton()
         if (!this.toolbarActions) this.inboxActions()
-      }.width('100%').padding({left:this.inboxSidePadding(),right:this.inboxSidePadding(),top:8})
+      }.width('100%').padding({left:this.inboxSidePadding(),right:this.inboxSidePadding(),top:8}).alignItems(VerticalAlign.Center)
       Column() { this.sourceBar() }.width('100%').margin({top:5})
       if (this.workspace.triageStatus) {
         InboxTriageBannerCard({
@@ -1178,27 +1435,6 @@ export struct InboxWorkspacePage {
           compact: this.listCompact(),
           onSetupModel: () => { this.onOpenTriageSettings(); }
         })
-      }
-      if (this.workspace.selecting) {
-        Row({ space: Tokens.spaceS }) {
-          Text(tr('inbox_selected_count').replace('{count}', String(this.workspace.selectedIds.length)))
-            .fontSize(Tokens.typeSize('secondary', this.listCompact()))
-            .minFontScale(Tokens.typeMinScale('secondary'))
-            .maxFontScale(Tokens.typeMaxScale('secondary'))
-            .fontWeight(FontWeight.Medium)
-            .fontColor(Colors.ink)
-            .layoutWeight(1)
-          Button(tr('all')).attributeModifier(ButtonStyles.quiet)
-            .onClick(() => { Haptics.tap(); this.workspace.selectAllIds(this.visibleInboxIds()); })
-            .id('inbox.select.all')
-          Button(tr('cancel')).attributeModifier(ButtonStyles.quiet)
-            .onClick(() => { Haptics.tap(); this.workspace.exitSelecting(); })
-            .id('inbox.select.cancel')
-        }
-        .width('100%')
-        .padding({ left: this.inboxSidePadding(), right: this.inboxSidePadding() })
-        .alignItems(VerticalAlign.Center)
-        .id('inbox.select.header')
       }
       if (this.workspace.error) Text(tr(this.workspace.error))
         .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
@@ -1257,9 +1493,23 @@ export struct InboxWorkspacePage {
               }.layoutWeight(1).alignItems(HorizontalAlign.Start)
             }.width('100%').constraintSize({minHeight:PhoneStyle.formSize(86,108,this.environment.fontScale)}).alignItems(VerticalAlign.Top)
               .padding({left:14,right:14,top:12,bottom:12})
-              .backgroundColor(this.workspace.selecting && this.workspace.selectedIds.includes(binding.value.id) ? Colors.selection : Colors.surface)
+              .backgroundColor(
+                this.workspace.selecting && this.workspace.selectedIds.includes(binding.value.id)
+                  ? Colors.selection
+                  : this.focusedInboxId() === binding.value.id
+                    ? Colors.needsWash
+                    : Colors.surface
+              )
               .borderRadius(PhoneStyle.cardRadius)
-              .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:PhoneStyle.cardRadius})
+              .border({
+                width: (this.workspace.selecting && this.workspace.selectedIds.includes(binding.value.id)) || this.focusedInboxId() === binding.value.id
+                  ? 1.5
+                  : PhoneStyle.surfaceEdgeWidth(0.5),
+                color: (this.workspace.selecting && this.workspace.selectedIds.includes(binding.value.id)) || this.focusedInboxId() === binding.value.id
+                  ? Colors.link
+                  : PhoneStyle.cardBorder(this.environment.dark),
+                radius: PhoneStyle.cardRadius
+              })
               .shadow(PhoneStyle.cardElevation(this.environment.dark))
           }.swipeAction(!this.workspace.selecting && binding.value.kind === 'inbox' && this.model.connected && this.workspace.canWrite() ? {
             start: {
@@ -1282,21 +1532,23 @@ export struct InboxWorkspacePage {
             },
             edgeEffect: SwipeEdgeEffect.Spring
           } : undefined)
+          .draggable(!this.workspace.selecting && binding.value.kind === 'inbox')
+          .onDragStart((event: DragEvent): DragItemInfo => this.startInboxRowDrag(event, binding.value))
           .bindContextMenu(this.rowContextMenu(binding.value), ResponseType.LongPress)
-          .onClick(() => {
+          .onClick((event: ClickEvent) => {
             if (this.workspace.selecting) {
               if (binding.value.kind === 'inbox') {
                 Haptics.selection();
-                this.workspace.toggleSelectedId(binding.value.id);
+                this.toggleInboxSelectionWithShift(binding.value.id, event);
               }
               return;
             }
             this.openRow(binding.value);
           }).accessibilityGroup(true).id('inbox.' + inboxLineKey(binding.value))
-        }, (binding: BoundRow<ResourceRow>) => binding.key)
+        }, (binding: BoundRow<ResourceRow>) => binding.key + ':' + (this.workspace.selecting ? 's' : 'n') + ':' + (this.workspace.selectedIds.includes(binding.value.id) ? '1' : '0') + ':' + (this.focusedInboxId() === binding.value.id ? 'f' : '0'))
             }
           }
-        },(section:BoundInboxSection) => section.key)
+        },(section:BoundInboxSection) => this.inboxSectionKey(section))
         if (this.workspace.statusFilter === 'done' && !this.workspace.historyEnded && (this.workspace.haveDoneDays || this.workspace.doneItems.length)) ListItemGroup() {
           ListItem() {
             Button(tr('flow_inbox_older_done'),{buttonStyle:ButtonStyleMode.TEXTUAL})
@@ -1326,47 +1578,36 @@ export struct InboxWorkspacePage {
           }
         }
       }.cachedCount(5).lanes(this.inboxColumns(), workspaceGridGutter(this.inboxColumns()))
-        .width('100%').height('100%').padding({left:this.inboxSidePadding(),right:this.inboxSidePadding(),bottom:Tokens.inset})
+        .width('100%').height('100%').padding({left:this.inboxSidePadding(),right:this.inboxSidePadding(),bottom:this.workspace.selecting ? 132 : Tokens.inset})
       }.layoutWeight(1).width('100%').margin({top:4}).onRefreshing(() => {
         this.refreshing = true;
         this.refreshList().finally(() => { this.refreshing = false; });
       })
-      if (this.workspace.selecting) {
-        Flex({
-          wrap: FlexWrap.Wrap,
-          alignItems: ItemAlign.Center,
-          alignContent: FlexAlign.Center,
-          space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) }
-        }) {
-          Button(tr('inbox_merge')).attributeModifier(ButtonStyles.secondary)
-            .enabled(!this.workspace.actionBusy && canMergeCount(this.workspace.selectedIds.length))
-            .onClick(() => { void this.mergeSelected(); })
-            .id('inbox.batch.merge')
-          Button(tr('inbox_add_to_todos')).attributeModifier(ButtonStyles.secondary)
-            .enabled(!this.workspace.actionBusy && this.workspace.selectedIds.length > 0)
-            .onClick(() => { this.openTodoDueFor(this.workspace.selectedItemTargets()); })
-            .id('inbox.batch.todo')
-          Button(tr('inbox_bulk_done')).attributeModifier(ButtonStyles.primary)
-            .enabled(!this.workspace.actionBusy && this.workspace.selectedIds.length > 0)
-            .onClick(() => { void this.bulkSelected('done'); })
-            .id('inbox.batch.done')
-          Button(tr('inbox_bulk_dismiss')).attributeModifier(ButtonStyles.secondary)
-            .enabled(!this.workspace.actionBusy && this.workspace.selectedIds.length > 0)
-            .onClick(() => { void this.bulkSelected('dismiss'); })
-            .id('inbox.batch.dismiss')
-          Button(tr('inbox_bulk_reopen')).attributeModifier(ButtonStyles.secondary)
-            .enabled(!this.workspace.actionBusy && this.workspace.selectedIds.length > 0)
-            .onClick(() => { void this.bulkSelected('reopen'); })
-            .id('inbox.batch.reopen')
-        }
-        .width('100%')
-        .padding({ left: this.inboxSidePadding(), right: this.inboxSidePadding(), top: Tokens.spaceXs, bottom: Tokens.spaceS })
-        .backgroundColor(Colors.surface)
-        .id('inbox.batch.bar')
-      }
       Row() { this.inboxSearch(true) }.width('100%').padding({left:this.inboxSidePadding(),right:this.inboxSidePadding(),top:3,bottom:8})
     }.width('100%').height('100%').backgroundColor(Colors.grouped)
       .onAreaChange((_old: Area, area: Area) => { const w = Number(area.width); if (Number.isFinite(w) && w > 0 && Math.abs(w - this.paneWidth) > 0.5) this.paneWidth = w; })
+      .onBlur(() => { this.shiftHeld = false; })
+      .onKeyEvent((event: KeyEvent) => this.handleInboxListKey(event))
+
+    if (this.workspace.selecting) {
+      Column() {
+        BatchSelectionBar({
+          selectedCount: this.workspace.selectedIds.length,
+          totalCount: this.visibleInboxIds().length,
+          busy: this.workspace.actionBusy,
+          actions: this.inboxBatchActions(),
+          barIdentity: 'inbox.batch.bar',
+          onSelectAll: () => { this.selectAllVisibleInbox(); },
+          onClearAll: () => { this.clearInboxSelection(); },
+          onCancel: () => { this.workspace.exitSelecting(); this.batchAnchorId = ''; this.shiftHeld = false; },
+          onAction: (actionId: string) => { this.handleInboxBatchAction(actionId); }
+        })
+      }
+      .width('100%')
+      .padding({ left: this.inboxSidePadding(), right: this.inboxSidePadding(), bottom: 64 })
+      .alignItems(HorizontalAlign.Center)
+    }
+    }.width('100%').height('100%')
   }
 
   @Builder header() {
