@@ -439,7 +439,9 @@ func TestLauncherListCacheSingleflightCancelIsolation(t *testing.T) {
 				t.Fatal("node call was still running after its last waiter canceled")
 			}
 
-			// The transport error from the abandoned call must not delay this retry (#22229).
+			if len(s.models.launcherLists.failures) != 0 {
+				t.Fatal("abandoned flight started a failure window")
+			}
 			readLauncherListForTest(context.Background(), s).want(t, "recovered")
 		})
 	})
@@ -783,89 +785,121 @@ func TestLauncherListCacheInvalidatesOnChangeAndReconnect(t *testing.T) {
 }
 
 func TestLauncherListCacheFailureWindow(t *testing.T) {
-	for _, reset := range []string{"expiry", "machine invalidation", "all invalidation", "reconnect", "refresh", "bypass read"} {
-		t.Run(reset, func(t *testing.T) {
-			f := newFakeHub().withMachine()
-			f.launcherList = nil
-			s := New(Options{Hub: f, Logf: testLogf(t)})
-			devs := &stubConnectedAtDevices{conn: map[string]time.Time{"server": time.Now()}}
-			s.devs = devs
-			advance := launcherListTestClock(s)
-			ctx := context.Background()
-
-			first := readLauncherListForTest(ctx, s)
-			if first.err == nil {
-				t.Fatal("first call unexpectedly succeeded")
-			}
-			f.mu.Lock()
-			f.launcherList = []proto.Launcher{{Name: "recovered"}}
-			f.mu.Unlock()
-			advance(29 * time.Second)
-			for range 3 {
-				if got := readLauncherListForTest(ctx, s); !errors.Is(got.err, first.err) {
-					t.Fatalf("read in failure window = %v, want %v", got, first.err)
-				}
-			}
-			if calls := countLauncherListRPCs(f, "server"); calls != 1 {
-				t.Fatalf("RPCs in failure window = %d, want 1", calls)
-			}
-
-			switch reset {
-			case "expiry":
-				advance(time.Second)
-			case "machine invalidation":
-				s.invalidateLauncherListCache("server")
-			case "all invalidation":
-				s.invalidateLauncherListCache("")
-			case "reconnect":
-				devs.mu.Lock()
-				devs.conn["server"] = devs.conn["server"].Add(time.Second)
-				devs.mu.Unlock()
-			case "refresh", "bypass read":
-				opts := launcherListReadOpts{refresh: reset == "refresh", bypassRead: reset == "bypass read"}
-				if err := s.cachedLauncherList(ctx, "server", opts, nil); err != nil {
-					t.Fatalf("%s during failure window: %v", reset, err)
-				}
-			}
-			readLauncherListForTest(ctx, s).want(t, "recovered")
-			if calls := countLauncherListRPCs(f, "server"); calls != 2 {
-				t.Fatalf("RPCs after %s = %d, want 2", reset, calls)
-			}
-		})
-	}
-}
-
-func TestLauncherListCacheFailureWindowKeepsStale(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFakeHub().withMachine()
-		f.launcherList = []proto.Launcher{{Name: "before"}}
+		f.launcherList = nil
 		s := New(Options{Hub: f, Logf: testLogf(t)})
 		advance := launcherListTestClock(s)
 		ctx := context.Background()
-		readLauncherListForTest(ctx, s).want(t, "before")
-
-		advance(launcherListCacheTTL)
-		f.launcherList = nil
-		readLauncherListForTest(ctx, s).want(t, "before")
-		synctest.Wait()
-		f.launcherList = []proto.Launcher{{Name: "after"}}
-		advance(29 * time.Second)
-		for range 3 {
-			readLauncherListForTest(ctx, s).want(t, "before")
-		}
-		synctest.Wait()
-		if calls := countLauncherListRPCs(f, "server"); calls != 2 {
-			t.Fatalf("RPCs in failure window = %d, want 2", calls)
+		if got := readLauncherListForTest(ctx, s); got.err == nil {
+			t.Fatal("first read unexpectedly succeeded")
 		}
 
+		// With no list to serve, a second failure renews the window (#22403).
 		advance(time.Second)
-		readLauncherListForTest(ctx, s).want(t, "before")
+		if got := readLauncherListForTest(ctx, s); got.err == nil {
+			t.Fatal("second read unexpectedly succeeded")
+		}
+		if calls := countLauncherListRPCs(f, "server"); calls != 2 {
+			t.Fatalf("RPCs after second failed read = %d, want 2", calls)
+		}
+		cache := &s.models.launcherLists
+		if got := cache.failures[launcherListCacheKey{machine: "server"}].at; !got.Equal(cache.nowTime()) {
+			t.Fatalf("failure recorded at %v, want %v", got, cache.nowTime())
+		}
+
+		gate := make(chan struct{})
+		release := sync.OnceFunc(func() { close(gate) })
+		defer release()
+		f.launcherGate = gate
+		f.launcherList = []proto.Launcher{{Name: "recovered"}}
+		const callers = 3
+		reads := make(chan launcherListTestRead, callers)
+		for range callers {
+			go func() { reads <- readLauncherListForTest(ctx, s) }()
+		}
 		synctest.Wait()
-		readLauncherListForTest(ctx, s).want(t, "after")
+		if got := len(reads); got != 0 {
+			t.Fatalf("%d/%d reads returned before the node answered", got, callers)
+		}
 		if calls := countLauncherListRPCs(f, "server"); calls != 3 {
-			t.Fatalf("RPCs after failure window = %d, want 3", calls)
+			t.Fatalf("RPCs with concurrent retries = %d, want 3", calls)
+		}
+		release()
+		for range callers {
+			(<-reads).want(t, "recovered")
+		}
+		if len(cache.failures) != 0 {
+			t.Fatal("successful retry left a failure window")
+		}
+		readLauncherListForTest(ctx, s).want(t, "recovered")
+		if calls := countLauncherListRPCs(f, "server"); calls != 3 {
+			t.Fatalf("RPCs after recovery = %d, want 3", calls)
 		}
 	})
+}
+
+func TestLauncherListCacheFailureWindowKeepsStale(t *testing.T) {
+	for _, reset := range []string{"expiry", "stale age limit", "machine invalidation", "all invalidation", "reconnect", "refresh", "bypass read"} {
+		t.Run(reset, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFakeHub().withMachine()
+				f.launcherList = []proto.Launcher{{Name: "before"}}
+				s := New(Options{Hub: f, Logf: testLogf(t)})
+				devs := &stubConnectedAtDevices{conn: map[string]time.Time{"server": time.Now()}}
+				s.devs = devs
+				advance := launcherListTestClock(s)
+				ctx := context.Background()
+				readLauncherListForTest(ctx, s).want(t, "before")
+
+				if reset == "stale age limit" {
+					advance(launcherListStaleMax - launcherListFailureTTL + time.Second)
+				} else {
+					advance(launcherListCacheTTL)
+				}
+				f.launcherList = nil
+				readLauncherListForTest(ctx, s).want(t, "before")
+				synctest.Wait()
+				f.launcherList = []proto.Launcher{{Name: "after"}}
+				advance(launcherListFailureTTL - 2*time.Second)
+				for range 3 {
+					readLauncherListForTest(ctx, s).want(t, "before")
+				}
+				synctest.Wait()
+				if calls := countLauncherListRPCs(f, "server"); calls != 2 {
+					t.Fatalf("RPCs in failure window = %d, want 2", calls)
+				}
+
+				switch reset {
+				case "expiry":
+					advance(2 * time.Second)
+					readLauncherListForTest(ctx, s).want(t, "before")
+					synctest.Wait()
+				case "stale age limit":
+					advance(time.Second)
+				case "machine invalidation":
+					s.invalidateLauncherListCache("server")
+				case "all invalidation":
+					s.invalidateLauncherListCache("")
+				case "reconnect":
+					devs.conn["server"] = devs.conn["server"].Add(time.Second)
+				case "refresh", "bypass read":
+					opts := launcherListReadOpts{refresh: reset == "refresh", bypassRead: reset == "bypass read"}
+					if err := s.cachedLauncherList(ctx, "server", opts, nil); err != nil {
+						t.Fatalf("%s during failure window: %v", reset, err)
+					}
+				}
+				readLauncherListForTest(ctx, s).want(t, "after")
+				if calls := countLauncherListRPCs(f, "server"); calls != 3 {
+					t.Fatalf("RPCs after %s = %d, want 3", reset, calls)
+				}
+
+				if len(s.models.launcherLists.failures) != 0 {
+					t.Fatalf("failure window remains after %s and recovery", reset)
+				}
+			})
+		})
+	}
 }
 
 func TestLauncherListCacheTimeouts(t *testing.T) {
@@ -875,47 +909,45 @@ func TestLauncherListCacheTimeouts(t *testing.T) {
 			f.slowLaunchers = map[string]bool{"server": true}
 			f.launcherList = []proto.Launcher{{Name: "recovered"}}
 			s := New(Options{Hub: f, Logf: testLogf(t)})
-			advance := launcherListTestClock(s)
 			ctx := context.Background()
 			if got := readLauncherListForTest(ctx, s); !errors.Is(got.err, context.DeadlineExceeded) {
 				t.Fatalf("flight timeout = %v, want DeadlineExceeded", got.err)
 			}
-			f.slowLaunchers = nil
-			if got := readLauncherListForTest(ctx, s); !errors.Is(got.err, context.DeadlineExceeded) {
-				t.Fatalf("read after flight timeout = %v, want DeadlineExceeded", got.err)
+			if _, ok := s.models.launcherLists.failures[launcherListCacheKey{machine: "server"}]; !ok {
+				t.Fatal("flight timeout did not start a failure window")
 			}
-			advance(30 * time.Second)
+			f.slowLaunchers = nil
 			readLauncherListForTest(ctx, s).want(t, "recovered")
 			if calls := countLauncherListRPCs(f, "server"); calls != 2 {
-				t.Fatalf("RPCs after failure window = %d, want 2", calls)
+				t.Fatalf("RPCs after flight timeout = %d, want 2", calls)
 			}
 		})
 	})
 
 	t.Run("caller deadline does not start a failure window", func(t *testing.T) {
-		f := newFakeHub().withMachine()
-		f.slowLaunchers = map[string]bool{"server": true}
-		f.zshrc = map[string][]proto.Launcher{"server": {{Name: "ok-after-timeout", Source: "zshrc"}}}
-		s := New(Options{Hub: f, Logf: testLogf(t)})
-		ctx := context.Background()
-		readCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
-		defer cancel()
+		synctest.Test(t, func(t *testing.T) {
+			f := newFakeHub().withMachine()
+			f.slowLaunchers = map[string]bool{"server": true}
+			f.launcherList = []proto.Launcher{{Name: "ok-after-timeout"}}
+			s := New(Options{Hub: f, Logf: testLogf(t)})
+			ctx := context.Background()
+			readCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+			defer cancel()
 
-		if _, err := s.listLaunchers(readCtx, Device{ID: "server", Online: true}); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("timed out read err = %v, want DeadlineExceeded", err)
-		}
+			if got := readLauncherListForTest(readCtx, s); !errors.Is(got.err, context.DeadlineExceeded) {
+				t.Fatalf("timed out read err = %v, want DeadlineExceeded", got.err)
+			}
+			synctest.Wait()
+			if len(s.models.launcherLists.failures) != 0 {
+				t.Fatal("caller deadline started a failure window")
+			}
 
-		f.mu.Lock()
-		f.slowLaunchers = nil
-		f.mu.Unlock()
-
-		res, err := s.listLaunchers(ctx, Device{ID: "server", Online: true})
-		if err != nil || !slices.ContainsFunc(res.Launchers, func(l proto.Launcher) bool { return l.Name == "ok-after-timeout" }) {
-			t.Fatalf("retry after timeout = %+v, %v; want ok-after-timeout", res, err)
-		}
-		if calls := countLauncherListRPCs(f, "server"); calls != 2 {
-			t.Fatalf("RPCs = %d, want 2", calls)
-		}
+			f.slowLaunchers = nil
+			readLauncherListForTest(ctx, s).want(t, "ok-after-timeout")
+			if calls := countLauncherListRPCs(f, "server"); calls != 2 {
+				t.Fatalf("RPCs = %d, want 2", calls)
+			}
+		})
 	})
 
 	t.Run("failed forced refresh does not cache error or poison subsequent retry", func(t *testing.T) {
@@ -927,6 +959,9 @@ func TestLauncherListCacheTimeouts(t *testing.T) {
 
 		if err := s.cachedLauncherList(ctx, "server", launcherListReadOpts{refresh: true}, nil); err == nil {
 			t.Fatal("failed refresh unexpectedly succeeded")
+		}
+		if len(s.models.launcherLists.failures) != 0 {
+			t.Fatal("failed forced refresh started a failure window")
 		}
 
 		f.mu.Lock()

@@ -30,7 +30,6 @@ type launcherListEntry struct {
 }
 
 type launcherListFailure struct {
-	err         error
 	at          time.Time
 	connectedAt time.Time
 }
@@ -95,23 +94,23 @@ func (c *launcherListCache) getLocked(key launcherListCacheKey, connAt time.Time
 	return entry.raw, age >= launcherListCacheTTL
 }
 
-func (c *launcherListCache) failureLocked(key launcherListCacheKey, connAt time.Time) error {
+func (c *launcherListCache) failureWindowActiveLocked(key launcherListCacheKey, connAt time.Time) bool {
 	failure, ok := c.failures[key]
 	if !ok {
-		return nil
+		return false
 	}
 	if !failure.connectedAt.Equal(connAt) || c.nowTime().Sub(failure.at) >= launcherListFailureTTL {
 		delete(c.failures, key)
-		return nil
+		return false
 	}
-	return failure.err
+	return true
 }
 
-func (c *launcherListCache) storeFailureLocked(key launcherListCacheKey, connAt time.Time, err error) {
+func (c *launcherListCache) storeFailureLocked(key launcherListCacheKey, connAt time.Time) {
 	if c.failures == nil {
 		c.failures = map[launcherListCacheKey]launcherListFailure{}
 	}
-	c.failures[key] = launcherListFailure{err: err, at: c.nowTime(), connectedAt: connAt}
+	c.failures[key] = launcherListFailure{at: c.nowTime(), connectedAt: connAt}
 }
 
 func (c *launcherListCache) allocSeqLocked(key launcherListCacheKey) uint64 {
@@ -295,12 +294,10 @@ func (s *Service) cachedLauncherList(ctx context.Context, machine string, opts l
 		c.mu.Unlock()
 		return unmarshalLauncherList(raw, out)
 	}
-	if err := c.failureLocked(key, connAt); err != nil {
+	// Only a usable stale answer can defer another node read (#22403).
+	if c.failureWindowActiveLocked(key, connAt) && stale {
 		c.mu.Unlock()
-		if stale {
-			return unmarshalLauncherList(raw, out)
-		}
-		return err
+		return unmarshalLauncherList(raw, out)
 	}
 	f := c.flights[key]
 	if f != nil && !f.connAt.Equal(connAt) {
@@ -376,7 +373,7 @@ func (s *Service) cachedLauncherList(ctx context.Context, machine string, opts l
 			if err == nil {
 				c.storeLocked(key, raw, f.connAt, seq)
 			} else if !errors.Is(err, context.Canceled) {
-				c.storeFailureLocked(key, f.connAt, err)
+				c.storeFailureLocked(key, f.connAt)
 			}
 		}
 		c.mu.Unlock()
