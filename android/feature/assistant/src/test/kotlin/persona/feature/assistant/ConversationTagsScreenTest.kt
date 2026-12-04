@@ -119,7 +119,6 @@ class ConversationTagsScreenTest {
         show(HistoryHub(main, trip, work, plain))
 
         rule.onNodeWithTag("conversation-tag-filter").assertExists()
-        rule.onNodeWithTag("conversation-row-tags-hub/main").assertExists()
         rule.onNodeWithTag("conversation-row-tags-hub/work").assertExists()
         tagChip("Travel").performClick()
         rule.onNodeWithText("Trip itinerary").assertExists()
@@ -128,6 +127,8 @@ class ConversationTagsScreenTest {
 
         tagChip("Planning").performClick()
         rule.onNodeWithText("Main conversation").assertExists()
+        rule.onNodeWithTag("conversation-row-tags-hub/main").assertExists()
+        rule.onNodeWithTag("sidebar-header-search").performClick()
         rule.onNodeWithText("Search chats").performTextInput("Release")
         rule.onNodeWithText("Release plan").assertExists()
         rule.onAllNodesWithText("Release personal").assertCountEquals(0)
@@ -198,7 +199,7 @@ class ConversationTagsScreenTest {
 
         assertEquals(null, hub.filterWrites.single().entries)
         tagChip("Planning").assertExists()
-        rule.onAllNodesWithText("Main conversation").assertCountEquals(1)
+        rule.onNodeWithText("Work chat").assertExists()
         rule.onNodeWithText("Done").performClick()
         rule.onNodeWithTag("conversation-tag-filter-draft").assertDoesNotExist()
     }
@@ -223,7 +224,7 @@ class ConversationTagsScreenTest {
     @Test fun theMainChatCanClearItsTags() {
         val main = chat("main", "Main", listOf("Planning"), 0)
         val hub = show(HistoryHub(main))
-        menuOf(0)
+        rule.onNodeWithTag("sidebar-header-main").performTouchInput { longClick() }
         rule.onNodeWithText("Edit tags…").performClick()
         rule.onNodeWithContentDescription("Remove Planning").performClick()
         rule.onNodeWithText("Save").performClick()
@@ -239,7 +240,7 @@ class ConversationTagsScreenTest {
         supervised.assistant.value = supervised.assistant.value.copy(backgroundSupervisor = background.sessionId)
         show(supervised)
         rule.onNodeWithText("All chats (1)").performClick()
-        menuOf(1)
+        menuOf(0)
         rule.onAllNodesWithText("Edit tags…").assertCountEquals(0)
         rule.onNodeWithText("Copy session ID").assertExists()
     }

@@ -23,21 +23,23 @@ import (
 // (assistantwire.AskView): the card asking it, and the small grey card it becomes once it is over.
 
 const (
-	maxFormQuestions     = 6     // more questions than this are answered in the app (keeps the form under ~200 components)
-	maxFormOptions       = 20    // options shown per question
-	maxQuestionRunes     = 600   // runes of one question's text
-	maxOptionDescRunes   = 150   // runes of one option's description
-	maxOptionDescBudget  = 800   // runes of all option descriptions of one question
-	maxDialogRunes       = 2000  // runes of a screen dialog's detail and question
-	maxDialogOptions     = 8     // option buttons of a screen dialog
-	maxScreenRunes       = 2500  // runes of the terminal screen kept in its folded raw panel
-	maxScreenBytes       = 6000  // JSON bytes the laid-out screen may take before it is shrunk (it shares the card)
-	minScreenBytes       = 64    // below this the screen is not what makes the card too big: safeCard's fallback is used
-	maxPermissionReason  = 1000  // runes of a permission's reason
-	maxPlanRunes         = 5000  // runes of a plan shown on its card (clipPlan)
-	maxAnsweredQuestions = 3     // questions shown on an answered card
-	maxAnsweredQRunes    = 150   // runes per question on an answered card
-	maxCardJSONBytes     = 24000 // serialized size above which safeCard falls back (Feishu rejects ~30 KB)
+	maxFormQuestions            = 6     // more questions than this are answered in the app (keeps the form under ~200 components)
+	maxFormOptions              = 20    // options shown per question
+	maxQuestionRunes            = 600   // runes of one question's text
+	maxOptionDescRunes          = 150   // runes of one option's description
+	maxOptionDescBudget         = 800   // runes of all option descriptions of one question
+	maxDialogRunes              = 2000  // runes of a screen dialog's detail and question
+	maxDialogOptions            = 8     // option buttons of a screen dialog
+	maxScreenRunes              = 2500  // runes of the terminal screen kept in its folded raw panel
+	maxScreenBytes              = 6000  // JSON bytes the laid-out screen may take before it is shrunk (it shares the card)
+	minScreenBytes              = 64    // below this the screen is not what makes the card too big: safeCard's fallback is used
+	maxPermissionReason         = 1000  // runes of a permission's reason
+	maxEditInputRunes           = 1000  // matches botcard.Input max_length (Feishu Card 2.0 input cap)
+	maxCardOutboundMessageBytes = 16000 // matches assistant.maxOutboundMessageBytes for message_send edited text
+	maxPlanRunes                = 5000  // runes of a plan shown on its card (clipPlan)
+	maxAnsweredQuestions        = 3     // questions shown on an answered card
+	maxAnsweredQRunes           = 150   // runes per question on an answered card
+	maxCardJSONBytes            = 24000 // serialized size above which safeCard falls back (Feishu rejects ~30 KB)
 )
 
 // interactionCard is the card asking ix, with the app's choices; v is what the core says of it (Host.AskView).
@@ -56,17 +58,10 @@ func interactionCard(l i18n.Lang, ix proto.Interaction, v assistantwire.AskView)
 		return v
 	}
 	open := openPage(v)
-	// The "more" menu every card ends its row of actions with: dismissing it where it can be, and its conversation.
-	menu := func(dismiss bool) botcard.Button {
-		var items []botcard.MenuItem
-		if dismiss {
-			items = append(items, botcard.MenuItem{Label: i18n.T(l, "assistant-feishu_cards.dismiss"), Value: map[string]any{"dismiss": "1"}})
-		}
-		if label, web := v.OpenLabel, v.OpenURL; web != "" {
-			items = append(items, botcard.MenuItem{Label: label, URL: web, PC: botcard.SidebarURL(web)})
-		}
-		return botcard.Overflow(val(nil), items...)
-	}
+	// Callback-only "more" menu for dismissing a question card. Open-conversation links are always rendered as real
+	// open_url buttons (PageBtn), never inside a callback Overflow menu.
+	dismissMenu := botcard.Overflow(val(nil),
+		botcard.MenuItem{Label: i18n.T(l, "assistant-feishu_cards.dismiss"), Value: map[string]any{"dismiss": "1"}})
 	switch ix.Kind {
 	case proto.IxQuestion:
 		c := ixCard(l, v, "assistant-feishu_cards.tag_question", i18n.T(l, "assistant-feishu_cards.question_summary", i18n.Args{"question": firstQuestion(ix)}))
@@ -82,12 +77,13 @@ func interactionCard(l i18n.Lang, ix proto.Interaction, v assistantwire.AskView)
 				}
 				bs = append(bs, botcard.Btn(clip(o.Label, 30), style, val(map[string]any{"q": "0", "v": o.Label})))
 			}
-			c.Buttons(append(bs, menu(true))...)
+			c.Buttons(append(bs, dismissMenu)...)
 			c.Form("other", []any{botcard.Input("text", "", i18n.T(l, "assistant-feishu_cards.or_write_answer"), false)},
 				botcard.Submit(i18n.T(l, "assistant-feishu_cards.answer"), submit, "q_submit", val(map[string]any{"q": "0", "free": "1"})))
 			if len(q.Options) > 0 {
 				c.Note(i18n.T(l, "assistant-feishu_cards.answer_by_text"))
 			}
+			c.AppendToLinks(open)
 			return safeCard(l, c, open)
 		} else if len(ix.Questions) > maxFormQuestions {
 			// The submit handler needs an answer to every question, so a form clipped to the first few could never be
@@ -96,7 +92,7 @@ func interactionCard(l i18n.Lang, ix proto.Interaction, v assistantwire.AskView)
 			if open != nil {
 				open["type"] = botcard.Primary
 			}
-			return safeCard(l, c.Buttons(open, menu(true)), open)
+			return safeCard(l, c.Buttons(open, dismissMenu), open)
 		} else {
 			var fields []any
 			for i, q := range ix.Questions {
@@ -120,7 +116,7 @@ func interactionCard(l i18n.Lang, ix proto.Interaction, v assistantwire.AskView)
 				c.Note(i18n.T(l, "assistant-feishu_cards.answer_by_text"))
 			}
 		}
-		return safeCard(l, c.Buttons(menu(true)), open)
+		return safeCard(l, c.Buttons(open, dismissMenu), open)
 	case proto.IxPlan:
 		c := ixCard(l, v, "assistant-feishu_cards.tag_plan", i18n.T(l, "assistant-feishu_cards.plan_summary"))
 		c.Markdown(botcard.CardMarkdown(clipPlan(ix.Plan, i18n.T(l, "assistant-feishu_cards.plan_clipped"))))
@@ -129,10 +125,10 @@ func interactionCard(l i18n.Lang, ix proto.Interaction, v assistantwire.AskView)
 			botcard.Confirm(botcard.Btn(i18n.T(l, "assistant-feishu_cards.approve_run"), botcard.Primary, val(map[string]any{"approve": "1", "mode": "bypassPermissions"})),
 				i18n.T(l, "assistant-feishu_cards.confirm_run_title"), i18n.T(l, "assistant-feishu_cards.confirm_run_text")),
 			botcard.Btn(i18n.T(l, "assistant-feishu_cards.approve_edits"), botcard.Default, val(map[string]any{"approve": "1", "mode": "acceptEdits"})),
-			menu(false),
 		)
 		c.Form("reject", []any{botcard.Input("feedback", "", i18n.T(l, "assistant-feishu_cards.feedback_placeholder"), true)},
 			botcard.Submit(i18n.T(l, "assistant-feishu_cards.send_back"), botcard.Danger, "plan_reject", val(map[string]any{"approve": "0"})))
+		c.AppendToLinks(open)
 		return safeCard(l, c, open)
 	case proto.IxPermission:
 		c := ixCard(l, v, "assistant-feishu_cards.tag_permission", i18n.T(l, "assistant-feishu_cards.permission_summary", i18n.Args{"tool": v.Tool}))
@@ -146,17 +142,21 @@ func interactionCard(l i18n.Lang, ix proto.Interaction, v assistantwire.AskView)
 			if !v.ExactProposal {
 				sum = clip(sum, 2500)
 			}
-			c.Markdown("```\n" + strings.ReplaceAll(sum, "```", "'''") + "\n```")
+			if isProsePermission(ix) {
+				c.Markdown(botcard.EscapeMarkdown(sum))
+			} else {
+				c.Markdown("```\n" + strings.ReplaceAll(sum, "```", "'''") + "\n```")
+			}
 		} else if in := proto.RedactArgs(ix.ToolInput); in != "" { // a credential's value never goes to the chat (#4734)
 			c.Markdown("```json\n" + strings.ReplaceAll(clip(in, 2500), "```", "'''") + "\n```")
 		}
-		if ix.CanClarify && !ix.Private {
-			// Question-only form: no Resolution.Values, Allow or Deny travels with
-			// it. Field-bearing cards keep their fields App-only but may still ask.
-			c.Form("clarify", []any{botcard.Input("question", "", i18n.T(l, "assistant-feishu_cards.question_placeholder"), false)},
-				botcard.Submit(i18n.T(l, "assistant-feishu_cards.have_question"), botcard.Default, "permission_clarify", val(map[string]any{"clarify": "1"})))
-		}
 		if len(ix.Fields) > 0 {
+			if ix.CanClarify && !ix.Private {
+				// Question-only form: no Resolution.Values, Allow or Deny travels with
+				// it. Field-bearing cards keep their fields App-only but may still ask.
+				c.Form("clarify", []any{botcard.Input("question", "", i18n.T(l, "assistant-feishu_cards.question_placeholder"), false)},
+					botcard.Submit(i18n.T(l, "assistant-feishu_cards.have_question"), botcard.Default, "permission_clarify", val(map[string]any{"clarify": "1"})))
+			}
 			// A password or a code is typed in the app, never in a chat.
 			c.Note(i18n.T(l, "assistant-feishu_cards.fields_in_app"))
 			if open != nil {
@@ -164,29 +164,32 @@ func interactionCard(l i18n.Lang, ix proto.Interaction, v assistantwire.AskView)
 			}
 			return safeCard(l, c.Buttons(open), open)
 		}
+		if len(ix.SenderOptions) > 0 || ix.EditableText != "" {
+			renderInteractivePermission(l, c, ix, val)
+			if ix.CanClarify && !ix.Private {
+				c.Form("clarify", []any{botcard.Input("question", "", i18n.T(l, "assistant-feishu_cards.question_placeholder"), false)},
+					botcard.Submit(i18n.T(l, "assistant-feishu_cards.have_question"), botcard.Default, "permission_clarify", val(map[string]any{"clarify": "1"})))
+			}
+			c.AppendToLinks(open)
+			return safeCard(l, c, open)
+		}
+		if ix.CanClarify && !ix.Private {
+			// Question-only form: no Resolution.Values, Allow or Deny travels with it.
+			c.Form("clarify", []any{botcard.Input("question", "", i18n.T(l, "assistant-feishu_cards.question_placeholder"), false)},
+				botcard.Submit(i18n.T(l, "assistant-feishu_cards.have_question"), botcard.Default, "permission_clarify", val(map[string]any{"clarify": "1"})))
+		}
 		bs := []botcard.Button{
 			botcard.Btn(i18n.T(l, "assistant-feishu_cards.allow"), botcard.Primary, val(map[string]any{"allow": "1"})),
 			botcard.Btn(i18n.T(l, "assistant-feishu_cards.deny"), botcard.Danger, val(map[string]any{"allow": "0"})),
 		}
-		// As the app's card (InteractionViews.swift's BUIPermissionForm, web's PermissionCard): Always allow for this session for
-		// Claude on a conversation, and for another agent only what it says that always allows — a runtime cannot keep
-		// Claude's session rule (node/runtimes.go), so the button there would only allow once and ask again.
-		label := ix.AlwaysLabel
-		if label == "" && (ix.Agent == "" || ix.Agent == "claude") && ix.SessionID != "" {
-			label = i18n.T(l, "assistant-feishu_cards.always_allow")
-		}
-		// The manager's word wins where it gave one (#3590): no button that would only allow once.
-		if kept := ix.AlwaysHonored; kept != nil && !*kept {
-			label = ""
-		} else if kept != nil && label == "" {
-			label = i18n.T(l, "assistant-feishu_cards.always_allow")
-		}
-		if label != "" {
+		if label := permissionAlwaysLabel(l, ix); label != "" {
 			// A permission that stays for the session asks first.
 			bs = append(bs, botcard.Confirm(botcard.Btn(clip(label, 20), botcard.Default, val(map[string]any{"allow": "1", "always": "1"})),
 				i18n.T(l, "assistant-feishu_cards.confirm_always_title"), i18n.T(l, "assistant-feishu_cards.confirm_always_text")))
 		}
-		return safeCard(l, c.Buttons(append(bs, menu(false))...), open)
+		c.Buttons(bs...)
+		c.AppendToLinks(open)
+		return safeCard(l, c, open)
 	case proto.IxScreen:
 		summary := i18n.T(l, "assistant-feishu_cards.screen_summary")
 		if v.Terminal {
@@ -212,24 +215,259 @@ func interactionCard(l i18n.Lang, ix proto.Interaction, v assistantwire.AskView)
 				}
 				bs = append(bs, botcard.Btn(clip(o.Label, 30), botcard.Default, val(map[string]any{"opt": o.Key})))
 			}
-			c.Buttons(append(bs, menu(false))...)
+			c.Buttons(bs...)
 			if !ix.Secret {
 				c.Form("type", []any{botcard.Input("text", "", i18n.T(l, "assistant-feishu_cards.type_placeholder"), false)},
 					botcard.Submit(i18n.T(l, "assistant-feishu_cards.send"), botcard.Primary, "screen_text", val(map[string]any{"typed": "1"})))
 			} else {
 				c.Note(i18n.T(l, "assistant-feishu_cards.secret_in_app"))
 			}
+			c.AppendToLinks(open)
 			return safeCard(l, c, open)
 		}
 		// The screen laid out for the card (screen.Reflow): a TUI wraps its rows at the pane's width and the card is
 		// another, so the paragraphs are joined back and the card wraps them. It shares the card with the raw screen
 		// in a folded panel, a button row and a form, so the card is built again with a smaller screen until it fits —
 		// the answer controls must never be dropped by safeCard because the screen was long.
-		return screenCard(l, ix, c, open, menu(false), val)
+		return screenCard(l, ix, c, open, val)
 	case proto.IxElicitation:
-		return safeCard(l, elicitationCard(l, ix, v, open, menu(false)), open)
+		return safeCard(l, elicitationCard(l, ix, v, open), open)
 	}
 	return safeCard(l, botcard.NewCard(where, botcard.Grey, "").Subtitle(secondary).Buttons(open), open)
+}
+
+// isProsePermission reports whether an IxPermission card carries natural-language outbound content
+// whose summary should wrap as escaped Markdown rather than a non-wrapping fenced code block.
+func isProsePermission(ix proto.Interaction) bool {
+	return ix.ToolName == "message_send" || ix.EditableText != "" || len(ix.SenderOptions) > 0
+}
+
+// availableSenderOptions returns the selectable (non-disabled, non-empty key) sender options in order.
+func availableSenderOptions(ix proto.Interaction) []proto.SenderOption {
+	var out []proto.SenderOption
+	for _, o := range ix.SenderOptions {
+		if !o.Disabled && strings.TrimSpace(string(o.Key)) != "" {
+			out = append(out, o)
+		}
+	}
+	return out
+}
+
+// defaultAvailableSender returns the server-recommended default sender ONLY when DefaultSender is set
+// and matches an enabled option. Empty, disabled, or unmatched defaults return ok=false (strict non-auto-promotion).
+func defaultAvailableSender(ix proto.Interaction) (proto.SenderOption, bool) {
+	if strings.TrimSpace(string(ix.DefaultSender)) == "" {
+		return proto.SenderOption{}, false
+	}
+	for _, o := range ix.SenderOptions {
+		if !o.Disabled && o.Key == ix.DefaultSender {
+			return o, true
+		}
+	}
+	return proto.SenderOption{}, false
+}
+
+// permissionAlwaysLabel returns the "Always allow" button label when the interaction supports it,
+// or "" when Always allow must be hidden (including all cards with SenderOptions).
+func permissionAlwaysLabel(l i18n.Lang, ix proto.Interaction) string {
+	if len(ix.SenderOptions) > 0 {
+		return ""
+	}
+	// As the app's card (InteractionViews.swift's BUIPermissionForm, web's PermissionCard): Always allow for this session for
+	// Claude on a conversation, and for another agent only what it says that always allows — a runtime cannot keep
+	// Claude's session rule (node/runtimes.go), so the button there would only allow once and ask again.
+	label := ix.AlwaysLabel
+	if label == "" && (ix.Agent == "" || ix.Agent == "claude") && ix.SessionID != "" {
+		label = i18n.T(l, "assistant-feishu_cards.always_allow")
+	}
+	// The manager's word wins where it gave one (#3590): no button that would only allow once.
+	if kept := ix.AlwaysHonored; kept != nil && !*kept {
+		label = ""
+	} else if kept != nil && label == "" {
+		label = i18n.T(l, "assistant-feishu_cards.always_allow")
+	}
+	return label
+}
+
+func senderScopeLabel(l i18n.Lang, scope proto.OutboundChatScope) string {
+	switch scope {
+	case proto.OutboundChatScopeGroup:
+		return i18n.T(l, "assistant-feishu_cards.sender_scope_group")
+	case proto.OutboundChatScopeOwnerDM:
+		return i18n.T(l, "assistant-feishu_cards.sender_scope_owner_dm")
+	case proto.OutboundChatScopeBotDM:
+		return i18n.T(l, "assistant-feishu_cards.sender_scope_bot_dm")
+	default:
+		return ""
+	}
+}
+
+func senderOptionDisplayLabel(o proto.SenderOption) string {
+	if s := strings.TrimSpace(o.Label); s != "" {
+		return s
+	}
+	return strings.TrimSpace(string(o.Key))
+}
+
+func senderOptionSelectLabel(l i18n.Lang, o proto.SenderOption) string {
+	parts := []string{senderOptionDisplayLabel(o)}
+	if scope := senderScopeLabel(l, o.ChatScope); scope != "" {
+		parts = append(parts, scope)
+	}
+	if detail := strings.TrimSpace(o.Detail); detail != "" {
+		parts = append(parts, detail)
+	}
+	return clip(oneLine(strings.Join(parts, " · ")), 60)
+}
+
+func senderOptionsMarkdown(l i18n.Lang, ix proto.Interaction) string {
+	if len(ix.SenderOptions) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "**%s**", botcard.EscapeMarkdown(i18n.T(l, "assistant-feishu_cards.sender_section_title")))
+	limit := len(ix.SenderOptions)
+	clipped := false
+	if limit > maxFormOptions {
+		limit = maxFormOptions
+		clipped = true
+	}
+	for _, o := range ix.SenderOptions[:limit] {
+		name := botcard.EscapeMarkdown(clip(oneLine(senderOptionDisplayLabel(o)), 60))
+		b.WriteString("\n- ")
+		if o.Disabled {
+			b.WriteString("<font color='grey'>" + name + "</font> ")
+			b.WriteString(botcard.InlineTag(i18n.T(l, "assistant-feishu_cards.sender_unavailable_tag"), botcard.Neutral))
+		} else {
+			b.WriteString("**" + name + "**")
+			if ix.DefaultSender != "" && o.Key == ix.DefaultSender {
+				b.WriteString(" " + botcard.InlineTag(i18n.T(l, "assistant-feishu_cards.sender_default_tag"), botcard.Blue))
+			}
+		}
+		var meta []string
+		if scope := senderScopeLabel(l, o.ChatScope); scope != "" {
+			meta = append(meta, botcard.EscapeMarkdown(scope))
+		}
+		if detail := strings.TrimSpace(o.Detail); detail != "" {
+			meta = append(meta, botcard.EscapeMarkdown(clip(oneLine(detail), 120)))
+		}
+		if len(meta) > 0 {
+			b.WriteString(" · " + strings.Join(meta, " · "))
+		}
+		if o.Disabled {
+			if reason := strings.TrimSpace(o.UnavailableReason); reason != "" {
+				b.WriteString(" — <font color='grey'>" + botcard.EscapeMarkdown(clip(oneLine(reason), 160)) + "</font>")
+			}
+		} else if hint := strings.TrimSpace(o.Hint); hint != "" {
+			b.WriteString(" — <font color='grey'>" + botcard.EscapeMarkdown(clip(oneLine(hint), 160)) + "</font>")
+		}
+	}
+	if clipped {
+		b.WriteString(i18n.T(l, "assistant-feishu_cards.clipped"))
+	}
+	return b.String()
+}
+
+// renderInteractivePermission builds the Feishu Card 2.0 interactive form for permission cards with
+// SenderOptions and/or EditableText, keeping strict non-auto-promotion, card nesting rules, and safe edit bounds.
+func renderInteractivePermission(l i18n.Lang, c *botcard.Card, ix proto.Interaction, val func(map[string]any) map[string]any) {
+	hasSenders := len(ix.SenderOptions) > 0
+	avail := availableSenderOptions(ix)
+	canAllow := !hasSenders || len(avail) > 0
+	defOpt, defOK := defaultAvailableSender(ix)
+
+	hasUserAvailable := false
+	onlyUserAvailable := len(avail) > 0
+	for _, o := range avail {
+		if o.Identity == proto.OutboundIdentityUser {
+			hasUserAvailable = true
+		} else {
+			onlyUserAvailable = false
+		}
+	}
+
+	if hasSenders {
+		c.Markdown(senderOptionsMarkdown(l, ix))
+		if len(avail) == 0 {
+			c.Note(i18n.T(l, "assistant-feishu_cards.sender_none_available"))
+		} else {
+			if !defOK {
+				defaultDisabled := ix.DefaultSender != "" && slices.ContainsFunc(ix.SenderOptions, func(o proto.SenderOption) bool {
+					return o.Key == ix.DefaultSender && o.Disabled
+				})
+				if defaultDisabled {
+					c.Note(i18n.T(l, "assistant-feishu_cards.sender_pick_available"))
+				} else {
+					c.Note(i18n.T(l, "assistant-feishu_cards.sender_pick_required"))
+				}
+			}
+			if hasUserAvailable {
+				c.Note(i18n.T(l, "assistant-feishu_cards.sender_as_user_warning"))
+			}
+		}
+	}
+
+	var fields []any
+	if hasSenders && len(avail) > 0 {
+		limit := min(len(avail), maxFormOptions)
+		selectOpts := make([]botcard.Option, 0, limit)
+		hasDefInSelect := false
+		for _, o := range avail[:limit] {
+			if defOK && o.Key == defOpt.Key {
+				hasDefInSelect = true
+			}
+			selectOpts = append(selectOpts, botcard.Option{
+				Label: senderOptionSelectLabel(l, o),
+				Value: string(o.Key),
+			})
+		}
+		sel := botcard.Select("sender", i18n.T(l, "assistant-feishu_cards.sender_select_placeholder"), selectOpts, false)
+		if defOK && hasDefInSelect {
+			sel["initial_option"] = string(defOpt.Key)
+		}
+		fields = append(fields, sel)
+	}
+
+	hasEditInput := false
+	if canAllow && ix.EditableText != "" {
+		if len([]rune(ix.EditableText)) <= maxEditInputRunes {
+			editInput := botcard.Input("edited_text", i18n.T(l, "assistant-feishu_cards.edit_text_label"), i18n.T(l, "assistant-feishu_cards.edit_text_placeholder"), true)
+			editInput["default_value"] = ix.EditableText
+			fields = append(fields, editInput)
+			hasEditInput = true
+		} else {
+			c.Note(i18n.T(l, "assistant-feishu_cards.edit_text_too_long_in_card"))
+		}
+	}
+
+	fields = append(fields, botcard.Input("deny_reason", i18n.T(l, "assistant-feishu_cards.deny_reason_label"), i18n.T(l, "assistant-feishu_cards.deny_reason_placeholder"), false))
+
+	var submits []botcard.Button
+	if canAllow {
+		allowExtra := map[string]any{"allow": "1"}
+		if hasEditInput {
+			allowExtra["edit_input"] = "1"
+		}
+		allowBtn := botcard.Submit(i18n.T(l, "assistant-feishu_cards.allow"), botcard.Primary, "permission_allow", val(allowExtra))
+		if onlyUserAvailable {
+			allowBtn = botcard.Confirm(allowBtn, i18n.T(l, "assistant-feishu_cards.confirm_send_as_user_title"), i18n.T(l, "assistant-feishu_cards.confirm_send_as_user_text"))
+		}
+		submits = append(submits, allowBtn)
+	}
+	submits = append(submits, botcard.Submit(i18n.T(l, "assistant-feishu_cards.deny"), botcard.Danger, "permission_deny", val(map[string]any{"allow": "0"})))
+	if canAllow {
+		if label := permissionAlwaysLabel(l, ix); label != "" {
+			alwaysExtra := map[string]any{"allow": "1", "always": "1"}
+			if hasEditInput {
+				alwaysExtra["edit_input"] = "1"
+			}
+			alwaysBtn := botcard.Confirm(botcard.Submit(clip(label, 20), botcard.Default, "permission_always", val(alwaysExtra)),
+				i18n.T(l, "assistant-feishu_cards.confirm_always_title"), i18n.T(l, "assistant-feishu_cards.confirm_always_text"))
+			submits = append(submits, alwaysBtn)
+		}
+	}
+
+	c.Form("permission", fields, submits...)
 }
 
 // clipPlan is a plan longer than maxPlanRunes cut to its first channel.Split piece, then note. The piece ends at a line
@@ -249,7 +487,7 @@ func clipPlan(plan, note string) string {
 // raw panel, and the typed-answer form. The screen with the rest of the card has no size the caller can know ahead
 // (a URL in a button, a long agent name), so it is laid out again with a smaller budget until the whole card fits;
 // below minScreenBytes the card is what safeCard makes of it, and the screen is not what took the room.
-func screenCard(l i18n.Lang, ix proto.Interaction, header *botcard.Card, open, menu botcard.Button, val func(map[string]any) map[string]any) *botcard.Card {
+func screenCard(l i18n.Lang, ix proto.Interaction, header *botcard.Card, open botcard.Button, val func(map[string]any) map[string]any) *botcard.Card {
 	rawLimit := 2500 // screen.RawScreen // the folded panel shrinks too: a screen of control runes costs 6 bytes a rune in JSON
 	for budget := maxScreenBytes; ; budget /= 2 {
 		c := rebuildCard(header)
@@ -258,7 +496,6 @@ func screenCard(l i18n.Lang, ix proto.Interaction, header *botcard.Card, open, m
 			botcard.Btn("Esc", botcard.Default, val(map[string]any{"keys": "esc"})),
 			botcard.Btn("1", botcard.Default, val(map[string]any{"keys": "1"})),
 			botcard.Btn("2", botcard.Default, val(map[string]any{"keys": "2"})),
-			menu,
 		)
 		md, kept := screenMarkdown(ix.Screen, budget)
 		if kept && md != "" {
@@ -272,6 +509,7 @@ func screenCard(l i18n.Lang, ix proto.Interaction, header *botcard.Card, open, m
 		} else {
 			c.Note(i18n.T(l, "assistant-feishu_cards.secret_in_app"))
 		}
+		c.AppendToLinks(open)
 		if len(c.JSON()) <= maxCardJSONBytes {
 			return safeCard(l, c, open)
 		}
@@ -348,7 +586,7 @@ var elicitationURLRe = lazyre.New(`(?i)^https?://[^/\\?#@]`)
 
 // elicitationCard is an MCP server asking to authorize (a link) or to fill in a form: what it asks on the card, its
 // link as a button; a form is filled in the app (its values may be secrets), so only its fields' names are shown.
-func elicitationCard(l i18n.Lang, ix proto.Interaction, v assistantwire.AskView, open, menu botcard.Button) *botcard.Card {
+func elicitationCard(l i18n.Lang, ix proto.Interaction, v assistantwire.AskView, open botcard.Button) *botcard.Card {
 	var msg, link, host string
 	var fields []string
 	if e := ix.Elicitation; e != nil {
@@ -380,7 +618,7 @@ func elicitationCard(l i18n.Lang, ix proto.Interaction, v assistantwire.AskView,
 		c.Note(i18n.T(l, "assistant-feishu_cards.elicitation_confirm_in_app"))
 		authorize := botcard.LinkBtn(i18n.T(l, "assistant-feishu_cards.elicitation_open"), link)
 		authorize["type"] = botcard.Primary
-		return c.Buttons(authorize, menu)
+		return c.Buttons(authorize, open)
 	}
 	if len(fields) > 0 {
 		c.Note(i18n.T(l, "assistant-feishu_cards.elicitation_fields", i18n.Args{"fields": clip(strings.Join(fields, "、"), 200)}))
@@ -498,12 +736,17 @@ func answeredCardOf(l i18n.Lang, ix proto.Interaction, v assistantwire.AskView, 
 }
 
 // openPage is the button that opens the conversation's page; nil (Card.Buttons leaves it out) when the hub has no
-// http(s) address for it.
+// valid whitespace-free http(s) address with a non-empty hostname.
 func openPage(v assistantwire.AskView) botcard.Button {
-	if v.OpenURL == "" {
+	label, raw := strings.TrimSpace(v.OpenLabel), v.OpenURL
+	if label == "" || raw == "" || strings.ContainsAny(raw, " \t\r\n") {
 		return nil
 	}
-	return botcard.PageBtn(v.OpenLabel, v.OpenURL)
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return nil
+	}
+	return botcard.PageBtn(label, raw)
 }
 
 func ixWhere(v assistantwire.AskView) string {

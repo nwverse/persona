@@ -1,8 +1,12 @@
+//go:build !assistant_shard || assistant_inbox
+
 package assistant
 
 import (
 	"strings"
 	"testing"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Recording a hand-off to an existing conversation or Agent is separate from sending one to the main conversation:
@@ -47,12 +51,6 @@ func recordedHandoffTarget(t *testing.T, out map[string]any) SessionRef {
 	return SessionRef{MachineID: machine, SessionID: sid}
 }
 
-func recordedHandoffCounts(h *inboxHub, it *InboxItem) (handoffs, chain int) {
-	h.inbox.mu.Lock()
-	defer h.inbox.mu.Unlock()
-	return len(it.Handoffs), len(it.Chain)
-}
-
 func recordedChainForSession(h *inboxHub, it *InboxItem, kind, sid string) []InboxChainEntry {
 	h.inbox.mu.Lock()
 	defer h.inbox.mu.Unlock()
@@ -60,20 +58,6 @@ func recordedChainForSession(h *inboxHub, it *InboxItem, kind, sid string) []Inb
 	for _, e := range it.Chain {
 		if e.Kind == kind && e.Link != nil && e.Link.SessionID == sid {
 			out = append(out, e)
-		}
-	}
-	return out
-}
-
-// recordedSessionActivity is every node call that could deliver text, start a session, or wake one.
-func recordedSessionActivity(f *fakeHub) []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var out []string
-	for _, c := range f.calls {
-		switch c.Method {
-		case DeviceSessionSend, DeviceSessionSendOnce, DeviceSessionStart, DeviceAssistantSend, DeviceAssistantWarm:
-			out = append(out, c.Method)
 		}
 	}
 	return out
@@ -99,6 +83,38 @@ func recordedNamedHandoffText(kind, title string) string {
 		return "交给了 Agent「" + title + "」"
 	}
 	return "交给了「" + title + "」"
+}
+
+func TestInboxRecordOfferedConversationCanWriteBack(t *testing.T) {
+	h, _, it := handoffHub(t)
+	d := newFleetDevs()
+	d.add("server", "Studio")
+	h.devs = d
+	machine, _ := h.fleetMachine("server")
+	d.setSessions(machine.ID, []proto.Session{{SessionID: "side-chat", Cwd: machine.assistantCwd(), Title: "Project notes", Status: proto.StatusIdle}})
+	offers := h.inboxHandoffOffers(t.Context(), it, "en", false)
+	if len(offers.Conversations) != 1 {
+		t.Fatalf("expected an existing conversation, got %+v", offers.Conversations)
+	}
+	to := offers.Conversations[0]
+	before := recordedProcessingSnapshot(h, it)
+	body := recordedHandoffBody(string(to.MachineID), string(to.SessionID), "conversation", to.Title, "10000000-0000-4000-8000-000000000031")
+	want := SessionRef{MachineID: string(to.MachineID), SessionID: string(to.SessionID)}
+	for range 2 {
+		out := mustRecordSessionHandoff(t, h, it.ID, body)
+		if got := recordedHandoffTarget(t, out); got != want {
+			t.Fatalf("recorded destination %+v, want %+v", got, want)
+		}
+	}
+	if count, _ := recordedHandoffCounts(h, it); count != 1 || recordedProcessingSnapshot(h, it) != before {
+		t.Fatal("recording twice changed the processing state or wrote two hand-offs")
+	}
+	h.inbox.mu.Lock()
+	_, from, err := h.inbox.handedItem(it.ID, want.SessionID)
+	h.inbox.mu.Unlock()
+	if err != nil || from == nil || *from != want {
+		t.Fatalf("write-back from the offered conversation: %+v, %v", from, err)
+	}
 }
 
 func TestInboxRecordHandoffKinds(t *testing.T) {

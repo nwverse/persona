@@ -20,10 +20,13 @@ func (s *Service) candidateLauncherHealth(ctx context.Context, machine, launcher
 		health, bad = s.launcherUnusable(ctx, machine, launcher)
 	} else {
 		health, _ = s.launcherHealth(ctx, machine, launcher)
-		bad = health.unusable() && (health.Kind != errKindUsageLimit || health.QuotaScope == scope)
+		bad = health.unusable() && !health.agyQuota() && (health.Kind != errKindUsageLimit || health.QuotaScope == scope)
 	}
 	if bad && health.Kind != errKindUsageLimit {
 		return health, true
+	}
+	if launcher == "agy" || health.Agent == "agy" {
+		return health, false
 	}
 	now := time.Now()
 	limited, _ := s.nodeSessionsWhere(machine, func(sess *proto.Session) bool {
@@ -71,7 +74,7 @@ type accountQuotaLimit struct {
 }
 
 func accountQuotaEvidence(s *proto.Session, now time.Time) bool {
-	return s.QuotaScope() != "" && s.TurnErrorKind == proto.TurnErrorUsageLimit && s.TurnError != "" &&
+	return s.Agent != "agy" && s.Launcher != "agy" && s.QuotaScope() != "" && s.TurnErrorKind == proto.TurnErrorUsageLimit && s.TurnError != "" &&
 		s.TurnErrorResetsAt != nil && s.TurnErrorResetsAt.After(now) && s.TurnErrorResetsAt.Sub(now) <= healthLimitMax
 }
 
@@ -88,6 +91,15 @@ func mergeQuotaHealth(h LauncherHealth, bad bool, machine, launcher string, now,
 }
 
 func (s *Service) recordAccountQuota(ctx context.Context, machine string, sessions []proto.Session, now time.Time) {
+	targets := make(map[string]healthTarget, len(sessions))
+	for _, sess := range sessions {
+		if !accountQuotaEvidence(&sess, now) {
+			continue
+		}
+		if _, seen := targets[sess.Launcher]; !seen {
+			targets[sess.Launcher] = s.resolveHealthTarget(ctx, machine, sess.Launcher)
+		}
+	}
 	book := &s.health
 	book.mu.Lock()
 	defer book.mu.Unlock()
@@ -98,7 +110,7 @@ func (s *Service) recordAccountQuota(ctx context.Context, machine string, sessio
 			continue
 		}
 		key := accountQuotaKey{Machine: machine, Scope: sess.QuotaScope()}
-		if current := book.recs[healthKey(machine, sess.Launcher)]; current != nil && quotaCheckedSince(*current, sess.Launcher, sess.QuotaScope(), sess.UpdatedAt) {
+		if current, _ := book.recordFor(machine, sess.Launcher, targets[sess.Launcher]); current != nil && quotaCheckedSince(*current, sess.Launcher, sess.QuotaScope(), sess.UpdatedAt) {
 			continue
 		}
 		previous := book.quotaLimits[key]
@@ -120,7 +132,7 @@ func (s *Service) recordAccountQuota(ctx context.Context, machine string, sessio
 // explicit gateway pool routing and the existing score for unscoped launchers.
 func (s *Service) dispatchHeadroom(ctx context.Context, c TierCandidate, scope string, accounts []proto.UsageAccount, machine string, now time.Time, policy string) candidateHeadroom {
 	if scope != "" {
-		if _, pooled := s.gatewayPool(ctx, c.Launcher); !pooled {
+		if _, pooled := s.gatewayPoolFor(ctx, machine, c.Launcher); !pooled {
 			return candidateHeadroom{}
 		}
 	}

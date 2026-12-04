@@ -160,7 +160,7 @@ test('an Agent question preview names the actual provider, including an assistan
 test('the three-line Agents preview uses the interface text size while a question in its full form keeps the reading size',()=>{
   const page=readFileSync(new URL('../entry/src/main/ets/components/AgentListPage.ets',import.meta.url),'utf8');
   const summary=page.slice(page.indexOf('if (card.preview) Text('),page.indexOf('if (card.quickOptions().length) this.decisionChoices'));
-  assert.match(summary,/Text\(this\.decisionPreview\(card\)\)\.fontSize\(17\)\.maxFontScale\(Tokens\.interfaceFontMaxScale\)/);
+  assert.match(summary,/Text\(this\.decisionPreview\(card\)\)[\s\S]*\.fontSize\(Tokens\.typeSize\('secondary',\s*this\.isCompact\)\)[\s\S]*\.maxFontScale\(Tokens\.typeMaxScale\('secondary'\)\)[\s\S]*\.lineHeight\(Tokens\.typeLineHeightVp\('secondary'/);
   assert.match(summary,/\.maxLines\(3\)/);
   assert.match(page,/card\.questionAgent\(binding\.bound\.value\)/);
   assert.match(page,/onClick\(\(\) => this\.openRow\(binding\.bound\.value\)\)\.id\('agents.preview.'/);
@@ -260,4 +260,14 @@ test('permissions use the requesting agent and long question lists still use the
   const question=card({id:'question',kind:'question',questions:[{question:'Pick one',options:labels.map(label=>({label}))}]});
   assert.deepEqual(question.quickOptions(),[]);
   assert.deepEqual(question.request.fields[0].choices,labels);
+});
+
+
+test('InteractionDecisionForm tightens primary/secondary CTAs, uses vp glyphs, and scales prose lineHeights', () => {
+  const form = readFileSync(new URL('../entry/src/main/ets/components/InteractionDecisionForm.ets', import.meta.url), 'utf8');
+  assert.match(form, /Tokens\.typeSize\('buttonPrimary',\s*this\.headerEnvironment\.isCompactSlab\)/);
+  assert.match(form, /Tokens\.typeSize\('buttonSecondary',\s*this\.headerEnvironment\.isCompactSlab\)/);
+  assert.match(form, /maxLines:this\.headerEnvironment\.fontScale<=1\.05\?1:2/);
+  assert.match(form, /Tokens\.typeLineHeightVp\('bodyReading',\s*this\.headerEnvironment\.fontScale,\s*this\.headerEnvironment\.isCompactSlab\)/);
+  assert.doesNotMatch(form, /SymbolGlyph\([^)]*\)\.fontSize\(\d+\)/);
 });

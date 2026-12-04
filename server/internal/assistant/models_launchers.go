@@ -153,13 +153,15 @@ type LauncherView struct {
 	Definitions map[string]string `json:"definitions,omitempty"`
 	// Details per machine (zshrc launchers, detail only): what the launcher really sets when run (node/launcherprobe.go).
 	Details map[string]proto.LauncherDetail `json:"details,omitempty"`
-	// Internal provenance for model.run and assistant compatibility checks (never serialized): whether this view came
-	// from a verified built-in Antigravity companion, which machines have a model.run-compatible entry, and which
-	// machines support assistant chats (non-nil when built from machine snapshots).
+	// Internal provenance for model.run, assistant, and inbox compatibility checks (never serialized): whether this view
+	// came from a verified built-in Antigravity companion, which machines have a model.run-compatible entry, and which
+	// machines support assistant or inbox chats (non-nil when built from machine snapshots).
 	builtinCompanion         bool
 	modelRunMachines         []string
 	assistantMachines        []string
 	assistantCheckedMachines []string
+	inboxMachines            []string
+	guestMachines            []string
 }
 
 // launcherView is a managed launcher for the app: never the key or the headers.
@@ -336,18 +338,18 @@ func (s *Service) hiddenLaunchers(ctx context.Context) []string {
 	if st := s.store(); st != nil {
 		_, _ = memoSetting(ctx, st, launchersHiddenKey, &list)
 	}
-	if n, _ := ctx.Value(unhiddenKey{}).(string); n != "" && slices.Contains(list, n) {
-		list = slices.DeleteFunc(slices.Clone(list), func(h string) bool { return h == n })
+	if names, _ := ctx.Value(unhiddenKey{}).([]string); len(names) > 0 && len(list) > 0 {
+		list = slices.DeleteFunc(slices.Clone(list), func(h string) bool { return slices.Contains(names, h) })
 	}
 	return list
 }
 
 type unhiddenKey struct{}
 
-// withUnhidden has hiddenLaunchers leave name out: a launcher that a configuration or a conversation still names keeps
+// withUnhidden has hiddenLaunchers leave configured names out: a launcher that a configuration or a conversation still names keeps
 // running when it is hidden, as the hide route says; hiding takes it out of the pickers only (#4659).
-func withUnhidden(ctx context.Context, name string) context.Context {
-	return context.WithValue(ctx, unhiddenKey{}, name)
+func withUnhidden(ctx context.Context, names ...string) context.Context {
+	return context.WithValue(ctx, unhiddenKey{}, names)
 }
 
 func (s *Service) putSetting(ctx context.Context, key string, v any) error {

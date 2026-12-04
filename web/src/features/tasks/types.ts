@@ -1,0 +1,415 @@
+// Core Task Kernel client types (#19908). Reuses the generated Wire types from
+// schema/wire/task-{core,wait,external-run}.schema.json and aligns 1:1 with
+// server/internal/assistant/task_read_detail.go, task_reads.go, task_writes.go,
+// and server/internal/assistantwire/task_{reads,writes,timeline}.go.
+
+import type { BriefCriterion, TaskBrief } from "../../lib/brief";
+import type { Supervision } from "../../lib/supervision";
+import type {
+  CoreTaskPhase,
+  TaskID,
+  TaskList,
+  TaskListCounts,
+  TaskManagerID,
+  TaskPageCursor,
+  TaskSummary,
+  TaskTitle,
+  UnknownCoreTaskPhase,
+} from "../../lib/task-core-wire";
+import type {
+  TaskExternalRun,
+  TaskExternalRunID,
+  TaskExternalRunSource,
+  TaskExternalRunStatus,
+  TaskExternalRunSummary,
+  TaskExternalRunURL,
+  UnknownTaskExternalRunStatus,
+} from "../../lib/task-external-run-wire";
+import type {
+  CoreTaskWait,
+  TaskWaitKind,
+  TaskWaitReason,
+  UnknownTaskWaitKind,
+} from "../../lib/task-wait-wire";
+import type {
+  AskResponse,
+  TaskResultReport,
+  TodoAgent,
+  TodoAsk,
+  TodoCheck,
+  TodoDelivery,
+  TodoImage,
+} from "../../lib/todos";
+
+export {
+  CORE_TASK_PHASES,
+  parseCoreTaskPhase,
+  TaskCoreWireDefects,
+  taskID,
+  taskManagerID,
+  taskPageCursor,
+} from "../../lib/task-core-wire";
+export type {
+  CoreTaskPhase,
+  TaskID,
+  TaskList,
+  TaskListCounts,
+  TaskManagerID,
+  TaskPageCursor,
+  TaskSummary,
+  TaskTitle,
+  UnknownCoreTaskPhase,
+};
+
+export {
+  parseTaskWaitKind,
+  TASK_WAIT_KINDS,
+  TaskWaitWireDefects,
+} from "../../lib/task-wait-wire";
+export type {
+  CoreTaskWait,
+  TaskWaitKind,
+  TaskWaitReason,
+  UnknownTaskWaitKind,
+};
+
+export {
+  parseTaskExternalRunStatus,
+  TASK_EXTERNAL_RUN_STATUSES,
+  taskExternalRunID,
+  taskExternalRunSource,
+  TaskExternalRunWireDefects,
+} from "../../lib/task-external-run-wire";
+export type {
+  TaskExternalRun,
+  TaskExternalRunID,
+  TaskExternalRunSource,
+  TaskExternalRunStatus,
+  TaskExternalRunSummary,
+  TaskExternalRunURL,
+  UnknownTaskExternalRunStatus,
+};
+
+/** Composite identity for a Core Task across multiple managers. */
+export interface TaskRef {
+  manager: string;
+  id: string;
+}
+
+/** Header carrying the list/revision validator (server/internal/assistantwire/task_reads.go). */
+export const TASK_REVISION_HEADER = "X-Persona-Tasks-Revision";
+
+/** Capability identifiers advertised by Managers and the Hub. */
+export const CAPABILITY_TASKS_CONTRACTS = "tasks_contracts_v1";
+export const CAPABILITY_TASKS_WRITE_ROUTES = "tasks_write_routes_v1";
+
+/** Stable machine error codes returned by Core Task routes. */
+export const CODE_TASK_NOT_FOUND = "task_not_found";
+export const CODE_TASKS_CONTRACTS_UNAVAILABLE = "tasks_contracts_unavailable";
+export const CODE_TASK_REVISION_UNAVAILABLE = "task_revision_unavailable";
+export const CODE_ASSISTANT_OFFLINE = "assistant_offline";
+
+export type TaskLinkRole = "delivery" | "reference" | "context";
+export const TASK_LINK_ROLES: readonly TaskLinkRole[] = ["delivery", "reference", "context"];
+
+export type TaskGateKind = "todo_done" | "pr_merged" | "manual_wait";
+export const TASK_GATE_KINDS: readonly TaskGateKind[] = ["todo_done", "pr_merged", "manual_wait"];
+
+export type TaskGateState = "active" | "satisfied" | "cancelled";
+
+export interface TaskGateRecord {
+  id: string;
+  kind: TaskGateKind | (string & {});
+  target: string;
+  condition?: unknown;
+  state: TaskGateState | (string & {});
+  edge_epoch: number;
+  created_at: string;
+  updated_at: string;
+  resolved_at?: string;
+}
+
+export interface TaskGateInput {
+  kind: TaskGateKind;
+  target: string;
+  condition?: unknown;
+}
+
+export interface TaskGateReply {
+  gate: TaskGateRecord;
+}
+
+export interface TaskGatesReply {
+  gates: TaskGateRecord[];
+}
+
+export interface TaskLinkRecord {
+  id: string;
+  kind: string;
+  external_ref: string;
+  source_extension?: string;
+  role: TaskLinkRole | (string & {});
+  delivery_state?: string;
+  label?: string;
+  url?: string;
+  meta?: unknown;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskLinkInput {
+  id?: string;
+  kind?: string;
+  external_ref?: string;
+  role?: TaskLinkRole;
+  delivery_state?: string;
+  label?: string;
+  url?: string;
+  meta?: unknown;
+}
+
+export interface TaskLinkReply {
+  link: TaskLinkRecord;
+}
+
+export interface TaskLinksReply {
+  links: TaskLinkRecord[];
+}
+
+export type TaskEventKind = "created" | "started" | "delivered" | "closed" | "cancelled" | "reopened";
+export type TaskCauseKind = "task" | "decision" | "gate" | "external_run";
+
+export interface TaskCauseRef {
+  kind: TaskCauseKind | (string & {});
+  id: string;
+}
+
+export interface TaskLifecycleEvent {
+  kind: TaskEventKind | (string & {});
+  at: string;
+  cause_ref?: TaskCauseRef;
+}
+
+export interface TaskTimeline {
+  id: TaskID;
+  manager: TaskManagerID;
+  events: TaskLifecycleEvent[];
+}
+
+export interface TaskDecisionRow {
+  id: string;
+  todo_id: string;
+  question: string;
+  choice: string;
+  reason?: string;
+  source: string;
+  source_machine?: string;
+  source_session?: string;
+  source_message?: string;
+  supersedes_id?: string;
+  superseded_by?: string;
+  superseded_at?: string | null;
+  phase_completed_at?: string | null;
+  created_at: string;
+}
+
+export interface TaskDecisionInput {
+  question: string;
+  choice: string;
+  reason?: string;
+  supersedes_id?: string;
+  source?: string;
+}
+
+export interface TaskRound {
+  round: number;
+  at?: string;
+  started_at?: string;
+  ended_at?: string;
+  estimate_minutes?: number;
+  actual_minutes?: number;
+  status?: string;
+  summary?: string;
+  verdict?: string;
+  note?: string;
+  [key: string]: unknown;
+}
+
+export interface TaskResult {
+  id?: string;
+  at?: string;
+  summary?: string;
+  verdict?: string;
+  evidence?: string;
+  url?: string;
+  [key: string]: unknown;
+}
+
+export interface TaskRecap {
+  summary?: string;
+  at?: string;
+  outcome?: string;
+  [key: string]: unknown;
+}
+
+export interface TaskContextHandoff {
+  id: string;
+  todo_id?: string;
+  from_machine?: string;
+  from_session?: string;
+  to_machine?: string;
+  to_session?: string;
+  summary?: string;
+  note?: string;
+  created_at: string;
+  [key: string]: unknown;
+}
+
+export interface TaskWaitState {
+  waiting_on?: string;
+  reason?: string;
+  until?: string;
+  wait_target?: {
+    kind?: string;
+    ref?: string;
+    summary?: string;
+  };
+}
+
+/** Full detail row returned inside GET /api/v1/tasks/{id} (`taskDetails.task`). */
+export interface TaskDetailRow extends TaskSummary {
+  notes: string;
+  created_at: string;
+  origin?: string;
+  plan_id?: string;
+  done_at: string | null;
+  done_by?: string;
+  done_reason?: string;
+  cancelled_at?: string | null;
+  cancelled_reason?: string;
+  reopened_at?: string | null;
+  seen_at?: string | null;
+  start_error?: string;
+  quiet: boolean;
+  agents: TodoAgent[];
+  images?: TodoImage[];
+  brief?: TaskBrief | null;
+  supervision?: Supervision | null;
+  ask?: TodoAsk | null;
+  decision_review?: TaskDecisionDismissalReply | null;
+  delivery?: TodoDelivery | null;
+  check?: TodoCheck | null;
+  result_report?: TaskResultReport | null;
+  stage?: string;
+  stage_kind?: string;
+  runtime_phase?: string;
+  wait_state?: TaskWaitState | null;
+  external_run?: TaskExternalRun | null;
+}
+
+/** Envelope returned by GET /api/v1/tasks/{id}. */
+export interface TaskDetailsResponse {
+  task: TaskDetailRow;
+  criteria: BriefCriterion[];
+  rounds: TaskRound[];
+  results?: TaskResult[];
+  recap?: TaskRecap | null;
+  decisions: TaskDecisionRow[];
+  links?: TaskLinkRecord[];
+  gates?: TaskGateRecord[];
+  handoffs?: TaskContextHandoff[];
+}
+
+/** Committed task row returned by Core write endpoints (`assistantwire.TaskWritten`). */
+export interface TaskWritten {
+  id: TaskID;
+  manager: TaskManagerID;
+  title: TaskTitle;
+  notes: string;
+  created_at: string;
+  updated_at: string;
+  done_at?: string;
+  reopened_at?: string;
+  seen_at?: string;
+  quiet: boolean;
+  external_run?: TaskExternalRun | null;
+}
+
+export interface TaskWriteReply {
+  task: TaskWritten;
+}
+
+export interface TaskWriteOK {
+  ok: boolean;
+}
+
+export interface TaskExternalRunReply {
+  task: TaskWritten;
+  changed: boolean;
+}
+
+export interface TaskRevisionReply {
+  revision: string;
+}
+
+export interface TaskCreateInput {
+  title: string;
+  notes?: string;
+}
+
+export interface TaskEditInput {
+  title?: string;
+  notes?: string;
+  done?: boolean;
+}
+
+export interface TaskAcceptInput {
+  asked_at: string;
+  option?: string;
+  response?: AskResponse;
+  answers?: Record<string, string>;
+}
+
+export interface TaskAcceptReply {
+  ok?: boolean;
+  delivered?: string;
+  reason?: string;
+}
+
+export interface TaskAskAnswerInput {
+  option?: string;
+  response?: AskResponse;
+  text?: string;
+  outcome?: "later" | "decline" | "undo";
+  receipt?: string;
+}
+
+export interface TaskAskAnswered {
+  ask: string;
+  outcome: string;
+  delivered?: string;
+  reason?: string;
+  receipt?: string;
+}
+
+export interface TaskDecisionDismissalReply {
+  review_at: string;
+  dismissal_id?: string;
+}
+
+export interface TaskDoneCheckReply {
+  verdict?: string;
+  reason?: string;
+  applied?: boolean;
+  skip?: string;
+  [key: string]: unknown;
+}
+
+export interface TaskCapability {
+  /** Whether the target manager (or common set) serves Core Task reads (`/api/v1/tasks*`). */
+  canRead: boolean;
+  /** Whether the target manager serves Core Task write routes (`tasks_write_routes_v1`). */
+  canWrite: boolean;
+  /** Whether capability is confirmed by live roster/hello/assistant state. */
+  known: boolean;
+}

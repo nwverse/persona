@@ -1,23 +1,29 @@
 // What the voice module draws in the chat slots (core/module-host.ts ChatSlotComponents, docs/web/web.md "Voice chat"):
 // the composer's voice button and the dialog on why a call cannot start, the call's captions at the thread's end, its bar
 // in the composer's place while it is live (the composer keeps its draft underneath) and the row after it ended by
-// itself, and the mark on the card the call is asking about. The call belongs to the page (the same chat may be open
-// twice, a page and a side panel): `owner` is the page's id, and the call ends as the page leaves the conversation.
+// itself, and the mark on the card the call is asking about; and, in the shell, the live strip of a call no page shows. The
+// call belongs to the page (the same chat may be open twice, a page and a side panel): `owner` is the page's id; as the
+// page leaves the conversation the call goes on detached, and a page of the same conversation takes it back (#20622).
 import { useEffect, useLayoutEffect, useMemo } from "react";
 import { t } from "../../../i18n";
-import type { ChatSlotComponents } from "../../../core/module-host";
+import type { ChatSlotComponents, ShellSlotComponents } from "../../../core/module-host";
 import { Icon } from "../../../ui/icons";
 import { useVoiceAsking, useVoiceCall, useVoiceState, voiceCalls } from "../calls";
 import { useVoiceEntry, VoiceBar, VoiceEnded, VoiceTail } from "./VoiceParts";
+import { LiveCall } from "./LiveCall";
 
 export const chat: ChatSlotComponents = {
   "composer.trailingAction": function VoiceEntry({ mid, sid, owner, session, label, canSend, items, offer }) {
     const o = useMemo(() => ({ mid, sid, owner }), [mid, sid, owner]);
-    useEffect(() => () => voiceCalls.leave(o), [o]);
+    // the page takes back a call to this conversation that left with another page, and lets it go on as it leaves
+    useEffect(() => {
+      voiceCalls.adopt(o);
+      return () => voiceCalls.leave(o);
+    }, [o]);
     const entry = useVoiceEntry({ ...o, session, items, label, off: !canSend });
     const e = entry.offer;
     useLayoutEffect(() => {
-      offer(e && { icon: "voice", name: t("voice.voice_chat"), label: e.label, primary: e.mode === "start", onClick: e.onClick, attributes: { "data-testid": "composer-voice", "data-voice-mode": e.mode } });
+      offer(e && { icon: e.mode === "start" ? "call" : "voice", name: t("voice.call"), label: e.label, primary: e.mode === "start", onClick: e.onClick, attributes: { "data-testid": "composer-voice", "data-voice-mode": e.mode } });
     }, [e, offer]);
     useLayoutEffect(() => () => offer(undefined), [offer]);
     return entry.dialog;
@@ -52,3 +58,6 @@ export const chat: ChatSlotComponents = {
     );
   },
 };
+
+/** The shell's live strip while the call's conversation is not on screen (#20622). */
+export const shell: ShellSlotComponents = { "shell.live": LiveCall };

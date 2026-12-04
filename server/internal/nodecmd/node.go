@@ -192,6 +192,10 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 	}
 	node.SetResident(b.Program, b.Version)
 	logger := log.New(logOut, "", log.LstdFlags)
+	// Before anything is served: runners an earlier node process handed over are kept for the first connection to take
+	// over (with PERSONA_NODE_RUNNER_HOST=1), and whatever else a crashed, killed or rolled-back node left is reclaimed,
+	// or it would hold its conversation (node/runner_handover.go AdoptOrReclaimRunners).
+	node.AdoptOrReclaimRunners(ctx, b.Version, logger.Printf)
 	node.StartClaudePlugin(ctx, logger) // keeps the Persona plugin for Claude Code installed (node/claudeplugin.go)
 	tctx, tstop := context.WithCancel(context.Background())
 	defer tstop()
@@ -230,7 +234,7 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 			case <-ctx.Done():
 				return
 			}
-			files, ok, stopWorker := plan.run(ctx, reason, updateID)
+			files, ok, stopWorker := plan.attempt(ctx, reason, updateID)
 			if stopWorker {
 				return
 			}
@@ -238,6 +242,9 @@ func runResident(ctx context.Context, b Build, supervised, macService bool) erro
 				continue
 			}
 			handover <- residentHandover{files: files, updateID: updateID}
+			// The exit hands runner-hosted conversations to the next image instead of stopping them (with
+			// PERSONA_NODE_RUNNER_HOST=1 only; node/runner_handover.go).
+			node.ArmRunnerHandover(updateID)
 			cancel() // only now: idle work is reaped and the listener/backlog and run lock have retained duplicates
 			return
 		}
@@ -306,7 +313,41 @@ type residentHandoverPlan struct {
 	announce    func(context.Context) error
 }
 
-func (p residentHandoverPlan) run(ctx context.Context, reason, updateID string) (files *node.ResidentFiles, handover, stop bool) {
+// attempt is one idle handover, and for a deployment or tailcat request whose acknowledgement was
+// dropped, the same drain again once the hub connection is serving. An update id still rolls back inside run.
+func (p residentHandoverPlan) attempt(ctx context.Context, reason, updateID string) (files *node.ResidentFiles, handover, stop bool) {
+	gen := uint64(0)
+	if p.reload != nil {
+		gen = p.reload.ServingGen()
+	}
+	for {
+		var announceErr error
+		files, handover, stop, announceErr = p.run(ctx, reason, updateID)
+		if stop || handover || updateID != "" || !node.HandoverAckAbandoned(announceErr) {
+			return
+		}
+		if p.logger != nil {
+			p.logger.Printf("resident reload: handover was abandoned; retrying once the hub connection is serving (%s)", reason)
+		}
+		if p.reload == nil || ctx.Err() != nil {
+			if ctx.Err() != nil {
+				return nil, false, true
+			}
+			return
+		}
+		if !p.reload.ServingAfter(gen) {
+			if err := p.reload.WaitServingAfter(ctx, gen); err != nil {
+				return nil, false, true
+			}
+		}
+		if p.logger != nil {
+			p.logger.Printf("resident reload: retrying the idle restart (%s)", reason)
+		}
+		gen = p.reload.ServingGen()
+	}
+}
+
+func (p residentHandoverPlan) run(ctx context.Context, reason, updateID string) (files *node.ResidentFiles, handover, stop bool, announceErr error) {
 	if updateID != "" {
 		target := p.updater.PendingTarget(updateID)
 		if err := p.updater.BeginDrain(updateID); err != nil {
@@ -337,7 +378,7 @@ func (p residentHandoverPlan) run(ctx context.Context, reason, updateID string) 
 	check, err := preflightFn(ctx, p.logger, p.updater.Executable(), p.program)
 	if err != nil {
 		abortKeepCurrent(err)
-		return nil, false, false
+		return nil, false, false, nil
 	}
 	p.logger.Printf("restart asked for (%s): draining idle work while attach remains available", reason)
 	prepareFn := p.prepare
@@ -346,7 +387,7 @@ func (p residentHandoverPlan) run(ctx context.Context, reason, updateID string) 
 	}
 	if err := prepareFn(ctx); err != nil {
 		abortKeepCurrent(nil)
-		return nil, false, true
+		return nil, false, true, nil
 	}
 	// Windows hands nothing over: its supervisor starts the new program as a new process (nodeupdate.Restart).
 	if node.ResidentHandoverSupported {
@@ -359,13 +400,13 @@ func (p residentHandoverPlan) run(ctx context.Context, reason, updateID string) 
 			p.reload.Resume()
 			abortKeepCurrent(err)
 			p.logger.Printf("resident reload: cannot retain the attach listener; keeping the current node")
-			return nil, false, false
+			return nil, false, false, nil
 		}
 	}
 	if ctx.Err() != nil {
 		files.Close()
 		abortKeepCurrent(nil)
-		return nil, false, true
+		return nil, false, true, nil
 	}
 	announceFn := p.announce
 	if announceFn == nil {
@@ -381,9 +422,9 @@ func (p residentHandoverPlan) run(ctx context.Context, reason, updateID string) 
 		handoverErr := fmt.Errorf("resident reload handover was not acknowledged: %w", err)
 		abortKeepCurrent(handoverErr)
 		p.logger.Printf("resident reload: handover was not acknowledged; keeping the current node: %v", err)
-		return nil, false, false
+		return nil, false, false, err
 	}
-	return files, true, false
+	return files, true, false, nil
 }
 
 // markRestart leaves the restart mark for a node that starts again as a new process (no exec keeps its sockets):
@@ -493,11 +534,17 @@ func runSysmon(ctx context.Context, n int) {
 	defer c.Close()
 	cpu0 := osproc.CPUTime()
 	began := time.Now()
-	var took time.Duration
+	var took, health time.Duration
+	home, _ := os.UserHomeDir()
+	paths := node.HealthPaths(home, identity.DataDir(home), nil)
 	taken := sysmonSamples(ctx, n, 10*time.Second, func() {
 		t := time.Now()
 		s := c.Sample(t)
 		took += time.Since(t)
+		// the machine problems (docs/server/machines.md "Health problems"): a node reads them every third sample
+		t = time.Now()
+		s.Problems = sysmon.Health(paths)
+		health += time.Since(t)
 		_ = enc.Encode(s)
 	})
 	if taken == 0 {
@@ -509,6 +556,7 @@ func runSysmon(ctx context.Context, n int) {
 	fmt.Printf("%d samples: %v each; %s CPU %v over %v (%.3f%%), not counting iostat / vm_stat on macOS\n",
 		taken, (took / time.Duration(taken)).Round(time.Microsecond), CommandName(), cpu.Round(time.Millisecond), wall.Round(time.Second),
 		100*cpu.Seconds()/wall.Seconds())
+	fmt.Printf("machine problems: %v each read\n", (health / time.Duration(taken)).Round(time.Microsecond))
 }
 
 // resetMachineUID makes a new ~/.persona/machine-uid; the node picks it up when it starts again.

@@ -46,7 +46,11 @@ func (e *edge) serveControl(c net.Conn) {
 	w := &lineWriter{w: c}
 	switch m.T {
 	case MsgStatus:
-		st := Msg{T: MsgStatus, Proto: Proto, Edge: e.o.Version}
+		gate := e.o.AdmitStart != nil && e.o.AdmitSwitch != nil
+		st := Msg{T: MsgStatus, Proto: Proto, Edge: e.o.Version, RecoveryGate: gate, Controlled: gate}
+		if gate && e.o.ClaimActivationRollback != nil && e.o.RestoreUpdate != nil {
+			st.CutoverProto = CutoverProto
+		}
 		if p := e.current(); p != nil {
 			st.Version, st.Build, st.PID, st.Slot, st.Binary = p.hello.Version, p.hello.Build, p.cmd.Process.Pid, p.name, p.binary
 		}

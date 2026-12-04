@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/modapi"
 )
 
 // A todo's plan (#1683, docs/assistant/todos.md "Due date, reminder, priority"): when it is due (a moment, or a day in the
@@ -43,8 +44,11 @@ func (t *Todo) setPlan(row db.TodoRow) {
 	t.Responsible = cloneResponsible(row.Responsible)
 	t.Audience = row.Audience
 	t.DirectionID, t.directionStored = row.DirectionID, row.DirectionStored
+	t.ConversationID = row.ConversationID
+	t.WaitingKind, t.WaitingOn = row.WaitingKind, row.WaitingOn
 	t.SplitFrom, t.MergedInto = row.SplitFrom, row.MergedInto
 	t.ItemType = row.ItemType
+	t.Quiet = row.Quiet
 }
 
 // keepPlan writes t's plan, project and the owner's marks (seen, restored, Someday) into row: a row made in memory for a
@@ -66,15 +70,18 @@ func (t *Todo) keepPlan(row *db.TodoRow) {
 	row.Responsible = cloneResponsible(t.Responsible)
 	row.Audience = t.Audience
 	row.DirectionID, row.DirectionStored = t.DirectionID, t.directionStored
+	row.ConversationID = t.ConversationID
+	row.WaitingKind, row.WaitingOn = t.WaitingKind, t.WaitingOn
 	row.SplitFrom, row.MergedInto = t.SplitFrom, t.MergedInto
 	row.ItemType = t.ItemType
+	row.Quiet = t.Quiet
 }
 
 // todoRowOf is todo t as a row (what memory has of it; the store-less PATCH changes it).
 func todoRowOf(t Todo) db.TodoRow {
 	row := db.TodoRow{ID: t.ID, Title: t.Title, Notes: t.Notes, DoneAt: t.DoneAt, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt,
 		Origin: t.Origin, PlanID: t.PlanID, StartError: t.StartError, DoneBy: t.DoneBy, DoneReason: t.DoneReason,
-		ReopenedAt: t.ReopenedAt, Quiet: t.Quiet}
+		ReopenedAt: t.ReopenedAt}
 	t.keepPlan(&row)
 	return row
 }
@@ -110,13 +117,16 @@ func (t Todo) dueText(loc *time.Location) string {
 // todoPlanIn is the plan in a POST or PATCH body: due_at (RFC 3339) or due_date (YYYY-MM-DD), remind_at (RFC 3339),
 // priority. A field left out is kept, null (or "") clears it.
 type todoPlanIn struct {
-	DueAt       json.RawMessage `json:"due_at"`
-	DueDate     json.RawMessage `json:"due_date"`
-	RemindAt    json.RawMessage `json:"remind_at"`
-	Priority    *string         `json:"priority"`
-	Audience    *string         `json:"audience"`
-	DirectionID *string         `json:"direction_id"`
-	ItemType    *string         `json:"item_type"`
+	DueAt          json.RawMessage `json:"due_at"`
+	DueDate        json.RawMessage `json:"due_date"`
+	RemindAt       json.RawMessage `json:"remind_at"`
+	Priority       *string         `json:"priority"`
+	Audience       *string         `json:"audience"`
+	DirectionID    *string         `json:"direction_id"`
+	ConversationID *string         `json:"conversation_id"`
+	WaitingKind    *string         `json:"waiting_kind"`
+	WaitingOn      *string         `json:"waiting_on"`
+	ItemType       *string         `json:"item_type"`
 }
 
 // edit puts the plan into e; an error says which field could not be read.
@@ -159,6 +169,21 @@ func (p todoPlanIn) edit(e *db.TodoEdit) error {
 	if p.DirectionID != nil {
 		dir := strings.TrimSpace(*p.DirectionID)
 		e.DirectionID = &dir
+	}
+	if p.ConversationID != nil {
+		conv := strings.TrimSpace(*p.ConversationID)
+		e.ConversationID = &conv
+	}
+	if p.WaitingKind != nil {
+		wk, err := todoWaitingKind(*p.WaitingKind)
+		if err != nil {
+			return err
+		}
+		e.WaitingKind = &wk
+	}
+	if p.WaitingOn != nil {
+		won := strings.TrimSpace(*p.WaitingOn)
+		e.WaitingOn = &won
 	}
 	return nil
 }
@@ -210,6 +235,30 @@ func todoAudience(a string) (string, error) {
 		return "", err
 	}
 	return trimmed, nil
+}
+
+// todoWaitingKind validates an optional to-do waiting_kind: "", "owner_decision", "owner_action", or "external" (#21058).
+func todoWaitingKind(k string) (string, error) {
+	trimmed := strings.TrimSpace(k)
+	if err := db.ValidateTodoWaitingKind(trimmed); err != nil {
+		return "", err
+	}
+	return trimmed, nil
+}
+
+// validateTodoWaitingEdit validates the resulting (waiting_kind, waiting_on) pair after applying e onto cur.
+func validateTodoWaitingEdit(curKind, curOn string, e db.TodoEdit) error {
+	kind, on := curKind, curOn
+	if e.WaitingKind != nil {
+		kind = strings.TrimSpace(*e.WaitingKind)
+		if kind == "" && e.WaitingOn == nil {
+			on = ""
+		}
+	}
+	if e.WaitingOn != nil {
+		on = strings.TrimSpace(*e.WaitingOn)
+	}
+	return db.ValidateTodoWaiting(kind, on)
 }
 
 // createPlainTodo makes a todo of the user's (no conversation, no plan of tasks) with plan's due date, reminder and
@@ -288,6 +337,11 @@ func (s *Service) editTodoWithCloseActivity(ctx context.Context, id string, e db
 }
 
 func (s *Service) editTodoWithBlockers(ctx context.Context, id string, e db.TodoEdit, checkActivity bool, blockers todoBlockerBindings) (Todo, error) {
+	return s.editTodoChecked(ctx, id, e, checkActivity, blockers, nil)
+}
+
+// editTodoChecked runs an entry point's restriction against the current row while the ledger writer is held.
+func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit, checkActivity bool, blockers todoBlockerBindings, check func(Todo) error) (Todo, error) {
 	if e.Audience != nil {
 		if err := db.ValidateTodoAudience(*e.Audience); err != nil {
 			return Todo{}, err
@@ -301,6 +355,9 @@ func (s *Service) editTodoWithBlockers(ctx context.Context, id string, e db.Todo
 	cur, ok := s.todoNow(id)
 	if !ok {
 		return Todo{}, db.ErrTodoNotFound
+	}
+	if err := validateTodoWaitingEdit(cur.WaitingKind, cur.WaitingOn, e); err != nil {
+		return Todo{}, err
 	}
 	if e.Done != nil && *e.Done && cur.DoneAt == nil && s.outsideBackingPending(id) {
 		return Todo{}, errOutsideDecisionPending
@@ -322,6 +379,11 @@ func (s *Service) editTodoWithBlockers(ctx context.Context, id string, e db.Todo
 	} else if e.SetResponsible && e.Responsible != nil && e.Responsible.Kind == db.ResponsibleSession && e.Responsible.SessionID != "" {
 		fencedSessions = [][2]string{{e.Responsible.MachineID, e.Responsible.SessionID}}
 	}
+	var staleChecked []TodoAgent
+	var staleGone bool
+	if e.Done != nil && *e.Done && cur.DoneAt == nil {
+		staleChecked, staleGone = s.probeConfirmedStaleWorkers(ctx, cur)
+	}
 	// The idle-close fence is checked with the to-do writer held. Waiting releases it before taking the ledger
 	// writer, so terminal review and guarded park can still enter in to-do → ledger order.
 	if err := s.lockTodoWritingForSessions(ctx, fencedSessions); err != nil {
@@ -336,9 +398,20 @@ func (s *Service) editTodoWithBlockers(ctx context.Context, id string, e db.Todo
 		}
 		s.todos.writing.Unlock()
 	}
+	if check != nil {
+		current, ok := s.todoNow(id)
+		if !ok {
+			unlock()
+			return Todo{}, db.ErrTodoNotFound
+		}
+		if err := check(current); err != nil {
+			unlock()
+			return Todo{}, err
+		}
+	}
 	if e.Done != nil && *e.Done {
 		if current, ok := s.todoNow(id); ok && current.DoneAt == nil {
-			if err := s.investigationCloseError(ctx, current); err != nil {
+			if err := s.investigationCloseErrorWithProbe(ctx, current, staleChecked, staleGone); err != nil {
 				unlock()
 				return Todo{}, err
 			}
@@ -376,6 +449,10 @@ func (s *Service) editTodoWithBlockers(ctx context.Context, id string, e db.Todo
 			unlock()
 			return Todo{}, err
 		}
+	}
+	var categoryBefore Todo
+	if e.Title != nil || e.Project != nil {
+		categoryBefore, _ = s.todoNow(id)
 	}
 	var row *db.TodoRow
 	if st := s.todoDB(); st != nil {
@@ -420,13 +497,21 @@ func (s *Service) editTodoWithBlockers(ctx context.Context, id string, e db.Todo
 		return Todo{}, hold
 	}
 	if applied {
+		if categoryBefore.ID != "" && (categoryBefore.Title != out.Title || categoryBefore.Project != out.Project) {
+			s.categoryAfterTodoWrite(ctx, id)
+		}
 		s.todoRowSet(ctx, doneKeys)
+		if cur.failedStart() && !out.failedStart() {
+			s.republishTodoPlan(ctx, cur)
+		}
 	}
 	if cur.DoneAt == nil && row.DoneAt != nil {
 		// Done by the user: what the task came to goes in its decisions and its projects' timelines (#2820). cur
 		// still has the agents that were working on it.
 		s.goRecordTaskOutcome(cur, *row.DoneAt)
 		s.todoPushOver(id)
+		s.clearDriftCheck(id)
+		s.clearPlaceholderState(ctx, id, true)
 		s.askTodoClosed(context.WithoutCancel(ctx), id, row.Title) // a question's to-do closed unanswered (ask_todo.go)
 		maySatisfyAfter := row.StartError == "" && row.DoneBy != db.DoneByCancelled
 		s.onTodoWorkspaceReleased(ctx, cur, maySatisfyAfter)
@@ -439,6 +524,8 @@ func (s *Service) editTodoWithBlockers(ctx context.Context, id string, e db.Todo
 		row.ReopenedAt != nil && (cur.ReopenedAt == nil || !row.ReopenedAt.Equal(*cur.ReopenedAt))) {
 		s.resetTodoReadyWake(ctx, id)
 		s.resetParentCloseoutWake(ctx, id)
+		s.clearDriftCheck(id)
+		s.clearPlaceholderState(ctx, id, false)
 	}
 	return out, nil
 }
@@ -476,6 +563,10 @@ func (s *Service) editTodoAndBlockers(ctx context.Context, id string, edit db.To
 
 // deleteTodo deletes todo id as the user's DELETE does; db.ErrTodoNotFound when it is not there.
 func (s *Service) deleteTodo(ctx context.Context, id string) error {
+	return s.deleteTodoChecked(ctx, id, nil)
+}
+
+func (s *Service) deleteTodoChecked(ctx context.Context, id string, check func(Todo) error) error {
 	cur, ok := s.todoNow(id)
 	if !ok {
 		return db.ErrTodoNotFound
@@ -483,10 +574,13 @@ func (s *Service) deleteTodo(ctx context.Context, id string) error {
 	if s.outsideBackingPending(id) {
 		return errOutsideDecisionPending
 	}
-	if err := s.removeTodo(ctx, id); err != nil {
+	if err := s.removeTodoChecked(ctx, id, check); err != nil {
 		return err
 	}
 	s.todoPushOver(id)
+	s.clearDriftCheck(id)
+	s.clearPlaceholderState(ctx, id, true)
+	s.revokeCompositeOneShotsForTodo(id)
 	s.askTodoClosed(context.WithoutCancel(ctx), id, cur.Title) // a question's to-do deleted unanswered (ask_todo.go)
 	s.onTodoWorkspaceReleased(ctx, cur, false)
 	return nil
@@ -513,6 +607,18 @@ func (s *Service) remindSoon() {
 	case s.todos.remindWakeup() <- struct{}{}:
 	default:
 	}
+}
+
+// startTodoReminders starts the shared loop after recovery, with the legacy runner for builds and settings without
+// a module job.
+func (s *Service) startTodoReminders(ctx context.Context) {
+	for _, job := range s.modules.BackgroundJobs() {
+		if job.Name == modapi.TodoRemindersJob {
+			go s.runModuleJob(ctx, job)
+			return
+		}
+	}
+	go s.remindLoop(ctx)
 }
 
 // remindLoop pushes the todos' reminders when they are due, sleeping until the next one.

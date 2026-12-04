@@ -233,7 +233,7 @@ func (s *Service) compactRecoverySource(ctx context.Context, p ContextParams) co
 			out.State = append(out.State, projectEntries...)
 		}
 	}
-	if e, err := s.kbGet(ctx); err == nil && e != nil {
+	if e, err := s.knowledge.Get(ctx); err == nil && e != nil {
 		for _, slug := range slugs {
 			project := e.FindProject(slug)
 			if project == nil || !project.Live() {
@@ -289,8 +289,9 @@ type compactRecoveryCache struct {
 	busy    map[[2]string]bool
 }
 type compactRecoveryCached struct {
-	data compactRecoveryData
-	at   time.Time
+	data  compactRecoveryData
+	at    time.Time
+	epoch int64
 }
 
 func (s *Service) prepareCompactRecovery(ctx context.Context, p ContextParams) {
@@ -298,6 +299,7 @@ func (s *Service) prepareCompactRecovery(ctx context.Context, p ContextParams) {
 		return
 	}
 	key := [2]string{p.MachineID, p.SessionID}
+	caller, _ := ctx.Value(logicalAuthenticatedKey{}).(logicalAuthenticated)
 	c := &s.compactRecovery
 	c.mu.Lock()
 	if c.busy[key] {
@@ -322,7 +324,7 @@ func (s *Service) prepareCompactRecovery(ctx context.Context, p ContextParams) {
 		if c.entries == nil || len(c.entries) >= 512 {
 			c.entries = map[[2]string]compactRecoveryCached{}
 		}
-		c.entries[key] = compactRecoveryCached{data: data, at: time.Now()}
+		c.entries[key] = compactRecoveryCached{data: data, at: time.Now(), epoch: caller.Epoch}
 	}()
 }
 
@@ -341,7 +343,8 @@ func (s *Service) compactRecoveryContext(ctx context.Context, p ContextParams) C
 		c.mu.Lock()
 		entry, ok := c.entries[[2]string{p.MachineID, p.SessionID}]
 		c.mu.Unlock()
-		if ok && time.Since(entry.at) < 2*time.Minute {
+		caller, _ := ctx.Value(logicalAuthenticatedKey{}).(logicalAuthenticated)
+		if ok && entry.epoch == caller.Epoch && time.Since(entry.at) < 2*time.Minute {
 			data = entry.data
 			cached = true
 		}
@@ -350,6 +353,14 @@ func (s *Service) compactRecoveryContext(ctx context.Context, p ContextParams) C
 		data = s.compactRecoverySource(ctx, p)
 	} else if pins := s.compactRecoveryPins(ctx, p); len(pins) > 0 {
 		data.Pins = pins
+	}
+	if p.RecoveryOnly {
+		if entry, ok := s.conversationTopicsRecoveryEntry(ctx, p.MachineID, p.SessionID); ok {
+			state := make([]prompts.RecoveryEntry, 0, len(data.State)+1)
+			state = append(state, entry)
+			state = append(state, data.State...)
+			data.State = state
+		}
 	}
 	return ContextResult{RecoveryID: p.RecoveryID, Recovery: assembleCompactRecovery(answerLanguage(s.hello(ctx).Locale), p.RecoveryID, data, budget)}
 }
@@ -365,7 +376,7 @@ func (s *Service) compactRecoveryPins(ctx context.Context, p ContextParams) []pr
 	if s.call(readCtx, p.MachineID, DeviceSessionItems, map[string]any{"session_id": p.SessionID, "turns": 4}, &recent) == nil {
 		for i := len(recent.Items) - 1; i >= 0 && len(pins) < 3; i-- {
 			it := recent.Items[i]
-			if it.Role != "user" || it.Kind != proto.KindText || it.From != "" || it.FullSize > 0 || it.Stored != nil || prompts.ItemSource(it) != nil || contextTagRe.MatchString(it.Text) {
+			if it.Role != "user" || it.Kind != proto.KindText || it.From != "" || it.FullSize > 0 || it.Stored != nil || prompts.ItemSource(it) != nil || contextTagRe.MatchString(it.Text) || slashCommandRe.MatchString(strings.TrimSpace(it.Text)) {
 				continue
 			}
 			pins = append(pins, prompts.RecoveryEntry{Source: fmt.Sprintf("session/%s/%s/item/%s seq=%d", p.MachineID, p.SessionID, it.ID, it.Seq), Text: it.Text})

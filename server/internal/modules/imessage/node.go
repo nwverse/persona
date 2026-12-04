@@ -1,6 +1,7 @@
 package imessage
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/imessagewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -29,12 +31,6 @@ var messagesReader = sync.OnceValue(func() *Reader {
 	return &Reader{Home: home, Via: via, Executable: exe}
 })
 
-// localConnectorStatus is one entry of connector.list.
-type localConnectorStatus struct {
-	ID string `json:"id"`
-	Status
-}
-
 // ServeLocal answers the hub's connector.* RPCs on this computer (imessagewire.LocalConnector).
 func ServeLocal(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	return serveLocalConnector(ctx, messagesReader(), runtime.GOOS == "darwin", method, params)
@@ -52,13 +48,22 @@ func serveLocalConnector(ctx context.Context, r *Reader, mac bool, method string
 		Days   int    `json:"days"` // connector.changes: where the first page starts; connector.search: how far back
 		Keep   string `json:"keep"` // contacts (default) | all
 	}
-	_ = json.Unmarshal(params, &p)
+	if raw := bytes.TrimSpace(params); len(raw) > 0 && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return nil, &rpc.Error{Message: "invalid parameters"}
+		}
+	}
 	if method == "connector.list" {
-		list := []localConnectorStatus{}
+		list := []imessagewire.ReaderEntry{}
 		if mac {
-			list = append(list, localConnectorStatus{ID: ID, Status: r.Status(ctx)})
+			list = append(list, imessagewire.ReaderEntry{ID: ID, ReaderStatus: r.Status(ctx)})
 		}
 		return map[string]any{"connectors": list}, nil
+	}
+	switch method {
+	case "connector.chats", "connector.older", "connector.changes", "connector.search":
+	default:
+		return nil, &rpc.Error{Message: "unknown method " + method}
 	}
 	if p.ID != ID || !mac {
 		return nil, &rpc.Error{Message: "no connector " + p.ID + " on this machine"}
@@ -68,6 +73,8 @@ func serveLocalConnector(ctx context.Context, r *Reader, mac bool, method string
 		if method == "connector.search" {
 			p.Days = 365
 		}
+	} else if p.Days > 36500 {
+		p.Days = 36500
 	}
 	since := time.Now().AddDate(0, 0, -p.Days)
 	var res any
@@ -86,7 +93,7 @@ func serveLocalConnector(ctx context.Context, r *Reader, mac bool, method string
 	}
 	switch {
 	case errors.Is(err, ErrNoPermission):
-		return nil, &rpc.Error{Code: proto.CodeNoPermission, Message: r.Status(ctx).Error}
+		return nil, &rpc.Error{Code: proto.CodeNoPermission, Message: string(r.Status(ctx).Error)}
 	case errors.Is(err, ErrNoChat):
 		return nil, &rpc.Error{Code: proto.CodeNoChat, Message: "no such conversation"}
 	case err != nil:

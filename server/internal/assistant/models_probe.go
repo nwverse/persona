@@ -587,6 +587,9 @@ func (s *Service) providerTest(ctx context.Context, in probeInput) map[string]an
 		out["error"] = i18n.Localize(err, i18n.From(ctx))
 		return out
 	}
+	if warning := claudeAPIWarning(i18n.From(ctx), t.base, t.model); warning != "" {
+		out["api_warning"] = warning
+	}
 	if t.chatAlias != nil && t.api == "chat" {
 		model, err := resolveAPITierAlias(*t.chatAlias, t.model)
 		if err != nil {
@@ -597,6 +600,8 @@ func (s *Service) providerTest(ctx context.Context, in probeInput) map[string]an
 	}
 	if t.api == "chat" {
 		t.effort = chatEffortForModel(t.models, t.model, t.effort)
+	} else if messagesAPI(t.api) {
+		t.effort = messagesEffortForModel(t.models, t.model, t.effort)
 	}
 	if out["model"] = t.model; t.model == "" {
 		out["error"] = i18n.T(i18n.From(ctx), "assistant-models_launchers.err_model_required")
@@ -619,6 +624,8 @@ func (s *Service) providerTest(ctx context.Context, in probeInput) map[string]an
 	}
 	if t.api == "chat" && ai.OmitChatEffort(t.base, t.key, t.model, t.via, t.effort) {
 		t.effort = ""
+	} else if messagesAPI(t.api) && ai.OmitMessagesEffort(proto.MessagesBaseURL(t.base), t.key, t.model, t.via, t.effort) {
+		t.effort = ""
 	}
 	if !ai.ApplyReasoningEffort(payload, t.api, t.model, t.effort) {
 		out["error"] = i18n.T(i18n.From(ctx), "assistant-models.err_effort_unsupported")
@@ -633,13 +640,28 @@ func (s *Service) providerTest(ctx context.Context, in probeInput) map[string]an
 	for {
 		body, _ := json.Marshal(payload)
 		res, err = t.send(ctx, http.MethodPost, t.endpoint(path), body)
-		if err != nil || t.api != "chat" || res.StatusCode != http.StatusBadRequest {
+		if err != nil || res.StatusCode != http.StatusBadRequest || (t.api != "chat" && !messagesAPI(t.api)) {
 			break
 		}
 		raw, readErr := io.ReadAll(io.LimitReader(res.Body, 4096))
 		res.Body.Close()
 		// Recognized machine codes win over compatibility wording and keep their original response for failure().
 		if ai.HasRecognizedErrorCode(raw) {
+			res.Body = io.NopCloser(bytes.NewReader(raw))
+			break
+		}
+		if messagesAPI(t.api) {
+			if readErr == nil && !droppedEffort && (payload["thinking"] != nil || payload["output_config"] != nil) {
+				if rejected, fieldOnly := ai.MessagesRejectsEffort(raw); rejected {
+					ai.RememberMessagesEffortRejection(proto.MessagesBaseURL(t.base), t.key, t.model, t.via, t.effort, fieldOnly)
+					droppedEffort = true
+					delete(payload, "thinking")
+					delete(payload, "output_config")
+					t.effort = "" // the answer did not verify the requested effort
+					s.logf("assistant: messages connection test: gateway rejected thinking/output_config; retrying once without it")
+					continue
+				}
+			}
 			res.Body = io.NopCloser(bytes.NewReader(raw))
 			break
 		}
@@ -1031,6 +1053,7 @@ func parseModelsList(raw []byte) (models []proto.ProviderModel, guessed map[stri
 }
 
 func (s *Service) providerProbeRoutes() {
+	s.handle("POST /api/v1/launchers/api-risk", s.apiRiskRoute())
 	s.handle("POST /api/v1/launchers/test", s.probeRoute(s.providerTest))
 	s.handle("POST /api/v1/launchers/discover", s.probeRoute(s.providerDiscover))
 }

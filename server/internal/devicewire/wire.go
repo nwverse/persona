@@ -293,7 +293,9 @@ type Config struct {
 	NodePackagesProxy string             `json:"node_packages_proxy,omitempty"`
 	DevelopmentTarget *DevelopmentTarget `json:"development_target,omitempty"`
 	PublishedTarget   *DevelopmentTarget `json:"published_target,omitempty"`
-	DevelopmentHold   bool               `json:"development_hold,omitempty"`
+	// ManagerFromGeneration asks independent Managers to follow a verified package for this Hub build.
+	ManagerFromGeneration int64 `json:"manager_from_generation,omitempty"`
+	DevelopmentHold       bool  `json:"development_hold,omitempty"`
 	// LinkPingMS / LinkPingTimeoutMS: the heartbeats of the links and streams, hub.json's link section (0: the
 	// protocol's, link.PingEvery / PingTimeout; tests shorten them). The manager tells Persona Link them too.
 	LinkPingMS        int `json:"link_ping_ms,omitempty"`
@@ -574,6 +576,8 @@ var Routes = []string{
 	"DELETE /api/v1/sessions/{mid}/{sid}/held/{msg}",
 	"GET /api/v1/machines/{mid}/codex/{sid}/takeover",
 	"POST /api/v1/machines/{mid}/codex/{sid}/takeover",
+	"GET /api/v1/machines/{mid}/claude/{sid}/takeover",
+	"POST /api/v1/machines/{mid}/claude/{sid}/takeover",
 	"POST /api/v1/machines/{mid}/reconnect",
 	"PUT /api/v1/machines/{mid}/engine",
 	"GET /api/v1/machines/{mid}/herdr",
@@ -635,22 +639,32 @@ var TransferRoutes = []string{
 
 // MetricsRoutes are the machines' monitoring's routes (internal/devices metrics.go), relayed the same way: every
 // machine's latest sample and its last hour, one machine's history, the token usage (all, one machine's range, the
-// history: the days, the last days by the hour, and by project: usage_projects.go).
+// history: the days, one day by machine and by model, the last days by the hour, and by project: usage_projects.go).
 var MetricsRoutes = []string{
 	"GET /api/v1/metrics",
 	"GET /api/v1/machines/{id}/metrics",
 	"GET /api/v1/machines/{id}/usage",
 	"GET /api/v1/usage",
 	"GET /api/v1/usage/days",
+	"GET /api/v1/usage/day", // one day by machine and by model (usage_day.go)
 	"GET /api/v1/usage/hours",
 	"GET /api/v1/usage/projects",
 	"GET /api/v1/usage/projects/detail",
 }
 
+// The usage dialog's routes (docs/server/usage-windows.md "Account details" and "Refresh now"): the accounts under the
+// email and plan local collectors reported, and Refresh now. The hub relays them for a user's own device only.
+const (
+	UsageDetailsRoute = "GET /api/v1/usage/windows/details"
+	UsageRefreshRoute = "POST /api/v1/usage/windows/refresh"
+)
+
 // UsageRoutes are the subscription usage windows' routes (internal/devices usagewindows.go, docs/server/usage-windows.md),
 // relayed the same way: the manager asks the machines it connects and the account-pool gateways, and merges them.
 var UsageRoutes = []string{
 	"GET /api/v1/usage/windows",
+	UsageDetailsRoute,
+	UsageRefreshRoute,
 }
 
 // AdminUsageRoutes are the admin UI's usage sources page (internal/devices admin_usage.go): the hub relays them from
@@ -666,10 +680,11 @@ var AdminUsageRoutes = []string{
 
 // Error codes that cross the bus (the node's own coded errors go through as they are).
 const (
-	CodeNoDevice       = "no_device"       // the manager has no such machine
-	CodeMachineOffline = "machine_offline" // its node is not connected
-	CodeNodeClosed     = "node_closed"     // the connection to its node dropped during the call
-	CodeDeadline       = "deadline"        // the call's time ran out with the node on it (it may have done it)
+	CodeNoDevice         = "no_device"         // the manager has no such machine
+	CodeMachineOffline   = "machine_offline"   // its node is not connected
+	CodeNodeReconnecting = "node_reconnecting" // the connection to its node just dropped and is reconnecting; nothing was sent
+	CodeNodeClosed       = "node_closed"       // the connection to its node dropped during the call
+	CodeDeadline         = "deadline"          // the call's time ran out with the node on it (it may have done it)
 	// CodeHandoffRefused: secret.stage, or a session.start with a secret_ticket, asked by the hub or another manager:
 	// only the manager that connects the computer makes a hand-off, after its own card (docs/extensions/secret-providers.md).
 	CodeHandoffRefused = "handoff_refused"

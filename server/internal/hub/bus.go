@@ -208,6 +208,8 @@ type busPresence struct {
 	// Features are the loaded built-in modules' flags to expose through the hub hello.
 	Features []string  `json:"features,omitempty"`
 	Since    time.Time `json:"since"`
+	// tasksKernel is the opt-in from the latest accepted snapshot on this connection.
+	tasksKernel bool
 }
 
 // close sends the close frame saying why; the read loop then ends the connection.
@@ -341,7 +343,7 @@ func (h *Hub) serveBus(w http.ResponseWriter, r *http.Request) {
 	// the card up and made the change on a later approval, after the assistant had heard the call failed (#5907). A
 	// devices.file_call's long file copy / zip likewise stops when the hub's caller goes away (#6113). Ordinary
 	// devices.call methods run on: their node may not support cancellation, so stopping the manager would be ambiguous.
-	c.peer.Cancels = map[string]bool{assistantwire.MethodFleetAsk: true, assistantwire.MethodFleetAskPrepared: true, extwire.MethodHubCall: true, devicewire.MethodFileCall: true, devicewire.MethodRetireCall: true, devicewire.MethodReadCall: true}
+	c.peer.Cancels = map[string]bool{assistantwire.MethodFleetAsk: true, assistantwire.MethodFleetAskPrepared: true, extwire.MethodHubCall: true, devicewire.MethodFileCall: true, devicewire.MethodRetireCall: true, devicewire.MethodReadCall: true, devicewire.MethodSSHProbe: true}
 	c.peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
 		return h.busRequest(ctx, c, method, params)
 	}
@@ -556,6 +558,7 @@ func (h *Hub) busAccept(ctx context.Context, c *busConn, p busPresence) error {
 	if old == c {
 		prevPresence = c.presence
 		p.Since = prevPresence.Since
+		p.tasksKernel = prevPresence.tasksKernel
 	}
 	h.bus.current[c.ident.ID] = c
 	c.presence = p
@@ -760,7 +763,7 @@ func (c *busConn) Call(ctx context.Context, method string, params, out any) erro
 	switch {
 	case errors.Is(err, rpc.ErrDropped):
 		return fmt.Errorf("%s: %w", c.ident.ID, errBusDropped)
-	case errors.Is(err, rpc.ErrClosed):
+	case errors.Is(err, rpc.ErrClosed), errors.Is(err, rpc.ErrSuspended):
 		return fmt.Errorf("%s: %w", c.ident.ID, errBusOffline)
 	}
 	return err

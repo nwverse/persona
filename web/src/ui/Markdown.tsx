@@ -409,6 +409,17 @@ function MermaidPending({ code }: { code: string }) {
   );
 }
 
+/** Draws a fenced ```mermaid <pre> via the lazy MermaidBlock chunk, leaving other blocks as plain <pre>. */
+export function MermaidPre({ children }: { children?: React.ReactNode }) {
+  if (codeLanguage(children) !== "mermaid") return <pre>{children}</pre>;
+  const source = textOf(children).replace(/\n$/, "");
+  return (
+    <Suspense fallback={<MermaidPending code={source} />}>
+      <MermaidDiagram code={source} />
+    </Suspense>
+  );
+}
+
 // A formula KaTeX has not drawn yet (it loads when a reply first has one, ui/stream/math.ts): remark-math leaves it as a
 // <code class="math-inline"> / <pre><code class="math-display">, shown as the TeX it was written in. Once KaTeX is in,
 // rehype-katex turns those into formulas before they get here.
@@ -418,14 +429,7 @@ function renderPre(children: React.ReactNode) {
   const code = () => textOf(children).replace(/\n$/, "");
   if (hasClass(codeClass(children), "math-display")) return <div className="whitespace-pre-wrap" data-math-pending="display">{`$$\n${code()}\n$$`}</div>;
   const lang = codeLanguage(children);
-  if (lang === "mermaid") {
-    const source = code();
-    return (
-      <Suspense fallback={<MermaidPending code={source} />}>
-        <MermaidDiagram code={source} />
-      </Suspense>
-    );
-  }
+  if (lang === "mermaid") return <MermaidPre>{children}</MermaidPre>;
   // the assistant's cards (#1850): drawn with the extensions' components; a block that does not read stays code
   if (CARD_LANGUAGES.includes(lang)) return <AssistantCard lang={lang} code={textOf(children)} fallback={<CodeBlock lang={lang}>{children}</CodeBlock>} />;
   return <CodeBlock lang={lang}>{children}</CodeBlock>;
@@ -712,10 +716,23 @@ function componentsFor(mid: string, cwd: string | undefined, readOnly = false): 
 // "Reply animation" off or reduced motion; once streaming ends it is plain Markdown again, without the fade's spans.
 // `lineBreaks`: a reply, read line by line as it was written (#2088, `reply-breaks.ts`): a single line break is one,
 // and steps numbered on from 5 right under a line of text are a list.
-export const Markdown = memo(function Markdown({ text: raw, small, compact, mid, cwd, streaming, fade, lineBreaks, askImages, readOnly, replyItem }: { text: string; small?: boolean; compact?: boolean; mid?: string; cwd?: string; streaming?: boolean; fade?: boolean; lineBreaks?: boolean; askImages?: boolean; readOnly?: boolean; replyItem?: string }) {
+/**
+ * Another text for the Markdown inside it that would draw `source` (a reply's Bilingual translation,
+ * views/chat/ReplyTranslationView.tsx): drawn the same way, with `rehype` after the usual plugins and `components` over
+ * the usual ones; `key` names them for the tree cache. Any other Markdown inside draws its own text.
+ */
+export const MarkdownOverride = createContext<{ source: string; text: string; rehype: PluggableList; components: Components; key: string } | null>(null);
+
+export const Markdown = memo(function Markdown({ text: own, small, compact, mid, cwd, streaming, fade, lineBreaks, askImages, readOnly, replyItem }: { text: string; small?: boolean; compact?: boolean; mid?: string; cwd?: string; streaming?: boolean; fade?: boolean; lineBreaks?: boolean; askImages?: boolean; readOnly?: boolean; replyItem?: string }) {
+  const override = useContext(MarkdownOverride);
+  const over = override?.source === own ? override : null;
+  const raw = over ? over.text : own;
   const inheritedReadOnly = useReadOnlyFile();
   const ro = Boolean(readOnly || inheritedReadOnly);
-  const components = useMemo<Components>(() => (mid ? componentsFor(mid, cwd, ro) : markdownComponents), [mid, cwd, ro]);
+  const components = useMemo<Components>(() => {
+    const base = mid ? componentsFor(mid, cwd, ro) : markdownComponents;
+    return over ? { ...base, ...over.components } : base;
+  }, [mid, cwd, ro, over]);
   const text = useThrottledText(raw, Boolean(streaming));
   const motion = useReplyMotion();
   const wordFade = useWordFade(Boolean(streaming) && motion, Boolean(fade && !streaming) && motion, text);
@@ -739,9 +756,9 @@ export const Markdown = memo(function Markdown({ text: raw, small, compact, mid,
   const images = useReplyImages(wantsReplyImages)?.rehypeReplyImages;
   const picturesContext = useMemo(() => ({ text, ask: Boolean(askImages), mid, cwd, replyItem }), [text, askImages, mid, cwd, replyItem]);
   const rehypePlugins = useMemo<PluggableList>(
-    () => [...(images ? [[images, { local: Boolean(mid) }] as [typeof images, { local: boolean }]] : []), ...(katex ? [katex] : []), ...(highlight ? [highlight] : []), ...(key ? [rehypePathLinks(linkable)] : []), rehypeTableBreaks, rehypeLinkedCode],
+    () => [...(images ? [[images, { local: Boolean(mid) }] as [typeof images, { local: boolean }]] : []), ...(katex ? [katex] : []), ...(highlight ? [highlight] : []), ...(key ? [rehypePathLinks(linkable)] : []), rehypeTableBreaks, rehypeLinkedCode, ...(over ? over.rehype : [])],
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [key, highlight, katex, images, Boolean(mid)],
+    [key, highlight, katex, images, Boolean(mid), over],
   );
   // Keep the first parser (and its paragraph/selection) mounted when a stream settles. Parse the
   // finished text as a whole document so cross-block references and footnotes still resolve.
@@ -754,7 +771,7 @@ export const Markdown = memo(function Markdown({ text: raw, small, compact, mid,
     () =>
       chunks || !markdownCache.on
         ? null
-        : cachedMarkdown(markdownKey(md, `${katex ? "katex" : ""}|${highlight ? "highlight" : ""}|${images ? (mid ? "images:local" : "images") : ""}|${mid && ro ? "ro" : ""}|${key}`, mid, cwd), { children: md, remarkPlugins, rehypePlugins, components, urlTransform: markdownUrl }),
+        : cachedMarkdown(markdownKey(md, `${katex ? "katex" : ""}|${highlight ? "highlight" : ""}|${images ? (mid ? "images:local" : "images") : ""}|${mid && ro ? "ro" : ""}|${key}${over ? over.key : ""}`, mid, cwd), { children: md, remarkPlugins, rehypePlugins, components, urlTransform: markdownUrl }),
     [chunks, md, katex, highlight, images, ro, key, mid, cwd, remarkPlugins, rehypePlugins, components],
   );
   return (

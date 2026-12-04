@@ -25,18 +25,43 @@ var (
 
 const (
 	maxOutboundOptionsPerConnector = 16
+	maxOutboundChannelBytes        = 64
+	maxOutboundRequestKeyBytes     = 200
 	maxOutboundOptionKeyBytes      = 128
+	maxOutboundTargetBytes         = 256
 	maxOutboundResolvedTargetBytes = 256
+	maxOutboundReplyToBytes        = 256
+	maxOutboundSourceAccountBytes  = 128
 	maxOutboundLabelRunes          = 80
 	maxOutboundDetailRunes         = 160
 	maxOutboundResolvedNameRunes   = 120
+	maxOutboundReplyPreviewRunes   = 160
 	maxOutboundReasonRunes         = 200
 	maxOutboundHintRunes           = 200
 	maxOutboundActionBytes         = 200
 	maxOutboundTargetEntries       = 16
 	maxOutboundTargetKeyBytes      = 64
 	maxOutboundTargetValueBytes    = 200
+
+	// outboundCrossChannelReplyMarker replaces a connector-private reply_to
+	// reference when re-probing peer connectors in phase 2 via a plugin-supplied
+	// canonical_target, so a crafted or foreign reply_to (such as an om_ ID) is
+	// never misinterpreted as native to canonical_target.
+	outboundCrossChannelReplyMarker = "cross-channel-reply"
 )
+
+type outboundCandidate struct {
+	conn   connector.Connector
+	sender connector.OutboundSender
+}
+
+type preparedOutboundConnector struct {
+	connectorID     string
+	supported       bool
+	canonicalTarget string
+	replyPreview    string
+	options         []assistantwire.InboxOutboundOption
+}
 
 func outboundChannelFamily(channel string) string {
 	switch strings.TrimSpace(channel) {
@@ -51,27 +76,57 @@ func outboundChannelFamily(channel string) string {
 // every enabled connector declaring CapOutboundSend. A single connector failing
 // or timing out degrades only that connector's option to disabled and never
 // blocks other connectors.
+//
+// When phase 1 yields a single unambiguous canonical_target differing from the
+// requested target, a second phase runs within the same shared 4-second budget
+// only for supported connectors that did not already produce an enabled or
+// resolved option (or emit a canonical_target) in phase 1. Each returned option
+// carries its server-bound DispatchTarget (original target for phase 1,
+// canonical_target for phase 2).
 func (h *Manager) outboundPrepare(ctx context.Context, p assistantwire.InboxOutboundPrepareParams) (assistantwire.InboxOutboundPrepareResult, error) {
-	channel := outboundChannelFamily(p.Channel)
-	target := strings.TrimSpace(p.Target)
+	filterConn := strings.TrimSpace(p.Connector)
+	if filterConn != "" {
+		filterConn = sanitizeOutboundNoSpaceToken(filterConn, maxOutboundChannelBytes)
+		if filterConn == "" {
+			return assistantwire.InboxOutboundPrepareResult{}, errors.New("outbound prepare received invalid connector")
+		}
+	}
+	channel := sanitizeOutboundNoSpaceToken(outboundChannelFamily(p.Channel), maxOutboundChannelBytes)
+	target := sanitizeOutboundCanonicalTarget(p.Target)
 	if channel == "" || target == "" {
-		return assistantwire.InboxOutboundPrepareResult{}, errors.New("outbound prepare requires channel and target")
+		return assistantwire.InboxOutboundPrepareResult{}, errors.New("outbound prepare requires a valid channel and target")
+	}
+	replyTo := strings.TrimSpace(p.ReplyTo)
+	if replyTo != "" {
+		replyTo = sanitizeOutboundReplyTo(replyTo)
+		if replyTo == "" {
+			return assistantwire.InboxOutboundPrepareResult{}, errors.New("outbound prepare received invalid reply_to")
+		}
+	}
+	if p.ReplyInThread && replyTo == "" {
+		return assistantwire.InboxOutboundPrepareResult{}, errors.New("outbound prepare requires reply_to when reply_in_thread is set")
+	}
+	sourceAccount := strings.TrimSpace(p.SourceAccount)
+	if sourceAccount != "" {
+		sourceAccount = sanitizeOutboundSourceAccount(sourceAccount)
+		if sourceAccount == "" {
+			return assistantwire.InboxOutboundPrepareResult{}, errors.New("outbound prepare received invalid source_account")
+		}
 	}
 	if h.connectors == nil {
 		return assistantwire.InboxOutboundPrepareResult{}, nil
 	}
 
-	type candidate struct {
-		conn   connector.Connector
-		sender connector.OutboundSender
-	}
-	var candidates []candidate
+	var candidates []outboundCandidate
 	for _, c := range h.connectors.All() {
 		if c == nil || !h.connectors.Enabled(c.ID()) {
 			continue
 		}
+		if filterConn != "" && c.ID() != filterConn {
+			continue
+		}
 		if s, ok := connector.OutboundSenderOf(c); ok {
-			candidates = append(candidates, candidate{conn: c, sender: s})
+			candidates = append(candidates, outboundCandidate{conn: c, sender: s})
 		}
 	}
 	if len(candidates) == 0 {
@@ -85,37 +140,195 @@ func (h *Manager) outboundPrepare(ctx context.Context, p assistantwire.InboxOutb
 	}
 
 	req := connectorwire.OutboundPrepare{
-		Channel:  channel,
-		Target:   target,
-		Text:     p.Text,
-		Mentions: p.Mentions,
+		Channel:       channel,
+		Target:        target,
+		Text:          p.Text,
+		Mentions:      p.Mentions,
+		ReplyTo:       replyTo,
+		ReplyInThread: p.ReplyInThread,
+		SourceAccount: sourceAccount,
 	}
 
-	perConnector := make([][]assistantwire.InboxOutboundOption, len(candidates))
+	results := make([]preparedOutboundConnector, len(candidates))
 	var wg sync.WaitGroup
 	for i, cand := range candidates {
 		wg.Add(1)
-		go func(idx int, cand candidate) {
+		go func(idx int, cand outboundCandidate) {
 			defer wg.Done()
-			res, err := cand.sender.PrepareOutbound(prepCtx, req)
-			if err != nil {
-				perConnector[idx] = []assistantwire.InboxOutboundOption{degradedOutboundOption(cand.conn, err)}
-				return
-			}
-			if !res.Supported {
-				return
-			}
-			perConnector[idx] = sanitizePreparedOptions(cand.conn, res.Options)
+			results[idx] = invokeOutboundPrepare(prepCtx, cand, req, target, replyTo != "")
 		}(i, cand)
 	}
 	wg.Wait()
 
+	canonicalTargets := collectCanonicalTargets(results)
+	canonicalTarget, conflict := resolveCanonicalTarget(results)
+	if conflict && h != nil && h.opts.Logf != nil {
+		h.logf("extmgr: outbound prepare received conflicting canonical targets; skipping phase 2")
+	}
+	if filterConn == "" && !conflict && canonicalTarget != "" && canonicalTarget != target && prepCtx.Err() == nil {
+		var phase2Idx []int
+		for i, r := range results {
+			if r.supported && r.canonicalTarget == "" && !hasEnabledOrResolvedOption(r.options) {
+				phase2Idx = append(phase2Idx, i)
+			}
+		}
+		if len(phase2Idx) > 0 {
+			phase2Req := req
+			phase2Req.Target = canonicalTarget
+			if phase2Req.ReplyTo != "" {
+				phase2Req.ReplyTo = outboundCrossChannelReplyMarker
+			}
+			var wg2 sync.WaitGroup
+			for _, idx := range phase2Idx {
+				wg2.Add(1)
+				go func(i int) {
+					defer wg2.Done()
+					res2 := invokeOutboundPrepare(prepCtx, candidates[i], phase2Req, canonicalTarget, false)
+					res2.canonicalTarget = ""
+					res2.replyPreview = ""
+					if req.ReplyInThread {
+						for j := range res2.options {
+							if !res2.options[j].Disabled {
+								res2.options[j].Disabled = true
+								res2.options[j].UnavailableReason = "cannot reply inside the original thread across channels"
+								res2.options[j].Hint = ""
+							}
+						}
+					}
+					results[i] = res2
+				}(idx)
+			}
+			wg2.Wait()
+		}
+	}
+
 	var all []assistantwire.InboxOutboundOption
-	for _, opts := range perConnector {
-		all = append(all, opts...)
+	previewsByConn := map[string]string{}
+	for _, r := range results {
+		all = append(all, r.options...)
+		if r.supported && r.replyPreview != "" {
+			previewsByConn[r.connectorID] = r.replyPreview
+		}
 	}
 	sortOutboundOptions(all)
-	return assistantwire.InboxOutboundPrepareResult{Options: all}, nil
+	replyPreview := ""
+	if replyTo != "" && len(previewsByConn) > 0 {
+		for _, opt := range all {
+			if opt.Disabled || (opt.DispatchTarget != "" && opt.DispatchTarget != target) {
+				continue
+			}
+			if preview := previewsByConn[opt.Connector]; preview != "" {
+				replyPreview = preview
+				break
+			}
+		}
+	}
+	return assistantwire.InboxOutboundPrepareResult{
+		Options:            all,
+		ReplyPreview:       replyPreview,
+		CanonicalTargets:   canonicalTargets,
+		HasCapOutboundSend: true,
+	}, nil
+}
+
+func collectCanonicalTargets(results []preparedOutboundConnector) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, r := range results {
+		if !r.supported || r.canonicalTarget == "" || seen[r.canonicalTarget] {
+			continue
+		}
+		seen[r.canonicalTarget] = true
+		out = append(out, r.canonicalTarget)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func invokeOutboundPrepare(ctx context.Context, cand outboundCandidate, req connectorwire.OutboundPrepare, dispatchTarget string, allowPreview bool) preparedOutboundConnector {
+	out, err := cand.sender.PrepareOutbound(ctx, req)
+	if err != nil {
+		return preparedOutboundConnector{
+			connectorID: cand.conn.ID(),
+			options:     []assistantwire.InboxOutboundOption{degradedOutboundOption(cand.conn, err, dispatchTarget)},
+		}
+	}
+	if !out.Supported {
+		return preparedOutboundConnector{connectorID: cand.conn.ID()}
+	}
+	preview := ""
+	if allowPreview {
+		preview = sanitizeOutboundDisplay(out.ReplyPreview, maxOutboundReplyPreviewRunes)
+	}
+	return preparedOutboundConnector{
+		connectorID:     cand.conn.ID(),
+		supported:       true,
+		canonicalTarget: sanitizeOutboundCanonicalTarget(out.CanonicalTarget),
+		replyPreview:    preview,
+		options:         sanitizePreparedOptions(cand.conn, out.Options, dispatchTarget),
+	}
+}
+
+func hasEnabledOrResolvedOption(opts []assistantwire.InboxOutboundOption) bool {
+	for _, opt := range opts {
+		if !opt.Disabled || opt.ResolvedTarget != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveCanonicalTarget(results []preparedOutboundConnector) (string, bool) {
+	canonical := ""
+	for _, r := range results {
+		if !r.supported || r.canonicalTarget == "" || !hasEnabledOrResolvedOption(r.options) {
+			continue
+		}
+		if canonical == "" {
+			canonical = r.canonicalTarget
+		} else if canonical != r.canonicalTarget {
+			return "", true
+		}
+	}
+	return canonical, false
+}
+
+// outboundMessageChat performs a bounded, strictly fail-closed read-only lookup
+// of the owning chat for a replied-to message through a built-in connector
+// implementing MessageChatReader.
+func (h *Manager) outboundMessageChat(ctx context.Context, p assistantwire.InboxMessageChatParams) (assistantwire.InboxMessageChatResult, error) {
+	source := sanitizeOutboundNoSpaceToken(p.Source, maxOutboundChannelBytes)
+	if source == "" || !p.Identity.Valid() {
+		return assistantwire.InboxMessageChatResult{}, errors.New("outbound message chat lookup requires a valid source and identity")
+	}
+	replyTo := sanitizeOutboundReplyTo(p.ReplyTo)
+	if replyTo == "" {
+		return assistantwire.InboxMessageChatResult{}, errors.New("outbound message chat lookup received invalid reply_to")
+	}
+	if h.connectors == nil || !h.connectors.Enabled(source) {
+		return assistantwire.InboxMessageChatResult{}, nil
+	}
+	reader, ok := connector.MessageChatReaderOf(h.connectorOf(source))
+	if !ok {
+		return assistantwire.InboxMessageChatResult{}, nil
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, outboundPrepareTimeout)
+	defer cancel()
+	chatTarget, found, err := reader.MessageChat(lookupCtx, string(p.Identity), replyTo)
+	if err != nil {
+		return assistantwire.InboxMessageChatResult{}, err
+	}
+	if !found {
+		return assistantwire.InboxMessageChatResult{}, nil
+	}
+	cleanTarget := sanitizeOutboundCanonicalTarget(chatTarget)
+	if cleanTarget == "" {
+		return assistantwire.InboxMessageChatResult{}, nil
+	}
+	return assistantwire.InboxMessageChatResult{
+		Target: cleanTarget,
+		Found:  true,
+	}, nil
 }
 
 // outboundSend dispatches one owner-approved message strictly to the single
@@ -123,15 +336,41 @@ func (h *Manager) outboundPrepare(ctx context.Context, p assistantwire.InboxOutb
 // identity on failure.
 func (h *Manager) outboundSend(ctx context.Context, p assistantwire.InboxOutboundSendParams) (assistantwire.InboxOutboundSendResult, error) {
 	connID := strings.TrimSpace(p.Connector)
-	optKey := strings.TrimSpace(p.OptionKey)
-	reqKey := strings.TrimSpace(p.RequestKey)
-	channel := outboundChannelFamily(p.Channel)
-	target := strings.TrimSpace(p.Target)
+	optKey := sanitizeOutboundOptionKey(p.OptionKey)
+	reqKey := sanitizeOutboundNoSpaceToken(p.RequestKey, maxOutboundRequestKeyBytes)
+	channel := sanitizeOutboundNoSpaceToken(outboundChannelFamily(p.Channel), maxOutboundChannelBytes)
+	target := sanitizeOutboundCanonicalTarget(p.Target)
 	if connID == "" || optKey == "" || reqKey == "" || channel == "" || target == "" || strings.TrimSpace(p.Text) == "" {
 		return assistantwire.InboxOutboundSendResult{
 			Outcome: connectorwire.OutboundOutcomeRefused,
-			Reason:  "outbound send requires connector, option_key, request_key, channel, target and text",
+			Reason:  "outbound send requires valid connector, option_key, request_key, channel, target and text",
 		}, nil
+	}
+	replyTo := strings.TrimSpace(p.ReplyTo)
+	if replyTo != "" {
+		replyTo = sanitizeOutboundReplyTo(replyTo)
+		if replyTo == "" {
+			return assistantwire.InboxOutboundSendResult{
+				Outcome: connectorwire.OutboundOutcomeRefused,
+				Reason:  "outbound send received invalid reply_to",
+			}, nil
+		}
+	}
+	if p.ReplyInThread && replyTo == "" {
+		return assistantwire.InboxOutboundSendResult{
+			Outcome: connectorwire.OutboundOutcomeRefused,
+			Reason:  "outbound send requires reply_to when reply_in_thread is set",
+		}, nil
+	}
+	resolvedTarget := strings.TrimSpace(p.ResolvedTarget)
+	if resolvedTarget != "" {
+		resolvedTarget = sanitizeOutboundToken(resolvedTarget, maxOutboundResolvedTargetBytes)
+		if resolvedTarget == "" {
+			return assistantwire.InboxOutboundSendResult{
+				Outcome: connectorwire.OutboundOutcomeRefused,
+				Reason:  "outbound send received invalid resolved_target",
+			}, nil
+		}
 	}
 	if h.connectors == nil || !h.connectors.Enabled(connID) {
 		return assistantwire.InboxOutboundSendResult{
@@ -156,9 +395,11 @@ func (h *Manager) outboundSend(ctx context.Context, p assistantwire.InboxOutboun
 		OptionKey:      optKey,
 		Channel:        channel,
 		Target:         target,
-		ResolvedTarget: sanitizeOutboundToken(p.ResolvedTarget, maxOutboundResolvedTargetBytes),
+		ResolvedTarget: resolvedTarget,
 		Text:           p.Text,
 		Mentions:       p.Mentions,
+		ReplyTo:        replyTo,
+		ReplyInThread:  p.ReplyInThread,
 	})
 	if err != nil {
 		return assistantwire.InboxOutboundSendResult{
@@ -182,7 +423,7 @@ func (h *Manager) outboundSend(ctx context.Context, p assistantwire.InboxOutboun
 	return out, nil
 }
 
-func degradedOutboundOption(c connector.Connector, err error) assistantwire.InboxOutboundOption {
+func degradedOutboundOption(c connector.Connector, err error, dispatchTarget string) assistantwire.InboxOutboundOption {
 	connID := c.ID()
 	label := sanitizeOutboundDisplay(c.Name(), maxOutboundLabelRunes)
 	if label == "" {
@@ -207,17 +448,19 @@ func degradedOutboundOption(c connector.Connector, err error) assistantwire.Inbo
 		Label:             label,
 		Identity:          identity,
 		ChatScope:         connectorwire.OutboundChatScopeUnknown,
+		DispatchTarget:    sanitizeOutboundCanonicalTarget(dispatchTarget),
 		Disabled:          true,
 		UnavailableReason: reason,
 	}
 }
 
-func sanitizePreparedOptions(c connector.Connector, raw []connectorwire.OutboundOption) []assistantwire.InboxOutboundOption {
+func sanitizePreparedOptions(c connector.Connector, raw []connectorwire.OutboundOption, dispatchTarget string) []assistantwire.InboxOutboundOption {
 	connID := c.ID()
 	fallbackLabel := sanitizeOutboundDisplay(c.Name(), maxOutboundLabelRunes)
 	if fallbackLabel == "" {
 		fallbackLabel = connID
 	}
+	cleanDispatch := sanitizeOutboundCanonicalTarget(dispatchTarget)
 	limit := min(len(raw), maxOutboundOptionsPerConnector)
 	seen := make(map[string]struct{}, limit)
 	out := make([]assistantwire.InboxOutboundOption, 0, limit)
@@ -246,6 +489,7 @@ func sanitizePreparedOptions(c connector.Connector, raw []connectorwire.Outbound
 			Detail:            sanitizeOutboundDisplay(opt.Detail, maxOutboundDetailRunes),
 			Identity:          opt.Identity,
 			ChatScope:         scope,
+			DispatchTarget:    cleanDispatch,
 			ResolvedTarget:    sanitizeOutboundToken(opt.ResolvedTarget, maxOutboundResolvedTargetBytes),
 			ResolvedName:      sanitizeOutboundDisplay(opt.ResolvedName, maxOutboundResolvedNameRunes),
 			Disabled:          opt.Disabled,
@@ -281,15 +525,9 @@ func sortOutboundOptions(opts []assistantwire.InboxOutboundOption) {
 	})
 }
 
-func isUnsafeOutboundBidi(r rune) bool {
-	return r == 0x061C || r == 0x200E || r == 0x200F ||
-		(r >= 0x202A && r <= 0x202E) ||
-		(r >= 0x2066 && r <= 0x2069)
-}
-
 // stripUnsafeOutboundDisplay removes ANSI/CSI/OSC escape sequences, C0/C1
-// control characters, Unicode BiDi controls, line/paragraph separators, and
-// invalid UTF-8 bytes from untrusted plugin-supplied display strings.
+// control characters, Unicode Cf format/BiDi/zero-width controls, line/paragraph
+// separators, and invalid UTF-8 bytes from untrusted plugin-supplied display strings.
 func stripUnsafeOutboundDisplay(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
@@ -340,7 +578,7 @@ func stripUnsafeOutboundDisplay(s string) string {
 			b.WriteByte(' ')
 			continue
 		}
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || isUnsafeOutboundBidi(r) {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || unicode.Is(unicode.Cf, r) {
 			continue
 		}
 		b.WriteRune(r)
@@ -360,17 +598,55 @@ func sanitizeOutboundDisplay(s string, maxRunes int) string {
 	return clean
 }
 
-func sanitizeOutboundOptionKey(raw string) string {
-	key := strings.TrimSpace(raw)
-	if key == "" || len(key) > maxOutboundOptionKeyBytes || !utf8.ValidString(key) {
+func sanitizeOutboundNoSpaceToken(raw string, maxBytes int) string {
+	val := strings.TrimSpace(raw)
+	if val == "" || len(val) > maxBytes || !utf8.ValidString(val) {
 		return ""
 	}
-	for _, r := range key {
-		if r <= 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || unicode.IsSpace(r) || r == 0x2028 || r == 0x2029 || isUnsafeOutboundBidi(r) {
+	for _, r := range val {
+		if r <= 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || unicode.IsSpace(r) || r == 0x2028 || r == 0x2029 || unicode.Is(unicode.Cf, r) {
 			return ""
 		}
 	}
-	return key
+	return val
+}
+
+func sanitizeOutboundOptionKey(raw string) string {
+	return sanitizeOutboundNoSpaceToken(raw, maxOutboundOptionKeyBytes)
+}
+
+func sanitizeOutboundReplyTo(raw string) string {
+	return sanitizeOutboundPathSafeToken(raw, maxOutboundReplyToBytes)
+}
+
+func sanitizeOutboundSourceAccount(raw string) string {
+	return sanitizeOutboundPathSafeToken(raw, maxOutboundSourceAccountBytes)
+}
+
+// sanitizeOutboundPathSafeToken strictly validates identifier tokens that may
+// enter URL paths, query strings, CLI flags, or connector dispatch targets,
+// rejecting leading '-', control/whitespace/BiDi/Cf characters, path separators,
+// dot/dot-dot traversal, and URL query/fragment/percent delimiters.
+func sanitizeOutboundPathSafeToken(raw string, maxBytes int) string {
+	val := sanitizeOutboundNoSpaceToken(raw, maxBytes)
+	if val == "" || val == "." || strings.Contains(val, "..") || strings.HasPrefix(val, "-") {
+		return ""
+	}
+	for i := 0; i < len(val); i++ {
+		switch val[i] {
+		case '/', '\\', '?', '#', '%':
+			return ""
+		}
+	}
+	return val
+}
+
+// sanitizeOutboundCanonicalTarget strictly validates conversation targets and
+// plugin-supplied canonical_target values, rejecting control/whitespace/BiDi
+// characters, path separators, dot-dot traversal, and URL query/fragment/
+// percent delimiters.
+func sanitizeOutboundCanonicalTarget(raw string) string {
+	return sanitizeOutboundPathSafeToken(raw, maxOutboundTargetBytes)
 }
 
 // sanitizeOutboundRecallAction enforces a strict non-gate action token
@@ -407,7 +683,7 @@ func sanitizeOutboundToken(raw string, maxBytes int) string {
 		return ""
 	}
 	for _, r := range val {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == 0x2028 || r == 0x2029 || isUnsafeOutboundBidi(r) {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || r == 0x2028 || r == 0x2029 || unicode.Is(unicode.Cf, r) {
 			return ""
 		}
 	}

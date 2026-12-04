@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_task
+
 package assistant
 
 import (
@@ -467,7 +469,7 @@ func TestTaskStalledDoesNotStopAliveBackgroundWorkflowOrTasks(t *testing.T) {
 			row.Workflows = []proto.Workflow{
 				{
 					RunID: "wf_a", TaskID: "wa", Name: "audit-a", Status: proto.WorkflowRunning, Running: true,
-					Phase: phase1, PhaseIndex: idx1, AgentsStarted: done1 + 2, AgentsDone: done1,
+					Phase: proto.WorkflowPhase(phase1), PhaseIndex: idx1, AgentsStarted: done1 + 2, AgentsDone: done1,
 					StartedAt: base, UpdatedAt: now,
 				},
 				{

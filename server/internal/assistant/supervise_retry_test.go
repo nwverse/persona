@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -86,7 +88,7 @@ func TestDigestKeptWhenRelayUnreadable(t *testing.T) {
 	idle.Status = proto.StatusIdle
 	f.setSessions("server", idle)
 	s.drainRelays("server", []proto.Session{idle})
-	waitFor(t, "the message", func() bool { return len(f.notices()) == 1 })
+	waitFor(t, "the message", func() bool { return len(f.notices()) == 1 && s.queuedFor("conv1") == 0 })
 	if n := f.notices()[0]; !strings.Contains(n, "任务「甲」") {
 		t.Fatalf("message:\n%s", n)
 	}

@@ -1,11 +1,14 @@
-// Machines: every computer's CPU / memory / network now and over the last hour (docs/server/machines.md), as Insight Cards. "Add computer"
-// (feature machines_add) adds one from here, and a computer waiting to be confirmed (trust pending) says so on its card.
+// Resources (#21789; the Machines page, renamed): first how much is being used (ResourcesSummary: today's tokens, the
+// computers' CPU and memory together, the subscription quotas left), then each in its section: token usage
+// (TokenSection), every computer's CPU / memory / network now and over the last hour as Insight Cards
+// (docs/server/machines.md), and the quota cards (UsagePanel). "Add computer" (feature machines_add) adds one from here,
+// and a computer waiting to be confirmed (trust pending) says so on its card.
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
 import { storedValue, storeValue } from "../lib/compatibility";
 import { lazyPage } from "../lib/lazy-page";
 import { useScrollMemory } from "../lib/scroll-memory";
 import { openUsageMap, takeUsageFocus } from "../lib/usage-map-link";
-import { alertLabel, concernOf, launcherFailing, loadDefinition, machineAlerts, orderMachines, type AlertKind, type LauncherHealthRecord } from "../lib/machine-alerts";
+import { alertLabel, concernOf, healthRecordKey, launcherFailing, loadDefinition, machineAlerts, orderMachines, type AlertKind, type LauncherHealthRecord } from "../lib/machine-alerts";
 import { t as tr } from "../i18n";
 import { canAddComputer, isPending, machineErrorText, neverConnected } from "../lib/add-computer";
 import { api, enc, errorText } from "../lib/api";
@@ -23,6 +26,7 @@ import { classifyConnection } from "../lib/node-health";
 import { href, navigate, onLinkClick, useRoute, type Route } from "../lib/router";
 import { hostedManagerAttention, hostedManagersForMachine, offlineManagerOf, useRoster, type Manager } from "../lib/managers";
 import { useMachineMetrics } from "../lib/machine-metrics";
+import { BUILTIN_MANAGER, chooseManager } from "../lib/manager-choice";
 import { offlineHandoffAgents } from "../lib/machine-handoff";
 import { onHubEvent, useStore } from "../lib/store";
 import { useFullAgentSessions } from "../lib/sessions";
@@ -42,10 +46,19 @@ import { Segmented } from "./assistant/parts";
 export { Spark } from "./machines/MachineMetricsSummary";
 import { useScopedMachines, useScopedTodos } from "../lib/current-assistant";
 import { t } from "../i18n";
-import { addTokens, formatTokens, hitRate, percentText, totalTokens, type UsageTokens } from "../lib/tokens";
+import { ResourcesSummary, type ResourcesSection } from "./machines/ResourcesSummary";
+import { scrollBehavior } from "../ui/stream/motion";
 
 const MachineDetail = lazyPage(() => import("./machines/MachineDetail").then(m => m.MachineDetail));
 const ResourcesPanel = lazyPage(() => import("./machines/ResourcesPanel").then((m) => m.ResourcesPanel));
+// the page's sections under the cards: in chunks of their own, read when the page opens
+const TokenSection = lazy(() => import("./machines/TokenSection"));
+const UsagePanel = lazy(() => import("./UsagePopover").then((m) => ({ default: m.UsagePanel })));
+
+/** Brings a section of the page into view (a card's title, or a link from elsewhere with `resourcesSection`). */
+function showSection(s: ResourcesSection) {
+  document.getElementById(`resources-${s}`)?.scrollIntoView?.({ block: "start", behavior: scrollBehavior() });
+}
 
 // The cloud servers no computer is linked to (docs/design/machine-cloud-ops.md "The web"): its own chunk, loaded only
 // once the providers list says a provider is enabled.
@@ -95,6 +108,15 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
     setView(v);
   };
   const [sheet, setSheet] = useState<{ mid: string; kind: Exclude<AlertKind, "disk"> } | null>(null);
+  // a link that opens a section (the token calendar's line, the quota popover's "View in Resources"): once laid out
+  useEffect(() => {
+    const asked = route.name === "machines" ? (history.state?.resourcesSection as ResourcesSection | undefined) : undefined;
+    if (!asked) return;
+    const id = requestAnimationFrame(() => showSection(asked));
+    history.replaceState({ ...history.state, resourcesSection: undefined }, "");
+    return () => cancelAnimationFrame(id);
+  }, [route.name]);
+  const openMachine = useCallback((mid: string) => navigate({ name: "machine", mid }), []);
   useEffect(() => {
     if (route.name !== "machines") return;
     const req = takeUsageFocus();
@@ -211,8 +233,16 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
         {machines.length > 0 && canAdd && add}
       </header>
       <FleetScroll view={view}>
-        <div className={cx("mx-auto px-5 pt-3 sm:px-8", fleetWidth)}>
-          <div className="machine-views w-fit max-w-full">
+        <div className="mx-auto max-w-[1560px] px-5 pt-4 pb-10 sm:px-8">
+        <ResourcesSummary machines={machines} metrics={metrics ?? undefined} onSection={showSection} onMachine={openMachine} />
+        <div className="rs-section" id="resources-tokens">
+          <h2>{t("tokencalendar.title")}</h2>
+        </div>
+        <Suspense fallback={<Loading />}><TokenSection /></Suspense>
+        <div className="rs-section" id="resources-computers">
+          <h2>{t("machines.res_computers")}</h2>
+          {machines.length > 0 && <span className="rs-meta">{t("machines.res_online", { online: machines.filter((m) => m.online).length, total: machines.length })}</span>}
+          <div className="rs-end machine-views w-fit max-w-full">
             <Segmented<MachinesView> compact wrap value={view} onChange={chooseView} label={t("machines.view_label")} options={[
               { v: "cards", label: t("machines.view_cards") },
               ...(machines.length > 1 ? [{ v: "capabilities" as const, label: t("machines.view_capabilities") }] : []),
@@ -221,8 +251,7 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
           </div>
         </div>
         {/* two columns, three on a wide screen: the cards used to stop at 1000px and leave half a wide window empty; a full-row item takes col-span-full, since md:col-span-2 alone leaves a third of the row to the next card */}
-        <div className={cx("mx-auto grid grid-cols-1 gap-3 px-5 py-6 sm:px-8", fleetWidth, machines.length !== 1 && "md:grid-cols-2 2xl:grid-cols-3")}>
-          {fleetView && machines.length > 1 && <TodayTokens machines={machines} metrics={metrics} />}
+        <div className={cx("grid grid-cols-1 gap-3", machines.length === 1 ? fleetWidth : "md:grid-cols-2 2xl:grid-cols-3")}>
           {view === "resources" && <div className="col-span-full"><Suspense fallback={<Loading />}><ResourcesPanel /></Suspense></div>}
           {fleetView && !metrics && !error && (!loaded || machines.length > 0) && <Loading />}
           {/* a failed refresh says so even with the last numbers on screen (iOS / Android keep their notice up) */}
@@ -281,9 +310,19 @@ export function Machines({ onToggleSidebar }: { onToggleSidebar: () => void }) {
             <Suspense fallback={null}><CloudUnbound machines={machines} /></Suspense>
           )}
         </div>
+        <div className="rs-section" id="resources-quotas">
+          <h2>{t("machines.res_quotas")}</h2>
+        </div>
+        <div className="rounded-card bg-surface p-3 shadow-card">
+          <Suspense fallback={<Loading />}><UsagePanel inPage onClose={NOOP} /></Suspense>
+        </div>
+        </div>
       </FleetScroll>
       <AlertSheetHost sheet={sheet} machines={machines} metrics={metrics} sessions={full.sessions} known={known} records={records} launcherIssues={launcherIssues} roster={roster} onKind={openAlert} onClose={() => setSheet(null)} onReconnect={reconnect} />
-      <AddComputer open={!!adding} again={adding?.again} onClose={() => setAdding(null)} />
+      <AddComputer open={!!adding} again={adding?.again} onClose={() => setAdding(null)} onSSHAdded={() => {
+        if (roster) chooseManager(BUILTIN_MANAGER);
+        if (view !== "cards") chooseView("cards");
+      }} />
       {helping && <HelpDialog topic="add_computer" machine="" step={null} onClose={() => setHelping(false)} onAction={() => {}} />}
     </div>
   );
@@ -322,7 +361,7 @@ type CardProps = {
 type AgentsKnown = "yes" | "loading" | "failed";
 
 // One computer's card. It is memoized and gets its own computer's agents as numbers: a change to another computer's
-// agents leaves its props as they were, so it (and its Stat, Spark, MachineDeploy) does not render again. Nor does a
+// agents leaves its props as they were, so it (and its Spark, MachineDeploy) does not render again. Nor does a
 // machines push that only moved last_seen on (sameCard).
 const MachineCard = memo(function MachineCard({ m, onlyComputer, index, metrics: mm, hub, route, canAdd, answering, onReconnect, onAnswer, onAddAgain, managerOffline, hostedManagers, agents, working, needsYou, waitingSid, known, launcherIssues, onAlert, cloud }: CardProps) {
   const detail = { name: "machine" as const, mid: m.id };
@@ -337,7 +376,7 @@ const MachineCard = memo(function MachineCard({ m, onlyComputer, index, metrics:
   const alerts = machineAlerts({ machine: m, metrics: mm, launchers: launcherIssues, managerOffline: !!managerOffline }).filter((a) => a.kind !== "mismatch" && a.kind !== "deploy_failed");
   const versions = [m.claude_version && `claude ${m.claude_version}`, m.herdr_version && `herdr ${m.herdr_version}`].filter(Boolean).join(" · ");
   return (
-    <section onClick={(e) => openFromCard(e, detail)} className="cursor-pointer overflow-hidden rounded-card bg-surface shadow-card card-interactive" style={{ animation: `fade-up 420ms ${EASE} ${index * 60}ms both` }}>
+    <section data-machine-card onClick={(e) => openFromCard(e, detail)} className="cursor-pointer overflow-hidden rounded-card bg-surface shadow-card card-interactive" style={{ animation: `fade-up 420ms ${EASE} ${index * 60}ms both` }}>
       <div className="flex items-start gap-3 px-4 pt-3.5">
         <span className={cx("flex size-9 shrink-0 items-center justify-center rounded-[9px]", m.online ? "bg-field text-ink-2" : "bg-inset text-ink-3")}>
           <Icon name="machine" size={16} />
@@ -372,7 +411,7 @@ const MachineCard = memo(function MachineCard({ m, onlyComputer, index, metrics:
           {needsYou !== undefined && needsYou > 0 && (
             <a href={href(waiting)} onClick={(e) => onLinkClick(e, waiting)}
               className="inline-flex min-h-11 shrink-0 items-center rounded-control focus-visible:outline-accent">
-              <span className="whitespace-nowrap rounded-full bg-field px-2 py-1 text-submeta font-medium text-attention">
+              <span className="whitespace-nowrap rounded-full bg-field px-2 py-1 text-submeta font-medium text-status-needs-ink">
                 {stateCount("needs_you", needsYou)}
               </span>
             </a>
@@ -560,9 +599,8 @@ function useLauncherHealth(): { list: LauncherHealthRecord[]; merge: (records: L
   const merge = useCallback((records: LauncherHealthRecord[]) => {
     if (!records.length) return;
     setList((now) => {
-      const key = (r: LauncherHealthRecord) => `${r.machine}\u0000${r.launcher}`;
-      const next = new Map(now.map((r) => [key(r), r]));
-      for (const r of records) next.set(key(r), r);
+      const next = new Map(now.map((r) => [healthRecordKey(r), r]));
+      for (const r of records) next.set(healthRecordKey(r), r);
       return [...next.values()];
     });
   }, []);
@@ -578,7 +616,7 @@ function useLauncherHealth(): { list: LauncherHealthRecord[]; merge: (records: L
     const stop = visiblePoll(load, 60_000, documentPage);
     const off = onHubEvent("launcher_health", (msg) => {
       const record = (msg as { record?: LauncherHealthRecord }).record;
-      if (record?.machine && record.launcher) merge([record]);
+      if (record?.machine && (record.channel || record.launcher)) merge([record]);
     });
     return () => {
       dead = true;
@@ -646,53 +684,3 @@ function openFromCard(e: React.MouseEvent<HTMLElement>, to: Route) {
   navigate(to);
 }
 
-// Today's tokens across the computers (#4973): the total, every token per minute now, the cache hit rate, each
-// computer's share in shades of the text ink (the four kinds' colors are the charts').
-function TodayTokens({ machines, metrics }: { machines: Machine[]; metrics: MachineMetrics[] | null }) {
-  const shares = machines
-    .map((m) => ({ id: m.id, name: m.name, usage: metrics?.find((x) => x.machine_id === m.id)?.usage }))
-    .filter((s): s is { id: string; name: string; usage: NonNullable<MachineMetrics["usage"]> } => !!s.usage);
-  if (!shares.length) return null;
-  const today = shares.reduce<UsageTokens>((a, s) => addTokens(a, s.usage.today), {});
-  const all = totalTokens(today);
-  const ranked = shares.filter((s) => totalTokens(s.usage.today) > 0).sort((a, b) => totalTokens(b.usage.today) - totalTokens(a.usage.today));
-  const shade = (i: number) => Math.max(0.85 - i * 0.2, 0.2);
-  return (
-    <section className="rounded-card bg-surface px-4 py-3 shadow-card col-span-full" data-testid="machines-tokens">
-      <h2 className="text-[13px] font-medium text-ink">{t("machines-usage.today_title")}</h2>
-      <div className="mt-2 flex flex-wrap items-end gap-x-8 gap-y-2">
-        <Stat label={t("machines-usage.total")} value={formatTokens(all)} />
-        <Stat label={t("machines-usage.now")} value={t("machines-usage.per_minute_value", { n: formatTokens(shares.reduce((a, s) => a + s.usage.per_minute, 0)) })} />
-        <Stat label={t("machines-usage.hit_rate_title")} value={percentText(hitRate(today))} />
-        {all > 0 && (
-          <div className="min-w-[220px] flex-1 pb-1">
-            <div className="flex h-2 gap-0.5 overflow-hidden rounded-full" aria-hidden>
-              {ranked.map((s, i) => (
-                <div key={s.id} className="h-2 bg-ink" style={{ flexGrow: totalTokens(s.usage.today), opacity: shade(i) }} />
-              ))}
-            </div>
-            <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-0.5 text-[11.5px]">
-              {ranked.map((s, i) => (
-                <span key={s.id} className="flex items-center gap-1 whitespace-nowrap">
-                  <span aria-hidden className="inline-block size-2 rounded-full bg-ink" style={{ opacity: shade(i) }} />
-                  <span className="text-ink-2">{s.name}</span>
-                  <span className="text-ink-3 tabular-nums">{formatTokens(totalTokens(s.usage.today))}</span>
-                </span>
-              ))}
-            </div>
-          </div>
-        )}
-      </div>
-    </section>
-  );
-}
-
-function Stat({ label, value, sub, warn }: { label: string; value: string; sub?: string; warn?: boolean }) {
-  return (
-    <div className="min-w-0">
-      <div className="text-[11px] text-ink-3">{label}</div>
-      <div className={cx("font-mono text-[18px] leading-tight font-medium tabular-nums", warn ? "text-red" : "text-ink")}>{value}</div>
-      {sub && <div className="truncate text-[10.5px] text-ink-3">{sub}</div>}
-    </div>
-  );
-}

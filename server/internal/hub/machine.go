@@ -105,6 +105,7 @@ type Machine struct {
 
 	lastSeq     map[string]int // session id -> latest cursor within its history
 	lastHistory map[string]string
+	readSched   readPriorityGate // per-machine foreground read/watch priority over bulk backfill
 	// derived: a computer only a member hub has in hub.json; the center reaches it through that hub.
 	derived bool
 
@@ -213,6 +214,7 @@ func (m *Machine) setKind(kind string) { m.kindNow.Store(&kind) }
 
 func (m *Machine) snapshot() proto.Machine {
 	computer, browser, iphone := m.hub.extrasOf(m) // before m.mu: it takes it
+	desktop := m.hub.desktopOf(m)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	warm := m.warmLocked(time.Now())
@@ -255,7 +257,19 @@ func (m *Machine) snapshot() proto.Machine {
 		s.EngineHosts, s.EngineDefault = c.Hosts, c.Default
 	}
 	s.Computer, s.Browser, s.IPhone = computer, browser, iphone // the system is in the manager's report (its monitoring)
+	s.Desktop = desktop
 	return s
+}
+
+// desktopOf is machine m's Linux desktop (VNC, #18142) as the manager reports it, nil when it reports none.
+func (h *Hub) desktopOf(m *Machine) *proto.Desktop {
+	d := h.extReport().Machines[m.cfg.ID].Desktop
+	if d == nil {
+		return nil
+	}
+	cp := *d
+	cp.SecurityTypes = slices.Clone(d.SecurityTypes)
+	return &cp
 }
 
 // canDeployLocked is whether the manager can update the machine's node from here, before it said (its own rules,
@@ -723,6 +737,7 @@ func (m *Machine) syncWatchOnce(ctx context.Context, id string) bool {
 	}
 	ctx, cancel := context.WithTimeout(ctx, watchCallTimeout)
 	defer cancel()
+	defer m.hub.enterForegroundRead(m)()
 	err := m.call(ctx, method, params, nil)
 	next := nodeUnwatched
 	switch {
@@ -878,12 +893,13 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 			Error     string `json:"error"`
 			Control   bool   `json:"control"`
 			Taken     bool   `json:"taken"`
+			TakenBack bool   `json:"taken_back"` // someone at the computer took a fitted terminal back
 		}
 		if json.Unmarshal(params, &p) != nil {
 			return
 		}
 		if p.Control {
-			m.hub.terminalControlEnded(m.cfg.ID, p.SessionID, p.Error, p.Taken)
+			m.hub.terminalControlEndedBy(m.cfg.ID, p.SessionID, p.Error, p.Taken, p.TakenBack)
 		} else {
 			m.hub.terminalEnded(m.cfg.ID, p.SessionID, p.Error, nil)
 		}

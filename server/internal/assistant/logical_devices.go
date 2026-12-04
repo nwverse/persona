@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type logicalConversationStore interface {
@@ -47,11 +48,14 @@ type logicalSwitchStore interface {
 	PutConversationHandoff(context.Context, string, string, string, json.RawMessage) error
 	ConversationPreparation(context.Context, string, string, string) (json.RawMessage, bool, error)
 	ConversationPendingHandoff(context.Context, string, string, string) (json.RawMessage, error)
-	ClaimConversationPreparation(context.Context, string, string, string) (bool, error)
+	ClearConversationPreparedSupervision(context.Context, string, string, string) error
+	ClaimConversationPreparation(context.Context, string, string, string, string) (bool, error)
 	ConversationPreparedSession(context.Context, string, string, string, string, int64) (string, error)
 	ResolveConversationPreparation(context.Context, string, string, string, string, string) error
 	ConversationUnresolvedInput(context.Context, string, string) (*db.ConversationInput, error)
 	ConversationInputPending(context.Context, string, string) (bool, error)
+	// ConversationsWithPendingInput is ConversationInputPending for every conversation at once (logicalSweep, #22290).
+	ConversationsWithPendingInput(context.Context) (map[[2]string]bool, error)
 	AcceptIdleConversationSwitch(context.Context, string, string, string, int64) (bool, error)
 	CancelConversationSwitch(context.Context, string, string, string, int64, string) (bool, error)
 	NoteConversationSwitchError(context.Context, string, string, string, string) error
@@ -176,18 +180,7 @@ func (s *Service) nodeSessionNoDB(machine, session string) (proto.Session, bool)
 			if machine != c.MachineID || session != c.SessionID {
 				return proto.Session{}, false
 			}
-			if a, active := c.Active(); active {
-				row, found := ld.Devices.Session(a.MachineID, a.SessionID)
-				if !found {
-					row = proto.Session{Status: proto.StatusOffline, Assistant: true, LogicalPlaceholder: true}
-				}
-				row.MachineID, row.SessionID = c.MachineID, c.SessionID
-				if c.Epoch > 1 {
-					row.Rev = c.Revision
-				}
-				return row, true
-			}
-			return proto.Session{}, false
+			return ld.logicalRow(c, false)
 		}
 	}
 	return ld.Devices.Session(machine, session)
@@ -466,6 +459,36 @@ func (s *Service) notedSpaceForIDs(ctx context.Context, ids []string, existingSp
 	return best, found
 }
 
+func (d *logicalDevices) logicalRow(c *db.LogicalConversation, resolveSpace bool) (proto.Session, bool) {
+	a, ok := c.Active()
+	if !ok {
+		return proto.Session{}, false
+	}
+	row, found := d.Devices.Session(a.MachineID, a.SessionID)
+	if !found {
+		row = proto.Session{Status: proto.StatusOffline, Assistant: true, LogicalPlaceholder: true}
+	}
+	row.MachineID, row.SessionID = c.MachineID, c.SessionID
+	if a.MachineID != "" && !d.s.physicalSameMachine(a.MachineID, c.MachineID) {
+		execMachine := a.MachineID
+		if canonical := d.Devices.Canonical(a.MachineID); canonical != "" {
+			execMachine = canonical
+		}
+		row.SetExecutionMachineID(wireids.MachineID(execMachine))
+	} else {
+		row.SetExecutionMachineID("")
+	}
+	if c.Epoch > 1 {
+		row.Rev = c.Revision
+	}
+	if resolveSpace && row.LogicalPlaceholder {
+		if sp, known := d.s.logicalConversationSpace(context.Background(), c); known && sp != "" {
+			row.Space = sp
+		}
+	}
+	return row, true
+}
+
 func (d *logicalDevices) Session(machine, session string) (proto.Session, bool) {
 	_, index, err := d.s.logicalIndex()
 	if err != nil {
@@ -479,23 +502,7 @@ func (d *logicalDevices) Session(machine, session string) (proto.Session, bool) 
 		if machine != c.MachineID || session != c.SessionID {
 			return proto.Session{}, false
 		}
-		if a, ok := c.Active(); ok {
-			row, found := d.Devices.Session(a.MachineID, a.SessionID)
-			if !found {
-				row = proto.Session{Status: proto.StatusOffline, Assistant: true, LogicalPlaceholder: true}
-			}
-			row.MachineID, row.SessionID = c.MachineID, c.SessionID
-			if c.Epoch > 1 {
-				row.Rev = c.Revision
-			}
-			if row.LogicalPlaceholder {
-				if sp, known := d.s.logicalConversationSpace(context.Background(), c); known && sp != "" {
-					row.Space = sp
-				}
-			}
-			return row, true
-		}
-		return proto.Session{}, false
+		return d.logicalRow(c, true)
 	}
 	return d.Devices.Session(machine, session)
 }
@@ -513,9 +520,10 @@ func (d *logicalDevices) Sessions(machine string) ([]proto.Session, bool) {
 			out = append(out, row)
 		}
 	}
-	for _, c := range rows {
+	for i := range rows {
+		c := &rows[i]
 		if c.MachineID == machine {
-			if row, ok := d.Session(machine, c.SessionID); ok {
+			if row, ok := d.logicalRow(c, true); ok {
 				out = append(out, row)
 				known = true
 			}
@@ -733,62 +741,93 @@ func (s *Service) isZeroTurnPreparedSegment(ctx context.Context, c *db.LogicalCo
 	return err == nil && !dispatched
 }
 
-func (s *Service) physicalSegmentMissing(ctx context.Context, seg conversationlog.Segment) bool {
+// isFirstTranscriptPendingSegment: the active segment of a switched conversation whose runtime has not written a
+// transcript yet. Its first message may already be dispatched (so it is no longer the zero-turn placeholder of
+// isZeroTurnPreparedSegment), but no generation of its source was ever observed: the runtime is still starting that
+// first turn (Claude Code writes its transcript a few seconds after the input arrives). Until then the segment holds
+// nothing readable, and the earlier segments are intact. Only while its physical session is listed live: a dispatched
+// segment whose session is gone (or not known to be there) lost real history and stays refused.
+func (s *Service) isFirstTranscriptPendingSegment(ctx context.Context, c *db.LogicalConversation, seg conversationlog.Segment) bool {
+	if c == nil || seg.Ordinal <= 1 || seg.State != "active" || seg.FrozenEnd != nil || seg.SourceHistory != "" || seg.SourceRevision != 0 {
+		return false
+	}
+	if a, ok := c.Active(); !ok || a.ID != seg.ID {
+		return false
+	}
 	physical := s.physicalDevices()
-	if physical != nil {
-		if _, found := physical.Session(seg.MachineID, seg.SessionID); found {
-			return false
-		}
-		if live, ok := physical.(currentConnectionListState); ok {
-			if !live.CurrentConnectionListed(seg.MachineID) {
-				return false
-			}
-		} else {
-			sum, known := physical.Summary(seg.MachineID)
-			if !known || !sum.Online {
-				return false
-			}
-			if shown, ok := physical.Shown(seg.MachineID); !ok || !shown.Listed || !shown.Until.IsZero() {
-				return false
-			}
-		}
-	}
-	// Never decide absence from the display cache alone: Shown.Listed can hold a
-	// retained pre-reconnect snapshot or lag behind a slow >3s list push after
-	// segment prepare. Probe the live node authoritatively with a bounded timeout;
-	// offline, grace, unready, malformed, or timed-out probes stay uncertain.
-	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	var raw json.RawMessage
-	var err error
-	if physical != nil {
-		raw, err = physical.CallNode(probeCtx, seg.MachineID, DeviceSessionsList, json.RawMessage(`{}`))
-	} else {
-		err = s.call(context.WithValue(probeCtx, logicalSourceKey{}, true), seg.MachineID, DeviceSessionsList, map[string]any{}, &raw)
-	}
-	if err != nil {
+	if physical == nil {
 		return false
 	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
+	if _, live := physical.Session(seg.MachineID, seg.SessionID); !live {
 		return false
 	}
-	rawSessions, ok := fields["sessions"]
+	hs, ok := s.store().(conversationHistoryStore)
 	if !ok {
 		return false
 	}
-	var sessions []proto.Session
-	if len(rawSessions) > 0 && string(rawSessions) != "null" {
-		if err := json.Unmarshal(rawSessions, &sessions); err != nil {
-			return false
-		}
+	h, err := hs.ConversationHistory(ctx, seg.MachineID, seg.SessionID)
+	if err != nil {
+		return false
 	}
-	for _, row := range sessions {
-		if row.SessionID == seg.SessionID {
+	if h == nil {
+		return true
+	}
+	if h.Summary != "" || h.TailSeq != nil && *h.TailSeq != 0 {
+		return false
+	}
+	for _, r := range h.Coverage {
+		if r.From != 0 || r.Through != 0 {
 			return false
 		}
 	}
 	return true
+}
+
+// isUnwrittenSegmentReadable is what a history read (pages, windows, the input index) asks of a segment whose source
+// answered with no transcript or no generation: true reads it as an empty span instead of refusing the whole
+// conversation with missing_generation / not_found, which clients show as a failed sync while its first message is
+// being delivered. Switch and recovery decisions keep isZeroTurnPreparedSegment's stricter proof.
+func (s *Service) isUnwrittenSegmentReadable(ctx context.Context, c *db.LogicalConversation, seg conversationlog.Segment) bool {
+	return s.isZeroTurnPreparedSegment(ctx, c, seg) || s.isFirstTranscriptPendingSegment(ctx, c, seg)
+}
+
+// physicalSessionUnlisted reports that a live machine's current-connection
+// inventory is known and contains neither session nor one of its aliases. Any
+// match, including ambiguous alias forks, makes the worker live and fail-closed.
+// It performs no I/O, so a transaction guard can use it to reject a session that
+// has reappeared or a machine whose replacement connection has not supplied a list yet.
+func physicalSessionUnlisted(physical Devices, machine, session string) bool {
+	if physical == nil {
+		return false
+	}
+	list, known := physical.Sessions(machine)
+	if !known {
+		return false
+	}
+	for _, row := range list {
+		if sessionNamesID(row, session) {
+			return false
+		}
+	}
+	if live, ok := physical.(currentConnectionListState); ok {
+		return live.CurrentConnectionListed(machine)
+	}
+	sum, known := physical.Summary(machine)
+	if !known || !sum.Online {
+		return false
+	}
+	shown, ok := physical.Shown(machine)
+	return ok && shown.Listed && shown.Until.IsZero()
+}
+
+const physicalSessionProbeBudget = 8 * time.Second
+
+func (s *Service) physicalSessionMissing(ctx context.Context, machine, session string) bool {
+	return s.probeUnlistedSession(ctx, machine, session, false) == sessionPresenceMissing
+}
+
+func (s *Service) physicalSegmentMissing(ctx context.Context, seg conversationlog.Segment) bool {
+	return s.physicalSessionMissing(ctx, seg.MachineID, seg.SessionID)
 }
 
 func (s *Service) isVanishedZeroTurnSegment(ctx context.Context, c *db.LogicalConversation, seg conversationlog.Segment) bool {

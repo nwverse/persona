@@ -254,7 +254,8 @@ import {
   orderFlatIntegrationItems,
   resolveIntegrationTarget,
 } from "./integrations/catalog";
-import { decodeIntegrationsRoute, integrationHref, integrationScope, type IntegrationsRoute } from "./integrations-route";
+import { integrationHref, integrationManager, integrationScope, type IntegrationsRoute } from "../../lib/settings-href";
+import { decodeIntegrationsRoute } from "./integrations/compat/legacy-routes";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -405,7 +406,7 @@ const flush = async () => {
 };
 
 const parseRoute = (sub: string | null) => decodeIntegrationsRoute("integrations", sub);
-const subOf = (route: IntegrationsRoute) => new URL(integrationHref(route), location.origin).searchParams.get("integration");
+const subOf = (route: IntegrationsRoute) => new URL(integrationHref(route.view, integrationManager(route.scope), route.filter), location.origin).searchParams.get("integration");
 const show = (sub: string | null, props: Partial<IntegrationsProps> = {}) =>
   <Integrations route={parseRoute(sub)} onOpen={() => {}} onBack={() => {}} {...props} />;
 
@@ -565,6 +566,7 @@ function stubFullHubFetch(overrides?: {
           ? Promise.resolve(json({ error: "not found" }, 404))
           : Promise.resolve(json({ enabled: true, has_secret: true, connected: true, bot_name: "Feishu Bot" }));
       }
+      if (path === "/api/v1/auth/tokens") return Promise.resolve(json({ current: "", tokens: [] }));
       if (path === "/api/v1/managers") {
         return Promise.resolve(json({ default: "assistant", managers: [{ id: "assistant", name: "助手", online: true, builtin: true }, { id: "work", name: "Work", online: true }] }));
       }
@@ -1616,11 +1618,13 @@ describe("Settings navigation collapse and bidirectional redirects under integra
     stubFullHubFetch();
 
     let hostWidth = 920;
-    let resized!: () => void;
+    // every observer of the content host hears its resize (the long page's own, while it was shown, too)
+    const notifies: (() => void)[] = [];
+    const resized = () => { for (const notify of notifies) notify(); };
     vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(() => hostWidth);
     vi.stubGlobal("ResizeObserver", class {
       constructor(private notify: () => void) {}
-      observe(el: Element) { if (el.matches('[role="region"]')) resized = this.notify; }
+      observe(el: Element) { if (el.matches('[role="region"]')) notifies.push(this.notify); }
       disconnect() {}
     });
 
@@ -2153,12 +2157,16 @@ describe("assistant isolation across integration routes", () => {
     await act(async () => root.render(show(null)));
     await flush();
     expect(headersFor("/plugins", "GET")).toEqual(["work"]);
+    expect(headersFor("/channels", "GET")).toEqual(["work"]);
     expect(headersFor("/connectors", "GET")).toEqual(["work"]);
+    expect(headersFor("/subscriptions", "GET")).toEqual(["work"]);
+    expect(headersFor("/auth/tokens", "GET")).toEqual([]);
 
     fetcher.mockClear();
     await act(async () => root.render(show("ext:larkx@assistant")));
     await flush();
     expect(headersFor("/plugins", "GET")).toEqual(["assistant"]);
+    expect(headersFor("/channels", "GET")).toEqual(["assistant"]);
     expect(headersFor("/connectors", "GET")).toEqual(["assistant"]);
   });
 

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_fleet
+
 package assistant
 
 import (
@@ -240,4 +242,185 @@ func TestLogicalHistoryPageForwardCatchUpAndFromSeqContract(t *testing.T) {
 			t.Fatalf("expected partial=false when stopping cleanly at truncated segment, got %+v", page)
 		}
 	})
+}
+
+func TestLogicalHistoryPagePartialFallbackGuardsSourceGeneration(t *testing.T) {
+	f := newFakeHub().withMachine()
+	seg := reloadSegment("seg-1", 1, "single-chat", "claude", "claude", "active")
+	seg.SourceHistory = "h2"
+	conv := &db.LogicalConversation{
+		MachineID: "server",
+		SessionID: "single-chat",
+		History:   "logical-h2",
+		Segments:  []conversationlog.Segment{seg},
+	}
+
+	newStore := func() *trackingLogicalStore {
+		return &trackingLogicalStore{
+			memLogicalStore: &memLogicalStore{
+				Store: newMemHistoryStore(),
+				convs: map[[2]string]*db.LogicalConversation{
+					{"server", "single-chat"}: conv,
+				},
+			},
+		}
+	}
+
+	t.Run("refuses mismatched-generation partial fallback without mutating observed source history", func(t *testing.T) {
+		st := newStore()
+		s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
+		f.answerNode(DeviceSessionItems, func(_ string, _ json.RawMessage) (any, error) {
+			return map[string]any{
+				"history":  "h1",
+				"partial":  true,
+				"to_seq":   2,
+				"has_more": false,
+				"items": []proto.Item{
+					{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "stale prompt"},
+					{ID: "a1", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "stale reply"},
+				},
+			}, nil
+		})
+
+		_, err := s.logicalHistoryPage(t.Context(), st, conv, historyParams{SessionID: "single-chat", Turns: 2})
+		if err == nil {
+			t.Fatal("expected mismatched-generation partial fallback to be refused")
+		}
+		st.mu.Lock()
+		observed := append([]string(nil), st.observed...)
+		st.mu.Unlock()
+		if len(observed) != 0 {
+			t.Fatalf("partial fallback must not call ObserveConversationSource, got %v", observed)
+		}
+	})
+
+	t.Run("serves matching-generation partial fallback without calling ObserveConversationSource", func(t *testing.T) {
+		st := newStore()
+		s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
+		f.answerNode(DeviceSessionItems, func(_ string, _ json.RawMessage) (any, error) {
+			return map[string]any{
+				"history":  "h2",
+				"partial":  true,
+				"fallback": true,
+				"to_seq":   2,
+				"has_more": false,
+				"items": []proto.Item{
+					{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "current prompt"},
+					{ID: "a1", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "current reply"},
+				},
+			}, nil
+		})
+
+		page, err := s.logicalHistoryPage(t.Context(), st, conv, historyParams{SessionID: "single-chat", Turns: 2})
+		if err != nil {
+			t.Fatalf("matching-generation partial fallback failed: %v", err)
+		}
+		if !page.Partial || !page.Fallback || len(page.Items) != 2 {
+			t.Fatalf("expected partial fallback page with 2 items, got %+v", page)
+		}
+		st.mu.Lock()
+		observed := append([]string(nil), st.observed...)
+		st.mu.Unlock()
+		if len(observed) != 0 {
+			t.Fatalf("partial fallback must not call ObserveConversationSource, got %v", observed)
+		}
+	})
+}
+
+func TestLogicalHistoryProjectsCommittedToSeqAcrossGraduationAndRewind(t *testing.T) {
+	f := newFakeHub().withMachine()
+	frozenEnd := 6
+	seg1 := reloadSegment("seg-1", 1, "main-chat", "claude", "claude", "retired")
+	seg1.SourceHistory = "h1"
+	seg1.Offset = 0
+	seg1.FrozenEnd = &frozenEnd
+
+	seg2 := reloadSegment("seg-2", 2, "target-chat", "agy", "agy", "active")
+	seg2.SourceHistory = "agy:h1"
+	seg2.Offset = 6
+
+	conv := &db.LogicalConversation{
+		MachineID: "server",
+		SessionID: "main-chat",
+		History:   "logical-h1",
+		Segments:  []conversationlog.Segment{seg1, seg2},
+	}
+	st := &memLogicalStore{
+		Store: newMemHistoryStore(),
+		convs: map[[2]string]*db.LogicalConversation{
+			{"server", "main-chat"}: conv,
+		},
+	}
+	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)}))
+
+	var sourcePage map[string]any
+	f.answerNode(DeviceSessionItems, func(_ string, _ json.RawMessage) (any, error) {
+		return sourcePage, nil
+	})
+
+	sourcePage = map[string]any{
+		"history":          "agy:h1",
+		"to_seq":           10,
+		"committed_to_seq": 5,
+		"has_more":         true,
+		"items": []proto.Item{
+			{ID: "u4", Seq: 4, Role: "user", Kind: proto.KindText, Text: "committed q"},
+			{ID: "a4", Seq: 5, Role: "assistant", Kind: proto.KindText, Text: "committed a"},
+			{ID: "u5", Seq: 6, Role: "user", Kind: proto.KindText, Text: "live q"},
+			{ID: "syn", Seq: 10, Role: "assistant", Kind: proto.KindText, Text: "live reply"},
+		},
+	}
+	livePage, err := s.logicalHistoryPage(t.Context(), st, conv, historyParams{SessionID: "main-chat", Turns: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if livePage.CommittedToSeq == nil || *livePage.CommittedToSeq != 11 {
+		t.Fatalf("expected projected committed_to_seq=11, got %v", livePage.CommittedToSeq)
+	}
+	if livePage.ToSeq == nil || *livePage.ToSeq != 16 || *livePage.CommittedToSeq >= *livePage.ToSeq {
+		t.Fatalf("expected committed_to_seq < to_seq=16, got committed=%v to=%v", livePage.CommittedToSeq, livePage.ToSeq)
+	}
+	prevCommitted := *livePage.CommittedToSeq
+
+	sourcePage = map[string]any{
+		"history":  "agy:h2",
+		"to_seq":   8,
+		"has_more": true,
+		"items": []proto.Item{
+			{ID: "u4", Seq: 4, Role: "user", Kind: proto.KindText, Text: "committed q"},
+			{ID: "a4", Seq: 5, Role: "assistant", Kind: proto.KindText, Text: "committed a"},
+			{ID: "u5", Seq: 7, Role: "user", Kind: proto.KindText, Text: "live q"},
+			{ID: "a5", Seq: 8, Role: "assistant", Kind: proto.KindText, Text: "exported reply"},
+		},
+	}
+	graduatedPage, err := s.logicalHistoryPage(t.Context(), st, conv, historyParams{SessionID: "main-chat", Turns: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if graduatedPage.CommittedToSeq != nil {
+		t.Fatalf("expected nil committed_to_seq after graduation, got %d", *graduatedPage.CommittedToSeq)
+	}
+	if graduatedPage.ToSeq == nil || *graduatedPage.ToSeq != 14 || *graduatedPage.ToSeq < prevCommitted {
+		t.Fatalf("expected graduated to_seq=14 >= prevCommitted=%d, got %v", prevCommitted, graduatedPage.ToSeq)
+	}
+
+	sourcePage = map[string]any{
+		"history":  "agy:h3",
+		"to_seq":   3,
+		"has_more": true,
+		"items": []proto.Item{
+			{ID: "u3", Seq: 2, Role: "user", Kind: proto.KindText, Text: "earlier q"},
+			{ID: "a3", Seq: 3, Role: "assistant", Kind: proto.KindText, Text: "earlier a"},
+		},
+	}
+	rewoundPage, err := s.logicalHistoryPage(t.Context(), st, conv, historyParams{SessionID: "main-chat", Turns: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rewoundPage.CommittedToSeq != nil {
+		t.Fatalf("expected nil committed_to_seq on rewind, got %v", rewoundPage.CommittedToSeq)
+	}
+	if rewoundPage.ToSeq == nil || *rewoundPage.ToSeq != 9 || *rewoundPage.ToSeq >= prevCommitted {
+		t.Fatalf("expected rewound to_seq=9 < prevCommitted=%d, got %v", prevCommitted, rewoundPage.ToSeq)
+	}
 }

@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
@@ -37,6 +39,40 @@ func TestSnapshotIsNowAndDoesNotWait(t *testing.T) {
 	}
 	if !strings.Contains(got, "发布群（2 条）") {
 		t.Fatalf("the earlier snapshot's chats are gone:\n%s", got)
+	}
+}
+
+func TestSnapshotTaskListHintFollowsTaskKernel(t *testing.T) {
+	e := newTodoEnv(t, nil)
+	e.create("Review the plan")
+	s := e.s
+	cached := &prompts.Snapshot{OpenTodosLoaded: true, OpenTodosTotal: 2,
+		OpenTodos: []prompts.SnapshotOpenTodo{{ID: "todo_first", Title: "Review the plan"}}}
+	for _, tc := range []struct {
+		name, heading, tool string
+		setting             tasksKernelSetting
+	}{
+		{"default", "开放待办", "todo_list", tasksKernelSetting{}},
+		{"enabled", "开放任务", "task_list", tasksKernelSetting{state: tasksKernelEnabled}},
+		{"disabled", "开放待办", "todo_list", tasksKernelSetting{state: tasksKernelDisabled}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setSettings(t, s, func(cfg *Settings) { cfg.TasksKernel = tc.setting })
+			s.live.mu.Lock()
+			s.live.snap, s.live.at = cached, time.Now()
+			s.live.mu.Unlock()
+			ctx := t.Context()
+			got := s.contextSnapshot(ctx, "", false, nil)
+			hint := "（完整列表用 " + tc.tool + "）"
+			if !strings.Contains(got, "- "+tc.heading+"：共 2 件"+hint+"\n") ||
+				!strings.Contains(got, "；其余用 "+tc.tool+" 查\n") {
+				t.Errorf("cached snapshot list hints:\n%s", got)
+			}
+			cleared := s.directionClearSnapshot(ctx, "server", "owner")
+			if !strings.Contains(cleared, "- "+tc.heading+"：共 1 件"+hint+"\n") {
+				t.Errorf("first snapshot after direction clear:\n%s", cleared)
+			}
+		})
 	}
 }
 
@@ -140,5 +176,29 @@ func TestGoldenSnapshotAndAgentsListUltracode(t *testing.T) {
 	}
 	if strings.Contains(text, "session_id=assistant") || strings.Count(text, "ultracode=") != 3 {
 		t.Fatalf("agents_list lost state or included the assistant:\n%s", text)
+	}
+}
+
+func TestContextSnapshotIncludesDefaultCodingAgent(t *testing.T) {
+	f := newFakeHub()
+	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	s := newServiceOn(t, f, &memStore{})
+	ctx := context.Background()
+	loc := s.location(ctx)
+	s.live.snap = &prompts.Snapshot{Now: time.Now().In(loc), Zone: loc.String()}
+	s.live.at = time.Now()
+
+	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.claude", Model: "claude-sonnet-4-5", Effort: "high"})
+	got := s.contextSnapshot(ctx, "", false, nil)
+	wantClaude := "默认编程 Agent：Claude Code (claude) · claude-sonnet-4-5 · high（launcher 留空即走这里）"
+	if !strings.Contains(got, wantClaude) {
+		t.Fatalf("snapshot missing configured Claude Coding default %q:\n%s", wantClaude, got)
+	}
+
+	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.codex", Model: "gpt-5"})
+	got = s.contextSnapshot(ctx, "", false, nil)
+	wantCodex := "默认编程 Agent：Codex · gpt-5（launcher 留空即走这里）"
+	if !strings.Contains(got, wantCodex) {
+		t.Fatalf("snapshot missing configured Codex Coding default %q:\n%s", wantCodex, got)
 	}
 }

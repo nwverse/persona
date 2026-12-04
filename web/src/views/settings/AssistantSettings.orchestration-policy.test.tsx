@@ -32,7 +32,12 @@ async function choose(value: string) {
   await act(async () => { const node = selector()!; node.value = value; node.dispatchEvent(new Event("change", { bubbles: true })); });
   await flush();
 }
-async function current(id: string) { await act(async () => chooseManager(id)); await flush(); }
+async function current(id: string) {
+  await act(async () => chooseManager(id));
+  await flush();
+  const advanced = host.querySelector<HTMLButtonElement>('[data-settings-group="advanced-automation"] button[aria-expanded="false"]');
+  if (advanced) { await act(async () => advanced.click()); await flush(); }
+}
 
 beforeEach(async () => {
   await initI18n("en");
@@ -63,7 +68,12 @@ beforeEach(async () => {
 });
 
 afterEach(async () => { act(() => root.unmount()); host.remove(); vi.unstubAllGlobals(); resetManagerChoice(); });
-async function render() { await act(async () => root.render(<AssistantSettings />)); await flush(); }
+async function render() {
+  await act(async () => root.render(<AssistantSettings />));
+  await flush();
+  const advanced = host.querySelector<HTMLButtonElement>('[data-settings-group="advanced-automation"] button[aria-expanded="false"]');
+  if (advanced) { await act(async () => advanced.click()); await flush(); }
+}
 
 it("renders guided/model_led picker with semantic font class and saves selected policy", async () => {
   await render();

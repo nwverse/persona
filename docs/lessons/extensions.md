@@ -27,7 +27,7 @@
 - The paused automatic-upgrade switch still represents the saved preference. Do not render it off because the extension is disabled, and do not submit a dirty configuration draft when changing lifecycle preferences. Manager-bound market checks and permission previews must use the same manager as the settings page, including global automatic-upgrade reads.
 - Mirror saves replace both fields, so retire the whole form on credential-generation or manager changes and bind each request to that captured context. A read waiting behind a dispatched write must check its own context again before sending; the original write may still commit. Name the selected manager in both header and query because the hub gives the header precedence over the query. Exercise shared synthetic server state through the real REST client, including late authentication and proxy responses.
 - Extension-summary UI tests must count only the current assistant's share of the merged mock list (#9759). `MOCK_EXTENSIONS=1` stamps built-ins once per installed manager; the default Settings page owns `manager == "assistant"` and unstamped legacy items. The loaded usage card can also push later extension rows below the viewport: scroll until the lazy rows exist, then scroll back before opening Example Notes; waiting alone cannot create an off-screen row.
-- A new `NavIcon` is a hub feature first, not just an extension change. The hub checks a manifest's `ui.icon` against the icon list compiled into it (`wire.NavIcons`, generated from `schema/extension/view.schema.json`), so an extension that names an icon the deployed hub does not know fails to load whole. Put the icon in the schema and in every client, ship a hub build that carries it, and only then release the extension that names it; until then the package keeps the old icon.
+- A new `NavIcon` is a hub feature first, not just an extension change. The hub checks a manifest's `ui.icon` against the icon list compiled into it (`wire.NavIcons`, equal to `schema/extension/view.schema.json`'s enum: `TestNavIconsMatchViewSchema`), so an extension that names an icon the deployed hub does not know fails to load whole. Put the icon in the schema and in every client, ship a hub build that carries it, and only then release the extension that names it; until then the package keeps the old icon.
 - A node-only extension's top-level `status` is not the hub process's. An on-call `runtime` parks as `stopped` when idle and a manifest with only a `node` section gets a declaration-only `running`, while the program that does the work runs on computers (#7457). In `extmgr.view`, aggregate from `nodes` (`nodeStatus`, `node_status` counts) whenever the hub runs no live process of its own, and keep `disabled` / `needs_setup` / `incompatible` as the hub says them. Clients read the one aggregate line with localized plural wording and must not re-derive the rule from per-machine rows.
 - A polled bind response replaces the client's entire prompt (#12688). Keep actionable setup diagnostics in the manager's credential-bound state rather than a request-local string. Persist only the safe outcome needed for localization; regenerate the hint and console URL for every pair poll without retrying remote configuration. Clear the outcome on pairing or credential replacement, and discard results from older credentials saves, including a save of the same app and secret. Carry the actual commit receipt out of the locked save instead of looking up the current sealed value afterward: another save can finish during post-save hooks. Check the pairing lifecycle too, since owner can change from empty to paired and back while configuration is pending. Roll back rejected writes before acknowledging them; when clearing setup guidance as part of an owner commit, restore it if that write fails so the redemption transaction can restore its owner and code.
 
@@ -65,7 +65,31 @@
 
 - A one-time repair that makes paced API calls needs a resumable position, not just a bigger budget. Backfill v3 read up to 500 member pages per large group within a 2-minute budget at 5 requests a second (about 600 calls). Two large groups whose unnamed senders had left could never fit, and with no position saved every run started again at page 0. The `context.DeadlineExceeded` it returned was classified `other`, so the binding's health showed `failing` and the deploy was rolled back. Make a budget-limited step stop partial and save its cursor. Let only owner-fixable errors (scope, auth) change health. Reproduce with the real family rate on the fake clock (`TestResolveNamesCompletesTwoLargeGroupsOfLeftSenders`), not with the test syncer's unlimited rate.
 
+- Tightening who an event reaches must not silently cut off extensions already installed (#19435). Putting a scope on
+  `agent.finished` would have stopped every older notifier at the next start. Record an implied grant of exactly the
+  topics an older install subscribed to, outside the permissions its token is made of. Keep "already checked" per
+  install revision (install time and version), never as one flag for the hub: a single "seeded" flag misses rows a
+  failed load or a switched-off module hid at that start and rows an older manager wrote after a rollback, and lets a
+  later install of the same id inherit the grant. Bind each grant to its revision, remember revocations per install,
+  and audit only after the setting is saved, retrying the write.
+
 ## Guest traffic
 
 - Guest traffic gets its own bounded list; never share a ring with the owner's entries (#16848). A teammate's question, its refusal and its rate-limit note live in the guest's own book and its own short memory, counted and capped on their own, so a busy group cannot push the owner's dedup, thread bindings or pending cards out of their ring. The guest's reply and its chain of thought are posted through their own calls, never through the owner's progress card.
 - Call `pass()` before anything a stranger can slow down (#16848). The owner's messages and a guest's message share one intake, so the guest path releases the next message before it reads settings, parses content, checks the mention or starts a conversation. Anything that waits on the network or the store happens after that, or one slow stranger stalls the owner's chat.
+
+## Answers on the owner's behalf
+
+- A route an extension's token shares with the apps inherits the apps' authority unless the decision is checked against the
+  answerer (#19438). `POST /api/v1/interactions/{id}/resolve` cleared `answered_by` for every caller, so an extension's allow
+  counted as the owner's own (`Resolution.UserAllowed`) on cards the assistant itself may not allow. When a card class is the
+  owner's alone, refuse it where the card's class is known, in the manager, for every route that reaches the same answer
+  (`resolve`, `/choose` forwarded as a resolve, `/reanswer`), and keep the "no" (decline, dismiss) open so the extension can still
+  stop work. Check the answer's shape by what it would do, not by one flag: a deny that also carries field values, keys or an
+  "Always" is not only a deny (`answerOnlyDeclines` in `server/internal/assistant/owner_only_cards.go`). Say it on the install
+  page too: consent covers the scope's wording, so a scope that cannot do something must say so.
+- Checking the card being answered is not enough: look for what the answer leaves behind and who else holds the scope. An
+  "Always allow in this session" on an ordinary card becomes a standing grant that later allows the conversation's owner-only
+  cards of the same tool with no owner involved, so a non-owner's `always` is taken as a one-time allow. And every principal
+  that can hold the scope (an extension's token and a scoped device credential both hold `agents.control`) goes through the
+  same rule; key it on "not the owner", not on one role.

@@ -40,6 +40,7 @@ func TestWSNotifyDone(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := &client{device: "test-device", out: make(chan []byte, 4)}
 			h := &Hub{clients: map[*client]struct{}{c: {}}, push: newPusher(t.TempDir(), nil, t.Logf)}
+			disablePushGradingForTest(t, h.push)
 			if err := h.push.setPrefs(c.device, NotifyPrefs{Done: tc.done}); err != nil {
 				t.Fatal(err)
 			}
@@ -104,12 +105,12 @@ func TestWSNotifyInteractionAndAssistant(t *testing.T) {
 			}
 		}
 	}
-	// Explicit assistant notifications reach every opted-in device, as they do via APNs.
+	// Explicit assistant notifications qualifying under the default decision-rights gate (P0) reach every opted-in device, as they do via APNs.
 	if err := h.push.setPrefs(c.device, NotifyPrefs{Input: false, Done: DoneOff}); err != nil {
 		t.Fatal(err)
 	}
 	m := &Machine{cfg: MachineConfig{ID: "test-machine"}}
-	if r := h.callAssistantTool(context.Background(), m, "test-session", "notify_user", json.RawMessage(`{"title":"提醒","body":"任务有新进展"}`)); r.IsError {
+	if r := h.callAssistantTool(context.Background(), m, "test-session", "notify_user", json.RawMessage(`{"title":"提醒","body":"任务有新进展","push_level":"P0"}`)); r.IsError {
 		t.Fatal(r.Content[0].Text)
 	}
 	select {
@@ -147,6 +148,7 @@ func TestWSNotifyDropsASlowClientWithoutHoldingTheHub(t *testing.T) {
 
 	c := &client{device: "test-device", conn: conn, out: make(chan []byte, 1)}
 	h := &Hub{clients: map[*client]struct{}{c: {}}, push: newPusher(t.TempDir(), nil, t.Logf)}
+	disablePushGradingForTest(t, h.push)
 	h.onClientMessage(context.Background(), c, []byte(`{"type":"client_hello","features":["ws_notify"]}`)) // its ack fills the queue
 	notified := make(chan struct{})
 	go func() {
@@ -210,6 +212,7 @@ func TestWSNotifyMuteWhileDesktop(t *testing.T) {
 	phone := &client{device: "test-device", out: make(chan []byte, 8)}
 	mac := &client{device: "mac-device", desktop: true, out: make(chan []byte, 8)}
 	h := &Hub{clients: map[*client]struct{}{phone: {}}, push: newPusher(t.TempDir(), nil, t.Logf)}
+	disablePushGradingForTest(t, h.push)
 	h.onClientMessage(context.Background(), phone, []byte(`{"type":"client_hello","features":["ws_notify"]}`))
 	<-phone.out // client_hello_ack
 	if err := h.push.setPrefs(phone.device, NotifyPrefs{Input: true, Done: DoneAlways, MuteWhileDesktop: true}); err != nil {

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import fixture from "../../../spec/fixtures/injected/cases.json";
+import { initI18n } from "../i18n";
 import { injectedOf, parseInjected, taskOfInjected } from "./injected";
 import type { Todo } from "./todos";
 import type { Injected, Item } from "./types";
@@ -31,6 +32,71 @@ describe("injectedOf", () => {
   it("reads an unmarked line from an older hub", () => expect(injectedOf(item({}))?.line).toBe("任务「README 去掉扩展列表」做完了"));
   it("leaves what an app sent alone", () => expect(injectedOf(item({ client_msg_id: "c1" }))).toBeNull());
   it("only user text", () => expect(injectedOf(item({ role: "assistant" }))).toBeNull());
+});
+
+describe("approval result relays", () => {
+  const body = 'Approval ix_example is approved and is no longer pending. Retry exactly this input: {"command":"printf example"}.';
+  const mark = String.raw`<persona-approval-result>{"id":"ix_example","status":"approved","kind":"approval","summary":"Command \u003ctest\u003e \u0026 example"}</persona-approval-result>`;
+  const text = `${mark}\n${body}`;
+  const item: Item = { id: "x#0", seq: 1, role: "user", kind: "text", text };
+
+  it("uses canonical metadata and preserves the complete body", () => {
+    expect(clean(parseInjected(`<persona-context>Example context</persona-context>\n${text}`))).toEqual({
+      kind: "system", state: "approval_approved", line: "已批准工具重试 · Command <test> & example", title: "Command <test> & example", detail: body,
+    });
+  });
+
+  it("rejects noncanonical and unsupported markers", () => {
+    for (const bad of [
+      mark,
+      text.replace('"id":', '"id":"duplicate","id":'),
+      text.replace('"summary":', '"tool_input":"example","summary":'),
+      text.replace(/"summary":"[^"]+"/, '"summary":null'),
+      text.replace(/,"summary":"[^"]+"/, ""),
+      text.replace('"id":', '"id": '),
+      text.replace('"kind":"approval"', '"kind":"question"'),
+      text.replace(String.raw`\u003c`, "<"),
+      text.replace('"status":"approved"', '"status":"unexpected"'),
+    ]) expect(parseInjected(bad)).toBeNull();
+  });
+
+  it.each([
+    ["Approval ix_example is denied and is no longer pending.", "approval_denied"],
+    ["Approval ix_example is cancelled and is no longer pending.", "approval_cancelled"],
+    ["Approval ix_example is expired and is no longer pending.", "approval_expired"],
+    ["Approval ix_example is left with an uncertain execution outcome and is no longer pending.", "approval_failed"],
+    ["Approval ix_example is no longer pending. Its one-time continuation was already consumed or is no longer available.", "approval_consumed"],
+    ["Question ix_example was cancelled by a restart or upgrade and is no longer pending.", "approval_question_invalidated"],
+  ])("recognizes legacy %s", (legacy, state) => {
+    expect(parseInjected(legacy)).toMatchObject({ kind: "system", state, detail: legacy });
+  });
+
+  it("honors user provenance before trusting either the text or the hub's label", () => {
+    const source = '<persona-context kind="message-source" title="">{"author":"user"}</persona-context>';
+    for (const raw of [text, body]) {
+      const injected = parseInjected(raw)!;
+      expect(injectedOf({ ...item, text: raw, client_msg_id: "owner-input", injected })).toBeNull();
+      expect(injectedOf({ ...item, text: raw, from: "another-conversation", injected })).toBeNull();
+      expect(injectedOf({ ...item, text: source + "\n" + raw, injected })).toBeNull();
+      expect(injectedOf({ ...item, text: raw, client_msg_id: "segment-once:relay-000000000000000000000001" })?.state).toBe("approval_approved");
+    }
+    expect(parseInjected("Approval ix_example is approved and is no longer pending.com")).toBeNull();
+    expect(parseInjected("Approval ix_example is unexpected and is no longer pending.")).toBeNull();
+    expect(parseInjected("Question ix_example was cancelled and is no longer pending.")).toBeNull();
+  });
+
+  it("uses the page language for hub-marked and historical results", async () => {
+    try {
+      const injected = parseInjected(text)!;
+      for (const [lang, statusLabel] of [["en", "Approved tool retry"], ["ja", "ツールの再試行を承認"], ["zh-Hans", "已批准工具重试"]]) {
+        await initI18n(lang);
+        expect(injectedOf({ ...item, injected })?.line).toBe(`${statusLabel} · Command <test> & example`);
+        expect(injectedOf({ ...item, text: body })?.line).toBe(statusLabel);
+      }
+    } finally {
+      await initI18n("zh-Hans");
+    }
+  });
 });
 
 describe("taskOfInjected", () => {

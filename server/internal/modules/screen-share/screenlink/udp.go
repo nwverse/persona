@@ -154,6 +154,12 @@ func (d *Direct) openFlow(s *Session, parent *transport) UDPReady {
 	if parent.tls == nil {
 		return UDPReady{Unavailable: "relay"}
 	}
+	s.mu.Lock()
+	dead := s.ended || parent.dead
+	s.mu.Unlock()
+	if dead {
+		return UDPReady{Unavailable: "udp"}
+	}
 	var id [8]byte
 	if _, err := rand.Read(id[:]); err != nil {
 		return UDPReady{Unavailable: "udp"}
@@ -171,7 +177,7 @@ func (d *Direct) openFlow(s *Session, parent *transport) UDPReady {
 		out: &udpSealer{aead: keys.toPhone, iv: keys.ivPhone, flow: id}}
 	f.heard.Store(time.Now().UnixNano())
 	d.mu.Lock()
-	if d.udpPort == 0 {
+	if d.udpPort == 0 || d.sessions[tokenKey(s.token)] != s {
 		d.mu.Unlock()
 		return UDPReady{Unavailable: "udp"}
 	}
@@ -194,6 +200,13 @@ func (d *Direct) openFlow(s *Session, parent *transport) UDPReady {
 	d.flows[id] = f
 	port := d.udpPort
 	d.mu.Unlock()
+	s.mu.Lock()
+	dead = s.ended || parent.dead
+	s.mu.Unlock()
+	if dead {
+		f.close()
+		return UDPReady{Unavailable: "udp"}
+	}
 	for _, g := range stale {
 		g.closeTransport()
 	}

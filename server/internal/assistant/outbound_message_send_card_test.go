@@ -1233,3 +1233,133 @@ func TestMessageSendClarifyFlows(t *testing.T) {
 		}
 	})
 }
+
+func TestMessageSendEditedExecutionErrorPreservesEditedText(t *testing.T) {
+	t.Run("edited_send_failure_preserves_edited_text_and_error_chain", func(t *testing.T) {
+		h, _, c, _ := outboundTestHub(t)
+		downstreamErr := errors.New("connector 400: invalid target parameter")
+		c.fail = downstreamErr
+		type result struct {
+			out string
+			err error
+		}
+		done := make(chan result, 1)
+		go func() {
+			out, err := h.runTool(context.Background(), "server", "s1", "message_send",
+				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Original stale draft.","idempotency_key":"edit-fail-1"}`))
+			done <- result{out, err}
+		}()
+		card, ok := awaitCard(h.Service)
+		if !ok {
+			t.Fatal("missing message_send card")
+		}
+		yes := true
+		const edited = "Owner-refined text that must not be lost."
+		if _, err := h.Action(context.Background(), Action{
+			Op:            "answer",
+			InteractionID: card.ID,
+			Answer:        standingJSON(t, proto.Resolution{Allow: &yes, EditedText: edited}),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case res := <-done:
+			if res.err == nil {
+				t.Fatalf("expected execution error, got out=%q", res.out)
+			}
+			if !errors.Is(res.err, downstreamErr) {
+				t.Fatalf("error chain lost: got %v, want %v", res.err, downstreamErr)
+			}
+			if !strings.Contains(res.err.Error(), edited) || !strings.Contains(res.err.Error(), "MUST reuse the owner's edited text") {
+				t.Fatalf("edited execution error did not preserve edited_text: %v", res.err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("edited message_send failure did not settle")
+		}
+	})
+
+	t.Run("non_edited_send_failure_is_not_modified", func(t *testing.T) {
+		h, _, c, _ := outboundTestHub(t)
+		downstreamErr := errors.New("connector 400: invalid target parameter")
+		c.fail = downstreamErr
+		type result struct {
+			out string
+			err error
+		}
+		done := make(chan result, 1)
+		go func() {
+			out, err := h.runTool(context.Background(), "server", "s1", "message_send",
+				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Unedited draft.","idempotency_key":"unedited-fail-1"}`))
+			done <- result{out, err}
+		}()
+		card, ok := awaitCard(h.Service)
+		if !ok {
+			t.Fatal("missing message_send card")
+		}
+		yes := true
+		if _, err := h.Action(context.Background(), Action{
+			Op:            "answer",
+			InteractionID: card.ID,
+			Answer:        standingJSON(t, proto.Resolution{Allow: &yes}),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case res := <-done:
+			if res.err == nil {
+				t.Fatalf("expected execution error, got out=%q", res.out)
+			}
+			if res.err.Error() != downstreamErr.Error() || strings.Contains(res.err.Error(), "MUST reuse the owner's edited text") {
+				t.Fatalf("non-edited execution error was unexpectedly modified: %v", res.err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("non-edited message_send failure did not settle")
+		}
+	})
+
+	t.Run("clarified_detached_edited_send_failure_preserves_edited_text_in_journal", func(t *testing.T) {
+		prevWait := approvalInitialWait
+		approvalInitialWait = 15 * time.Millisecond
+		t.Cleanup(func() { approvalInitialWait = prevWait })
+
+		h, _, c, _ := outboundTestHub(t)
+		c.fail = errors.New("connector 400: bad recipient")
+		type result struct {
+			out string
+			err error
+		}
+		done := make(chan result, 1)
+		go func() {
+			out, err := h.runTool(context.Background(), "server", "s1", "message_send",
+				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Detached original draft.","idempotency_key":"detach-edit-fail"}`))
+			done <- result{out, err}
+		}()
+		card, ok := awaitCard(h.Service)
+		if !ok {
+			t.Fatal("missing message_send card")
+		}
+		select {
+		case res := <-done:
+			if res.err != nil || res.out != approvalops.WaitingText {
+				t.Fatalf("detached tool return = %q, %v; want WaitingText", res.out, res.err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("message_send did not detach on approvalInitialWait")
+		}
+
+		h.f.setSessions("server", proto.Session{MachineID: "server", SessionID: "s1", Assistant: true, Agent: "claude", Status: proto.StatusIdle})
+		yes := true
+		const edited = "Detached owner edited body."
+		if _, err := h.Action(context.Background(), Action{
+			Op:            "answer",
+			InteractionID: card.ID,
+			Answer:        standingJSON(t, proto.Resolution{Allow: &yes, EditedText: edited}),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		note := waitFakeApprovalResult(t, h.f, card.ID)
+		if !strings.Contains(note, "connector 400: bad recipient") || !strings.Contains(note, edited) || !strings.Contains(note, "MUST reuse the owner's edited text") {
+			t.Fatalf("detached failure journal delivery = %q", note)
+		}
+	})
+}

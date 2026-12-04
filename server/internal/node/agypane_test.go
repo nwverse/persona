@@ -385,7 +385,7 @@ func TestAgyPanePagesAndFullItems(t *testing.T) {
 {"step_index":5,"type":"PLANNER_RESPONSE","content":%q}
 {"step_index":6,"type":"UNKNOWN"}
 `
-	long := strings.Repeat("result ", 5000)
+	long := strings.Repeat("result ", 8000)
 	agyTestFile(t, n.agyDataRoot(), agyTestID, fmt.Sprintf(fixture, long))
 	output := filepath.Join(n.agyDataRoot(), "brain", agyTestID, ".system_generated", "steps", "3", "output.txt")
 	if err := os.MkdirAll(filepath.Dir(output), 0o700); err != nil {
@@ -403,7 +403,7 @@ func TestAgyPanePagesAndFullItems(t *testing.T) {
 	items, page = agyTestItems(t, n, agyTestRow, map[string]any{"before_seq": 4, "limit": 1})
 	if page["has_more"] != true || page["to_seq"] != 3 || len(items) != 4 ||
 		items[0].Kind != "thinking" || items[0].Text != "First find the file." || items[1].Text != "I will check." ||
-		items[2].ToolName != "Bash" || string(items[2].ToolInput) != `{"command":"ls","description":"List files"}` ||
+		items[2].ToolName != "Bash" || string(items[2].ToolInput) != `{"command":"ls","description":"List files","toolSummary":"List files"}` ||
 		items[3].ToolName != "Read" || string(items[3].ToolInput) != `{"file_path":"sample.txt"}` {
 		t.Fatalf("planner page: %+v", page)
 	}
@@ -1554,5 +1554,172 @@ func TestAgyPaneSessionItemsNotBlockedBySlowWatchPush(t *testing.T) {
 	case <-pollDone:
 	case <-time.After(5 * time.Second):
 		t.Fatal("pollAgyPane did not finish after releasing peer write")
+	}
+}
+
+func TestAgyPaneWatchRebuildInitialPushesInPlaceUpdate(t *testing.T) {
+	n, f, home := herdrNode(t)
+	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
+	seedAgents(t, n, f, agyTestAgent(agyTestPane, home, agyTestID))
+
+	const (
+		step0    = `{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"2026-11-30T00:00:00Z","content":"Explain the failure"}` + "\n"
+		step1Run = `{"step_index":1,"type":"PLANNER_RESPONSE","status":"RUNNING","created_at":"2026-11-30T00:00:01Z","thinking":"Checking logs...","content":""}` + "\n"
+		step1End = `{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-30T00:00:01Z","thinking":"Checking logs...","content":"Here is the completed reply."}` + "\n"
+	)
+
+	file := agyTestFile(t, n.agyDataRoot(), agyTestID, step0+step1Run)
+	_, initialPage := agyTestItems(t, n, agyTestRow, nil)
+	baseHistory := initialPage["history"].(string)
+	baseSeq := initialPage["to_seq"].(int)
+	if baseSeq != 2 {
+		t.Fatalf("initial to_seq = %d, want 2", baseSeq)
+	}
+
+	hub := withHub(t, n)
+	agyTestCall(t, n, "session.watch", agyTestRow, map[string]any{"since_seq": baseSeq})
+	// Tear down the watch to simulate a reconnect/rebuild window.
+	agyTestCall(t, n, "session.unwatch", agyTestRow, nil)
+
+	// While unwatched, the RUNNING step completes in place at the same seq with final text.
+	agyTestAppend(t, file, step1End)
+	// Even if another reader calls session.items during the rebuild gap, it must not clobber
+	// the previous watch's delivered step-hash baseline.
+	itemsDuringGap, pageDuringGap := agyTestItems(t, n, agyTestRow, nil)
+	if pageDuringGap["history"] != baseHistory {
+		t.Fatalf("in-place RUNNING->DONE changed history: got %q, want %q", pageDuringGap["history"], baseHistory)
+	}
+	if len(itemsDuringGap) != 3 || itemsDuringGap[2].Text != "Here is the completed reply." {
+		t.Fatalf("items during gap = %+v", itemsDuringGap)
+	}
+
+	// Rebuild the watch with the client's since_seq (initial == true, since > 0).
+	agyTestCall(t, n, "session.watch", agyTestRow, map[string]any{"since_seq": baseSeq})
+	t.Cleanup(func() { n.unwatch(agyTestRow) })
+
+	waitFor(t, "rebuilt watch pushes same-seq completion", func() bool { return len(hub.spans()) >= 1 })
+	spans := hub.spans()
+	if len(spans) != 1 {
+		t.Fatalf("rebuilt watch emitted %d spans, want 1: %+v", len(spans), spans)
+	}
+	if spans[0].history != baseHistory || spans[0].fromSeq != baseSeq || spans[0].toSeq != baseSeq {
+		t.Fatalf("rebuilt watch span = %+v, want history=%q from=%d to=%d", spans[0], baseHistory, baseSeq, baseSeq)
+	}
+	var sawReply bool
+	for _, it := range hub.got() {
+		if it.Seq == baseSeq && it.Kind == proto.KindText && it.Text == "Here is the completed reply." {
+			sawReply = true
+		}
+	}
+	if !sawReply {
+		t.Fatalf("rebuilt watch did not push completed reply item: %+v", hub.got())
+	}
+
+	// Subsequent unchanged poll must not re-push the same step.
+	n.mu.Lock()
+	w := n.watches[agyTestRow]
+	n.mu.Unlock()
+	n.pollAgyPane(w)
+	if got := hub.spans(); len(got) != 1 {
+		t.Fatalf("unchanged poll after watch rebuild emitted extra spans: %+v", got)
+	}
+
+	// Also verify a watch rebuild after a history-changing settled rewrite during an unwatch gap
+	// emits a lightweight reset signal instead of silently pinning the new history as baseline.
+	agyTestCall(t, n, "session.unwatch", agyTestRow, nil)
+	const step1Rewritten = `{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-30T00:00:01Z","thinking":"Checking logs...","content":"Rewritten after settle."}` + "\n"
+	agyTestWrite(t, file, step0+step1Rewritten)
+	agyTestCall(t, n, "session.watch", agyTestRow, map[string]any{"since_seq": baseSeq})
+	waitFor(t, "rebuilt watch emits history reset after rewrite during gap", func() bool { return len(hub.spans()) >= 2 })
+	_, rewrittenPage := agyTestItems(t, n, agyTestRow, nil)
+	rewrittenHistory := rewrittenPage["history"].(string)
+	if batch := hub.spans()[1]; batch.history != rewrittenHistory || batch.history == baseHistory || batch.n != 0 || batch.fromSeq != baseSeq || batch.toSeq != baseSeq {
+		t.Fatalf("rebuild after rewrite span = %+v, want lightweight reset to %q", batch, rewrittenHistory)
+	}
+}
+
+func TestAgyPaneColdInitialWatchWithSincePushesBoundedLastTurn(t *testing.T) {
+	n, f, home := herdrNode(t)
+	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
+	seedAgents(t, n, f, agyTestAgent(agyTestPane, home, agyTestID))
+
+	const transcriptData = "" +
+		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"2026-11-30T00:00:00Z","content":"Older turn prompt"}` + "\n" +
+		`{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-30T00:00:01Z","content":"Older turn reply"}` + "\n" +
+		`{"step_index":2,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","created_at":"2026-11-30T00:01:00Z","content":"Latest turn prompt"}` + "\n" +
+		`{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-30T00:01:01Z","thinking":"Reasoning...","content":"Latest turn reply"}` + "\n"
+	agyTestFile(t, n.agyDataRoot(), agyTestID, transcriptData)
+
+	// Start watch directly with since_seq=4 without any prior session.items or watch baseline
+	// (simulating a watch rebuilt after a node restart).
+	hub := withHub(t, n)
+	agyTestCall(t, n, "session.watch", agyTestRow, map[string]any{"since_seq": 4})
+	t.Cleanup(func() { n.unwatch(agyTestRow) })
+
+	waitFor(t, "cold initial watch pushes bounded trailing turn", func() bool { return len(hub.spans()) >= 1 })
+	spans := hub.spans()
+	if len(spans) != 1 || spans[0].fromSeq != 4 || spans[0].toSeq != 4 {
+		t.Fatalf("cold initial watch spans = %+v", spans)
+	}
+	got := hub.got()
+	var sawLatestReply bool
+	for _, it := range got {
+		if it.Seq < 3 {
+			t.Fatalf("cold initial watch leaked older turn item: %+v", got)
+		}
+		if it.Seq == 4 && it.Kind == proto.KindText && it.Text == "Latest turn reply" {
+			sawLatestReply = true
+		}
+	}
+	if !sawLatestReply {
+		t.Fatalf("cold initial watch missed latest turn reply: %+v", got)
+	}
+
+	// Polling again with no changes must emit nothing further.
+	n.mu.Lock()
+	w := n.watches[agyTestRow]
+	n.mu.Unlock()
+	n.pollAgyPane(w)
+	if len(hub.spans()) != 1 {
+		t.Fatalf("unchanged poll after cold watch emitted extra spans: %+v", hub.spans())
+	}
+}
+
+func TestAgyPaneRecoversExternalOutputWithoutTruncatedFields(t *testing.T) {
+	n, f, home := herdrNode(t)
+	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
+	seedAgents(t, n, f, agyTestAgent(agyTestPane, home, agyTestID))
+
+	output := filepath.Join(n.agyDataRoot(), "brain", agyTestID, ".system_generated", "steps", "2", "output.txt")
+	if err := os.MkdirAll(filepath.Dir(output), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fullBody := "FULL_EXTERNAL_BODY_" + strings.Repeat("Z", 12000)
+	agyTestWrite(t, output, "Created At: 2026-12-03T11:39:21+08:00\nCompleted At: 2026-12-03T11:39:24+08:00\nCommand exited with code 0.\n\nCommand output:\n"+fullBody)
+
+	preview := fmt.Sprintf(
+		"Created At: 2026-12-03T11:39:21+08:00\nCompleted At: 2026-12-03T11:39:24+08:00\nThe tool's output was truncated due to being too long. You can find the full output in a file at file://%s.\n\nHere is a short preview.",
+		filepath.ToSlash(output),
+	)
+	transcriptData := "" +
+		`{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","created_at":"2026-12-03T11:39:00Z","content":"run tool"}` + "\n" +
+		`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-03T11:39:01Z","tool_calls":[{"name":"run_command","args":{"CommandLine":"rg x"}}]}` + "\n" +
+		fmt.Sprintf(`{"step_index":2,"type":"GENERIC","created_at":"2026-12-03T11:39:21Z","content":%q}`, preview) + "\n"
+	agyTestFile(t, n.agyDataRoot(), agyTestID, transcriptData)
+
+	items, _ := agyTestItems(t, n, agyTestRow, map[string]any{"limit": 10})
+	var res proto.Item
+	for _, it := range items {
+		if it.Kind == proto.KindToolResult {
+			res = it
+			break
+		}
+	}
+	if res.ID == "" || res.FullSize == 0 {
+		t.Fatalf("expected tool_result with full_size > 0, got %+v", res)
+	}
+	full := agyTestCall(t, n, "session.item", agyTestRow, map[string]any{"item_id": res.ID}).(proto.Item)
+	if !strings.Contains(full.Text, fullBody) || strings.Contains(full.Text, "You can find the full output") {
+		t.Fatalf("session.item did not hydrate external output.txt: len=%d", len(full.Text))
 	}
 }

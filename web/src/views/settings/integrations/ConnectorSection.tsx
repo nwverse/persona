@@ -1,7 +1,7 @@
 // Connector connection and inbox/sync sections shared by built-in connectors and extensions in IntegrationDetail (#14847).
 import { t } from "../../../i18n";
 import {
-  connectorState, connectorTone, githubOptions, isCalmConnectorNotice, isEnabled, isSignedIn, larkcliOptions,
+  connectorState, connectorTone, githubOptions, hasSignedOutContradiction, isCalmConnectorNotice, isEnabled, needsSignIn, larkcliOptions,
   signInFooter, signsInHere, undescribed,
   type ConnectorTone, type HubConnector,
 } from "../../../lib/connectors";
@@ -116,7 +116,7 @@ export function ConnectorConnectionBlock({
       {!readOnly && c.id !== "github" && hasConnectorEnableSwitch(c) && (
         <>
           <SwitchGroup c={c} a={a} />
-          {isEnabled(c) && !isSignedIn(c) && (startingState ? (
+          {isEnabled(c) && needsSignIn(c) && (startingState ? (
             !c.error && (
               <Group>
                 <p className="px-4 py-3 text-meta text-ink-3">{t("settings-hubconnector.starting", { name: c.name })}</p>
@@ -133,7 +133,10 @@ export function ConnectorConnectionBlock({
         </>
       )}
 
-      {c.status !== "ok" && !startingState && !!c.guide?.length && (
+      {/* The guide group follows the legacy view: any non-ok status with a guide (including rate_limited, which
+          isSignedIn treats as connected) keeps its recovery steps; the #20212 contradictory ok+signed-out payload
+          is added via hasSignedOutContradiction. */}
+      {!startingState && !!c.guide?.length && (c.status !== "ok" || hasSignedOutContradiction(c)) && (
         <Group title={t("settings-hubconnector.fix_title")}>
           {c.guide.map((step, i) => (
             <div key={i} className="flex items-baseline gap-3 px-4 py-2.5">

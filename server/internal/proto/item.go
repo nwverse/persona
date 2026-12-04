@@ -231,7 +231,7 @@ type Item struct {
 	Stored    *StoredItem     `json:"stored,omitempty"`
 	ID        string          `json:"id"`
 	Seq       int             `json:"seq"`
-	TS        time.Time       `json:"ts"`
+	TS        time.Time       `json:"ts,omitzero"`
 	Role      string          `json:"role"`
 	Kind      string          `json:"kind"`
 	Text      string          `json:"text,omitempty"`
@@ -277,6 +277,14 @@ type Item struct {
 	// SupervisionUser is a user's visible action folded into this work item. Ordinary items retain it across pages
 	// and cache restores, matching the iOS model; old items without the field stay unmarked.
 	SupervisionUser bool `json:"supervision_user,omitempty"`
+	// BeforeCompact marks items earlier than the latest active compact_boundary, which cannot be rewound (#18238).
+	BeforeCompact bool `json:"before_compact,omitempty"`
+	// RetiredSegment marks items belonging to a retired logical segment before an engine/machine switch (#18238).
+	RetiredSegment bool `json:"retired_segment,omitempty"`
+	// BranchGroup is overlaid by the Assistant Manager on edited user items to drive the read-only version switcher (#18238).
+	BranchGroup *BranchGroup `json:"branch_group,omitempty"`
+	// BranchRef is attached when session.item falls back to an archived historical branch item (#18238).
+	BranchRef *BranchRef `json:"branch_ref,omitempty"`
 	// Task: a background task notice, or a subagent tool result associated with its launching call.
 	Task         *TaskNote     `json:"task,omitempty"`
 	TurnDuration *TurnDuration `json:"turn_duration,omitempty"`
@@ -291,6 +299,11 @@ type Item struct {
 	// (never its "<synthetic>" placeholder), a Codex turn's turn_context model. Absent when the transcript does not
 	// say, on other roles, and from older nodes. Clients draw a divider where the model of the replies changes.
 	Model string `json:"model,omitempty"`
+	// TextLang is the language an assistant text item is written in: "zh", "ja" or "en" (textlang.Of). Set by the
+	// node on every path that hands items to the hub, which forwards it to the apps; they offer Translate under a reply
+	// only when it is not in their language (#21695). Absent when the node can't tell, on other items, and from older
+	// nodes and hubs: the apps then offer it.
+	TextLang string `json:"text_lang,omitempty"`
 	// Usage: the tokens of the model requests this item stands for, one entry per model and speed (TokenUsage, #5426).
 	// Claude Code: a request's usage once, on the first item its lines made. Codex: the turn's total, on its
 	// turn_duration item (on its interrupted notice when the user stopped it). A finished subagent's result or
@@ -530,7 +543,8 @@ type MessageSource struct {
 }
 
 const (
-	A2ADeliveryPrefix   = "persona-a2a-" // Manager-assigned client message IDs for A2A deliveries.
+	SegmentOnceIDPrefix = "segment-once:" // Manager-assigned client message IDs for logical once-only delivery.
+	A2ADeliveryPrefix   = "persona-a2a-"  // Manager-assigned client message IDs for A2A deliveries.
 	SourceConversation  = "conversation"
 	SourcePatrol        = "patrol"
 	SourceFollowup      = "followup"
@@ -546,6 +560,9 @@ const (
 	// SourceSideConversation is an agent_send request wrapped by RenderSideConversation: another conversation's
 	// request to an Agent that already holds a task, never the owner answering that task (prompts/assistant/side_conversation.md).
 	SourceSideConversation = "side_conversation"
+	// SourceWeeklyReview is a weekly review meeting's first message (#19127): the review the call walks through, written
+	// by Persona, never the owner's words.
+	SourceWeeklyReview = "weekly_review"
 )
 
 // SourceFromInjected upgrades existing metadata without guessing from ordinary text.

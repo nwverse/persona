@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -106,9 +108,7 @@ func newBlockerQueueTestEnv(t *testing.T, todosV2 bool) (*Service, *fakeHub, *me
 	s := newServiceOn(t, f, st)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 	s.briefsOptional = true
-	if todosV2 {
-		setBlockersTodosV2Flag(t, s, true, false)
-	}
+	setTodosV2Enabled(t, s, todosV2)
 	return s, f, st
 }
 
@@ -154,27 +154,6 @@ func createAndStartBlockedPlan(t *testing.T, s *Service, st *memBlockerQueueStor
 		}
 	}
 	return plan
-}
-
-func waitForCondition(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
-	t.Helper()
-	if cond() {
-		return
-	}
-	deadline := time.NewTimer(timeout)
-	defer deadline.Stop()
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-deadline.C:
-			t.Fatalf("timed out waiting for %s", desc)
-		case <-ticker.C:
-			if cond() {
-				return
-			}
-		}
-	}
 }
 
 func doBlockerHTTP(s *Service, method, path, role, body string) *httptest.ResponseRecorder {
@@ -329,6 +308,7 @@ func TestTodosV2AttentionPrefsExplicitSettingsTargetGuard(t *testing.T) {
 func TestTodosV2BlockersHTTPRoutes(t *testing.T) {
 	st := newMemBlockerQueueStore()
 	s, _ := newQuietServiceOn(t, st)
+	setTodosV2Enabled(t, s, false)
 	ctx := context.Background()
 
 	openTodo, err := s.createTodo(ctx, "Open task", "", "conv1", "")

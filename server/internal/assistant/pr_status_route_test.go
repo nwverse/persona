@@ -111,7 +111,7 @@ func TestPREventsRouteToAgentSetting(t *testing.T) {
 				return
 			}
 		}
-		if q.Summary != wantCard {
+		if cardChange(q.Summary) != wantCard {
 			t.Errorf("card summary = %q, want %q", q.Summary, wantCard)
 		}
 		raw, _ := json.Marshal(proto.Resolution{Allow: &allow})

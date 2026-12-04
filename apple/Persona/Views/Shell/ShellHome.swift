@@ -72,17 +72,8 @@ struct ShellHome: View {
                 // On the welcome, and under a failed first message (#1368): why it failed, what to do about it.
                 if pending == nil || pending?.failed != nil {
                     if let error = shownError {
-                        Group {
-                            if AppStyle.current.usesBeautifulUI {
-                                ShellErrorNote(text: error).padding(.horizontal, Theme.Space.s)
-                            } else {
-                                Label(error, systemImage: Theme.Icon.error)
-                                    .font(Theme.Font.caption)
-                                    .foregroundStyle(Theme.danger)
-                                    .padding(.horizontal, Theme.Space.l)
-                            }
-                        }
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { room.error = $0 }
+                        StartErrorNote(text: error)
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { room.error = $0 }
                     }
                     VStack(spacing: Theme.Space.m) {
                         PushHealthNotice(group: model.hub?.group ?? "")
@@ -183,6 +174,25 @@ private struct AtMostHeight: Layout {
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         subviews.first?.place(at: bounds.origin, proposal: offer(width: bounds.width))
+    }
+}
+
+/// Why a new conversation's first message did not start (#1368), over the composer: Persona's new conversation and a
+/// space's page (`FailedFirstMessage`, #19500) say it the same way, whole in every style. Over a space's composer with
+/// the keyboard up the page is short, and the Liquid Glass line was cut to one line with an ellipsis.
+struct StartErrorNote: View {
+    var text: String
+
+    var body: some View {
+        if AppStyle.current.usesBeautifulUI {
+            ShellErrorNote(text: text).padding(.horizontal, Theme.Space.s)
+        } else {
+            Label(text, systemImage: Theme.Icon.error)
+                .font(Theme.Font.caption)
+                .foregroundStyle(Theme.danger)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, Theme.Space.l)
+        }
     }
 }
 
@@ -444,12 +454,19 @@ struct ShellDestinations: ViewModifier {
     var agentRoutes = true
     @StateObject private var accounts = InboxAccountState()
     @State private var pusher = SplitPush()
+    @Environment(\.foldNavigation) private var foldNav
+    @Environment(\.builtTree) private var builtTree
+    @Environment(\.shownTree) private var shownTree
 
     /// The explicit closure from Assistant, or this destination's own path in the unified Sidebar layout.
     private var routeChat: ((InboxChatRoute) -> Void)? {
         if let inboxChat { return inboxChat }
         guard enabled else { return nil }
-        return { path.append($0) }
+        return { route in
+            path.append(route)
+            foldNav?.recordAssistantAgent(key: route.key, manager: route.manager, depth: path.count,
+                                          tree: builtTree, shown: shownTree)
+        }
     }
 
     private var splitPush: SplitPush {
@@ -551,6 +568,7 @@ struct ShellDestinations: ViewModifier {
         case .knowledge: KnowledgeView()
         #if os(iOS)
         case .starred: StarredMessagesPage()
+        case .notifications: AssistantNotificationsPage()
         #endif
         case .recordings:
             #if os(iOS) || os(visionOS)

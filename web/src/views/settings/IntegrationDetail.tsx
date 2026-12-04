@@ -2,9 +2,7 @@
 // Composes built-in services, standalone channels/connectors, and extensions through the shared
 // capability-section IntegrationDetailShell, mounted stably by canonical resource identity
 // `(manager, kind, id)` so crossing the 740px split breakpoint preserves configuration state.
-import { useMailboxEnabled } from "../../lib/mail";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { hubServes, moduleFeature } from "../../core/module-host";
 import { formatList, t } from "../../i18n";
 import { ConnectedWorkGroup, useExternalBindingSummary } from "../../features/external-sources/ConnectedWorkGroup";
 import { externalProviderForConnector } from "../../features/external-sources/ExternalSourceSettingsEntry";
@@ -15,13 +13,13 @@ import { errorText, isAbort } from "../../lib/api";
 import { canBind, isBound, type ChannelDetail } from "../../lib/channels";
 import {
   connectorLogout, connectorState, connectorTone, deleteConnectorArchive, deleteConnectorData, deletedLine, imessageAIFooter,
-  isEnabled, isSignedIn, logoutMessage, signsInHere, storesData, undescribed, type ConnectorTone, type HubConnector,
+  isEnabled, isSignedIn, needsSignIn as connectorNeedsSignIn, logoutMessage, signsInHere, storesData, undescribed, type ConnectorTone, type HubConnector,
 } from "../../lib/connectors";
 import { authLogout, authStateText, canSignOut, needsSignIn, shownPages, signInAsked, signInLabel, takeSignIn } from "../../lib/extension-auth";
 import { marketOf } from "../../lib/extension-market";
 import { dependencyText, dependentError, type Contribution, type Dependent } from "../../lib/extension-model";
 import {
-  channelOf, extensionTone, fieldLabel, permissionDetail, permissionTitle, pointText, runNote, sandboxState,
+  channelOf, extensionTone, fieldLabel, pointText, revokeImpliedEvents, runNote, sandboxState,
   saveFooter, secretState, setContribution, setExtensionAutoUpgrade, setExtensionEnabled, setupSecret, stateLine,
   type ExtensionField, type ExtensionSecret, type ExtensionUpgrade, type JsonObject,
 } from "../../lib/extensions";
@@ -41,8 +39,8 @@ import { ExtensionInfoAccess } from "./ExtensionInfoAccess";
 import { useIMessageSettings } from "./HubConnector";
 import { PackMemberRow, UninstallDialog, useInstalledNames } from "./ExtensionMarket";
 import {
-  FieldRow, hasLauncherField, SandboxGroup, SecretDialog, SecretProviderGroups,
-  useFormLaunchers, type FieldProps,
+  FieldRow, hasLauncherField, Permissions, SandboxGroup, SecretDialog, SecretProviderGroups,
+  StopImpliedEventsDialog, useFormLaunchers, type FieldProps,
 } from "./Extensions";
 import {
   enableFooter, Information as ExtensionInformationGroup, lifecycleReason,
@@ -65,24 +63,23 @@ import { ConnectorConnectionBlock, connectorHasInbox, ConnectorInboxBlock, hasCo
 import {
   BuiltinMark, ConnectorReadError, IntegrationDetailCloseProvider, IntegrationDetailShell, IntegrationSubscriptions,
   isGitHubIntegration, KnowledgeScopeShortcut, LastChannelEvent, originBadgeLabel,
-  ProjectedStatus, SavedRepositoriesShortcut, useIntegrationDetailBackLabel, type IntegrationDetailSlots, type IntegrationOrderedSlot,
+  IntegrationStatus, SavedRepositoriesShortcut, useIntegrationDetailBackLabel, type IntegrationDetailSlots, type IntegrationOrderedSlot,
 } from "./integrations/DetailShell";
 import { FeishuBotDetail } from "./integrations/FeishuBotSection";
 import {
   fieldsHaveError, integrationResourceKey, isIntegrationsV2Active, partitionExtensionFields,
-  partitionExtensionSecrets, resolveBuiltinChannelId, resolveBuiltinConnectorId, resolveIntegrationResource,
+  partitionExtensionSecrets,
   type BuiltinIntegrationId, type IntegrationSectionId, type IntegrationTarget,
 } from "./integrations/model";
 import { DangerZone, DisclosureRow } from "./integrations/primitives";
-import { editableSection, projectedSections, type ProjectedDetail } from "./integrations/projectedDetail";
+import { withChannelAccess, type IntegrationDetailModel } from "./integrations/detailModel";
 
 export type { BuiltinIntegrationId, IntegrationSectionId, IntegrationTarget };
 export { isIntegrationsV2Active, partitionExtensionFields, partitionExtensionSecrets };
 
 export interface IntegrationDetailProps {
   target: IntegrationTarget & { manager: string };
-  /** Read-only metadata for this exact resource when the owning assistant supports projection. */
-  projection?: ProjectedDetail;
+  model: IntegrationDetailModel;
   /** Proposed configuration from a settings link, kept as an unsaved draft. */
   prefill?: JsonObject;
   /** Back action; omit when the top bar (phone) or desktop split-pane list already provides navigation. */
@@ -141,12 +138,6 @@ const CONN_DOT: Record<ConnectorTone, string> = {
 
 function hasBinding(d: ChannelDetail | null) {
   return !!d && !d.read_only && d.source !== "market" && (canBind(d) || isBound(d));
-}
-
-function projectedChannelController(ctl: ReturnType<typeof useChannelController>, projection?: ProjectedDetail) {
-  if (!projection || !ctl.detail) return ctl;
-  const section = projectedSections(projection, "conversation_and_push", "channel").find(({ ref }) => ref.id === ctl.detail?.id);
-  return section && editableSection(section) ? ctl : { ...ctl, detail: { ...ctl.detail, read_only: true } };
 }
 
 /** Renders a slice of extension config fields (flat fields + object groups) in manifest order sharing the unified draft. */
@@ -232,39 +223,32 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
   const picked = useChosenManager();
   const effectiveManager = props.target.manager;
   const storeEnabled = useStore((s) => isIntegrationsV2Active(s.assistant, effectiveManager, picked));
-  const mailEnabled = useMailboxEnabled();
-  const larkModule = useStore((s) => hubServes(moduleFeature("lark"), s));
   const inheritedBackLabel = useIntegrationDetailBackLabel();
   const enabled = props.integrationsV2 ?? storeEnabled;
 
   if (!enabled) return <>{props.fallback ?? null}</>;
 
-  const { target, projection } = props;
-  const resource = resolveIntegrationResource(target, effectiveManager, projection?.detail.item.ref);
+  const { target, model } = props;
+  const resource = model.ref;
   const resourceKey = integrationResourceKey(resource.manager, resource.kind, resource.id);
 
-  if (target.kind === "builtin") {
-    const moduleOff = projection?.detail.item.availability.state === "module_off";
-    const mailOff = (projection ? moduleOff : !mailEnabled) && target.id === "mail";
-    const feishuOff = (projection ? moduleOff : !larkModule) && (
-      target.id === "feishu-bot" || target.id === "feishu" || target.channelId === "feishu" ||
-      target.id === "larkcli" || target.connectorId === "larkcli"
+  if (target.kind === "builtin" && model.moduleOff) {
+    const mailOff = target.id === "mail";
+    const feishuOff = ["feishu-bot", "feishu", "larkcli"].includes(target.id) ||
+      target.channelId === "feishu" || target.connectorId === "larkcli";
+    const back = props.onBack ?? props.onUnavailableBack;
+    return (
+      <div data-integration-detail={target.id} data-integration-kind="builtin" data-integration-resource={resourceKey}>
+        {back && (
+          <Button tone="quiet" icon="chevronLeft" onClick={back} className="touch-hit -ml-2 mb-3 whitespace-nowrap">
+            {inheritedBackLabel ?? t("settings-integrations.back")}
+          </Button>
+        )}
+        <Group title={model.item?.name ?? target.name ?? t(mailOff ? "settings-connectors.mail" : "settings-feishubot.title")}>
+          <SettingsHint>{t(mailOff ? "settings-integrations.mail_module_off" : feishuOff ? "settings-integrations.feishu_module_off" : "settings-integrations.projection_module_off")}</SettingsHint>
+        </Group>
+      </div>
     );
-    if (mailOff || feishuOff || moduleOff) {
-      const back = props.onBack ?? props.onUnavailableBack;
-      return (
-        <div data-integration-detail={target.id} data-integration-kind="builtin" data-integration-resource={resourceKey}>
-          {back && (
-            <Button tone="quiet" icon="chevronLeft" onClick={back} className="touch-hit -ml-2 mb-3 whitespace-nowrap">
-              {inheritedBackLabel ?? t("settings-integrations.back")}
-            </Button>
-          )}
-          <Group title={projection?.detail.item.name ?? t(mailOff ? "settings-connectors.mail" : "settings-feishubot.title")}>
-            <SettingsHint>{t(mailOff ? "settings-integrations.mail_module_off" : feishuOff ? "settings-integrations.feishu_module_off" : "settings-integrations.projection_module_off")}</SettingsHint>
-          </Group>
-        </div>
-      );
-    }
   }
 
   const withClose = (node: ReactNode) => (
@@ -277,7 +261,7 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
         key={resourceKey}
         resourceKey={resourceKey}
         target={target}
-        projection={projection}
+        model={model}
         manager={effectiveManager}
         prefill={props.prefill}
         onBack={props.onBack}
@@ -292,13 +276,13 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
     );
   }
 
-  if (target.id === "feishu-bot" && (!projection || projection.detail.item.ref.kind === "service")) {
+  if (target.id === "feishu-bot" && resource.kind === "service") {
     return withClose(
       <FeishuBotDetail
         key={resourceKey}
         resourceKey={resourceKey}
         target={target}
-        projection={projection}
+        model={model}
         manager={effectiveManager}
         onBack={props.onBack}
         onSwitchAssistant={props.onSwitchAssistant}
@@ -308,16 +292,15 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
     );
   }
 
-  const isServiceRef = !projection || projection.detail.item.ref.kind === "service";
-  const isPersonaApp = target.id === "apps" ||
-    (projection?.detail.item.ref.kind === "channel" && projection.detail.item.ref.id === "apps");
+  const isServiceRef = resource.kind === "service";
+  const isPersonaApp = target.id === "apps";
   if (isPersonaApp) {
     return withClose(
       <PersonaAppDetail
         key={resourceKey}
         resourceKey={resourceKey}
         target={target}
-        projection={projection}
+        model={model}
         manager={effectiveManager}
         onBack={props.onBack}
         onSwitchAssistant={props.onSwitchAssistant}
@@ -332,7 +315,7 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
         key={resourceKey}
         resourceKey={resourceKey}
         target={target}
-        projection={projection}
+        model={model}
         manager={effectiveManager}
         onBack={props.onBack}
         onSwitchAssistant={props.onSwitchAssistant}
@@ -347,7 +330,7 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
         key={resourceKey}
         resourceKey={resourceKey}
         target={target}
-        projection={projection}
+        model={model}
         manager={effectiveManager}
         onBack={props.onBack}
         onSwitchAssistant={props.onSwitchAssistant}
@@ -357,15 +340,14 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
     );
   }
   const isGitHubBuiltin = target.id === "github" ||
-    target.connectorId === "github" ||
-    (projection?.detail.item.ref.kind === "connector" && projection.detail.item.ref.id === "github");
+    target.connectorId === "github";
   if (isGitHubBuiltin) {
     return withClose(
       <GitHubBuiltinDetail
         key={resourceKey}
         resourceKey={resourceKey}
         target={target}
-        projection={projection}
+        model={model}
         manager={effectiveManager}
         onBack={props.onBack}
         onSwitchAssistant={props.onSwitchAssistant}
@@ -375,15 +357,14 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
     );
   }
   const isIMessageBuiltin = target.id === "imessage" ||
-    target.connectorId === "imessage" ||
-    (projection?.detail.item.ref.kind === "connector" && projection.detail.item.ref.id === "imessage");
+    target.connectorId === "imessage";
   if (isIMessageBuiltin) {
     return withClose(
       <IMessageBuiltinDetail
         key={resourceKey}
         resourceKey={resourceKey}
         target={target}
-        projection={projection}
+        model={model}
         manager={effectiveManager}
         onBack={props.onBack}
         onSwitchAssistant={props.onSwitchAssistant}
@@ -398,9 +379,9 @@ export function IntegrationDetail(props: IntegrationDetailProps) {
       key={resourceKey}
       resourceKey={resourceKey}
       target={target}
-      projection={projection}
+      model={model}
       manager={effectiveManager}
-      hasFeishuBot={props.hasFeishuBot ?? larkModule}
+      hasFeishuBot={props.hasFeishuBot}
       onBack={props.onBack}
       onSwitchAssistant={props.onSwitchAssistant}
       onSettings={props.onSettings}
@@ -440,7 +421,7 @@ function ExtensionConnectedWork({
 function BuiltinCapabilityDetail({
   resourceKey,
   target,
-  projection,
+  model,
   manager,
   hasFeishuBot = false,
   onBack,
@@ -451,7 +432,7 @@ function BuiltinCapabilityDetail({
 }: {
   resourceKey: string;
   target: Extract<IntegrationTarget, { kind: "builtin" }>;
-  projection?: ProjectedDetail;
+  model: IntegrationDetailModel;
   manager: string;
   hasFeishuBot?: boolean;
   onBack?: () => void;
@@ -460,21 +441,20 @@ function BuiltinCapabilityDetail({
   onOpenBuiltin?: (id: string, manager?: string) => void;
   onOpenSources?: (state?: string, manager?: string) => void;
 }) {
-  const service = !projection || projection.detail.item.ref.kind === "service";
+  const service = model.ref.kind === "service";
   const isMail = service && target.id === "mail";
   const isLarkGateway = service && target.id === "lark";
-  const channelId = projection ? target.channelId ?? null : resolveBuiltinChannelId(target);
-  const connectorId = projection ? (isMail || isLarkGateway ? null : target.connectorId ?? null) : resolveBuiltinConnectorId(target);
-  const serviceConnection = projectedSections(projection, "connection", "service")[0];
-  const editService = !projection || (!!serviceConnection && editableSection(serviceConnection));
-  const editConnector = !projection || projectedSections(projection, "connection", "connector").some(editableSection);
-  const editConnectorInbox = !projection || projectedSections(projection, "inbox_and_sync", "connector").some(editableSection);
+  const channelId = target.channelId ?? null;
+  const connectorId = target.connectorId ?? null;
+  const editService = model.canEdit("connection", "service");
+  const editConnector = model.canEdit("connection", "connector", connectorId ?? undefined);
+  const editConnectorInbox = model.canEdit("inbox_and_sync", "connector", connectorId ?? undefined);
 
   const { client: connectorClient } = useScopedAssistant(ownedAssistant(manager), "connector", connectorId ?? target.id);
-  const channelCtl = projectedChannelController(useChannelController(channelId, manager), projection);
+  const channelCtl = withChannelAccess(useChannelController(channelId, manager), model);
 
   const { connectors, loaded: connectorsLoaded, load: loadConnector, loading: connectorLoading, error: connectorReadError, onSaved } =
-    useDetailConnectors(connectorId ? [connectorId] : [], manager, !!projection);
+    useDetailConnectors(connectorId ? [connectorId] : [], manager, model.readConnectors);
   const connector = connectors[0];
   const connectorError = connectorReadError || (connectorsLoaded && !connector ? t("settings-hubconnector.not_on_hub") : "");
   const [reloadKey, setReloadKey] = useState(0);
@@ -484,7 +464,7 @@ function BuiltinCapabilityDetail({
   const [dangerNotice, setDangerNotice] = useState("");
 
   const refreshAll = () => {
-    projection?.refresh();
+    model.refresh();
     if (isMail || isLarkGateway) setReloadKey((key) => key + 1);
     void loadConnector({ fresh: true });
     if (channelId) void channelCtl.load();
@@ -508,15 +488,15 @@ function BuiltinCapabilityDetail({
 
   const subscriptionConnectorId = connectorId ?? (isMail ? "mail" : isLarkGateway ? "lark" : null);
   const subscriptions = countsOf(useSubscriptionSummary(manager), (l) => l.connector === subscriptionConnectorId);
-  const isGitHub = (!projection || connectorId !== null) && isGitHubIntegration(target.id, connectorId ? [connectorId] : []);
+  const isGitHub = connectorId !== null && isGitHubIntegration(target.id, connectorId ? [connectorId] : []);
   const showKnowledgeScope =
     isMail ||
     isLarkGateway ||
     connectorId === "larkcli" ||
     (connector?.capabilities?.includes("history") ?? false);
-  const showInboxSection = (!projection || projectedSections(projection, "inbox_and_sync").length > 0) &&
+  const showInboxSection = model.canShow("inbox_and_sync") &&
     (showKnowledgeScope || (!!connector && connectorHasInbox(connector) && editConnectorInbox) || !!subscriptions);
-  const serviceReadOnly = Boolean(serviceConnection && !editService);
+  const serviceReadOnly = service && model.canShow("connection", "service") && !editService;
   const hasConnectorConnectionContent = Boolean(
     connectorId && (
       connectorError ||
@@ -528,13 +508,11 @@ function BuiltinCapabilityDetail({
       (connector.status !== "ok" && connector.status !== "starting" && Boolean(connector.guide?.length))
     ),
   );
-  const showConnection = (service && editService && (!projection || serviceConnection) && (isMail || isLarkGateway)) ||
+  const showConnection = (service && editService && (isMail || isLarkGateway)) ||
     hasConnectorConnectionContent || isGitHub || hasBinding(channelCtl.detail);
   const soleChannelBinding = Boolean(channelId && hasBinding(channelCtl.detail) && !isMail && !isLarkGateway && !hasConnectorConnectionContent && !isGitHub);
   const sourceChannel = channelCtl.detail?.installed && channelCtl.detail.kind !== "app" ? channelId : null;
-  const externalSources = projection
-    ? projectedSections(projection, "external_sources").filter(editableSection).map(({ ref }) => ref.id)
-    : [connectorId ?? "", sourceChannel ?? ""].filter(Boolean);
+  const externalSources = model.externalSources([connectorId ?? "", sourceChannel ?? ""]);
   const externalProviders = useMemo(
     () => [...new Set(externalSources.filter(Boolean).map(externalProviderForConnector))],
     [externalSources],
@@ -549,8 +527,8 @@ function BuiltinCapabilityDetail({
       ].filter(Boolean)
     : [];
 
-  const status = projection ? (
-    <ProjectedStatus projection={projection} channel={channelCtl.detail} />
+  const status = model.status ? (
+    <IntegrationStatus status={model.status} channel={channelCtl.detail} />
   ) : connector ? (
     <>
       <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", CONN_DOT[connectorTone(connector)])} />
@@ -565,9 +543,7 @@ function BuiltinCapabilityDetail({
     </>
   ) : undefined;
 
-  const badge = projection
-    ? originBadgeLabel(projection.detail.item.origin, "builtin")
-    : originBadgeLabel(undefined, "builtin");
+  const badge = originBadgeLabel(model.item?.origin, "builtin");
 
   const canConnectorLogout = Boolean(
     editConnector && connector && connector.id !== "imessage" && hasConnectorEnableSwitch(connector) && (isSignedIn(connector) || !!connector.via),
@@ -744,7 +720,7 @@ function BuiltinCapabilityDetail({
       <PersonaAppDetail
         resourceKey={resourceKey}
         target={target}
-        projection={projection}
+        model={model}
         manager={manager}
         onBack={onBack}
         onSwitchAssistant={onSwitchAssistant}
@@ -783,7 +759,7 @@ function BuiltinCapabilityDetail({
       onBack={onBack}
       onSwitchAssistant={onSwitchAssistant}
       onRefresh={refreshAll}
-      refreshDisabled={connectorLoading || channelCtl.loading || projection?.loading}
+      refreshDisabled={connectorLoading || channelCtl.loading || model.loading}
       mark={<BuiltinMark id={target.id} channel={channelCtl.detail} />}
       title={title}
       badge={badge}
@@ -795,7 +771,7 @@ function BuiltinCapabilityDetail({
       banner={showLarkCLIBanner ? (
         <LarkCLIIntegratedBanner manager={manager} onOpenBuiltin={onOpenBuiltin} onSettings={onSettings} />
       ) : undefined}
-      projection={projection}
+      model={model}
       slots={slots}
       dialogs={dangerDialogCopy ? (
         <Dialog
@@ -822,7 +798,7 @@ function BuiltinCapabilityDetail({
 type ExtensionCapabilityProps = {
   resourceKey: string;
   target: Extract<IntegrationTarget, { kind: "extension" }>;
-  projection?: ProjectedDetail;
+  model: IntegrationDetailModel;
   manager: string;
   prefill?: JsonObject;
   onBack?: () => void;
@@ -844,7 +820,7 @@ function ExtensionCapabilityResource({
   resourceKey,
   binding,
   target,
-  projection,
+  model,
   manager,
   prefill,
   onBack: back,
@@ -869,6 +845,9 @@ function ExtensionCapabilityResource({
   const [removing, setRemoving] = useState(false);
   const [dependents, setDependents] = useState<Dependent[] | null>(null);
   const [packOff, setPackOff] = useState(false);
+  const [confirmStopImpliedEvents, setConfirmStopImpliedEvents] = useState(false);
+  const [stoppingImpliedEvents, setStoppingImpliedEvents] = useState(false);
+  const stoppingImpliedEventsRef = useRef(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [setupGuideOpen, setSetupGuideOpen] = useState(false);
   const [heroSignInOpen, setHeroSignInOpen] = useState(false);
@@ -887,33 +866,21 @@ function ExtensionCapabilityResource({
   const startedSignIn = useRef(false);
   useEffect(() => void takeSignIn(id), [id]);
 
-  const projectedChannels = projectedSections(projection, "conversation_and_push", "channel");
-  const channelId = projection
-    ? (target.channelId ? projectedChannels.find(({ ref }) => ref.id === target.channelId) : projectedChannels[0])?.ref.id ?? null
-    : target.channelId ?? (detail ? channelOf(detail) : null);
-  const channelIds = projection ? projectedChannels.map(({ ref }) => ref.id)
-    : target.channelIds ?? detail?.contributes?.channel ?? [];
+  const channelId = target.channelId ?? model.relatedIds("conversation_and_push", "channel",
+    detail ? [channelOf(detail) ?? ""].filter(Boolean) : [])[0] ?? null;
+  const channelIds = model.relatedIds("conversation_and_push", "channel", target.channelIds ?? detail?.contributes?.channel ?? []);
   const channelContribution = detail?.contributions?.find((c) => c.point === "channel" &&
     (channelId ? c.id === channelId : c.can_disable && !c.via && !c.enabled));
   const independentChannel = channelContribution?.can_disable && !channelContribution.via ? channelContribution : undefined;
-  const channelCtl = projectedChannelController(useChannelController(independentChannel?.enabled === false ? null : channelId, manager), projection);
+  const channelCtl = withChannelAccess(useChannelController(independentChannel?.enabled === false ? null : channelId, manager), model);
 
-  const projectedDetail = projection?.detail;
-  const projectedConnections = useMemo(() => projectedSections(projection, "connection", "connector"), [projection]);
-  const connectorIds = useMemo(() => {
-    if (projectedDetail) return projectedConnections.map(({ ref }) => ref.id);
-    const ids = new Set<string>();
-    if (target.connectorId) ids.add(target.connectorId);
-    for (const cid of detail?.contributes?.connectors ?? []) {
-      if (cid.trim()) ids.add(cid);
-    }
-    return [...ids];
-  }, [projectedConnections, projectedDetail, target.connectorId, detail?.contributes?.connectors]);
-  const { connectors, loading: connectorsLoading, error: connectorError, load: loadConnectors, onSaved } = useDetailConnectors(connectorIds, manager, !!projection);
+  const declaredIds = [...new Set([target.connectorId ?? "", ...(detail?.contributes?.connectors ?? [])].filter((id) => id.trim()))];
+  const connectorIds = model.relatedIds("connection", "connector", declaredIds);
+  const editConnector = (id: string) => model.canEdit("connection", "connector", id);
+  const { connectors, loading: connectorsLoading, error: connectorError, load: loadConnectors, onSaved } =
+    useDetailConnectors(connectorIds, manager, model.readConnectors);
   const { client: messageClient } = useScopedAssistant(ownedAssistant(manager), "connector", "imessage");
-  const manageMessages = connectorIds.includes("imessage") && (!projection || projectedConnections.some((section) =>
-    section.ref.id === "imessage" && editableSection(section)));
-  const messages = useIMessageSettings(messageClient, manageMessages, projection?.refresh);
+  const messages = useIMessageSettings(messageClient, connectorIds.includes("imessage") && editConnector("imessage"), model.refresh);
   const lastConnectorRefresh = useRef(connectorRefreshKey);
   useEffect(() => {
     if (lastConnectorRefresh.current === connectorRefreshKey) return;
@@ -922,18 +889,14 @@ function ExtensionCapabilityResource({
   }, [connectorRefreshKey, loadConnectors]);
 
   const allFields = detail?.form?.fields;
-  const editableGroups = useMemo(() => new Set(projectedDetail?.sections
-    .filter((section) => section.ref.kind === "extension" && section.ref.id === id && editableSection(section))
-    .flatMap((section) => section.configuration_groups ?? [])), [projectedDetail, id]);
+  const { configurationGroups } = model;
   const sections = useMemo(() => {
     const parts = partitionExtensionFields(allFields);
-    if (projectedDetail) {
-      for (const group of Object.keys(parts) as (keyof typeof parts)[]) {
-        if (!editableGroups.has(group)) parts[group] = [];
-      }
+    for (const group of Object.keys(parts) as (keyof typeof parts)[]) {
+      if (!configurationGroups.includes(group)) parts[group] = [];
     }
     return parts;
-  }, [allFields, projectedDetail, editableGroups]);
+  }, [allFields, configurationGroups]);
 
   const v2SaveBarLabel = Object.keys(problems).length
     ? t("settings-extensions.not_a_number")
@@ -959,11 +922,10 @@ function ExtensionCapabilityResource({
   }, [advancedError, fieldErrors, problems]);
 
   const p = detail;
-  const lifecycle = projectedSections(projection, "lifecycle", "extension");
-  const editableLifecycle = editable && (!projection || lifecycle.some(editableSection));
-  const editableConfig = editable && (!projection || editableGroups.size > 0);
-  const canConfigureSecrets = editable && (!projection || editableGroups.has("general"));
-  const showAuth = !!p?.auth && (!projection || editableLifecycle || (editable && editableGroups.has("connection")));
+  const editableLifecycle = editable && model.canEdit("lifecycle", "extension", id);
+  const editableConfig = editable && configurationGroups.length > 0;
+  const canConfigureSecrets = editable && configurationGroups.includes("general");
+  const showAuth = !!p?.auth && (editableLifecycle || (editable && configurationGroups.includes("connection")));
 
   useEffect(() => {
     if (startSignIn && !startedSignIn.current && p && p.enabled !== false && showAuth && p.auth) {
@@ -1005,6 +967,25 @@ function ExtensionCapabilityResource({
     }
   };
 
+  const stopImpliedEvents = async () => {
+    if (offline || toggling || stoppingImpliedEvents || stoppingImpliedEventsRef.current || !editableLifecycle) return;
+    stoppingImpliedEventsRef.current = true;
+    setStoppingImpliedEvents(true);
+    try {
+      await mutate("management", (client) => revokeImpliedEvents(id, client));
+      setConfirmStopImpliedEvents(false);
+      toast(t("settings-extensions.permission_implied_events_stopped"), "ok");
+    } catch (error) {
+      if (!isAbort(error)) {
+        setConfirmStopImpliedEvents(false);
+        toast(t("settings-extensions.permission_implied_events_stop_failed", { error: errorText(error) }), "error");
+      }
+    } finally {
+      stoppingImpliedEventsRef.current = false;
+      setStoppingImpliedEvents(false);
+    }
+  };
+
   const computers = !!detail?.contributes?.computer;
   const nodes = detail?.node_machines ? { field: detail.node_machines, states: detail.nodes ?? [] } : undefined;
   const launchers = useFormLaunchers(hasLauncherField(detail?.form?.fields), detail?.id);
@@ -1025,41 +1006,37 @@ function ExtensionCapabilityResource({
     onSecret: setSecret,
   };
 
-  const configurationUnavailable = projectedDetail?.sections.some((section) => section.kind === "extension_configuration" &&
-    section.availability.reason === "read_failed");
+  const configurationUnavailable = model.configurationUnavailable;
   const setupTarget = canConfigureSecrets ? setupSecret(p?.needs_setup, p?.secrets) : undefined;
   const topSecrets = canConfigureSecrets ? (p?.secrets ?? []).filter((s) => !s.list) : [];
-  const uiPages = p && (!projection || lifecycle.length > 0) ? shownPages(p.ui, p.auth) : [];
-  const projectedInbox = projectedSections(projection, "inbox_and_sync");
+  const uiPages = p && model.canShow("lifecycle", "extension") ? shownPages(p.ui, p.auth) : [];
 
   const isGitHub = isGitHubIntegration(id, connectorIds, p?.contributes?.repository_providers);
-  const showKnowledgeScope = (!projection || projectedInbox.length > 0) &&
+  const showKnowledgeScope = model.canShow("inbox_and_sync") &&
     (connectors.some((c) => c.capabilities?.includes("history")) || id === "larkx");
 
   const showHeroAuthAction = Boolean(p && p.enabled !== false && showAuth && p.auth && needsSignIn(p.auth));
   const showInlineAuth = Boolean(showAuth && p?.auth && !showHeroAuthAction);
   const hasVisibleConnectorConn = connectors.some((c) => {
-    const connReadOnly = !!projection && !projectedConnections.some((section) => section.ref.id === c.id && editableSection(section));
+    const connReadOnly = !editConnector(c.id);
     if (!showAuth) return true;
     if (c.error || (c.status !== "ok" && c.status !== "starting" && Boolean(c.guide?.length))) return true;
     if (!connReadOnly && hasConnectorEnableSwitch(c)) return true;
     if (!connReadOnly && (c.id === "imessage" || c.id === "github")) return true;
     if (!connReadOnly && c.enabled === false) return true;
-    if (!connReadOnly && isEnabled(c) && !isSignedIn(c) && (undescribed(c) || (signsInHere(c) && !showHeroAuthAction))) return true;
+    if (!connReadOnly && isEnabled(c) && connectorNeedsSignIn(c) && (undescribed(c) || (signsInHere(c) && !showHeroAuthAction))) return true;
     return false;
   });
 
   const hasChannelSection = !!p && (!!channelId || !!independentChannel || (editable && sections.channel.length > 0));
-  const inboxConnectors = connectors.filter((connector) => connectorHasInbox(connector) && (!projection ||
-    projectedInbox.some((section) => section.ref.kind === "connector" && section.ref.id === connector.id && editableSection(section))));
+  const inboxConnectors = connectors.filter((connector) => connectorHasInbox(connector) &&
+    model.canEdit("inbox_and_sync", "connector", connector.id));
   const subscriptions = countsOf(useSubscriptionSummary(manager), (l) => l.extension === id);
-  const showSubscriptions = (p?.enabled ?? true) && !!subscriptions && (projection
-    ? projectedInbox.some(({ ref }) => ref.kind === "connector" || ref.kind === "subscription")
-    : !!p?.contributes?.connectors?.length);
+  const hasSubscriptionSection = model.relatedIds("inbox_and_sync", "connector", p?.contributes?.connectors ?? []).length > 0 ||
+    model.relatedIds("inbox_and_sync", "subscription", []).length > 0;
+  const showSubscriptions = (p?.enabled ?? true) && !!subscriptions && hasSubscriptionSection;
 
-  const externalSources = projection
-    ? projectedSections(projection, "external_sources").filter(editableSection).map(({ ref }) => ref.id)
-    : [...connectorIds, ...(p?.contributes?.channel ?? []), channelId ?? ""];
+  const externalSources = model.externalSources([...connectorIds, ...(p?.contributes?.channel ?? []), channelId ?? ""]);
   const externalProviders = useMemo(
     () => [...new Set(externalSources.filter(Boolean).map(externalProviderForConnector))],
     [externalSources],
@@ -1108,13 +1085,12 @@ function ExtensionCapabilityResource({
   const noConfiguration =
     !!p && editable && !configurationUnavailable && !allFields?.length && !topSecrets.length && !uiPages.length && !hasAnyConfigElsewhere;
 
-  const infoAccess = projectedSections(projection, "information_access", "extension")[0];
-  const showInfoAccess = !!p && (!projection || !!infoAccess);
-  const showLifecycle = !!p && (!projection || lifecycle.length > 0);
-  const name = projection?.detail.item.name ?? (p?.name || target.name);
+  const showInfoAccess = !!p && model.canShow("information_access", "extension");
+  const showLifecycle = !!p && model.canShow("lifecycle", "extension");
+  const name = model.item?.name ?? (p?.name || target.name);
 
   const market = p ? (marketOf(p.origin) || p.upgrade?.market || "") : "";
-  const allowLifecycle = !projection || editableLifecycle;
+  const allowLifecycle = editableLifecycle;
   const marketManaged = allowLifecycle && !!p && p.source === "installed" && !p.attached && !p.read_only && !!market;
   const uninstallable = allowLifecycle && !!p && p.source === "installed" && !p.attached && !p.read_only && !!marketOf(p.origin);
   const automatic = allowLifecycle && !!p && p.source === "installed" && !p.attached && !p.read_only && p.auto_upgrade !== undefined;
@@ -1133,8 +1109,7 @@ function ExtensionCapabilityResource({
   // A connector-bound channel uses its connector's switch. A contribution without a connector has its own preference.
   const declaredConnectors = p?.contributes?.connectors;
   const sharedConnector = channelContribution?.via === "connector" && p?.enabled !== false && declaredConnectors?.length === 1
-    ? connectors.find((c) => c.id === declaredConnectors[0] && hasConnectorEnableSwitch(c) && (!projection ||
-      projectedConnections.some((section) => section.ref.id === c.id && editableSection(section))))
+    ? connectors.find((c) => c.id === declaredConnectors[0] && hasConnectorEnableSwitch(c) && editConnector(c.id))
     : undefined;
   const channelEnable = independentChannel ? {
     name: independentChannel.title || channelCtl.detail?.name || independentChannel.id,
@@ -1145,7 +1120,7 @@ function ExtensionCapabilityResource({
   } : sharedConnector ? null : undefined;
 
   const refreshAll = () => {
-    projection?.refresh();
+    model.refresh();
     load();
     if (channelId) void channelCtl.load();
     void loadConnectors({ fresh: true });
@@ -1161,9 +1136,9 @@ function ExtensionCapabilityResource({
     noConfiguration ? t("settings-integrations.no_config_inline") : "",
   ].filter(Boolean);
 
-  const status = projection ? (
+  const status = model.status ? (
     <>
-      <ProjectedStatus projection={projection} channel={channelCtl.detail} />
+      <IntegrationStatus status={model.status} channel={channelCtl.detail} />
       {noConfiguration && (
         <span className="truncate">· {t("settings-integrations.no_config_inline")}</span>
       )}
@@ -1361,8 +1336,7 @@ function ExtensionCapabilityResource({
   const canChannelUnbind = Boolean(
     channelCtl.detail && !channelCtl.detail.read_only && channelCtl.detail.source !== "market" && isBound(channelCtl.detail),
   );
-  const editableConnectors = connectors.filter((c) => c.id !== "imessage" && (!projection ||
-    projectedConnections.some((section) => section.ref.id === c.id && editableSection(section))));
+  const editableConnectors = connectors.filter((c) => c.id !== "imessage" && editConnector(c.id));
   const logoutConnectors = showAuth ? [] : editableConnectors.filter((c) => signsInHere(c) && (isSignedIn(c) || !!c.via));
   const dataConnectors = editableConnectors.filter((c) => storesData(c));
   const archiveConnectors = editableConnectors.filter((c) => c.archive !== undefined);
@@ -1486,7 +1460,7 @@ function ExtensionCapabilityResource({
             hostReadOnly={p.read_only}
             hideDanger
             hideSignIn={showHeroAuthAction}
-            readOnly={!!projection && !projectedConnections.some((section) => section.ref.id === c.id && editableSection(section))}
+            readOnly={!editConnector(c.id)}
           />
         ))}
         {channelId && <ChannelBindingBlock key={channelCtl.resourceKey} ctl={channelCtl} hideUnbind hideHeader={connectionBlockCount === 1} />}
@@ -1704,7 +1678,7 @@ function ExtensionCapabilityResource({
       <ExtensionInfoAccess
         client={binding.client}
         extension={id}
-        editable={editable && !offline && (!infoAccess || editableSection(infoAccess))}
+        editable={editable && !offline && model.canEdit("information_access", "extension", id)}
         disclosure
       />
     ) : undefined,
@@ -1864,16 +1838,13 @@ function ExtensionCapabilityResource({
               </div>
             )}
             {!!p.permissions?.length && (
-              <div className="divide-y divide-line">
-                <div className="px-4 pt-2.5 pb-1 text-label font-medium text-ink-3">{t("settings-extensions.permissions_title")}</div>
-                {p.permissions.map((perm) => (
-                  <div key={perm.key} className="px-4 py-2.5">
-                    <div className="text-meta text-ink">{permissionTitle(perm)}</div>
-                    {permissionDetail(perm) && <div className="mt-0.5 text-submeta leading-snug text-ink-3">{permissionDetail(perm)}</div>}
-                  </div>
-                ))}
-                <SettingsHint>{t("settings-extensions.permissions_footer")}</SettingsHint>
-              </div>
+              <Permissions
+                permissions={p.permissions}
+                embedded
+                onStopImpliedEvents={editableLifecycle ? () => setConfirmStopImpliedEvents(true) : undefined}
+                stoppingImpliedEvents={stoppingImpliedEvents}
+                stopDisabled={toggling || stoppingImpliedEvents || offline}
+              />
             )}
           </div>
         </DisclosureRow>
@@ -2011,7 +1982,7 @@ function ExtensionCapabilityResource({
           <p className="text-meta leading-relaxed text-ink-2">{dangerDialogCopy.body}</p>
         </Dialog>
       )}
-      {removing && p && (!projection || uninstallable) && (
+      {removing && p && uninstallable && (
         <UninstallDialog
           id={p.id}
           name={p.name}
@@ -2058,6 +2029,15 @@ function ExtensionCapabilityResource({
           </p>
         </Dialog>
       )}
+      {confirmStopImpliedEvents && p && (
+        <StopImpliedEventsDialog
+          name={p.name}
+          busy={stoppingImpliedEvents}
+          disabled={offline || toggling || !editableLifecycle}
+          onClose={() => !stoppingImpliedEvents && setConfirmStopImpliedEvents(false)}
+          onConfirm={() => void stopImpliedEvents()}
+        />
+      )}
       {secret && (
         <SecretDialog
           extension={id}
@@ -2085,7 +2065,7 @@ function ExtensionCapabilityResource({
       onBack={back}
       onSwitchAssistant={onSwitchAssistant}
       onRefresh={refreshAll}
-      refreshDisabled={loading || channelCtl.loading || connectorsLoading || projection?.loading}
+      refreshDisabled={loading || channelCtl.loading || connectorsLoading || model.loading}
       mark={
         <ExtensionLogo
           url={p?.icon_url}
@@ -2095,7 +2075,7 @@ function ExtensionCapabilityResource({
         />
       }
       title={name}
-      badge={originBadgeLabel(projection?.detail.item.origin, "extension", { builtinExtension: isBuiltinExtension })}
+      badge={originBadgeLabel(model.item?.origin, "extension", { builtinExtension: isBuiltinExtension })}
       status={status}
       headerLoading={loading && !p}
       headerBody={headerBody}
@@ -2104,7 +2084,7 @@ function ExtensionCapabilityResource({
       heroActionTone={heroActionTone}
       readOnlyNotice={readOnlyNotice}
       readOnlyAction={readOnlyAction}
-      projection={projection}
+      model={model}
       banner={banner}
       slots={slots}
       slotOrder={slotOrder}

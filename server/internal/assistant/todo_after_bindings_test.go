@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -29,7 +31,6 @@ func TestTodosV2AfterBindingsTodoCreateAndFlagBypass(t *testing.T) {
 		f := newFakeHub().withMachine()
 		s := newServiceOn(t, f, st)
 		s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
-		setBlockersTodosV2Flag(t, s, true, false)
 
 		root, err := s.createPlainTodo(ctx, "Parent goal", "", db.TodoEdit{}, nil)
 		if err != nil {
@@ -76,7 +77,7 @@ func TestTodosV2AfterBindingsTodoCreateAndFlagBypass(t *testing.T) {
 		f := newFakeHub().withMachine()
 		s := newServiceOn(t, f, st)
 		s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
-		setBlockersTodosV2Flag(t, s, false, false)
+		setTodosV2Enabled(t, s, false)
 
 		root, err := s.createPlainTodo(ctx, "Legacy parent", "", db.TodoEdit{}, nil)
 		if err != nil {
@@ -121,7 +122,6 @@ func TestTodosV2AfterBindingsWithLegacyPlans(t *testing.T) {
 		s := newServiceOn(t, f, st)
 		s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 		s.briefsOptional = true
-		setBlockersTodosV2Flag(t, s, true, false)
 
 		root, err := s.createPlainTodo(ctx, "Plan root", "", db.TodoEdit{}, nil)
 		if err != nil {
@@ -184,7 +184,6 @@ func TestTodosV2AfterBindingsWithLegacyPlans(t *testing.T) {
 		f := newFakeHub().withMachine()
 		first := newServiceOn(t, f, st)
 		first.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
-		setBlockersTodosV2Flag(t, first, true, false)
 
 		root, err := first.createPlainTodo(ctx, "Persisted plan root", "", db.TodoEdit{}, nil)
 		if err != nil {
@@ -252,7 +251,7 @@ func TestTodosV2AfterBindingsWithLegacyPlans(t *testing.T) {
 		s := newServiceOn(t, f, st)
 		s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 		s.briefsOptional = true
-		setBlockersTodosV2Flag(t, s, false, false)
+		setTodosV2Enabled(t, s, false)
 
 		root, err := s.createPlainTodo(ctx, "Legacy plan root", "", db.TodoEdit{}, nil)
 		if err != nil {
@@ -306,7 +305,6 @@ func TestTodosV2AfterBindingsReorganizeKeepsPrerequisitesAndExplicitPR(t *testin
 	f := newFakeHub().withMachine()
 	s := newServiceOn(t, f, st)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
-	setBlockersTodosV2Flag(t, s, true, false)
 
 	root1, err := s.createPlainTodo(ctx, "Root 1", "", db.TodoEdit{}, nil)
 	if err != nil {
@@ -373,7 +371,6 @@ func TestTodosV2AfterBindingsSigTodoReadyIncludesUpstreamPRLinks(t *testing.T) {
 	f := newFakeHub().withMachine()
 	s := newServiceOn(t, f, st)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
-	setBlockersTodosV2Flag(t, s, true, false)
 
 	root, err := s.createPlainTodo(ctx, "Release train", "", db.TodoEdit{}, nil)
 	if err != nil {

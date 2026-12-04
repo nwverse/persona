@@ -17,13 +17,17 @@ import (
 )
 
 func (s *Service) modelBaseline(ctx context.Context, p ModelPurpose) (ModelBinding, string, error) {
+	return s.modelBaselineWith(ctx, p, (*Service).resolveModel)
+}
+
+func (s *Service) modelBaselineWith(ctx context.Context, p ModelPurpose, resolveDep func(*Service, context.Context, string) (ModelBinding, error)) (ModelBinding, string, error) {
 	l := s.requestCtxLang(ctx)
 	if p.Parent != "" {
 		if isTaskPurpose(p.ID) && p.Parent == "assistant" {
 			b, err := s.taskModelBaseline(ctx, p.MachineID)
 			return b, p.Parent, err
 		}
-		b, err := s.resolveModel(ctx, p.Parent)
+		b, err := resolveDep(s, ctx, p.Parent)
 		if err == nil && p.launch() == "headless" && s.desktopAppProvider(ctx, b.Provider) {
 			// The Inbox AI twin and Lark /agent run headless, which Agents' desktop app cannot (models_desktop.go).
 			return ModelBinding{Provider: launcherProvider("claude"), ConfigDir: b.ConfigDir}, mc(l, "source_desktop_fallback"), nil
@@ -31,31 +35,18 @@ func (s *Service) modelBaseline(ctx context.Context, p ModelPurpose) (ModelBindi
 		return b, p.Parent, err
 	}
 	if p.ID == "agent.delegate" { // "Sorting"'s connection, with a stronger model on it (delegateModel)
-		b, err := s.resolveModel(ctx, "inbox.triage")
+		b, err := resolveDep(s, ctx, "inbox.triage")
 		if err == nil {
 			b = s.delegateBaseline(ctx, b)
 		}
 		return b, "inbox.triage", err // inheritedLabel names the connection and the model
 	}
 	if p.ID == "translate" {
-		b, err := s.resolveModel(ctx, "inbox.triage")
+		b, err := resolveDep(s, ctx, "inbox.triage")
 		if err != nil {
 			return b, "inbox.triage", err
 		}
-		c, err := s.apiConfig(ctx, b)
-		if err == nil && messagesAPI(c.API) && strings.HasPrefix(c.Model, "claude-") {
-			b.Model = translationHaikuModel
-			if name, ok := strings.CutPrefix(b.Provider, "launcher."); ok {
-				for _, launcher := range s.storedLaunchers(ctx) {
-					if launcher.Name == name && launcher.HaikuModel != "" {
-						b.Model = launcher.HaikuModel
-						break
-					}
-				}
-			}
-			b.Effort = "off"
-		}
-		return b, "inbox.triage", nil
+		return s.translateBaseline(ctx, b), "inbox.triage", nil
 	}
 	if p.Kind == "api" {
 		provider := "legacy.ai"
@@ -90,6 +81,24 @@ const translationHaikuModel = "claude-haiku-5-5"
 // delegateModel is what "Answering agents' questions" runs on unless the user picks another (2026-11-05, the user's call): it decides for the
 // user whether an agent's question is theirs, a cheap triage model is not up to that.
 const delegateModel = "claude-opus-5-5"
+
+// translateBaseline applies translationHaikuModel / haiku override and off effort when b points to a Messages Claude model.
+func (s *Service) translateBaseline(ctx context.Context, b ModelBinding) ModelBinding {
+	c, err := s.apiConfig(ctx, b)
+	if err == nil && messagesAPI(c.API) && strings.HasPrefix(c.Model, "claude-") {
+		b.Model = translationHaikuModel
+		if name, ok := strings.CutPrefix(b.Provider, "launcher."); ok {
+			for _, launcher := range s.storedLaunchers(ctx) {
+				if launcher.Name == name && launcher.HaikuModel != "" {
+					b.Model = launcher.HaikuModel
+					break
+				}
+			}
+		}
+		b.Effort = "off"
+	}
+	return b
+}
 
 // delegateBaseline is "Sorting"'s binding b with delegateModel on it when its connection serves Claude models (its
 // model is one); b as it is otherwise: a connection to another vendor's models, or one that cannot be called, keeps
@@ -226,9 +235,24 @@ func mergeModel(base, over ModelBinding) ModelBinding {
 	}
 	if over.Model != "" {
 		base.Model = over.Model
+		if !proto.IsOrchestratorModelID(over.Model) {
+			base.Orchestrator = proto.OrchestratorConfig{}
+		}
 	}
 	if over.Effort != "" {
 		base.Effort = over.Effort
+	} else if proto.IsOrchestratorModelID(base.Model) {
+		base.Effort = ""
+	}
+	if !over.Orchestrator.Empty() {
+		if over.Orchestrator.Planner != "" {
+			base.Orchestrator.Planner = over.Orchestrator.Planner
+		}
+		if over.Orchestrator.Executor != "" {
+			base.Orchestrator.Executor = over.Orchestrator.Executor
+		}
+	} else if base.Model != "" && !proto.IsOrchestratorModelID(base.Model) {
+		base.Orchestrator = proto.OrchestratorConfig{}
 	}
 	if over.PermissionMode != "" {
 		base.PermissionMode = over.PermissionMode
@@ -236,6 +260,7 @@ func mergeModel(base, over ModelBinding) ModelBinding {
 	if over.ConfigDir != "" {
 		base.ConfigDir = over.ConfigDir
 	}
+	base.Orchestrator = base.Orchestrator.Value()
 	return base
 }
 
@@ -286,6 +311,68 @@ func launcherProvider(name string) string {
 		return ""
 	}
 	return "launcher." + name
+}
+
+// providerModelCapabilities returns the declared thinking levels (AllEfforts when present, else Efforts) and
+// explicit NoEffort flag for model from the provider's catalog. An unlisted model or empty list means unknown.
+func providerModelCapabilities(models []proto.ProviderModel, model string) (efforts []string, noEffort bool) {
+	for _, candidate := range models {
+		if candidate.ID != model {
+			continue
+		}
+		if candidate.NoEffort {
+			return nil, true
+		}
+		if len(candidate.AllEfforts) > 0 {
+			return slices.Clone(candidate.AllEfforts), false
+		}
+		if len(candidate.Efforts) > 0 {
+			return slices.Clone(candidate.Efforts), false
+		}
+		return nil, false
+	}
+	return nil, false
+}
+
+// messagesEffortForModel applies the provider's declared model capabilities on the Messages API.
+// Three capability states apply when thinking-off is requested:
+//  1. NoEffort == true: omit thinking and output_config.
+//  2. Declared efforts non-empty: Claude models and models whose declared catalog explicitly lists off/none/disabled
+//     preserve "off" (thinking.disabled, or Claude's model-specific fallback); other non-Claude models degrade to the
+//     lowest declared Messages-supported level rather than thinking.disabled.
+//  3. Unknown catalog (unlisted model or empty efforts with !NoEffort): preserve the requested effort so "off" sends
+//     thinking.disabled and relies on the HTTP 400 strip-and-retry cache if a gateway rejects it.
+func messagesEffortForModel(models []proto.ProviderModel, model, effort string) string {
+	effort = strings.TrimSpace(effort)
+	if effort == "" {
+		return ""
+	}
+	for _, candidate := range models {
+		if candidate.ID != model {
+			continue
+		}
+		if candidate.NoEffort {
+			return ""
+		}
+		levels := candidate.Efforts
+		if len(candidate.AllEfforts) > 0 {
+			levels = candidate.AllEfforts
+		}
+		if len(levels) == 0 {
+			return effort
+		}
+		if ai.ChatNoThinking(effort) {
+			if ai.MessagesClaudeModel(model) || slices.ContainsFunc(levels, ai.ChatNoThinking) {
+				return effort
+			}
+			return ai.MessagesLowestEffort(levels)
+		}
+		if slices.ContainsFunc(levels, func(v string) bool { return strings.EqualFold(strings.TrimSpace(v), strings.TrimSpace(effort)) }) {
+			return effort
+		}
+		return ""
+	}
+	return effort
 }
 
 // chatEffortForModel applies the provider's declared model capabilities without treating an empty list as a
@@ -405,14 +492,23 @@ func (s *Service) apiConfig(ctx context.Context, b ModelBinding) (ai.Config, err
 	if b.Model != "" {
 		c.Model = b.Model
 	}
-	if b.Effort != "" {
+	if proto.IsOrchestratorModelID(c.Model) {
+		c.ReasoningEffort = ""
+	} else if b.Effort != "" {
 		c.ReasoningEffort = b.Effort
+	}
+	if c.RunLauncher != "" && !(&b.Orchestrator).Empty() {
+		o := b.Orchestrator.Value()
+		c.OrchestratorPlanner, c.OrchestratorExecutor = o.Planner, o.Executor
 	}
 	if c.API != "" && c.API != "messages" && c.API != "responses" && c.API != "chat" {
 		return c, i18n.Err("assistant-models.err_api_protocol")
 	}
+	c.ModelEfforts, c.ModelNoEffort = providerModelCapabilities(providerModels, c.Model)
 	if c.API == "chat" {
 		c.ReasoningEffort = chatEffortForModel(providerModels, c.Model, c.ReasoningEffort)
+	} else if messagesAPI(c.API) {
+		c.ReasoningEffort = messagesEffortForModel(providerModels, c.Model, c.ReasoningEffort)
 	}
 	return c, nil
 }
@@ -424,15 +520,8 @@ func (s *Service) purposeModel(id string) *ai.Client {
 
 func (s *Service) purposeModelFor(id, operation string) *ai.Client {
 	return ai.NewResolved(func(ctx context.Context) (*ai.Client, error) {
-		b, err := s.resolveModel(ctx, id)
-		if err != nil {
-			return nil, err
-		}
-		c, err := s.apiConfig(ctx, b)
-		if err != nil {
-			return nil, err
-		}
-		return s.countedClient(id, operation, b.Provider, c), nil
+		client, _, err := s.resolvePurposeClient(ctx, id, operation)
+		return client, err
 	})
 }
 

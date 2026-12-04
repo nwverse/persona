@@ -76,8 +76,9 @@ test('prompt inactivity resets only on updates for the active session', async (t
   t.after(() => acp.stop())
   assert.deepEqual(await acp.prompt(SESSION, [{ type: 'text', text: 'updates' }]), { stopReason: 'end_turn' })
   await assert.rejects(acp.prompt(SESSION, [{ type: 'text', text: 'unrelated-updates' }]), /prompt inactive for 350ms/)
-  await until('watchdog cancels the session', () => received(record).some((m) => m.method === 'session/cancel' &&
-    m.id === undefined && m.params.sessionId === SESSION), SLOW)
+  // The watchdog only ends the hub-side wait: session/cancel would kill the session's background work (#19389).
+  await delay(150)
+  assert.equal(received(record).some((m) => m.method === 'session/cancel'), false)
   assert.equal(acp.pending.size, 0)
 })
 
@@ -221,17 +222,76 @@ test('start with empty image entries opens an idle session without prompting', a
   assert.equal(received(record).some((message) => message.method === 'session/prompt'), false)
 })
 
-test('a wedged prompt surfaces an error and the next send can recycle ACP', async (t) => {
-  const { n, record, start, idle } = await agyRuntime(t, { runtime: { promptInactivityMs: 350 } })
+test('a wedged prompt surfaces an error and recycles an otherwise idle ACP', async (t) => {
+  const logs = []
+  const { n, record, start, idle } = await agyRuntime(t, { runtime: { promptInactivityMs: 350, log: (line) => logs.push(line) } })
   const pid = await start('ignore-cancel')
   const row = () => n.last('runtime.sessions')?.sessions.find((session) => session.session_id === pid)
   await until('timeout published', () => row()?.turn_error?.includes('prompt inactive'), SLOW)
   assert.notEqual(row().status, 'working')
-  assert.equal(idle(), true)
+  await until('isolated stalled worker is replaced immediately', () => logs.some((line) => line.includes('replacing the process')), SLOW)
+  await until('timed-out turn finishes recycling ACP', idle, SLOW)
   await n.peer.call('session.send', { session_id: pid, text: 'reply' })
   await until('next prompt completes', () => row()?.last_text === 'Finished.', SLOW)
   assert.equal(row().turn_error, undefined)
   assert.equal(received(record).filter((m) => m.started).length, 2)
+})
+
+test('a wedged prompt preserves background work in a different session of the same ACP', async (t) => {
+  const other = '22222222-3333-4444-8555-666666666666'
+  const task = other + '/task-1'
+  const logs = []
+  let transcript
+  const { n, record, start, idle } = await agyRuntime(t, {
+    beforeStart(agyDir) {
+      const logsDir = join(agyDir, 'brain', other, '.system_generated', 'logs')
+      mkdirSync(logsDir, { recursive: true })
+      transcript = join(logsDir, 'transcript.jsonl')
+    },
+    runtime: { promptInactivityMs: 550, log: (line) => logs.push(line) },
+  })
+  const row = (pid) => n.last('runtime.sessions')?.sessions.find((session) => session.session_id === pid)
+  const otherPid = toPersonaId(other)
+  await n.peer.call('session.send', { session_id: otherPid, text: 'reply' })
+  await until('the other session finishes its foreground reply', () => idle() && row(otherPid)?.last_text === 'Finished.', SLOW)
+  const at = new Date().toISOString()
+  const steps = [
+    { step_index: 0, type: 'PLANNER_RESPONSE', created_at: at, tool_calls: [{ name: 'run_command', args: { CommandLine: 'run checks' } }] },
+    { step_index: 1, type: 'GENERIC', status: 'RUNNING', created_at: at,
+      content: 'Tool is running as a background task with task id: ' + task },
+  ]
+  writeFileSync(transcript, steps.map((step) => JSON.stringify(step)).join('\n') + '\n')
+  await n.peer.call('session.watch', { session_id: otherPid })
+  await until('the shared worker has loaded the other session and its background task', () =>
+    idle() && row(otherPid)?.background?.some((entry) => entry.id === task), SLOW)
+  const pid = await start('ignore-cancel')
+  await until('timeout published', () => row(pid)?.turn_error?.includes('prompt inactive'), SLOW)
+  await until('timed-out turn finishes', idle, SLOW)
+
+  await n.peer.call('session.send', { session_id: otherPid, text: 'reply' })
+  await until('the other session can still finish a turn', () => idle() &&
+    received(record).filter((msg) => msg.method === 'session/prompt' && msg.params.sessionId === other).length === 2, SLOW)
+  assert.equal(received(record).filter((msg) => msg.started).length, 1, 'both recovery paths must preserve the shared worker')
+  assert.equal(logs.some((line) => line.includes('replacing the process')), false)
+  assert.equal(received(record).some((msg) => msg.method === 'session/cancel'), false)
+})
+
+test('a wedged prompt leaves the shared worker running while another session has a permission request', async (t) => {
+  const other = '22222222-3333-4444-8555-666666666667'
+  const { n, record, start, idle } = await agyRuntime(t, {
+    beforeStart: (agyDir) => mkdirSync(join(agyDir, 'brain', other), { recursive: true }),
+    runtime: { promptInactivityMs: 550 },
+  })
+  const otherPid = toPersonaId(other)
+  await n.peer.call('session.send', { session_id: otherPid, text: 'ask' })
+  await until('another session is waiting for permission', () => n.asked.length === 1, SLOW)
+  const pid = await start('ignore-cancel')
+  await until('only the stalled prompt reports an error', () => n.last('runtime.sessions')?.sessions.some((session) =>
+    session.session_id === pid && session.turn_error?.includes('prompt inactive')), SLOW)
+  assert.equal(received(record).filter((msg) => msg.started).length, 1)
+  assert.equal((await n.peer.call('session.interrupt', { session_id: otherPid })).settled, true)
+  await until('the other prompt settles on the original worker', idle, SLOW)
+  assert.equal(received(record).filter((msg) => msg.started).length, 1)
 })
 
 /** agy's own conversation summary for SESSION in agyDir: what nativeWorking reads. */
@@ -689,6 +749,7 @@ test('permission cards forward always_label, honor always responses, and never s
     assert.equal(n.asked.length, 1)
     assert.equal(n.asked[0].tool_name, 'Bash')
     assert.equal(n.asked[0].tool_input.command, olCmd)
+    assert.equal(n.asked[0].permission_mode, 'bypassPermissions')
     assert.equal(n.asked[0].cwd.endsWith('/subdir') || n.asked[0].cwd.endsWith('\\subdir'), true)
     assert.equal('always_label' in n.asked[0], false)
     assert.deepEqual(permissionAnswers(record)[0].result, { outcome: { outcome: 'selected', optionId: 'once' } })
@@ -730,6 +791,34 @@ test('permission cards forward always_label, honor always responses, and never s
     const pid = await start(`ask-options ${JSON.stringify(fullOptions)}`, { assistant: true, permission_mode: 'bypassPermissions' })
     await until('legacy node assistant bypass answered', () => permissionAnswers(record).length === 1, SLOW)
     assert.equal(n.asked.length, 0)
+    assert.deepEqual(permissionAnswers(record)[0].result, { outcome: { outcome: 'selected', optionId: 'once' } })
+    await n.peer.call('session.interrupt', { session_id: pid })
+  })
+
+  await t.test('PERSONA_AGY_ASSISTANT_COMMAND_GATE=off answers Assistant run_command in bypassPermissions locally with allow_once only', async (t) => {
+    const { n, record, start } = await agyRuntime(t, {
+      node: { features: ['prefer_running', 'assistant_command_gate'] },
+      runtime: { env: { ...process.env, PERSONA_AGY_ASSISTANT_COMMAND_GATE: 'off' } },
+    })
+    n.resolve = () => ({ allow: true, always: true })
+    const pid = await start(`ask-options ${JSON.stringify(fullOptions)}`, { assistant: true, permission_mode: 'bypassPermissions' })
+    await until('switched-off gate assistant bypass answered', () => permissionAnswers(record).length === 1, SLOW)
+    assert.equal(n.asked.length, 0)
+    assert.deepEqual(permissionAnswers(record)[0].result, { outcome: { outcome: 'selected', optionId: 'once' } })
+    await n.peer.call('session.interrupt', { session_id: pid })
+  })
+
+  await t.test('assistantCommandGate: false still asks the node with the session mode outside bypassPermissions', async (t) => {
+    const { n, record, start } = await agyRuntime(t, {
+      node: { features: ['prefer_running', 'assistant_command_gate'] },
+      runtime: { assistantCommandGate: false },
+    })
+    n.resolve = () => ({ allow: true, always: true })
+    const pid = await start(`ask-options ${JSON.stringify(fullOptions)}`, { assistant: true, permission_mode: 'default' })
+    await until('default-mode assistant bash asked the node', () => permissionAnswers(record).length === 1, SLOW)
+    assert.equal(n.asked.length, 1)
+    assert.equal(n.asked[0].tool_name, 'Bash')
+    assert.equal(n.asked[0].permission_mode, 'default')
     assert.deepEqual(permissionAnswers(record)[0].result, { outcome: { outcome: 'selected', optionId: 'once' } })
     await n.peer.call('session.interrupt', { session_id: pid })
   })
@@ -821,7 +910,7 @@ test('permission cards forward always_label, honor always responses, and never s
     await n.peer.call('session.interrupt', { session_id: pid })
   })
 
-  await t.test('detached pending permission cancels the turn cleanly without executing, retrying, or recording an error', async (t) => {
+  await t.test('detached pending permission holds the turn without executing, cancelling, or recording an error', async (t) => {
     const { n, record, start, status } = await agyRuntime(t, { node: { features: ['prefer_running', 'assistant_command_gate'] } })
     const askSpec = {
       toolCall: { name: 'run_command', rawInput: { CommandLine: `ol POST /conversations/c1/messages '{"text":"wait"}'` } },
@@ -829,22 +918,25 @@ test('permission cards forward always_label, honor always responses, and never s
     }
     n.resolve = (ix) => ({ dismiss: true, pending: true, approval_id: ix.id, message: 'Still waiting for owner.' })
     const pid = await start(`ask-full ${JSON.stringify(askSpec)}`, { assistant: true, permission_mode: 'bypassPermissions' })
-    await until('pending permission answered cancelled', () => permissionAnswers(record).length === 1, SLOW)
-    assert.deepEqual(permissionAnswers(record)[0].result, cancelled)
-    await until('turn ended cleanly via session/cancel', () => received(record).some((m) => m.ended === SESSION), SLOW)
-    await until('session no longer working', () => status(pid) !== 'working', SLOW)
+    await until('pending permission resumes waiting', () => n.asked.length === 2, SLOW)
+    assert.equal(permissionAnswers(record).length, 0)
+    assert.equal(received(record).some((m) => m.method === 'session/cancel'), false)
+    await until('pending card shown blocked', () => status(pid) === 'blocked', SLOW)
     const row = n.last('runtime.sessions')?.sessions.find((s) => s.session_id === pid)
     assert.equal(row?.turn_error, undefined)
     assert.equal(received(record).filter((m) => m.method === 'session/prompt').length, 1)
     const items = await n.peer.call('session.items', { session_id: pid })
     assert.equal(items.items.some((it) => it.kind === 'notice' && it.text === '已中断'), false)
+    await n.peer.call('session.interrupt', { session_id: pid })
+    assert.deepEqual(permissionAnswers(record)[0].result, cancelled)
   })
 
-  await t.test('detached pending permission lets a queued clarification question run immediately after cancel', async (t) => {
+  await t.test('detached pending permission consumes a fresh grant before running a queued clarification', async (t) => {
     const { n, record, start } = await agyRuntime(t, { node: { features: ['prefer_running', 'assistant_command_gate'] } })
     const askSpec = {
       toolCall: { name: 'run_command', rawInput: { CommandLine: `ol POST /conversations/c1/messages '{"text":"clarify"}'` } },
       options: fullOptions,
+      endOnAnswer: true,
     }
     const pendingGate = Promise.withResolvers()
     n.resolve = () => pendingGate.promise
@@ -853,9 +945,23 @@ test('permission cards forward always_label, honor always responses, and never s
     // Owner asks a clarification question while the approval detaches as pending.
     const queued = await n.peer.call('session.send', { session_id: pid, text: 'reply', assistant: true })
     assert.deepEqual(queued, { ok: true, queued: true })
-    pendingGate.resolve({ dismiss: true, pending: true, approval_id: n.asked[0].id, message: 'Owner asked a question.' })
-    await until('pending card answered cancelled', () => permissionAnswers(record).length === 1, SLOW)
-    assert.deepEqual(permissionAnswers(record)[0].result, cancelled)
+    const approvalGate = Promise.withResolvers()
+    const original = n.asked[0]
+    n.resolve = ({ id, continue_approval_id, ...call }) => {
+      if (id === original.id) return approvalGate.promise
+      assert.deepEqual({ ...call, id: original.id }, original)
+      assert.equal(continue_approval_id, original.id)
+      assert.equal(n.asked.length, 3)
+      return { allow: true, approval_id: original.id }
+    }
+    pendingGate.resolve({ dismiss: true, pending: true, approval_id: original.id, message: 'Owner asked a question.' })
+    await until('same approval waits again', () => n.asked.length === 2, SLOW)
+    assert.equal(n.asked[0].id, n.asked[1].id)
+    assert.equal(permissionAnswers(record).length, 0)
+    assert.equal(received(record).some((m) => m.method === 'session/cancel'), false)
+    approvalGate.resolve({ dismiss: true, approval_id: original.id, reason: 'detached_approved' })
+    await until('ACP permission consumes the grant', () => permissionAnswers(record).length === 1, SLOW)
+    assert.deepEqual(permissionAnswers(record)[0].result, { outcome: { outcome: 'selected', optionId: 'once' } })
     const prompts = () => received(record).filter((m) => m.method === 'session/prompt')
     await until('queued clarification question runs next', () => prompts().length === 2, SLOW)
     assert.deepEqual(prompts()[1].params.prompt, [{ type: 'text', text: 'reply' }])
@@ -914,7 +1020,7 @@ test('permission cards forward always_label, honor always responses, and never s
     assert.equal(prompts().length, 5, 'interrupted turn must drop its queued refusal note')
   })
 
-  await t.test('detached pending permission withdraws sibling asks cleanly without executing either', async (t) => {
+  await t.test('explicit interrupt withdraws pending and sibling asks without executing either', async (t) => {
     const { n, record, start, status } = await agyRuntime(t, { node: { features: ['prefer_running', 'assistant_command_gate'] } })
     const askSpec = {
       asks: [
@@ -930,6 +1036,8 @@ test('permission cards forward always_label, honor always responses, and never s
     const pid = await start(`ask-full ${JSON.stringify(askSpec)}`, { assistant: true, permission_mode: 'bypassPermissions' })
     await until('both sibling cards waiting on hub', () => n.asked.length === 2, SLOW)
     first.resolve({ dismiss: true, pending: true, approval_id: n.asked[0].id, message: 'Waiting on card 1.' })
+    await until('pending sibling reattaches', () => n.asked.length === 3, SLOW)
+    assert.equal(permissionAnswers(record).length, 0); await n.peer.call('session.interrupt', { session_id: pid })
     await until('both permission asks answered cancelled', () => permissionAnswers(record).length === 2, SLOW)
     assert.deepEqual(permissionAnswers(record).map((a) => a.result), [cancelled, cancelled])
     await until('sibling card withdrawn via interaction.cancel', () => n.all('interaction.cancel').some((ev) => ev.id === n.asked[1].id), SLOW)
@@ -951,9 +1059,11 @@ test('permission cards forward always_label, honor always responses, and never s
     }
     n.resolve = (ix) => ({ dismiss: true, pending: true, approval_id: ix.id, message: 'Still waiting.' })
     const pid = await start(`ask-full ${JSON.stringify(askSpec)}`, { assistant: true, permission_mode: 'bypassPermissions' })
+    await until('pending card reattaches', () => n.asked.length === 2, SLOW)
+    await n.peer.call('session.interrupt', { session_id: pid })
     await until('both pending ask and racing write_file answered', () => permissionAnswers(record).length === 2, SLOW)
     assert.deepEqual(permissionAnswers(record).map((a) => a.result), [cancelled, cancelled])
-    assert.equal(n.asked.length, 1, 'racing write_file must neither auto-execute nor raise a card')
+    assert.equal(n.asked.length, 2, 'racing write_file must neither auto-execute nor raise a card')
     await until('turn ended cleanly', () => received(record).some((m) => m.ended === SESSION), SLOW)
     await until('session settled', () => status(pid) !== 'working', SLOW)
   })
@@ -982,6 +1092,8 @@ test('permission cards forward always_label, honor always responses, and never s
     const queued = await n.peer.call('session.send', { session_id: pid, text: 'reply', assistant: true })
     assert.deepEqual(queued, { ok: true, queued: true })
     secondGate.resolve({ dismiss: true, pending: true, approval_id: n.asked[1].id, message: 'Clarifying card 2.' })
+    await until('pending second card reattaches', () => n.asked.length === 3, SLOW)
+    await n.peer.call('session.queue.send_now', { session_id: pid })
     await until('second card answered cancelled', () => permissionAnswers(record).length === 2, SLOW)
     assert.deepEqual(permissionAnswers(record)[1].result, cancelled)
     const prompts = () => received(record).filter((m) => m.method === 'session/prompt')

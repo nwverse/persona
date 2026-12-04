@@ -78,7 +78,7 @@ func (s *Service) todoAskRoutes() {
 	// 409s for a failed start it does not start; then the accept route's codes: 423 a node's refusal, 502
 	// accept_not_taken, 503 the store, each delivered "none"; 502 send_in_doubt when the words may be with the Agent
 	// (delivered "unknown") or are, with what followed failed ("yes").
-	s.handle("POST /api/v1/todos/{id}/asks/{ask}/answer", s.postTodoAskAnswer)
+	s.handleTodoAndTask("POST /api/v1/todos/{id}/asks/{ask}/answer", assistantwire.RouteTaskAnswerAsk, s.postTodoAskAnswer)
 }
 
 func (s *Service) postTodoAskAnswer(w http.ResponseWriter, r *http.Request) {
@@ -89,6 +89,9 @@ func (s *Service) postTodoAskAnswer(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if ownerFindingDropRequest(r) {
 		ctx = withOwnerFindingDrop(ctx)
+	}
+	if strings.TrimSpace(r.Header.Get(ExtensionHeader)) != "" {
+		ctx = withoutCompositeOneShot(ctx)
 	}
 	var in assistantwire.TodoAskAnswer
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxTodoAnswerBody)).Decode(&in); err != nil && !errors.Is(err, io.EOF) {
@@ -361,6 +364,8 @@ func (s *Service) writeAnswerError(w http.ResponseWriter, r *http.Request, id st
 		apierr.WriteBody(w, http.StatusConflict, body)
 	case errors.Is(err, errCloseNotConfirmed):
 		writeTypedNothing(w, http.StatusUnprocessableEntity, "todo_close_not_confirmed", err)
+	case errors.Is(err, errFindingDropOwnerRequired):
+		writeTypedNothing(w, http.StatusBadGateway, "accept_not_taken", err)
 	case errors.Is(err, errNotDeclinable):
 		writeTypedNothing(w, http.StatusConflict, "not_declinable", err)
 	case errors.Is(err, errDecisionOption), errors.Is(err, errAnswerNeeded), errors.Is(err, errAnswerNotForThis):

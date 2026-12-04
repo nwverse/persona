@@ -440,6 +440,35 @@ func TestTaskPlansByID(t *testing.T) {
 	}
 }
 
+func TestTaskPlanRetryVersionRejectsStaleWriter(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	at := time.Now().UTC().Truncate(time.Microsecond)
+	failed := json.RawMessage(`[{"automatic_start_failed":true,"error":"Couldn't start."}]`)
+	if err := d.CreateTaskPlan(ctx, TaskPlanRow{ID: "plan_retry", Conversation: "c1", State: "started",
+		Tasks: failed, CreatedAt: at, UpdatedAt: at}); err != nil {
+		t.Fatal(err)
+	}
+	winner := json.RawMessage(`[{"todo_id":"todo_winner"}]`)
+	moved, err := d.UpdateTaskPlanIfUnchanged(ctx, "plan_retry", "started", "started", winner, at.Add(time.Second), at)
+	if err != nil || !moved {
+		t.Fatalf("retry did not replace failed plan: %v, %v", moved, err)
+	}
+	moved, err = d.UpdateTaskPlanIfUnchanged(ctx, "plan_retry", "started", "started", failed, at.Add(2*time.Second), at)
+	if err != nil || moved {
+		t.Fatalf("stale failure replaced admitted retry: %v, %v", moved, err)
+	}
+	current, err := d.TaskPlan(ctx, "plan_retry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tasks []struct {
+		TodoID string `json:"todo_id"`
+	}
+	if err := json.Unmarshal(current.Tasks, &tasks); err != nil || len(tasks) != 1 || tasks[0].TodoID != "todo_winner" {
+		t.Fatalf("plan lost the admitted retry: %s, %v", current.Tasks, err)
+	}
+}
+
 // TaskPlansMadeSince is the plans made inside the window that were started or dismissed, oldest first; an open plan
 // is no answer yet.
 func TestTaskPlansMadeSince(t *testing.T) {
@@ -501,6 +530,47 @@ func TestTaskPlansMadeSince(t *testing.T) {
 	}
 	if strings.Join(got, ",") != "stale_queued:started,0:started,1:started,3:dismissed,4:started" {
 		t.Fatalf("queue candidates = %v", got)
+	}
+}
+
+func TestStartedTaskPlansForTodo(t *testing.T) {
+	database, ctx := open(t), t.Context()
+	todoID := fmt.Sprintf("plan_binding_%d", time.Now().UnixNano())
+	for _, fixture := range []struct {
+		name  string
+		state string
+		key   string
+		value string
+	}{
+		{"first", "started", "todo_id", todoID},
+		{"second", "started", "todo_id", todoID},
+		{"other", "started", "todo_id", todoID + "_other"},
+		{"intent", "started", "reuse_todo", todoID},
+		{"dismissed", "dismissed", "todo_id", todoID},
+		{"open", "open", "todo_id", todoID},
+	} {
+		tasks, err := json.Marshal([]map[string]string{{"title": "First task"}, {fixture.key: fixture.value}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := time.Now()
+		if err := database.CreateTaskPlan(ctx, TaskPlanRow{ID: todoID + "_" + fixture.name, Conversation: fixture.name,
+			Tasks: tasks, State: fixture.state, CreatedAt: at, UpdatedAt: at}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rows, err := database.StartedTaskPlansForTodo(ctx, todoID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		got[row.ID] = true
+	}
+	want := map[string]bool{todoID + "_first": true, todoID + "_second": true}
+	if len(rows) != len(want) || !reflect.DeepEqual(got, want) {
+		t.Fatalf("exact started bindings: got %v, want %v", got, want)
 	}
 }
 

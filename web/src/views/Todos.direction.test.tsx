@@ -54,6 +54,21 @@ const before = { ...getState() };
 let host: HTMLDivElement, root: Root;
 const render = async () => { await act(async () => root.render(<TodosView />)); };
 const option = (label: string) => [...host.querySelectorAll<HTMLElement>("[role=radio]")].find((b) => b.textContent?.trim() === label);
+// The grouping is one button naming it, its menu the choices (D-5): each choice with whether it is the current one (the
+// menu closed again), and picking one through the menu
+const groupings = async () => {
+  const trigger = host.querySelector<HTMLButtonElement>("[data-testid=todos-grouping-trigger]")!;
+  await act(async () => trigger.click());
+  const items = [...document.querySelectorAll<HTMLElement>("[role=menuitemradio]")].map((b) => [b.textContent?.trim(), b.getAttribute("aria-checked")]);
+  await act(async () => trigger.click());
+  return Object.fromEntries(items) as Record<string, string | undefined>;
+};
+const chooseGrouping = async (label: string) => {
+  await act(async () => host.querySelector<HTMLButtonElement>("[data-testid=todos-grouping-trigger]")!.click());
+  const item = [...document.querySelectorAll<HTMLElement>("[role=menuitemradio]")].find((b) => b.textContent?.trim() === label);
+  expect(item, label).toBeTruthy();
+  await act(async () => item!.click());
+};
 const menuItems = () => [...document.querySelectorAll<HTMLElement>("[role=menuitem], [role=menuitemradio]")];
 const sections = () => [...host.querySelectorAll<HTMLElement>('[data-testid="todo-group"][data-group^="direction:"]')];
 
@@ -81,9 +96,8 @@ afterEach(async () => {
 describe("To-dos grouped by 常驻", () => {
   it("draws one section per direction in the tree's order, skips empty ones, names the secretary's 书记官, keeps Completed", async () => {
     await render();
-    const choice = option(t("todos.grouping_direction"));
-    expect(choice).toBeTruthy();
-    await act(async () => choice!.click());
+    expect((await groupings())[t("todos.grouping_direction")]).toBe("false");
+    await chooseGrouping(t("todos.grouping_direction"));
     expect(localStorage.getItem("persona.todos.grouping")).toBe("direction");
     expect(sections().map((s) => s.dataset.group)).toEqual(["direction:lead-b", "direction:lead-a", "direction:secretary"]);
     const [infra, product, secretary] = sections();
@@ -162,7 +176,7 @@ describe("To-dos grouped by 常驻", () => {
     localStorage.setItem("persona.todos.grouping", "direction");
     tree.current = undefined;
     await render();
-    expect(option(t("todos.grouping_direction"))?.getAttribute("aria-checked")).toBe("true");
+    expect((await groupings())[t("todos.grouping_direction")]).toBe("true");
     expect(host.querySelector('[data-testid="todos-loading"]')).toBeTruthy();
     expect(host.querySelector('[data-testid="todos-sections"]')).toBeNull();
     tree.current = TREE;
@@ -292,8 +306,9 @@ describe("To-dos grouped by 常驻", () => {
     localStorage.setItem("persona.todos.grouping", "direction");
     tree.current = { directions: [{ id: "main", name: "", secretary: true, counts: counts(1), running: false, tasks: [{ id: "t-own", title: "Own", state: "working" }] }] };
     await render();
-    expect(option(t("todos.grouping_direction"))).toBeUndefined();
-    expect(option(t("todos.grouping_status"))?.getAttribute("aria-checked")).toBe("true");
+    const choices = await groupings();
+    expect(choices[t("todos.grouping_direction")]).toBeUndefined();
+    expect(choices[t("todos.grouping_status")]).toBe("true");
     expect(sections()).toHaveLength(0);
   });
 
@@ -301,8 +316,9 @@ describe("To-dos grouped by 常驻", () => {
     localStorage.setItem("persona.todos.grouping", "direction");
     tree.current = null;
     await render();
-    expect(option(t("todos.grouping_direction"))).toBeUndefined();
-    expect(option(t("todos.grouping_status"))?.getAttribute("aria-checked")).toBe("true");
+    const choices = await groupings();
+    expect(choices[t("todos.grouping_direction")]).toBeUndefined();
+    expect(choices[t("todos.grouping_status")]).toBe("true");
     expect(sections()).toHaveLength(0);
     expect(localStorage.getItem("persona.todos.grouping")).toBe("direction");
   });

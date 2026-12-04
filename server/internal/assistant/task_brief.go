@@ -161,6 +161,8 @@ type BriefEvent struct {
 	By               string                `json:"by,omitempty"` // the conversation that changed it
 	Change           string                `json:"change,omitempty"`
 	Why              string                `json:"why,omitempty"`
+	TitleFrom        string                `json:"title_from,omitempty"`
+	TitleTo          string                `json:"title_to,omitempty"`
 	DoneWhen         []string              `json:"done_when,omitempty"`
 	ExpectMinutes    int                   `json:"expect_minutes,omitempty"`
 	EstimateSource   string                `json:"estimate_source,omitempty"`
@@ -216,18 +218,18 @@ type briefRecord struct {
 	// Request: the owner's message, nil when the work was not started on one (StartedBy says by whom) or it could not
 	// be read. Trigger is what the turn that handed the work out followed instead (supervision, followup, routine,
 	// conversation, notice, meeting, wake), TriggerTitle its one line; Reason is why, as whoever started it said.
-	Request          *BriefRequest         `json:"request,omitempty"`
-	StartedBy        string                `json:"started_by"`
-	Trigger          string                `json:"trigger,omitempty"`
-	TriggerTitle     string                `json:"trigger_title,omitempty"`
-	Reason           string                `json:"reason,omitempty"`
-	Conversation     string                `json:"conversation,omitempty"` // where it was handed out
-	Goal             string                `json:"goal"`
-	DoneWhen         []string              `json:"done_when"`
-	ExpectMinutes    int                   `json:"expect_minutes,omitempty"`
-	EstimateSource   string                `json:"estimate_source,omitempty"`
-	EstimateEvidence *TaskEstimateEvidence `json:"estimate_evidence,omitempty"`
-	OutOfBounds      []string              `json:"out_of_bounds,omitempty"`
+	Request                     *BriefRequest         `json:"request,omitempty"`
+	StartedBy                   string                `json:"started_by"`
+	Trigger                     string                `json:"trigger,omitempty"`
+	TriggerTitle                string                `json:"trigger_title,omitempty"`
+	Reason                      string                `json:"reason,omitempty"`
+	Conversation                string                `json:"conversation,omitempty"` // where it was handed out
+	Goal                        string                `json:"goal"`
+	DoneWhen                    []string              `json:"done_when"`
+	ExpectMinutes               int                   `json:"expect_minutes,omitempty"`
+	EstimateSource              string                `json:"estimate_source,omitempty"`
+	EstimateEvidence            *TaskEstimateEvidence `json:"estimate_evidence,omitempty"`
+	OutOfBounds                 []string              `json:"out_of_bounds,omitempty"`
 	DistinctFrom                []TaskDistinctFrom    `json:"distinct_from,omitempty"`
 	RepositoryDuplicateWarnings []string              `json:"repository_duplicate_warnings,omitempty"`
 	// Reconstructed: made later from what the to-do still had (a task from before briefs): Handover is the prompt its
@@ -871,6 +873,7 @@ func (s *Service) lineageStep(id string) (LineageStep, bool) {
 func (s *Service) withBrief(t Todo) Todo {
 	if v, ok := s.briefOfTodo(t.ID); ok {
 		t.Brief = &v
+		t = withoutRequestEcho(t, v)
 		t.Lineage = s.taskLineage(t.ID)
 	}
 	return t
@@ -880,6 +883,7 @@ func (s *Service) withBrief(t Todo) Todo {
 func (s *Service) withBriefFrom(t Todo, links briefLinks) Todo {
 	if v, ok := s.briefOfTodo(t.ID); ok {
 		t.Brief = &v
+		t = withoutRequestEcho(t, v)
 		t.Lineage = s.lineageOf(t.ID, links.on[links.of[t.ID]])
 	}
 	return t
@@ -1057,6 +1061,7 @@ func (s *Service) linkTaskBrief(ctx context.Context, id, todoID, continues, reas
 	b.mu.Lock()
 	if _, linked := b.links[todoID]; !linked {
 		b.links[todoID] = l
+		s.trevision.changed()
 	}
 	b.mu.Unlock()
 	return nil
@@ -1097,7 +1102,10 @@ func (s *Service) unlinkTaskBrief(ctx context.Context, todoID, eventID string) e
 		}
 	}
 	b.mu.Lock()
-	delete(b.links, todoID)
+	if _, linked := b.links[todoID]; linked {
+		delete(b.links, todoID)
+		s.trevision.changed()
+	}
 	b.mu.Unlock()
 	return nil
 }
@@ -1146,6 +1154,7 @@ func (s *Service) changeBriefLocked(ctx context.Context, id string, change func(
 	if err != nil {
 		tb.st = before
 		tb.revision++
+		s.trevision.changed()
 	}
 	if tb.pending == 0 && b.cond != nil {
 		b.cond.Broadcast()

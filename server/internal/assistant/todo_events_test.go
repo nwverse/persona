@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_todo
+
 package assistant
 
 import (
@@ -5,105 +7,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // What the extensions are told of the todos (todo_events.go, #5279): todo.changed for a created, deleted or changed
 // todo (changes within a second are one), todo.decision for every decision written. All ids are placeholders.
-
-// todoEventHub is a hub that carries extensions: it takes the todo events.
-type todoEventHub struct {
-	*fakeHub
-	mu    sync.Mutex
-	sent  []recordedKBEvent
-	block chan struct{} // when set, the hub takes no event until it is closed
-}
-
-func (f *todoEventHub) TodoEvent(event string, params any) error {
-	if f.block != nil {
-		<-f.block
-	}
-	raw, _ := json.Marshal(params)
-	f.mu.Lock()
-	f.sent = append(f.sent, recordedKBEvent{event, raw})
-	f.mu.Unlock()
-	return nil
-}
-
-type todoEventEnv struct {
-	*todoEnv
-	hub   *todoEventHub
-	clock *fakeClock
-}
-
-// newTodoEventEnv is the assistant on a hub that takes todo events, st its store (nil: in memory), and a clock that
-// runs the one-second wait and the thread posts' waits only when advanced.
-func newTodoEventEnv(t *testing.T, st Store) *todoEventEnv {
-	t.Helper()
-	f := &todoEventHub{fakeHub: newFakeHub().withMachine()}
-	opts := Options{Hub: f, Logf: testLogf(t)}
-	if st != nil {
-		opts.Store = func() Store { return st }
-	}
-	s := New(opts)
-	clock := newFakeClock()
-	clock.install(s)
-	s.tevents.after = clock.After
-	// Install before settings publish: a wall-clock callback left from setup can otherwise
-	// re-arm the direction tree in the middle of a fake-clock scheduling assertion.
-	s.directions.after, s.dtree.after = clock.After, clock.After
-	s = withSettings(t, f.fakeHub, s)
-	return &todoEventEnv{todoEnv: &todoEnv{t: t, s: s, f: f.fakeHub}, hub: f, clock: clock}
-}
-
-// told waits for the queue to reach the hub and returns what it has been told since the last call.
-func (e *todoEventEnv) told() []recordedKBEvent {
-	e.t.Helper()
-	for until := time.Now().Add(5 * time.Second); time.Now().Before(until); time.Sleep(time.Millisecond) {
-		q := &e.s.tevents
-		q.qmu.Lock()
-		idle := !q.running && len(q.pending) == 0
-		q.qmu.Unlock()
-		if idle {
-			e.hub.mu.Lock()
-			defer e.hub.mu.Unlock()
-			out := e.hub.sent
-			e.hub.sent = nil
-			return out
-		}
-	}
-	e.t.Fatal("the todo events did not settle")
-	return nil
-}
-
-// settle lets the second after a change pass and returns what the extensions were told by it.
-func (e *todoEventEnv) settle() []recordedKBEvent {
-	e.t.Helper()
-	e.clock.advance(todoChangedSettle)
-	return e.told()
-}
-
-func changedOf(t *testing.T, ev recordedKBEvent) assistantwire.TodoChangedEvent {
-	t.Helper()
-	var c assistantwire.TodoChangedEvent
-	if ev.name != assistantwire.EventTodoChanged || json.Unmarshal(ev.raw, &c) != nil {
-		t.Fatalf("not a todo.changed: %s %s", ev.name, ev.raw)
-	}
-	return c
-}
-
-func todoEventStores(t *testing.T, body func(t *testing.T, e *todoEventEnv, database *db.DB)) {
-	t.Run("memory", func(t *testing.T) { body(t, newTodoEventEnv(t, nil), nil) })
-	t.Run("store", func(t *testing.T) {
-		database := todoTestDB(t)
-		body(t, newTodoEventEnv(t, database), database)
-	})
-}
 
 func TestTodoChangedEventsAreCoalescedAndOnlyForWhatMatters(t *testing.T) {
 	todoEventStores(t, func(t *testing.T, e *todoEventEnv, _ *db.DB) {
@@ -113,7 +26,7 @@ func TestTodoChangedEventsAreCoalescedAndOnlyForWhatMatters(t *testing.T) {
 			t.Fatalf("told inside the second: %+v", got)
 		}
 		got := e.settle()
-		if len(got) != 1 || changedOf(t, got[0]) != (assistantwire.TodoChangedEvent{ID: a.ID, Title: "发版", What: "created"}) {
+		if len(got) != 1 || changedOf(t, got[0]) != (assistantwire.TodoChangedEvent{ID: wireids.TodoID(a.ID), Title: "发版", What: "created"}) {
 			t.Fatalf("created: %+v", got)
 		}
 		var fields map[string]any
@@ -135,7 +48,7 @@ func TestTodoChangedEventsAreCoalescedAndOnlyForWhatMatters(t *testing.T) {
 		if first.ID > second.ID {
 			first, second = second, first
 		}
-		byID := map[string]assistantwire.TodoChangedEvent{first.ID: first, second.ID: second}
+		byID := map[string]assistantwire.TodoChangedEvent{first.ID.String(): first, second.ID.String(): second}
 		if c := byID[a.ID]; c.Title != "发版 1.3.1" || c.What != "updated" || !c.Done {
 			t.Fatalf("the changed todo: %+v", c)
 		}
@@ -153,7 +66,7 @@ func TestTodoChangedEventsAreCoalescedAndOnlyForWhatMatters(t *testing.T) {
 
 		// Reopened: a change (it is done no more).
 		e.must("PATCH", "/api/v1/todos/"+a.ID, `{"done":false}`)
-		if got = e.settle(); len(got) != 1 || changedOf(t, got[0]).ID != a.ID || changedOf(t, got[0]).Done {
+		if got = e.settle(); len(got) != 1 || changedOf(t, got[0]).ID != wireids.TodoID(a.ID) || changedOf(t, got[0]).Done {
 			t.Fatalf("reopened (done is left out): %+v", got)
 		}
 		if strings.Contains(string(got[0].raw), `"done"`) {
@@ -180,7 +93,7 @@ func TestTodoChangedEventsTellTheThreadAndTheDeletion(t *testing.T) {
 		if len(got) != 1 {
 			t.Fatalf("bound: %+v", got)
 		}
-		if c := changedOf(t, got[0]); c.ID != a || c.What != "updated" || c.Title != "发版" || c.Thread == nil || *c.Thread != th {
+		if c := changedOf(t, got[0]); c.ID != wireids.TodoID(a) || c.What != "updated" || c.Title != "发版" || c.Thread == nil || *c.Thread != th {
 			t.Fatalf("bound: %+v", c)
 		}
 
@@ -210,7 +123,7 @@ func TestTodoChangedEventsTellTheThreadAndTheDeletion(t *testing.T) {
 		if len(got) != 1 {
 			t.Fatalf("deleted: %+v", got)
 		}
-		if c := changedOf(t, got[0]); c.ID != a || c.What != "deleted" || c.Title != "发版 1.3" || c.Thread == nil || *c.Thread != th {
+		if c := changedOf(t, got[0]); c.ID != wireids.TodoID(a) || c.What != "deleted" || c.Title != "发版 1.3" || c.Thread == nil || *c.Thread != th {
 			t.Fatalf("deleted: %+v", c)
 		}
 	})
@@ -236,18 +149,9 @@ func TestTodoChangedEventsStartFromTheLoadedTodos(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("after loading: %+v", got)
 	}
-	if c := changedOf(t, got[0]); c.ID != old || c.What != "updated" || c.ID == other {
+	if c := changedOf(t, got[0]); c.ID != wireids.TodoID(old) || c.What != "updated" || c.ID == wireids.TodoID(other) {
 		t.Fatalf("after loading: %+v", c)
 	}
-}
-
-func decisionOf(t *testing.T, ev recordedKBEvent) assistantwire.TodoDecisionEvent {
-	t.Helper()
-	var d assistantwire.TodoDecisionEvent
-	if ev.name != assistantwire.EventTodoDecision || json.Unmarshal(ev.raw, &d) != nil {
-		t.Fatalf("not a todo.decision: %s %s", ev.name, ev.raw)
-	}
-	return d
 }
 
 func TestTodoDecisionEventsFollowEveryDecisionWritten(t *testing.T) {
@@ -266,8 +170,8 @@ func TestTodoDecisionEventsFollowEveryDecisionWritten(t *testing.T) {
 		t.Fatalf("a decision by hand: %+v", got)
 	}
 	d := decisionOf(t, got[0])
-	want := assistantwire.TodoEventDecision{ID: res.Decision.ID, Question: "从哪个分支切", Choice: "release-1.3", Reason: "补丁已经在里面", Source: "manual"}
-	if d.ID != a || d.Title != "发版" || d.Thread != nil || d.Decision != want {
+	want := assistantwire.TodoEventDecision{ID: assistantwire.TodoEventDecisionID(res.Decision.ID), Question: "从哪个分支切", Choice: "release-1.3", Reason: "补丁已经在里面", Source: "manual"}
+	if d.ID != wireids.TodoID(a) || d.Title != "发版" || d.Thread != nil || d.Decision != want {
 		t.Fatalf("decision: %+v (want %+v)", d, want)
 	}
 	var fields map[string]any
@@ -296,7 +200,7 @@ func TestTodoDecisionEventsFollowEveryDecisionWritten(t *testing.T) {
 			t.Fatalf("decision %d: %+v", i, d)
 		}
 	}
-	if decisionOf(t, got[2]).Decision.SupersedesID != res.Decision.ID {
+	if decisionOf(t, got[2]).Decision.SupersedesID != assistantwire.TodoEventDecisionID(res.Decision.ID) {
 		t.Fatalf("supersedes: %s", got[2].raw)
 	}
 
@@ -368,10 +272,10 @@ func TestTodoEventBacklogIsMergedAndBounded(t *testing.T) {
 	for i := range todos {
 		id := fmt.Sprintf("todo_example_%d", i)
 		for _, what := range []string{assistantwire.TodoCreated, assistantwire.TodoUpdated, assistantwire.TodoUpdated} {
-			s.todoQueue(todoNotice{assistantwire.EventTodoChanged, assistantwire.TodoChangedEvent{ID: id, Title: "t", What: what, Done: what == "updated"}})
+			s.todoQueue(todoNotice{assistantwire.EventTodoChanged, assistantwire.TodoChangedEvent{ID: wireids.TodoID(id), Title: "t", What: what, Done: what == "updated"}})
 		}
 		if i%2 == 1 {
-			s.todoQueue(todoNotice{assistantwire.EventTodoChanged, assistantwire.TodoChangedEvent{ID: id, Title: "t", What: assistantwire.TodoDeleted}})
+			s.todoQueue(todoNotice{assistantwire.EventTodoChanged, assistantwire.TodoChangedEvent{ID: wireids.TodoID(id), Title: "t", What: assistantwire.TodoDeleted}})
 		}
 	}
 	q := &s.tevents
@@ -392,7 +296,7 @@ func TestTodoEventBacklogIsMergedAndBounded(t *testing.T) {
 
 	for i := range todoEventLimit + 5 {
 		s.todoQueue(todoNotice{assistantwire.EventTodoDecision, assistantwire.TodoDecisionEvent{ID: "todo_example_1", Title: "t",
-			Decision: assistantwire.TodoEventDecision{ID: fmt.Sprintf("dec_example_%d", i), Source: "manual"}}})
+			Decision: assistantwire.TodoEventDecision{ID: assistantwire.TodoEventDecisionID(fmt.Sprintf("dec_example_%d", i)), Source: "manual"}}})
 	}
 	q.qmu.Lock()
 	n, dropped = len(q.pending), q.dropped

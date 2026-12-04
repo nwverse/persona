@@ -543,7 +543,7 @@ func (h *Hub) ownsRef(owner, mid, sid string) bool {
 	if mid != "" {
 		return h.machineOwner(mid) == owner
 	}
-	if sid == "" || owner == devicesOwner && !h.anyMoved() { // nothing moved: every machine is the carrier's
+	if sid == "" {
 		return true
 	}
 	if id, _ := h.conversation(sid); id != "" && id != owner {
@@ -555,14 +555,6 @@ func (h *Hub) ownsRef(owner, mid, sid string) bool {
 		}
 	}
 	return true
-}
-
-// anyMoved: some machine is carried by another manager than the carrier.
-func (h *Hub) anyMoved() bool {
-	d := &h.devices
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return len(d.assign) > 0
 }
 
 // cardAllowed: manager owner may report pending card ix: one naming a machine, or a session, only on a machine of its

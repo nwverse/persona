@@ -63,11 +63,12 @@ export function personaLinkDataDir(home = homedir(), options: PersonaLinkOptions
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
   const pathMod = pathModule(platform);
-  const explicit = env.PERSONA_HOME;
-  if (explicit !== undefined) {
-    if (explicit === "") return pathMod.join(home, ".persona");
+  const explicit = env.PERSONA_HOME?.trim();
+  if (explicit) {
     if (explicit === "~") return home;
-    if (explicit.startsWith("~/")) return pathMod.join(home, explicit.slice(2));
+    if (explicit.startsWith("~/") || (platform === "win32" && explicit.startsWith("~\\"))) {
+      return pathMod.join(home, explicit.slice(2));
+    }
     if (pathMod.isAbsolute(explicit)) return pathMod.normalize(explicit);
     return pathMod.join(home, explicit);
   }
@@ -81,11 +82,16 @@ export function personaLinkDataDir(home = homedir(), options: PersonaLinkOptions
 export function personaLinkEnvironment(home = homedir(), options: PersonaLinkOptions = {}): NodeJS.ProcessEnv {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
-  if (env.PERSONA_HOME === undefined && platform === "darwin") {
+  const explicit = env.PERSONA_HOME?.trim();
+  if (!explicit && platform === "darwin") {
     const configured = readMacServicePersonaHome(home, options);
     if (configured) return { ...env, PERSONA_HOME: configured };
   }
-  return { ...env };
+  if (env.PERSONA_HOME !== undefined && !explicit) {
+    const { PERSONA_HOME: _blank, ...rest } = env;
+    return rest;
+  }
+  return explicit && explicit !== env.PERSONA_HOME ? { ...env, PERSONA_HOME: explicit } : { ...env };
 }
 
 /** Only the separately installed connector is accepted, never a renderer-provided executable or arbitrary PATH program. */
@@ -121,24 +127,34 @@ export function runPersonaLink(
   if (!parsed) return Promise.resolve({ ok: false, stdout: "", stderr: "Unsupported Link command." });
   return new Promise(resolve => {
     const child = spawn(executable, parsed.args, { shell: false, env: { ...env }, stdio: ["pipe", "pipe", "pipe"] });
-    let stdout = "", stderr = "";
+    let stdout = "", stderr = "", settled = false;
     const timer = setTimeout(() => { child.kill("SIGTERM"); }, 120_000);
+    timer.unref();
+    const finish = (result: CommandResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(result);
+    };
+    child.stdin.on("error", () => {});
     child.stdout.on("data", data => { if (stdout.length < 64 * 1024) stdout += data.toString("utf8").slice(0, 64 * 1024 - stdout.length); });
     child.stderr.on("data", data => { if (stderr.length < 16 * 1024) stderr += data.toString("utf8").slice(0, 16 * 1024 - stderr.length); });
-    child.on("error", error => { clearTimeout(timer); resolve({ ok: false, stdout, stderr: error.message }); });
-    child.on("close", code => { clearTimeout(timer); resolve({ ok: code === 0, stdout, stderr }); });
+    child.on("error", error => { finish({ ok: false, stdout, stderr: error.message }); });
+    child.on("close", code => { finish({ ok: code === 0, stdout, stderr }); });
     if (parsed.stdin) child.stdin.write(parsed.stdin);
     child.stdin.end();
   });
 }
 
 export async function linkStatus(home = homedir(), options: PersonaLinkOptions = {}): Promise<Record<string, unknown>> {
+  if (!linkInstalled(home, options)) return { available: false, healthy: false, detail: "Install Persona Link separately to run Agents on this computer." };
   const executable = personaLinkExecutable(home, options);
   const env = personaLinkEnvironment(home, options);
   const result = await runPersonaLink({ action: "status" }, executable, env);
-  if (!linkInstalled(home, options)) return { available: false, healthy: false, detail: "Install Persona Link separately to run Agents on this computer." };
   try {
-    return { ...publicLinkStatus(JSON.parse(result.stdout)), available: true, healthy: result.ok, detail: result.ok ? undefined : result.stderr };
+    const parsed = publicLinkStatus(JSON.parse(result.stdout));
+    if (!parsed) return { available: false, healthy: false, detail: result.stderr || "Install Persona Link to run Agents on this computer." };
+    return { ...parsed, available: true, healthy: result.ok, detail: result.ok ? undefined : result.stderr };
   } catch {
     return { available: false, healthy: false, detail: result.stderr || "Install Persona Link to run Agents on this computer." };
   }

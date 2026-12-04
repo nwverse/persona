@@ -401,6 +401,8 @@ private fun resourceOf(key: CoreText.Key): Int = when (key) {
     CoreText.Key.ChannelsUnsupported -> R.string.designsystem_core_channels_unsupported
     CoreText.Key.ChannelNotFound -> R.string.designsystem_core_channel_not_found
     CoreText.Key.InteractionGone -> R.string.designsystem_core_interaction_gone
+    CoreText.Key.CodexAnswerUnconfirmed -> R.string.designsystem_core_codex_answer_unconfirmed
+    CoreText.Key.CodexAnswerGone -> R.string.designsystem_core_codex_answer_gone
     CoreText.Key.InteractionExpired -> R.string.designsystem_core_interaction_expired
     CoreText.Key.InteractionCancelled -> R.string.designsystem_core_interaction_cancelled
     CoreText.Key.InteractionDismissed -> R.string.designsystem_core_interaction_dismissed
@@ -448,6 +450,10 @@ private fun resourceOf(key: CoreText.Key): Int = when (key) {
     CoreText.Key.TodoWorking -> R.string.designsystem_core_todo_working
     CoreText.Key.TodoFollowUp -> R.string.designsystem_core_todo_follow_up
     CoreText.Key.TodoNotStarted -> R.string.designsystem_core_todo_not_started
+    CoreText.Key.HubChecking -> R.string.designsystem_core_hub_checking
+    CoreText.Key.HubBuilding -> R.string.designsystem_core_hub_building
+    CoreText.Key.HubBackingUp -> R.string.designsystem_core_hub_backing_up
+    CoreText.Key.HubApplyingBackup -> R.string.designsystem_core_hub_applying_backup
     CoreText.Key.HubDownloading -> R.string.designsystem_core_hub_downloading
     CoreText.Key.HubWaitingIdle -> R.string.designsystem_core_hub_waiting_idle
     CoreText.Key.HubWaitingBusy -> -R.plurals.designsystem_core_hub_waiting_busy

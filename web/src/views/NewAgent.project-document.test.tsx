@@ -158,7 +158,8 @@ beforeEach(() => {
       ? json({ purpose: { id: "agent.new", effective: { provider: "launcher.claude" } }, providers: [] })
       : json({ error: "not found" }, 404);
     if (path.includes("/launchers/") && path.endsWith("/models")) return modelCatalog();
-    if (path.endsWith("/launchers")) return json({ launchers });
+    // any engine host's list (?host=, #19313) is the computer's own here
+    if (new URL(path, "http://localhost").pathname.endsWith("/launchers")) return json({ launchers });
     if (path.endsWith("/sessions")) return json({ session: { machine_id: "computer", session_id: "started", title: "Started", status: "idle" } });
     if (path.includes("/dirs?")) return json({ path: "/projects", entries: [] });
     return json({});
@@ -476,4 +477,33 @@ it("shows an empty catalog without offering a preview or another page", async ()
   expect(document.body.textContent).toContain(label("no_documents"));
   expect(button(label("more"))).toBeUndefined();
   expect(button(label("attach"))).toBeUndefined();
+});
+
+it("keeps ProjectDocumentSource steady while ModelPanel is open during launcher switches (#22232)", async () => {
+  launchers = [
+    { name: "claude", agent: "claude" },
+    { name: "agy", agent: "agy" },
+  ];
+  await show("claude");
+  expect(button(label("use"))).toBeDefined();
+
+  // Open the ModelPanel from the model pill
+  const pill = document.querySelector<HTMLButtonElement>('[data-testid="new-agent-model"] button')!;
+  await act(async () => pill.click());
+  await tick();
+  expect(document.body.querySelector("[data-model-panel]")).not.toBeNull();
+
+  // Switch to the non-terminal Antigravity launcher while the panel is open (or pick its model)
+  const toggle = document.body.querySelector<HTMLButtonElement>("[data-panel-view-toggle]");
+  if (toggle) {
+    await act(async () => toggle.click());
+    await tick();
+  }
+  const agyLauncher = document.body.querySelector<HTMLButtonElement>('[data-panel-launcher="agy"]');
+  if (agyLauncher) {
+    await act(async () => agyLauncher.click());
+    await tick();
+  }
+  // While the panel is still open, the "Use a project document" row stays steady (no layout jump)
+  expect(button(label("use"))).toBeDefined();
 });

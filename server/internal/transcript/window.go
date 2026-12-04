@@ -696,7 +696,7 @@ func lastMentionWithin(fh *os.File, starts []int64, end, floor int64, needles []
 func (f *File) fullMeta() Meta {
 	f.mu.Lock()
 	if !f.partialMeta {
-		m := f.meta
+		m := f.meta.clone()
 		f.mu.Unlock()
 		return m
 	}
@@ -706,16 +706,16 @@ func (f *File) fullMeta() Meta {
 	if parseRange(path, 0, end, 1, &m) != nil {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		return f.meta
+		return f.meta.clone()
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.gen != gen || !f.partialMeta {
-		return f.meta
+		return f.meta.clone()
 	}
 	if f.lines > lines {
 		if parseRange(f.Path, end, f.offset-int64(len(f.partial)), lines+1, &m) != nil {
-			return f.meta
+			return f.meta.clone()
 		}
 	}
 	m.tree = treeLine{} // The last line was parser scratch, including its read buffer.
@@ -723,7 +723,7 @@ func (f *File) fullMeta() Meta {
 	if f.base == 0 {
 		f.win = nil
 	}
-	return m
+	return m.clone()
 }
 
 // parseRange runs the lines in [from, to) of a file (the first numbered n) through ParseLine for their Meta.

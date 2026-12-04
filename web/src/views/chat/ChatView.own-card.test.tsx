@@ -29,6 +29,7 @@ vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" })
 const { ChatView } = await import("./ChatView");
 const { getState, reset, upsertSession } = await import("../../lib/store");
 const { t } = await import("../../i18n");
+const { ago } = await import("../../lib/format");
 const { loadPages } = await import("../../lib/lazy-page");
 await loadPages();
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -236,6 +237,18 @@ describe("a Persona conversation's own approval card (#4883)", () => {
     expect(card(workerBash.id)).not.toBeNull();
   });
 
+  it("dates a card's Needs you row and gives its deadline, as the other rows do (#18758)", async () => {
+    withWorker();
+    const asked = new Date(Date.now() - 5 * 60_000).toISOString();
+    const due = new Date(Date.now() + 30 * 60_000).toISOString();
+    Object.assign(getState(), { interactions: [{ ...workerQuestion, created_at: asked, deadline: due, reversible: false }], answered: {} });
+    act(() => root.render(<ChatView mid="hub" sid="c1" assistant onToggleSidebar={() => {}} />));
+    await flush();
+    act(() => host.querySelector<HTMLButtonElement>('[data-tray-entry="needs"]')!.click());
+    const time = host.querySelector(`[data-own-ask="${workerQuestion.id}"] [data-needs-time]`);
+    expect(time?.textContent).toBe(`${t("assistant-tasks.time_asked", { when: ago(asked) })} · ${t("assistant-tasks.time_left", { span: t("assistant-tasks.time_minutes", { count: 30 }) })}`);
+  });
+
   it("cycles to the next unanswered card of a session folded under it, expanding the existing stack and wrapping (#10347)", async () => {
     withWorker();
     Object.assign(getState(), { interactions: [workerBash, workerQuestion], answered: {} });
@@ -434,6 +447,135 @@ describe("cards the chat's own turn waits on", () => {
     expect(host.querySelector(`[data-own-ask="${workerBash.id}"]`)).not.toBeNull();
     expect(host.querySelector(`[data-own-ask="${workerQuestion.id}"]`)).not.toBeNull();
     expect(host.querySelector(`[data-own-ask="${bash.id}"]`)).toBeNull();
+  });
+});
+
+describe("the Assistant decision pager while reading the transcript", () => {
+  const panel = () => host.querySelector("[data-decision-pager]");
+  const capsule = () => host.querySelector<HTMLButtonElement>("[data-decision-entry]")!;
+  const jump = () => host.querySelector<HTMLButtonElement>("[data-jump-pill]")!;
+  const field = () => panel()?.querySelector<HTMLInputElement>("input") ?? null;
+  const draw = () => act(() => root.render(<ChatView mid="hub" sid="c1" assistant onToggleSidebar={() => {}} />));
+
+  async function chat() {
+    let resizeView: () => void = () => {};
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(private readonly callback: ResizeObserverCallback) {}
+      observe(el: Element) {
+        if (el.matches("[data-chat-scroll]")) resizeView = () => this.callback([], this as ResizeObserver);
+      }
+      unobserve() {}
+      disconnect() {}
+    });
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(prefers-reduced-motion: reduce)", addEventListener() {}, removeEventListener() {},
+    }));
+    Object.assign(getState(), { interactions: [question] });
+    draw();
+    await flush();
+    expect(panel()).not.toBeNull();
+    const view = host.querySelector<HTMLDivElement>("[data-chat-scroll]")!;
+    const maxTop = () => view.scrollHeight - view.clientHeight;
+    let top = 0;
+    Object.defineProperties(view, {
+      scrollHeight: { get: () => 2200 },
+      clientHeight: { get: () => panel() ? 460 : 720 },
+      scrollTop: { get: () => top, set: (next: number) => { top = Math.max(0, Math.min(next, maxTop())); } },
+    });
+    const scroll = () => view.dispatchEvent(new Event("scroll"));
+    const resize = () => act(() => {
+      view.scrollTop = view.scrollTop; // the browser clamps when the decision viewport grows
+      resizeView();
+      scroll();
+    });
+    resize();
+    expect(view.scrollTop).toBe(maxTop());
+    const wheel = (deltaY: number) => act(() => {
+      view.dispatchEvent(new WheelEvent("wheel", { deltaY, bubbles: true }));
+      view.scrollTop += deltaY;
+      scroll();
+    });
+    return { view, maxTop, wheel, resize };
+  }
+
+  it("saves the typed draft, protects its focus, and restores it on a natural return", async () => {
+    const { view, maxTop, wheel, resize } = await chat();
+    const input = field()!;
+    act(() => {
+      input.focus();
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "Try the smaller example first");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    wheel(-480);
+    expect(document.activeElement).toBe(input);
+    expect(field()).toBe(input);
+    act(() => input.blur());
+    wheel(-140);
+    expect(panel()).toBeNull();
+    expect(capsule().getAttribute("aria-expanded")).toBe("false");
+    resize();
+    wheel(900);
+    expect(capsule().getAttribute("aria-expanded")).toBe("true");
+    expect(field()?.value).toBe("Try the smaller example first");
+    resize();
+    expect(view.scrollTop).toBe(maxTop());
+    expect(panel()).not.toBeNull();
+    expect(jump()).toBeNull();
+  });
+
+  it("keeps a manual fold through upward scrolling, a natural return and Jump to Bottom", async () => {
+    const { wheel, resize } = await chat();
+    const collapse = button(t("chat-interactions.decision_collapse"))!;
+    act(() => { collapse.focus(); collapse.click(); });
+    expect(document.activeElement).toBe(capsule());
+    resize();
+    wheel(-500);
+    wheel(500);
+    expect(panel()).toBeNull();
+    wheel(-500);
+    act(() => jump().click());
+    expect(panel()).toBeNull();
+    expect(jump()).toBeNull();
+  });
+
+  it("keeps a manual reopen while reading, then folds again on new upward movement", async () => {
+    const { view, maxTop, wheel, resize } = await chat();
+    wheel(-500);
+    resize();
+    expect(panel()).toBeNull();
+    act(() => capsule().click());
+    resize();
+    expect(panel()).not.toBeNull();
+    wheel(40);
+    expect(panel()).not.toBeNull();
+    wheel(-40);
+    resize();
+    expect(panel()).toBeNull();
+    act(() => jump().click());
+    resize();
+    expect(view.scrollTop).toBe(maxTop());
+    expect(panel()).not.toBeNull();
+  });
+
+  it("ignores the fold's own clamping, and counts new cards until the next downward gesture", async () => {
+    const { view, maxTop, wheel, resize } = await chat();
+    wheel(-26);
+    expect(panel()).not.toBeNull();
+    expect(jump().closest("[data-chat-dock]")).not.toBeNull();
+    wheel(-40);
+    resize();
+    expect(view.scrollTop).toBe(maxTop());
+    expect(panel()).toBeNull();
+    Object.assign(getState(), { interactions: [question, skippableQuestion] });
+    draw();
+    await flush();
+    expect(capsule().textContent).toContain("+1");
+    wheel(40);
+    resize();
+    expect(panel()).not.toBeNull();
+    expect(capsule().textContent).not.toContain("+1");
+    expect(view.scrollTop).toBe(maxTop());
+    expect(jump()).toBeNull();
   });
 });
 

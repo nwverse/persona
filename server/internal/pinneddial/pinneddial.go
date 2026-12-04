@@ -8,6 +8,7 @@ package pinneddial
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -15,12 +16,54 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"golang.org/x/net/proxy"
 )
+
+func validPort(port string) bool {
+	if port == "" {
+		return false
+	}
+	for i := range len(port) {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535
+}
+
+func validZone(zone string) bool {
+	for i := range len(zone) {
+		b := zone[i]
+		if b <= 0x20 || b >= 0x7f || b == '%' || b == '/' || b == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+func validNumericTarget(target string, allowZone bool) bool {
+	host, port, err := net.SplitHostPort(target)
+	if err != nil || !validPort(port) {
+		return false
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil || !addr.IsValid() {
+		return false
+	}
+	if z := addr.Zone(); z != "" {
+		if !allowZone || !validZone(z) {
+			return false
+		}
+	}
+	return true
+}
 
 // ContextDial is a dial function that is also a proxy.Dialer and proxy.ContextDialer (for a SOCKS5 proxy).
 type ContextDial func(context.Context, string, string) (net.Conn, error)
@@ -38,9 +81,22 @@ func (d ContextDial) DialContext(ctx context.Context, network, address string) (
 // first that connects wins and the others are closed. There is no second DNS lookup, request retry or change to TLS
 // verification.
 func Pinned(parent context.Context, network, port string, ips []net.IPAddr, dial func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
-	if len(ips) == 0 {
+	if err := parent.Err(); err != nil {
+		return nil, err
+	}
+	if !validPort(port) {
+		return nil, errors.New("invalid port")
+	}
+	validIPs := make([]net.IPAddr, 0, len(ips))
+	for _, ip := range ips {
+		if len(ip.IP) > 0 && ip.String() != "" && validZone(ip.Zone) {
+			validIPs = append(validIPs, ip)
+		}
+	}
+	if len(validIPs) == 0 {
 		return nil, errors.New("no address to dial")
 	}
+	ips = validIPs
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	type result struct {
@@ -102,6 +158,9 @@ func Pinned(parent context.Context, network, port string, ips []net.IPAddr, dial
 // policy, and the proxy receives its checked numeric address, never a host name it could resolve differently. HTTP and
 // HTTPS proxies get a CONNECT (3 s to answer), SOCKS5 ones a SOCKS connect.
 func ThroughProxy(ctx context.Context, upstream *url.URL, network, target string, dial ContextDial) (net.Conn, error) {
+	if !validNumericTarget(target, upstream == nil) {
+		return nil, errors.New("invalid target address")
+	}
 	if upstream == nil {
 		return dial(ctx, network, target)
 	}
@@ -111,7 +170,19 @@ func ThroughProxy(ctx context.Context, upstream *url.URL, network, target string
 	if scheme == "" {
 		scheme = "http"
 	}
-	port := upstream.Port()
+	host := upstream.Hostname()
+	if host == "" {
+		return nil, errors.New("invalid proxy")
+	}
+	var port string
+	if h, p, err := net.SplitHostPort(upstream.Host); err == nil {
+		if h == "" || !validPort(p) {
+			return nil, errors.New("invalid proxy")
+		}
+		port = p
+	} else if upstream.Host != host && upstream.Host != "["+host+"]" {
+		return nil, errors.New("invalid proxy")
+	}
 	if port == "" {
 		switch scheme {
 		case "http":
@@ -122,10 +193,10 @@ func ThroughProxy(ctx context.Context, upstream *url.URL, network, target string
 			port = "1080"
 		}
 	}
-	if upstream.Hostname() == "" || port == "" {
+	if !validPort(port) {
 		return nil, errors.New("invalid proxy")
 	}
-	address := net.JoinHostPort(upstream.Hostname(), port)
+	address := net.JoinHostPort(host, port)
 	if scheme == "socks5" || scheme == "socks5h" {
 		var auth *proxy.Auth
 		if upstream.User != nil {
@@ -194,7 +265,11 @@ func ThroughProxy(ctx context.Context, upstream *url.URL, network, target string
 	connected = true
 	// Any tunnel bytes read with the response stay before the live connection.
 	// Do not consume or close CONNECT's body: the caller owns the tunnel now.
-	return &proxyConn{Conn: wire, reader: io.MultiReader(reader, wire)}, nil
+	if n := reader.Buffered(); n > 0 {
+		pre, _ := reader.Peek(n)
+		return &proxyConn{Conn: wire, reader: io.MultiReader(bytes.NewReader(bytes.Clone(pre)), wire)}, nil
+	}
+	return wire, nil
 }
 
 type proxyConn struct {

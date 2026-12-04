@@ -18,7 +18,7 @@ import {
   asksFirst, choiceLabel, clearExtensionSecret, entryID, entryItems, entryKey, fieldLabel, fieldPath, fieldTitle, isEntryList, listItems, listExtensionsInfo, listSummary,
   placeholder, extensionDetail, extensionState, extensionTone, pointText, runNote, same, secretState, setupSecret, setContribution, setExtensionEnabled,
   channelOf, machineStatus, nodeProgramStatus, pickerChoices, sandboxState, saveFooter, setExtensionAutoUpgrade, setExtensionSecret, sourceText, stateLine, valueAt,
-  removeHandoffRule, setExtensionSecretReference, permissionDetail, permissionTitle, type HandoffRule, type SecretUser,
+  removeHandoffRule, revokeImpliedEvents, setExtensionSecretReference, permissionDetail, permissionTitle, type HandoffRule, type SecretUser,
   type HubExtension, type HubExtensionDetail, type Json, type JsonObject, type ExtensionField, type ExtensionNodeState, type ExtensionSandbox, type ExtensionSecret,
   type ExtensionPermission, type PickerLauncher,
 } from "../../lib/extensions";
@@ -26,6 +26,8 @@ import { loadLaunchers } from "../../lib/launcher-list";
 import { hubHasExt } from "../../lib/extension-api";
 import { ExtensionOwnerScope } from "../../lib/extension-owner";
 import { assistantAdminUrl, currentAssistant, ownedAssistant } from "../../lib/scoped-assistant-api";
+import { useAdminReachable } from "../../lib/admin-reach";
+import { BASE } from "../../lib/base";
 import { Button, cx, Dialog, EASE, IconButton, Loading, Spinner, toast } from "../../ui/atoms";
 import { SEARCHABLE_SELECT_THRESHOLD, SearchableSelect } from "../../ui/SearchableSelect";
 import { TriageRuleField } from "../../ui/TriageRuleField";
@@ -426,6 +428,9 @@ function ExtensionResourceDetail({ binding, id, manager, onBack: back, headerBac
   const [dependents, setDependents] = useState<Dependent[] | null>(null);
   // Switching a pack off takes its members along (#1830).
   const [packOff, setPackOff] = useState(false);
+  const [confirmStopImpliedEvents, setConfirmStopImpliedEvents] = useState(false);
+  const [stoppingImpliedEvents, setStoppingImpliedEvents] = useState(false);
+  const stoppingImpliedEventsRef = useRef(false);
   const [startSignIn] = useState(() => signInAsked(id));
   useEffect(() => void takeSignIn(id), [id]);
 
@@ -462,6 +467,24 @@ function ExtensionResourceDetail({ binding, id, manager, onBack: back, headerBac
       toast(t(on ? "settings-extensions.contribution_on" : "settings-extensions.contribution_off"), "ok");
     } catch (error) {
       if (!isAbort(error)) toast(t("settings-extensions.change_failed", { error: errorText(error) }), "error");
+    }
+  };
+  const stopImpliedEvents = async () => {
+    if (offline || toggling || stoppingImpliedEvents || stoppingImpliedEventsRef.current || !editable) return;
+    stoppingImpliedEventsRef.current = true;
+    setStoppingImpliedEvents(true);
+    try {
+      await mutate("management", (client) => revokeImpliedEvents(id, client));
+      setConfirmStopImpliedEvents(false);
+      toast(t("settings-extensions.permission_implied_events_stopped"), "ok");
+    } catch (error) {
+      if (!isAbort(error)) {
+        setConfirmStopImpliedEvents(false);
+        toast(t("settings-extensions.permission_implied_events_stop_failed", { error: errorText(error) }), "error");
+      }
+    } finally {
+      stoppingImpliedEventsRef.current = false;
+      setStoppingImpliedEvents(false);
     }
   };
   const computers = !!detail?.contributes?.computer;
@@ -659,7 +682,12 @@ function ExtensionResourceDetail({ binding, id, manager, onBack: back, headerBac
           {p.sandbox && <SandboxGroup s={p.sandbox} id={p.id} name={p.name} assistantId={binding.roster || manager ? binding.client.managerId : undefined} />}
 
           {!!p.permissions?.length && (
-            <Permissions permissions={p.permissions} />
+            <Permissions
+              permissions={p.permissions}
+              onStopImpliedEvents={editable ? () => setConfirmStopImpliedEvents(true) : undefined}
+              stoppingImpliedEvents={stoppingImpliedEvents}
+              stopDisabled={toggling || stoppingImpliedEvents || offline}
+            />
           )}
 
           </>}
@@ -685,6 +713,15 @@ function ExtensionResourceDetail({ binding, id, manager, onBack: back, headerBac
           <p className="text-ink-2">{t("settings-extensions.dependents_body", { names: formatList(dependents.map((d) => d.name), NARROW_LIST) })}</p>
         </Dialog>
       )}
+      {confirmStopImpliedEvents && p && (
+        <StopImpliedEventsDialog
+          name={p.name}
+          busy={stoppingImpliedEvents}
+          disabled={offline || toggling || !editable}
+          onClose={() => !stoppingImpliedEvents && setConfirmStopImpliedEvents(false)}
+          onConfirm={() => void stopImpliedEvents()}
+        />
+      )}
 
 
       {secret && <SecretDialog extension={id} secret={secret.list && secret.entry_title ? { ...secret, title: `${secret.entry_title} · ${secret.title}` } : secret} onClose={() => setSecret(null)} mutate={mutate} />}
@@ -699,6 +736,9 @@ function ExtensionResourceDetail({ binding, id, manager, onBack: back, headerBac
 export function SandboxGroup({ s, id, name, assistantId, embedded = false }: { s: ExtensionSandbox; id: string; name: string; assistantId?: string; embedded?: boolean }) {
   const e = s.egress;
   const blocked = e?.denied ?? 0;
+  // Outside the hub's admin scope the admin page does not exist from this browser: say where to open it instead of
+  // linking to the web client's "page not found" (#21792).
+  const adminHere = useAdminReachable();
   const body = (
     <>
       <div className="flex items-start gap-3 px-4 py-2.5">
@@ -727,9 +767,15 @@ export function SandboxGroup({ s, id, name, assistantId, embedded = false }: { s
                 {tRich("settings-extensions.sandbox_blocked_sentence", { name, host: <span className="font-mono text-label select-text">{e.last_denied}</span> })}
               </p>
               {e.denied_at && <p className="mt-0.5 text-submeta text-ink-3">{ago(e.denied_at)}</p>}
-              <Button tone="secondary" icon="external" className="mt-2" onClick={() => window.open(adminNetworkURL(id, assistantId), "_blank", "noopener")}>
-                {t("settings-extensions.sandbox_go_admin")}
-              </Button>
+              {adminHere === false ? (
+                <p className="mt-1.5 text-submeta leading-snug break-words text-ink-2" data-sandbox-admin-elsewhere>
+                  {t("settings-extensions.sandbox_admin_elsewhere", { name })}
+                </p>
+              ) : (
+                <Button tone="secondary" icon="external" className="mt-2" onClick={() => window.open(adminNetworkURL(id, assistantId), "_blank", "noopener")}>
+                  {t("settings-extensions.sandbox_go_admin")}
+                </Button>
+              )}
             </div>
           </div>
         </div>
@@ -751,17 +797,83 @@ export function SandboxGroup({ s, id, name, assistantId, embedded = false }: { s
   );
 }
 
+/** Plain-language confirmation before revoking all implied event grants for an extension (#19652). */
+export function StopImpliedEventsDialog({ name, busy, disabled = false, onClose, onConfirm }: {
+  name: string;
+  busy: boolean;
+  disabled?: boolean;
+  onClose: () => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <Dialog
+      open
+      title={t("settings-extensions.permission_implied_events_stop_title", { name })}
+      onClose={() => !busy && onClose()}
+      footer={
+        <>
+          <Button tone="quiet" disabled={busy} onClick={onClose}>{t("common.cancel")}</Button>
+          <Button tone="danger" busy={busy} disabled={busy || disabled} onClick={onConfirm}>{t("settings-extensions.permission_implied_events_stop")}</Button>
+        </>
+      }
+    >
+      <p className="text-ink-2">{t("settings-extensions.permission_implied_events_stop_body")}</p>
+    </Dialog>
+  );
+}
+
 /** What an extension may do, in user-facing terms: internal point keys and socket filenames stay behind the explanation. */
-export function Permissions({ permissions }: { permissions: ExtensionPermission[] }) {
+export function Permissions({
+  permissions,
+  embedded = false,
+  onStopImpliedEvents,
+  stoppingImpliedEvents = false,
+  stopDisabled = false,
+}: {
+  permissions: ExtensionPermission[];
+  embedded?: boolean;
+  onStopImpliedEvents?: () => void;
+  stoppingImpliedEvents?: boolean;
+  stopDisabled?: boolean;
+}) {
+  const rows = (
+    <>
+      {permissions.map((perm) => {
+        const canStop = perm.key === "implied_events" && !!onStopImpliedEvents;
+        return (
+          <div key={perm.key} className={cx("px-4 py-2.5", canStop && "flex items-start gap-3")} data-permission-key={perm.key}>
+            <div className={cx(canStop && "min-w-0 flex-1")}>
+              <div className="text-meta text-ink">{permissionTitle(perm)}</div>
+              {permissionDetail(perm) && <div className="mt-0.5 text-submeta leading-snug break-words text-ink-3">{permissionDetail(perm)}</div>}
+            </div>
+            {canStop && (
+              <Button
+                tone="quiet"
+                className="shrink-0 whitespace-nowrap"
+                disabled={stopDisabled || stoppingImpliedEvents}
+                onClick={onStopImpliedEvents}
+              >
+                {t("settings-extensions.permission_implied_events_stop")}
+              </Button>
+            )}
+          </div>
+        );
+      })}
+      {permissions.some((perm) => perm.key === "network") && <SettingsHint>{t("settings-extensions.permission_network_hint")}</SettingsHint>}
+    </>
+  );
+  if (embedded) {
+    return (
+      <div className="divide-y divide-line">
+        <div className="px-4 pt-2.5 pb-1 text-label font-medium text-ink-3">{t("settings-extensions.permissions_title")}</div>
+        {rows}
+        <SettingsHint>{t("settings-extensions.permissions_footer")}</SettingsHint>
+      </div>
+    );
+  }
   return (
     <Group title={t("settings-extensions.permissions_title")} footer={t("settings-extensions.permissions_footer")}>
-      {permissions.map((perm) => (
-        <div key={perm.key} className="px-4 py-2.5">
-          <div className="text-[13px] text-ink">{permissionTitle(perm)}</div>
-          {permissionDetail(perm) && <div className="mt-0.5 text-[11.5px] leading-snug text-ink-3">{permissionDetail(perm)}</div>}
-        </div>
-      ))}
-      {permissions.some((perm) => perm.key === "network") && <SettingsHint>{t("settings-extensions.permission_network_hint")}</SettingsHint>}
+      {rows}
     </Group>
   );
 }
@@ -769,7 +881,7 @@ export function Permissions({ permissions }: { permissions: ExtensionPermission[
 /** Where the admin page shows an extension's network and isolation (its row opened at that block, #5696). */
 export function adminNetworkURL(id: string, assistantId?: string): string {
   const path = `extensions?extension=${encodeURIComponent(id)}#network`;
-  return assistantId === undefined ? `/admin/${path}` : assistantAdminUrl(assistantId, path);
+  return assistantId === undefined ? `${BASE}/admin/${path}` : assistantAdminUrl(assistantId, path);
 }
 
 // ── the form ────────────────────────────────────────────

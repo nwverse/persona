@@ -1,10 +1,14 @@
 // The Agents section's trees (by to-do, repository, space, machine, terminal) and the rows they hold. Imports only
 // SidebarParts and SidebarRows among the sidebar's files.
-import { memo, useCallback, useId, useLayoutEffect, useMemo, useRef } from "react";
+import { memo, useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { t } from "../i18n";
 import { isSpaceMuted } from "../lib/agent-filter";
 import { isQuiet, sessionHost, type AgentMutes, type Space } from "../lib/agent-groups";
 import { engineName } from "../lib/engine-names";
+import { sessionTitle } from "../lib/format";
+import { holdSidebarScroll } from "../lib/sidebar-api";
+import { sidebarKeepPlace } from "../lib/labs";
+import { openNewAgent } from "../lib/new-agent";
 import { useHeldSeenOrder } from "../lib/seen-rows";
 import { showsWorktreeLevel, type RepoMachine, type RepoTree, type RepoWorktree } from "../lib/agent-repos-core";
 import { paneRoute, tabRowKeys, type ChildStates, type HerdrMachine, type HerdrSpace, type HerdrTab } from "../lib/herdr-tree";
@@ -12,6 +16,7 @@ import { machineWithHub } from "../lib/mesh";
 import { agentLabel } from "../lib/mentions";
 import { href, navigate, type Route } from "../lib/router";
 import { useStore } from "../lib/store";
+import { useAgentRowStyle, type AgentRowStyle } from "../lib/agents-display";
 import { treeStateLabel, type LooseGroup, type TodoTree, type TreeProject, type TreeAgent, type TreeState, type TreeTodo } from "../lib/todo-tree";
 import { findTodoForSpace, openTodoFromTag } from "../lib/todos";
 import type { AgentState, Machine, Session } from "../lib/types";
@@ -28,15 +33,16 @@ import { useFolded } from "../lib/use-folded";
 import { stateCount, type WaitReason } from "../lib/state-labels";
 import { neverConnected } from "../lib/add-computer";
 import { type GoFn, GroupCount, holdsRow, type NodeMenuFn, type RegFn, rowKey, type RowMenuFn, Section, SidebarGroup } from "./SidebarParts";
-import { SessionRow, ShellRow } from "./SidebarRows";
+import { InGroupFill, SessionRow, ShellRow } from "./SidebarRows";
 import { WindowedRows } from "./WindowedRows";
-import { workspacePinTime, type WorkspaceTarget } from "../lib/workspace-catalog";
+import { workspacePin, type WorkspaceTarget } from "../lib/workspace-catalog";
 import { selectWorkspace, useWorkspaceSelection } from "../lib/workspace-selection";
 import { DirectionCountsText, DirectionStateText } from "./DirectionMarks";
+import { storedValue, storeValue } from "../lib/compatibility";
 
 type TreeRowProps = { showHost?: boolean; /** Before each agent row's glide key and its children's fold key: a second copy of a row (the sidebar's 常驻 tree) keeps its own, apart from the Agents list's. */ keyPrefix?: string; reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn; onRowMenu?: RowMenuFn; onNavigate?: () => void };
 
-const TREE_TONE: Record<TreeState, string> = { needs_you: "text-attention", working: "text-orange", bg_waiting: "text-status-waiting", waiting: "text-ink-2", done: "text-ink-3" };
+const TREE_TONE: Record<TreeState, string> = { needs_you: "text-status-needs-ink", working: "text-orange", bg_waiting: "text-status-waiting", waiting: "text-ink-2", done: "text-ink-3" };
 
 /** "Needs you" / "Working" / "Done" at the end of a tree node's line; `label`: a to-do's own word for it (the To-dos
  *  page's, #6458), in the color of the state it ranks as, but for a waiting to-do's (`wait`, #11090): Needs you's
@@ -234,6 +240,18 @@ export const TreeTodoRows = memo(function TreeTodoRows({ td, top, ...p }: { td: 
   );
 });
 
+/** A to-do group's copy of an Agent row (a key prefix): with Labs › "Keep the sidebar in place" on, opening it leaves the
+ *  sidebar's scroll where it is instead of revealing its row in the Agents section (#21604). Off, `go` as it was. */
+function keepPlaceGo(go: GoFn, s: Session): GoFn {
+  return (to, open) => {
+    const click = go(to, open);
+    return (e) => {
+      if (sidebarKeepPlace()) holdSidebarScroll(`s:${s.machine_id}/${s.session_id}`);
+      click(e);
+    };
+  };
+}
+
 /** An agent and, folded under it, the agents it spawned for the same todo. */
 const TreeAgentRows = memo(function TreeAgentRows({ a, depth, showHost, keyPrefix = "", reg, hover, activeKey, go, onRowMenu }: { a: TreeAgent; depth: number } & TreeRowProps) {
   const subtree = (n: TreeAgent): Session[] => n.children.flatMap((c) => [c.session, ...subtree(c)]);
@@ -249,7 +267,7 @@ const TreeAgentRows = memo(function TreeAgentRows({ a, depth, showHost, keyPrefi
           </button>
         )}
         <div className="min-w-0 flex-1">
-          <SessionRow s={s} k={key} reg={reg} hover={hover} active={activeKey === key} to={{ name: "session", mid: s.machine_id, sid: s.session_id }} go={go} host={showHost && sessionHost(s) !== "herdr" && sessionHost(s) !== "botmux" ? engineName(sessionHost(s)) : undefined} onMenu={onRowMenu} />
+          <SessionRow s={s} k={key} reg={reg} hover={hover} active={activeKey === key} to={{ name: "session", mid: s.machine_id, sid: s.session_id }} go={keyPrefix ? keepPlaceGo(go, s) : go} host={showHost && sessionHost(s) !== "herdr" && sessionHost(s) !== "botmux" ? engineName(sessionHost(s)) : undefined} onMenu={onRowMenu} />
         </div>
       </div>
       {a.children.length > 0 && (
@@ -290,15 +308,12 @@ export function RepoMachineSection({ m, flat, machines, reg, hover, activeKey, g
           <span className="sr-only">{online ? t("sidebar.online") : neverConnected(m.machine) ? t("sidebar.not_connected_yet") : t("sidebar.offline")}</span>
           <Icon name="chevron" size={10} stroke={2.4} className="shrink-0 text-ink-3 transition-transform" style={{ ...sidebarFoldMotion(!folded), transform: folded ? "rotate(-90deg)" : "none" }} />
         </button>
-        {m.needs > 0 && !(folded && online) ? (
-          <span title={stateCount("needs_you", m.needs)} className="flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-field px-1 text-[10.5px] font-semibold text-attention tabular-nums">
-            {m.needs}<span className="sr-only"> {t("sidebar.needs_you_suffix", { count: m.needs })}</span>
-          </span>
-        ) : !online ? (
+        {!online ? (
           <span className="shrink-0 text-[10.5px] whitespace-nowrap text-ink-3">{neverConnected(m.machine) ? t("sidebar.not_connected_yet") : t("sidebar.offline")}</span>
         ) : (
           <SessionTally sessions={m.sessions} folded={folded} />
         )}
+        <FoldChevron folded={folded} toggle={toggle} />
       </div>
       }>
       <Collapse open={!folded} sidebarFold unclipped>
@@ -330,7 +345,7 @@ function RepoSection({ tree, reg, hover, activeKey, go, onRowMenu, selected, ...
         <span className="flex min-w-0 items-center gap-1.5">
           <Icon name="folder" size={12} stroke={2} className="shrink-0 text-ink-3" />
           <span className="truncate">{tree.name}</span>
-          {lone?.workspace && <SpaceMarks pinned={workspacePinTime(lone.workspace) !== undefined} muted={false} />}
+          {lone?.workspace && <SpaceMarks pinned={workspacePin(lone.workspace) !== undefined} muted={false} />}
           {lone?.workspace?.available === false && <span title={t("workspace-tree.unavailable")} className="shrink-0 text-ink-3"><Icon name="warning" size={11} /><span className="sr-only">{t("workspace-tree.unavailable")}</span></span>}
         </span>
       }
@@ -375,7 +390,7 @@ function RepoWorktreeRows({ w, repo, row, activeKey, go, selected, ...actions }:
             <span>{t("workspace-tree.worktree_kind")}</span>
           </span>
         ) : null}
-        <SpaceMarks pinned={workspacePinTime(w.workspace) !== undefined} muted={false} />
+        <SpaceMarks pinned={workspacePin(w.workspace) !== undefined} muted={false} />
         <button type="button" title={title} aria-pressed={selected === w.key} aria-expanded={!folded} onClick={() => { if (w.target) actions.onSelectWorkspace?.(w.target); toggle(); }} className="flex min-h-7 min-w-0 flex-1 items-center gap-1.5 text-left hover:text-ink [@media(pointer:coarse)]:min-h-11">{label}</button>
         {w.workspace?.available === false && <Icon name="warning" size={11} className="shrink-0 text-ink-3" aria-label={t("workspace-tree.unavailable")} />}
         <span className="ml-auto shrink-0 text-[10.5px] text-ink-3 tabular-nums">{running > 0 ? t("sidebar.worktree_agents", { count: w.sessions.length }) : t("sidebar.idle")}</span>
@@ -540,10 +555,10 @@ function SpaceTodoTag({ sp, onNavigate }: { sp: Space; onNavigate?: () => void }
   );
 }
 
-// A header row's ⋯ lies over the row's right end (absolute, so it reserves no width and every row's count keeps the
-// same right edge, the machine row's, which has none). With a pointer it shows on hover or keyboard focus and the count
-// under it steps aside (MENU_HIDES) with whatever sits beside the count (MENU_STEP_ASIDE); on a touch screen it is
-// always there and the row keeps room for it (MENU_TOUCH_ROOM here, the 44px the tree's headers reserve).
+// A header row's ⋯ lies over the row's right end, or left of a TreeBlock's fold chevron, which stays (absolute, so it
+// reserves no width and every row's count keeps the same right edge). With a pointer it shows on hover or keyboard
+// focus and the count under it hides (MENU_HIDES), or steps aside with whatever sits beside it (MENU_STEP_ASIDE); on a
+// touch screen it is always there and the count keeps room for it (MENU_TOUCH_ROOM).
 // (Written out in full: Tailwind finds class names by scanning the source for them.)
 const MENU_HIDES = "group-hover/sec:invisible group-has-[[data-row-menu]:focus-visible]/sec:invisible";
 const MENU_STEP_ASIDE = "group-hover/sec:-translate-x-5 group-has-[[data-row-menu]:focus-visible]/sec:-translate-x-5";
@@ -551,9 +566,21 @@ const MENU_TOUCH_ROOM = "[@media(hover:none)]:mr-9";
 
 // A heading's ⋯ for what the heading stands for (a space By project, a lone workspace By repo): on hover with a pointer,
 // always on a touch screen.
-function HeadingMenuButton({ label, title = label, onOpen }: { label: string; title?: string; onOpen: (anchor: HTMLElement) => void }) {
+export function HeadingMenuButton({ label, title = label, onOpen, add, beside }: { label: string; title?: string; onOpen: (anchor: HTMLElement) => void; /** A "+" before the ⋯ (the phone's space row: New agent there), shown with it on hover; touch screens use the ⋯'s New agent. */ add?: { label: string; onClick: () => void }; /** Left of the heading's fold chevron, which stays (TreeBlock), over the count it hides; else over the row's end. */ beside?: boolean }) {
   return (
-    <span className="absolute top-1/2 right-2 z-10 -translate-y-1/2">
+    <span className={cx("absolute top-1/2 z-10 flex -translate-y-1/2 items-center gap-0.5", beside ? "right-7" : "right-2")}>
+      {add && (
+        <button
+          type="button"
+          aria-label={add.label}
+          title={add.label}
+          onClick={add.onClick}
+          // beside the chevron, over the end of a title longer than the count it covers: on the sidebar's own ground
+          className={cx("touch-hit relative flex size-5 items-center justify-center rounded-[5px] text-ink-3 opacity-0 transition-opacity duration-150 group-hover/sec:opacity-100 hover:bg-hover-2 hover:text-ink focus-visible:opacity-100 [@media(hover:none)]:hidden", beside && "bg-canvas")}
+        >
+          <Icon name="plus" size={12} stroke={2} />
+        </button>
+      )}
       <button
         type="button"
         data-row-menu
@@ -561,7 +588,7 @@ function HeadingMenuButton({ label, title = label, onOpen }: { label: string; ti
         aria-haspopup="menu"
         title={title}
         onClick={(e) => onOpen(e.currentTarget)}
-        className="touch-hit relative flex size-5 items-center justify-center rounded-[5px] text-ink-3 opacity-0 transition-opacity duration-150 group-hover/sec:opacity-100 hover:bg-hover-2 hover:text-ink focus-visible:opacity-100 [@media(hover:none)]:size-8 [@media(hover:none)]:opacity-100"
+        className={cx("touch-hit relative flex size-5 items-center justify-center rounded-[5px] text-ink-3 opacity-0 transition-opacity duration-150 group-hover/sec:opacity-100 hover:bg-hover-2 hover:text-ink focus-visible:opacity-100 [@media(hover:none)]:size-8 [@media(hover:none)]:opacity-100", beside && "bg-canvas")}
       >
         <Icon name="more" size={12} />
       </button>
@@ -570,83 +597,212 @@ function HeadingMenuButton({ label, title = label, onOpen }: { label: string; ti
 }
 
 // A space's ⋯ (rename, pin, mute, mark seen, link a todo).
-function SpaceMenuButton({ sp, onMenu }: { sp: Space; onMenu: (sp: Space, anchor: HTMLElement) => void }) {
-  return <HeadingMenuButton label={t("sidebar.space_actions_named", { name: sp.name })} title={t("sidebar.space_actions")} onOpen={(el) => onMenu(sp, el)} />;
+function SpaceMenuButton({ sp, onMenu, add, beside }: { sp: Space; onMenu: (sp: Space, anchor: HTMLElement) => void; add?: () => void; beside?: boolean }) {
+  return <HeadingMenuButton label={t("sidebar.space_actions_named", { name: sp.name })} title={t("sidebar.space_actions")} onOpen={(el) => onMenu(sp, el)} add={add && { label: t("sidebar.new_agent"), onClick: add }} beside={beside} />;
 }
 
 export type SpaceMenuFn = (sp: Space, anchor: HTMLElement, at?: MenuAt, fold?: MenuNode["fold"]) => void;
-type TreeProps = { machines: Machine[]; reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn; mutes: AgentMutes; onSpaceMenu: SpaceMenuFn; onRowMenu: RowMenuFn; onNodeMenu: NodeMenuFn; onNavigate?: () => void };
+type TreeProps = { machines: Machine[]; reg: RegFn; hover: (k: string | null) => void; activeKey: string; go: GoFn; mutes: AgentMutes; onSpaceMenu: SpaceMenuFn; onRowMenu: RowMenuFn; onNodeMenu: NodeMenuFn; onNavigate?: () => void; /** The pointer over the list or focus in it (#11801): what is busy and what idle keeps its members. */ held?: boolean; /** The last list, drawn until the hub answers (lib/agents-snapshot.ts): nothing in it starts anything. */ stale?: boolean };
+
+/** `items` split into busy and quiet, each keeping the side it was on while `held` (the pointer over the list or focus
+ *  in it, #11801), so a space or a row does not jump into or out of a fold under the pointer; worked out again once
+ *  released. One met for the first time while held is placed by `quiet`. */
+function useHeldSplit<T>(items: readonly T[], keyOf: (x: T) => string, quiet: (x: T) => boolean, held: boolean): { busy: T[]; idle: T[] } {
+  const last = useRef(new Map<string, boolean>());
+  const side = items.map((x) => {
+    const k = keyOf(x);
+    return [x, held && last.current.has(k) ? last.current.get(k)! : quiet(x)] as const;
+  });
+  if (!held) last.current = new Map(side.map(([x, q]) => [keyOf(x), q]));
+  return { busy: side.filter(([, q]) => !q).map(([x]) => x), idle: side.filter(([, q]) => q).map(([x]) => x) };
+}
 
 // "By machine" (lib/herdr-tree.ts): one machine as herdr lays it out, its workspaces (unifying active non-Agent shell
 // tabs alongside Agent sessions under their owning workspace), then "Other". A machine that is away starts folded;
 // its agents are under "Recent (not running)".
-export function MachineSection({ m, shells, ...p }: { m: HerdrMachine; shells?: TermSpace[] } & TreeProps) {
+export function MachineSection({ m, shells, bare, ...p }: { m: HerdrMachine; shells?: TermSpace[]; /** Its tab is chosen (the machine tabs over the list): its workspaces alone, no heading, never folded. */ bare?: boolean } & TreeProps) {
   const online = m.machine.online;
   const { matched, unmatched } = useMemo(() => matchShellsToSpaces(m.machine.id, m.spaces, shells ?? []), [m.machine.id, m.spaces, shells]);
   const hasShells = Boolean(shells && shells.length > 0);
   const [folded, toggle] = useFolded(m.foldKey, !online, { holds: holdsRow(m.sessions, p.activeKey) || holdsShell(shells, m.machine.id, p.activeKey) });
   const name = machineWithHub(m.machine.id, p.machines);
+  // a workspace where nothing goes on (every agent quiet, not pinned, no shell) is listed under Idle spaces
+  const mutes = useStore((st) => st.mutes);
+  const heldOrder = useHeldSeenOrder();
+  const isIdle = (sp: HerdrSpace) => !sp.pinned && sp.tree.length > 0 && !matched.get(sp.key)?.length && sp.tree.every((x) => isQuiet(x, mutes, heldOrder));
+  const { busy, idle: quiet } = useHeldSplit(m.spaces, (sp) => sp.key, isIdle, Boolean(p.held));
+  const body = (
+    <div className="flex flex-col gap-px" inert={(!bare && folded) || undefined}>
+      <WindowedRows items={busy} holds={(sp) => holdsRow(sp.tree, p.activeKey) || holdsSpaceShells(sp, matched, p.activeKey)} render={(sp) => <WorkspaceBlock key={sp.key} sp={sp} online={online} shellsBySpace={matched} foldIdle {...p} />} />
+      {unmatched.map((ts) => <ShellWorkspaceBlock key={`${ts.host}/${ts.id}`} mid={m.machine.id} online={online} sp={ts} {...p} />)}
+      {m.other.length > 0 && (
+        // "Other": the machine's agents outside any workspace (Codex threads, runtimes without spaces)
+        <TreeBlock foldKey={m.otherFoldKey} sessions={m.other} activeKey={p.activeKey} title={<span className="min-w-0 truncate font-medium">{t("sidebar.other")}</span>} right={(folded) => <SessionTally sessions={m.other} folded={folded} />}>
+          <IdleSplit foldKey={m.otherFoldKey} items={m.other} {...p} />
+        </TreeBlock>
+      )}
+      {!m.sessions.length && !hasShells && <p className="truncate px-3 py-1 text-[12px] text-ink-3">{online ? t("sidebar.none_running") : t("sidebar.agents_in_recent")}</p>}
+      {quiet.length > 0 && (
+        // the workspaces with nothing going on, one folded row at the machine's foot (the phone's Idle Spaces): the
+        // list reads as what needs a look; it opens by itself while it holds the open row
+        <TreeBlock foldKey={`${m.foldKey}/idle`} visit sessions={quiet.flatMap((sp) => sp.tree)} activeKey={p.activeKey} muted
+          title={<span className="min-w-0 truncate">{t("sidebar.idle_spaces", { count: quiet.length })}</span>}
+          right={() => <GroupCount n={quiet.reduce((n, sp) => n + sp.tree.length, 0)} label={t("sidebar.agent_count", { count: quiet.reduce((n, sp) => n + sp.tree.length, 0) })} />}>
+          {quiet.map((sp) => <WorkspaceBlock key={sp.key} sp={sp} online={online} shellsBySpace={matched} {...p} />)}
+        </TreeBlock>
+      )}
+    </div>
+  );
+  if (bare) return body;
   return (
-    <SidebarGroup className="mt-3" heading={
-      <div className="group/sec flex items-center gap-1 px-2 pb-0.5 [@media(hover:none)]:pr-11" {...contextMenuProps((at) => p.onNodeMenu(machineNode(m.machine, { fold: { folded, toggle } }), at, name))}>
-        <button type="button" aria-expanded={!folded} onClick={toggle} className="relative z-10 flex min-h-7 min-w-0 flex-1 items-center gap-1.5 whitespace-nowrap text-left [@media(pointer:coarse)]:min-h-11">
-          <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", online ? "bg-green" : "bg-line-strong")} />
-          <span className={cx("min-w-0 truncate text-[12.5px] font-semibold", online ? "text-ink" : "text-ink-3")}>{machineWithHub(m.machine.id, p.machines)}</span>
+    // the list's top level, a size above the workspaces under it as the phone's compact list draws it: the computer's
+    // mark in a tile, its name, its states on the right and the chevron at the end; machines stand well apart
+    <SidebarGroup className="mt-5" heading={
+      <div className="group/sec flex items-center gap-2 px-2 pb-0.5 [@media(hover:none)]:pr-11" {...contextMenuProps((at) => p.onNodeMenu(machineNode(m.machine, { fold: { folded, toggle } }), at, name))}>
+        <button type="button" aria-expanded={!folded} onClick={toggle} className="relative z-10 flex min-h-8 min-w-0 flex-1 items-center gap-2 whitespace-nowrap text-left [@media(pointer:coarse)]:min-h-11">
+          <span aria-hidden className={cx("flex size-5 shrink-0 items-center justify-center rounded-[6px] bg-hover-2", online ? "text-ink" : "text-ink-3")}><Icon name="machine" size={12} stroke={2} /></span>
+          <span className={cx("min-w-0 truncate text-card-title font-semibold", online ? "text-ink" : "text-ink-3")}>{machineWithHub(m.machine.id, p.machines)}</span>
           <span className="sr-only">{online ? t("sidebar.online") : neverConnected(m.machine) ? t("sidebar.not_connected_yet") : t("sidebar.offline")}</span>
-          <Icon name="chevron" size={10} stroke={2.4} className="shrink-0 text-ink-3 transition-transform" style={{ ...sidebarFoldMotion(!folded), transform: folded ? "rotate(-90deg)" : "none" }} />
         </button>
-        {m.needs > 0 && !(folded && online) ? (
-          <span title={stateCount("needs_you", m.needs)} className="flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full bg-field px-1 text-[10.5px] font-semibold text-attention tabular-nums">
-            {m.needs}<span className="sr-only"> {t("sidebar.needs_you_suffix", { count: m.needs })}</span>
-          </span>
-        ) : !online ? (
+        {!online ? (
           <span className="shrink-0 text-[10.5px] whitespace-nowrap text-ink-3">{neverConnected(m.machine) ? t("sidebar.not_connected_yet") : t("sidebar.offline")}</span>
         ) : (
           <SessionTally sessions={m.sessions} folded={folded} />
         )}
+        <FoldChevron folded={folded} toggle={toggle} />
       </div>
       }>
       <Collapse open={!folded} sidebarFold unclipped>
-        <div className="flex flex-col gap-px" inert={folded || undefined}>
-          <WindowedRows items={m.spaces} holds={(sp) => holdsRow(sp.tree, p.activeKey) || holdsSpaceShells(sp, matched, p.activeKey)} render={(sp) => <WorkspaceBlock key={sp.key} sp={sp} online={online} shellsBySpace={matched} {...p} />} />
-          {unmatched.map((ts) => <ShellWorkspaceBlock key={`${ts.host}/${ts.id}`} mid={m.machine.id} online={online} sp={ts} {...p} />)}
-          {m.other.length > 0 && (
-            // "Other": the machine's agents outside any workspace (Codex threads, runtimes without spaces)
-            <TreeBlock foldKey={m.otherFoldKey} sessions={m.other} activeKey={p.activeKey} title={<span className="min-w-0 truncate font-medium">{t("sidebar.other")}</span>} right={(folded) => <SessionTally sessions={m.other} folded={folded} />}>
-              <WindowedRows items={m.other} holds={(s) => rowKey(s) === p.activeKey} render={(s) => <TreeSessionRow key={s.session_id} s={s} {...p} />} />
-            </TreeBlock>
-          )}
-          {!m.sessions.length && !hasShells && <p className="truncate px-3 py-1 text-[12px] text-ink-3">{online ? t("sidebar.none_running") : t("sidebar.agents_in_recent")}</p>}
-        </div>
+        {body}
       </Collapse>
     </SidebarGroup>
   );
 }
 
 // A workspace or "Other" in the tree: its title row folds what is under it, the fold kept by machine/space name.
-function TreeBlock({ foldKey, sessions, activeKey, holdsExtra, state, title, right, children, onMenu }: { foldKey: string; sessions: Session[]; activeKey: string; holdsExtra?: boolean; state?: AgentState; title: React.ReactNode; right: (folded: boolean) => React.ReactNode; children: React.ReactNode; onMenu?: (at: MenuAt, el: HTMLElement, fold: { folded: boolean; toggle: () => void }) => void }) {
+// The workspace's name a step under the machine's and in the rows' colour, bold as the phone's headline; its states are
+// the counts on the right (no mark before the name), the chevron at the end; its rows sit right under it, not indented:
+// the size, the weight and the room above say the level. `muted`: a quiet group's title (Idle spaces) in grey.
+/** A group's Agents on one rounded fill a step off the sidebar (white in light, a shade up in dark), with no frame and no
+ *  rules between the rows: the phone's grouped list, which tells the groups apart without the boxes a card draws. */
+// Its corners are concentric with the rows' highlight inside it: the rows' 7 px radius plus its 4 px padding.
+export const GROUP_FILL = "mt-1 flex flex-col gap-px rounded-[11px] bg-surface p-1";
+/** State cards are cards of their own: no fill around them, a little room between them. */
+export const groupFill = (style: AgentRowStyle) => (style === "cards" ? "mt-1 flex flex-col gap-1.5" : GROUP_FILL);
+
+function TreeBlock({ foldKey, sessions, activeKey, holdsExtra, title, right, children, onMenu, startFolded, visit, muted }: { foldKey: string; sessions: Session[]; activeKey: string; holdsExtra?: boolean; state?: AgentState; title: React.ReactNode; right: (folded: boolean) => React.ReactNode; children: React.ReactNode; onMenu?: (at: MenuAt, el: HTMLElement, fold: { folded: boolean; toggle: () => void }) => void; startFolded?: boolean; /** Folded each visit, opened for this one only (useVisitFold). */ visit?: boolean; muted?: boolean }) {
   const mutes = useStore((st) => st.mutes);
-  const [folded, toggle] = useFolded(foldKey, sessions.length > 3 && sessions.every((s) => isQuiet(s, mutes)), { holds: holdsRow(sessions, activeKey) || Boolean(holdsExtra) });
+  const holds = holdsRow(sessions, activeKey) || Boolean(holdsExtra);
+  const kept = useFolded(foldKey, startFolded ?? (sessions.length > 3 && sessions.every((s) => isQuiet(s, mutes))), { holds });
+  const once = useVisitFold(foldKey, holds);
+  const [folded, toggle] = visit ? once : kept;
+  const rowStyle = useAgentRowStyle();
   return (
-    <div>
-      <div className="group/sec relative flex items-center gap-1 pr-2 pl-2 [@media(hover:none)]:pr-11" {...(onMenu ? contextMenuProps((at, el) => onMenu(at, el, { folded, toggle })) : {})}>
-        <button type="button" aria-expanded={!folded} onClick={toggle} className="relative z-10 flex min-h-7 min-w-0 flex-1 items-center gap-1.5 whitespace-nowrap text-left text-[12px] text-ink-2 hover:text-ink [@media(pointer:coarse)]:min-h-11">
-          <Icon name="chevron" size={9} stroke={2.4} className="shrink-0 text-ink-3 transition-transform" style={{ ...sidebarFoldMotion(!folded), transform: folded ? "rotate(-90deg)" : "none" }} />
-          {state ? <StatusMark state={state} size="sm" /> : <span className="size-1.5 shrink-0" />}
+    <div className={muted ? "mt-2" : "mt-3"}>
+      {/* the title starts where the rows' marks do, inside the fill */}
+      <div className={cx("group/sec relative flex items-center gap-1 pr-2", muted ? "pl-2" : "pl-3")} {...(onMenu ? contextMenuProps((at, el) => onMenu(at, el, { folded, toggle })) : {})}>
+        <button type="button" aria-expanded={!folded} onClick={toggle} className={cx("relative z-10 flex min-h-7 min-w-0 flex-1 items-center gap-1.5 whitespace-nowrap text-left text-meta [@media(pointer:coarse)]:min-h-11", muted ? "font-medium text-ink-3 hover:text-ink-2" : "font-semibold text-ink")}>
           {title}
         </button>
         {right(folded)}
+        <FoldChevron folded={folded} toggle={toggle} />
       </div>
       <Collapse open={!folded} sidebarFold>
-        <div className="flex flex-col gap-px sidebar-indent" inert={folded || undefined}>{children}</div>
+        {/* Idle spaces holds workspaces, each on its own fill: no fill around them */}
+        <InGroupFill.Provider value={!muted && rowStyle !== "cards"}>
+          <div className={muted ? "flex flex-col gap-px" : groupFill(rowStyle)} inert={folded || undefined}>{children}</div>
+        </InGroupFill.Provider>
       </Collapse>
     </div>
   );
 }
 
-function WorkspaceBlock({ sp, online, shellsBySpace, ...p }: { sp: HerdrSpace; online: boolean; shellsBySpace?: Map<string, TermSpace[]> } & TreeProps) {
+/** A group heading's fold chevron at its end (the title itself folds too): down open, right folded. It never gives way:
+ *  a heading's + and ⋯ show left of it (HeadingMenuButton `beside`; the owner, 2026-12-02: a fold that vanished under
+ *  the pointer read as gone). */
+function FoldChevron({ folded, toggle }: { folded: boolean; toggle: () => void }) {
+  return (
+    <button type="button" tabIndex={-1} aria-hidden onClick={toggle} className="relative z-10 flex size-5 shrink-0 items-center justify-center text-ink-3 hover:text-ink-2">
+      <Icon name="chevron" size={11} stroke={2.2} className="transition-transform" style={{ ...sidebarFoldMotion(!folded), transform: folded ? "rotate(-90deg)" : "none" }} />
+    </button>
+  );
+}
+
+// Idle rows and Idle spaces start folded, as the phone's list (iOS ChatsView expandedIdle, expandedQuiet); one opened or
+// folded by hand stays so in this browser, across reloads (the owner, 2026-12-02: kept here, not synced, as every
+// fold is). Holding the open row opens it. A blocked store keeps the choice for this visit.
+const visitFolds = new Map<string, boolean>();
+const IDLE_FOLD = "fold:idle:";
+function readVisitFold(key: string): boolean | undefined {
+  if (visitFolds.has(key)) return visitFolds.get(key);
+  try {
+    const v = storedValue(IDLE_FOLD + key);
+    return v === null ? undefined : v === "1";
+  } catch {
+    return undefined;
+  }
+}
+function useVisitFold(key: string, holds: boolean): [boolean, () => void] {
+  const [open, setOpen] = useState(() => readVisitFold(key));
+  const folded = open === undefined ? !holds : !open;
+  const toggle = () => {
+    visitFolds.set(key, folded);
+    try {
+      storeValue(IDLE_FOLD + key, folded ? "1" : "0");
+    } catch {
+      // storage full or blocked: this visit keeps it
+    }
+    setOpen(folded);
+  };
+  return [folded, toggle];
+}
+
+type TreeItem = HerdrTab | Session;
+const itemSessions = (x: TreeItem) => ("lead" in x ? x.sessions : [x]);
+
+// A busy space's rows: those with something going on, then the idle ones behind one line, "3 more idle" and what they
+// are (the phone's compact list, iOS AgentListOrder.stays); opened, the line folds them again. `off`: every row as is
+// (a space under Idle spaces, already folded as a whole).
+function IdleSplit({ foldKey, items, off, ...p }: { foldKey: string; items: TreeItem[]; off?: boolean } & TreeProps) {
+  const mutes = useStore((st) => st.mutes);
+  const heldOrder = useHeldSeenOrder();
+  const quiet = (x: TreeItem) => !off && itemSessions(x).every((s) => isQuiet(s, mutes, heldOrder));
+  const { busy, idle } = useHeldSplit(items, (x) => ("lead" in x ? x.key : `${x.machine_id}/${x.session_id}`), quiet, Boolean(p.held));
+  const [folded, toggle] = useVisitFold(`${foldKey}/idle-rows`, idle.some((x) => holdsRow(itemSessions(x), p.activeKey)));
+  const rows = (list: TreeItem[]) => (
+    <WindowedRows<TreeItem>
+      items={list}
+      holds={(x) => holdsRow(itemSessions(x), p.activeKey)}
+      render={(x) => ("lead" in x ? <TabRow key={x.key} t={x} {...p} /> : <TreeSessionRow key={x.session_id} s={x} {...p} />)}
+    />
+  );
+  if (!idle.length) return rows(items);
+  return (
+    <>
+      {busy.length > 0 && rows(busy)}
+      {/* they fold with the sidebar's fold motion, as a group does: dropped at once, the list below jumped up (and at the
+          list's end left a blank until the scroll caught up; the owner, 2026-12-02). With the line in one box, the 1 px
+          between rows stays 1 px open or folded. */}
+      <div className="flex flex-col">
+        <Collapse open={!folded} sidebarFold>
+          <div className="flex flex-col gap-px pb-px" inert={folded || undefined}>{rows(idle)}</div>
+        </Collapse>
+        <button type="button" aria-expanded={!folded} onClick={toggle} data-idle-fold className="flex min-w-0 items-center gap-2 rounded-[7px] px-2 sidebar-row text-left text-label text-ink-3 hover:bg-hover hover:text-ink-2 [@media(pointer:coarse)]:min-h-11">
+          <Icon name="unfold" size={12} stroke={2.2} className="shrink-0" />
+          <span className="shrink-0">{folded ? t("sidebar.more_idle", { count: idle.length }) : t("sidebar.hide_idle", { count: idle.length })}</span>
+          {folded && <span className="min-w-0 truncate opacity-80">{idle.slice(0, 6).map((x) => sessionTitle("lead" in x ? x.lead : x)).join(" · ")}</span>}
+        </button>
+      </div>
+    </>
+  );
+}
+
+function WorkspaceBlock({ sp, online, shellsBySpace, foldIdle, ...p }: { sp: HerdrSpace; online: boolean; shellsBySpace?: Map<string, TermSpace[]>; /** A busy space: its idle rows fold (IdleSplit). */ foldIdle?: boolean } & TreeProps) {
   const tabs = sp.tabs.length;
   const wsShells = shellsBySpace?.get(sp.key);
+  // New agent in this space: on its computer, in its folder (its terminal's, else where its agents work), as the ⋯ offers
+  const cwd = wsShells?.find((x) => x.cwd)?.cwd ?? sp.sessions.find((x) => x.cwd)?.cwd;
+  const add = online && cwd && !p.stale ? () => openNewAgent({ machineId: sp.machineId, cwd }) : undefined;
   return (
     <TreeBlock
       foldKey={sp.foldKey}
@@ -655,29 +811,26 @@ function WorkspaceBlock({ sp, online, shellsBySpace, ...p }: { sp: HerdrSpace; o
       holdsExtra={holdsSpaceShells(sp, shellsBySpace, p.activeKey)}
       state={sp.state}
       onMenu={(at, el, fold) => p.onSpaceMenu(sp, el, at, fold)}
-      title={<><span className="min-w-0 truncate font-medium">{sp.name}</span><SpaceMarks pinned={sp.pinned} muted={isSpaceMuted(sp, p.mutes)} /></>}
+      title={<><span className="min-w-0 truncate">{sp.name}</span><SpaceMarks pinned={sp.pinned} muted={isSpaceMuted(sp, p.mutes)} /></>}
       right={(folded) => (
         <>
-          <span className={cx("flex shrink-0 items-center gap-1", MENU_STEP_ASIDE)}>
+          <span className={cx("flex shrink-0 items-center gap-1", MENU_HIDES, MENU_TOUCH_ROOM)}>
             <SpaceTodoTag sp={sp} onNavigate={p.onNavigate} />
             {sp.children.length > 0 && <ChildSummary counts={sp.childStates} />}
-            <span className={MENU_HIDES}>
-              {folded ? <SessionTally sessions={sp.tree} folded /> : tabs > 0 && !sp.children.length && (
-                // agents, as the machine and the quick filter count them: a tab with several agents is one row (#2320)
+            <span>
+              {/* its states, as the machine's heading has them, under the + and ⋯ while they show (left of the chevron);
+                  a workspace where nothing wants a look says its count of agents (a tab with several agents is one row, #2320) */}
+              {hasFoldedCounts(foldedCounts(sp.tree)) ? <SessionTally sessions={sp.tree} folded={folded} /> : tabs > 0 && !sp.children.length && (
                 <span title={t("sidebar.space_tally", { count: sp.sessions.length, tabs })} className="inline-block min-w-4 text-right text-[10.5px] text-ink-3 tabular-nums">{sp.sessions.length}<span className="sr-only"> {t("sidebar.agent_suffix", { count: sp.sessions.length })}</span></span>
               )}
             </span>
           </span>
-          <SpaceMenuButton sp={sp} onMenu={p.onSpaceMenu} />
+          <SpaceMenuButton sp={sp} onMenu={p.onSpaceMenu} add={add} beside />
         </>
       )}
     >
       {/* a workspace with hundreds of tabs is drawn a part at a time, as the other groupings' long groups are */}
-      <WindowedRows<HerdrTab | Session>
-        items={sp.tabs.length && sp.loose.length ? [...sp.tabs, ...sp.loose] : sp.tabs.length ? sp.tabs : sp.loose}
-        holds={(x) => ("lead" in x ? holdsRow(x.sessions, p.activeKey) : rowKey(x) === p.activeKey)}
-        render={(x) => ("lead" in x ? <TabRow key={x.key} t={x} {...p} /> : <TreeSessionRow key={x.session_id} s={x} {...p} />)}
-      />
+      <IdleSplit foldKey={sp.foldKey} items={sp.tabs.length && sp.loose.length ? [...sp.tabs, ...sp.loose] : sp.tabs.length ? sp.tabs : sp.loose} off={!foldIdle} {...p} />
       {wsShells && wsShells.length > 0 && <ShellPaneRows mid={sp.machineId} online={online} spaces={wsShells} reg={p.reg} hover={p.hover} activeKey={p.activeKey} go={p.go} onNodeMenu={p.onNodeMenu} />}
       {sp.children.length > 0 && <ChildSpaces sp={sp} online={online} shellsBySpace={shellsBySpace} {...p} />}
     </TreeBlock>
@@ -785,10 +938,10 @@ function TabRow({ t: tab, ...p }: { t: HerdrTab } & TreeProps) {
       active={Boolean(open) && shut}
       to={to}
       go={go}
-      // a long tab name gives way: it would run under the "N agents" button (endRoom) and hide the agent's title;
-      // squeezed, it shrinks (truncated) before the title goes under its minimum (SessionRow)
+      // a long tab name stops at 40% of the line, truncated, so it never runs under the "N agents" button (endRoom) or
+      // hides the agent's title, and a long title never hides it either (SessionRow)
       prefix={tab.label}
-      prefixClass="min-w-0 max-w-[50%] shrink truncate text-[11.5px] text-ink-3 tabular-nums"
+      prefixClass="min-w-0 truncate text-[11.5px] text-ink-3 tabular-nums"
       showTodoTag={single}
       onMenu={single ? onRowMenu : onTabMenu}
       menuLabel={single ? undefined : t("sidebar.tab_actions")}
@@ -830,7 +983,7 @@ function TabRow({ t: tab, ...p }: { t: HerdrTab } & TreeProps) {
                 to={paneRoute(s)}
                 go={go}
                 prefix={agentLabel(s)}
-                prefixClass="min-w-0 shrink truncate text-[11px] text-ink-3"
+                prefixClass="min-w-0 truncate text-[11px] text-ink-3"
                 host={s === tab.launcher ? t("sidebar.launcher") : undefined}
                 showTodoTag
                 onMenu={onRowMenu}
@@ -949,12 +1102,13 @@ export function LooseSection({ sessions, reg, hover, activeKey, go, onRowMenu }:
   );
 }
 
-// A group's count; folded, the states that want a look instead (a mark and a count each, needs you first, #3559), so a
-// folded group doesn't hide them.
-export function SessionTally({ sessions, folded }: { sessions: Session[]; folded: boolean }) {
+// A group's states at a glance, open or folded, as the phone's group headings read: a mark and a count for each state
+// that wants a look (needs you first, #3559), then the others as a grey one; a group where none does says its count.
+export function SessionTally({ sessions }: { sessions: Session[]; folded?: boolean }) {
   const counts = foldedCounts(sessions);
-  if (folded && hasFoldedCounts(counts)) return <StateTally counts={counts} />;
-  return <GroupCount n={sessions.length} label={t("sidebar.agent_count", { count: sessions.length })} />;
+  if (!hasFoldedCounts(counts)) return <GroupCount n={sessions.length} label={t("sidebar.agent_count", { count: sessions.length })} />;
+  const rest = sessions.length - counts.needs_you - counts.working - counts.bg_waiting - counts.unread;
+  return <StateTally counts={counts} rest={rest} />;
 }
 
 /** For a row that is there but hidden (a folded tab's panes): it registers nowhere. */

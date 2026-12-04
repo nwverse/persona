@@ -4,11 +4,14 @@ import { MANAGER_HEADER } from "./manager-choice";
 import { api, enc } from "./api";
 import type { ProviderAPI, ProviderModel } from "./providers";
 import type { ModelCandidates } from "./model-candidates";
+import type { OrchestratorConfig } from "./launcher-models";
 
 export interface ModelBinding {
   provider?: string;
   model?: string;
   effort?: string;
+  /** Planner & Executor role overrides when Model is an Antigravity Orchestrator model. */
+  orchestrator?: OrchestratorConfig;
   /** Launcher-backed purposes only: default, acceptEdits, plan, auto or bypassPermissions. */
   permission_mode?: string;
   /** Main chat only (#2455): how it runs Claude, "cli" or "agentsdk"; absent is the CLI. */
@@ -41,7 +44,41 @@ export interface ModelProvider {
   has_key?: boolean;
 }
 
+export interface ResolvedBinding {
+  provider?: string;
+  provider_name?: string;
+  model?: string;
+  model_name?: string;
+  effort?: string;
+  orchestrator?: OrchestratorConfig;
+  origin_kind?: string;
+  origin_label?: string;
+  origin_file?: string;
+  jump_target?: string;
+  warning?: string;
+  warning_target?: string;
+  ignored_model?: string;
+  suggested_model?: string;
+  model_efforts?: string[];
+}
+
+export interface ResolvedPermission {
+  mode?: string;
+  source_kind: "explicit" | "parent" | "safety_boundary" | "global_default" | "implicit_fallback" | "launcher_default";
+  source_label: string;
+  source_purpose_id?: string;
+  parent_broken?: boolean;
+  broken_parent_id?: string;
+  broken_parent_name?: string;
+  implicit_bypass?: boolean;
+  fallback_mode?: string;
+  fallback_source_kind?: ResolvedPermission["source_kind"];
+  fallback_source_label?: string;
+  fallback_implicit_bypass?: boolean;
+}
+
 export interface ModelPurpose {
+  api_warning?: string;
   id: string;
   name: string;
   /** What the purpose is for, one sentence in the request's language (#5086, #5806); none from an older hub, and
@@ -59,9 +96,13 @@ export interface ModelPurpose {
   machine_id?: string;
   override: ModelBinding;
   effective: ModelBinding;
+  effective_resolved?: ResolvedBinding;
+  effective_permission?: ResolvedPermission;
   revision: number;
   inherited_from?: string;
   status?: string;
+  /** True when the effective provider's type or capabilities cannot run this purpose (distinct from offline/missing). */
+  provider_incompatible?: boolean;
   fields?: string[];
   provider_ids?: string[];
   /** Candidate model settings are offered by an extension's own purpose. */
@@ -72,6 +113,35 @@ export interface ModelPurpose {
   config_dirs?: string[];
   /** What its calls of the last 7 UTC days added up to, the list's only (#10498): none without calls, none from an older hub. */
   usage?: ModelUsage;
+  /** A direct API purpose's live circuit breaker (#20353): none before its first call since the hub started. */
+  circuit?: PurposeModelHealth;
+}
+
+/** What a purpose's last failed call ran into, as the hub tells it from the error (`assistantwire.PurposeFailureKind`). */
+export type PurposeFailureKind = "timeout" | "truncated" | "rate_limit" | "auth" | "upstream" | "other";
+
+/** The hub's live health of one purpose's (provider, model) circuit breaker (`assistantwire.PurposeModelHealth`):
+ *  the window is its last calls since the hub started, the totals too. */
+export interface PurposeModelHealth {
+  purpose: string;
+  provider: string;
+  model?: string;
+  state: "closed" | "open" | "half_open";
+  window_calls: number;
+  window_failures: number;
+  failure_rate: number;
+  total_calls: number;
+  total_failures: number;
+  trip_count?: number;
+  fallback_routes?: number;
+  active_fallback?: string;
+  /** One sanitized line: an HTTP status and the gateway's error code, or the error's own text. */
+  last_failure?: string;
+  /** None from a hub before #20353. */
+  last_failure_kind?: PurposeFailureKind;
+  opened_at?: string;
+  open_until?: string;
+  recovered_at?: string;
 }
 
 export interface ModelUsage {
@@ -92,15 +162,19 @@ export function usageTokens(u: ModelUsage): number {
 export interface ModelConfigurationBody {
   purposes: ModelPurpose[];
   providers: ModelProvider[];
+  default_permission_mode?: string;
 }
 export interface ModelPurposeBody {
   purpose: ModelPurpose;
   providers: ModelProvider[];
+  default_permission_mode?: string;
 }
 export interface ModelDraft {
   provider: string;
   model: string;
   effort: string;
+  /** Antigravity Orchestrator role overrides when editing/running an Orchestrator model. */
+  orchestrator?: OrchestratorConfig;
   /** Launcher-backed purposes only; "" inherits from parent or launcher default. */
   permission_mode?: string;
   /** "" when the purpose has no runtime choice. */

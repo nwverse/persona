@@ -25,13 +25,16 @@ var InboxRoutes = []string{
 	"GET /api/v1/inbox",
 	"GET /api/v1/inbox/done",
 	"GET /api/v1/inbox/done/days",
+	"GET /api/v1/inbox/scopes",
 	"GET /api/v1/inbox/{id}",
+	"GET /api/v1/inbox/{id}/senders",
 	"POST /api/v1/inbox/{id}/done",
 	"POST /api/v1/inbox/{id}/draft",
 	"POST /api/v1/inbox/{id}/reply",
 	"POST /api/v1/inbox/{id}/retry",
 	"POST /api/v1/inbox/{id}/suggestion",
 	"POST /api/v1/inbox/{id}/handoff",
+	RouteQueueInboxHandoff,
 	"POST /api/v1/inbox/{id}/task-link/recheck",
 	"POST /api/v1/inbox/{id}/doc/status",
 	"PUT /api/v1/inbox/{id}/parent",
@@ -108,6 +111,12 @@ const (
 	// InboxChatTitle: InboxChatTitleParams → InboxChatTitleResult: best-effort read-only lookup
 	// of a chat's display name for outbound approval cards.
 	InboxChatTitle = "inbox.chat_title"
+	// InboxMessageChat: InboxMessageChatParams → InboxMessageChatResult: strict read-only lookup
+	// of the owning chat for a replied-to message before allowing a standing-grant bot group reply.
+	InboxMessageChat = "inbox.message_chat"
+	// InboxThreadPage: InboxThreadPageParams → connectorwire.ThreadPage: the newest messages of an enabled
+	// connector's thread, read-only and without media, for a follow-up that waits for a reply in a chat.
+	InboxThreadPage = "inbox.thread_page"
 	// InboxOutboundPrepare: InboxOutboundPrepareParams → InboxOutboundPrepareResult:
 	// concurrent read-only preflight across enabled connectors declaring CapOutboundSend.
 	InboxOutboundPrepare = "inbox.outbound_prepare"
@@ -185,19 +194,48 @@ type InboxChatTitleResult struct {
 	Title string `json:"title,omitempty"`
 }
 
+// InboxMessageChatParams requests a connector's strict read-only lookup of the
+// chat that owns ReplyTo under Identity.
+type InboxMessageChatParams struct {
+	Source   string                         `json:"source"`
+	Identity connectorwire.OutboundIdentity `json:"identity"`
+	ReplyTo  string                         `json:"reply_to"`
+}
+
+// InboxMessageChatResult reports the owning chat of ReplyTo when positively
+// verified (Found == true and Target != "").
+type InboxMessageChatResult struct {
+	Target string `json:"target,omitempty"`
+	Found  bool   `json:"found,omitempty"`
+}
+
+// InboxThreadPageParams names a connector (Source) and one of its threads, as its Inbox items and its thread pages
+// key them. Limit is at most connectorwire.ThreadMost; 0 asks for that many.
+type InboxThreadPageParams struct {
+	Source string `json:"source"`
+	Thread string `json:"thread"`
+	Limit  int    `json:"limit,omitempty"`
+}
+
 // InboxOutboundPrepareParams asks the extension manager to prepare outbound
-// sender options across enabled CapOutboundSend connectors before showing a
-// manual message_send approval card.
+// sender options across enabled CapOutboundSend connectors before showing an
+// outbound approval card or sender picker.
 type InboxOutboundPrepareParams struct {
+	Connector       string                          `json:"connector,omitempty"`
 	Channel         string                          `json:"channel"`
 	Target          string                          `json:"target"`
 	Text            string                          `json:"text"`
 	Mentions        []connectorwire.OutboundMention `json:"mentions,omitempty"`
 	DefaultIdentity connectorwire.OutboundIdentity  `json:"default_identity,omitempty"`
+	ReplyTo         string                          `json:"reply_to,omitempty"`
+	ReplyInThread   bool                            `json:"reply_in_thread,omitempty"`
+	SourceAccount   string                          `json:"source_account,omitempty"`
 }
 
 // InboxOutboundOption is one connector-qualified, sanitized sender option
-// returned by InboxOutboundPrepare.
+// returned by InboxOutboundPrepare. DispatchTarget is server-internal metadata
+// binding the option to the exact target that prepared it (either the original
+// target or a phase-2 canonical_target) and must never be trusted from clients.
 type InboxOutboundOption struct {
 	Key               proto.SenderKey                 `json:"key"`
 	Connector         string                          `json:"connector"`
@@ -206,6 +244,7 @@ type InboxOutboundOption struct {
 	Detail            string                          `json:"detail,omitempty"`
 	Identity          connectorwire.OutboundIdentity  `json:"identity"`
 	ChatScope         connectorwire.OutboundChatScope `json:"chat_scope,omitempty"`
+	DispatchTarget    string                          `json:"dispatch_target,omitempty"`
 	ResolvedTarget    string                          `json:"resolved_target,omitempty"`
 	ResolvedName      string                          `json:"resolved_name,omitempty"`
 	Disabled          bool                            `json:"disabled,omitempty"`
@@ -214,9 +253,25 @@ type InboxOutboundOption struct {
 }
 
 // InboxOutboundPrepareResult is the deterministically ordered list of sender
-// options aggregated across enabled CapOutboundSend connectors.
+// options aggregated across enabled CapOutboundSend connectors, plus an
+// optional sanitized preview of the replied-to message verified in phase 1,
+// all phase-1 sanitized canonical target aliases (so visibility checks remain
+// fail-closed even when phase 2 is skipped or fails), and whether any enabled
+// connector declared CapOutboundSend for the prepare request.
 type InboxOutboundPrepareResult struct {
-	Options []InboxOutboundOption `json:"options,omitempty"`
+	Options            []InboxOutboundOption `json:"options,omitempty"`
+	ReplyPreview       string                `json:"reply_preview,omitempty"`
+	CanonicalTargets   []string              `json:"canonical_targets,omitempty"`
+	HasCapOutboundSend bool                  `json:"has_cap_outbound_send,omitempty"`
+}
+
+// InboxSendersResponse is the strongly-typed response for
+// GET /api/v1/inbox/{id}/senders: the sanitized outbound sender choices for an
+// IM inbox item (empty for non-IM or non-replyable items) and the server-chosen
+// default sender key, if any.
+type InboxSendersResponse struct {
+	Options       []proto.SenderOption `json:"options"`
+	DefaultSender proto.SenderKey      `json:"default_sender,omitempty"`
 }
 
 // InboxOutboundSendParams dispatches an owner-approved outbound message to a
@@ -230,6 +285,8 @@ type InboxOutboundSendParams struct {
 	ResolvedTarget string                          `json:"resolved_target,omitempty"`
 	Text           string                          `json:"text"`
 	Mentions       []connectorwire.OutboundMention `json:"mentions,omitempty"`
+	ReplyTo        string                          `json:"reply_to,omitempty"`
+	ReplyInThread  bool                            `json:"reply_in_thread,omitempty"`
 }
 
 // InboxOutboundSendResult carries the single-channel delivery outcome and
@@ -247,6 +304,10 @@ const (
 	// CodeInboxUnavailable: the inbox could not read what it keeps (the database did not answer): it takes nothing
 	// and writes nothing until it can (its routes answer 503 with this code).
 	CodeInboxUnavailable = "inbox_unavailable"
+	// CodeInboxScopeUnavailable: the extension that offers an Inbox scope could not be asked what it covers (off,
+	// restarting, too slow): GET /api/v1/inbox?scope answers 503 with this code and no list, and the apps keep what
+	// they show.
+	CodeInboxScopeUnavailable = "scope_unavailable"
 	// CodeAssistantInDoubt: the hub's link to the manager dropped while a request was with it: it may have been done
 	// (a reply may have gone out). The apps get it with delivered "unknown"; sending the same reply again is safe.
 	CodeAssistantInDoubt = "assistant_in_doubt"
@@ -314,6 +375,8 @@ type InboxRound struct {
 	Sources []InboxSource `json:"sources"`
 	// Mail is the mail accounts read (nil: mail was not read this round, or the accounts could not be listed).
 	Mail *InboxMailRead `json:"mail,omitempty"`
+	// MailReadError is a failed account inventory, independent of any held pages.
+	MailReadError connectorwire.SyncReadCode `json:"mail_read_error,omitempty"`
 	// Names are the connectors the extension manager has now, by id (a source that is gone keeps no held-back count;
 	// mutes are listed with these names).
 	Names map[string]string `json:"names,omitempty"`
@@ -378,7 +441,17 @@ type InboxMailFailed struct {
 	ID        string `json:"id"`
 	Email     string `json:"email"`
 	ReadError string `json:"read_error"`
+	// Notice is the durable grace-round result. Absent when sent by an older manager.
+	Notice MailReadNotice `json:"notice,omitempty"`
 }
+
+// MailReadNotice is whether a failed account has passed the Inbox read-error grace rounds.
+type MailReadNotice string
+
+const (
+	MailReadPending MailReadNotice = "pending"
+	MailReadVisible MailReadNotice = "visible"
+)
 
 // InboxMailAccount is one mail account and its latest messages.
 type InboxMailAccount struct {
@@ -495,6 +568,12 @@ type InboxConfig struct {
 	// Extensions are the connectors a plugin provides (installed, or hub.json's), whether or not a round read them:
 	// their items have no fallback tier (a model sorts them, or they wait), from the manager's start on.
 	Extensions []string `json:"extensions,omitempty"`
+	// AgentPrefixes are the active trigger prefixes that start an agent when posted as the user in a connected chat
+	// (the Lark extension's agent_prefix, agent_prefix_aliases and agent_prefix_routes when its Agent trigger is on).
+	// Empty falls back to DefaultAgentPrefix ("/agent"); AgentPrefixesUnreadable means extension settings could not
+	// be read and restricted inbox callers must fail closed.
+	AgentPrefixes           []string `json:"agent_prefixes,omitempty"`
+	AgentPrefixesUnreadable bool     `json:"agent_prefixes_unreadable,omitempty"`
 }
 
 // InboxVisibilityConfig quarantines matching stored items from AI handling. Explicit chat ids work for groups and
@@ -642,11 +721,4 @@ type InboxReport struct {
 type InboxItemResult struct {
 	Item json.RawMessage `json:"item,omitempty"`
 	OK   bool            `json:"ok"`
-}
-
-// AsksAgent: text posted as the user would come back as their request to start an agent (a plugin's /agent:
-// "/agent", then nothing, a space or a colon; any case).
-func AsksAgent(text string) bool {
-	rest, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(text)), "/agent")
-	return ok && (rest == "" || strings.HasPrefix(rest, " ") || strings.HasPrefix(rest, ":") || strings.HasPrefix(rest, "：") || strings.HasPrefix(rest, "\n"))
 }

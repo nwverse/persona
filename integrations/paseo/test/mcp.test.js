@@ -59,3 +59,21 @@ test('nothing usable gives undefined and a logged reason', (t) => {
   assert.equal(logs.length, 5)
   assert.ok(logs.every((l) => l.startsWith('paseo: ') && l.includes('no Persona tools')), logs.join('\n'))
 })
+
+test('ignores array mcpServers and non-plain-object env fields', (t) => {
+  const logs = []
+  const arrayPath = configFile(t, { mcpServers: [{ command: 'personad', args: ['mcp'] }] })
+  assert.equal(personaMcpServers(arrayPath, 'paseo-arr', (m) => logs.push(m)), undefined)
+  assert.equal(logs.length, 1)
+
+  const badEnvPath = configFile(t, {
+    mcpServers: {
+      persona: { command: 'personad', env: 'NOT_AN_OBJECT' },
+      other: { command: 'tool', env: ['A', 'B'] },
+    },
+  })
+  assert.deepEqual(personaMcpServers(badEnvPath, 'paseo-env'), {
+    persona: { type: 'stdio', command: 'personad', env: { PERSONA_SESSION_ID: 'paseo-env' } },
+    other: { type: 'stdio', command: 'tool', env: { PERSONA_SESSION_ID: 'paseo-env' } },
+  })
+})

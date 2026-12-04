@@ -142,7 +142,7 @@ func (n *Node) waitCodexBox(ctx context.Context, pane string, maxWait time.Durat
 // the folder is trusted (they chose it), an update offer is skipped — with Skip's own key only, never enter, which
 // would take the highlighted "Update now" and run the installer. true when it pressed a key.
 func (n *Node) answerCodexStartDialog(ctx context.Context, pane, text string) bool {
-	if d, keys := matchStartDialog(codexStartDialogs, text, false); d != nil { // startdialogs.go
+	if d, keys := matchStartDialog(codexStartDialogs, text, startDialogPolicy{}); d != nil { // startdialogs.go
 		_ = n.sendKeys(ctx, pane, keys...)
 		_ = sleepCtx(ctx, codexDialogPause)
 		return true
@@ -177,8 +177,9 @@ func codexSkipUpdateKeys(text string) []string {
 func (n *Node) openCodexWait(ctx context.Context, pane, cwd, launcher, mode string, execution modelExecution, began time.Time) *proto.Session {
 	w := &codexWait{id: codexWaitID(), pane: pane, cwd: cwd, began: began}
 	st := sessionState{Pane: pane, Launcher: launcher, Cwd: cwd, StartedAt: began.UTC(), Model: execution.Model, ModelEffort: execution.Effort, CodexStartTier: execution.ServiceTier}
-	if mode == "plan" { // as a start with a message keeps it (codex_start.go), for the thread to take
-		st.AppMode = mode
+	st.OrcaBackendWorkspace = backendLaunchFrom(ctx) != nil && host.ParsePane(pane).Kind == host.Orca
+	if codexModeIsReadOnly(mode) { // as a start with a message keeps it (codex_start.go), for the thread to take
+		st.AppMode = proto.ModePlan
 	}
 	n.state.put(w.id, st)
 	n.mu.Lock()
@@ -191,10 +192,7 @@ func (n *Node) openCodexWait(ctx context.Context, pane, cwd, launcher, mode stri
 	}
 	n.logf("codex %s: open with no first message, row %s", pane, w.id)
 	_ = n.refreshHosts(ctx)
-	a, ok := n.agent(w.id)
-	if !ok {
-		a = host.Agent{Agent: "codex", PaneID: pane, Cwd: cwd, AgentStatus: proto.StatusIdle}
-	}
+	a := n.codexStartAgent(ctx, w.id, pane, cwd, proto.StatusIdle)
 	s := n.sessionFor(w.id, a)
 	codexWaitRow(s, a)
 	s.UpdatedAt = began.UTC()
@@ -708,7 +706,8 @@ func (n *Node) attachCodexWait(ctx context.Context, w *codexWait, thread, how st
 	if !w.manual {
 		st, _ := n.state.get(w.id)
 		n.state.put(thread, sessionState{Pane: w.pane, Launcher: st.Launcher, Cwd: st.Cwd, Model: st.Model, ModelEffort: st.ModelEffort, CodexStartTier: st.CodexStartTier,
-			StartedAt: st.StartedAt, AppMode: st.AppMode, AppModeExplicit: st.AppModeExplicit, CreationID: st.CreationID, Incarnation: st.Incarnation})
+			StartedAt: st.StartedAt, AppMode: st.AppMode, AppModeExplicit: st.AppModeExplicit, CreationID: st.CreationID, Incarnation: st.Incarnation,
+			OrcaBackendWorkspace: st.OrcaBackendWorkspace})
 	}
 	n.mu.Lock()
 	occupied := n.agents[thread].PaneID

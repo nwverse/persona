@@ -108,9 +108,11 @@ type Conn struct {
 	actions []proto.Tool
 	status  connector.Status
 	// options are the connector's own settings (connector.Options) as the program last gave them; sent (true) once
-	// the running program has the ones the hub set, which go again each time it starts.
-	options json.RawMessage
-	sent    bool
+	// the running program has the ones the hub set (for linked plugins, bound to sentLinkGen), which go again each
+	// time it starts.
+	options     json.RawMessage
+	sent        bool
+	sentLinkGen uint64
 	// auth is the user's choice of where the sign-in comes from (SetAuth), given again at each start: the program
 	// does not keep it.
 	auth *serve.AuthSource
@@ -183,7 +185,8 @@ func sameManifest(declared, said connector.Manifest) bool {
 	}
 	a, b := norm(declared), norm(said)
 	return slices.Equal(a.Capabilities, b.Capabilities) && slices.Equal(a.Hosts, b.Hosts) && slices.Equal(a.AgentTools, b.AgentTools) &&
-		slices.Equal(a.Unlisted, b.Unlisted) && slices.Equal(a.ConfirmAlways, b.ConfirmAlways) && a.Poll == b.Poll && slices.Equal(a.Kinds, b.Kinds) &&
+		slices.Equal(a.Unlisted, b.Unlisted) && slices.Equal(a.ConfirmAlways, b.ConfirmAlways) &&
+		slices.Equal(a.WritePolicies, b.WritePolicies) && a.Poll == b.Poll && slices.Equal(a.Kinds, b.Kinds) &&
 		slices.Equal(a.ArchiveSources, b.ArchiveSources) && a.MetaDescription == b.MetaDescription && a.CLI == b.CLI
 }
 
@@ -257,10 +260,13 @@ func (c *Conn) Run(ctx context.Context) {
 		}
 		c.setDown(why)
 		c.cfg.Logf("connector %s: the program stopped (%v), again in %s", c.cfg.ID, ch.err(err), wait)
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
+			c.setDown(c.cfg.Name + " 已停止")
 			return
-		case <-time.After(wait):
+		case <-timer.C:
 		}
 		wait = min(wait*2, restartLast)
 	}
@@ -301,19 +307,19 @@ func (c *Conn) runLinked(ctx context.Context) {
 	defer release()
 	t := time.NewTimer(c.statusPollInterval())
 	defer t.Stop()
-	up := false
+	var lastGen uint64
 	for {
 		changes := p.Changes()
-		switch ready := p.Ready(); {
-		case ready && !up:
-			up = true
+		switch gen := p.Generation(); {
+		case gen != 0 && gen != lastGen:
+			lastGen = gen
 			c.mu.Lock()
-			c.sent = false
+			c.sent, c.sentLinkGen = false, 0
 			c.mu.Unlock()
 			c.refresh(ctx)
 			t.Reset(c.statusPollInterval())
-		case !ready:
-			up = false
+		case gen == 0:
+			lastGen = 0
 			state, why := p.Status()
 			switch state {
 			case host.StateError:
@@ -330,7 +336,7 @@ func (c *Conn) runLinked(ctx context.Context) {
 			return
 		case <-changes:
 		case <-t.C:
-			if up {
+			if lastGen != 0 {
 				c.refresh(ctx)
 			}
 			t.Reset(c.statusPollInterval())

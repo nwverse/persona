@@ -5,6 +5,27 @@ import { Wire, ResourceRow } from './Wire';
 import type { ClientModel } from './ClientModel';
 import type { HubRepository } from './HubRepository';
 
+export interface FeedAcceptVerificationItem {
+  readonly todo_id: string;
+  readonly asked_at?: string;
+}
+
+export interface FeedAcceptVerificationResult {
+  readonly todo_id: string;
+  readonly result: string;
+  readonly code?: string;
+  readonly error?: string;
+}
+
+export interface FeedAcceptVerificationsReply {
+  readonly results: FeedAcceptVerificationResult[];
+  readonly accepted: number;
+  readonly handled: number;
+  readonly skipped: number;
+  readonly failed: number;
+  readonly detailCode?: string;
+}
+
 function segment(value: string): string { return encodeURIComponent(value); }
 
 export function conversationFeedPath(conversation: string, manager: string, cursor: string = '', since: string = ''): string {
@@ -94,6 +115,8 @@ export class AssistantFeedModel {
   @Trace freshPlanIds: string[] = [];
   @Trace loadingPlanIds: string[] = [];
   @Trace planActionErrors: Record<string, Object> = {};
+  @Trace planActionMessages: Record<string, Object> = {};
+  @Trace planActionTodoIds: Record<string, Object> = {};
   @Trace taskCards: Record<string, Object>[] = [];
   @Trace todos: Record<string, Object>[] = [];
   @Trace directoryTodos: Record<string,Object>[] = [];
@@ -110,6 +133,8 @@ export class AssistantFeedModel {
   @Trace rememberPlans: string[] = [];
   @Trace busyKeys: string[] = [];
   @Trace uncertainKeys: string[] = [];
+  @Trace acceptingVerifications: boolean = false;
+  @Trace acceptAllError: string = '';
   @Trace pendingMessageIds: string[] = [];
   @Trace messageDrafts: Record<string, Object> = {};
   private generation: number = 0;
@@ -157,10 +182,11 @@ export class AssistantFeedModel {
   private clearState(): void {
     this.loading = false; this.loadingMore = false; this.error = ''; this.todoError = ''; this.todosReady = false; this.itemLookupStatus = '';
     this.machineId = ''; this.mainPendingIds = undefined; this.pageRead = 0; this.lastPlanPage = 0;
-    this.conversationId = ''; this.owner = ''; this.items = []; this.plans = {}; this.freshPlanIds = []; this.loadingPlanIds = []; this.planActionErrors = {}; this.taskCards = []; this.todos = []; this.directoryTodos = [];
+    this.conversationId = ''; this.owner = ''; this.items = []; this.plans = {}; this.freshPlanIds = []; this.loadingPlanIds = []; this.planActionErrors = {}; this.planActionMessages = {}; this.planActionTodoIds = {}; this.taskCards = []; this.todos = []; this.directoryTodos = [];
     this.views = {}; this.viewActions = {}; this.viewBlocks = []; this.nextCursor = ''; this.hasLoaded = false; this.feedUnavailable = false;
     this.editing = false; this.editingPlanId = ''; this.editingPlanVersion = ''; this.editTasks = []; this.rememberPlans = [];
     this.busyKeys = []; this.uncertainKeys = []; this.pendingMessageIds = []; this.messageDrafts = {};
+    this.acceptingVerifications = false; this.acceptAllError = '';
   }
 
   /** Captures one conversation's generation, scope, selected identity and repository before starting any reads. */
@@ -365,6 +391,67 @@ export class AssistantFeedModel {
     visible: () => boolean): Promise<boolean> {
     const route=this.briefRoute(item,section,row,visible);
     return route ? this.briefRows.perform(route,section,row,action) : false;
+  }
+
+  async acceptVerifications(items: readonly FeedAcceptVerificationItem[]): Promise<FeedAcceptVerificationsReply | undefined> {
+    const run = this.generation;
+    if (!this.current(run) || !this.repository || this.acceptingVerifications || !items.length) return undefined;
+    const conversation = this.conversationId;
+    if (!conversation) return undefined;
+    this.acceptingVerifications = true;
+    this.acceptAllError = '';
+    try {
+      const path = this.ownerPath('/api/v1/todos/accept-verifications');
+      const wireItems: Record<string, Object>[] = [];
+      for (const item of items.slice(0, 50)) {
+        const entry = Wire.payload(['todo_id'], [item.todo_id]);
+        if (item.asked_at) entry['asked_at'] = item.asked_at;
+        wireItems.push(entry);
+      }
+      const body = Wire.payload(['conversation', 'items'], [conversation, wireItems]);
+      const headers: Record<string, string> = {};
+      if (this.owner) headers['X-Persona-Manager'] = this.owner;
+      const raw = await this.repository.call(
+        path, 'POST', body, '', () => this.current(run), false, undefined, false, undefined, headers
+      );
+      if (!this.current(run)) return undefined;
+      const parsedResults: FeedAcceptVerificationResult[] = [];
+      let detailCode = '';
+      for (const rec of Wire.rows(raw, 'results')) {
+        const todoId = Wire.text(rec, 'todo_id');
+        if (!todoId) continue;
+        const resultKind = Wire.text(rec, 'result', 'failed');
+        const resultCode = Wire.text(rec, 'code');
+        if (!detailCode && (resultKind === 'skipped' || resultKind === 'failed') && resultCode) {
+          detailCode = resultCode;
+        }
+        parsedResults.push({
+          todo_id: todoId,
+          result: resultKind,
+          code: resultCode || undefined,
+          error: Wire.text(rec, 'error') || undefined
+        });
+      }
+      const reply: FeedAcceptVerificationsReply = {
+        results: parsedResults,
+        accepted: Wire.number(raw, 'accepted', 0),
+        handled: Wire.number(raw, 'handled', 0),
+        skipped: Wire.number(raw, 'skipped', 0),
+        failed: Wire.number(raw, 'failed', 0),
+        detailCode: detailCode || undefined
+      };
+      await this.refreshTodos(run);
+      return reply;
+    } catch (error) {
+      if (this.current(run)) {
+        const data = error as Object as Record<string, Object>;
+        const code = typeof data['code'] === 'string' ? data['code'] as string : '';
+        this.acceptAllError = code || this.errorKey(error as Error);
+      }
+      throw error as Error;
+    } finally {
+      if (this.generation === run) this.acceptingVerifications = false;
+    }
   }
 
   private ownerPath(path: string): string { return this.owner ? path + '?manager=' + segment(this.owner) : path; }
@@ -687,16 +774,36 @@ export class AssistantFeedModel {
   planState(id: string): string { return Wire.text(this.plan(id), 'state', 'unknown'); }
   planIsFresh(id: string): boolean { return hasId(this.freshPlanIds, id); }
   planLoading(id: string): boolean { return hasId(this.loadingPlanIds, id); }
-  private setPlanActionError(id: string, error: string): void {
+  private setPlanActionError(id: string, error: string, message: string = '', todoId: string = ''): void {
     const next: Record<string, Object> = {};
     Object.keys(this.planActionErrors).filter((key: string) => key !== id || !!error)
       .forEach((key: string) => next[key] = this.planActionErrors[key]);
     if (error) next[id] = error;
     this.planActionErrors = next;
+
+    const nextMessages: Record<string, Object> = {};
+    Object.keys(this.planActionMessages).filter((key: string) => key !== id || !!message)
+      .forEach((key: string) => nextMessages[key] = this.planActionMessages[key]);
+    if (message) nextMessages[id] = message;
+    this.planActionMessages = nextMessages;
+
+    const nextTodos: Record<string, Object> = {};
+    Object.keys(this.planActionTodoIds).filter((key: string) => key !== id || !!todoId)
+      .forEach((key: string) => nextTodos[key] = this.planActionTodoIds[key]);
+    if (todoId) nextTodos[id] = todoId;
+    this.planActionTodoIds = nextTodos;
   }
   planActionError(id: string): string {
     const error = this.planActionErrors[id];
     return typeof error === 'string' ? error as string : '';
+  }
+  planActionMessage(id: string): string {
+    const message = this.planActionMessages[id];
+    return typeof message === 'string' ? message as string : '';
+  }
+  planActionTodoId(id: string): string {
+    const todoId = this.planActionTodoIds[id];
+    return typeof todoId === 'string' ? todoId as string : '';
   }
   private planAllowsWrites(): boolean { return !!this.client && this.client.canApprove(); }
   planCanStart(id: string): boolean {
@@ -825,6 +932,15 @@ export class AssistantFeedModel {
       return true;
     } catch (error) {
       if (!this.current(run)) return false;
+      const data = error as Object as Record<string, Object>;
+      if (data['code'] === 'plan_overlap') {
+        const userMessage = typeof data['userMessage'] === 'string' ? (data['userMessage'] as string).trim() : '';
+        const todoId = typeof data['todoId'] === 'string' ? (data['todoId'] as string).trim() : '';
+        this.error = 'plan_overlap';
+        this.setPlanActionError(id, 'plan_overlap', userMessage, todoId);
+        if (this.current(run)) await this.refreshTodos(run);
+        return false;
+      }
       this.error = this.errorKey(error as Error);
       this.setPlanActionError(id, this.error);
       if (this.error === 'result_unknown') {
@@ -1051,6 +1167,7 @@ export class AssistantFeedModel {
     const error = Wire.text(lead, 'turn_error');
     if (!error || !['idle', 'unread'].includes(state)) return false;
     const work = Wire.object(lead, 'work');
+    if (Wire.bool(work, 'deferred')) return false;
     const autoContinues = Wire.bool(lead, 'turn_error_resumes') ||
       Wire.text(work, 'phase') === 'blocked' && !!Wire.text(work, 'resets_at') && !!Wire.text(work, 'wake_at');
     const resetAtValue = Wire.text(lead, 'turn_error_resets_at') || Wire.text(work, 'resets_at');

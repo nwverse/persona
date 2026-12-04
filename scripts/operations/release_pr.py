@@ -42,6 +42,15 @@ def validate_identity(repository, commit):
         raise ReleaseError("a public owner/repository and full merge commit are required")
 
 
+def _reserved_tag(value):
+    if not isinstance(value, str):
+        return ""
+    cleaned = re.sub(r"-r[1-9][0-9]*\Z", "", value.strip())
+    if not cleaned:
+        return ""
+    return cleaned if cleaned.startswith("v") else "v" + cleaned
+
+
 def release_title(title, beta):
     if not isinstance(title, str) or not RELEASE_TITLE.match(title):
         raise ReleaseError("release PR title must start with release:")
@@ -49,7 +58,12 @@ def release_title(title, beta):
     if not match:
         raise ReleaseError("release PR title must name exactly vX.Y.Z or vX.Y.Z-beta.N")
     version = match[1]
-    if bool(BETA.fullmatch("v" + version)) != beta:
+    tag = "v" + version
+    is_beta = bool(BETA.fullmatch(tag))
+    is_stable = bool(STABLE.fullmatch(tag))
+    if not (is_beta or is_stable):
+        raise ReleaseError("release PR title must name exactly vX.Y.Z or vX.Y.Z-beta.N")
+    if is_beta != beta:
         raise ReleaseError("release PR version and selected channel differ")
     return version
 
@@ -89,7 +103,8 @@ def next_version(repository, beta, requested="", runner=subprocess.check_output,
         # Never silently reuse the current stable tag or guess that an unchanged tree needs another release.
         if not STABLE.fullmatch("v" + requested):
             raise ReleaseError("a stable release PR must request an explicit vX.Y.Z version")
-        if "v" + requested in known or requested in reserved:
+        reserved_stable = {tag for value in reserved if STABLE.fullmatch(tag := _reserved_tag(value))}
+        if "v" + requested in known or "v" + requested in reserved_stable:
             raise ReleaseError("version already exists; choose a new immutable release PR version")
         return requested
     stable = []
@@ -109,8 +124,7 @@ def next_version(repository, beta, requested="", runner=subprocess.check_output,
     if beta:
         # An orphaned release-PR branch also reserves its version. Its previous failed source must never be
         # overwritten with a different main commit, even while no immutable tag exists for it yet.
-        reserved_beta = {value if value.startswith("v") else "v" + value for value in reserved
-                         if BETA.fullmatch(value if value.startswith("v") else "v" + value)}
+        reserved_beta = {tag for value in reserved if BETA.fullmatch(tag := _reserved_tag(value))}
         used = {int(match.group(4)) for tag in (*known, *reserved_beta) if (match := BETA.fullmatch(tag))}
         number = max(used, default=0) + 1
         # An orphan may be newer than the latest tag, so its next number may already be reserved too.
@@ -159,7 +173,7 @@ def schedule_version(repository, channel, stable_tag, commit, previous_commit, s
         raise ReleaseError("schedule channel must be release or beta")
     if previous_commit == commit:
         return None
-    return next_version(repository, False, stable_version(stable_tag, subjects))
+    return next_version(repository, False, stable_version(stable_tag, subjects), reserved=reserved)
 
 
 def next_build(current_build):

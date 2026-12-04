@@ -17,6 +17,9 @@ import { Button, copyText, cx, Dialog, Menu, Spinner, toast } from "../../ui/ato
 import { Icon } from "../../ui/icons";
 import { REPLY_BAR_FADE_MS, REPLY_BAR_LINGER_MS } from "../../ui/motion";
 import { isNoHover } from "../../ui/media-query";
+import { mediaMatches, NARROW } from "../../lib/viewport";
+import { addContext, newContext } from "../../lib/links";
+import { openPanel } from "../../lib/panel";
 import type { ForwardPick } from "../../lib/forward";
 import type { Action } from "./MessageActions";
 import { TurnUsage } from "./TurnUsage";
@@ -27,6 +30,7 @@ import { starrable, useCanStar, useStarAccess, useStarMark, type StarOrigin, typ
 import { addStar, removeStar } from "../../lib/starred";
 import { starUserText } from "./star-user-text";
 import type { RewindRestore } from "../../lib/rewind";
+import { rewindBlockReasonText } from "../../lib/rewind-edit";
 
 export { TurnUsage };
 
@@ -54,8 +58,40 @@ export function moreActions(itemId: string | undefined, fork: ((itemId: string) 
   return [{ key: "fork", label: t(chat ? "chat-messageactions.fork_chat" : "chat-messageactions.fork"), icon: "fork", onSelect: () => fork(itemId) }];
 }
 
+/** "Send to main chat" on a reply in a Persona conversation's side chat (lib/side-chat.ts isAside): the reply goes into
+ *  the composer of the conversation it was asked from as quoted context ("Use as context"'s card), never sent by itself.
+ *  The side chat is read-only; this is how what it found gets back. On a narrow screen the panel closes so the composer
+ *  it went to is in view. `load`: the reply's full text, when what shows is cut short or translated. */
+export function sendToParentActions(text: string, chat: ChatActions | null, load?: () => string | Promise<string>): Action[] {
+  const parent = chat?.parent;
+  if (!chat || !parent || !text.trim()) return [];
+  const label = parent.main ? t("chat-teampanel.send_to_main")
+    : parent.title ? t("chat-teampanel.send_to_chat", { title: parent.title }) : t("chat-teampanel.send_to_parent");
+  const title = t("chat-messageactions.context_title", { title: chat.title });
+  return [{
+    key: "send-parent", label, icon: "forward",
+    onSelect: () => {
+      void Promise.resolve(load ? load() : text).catch(() => text).then((value) => {
+        addContext(parent.draftKey, newContext("context", title, "", value || text));
+        if (mediaMatches(NARROW)) openPanel(null);
+        toast(t("chat-teampanel.sent_to_parent"), "ok");
+      });
+    },
+  }];
+}
+
 /** Selection is opened from a message action, never drawn on the first screen. */
-export function SelectMessageText({ open, onClose, text }: { open: boolean; onClose: () => void; text: string }) {
+export function SelectMessageText({ open, onClose, text, load }: { open: boolean; onClose: () => void; text: string; load?: () => Promise<string> }) {
+  const [loaded, setLoaded] = useState<{ src: string; text: string } | null>(null);
+  useEffect(() => {
+    if (!open || !load) return;
+    let active = true;
+    void load().then((resolved) => {
+      if (active) setLoaded({ src: text, text: resolved });
+    }, () => {});
+    return () => { active = false; };
+  }, [open, load, text]);
+  const shown = loaded?.src === text ? loaded.text : text;
   return (
     <Dialog
       open={open}
@@ -64,11 +100,11 @@ export function SelectMessageText({ open, onClose, text }: { open: boolean; onCl
       footer={
         <>
           <Button tone="quiet" onClick={onClose}>{t("chat-messageactions.done")}</Button>
-          <Button tone="primary" onClick={() => { void copyText(text); onClose(); }}>{t("chat-messageactions.copy_all")}</Button>
+          <Button tone="primary" onClick={() => { void copyText(shown); onClose(); }}>{t("chat-messageactions.copy_all")}</Button>
         </>
       }
     >
-      <div className="max-h-[50vh] overflow-y-auto text-sm leading-relaxed whitespace-pre-wrap text-ink select-text [overflow-wrap:anywhere]">{text}</div>
+      <div className="max-h-[50vh] overflow-y-auto text-sm leading-relaxed whitespace-pre-wrap text-ink select-text [overflow-wrap:anywhere]">{shown}</div>
     </Dialog>
   );
 }
@@ -97,20 +133,32 @@ type Rewind = NonNullable<ChatActions["rewind"]>;
 /** "Rewind to here" (#2436) on a message of yours: "Conversation only" / "Code and conversation", the second asking again (it puts files back too). Off
  *  with the reason as its hint while the session cannot ("Claude only", "Working"…). Each choice waits for the node inside the
  *  menu (it drives Claude's own /rewind, up to a minute) and shows the failure there. */
-export function rewindActions(messageId: string | undefined, text: string, rewind: { block: string; code?: boolean; run: Rewind["run"] } | undefined): Action[] {
-  if (!messageId || !rewind || !text.trim()) return [];
+export function rewindActions(
+  messageId: string | undefined,
+  text: string,
+  rewind: { block: string; code?: boolean; assistant?: boolean; allowImageOnly?: boolean; run: Rewind["run"] } | undefined,
+): Action[] {
+  if (!messageId || !rewind || (!text.trim() && !rewind.allowImageOnly)) return [];
   const go = (restore: RewindRestore) => () => rewind.run(messageId, text, restore);
+  const blockText = rewind.block ? rewindBlockReasonText(rewind.block) : "";
+  const canCode = rewind.code !== false && !rewind.assistant;
   return [
     {
       key: "rewind",
       label: t("rewind.menu"),
       icon: "undo",
-      hint: rewind.block || undefined,
-      disabled: Boolean(rewind.block),
+      hint: blockText || undefined,
+      disabled: Boolean(blockText),
       onSelect: () => {},
       children: [
-        { key: "rewind-conversation", label: t("rewind.conversation"), inline: true, onSelect: go("conversation") },
-        ...(rewind.code === false ? [] : [{ key: "rewind-code", label: t("rewind.code_and_conversation"), danger: true, confirm: t("rewind.confirm_code"), inline: true, onSelect: go("code_and_conversation") }]),
+        {
+          key: "rewind-conversation",
+          label: t("rewind.conversation"),
+          detail: rewind.assistant ? t("chat-rewind-edit.rewind_assistant_note") : undefined,
+          inline: true,
+          onSelect: go("conversation"),
+        },
+        ...(canCode ? [{ key: "rewind-code", label: t("rewind.code_and_conversation"), danger: true, confirm: t("rewind.confirm_code"), inline: true, onSelect: go("code_and_conversation") }] : []),
       ],
     },
   ];
@@ -162,17 +210,21 @@ function useStarAction(origin: StarOrigin | undefined, text: string, ts: string 
     key: "star", label: t(mark.id ? "starred.unstar" : "starred.star"), icon: "star", disabled: Boolean(mark.pending),
     onSelect: () => {
       if (mark.id) void removeStar({ ...source, id: mark.id });
-      else void addStar({
-        ...source, role: isUser ? "user" : "assistant", source_manager: chat.sourceManager,
-        title: chat.title, speaker: isUser ? "" : chat.speaker,
-        written_at: ts && Number.isFinite(Date.parse(ts)) ? new Date(ts).toISOString() : undefined, text,
-      }, load ?? starUserText(origin));
+      else {
+        const seq = origin?.seq ?? origin?.userInputs?.[0]?.seq;
+        void addStar({
+          ...source, role: isUser ? "user" : "assistant", source_manager: chat.sourceManager,
+          title: chat.title, speaker: isUser ? "" : chat.speaker,
+          seq: typeof seq === "number" && Number.isSafeInteger(seq) && seq > 0 ? seq : undefined,
+          written_at: ts && Number.isFinite(Date.parse(ts)) ? new Date(ts).toISOString() : undefined, text,
+        }, load ?? starUserText(origin));
+      }
     },
   }];
 }
 
 /** Menu-only actions and their live disabled reasons load with the existing reply controls, not the transcript. */
-export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, rewindText, messageId, isUser, onDelete, more, onSelectText, pick, star, loadStar, ts }: {
+export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, rewindText, messageId, isUser, onDelete, more, onSelectText, pick, star, loadStar, ts, beforeCompact, retiredSegment, imageOnly, inPlaceEdit }: {
   anchor: HTMLElement | { x: number; y: number };
   onClose: () => void;
   primary: Action[];
@@ -188,19 +240,30 @@ export function MessageMenu({ anchor, onClose, primary: actions, itemId, text, r
   star?: StarOrigin;
   loadStar?: () => Promise<string>;
   ts?: string;
+  beforeCompact?: boolean;
+  retiredSegment?: boolean;
+  imageOnly?: boolean;
+  inPlaceEdit?: boolean;
 }) {
   const chat = useChatActions();
-  const rewind = isUser ? chat?.rewind : undefined;
-  const block = useWhileOpen(rewind?.block, true, "");
-  const primary = more ? actions.filter((a) => a.key === "forward" || a.key === "context") : [...actions];
-  if (!more && isNoHover()) primary.splice(1, 0, {
+  const rewind = isUser && !chat?.viewingHistory ? chat?.rewind : undefined;
+  const liveBlock = useWhileOpen(rewind?.block, true, "");
+  const rewindBlock = retiredSegment ? "retired_segment" : beforeCompact ? "before_compact" : liveBlock;
+  const liveBlockText = liveBlock ? rewindBlockReasonText(liveBlock) : "";
+  const primary = (more ? actions.filter((a) => a.key === "forward" || a.key === "context") : [...actions]).map((a) =>
+    a.key === "edit" && inPlaceEdit && liveBlockText
+      ? { ...a, disabled: true, hint: liveBlockText }
+      : a,
+  );
+  if (!more && !imageOnly && isNoHover()) primary.splice(1, 0, {
     key: "select", label: t("chat-messageactions.select_text"), icon: "read", onSelect: onSelectText,
   });
   const extras = [
     ...useStarAction(star, text, ts, Boolean(isUser), loadStar),
     ...moreActions(itemId, chat?.fork, chat?.assistant),
-    ...rewindActions(messageId, rewindText, rewind && { block, code: rewind.code, run: rewind.run }),
-    ...(isUser && chat?.canCompose ? savePromptActions(text) : []),
+    ...(isUser ? [] : sendToParentActions(text, chat, loadStar)),
+    ...rewindActions(messageId, rewindText, rewind && { block: rewindBlock, code: rewind.code, assistant: rewind.assistant ?? chat?.assistant, allowImageOnly: Boolean(imageOnly && rewind.editInPlace), run: rewind.run }),
+    ...(isUser && chat?.canCompose && !chat?.viewingHistory ? savePromptActions(text) : []),
     ...deleteActions(onDelete),
   ];
   const items = [...primary, ...extras].map((a, i) => ({ ...a, divider: i === primary.length && i > 0 }));
@@ -235,11 +298,11 @@ async function copyQuietly(text: string): Promise<boolean> {
  *  Select have their own controls); no ⋯ without any others. `pinned`: show the bar at rest on the latest finished reply.
  *  `usage`: what the exchange used (lib/turn-usage.ts
  *  usageKey), `usageMs` its work time, `persona` a Persona conversation's plain cost. */
-export function ReplyBar({ text, ts, itemId, more: actions, pinned, usage, usageMs, ttftMs, persona, translation, star, loadStar }: { star?: StarOrigin; loadStar?: () => Promise<string>; text: string; ts?: string; itemId?: string; more: Action[]; pinned?: boolean; usage?: string; usageMs?: number; ttftMs?: number; persona?: boolean; translation?: ReplyTranslation }) {
+export function ReplyBar({ text, copy, ts, itemId, more: actions, pinned, usage, usageMs, ttftMs, persona, translation, star, loadStar }: { star?: StarOrigin; loadStar?: () => Promise<string>; text: string; copy?: () => string | Promise<string>; ts?: string; itemId?: string; more: Action[]; pinned?: boolean; usage?: string; usageMs?: number; ttftMs?: number; persona?: boolean; translation?: ReplyTranslation }) {
   const chat = useChatActions();
   const branch = moreActions(itemId, chat?.fork, chat?.assistant)[0];
   const starActions = useStarAction(star, text, ts, false, loadStar);
-  const more = [...actions.filter((a) => a.key !== "copy" && a.key !== "select"), ...starActions];
+  const more = [...actions.filter((a) => a.key !== "copy" && a.key !== "select"), ...sendToParentActions(text, chat, copy), ...starActions];
   const ref = useRef<HTMLDivElement>(null);
   const [hovered, setHovered] = useState(false);
   const [visible, setVisible] = useState(false);
@@ -305,7 +368,8 @@ export function ReplyBar({ text, ts, itemId, more: actions, pinned, usage, usage
         aria-label={copyLabel}
         title={copyLabel}
         onClick={async () => {
-          if (await copyQuietly(text)) setCopied(true);
+          const value = copy?.() ?? text;
+          if (await copyQuietly(typeof value === "string" ? value : await value)) setCopied(true);
         }}
         className={cx(BUTTON, !copied && "hover:text-ink")}
       >

@@ -134,6 +134,7 @@ func (s *Service) setDirectionNotesMode(ctx context.Context, id, notes string, f
 		b.mu.Unlock()
 		return notes, at, nil
 	}
+	previous := *d
 	if d.NotesInEffect == nil && before != nil && before.Notes == d.Notes {
 		// Until this save every send rendered the notes as they were, so that is what the leader runs on.
 		block := prompts.RenderDirectionNotes(*before)
@@ -150,7 +151,11 @@ func (s *Service) setDirectionNotesMode(ctx context.Context, id, notes string, f
 		d.NotesAt, d.NotesLastAt = &at, &at
 	}
 	at := d.NotesAt
-	s.saveDirectionsLocked(ctx)
+	if err := s.saveDirectionsCheckedLocked(ctx); err != nil {
+		*d = previous
+		b.mu.Unlock()
+		return "", nil, err
+	}
 	b.mu.Unlock()
 	s.directionsSoon()
 	return notes, at, nil
@@ -182,22 +187,26 @@ func (s *Service) directionNotesRoutes() {
 			}
 		}
 		notes, at, err := s.setDirectionNotes(r.Context(), r.PathValue("id"), in.Notes, from)
-		var changed *notesChanged
-		switch {
-		case errors.Is(err, errNoDirection):
-			apierr.Write(w, http.StatusNotFound, err)
-			return
-		case errors.As(err, &changed):
-			body := apierr.LocalizedBody(http.StatusConflict, codeNotesChanged, i18n.Err("assistant-direction_notes.changed"), i18n.OfWriter(w))
-			body["notes"], body["notes_at"] = changed.Notes, changed.At
-			apierr.WriteBody(w, http.StatusConflict, body)
-			return
-		case err != nil:
-			apierr.Write(w, http.StatusServiceUnavailable, err)
+		if err != nil {
+			writeDirectionNotesError(w, err)
 			return
 		}
 		apierr.WriteJSON(w, map[string]any{"notes": notes, "notes_at": at})
 	})
+}
+
+func writeDirectionNotesError(w http.ResponseWriter, err error) {
+	var changed *notesChanged
+	switch {
+	case errors.Is(err, errNoDirection):
+		apierr.Write(w, http.StatusNotFound, err)
+	case errors.As(err, &changed):
+		body := apierr.LocalizedBody(http.StatusConflict, codeNotesChanged, i18n.Err("assistant-direction_notes.changed"), i18n.OfWriter(w))
+		body["notes"], body["notes_at"] = changed.Notes, changed.At
+		apierr.WriteBody(w, http.StatusConflict, body)
+	default:
+		apierr.Write(w, http.StatusServiceUnavailable, err)
+	}
 }
 
 // codeNotesChanged is the 409 of a notes save that started from notes the direction no longer has.
@@ -214,12 +223,9 @@ func (s *Service) directionPrompt(ctx context.Context, id string) prompts.Direct
 	out.Notes = d.Notes
 	out.Name = s.leaderNames(ctx, []string{id})[id]
 	if d.Project != "" {
-		if e, err := s.kbGet(ctx); err == nil && e != nil {
-			for _, p := range e.Store.Projects() {
-				if p.Slug == d.Project {
-					out.ProjectName, out.ProjectGoal = oneLine(p.Name), clip(oneLine(p.Goal), 300)
-					break
-				}
+		if e, err := s.knowledge.Get(ctx); err == nil && e != nil {
+			if p, ok := kbProjectBySlug(e, d.Project); ok {
+				out.ProjectName, out.ProjectGoal = oneLine(p.Name), clip(oneLine(p.Goal), 300)
 			}
 		}
 	}
@@ -243,7 +249,7 @@ func directionLang(l i18n.Lang) string {
 // leaderPolicy is the policy in effect for a direction's conversation. Notes and the leader/side role move together on
 // a send that finds it idle. A busy send keeps both the role and notes already running, and the same in-flight outcome
 // handling puts back a move the node refused. That covers ending and re-pinning a direction in either order.
-func (s *Service) leaderPolicy(ctx context.Context, id, policy string, idle bool, role supervisionrole.Role) (string, error) {
+func (s *Service) leaderPolicy(ctx context.Context, id, policy string, idle bool, role supervisionrole.Role, cfg Settings) (string, error) {
 	if policy == "" || id == "" {
 		return policy, nil
 	}
@@ -259,7 +265,7 @@ func (s *Service) leaderPolicy(ctx context.Context, id, policy string, idle bool
 		if !ok {
 			return "", fmt.Errorf("unknown supervision role %q", inEffect)
 		}
-		policy = supervisionPolicyFor(held, s.modelLedOrchestration(ctx))
+		policy = cfg.supervisionPolicyFor(held)
 	}
 	if block != "" {
 		policy += "\n\n" + block
@@ -271,7 +277,18 @@ func (s *Service) leaderPolicy(ctx context.Context, id, policy string, idle bool
 // A pre-upgrade process with no recorded baseline stays unknown: assuming its old side/leader role would invent a
 // compact fingerprint it never received, so its working sends correctly retain the complete legacy policy instead.
 func (s *Service) directionRolesChanged(ctx context.Context, before, after []string) {
-	machine := s.settings(ctx).MachineID
+	cfg := s.settings(ctx)
+	machines := map[string]string{}
+	for _, id := range before {
+		if !slices.Contains(after, id) {
+			machines[id] = s.directionMachine(ctx, cfg, id)
+		}
+	}
+	for _, id := range after {
+		if !slices.Contains(before, id) {
+			machines[id] = s.directionMachine(ctx, cfg, id)
+		}
+	}
 	b := &s.directions
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -291,6 +308,7 @@ func (s *Service) directionRolesChanged(ctx context.Context, before, after []str
 			if slices.Contains(transition.other, id) {
 				continue
 			}
+			machine := machines[id]
 			d := b.m[id]
 			if d == nil {
 				now := b.clock()
@@ -299,6 +317,8 @@ func (s *Service) directionRolesChanged(ctx context.Context, before, after []str
 					d.EndedAt = &now
 				}
 				b.m[id] = d
+			} else if d.Outside == nil && d.MachineID == "" && machine != "" {
+				d.MachineID, changed = machine, true
 			}
 			if d.RoleInEffect == "" {
 				s.supRoles.mu.Lock()
@@ -757,14 +777,12 @@ func (s *Service) directionStatus(ctx context.Context, id string) string {
 	if d == nil || d.Notes == "" || d.Project == "" {
 		return ""
 	}
-	e, err := s.kbGet(ctx)
+	e, err := s.knowledge.Get(ctx)
 	if err != nil || e == nil {
 		return ""
 	}
-	for _, p := range e.Store.Projects() {
-		if p.Slug == d.Project {
-			return clip(oneLine(p.OneLine), 300)
-		}
+	if p, ok := kbProjectBySlug(e, d.Project); ok {
+		return clip(oneLine(p.OneLine), 300)
 	}
 	return ""
 }

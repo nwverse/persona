@@ -67,6 +67,9 @@ func hubSentTypes(t *testing.T) []string {
 	for _, typ := range proto.HubEventTypes { // the typed events the hub sends (proto/hub_events.go, #15397 P7)
 		add(string(typ))
 	}
+	for _, typ := range proto.SendStateEventTypes {
+		add(string(typ))
+	}
 	inString := func(s string) {
 		for _, part := range strings.Split(s, `"type":"`)[1:] {
 			if end := strings.IndexByte(part, '"'); end > 0 {
@@ -195,7 +198,7 @@ func managerSentTypes(t *testing.T) []string {
 		}
 		return "", false
 	}
-	for _, pkg := range []string{"assistant", "assistant/saved", "modules/recording", "modules/health", "extmgr", "devices"} {
+	for _, pkg := range []string{"assistant", "assistant/saved", "assistant/knowledge", "modules/recording", "modules/health", "extmgr", "devices"} {
 		for name, f := range goFiles(t, filepath.Join("..", pkg)) {
 			for _, d := range f.Decls {
 				fn, ok := d.(*ast.FuncDecl)
@@ -224,14 +227,20 @@ func managerSentTypes(t *testing.T) []string {
 						(sel.Sel.Name == "event" || (sel.Sel.Name == "broadcastEvent" && fn.Name.Name != "event" && fn.Name.Name != "conversationEvent")),
 						// a typed event with a conversation's content: (ctx, conversation, event)
 						pkg == "assistant" && recv != nil && recv.Name == "s" && sel.Sel.Name == "conversationEvent" && len(call.Args) == 3,
+						// the root's own exported forwarder of platform.Base's Event (platform_host.go): root code
+						// that sends through it is read here too, with the same two arguments
+						pkg == "assistant" && recv != nil && recv.Name == "s" && sel.Sel.Name == "Event" && len(call.Args) == 2,
 						// a package moved out of assistant sends through the Host's Event, with the same two arguments
-						pkg == "assistant/saved" && sel.Sel.Name == "Event" && len(call.Args) == 2,
+						(pkg == "assistant/saved" || pkg == "assistant/knowledge") && sel.Sel.Name == "Event" && len(call.Args) == 2,
 						// These modules send through their Host the same way (their event, as the assistant's).
 						(pkg == "modules/recording" || pkg == "modules/health") && sel.Sel.Name == "event" && len(call.Args) == 2,
 						(pkg == "extmgr" || pkg == "devices") && sel.Sel.Name == "broadcast" && len(call.Args) == 1:
 						if typ, ok := typeOf(call.Args[len(call.Args)-1], fn.Body); ok {
 							add(typ)
-						} else if fn.Name.Name != "apiBroadcast" && fn.Name.Name != "broadcastExtension" {
+						} else if fn.Name.Name != "apiBroadcast" && fn.Name.Name != "broadcastExtension" &&
+							// platform.Base's forwarders pass on the event they were handed; the types their
+							// callers send are read at those call sites instead.
+							!(pkg == "assistant" && filepath.Base(name) == "platform_host.go") {
 							t.Errorf("%s %s: a message whose type the test cannot read: use a literal with its event type", name, fn.Name.Name)
 						}
 					}
@@ -514,6 +523,23 @@ func TestABroadcastChecksNestedRefs(t *testing.T) {
 	}
 	if !marked(got, "B's plan") || !marked(got, "A's feed") {
 		t.Fatalf("a manager's own nested references were dropped: %v", got)
+	}
+}
+
+// The Notifications page's change event reaches the apps from a current assistant, whose report declares its
+// extensions' types and none of them is assistant_notifications (#20147): the type is the managers' own.
+func TestAssistantNotificationsReachTheApps(t *testing.T) {
+	h, a, _ := pathsHub(t, quiet, quiet)
+	h.keepExtReport(assistantwire.AssistantID, &extwire.Report{EventsDeclared: true})
+	app := wsApp(t, h)
+	msg, err := json.Marshal(assistantwire.NotificationsChangedEvent{Type: assistantwire.EventNotificationsChanged})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := broadcastsTo(t, app, a, string(msg)); !slices.ContainsFunc(got, func(m map[string]json.RawMessage) bool {
+		return string(m["type"]) == `"`+string(assistantwire.EventNotificationsChanged)+`"`
+	}) {
+		t.Fatalf("assistant_notifications did not reach the app: %v", got)
 	}
 }
 

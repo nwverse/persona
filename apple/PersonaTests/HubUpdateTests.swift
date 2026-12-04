@@ -24,6 +24,37 @@ struct HubUpdateTests {
         #expect(w.working && w.busy.first?.title == "migrate the db" && w.stateTitle == "等 1 个在忙的结束")
     }
 
+    @Test func decodesControlledUpdatesWithTheExistingEventAndStatusDecoders() throws {
+        let repo = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let data = try Data(contentsOf: repo.appending(path: "spec/fixtures/hub-upgrade/events.json"))
+        let fixture = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let cases = try #require(fixture["cases"] as? [[String: Any]])
+        for sample in cases {
+            let event = try #require(sample["event"] as? [String: Any])
+            let bytes = try JSONSerialization.data(withJSONObject: event)
+            guard case let .hubUpdate(status)? = ServerEvent.decode(bytes) else {
+                Issue.record("Expected a hub_update event")
+                continue
+            }
+            #expect(status.state == sample["state"] as? String)
+            #expect(status.working == sample["working"] as? Bool)
+            if sample["name"] as? String == "pinned Docker" {
+                #expect(!status.canUpdate && status.image?.pinned == true)
+                #expect(status.image?.name == "ghcr.io/nwverse/persona")
+                #expect(status.image?.tag == "1.0.0")
+            } else {
+                #expect(status.canUpdate && status.latest?.held?.isEmpty == false)
+            }
+            #expect(status.stateTitle != String(localized: "Up to Date"))
+            var wire = try #require(event["update"] as? [String: Any])
+            let http = try JSON.decoder.decode(HubUpdateStatus.self, from: JSONSerialization.data(withJSONObject: wire))
+            #expect(status == http)
+            wire.removeValue(forKey: "upgrade")
+            let legacy = try JSON.decoder.decode(HubUpdateStatus.self, from: JSONSerialization.data(withJSONObject: wire))
+            #expect(status == legacy)
+        }
+    }
+
     @Test func loadsChecksAndUpdates() async throws {
         let hub = FakeHub()
         hub.on("GET", "/api/v1/hub/update", json: Self.available)

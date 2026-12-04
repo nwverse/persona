@@ -6,8 +6,9 @@ import PersonaWire
 // moved — never from what an agent says about itself. The rules are the SOP's decision table, in its order; the first that
 // holds wins. Mirrors web/src/lib/todo-triage.ts (and Android's TodoTriage.kt): a change to the rules changes all three.
 
-/// The cases are in the page's order (#5707): what the owner has to act on, the unfinished work, what just finished, then
-/// the folded ones, Done last. A merged row is led by its member in the first of these.
+/// The cases are in the page's order (#5707): what the owner has to act on, the unfinished work, what just finished, what
+/// finished and was seen but nobody closed (#19378), then the folded ones, Done last. A merged row is led by its member in
+/// the first of these.
 nonisolated enum TodoSection: String, CaseIterable, Sendable {
     /// Something only the owner can move: an answer, an approval, a decision, a retry.
     case waiting
@@ -19,9 +20,12 @@ nonisolated enum TodoSection: String, CaseIterable, Sendable {
     case other
     /// Fresh closed or accepted results, delivered work still waiting to be seen or accepted; unaccepted live has no timeout.
     case justDone = "just_done"
+    /// An unsupervised finished turn the owner has seen since it moved, on a to-do nobody closed: open, drawn with the
+    /// ordinary empty tick for the owner to check and close (rule 9a, #19378).
+    case check
     /// A task with no activity for 48 hours and nothing running.
     case shelved
-    /// Closed, accepted or superseded immediately; an unsupervised finished turn seen since it moved.
+    /// Closed, accepted or superseded immediately; nothing open (a seen finished turn is in Check and Close, #19378).
     case done
     /// Cancelled, with its reason; never mixed into Done (#5732).
     case cancelled
@@ -35,6 +39,7 @@ nonisolated enum TodoSection: String, CaseIterable, Sendable {
         case .waiting: StateName.needsYou.text
         case .working: StateName.working.text
         case .justDone: StateName.justFinished.text
+        case .check: String(localized: "Check and Close [To-do Sections]")
         case .pr: String(localized: "PR to Merge")
         case .other: String(localized: "Other Open")
         case .shelved: String(localized: "Shelved")
@@ -124,21 +129,26 @@ nonisolated enum TodoTriageLogic {
         case failed, done, notStarted, needsYou, interrupted, usageLimit, unread, working, waiting, followUp
     }
 
-    static func agentsStatus(_ todo: TodoItem, lookup: TodosLogic.SessionLookup?) -> AgentsStatus {
+    static func agentsStatus(_ todo: TodoItem, lookup: TodosLogic.SessionLookup?, view: TodoSummary? = nil) -> AgentsStatus {
         if todo.failedToStart { return .failed }
         if todo.doneAt != nil { return .done }
         let active = todo.activeAgents
-        if active.isEmpty { return .notStarted }
+        if active.isEmpty {
+            if !todo.isCancelled, let step = view?.activeStepTaskState {
+                return step == .working ? .working : .waiting
+            }
+            return .notStarted
+        }
         var interrupted = false, limit = false, unread = false, working = false, waiting = false
         for a in active {
             if let e = a.startError, !e.isEmpty { continue } // a failed start counts as stopped
             let s = lookup?(a.machineID, a.sessionID)
             let st = s?.state ?? .offline
             if st == .needsYou || s?.status == .blocked || (s?.pendingInteractions ?? 0) > 0 { return .needsYou }
-            let stopped = st == .unread || st == .idle
-            let error = !(s?.turnError ?? "").isEmpty
-            if error, s?.turnErrorKind == "usage_limit", stopped { limit = true }
-            else if error, stopped, (s?.turnErrorKind == "unrecoverable" || s?.turnErrorCode == "compaction_sealed" ||
+            let stoppedWithError = (st == .unread || st == .idle) && !(s?.turnError ?? "").isEmpty
+            let interruptingError = stoppedWithError && s?.work?.deferred != true
+            if stoppedWithError, s?.turnErrorKind == "usage_limit" { limit = true }
+            else if interruptingError, (s?.turnErrorKind == "unrecoverable" || s?.turnErrorCode == "compaction_sealed" ||
                 unrecoverableLegacy(s?.turnError)) {
                 interrupted = true
             }
@@ -147,7 +157,7 @@ nonisolated enum TodoTriageLogic {
             else if st != .needsYou, st != .unread, s?.work?.phase == "blocked", ["agent", "external", "transient"].contains(s?.work?.on ?? "") {
                 waiting = true
             }
-            else if error, stopped { interrupted = true }
+            else if interruptingError { interrupted = true }
             else if st == .unread { unread = true }
         }
         if interrupted, !working, !waiting, todo.supervision?.state != "parked" { return .interrupted }
@@ -234,16 +244,17 @@ nonisolated enum TodoTriageLogic {
     ///  7. finishedUnseen its delivery is live, not accepted                → Delivered · awaiting review, no timeout
     ///  8. finishedUnseen an agent finished unseen, awaits review, or a done ask → Delivered · awaiting review
     ///  9. prOpen         its PR is open, nothing running                   → PR to merge (however old)
-    ///  9a. seen          rule 8 without supervision, seen since it last moved, no PR open → Done
-    /// 10. stale          a task with no activity for 48 h                  → Shelved
+    /// 10. stale          a task with no activity for 48 h                  → Shelved (before 9a)
+    ///  9a. seen          rule 8 without supervision, seen since it last moved, no PR open → Check and Close, open (#19378)
     /// 11. rest           anything else                                     → Other open
     ///
-    /// Seen (#5707) files only an unsupervised finished turn. A supervised task or an unaccepted live delivery remains
-    /// awaiting review even after the owner opens it (#5732).
+    /// Seen (#5707) files only an unsupervised finished turn, and never in Done: nobody closed it, so the owner checks and
+    /// ticks it (#19378). A supervised task or an unaccepted live delivery remains awaiting review even after the owner
+    /// opens it (#5732).
     static func triage(_ todo: TodoItem, lookup: TodosLogic.SessionLookup?, now: Date, restoredAt: Date? = nil,
-                       superseded: Bool = false, calendar: Calendar = .current) -> TodoTriage {
+                       superseded: Bool = false, calendar: Calendar = .current, view: TodoSummary? = nil) -> TodoTriage {
         let last = lastActivity(todo, lookup: lookup, restoredAt: restoredAt)
-        let status = agentsStatus(todo, lookup: lookup)
+        let status = agentsStatus(todo, lookup: lookup, view: view)
         // Seen files an unsupervised finished turn (#5707), never a task that still needs acceptance (#5732).
         // Acceptance and ordinary closure are already Done; a fresh reported concern leaves Just finished once seen.
         let seen = { (at: Date) in todo.seenAt.map { $0 >= at } ?? false }
@@ -285,14 +296,16 @@ nonisolated enum TodoTriageLogic {
         // Parked open-PR work is not awaiting acceptance; keep it in PR to Merge, matching Android and the web (#5732).
         if finished, (!seen(last) || acceptanceRequired), todo.supervision?.state != "parked" { return at(.justDone, .finishedUnseen) }
         if hasOpenPR(todo, now: now) { return at(.pr, .prOpen) }
-        // seen since it last moved, and no PR waits on the owner; a concern is never Done while open
-        if finished, !concern { return at(.done, .seen) }
+        // rule 10 before 9a: a seen finished turn nobody closed shelves after 48 h without a move, as any task does
         if shelvable(todo, now: now, calendar: calendar), now.timeIntervalSince(last) >= shelveAfter { return at(.shelved, .stale) }
+        // 9a: seen since it last moved, no PR waits on the owner, and nobody closed it: open, for the owner to check and
+        // tick (#19378); a concern is never filed with the finished ones while open
+        if finished, !concern { return at(.check, .seen) }
         return at(.other, .rest)
     }
 
     /// When a to-do the triage filed with the finished ones (Just Finished or Done) finished: the moment its rule reads
-    /// above — its close, its accepting review, its deploy — else its last move (a finished turn the owner has seen since).
+    /// above — its close, its accepting review, its deploy — else its last move.
     /// The Assistant's Finished entry lists what finished less than `justDone` ago, seen or not (#10922; the web's
     /// `finishedAt`). `distantPast` when nothing says.
     static func finishedAt(_ todo: TodoItem, _ t: TodoTriage) -> Date {
@@ -436,13 +449,39 @@ nonisolated enum TodoTriageLogic {
     /// every to-do, so a failed start whose finished work is left out does not wait again.
     static func triageTodos(_ todos: [TodoItem], lookup: TodosLogic.SessionLookup?, now: Date,
                             restored: [String: Date] = [:], quiet: Bool = true, superseded known: Set<String>? = nil,
-                            calendar: Calendar = .current) -> TodoTriageResult {
+                            calendar: Calendar = .current, views: [String: TodoSummary] = [:],
+                            allTodos: [TodoItem]? = nil) -> TodoTriageResult {
         let list = quiet ? todos : todos.filter { !$0.quiet }
         let superseded = known ?? supersededFailedStarts(list)
         var placed: [String: TodoTriage] = [:]
         for td in list {
             placed[td.id] = triage(td, lookup: lookup, now: now, restoredAt: restored[td.id], superseded: superseded.contains(td.id),
-                                   calendar: calendar)
+                                   calendar: calendar, view: views[td.id])
+        }
+        // Roll up active (working or waiting) direct `part_of` subtasks onto open idle parents so they move into Working
+        // even without a server view or when a search/filter hides the child row.
+        let idleParentIDs = Set(list.compactMap { td -> String? in
+            guard !td.isDone, !td.isCancelled, let own = placed[td.id],
+                  (own.section == .other && own.rule == .rest) || (own.section == .shelved && own.rule == .stale) else { return nil }
+            return td.id
+        })
+        if !idleParentIDs.isEmpty {
+            let source = allTodos ?? list
+            var activeChildLast: [String: Date] = [:]
+            for td in source {
+                guard let parentID = td.partOf?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      idleParentIDs.contains(parentID), parentID != td.id,
+                      !td.isDone, !td.isCancelled, !td.id.hasPrefix("todo_od_") else { continue }
+                let tr = placed[td.id] ?? triage(td, lookup: lookup, now: now, restoredAt: restored[td.id],
+                                                 superseded: superseded.contains(td.id), calendar: calendar, view: views[td.id])
+                if tr.section == .working || (td.wait != nil && tr.section != .waiting) {
+                    activeChildLast[parentID] = max(activeChildLast[parentID] ?? .distantPast, tr.last)
+                }
+            }
+            for td in list where idleParentIDs.contains(td.id) {
+                guard let childLast = activeChildLast[td.id], let own = placed[td.id] else { continue }
+                placed[td.id] = TodoTriage(section: .working, rule: .agentRunning, last: max(own.last, childLast))
+            }
         }
         let roots = relatedRoots(list)
         var byRoot: [String: [TodoItem]] = [:]

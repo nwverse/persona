@@ -30,9 +30,11 @@ export function lastDays(days: UsageDay[], n: number): number {
   return days.slice(-n).reduce((s, d) => s + dayTotal(d), 0);
 }
 
-/** The last `days` days (1–371), oldest first, the last today. */
+/** The last `days` days (1–371), oldest first, the last today. An answer without the days fails like a failed request,
+ *  so each caller's failure path runs instead of a read of `undefined` (#20663). */
 export async function fetchUsageDays(days: number): Promise<UsageDays> {
-  const res = await api<{ usage: UsageDays }>(`/usage/days?days=${days}`);
+  const res = await api<{ usage?: UsageDays }>(`/usage/days?days=${days}`);
+  if (!Array.isArray(res?.usage?.days)) throw new Error("usage/days: the answer has no days");
   return res.usage;
 }
 
@@ -165,6 +167,23 @@ export interface UsageHours {
   agents?: UsageAgentShare[];
   total: Omit<UsageDay, "date">;
   stored?: boolean;
+  /** Today against a usual day (#21788): absent from an older hub, without stored history, or with nothing used in the
+   *  7 days before today. */
+  pace?: UsagePace;
+}
+
+/** Today's tokens against the average of the 7 days before today in the user's zone (docs/server/machines.md "Token
+ *  usage history"), every kind as today's tokens. */
+export interface UsagePace {
+  /** Today so far. */
+  today: number;
+  /** The days before's average up to this time of day, whole, and in each hour on the clock (24). */
+  usual_by_now: number;
+  usual_day: number;
+  usual_hours: number[];
+  /** Today's and the days before's average after this time of day. */
+  projected: number;
+  days: number;
 }
 
 /** The last `days` days (1–7) by the hour, oldest first, the last the hour under way. */

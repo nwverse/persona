@@ -36,13 +36,14 @@ No code is renamed for the term. The names that already say "core" mean somethin
 ## The module contract
 
 One manifest concept, with the same field names on every platform: `schema/module.schema.json`. A module's manifest says
-who it is (`id`, `api`, `origin`: `builtin` or `extension`, `title`), what it depends on (`needs`: must be loaded; `wants`:
-used when loaded), and one list per kind of slot it adds to: `feature` (a wire feature flag), `hub_routes`, `mcp_tools`,
-`prompt_sections`, `settings`, `shell_places`, `chat_card_kinds`, `composer_actions`, `chat_accessories`,
-`background_jobs`, `schedules`, `db_migrations`, `i18n_namespaces`, `node_programs`, `channel_kinds`, `frame_handlers` and
-`push_categories`. A module adds nothing it does not declare, and a host refuses a contribution the manifest does not
-name. Where an extension point exists or is filed, the slot uses its name (#13400 to #13403), so built-in modules and
-extensions share one registry shape and a module can later become an extension.
+who it is (`id`, `api`, `origin`: `builtin` or `extension`, `default`: `on` or `off`, omitted means `on`, `title`), what
+it depends on (`needs`: must be loaded; `wants`: used when loaded), and one list per kind of slot it adds to: `feature`
+(a wire feature flag), `hub_routes`, `mcp_tools`, `prompt_sections`, `settings`, `shell_places`, `chat_card_kinds`,
+`composer_actions`, `chat_accessories`, `background_jobs`, `schedules`, `db_migrations`, `i18n_namespaces`,
+`node_programs`, `channel_kinds`, `frame_handlers` and `push_categories`. A module adds nothing it does not declare, and
+a host refuses a contribution the manifest does not name. Where an extension point exists or is filed, the slot uses its
+name (#13400 to #13403), so built-in modules and extensions share one registry shape and a module can later become an
+extension.
 
 **A disabled or excluded module is absent.** That is the contract: its routes answer 404, its tools and feature flags
 are not announced, it runs no loop, its settings keys stay stored but are hidden, and its tables stay. The core without
@@ -57,13 +58,13 @@ yet. A module that declares a slot the host does not serve is not loaded.
 `schema/module-classification.txt` (#13843) is the one list of what is Persona Core and what belongs to a module. It
 classifies every unit as `core` or a module id: each Go package directory under `server/` and `sdk/go/`, each Apple
 directory `apple/<name>`, `apple/Persona/<name>` and `apple/Packages/<name>`, each Gradle project
-`android/settings.gradle.kts` includes, and each directory under `web/src` one and two levels deep. A unit that is a
+`android/settings.gradle.kts` includes, and each directory under `web/src`. A unit that is a
 module's future home gets the module id even while it still lives in a core path (`server/internal/lark` is `lark`), so
 the list shows how far each module is from its own directory.
 
 One line per unit, `<kind> <unit> <core|module id>`, with `module <id>` lines declaring the ids (#13430 section 2 plus
 the modules already built). The most specific line wins. `<dir>/... <id>` gives a whole subtree to a module, and the
-module roots (`server/internal/modules/*/...`, `web/src/modules/*`, `:module:*`) give each directory below them the
+module roots (`server/internal/modules/*/...`, `web/src/modules/*/...`, `:module:*`) give each directory below them the
 module its name says. Core is never inherited: each core unit has its own line, so nothing becomes core without
 someone writing it down. A line may also name a directory deeper than the units (`apple/Persona/Views/Mail mail`).
 
@@ -91,8 +92,8 @@ package. A module may later keep its own prompts in its own tree, under the same
 
 The manager loads modules once, in `assistant.New`, before `New` returns. Core routes are registered first so their real
 patterns reserve the core namespace. Module registration finishes during construction; background jobs start only with
-`Service.Run`. The kernel leaves out a module that is
-switched off, is written for another `api`, is not `builtin`, declares a slot the host does not serve yet, has a feature
+`Service.Run`. The kernel leaves out a module that is switched off, is written for another `api`, is not `builtin`,
+has a `default` other than omitted/`on`/`off`, declares a slot the host does not serve yet, has a feature
 that is not exactly `module.<its own id>`, has a route or tool that conflicts with the core or an already accepted
 module, needs a module that does not load (wherever it stands in the list; a cycle of needs loads none of them), or whose
 `Register` fails. A module registers after the modules it needs and after those it wants that load; otherwise list order
@@ -159,10 +160,13 @@ Because a missing flag means off, every flag a client gates on has to be announc
 - **Every built-in module declares `feature`** (`module.<id>`), also one that registers nothing with the kernel
   (`voice`, `volc`, `mail`): `TestEveryBuiltinModuleAnnouncesItsFlag` in `server/internal/modules/all`. Built out or
   switched off, its flag is gone and the clients hide their half.
-- **Client-only modules** (`modapi.ClientModules`: `glasses`)
+- **Client-only modules** (`modapi.ClientModules`: `glasses`, `knowledge-ui`)
   have no server half, so the manager announces their flags itself. The `modules` settings row switches one off the
   same way (`{"disabled": ["health"]}`), which is how the owner turns a client module off from the hub without a new
-  build. An id leaves the list in the PR that gives the module a server half (`TestNoBuiltinModuleIsListedAsClientOnly`).
+  build. An id leaves the list in the PR that gives the module a server half (`TestNoBuiltinModuleIsListedAsClientOnly`),
+  and joins it when its server half moves to a module of another id: `knowledge-ui`, the knowledge pages Android
+  gates, whose history import became `knowledge-history` (#16266; "Knowledge history import" below). Persona Core alone
+  does not announce the few in `modapi.FullEditionClientModules` (`knowledge-ui`), as it never did before the split.
   A client that starts gating a new module adds its id here in the same PR, or the module disappears on current hubs.
   `scripts/test/test_module_flags.py` (run by `scripts/ci/scripts.sh`) reads the ids the web, Android and Apple modules
   gate and fails on one no hub announces.
@@ -178,14 +182,32 @@ Because a missing flag means off, every flag a client gates on has to be announc
   passes with `persona_core_only` too: the `core-node`, `core-managers` and `core-other` lanes run the whole suite
   with it ("How to build and run the core alone" below).
 - **At run time**: the settings row `modules` (the `settings` table, as every other setting; no state file) holds
-  `{"disabled": ["<id>", …]}`. `persona_settings` lists and reads this row as the `modules` key. A set rejects unknown
-  or duplicate ids (known are the compiled-in modules, the client-only ones of `modapi.ClientModules` and the ones
-  installed extensions may supply, `modapi.ExtensionModules`, on any build) before showing the existing owner approval card; `null` or an empty disabled list
-  restores the default. The manager reads the row once where it starts (`server/internal/assistant/main.go`,
+  `{"disabled": ["<id>", …], "enabled": ["<id>", …]}`. `persona_settings` lists and reads this row as the `modules` key. A set rejects unknown
+  or duplicate ids (known are the compiled-in modules, the client-only ones of `modapi.ClientModules`, the opt-in ones
+  of `modapi.OptInModules` and the ones installed extensions may supply, `modapi.ExtensionModules`, on any build) before
+  showing the existing owner approval card; `null` or empty lists restore the default. Every module is on until
+  `disabled` names it, except an **opt-in** module (whose manifest declares `"default": "off"`, kept in sync with
+  `modapi.OptInModules`: `execution-pools` so core-only builds know the opt-in ids too — checked by
+  `TestManifestDefaultMatchesOptInModules` in `server/internal/modules/all` and `scripts/test/test_module_schema.py`),
+  which is off until `enabled` names it; `enabled` takes only opt-in ids (from `modapi.OptInModules` or any module
+  handed to the kernel with `"default": "off"`), and an id in both lists is refused. A hub that saved execution pools
+  before the module became opt-in (#18707) gets `execution-pools` written into `enabled` at its next start, unless
+  `disabled` names it. The manager reads the row once where it starts (`server/internal/assistant/main.go`,
   `ReadModuleSwitch`) and hands it to `assistant.New` as `Options.ModulesOff`, so the saved change takes effect at the
   next manager start, never as a hot switch in the running process. The manager reads it before it makes the extension
   manager, and the kernel and every provider seam get the same list (below). A built-in module switched off is absent
-  exactly as one left out of the build; a client-only one loses its hub flag, so the clients hide it. There is no settings screen yet; the settings registry of #13395 remains its intended UI home.
+  exactly as one left out of the build; a client-only one loses its hub flag, so the clients hide it. An id in
+  `modapi.ImpliedOff` switches off the modules it names with it (`disabled: ["knowledge-ui"]` is the history import
+  too, `knowledge-history`), evaluated when the row is read (`ModuleSwitch.Off`/`ModuleSwitch.off`, shared by the
+  startup read and the modules HTTP view) and again in `assistant.New`; the stored row keeps what the owner wrote, so
+  an older manager reads it as before.
+- `GET /api/v1/assistant/modules` lets an owner read the saved `enabled` and `disabled` lists, the known
+  opt-in IDs in `opt_in`, and the loaded built-in IDs in `loaded`. The selected Assistant Manager computes
+  `restart_required` by comparing its loaded built-ins with the saved switch evaluated with the current `tasks_kernel`
+  setting for that build. `PUT /api/v1/assistant/modules` takes `{"module":"<id>","state":"enabled"}` and returns the
+  same view. `state` accepts `enabled` or `disabled`. The request sets one override atomically and preserves the other
+  switches.
+  Name the target explicitly with `X-Persona-Manager` for a write. Reads can also use the roster default.
 - **One predicate for the seams** (#14405): `server/internal/moduleswitch`. A module that reaches the core through a
   provider seam (a port its file in a composition root fills in `init`, "Provider seams" below) is switched off by that
   port: the port is a `moduleswitch.Port`, which keeps the provider under the module's id and hands it out (`Get`)
@@ -201,9 +223,10 @@ Because a missing flag means off, every flag a client gates on has to be announc
   call the root's `init` makes must be such a seam. The only calls allowed otherwise are the root's own
   (`kernel.Provide`) and the binary-only ones below; an entry no longer called fails.
 - **Checked on a running hub**: `python3 scripts/ci/core-only-smoke.py --switched-off <ids>` builds by default, starts
-  a hub on a disposable Postgres, writes the row, restarts and checks the ids are gone (the manager's loaded modules,
-  their flags, programs' extensions, connectors, routes) while every other module stays, then clears the row,
-  restarts and checks they return.
+  a hub on a disposable Postgres, checks every module but the opt-in ones is on, writes the row (enabling the opt-in
+  modules the ids leave out), restarts and checks the ids are gone (the manager's loaded modules, their flags,
+  programs' extensions, connectors, routes) while every other module stays, then writes a row that switches nothing
+  off, restarts and checks they return.
 
 What switched off means, by seam (each port follows `Set.On`; a build without the module provides nothing at all):
 
@@ -218,9 +241,11 @@ What switched off means, by seam (each port follows `Set.On`; a build without th
 | `server/internal/botport` | `lark` | No bot client is made: the bot cannot be bound, registered or started |
 | `server/internal/cliport` | `lark` | `lark.cli` is not read (logged at start), the extension host's lark-cli integration is off and the knowledge base's Lark import (`kb.lark_minutes`) logs that and skips its runs |
 | `server/internal/larkhost` | `lark` | The outbound channel port is `larkhost.None`, as without the module; the core's pushes to the chat return `nil` without a log or a retry, and `notify_user`'s copy report records the Feishu copy as `skipped` (told nowhere in its answer) |
-| `server/internal/knowledgeuihost` | `knowledge-ui` | No layer: no `kb_history_*` tool or import, the selection page's chat list answers as a source without history, days carry no sent marks |
+| `server/internal/knowledgeuihost` | `knowledge-history` | No layer: no `kb_history_*` tool or import, the selection page's chat list answers as a source without history; the core-owned `kb.import_checkpoint` still reads host-held consent state, while `kb.sent_markers` is refused without the importer seam; days keep their sent marks (the core's) |
 | `server/internal/healthhost` | `health` | No layer: the intake and items routes answer 404, no `health_intake` tool, no `health_intake` or `health_items` capability, no water reminders |
 | `server/internal/recordinghost` | `recording` | No layer: the recording routes answer 404, no audio socket, room tools, final passes or meeting capabilities |
+| `server/internal/execpoolhost` | `execution-pools` | Off by default (opt-in). No layer: the pool and topology routes answer 404, the pool bus methods and a task's `pool` are refused, no pool caps admission and the hello leaves out `execution_pools` and `execution_pool_reserve`; the saved pools stay stored |
+| `server/internal/node/engineport` | `engines-extra` | `node.info` reports Tern and Rex with `available: false` without invoking external binaries; selecting Tern/Rex returns an error; codex takeover falls back cleanly; core engines keep working |
 | `server/internal/node/imessageport` | `imessage` | The node answers as a computer without Messages; the manager sends it no `connector.*` call and drops `imessage` from the node's built-in programs |
 | `server/internal/node/iphoneport` | `phone-extra` | The node lists no `iphone` program and has none of its methods; the manager drops `iphone` from the node's built-in programs, so it offers and calls no phone control |
 | `server/internal/node/screenport` | `screen-share` | The node offers no screen session: a live screen is the plain relayed stream; the clients hide screen sharing (flag gone) |
@@ -361,6 +386,7 @@ The iMessage connector (`server/internal/modules/imessage`, #13936) is the same 
 the reader of a Mac's Messages runs in that Mac's node. The manager reaches the connector through the contract
 `server/internal/imessagewire` (the id, manager.json's `imessage` section, the `Caller` and its errors, the `Remote`
 interface it drives) and the port `server/internal/extmgr/imessageport`, which `server/internal/modules/all` fills.
+`imessagewire` also holds the reader's page and status shapes (`reader.go`), which the manager decodes.
 The node reaches the module's handler of the hub's `connector.*` RPCs (`imessage.ServeLocal`) through the port
 `server/internal/node/imessageport`, which the node's composition root `server/internal/modules/all/node` fills;
 `server/internal/nodecmd` links that root (it is listed in `testdata/module_roots.txt`, and a root may import either
@@ -405,6 +431,11 @@ needs in its own terms:
 - the built-in program `iphone` (phone control): `server/internal/node/iphoneport` (`Provide`, `Get`, the `Bridge`
   interface of its methods over `proto` types). Without it `node.info` lists no `iphone` program, so the hub offers no
   phone control on that computer, and the program's methods are unknown.
+- optional terminal engines (Tern, Rex): `server/internal/node/engineport` (`Provide`, `Get`, the `Provider`
+  interface). The `engines-extra` module (`server/internal/modules/engines-extra`) supplies `ternhost`/`terncli` and
+  `rexhost`/`rexcli` through `server/internal/modules/all/node/enginesextra.go`; without it or when switched off,
+  `node.info` reports Tern and Rex as unavailable without calling external binaries, selecting Tern or Rex returns an
+  error, and core engines keep working.
 
 Such a module keeps its manager side small: the module's root package (`internal/modules/<id>`) holds only its
 manifest and a `modapi.Module` that registers nothing, and `internal/modules/all` lists it, so a hub announces its flag
@@ -469,7 +500,7 @@ platform compiles cannot hide a violation (`TestModuleGuardsSeeEveryBuild` prove
   conformance suite and the subscription service with the modules' own fixtures, the Health module's water import
   test on the real SQL (`health (test) internal/db`), `recording internal/kb`: the recordings'
   storage (the `kb.Recording` model with its `Engine` and `Store`) stays in the knowledge base until it offers a
-  recording port, and `knowledge-ui internal/kb`: the history import writes into the knowledge base, the core's memory. A declared core-service dependency is a known debt, not a precedent: the assistant, the hub and the
+  recording port, and `knowledge-history internal/kb`: the history import writes into the knowledge base, the core's memory. A declared core-service dependency is a known debt, not a precedent: the assistant, the hub and the
   extension host are never listed.
 - **`TestLibrariesAreLeaves`**: the leaf libraries (`testdata/libraries.txt`) are the core's packages a module may use
   that hold no state and own no feature (localization, the extension SDK, small helpers). Each depends only on the
@@ -643,7 +674,7 @@ manifest declares `feature: module.recording`, which the kernel announces while 
   | Crash recovery of an interrupted upload | Runs when the store opens, as ever |
   | New recordings, uploads, appends, the audio socket, photo upload and deletion, rename, the minutes and recap routes | Gone: the module's routes answer 404 |
   | The minutes, titles and recap lanes, summaries, the sweep of hub transcripts after a prune | Run and do nothing: no model call, no file written |
-  | Stored photos (`GET /api/v1/recordings/{id}/photos` and `GET …/photos/{n}`) | Work: Core's own read-only routes (`assistant/kb_recording_media.go`), the same paths and responses with the module on or off; adding and deleting photos stay the module's |
+  | Stored photos (`GET /api/v1/recordings/{id}/photos` and `GET …/photos/{n}`) | Work: Core's own read-only routes (`assistant/knowledge/kb_recording_media.go`), the same paths and responses with the module on or off; adding and deleting photos stay the module's |
   | Stored audio | No route has ever served it (the chunks are the final pass's input, deleted after it); the chunk files of a recording in flight stay on disk untouched and the module resumes from them |
 
 - **Reader, kept writes and writers** (`docs/plans/plan-kb-recording-port.md`, PR 2): in `server/internal/kb` every
@@ -704,7 +735,7 @@ manifest declares `feature: module.recording`, which the kernel announces while 
   `Hook` gives it to the knowledge base (`kb.Engine.SetRecordingProvider`); without the module the knowledge base
   holds `recordingwire.NoProvider`, a value whose methods do nothing, so no call site checks for the module. The
   assistant's lanes and its retention tick call the rounds through `kb.Engine.RecordingProvider()`
-  (`internal/assistant/kb_lanes.go`, `kb.go`). Before this split the lanes ran whether or not the module was loaded;
+  (`internal/assistant/knowledge/kb_lanes.go`, `kb.go`). Before this split the lanes ran whether or not the module was loaded;
   they now stop with it.
 - **In flight when the module goes**: an upload not complete, minutes or a day recap still `pending`, a hub
   transcription `live` or `finishing` stay as stored. The knowledge base's responses carry a derived
@@ -762,33 +793,60 @@ which the kernel announces while it is loaded (it left `modapi.ClientModules` wi
   remain byte-identical. Module absence also removes `health_strength` from hello and refuses its card buttons, while
   retaining all stored strength data. No additional page route or hub business logic is introduced.
 
-### Knowledge UI
+### Knowledge history import
 
-`knowledge-ui` (`server/internal/modules/knowledge-ui`, Go package `knowledgeui`, #14407) is the knowledge pages'
-pipelines that are not the core's memory (#13430 section 2): the import of the connectors' older chat history
-(`kbhistory`: the `kb_history_plan`, `kb_history_status`, `kb_history_stop` and `kb_history_resume` tools, the driver
-its loop runs, the chat lists of the selection page) and the marks of the lines a knowledge base day shows that the
-owner sent from Persona (`kbsent`, by the sent-as-user ledger). Its manifest declares `feature: module.knowledge-ui`,
-so the flag the clients gate the knowledge pages on is the kernel's to announce, no longer `modapi.ClientModules`'.
+`knowledge-history` (`server/internal/modules/knowledge-history`, Go package `knowledgehistory`, #14407, #16266) is the
+knowledge pages' pipeline that is not the core's memory (#13430 section 2): the import of the connectors' older chat
+history (`kbhistory`: the `kb_history_plan`, `kb_history_status`, `kb_history_stop` and `kb_history_resume` tools, the
+driver its loop runs, and the chat lists of the selection page). Its manifest declares `feature: module.knowledge-history`.
+Until #16266 its id was `knowledge-ui`, and its flag was the one Android gates the whole Knowledge browser on; that
+flag is now a client-only module's (`modapi.ClientModules`), so a full build announces `module.knowledge-ui` whether
+or not the import is in the build or switched on, and installed Android builds keep Knowledge when the import moves
+to an installed provider. Persona Core alone announces neither, as before (`modapi.FullEditionClientModules`);
+whether Knowledge is core on every client is a separate decision (#16266).
+The owner's consent and the checkpoint are the core's since K2 (#16266): the declared domain slice
+`server/internal/kb/historyconsent` (scaffolded with `new_domain_slice.py`, `//persona:layer core`) holds the plan
+entity and its listed chats, the approve/revoke/widen decider, the read-widening rule and back-days cap, the `STOP`
+record and the checkpoint consent decisions; `historyconsentadapt` owns the unchanged `history/plan-<source>.json`
+and `history/STOP` shapes and the core↔record conversions, so existing plans/approvals and hand-written STOP files
+stay readable and a rollback to the built-in driver reads what the slice writes. The module's `kbhistory` bridge
+(`consent.go`) imports the slice and its adapter — the same direct core boundary as its `internal/kb` use, listed in
+`testdata/module_services.txt` — so the consent rules have one definition and nothing is copied into the assistant.
+The assistant hosts the `kb.import_checkpoint` projection (`internal/assistant/knowledge/kb_provider_checkpoint.go`) on the
+core slice; `kb.sent_markers` still rechecks through the module seam until K3–K5 move the driver to an installed
+provider. The marks of the lines a knowledge base day shows that the owner sent from Persona are the core's
+(`server/internal/assistant/kbsent`, K0 of #16266): they read only the sent-as-user ledger and the day files,
+both core data, and the evolution guide keeps reading existing data in the core.
 
 - **The seam**: `server/internal/knowledgeuihost`, as recording's (`Layer`: core -> module; `Host`: module -> core,
-  in the standard library's, the knowledge base's and the contracts' types). `server/internal/modules/all/knowledgeui.go`
-  provides it under `!persona_without_knowledge_ui && !persona_core_only`, through a `moduleswitch.Port`; the assistant makes one layer per manager
+  in the standard library's, the knowledge base's and the contracts' types). `server/internal/modules/all/knowledgehistory.go`
+  provides it under `!persona_without_knowledge_history && !persona_without_knowledge_ui && !persona_core_only` (the
+  old tag still leaves it out), through a `moduleswitch.Port`; the assistant makes one layer per manager
   (`internal/assistant/knowledge_ui.go`, `loadKnowledgeUI`) unless the `modules` row switches it off. The layer keeps
   the import's shared state (one call in flight, the source running, the process's instance); the core keeps the
   loop that wakes it on the knowledge base's schedule (`kbhistory_service.go`), the selection itself and its
   candidates route, which asks the layer for the chats and what each would be read as.
-- **Shared with the core**: the knowledge base (`knowledge-ui internal/kb`, "Guards" above) and the sent-as-user row,
-  `connectorwire.SentAsUser` (`db.SentAsUser` is an alias). Prompts (`mcp/kb_history_*`) and strings stay where
-  they were.
-- **Tests**: the import's and the marks' own tests moved with them (`kbhistory`, `kbsent`); the assistant's tests of
-  the tools, the candidates route and the marked days through the Service stay in `internal/assistant`, read the
-  import's files from the knowledge base's directory and skip without the module (`needsKnowledgeUIModule`).
-- **With the module absent** (`persona_without_knowledge_ui`, `persona_core_only`, or switched off) the four
-  `kb_history_*` tools are not offered and answer as unknown, no import runs, `GET /api/v1/kb/selection/candidates`
-  answers that the source has no history (404) without asking it, a knowledge base day comes without sent marks
-  (`sent_origin` "unavailable"), and `module.knowledge-ui` is not announced (`TestKnowledgeUIFollowsItsModule`). What
-  an import wrote stays in the knowledge base.
+- **The switch**: `disabled: ["knowledge-history"]` switches off the import alone. `disabled: ["knowledge-ui"]`, what an
+  owner wrote before the split, keeps switching off both the pages' flag and the import (`modapi.ImpliedOff`); the
+  stored row is not rewritten (`TestModulesRowKnowledgeUIAlsoSwitchesOffTheHistoryImport`). A row a newer manager saved
+  with `knowledge-history` alone means nothing to an older one: rolled back, that manager runs the import again.
+- **Shared with the core**: the knowledge base (`knowledge-history internal/kb`, "Guards" above) and, since K2, the
+  consent slice (`knowledge-history internal/kb/historyconsent` and its `historyconsentadapt`, plus
+  `internal/domainkit/instant` for the clock value), all listed in `testdata/module_services.txt`. Prompts
+  (`mcp/kb_history_*`) and strings stay where they were.
+- **Tests**: the import's own tests moved with it (`kbhistory`); the assistant's tests of the tools and the
+  candidates route through the Service stay in `internal/assistant`, read the import's files from the knowledge
+  base's directory and skip without the module (`needsKnowledgeUIModule`). The consent slice and its adapter have
+  their own rule hooks and JSON-compatibility tests; the checkpoint projection's module-off behavior is tested in
+  `internal/assistant`. The marks' tests are the assistant's and run in every build.
+- **With the module absent** (`persona_without_knowledge_history`, the legacy `persona_without_knowledge_ui`,
+  `persona_core_only`, or switched off) the four `kb_history_*` tools are not offered and answer as unknown, no
+  import runs, `GET /api/v1/kb/selection/candidates` answers that the source has no history (404) without asking it,
+  and `module.knowledge-history` is not announced (`TestKnowledgeUIFollowsItsModule`). The core-owned
+  `kb.import_checkpoint` still answers from the host-held plan and state (K2,
+  `TestKBProviderCheckpointCoreOwnedWithoutModule`); `kb.sent_markers` answers `permission_denied` without the
+  importer seam until K3–K5. An extension's `kb.day` with `sent.read` keeps its marks, and what an import wrote
+  stays in the knowledge base.
 
 ### Lark
 
@@ -907,6 +965,20 @@ workbench, topics and pushes, about 10k lines) is moving into the `lark` module 
   notes and thread lines are dropped; the chat takes nothing, nothing waits in it, and its records are empty.
   Switched off in the `modules` row it is the same: `larkhost`, `botport` and `cliport` all follow the switch ("The
   switch").
+
+### Weekly review
+
+The weekly review is a built-in module (`server/internal/modules/weekly-review`, #19125; `docs/assistant/weekly-review.md`).
+It was written as a module from its first line, so it reaches the core only through `modapi`:
+
+- **The module owns** its setting's meaning (`assistant.weekly_review`: defaults, validation, card text), the five
+  routes under `/api/v1/weekly-reviews` and `/api/v1/weekly-review/settings`, the `weekly-review` job that prepares the
+  scheduled and requested reviews, and every page's numbers and words.
+- **The core keeps** the stored setting (`Settings.WeeklyReview`, byte for byte), the to-dos and the reply-wait events it
+  reads, and the module's records as settings rows under `weekly_review.`, all behind `modapi.WeeklyReviewPort`
+  (`server/internal/assistant/modules_weekly_review.go`).
+- **With the module absent** the routes answer 404, no review is prepared, `module.weekly-review` is not announced and
+  `assistant.weekly_review` is hidden from persona_settings; the stored setting and the kept reviews stay.
 
 ### How to add a module
 

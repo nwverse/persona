@@ -124,6 +124,7 @@ func (h *Manager) marketRoutesAt(api *http.ServeMux, base string, allow func(w h
 			fail(w, err, "market_failed")
 			return
 		}
+		h.syncAgentSkillsEverywhere(context.WithoutCancel(r.Context())) // the market of an installed package may be back (agent_skills.go)
 		writeJSON(w, marketOut(r, v))
 	}))
 	api.HandleFunc("DELETE "+base+"/markets/{mid}", gate(func(w http.ResponseWriter, r *http.Request) {
@@ -146,6 +147,8 @@ func (h *Manager) marketRoutesAt(api *http.ServeMux, base string, allow func(w h
 		ms.mu.Lock()
 		delete(ms.byID, id)
 		ms.mu.Unlock()
+		// Its packages are no longer the official market's: their skills leave the Agents (agent_skills.go).
+		h.syncAgentSkillsEverywhere(context.WithoutCancel(r.Context()))
 		writeJSON(w, map[string]any{"ok": true})
 	}))
 	api.HandleFunc("PUT "+base+"/markets/{mid}", gate(func(w http.ResponseWriter, r *http.Request) {
@@ -160,6 +163,7 @@ func (h *Manager) marketRoutesAt(api *http.ServeMux, base string, allow func(w h
 			fail(w, err, "market_failed")
 			return
 		}
+		h.syncAgentSkillsEverywhere(context.WithoutCancel(r.Context())) // whether its packages are official may change (agent_skills.go)
 		writeJSON(w, marketOut(r, v))
 	}))
 	api.HandleFunc("POST "+base+"/markets/{mid}/refresh", gate(func(w http.ResponseWriter, r *http.Request) {

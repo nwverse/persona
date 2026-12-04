@@ -1,7 +1,10 @@
+//go:build !assistant_shard || assistant_conversation
+
 package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -12,39 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// relayTries records the once_id of every assistant.send try into conversation to.
-func relayTries(f *fakeHub, to string) *[]string {
-	var ids []string
-	f.mu.Lock()
-	prev := f.onAssistantSend
-	f.onAssistantSend = func(f *fakeHub, p map[string]any) {
-		if prev != nil {
-			prev(f, p)
-		}
-		if p["session_id"] == to {
-			id, _ := p["once_id"].(string)
-			ids = append(ids, id)
-			if _, tied := p["client_msg_id"]; tied {
-				ids = append(ids, "client_msg_id set") // a tied line reads as the owner's own message
-			}
-		}
-	}
-	f.mu.Unlock()
-	return &ids
-}
-
-func triesOf(f *fakeHub, ids *[]string) []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]string(nil), (*ids)...)
-}
-
-func drainingNow(s *Service, id string) bool {
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	return s.relays.draining[id]
-}
 
 // Every try of a queued message goes under one once_id (the node sends an id once), and no client_msg_id; another message
 // has its own id.
@@ -230,6 +200,102 @@ func TestSupervisionRelayInDoubtKeepsItsHoldOnlyWhenItWentIn(t *testing.T) {
 	}
 }
 
+// A logical relay can reach the model before it appears in the manager's first transcript read.
+func TestLogicalSupervisionFinishAfterUnconfirmedSend(t *testing.T) {
+	for _, queued := range []bool{false, true} {
+		for _, state := range []string{"landed", "legacy_echo", "absent", "other_id", "no_id", "owner_paste", "newer_input", "owner_spoke", "turn_ended", "promoted"} {
+			t.Run(fmt.Sprintf("queued=%v/%s", queued, state), func(t *testing.T) {
+				store := &memStore{}
+				s, f := newQuietServiceOn(t, store)
+				ctx := context.Background()
+				at := time.Now()
+				text := prompts.RenderSupervise(prompts.Supervise{Entries: []prompts.SuperviseEntry{{Kind: "review", Title: "Example task"}}})
+				msg := relayMsg{Tool: superviseTool, Text: text, At: at}
+				relayID := relayMsgID("conv1", msg)
+				var sentText string
+				f.mu.Lock()
+				f.onAssistantSend = func(_ *fakeHub, params map[string]any) {
+					if params["once_id"] == relayID {
+						sentText, _ = params["text"].(string)
+					}
+				}
+				f.failAssistant = context.DeadlineExceeded
+				f.mu.Unlock()
+				if queued {
+					s.queueRelay("conv1", msg)
+					t.Cleanup(func() { stopRelayTimer(s, "conv1") })
+					idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
+					drainRelayTest(t, s, idle)
+					stopRelayTimer(s, "conv1")
+				} else if err := s.tryDirectRelay(ctx, "server", "conv1", &msg); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("initial send error = %v", err)
+				}
+				if s.supervising("conv1") {
+					t.Fatal("an unconfirmed delivery is still suppressing pushes")
+				}
+				f.mu.Lock()
+				delivered := sentText
+				f.mu.Unlock()
+				if got := prompts.RelayMessageID(delivered); got != relayID {
+					t.Fatalf("sent relay envelope ID = %q, want %q", got, relayID)
+				}
+				// The node records synthetic IDs as delivery receipts separately
+				// and omits them from current runtime transcript items.
+				var clientID string
+				switch state {
+				case "legacy_echo":
+					clientID = proto.SegmentOnceIDPrefix + relayID
+				case "other_id":
+					delivered = prompts.RelayMessageText(text, msg.source(), relayID+"-different")
+				case "no_id":
+					delivered = prompts.MessageSourceText(text, msg.source())
+				case "owner_paste":
+					delivered = prompts.ProtectUserMessage(delivered)
+				}
+				f.mu.Lock()
+				if state != "absent" {
+					f.items = []proto.Item{
+						{Seq: 1, Role: "user", Kind: proto.KindText, Text: "Earlier owner request"},
+						{Seq: 2, Role: "user", Kind: proto.KindText, TS: at, ClientMsgID: clientID, Text: delivered},
+						{Seq: 3, Role: "system", Kind: proto.KindNotice, Text: "Example runtime notice"},
+					}
+				}
+				if state == "newer_input" {
+					f.items = append(f.items, proto.Item{Seq: 4, Role: "user", Kind: proto.KindText, Text: "Next owner request"})
+				}
+				f.mu.Unlock()
+				if state == "other_id" {
+					if arrived, err := s.relayArrived("server", "conv1", msg); arrived || err != nil {
+						t.Fatalf("a different delivery with the same words confirmed the relay: arrived=%v err=%v", arrived, err)
+					}
+				}
+				switch state {
+				case "owner_spoke":
+					s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "conv1"})
+				case "turn_ended":
+					s.endSupervisionTurn(ctx, "conv1", time.Now(), false)
+				case "promoted":
+					if err := s.promoteSupervision("conv1"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				receipt, err := s.toolSupervisionFinish(ctx, "conv1", json.RawMessage(`{"visibility":"silent","summary":"Checked the example task."}`))
+				if state == "landed" || state == "legacy_echo" {
+					if err != nil || !strings.Contains(receipt, `"visibility":"silent"`) || !s.supervising("conv1") {
+						t.Fatalf("late delivery did not keep its supervision hold: result %q, error %v", receipt, err)
+					}
+					restarted, _ := newQuietServiceOn(t, store)
+					if !restarted.supervising("conv1") {
+						t.Fatal("verified supervision hold was lost on restart")
+					}
+				} else if err == nil {
+					t.Fatalf("%s allowed a silent finish: %s", state, receipt)
+				}
+			})
+		}
+	}
+}
+
 // The same words from another conversation are not this relay's line: a try in doubt stays queued.
 func TestRelayInDoubtSameWordsFromAnotherConversationIsNotIt(t *testing.T) {
 	s, f := newQuietService(t)
@@ -289,41 +355,6 @@ func TestRelayInDoubtLooksAgainBeforeSendingAgain(t *testing.T) {
 	if got := triesOf(f, tries); len(got) != 1 {
 		t.Fatalf("sent %d times, want once: the late line was not looked for first", len(got))
 	}
-}
-
-func drainRelayTest(t *testing.T, s *Service, c proto.Session) {
-	t.Helper()
-	s.drainRelays(c.MachineID, []proto.Session{c})
-	waitFor(t, "the relay drain", func() bool { return !drainingNow(s, c.SessionID) })
-}
-
-func stopRelayTimer(s *Service, to string) {
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	if timer := s.relays.holds[to]; timer != nil {
-		timer.Stop()
-		delete(s.relays.holds, to)
-	}
-}
-
-func advanceRelayLook(t *testing.T, s *Service, to string, looks int) {
-	t.Helper()
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	q := s.relays.st.Queue[to]
-	if len(q) == 0 || q[0].Looks != looks || q[0].TriedAt.IsZero() || q[0].LookAfter.IsZero() {
-		t.Fatalf("want a queued relay waiting after %d checks, got %+v", looks, q)
-	}
-	q[0].LookAfter = time.Now().Add(-time.Second)
-}
-
-func savedRelay(t *testing.T, store *memStore, to string) relayMsg {
-	t.Helper()
-	var state relayState
-	if ok, err := store.Setting(t.Context(), relayKey, &state); !ok || err != nil || len(state.Queue[to]) != 1 {
-		t.Fatalf("read saved relay to %s: found %v, err %v, state %+v", to, ok, err, state)
-	}
-	return state.Queue[to][0]
 }
 
 func TestRelayInDoubtSurvivesManagerAndNodeRestart(t *testing.T) {

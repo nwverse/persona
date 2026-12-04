@@ -30,27 +30,28 @@ nonisolated struct SpaceGroup: Identifiable, Sendable {
     var projectFolder: AgentProjectFolder? = nil
     var index: Int
     var sessions: [Session] // in tab order
+    /// By Project: the folder of agents in no space or workspace, gathered by it (`build`); nil for a space.
+    var looseFolder: String? = nil
     /// The hub project key for whole-space todo links; nil outside a herdr workspace.
     var todoSpace: String? = nil
     var aggregate: SessionListCounts? = nil
     var bounded = false
 
     var headingLabel: String { [name, projectFolder?.qualifier].compactMap { $0 }.joined(separator: " · ") }
+    /// A terminal space its page lists (`SpaceView` finds agents by their space): not By Project's workspace or folder
+    /// groups, nor the agents in no space.
+    var opensAsSpace: Bool { workspaceGroupID == nil && looseFolder == nil && spaceID != "-" && !spaceID.isEmpty }
+    /// The space the hub's space order names this group by (`SpaceOrder`, #19150): the rows' group attribute
+    /// (`space_id`, else `workspace_id`); "" for the computer's agents in no space, By Project's folder groups too.
+    var orderID: String { workspaceGroupID ?? (looseFolder == nil && spaceID != "-" ? spaceID : "") }
 
     static func withProjectFolders(_ groups: [Self], machines: [MachineRef: Machine]) -> [Self] {
         let sharedNames = Dictionary(grouping: groups, by: \.machineRef).mapValues { sameComputer in
             Dictionary(grouping: sameComputer) { $0.name.lowercased() }.filter { $0.value.count > 1 }
         }
         return groups.map { group in
-            guard group.workspaceGroupID != nil || (group.spaceID != "-" && !group.spaceID.isEmpty) else { return group }
-            var counts: [String: Int] = [:]
-            for row in group.sessions {
-                let path = row.workspaceCWD.flatMap { $0.isEmpty ? nil : $0 } ?? row.cwd
-                if !path.isEmpty { counts[path, default: 0] += 1 }
-            }
-            guard let folder = counts.min(by: { left, right in
-                left.value == right.value ? left.key < right.key : left.value > right.value
-            })?.key else { return group }
+            guard group.workspaceGroupID != nil || group.looseFolder != nil || (group.spaceID != "-" && !group.spaceID.isEmpty),
+                  let folder = group.looseFolder ?? mainFolder(group.sessions) else { return group }
             let qualifier = sharedNames[group.machineRef]?[group.name.lowercased()] == nil ? nil
                 : AgentProjectFolder.parentLabel(folder, home: machines[group.machineRef]?.home)
             var withFolder = group
@@ -80,23 +81,64 @@ nonisolated struct SpaceGroup: Identifiable, Sendable {
     /// Its agents that only wait in the background (#6045): counted apart, with a clock (`StateCounts`).
     var waitingInBackground: Int { sessions.filter { $0.waitsInBackground && !$0.isNestedSubtask }.count }
 
+    /// The folder an agent works in: its workspace's, else its own; nil when it says neither.
+    static func folder(_ s: Session) -> String? {
+        let path = s.workspaceCWD.flatMap { $0.isEmpty ? nil : $0 } ?? s.cwd
+        return path.isEmpty ? nil : path
+    }
+
+    /// The folder most of a space's agents work in (ties: the first by name).
+    static func mainFolder(_ sessions: [Session]) -> String? {
+        var counts: [String: Int] = [:]
+        for row in sessions { if let path = folder(row) { counts[path, default: 0] += 1 } }
+        return counts.min { left, right in left.value == right.value ? left.key < right.key : left.value > right.value }?.key
+    }
+
+    /// The directory most of a space's agents run in (ties: the first by name), by their own `cwd` as the shared core
+    /// reads them (it has no `workspace_cwd`): what an agent in no space is matched to (`looseKey`).
+    static func mainCwd(_ sessions: [Session]) -> String? {
+        var counts: [String: Int] = [:]
+        for row in sessions where !row.cwd.isEmpty { counts[row.cwd, default: 0] += 1 }
+        return counts.min { left, right in left.value == right.value ? left.key < right.key : left.value > right.value }?.key
+    }
+
+    /// By Project (#19119): an agent in no space and no workspace (one outside any terminal) belongs to its directory's
+    /// project. It joins the one space on its computer whose main directory that is; otherwise the agents of that
+    /// directory are a group of their own, named after it. They were one group per computer, named after whichever came
+    /// first: the same folder showed twice, and different folders under one name. The shared core groups the same way
+    /// (native/app-core `space_groups`, spec/fixtures/sort `active_space_uses_rank_not_slots`).
+    private static func looseKey(_ s: Session, spaces: [String: String]) -> (key: String, folder: String?) {
+        guard !s.cwd.isEmpty else { return ("\(s.machineRef.path)/-", nil) }
+        if let space = spaces["\(s.machineRef.path)\u{0}\(s.cwd)"] { return (space, nil) }
+        return ("\(s.machineRef.path)/-/\(s.cwd)", s.cwd)
+    }
+
     static func build(_ sessions: [Session], byProject: Bool = false) -> [SpaceGroup] {
         var groups: [String: SpaceGroup] = [:]
+        var loose: [Session] = []
         for s in sessions where s.state.isLive {
             let spaceID = s.spaceID ?? "-"
             let workspace = byProject && (s.spaceID ?? "").isEmpty ? s.workspaceID.flatMap { $0.isEmpty ? nil : $0 } : nil
-            let key = "\(s.machineRef.path)/\(workspace ?? spaceID)"
-            if groups[key] == nil {
-                let todoSpace: String?
-                if let id = s.spaceID, !id.isEmpty {
-                    todoSpace = s.spaceName.flatMap { $0.isEmpty ? nil : $0 } ?? id
-                } else {
-                    todoSpace = nil
-                }
-                groups[key] = SpaceGroup(id: key, machineID: s.machineID, spaceID: spaceID, workspaceGroupID: workspace, group: s.group,
-                                         name: s.spaceName ?? s.folderName, index: s.spaceIndex ?? 0, sessions: [], todoSpace: todoSpace)
+            if byProject && (s.spaceID ?? "").isEmpty && workspace == nil {
+                loose.append(s)
+                continue
             }
-            groups[key]!.sessions.append(s)
+            add(s, key: "\(s.machineRef.path)/\(workspace ?? spaceID)", spaceID: spaceID, workspace: workspace, to: &groups)
+        }
+        if !loose.isEmpty {
+            // A folder two spaces of one computer share is neither's: its agents stay a group of their own.
+            var spaces: [String: String] = [:], shared: Set<String> = []
+            for g in groups.values {
+                guard let path = mainCwd(g.sessions) else { continue }
+                let key = "\(g.machineRef.path)\u{0}\(path)"
+                if spaces[key] != nil { shared.insert(key) } else { spaces[key] = g.id }
+            }
+            for key in shared { spaces[key] = nil }
+            for s in loose {
+                let (key, path) = looseKey(s, spaces: spaces)
+                add(s, key: key, spaceID: "-", workspace: nil, to: &groups)
+                if let path { groups[key]?.looseFolder = path }
+            }
         }
         return groups.values.map { g -> (group: SpaceGroup, priority: Int, sortDate: Date) in
             var g = g
@@ -110,6 +152,20 @@ nonisolated struct SpaceGroup: Identifiable, Sendable {
             return a.sortDate != b.sortDate ? a.sortDate > b.sortDate : a.group.id < b.group.id // one order on every render
         }
         .map(\.group)
+    }
+
+    private static func add(_ s: Session, key: String, spaceID: String, workspace: String?, to groups: inout [String: SpaceGroup]) {
+        if groups[key] == nil {
+            let todoSpace: String?
+            if let id = s.spaceID, !id.isEmpty {
+                todoSpace = s.spaceName.flatMap { $0.isEmpty ? nil : $0 } ?? id
+            } else {
+                todoSpace = nil
+            }
+            groups[key] = SpaceGroup(id: key, machineID: s.machineID, spaceID: spaceID, workspaceGroupID: workspace, group: s.group,
+                                     name: s.spaceName ?? s.folderName, index: s.spaceIndex ?? 0, sessions: [], todoSpace: todoSpace)
+        }
+        groups[key]!.sessions.append(s)
     }
 }
 
@@ -173,22 +229,41 @@ enum DevGrouping: String, CaseIterable, Identifiable {
     }
 }
 
-/// How the Agents list orders its agents (the same menu; remembered): the state first (default), or the latest update
-/// only. Under By Status the sections are the states, so only the rows' order inside them is the time either way.
+/// How the Agents list orders its agents (the same menu): the state first (default), the latest update only, or the
+/// fixed layout of computers, spaces, tabs and panes (#21953, the web's and Android's Fixed Order). Under By Status the
+/// sections are the states, so only the rows' order inside them is the time either way. The hub keeps one choice every
+/// device follows (`AgentsDisplayStore.sort`, #18750); this device's own (`dev.sort`) is for a hub that keeps none.
 enum AgentSort: String, CaseIterable, Identifiable {
-    case state, updated
+    case state, updated, structural
     var id: String { rawValue }
     var title: String {
         switch self {
         case .state: String(localized: "By Status [Chats View 8464f8]")
         case .updated: String(localized: "Recently Updated")
+        case .structural: String(localized: "Fixed Order")
         }
     }
     var symbol: String {
         switch self {
         case .state: Theme.Icon.byState
         case .updated: Theme.Icon.time
+        case .structural: Theme.Icon.fixedOrder
         }
+    }
+
+    /// The hub's word for it (`sort` of `/api/v1/agents/display-settings`): By Status is the hub's `priority`.
+    var hubWord: String {
+        switch self {
+        case .state: "priority"
+        case .updated: "updated"
+        case .structural: "structural"
+        }
+    }
+
+    /// The order a hub's word names; nil for "" (nobody chose one) and a word this app does not know.
+    init?(hubWord: String?) {
+        guard let match = Self.allCases.first(where: { $0.hubWord == hubWord }) else { return nil }
+        self = match
     }
 }
 
@@ -232,10 +307,11 @@ nonisolated enum AgentFilter: String, CaseIterable, Identifiable, Sendable {
     }
     /// A muted agent that is working or finished unread is not counted or listed under Unread / Working (it sits under
     /// Muted); one that needs you still is, the same as the list's order (`AgentListOrder.rank`).
-    func matches(_ s: Session, muted: Bool = false) -> Bool {
+    func matches(_ s: Session, muted: Bool = false, hideAgentIntroducedUnread: Bool = false) -> Bool {
         if let source { return s.source == source }
         if self == .backgroundWaiting { return s.waitsInBackground && !muted }
         guard let state else { return true }
+        if self == .unread && hideAgentIntroducedUnread && s.isAgentIntroduced { return false }
         // One that only waits in the background is not Working (#6045).
         return s.countedState == state && (state == .needsYou || !muted)
     }
@@ -305,6 +381,8 @@ struct ChatsView: View {
     private var newSession: Binding<Bool> { hostedNewSession ?? $showNew }
     @Environment(\.shownTree) private var shownTree
     @Environment(\.builtTree) private var builtTree
+    @Environment(\.foldNavigation) private var foldNav
+    @Environment(\.agentConsoleMode) private var agentConsoleMode
     /// This page's tree is not the one the window shows: one built before, on its way out after a fold or an unfold (or a
     /// new look), which lives on a moment (#2836). The chats asked for are the shown tree's page's to open, and what the
     /// app remembers is left alone: this page took the chat the new one opened again, and opened it where no one saw it.
@@ -636,6 +714,9 @@ struct ChatsView: View {
         #if os(iOS)
         // A phone's drawer: the page under it was replaced, the drawer goes (#6332).
         if let unified, widthClass != .regular, root.value != nil { unified.drawer.close() }
+        if !leaving, unified?.part == .whole {
+            foldNav?.recordSidebarAgent(root.value?.base as? SessionKey, tree: builtTree, shown: shownTree)
+        }
         #endif
         // Back at the conversation or a place: no Agent's page in front, the next launch starts at the conversation.
         if path.isEmpty, !agentsRootInFront, !leaving, takesAgents { AppModel.rememberChat(nil); model.chatSwitched = [:] }
@@ -696,11 +777,13 @@ struct ChatsView: View {
         // Still the same chat a turn later: going back runs onAppear before onChange(path) forgets it (#1868).
         // Not over a personal agent's conversation asked for (#4519): that one is what the app came up for.
         if takesAgents, path.isEmpty, model.openChat == nil, model.openPersonalAgent == nil, model.selectedTab == .chats,
+           (!rootsMode || unified?.root == .conversation),
            let v = AppModel.rememberedChat {
             let request = model.agentsNavigationRevision
             DispatchQueue.main.async {
                 if path.isEmpty, model.openChat == nil, model.openPersonalAgent == nil,
-                   model.selectedTab == .chats, model.agentsNavigationRevision == request,
+                   model.selectedTab == .chats, (!rootsMode || unified?.root == .conversation),
+                   model.agentsNavigationRevision == request,
                    AppModel.rememberedChat == v, !leaving {
                     model.openChat = SessionKey(path: v)
                 }
@@ -743,6 +826,11 @@ struct ChatsView: View {
                 .toolbarVisibility(.hidden, for: .navigationBar)
         } else if ownsTop, listWaits {
             AgentsListPending { listBuilt = true }
+        } else if let agentConsoleMode {
+            VStack(spacing: 0) {
+                AgentConsoleModePicker(mode: agentConsoleMode)
+                agentsList(rows: nil).onAppear { listBuilt = true }
+            }
         } else {
             agentsList(rows: nil).onAppear { listBuilt = true }
         }
@@ -916,6 +1004,8 @@ private struct AgentsList: View {
     @State private var startingWorktree: HostWorkspace?
     @State private var startingProject: AgentProjectFolder?
     @State private var renamingWorktree: HostWorkspace?
+    /// The Orca worktree whose Delete Worktree… sheet is open (#17056).
+    @State private var deletingWorktree: WorktreeDeletionTarget?
     /// iPhone Duo's bars down the side: the shell's bar is the side rail, and the list needs no room for it at its top.
     @Environment(\.shellRailEdge) private var railEdge
     static let emptyMessage = String(localized: "Start an agent on any of your computers, then follow it live and take over from your phone.")
@@ -967,7 +1057,9 @@ private struct AgentsList: View {
     @StoredValue("dev.grouping") private var storedGrouping: DevGrouping = .standard // by repository first (#2108)
     /// The grouping in use (`DevGrouping.resolved`).
     private var grouping: DevGrouping { agentConsole ? .machine : DevGrouping.resolvedNow(storedGrouping) }
-    @StoredValue("dev.sort") private var sort: AgentSort = .state
+    @StoredValue("dev.sort") private var storedSort: AgentSort = .state
+    /// The order in use: the hub's where it keeps one (#21953), else this device's (`AgentSort`).
+    private var sort: AgentSort { model.isDemo ? storedSort : model.hub?.agentsDisplay.sort ?? storedSort }
     /// Opt-in By Repository toggle (#14607): off by default, aligned with Android and Web.
     @StoredValue("dev.showEmptyWorkspaces") private var showEmptyWorkspaces = false
     /// Compact List: one line per agent.
@@ -1016,6 +1108,8 @@ private struct AgentsList: View {
     /// Under a quick filter, the agents it showed stay until it is chosen again: one opened from Unread is seen now
     /// but keeps its place, so the next one is still right below it.
     @State private var kept = Set<SessionKey>()
+    /// Per-visit inline toggle inside Unread to temporarily reveal hidden agent-introduced sessions.
+    @State private var showHiddenAgentIntroduced = false
     @State private var expandedQuiet = Set<String>()
     @State private var expandedIdle = Set<String>()
     /// The agents whose Subtasks are open (`CodexTasks`), and, searching, those whose found subtasks were folded.
@@ -1135,7 +1229,9 @@ private struct AgentsList: View {
                      pinnedOnly: pinnedOnly, showEmptyWorkspaces: showEmptyWorkspaces, hub: hubFilter, multiHub: model.isMultiHub, kept: kept,
                      held: model.heldInList, heldJustFinished: model.heldJustFinished, heldSeen: heldSeen, preferences: preferences,
                      pagedGroups: Set(model.sessionLists.lists.filter { $0.value.paged }.keys),
-                     listQuery: listQuery, sideFold: model.sideFoldGroups)
+                     listQuery: listQuery, sideFold: model.sideFoldGroups, spaceOrders: model.sessionLists.spaceOrders,
+                     hideAgentIntroducedUnreadGroups: model.hideAgentIntroducedUnreadGroups,
+                     revealAgentIntroducedUnread: showHiddenAgentIntroduced)
     }
 
     private func listProjection() -> AgentListProjection {
@@ -1309,6 +1405,7 @@ private struct AgentsList: View {
                                    },
                                    onMachines: { openFromList(MachineListRoute()) },
                                    onTerminals: { openFromList(TerminalsRoute()) },
+                                   onArchived: { openFromList(ArchivedAgentsRoute()) },
                                    showingHidden: showHiddenDirectories,
                                    toggleHidden: { showHiddenDirectories.toggle() })
         let _ = rowActions.update(rename: { renamingSession = $0 }, close: { closingSession = $0 }, linkTodo: { linkingSession = $0 },
@@ -1339,7 +1436,10 @@ private struct AgentsList: View {
         // update, so the list keeps its identity and state. `MainPagesStackTests` measures the page.
         observedAgentList(
             AnyView(agentList(base: base, filtered: filtered, unpinned: unpinned, pinnedAgents: pinnedAgents,
-                              needsYou: needsYou, unreadShown: unreadShown, active: active, quiet: quiet,
+                              needsYou: needsYou, unreadShown: unreadShown,
+                              agentIntroducedUnreadCount: projection.agentIntroducedUnreadCount,
+                              hiddenAgentIntroducedUnreadCount: projection.hiddenAgentIntroducedUnreadCount,
+                              active: active, quiet: quiet,
                               tree: tree, byHost: byHost, hasSearchResults: projection.hasSearchResults,
                               holdsSeen: !projection.heldSeen.isEmpty)),
             base: base, interactions: interactions, quiet: quiet, matching: matching, needsSeen: projection.needsSeen)
@@ -1369,7 +1469,8 @@ private struct AgentsList: View {
     // Opaque helper boundaries keep the same List/modifier tree while allowing
     // the minimum compiler to solve each expression independently.
     private func agentList(base: [Session], filtered: [Session], unpinned: [Session], pinnedAgents: [Session],
-                           needsYou: [AgentsNeedsYou.Row], unreadShown: [SessionKey], active: [SpaceGroup], quiet: [SpaceGroup],
+                           needsYou: [AgentsNeedsYou.Row], unreadShown: [SessionKey], agentIntroducedUnreadCount: Int, hiddenAgentIntroducedUnreadCount: Int,
+                           active: [SpaceGroup], quiet: [SpaceGroup],
                            tree: [RepoTree.Host], byHost: Bool, hasSearchResults: Bool, holdsSeen: Bool) -> some View {
         List {
             // The Sidebar layout (#6332): the pages and Persona's chats first, as the web sidebar has them over its Agents.
@@ -1429,16 +1530,10 @@ private struct AgentsList: View {
             if showingHighlights {
                 highlightsContent(base: base)
             } else {
-                if !needsYou.isEmpty && query.isEmpty {
-                    listSection {
-                        ForEach(needsYou) { row in needsYouRow(row).modifier(NeedsAnchor(unified: unified)) }
-                    } header: {
-                        SectionHeader(title: StateName.needsYou.text, count: needsYou.count, tone: StatusPalette.needsYou)
-                            .searchTraceMark("needs")
-                            .modifier(NeedsAnchor(unified: unified))
-                    }
-                    .id(UnifiedSidebar.needsAnchor)
-                }
+                // By Status draws it after its Error section, in the phases' order (#19617); every other grouping first.
+                if grouping != .state { needsYouSection(needsYou) }
+
+                if quick == .unread && agentIntroducedUnreadCount > 0 { AgentIntroducedUnreadSection(count: agentIntroducedUnreadCount, hiddenCount: hiddenAgentIntroducedUnreadCount, showing: $showHiddenAgentIntroduced, selectedHub: selectedHub, compact: compact, floating: floating) }
 
                 if quick == .unread && !unreadShown.isEmpty {
                     Section {
@@ -1504,7 +1599,7 @@ private struct AgentsList: View {
                 } else if grouping == .direction {
                     directionSections(unpinned.filter { $0.state.isLive })
                 } else if grouping == .state {
-                    stateSections(unpinned.filter { $0.state.isLive })
+                    stateSections(unpinned.filter { $0.state.isLive }, needsYou: needsYou)
                 } else if grouping == .machine {
                     machineSections(unpinned.filter { $0.state.isLive })
                 } else if grouping == .app {
@@ -1684,6 +1779,7 @@ private struct AgentsList: View {
                 await model.refresh()
             }
         }
+        .modifier(DeleteWorktreePrompt(target: $deletingWorktree, catalog: workspaceCatalog))
         .confirmClose($closingSession)
         .confirmDeleteSession($deletingSession)
         .nodeActionPrompts()
@@ -1724,7 +1820,7 @@ private struct AgentsList: View {
         // What this visit showed as Unread or Just finished: each keeps that place once seen, here or elsewhere (#12514);
         // noted again when rows that are read stay is chosen once more (the list's rows have not changed since).
         let noted: [SessionKey: AgentListOrder.Held] = model.seenRows == .stay ? needsSeen : [:]
-        let list = AnyView(sheets)
+        let queryObserved = AnyView(AnyView(sheets)
         .task(id: listQuery) {
             paginationArmed = false
             if !query.isEmpty { try? await Task.sleep(for: .milliseconds(250)) }
@@ -1732,7 +1828,12 @@ private struct AgentsList: View {
             await model.sessionLists.select(listQuery, hub: selectedHub, model: model)
         }
         .task(id: hubFilter) { await model.sessionLists.select(listQuery, hub: selectedHub, model: model) }
-        .onChange(of: matching) { _, now in kept.formUnion(now) }
+        .onChange(of: matching) { _, now in
+            // Mark All as Seen lets its rows go while the hub acknowledges them one at a time (#22027).
+            kept = AgentListProjection.keptAfterMatchingChange(kept, matching: now, batchSeenPending: model.batchSeenPending)
+        }
+        .onChange(of: showHiddenAgentIntroduced) { _, _ in if quick == .unread { kept = matching } }
+        .onChange(of: model.hideAgentIntroducedUnreadGroups) { _, _ in if quick == .unread { kept = matching } }
         .onChange(of: noted, initial: true) { _, now in model.noteShownUnseen(now) }
         .onChange(of: query.isEmpty, initial: true) { _, empty in feed.searching = !empty }
         .onChange(of: grouping, initial: true) { _, mode in feed.recent = mode == .recent }
@@ -1740,6 +1841,8 @@ private struct AgentsList: View {
         .onChange(of: searching) { _, now in SearchTrace.shared.note("searching \(now)") }
         .onChange(of: query) { _, now in SearchTrace.shared.note("query '\(now)'") }
         #endif
+        )
+        let filterObserved = AnyView(AnyView(queryObserved)
         .onChange(of: machineFilter) { _, _ in kept = []; releaseSeenRows() }
         .onChange(of: hubFilter) { _, _ in releaseSeenRows() }
         .onChange(of: model.agentsHighlightsEnabled) { was, now in
@@ -1747,7 +1850,8 @@ private struct AgentsList: View {
         }
         .onChange(of: highlights.isUnsupported) { _, unsupported in
             if unsupported { storedHighlightsSelected = false }
-        }
+        })
+        let list = AnyView(AnyView(filterObserved)
         // Narrowed to one hub, another one made current (#11657): a computer of the hub before is not on this list, also
         // when the switch was made while the list was not there.
         .modifier(MachineFilterFollowsHub(hubFilter: hubFilter, machineFilter: $machineFilter))
@@ -1771,7 +1875,7 @@ private struct AgentsList: View {
             if showingHighlights { highlights.setHeld(phase != .idle) }
         }
         // Another section in front (the page stays in the window behind it, `MacPageStack`).
-        .background { PageFrontWatcher { front in feed.hold.set(.behind, !front) } }
+        .background { PageFrontWatcher { front in feed.hold.set(.behind, !front) } })
         // The row being read, brought back when a change took it off screen (`ReaderAnchor.reveal`). Around a local:
         // the chain above in a closure is type-checked with all of it.
         return ScrollViewReader { proxy in
@@ -1829,7 +1933,8 @@ private struct AgentsList: View {
         Haptics.tap()
         storedHighlightsSelected = false
         quick = f
-        kept = Set(base.filter { f != .all && f.matches($0, muted: model.isMuted($0)) }.map(\.key))
+        if f != .unread { showHiddenAgentIntroduced = false }
+        kept = Set(base.filter { f != .all && f.matches($0, muted: model.isMuted($0), hideAgentIntroducedUnread: f == .unread && !showHiddenAgentIntroduced && model.hidesAgentIntroducedUnread(for: $0)) }.map(\.key))
         releaseSeenRows()
     }
 
@@ -2293,8 +2398,8 @@ private struct AgentsList: View {
     @ViewBuilder private func slotRowDrawn(_ s: Session, time: AgentTime?, context: Bool, inStateSection: Bool, cardLast: Bool?, showHost: Bool = false,
                                            pane: TabPanes.Role? = nil, open: Bool = false, highlightReason: String? = nil,
                                            highlightPinned: Bool = false, hideTodoTag: Bool = false, forHighlights: Bool = false) -> some View {
-        // herdr is where most agents run: only the others name their host
-        let host = showHost ? s.hostKind.flatMap { $0 == "herdr" ? nil : $0 } : nil
+        // herdr is where most agents run: only the others name their host, by its name ("Orca", never `orca`, #17056)
+        let host = showHost ? s.hostKind.flatMap { $0 == "herdr" ? nil : MachineEngine.displayName($0) } : nil
         let sideUnread = unreadSideSummary(for: s)
         let preferTab = model.prefersHerdrTabName(for: s)
         let pendingTitle = model.pendingAgentTitle(s.key)
@@ -2456,6 +2561,8 @@ private struct AgentsList: View {
                     .modifier(TouchHeight())
             }
             .buttonStyle(.plain)
+            // Where the header is a row (folded, the floating styles) a long press reaches it: the ⋯'s menu (#19119).
+            .contextMenu { spaceLongPressMenu(g) }
             .accessibilityIdentifier("agents.space")
             TodoSpaceTag(group: g) { todoID in openFromList(TodoDetailRoute(id: todoID)) }
             if let folder = availableProjectFolder(g) {
@@ -2472,8 +2579,7 @@ private struct AgentsList: View {
             }
             if g.workspaceGroupID == nil {
                 Menu {
-                    SpaceHeaderMenu(group: g, isMuted: model.isMuted, rename: { renamingSpace = g }, open: { openFromList(SpaceRoute(id: g.id)) },
-                                    linkTodo: { linkingSpace = g }).equatable()
+                    spaceMenu(g)
                 } label: {
                     headerMenuLabel
                 }
@@ -2484,6 +2590,27 @@ private struct AgentsList: View {
             }
         }
         .task(id: spaceScope(g)) { await model.sessionLists.loadCounts(spaceScope(g)) }
+    }
+
+    /// A space's ⋯ (`SpaceHeaderMenu`); By Project's workspace groups have none.
+    @ViewBuilder private func spaceMenu(_ g: SpaceGroup) -> some View {
+        if g.workspaceGroupID == nil {
+            SpaceHeaderMenu(group: g, isMuted: model.isMuted, rename: { renamingSpace = g }, open: { openFromList(SpaceRoute(id: g.id)) },
+                            linkTodo: { linkingSpace = g }).equatable()
+        }
+    }
+
+    /// The long press on a space's header or on its Idle Spaces row (#19119): New Agent there, then the ⋯'s items. It
+    /// had only New Agent, and only while that could start, so most idle rows took a long press without a menu.
+    @ViewBuilder private func spaceLongPressMenu(_ g: SpaceGroup) -> some View {
+        if let folder = availableProjectFolder(g) {
+            Button {
+                startingProject = folder
+            } label: {
+                Label("New Agent in \(g.headingLabel)", systemImage: Theme.Icon.add)
+            }
+        }
+        spaceMenu(g)
     }
 
     private func availableProjectFolder(_ group: SpaceGroup) -> AgentProjectFolder? {
@@ -2514,21 +2641,17 @@ private struct AgentsList: View {
                         }
                     } else {
                         quietRow(g, namesMachine: namesMachine, repo: false, selected: false)
-                            .contextMenu {
-                                if let folder = availableProjectFolder(g) {
-                                    Button {
-                                        startingProject = folder
-                                    } label: {
-                                        Label("New Agent in \(g.headingLabel)", systemImage: Theme.Icon.add)
-                                    }
-                                }
-                            }
                     }
                 }
             } header: {
                 SectionHeader(title: title, count: groups.count, tone: StatusPalette.idle)
             }
         }
+    }
+
+    /// An Idle Spaces row's long press, on its own row (not its opened agents'); Idle Repositories' rows have none.
+    @ViewBuilder private func quietMenu(_ g: SpaceGroup, repo: Bool) -> some View {
+        if !repo { spaceLongPressMenu(g) }
     }
 
     @ViewBuilder private func quietRow(_ g: SpaceGroup, namesMachine: Bool, repo: Bool, selected: Bool) -> some View {
@@ -2548,6 +2671,7 @@ private struct AgentsList: View {
                 ForEach(TabPanes.grouped(ordered(g.sessions))) { s in slotRow(s, pane: roles[s.key]) }
             } label: {
                 QuietSpaceRow(group: g, machine: machine(g.machineRef), showMachine: namesMachine, repo: repo)
+                    .contextMenu { quietMenu(g, repo: repo) }
             }
             .accessibilityAddTraits(selected ? .isSelected : [])
             if open {
@@ -2980,7 +3104,7 @@ private struct AgentsList: View {
         AgentRowMenu(key: s.key, pinned: model.isPinned(s.key), muted: model.isMuted(s), looping: s.loop != nil,
                      live: s.state.isLive, terminal: s.canTerminal, renamable: s.canRename, closable: s.canClose,
                      attachable: s.canAttach, deletable: s.canDelete,
-                     paneActions: NodeMenu.offersPaneActions(s), actions: rowActions)
+                     paneActions: NodeMenu.paneItems(s), actions: rowActions)
     }
     #endif
 
@@ -2992,15 +3116,17 @@ private struct AgentsList: View {
             let open: (HostWorkspace) -> Void = { target in
                 if target.key == worktree.workspace?.key { openWorktree(worktree) } else { openWorktree(target) }
             }
+            let hasChildren = workspaceCatalog.workspaces.contains { $0.parentKey == target.key }
             #if os(iOS)
-            WorktreeSidebarMenu(workspace: target, parent: parent, sessions: direct, agent: agent, handlers: rowActions,
+            WorktreeSidebarMenu(workspace: target, parent: parent, sessions: direct, agent: agent, hasChildren: hasChildren,
+                                handlers: rowActions,
                                 open: open, newSession: { startingWorktree = $0 }, newChild: { creatingChild = $0 },
-                                rename: { renamingWorktree = $0 }).equatable()
+                                rename: { renamingWorktree = $0 }, delete: { deletingWorktree = WorktreeDeletionTarget($0) }).equatable()
             #else
-            WorktreeSidebarMenu(workspace: target, parent: parent, sessions: direct, agent: agent,
+            WorktreeSidebarMenu(workspace: target, parent: parent, sessions: direct, agent: agent, hasChildren: hasChildren,
                                 menus: direct.map(workspaceAgentMenu),
                                 open: open, newSession: { startingWorktree = $0 }, newChild: { creatingChild = $0 },
-                                rename: { renamingWorktree = $0 }).equatable()
+                                rename: { renamingWorktree = $0 }, delete: { deletingWorktree = WorktreeDeletionTarget($0) }).equatable()
             #endif
         }
     }
@@ -3039,7 +3165,8 @@ private struct AgentsList: View {
     // MARK: By state / by machine
 
     private var order: AgentListOrder {
-        AgentListOrder(isPinned: model.isPinned, isMuted: model.isMuted, byRank: quick == .all && sort == .state, held: model.heldInList,
+        AgentListOrder(isPinned: model.isPinned, isMuted: model.isMuted, byRank: quick == .all && sort == .state,
+                       inLayout: quick == .all && sort == .structural, held: model.heldInList,
                        heldJustFinished: model.heldJustFinished, heldSeen: heldSeen)
     }
     /// The rows seen during this visit that keep their place (#12514): none when seen rows leave with their chat.
@@ -3075,11 +3202,27 @@ private struct AgentsList: View {
         return model.sessionLists.stateCounts?[filter] ?? 0
     }
 
+    /// The Needs You section: one row per session that waits for the user, its cards under it (`AgentsNeedsYou`), the
+    /// questions and approvals answered in place. Not while searching.
+    @ViewBuilder private func needsYouSection(_ needsYou: [AgentsNeedsYou.Row]) -> some View {
+        if !needsYou.isEmpty && query.isEmpty {
+            listSection {
+                ForEach(needsYou) { row in needsYouRow(row).modifier(NeedsAnchor(unified: unified)) }
+            } header: {
+                SectionHeader(title: StateName.needsYou.text, count: needsYou.count, tone: StatusPalette.needsYou)
+                    .searchTraceMark("needs")
+                    .modifier(NeedsAnchor(unified: unified))
+            }
+            .id(UnifiedSidebar.needsAnchor)
+        }
+    }
+
     /// A section per phase (`AgentListOrder.section`), its rows by the view's rank; Idle starts folded, it is the long
     /// tail, and its header is its one fold: no "N more idle" row inside it as well (2026-10-31: it took two taps where
     /// the other states take one). Error, Done and Idle rows say their reason under the phase; Needs You and Working
-    /// ones need no word, the section says it.
-    @ViewBuilder private func stateSections(_ live: [Session]) -> some View {
+    /// ones need no word, the section says it. The Needs You section (`needsYouSection`) comes right after Error, as the
+    /// phases go (#19617): what stopped first, then what waits for the owner.
+    @ViewBuilder private func stateSections(_ live: [Session], needsYou: [AgentsNeedsYou.Row]) -> some View {
         let order = self.order
         let byRank = Dictionary(grouping: live, by: order.section)
         let buckets = Self.stateTitles.enumerated().map { i, t in (key: t.key, title: t.title, rows: byRank[i] ?? [], tint: t.tint) }
@@ -3108,6 +3251,7 @@ private struct AgentsList: View {
                 }
                 .listSectionSpacing(isFolded(id) ? .custom(0) : .default)
             }
+            if b.key == AgentPhaseSection.error.key { needsYouSection(needsYou) }
         }
     }
 
@@ -3175,7 +3319,7 @@ private struct AgentsList: View {
         .accessibilityIdentifier("agents.clearSeen")
     }
 
-    /// One section per todo, its agents ordered; agents opened by hand in the terminal go into "Started Manually", the other
+    /// One section per todo, its agents ordered; agents opened by hand (terminal or Orca) go into "Started Manually", the other
     /// unassigned ones into "Unassigned": each folded by default, open while one of them needs you or nothing is above it
     /// (`TodoAgentGroup.folded`), and listed while empty when nothing narrows the list, to say what it would hold (#6458).
     @ViewBuilder private func todoSections(_ live: [Session]) -> some View {
@@ -3578,6 +3722,7 @@ private struct AgentsList: View {
                 .modifier(ButtonRowLabel(edges: CompactList.rowInsets))
         }
         .buttonStyle(.plain)
+        .contextMenu { quietMenu(g, repo: repo) }
         .modifier(ButtonRowInsets(edges: CompactList.rowInsets))
         .listRowBackground(selected ? treeBackground(true) : nil)
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -3684,6 +3829,7 @@ private struct AgentsList: View {
             QuietSpaceCardHead(group: g, machine: machine(g.machineRef), showMachine: namesMachine, open: open, repo: repo, selected: selected)
         }
         .buttonStyle(.plain)
+        .contextMenu { quietMenu(g, repo: repo) }
         .listRowInsets(EdgeInsets(top: Theme.Space.xs, leading: Theme.Space.page, bottom: open ? 0 : Theme.Space.xs, trailing: Theme.Space.page))
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
@@ -3712,6 +3858,7 @@ private struct AgentsList: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .contextMenu { quietMenu(g, repo: repo) }
         .listRowInsets(Self.capsuleInsets)
         .listRowBackground(Color.clear)
         .listRowSeparator(.hidden)
@@ -4783,7 +4930,7 @@ struct StateCounts: View {
     @Environment(\.compactList) private var compact
 
     /// "3 need you, 12 working, 35 unread, 4 idle" for VoiceOver (and the UI tests).
-    static func spoken(_ group: SpaceGroup) -> String {
+    nonisolated static func spoken(_ group: SpaceGroup) -> String {
         let waiting = group.waitingInBackground
         let idle = group.count(.idle) + group.count(.unknown) - waiting
         return ([AgentState.needsYou, .working, .unread].compactMap { st in group.count(st) > 0 ? String(localized: "\(group.count(st)) \(st.label)") : nil }
@@ -4879,15 +5026,24 @@ struct TimeBesideOrUnder<Words: View, Time: View>: View {
     }
 }
 
-/// Where an agent was opened (#2526): Lark Group (botmux; a tap opens its Feishu topic) or Terminal (herdr), each on its own
-/// tint. A small chip under the row's time, so the title keeps its whole line (#3043).
+/// Where an agent was opened (#2526): Lark Group (botmux; a tap opens its Feishu topic) or In a Tab (a terminal engine's
+/// pane), each on its own tint, or Desktop App (an Orca chat, #17056) as a neutral chip. A small chip under the row's
+/// time, so the title keeps its whole line (#3043).
 struct SourceLabel: View {
     var source: SessionSource
     var link: URL?
     @Environment(\.openURL) private var openURL
 
+    private var look: Chip.Look {
+        switch source {
+        case .feishu: .tint(Theme.sourceFeishu)
+        case .terminal: .tint(Theme.sourceTerminal)
+        case .desktop: .neutral
+        }
+    }
+
     var body: some View {
-        let chip = Chip(text: source.label, look: .tint(source == .feishu ? Theme.sourceFeishu : Theme.sourceTerminal), compact: true)
+        let chip = Chip(text: source.label, look: look, compact: true)
         if source == .feishu, let link {
             Button { openURL(link) } label: { chip }
                 .buttonStyle(.plain)
@@ -5679,7 +5835,7 @@ private struct RenameSpaceAlert: ViewModifier {
                     if let g = group { Task { await model.renameSpace(g, to: name) } }
                 }
             } message: {
-                Text(SpaceRenameForm.note(group))
+                if let note = SpaceRenameForm.note(group) { Text(note) }
             }
             .onChange(of: group?.id) { _, _ in name = group?.name ?? "" }
     }
@@ -5715,7 +5871,7 @@ private struct RenameSessionAlert: ViewModifier {
             } message: {
                 if let session {
                     if unified {
-                        Text(SessionRenameForm.unifiedNote)
+                        Text(SessionRenameForm.unifiedNote(session))
                     } else if SessionRenameForm.showsTab(session) {
                         Text(SessionRenameForm.tabNote(session))
                     }
@@ -5778,6 +5934,7 @@ private struct AgentsDestinations: ViewModifier {
             .navigationDestination(for: MachineRoute.self) { r in MachineSpacesView(ref: r.ref).splitDetailPage() }
             .navigationDestination(for: MachineListRoute.self) { _ in MachinesView().splitDetailPage() }
             .navigationDestination(for: TerminalsRoute.self) { r in TerminalsView(only: r.machine).splitDetailPage() }
+            .navigationDestination(for: ArchivedAgentsRoute.self) { _ in ArchivedAgentsView(deps: .shared).splitDetailPage() }
             .navigationDestination(for: MachineDetailRoute.self) { r in MachineDetailView(ref: r.ref).splitDetailPage() }
             .navigationDestination(for: MachineUsageMapRoute.self) { r in UsageMapView(route: r).splitDetailPage() }
             .navigationDestination(for: PersonalAgentsRoute.self) { _ in PersonalAgentListView().splitDetailPage() }

@@ -50,6 +50,24 @@ func TestReleaseCheckNextNothingServed(t *testing.T) {
 	}
 }
 
+func TestReleaseCheckNextRequiresServedPathAndFlags(t *testing.T) {
+	served := filepath.Join(t.TempDir(), "missing.json")
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"check-next", "--manifest=served.json", "--build", "202001010000", "--commit", "abc"}, "usage: personad release check-next <served latest.json> --build N --commit C"},
+		{[]string{"check-next", "--commit=abc", "--build", "202001010000"}, "usage: personad release check-next <served latest.json> --build N --commit C"},
+		{[]string{"check-next", served, "--commit", "abc"}, "--build"},
+		{[]string{"check-next", served, "--build", "209901010000"}, "--commit"},
+	} {
+		var ue usageError
+		if err := runRelease(tc.args); !errors.As(err, &ue) || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%v: want usageError containing %q, got %v", tc.args, tc.want, err)
+		}
+	}
+}
+
 // An argument left after the flags is a usage mistake: flag parsing stops there and would drop the flags after it.
 func TestReleaseRefusesStrayArguments(t *testing.T) {
 	served := filepath.Join(t.TempDir(), "missing.json")
@@ -64,18 +82,29 @@ func TestReleaseRefusesStrayArguments(t *testing.T) {
 	}
 }
 
-// manifest without --dir or --out is a usage mistake naming the flag, before anything is read or written.
+// manifest without --dir, --build, --commit or --out is a usage mistake naming the flag, before anything is read or written.
 func TestReleaseManifestNeedsDirAndOut(t *testing.T) {
+	served := filepath.Join(t.TempDir(), "missing.json")
 	for _, tc := range []struct {
 		args []string
 		flag string
 	}{
 		{[]string{"manifest", "--out", "o", "--build", "209901010000", "--commit", "abc"}, "--dir"},
 		{[]string{"manifest", "--dir", "d", "--build", "209901010000", "--commit", "abc"}, "--out"},
+		{[]string{"manifest", "--dir", "d", "--out", "o", "--commit", "abc"}, "--build"},
+		{[]string{"manifest", "--dir", "d", "--out", "o", "--build", "209901010000"}, "--commit"},
+		{[]string{"manifest", "--dir", "d", "--out", "o", "--build", "209901010000", "--commit=--all"}, "--commit"},
+		{[]string{"check-next", served, "--build", "209901010000", "--commit=--all"}, "--commit"},
 	} {
 		var ue usageError
 		if err := runRelease(tc.args); !errors.As(err, &ue) || !strings.Contains(err.Error(), tc.flag) {
 			t.Fatalf("%v: want a usage error naming %s, got %v", tc.args, tc.flag, err)
+		}
+	}
+	for _, args := range [][]string{{"help", "extra"}, {"-h", "extra"}, {"--help", "extra"}} {
+		var ue usageError
+		if err := runRelease(args); !errors.As(err, &ue) {
+			t.Fatalf("release %v: want usageError, got %v", args, err)
 		}
 	}
 }

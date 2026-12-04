@@ -268,12 +268,15 @@ func queueCall(state *State, scope Scope, method string, params json.RawMessage,
 					return nil, ErrConflict
 				}
 				delete(copy.Queues[in.Key], in.ID)
+				if len(copy.Queues[in.Key]) == 0 {
+					delete(copy.Queues, in.Key)
+				}
 				return map[string]bool{"deleted": true}, nil
 			}
 			if job.State != "leased" || job.Run != scope.Run || in.Lease == "" || job.Lease != in.Lease || job.LeaseUntil <= now.UnixMilli() {
 				return nil, ErrStale
 			}
-			job.State = "completed"
+			job.State, job.Lease, job.Run, job.LeaseUntil = "completed", "", "", 0
 			return map[string]string{"id": job.ID, "state": job.State}, nil
 		})
 	default:

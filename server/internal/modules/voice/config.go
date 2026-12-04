@@ -371,14 +371,56 @@ func (c *Config) validate() error {
 	return c.validateProviders()
 }
 
-// validateArchive: the archive's folder is in the home (~/…) or absolute, as the computer's file writes take it; any
-// other turns the archive off (WarnArchiveDir) and leaves the rest of the configuration as it is.
+// cleanArchiveDir normalizes a non-empty archive_dir (~, ~/…, or /…) for remote file writes.
+// It returns "", false when d is relative or contains any ".." path segment.
+func cleanArchiveDir(d string) (string, bool) {
+	d = strings.TrimSpace(d)
+	var root, rest string
+	switch {
+	case d == "~":
+		return "~", true
+	case strings.HasPrefix(d, "~/"):
+		root, rest = "~", d[2:]
+	case strings.HasPrefix(d, "/"):
+		root, rest = "/", d[1:]
+	default:
+		return "", false
+	}
+	var parts []string
+	for _, seg := range strings.Split(rest, "/") {
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			return "", false
+		default:
+			parts = append(parts, seg)
+		}
+	}
+	if len(parts) == 0 {
+		return root, true
+	}
+	if root == "/" {
+		return "/" + strings.Join(parts, "/"), true
+	}
+	return "~/" + strings.Join(parts, "/"), true
+}
+
+// validateArchive: the archive's folder is in the home (~ or ~/…) or absolute, with no ".." segments, as the
+// computer's file writes take it; any other turns the archive off (WarnArchiveDir) and leaves the rest of the
+// configuration as it is.
 func (c *Config) validateArchive() error {
 	c.ArchiveMachine, c.ArchiveDir = strings.TrimSpace(c.ArchiveMachine), strings.TrimSpace(c.ArchiveDir)
-	if d := c.ArchiveDir; d != "" && !strings.HasPrefix(d, "~/") && !strings.HasPrefix(d, "/") {
+	if c.ArchiveDir == "" {
+		return nil
+	}
+	clean, ok := cleanArchiveDir(c.ArchiveDir)
+	if !ok {
 		c.ArchiveMachine, c.ArchiveDir = "", ""
 		c.Warnings = append(c.Warnings, WarnArchiveDir)
+		return nil
 	}
+	c.ArchiveDir = clean
 	return nil
 }
 

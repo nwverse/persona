@@ -9,7 +9,8 @@ import {
   chatHeadline, checkLabel, githubStateLabel, isChatThread, isGitHubThread, labelColor, loadThread, mediaLine, mediaURL, mergeNewest, mergeOlder,
   reachMessage, replyInThread, reviewLabel, startsGroup, type ThreadChat, type ThreadMedia, type ThreadMessage, type ThreadPage, type ThreadPerson,
 } from "../../lib/connectors";
-import { connectorReference, itemPath, itemRequest, shortTime, tightCJK, withToken, type InboxItem } from "../../lib/inbox";
+import { connectorReference, itemPath, itemRequest, shortTime, withToken, type InboxItem } from "../../lib/inbox";
+import { tightCJK } from "../../lib/inbox-page";
 import { atNewest } from "../../lib/lark-history";
 import { defaultManager, ItemManager, useItemManager, withManager } from "../../lib/manager-choice";
 import { openLink } from "../../lib/links";
@@ -21,6 +22,7 @@ import { ImageViewer } from "../chat/ImageViewer";
 import { scrollBehavior } from "../../ui/stream/motion";
 import { Monogram, useFollowEnd } from "./InboxParts";
 import { useLarkWrites } from "./lark-write-gate";
+import { ConnectorPicture } from "./ConnectorPicture";
 import { LarkInboxContent } from "./LarkInboxContent";
 import { ConnectorReadNotice, ConnectorReplyTarget, conversationFailure, type ConversationFailure } from "./ConnectorReadNotice";
 
@@ -502,6 +504,11 @@ function Bubble({ id, m, head, group, lit, onQuote, onReply }: {
 }
 
 function Picture({ id, media }: { id: string; media: ThreadMedia }) {
+  if (id === "larkcli" && media.kind === "image") return <ConnectorPicture id={id} media={media} />;
+  return <OtherPicture id={id} media={media} />;
+}
+
+function OtherPicture({ id, media }: { id: string; media: ThreadMedia }) {
   const ref = media.ref || media.thumb!;
   const src = withToken(withManager(mediaURL(id, ref), useItemManager()));
   const sticker = media.kind === "sticker";

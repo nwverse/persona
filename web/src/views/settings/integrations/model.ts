@@ -11,11 +11,10 @@ import {
 } from "../../../lib/configuration/contract";
 import { fieldErrorPath, type ExtensionField, type ExtensionSecret } from "../../../lib/extensions";
 import { sameManager } from "../../../lib/manager-choice";
+import type { IntegrationKind as IntegrationResourceKind } from "../../../lib/integrations-projection-wire";
 import type { ResourceConfiguration } from "./resourceConfiguration";
 
 export type BuiltinIntegrationId = "mail" | "feishu-bot" | "imessage" | "github" | "lark" | "larkcli" | (string & {});
-
-export type IntegrationResourceKind = "service" | "extension" | "channel" | "connector" | "push_source" | "subscription";
 
 export interface IntegrationResourceIdentity {
   manager: string;
@@ -47,30 +46,6 @@ export type IntegrationTarget =
       connectorId?: string;
       manager?: string;
     };
-
-/** Derives canonical `(manager, kind, id)` resource identity for a target and optional server projection. */
-export function resolveIntegrationResource(
-  target: IntegrationTarget,
-  manager: string,
-  projectedRef?: { kind: IntegrationResourceKind; id: string },
-): IntegrationResourceIdentity {
-  if (projectedRef) {
-    return { manager, kind: projectedRef.kind, id: projectedRef.id };
-  }
-  if (target.kind === "extension") {
-    return { manager, kind: "extension", id: target.id };
-  }
-  if (target.id === "mail" || target.id === "feishu-bot" || target.id === "lark") {
-    return { manager, kind: "service", id: target.id };
-  }
-  if (target.channelId && target.connectorId === null) {
-    return { manager, kind: "channel", id: target.id };
-  }
-  if (target.connectorId !== null) {
-    return { manager, kind: "connector", id: target.id };
-  }
-  return { manager, kind: "service", id: target.id };
-}
 
 export type IntegrationSectionId = "connection" | "channel" | "inbox" | "extension-settings" | "management";
 
@@ -203,21 +178,6 @@ export function isIntegrationsV2Active(
   const expected = manager ?? shownManagerName ?? undefined;
   if (!expected) return true;
   return sameManager(assistant.manager, expected);
-}
-
-/** Default channel id associated with a built-in integration when not explicitly overridden. */
-export function resolveBuiltinChannelId(target: Extract<IntegrationTarget, { kind: "builtin" }>): string | null {
-  if (target.channelId) return target.channelId;
-  if (target.id === "feishu-bot") return "feishu";
-  return null;
-}
-
-/** Default hub connector id associated with a built-in integration when not explicitly overridden. */
-export function resolveBuiltinConnectorId(target: Extract<IntegrationTarget, { kind: "builtin" }>): string | null {
-  if (target.connectorId === null) return null;
-  if (target.connectorId) return target.connectorId;
-  if (target.id === "mail" || target.id === "feishu-bot" || target.id === "lark") return null;
-  return target.id;
 }
 
 /** Returns the server-computed channel revision when present (omitted on older hubs). */

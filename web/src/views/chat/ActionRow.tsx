@@ -24,6 +24,7 @@ import { hasStepDetail, showsResult } from "./step-detail-kind";
 import { lazyPage } from "../../lib/lazy-page";
 import { useReveal } from "./search-reveal";
 import { Thumb } from "./Steps";
+import { turnCapsule } from "./TurnStatusCapsule";
 import { t } from "../../i18n";
 
 // A plan or questions are drawn only once their step is opened (step-detail-kind.ts says which steps have one), so the
@@ -41,7 +42,7 @@ const ROW = `${ROW_CHROME} items-center ${ROW_HOVER}`;
 export const CHEVRON_SLOT = "ml-auto flex size-[18px] shrink-0 items-center justify-center rounded-[8px] text-tool-ink transition-colors duration-150 group-hover:bg-hover-2 motion-reduce:transition-none";
 export const STATUS_SLOT = "inline-flex h-[18px] w-4 shrink-0 items-center justify-center text-tool-ink";
 
-const COMMAND_TOOLS = new Set(["Bash", "exec_command", "shell", "PowerShell"]);
+const COMMAND_TOOLS = new Set(["Bash", "exec_command", "Shell", "shell", "PowerShell", "run_command"]);
 const FILE_TOOLS = new Set(["Read", "Edit", "Write", "MultiEdit", "NotebookEdit"]);
 export const DIFF_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 
@@ -121,8 +122,7 @@ export function presentAction(use: Item): ActionPresentation {
   const inp = (use.tool_input ?? {}) as Record<string, unknown>;
   if (COMMAND_TOOLS.has(name)) {
     const cmd = commandOf(inp);
-    const desc = str(inp.description);
-    return { param: { text: cmd || desc || t("chat-actionrow.verb_run_command"), title: desc || cmd || undefined } };
+    return { param: { text: cmd || t("chat-actionrow.verb_run_command"), title: cmd || undefined } };
   }
   if (FILE_TOOLS.has(name)) {
     const path = toolFile(name, inp)?.path ?? "";
@@ -207,7 +207,11 @@ export function inlineInput(use: Item): string {
   const name = use.tool_name ?? "";
   const inp = (use.tool_input ?? {}) as Record<string, unknown>;
   if (COMMAND_TOOLS.has(name)) {
-    return [commandOf(inp), str(inp.cwd) && `cwd: ${str(inp.cwd)}`].filter(Boolean).join("\n");
+    const { command, cmd, toolSummary, description, ...args } = inp;
+    if (Array.isArray(command)) args.command = command;
+    if (command && cmd) args.cmd = cmd;
+    if (toolSummary && description !== toolSummary) args.description = description;
+    return [commandOf(inp), argumentLines(args)].filter(Boolean).join("\n");
   }
   if (name === "Grep") return [`pattern: ${str(inp.pattern)}`, ...["path", "glob", "type", "output_mode"].filter((k) => str(inp[k])).map((k) => `${k}: ${str(inp[k])}`)].join("\n");
   if (name === "Glob") return str(inp.path) ? `${str(inp.pattern)}\nin: ${str(inp.path)}` : str(inp.pattern);
@@ -226,7 +230,7 @@ export function argumentLines(inp: Record<string, unknown>): string {
     if (v === null) return "null";
     if (Array.isArray(v) && v.every((x) => x === null || typeof x !== "object")) return v.map(String).join(", ");
     if (typeof v === "object") return Object.keys(v as object).length ? JSON.stringify(v) : "";
-    return String(v);
+    return v === undefined ? "" : String(v);
   };
   return keys.flatMap((k) => (shown(inp[k]) ? [`${k}: ${shown(inp[k])}`] : [])).join("\n");
 }
@@ -451,9 +455,17 @@ function ActionRowView({
   const name = use.tool_name ?? "";
   const narrow = useMedia(NARROW);
   const p = useMemo(() => presentAction(use), [use]);
+  const args = (use.tool_input ?? {}) as Record<string, unknown>;
+  const command = COMMAND_TOOLS.has(name);
+  const rawSummary = str(args.toolSummary);
+  const summary = rawSummary || (command ? str(args.description) : "");
+  const fileDetails = FILE_TOOLS.has(name) && Boolean(rawSummary) && !trace;
+  const summarized = Boolean(running && (rawSummary || str(args.description)));
+  const liveTools = turnCapsule.useModule(summarized);
+  const liveLabel = summarized ? liveTools?.liveToolLabel(use) ?? t("chat-actionrow.status_running") : undefined;
   const diffs = useMemo(() => (DIFF_TOOLS.has(name) ? editDiffs(use) : null), [name, use]);
   const stats = diffs ? diffStats(diffs) : null;
-  const inPlace = trace || (readOnly && Boolean(diffs)) || !FILE_TOOLS.has(name);
+  const inPlace = trace || fileDetails || (readOnly && Boolean(diffs)) || !FILE_TOOLS.has(name);
   const call = use.tool_use_id;
   const bg =
     controlledBadge !== undefined
@@ -475,35 +487,34 @@ function ActionRowView({
     if (onOpenPanel) onOpenPanel(panel);
     else openPanel(panel);
   };
-  const activate = () => {
-    if (trace) return onToggle();
-    if (diffs) {
-      if (readOnly) return onToggle();
+  const openFile = () => {
+    if (diffs && !readOnly) {
       const path = p.file ?? "";
       const resolvedCwd = resolveCwd();
       return openActionPanel({ kind: "changes", mid, sid, at: { path: path ? changePath(path, resolvedCwd) : "", call } });
     }
-    if (inPlace) return onToggle();
     const f = toolFile(name, use.tool_input);
     if (f) openActionPanel({ kind: "file", mid, path: f.path, cwd: resolveCwd(), line: f.line, ...(readOnly ? { readOnly: true } : {}) });
   };
   const ids = useMemo(() => [use.id, ...(result ? [result.id] : [])], [use.id, result]);
-  const label = [p.verb, p.param?.text].filter(Boolean).join(" ");
+  const label = liveLabel ?? [p.verb, p.param?.text].filter(Boolean).join(" ");
   // on a compact layout the duration stays in the hover title, not in the crowded row
-  const rowTitle = [p.param?.title, narrow && duration].filter(Boolean).join(" · ") || undefined;
+  const rowTitle = [liveLabel ?? p.param?.title, narrow && duration].filter(Boolean).join(" · ") || undefined;
   // A supervision trace is historical: show the original parameters/result, never today's file in the side panel.
   const structured = !trace && hasStepDetail(use);
   const detail = open && structured;
-  const input = open && !detail ? trace ? JSON.stringify(use.tool_input ?? {}, null, 2) : inlineInput(use) : "";
+  const input = open && (!detail || rawSummary)
+    ? trace || (rawSummary && !command) ? JSON.stringify(use.tool_input ?? {}, null, 2) : inlineInput(use)
+    : "";
   const output = result && (trace || showsResult(name, result)) ? fullText : "";
   return (
     <div className="flex min-w-0 flex-col" data-action-row={name} data-tool-use={call} data-items={ids.join(" ")}>
-      <button type="button" onClick={activate} onPointerEnter={structured ? preloadStepDetail : undefined} onFocus={structured ? preloadStepDetail : undefined} aria-expanded={inPlace ? open : undefined} aria-label={label || name} title={rowTitle} className={ROW}>
+      <button type="button" onClick={inPlace ? onToggle : openFile} onPointerEnter={structured ? preloadStepDetail : undefined} onFocus={structured ? preloadStepDetail : undefined} aria-expanded={inPlace ? open : undefined} aria-label={label || name} title={rowTitle} className={ROW}>
         <span role="img" aria-label={running ? t("chat-actionrow.status_running") : error ? t("chat-actionrow.status_error") : t("chat-actionrow.status_done")} className={cx(STATUS_SLOT, error && "text-red")}>
           {running ? <Spinner size={13} /> : <Icon name={error ? "x" : "check"} size={13} />}
         </span>
-        {p.verb && <span className="shrink-0 text-[length:var(--chat-secondary)] whitespace-nowrap text-tool-ink">{p.verb}</span>}
-        {p.param &&
+        {!liveLabel && p.verb && <span className="shrink-0 text-[length:var(--chat-secondary)] whitespace-nowrap text-tool-ink">{p.verb}</span>}
+        {liveLabel ? <span className="min-w-0 truncate text-[length:var(--chat-secondary)] font-medium text-tool-ink">{liveLabel}</span> : p.param &&
           (p.file ? (
             <span className="inline-flex max-w-full min-w-0 items-center gap-[3px] rounded-[4px] border border-line bg-field px-[5px] py-[0.5px] font-mono text-meta leading-[1.385] whitespace-nowrap text-ink-2 transition-colors group-hover:bg-hover-2" data-file-chip>
               <Icon name="read" size={12} className="shrink-0 text-ink-3" />
@@ -557,8 +568,10 @@ function ActionRowView({
               </Suspense>
             </div>
           )}
-          {COMMAND_TOOLS.has(name) && str((use.tool_input as Record<string, unknown> | undefined)?.description) && <div className="mb-2 font-sans">{str((use.tool_input as Record<string, unknown>).description)}</div>}
-          {readOnly && diffs ? <DiffBlocks diffs={diffs} /> : input && <pre className="m-0 whitespace-pre-wrap [overflow-wrap:anywhere]">{input}</pre>}
+          {summary && !trace && <div className="mb-2 font-sans whitespace-pre-wrap [overflow-wrap:anywhere]">{summary}</div>}
+          {fileDetails && p.file && <button type="button" onClick={openFile} className="touch-hit mb-2 text-accent-ink hover:underline">{p.param?.text}</button>}
+          {input && (!(readOnly && diffs) || rawSummary) && <pre className="m-0 whitespace-pre-wrap [overflow-wrap:anywhere]">{input}</pre>}
+          {readOnly && diffs && <DiffBlocks diffs={diffs} />}
           {output && (
             <>
               {(input || detail || (readOnly && diffs)) && <div className="my-2 h-px bg-tool-ink/20" />}
@@ -822,7 +835,7 @@ function renderDiffLineText(r: LineRow) {
     : r.text || " ";
 }
 
-export function DiffBlocks({ diffs, mode = "unified" }: { diffs: Op[][]; mode?: "unified" | "split" }) {
+export function DiffBlocks({ diffs, mode = "unified", wrap = false }: { diffs: Op[][]; mode?: "unified" | "split"; wrap?: boolean }) {
   const rows = useMemo(() => buildDiffRows(diffs), [diffs]);
   const split = useMemo(() => (mode === "split" ? toSplitDiffRows(rows) : null), [mode, rows]);
   if (split) {
@@ -864,28 +877,30 @@ export function DiffBlocks({ diffs, mode = "unified" }: { diffs: Op[][]; mode?: 
       </div>
     );
   }
+  const numCol = wrap ? "w-7" : "w-9";
+  const signCol = wrap ? "w-5" : "w-6";
   return (
-    <div className="min-w-fit overflow-hidden rounded-[8px] py-1 font-mono text-xs leading-[1.6] shadow-hairline" data-diff-mode="unified">
+    <div className={cx(wrap ? "w-full" : "min-w-fit", "overflow-hidden rounded-[8px] py-1 font-mono text-xs leading-[1.6] shadow-hairline")} data-diff-mode="unified" data-diff-wrap={wrap ? "true" : undefined}>
       {rows.map((r, i) =>
         r.kind === "gap" ? (
-          <div key={i} className="flex min-w-fit items-center bg-inset/80 py-0.5 text-submeta text-ink-3 select-none" data-diff-gap>
-            <span className="w-9 shrink-0 pr-1.5 text-right tabular-nums">⋯</span>
-            <span className="w-9 shrink-0 border-r border-line/60 pr-1.5 text-right tabular-nums">⋯</span>
-            <span className="w-6 shrink-0 text-center">⋯</span>
+          <div key={i} className={cx("flex items-center bg-inset/80 py-0.5 text-submeta text-ink-3 select-none", wrap ? "min-w-0" : "min-w-fit")} data-diff-gap>
+            <span className={cx(numCol, "shrink-0 pr-1.5 text-right tabular-nums")}>⋯</span>
+            <span className={cx(numCol, "shrink-0 border-r border-line/60 pr-1.5 text-right tabular-nums")}>⋯</span>
+            <span className={cx(signCol, "shrink-0 text-center")}>⋯</span>
             {r.skipped ? <span className="pr-3 text-submeta text-ink-3">{t("chat-actionrow.diff_skipped", { count: r.skipped })}</span> : null}
           </div>
         ) : (
-          <div key={i} className={cx("flex min-w-fit pr-3", r.kind === "add" && "bg-diff-add-bg", r.kind === "del" && "bg-diff-del-bg")} data-diff-line={r.kind}>
-            <span className={cx("w-9 shrink-0 pr-1.5 text-right text-submeta tabular-nums select-none", r.kind === "add" ? "text-diff-add-fg/75" : r.kind === "del" ? "text-diff-del-fg/75" : "text-ink-3/70")}>
+          <div key={i} className={cx("flex pr-3", wrap ? "min-w-0" : "min-w-fit", r.kind === "add" && "bg-diff-add-bg", r.kind === "del" && "bg-diff-del-bg")} data-diff-line={r.kind}>
+            <span className={cx(numCol, "shrink-0 pr-1.5 text-right text-submeta tabular-nums select-none", r.kind === "add" ? "text-diff-add-fg/75" : r.kind === "del" ? "text-diff-del-fg/75" : "text-ink-3/70")}>
               {r.oldLine ?? ""}
             </span>
-            <span className={cx("w-9 shrink-0 border-r border-line/60 pr-1.5 text-right text-submeta tabular-nums select-none", r.kind === "add" ? "text-diff-add-fg/75" : r.kind === "del" ? "text-diff-del-fg/75" : "text-ink-3/70")}>
+            <span className={cx(numCol, "shrink-0 border-r border-line/60 pr-1.5 text-right text-submeta tabular-nums select-none", r.kind === "add" ? "text-diff-add-fg/75" : r.kind === "del" ? "text-diff-del-fg/75" : "text-ink-3/70")}>
               {r.newLine ?? ""}
             </span>
-            <span className={cx("w-6 shrink-0 text-center select-none", r.kind === "add" ? "text-diff-add-fg" : r.kind === "del" ? "text-diff-del-fg" : "text-ink-3")}>
+            <span className={cx(signCol, "shrink-0 text-center select-none", r.kind === "add" ? "text-diff-add-fg" : r.kind === "del" ? "text-diff-del-fg" : "text-ink-3")}>
               {r.kind === "add" ? "+" : r.kind === "del" ? "−" : " "}
             </span>
-            <span className="whitespace-pre text-ink">{renderDiffLineText(r)}</span>
+            <span className={wrap ? "min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere] text-ink" : "whitespace-pre text-ink"}>{renderDiffLineText(r)}</span>
           </div>
         ),
       )}

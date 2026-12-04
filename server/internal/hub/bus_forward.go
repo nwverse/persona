@@ -170,6 +170,14 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 	if devID := originDeviceID(r.Context()); devID != "" { // paired user device ID for turn-level connector call context
 		req.Header[assistantwire.DeviceIDHeader] = []string{devID}
 	}
+	delete(req.Header, assistantwire.ClientHeader)
+	if rc := requestClientOf(r.Context()); rc.Platform != "" {
+		v := rc.Platform
+		if rc.Version != "" {
+			v += "/" + rc.Version
+		}
+		req.Header[assistantwire.ClientHeader] = []string{v}
+	}
 	delete(req.Header, assistantwire.PersonHeader)
 	if personSent(r.Context()) { // and whether a person's own app asks: what may change a held message (#10661)
 		req.Header[assistantwire.PersonHeader] = []string{"1"}
@@ -206,6 +214,10 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 	if err != nil {
 		var coded *rpc.Error
 		switch {
+		case !send && errors.Is(r.Context().Err(), context.Canceled):
+			// Client closed the request before an answer arrived: record 499 rather than a server 502 (#22224),
+			// keeping send write-in-doubt semantics intact below.
+			w.WriteHeader(statusClientClosedRequest)
 		case send && (errors.Is(err, errBusDropped) || errors.Is(err, context.DeadlineExceeded)):
 			body := errorBody(http.StatusBadGateway, assistantwire.CodeAssistantInDoubt, errSendInDoubt)
 			body["error"] = i18n.Localize(errSendInDoubt, h.requestLang(r))
@@ -238,18 +250,26 @@ func (h *Hub) relayHTTP(w http.ResponseWriter, r *http.Request, id string, send,
 		return
 	}
 	if path, ok := strings.CutPrefix(r.URL.Path, "/api/v1/assistant/conversations/"); ok {
-		sid, child, _ := strings.Cut(path, "/")
-		if sid != "" && (r.Method != http.MethodDelete || child != "") {
-			machines := h.machinesNow()
-			if r.Method == http.MethodGet && child == "delete-preview" {
-				// The same session ID on another computer has its own deletion state.
-				machines = []*Machine{h.localMachine(r.URL.Query().Get("machine_id"))}
+		if mid, sid := r.PathValue("mid"), r.PathValue("sid"); mid != "" && sid != "" {
+			if m := h.localMachine(mid); m != nil && h.machineOwner(m.cfg.ID) == id {
+				if _, known := m.session(sid); known {
+					w = &conversationResponseWriter{ResponseWriter: w, machine: m, id: sid, header: w.Header().Clone()}
+				}
 			}
-			for _, m := range machines {
-				if m != nil && h.machineOwner(m.cfg.ID) == id {
-					if _, known := m.session(sid); known {
-						w = &conversationResponseWriter{ResponseWriter: w, machine: m, id: sid, header: w.Header().Clone()}
-						break
+		} else {
+			sid, child, _ := strings.Cut(path, "/")
+			if sid != "" && (r.Method != http.MethodDelete || child != "") {
+				machines := h.machinesNow()
+				if r.Method == http.MethodGet && child == "delete-preview" {
+					// The same session ID on another computer has its own deletion state.
+					machines = []*Machine{h.localMachine(r.URL.Query().Get("machine_id"))}
+				}
+				for _, m := range machines {
+					if m != nil && h.machineOwner(m.cfg.ID) == id {
+						if _, known := m.session(sid); known {
+							w = &conversationResponseWriter{ResponseWriter: w, machine: m, id: sid, header: w.Header().Clone()}
+							break
+						}
 					}
 				}
 			}

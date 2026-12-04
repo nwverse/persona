@@ -6,16 +6,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // A machine's connection to its node, over one of its paths at a time (paths.go): the run loop picks the best
@@ -297,6 +300,7 @@ func (m *Machine) establishViaOnce(ctx context.Context, p *nodePath, via string,
 		"file.copy":              true,
 		"file.zip":               true,
 		nodeproto.StopIfIdle:     true,
+		"usage.windows.refresh":  true,
 	}
 	for _, rm := range devicewire.ReadCallMethods() {
 		peer.Cancels[rm] = true
@@ -358,10 +362,10 @@ func (m *Machine) establishViaOnce(ctx context.Context, p *nodePath, via string,
 	// The engine first. An explicit reload refusal or closed handshake is retried; old nodes keep their fallback.
 	err = m.useEngine(ictx, peer)
 	if !handshakeInterrupted(err) {
-		err = peer.Call(ictx, "node.info", nodeproto.NodeInfoQuery{
+		c.info, err = buswire.Call(ictx, peer, devicewire.NodeInfoMethod, nodeproto.NodeInfoQuery{
 			ManagerFeatures:  []string{nodeproto.SourcePermissions, nodeproto.ToolVisibility, nodeproto.NetTunnel, nodeproto.SessionRouteLeases, nodeproto.SessionRouteFencing, nodeproto.SessionListPatch},
 			RouteEpochPrefix: m.d.routeEpochs.prefixID(),
-		}, &c.info)
+		})
 	}
 	if off := m.lanesOff(); err == nil && nodeHas(c.info, nodeproto.NodeLanes) && !off.IsZero() {
 		m.d.logf("[%s] lanes over %s: not asked until %s (frames broke this computer's connections)", m.cfg.ID, via, off.Format(time.TimeOnly))
@@ -469,7 +473,13 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 		m.d.logf("[%s] node %s speaks node protocol %d (min manager %d, missing %v): this manager speaks %d (min node %d), %s: update it",
 			m.cfg.ID, info.Version, info.Protocol, info.ProtocolMin, compat.Missing, nodeproto.Version, nodeproto.MinVersion, compat.Incompatible)
 	} else if v := m.d.nodeTarget(info); buildDiffers(v, info.Version) {
-		m.d.logf("[%s] node %s is not build %s (node protocol %d): an update is offered", m.cfg.ID, info.Version, v, info.Protocol)
+		// The hub's own resident is not redeployed over RPC. On Linux and macOS the
+		// slot asks again for an idle restart while that executable is still the previous one.
+		if m.cfg.Kind == "local" && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
+			m.d.logf("[%s] node %s is not build %s (node protocol %d): the resident node has not switched; the hub retries the idle restart while this executable is still running", m.cfg.ID, info.Version, v, info.Protocol)
+		} else {
+			m.d.logf("[%s] node %s is not build %s (node protocol %d): an update is offered", m.cfg.ID, info.Version, v, info.Protocol)
+		}
 	}
 	// The hub has it connected before it is asked to hand the node what is the hub's (devices.connected).
 	m.d.reportNow()
@@ -493,22 +503,25 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 	// rest), but is neither configured nor listed nor watched: what it would answer is not known.
 	if compat.Incompatible == "" {
 		// The hub's part (Codex, managed launchers, its sends; it starts the plugins' work on the computer) with it.
-		if reply, theirs := m.d.hubConnected(ctx, m, connectedAt); theirs {
-			m.configureNode(ctx, c.peer, nil, false) // another manager's now: nothing of this one's (bus.go hubConnected)
-		} else {
-			m.configureNode(ctx, c.peer, m.d.withOwn(ctx, m.cfg.ID, reply), true)
-		}
+		configuredOK := m.configureConnectedNode(ctx, c.peer, connectedAt, true)
 		close(launchersReady)
 		if nodeHas(info, nodeproto.NetTunnel) {
 			m.fetchNetExposed(sctx, c.peer)
 		}
-		var list struct {
-			Sessions []proto.Session `json:"sessions"`
-		}
 		snapshot := &sessionSnapshot{peer: c.peer, revision: m.sessionsRevision()}
-		if err := c.peer.Call(ctx, "sessions.list", map[string]any{}, &list); err == nil {
+		lctx, lcancel := context.WithTimeout(ctx, initialListWait)
+		list, err := buswire.Call(lctx, c.peer, devicewire.SessionsListMethod, buswire.None{})
+		lcancel()
+		listedOK := false
+		if err == nil {
 			m.acceptSessionsList(snapshot, list.Sessions, true)
+			listedOK = true
 			updates = true
+		} else if ctx.Err() == nil {
+			m.d.logf("[%s] initial sessions.list failed (will retry): %v", m.cfg.ID, err)
+		}
+		if !configuredOK || !listedOK {
+			go m.retryInitialSessionGate(sctx, c.peer, info, connectedAt, configuredOK, listedOK)
 		}
 	} else {
 		close(launchersReady)
@@ -531,7 +544,7 @@ func (m *Machine) serve(ctx context.Context, c *nodeConn) error {
 	}
 	var refused []string
 	for id, since := range rewatch {
-		if c.peer.Call(ctx, "session.watch", map[string]any{"session_id": id, "since_seq": since}, nil) == nil {
+		if _, err := buswire.Call(ctx, c.peer, devicewire.SessionWatchMethod, devicewire.SessionWatchParams{SessionID: wireids.SessionID(id), SinceSeq: since}); err == nil {
 			m.mu.Lock()
 			if m.followed[id] {
 				delete(m.unsettled, id) // a Follow that failed is taken now
@@ -598,7 +611,7 @@ func (m *Machine) rewatchRefused(ctx context.Context, peer *rpc.Peer, ids []stri
 			if !want {
 				continue
 			}
-			if err := peer.Call(ctx, "session.watch", map[string]any{"session_id": id, "since_seq": since}, nil); err != nil {
+			if _, err := buswire.Call(ctx, peer, devicewire.SessionWatchMethod, devicewire.SessionWatchParams{SessionID: wireids.SessionID(id), SinceSeq: since}); err != nil {
 				if ctx.Err() != nil {
 					return
 				}
@@ -625,7 +638,103 @@ func (m *Machine) rewatchRefused(ctx context.Context, peer *rpc.Peer, ids []stri
 var (
 	rewatchWait  = time.Second
 	rewatchTries = 8
+
+	// Bounds and backoff for the connection-opening node.configure + sessions.list handshake.
+	// Keeping initialListRetryWait longer than synchronous BusUp/Relist tests avoids racing
+	// explicit Relist checks while guaranteeing a stalled/failed connection recovers automatically.
+	initialConfigureWait   = 30 * time.Second
+	initialNodeCallWait    = 30 * time.Second
+	initialListWait        = 45 * time.Second
+	initialConfigRetryWait = 1 * time.Second
+	initialListRetryWait   = 10 * time.Second
+	initialGateMaxBackoff  = 30 * time.Second
 )
+
+// retryInitialSessionGate ensures every new compatible node connection eventually completes
+// both a gate-opening node.configure (carrying machine_id) and an initial sessions.list on peer.
+// Without this, a transient configure/list error right after manager restart could leave the
+// node's sessionListingPending gate closed and the hub stuck on a pre-restart warm snapshot.
+func (m *Machine) retryInitialSessionGate(ctx context.Context, peer *rpc.Peer, info proto.NodeInfo, connectedAt time.Time, configuredOK, listedOK bool) {
+	wait := initialListRetryWait
+	if !configuredOK {
+		wait = initialConfigRetryWait
+	}
+	updatesTriggered := listedOK
+	for {
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-peer.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+
+		m.mu.Lock()
+		samePeer := m.peer == peer
+		alreadyListed := m.sessionsListed
+		m.mu.Unlock()
+		if !samePeer {
+			return
+		}
+		if alreadyListed {
+			listedOK = true
+		}
+		if configuredOK && listedOK {
+			return
+		}
+
+		if !configuredOK {
+			if m.configureConnectedNode(ctx, peer, connectedAt, true) {
+				configuredOK = true
+				m.d.logf("[%s] retried node.configure succeeded on current connection", m.cfg.ID)
+			}
+		}
+
+		if !listedOK {
+			m.mu.Lock()
+			samePeer = m.peer == peer
+			alreadyListed = m.sessionsListed
+			m.mu.Unlock()
+			if !samePeer {
+				return
+			}
+			if alreadyListed {
+				listedOK = true
+			} else {
+				snapshot := &sessionSnapshot{peer: peer, revision: m.sessionsRevision()}
+				lctx, lcancel := context.WithTimeout(ctx, initialListWait)
+				list, err := buswire.Call(lctx, peer, devicewire.SessionsListMethod, buswire.None{})
+				lcancel()
+				if err == nil {
+					m.acceptSessionsList(snapshot, list.Sessions, true)
+					listedOK = true
+					m.d.logf("[%s] retried initial sessions.list succeeded (%d session(s))", m.cfg.ID, len(list.Sessions))
+					if !updatesTriggered {
+						updatesTriggered = true
+						go func() {
+							m.nodeUpdateConnected(ctx, peer, info)
+							m.updateOnConnect(ctx)
+						}()
+					}
+				} else if ctx.Err() == nil && peer.Err() == nil {
+					m.d.logf("[%s] retried initial sessions.list failed: %v", m.cfg.ID, err)
+				}
+			}
+		}
+
+		if configuredOK && listedOK {
+			return
+		}
+		if !configuredOK {
+			wait = min(wait*2, initialGateMaxBackoff)
+		} else {
+			wait = min(max(wait*2, initialListRetryWait), initialGateMaxBackoff)
+		}
+	}
+}
 
 // watchPaths, while c is the connection, leaves it for a clearly better path once that has stayed better long
 // enough (connecting the new one first), and lets it go when its path now reaches another computer or this machine
@@ -978,9 +1087,8 @@ func (m *Machine) retryClaudeVersion(ctx context.Context, peer *rpc.Peer) {
 			return
 		case <-time.After(waits[min(i, len(waits)-1)]):
 		}
-		var info proto.NodeInfo
 		cctx, cancel := context.WithTimeout(ctx, 40*time.Second)
-		err := peer.Call(cctx, "node.info", map[string]any{}, &info)
+		info, err := buswire.Call(cctx, peer, devicewire.NodeInfoMethod, nodeproto.NodeInfoQuery{})
 		cancel()
 		if err != nil || info.ClaudeVersion == "" {
 			continue

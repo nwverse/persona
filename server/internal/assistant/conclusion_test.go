@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_supervise
+
 package assistant
 
 import (
@@ -18,112 +20,6 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// conclusionService is newSupervisedService with the Lark bot on (task reports on with the execution steps, the card as
-// before #3218, and only_conclusions as given): the cards it
-// posts and the notes it writes are kept.
-func conclusionService(t *testing.T, onlyConclusions bool) (s *Service, f *fakeHub, todo Todo, posts, notes func() []string) {
-	t.Helper()
-	return conclusionServiceOn(t, nil, onlyConclusions)
-}
-
-// conclusionServiceOn is conclusionService with st as its database (nil: none).
-func conclusionServiceOn(t *testing.T, st Store, onlyConclusions bool) (s *Service, f *fakeHub, todo Todo, posts, notes func() []string) {
-	t.Helper()
-	s, f, todo = newSupervisedServiceOn(t, st)
-	s.reports.mu.Lock()
-	s.reports.delay = testReportDelay
-	s.reports.mu.Unlock()
-	var mu sync.Mutex
-	var cards, said []string
-	f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
-		return FeishuStatus{Ready: true, Enabled: true, Owner: "ou_me", PublicURL: "https://hub.example.com",
-			Features: FeishuFeatures{Main: true, Cards: true, Reports: true, ReportSteps: true, OnlyConclusions: onlyConclusions}}, nil
-	})
-	f.answerApp(AppFeishu, FeishuPost, func(p json.RawMessage) (any, error) {
-		var m struct {
-			Card string `json:"card"`
-		}
-		_ = json.Unmarshal(p, &m)
-		mu.Lock()
-		cards = append(cards, m.Card)
-		mu.Unlock()
-		return map[string]any{"message_id": "om_c"}, nil
-	})
-	f.answerApp(AppFeishu, FeishuUpdateCard, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
-	f.answerApp(AppFeishu, FeishuText, func(p json.RawMessage) (any, error) {
-		var m map[string]string
-		_ = json.Unmarshal(p, &m)
-		mu.Lock()
-		said = append(said, m["text"])
-		mu.Unlock()
-		return map[string]any{}, nil
-	})
-	keep := func(list *[]string) func() []string {
-		return func() []string { mu.Lock(); defer mu.Unlock(); return append([]string(nil), *list...) }
-	}
-	return s, f, todo, keep(&cards), keep(&said)
-}
-
-// reviewTask runs task_review on todo from the main conversation and returns what it answers.
-func reviewTask(t *testing.T, s *Service, todo string, args map[string]any) string {
-	t.Helper()
-	args["todo_id"] = todo
-	if args["verdict"] == reviewAccepted {
-		if _, supplied := args["checks"]; !supplied {
-			args["checks"] = completeReviewChecks(todoNow(s, todo))
-		}
-	}
-	asDecision(args)
-	raw, _ := json.Marshal(args)
-	res, err := s.runTool(context.Background(), "server", "conv1", "task_review", raw)
-	if err != nil {
-		t.Fatalf("task_review %v: %v", args, err)
-	}
-	return res
-}
-
-// asDecision fills in what a needs_user review must carry to be a decision (#3804, decision_test.go tests each part)
-// where a test about something else left it out: why only the owner decides (one that cannot be undone, so nothing is
-// taken by default unless the test sets a reversible deadline), two options with the recommended first, and what
-// waiting costs. What the test gave is kept; a review without reason or recommend is still refused.
-func asDecision(args map[string]any) {
-	if args["verdict"] != "needs_user" {
-		return
-	}
-	if _, ok := args["why_owner"]; !ok {
-		args["why_owner"] = whyIrreversible
-		if rev, _ := args["reversible"].(bool); rev {
-			args["why_owner"] = whyPriority
-		}
-	}
-	if _, ok := args["options"]; !ok {
-		if rec, _ := args["recommend"].(string); rec != "" {
-			args["options"] = []map[string]string{{"label": rec, "leads_to": "照推荐的做"}, {"label": "先不动", "leads_to": "任务停在这里"}}
-		}
-	}
-	if _, ok := args["cost_of_waiting"]; !ok {
-		args["cost_of_waiting"] = "任务停着等你"
-	}
-}
-
-// waitsForReview has the task's agent finish a turn with reply until the judge's "done" puts the task up for review.
-func waitsForReview(t *testing.T, s *Service, f *fakeHub, todo, reply string) {
-	t.Helper()
-	f.judge = `{"verdict":"done","reason":"调研有结论了"}`
-	agentTurn(s, f, proto.StatusWorking, "", 0)
-	agentTurn(s, f, proto.StatusDone, reply, 0)
-	waitFor(t, "the review", func() bool { return todoNow(s, todo).Supervision.State == reviewPending })
-}
-
-func cardsWith(posts []string, want string) (out []string) {
-	for _, p := range posts {
-		if strings.Contains(p, want) {
-			out = append(out, p)
-		}
-	}
-	return out
-}
 
 // A supervised research task that ends with "cannot be done" is one card: that verdict, the reason, the link; its
 // closing is not a line of the task report as well. The supervisor checked it, so the card says so and nothing waits
@@ -165,29 +61,6 @@ func TestSupervisedCannotBeDoneIsOneConclusionCard(t *testing.T) {
 		t.Fatalf("%d waiting for the owner", total)
 	}
 	_ = notes
-}
-
-// judgeConcluded closes supervised todo, a big feature (high priority, #3205), as the done judge does (judgeClose) with
-// a cannot conclusion, which still waits for the owner's "OK": a big feature is the owner's to look at (#3356).
-func judgeConcluded(t *testing.T, s *Service, todo string) {
-	t.Helper()
-	ctx := context.Background()
-	s.todos.mu.Lock()
-	s.todos.todos[todo].Priority = "high"
-	s.todos.mu.Unlock()
-	if _, _, err := s.updateSupervision(ctx, todo, func(v *Supervision) bool {
-		v.State = reviewAccepted
-		v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: reviewAccepted, By: reviewerJudge})
-		return true
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if ok, err := s.reviewDoneTodo(ctx, todo, "判官核对通过", true); err != nil || !ok {
-		t.Fatalf("close: %v %v", ok, err)
-	}
-	cur := todoNow(s, todo)
-	s.askConclusion(ctx, cur, conclusionInput{Outcome: outcomeCannot, Reason: "对方接口不对外开放", Link: "https://docs.example.com/api",
-		Verified: supervisorVerified(cur)})
 }
 
 // A conclusion with no link given takes the task's own: a web address in the review's evidence before the agent's chat.
@@ -270,8 +143,8 @@ func TestReworkOverAsksTheOwnerHowToGoOn(t *testing.T) {
 	if !strings.Contains(res, "sent back 2 times") || !strings.Contains(res, "went to them in Lark") {
 		t.Fatalf("answer: %s", res)
 	}
-	cards := cardsWith(posts(), "结论：")
-	if len(cards) != 1 || !strings.Contains(cards[0], "🤔 要你拍板：返工了 2 轮还没做完，接下来怎么办") || strings.Contains(cards[0], "深色截图补上") {
+	cards := cardsWith(posts(), "拍板：")
+	if len(cards) != 1 || !strings.Contains(cards[0], "🤔 要你拍板：返工了 2 轮还没做完，接下来怎么办") || !strings.Contains(cards[0], `"content":"待拍板"`) || strings.Contains(cards[0], "深色截图补上") {
 		t.Fatalf("cards %q", cards)
 	}
 	// The recommended option is listed first whatever order the review gave them in.
@@ -291,15 +164,17 @@ func TestDecisionCarriesTheRecommendationAndOKTakesIt(t *testing.T) {
 	if !strings.Contains(res, `"OK" takes the recommendation`) {
 		t.Fatalf("answer: %s", res)
 	}
-	cards := cardsWith(posts(), "结论：")
+	cards := cardsWith(posts(), "拍板：")
 	if len(cards) != 1 {
-		t.Fatalf("%d conclusion cards", len(cards))
+		t.Fatalf("%d decision cards", len(cards))
 	}
-	for _, want := range []string{"🤔 要你拍板：先灰度还是直接全量", "推荐：先灰度 10%", "按推荐来", "回「OK」就按推荐来"} {
+	for _, want := range []string{"待拍板", "🤔 要你拍板：先灰度还是直接全量", "推荐：先灰度 10%", "按推荐来", "回「OK」就按推荐来"} {
 		if !strings.Contains(cards[0], want) {
 			t.Errorf("card lacks %q:\n%s", want, cards[0])
 		}
 	}
+	// Any collapsible details panel rendered on a decision card must use the bordered chevron Panel style.
+	assertStyledDecisionPanelAndCardLimits(t, cards[0], false)
 	mid := askOf(s, todo.ID).MessageID
 	sent := len(sentToAgent(f))
 	if !s.acceptReply(context.Background(), "om_ok", "OK", false, mid) {
@@ -849,8 +724,9 @@ func TestConclusionVerificationCopyFollowsDeliveryState(t *testing.T) {
 	}
 }
 
-// askConclusion preserves a needs_user decision's full multi-paragraph Reason up to decisionReasonMaxRunes (2000),
-// preserves longer leads_to/cost_of_waiting up to 400 runes, and keeps single-line summaries compact.
+// askConclusion preserves a legacy needs_user decision's full multi-paragraph Reason up to decisionReasonMaxRunes (2000)
+// for API clients, splits out a concise <=120-rune Headline plus collapsible EvidenceDetail, tightens leads_to and
+// cost_of_waiting to <=80 runes (routing overflow into EvidenceDetail without loss), and keeps summaries compact.
 func TestAskConclusionPreservesLongDecisionTextAndCompactSummary(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	waitsForReview(t, s, f, todo.ID, "MR is ready and waiting on reviewer assignment.")
@@ -858,8 +734,8 @@ func TestAskConclusionPreservesLongDecisionTextAndCompactSummary(t *testing.T) {
 	para2 := "Question: " + strings.Repeat("b", 180)
 	rawReason := "  " + para1 + "\r\n\r\n\r\n  " + para2 + "  \n"
 	wantReason := para1 + "\n\n" + para2
-	longLeads := strings.Repeat("c", 320)
-	longCost := strings.Repeat("d", 320)
+	longLeads := "Assigns service-alpha reviewers now and enables automated checks across every release branch immediately without waiting."
+	longCost := "Leaving the release train paused delays downstream verification and extends the freeze window across two cycles."
 	reviewTask(t, s, todo.ID, map[string]any{
 		"verdict":         "needs_user",
 		"reason":          rawReason,
@@ -874,18 +750,35 @@ func TestAskConclusionPreservesLongDecisionTextAndCompactSummary(t *testing.T) {
 	if a == nil || a.Reason != wantReason {
 		t.Fatalf("decision reason = %q (len=%d), want %q (len=%d)", a.Reason, utf8.RuneCountInString(a.Reason), wantReason, utf8.RuneCountInString(wantReason))
 	}
-	if a.CostOfWaiting != longCost {
-		t.Fatalf("cost_of_waiting len=%d, want %d", utf8.RuneCountInString(a.CostOfWaiting), utf8.RuneCountInString(longCost))
+	if n := utf8.RuneCountInString(a.Headline); n == 0 || n > decisionHeadlineMaxRunes {
+		t.Fatalf("headline len=%d, want 1..%d (%q)", n, decisionHeadlineMaxRunes, a.Headline)
 	}
-	if len(a.Options) < 1 || a.Options[0].LeadsTo != longLeads {
-		t.Fatalf("option[0].LeadsTo len=%d, want %d", utf8.RuneCountInString(a.Options[0].LeadsTo), utf8.RuneCountInString(longLeads))
+	if n := utf8.RuneCountInString(a.CostOfWaiting); n == 0 || n > decisionCostOfWaitingMaxRunes {
+		t.Fatalf("cost_of_waiting len=%d, want 1..%d (%q)", n, decisionCostOfWaitingMaxRunes, a.CostOfWaiting)
+	}
+	if len(a.Options) < 1 || utf8.RuneCountInString(a.Options[0].LeadsTo) > decisionOptionLeadsToMaxRunes {
+		t.Fatalf("option[0].LeadsTo len=%d, want <= %d (%q)", utf8.RuneCountInString(a.Options[0].LeadsTo), decisionOptionLeadsToMaxRunes, a.Options[0].LeadsTo)
+	}
+	// Overflow from long reason stays in EvidenceDetail, while long leads_to and cost_of_waiting keep their full
+	// untruncated text in OptionLeadsFull/CostOfWaitingFull for the collapsible panel and Web/API clients.
+	if !strings.Contains(a.EvidenceDetail, para2) {
+		t.Errorf("EvidenceDetail missing reason overflow %q:\n%s", para2, a.EvidenceDetail)
+	}
+	if fullOptionLeadsTo(a, 0) != longLeads {
+		t.Errorf("fullOptionLeadsTo(0) = %q, want %q", fullOptionLeadsTo(a, 0), longLeads)
+	}
+	if fullCostOfWaiting(a) != longCost {
+		t.Errorf("fullCostOfWaiting = %q, want %q", fullCostOfWaiting(a), longCost)
 	}
 	ask := listedAsk(t, s, todo.ID)
 	if ask == nil || ask["question"] != wantReason {
 		t.Fatalf("listed ask.question = %v, want multi-paragraph full reason", ask["question"])
 	}
 	if ask["cost_of_waiting"] != longCost {
-		t.Fatalf("listed ask.cost_of_waiting = %v, want 320-rune cost", ask["cost_of_waiting"])
+		t.Fatalf("listed ask.cost_of_waiting = %v, want full %q", ask["cost_of_waiting"], longCost)
+	}
+	if opts, _ := ask["options"].([]any); len(opts) < 1 || opts[0].(map[string]any)["leads_to"] != longLeads {
+		t.Fatalf("listed ask.options[0].leads_to = %v, want full %q", ask["options"], longLeads)
 	}
 	// Single-line summary / push fallback stays compact and free of newlines.
 	summary := askSummary(i18n.En, a)
