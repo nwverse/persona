@@ -27,7 +27,8 @@ struct VoiceBar: View {
         self.key = key
         self.label = label
         let group = key.group
-        _voices = State(initialValue: VoiceVoicesLoader(extensionID: call.extensionID, api: { AppModel.shared.api(group) }))
+        _voices = State(initialValue: VoiceVoicesLoader(extensionID: call.extensionID, manager: call.manager,
+                                                        api: { AppModel.shared.api(group) }))
     }
 
     var body: some View {
