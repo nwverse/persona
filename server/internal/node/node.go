@@ -165,7 +165,8 @@ type Node struct {
 	// externalStarts contains cancelable initialization only, never the lifetime of an established conversation.
 	externalStarts externalStarts
 	// startOps tracks in-flight and completed op_ids for new-Agent starts (start_op.go, #10674).
-	startOps startOpLog
+	startOps      startOpLog
+	startRequests startRequests
 	// workspaceStarts serializes concurrent exclusive task starts per normalized workspace directory (#21106).
 	workspaceStarts workspaceStartGuard
 
@@ -1273,6 +1274,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
 	}
+	if webBundleSessionReserved(p.SessionID, p.ResumeSessionID, p.NewSessionID) {
+		return nil, errWebBundleReviewSession
+	}
 	if !routeEpochChecked(ctx) {
 		fenceSID := p.SessionID
 		if fenceSID == "" && devicewire.IsSessionStart(method) {
@@ -2103,6 +2107,34 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case "session.start.options":
 		return n.workSessionOptions(ctx, p.Name, p.ConfiguredAgent, p.Host, p.Configured, true)
 	case "session.start", devicewire.MethodStartWorkSession:
+		startKey := proto.StartIdempotencyKey(p.IdempotencyKey)
+		if startKey == "" && p.OpID != "" && p.ResumeSessionID == "" && p.InPane == "" {
+			key := proto.StartIdempotencyKey(p.OpID)
+			if _, err := key.IssuedAt(); err == nil {
+				startKey = key // same reservation even through an older manager
+			}
+		}
+		if startKey != "" {
+			if p.ResumeSessionID != "" || p.InPane != "" {
+				return nil, refusal("invalid_params", "idempotency_key requires a new Agent", nil)
+			}
+			receipt, finish, err := n.beginStartRequest(ctx, startKey)
+			if err != nil {
+				return nil, err
+			}
+			if receipt != nil {
+				if receipt.Error != nil {
+					return nil, receipt.Error
+				}
+				return receipt.Result, nil
+			}
+			defer func() {
+				if err := finish(result, &resultErr); err != nil {
+					n.logf("could not finalize Agent start receipt: %v", err)
+					result, resultErr = nil, unknownStartOutcome()
+				}
+			}()
+		}
 		var modelAliases *proto.ModelAliases
 		if err := p.ModelAliases.Validate(); err != nil {
 			return nil, err

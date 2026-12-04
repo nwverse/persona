@@ -218,6 +218,7 @@ func MorePermissions(cur *Extension, m *Manifest) bool {
 		len(newChannels(was, m)) > 0 || len(newSendsAsUser(was, m)) > 0 || len(newOutboundSenders(was, m)) > 0 || len(newRepositoryHosts(was, m)) > 0 ||
 		len(newWebShells(was, m)) > 0 || len(newAgentSkills(was, m)) > 0 ||
 		len(newMCPTools(was, m)) > 0 || len(newAgentMCPTools(was, m)) > 0 ||
+		len(newSchedules(was, m)) > 0 ||
 		slices.ContainsFunc(m.ContributesTo(), func(t string) bool { return !slices.Contains(was.ContributesTo(), t) })
 }
 
@@ -324,7 +325,7 @@ func (r *Registry) previewIdentity(ctx context.Context, src Source, upgrade, ren
 			err = r.checkPackageContext(ctx, m, root)
 		}
 		if err == nil {
-			pv.webBundles, err = verifyWebPackage(ctx, m, root)
+			pv.webBundles, err = verifyWebPackage(ctx, m, root, r.platform)
 		}
 		if err == nil {
 			err = CheckTriageRules(m)
