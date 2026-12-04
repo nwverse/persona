@@ -61,6 +61,28 @@ async function legacyPages(page, viewport) {
   }
 }
 
+async function larkReturn(page, viewport) {
+  const owner = "m-9b1001";
+  const api = "/api/v1/bots/feishu/sync/oauth";
+  await page.evaluate(manager => {
+    sessionStorage.setItem("persona.larkSyncReturn", JSON.stringify({
+      back: `/settings/connectors/feishu-bot@${manager}#lark-sync`, manager,
+    }));
+  }, owner);
+  await page.route(`**${api}`, route => route.fulfill({ json: { bots: [], bindings: [] } }));
+  const exchanged = page.waitForRequest(r => new URL(r.url()).pathname === api && r.method() === "POST");
+  await page.goto("/lark-oauth?code=mock-code&state=mock-state");
+  const request = await exchanged;
+  assert.equal(request.headers()["x-persona-manager"], owner);
+  assert.deepEqual(request.postDataJSON(), { code: "mock-code", state: "mock-state" });
+  await expect(page.getByText("Account connected", { exact: true })).toBeVisible();
+  await page.waitForURL("/lark-oauth");
+  if (shots) await page.screenshot({ path: join(shots, `lark-return-${viewport}.png`) });
+  await page.getByRole("button", { name: "Back to settings" }).click();
+  await page.waitForURL(u => u.searchParams.get("tab") === "integrations"
+    && u.searchParams.get("integration") === `builtin:feishu-bot@${owner}` && u.hash === "#lark-sync");
+}
+
 async function save(page, path, action) {
   const [response] = await Promise.all([
     page.waitForResponse(r => new URL(r.url()).pathname === "/api/v1/" + path && r.request().method() === "PUT"),
@@ -264,6 +286,7 @@ async function scenario(browser, width, theme) {
     await noOverflow(page);
 
     await legacyPages(page, `${width}-${theme}`);
+    await larkReturn(page, `${width}-${theme}`);
     for (const test of mixed) {
       await scopedRouting(page, context, requests, test, shots && !test.enabled && test.projection
         ? join(shots, `read-only-${width}-${theme}.png`) : undefined);
@@ -285,7 +308,7 @@ async function scenario(browser, width, theme) {
     if (shots) await page.screenshot({ path: join(shots, `sent-${width}-${theme}.png`) });
     assert.ok(!requests.some(r => r.path === "/api/v1/assistant" && r.method === "PUT" && r.body?.includes("integrations_v2")));
     assert.deepEqual(errors, []);
-    console.log(`PASS ${width}px ${theme}: GA, four mixed managers, missing flag, legacy bookmarks and Sent owner`);
+    console.log(`PASS ${width}px ${theme}: four integration configurations, missing flag, legacy bookmarks, Lark return and Sent owner`);
   } catch (error) {
     console.error(`FAIL ${width}px ${theme}`, errors);
     throw error;
