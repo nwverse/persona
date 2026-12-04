@@ -30,12 +30,13 @@
 | [scheduled-cron-editor](#scheduled-cron-editor) | `P1` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `shipped` |
 | [sidebar-navigation-sync](#sidebar-navigation-sync) | `P1` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `shipped` |
 | [inbox-folders](#inbox-folders) | `P1` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `shipped` |
-| [rust-core-continuity](#rust-core-continuity) | `P2` | `arch-migration` | `n/a` | `n/a` | `gap` | `gap` | `gap` |
+| [rust-core-continuity](#rust-core-continuity) | `P2` | `arch-migration` | `n/a` | `n/a` | `gap` | `gap` | `shipped` |
+| [extension-client-platforms](#extension-client-platforms) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `n/a` |
 | [extension-compose-handoff](#extension-compose-handoff) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `shipped` |
 | [new-agent-pin-default-model](#new-agent-pin-default-model) | `P2` | `sync-fix` | `shipped` | `shipped` | `gap` | `gap` | `shipped` |
 | [reply-language-translate-button](#reply-language-translate-button) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [main-accept-all-verifications](#main-accept-all-verifications) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `gap` | `shipped` |
-| [assistant-watches](#assistant-watches) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `gap` |
+| [assistant-watches](#assistant-watches) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 
 ## Item profiles
 
@@ -278,11 +279,32 @@
    - **Web** (`n/a`): Web runs TypeScript in the browser/Electron renderer and does not embed the native mobile `native/app-core` FFI library.
    - **iOS** (`gap`): `ProductionContinuityShadow.swift` links `PersonaCore` in `#if DEBUG && os(iOS)` shadow mode only; Release builds remain on Swift continuity code.
    - **Android** (`gap`): `RustContinuityAdapter.kt` exists and runs in DEBUG/tests, but Release `ContinuityAdapters.kt` hardcodes `KotlinContinuityAdapter`.
-   - **Harmony** (`gap`): `CoreProjections.ts`, `NativeCore.ets`, `PersonaCore.ts`, and `AgentListAdapter.ts` consolidate 8 production projection entry points onto `native/app-core` (`libpersona_core_ohos.so`), while full chat continuity and cold recovery remain on native ArkTS (`TranscriptModel.ets`).
+   - **Harmony** (`shipped`): `CoreContinuityDriver.ts`, `NativeCore.ets`, `PersonaCore.ts`, and `TranscriptModel.ets` drive production chat continuity, gap-fill recovery, `ListOp` item deltas, and snapshot continuity through `native/app-core` (`libpersona_core_ohos.so`), alongside `CoreProjections.ts` and `AgentListAdapter.ts`.
 5. **Exit bar**: iOS, Android, and Harmony Release builds drive production chat continuity and recovery through `native/app-core` with zero shadow parity regressions.
 6. **Evidence**:
    - Issues: [#6793](https://github.com/nwverse/persona/issues/6793)
-   - Paths: `native/app-core/Cargo.toml`, `apple/Persona/App/ProductionContinuityShadow.swift`, `apple/Packages/PersonaCore/Sources/PersonaCore/CoreContinuityShadow.swift`, `android/core/data/src/release/kotlin/persona/core/data/ContinuityAdapters.kt`, `android/core/data/src/main/kotlin/persona/core/data/RustContinuityAdapter.kt`, `harmony/entry/src/main/ets/core/CoreProjections.ts`, `harmony/entry/src/main/ets/core/PersonaCore.ts`, `harmony/entry/src/main/ets/platform/NativeCore.ets`, `docs/plans/plan-rust-core.md`
+   - Paths: `native/app-core/Cargo.toml`, `apple/Persona/App/ProductionContinuityShadow.swift`, `apple/Packages/PersonaCore/Sources/PersonaCore/CoreContinuityShadow.swift`, `android/core/data/src/release/kotlin/persona/core/data/ContinuityAdapters.kt`, `android/core/data/src/main/kotlin/persona/core/data/RustContinuityAdapter.kt`, `harmony/entry/src/main/ets/core/CoreContinuityDriver.ts`, `harmony/entry/src/main/ets/core/CoreProjections.ts`, `harmony/entry/src/main/ets/core/PersonaCore.ts`, `harmony/entry/src/main/ets/core/AgentListAdapter.ts`, `harmony/entry/src/main/ets/platform/NativeCore.ets`, `harmony/entry/src/main/ets/models/TranscriptModel.ets`, `docs/plans/plan-rust-core.md`
+
+### extension-client-platforms
+
+**Title:** Extension client platforms and declarative fallback pages · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Send the rendering platform when discovering and opening extension pages.
+   - Show declared client platforms with the existing marketplace and management actions.
+2. **Impact**: People can install and manage extensions across devices and open compatible pages from the same navigation entry.
+3. **Rollout**: Optional manifest fields and additive response metadata. Undeclared extensions keep the same behavior on every client.
+4. **Client status**:
+   - **Server** (`shipped`): The manager negotiates discovery and page routing, and projects the selected release's client platforms.
+   - **Web** (`shipped`): The marketplace and installed details show supported clients, and direct links display the hub's unsupported-device notice.
+   - **iOS** (`gap`): Existing iOS request metadata enables server-side filtering and fallback. The native marketplace does not show platform badges yet.
+   - **Android** (`gap`): Existing Android request metadata enables server-side filtering and fallback. The native marketplace does not show platform badges yet.
+   - **Harmony** (`n/a`): The extension platform contract does not declare Harmony as a separate renderer.
+   - **Desktop**: The desktop shell uses the Web platform. The contract accepts mac for native Mac renderer requests.
+5. **Exit bar**: Native clients display platform support while preserving their existing install and management actions.
+6. **Evidence**:
+   - Issues: [#22675](https://github.com/nwverse/persona/issues/22675)
+   - Paths: `schema/extension/manifest.schema.json`, `server/internal/extmgr/extension_ui.go`, `server/internal/extmgr/extension_market_catalog.go`, `web/src/views/settings/ExtensionClientSupport.tsx`, `docs/extensions/extensions.md`
 
 ### extension-compose-handoff
 
@@ -380,8 +402,8 @@
    - **Web** (`shipped`): Watching for you section on `/routines` with a Settings › Assistant link.
    - **iOS** (`shipped`): Watching for You page under Assistant Profile › On Its Own and a row on Scheduled Tasks (`AssistantWatchesView`).
    - **Android** (`gap`): No watches screen yet; follow-up issue linked from
-   - **Harmony** (`gap`): No watches screen yet; follow-up issue linked from
+   - **Harmony** (`shipped`): `AssistantWatches.ts`, `AssistantWatchesModel.ets`, and `AssistantWatchesPage.ets` add the Watching for you screen under Settings › Assistant and next to Scheduled Tasks with sticky per-manager routing and `assistant_watches` reloads.
 5. **Exit bar**: Android and HarmonyOS list, pause, resume and delete watches against the same hub routes with the same plain-language labels.
 6. **Evidence**:
-   - Issues: [#21594](https://github.com/nwverse/persona/issues/21594)
-   - Paths: `server/internal/assistant/external_watches_routes.go`, `server/internal/assistantwire/external_watches.go`, `web/src/views/assistant/ExternalWatches.tsx`, `apple/Persona/Views/Assistant/AssistantWatches.swift`, `apple/Persona/Views/Assistant/AssistantWatchesView.swift`, `docs/apple/ios.md`
+   - Issues: [#21594](https://github.com/nwverse/persona/issues/21594), [#22696](https://github.com/nwverse/persona/issues/22696)
+   - Paths: `server/internal/assistant/external_watches_routes.go`, `server/internal/assistantwire/external_watches.go`, `web/src/views/assistant/ExternalWatches.tsx`, `apple/Persona/Views/Assistant/AssistantWatches.swift`, `apple/Persona/Views/Assistant/AssistantWatchesView.swift`, `docs/apple/ios.md`, `harmony/entry/src/main/ets/core/AssistantWatches.ts`, `harmony/entry/src/main/ets/models/AssistantWatchesModel.ets`, `harmony/entry/src/main/ets/components/AssistantWatchesPage.ets`, `harmony/tests/wave31a-watching-for-you.test.mjs`

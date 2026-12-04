@@ -2469,7 +2469,7 @@ func answerCard(t *testing.T, s *Service, id string, r proto.Resolution) {
 
 // serveAs is an app's request as the hub relays it, from a device with role ("" a full one).
 func serveAs(s *Service, role, method, path, body string) *httptest.ResponseRecorder {
-	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r := asApp(httptest.NewRequest(method, path, strings.NewReader(body)))
 	if role != "" {
 		r.Header.Set(RoleHeader, role)
 	}
@@ -4669,7 +4669,7 @@ func parkFor(t *testing.T, s *Service, id, what, on, until string) {
 	}
 }
 
-// holdDigest keeps the next supervision message back, as after any message that just went: what is raised waits.
+// holdDigest keeps the next supervision message back, as after any message that just went: a notice raised waits.
 func holdDigest(s *Service) {
 	s.supervise.mu.Lock()
 	s.supervise.init()

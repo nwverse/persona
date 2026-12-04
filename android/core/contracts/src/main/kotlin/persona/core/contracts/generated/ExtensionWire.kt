@@ -51,6 +51,10 @@ data class ExtensionManifest(
      * them instead.
      */
     val tags: List<String>? = null,
+    /**
+     * Client platforms this extension's UI supports. Omitted means all platforms.
+     */
+    val clients: List<String>? = null,
     val engines: ExtensionEngines? = null,
     val runtime: ExtensionRuntime? = null,
     val node: ExtensionNodeRuntime? = null,
@@ -528,6 +532,8 @@ data class ExtensionContributes(
     @SerialName("agent_filters") val agentFilters: List<ExtensionAgentFilterItem>? = null,
     val tunnels: List<ExtensionTunnelItem>? = null,
     @SerialName("routine_facts") val routineFacts: List<ExtensionRoutineFactsItem>? = null,
+    val schedules: List<ExtensionScheduleItem>? = null,
+    @SerialName("notification_categories") val notificationCategories: List<ExtensionNotificationCategoryItem>? = null,
     @SerialName("inbox_scopes") val inboxScopes: List<ExtensionInboxScopeItem>? = null,
     @SerialName("error_reports") val errorReports: List<ExtensionErrorReportsItem>? = null,
     @SerialName("auth_relay") val authRelay: List<ExtensionAuthRelayItem>? = null,
@@ -575,6 +581,8 @@ private data class ExtensionContributesKnown(
     @SerialName("agent_filters") val agentFilters: List<ExtensionAgentFilterItem>? = null,
     val tunnels: List<ExtensionTunnelItem>? = null,
     @SerialName("routine_facts") val routineFacts: List<ExtensionRoutineFactsItem>? = null,
+    val schedules: List<ExtensionScheduleItem>? = null,
+    @SerialName("notification_categories") val notificationCategories: List<ExtensionNotificationCategoryItem>? = null,
     @SerialName("inbox_scopes") val inboxScopes: List<ExtensionInboxScopeItem>? = null,
     @SerialName("error_reports") val errorReports: List<ExtensionErrorReportsItem>? = null,
     @SerialName("auth_relay") val authRelay: List<ExtensionAuthRelayItem>? = null,
@@ -591,7 +599,7 @@ private data class ExtensionContributesKnown(
 
 object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
     private val known = ExtensionContributesKnown.serializer()
-    private val keys = setOf<String>("connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "code_intelligence", "messaging")
+    private val keys = setOf<String>("connectors", "voice", "transcription", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "cloud_hosts", "code_intelligence", "messaging")
     override val descriptor: SerialDescriptor = known.descriptor
 
     override fun deserialize(decoder: Decoder): ExtensionContributes {
@@ -629,6 +637,8 @@ object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
             agentFilters = fields.agentFilters,
             tunnels = fields.tunnels,
             routineFacts = fields.routineFacts,
+            schedules = fields.schedules,
+            notificationCategories = fields.notificationCategories,
             inboxScopes = fields.inboxScopes,
             errorReports = fields.errorReports,
             authRelay = fields.authRelay,
@@ -677,6 +687,8 @@ object ExtensionContributesSerializer : KSerializer<ExtensionContributes> {
             agentFilters = value.agentFilters,
             tunnels = value.tunnels,
             routineFacts = value.routineFacts,
+            schedules = value.schedules,
+            notificationCategories = value.notificationCategories,
             inboxScopes = value.inboxScopes,
             errorReports = value.errorReports,
             authRelay = value.authRelay,
@@ -1366,6 +1378,114 @@ data class ExtensionRoutineFactsItem(
 )
 
 /**
+ * Identifies one scheduled job within its extension. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionScheduleContributionID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * A job the extension host runs on a schedule through schedule.run (#13402). Exactly one of every_minutes and cron
+ * must be given: every_minutes is 5 to 10080 minutes; cron is a standard 5-field rule (or an alias) read in the
+ * owner's time zone with runs at least 5 minutes apart. Requires an RPC runtime. At most 8 jobs per manifest.
+ */
+@Serializable
+data class ExtensionScheduleItem(
+    val id: ExtensionScheduleContributionID = ExtensionScheduleContributionID(""),
+    /**
+     * Shown to the owner and translated with l10n/<lang>.json schedules.<id>.
+     */
+    val title: String = "",
+    /**
+     * Run every N minutes, 5 to 10080 (at most once a week).
+     */
+    @SerialName("every_minutes") val everyMinutes: Int? = null,
+    /**
+     * A 5-field cron rule or an alias (@hourly, @daily, @midnight, @weekly, @monthly, @yearly, @annually), in the
+     * owner's time zone; runs at least 5 minutes apart. @every, a seconds field and TZ= are refused.
+     */
+    val cron: String? = null,
+    /**
+     * When true, an occurrence that ended interrupted or unavailable is retried (same run id, at most 3 attempts).
+     * Defaults to false.
+     */
+    val durable: Boolean? = null,
+)
+
+/**
+ * Identifies one notification category within its extension. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class ExtensionNotificationCategoryID(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * The category's default alert priority, with the same meaning as POST /api/v1/notify push_level: P0 must interrupt,
+ * P1 is the default (worth knowing), P2 is background news. The manifest default is P1; an alert without an explicit
+ * push level takes its category's priority. Closed: a newer value is decoded as unknown and the alert keeps its own
+ * level. A value this app does not know decodes to Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionNotificationPrioritySerializer::class)
+sealed interface ExtensionNotificationPriority {
+    val raw: String
+
+    data object P0 : ExtensionNotificationPriority { override val raw: String = "P0" }
+    data object P1 : ExtensionNotificationPriority { override val raw: String = "P1" }
+    data object P2 : ExtensionNotificationPriority { override val raw: String = "P2" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionNotificationPriority
+
+    companion object {
+        val ALL: List<ExtensionNotificationPriority> = listOf(ExtensionNotificationPriority.P0, ExtensionNotificationPriority.P1, ExtensionNotificationPriority.P2)
+
+        fun of(raw: String): ExtensionNotificationPriority = when (raw) {
+            "P0" -> ExtensionNotificationPriority.P0
+            "P1" -> ExtensionNotificationPriority.P1
+            "P2" -> ExtensionNotificationPriority.P2
+            else -> ExtensionNotificationPriority.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionNotificationPrioritySerializer : KSerializer<ExtensionNotificationPriority> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionNotificationPriority", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionNotificationPriority {
+        val raw = decoder.decodeString()
+        val value = ExtensionNotificationPriority.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionNotificationPriority) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * A kind of alert the extension sends with contributes.notification_categories (#13402): an id, a 1 to 40 character
+ * title and a default priority. The extension needs the notify scope (permissions.hub: [notify]) or hub_api. At most
+ * 16 categories per manifest. Categories are shown at install but not agreed to; each appears as a contribution whose
+ * switch later becomes the owner's mute. Alerts are not categorized yet in this slice.
+ */
+@Serializable
+data class ExtensionNotificationCategoryItem(
+    val id: ExtensionNotificationCategoryID = ExtensionNotificationCategoryID(""),
+    /**
+     * Shown to the owner and translated with l10n/<lang>.json notification_categories.<id>.
+     */
+    val title: String = "",
+    /**
+     * Default push grading urgency P0/P1/P2; omitted reads as P1.
+     */
+    val priority: ExtensionNotificationPriority? = null,
+)
+
+/**
  * Identifies one Inbox scope provider within its extension. It encodes as the bare string.
  */
 @Serializable
@@ -1793,6 +1913,15 @@ data class ExtensionUIItem(
     val title: String = "",
     val placement: String = "",
     /**
+     * Client platforms this UI supports. Omitted inherits the extension's clients; an explicit list can only narrow
+     * them.
+     */
+    val clients: List<String>? = null,
+    /**
+     * Full pages only. Another declarative full page in this extension to open when this page is unsupported.
+     */
+    @SerialName("fallback_ui") val fallbackUi: String? = null,
+    /**
      * launcher_section only.
      */
     val hosts: List<String>? = null,
@@ -1826,6 +1955,92 @@ data class ExtensionUIItem(
      * l10n's groups.
      */
     val group: ExtensionUIGroup? = null,
+    /**
+     * An optional custom Web page for a full-page placement. A static-only page needs no RPC runtime.
+     */
+    @SerialName("web_bundle") val webBundle: ExtensionWebBundle? = null,
+)
+
+/**
+ * Static pages have no action bridge. Privileged pages may declare named extension actions. A value this app does not
+ * know decodes to Unknown with the raw value, and encodes back as it came.
+ */
+@Serializable(with = ExtensionWebBundleTierSerializer::class)
+sealed interface ExtensionWebBundleTier {
+    val raw: String
+
+    data object Static : ExtensionWebBundleTier { override val raw: String = "static" }
+    data object Privileged : ExtensionWebBundleTier { override val raw: String = "privileged" }
+
+    /** A value this app does not know, kept as it came. */
+    data class Unknown(override val raw: String) : ExtensionWebBundleTier
+
+    companion object {
+        val ALL: List<ExtensionWebBundleTier> = listOf(ExtensionWebBundleTier.Static, ExtensionWebBundleTier.Privileged)
+
+        fun of(raw: String): ExtensionWebBundleTier = when (raw) {
+            "static" -> ExtensionWebBundleTier.Static
+            "privileged" -> ExtensionWebBundleTier.Privileged
+            else -> ExtensionWebBundleTier.Unknown(raw)
+        }
+    }
+}
+
+object ExtensionWebBundleTierSerializer : KSerializer<ExtensionWebBundleTier> {
+    override val descriptor: SerialDescriptor = PrimitiveSerialDescriptor("persona.core.contracts.generated.ExtensionWebBundleTier", PrimitiveKind.STRING)
+
+    override fun deserialize(decoder: Decoder): ExtensionWebBundleTier {
+        val raw = decoder.decodeString()
+        val value = ExtensionWebBundleTier.of(raw)
+        return value
+    }
+
+    override fun serialize(encoder: Encoder, value: ExtensionWebBundleTier) {
+        encoder.encodeString(value.raw)
+    }
+}
+
+/**
+ * Verified files for a full page, contained in web/<tier>/<page id>/ within the extension package.
+ */
+@Serializable
+data class ExtensionWebBundle(
+    val tier: ExtensionWebBundleTier = ExtensionWebBundleTier.Unknown(""),
+    /**
+     * A listed .html or .htm entry relative to the page directory.
+     */
+    val entry: String = "",
+    /**
+     * Every file in the page directory, in ascending path order with each path listed once.
+     */
+    val files: List<ExtensionWebBundleFile> = emptyList(),
+    /**
+     * Privileged only. Exact extension action names that the page may request.
+     */
+    @SerialName("allowed_actions") val allowedActions: List<String>? = null,
+    /**
+     * Privileged only. Optional confirmation requirements keyed by allowed action name.
+     */
+    @SerialName("action_metadata") val actionMetadata: Map<String, ExtensionWebBundleActionMetadata>? = null,
+)
+
+@Serializable
+data class ExtensionWebBundleActionMetadata(
+    /**
+     * Persona asks the user for confirmation before invoking the action.
+     */
+    val confirm: Boolean? = null,
+    /**
+     * Persona asks for destructive confirmation before invoking the action.
+     */
+    val destructive: Boolean? = null,
+)
+
+@Serializable
+data class ExtensionWebBundleFile(
+    val path: String = "",
+    val sha256: String = "",
+    val bytes: Long = 0L,
 )
 
 /**
@@ -3005,6 +3220,12 @@ data class ExtensionNotification(
     val ui: String? = null,
     val state: String? = null,
     val actions: List<ExtensionNotifyAction>? = null,
+    /**
+     * The extension's notification category id (one of its manifest notification_categories), when the alert named
+     * one (#13402). Older hubs omit it and older apps ignore it. Declared after actions so the generated positional
+     * constructors keep the historical (extension, ui, state, actions) parameter order.
+     */
+    val category: ExtensionNotificationCategoryID? = null,
 )
 
 /**

@@ -443,6 +443,19 @@ func (s *Service) allOwnSettings() []ownSetting {
 				return fmt.Sprint(autopullIdleDirectionsOf(s.settings(ctx))), nil
 			},
 			set: s.setAutopullIdleDirections},
+		{Setting: Setting{Key: autopullReplenishIdleDirectionsKey, Title: "Idle direction autopull replenishment", Actions: getSet,
+			About: "off by default (false). Active only when assistant.orchestration_policy is model_led, " +
+				"auto_supervision_mode is all, and assistant.autopull_idle_directions is true: quietly wakes " +
+				"idle repo-bound direction leaders with zero active agents and zero unattended-eligible ready to-dos " +
+				"(at most once per 24h per direction, with exponential quality backoff) to run a read-only repo scan " +
+				"and create 2-3 strictly internal ready engineering to-dos. Never triggers for non-repo directions, " +
+				"stays quiet during todos_v2_quiet_hours, and never permits outbound messages, production releases, " +
+				"spending, or P0 approval bypass",
+			Value: "true or false"},
+			get: func(ctx context.Context) (string, error) {
+				return fmt.Sprint(autopullReplenishIdleDirectionsOf(s.settings(ctx))), nil
+			},
+			set: s.setAutopullReplenishIdleDirections},
 		{Setting: Setting{Key: "assistant.task_workspace_preference", Title: "Task workspace preference", Actions: getSet,
 			About: "prefer-existing (default) reuses a free task directory. prefer-new isolates writable Git tasks. Read-only tasks use their original directory. Busy Git directories use a new workspace. Explicit choices take precedence. New workspaces follow naming rules on supported computers",
 			Value: "prefer-existing or prefer-new"},
@@ -750,6 +763,20 @@ func (s *Service) allOwnSettings() []ownSetting {
 				return fmt.Sprint(supervisionBatchMinutesOf(s.settings(ctx))), nil
 			},
 			set: s.setSupervisionBatchMinutes},
+		{Setting: Setting{Key: "assistant.question_timeout_minutes", Title: "Agents go on when nobody answers a question", Actions: getSet,
+			About: "0 (the default): an Agent's question waits until someone answers it, as before. A number of minutes: an " +
+				"Agent's question (Claude Code's AskUserQuestion, Codex's request_user_input) that nobody has answered after that " +
+				"long, or one minute before its card would go back to the terminal when that comes first, is answered for the " +
+				"user: nobody answered, do not wait, go on with your best judgment and state the assumption you made. The card " +
+				"closes as answered by the timeout, never as the user's answer or decision. Never applies to tool approvals, plans, " +
+				"terminal dialogs, forms or passwords, the assistant's own questions, a question in a turn the user started, " +
+				"or one of the user's six decisions (escalated to them, or classified so). Costs the Agent's turn going on. " +
+				"Applies from the next check (every 30 seconds), to questions already waiting too",
+			Value: "a whole number from 0 to 1440 minutes"},
+			get: func(ctx context.Context) (string, error) {
+				return fmt.Sprint(questionTimeoutMinutesOf(s.settings(ctx))), nil
+			},
+			set: s.setQuestionTimeoutMinutes},
 		{Setting: Setting{Key: "assistant.background_supervisor_keeps_context", Title: "The background supervisor keeps every round in context", Actions: getSet,
 			About: "off (the default): each round of the background supervisor starts from its first turn, in the same conversation: " +
 				"it reads its start brief and that round's supervision message, with only the tools supervision uses; what " +
@@ -1239,12 +1266,13 @@ var settingTitles = map[string]string{modulesKey: "title_modules", standingAutho
 	autoReviewFocusPromptKey:              "title_auto_review_focus_prompt",
 	maxReworkRoundsKey:                    "title_max_rework_rounds",
 	autopullIdleDirectionsKey:             "title_autopull_idle_directions",
+	autopullReplenishIdleDirectionsKey:    "title_autopull_replenish_idle_directions",
 	"assistant.task_workspace_preference": "title_task_workspace_preference",
 	"assistant.start_requested_tasks":     "title_start_requested_tasks", "assistant.launcher": "title_launcher", "assistant.limit_fallbacks": "title_limit_fallbacks", "assistant.rulebooks": "title_rulebooks",
 	"assistant.machine_fallbacks": "title_machine_fallbacks", "assistant.machine_fallback_minutes": "title_machine_fallback_minutes",
 	"assistant.recording_days": "title_recording_days", "assistant.recording_audio_days": "title_recording_audio_days", "assistant.recording_text_days": "title_recording_text_days", "assistant.delivery_gate": "title_delivery_gate", "assistant.done_needs_delivery": "title_done_needs_delivery",
 	"assistant.review_sample_percent": "title_review_sample_percent", "assistant.leaders": "title_leaders", "assistant.briefing_waits": "title_briefing_waits", "assistant.background_supervisor_keeps_context": "title_background_supervisor_keeps_context", "assistant.main_handoff_skips_background": "title_main_handoff_skips_background", "assistant.chat_reply_relay": "title_chat_reply_relay", chatReplyMutedChatsKey: "title_chat_reply_relay_muted_chats",
-	"assistant.interject_background": "title_interject_background", "assistant.claude_interactive": "title_claude_interactive", "assistant.agent_tasks": "title_agent_tasks", "assistant.task_lessons": "title_task_lessons", "assistant.memory_dreaming": "title_memory_dreaming", "assistant.close_ended_terminals": "title_close_ended_terminals", "assistant.agent_card_supervision": "title_agent_card_supervision", "assistant.agent_cards_to_owner": "title_agent_cards_to_owner", "assistant.inbox_signals": "title_inbox_signals", "assistant.auto_supervision_messages": "title_auto_supervision_messages", "assistant.auto_supervision_mode": "title_auto_supervision_mode", "inbox.todo_forward.enabled": "title_inbox_todo_forward", "assistant.pr_events_route_to_agent": "title_pr_events_route_to_agent", "assistant.main_supervises_own_tasks": "title_main_supervises_own_tasks", "assistant.supervision_batch_minutes": "title_supervision_batch_minutes", modelProfileBindingsKey: "title_model_bindings", "model_profiles.tiers": "title_model_tiers",
+	"assistant.interject_background": "title_interject_background", "assistant.claude_interactive": "title_claude_interactive", "assistant.agent_tasks": "title_agent_tasks", "assistant.task_lessons": "title_task_lessons", "assistant.memory_dreaming": "title_memory_dreaming", "assistant.close_ended_terminals": "title_close_ended_terminals", "assistant.agent_card_supervision": "title_agent_card_supervision", "assistant.agent_cards_to_owner": "title_agent_cards_to_owner", "assistant.inbox_signals": "title_inbox_signals", "assistant.auto_supervision_messages": "title_auto_supervision_messages", "assistant.auto_supervision_mode": "title_auto_supervision_mode", "inbox.todo_forward.enabled": "title_inbox_todo_forward", "assistant.pr_events_route_to_agent": "title_pr_events_route_to_agent", "assistant.main_supervises_own_tasks": "title_main_supervises_own_tasks", "assistant.supervision_batch_minutes": "title_supervision_batch_minutes", "assistant.question_timeout_minutes": "title_question_timeout_minutes", modelProfileBindingsKey: "title_model_bindings", "model_profiles.tiers": "title_model_tiers",
 	supervisionTriageSettingKey:               "title_supervision_triage",
 	"assistant.load_all_tools":                "title_load_all_tools",
 	"assistant.meeting_transcription_default": "title_meeting_transcription_default",

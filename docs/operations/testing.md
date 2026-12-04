@@ -164,10 +164,14 @@ tracked in #1214; cache-based test substitution is not allowed.
 
 To check the iOS deployment floor (#10261), dispatch **Apple CI** with lane **ios18**
 (`gh workflow run apple-test.yml -f lane=ios18`). The regular CI workflow continues to select `ios`.
-Selecting `lane=ios` runs both the main `apple` job (`scripts/ci/apple.sh ios`, 120-minute limit) and the parallel
-`ios-core-only` job (`scripts/ci/apple.sh ios-core-only`, 60-minute limit, building `PERSONA_CORE_ONLY=YES` without
-feature modules) under the same `apple` workflow call, so a failure in either blocks **CI required** (#14496);
-`gh workflow run apple-test.yml -f lane=ios-core-only` runs the core-only build on its own.
+Selecting `lane=ios` runs the main `apple` job (`scripts/ci/apple.sh ios`, 120-minute limit) and two parallel jobs under
+the same `apple` workflow call, so a failure in any of them blocks **CI required**: `ios-core-only`
+(`scripts/ci/apple.sh ios-core-only`, 60-minute limit, building `PERSONA_CORE_ONLY=YES` without feature modules, #14496)
+and `ios-build` (`scripts/ci/apple.sh ios-build`, 60-minute limit: the unsigned iphoneos build of the app with its Watch
+app and extensions, and the no-CallKit, stack-frame and AppleDomain checks on it, #11828). The `ios` lane itself no longer
+runs the device build; the local `all` lane runs everything. `gh workflow run apple-test.yml -f lane=ios-core-only` or
+`-f lane=ios-build` runs one of them on its own. The offline unit-test build passes CI-only settings (no debug info, no
+index store, `-driver-batch-size-limit 150`) that `apple/project.yml`, local and release builds do not use.
 The compatibility job uses the runner's installed iOS 18.6 image, or requests that exact version from Xcode.
 Each dispatch resolves packages, builds the ad-hoc test host, and runs the offline suites with the regular iOS fixture exclusions.
 The About version comparisons use their English visual configuration and disposable screenshot directories. The compact suite
@@ -387,6 +391,18 @@ repair worker may not edit baselines (`docs/operations/main-verification.md`), s
 - **Apple's ratchets** (`TokenRatchetTests` and the other PersonaTests baselines, `scripts/test/apple_perf_baseline.json`,
   `scripts/test/apple_state_initial_values_baseline.json`, `scripts/test/apple_isolation_baseline.json`) still fail when a count falls
   below its baseline; they change in a separate PR verified on a Mac.
+
+## Test files by feature
+
+A Go test goes into the test file of the feature it covers, not a file named for the review round that asked for it
+(#22918). One file per round (`*_review8_test.go`, `*_adversarial_r4_test.go`, `*_r6_fix_test.go`,
+`*_final_audit_test.go`, `*_hardening_test.go`, `*_regression_test.go`, `*_gaps_test.go`) left the same scenario tested
+in several places: in December 2026, 73 such files with 394 tests were folded back into their features' files, each
+overlap told from real coverage by a mutation check. `scripts/ci/changed_ratchets.py` (run by `scripts/hooks/merge-pr.sh`)
+refuses a `_test.go` file that a change adds, or renames to, under such a name: a segment `reviewN`, `roundN`, `rN_fix`,
+`adversarial` (with `_rN`), `final_audit` / `final_review` / `final_round`, `hardening`, `regression`, `gaps` or `fix`.
+The files the tree already has stay until someone folds them in. A feature's own name (`project_review`,
+`supervise_review_cards`) is no round.
 
 ## Slow server tests
 
@@ -1835,7 +1851,7 @@ Long-scroll uses `XCTOSSignpostMetric`; simulator reports duration, not dropped 
 - Verify swipe actions, long-press menu, Working cancellation, failed close retaining tab/confirmation, current close switches neighbor, other close doesn't switch, last close returns.
   Run existing create/switch regressions too; inspect light/dark. `sibling-*` attachments in `.xcresult`,
   export `xcrun xcresulttool export attachments --path <result> --output-path <directory>`; don't swallow failures writing directly from test process to host `/tmp`.
-- `GET /mock/session_close` returns attempts/closed targets; `?fail=1` returns 503 unchanged. `/mock/reset` resets.
+- `GET /mock/session_close` returns attempts/closed targets; `?fail=1` returns 503 unchanged; `?occupied=agent|command|shell` refuses a close with what the stopped Agent's terminal holds now and a `close_token`, and closes it once that token comes back as `terminal_token` (#22965). `/mock/reset` resets.
   `python3 -I scripts/mock/test_session_close_mock.py` checks retained history, other Agents unchanged, failure/reset.
 - Never close real-hub sessions for tests; command exit 0 doesn't replace checking actual run/skip counts.
 
@@ -1980,12 +1996,12 @@ TEST_RUNNER_PERSONA_HUB_A=http://127.0.0.1:18760 TEST_RUNNER_PERSONA_HUB_B=http:
   `-tab dev` merged Agents, `-tab settings -openHubs YES`, `-tab settings -openMachines YES` grouped Machines,
   `-openHub <group id or index>` current hub. `-openSession` accepts `group id|machine/session`, otherwise finds by session.
   On Xcode 27.2 put `--` before direct `simctl launch` DEBUG arguments so they reach `UserDefaults`; `MultiHubTests` uses the same separator.
-- Same-group failover: Settings › hub shows In use; `GET /mock/down?s=40` or stop by port. Within ~10+ seconds another group member becomes In use, title unchanged.
+- Same-group failover: Settings › Hub Connection shows In use; `GET /mock/down?s=40` or stop by port. Within ~10+ seconds another group member becomes In use, title unchanged.
 - Rejected group: `GET /mock/reject?s=30` on every member drops its sockets and answers 401 to API handshakes (`s=0` clears). Apply it to every member so the group cannot fail over. `testRevokedGroupSaysPairingExpiredAndOffersPairAgain` verifies the caution dot, reason, Pair Again, and the other group staying In use; screenshots wait for the system icon-change alert to finish disappearing.
-- Member-only pairing (`testPairThroughMemberOnlyRoute`, #19592): start two `mock_hub.py` instances using the `mesh_pair_mock` domain (`scripts/mock/mesh_pair_mock.py`) and pass `TEST_RUNNER_PERSONA_PAIR_CENTER` and `TEST_RUNNER_PERSONA_PAIR_MEMBER`:
-  - Center: `PORT=18771 MOCK_HUB_ID=hub-center MOCK_HUB_NAME=Center MOCK_PAIR_TOKEN=jp_mockpair MOCK_MESH_CENTER=hub-center MOCK_MACHINE_NAMES='{"macbook":"中心 MacBook"}' python3 scripts/mock/mock_hub.py &`
+- Member-only pairing (`testPairThroughMemberOnlyRoute`, #19592): start two fresh `mock_hub.py` instances for every run (the pairing token trades once) using the `mesh_pair_mock` domain (`scripts/mock/mesh_pair_mock.py`) and pass `TEST_RUNNER_PERSONA_PAIR_CENTER` and `TEST_RUNNER_PERSONA_PAIR_MEMBER`:
+  - Center: `PORT=18771 MOCK_HUB_ID=hub-center MOCK_HUB_NAME=Center MOCK_PAIR_TOKEN=jp_mockpair MOCK_MESH_CENTER=hub-center MOCK_MACHINE_NAMES='{"server":"中心服务器"}' python3 scripts/mock/mock_hub.py &`
   - Member: `PORT=18772 MOCK_HUB_ID=hub-member MOCK_HUB_NAME=Member MOCK_MESH_CENTER=hub-center MOCK_MESH_FORWARD=http://127.0.0.1:18771 python3 scripts/mock/mock_hub.py &`
-  - Run `TEST_RUNNER_PERSONA_PAIR_CENTER=http://127.0.0.1:18771 TEST_RUNNER_PERSONA_PAIR_MEMBER=http://127.0.0.1:18772 xcodebuild test … -only-testing:PersonaUITests/MultiHubTests/testPairThroughMemberOnlyRoute` (the test marks direct center access down with `/mock/down?s=180` while `X-Mock-Via-Member: 1` forwarded traffic succeeds, verifies cold relaunch via the member, then clears `/mock/down?s=0` and verifies recovery to the center).
+  - Run `TEST_RUNNER_PERSONA_PAIR_CENTER=http://127.0.0.1:18771 TEST_RUNNER_PERSONA_PAIR_MEMBER=http://127.0.0.1:18772 xcodebuild test … -only-testing:PersonaUITests/MultiHubTests/testPairThroughMemberOnlyRoute` (the test marks direct center access down with `/mock/down?s=180` while `X-Mock-Via-Member: 1` forwarded traffic succeeds; confirms the engine step, which names the center's hub machine and saves with a `PUT` the member relays; checks the member's `/mock/hits` for the token trade, the WebSocket and that `PUT`; verifies cold relaunch via the member, then clears `/mock/down?s=0` and verifies recovery to the center). The mock center does not list its member in `hello.mesh`, so the test exercises the member candidate the app learns from `via`; once back on the center, the Member row is gone from Settings › Hub Connection, where a real center, which lists its members, keeps it.
 - One-group zero change: build DEBUG before in detached worktree, same mock/group args/status bar/clock, 14 pages × light/dark;
   repeat after, pixel compare. Repeated shots from same build identify noise (system spinner/Liquid Glass highlights vary per launch); exclude noise, inspect remaining differences.
   Only allowed change: hub row added to Settings Server section.
