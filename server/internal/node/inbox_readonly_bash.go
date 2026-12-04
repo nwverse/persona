@@ -21,7 +21,7 @@ const (
 
 var (
 	inboxBareCmdRe      = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
-	inboxHelpSubcmdRe   = lazyre.New(`^[A-Za-z0-9+][A-Za-z0-9._+-]{0,63}$`)
+	inboxHelpSubcmdRe   = lazyre.New(`^[A-Za-z0-9+][A-Za-z0-9_+-]{0,63}$`)
 	inboxJqEnvBuiltinRe = lazyre.New(`(^|[^.\w])env\b|\$ENV\b|(^|[^.\w])(import|include)\s+"`)
 	inboxNumericFlagRe  = lazyre.New(`^[-+][0-9]+$`)
 	inboxCountArgRe     = lazyre.New(`^[+-]?[0-9]+[bBkKmMgGtTpPeEzZyY]*$`)
@@ -328,71 +328,34 @@ func inboxReadOnlyGateCall(gateIdx int, words []string, v larkVerdict) bool {
 	})
 }
 
-var inboxHelpExcludedCommands = map[string]bool{
-	// Shells
-	"sh": true, "bash": true, "zsh": true, "dash": true, "fish": true,
-	"csh": true, "tcsh": true, "ksh": true, "ash": true, "busybox": true,
-	// Interpreters, runtimes, compilers, package/build tools
-	"python": true, "python2": true, "python3": true, "node": true, "nodejs": true,
-	"deno": true, "bun": true, "perl": true, "ruby": true, "php": true,
-	"lua": true, "luajit": true, "awk": true, "gawk": true, "mawk": true, "nawk": true,
-	"tclsh": true, "wish": true, "rscript": true, "julia": true,
-	"pwsh": true, "powershell": true, "osascript": true, "swift": true,
-	"java": true, "javac": true, "gcc": true, "g++": true, "clang": true, "clang++": true,
-	"cc": true, "c++": true, "rustc": true, "cargo": true, "make": true,
-	"cmake": true, "ninja": true, "bazel": true, "npm": true, "npx": true,
-	"pnpm": true, "yarn": true, "pip": true, "pip3": true, "uv": true,
-	"poetry": true, "gem": true, "bundle": true, "composer": true,
-	// Wrappers, privilege escalation, debuggers, builtins
-	"env": true, "sudo": true, "su": true, "doas": true, "xargs": true,
-	"timeout": true, "nohup": true, "nice": true, "ionice": true, "stdbuf": true,
-	"setsid": true, "chroot": true, "strace": true, "ltrace": true, "gdb": true, "lldb": true,
-	"exec": true, "eval": true, "command": true, "builtin": true, "source": true,
-	// Network, remote, cloud, container, DB CLIs
-	"curl": true, "wget": true, "http": true, "xh": true, "nc": true, "ncat": true,
-	"netcat": true, "socat": true, "telnet": true, "ftp": true, "sftp": true,
-	"ssh": true, "scp": true, "rsync": true, "slogin": true, "rsh": true,
-	"dig": true, "nslookup": true, "host": true, "ping": true, "traceroute": true,
-	"whois": true, "nmap": true, "tcpdump": true, "gh": true, "glab": true,
-	"aws": true, "gcloud": true, "az": true, "kubectl": true, "helm": true,
-	"docker": true, "podman": true, "nerdctl": true, "crictl": true,
-	"terraform": true, "ansible": true, "sqlite3": true, "psql": true,
-	"mysql": true, "redis-cli": true, "mongosh": true, "mail": true, "sendmail": true, "mutt": true,
-	// Destructive / file / archive / process / system mutation tools
-	"rm": true, "rmdir": true, "mv": true, "cp": true, "ln": true, "mkdir": true,
-	"mktemp": true, "touch": true, "tee": true, "dd": true, "truncate": true, "shred": true,
-	"chmod": true, "chown": true, "chgrp": true, "chattr": true, "setfacl": true,
-	"patch": true, "tar": true, "zip": true, "unzip": true, "gzip": true, "gunzip": true,
-	"bzip2": true, "xz": true, "zstd": true, "7z": true, "kill": true, "killall": true,
-	"pkill": true, "open": true, "xdg-open": true, "pbcopy": true, "pbpaste": true,
-	"xclip": true, "xsel": true, "crontab": true, "at": true, "systemctl": true,
-	"launchctl": true, "service": true, "mount": true, "umount": true, "fdisk": true,
-	"mkfs": true, "reboot": true, "shutdown": true, "halt": true,
-	"passwd": true, "useradd": true, "userdel": true, "usermod": true,
-	// Environment / process inspection & credential managers
-	"printenv": true, "set": true, "export": true, "unset": true, "declare": true, "typeset": true,
-	"ps": true, "top": true, "htop": true, "lsof": true,
-	"op": true, "security": true, "gpg": true, "gpg2": true, "ssh-keygen": true,
-	"ssh-add": true, "keychain": true, "pass": true, "vault": true, "cua-driver": true,
+var inboxHelpMultiSubcmdCommands = map[string]bool{
+	"git":      true,
+	"go":       true,
+	"lark-cli": true,
+	"personad": true,
 }
 
-func inboxHelpCommandExcluded(cmd string, gates []proto.CommandGate) bool {
-	low := strings.ToLower(cmd)
-	if inboxHelpExcludedCommands[low] {
-		return true
-	}
-	if cmd != "lark-cli" && gateOf(gates, cmd) >= 0 {
-		return true
-	}
-	for _, prefix := range []string{"python", "ruby", "perl", "php", "lua", "node", "gcc-", "g++-", "clang-"} {
-		if strings.HasPrefix(low, prefix) && len(low) > len(prefix) {
-			next := low[len(prefix)]
-			if next >= '0' && next <= '9' {
-				return true
-			}
-		}
-	}
-	return false
+// inboxHelpAllowedCommands is the strict allowlist of bare commands permitted on the
+// --help / -h / --version / -V fast path (Category B audited local read-only commands plus
+// lark-cli and personad). Any command outside this allowlist (including shells, interpreters,
+// exec wrappers such as xcrun/arch/caffeinate/sandbox-exec, alternative runtimes such as pypy3,
+// network CLIs, destructive tools, and unknown binaries) fails closed.
+var inboxHelpAllowedCommands = map[string]bool{
+	// Multi-subcommand CLIs (0..3 safe subcommands allowed).
+	"git": true, "go": true, "lark-cli": true, "personad": true,
+	// Category B single-layer audited read-only utilities (exact 2-word form only).
+	"pwd": true, "uname": true, "whoami": true, "uptime": true, "nproc": true,
+	"hostname": true, "free": true, "id": true, "which": true, "type": true,
+	"basename": true, "dirname": true, "date": true,
+	"cat": true, "head": true, "tail": true, "wc": true, "nl": true,
+	"cut": true, "tr": true, "column": true, "fold": true, "fmt": true,
+	"rev": true, "tac": true, "strings": true, "file": true, "stat": true,
+	"realpath": true, "readlink": true, "sha256sum": true, "shasum": true, "md5sum": true,
+	"diff": true, "cmp": true, "comm": true, "paste": true,
+	"ls": true, "tree": true, "du": true, "df": true,
+	"sort": true, "uniq": true, "sed": true, "jq": true,
+	"grep": true, "egrep": true, "fgrep": true, "rg": true,
+	"fd": true, "fdfind": true, "find": true,
 }
 
 func inboxHelpOrVersionAllowed(words []string, gates []proto.CommandGate) bool {
@@ -400,7 +363,10 @@ func inboxHelpOrVersionAllowed(words []string, gates []proto.CommandGate) bool {
 		return false
 	}
 	cmd := words[0]
-	if !inboxBareCmdRe.MatchString(cmd) || inboxHelpCommandExcluded(cmd, gates) {
+	if !inboxBareCmdRe.MatchString(cmd) || !inboxHelpAllowedCommands[cmd] {
+		return false
+	}
+	if cmd != "lark-cli" && gateOf(gates, cmd) >= 0 {
 		return false
 	}
 	last := words[len(words)-1]
@@ -408,6 +374,9 @@ func inboxHelpOrVersionAllowed(words []string, gates []proto.CommandGate) bool {
 	case "--help", "-h", "--version", "-V":
 	default:
 		return false
+	}
+	if !inboxHelpMultiSubcmdCommands[cmd] {
+		return len(words) == 2
 	}
 	for _, sub := range words[1 : len(words)-1] {
 		if !inboxHelpSubcmdRe.MatchString(sub) || strings.Contains(sub, "..") {
@@ -3240,6 +3209,92 @@ func (n *Node) inboxCheckGitLsFiles(args []string, gitCwd string) bool {
 }
 
 func (n *Node) inboxCheckGitReadOnlyPlumbing(sub string, args []string, gitCwd string) bool {
+	var (
+		longBool   map[string]bool // true = inline "=val" permitted (optional value), false = no inline value
+		longNum    map[string]bool // requires plain digits (inline or next arg)
+		longString map[string]bool // requires arbitrary string value (inline or next arg)
+		shortBool  string
+		shortNum   string // short flags taking plain digits (inline or next arg)
+		shortCount bool   // allow -<N> such as -5
+	)
+	switch sub {
+	case "rev-parse":
+		longBool = map[string]bool{
+			"--show-toplevel": false, "--show-superproject-working-tree": false,
+			"--show-prefix": false, "--show-cdup": false, "--show-object-format": true,
+			"--git-dir": false, "--absolute-git-dir": false, "--git-common-dir": false,
+			"--is-inside-git-dir": false, "--is-inside-work-tree": false,
+			"--is-bare-repository": false, "--is-shallow-repository": false,
+			"--abbrev-ref": true, "--short": true, "--symbolic": false,
+			"--symbolic-full-name": false, "--verify": false, "--quiet": false,
+			"--revs-only": false, "--no-revs": false, "--flags": false, "--no-flags": false,
+			"--all": false, "--branches": true, "--tags": true, "--remotes": true,
+			"--HEAD": false, "--not": false,
+		}
+		shortBool = "q"
+	case "rev-list":
+		longBool = map[string]bool{
+			"--count": false, "--all": false, "--branches": true, "--tags": true, "--remotes": true,
+			"--first-parent": false, "--merges": false, "--no-merges": false,
+			"--min-parents": true, "--max-parents": true, "--reverse": false,
+			"--left-right": false, "--left-only": false, "--right-only": false,
+			"--cherry-pick": false, "--cherry-mark": false, "--cherry": false, "--boundary": false,
+			"--topo-order": false, "--date-order": false, "--author-date-order": false,
+			"--ancestry-path": true, "--simplify-by-decoration": false, "--full-history": false,
+			"--dense": false, "--sparse": false, "--oneline": false,
+			"--abbrev-commit": false, "--no-abbrev-commit": false, "--abbrev": true,
+			"--pretty": true, "--header": false, "--parents": false, "--children": false,
+			"--timestamp": false, "--objects": false, "--objects-edge": false,
+			"--no-walk": true, "--quiet": false,
+		}
+		longNum = map[string]bool{"--max-count": true, "--skip": true}
+		longString = map[string]bool{
+			"--since": true, "--after": true, "--until": true, "--before": true,
+			"--author": true, "--committer": true, "--grep": true, "--format": true,
+		}
+		shortBool = "q"
+		shortNum = "n"
+		shortCount = true
+	case "describe":
+		longBool = map[string]bool{
+			"--dirty": true, "--broken": true, "--all": false, "--tags": false,
+			"--contains": false, "--exact-match": false, "--always": false,
+			"--first-parent": false, "--long": false, "--abbrev": true,
+			"--candidates": true, "--debug": false,
+		}
+		longString = map[string]bool{"--match": true, "--exclude": true}
+	case "merge-base":
+		longBool = map[string]bool{
+			"--all": false, "--octopus": false, "--is-ancestor": false,
+			"--independent": false, "--fork-point": false,
+		}
+		shortBool = "a"
+	case "name-rev":
+		longBool = map[string]bool{
+			"--tags": false, "--all": false, "--name-only": false,
+			"--no-undefined": false, "--always": false,
+		}
+		longString = map[string]bool{"--refs": true, "--exclude": true}
+	case "for-each-ref":
+		longBool = map[string]bool{
+			"--merged": true, "--no-merged": true, "--ignore-case": false,
+			"--omit-empty": false, "--color": true, "--no-color": false,
+		}
+		longNum = map[string]bool{"--count": true}
+		longString = map[string]bool{
+			"--format": true, "--sort": true, "--contains": true,
+			"--no-contains": true, "--points-at": true,
+		}
+	case "show-ref":
+		longBool = map[string]bool{
+			"--head": false, "--heads": false, "--tags": false, "--dereference": false,
+			"--hash": true, "--verify": false, "--abbrev": true, "--quiet": false, "--exists": false,
+		}
+		shortBool = "hdsq"
+	default:
+		return false
+	}
+
 	afterEnd := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -3249,12 +3304,8 @@ func (n *Node) inboxCheckGitReadOnlyPlumbing(sub string, args []string, gitCwd s
 		}
 		if !afterEnd && strings.HasPrefix(arg, "--") {
 			key, val, inline := strings.Cut(arg, "=")
-			switch key {
-			case "--textconv", "--filters", "--batch", "--batch-check", "--batch-all-objects", "--batch-command",
-				"--exclude-from", "--exclude-per-directory", "--pathspec-from-file", "--stdin",
-				"--file", "--resolve-git-dir", "--parseopt", "--sq-quote", "--git-path", "--object-info":
-				return false
-			case "--max-count", "--skip":
+			switch {
+			case longNum[key]:
 				if !inline {
 					if i+1 >= len(args) {
 						return false
@@ -3265,26 +3316,30 @@ func (n *Node) inboxCheckGitReadOnlyPlumbing(sub string, args []string, gitCwd s
 				if !inboxPlainDigitsRe.MatchString(val) {
 					return false
 				}
-			case "--format", "--sort", "--since", "--after", "--until", "--before",
-				"--author", "--committer", "--grep", "--match", "--exclude", "--contains", "--no-contains", "--points-at":
+			case longString[key]:
 				if !inline {
 					if i+1 >= len(args) {
 						return false
 					}
 					i++
 				}
+			default:
+				allowInline, ok := longBool[key]
+				if !ok || (inline && !allowInline) {
+					return false
+				}
 			}
 			continue
 		}
 		if !afterEnd && strings.HasPrefix(arg, "-") && len(arg) > 1 {
-			if inboxGitShortNumRe.MatchString(arg) {
+			if shortCount && inboxGitShortNumRe.MatchString(arg) {
 				continue
 			}
 			for j := 1; j < len(arg); j++ {
-				switch arg[j] {
-				case 'X', 'F':
-					return false
-				case 'n':
+				ch := rune(arg[j])
+				switch {
+				case strings.ContainsRune(shortBool, ch):
+				case strings.ContainsRune(shortNum, ch):
 					var num string
 					if j+1 == len(arg) {
 						if i+1 >= len(args) {
@@ -3299,6 +3354,8 @@ func (n *Node) inboxCheckGitReadOnlyPlumbing(sub string, args []string, gitCwd s
 						return false
 					}
 					j = len(arg)
+				default:
+					return false
 				}
 			}
 			continue
@@ -3313,7 +3370,6 @@ func (n *Node) inboxCheckGitReadOnlyPlumbing(sub string, args []string, gitCwd s
 			}
 		}
 	}
-	_ = sub
 	return true
 }
 

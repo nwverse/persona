@@ -1033,3 +1033,138 @@ func TestInboxLocalReadOnlyBashGitOperandCredentialGuard(t *testing.T) {
 		})
 	}
 }
+
+func TestInboxLocalReadOnlyBashPlumbingAndHelpAllowlist(t *testing.T) {
+	needsLarkGate(t)
+	f := newInboxReadOnlyFixture(t, true, proto.ModeDefault)
+	cleanRepo := filepath.Join(f.home, "clean_plumbing_repo")
+	if err := os.MkdirAll(cleanRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	allowed := []struct {
+		name string
+		cmd  string
+	}{
+		// Git read-only plumbing safe allowlisted flags
+		{"rev-parse abbrev-ref", "git rev-parse --abbrev-ref HEAD"},
+		{"rev-parse show-toplevel", "git rev-parse --show-toplevel"},
+		{"rev-parse short verify", "git rev-parse --short --verify HEAD"},
+		{"rev-parse git-dir", "git rev-parse --git-dir --is-inside-work-tree"},
+		{"rev-list count", "git rev-list --count main..HEAD"},
+		{"rev-list first-parent max-count", "git rev-list --first-parent --max-count 5 --oneline HEAD"},
+		{"rev-list short n", "git rev-list -n 5 HEAD"},
+		{"rev-list short count", "git rev-list -5 HEAD"},
+		{"describe tags always dirty", "git describe --tags --always --dirty"},
+		{"describe exact-match", "git describe --exact-match --tags HEAD"},
+		{"merge-base is-ancestor", "git merge-base --is-ancestor main HEAD"},
+		{"merge-base plain", "git merge-base main HEAD"},
+		{"name-rev name-only", "git name-rev --name-only HEAD"},
+		{"for-each-ref sort format", "git for-each-ref --sort=-committerdate --format='%(refname:short)' --count=5 refs/heads"},
+		{"show-ref heads tags", "git show-ref --heads --tags"},
+		// Help/version strict allowlist (multi-subcmd CLIs and 2-word Category B tools)
+		{"git diff help", "git diff --help"},
+		{"go doc help", "go doc --help"},
+		{"go version help", "go --help"},
+		{"lark-cli multi-subcmd help", "lark-cli im +chat-search --help"},
+		{"personad version", "personad --version"},
+		{"personad subcmd help", "personad hub --help"},
+		{"rg version", "rg --version"},
+		{"jq help", "jq --help"},
+		{"cat help", "cat --help"},
+		{"ls short h", "ls -h"},
+		{"find version", "find --version"},
+	}
+	for _, tc := range allowed {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			before := len(f.fh.interactions())
+			dec, reason, err := f.n.larkCheck(context.Background(), testThread, cleanRepo, tc.cmd,
+				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec != "allow" {
+				t.Fatalf("cmd=%q got decision=%q reason=%q, want allow", tc.cmd, dec, reason)
+			}
+			if len(f.fh.interactions()) != before {
+				t.Fatalf("cmd=%q unexpectedly opened a card", tc.cmd)
+			}
+		})
+	}
+
+	rejected := []struct {
+		name string
+		cmd  string
+	}{
+		// P1: git plumbing unknown / file-writing / file-reading flags fail closed
+		{"rev-list --output=", "git rev-list --output=/tmp/pwn HEAD"},
+		{"rev-list --output space", "git rev-list --output /tmp/pwn HEAD"},
+		{"rev-list -o", "git rev-list -o /tmp/pwn HEAD"},
+		{"rev-list --unknown-flag", "git rev-list --unknown-flag HEAD"},
+		{"rev-list --stdin", "git rev-list --stdin HEAD"},
+		{"rev-list --count=5 inline disallowed", "git rev-list --count=5 HEAD"},
+		{"rev-list --max-count non-digit", "git rev-list --max-count .env HEAD"},
+		{"rev-parse --output=", "git rev-parse --output=/tmp/pwn HEAD"},
+		{"rev-parse --git-path", "git rev-parse --git-path .env"},
+		{"rev-parse --resolve-git-dir", "git rev-parse --resolve-git-dir /tmp"},
+		{"rev-parse --parseopt", "git rev-parse --parseopt"},
+		{"rev-parse --sq-quote", "git rev-parse --sq-quote foo"},
+		{"rev-parse --unknown-flag", "git rev-parse --unknown-flag HEAD"},
+		{"describe --unknown-flag", "git describe --unknown-flag HEAD"},
+		{"describe -o", "git describe -o HEAD"},
+		{"merge-base --unknown-flag", "git merge-base --unknown-flag main HEAD"},
+		{"name-rev --annotate-stdin", "git name-rev --annotate-stdin"},
+		{"name-rev --unknown-flag", "git name-rev --unknown-flag HEAD"},
+		{"for-each-ref --shell", "git for-each-ref --shell refs/heads"},
+		{"for-each-ref --unknown-flag", "git for-each-ref --unknown-flag refs/heads"},
+		{"for-each-ref --count non-digit", "git for-each-ref --count .env refs/heads"},
+		{"show-ref --exclude-existing", "git show-ref --exclude-existing"},
+		{"show-ref --unknown-flag", "git show-ref --unknown-flag"},
+		// P2: help/version strict allowlist rejects exec wrappers, alternative runtimes, unknown binaries,
+		// middle-word smuggling on single-layer tools, and script/dot/path subcommands on multi-subcmd CLIs
+		{"xcrun python3 script --help", "xcrun python3 s.py --help"},
+		{"xcrun --help", "xcrun --help"},
+		{"pypy3 script --help", "pypy3 s.py --help"},
+		{"pypy3 --version", "pypy3 --version"},
+		{"arch wrapper --help", "arch -arm64 python3 s.py --help"},
+		{"caffeinate wrapper --help", "caffeinate python3 s.py --help"},
+		{"sandbox-exec wrapper --help", "sandbox-exec -f p.sb sh --help"},
+		{"unknown tool --help", "custom_cli --help"},
+		{"python3 --help", "python3 --help"},
+		{"node --help", "node --help"},
+		{"bun --help", "bun --help"},
+		{"deno --help", "deno --help"},
+		{"lua --help", "lua --help"},
+		{"env --help", "env --help"},
+		{"nohup --help", "nohup --help"},
+		{"setsid --help", "setsid --help"},
+		{"timeout --help", "timeout --help"},
+		{"curl --help", "curl --help"},
+		{"rm --help", "rm --help"},
+		{"op --help", "op --help"},
+		{"single-layer cat middle word --help", "cat .env --help"},
+		{"single-layer rg middle word --help", "rg secret --help"},
+		{"single-layer jq middle word --help", "jq env --help"},
+		{"single-layer find middle word --help", "find foo --help"},
+		{"multi-subcmd git dot script --help", "git s.py --help"},
+		{"multi-subcmd go dot script --help", "go main.go --help"},
+		{"multi-subcmd personad dot subcmd --help", "personad foo.bar --help"},
+		{"multi-subcmd git slash subcmd --help", "git a/b --help"},
+		{"multi-subcmd git flag before help", "git -c diff --help"},
+	}
+	for _, tc := range rejected {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			dec, reason, err := f.n.larkCheck(context.Background(), testThread, cleanRepo, tc.cmd,
+				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if dec == "allow" {
+				t.Fatalf("plumbing/help allowlist regression cmd=%q was unexpectedly allowed (reason=%q)", tc.cmd, reason)
+			}
+		})
+	}
+	if inboxHelpOrVersionAllowed([]string{"lark-cli", "foo.bar", "--help"}, nil) {
+		t.Fatalf("inboxHelpOrVersionAllowed unexpectedly allowed dotted lark-cli subcommand")
+	}
+}
