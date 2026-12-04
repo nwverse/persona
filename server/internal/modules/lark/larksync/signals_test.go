@@ -267,7 +267,243 @@ func TestDocSignalsSingleRunMultiPhaseUnionAndScopeDeferral(t *testing.T) {
 	if !slices.Equal(sht.Signals, []string{kbwire.SignalViewed}) {
 		t.Errorf("deferred viewed sheet signals = %v, want [viewed]", sht.Signals)
 	}
+	if entries := sourceEntries(sht.Sources); !slices.Equal(entries, []string{larksyncwire.EntryDocSearch}) {
+		t.Errorf("deferred viewed sheet source entries = %v, want [doc_search]", entries)
+	}
 }
+
+func sourceEntries(refs []larksyncwire.SourceRef) []string {
+	out := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		out = append(out, ref.Entry)
+	}
+	return out
+}
+
+// Regression test for scope-deferred non-message documents across later revisions:
+//  1. A viewed-only sheet discovered via open_time doc_search and deferred for a missing scope keeps EntryDocSearch
+//     (not EntryMessage) in the persisted index once recovered, so a later revision still emits [viewed] without a
+//     spurious mentions signal, and a subsequent real message link at the same revision promotes it to [mentions].
+//  2. An authored sheet discovered via personal Drive and deferred for a missing scope keeps EntryDrive in the index
+//     once recovered, so a later open_time revision preserves [authored viewed] without adding mentions.
+//  3. A scope-deferred doc_search sheet that is also referenced in a chat message while waiting keeps both entries
+//     and preserves [mentions viewed] on later revisions.
+func TestDocSignalsScopeDeferredPreservesSignalsAcrossRevisions(t *testing.T) {
+	clk := &fakeClock{t: testNow}
+	f := newFakeOpen(t, clk)
+	otherOwner := "ou_other"
+	edited1 := testNow.Add(-10 * time.Minute)
+	edited2 := testNow.Add(15 * time.Minute)
+	allowSheets := false
+	driveEnabled := true
+	searchRev := 1
+	sheetVal := "v1"
+
+	f.handle("/open-apis/drive/v1/files", func(w http.ResponseWriter, r *http.Request) {
+		if !driveEnabled || r.URL.Query().Get("folder_token") != "" {
+			writeData(w, map[string]any{"files": []any{}})
+			return
+		}
+		writeData(w, map[string]any{"files": []any{
+			map[string]any{
+				"token": "shtDriveDeferred", "name": "My Deferred Sheet", "type": "sheet",
+				"url": "https://tenant.feishu.cn/sheets/shtDriveDeferred", "modified_time": secs(edited1),
+			},
+		}})
+	})
+	f.data("/open-apis/wiki/v2/spaces", map[string]any{"items": []any{}})
+	f.handle(minuteSearchPath, func(w http.ResponseWriter, _ *http.Request) {
+		writeData(w, map[string]any{"items": []any{}})
+	})
+	w0Start := testNow.Add(-docSearchWindow).Unix()
+	f.handle(docSearchPath, func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		ws, _, mode := docSearchRange(t, body)
+		if mode == "creator" {
+			writeData(w, map[string]any{"res_units": []any{}})
+			return
+		}
+		if searchRev == 1 {
+			if ws != w0Start {
+				writeData(w, map[string]any{"res_units": []any{}})
+				return
+			}
+			writeData(w, map[string]any{"res_units": []any{
+				searchUnitWithMeta("DOC", "shtViewedDeferred", "SHEET", "https://tenant.feishu.cn/sheets/shtViewedDeferred", otherOwner, edited1),
+				searchUnitWithMeta("DOC", "shtDeferredAndLinked", "SHEET", "https://tenant.feishu.cn/sheets/shtDeferredAndLinked", otherOwner, edited1),
+			}})
+			return
+		}
+		if searchRev != 2 {
+			writeData(w, map[string]any{"res_units": []any{}})
+			return
+		}
+		// Incremental revision 2 discovered via open_time doc_search for all three sheets.
+		writeData(w, map[string]any{"res_units": []any{
+			searchUnitWithMeta("DOC", "shtViewedDeferred", "SHEET", "https://tenant.feishu.cn/sheets/shtViewedDeferred", otherOwner, edited2),
+			searchUnitWithMeta("DOC", "shtDriveDeferred", "SHEET", "https://tenant.feishu.cn/sheets/shtDriveDeferred", otherOwner, edited2),
+			searchUnitWithMeta("DOC", "shtDeferredAndLinked", "SHEET", "https://tenant.feishu.cn/sheets/shtDeferredAndLinked", otherOwner, edited2),
+		}})
+	})
+	f.handle("/open-apis/drive/v1/metas/batch_query", func(w http.ResponseWriter, _ *http.Request) {
+		writeData(w, map[string]any{"metas": []any{
+			map[string]any{
+				"doc_token": "shtViewedDeferred", "doc_type": "sheet", "title": "shtViewedDeferred",
+				"owner_id": otherOwner, "latest_modify_time": secs(edited2),
+				"url": "https://tenant.feishu.cn/sheets/shtViewedDeferred",
+			},
+			map[string]any{
+				"doc_token": "shtDeferredAndLinked", "doc_type": "sheet", "title": "shtDeferredAndLinked",
+				"owner_id": otherOwner, "latest_modify_time": secs(edited1),
+				"url": "https://tenant.feishu.cn/sheets/shtDeferredAndLinked",
+			},
+		}})
+	})
+	for _, tok := range []string{"shtViewedDeferred", "shtDriveDeferred", "shtDeferredAndLinked"} {
+		tok := tok
+		f.handle("/open-apis/sheets/v3/spreadsheets/"+tok+"/sheets/query", func(w http.ResponseWriter, _ *http.Request) {
+			if !allowSheets {
+				writeCode(w, http.StatusForbidden, 99991672, "missing scope sheets:spreadsheet:readonly")
+				return
+			}
+			writeData(w, map[string]any{"sheets": []any{map[string]any{"sheet_id": "s1", "title": "S1", "resource_type": "sheet"}}})
+		})
+		f.handle("/open-apis/sheets/v2/spreadsheets/"+tok+"/values/s1!A1:T200", func(w http.ResponseWriter, _ *http.Request) {
+			writeData(w, map[string]any{"valueRange": map[string]any{"values": [][]any{{"Col"}, {sheetVal}}}})
+		})
+	}
+
+	s := newTestSyncer(t, clk)
+	b := binding(f, "primary~a1", larksyncwire.TierDocs)
+	b.AuthorizedAt = testNow.Add(-time.Hour)
+	idx := newMemIndex()
+
+	// Run 1: sheets scope missing -> all three sheets are deferred via deferForScope; shtDeferredAndLinked is also
+	// queued from a message link before recovery.
+	seedQueue, _ := marshalPendingLinksState(authEpoch(b), []pendingLink{
+		{Token: "shtDeferredAndLinked", ObjType: "sheet", URL: "https://tenant.feishu.cn/sheets/shtDeferredAndLinked", Status: linkStatusScopeMissing, RetryAfter: testNow.Add(time.Hour).Unix()},
+	})
+	res1, err := s.Run(t.Context(), b, staticToken("tok"), map[string]string{larksyncwire.PendingLinksCursor: seedQueue}, idx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q1 := parsePendingLinksState(res1.Cursors[larksyncwire.PendingLinksCursor])
+	byTok := map[string]pendingLink{}
+	for _, it := range q1.Items {
+		byTok[it.Token] = it
+	}
+	if got := pendingLinkEntries(ptr(byTok["shtViewedDeferred"])); !slices.Equal(got, []string{larksyncwire.EntryDocSearch}) {
+		t.Fatalf("run 1 shtViewedDeferred entries = %v, want [doc_search]", got)
+	}
+	if got := pendingLinkEntries(ptr(byTok["shtDriveDeferred"])); !slices.Equal(got, []string{larksyncwire.EntryDrive}) {
+		t.Fatalf("run 1 shtDriveDeferred entries = %v, want [drive]", got)
+	}
+	if got := pendingLinkEntries(ptr(byTok["shtDeferredAndLinked"])); !slices.Equal(got, []string{larksyncwire.EntryMessage, larksyncwire.EntryDocSearch}) {
+		t.Fatalf("run 1 shtDeferredAndLinked entries = %v, want [message_link doc_search]", got)
+	}
+
+	// Run 2: sheets scope granted -> queue drains and recovers all three sheets with their originating entries/signals.
+	allowSheets = true
+	driveEnabled = false // drive cursor already passed edited1; ensure recovery comes from links_queue
+	b.AuthorizedAt = testNow.Add(time.Minute)
+	clk.advance(2 * time.Minute)
+	cursors := mergeTestCursors(map[string]string{larksyncwire.PendingLinksCursor: seedQueue}, res1.Cursors)
+	res2, err := s.Run(t.Context(), b, staticToken("tok"), cursors, idx)
+	if err != nil || len(res2.Errors) != 0 {
+		t.Fatalf("run 2: err=%v errors=%+v", err, res2.Errors)
+	}
+	if d, ok := docByKey(res2.Docs, larksyncwire.KeyDoc+"shtViewedDeferred"); !ok || !slices.Equal(d.Signals, []string{kbwire.SignalViewed}) {
+		t.Fatalf("run 2 shtViewedDeferred = %+v (ok=%v), want signals [viewed]", d, ok)
+	}
+	if got := sourceEntries(idx.recs[larksyncwire.KeyDoc+"shtViewedDeferred"].Sources); !slices.Equal(got, []string{larksyncwire.EntryDocSearch}) {
+		t.Fatalf("run 2 index shtViewedDeferred sources = %v, want [doc_search]", got)
+	}
+	if d, ok := docByKey(res2.Docs, larksyncwire.KeyDoc+"shtDriveDeferred"); !ok || !slices.Equal(d.Signals, []string{kbwire.SignalAuthored}) {
+		t.Fatalf("run 2 shtDriveDeferred = %+v (ok=%v), want signals [authored]", d, ok)
+	}
+	if got := sourceEntries(idx.recs[larksyncwire.KeyDoc+"shtDriveDeferred"].Sources); !slices.Equal(got, []string{larksyncwire.EntryDrive}) {
+		t.Fatalf("run 2 index shtDriveDeferred sources = %v, want [drive]", got)
+	}
+	if d, ok := docByKey(res2.Docs, larksyncwire.KeyDoc+"shtDeferredAndLinked"); !ok || !slices.Equal(d.Signals, []string{kbwire.SignalMentions, kbwire.SignalViewed}) {
+		t.Fatalf("run 2 shtDeferredAndLinked = %+v (ok=%v), want signals [mentions viewed]", d, ok)
+	}
+
+	// Run 3: a later revision arrives via incremental open_time doc_search.
+	// shtViewedDeferred must stay [viewed] (no spurious mentions);
+	// shtDriveDeferred must preserve [authored viewed] (no spurious mentions);
+	// shtDeferredAndLinked must preserve [mentions viewed].
+	searchRev = 2
+	sheetVal = "v2"
+	clk.advance(20 * time.Minute)
+	cursors = mergeTestCursors(cursors, res2.Cursors)
+	res3, err := s.Run(t.Context(), b, staticToken("tok"), cursors, idx)
+	if err != nil || len(res3.Errors) != 0 {
+		t.Fatalf("run 3: err=%v errors=%+v", err, res3.Errors)
+	}
+	if d, ok := docByKey(res3.Docs, larksyncwire.KeyDoc+"shtViewedDeferred"); !ok || !slices.Equal(d.Signals, []string{kbwire.SignalViewed}) {
+		t.Errorf("run 3 shtViewedDeferred = %+v (ok=%v), want signals [viewed] (no spurious mentions)", d, ok)
+	}
+	if got := sourceEntries(idx.recs[larksyncwire.KeyDoc+"shtViewedDeferred"].Sources); slices.Contains(got, larksyncwire.EntryMessage) {
+		t.Errorf("run 3 index shtViewedDeferred unexpectedly carries message_link: %v", got)
+	}
+	if d, ok := docByKey(res3.Docs, larksyncwire.KeyDoc+"shtDriveDeferred"); !ok || !slices.Equal(d.Signals, []string{kbwire.SignalAuthored, kbwire.SignalViewed}) {
+		t.Errorf("run 3 shtDriveDeferred = %+v (ok=%v), want signals [authored viewed]", d, ok)
+	}
+	if d, ok := docByKey(res3.Docs, larksyncwire.KeyDoc+"shtDeferredAndLinked"); !ok || !slices.Equal(d.Signals, []string{kbwire.SignalMentions, kbwire.SignalViewed}) {
+		t.Errorf("run 3 shtDeferredAndLinked = %+v (ok=%v), want signals [mentions viewed]", d, ok)
+	}
+
+	// Run 4: shtViewedDeferred is now genuinely linked in a chat message at the same revision (edited2) and promotes
+	// once to [mentions].
+	searchRev = 3
+	clk.advance(5 * time.Minute)
+	cursors = mergeTestCursors(cursors, res3.Cursors)
+	msgQueue, _ := marshalPendingLinksState(authEpoch(b), []pendingLink{
+		{Token: "shtViewedDeferred", ObjType: "sheet", URL: "https://tenant.feishu.cn/sheets/shtViewedDeferred"},
+	})
+	cursors[larksyncwire.PendingLinksCursor] = msgQueue
+	res4, err := s.Run(t.Context(), b, staticToken("tok"), cursors, idx)
+	if err != nil || len(res4.Errors) != 0 {
+		t.Fatalf("run 4: err=%v errors=%+v", err, res4.Errors)
+	}
+	if d, ok := docByKey(res4.Docs, larksyncwire.KeyDoc+"shtViewedDeferred"); !ok || !slices.Equal(d.Signals, []string{kbwire.SignalMentions}) {
+		t.Errorf("run 4 shtViewedDeferred = %+v (ok=%v), want promoted signals [mentions]", d, ok)
+	}
+
+	// Verify savePendingLinks prunes a scope-deferred doc already fetched in the same run without injecting
+	// EntryMessage, and legacy cursors carrying non-mentions Signals without Entries default to EntryDocSearch.
+	sameRunQueue, _ := marshalPendingLinksState(authEpoch(b), []pendingLink{
+		{Token: "shtSameRun", ObjType: "sheet", Entries: []string{larksyncwire.EntryDocSearch}, Signals: []string{kbwire.SignalViewed}},
+	})
+	rSame := newRun(s.Syncer, b, staticToken("tok"), map[string]string{larksyncwire.PendingLinksCursor: sameRunQueue}, idx, testNow.Add(time.Minute))
+	rSame.docs[larksyncwire.KeyDoc+"shtSameRun"] = &docState{
+		kind:    recDoc,
+		fetched: true,
+		doc:     larksyncwire.Doc{Key: larksyncwire.KeyDoc + "shtSameRun", Revision: 2, Body: "body"},
+		sightings: []sighting{{
+			resource: larksyncwire.ResDocSearch,
+			ref:      rSame.ref(larksyncwire.EntryDocSearch),
+			revision: 2,
+			signals:  []string{kbwire.SignalViewed},
+		}},
+	}
+	rSame.savePendingLinks()
+	if got := sourceEntries(refsOf(rSame.docs[larksyncwire.KeyDoc+"shtSameRun"].sightings)); !slices.Equal(got, []string{larksyncwire.EntryDocSearch}) {
+		t.Errorf("savePendingLinks same-run pruned source entries = %v, want [doc_search]", got)
+	}
+
+	legacyViewed := &pendingLink{Token: "shtLegacy", ObjType: "sheet", Signals: []string{kbwire.SignalViewed}}
+	if got := pendingLinkEntries(legacyViewed); !slices.Equal(got, []string{larksyncwire.EntryDocSearch}) {
+		t.Errorf("legacy viewed pendingLink entries = %v, want [doc_search]", got)
+	}
+	legacyMsg := &pendingLink{Token: "doxMsg", ObjType: "docx"}
+	if got := pendingLinkEntries(legacyMsg); !slices.Equal(got, []string{larksyncwire.EntryMessage}) {
+		t.Errorf("legacy message pendingLink entries = %v, want [message_link]", got)
+	}
+}
+
+func ptr[T any](v T) *T { return &v }
 
 // Across runs:
 //  1. Updating a document previously seen in Drive or message_link via an incremental open_time search keeps the

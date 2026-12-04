@@ -65,13 +65,13 @@ func (r *run) consider(ctx context.Context, resource, entry string, c docCandida
 		return r.considerDoc(ctx, resource, entry, c)
 	}
 	if err := r.scopeSkipped[c.objType]; err != nil {
-		r.deferForScope(c, err)
+		r.deferForScope(entry, c, err)
 		return nil
 	}
 	err := r.considerDoc(ctx, resource, entry, c)
 	if e := asSyncError(err); e != nil && e.Kind == larksyncwire.ErrKindScope {
 		r.scopeSkipped[c.objType] = err
-		r.deferForScope(c, err)
+		r.deferForScope(entry, c, err)
 		return nil
 	}
 	return err
@@ -533,7 +533,7 @@ func (r *run) readMinute(ctx context.Context, resource, key string, l minuteLead
 type linkedCandidate struct {
 	docCandidate
 	resource string
-	entry    string
+	entries  []string
 }
 
 type driveDocMeta struct {
@@ -639,6 +639,15 @@ func (r *run) recordUnreadableDoc(resource, entry, token, objType, alias, u, not
 		revision: max(st.doc.Revision, 0),
 		signals:  kbwire.CanonicalSignals(signals),
 	})
+}
+
+func (r *run) recordUnreadableEntries(resource string, entries []string, token, objType, alias, u, note string, signals ...string) {
+	if len(entries) == 0 {
+		entries = []string{larksyncwire.EntryMessage}
+	}
+	for _, entry := range entries {
+		r.recordUnreadableDoc(resource, entry, token, objType, alias, u, note, signals...)
+	}
 }
 
 // findMessageLeads collects both cloud document / wiki links and minutes links found in a synced message.
