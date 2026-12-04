@@ -7,16 +7,11 @@ import { enabledSettingsTabs } from "../../core/module-settings";
 import { t } from "../../i18n";
 import { settingsTab } from "../../lib/channels";
 import type { IconName } from "../../ui/icons";
-import { AGENT_KINDS, SUB } from "../../lib/settings-href";
+import { AGENT_KINDS, SUB, integrationManager, type IntegrationsRoute } from "../../lib/settings-href";
+import { isLegacyIntegrationTab, parseSettingsPath } from "../../lib/deep-links";
 import type { AgentTab, CoreTab, SettingsSection, Tab } from "../../lib/settings-href";
 import { INTEGRATIONS_SETTINGS_REGISTRATION } from "./integrations-registration";
-import {
-  integrationManager,
-  isLegacyIntegrationTab,
-  parseSettingsPath,
-  readIntegrationsAddress,
-  type IntegrationsRoute,
-} from "./integrations-route";
+import { readIntegrationsAddress } from "./integrations/compat/legacy-routes";
 
 export { AGENT_KINDS, settingsHref } from "../../lib/settings-href";
 export type { AgentTab, CoreTab, ModuleTab, SettingsSection, Tab } from "../../lib/settings-href";
@@ -175,7 +170,7 @@ export function redirectLegacySettings(
   hash: string,
   path = "/settings",
   integrationsV2: boolean | "loading" = false,
-  integration = readIntegrationsAddress(search, path),
+  integration = readIntegrationsAddress(search, path, hash),
 ): string | null {
   if (integration?.route.view.kind === "unavailable") return null;
   const redirected = INTEGRATIONS_SETTINGS_REGISTRATION.redirectAddress(search, hash, path, integrationsV2, integration);

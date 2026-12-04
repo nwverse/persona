@@ -289,7 +289,8 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 					TaskInstructions:  info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.TaskInstructions),
 					StartIdempotency:  info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.StartIdempotency),
 					ScratchWorkspace:  info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.ScratchWorkspace),
-					ExternalInventory: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.ExternalLauncherInventory)})
+					ExternalInventory: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.ExternalLauncherInventory),
+					RepoAdapters:      online && info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.RepoAdapters)})
 			}
 			d := &h.devices
 			d.mu.Lock()

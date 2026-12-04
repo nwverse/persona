@@ -1806,6 +1806,14 @@ requires checking that assistant again before choosing legacy reads. Authenticat
 connector read for the same assistant. Its existing waiters follow the replacement read, so a pre-sign-in
 response cannot set the connection status after the refresh.
 
+Keep a successful projection for the same assistant during a transient 503. A 403 or 404 invalidates the snapshot and
+its edit controls. Legacy catalog rows describe installed resources. Use the device's verified access and the
+domain detail's permissions before offering edits (#22476).
+
+Validate the URL's assistant claims together with the one supplied by the Settings action before probing any assistant.
+Apply the remembered-page allowlist before writing a canonical route. The legacy Sources query key is also used by OAuth,
+so verify that the saved source state describes a source even when an earlier navigation already rewrote its URL (#22476).
+
 ## A cached first screen is not evidence of an outcome (#16286)
 
 The chat draws its cached page at once and reads the hub's newest page behind it (`useTranscript`, `firstRead`). The

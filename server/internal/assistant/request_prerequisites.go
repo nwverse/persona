@@ -61,6 +61,7 @@ func (s *Service) requestBlockers(ctx context.Context, task PlanTask) []string {
 	if st := s.todoBlockerDB(); st != nil {
 		rows, err := st.ListTodoBlockersByTodo(ctx, task.TodoID)
 		if err != nil {
+			rejectTodoListCache(ctx)
 			return []string{task.RequestGate}
 		}
 		return s.requestBlockersForRows(ctx, task, rows)

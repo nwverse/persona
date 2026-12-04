@@ -699,12 +699,24 @@ writes the file again with the next message. The node lists an `agy_native` row 
 lock file, the conversation is in the node's agy data directory and its folder no longer exists
 (`server/internal/node/agyexited.go`). The node only reads the lock, through `/proc/locks` on Linux and `F_GETLK` on
 macOS, and never takes it (#14561); on other systems it cannot tell whether a lock is held, so only the missing-folder
-case applies. A held lock, or one the node cannot read, leaves the row as the companion lists it. An offline row keeps
+case applies. A lock the node cannot read leaves the row as the companion lists it. A held lock with no pane the node
+knows running the conversation (agy in Warp, Terminal or any terminal no engine runs) lists any of the companion's rows,
+whoever started it, view only: `send` and `interrupt` off and a `read_only_reason` the hub words in the app's language,
+so the app says it can only be answered in that terminal before a message is typed; those calls are refused
+(`agy_in_terminal`) anyway, and `session.seen` is not (#22517). Not while the companion itself runs a turn on it. An offline row keeps
 its history and search, a message to it goes to the companion as before, and its stop cause stays unknown, as for a
 Claude Code pane that was closed; By Project shows it with the sessions that are not running, not as a project of its
 own. A companion from before `agy_native` does not send it, and the node lists its rows unchanged. Only the local `agy`
 companion's rows are read this way: a remote-agent instance (`agy-remote`, "Antigravity remote agents" below) lists from
 its own agy directory, and the node lists its rows as it sends them.
+
+The companion lists every conversation in the assistant's directory, whatever its age or number, and the node bounds
+them as it bounds the assistant's own transcripts (`server/internal/node/agyassistants_bound.go`): an assistant
+conversation that is quiet (not working or blocked, not starting, no unseen result, pending interaction, background
+work, queued or undelivered message) and that the manager does not keep (`node.configure keep_sessions`, which takes
+`agy-<uuid>` ids) is listed only within the last 7 days and only among the 100 newest such conversations. A scheduled
+task that starts a fresh conversation each run left hundreds of them on one computer's list. A conversation left out
+stays readable through `session.info`, as any unlisted session.
 
 The web Agent session overview requests `session.info` while open for a terminal pane or a local Antigravity runtime session.
 For a runtime row without a transcript, the node adds the saved `stop_cause` to this answer, alongside the

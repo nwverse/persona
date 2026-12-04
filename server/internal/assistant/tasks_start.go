@@ -1162,6 +1162,9 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 			sess, hasSess = c, true
 		}
 		liveRow, isStopped, listed, listErr := s.todoAgentStopPresenceRow(ctx, a)
+		if listErr != nil {
+			return nil, continuesAgentStateUnknownErr(todo.ID, a.MachineID, a.SessionID, listErr)
+		}
 		if !hasSess {
 			if listed {
 				sess, hasSess = liveRow, true
@@ -1206,7 +1209,7 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 		// reconciled by an authoritative not_found from the node.
 		liveListed := listed && !isStopped
 		confirmedMissing := false
-		if !isStopped && !listed && listErr == nil {
+		if !isStopped && !listed {
 			var info struct {
 				SessionID string          `json:"session_id"`
 				StopCause proto.StopCause `json:"stop_cause"`
@@ -1224,6 +1227,11 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 			if confirmedMissing || timeoutStopped {
 				s.endSessionCards(a.MachineID, a.SessionID)
 				isStopped = true
+			} else if s.probeUnlistedSession(ctx, a.MachineID, a.SessionID, false) != sessionPresenceMissing {
+				// Absent from the hub cache without an authoritative missing confirmation on a
+				// listed connection (for example, stale hub cache while node says exists:true,
+				// closed listing gate, or probe error): refuse to stop or close it.
+				return nil, continuesAgentStateUnknownErr(todo.ID, a.MachineID, a.SessionID, nil)
 			}
 		}
 		// For the companion agy-<uuid> form a stopped exact row can coexist with two live panes whose
@@ -2331,9 +2339,25 @@ func (s *Service) reconcileBeforeManualRetry(ctx context.Context, planID string,
 		}
 	}
 
+	for _, a := range cur.Agents {
+		if !a.active() {
+			continue
+		}
+		if _, presence, serr := s.sessionState(ctx, a.MachineID, a.SessionID); presence == sessionPresenceUnknown {
+			return nil, false, retryRefused{continuesAgentStateUnknownErr(cur.ID, a.MachineID, a.SessionID, serr)}
+		}
+	}
+
+	dedicated := t.hasDedicatedTaskWorkspace() && strings.TrimSpace(t.Cwd) != ""
 	list, err := s.sessions(ctx, m.ID)
 	if err != nil {
+		if dedicated {
+			return nil, false, retryRefused{agentListUnavailableErr(m.Name, cur.ID, err)}
+		}
 		return unresolvedRefusal()
+	}
+	if !s.currentConnectionListed(m.ID) && (unresolved || dedicated) {
+		return nil, false, retryRefused{agentStateUnknownErr(m.Name, cur.ID)}
 	}
 	linked, ok := s.openTodoSessionIDs(ctx, m.ID)
 	if !ok {
