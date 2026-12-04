@@ -35,6 +35,13 @@ import { isHubPageHidden } from '../core/HubModules';
 import { InboxKBChatLink, parseInboxKBChat } from '../core/KBChatInbox';
 import type { InboxBulkActionKind, InboxDocChange, InboxDueKind, InboxItemTarget } from '../core/InboxActions';
 import { canMergeCount, normalizeInboxBulkTier } from '../core/InboxActions';
+import type { InboxFolderTreeNode } from '../core/InboxFolders';
+import {
+  INBOX_FOLDER_UNFILED,
+  itemFolderBy,
+  itemFolderPath,
+  validateInboxFolderPath
+} from '../core/InboxFolders';
 import { ConnectorThreadSheet } from './ConnectorThreadSheet';
 import {
   InboxDraftReplySheet,
@@ -318,6 +325,16 @@ export struct InboxWorkspacePage {
   @Local rulesSeedItem: Record<string, Object> | null = null;
   @Local draftReplyOpen: boolean = false;
   @Local draftReplyItemId: string = '';
+  @Local moveFolderOpen: boolean = false;
+  @Local moveFolderItemId: string = '';
+  @Local moveFolderCurrentPath: string = '';
+  @Local moveFolderCurrentBy: string = '';
+  @Local moveFolderDraft: string = '';
+  @Local moveFolderError: string = '';
+  @Local folderSettingsOpen: boolean = false;
+  @Local folderEnabledDraft: boolean = false;
+  @Local folderRulesDraft: string = '';
+  @Local folderSettingsDirty: boolean = false;
   @Local activeSheet: string = '';
   @Local handoffText: string = '';
   @Local pickerBusy: boolean = false;
@@ -388,7 +405,7 @@ export struct InboxWorkspacePage {
   }
   private acknowledged(changed: boolean): void { if (changed && this.active && this.visible) this.onChanged(); }
 
-  @Monitor('grouping.byTime', 'workspace.items', 'workspace.search', 'workspace.sourceFilter', 'workspace.accountFilter', 'workspace.kindFilter','workspace.statusFilter','workspace.doneItems','workspace.haveDoneDays','workspace.waitingAgents') itemRowsChanged(): void {
+  @Monitor('grouping.byTime', 'workspace.items', 'workspace.search', 'workspace.sourceFilter', 'workspace.accountFilter', 'workspace.kindFilter','workspace.folderFilter','workspace.folders','workspace.statusFilter','workspace.doneItems','workspace.haveDoneDays','workspace.waitingAgents') itemRowsChanged(): void {
     this.syncItemRows();
   }
 
@@ -715,6 +732,9 @@ export struct InboxWorkspacePage {
       MenuItem({ content: tr('inbox_mutes_title') })
         .onClick(() => { Haptics.tap(); this.rulesInitialTab = 'mutes'; this.rulesSeedItem = null; this.rulesOpen = true; })
         .id('inbox.menu.mutes')
+      MenuItem({ content: tr('inbox_folder_settings_title') })
+        .onClick(() => { this.openFolderSettings(); })
+        .id('inbox.menu.folder_settings')
       if (!this.toolbarActions) {
         MenuItem({content:tr('refresh')}).enabled(!this.workspace.loading).onClick(() => this.refreshList())
         if (this.model.mailModuleAllowed()) MenuItem({content:tr('compose')}).enabled(this.workspace.canComposeMail()).onClick(() => this.openMailCompose())
@@ -1071,6 +1091,9 @@ export struct InboxWorkspacePage {
         MenuItem({ content: tr('inbox_same_matter') })
           .onClick(() => { this.openSameMatterFor(row.data()); })
           .id('inbox.ctx.same_matter')
+        MenuItem({ content: tr('inbox_folder_move_action') })
+          .onClick(() => { this.openMoveFolderFor(row.id, row.data()); })
+          .id('inbox.ctx.move_folder')
         MenuItem({ content: tr('inbox_rules_title') })
           .onClick(() => { Haptics.tap(); this.rulesInitialTab = 'rules'; this.rulesSeedItem = row.data(); this.rulesOpen = true; })
           .id('inbox.ctx.rules')
@@ -1428,6 +1451,9 @@ export struct InboxWorkspacePage {
         if (!this.toolbarActions) this.inboxActions()
       }.width('100%').padding({left:this.inboxSidePadding(),right:this.inboxSidePadding(),top:8}).alignItems(VerticalAlign.Center)
       Column() { this.sourceBar() }.width('100%').margin({top:5})
+      if (this.workspace.foldersSupported || this.workspace.knownFolderPaths().length > 0) {
+        this.folderTreeBar()
+      }
       if (this.workspace.triageStatus) {
         InboxTriageBannerCard({
           triage: this.workspace.triageStatus,
@@ -1632,9 +1658,33 @@ export struct InboxWorkspacePage {
       if (Wire.text(this.workspace.detail, 'tier')) Text(tr('inbox_tier_' + Wire.text(this.workspace.detail, 'tier')))
         .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
         .fontColor($r('sys.color.font_secondary'))
-      if (Wire.text(this.workspace.detail, 'folder')) Text(Wire.text(this.workspace.detail, 'folder'))
-        .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
-        .fontColor($r('sys.color.font_secondary'))
+      if (Wire.text(this.workspace.detail, 'folder')) {
+        Text(Wire.text(this.workspace.detail, 'folder') +
+          (itemFolderBy(this.workspace.detail) === 'user' ? ' · ' + tr('inbox_folder_by_user')
+            : itemFolderBy(this.workspace.detail) === 'model' ? ' · ' + tr('inbox_folder_by_model') : ''))
+          .fontSize(Tokens.typeSize('secondary', this.listCompact())).minFontScale(Tokens.typeMinScale('secondary')).maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.link)
+          .onClick(() => {
+            if (!this.workspace.isReference() && this.workspace.selected.id) {
+              this.openMoveFolderFor(this.workspace.selected.id, this.workspace.detail);
+            }
+          })
+          .id('inbox.detail.folder_badge')
+      }
+      if (!this.workspace.isReference() && this.workspace.selected.id) {
+        Button(tr('inbox_folder_move_action'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+          .backgroundColor(Colors.control)
+          .fontColor(Colors.link)
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .onClick(() => {
+            this.openMoveFolderFor(this.workspace.selected.id, this.workspace.detail);
+          })
+          .id('inbox.detail.move_folder')
+      }
     }.width('100%')
   }
 
@@ -2244,6 +2294,364 @@ export struct InboxWorkspacePage {
     }.width('100%').padding(Tokens.page).alignItems(HorizontalAlign.Start)
   }
 
+  private openMoveFolderFor(itemId: string, data: Record<string, Object>): void {
+    if (!itemId) return;
+    Haptics.tap();
+    this.moveFolderItemId = itemId;
+    this.moveFolderCurrentPath = itemFolderPath(data);
+    this.moveFolderCurrentBy = itemFolderBy(data);
+    this.moveFolderDraft = this.moveFolderCurrentPath;
+    this.moveFolderError = '';
+    this.moveFolderOpen = true;
+  }
+
+  private openFolderSettings(): void {
+    Haptics.tap();
+    this.folderEnabledDraft = this.workspace.foldersEnabled;
+    this.folderRulesDraft = this.workspace.folderRules;
+    this.folderSettingsDirty = false;
+    this.folderSettingsOpen = true;
+    void this.workspace.loadFolders().then(() => {
+      if (this.folderSettingsOpen && !this.folderSettingsDirty) {
+        this.folderEnabledDraft = this.workspace.foldersEnabled;
+        this.folderRulesDraft = this.workspace.folderRules;
+      }
+    });
+  }
+
+  private async submitMoveFolder(): Promise<void> {
+    const check = validateInboxFolderPath(this.moveFolderDraft);
+    if (!check.ok) {
+      this.moveFolderError = tr(check.errorKey);
+      return;
+    }
+    this.moveFolderError = '';
+    const ok = await this.workspace.moveItemToFolder(this.moveFolderItemId, 'move', check.normalized);
+    if (ok) {
+      Haptics.success();
+      this.moveFolderOpen = false;
+      toastCenter.success(tr('inbox_folder_saved'));
+      this.onChanged();
+    } else {
+      this.moveFolderError = trError(this.workspace.foldersError || 'failed');
+    }
+  }
+
+  private async submitUnfileFolder(): Promise<void> {
+    this.moveFolderError = '';
+    const ok = await this.workspace.moveItemToFolder(this.moveFolderItemId, 'unfile');
+    if (ok) {
+      Haptics.success();
+      this.moveFolderOpen = false;
+      toastCenter.success(tr('inbox_folder_saved'));
+      this.onChanged();
+    } else {
+      this.moveFolderError = trError(this.workspace.foldersError || 'failed');
+    }
+  }
+
+  private async submitAutoClassifyFolder(): Promise<void> {
+    this.moveFolderError = '';
+    const ok = await this.workspace.moveItemToFolder(this.moveFolderItemId, 'auto');
+    if (ok) {
+      Haptics.success();
+      this.moveFolderOpen = false;
+      toastCenter.success(tr('inbox_folder_saved'));
+      this.onChanged();
+    } else {
+      this.moveFolderError = trError(this.workspace.foldersError || 'failed');
+    }
+  }
+
+  private async submitFolderSettings(): Promise<void> {
+    const ok = await this.workspace.saveFolderSettings(this.folderEnabledDraft, this.folderRulesDraft);
+    if (ok) {
+      Haptics.success();
+      this.folderSettingsOpen = false;
+      toastCenter.success(tr('inbox_folder_settings_saved'));
+    } else {
+      toastCenter.error(trError(this.workspace.foldersError || 'failed'));
+    }
+  }
+
+  @Builder folderTreeBar() {
+    Scroll() {
+      Row({ space: Tokens.spaceXs }) {
+        Button(tr('inbox_folder_all'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+          .backgroundColor(this.workspace.folderFilter === '' ? Colors.action : Colors.control)
+          .fontColor(this.workspace.folderFilter === '' ? Colors.onAction : Colors.ink)
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .onClick(() => { Haptics.selection(); this.workspace.setFolderFilter(''); })
+          .id('inbox.folder.filter.all')
+
+        Button(tr('inbox_folder_unfiled') + ' (' + String(this.workspace.unfiledCounts().open) + ')', { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+          .backgroundColor(this.workspace.folderFilter === INBOX_FOLDER_UNFILED ? Colors.action : Colors.control)
+          .fontColor(this.workspace.folderFilter === INBOX_FOLDER_UNFILED ? Colors.onAction : Colors.ink)
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .onClick(() => { Haptics.selection(); this.workspace.setFolderFilter(INBOX_FOLDER_UNFILED); })
+          .id('inbox.folder.filter.unfiled')
+
+        ForEach(this.workspace.folderTreeNodes(), (node: InboxFolderTreeNode) => {
+          Button(
+            (node.depth > 0 ? '  '.repeat(node.depth) + '↳ ' : '') + node.name +
+            (node.totalOpen > 0 ? ' (' + String(node.totalOpen) + ')' : ''),
+            { type: ButtonType.Capsule }
+          )
+            .constraintSize({ minHeight: Tokens.controlBar })
+            .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+            .backgroundColor(this.workspace.folderFilter === node.path ? Colors.action : Colors.control)
+            .fontColor(this.workspace.folderFilter === node.path ? Colors.onAction : Colors.ink)
+            .fontSize(Tokens.typeSize('caption', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .onClick(() => { Haptics.selection(); this.workspace.setFolderFilter(node.path); })
+            .id('inbox.folder.filter.' + node.path)
+        }, (node: InboxFolderTreeNode) => node.path + ':' + String(node.totalOpen) + ':' + String(node.totalCount))
+
+        Button(tr('inbox_folder_settings_title'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+          .backgroundColor(Colors.control)
+          .fontColor(Colors.link)
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .onClick(() => { this.openFolderSettings(); })
+          .id('inbox.folder.settings.open')
+      }
+      .padding({ left: this.inboxSidePadding(), right: this.inboxSidePadding() })
+    }
+    .scrollable(ScrollDirection.Horizontal)
+    .scrollBar(BarState.Off)
+    .width('100%')
+    .id('inbox.folder.tree_bar')
+  }
+
+  @Builder moveFolderSheetBuilder() {
+    Column({ space: Tokens.spaceM }) {
+      Row({ space: Tokens.spaceS }) {
+        Text(tr('inbox_folder_move_title'))
+          .fontSize(Tokens.typeSize('pageTitle', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('pageTitle'))
+          .maxFontScale(Tokens.typeMaxScale('pageTitle'))
+          .fontWeight(FontWeight.Bold)
+          .fontColor(Colors.ink)
+          .layoutWeight(1)
+        Button(tr('close'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+          .backgroundColor(Colors.control)
+          .fontColor(Colors.ink)
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .onClick(() => { this.moveFolderOpen = false; })
+          .id('inbox.folder.move.close')
+      }
+      .width('100%')
+
+      if (this.moveFolderCurrentPath || this.moveFolderCurrentBy) {
+        Text([
+          this.moveFolderCurrentPath || tr('inbox_folder_unfiled'),
+          this.moveFolderCurrentBy === 'user' ? tr('inbox_folder_by_user') : this.moveFolderCurrentBy === 'model' ? tr('inbox_folder_by_model') : ''
+        ].filter((v: string) => !!v).join(' · '))
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+      }
+
+      TextInput({ text: this.moveFolderDraft, placeholder: tr('inbox_folder_path_placeholder') })
+        .fontSize(Tokens.typeSize('bodyUi', this.listCompact()))
+        .minFontScale(Tokens.typeMinScale('bodyUi'))
+        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .constraintSize({ minHeight: Tokens.controlTouch })
+        .backgroundColor(Colors.control)
+        .borderRadius(Tokens.radiusControl)
+        .onChange((v: string) => { this.moveFolderDraft = v; this.moveFolderError = ''; })
+        .id('inbox.folder.move.input')
+
+      Text(tr('inbox_folder_path_hint'))
+        .fontSize(Tokens.typeSize('caption', this.listCompact()))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .fontColor(Colors.secondary)
+        .width('100%')
+
+      if (this.moveFolderError) {
+        Text(this.moveFolderError)
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.danger)
+          .width('100%')
+          .id('inbox.folder.move.error')
+      }
+
+      if (this.workspace.knownFolderPaths().length > 0) {
+        Text(tr('inbox_folder_existing_heading'))
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontWeight(600)
+          .fontColor(Colors.secondary)
+          .width('100%')
+        Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) } }) {
+          ForEach(this.workspace.knownFolderPaths(), (path: string) => {
+            Button(path, { type: ButtonType.Capsule })
+              .constraintSize({ minHeight: Tokens.controlBar })
+              .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+              .backgroundColor(this.moveFolderDraft === path ? Colors.action : Colors.control)
+              .fontColor(this.moveFolderDraft === path ? Colors.onAction : Colors.ink)
+              .fontSize(Tokens.typeSize('caption', this.listCompact()))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .onClick(() => { Haptics.selection(); this.moveFolderDraft = path; this.moveFolderError = ''; })
+              .id('inbox.folder.move.pick.' + path)
+          }, (path: string) => path)
+        }
+        .width('100%')
+      }
+
+      Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(Tokens.spaceS), cross: LengthMetrics.vp(Tokens.spaceS) } }) {
+        Button(tr('inbox_folder_move_action'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceL, right: Tokens.spaceL })
+          .backgroundColor(Colors.action)
+          .fontColor(Colors.onAction)
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .enabled(!this.workspace.foldersBusy)
+          .onClick(() => { void this.submitMoveFolder(); })
+          .id('inbox.folder.move.confirm')
+
+        Button(tr('inbox_folder_unfile_action'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+          .backgroundColor(Colors.control)
+          .fontColor(Colors.ink)
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .enabled(!this.workspace.foldersBusy)
+          .onClick(() => { void this.submitUnfileFolder(); })
+          .id('inbox.folder.move.unfile')
+
+        Button(tr('inbox_folder_auto_classify_action'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+          .backgroundColor(Colors.control)
+          .fontColor(Colors.link)
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .enabled(!this.workspace.foldersBusy)
+          .onClick(() => { void this.submitAutoClassifyFolder(); })
+          .id('inbox.folder.move.auto')
+      }
+      .width('100%')
+    }
+    .width('100%')
+    .padding(Tokens.page)
+    .alignItems(HorizontalAlign.Start)
+    .id('inbox.folder.move.sheet')
+  }
+
+  @Builder folderSettingsSheetBuilder() {
+    Column({ space: Tokens.spaceM }) {
+      Row({ space: Tokens.spaceS }) {
+        Text(tr('inbox_folder_settings_title'))
+          .fontSize(Tokens.typeSize('pageTitle', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('pageTitle'))
+          .maxFontScale(Tokens.typeMaxScale('pageTitle'))
+          .fontWeight(FontWeight.Bold)
+          .fontColor(Colors.ink)
+          .layoutWeight(1)
+        Button(tr('close'), { type: ButtonType.Capsule })
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+          .backgroundColor(Colors.control)
+          .fontColor(Colors.ink)
+          .fontSize(Tokens.typeSize('caption', this.listCompact()))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .onClick(() => { this.folderSettingsOpen = false; })
+          .id('inbox.folder.settings.close')
+      }
+      .width('100%')
+
+      Row({ space: Tokens.spaceM }) {
+        Column({ space: 2 }) {
+          Text(tr('inbox_folder_auto_toggle'))
+            .fontSize(Tokens.typeSize('bodyUi', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('bodyUi'))
+            .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+            .fontWeight(600)
+            .fontColor(Colors.ink)
+          Text(tr('inbox_folder_auto_hint'))
+            .fontSize(Tokens.typeSize('caption', this.listCompact()))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.secondary)
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Toggle({ type: ToggleType.Switch, isOn: this.folderEnabledDraft })
+          .selectedColor(Colors.positive)
+          .enabled(!this.workspace.foldersBusy)
+          .onChange((isOn: boolean) => { this.folderEnabledDraft = isOn; this.folderSettingsDirty = true; })
+          .id('inbox.folder.settings.enabled')
+      }
+      .width('100%')
+      .constraintSize({ minHeight: Tokens.controlBar })
+
+      Text(tr('inbox_folder_rules_label'))
+        .fontSize(Tokens.typeSize('secondary', this.listCompact()))
+        .minFontScale(Tokens.typeMinScale('secondary'))
+        .maxFontScale(Tokens.typeMaxScale('secondary'))
+        .fontWeight(600)
+        .fontColor(Colors.ink)
+        .width('100%')
+
+      TextArea({ text: this.folderRulesDraft, placeholder: tr('inbox_folder_rules_placeholder') })
+        .fontSize(Tokens.typeSize('bodyUi', this.listCompact()))
+        .minFontScale(Tokens.typeMinScale('bodyUi'))
+        .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+        .constraintSize({ minHeight: Tokens.inputExpanded })
+        .backgroundColor(Colors.control)
+        .borderRadius(Tokens.radiusControl)
+        .onChange((v: string) => { this.folderRulesDraft = v; this.folderSettingsDirty = true; })
+        .id('inbox.folder.settings.rules')
+
+      Button(tr('save'), { type: ButtonType.Capsule })
+        .constraintSize({ minHeight: Tokens.controlBar })
+        .padding({ left: Tokens.spaceL, right: Tokens.spaceL })
+        .backgroundColor(Colors.action)
+        .fontColor(Colors.onAction)
+        .fontSize(Tokens.typeSize('caption', this.listCompact()))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .enabled(!this.workspace.foldersBusy)
+        .onClick(() => { void this.submitFolderSettings(); })
+        .id('inbox.folder.settings.save')
+    }
+    .width('100%')
+    .padding(Tokens.page)
+    .alignItems(HorizontalAlign.Start)
+    .id('inbox.folder.settings.sheet')
+  }
+
   @Builder handoffComposer() {
     Column({ space: Tokens.gap }) {
       TextArea({ text: this.handoffText, placeholder: tr('inbox_handoff_instruction') })
@@ -2296,6 +2704,20 @@ export struct InboxWorkspacePage {
         .bindSheet($$this.draftReplyOpen, this.draftReplySheetBuilder(), {
           height: SheetSize.LARGE,
           showClose: false,
+          backgroundColor: Colors.sheetBackground
+        })
+      Column() {}.width(0).height(0)
+        .bindSheet($$this.moveFolderOpen, this.moveFolderSheetBuilder(), {
+          height: SheetSize.LARGE,
+          showClose: false,
+          dragBar: true,
+          backgroundColor: Colors.sheetBackground
+        })
+      Column() {}.width(0).height(0)
+        .bindSheet($$this.folderSettingsOpen, this.folderSettingsSheetBuilder(), {
+          height: SheetSize.LARGE,
+          showClose: false,
+          dragBar: true,
           backgroundColor: Colors.sheetBackground
         })
     }.width('100%').height('100%')

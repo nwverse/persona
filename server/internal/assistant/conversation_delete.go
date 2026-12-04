@@ -194,6 +194,7 @@ func (s *Service) deletedRow(ctx context.Context, row deletedConversation) proto
 func (s *Service) deletionRows(ctx context.Context, machine string, list []proto.Session, complete bool) []proto.Session {
 	rows, err := s.deletedConversationsSnapshot(ctx)
 	if err != nil {
+		rejectTodoListCache(ctx)
 		// Do not expose assistant history while its deletion ledger is unreadable.
 		kept := list[:0]
 		for _, row := range list {

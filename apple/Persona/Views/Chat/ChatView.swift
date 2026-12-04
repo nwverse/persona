@@ -972,7 +972,8 @@ struct ChatView: View {
             loadedOnce: store.loadedOnce,
             hasMore: store.hasMore,
             reloadingHistory: store.isReloadingHistory,
-            items: visibleItems
+            items: visibleItems,
+            anchored: store.anchored
         )
         let allFeed: [FeedItem]
         if feedWindow.holdUnanchored {
@@ -2494,6 +2495,14 @@ struct ChatView: View {
                     onRetry: { editBranches.retrySelectedBranch(key: shownKey, model: model) },
                     onReturn: { editBranches.returnToCurrent() }
                 )
+            } else if store.shouldShowItemsLoadError {
+                ItemsLoadErrorBanner(
+                    kind: store.pageErrorKind ?? .failed,
+                    detail: store.pageError,
+                    retrying: store.retryingItems,
+                    autoRetryPending: store.autoRetryPending,
+                    onRetry: { model.retryLoadItems(shownKey) }
+                )
             }
             ChatRegion(name: "ChatTranscript.body") {
                 chatScroll()
@@ -3437,7 +3446,7 @@ struct ChatView: View {
                     .flippedBack()
                     .id("voice-tail")
             }
-            if let err = store.error {
+            if let err = store.error, !store.shouldShowItemsLoadError {
                 Label(err, systemImage: Theme.Icon.error).font(Theme.Font.label).foregroundStyle(Theme.danger).flippedBack()
             }
             // Streamed text, the typing line and unsent messages sit at the newest end too: while you read
@@ -5581,14 +5590,16 @@ struct ChatView: View {
             let chatStore = model.chat(key)
             let items = chatStore.itemsWithBranchGroups
             guard let item = items.first(where: { $0.id == itemID }) else { return nil }
-            let localSending = chatStore.pending.contains { $0.state == .sending || $0.state == .waiting }
-                || model.rewinding.contains(key)
+            // Sending now (or rewinding) is Working; a message waiting in this phone's outbox is Queued (#22457, the web's rule).
+            let localSending = chatStore.pending.contains { $0.state == .sending } || model.rewinding.contains(key)
+            let localQueued = chatStore.pending.contains { $0.state == .waiting }
             return RewindEditEligibility.evaluate(
                 session: model.session(key),
                 item: item,
                 items: items,
                 viewerRole: "full",
-                localSending: localSending
+                localSending: localSending,
+                localQueued: localQueued
             )
         }
         menu.editEligibility = eligibilityForItem

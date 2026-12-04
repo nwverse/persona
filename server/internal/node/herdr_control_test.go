@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // Tests of what the node does to herdr to start, prompt, key and close sessions, driven through the node's requests.
@@ -832,6 +833,7 @@ func TestHerdrStartWhoseClaudeExitsFailsAtOnce(t *testing.T) {
 // Herdr loses sight of claude for a moment while the pane still runs something other than a shell (a wrapper between
 // two runs of claude): the start keeps waiting and succeeds once claude is back with its input box.
 func TestHerdrStartRidesOutABlinkOfClaude(t *testing.T) {
+	testkit.Slow(t, "polls readiness at the production 500 ms")
 	n, f, home := herdrNode(t)
 	withStartWaits(n, time.Minute, 20*time.Second)
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
@@ -858,6 +860,7 @@ func TestHerdrStartRidesOutABlinkOfClaude(t *testing.T) {
 // folder's trust dialog, and comes back with the agent ready. Before, the picker's unnumbered choices were not recognised
 // and the start timed out on it; nothing answered the security notes after it either.
 func TestHerdrStartThroughTheFirstRunScreens(t *testing.T) {
+	testkit.Slow(t, "pauses 1 s after each first-run screen it answers")
 	n, f, home := herdrNode(t)
 	withStartWaits(n, time.Minute, 20*time.Second)
 	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))

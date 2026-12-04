@@ -104,6 +104,12 @@ func TestScratchWorkspaceCapabilityAnnounced(t *testing.T) {
 	}
 }
 
+func TestRepoAdaptersCapabilityRequiresLocalRegistration(t *testing.T) {
+	if slices.Contains(Announced, RepoAdapters) || slices.Contains(Required, RepoAdapters) {
+		t.Fatalf("%q must depend on a node's local adapter registration", RepoAdapters)
+	}
+}
+
 // node_instance_v1 is announced: every node built from this code reports its instance in node.info.
 func TestNodeInstanceIsAnnounced(t *testing.T) {
 	if !slices.Contains(Announced, NodeInstance) {
@@ -111,6 +117,15 @@ func TestNodeInstanceIsAnnounced(t *testing.T) {
 	}
 	if slices.Contains(Required, NodeInstance) {
 		t.Fatalf("%q is required: managers must keep driving nodes from before it", NodeInstance)
+	}
+}
+
+func TestCodexReadOnlyNetworkCapabilityAnnouncedAndOptional(t *testing.T) {
+	if !slices.Contains(Announced, CodexReadOnlyNetwork) {
+		t.Fatalf("Announced lacks %q", CodexReadOnlyNetwork)
+	}
+	if slices.Contains(Required, CodexReadOnlyNetwork) {
+		t.Fatalf("%q is required: managers must keep driving older nodes without it", CodexReadOnlyNetwork)
 	}
 }
 

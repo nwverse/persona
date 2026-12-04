@@ -30,6 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // The single-center mesh end to end (docs/archive/operations/plan-hub-center.md): hubs in this process on 127.0.0.1 over TLS, nodes in
@@ -553,6 +554,7 @@ func TestCredsRevokedTakesOnlyAppCredentials(t *testing.T) {
 // One computer over two paths (the center's own and through a member): listed once, the direct path used; when it
 // breaks the other takes over at once; when it is back the center returns to it once, and then stays.
 func TestCenterOneComputerTwoPaths(t *testing.T) {
+	testkit.Slow(t, "waits out real settle windows and path back-offs between two hubs")
 	mac := newMeshNode("uid-mac", "mac", "s1")
 	mac.resident = true
 	center := startTestHub(t, hubB, "Office", []MachineConfig{{ID: "mac", Name: "Mac", Kind: "ssh"}}, []*meshNode{mac})

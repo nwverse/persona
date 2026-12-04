@@ -192,7 +192,7 @@ func (s *Service) todoOverlapState(ctx context.Context, t Todo) assistantwire.Pl
 		}
 		_, c, err := s.findAgent(ctx, a.MachineID, a.SessionID)
 		if err != nil {
-			if !a.LinkedAt.IsZero() && time.Since(a.LinkedAt) <= justLinkedAgentGrace && t.PlanID != "" {
+			if errors.Is(err, errAgentStateUnknown) || (!a.LinkedAt.IsZero() && time.Since(a.LinkedAt) <= justLinkedAgentGrace && t.PlanID != "") {
 				working = true
 			}
 			continue
@@ -225,9 +225,9 @@ func (s *Service) todoHasActiveAgent(ctx context.Context, t Todo) bool {
 		}
 		_, c, err := s.findAgent(ctx, a.MachineID, a.SessionID)
 		if err != nil {
-			// During the brief window between linkTodoAgent and the node's session-list push, a plan-started
-			// task's newly linked agent is already live.
-			if !a.LinkedAt.IsZero() && time.Since(a.LinkedAt) <= justLinkedAgentGrace && t.PlanID != "" {
+			// During the brief window between linkTodoAgent and the node's session-list push, or when the
+			// agent's live state is unknown, fail closed and treat the task as still having an active agent.
+			if errors.Is(err, errAgentStateUnknown) || (!a.LinkedAt.IsZero() && time.Since(a.LinkedAt) <= justLinkedAgentGrace && t.PlanID != "") {
 				return true
 			}
 			continue

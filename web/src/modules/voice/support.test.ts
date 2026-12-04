@@ -6,7 +6,7 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { setToken } from "../../lib/api";
-import { MANAGER_HEADER, resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
+import { chooseManager, MANAGER_HEADER, resetManagerChoice, setRosterDefault, settleRosterDefault } from "../../lib/manager-choice";
 import { getState, reset } from "../../lib/store";
 import { browserDeps } from "./call-stack";
 import { chooseVoice, chosenVoice, listVoices, refreshVoice, resetVoiceProbe, resolveModel, useVoiceProbe } from "./support";
@@ -194,5 +194,49 @@ describe("web voice multi-manager routing", () => {
     expect(chosenVoice("voice")).toBe("alloy");
     expect(chosenVoice("voice", "m-work")).toBe("warm");
     expect(localStorage.getItem("persona.voice.timbre.voice")).toBe("alloy");
+  });
+
+  it("keeps direct standby-member default-manager voice working without X-Persona-Manager or ?manager=", async () => {
+    // Simulate a standby member whose primary is unreachable: /api/v1/managers failed (settleRosterDefault),
+    // another assistant may have been chosen in the sidebar, and /model-config/purposes returns 503 center_unreachable
+    // while /extensions, /info, /models, /voices, and /ws fall back to the member's local default-manager voice.
+    chooseManager("m-sidebar");
+    settleRosterDefault();
+    stubFetch((url, manager) => {
+      if (url.endsWith("/api/v1/extensions")) {
+        return json({
+          extensions: [{ id: "voice", name: "Voice", kind: "voice", status: "running", manager: "assistant" }],
+        });
+      }
+      if (url.includes("/model-config/purposes/plugin.voice")) {
+        return json({ code: "center_unreachable", error: "center unreachable" }, 503);
+      }
+      if (url.endsWith("/api/v1/extensions/voice/info")) {
+        return manager === null ? json({ protocol: 2, features: ["target"] }) : json({ error: "unexpected manager" }, 400);
+      }
+      if (url.endsWith("/api/v1/extensions/voice/models")) {
+        return manager === null ? json({ models: [{ id: "rt/local-1" }], default: "rt/local-1" }) : json({ error: "unexpected manager" }, 400);
+      }
+      if (url.includes("/api/v1/extensions/voice/voices")) {
+        return manager === null ? json({ voices: [{ id: "alloy", name: "Alloy" }], default: "alloy" }) : json({ error: "unexpected manager" }, 400);
+      }
+      return json({ error: "unexpected" }, 500);
+    });
+
+    await refreshVoice();
+    const pick = await resolveModel("voice", "assistant");
+    expect(pick).toEqual({ ok: true });
+    const voices = await listVoices("voice", undefined, "assistant");
+    expect(voices).toEqual({ voices: [{ id: "alloy", name: "Alloy" }], default: "alloy" });
+
+    for (const manager of ["assistant", undefined] as const) {
+      const deps = browserDeps("m1", "s1", "voice", undefined, manager);
+      expect(deps.socketURL()).toMatch(/\/api\/v1\/extensions\/voice\/ws\?token=jd_test_token$/);
+      expect(await deps.probe()).toBe(200);
+    }
+
+    // Every voice request to the default manager omitted X-Persona-Manager.
+    expect(calls.length).toBeGreaterThanOrEqual(6);
+    expect(calls.every((c) => c.manager === null)).toBe(true);
   });
 });

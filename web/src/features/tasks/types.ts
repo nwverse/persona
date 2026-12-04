@@ -300,6 +300,8 @@ export interface TaskDetailRow extends TaskSummary {
   delivery?: TodoDelivery | null;
   check?: TodoCheck | null;
   result_report?: TaskResultReport | null;
+  stage?: string;
+  stage_kind?: string;
   runtime_phase?: string;
   wait_state?: TaskWaitState | null;
   external_run?: TaskExternalRun | null;
