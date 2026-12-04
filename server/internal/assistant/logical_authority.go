@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -36,7 +37,7 @@ func (a logicalAuthenticated) current() bool {
 }
 
 func (s *Service) Tool(ctx context.Context, call ToolCall) proto.ToolResult {
-	if webBundleSessionReserved(call.SessionID) {
+	if extwire.IsWebBundleReviewSession(call.SessionID) {
 		return proto.TextResult(i18n.T(s.lang(ctx), "web-bundle.restricted_session"), true)
 	}
 	ctx = asToolCall(ctx) // a model waits on it: its node calls are bounded (tool_node_wait.go)

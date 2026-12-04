@@ -125,13 +125,7 @@ func webBundleRiskReport(status extwire.WebBundleStatus, l i18n.Lang) string {
 }
 
 func (h *Manager) runWebBundleReview(run extwire.WebBundleReviewRun, review func(context.Context, extwire.WebBundleReviewRun) extwire.WebBundleReviewResult) {
-	// Leave time to persist the timeout outcome before the job expires.
-	ctx, cancel := context.WithDeadline(h.ctx, run.Job.ExpiresAt.Add(-5*time.Second))
-	result := review(ctx, run)
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		result = extwire.IncompleteWebBundleReview(extwire.ReviewTimeout)
-	}
-	cancel()
+	result := review(h.ctx, run)
 	finishCtx, finish := context.WithTimeout(context.WithoutCancel(h.ctx), 5*time.Second)
 	defer finish()
 	binding := run.Job.Binding
