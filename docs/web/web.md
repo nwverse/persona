@@ -3866,6 +3866,10 @@ the work; the page says so, and the first meeting on a computer asks once, `pers
   recorder, or ends it on the hub when the recorder is away. The row says Ending at once and goes when the hub answers
   `ended` or stops listing it; a refusal says so in a toast. A meeting another tab of this browser records (it holds the
   meeting's lock, `meetingLockName`) says **This computer is recording**: that tab may have lost it or be out of sight.
+  That tab is asked to end it directly too (`askTabToEnd`, a `BroadcastChannel` the recorder listens on), at once and
+  also with a hub from before #22551. Such a hub answers the stop with its own 404 or 405 (not `recording_not_found`):
+  for a meeting on another device the toast says the hub has not been updated yet and to end it on the device that
+  records it.
 - Not yet: continuing the same meeting after a closed tab, Persona attending a web meeting (its role, asking the room),
   and a meeting recorded elsewhere shown on every page.
 
