@@ -431,6 +431,68 @@ func TestQuietMessagesAuthSpaceIsolationValidationAndTargets(t *testing.T) {
 	}
 }
 
+func TestQuietMessagesExtensionDoesNotLeakCategoryHiddenFromSessionTitle(t *testing.T) {
+	ctx := context.Background()
+	st := &trustMemStore{infoCategoryMemStore: &infoCategoryMemStore{trackRegistryStore: &trackRegistryStore{memStore: &memStore{}}}}
+	s, f := newQuietServiceOn(t, st)
+	const asstDir = "/home/u/.persona/assistant"
+	sessions := []proto.Session{
+		{SessionID: "conv-public", MachineID: "server", Cwd: asstDir, Assistant: true, Status: proto.StatusIdle, Title: "Public"},
+		{SessionID: "conv-finance", MachineID: "server", Cwd: asstDir, Assistant: true, Status: proto.StatusIdle, Title: "Private Tax Filing"},
+		{SessionID: "conv-visible", MachineID: "server", Cwd: asstDir, Assistant: true, Status: proto.StatusIdle, Title: "Release Helper"},
+	}
+	f.setSessions("server", sessions...)
+	devs := newFleetDevs()
+	devs.add("server", "server")
+	devs.setSessions("server", sessions)
+	s.devs = devs
+
+	if err := s.tagConversation(ctx, "conv-finance", []string{categoryFinance}, infoTaggedByModel, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Third-party extension without a finance grant must not learn conv-finance's title via from_session;
+	// it falls back to its own display name instead.
+	extHdr := map[string]string{
+		RoleHeader:                     roleExtension,
+		ExtensionHeader:                "ext-notes",
+		assistantwire.DeviceNameHeader: "Notes Ext",
+	}
+	recHidden := postQuietHTTP(s, "conv-public", `{"text":"note 1","from_session":{"machine_id":"server","session_id":"conv-finance"}}`, extHdr)
+	if recHidden.Code != http.StatusAccepted {
+		t.Fatalf("ext hidden from_session: status=%d body=%s", recHidden.Code, recHidden.Body.String())
+	}
+	kept := laterFor(s, "conv-public")
+	if len(kept) != 1 || kept[0].FromTitle != "Notes Ext" {
+		t.Fatalf("category-hidden from_session title leaked: %+v", kept)
+	}
+
+	// The same extension can still read the title of a visible, unhidden session.
+	recVisible := postQuietHTTP(s, "conv-public", `{"text":"note 2","from_session":{"machine_id":"server","session_id":"conv-visible"}}`, extHdr)
+	if recVisible.Code != http.StatusAccepted {
+		t.Fatalf("ext visible from_session: status=%d body=%s", recVisible.Code, recVisible.Body.String())
+	}
+	kept = laterFor(s, "conv-public")
+	if len(kept) != 2 || kept[1].FromTitle != "Release Helper" {
+		t.Fatalf("visible from_session title not used: %+v", kept)
+	}
+
+	// An extension explicitly granted finance can read the finance-tagged session's title.
+	setTestExtensionTrust(t, ctx, st, "ext-finance", assistantwire.ExtensionTrustThirdParty, []string{categoryFinance})
+	recGranted := postQuietHTTP(s, "conv-public", `{"text":"note 3","from_session":{"machine_id":"server","session_id":"conv-finance"}}`, map[string]string{
+		RoleHeader:                     roleExtension,
+		ExtensionHeader:                "ext-finance",
+		assistantwire.DeviceNameHeader: "Finance Ext",
+	})
+	if recGranted.Code != http.StatusAccepted {
+		t.Fatalf("granted ext from_session: status=%d body=%s", recGranted.Code, recGranted.Body.String())
+	}
+	kept = laterFor(s, "conv-public")
+	if len(kept) != 3 || kept[2].FromTitle != "Private Tax Filing" {
+		t.Fatalf("granted ext did not read allowed from_session title: %+v", kept)
+	}
+}
+
 func TestQuietMessagesStorageFailureFailClosed(t *testing.T) {
 	failStore := &failingRelayStore{memStore: &memStore{}, putErr: errors.New("postgres down")}
 	s, f := newQuietServiceOn(t, failStore)

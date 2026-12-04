@@ -421,6 +421,9 @@ func (s *Service) postQuietMessage(ctx context.Context, rawTargetID string, in a
 					sp, known := s.conversationRowSpace(ctx, row)
 					canReadTitle = known && sp == ""
 				}
+				if canReadTitle && caller.isExtension {
+					canReadTitle = !s.extensionHidesConversation(ctx, row)
+				}
 				if canReadTitle {
 					if t := sanitizeQuietTitle(row.Title); t != "" {
 						fromTitle = cutRunes(t, quietMessageTitleMost)
