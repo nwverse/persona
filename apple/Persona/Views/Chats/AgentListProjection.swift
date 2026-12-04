@@ -355,6 +355,11 @@ nonisolated struct AgentListProjection: Sendable {
     /// Searching can match an Agent-free worktree even when no session matches the query.
     var hasSearchResults: Bool { !base.isEmpty || !tree.isEmpty }
 
+    static func keptAfterMatchingChange(_ kept: Set<SessionKey>, matching: Set<SessionKey>,
+                                        batchSeenPending: Set<SessionKey>) -> Set<SessionKey> {
+        kept.union(matching.lazy.filter { !batchSeenPending.contains($0) })
+    }
+
     static func preparedSessions(_ input: Input) -> [Session] {
         let online = Set(input.machines.filter(\.online).map(\.ref))
         let visible = input.sessions.filter { session in
