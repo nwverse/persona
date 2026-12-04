@@ -19,8 +19,10 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/saved"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
@@ -49,7 +51,7 @@ type Options struct {
 	Store func() Store
 	Logf  func(format string, args ...any)
 	// KB is the knowledge base it keeps (kb.go); nil: none.
-	KB *KBOptions
+	KB *knowledge.Options
 	// Devices is the manager's own connections to the computers: with them, what comes from the nodes is its own
 	// (fleet.go); nil (unit tests): no fleet.
 	Devices Devices
@@ -368,7 +370,12 @@ type Service struct {
 	tbriefs          taskBriefBook          // task_brief.go
 	handoffs         todoHandoffRecordStore // test store, used only when the manager has no database
 	search           searchIndex            // search_index.go
-	kbDisk           kbDiskUse              // kb_stats.go: the data directory's size, measured again every kbStatsDiskEvery
+	// knowledge is the knowledge base (internal/assistant/knowledge; knowledge_wire.go). Only New builds one, and
+	// only through it is a Service's knowledge base reachable: a test that builds a zero-value Service{} and takes a
+	// path that reads the knowledge base (any kbGet, kbDir or kbWritable caller) wraps it in withKnowledge first
+	// (helpers_test.go). Before #22547 these were two value fields (kb, kbDisk), so a zero Service answered "off"
+	// instead.
+	knowledge *knowledge.Component
 
 	deletedConversations conversationDeleteBook // conversation_delete.go
 	convSpaces           convSpaceBook          // conversation_space.go
@@ -480,7 +487,6 @@ type Service struct {
 	categories                todoCategoryBook  // optional to-do organization metadata
 	offers                    routeBook         // route.go: the directions offered for New chats
 	fleetUp                   atomic.Bool       // the fleet has been brought up since this process started (FleetUp): the pending cards are the real ones (lark_board.go)
-	kb                        kbState           // kb.go
 	inbox                     inboxBook         // inbox_book.go
 	board                     boardBook         // workspace_board.go: the workspace board
 	viewEvents                viewNotifications // views.go: only coalesced notifications; contents are stored first
@@ -569,11 +575,9 @@ type Service struct {
 	sockets   sync.Once
 	socketMux *http.ServeMux
 	// navMu: one change of the user's navigation choices at a time, each read and written whole (navigation.go)
-	navMu               sync.Mutex
-	idleArchiveAudit    idleArchiveAuditBook   // agent_archive_idle.go: audited guarded idle archive-and-close records
-	commandGate         commandGatePolicyCache // command_gate_reload.go: file-only assistant.command_gate cache
-	commandGateWake     chan struct{}
-	commandGateInterval time.Duration // tests override defaultCommandGateReloadInterval
+	navMu            sync.Mutex
+	idleArchiveAudit idleArchiveAuditBook   // agent_archive_idle.go: audited guarded idle archive-and-close records
+	commandGate      *commandgate.Component // assistant/commandgate: the file-only assistant.command_gate policy
 }
 
 var _ Handler = (*Service)(nil)
@@ -586,8 +590,8 @@ func New(o Options) *Service {
 	s := &Service{moduleSwitch: moduleswitch.Off(o.ModulesOff...), hub: o.Hub, logf: o.Logf, mux: http.NewServeMux(), epoch: randomHex(8), tasks: newTasksState(), born: time.Now(),
 		devs: o.Devices, trustSrc: o.Trust, agentDirs: o.AgentDirs, herdrSessions: o.HerdrSessions, orcaChats: o.OrcaChats, id: o.ID, build: o.Build, repositoryConfig: o.RepositoryConfig, urgentWake: make(chan struct{}, 1),
 		machineHandoffWake: make(chan struct{}, 1), a2aWake: make(chan struct{}, 1), a2aLogicalWrites: make(chan struct{}, 4),
-		commandGateWake: make(chan struct{}, 1),
-		devicesList:     devicesListCache{ttl: devicesListTTL, now: time.Now}}
+		devicesList: devicesListCache{ttl: devicesListTTL, now: time.Now}}
+	s.knowledge = newKnowledge(s, o.KB) // the knowledge base (knowledge_wire.go); it opens when first needed
 	if o.SpeakerTurnsImport {
 		s.speakerTurnsImport.Store(true)
 	} else if b, ok := o.Hub.(*BusHub); ok && b.speakerTurnsImport {
@@ -608,9 +612,7 @@ func New(o Options) *Service {
 	if s.logf == nil {
 		s.logf = func(string, ...any) {}
 	}
-	if s.repositoryConfig != "" {
-		s.commandGate.read(s.repositoryConfig, false, s.logf)
-	}
+	s.commandGate = commandgate.New(commandGateHost{s})
 	s.expireSupervisionHolds(context.Background(), time.Now())
 	// The kept old keys too while a rotation keeps them (keyrotate.go).
 	s.models.secret = secretkey.NewWithFallback(o.SecretKey)
@@ -705,14 +707,13 @@ func New(o Options) *Service {
 	s.navigationRoutes() // navigation.go: the page the apps open on
 	s.webFontRoutes()
 	s.channelRoutes()
-	s.kbInit(o.KB)
 	// The recording module's layer, before its routes (kbRoutes) and its hello capabilities (recording.go).
 	s.recOpts.timings, s.recOpts.lists = maps.Clone(o.RecordingTimings), maps.Clone(o.RecordingTimingLists)
 	s.recOpts.now, s.recOpts.after = o.RecordingFeedNow, o.RecordingFeedAfter
 	s.lark.timings, s.lark.lists = maps.Clone(o.LarkTimings), maps.Clone(o.LarkTimingLists)
 	s.loadRecording()
-	s.loadKnowledgeUI() // the knowledge history import's module (knowledge_ui.go)
-	s.kbRoutes()
+	s.loadKnowledgeUI()                            // the knowledge history import's module (knowledge_ui.go)
+	reg.Register(knowledge.NewModule(s.knowledge)) // the knowledge base's routes, through its own Kernel
 	s.searchRoutes()
 	s.historyRoutes()
 	reg.Register(newInboxModule(s)) // the Inbox's routes, bus methods, hooks and snapshot part (inbox_module.go)
@@ -1230,7 +1231,7 @@ type startParams struct {
 }
 
 // kbReady: there is a knowledge base (kb.go; on, opened or about to).
-func (s *Service) kbReady(ctx context.Context) bool { return s.kbOn(ctx) }
+func (s *Service) kbReady(ctx context.Context) bool { return s.knowledge.On(ctx) }
 
 // push asks the hub to push n to the user (notify.request).
 func (s *Service) push(ctx context.Context, n Notification) {
