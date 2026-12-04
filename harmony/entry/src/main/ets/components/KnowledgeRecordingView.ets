@@ -11,6 +11,10 @@ import type { KnowledgeRecordingEntry } from '../models/KnowledgeRecording';
 import { Tokens } from '../design/Tokens';
 import { tr, trError } from '../design/Strings';
 import { meetingEcho } from '../platform/MeetingEchoPreference';
+import type { ClientModel } from '../models/ClientModel';
+import { toastCenter } from '../models/ToastCenter';
+import { formatTapeClock } from '../core/MeetingTapes';
+import { MeetingTapesPage } from './MeetingTapesPage';
 
 /** Capture controls for the local recording owned by the current Knowledge Hub/manager. */
 @ComponentV2
@@ -18,9 +22,11 @@ export struct KnowledgeRecordingView {
   @Event onStart:()=>void=()=>{};
   @Local roomQuestion:string='';
   @Require @Param model: KnowledgeRecording;
+  @Param clientModel: ClientModel | undefined = undefined;
   @Param recordingAllowed: boolean = true;
   @Event onDeleteLocal: () => void = () => {};
   @Local private environment: NativeEnvironment = nativeEnvironment;
+  @Local private meetingTapesOpen: boolean = false;
 
   @Local elapsed: number = 0;
   private tick: number = -1;
@@ -243,6 +249,125 @@ export struct KnowledgeRecordingView {
       .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.cardBorder(this.environment.dark),radius:PhoneStyle.cardRadius})
       .shadow(PhoneStyle.cardElevation(this.environment.dark)).id('recordings.room')
   }
+  private confirmEraseLastTenMinutes(): void {
+    this.getUIContext().showAlertDialog({
+      title: tr('tapes_roll_erase_confirm_title'),
+      message: tr('tapes_roll_erase_confirm_body'),
+      primaryButton: { value: tr('cancel'), action: () => {} },
+      secondaryButton: {
+        value: tr('tapes_roll_erase_confirm_action'),
+        fontColor: Colors.danger,
+        action: () => {
+          Haptics.tick();
+          this.model.eraseLastTenMinutes().then((res) => {
+            if (res.removedSegments.length > 0 || res.trimmedBytes > 0 || this.model.entry) {
+              toastCenter.success(tr('tapes_roll_erased_toast'));
+            } else {
+              toastCenter.info(tr('tapes_roll_erase_empty_toast'));
+            }
+          }).catch(() => {
+            toastCenter.error(tr('tapes_roll_erase_failed_toast'));
+          });
+        }
+      }
+    });
+  }
+
+  @Builder rollingRecordingCard() {
+    Column({ space: 8 }) {
+      Row({ space: 8 }) {
+        Column({ space: 2 }) {
+          Text(tr('tapes_roll_allday_title'))
+            .fontSize(Tokens.typeSize('sectionHeader', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('sectionHeader')).maxFontScale(Tokens.typeMaxScale('sectionHeader'))
+            .fontWeight(600).fontColor(Colors.ink)
+          Text(tr('tapes_roll_allday_subtitle'))
+            .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.secondary)
+        }
+        .layoutWeight(1)
+        .alignItems(HorizontalAlign.Start)
+
+        Toggle({ type: ToggleType.Switch, isOn: this.model.rollingModeEnabled })
+          .selectedColor(Colors.action)
+          .onChange((on: boolean) => {
+            if (on !== this.model.rollingModeEnabled) {
+              Haptics.selection();
+              this.model.setRollingMode(on);
+            }
+          })
+          .id('knowledge.recording.rolling.toggle')
+      }
+      .width('100%')
+      .constraintSize({ minHeight: Tokens.controlBar })
+      .alignItems(VerticalAlign.Center)
+
+      if (this.model.rollingModeEnabled || this.model.rollingSegments.length > 0) {
+        Text(
+          tr('tapes_roll_allday_coverage')
+            .replace('{segments}', String(this.model.rollingSegments.length))
+            .replace('{duration}', formatTapeClock(this.model.rollingDurationSec))
+        )
+          .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontColor(Colors.secondary)
+          .fontFeature(Tokens.tabularNumerals)
+          .width('100%')
+          .id('knowledge.recording.rolling.coverage')
+
+        Button(tr('tapes_roll_erase_10m'), { type: ButtonType.Capsule })
+          .width('100%')
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .fontSize(Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+          .fontColor(Colors.danger)
+          .backgroundColor(Colors.dangerWash)
+          .enabled(this.model.canEraseLastTenMinutes())
+          .onClick(() => {
+            Haptics.tick();
+            this.confirmEraseLastTenMinutes();
+          })
+          .id('knowledge.recording.rolling.erase_10m')
+      }
+
+      if (this.clientModel) {
+        Button(tr('tapes_roll_open_tapes'), { type: ButtonType.Capsule })
+          .width('100%')
+          .constraintSize({ minHeight: Tokens.controlBar })
+          .fontSize(Tokens.typeSize('buttonSecondary', this.environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+          .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+          .fontColor(Colors.link)
+          .backgroundColor(Colors.needsWash)
+          .onClick(() => {
+            Haptics.selection();
+            this.meetingTapesOpen = true;
+          })
+          .id('knowledge.recording.open_meeting_tapes')
+      }
+    }
+    .width('100%')
+    .alignItems(HorizontalAlign.Start)
+    .padding(15)
+    .backgroundColor(Colors.surface)
+    .borderRadius(PhoneStyle.cardRadius)
+    .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.environment.dark), radius: PhoneStyle.cardRadius })
+    .shadow(PhoneStyle.cardElevation(this.environment.dark))
+    .id('knowledge.recording.rolling.card')
+  }
+
+  @Builder meetingTapesSheet() {
+    if (this.clientModel) {
+      MeetingTapesPage({
+        model: this.clientModel,
+        onClose: () => { this.meetingTapesOpen = false; }
+      })
+    }
+  }
+
   build() {
     Column({space:12}) {
       Column({space:8}) {
@@ -296,6 +421,7 @@ export struct KnowledgeRecordingView {
         .animation(Motion.state(this.environment.reduceMotion))
       if (this.hasHubTranscription()) this.hubTranscription()
       if (this.model.room.active && this.model.entry?.roomRole!=='off') this.meetingRoom()
+      this.rollingRecordingCard()
       if (this.model.entries.length > 1) Select(this.recordingOptions()).selected(this.recordingIndex())
         .enabled(this.model.canSelectEntry()).onSelect((i:number) => {
           Haptics.selection();
@@ -351,6 +477,12 @@ export struct KnowledgeRecordingView {
         .minFontScale(Tokens.typeMinScale('buttonSecondary')).maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
         .constraintSize({minHeight:Tokens.controlBar}).fontColor(Colors.danger)
         .onClick(() => { Haptics.attention(); this.onDeleteLocal(); }).id('knowledge.recording.delete_local')
+      Column().width(0).height(0)
+        .bindSheet($$this.meetingTapesOpen, this.meetingTapesSheet(), {
+          height: SheetSize.LARGE,
+          showClose: false,
+          backgroundColor: Colors.sheetBackground
+        })
     }.padding({left:16,right:16,top:8,bottom:18}).width('100%').alignItems(HorizontalAlign.Start)
   }
 }

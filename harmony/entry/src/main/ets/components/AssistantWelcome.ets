@@ -24,6 +24,7 @@ import { ClientModel } from '../models/ClientModel';
 import { ResourceRow, Wire } from '../models/Wire';
 import { nativeEnvironment, NativeEnvironment } from '../platform/NativeEnvironment';
 import { Haptics } from '../platform/Haptics';
+import { TokenCalendarCard } from './TokenCalendarCard';
 import {
   buildOnboardingSnapshot,
   OnboardingChecklist,
@@ -396,7 +397,6 @@ export struct AssistantWelcome {
           }, (item: WelcomeSuggestion) => item.id)
         }.width('100%')
       }
-
       if (this.mainConversation()) {
         ShellNeedsYou({
           model: this.model,
@@ -404,8 +404,12 @@ export struct AssistantWelcome {
           onOpenRow: (row: ResourceRow) => this.onOpenResource(row),
           onOpenPlace: (place: string) => this.onPlace(place)
         })
+        TokenCalendarCard({
+          model: this.model,
+          cardWidth: this.contentWidth,
+          onExpand: () => this.onPlace('token_usage')
+        })
       }
-
       Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center, alignContent: FlexAlign.Center, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
         ForEach(['projects','inbox','todo'], (key: string) => {
           Button({type:ButtonType.Capsule}) {
