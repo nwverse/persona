@@ -163,5 +163,8 @@
   "web_shells_detail": "Offers {names} as optional Web/Desktop UI shells on the hub origin. Nothing switches automatically on install; when selected, its scripts run on your hub origin and you can always return to the built-in interface via ?shell=builtin",
   "skills_agents_title": "Give skills to the Agents on all your computers",
   "skills_agents_more_title": "Give more skills to the Agents on all your computers",
-  "skills_agents_detail": "The Agents Persona starts on each of your computers also get {names}, beside Persona's own skills. Only a package from the official marketplace does this"
+  "skills_agents_detail": "The Agents Persona starts on each of your computers also get {names}, beside Persona's own skills. Only a package from the official marketplace does this",
+  "schedules_title": "Runs on a schedule",
+  "schedules_more_title": "Runs on a new schedule",
+  "schedule_item": "{title} ({rule})"
 }

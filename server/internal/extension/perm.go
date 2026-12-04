@@ -197,8 +197,11 @@ func Digest(m *Manifest) string {
 		// AgentSkills: skills the Agents on every computer get too (skills[].agents, #16265) are agreed to like a
 		// permission (empty for any other extension, so their digests are what they were).
 		AgentSkills []string `json:"agent_skills,omitempty"`
+		// Schedules: the ids of the declared scheduled jobs (contributes.schedules, #13402) are agreed to like a
+		// permission (nil when there are none, so every other digest stays byte-identical).
+		Schedules []string `json:"schedules,omitempty"`
 	}{m.Runtime != nil, m.Permissions.normalized(), m.Topics(), m.Surfaces(), m.NodeProgram().consent(), m.ToolsConsent(), sendsAsUserIDs(m), outboundSenderIDs(m),
-		hostIntegrationConsent(m), sortedSchemes(m), sortedRepositoryHosts(m), sortedWebShellIDs(m), agentSkillIDs(m)})
+		hostIntegrationConsent(m), sortedSchemes(m), sortedRepositoryHosts(m), sortedWebShellIDs(m), agentSkillIDs(m), scheduleIDs(m)})
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
@@ -700,6 +703,9 @@ func ExplainWith(l i18n.Lang, m *Manifest, config json.RawMessage) []PermissionL
 	if skills := m.AgentSkills(); len(skills) > 0 {
 		out = append(out, agentSkillsLine(l, permissionText(l, "skills_agents_title"), skills))
 	}
+	if jobs := m.Schedules(); len(jobs) > 0 {
+		out = append(out, schedulesLine(l, permissionText(l, "schedules_title"), jobs))
+	}
 	if len(m.Secrets) > 0 {
 		names := make([]string, 0, len(m.Secrets))
 		for _, s := range m.Secrets {
@@ -866,6 +872,9 @@ func AddedWith(l i18n.Lang, old, m *Manifest, config json.RawMessage) []Permissi
 	}
 	if skills := newAgentSkills(old, m); len(skills) > 0 {
 		out = append(out, agentSkillsLine(l, permissionText(l, "skills_agents_more_title"), skills))
+	}
+	if jobs := newSchedules(old, m); len(jobs) > 0 {
+		out = append(out, schedulesLine(l, permissionText(l, "schedules_more_title"), jobs))
 	}
 	var names []string
 	for _, s := range newSecrets(old, m) {
