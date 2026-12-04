@@ -11,6 +11,15 @@ from what one sweep asks for (`agyMetaCacheMax`), and test the second sweep over
 hit after one put (`TestAgyTranscriptMetaSweepStaysCached`). A regexp with no literal prefix runs at every byte of the
 text, so check for a literal every match must contain before running it on large step content (`agyTaskEndIn`).
 
+## A runtime that pins rows bypasses the list's bounds (Antigravity assistants, 2026-12-04)
+
+The Antigravity companion pinned every conversation in the assistant's directory, so its 14-day, 80-row window never
+applied to them: a scheduled task that starts a fresh conversation each run left 520 Antigravity rows on one computer,
+97% of its whole `sessions` list, a third of that in `background_ended` that no list view reads. Bound pinned rows on
+the node with the keep the manager sends (`node.configure keep_sessions`), as the node's own lists do, and check that
+the keep accepts the ids the runtime uses: `setKept` took only hex ids and dropped every `agy-<uuid>`. Detail fields the
+protocol reserves for full session info stay out of whole lists and deltas even when the encoded row holds them.
+
 ## A conversation a terminal ran and left is not done, it is offline (#21257)
 
 The Antigravity companion lists every recent conversation in agy's data directory, also those an agy CLI in a terminal
