@@ -161,10 +161,7 @@ function renderConnected(current) {
   toggleSelectionBtn.checked = current.showSelectionButton;
   if (toggleAnnotateBtn) toggleAnnotateBtn.checked = current.annotateEnabled !== false;
   if (toggleInPageHotkeys) toggleInPageHotkeys.checked = current.inPageHotkeys !== false;
-  if (pickElementBtn) {
-    pickElementBtn.disabled = current.annotateEnabled === false;
-    pickElementBtn.classList.toggle("is-off", current.annotateEnabled === false);
-  }
+  setPickerCtaEnabled(current.annotateEnabled !== false);
   urlRulesMode.value = current.urlRulesMode === "whitelist" ? "whitelist" : "blacklist";
   if (document.activeElement !== urlRulesList) {
     urlRulesList.value = current.urlRules || "";
@@ -512,10 +509,8 @@ toggleSelectionBtn.addEventListener("change", async () => {
 if (toggleAnnotateBtn) {
   toggleAnnotateBtn.addEventListener("change", async () => {
     await saveAnnotateEnabled(toggleAnnotateBtn.checked);
-    if (pickElementBtn) {
-      pickElementBtn.disabled = !toggleAnnotateBtn.checked;
-      pickElementBtn.classList.toggle("is-off", !toggleAnnotateBtn.checked);
-    }
+    setPickerCtaEnabled(toggleAnnotateBtn.checked);
+    if (toggleAnnotateBtn.checked) hidePickerStatus();
   });
 }
 
@@ -531,11 +526,36 @@ if (toggleInPageHotkeys) {
 // produced the "button closes the popup and nothing happens" report on Dia.
 let pickerTargetTabId = null;
 
-function showPickerStatus(messageKey, fallback, { retry = false } = {}) {
+// Keep the CTA clickable while "off" (aria-disabled, not the native disabled
+// property): a natively disabled button fires no click, so the inline
+// "turn the switch on first" guidance was unreachable and the control looked
+// dead — the exact silent-failure class this CTA was reworked to remove.
+function setPickerCtaEnabled(on) {
+  if (!pickElementBtn) return;
+  pickElementBtn.classList.toggle("is-off", !on);
+  pickElementBtn.setAttribute("aria-disabled", on ? "false" : "true");
+  pickElementBtn.removeAttribute("disabled");
+  pickElementBtn.tabIndex = 0;
+}
+
+function showPickerStatus(messageKey, fallback, { retry = false, focusToggle = false } = {}) {
   if (!pickElementStatus || !pickElementStatusText) return;
   pickElementStatusText.textContent = msg(messageKey, fallback);
   pickElementStatus.hidden = false;
   if (pickElementRetry) pickElementRetry.hidden = !retry;
+  if (focusToggle && toggleAnnotateBtn) {
+    try {
+      toggleAnnotateBtn.focus();
+      // Briefly pulse the row so the user sees which switch to turn on.
+      const row = toggleAnnotateBtn.closest(".toggle-row");
+      if (row) {
+        row.classList.remove("row-attention");
+        // Restart the CSS animation even on repeat clicks.
+        void row.offsetWidth;
+        row.classList.add("row-attention");
+      }
+    } catch { /* focus is best-effort */ }
+  }
 }
 
 function hidePickerStatus() {
@@ -567,7 +587,15 @@ function sendPickerStart(tabId, attempt = 0) {
     if (res.reason === "url-blocked") {
       showPickerStatus("popupPickElementBlockedSite", "Persona is turned off on this site.");
     } else if (res.reason === "disabled") {
-      showPickerStatus("popupPickElementDisabledHint", "Turn on “Element picker & annotation” below first.");
+      // The popup switch and content can disagree only transiently; make sure the
+      // inline switch reflects the off state, then point the user at it.
+      if (toggleAnnotateBtn) toggleAnnotateBtn.checked = false;
+      setPickerCtaEnabled(false);
+      showPickerStatus(
+        "popupPickElementDisabledHint",
+        "Turn on “Element picker & annotation” below first.",
+        { focusToggle: true },
+      );
     } else {
       showPickerStatus(
         "popupPickElementStaleHint",
@@ -579,8 +607,17 @@ function sendPickerStart(tabId, attempt = 0) {
 }
 
 function launchPickerForActiveTab() {
-  if (pickElementBtn?.disabled) return;
   hidePickerStatus();
+  // aria-disabled CTA is still clickable: explain and point at the switch
+  // instead of swallowing the click (a native-disabled button cannot do this).
+  if (toggleAnnotateBtn && !toggleAnnotateBtn.checked) {
+    showPickerStatus(
+      "popupPickElementDisabledHint",
+      "Turn on “Element picker & annotation” below first.",
+      { focusToggle: true },
+    );
+    return;
+  }
   try {
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
       const tab = tabs?.[0];

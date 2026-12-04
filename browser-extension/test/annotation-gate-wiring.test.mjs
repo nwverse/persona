@@ -35,3 +35,16 @@ test("popup CTA closes only after res.ok and renders a retryable failure otherwi
   // must be no `() => { ... window.close() }` that ignores the response.
   assert.doesNotMatch(popup, /sendMessage\([^)]*startAnnotationFromPopup[\s\S]{0,200}?\(\)\s*=>\s*\{[^}]*window\.close\(\)/);
 });
+
+test("off-state CTA stays clickable (aria-disabled) and explains instead of a dead native-disabled click", () => {
+  // Mac pass found that setting the native `disabled` property made the greyed
+  // CTA swallow clicks, so the promised inline guidance was unreachable.
+  assert.doesNotMatch(popup, /pickElementBtn\.disabled\s*=/);
+  assert.match(popup, /setAttribute\(\s*["']aria-disabled["']/);
+  assert.match(popup, /removeAttribute\(\s*["']disabled["']\s*\)/);
+  // The click handler branches on the switch and shows the disabled hint.
+  const launchStart = popup.indexOf("function launchPickerForActiveTab");
+  const launchBody = popup.slice(launchStart, launchStart + 700);
+  assert.match(launchBody, /!toggleAnnotateBtn\.checked/);
+  assert.match(launchBody, /popupPickElementDisabledHint/);
+});

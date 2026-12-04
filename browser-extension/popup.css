@@ -333,19 +333,40 @@ body {
   transition: transform 0.06s ease, background 0.15s ease;
 }
 
-.pick-element-cta:hover:not(:disabled) {
+.pick-element-cta:hover:not(.is-off) {
   background: color-mix(in srgb, var(--accent, #2563eb) 16%, var(--bg));
 }
 
-.pick-element-cta:active:not(:disabled) {
+.pick-element-cta:active:not(.is-off) {
   transform: scale(0.99);
 }
 
-.pick-element-cta:disabled,
-.pick-element-cta.is-off {
-  opacity: 0.5;
-  cursor: not-allowed;
+/* Off state stays clickable (aria-disabled, not the native disabled property)
+   so the click can explain which switch to enable; use a help cursor. */
+.pick-element-cta.is-off,
+.pick-element-cta[aria-disabled="true"] {
+  opacity: 0.55;
   border-style: dashed;
+  cursor: pointer;
+}
+
+.pick-element-cta.is-off:hover {
+  opacity: 0.8;
+}
+
+.pick-element-cta:focus-visible {
+  outline: 2px solid var(--accent, #2563eb);
+  outline-offset: 2px;
+}
+
+@keyframes persona-row-pulse {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent, #2563eb) 55%, transparent); }
+  100% { box-shadow: 0 0 0 7px color-mix(in srgb, var(--accent, #2563eb) 0%, transparent); }
+}
+
+.toggle-row.row-attention {
+  border-radius: 10px;
+  animation: persona-row-pulse 0.9s ease-out 2;
 }
 
 .pick-element-icon {
