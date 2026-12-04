@@ -31,7 +31,7 @@ func TestMCPLegacyBytes(t *testing.T) {
 	newTools = append(newTools, workspaceConfigTools...)
 	newTools = append(newTools, workspaceOrchestrationTools...)
 	newTools = append(newTools, workspaceGovernanceTools...)
-	newTools = append(newTools, "expand_event")
+	newTools = append(newTools, "expand_event", "agent_communication")
 	for _, name := range newTools {
 		if _, exists := expected[name]; exists {
 			t.Fatalf("%s is not a legacy tool", name)
@@ -212,4 +212,8 @@ func TestMCPLocalizationPreservesAuthoredToolsAndAliases(t *testing.T) {
 	if Tool("task_plan", "en").InputSchema[0] != '{' {
 		t.Fatal("caller mutated cached schema")
 	}
+}
+
+func TestMCPAgentCommunicationGoldens(t *testing.T) {
+	checkMCPLanguageGolden(t, "testdata/mcp_agent_communication.json", "agent_communication")
 }

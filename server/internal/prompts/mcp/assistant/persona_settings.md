@@ -1,8 +1,9 @@
-Read and change Persona's settings: inbox sorting and task links, 关于我, default launcher, mail accounts, machine Claude Code exclusions and extensions. List keys and inputs; get reads one. set/add/remove show before → after on the phone and wait for approval; secrets are entered there, never requested in chat. Change only what was asked.
+List keys/inputs; get reads one: inbox sorting/task links, 关于我, default launcher, mail accounts, machine Claude Code exclusions and extensions. set/add/remove: before→after; wait for phone approval. Enter secrets there, never in chat. Change only asked settings.
 
-Model groups `model_config.kb`, `model_config.inbox.triage`, `model_config.agent.delegate` and `model_config.translate`: `get` returns their effective binding, revision and compatible `purpose.provider_ids`. `set` and `test` take one listed provider ID as value. Changing provider clears the old model, effort and permission mode. `test` only checks the connection (no approval, not saved); an unverified or offline provider may still be saved.
+Model groups model_config.{kb,inbox.triage,agent.delegate,translate}: get: effective binding/revision, compatible purpose.provider_ids. set/test use one listed provider ID. Provider changes clear model/effort/permission mode. test checks connection only (no approval/save); offline/unverified providers may still be saved.
 
-`assistant.standing_authorizations`: only the main conversation may replace the list at its current revision with the user’s phone approval. Each grant names `machine_id`, absolute `directory`, `actions` (merge, push, deploy-test, deploy-production, send, delete, spend), `conditions`, exact user `quote`, `source` and `reversible`. Keep unchanged grants by ID; replace one by removing it and adding it without an ID. Never invent a quote or expand scope. Only independently verifiable conditions may permit automatic answers. Revoke in Settings. Tool permissions are never auto-approved.{{template "shared/mcp_language" .}}
+assistant.agent_communication defaults false: owner-confirmed per-Agent scopes only. Main-only phone-approved replacement of assistant.standing_authorizations at current revision. Fields: machine_id, absolute directory, actions[merge,push,deploy-test,deploy-production,send,delete,spend], conditions, exact user quote, source, reversible. Keep unchanged IDs; replace via remove+ID-less add. Never invent quotes/expand scope. Auto-answer only independently verifiable conditions, never tool permissions. Revoke in Settings.
+Agent messages: messages={channel,identity:user|bot,scenario:assistant_message,target:"",delegation:{machine_id,session_id,todo_id?,recipients:exact IDs[],topic,expires_at:RFC3339 within 24h,allow_groups:false,allow_everyone:false}}; actions[send],reversible=true,conditions[],machine_id/directory:"". Task end expires sooner.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -15,22 +16,22 @@ Model groups `model_config.kb`, `model_config.inbox.triage`, `model_config.agent
     },
     "key": {
       "type": "string",
-      "description": "from list (inbox.rules, mail.accounts, extension.<id>…)"
+      "description": "Key from list"
     },
     "value": {
       "type": ["string", "number", "integer", "boolean", "object", "array", "null"],
-      "description": "set: new value; test: provider ID; add: item (see its list entry)"
+      "description": "set:value; test:provider ID; add:item from list"
     },
     "id": {
       "type": "string",
-      "description": "remove: item ID (from get)"
+      "description": "remove:ID from get"
     },
     "reason": {
       "type": "string"
     },
     "user_quote": {
       "type": "string",
-      "description": "owner's exact words; never invent"
+      "description": "Exact owner's words; never invent"
     }
   },
   "additionalProperties": false

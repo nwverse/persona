@@ -300,6 +300,13 @@ var moduleSettingKeys = map[string]bool{"assistant.briefing_waits": true, weekly
 func (s *Service) allOwnSettings() []ownSetting {
 	getSet := []string{"get", "set"}
 	settings := []ownSetting{
+		{Setting: Setting{Key: agentCommunicationKey, Title: "Agent communication", Actions: getSet,
+			About: "allow owner-confirmed, exact-session communication grants; disabled by default; no purchase, delete or approval actions",
+			Value: "true or false (default false)"},
+			get: func(ctx context.Context) (string, error) {
+				v, err := s.agentCommunicationEnabled(ctx)
+				return fmt.Sprint(v), err
+			}, set: s.setAgentCommunication},
 		{Setting: Setting{Key: outboundPrivacyKey, Title: "Outbound privacy screening", Actions: getSet,
 			About: "how Persona checks content before using an existing external send authorization",
 			Value: `"rules_only", "model_only" or "rules_and_model" (default)`},
@@ -962,7 +969,7 @@ func (s *Service) lookupManagedOwnSetting(ctx context.Context, key string) (ownS
 }
 
 func (s *Service) checkPersonaSettingLocation(ctx context.Context, call ToolCall, a personaSettingsInput) error {
-	if a.Key == standingAuthorizationsKey && a.Action == "set" && (call.SessionID == "" || call.SessionID != s.settings(ctx).Main || call.MachineID != s.settings(ctx).MachineID) {
+	if (a.Key == standingAuthorizationsKey || a.Key == agentCommunicationKey) && a.Action == "set" && (call.SessionID == "" || call.SessionID != s.settings(ctx).Main || call.MachineID != s.settings(ctx).MachineID) {
 		return errors.New("only the main conversation may change standing authorizations")
 	}
 	if _, ok := directionPromptSettingID(a.Key); ok && a.Action == "set" && (call.SessionID == "" || call.SessionID != s.settings(ctx).Main) {

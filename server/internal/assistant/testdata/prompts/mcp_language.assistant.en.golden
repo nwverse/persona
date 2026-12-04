@@ -667,7 +667,7 @@
   },
   {
     "name": "agent_send",
-    "description": "Send the user's request; busy Agents may queue it. Resume stopped Agents with resume and resume_why, including unknown stops; user/exit stops need the owner's Resume. Give task unless it has your open task. Full contexts compact first. Use agent_start for unrelated work; ask_user if unsure. Unused branches start on first send. /exit or /quit stops and keeps the tab. Only the owner closes other chats' Agents.\n\nFor dialog_open, retry with dismiss_notice only when Enter alone closes the notice. For permissions and pickers, tell the user or use interaction_answer.\n\nGive task for new work, with done_when in text. Your task keeps its title and updates criteria; a changed scope restarts user_check. Other titles or owners are refused. Failed sends create no task. Omit task for replies; blank fields are omitted. Same-feature follow-ups use this Agent, not a new task.\n\nUse `handoff` for your stopped to-do. A node ack starts its result wait. Resume a stopped Agent onto its own open to-do with `todo_id` (never `task`).\n\n`wait_seconds` observes up to 50s after dispatch. `Inline observation` JSON: `completed` (this input's `reply`), `question` (pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, known input/session ids. It never answers questions, accepts tasks, resends or cancels work. Normal supervision via `task_review` applies. Older nodes may time out rather than return an unrelated reply.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Main only: `communication_scope` asks phone approval without dispatch; retry after approval without it, optionally with `communication_authorization_id`. Bind the exact Agent, recipients, topic and expiry within 24h; format: `assistant.standing_authorizations`. Grants: `agent_communication`. Never invent consent.\n\nBusy Agents may queue. resume/resume_why resume stopped or unknown Agents; user/exit stops need owner's Resume. Compact full contexts first; unused branches start on first send. /exit or /quit stops, keeps tab; only owner closes other chats' Agents. Unrelated work: agent_start; ask_user if unsure.\n\nNew work: done_when in text; give task unless already your open task. Keep own title/update criteria; scope changes restart user_check. Other titles/owners refused; failed sends create no task. Replies omit task; blank fields omitted. Reuse Agent/task for same-feature follow-ups.\n\ndialog_open: dismiss_notice only for Enter-only notices; permissions/pickers need user or interaction_answer.\nUse handoff for your stopped to-do; node ack starts result wait. Resume its open unassigned todo_id, never task.\nwait_seconds observes up to 50s after dispatch. Inline observation: completed=this input's reply; question=pending interaction_id; timeout/cancelled/unavailable/interrupted/failed plus known input/session IDs. Never answers questions, accepts tasks, resends or cancels. Normal task_review applies; older nodes may time out instead of returning unrelated replies.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "required": [
@@ -676,6 +676,13 @@
         "text"
       ],
       "properties": {
+        "communication_scope": {
+          "type": "object",
+          "description": "Scope per assistant.standing_authorizations"
+        },
+        "communication_authorization_id": {
+          "type": "string"
+        },
         "wait_seconds": {
           "type": "integer",
           "minimum": 0,
@@ -692,11 +699,11 @@
         },
         "inbox_item": {
           "type": "string",
-          "description": "Inbox ID to link to the task. Omit to skip linking."
+          "description": "Inbox ID to link; omit to skip."
         },
         "resume": {
           "type": "boolean",
-          "description": "resume this stopped agent with its context, text as its first message"
+          "description": "Resume with context; text is first message"
         },
         "resume_why": {
           "type": "string",
@@ -704,11 +711,11 @@
         },
         "todo_id": {
           "type": "string",
-          "description": "with resume: the stopped Agent's open unassigned to-do to re-link; omit for task adoption"
+          "description": "resume: own open unassigned to-do; omit for task adoption"
         },
         "dismiss_notice": {
           "type": "boolean",
-          "description": "Press Enter first to close a notice that only says \"Enter to continue\" (no options). Any other dialog still refuses the send."
+          "description": "Enter-only notice, no options: press Enter before send; other dialogs refuse."
         },
         "attachments": {
           "type": "array",
@@ -716,7 +723,7 @@
           "items": {
             "type": "string"
           },
-          "description": "absolute paths of pictures/files the user gave in this conversation (Claude Code path or app attachment); copied to the agent, appended to its message with mentions updated; others refused"
+          "description": "Only owner-given absolute image/file paths from this conversation; copy to Agent, append to text and update mentions."
         },
         "handoff": {
           "type": "object",
@@ -753,7 +760,7 @@
             "object",
             "null"
           ],
-          "description": "new work: make it your supervised task first (main or a lead); null for a reply",
+          "description": "New work: main/lead adopts first; null for reply",
           "additionalProperties": false,
           "properties": {
             "title": {
@@ -766,11 +773,11 @@
               "items": {
                 "type": "string"
               },
-              "description": "results you can check when it says it is done (a PR merged, a sheet's link, what the live system answers)"
+              "description": "Checkable results: merged PR, sheet link, live answer"
             },
             "expect_minutes": {
               "type": "integer",
-              "description": "how long it should take from now; longer without progress counts as stuck"
+              "description": "Minutes from now; overrun without progress is stuck"
             }
           }
         }
@@ -2036,7 +2043,7 @@
   },
   {
     "name": "persona_settings",
-    "description": "Read and change Persona's settings: inbox sorting and task links, 关于我, default launcher, mail accounts, machine Claude Code exclusions and extensions. List keys and inputs; get reads one. set/add/remove show before → after on the phone and wait for approval; secrets are entered there, never requested in chat. Change only what was asked.\n\nModel groups `model_config.kb`, `model_config.inbox.triage`, `model_config.agent.delegate` and `model_config.translate`: `get` returns their effective binding, revision and compatible `purpose.provider_ids`. `set` and `test` take one listed provider ID as value. Changing provider clears the old model, effort and permission mode. `test` only checks the connection (no approval, not saved); an unverified or offline provider may still be saved.\n\n`assistant.standing_authorizations`: only the main conversation may replace the list at its current revision with the user’s phone approval. Each grant names `machine_id`, absolute `directory`, `actions` (merge, push, deploy-test, deploy-production, send, delete, spend), `conditions`, exact user `quote`, `source` and `reversible`. Keep unchanged grants by ID; replace one by removing it and adding it without an ID. Never invent a quote or expand scope. Only independently verifiable conditions may permit automatic answers. Revoke in Settings. Tool permissions are never auto-approved.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "List keys/inputs; get reads one: inbox sorting/task links, 关于我, default launcher, mail accounts, machine Claude Code exclusions and extensions. set/add/remove: before→after; wait for phone approval. Enter secrets there, never in chat. Change only asked settings.\n\nModel groups model_config.{kb,inbox.triage,agent.delegate,translate}: get: effective binding/revision, compatible purpose.provider_ids. set/test use one listed provider ID. Provider changes clear model/effort/permission mode. test checks connection only (no approval/save); offline/unverified providers may still be saved.\n\nassistant.agent_communication defaults false: owner-confirmed per-Agent scopes only. Main-only phone-approved replacement of assistant.standing_authorizations at current revision. Fields: machine_id, absolute directory, actions[merge,push,deploy-test,deploy-production,send,delete,spend], conditions, exact user quote, source, reversible. Keep unchanged IDs; replace via remove+ID-less add. Never invent quotes/expand scope. Auto-answer only independently verifiable conditions, never tool permissions. Revoke in Settings.\nAgent messages: messages={channel,identity:user|bot,scenario:assistant_message,target:\"\",delegation:{machine_id,session_id,todo_id?,recipients:exact IDs[],topic,expires_at:RFC3339 within 24h,allow_groups:false,allow_everyone:false}}; actions[send],reversible=true,conditions[],machine_id/directory:\"\". Task end expires sooner.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -2054,7 +2061,7 @@
         },
         "key": {
           "type": "string",
-          "description": "from list (inbox.rules, mail.accounts, extension.\u003cid\u003e…)"
+          "description": "Key from list"
         },
         "value": {
           "type": [
@@ -2066,18 +2073,18 @@
             "array",
             "null"
           ],
-          "description": "set: new value; test: provider ID; add: item (see its list entry)"
+          "description": "set:value; test:provider ID; add:item from list"
         },
         "id": {
           "type": "string",
-          "description": "remove: item ID (from get)"
+          "description": "remove:ID from get"
         },
         "reason": {
           "type": "string"
         },
         "user_quote": {
           "type": "string",
-          "description": "owner's exact words; never invent"
+          "description": "Exact owner's words; never invent"
         }
       },
       "additionalProperties": false

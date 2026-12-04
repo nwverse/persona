@@ -150,13 +150,14 @@ var builtinTools = map[string]toolrisk.Class{
 	"imessage_search":       readOnly,
 
 	// inbox/
-	"inbox_draft":   localWrite, // waits for the owner to send it
-	"inbox_folders": readOnly,
-	"inbox_move":    localWrite,
-	"inbox_post":    localWrite, // a row in the owner's own Inbox; nothing leaves Persona
-	"inbox_replay":  localWrite,
-	"inbox_suggest": localWrite, // nothing goes out until the owner confirms it
-	"message_send":  outward,
+	"inbox_draft":         localWrite, // waits for the owner to send it
+	"inbox_folders":       readOnly,
+	"inbox_move":          localWrite,
+	"inbox_post":          localWrite, // a row in the owner's own Inbox; nothing leaves Persona
+	"inbox_replay":        localWrite,
+	"inbox_suggest":       localWrite, // nothing goes out until the owner confirms it
+	"message_send":        outward,
+	"agent_communication": outward,
 
 	// iphone/
 	"iphone_do":     unknown, // drives any app on the owner's iPhone
