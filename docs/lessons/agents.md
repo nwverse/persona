@@ -20,6 +20,15 @@ the node with the keep the manager sends (`node.configure keep_sessions`), as th
 the keep accepts the ids the runtime uses: `setKept` took only hex ids and dropped every `agy-<uuid>`. Detail fields the
 protocol reserves for full session info stay out of whole lists and deltas even when the encoded row holds them.
 
+## Flush finished turns and pre-publish dequeued inputs before slow setup (#22388)
+
+Between turns in Antigravity's `runQueue` (`integrations/antigravity/lib/runtime.js`), deferring `syncTranscriptAppend` until after `queuedTurns` shifts—and waiting for
+`ensureStarted`, `loadSession`, and `applySessionOptions` before calling `beginLiveTurn`—holds back the previous turn's
+answer and hides the dequeued prompt for 5–10s on Assistant chats (which pass unchanged `supervision_instructions`).
+Flush `syncTranscriptAppend` immediately after each turn ends, start `beginLiveTurn` before ACP setup for queued turns
+whenever `(!hasPolicy || nextPolicy === prevPolicy)`, and roll back the synthetic `USER_INPUT` cleanly if setup fails
+before `acp.prompt` executes.
+
 ## A conversation a terminal ran and left is not done, it is offline (#21257)
 
 The Antigravity companion lists every recent conversation in agy's data directory, also those an agy CLI in a terminal
@@ -328,6 +337,12 @@ Save the chosen commit and operation before dispatching a side effect. A missing
 can select the older checkout path. An uncertain prepare or start must retain the same operation.
 Use the same path check at preview and prepare so existing symlinks cannot pass one check
 and fail the other.
+
+Compare a task launch's returned directory with the prepared root using the same
+node-aware path identity as workspace claims (#22733), including reply-loss recovery.
+On Windows, Herdr can append a trailing separator to the directory it reports. The
+Node accepts that directory after cleaning it; a raw Manager string comparison then
+mislabels the running Agent as a failed start and leaves its workspace use retained.
 
 An Orca task terminal can use another worktree as its tab container while its Agent runs
 in the prepared checkout (#20991). Verify the process directory before handing the task

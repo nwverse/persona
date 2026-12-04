@@ -17,7 +17,7 @@ import (
 
 func TestRelayHeadValueSurvivesJSON(t *testing.T) {
 	now := time.Now()
-	msg := relayMsg{From: "source", Text: "payload", At: now, QueuedAt: now, DecisionAt: now, Due: now,
+	msg := relayMsg{From: "source", Text: "payload", At: now, QueuedAt: now, DecisionAt: now, Due: now, LookBy: now,
 		Quote: &relayRequest{BriefRequest: BriefRequest{Text: "quoted", At: now, Via: []string{"source"}}},
 		Chat:  &chatReply{Sent: now, IDs: []string{"message"}}}
 	clone := cloneViaJSON(msg)
@@ -25,6 +25,7 @@ func TestRelayHeadValueSurvivesJSON(t *testing.T) {
 		t.Fatal("JSON clone changed value identity")
 	}
 	clone.At = clone.At.In(time.FixedZone("other", 3600))
+	clone.LookBy = clone.LookBy.In(time.FixedZone("look-by-zone", -3600))
 	if !sameRelayValue(msg, clone) {
 		t.Fatal("equivalent instant changed identity")
 	}
@@ -45,6 +46,7 @@ func TestRelayHeadValueSurvivesJSON(t *testing.T) {
 		{"quote", func(m *relayMsg) { m.Quote.Text = "replacement" }},
 		{"chat", func(m *relayMsg) { m.Chat.IDs[0] = "replacement" }},
 		{"time", func(m *relayMsg) { m.At = m.At.Add(time.Second) }},
+		{"look by", func(m *relayMsg) { m.LookBy = m.LookBy.Add(time.Second) }},
 		{"nil quote", func(m *relayMsg) { m.Quote = nil }},
 		{"nil chat", func(m *relayMsg) { m.Chat = nil }},
 	} {
@@ -424,6 +426,11 @@ func TestRelayCASLaterSettlementUsesValues(t *testing.T) {
 		t.Fatal("load relay")
 	}
 	s.relays.st.Later = map[string][]relayMsg{"conv1": {msg}}
+	if err := s.saveRelayLocked(); err != nil {
+		t.Fatal(err)
+	}
+	// A look-by notice may be saved while the carried copy is in flight. It does not create a new kept message.
+	s.relays.st.Later["conv1"][0].LookByTold = true
 	if err := s.saveRelayLocked(); err != nil {
 		t.Fatal(err)
 	}
