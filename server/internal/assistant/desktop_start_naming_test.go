@@ -381,10 +381,12 @@ func TestAgentStartParamsAsksNoTabNameForTheDesktopAppItCannotList(t *testing.T)
 // same session.start) is named the same way: the hub reports only an app's start, so the manager's own call does. A
 // start in a terminal, or a resume, is not.
 func TestADesktopSessionTheManagerStartsIsNamedByTheModel(t *testing.T) {
-	var naming atomic.Int32
+	var naming, tabNames atomic.Int32
 	var input atomic.Value
 	prompt, _ := json.Marshal(strings.TrimSpace(prompts.RenderAgentSessionName()))
 	namingPrompt := strings.Trim(string(prompt), `"`)
+	tabPrompt, _ := json.Marshal(strings.TrimSpace(prompts.RenderTabName()))
+	tabNamePrompt := strings.Trim(string(tabPrompt), `"`)
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			System   any `json:"system"`
@@ -392,6 +394,9 @@ func TestADesktopSessionTheManagerStartsIsNamedByTheModel(t *testing.T) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		if system, _ := json.Marshal(body.System); !strings.Contains(string(system), namingPrompt) {
+			if strings.Contains(string(system), tabNamePrompt) {
+				tabNames.Add(1)
+			}
 			namingReply(w, "fix-pdf") // agent_start's own calls (its tab name), as before
 			return
 		}
@@ -409,8 +414,10 @@ func TestADesktopSessionTheManagerStartsIsNamedByTheModel(t *testing.T) {
 	f.hello.Models.TriageAI = &ai.Config{BaseURL: model.URL, APIKey: "fixture", Model: "sorting", ReasoningEffort: "off"}
 	desktop := true
 	f.startReply = func(_ map[string]any, sess *proto.Session) *proto.StartInstead {
-		if desktop { // seeded under its folder's name, a custom title (node/claudedesktop_new.go)
+		if desktop { // seeded under its folder's name, a custom title, and no tab (node/claudedesktop_new.go)
 			sess.SourceKind, sess.Title, sess.TitleSource, sess.TitleManual = proto.SourceClaudeDesktop, "app", proto.TitleSourceManual, true
+		} else {
+			sess.TabID = "tab-" + sess.SessionID // a terminal start answers with its tab
 		}
 		sess.Status, sess.UpdatedAt = proto.StatusWorking, time.Now()
 		f.sessions["box"] = []proto.Session{*sess} // the fake hub's lock is held
@@ -434,6 +441,9 @@ func TestADesktopSessionTheManagerStartsIsNamedByTheModel(t *testing.T) {
 	if naming.Load() != 1 {
 		t.Fatalf("%d naming calls, want 1", naming.Load())
 	}
+	if tabNames.Load() != 0 { // the app has no tab to name (agentTabNameStart)
+		t.Fatalf("the desktop start asked for a tab name: %d calls", tabNames.Load())
+	}
 	first, _ := json.Marshal(desktopFirst)
 	if in, _ := input.Load().(string); !strings.Contains(in, strings.Trim(string(first), `"`)) {
 		t.Fatalf("not named from the start's prompt: %s", in)
@@ -446,6 +456,9 @@ func TestADesktopSessionTheManagerStartsIsNamedByTheModel(t *testing.T) {
 	desktop = false
 	if row := start("修登录"); naming.Load() != 1 || row.Title == "修复 PDF 导出丢图" {
 		t.Fatalf("a terminal start was named as a desktop one: %d calls, %q", naming.Load(), row.Title)
+	}
+	if tabNames.Load() != 1 {
+		t.Fatalf("the terminal start's tab: %d tab-name calls, want 1", tabNames.Load())
 	}
 	desktop = true
 	var res struct{}

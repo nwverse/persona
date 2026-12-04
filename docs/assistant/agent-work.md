@@ -95,7 +95,8 @@ desktop app"). When the hub's `session.start_ended` carries it (`started`, an ap
 it in the background from the start's first message or name hint (at most 2,000 characters), with the same prompt,
 model and validity check as the background pass
 (`agentNameFromDialogue`, `desktop_start_naming.go`); the dialogue is not read, so the seed's `/rename` line cannot
-name it. The start has already been answered. The result is recorded as a requested name over the placeholder:
+name it. The start has already been answered, and it has no tab, so no tab name is asked for it
+(`agentTabNameStart`). The result is recorded as a requested name over the placeholder:
 it is published with `title_source: "auto"`, holds until the native title changes or the user renames the session,
 and nothing is typed into the session. It respects the automatic-naming switch. Reports of one start, and an
 **Auto Rename** request meanwhile, share one model call; a session already named or renamed by hand is not asked
