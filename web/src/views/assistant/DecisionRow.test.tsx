@@ -871,11 +871,27 @@ describe("a decision in the Needs you tray", () => {
     expect(posts).toHaveLength(0);
   });
 
+  it.each([
+    "Review /evidence/release.png.",
+    "[Image attached: /evidence/release.png] Review /evidence/release.png.",
+    "[Image attached: /evidence/source.png] Review /evidence/release.png.",
+  ])("keeps each unknown-computer image filename once: %s", async (message) => {
+    ask = { ...decision, from: { conversation: conversationID("unknown-source"), at, message }, background: message };
+    await mount();
+    const background = row().querySelector("[data-decision-background]")!;
+    expect(background.textContent?.match(/release\.png/g)).toHaveLength(1);
+    if (message.includes("source.png")) expect(background.textContent?.match(/source\.png/g)).toHaveLength(1);
+    expect(background.querySelector("img")).toBeNull();
+    expect(background.textContent).not.toContain("/evidence/");
+    expect(posts).toHaveLength(0);
+  });
+
   it("does not fetch a source image from the executor when the source computer is unknown", async () => {
     const message = "[Image attached: /evidence/source.png]";
     ask = { ...decision, from: { conversation: conversationID("unknown-source"), at, message }, background: message };
     await mount();
     expect(row().querySelector("[data-decision-background] img")).toBeNull();
+    expect(row().querySelector("[data-decision-background]")?.textContent?.match(/source\.png/g)).toHaveLength(1);
     expect(posts).toHaveLength(0);
   });
 

@@ -42,18 +42,21 @@ export function DecisionContent({ text, sourceText, mid }: { text: string; sourc
   prose = envelopes(prose);
   const refs = findPathRefs(prose).filter((ref) => picture(ref.path));
   const parts: string[] = [];
+  const inlinePaths = new Set<string>();
   let end = 0;
   for (const ref of refs) {
     if (ref.start < end) continue;
     pictures.add(ref.path);
+    inlinePaths.add(ref.path);
     parts.push(prose.slice(end, ref.start), fileName(ref.path));
     end = ref.end;
   }
   parts.push(prose.slice(end));
   const paths = [...pictures];
+  const detachedPaths = paths.filter((path) => !inlinePaths.has(path));
   return <>
     {parts.join("")}
-    {!mid && paths.length > 0 && <span className="text-ink-3">{paths.map(fileName).join(" · ")}</span>}
+    {!mid && detachedPaths.length > 0 && <span className="text-ink-3">{detachedPaths.map(fileName).join(" · ")}</span>}
     {mid && paths.length > 0 && <span className="mt-2 flex min-w-0 flex-wrap gap-2">
       {paths.map((path, i) => <DecisionImage key={`${mid}/${path}`} mid={mid} path={path} onOpen={() => setOpened(i)} />)}
     </span>}
