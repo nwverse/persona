@@ -392,6 +392,18 @@ repair worker may not edit baselines (`docs/operations/main-verification.md`), s
   `scripts/test/apple_state_initial_values_baseline.json`, `scripts/test/apple_isolation_baseline.json`) still fail when a count falls
   below its baseline; they change in a separate PR verified on a Mac.
 
+## Test files by feature
+
+A Go test goes into the test file of the feature it covers, not a file named for the review round that asked for it
+(#22918). One file per round (`*_review8_test.go`, `*_adversarial_r4_test.go`, `*_r6_fix_test.go`,
+`*_final_audit_test.go`, `*_hardening_test.go`, `*_regression_test.go`, `*_gaps_test.go`) left the same scenario tested
+in several places: in December 2026, 73 such files with 394 tests were folded back into their features' files, each
+overlap told from real coverage by a mutation check. `scripts/ci/changed_ratchets.py` (run by `scripts/hooks/merge-pr.sh`)
+refuses a `_test.go` file that a change adds, or renames to, under such a name: a segment `reviewN`, `roundN`, `rN_fix`,
+`adversarial` (with `_rN`), `final_audit` / `final_review` / `final_round`, `hardening`, `regression`, `gaps` or `fix`.
+The files the tree already has stay until someone folds them in. A feature's own name (`project_review`,
+`supervise_review_cards`) is no round.
+
 ## Slow server tests
 
 A server test that spends seconds of real time (it waits out a production timeout, plays audio at its real pace,
@@ -1984,7 +1996,7 @@ TEST_RUNNER_PERSONA_HUB_A=http://127.0.0.1:18760 TEST_RUNNER_PERSONA_HUB_B=http:
   `-tab dev` merged Agents, `-tab settings -openHubs YES`, `-tab settings -openMachines YES` grouped Machines,
   `-openHub <group id or index>` current hub. `-openSession` accepts `group id|machine/session`, otherwise finds by session.
   On Xcode 27.2 put `--` before direct `simctl launch` DEBUG arguments so they reach `UserDefaults`; `MultiHubTests` uses the same separator.
-- Same-group failover: Settings › hub shows In use; `GET /mock/down?s=40` or stop by port. Within ~10+ seconds another group member becomes In use, title unchanged.
+- Same-group failover: Settings › Hub Connection shows In use; `GET /mock/down?s=40` or stop by port. Within ~10+ seconds another group member becomes In use, title unchanged.
 - Rejected group: `GET /mock/reject?s=30` on every member drops its sockets and answers 401 to API handshakes (`s=0` clears). Apply it to every member so the group cannot fail over. `testRevokedGroupSaysPairingExpiredAndOffersPairAgain` verifies the caution dot, reason, Pair Again, and the other group staying In use; screenshots wait for the system icon-change alert to finish disappearing.
 - Member-only pairing (`testPairThroughMemberOnlyRoute`, #19592): start two fresh `mock_hub.py` instances for every run (the pairing token trades once) using the `mesh_pair_mock` domain (`scripts/mock/mesh_pair_mock.py`) and pass `TEST_RUNNER_PERSONA_PAIR_CENTER` and `TEST_RUNNER_PERSONA_PAIR_MEMBER`:
   - Center: `PORT=18771 MOCK_HUB_ID=hub-center MOCK_HUB_NAME=Center MOCK_PAIR_TOKEN=jp_mockpair MOCK_MESH_CENTER=hub-center MOCK_MACHINE_NAMES='{"server":"中心服务器"}' python3 scripts/mock/mock_hub.py &`

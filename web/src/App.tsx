@@ -10,6 +10,7 @@ import { PageBoundary } from "./views/PageBoundary";
 import { PerAssistant } from "./views/PerAssistant";
 import { lazyDialog, OverlayBoundary, useOpened } from "./views/LazyOverlay";
 import { navigationCrumb } from "./lib/error-reports";
+import { openFirstScreenGate, openFirstScreenGateForRoute } from "./lib/first-screen-gate";
 import { lazyPage, preloadPages } from "./lib/lazy-page";
 import type { ToastLiftProps } from "./ui/toast-lift";
 import { drawerA11y, focusBack, useDrawerDrag } from "./lib/drawer";
@@ -39,7 +40,7 @@ import { currentRoster, managerOf, onRoster, watchRoster } from "./lib/managers"
 import { onManagerChoice, shownManager, useChosenManager } from "./lib/manager-choice";
 import { startOutboxRechecks } from "./lib/outbox";
 import { formatDate, t } from "./i18n";
-import { Button, Collapse, cx, EASE, IconButton, Loading, Spinner, Toasts } from "./ui/atoms";
+import { Button, Collapse, cx, EASE, IconButton, Loading, PageLoading, Spinner, Toasts } from "./ui/atoms";
 import { focusables, trapTabIn } from "./ui/overlay";
 import { Empty } from "./ui/Empty";
 import { AgentsPage } from "./views/AgentsPage";
@@ -83,8 +84,8 @@ import { connectModuleHub, moduleExtensionAt, moduleTitle, useModuleStates } fro
 import { ModuleExtensionPage, ModulePage } from "./core/ModulePage";
 
 connectModuleHub(getState, subscribe, {
-  read: () => {
-    const manager = managerOf(currentRoster(), shownManager());
+  read: (id = shownManager()) => {
+    const manager = managerOf(currentRoster(), id);
     return manager?.online ? manager.module_features : undefined;
   },
   subscribe: (listener) => {
@@ -284,15 +285,6 @@ export function App() {
       )}
       <Toasts lift={PhoneToasts} />
     </>
-  );
-}
-
-// A page whose chunk is still on its way: shown only if that takes a moment, so a quick load does not flash it.
-function PageLoading() {
-  return (
-    <div className="flex h-full items-center justify-center" style={{ animation: "fade-in 150ms ease-out 250ms both" }}>
-      <Loading />
-    </div>
   );
 }
 
@@ -663,6 +655,10 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   // never reached the hub: say so with a way to try again, instead of pages loading forever (kept through a retry); the
   // Agents list reads the same flag, so the two always agree
   const offline = useHubUnreachable();
+  useEffect(() => {
+    if (offline) openFirstScreenGate();
+    else openFirstScreenGateForRoute(route);
+  }, [offline, route]);
   let main: React.ReactNode;
   if (offline) main = <Offline onToggleSidebar={toggle} trying={conn === "connecting"} />;
   else switch (route.name) {

@@ -3514,3 +3514,22 @@ journal's verdict before restoring any bytes, even if the new program failed bef
 message. A damaged journal blocks the restore too. Keep the independent recovery checklist and its original
 material. The ordinary case is an absent journal. It takes a local existence check and follows the existing
 rollback path.
+
+## Relay head identity across CAS snapshots (#22713)
+
+A successful revision-CAS save JSON-clones relay state, including quoted requests and chat payloads. Compare relay
+values rather than nested pointer addresses, and compare timestamps as instants. Attempt progress is ignored only
+when deciding whether a delivered content generation still owns the head; attempt writes require the full value.
+Keep replacement-head retries delayed and distinguish transcript confirmation from a saved queue retirement. Test
+with a revision-CAS store: a PutSetting-only fake does not exercise the successful-save clone. On retirement write
+failure, reload before selecting again because a lost commit reply may already have removed the durable head.
+
+## A hot exit's handover never returns from its spawn stage (#22770)
+
+On Unix the next node replaces the old one by exec, so `handover.Coordinator.Run` called at the exit never gets past
+`Spawn`. Run it beside the exit and let the exit go on once `Spawn` is entered (`runnerHooks`); the stage's limit only
+matters for a process that went on, which then takes its sessions back from the same snapshot. Two more traps in the
+same path: build a session's adapter state after letting go of it at its exact cursor, never before (the answer being
+generated moves on meanwhile, and the next node would resume from a cursor the state does not match); and forget a
+conversation's input watermark before the runner's cleanup frees the conversation: forgotten after a new runner for it
+started, the numbering restarts under that runner, which drops every input up to its own watermark as already written.
